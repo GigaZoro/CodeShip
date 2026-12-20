@@ -27,8 +27,9 @@ import {
   pointServiceCurrentRuntime,
   readCurrentUpdatePending,
   readFailedLauncherRecord,
-  readServiceCurrentVersion,
   readUnitReloadPending,
+  readUnitReloadPendingSnapshot,
+  readVerifiedServiceCurrentVersion,
   recordFailedLauncher,
   recordUnitReloadPending,
   serviceCurrentDir,
@@ -1073,11 +1074,44 @@ export const make = Effect.fn("cloud.boot_service.make")(function* (input: {
     }
   });
 
+  const readReloadMarkerSnapshot = Effect.tryPromise({
+    try: () => readUnitReloadPendingSnapshot(input.baseDir),
+    catch: (cause) => new BootServiceInstallError({ cause }),
+  }).pipe(Effect.orElseSucceed(() => undefined));
+
+  const clearReloadMarkerIfUnchanged = (
+    targetUnitPath: string,
+    expectedSnapshot: string | undefined,
+  ) =>
+    expectedSnapshot === undefined
+      ? Effect.void
+      : withSelectionLock(
+          statePath,
+          withSelectionLock(
+            targetUnitPath,
+            Effect.tryPromise({
+              try: () => clearUnitReloadPending(input.baseDir, { expectedSnapshot }),
+              catch: (cause) => new BootServiceInstallError({ cause }),
+            }),
+          ),
+        ).pipe(Effect.ignore);
+
   const refreshCurrentRuntime = (options: { readonly allowLocked: boolean }) =>
     withSelectionLock(
       statePath,
       Effect.gen(function* () {
-        const [stateText, failedRecord, pendingCurrent] = yield* Effect.all([
+        const services = yield* Effect.context<never>();
+        const runPromise = Effect.runPromiseWith(services);
+        const probeVersion = (version: string): Promise<boolean> =>
+          runPromise(
+            probeServiceLauncher(
+              pinnedRuntimePaths(path, input.baseDir, version, platform).entryPath,
+            ).pipe(
+              Effect.as(true),
+              Effect.orElseSucceed(() => false),
+            ),
+          );
+        const [stateText, failedRecord, pendingCurrent, verifiedCurrent] = yield* Effect.all([
           fs.readFileString(statePath).pipe(Effect.option),
           Effect.tryPromise({
             try: () => readFailedLauncherRecord(input.baseDir),
@@ -1087,6 +1121,11 @@ export const make = Effect.fn("cloud.boot_service.make")(function* (input: {
             try: () => readCurrentUpdatePending(input.baseDir),
             catch: (cause) => new BootServiceInstallError({ cause }),
           }),
+          Effect.tryPromise({
+            try: () =>
+              readVerifiedServiceCurrentVersion(input.baseDir, { targetPlatform: platform }),
+            catch: (cause) => new BootServiceInstallError({ cause }),
+          }).pipe(Effect.orElseSucceed(() => undefined)),
         ]);
         const activeVersion = Option.isSome(stateText)
           ? parseServiceState(stateText.value)?.activeVersion
@@ -1094,29 +1133,25 @@ export const make = Effect.fn("cloud.boot_service.make")(function* (input: {
         const targetVersion =
           activeVersion ?? pendingCurrent.version ?? failedRecord?.failedVersion;
         if (targetVersion === undefined) return;
-        if (failedRecord !== undefined && failedRecord.failedVersion === targetVersion) {
-          if (pendingCurrent.pending && pendingCurrent.version === failedRecord.failedVersion) {
-            yield* Effect.tryPromise({
-              try: () => clearCurrentUpdatePending(input.baseDir),
-              catch: (cause) => new BootServiceInstallError({ cause }),
-            }).pipe(Effect.ignore);
-          }
-          const currentVersion = yield* Effect.tryPromise({
-            try: () => readServiceCurrentVersion(input.baseDir),
-            catch: (cause) => new BootServiceInstallError({ cause }),
-          }).pipe(Effect.orElseSucceed(() => undefined));
-          if (currentVersion === failedRecord.failedVersion) {
+        const publishFallbackFor = Effect.fn("cloud.boot_service.publish_fallback")(
+          function* (record: {
+            readonly failedVersion: string;
+            readonly fallbackVersion?: string;
+          }) {
             const fallback = yield* Effect.tryPromise({
               try: () =>
-                findWorkingFallbackLauncherVersion(input.baseDir, failedRecord, (dir, version) =>
-                  pinnedRuntimeExists(dir, version, platform),
+                findWorkingFallbackLauncherVersion(
+                  input.baseDir,
+                  record,
+                  (dir, version) => pinnedRuntimeExists(dir, version, platform),
+                  { probe: probeVersion },
                 ),
               catch: (cause) => new BootServiceInstallError({ cause }),
             });
             if (fallback === undefined) {
               return yield* new BootServiceInstallError({
                 cause: new Error(
-                  `Stable launcher still points to failed launcher t3@${failedRecord.failedVersion} and no working fallback runtime is installed.`,
+                  `Stable launcher cannot use failed launcher t3@${record.failedVersion} and no verified fallback runtime is installed.`,
                 ),
               });
             }
@@ -1132,8 +1167,19 @@ export const make = Effect.fn("cloud.boot_service.make")(function* (input: {
               repaired.locked
                 ? "Deferred repair of failed stable launcher until the running service stops."
                 : "Repaired stable launcher away from a failed launcher before restart.",
-              { failedVersion: failedRecord.failedVersion, fallbackVersion: fallback },
+              { failedVersion: record.failedVersion, fallbackVersion: fallback },
             );
+          },
+        );
+        if (failedRecord !== undefined && failedRecord.failedVersion === targetVersion) {
+          if (pendingCurrent.pending && pendingCurrent.version === failedRecord.failedVersion) {
+            yield* Effect.tryPromise({
+              try: () => clearCurrentUpdatePending(input.baseDir),
+              catch: (cause) => new BootServiceInstallError({ cause }),
+            }).pipe(Effect.ignore);
+          }
+          if (verifiedCurrent === failedRecord.failedVersion || verifiedCurrent === undefined) {
+            yield* publishFallbackFor(failedRecord);
             return;
           }
           yield* Effect.logWarning(
@@ -1143,28 +1189,22 @@ export const make = Effect.fn("cloud.boot_service.make")(function* (input: {
           return;
         }
         if (yield* runtimeIsComplete(targetVersion)) {
-          const currentVersion = yield* Effect.tryPromise({
-            try: () => readServiceCurrentVersion(input.baseDir),
-            catch: (cause) => new BootServiceInstallError({ cause }),
-          }).pipe(Effect.orElseSucceed(() => undefined));
-          if (currentVersion !== undefined && currentVersion !== targetVersion) {
-            const targetEntry = pinnedRuntimePaths(
-              path,
-              input.baseDir,
-              targetVersion,
-              platform,
-            ).entryPath;
-            const probeOk = yield* probeServiceLauncher(targetEntry).pipe(
-              Effect.as(true),
-              Effect.orElseSucceed(() => false),
-            );
+          if (verifiedCurrent !== targetVersion) {
+            const probeOk = yield* Effect.tryPromise({
+              try: () => probeVersion(targetVersion),
+              catch: (cause) => new BootServiceInstallError({ cause }),
+            }).pipe(Effect.orElseSucceed(() => false));
             if (!probeOk) {
+              const fallbackCandidate =
+                verifiedCurrent !== undefined && verifiedCurrent !== failedRecord?.failedVersion
+                  ? verifiedCurrent
+                  : undefined;
+              const record = {
+                failedVersion: targetVersion,
+                ...(fallbackCandidate === undefined ? {} : { fallbackVersion: fallbackCandidate }),
+              };
               yield* Effect.tryPromise({
-                try: () =>
-                  recordFailedLauncher(input.baseDir, {
-                    failedVersion: targetVersion,
-                    fallbackVersion: currentVersion,
-                  }),
+                try: () => recordFailedLauncher(input.baseDir, record),
                 catch: (cause) => new BootServiceInstallError({ cause }),
               }).pipe(Effect.ignore);
               if (pendingCurrent.pending && pendingCurrent.version === targetVersion) {
@@ -1173,9 +1213,13 @@ export const make = Effect.fn("cloud.boot_service.make")(function* (input: {
                   catch: (cause) => new BootServiceInstallError({ cause }),
                 }).pipe(Effect.ignore);
               }
+              if (fallbackCandidate === undefined) {
+                yield* publishFallbackFor(record);
+                return;
+              }
               yield* Effect.logWarning(
                 "Skipping stable launcher refresh because the target launcher failed its probe.",
-                { version: targetVersion, fallbackVersion: currentVersion },
+                { version: targetVersion, fallbackVersion: fallbackCandidate },
               );
               return;
             }
@@ -1758,24 +1802,19 @@ export const make = Effect.fn("cloud.boot_service.make")(function* (input: {
               catch: (cause) => new BootServiceInstallError({ cause }),
             }).pipe(Effect.ignore);
           }
-          return plan;
+          const reloadMarkerSnapshot = yield* readReloadMarkerSnapshot;
+          return { plan, reloadMarkerSnapshot };
         }),
       ),
     ).pipe(
-      Effect.tap(
+      Effect.tap(({ reloadMarkerSnapshot }) =>
         Effect.gen(function* () {
           if (handoff !== undefined) {
             yield* handOffRestart(handoff);
-            yield* Effect.tryPromise({
-              try: () => clearUnitReloadPending(input.baseDir),
-              catch: (cause) => new BootServiceInstallError({ cause }),
-            }).pipe(Effect.ignore);
+            yield* clearReloadMarkerIfUnchanged(unitPath, reloadMarkerSnapshot);
           } else if (start) {
             yield* runSteps(manager.activate);
-            yield* Effect.tryPromise({
-              try: () => clearUnitReloadPending(input.baseDir),
-              catch: (cause) => new BootServiceInstallError({ cause }),
-            }).pipe(Effect.ignore);
+            yield* clearReloadMarkerIfUnchanged(unitPath, reloadMarkerSnapshot);
             yield* withSelectionLock(
               statePath,
               Effect.gen(function* () {
@@ -1789,6 +1828,7 @@ export const make = Effect.fn("cloud.boot_service.make")(function* (input: {
           }
         }),
       ),
+      Effect.map(({ plan }) => plan),
       Effect.mapError((cause) =>
         cause._tag === "PlatformError" ? new BootServiceInstallError({ cause }) : cause,
       ),
@@ -1824,14 +1864,15 @@ export const make = Effect.fn("cloud.boot_service.make")(function* (input: {
     // Refresh the stable launcher while stopped so a Windows executable that stayed locked during
     // an in-app update or deferred install is updated atomically before activation.
     yield* refreshCurrentRuntime({ allowLocked: false });
+    const reloadMarkerSnapshot = yield* withSelectionLock(
+      statePath,
+      withSelectionLock(manager.unitPath, readReloadMarkerSnapshot),
+    );
     yield* runSteps(manager.activate).pipe(
       Effect.tapError(() => runSteps(manager.restart).pipe(Effect.ignore)),
     );
     yield* fs.remove(restartPendingPath, { force: true });
-    yield* Effect.tryPromise({
-      try: () => clearUnitReloadPending(input.baseDir),
-      catch: (cause) => new BootServiceInstallError({ cause }),
-    }).pipe(Effect.ignore);
+    yield* clearReloadMarkerIfUnchanged(manager.unitPath, reloadMarkerSnapshot);
     return "restarted" as const;
   }).pipe(
     Effect.mapError((cause) =>
@@ -1934,7 +1975,7 @@ export const make = Effect.fn("cloud.boot_service.make")(function* (input: {
         fs.readFileString(statePath).pipe(Effect.option),
         fs.exists(currentEntryPath),
         Effect.tryPromise({
-          try: () => readServiceCurrentVersion(input.baseDir),
+          try: () => readVerifiedServiceCurrentVersion(input.baseDir, { targetPlatform: platform }),
           catch: (cause) => new BootServiceInstallError({ cause }),
         }).pipe(Effect.orElseSucceed(() => undefined)),
       ]);

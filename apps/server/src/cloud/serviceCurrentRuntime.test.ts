@@ -11,6 +11,7 @@ import * as NodeFSP from "node:fs/promises";
 import {
   clearUnitReloadPending,
   failedLauncherPath,
+  findWorkingFallbackLauncherVersion,
   pinnedRuntimeExists,
   pointServiceCurrentRuntime,
   readCurrentUpdatePending,
@@ -30,6 +31,7 @@ import {
   SERVICE_STATE_FILE,
   migrateServiceUnitToCurrent,
   serviceUnitBaseDirOf,
+  serviceUnitEnvironmentIsUncertain,
   serviceUnitEnvironmentPathEntriesOf,
   serviceUnitInvocationsOf,
   serviceUnitInvocationTokensOf,
@@ -619,8 +621,25 @@ it.layer(NodeServices.layer)("serviceCurrentRuntime", (it) => {
     expect(
       serviceUnitBaseDirOf('[Service]\nEnvironment="T3CODE_HOME=/home/me/T3 100%%" OTHER=value\n'),
     ).toBe("/home/me/T3 100%");
+    expect(
+      serviceUnitBaseDirOf(
+        "[Service]\nEnvironment=T3CODE_HOME=/home/example/T3\\x20Data OTHER=value\n",
+      ),
+    ).toBe("/home/example/T3 Data");
+    expect(
+      serviceUnitEnvironmentIsUncertain(
+        "[Service]\nEnvironment=T3CODE_HOME=%h/.t3\n",
+        "T3CODE_HOME",
+      ),
+    ).toBe(true);
+    expect(
+      serviceUnitEnvironmentIsUncertain(
+        "[Service]\nEnvironmentFile=/etc/default/t3\nEnvironment=T3CODE_HOME=/home/me/.t3\n",
+        "T3CODE_HOME",
+      ),
+    ).toBe(true);
 
-    // Legacy launchd migration rewrites owned version directories on PATH to runtime/current too.
+    // Legacy launchd migration rewrites owned version directories on PATH while preserving unrelated XML entities.
     const legacyLaunchdWithPath = [
       "<plist><dict>",
       "<key>ProgramArguments</key><array>",
@@ -628,7 +647,7 @@ it.layer(NodeServices.layer)("serviceCurrentRuntime", (it) => {
       "<string>__service-launcher</string>",
       "</array>",
       "<key>EnvironmentVariables</key><dict>",
-      "<key>PATH</key><string>/usr/bin:/home/me/.t3/runtime/versions/1.0.0:/bin</string>",
+      "<key>PATH</key><string>/opt/John&apos;s Tools/bin:/home/me/.t3/runtime/versions/1.0.0:/opt/&#x54;ools/bin</string>",
       "<key>T3CODE_HOME</key><string>/home/me/.t3</string>",
       "</dict>",
       "</dict></plist>",
@@ -642,7 +661,7 @@ it.layer(NodeServices.layer)("serviceCurrentRuntime", (it) => {
         "<string>__service-launcher</string>",
         "</array>",
         "<key>EnvironmentVariables</key><dict>",
-        "<key>PATH</key><string>/usr/bin:/home/me/.t3/runtime/current:/bin</string>",
+        "<key>PATH</key><string>/opt/John&apos;s Tools/bin:/home/me/.t3/runtime/current:/opt/&#x54;ools/bin</string>",
         "<key>T3CODE_HOME</key><string>/home/me/.t3</string>",
         "</dict>",
         "</dict></plist>",
@@ -655,9 +674,9 @@ it.layer(NodeServices.layer)("serviceCurrentRuntime", (it) => {
       ],
     });
     expect(serviceUnitEnvironmentPathEntriesOf(legacyLaunchdWithPath)).toEqual([
-      "/usr/bin",
+      "/opt/John's Tools/bin",
       "/home/me/.t3/runtime/versions/1.0.0",
-      "/bin",
+      "/opt/Tools/bin",
     ]);
   });
 
@@ -680,6 +699,22 @@ it.layer(NodeServices.layer)("serviceCurrentRuntime", (it) => {
       yield* fs.writeFileString(dirEntry, "binary");
       expect(yield* Effect.promise(() => pinnedRuntimeExists(baseDir, "1.0.0", "linux"))).toBe(
         true,
+      );
+
+      // Fallback resolution propagates non-ENOENT readdir errors instead of returning an empty list.
+      yield* Effect.promise(() =>
+        expect(
+          findWorkingFallbackLauncherVersion(
+            baseDir,
+            { failedVersion: "1.1.0" },
+            async () => true,
+            {
+              readdir: async () => {
+                throw Object.assign(new Error("EIO"), { code: "EIO" });
+              },
+            },
+          ),
+        ).rejects.toThrow("EIO"),
       );
     }),
   );

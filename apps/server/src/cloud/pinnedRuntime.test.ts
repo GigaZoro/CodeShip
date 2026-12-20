@@ -8,6 +8,7 @@ import * as FileSystem from "effect/FileSystem";
 import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
 import * as Path from "effect/Path";
+import * as PlatformError from "effect/PlatformError";
 import * as Stream from "effect/Stream";
 import * as NodePath from "node:path";
 import * as TestClock from "effect/testing/TestClock";
@@ -34,10 +35,12 @@ import {
   type PinnedRuntimeProgress,
   posixLauncherScript,
   prunePinnedRuntimes,
+  repointPinnedRuntimeLaunchers,
   resolveLauncherPath,
 } from "./pinnedRuntime.ts";
 import {
   clearUnitReloadPending,
+  failedLauncherPath,
   pointServiceCurrentRuntime,
   recordFailedLauncher,
   recordUnitReloadPending,
@@ -1619,7 +1622,7 @@ it.layer(NodeServices.layer)("prunePinnedRuntimes", (it) => {
     }),
   );
 
-  it.effect(
+  it.effect.skipIf(isWindowsHost)(
     "protects runtimes passed as arguments to preserved wrapper units and suspends pruning for opaque wrappers",
     () =>
       Effect.gen(function* () {
@@ -1969,6 +1972,145 @@ it.layer(NodeServices.layer)("prunePinnedRuntimes", (it) => {
         );
         assert.deepEqual(removedWithFailedFallback, ["0.9.0"]);
         assert.isTrue(yield* fs.exists(path.join(failedVersions, "1.0.0")));
+
+        // Systemd C-style escapes (e.g. `\x20`) decode T3CODE_HOME accurately, and uncertain specifiers (`%h`) fail closed.
+        const escapedRoot = yield* fs.makeTempDirectoryScoped({ prefix: "t3-prune-escape-" });
+        const spacedBase = path.join(escapedRoot, "T3 Data");
+        const spacedVersions = path.join(spacedBase, "runtime", "versions");
+        for (const v of ["1.0.0", "1.1.0"]) {
+          const dir = path.join(spacedVersions, v);
+          yield* fs.makeDirectory(dir, { recursive: true });
+          yield* fs.writeFileString(path.join(dir, "t3"), v);
+          const sentinel = path.join(dir, ".install-complete");
+          yield* fs.writeFileString(sentinel, `${v}\n`);
+          yield* fs.utimes(sentinel, 0, 0);
+        }
+        const escapedUnit = path.join(spacedBase, "t3code.service");
+        yield* fs.writeFileString(
+          escapedUnit,
+          [
+            "[Service]",
+            `Environment=T3CODE_HOME=${spacedBase.replaceAll(" ", "\\x20")} OTHER=value`,
+            "ExecStart=/opt/opaque-wrapper __service-launcher",
+          ].join("\n"),
+        );
+        const removedEscaped = yield* prunePinnedRuntimes({
+          baseDir: spacedBase,
+          keep: ["1.1.0"],
+          unitPath: escapedUnit,
+        }).pipe(
+          Effect.provideService(
+            ProcessRunner.ProcessRunner,
+            lsofRunner("p1\nftxt\nn/sbin/launchd\n"),
+          ),
+          Effect.provideService(HostProcess.Platform, "darwin"),
+          Effect.provideService(HostProcess.Environment, { T3CODE_INSTALL_BIN_DIR: spacedBase }),
+        );
+        assert.deepEqual(removedEscaped, []);
+        assert.isTrue(yield* fs.exists(path.join(spacedVersions, "1.0.0")));
+
+        yield* fs.writeFileString(
+          escapedUnit,
+          [
+            "[Service]",
+            "Environment=T3CODE_HOME=%h/.t3",
+            "ExecStart=/opt/opaque-wrapper __service-launcher",
+          ].join("\n"),
+        );
+        const removedUncertainHome = yield* prunePinnedRuntimes({
+          baseDir: spacedBase,
+          keep: ["1.1.0"],
+          unitPath: escapedUnit,
+        }).pipe(
+          Effect.provideService(
+            ProcessRunner.ProcessRunner,
+            lsofRunner("p1\nftxt\nn/sbin/launchd\n"),
+          ),
+          Effect.provideService(HostProcess.Platform, "darwin"),
+          Effect.provideService(HostProcess.Environment, { T3CODE_INSTALL_BIN_DIR: spacedBase }),
+        );
+        assert.deepEqual(removedUncertainHome, []);
+        assert.isTrue(yield* fs.exists(path.join(spacedVersions, "1.0.0")));
+      }),
+  );
+
+  it.effect("fails closed during pruning when fallback launcher resolution hits an I/O error", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const { baseDir, versionsDir } = yield* setup(["1.0.0", "1.1.0", "1.2.0"]);
+      yield* fs.writeFileString(failedLauncherPath(baseDir, path), "1.1.0\n");
+
+      let versionsReads = 0;
+      const failingFs = FileSystem.FileSystem.of({
+        ...fs,
+        readDirectory: (target, options) => {
+          if (target === versionsDir) {
+            versionsReads += 1;
+            if (versionsReads > 1) {
+              return Effect.fail(
+                PlatformError.systemError({
+                  _tag: "Unknown",
+                  module: "FileSystem",
+                  method: "readDirectory",
+                  pathOrDescriptor: target,
+                  cause: Object.assign(new Error("EIO"), { code: "EIO" }),
+                }),
+              );
+            }
+          }
+          return fs.readDirectory(target, options);
+        },
+      });
+      const removed = yield* prunePinnedRuntimes({
+        baseDir,
+        keep: ["1.1.0"],
+      }).pipe(
+        Effect.provideService(FileSystem.FileSystem, failingFs),
+        Effect.provideService(
+          ProcessRunner.ProcessRunner,
+          lsofRunner("p1\nftxt\nn/sbin/launchd\n"),
+        ),
+        Effect.provideService(HostProcess.Platform, "darwin"),
+        Effect.provideService(HostProcess.Environment, { T3CODE_INSTALL_BIN_DIR: baseDir }),
+      );
+      assert.isTrue(versionsReads >= 2);
+      assert.deepEqual(removed, []);
+      assert.isTrue(yield* fs.exists(path.join(versionsDir, "1.0.0")));
+      assert.isTrue(yield* fs.exists(path.join(versionsDir, "1.2.0")));
+    }),
+  );
+
+  it.effect.skipIf(isWindowsHost)(
+    "refuses to repoint launchers to a version whose t3 entry is a directory",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const { baseDir, versionsDir } = yield* setup(["1.0.0"]);
+        const brokenDir = path.join(versionsDir, "1.1.0");
+        yield* fs.makeDirectory(path.join(brokenDir, "t3"), { recursive: true });
+        yield* fs.writeFileString(path.join(brokenDir, ".install-complete"), "1.1.0\n");
+
+        const binDir = path.join(baseDir, "bin");
+        yield* fs.makeDirectory(binDir, { recursive: true });
+        const launcher = path.join(binDir, "t3");
+        const v100Entry = path.join(versionsDir, "1.0.0", "t3");
+        yield* fs.symlink(v100Entry, launcher);
+
+        const moved = yield* repointPinnedRuntimeLaunchers({
+          baseDir,
+          version: "1.1.0",
+        }).pipe(
+          Effect.provideService(HostProcess.Platform, "linux"),
+          Effect.provideService(HostProcess.HomeDirectory, baseDir),
+          Effect.provideService(HostProcess.Environment, {
+            T3CODE_INSTALL_BIN_DIR: binDir,
+            PATH: binDir,
+          }),
+        );
+        assert.deepEqual(moved, []);
+        assert.equal(yield* fs.readLink(launcher), v100Entry);
       }),
   );
 

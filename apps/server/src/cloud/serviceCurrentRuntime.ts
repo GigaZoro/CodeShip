@@ -98,6 +98,11 @@ export function serviceCurrentEntryPath(
   );
 }
 
+const isMissingPathError = (error: unknown): boolean => {
+  const code = (error as NodeJS.ErrnoException).code ?? "";
+  return code === "ENOENT" || code === "ENOTDIR" || code === "EISDIR" || code === "ELOOP";
+};
+
 /**
  * Shared completeness check for an installed pinned runtime: verifies an exact version, a regular
  * executable file (`isFile()`), and a matching `.install-complete` regular-file sentinel.
@@ -106,6 +111,7 @@ export async function pinnedRuntimeExists(
   baseDir: string,
   version: string,
   platform: NodeJS.Platform = isWindowsFs() ? "win32" : "linux",
+  options?: { readonly throwOnIoError?: boolean },
 ): Promise<boolean> {
   if (!isExactServiceVersion(version)) return false;
   const versionDir = NodePath.join(baseDir, "runtime", "versions", version);
@@ -117,7 +123,14 @@ export async function pinnedRuntimeExists(
       readRegularFileUtf8(sentinelPath),
     ]);
     return entry.isFile() && sentinel.trim() === version;
-  } catch {
+  } catch (error) {
+    if (
+      options?.throwOnIoError === true &&
+      !isMissingPathError(error) &&
+      !(error instanceof Error && error.message.startsWith("Expected a regular file at "))
+    ) {
+      throw error;
+    }
     return false;
   }
 }
@@ -303,6 +316,104 @@ export async function readServiceCurrentVersion(
   }
 }
 
+async function executablesMatch(
+  sourceEntry: string,
+  sourceStats: NodeFS.Stats,
+  currentEntry: string,
+  currentStats: NodeFS.Stats,
+  fs: Pick<ServiceCurrentRuntimeFs, "hashFile">,
+): Promise<boolean> {
+  if (
+    currentStats.dev === sourceStats.dev &&
+    currentStats.ino === sourceStats.ino &&
+    currentStats.ino !== 0
+  ) {
+    return true;
+  }
+  if (currentStats.size !== sourceStats.size) return false;
+  return Promise.all([fs.hashFile(sourceEntry), fs.hashFile(currentEntry)])
+    .then(([sourceDigest, existingDigest]) => sourceDigest === existingDigest)
+    .catch(() => false);
+}
+
+/**
+ * Resolves the version actually backed by `runtime/current`. On Windows directory layouts,
+ * verifies `current/t3.exe` bytes against `versions/<stamped>/t3.exe` so stale `.version` stamps
+ * from interrupted publications never hide a failed executable.
+ */
+export async function readVerifiedServiceCurrentVersion(
+  baseDir: string,
+  options?: {
+    readonly targetPlatform?: NodeJS.Platform;
+    readonly windowsFs?: boolean;
+    readonly fs?: Partial<ServiceCurrentRuntimeFs>;
+  },
+): Promise<string | undefined> {
+  const fs = { ...defaultFs, ...options?.fs };
+  const windows = options?.windowsFs ?? (options?.targetPlatform === "win32" || isWindowsFs());
+  const currentPath = serviceCurrentDir(baseDir);
+  let stats: NodeFS.Stats;
+  try {
+    stats = await fs.lstat(currentPath);
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code ?? "";
+    if (code === "ENOENT" || code === "ENOTDIR") return undefined;
+    throw error;
+  }
+  if (stats.isSymbolicLink()) {
+    return readLinkTargetVersion(baseDir, currentPath, windows, fs);
+  }
+  if (!stats.isDirectory()) return undefined;
+  const entryName = (options?.targetPlatform ?? "win32") === "win32" ? "t3.exe" : "t3";
+  const currentEntry = NodePath.join(currentPath, entryName);
+  let currentStats: NodeFS.Stats;
+  try {
+    currentStats = await fs.lstat(currentEntry);
+    if (currentStats.isSymbolicLink() || !currentStats.isFile()) return undefined;
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code ?? "";
+    if (code === "ENOENT" || code === "ENOTDIR") return undefined;
+    throw error;
+  }
+  const stamped = await readServiceCurrentVersion(baseDir, { windowsFs: windows, fs });
+  const versionsDir = NodePath.join(baseDir, "runtime", "versions");
+  const matchesVersion = async (version: string): Promise<"match" | "mismatch" | "missing"> => {
+    const sourceEntry = NodePath.join(versionsDir, version, entryName);
+    try {
+      const sourceStats = await fs.stat(sourceEntry);
+      if (!sourceStats.isFile()) return "mismatch";
+      return (await executablesMatch(sourceEntry, sourceStats, currentEntry, currentStats, fs))
+        ? "match"
+        : "mismatch";
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code ?? "";
+      if (code === "ENOENT" || code === "ENOTDIR") return "missing";
+      throw error;
+    }
+  };
+  let stampedMismatch = false;
+  if (stamped !== undefined) {
+    const stampedCheck = await matchesVersion(stamped);
+    if (stampedCheck === "match") return stamped;
+    if (stampedCheck === "mismatch") stampedMismatch = true;
+  }
+  let entries: ReadonlyArray<string>;
+  try {
+    entries = await NodeFSP.readdir(versionsDir);
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code ?? "";
+    if (code === "ENOENT" || code === "ENOTDIR") return stampedMismatch ? undefined : stamped;
+    throw error;
+  }
+  const candidates = entries
+    .filter((entry) => isExactServiceVersion(entry) && entry !== stamped)
+    .toSorted((left, right) => compareExactServiceVersions(right, left));
+  for (const candidate of candidates) {
+    if ((await matchesVersion(candidate)) === "match") return candidate;
+  }
+  return stampedMismatch ? undefined : stamped;
+}
+
 export interface PointServiceCurrentOptions {
   /** Target platform for choosing `t3.exe` vs `t3` on Windows directory publication. */
   readonly targetPlatform?: NodeJS.Platform;
@@ -334,7 +445,7 @@ export async function pointServiceCurrentRuntime(
     throw new Error(`'${version}' is not an exact t3 version.`);
   }
   const fs = { ...defaultFs, ...options?.fs };
-  const windows = options?.windowsFs ?? isWindowsFs();
+  const windows = options?.windowsFs ?? (options?.targetPlatform === "win32" || isWindowsFs());
   const runtimeDir = NodePath.join(baseDir, "runtime");
   const currentPath = NodePath.join(runtimeDir, SERVICE_CURRENT_DIR);
   await fs.mkdir(runtimeDir, { recursive: true, mode: 0o700 });
@@ -410,22 +521,11 @@ export async function pointServiceCurrentRuntime(
     windowsFs: windows,
     fs,
   }).catch(() => undefined);
-  const sameExecutableBytes = async (): Promise<boolean> => {
-    if (existingEntryStats === undefined) return false;
-    if (
-      existingEntryStats.dev === sourceStats.dev &&
-      existingEntryStats.ino === sourceStats.ino &&
-      existingEntryStats.ino !== 0
-    ) {
-      return true;
-    }
-    if (existingEntryStats.size !== sourceStats.size) return false;
-    // Verify byte equality independent of `.version` so interrupted stamp writes repair in-place.
-    return Promise.all([fs.hashFile(sourceEntry), fs.hashFile(currentEntry)])
-      .then(([sourceDigest, existingDigest]) => sourceDigest === existingDigest)
-      .catch(() => false);
-  };
-  if (await sameExecutableBytes()) {
+  // Verify byte equality independent of `.version` so interrupted stamp writes repair in-place.
+  if (
+    existingEntryStats !== undefined &&
+    (await executablesMatch(sourceEntry, sourceStats, currentEntry, existingEntryStats, fs))
+  ) {
     const stampChanged = recordedVersion !== version;
     if (stampChanged) {
       await fs.replaceFile(versionFile, `${version}\n`);
@@ -565,13 +665,32 @@ export async function recordUnitReloadPending(
     !suspendPrune &&
     options?.clearOnStableStart === true &&
     (!existing.pending || existing.clearOnStableStart);
+  const generation = NodeCrypto.randomUUID();
   await replaceFileDurably(
     markerPath,
-    `${JSON.stringify({ previousPrograms: merged, suspendPrune, clearOnStableStart }, null, 2)}\n`,
+    `${JSON.stringify({ previousPrograms: merged, suspendPrune, clearOnStableStart, generation }, null, 2)}\n`,
   );
 }
 
-export async function clearUnitReloadPending(baseDir: string): Promise<void> {
+/** Reads the exact raw contents of `.unit-reload-pending` (`undefined` when absent). */
+export async function readUnitReloadPendingSnapshot(baseDir: string): Promise<string | undefined> {
+  try {
+    return await NodeFSP.readFile(unitReloadPendingPath(baseDir), "utf8");
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code ?? "";
+    if (code === "ENOENT" || code === "ENOTDIR") return undefined;
+    throw error;
+  }
+}
+
+export async function clearUnitReloadPending(
+  baseDir: string,
+  options?: { readonly expectedSnapshot?: string },
+): Promise<void> {
+  if (options?.expectedSnapshot !== undefined) {
+    const current = await readUnitReloadPendingSnapshot(baseDir);
+    if (current === undefined || current !== options.expectedSnapshot) return;
+  }
   await NodeFSP.rm(unitReloadPendingPath(baseDir), { force: true });
 }
 
@@ -649,21 +768,36 @@ export async function findWorkingFallbackLauncherVersion(
   baseDir: string,
   failedRecord: FailedLauncherRecord,
   runtimeExists: (baseDir: string, version: string) => Promise<boolean>,
+  options?: {
+    readonly probe?: (version: string) => Promise<boolean>;
+    readonly readdir?: (dir: string) => Promise<ReadonlyArray<string>>;
+  },
 ): Promise<string | undefined> {
+  const isEligible = async (version: string): Promise<boolean> => {
+    if (!(await runtimeExists(baseDir, version))) return false;
+    return options?.probe === undefined ? true : await options.probe(version);
+  };
   if (
     failedRecord.fallbackVersion !== undefined &&
     failedRecord.fallbackVersion !== failedRecord.failedVersion &&
-    (await runtimeExists(baseDir, failedRecord.fallbackVersion))
+    (await isEligible(failedRecord.fallbackVersion))
   ) {
     return failedRecord.fallbackVersion;
   }
   const versionsDir = NodePath.join(baseDir, "runtime", "versions");
-  const entries = await NodeFSP.readdir(versionsDir).catch(() => [] as Array<string>);
+  let entries: ReadonlyArray<string>;
+  try {
+    entries = await (options?.readdir ?? ((dir: string) => NodeFSP.readdir(dir)))(versionsDir);
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code ?? "";
+    if (code === "ENOENT" || code === "ENOTDIR") return undefined;
+    throw error;
+  }
   const candidates = entries
     .filter((entry) => isExactServiceVersion(entry) && entry !== failedRecord.failedVersion)
     .toSorted((left, right) => compareExactServiceVersions(right, left));
   for (const candidate of candidates) {
-    if (await runtimeExists(baseDir, candidate)) return candidate;
+    if (await isEligible(candidate)) return candidate;
   }
   return undefined;
 }
@@ -817,13 +951,17 @@ export async function reconcileInstalledServiceUnit(
       currentVersion: string | undefined,
       platform: NodeJS.Platform,
     ): Promise<boolean> => {
-      if (failedRecord === undefined || currentVersion !== failedRecord.failedVersion) {
+      if (
+        failedRecord === undefined ||
+        (currentVersion !== failedRecord.failedVersion && currentVersion !== undefined)
+      ) {
         return false;
       }
       const fallback = await findWorkingFallbackLauncherVersion(
         input.baseDir,
         failedRecord,
         input.runtimeExists,
+        ...(input.probeLauncher === undefined ? [] : [{ probe: input.probeLauncher }]),
       );
       if (fallback === undefined) {
         input.log(
@@ -851,7 +989,10 @@ export async function reconcileInstalledServiceUnit(
       options?: { readonly forceProbe?: boolean; readonly skipProbe?: boolean },
     ) => {
       const effectiveCurrent =
-        currentVersion ?? (await readServiceCurrentVersion(input.baseDir).catch(() => undefined));
+        currentVersion ??
+        (await readVerifiedServiceCurrentVersion(input.baseDir, {
+          targetPlatform: platform,
+        }).catch(() => undefined));
       if (failedLauncher === targetVersion) {
         const pendingCurrent = await readCurrentUpdatePending(input.baseDir).catch(() => ({
           pending: false,
@@ -904,13 +1045,12 @@ export async function reconcileInstalledServiceUnit(
 
     if (unit === undefined) {
       if (input.legacyMigrationOnly === true) return;
-      const currentVersion = await readServiceCurrentVersion(input.baseDir).catch(() => undefined);
+      const hostPlatform = input.targetPlatform ?? (isWindowsFs() ? "win32" : "linux");
+      const currentVersion = await readVerifiedServiceCurrentVersion(input.baseDir, {
+        targetPlatform: hostPlatform,
+      }).catch(() => undefined);
       if (await keepNewerExisting(currentVersion)) return;
-      await publishCurrent(
-        input.version,
-        input.targetPlatform ?? (isWindowsFs() ? "win32" : "linux"),
-        currentVersion,
-      );
+      await publishCurrent(input.version, hostPlatform, currentVersion);
       return;
     }
 
@@ -957,6 +1097,7 @@ export async function reconcileInstalledServiceUnit(
             input.baseDir,
             failedRecord,
             input.runtimeExists,
+            ...(input.probeLauncher === undefined ? [] : [{ probe: input.probeLauncher }]),
           ));
       } else {
         targetVersion = input.version;
@@ -1004,9 +1145,27 @@ export async function reconcileInstalledServiceUnit(
       return;
     }
 
-    if (input.legacyMigrationOnly === true) return;
+    if (input.legacyMigrationOnly === true) {
+      // Retry manager registration/reload only when an earlier legacy migration rewrote the unit
+      // file before failing to reload it; never touch runtime/current or install() markers here.
+      const reloadState = await readUnitReloadPending(input.baseDir).catch(() => ({
+        pending: false,
+        programs: [] as ReadonlyArray<string>,
+        suspendPrune: false,
+        clearOnStableStart: false,
+      }));
+      if (reloadState.pending && reloadState.clearOnStableStart && !reloadState.suspendPrune) {
+        const reloaded = (await unit.reload()) !== false;
+        if (reloaded) {
+          await clearUnitReloadPending(input.baseDir).catch(() => undefined);
+        }
+      }
+      return;
+    }
 
-    const currentVersion = await readServiceCurrentVersion(input.baseDir).catch(() => undefined);
+    const currentVersion = await readVerifiedServiceCurrentVersion(input.baseDir, {
+      targetPlatform: unitPlatform,
+    }).catch(() => undefined);
     if (!(await keepNewerExisting(currentVersion))) {
       await publishCurrent(input.version, unitPlatform, currentVersion);
     }

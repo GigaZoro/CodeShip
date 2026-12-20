@@ -14,7 +14,8 @@ false deferrals. When Windows keeps a different running `t3.exe` locked, callers
 unlocked restart or handoff. On startup and after updates commit or roll back, the launcher owns
 `runtime/current` and unit reconciliation (probing any replacement launcher first); on server
 activation, `reconcileBootServiceUnitOnStart` runs only as a probe-gated compatibility migration for
-legacy version-pinned units left by older launchers and never mutates an already-stable unit.
+legacy version-pinned units left by older launchers (retrying an incomplete compatibility reload,
+never mutating an already-stable unit or publishing `runtime/current`).
 Reconciliation honors `.failed-launcher` (persisting the working fallback version so external and
 in-service restarts repair `runtime/current` before activation and `t3 service install` requires a
 passing launcher probe before clearing a recorded failure), migrates validated single-command legacy
@@ -26,9 +27,9 @@ foreign unit paths. Runtime completeness checks share `pinnedRuntimeExists` (reg
 plus matching `.install-complete` sentinel). Before rewriting a unit file, callers run the shared
 conservative dependency analyzer (covering invocations and configured `PATH` entries) and durably
 record `.unit-reload-pending` (preserving `suspendPrune` for opaque wrappers and setting
-`clearOnStableStart` only for pure legacy-to-stable migrations), clearing it after a real manager
-reload or activation—or, for launchd legacy migrations only, when `process.argv0` proves launchd
-started `runtime/current/t3`. Runtime pruning validates `service-state.json`, `runtime/current`,
+`clearOnStableStart` only for pure legacy-to-stable migrations), clearing only the marker generation
+covered by a real manager reload or activation—or, for launchd legacy migrations only, when
+`process.argv0` proves launchd started `runtime/current/t3`. Runtime pruning validates `service-state.json`, `runtime/current`,
 `.failed-launcher` (and its recovery fallback), `.unit-reload-pending`, and every command invocation
 and `PATH` entry of the unit file under the cross-process selection leases before renaming unused
 versions, protecting both exact version directories and their descendants and suspending pruning

@@ -40,6 +40,7 @@ import {
   readFailedLauncherRecord,
   readServiceCurrentVersion,
   readUnitReloadPending,
+  recordUnitReloadPending,
   serviceCurrentEntryPath,
   unitReloadPendingPath,
 } from "./serviceCurrentRuntime.ts";
@@ -1512,6 +1513,159 @@ it.layer(NodeServices.layer)("reconciling legacy service units after commit", (i
           failedVersion: committedVersion,
           fallbackVersion: oldVersion,
         });
+      }),
+  );
+
+  it.effect(
+    "retries interrupted Windows legacy task registration on the next activation without touching install markers",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const tempDir = yield* fs.makeTempDirectoryScoped({ prefix: "t3-reconcile-win-retry-" });
+        const baseDir = path.join(tempDir, "home");
+        const localAppData = path.join(tempDir, "AppData", "Local");
+        const unitPath = path.join(localAppData, "t3code", "t3code-task.xml");
+        const committedVersion = packageJson.version;
+        const versionDir = path.join(baseDir, "runtime", "versions", committedVersion);
+        yield* fs.makeDirectory(versionDir, { recursive: true });
+        yield* fs.writeFileString(path.join(versionDir, "t3.exe"), "committed-exe");
+        yield* fs.writeFileString(
+          path.join(versionDir, ".install-complete"),
+          `${committedVersion}\n`,
+        );
+        yield* fs.writeFileString(
+          path.join(baseDir, "runtime", SERVICE_STATE_FILE),
+          JSON.stringify({
+            protocol: SERVICE_LAUNCHER_PROTOCOL,
+            activeVersion: committedVersion,
+            update: {
+              id: "u-win-retry",
+              fromVersion: "0.0.1",
+              targetVersion: committedVersion,
+              status: "committed",
+            },
+          }),
+        );
+        yield* fs.makeDirectory(path.dirname(unitPath), { recursive: true });
+        const legacyXml = renderBootServiceTask(
+          {
+            program: [path.join(versionDir, "t3.exe"), "__service-launcher"],
+            baseDir,
+            logPath: path.join(baseDir, "userdata", "logs", "boot-service.log"),
+            unitPath,
+          },
+          {
+            userId: "PC\\theo",
+            homeDir: tempDir,
+            conhostPath: "C:\\Windows\\System32\\conhost.exe",
+          },
+        );
+        yield* fs.writeFile(unitPath, encodeServiceTask(legacyXml));
+
+        let registeredXml = legacyXml;
+        let createAttempts = 0;
+        const runner = ProcessRunner.ProcessRunner.of({
+          run: (input) =>
+            Effect.gen(function* () {
+              if (input.env?.[SERVICE_LAUNCHER_PROBE_ENV] === "1") {
+                return {
+                  stdout: `${SERVICE_LAUNCHER_PROBE_OK}\n`,
+                  stderr: "",
+                  code: ChildProcessSpawner.ExitCode(0),
+                  timedOut: false,
+                  stdoutTruncated: false,
+                  stderrTruncated: false,
+                  stdoutInvalidUtf8: false,
+                  stderrInvalidUtf8: false,
+                };
+              }
+              if (input.args[0] === "/Query") {
+                return {
+                  stdout: registeredXml,
+                  stderr: "",
+                  code: ChildProcessSpawner.ExitCode(0),
+                  timedOut: false,
+                  stdoutTruncated: false,
+                  stderrTruncated: false,
+                  stdoutInvalidUtf8: false,
+                  stderrInvalidUtf8: false,
+                };
+              }
+              if (input.args[0] === "/Create") {
+                createAttempts += 1;
+                if (createAttempts === 1) {
+                  return {
+                    stdout: "",
+                    stderr: "transient schtasks failure",
+                    code: ChildProcessSpawner.ExitCode(1),
+                    timedOut: false,
+                    stdoutTruncated: false,
+                    stderrTruncated: false,
+                    stdoutInvalidUtf8: false,
+                    stderrInvalidUtf8: false,
+                  };
+                }
+                const xmlIndex = input.args.indexOf("/XML");
+                const xmlFile = input.args[xmlIndex + 1];
+                if (xmlFile !== undefined) {
+                  registeredXml = decodeServiceUnit(yield* fs.readFile(xmlFile));
+                }
+              }
+              return {
+                stdout: "",
+                stderr: "",
+                code: ChildProcessSpawner.ExitCode(0),
+                timedOut: false,
+                stdoutTruncated: false,
+                stderrTruncated: false,
+                stdoutInvalidUtf8: false,
+                stderrInvalidUtf8: false,
+              };
+            }).pipe(Effect.orDie),
+        });
+        const envLayer = {
+          LOCALAPPDATA: localAppData,
+          USERDOMAIN: "PC",
+          USERNAME: "theo",
+          windir: "C:\\Windows",
+        };
+        const runReconcile = () =>
+          ServerSelfUpdate.reconcileBootServiceUnitOnStart({
+            baseDir,
+            version: committedVersion,
+          }).pipe(
+            Effect.provideService(HostProcess.Platform, "win32"),
+            Effect.provideService(HostProcess.HomeDirectory, tempDir),
+            Effect.provideService(HostProcess.Environment, envLayer),
+            Effect.provideService(ProcessRunner.ProcessRunner, runner),
+          );
+
+        // First activation rewrites XML to runtime/current/t3.exe, then fails /Create, leaving clearOnStableStart=true.
+        yield* runReconcile();
+        expect(createAttempts).toBe(1);
+        expect(bootServiceProgramOf(registeredXml)).toContain("versions");
+        expect(
+          (yield* Effect.promise(() => readUnitReloadPending(baseDir))).clearOnStableStart,
+        ).toBe(true);
+
+        // Second activation sees the incomplete compatibility migration and retries /Create, clearing the marker.
+        yield* runReconcile();
+        expect(createAttempts).toBe(2);
+        expect(bootServiceProgramOf(registeredXml)).toBe(
+          serviceCurrentEntryPath(baseDir, "win32", path),
+        );
+        expect((yield* Effect.promise(() => readUnitReloadPending(baseDir))).pending).toBe(false);
+
+        // A pending marker recorded by bootService.install() (clearOnStableStart=false) is NOT touched on activation.
+        yield* Effect.promise(() =>
+          recordUnitReloadPending(baseDir, [path.join(versionDir, "t3.exe")], {
+            clearOnStableStart: false,
+          }),
+        );
+        yield* runReconcile();
+        expect(createAttempts).toBe(2);
+        expect((yield* Effect.promise(() => readUnitReloadPending(baseDir))).pending).toBe(true);
       }),
   );
 });

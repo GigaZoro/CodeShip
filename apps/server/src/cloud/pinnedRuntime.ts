@@ -37,6 +37,7 @@ import {
   readFailedLauncherRecord,
   readServiceCurrentLinkVersion,
   readUnitReloadPending,
+  readVerifiedServiceCurrentVersion,
   serviceCurrentDir,
 } from "./serviceCurrentRuntime.ts";
 import {
@@ -50,6 +51,7 @@ import {
   parseServiceState,
   referencesPathOrDescendant,
   serviceUnitBaseDirOf,
+  serviceUnitEnvironmentIsUncertain,
   serviceUnitEnvironmentPathEntriesOf,
   serviceUnitInvocationsOf,
   serviceUnitProgramOf,
@@ -421,16 +423,11 @@ const validateInstalledRuntime = Effect.fn("cloud.pinned_runtime.validate_instal
     });
   for (let attempt = 0; attempt < 3; attempt++) {
     const current = yield* inspect(() => trackRuntimeDirectory(paths.versionDir));
-    const [entryExists, sentinel] = yield* Effect.all([
-      input.fs.exists(paths.entryPath),
-      readRuntimeSentinel(paths.sentinelPath),
-    ]).pipe(
-      Effect.mapError(
-        (cause) => new PinnedRuntimeInstallError({ step: "checking the pinned runtime", cause }),
-      ),
-    );
-    const complete =
-      entryExists && Option.isSome(sentinel) && sentinel.value.trim() === input.version;
+    const complete = yield* Effect.tryPromise({
+      try: () => pinnedRuntimeExists(input.baseDir, input.version, input.platform),
+      catch: (cause) =>
+        new PinnedRuntimeInstallError({ step: "checking the pinned runtime", cause }),
+    });
     if (complete && reportCacheHit) input.onProgress?.({ stage: "cached" });
     const result = complete
       ? yield* Effect.result(input.validate(paths))
@@ -619,18 +616,16 @@ const installPinnedRuntime = Effect.fn("cloud.pinned_runtime.ensure_installed")(
     const published = yield* fs.rename(stagingDir, paths.versionDir).pipe(
       Effect.as(true),
       Effect.catch((cause) =>
-        Effect.all([fs.exists(paths.entryPath), readRuntimeSentinel(paths.sentinelPath)]).pipe(
-          Effect.mapError(
-            (checkCause) =>
-              new PinnedRuntimeInstallError({
-                step: "checking a concurrently published pinned runtime",
-                cause: checkCause,
-              }),
-          ),
-          Effect.flatMap(([publishedEntryExists, publishedSentinel]) =>
-            publishedEntryExists &&
-            Option.isSome(publishedSentinel) &&
-            publishedSentinel.value.trim() === input.version
+        Effect.tryPromise({
+          try: () => pinnedRuntimeExists(input.baseDir, input.version, input.platform),
+          catch: (checkCause) =>
+            new PinnedRuntimeInstallError({
+              step: "checking a concurrently published pinned runtime",
+              cause: checkCause,
+            }),
+        }).pipe(
+          Effect.flatMap((concurrentlyPublished) =>
+            concurrentlyPublished
               ? Effect.succeed(false)
               : Effect.fail(
                   new PinnedRuntimeInstallError({
@@ -1008,13 +1003,17 @@ const launcherCandidates = Effect.fn("cloud.pinned_runtime.launcher_candidates")
  */
 export const repointPinnedRuntimeLaunchers = Effect.fn("cloud.pinned_runtime.repoint_launchers")(
   function* (input: { readonly baseDir: string; readonly version: string }) {
-    const fs = yield* FileSystem.FileSystem;
     const path = yield* Path.Path;
     const platform = yield* HostProcess.Platform;
     const { entryPath } = pinnedRuntimePaths(path, input.baseDir, input.version, platform);
     const moved: Array<string> = [];
-    // A server run from elsewhere, such as a checkout, has no runtime here to point them at.
-    if (!(yield* fs.exists(entryPath).pipe(Effect.orElseSucceed(() => false)))) return moved;
+    // A server run from elsewhere, such as a checkout, has no complete runtime here to point them at.
+    const runtimeReady = yield* Effect.tryPromise({
+      try: () => pinnedRuntimeExists(input.baseDir, input.version, platform),
+      catch: (cause) =>
+        new PinnedRuntimeInstallError({ step: "checking the pinned runtime", cause }),
+    }).pipe(Effect.orElseSucceed(() => false));
+    if (!runtimeReady) return moved;
     const versionsDir = pinnedRuntimeVersionsDir(path, input.baseDir);
     const { recorded, found } = yield* launcherCandidates(input.baseDir);
     for (const launcher of new Set([...recorded, ...found])) {
@@ -1261,6 +1260,8 @@ export const analyzeServiceUnitReferences = Effect.fn("cloud.pinned_runtime.anal
       serviceCurrentDir(realBaseDir, path),
     ];
 
+    const homeEnvUncertain = serviceUnitEnvironmentIsUncertain(input.unitText, "T3CODE_HOME");
+    const pathEnvUncertain = serviceUnitEnvironmentIsUncertain(input.unitText, "PATH");
     const unitBaseDir = serviceUnitBaseDirOf(input.unitText);
     const realUnitBaseDir =
       unitBaseDir === undefined
@@ -1269,6 +1270,7 @@ export const analyzeServiceUnitReferences = Effect.fn("cloud.pinned_runtime.anal
             .realPath(unitBaseDir)
             .pipe(Effect.orElseSucceed(() => path.resolve(unitBaseDir)));
     const unitServesOtherHome =
+      !homeEnvUncertain &&
       realUnitBaseDir !== undefined &&
       normalizeComparablePath(realUnitBaseDir, windows) !==
         normalizeComparablePath(realBaseDir, windows);
@@ -1277,7 +1279,7 @@ export const analyzeServiceUnitReferences = Effect.fn("cloud.pinned_runtime.anal
     const unitProgram = serviceUnitProgramOf(input.unitText);
     const allTokens = new Set<string>();
     const allExpanded: Array<string> = [];
-    let suspendPrune = !unitServesOtherHome && invocations.length === 0;
+    let suspendPrune = !unitServesOtherHome && (invocations.length === 0 || pathEnvUncertain);
 
     for (const invocation of invocations) {
       const expandedForInvocation: Array<string> = [];
@@ -1410,6 +1412,17 @@ const selectUnusedRuntimes = Effect.fn("cloud.pinned_runtime.select_unused")(fun
     if (Option.isNone(currentLinkVersion)) return;
     if (currentLinkVersion.value !== undefined) keep.add(currentLinkVersion.value);
 
+    const verifiedCurrentVersion = yield* Effect.tryPromise({
+      try: () => readVerifiedServiceCurrentVersion(input.baseDir, { targetPlatform: platform }),
+      catch: (cause) =>
+        new PinnedRuntimeInstallError({
+          step: "verifying the stable service launcher target",
+          cause,
+        }),
+    }).pipe(Effect.option);
+    if (Option.isNone(verifiedCurrentVersion)) return;
+    if (verifiedCurrentVersion.value !== undefined) keep.add(verifiedCurrentVersion.value);
+
     const stateText = yield* fs.readFileString(statePath).pipe(
       Effect.asSome,
       Effect.catch((error) =>
@@ -1438,10 +1451,25 @@ const selectUnusedRuntimes = Effect.fn("cloud.pinned_runtime.select_unused")(fun
     if (failedRecord.value !== undefined) {
       const record = failedRecord.value;
       if (record.fallbackVersion !== undefined) keep.add(record.fallbackVersion);
+      const services = yield* Effect.context<never>();
+      const runPromise = Effect.runPromiseWith(services);
       const recoveryFallback = yield* Effect.tryPromise({
         try: () =>
-          findWorkingFallbackLauncherVersion(input.baseDir, record, (dir, version) =>
-            pinnedRuntimeExists(dir, version, platform),
+          findWorkingFallbackLauncherVersion(
+            input.baseDir,
+            record,
+            (dir, version) => pinnedRuntimeExists(dir, version, platform, { throwOnIoError: true }),
+            {
+              readdir: (dir) =>
+                runPromise(
+                  fs.readDirectory(dir).pipe(
+                    Effect.catchIf(
+                      (error) => error.reason._tag === "NotFound",
+                      () => Effect.succeed([] as Array<string>),
+                    ),
+                  ),
+                ),
+            },
           ),
         catch: (cause) =>
           new PinnedRuntimeInstallError({

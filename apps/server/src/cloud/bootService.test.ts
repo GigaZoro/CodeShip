@@ -270,8 +270,8 @@ const makeHarness = Effect.fn("test.make_boot_service_harness")(function* (
     launcher?: { readonly close: () => void };
     /** Optional hook invoked after each manager command executes. */
     onCommand?: (command: string) => Effect.Effect<void>;
-    /** Controls `T3_SERVICE_LAUNCHER_PROBE=1` probe verification in `install()`. */
-    launcherProbeOk?: boolean;
+    /** Controls `T3_SERVICE_LAUNCHER_PROBE=1` probe verification in `install()` and `restart()`. */
+    launcherProbeOk?: boolean | ((command: string) => boolean);
     /** Task Scheduler's own copy of the task. */
     task?: { xml: string; enabled: boolean };
   } = {
@@ -370,11 +370,15 @@ const makeHarness = Effect.fn("test.make_boot_service_harness")(function* (
         yield* fs.writeFileString(statePath, control.stateAfterStop);
       }
       const isLauncherProbe = input.env?.[SERVICE_LAUNCHER_PROBE_ENV] === "1";
+      const launcherProbePassed =
+        typeof control.launcherProbeOk === "function"
+          ? control.launcherProbeOk(input.command)
+          : control.launcherProbeOk !== false;
       return {
         stdout: isLauncherProbe
-          ? control.launcherProbeOk === false
-            ? ""
-            : `${SERVICE_LAUNCHER_PROBE_OK}\n`
+          ? launcherProbePassed
+            ? `${SERVICE_LAUNCHER_PROBE_OK}\n`
+            : ""
           : input.command === "busctl"
             ? JSON.stringify({
                 type: "as",
@@ -445,7 +449,7 @@ const makeHarness = Effect.fn("test.make_boot_service_harness")(function* (
     Effect.gen(function* () {
       const paths = pinnedRuntimePaths(path, serviceBaseDir, cliVersion, platform);
       yield* fs.makeDirectory(path.dirname(paths.entryPath), { recursive: true });
-      yield* fs.writeFileString(paths.entryPath, "#!/bin/sh\n");
+      yield* fs.writeFileString(paths.entryPath, `#!/bin/sh\n# ${cliVersion}\n`);
       yield* fs.writeFileString(paths.sentinelPath, `${cliVersion}\n`);
       return yield* BootService.make({
         baseDir: serviceBaseDir,
@@ -1817,6 +1821,60 @@ process.disconnect();
         expect(yield* inside.restart).toBe("queued");
         expect(yield* Effect.promise(() => readServiceCurrentVersion(baseDir))).toBe("1.2.3");
         expect(yield* fs.exists(failedLauncherPath(baseDir, path))).toBe(true);
+
+        // Missing runtime/current still probes target before publishing and falls back to a probed working version.
+        yield* fs.remove(failedLauncherPath(baseDir, path), { force: true });
+        yield* fs.remove(serviceCurrentDir(baseDir, path), { recursive: true, force: true });
+        control.launcherProbeOk = (command) => !command.includes("1.2.4");
+        expect(yield* inside.restart).toBe("queued");
+        expect(yield* Effect.promise(() => readServiceCurrentVersion(baseDir))).toBe("1.2.3");
+        expect(yield* fs.exists(failedLauncherPath(baseDir, path))).toBe(true);
+
+        // Legacy .failed-launcher without fallbackVersion probes inferred candidates and skips broken 1.2.5.
+        const version125 = path.join(baseDir, "runtime", "versions", "1.2.5");
+        yield* fs.makeDirectory(version125, { recursive: true });
+        yield* fs.writeFileString(path.join(version125, "t3"), "v1.2.5");
+        yield* fs.writeFileString(path.join(version125, ".install-complete"), "1.2.5\n");
+        yield* fs.writeFileString(failedLauncherPath(baseDir, path), "1.2.4\n");
+        yield* Effect.promise(() =>
+          pointServiceCurrentRuntime(baseDir, "1.2.4", { targetPlatform: "linux" }),
+        );
+        control.launcherProbeOk = (command) =>
+          !command.includes("1.2.4") && !command.includes("1.2.5");
+        expect(yield* outside.restart).toBe("restarted");
+        expect(yield* Effect.promise(() => readServiceCurrentVersion(baseDir))).toBe("1.2.3");
+      }),
+  );
+
+  it.effect(
+    "preserves a newer .unit-reload-pending marker created concurrently during restart activation",
+    () =>
+      Effect.gen(function* () {
+        const { service, fs, baseDir, control } = yield* makeHarness("linux");
+        const path = yield* Path.Path;
+        const plan = yield* service.install();
+        const helper = path.join(baseDir, "runtime", "versions", "1.0.0", "helper");
+
+        let interleaved = false;
+        control.onCommand = (command) =>
+          command === "systemctl --user daemon-reload" && !interleaved
+            ? Effect.gen(function* () {
+                interleaved = true;
+                const unitWithHelper = (yield* fs.readFileString(plan.unitPath)).replace(
+                  "ExecStart=",
+                  `ExecStartPre=${helper}\nExecStart=`,
+                );
+                yield* fs.writeFileString(plan.unitPath, unitWithHelper);
+                yield* service.install({ start: false });
+              }).pipe(Effect.orDie)
+            : Effect.void;
+
+        expect(yield* service.restart).toBe("restarted");
+        expect(interleaved).toBe(true);
+        const marker = yield* Effect.promise(() => readUnitReloadPending(baseDir));
+        expect(marker.pending).toBe(true);
+        expect(marker.clearOnStableStart).toBe(false);
+        expect(marker.programs).toContain(helper);
       }),
   );
 
@@ -1845,17 +1903,24 @@ process.disconnect();
 
   it.effect("rejects a directory named t3 as an incomplete runtime in install and status", () =>
     Effect.gen(function* () {
-      const { service, fs, baseDir, makeService } = yield* makeHarness("linux");
+      const { service, fs, baseDir, control, makeService } = yield* makeHarness("linux");
       const path = yield* Path.Path;
       yield* service.install();
 
+      // Replace 1.2.4/t3 with a directory right before install() acquires the selection leases,
+      // proving install()'s lock-held pinnedRuntimeExists check rejects non-regular entries.
       const broken = yield* makeService(undefined, "1.2.4");
       const brokenEntry = path.join(baseDir, "runtime", "versions", "1.2.4", "t3");
-      yield* fs.remove(brokenEntry, { recursive: true, force: true });
-      yield* fs.makeDirectory(brokenEntry, { recursive: true });
-      expect((yield* broken.install({ start: false }).pipe(Effect.flip))._tag).toBe(
-        "BootServiceInstallError",
-      );
+      control.onCommand = (command) =>
+        command === "systemctl --user stop t3code.service"
+          ? fs
+              .remove(brokenEntry, { recursive: true, force: true })
+              .pipe(
+                Effect.andThen(fs.makeDirectory(brokenEntry, { recursive: true })),
+                Effect.orDie,
+              )
+          : Effect.void;
+      expect((yield* broken.install().pipe(Effect.flip))._tag).toBe("BootServiceInstallError");
 
       const currentEntry = path.join(baseDir, "runtime", "versions", "1.2.3", "t3");
       yield* fs.remove(currentEntry);
@@ -2088,6 +2153,23 @@ it.layer(NodeServices.layer)("Task Scheduler boot service", (it) => {
         );
         holdLauncherLock();
         expect(yield* updated.restart).toBe("restarted");
+        expect(yield* Effect.promise(() => readServiceCurrentVersion(baseDir))).toBe("1.2.3");
+
+        // Interrupted Windows stamp: current/t3.exe holds failed 1.2.4 bytes while .version still says 1.2.3.
+        // Status must report restart-pending, and Windows handoff must replace the failed bytes with 1.2.3 before /Run.
+        yield* Effect.promise(() =>
+          pointServiceCurrentRuntime(baseDir, "1.2.4", { targetPlatform: "win32" }),
+        );
+        yield* fs.writeFileString(path.join(baseDir, "runtime", "current", ".version"), "1.2.3\n");
+        holdLauncherLock();
+        expect(yield* updated.status).toMatchObject({
+          current: false,
+          problems: ["restart-pending"],
+        });
+        expect(yield* inside.restart).toBe("queued");
+        expect(yield* fs.readFileString(serviceCurrentEntryPath(baseDir, "win32", path))).toBe(
+          yield* fs.readFileString(path.join(baseDir, "runtime", "versions", "1.2.3", "t3.exe")),
+        );
         expect(yield* Effect.promise(() => readServiceCurrentVersion(baseDir))).toBe("1.2.3");
 
         // Deferred install of failed 1.2.4 must fail the launcher probe, leaving 1.2.3 current and .failed-launcher intact.

@@ -44,8 +44,38 @@ const unquoteSystemdValue = (raw: string) =>
     : raw
   ).replaceAll("%%", "%");
 
-const unescapeXmlText = (value: string) =>
-  value.replaceAll("&lt;", "<").replaceAll("&gt;", ">").replaceAll("&amp;", "&");
+const unescapeXmlText = (value: string): string =>
+  value.replace(
+    /&(?:#x([0-9a-fA-F]+)|#([0-9]+)|([a-zA-Z]+));/g,
+    (match, hex: string | undefined, dec: string | undefined, named: string | undefined) => {
+      if (hex !== undefined) {
+        const code = Number.parseInt(hex, 16);
+        return Number.isFinite(code) && code >= 0 && code <= 0x10ffff
+          ? String.fromCodePoint(code)
+          : match;
+      }
+      if (dec !== undefined) {
+        const code = Number.parseInt(dec, 10);
+        return Number.isFinite(code) && code >= 0 && code <= 0x10ffff
+          ? String.fromCodePoint(code)
+          : match;
+      }
+      switch (named) {
+        case "lt":
+          return "<";
+        case "gt":
+          return ">";
+        case "amp":
+          return "&";
+        case "quot":
+          return '"';
+        case "apos":
+          return "'";
+        default:
+          return match;
+      }
+    },
+  );
 
 const escapeXmlText = (value: string) =>
   value.replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;");
@@ -258,9 +288,74 @@ interface SystemdWord {
   readonly raw: string;
   readonly value: string;
   readonly index: number;
+  readonly uncertain: boolean;
 }
 
-/** Parses whitespace-separated systemd words, handling full or embedded quotes and escapes. */
+function decodeSystemdEscape(
+  rawValue: string,
+  index: number,
+): { readonly text: string; readonly length: number; readonly uncertain: boolean } {
+  if (index + 1 >= rawValue.length) {
+    return { text: "\\", length: 1, uncertain: true };
+  }
+  const next = rawValue[index + 1] ?? "";
+  switch (next) {
+    case "a":
+      return { text: "\x07", length: 2, uncertain: false };
+    case "b":
+      return { text: "\b", length: 2, uncertain: false };
+    case "f":
+      return { text: "\f", length: 2, uncertain: false };
+    case "n":
+      return { text: "\n", length: 2, uncertain: false };
+    case "r":
+      return { text: "\r", length: 2, uncertain: false };
+    case "t":
+      return { text: "\t", length: 2, uncertain: false };
+    case "v":
+      return { text: "\v", length: 2, uncertain: false };
+    case "s":
+    case " ":
+      return { text: " ", length: 2, uncertain: false };
+    case "\\":
+    case '"':
+    case "'":
+      return { text: next, length: 2, uncertain: false };
+    case "x": {
+      const hex = rawValue.slice(index + 2, index + 4);
+      if (/^[0-9a-fA-F]{2}$/.test(hex)) {
+        return { text: String.fromCharCode(Number.parseInt(hex, 16)), length: 4, uncertain: false };
+      }
+      return { text: rawValue.slice(index, index + 2), length: 2, uncertain: true };
+    }
+    case "u": {
+      const hex = rawValue.slice(index + 2, index + 6);
+      if (/^[0-9a-fA-F]{4}$/.test(hex)) {
+        return { text: String.fromCharCode(Number.parseInt(hex, 16)), length: 6, uncertain: false };
+      }
+      return { text: rawValue.slice(index, index + 2), length: 2, uncertain: true };
+    }
+    case "U": {
+      const hex = rawValue.slice(index + 2, index + 10);
+      if (/^[0-9a-fA-F]{8}$/.test(hex)) {
+        const code = Number.parseInt(hex, 16);
+        if (code <= 0x10ffff) {
+          return { text: String.fromCodePoint(code), length: 10, uncertain: false };
+        }
+      }
+      return { text: rawValue.slice(index, index + 2), length: 2, uncertain: true };
+    }
+    default: {
+      const oct = rawValue.slice(index + 1, index + 4);
+      if (/^[0-7]{3}$/.test(oct)) {
+        return { text: String.fromCharCode(Number.parseInt(oct, 8)), length: 4, uncertain: false };
+      }
+      return { text: rawValue.slice(index, index + 2), length: 2, uncertain: true };
+    }
+  }
+}
+
+/** Parses whitespace-separated systemd words with quotes, C-style escapes, and specifier checks. */
 function parseSystemdWords(rawValue: string): ReadonlyArray<SystemdWord> {
   const words: Array<SystemdWord> = [];
   let i = 0;
@@ -270,13 +365,15 @@ function parseSystemdWords(rawValue: string): ReadonlyArray<SystemdWord> {
     const start = i;
     let value = "";
     let quote: '"' | "'" | null = null;
+    let uncertain = false;
     while (i < rawValue.length) {
       const ch = rawValue[i] ?? "";
       if (quote !== null) {
-        if (ch === "\\" && i + 1 < rawValue.length) {
-          const next = rawValue[i + 1] ?? "";
-          value += next === quote || next === "\\" ? next : `\\${next}`;
-          i += 2;
+        if (ch === "\\") {
+          const decoded = decodeSystemdEscape(rawValue, i);
+          value += decoded.text;
+          if (decoded.uncertain) uncertain = true;
+          i += decoded.length;
           continue;
         }
         if (ch === quote) {
@@ -294,18 +391,24 @@ function parseSystemdWords(rawValue: string): ReadonlyArray<SystemdWord> {
         i += 1;
         continue;
       }
-      if (ch === "\\" && i + 1 < rawValue.length) {
-        value += rawValue[i + 1] ?? "";
-        i += 2;
+      if (ch === "\\") {
+        const decoded = decodeSystemdEscape(rawValue, i);
+        value += decoded.text;
+        if (decoded.uncertain) uncertain = true;
+        i += decoded.length;
         continue;
       }
       value += ch;
       i += 1;
     }
+    if (quote !== null || value.replaceAll("%%", "").includes("%")) {
+      uncertain = true;
+    }
     words.push({
       raw: rawValue.slice(start, i),
       value: value.replaceAll("%%", "%"),
       index: start,
+      uncertain,
     });
   }
   return words;
@@ -359,30 +462,61 @@ export const disabledServiceTask = (taskXml: string): string =>
     ? taskXml
     : taskXml.replace("  </Settings>", "    <Enabled>false</Enabled>\n  </Settings>");
 
+function parseSystemdEnvironmentValue(
+  contents: string,
+  name: "T3CODE_HOME" | "T3CODE_INSTALL_BIN_DIR" | "PATH",
+): { readonly found: boolean; readonly value: string | undefined; readonly uncertain: boolean } {
+  let value: string | undefined;
+  let hasEnv = false;
+  let hasEnvironmentFile = false;
+  let uncertain = false;
+  let sawUncertainWord = false;
+  for (const directive of parseSystemdDirectives(contents)) {
+    if (!isServiceSection(directive.section)) continue;
+    if (directive.key === "EnvironmentFile") {
+      hasEnvironmentFile = true;
+      continue;
+    }
+    if (directive.key !== "Environment") continue;
+    hasEnv = true;
+    if (directive.rawValue === "") {
+      value = undefined;
+      uncertain = false;
+      continue;
+    }
+    for (const word of parseSystemdWords(directive.rawValue)) {
+      if (word.uncertain) sawUncertainWord = true;
+      const eq = word.value.indexOf("=");
+      if (eq <= 0) continue;
+      if (word.value.slice(0, eq) === name) {
+        value = word.value.slice(eq + 1);
+        uncertain = word.uncertain;
+      }
+    }
+  }
+  return {
+    found: hasEnv && value !== undefined,
+    value,
+    uncertain: hasEnvironmentFile || uncertain || (value === undefined && sawUncertainWord),
+  };
+}
+
 export function serviceUnitEnvironmentValueOf(
   contents: string,
   name: "T3CODE_HOME" | "T3CODE_INSTALL_BIN_DIR" | "PATH",
 ): string | undefined {
-  let systemdFound: string | undefined;
-  let hasSystemdEnv = false;
-  for (const directive of parseSystemdDirectives(contents)) {
-    if (!isServiceSection(directive.section) || directive.key !== "Environment") continue;
-    hasSystemdEnv = true;
-    if (directive.rawValue === "") {
-      systemdFound = undefined;
-      continue;
-    }
-    for (const word of parseSystemdWords(directive.rawValue)) {
-      const eq = word.value.indexOf("=");
-      if (eq <= 0) continue;
-      if (word.value.slice(0, eq) === name) {
-        systemdFound = word.value.slice(eq + 1);
-      }
-    }
-  }
-  if (hasSystemdEnv && systemdFound !== undefined) return systemdFound;
+  const systemd = parseSystemdEnvironmentValue(contents, name);
+  if (systemd.found) return systemd.value;
   const plist = new RegExp(`<key>${name}</key>\\s*<string>([^<]*)</string>`).exec(contents)?.[1];
   return plist === undefined ? undefined : unescapeXmlText(plist);
+}
+
+/** Whether systemd environment directives leave `name` ambiguous (escapes, specifiers, or EnvironmentFile). */
+export function serviceUnitEnvironmentIsUncertain(
+  contents: string,
+  name: "T3CODE_HOME" | "PATH",
+): boolean {
+  return parseSystemdEnvironmentValue(contents, name).uncertain;
 }
 
 /** Directories listed on the unit's configured `PATH` environment variable (systemd or launchd). */
@@ -609,6 +743,9 @@ export function migrateServiceUnitToCurrent(
       tokens.length !== 2 ||
       first === undefined ||
       second === undefined ||
+      first.uncertain ||
+      second.uncertain ||
+      serviceUnitEnvironmentIsUncertain(contents, "T3CODE_HOME") ||
       second.value !== "__service-launcher"
     ) {
       return undefined;
@@ -694,29 +831,42 @@ export function migrateServiceUnitToCurrent(
     rewritten = rewritten.replace(
       /(<key>PATH<\/key>\s*<string>)([^<]*)(<\/string>)/,
       (full, prefix: string, rawPath: string, suffix: string) => {
-        const entries = unescapeXmlText(rawPath).split(":");
+        const rawEntries = rawPath.split(":");
         let changed = false;
-        const mapped = entries.map((entry) => {
-          const parsedEntry = /^(.*)\/runtime\/versions\/([^/]+)\/?$/.exec(entry);
-          if (parsedEntry === null) return entry;
-          const [, entryRawHome = "", entryVersion = ""] = parsedEntry;
-          const entryHome = entryRawHome === "" ? "/" : entryRawHome;
-          if (!isExactServiceVersion(entryVersion)) return entry;
-          const entryCandidates = [entryHome];
-          if (options.canonicalizeDir !== undefined) {
-            entryCandidates.push(options.canonicalizeDir(entryHome));
+        const seenDecoded = new Set<string>();
+        const nextRawEntries: Array<string> = [];
+        for (const rawEntry of rawEntries) {
+          const decodedEntry = unescapeXmlText(rawEntry);
+          const parsedEntry = /^(.*)\/runtime\/versions\/([^/]+)\/?$/.exec(decodedEntry);
+          let outRaw = rawEntry;
+          let outDecoded = decodedEntry;
+          if (parsedEntry !== null) {
+            const [, entryRawHome = "", entryVersion = ""] = parsedEntry;
+            const entryHome = entryRawHome === "" ? "/" : entryRawHome;
+            if (isExactServiceVersion(entryVersion)) {
+              const entryCandidates = [entryHome];
+              if (options.canonicalizeDir !== undefined) {
+                entryCandidates.push(options.canonicalizeDir(entryHome));
+              }
+              if (
+                entryCandidates.some((dir) =>
+                  comparableOwned.has(normalizeComparablePath(dir, false)),
+                )
+              ) {
+                changed = true;
+                previousReferences.push(decodedEntry);
+                outRaw = escapeXmlText(currentDir);
+                outDecoded = currentDir;
+              }
+            }
           }
-          if (
-            !entryCandidates.some((dir) => comparableOwned.has(normalizeComparablePath(dir, false)))
-          ) {
-            return entry;
+          if (!seenDecoded.has(outDecoded)) {
+            seenDecoded.add(outDecoded);
+            nextRawEntries.push(outRaw);
           }
-          changed = true;
-          previousReferences.push(entry);
-          return currentDir;
-        });
+        }
         if (!changed) return full;
-        return `${prefix}${escapeXmlText(Array.from(new Set(mapped)).join(":"))}${suffix}`;
+        return `${prefix}${nextRawEntries.join(":")}${suffix}`;
       },
     );
   }
