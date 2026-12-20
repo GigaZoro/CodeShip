@@ -1,7 +1,6 @@
 // @effect-diagnostics nodeBuiltinImport:off
 // @effect-diagnostics globalTimers:off
 // The launcher must survive unloadable server versions; use Node built-ins without Effect.
-import { readRegularFileUtf8 } from "@t3tools/shared/regularFile";
 import * as NodeChildProcess from "node:child_process";
 import * as NodeCrypto from "node:crypto";
 import * as NodeFS from "node:fs";
@@ -13,6 +12,7 @@ import * as NodeUtil from "node:util";
 import packageJson from "../package.json" with { type: "json" };
 import { isProcessAlive } from "@t3tools/shared/processProbe";
 import {
+  pinnedRuntimeExists,
   readFailedLauncherRecord,
   reconcileInstalledServiceUnit,
   recordFailedLauncher,
@@ -930,16 +930,8 @@ export async function writeServiceState(filePath: string, state: ServiceState): 
 }
 
 async function runtimeExists(baseDir: string, version: string): Promise<boolean> {
-  const paths = runtimePaths(baseDir, version);
-  try {
-    const [entry, sentinel] = await Promise.all([
-      NodeFSP.stat(paths.entryPath),
-      readRegularFileUtf8(paths.sentinelPath),
-    ]);
-    return entry.isFile() && sentinel.trim() === version;
-  } catch {
-    return false;
-  }
+  // oxlint-disable-next-line t3code/no-global-process-runtime -- Standalone launcher has no Effect runtime.
+  return pinnedRuntimeExists(baseDir, version, process.platform);
 }
 
 function terminalUpdate<S extends TerminalStatus>(input: {
@@ -1423,7 +1415,9 @@ export class Launcher {
   }
 
   #preferredLauncherVersion(activeVersion: string): string {
-    return this.#launcherVersion !== undefined && this.#blockedLauncherVersion === activeVersion
+    if (this.#launcherVersion === undefined) return activeVersion;
+    return this.#blockedLauncherVersion === activeVersion ||
+      compareExactServiceVersions(activeVersion, this.#launcherVersion) <= 0
       ? this.#launcherVersion
       : activeVersion;
   }
@@ -1708,11 +1702,7 @@ export class Launcher {
     } finally {
       await discardDatabaseBackup(this.#baseDir, committed.id).catch(() => undefined);
       if (!deferReconcileToHandOff || !replied) {
-        await this.#reconcileServiceUnit(
-          deferReconcileToHandOff
-            ? (this.#launcherVersion ?? committed.targetVersion)
-            : committed.targetVersion,
-        );
+        await this.#reconcileServiceUnit(this.#launcherVersion ?? committed.targetVersion);
       }
     }
     if (await this.#handOff(child)) return;
@@ -1771,7 +1761,7 @@ export class Launcher {
         await this.#reconcileServiceUnit(own, { allowCurrentDowngrade: true });
         return false;
       }
-      await this.#reconcileServiceUnit(target);
+      await this.#reconcileServiceUnit(target, { alreadyProbed: true });
       if (this.#ending) return true;
       if (active !== undefined && this.#child === active) {
         this.#child = null;
@@ -1838,13 +1828,17 @@ export class Launcher {
   // Selection is durable before this best-effort stable-launcher and unit reconciliation.
   async #reconcileServiceUnit(
     version: string,
-    options: { readonly allowCurrentDowngrade?: boolean } = {},
+    options: { readonly allowCurrentDowngrade?: boolean; readonly alreadyProbed?: boolean } = {},
   ): Promise<void> {
     const unit = this.#serviceUnit;
     try {
       // oxlint-disable-next-line t3code/no-global-process-runtime -- Standalone launcher has no Effect runtime.
       const hostPlatform = process.platform;
       const windowsSystemRoot = this.#environment.SystemRoot ?? this.#environment.windir;
+      const needsProbe =
+        this.#launcherVersion !== undefined &&
+        version !== this.#launcherVersion &&
+        options.alreadyProbed !== true;
       await reconcileInstalledServiceUnit({
         baseDir: this.#baseDir,
         version,
@@ -1864,6 +1858,12 @@ export class Launcher {
         targetPlatform: hostPlatform,
         ...(windowsSystemRoot === undefined ? {} : { windowsSystemRoot }),
         runtimeExists,
+        ...(needsProbe
+          ? {
+              probeLauncher: (candidate: string) =>
+                probeLauncher(runtimePaths(this.#baseDir, candidate).entryPath, this.#environment),
+            }
+          : {}),
         log: (line) => this.#log(line),
       });
     } catch (error) {

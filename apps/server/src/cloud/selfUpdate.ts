@@ -43,17 +43,18 @@ import {
   isUnpublishedRelease,
   pinnedRuntimePaths,
   prunePinnedRuntimes,
-  readRuntimeSentinel,
   repointPinnedRuntimeLaunchers,
 } from "./pinnedRuntime.ts";
 import { bootServiceUnitPath } from "./bootService.ts";
-import { reconcileInstalledServiceUnit } from "./serviceCurrentRuntime.ts";
+import { pinnedRuntimeExists, reconcileInstalledServiceUnit } from "./serviceCurrentRuntime.ts";
 import { runStagedServicePreflight } from "./servicePreflight.ts";
 import type { SupportedLauncherProtocol } from "./serviceProtocol.ts";
 import * as ServiceLauncherClient from "./serviceLauncherClient.ts";
 import {
   decodeServiceUnit,
   isExactServiceVersion,
+  SERVICE_LAUNCHER_PROBE_ENV,
+  SERVICE_LAUNCHER_PROBE_OK,
   serviceUnitInvocationTokensOf,
 } from "./serviceProtocol.ts";
 import { registerServiceTask, serviceTaskName } from "../serviceLauncher.ts";
@@ -219,15 +220,25 @@ export const reconcileBootServiceUnitOnStart = Effect.fn(
     // launchd retains its loaded job until bootout/bootstrap or restart.
     return false;
   };
-  const runtimeExists = async (baseDir: string, version: string): Promise<boolean> => {
-    const paths = pinnedRuntimePaths(path, baseDir, version, platform);
-    const [entryExists, sentinel] = await runPromise(
-      Effect.all([
-        fs.exists(paths.entryPath).pipe(Effect.orElseSucceed(() => false)),
-        readRuntimeSentinel(paths.sentinelPath),
-      ]),
+  const runtimeExists = (baseDir: string, version: string): Promise<boolean> =>
+    pinnedRuntimeExists(baseDir, version, platform);
+  const probeLauncher = async (version: string): Promise<boolean> => {
+    const entryPath = pinnedRuntimePaths(path, input.baseDir, version, platform).entryPath;
+    const result = await runPromise(
+      runner
+        .run({
+          command: entryPath,
+          args: ["__service-launcher", "--base-dir", input.baseDir],
+          env: { T3CODE_HOME: input.baseDir, [SERVICE_LAUNCHER_PROBE_ENV]: "1" },
+          timeout: Duration.seconds(30),
+        })
+        .pipe(Effect.option),
     );
-    return entryExists && Option.isSome(sentinel) && sentinel.value.trim() === version;
+    return (
+      Option.isSome(result) &&
+      result.value.code === 0 &&
+      result.value.stdout.includes(SERVICE_LAUNCHER_PROBE_OK)
+    );
   };
   const messages: Array<string> = [];
   const windowsSystemRoot = environment["SystemRoot"] ?? environment["windir"];
@@ -238,10 +249,12 @@ export const reconcileBootServiceUnitOnStart = Effect.fn(
         version: input.version,
         unit: { path: unitPath, reload },
         lockStateFirst: true,
+        legacyMigrationOnly: true,
         allowLocked: platform === "win32",
         targetPlatform: platform,
         ...(windowsSystemRoot === undefined ? {} : { windowsSystemRoot }),
         runtimeExists,
+        probeLauncher,
         log: (line) => {
           messages.push(line.trim());
         },

@@ -32,6 +32,9 @@ import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as ProcessRunner from "../processRunner.ts";
 import { windowsPowerShellPath } from "@t3tools/shared/windowsSystem";
 import {
+  findWorkingFallbackLauncherVersion,
+  pinnedRuntimeExists,
+  readFailedLauncherRecord,
   readServiceCurrentLinkVersion,
   readUnitReloadPending,
   serviceCurrentDir,
@@ -40,11 +43,14 @@ import {
   compareExactServiceVersions,
   decodeServiceUnit,
   extractExactVersionsUnder,
+  haystackReferencesPathOrDescendant,
   isExactServiceVersion,
   normalizeComparablePath,
+  normalizeReferenceHaystack,
   parseServiceState,
   referencesPathOrDescendant,
   serviceUnitBaseDirOf,
+  serviceUnitEnvironmentPathEntriesOf,
   serviceUnitInvocationsOf,
   serviceUnitProgramOf,
   SERVICE_STATE_FILE,
@@ -1298,6 +1304,12 @@ export const analyzeServiceUnitReferences = Effect.fn("cloud.pinned_runtime.anal
       allExpanded.push(unitProgram);
       allExpanded.push(...(yield* expandReferenceTargets(unitProgram)));
     }
+    for (const pathEntry of serviceUnitEnvironmentPathEntriesOf(input.unitText)) {
+      if (allTokens.has(pathEntry)) continue;
+      allTokens.add(pathEntry);
+      allExpanded.push(pathEntry);
+      allExpanded.push(...(yield* expandReferenceTargets(pathEntry)));
+    }
     return {
       tokens: Array.from(allTokens),
       expanded: allExpanded,
@@ -1417,6 +1429,30 @@ const selectUnusedRuntimes = Effect.fn("cloud.pinned_runtime.select_unused")(fun
       }
     }
 
+    const failedRecord = yield* Effect.tryPromise({
+      try: () => readFailedLauncherRecord(input.baseDir),
+      catch: (cause) =>
+        new PinnedRuntimeInstallError({ step: "reading the failed launcher marker", cause }),
+    }).pipe(Effect.option);
+    if (Option.isNone(failedRecord)) return;
+    if (failedRecord.value !== undefined) {
+      const record = failedRecord.value;
+      if (record.fallbackVersion !== undefined) keep.add(record.fallbackVersion);
+      const recoveryFallback = yield* Effect.tryPromise({
+        try: () =>
+          findWorkingFallbackLauncherVersion(input.baseDir, record, (dir, version) =>
+            pinnedRuntimeExists(dir, version, platform),
+          ),
+        catch: (cause) =>
+          new PinnedRuntimeInstallError({
+            step: "resolving the fallback launcher during prune",
+            cause,
+          }),
+      }).pipe(Effect.option);
+      if (Option.isNone(recoveryFallback)) return;
+      if (recoveryFallback.value !== undefined) keep.add(recoveryFallback.value);
+    }
+
     const reloadPending = yield* Effect.tryPromise({
       try: () => readUnitReloadPending(input.baseDir),
       catch: (cause) =>
@@ -1471,15 +1507,17 @@ const selectUnusedRuntimes = Effect.fn("cloud.pinned_runtime.select_unused")(fun
       }
     }
 
-    const references = [executables.value, ...launcherTargets, ...lockedExpanded];
+    const normalizedReferences = [executables.value, ...launcherTargets, ...lockedExpanded].map(
+      (reference) => normalizeReferenceHaystack(reference, windows),
+    );
 
     for (const version of completed) {
       const versionDir = path.join(versionsDir, version);
       const candidateDirs = [versionDir, path.join(realVersionsDir, version)];
       if (
         keep.has(version) ||
-        references.some((reference) =>
-          candidateDirs.some((dir) => referencesPathOrDescendant(reference, dir, windows)),
+        normalizedReferences.some((haystack) =>
+          candidateDirs.some((dir) => haystackReferencesPathOrDescendant(haystack, dir, windows)),
         )
       ) {
         continue;

@@ -591,6 +591,7 @@ setInterval(() => {}, 1_000);
         pending: true,
         programs: [path.join(root, "runtime", "versions", "1.0.0", "t3")],
         suspendPrune: false,
+        clearOnStableStart: true,
       });
 
       // Verify real symlink invocation through `main()` uses `process.argv0` to clear `.unit-reload-pending`

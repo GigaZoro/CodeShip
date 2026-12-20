@@ -4,8 +4,9 @@
 
 A [stable launcher](../../apps/server/src/serviceLauncher.ts) owns the runtime selected by systemd,
 launchd, or Task Scheduler and is the only runtime writer of durable service state. Server children
-request updates over inherited IPC and never rewrite their service definition. Foreground CLI
-processes do not self-update.
+request updates over inherited IPC and do not rewrite stable service definitions (the only
+compatibility exception is one-time probe-gated migration of legacy version-pinned units left by
+older launchers). Foreground CLI processes do not self-update.
 
 Remote updates replace only the server child, not the launcher, so every existing background service
 lags behind after a launcher-protocol bump. Keep new server runtimes compatible with the previous

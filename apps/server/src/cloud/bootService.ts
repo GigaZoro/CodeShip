@@ -23,11 +23,13 @@ import {
   clearUnitReloadPending,
   failedLauncherPath,
   findWorkingFallbackLauncherVersion,
+  pinnedRuntimeExists,
   pointServiceCurrentRuntime,
   readCurrentUpdatePending,
   readFailedLauncherRecord,
   readServiceCurrentVersion,
   readUnitReloadPending,
+  recordFailedLauncher,
   recordUnitReloadPending,
   serviceCurrentDir,
   serviceCurrentEntryPath,
@@ -43,7 +45,6 @@ import {
 import {
   analyzeServiceUnitReferences,
   ensurePinnedRuntimeInstalled,
-  readRuntimeSentinel,
   launcherOwnsVersionsDir,
   pinnedRuntimeCommand,
   pinnedRuntimePaths,
@@ -1041,12 +1042,10 @@ export const make = Effect.fn("cloud.boot_service.make")(function* (input: {
   const runtimeIsComplete = Effect.fn("cloud.boot_service.runtime_is_complete")(function* (
     version: string,
   ) {
-    const versionPaths = pinnedRuntimePaths(path, input.baseDir, version, platform);
-    const [entryExists, sentinel] = yield* Effect.all([
-      fs.exists(versionPaths.entryPath).pipe(Effect.orElseSucceed(() => false)),
-      readRuntimeSentinel(versionPaths.sentinelPath),
-    ]);
-    return entryExists && Option.isSome(sentinel) && sentinel.value.trim() === version;
+    return yield* Effect.tryPromise({
+      try: () => pinnedRuntimeExists(input.baseDir, version, platform),
+      catch: (cause) => new BootServiceInstallError({ cause }),
+    }).pipe(Effect.orElseSucceed(() => false));
   });
 
   const probeServiceLauncher = Effect.fn("cloud.boot_service.probe_service_launcher")(function* (
@@ -1092,7 +1091,8 @@ export const make = Effect.fn("cloud.boot_service.make")(function* (input: {
         const activeVersion = Option.isSome(stateText)
           ? parseServiceState(stateText.value)?.activeVersion
           : undefined;
-        const targetVersion = activeVersion ?? pendingCurrent.version;
+        const targetVersion =
+          activeVersion ?? pendingCurrent.version ?? failedRecord?.failedVersion;
         if (targetVersion === undefined) return;
         if (failedRecord !== undefined && failedRecord.failedVersion === targetVersion) {
           if (pendingCurrent.pending && pendingCurrent.version === failedRecord.failedVersion) {
@@ -1106,12 +1106,10 @@ export const make = Effect.fn("cloud.boot_service.make")(function* (input: {
             catch: (cause) => new BootServiceInstallError({ cause }),
           }).pipe(Effect.orElseSucceed(() => undefined));
           if (currentVersion === failedRecord.failedVersion) {
-            const services = yield* Effect.context<never>();
-            const runPromise = Effect.runPromiseWith(services);
             const fallback = yield* Effect.tryPromise({
               try: () =>
-                findWorkingFallbackLauncherVersion(input.baseDir, failedRecord, (_dir, version) =>
-                  runPromise(runtimeIsComplete(version)),
+                findWorkingFallbackLauncherVersion(input.baseDir, failedRecord, (dir, version) =>
+                  pinnedRuntimeExists(dir, version, platform),
                 ),
               catch: (cause) => new BootServiceInstallError({ cause }),
             });
@@ -1145,6 +1143,43 @@ export const make = Effect.fn("cloud.boot_service.make")(function* (input: {
           return;
         }
         if (yield* runtimeIsComplete(targetVersion)) {
+          const currentVersion = yield* Effect.tryPromise({
+            try: () => readServiceCurrentVersion(input.baseDir),
+            catch: (cause) => new BootServiceInstallError({ cause }),
+          }).pipe(Effect.orElseSucceed(() => undefined));
+          if (currentVersion !== undefined && currentVersion !== targetVersion) {
+            const targetEntry = pinnedRuntimePaths(
+              path,
+              input.baseDir,
+              targetVersion,
+              platform,
+            ).entryPath;
+            const probeOk = yield* probeServiceLauncher(targetEntry).pipe(
+              Effect.as(true),
+              Effect.orElseSucceed(() => false),
+            );
+            if (!probeOk) {
+              yield* Effect.tryPromise({
+                try: () =>
+                  recordFailedLauncher(input.baseDir, {
+                    failedVersion: targetVersion,
+                    fallbackVersion: currentVersion,
+                  }),
+                catch: (cause) => new BootServiceInstallError({ cause }),
+              }).pipe(Effect.ignore);
+              if (pendingCurrent.pending && pendingCurrent.version === targetVersion) {
+                yield* Effect.tryPromise({
+                  try: () => clearCurrentUpdatePending(input.baseDir),
+                  catch: (cause) => new BootServiceInstallError({ cause }),
+                }).pipe(Effect.ignore);
+              }
+              yield* Effect.logWarning(
+                "Skipping stable launcher refresh because the target launcher failed its probe.",
+                { version: targetVersion, fallbackVersion: currentVersion },
+              );
+              return;
+            }
+          }
           const published = yield* Effect.tryPromise({
             try: () =>
               pointServiceCurrentRuntime(input.baseDir, targetVersion, {
@@ -1630,15 +1665,11 @@ export const make = Effect.fn("cloud.boot_service.make")(function* (input: {
           }
           // Revalidate the target runtime under the selection leases before publishing it, so a
           // concurrent prune that won the race cannot leave the service pointing at a deleted tree.
-          const [targetEntryExists, targetSentinel] = yield* Effect.all([
-            fs.exists(runtimePaths.entryPath),
-            readRuntimeSentinel(runtimePaths.sentinelPath),
-          ]).pipe(Effect.mapError((cause) => new BootServiceInstallError({ cause })));
-          if (
-            !targetEntryExists ||
-            Option.isNone(targetSentinel) ||
-            targetSentinel.value.trim() !== input.cliVersion
-          ) {
+          const targetComplete = yield* Effect.tryPromise({
+            try: () => pinnedRuntimeExists(input.baseDir, input.cliVersion, platform),
+            catch: (cause) => new BootServiceInstallError({ cause }),
+          });
+          if (!targetComplete) {
             return yield* new BootServiceInstallError({
               cause: new Error(`Pinned runtime t3@${input.cliVersion} is missing or incomplete.`),
             });
@@ -1711,6 +1742,7 @@ export const make = Effect.fn("cloud.boot_service.make")(function* (input: {
               try: () =>
                 recordUnitReloadPending(input.baseDir, previousAnalysis.tokens, {
                   suspendPrune: previousAnalysis.suspendPrune,
+                  clearOnStableStart: false,
                 }),
               catch: (cause) => new BootServiceInstallError({ cause }),
             });
@@ -1780,6 +1812,11 @@ export const make = Effect.fn("cloud.boot_service.make")(function* (input: {
     // Writes no state, and the launcher lets an update transition in flight
     // finish before the queued stop tears it down.
     if (runningInsideService && manager.handoff !== undefined) {
+      // POSIX `runtime/current` is an atomic symlink, so repair it before the manager restarts
+      // the unit (Windows refreshes inside the detached handoff after stopping).
+      if (manager.kind !== "schtasks") {
+        yield* refreshCurrentRuntime({ allowLocked: false });
+      }
       yield* handOffRestart(manager.handoff);
       return "queued" as const;
     }
@@ -1887,24 +1924,20 @@ export const make = Effect.fn("cloud.boot_service.make")(function* (input: {
     if (!(yield* fs.exists(unitPath))) {
       return { supported: true, installed: false, current: false, unitPath, logPath };
     }
-    const [
-      unit,
-      runtimeEntryExists,
-      runtimeSentinel,
-      stateText,
-      currentEntryExists,
-      currentVersion,
-    ] = yield* Effect.all([
-      readUnit(),
-      fs.exists(runtimePaths.entryPath),
-      readRuntimeSentinel(runtimePaths.sentinelPath),
-      fs.readFileString(statePath).pipe(Effect.option),
-      fs.exists(currentEntryPath),
-      Effect.tryPromise({
-        try: () => readServiceCurrentVersion(input.baseDir),
-        catch: (cause) => new BootServiceInstallError({ cause }),
-      }).pipe(Effect.orElseSucceed(() => undefined)),
-    ]);
+    const [unit, runtimeComplete, stateText, currentEntryExists, currentVersion] =
+      yield* Effect.all([
+        readUnit(),
+        Effect.tryPromise({
+          try: () => pinnedRuntimeExists(input.baseDir, input.cliVersion, platform),
+          catch: (cause) => new BootServiceInstallError({ cause }),
+        }).pipe(Effect.orElseSucceed(() => false)),
+        fs.readFileString(statePath).pipe(Effect.option),
+        fs.exists(currentEntryPath),
+        Effect.tryPromise({
+          try: () => readServiceCurrentVersion(input.baseDir),
+          catch: (cause) => new BootServiceInstallError({ cause }),
+        }).pipe(Effect.orElseSucceed(() => undefined)),
+      ]);
     const state = Option.isSome(stateText) ? parseServiceState(stateText.value) : undefined;
     const installedVersion = Option.isSome(stateText)
       ? serviceStateActiveVersion(stateText.value)
@@ -1960,11 +1993,9 @@ export const make = Effect.fn("cloud.boot_service.make")(function* (input: {
         problems.length === 0 &&
         !(manager.kind === "systemd" && systemdUnsafeValue(planForUnit(unit))) &&
         normalizeUnit(thisHomeUnit) === normalizeUnit(manager.render(planForUnit(unit))) &&
-        runtimeEntryExists &&
+        runtimeComplete &&
         currentEntryExists &&
         currentVersion === input.cliVersion &&
-        Option.isSome(runtimeSentinel) &&
-        runtimeSentinel.value.trim() === input.cliVersion &&
         state?.activeVersion === input.cliVersion &&
         state?.update?.status !== "pending",
       unitPath,

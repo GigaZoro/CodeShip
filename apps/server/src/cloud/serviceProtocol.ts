@@ -47,6 +47,9 @@ const unquoteSystemdValue = (raw: string) =>
 const unescapeXmlText = (value: string) =>
   value.replaceAll("&lt;", "<").replaceAll("&gt;", ">").replaceAll("&amp;", "&");
 
+const escapeXmlText = (value: string) =>
+  value.replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;");
+
 const unquoteWindowsArgument = (raw: string) =>
   unescapeXmlText(raw).replace(/(\\+)$/, (slashes) => slashes.slice(slashes.length / 2));
 
@@ -63,7 +66,7 @@ export const normalizeComparablePath = (value: string, windows: boolean): string
   return windows ? normalized.toLowerCase() : normalized;
 };
 
-const normalizeHaystack = (value: string, windows: boolean): string =>
+export const normalizeReferenceHaystack = (value: string, windows: boolean): string =>
   windows
     ? value.replaceAll("\\", "/").toLowerCase().replaceAll("//?/unc/", "//").replaceAll("//?/", "")
     : value;
@@ -97,15 +100,14 @@ const isPathBoundaryBefore = (haystack: string, index: number): boolean => {
   );
 };
 
-/** Whether `reference` names `targetDir` itself or any descendant path inside it at a boundary. */
-export function referencesPathOrDescendant(
-  reference: string,
+/** Whether a pre-normalized `haystack` names `targetDir` or any descendant at a path boundary. */
+export function haystackReferencesPathOrDescendant(
+  haystack: string,
   targetDir: string,
   windows: boolean,
 ): boolean {
   const needle = normalizeComparablePath(targetDir, windows);
   if (needle.length === 0) return false;
-  const haystack = normalizeHaystack(reference, windows);
   let from = 0;
   while (from <= haystack.length - needle.length) {
     const index = haystack.indexOf(needle, from);
@@ -123,6 +125,19 @@ export function referencesPathOrDescendant(
   return false;
 }
 
+/** Whether `reference` names `targetDir` itself or any descendant path inside it at a boundary. */
+export function referencesPathOrDescendant(
+  reference: string,
+  targetDir: string,
+  windows: boolean,
+): boolean {
+  return haystackReferencesPathOrDescendant(
+    normalizeReferenceHaystack(reference, windows),
+    targetDir,
+    windows,
+  );
+}
+
 /** Exact version segments referenced directly under `versionsDir` (as directory or descendant). */
 export function extractExactVersionsUnder(
   reference: string,
@@ -132,7 +147,7 @@ export function extractExactVersionsUnder(
   const base = normalizeComparablePath(versionsDir, windows);
   if (base.length === 0) return [];
   const prefix = `${base}/`;
-  const haystack = normalizeHaystack(reference, windows);
+  const haystack = normalizeReferenceHaystack(reference, windows);
   const versions = new Set<string>();
   let from = 0;
   while (from <= haystack.length - prefix.length) {
@@ -239,22 +254,84 @@ function parseSystemdDirectives(contents: string): ReadonlyArray<SystemdDirectiv
   return directives;
 }
 
-const SYSTEMD_TOKEN_PATTERN = /"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|\S+/g;
+interface SystemdWord {
+  readonly raw: string;
+  readonly value: string;
+  readonly index: number;
+}
 
-function tokenizeSystemdCommand(
-  rawValue: string,
-): ReadonlyArray<{ readonly raw: string; readonly value: string; readonly index: number }> {
-  const tokens: Array<{ readonly raw: string; readonly value: string; readonly index: number }> =
-    [];
-  for (const match of rawValue.matchAll(SYSTEMD_TOKEN_PATTERN)) {
-    const raw = match[0];
-    tokens.push({
-      raw,
-      value: unquoteSystemdValue(raw),
-      index: match.index ?? 0,
+/** Parses whitespace-separated systemd words, handling full or embedded quotes and escapes. */
+function parseSystemdWords(rawValue: string): ReadonlyArray<SystemdWord> {
+  const words: Array<SystemdWord> = [];
+  let i = 0;
+  while (i < rawValue.length) {
+    while (i < rawValue.length && /\s/.test(rawValue[i] ?? "")) i += 1;
+    if (i >= rawValue.length) break;
+    const start = i;
+    let value = "";
+    let quote: '"' | "'" | null = null;
+    while (i < rawValue.length) {
+      const ch = rawValue[i] ?? "";
+      if (quote !== null) {
+        if (ch === "\\" && i + 1 < rawValue.length) {
+          const next = rawValue[i + 1] ?? "";
+          value += next === quote || next === "\\" ? next : `\\${next}`;
+          i += 2;
+          continue;
+        }
+        if (ch === quote) {
+          quote = null;
+          i += 1;
+          continue;
+        }
+        value += ch;
+        i += 1;
+        continue;
+      }
+      if (/\s/.test(ch)) break;
+      if (ch === '"' || ch === "'") {
+        quote = ch;
+        i += 1;
+        continue;
+      }
+      if (ch === "\\" && i + 1 < rawValue.length) {
+        value += rawValue[i + 1] ?? "";
+        i += 2;
+        continue;
+      }
+      value += ch;
+      i += 1;
+    }
+    words.push({
+      raw: rawValue.slice(start, i),
+      value: value.replaceAll("%%", "%"),
+      index: start,
     });
   }
-  return tokens;
+  return words;
+}
+
+/** Splits a systemd `Exec*` directive value into individual commands separated by standalone `;`. */
+function splitSystemdExecCommands(rawValue: string): {
+  readonly commands: ReadonlyArray<ReadonlyArray<SystemdWord>>;
+  readonly hasSeparator: boolean;
+} {
+  const commands: Array<Array<SystemdWord>> = [];
+  let current: Array<SystemdWord> = [];
+  let hasSeparator = false;
+  for (const token of parseSystemdWords(rawValue)) {
+    if (token.raw === ";") {
+      hasSeparator = true;
+      if (current.length > 0) {
+        commands.push(current);
+        current = [];
+      }
+      continue;
+    }
+    current.push(token);
+  }
+  if (current.length > 0) commands.push(current);
+  return { commands, hasSeparator };
 }
 
 const stripSystemdExecPrefix = (token: string): string => token.replace(/^[-@+:!]+/, "");
@@ -284,22 +361,35 @@ export const disabledServiceTask = (taskXml: string): string =>
 
 export function serviceUnitEnvironmentValueOf(
   contents: string,
-  name: "T3CODE_HOME" | "T3CODE_INSTALL_BIN_DIR",
+  name: "T3CODE_HOME" | "T3CODE_INSTALL_BIN_DIR" | "PATH",
 ): string | undefined {
+  let systemdFound: string | undefined;
+  let hasSystemdEnv = false;
   for (const directive of parseSystemdDirectives(contents)) {
     if (!isServiceSection(directive.section) || directive.key !== "Environment") continue;
-    const prefix = `${name}=`;
-    if (directive.rawValue.startsWith(prefix)) {
-      return unquoteSystemdValue(directive.rawValue.slice(prefix.length).trim());
+    hasSystemdEnv = true;
+    if (directive.rawValue === "") {
+      systemdFound = undefined;
+      continue;
     }
-    for (const token of tokenizeSystemdCommand(directive.rawValue)) {
-      if (token.value.startsWith(prefix)) {
-        return token.value.slice(prefix.length);
+    for (const word of parseSystemdWords(directive.rawValue)) {
+      const eq = word.value.indexOf("=");
+      if (eq <= 0) continue;
+      if (word.value.slice(0, eq) === name) {
+        systemdFound = word.value.slice(eq + 1);
       }
     }
   }
+  if (hasSystemdEnv && systemdFound !== undefined) return systemdFound;
   const plist = new RegExp(`<key>${name}</key>\\s*<string>([^<]*)</string>`).exec(contents)?.[1];
   return plist === undefined ? undefined : unescapeXmlText(plist);
+}
+
+/** Directories listed on the unit's configured `PATH` environment variable (systemd or launchd). */
+export function serviceUnitEnvironmentPathEntriesOf(contents: string): ReadonlyArray<string> {
+  const rawPath = serviceUnitEnvironmentValueOf(contents, "PATH");
+  if (rawPath === undefined || rawPath.length === 0) return [];
+  return rawPath.split(":").filter((entry) => entry.length > 0);
 }
 
 export function serviceUnitBaseDirOf(contents: string): string | undefined {
@@ -362,7 +452,7 @@ export function serviceUnitProgramOf(
 ): string | undefined {
   for (const directive of parseSystemdDirectives(contents)) {
     if (!isServiceSection(directive.section) || directive.key !== "ExecStart") continue;
-    const first = tokenizeSystemdCommand(directive.rawValue)[0];
+    const first = splitSystemdExecCommands(directive.rawValue).commands[0]?.[0];
     if (first !== undefined) return first.value;
   }
   const plistProgram = /<key>Program<\/key>\s*<string>([^<]*)<\/string>/.exec(contents)?.[1];
@@ -397,15 +487,15 @@ export function serviceUnitInvocationsOf(contents: string): ReadonlyArray<Readon
     if (!isServiceSection(directive.section) || !SYSTEMD_EXEC_DIRECTIVES.has(directive.key)) {
       continue;
     }
-    const parsed = tokenizeSystemdCommand(directive.rawValue);
-    if (parsed.length === 0) continue;
-    const tokens = parsed.map((entry) => entry.value);
-    const first = tokens[0] ?? "";
-    const stripped = stripSystemdExecPrefix(first);
-    if (stripped !== "" && stripped !== first) {
-      tokens.splice(1, 0, stripped);
+    for (const command of splitSystemdExecCommands(directive.rawValue).commands) {
+      const tokens = command.map((entry) => entry.value);
+      const first = tokens[0] ?? "";
+      const stripped = stripSystemdExecPrefix(first);
+      if (stripped !== "" && stripped !== first) {
+        tokens.splice(1, 0, stripped);
+      }
+      systemdInvocations.push(tokens);
     }
-    systemdInvocations.push(tokens);
   }
   if (systemdInvocations.length > 0) return systemdInvocations;
 
@@ -479,6 +569,7 @@ export function migrateServiceUnitToCurrent(
       readonly contents: string;
       readonly fromVersion: string;
       readonly previousProgram: string;
+      readonly previousReferences: ReadonlyArray<string>;
     }
   | undefined {
   let windowsTask = false;
@@ -507,10 +598,19 @@ export function migrateServiceUnitToCurrent(
       return undefined;
     }
     const directive = execStartDirectives[0];
-    const tokens = tokenizeSystemdCommand(directive.rawValue);
-    const first = tokens[0];
-    const second = tokens[1];
-    if (first === undefined || second === undefined || second.value !== "__service-launcher") {
+    const { commands, hasSeparator } = splitSystemdExecCommands(directive.rawValue);
+    const tokens = commands[0];
+    const first = tokens?.[0];
+    const second = tokens?.[1];
+    if (
+      hasSeparator ||
+      commands.length !== 1 ||
+      tokens === undefined ||
+      tokens.length !== 2 ||
+      first === undefined ||
+      second === undefined ||
+      second.value !== "__service-launcher"
+    ) {
       return undefined;
     }
     kind = "systemd";
@@ -587,7 +687,39 @@ export function migrateServiceUnitToCurrent(
   const rewrittenProgram = rawProgram.replace(versionTail, "$1current$3");
   if (rewrittenProgram === rawProgram) return undefined;
 
-  const rewritten = contents.slice(0, replaceStart) + rewrittenProgram + contents.slice(replaceEnd);
+  let rewritten = contents.slice(0, replaceStart) + rewrittenProgram + contents.slice(replaceEnd);
+  const previousReferences: Array<string> = [program];
+  if (kind === "launchd") {
+    const currentDir = `${homeDir === "/" ? "" : homeDir}/runtime/current`;
+    rewritten = rewritten.replace(
+      /(<key>PATH<\/key>\s*<string>)([^<]*)(<\/string>)/,
+      (full, prefix: string, rawPath: string, suffix: string) => {
+        const entries = unescapeXmlText(rawPath).split(":");
+        let changed = false;
+        const mapped = entries.map((entry) => {
+          const parsedEntry = /^(.*)\/runtime\/versions\/([^/]+)\/?$/.exec(entry);
+          if (parsedEntry === null) return entry;
+          const [, entryRawHome = "", entryVersion = ""] = parsedEntry;
+          const entryHome = entryRawHome === "" ? "/" : entryRawHome;
+          if (!isExactServiceVersion(entryVersion)) return entry;
+          const entryCandidates = [entryHome];
+          if (options.canonicalizeDir !== undefined) {
+            entryCandidates.push(options.canonicalizeDir(entryHome));
+          }
+          if (
+            !entryCandidates.some((dir) => comparableOwned.has(normalizeComparablePath(dir, false)))
+          ) {
+            return entry;
+          }
+          changed = true;
+          previousReferences.push(entry);
+          return currentDir;
+        });
+        if (!changed) return full;
+        return `${prefix}${escapeXmlText(Array.from(new Set(mapped)).join(":"))}${suffix}`;
+      },
+    );
+  }
   const expectedPrefix =
     kind === "schtasks"
       ? `${homeDir}${program.includes("\\") ? "\\" : "/"}runtime${program.includes("\\") ? "\\" : "/"}current${program.includes("\\") ? "\\" : "/"}${exeName}`
@@ -607,6 +739,7 @@ export function migrateServiceUnitToCurrent(
     contents: rewritten,
     fromVersion,
     previousProgram: program,
+    previousReferences: Array.from(new Set(previousReferences)),
   };
 }
 

@@ -39,6 +39,7 @@ import {
 import {
   clearUnitReloadPending,
   pointServiceCurrentRuntime,
+  recordFailedLauncher,
   recordUnitReloadPending,
   serviceCurrentDir,
   unitReloadPendingPath,
@@ -1856,6 +1857,118 @@ it.layer(NodeServices.layer)("prunePinnedRuntimes", (it) => {
         );
         assert.deepEqual(removedOpaqueSecond, []);
         assert.isTrue(yield* fs.exists(path.join(multiVersions, "1.0.0")));
+
+        // Oneshot `;`-separated opaque command and multi-assignment `Environment=` suspend pruning.
+        yield* fs.writeFileString(
+          multiUnit,
+          [
+            "[Service]",
+            "Type=oneshot",
+            `Environment=T3CODE_HOME=${multiBase} OTHER=value`,
+            `ExecStart=${path.join(multiVersions, "1.1.0", "t3")} __service-launcher ; /opt/opaque-wrapper`,
+          ].join("\n"),
+        );
+        const removedSemicolonOpaque = yield* prunePinnedRuntimes({
+          baseDir: multiBase,
+          keep: ["1.1.0"],
+          unitPath: multiUnit,
+        }).pipe(
+          Effect.provideService(
+            ProcessRunner.ProcessRunner,
+            lsofRunner("p1\nftxt\nn/sbin/launchd\n"),
+          ),
+          Effect.provideService(HostProcess.Platform, "darwin"),
+          Effect.provideService(HostProcess.Environment, { T3CODE_INSTALL_BIN_DIR: multiBase }),
+        );
+        assert.deepEqual(removedSemicolonOpaque, []);
+        assert.isTrue(yield* fs.exists(path.join(multiVersions, "1.0.0")));
+
+        yield* fs.writeFileString(
+          multiUnit,
+          [
+            "[Service]",
+            `Environment=T3CODE_HOME=${multiBase} OTHER=value`,
+            "ExecStart=/opt/opaque-wrapper __service-launcher",
+          ].join("\n"),
+        );
+        const removedMultiEnvOpaque = yield* prunePinnedRuntimes({
+          baseDir: multiBase,
+          keep: ["1.1.0"],
+          unitPath: multiUnit,
+        }).pipe(
+          Effect.provideService(
+            ProcessRunner.ProcessRunner,
+            lsofRunner("p1\nftxt\nn/sbin/launchd\n"),
+          ),
+          Effect.provideService(HostProcess.Platform, "darwin"),
+          Effect.provideService(HostProcess.Environment, { T3CODE_INSTALL_BIN_DIR: multiBase }),
+        );
+        assert.deepEqual(removedMultiEnvOpaque, []);
+        assert.isTrue(yield* fs.exists(path.join(multiVersions, "1.0.0")));
+
+        // Launchd plist with a version directory on PATH keeps that version protected while pruning older ones.
+        const { baseDir: pathBase, versionsDir: pathVersions } = yield* setup([
+          "0.9.0",
+          "1.0.0",
+          "1.1.0",
+        ]);
+        const pathPlist = path.join(pathBase, "com.t3tools.t3code.service.plist");
+        yield* fs.writeFileString(
+          pathPlist,
+          [
+            "<plist><dict>",
+            `<key>ProgramArguments</key><array><string>${path.join(pathVersions, "1.1.0", "t3")}</string><string>__service-launcher</string></array>`,
+            "<key>EnvironmentVariables</key><dict>",
+            `<key>PATH</key><string>/usr/bin:${path.join(pathVersions, "1.0.0")}:/bin</string>`,
+            `<key>T3CODE_HOME</key><string>${pathBase}</string>`,
+            "</dict>",
+            "</dict></plist>",
+          ].join("\n"),
+        );
+        const removedWithPlistPath = yield* prunePinnedRuntimes({
+          baseDir: pathBase,
+          keep: ["1.1.0"],
+          unitPath: pathPlist,
+        }).pipe(
+          Effect.provideService(
+            ProcessRunner.ProcessRunner,
+            lsofRunner("p1\nftxt\nn/sbin/launchd\n"),
+          ),
+          Effect.provideService(HostProcess.Platform, "darwin"),
+          Effect.provideService(HostProcess.Environment, { T3CODE_INSTALL_BIN_DIR: pathBase }),
+        );
+        assert.deepEqual(removedWithPlistPath, ["0.9.0"]);
+        assert.isTrue(yield* fs.exists(path.join(pathVersions, "1.0.0")));
+
+        // Interrupted failed-launcher recovery: keep the recorded fallback launcher even while runtime/current is stuck on failed B.
+        const { baseDir: failedBase, versionsDir: failedVersions } = yield* setup([
+          "0.9.0",
+          "1.0.0",
+          "1.1.0",
+        ]);
+        yield* Effect.promise(() =>
+          pointServiceCurrentRuntime(failedBase, "1.1.0", { targetPlatform: "darwin" }),
+        );
+        yield* fs.writeFileString(
+          path.join(failedBase, "runtime", SERVICE_STATE_FILE),
+          JSON.stringify({ protocol: SERVICE_LAUNCHER_PROTOCOL, activeVersion: "1.1.0" }),
+        );
+        yield* Effect.promise(() =>
+          recordFailedLauncher(failedBase, { failedVersion: "1.1.0", fallbackVersion: "1.0.0" }),
+        );
+        const removedWithFailedFallback = yield* prunePinnedRuntimes({
+          baseDir: failedBase,
+          keep: ["1.1.0"],
+        }).pipe(
+          Effect.provideService(
+            ProcessRunner.ProcessRunner,
+            lsofRunner("p1\nftxt\nn/sbin/launchd\n"),
+          ),
+          Effect.provideService(HostProcess.Platform, "darwin"),
+          Effect.provideService(HostProcess.Environment, { T3CODE_INSTALL_BIN_DIR: failedBase }),
+        );
+        assert.deepEqual(removedWithFailedFallback, ["0.9.0"]);
+        assert.isTrue(yield* fs.exists(path.join(failedVersions, "1.0.0")));
       }),
   );
 

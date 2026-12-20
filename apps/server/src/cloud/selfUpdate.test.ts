@@ -37,6 +37,7 @@ import { posixLauncherScript, readPosixLauncherTarget } from "./pinnedRuntime.ts
 import {
   failedLauncherPath,
   pointServiceCurrentRuntime,
+  readFailedLauncherRecord,
   readServiceCurrentVersion,
   readUnitReloadPending,
   serviceCurrentEntryPath,
@@ -46,6 +47,8 @@ import * as ServiceLauncherClient from "./serviceLauncherClient.ts";
 import {
   decodeServiceUnit,
   encodeServiceTask,
+  SERVICE_LAUNCHER_PROBE_ENV,
+  SERVICE_LAUNCHER_PROBE_OK,
   SERVICE_LAUNCHER_PROTOCOL,
   SERVICE_STATE_FILE,
 } from "./serviceProtocol.ts";
@@ -1142,10 +1145,24 @@ it.layer(NodeServices.layer)("reconciling legacy service units after commit", (i
         yield* fs.writeFile(unitPath, encodeServiceTask(legacyXml));
 
         let registeredXml = legacyXml;
+        let probeCalls = 0;
         const schtasksCalls: Array<ReadonlyArray<string>> = [];
         const runner = ProcessRunner.ProcessRunner.of({
           run: (input) =>
             Effect.gen(function* () {
+              if (input.env?.[SERVICE_LAUNCHER_PROBE_ENV] === "1") {
+                probeCalls += 1;
+                return {
+                  stdout: `${SERVICE_LAUNCHER_PROBE_OK}\n`,
+                  stderr: "",
+                  code: ChildProcessSpawner.ExitCode(0),
+                  timedOut: false,
+                  stdoutTruncated: false,
+                  stderrTruncated: false,
+                  stdoutInvalidUtf8: false,
+                  stderrInvalidUtf8: false,
+                };
+              }
               schtasksCalls.push(input.args);
               if (input.args[0] === "/Query") {
                 return {
@@ -1199,6 +1216,7 @@ it.layer(NodeServices.layer)("reconciling legacy service units after commit", (i
         expect(bootServiceProgramOf(diskXml)).toBe(expectedProgram);
         expect(diskXml).not.toContain("versions");
         expect(bootServiceProgramOf(registeredXml)).toBe(expectedProgram);
+        expect(probeCalls).toBe(1);
         expect(schtasksCalls.some((args) => args[0] === "/Create")).toBe(true);
         expect(yield* Effect.promise(() => readServiceCurrentVersion(baseDir))).toBe(
           committedVersion,
@@ -1311,6 +1329,7 @@ it.layer(NodeServices.layer)("reconciling legacy service units after commit", (i
         yield* fs.makeDirectory(agentsDir, { recursive: true });
         const unitPath = path.join(agentsDir, "com.t3tools.t3code.service.plist");
         const legacyProgram = path.join(baseDir, "runtime", "versions", oldVersion, "t3");
+        const legacyVersionDir = path.join(baseDir, "runtime", "versions", oldVersion);
         yield* fs.writeFileString(
           unitPath,
           renderBootServicePlist(
@@ -1320,14 +1339,17 @@ it.layer(NodeServices.layer)("reconciling legacy service units after commit", (i
               logPath: path.join(baseDir, "userdata", "logs", "boot-service.log"),
               unitPath,
             },
-            { homeDir: userHome, environmentPath: "" },
+            { homeDir: userHome, environmentPath: `/usr/bin:${legacyVersionDir}:/bin` },
           ),
         );
 
         const darwinRunner = ProcessRunner.ProcessRunner.of({
-          run: () =>
+          run: (input) =>
             Effect.succeed({
-              stdout: "p1\nftxt\nn/sbin/launchd\n",
+              stdout:
+                input.env?.[SERVICE_LAUNCHER_PROBE_ENV] === "1"
+                  ? `${SERVICE_LAUNCHER_PROBE_OK}\n`
+                  : "p1\nftxt\nn/sbin/launchd\n",
               stderr: "",
               code: ChildProcessSpawner.ExitCode(0),
               timedOut: false,
@@ -1348,13 +1370,18 @@ it.layer(NodeServices.layer)("reconciling legacy service units after commit", (i
           Effect.provideService(ProcessRunner.ProcessRunner, darwinRunner),
         );
 
-        expect(bootServiceProgramOf(yield* fs.readFileString(unitPath))).toBe(
+        const migratedPlist = yield* fs.readFileString(unitPath);
+        expect(bootServiceProgramOf(migratedPlist)).toBe(
           serviceCurrentEntryPath(baseDir, "darwin", path),
+        );
+        expect(migratedPlist).toContain(
+          `<key>PATH</key>\n    <string>/usr/bin:${path.join(baseDir, "runtime", "current")}:/bin</string>`,
         );
         expect(yield* Effect.promise(() => readUnitReloadPending(baseDir))).toEqual({
           pending: true,
-          programs: [legacyProgram],
+          programs: [legacyProgram, legacyVersionDir],
           suspendPrune: false,
+          clearOnStableStart: true,
         });
 
         // Pruning immediately after migration must keep 0.0.1 while launchd still holds it loaded.
@@ -1370,6 +1397,121 @@ it.layer(NodeServices.layer)("reconciling legacy service units after commit", (i
         );
         expect(removed).toEqual([]);
         expect(yield* fs.exists(path.join(baseDir, "runtime", "versions", oldVersion))).toBe(true);
+      }),
+  );
+
+  it.effect.skipIf(isWindowsHost)(
+    "never publishes an unprobed launcher on activation for either stable or legacy units",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const tempDir = yield* fs.makeTempDirectoryScoped({ prefix: "t3-reconcile-probe-gate-" });
+        const baseDir = path.join(tempDir, "home");
+        const userHome = path.join(tempDir, "user");
+        const committedVersion = packageJson.version;
+        const oldVersion = "0.0.1";
+        for (const version of [oldVersion, committedVersion]) {
+          const versionDir = path.join(baseDir, "runtime", "versions", version);
+          yield* fs.makeDirectory(versionDir, { recursive: true });
+          yield* fs.writeFileString(path.join(versionDir, "t3"), version);
+          yield* fs.writeFileString(path.join(versionDir, ".install-complete"), `${version}\n`);
+        }
+        yield* Effect.promise(() =>
+          pointServiceCurrentRuntime(baseDir, oldVersion, { targetPlatform: "darwin" }),
+        );
+        yield* fs.writeFileString(
+          path.join(baseDir, "runtime", SERVICE_STATE_FILE),
+          JSON.stringify({
+            protocol: SERVICE_LAUNCHER_PROTOCOL,
+            activeVersion: committedVersion,
+            update: {
+              id: "u-probe-gate",
+              fromVersion: oldVersion,
+              targetVersion: committedVersion,
+              status: "committed",
+            },
+          }),
+        );
+        const agentsDir = path.join(userHome, "Library", "LaunchAgents");
+        yield* fs.makeDirectory(agentsDir, { recursive: true });
+        const unitPath = path.join(agentsDir, "com.t3tools.t3code.service.plist");
+
+        // 1. Already-stable unit: server activation leaves publication strictly to the launcher.
+        yield* fs.writeFileString(
+          unitPath,
+          renderBootServicePlist(
+            {
+              program: [serviceCurrentEntryPath(baseDir, "darwin", path), "__service-launcher"],
+              baseDir,
+              logPath: path.join(baseDir, "userdata", "logs", "boot-service.log"),
+              unitPath,
+            },
+            { homeDir: userHome, environmentPath: "" },
+          ),
+        );
+        yield* ServerSelfUpdate.reconcileBootServiceUnitOnStart({
+          baseDir,
+          version: committedVersion,
+        }).pipe(
+          Effect.provideService(HostProcess.Platform, "darwin"),
+          Effect.provideService(HostProcess.HomeDirectory, userHome),
+          Effect.provideService(HostProcess.Environment, {}),
+          Effect.provideService(
+            ProcessRunner.ProcessRunner,
+            ProcessRunner.ProcessRunner.of({
+              run: () => Effect.die("already-stable unit must not run subprocesses on activation"),
+            }),
+          ),
+        );
+        expect(yield* Effect.promise(() => readServiceCurrentVersion(baseDir))).toBe(oldVersion);
+
+        // 2. Legacy unit whose committed launcher fails its probe: never publish or rewrite unit, and record .failed-launcher.
+        const legacyProgram = path.join(baseDir, "runtime", "versions", oldVersion, "t3");
+        const legacyPlist = renderBootServicePlist(
+          {
+            program: [legacyProgram, "__service-launcher"],
+            baseDir,
+            logPath: path.join(baseDir, "userdata", "logs", "boot-service.log"),
+            unitPath,
+          },
+          { homeDir: userHome, environmentPath: "" },
+        );
+        yield* fs.writeFileString(unitPath, legacyPlist);
+        let probeCalls = 0;
+        yield* ServerSelfUpdate.reconcileBootServiceUnitOnStart({
+          baseDir,
+          version: committedVersion,
+        }).pipe(
+          Effect.provideService(HostProcess.Platform, "darwin"),
+          Effect.provideService(HostProcess.HomeDirectory, userHome),
+          Effect.provideService(HostProcess.Environment, {}),
+          Effect.provideService(
+            ProcessRunner.ProcessRunner,
+            ProcessRunner.ProcessRunner.of({
+              run: (input) => {
+                if (input.env?.[SERVICE_LAUNCHER_PROBE_ENV] === "1") probeCalls += 1;
+                return Effect.succeed({
+                  stdout: "",
+                  stderr: "boom",
+                  code: ChildProcessSpawner.ExitCode(1),
+                  timedOut: false,
+                  stdoutTruncated: false,
+                  stderrTruncated: false,
+                  stdoutInvalidUtf8: false,
+                  stderrInvalidUtf8: false,
+                });
+              },
+            }),
+          ),
+        );
+        expect(probeCalls).toBe(1);
+        expect(yield* Effect.promise(() => readServiceCurrentVersion(baseDir))).toBe(oldVersion);
+        expect(yield* fs.readFileString(unitPath)).toBe(legacyPlist);
+        expect(yield* Effect.promise(() => readFailedLauncherRecord(baseDir))).toEqual({
+          failedVersion: committedVersion,
+          fallbackVersion: oldVersion,
+        });
       }),
   );
 });

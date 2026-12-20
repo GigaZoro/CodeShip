@@ -1765,6 +1765,104 @@ process.disconnect();
         expect(yield* Effect.promise(() => readServiceCurrentVersion(baseDir))).toBe("1.2.3");
       }),
   );
+
+  it.effect(
+    "repairs a failed runtime/current before activation on both external and in-service systemd restarts",
+    () =>
+      Effect.gen(function* () {
+        const { service, fs, baseDir, statePath, control, makeService } =
+          yield* makeHarness("linux");
+        const path = yield* Path.Path;
+        yield* service.install();
+        const version124 = path.join(baseDir, "runtime", "versions", "1.2.4");
+        yield* fs.makeDirectory(version124, { recursive: true });
+        yield* fs.writeFileString(path.join(version124, "t3"), "v1.2.4");
+        yield* fs.writeFileString(path.join(version124, ".install-complete"), "1.2.4\n");
+        yield* fs.writeFileString(
+          statePath,
+          JSON.stringify({
+            protocol: SERVICE_LAUNCHER_PROTOCOL,
+            activeVersion: "1.2.4",
+            update: {
+              id: "linux-failed-handoff",
+              fromVersion: "1.2.3",
+              targetVersion: "1.2.4",
+              status: "committed",
+            },
+          }),
+        );
+        yield* Effect.promise(() =>
+          recordFailedLauncher(baseDir, { failedVersion: "1.2.4", fallbackVersion: "1.2.3" }),
+        );
+
+        // In-service systemd restart must repair runtime/current before queueing the manager restart.
+        yield* Effect.promise(() =>
+          pointServiceCurrentRuntime(baseDir, "1.2.4", { targetPlatform: "linux" }),
+        );
+        const inside = yield* makeService(undefined, "1.2.4", undefined, true);
+        expect(yield* inside.restart).toBe("queued");
+        expect(yield* Effect.promise(() => readServiceCurrentVersion(baseDir))).toBe("1.2.3");
+
+        // External restart repairs runtime/current identically.
+        yield* Effect.promise(() =>
+          pointServiceCurrentRuntime(baseDir, "1.2.4", { targetPlatform: "linux" }),
+        );
+        const outside = yield* makeService(undefined, "1.2.4");
+        expect(yield* outside.restart).toBe("restarted");
+        expect(yield* Effect.promise(() => readServiceCurrentVersion(baseDir))).toBe("1.2.3");
+
+        // Even before .failed-launcher exists, restart probes a replacement launcher before publishing it.
+        yield* fs.remove(failedLauncherPath(baseDir, path), { force: true });
+        control.launcherProbeOk = false;
+        expect(yield* inside.restart).toBe("queued");
+        expect(yield* Effect.promise(() => readServiceCurrentVersion(baseDir))).toBe("1.2.3");
+        expect(yield* fs.exists(failedLauncherPath(baseDir, path))).toBe(true);
+      }),
+  );
+
+  it.effect(
+    "marks deferred install rewrites of already-stable units with clearOnStableStart=false",
+    () =>
+      Effect.gen(function* () {
+        const { service, fs, baseDir } = yield* makeHarness("linux");
+        const path = yield* Path.Path;
+        const plan = yield* service.install();
+        const helper = path.join(baseDir, "runtime", "versions", "1.0.0", "helper");
+        const unitWithHelper = (yield* fs.readFileString(plan.unitPath)).replace(
+          "ExecStart=",
+          `ExecStartPre=${helper}\nExecStart=`,
+        );
+        yield* fs.writeFileString(plan.unitPath, unitWithHelper);
+
+        yield* service.install({ start: false });
+        const marker = yield* Effect.promise(() => readUnitReloadPending(baseDir));
+        expect(marker.pending).toBe(true);
+        expect(marker.suspendPrune).toBe(false);
+        expect(marker.clearOnStableStart).toBe(false);
+        expect(marker.programs).toContain(helper);
+      }),
+  );
+
+  it.effect("rejects a directory named t3 as an incomplete runtime in install and status", () =>
+    Effect.gen(function* () {
+      const { service, fs, baseDir, makeService } = yield* makeHarness("linux");
+      const path = yield* Path.Path;
+      yield* service.install();
+
+      const broken = yield* makeService(undefined, "1.2.4");
+      const brokenEntry = path.join(baseDir, "runtime", "versions", "1.2.4", "t3");
+      yield* fs.remove(brokenEntry, { recursive: true, force: true });
+      yield* fs.makeDirectory(brokenEntry, { recursive: true });
+      expect((yield* broken.install({ start: false }).pipe(Effect.flip))._tag).toBe(
+        "BootServiceInstallError",
+      );
+
+      const currentEntry = path.join(baseDir, "runtime", "versions", "1.2.3", "t3");
+      yield* fs.remove(currentEntry);
+      yield* fs.makeDirectory(currentEntry);
+      expect((yield* service.status).current).toBe(false);
+    }),
+  );
 });
 
 it.layer(NodeServices.layer)("Task Scheduler boot service", (it) => {

@@ -6,28 +6,33 @@ See [07 · server-updates](07_server-updates.md) for the shared architecture and
 
 Service units name the version-independent stable launcher under `<T3 home>/runtime/current/t3`
 (`t3.exe` on Windows): an atomic relative symlink (`versions/<version>`) on POSIX, or a real
-directory holding an atomically replaced hardlink (copy fallback verified by content hash) to
-`versions/<version>/t3.exe` on Windows so the launcher path is never removed during replacement and
-identical copies never trigger false deferrals. When Windows keeps a different running `t3.exe`
-locked, callers record `.current-update-pending`, report `restart-pending`, and complete the refresh
-during the next unlocked restart or handoff. On startup, after an update commits or rolls back, and
-when a newly committed server activates (reaching existing Windows installations whose older
-launcher cannot delegate), reconciliation ensures `runtime/current` is current while honoring
-`.failed-launcher` (which persists the working fallback version so interrupted recovery repairs
-`runtime/current` on restart and `t3 service install` requires a passing launcher probe before
-clearing a recorded failure), migrates validated single-command legacy units (checking systemd
-whitespace/continuations/additional `Exec*` directives, launchd `<Program>`, and Windows
+directory holding an atomically replaced hardlink (copy fallback verified by content hash
+independent of stale `.version` stamps) to `versions/<version>/t3.exe` on Windows so the launcher
+path is never removed during replacement and identical copies repair metadata without triggering
+false deferrals. When Windows keeps a different running `t3.exe` locked, callers record
+`.current-update-pending`, report `restart-pending`, and complete the refresh during the next
+unlocked restart or handoff. On startup and after updates commit or roll back, the launcher owns
+`runtime/current` and unit reconciliation (probing any replacement launcher first); on server
+activation, `reconcileBootServiceUnitOnStart` runs only as a probe-gated compatibility migration for
+legacy version-pinned units left by older launchers and never mutates an already-stable unit.
+Reconciliation honors `.failed-launcher` (persisting the working fallback version so external and
+in-service restarts repair `runtime/current` before activation and `t3 service install` requires a
+passing launcher probe before clearing a recorded failure), migrates validated single-command legacy
+units (parsing systemd whitespace, continuations, `;`-separated commands, `Environment=` assignments,
+additional `Exec*` directives, launchd `<Program>` and owned `PATH` entries, and Windows
 `<SystemRoot>\System32\conhost.exe`) to `runtime/current/t3[.exe]` (preserving any strictly newer
 existing runtime through `runtime/current`), and warns without overwriting custom, wrapped, or
-foreign unit paths. Before rewriting a unit file, callers run the shared conservative dependency
-analyzer and durably record `.unit-reload-pending` (preserving `suspendPrune` for opaque wrappers),
-clearing it only after a real manager reload, activation, or verified start from `runtime/current`
-via `process.argv0` (keeping launchd's previous launcher protected until bootout/bootstrap or
-restart). Runtime pruning validates `service-state.json`, `runtime/current`, `.unit-reload-pending`,
-and every command invocation of the unit file under the cross-process selection leases before
-renaming unused versions, protecting both exact version directories and their descendants and
-suspending pruning fail-closed when any invocation serving the same home has unestablished or
-ambiguous dependencies.
+foreign unit paths. Runtime completeness checks share `pinnedRuntimeExists` (regular executable file
+plus matching `.install-complete` sentinel). Before rewriting a unit file, callers run the shared
+conservative dependency analyzer (covering invocations and configured `PATH` entries) and durably
+record `.unit-reload-pending` (preserving `suspendPrune` for opaque wrappers and setting
+`clearOnStableStart` only for pure legacy-to-stable migrations), clearing it after a real manager
+reload or activation—or, for launchd legacy migrations only, when `process.argv0` proves launchd
+started `runtime/current/t3`. Runtime pruning validates `service-state.json`, `runtime/current`,
+`.failed-launcher` (and its recovery fallback), `.unit-reload-pending`, and every command invocation
+and `PATH` entry of the unit file under the cross-process selection leases before renaming unused
+versions, protecting both exact version directories and their descendants and suspending pruning
+fail-closed when any invocation serving the same home has unestablished or ambiguous dependencies.
 
 Within one protocol, launcher fixes arrive with updates: at start and after a
 commit, the launcher the service manager started probes the active release's
