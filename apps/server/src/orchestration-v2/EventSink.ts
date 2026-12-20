@@ -60,7 +60,9 @@ import * as EffectOutbox from "./EffectOutbox.ts";
 import * as EventStore from "./EventStore.ts";
 import {
   agentStartedSettlementBlockers,
+  hasArmedLimitRecovery,
   isCancelledBeforeStart,
+  isParkableThreadState,
 } from "./agentStartedSettlement.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
 import * as ProjectStore from "./ProjectStore.ts";
@@ -1173,6 +1175,12 @@ const layerBase: Layer.Layer<
           return `Thread ${threadId} no longer qualifies as cancelled before start.`;
         }
       }
+      if (thread.limitRecovery?.autoResume === true) {
+        const [candidate] = yield* projectionStore.getSettlementCandidates(threadId);
+        if (candidate === undefined || hasArmedLimitRecovery(candidate)) {
+          return `Thread ${threadId} is awaiting usage-limit recovery before automatic settlement.`;
+        }
+      }
       if (guard.parked === true) {
         const [candidate] = yield* projectionStore.getSettlementCandidates(threadId);
         // A removed folder has no checkout left for another chat to be using; owed work still counts.
@@ -1181,6 +1189,7 @@ const layerBase: Layer.Layer<
           worktreePath === null ? [] : yield* projectionStore.getCheckoutThreads(worktreePath);
         if (
           candidate === undefined ||
+          (guard.checkoutRemoved !== true && !isParkableThreadState(candidate)) ||
           candidate.hasPendingScheduledWork ||
           candidate.hasScheduledFollowUp ||
           candidate.hasActiveLaunchedChat ||

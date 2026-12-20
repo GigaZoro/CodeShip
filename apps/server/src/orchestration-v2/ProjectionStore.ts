@@ -420,7 +420,7 @@ export type ProjectionSettlementCandidate = Pick<
 > &
   Pick<
     OrchestrationV2AppThread,
-    "lastSnoozeWakeAt" | "launchedFrom" | "delegatedFrom" | "rollbackFailure"
+    "lastSnoozeWakeAt" | "launchedFrom" | "delegatedFrom" | "rollbackFailure" | "limitRecovery"
   > & {
     readonly latestUserAuthoredMessageAt: DateTime.Utc | null;
     /** A person typed a message in a client; imports and server or scheduled prompts do not count. */

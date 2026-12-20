@@ -77,3 +77,30 @@ export function isCancelledBeforeStart(thread: CancelledBeforeStartThread): bool
   if ((thread.pullRequests ?? []).some((link) => link.watch !== undefined)) return false;
   return true;
 }
+
+type ParkableThreadState = Pick<ProjectionSettlementCandidate, "status" | "rollbackFailure">;
+
+/**
+ * Whether a worktree chat's latest run and rollback finished cleanly so auto-park may settle it.
+ * Failed, interrupted, cancelled, rolled-back, active, and failed-rollback chats stay active.
+ */
+export function isParkableThreadState(thread: ParkableThreadState): boolean {
+  return (
+    (thread.status === "idle" || thread.status === "completed") && thread.rollbackFailure == null
+  );
+}
+
+type ArmedLimitRecoveryThread = Pick<
+  ProjectionSettlementCandidate,
+  "status" | "latestRunId" | "limitRecovery"
+>;
+
+/** Whether a failed run has an armed usage-limit auto-resume that settling would cancel. */
+export function hasArmedLimitRecovery(thread: ArmedLimitRecoveryThread): boolean {
+  return (
+    thread.status === "failed" &&
+    thread.latestRunId !== null &&
+    thread.limitRecovery?.autoResume === true &&
+    thread.limitRecovery.runId === thread.latestRunId
+  );
+}

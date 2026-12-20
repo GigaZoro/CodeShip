@@ -69,7 +69,9 @@ import * as ProjectionStore from "./ProjectionStore.ts";
 import { QUIET_AFTER_MS, QUIET_SYNC_INTERVAL_MS } from "./PullRequestSyncReactor.ts";
 import {
   agentStartedSettlementBlockers,
+  hasArmedLimitRecovery,
   isCancelledBeforeStart,
+  isParkableThreadState,
   type AgentStartedSettlementBlocker,
   type CancelledBeforeStartThread,
 } from "./agentStartedSettlement.ts";
@@ -302,6 +304,8 @@ export function isAutoSettlementCandidate(
   if (pendingTasks.some(isPullRequestWatchTask)) return false;
   if (threadHasQueuedTurnStart(thread, nowMs)) return false;
   if (taskResultAwaitsDelivery(thread.pendingTaskResultAt, nowMs)) return false;
+  // Settling clears limitRecovery, so an armed usage-limit auto-resume keeps the chat active.
+  if (hasArmedLimitRecovery(thread)) return false;
   // Interrupted runs must keep the same snooze protection the sidebar shows.
   return !isSnoozed(thread, nowMs);
 }
@@ -1041,6 +1045,8 @@ export const make = Effect.gen(function* () {
     thread.worktreePath !== null &&
     !isDelegatedAppThread(thread) &&
     thread.lineage.relationshipToParent !== "subagent" &&
+    // Chats whose latest run or rollback did not finish cleanly stay active for recovery.
+    isParkableThreadState(thread) &&
     // A queued or held follow-up is work the chat still owes, however long it has waited.
     !thread.hasPendingScheduledWork &&
     !thread.hasScheduledFollowUp &&

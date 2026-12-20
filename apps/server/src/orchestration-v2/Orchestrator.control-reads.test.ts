@@ -17,6 +17,7 @@ import {
   TurnItemId,
 } from "@t3tools/contracts/baseSchemas";
 import type {
+  OrchestrationV2AppThread,
   OrchestrationV2DomainEvent,
   OrchestrationV2ProviderTurn,
   OrchestrationV2Run,
@@ -3504,6 +3505,154 @@ it.effect("a parked settlement rejects once another chat in its worktree has a t
     assert.instanceOf(rejected, Orchestrator.OrchestratorDispatchError);
     assert.isNull((yield* projections.getThread(idle)).settledOverride);
   }).pipe(Effect.provide(layerTest)),
+);
+
+it.effect(
+  "a parked or inactivity auto-settle rejects unfinished, failed-rollback, and limit-recovery chats at commit",
+  () =>
+    Effect.gen(function* () {
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const projections = yield* ProjectionStore.ProjectionStoreV2;
+      const eventSink = yield* EventSink.EventSinkV2;
+      const now = yield* DateTime.now;
+      const setupWithRunStatus = (
+        name: string,
+        status: OrchestrationV2Run["status"],
+        metadataPatch?: Partial<
+          Pick<OrchestrationV2AppThread, "rollbackFailure" | "limitRecovery">
+        >,
+      ) =>
+        Effect.gen(function* () {
+          const threadId = ThreadId.make(`thread:parked-status-guard:${name}`);
+          yield* orchestrator.dispatch({
+            type: "thread.create",
+            commandId: CommandId.make(`create:${threadId}`),
+            threadId,
+            projectId: ProjectId.make("project:parked-status-guard"),
+            title: name,
+            modelSelection,
+            runtimeMode: "full-access",
+            interactionMode: "default",
+            branch: `feature/${name}`,
+            worktreePath: `/worktrees/parked-status-guard-${name}`,
+            createdBy: "user",
+            creationSource: "web",
+          });
+          yield* orchestrator.dispatch({
+            type: "message.dispatch",
+            commandId: CommandId.make(`msg:${threadId}`),
+            threadId,
+            messageId: MessageId.make(`msg:${threadId}`),
+            text: "Run once",
+            attachments: [],
+            dispatchMode: { type: "defer_start" },
+            createdBy: "user",
+            creationSource: "web",
+          });
+          const { runs } = yield* projections.getThreadRecords(threadId, ["runs"]);
+          const run = runs[0]!;
+          const thread = yield* projections.getThread(threadId);
+          yield* eventSink.write({
+            events: [
+              {
+                id: EventId.make(`event:parked-status:${name}`),
+                type: "run.updated",
+                threadId,
+                runId: run.id,
+                occurredAt: now,
+                payload: { ...run, status, completedAt: now },
+              },
+              ...(metadataPatch
+                ? [
+                    {
+                      id: EventId.make(`event:parked-meta:${name}`),
+                      type: "thread.metadata-updated" as const,
+                      threadId,
+                      occurredAt: now,
+                      payload: { ...thread, ...metadataPatch, updatedAt: now },
+                    },
+                  ]
+                : []),
+            ],
+          });
+          const latest = yield* projections.getThread(threadId);
+          return { threadId, runId: run.id, snapshotAt: latest.updatedAt };
+        });
+
+      for (const status of ["failed", "interrupted", "cancelled", "rolled_back"] as const) {
+        const { threadId, snapshotAt } = yield* setupWithRunStatus(status, status);
+        const rejected = yield* orchestrator
+          .dispatch({
+            type: "thread.auto-settle",
+            commandId: CommandId.make(`park-reject:${status}`),
+            threadId,
+            snapshotAt,
+            settledReason: "parked",
+          })
+          .pipe(Effect.flip);
+        assert.instanceOf(rejected, Orchestrator.OrchestratorDispatchError);
+        assert.isNull((yield* projections.getThread(threadId)).settledOverride);
+      }
+
+      const failedRollback = yield* setupWithRunStatus("rollback-failed", "completed", {
+        rollbackFailure: { requestId: CommandId.make("rb-fail"), message: "Restore failed" },
+      });
+      const rejectedRollback = yield* orchestrator
+        .dispatch({
+          type: "thread.auto-settle",
+          commandId: CommandId.make("park-reject:rollback-failed"),
+          threadId: failedRollback.threadId,
+          snapshotAt: failedRollback.snapshotAt,
+          settledReason: "parked",
+        })
+        .pipe(Effect.flip);
+      assert.instanceOf(rejectedRollback, Orchestrator.OrchestratorDispatchError);
+      assert.isNull((yield* projections.getThread(failedRollback.threadId)).settledOverride);
+
+      const limited = yield* setupWithRunStatus("limit-recovery", "failed");
+      const limitedThread = yield* projections.getThread(limited.threadId);
+      yield* eventSink.write({
+        events: [
+          {
+            id: EventId.make("event:parked-meta:limit-recovery"),
+            type: "thread.metadata-updated",
+            threadId: limited.threadId,
+            occurredAt: now,
+            payload: {
+              ...limitedThread,
+              limitRecovery: {
+                runId: limited.runId,
+                resetAt: DateTime.formatIso(DateTime.add(now, { hours: 24 })),
+                autoResume: true,
+                snooze: false,
+              },
+              updatedAt: now,
+            },
+          },
+        ],
+      });
+      const rejectedLimit = yield* orchestrator
+        .dispatch({
+          type: "thread.auto-settle",
+          commandId: CommandId.make("inactivity-reject:limit-recovery"),
+          threadId: limited.threadId,
+          snapshotAt: (yield* projections.getThread(limited.threadId)).updatedAt,
+          settledReason: "inactivity",
+        })
+        .pipe(Effect.flip);
+      assert.instanceOf(rejectedLimit, Orchestrator.OrchestratorDispatchError);
+      assert.isNull((yield* projections.getThread(limited.threadId)).settledOverride);
+
+      const clean = yield* setupWithRunStatus("completed", "completed");
+      yield* orchestrator.dispatch({
+        type: "thread.auto-settle",
+        commandId: CommandId.make("park-accept:completed"),
+        threadId: clean.threadId,
+        snapshotAt: clean.snapshotAt,
+        settledReason: "parked",
+      });
+      assert.equal((yield* projections.getThread(clean.threadId)).settledOverride, "settled");
+    }).pipe(Effect.provide(layerTest)),
 );
 
 it.effect("a removed checkout's parked settlement ignores another live chat that shared it", () =>

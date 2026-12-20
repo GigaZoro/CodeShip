@@ -26,7 +26,10 @@ import type {
   OrchestrationV2ShellSnapshot,
   OrchestrationV2ThreadShell,
 } from "@t3tools/contracts/orchestrationV2";
-import { isListedThreadLineage } from "@t3tools/contracts/orchestrationV2";
+import {
+  isListedThreadLineage,
+  OrchestrationV2RunStatus,
+} from "@t3tools/contracts/orchestrationV2";
 import { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import type { PullRequestSummary } from "@t3tools/contracts/pullRequest";
 import {
@@ -102,6 +105,8 @@ type SettlementShell = OrchestrationV2ThreadShell &
     | "parentResultKey"
     | "hasScheduledFollowUp"
     | "hasActiveLaunchedChat"
+    | "rollbackFailure"
+    | "limitRecovery"
   >;
 
 function shell(overrides: Partial<SettlementShell> = {}): SettlementShell {
@@ -444,6 +449,23 @@ describe("resolveAutoSettlementAt", () => {
     ).toBeNull();
     expect(
       ThreadSettlementService.resolveAutoSettlementAt({ ...input, autoSettleAfterDays: null }),
+    ).toBeNull();
+    const limitedRunId = RunId.make("run-limit-recovery");
+    expect(
+      ThreadSettlementService.resolveAutoSettlementAt({
+        ...input,
+        thread: {
+          ...idle,
+          status: "failed",
+          latestRunId: limitedRunId,
+          limitRecovery: {
+            runId: limitedRunId,
+            resetAt: DateTime.formatIso(at(DAY_MS)),
+            autoResume: true,
+            snooze: false,
+          },
+        },
+      }),
     ).toBeNull();
   });
 
@@ -2760,11 +2782,13 @@ describe("ThreadSettlementServiceV2 worker", () => {
   it.effect("parks a worktree chat that stayed open past the idle threshold", () =>
     Effect.gen(function* () {
       yield* TestClock.setTime(Date.parse(NOW));
-      expect(yield* sweepOnce(idleThread("park-idle"))).toEqual({
-        parks: 1,
-        settled: ["parked"],
-        decisions: ["parked"],
-      });
+      for (const status of ["idle", "completed"] as const) {
+        expect(yield* sweepOnce(idleThread(`park-${status}`, 13, { status })), status).toEqual({
+          parks: 1,
+          settled: ["parked"],
+          decisions: ["parked"],
+        });
+      }
     }),
   );
 
@@ -2811,49 +2835,66 @@ describe("ThreadSettlementServiceV2 worker", () => {
     }),
   );
 
-  it.effect("does not park a chat that is recent, busy, owes work or shares its worktree", () =>
-    Effect.gen(function* () {
-      yield* TestClock.setTime(Date.parse(NOW));
-      const shared = idleThread("park-shared");
-      const cases = [
-        { name: "recent", thread: idleThread("park-recent", 1), options: {} },
-        {
-          name: "queued work",
-          thread: idleThread("park-queued", 13, { hasPendingScheduledWork: true }),
-          options: {},
-        },
-        {
-          name: "scheduled follow-up",
-          thread: idleThread("park-follow-up", 13, { hasScheduledFollowUp: true }),
-          options: {},
-        },
-        {
-          name: "launched chat",
-          thread: idleThread("park-launcher", 13, { hasActiveLaunchedChat: true }),
-          options: {},
-        },
-        {
-          name: "terminal command",
-          thread: idleThread("park-busy"),
-          options: { hasActiveSubprocess: () => Effect.succeed(true) },
-        },
-        {
-          name: "shared worktree",
-          thread: shared,
-          options: {
-            currentThreads: [
-              appThread(shared.id, null, parkWorktree),
-              appThread(ThreadId.make("park-other-owner"), null, parkWorktree),
-            ],
+  it.effect(
+    "does not park a chat that is recent, busy, unfinished, owes work or shares its worktree",
+    () =>
+      Effect.gen(function* () {
+        yield* TestClock.setTime(Date.parse(NOW));
+        const shared = idleThread("park-shared");
+        const cases = [
+          { name: "recent", thread: idleThread("park-recent", 1), options: {} },
+          ...OrchestrationV2RunStatus.literals
+            .filter((status) => status !== "completed")
+            .map((status) => ({
+              name: `${status} run`,
+              thread: idleThread(`park-status-${status}`, 13, { status }),
+              options: {},
+            })),
+          {
+            name: "failed rollback",
+            thread: idleThread("park-rollback-failed", 13, {
+              status: "completed",
+              rollbackFailure: { requestId: CommandId.make("rollback"), message: "Restore failed" },
+            }),
+            options: {},
           },
-        },
-      ];
-      for (const testCase of cases) {
-        const outcome = yield* sweepOnce(testCase.thread, testCase.options);
-        expect(outcome.parks, testCase.name).toBe(0);
-        expect(outcome.settled, testCase.name).toEqual([]);
-      }
-    }),
+          {
+            name: "queued work",
+            thread: idleThread("park-queued", 13, { hasPendingScheduledWork: true }),
+            options: {},
+          },
+          {
+            name: "scheduled follow-up",
+            thread: idleThread("park-follow-up", 13, { hasScheduledFollowUp: true }),
+            options: {},
+          },
+          {
+            name: "launched chat",
+            thread: idleThread("park-launcher", 13, { hasActiveLaunchedChat: true }),
+            options: {},
+          },
+          {
+            name: "terminal command",
+            thread: idleThread("park-busy"),
+            options: { hasActiveSubprocess: () => Effect.succeed(true) },
+          },
+          {
+            name: "shared worktree",
+            thread: shared,
+            options: {
+              currentThreads: [
+                appThread(shared.id, null, parkWorktree),
+                appThread(ThreadId.make("park-other-owner"), null, parkWorktree),
+              ],
+            },
+          },
+        ];
+        for (const testCase of cases) {
+          const outcome = yield* sweepOnce(testCase.thread, testCase.options);
+          expect(outcome.parks, testCase.name).toBe(0);
+          expect(outcome.settled, testCase.name).toEqual([]);
+        }
+      }),
   );
 
   it.effect("does not park a chat the other rules settle", () =>
