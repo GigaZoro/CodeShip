@@ -175,17 +175,30 @@ function accountState(credit: ServerProviderApiCredit, now: number): ApiCreditAc
   return credit.estimatedRemainingUsd === null ? "unknown" : "available";
 }
 
+// Provider snapshots include the recorded spend. Only Usage computes a remaining estimate.
+function providerAccountState(credit: ServerProviderApiCredit, now: number) {
+  const state = accountState(credit, now);
+  if (
+    credit.spendUsd === null &&
+    (state === "unknown" || state === "available" || state === "spent")
+  ) {
+    return "unpriced";
+  }
+  return state === "unknown" ? "available" : state;
+}
+
 /** A credit check can itself spend money. Leave known stops for Usage to explain. */
 export function apiCreditCheckBlocker(
   credit: ServerProviderApiCredit | undefined,
   now: number,
 ): string | null {
-  const state = credit && accountState(credit, now);
+  const state = credit && providerAccountState(credit, now);
   if (state === "charge_stopped")
     return t("Anthropic reported a charge. Review billing in Usage → API credits.");
   if (credit && state === "unpriced") return billingWarning(credit, state);
   if (
     credit &&
+    credit.grantUsd > 0 &&
     !credit.grantStopped &&
     credit.stopKind !== "grant_reached" &&
     Date.parse(credit.cycleEnd) > now &&
@@ -387,8 +400,7 @@ export function summarizeProviderApiCredit(
 ): ProviderApiCreditSummary {
   const expiresAt = displayedExpiry(credit, now);
   const expired = expiryMillis(expiresAt) <= now;
-  const raw = accountState(credit, now);
-  const state = raw === "unknown" ? "available" : raw;
+  const state = providerAccountState(credit, now);
   const grant = formatUsd(credit.grantUsd);
   const hasValidExpiry = Number.isFinite(Date.parse(expiresAt));
   const expiryLabel =

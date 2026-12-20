@@ -65,6 +65,10 @@ vi.mock("../../state/server", async (importOriginal) => {
         ...actual.serverEnvironment.retryUsageLimit,
         permissionAtom: () => Atom.make(true),
       },
+      checkApiCredit: {
+        ...actual.serverEnvironment.checkApiCredit,
+        permissionAtom: (id: EnvironmentId) => Atom.make(id === environmentId),
+      },
     },
   };
 });
@@ -272,6 +276,16 @@ it("two sign-ins offer one batch action named for its target", async () => {
   await screen.getByRole("button", { name: "Sign in to all 2 MCP server sign-ins" }).click();
   await expect.element(page.getByRole("dialog")).toBeVisible();
   await expect.element(page.getByText(/1 of 2/)).toBeVisible();
+});
+
+it("keeps plan retries when a machine does not permit API credit checks", async () => {
+  const holds = [hold("a", true), hold("b")].map((entry) => ({
+    ...entry,
+    environmentId: "plan-only" as EnvironmentId,
+  }));
+  await using screen = await render(<Harness holds={holds} />, { router: "/" });
+  await expect.element(screen.getByRole("button", { name: "Try again: b (Mac)" })).toBeVisible();
+  expect(screen.getByRole("button", { name: "Check API credit: a (Mac)" }).query()).toBeNull();
 });
 
 it("an API-credit hold says a check can bill before the click and never joins Retry all", async () => {

@@ -43,6 +43,9 @@ function EnvironmentHolds({
   });
   const checkApiCredit = useAtomCommand(serverEnvironment.checkApiCredit, { reportFailure: false });
   const canRetry = useAtomValue(serverEnvironment.retryUsageLimit.permissionAtom(environmentId));
+  const canCheckApiCredit = useAtomValue(
+    serverEnvironment.checkApiCredit.permissionAtom(environmentId),
+  );
   const timestampFormat = usePrimarySettings((settings) => settings.timestampFormat);
   const held = heldAccountsForDriver(
     serverConfig?.providers ?? [],
@@ -68,7 +71,7 @@ function EnvironmentHolds({
               formatUpcomingTimestamp(isoDate, timestampFormat, now),
             )}
           </span>
-          {canRetry && !hold.chargeStopped ? (
+          {(hold.apiCredit ? canCheckApiCredit : canRetry) && !hold.chargeStopped ? (
             <RetryAccountButton
               apiCredit={hold.apiCredit === true}
               variant="outline"

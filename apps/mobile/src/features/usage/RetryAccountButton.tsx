@@ -47,7 +47,8 @@ export function RetryAccountButton({
     reportFailure: false,
   });
   const checkApiCredit = useAtomCommand(serverEnvironment.checkApiCredit, { reportFailure: false });
-  const permitted = useAtomValue(serverEnvironment.retryUsageLimit.permissionAtom(environmentId));
+  const action = apiCredit ? serverEnvironment.checkApiCredit : serverEnvironment.retryUsageLimit;
+  const permitted = useAtomValue(action.permissionAtom(environmentId));
   const [pending, setPending] = useState(false);
   const [outcome, setOutcome] = useState<Outcome | null>(null);
   async function retry() {

@@ -64,9 +64,10 @@ function HoldRetryButton(props: {
 }) {
   const { hold } = props.blocker;
   const retry = useRetryUsageHold();
-  const canRetry = useAtomValue(
-    serverEnvironment.retryUsageLimit.permissionAtom(hold.environmentId),
-  );
+  const action = hold.hold.apiCredit
+    ? serverEnvironment.checkApiCredit
+    : serverEnvironment.retryUsageLimit;
+  const canRetry = useAtomValue(action.permissionAtom(hold.environmentId));
   const timestampFormat = usePrimarySettings((settings) => settings.timestampFormat);
   if (!canRetry) return null;
   return (

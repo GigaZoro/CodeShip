@@ -5,13 +5,15 @@ import { expect, it } from "vite-plus/test";
 import {
   apiCreditBillingAction,
   apiCreditBillingReview,
+  apiCreditCheckBlocker,
   formatApiCreditAmount,
   formatApiCreditTotal,
   summarizeApiCredits,
   summarizeProviderApiCredit,
 } from "./apiCredits.ts";
 
-const NOW = Date.parse("2026-11-30T00:00:00.000Z");
+const NOW_ISO = "2026-11-30T00:00:00.000Z";
+const NOW = Date.parse(NOW_ISO);
 
 const plan = (
   id: string,
@@ -65,6 +67,35 @@ it("excludes an unconfirmed key and a charge stop even when the raw amount is av
     expect(summarizeProviderApiCredit(credit, NOW).state).toBe(state);
     expect(summary.next).toBeNull();
     expect(summary.usableGrantUsd).toBe(0);
+  }
+});
+
+it("distinguishes a provider snapshot without an estimate from an unsafe credit check", () => {
+  const row = plan("sample", [{ id: "api", cycleEnd: "2026-12-26T00:00:00Z", remaining: 125 }]);
+  const credit = { ...row.apiAccounts[0]!.credit, estimatedRemainingUsd: null };
+  expect(apiCreditCheckBlocker(credit, NOW)).toBeNull();
+  expect(apiCreditCheckBlocker({ ...credit, spendUsd: 0 }, NOW)).toBeNull();
+  const refused = { ...credit, balanceState: "exhausted", stopKind: "provider_refused" } as const;
+  expect(apiCreditCheckBlocker(refused, NOW)).toBeNull();
+  expect(apiCreditCheckBlocker({ ...refused, spendUsd: null }, NOW)).not.toBeNull();
+  for (const guard of [
+    { grantUsd: 0 },
+    { spendUsd: null },
+    { unpricedUsage: true },
+    { stopKind: "missing_usage" },
+    { stopKind: "pricing_unavailable" },
+    { stopKind: "meter_fault" },
+    { stopKind: "charge_reported" },
+    { stopKind: "grant_reached" },
+    { chargeStopped: true },
+    { grantStopped: true },
+    { enabled: false },
+    { configurationError: "Unavailable" },
+    { unattested: true },
+    { billingConfirmedUntil: NOW_ISO },
+    { cycleEnd: NOW_ISO },
+  ] as const) {
+    expect(apiCreditCheckBlocker({ ...credit, ...guard }, NOW)).not.toBeNull();
   }
 });
 
