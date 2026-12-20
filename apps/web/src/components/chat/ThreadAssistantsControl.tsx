@@ -48,6 +48,7 @@ export function ThreadAssistantsControl(props: {
         <TooltipTrigger
           render={
             <ThreadDetailsControl
+              usageId="assistants.open"
               size="sm"
               variant="ghost"
               part="primary"
@@ -70,6 +71,7 @@ export function ThreadAssistantsControl(props: {
         <MenuTrigger
           render={
             <ThreadDetailsControl
+              usageId="assistants.options"
               size="sm"
               variant="ghost"
               part="secondary"

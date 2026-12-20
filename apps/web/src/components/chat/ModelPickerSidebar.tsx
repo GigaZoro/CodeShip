@@ -50,6 +50,7 @@ function RailTab(props: {
               className="relative isolate flex w-full cursor-pointer aspect-square items-center justify-center rounded-md transition-colors hover:bg-foreground/10 focus-visible:bg-foreground/10 focus-visible:outline-none"
               onClick={props.onSelect}
               type="button"
+              data-ui-usage="run.favorites"
               aria-label={props.label}
               aria-pressed={props.selected}
             >
@@ -181,6 +182,7 @@ export const ModelPickerSidebar = memo(function ModelPickerSidebar(props: {
                 focusableWhenDisabled={!isDisabled}
                 aria-pressed={isSelected}
                 type="button"
+                data-ui-usage="run.provider"
                 aria-label={isUnavailable || isContextDisabled ? tooltip : entry.displayName}
               >
                 <ProviderInstanceIcon

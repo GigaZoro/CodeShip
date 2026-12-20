@@ -56,6 +56,7 @@ import { useNewThreadHandler } from "~/hooks/useHandleNewThread";
 import { useCopyToClipboard } from "~/hooks/useCopyToClipboard";
 import { isCommandPaletteOpen } from "~/commandPaletteBus";
 import { resolveShortcutCommand, type ShortcutMatchContext } from "~/keybindings";
+import { reportShortcutRun } from "~/shortcuts/commandRuns";
 import { primaryServerKeybindingsAtom } from "~/state/server";
 import {
   prepareDraftCheckout,
@@ -641,15 +642,16 @@ export function PullRequestDetailPanel({
     if (command !== "pullRequest.copyNumber") return;
     event.preventDefault();
     event.stopPropagation();
-    if (!event.repeat)
-      copyReference(
-        `#${reference.number}`,
-        changeRequestTermKind(terminology) === "mr"
-          ? t("Failed to copy MR number")
-          : changeRequestTermKind(terminology) === "cr"
-            ? t("Failed to copy change request number")
-            : t("Failed to copy PR number"),
-      );
+    if (event.repeat) return;
+    reportShortcutRun(event, command);
+    copyReference(
+      `#${reference.number}`,
+      changeRequestTermKind(terminology) === "mr"
+        ? t("Failed to copy MR number")
+        : changeRequestTermKind(terminology) === "cr"
+          ? t("Failed to copy change request number")
+          : t("Failed to copy PR number"),
+    );
   });
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- window keydown capture listener for the copy-number shortcut
   useEffect(() => {

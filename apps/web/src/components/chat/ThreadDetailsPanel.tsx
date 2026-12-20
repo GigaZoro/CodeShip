@@ -431,6 +431,7 @@ export function ThreadDetailsPanel(props: ThreadDetailsPanelProps) {
           {/* Shown only when no section above has content, so an emptied card can be refilled. */}
           <div className="p-2 group-has-[>section>:last-child:not(:empty)]/details-items:hidden">
             <ThreadDetailsControl
+              usageId="items.choose"
               size="xs"
               variant="ghost"
               part="row"

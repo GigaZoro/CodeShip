@@ -17,6 +17,7 @@ import { Input } from "../components/ui/input";
 import { Label } from "../components/ui/label";
 import { toastManager } from "../components/ui/toast";
 import { randomUUID } from "../lib/utils";
+import { subscribeCommandRuns } from "../shortcuts/commandRuns";
 import { registerCommands } from "../shortcuts/dispatcher";
 import { t } from "~/i18n";
 import { collectCaptureContext, type UiCaptureContext } from "./captureContext";
@@ -34,7 +35,7 @@ import {
   syncUsageCounters,
   USAGE_COUNTERS_STORAGE_KEY,
 } from "./usageCounters";
-import { resolveUsageTarget } from "./usageTarget";
+import { commandUsageKey, resolveUsageTarget } from "./usageTarget";
 
 interface PendingCapture {
   readonly createdAt: string;
@@ -105,6 +106,9 @@ function useUiFeedbackListeners(readRoute: () => string) {
     document.addEventListener("visibilitychange", onHidden);
     window.addEventListener("pagehide", flushUsageCounters);
     window.addEventListener("storage", onStorage);
+    const disposeCommandRuns = subscribeCommandRuns((command, source) =>
+      recordUsage(commandUsageKey(command, source)),
+    );
     const disposeCommands = registerCommands({
       "uiFeedback.capture": (event) => {
         event.preventDefault();
@@ -124,6 +128,7 @@ function useUiFeedbackListeners(readRoute: () => string) {
       window.removeEventListener("pagehide", flushUsageCounters);
       window.removeEventListener("storage", onStorage);
       disposeCommands();
+      disposeCommandRuns();
       if (exportTimer !== null) window.clearInterval(exportTimer);
       flushUsageCounters();
     };

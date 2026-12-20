@@ -306,7 +306,13 @@ const RunContextSelector = memo(function RunContextSelector({
   return (
     <Menu>
       <MenuTrigger
-        render={isPanel ? <ThreadDetailsControl part="select" /> : <ComposerControl size="xs" />}
+        render={
+          isPanel ? (
+            <ThreadDetailsControl usageId="run-context" part="select" />
+          ) : (
+            <ComposerControl size="xs" />
+          )
+        }
         className={isPanel ? undefined : "min-w-0 max-w-full flex-initial justify-start"}
         onContextMenu={handleContextMenu}
         onMouseDownCapture={

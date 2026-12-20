@@ -208,6 +208,7 @@ vi.mock(import("~/assets/longLivedAssetUrls"), async (importOriginal) => ({
 
 import { AppAtomRegistryProvider } from "~/rpc/atomRegistry";
 import { Route as ArtifactsRoute } from "~/routes/_chat.artifacts";
+import { findUnlabeledUsageControls } from "~/uiFeedback/usageTarget";
 import { render } from "../../../test/render";
 import { DraftId } from "../../composerDraftStore";
 import { __setClientSettingsForTests } from "../../hooks/useSettings";
@@ -354,6 +355,18 @@ function Panel({
 async function expandControls() {
   await page.getByRole("button", { name: /^Workspace and Git controls/ }).click();
 }
+
+it("names every thread details control for the usage counters", async () => {
+  using fixture = setup({
+    workspaceRoot: "/work/plain",
+    folder: "/work/plain",
+    pullRequests: [linkedPullRequest],
+  });
+  await using _screen = await render(<Panel fixture={fixture} withScripts onMachines />);
+  await expandControls();
+  await expect.element(page.getByText("#27513")).toBeVisible();
+  expect(findUnlabeledUsageControls()).toEqual([]);
+});
 
 it("offers no git controls in a No project thread, but shows its linked pull request", async () => {
   using fixture = setup({

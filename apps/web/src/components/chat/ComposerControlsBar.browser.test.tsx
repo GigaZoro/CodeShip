@@ -18,6 +18,7 @@ import { render } from "../../../test/render";
 import { deriveProviderInstanceEntries } from "../../providerInstances";
 import { serverEnvironment } from "../../state/server";
 import { ComposerControlsBar } from "./ComposerControlsBar";
+import { findUnlabeledUsageControls, resolveUsageTarget } from "~/uiFeedback/usageTarget";
 import { markOpenToPermissions } from "./composerEventScope";
 import { resolveRuntimeModeOption, runtimeModeOptions } from "./runtimeModeConfig";
 
@@ -404,4 +405,25 @@ it("keeps a mode blocked by policy reachable to read why, and arrows past it", a
   await expect
     .element(screen.getByRole("status", { name: "Current mode" }))
     .toHaveTextContent("auto");
+});
+
+it("counts the run chip and each choice in its picker under their own usage ids", async () => {
+  await using screen = await render(
+    <RunChip initialMode="approval-required" defaultRuntimeMode="approval-required" />,
+  );
+  const chip = screen.getByRole("button", { name: /Claude sonnet/ });
+  expect(resolveUsageTarget(chip.element())).toBe("composer:run");
+
+  await chip.click();
+  await expect.element(page.getByRole("radio", { name: "Auto-accept edits" })).toBeVisible();
+  expect(findUnlabeledUsageControls()).toEqual([]);
+  expect(resolveUsageTarget(page.getByRole("option", { name: /Claude opus/ }).element())).toBe(
+    "composer:run.model",
+  );
+  expect(resolveUsageTarget(page.getByRole("radio", { name: /^High/ }).element())).toBe(
+    "composer:run.effort",
+  );
+  expect(resolveUsageTarget(page.getByRole("radio", { name: "Auto-accept edits" }).element())).toBe(
+    "composer:run.mode",
+  );
 });

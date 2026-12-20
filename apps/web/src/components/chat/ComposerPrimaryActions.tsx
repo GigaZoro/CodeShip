@@ -199,6 +199,7 @@ function StopGenerationButton({
       <TooltipTrigger
         render={
           <button
+            data-ui-usage="stop"
             type="button"
             className={cn(
               "flex shrink-0 cursor-pointer items-center justify-center rounded-full bg-destructive/90 text-white shadow-xs shadow-destructive/24 inset-shadow-control-highlight transition-colors duration-150 hover:bg-destructive active:inset-shadow-control-pressed active:shadow-none disabled:cursor-default disabled:opacity-64 disabled:hover:bg-destructive/90 [&_svg]:pointer-events-none",
@@ -348,6 +349,7 @@ export const ComposerPrimaryActions = memo(function ComposerPrimaryActions({
         {pendingAction.questionIndex > 0 ? (
           compact ? (
             <Button
+              data-ui-usage="question.previous"
               size="icon-sm"
               variant="outline"
               {...pointerFocusProps}
@@ -359,6 +361,7 @@ export const ComposerPrimaryActions = memo(function ComposerPrimaryActions({
             </Button>
           ) : (
             <Button
+              data-ui-usage="question.previous"
               size="sm"
               variant="outline"
               {...pointerFocusProps}
@@ -371,6 +374,7 @@ export const ComposerPrimaryActions = memo(function ComposerPrimaryActions({
         ) : null}
         {children}
         <button
+          data-ui-usage="question.submit"
           type="submit"
           className={cn(messageActionPillClassName, "h-8 sm:h-7", compact ? "px-3" : "px-4")}
           {...pointerFocusProps}
@@ -458,6 +462,7 @@ export const ComposerPrimaryActions = memo(function ComposerPrimaryActions({
   const isBusyOrHeld = isSendBusy || isSendHeld;
   const sendButton = (
     <button
+      data-ui-usage="send"
       type={showResume ? "button" : "submit"}
       className={cn(
         "relative isolate flex h-9 w-9 items-center justify-center overflow-hidden rounded-full shadow-xs transition-all duration-150 enabled:cursor-pointer enabled:inset-shadow-control-highlight hover:scale-105 active:inset-shadow-control-pressed active:shadow-none disabled:pointer-events-none disabled:shadow-none disabled:hover:scale-100 sm:h-8 sm:w-8 [&_svg]:pointer-events-none",
@@ -537,6 +542,7 @@ export const ComposerPrimaryActions = memo(function ComposerPrimaryActions({
           <MenuTrigger
             render={
               <Button
+                data-ui-usage="send.options"
                 size="icon-xs"
                 variant="ghost"
                 aria-label={t("Choose how to send")}
@@ -599,6 +605,7 @@ export const ComposerPrimaryActions = memo(function ComposerPrimaryActions({
         <TooltipTrigger
           render={
             <button
+              data-ui-usage="send.compact"
               type="button"
               className="flex h-7 shrink-0 cursor-pointer items-center gap-1.5 rounded-(--control-radius) px-2 font-medium text-base text-foreground/80 tabular-nums outline-none hover:bg-accent hover:text-foreground focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring disabled:pointer-events-none disabled:opacity-64 sm:text-sm aria-pressed:bg-accent/60 aria-pressed:text-foreground [&_svg]:pointer-events-none [&_svg]:size-4 [&_svg]:text-muted-foreground"
               {...pointerFocusProps}

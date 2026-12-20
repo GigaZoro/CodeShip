@@ -57,6 +57,7 @@ import {
   resolveShortcutCommand,
   shortcutLabelForCommand,
 } from "../../keybindings";
+import { reportShortcutRun } from "../../shortcuts/commandRuns";
 import {
   useEnvironmentModelPreferences,
   useToggleEnvironmentModelFavorite,
@@ -235,6 +236,7 @@ function ModelPickerProviderNotices({
               </p>
               <InlineButton
                 className="mt-1"
+                data-ui-usage="run.provider-setup"
                 onClick={() => {
                   onRequestClose?.();
                   onOpenProviderSetup?.(entry.instanceId);
@@ -260,6 +262,7 @@ function ModelPickerProviderNotices({
             <>
               {" "}
               <InlineButton
+                data-ui-usage="run.provider-settings"
                 onClick={() => {
                   onRequestClose?.();
                   void navigate({ to: "/settings/providers" });
@@ -947,6 +950,7 @@ export const ModelPickerContent = memo(function ModelPickerContent(props: {
     if (command === "modelPicker.previousProvider" || command === "modelPicker.nextProvider") {
       event.preventDefault();
       event.stopPropagation();
+      reportShortcutRun(event, command);
       const next = adjacentModelPickerProvider({
         entries: sidebarInstanceEntries,
         selectedInstanceId,
@@ -1205,6 +1209,7 @@ export const ModelPickerContent = memo(function ModelPickerContent(props: {
                       selectedFill={false}
                       index={index}
                       value={AUTO_KEY}
+                      data-ui-usage="run.auto"
                       className="group w-full !min-w-0 max-w-full cursor-pointer"
                     >
                       <RouteIcon className="size-4 shrink-0" aria-hidden />
@@ -1225,6 +1230,7 @@ export const ModelPickerContent = memo(function ModelPickerContent(props: {
                       hideIndicator
                       index={index}
                       value={modelKey}
+                      data-ui-usage="run.more"
                       aria-expanded={legacySection.isExpanded}
                       className="group w-full cursor-pointer"
                     >
@@ -1243,6 +1249,7 @@ export const ModelPickerContent = memo(function ModelPickerContent(props: {
                       index={index}
                       value={modelKey}
                       disabled={unavailable}
+                      data-ui-usage="run.subprovider"
                       aria-expanded={unavailable ? undefined : subProviderSection.isExpanded}
                       className="group w-full cursor-pointer"
                     >

@@ -129,6 +129,8 @@ export const ProviderModelPicker = memo(function ProviderModelPicker(props: {
   triggerDetail?: string | null;
   /** Composer shortcuts this trigger answers besides the picker's own. */
   triggerShortcuts?: string;
+  /** Counts the trigger under this id, and choices in its popup, in the composer's usage counters. */
+  composerUsageId?: string;
   /**
    * Docks an effort column beside the list and a footer under both. The popup then stays open
    * until Escape or an outside press, and picking a model moves focus to its levels.
@@ -434,6 +436,7 @@ export const ProviderModelPicker = memo(function ProviderModelPicker(props: {
             size={size}
             data-chat-provider-model-picker="true"
             data-composer-shortcut={props.triggerShortcuts}
+            data-ui-usage={props.composerUsageId}
             onClick={(event) => {
               if (!isMenuOpen || !docked) return;
               const toPermissions = focusRequestedPermission(true, triggerRef.current);
@@ -548,6 +551,7 @@ export const ProviderModelPicker = memo(function ProviderModelPicker(props: {
       </PopoverTrigger>
       <PopoverPopup
         {...(props.isComposerOwned ? composerFloatingLayerProps : {})}
+        data-ui-usage-area={props.composerUsageId ? "composer" : undefined}
         ref={(popup) => {
           popupRef.current = popup;
           const unlock = lockBackgroundScroll(popup);

@@ -210,6 +210,7 @@ export function ComposerControlsBar(props: {
         .filter(Boolean)
         .join(", ")}
       triggerShortcuts="composer.effort composer.mode"
+      composerUsageId="run"
       effortColumn={autoOn ? undefined : <ComposerEffortColumn traits={traitsInput} />}
       footer={
         <>

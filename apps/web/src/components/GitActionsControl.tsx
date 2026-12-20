@@ -1442,6 +1442,7 @@ function CheckoutGitActionsControl({
     <>
       {!showActions ? null : !isRepo ? (
         <ThreadDetailsControl
+          usageId="git.init"
           size="xs"
           variant="ghost"
           part="row"
@@ -1478,6 +1479,7 @@ function CheckoutGitActionsControl({
                   openOnHover
                   render={
                     <ThreadDetailsControl
+                      usageId="git.quick-action"
                       aria-disabled="true"
                       part="primary"
                       panel
@@ -1504,6 +1506,7 @@ function CheckoutGitActionsControl({
                 <TooltipTrigger
                   render={
                     <ThreadDetailsControl
+                      usageId="git.quick-action"
                       data-toolbar-control=""
                       variant="ghost"
                       size="xs"
@@ -1546,6 +1549,7 @@ function CheckoutGitActionsControl({
                         <MenuTrigger
                           render={
                             <ThreadDetailsControl
+                              usageId="git.options"
                               aria-label={t("Git action options")}
                               data-toolbar-control=""
                               size="sm"
@@ -1587,6 +1591,7 @@ function CheckoutGitActionsControl({
           <TooltipTrigger
             render={
               <ThreadDetailsControl
+                usageId="git.changes"
                 type="button"
                 variant="ghost"
                 size="sm"

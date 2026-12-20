@@ -83,6 +83,7 @@ import { isCommandPaletteOpen } from "~/commandPaletteBus";
 import { isElectron } from "~/env";
 import { useLiveRefresh } from "~/hooks/useLiveRefresh";
 import { resolveShortcutCommand, shortcutLabelForCommand } from "~/keybindings";
+import { reportShortcutRun } from "~/shortcuts/commandRuns";
 import { isTerminalFocused } from "~/lib/terminalFocus";
 import { usePanelAnimationSettings, usePanelPresence } from "~/panelAnimations";
 import {
@@ -490,6 +491,7 @@ export function IssuesPage() {
     event.preventDefault();
     event.stopPropagation();
     if (event.repeat) return;
+    reportShortcutRun(event, command);
     if (command === "rightPanel.close") closeSurface(panelSurface);
     else toggleRightPanel();
   });

@@ -79,6 +79,7 @@ export function ComposerRunPermissions(props: {
               aria-label={option.label}
               aria-describedby={`${descriptionId}-${option.mode}`}
               data-runtime-mode={option.mode}
+              data-ui-usage="run.mode"
               // Not `disabled`: a blocked mode still takes hover and focus to show its reason.
               aria-disabled={blocked || undefined}
               tabIndex={checked ? 0 : -1}

@@ -16,6 +16,8 @@ import {
   resolveAddProjectEntry,
   createCommandPaletteSearchState,
   reduceCommandPaletteSearchState,
+  paletteItemCommandId,
+  type CommandPaletteItem,
   type CommandPaletteUiState,
 } from "./CommandPalette.logic";
 
@@ -1014,5 +1016,33 @@ describe("newThreadNoProjectIndex", () => {
   it("keeps a pinned or current scratch project in its own place", () => {
     expect(newThreadNoProjectIndex([entry(false, true, true), entry()])).toBe(0);
     expect(newThreadNoProjectIndex([entry(true), entry(true, false, true), entry()])).toBe(1);
+  });
+});
+
+describe("paletteItemCommandId", () => {
+  const row = (fields: Partial<CommandPaletteItem>): CommandPaletteItem => ({
+    kind: "action",
+    value: "",
+    searchTerms: [],
+    title: "",
+    icon: null,
+    ...fields,
+  });
+
+  it("counts a row by its command, or by its action's kind without the ids after it", () => {
+    expect([
+      paletteItemCommandId(row({ value: "action:x", shortcutCommand: "sidebar.toggle" })),
+      paletteItemCommandId(row({ value: "action:new-thread" })),
+      paletteItemCommandId(row({ value: "action:ask-agent:review-my-diff" })),
+    ]).toEqual(["sidebar.toggle", "action:new-thread", "action:ask-agent"]);
+  });
+
+  it("counts nothing for a row that picks a thread, a project or a file", () => {
+    const thread = { environmentId: EnvironmentId.make("env"), threadId: ThreadId.make("t") };
+    expect([
+      paletteItemCommandId(row({ value: "thread:t", threadRef: thread })),
+      paletteItemCommandId(row({ value: "action:jump", shortcutCommand: "thread.jump.1" })),
+      paletteItemCommandId(row({ value: "project:secret-project" })),
+    ]).toEqual([null, null, null]);
   });
 });

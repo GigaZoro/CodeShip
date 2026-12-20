@@ -58,6 +58,7 @@ import { primaryServerKeybindingsAtom, serverEnvironment } from "../../state/ser
 import { isCommandPaletteOpen } from "../../commandPaletteBus";
 import { isModelPickerOpen } from "../../modelPickerVisibility";
 import { shortcutLabelForCommand } from "../../keybindings";
+import { reportShortcutRun } from "../../shortcuts/commandRuns";
 import { useUsage, type EnvironmentUsageStatus } from "../../state/usage";
 import { useAtomCommand } from "../../state/use-atom-command";
 import {
@@ -407,6 +408,7 @@ export function UsagePage() {
     if (command === "usage.open") {
       event.preventDefault();
       event.stopPropagation();
+      reportShortcutRun(event, command);
       void returnToMainApp();
       return;
     }
@@ -417,6 +419,7 @@ export function UsagePage() {
 
     event.preventDefault();
     event.stopPropagation();
+    if (command !== null) reportShortcutRun(event, command);
     if (metricOption) selectMetric(metricOption.value);
     if (periodOption && !showingLimits) selectWindow(periodOption.days);
   });

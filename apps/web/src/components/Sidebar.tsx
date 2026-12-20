@@ -167,6 +167,7 @@ import {
   threadJumpIndexFromCommand,
   threadTraversalDirectionFromCommand,
 } from "../keybindings";
+import { reportShortcutRun } from "../shortcuts/commandRuns";
 import { isModelPickerOpen } from "../modelPickerVisibility";
 import { isMacPlatform } from "~/lib/utils";
 import { readLocalApi } from "../localApi";
@@ -4471,6 +4472,7 @@ export default function Sidebar({
         const targetDraftId = draftIdByRowKey.get(targetRowKey);
         const targetThread = threadByKey.get(targetRowKey);
         if (targetDraftId === undefined && !targetThread) return false;
+        if (command !== null) reportShortcutRun(event, command);
         event.preventDefault();
         event.stopPropagation();
         if (targetDraftId !== undefined) navigateToDraft(targetDraftId);
@@ -4484,6 +4486,7 @@ export default function Sidebar({
           routeThreadRef,
         );
         if (next !== null) {
+          reportShortcutRun(event, command);
           event.preventDefault();
           event.stopPropagation();
           navigateToThread(scopeThreadRef(next.environmentId, next.id));

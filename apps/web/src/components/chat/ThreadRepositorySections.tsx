@@ -103,6 +103,7 @@ const RepositorySection = memo(function RepositorySection(props: {
       className="flex flex-col"
     >
       <ThreadDetailsControl
+        usageId="repositories.toggle"
         size="sm"
         variant="ghost"
         part="row"
@@ -152,6 +153,7 @@ const RepositorySection = memo(function RepositorySection(props: {
           />
           {props.removable ? (
             <ThreadDetailsControl
+              usageId="repositories.remove"
               size="sm"
               variant="ghost"
               part="row"
@@ -313,6 +315,7 @@ export function ThreadRepositorySections(props: ThreadRepositorySectionsProps) {
       {sections.hidden.length > 0 ||
       (showAll && sections.visible.length > THREAD_REPOSITORY_SECTIONS_VISIBLE) ? (
         <ThreadDetailsControl
+          usageId="repositories.more"
           size="sm"
           variant="ghost"
           part="row"
@@ -330,7 +333,15 @@ export function ThreadRepositorySections(props: ThreadRepositorySectionsProps) {
       (taskFolder === null || (props.isServerThread && canAddWorktree)) ? (
         <Menu open={isPickerOpen} onOpenChange={setIsPickerOpen}>
           <MenuTrigger
-            render={<ThreadDetailsControl size="sm" variant="ghost" part="row" tone="muted" />}
+            render={
+              <ThreadDetailsControl
+                usageId="repositories.add"
+                size="sm"
+                variant="ghost"
+                part="row"
+                tone="muted"
+              />
+            }
             disabled={addingName !== null}
           >
             <PlusIcon className={THREAD_DETAILS_PANEL_ICON_CLASS} aria-hidden />

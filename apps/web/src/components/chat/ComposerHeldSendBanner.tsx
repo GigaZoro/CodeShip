@@ -38,6 +38,7 @@ export function heldComposerSendBannerItem(
     description: resolve(msg("Edit or press Esc to cancel")),
     actions: (
       <Button
+        data-ui-usage="held.cancel"
         size="xs"
         variant="ghost"
         onPointerDown={(event) => event.preventDefault()}

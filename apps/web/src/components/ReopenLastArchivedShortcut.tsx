@@ -4,6 +4,7 @@ import { useEffect, useEffectEvent, useRef } from "react";
 import { isCommandPaletteOpen } from "../commandPaletteBus";
 import { useReopenLastArchivedThread } from "../hooks/useReopenLastArchivedThread";
 import { resolveShortcutCommand } from "../keybindings";
+import { reportShortcutRun } from "../shortcuts/commandRuns";
 import { isInsideModalDialog } from "../lib/modalDialog";
 import { isTerminalFocused } from "../lib/terminalFocus";
 import { isModelPickerOpen } from "../modelPickerVisibility";
@@ -33,7 +34,9 @@ export function ReopenLastArchivedShortcut() {
       if (command !== "thread.reopenLastArchived" || isInsideModalDialog(event.target)) return;
       event.preventDefault();
       event.stopPropagation();
-      if (!event.repeat) reopen();
+      if (event.repeat) return;
+      reportShortcutRun(event, command);
+      reopen();
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);

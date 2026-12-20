@@ -48,6 +48,7 @@ export const ModelListRow = memo(function ModelListRow(props: {
       selectedFill={false}
       index={props.index}
       value={modelPickerModelKey(props.instanceId, props.slug)}
+      data-ui-usage="run.model"
       disabled={Boolean(props.disabledReason)}
       className={cn(
         "group relative w-full !min-w-0 max-w-full cursor-pointer",
@@ -116,6 +117,7 @@ export const ModelListRow = memo(function ModelListRow(props: {
                 event.stopPropagation();
               }}
               disabled={Boolean(props.disabledReason)}
+              data-ui-usage="run.favorite"
               aria-label={props.isFavorite ? t("Remove from favorites") : t("Add to favorites")}
             >
               <StarIcon

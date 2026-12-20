@@ -928,7 +928,7 @@ export function BranchToolbarBranchSelector({
           <ComboboxTrigger
             render={
               displayMode === "panel" ? (
-                <ThreadDetailsControl part="select" />
+                <ThreadDetailsControl usageId="git.branch" part="select" />
               ) : (
                 <ComposerControl size="xs" />
               )

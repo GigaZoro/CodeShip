@@ -203,6 +203,7 @@ function ColumnRow(props: {
     "aria-checked": props.selected,
     disabled: props.disabled,
     "data-effort-row": true,
+    "data-ui-usage": "run.effort",
     // Focus lands on a level after a model pick, and a typed letter finds one by its label.
     "data-effort-level": props.label,
     // Up and Down move between rows.
@@ -415,6 +416,7 @@ function OptionMenuRow(props: {
           <button
             type="button"
             data-effort-row
+            data-ui-usage="run.option"
             tabIndex={props.tabStop ? 0 : -1}
             aria-label={t("{label}: {value}", { label: descriptor.label, value: current })}
             className={cn(OPTION_ROW, "data-popup-open:bg-foreground/[0.09]")}
@@ -564,6 +566,7 @@ function SpeedSegment(props: {
     role: "radio",
     "aria-checked": props.checked,
     "data-checked": props.checked || undefined,
+    "data-ui-usage": "run.speed",
     className: FOOTER_SEGMENT,
     onClick: props.onPick,
   } as const;
@@ -632,6 +635,7 @@ function UltracodeControl(props: { traits: TraitsSelectionInput }) {
         type="button"
         aria-pressed={on}
         data-checked={on || undefined}
+        data-ui-usage="run.ultracode"
         className={FOOTER_SEGMENT}
         onClick={() => traits.changeBoolean(ultracodeToggle.id, !on)}
       >

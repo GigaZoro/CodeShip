@@ -10,7 +10,7 @@ export async function buildUiFeedbackMarkdown(now = new Date()): Promise<string>
   return uiFeedbackMarkdown({
     captures: await loadUiCaptures(),
     counters: syncUsageCounters(),
-    exportedAt: now.toISOString(),
+    now,
   });
 }
 

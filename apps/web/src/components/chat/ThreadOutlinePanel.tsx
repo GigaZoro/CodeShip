@@ -48,6 +48,7 @@ function StarredMessageOutline({ threadRef }: { readonly threadRef: ScopedThread
             <li key={id} className="flex items-center">
               <div className="min-w-0 flex-1">
                 <ThreadDetailsControl
+                  usageId="outline.starred"
                   size="sm"
                   variant="ghost"
                   part="row"
@@ -101,6 +102,7 @@ function PromptOutline({ threadKey }: { readonly threadKey: string }) {
                   delay={500}
                   render={
                     <ThreadDetailsControl
+                      usageId="outline.prompt"
                       size="sm"
                       variant="ghost"
                       part="row"

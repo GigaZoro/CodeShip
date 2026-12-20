@@ -21,6 +21,7 @@ export function ComposerPlanModeChip(props: {
       </Badge>
       {onLeave ? (
         <Button
+          data-ui-usage="plan.leave"
           type="button"
           size="xs"
           variant="ghost"

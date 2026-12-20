@@ -32,6 +32,7 @@ const parts = {
 };
 
 export function ThreadDetailsControl({
+  usageId,
   panel = true,
   part = "row",
   multiline = false,
@@ -43,17 +44,21 @@ export function ThreadDetailsControl({
   render,
   ...props
 }: ComponentProps<typeof Button> & {
+  /** The control's id in the usage counters. Required, so no details control lands uncounted. */
+  usageId: string;
   panel?: boolean;
   part?: keyof typeof parts;
   multiline?: boolean;
   tone?: "default" | "muted" | "primary" | "destructive";
 }) {
+  const usage = { "data-ui-usage": usageId };
   const control = useRender({
     defaultTagName: "button",
     render,
     props: mergeProps<"button">(
       {
         type: render ? undefined : "button",
+        ...usage,
         // The touch target stays centered within the panel's 32px rows; spilling past them makes scrolling lists overflow.
         className: cn(
           "relative inline-flex shrink-0 cursor-pointer items-center whitespace-nowrap border outline-none transition-[box-shadow,scale] [&:not([aria-haspopup]):not(:disabled):not([aria-disabled=true])]:will-change-[scale] [&:active:not([aria-haspopup])]:scale-[0.97] focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring focus-visible:ring-offset-1 focus-visible:ring-offset-background pointer-coarse:after:absolute pointer-coarse:after:top-1/2 pointer-coarse:after:left-1/2 pointer-coarse:after:size-full pointer-coarse:after:min-h-8 pointer-coarse:after:min-w-8 pointer-coarse:after:-translate-x-1/2 pointer-coarse:after:-translate-y-1/2 [&_svg]:pointer-events-none [&_svg:not([class*='size-'])]:size-4 disabled:pointer-events-none disabled:opacity-64 aria-disabled:cursor-not-allowed aria-disabled:opacity-64 [&_svg]:shrink-0",
@@ -98,6 +103,7 @@ export function ThreadDetailsControl({
     return (
       <Button
         {...props}
+        {...usage}
         render={render}
         size={multiline ? "sm-multiline" : size}
         variant={variant}
@@ -111,10 +117,12 @@ export function ThreadDetailsControl({
 }
 
 export function ThreadDetailsMoreButton({
+  usageId,
   expanded,
   remaining,
   onToggle,
 }: {
+  usageId: string;
   expanded: boolean;
   remaining: number;
   onToggle: () => void;
@@ -122,6 +130,7 @@ export function ThreadDetailsMoreButton({
   const Icon = expanded ? ChevronUpIcon : ChevronDownIcon;
   return (
     <ThreadDetailsControl
+      usageId={usageId}
       variant="ghost"
       size="sm"
       aria-expanded={expanded}

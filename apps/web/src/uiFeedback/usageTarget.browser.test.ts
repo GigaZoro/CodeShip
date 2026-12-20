@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vite-plus/test";
 
-import { resolveUsageTarget } from "./usageTarget";
+import { findUnlabeledUsageControls, resolveUsageTarget } from "./usageTarget";
 
 function mount(html: string): HTMLElement {
   const root = document.createElement("div");
@@ -50,6 +50,38 @@ describe("resolveUsageTarget", () => {
         "details:unlabeled button",
         null,
       ]);
+    } finally {
+      root.remove();
+    }
+  });
+
+  it("counts a marked popup as part of the composer and lists its controls without an id", () => {
+    const root = mount(`
+      <div data-ui-usage-area="composer">
+        <div role="option" data-ui-usage="run.model" id="model">Claude opus</div>
+        <button aria-label="Add to favorites" id="star"></button>
+        <input aria-label="Search models" />
+      </div>
+    `);
+    try {
+      expect([
+        resolveUsageTarget(target(root, "#model")),
+        findUnlabeledUsageControls(root),
+      ]).toEqual(["composer:run.model", ['composer: button "Add to favorites"']]);
+    } finally {
+      root.remove();
+    }
+  });
+
+  it("does not list a control its section counts, only one that would count as unlabeled", () => {
+    const root = mount(`
+      <div data-slot="composer-shell">
+        <div data-composer-banner-surface><button>Open provider setup</button></div>
+        <button aria-label="Attach files"></button>
+      </div>
+    `);
+    try {
+      expect(findUnlabeledUsageControls(root)).toEqual(['composer: button "Attach files"']);
     } finally {
       root.remove();
     }

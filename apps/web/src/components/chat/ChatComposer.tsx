@@ -2849,6 +2849,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
             : t("Replying to"),
           description: (
             <button
+              data-ui-usage="reply.source"
               type="button"
               className="cursor-pointer hover:text-foreground"
               onClick={() => {
@@ -2884,6 +2885,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
               : {
                   actions: (
                     <Button
+                      data-ui-usage="mode.fallback"
                       size="xs"
                       variant="ghost"
                       onClick={() => handleRuntimeModeChange(runtimeModeCeilingFallback)}
@@ -3869,6 +3871,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
             {showCollapsedMobilePromptRow ? (
               <div className="flex items-center justify-between gap-2 px-3 py-2">
                 <button
+                  data-ui-usage="expand"
                   type="button"
                   data-chat-composer-transition-prompt="true"
                   className={cn(
@@ -3907,6 +3910,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
                   onInterrupt={handleInterruptPrimaryActionStable}
                 >
                   <button
+                    data-ui-usage="send.collapsed"
                     type="button"
                     data-chat-composer-transition-actions="true"
                     className="flex size-8 shrink-0 items-center justify-center rounded-full bg-message-action text-message-action-foreground hover:bg-message-action-hover disabled:opacity-64"
@@ -4099,6 +4103,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
                       offeredPromptSuggestion !== null ? (
                         // The placeholder ignores pointer events so clicks reach the editor; only this hint opts back in.
                         <button
+                          data-ui-usage="suggestion"
                           type="button"
                           tabIndex={-1}
                           aria-label={t("Use suggested prompt")}

@@ -95,6 +95,7 @@ function ShowInControl(props: {
             <MenuTrigger
               render={
                 <ThreadDetailsControl
+                  usageId="automations.placement"
                   size="icon-xs"
                   variant="ghost"
                   part="icon"
@@ -140,6 +141,7 @@ function ThreadAutomationRow(props: {
             delay={200}
             render={
               <ThreadDetailsControl
+                usageId="automations.edit"
                 size="sm"
                 variant="ghost"
                 part="primary"
@@ -231,6 +233,7 @@ function ThreadAutomationRow(props: {
                 <TooltipTrigger
                   render={
                     <ThreadDetailsControl
+                      usageId="automations.run"
                       size="icon-xs"
                       variant="ghost"
                       part="icon"
@@ -347,6 +350,7 @@ export function ThreadAutomationsPanel(props: {
           <TooltipTrigger
             render={
               <ThreadDetailsControl
+                usageId="automations.manage"
                 size="icon-xs"
                 variant="ghost"
                 part="icon"

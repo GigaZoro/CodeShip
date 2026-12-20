@@ -136,6 +136,7 @@ function ThreadDetailsPrRows({
         </div>
       ) : null}
       <ThreadDetailsMoreButton
+        usageId="prs.more"
         expanded={expanded}
         remaining={rest.length}
         onToggle={() => setExpanded(!expanded)}

@@ -37,6 +37,7 @@ export const ComposerStashBadge = memo(function ComposerStashBadge(props: {
     >
       <ComposerBanner.Row
         render={<button type="button" />}
+        data-ui-usage="stash.open"
         data-prompt-stash-badge="true"
         aria-label={t("Stashed prompts: {count}. Open stash.", { count: props.count })}
         aria-expanded={props.menuOpen}

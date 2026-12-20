@@ -76,6 +76,7 @@ import { cn } from "~/lib/utils";
 import { issueStatePresentation } from "~/components/issue/issuePresentation";
 import { issueEnvironment } from "~/state/issues";
 import { resolveShortcutCommand, type ShortcutMatchContext } from "~/keybindings";
+import { reportShortcutRun } from "~/shortcuts/commandRuns";
 import { readLocalApi } from "~/localApi";
 import { useStableCallback } from "~/hooks/useStableCallback";
 import { Button } from "~/components/ui/button";
@@ -1251,6 +1252,7 @@ export function RightPanelTabs(props: RightPanelTabsProps) {
     event.preventDefault();
     event.stopPropagation();
     if (!event.repeat) {
+      reportShortcutRun(event, "rightPanel.new");
       addSurfaceTriggerRef.current?.focus();
       setAddSurfaceMenuOpen(true);
     }

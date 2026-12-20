@@ -128,6 +128,7 @@ export function ComposerSpeechButton(props: {
   return (
     <ShortcutTooltip label={label} shortcut={props.shortcutLabel}>
       <Button
+        data-ui-usage="voice.start"
         type="button"
         size={props.size === "compact" ? "icon-xs" : "icon-sm"}
         variant="ghost"
@@ -188,6 +189,7 @@ export function ComposerSpeechRecordingPill(props: {
     <VoiceInputPill size={props.size}>
       <ShortcutTooltip label={t("Cancel voice input")} shortcut={props.cancelShortcutLabel}>
         <Button
+          data-ui-usage="voice.cancel"
           type="button"
           size={compact ? "icon-xs" : "icon-sm-pill"}
           variant="ghost"
@@ -229,6 +231,7 @@ export function ComposerSpeechRecordingPill(props: {
       </div>
       {phase === "post-processing" ? (
         <Button
+          data-ui-usage="voice.skip"
           type="button"
           size={compact ? "xs" : "sm-pill"}
           variant="ghost"
@@ -241,6 +244,7 @@ export function ComposerSpeechRecordingPill(props: {
       ) : showRecordingLayout ? (
         <ShortcutTooltip label={t("Finish voice input")} shortcut={props.finishShortcutLabel}>
           <Button
+            data-ui-usage="voice.finish"
             type="button"
             size={compact ? "icon-xs" : "icon-sm-pill"}
             aria-label={t("Finish voice input")}

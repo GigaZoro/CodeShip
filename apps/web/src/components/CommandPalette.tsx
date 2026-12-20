@@ -149,6 +149,7 @@ import {
 } from "./promptLinks/copyPromptLink";
 import { updateClientSettings, useClientSettings } from "../hooks/useSettings";
 import { useStableCallback } from "../hooks/useStableCallback";
+import { reportCommandRun, reportShortcutRun } from "../shortcuts/commandRuns";
 import { readLocalApi } from "../localApi";
 import { configuredHostedAppUrl } from "../hostedPairing";
 import { desktopLocalBackendId } from "../connection/desktopLocal";
@@ -272,6 +273,7 @@ import {
   errorMessage,
   getEnvironmentBrowsePlatform,
   remoteProjectInputPlaceholder,
+  paletteItemCommandId,
   reduceCommandPaletteSearchState,
   type SearchOverlayMode,
 } from "./CommandPalette.logic";
@@ -3261,6 +3263,7 @@ function OpenCommandPaletteDialog(props: {
       event.preventDefault();
       event.stopPropagation();
       if (activeThreadReferenceCopyTarget === null) return;
+      reportShortcutRun(event, command);
       setOpen(false);
       void copyActiveThreadReference();
       return;
@@ -3269,6 +3272,7 @@ function OpenCommandPaletteDialog(props: {
     if (command === "chat.find" && activeThreadKey !== null && !event.nativeEvent.isComposing) {
       event.preventDefault();
       event.stopPropagation();
+      reportShortcutRun(event, command);
       setOpen(false);
       if (supportsThreadFind) openThreadFind(activeThreadKey);
       else
@@ -3392,6 +3396,8 @@ function OpenCommandPaletteDialog(props: {
     if (item.disabled) {
       return;
     }
+    const commandId = paletteItemCommandId(item);
+    if (commandId !== null) reportCommandRun(commandId, "palette");
 
     if (item.kind === "submenu") {
       pushPaletteView(item);

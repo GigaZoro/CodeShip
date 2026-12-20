@@ -189,7 +189,11 @@ function ThreadLineageGroup<Row extends LineageRow>(props: {
   return (
     <div>
       {props.label ? (
-        <ThreadDetailsControl aria-expanded={expanded} onClick={() => setExpanded(!expanded)}>
+        <ThreadDetailsControl
+          usageId="relationships.toggle"
+          aria-expanded={expanded}
+          onClick={() => setExpanded(!expanded)}
+        >
           <BotIcon aria-hidden className={THREAD_DETAILS_PANEL_ICON_CLASS} />
           <span className={cn(THREAD_DETAILS_PANEL_LABEL_CLASS, "min-w-0 flex-1 truncate")}>
             {props.label}
@@ -328,6 +332,7 @@ function RemoteSubagentRow(props: {
           delay={200}
           render={
             <ThreadDetailsControl
+              usageId="relationships.subagent"
               size="sm"
               variant="ghost"
               part="row"
@@ -438,6 +443,7 @@ function DelegatedFromRow(props: {
           delay={200}
           render={
             <ThreadDetailsControl
+              usageId="relationships.parent"
               size="sm"
               variant="ghost"
               part="row"
@@ -943,6 +949,7 @@ export function ThreadRelationshipsPanel(props: {
           delay={200}
           render={
             <ThreadDetailsControl
+              usageId="relationships.open"
               size="sm"
               variant="ghost"
               part={workflowGroup ? "primary" : "row"}
@@ -987,6 +994,7 @@ export function ThreadRelationshipsPanel(props: {
                 delay={200}
                 render={
                   <ThreadDetailsControl
+                    usageId="relationships.open"
                     size="sm"
                     variant="ghost"
                     part="primary"
@@ -1003,6 +1011,7 @@ export function ThreadRelationshipsPanel(props: {
             <SharedTooltipTrigger
               render={
                 <ThreadDetailsControl
+                  usageId="relationships.merge"
                   size="sm"
                   variant="ghost"
                   part="secondary"
@@ -1042,6 +1051,7 @@ export function ThreadRelationshipsPanel(props: {
             <SharedTooltipTrigger
               render={
                 <ThreadDetailsControl
+                  usageId="relationships.stop"
                   size="icon-xs"
                   variant="ghost"
                   part="icon"
@@ -1092,6 +1102,7 @@ export function ThreadRelationshipsPanel(props: {
                 <MenuTrigger
                   render={
                     <ThreadDetailsControl
+                      usageId="relationships.more"
                       size="icon-xs"
                       variant="ghost"
                       part="icon"

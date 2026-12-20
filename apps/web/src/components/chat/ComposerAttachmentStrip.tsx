@@ -226,6 +226,7 @@ export function ComposerAttachmentMediaRow({
             >
               {!ready || ready.previewUrl ? (
                 <button
+                  data-ui-usage="attachment.preview"
                   type="button"
                   className={cn("h-full w-full", ready && "cursor-zoom-in")}
                   aria-label={t("Preview {name}", { name: image.name })}
@@ -301,6 +302,7 @@ export function ComposerAttachmentMediaRow({
                 <SharedTooltipTrigger
                   render={
                     <Button
+                      data-ui-usage="attachment.retry"
                       variant="overlay"
                       size="icon-xs"
                       className="absolute bottom-1 left-1"
@@ -328,6 +330,7 @@ export function ComposerAttachmentMediaRow({
                 )}
               >
                 <Button
+                  data-ui-usage="attachment.remove"
                   variant="media-close"
                   size="icon-xs"
                   onClick={() => onRemoveImage(image.id)}
@@ -367,6 +370,7 @@ export function ComposerAttachmentMediaRow({
             className="relative h-16 w-16 shrink-0 snap-start overflow-hidden rounded-lg border border-border/80 bg-black"
           >
             <button
+              data-ui-usage="attachment.play"
               type="button"
               className="flex h-full w-full cursor-zoom-in flex-col items-center justify-center gap-1 px-1 text-white"
               aria-label={t("Play {name}", { name: file.name })}
@@ -397,6 +401,7 @@ export function ComposerAttachmentMediaRow({
               <SharedTooltipTrigger
                 render={
                   <Button
+                    data-ui-usage="attachment.retry"
                     variant="overlay"
                     size="icon-xs"
                     className="absolute bottom-1 left-1"
@@ -417,6 +422,7 @@ export function ComposerAttachmentMediaRow({
               </SharedTooltipTrigger>
             )}
             <Button
+              data-ui-usage="attachment.remove"
               variant="media-close"
               size="icon-xs"
               className="absolute right-1 top-1"
@@ -474,6 +480,7 @@ export function ComposerAttachmentFileList({
           >
             <PierreEntryIcon pathValue={file.name} kind="file" theme={resolvedTheme} />
             <button
+              data-ui-usage="attachment.preview"
               type="button"
               disabled={needsReattach}
               className="min-w-0 flex-1 truncate text-left hover:underline focus-visible:outline-2"
@@ -502,6 +509,7 @@ export function ComposerAttachmentFileList({
               <SharedTooltipTrigger
                 render={
                   <Button
+                    data-ui-usage="attachment.retry"
                     variant="ghost"
                     size="icon-xs"
                     onClick={() =>
@@ -521,6 +529,7 @@ export function ComposerAttachmentFileList({
               </SharedTooltipTrigger>
             ) : null}
             <Button
+              data-ui-usage="attachment.remove"
               variant="ghost"
               size="icon-xs"
               onClick={() => onRemoveFile(file.id)}
@@ -606,6 +615,7 @@ export function ComposerRestingImagePreviews({
     <div data-chat-composer-resting-images="true" className="flex shrink-0 items-center gap-1 ps-1">
       {visibleImages.map((image) => (
         <button
+          data-ui-usage="attachment.preview"
           key={image.id}
           type="button"
           className="relative size-7 shrink-0 cursor-zoom-in overflow-hidden rounded-md border border-border/70 bg-muted/60"
@@ -652,6 +662,7 @@ export function ComposerRestingImagePreviews({
       ))}
       {counts.overflowCount > 0 ? (
         <button
+          data-ui-usage="attachment.more"
           type="button"
           className="flex size-7 shrink-0 cursor-pointer items-center justify-center rounded-md border border-border/70 bg-muted/60 font-medium text-secondary-label text-xs tabular-nums outline-none hover:bg-muted focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring focus-visible:ring-offset-1 focus-visible:ring-offset-background"
           aria-label={tn(
@@ -695,6 +706,7 @@ export function ComposerQueuedAttachmentRow({
             </div>
           )}
           <Button
+            data-ui-usage="attachment.remove"
             variant="media-close"
             size="icon-xs"
             className="absolute right-1 top-1"
@@ -745,6 +757,7 @@ export function ComposerAttachButton({ onOpenPicker }: { readonly onOpenPicker: 
     <SharedTooltipTrigger
       render={
         <Button
+          data-ui-usage="attach"
           type="button"
           variant="ghost"
           size="icon-sm"

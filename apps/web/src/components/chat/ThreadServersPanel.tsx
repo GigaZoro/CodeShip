@@ -191,6 +191,7 @@ function ThreadServersList(props: ThreadServersPanelProps) {
                   delay={200}
                   render={
                     <ThreadDetailsControl
+                      usageId="servers.open"
                       size="sm"
                       variant="ghost"
                       part="row"
@@ -245,6 +246,7 @@ function ThreadServersList(props: ThreadServersPanelProps) {
                     <SharedTooltipTrigger
                       render={
                         <ThreadDetailsControl
+                          usageId="servers.forward"
                           size="icon-xs"
                           variant="ghost"
                           part="icon"
@@ -281,6 +283,7 @@ function ThreadServersList(props: ThreadServersPanelProps) {
                     <SharedTooltipTrigger
                       render={
                         <ThreadDetailsControl
+                          usageId="servers.stop"
                           size="icon-xs"
                           variant="ghost"
                           part="icon"
@@ -308,6 +311,7 @@ function ThreadServersList(props: ThreadServersPanelProps) {
       </ul>
       {servers.length > SERVER_PAGE_COUNT ? (
         <ThreadDetailsControl
+          usageId="servers.more"
           variant="ghost"
           size="sm"
           onClick={() =>

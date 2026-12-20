@@ -387,6 +387,23 @@ export function findHighlightedCommandPaletteItem(
   return null;
 }
 
+/**
+ * The id usage counters count when `item` runs: its keybinding command, else its `action:` slug
+ * without the parts that name a project, machine or thread. Null for rows that pick a thread,
+ * project or file, whose value would name it.
+ */
+export function paletteItemCommandId(item: CommandPaletteItem): string | null {
+  if (item.threadRef !== undefined || item.threadSearch !== undefined) return null;
+  const command = item.shortcutCommand;
+  if (command !== undefined) {
+    return (THREAD_JUMP_KEYBINDING_COMMANDS as ReadonlyArray<string>).includes(command)
+      ? null
+      : command;
+  }
+  const [prefix, slug] = item.value.split(":");
+  return prefix === "action" && slug ? `action:${slug}` : null;
+}
+
 export function enumerateCommandPaletteItems(
   items: ReadonlyArray<CommandPaletteActionItem>,
 ): CommandPaletteActionItem[] {

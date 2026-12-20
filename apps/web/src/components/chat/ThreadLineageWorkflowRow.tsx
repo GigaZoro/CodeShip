@@ -92,6 +92,7 @@ function WorkflowMemberRow({
           delay={200}
           render={
             <ThreadDetailsControl
+              usageId="workflow.open"
               part="row"
               multiline
               aria-label={t("Open {title} chat", { title: member.title })}
@@ -184,6 +185,7 @@ export function ThreadLineageWorkflowRow({
             <SharedTooltipTrigger
               render={
                 <ThreadDetailsControl
+                  usageId="workflow.stop"
                   size="icon-xs"
                   variant="ghost"
                   part="icon"
@@ -206,6 +208,7 @@ export function ThreadLineageWorkflowRow({
         ) : null}
         <span aria-hidden="true" className={THREAD_DETAILS_PANEL_SPLIT_SEPARATOR_CLASS} />
         <ThreadDetailsControl
+          usageId="workflow.expand"
           size="sm"
           variant="ghost"
           part="secondary"

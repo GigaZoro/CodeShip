@@ -3,6 +3,7 @@ import { useEffect, useEffectEvent } from "react";
 import { isCommandPaletteOpen } from "../../commandPaletteBus";
 import { resolveChatShortcutCommand, type ShortcutMatchContext } from "../../keybindings";
 import { isTerminalCloseConfirmPending } from "../../lib/terminalCloseConfirm";
+import { reportShortcutRun } from "../../shortcuts/commandRuns";
 import {
   preventRepeatedTerminalCloseShortcut,
   preventTerminalCloseShortcut,
@@ -109,6 +110,7 @@ export function useChatShortcuts(input: ChatShortcutsInput) {
         (command !== "terminal.previous" && command !== "terminal.next"))
     )
       return;
+    reportShortcutRun(event, command);
     event.preventDefault();
     event.stopPropagation();
   });
@@ -140,7 +142,8 @@ export function useChatShortcuts(input: ChatShortcutsInput) {
     else if (command && event.target instanceof Node && composerElement?.contains(event.target)) {
       run = composerShortcutCommands(input.composerRef, input.branchToolbarRef)[command];
     }
-    if (!run || run({ event, terminalFocusOwner: null }) === false) return;
+    if (!command || !run || run({ event, terminalFocusOwner: null }) === false) return;
+    reportShortcutRun(event, command);
     event.preventDefault();
     event.stopPropagation();
   });
