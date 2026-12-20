@@ -304,7 +304,9 @@ patchedDependencies:
   # a POSIX name split it into folders, and after a git step failed or was killed it staged every
   # unstaged edit; an interrupt let the commit through unchecked. The patch runs that apply on a copy of
   # the index, carrying back only conflicts, passes file names literally, and fails the run at any git
-  # step that does not exit 0 and at an interrupt before its tasks finish (scripts/pre-commit.test.ts).
+  # step that does not exit 0 and at an interrupt before its tasks finish. A child that ends before
+  # reading its input fails that step instead of ending Node, and with no backup to revert to (a first
+  # commit) a failed run still puts the unstaged parts back (scripts/pre-commit.test.ts).
   vite-plus@1.8.0: patches/vite-plus@1.8.0.patch
 
 # Unmet peers fail resolution, so a pin outside a dependency's peer range is
