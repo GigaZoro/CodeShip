@@ -155,11 +155,13 @@ another worktree's backup, whenever two worktrees commit at once. Without the ba
 reverted: the edits of a task that fails stay staged and in the working tree. lint-staged hides the
 unstaged part of a partly staged file while its tasks run and puts it back after them, still
 unstaged. Once a task's edit touches one such part, lint-staged puts them all back with a three-way
-apply, which stages them; `patches/vite-plus@1.8.0.patch` puts the index back afterwards. When a
-task's edit conflicts with a file's unstaged part, the commit fails and that file is left conflicted,
-with conflict markers to resolve, and the unstaged parts stay in `lint-staged/<run>/unstaged.patch`
-under the worktree's git dir. The warning it prints on every commit, that it skips its backup, is
-expected.
+apply, which would stage them: `patches/vite-plus@1.8.0.patch` runs that apply on a copy of the index
+and carries back only its conflicts. The patch also makes lint-staged's git commands read file names
+literally, since Git reads them as patterns: `file[1].txt` would also name `file1.txt` and take its
+unstaged edits into the commit. When a task's edit conflicts with a file's unstaged part, the commit
+fails and that file is left conflicted, with conflict markers to resolve, and the unstaged parts
+stay in `lint-staged/<run>/unstaged.patch` under the worktree's git dir. The warning it prints on
+every commit, that it skips its backup, is expected.
 
 Run `vp run check:changed` on the committed head before any review round, so a review starts on a
 commit that can land. `node .github/scripts/check-changed-receipt.cjs covers <sha>` answers whether
