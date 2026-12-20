@@ -14,6 +14,7 @@ import { vi } from "vite-plus/test";
 import * as ClaudeSdk from "@anthropic-ai/claude-agent-sdk";
 import { assert, describe, it } from "@effect/vitest";
 import * as HostProcess from "@t3tools/shared/HostProcess";
+import { isWindowsHost } from "@t3tools/shared/testing/hostPlatform";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Path from "effect/Path";
@@ -186,13 +187,14 @@ it.effect("verifies Claude's funding for the actual destination and active login
         path.join(homePath, ".credentials.json"),
         JSON.stringify({ claudeAiOauth: { organizationUuid, accountUuid } }),
       );
+    // The saved login file, not the macOS Keychain, under the host's own path rules.
     const savedFunding = funding(
       false,
       provider.auth.email,
       "claude.ai",
       undefined,
       savedWorkspace,
-    ).pipe(Effect.provideService(HostProcess.Platform, "linux"));
+    ).pipe(Effect.provideService(HostProcess.Platform, isWindowsHost ? "win32" : "linux"));
     yield* writeCredential("org-a", "member-a");
     assert.equal(yield* savedFunding, "included");
     yield* writeCredential("org-a");
@@ -425,7 +427,7 @@ it.effect(
         slashCommands: [],
         skills: [],
       };
-      const homeKey = HostProcess.Platform.defaultValue() === "win32" ? "USERPROFILE" : "HOME";
+      const homeKey = isWindowsHost ? "USERPROFILE" : "HOME";
       const check = (inherited: NodeJS.ProcessEnv) =>
         claudeWorkspaceFunding(settings, inherited, { provider, cwd }, () =>
           Effect.fail(new Error("setup tokens must not spawn probeClaudeCapabilities") as never),
@@ -479,7 +481,7 @@ it.effect("refuses setup-token funding under a decomposed home when no config fo
       slashCommands: [],
       skills: [],
     };
-    const homeKey = HostProcess.Platform.defaultValue() === "win32" ? "USERPROFILE" : "HOME";
+    const homeKey = isWindowsHost ? "USERPROFILE" : "HOME";
     const check = (home: string) =>
       claudeWorkspaceFunding(
         settings,
