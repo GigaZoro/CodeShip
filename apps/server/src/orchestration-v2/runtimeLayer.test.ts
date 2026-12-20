@@ -20260,10 +20260,8 @@ it.layer(layerTest)("usage-limit recovery", (it) => {
           snooze: false,
           requestId: CommandId.make(`recovery:stop-after-wake:${scenario}`),
         });
-        assert.equal(
-          (yield* continueAutomatically("after-stop").pipe(Effect.exit))._tag,
-          "Failure",
-        );
+        // The gate refuses it, and a refused continuation of the recovery's own run ends unchanged.
+        yield* continueAutomatically("after-stop");
         assert.lengthOf((yield* orchestrator.getThreadProjection(threadId)).runs, 1);
       }
       assert.isNull(limitRecoveryCommand(armedShell, true, DateTime.toEpochMillis(now)));
