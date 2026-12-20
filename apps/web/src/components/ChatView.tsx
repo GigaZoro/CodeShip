@@ -30,10 +30,8 @@ import { useComposerFocus } from "./chat/useComposerFocus";
 import { useProjectCloneBanner } from "./chat/useProjectCloneBanner";
 import { useAttachmentPreviewHandoff } from "./chat/useAttachmentPreviewHandoff";
 import {
-  applyOptimisticUserMessagesAction,
-  createOptimisticBlobPreviews,
-  emptyOptimisticUserMessages,
-  reconcileOptimisticUserMessages,
+  optimisticUserMessagesAtom,
+  visibleOptimisticUserMessagesAtom,
 } from "./chat/optimisticUserMessages";
 import { useTimelineRewind } from "./chat/useTimelineRewind";
 import { useThreadLifecycle } from "./chat/useThreadLifecycle";
@@ -194,7 +192,7 @@ import {
 } from "../session-logic";
 import { type LegendListRef } from "@legendapp/list/react";
 import { useWorkspaceRevision } from "../hooks/useWorkspaceRevision";
-import { DEFAULT_INTERACTION_MODE, type ChatMessage } from "../types";
+import { DEFAULT_INTERACTION_MODE } from "../types";
 import { buildThreadRouteParams } from "../threadRoutes";
 import { useTheme } from "../hooks/useTheme";
 import { copyThreadReference } from "../lib/copyThreadReference";
@@ -647,15 +645,6 @@ export default function ChatView(props: ChatViewProps) {
     };
   })() as MessagesTimelineHistoryControls | undefined;
   const committedServerMessageIds = deriveCommittedServerUserMessageIds(serverVisibleTurnItems);
-  // Queued messages have no turn item until starting, so cancellation must retire their optimistic rows
-  // separately.
-  const serverAcknowledgedUserMessageIds = (() => {
-    const ids = new Set(committedServerMessageIds);
-    for (const message of serverProjection?.messages ?? []) {
-      if (message.role === "user") ids.add(message.id);
-    }
-    return ids;
-  })();
   const settings = useEnvironmentSettings(environmentId);
   const clientSettingsHydrated = useClientSettingsHydrated();
   const timestampFormat = settings.timestampFormat;
@@ -746,26 +735,18 @@ export default function ChatView(props: ChatViewProps) {
     return accepted;
   });
   const [isWorkspaceFileDragActive, setIsWorkspaceFileDragActive] = useState(false);
-  const [optimisticBlobPreviews] = useState(createOptimisticBlobPreviews);
-  const [heldOptimisticUserMessages, setHeldOptimisticUserMessages] = useState(() =>
-    emptyOptimisticUserMessages(threadId),
-  );
+  const optimisticAtom = optimisticUserMessagesAtom(routeThreadKey);
+  const heldOptimisticUserMessages = useAtomValue(optimisticAtom);
   // Acknowledged messages leave the timeline in the same render the server's copy enters it.
-  const optimisticState = reconcileOptimisticUserMessages(
-    heldOptimisticUserMessages,
-    threadId,
-    serverAcknowledgedUserMessageIds,
-  );
-  if (optimisticState !== heldOptimisticUserMessages) {
-    // Idempotent, and a discarded render only delays revocation to the thread's end.
-    optimisticBlobPreviews.handOff(optimisticState);
-    setHeldOptimisticUserMessages(optimisticState);
-  }
-  const optimisticUserMessages = optimisticState.messages;
-  const setOptimisticUserMessages = (action: SetStateAction<ChatMessage[]>) =>
-    setHeldOptimisticUserMessages((state) =>
-      applyOptimisticUserMessagesAction(state, threadId, action),
+  const optimisticState = useAtomValue(visibleOptimisticUserMessagesAtom(routeThreadKey));
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- retire server echoes from the shared send state only after this view commits
+  useLayoutEffect(() => {
+    if (optimisticState === heldOptimisticUserMessages) return;
+    appAtomRegistry.update(optimisticAtom, (state) =>
+      state === heldOptimisticUserMessages ? optimisticState : state,
     );
+  }, [optimisticAtom, optimisticState, heldOptimisticUserMessages]);
+  const optimisticUserMessages = optimisticState.messages;
   // Draft ids survive promotion and expire on navigation, keeping the pending resend scoped correctly.
   const [workLocallyResendDraftId, setWorkLocallyResendDraftId] = useState<DraftId | null>(null);
   const [feedbackSubmissionsByThreadKey, setFeedbackSubmissionsByThreadKey] = useState<
@@ -1587,7 +1568,7 @@ export default function ChatView(props: ChatViewProps) {
     resetLocalDispatch,
     localDispatchStartedAt,
     isPreparingWorktree: isLocallyPreparingWorktree,
-    isSendBusy,
+    isSendBusy: localDispatchBusy,
     backgroundSubmissionPending,
   } = useLocalDispatchState({
     environmentId,
@@ -1600,6 +1581,7 @@ export default function ChatView(props: ChatViewProps) {
     activePendingUserInput: activePendingUserInput?.requestId ?? null,
     threadError,
   });
+  const isSendBusy = localDispatchBusy || optimisticState.sending;
   const optimisticCompactionMessage = optimisticUserMessages.at(-1);
   const latestServerUserItem = serverVisibleTurnItems.findLast(
     (row) => row.item.type === "user_message",
@@ -1668,7 +1650,6 @@ export default function ChatView(props: ChatViewProps) {
   const activeRunPreparing = activeActivityRun?.status === "preparing";
   const sendQueuesBehindSetup =
     isServerThread && (activeRunPreparing || activeActivityRun?.status === "starting");
-  const [setupQueueSendThreadKey, setSetupQueueSendThreadKey] = useState<string | null>(null);
   const downloadFileAttachment = async (attachment: ChatFileAttachment) => {
     const connection = readPreparedConnection(environmentId);
     if (!connection) {
@@ -1705,11 +1686,9 @@ export default function ChatView(props: ChatViewProps) {
   const openFileAttachmentStable = useStableCallback(openFileAttachment);
   const { timelineAttachmentUrlById } = useAttachmentPreviewHandoff({
     environmentId,
-    threadId,
+    routeThreadKey,
     serverVisibleTurnItems,
     handoff: optimisticState.handoff,
-    blobPreviews: optimisticBlobPreviews,
-    setOptimisticUserMessages: setHeldOptimisticUserMessages,
   });
   const anchoredTimelineMessages = feedbackSubmissions.flatMap((submission) =>
     submission.status === "interrupted"
@@ -2423,9 +2402,9 @@ export default function ChatView(props: ChatViewProps) {
   ]);
 
   // Promotion drops draftId while a send may still be dispatching, so key by thread.
-  const [localDispatchThreadId, setLocalDispatchThreadId] = useState(threadId);
-  if (localDispatchThreadId !== threadId) {
-    setLocalDispatchThreadId(threadId);
+  const [localDispatchThreadKey, setLocalDispatchThreadKey] = useState(routeThreadKey);
+  if (localDispatchThreadKey !== routeThreadKey) {
+    setLocalDispatchThreadKey(routeThreadKey);
     resetLocalDispatch();
   }
 
@@ -2710,7 +2689,6 @@ export default function ChatView(props: ChatViewProps) {
     composerRef,
     composerDraftTarget,
     sendInFlightRef,
-    setOptimisticUserMessages,
     setThreadError,
     clearUsageLimitsFor,
     beginLocalDispatch,
@@ -3304,7 +3282,7 @@ export default function ChatView(props: ChatViewProps) {
     setPendingServerThreadStartFromOriginByThreadId,
     scheduleComposerFocus: scheduleComposerFocusStable,
   });
-  const { onResume, resumeOn, isResuming } = useComposerResume({
+  const { onResume, resumeOn } = useComposerResume({
     environmentId,
     routeThreadKey,
     currentRouteThreadKeyRef,
@@ -3404,7 +3382,7 @@ export default function ChatView(props: ChatViewProps) {
     isRevertingCheckpoint,
     threadDetailLoading,
     activeEnvironmentUnavailable,
-    isSendBusy,
+    isSendBusy: localDispatchBusy,
     sendQueuesBehindSetup,
     isDraftHeroState,
     panelAnimationsActive,
@@ -3430,12 +3408,6 @@ export default function ChatView(props: ChatViewProps) {
     beginWorktreeSetup,
     captureDraftHeroComposerRect,
     setDockedDraftHeroThreadKey,
-    setSetupQueueSendThreadKey,
-    setOptimisticUserMessages,
-    optimisticBlobPreviews: {
-      track: (message) => optimisticBlobPreviews.track(threadId, message),
-      release: (message) => optimisticBlobPreviews.release(threadId, message),
-    },
     setFeedbackSubmissionsByThreadKey,
     setThreadError,
     setKeepFullHistory,
@@ -4273,11 +4245,9 @@ export default function ChatView(props: ChatViewProps) {
                                 canStopAndSend={canStopAndSend}
                                 canInterrupt={canInterruptRunningThread}
                                 isSendBusy={
-                                  (isSendBusy && !sendQueuesBehindSetup) ||
-                                  (setupQueueSendThreadKey !== null &&
-                                    setupQueueSendThreadKey === activeThreadKey) ||
-                                  queuedRunEdit.isSaving ||
-                                  isResuming
+                                  (localDispatchBusy && !sendQueuesBehindSetup) ||
+                                  optimisticState.sending ||
+                                  queuedRunEdit.isSaving
                                 }
                                 canResume={canResume}
                                 isRevertingCheckpoint={isRevertingCheckpoint}

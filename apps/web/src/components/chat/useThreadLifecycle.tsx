@@ -3,7 +3,7 @@ import { errorDisplayMessage, thrownErrorMessage } from "@t3tools/client-runtime
 
 import type { EnvironmentServerConfig } from "@t3tools/client-runtime/connection";
 import type { EnvironmentThreadShell } from "@t3tools/client-runtime/state/shell";
-import type { Dispatch } from "react";
+import { beginOptimisticMessage } from "./optimisticUserMessages";
 import type { ComposerThreadTarget } from "../../composerDraftStore";
 import type { ComposerHandleRef } from "../../composerHandleContext";
 import {
@@ -44,7 +44,7 @@ import { settleAndAdvance } from "../../settleAndAdvance";
 import type { ChatShortcutCommands } from "./useChatShortcuts";
 import { resolveThreadLastVisitedAt } from "../Sidebar.logic";
 import { scopedThreadKey, scopeThreadRef } from "@t3tools/client-runtime/environment";
-import { type SetStateAction, useRef, useState } from "react";
+import { useRef, useState } from "react";
 import { useNavigate, useRouter } from "@tanstack/react-router";
 import {
   isAtomCommandInterrupted,
@@ -57,7 +57,7 @@ import { openCommandPalette } from "../../commandPaletteBus";
 import { archiveThreadWithConfirm } from "../../lib/archiveThreadWithConfirm";
 import { isInsideModalDialog } from "../../lib/modalDialog";
 import { threadRuntimeCanArchive } from "@t3tools/client-runtime/state/models";
-import { type ChatMessage, DEFAULT_INTERACTION_MODE } from "../../types";
+import { DEFAULT_INTERACTION_MODE } from "../../types";
 import { AlarmClockIcon, CheckCircle2Icon } from "lucide-react";
 import { stackedThreadToast, toastManager } from "../ui/toast";
 import { titleRegenerationToast } from "../threadTitleRegenerationToast";
@@ -145,7 +145,6 @@ interface ThreadLifecycleInput {
   readonly composerRef: ComposerHandleRef;
   readonly composerDraftTarget: ComposerThreadTarget;
   readonly sendInFlightRef: { current: boolean };
-  readonly setOptimisticUserMessages: Dispatch<SetStateAction<ChatMessage[]>>;
   readonly setThreadError: ReturnType<typeof makeThreadErrorSetter>;
   readonly clearUsageLimitsFor: (threadKey: string) => void;
   readonly beginLocalDispatch: LocalDispatchState["beginLocalDispatch"];
@@ -196,7 +195,6 @@ export function useThreadLifecycle(input: ThreadLifecycleInput) {
     composerRef,
     composerDraftTarget,
     sendInFlightRef,
-    setOptimisticUserMessages,
     setThreadError,
     clearUsageLimitsFor,
     beginLocalDispatch,
@@ -600,18 +598,15 @@ export function useThreadLifecycle(input: ThreadLifecycleInput) {
     sendInFlightRef.current = true;
     beginLocalDispatch();
     setThreadError(threadId, null);
-    setOptimisticUserMessages((t) => [
-      ...t,
-      {
-        id: messageId,
-        role: "user",
-        text,
-        runId: null,
-        createdAt,
-        updatedAt: createdAt,
-        streaming: false,
-      },
-    ]);
+    const pendingMessage = beginOptimisticMessage(routeThreadKey, {
+      id: messageId,
+      role: "user",
+      text,
+      runId: null,
+      createdAt,
+      updatedAt: createdAt,
+      streaming: false,
+    });
     scrollToEnd();
     // Commands settle into a result, so this always runs.
     const settingsResult = await persistThreadSettingsForNextTurn({
@@ -635,9 +630,9 @@ export function useThreadLifecycle(input: ThreadLifecycleInput) {
               createdAt,
             },
           });
-    if (result._tag === "Failure") {
-      setOptimisticUserMessages((t) => t.filter((message) => message.id !== messageId));
-      resetLocalDispatch();
+    if (result._tag === "Failure" && !pendingMessage.acknowledged()) {
+      pendingMessage.discard();
+      if (currentRouteThreadKeyRef.current === routeThreadKey) resetLocalDispatch();
       if (!isAtomCommandInterrupted(result)) {
         const error = squashAtomCommandFailure(result);
         setThreadError(threadId, thrownErrorMessage(error, t) ?? failureMessage);

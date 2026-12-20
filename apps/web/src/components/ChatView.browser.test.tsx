@@ -1,5 +1,9 @@
 import { createMemoryHistory } from "@tanstack/react-router";
-import { scopeProjectRef, scopeThreadRef } from "@t3tools/client-runtime/environment";
+import {
+  scopedThreadKey,
+  scopeProjectRef,
+  scopeThreadRef,
+} from "@t3tools/client-runtime/environment";
 import {
   EnvironmentId,
   IssueTrackerKind,
@@ -26,6 +30,7 @@ import { AppRoot } from "~/AppRoot";
 // The route loads ChatView lazily, and its first transform (React Compiler over ~4k lines)
 // takes 6-11s; importing it here keeps that out of the test's timeout.
 import "~/components/ChatView";
+import { draftSendState } from "~/components/chat/chatViewSend";
 import { DraftId, useComposerDraftStore } from "~/composerDraftStore";
 import { selectThreadDiffPanelSelection, useDiffPanelStore } from "~/diffPanelStore";
 import { __setClientSettingsForTests } from "~/hooks/useSettings";
@@ -48,8 +53,10 @@ import {
   hasPendingAssetUrl,
   installFakeEnvironment,
   rejectPendingCommand,
+  runningRun,
   threadWithHistory,
   threadWithQuestion,
+  userItem,
   type FakeDriver,
 } from "../../test/fakeEnvironment";
 import { act, fakeTimers, render } from "../../test/render";
@@ -747,24 +754,137 @@ it("a stashed prompt ending in a file chip restores with the chip", async () => 
   await expect.element(chip).toBeVisible();
 });
 
-it("a rejected send leaves the timeline when a new draft was typed meanwhile", async () => {
-  const thread = threadWithHistory("rejected-send", 1);
-  using _environment = installFakeEnvironment([thread], {
+function holdMessageDispatch(...threads: ReturnType<typeof threadWithHistory>[]) {
+  return installFakeEnvironment(threads, {
     acceptCommands: true,
     holdCommand: (command) => command.type === "message.dispatch",
   });
+}
+
+async function openSendTest(threadId: ThreadId) {
   __setClientSettingsForTests({
     ...DEFAULT_CLIENT_SETTINGS,
     onboardingCompletedAt: "2026-01-01T00:00:00.000Z",
   });
   const router = getRouter(
-    createMemoryHistory({ initialEntries: [`/${ENVIRONMENT_ID}/${thread.id}`] }),
+    createMemoryHistory({ initialEntries: [`/${ENVIRONMENT_ID}/${threadId}`] }),
   );
   await router.load();
-  await using _app = await render(<AppRoot router={router} />, {
-    // AppRoot brings its own router.
-    router: false,
+  const app = await render(<AppRoot router={router} />, { router: false });
+  return { router, [Symbol.asyncDispose]: () => app[Symbol.asyncDispose]() };
+}
+
+it("shows an unconfirmed message after returning to its thread until dispatch settles", async () => {
+  const thread = threadWithHistory("pending-send", 1);
+  const other = threadWithHistory("other-thread", 1);
+  using _environment = holdMessageDispatch(thread, other);
+  await using app = await openSendTest(thread.id);
+  const { router } = app;
+  const open = async (threadId: ThreadId) => {
+    await act(() =>
+      router.navigate({
+        to: "/$environmentId/$threadId",
+        params: { environmentId: ENVIRONMENT_ID, threadId },
+      }),
+    );
+    await expect.element(page.getByText(`Answer 0 for ${threadId}.`)).toBeVisible();
+  };
+  const editor = page.getByTestId("composer-editor");
+  const pending = page.getByRole("region", { name: "Conversation" }).getByText("Slow prompt");
+  const busy = page.getByRole("button", { name: "Submitting message" });
+  const dispatches = () =>
+    dispatchedCommands().filter((command) => command.type === "message.dispatch");
+  await expect.element(page.getByText(`Answer 0 for ${thread.id}.`)).toBeVisible();
+  await userEvent.click(editor);
+  await userEvent.keyboard("Slow prompt{Enter}");
+  await vi.waitFor(() => expect(dispatches()).toHaveLength(1));
+  await expect.element(pending).toBeVisible();
+
+  await open(other.id);
+  await expect.element(pending).not.toBeInTheDocument();
+  await expect.element(busy).not.toBeInTheDocument();
+  await open(thread.id);
+  await expect.element(pending, { timeout: 5_000 }).toBeVisible();
+  await expect.element(busy).toBeDisabled();
+
+  await act(() => router.navigate({ to: "/settings/general" }));
+  await expect
+    .element(page.getByRole("heading", { name: "Time format", exact: true }))
+    .toBeVisible();
+  await open(thread.id);
+  await expect.element(pending).toBeVisible();
+  await expect.element(busy).toBeDisabled();
+  await userEvent.click(editor);
+  await userEvent.keyboard("Next draft{Enter}");
+  expect(dispatches()).toHaveLength(1);
+  await rejectPendingCommand("Dispatch failed");
+  await expect.element(pending).not.toBeInTheDocument();
+  await expect.element(busy).not.toBeInTheDocument();
+  expect(editor.element().textContent).toContain("Next draft");
+});
+
+it("offers the restored draft when a send fails while its chat is closed", async () => {
+  const thread = threadWithHistory("away-send", 1);
+  using _environment = holdMessageDispatch(thread);
+  await using app = await openSendTest(thread.id);
+  await expect.element(page.getByText(`Answer 0 for ${thread.id}.`)).toBeVisible();
+  const editor = page.getByTestId("composer-editor");
+  await userEvent.click(editor);
+  await userEvent.keyboard("Recover me{Enter}");
+  await vi.waitFor(() =>
+    expect(dispatchedCommands().some((command) => command.type === "message.dispatch")).toBe(true),
+  );
+  await act(() => app.router.navigate({ to: "/settings/general" }));
+  await expect
+    .element(page.getByRole("heading", { name: "Time format", exact: true }))
+    .toBeVisible();
+  await rejectPendingCommand("Dispatch failed while away");
+  await page.getByRole("button", { name: "Open draft" }).click();
+  await expect.element(editor).toHaveTextContent("Recover me");
+  await expect
+    .element(page.getByRole("button", { name: "Submitting message" }))
+    .not.toBeInTheDocument();
+  expect(
+    dispatchedCommands().filter((command) => command.type === "message.dispatch"),
+  ).toHaveLength(1);
+});
+
+it("does not restore a delivered message if the dispatch reply fails after the server echo", async () => {
+  const thread = threadWithHistory("confirmed-send", 1);
+  using _environment = holdMessageDispatch(thread);
+  await using _app = await openSendTest(thread.id);
+  await expect.element(page.getByText(`Answer 0 for ${thread.id}.`)).toBeVisible();
+  const editor = page.getByTestId("composer-editor");
+  await userEvent.click(editor);
+  await userEvent.keyboard("Delivered prompt{Enter}");
+  const dispatch = await vi.waitFor(() => {
+    const command = dispatchedCommands().find((entry) => entry.type === "message.dispatch");
+    if (!command) throw new Error("Waiting for dispatch");
+    return command;
   });
+  const run = runningRun(thread.id, "confirmed-run", 2, dispatch.messageId);
+  const echo = userItem(thread.id, run.id, dispatch.messageId, 2, "Delivered prompt (server)");
+  await act(async () => {
+    await emitThreadEvent(thread.id, { type: "run.created", payload: run });
+    await emitThreadEvent(thread.id, { type: "turn-item.updated", payload: echo });
+  });
+  const delivered = page.getByRole("region", { name: "Conversation" }).getByText(echo.text);
+  await expect.element(delivered, { timeout: 5_000 }).toBeVisible();
+  const ref = scopeThreadRef(ENVIRONMENT_ID, thread.id);
+  const { sendInFlight } = draftSendState(scopedThreadKey(ref));
+  expect(sendInFlight.current).toBe(true);
+  await rejectPendingCommand("Lost dispatch reply");
+  await vi.waitFor(() => expect(sendInFlight.current).toBe(false));
+  await expect.element(delivered).toBeVisible();
+  expect(useComposerDraftStore.getState().getComposerDraft(ref)?.prompt ?? "").toBe("");
+  expect(editor.element().textContent).not.toContain("Delivered prompt");
+  await expect.element(page.getByText("Lost dispatch reply")).not.toBeInTheDocument();
+});
+
+it("a rejected send leaves the timeline when a new draft was typed meanwhile", async () => {
+  const thread = threadWithHistory("rejected-send", 1);
+  using _environment = holdMessageDispatch(thread);
+  await using _app = await openSendTest(thread.id);
   await expect.element(page.getByText(`Answer 0 for ${thread.id}.`)).toBeVisible();
 
   const editor = page.getByTestId("composer-editor");
