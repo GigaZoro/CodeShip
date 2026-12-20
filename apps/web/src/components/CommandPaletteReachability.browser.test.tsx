@@ -28,12 +28,25 @@ import { makeThreadFixture } from "../test-fixtures";
 import type { Project, Thread } from "../types";
 import { CommandPalette } from "./CommandPalette";
 import { navigationActionItems } from "./CommandPaletteNavigationItems";
-import { buildComposerControlPaletteItems } from "./CommandPaletteThreadDetailsItems";
+import {
+  buildComposerControlPaletteItems,
+  resolveLiveThreadServersGroups,
+  THREAD_SERVER_GROUP_PREFIX,
+} from "./CommandPaletteThreadDetailsItems";
 import { publishAgentActionsTarget } from "./chat/agentActions";
 import type { ChatComposerHandle } from "./chat/ChatComposer";
-import { publishChatPaletteTarget, publishGitActionsPaletteTarget } from "./chat/chatPaletteTarget";
+import {
+  PRIMARY_GIT_TARGET_KEY,
+  publishChatPaletteTarget,
+  publishGitActionsPaletteCatalog,
+  publishGitActionsPaletteTarget,
+} from "./chat/chatPaletteTarget";
 import { COMPOSER_NON_RESTING_CONTROLS } from "./chat/composerRunChip";
 import { THREAD_DETAILS_ITEMS } from "./chat/threadDetailsItems";
+import {
+  resolveThreadGitTargetEligibility,
+  resolveThreadPaletteRepositories,
+} from "./chat/threadGitTargets";
 import { recordNavigationAvailability } from "./sidebar/navigationAvailability";
 
 type HiddenThreadDetailsItemId = Extract<
@@ -58,6 +71,8 @@ const mocks = vi.hoisted(() => ({
   threads: [] as ReadonlyArray<Thread>,
   activeThread: undefined as Thread | undefined,
   bindings: [] as ReturnType<typeof compileResolvedKeybindingsConfig>,
+  navigateToMainApp: vi.fn(async () => undefined),
+  openDiscoveredPort: vi.fn(async () => ({ _tag: "Success" as const, value: undefined })),
 }));
 
 vi.mock("../state/server", async (original) => {
@@ -165,6 +180,32 @@ vi.mock("./sidebar/useNavigationAvailability", async (original) => ({
   ...(await original<typeof import("./sidebar/useNavigationAvailability")>()),
   useNavigationCapabilities: () => ({ pullRequests: true, threadPage: true }),
 }));
+
+vi.mock("./sidebar/mainAppLocation", async (original) => ({
+  ...(await original<typeof import("./sidebar/mainAppLocation")>()),
+  useNavigateToMainApp: () => mocks.navigateToMainApp,
+}));
+
+vi.mock("./preview/openDiscoveredPort", async (original) => ({
+  ...(await original<typeof import("./preview/openDiscoveredPort")>()),
+  openDiscoveredPort: mocks.openDiscoveredPort,
+}));
+
+vi.mock("../state/preview", async (original) => {
+  const actual = await original<typeof import("../state/preview")>();
+  const { Atom } = await import("effect/reactivity");
+  const allowStop = Atom.make(true);
+  return {
+    ...actual,
+    previewEnvironment: {
+      ...actual.previewEnvironment,
+      stopLocalServer: {
+        ...actual.previewEnvironment.stopLocalServer,
+        permissionAtom: () => allowStop,
+      },
+    },
+  };
+});
 
 vi.mock("../state/session", async (original) => ({
   ...(await original<typeof import("../state/session")>()),
@@ -286,7 +327,9 @@ function setupPaletteFixture() {
     scripts: project.scripts,
     canOperateTerminal: true,
     runProjectScript: vi.fn(),
-    isGitRepo: true,
+    canPickBranch: true,
+    canPickWorkspace: true,
+    canUsePreviousWorktree: true,
     offersWorkspaceModes: true,
     envLocked: false,
     canChangeEnvironment: true,
@@ -297,6 +340,8 @@ function setupPaletteFixture() {
   });
   const stopGitTarget = publishGitActionsPaletteTarget({
     threadKey: TEST_THREAD_KEY,
+    targetKey: PRIMARY_GIT_TARGET_KEY,
+    name: "CodeShip",
     isRepo: true,
     canWriteSourceControl: true,
     isBusy: false,
@@ -353,7 +398,9 @@ describe("Command palette reachability", () => {
     const items = buildComposerControlPaletteItems({
       composer: composer.handle,
       target: {
-        isGitRepo: true,
+        canPickBranch: true,
+        canPickWorkspace: true,
+        canUsePreviousWorktree: true,
         offersWorkspaceModes: true,
         envLocked: false,
         canChangeEnvironment: true,
@@ -407,7 +454,6 @@ describe("Command palette reachability", () => {
 
     const items = navigationActionItems({ pullRequests: true, threadPage: true }, vi.fn() as never);
     for (const destination of expandedRailDestinations) {
-      if (destination === "threads") continue;
       const item = items.find((entry) => entry.value === `action:${destination}`);
       expect(item, `Missing palette entry for rail destination "${destination}"`).toBeDefined();
       expect(item?.shortcutCommand).toBe(navigationShortcutCommand(destination));
@@ -570,8 +616,9 @@ describe("Command palette reachability", () => {
     });
   });
 
-  it("renders a reachable palette entry (with shortcut) for every rail destination", async () => {
+  it("renders and runs a reachable palette entry (with shortcut) for every rail destination including Threads", async () => {
     using _fixture = setupPaletteFixture();
+    mocks.navigateToMainApp.mockClear();
     const composer = makeComposerHandle();
 
     await using _screen = await render(
@@ -584,11 +631,9 @@ describe("Command palette reachability", () => {
     await expect.element(page.getByTestId("command-palette")).toBeVisible();
 
     const railDestinationChecks: Readonly<
-      Record<
-        Exclude<GoDestinationId, "threads">,
-        { readonly query: string; readonly optionName: RegExp }
-      >
+      Record<GoDestinationId, { readonly query: string; readonly optionName: RegExp }>
     > = {
+      threads: { query: ">Open threads", optionName: /Open threads/ },
       projects: { query: ">Open projects", optionName: /Open projects/ },
       "manual-steps": { query: ">Manual steps", optionName: /Manual steps/ },
       "pull-requests": { query: ">Open pull requests", optionName: /Open pull requests/ },
@@ -603,7 +648,6 @@ describe("Command palette reachability", () => {
     };
 
     for (const destination of GO_DESTINATION_IDS) {
-      if (destination === "threads") continue;
       const check = railDestinationChecks[destination];
       await queryPalette(check.query);
       const option = page.getByRole("option", { name: check.optionName }).first();
@@ -615,6 +659,194 @@ describe("Command palette reachability", () => {
         expect(option.element().textContent).toContain(label!);
       }
     }
+
+    await queryPalette(">Open threads");
+    await userEvent.click(page.getByRole("option", { name: /Open threads/ }).first());
+    await vi.waitFor(() => {
+      expect(mocks.navigateToMainApp).toHaveBeenCalledOnce();
+    });
+  });
+
+  it("opens nested Thread servers actions without looping back and handles stopped servers", async () => {
+    using _fixture = setupPaletteFixture();
+    mocks.openDiscoveredPort.mockClear();
+    const composer = makeComposerHandle();
+
+    await using _screen = await render(
+      <CommandPalette>
+        <RegisterComposerHandle handle={composer.handle} />
+      </CommandPalette>,
+    );
+
+    openCommandPalette({ query: ">Thread servers" });
+    await expect.element(page.getByTestId("command-palette")).toBeVisible();
+    await userEvent.click(page.getByRole("option", { name: /Thread servers/ }).first());
+    await userEvent.click(page.getByRole("option", { name: /localhost:3000/ }).first());
+
+    await expect
+      .element(page.getByRole("option", { name: /Open in preview/ }).first())
+      .toBeVisible();
+    await expect
+      .element(page.getByRole("option", { name: /Open in browser/ }).first())
+      .toBeVisible();
+    await expect.element(page.getByRole("option", { name: /Stop server/ }).first()).toBeVisible();
+
+    await userEvent.click(page.getByRole("option", { name: /Open in preview/ }).first());
+    await vi.waitFor(() => {
+      expect(mocks.openDiscoveredPort).toHaveBeenCalledWith(
+        expect.objectContaining({
+          port: expect.objectContaining({ port: 3000, pid: 4242 }),
+        }),
+      );
+    });
+
+    // If the server exits while its submenu is open, the view shows a stopped status rather than looping.
+    const disappeared = resolveLiveThreadServersGroups(
+      {
+        groups: [
+          { value: `${THREAD_SERVER_GROUP_PREFIX}4242:3000`, label: "localhost:3000", items: [] },
+        ],
+      },
+      null,
+    );
+    expect(disappeared?.[0]?.items[0]?.title).toBe("Server is no longer running");
+    expect(disappeared?.[0]?.items[0]?.disabled).toBe(true);
+  });
+
+  it("omits Initialize Git in tracked-repository containers and routes Git actions to tracked repos", async () => {
+    const eligibility = resolveThreadGitTargetEligibility({
+      gitCwd: "/work/container",
+      isGitRepo: false,
+      worktreePath: null,
+      project: {
+        workspaceRoot: "/work/container",
+        trackedFolders: [{ path: "/work/container/api", name: "api", discovered: true }],
+      },
+      serverConfig: { scratchWorkspaceRoot: "/scratch" },
+      taskFolder: null,
+      hasProjectName: true,
+    });
+    expect(eligibility.offersGit).toBe(true);
+    expect(eligibility.offersPrimaryGit).toBe(false);
+    expect(eligibility.reachesTracked).toBe(true);
+    // Loaded server config without an explicit scratchWorkspaceRoot still offers Git,
+    // while an unloaded server config waits so a scratch thread never flashes Git actions.
+    expect(
+      resolveThreadGitTargetEligibility({
+        gitCwd: "/work/repo",
+        isGitRepo: true,
+        worktreePath: null,
+        project: { workspaceRoot: "/work/repo" },
+        serverConfig: {},
+        taskFolder: null,
+        hasProjectName: true,
+      }).offersGit,
+    ).toBe(true);
+    expect(
+      resolveThreadGitTargetEligibility({
+        gitCwd: "/work/repo",
+        isGitRepo: true,
+        worktreePath: null,
+        project: { workspaceRoot: "/work/repo" },
+        serverConfig: undefined,
+        taskFolder: null,
+        hasProjectName: true,
+      }).offersGit,
+    ).toBe(false);
+    expect(
+      resolveThreadPaletteRepositories({
+        changed: [],
+        pinned: [],
+        trackedFolders: [{ path: "/work/container/api", name: "api", discovered: true }],
+        threadCwd: "/work/container",
+        taskFolder: null,
+        reachesTracked: true,
+      }),
+    ).toEqual([{ key: "/work/container/api", name: "api", cwd: "/work/container/api" }]);
+
+    using _fixture = setupPaletteFixture();
+    const runApiMenuItem = vi.fn();
+    const stopCatalog = publishGitActionsPaletteCatalog({
+      threadKey: TEST_THREAD_KEY,
+      canPickBranch: false,
+      offersPrimaryGit: false,
+      primaryName: "Container",
+      repositories: [{ key: "/work/container/api", name: "api", cwd: "/work/container/api" }],
+      emptyReason: null,
+    });
+    const stopRepoTarget = publishGitActionsPaletteTarget({
+      threadKey: TEST_THREAD_KEY,
+      targetKey: "/work/container/api",
+      name: "api",
+      isRepo: true,
+      canWriteSourceControl: true,
+      isBusy: false,
+      menuItems: [
+        {
+          id: "commit",
+          label: "Commit",
+          disabled: false,
+          disabledReason: null,
+          icon: "commit",
+          kind: "open_dialog",
+          dialogAction: "commit",
+        },
+      ],
+      canPublishRepository: false,
+      statusError: null,
+      runMenuItem: runApiMenuItem,
+      openPublishDialog: vi.fn(),
+      initializeGit: vi.fn(),
+    });
+    try {
+      const composer = makeComposerHandle();
+      await using _screen = await render(
+        <CommandPalette>
+          <RegisterComposerHandle handle={composer.handle} />
+        </CommandPalette>,
+      );
+
+      openCommandPalette({ query: ">Initialize Git" });
+      await expect.element(page.getByTestId("command-palette")).toBeVisible();
+      expect(page.getByRole("option", { name: /Initialize Git/ }).elements()).toHaveLength(0);
+
+      await queryPalette(">Git actions");
+      await userEvent.click(page.getByRole("option", { name: /Git actions/ }).first());
+      await userEvent.click(page.getByRole("option", { name: /api/ }).first());
+      await userEvent.click(page.getByRole("option", { name: /Commit/ }).first());
+      await vi.waitFor(() => {
+        expect(runApiMenuItem).toHaveBeenCalledWith(expect.objectContaining({ id: "commit" }));
+      });
+    } finally {
+      stopRepoTarget();
+      stopCatalog();
+    }
+  });
+
+  it("disables Use previous worktree and Switch branch when unavailable instead of silently doing nothing", () => {
+    const composer = makeComposerHandle();
+    const openBranchPicker = vi.fn();
+    const usePreviousWorktree = vi.fn();
+    const items = buildComposerControlPaletteItems({
+      composer: composer.handle,
+      target: {
+        canPickBranch: false,
+        canPickWorkspace: true,
+        canUsePreviousWorktree: false,
+        offersWorkspaceModes: true,
+        envLocked: false,
+        canChangeEnvironment: true,
+        openHostControl: vi.fn(),
+        openWorkspaceControl: vi.fn(),
+        openBranchPicker,
+        usePreviousWorktree,
+      },
+    });
+    const branchItem = items.find((item) => item.value === "action:composer-branch");
+    const previousItem = items.find((item) => item.value === "action:composer-previous-worktree");
+    expect(branchItem?.disabled).toBe(true);
+    expect(previousItem?.disabled).toBe(true);
+    expect(previousItem?.description).toBe("No previous worktree to reuse");
   });
 
   it("shows shortcuts on disabled composer palette rows", async () => {

@@ -139,7 +139,7 @@ import { scopeProjectRef } from "@t3tools/client-runtime/environment";
 import { formatDiffCount } from "@t3tools/client-runtime/diff-count";
 import { ChangeBreakdownGrid } from "./pullRequest/ChangeBreakdownGrid";
 import { useOpenLink } from "~/browser/useOpenLink";
-import { publishGitActionsPaletteTarget } from "./chat/chatPaletteTarget";
+import { PRIMARY_GIT_TARGET_KEY, publishGitActionsPaletteTarget } from "./chat/chatPaletteTarget";
 import { useStableCallback } from "~/hooks/useStableCallback";
 
 /** The folder a Git actions control acts on: a thread's own folder or a tracked repository. */
@@ -164,6 +164,8 @@ interface GitActionsViewProps {
   workspaceMutationId?: string | null;
   /** When set, publishes live Git actions for this thread key to the command palette. */
   publishPaletteThreadKey?: string;
+  /** Distinguishes a tracked repository target from the thread's primary folder. */
+  publishPaletteTargetKey?: string;
 }
 
 interface GitActionsControlProps extends GitActionsViewProps {
@@ -978,6 +980,7 @@ function CheckoutGitActionsControl({
   onOpenChanges,
   workspaceMutationId = null,
   publishPaletteThreadKey,
+  publishPaletteTargetKey,
 }: GitActionsControlProps) {
   const gitCwd = target?.cwd ?? null;
   const panelAnchorRef = useRef<HTMLDivElement | null>(null);
@@ -1394,11 +1397,15 @@ function CheckoutGitActionsControl({
   const runMenuItemStable = useStableCallback(runMenuItem);
   const openPublishDialogStable = useStableCallback(() => setIsPublishDialogOpen(true));
   const initializeGitStable = useStableCallback(initializeGit);
+  const paletteTargetKey = publishPaletteTargetKey ?? PRIMARY_GIT_TARGET_KEY;
+  const paletteTargetName = target?.name ?? "";
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- offers this thread's Git actions to the command palette while mounted
   useEffect(() => {
     if (!publishPaletteThreadKey || !gitCwd) return;
     return publishGitActionsPaletteTarget({
       threadKey: publishPaletteThreadKey,
+      targetKey: paletteTargetKey,
+      name: paletteTargetName,
       isRepo,
       canWriteSourceControl,
       isBusy: isGitActionRunning,
@@ -1411,6 +1418,8 @@ function CheckoutGitActionsControl({
     });
   }, [
     publishPaletteThreadKey,
+    paletteTargetKey,
+    paletteTargetName,
     gitCwd,
     isRepo,
     canWriteSourceControl,

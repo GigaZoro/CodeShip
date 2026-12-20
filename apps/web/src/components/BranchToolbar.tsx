@@ -26,7 +26,8 @@ import {
 
 import { useComposerDraftStore, type DraftId } from "../composerDraftStore";
 import { EnvironmentMachineIcon } from "./EnvironmentMachineIcon";
-import { useProject, useThreadShellsForProjectRefs } from "../state/entities";
+import { useProject } from "../state/entities";
+import { usePreviousWorktreeAction } from "./chat/usePreviousWorktreeAction";
 import {
   ADD_TO_MACHINE_LABEL_CLASS,
   type EnvMode,
@@ -37,7 +38,6 @@ import {
   resolveForcedWorktreeLabel,
   resolveLockedWorkspaceLabel,
   resolvePreviousWorktreeLabel,
-  resolvePreviousWorktreeSeed,
   resolveWorkspaceChoice,
   shouldShowEnvironmentIndicator,
   type WorkspaceChoice,
@@ -508,34 +508,31 @@ export const BranchToolbar = memo(function BranchToolbar({
   // The composer retains resolved thread details while bootstrap cleanup can remove its shell.
   const activeProjectRef = scopeProjectRef(environmentId, projectId);
   const activeProject = useProject(activeProjectRef);
-  const activeWorktreePath = forceNewWorktree ? null : worktreePath;
+  const {
+    activeWorktreePath,
+    envModeLocked,
+    previousWorktreeSeed,
+    canUsePreviousWorktree,
+    applyPreviousWorktree,
+  } = usePreviousWorktreeAction({
+    environmentId,
+    threadId,
+    projectId,
+    ...(draftId ? { draftId } : {}),
+    worktreePath,
+    isServerThread,
+    envLocked,
+    forceNewWorktree,
+    offersWorkspaceModes: showGitControls,
+    ...(onComposerFocusRequest ? { onComposerFocusRequest } : {}),
+  });
   const effectiveEnvMode = forceNewWorktree ? "worktree" : envMode;
-  const envModeLocked = envLocked || (isServerThread && activeWorktreePath !== null);
-
-  const canUsePreviousWorktree = !isServerThread && !envModeLocked && !forceNewWorktree;
-  const projectRefsForWorktreeLookup = canUsePreviousWorktree ? [activeProjectRef] : [];
-  const projectThreads = useThreadShellsForProjectRefs(projectRefsForWorktreeLookup);
-  const previousWorktreeSeed = canUsePreviousWorktree
-    ? resolvePreviousWorktreeSeed({
-        threads: projectThreads,
-        currentWorktreePath: activeWorktreePath,
-      })
-    : null;
   const previousWorktreeLabel = previousWorktreeSeed
     ? resolvePreviousWorktreeLabel(previousWorktreeSeed, t)
     : null;
-  const onUsePreviousWorktree = () => {
-    if (!previousWorktreeSeed) return;
-    setDraftThreadContext(draftId ?? threadRef, {
-      branch: previousWorktreeSeed.branch,
-      worktreePath: previousWorktreeSeed.worktreePath,
-      envMode: "worktree",
-      projectRef: activeProjectRef,
-    });
-  };
   const onWorkspaceChoice = (choice: WorkspaceChoice) => {
     if (choice === "previous-worktree") {
-      onUsePreviousWorktree();
+      applyPreviousWorktree(false);
     } else if (choice === "local" && activeWorktreePath && !isServerThread) {
       // The worktree's branch belongs to the worktree, so the checkout's own branch applies again.
       setDraftThreadContext(draftId ?? threadRef, {
@@ -557,18 +554,11 @@ export const BranchToolbar = memo(function BranchToolbar({
     () => ({
       openBranchPicker: () => branchSelectorRef.current?.open(),
       usePreviousWorktree: () => {
-        if (!showGitControls || !canUsePreviousWorktree || !previousWorktreeSeed) return;
-        onUsePreviousWorktree();
-        onComposerFocusRequest?.();
+        if (!canUsePreviousWorktree) return;
+        applyPreviousWorktree(true);
       },
     }),
-    [
-      canUsePreviousWorktree,
-      onComposerFocusRequest,
-      onUsePreviousWorktree,
-      previousWorktreeSeed,
-      showGitControls,
-    ],
+    [applyPreviousWorktree, canUsePreviousWorktree],
   );
 
   const addTargets = useAddProjectTargets(activeProject, availableEnvironments);

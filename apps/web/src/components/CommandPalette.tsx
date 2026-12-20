@@ -311,10 +311,12 @@ import {
   useCommandPalettePortForwardItem,
 } from "./CommandPalettePortForwardItems";
 import {
-  GIT_ACTIONS_GROUP_PREFIX,
-  THREAD_SERVERS_GROUP_PREFIX,
+  GIT_ACTIONS_REPO_GROUP_PREFIX,
+  resolveLiveGitActionsGroups,
+  resolveLiveThreadServersGroups,
   useCommandPaletteThreadDetailsAndComposerItems,
 } from "./CommandPaletteThreadDetailsItems";
+import { setRequestedPaletteGitRepository } from "./chat/chatPaletteTarget";
 import {
   CommandPaletteVirtualizedResults,
   scrollCommandPaletteRowIntoView,
@@ -333,6 +335,7 @@ import { openUseInAnotherApp } from "./mcp/UseInAnotherAppDialog";
 import { ProjectContentSearchDialog } from "./search/ProjectContentSearchDialog";
 import { primaryServerKeybindingsAtom } from "../state/server";
 import {
+  effectiveChatKeybindings,
   formatShortcutLabel,
   resolveShortcutCommand,
   threadJumpIndexFromCommand,
@@ -351,6 +354,7 @@ import {
 } from "@t3tools/client-runtime/state/project-grouping";
 import { buildSidebarProjectPickerEntries } from "../sidebarProjectGrouping";
 import { navigationActionItems } from "./CommandPaletteNavigationItems";
+import { useNavigateToMainApp } from "./sidebar/mainAppLocation";
 import { useNavigationCapabilities } from "./sidebar/useNavigationAvailability";
 import { PullRequestGlyph } from "~/components/pullRequest/pullRequestIcons";
 import { readIssueListPreferences } from "~/components/issue/issueListPreferences";
@@ -533,6 +537,7 @@ function OpenCommandPaletteDialog(props: {
 }) {
   const navigate = useNavigate();
   const navigationCapabilities = useNavigationCapabilities();
+  const navigateToMainApp = useNavigateToMainApp();
   const reopenLastArchivedThread = useReopenLastArchivedThread();
   const openSetupWizard = useOpenSetupWizard();
   const pathname = useLocation({ select: (location) => location.pathname });
@@ -697,14 +702,12 @@ function OpenCommandPaletteDialog(props: {
       ),
   );
   const primaryKeybindings = useAtomValue(primaryServerKeybindingsAtom);
-  const activeThreadScriptKeybindings =
-    activeThreadServerConfig?.keybindings.filter((binding) =>
-      binding.command.startsWith("script."),
-    ) ?? [];
-  const keybindings =
-    activeThreadScriptKeybindings.length > 0 && activeThread?.environmentId !== primaryEnvironmentId
-      ? [...primaryKeybindings, ...activeThreadScriptKeybindings]
-      : primaryKeybindings;
+  const keybindings = effectiveChatKeybindings(
+    primaryKeybindings,
+    activeThread && activeThread.environmentId !== primaryEnvironmentId
+      ? (activeThreadServerConfig?.keybindings ?? [])
+      : primaryKeybindings,
+  );
   const nextNeedsYou = nextNeedsYouThread(
     useAtomValue(environmentThreadShells.needsYouThreadsAtom).threads,
     activeThread ? { environmentId: activeThread.environmentId, threadId: activeThread.id } : null,
@@ -2087,7 +2090,7 @@ function OpenCommandPaletteDialog(props: {
 
   actionItems.push(themeEditorItem);
 
-  actionItems.push(...navigationActionItems(navigationCapabilities, navigate));
+  actionItems.push(...navigationActionItems(navigationCapabilities, navigate, navigateToMainApp));
 
   if (
     environments.some(
@@ -2349,6 +2352,18 @@ function OpenCommandPaletteDialog(props: {
     });
   }
 
+  const requestedGitRepoKey =
+    currentView?.groups[0]?.value.startsWith(GIT_ACTIONS_REPO_GROUP_PREFIX) === true
+      ? currentView.groups[0].value.slice(GIT_ACTIONS_REPO_GROUP_PREFIX.length)
+      : null;
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- notifies the thread's Git palette bridge which tracked repository submenu is open so it mounts on demand
+  useEffect(() => {
+    setRequestedPaletteGitRepository(requestedGitRepoKey);
+    return () => setRequestedPaletteGitRepository(null);
+  }, [requestedGitRepoKey]);
+
+  const liveGitActionsGroups = resolveLiveGitActionsGroups(currentView, gitActionsItem);
+  const liveThreadServersGroups = resolveLiveThreadServersGroups(currentView, threadServersItem);
   const rootGroups = buildRootGroups({ actionItems, recentThreadItems }, t);
   const sourceSelectionViewValue =
     addProjectEnvironmentId === null ? null : `sources:${addProjectEnvironmentId}`;
@@ -2373,12 +2388,10 @@ function OpenCommandPaletteDialog(props: {
             ]
           : currentView?.groups[0]?.value.startsWith(PORT_FORWARD_GROUP_PREFIX) && portForwardItem
             ? portForwardItem.groups
-            : currentView?.groups[0]?.value.startsWith(GIT_ACTIONS_GROUP_PREFIX) &&
-                gitActionsItem?.kind === "submenu"
-              ? gitActionsItem.groups
-              : currentView?.groups[0]?.value.startsWith(THREAD_SERVERS_GROUP_PREFIX) &&
-                  threadServersItem?.kind === "submenu"
-                ? threadServersItem.groups
+            : liveGitActionsGroups !== null
+              ? liveGitActionsGroups
+              : liveThreadServersGroups !== null
+                ? liveThreadServersGroups
                 : machineThreadGroup !== null &&
                     currentView?.groups[0]?.value === machineThreadGroup.value
                   ? [machineThreadGroup]

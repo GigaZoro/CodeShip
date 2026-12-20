@@ -1,14 +1,7 @@
-import { useAtomValue } from "@effect/atom-react";
 import { scopeThreadRef } from "@t3tools/client-runtime/environment";
-import { thrownErrorMessage } from "@t3tools/client-runtime/errors";
-import {
-  isAtomCommandInterrupted,
-  squashAtomCommandFailure,
-} from "@t3tools/client-runtime/state/runtime";
 import {
   AuthOrchestrationOperateScope,
   AuthPreviewOperateScope,
-  AuthTerminalOperateScope,
   browserAssistantKey,
   buildRemoteOpenUrl,
   type DiscoveredLocalServer,
@@ -16,7 +9,6 @@ import {
   type EnvironmentId,
   type ThreadId,
 } from "@t3tools/contracts";
-import { isLoopbackHost } from "@t3tools/shared/preview";
 import { commandForProjectScript } from "@t3tools/shared/projectScripts";
 import type { useNavigate } from "@tanstack/react-router";
 import {
@@ -27,6 +19,7 @@ import {
   CpuIcon,
   ExternalLinkIcon,
   FolderGit2Icon,
+  FolderGitIcon,
   GitBranchIcon,
   GitBranchPlusIcon,
   GitCommitHorizontalIcon,
@@ -51,10 +44,6 @@ import {
   useBrowserAssistants,
   useOpenBrowserAssistant,
 } from "~/browser/browserAssistants";
-import {
-  resolveExternalServerUrl,
-  tunnelsEnvironmentLoopback,
-} from "~/browser/browserTargetResolver";
 import { usePreviewAvailable } from "~/browser/previewRuntime";
 import { queueAfterCommandPaletteClose } from "~/commandPaletteStore";
 import type { ComposerHandleRef } from "~/composerHandleContext";
@@ -62,8 +51,6 @@ import { editorLabelForPlatform } from "~/editorLabels";
 import { usePreferredEditor } from "~/editorPreferences";
 import { t } from "~/i18n";
 import { announce } from "~/lib/announce";
-import { readLocalApi } from "~/localApi";
-import { useThreadDiscoveredPorts } from "~/portDiscoveryState";
 import {
   openRemoteEditorUrl,
   useRemoteCapableEditors,
@@ -71,16 +58,6 @@ import {
   useRemoteOpenState,
 } from "~/remoteOpen";
 import { useEnvironment } from "~/state/environments";
-import {
-  canForwardPorts,
-  findPortForward,
-  forwardedUrl,
-  forwardPort,
-  stopPortForward,
-  useForwardLocality,
-  usePortForwards,
-} from "~/state/portForwards";
-import { previewEnvironment } from "~/state/preview";
 import { readEnvironmentScope, useEnvironmentScope } from "~/state/session";
 import { shellEnvironment } from "~/state/shell";
 import { useAtomCommand } from "~/state/use-atom-command";
@@ -88,25 +65,31 @@ import {
   ADDON_ICON_CLASS,
   ITEM_ICON_CLASS,
   type CommandPaletteActionItem,
+  type CommandPaletteGroup,
   type CommandPaletteSubmenuItem,
 } from "./CommandPalette.logic";
 import {
+  keepPaletteGitTargetAlive,
+  PRIMARY_GIT_TARGET_KEY,
   type ChatPaletteTarget,
+  type GitActionsPaletteCatalog,
   type GitActionsPaletteTarget,
   useChatPaletteTarget,
-  useGitActionsPaletteTarget,
+  useGitActionsPaletteCatalog,
+  useGitActionsPaletteTargets,
 } from "./chat/chatPaletteTarget";
 import {
   COMPOSER_NON_RESTING_CONTROLS,
   type ComposerNonRestingControlId,
 } from "./chat/composerRunChip";
+import { useThreadServerOperations } from "./chat/useThreadServerOperations";
 import { editorIconOptions } from "./editorIcons";
-import { openDiscoveredPort } from "./preview/openDiscoveredPort";
 import { PullRequestGlyph } from "./pullRequest/pullRequestIcons";
-import { stackedThreadToast, toastManager } from "./ui/toast";
 
-export const GIT_ACTIONS_GROUP_PREFIX = "git-actions:";
-export const THREAD_SERVERS_GROUP_PREFIX = "thread-servers:";
+const GIT_ACTIONS_ROOT_GROUP = "git-actions:root";
+export const GIT_ACTIONS_REPO_GROUP_PREFIX = "git-actions:repo:";
+const THREAD_SERVERS_LIST_GROUP = "thread-servers:list";
+export const THREAD_SERVER_GROUP_PREFIX = "thread-servers:server:";
 
 export interface ComposerControlPaletteInput {
   readonly composer: {
@@ -120,7 +103,9 @@ export interface ComposerControlPaletteInput {
   };
   readonly target: Pick<
     ChatPaletteTarget,
-    | "isGitRepo"
+    | "canPickBranch"
+    | "canPickWorkspace"
+    | "canUsePreviousWorktree"
     | "offersWorkspaceModes"
     | "envLocked"
     | "canChangeEnvironment"
@@ -129,6 +114,7 @@ export interface ComposerControlPaletteInput {
     | "openBranchPicker"
     | "usePreviousWorktree"
   > | null;
+  readonly canPickBranchOverride?: boolean;
   readonly runAfterClose?: (action: () => void) => void;
 }
 
@@ -145,10 +131,9 @@ export function buildComposerControlPaletteItems(
   const canStash = composer.canStash();
   const canDictate = composer.canDictate();
   const canPickHost = target !== null && !target.envLocked && target.canChangeEnvironment;
-  const canPickWorkspace = target !== null && !target.envLocked && target.offersWorkspaceModes;
-  const canPickBranch = target !== null && target.isGitRepo;
-  const canUsePreviousWorktree =
-    target !== null && !target.envLocked && target.offersWorkspaceModes;
+  const canPickWorkspace = target !== null && target.canPickWorkspace;
+  const canPickBranch = target !== null && (input.canPickBranchOverride ?? target.canPickBranch);
+  const canUsePreviousWorktree = target !== null && target.canUsePreviousWorktree;
 
   const builders: Readonly<
     Record<
@@ -253,7 +238,9 @@ export function buildComposerControlPaletteItems(
           ? undefined
           : target.envLocked
             ? t("Only available before the first message")
-            : t("Available in Git repositories"),
+            : !target.offersWorkspaceModes
+              ? t("Available in Git repositories")
+              : t("No previous worktree to reuse"),
       disabled: !canUsePreviousWorktree,
       searchTerms: ["worktree", "previous", "reuse", "last", "composer"],
       icon: <HistoryIcon className={ITEM_ICON_CLASS} />,
@@ -298,27 +285,32 @@ export function buildComposerControlPaletteItems(
   );
 }
 
-function buildGitActionsItem(
+function buildSingleTargetGitActionItems(
   target: GitActionsPaletteTarget,
   defer: (action: () => void) => void = queueAfterCommandPaletteClose,
-): CommandPaletteActionItem | CommandPaletteSubmenuItem {
+): CommandPaletteActionItem[] {
+  const keyPrefix = target.targetKey === PRIMARY_GIT_TARGET_KEY ? "" : `${target.targetKey}:`;
+
   if (!target.isRepo) {
-    return {
-      kind: "action",
-      value: "action:git-actions",
-      title: t("Initialize Git"),
-      searchTerms: ["git", "init", "repository", "initialize"],
-      icon: <GitBranchPlusIcon className={ITEM_ICON_CLASS} />,
-      disabled: !target.canWriteSourceControl || target.isBusy,
-      run: async () => {
-        target.initializeGit();
+    return [
+      {
+        kind: "action",
+        value: `action:git-action:${keyPrefix}init`,
+        title: t("Initialize Git"),
+        searchTerms: ["git", "init", "repository", "initialize"],
+        icon: <GitBranchPlusIcon className={ITEM_ICON_CLASS} />,
+        disabled: !target.canWriteSourceControl || target.isBusy,
+        run: async () => {
+          keepPaletteGitTargetAlive(target.targetKey);
+          target.initializeGit();
+        },
       },
-    };
+    ];
   }
 
   const items: CommandPaletteActionItem[] = target.menuItems.map((item) => ({
     kind: "action",
-    value: `action:git-action:${item.id}`,
+    value: `action:git-action:${keyPrefix}${item.id}`,
     title: item.label,
     ...(item.disabledReason ? { description: item.disabledReason } : {}),
     disabled: item.disabled,
@@ -331,6 +323,7 @@ function buildGitActionsItem(
       ),
     run: async () => {
       if (item.disabled) return;
+      keepPaletteGitTargetAlive(target.targetKey);
       defer(() => target.runMenuItem(item));
     },
   }));
@@ -338,12 +331,13 @@ function buildGitActionsItem(
   if (target.canPublishRepository) {
     items.push({
       kind: "action",
-      value: "action:git-action:publish",
+      value: `action:git-action:${keyPrefix}publish`,
       title: t("Publish repository..."),
       disabled: target.isBusy,
       searchTerms: ["git", "publish", "remote", "github", "repository"],
       icon: <CloudUploadIcon className={ITEM_ICON_CLASS} />,
       run: async () => {
+        keepPaletteGitTargetAlive(target.targetKey);
         defer(() => target.openPublishDialog());
       },
     });
@@ -352,7 +346,7 @@ function buildGitActionsItem(
   if (target.statusError) {
     items.push({
       kind: "action",
-      value: "action:git-action:error",
+      value: `action:git-action:${keyPrefix}error`,
       title: target.statusError,
       disabled: true,
       searchTerms: ["git", "error"],
@@ -360,6 +354,168 @@ function buildGitActionsItem(
       run: async () => {},
     });
   }
+
+  return items;
+}
+
+function buildGitActionsItem(input: {
+  readonly catalog: GitActionsPaletteCatalog | null;
+  readonly targetsByKey: ReadonlyMap<string, GitActionsPaletteTarget>;
+  readonly defer?: (action: () => void) => void;
+}): CommandPaletteActionItem | CommandPaletteSubmenuItem | null {
+  const { catalog, targetsByKey } = input;
+  const defer = input.defer ?? queueAfterCommandPaletteClose;
+  const primaryTarget = targetsByKey.get(PRIMARY_GIT_TARGET_KEY) ?? null;
+
+  if (catalog === null) {
+    if (primaryTarget === null) return null;
+    if (!primaryTarget.isRepo) {
+      return buildSingleTargetGitActionItems(primaryTarget, defer)[0]!;
+    }
+    return {
+      kind: "submenu",
+      value: "action:git-actions",
+      title: t("Git actions"),
+      searchTerms: [
+        "git",
+        "commit",
+        "push",
+        "pull",
+        "pr",
+        "pull request",
+        "publish",
+        "source control",
+      ],
+      icon: <GitCommitHorizontalIcon className={ITEM_ICON_CLASS} />,
+      addonIcon: <GitCommitHorizontalIcon className={ADDON_ICON_CLASS} />,
+      groups: [
+        {
+          value: GIT_ACTIONS_ROOT_GROUP,
+          label: t("Git actions"),
+          items: buildSingleTargetGitActionItems(primaryTarget, defer),
+        },
+      ],
+    };
+  }
+
+  if (catalog.offersPrimaryGit && catalog.repositories.length === 0) {
+    if (primaryTarget !== null && !primaryTarget.isRepo) {
+      return buildSingleTargetGitActionItems(primaryTarget, defer)[0]!;
+    }
+    const items =
+      primaryTarget !== null
+        ? buildSingleTargetGitActionItems(primaryTarget, defer)
+        : [
+            {
+              kind: "action" as const,
+              value: "action:git-action:loading",
+              title: t("Loading Git actions..."),
+              disabled: true,
+              searchTerms: ["git", "loading"],
+              icon: <GitCommitHorizontalIcon className={ITEM_ICON_CLASS} />,
+              run: async () => {},
+            },
+          ];
+    return {
+      kind: "submenu",
+      value: "action:git-actions",
+      title: t("Git actions"),
+      searchTerms: [
+        "git",
+        "commit",
+        "push",
+        "pull",
+        "pr",
+        "pull request",
+        "publish",
+        "source control",
+      ],
+      icon: <GitCommitHorizontalIcon className={ITEM_ICON_CLASS} />,
+      addonIcon: <GitCommitHorizontalIcon className={ADDON_ICON_CLASS} />,
+      groups: [
+        {
+          value: GIT_ACTIONS_ROOT_GROUP,
+          label: t("Git actions"),
+          items,
+        },
+      ],
+    };
+  }
+
+  if (!catalog.offersPrimaryGit && catalog.repositories.length === 0) {
+    return {
+      kind: "action",
+      value: "action:git-actions",
+      title: t("Git actions"),
+      ...(catalog.emptyReason ? { description: catalog.emptyReason } : {}),
+      disabled: true,
+      searchTerms: ["git", "repositories", "source control"],
+      icon: <GitCommitHorizontalIcon className={ITEM_ICON_CLASS} />,
+      run: async () => {},
+    };
+  }
+
+  const groups: CommandPaletteGroup[] = [];
+  if (catalog.offersPrimaryGit) {
+    groups.push({
+      value: GIT_ACTIONS_ROOT_GROUP,
+      label: catalog.primaryName || t("Git actions"),
+      items:
+        primaryTarget !== null
+          ? buildSingleTargetGitActionItems(primaryTarget, defer)
+          : [
+              {
+                kind: "action",
+                value: "action:git-action:loading",
+                title: t("Loading Git actions..."),
+                disabled: true,
+                searchTerms: ["git", "loading"],
+                icon: <GitCommitHorizontalIcon className={ITEM_ICON_CLASS} />,
+                run: async () => {},
+              },
+            ],
+    });
+  }
+
+  const repositorySubmenus: CommandPaletteSubmenuItem[] = catalog.repositories.map((repo) => {
+    const repoTarget = targetsByKey.get(repo.key) ?? null;
+    const repoItems =
+      repoTarget !== null
+        ? buildSingleTargetGitActionItems(repoTarget, defer)
+        : [
+            {
+              kind: "action" as const,
+              value: `action:git-action:${repo.key}:loading`,
+              title: t("Loading Git actions..."),
+              disabled: true,
+              searchTerms: ["git", "loading", repo.name],
+              icon: <FolderGitIcon className={ITEM_ICON_CLASS} />,
+              run: async () => {},
+            },
+          ];
+    return {
+      kind: "submenu",
+      value: `action:git-repo:${repo.key}`,
+      title: repo.name,
+      description: repo.cwd,
+      searchTerms: ["git", "repository", repo.name.toLowerCase(), repo.cwd],
+      icon: <FolderGitIcon className={ITEM_ICON_CLASS} />,
+      addonIcon: <FolderGitIcon className={ADDON_ICON_CLASS} />,
+      groups: [
+        {
+          value: `${GIT_ACTIONS_REPO_GROUP_PREFIX}${repo.key}`,
+          label: repo.name,
+          items: repoItems,
+        },
+      ],
+    };
+  });
+
+  groups.push({
+    value: catalog.offersPrimaryGit ? "git-actions:repositories" : GIT_ACTIONS_ROOT_GROUP,
+    label: t("Repositories"),
+    items: repositorySubmenus,
+  });
 
   return {
     kind: "submenu",
@@ -373,18 +529,18 @@ function buildGitActionsItem(
       "pr",
       "pull request",
       "publish",
+      "repositories",
       "source control",
+      ...catalog.repositories.map((repo) => repo.name.toLowerCase()),
     ],
     icon: <GitCommitHorizontalIcon className={ITEM_ICON_CLASS} />,
     addonIcon: <GitCommitHorizontalIcon className={ADDON_ICON_CLASS} />,
-    groups: [
-      {
-        value: `${GIT_ACTIONS_GROUP_PREFIX}actions`,
-        label: t("Git actions"),
-        items,
-      },
-    ],
+    groups,
   };
+}
+
+function serverSubmenuGroupValue(server: Pick<DiscoveredLocalServer, "pid" | "port">): string {
+  return `${THREAD_SERVER_GROUP_PREFIX}${server.pid ?? "none"}:${server.port}`;
 }
 
 function serverPaletteActions(input: {
@@ -451,12 +607,112 @@ function serverPaletteActions(input: {
     addonIcon: <GlobeIcon className={ADDON_ICON_CLASS} />,
     groups: [
       {
-        value: `${THREAD_SERVERS_GROUP_PREFIX}server:${server.port}`,
+        value: serverSubmenuGroupValue(server),
         label: title,
         items,
       },
     ],
   };
+}
+
+/**
+ * Resolves live groups for the active Git actions view (either the root list or a specific tracked
+ * repository's submenu) without substituting the parent list for a child repository view.
+ */
+export function resolveLiveGitActionsGroups(
+  currentView: Pick<CommandPaletteSubmenuItem, "groups"> | null,
+  gitActionsItem: CommandPaletteActionItem | CommandPaletteSubmenuItem | null,
+): ReadonlyArray<CommandPaletteGroup> | null {
+  const groupValue = currentView?.groups[0]?.value;
+  if (!groupValue) return null;
+  if (groupValue === GIT_ACTIONS_ROOT_GROUP) {
+    if (gitActionsItem?.kind === "submenu") return gitActionsItem.groups;
+    if (gitActionsItem?.kind === "action") {
+      return [{ value: GIT_ACTIONS_ROOT_GROUP, label: t("Git actions"), items: [gitActionsItem] }];
+    }
+    return currentView.groups;
+  }
+  if (groupValue.startsWith(GIT_ACTIONS_REPO_GROUP_PREFIX)) {
+    if (gitActionsItem?.kind === "submenu") {
+      for (const group of gitActionsItem.groups) {
+        for (const item of group.items) {
+          if (item.kind === "submenu" && item.groups[0]?.value === groupValue) {
+            return item.groups;
+          }
+        }
+      }
+    }
+    return currentView.groups;
+  }
+  return null;
+}
+
+/**
+ * Resolves live groups for either the Thread servers list (`THREAD_SERVERS_LIST_GROUP`) or an
+ * individual server submenu (`THREAD_SERVER_GROUP_PREFIX`), handling servers that disappear while
+ * their submenu is open.
+ */
+export function resolveLiveThreadServersGroups(
+  currentView: Pick<CommandPaletteSubmenuItem, "groups"> | null,
+  threadServersItem: CommandPaletteActionItem | CommandPaletteSubmenuItem | null,
+): ReadonlyArray<CommandPaletteGroup> | null {
+  const firstGroup = currentView?.groups[0];
+  const groupValue = firstGroup?.value;
+  if (!groupValue) return null;
+  if (groupValue === THREAD_SERVERS_LIST_GROUP) {
+    if (threadServersItem?.kind === "submenu") return threadServersItem.groups;
+    return [
+      {
+        value: THREAD_SERVERS_LIST_GROUP,
+        label: t("Thread servers"),
+        items: [
+          {
+            kind: "action",
+            value: "thread-server:none",
+            title: t("No running servers in this thread"),
+            disabled: true,
+            searchTerms: ["servers", "thread servers"],
+            icon: <GlobeIcon className={ITEM_ICON_CLASS} />,
+            run: async () => {},
+          },
+        ],
+      },
+    ];
+  }
+  if (groupValue.startsWith(THREAD_SERVER_GROUP_PREFIX)) {
+    if (threadServersItem?.kind === "submenu") {
+      const serverItems = threadServersItem.groups[0]?.items ?? [];
+      const exactMatch = serverItems.find(
+        (item): item is CommandPaletteSubmenuItem =>
+          item.kind === "submenu" && item.groups[0]?.value === groupValue,
+      );
+      if (exactMatch) return exactMatch.groups;
+      const requestedPort = groupValue.slice(groupValue.lastIndexOf(":") + 1);
+      const portMatch = serverItems.find(
+        (item): item is CommandPaletteSubmenuItem =>
+          item.kind === "submenu" && item.groups[0]?.value.endsWith(`:${requestedPort}`) === true,
+      );
+      if (portMatch) return portMatch.groups;
+    }
+    return [
+      {
+        value: groupValue,
+        label: firstGroup.label,
+        items: [
+          {
+            kind: "action",
+            value: "thread-server:stopped-status",
+            title: t("Server is no longer running"),
+            disabled: true,
+            searchTerms: ["server", "stopped"],
+            icon: <GlobeIcon className={ITEM_ICON_CLASS} />,
+            run: async () => {},
+          },
+        ],
+      },
+    ];
+  }
+  return null;
 }
 
 /**
@@ -483,12 +739,19 @@ export function useCommandPaletteThreadDetailsAndComposerItems(input: {
     (input.routeThreadKey === null || chatTargetRaw.threadKey === input.routeThreadKey)
       ? chatTargetRaw
       : null;
-  const gitTargetRaw = useGitActionsPaletteTarget();
-  const gitTarget =
-    gitTargetRaw !== null &&
-    (input.routeThreadKey === null || gitTargetRaw.threadKey === input.routeThreadKey)
-      ? gitTargetRaw
+  const gitCatalogRaw = useGitActionsPaletteCatalog();
+  const gitCatalog =
+    gitCatalogRaw !== null &&
+    (input.routeThreadKey === null || gitCatalogRaw.threadKey === input.routeThreadKey)
+      ? gitCatalogRaw
       : null;
+  const gitTargetsRaw = useGitActionsPaletteTargets();
+  const gitTargets = new Map<string, GitActionsPaletteTarget>();
+  for (const [key, target] of gitTargetsRaw) {
+    if (input.routeThreadKey === null || target.threadKey === input.routeThreadKey) {
+      gitTargets.set(key, target);
+    }
+  }
 
   const targetEnvironmentId =
     chatTarget?.environmentId ?? input.activeThread?.environmentId ?? null;
@@ -521,39 +784,25 @@ export function useCommandPaletteThreadDetailsAndComposerItems(input: {
     targetThreadRef ?? scopeThreadRef((targetEnvironmentId ?? "") as EnvironmentId, "" as ThreadId),
   );
 
-  // Thread servers (local and remote)
-  const discoveredServers = useThreadDiscoveredPorts({
-    environmentId: input.activeThread?.environmentId ?? null,
-    threadId: input.activeThread?.id ?? null,
-  });
-  const canStopServer = useAtomValue(
-    previewEnvironment.stopLocalServer.permissionAtom(input.activeThread?.environmentId ?? null),
+  // Thread servers (local and remote — shared operation policy with ThreadServersPanel)
+  const serverOps = useThreadServerOperations(
+    input.activeThread
+      ? scopeThreadRef(input.activeThread.environmentId, input.activeThread.id)
+      : null,
   );
-  const supportsStopServer =
-    environment?.serverConfig?.environment.capabilities.localServerStop === true;
-  const forwards = usePortForwards();
-  const canOperateTerminal = useEnvironmentScope(
-    input.activeThread?.environmentId ?? null,
-    AuthTerminalOperateScope,
-  );
-  const forwardable =
-    canOperateTerminal &&
-    environment?.connection.phase === "connected" &&
-    canForwardPorts(environment);
-  const locality = useForwardLocality(
-    forwardable && input.activeThread ? input.activeThread.environmentId : null,
-  );
-  const openPreview = useAtomCommand(previewEnvironment.open, { reportFailure: false });
-  const stopServer = useAtomCommand(previewEnvironment.stopLocalServer, {
-    label: "thread server stop",
-  });
 
   const items: Array<CommandPaletteActionItem | CommandPaletteSubmenuItem> = [];
 
   // 1. Non-resting composer controls
   const composer = input.composerHandleRef?.current ?? null;
   if (composer !== null) {
-    items.push(...buildComposerControlPaletteItems({ composer, target: chatTarget }));
+    items.push(
+      ...buildComposerControlPaletteItems({
+        composer,
+        target: chatTarget,
+        ...(gitCatalog !== null ? { canPickBranchOverride: gitCatalog.canPickBranch } : {}),
+      }),
+    );
   }
 
   // 2. Open in editor (thread details: openIn)
@@ -780,98 +1029,31 @@ export function useCommandPaletteThreadDetailsAndComposerItems(input: {
   }
 
   // 5. Git actions (thread details: gitActions)
-  const gitActionsItem = gitTarget !== null ? buildGitActionsItem(gitTarget) : null;
+  const gitActionsItem = buildGitActionsItem({ catalog: gitCatalog, targetsByKey: gitTargets });
   if (gitActionsItem !== null) items.push(gitActionsItem);
 
   // 6. Thread servers (thread details: servers — covers both local and remote discovered servers)
   let threadServersItem: CommandPaletteActionItem | CommandPaletteSubmenuItem | null = null;
   if (input.activeThread !== null) {
-    const thread = input.activeThread;
-    const threadRef = scopeThreadRef(thread.environmentId, thread.id);
-    if (discoveredServers.length > 0) {
-      const reportFailure = (title: string, error: unknown) => {
-        toastManager.add(
-          stackedThreadToast({
-            type: "error",
-            title,
-            description: thrownErrorMessage(error, t) ?? String(error),
-            data: { source: "user-action", threadRef },
-          }),
-        );
-      };
-      const tunnelsLoopback = tunnelsEnvironmentLoopback(environment?.entry.target);
-      const serverItems = discoveredServers.map((server) =>
+    if (serverOps.servers.length > 0) {
+      const serverItems = serverOps.servers.map((server) =>
         serverPaletteActions({
           server,
-          canOpen: canOperatePreview,
-          canStop: canStopServer && supportsStopServer,
-          canForward: locality === "remote",
-          forwarded: findPortForward(forwards, thread.environmentId, server.port) !== undefined,
-          openPreview: async (entry) => {
-            const result = await openDiscoveredPort({ threadRef, port: entry, openPreview });
-            if (result._tag === "Failure" && !isAtomCommandInterrupted(result)) {
-              reportFailure(t("Unable to open preview"), squashAtomCommandFailure(result));
-            }
-          },
-          openExternal: async (entry) => {
-            const forwarding = forwardable && locality !== "local";
-            const url = forwarding
-              ? await forwardPort(thread.environmentId, entry.port).then(
-                  (forward) => forwardedUrl(forward, entry.url),
-                  (error: unknown) => {
-                    reportFailure(t("Could not forward port {port}", { port: entry.port }), error);
-                    return null;
-                  },
-                )
-              : resolveExternalServerUrl(thread.environmentId, entry.url);
-            if (url === null) return;
-            if (
-              !forwarding &&
-              locality !== "local" &&
-              tunnelsLoopback &&
-              isLoopbackHost(new URL(url).hostname)
-            ) {
-              reportFailure(
-                t("Unable to open in browser"),
-                new Error(
-                  t(
-                    "localhost:{port} runs on another machine, and port forwarding isn't available for it right now.",
-                    { port: entry.port },
-                  ),
-                ),
-              );
-              return;
-            }
-            await readLocalApi()
-              ?.shell.openExternal(url)
-              .catch((error: unknown) => reportFailure(t("Unable to open in browser"), error));
-          },
-          toggleForward: async (entry, isForwarded) => {
-            await (
-              isForwarded
-                ? stopPortForward(thread.environmentId, entry.port)
-                : forwardPort(thread.environmentId, entry.port)
-            ).catch((error: unknown) =>
-              reportFailure(t("Could not forward port {port}", { port: entry.port }), error),
-            );
-          },
-          stop: async (entry) => {
-            if (entry.pid === null) return;
-            const result = await stopServer({
-              environmentId: thread.environmentId,
-              input: { pid: entry.pid, port: entry.port },
-            });
-            if (result._tag === "Failure" && !isAtomCommandInterrupted(result)) {
-              reportFailure(t("Could not stop server"), squashAtomCommandFailure(result));
-            }
-          },
+          canOpen: serverOps.canOpen,
+          canStop: serverOps.canStop,
+          canForward: serverOps.canForward,
+          forwarded: serverOps.findForward(server.port) !== undefined,
+          openPreview: serverOps.openInPreview,
+          openExternal: serverOps.openInBrowser,
+          toggleForward: serverOps.toggleForward,
+          stop: serverOps.stopServer,
         }),
       );
       threadServersItem = {
         kind: "submenu",
         value: "action:thread-servers",
         title: t("Thread servers"),
-        description: t("{count} running", { count: discoveredServers.length }),
+        description: t("{count} running", { count: serverOps.servers.length }),
         searchTerms: [
           "servers",
           "thread servers",
@@ -880,13 +1062,13 @@ export function useCommandPaletteThreadDetailsAndComposerItems(input: {
           "ports",
           "localhost",
           "preview",
-          ...discoveredServers.map((server) => String(server.port)),
+          ...serverOps.servers.map((server) => String(server.port)),
         ],
         icon: <GlobeIcon className={ITEM_ICON_CLASS} />,
         addonIcon: <GlobeIcon className={ADDON_ICON_CLASS} />,
         groups: [
           {
-            value: `${THREAD_SERVERS_GROUP_PREFIX}list`,
+            value: THREAD_SERVERS_LIST_GROUP,
             label: t("Thread servers"),
             items: serverItems,
           },

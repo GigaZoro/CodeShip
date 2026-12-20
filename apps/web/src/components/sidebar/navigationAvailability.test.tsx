@@ -39,11 +39,11 @@ describe("navigation availability", () => {
     const paletteRows = navigationActionItems(state, vi.fn() as never).map((item) =>
       item.value.replace(/^action:/u, ""),
     );
-    // Projects, usage and settings are rail items of their own; Threads is the palette's home.
+    // Projects, usage and settings are rail items of their own; Threads is also a palette action.
     const standalone = ["threads", "projects", "usage", "settings"];
 
     expect(railPages).toEqual(available.filter((id) => !standalone.includes(id)));
-    expect(paletteRows).toEqual(available.filter((id) => id !== "threads"));
+    expect(paletteRows).toEqual(available);
     expect([...available, ...hidden].toSorted()).toEqual([...GO_DESTINATION_IDS].toSorted());
     expect(hidden.includes("pull-requests")).toBe(!state.pullRequests);
     expect(hidden.includes("thread-page")).toBe(!state.threadPage);
@@ -61,6 +61,19 @@ describe("Manual steps without a rail item of its own", () => {
     );
     await row?.run();
     expect(navigate).toHaveBeenCalledWith({ to: "/manual-steps" });
+  });
+
+  it("returns to Threads via navigateToMainApp when picked from the palette", async () => {
+    const state: NavigationCapabilities = { pullRequests: false, threadPage: false };
+    const navigate = vi.fn();
+    const navigateToMainApp = vi.fn();
+    const row = navigationActionItems(state, navigate as never, navigateToMainApp).find(
+      (item) => item.value === "action:threads",
+    );
+    expect(row).toBeDefined();
+    await row?.run();
+    expect(navigateToMainApp).toHaveBeenCalledOnce();
+    expect(navigate).not.toHaveBeenCalled();
   });
 });
 

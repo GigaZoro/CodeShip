@@ -19,6 +19,7 @@ const UI_SLOT_CAPS = {
 } as const;
 
 type UiSlotCapKey = keyof typeof UI_SLOT_CAPS;
+const UI_SLOT_CAP_KEYS = Object.keys(UI_SLOT_CAPS) as ReadonlyArray<UiSlotCapKey>;
 
 const LEGACY_CAP_NAMES: Readonly<Record<UiSlotCapKey, string>> = {
   threadDetailsDefaultVisible: "THREAD_DETAILS_DEFAULT_VISIBLE_LIMIT",
@@ -26,9 +27,24 @@ const LEGACY_CAP_NAMES: Readonly<Record<UiSlotCapKey, string>> = {
   composerRestingControls: "COMPOSER_RESTING_CONTROL_LIMIT",
 };
 
+const ZERO_COMMIT_SHA = /^0+$/;
+
+type GitRunner = (args: ReadonlyArray<string>) => string | null;
+
+type BaselineCapsResult =
+  | {
+      readonly ok: true;
+      readonly baseRef: string;
+      readonly caps: Readonly<Record<UiSlotCapKey, number>>;
+    }
+  | {
+      readonly ok: false;
+      readonly error: string;
+    };
+
 function parseUiSlotCaps(source: string): Partial<Record<UiSlotCapKey, number>> {
   const caps: Partial<Record<UiSlotCapKey, number>> = {};
-  for (const key of Object.keys(UI_SLOT_CAPS) as Array<UiSlotCapKey>) {
+  for (const key of UI_SLOT_CAP_KEYS) {
     const objectMatch = new RegExp(`\\b${key}\\s*:\\s*(\\d+)\\b`).exec(source);
     const legacyMatch = new RegExp(`\\bconst\\s+${LEGACY_CAP_NAMES[key]}\\s*=\\s*(\\d+)\\b`).exec(
       source,
@@ -46,7 +62,11 @@ function checkUiSlotRatchet(input: {
   readonly baselineCap: number | null;
 }): ReadonlyArray<string> {
   const errors: string[] = [];
-  if (input.baselineCap !== null && input.cap > input.baselineCap) {
+  if (input.baselineCap === null) {
+    errors.push(
+      `${input.name}: missing baseline cap from Git history. The ratchet cannot verify caps without a readable baseline.`,
+    );
+  } else if (input.cap > input.baselineCap) {
     errors.push(
       `${input.name}: cap (${input.cap}) rose above baseline (${input.baselineCap}). UI slot caps may only go down.`,
     );
@@ -76,16 +96,87 @@ function runGit(args: ReadonlyArray<string>): string | null {
   }
 }
 
-function readBaselineCaps(): Partial<Record<UiSlotCapKey, number>> {
-  const baseRef =
-    runGit(["merge-base", "HEAD", "origin/main"]) ?? runGit(["merge-base", "HEAD", "main"]);
-  if (!baseRef) return {};
-  const source = runGit(["show", `${baseRef}:apps/web/src/uiSlotLimits.test.ts`]);
-  return source === null ? {} : parseUiSlotCaps(source);
+function readBaselineCaps(
+  git: GitRunner = runGit,
+  env: Readonly<Record<string, string | undefined>> = process.env,
+): BaselineCapsResult {
+  const headSha = git(["rev-parse", "--verify", "HEAD^{commit}"]);
+  if (!headSha) {
+    return {
+      ok: false,
+      error: "Could not resolve HEAD commit for UI slot cap ratchet.",
+    };
+  }
+
+  let baseSha: string | null = null;
+  for (const rawRef of [env.UI_SLOT_BASELINE_REF, env.BEFORE]) {
+    const trimmed = rawRef?.trim();
+    if (!trimmed || ZERO_COMMIT_SHA.test(trimmed)) continue;
+    const resolved = git(["rev-parse", "--verify", `${trimmed}^{commit}`]);
+    if (resolved && resolved !== headSha) {
+      baseSha = resolved;
+      break;
+    }
+  }
+
+  if (baseSha === null) {
+    const branchCandidates = [
+      ...(env.GITHUB_BASE_REF?.trim() ? [`origin/${env.GITHUB_BASE_REF.trim()}`] : []),
+      "origin/main",
+      "main",
+    ];
+    for (const ref of branchCandidates) {
+      const mergeBase = git(["merge-base", "HEAD", ref]);
+      if (mergeBase && mergeBase !== headSha) {
+        baseSha = mergeBase;
+        break;
+      }
+    }
+  }
+
+  // On CI PR merge commits (fetch-depth: 2) or direct pushes to main, HEAD^1 is the prior main commit.
+  if (baseSha === null) {
+    baseSha = git(["rev-parse", "--verify", "HEAD^1^{commit}"]);
+  }
+
+  if (baseSha === null) {
+    return {
+      ok: false,
+      error:
+        "Could not resolve a Git baseline commit for UI slot caps (shallow checkout without origin/main or HEAD^1). Fetch at least fetch-depth: 2 or origin/main.",
+    };
+  }
+
+  const source = git(["show", `${baseSha}:apps/web/src/uiSlotLimits.test.ts`]);
+  if (source === null) {
+    return {
+      ok: false,
+      error: `Could not read apps/web/src/uiSlotLimits.test.ts at baseline commit ${baseSha}.`,
+    };
+  }
+
+  const parsed = parseUiSlotCaps(source);
+  const missing = UI_SLOT_CAP_KEYS.filter((key) => parsed[key] === undefined);
+  if (missing.length > 0) {
+    return {
+      ok: false,
+      error: `Baseline apps/web/src/uiSlotLimits.test.ts at ${baseSha} is missing parseable UI slot cap(s): ${missing.join(", ")}.`,
+    };
+  }
+
+  return {
+    ok: true,
+    baseRef: baseSha,
+    caps: parsed as Readonly<Record<UiSlotCapKey, number>>,
+  };
 }
 
 describe("UI slot ratcheting caps", () => {
-  const baselineCaps = readBaselineCaps();
+  const baseline = readBaselineCaps();
+
+  it("resolves and parses a Git baseline for the cap ratchet", () => {
+    expect(baseline.ok, baseline.ok ? undefined : baseline.error).toBe(true);
+  });
 
   it("thread details default-visible count matches its ratcheted cap", () => {
     const actual = THREAD_DETAILS_ITEMS.filter((item) => item.defaultVisible).length;
@@ -94,7 +185,7 @@ describe("UI slot ratcheting caps", () => {
         name: "threadDetailsDefaultVisible",
         actual,
         cap: UI_SLOT_CAPS.threadDetailsDefaultVisible,
-        baselineCap: baselineCaps.threadDetailsDefaultVisible ?? null,
+        baselineCap: baseline.ok ? baseline.caps.threadDetailsDefaultVisible : null,
       }),
     ).toEqual([]);
   });
@@ -105,7 +196,7 @@ describe("UI slot ratcheting caps", () => {
         name: "navRailItems",
         actual: SIDEBAR_NAV_DESTINATIONS.length,
         cap: UI_SLOT_CAPS.navRailItems,
-        baselineCap: baselineCaps.navRailItems ?? null,
+        baselineCap: baseline.ok ? baseline.caps.navRailItems : null,
       }),
     ).toEqual([]);
   });
@@ -116,7 +207,7 @@ describe("UI slot ratcheting caps", () => {
         name: "composerRestingControls",
         actual: COMPOSER_RESTING_CONTROLS.length,
         cap: UI_SLOT_CAPS.composerRestingControls,
-        baselineCap: baselineCaps.composerRestingControls ?? null,
+        baselineCap: baseline.ok ? baseline.caps.composerRestingControls : null,
       }),
     ).toEqual([]);
   });
@@ -149,16 +240,27 @@ describe("UI slot ratchet rules", () => {
     ]);
   });
 
-  it("fails when a cap is raised above the baseline", () => {
+  it("fails when a cap is raised above the baseline even if the live count matches it", () => {
     expect(
       checkUiSlotRatchet({
-        name: "composerRestingControls",
-        actual: 2,
-        cap: 2,
-        baselineCap: 1,
+        name: "navRailItems",
+        actual: 7,
+        cap: 7,
+        baselineCap: 6,
+      }),
+    ).toEqual(["navRailItems: cap (7) rose above baseline (6). UI slot caps may only go down."]);
+  });
+
+  it("fails explicitly when the baseline cap is unavailable", () => {
+    expect(
+      checkUiSlotRatchet({
+        name: "navRailItems",
+        actual: 7,
+        cap: 7,
+        baselineCap: null,
       }),
     ).toEqual([
-      "composerRestingControls: cap (2) rose above baseline (1). UI slot caps may only go down.",
+      "navRailItems: missing baseline cap from Git history. The ratchet cannot verify caps without a readable baseline.",
     ]);
   });
 
@@ -171,6 +273,80 @@ describe("UI slot ratchet rules", () => {
         baselineCap: 3,
       }),
     ).toEqual([]);
+  });
+
+  it("fails explicitly on a shallow checkout without origin/main or HEAD^1", () => {
+    const shallowGit: GitRunner = (args) =>
+      args[0] === "rev-parse" && args[2] === "HEAD^{commit}" ? "head-sha" : null;
+    const result = readBaselineCaps(shallowGit, {});
+    expect(result.ok).toBe(false);
+    if (!result.ok) {
+      expect(result.error).toContain("shallow checkout");
+    }
+  });
+
+  it("falls back to HEAD^1 on CI PR merge commits (fetch-depth: 2) and flags cap raises", () => {
+    const ciMergeGit: GitRunner = (args) => {
+      if (args[0] === "rev-parse" && args[2] === "HEAD^{commit}") return "merge-head-sha";
+      if (args[0] === "rev-parse" && args[2] === "HEAD^1^{commit}") return "main-parent-sha";
+      if (args[0] === "show" && args[1] === "main-parent-sha:apps/web/src/uiSlotLimits.test.ts") {
+        return `const UI_SLOT_CAPS = { threadDetailsDefaultVisible: 7, navRailItems: 6, composerRestingControls: 1 } as const;`;
+      }
+      return null;
+    };
+    const result = readBaselineCaps(ciMergeGit, {});
+    expect(result).toEqual({
+      ok: true,
+      baseRef: "main-parent-sha",
+      caps: {
+        threadDetailsDefaultVisible: 7,
+        navRailItems: 6,
+        composerRestingControls: 1,
+      },
+    });
+    if (result.ok) {
+      expect(
+        checkUiSlotRatchet({
+          name: "navRailItems",
+          actual: 7,
+          cap: 7,
+          baselineCap: result.caps.navRailItems,
+        }),
+      ).toEqual(["navRailItems: cap (7) rose above baseline (6). UI slot caps may only go down."]);
+    }
+  });
+
+  it("fails explicitly when the baseline file cannot be parsed for every slot cap", () => {
+    const corruptBaselineGit: GitRunner = (args) => {
+      if (args[0] === "rev-parse" && args[2] === "HEAD^{commit}") return "head-sha";
+      if (args[0] === "merge-base" && args[2] === "origin/main") return "base-sha";
+      if (args[0] === "show" && args[1] === "base-sha:apps/web/src/uiSlotLimits.test.ts") {
+        return "const UI_SLOT_CAPS = { navRailItems: 6 } as const;";
+      }
+      return null;
+    };
+    const result = readBaselineCaps(corruptBaselineGit, {});
+    expect(result.ok).toBe(false);
+    if (!result.ok) {
+      expect(result.error).toContain("threadDetailsDefaultVisible");
+      expect(result.error).toContain("composerRestingControls");
+    }
+  });
+
+  it("honors BEFORE env var from push/workflow_dispatch checks before falling back to HEAD^1", () => {
+    const windowsCiGit: GitRunner = (args) => {
+      if (args[0] === "rev-parse" && args[2] === "HEAD^{commit}") return "head-sha";
+      if (args[0] === "rev-parse" && args[2] === "before-sha^{commit}") return "before-sha";
+      if (args[0] === "show" && args[1] === "before-sha:apps/web/src/uiSlotLimits.test.ts") {
+        return `const UI_SLOT_CAPS = { threadDetailsDefaultVisible: 7, navRailItems: 6, composerRestingControls: 1 } as const;`;
+      }
+      return null;
+    };
+    const result = readBaselineCaps(windowsCiGit, { BEFORE: "before-sha" });
+    expect(result.ok).toBe(true);
+    if (result.ok) {
+      expect(result.baseRef).toBe("before-sha");
+    }
   });
 
   it("parses both object caps and legacy constant limits from git history", () => {

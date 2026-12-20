@@ -12,6 +12,7 @@ import {
   type ResolvedKeybindingsConfig,
 } from "@t3tools/contracts";
 import {
+  effectiveChatKeybindings,
   effectiveShortcutsForCommand,
   formatShortcutLabel,
   isRichTextBoldShortcut,
@@ -1189,6 +1190,60 @@ describe("Usage shortcuts", () => {
       resolveShortcutCommand(shortcut, DEFAULT_RESOLVED_KEYBINDINGS, {
         platform: "Linux",
       }),
+    );
+  });
+});
+
+describe("effectiveChatKeybindings", () => {
+  it("matches resolveChatShortcutCommand when a remote script chord collides with a primary command", () => {
+    const primary = compileResolvedKeybindingsConfig([
+      { key: "mod+o", command: "editor.openFavorite" },
+      { key: "mod+alt+k", command: "script.local-only.run" },
+    ]);
+    const remote = compileResolvedKeybindingsConfig([
+      { key: "mod+o", command: "script.build.run" },
+      { key: "mod+alt+r", command: "script.test.run" },
+    ]);
+
+    const effective = effectiveChatKeybindings(primary, remote);
+    const modOEvent = event({ key: "o", ctrlKey: true });
+
+    // Dispatch runs the primary command on chord collision, never the colliding remote script.
+    assert.strictEqual(
+      resolveChatShortcutCommand(modOEvent, primary, remote, { platform: "Linux" }),
+      "editor.openFavorite",
+    );
+    assert.strictEqual(
+      shortcutLabelForCommand(effective, "editor.openFavorite", { platform: "Linux" }),
+      "Ctrl+O",
+    );
+    assert.isNull(shortcutLabelForCommand(effective, "script.build.run", { platform: "Linux" }));
+    assert.strictEqual(
+      shortcutLabelForCommand(effective, "script.test.run", { platform: "Linux" }),
+      "Ctrl+Alt+R",
+    );
+    assert.isNull(
+      shortcutLabelForCommand(effective, "script.local-only.run", { platform: "Linux" }),
+    );
+  });
+
+  it("keeps primary keybindings unchanged on the primary environment", () => {
+    const primary = compileResolvedKeybindingsConfig([
+      { key: "mod+o", command: "editor.openFavorite" },
+      { key: "mod+o", command: "script.build.run" },
+    ]);
+    assert.strictEqual(effectiveChatKeybindings(primary, undefined), primary);
+    assert.strictEqual(effectiveChatKeybindings(primary, primary), primary);
+
+    // Before a remote environment's keybindings arrive, passing [] hides primary scripts
+    // while preserving primary app shortcuts.
+    const unloadedRemote = effectiveChatKeybindings(primary, []);
+    assert.strictEqual(
+      shortcutLabelForCommand(unloadedRemote, "editor.openFavorite", { platform: "Linux" }),
+      "Ctrl+O",
+    );
+    assert.isNull(
+      shortcutLabelForCommand(unloadedRemote, "script.local-only.run", { platform: "Linux" }),
     );
   });
 });

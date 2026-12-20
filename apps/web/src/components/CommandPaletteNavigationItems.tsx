@@ -13,6 +13,7 @@ import {
   GaugeIcon,
   HandIcon,
   LayoutGridIcon,
+  MessagesSquareIcon,
   NotebookPenIcon,
   SettingsIcon,
   ShapesIcon,
@@ -24,6 +25,7 @@ import { PullRequestGlyph } from "~/components/pullRequest/pullRequestIcons";
 
 import { ITEM_ICON_CLASS, type CommandPaletteActionItem } from "./CommandPalette.logic";
 import { readPullRequestListPreferences } from "./pullRequest/pullRequestListPreferences";
+import { readMainAppHref } from "./sidebar/mainAppLocation";
 import {
   availableGoDestinationIds,
   type NavigationCapabilities,
@@ -35,8 +37,12 @@ interface NavigationEntry {
   readonly searchTerms: ReadonlyArray<string>;
 }
 
-// Threads is the palette's home, not a row of its own.
-const NAVIGATION_ENTRIES: Readonly<Record<Exclude<GoDestinationId, "threads">, NavigationEntry>> = {
+const NAVIGATION_ENTRIES: Readonly<Record<GoDestinationId, NavigationEntry>> = {
+  threads: {
+    title: msg("Open threads"),
+    icon: <MessagesSquareIcon className={ITEM_ICON_CLASS} />,
+    searchTerms: ["threads", "chats", "conversations", "home", "back to threads", "main"],
+  },
   projects: {
     title: msg("Open projects"),
     icon: <LayoutGridIcon className={ITEM_ICON_CLASS} />,
@@ -138,26 +144,32 @@ function pullRequestSearchTerms() {
 export function navigationActionItems(
   capabilities: NavigationCapabilities,
   navigate: ReturnType<typeof useNavigate>,
+  navigateToMainApp?: () => Promise<unknown> | unknown,
 ): CommandPaletteActionItem[] {
-  return availableGoDestinationIds(capabilities).flatMap((id) => {
-    if (id === "threads") return [];
+  return availableGoDestinationIds(capabilities).map((id) => {
     const entry = NAVIGATION_ENTRIES[id];
     const shortcutCommand = navigationShortcutCommand(id);
-    return [
-      {
-        kind: "action",
-        value: `action:${id}`,
-        searchTerms: id === "pull-requests" ? pullRequestSearchTerms() : entry.searchTerms,
-        title: t(entry.title),
-        icon: entry.icon,
-        ...(shortcutCommand ? { shortcutCommand } : {}),
-        run: async () => {
-          await navigate({
-            to: NAVIGATION_DESTINATIONS[id].to,
-            ...(id === "pull-requests" ? { search: readPullRequestListPreferences() } : {}),
-          });
-        },
-      } satisfies CommandPaletteActionItem,
-    ];
+    return {
+      kind: "action",
+      value: `action:${id}`,
+      searchTerms: id === "pull-requests" ? pullRequestSearchTerms() : entry.searchTerms,
+      title: t(entry.title),
+      icon: entry.icon,
+      ...(shortcutCommand ? { shortcutCommand } : {}),
+      run: async () => {
+        if (id === "threads") {
+          if (navigateToMainApp) {
+            await navigateToMainApp();
+          } else {
+            await navigate({ href: readMainAppHref() });
+          }
+          return;
+        }
+        await navigate({
+          to: NAVIGATION_DESTINATIONS[id].to,
+          ...(id === "pull-requests" ? { search: readPullRequestListPreferences() } : {}),
+        });
+      },
+    } satisfies CommandPaletteActionItem;
   });
 }

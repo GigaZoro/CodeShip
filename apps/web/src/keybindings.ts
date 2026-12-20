@@ -238,6 +238,28 @@ export function resolveChatShortcutCommand(
     : null;
 }
 
+/**
+ * Resolves the display keybinding list matching `resolveChatShortcutCommand`:
+ * on the primary environment, `primaryKeybindings` already reflects dispatch order;
+ * on another environment, its script bindings sit below primary non-script bindings
+ * so a primary command always wins chord conflicts in labels just as in dispatch.
+ */
+export function effectiveChatKeybindings(
+  primaryKeybindings: ResolvedKeybindingsConfig,
+  activeKeybindings: ResolvedKeybindingsConfig | undefined,
+): ResolvedKeybindingsConfig {
+  if (activeKeybindings === undefined || activeKeybindings === primaryKeybindings) {
+    return primaryKeybindings;
+  }
+  const activeScriptBindings = activeKeybindings.filter(
+    (binding) => projectScriptIdFromCommand(binding.command) !== null,
+  );
+  const primaryNonScriptBindings = primaryKeybindings.filter(
+    (binding) => projectScriptIdFromCommand(binding.command) === null,
+  );
+  return [...activeScriptBindings, ...primaryNonScriptBindings];
+}
+
 export function formatShortcutKeyLabel(key: string): string {
   if (key === " ") return "Space";
   if (key.length === 1) return key.toUpperCase();

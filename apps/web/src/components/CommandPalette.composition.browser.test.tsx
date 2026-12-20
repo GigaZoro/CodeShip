@@ -202,8 +202,9 @@ vi.mock("./settings/useAvailableSettingsSearchItems", () => ({
   useAvailableSettingsSearchItems: () => [],
 }));
 vi.mock("./CommandPaletteThreadDetailsItems", () => ({
-  GIT_ACTIONS_GROUP_PREFIX: "git-actions:",
-  THREAD_SERVERS_GROUP_PREFIX: "thread-servers:",
+  GIT_ACTIONS_REPO_GROUP_PREFIX: "git-actions:repo:",
+  resolveLiveGitActionsGroups: () => null,
+  resolveLiveThreadServersGroups: () => null,
   useCommandPaletteThreadDetailsAndComposerItems: () => ({
     items: [],
     gitActionsItem: null,

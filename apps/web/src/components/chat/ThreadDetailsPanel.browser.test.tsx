@@ -287,12 +287,20 @@ function Panel({
   draftEnvMode,
   onMachines = false,
   withScripts = false,
+  isGitRepo = false,
+  pendingControlRequest = null,
 }: {
   fixture: ReturnType<typeof setup>;
   /** Renders an unsent draft in this mode instead of a started thread. */
   draftEnvMode?: "local" | "worktree";
   onMachines?: boolean;
   withScripts?: boolean;
+  isGitRepo?: boolean;
+  pendingControlRequest?: {
+    readonly threadKey: string;
+    readonly control: "host" | "workspace" | "branch" | "previousWorktree";
+    readonly nonce: number;
+  } | null;
 }) {
   const noop = () => {};
   const scriptResult = async () => ({ ok: true }) as never;
@@ -329,8 +337,8 @@ function Panel({
         openInShortcutEnabled={false}
         gitCwd={state.folder}
         workspaceMutationId={null}
-        isGitRepo={false}
-        offersWorkspaceModes={false}
+        isGitRepo={isGitRepo}
+        offersWorkspaceModes={isGitRepo}
         envLocked={draftEnvMode === undefined}
         availableEnvironments={onMachines ? machines : []}
         {...(onMachines ? { onEnvironmentChange: noop } : {})}
@@ -347,6 +355,7 @@ function Panel({
         model={{ label: "Model", effortLabel: null }}
         threadShell={null}
         usage={{} as never}
+        pendingControlRequest={pendingControlRequest}
       />
     </ChatCanvasContext>
   );
@@ -727,3 +736,28 @@ it.each([
       .not.toBeInTheDocument();
   },
 );
+
+it("reveals the branch selector on a command palette control request even when Branch is hidden in Settings", async () => {
+  using fixture = setup({
+    workspaceRoot: "/work/repo",
+    folder: "/work/repo",
+  });
+  __setClientSettingsForTests({
+    ...DEFAULT_CLIENT_SETTINGS,
+    threadDetailsItems: { branch: false, environment: false },
+  });
+  await using screen = await render(
+    <Panel
+      fixture={fixture}
+      isGitRepo
+      pendingControlRequest={{
+        threadKey: "environment:thread",
+        control: "branch",
+        nonce: 1,
+      }}
+    />,
+  );
+  await vi.waitFor(() => {
+    expect(screen.container.querySelector("[data-thread-panel-run-context]")).not.toBeNull();
+  });
+});

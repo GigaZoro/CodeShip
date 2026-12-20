@@ -232,8 +232,8 @@ import { LinkPullRequestDialogHost } from "./pullRequest/LinkPullRequestDialog";
 import { GuestPendingMessages } from "./chat/GuestShareControls";
 import { useDeviceState } from "~/state/device";
 import { BranchToolbar, type BranchToolbarHandle } from "./BranchToolbar";
-import GitActionsControl from "./GitActionsControl";
 import { publishChatPaletteTarget } from "./chat/chatPaletteTarget";
+import { usePreviousWorktreeAction } from "./chat/usePreviousWorktreeAction";
 import { makeWorkspaceFileDropHandlers } from "./chat/workspaceFileDrop";
 import { isEditableFocused } from "../lib/editableFocus";
 import { DEFAULT_RESOLVED_KEYBINDINGS } from "@t3tools/shared/keybindings";
@@ -3528,6 +3528,18 @@ export default function ChatView(props: ChatViewProps) {
       }));
     },
   );
+  const previousWorktreeAction = usePreviousWorktreeAction({
+    environmentId: activeThread?.environmentId ?? null,
+    threadId: activeThread?.id ?? null,
+    projectId: activeThread?.projectId ?? null,
+    ...(draftId ? { draftId } : {}),
+    worktreePath: activeThread?.worktreePath ?? null,
+    isServerThread,
+    envLocked,
+    forceNewWorktree: multipleModelSelections !== null,
+    offersWorkspaceModes: workspaceModesOffered,
+    onComposerFocusRequest: scheduleComposerFocusStable,
+  });
   const openHostControlStable = useStableCallback(() => {
     if (showComposerContextStrip) {
       composerRef.current?.openControl("composer.host");
@@ -3550,12 +3562,15 @@ export default function ChatView(props: ChatViewProps) {
     requestDetailsControlStable("branch");
   });
   const usePreviousWorktreeStable = useStableCallback(() => {
-    if (showComposerContextStrip && branchToolbarRef.current) {
-      branchToolbarRef.current.usePreviousWorktree();
-      return;
-    }
-    requestDetailsControlStable("previousWorktree");
+    previousWorktreeAction.applyPreviousWorktree(true);
   });
+  const canPickBranchInChat =
+    isGitRepo &&
+    gitCwd !== null &&
+    activeProject !== null &&
+    serverConfig !== null &&
+    serverConfig !== undefined &&
+    !isScratchProject(activeProject, serverConfig.scratchWorkspaceRoot);
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- offers this thread's workspace and composer controls to the command palette while mounted
   useEffect(() => {
     if (embedded || !activeThread) return;
@@ -3570,7 +3585,9 @@ export default function ChatView(props: ChatViewProps) {
       scripts: activeProject ? activeProjectScripts : [],
       canOperateTerminal,
       runProjectScript: runProjectScriptStable,
-      isGitRepo,
+      canPickBranch: canPickBranchInChat,
+      canPickWorkspace: previousWorktreeAction.canPickWorkspace,
+      canUsePreviousWorktree: previousWorktreeAction.canUsePreviousWorktree,
       offersWorkspaceModes: workspaceModesOffered,
       envLocked,
       canChangeEnvironment,
@@ -3590,7 +3607,9 @@ export default function ChatView(props: ChatViewProps) {
     activeProjectScripts,
     canOperateTerminal,
     runProjectScriptStable,
-    isGitRepo,
+    canPickBranchInChat,
+    previousWorktreeAction.canPickWorkspace,
+    previousWorktreeAction.canUsePreviousWorktree,
     workspaceModesOffered,
     envLocked,
     canChangeEnvironment,
@@ -4663,23 +4682,6 @@ export default function ChatView(props: ChatViewProps) {
                   }}
                   pendingControlRequest={pendingDetailsControlRequest}
                 />
-
-                {gitCwd !== null &&
-                activeProject !== null &&
-                serverConfig !== null &&
-                serverConfig !== undefined &&
-                !isScratchProject(activeProject, serverConfig.scratchWorkspaceRoot) ? (
-                  <GitActionsControl
-                    showActions={false}
-                    showChanges={false}
-                    publishPaletteThreadKey={routeThreadKey}
-                    gitCwd={gitCwd}
-                    name={activeProject.title}
-                    workspaceMutationId={workspaceRevision.revision}
-                    activeThreadRef={activeThreadRef}
-                    {...(draftId ? { draftId } : {})}
-                  />
-                ) : null}
 
                 <PullRequestThreadDialogHost
                   threadKey={activeThreadKey}
