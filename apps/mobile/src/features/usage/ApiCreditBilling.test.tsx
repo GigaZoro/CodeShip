@@ -62,7 +62,8 @@ const fixture = {
   remainingUsd: null,
   remainingPercent: null,
   note: null,
-  expiresAt: "2026-12-26T00:00:00.000Z",
+  cycleEnd: "2026-12-26T00:00:00.000Z",
+  expiresAt: "2026-12-15T15:30:00.000Z",
 } as const;
 const now = Date.parse("2026-12-11T10:00:00.000Z");
 const expected = {
@@ -98,7 +99,7 @@ it.each(["charge_stopped", "unattested"] as const)(
       expect(prepare).toHaveBeenCalledExactlyOnceWith({
         instanceId: fixture.instanceId,
         grantUsd: fixture.grantUsd,
-        cycleEnd: fixture.expiresAt,
+        cycleEnd: fixture.cycleEnd,
         ...(state === "charge_stopped" ? { chargeStoppedAt: fixture.chargeStoppedAt } : {}),
       });
       expect(buttons()[1]!.disabled).toBe(true);

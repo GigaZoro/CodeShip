@@ -4,6 +4,7 @@ import { expect, it } from "vite-plus/test";
 
 import {
   apiCreditBillingAction,
+  apiCreditBillingReview,
   formatApiCreditAmount,
   formatApiCreditTotal,
   summarizeApiCredits,
@@ -96,6 +97,34 @@ it("orders active credits by the earlier confirmed key or grant expiration", () 
     NOW,
   );
   expect(summary.next).toMatchObject({ instanceId: "api", expiresAt: billingConfirmedUntil });
+  const now = Date.parse(billingConfirmedUntil);
+  const cached = { ...account.credit, billingConfirmedUntil };
+  const expired = summarizeApiCredits(
+    [{ ...grant, apiAccounts: [{ ...account, credit: cached }] }],
+    now,
+  );
+  expect(expired.next).toBeNull();
+  const review = expired.accounts[0]!;
+  expect(review.state).toBe("unattested");
+  expect(apiCreditBillingReview(review).cycleEnd).toBe(account.credit.cycleEnd);
+  expect(review.expiresAt).toBe(account.credit.cycleEnd);
+  expect(summarizeProviderApiCredit(cached, now).expiryLabel).toBe(
+    summarizeProviderApiCredit(account.credit, now).expiryLabel,
+  );
+  const form = {
+    reviewId: "renew",
+    confirmed: true,
+    expiresUtc: "2026-12-23 15:30",
+    accountName: "",
+  };
+  expect(apiCreditBillingAction(review, form, now)?.kind).toBe("confirm");
+  expect(
+    apiCreditBillingAction(
+      review,
+      { ...form, expiresUtc: "2027-01-01 00:00" },
+      Date.parse(account.credit.cycleEnd),
+    ),
+  ).toBeNull();
 });
 
 it("rejects invalid billing confirmations and only lifts the exact displayed charge", () => {

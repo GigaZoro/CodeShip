@@ -62,8 +62,16 @@ export function describeRetryOutcome(
   result: ProviderRetryUsageLimitResult,
   resumes: boolean,
   formatTime: (isoDate: string) => string,
+  apiCredit = false,
 ): { readonly limited: boolean; readonly title: string; readonly description: string } {
   if (result.limitedUntil === undefined) {
+    if (apiCredit && result.apiCreditChecked !== true) {
+      return {
+        limited: true,
+        title: t("Could not confirm API credit"),
+        description: t("Review this account in Usage → API credits before checking its balance."),
+      };
+    }
     const onCredits = result.credits === "spending";
     const description = resumes
       ? onCredits

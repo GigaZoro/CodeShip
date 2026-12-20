@@ -6,12 +6,15 @@ import { AsyncResult } from "effect/reactivity";
 import type { EnvironmentThreadShell } from "@t3tools/client-runtime/state/shell";
 import { limitRecoveryOwnsSnooze } from "@t3tools/client-runtime/state/thread-execution";
 import type { EnvironmentId } from "@t3tools/contracts";
+import type { ServerProviderApiCredit } from "@t3tools/contracts/provider";
+import { apiCreditCheckBlocker } from "@t3tools/shared/apiCredits";
 import {
   CHATGPT_APP_CAP_CODE,
   CHATGPT_USAGE_LIMIT_CODE,
   CHATGPT_USAGE_URL,
   CHATGPT_WORKSPACE_ADMIN_REQUEST,
   CHATGPT_WORKSPACE_USAGE_LIMIT_CODE,
+  apiCreditExpiresAt,
 } from "@t3tools/shared/usageLimits";
 import * as Clipboard from "expo-clipboard";
 import { useState } from "react";
@@ -20,7 +23,7 @@ import { tryOpenExternalUrl } from "../../lib/openExternalUrl";
 import { ProviderIcon } from "../../components/ProviderIcon";
 import { AppText as Text } from "../../components/ui/AppText";
 import { Button } from "../../components/ui/Button";
-import { useDeadlinePassed } from "../../lib/clock";
+import { useDeadlinePassed, useNowAfter } from "../../lib/clock";
 import { getFormattingLocale, t } from "../../lib/i18n";
 import { openSettings } from "../settings/settings-navigation";
 import { RetryAccountButton } from "../usage/RetryAccountButton";
@@ -30,12 +33,18 @@ import { useAtomCommand } from "../../state/use-atom-command";
 export function UsageLimitRecoveryCard({
   thread,
   environmentId,
+  credit,
 }: {
   thread: EnvironmentThreadShell;
   environmentId: EnvironmentId;
+  credit?: ServerProviderApiCredit | undefined;
 }) {
   const navigation = useNavigation();
   const apiCredit = thread.runtime?.lastErrorCode === "api_credit_exhausted";
+  const creditNow = useNowAfter(
+    apiCredit && credit ? Date.parse(apiCreditExpiresAt(credit)) : null,
+  );
+  const creditBlocker = apiCredit ? apiCreditCheckBlocker(credit, creditNow) : null;
   const updateMetadata = useAtomCommand(threadEnvironment.updateMetadata);
   const [pending, setPending] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -176,8 +185,10 @@ export function UsageLimitRecoveryCard({
             <Text accessibilityRole="header" className="text-sm font-t3-medium text-foreground">
               {t("API credit exhausted")}
             </Text>
-            <Text className="text-sm text-warning-foreground">{apiCreditCheckDescription()}</Text>
-            {instanceId ? (
+            <Text className="text-sm text-warning-foreground">
+              {creditBlocker ?? apiCreditCheckDescription()}
+            </Text>
+            {instanceId && creditBlocker === null ? (
               <RetryAccountButton environmentId={environmentId} instanceId={instanceId} apiCredit />
             ) : null}
           </>

@@ -14236,6 +14236,8 @@ const catalog: MessageCatalog = {
     "Перегляньте зміну нижче, потім збережіть комбінацію клавіш.",
   "Review the command, then press Enter to run it.":
     "Перегляньте команду, а потім натисніть Enter, щоб її виконати.",
+  "Review this account in Usage → API credits before checking its balance.":
+    "Перш ніж перевіряти баланс, перегляньте цей обліковий запис у розділі «Використання → Кредити API».",
   "Review tour": "Тур рев’ю",
   "Review unavailable": "Рев’ю недоступне",
   "Review verdict": "Вердикт рев’ю",

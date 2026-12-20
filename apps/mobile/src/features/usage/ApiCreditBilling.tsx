@@ -67,6 +67,7 @@ export function ApiCreditBilling({
         environmentId,
         account.instanceId,
         account.grantUsd,
+        account.cycleEnd,
         account.expiresAt,
         account.chargeStoppedAt,
       ])}

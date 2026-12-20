@@ -40,6 +40,8 @@ export interface ApiCreditAccountView {
   readonly remainingUsd: number | null;
   /** 0–100 and at least 1 while any credit is left; null when the remaining credit is unknown. */
   readonly remainingPercent: number | null;
+  /** Billing reviews bind to the configured cycle even if a key expires sooner. */
+  readonly cycleEnd: string;
   readonly expiresAt: string;
   readonly chargeStoppedAt?: string;
   readonly billingConfirmedUntil?: string;
@@ -62,7 +64,7 @@ export const apiCreditBillingReview = (
 ): ProviderApiCreditBillingReview => ({
   instanceId: account.instanceId,
   grantUsd: account.grantUsd,
-  cycleEnd: account.expiresAt,
+  cycleEnd: account.cycleEnd,
   ...(account.state === "charge_stopped" && account.chargeStoppedAt
     ? { chargeStoppedAt: account.chargeStoppedAt }
     : {}),
@@ -87,7 +89,7 @@ export function apiCreditBillingAction(
   if (
     !(end > now) ||
     DateTime.formatIso(DateTime.makeUnsafe(end)) !== confirmedUntil ||
-    !(Date.parse(account.expiresAt) > now)
+    !(Date.parse(account.cycleEnd) > now)
   )
     return null;
   const input = {
@@ -151,6 +153,9 @@ const usable = (account: ApiCreditAccountView) =>
 
 const expiryMillis = (iso: string) => Date.parse(iso) || Infinity;
 
+const displayedExpiry = (credit: ServerProviderApiCredit, now: number) =>
+  hasCurrentApiCreditConfirmation(credit, now) ? apiCreditExpiresAt(credit) : credit.cycleEnd;
+
 function accountState(credit: ServerProviderApiCredit, now: number): ApiCreditAccountState {
   if (credit.chargeStopped || credit.stopKind === "charge_reported") return "charge_stopped";
   if (
@@ -168,6 +173,26 @@ function accountState(credit: ServerProviderApiCredit, now: number): ApiCreditAc
   if (credit.configurationError !== undefined) return "error";
   if (credit.grantStopped || credit.balanceState === "exhausted") return "spent";
   return credit.estimatedRemainingUsd === null ? "unknown" : "available";
+}
+
+/** A credit check can itself spend money. Leave known stops for Usage to explain. */
+export function apiCreditCheckBlocker(
+  credit: ServerProviderApiCredit | undefined,
+  now: number,
+): string | null {
+  const state = credit && accountState(credit, now);
+  if (state === "charge_stopped")
+    return t("Anthropic reported a charge. Review billing in Usage → API credits.");
+  if (credit && state === "unpriced") return billingWarning(credit, state);
+  if (
+    credit &&
+    !credit.grantStopped &&
+    credit.stopKind !== "grant_reached" &&
+    Date.parse(credit.cycleEnd) > now &&
+    (state === "spent" || state === "available")
+  )
+    return null;
+  return t("Review this account in Usage → API credits before checking its balance.");
 }
 
 function billingWarning(
@@ -219,7 +244,8 @@ export function summarizeApiCredits(
               : remainingUsd <= 0
                 ? 0
                 : Math.max(1, Math.round(Math.min(100, (remainingUsd / credit.grantUsd) * 100))),
-          expiresAt: apiCreditExpiresAt(credit),
+          cycleEnd: credit.cycleEnd,
+          expiresAt: displayedExpiry(credit, now),
           ...(state === "charge_stopped" && credit.exhaustedAt
             ? { chargeStoppedAt: credit.exhaustedAt }
             : {}),
@@ -359,7 +385,7 @@ export function summarizeProviderApiCredit(
   credit: ServerProviderApiCredit,
   now: number,
 ): ProviderApiCreditSummary {
-  const expiresAt = apiCreditExpiresAt(credit);
+  const expiresAt = displayedExpiry(credit, now);
   const expired = expiryMillis(expiresAt) <= now;
   const raw = accountState(credit, now);
   const state = raw === "unknown" ? "available" : raw;

@@ -547,6 +547,10 @@ export default function ChatView(props: ChatViewProps) {
   const canRetryAccount = useAtomValue(
     serverEnvironment.retryUsageLimit.permissionAtom(environmentId),
   );
+  const checkApiCredit = useAtomCommand(serverEnvironment.checkApiCredit, { reportFailure: false });
+  const canCheckApiCredit = useAtomValue(
+    serverEnvironment.checkApiCredit.permissionAtom(environmentId),
+  );
   const loadEarlierThreadHistory = useAtomCommand(threadEnvironment.loadEarlierHistory, {
     label: "load earlier thread history",
     reportFailure: false,
@@ -2834,6 +2838,24 @@ export default function ChatView(props: ChatViewProps) {
       ? {
           runId: limitRecoveryRun.runId,
           errorCode: serverRuntime?.lastErrorCode ?? null,
+          ...(serverRuntime?.lastErrorCode === "api_credit_exhausted" &&
+          activeRuntime?.providerInstanceId
+            ? {
+                credit: providerStatuses.find(
+                  (provider) => provider.instanceId === activeRuntime.providerInstanceId,
+                )?.payPerUse,
+                onCheckApiCredit: canCheckApiCredit
+                  ? async () => {
+                      const result = await checkApiCredit({
+                        environmentId,
+                        input: { instanceId: activeRuntime.providerInstanceId },
+                      });
+                      if (result._tag === "Failure") throw squashAtomCommandFailure(result);
+                      return result.value;
+                    }
+                  : undefined,
+              }
+            : {}),
           resetAt: serverRuntime?.usageLimitResetAt ?? null,
           stoppedAt: limitRecoveryRun.completedAt ?? activeThreadShell.updatedAt,
           settled: activeThreadShell.settledOverride === "settled",

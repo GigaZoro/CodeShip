@@ -65,6 +65,7 @@ export function RetryAccountButton({
         result.value,
         resumes,
         formatHoldEnd,
+        apiCredit,
       );
       setOutcome({ ok: true, limited, title, message: description });
       return;

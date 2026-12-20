@@ -1858,6 +1858,7 @@ function ThreadDetailBody(
                       key={props.selectedThread.latestRun?.runId}
                       thread={props.selectedThread}
                       environmentId={props.environmentId}
+                      credit={conversationProvider?.payPerUse}
                     />
                     {props.onContinueOnProvider ? (
                       <ProviderLimitStandCard

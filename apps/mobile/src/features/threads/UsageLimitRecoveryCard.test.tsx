@@ -1,5 +1,6 @@
 import type { EnvironmentThreadShell } from "@t3tools/client-runtime/state/shell";
-import type { EnvironmentId } from "@t3tools/contracts";
+import { type EnvironmentId, ProviderInstanceId } from "@t3tools/contracts";
+import type { ServerProviderApiCredit } from "@t3tools/contracts/provider";
 import {
   CHATGPT_USAGE_LIMIT_CODE,
   CHATGPT_WORKSPACE_USAGE_LIMIT_CODE,
@@ -62,6 +63,43 @@ function failedThread(
 }
 
 describe("UsageLimitRecoveryCard", () => {
+  it("points a charge-stopped Claude chat to billing without a retry button", () => {
+    const container = document.createElement("div");
+    const root = createRoot(container);
+    using _root = { [Symbol.dispose]: () => act(() => root.unmount()) };
+    const thread = failedThread(null, "api_credit_exhausted");
+    const instanceId = ProviderInstanceId.make("claude_test");
+    const stopped = {
+      ...thread,
+      runtime: { ...thread.runtime!, providerInstanceId: instanceId },
+    };
+    const credit: ServerProviderApiCredit = {
+      linkedPlanInstanceId: instanceId,
+      grantUsd: 10,
+      cycleStart: "2026-11-01T00:00:00Z",
+      cycleEnd: "2026-12-01T00:00:00Z",
+      checkedAt: "2026-11-15T00:00:00Z",
+      meteringStartedAt: "2026-11-01T00:00:00Z",
+      balanceState: "exhausted",
+      spendUsd: 0,
+      estimatedRemainingUsd: null,
+      spendSource: "metered",
+      unpricedUsage: false,
+      chargeStopped: true,
+    };
+    act(() =>
+      root.render(
+        <UsageLimitRecoveryCard
+          thread={stopped}
+          environmentId={"env-1" as EnvironmentId}
+          credit={credit}
+        />,
+      ),
+    );
+    expect(container.textContent).toContain("Usage → API credits");
+    expect(container.querySelector("button")).toBeNull();
+  });
+
   // Older servers report ChatGPT sharing limits as provider errors and may store a reset.
   it.each([
     [CHATGPT_USAGE_LIMIT_CODE, "usage_limit", null, ["Manage usage"]],

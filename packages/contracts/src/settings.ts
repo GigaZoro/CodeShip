@@ -1103,7 +1103,7 @@ export const ClaudeSettings = makeProviderSettingsSchema(
       Schema.annotateKey({
         title: "Use included API credits",
         description:
-          "Use this plan's monthly API credits when its subscription windows are limited or the credit grant expires sooner. CodeShip stops at the grant less a 10% safety margin; keep automatic reload off in Anthropic Console.",
+          "Confirm billing on this device in Usage → API credits before using this plan's monthly credits. CodeShip can use them when subscription windows are limited or credits expire sooner. It reserves 10% of the grant. Keep automatic reload off in Anthropic Console.",
         providerSettingsForm: { control: "switch", clearWhenEmpty: "omit" },
       }),
     ),
@@ -1143,7 +1143,7 @@ export const ClaudeSettings = makeProviderSettingsSchema(
       Schema.annotateKey({
         title: "API credit cycle end",
         description:
-          "Monthly grant expiry as an ISO timestamp, for example 2026-12-01T00:00:00Z. The grant renews monthly from this cycle boundary without rollover.",
+          "Monthly grant expiry as an ISO timestamp, for example 2026-12-01T00:00:00Z. Confirm each new grant on this device in Usage → API credits. Unused credit does not roll over.",
         providerSettingsForm: { control: "text", clearWhenEmpty: "omit" },
       }),
     ),

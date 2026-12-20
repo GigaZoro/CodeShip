@@ -10,17 +10,20 @@ import {
   type RunId,
 } from "@t3tools/contracts";
 import { type TimestampFormat } from "@t3tools/contracts/settings";
+import type { ServerProviderApiCredit } from "@t3tools/contracts/provider";
+import { apiCreditCheckBlocker } from "@t3tools/shared/apiCredits";
 import { deadlineStore } from "@t3tools/client-runtime/clock";
 import { limitRecoveryOwnsSnooze } from "@t3tools/client-runtime/state/thread-execution";
 import {
   CHATGPT_APP_CAP_CODE,
   CHATGPT_USAGE_LIMIT_CODE,
   CHATGPT_WORKSPACE_USAGE_LIMIT_CODE,
+  apiCreditExpiresAt,
 } from "@t3tools/shared/usageLimits";
 import { Link } from "@tanstack/react-router";
 import { GaugeIcon } from "lucide-react";
 import { useState } from "react";
-import { useDeadlinePassed } from "../../hooks/useDeadline";
+import { useDeadlinePassed, useNowAfter } from "../../hooks/useDeadline";
 import { OpenAI } from "../Icons";
 import { ChatGptUsageButton } from "../settings/ChatGptUsageButton";
 import { Button, InlineButton } from "../ui/button";
@@ -45,6 +48,9 @@ type RecoveryProps = {
   onChange: (recovery: OrchestrationV2LimitRecoveryUpdate) => Promise<void>;
   /** Ends the account's hold so its next turn tries it again; absent when the account is unknown. */
   onRetryAccount?: () => Promise<ProviderRetryUsageLimitResult>;
+  onCheckApiCredit?: (() => Promise<ProviderRetryUsageLimitResult>) | undefined;
+  credit?: ServerProviderApiCredit | undefined;
+  creditNow?: number;
   /** The account's provider settings, where its sign-in can be switched. */
   signInSettings?: { environmentId: EnvironmentId; instanceId: ProviderInstanceId };
 };
@@ -101,8 +107,11 @@ export function useUsageLimitRecoveryBannerItem(
   const displayAt = props === null ? null : limitRecoveryScheduleState(props).displayAt;
   const resetPassed = useDeadlinePassed(props === null ? null : parseEpochMs(props.resetAt));
   const displayPassed = useDeadlinePassed(parseEpochMs(displayAt));
+  const creditNow = useNowAfter(
+    props?.credit ? parseEpochMs(apiCreditExpiresAt(props.credit)) : null,
+  );
   if (props === null) return null;
-  return usageLimitRecoveryBannerItem({ ...props, resetPassed, displayPassed }, resolve);
+  return usageLimitRecoveryBannerItem({ ...props, resetPassed, displayPassed, creditNow }, resolve);
 }
 
 export function usageLimitRecoveryBannerItem(
@@ -134,24 +143,27 @@ export function usageLimitRecoveryBannerItem(
           ? resolve(msg("Reset {time}"), { time: formattedTime })
           : resolve(msg("Resets {time}"), { time: formattedTime })
       : resolve(msg("Reset time unavailable; retry manually"));
-  if (errorCode === "api_credit_exhausted")
+  if (errorCode === "api_credit_exhausted") {
+    const blocker = apiCreditCheckBlocker(props.credit, props.creditNow ?? Date.now());
     return {
       id: `usage-limit-recovery:${runId}`,
       producer: "usageLimitRecovery",
       variant: "warning",
       icon: <GaugeIcon />,
       title: resolve(msg("API credit exhausted")),
-      description: apiCreditCheckDescription(),
-      actions: props.onRetryAccount ? (
-        <RetryAccountButton
-          apiCredit
-          onRetry={props.onRetryAccount}
-          formatTime={(isoDate) =>
-            formatUpcomingTimestamp(isoDate, timestampFormat, undefined, undefined, resolve)
-          }
-        />
-      ) : null,
+      description: blocker ?? apiCreditCheckDescription(),
+      actions:
+        blocker === null && props.onCheckApiCredit ? (
+          <RetryAccountButton
+            apiCredit
+            onRetry={props.onCheckApiCredit}
+            formatTime={(isoDate) =>
+              formatUpcomingTimestamp(isoDate, timestampFormat, undefined, undefined, resolve)
+            }
+          />
+        ) : null,
     };
+  }
   if (!chatGptLimit) {
     return {
       id: `usage-limit-recovery:${runId}`,

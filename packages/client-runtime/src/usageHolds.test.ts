@@ -63,6 +63,19 @@ describe("describeUsageHold", () => {
 });
 
 describe("describeRetryOutcome", () => {
+  it("requires the credit check receipt for a credit action", () => {
+    expect(describeRetryOutcome({}, false, formatTime, true)).toMatchObject({
+      limited: true,
+      title: "Could not confirm API credit",
+    });
+    expect(describeRetryOutcome({ apiCreditChecked: true }, false, formatTime, true)).toMatchObject(
+      {
+        limited: false,
+        title: "API credit available",
+      },
+    );
+  });
+
   it.each([
     [{}, false, "Account released", "Send a message to try the account again."],
     [
