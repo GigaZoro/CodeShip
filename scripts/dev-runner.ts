@@ -7,7 +7,7 @@ import * as NodeServices from "@effect/platform-node/NodeServices";
 import * as NetService from "@t3tools/shared/Net";
 import { resolveGitWorktreePath, resolveWorktreeT3Home } from "@t3tools/shared/devHome";
 import * as HostProcess from "@t3tools/shared/HostProcess";
-import { resolveSpawnCommand } from "@t3tools/shared/shell";
+import { makeResolvedCommand, resolveSpawnCommand } from "@t3tools/shared/shell";
 import * as Config from "effect/Config";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
@@ -961,15 +961,14 @@ export const runDevRunnerWithInput = Effect.fn("dev-runner.runDevRunnerWithInput
     mode: input.mode,
     executable: "vp" as const,
     argumentCount: args.length,
-    shell: spawnCommand.shell,
+    shell: spawnCommand.batchEnv !== undefined,
   } as const;
-  const child = yield* ChildProcess.make(spawnCommand.command, spawnCommand.args, {
+  const child = yield* makeResolvedCommand(spawnCommand, {
     stdin: "inherit",
     stdout: "inherit",
     stderr: "inherit",
     env,
     extendEnv: false,
-    shell: spawnCommand.shell,
     // Its own process group: teardown signals the whole group, because vp
     // does not pass SIGTERM on to Vite and the server. Windows tears down with
     // taskkill /T instead, and a detached shell there leaves vp to open a

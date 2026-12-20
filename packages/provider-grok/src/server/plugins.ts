@@ -12,7 +12,7 @@ import type {
 } from "@t3tools/provider-core/server/driver";
 import { spawnAndCollect } from "@t3tools/provider-core/server/snapshotProbe";
 import * as HostProcess from "@t3tools/shared/HostProcess";
-import { resolveSpawnCommand } from "@t3tools/shared/shell";
+import { makeResolvedCommand, resolveSpawnCommand } from "@t3tools/shared/shell";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
@@ -20,7 +20,6 @@ import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as Schema from "effect/Schema";
 import * as Semaphore from "effect/Semaphore";
-import * as ChildProcess from "effect/process/ChildProcess";
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 import { parse as parseToml } from "smol-toml";
 
@@ -173,9 +172,8 @@ export const makeGrokPluginManagement = Effect.fn("makeGrokPluginManagement")(fu
       });
       return yield* spawnAndCollect(
         command,
-        ChildProcess.make(spawnCommand.command, spawnCommand.args, {
+        makeResolvedCommand(spawnCommand, {
           env: environment,
-          shell: spawnCommand.shell,
           cwd: options.cwd,
         }),
       );

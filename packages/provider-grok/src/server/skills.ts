@@ -5,9 +5,8 @@ import type { GrokSettings } from "../settings.ts";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
-import * as ChildProcess from "effect/process/ChildProcess";
 import { SKILL_MENTION_PATTERN } from "@t3tools/shared/composerInlineTokens";
-import { resolveSpawnCommand } from "@t3tools/shared/shell";
+import { makeResolvedCommand, resolveSpawnCommand } from "@t3tools/shared/shell";
 
 import { spawnAndCollect } from "@t3tools/provider-core/server/snapshotProbe";
 import { grokProbeEnvironment } from "./probeEnvironment.ts";
@@ -99,10 +98,9 @@ export const discoverGrokSkills = Effect.fn("discoverGrokSkills")(function* (
     });
     return yield* spawnAndCollect(
       command,
-      ChildProcess.make(spawnCommand.command, spawnCommand.args, {
+      makeResolvedCommand(spawnCommand, {
         ...(cwd ? { cwd } : {}),
         env: probeEnvironment,
-        shell: spawnCommand.shell,
       }),
     );
   }).pipe(

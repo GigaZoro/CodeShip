@@ -9,12 +9,11 @@ import * as Queue from "effect/Queue";
 import * as Scope from "effect/Scope";
 import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
-import * as ChildProcess from "effect/process/ChildProcess";
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import { owningWindowsJobs } from "@t3tools/shared/windowsJobSpawner";
 import { timeoutAwakeOrElse } from "@t3tools/shared/AwakeTime";
-import { resolveSpawnCommand } from "@t3tools/shared/shell";
+import { makeResolvedCommand, resolveSpawnCommand } from "@t3tools/shared/shell";
 import { withWindowsTreeStop, withoutWindowsTreeEnding } from "@t3tools/shared/windowsProcessTree";
 import {
   MAX_TOOL_OUTPUT_IMAGES,
@@ -221,11 +220,10 @@ export const makePiRpcConnection = Effect.fnUntraced(function* (options: PiRpcSp
   }).pipe(Effect.mapError((cause) => new PiRpcError({ operation: "spawn", cause })));
   const { handle: child, stopTree } = yield* spawner
     .spawn(
-      ChildProcess.make(spawnCommand.command, spawnCommand.args, {
+      makeResolvedCommand(spawnCommand, {
         ...(options.cwd === undefined ? {} : { cwd: options.cwd }),
         env: options.env,
         extendEnv: false,
-        shell: spawnCommand.shell,
         detached: platform !== "win32",
         // On stdin EOF Pi quits without its SIGTERM handler, so the later SIGTERM kills it mid-cleanup.
         stdin: { stream: "pipe", endOnDone: false },

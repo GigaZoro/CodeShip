@@ -115,8 +115,6 @@ export interface SpawnSessionHostInput {
   readonly args: ReadonlyArray<string>;
   readonly cwd: string;
   readonly env: Readonly<Record<string, string | undefined>>;
-  /** From resolveSpawnCommand: the command is a shell command line (Windows `.cmd` shims). */
-  readonly shell?: boolean;
   readonly orphanTtlMs?: number;
   readonly maxBufferBytes?: number;
   readonly maxBufferFrames?: number;
@@ -774,7 +772,6 @@ const make = Effect.gen(function* () {
       maxBufferFrames: input.maxBufferFrames ?? DEFAULT_MAX_BUFFER_FRAMES,
       readyFilePath,
       jsonRpc: input.driver === "codex",
-      shell: input.shell === true,
     };
     NodeFS.writeFileSync(configPath, `${JSON.stringify(config)}\n`, {
       encoding: "utf8",

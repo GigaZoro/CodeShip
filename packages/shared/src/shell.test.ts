@@ -30,6 +30,7 @@ import {
   gitForWindowsBash,
   isCommandAvailable,
   listLoginShellCandidates,
+  makeResolvedCommand,
   mergePathEntries,
   mergePathValues,
   npmShimExecutable,
@@ -1066,7 +1067,7 @@ console.log(JSON.stringify({ resolved, resolvedGit }));
           resolvedGit,
         }: {
           resolved: Record<string, { effect: string | null; spawn: string | null }>;
-          resolvedGit: Record<string, { command: string; args: string[]; shell: boolean }>;
+          resolvedGit: Record<string, { command: string; args: string[] }>;
         } = JSON.parse(stdout);
 
         // A relative result is relative to the child's cwd.
@@ -1114,7 +1115,7 @@ console.log(JSON.stringify({ resolved, resolvedGit }));
           Object.fromEntries(
             gitEntries.map((row, index) => [
               String(index),
-              { command: row.expected, args: ["status"], shell: false },
+              { command: row.expected, args: ["status"] },
             ]),
           ),
         );
@@ -1564,7 +1565,6 @@ effectIt.layer(NodeServices.layer)("resolveSpawnCommand", (it) => {
         expect(yield* lookup).toEqual({
           command: "C:\\first\\tool.EXE",
           args: ["status"],
-          shell: false,
         });
         files.delete("C:\\first\\tool.EXE");
         expect((yield* lookup).command).toBe("C:\\first\\tool.EXE");
@@ -1595,7 +1595,6 @@ effectIt.layer(NodeServices.layer)("resolveSpawnCommand", (it) => {
       expect(command).toEqual({
         command: "node.exe",
         args: ["script.js", "hello & goodbye"],
-        shell: false,
       });
     }),
   );
@@ -1625,13 +1624,38 @@ effectIt.layer(NodeServices.layer)("resolveSpawnCommand", (it) => {
         expect(yield* resolve(true)).toEqual({
           command: executable,
           args: ["serve", "--port=4096"],
-          shell: false,
         });
-        expect((yield* resolve(false)).shell).toBe(true);
+        expect((yield* resolve(false)).batchEnv).toBeDefined();
       }),
   );
 
-  it.effect("builds one escaped cmd.exe line for Windows command shims", () =>
+  it.effect.runIf(isWindowsHost)(
+    "runs a batch shim and passes a literal %USERNAME% path without expanding either",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const root = yield* fs.makeTempDirectoryScoped({ prefix: "t3-batch-" });
+        const folder = NodePath.join(root, "%USERNAME%", "A & B (tools)!");
+        yield* fs.makeDirectory(folder, { recursive: true });
+        const shim = NodePath.join(folder, "tool.bat");
+        yield* fs.writeFileString(
+          shim,
+          '@echo off\r\nif defined T3CODE_BATCH exit /b 1\r\necho "%~1">"%~dp0result.txt"\r\n',
+        );
+        const target = NodePath.join(folder, "%USERNAME%.txt");
+        const launch = yield* resolveSpawnCommand(shim, [target]);
+        const run = NodeChildProcess.spawnSync(launch.command, launch.args, {
+          env: { ...process.env, USERNAME: "expanded", ...launch.batchEnv },
+          encoding: "utf8",
+        });
+        expect(run.status, run.stderr).toBe(0);
+        expect((yield* fs.readFileString(NodePath.join(folder, "result.txt"))).trim()).toBe(
+          `"${target}"`,
+        );
+      }),
+  );
+
+  it.effect("keeps the Windows command shim and its arguments out of cmd.exe command text", () =>
     Effect.gen(function* () {
       const command = yield* resolveSpawnCommand(
         "vp",
@@ -1650,27 +1674,48 @@ effectIt.layer(NodeServices.layer)("resolveSpawnCommand", (it) => {
         Effect.provideService(CommandResolutionCache, new Map()),
         Effect.provideService(
           SpawnExecutableResolution,
-          () => "C:\\Program Files\\npm & tools\\vp.cmd",
+          () => "C:\\%USERNAME%\\Program Files\\npm & tools\\vp.cmd",
         ),
       );
 
-      // No args alongside `shell: true`: Node prints DEP0190 for that pairing.
+      expect([command.command, ...command.args].join(" ")).not.toContain("USERNAME");
       expect(command).toEqual({
-        command: [
-          String.raw`^"C:\Program^ Files\npm^ ^&^ tools\vp.cmd^"`,
-          String.raw`^"run^"`,
-          String.raw`^"value^ ^&^ calc^"`,
-          String.raw`^"^%PATH^%^"`,
-          String.raw`^"quote\^"value^"`,
-          String.raw`^"C:\dir^ with^ space\\^"`,
-          String.raw`^"slash\\\^"quote^"`,
-          String.raw`^"x^|y^<z^>^^^"`,
-        ].join(" "),
-        args: [],
-        shell: true,
+        command: "C:\\Windows\\System32\\cmd.exe",
+        args: ["/d", "/v:off", "/c", "set", "T3CODE_BATCH=&", "%T3CODE_BATCH%"],
+        batchEnv: {
+          T3CODE_BATCH: [
+            String.raw`^"C:\%USERNAME%\Program^ Files\npm^ ^&^ tools\vp.cmd^"`,
+            String.raw`^"run^"`,
+            String.raw`^"value^ ^&^ calc^"`,
+            String.raw`^"%PATH%^"`,
+            String.raw`^"quote\^"value^"`,
+            String.raw`^"C:\dir^ with^ space\\^"`,
+            String.raw`^"slash\\\^"quote^"`,
+            String.raw`^"x^|y^<z^>^^^"`,
+          ].join(" "),
+        },
       });
     }),
   );
+
+  it("adds the batch variable without changing which host variables the child inherits", () => {
+    const batchEnv = { T3CODE_BATCH: "example.cmd" };
+    const launch = { command: "cmd.exe", args: ["/c", "%T3CODE_BATCH%"], batchEnv };
+    const env = { PATH: "tools", T3CODE_BATCH: "stale" };
+    expect(makeResolvedCommand(launch).options).toMatchObject({
+      env: batchEnv,
+      extendEnv: true,
+      shell: false,
+    });
+    expect(makeResolvedCommand(launch, { env }).options).toMatchObject({
+      env: { PATH: "tools", ...batchEnv },
+      extendEnv: false,
+    });
+    expect(makeResolvedCommand(launch, { env, extendEnv: true }).options).toMatchObject({
+      env: { PATH: "tools", ...batchEnv },
+      extendEnv: true,
+    });
+  });
 
   it.effect("resolves against the effective environment when extending host env", () =>
     Effect.gen(function* () {
@@ -1874,7 +1919,6 @@ effectIt.layer(NodeServices.layer)("resolveSpawnCommand", (it) => {
       expect(command).toEqual({
         command: "missing & calc",
         args: ["unsafe & value"],
-        shell: false,
       });
     }),
   );

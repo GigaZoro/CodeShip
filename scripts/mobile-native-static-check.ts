@@ -2,7 +2,11 @@
 
 import * as NodeRuntime from "@effect/platform-node/NodeRuntime";
 import * as NodeServices from "@effect/platform-node/NodeServices";
-import { isCommandAvailable, resolveSpawnCommand } from "@t3tools/shared/shell";
+import {
+  isCommandAvailable,
+  makeResolvedCommand,
+  resolveSpawnCommand,
+} from "@t3tools/shared/shell";
 import * as Console from "effect/Console";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
@@ -10,7 +14,7 @@ import * as Logger from "effect/Logger";
 import * as Path from "effect/Path";
 import * as Schema from "effect/Schema";
 import { Command } from "effect/cli";
-import { ChildProcess, ChildProcessSpawner } from "effect/process";
+import { ChildProcessSpawner } from "effect/process";
 
 interface NativeStaticTool {
   readonly command: string;
@@ -155,14 +159,13 @@ export const runCommand = Effect.fn("runCommand")(function* (
     command,
     argumentCount: args.length,
     cwd,
-    shell: spawnCommand.shell,
+    shell: spawnCommand.batchEnv !== undefined,
   } as const;
   const child = yield* spawner
     .spawn(
-      ChildProcess.make(spawnCommand.command, spawnCommand.args, {
+      makeResolvedCommand(spawnCommand, {
         cwd,
         ...commandOutputOptions,
-        shell: spawnCommand.shell,
       }),
     )
     .pipe(

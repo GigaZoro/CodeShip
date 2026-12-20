@@ -4,10 +4,13 @@ import * as NodePath from "node:path";
 
 import { spawnAndCollect } from "@t3tools/provider-core/server/snapshotProbe";
 import * as HostProcess from "@t3tools/shared/HostProcess";
-import { resolveSpawnCommand, SpawnExecutableResolution } from "@t3tools/shared/shell";
+import {
+  makeResolvedCommand,
+  resolveSpawnCommand,
+  SpawnExecutableResolution,
+} from "@t3tools/shared/shell";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
-import { ChildProcess } from "effect/process";
 
 /** Node 20.12+ cannot spawn Windows launcher scripts without a shell; the SDK cannot use these as executables. */
 const WINDOWS_SHIM_EXTENSIONS: ReadonlySet<string> = new Set([".cmd", ".bat", ".ps1"]);
@@ -94,9 +97,8 @@ export const runClaudeCli = Effect.fn("runClaudeCli")(function* (input: {
   });
   return yield* spawnAndCollect(
     input.binaryPath,
-    ChildProcess.make(command.command, command.args, {
+    makeResolvedCommand(command, {
       env: input.environment,
-      shell: command.shell,
       cwd: input.cwd,
     }),
   );

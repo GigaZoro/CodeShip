@@ -17015,7 +17015,7 @@ describe("layerAppServerClientFactory with a session host", () => {
       assert.equal(spawned.length, 1);
       assert.equal(spawned[0]?.command, "codex-bin");
       assert.equal(spawned[0]?.threadId, threadId);
-      assert.equal(spawned[0]?.shell, false);
+      assert.isUndefined(spawned[0]?.env.T3CODE_BATCH);
     }),
   );
 

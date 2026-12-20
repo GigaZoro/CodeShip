@@ -2,12 +2,11 @@ import { ServerProviderModel } from "@t3tools/contracts/provider";
 import { resolveProviderProbeTimeoutMs } from "@t3tools/provider-core/server/snapshotProbe";
 import { MuseSettings } from "../settings.ts";
 import * as HostProcess from "@t3tools/shared/HostProcess";
-import { resolveSpawnCommand } from "@t3tools/shared/shell";
+import { makeResolvedCommand, resolveSpawnCommand } from "@t3tools/shared/shell";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 import * as Result from "effect/Result";
-import * as ChildProcess from "effect/process/ChildProcess";
 
 import { createMuseSdkHost, makeMuseEnvironment } from "./sdk.ts";
 import { parseMuseVersion } from "./maintenance.ts";
@@ -93,9 +92,8 @@ export const checkMuseProviderStatus = Effect.fn("checkMuseProviderStatus")(func
     });
     return yield* spawnAndCollect(
       settings.binaryPath,
-      ChildProcess.make(spawnCommand.command, spawnCommand.args, {
+      makeResolvedCommand(spawnCommand, {
         env: museEnvironment,
-        shell: spawnCommand.shell,
         ...(cwd ? { cwd } : {}),
       }),
     );

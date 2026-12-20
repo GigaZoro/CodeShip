@@ -6,14 +6,14 @@ import type { ServerProviderAuth } from "@t3tools/contracts/server";
 import type { KiroSettings } from "../settings.ts";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import { createModelCapabilities } from "@t3tools/shared/model";
-import { resolveSpawnCommand } from "@t3tools/shared/shell";
+import { makeResolvedCommand, resolveSpawnCommand } from "@t3tools/shared/shell";
 import type * as SecureRandom from "effect/crypto/SecureRandom";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 import * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
-import { ChildProcess, type ChildProcessSpawner } from "effect/process";
+import type { ChildProcessSpawner } from "effect/process";
 
 import {
   KIRO_AGENT_CONFIG_ID,
@@ -116,9 +116,8 @@ const runKiroCli = Effect.fn("KiroProvider.runKiroCli")(function* (
   const spawnCommand = yield* resolveSpawnCommand(command, args, { env: environment });
   return yield* spawnAndCollect(
     command,
-    ChildProcess.make(spawnCommand.command, spawnCommand.args, {
+    makeResolvedCommand(spawnCommand, {
       env: environment,
-      shell: spawnCommand.shell,
     }),
   );
 });

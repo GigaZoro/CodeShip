@@ -6,7 +6,7 @@ import { resolveProviderProbeTimeoutMs } from "@t3tools/provider-core/server/sna
 import type { PiSettings } from "../settings.ts";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import { causeErrorTag } from "@t3tools/shared/observability";
-import { resolveSpawnCommand } from "@t3tools/shared/shell";
+import { makeResolvedCommand, resolveSpawnCommand } from "@t3tools/shared/shell";
 import {
   brokenVersionDetail,
   noCompatibilityPolicy,
@@ -22,7 +22,6 @@ import * as Option from "effect/Option";
 import * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
 import * as HttpClient from "effect/http/HttpClient";
-import * as ChildProcess from "effect/process/ChildProcess";
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 
 import { buildPiRpcLaunch, resolvePiLaunchArgs } from "./mcpInjection.ts";
@@ -347,9 +346,8 @@ export const runPiVersionCommand = Effect.fn("PiProviderStatus.runPiVersionComma
   });
   return yield* spawnAndCollect(
     command,
-    ChildProcess.make(spawnCommand.command, spawnCommand.args, {
+    makeResolvedCommand(spawnCommand, {
       env: environment,
-      shell: spawnCommand.shell,
       ...(cwd === undefined ? {} : { cwd }),
     }),
   );
@@ -382,9 +380,8 @@ const describeUnavailablePiModel = Effect.fn("PiProviderStatus.describeUnavailab
       Effect.flatMap((spawnCommand) =>
         spawnAndCollect(
           command,
-          ChildProcess.make(spawnCommand.command, spawnCommand.args, {
+          makeResolvedCommand(spawnCommand, {
             env: environment,
-            shell: spawnCommand.shell,
           }),
         ),
       ),

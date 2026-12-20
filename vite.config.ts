@@ -365,6 +365,7 @@ export default defineConfig({
       "t3code/no-wildcard-listen-in-tests": "error",
       "t3code/no-wow64-binary-path": "error",
       "t3code/no-checkout-temp-dir-in-tests": "error",
+      "t3code/no-dynamic-cmd": "error",
       "t3code/namespace-node-imports": "error",
       "t3code/prefer-catch-tags": "error",
       "t3code/prefer-effect-fn": "error",

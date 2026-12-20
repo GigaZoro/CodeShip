@@ -489,15 +489,15 @@ it.effect("launches an installed editor with platform-safe arguments", () =>
 
     assert.ok(spawned);
     assert.equal(
-      spawned.command,
+      spawned.options.env?.T3CODE_BATCH,
       [
         '^"C:\\Program^ Files\\Microsoft^ VS^ Code\\bin\\code.CMD^"',
         '^"--goto^"',
         '^"C:\\workspace^ with^ spaces\\src\\index.ts:12:4^"',
       ].join(" "),
     );
-    assert.deepEqual(spawned.args, []);
-    assert.equal(spawned.options.shell, true);
+    assert.include(spawned.args, "%T3CODE_BATCH%");
+    assert.equal(spawned.options.shell, false);
     assert.equal(spawned.options.detached, true);
   }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
 );
@@ -1652,11 +1652,11 @@ it.effect("starts a Windows command shim for unicode paths with cmd metacharacte
     );
     assert.isTrue(Exit.isSuccess(exit));
     assert.ok(spawned);
-    assert.equal(spawned.options.shell, true);
-    assert.deepEqual(spawned.args, []);
+    assert.equal(spawned.options.shell, false);
+    assert.include(spawned.args, "%T3CODE_BATCH%");
     assert.isTrue(
-      spawned.command.endsWith(
-        ' ^"--goto^" ^"C:\\Users\\jö\\R^&D^ ^(100^%^)\\naïve^ ^^file^!.ts:3:7^"',
+      String(spawned.options.env?.T3CODE_BATCH).endsWith(
+        ' ^"--goto^" ^"C:\\Users\\jö\\R^&D^ ^(100%^)\\naïve^ ^^file^!.ts:3:7^"',
       ),
     );
   }),

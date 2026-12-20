@@ -6,7 +6,7 @@ import { buildCodexInitializeParams } from "../src/provider/CodexProvider.ts";
 import * as NodeRuntime from "@effect/platform-node/NodeRuntime";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import * as HostProcess from "@t3tools/shared/HostProcess";
-import { resolveSpawnCommand } from "@t3tools/shared/shell";
+import { makeResolvedCommand, resolveSpawnCommand } from "@t3tools/shared/shell";
 import * as Console from "effect/Console";
 import * as Deferred from "effect/Deferred";
 import * as FileSystem from "effect/FileSystem";
@@ -14,7 +14,7 @@ import * as Layer from "effect/Layer";
 import * as Path from "effect/Path";
 import * as PlatformError from "effect/PlatformError";
 import * as Effect from "effect/Effect";
-import { ChildProcess, ChildProcessSpawner } from "effect/process";
+import { ChildProcessSpawner } from "effect/process";
 
 import * as CodexClient from "effect-codex-app-server/client";
 import type * as CodexSchema from "effect-codex-app-server/schema";
@@ -1105,10 +1105,9 @@ function layerCodex({ recorder }: { readonly recorder: Recorder }) {
         env: environment,
       });
       const handle = yield* spawner.spawn(
-        ChildProcess.make(spawnCommand.command, spawnCommand.args, {
+        makeResolvedCommand(spawnCommand, {
           cwd: process.cwd(),
           env: environment,
-          shell: spawnCommand.shell,
         }),
       );
       const context = yield* Layer.build(CodexClient.layerChildProcess(handle, clientOptions));

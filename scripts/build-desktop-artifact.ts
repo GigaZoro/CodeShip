@@ -20,7 +20,7 @@ import { codexMetadataInventory } from "@t3tools/shared/codexMetadataInventory";
 import { CODEX_METADATA_INVENTORY, DESKTOP_ARTIFACT_PREFIX } from "@t3tools/shared/cliRelease";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import { clerkFrontendApiHostnameFromPublishableKey } from "@t3tools/shared/relayAuth";
-import { resolveSpawnCommand } from "@t3tools/shared/shell";
+import { makeResolvedCommand, resolveSpawnCommand } from "@t3tools/shared/shell";
 import rootPackageJson from "../package.json" with { type: "json" };
 import desktopPackageJson from "../apps/desktop/package.json" with { type: "json" };
 import gnomeCaptureBundle from "../apps/desktop/gnome-extension/bundle.json" with { type: "json" };
@@ -2092,9 +2092,8 @@ const runStageVp = Effect.fn("runStageVp")(function* (
 ) {
   const command = yield* resolveSpawnCommand("vp", [...args]);
   yield* runCommand(
-    ChildProcess.make(command.command, command.args, {
+    makeResolvedCommand(command, {
       cwd: stage.stageDir,
-      shell: command.shell,
       // Install scripts run here; whichever step installs, they see no signing, notarization or
       // registry credential.
       env: stageInstallEnv(process.env),
@@ -2354,9 +2353,8 @@ const buildDesktopBundlesUnlocked = Effect.fn("buildDesktopBundlesUnlocked")(fun
         yield* updateReleasePackageVersions(appVersion, { rootDir: repoRoot });
         // The compiler must stop reading the aligned manifests before restoration.
         yield* runCommand(
-          ChildProcess.make(spawnCommand.command, spawnCommand.args, {
+          makeResolvedCommand(spawnCommand, {
             cwd: repoRoot,
-            shell: spawnCommand.shell,
             env: { APP_VERSION: appVersion },
             extendEnv: true,
           }),
@@ -2830,9 +2828,8 @@ export const stageLinuxCaptureHelper = Effect.fn("stageLinuxCaptureHelper")(func
       rustTarget!,
     ]);
     yield* runCommand(
-      ChildProcess.make(spawnCommand.command, spawnCommand.args, {
+      makeResolvedCommand(spawnCommand, {
         cwd: input.repoRoot,
-        shell: spawnCommand.shell,
       }),
       {
         label: `cargo build ${input.backend} capture helper (${rustTarget})`,
@@ -2890,9 +2887,8 @@ export const stageResourceMonitor = Effect.fn("stageResourceMonitor")(function* 
         rustTarget,
       ]);
       yield* runCommand(
-        ChildProcess.make(spawnCommand.command, spawnCommand.args, {
+        makeResolvedCommand(spawnCommand, {
           cwd: input.repoRoot,
-          shell: spawnCommand.shell,
         }),
         {
           label: `cargo build resource monitor (${rustTarget})`,
@@ -4814,10 +4810,9 @@ const runElectronBuilder = Effect.fn("runElectronBuilder")(function* (input: {
   ];
   const builderCommand = yield* resolveSpawnCommand("vp", builderArgs, { env: buildEnv });
   yield* runCommand(
-    ChildProcess.make(builderCommand.command, builderCommand.args, {
+    makeResolvedCommand(builderCommand, {
       cwd: input.repoRoot,
       env: buildEnv,
-      shell: builderCommand.shell,
     }),
     {
       label: `vp exec --filter @t3tools/desktop -- electron-builder --projectDir ${input.stageAppDir} ${PLATFORM_CONFIG[input.platform].cliFlag} --${input.arch} --publish never`,

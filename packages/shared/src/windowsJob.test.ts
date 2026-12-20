@@ -22,6 +22,7 @@ import { ChildProcess, ChildProcessSpawner } from "effect/process";
 import { vi } from "vite-plus/test";
 
 import * as HostProcess from "./HostProcess.ts";
+import { resolveSpawnCommand } from "./shell.ts";
 import { isWindowsHost } from "./testing/hostPlatform.ts";
 import { processPipe } from "./testing/leftoverChild.ts";
 import { windowsJobSpawn } from "./windowsJobNode.ts";
@@ -1011,6 +1012,23 @@ class TestEntry {
         yield* legacy.exitCode;
         assert.isTrue(yield* outsider.isRunning);
       }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  );
+
+  it.live("passes the batch launcher's switches to cmd through the job host", () =>
+    Effect.gen(function* () {
+      const { fs, path, home, name, invoke } = yield* fixture;
+      const folder = path.join(home, "%USERNAME%");
+      yield* fs.makeDirectory(folder);
+      const shim = path.join(folder, "tool.cmd");
+      yield* fs.writeFileString(shim, "@echo off\r\necho %~1 [%T3CODE_BATCH%]\r\n");
+      const launch = yield* resolveSpawnCommand(shim, ["%USERNAME%"]);
+      const output = yield* invoke(["run", name, launch.command, ...launch.args], {
+        ...launch.batchEnv,
+        USERNAME: "expanded",
+        T3CODE_WINDOWS_JOB_DIAGNOSTIC: path.join(home, "host-error.log"),
+      });
+      assert.equal(output.trim(), "%USERNAME% []");
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
   );
 
   it.live("runs a git shim whose path names a cmd variable at that path as written", () =>

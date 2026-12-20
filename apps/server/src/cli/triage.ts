@@ -5,7 +5,12 @@ import * as NodePath from "node:path";
 import * as NodeReadlinePromises from "node:readline/promises";
 
 import * as HostProcess from "@t3tools/shared/HostProcess";
-import { isCommandAvailable, resolveCommandPath, resolveSpawnCommand } from "@t3tools/shared/shell";
+import {
+  isCommandAvailable,
+  resolveCommandPath,
+  resolveSpawnCommand,
+  type ResolvedSpawnCommand,
+} from "@t3tools/shared/shell";
 import * as Config from "effect/Config";
 import * as Console from "effect/Console";
 import * as Effect from "effect/Effect";
@@ -131,18 +136,13 @@ export const pickAgent = <Agent extends { readonly id: string; readonly label: s
     }
   });
 
-const runInteractiveSession = (input: {
-  readonly command: string;
-  readonly args: ReadonlyArray<string>;
-  readonly shell: boolean;
-  readonly cwd: string;
-}) =>
+const runInteractiveSession = (input: ResolvedSpawnCommand & { readonly cwd: string }) =>
   Effect.callback<number, TriageAgentSpawnError>((resume) => {
     const child = NodeChildProcess.spawn(input.command, [...input.args], {
       cwd: input.cwd,
       // The Windows desktop launcher supplies terminal input through the reopened console.
       stdio: [interactiveStdin(), "inherit", "inherit"],
-      shell: input.shell,
+      ...(input.batchEnv && { env: { ...process.env, ...input.batchEnv } }),
     });
     child.once("error", (cause) =>
       resume(Effect.fail(new TriageAgentSpawnError({ command: input.command, cause }))),

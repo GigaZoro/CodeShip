@@ -15,6 +15,7 @@ import {
   CommandResolutionCache,
   resolveCommandPath,
   resolveMatchingLauncher,
+  makeResolvedCommand,
   resolveSpawnCommand,
 } from "@t3tools/shared/shell";
 
@@ -376,10 +377,9 @@ export const makeCodexTextGeneration = Effect.fn("makeCodexTextGeneration")(func
         env: input.env,
       });
       const child = yield* commandSpawner.spawn(
-        ChildProcess.make(spawnCommand.command, spawnCommand.args, {
+        makeResolvedCommand(spawnCommand, {
           env: input.env,
           cwd: input.cwd,
-          shell: spawnCommand.shell,
           forceKillAfter: "1 second",
         }),
       );
@@ -583,13 +583,12 @@ export const makeCodexTextGeneration = Effect.fn("makeCodexTextGeneration")(func
         "-",
       ];
       const spawnCommand = metadataBinary
-        ? { command: metadataBinary, args, shell: false }
+        ? { command: metadataBinary, args }
         : yield* resolveSpawnCommand(binary, args, { cwd, env: effectiveEnvironment });
-      const command = ChildProcess.make(spawnCommand.command, spawnCommand.args, {
+      const command = makeResolvedCommand(spawnCommand, {
         env,
         ...(metadataBinary ? { extendEnv: false } : {}),
         cwd,
-        shell: spawnCommand.shell,
         stdin: {
           stream: Stream.encodeText(Stream.make(prompt)),
         },

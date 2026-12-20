@@ -14,7 +14,7 @@ import {
 } from "@muse-code/sdk";
 import { envTrampoline, supportsEnvChdir } from "@t3tools/shared/envTrampoline";
 import * as HostProcess from "@t3tools/shared/HostProcess";
-import { SpawnExecutableResolution } from "@t3tools/shared/shell";
+import { resolveSpawnCommand } from "@t3tools/shared/shell";
 import {
   type WindowsProcessTreeRoot,
   windowsTreeStopper,
@@ -49,16 +49,15 @@ export interface MuseSdkHost {
   readonly close: () => Promise<void>;
 }
 
-export interface MuseLaunch {
-  readonly command: string;
-  readonly args: ReadonlyArray<string>;
-}
-
 export interface MuseSdkHostOptions {
   readonly binaryPath: string;
   readonly windowsJobHost?: string;
   readonly launchArgs?: ReadonlyArray<string>;
-  readonly launch?: MuseLaunch;
+  readonly launch?: {
+    readonly command: string;
+    readonly args: ReadonlyArray<string>;
+    readonly env?: NodeJS.ProcessEnv;
+  };
   readonly cwd?: string;
   readonly environment?: NodeJS.ProcessEnv;
   readonly runtimeMode?: RuntimeMode;
@@ -131,40 +130,6 @@ export const museWorkspaceRoot = Effect.fn("museWorkspaceRoot")(function* (path:
   return museVerbatimPath(canonical);
 });
 
-function windowsEnvironmentValue(environment: NodeJS.ProcessEnv, name: string) {
-  const key = Object.keys(environment).find(
-    (candidate) => candidate.toUpperCase() === name.toUpperCase(),
-  );
-  return key === undefined ? undefined : environment[key];
-}
-
-/** Resolve Windows launchers with PATHEXT and run .cmd/.bat under cmd.exe; SDK spawn has no shell. */
-export const museLaunch = Effect.fn("museLaunch")(function* (
-  binaryPath: string,
-  environment?: NodeJS.ProcessEnv,
-  cwd?: string,
-): Effect.fn.Return<MuseLaunch> {
-  if ((yield* HostProcess.Platform) !== "win32") return { command: binaryPath, args: [] };
-  const env = environment ?? (yield* HostProcess.Environment);
-  const resolveExecutable = yield* SpawnExecutableResolution;
-  const resolved =
-    (yield* Effect.promise(async () => resolveExecutable(binaryPath, "win32", env, cwd))) ??
-    binaryPath;
-  if (!/\.(?:cmd|bat)$/i.test(resolved)) return { command: resolved, args: [] };
-  const systemRoot = windowsEnvironmentValue(env, "SystemRoot");
-  return {
-    command:
-      windowsEnvironmentValue(env, "ComSpec") ??
-      (systemRoot ? `${systemRoot}\\System32\\cmd.exe` : "cmd.exe"),
-    // /d prevents AutoRun stdout; bare @ preserves quoted paths that cmd /c would unquote.
-    args: [
-      "/d",
-      "/c",
-      ...(/\s/.test(resolved) ? ["@", resolved] : [resolved.replace(/[()&<>@^|]/g, "^$&")]),
-    ],
-  };
-});
-
 export function museApprovalMode(runtimeMode: RuntimeMode) {
   return runtimeMode === "full-access" ? "allowAll" : "promptUnmatched";
 }
@@ -188,6 +153,25 @@ export function museServeArgs(
   return args;
 }
 
+const hostArgs = (options: MuseSdkHostOptions) => [
+  ...(options.launchArgs ?? []),
+  ...museServeArgs(options),
+];
+
+export const museLaunch = Effect.fn("museLaunch")(function* (
+  binaryPath: string,
+  args: ReadonlyArray<string>,
+  environment: NodeJS.ProcessEnv,
+  cwd?: string,
+) {
+  const launch = yield* resolveSpawnCommand(binaryPath, args, { env: environment, cwd });
+  return {
+    command: launch.command,
+    args: launch.args,
+    env: launch.batchEnv ? { ...environment, ...launch.batchEnv } : environment,
+  };
+});
+
 export function museInitializeParams(readOnly = false) {
   return {
     clientInfo: { name: "t3_code", title: "T3.CodeShip", version: "1" },
@@ -201,7 +185,7 @@ export async function createMuseSdkHost(
   spawn: typeof spawnMspConnection = spawnMspConnection,
 ): Promise<MuseSdkHost> {
   options.signal?.throwIfAborted();
-  const launch = options.launch ?? { command: options.binaryPath, args: [] };
+  const launch = options.launch ?? { command: options.binaryPath, args: hostArgs(options) };
   const { onProcessExit, stopTree } = options;
   let root: WindowsProcessTreeRoot | undefined;
   let treeStopped = Promise.resolve();
@@ -218,9 +202,9 @@ export async function createMuseSdkHost(
           }) as typeof ownedSpawn,
         }),
     command: launch.command,
-    args: [...launch.args, ...(options.launchArgs ?? []), ...museServeArgs(options)],
+    args: [...launch.args],
     ...(options.cwd ? { cwd: options.cwd } : {}),
-    env: options.environment ?? makeMuseEnvironment(),
+    env: launch.env ?? options.environment ?? makeMuseEnvironment(),
     shutdownTimeoutMs: 10_000,
     ...(onProcessExit || stopTree
       ? {
@@ -293,7 +277,13 @@ export const createMuseSdkHostEffect = Effect.fn("createMuseSdkHostEffect")(func
   createHost: typeof createMuseSdkHost = createMuseSdkHost,
 ) {
   const native =
-    options.launch ?? (yield* museLaunch(options.binaryPath, options.environment, options.cwd));
+    options.launch ??
+    (yield* museLaunch(
+      options.binaryPath,
+      hostArgs(options),
+      options.environment ?? makeMuseEnvironment(),
+      options.cwd,
+    ));
   const platform = yield* HostProcess.Platform;
   // The Muse SDK hands libuv the cwd and the PATH search, which freeze the server while a
   // mount under either hangs; `env` does both in the child.
@@ -307,7 +297,7 @@ export const createMuseSdkHostEffect = Effect.fn("createMuseSdkHostEffect")(func
   const hostOptions =
     throughEnv === undefined
       ? { ...options, launch: native }
-      : { ...withoutCwd, launch: throughEnv };
+      : { ...withoutCwd, launch: { ...native, ...throughEnv } };
   let startup: Promise<MuseSdkHost> | undefined;
   return yield* Effect.tryPromise({
     try: (signal) => {

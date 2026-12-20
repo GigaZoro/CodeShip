@@ -136,7 +136,9 @@ const fixture = Effect.fn("ClaudeMaintenance.test.fixture")(function* (
           // Windows runs npm.cmd through a shell: one line of quoted words whose cmd.exe
           // metacharacters carry a `^`. The resolver may spell the shim's extension in another case.
           const shellWords = Array.from(
-            command.command.replaceAll(/\^(.)/g, "$1").matchAll(/"((?:\\.|[^"\\])*)"/g),
+            String(command.options.env?.T3CODE_BATCH ?? "")
+              .replaceAll(/\^(.)/g, "$1")
+              .matchAll(/"((?:\\.|[^"\\])*)"/g),
             (match) =>
               match[1]!
                 // Inverse of escapeWindowsShellArg: it doubles backslashes before the closing quote
@@ -146,8 +148,8 @@ const fixture = Effect.fn("ClaudeMaintenance.test.fixture")(function* (
           );
           const shellNpm =
             isWindowsHost &&
-            Boolean(command.options.shell) &&
-            command.args.length === 0 &&
+            !command.options.shell &&
+            command.args.includes("%T3CODE_BATCH%") &&
             shellWords[0]?.toLowerCase() === npmPath.toLowerCase();
           if (isWindowsHost ? !shellNpm : command.command !== npmPath) {
             return Effect.die("version checks may only ask npm");

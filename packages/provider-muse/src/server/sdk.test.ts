@@ -348,7 +348,7 @@ describe.runIf(isWindowsHost)("a Muse host on Windows", () => {
 describe("Muse launch", () => {
   const CMD = "C:\\Windows\\system32\\cmd.exe";
   const onWindows = (resolved: string | undefined, env: NodeJS.ProcessEnv = { ComSpec: CMD }) =>
-    museLaunch("muse", env).pipe(
+    museLaunch("muse", ["serve"], env).pipe(
       Effect.provideService(HostProcess.Platform, "win32"),
       Effect.provideService(SpawnExecutableResolution, async () => resolved),
     );
@@ -377,23 +377,28 @@ describe("Muse launch", () => {
     Effect.gen(function* () {
       expect(yield* onWindows("C:\\Muse\\muse.exe")).toEqual({
         command: "C:\\Muse\\muse.exe",
-        args: [],
+        args: ["serve"],
+        env: { ComSpec: CMD },
       });
-      const spaced = "C:\\Users\\Jane Doe\\AppData\\Local\\Programs\\muse\\muse.cmd";
-      expect(yield* onWindows(spaced)).toEqual({ command: CMD, args: ["/d", "/c", "@", spaced] });
-      const spacedAmpersand = "C:\\Users\\R&D Team\\AppData\\Local\\Programs\\muse\\muse.cmd";
-      expect(yield* onWindows(spacedAmpersand)).toEqual({
-        command: CMD,
-        args: ["/d", "/c", "@", spacedAmpersand],
-      });
-      expect(yield* onWindows("C:\\Users\\R&D(1)\\muse.cmd")).toEqual({
-        command: CMD,
-        args: ["/d", "/c", "C:\\Users\\R^&D^(1^)\\muse.cmd"],
-      });
+      const spaced = "C:\\Users\\%USERNAME%\\Jane Doe\\AppData\\Local\\Programs\\muse\\muse.cmd";
+      const launch = yield* onWindows(spaced);
+      expect(launch.command).toBe(CMD);
+      expect(launch.args.join(" ")).not.toContain("%USERNAME%");
+      expect(launch.env.T3CODE_BATCH).toContain("%USERNAME%");
+      expect(launch.env.T3CODE_BATCH).toContain("serve");
+      for (const folder of ["R&D Team", "R&D(1)"]) {
+        const other = yield* onWindows(`C:\\Users\\${folder}\\muse.cmd`);
+        expect(other.args).toEqual(launch.args);
+        expect(other.env.T3CODE_BATCH).toContain("R^&D");
+      }
       expect((yield* onWindows("C:\\Muse\\muse.bat", { SYSTEMROOT: "C:\\Windows" })).command).toBe(
         "C:\\Windows\\System32\\cmd.exe",
       );
-      expect(yield* onWindows(undefined)).toEqual({ command: "muse", args: [] });
+      expect(yield* onWindows(undefined)).toEqual({
+        command: "muse",
+        args: ["serve"],
+        env: { ComSpec: CMD },
+      });
     }),
   );
 
@@ -410,12 +415,15 @@ describe("Muse launch", () => {
           });
         const throughEnv = yield* launched({ binaryPath: "muse", cwd: "/work space" });
         expect(throughEnv).toMatchObject({
-          launch: { command: "/usr/bin/env", args: ["-C", "/work space", "--", "muse"] },
+          launch: {
+            command: "/usr/bin/env",
+            args: ["-C", "/work space", "--", "muse", "serve", "--trust-workspace"],
+          },
         });
         expect(throughEnv).not.toHaveProperty("cwd");
         // env would read this path as an assignment.
         expect(yield* launched({ binaryPath: "/opt/a=b/muse", cwd: "/work" })).toMatchObject({
-          launch: { command: "/opt/a=b/muse", args: [] },
+          launch: { command: "/opt/a=b/muse", args: ["serve", "--trust-workspace"] },
           cwd: "/work",
         });
       }).pipe(Effect.provide(NodeServices.layer)),
@@ -430,14 +438,19 @@ describe("Muse launch", () => {
         const path = yield* Path.Path;
         const folder = path.join(
           yield* fs.makeTempDirectoryScoped({ prefix: "MuseLaunch-" }),
+          "%USERNAME%",
           "R&D Team (x) @ ^y",
         );
-        yield* fs.makeDirectory(folder);
+        yield* fs.makeDirectory(folder, { recursive: true });
         const launcher = path.join(folder, "muse.cmd");
-        yield* fs.writeFileString(launcher, '@echo off\r\necho %*>"%~dp0args.txt"\r\n');
-        const launch = yield* museLaunch(launcher);
-        const run = NodeChildProcess.spawnSync(launch.command, [...launch.args, "serve", "--x"], {
+        yield* fs.writeFileString(launcher, '@echo off\r\necho %~1 %~2>"%~dp0args.txt"\r\n');
+        const launch = yield* museLaunch(launcher, ["serve", "--x"], {
+          ...process.env,
+          USERNAME: "expanded",
+        });
+        const run = NodeChildProcess.spawnSync(launch.command, launch.args, {
           cwd: folder,
+          env: launch.env,
           encoding: "utf8",
         });
         expect(run.status, run.stderr).toBe(0);

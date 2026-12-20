@@ -81,7 +81,7 @@ export const replaceOutdatedService = Effect.fn("OpenCode2Service.replaceOutdate
       bypassNpmShim: true,
     });
     // The service spawns without a shell; stopping it first would leave nothing running.
-    if (command.shell) {
+    if (command.batchEnv) {
       return yield* Effect.logWarning("OpenCode service cannot be replaced through a shell shim");
     }
 

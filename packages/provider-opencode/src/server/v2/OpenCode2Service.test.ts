@@ -1,6 +1,7 @@
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { it } from "@effect/vitest";
 import * as HostProcess from "@t3tools/shared/HostProcess";
+import { SpawnExecutableResolution } from "@t3tools/shared/shell";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Path from "effect/Path";
@@ -92,5 +93,35 @@ it.layer(NodeServices.layer)("replaceOutdatedService", (it) => {
           env: { ...environment, PATH: "/nowhere", ELECTRON_RUN_AS_NODE: undefined },
         });
       }),
+  );
+
+  it.effect("keeps the existing service when the replacement needs a Windows batch shim", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const home = yield* fs.makeTempDirectoryScoped();
+      const binaryPath = path.join(home, "opencode.cmd");
+      yield* fs.writeFileString(binaryPath, "@echo off\r\n");
+      const serverUrl = "http://127.0.0.1:49374";
+      service.discover.mockReturnValue(Effect.succeed({ url: serverUrl }));
+      service.stop.mockClear();
+      service.ensure.mockClear();
+      const resolve = vi.fn(() => binaryPath);
+      yield* replaceOutdatedService({
+        binaryPath,
+        serverUrl,
+        environment: { HOME: home, PATHEXT: ".CMD" },
+      }).pipe(
+        Effect.provideService(HostProcess.Platform, "win32"),
+        Effect.provideService(SpawnExecutableResolution, resolve),
+        Effect.provideService(
+          OpenCodeRuntime.OpenCodeRuntime,
+          runtimeWithBinaryVersion("opencode v2.2.5"),
+        ),
+      );
+      expect(resolve).toHaveBeenCalledOnce();
+      expect(service.stop).not.toHaveBeenCalled();
+      expect(service.ensure).not.toHaveBeenCalled();
+    }),
   );
 });

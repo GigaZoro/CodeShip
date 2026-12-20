@@ -522,8 +522,15 @@ public static class CodeShipJobHost {
    startup.cb=Marshal.SizeOf(typeof(StartupEx));
    startup.flags|=0x100;
    startup.input=GetStdHandle(-10); startup.output=GetStdHandle(-11); startup.error=GetStdHandle(-12);
-   var command=new StringBuilder();
-   for(int i=commandAt;i<args.Length;i++) { if(i>commandAt)command.Append(' '); command.Append((args[0]=="owned-raw" || args[0]=="run-raw") && i>commandAt ? args[i] : Quote(args[i])); }
+   var command=new StringBuilder(Quote(args[commandAt]));
+   bool raw=args[0]=="owned-raw" || args[0]=="run-raw";
+   // Match libuv for simple arguments. cmd.exe does not recognize switches like "/c" in quotes.
+   var quoteChars=new[]{' ','\t','"'};
+   for(int i=commandAt+1;i<args.Length;i++) {
+    string arg=args[i];
+    bool simple=arg.Length>0 && arg.IndexOfAny(quoteChars)<0;
+    command.Append(' ').Append(raw || simple ? arg : Quote(arg));
+   }
    IntPtr size=IntPtr.Zero;
    InitializeProcThreadAttributeList(IntPtr.Zero,2,0,ref size);
    attributes=Marshal.AllocHGlobal(size);

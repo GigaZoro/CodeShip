@@ -22,13 +22,16 @@ import * as Scope from "effect/Scope";
 import * as Semaphore from "effect/Semaphore";
 import * as Stream from "effect/Stream";
 import * as SubscriptionRef from "effect/SubscriptionRef";
-import * as ChildProcess from "effect/process/ChildProcess";
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 import * as EffectAcpClient from "effect-acp/client";
 import * as EffectAcpErrors from "effect-acp/errors";
 import type * as EffectAcpSchema from "effect-acp/compat";
 import * as EffectAcpProtocol from "effect-acp/protocol";
-import { resolveSpawnCommand, resolveSpawnExecutableWithNode } from "@t3tools/shared/shell";
+import {
+  makeResolvedCommand,
+  resolveSpawnCommand,
+  resolveSpawnExecutableWithNode,
+} from "@t3tools/shared/shell";
 import {
   AgentScope,
   AgentScopeThreadId,
@@ -1510,7 +1513,7 @@ export const make = Effect.fn("AcpSessionRuntime.make")(function* (
       : requestedCwd;
   const spawnCommand =
     options.spawn.shell === false
-      ? { command: options.spawn.command, args: options.spawn.args, shell: false }
+      ? { command: options.spawn.command, args: options.spawn.args }
       : yield* resolveSpawnCommand(options.spawn.command, options.spawn.args, {
           cwd: spawnCwd,
           ...(options.spawn.env ? { env: options.spawn.env } : {}),
@@ -1556,7 +1559,7 @@ export const make = Effect.fn("AcpSessionRuntime.make")(function* (
         });
   const agentScope = yield* AgentScope;
   const scopedLaunch =
-    linuxCgroupLease !== undefined || spawnCommand.shell
+    linuxCgroupLease !== undefined || spawnCommand.batchEnv !== undefined
       ? undefined
       : yield* agentScope.wrap({
           command: spawnCommand.command,
@@ -1566,8 +1569,7 @@ export const make = Effect.fn("AcpSessionRuntime.make")(function* (
           threadId: yield* AgentScopeThreadId,
           env: commandLookupEnv,
         });
-  const scopedSpawnCommand =
-    scopedLaunch === undefined ? spawnCommand : { ...scopedLaunch, shell: false };
+  const scopedSpawnCommand = scopedLaunch ?? spawnCommand;
   // Finalizers run in reverse order: reap detached work after terminating the agent.
   const scopeUnit = scopedLaunch?.unit;
   const stopScope =
@@ -1576,10 +1578,7 @@ export const make = Effect.fn("AcpSessionRuntime.make")(function* (
   const containedSpawnCommand =
     linuxCgroupLease === undefined
       ? scopedSpawnCommand
-      : {
-          ...wrapCommandForLinuxCgroup(linuxCgroupLease, containedTargetCommand, spawnCommand.args),
-          shell: false,
-        };
+      : wrapCommandForLinuxCgroup(linuxCgroupLease, containedTargetCommand, spawnCommand.args);
   const spawnEnvironment =
     linuxCgroupLease === undefined
       ? options.spawn.env
@@ -1590,7 +1589,7 @@ export const make = Effect.fn("AcpSessionRuntime.make")(function* (
         };
   const { handle: child, stopTree: stopWindowsTree } = yield* spawner
     .spawn(
-      ChildProcess.make(containedSpawnCommand.command, containedSpawnCommand.args, {
+      makeResolvedCommand(containedSpawnCommand, {
         ...(spawnCwd ? { cwd: spawnCwd } : {}),
         ...(spawnEnvironment ? { env: spawnEnvironment } : {}),
         extendEnv: spawnExtendsEnv(options.spawn),
@@ -1599,7 +1598,6 @@ export const make = Effect.fn("AcpSessionRuntime.make")(function* (
         ...(options.ownDetachedProcessGroup === undefined
           ? {}
           : { detached: options.ownDetachedProcessGroup && hostPlatform !== "win32" }),
-        shell: containedSpawnCommand.shell,
       }),
     )
     .pipe(

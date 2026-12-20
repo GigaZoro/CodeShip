@@ -44,7 +44,7 @@ import {
   createModelCapabilities,
   formatCodexModelName,
 } from "@t3tools/shared/model";
-import { resolveSpawnCommand } from "@t3tools/shared/shell";
+import { makeResolvedCommand, resolveSpawnCommand } from "@t3tools/shared/shell";
 import { codexAppServerArgs, resolveCodexLaunchArgs } from "./codexLaunchArgs.ts";
 import { isCodexLoginRejected } from "./CodexLoginRejected.ts";
 import type { CodexInstallation } from "./CodexInstallation.ts";
@@ -797,12 +797,11 @@ export const withCodexAppServerClient = Effect.fn("withCodexAppServerClient")(fu
   );
   const child = yield* spawner
     .spawn(
-      ChildProcess.make(spawnCommand.command, spawnCommand.args, {
+      makeResolvedCommand(spawnCommand, {
         cwd: input.cwd,
         env: environment,
         extendEnv: true,
         forceKillAfter: CODEX_APP_SERVER_PROBE_FORCE_KILL_AFTER,
-        shell: spawnCommand.shell,
       }),
     )
     .pipe(
@@ -996,12 +995,11 @@ export const runCodexCli = Effect.fn("runCodexCli")(function* (
   });
   return yield* spawnAndCollect(
     input.binaryPath,
-    ChildProcess.make(spawnCommand.command, spawnCommand.args, {
+    makeResolvedCommand(spawnCommand, {
       cwd: input.cwd,
       env: environment,
       extendEnv: true,
       forceKillAfter: CODEX_APP_SERVER_PROBE_FORCE_KILL_AFTER,
-      shell: spawnCommand.shell,
     }),
   );
 });

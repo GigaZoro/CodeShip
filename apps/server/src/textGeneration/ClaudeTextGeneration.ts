@@ -14,8 +14,8 @@ import * as Predicate from "effect/Predicate";
 import * as Schema from "effect/Schema";
 import * as Scope from "effect/Scope";
 import * as Stream from "effect/Stream";
-import { ChildProcess, ChildProcessSpawner } from "effect/process";
-import { resolveSpawnCommand } from "@t3tools/shared/shell";
+import { ChildProcessSpawner } from "effect/process";
+import { makeResolvedCommand, resolveSpawnCommand } from "@t3tools/shared/shell";
 import { deepMerge } from "@t3tools/shared/Struct";
 
 import type { ServerProvider } from "@t3tools/contracts/server";
@@ -520,10 +520,9 @@ export const makeClaudeTextGeneration = Effect.fn("makeClaudeTextGeneration")(fu
         ],
         { cwd: workingDirectory, env: turnEnvironment },
       );
-      const command = ChildProcess.make(spawnCommand.command, spawnCommand.args, {
+      const command = makeResolvedCommand(spawnCommand, {
         env: turnEnvironment,
         cwd: workingDirectory,
-        shell: spawnCommand.shell,
         stdin: {
           stream: Stream.encodeText(Stream.make(stdin)),
         },

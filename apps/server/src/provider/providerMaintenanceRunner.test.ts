@@ -1472,12 +1472,13 @@ describe("providerMaintenanceRunner", () => {
       const call = captured[0];
       assert.ok(call, "expected the spawner to be invoked once");
       assert.strictEqual(
-        call.command,
+        call.env?.T3CODE_BATCH,
         '^"C:\\fake\\npm\\npm.cmd^" ^"install^" ^"-g^" ^"@openai/codex@latest^"',
       );
-      assert.deepEqual(call.args, []);
-      assert.strictEqual(call.shell, true);
-      assert.deepStrictEqual(call.env, { PATH: "C:\\fake\\npm" });
+      assert.strictEqual(call.command, String.raw`C:\Windows\System32\cmd.exe`);
+      assert.include(call.args, "%T3CODE_BATCH%");
+      assert.strictEqual(call.shell, false);
+      assert.strictEqual(call.env?.PATH, "C:\\fake\\npm");
       assert.strictEqual(result.providers[0]?.updateState?.status, "succeeded");
     }).pipe(
       Effect.provide(
