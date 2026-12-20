@@ -59,6 +59,8 @@ import { isDarwinHost, isLinuxHost, isWindowsHost } from "@t3tools/shared/testin
 import { linkDirectory, symlinksSupported } from "@t3tools/shared/testing/symlinks";
 import { compactLegacyIdsInJson } from "@t3tools/provider-core/server/compactId";
 import * as HostProcess from "@t3tools/shared/HostProcess";
+import { ownProcessGroup } from "@t3tools/shared/processGroup";
+import { processPipe } from "@t3tools/shared/testing/leftoverChild";
 import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
 import * as ServerConfig from "./config.ts";
 import { countSpans } from "./observability/spanCounts.testkit.ts";
@@ -2924,6 +2926,7 @@ describe("owned setup output", () => {
     "an interrupted install followed by two reruns",
     "an unrelated source edit on repeat",
     "a build cache added after setup",
+    "a hangup during install",
   ] as const;
   const checkSetups = <E>(
     title: string,
@@ -3032,6 +3035,7 @@ describe("owned setup output", () => {
             "t3.json",
             "scripts/setup-worktree.ts",
             "scripts/lib/install-worktree-dependencies.ts",
+            "scripts/lib/worktree-setup-progress.ts",
             "scripts/lib/worktree-setup-proof.ts",
             "scripts/lib/worktree-identity.ts",
             "scripts/lib/posix-worktree-metadata.ts",
@@ -3071,8 +3075,17 @@ describe("owned setup output", () => {
           yield* fs.writeFileString(
             NodePath.join(fixturePackageManager, "install.mjs"),
             String.raw`import * as fs from "node:fs";
+import * as net from "node:net";
 import * as path from "node:path";
 if (process.env.T3_TEST_REJECT_INSTALL) throw new Error("unexpected repeat install");
+if (process.env.T3_TEST_HANG_INSTALL) {
+  // Ends with its pipe, so it outlives neither the test nor a setup that exited before it connected.
+  const pipe = net.connect(process.env.T3_TEST_HANG_INSTALL, () => pipe.write(String(process.pid)));
+  pipe.on("error", () => {});
+  pipe.on("close", () => process.exit(1));
+  setInterval(() => {}, 60_000);
+  await new Promise(() => {});
+}
 const inWindowsStage = process.platform === "win32" && process.cwd().includes(path.sep + "setup-stage" + path.sep);
 fs.appendFileSync(process.env.T3_TEST_INSTALL_LOG, (inWindowsStage ? "stage" : "install") + "\n");
 if (!inWindowsStage && process.env.T3_TEST_FAIL_FALLBACK) throw new Error("failed fallback");
@@ -3160,6 +3173,7 @@ fs.writeFileSync("node_modules/seen-inputs.json", JSON.stringify(Object.fromEntr
             T3_TEST_STAGE_STREAM: stageStream ? "1" : "",
             T3_TEST_FAIL_STAGE: failStage ? "1" : "",
             T3_TEST_FAIL_FALLBACK: failFallback ? "1" : "",
+            T3_TEST_HANG_INSTALL: "",
             T3_TEST_VP: fixturePackageManager,
             T3_TEST_STORE: isWindowsHost ? fixturePackageManager : "",
             T3CODE_PROJECT_ROOT: repo,
@@ -3290,8 +3304,55 @@ fs.writeFileSync("node_modules/seen-inputs.json", JSON.stringify(Object.fromEntr
             yield* fs.makeDirectory(NodePath.join(worktree, ".t3/setup-owner-2147483647"));
             yield* Effect.promise(() => NodeFSP.writeFile(claimStream, "preserve"));
           }
+          if (scenario === "a hangup during install") {
+            // Its own process group stands for the terminal's foreground job, which closing the
+            // terminal hangs up whole, as CodeShip does to a setup it stopped waiting for. The
+            // pipe ends a surviving install itself, so cleanup does not need the setup to lead.
+            const install = yield* processPipe;
+            const running = yield* Effect.acquireRelease(
+              Effect.sync(() =>
+                NodeChildProcess.spawn(process.execPath, setupCommand.split(" ").slice(1), {
+                  cwd: worktree,
+                  detached: true,
+                  env: { ...env, T3_TEST_HANG_INSTALL: install.path },
+                  stdio: ["ignore", "pipe", "pipe"],
+                }),
+              ),
+              // Ends a setup that ignored the hangup while it still leads its group.
+              (child) => Effect.sync(() => ownProcessGroup(child, undefined).signal("SIGKILL")),
+            );
+            let output = "";
+            const read = (chunk: Buffer) => (output += chunk.toString("utf8"));
+            running.stdout.on("data", read);
+            running.stderr.on("data", read);
+            const closed = new Promise<number | null>((resolve, reject) => {
+              running.once("error", reject);
+              running.once("close", resolve);
+            });
+            yield* Effect.raceFirst(
+              install.started,
+              Effect.promise(() => closed).pipe(
+                Effect.flatMap((code) =>
+                  Effect.die(new Error(`Setup exited (${code}) before its install:\n${output}`)),
+                ),
+              ),
+            );
+            ownProcessGroup(running, undefined).signal("SIGHUP");
+            const code = yield* Effect.promise(() => closed);
+            yield* install.ended;
+            expect(code, output).not.toBe(0);
+            expect(output).toContain("Cancelled by SIGHUP.");
+            expect(yield* fs.exists(done)).toBe(false);
+          }
           const setup = yield* runSetup();
           expect(setup.success, setup.output).toBe(!race && !failFallback && !failStage);
+          // Named steps come only from the running heartbeat, which keeps quiet steps inside the idle limit.
+          if (scenario === "standard setup only")
+            for (const step of [
+              "Installing dependencies in a private copy",
+              "Sealing the installed dependencies",
+            ])
+              expect(setup.output).toContain(`${step}.\n`);
           const setupStage = NodePath.join(worktree, ".t3/setup-stage");
           const leavePrivateClone = (terminal: string) =>
             Effect.gen(function* () {
@@ -3561,6 +3622,7 @@ fs.writeFileSync("node_modules/seen-inputs.json", JSON.stringify(Object.fromEntr
               break;
             }
             case "standard setup only":
+            case "a hangup during install":
             case "an unpublished success marker": {
               if (isWindowsHost && scenario === "standard setup only") {
                 yield* command(repo, ["worktree", "add", "-b", "other", sibling]);
@@ -3731,6 +3793,7 @@ fs.writeFileSync("node_modules/seen-inputs.json", JSON.stringify(Object.fromEntr
             scenario === "a reused setup owner pid" ||
             scenario === "a build cache added after setup" ||
             scenario === "an unpublished success marker" ||
+            scenario === "a hangup during install" ||
             scenario === "a prior proof without dependencies";
           const result = (yield* fixture.service.runNow).entries[0];
           expect(result).toMatchObject(

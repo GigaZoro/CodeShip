@@ -26,6 +26,12 @@ import {
   windowsSetupHost as isWindows,
 } from "./lib/windows-worktree-files.ts";
 import {
+  cancelSetupSteps,
+  setupCheck,
+  setupStep,
+  startSetupHeartbeat,
+} from "./lib/worktree-setup-progress.ts";
+import {
   hasSetupDone,
   hasSetupOnlyStatus,
   matchesSetupFiles,
@@ -168,6 +174,7 @@ const cleanDependencyStage = async (
     const finished = match[3]
       ? BigInt(match[3])
       : NodeFS.lstatSync(stageReceipt, { bigint: true }).mtimeNs;
+    setupStep("Removing the dependency stage");
     await removeWindowsDependencyStage(staging, stage.ino, finished);
     process.stderr.write(`Removed dependency stage at ${staging}.\n`);
     if (readMarker(stageReceipt, 128) === receipt) NodeFS.unlinkSync(stageReceipt);
@@ -229,6 +236,7 @@ let activeInstall: NodeChildProcess.ChildProcess | undefined;
 for (const signal of ["SIGINT", "SIGTERM", "SIGHUP"] as const) {
   process.on(signal, () => {
     cancelSignal = signal;
+    cancelSetupSteps(`Cancelled by ${signal}.`);
     activeInstall?.kill(signal);
   });
 }
@@ -274,6 +282,7 @@ const installInPlace = async (verified: ReadonlySet<string>) => {
     throw new Error("Existing dependency files could not be verified. Keeping them in place.");
   await NodeFSP.writeFile(inPlaceMarker, `${process.pid}\n`, { flag: "wx", mode: 0o600 });
   try {
+    setupStep("Installing dependencies in place");
     await install(worktree);
   } finally {
     if (readMarker(inPlaceMarker, 32) === `${process.pid}\n`) await NodeFSP.unlink(inPlaceMarker);
@@ -453,8 +462,7 @@ const setup = async () => {
     running = true;
     const verifiedModules = new Set<string>();
     if (context && priorProof) {
-      const signal = AbortSignal.timeout(600_000);
-      const sameFiles = await (async () => {
+      const sameFiles = await setupCheck("Checking the installed dependencies", async (signal) => {
         if (isWindows)
           await checkWindowsWorktreeFiles(worktree, {
             modules: Object.keys(priorProof.modules),
@@ -462,7 +470,7 @@ const setup = async () => {
             signal,
           });
         return matchesSetupFiles(priorProof, worktree, signal);
-      })().catch(() => false);
+      });
       const canReuse = isWindows
         ? !priorProof.inPlace &&
           (previousDone === priorProof.marker || (previousDone === undefined && canRecordProof)) &&
@@ -512,6 +520,7 @@ const setup = async () => {
         deferCleanup,
       ));
     if (!sealed) {
+      requireActive();
       if (deferredStage !== undefined)
         process.stderr.write(
           "Attempting an in-place install before removing the dependency stage.\n",
@@ -589,4 +598,9 @@ const setup = async () => {
   }
 };
 
-await setup();
+const stopHeartbeat = startSetupHeartbeat((text) => process.stderr.write(text));
+try {
+  await setup();
+} finally {
+  stopHeartbeat();
+}

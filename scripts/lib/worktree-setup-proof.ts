@@ -344,11 +344,21 @@ export const sealSetupTrees = async (
   stagingPath?: string,
 ) => {
   const sealed = await scanSetupTrees(root, modules, signal, stagingPath, "seal");
+  // Missing module metadata only withholds release evidence, so a slow inspection keeps the seal.
+  const withoutTimedOutMetadata = (error: unknown) => {
+    if (!signal.aborted && error instanceof Error && error.name === "TimeoutError")
+      return undefined;
+    throw error;
+  };
   return {
     modules: sealed.modules,
     cacheSlots: sealed.cacheSlots,
     ...(!windowsSetupHost
-      ? { posixMetadataV1: await inspectModuleMetadata(root, sealed.cacheSlots, signal) }
+      ? {
+          posixMetadataV1: await inspectModuleMetadata(root, sealed.cacheSlots, signal).catch(
+            withoutTimedOutMetadata,
+          ),
+        }
       : {}),
   };
 };

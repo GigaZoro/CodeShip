@@ -551,6 +551,17 @@ function parseTrackedMetadataIssue(stderr: string): TrackedMetadataIssue | undef
     : undefined;
 }
 
+const killedByTimeout = (cause: unknown) =>
+  cause instanceof Error &&
+  "killed" in cause &&
+  cause.killed === true &&
+  "signal" in cause &&
+  cause.signal === "SIGTERM";
+
+// A timed-out inspection says nothing about the files, so callers must not read it as a mismatch.
+const inspectionTimeout = () =>
+  new DOMException("POSIX metadata inspection timed out", "TimeoutError");
+
 async function trackedInspectionError(cause: unknown): Promise<Error> {
   if (cause instanceof Error) {
     if ("stderr" in cause && typeof cause.stderr === "string") {
@@ -561,8 +572,7 @@ async function trackedInspectionError(cause: unknown): Promise<Error> {
         // Startup failures have no structured report. Only expose the process status below.
       }
     }
-    if ("killed" in cause && cause.killed && "signal" in cause && cause.signal === "SIGTERM")
-      return new Error("POSIX metadata inspection timed out");
+    if (killedByTimeout(cause)) return inspectionTimeout();
     if (
       "code" in cause &&
       typeof cause.code === "string" &&
@@ -673,6 +683,7 @@ export async function inspectPosixMetadata(
     signal.throwIfAborted();
     if ("tracked" in selection || "modeFiles" in selection)
       throw await trackedInspectionError(error);
+    if (killedByTimeout(error)) throw inspectionTimeout();
   }
   if ("tracked" in selection || "modeFiles" in selection)
     throw new Error("POSIX metadata inspector returned an incomplete report");

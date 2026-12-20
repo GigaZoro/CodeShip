@@ -1,6 +1,10 @@
 // @effect-diagnostics nodeBuiltinImport:off - the setup marker needs a bounded read with O_NOFOLLOW and O_NONBLOCK.
 import * as NodeFS from "node:fs";
 import * as NodeFSP from "node:fs/promises";
+import {
+  SETUP_IDLE_LIMIT_MS,
+  SETUP_TOTAL_LIMIT_MS,
+} from "../../../../scripts/lib/worktree-setup-progress.ts";
 import { setupMarkers } from "../../../../scripts/lib/worktree-setup-proof.ts";
 import { isProcessAlive } from "@t3tools/shared/processProbe";
 import {
@@ -321,26 +325,25 @@ export const resolveExactWorktreeCommit = Effect.fn(
   return yield* resolves;
 });
 
-const SETUP_IDLE_LIMIT = "10 minutes";
-const SETUP_TOTAL_LIMIT = "30 minutes";
+const minutes = (ms: number) => `${ms / 60_000} minutes`;
 
 // Only this attempt's output extends the wait. A live PID or a noisy script cannot hold it forever.
 const setupDeadline = Effect.fn("ThreadLaunchService.setupDeadline")(function* (
   lastOutputNanos: Effect.Effect<bigint | null>,
 ) {
   const start = yield* Clock.monotonicTimeNanos;
-  const limit = start + Duration.toNanosUnsafe(SETUP_TOTAL_LIMIT);
-  const idle = Duration.toNanosUnsafe(SETUP_IDLE_LIMIT);
+  const limit = start + Duration.toNanosUnsafe(Duration.millis(SETUP_TOTAL_LIMIT_MS));
+  const idle = Duration.toNanosUnsafe(Duration.millis(SETUP_IDLE_LIMIT_MS));
   let remaining = idle;
   while (remaining > 0n) {
     yield* Effect.sleep(Duration.nanos(remaining));
     const now = yield* Clock.monotonicTimeNanos;
-    if (now >= limit) return `${SETUP_TOTAL_LIMIT} total`;
+    if (now >= limit) return `${minutes(SETUP_TOTAL_LIMIT_MS)} total`;
     const last = (yield* lastOutputNanos) ?? start;
     const deadline = last + idle;
     remaining = (deadline < limit ? deadline : limit) - now;
   }
-  return `${SETUP_IDLE_LIMIT} without setup output`;
+  return `${minutes(SETUP_IDLE_LIMIT_MS)} without setup output`;
 });
 
 // The marker is worktree content. A nonblocking, bounded read keeps a replaced marker from holding startup.
@@ -1489,9 +1492,11 @@ const make = Effect.gen(function* () {
           }
         }).pipe(Effect.raceFirst(setupDeadline(setup?.lastOutputNanos ?? Effect.succeed(null))));
         if (expired !== undefined) {
-          stopSetupObserver = Effect.void;
+          // Nothing uses the setup once the launch fails. A retry closes its terminal anyway, so the
+          // failure path stops it now instead of leaving it to load the machine unobserved.
+          const stopping = recording !== null && recording.pollUnsafe() === undefined;
           return yield* setupError(
-            `Worktree setup timed out after ${expired}. The wait stopped. Check Worktree setup before retrying.`,
+            `Worktree setup timed out after ${expired}${stopping ? ", so CodeShip is stopping it" : ". The wait stopped"}. Check Worktree setup before retrying.`,
           );
         }
       } else if (completion !== undefined) {

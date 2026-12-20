@@ -62,6 +62,7 @@ const makeHarness = Effect.fn(function* (options: {
   const opens: TerminalOpenInput[] = [];
   const openedSessions: TerminalSessionSnapshot[] = [];
   let session = options.previousSession;
+  let closes = 0;
   const writes = yield* Queue.unbounded<string>();
   const outputLines = yield* Queue.unbounded<string>();
   const terminals = Layer.mock(TerminalManager.TerminalManager)({
@@ -90,6 +91,7 @@ const makeHarness = Effect.fn(function* (options: {
     write: (input) => Queue.offer(writes, input.data).pipe(Effect.asVoid),
     close: () =>
       Effect.sync(() => {
+        closes += 1;
         session = undefined;
       }).pipe(
         Effect.andThen(
@@ -148,7 +150,16 @@ const makeHarness = Effect.fn(function* (options: {
   });
   const emit = (terminalEvent: TerminalEvent) =>
     Effect.forEach([...listeners], (listener) => listener(terminalEvent), { discard: true });
-  return { start, listeners, writes, outputLines, emit, openedSessions, opens };
+  return {
+    start,
+    listeners,
+    writes,
+    outputLines,
+    emit,
+    openedSessions,
+    opens,
+    closes: () => closes,
+  };
 });
 
 const setup = Effect.fn(function* (
@@ -362,7 +373,7 @@ describe("ProjectSetupScriptRunner", () => {
     (phase) =>
       Effect.gen(function* () {
         const opening = yield* Deferred.make<void>();
-        const { start, listeners, writes, emit } = yield* makeHarness(
+        const { start, listeners, writes, emit, closes } = yield* makeHarness(
           phase === "opening" ? { opening } : {},
         );
         const pending =
@@ -378,8 +389,11 @@ describe("ProjectSetupScriptRunner", () => {
         const fiber = yield* pending.pipe(Effect.forkChild({ startImmediately: true }));
         if (phase === "opening") yield* Deferred.await(opening);
         expect(listeners.size).toBe(2);
+        const closedBefore = closes();
         yield* Fiber.interrupt(fiber);
         expect(listeners.size).toBe(0);
+        // A delegate whose setup wait expires stops the setup by interrupting this observer.
+        if (phase === "completion") expect(closes()).toBe(closedBefore + 1);
         yield* emit({ ...event, type: "output", data: "\r\n% \x1b[?2004h" });
         expect(yield* Queue.size(writes)).toBe(0);
       }),

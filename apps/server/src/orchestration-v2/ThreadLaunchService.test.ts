@@ -1,3 +1,8 @@
+import {
+  SETUP_HEARTBEAT_MS,
+  SETUP_IDLE_LIMIT_MS,
+  SETUP_TOTAL_LIMIT_MS,
+} from "../../../../scripts/lib/worktree-setup-progress.ts";
 import { setupMarkers } from "../../../../scripts/lib/worktree-setup-proof.ts";
 // @effect-diagnostics nodeBuiltinImport:off - the dependency publisher takes a native Promise installer.
 import * as NodeFSP from "node:fs/promises";
@@ -5388,6 +5393,7 @@ it.effect("attributes worktree branch name generation to the launch run's demand
 it.effect.each([
   "finishes",
   "finishes after progress",
+  "finishes after heartbeats past the idle limit",
   "goes quiet after progress",
   "keeps printing",
   "is cancelled after progress",
@@ -5397,7 +5403,7 @@ it.effect.each([
   "leaves a live marker",
   "has a shared deadline",
   "runs unpinned",
-] as const)("bounds delegated setup without stopping the action when it %s", (scenario) =>
+] as const)("bounds delegated setup and stops a timed-out action when it %s", (scenario) =>
   Effect.gen(function* () {
     const completion = yield* Deferred.make<{ exitCode: number | null; durationMs: number }>();
     const entered = yield* Deferred.make<void>();
@@ -5474,7 +5480,14 @@ it.effect.each([
       assert.equal((yield* projection()).runs[0]?.status, "preparing");
       const output = harness.runSetup.mock.calls[0]?.[0].observeCompletion?.onOutputLine;
       assert.isDefined(output);
-      const succeeds = scenario === "finishes" || scenario === "finishes after progress";
+      const succeeds = scenario.startsWith("finishes");
+      if (scenario === "finishes after heartbeats past the idle limit") {
+        for (let beat = 0; beat < 15; beat++) {
+          yield* TestClock.adjust(Duration.millis(SETUP_HEARTBEAT_MS));
+          yield* output("Checking the dependency stage files: still working.");
+        }
+        assert.equal((yield* projection()).runs[0]?.status, "preparing");
+      }
       if (scenario.endsWith("after progress") || scenario === "keeps printing") {
         yield* TestClock.adjust("9 minutes");
         yield* output("Installing dependencies");
@@ -5516,17 +5529,23 @@ it.effect.each([
         } else {
           yield* TestClock.adjust("11 minutes");
         }
-        assert.isFalse(actionInterrupted, "timeout interrupted the action's completion observer");
-        assert.equal(harness.closeTerminal.mock.calls.length, 0);
         const failed = yield* preparationSettled(launched.threadId);
         assert.equal(failed.runs[0]?.status, "failed");
+        // Only a setup action this launch started and still runs is stopped; a live marker is another process's.
+        const stopped = scenario !== "has a shared deadline" && scenario !== "leaves a live marker";
+        assert.equal(actionInterrupted, stopped);
+        assert.equal(harness.closeTerminal.mock.calls.length, 0);
         const reason =
-          scenario === "keeps printing" ? "30 minutes total" : "10 minutes without setup output";
+          scenario === "keeps printing"
+            ? `${SETUP_TOTAL_LIMIT_MS / 60_000} minutes total`
+            : `${SETUP_IDLE_LIMIT_MS / 60_000} minutes without setup output`;
         assert.isTrue(
           failed.turnItems.some(
             (item) =>
               item.type === "command_execution" &&
-              item.output?.includes(`Worktree setup timed out after ${reason}`),
+              item.output?.includes(
+                `Worktree setup timed out after ${reason}${stopped ? ", so CodeShip is stopping it" : ". The wait stopped"}.`,
+              ),
           ),
         );
         yield* Deferred.succeed(completion, { exitCode: 0, durationMs: 1 });

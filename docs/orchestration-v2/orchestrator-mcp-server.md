@@ -63,7 +63,9 @@ destination fetches the commit if needed and refuses an unavailable commit with
 `worktree_commit_unavailable` before creating a worktree. The pinned delegate's
 first turn waits for setup to succeed at the requested commit. The wait ends
 after 10 minutes without setup output or 30 minutes in total. A timeout fails
-the launch even if the setup action continues and finishes later. Worktree delegates
+the launch and stops the setup action it started. CodeShip's own setup script
+writes a line at least every minute while it works, so only a setup that stopped
+making progress goes quiet that long. Worktree delegates
 without an explicit commit follow the project's action settings.
 
 Each independent delegated review round uses a new `delegate_task` call with the
