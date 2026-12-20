@@ -1,8 +1,8 @@
 diff --git a/dist/staged/bin.js b/dist/staged/bin.js
-index efc5a3d0a397bcfa383d68d563733363ba1a7d1a..543398b861a092fed66f49375c5e659743854c3d 100644
+index efc5a3d0a397bcfa383d68d563733363ba1a7d1a..a02057d2c40fc4c3070de037aa6ebb79abad7e57 100644
 --- a/dist/staged/bin.js
 +++ b/dist/staged/bin.js
-@@ -447,15 +447,18 @@ const NO_SUBMODULE_RECURSE = ["-c", "submodule.recurse=false"];
+@@ -447,16 +447,20 @@ const NO_SUBMODULE_RECURSE = ["-c", "submodule.recurse=false"];
  [...NO_SUBMODULE_RECURSE];
  /**
  * @param {string[]} cmd
@@ -16,6 +16,7 @@ index efc5a3d0a397bcfa383d68d563733363ba1a7d1a..543398b861a092fed66f49375c5e6597
 -		env: options?.env,
 -		cwd: options?.cwd
 -	} });
+-	if (result.exitCode > 0) throw new Error(result.stderr.trimEnd(), { cause: result });
 +	const result = await exec$1("git", [...NO_SUBMODULE_RECURSE, ...cmd], {
 +		stdin: options?.input,
 +		nodeOptions: {
@@ -23,10 +24,42 @@ index efc5a3d0a397bcfa383d68d563733363ba1a7d1a..543398b861a092fed66f49375c5e6597
 +			cwd: options?.cwd
 +		}
 +	});
- 	if (result.exitCode > 0) throw new Error(result.stderr.trimEnd(), { cause: result });
++	// A git that a signal ends has no exit code, and the step it was for did not happen.
++	if (result.exitCode !== 0) throw new Error(result.stderr.trimEnd(), { cause: result });
  	if (options?.trim === false) return result.stdout;
  	return result.stdout.trimEnd();
-@@ -1569,7 +1572,9 @@ var GitWorkflow = class {
+ };
+@@ -643,7 +647,8 @@ const WIN32_FILE_NS = "\\\\?\\";
+ * @see https://learn.microsoft.com/en-us/windows/win32/fileio/naming-a-file#win32-file-namespaces
+ */
+ const WIN32_DEVICE_NS = "\\\\.\\";
+-const PATH_SEP_REGEXP = /[/\\]+/;
++// Only Windows separates folders with a backslash; elsewhere it is part of a file's name.
++const PATH_SEP_REGEXP = process.platform === "win32" ? /[/\\]+/ : /\/+/;
+ const WIN32_NS_REGEXP = /^\/(\.|\?)/;
+ /**
+ * Normalize input file path to use POSIX separators
+@@ -651,7 +656,7 @@ const WIN32_NS_REGEXP = /^\/(\.|\?)/;
+ * @returns String
+ */
+ const normalizePath = (input) => {
+-	if (input === path.posix.sep || input === path.win32.sep) return path.posix.sep;
++	if (input === path.posix.sep || process.platform === "win32" && input === path.win32.sep) return path.posix.sep;
+ 	let normalized = input.split(PATH_SEP_REGEXP).join(path.posix.sep);
+ 	/** Handle win32 Namespaced paths by changing e.g. \\.\ to //./ */
+ 	if (input.startsWith(WIN32_FILE_NS) || input.startsWith(WIN32_DEVICE_NS)) normalized = normalized.replace(WIN32_NS_REGEXP, "//$1");
+@@ -819,8 +824,9 @@ const shouldHidePartiallyStagedFiles = (ctx) => ctx.shouldHidePartiallyStaged &&
+ const shouldRestoreUnstagedChanges = (ctx) => (ctx.shouldHideAll || ctx.shouldHideUnstaged || ctx.shouldHidePartiallyStaged) && ctx.hasFilesToHide;
+ const shouldRestoreUntrackedFiles = (ctx) => !!ctx.shouldBackup && !!ctx.shouldHideAll;
+ const updateIndexSkipped = (ctx) => {
++	// Without the diff taken before the tasks ran, every unstaged edit would read as a task's and be staged.
++	if (ctx.errors.has(GitError) || ctx.unstagedDiff === null) return gitError();
+ 	if (!ctx.shouldRevert || !ctx.shouldBackup) return false;
+-	if (ctx.errors.has(GitError)) return gitError();
+ 	if (ctx.errors.has(TaskError)) return taskError();
+ };
+ const restoreUnstagedChangesSkipped = (ctx) => {
+@@ -1569,7 +1575,9 @@ var GitWorkflow = class {
  	* @param {Object} opts
  	*/
  	constructor({ allowEmpty, diff, diffFilter, failOnChanges, gitConfigDir, logger, matchedFiles, maxArgLength, topLevelDir }) {
@@ -37,7 +70,7 @@ index efc5a3d0a397bcfa383d68d563733363ba1a7d1a..543398b861a092fed66f49375c5e6597
  			...options,
  			cwd: topLevelDir
  		});
-@@ -1881,12 +1886,40 @@ var GitWorkflow = class {
+@@ -1881,12 +1889,40 @@ var GitWorkflow = class {
  			debugLog$7(applyError);
  			debugLog$7("Retrying with 3-way merge");
  			try {
@@ -84,3 +117,22 @@ index efc5a3d0a397bcfa383d68d563733363ba1a7d1a..543398b861a092fed66f49375c5e6597
  				await removeDir(this.hiddenPath);
  				ctx.unstagedPatch = null;
  			} catch (threeWayApplyError) {
+@@ -2521,7 +2557,8 @@ const runAll = async ({ all, allowEmpty, concurrent, configObject, configPath, c
+ 		topLevelDir
+ 	});
+ 	await git.prepare(ctx);
+-	if (shouldHidePartiallyStagedFiles(ctx)) await git.hidePartiallyStagedChanges(ctx);
++	// After a failed preparation the unstaged parts may be in no patch, so hiding them would lose them.
++	if (shouldHidePartiallyStagedFiles(ctx) && !ctx.errors.has(GitError)) await git.hidePartiallyStagedChanges(ctx);
+ 	if (abortController.signal.aborted || ctx.errors.size > 0) thisLogger.log(`${cancelled()} ${dim(`Skipped running tasks…`)}`);
+ 	else await git.runTasks(ctx, tasks, {
+ 		abortController,
+@@ -2642,7 +2679,7 @@ const lintStaged = async (options = {}, logger = console) => {
+ 			else if (ctx.errors.has(FailOnChangesError)) {
+ 				logger.warn(preventedTaskModifications() + "\n");
+ 				logger.warn(restoreStashExample(ctx.backupHash));
+-			} else if (ctx.errors.has(RestoreUnstagedChangesError)) {
++			} else if (ctx.errors.has(RestoreUnstagedChangesError) || ctx.errors.has(HideUnstagedChangesError)) {
+ 				if (ctx.unstagedPatch) {
+ 					logger.warn(unstagedChangesBackupStashLocation());
+ 					logger.warn(ctx.unstagedPatch);
