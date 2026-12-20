@@ -22,6 +22,16 @@ describe("t3code/no-dynamic-cmd", () => {
     (output) => assert.equal(output.match(/no-dynamic-cmd/g)?.length, 8),
   );
 
+  rule.invalid(
+    "checks both branches when the argument vector depends on the platform",
+    `
+      spawnSync(windows ? "cmd.exe" : "npm", windows ? ["/d", "/c", "npm.cmd", ...args] : args);
+      const argv = posix ? args : ["/c", file];
+      spawn(command, argv);
+    `,
+    (output) => assert.equal(output.match(/no-dynamic-cmd/g)?.length, 2),
+  );
+
   rule.valid(
     "allows fixed shell text, environment references and ordinary argument vectors",
     `

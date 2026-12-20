@@ -36,15 +36,31 @@ export default defineRule({
       return undefined;
     };
 
+    const dynamicCmdArgs = (args: ESTree.Node | undefined, seen?: Set<ESTree.Node>): boolean => {
+      if (args?.type === "ConditionalExpression") {
+        const visited = seen ?? new Set<ESTree.Node>();
+        if (visited.has(args)) return false;
+        visited.add(args);
+        return (
+          dynamicCmdArgs(value(args.consequent), visited) ||
+          dynamicCmdArgs(value(args.alternate), visited)
+        );
+      }
+      if (args?.type !== "ArrayExpression") return false;
+      const words = args.elements;
+      const commandIndex = words.findIndex((word) => literal(word)?.toLowerCase() === "/c");
+      return (
+        commandIndex >= 0 &&
+        words.slice(commandIndex + 1).some((word) => literal(word) === undefined)
+      );
+    };
+
     const check = (node: ESTree.Node, command: ESTree.Node, argv: unknown, options: unknown) => {
       const args = value(argv);
-      const words = args?.type === "ArrayExpression" ? args.elements : [];
       const executable = literal(command);
-      const commandIndex = words.findIndex((word) => literal(word)?.toLowerCase() === "/c");
       if (
-        commandIndex >= 0 &&
         (executable === undefined || /(?:^|[\\/])cmd(?:\.exe)?$/i.test(executable)) &&
-        words.slice(commandIndex + 1).some((word) => literal(word) === undefined)
+        dynamicCmdArgs(args)
       ) {
         context.report({ node, message });
         return;
@@ -56,7 +72,8 @@ export default defineRule({
       if (
         executable === undefined ||
         (argv !== undefined && options !== undefined && args?.type !== "ArrayExpression") ||
-        words.some((word) => literal(word) === undefined)
+        (args?.type === "ArrayExpression" &&
+          args.elements.some((word) => literal(word) === undefined))
       ) {
         context.report({ node, message });
       }
