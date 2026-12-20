@@ -1029,6 +1029,83 @@ it.effect("a pending question read keeps option previews", () => {
   );
 });
 
+it.effect.each([
+  { slot: "none is free", allowed: false, dispatched: [] },
+  { slot: "one is free", allowed: true, dispatched: ["queue.resume"] },
+])(
+  "t3_queue resumes a Stopped message of an idle implementation thread in a repository slot: $slot",
+  ({ allowed, dispatched: expected }) => {
+    const heldThreadId = ThreadId.make("stopped-queue-thread");
+    const shell = McpToolAccessTestkit.liveThreadShell(heldThreadId, { activeRunId: null });
+    const dispatched: Array<OrchestrationV2ServerCommand> = [];
+    const wakes: Array<ThreadId | undefined> = [];
+    return Effect.gen(function* () {
+      const server = yield* McpServer.McpServer;
+      yield* server
+        .callTool({ name: "t3_queue", arguments: { threadId: heldThreadId, action: "resume" } })
+        .pipe(
+          Effect.provideService(McpInvocationContext.McpInvocationContext, scope),
+          Effect.provideService(McpSchema.McpServerClient, client),
+        );
+      expect([wakes, dispatched.map((command) => command.type)]).toEqual([
+        [heldThreadId],
+        expected,
+      ]);
+    }).pipe(
+      Effect.provide(
+        layerThreadToolkit.pipe(
+          Layer.provideMerge(McpHttpServer.layerInProcessMcpServer),
+          Layer.provide(NodeCrypto.layer),
+          Layer.provide(
+            RepoConcurrencyAdmission.layerTest(({ wakeThreadId }) =>
+              Effect.sync(() => {
+                wakes.push(wakeThreadId);
+                return {
+                  allowed,
+                  activeCount: allowed ? 0 : 4,
+                  requestedCount: 1,
+                  limit: 4,
+                  repoKey: null,
+                  breakdown: [],
+                };
+              }),
+            ),
+          ),
+          Layer.provide(
+            Layer.mock(ThreadManagement.ThreadManagementService)({
+              ...McpToolAccessTestkit.threadRecordsFromShell((id) =>
+                Effect.succeed(
+                  id === heldThreadId ? shell : McpToolAccessTestkit.liveThreadShell(id),
+                ),
+              ),
+              // Stop turned the repo-cap hold of its first message into a person's hold.
+              getProjectThreadRecords: () =>
+                Effect.succeed({
+                  ...McpToolAccessTestkit.idleThreadProjection(shell),
+                  runs: [
+                    {
+                      id: RunId.make("stopped-run"),
+                      ordinal: 1,
+                      status: "queued",
+                      queueHeld: true,
+                      userMessageId: "stopped-message",
+                    } as never,
+                  ],
+                  messages: [{ id: "stopped-message", text: "Implement it." } as never],
+                }),
+              dispatch: (command) =>
+                Effect.sync(() => {
+                  dispatched.push(command);
+                  return { sequence: 3, storedEvents: [] };
+                }),
+            }),
+          ),
+        ),
+      ),
+    );
+  },
+);
+
 it.effect("t3_queue refuses to resume a message waiting for a repository slot", () => {
   const heldThreadId = ThreadId.make("repo-cap-queue-thread");
   const shell = McpToolAccessTestkit.liveThreadShell(heldThreadId, { activeRunId: null });

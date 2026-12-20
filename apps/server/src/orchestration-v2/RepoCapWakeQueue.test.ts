@@ -10,18 +10,23 @@ import {
   ThreadId,
   TurnItemId,
 } from "@t3tools/contracts/baseSchemas";
+import type { RepositoryIdentity } from "@t3tools/contracts/environment";
 import {
   type OrchestrationV2LinkedSender,
   orchestrationV2RunAwaitsMemory,
 } from "@t3tools/contracts/orchestrationV2";
+import type { Project } from "@t3tools/contracts/project";
 import { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import * as ProviderContinuationRequests from "@t3tools/provider-core/server/ProviderContinuationRequests";
 import * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
+import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
+import * as Exit from "effect/Exit";
 import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
+import * as Scope from "effect/Scope";
 import * as SqlClient from "effect/sql/SqlClient";
 import * as Stream from "effect/Stream";
 import * as SubscriptionRef from "effect/SubscriptionRef";
@@ -30,7 +35,14 @@ import * as TestClock from "effect/testing/TestClock";
 import * as UpdateDrain from "../cloud/updateDrain.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
+import { withIsolatedMachineChecks } from "../peer/MachinePlacement.testkit.ts";
 import * as RepoConcurrencyAdmission from "../peer/RepoConcurrencyAdmission.ts";
+import * as RepoConcurrencyAdmissionTestkit from "../peer/RepoConcurrencyAdmission.testkit.ts";
+import * as RepoWorktreeCapacity from "../peer/RepoWorktreeCapacity.ts";
+import * as ProjectEnrichmentService from "../project/ProjectEnrichmentService.ts";
+import * as ProjectService from "../project/ProjectService.ts";
+import * as HostResources from "../resourceTelemetry/HostResources.ts";
+import * as MemoryAdmission from "../resourceTelemetry/MemoryAdmission.ts";
 import { CodexProviderCapabilitiesV2 } from "./Adapters/CodexAdapterV2.ts";
 import * as CommandReceiptStore from "./CommandReceiptStore.ts";
 import * as EventSink from "./EventSink.ts";
@@ -127,6 +139,211 @@ const runsOf = (threadId: ThreadId) =>
     return (yield* orchestrator.getThreadProjection(threadId)).runs;
   });
 
+const writeCompletedRun = (input: {
+  readonly threadId: ThreadId;
+  readonly runId: RunId;
+  readonly ordinal: number;
+  readonly text: string;
+}) =>
+  Effect.gen(function* () {
+    const eventSink = yield* EventSink.EventSinkV2;
+    const now = yield* DateTime.now;
+    const messageId = MessageId.make(`${input.runId}:message`);
+    const providerThreadId = ProviderThreadId.make(`${input.runId}:provider-thread`);
+    yield* eventSink.write({
+      events: [
+        {
+          id: EventId.make(`${input.runId}:provider-thread`),
+          type: "provider-thread.updated",
+          threadId: input.threadId,
+          providerInstanceId: instanceId,
+          occurredAt: now,
+          payload: {
+            id: providerThreadId,
+            driver,
+            providerInstanceId: instanceId,
+            providerSessionId: null,
+            appThreadId: input.threadId,
+            ownerNodeId: null,
+            nativeThreadRef: {
+              driver,
+              nativeId: `${input.runId}:native`,
+              strength: "strong" as const,
+            },
+            nativeConversationHeadRef: null,
+            status: "idle" as const,
+            firstRunOrdinal: input.ordinal,
+            lastRunOrdinal: input.ordinal,
+            handoffIds: [],
+            forkedFrom: null,
+            createdAt: now,
+            updatedAt: now,
+          },
+        },
+        {
+          id: EventId.make(`${input.runId}:created`),
+          type: "run.created",
+          threadId: input.threadId,
+          runId: input.runId,
+          providerInstanceId: instanceId,
+          occurredAt: now,
+          payload: {
+            id: input.runId,
+            threadId: input.threadId,
+            ordinal: input.ordinal,
+            providerInstanceId: instanceId,
+            modelSelection,
+            providerThreadId,
+            userMessageId: messageId,
+            rootNodeId: null,
+            activeAttemptId: null,
+            status: "completed" as const,
+            queuePosition: null,
+            requestedAt: now,
+            startedAt: now,
+            completedAt: now,
+            checkpointId: null,
+            contextHandoffId: null,
+          },
+        },
+        {
+          id: EventId.make(`${input.runId}:turn-item`),
+          type: "turn-item.updated",
+          threadId: input.threadId,
+          runId: input.runId,
+          providerInstanceId: instanceId,
+          occurredAt: now,
+          payload: {
+            id: TurnItemId.make(`${input.runId}:user-item`),
+            threadId: input.threadId,
+            runId: input.runId,
+            nodeId: null,
+            providerThreadId,
+            providerTurnId: null,
+            nativeItemRef: null,
+            parentItemId: null,
+            ordinal: input.ordinal * 100,
+            status: "completed" as const,
+            title: null,
+            startedAt: now,
+            completedAt: now,
+            updatedAt: now,
+            type: "user_message" as const,
+            messageId,
+            inputIntent: "turn_start" as const,
+            text: input.text,
+            attachments: [],
+            createdBy: "user" as const,
+            creationSource: "web" as const,
+          },
+        },
+      ],
+    });
+  });
+
+/** An idle thread that has run before, so a message to it is no launch that waits for its first start. */
+const createStartedThread = Effect.fn("test.repoCapWakeQueue.createStartedThread")(function* (
+  name: string,
+  worktreePath: string | null = null,
+) {
+  const threadId = yield* createIdleThread(name, worktreePath);
+  yield* writeCompletedRun({
+    threadId,
+    runId: RunId.make(`run:${name}:earlier`),
+    ordinal: 1,
+    text: "Earlier turn",
+  });
+  return threadId;
+});
+
+const worktreeSetup = { type: "worktree", baseRef: "main" } as const;
+
+/** A task an agent delegates at the cap, as `delegate_task` asks for it, and its held first run. */
+const delegateHeld = Effect.fn("test.repoCapWakeQueue.delegateHeld")(function* (
+  name: string,
+  options: {
+    readonly memory: boolean;
+    readonly workspace?: typeof worktreeSetup;
+    /** The checkout of a reviewing parent, which its child shares and holds no slot for. */
+    readonly reviewerCheckout?: string;
+  },
+) {
+  const orchestrator = yield* Orchestrator.OrchestratorV2;
+  const parentThreadId =
+    options.reviewerCheckout === undefined
+      ? yield* createIdleThread(name)
+      : yield* createIdleThread(name, options.reviewerCheckout, projectId, ["review"]);
+  yield* orchestrator.dispatch({
+    type: "message.dispatch",
+    commandId: CommandId.make(`command:msg:${name}`),
+    threadId: parentThreadId,
+    messageId: MessageId.make(`message:${name}`),
+    text: "Work",
+    attachments: [],
+    dispatchMode: { type: "start_immediately" },
+    createdBy: "user",
+    creationSource: "web",
+    modelSelection,
+  });
+  const parentRun = (yield* runsOf(parentThreadId))[0]!;
+  const task = `Fix it ${name}`;
+  yield* orchestrator.dispatch({
+    type: "delegated_task.request",
+    commandId: CommandId.make(`command:delegate:${name}`),
+    parentThreadId,
+    parentRunId: parentRun.id,
+    parentNodeId: parentRun.rootNodeId!,
+    task,
+    modelSelection,
+    runtimeMode: "full-access",
+    interactionMode: "default",
+    completionWake: "always",
+    holdForRepoCap: true,
+    ...(options.memory ? { waitForMemory: true } : {}),
+    ...(options.workspace === undefined ? {} : { workspaceStrategy: options.workspace }),
+    createdBy: "agent",
+    creationSource: "mcp",
+  });
+  const childThreadId = (yield* orchestrator.getThreadProjection(parentThreadId)).subagents.find(
+    (candidate) => candidate.prompt === task,
+  )!.childThreadId!;
+  const [held] = yield* runsOf(childThreadId);
+  return { childThreadId, held: held! };
+});
+
+const workspacePreparesOf = (runId: RunId) =>
+  Effect.gen(function* () {
+    const sql = yield* SqlClient.SqlClient;
+    const rows = yield* sql<{ readonly run_id: string }>`
+      SELECT json_extract(payload_json, '$.runId') AS run_id
+      FROM orchestration_v2_effect_outbox
+      WHERE effect_type = 'workspace.prepare'
+    `;
+    return rows.filter((row) => row.run_id === runId).length;
+  });
+
+/** Admits every start, except one that makes a worktree while the volume it goes on is full. */
+const layerWorktreeVolume = (volume: { full: boolean }, reservedWorktrees: Array<boolean>) =>
+  RepoConcurrencyAdmission.layerTest({
+    withReservation: (input, use) =>
+      Effect.gen(function* () {
+        const createsWorktree = input.createsWorktree === true;
+        reservedWorktrees.push(createsWorktree);
+        const allowed = !(createsWorktree && volume.full);
+        const decision = {
+          allowed,
+          activeCount: 0,
+          requestedCount: 1,
+          limit: 4,
+          repoKey: "github.com/gigazoro/codeship",
+          breakdown: [],
+          ...(allowed ? {} : { diskShortage: { volume: "worktree" as const, freeBytes: 0 } }),
+        };
+        if (!allowed) return { admitted: false as const, decision };
+        return { admitted: true as const, decision, value: yield* use(decision) };
+      }),
+  });
+
 it.effect("an agent's send to an idle thread at the cap waits held instead of starting", () =>
   Effect.gen(function* () {
     const projections = yield* ProjectionStore.ProjectionStoreV2;
@@ -158,28 +375,30 @@ it.effect("a send that is not held starts at once when no send waits in the line
   }).pipe(Effect.provide(layerTest)),
 );
 
-it.effect("only an agent's MCP send joins the line; a server message starts as it always did", () =>
-  Effect.gen(function* () {
-    const orchestrator = yield* Orchestrator.OrchestratorV2;
-    const threadId = yield* createIdleThread("server-message");
-    yield* agentSend(threadId, "server-message-held", true);
-    yield* orchestrator.dispatch({
-      type: "message.dispatch",
-      commandId: CommandId.make("command:msg:server-message"),
-      threadId,
-      messageId: MessageId.make("message:server-message"),
-      text: "Compact now",
-      attachments: [],
-      dispatchMode: { type: "start_immediately" },
-      createdBy: "agent",
-      creationSource: "server",
-      modelSelection,
-    });
-    const run = (yield* runsOf(threadId)).find(
-      (candidate) => candidate.userMessageId === MessageId.make("message:server-message"),
-    );
-    assert.equal(run?.queueHeldByRepoCap, undefined);
-  }).pipe(Effect.provide(layerTest)),
+it.effect(
+  "on a thread that has run, only an agent's MCP send joins the line; a server message starts as it always did",
+  () =>
+    Effect.gen(function* () {
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const threadId = yield* createStartedThread("server-message");
+      yield* agentSend(threadId, "server-message-held", true);
+      yield* orchestrator.dispatch({
+        type: "message.dispatch",
+        commandId: CommandId.make("command:msg:server-message"),
+        threadId,
+        messageId: MessageId.make("message:server-message"),
+        text: "Compact now",
+        attachments: [],
+        dispatchMode: { type: "start_immediately" },
+        createdBy: "agent",
+        creationSource: "server",
+        modelSelection,
+      });
+      const run = (yield* runsOf(threadId)).find(
+        (candidate) => candidate.userMessageId === MessageId.make("message:server-message"),
+      );
+      assert.equal(run?.queueHeldByRepoCap, undefined);
+    }).pipe(Effect.provide(layerTest)),
 );
 
 it.effect("Stop takes over a send waiting for a slot: the queue no longer starts it", () =>
@@ -240,24 +459,818 @@ it.effect("run.repo-cap-admit lifts the hold and starts the run; a second one is
   }).pipe(Effect.provide(layerTest)),
 );
 
-/** An admission that has room for `slots.free` more starts, as a repository near its cap does. */
-const layerAdmission = (slots: { free: number }, attempts: Array<ThreadId | undefined>) =>
-  RepoConcurrencyAdmission.layerTest({
-    withReservation: (input, use) =>
-      Effect.gen(function* () {
-        attempts.push(input.wakeThreadId);
-        const decision = {
-          allowed: slots.free > 0,
-          activeCount: 4 - slots.free,
-          requestedCount: 1,
-          limit: 4,
-          repoKey: "github.com/gigazoro/codeship",
-          breakdown: [],
+it.effect.each([
+  { start: "at once", effectType: "provider-turn.start", workspace: undefined, memory: false },
+  {
+    start: "after its worktree setup",
+    effectType: "workspace.prepare",
+    workspace: worktreeSetup,
+    memory: false,
+  },
+  {
+    start: "once memory admits it",
+    effectType: "provider-turn.start",
+    workspace: undefined,
+    memory: true,
+  },
+  {
+    start: "with its worktree setup once memory admits it",
+    effectType: "workspace.prepare",
+    workspace: worktreeSetup,
+    memory: true,
+  },
+] as const)(
+  "a task an agent delegates at the cap, to start $start, waits held until the queue admits it",
+  ({ effectType, workspace, memory }) =>
+    Effect.gen(function* () {
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const sql = yield* SqlClient.SqlClient;
+      const name = `delegate-held-${effectType}-${memory ? "memory" : "slot"}`;
+      const { childThreadId, held } = yield* delegateHeld(name, {
+        memory,
+        ...(workspace === undefined ? {} : { workspace }),
+      });
+      const starts = sql<{ readonly run_id: string }>`
+        SELECT json_extract(payload_json, '$.runId') AS run_id
+        FROM orchestration_v2_effect_outbox
+        WHERE effect_type = ${effectType}
+      `.pipe(Effect.map((rows) => rows.filter((row) => row.run_id === held.id).length));
+      const whileHeld = {
+        status: held.status,
+        queueHeldByRepoCap: held.queueHeldByRepoCap,
+        starts: yield* starts,
+      };
+
+      yield* orchestrator.dispatch({
+        type: "run.repo-cap-admit",
+        commandId: CommandId.make(`command:repo-cap-admit:${name}`),
+        threadId: childThreadId,
+        runId: held.id,
+      });
+      const admitted = (yield* runsOf(childThreadId)).find((run) => run.id === held.id);
+      const startsWhenAdmitted = yield* starts;
+      if (memory) {
+        yield* orchestrator.dispatch({
+          type: "run.memory-admit",
+          commandId: CommandId.make(`command:memory-admit:${name}`),
+          threadId: childThreadId,
+          runId: held.id,
+        });
+      }
+
+      assert.deepEqual(whileHeld, { status: "queued", queueHeldByRepoCap: true, starts: 0 });
+      assert.notEqual(admitted?.status, "queued");
+      assert.isUndefined(admitted?.queueHeldByRepoCap);
+      assert.deepEqual(
+        { awaitsMemory: orchestrationV2RunAwaitsMemory(admitted!), startsWhenAdmitted },
+        { awaitsMemory: memory, startsWhenAdmitted: memory ? 0 : 1 },
+      );
+      assert.equal(yield* starts, 1);
+    }).pipe(Effect.provide(layerTest)),
+);
+
+it.effect("a person's message starts a held delegation at once, without its memory wait", () =>
+  Effect.gen(function* () {
+    const orchestrator = yield* Orchestrator.OrchestratorV2;
+    const name = "delegate-held-person";
+    const { childThreadId, held } = yield* delegateHeld(name, { memory: true });
+
+    yield* orchestrator.dispatch({
+      type: "message.dispatch",
+      commandId: CommandId.make(`command:person:${name}`),
+      threadId: childThreadId,
+      messageId: MessageId.make(`message:person:${name}`),
+      text: "Go ahead",
+      attachments: [],
+      dispatchMode: { type: "queue_after_active" },
+      createdBy: "user",
+      creationSource: "web",
+      modelSelection,
+    });
+    const started = (yield* runsOf(childThreadId)).find((run) => run.id === held.id);
+
+    assert.notEqual(started?.status, "queued");
+    assert.isUndefined(started?.memoryAdmission);
+  }).pipe(Effect.provide(layerTest)),
+);
+
+it.effect.each([
+  { by: "an agent's t3_queue", respectRepoCapHold: true },
+  { by: "a person's", respectRepoCapHold: false },
+] as const)(
+  "after Stop, $by resume of a held delegation keeps its slot and memory wait only for an agent",
+  ({ respectRepoCapHold }) =>
+    Effect.gen(function* () {
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const name = `delegate-stopped-${respectRepoCapHold ? "agent" : "person"}`;
+      const { childThreadId, held } = yield* delegateHeld(name, { memory: true });
+      const runOf = runsOf(childThreadId).pipe(
+        Effect.map((runs) => runs.find((run) => run.id === held.id)),
+      );
+      yield* orchestrator.dispatch({
+        type: "thread.stop",
+        commandId: CommandId.make(`command:stop:${name}`),
+        threadId: childThreadId,
+      });
+
+      // An outside agent's resume carries no sender and takes no slot first: the line still holds it.
+      yield* orchestrator.dispatch({
+        type: "queue.resume",
+        commandId: CommandId.make(`command:resume:${name}`),
+        threadId: childThreadId,
+        ...(respectRepoCapHold ? { respectRepoCapHold } : {}),
+      });
+      const resumed = yield* runOf;
+      const queue = yield* RepoCapWakeQueue.make;
+      yield* queue.queueChanged;
+      const started = yield* runOf;
+
+      assert.deepEqual(
+        {
+          waits: resumed?.status === "queued",
+          heldByRepoCap: resumed?.queueHeldByRepoCap === true,
+        },
+        { waits: respectRepoCapHold, heldByRepoCap: respectRepoCapHold },
+      );
+      assert.notEqual(started?.status, "queued");
+      assert.equal(orchestrationV2RunAwaitsMemory(started!), respectRepoCapHold);
+    }).pipe(Effect.provide(layerTest)),
+);
+
+it.effect.each([
+  { change: "stopped", stop: true },
+  { change: "cancelled", stop: false },
+] as const)(
+  "after a held worktree launch is $change, an agent's fresh send waits in the line and starts in its worktree with its memory wait once the volume has room",
+  ({ stop }) => {
+    const volume = { full: true };
+    const reservedWorktrees: Array<boolean> = [];
+    return Effect.gen(function* () {
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const name = `fresh-send-after-${stop ? "stop" : "cancel"}`;
+      const { childThreadId, held } = yield* delegateHeld(name, {
+        memory: true,
+        workspace: worktreeSetup,
+      });
+      yield* orchestrator.dispatch(
+        stop
+          ? {
+              type: "thread.stop",
+              commandId: CommandId.make(`command:stop:${name}`),
+              threadId: childThreadId,
+            }
+          : {
+              type: "queued-run.cancel",
+              commandId: CommandId.make(`command:cancel:${name}`),
+              threadId: childThreadId,
+              runId: held.id,
+            },
+      );
+      const [fresh] = yield* agentSend(childThreadId, `${name}-fresh`, false);
+      const freshRun = runsOf(childThreadId).pipe(
+        Effect.map((runs) => runs.find((run) => run.id === fresh!.id)),
+      );
+      const queue = yield* RepoCapWakeQueue.make;
+
+      yield* queue.queueChanged;
+      const whileFull = yield* freshRun;
+      const preparesWhileFull = yield* workspacePreparesOf(fresh!.id);
+      volume.full = false;
+      yield* queue.queueChanged;
+      const started = yield* freshRun;
+      const preparesBeforeMemory = yield* workspacePreparesOf(fresh!.id);
+      yield* orchestrator.dispatch({
+        type: "run.memory-admit",
+        commandId: CommandId.make(`command:memory-admit:${name}`),
+        threadId: childThreadId,
+        runId: fresh!.id,
+      });
+
+      assert.deepEqual(
+        {
+          status: whileFull?.status,
+          heldByRepoCap: whileFull?.queueHeldByRepoCap,
+          prepares: preparesWhileFull,
+        },
+        { status: "queued", heldByRepoCap: true, prepares: 0 },
+      );
+      assert.notEqual(started?.status, "queued");
+      assert.deepEqual(
+        {
+          awaitsMemory: orchestrationV2RunAwaitsMemory(started!),
+          workspacePreparation: started?.workspacePreparation,
+          preparesBeforeMemory,
+          reservedWorktrees,
+        },
+        {
+          awaitsMemory: true,
+          workspacePreparation: worktreeSetup,
+          preparesBeforeMemory: 0,
+          reservedWorktrees: [true, true],
+        },
+      );
+      assert.equal(yield* workspacePreparesOf(fresh!.id), 1);
+    }).pipe(Effect.provide(Layer.merge(layerTest, layerWorktreeVolume(volume, reservedWorktrees))));
+  },
+);
+
+it.effect(
+  "a person's message after a held worktree launch was cancelled starts at once in its worktree, without its memory wait",
+  () =>
+    Effect.gen(function* () {
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const name = "person-after-cancel";
+      const { childThreadId, held } = yield* delegateHeld(name, {
+        memory: true,
+        workspace: worktreeSetup,
+      });
+      yield* orchestrator.dispatch({
+        type: "queued-run.cancel",
+        commandId: CommandId.make(`command:cancel:${name}`),
+        threadId: childThreadId,
+        runId: held.id,
+      });
+
+      yield* orchestrator.dispatch({
+        type: "message.dispatch",
+        commandId: CommandId.make(`command:person:${name}`),
+        threadId: childThreadId,
+        messageId: MessageId.make(`message:person:${name}`),
+        text: "Go ahead",
+        attachments: [],
+        dispatchMode: { type: "start_immediately" },
+        createdBy: "user",
+        creationSource: "web",
+        modelSelection,
+      });
+      const started = (yield* runsOf(childThreadId)).find(
+        (run) => run.userMessageId === MessageId.make(`message:person:${name}`),
+      );
+
+      assert.deepEqual(
+        {
+          status: started?.status,
+          workspacePreparation: started?.workspacePreparation,
+          awaitsMemory: orchestrationV2RunAwaitsMemory(started!),
+          prepares: yield* workspacePreparesOf(started!.id),
+        },
+        {
+          status: "preparing",
+          workspacePreparation: worktreeSetup,
+          awaitsMemory: false,
+          prepares: 1,
+        },
+      );
+    }).pipe(Effect.provide(layerTest)),
+);
+
+it.effect(
+  "an agent's resume during an update drain leaves a stopped launch to the repo-cap queue, so the drain's end starts nothing past the cap",
+  () => {
+    const slots = { free: 0 };
+    const attempts: Array<ThreadId | undefined> = [];
+    return Effect.gen(function* () {
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const drain = yield* UpdateDrain.UpdateDrain;
+      const name = "drain-resumed-launch";
+      const { childThreadId, held } = yield* delegateHeld(name, { memory: false });
+      const runOf = runsOf(childThreadId).pipe(
+        Effect.map((runs) => runs.find((run) => run.id === held.id)),
+      );
+      yield* orchestrator.dispatch({
+        type: "thread.stop",
+        commandId: CommandId.make(`command:stop:${name}`),
+        threadId: childThreadId,
+      });
+      yield* SubscriptionRef.update(drain, (state) => ({ ...state, holders: state.holders + 1 }));
+      yield* orchestrator.dispatch({
+        type: "queue.resume",
+        commandId: CommandId.make(`command:resume:${name}`),
+        threadId: childThreadId,
+        respectRepoCapHold: true,
+      });
+
+      yield* SubscriptionRef.update(drain, (state) => ({ ...state, holders: state.holders - 1 }));
+      yield* orchestrator.resumeQueuedRuns;
+      const afterDrain = yield* runOf;
+      const queue = yield* RepoCapWakeQueue.make;
+      yield* queue.queueChanged;
+      const whileFull = yield* runOf;
+      slots.free = 1;
+      yield* queue.queueChanged;
+      const admitted = yield* runOf;
+
+      assert.deepEqual(
+        {
+          status: afterDrain?.status,
+          heldByRepoCap: afterDrain?.queueHeldByRepoCap,
+          whileFull: whileFull?.status,
+        },
+        { status: "queued", heldByRepoCap: true, whileFull: "queued" },
+      );
+      assert.notEqual(admitted?.status, "queued");
+      assert.deepEqual({ attempts: attempts.length, free: slots.free }, { attempts: 2, free: 0 });
+    }).pipe(Effect.provide(Layer.merge(layerTest, layerAdmission(slots, attempts))));
+  },
+);
+
+const startedRuns = (threadId: ThreadId) =>
+  runsOf(threadId).pipe(
+    Effect.map((runs) =>
+      runs.filter((run) => run.status !== "queued" && run.status !== "cancelled"),
+    ),
+  );
+
+const stopThread = Effect.fn("test.repoCapWakeQueue.stopThread")(function* (
+  threadId: ThreadId,
+  name: string,
+) {
+  const orchestrator = yield* Orchestrator.OrchestratorV2;
+  yield* orchestrator.dispatch({
+    type: "thread.stop",
+    commandId: CommandId.make(`command:stop:${name}`),
+    threadId,
+  });
+});
+
+const cancelQueuedRun = Effect.fn("test.repoCapWakeQueue.cancelQueuedRun")(function* (
+  threadId: ThreadId,
+  runId: RunId,
+  name: string,
+) {
+  const orchestrator = yield* Orchestrator.OrchestratorV2;
+  yield* orchestrator.dispatch({
+    type: "queued-run.cancel",
+    commandId: CommandId.make(`command:cancel:${name}`),
+    threadId,
+    runId,
+  });
+});
+
+it.effect.each([
+  { by: "a workflow's", change: "held", workflow: true },
+  { by: "the server's", change: "held", workflow: false },
+  { by: "a workflow's", change: "stopped", workflow: true },
+  { by: "the server's", change: "cancelled", workflow: false },
+] as const)(
+  "$by message to a launch the cap $change waits in its line and starts once a slot frees",
+  ({ change, workflow }) => {
+    const slots = { free: 0 };
+    const attempts: Array<ThreadId | undefined> = [];
+    return Effect.gen(function* () {
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const name = `launch-${change}-${workflow ? "workflow" : "server"}`;
+      const { childThreadId, held } = yield* delegateHeld(name, { memory: false });
+      if (change === "stopped") yield* stopThread(childThreadId, name);
+      if (change === "cancelled") yield* cancelQueuedRun(childThreadId, held.id, name);
+      const messageId = MessageId.make(`message:${name}:next`);
+      yield* orchestrator.dispatch({
+        type: "message.dispatch",
+        commandId: CommandId.make(`command:msg:${name}:next`),
+        threadId: childThreadId,
+        messageId,
+        text: "Next round",
+        attachments: [],
+        // A workflow's next round, as its agent threads send it, or the server's own message.
+        ...(workflow
+          ? {
+              dispatchMode: { type: "queue_after_active" as const },
+              explicitQueue: true as const,
+              createdBy: "system" as const,
+            }
+          : { dispatchMode: { type: "start_immediately" as const }, createdBy: "agent" as const }),
+        creationSource: "server",
+        modelSelection,
+      });
+      const sent = (yield* runsOf(childThreadId)).find((run) => run.userMessageId === messageId);
+      const queue = yield* RepoCapWakeQueue.make;
+      yield* queue.queueChanged;
+      const whileFull = yield* startedRuns(childThreadId);
+      slots.free = 1;
+      yield* queue.queueChanged;
+
+      assert.deepEqual(
+        { status: sent?.status, heldByRepoCap: sent?.queueHeldByRepoCap, whileFull },
+        { status: "queued", heldByRepoCap: true, whileFull: [] },
+      );
+      assert.deepEqual(
+        (yield* startedRuns(childThreadId)).map((run) => run.id),
+        [change === "held" ? held.id : sent!.id],
+      );
+    }).pipe(Effect.provide(Layer.merge(layerTest, layerAdmission(slots, attempts))));
+  },
+);
+
+it.effect(
+  "a launch the cap held holds no repository slot once its only message is cancelled, until a person starts it",
+  () =>
+    Effect.gen(function* () {
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const projections = yield* ProjectionStore.ProjectionStoreV2;
+      const name = "cancelled-launch-slot";
+      const threadId = yield* createIdleThread(name, `/worktrees/${name}`);
+      const [held] = yield* agentSend(threadId, name, true);
+      const holdsSlot = projections
+        .getRepoCapacityWorktrees()
+        .pipe(Effect.map((rows) => rows.some((row) => row.threadId === threadId)));
+      const whileHeld = yield* holdsSlot;
+
+      yield* cancelQueuedRun(threadId, held!.id, name);
+      const afterCancel = yield* holdsSlot;
+      yield* orchestrator.dispatch({
+        type: "message.dispatch",
+        commandId: CommandId.make(`command:person:${name}`),
+        threadId,
+        messageId: MessageId.make(`message:person:${name}`),
+        text: "Go ahead",
+        attachments: [],
+        dispatchMode: { type: "start_immediately" },
+        createdBy: "user",
+        creationSource: "web",
+        modelSelection,
+      });
+
+      assert.deepEqual(
+        { whileHeld, afterCancel, afterPersonStart: yield* holdsSlot },
+        { whileHeld: false, afterCancel: false, afterPersonStart: true },
+      );
+    }).pipe(Effect.provide(layerTest)),
+);
+
+/**
+ * Update drains of each kind, outermost first. Per docs/internals/server-updates.md ("Update drain
+ * barrier"), a drain reads who started a run from its message, so an agent's held launch counts as
+ * automatic and waits out even an automatic update's drain, though a person started it.
+ */
+const drainKinds = [
+  { drain: "an automatic update's drain", holds: ["automatic"] },
+  { drain: "a manual update's drain", holds: ["everything"] },
+  { drain: "a manual drain inside an automatic one", holds: ["automatic", "everything"] },
+] as const;
+
+const takeDrains = Effect.fn("test.repoCapWakeQueue.takeDrains")(function* (
+  holds: ReadonlyArray<UpdateDrain.DrainHolds>,
+) {
+  return yield* Effect.forEach(holds, (kind) =>
+    Effect.gen(function* () {
+      const scope = yield* Scope.make();
+      yield* UpdateDrain.drainUntilClosed(kind).pipe(Scope.provide(scope));
+      return scope;
+    }),
+  );
+});
+
+/** Ends the innermost drain left, then starts what that end lets start, as the drain watchers do. */
+const endInnermostDrain = Effect.fn("test.repoCapWakeQueue.endInnermostDrain")(function* (
+  drains: Array<Scope.Closeable>,
+) {
+  const orchestrator = yield* Orchestrator.OrchestratorV2;
+  yield* Scope.close(drains.pop()!, Exit.void);
+  yield* orchestrator.resumeQueuedRuns;
+});
+
+it.effect.each(
+  drainKinds.flatMap((kind) => [
+    { ...kind, start: "Send now on its second message", sendNow: true },
+    { ...kind, start: "resume", sendNow: false },
+  ]),
+)(
+  "a person's $start of a held launch during $drain keeps their start: that message starts at the drain's end, past a full cap",
+  ({ holds, sendNow }) => {
+    const slots = { free: 0 };
+    const attempts: Array<ThreadId | undefined> = [];
+    return Effect.gen(function* () {
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const name = `person-drain-${holds.join("-")}-${sendNow ? "send-now" : "resume"}`;
+      const { childThreadId, held } = yield* delegateHeld(name, { memory: true });
+      const [second] = yield* agentSend(childThreadId, `${name}-next`, false);
+      const picked = sendNow ? second!.id : held.id;
+      const drains = yield* takeDrains(holds);
+      yield* orchestrator.dispatch(
+        sendNow
+          ? {
+              type: "queued-run.start",
+              commandId: CommandId.make(`command:send-now:${name}`),
+              threadId: childThreadId,
+              runId: picked,
+            }
+          : {
+              type: "queue.resume",
+              commandId: CommandId.make(`command:resume:${name}`),
+              threadId: childThreadId,
+            },
+      );
+      const waiting = Effect.gen(function* () {
+        const runs = yield* runsOf(childThreadId);
+        return {
+          started: (yield* startedRuns(childThreadId)).length,
+          personStarts: runs
+            .filter((run) => run.status === "queued" && run.repoCapStartedByPerson === true)
+            .map((run) => run.id),
         };
-        if (slots.free <= 0) return { admitted: false as const, decision };
-        slots.free -= 1;
-        return { admitted: true as const, decision, value: yield* use(decision) };
+      });
+      const whileDraining: Array<{ started: number; personStarts: Array<RunId> }> = [];
+      while (drains.length > 0) {
+        whileDraining.push(yield* waiting);
+        yield* endInnermostDrain(drains);
+      }
+      const started = yield* startedRuns(childThreadId);
+
+      assert.deepEqual(
+        whileDraining,
+        holds.map(() => ({ started: 0, personStarts: [picked] })),
+      );
+      assert.deepEqual(
+        started.map((run) => run.id),
+        [picked],
+      );
+      assert.deepEqual(
+        {
+          awaitsMemory: orchestrationV2RunAwaitsMemory(started[0]!),
+          personStart: started[0]?.repoCapStartedByPerson,
+          capAsked: attempts.length,
+        },
+        { awaitsMemory: false, personStart: undefined, capAsked: 0 },
+      );
+    }).pipe(Effect.provide(Layer.merge(layerTest, layerAdmission(slots, attempts))));
+  },
+);
+
+it.effect.each(
+  drainKinds.flatMap((kind) => [
+    { ...kind, change: "Stop", stop: true },
+    { ...kind, change: "cancelling the message they picked", stop: false },
+  ]),
+)(
+  "after $change during $drain, a person's start it put off is gone: an agent's fresh send waits for a slot at the drain's end",
+  ({ holds, stop }) => {
+    const slots = { free: 0 };
+    const attempts: Array<ThreadId | undefined> = [];
+    return Effect.gen(function* () {
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const name = `stale-person-start-${holds.join("-")}-${stop ? "stop" : "cancel"}`;
+      const { childThreadId } = yield* delegateHeld(name, { memory: false });
+      const [second] = yield* agentSend(childThreadId, `${name}-next`, false);
+      const drains = yield* takeDrains(holds);
+      yield* orchestrator.dispatch({
+        type: "queued-run.start",
+        commandId: CommandId.make(`command:send-now:${name}`),
+        threadId: childThreadId,
+        runId: second!.id,
+      });
+      if (stop) yield* stopThread(childThreadId, name);
+      else yield* cancelQueuedRun(childThreadId, second!.id, name);
+      const [fresh] = yield* agentSend(childThreadId, `${name}-fresh`, false);
+
+      while (drains.length > 0) yield* endInnermostDrain(drains);
+      const queue = yield* RepoCapWakeQueue.make;
+      yield* queue.queueChanged;
+      const runs = yield* runsOf(childThreadId);
+      const afterDrain = {
+        started: (yield* startedRuns(childThreadId)).length,
+        freshHeldByRepoCap: runs.find((run) => run.id === fresh!.id)?.queueHeldByRepoCap,
+        waitingPersonStarts: runs.filter(
+          (run) => run.status === "queued" && run.repoCapStartedByPerson === true,
+        ).length,
+      };
+      slots.free = 1;
+      yield* queue.queueChanged;
+
+      assert.deepEqual(afterDrain, {
+        started: 0,
+        freshHeldByRepoCap: true,
+        waitingPersonStarts: 0,
+      });
+      assert.lengthOf(yield* startedRuns(childThreadId), 1);
+    }).pipe(Effect.provide(Layer.merge(layerTest, layerAdmission(slots, attempts))));
+  },
+);
+
+it.effect(
+  "after Stop, an agent's Send now on a held launch's second message keeps its pick: the repo-cap queue starts that one",
+  () => {
+    const slots = { free: 0 };
+    const attempts: Array<ThreadId | undefined> = [];
+    return Effect.gen(function* () {
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const name = "agent-send-now-pick";
+      const { childThreadId, held } = yield* delegateHeld(name, { memory: false });
+      const [second] = yield* agentSend(childThreadId, `${name}-next`, false);
+      yield* stopThread(childThreadId, name);
+      yield* orchestrator.dispatch({
+        type: "queued-run.start",
+        commandId: CommandId.make(`command:send-now:${name}`),
+        threadId: childThreadId,
+        runId: second!.id,
+        respectRepoCapHold: true,
+      });
+      const afterSendNow = yield* startedRuns(childThreadId);
+      const queue = yield* RepoCapWakeQueue.make;
+      slots.free = 1;
+
+      yield* queue.queueChanged;
+      const runs = yield* runsOf(childThreadId);
+
+      assert.deepEqual(afterSendNow, []);
+      assert.deepEqual(
+        {
+          started: (yield* startedRuns(childThreadId)).map((run) => run.id),
+          first: runs.find((run) => run.id === held.id)?.status,
+        },
+        { started: [second!.id], first: "queued" },
+      );
+    }).pipe(Effect.provide(Layer.merge(layerTest, layerAdmission(slots, attempts))));
+  },
+);
+
+it.effect.each([
+  { change: "moved ahead of it", reorder: true },
+  { change: "left after it was cancelled", reorder: false },
+] as const)(
+  "a follow-up $change starts a held worktree delegation in a new worktree, reserved as one",
+  ({ reorder }) => {
+    const reservedWorktrees: Array<boolean> = [];
+    return Effect.gen(function* () {
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const name = `worktree-follow-up-${reorder ? "moved" : "cancelled"}`;
+      const { childThreadId, held } = yield* delegateHeld(name, {
+        memory: false,
+        workspace: worktreeSetup,
+      });
+      const [followUp] = yield* agentSend(childThreadId, `${name}-next`, false);
+      yield* orchestrator.dispatch(
+        reorder
+          ? {
+              type: "queued-run.reorder",
+              commandId: CommandId.make(`command:reorder:${name}`),
+              threadId: childThreadId,
+              runId: followUp!.id,
+              beforeRunId: held.id,
+            }
+          : {
+              type: "queued-run.cancel",
+              commandId: CommandId.make(`command:cancel:${name}`),
+              threadId: childThreadId,
+              runId: held.id,
+            },
+      );
+      const queue = yield* RepoCapWakeQueue.make;
+
+      yield* queue.queueChanged;
+      const started = (yield* runsOf(childThreadId)).find((run) => run.id === followUp!.id);
+      const prepares = yield* workspacePreparesOf(followUp!.id);
+
+      assert.equal(held.workspacePreparation?.type, "worktree");
+      assert.notEqual(started?.status, "queued");
+      assert.deepEqual(
+        { workspacePreparation: started?.workspacePreparation, prepares, reservedWorktrees },
+        { workspacePreparation: held.workspacePreparation, prepares: 1, reservedWorktrees: [true] },
+      );
+    }).pipe(
+      Effect.provide(
+        Layer.merge(layerTest, layerWorktreeVolume({ full: false }, reservedWorktrees)),
+      ),
+    );
+  },
+);
+
+const SHARED_CHECKOUT = "/worktrees/shared-checkout";
+const sharedRepository: RepositoryIdentity = {
+  canonicalKey: "github.com/gigazoro/codeship",
+  locator: {
+    source: "git-remote",
+    remoteName: "origin",
+    remoteUrl: "https://github.com/gigazoro/codeship.git",
+  },
+};
+const sharedProject = (id: ProjectId): Project => ({
+  id,
+  title: id,
+  workspaceRoot: `/workspace/${id}`,
+  repositoryIdentity: sharedRepository,
+  faviconPath: null,
+  defaultModelSelection: null,
+  defaultThreadEnvMode: null,
+  projectIcon: null,
+  scripts: [],
+  pinnedAt: null,
+  archivedAt: null,
+  createdAt: "2026-12-20T00:00:00Z",
+  updatedAt: "2026-12-20T00:00:00Z",
+  deletedAt: null,
+});
+
+/**
+ * The real admission and slot count over this file's store, at a cap of one, where the shared
+ * checkout holds another thread's unmerged commits for every thread that works in it.
+ */
+const layerCountedAdmission = RepoConcurrencyAdmission.layerLive({ limit: 1 }).pipe(
+  Layer.provide(
+    Layer.mergeAll(
+      Layer.succeed(HostProcess.Platform, "linux" as NodeJS.Platform),
+      MemoryAdmission.layerTest(),
+      Layer.succeed(HostResources.WorkspaceStatFs, async () => ({
+        blocks: 2 ** 31,
+        bsize: 1,
+        bavail: 2 ** 30,
+      })),
+      Layer.mock(ProjectService.ProjectService)({
+        getWithRepositoryIdentity: (id) => Effect.succeedSome(sharedProject(id)),
       }),
+      Layer.mock(ProjectEnrichmentService.ProjectEnrichmentService)({
+        readRepositoryIdentity: () => Effect.succeed(sharedRepository),
+      }),
+      Layer.succeed(RepoWorktreeCapacity.RepoWorktreeCapacity, {
+        read: ({ cwd }) =>
+          Effect.succeed(cwd === SHARED_CHECKOUT ? RepoWorktreeCapacity.UNMERGED : null),
+      }),
+    ),
+  ),
+  Layer.provideMerge(layerTest),
+);
+
+it.effect.each([
+  { entry: "an agent's send to a thread made in it, as create_threads or a launch", memory: false },
+  { entry: "a task delegated into it that waits for memory", memory: true },
+] as const)(
+  "in a checkout another thread's changes fill, $entry waits held at the cap and starts alone once a slot frees",
+  ({ memory }) =>
+    Effect.gen(function* () {
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const name = memory ? "shared-delegated" : "shared-launched";
+      // Idle, it holds the only slot with the changes it left in the shared checkout.
+      const holder = yield* createIdleThread(`${name}-holder`, SHARED_CHECKOUT);
+      const holdWork = Effect.fn("test.repoCapWakeQueue.holdWork")(function* (which: string) {
+        if (memory) {
+          const { childThreadId, held } = yield* delegateHeld(`${name}-${which}`, {
+            memory,
+            reviewerCheckout: SHARED_CHECKOUT,
+          });
+          return { threadId: childThreadId, runId: held.id };
+        }
+        const threadId = yield* createIdleThread(`${name}-${which}`, SHARED_CHECKOUT);
+        const [held] = yield* agentSend(threadId, `${name}-${which}`, true);
+        return { threadId, runId: held!.id };
+      });
+      const first = yield* holdWork("first");
+      yield* TestClock.adjust("1 millis");
+      const second = yield* holdWork("second");
+      const runOf = (work: typeof first) =>
+        runsOf(work.threadId).pipe(Effect.map((runs) => runs.find((run) => run.id === work.runId)));
+      const stillHeld = Effect.forEach([first, second], (work) =>
+        runOf(work).pipe(Effect.map((run) => run?.queueHeldByRepoCap === true)),
+      );
+      const queue = yield* RepoCapWakeQueue.make;
+      const recheck = Effect.gen(function* () {
+        yield* TestClock.adjust("30 seconds");
+        yield* queue.sweep;
+        return yield* stillHeld;
+      });
+
+      yield* queue.queueChanged;
+      const atCap = [yield* stillHeld, yield* recheck, yield* recheck, yield* recheck];
+      yield* orchestrator.dispatch({
+        type: "thread.archive",
+        commandId: CommandId.make(`command:archive:${name}`),
+        threadId: holder,
+      });
+      yield* queue.queueChanged;
+      const freed = [yield* stillHeld, yield* recheck, yield* recheck];
+      const started = yield* runOf(first);
+      yield* orchestrator.dispatch({
+        type: "message.dispatch",
+        commandId: CommandId.make(`command:person:${name}`),
+        threadId: second.threadId,
+        messageId: MessageId.make(`message:person:${name}`),
+        text: "Go ahead",
+        attachments: [],
+        dispatchMode: { type: "queue_after_active" },
+        createdBy: "user",
+        creationSource: "web",
+        modelSelection,
+      });
+      const startedByPerson = yield* runOf(second);
+
+      assert.deepEqual(
+        atCap,
+        Array.from({ length: 4 }, () => [true, true]),
+      );
+      assert.deepEqual(
+        freed,
+        Array.from({ length: 3 }, () => [false, true]),
+      );
+      assert.notEqual(started?.status, "queued");
+      // A delegation the queue admitted waits for the memory queue, and keeps its slot meanwhile.
+      assert.equal(orchestrationV2RunAwaitsMemory(started!), memory);
+      assert.notEqual(startedByPerson?.status, "queued");
+      assert.isUndefined(startedByPerson?.queueHeldByRepoCap);
+    }).pipe(Effect.provide(layerCountedAdmission), withIsolatedMachineChecks),
+);
+
+/** `layerFreeSlots`, noting which thread each reservation woke. */
+const layerAdmission = (slots: { free: number }, attempts: Array<ThreadId | undefined>) =>
+  RepoConcurrencyAdmissionTestkit.layerFreeSlots(slots, (input) => {
+    attempts.push(input.wakeThreadId);
   });
 
 it.effect(
@@ -1144,7 +2157,7 @@ it.effect.each([false, true])(
     Effect.gen(function* () {
       const orchestrator = yield* Orchestrator.OrchestratorV2;
       const projections = yield* ProjectionStore.ProjectionStoreV2;
-      const threadId = yield* createIdleThread(
+      const threadId = yield* createStartedThread(
         `provider-fail-${reordered}`,
         "/tmp/worktree-provider-fail",
       );
@@ -1426,7 +2439,7 @@ it.effect(
       const orchestrator = yield* Orchestrator.OrchestratorV2;
       const projections = yield* ProjectionStore.ProjectionStoreV2;
       // worktreePath is null, so failing a worktree-preparation run leaves worktreeMissing = true.
-      const threadId = yield* createIdleThread("worktree-fail", null);
+      const threadId = yield* createStartedThread("worktree-fail", null);
       const [held] = yield* agentSend(threadId, "worktree-fail-r2", true);
       assert.equal(held?.queueHeldByRepoCap, true);
 
@@ -1560,7 +2573,7 @@ it.effect(
     return Effect.gen(function* () {
       const orchestrator = yield* Orchestrator.OrchestratorV2;
       const drain = yield* UpdateDrain.UpdateDrain;
-      const busyThread = yield* createIdleThread("busy-skip");
+      const busyThread = yield* createStartedThread("busy-skip");
       yield* agentSend(busyThread, "busy-held", true);
       yield* orchestrator.dispatch({
         type: "message.dispatch",
@@ -1762,7 +2775,7 @@ it.effect(
     Effect.gen(function* () {
       const orchestrator = yield* Orchestrator.OrchestratorV2;
       const projections = yield* ProjectionStore.ProjectionStoreV2;
-      const threadId = yield* createIdleThread("settle-only-fail", "/tmp/worktree-settle-only");
+      const threadId = yield* createStartedThread("settle-only-fail", "/tmp/worktree-settle-only");
       const [held] = yield* agentSend(threadId, "settle-only-held", true);
       yield* orchestrator.dispatch({
         type: "message.dispatch",
@@ -1878,7 +2891,10 @@ it.effect(
     Effect.gen(function* () {
       const orchestrator = yield* Orchestrator.OrchestratorV2;
       const projections = yield* ProjectionStore.ProjectionStoreV2;
-      const threadId = yield* createIdleThread("stale-retry-poison", "/tmp/worktree-stale-retry");
+      const threadId = yield* createStartedThread(
+        "stale-retry-poison",
+        "/tmp/worktree-stale-retry",
+      );
       const [held] = yield* agentSend(threadId, "stale-retry-held", true);
       assert.equal(held?.queueHeldByRepoCap, true);
 
@@ -1958,7 +2974,7 @@ it.effect(
   () =>
     Effect.gen(function* () {
       const orchestrator = yield* Orchestrator.OrchestratorV2;
-      const threadId = yield* createIdleThread("stale-retry-worktree", null);
+      const threadId = yield* createStartedThread("stale-retry-worktree", null);
       const [held] = yield* agentSend(threadId, "stale-wt-held", true);
       assert.equal(held?.queueHeldByRepoCap, true);
 
@@ -2163,108 +3179,6 @@ it.effect(
     }).pipe(Effect.provide(Layer.merge(layerTest, perRepoAdmission)));
   },
 );
-
-const writeCompletedRun = (input: {
-  readonly threadId: ThreadId;
-  readonly runId: RunId;
-  readonly ordinal: number;
-  readonly text: string;
-}) =>
-  Effect.gen(function* () {
-    const eventSink = yield* EventSink.EventSinkV2;
-    const now = yield* DateTime.now;
-    const messageId = MessageId.make(`${input.runId}:message`);
-    const providerThreadId = ProviderThreadId.make(`${input.runId}:provider-thread`);
-    yield* eventSink.write({
-      events: [
-        {
-          id: EventId.make(`${input.runId}:provider-thread`),
-          type: "provider-thread.updated",
-          threadId: input.threadId,
-          providerInstanceId: instanceId,
-          occurredAt: now,
-          payload: {
-            id: providerThreadId,
-            driver,
-            providerInstanceId: instanceId,
-            providerSessionId: null,
-            appThreadId: input.threadId,
-            ownerNodeId: null,
-            nativeThreadRef: {
-              driver,
-              nativeId: `${input.runId}:native`,
-              strength: "strong" as const,
-            },
-            nativeConversationHeadRef: null,
-            status: "idle" as const,
-            firstRunOrdinal: input.ordinal,
-            lastRunOrdinal: input.ordinal,
-            handoffIds: [],
-            forkedFrom: null,
-            createdAt: now,
-            updatedAt: now,
-          },
-        },
-        {
-          id: EventId.make(`${input.runId}:created`),
-          type: "run.created",
-          threadId: input.threadId,
-          runId: input.runId,
-          providerInstanceId: instanceId,
-          occurredAt: now,
-          payload: {
-            id: input.runId,
-            threadId: input.threadId,
-            ordinal: input.ordinal,
-            providerInstanceId: instanceId,
-            modelSelection,
-            providerThreadId,
-            userMessageId: messageId,
-            rootNodeId: null,
-            activeAttemptId: null,
-            status: "completed" as const,
-            queuePosition: null,
-            requestedAt: now,
-            startedAt: now,
-            completedAt: now,
-            checkpointId: null,
-            contextHandoffId: null,
-          },
-        },
-        {
-          id: EventId.make(`${input.runId}:turn-item`),
-          type: "turn-item.updated",
-          threadId: input.threadId,
-          runId: input.runId,
-          providerInstanceId: instanceId,
-          occurredAt: now,
-          payload: {
-            id: TurnItemId.make(`${input.runId}:user-item`),
-            threadId: input.threadId,
-            runId: input.runId,
-            nodeId: null,
-            providerThreadId,
-            providerTurnId: null,
-            nativeItemRef: null,
-            parentItemId: null,
-            ordinal: input.ordinal * 100,
-            status: "completed" as const,
-            title: null,
-            startedAt: now,
-            completedAt: now,
-            updatedAt: now,
-            type: "user_message" as const,
-            messageId,
-            inputIntent: "turn_start" as const,
-            text: input.text,
-            attachments: [],
-            createdBy: "user" as const,
-            creationSource: "web" as const,
-          },
-        },
-      ],
-    });
-  });
 
 it.effect(
   "an idle thread with a pending merge-back waits held at a full cap and consumes the transfer once on admission",

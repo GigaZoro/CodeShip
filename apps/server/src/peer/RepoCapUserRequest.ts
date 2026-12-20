@@ -1,5 +1,4 @@
 import type { ProjectId, RunId, ThreadId } from "@t3tools/contracts/baseSchemas";
-import type { OrchestratorMcpFailure } from "@t3tools/contracts/orchestratorMcp";
 import type {
   OrchestrationV2ConversationMessage,
   OrchestrationV2ThreadShell,
@@ -74,67 +73,70 @@ export const isUserRequestedLaunch = Effect.fn("RepoCapUserRequest.isUserRequest
 );
 
 /**
- * Runs `use` in a repository slot. At a full cap it runs `use("user_requested")` instead when the
- * caller's turn `runId` is a person's request, and fails with the cap otherwise.
+ * Runs `use` in a repository slot. At a full cap a person's request (`runId`) runs
+ * `use("user_requested")`; an agent's start runs `hold(reason)`, which must leave its first run
+ * held (`holdForRepoCap`) for the repo-cap queue. Without `hold`, or when main is red, it fails.
  */
-export const withRepoSlotOrUserRequest = <A, E, R>(input: {
-  readonly admission: Option.Option<RepoConcurrencyAdmission.RepoConcurrencyAdmission["Service"]>;
-  readonly projections: Option.Option<ProjectionStore.ProjectionStoreV2["Service"]>;
-  readonly projectId: ProjectId;
-  readonly requestedCount?: number;
-  readonly delegatingThreadId?: ThreadId;
-  /** The chat that becomes implementation work, admitted where it is counted. */
-  readonly wakeThreadId?: ThreadId;
-  /** The woken chat leaves a passive intent, so it takes a slot it does not hold yet. */
-  readonly wakeLeavesPassiveIntent?: boolean;
-  /** The checkout the new work runs in, when it is not its project's root. */
-  readonly checkoutPath?: string | null;
-  readonly createsWorktree?: boolean;
-  readonly caller: ShellOrigin | undefined;
-  readonly runId: RunId | null;
-  readonly use: (
-    bypass: "user_requested" | undefined,
-    decision?: RepoConcurrencyAdmission.RepoConcurrencyDecision,
-  ) => Effect.Effect<A, E, R>;
-}): Effect.Effect<A, E | OrchestratorMcpFailure, R> =>
-  Effect.suspend(() => {
-    // Only the admission's own refusal falls back; a cap failure from inside `use` is its own.
-    let admitted = false;
-    return RepoConcurrencyAdmission.withRepoConcurrencySlot({
-      admission: input.admission,
-      projectId: input.projectId,
-      ...(input.requestedCount === undefined ? {} : { requestedCount: input.requestedCount }),
-      ...(input.delegatingThreadId === undefined
-        ? {}
-        : { delegatingThreadId: input.delegatingThreadId }),
-      ...(input.wakeThreadId === undefined ? {} : { wakeThreadId: input.wakeThreadId }),
-      ...(input.wakeLeavesPassiveIntent === true ? { wakeLeavesPassiveIntent: true } : {}),
-      ...(input.checkoutPath == null ? {} : { checkoutPath: input.checkoutPath }),
-      ...(input.createsWorktree ? { createsWorktree: true } : {}),
-      use: (decision) => {
-        admitted = true;
-        return input.use(undefined, decision);
+export const withRepoSlotOrUserRequest = Effect.fn("RepoCapUserRequest.withRepoSlotOrUserRequest")(
+  function* <A, E, R>(input: {
+    readonly admission: Option.Option<RepoConcurrencyAdmission.RepoConcurrencyAdmission["Service"]>;
+    readonly projections: Option.Option<ProjectionStore.ProjectionStoreV2["Service"]>;
+    readonly projectId: ProjectId;
+    readonly requestedCount?: number;
+    readonly delegatingThreadId?: ThreadId;
+    /** The chat that becomes implementation work, admitted where it is counted. */
+    readonly wakeThreadId?: ThreadId;
+    /** The woken chat leaves a passive intent, so it takes a slot it does not hold yet. */
+    readonly wakeLeavesPassiveIntent?: boolean;
+    /** The checkout the new work runs in, when it is not its project's root. */
+    readonly checkoutPath?: string | null;
+    readonly createsWorktree?: boolean;
+    readonly caller: ShellOrigin | undefined;
+    readonly runId: RunId | null;
+    readonly use: (
+      bypass: "user_requested" | undefined,
+      decision?: RepoConcurrencyAdmission.RepoConcurrencyDecision,
+    ) => Effect.Effect<A, E, R>;
+    readonly hold?: (reason: string) => Effect.Effect<A, E, R>;
+  }) {
+    if (Option.isNone(input.admission)) return yield* input.use(undefined);
+    const reserved = yield* input.admission.value.withReservation(
+      {
+        projectId: input.projectId,
+        ...(input.requestedCount === undefined ? {} : { requestedCount: input.requestedCount }),
+        ...(input.delegatingThreadId === undefined
+          ? {}
+          : { delegatingThreadId: input.delegatingThreadId }),
+        ...(input.wakeThreadId === undefined ? {} : { wakeThreadId: input.wakeThreadId }),
+        ...(input.wakeLeavesPassiveIntent === true ? { wakeLeavesPassiveIntent: true } : {}),
+        ...(input.checkoutPath == null ? {} : { checkoutPath: input.checkoutPath }),
+        ...(input.createsWorktree ? { createsWorktree: true } : {}),
       },
-    }).pipe(
-      Effect.catchIf(
-        (error): error is OrchestratorMcpFailure =>
-          !admitted && RepoConcurrencyAdmission.isRepoCapacityFull(error),
-        (full) =>
-          Effect.gen(function* () {
-            const requested =
-              input.caller !== undefined &&
-              (yield* isUserRequestedLaunch(input.projections, input.caller, input.runId));
-            if (!requested) return yield* full;
-            return yield* RepoConcurrencyAdmission.withRepoConcurrencySlot({
-              admission: input.admission,
-              projectId: input.projectId,
-              ...(input.requestedCount === undefined
-                ? {}
-                : { requestedCount: input.requestedCount }),
-              exempt: true,
-              use: () => input.use("user_requested"),
-            });
-          }),
-      ),
+      (decision) => input.use(undefined, decision),
     );
-  });
+    if (reserved.admitted) return reserved.value;
+    const full = RepoConcurrencyAdmission.formatRepoConcurrencyFailure(reserved.decision);
+    if (full.code !== "repo_capacity_full") return yield* full;
+    if (
+      input.caller !== undefined &&
+      (yield* isUserRequestedLaunch(input.projections, input.caller, input.runId))
+    ) {
+      return yield* RepoConcurrencyAdmission.withRepoConcurrencySlot({
+        admission: input.admission,
+        projectId: input.projectId,
+        ...(input.requestedCount === undefined ? {} : { requestedCount: input.requestedCount }),
+        exempt: true,
+        use: () => input.use("user_requested"),
+      });
+    }
+    if (
+      input.hold === undefined ||
+      !RepoConcurrencyAdmission.holdsAgentStartAtCap(reserved.decision)
+    ) {
+      return yield* full;
+    }
+    return yield* input.hold(
+      RepoConcurrencyAdmission.formatRepoCapHeldStartReason(reserved.decision),
+    );
+  },
+);

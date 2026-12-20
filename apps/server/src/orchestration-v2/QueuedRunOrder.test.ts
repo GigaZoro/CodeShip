@@ -1,7 +1,14 @@
 import * as DateTime from "effect/DateTime";
 import { describe, expect, it } from "vite-plus/test";
 
-import { queuedRunsInDeliveryOrder } from "./QueuedRunOrder.ts";
+import {
+  awaitsRepoCapLaunch,
+  pendingMemoryWait,
+  pendingWorkspacePreparation,
+  queuedRunsInDeliveryOrder,
+  withPendingMemoryWait,
+  withPendingWorkspacePreparation,
+} from "./QueuedRunOrder.ts";
 
 const at = (time: string) => DateTime.makeUnsafe(`2026-01-01T${time}Z`);
 const delegatedCompletion = {
@@ -61,5 +68,90 @@ describe("queued run delivery order", () => {
       "run:old",
       "run:later-completion",
     ]);
+  });
+});
+
+describe("pending workspace preparation", () => {
+  const worktree = { type: "worktree", baseRef: "main" };
+  const first = {
+    id: "run:first",
+    status: "queued",
+    startedAt: null,
+    workspacePreparation: worktree,
+  };
+  const next = { id: "run:next", status: "queued", startedAt: null };
+
+  it.each([
+    { first: "still waits", status: "queued" },
+    { first: "was cancelled", status: "cancelled" },
+  ])(
+    "passes to a later message of a thread that never started when the first $first",
+    ({ status }) => {
+      const runs = [{ ...first, status }, next] as never;
+
+      expect(withPendingWorkspacePreparation(runs, next as never).workspacePreparation).toEqual(
+        worktree,
+      );
+    },
+  );
+
+  it("is gone once the thread has started, which made the workspace", () => {
+    const runs = [
+      { ...next, status: "completed", startedAt: at("10:00:00") },
+      { ...first, status: "queued" },
+    ] as never;
+
+    expect(pendingWorkspacePreparation(runs)).toBeUndefined();
+    expect(
+      withPendingWorkspacePreparation(runs, first as never).workspacePreparation,
+    ).toBeUndefined();
+  });
+});
+
+describe("pending launch", () => {
+  const waiting = { requestedAt: at("10:00:00") };
+  const launch = {
+    id: "run:launch",
+    status: "queued",
+    startedAt: null,
+    repoCapLaunch: true,
+    memoryAdmission: waiting,
+  };
+  const next = { id: "run:next", status: "queued", startedAt: null };
+
+  it.each([
+    { launch: "is stopped and waits held", status: "queued" },
+    { launch: "was cancelled", status: "cancelled" },
+  ])(
+    "keeps the slot and memory wait for the next message while the launch $launch",
+    ({ status }) => {
+      const runs = [{ ...launch, status }, next] as never;
+
+      expect({
+        awaitsSlot: awaitsRepoCapLaunch(runs),
+        memory: withPendingMemoryWait(runs, next as never).memoryAdmission,
+      }).toEqual({ awaitsSlot: true, memory: waiting });
+    },
+  );
+
+  it("ends with the thread's first start", () => {
+    const runs = [
+      { ...next, status: "completed", startedAt: at("10:01:00") },
+      { ...launch, status: "cancelled" },
+    ] as never;
+
+    expect({ awaitsSlot: awaitsRepoCapLaunch(runs), memory: pendingMemoryWait(runs) }).toEqual({
+      awaitsSlot: false,
+      memory: undefined,
+    });
+  });
+
+  it("drops a memory wait that memory already admitted", () => {
+    const runs = [
+      { ...launch, memoryAdmission: { ...waiting, admittedAt: at("10:00:30") } },
+      next,
+    ] as never;
+
+    expect(pendingMemoryWait(runs)).toBeUndefined();
   });
 });
