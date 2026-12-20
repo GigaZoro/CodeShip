@@ -1780,7 +1780,7 @@ const attachRunningTurn = (threadId: ThreadId, run: OrchestrationV2Run) =>
     return { now, providerSession, providerThread, providerTurn, steerTurn };
   });
 
-const recoveryProviders = (now: DateTime.Utc) =>
+const recoveryProviders = (now: DateTime.Utc, verifyAlternate = true) =>
   [modelSelection.instanceId, alternateInstanceId].map((instanceId): ServerProvider => ({
     instanceId,
     driver,
@@ -1788,7 +1788,10 @@ const recoveryProviders = (now: DateTime.Utc) =>
     installed: true,
     version: null,
     status: "ready",
-    auth: { status: "authenticated" },
+    auth: {
+      status: "authenticated",
+      ...(verifyAlternate || instanceId !== alternateInstanceId ? { funding: "included" } : {}),
+    },
     checkedAt: DateTime.formatIso(now),
     models: [{ slug: modelSelection.model, name: "GPT", isCustom: false, capabilities: null }],
     slashCommands: [],
@@ -1806,6 +1809,10 @@ for (const scenario of [
   "switch-off",
   "near-reset",
   "repo-cap-no-room",
+  "repo-cap-no-funding",
+  "repo-cap-auto-move",
+  "repo-cap-auto-unreadable",
+  "repo-cap-auto-unreadable-limits",
   "repo-cap-disabled",
   "after-reset",
   "cancel-before-reset",
@@ -1827,6 +1834,9 @@ for (const scenario of [
   "null-reset-after-work-six-hours",
   "released-run-fails-again",
 ] as const) {
+  const auto = scenario.startsWith("repo-cap-auto-");
+  const threadId = ThreadId.make(`queue-recovery-${scenario}`);
+  const unavailable = Effect.fail(new ProjectionStore.ProjectionStoreReadError({ threadId }));
   const recordedLimits = new Map<ProviderInstanceId, ProjectionStore.RecordedUsageLimit[]>();
   const queueRouting = accountRoutingLayer.pipe(
     Layer.provide(
@@ -1837,10 +1847,17 @@ for (const scenario of [
           providerInstances: { [alternateInstanceId]: { driver, enabled: true } },
         }).pipe(Layer.orDie),
         Layer.mock(ProviderRegistry.ProviderRegistry)({
-          getProviders: Effect.map(DateTime.now, recoveryProviders),
+          getProviders: Effect.map(DateTime.now, (now) =>
+            recoveryProviders(now, scenario !== "repo-cap-no-funding"),
+          ),
         }),
         Layer.mock(ProjectionStore.ProjectionStoreV2)({
-          getUsageLimitedProviderInstances: () => Effect.succeed(recordedLimits),
+          getUsageLimitedProviderInstances: () =>
+            scenario === "repo-cap-auto-unreadable-limits"
+              ? unavailable
+              : Effect.succeed(recordedLimits),
+          getAutoRoutingConstraints: () =>
+            scenario === "repo-cap-auto-unreadable" ? unavailable : Effect.undefined,
         }),
         Layer.mock(ProviderMcp.ProviderMcp)({
           listLoaded: () => Effect.succeedNone,
@@ -1861,7 +1878,6 @@ for (const scenario of [
             scenario !== "repo-cap-disabled" && scenario !== "restart-disabled",
           providerInstances: { [alternateInstanceId]: { driver, enabled: true } },
         });
-        const threadId = ThreadId.make(`queue-recovery-${scenario}`);
         yield* seedProject({
           projectId: ProjectId.make(`${threadId}:project`),
           title: "Checkout",
@@ -1877,7 +1893,7 @@ for (const scenario of [
           creationSource: "web",
           projectId: ProjectId.make(`${threadId}:project`),
           title: "Limited queue",
-          modelSelection,
+          modelSelection: auto ? { ...modelSelection, quotaAwareAuto: true } : modelSelection,
           runtimeMode: "full-access",
           interactionMode: "default",
           branch: null,
@@ -1896,6 +1912,12 @@ for (const scenario of [
             createdBy: "user",
             creationSource: "web",
             modelSelection,
+            ...(auto
+              ? {
+                  requestedModelSelection: { ...modelSelection, quotaAwareAuto: true },
+                  autoRoute: autoDecision,
+                }
+              : {}),
             dispatchMode: { type: index === 0 ? "start_immediately" : "queue_after_active" },
           });
         }
@@ -2340,8 +2362,23 @@ for (const scenario of [
           assert.deepEqual(after.thread.modelSelection, modelSelection);
           return;
         }
-        if (scenario === "repo-cap-no-room") {
+        if (scenario === "repo-cap-auto-move") {
+          // The account changed after enqueue. Its predecessor's decision cannot fund it.
+          assert.equal(initial.thread.autoRouteOwnerRunId, active.id);
+          assert.isUndefined(queued.autoRoute);
           assert.equal(started?.status, "queued");
+          assert.isTrue(started?.queueNeedsAutoRoute);
+          assert.isUndefined(started?.autoRoute);
+          assert.equal(started?.providerInstanceId, alternateInstanceId);
+          return;
+        }
+        if (
+          scenario === "repo-cap-no-room" ||
+          scenario === "repo-cap-no-funding" ||
+          scenario.startsWith("repo-cap-auto-unreadable")
+        ) {
+          assert.equal(started?.status, "queued");
+          assert.equal(started?.providerInstanceId, modelSelection.instanceId);
           assert.isTrue(started?.queueHeldByRepoCap);
           return;
         }

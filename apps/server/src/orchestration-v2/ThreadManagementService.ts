@@ -1514,7 +1514,9 @@ const make = Effect.gen(function* () {
             // for a different selection explicitly.
             const { requiredOptions: _priorOptions, ...baseDestination } = destination;
             // A later turn of the same work names no constraints of its own.
-            const routingConstraints = input.routingConstraints ?? checked.routingConstraints;
+            const routingConstraints =
+              input.routingConstraints ??
+              (checked.kind === "reroute" ? checked.routingConstraints : undefined);
             const rerouteOptions =
               command.requestedModelSelection !== undefined
                 ? command.requestedModelSelection.options

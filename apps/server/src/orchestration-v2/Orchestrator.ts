@@ -1891,6 +1891,21 @@ function resolvedThreadModelSelection(
   return resolveStartedAutoSelection(projection, projection.thread.modelSelection);
 }
 
+function queuedRunKeepsAuto(
+  thread: OrchestrationV2AppThread,
+  run: OrchestrationV2Run,
+  message: OrchestrationV2ConversationMessage | undefined,
+): boolean {
+  return (
+    run.autoRoute !== undefined ||
+    run.queueNeedsAutoRoute === true ||
+    run.modelSelection.quotaAwareAuto === true ||
+    (threadIsAuto(thread) &&
+      (followsCurrentConversation(message) ||
+        modelSelectionsEqual(thread.modelSelection, run.modelSelection)))
+  );
+}
+
 function queuedRunModelSelection(
   projection: Pick<OrchestrationV2ThreadProjection, "thread" | "messages" | "runs">,
   run: OrchestrationV2Run,
@@ -4070,6 +4085,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         )
           // A zero-work refusal can age out of recovery without a thread event.
           return switching ? yield* quotaWait : undefined;
+        // A queued turn can inherit the thread's decision. Check that before a move changes
+        // the selection and drops the previous account's decision.
+        const originalAuto = queuedRunKeepsAuto(projection.thread, originalRun, storedMessage);
         let nextRun = originalRun;
         // Both ordinary starts and repo-cap admissions reach this point under the thread lock.
         // Buffered notifications and linked seats belong to their original provider.
@@ -4089,9 +4107,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             discoverMcpSignIns: false,
             queue: {
               threadLimited,
-              auto:
-                threadIsAuto(projection.thread) &&
-                (originalRun.autoRoute !== undefined || followsCurrentConversation(storedMessage)),
+              auto: originalAuto,
               runtimeMode: projection.thread.runtimeMode,
               sameDriverOnly: projection.thread.reviewAssignment !== undefined,
               runId: originalRun.id,
@@ -4132,13 +4148,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             turnItemRunIds: newerRunIds,
           })).turnItems.length > 0;
         const ordinal = startedAhead ? nextRunOrdinal(projection) : queuedRun.ordinal;
-        const queuedKeepAuto =
-          queuedRun.autoRoute !== undefined ||
-          queuedRun.queueNeedsAutoRoute === true ||
-          queuedRun.modelSelection.quotaAwareAuto === true ||
-          (threadIsAuto(projection.thread) &&
-            (followsCurrentConversation(queuedMessage) ||
-              modelSelectionsEqual(projection.thread.modelSelection, queuedRun.modelSelection)));
+        const queuedKeepAuto = wake
+          ? queuedRunKeepsAuto(projection.thread, queuedRun, queuedMessage)
+          : originalAuto;
         // A queued edit or a change of owner can invalidate an earlier decision. Keep
         // the message intact. No registry lookup or provider call belongs in this lock.
         if (

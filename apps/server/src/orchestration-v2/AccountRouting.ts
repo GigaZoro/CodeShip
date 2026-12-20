@@ -102,6 +102,7 @@ import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
 import * as Stream from "effect/Stream";
 
+import { autoProbeFailureReason } from "../provider/autoProbe.ts";
 import * as ProviderMcp from "../provider/ProviderMcp.ts";
 import * as ProviderRegistry from "../provider/ProviderRegistry.ts";
 import { forkParked } from "../serverActivation.ts";
@@ -214,7 +215,10 @@ export function recordedUsageLimitEnd(
 }
 
 /** Only a later reading of the same funding source can release a refusal. */
-export function refusalHolds(provider: ServerProvider, refusal: ProjectionStore.RecordedUsageLimit) {
+export function refusalHolds(
+  provider: ServerProvider,
+  refusal: ProjectionStore.RecordedUsageLimit,
+) {
   if (refusal.apiCredit) {
     const credit = provider.payPerUse;
     return (
@@ -1638,14 +1642,15 @@ export function autoLimitFailoverTarget(
     ),
   };
   const original = canonicalModel(current, input.selection.model);
-  const alternatives = input.queue && !input.queue.auto
-    ? []
-    : driverFailoverModels(
-        input.settings,
-        input.providers,
-        current.driver,
-        input.routingConstraints,
-      ).filter((profile) => canonicalModel(current, profile.model) !== original);
+  const alternatives =
+    input.queue && !input.queue.auto
+      ? []
+      : driverFailoverModels(
+          input.settings,
+          input.providers,
+          current.driver,
+          input.routingConstraints,
+        ).filter((profile) => canonicalModel(current, profile.model) !== original);
   let plan: { readonly selection: ModelSelection; readonly tierDistance: number } | undefined;
   let credit: ModelSelection | undefined;
   for (const profile of [input.selection, ...alternatives]) {
@@ -1655,7 +1660,7 @@ export function autoLimitFailoverTarget(
         ...input,
         driver: current.driver,
         model: profile.model,
-        automatic: !sameModel,
+        automatic: input.queue?.auto !== false,
       },
       sameModel ? observe : undefined,
     );
@@ -2736,7 +2741,7 @@ export const layer = Layer.effect(
           ),
         ),
     );
-    // Limits only steer and warn; a failed read leaves every account usable.
+    // Advisory reads may omit the limits. Automatic admission reads the projection directly.
     const readLimits = (now: DateTime.Utc, providers: ReadonlyArray<ServerProvider>) =>
       projections.getUsageLimitedProviderInstances(now, runLiftsScope(providers)).pipe(
         Effect.catchCause((cause) =>
@@ -3614,17 +3619,20 @@ export const layer = Layer.effect(
           }
           const routingConstraints =
             input.queue?.auto && input.requesterThreadId !== undefined
-              ? yield* projections.getAutoRoutingConstraints(
-                  input.requesterThreadId,
-                  input.queue.runId,
-                )
+              ? yield* projections
+                  .getAutoRoutingConstraints(input.requesterThreadId, input.queue.runId)
+                  .pipe(Effect.mapError(() => "routing_constraints" as const))
               : input.routingConstraints;
           const context = {
             ...input,
             routingConstraints,
             settings,
             providers,
-            recordedLimits: yield* readLimits(now, providers),
+            recordedLimits: input.queue
+              ? yield* projections
+                  .getUsageLimitedProviderInstances(now, runLiftsScope(providers))
+                  .pipe(Effect.mapError(() => "usage_history" as const))
+              : yield* readLimits(now, providers),
             nowMs: DateTime.toEpochMillis(now),
             creditAccess: yield* readCreditAccess(settings, providers, input.requesterThreadId),
           };
@@ -3647,14 +3655,25 @@ export const layer = Layer.effect(
           });
           return failoverLimitedLaunch({ ...context, mcpSignInsNeeded });
         },
-        // Without routing the launch still runs on its own account.
+        // A queue admission may be retried. A failed read is not evidence that its account recovered.
         (effect, input) =>
           effect.pipe(
-            Effect.catchCause((cause) =>
-              Effect.logWarning("orchestration-v2.account-routing.launch-failed", { cause }).pipe(
-                Effect.as({ selection: input.selection, failover: null } satisfies LaunchRoute),
-              ),
-            ),
+            Effect.catchCause((cause) => {
+              if (Cause.hasInterruptsOnly(cause)) return Effect.interrupt;
+              const failure = Cause.squash(cause);
+              return Effect.logWarning("orchestration-v2.account-routing.launch-failed", {
+                reason:
+                  failure === "routing_constraints" || failure === "usage_history"
+                    ? failure
+                    : autoProbeFailureReason(cause),
+              }).pipe(
+                Effect.as({
+                  selection: input.selection,
+                  failover: null,
+                  ...(input.queue ? { queueBlocked: true as const } : {}),
+                } satisfies LaunchRoute),
+              );
+            }),
           ),
       ),
       routeStartedAuto: Effect.fn("AccountRouting.routeStartedAuto")(
@@ -3671,7 +3690,11 @@ export const layer = Layer.effect(
             nowMs,
             creditAccess: yield* readCreditAccess(settings, providers, input.requesterThreadId),
           };
-          const mcpSignInsNeeded = yield* readMcpSignIns(mcp, { ...context, mode: "loaded", automatic: true });
+          const mcpSignInsNeeded = yield* readMcpSignIns(mcp, {
+            ...context,
+            mode: "loaded",
+            automatic: true,
+          });
           const route = startedAutoRoute({ ...context, mcpSignInsNeeded });
           if (route.kind !== "reroute" || input.requesterThreadId === undefined) return route;
           const routingConstraints = yield* projections.getAutoRoutingConstraints(

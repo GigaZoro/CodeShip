@@ -5647,12 +5647,12 @@ it.layer(
               {
                 instanceId: selectedInstanceId,
                 reason: "refresh failed",
-                cause: expect.stringContaining("simulated refresh failure"),
+                cause: "defect",
               },
               {
                 instanceId: selectedInstanceId,
                 reason: "refresh timed out",
-                cause: expect.any(String),
+                cause: "timeout",
               },
             ]);
 

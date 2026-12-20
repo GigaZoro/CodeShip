@@ -412,6 +412,7 @@ describe("limitFailoverCommand", () => {
           models: [model("gpt-6.3-astra", "GPT-6.3 Astra")],
         }),
         provider("claudeAgent", {
+          auth: { status: "authenticated", funding: "included" },
           models: [
             model("claude-opus-5-5", "Claude Opus 5.5"),
             model("claude-sonnet-5-5", "Claude Sonnet 5.5"),

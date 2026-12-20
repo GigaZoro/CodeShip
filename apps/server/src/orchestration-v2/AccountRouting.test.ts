@@ -6833,12 +6833,14 @@ describe("startedAutoRoute and autoLimitFailoverTarget", () => {
       ...autoOpusModels,
       ...listed("claude-sonnet-5-5", "claude-fable-5-2", "claude-haiku-5-5"),
     ];
-    const limitedCodex = provider(codexId, {
+    const planAccount = (id: ProviderInstanceId, overrides: Partial<ServerProvider>) =>
+      provider(id, { auth: { status: "authenticated", funding: "included" }, ...overrides });
+    const limitedCodex = planAccount(codexId, {
       driver: codex,
       models: listed("gpt-6.2-astra", "gpt-6.2-sol"),
       usageLimits: limitedReading,
     });
-    const claudeAccount = provider(primary, {
+    const claudeAccount = planAccount(primary, {
       models: claudeModels,
       usageLimits: healthyReading,
     });
@@ -6864,6 +6866,12 @@ describe("startedAutoRoute and autoLimitFailoverTarget", () => {
       return target && [target.instanceId, target.model];
     };
 
+    it("rejects the requested tier without included funding, even with a healthy quota reading", () => {
+      const unverified = provider(primary, { models: claudeModels, usageLimits: healthyReading });
+      const input = chat([limitedCodex, unverified], "gpt-6.2-astra");
+      assert.isUndefined(moved(input, { capabilityTier: "standard" }));
+    });
+
     it.each<[AutoRoutingConstraints | undefined, string]>([
       [undefined, "claude-opus-5-5"],
       [{ excludeVendorFamily: "openai" }, "claude-opus-5-5"],
@@ -6881,12 +6889,15 @@ describe("startedAutoRoute and autoLimitFailoverTarget", () => {
     });
 
     it("picks the provider with the nearest tier, and its own provider when both are as near", () => {
-      const carbon = provider(antigravityId, {
+      const carbon = planAccount(antigravityId, {
         driver: antigravity,
         models: listed("gemini-4-carbon"),
         usageLimits: healthyReading,
       });
-      const opusOnly = provider(primary, { models: autoOpusModels, usageLimits: healthyReading });
+      const opusOnly = planAccount(primary, {
+        models: autoOpusModels,
+        usageLimits: healthyReading,
+      });
       const standard = { capabilityTier: "standard" } as const;
       assert.deepEqual(moved(chat([limitedCodex, opusOnly, carbon], "gpt-6.2-astra"), standard), [
         antigravityId,
@@ -6894,7 +6905,7 @@ describe("startedAutoRoute and autoLimitFailoverTarget", () => {
       ]);
 
       // Only Sonnet is out of usage, so the same account still has Haiku and Opus.
-      const sonnetLimited = provider(primary, {
+      const sonnetLimited = planAccount(primary, {
         models: claudeModels,
         usageLimits: {
           ...healthyReading,
@@ -6910,7 +6921,7 @@ describe("startedAutoRoute and autoLimitFailoverTarget", () => {
       });
       const started = (...others: ReadonlyArray<ServerProvider>) =>
         chat([sonnetLimited, ...others], "claude-sonnet-5-5");
-      const sol = provider(codexId, {
+      const sol = planAccount(codexId, {
         driver: codex,
         models: listed("gpt-6.2-sol"),
         usageLimits: healthyReading,
@@ -6922,10 +6933,10 @@ describe("startedAutoRoute and autoLimitFailoverTarget", () => {
     it("waits instead of moving, or waking, for a model below the floor", () => {
       const deep = { capabilityTier: "deep", minTier: "deep" } as const;
       const below = { models: listed("claude-sonnet-5-5", "claude-haiku-5-5") };
-      const healthy = provider(primary, { ...below, usageLimits: healthyReading });
+      const healthy = planAccount(primary, { ...below, usageLimits: healthyReading });
       assert.isUndefined(moved(chat([limitedCodex, healthy], "gpt-6.2-astra"), deep));
 
-      const limited = provider(primary, { ...below, usageLimits: limitedReading });
+      const limited = planAccount(primary, { ...below, usageLimits: limitedReading });
       const waiting = chat([limitedCodex, limited], "gpt-6.2-astra");
       const wakeAt = (routingConstraints: AutoRoutingConstraints) =>
         nextAutoFailoverRoomAt({ ...waiting, routingConstraints });
@@ -6948,7 +6959,7 @@ describe("startedAutoRoute and autoLimitFailoverTarget", () => {
         usageLimits: typeof healthyReading,
         models: ReadonlyArray<ServerProvider["models"][number]>,
       ) =>
-        provider(instanceId, {
+        planAccount(instanceId, {
           driver: antigravity,
           models: [...models],
           // Antigravity reads an untagged window as no meter of its models.
@@ -6970,7 +6981,7 @@ describe("startedAutoRoute and autoLimitFailoverTarget", () => {
           // Without thinking levels, Neon is no Auto profile, so failover falls back to the default.
           ...listed("gemini-4-neon"),
         ]);
-      const astraOnly = provider(codexId, {
+      const astraOnly = planAccount(codexId, {
         driver: codex,
         models: listed("gpt-6.2-astra"),
         usageLimits: limitedReading,
@@ -6995,9 +7006,22 @@ describe("startedAutoRoute and autoLimitFailoverTarget", () => {
 
       it.each(asked)("never moves a chat there from its own provider (%o)", (constraints) => {
         const limited = orchestratorDefault(antigravityId, limitedReading);
-        const spare = orchestratorDefault(spareId, healthyReading);
+        // No same-model sibling: the only alternative would be a meta-orchestrator.
+        const spare = account(spareId, healthyReading, [byDefault("gemini-pro-orchestrator")]);
         assert.isUndefined(moved(chat([limited, spare], "gemini-4-neon"), constraints));
       });
+
+      it.each(asked)(
+        "keeps the requested single-agent model on a verified sibling (%o)",
+        (constraints) => {
+          const limited = orchestratorDefault(antigravityId, limitedReading);
+          const spare = orchestratorDefault(spareId, healthyReading);
+          assert.deepEqual(moved(chat([limited, spare], "gemini-4-neon"), constraints), [
+            spareId,
+            "gemini-4-neon",
+          ]);
+        },
+      );
 
       it.each(asked)("never wakes a waiting chat for it (%o)", (constraints) => {
         const limited = orchestratorDefault(antigravityId, limitedReading);
@@ -7031,6 +7055,7 @@ describe("startedAutoRoute and autoLimitFailoverTarget", () => {
         it.each(asked)("never moves a chat to it from its own provider (%o)", (constraints) => {
           const providers = [neonAccount(limitedReading), namedNeon(healthyReading)];
           assert.isUndefined(moved(chat(providers, "gemini-exp"), constraints));
+          assert.isUndefined(moved(chat(providers, "gemini-4-neon"), constraints));
         });
 
         it.each(asked)("never wakes a waiting chat for its reset (%o)", (constraints) => {

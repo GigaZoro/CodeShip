@@ -21,7 +21,7 @@ import * as DateTime from "effect/DateTime";
 import * as Duration from "effect/Duration";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
-import { recoverAutoProbe } from "./autoProbe.ts";
+import { autoProbeFailureReason, recoverAutoProbe } from "./autoProbe.ts";
 import * as Equal from "effect/Equal";
 import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
@@ -838,10 +838,12 @@ export const layer = Layer.effect(
       fingerprint: string,
     ) {
       if (!instance.enabled || !instance.confirmCredentialOwner) return false;
-      const confirmed = yield* instance.confirmCredentialOwner(fingerprint).pipe(
-        Effect.timeout("8 seconds"),
-        Effect.catchCause(recoverAutoProbe("credential_owner", false)),
-      );
+      const confirmed = yield* instance
+        .confirmCredentialOwner(fingerprint)
+        .pipe(
+          Effect.timeout("8 seconds"),
+          Effect.catchCause(recoverAutoProbe("credential_owner", false)),
+        );
       return confirmed && (yield* isCurrentInstance(instance));
     });
 
@@ -2157,7 +2159,13 @@ export const layer = Layer.effect(
           const fresh = yield* source.refresh.pipe(
             Effect.flatMap((row) => correlateSnapshotWithSource(source, row)),
             Effect.timeout(AUTO_START_ACCOUNT_TIMEOUT),
-            Effect.catchCause(recoverAutoProbe("active_account", null)),
+            Effect.catchCause((cause) => {
+              if (Cause.hasInterruptsOnly(cause)) return Effect.interrupt;
+              const reason = autoProbeFailureReason(cause);
+              return unobserved(reason === "timeout" ? "refresh timed out" : "refresh failed", {
+                cause: reason,
+              });
+            }),
           );
           if (fresh === null) return null;
           if (!(yield* isCurrentInstance(instance)))
