@@ -546,6 +546,19 @@ it.each(["light", "dark"] as const)(
   },
 );
 
+it("offers ? for keys to screen readers too while the keyboard is in the box", async () => {
+  await using screen = await render(
+    <Harness box={{ waiting: numbered("Waiting", 2), maxHeight: 480 }} />,
+    { router: "/" },
+  );
+  (screen.getByRole("treeitem", { name: "Waiting 1" }).element() as HTMLElement).focus();
+  await userEvent.keyboard("j");
+  const cue = screen.getByText("? for keys");
+  await expect.element(cue).toBeVisible();
+  expect(cue.element().closest("[aria-hidden]")).toBeNull();
+  expect(await axeViolations(screen.container)).toEqual([]);
+});
+
 it("closes the key list once focus moves out of the box", async () => {
   await using screen = await render(
     <>

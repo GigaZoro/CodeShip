@@ -385,7 +385,6 @@ function TriageKeys(props: { shown: boolean }) {
   return (
     <>
       <span
-        aria-hidden
         hidden={props.shown}
         className="pointer-events-none invisible absolute bottom-0 left-1/2 z-10 -translate-x-1/2 translate-y-1/2 rounded-full border bg-sidebar px-1.5 text-2xs leading-3.5 text-muted-foreground group-has-[:focus-visible]/needs-you:visible"
       >
