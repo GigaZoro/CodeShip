@@ -25,7 +25,10 @@ import {
   mapRemoteEnvironmentError,
   proofKeyLostError,
 } from "../connection/errors.ts";
-import { DpopConnectionCredential } from "../connection/catalog.ts";
+import {
+  DpopConnectionCredential,
+  dpopCredentialProofKeyThumbprint,
+} from "../connection/catalog.ts";
 import * as ConnectionCredentialStore from "../connection/credentialStore.ts";
 import {
   ConnectionBlockedError,
@@ -581,20 +584,16 @@ export const make = Effect.gen(function* () {
       }
       const thumbprint = yield* proofKeyThumbprint;
       const credential = stored.value;
-      if (
-        credential._tag === "DpopConnectionCredential" &&
-        credential.proofKeyThumbprint !== undefined &&
-        credential.proofKeyThumbprint !== thumbprint
-      ) {
+      const boundThumbprint =
+        credential._tag === "DpopConnectionCredential"
+          ? dpopCredentialProofKeyThumbprint(credential)
+          : undefined;
+      if (boundThumbprint !== undefined && boundThumbprint !== thumbprint) {
         yield* Effect.annotateCurrentSpan({ "connection.proof_key": "lost" });
         yield* warnProofKeyLost(connectionId, "saved-thumbprint");
         return yield* proofKeyLostError();
       }
-      if (
-        credential._tag === "DpopConnectionCredential" &&
-        credential.proofKeyThumbprint === thumbprint
-      )
-        warnedLostKeys.delete(connectionId);
+      if (boundThumbprint === thumbprint) warnedLostKeys.delete(connectionId);
       return { credential, thumbprint };
     },
   );

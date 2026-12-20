@@ -397,7 +397,10 @@ function carriesTokenInClear(
   if (profile?._tag !== "BearerConnectionProfile" || profile.authorization === "t3-connect") {
     return false;
   }
-  if ((tailscale ?? profile.network === "tailscale") || !profile.httpBaseUrl.startsWith("http:")) {
+  if (
+    (tailscale ?? connectionRouteKind(route) === "tailnet") ||
+    !profile.httpBaseUrl.startsWith("http:")
+  ) {
     return false;
   }
   return (

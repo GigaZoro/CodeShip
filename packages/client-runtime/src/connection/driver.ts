@@ -158,6 +158,8 @@ export const connectOverRoutes = Effect.fn("ConnectionDriver.connectOverRoutes")
     (transient !== undefined && keyLost !== undefined && transient.reason !== "approval-pending"
       ? proofKeyLostWhileRetrying(keyLost, transient)
       : transient) ??
+    // A proven lost key outranks another route's blocked refusal so recovery and Pair again run.
+    keyLost ??
     blocked ??
     new ConnectionTransientError({
       reason: "endpoint-unavailable",

@@ -569,6 +569,77 @@ describe("RemoteEnvironmentAuthorization", () => {
       }),
     );
 
+    it.effect("detects a lost key without a request from a pre-thumbprint token's jkt claim", () =>
+      Effect.gen(function* () {
+        const payload = Buffer.from(
+          JSON.stringify({
+            v: 1,
+            kind: "session",
+            sid: "session-1",
+            sub: "one-time-token",
+            method: "dpop-access-token",
+            jkt: "thumbprint-1",
+            rnw: 1,
+            iat: 0,
+            exp: 1,
+          }),
+        ).toString("base64url");
+        const legacyCredential = new DpopConnectionCredential({
+          accessToken: `${payload}.signature`,
+          expiresAtEpochMs: 0,
+        });
+        const harness = yield* makeHarness({
+          responses: [],
+          credentials: [["direct-1", legacyCredential]],
+        });
+        yield* Ref.set(harness.thumbprint, "thumbprint-2");
+
+        const failure = yield* authorize.pipe(Effect.flip, Effect.provide(harness.layer));
+
+        expect(failure).toMatchObject(keyLost);
+        expect(harness.fetch.calls).toEqual([]);
+        expect(yield* Ref.get(harness.proofInputs)).toEqual([]);
+      }),
+    );
+
+    it.effect(
+      "renews a pre-thumbprint token whose jkt claim matches this device's current key",
+      () =>
+        Effect.gen(function* () {
+          const payload = Buffer.from(
+            JSON.stringify({
+              v: 1,
+              kind: "session",
+              sid: "session-1",
+              sub: "one-time-token",
+              method: "dpop-access-token",
+              jkt: "thumbprint-1",
+              rnw: 1,
+              iat: 0,
+              exp: 1,
+            }),
+          ).toString("base64url");
+          const legacyCredential = new DpopConnectionCredential({
+            accessToken: `${payload}.signature`,
+            expiresAtEpochMs: 0,
+          });
+          const harness = yield* makeHarness({
+            responses: [accessToken("renewed-direct-token")],
+            credentials: [["direct-1", legacyCredential]],
+          });
+
+          const [authorized, saved] = yield* Effect.all([authorize, stored]).pipe(
+            Effect.provide(harness.layer),
+          );
+
+          expect(authorized.accessToken).toBe("renewed-direct-token");
+          expect(saved).toMatchObject({
+            accessToken: "renewed-direct-token",
+            proofKeyThumbprint: "thumbprint-1",
+          });
+        }),
+    );
+
     it.effect("renews as before while the key is unchanged", () =>
       Effect.gen(function* () {
         const harness = yield* makeHarness({

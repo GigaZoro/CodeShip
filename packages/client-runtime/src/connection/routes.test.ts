@@ -19,6 +19,7 @@ import {
   isNearbyAddress,
   isTailnetOnlyEntry,
   mergeLearnedRoutes,
+  pairedRoutesSharingCredential,
   pendingRouteOrder,
   removedWithRelay,
   routeKeepsItsHost,
@@ -534,5 +535,17 @@ describe("learned routes", () => {
         enabled: true,
       }),
     ).toBe(false);
+  });
+
+  it("shares an HTTPS-paired credential with manually paired MagicDNS HTTP routes but not LAN or generic CGNAT", () => {
+    const magicDnsHttp = direct("magic-http", "http://zoro-vps.tailc07552.ts.net:3773/");
+    const cgnatVpn = direct("vpn-ip", "http://100.96.0.1:3773/");
+    const routes = [PUBLIC, magicDnsHttp, LAN, cgnatVpn];
+
+    expect(
+      pairedRoutesSharingCredential(routes, "public").map((route) =>
+        connectionRouteId(route.target),
+      ),
+    ).toEqual(["magic-http"]);
   });
 });

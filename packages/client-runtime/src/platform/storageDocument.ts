@@ -9,6 +9,7 @@ import {
   type ConnectionRoute,
   ConnectionCredential,
   ConnectionProfile,
+  dpopCredentialProofKeyThumbprint,
 } from "../connection/catalog.ts";
 import { type ConnectionTarget, PersistedConnectionTarget } from "../connection/model.ts";
 import {
@@ -203,8 +204,12 @@ function siblingsBoundToLostKey(
     const saved = credentials.find((value) => value.connectionId === connectionId)?.credential;
     return saved?._tag === "DpopConnectionCredential" ? saved : undefined;
   };
+  const savedThumbprint = (connectionId: string | null) => {
+    const saved = savedDpop(connectionId);
+    return saved === undefined ? undefined : dpopCredentialProofKeyThumbprint(saved);
+  };
   const lost = routes.some((route) => {
-    const key = savedDpop(connectionIdOf(route.target))?.proofKeyThumbprint;
+    const key = savedThumbprint(connectionIdOf(route.target));
     return key !== undefined && key !== newKey;
   });
   if (!lost) return NO_LOST_SIBLINGS;
@@ -213,7 +218,7 @@ function siblingsBoundToLostKey(
     .map((route) => connectionRouteId(route.target))
     .filter((connectionId) => {
       const saved = savedDpop(connectionId);
-      return saved !== undefined && saved.proofKeyThumbprint !== newKey;
+      return saved !== undefined && dpopCredentialProofKeyThumbprint(saved) !== newKey;
     });
   const sharing = new Set(
     pairedRoutesSharingCredential(routes, credentialId).map((route) =>

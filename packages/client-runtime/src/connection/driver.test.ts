@@ -92,6 +92,35 @@ describe("connectOverRoutes", () => {
     }),
   );
 
+  it.effect(
+    "shows a lost proof key over another route's blocked refusal, whichever fails first",
+    () =>
+      Effect.gen(function* () {
+        const refused = new ConnectionBlockedError({
+          reason: "authentication",
+          detail: "The environment credential is invalid.",
+          hop: "server",
+          via: "direct",
+        });
+        const mismatch = new ConnectionBlockedError({
+          reason: "configuration",
+          detail: "Different environment.",
+        });
+        const lost = proofKeyLostError("trace-lost");
+
+        const failures = yield* Effect.forEach(
+          [
+            { "ssh-first": refused, "ssh-second": lost },
+            { "ssh-first": lost, "ssh-second": refused },
+            { "ssh-first": mismatch, "ssh-second": lost },
+          ],
+          failEachRoute,
+        );
+
+        expect(failures).toEqual([lost, lost, lost]);
+      }),
+  );
+
   it.effect("retries an unreachable host as before when no route lost its key", () =>
     Effect.gen(function* () {
       const failure = yield* failEachRoute({ "ssh-first": unreachable, "ssh-second": unreachable });

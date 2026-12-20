@@ -242,7 +242,11 @@ export const make = Effect.gen(function* () {
     names: Effect.Success<typeof discoverNames>,
   ) => {
     if (names === null) return bound;
-    const endpoints = [...bound];
+    // Tailscale Serve intercepts its port on the tailnet interface for HTTPS and refuses plain HTTP.
+    const endpoints =
+      names.servedUrl !== null && config.tailscaleServePort === config.port
+        ? bound.filter((endpoint) => endpoint.kind !== "tailnet")
+        : [...bound];
     // Peers race saved origins, so never offer an HTTP twin of a verified Serve URL.
     if (names.servedUrl !== null) {
       endpoints.push({ kind: "tailnet", httpBaseUrl: names.servedUrl });
