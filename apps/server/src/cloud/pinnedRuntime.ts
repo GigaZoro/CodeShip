@@ -31,13 +31,20 @@ import * as HostProcess from "@t3tools/shared/HostProcess";
 
 import * as ProcessRunner from "../processRunner.ts";
 import { windowsPowerShellPath } from "@t3tools/shared/windowsSystem";
-import { readServiceCurrentVersion, serviceCurrentDir } from "./serviceCurrentRuntime.ts";
+import {
+  readServiceCurrentLinkVersion,
+  readUnitReloadPending,
+  serviceCurrentDir,
+} from "./serviceCurrentRuntime.ts";
 import {
   compareExactServiceVersions,
+  decodeServiceUnit,
   isExactServiceVersion,
   parseServiceState,
+  serviceUnitProgramOf,
   SERVICE_STATE_FILE,
 } from "./serviceProtocol.ts";
+import { acquireServiceSelectionLock } from "./serviceSelectionLock.ts";
 
 const PINNED_RUNTIME_DIR = "runtime";
 const PINNED_RUNTIME_INSTALL_TIMEOUT = Duration.minutes(10);
@@ -1198,10 +1205,25 @@ const expandReferenceTargets = Effect.fn("cloud.pinned_runtime.expand_reference_
   },
 );
 
+const withPruneSelectionLock = <A, E, R>(
+  lockTarget: string,
+  effect: Effect.Effect<A, E, R>,
+): Effect.Effect<Option.Option<A>, E, R> =>
+  Effect.acquireUseRelease(
+    Effect.tryPromise({
+      try: () => acquireServiceSelectionLock(lockTarget),
+      catch: (cause) =>
+        new PinnedRuntimeInstallError({ step: "locking service selection for prune", cause }),
+    }).pipe(Effect.option),
+    (lease) => (Option.isNone(lease) ? Effect.succeedNone : Effect.asSome(effect)),
+    (lease) => (Option.isSome(lease) ? Effect.sync(lease.value) : Effect.void),
+  );
+
 const selectUnusedRuntimes = Effect.fn("cloud.pinned_runtime.select_unused")(function* (input: {
   readonly baseDir: string;
   readonly keep: ReadonlyArray<string>;
   readonly references: ReadonlyArray<string>;
+  readonly unitPath?: string;
 }) {
   const fs = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
@@ -1249,78 +1271,124 @@ const selectUnusedRuntimes = Effect.fn("cloud.pinned_runtime.select_unused")(fun
   }
   if (completed.length === 0) return pruned;
 
-  const keep = new Set(input.keep);
-  // The service unit runs through `runtime/current`; fail closed if the link cannot be inspected.
-  const currentVersion = yield* Effect.tryPromise({
-    try: () => readServiceCurrentVersion(input.baseDir),
-    catch: (cause) =>
-      new PinnedRuntimeInstallError({ step: "reading the stable service launcher link", cause }),
-  }).pipe(Effect.option);
-  if (Option.isNone(currentVersion)) return pruned;
-  if (currentVersion.value !== undefined) keep.add(currentVersion.value);
-  const stateText = yield* fs
-    .readFileString(path.join(input.baseDir, PINNED_RUNTIME_DIR, SERVICE_STATE_FILE))
-    .pipe(
+  const executables = yield* runningExecutables();
+  // Without a process list, a runtime in use would look unused.
+  if (Option.isNone(executables)) return pruned;
+  const launcherTargets = yield* shellLauncherTargets(input.baseDir);
+  const platform = yield* HostProcess.Platform;
+  // Windows paths are case-insensitive, and shims and process lists need not agree on case.
+  const foldCase = (value: string) => (platform === "win32" ? value.toLowerCase() : value);
+  const initialExpanded: Array<string> = [];
+  for (const reference of input.references) {
+    initialExpanded.push(reference);
+    initialExpanded.push(...(yield* expandReferenceTargets(reference)));
+  }
+
+  const statePath = path.join(input.baseDir, PINNED_RUNTIME_DIR, SERVICE_STATE_FILE);
+  // Final reference checks and `.pruned-*` renames run under the cross-process selection leases
+  // in canonical `statePath` -> `unitPath` order so concurrent installs or rollbacks cannot lose
+  // a selected runtime.
+  const validateAndRenameUnderLocks = Effect.gen(function* () {
+    const keep = new Set(input.keep);
+    const currentLinkVersion = yield* Effect.tryPromise({
+      try: () => readServiceCurrentLinkVersion(input.baseDir),
+      catch: (cause) =>
+        new PinnedRuntimeInstallError({ step: "reading the stable service launcher link", cause }),
+    }).pipe(Effect.option);
+    if (Option.isNone(currentLinkVersion)) return;
+    if (currentLinkVersion.value !== undefined) keep.add(currentLinkVersion.value);
+
+    const stateText = yield* fs.readFileString(statePath).pipe(
       Effect.asSome,
       Effect.catch((error) =>
         Effect.succeed(error.reason._tag === "NotFound" ? Option.none<string>() : undefined),
       ),
     );
-  // State this version cannot read may reference runtimes in ways it does not know.
-  if (stateText === undefined) return pruned;
-  if (Option.isSome(stateText)) {
-    const state = parseServiceState(stateText.value);
-    if (state === undefined) return pruned;
-    keep.add(state.activeVersion);
-    if (state.update !== undefined) {
-      // A committed update never returns to the runtime it replaced.
-      if (state.update.status !== "committed") keep.add(state.update.fromVersion);
-      keep.add(state.update.targetVersion);
+    // State this version cannot read may reference runtimes in ways it does not know.
+    if (stateText === undefined) return;
+    if (Option.isSome(stateText)) {
+      const state = parseServiceState(stateText.value);
+      if (state === undefined) return;
+      keep.add(state.activeVersion);
+      if (state.update !== undefined) {
+        // A committed update never returns to the runtime it replaced.
+        if (state.update.status !== "committed") keep.add(state.update.fromVersion);
+        keep.add(state.update.targetVersion);
+      }
     }
-  }
-  const executables = yield* runningExecutables();
-  // Without a process list, a runtime in use would look unused.
-  if (Option.isNone(executables)) return pruned;
-  const platform = yield* HostProcess.Platform;
-  // Windows paths are case-insensitive, and shims and process lists need not agree on case.
-  const foldCase = (value: string) => (platform === "win32" ? value.toLowerCase() : value);
-  const expandedReferences: Array<string> = [];
-  for (const reference of input.references) {
-    expandedReferences.push(reference);
-    expandedReferences.push(...(yield* expandReferenceTargets(reference)));
-  }
-  const references = [
-    executables.value,
-    ...(yield* shellLauncherTargets(input.baseDir)),
-    ...expandedReferences,
-  ].map(foldCase);
-  // Process executables are resolved, so they name the real path of a symlinked T3 home.
-  const realVersionsDir = yield* fs
-    .realPath(versionsDir)
-    .pipe(Effect.orElseSucceed(() => versionsDir));
 
-  for (const version of completed) {
-    const versionDir = path.join(versionsDir, version);
-    const prefixes = [versionDir, path.join(realVersionsDir, version)].map((dir) =>
-      foldCase(dir + path.sep),
-    );
-    if (
-      keep.has(version) ||
-      references.some((reference) => prefixes.some((prefix) => reference.includes(prefix)))
-    ) {
-      continue;
+    const reloadPending = yield* Effect.tryPromise({
+      try: () => readUnitReloadPending(input.baseDir),
+      catch: (cause) =>
+        new PinnedRuntimeInstallError({ step: "reading the service unit reload marker", cause }),
+    }).pipe(Effect.option);
+    if (Option.isNone(reloadPending) || reloadPending.value.suspendPrune) return;
+
+    const lockedExpanded: Array<string> = [...initialExpanded];
+    for (const previousProgram of reloadPending.value.programs) {
+      lockedExpanded.push(previousProgram);
+      lockedExpanded.push(...(yield* expandReferenceTargets(previousProgram)));
     }
-    const target = path.join(versionsDir, `${PINNED_RUNTIME_PRUNED_PREFIX}${version}`);
-    // Renaming first means an interrupted removal never leaves a partial tree that still carries
-    // its sentinel and would pass for a complete install.
-    yield* fs.remove(target, { recursive: true, force: true }).pipe(
-      Effect.andThen(fs.rename(versionDir, target)),
-      Effect.andThen(Effect.sync(() => pruned.add(target))),
-      Effect.catch((cause) =>
-        Effect.logWarning("Could not remove an unused t3 runtime.", { version, cause }),
-      ),
-    );
-  }
+    if (input.unitPath !== undefined) {
+      const unitBytes = yield* fs.readFile(input.unitPath).pipe(
+        Effect.asSome,
+        Effect.catch((error) =>
+          Effect.succeed(error.reason._tag === "NotFound" ? Option.none<Uint8Array>() : undefined),
+        ),
+      );
+      if (unitBytes === undefined) return;
+      if (Option.isSome(unitBytes)) {
+        const program = serviceUnitProgramOf(decodeServiceUnit(unitBytes.value));
+        if (program !== undefined) {
+          lockedExpanded.push(program);
+          lockedExpanded.push(...(yield* expandReferenceTargets(program)));
+        }
+      }
+    }
+
+    const references = [executables.value, ...launcherTargets, ...lockedExpanded].map(foldCase);
+    // Process executables are resolved, so they name the real path of a symlinked T3 home.
+    const realVersionsDir = yield* fs
+      .realPath(versionsDir)
+      .pipe(Effect.orElseSucceed(() => versionsDir));
+
+    for (const version of completed) {
+      const versionDir = path.join(versionsDir, version);
+      const prefixes = [versionDir, path.join(realVersionsDir, version)].map((dir) =>
+        foldCase(dir + path.sep),
+      );
+      if (
+        keep.has(version) ||
+        references.some((reference) => prefixes.some((prefix) => reference.includes(prefix)))
+      ) {
+        continue;
+      }
+      const target = path.join(versionsDir, `${PINNED_RUNTIME_PRUNED_PREFIX}${version}`);
+      // Renaming first means an interrupted removal never leaves a partial tree that still carries
+      // its sentinel and would pass for a complete install.
+      yield* fs.remove(target, { recursive: true, force: true }).pipe(
+        Effect.andThen(fs.rename(versionDir, target)),
+        Effect.andThen(Effect.sync(() => pruned.add(target))),
+        Effect.catch((cause) =>
+          Effect.logWarning("Could not remove an unused t3 runtime.", { version, cause }),
+        ),
+      );
+    }
+  });
+
+  yield* withPruneSelectionLock(
+    statePath,
+    Effect.gen(function* () {
+      const lockUnit =
+        input.unitPath !== undefined &&
+        (yield* fs.exists(input.unitPath).pipe(Effect.orElseSucceed(() => false)));
+      if (lockUnit && input.unitPath !== undefined) {
+        yield* withPruneSelectionLock(input.unitPath, validateAndRenameUnderLocks);
+      } else {
+        yield* validateAndRenameUnderLocks;
+      }
+    }),
+  );
   return pruned;
 });
 
@@ -1333,6 +1401,7 @@ export const prunePinnedRuntimes = Effect.fn("cloud.pinned_runtime.prune")(funct
   readonly baseDir: string;
   readonly keep: ReadonlyArray<string>;
   readonly references?: ReadonlyArray<string>;
+  readonly unitPath?: string;
 }) {
   const fs = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;

@@ -1,44 +1,63 @@
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { expect, it } from "@effect/vitest";
+import { isWindowsHost } from "@t3tools/shared/testing/hostPlatform";
 import { linkDirectory } from "@t3tools/shared/testing/symlinks";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Path from "effect/Path";
+// @effect-diagnostics-next-line nodeBuiltinImport:off -- Injects step-level faults into the standalone Windows FS publication seam.
+import * as NodeFSP from "node:fs/promises";
 
 import {
+  clearUnitReloadPending,
   pointServiceCurrentRuntime,
+  readServiceCurrentLinkVersion,
   readServiceCurrentVersion,
+  readUnitReloadPending,
+  recordUnitReloadPending,
   serviceCurrentDir,
   serviceCurrentEntryPath,
   serviceCurrentTargetVersion,
+  unitReloadPendingPath,
 } from "./serviceCurrentRuntime.ts";
+import { migrateServiceUnitToCurrent } from "./serviceProtocol.ts";
 
 it.layer(NodeServices.layer)("serviceCurrentRuntime", (it) => {
-  it.effect("creates, switches, and reads the stable runtime/current link idempotently", () =>
+  it.effect("creates, switches, and reads the stable runtime/current entry idempotently", () =>
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;
       const path = yield* Path.Path;
       const baseDir = yield* fs.makeTempDirectoryScoped({ prefix: "t3-service-current-" });
+      const entryName = isWindowsHost ? "t3.exe" : "t3";
       for (const version of ["1.0.0", "1.1.0"]) {
         const versionDir = path.join(baseDir, "runtime", "versions", version);
         yield* fs.makeDirectory(versionDir, { recursive: true });
-        yield* fs.writeFileString(path.join(versionDir, "t3"), version);
+        yield* fs.writeFileString(path.join(versionDir, entryName), version);
       }
 
       expect(yield* Effect.promise(() => readServiceCurrentVersion(baseDir))).toBeUndefined();
-      expect(yield* Effect.promise(() => pointServiceCurrentRuntime(baseDir, "1.0.0"))).toBe(true);
+      expect(yield* Effect.promise(() => pointServiceCurrentRuntime(baseDir, "1.0.0"))).toEqual({
+        changed: true,
+        locked: false,
+      });
       expect(yield* Effect.promise(() => readServiceCurrentVersion(baseDir))).toBe("1.0.0");
-      expect(yield* fs.readFileString(path.join(serviceCurrentDir(baseDir, path), "t3"))).toBe(
+      expect(yield* fs.readFileString(path.join(serviceCurrentDir(baseDir, path), entryName))).toBe(
         "1.0.0",
       );
 
       // Re-pointing to the same version is a no-op.
-      expect(yield* Effect.promise(() => pointServiceCurrentRuntime(baseDir, "1.0.0"))).toBe(false);
+      expect(yield* Effect.promise(() => pointServiceCurrentRuntime(baseDir, "1.0.0"))).toEqual({
+        changed: false,
+        locked: false,
+      });
 
       // Switching atomically updates what runtime/current resolves to.
-      expect(yield* Effect.promise(() => pointServiceCurrentRuntime(baseDir, "1.1.0"))).toBe(true);
+      expect(yield* Effect.promise(() => pointServiceCurrentRuntime(baseDir, "1.1.0"))).toEqual({
+        changed: true,
+        locked: false,
+      });
       expect(yield* Effect.promise(() => readServiceCurrentVersion(baseDir))).toBe("1.1.0");
-      expect(yield* fs.readFileString(path.join(serviceCurrentDir(baseDir, path), "t3"))).toBe(
+      expect(yield* fs.readFileString(path.join(serviceCurrentDir(baseDir, path), entryName))).toBe(
         "1.1.0",
       );
 
@@ -53,10 +72,16 @@ it.layer(NodeServices.layer)("serviceCurrentRuntime", (it) => {
       // Still reports the target version even if its version folder was removed.
       yield* fs.remove(path.join(baseDir, "runtime", "versions", "1.1.0"), { recursive: true });
       expect(yield* Effect.promise(() => readServiceCurrentVersion(baseDir))).toBe("1.1.0");
+      if (isWindowsHost) {
+        // On Windows the hardlinked/copied executable remains startable even after versions/1.1.0 is gone.
+        expect(
+          yield* fs.readFileString(path.join(serviceCurrentDir(baseDir, path), entryName)),
+        ).toBe("1.1.0");
+      }
     }),
   );
 
-  it.effect("refuses invalid versions and non-link paths at runtime/current", () =>
+  it.effect("refuses invalid versions and unexpected paths at runtime/current", () =>
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;
       const path = yield* Path.Path;
@@ -69,15 +94,199 @@ it.layer(NodeServices.layer)("serviceCurrentRuntime", (it) => {
       );
 
       const currentDir = serviceCurrentDir(baseDir, path);
-      yield* fs.makeDirectory(currentDir, { recursive: true });
-      yield* fs.writeFileString(path.join(currentDir, "keep"), "data");
+      if (isWindowsHost) {
+        yield* fs.makeDirectory(path.dirname(currentDir), { recursive: true });
+        yield* fs.writeFileString(currentDir, "data");
+        yield* Effect.promise(() =>
+          expect(pointServiceCurrentRuntime(baseDir, "1.0.0")).rejects.toThrow(
+            "Refusing to replace unexpected path",
+          ),
+        );
+        expect(yield* fs.readFileString(currentDir)).toBe("data");
+      } else {
+        yield* fs.makeDirectory(currentDir, { recursive: true });
+        yield* fs.writeFileString(path.join(currentDir, "keep"), "data");
+        yield* Effect.promise(() =>
+          expect(pointServiceCurrentRuntime(baseDir, "1.0.0")).rejects.toThrow(
+            "Refusing to replace non-link path",
+          ),
+        );
+        expect(yield* fs.readFileString(path.join(currentDir, "keep"))).toBe("data");
+      }
+    }),
+  );
+
+  it.effect(
+    "keeps Windows runtime/current/t3.exe continuously present across interruption at every publication step and lock contention",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const baseDir = yield* fs.makeTempDirectoryScoped({ prefix: "t3-win-atomic-current-" });
+        for (const version of ["1.0.0", "1.1.0"]) {
+          const versionDir = path.join(baseDir, "runtime", "versions", version);
+          yield* fs.makeDirectory(versionDir, { recursive: true });
+          yield* fs.writeFileString(path.join(versionDir, "t3.exe"), `exe-${version}`);
+        }
+
+        const currentExe = path.join(serviceCurrentDir(baseDir, path), "t3.exe");
+        const operations: Array<string> = [];
+        expect(
+          yield* Effect.promise(() =>
+            pointServiceCurrentRuntime(baseDir, "1.0.0", {
+              windowsFs: true,
+              targetPlatform: "win32",
+              windowsRenameRetryMs: 0,
+            }),
+          ),
+        ).toEqual({ changed: true, locked: false });
+        expect(yield* fs.readFileString(currentExe)).toBe("exe-1.0.0");
+        expect(
+          yield* Effect.promise(() => readServiceCurrentVersion(baseDir, { windowsFs: true })),
+        ).toBe("1.0.0");
+        expect(
+          yield* Effect.promise(() => readServiceCurrentLinkVersion(baseDir, { windowsFs: true })),
+        ).toBeUndefined();
+
+        // Interrupting at link, copyFile fallback, rename, or .version write never leaves current/t3.exe missing.
+        for (const failAt of ["link-fatal", "copyFile", "rename", "replaceFile"] as const) {
+          const expectedAfterFailure = failAt === "replaceFile" ? "exe-1.1.0" : "exe-1.0.0";
+          if (failAt === "replaceFile") {
+            yield* Effect.promise(() =>
+              pointServiceCurrentRuntime(baseDir, "1.0.0", {
+                windowsFs: true,
+                targetPlatform: "win32",
+                windowsRenameRetryMs: 0,
+              }),
+            );
+          }
+          yield* Effect.promise(() =>
+            expect(
+              pointServiceCurrentRuntime(baseDir, "1.1.0", {
+                windowsFs: true,
+                targetPlatform: "win32",
+                windowsRenameRetryMs: 0,
+                fs: {
+                  link: async (src, dst) => {
+                    operations.push(`link:${failAt}`);
+                    if (failAt === "link-fatal") {
+                      throw Object.assign(new Error("ENOSPC"), { code: "ENOSPC" });
+                    }
+                    if (failAt === "copyFile") {
+                      throw Object.assign(new Error("EXDEV"), { code: "EXDEV" });
+                    }
+                    await NodeFSP.link(src, dst);
+                  },
+                  copyFile: async (src, dst) => {
+                    operations.push(`copyFile:${failAt}`);
+                    if (failAt === "copyFile") throw new Error("interrupted copy");
+                    await NodeFSP.copyFile(src, dst);
+                  },
+                  rename: async (src, dst) => {
+                    operations.push(`rename:${failAt}`);
+                    if (failAt === "rename") throw new Error("interrupted rename");
+                    await NodeFSP.rename(src, dst);
+                  },
+                  replaceFile: async (target, content) => {
+                    operations.push(`replaceFile:${failAt}`);
+                    if (failAt === "replaceFile") throw new Error("interrupted version stamp");
+                    await NodeFSP.writeFile(target, content);
+                  },
+                },
+              }),
+            ).rejects.toThrow(),
+          );
+          expect(yield* fs.exists(currentExe)).toBe(true);
+          expect(yield* fs.readFileString(currentExe)).toBe(expectedAfterFailure);
+        }
+
+        // Reset back to 1.0.0, then verify copyFile fallback + locked EACCES handling.
+        yield* Effect.promise(() =>
+          pointServiceCurrentRuntime(baseDir, "1.0.0", {
+            windowsFs: true,
+            targetPlatform: "win32",
+            windowsRenameRetryMs: 0,
+          }),
+        );
+        const lockError = () => Object.assign(new Error("locked"), { code: "EACCES" });
+        expect(
+          yield* Effect.promise(() =>
+            pointServiceCurrentRuntime(baseDir, "1.1.0", {
+              windowsFs: true,
+              targetPlatform: "win32",
+              allowLocked: true,
+              windowsRenameRetryMs: 0,
+              fs: {
+                rename: async () => {
+                  throw lockError();
+                },
+              },
+            }),
+          ),
+        ).toEqual({ changed: false, locked: true });
+        expect(yield* fs.readFileString(currentExe)).toBe("exe-1.0.0");
+
+        // Copy fallback succeeds when hardlinks are unsupported (EXDEV), and survives removing versions/1.1.0.
+        expect(
+          yield* Effect.promise(() =>
+            pointServiceCurrentRuntime(baseDir, "1.1.0", {
+              windowsFs: true,
+              targetPlatform: "win32",
+              windowsRenameRetryMs: 0,
+              fs: {
+                link: async () => {
+                  throw Object.assign(new Error("EXDEV"), { code: "EXDEV" });
+                },
+              },
+            }),
+          ),
+        ).toEqual({ changed: true, locked: false });
+        yield* fs.remove(path.join(baseDir, "runtime", "versions", "1.1.0"), { recursive: true });
+        expect(yield* fs.readFileString(currentExe)).toBe("exe-1.1.0");
+        expect(operations.length).toBeGreaterThan(0);
+      }),
+  );
+
+  it.effect("merges and fail-closes .unit-reload-pending markers", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const baseDir = yield* fs.makeTempDirectoryScoped({ prefix: "t3-reload-marker-" });
+
+      expect(yield* Effect.promise(() => readUnitReloadPending(baseDir))).toEqual({
+        pending: false,
+        programs: [],
+        suspendPrune: false,
+      });
 
       yield* Effect.promise(() =>
-        expect(pointServiceCurrentRuntime(baseDir, "1.0.0")).rejects.toThrow(
-          "Refusing to replace non-link path",
-        ),
+        recordUnitReloadPending(baseDir, ["/home/me/.t3/runtime/versions/1.0.0/t3"]),
       );
-      expect(yield* fs.readFileString(path.join(currentDir, "keep"))).toBe("data");
+      yield* Effect.promise(() =>
+        recordUnitReloadPending(baseDir, ["/home/me/.t3/runtime/versions/1.1.0/t3"]),
+      );
+      expect(yield* Effect.promise(() => readUnitReloadPending(baseDir))).toEqual({
+        pending: true,
+        programs: [
+          "/home/me/.t3/runtime/versions/1.0.0/t3",
+          "/home/me/.t3/runtime/versions/1.1.0/t3",
+        ],
+        suspendPrune: false,
+      });
+
+      // Empty or unparseable marker fails closed with suspendPrune: true.
+      yield* fs.writeFileString(unitReloadPendingPath(baseDir), "");
+      expect(yield* Effect.promise(() => readUnitReloadPending(baseDir))).toEqual({
+        pending: true,
+        programs: [],
+        suspendPrune: true,
+      });
+
+      yield* Effect.promise(() => clearUnitReloadPending(baseDir));
+      expect(yield* Effect.promise(() => readUnitReloadPending(baseDir))).toEqual({
+        pending: false,
+        programs: [],
+        suspendPrune: false,
+      });
     }),
   );
 
@@ -119,5 +328,72 @@ it.layer(NodeServices.layer)("serviceCurrentRuntime", (it) => {
         true,
       ),
     ).toBe("1.2.3");
+  });
+
+  it("validates executable ownership, argv[0], and exact version before migrating legacy units", () => {
+    const owned = { ownedBaseDirs: ["/home/me/.t3"] };
+
+    // Foreign home must NOT be migrated even though it matches `runtime/versions/1.2.3/t3`.
+    expect(
+      migrateServiceUnitToCurrent(
+        "[Service]\nEnvironment=T3CODE_HOME=/home/me/.t3\nExecStart=/srv/special/runtime/versions/1.2.3/t3 __service-launcher\n",
+        owned,
+      ),
+    ).toBeUndefined();
+
+    // Wrapper binary passing a versioned path as an argument must NOT be migrated.
+    expect(
+      migrateServiceUnitToCurrent(
+        "[Service]\nEnvironment=T3CODE_HOME=/home/me/.t3\nExecStart=/usr/bin/env /home/me/.t3/runtime/versions/1.2.3/t3 __service-launcher\n",
+        owned,
+      ),
+    ).toBeUndefined();
+
+    // Non-exact version directory must NOT be migrated.
+    expect(
+      migrateServiceUnitToCurrent(
+        "[Service]\nEnvironment=T3CODE_HOME=/home/me/.t3\nExecStart=/home/me/.t3/runtime/versions/custom-dev/t3 __service-launcher\n",
+        owned,
+      ),
+    ).toBeUndefined();
+
+    // Validated quoted systemd unit with spaces and % escapes migrates cleanly.
+    const quoted = migrateServiceUnitToCurrent(
+      '[Service]\nEnvironment=T3CODE_HOME="/home/me/T3 100%%"\nExecStart="/home/me/T3 100%%/runtime/versions/1.2.3/t3" __service-launcher\n',
+      { ownedBaseDirs: ["/home/me/T3 100%"] },
+    );
+    expect(quoted).toEqual({
+      contents:
+        '[Service]\nEnvironment=T3CODE_HOME="/home/me/T3 100%%"\nExecStart="/home/me/T3 100%%/runtime/current/t3" __service-launcher\n',
+      fromVersion: "1.2.3",
+      previousProgram: "/home/me/T3 100%/runtime/versions/1.2.3/t3",
+    });
+
+    // Symlinked alias home matches via canonicalizeDir and keeps the unit's alias spelling.
+    const aliased = migrateServiceUnitToCurrent(
+      "[Service]\nEnvironment=T3CODE_HOME=/home/me/alias\nExecStart=/home/me/alias/runtime/versions/1.2.3/t3 __service-launcher\n",
+      {
+        ownedBaseDirs: ["/real/t3"],
+        canonicalizeDir: (dir) => (dir === "/home/me/alias" ? "/real/t3" : dir),
+      },
+    );
+    expect(aliased).toEqual({
+      contents:
+        "[Service]\nEnvironment=T3CODE_HOME=/home/me/alias\nExecStart=/home/me/alias/runtime/current/t3 __service-launcher\n",
+      fromVersion: "1.2.3",
+      previousProgram: "/home/me/alias/runtime/versions/1.2.3/t3",
+    });
+
+    // Windows Task Scheduler XML with & preserves entity escaping.
+    const task = migrateServiceUnitToCurrent(
+      '<Task><Actions><Exec><Arguments>--headless "C:\\Users\\theo\\T3 a&amp;b\\runtime\\versions\\1.2.3\\t3.exe" "__service-launcher" "--base-dir" "C:\\Users\\theo\\T3 a&amp;b"</Arguments></Exec></Actions></Task>',
+      { ownedBaseDirs: ["C:\\Users\\theo\\T3 a&b"] },
+    );
+    expect(task).toEqual({
+      contents:
+        '<Task><Actions><Exec><Arguments>--headless "C:\\Users\\theo\\T3 a&amp;b\\runtime\\current\\t3.exe" "__service-launcher" "--base-dir" "C:\\Users\\theo\\T3 a&amp;b"</Arguments></Exec></Actions></Task>',
+      fromVersion: "1.2.3",
+      previousProgram: "C:\\Users\\theo\\T3 a&b\\runtime\\versions\\1.2.3\\t3.exe",
+    });
   });
 });

@@ -43,13 +43,17 @@ import {
   isUnpublishedRelease,
   pinnedRuntimePaths,
   prunePinnedRuntimes,
+  readRuntimeSentinel,
   repointPinnedRuntimeLaunchers,
 } from "./pinnedRuntime.ts";
 import { bootServiceProgramOf, bootServiceUnitPath } from "./bootService.ts";
+import { reconcileInstalledServiceUnit } from "./serviceCurrentRuntime.ts";
 import { runStagedServicePreflight } from "./servicePreflight.ts";
 import type { SupportedLauncherProtocol } from "./serviceProtocol.ts";
 import * as ServiceLauncherClient from "./serviceLauncherClient.ts";
 import { decodeServiceUnit, isExactServiceVersion } from "./serviceProtocol.ts";
+import { registerServiceTask, serviceTaskName } from "../serviceLauncher.ts";
+import { windowsSystem32Path } from "@t3tools/shared/windowsSystem";
 import * as UpdateDrain from "./updateDrain.ts";
 import * as UpdateReceipts from "./updateReceipts.ts";
 
@@ -152,6 +156,7 @@ export const pruneRuntimesOnStart = Effect.fn("cloud.server_self_update.prune_on
     const removed = yield* prunePinnedRuntimes({
       baseDir: input.baseDir,
       keep: [packageJson.version],
+      ...(unitPath === undefined ? {} : { unitPath }),
       references: Option.toArray(program),
     });
     if (removed.length > 0) {
@@ -160,6 +165,92 @@ export const pruneRuntimesOnStart = Effect.fn("cloud.server_self_update.prune_on
     return removed;
   },
 );
+
+/**
+ * Migrates a legacy version-specific service unit to the stable launcher and refreshes its
+ * manager registration after commit. Reaches new reconciliation logic on the first in-app update
+ * under an older launcher that cannot delegate (such as pre-migration Windows launchers).
+ */
+export const reconcileBootServiceUnitOnStart = Effect.fn(
+  "cloud.server_self_update.reconcile_service_unit",
+)(function* (input: { readonly baseDir: string; readonly version: string }) {
+  const fs = yield* FileSystem.FileSystem;
+  const path = yield* Path.Path;
+  const platform = yield* HostProcess.Platform;
+  const environment = yield* HostProcess.Environment;
+  const runner = yield* ProcessRunner.ProcessRunner;
+  const unitPath = yield* bootServiceUnitPath();
+  if (unitPath === undefined) return;
+  if (!(yield* fs.exists(unitPath).pipe(Effect.orElseSucceed(() => false)))) return;
+
+  const services = yield* Effect.context<never>();
+  const runPromise = Effect.runPromiseWith(services);
+  const runManaged = (command: string, args: ReadonlyArray<string>) =>
+    runPromise(
+      runner.run({ command, args, timeout: Duration.seconds(30) }).pipe(
+        Effect.flatMap((result) =>
+          result.code === 0
+            ? Effect.succeed({ stdout: result.stdout })
+            : Effect.fail(
+                new ServerSelfUpdateError({
+                  reason: `${command} exited with code ${String(result.code)}`,
+                }),
+              ),
+        ),
+      ),
+    );
+  const reload = async (): Promise<void> => {
+    if (platform === "linux") {
+      await runManaged("systemctl", ["--user", "daemon-reload"]);
+      return;
+    }
+    if (platform === "win32") {
+      const taskName = serviceTaskName(
+        environment["USERDOMAIN"] ?? "",
+        environment["USERNAME"] ?? "",
+      );
+      const schtasks = windowsSystem32Path(environment, "schtasks.exe");
+      await registerServiceTask(unitPath, taskName, (...args) => runManaged(schtasks, args));
+    }
+  };
+  const runtimeExists = async (baseDir: string, version: string): Promise<boolean> => {
+    const paths = pinnedRuntimePaths(path, baseDir, version, platform);
+    const [entryExists, sentinel] = await runPromise(
+      Effect.all([
+        fs.exists(paths.entryPath).pipe(Effect.orElseSucceed(() => false)),
+        readRuntimeSentinel(paths.sentinelPath),
+      ]),
+    );
+    return entryExists && Option.isSome(sentinel) && sentinel.value.trim() === version;
+  };
+  const messages: Array<string> = [];
+  yield* Effect.tryPromise({
+    try: () =>
+      reconcileInstalledServiceUnit({
+        baseDir: input.baseDir,
+        version: input.version,
+        unit: { path: unitPath, reload },
+        lockStateFirst: true,
+        allowLocked: platform === "win32",
+        targetPlatform: platform,
+        runtimeExists,
+        log: (line) => {
+          messages.push(line.trim());
+        },
+      }),
+    catch: (cause) => new ServerSelfUpdateError({ reason: "reconciling the service unit", cause }),
+  }).pipe(
+    Effect.catch((error) =>
+      Effect.logWarning("Could not reconcile the background service unit after update.", {
+        unitPath,
+        cause: error.cause,
+      }),
+    ),
+  );
+  for (const message of messages) {
+    yield* Effect.logInfo(message);
+  }
+});
 
 /** The client checks this when planning; the host checks again because its database may have
  * moved on since (another client updated it). Stable and Nightly each build their own commits,
@@ -228,6 +319,12 @@ export const make = Effect.fn("cloud.server_self_update.make")(function* () {
                 launchers,
                 version: packageJson.version,
               }),
+        ),
+        Effect.andThen(
+          reconcileBootServiceUnitOnStart({
+            baseDir: serverConfig.baseDir,
+            version: packageJson.version,
+          }),
         ),
         Effect.andThen(pruneOnStart),
       ),

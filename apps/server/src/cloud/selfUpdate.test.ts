@@ -28,10 +28,21 @@ import * as DesktopAppUpdate from "../desktopUpdate/DesktopAppUpdate.ts";
 import * as ManagedPolicy from "../policy/ManagedPolicy.ts";
 import * as ProcessRunner from "../processRunner.ts";
 import * as ServerActivation from "../serverActivation.ts";
+import { bootServiceProgramOf, renderBootServiceTask } from "./bootService.ts";
 import { posixLauncherScript, readPosixLauncherTarget } from "./pinnedRuntime.ts";
-import { pointServiceCurrentRuntime, serviceCurrentEntryPath } from "./serviceCurrentRuntime.ts";
+import {
+  pointServiceCurrentRuntime,
+  readServiceCurrentVersion,
+  serviceCurrentEntryPath,
+  unitReloadPendingPath,
+} from "./serviceCurrentRuntime.ts";
 import * as ServiceLauncherClient from "./serviceLauncherClient.ts";
-import { SERVICE_LAUNCHER_PROTOCOL } from "./serviceProtocol.ts";
+import {
+  decodeServiceUnit,
+  encodeServiceTask,
+  SERVICE_LAUNCHER_PROTOCOL,
+  SERVICE_STATE_FILE,
+} from "./serviceProtocol.ts";
 import * as ServerSelfUpdate from "./selfUpdate.ts";
 import * as UpdateReceipts from "./updateReceipts.ts";
 import * as UpdateDrain from "./updateDrain.ts";
@@ -1023,7 +1034,7 @@ it.layer(NodeServices.layer)("pruning runtimes on start", (it) => {
     }),
   );
 
-  it.effect(
+  it.effect.skipIf(isWindowsHost)(
     "keeps the runtime a stopped service's launch agent reaches through runtime/current",
     () =>
       Effect.gen(function* () {
@@ -1031,9 +1042,9 @@ it.layer(NodeServices.layer)("pruning runtimes on start", (it) => {
         const { removed, remaining } = yield* pruneOnStart({
           executable: "own runtime",
           servicePlistProgram: ({ baseDir }) =>
-            Effect.promise(() => pointServiceCurrentRuntime(baseDir, staleVersion)).pipe(
-              Effect.as(serviceCurrentEntryPath(baseDir, "darwin", path)),
-            ),
+            Effect.promise(() =>
+              pointServiceCurrentRuntime(baseDir, staleVersion, { targetPlatform: "darwin" }),
+            ).pipe(Effect.as(serviceCurrentEntryPath(baseDir, "darwin", path))),
         });
         expect(removed).toEqual([]);
         expect(remaining).toEqual([staleVersion, packageJson.version].toSorted());
@@ -1071,6 +1082,123 @@ it.layer(NodeServices.layer)("pruning runtimes on start", (it) => {
       expect(removed).toEqual([]);
       expect(remaining).toEqual([staleVersion, packageJson.version].toSorted());
     }),
+  );
+});
+
+it.layer(NodeServices.layer)("reconciling legacy service units after commit", (it) => {
+  // regression: AB#7590 an existing Windows launcher's lock prevents delegation, so the newly
+  // committed server must migrate and re-register the legacy task immediately on activation.
+  it.effect(
+    "migrates and re-registers a legacy Windows Task Scheduler unit on first in-app update",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const tempDir = yield* fs.makeTempDirectoryScoped({ prefix: "t3-reconcile-win-task-" });
+        const baseDir = path.join(tempDir, "home");
+        const localAppData = path.join(tempDir, "AppData", "Local");
+        const unitPath = path.join(localAppData, "t3code", "t3code-task.xml");
+        const committedVersion = packageJson.version;
+        const versionDir = path.join(baseDir, "runtime", "versions", committedVersion);
+        yield* fs.makeDirectory(versionDir, { recursive: true });
+        yield* fs.writeFileString(path.join(versionDir, "t3.exe"), "committed-exe");
+        yield* fs.writeFileString(
+          path.join(versionDir, ".install-complete"),
+          `${committedVersion}\n`,
+        );
+        yield* fs.writeFileString(
+          path.join(baseDir, "runtime", SERVICE_STATE_FILE),
+          JSON.stringify({
+            protocol: SERVICE_LAUNCHER_PROTOCOL,
+            activeVersion: committedVersion,
+            update: {
+              id: "u-win",
+              fromVersion: "0.0.1",
+              targetVersion: committedVersion,
+              status: "committed",
+            },
+          }),
+        );
+        yield* fs.makeDirectory(path.dirname(unitPath), { recursive: true });
+        const legacyXml = renderBootServiceTask(
+          {
+            program: [path.join(versionDir, "t3.exe"), "__service-launcher"],
+            baseDir,
+            logPath: path.join(baseDir, "userdata", "logs", "boot-service.log"),
+            unitPath,
+          },
+          {
+            userId: "PC\\theo",
+            homeDir: tempDir,
+            conhostPath: "C:\\Windows\\System32\\conhost.exe",
+          },
+        );
+        yield* fs.writeFile(unitPath, encodeServiceTask(legacyXml));
+
+        let registeredXml = legacyXml;
+        const schtasksCalls: Array<ReadonlyArray<string>> = [];
+        const runner = ProcessRunner.ProcessRunner.of({
+          run: (input) =>
+            Effect.gen(function* () {
+              schtasksCalls.push(input.args);
+              if (input.args[0] === "/Query") {
+                return {
+                  stdout: registeredXml,
+                  stderr: "",
+                  code: ChildProcessSpawner.ExitCode(0),
+                  timedOut: false,
+                  stdoutTruncated: false,
+                  stderrTruncated: false,
+                  stdoutInvalidUtf8: false,
+                  stderrInvalidUtf8: false,
+                };
+              }
+              if (input.args[0] === "/Create") {
+                const xmlIndex = input.args.indexOf("/XML");
+                const xmlFile = input.args[xmlIndex + 1];
+                if (xmlFile !== undefined) {
+                  registeredXml = decodeServiceUnit(yield* fs.readFile(xmlFile));
+                }
+              }
+              return {
+                stdout: "",
+                stderr: "",
+                code: ChildProcessSpawner.ExitCode(0),
+                timedOut: false,
+                stdoutTruncated: false,
+                stderrTruncated: false,
+                stdoutInvalidUtf8: false,
+                stderrInvalidUtf8: false,
+              };
+            }).pipe(Effect.orDie),
+        });
+
+        yield* ServerSelfUpdate.reconcileBootServiceUnitOnStart({
+          baseDir,
+          version: committedVersion,
+        }).pipe(
+          Effect.provideService(HostProcess.Platform, "win32"),
+          Effect.provideService(HostProcess.HomeDirectory, tempDir),
+          Effect.provideService(HostProcess.Environment, {
+            LOCALAPPDATA: localAppData,
+            USERDOMAIN: "PC",
+            USERNAME: "theo",
+            windir: "C:\\Windows",
+          }),
+          Effect.provideService(ProcessRunner.ProcessRunner, runner),
+        );
+
+        const expectedProgram = serviceCurrentEntryPath(baseDir, "win32", path);
+        const diskXml = decodeServiceUnit(yield* fs.readFile(unitPath));
+        expect(bootServiceProgramOf(diskXml)).toBe(expectedProgram);
+        expect(diskXml).not.toContain("versions");
+        expect(bootServiceProgramOf(registeredXml)).toBe(expectedProgram);
+        expect(schtasksCalls.some((args) => args[0] === "/Create")).toBe(true);
+        expect(yield* Effect.promise(() => readServiceCurrentVersion(baseDir))).toBe(
+          committedVersion,
+        );
+        expect(yield* fs.exists(unitReloadPendingPath(baseDir, path))).toBe(false);
+      }),
   );
 });
 

@@ -36,8 +36,15 @@ import {
   prunePinnedRuntimes,
   resolveLauncherPath,
 } from "./pinnedRuntime.ts";
-import { pointServiceCurrentRuntime, serviceCurrentDir } from "./serviceCurrentRuntime.ts";
-import { SERVICE_LAUNCHER_PROTOCOL } from "./serviceProtocol.ts";
+import {
+  clearUnitReloadPending,
+  pointServiceCurrentRuntime,
+  recordUnitReloadPending,
+  serviceCurrentDir,
+  unitReloadPendingPath,
+} from "./serviceCurrentRuntime.ts";
+import { SERVICE_LAUNCHER_PROTOCOL, SERVICE_STATE_FILE } from "./serviceProtocol.ts";
+import { acquireServiceSelectionLock } from "./serviceSelectionLock.ts";
 
 const version = "1.2.3";
 const verifiedExecutable = `#!/bin/sh\necho "t3 v${version}"\n`;
@@ -1416,8 +1423,8 @@ it.layer(NodeServices.layer)("prunePinnedRuntimes", (it) => {
     }),
   );
 
-  it.effect(
-    "keeps the version runtime/current links to without polling references or service state",
+  it.effect.skipIf(isWindowsHost)(
+    "keeps the version a runtime/current symlink links to without references or service state",
     () =>
       Effect.gen(function* () {
         const { baseDir, versionsDir } = yield* setup(["1.0.0", "1.1.0"]);
@@ -1431,6 +1438,95 @@ it.layer(NodeServices.layer)("prunePinnedRuntimes", (it) => {
         assert.deepEqual(removed, ["1.1.0"]);
         const fs = yield* FileSystem.FileSystem;
         const path = yield* Path.Path;
+        assert.isTrue(yield* fs.exists(path.join(versionsDir, "1.0.0", "t3")));
+      }),
+  );
+
+  it.effect(
+    "keeps the manager's previously loaded launcher while .unit-reload-pending is present and suspends prune on corrupt markers",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const { baseDir, versionsDir } = yield* setup(["0.9.0", "1.0.0", "1.1.0"]);
+        yield* fs.writeFileString(
+          path.join(baseDir, "runtime", SERVICE_STATE_FILE),
+          JSON.stringify({
+            protocol: SERVICE_LAUNCHER_PROTOCOL,
+            activeVersion: "1.1.0",
+          }),
+        );
+        yield* Effect.promise(() =>
+          recordUnitReloadPending(baseDir, [path.join(versionsDir, "1.0.0", "t3")]),
+        );
+
+        const prune = () =>
+          prunePinnedRuntimes({ baseDir, keep: ["1.1.0"] }).pipe(
+            Effect.provideService(ProcessRunner.ProcessRunner, lsofRunner("p1\nftxt\nn/bin/sh\n")),
+            Effect.provideService(HostProcess.Platform, "darwin"),
+            Effect.provideService(HostProcess.Environment, {}),
+          );
+
+        // 1.0.0 is still loaded by the service manager, so only unrelated 0.9.0 is removed.
+        assert.deepEqual(yield* prune(), ["0.9.0"]);
+        assert.isTrue(yield* fs.exists(path.join(versionsDir, "1.0.0", "t3")));
+
+        // An empty or unreadable reload marker suspends pruning completely (fail-closed).
+        yield* fs.writeFileString(unitReloadPendingPath(baseDir), "");
+        assert.deepEqual(yield* prune(), []);
+        assert.isTrue(yield* fs.exists(path.join(versionsDir, "1.0.0", "t3")));
+
+        // Once reload succeeds and clears the marker, 1.0.0 can be pruned.
+        yield* Effect.promise(() => clearUnitReloadPending(baseDir));
+        assert.deepEqual(yield* prune(), ["1.0.0"]);
+      }),
+  );
+
+  it.effect(
+    "re-reads service selection under the cross-process lease before renaming candidates",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const { baseDir, versionsDir } = yield* setup(["1.0.0", "1.1.0", "1.2.0"]);
+        const statePath = path.join(baseDir, "runtime", SERVICE_STATE_FILE);
+        yield* fs.writeFileString(
+          statePath,
+          JSON.stringify({ protocol: SERVICE_LAUNCHER_PROTOCOL, activeVersion: "1.1.0" }),
+        );
+        // While process discovery runs, a concurrent install selects the older-than-grace 1.0.0.
+        const racingRunner = ProcessRunner.ProcessRunner.of({
+          run: () =>
+            Effect.gen(function* () {
+              const release = yield* Effect.promise(() => acquireServiceSelectionLock(statePath));
+              try {
+                yield* fs.writeFileString(
+                  statePath,
+                  JSON.stringify({ protocol: SERVICE_LAUNCHER_PROTOCOL, activeVersion: "1.0.0" }),
+                );
+              } finally {
+                release();
+              }
+              return {
+                stdout: "p1\nftxt\nn/bin/sh\n",
+                stderr: "",
+                code: ChildProcessSpawner.ExitCode(0),
+                timedOut: false,
+                stdoutTruncated: false,
+                stderrTruncated: false,
+                stdoutInvalidUtf8: false,
+                stderrInvalidUtf8: false,
+              };
+            }).pipe(Effect.orDie),
+        });
+
+        const removed = yield* prunePinnedRuntimes({ baseDir, keep: ["1.1.0"] }).pipe(
+          Effect.provideService(ProcessRunner.ProcessRunner, racingRunner),
+          Effect.provideService(HostProcess.Platform, "darwin"),
+          Effect.provideService(HostProcess.Environment, {}),
+        );
+        // 1.0.0 was selected concurrently and kept; only unreferenced 1.2.0 is removed.
+        assert.deepEqual(removed, ["1.2.0"]);
         assert.isTrue(yield* fs.exists(path.join(versionsDir, "1.0.0", "t3")));
       }),
   );

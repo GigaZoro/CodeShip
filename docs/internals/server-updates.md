@@ -5,28 +5,34 @@ See [07 · server-updates](07_server-updates.md) for the shared architecture and
 ## Launcher compatibility
 
 Service units name the version-independent stable launcher under `<T3 home>/runtime/current/t3`
-(`t3.exe` on Windows), which points to the active release's `versions/<version>` directory through
-an atomic relative symlink on POSIX or an NTFS directory junction on Windows. On startup and after
-an update commits or rolls back, the launcher ensures `runtime/current` points at the active
-version, migrates any legacy unit whose executable still names `runtime/versions/<version>/t3` to
-`runtime/current/t3` (and retries a systemd `daemon-reload` via `.unit-reload-pending` if a reload
-failed), and logs a warning without overwriting a unit edited to a non-standard path. Pruning never
-removes the version named by `runtime/current` or resolved through any installed service unit
-reference (direct path, symlink/junction, POSIX launcher script, or Windows `.cmd` shim).
+(`t3.exe` on Windows): an atomic relative symlink (`versions/<version>`) on POSIX, or a real
+directory holding an atomically replaced hardlink (copy fallback) to `versions/<version>/t3.exe` on
+Windows so the launcher path is never removed during replacement. On startup, after an update
+commits or rolls back, and when a newly committed server activates (reaching existing Windows
+installations whose older launcher cannot delegate), reconciliation ensures `runtime/current` is
+current, migrates validated legacy units whose executable names this home's
+`runtime/versions/<version>/t3[.exe]` to `runtime/current/t3[.exe]` (preserving any strictly newer
+existing runtime through `runtime/current`), and warns without overwriting custom, wrapped, or
+foreign unit paths. Before rewriting a unit file, callers durably record the previously loaded
+executable in `.unit-reload-pending` (cleared only after manager reload/activation succeeds), which
+keeps the service marked `restart-pending` and prevents pruning from removing a version the manager
+still holds. Runtime pruning validates `service-state.json`, `runtime/current`,
+`.unit-reload-pending`, and the unit file under the cross-process selection leases before renaming
+unused versions.
 
 Within one protocol, launcher fixes arrive with updates: at start and after a
 commit, the launcher the service manager started probes the active release's
-launcher, points `runtime/current` at it once the probe succeeds, and hands the
-service to it. That delegate hands the service back for the next hand-off
-instead of starting a launcher of its own, so a service runs at most two. If
-the target launcher fails its probe or crashes as delegate, `runtime/current`
-moves back to the working launcher so the next service-manager restart boots it.
-A delegate that fails can leave its server running, even mid-migration, and only
-the service manager stops every process of the service. The launcher above it
-therefore exits 0, which every launcher since the hand-off takes as done, so the
-exit reaches the service manager and the service restarts. A launcher that reads
-the failure marker then skips that release's launcher; an installed one from
-before hand-back does not.
+launcher, updates `runtime/current` once the probe succeeds, and hands the
+service to it (over IPC on Windows while the parent holds the task lock). That
+delegate hands the service back for the next hand-off instead of starting a
+launcher of its own, so a service runs at most two. If the target launcher fails
+its probe or crashes as delegate, `runtime/current` moves back to the working
+launcher so the next service-manager restart boots it. A delegate that fails can
+leave its server running, even mid-migration, and only the service manager stops
+every process of the service. The launcher above it therefore exits 0, which
+every launcher since the hand-off takes as done, so the exit reaches the service
+manager and the service restarts. A launcher that reads the failure marker then
+skips that release's launcher; an installed one from before hand-back does not.
 
 ## Database rollback
 

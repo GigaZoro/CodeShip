@@ -43,6 +43,19 @@ const unescapeXmlText = (value: string) =>
 const unquoteWindowsArgument = (raw: string) =>
   unescapeXmlText(raw).replace(/(\\+)$/, (slashes) => slashes.slice(slashes.length / 2));
 
+/** Strips Windows extended-length prefixes (`\\?\` / `\\?\UNC\`) returned by NTFS link reads. */
+export function stripWindowsExtendedPrefix(value: string): string {
+  if (/^\\\\\?\\UNC\\/i.test(value)) return `\\\\${value.slice(8)}`;
+  if (value.startsWith("\\\\?\\")) return value.slice(4);
+  return value;
+}
+
+const normalizeComparablePath = (value: string, windows: boolean): string => {
+  const stripped = windows ? stripWindowsExtendedPrefix(value) : value;
+  const normalized = stripped.replaceAll("\\", "/").replace(/\/+$/, "");
+  return windows ? normalized.toLowerCase() : normalized;
+};
+
 /** Whether Task Scheduler's copy of a task is disabled as a whole, not one of its triggers. */
 export const serviceTaskIsDisabled = (taskXml: string): boolean =>
   /<Settings>[\s\S]*?<\/Settings>/.exec(taskXml)?.[0].includes("<Enabled>false</Enabled>") === true;
@@ -114,33 +127,115 @@ export function serviceUnitProgramOf(contents: string): string | undefined {
   return task === undefined ? undefined : unquoteWindowsArgument(task);
 }
 
-// systemd's ExecStart value, or the plist string or task argument before __service-launcher.
-// Replaces `versions/<version>` with `current` so quoted, escaped, or aliased paths stay intact.
-// The launch agent's PATH names a versions directory without the executable; leave it.
-const LEGACY_SERVICE_UNIT_PROGRAMS = [
-  /^(ExecStart=.*?[\\/]runtime[\\/])versions[\\/]([^\\/\s"]+)([\\/]t3)(?=["\s])/m,
-  /(<string>[^<]*?[\\/]runtime[\\/])versions[\\/]([^\\/<]+)([\\/]t3<\/string>\s*<string>__service-launcher<\/string>)/,
-  /(<Arguments>--headless "[^"<]*?[\\/]runtime[\\/])versions[\\/]([^\\/"<]+)([\\/]t3\.exe" "__service-launcher")/,
-] as const;
+const SYSTEMD_LEGACY_UNIT = /^(ExecStart=)("(?:\\.|[^"\\])*"|\S+)(\s+__service-launcher(?:\s|$))/m;
+const LAUNCHD_LEGACY_UNIT =
+  /(<key>ProgramArguments<\/key>\s*<array>\s*<string>)([^<]*)(<\/string>\s*<string>__service-launcher<\/string>)/;
+const SCHTASKS_LEGACY_UNIT = /(<Arguments>--headless ")([^"]*)(" "__service-launcher"(?:\s|<))/;
+
+const escapeRegExp = (value: string) => value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+
+export interface MigrateServiceUnitOptions {
+  /** Base directories owned by this installation (raw and/or alias spellings). */
+  readonly ownedBaseDirs: ReadonlyArray<string>;
+  /** Canonicalizes a directory path (e.g. via `realpathSync`) to match symlinked T3 homes. */
+  readonly canonicalizeDir?: (dir: string) => string;
+}
 
 /**
- * Rewrites a legacy unit whose launcher executable names `runtime/versions/<version>/t3[.exe]`
- * to the stable `runtime/current/t3[.exe]` path. Returns `undefined` when the unit already uses
- * a non-versioned path.
+ * Rewrites a legacy unit whose parsed launcher executable strictly names
+ * `<ownedBaseDir>/runtime/versions/<exactVersion>/t3[.exe]` to `<ownedBaseDir>/runtime/current/t3[.exe]`.
+ * Returns `undefined` when the unit already uses the stable path, a custom/wrapped program,
+ * another home's runtime, or a non-exact version folder.
  */
 export function migrateServiceUnitToCurrent(
   contents: string,
-): { readonly contents: string; readonly fromVersion: string } | undefined {
-  for (const pattern of LEGACY_SERVICE_UNIT_PROGRAMS) {
-    const match = pattern.exec(contents);
-    if (match === null) continue;
-    const [, prefix = "", fromVersion = "", suffix = ""] = match;
-    return {
-      contents: contents.replace(pattern, () => `${prefix}current${suffix}`),
-      fromVersion,
-    };
+  options: MigrateServiceUnitOptions,
+):
+  | {
+      readonly contents: string;
+      readonly fromVersion: string;
+      readonly previousProgram: string;
+    }
+  | undefined {
+  let match: RegExpExecArray | null = null;
+  let windowsTask = false;
+  let rawProgram = "";
+  let program = "";
+  let kind: "systemd" | "launchd" | "schtasks";
+
+  if ((match = SYSTEMD_LEGACY_UNIT.exec(contents)) !== null) {
+    kind = "systemd";
+    rawProgram = match[2] ?? "";
+    program = unquoteSystemdValue(rawProgram);
+  } else if ((match = LAUNCHD_LEGACY_UNIT.exec(contents)) !== null) {
+    kind = "launchd";
+    rawProgram = match[2] ?? "";
+    program = unescapeXmlText(rawProgram);
+  } else if ((match = SCHTASKS_LEGACY_UNIT.exec(contents)) !== null) {
+    kind = "schtasks";
+    windowsTask = true;
+    rawProgram = match[2] ?? "";
+    program = unquoteWindowsArgument(rawProgram);
+  } else {
+    return undefined;
   }
-  return undefined;
+
+  const parsedProgram = windowsTask
+    ? /^(.*)[\\/]runtime[\\/]versions[\\/]([^\\/]+)[\\/](t3\.exe)$/i.exec(program)
+    : /^(.*)\/runtime\/versions\/([^/]+)\/(t3)$/.exec(program);
+  if (parsedProgram === null) return undefined;
+  const [, rawHome = "", fromVersion = "", exeName = ""] = parsedProgram;
+  const homeDir = rawHome === "" && !windowsTask ? "/" : rawHome;
+  if (homeDir === "" || !isExactServiceVersion(fromVersion)) return undefined;
+
+  const comparableOwned = new Set<string>();
+  for (const dir of options.ownedBaseDirs) {
+    if (dir === "") continue;
+    comparableOwned.add(normalizeComparablePath(dir, windowsTask));
+    if (options.canonicalizeDir !== undefined) {
+      comparableOwned.add(normalizeComparablePath(options.canonicalizeDir(dir), windowsTask));
+    }
+  }
+  const homeCandidates = [homeDir];
+  if (options.canonicalizeDir !== undefined) {
+    homeCandidates.push(options.canonicalizeDir(homeDir));
+  }
+  if (
+    !homeCandidates.some((dir) => comparableOwned.has(normalizeComparablePath(dir, windowsTask)))
+  ) {
+    return undefined;
+  }
+
+  const versionTail = new RegExp(
+    `([\\\\/]runtime[\\\\/])versions([\\\\/])${escapeRegExp(fromVersion)}([\\\\/]${escapeRegExp(exeName)}"?)$`,
+    windowsTask ? "i" : "",
+  );
+  const rewrittenProgram = rawProgram.replace(versionTail, "$1current$3");
+  if (rewrittenProgram === rawProgram) return undefined;
+
+  const prefix = match[1] ?? "";
+  const suffix = match[3] ?? "";
+  const rewritten =
+    contents.slice(0, match.index) +
+    `${prefix}${rewrittenProgram}${suffix}` +
+    contents.slice(match.index + match[0].length);
+  const expectedPrefix =
+    kind === "schtasks"
+      ? `${homeDir}${program.includes("\\") ? "\\" : "/"}runtime${program.includes("\\") ? "\\" : "/"}current${program.includes("\\") ? "\\" : "/"}${exeName}`
+      : `${homeDir === "/" ? "" : homeDir}/runtime/current/${exeName}`;
+  const verified = serviceUnitProgramOf(rewritten);
+  if (
+    verified === undefined ||
+    normalizeComparablePath(verified, windowsTask) !==
+      normalizeComparablePath(expectedPrefix, windowsTask)
+  ) {
+    return undefined;
+  }
+  return {
+    contents: rewritten,
+    fromVersion,
+    previousProgram: program,
+  };
 }
 
 export interface PendingServiceUpdate {

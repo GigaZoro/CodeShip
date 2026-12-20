@@ -19,8 +19,11 @@ import { CLI_RELEASE_BASE_URL_ENV, matchesCliVersion } from "@t3tools/shared/cli
 
 import * as ProcessRunner from "../processRunner.ts";
 import {
+  clearUnitReloadPending,
   pointServiceCurrentRuntime,
   readServiceCurrentVersion,
+  readUnitReloadPending,
+  recordUnitReloadPending,
   serviceCurrentDir,
   serviceCurrentEntryPath,
 } from "./serviceCurrentRuntime.ts";
@@ -46,7 +49,6 @@ import {
   SERVICE_RESTART_PENDING_FILE,
   SERVICE_STATE_FILE,
   SERVICE_UNIT_ENV,
-  SERVICE_UNIT_RELOAD_PENDING_FILE,
   compareExactServiceVersions,
   decodeServiceUnit,
   disabledServiceTask,
@@ -54,6 +56,7 @@ import {
   serviceTaskIsDisabled,
   serviceUnitBaseDirOf as bootServiceBaseDirOf,
   serviceUnitEnvironmentValueOf,
+  serviceUnitProgramOf as bootServiceProgramOf,
   parseServiceState,
   serviceStateActiveVersion,
   serviceStateHasPendingUpdate,
@@ -1047,11 +1050,6 @@ export const make = Effect.fn("cloud.boot_service.make")(function* (input: {
   let { manager: detectedManager, unitPath, plan } = resolveTarget(systemdUnitDir);
   const statePath = path.join(input.baseDir, "runtime", SERVICE_STATE_FILE);
   const restartPendingPath = path.join(input.baseDir, "runtime", SERVICE_RESTART_PENDING_FILE);
-  const unitReloadPendingPath = path.join(
-    input.baseDir,
-    "runtime",
-    SERVICE_UNIT_RELOAD_PENDING_FILE,
-  );
   const canonicalPath = (dir: string) =>
     fs.realPath(dir).pipe(Effect.orElseSucceed(() => path.resolve(dir)));
   const isThisHome = (dir: string) =>
@@ -1471,6 +1469,21 @@ export const make = Effect.fn("cloud.boot_service.make")(function* (input: {
               });
             }
           }
+          // Revalidate the target runtime under the selection leases before publishing it, so a
+          // concurrent prune that won the race cannot leave the service pointing at a deleted tree.
+          const [targetEntryExists, targetSentinel] = yield* Effect.all([
+            fs.exists(runtimePaths.entryPath),
+            readRuntimeSentinel(runtimePaths.sentinelPath),
+          ]).pipe(Effect.mapError((cause) => new BootServiceInstallError({ cause })));
+          if (
+            !targetEntryExists ||
+            Option.isNone(targetSentinel) ||
+            targetSentinel.value.trim() !== input.cliVersion
+          ) {
+            return yield* new BootServiceInstallError({
+              cause: new Error(`Pinned runtime t3@${input.cliVersion} is missing or incomplete.`),
+            });
+          }
           yield* fs
             .makeDirectory(path.dirname(unitPath), { recursive: true })
             .pipe(Effect.mapError((cause) => new BootServiceInstallError({ cause })));
@@ -1500,12 +1513,25 @@ export const make = Effect.fn("cloud.boot_service.make")(function* (input: {
             }
           }
           yield* Effect.tryPromise({
-            try: () => pointServiceCurrentRuntime(input.baseDir, input.cliVersion),
+            try: () =>
+              pointServiceCurrentRuntime(input.baseDir, input.cliVersion, {
+                targetPlatform: platform,
+                allowLocked: !start || handoff !== undefined,
+              }),
             catch: (cause) => new BootServiceInstallError({ cause }),
           });
           const unit = manager.render(plan);
-          if (!start && manager.kind === "systemd" && previousUnit !== unit) {
-            yield* fs.writeFileString(unitReloadPendingPath, "", { mode: 0o600 });
+          if (currentlyInstalled && previousUnit !== unit) {
+            const previousProgram = bootServiceProgramOf(previousUnit);
+            yield* Effect.tryPromise({
+              try: () =>
+                recordUnitReloadPending(
+                  input.baseDir,
+                  previousProgram === undefined ? [] : [previousProgram],
+                  { suspendPrune: previousProgram === undefined },
+                ),
+              catch: (cause) => new BootServiceInstallError({ cause }),
+            });
           }
           yield* writeDurably(
             unitPath,
@@ -1513,7 +1539,10 @@ export const make = Effect.fn("cloud.boot_service.make")(function* (input: {
           );
           if (!start && manager.kind === "schtasks") {
             yield* refreshWindowsTask(unit);
-            yield* fs.remove(unitReloadPendingPath, { force: true }).pipe(Effect.ignore);
+            yield* Effect.tryPromise({
+              try: () => clearUnitReloadPending(input.baseDir),
+              catch: (cause) => new BootServiceInstallError({ cause }),
+            }).pipe(Effect.ignore);
           }
           return plan;
         }),
@@ -1523,10 +1552,16 @@ export const make = Effect.fn("cloud.boot_service.make")(function* (input: {
         Effect.gen(function* () {
           if (handoff !== undefined) {
             yield* handOffRestart(handoff);
-            yield* fs.remove(unitReloadPendingPath, { force: true }).pipe(Effect.ignore);
+            yield* Effect.tryPromise({
+              try: () => clearUnitReloadPending(input.baseDir),
+              catch: (cause) => new BootServiceInstallError({ cause }),
+            }).pipe(Effect.ignore);
           } else if (start) {
             yield* runSteps(manager.activate);
-            yield* fs.remove(unitReloadPendingPath, { force: true }).pipe(Effect.ignore);
+            yield* Effect.tryPromise({
+              try: () => clearUnitReloadPending(input.baseDir),
+              catch: (cause) => new BootServiceInstallError({ cause }),
+            }).pipe(Effect.ignore);
             yield* withSelectionLock(
               statePath,
               Effect.gen(function* () {
@@ -1567,11 +1602,40 @@ export const make = Effect.fn("cloud.boot_service.make")(function* (input: {
       return "queued" as const;
     }
     yield* stopForRestart(manager.stop);
+    // Refresh the stable launcher while stopped so a Windows executable that stayed locked during
+    // an in-app update or deferred install is updated atomically before activation.
+    yield* withSelectionLock(
+      statePath,
+      Effect.gen(function* () {
+        const stateText = yield* fs.readFileString(statePath).pipe(Effect.option);
+        const activeVersion = Option.isSome(stateText)
+          ? parseServiceState(stateText.value)?.activeVersion
+          : undefined;
+        if (activeVersion === undefined) return;
+        const activePaths = pinnedRuntimePaths(path, input.baseDir, activeVersion, platform);
+        const [entryExists, sentinel] = yield* Effect.all([
+          fs.exists(activePaths.entryPath),
+          readRuntimeSentinel(activePaths.sentinelPath),
+        ]);
+        if (entryExists && Option.isSome(sentinel) && sentinel.value.trim() === activeVersion) {
+          yield* Effect.tryPromise({
+            try: () =>
+              pointServiceCurrentRuntime(input.baseDir, activeVersion, {
+                targetPlatform: platform,
+              }),
+            catch: (cause) => new BootServiceInstallError({ cause }),
+          });
+        }
+      }),
+    );
     yield* runSteps(manager.activate).pipe(
       Effect.tapError(() => runSteps(manager.restart).pipe(Effect.ignore)),
     );
     yield* fs.remove(restartPendingPath, { force: true });
-    yield* fs.remove(unitReloadPendingPath, { force: true }).pipe(Effect.ignore);
+    yield* Effect.tryPromise({
+      try: () => clearUnitReloadPending(input.baseDir),
+      catch: (cause) => new BootServiceInstallError({ cause }),
+    }).pipe(Effect.ignore);
     return "restarted" as const;
   }).pipe(
     Effect.mapError((cause) =>
@@ -1701,6 +1765,13 @@ export const make = Effect.fn("cloud.boot_service.make")(function* (input: {
           ? [...(yield* readSchtasksProblems(Option.some(unit)))]
           : [...(yield* readLaunchdProblems())];
     if (yield* fs.exists(restartPendingPath)) problems.push("restart-pending");
+    const unitReloadPending = yield* Effect.tryPromise({
+      try: () => readUnitReloadPending(input.baseDir).then((marker) => marker.pending),
+      catch: (cause) => new BootServiceInstallError({ cause }),
+    }).pipe(Effect.orElseSucceed(() => true));
+    if (unitReloadPending && !problems.includes("restart-pending")) {
+      problems.push("restart-pending");
+    }
     return {
       supported: true,
       installed: true,

@@ -30,8 +30,10 @@ import { pinnedRuntimePaths } from "./pinnedRuntime.ts";
 import {
   pointServiceCurrentRuntime,
   readServiceCurrentVersion,
+  recordUnitReloadPending,
   serviceCurrentDir,
   serviceCurrentEntryPath,
+  unitReloadPendingPath,
 } from "./serviceCurrentRuntime.ts";
 import { RESTORE_OOMD_WATCH_SCRIPT } from "./userManagerOom.ts";
 import {
@@ -258,6 +260,8 @@ const makeHarness = Effect.fn("test.make_boot_service_harness")(function* (
     startLimitHit: boolean;
     /** A Windows launcher: it holds its lock until its task ends. */
     launcher?: { readonly close: () => void };
+    /** Optional hook invoked after each manager command executes. */
+    onCommand?: (command: string) => Effect.Effect<void>;
     /** Task Scheduler's own copy of the task. */
     task?: { xml: string; enabled: boolean };
   } = {
@@ -276,6 +280,7 @@ const makeHarness = Effect.fn("test.make_boot_service_harness")(function* (
     ) {
       const command = `${input.command} ${input.args.join(" ")}`;
       commands.push(command);
+      if (control.onCommand !== undefined) yield* control.onCommand(command);
       const marker = path.join(baseDir, "runtime", DESKTOP_UPDATE_RESTART_MARKER_FILE);
       if (
         command === "systemctl --user stop t3code.service" ||
@@ -1672,18 +1677,69 @@ process.disconnect();
         yield* service.install();
         expect((yield* service.status).current).toBe(true);
 
-        yield* Effect.promise(() => pointServiceCurrentRuntime(baseDir, "1.2.2"));
+        yield* Effect.promise(() =>
+          pointServiceCurrentRuntime(baseDir, "1.2.2", { targetPlatform: platform }),
+        );
         expect((yield* service.status).current).toBe(false);
 
         yield* service.install();
         expect((yield* service.status).current).toBe(true);
         expect(yield* Effect.promise(() => readServiceCurrentVersion(baseDir))).toBe("1.2.3");
 
-        yield* fs.remove(serviceCurrentDir(baseDir, path));
+        yield* fs.remove(serviceCurrentDir(baseDir, path), { recursive: true });
         expect((yield* service.status).current).toBe(false);
 
         yield* service.install();
         expect((yield* service.status).current).toBe(true);
+        expect(yield* Effect.promise(() => readServiceCurrentVersion(baseDir))).toBe("1.2.3");
+      }),
+  );
+
+  it.effect(
+    "reports restart-pending and not current while .unit-reload-pending is present and clears it on restart",
+    () =>
+      Effect.gen(function* () {
+        const { service, fs, baseDir } = yield* makeHarness("linux");
+        const path = yield* Path.Path;
+        yield* service.install();
+        expect((yield* service.status).current).toBe(true);
+
+        yield* Effect.promise(() =>
+          recordUnitReloadPending(baseDir, [path.join(baseDir, "runtime/versions/1.2.2/t3")]),
+        );
+        const pendingStatus = yield* service.status;
+        expect(pendingStatus.current).toBe(false);
+        expect(pendingStatus.problems).toContain("restart-pending");
+
+        expect(yield* service.restart).toBe("restarted");
+        expect(yield* fs.exists(unitReloadPendingPath(baseDir, path))).toBe(false);
+        const afterStatus = yield* service.status;
+        expect(afterStatus.current).toBe(true);
+        expect(afterStatus.problems).not.toContain("restart-pending");
+      }),
+  );
+
+  it.effect(
+    "revalidates the target runtime under the selection leases before publishing an install",
+    () =>
+      Effect.gen(function* () {
+        const { service, fs, baseDir, statePath, control, makeService } =
+          yield* makeHarness("linux");
+        const path = yield* Path.Path;
+        yield* service.install();
+
+        const next = yield* makeService(undefined, "1.2.4");
+        // Simulate a concurrent prune removing 1.2.4 after ensurePinnedRuntimeInstalled succeeds,
+        // right before install() acquires the selection leases.
+        control.onCommand = (command) =>
+          command === "systemctl --user stop t3code.service"
+            ? fs
+                .remove(path.join(baseDir, "runtime", "versions", "1.2.4"), { recursive: true })
+                .pipe(Effect.orDie)
+            : Effect.void;
+        const error = yield* next.install().pipe(Effect.flip);
+        expect(error._tag).toBe("BootServiceInstallError");
+        expect(parseServiceState(yield* fs.readFileString(statePath))?.activeVersion).toBe("1.2.3");
         expect(yield* Effect.promise(() => readServiceCurrentVersion(baseDir))).toBe("1.2.3");
       }),
   );
