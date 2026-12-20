@@ -2667,6 +2667,9 @@ importers:
       postject:
         specifier: 1.0.0-alpha.6
         version: 1.0.0-alpha.6
+      remark-gfm:
+        specifier: 'catalog:'
+        version: 4.0.1(supports-color@8.1.1)
       remark-parse:
         specifier: 'catalog:'
         version: 11.0.0(supports-color@8.1.1)

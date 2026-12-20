@@ -36,6 +36,7 @@
     "esbuild": "0.28.2",
     "jszip": "3.10.1",
     "postject": "1.0.0-alpha.6",
+    "remark-gfm": "catalog:",
     "remark-parse": "catalog:",
     "typescript-legacy": "npm:typescript@~6.0.3",
     "unified": "catalog:",
