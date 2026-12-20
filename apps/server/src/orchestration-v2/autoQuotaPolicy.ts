@@ -298,6 +298,7 @@ export function chooseAutoQuotaRoute(
   time: AutoQuotaPolicyTime,
   reviewOfDriver?: AutoQuotaEntitlement["driver"],
   tierDistance?: (candidate: AutoQuotaCandidate) => number,
+  prefersModel?: (candidate: AutoQuotaCandidate) => boolean,
 ) {
   if (candidates.length === 0) return null;
   let routes = [...candidates];
@@ -341,8 +342,16 @@ export function chooseAutoQuotaRoute(
       "available_capacity",
     );
   }
-  if (tierDistance) {
-    routes = minimum(routes, tierDistance);
+  const tierMatches = tierDistance ? minimum(routes, tierDistance) : routes;
+  if (prefersModel) {
+    // Keep the same drivers in contention. Only substitute a model after funding, workflow,
+    // reviewer independence and remaining capacity have eliminated ineligible choices.
+    const drivers = new Set(tierMatches.map((r) => r.entitlement.driver));
+    const preferred = routes.filter((r) => drivers.has(r.entitlement.driver) && prefersModel(r));
+    const replaced = new Set(preferred.map((r) => r.entitlement.driver));
+    routes = [...tierMatches.filter((r) => !replaced.has(r.entitlement.driver)), ...preferred];
+  } else {
+    routes = tierMatches;
   }
   if (!workflowFailure) {
     for (const route of routes) expiry.set(route, usefulAutoQuotaReset(route, time));

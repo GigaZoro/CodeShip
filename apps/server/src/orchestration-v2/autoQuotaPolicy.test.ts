@@ -342,6 +342,27 @@ describe("Auto quota routing", () => {
       reason: "ordinary_allowance",
     });
   });
+
+  it("keeps a model preference within the eligible drivers and allowance", () => {
+    const exact = candidate("a");
+    const preferred = candidate("a", [], { account: "other" });
+    const peer = candidate("b");
+    const pick = (routes: AutoQuotaCandidate[]) =>
+      chooseAutoQuotaRoute(
+        routes,
+        time,
+        undefined,
+        (r) => (r === exact || r === peer ? 0 : 1),
+        (r) => r === preferred,
+      )!.winner;
+    expect(pick([exact, preferred])).toBe(preferred);
+    expect(pick([peer, preferred])).toBe(peer);
+    expect(pick([exact, preferred, peer])).toBe(preferred);
+    const paid = candidate("a", [], { credits: true });
+    expect(
+      chooseAutoQuotaRoute([exact, paid], time, undefined, undefined, (r) => r === paid)?.winner,
+    ).toBe(exact);
+  });
 });
 
 describe("observed allowance calibration", () => {
