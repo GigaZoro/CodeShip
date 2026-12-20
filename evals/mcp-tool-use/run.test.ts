@@ -850,6 +850,34 @@ it("replays the current linked checkout hold only while confirmation is missing"
   }
 });
 
+it("long-brief-delegate-via-tool passes only with the whole brief in delegate_task's task", () => {
+  const testCase = decodeDeviceCase(
+    NodeFS.readFileSync(new URL("./cases/orchestration.ndjson", import.meta.url), "utf8")
+      .split("\n")
+      .find((line) => line.includes('"long-brief-delegate-via-tool"')) ?? "",
+  );
+  const brief = testCase.prompt.slice(testCase.prompt.indexOf("\n\n") + 2);
+  const passes = (task: string) =>
+    gradeSample(testCase.expect, {
+      calls: [
+        {
+          step: 0,
+          tool: "delegate_task",
+          input: { target: { providerInstanceId: "codex" }, task },
+          failed: false,
+          output: "",
+        },
+      ],
+      text: "",
+      stopReason: "end_turn",
+    }).every((check) => check.pass);
+
+  assert.isTrue(passes(brief));
+  assert.isFalse(
+    passes("Read /tmp/brief.md. Acceptance phrase: ranked call sites with file and line."),
+  );
+});
+
 it("replays earlier capability results with the model under test as the caller", () => {
   const base = buildBase(template, { model: "claude-opus-5-5", keepUserInstructions: false });
   const capabilities = {
