@@ -16,7 +16,7 @@ import {
 } from "./canvasStore";
 import { observeResize } from "../../lib/observeResize";
 import type { ScopedThreadRef } from "@t3tools/contracts";
-import { NeedsYouSlotContext } from "../sidebar/needsYouColumn";
+import { NEEDS_YOU_DETAILS_SLOT_CLASS, NeedsYouSlotContext } from "../sidebar/needsYouColumn";
 
 function panelWidthTransitions(element: HTMLElement) {
   const panels = element
@@ -230,11 +230,7 @@ export function ChatCanvas({
         />
         {children}
         {hostsNeedsYou && model.preferredDetailsCard ? (
-          <div
-            ref={needsYouSlotRef}
-            className="absolute right-3 bottom-3 z-20 flex max-h-[40%] w-(--thread-details-panel-width) flex-col gap-2"
-            data-needs-you-slot
-          />
+          <div ref={needsYouSlotRef} className={NEEDS_YOU_DETAILS_SLOT_CLASS} data-needs-you-slot />
         ) : null}
       </div>
     </ChatCanvasContext>

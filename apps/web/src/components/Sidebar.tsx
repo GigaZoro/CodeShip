@@ -29,6 +29,7 @@ import { readLoadedChatParentRef } from "../lib/chatParent";
 import { attachSidebarTree } from "../lib/sidebarTree";
 import { type EnvironmentId, type ScopedProjectRef } from "@t3tools/contracts";
 import { type EnvironmentServerConfig } from "@t3tools/client-runtime/connection";
+import { NEEDS_YOU_HOST_CAP_CLASS } from "./sidebar/needsYouColumn";
 import { SidebarNeedsYouPanel } from "./sidebar/SidebarNeedsYouPanel";
 import { useOperatorBlockers } from "./sidebar/useOperatorBlockers";
 import {
@@ -5849,7 +5850,12 @@ export default function Sidebar({
       </SidebarContent>
       {needsYouPanel === null ? null : needsYouPanelTarget === null ? (
         // Capped as under the chat, so the threads keep the rest of the sidebar.
-        <div className="flex max-h-[40%] shrink-0 flex-col px-(--sidebar-content-inset) pb-(--sidebar-content-inset)">
+        <div
+          className={cn(
+            "flex shrink-0 flex-col px-(--sidebar-content-inset) pb-(--sidebar-content-inset)",
+            NEEDS_YOU_HOST_CAP_CLASS,
+          )}
+        >
           {needsYouPanel}
         </div>
       ) : (

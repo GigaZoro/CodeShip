@@ -144,6 +144,7 @@ function Harness(props: {
     readonly waiting: readonly string[];
     readonly finished?: readonly string[];
     readonly maxHeight?: number;
+    readonly whileAway?: WhileAwaySummary;
   };
 }) {
   const [holds, setHolds] = useState(props.holds ?? []);
@@ -184,7 +185,7 @@ function Harness(props: {
             onOpenRepair={() => {}}
             finishedRows={(props.box.finished ?? []).map(threadRow)}
             onSettleAllFinished={() => {}}
-            whileAway={null}
+            whileAway={props.box.whileAway ?? null}
             onCaughtUp={() => {}}
           />
         </div>
@@ -427,6 +428,19 @@ it("resolving blockers by keyboard keeps focus in the group, then on a thread in
   await expect.element(first).toBeInViewport({ ratio: 1 });
 });
 
+it("resolving the last blocker by keyboard moves focus to the while-away strip when nothing else is left", async () => {
+  await using screen = await render(
+    <Harness
+      box={{ waiting: [], whileAway: { finished: 0, recovered: 1 } }}
+      holds={[hold("codex")]}
+    />,
+    { router: "/" },
+  );
+  (screen.getByRole("button", { name: "Try again: codex (Mac)" }).element() as HTMLElement).focus();
+  await userEvent.keyboard("{Enter}");
+  await expect.element(screen.getByRole("button", { name: "Caught up" })).toHaveFocus();
+});
+
 it("a blocker that arrives after the user left the group does not take focus", async () => {
   await using screen = await render(
     <>
@@ -550,6 +564,25 @@ it("closes the key list once focus moves out of the box", async () => {
   await expect.element(keyList).not.toBeInTheDocument();
 });
 
+it("closes the key list once the user clicks outside the box on nothing that takes focus", async () => {
+  await using screen = await render(
+    <>
+      <Harness box={{ waiting: numbered("Waiting", 2), maxHeight: 480 }} />
+      <div>Chat text</div>
+    </>,
+    { router: "/" },
+  );
+  const row = screen.getByRole("treeitem", { name: "Waiting 1" });
+  (row.element() as HTMLElement).focus();
+  await userEvent.keyboard("?");
+  const keyList = screen.getByRole("paragraph");
+  await expect.element(keyList).toBeVisible();
+  await screen.getByText("Chat text").click();
+  expect(document.activeElement).toBe(document.body);
+  (row.element() as HTMLElement).focus();
+  await expect.element(keyList).not.toBeInTheDocument();
+});
+
 const fakeRows = (names: ReadonlyArray<string>, height: number) =>
   names.map((name) => (
     <li key={name} role="none">
@@ -584,7 +617,7 @@ const manualStep = (title: string): ManualStep => ({
  */
 async function renderShortBox(props: {
   readonly height: number;
-  readonly width?: 240 | undefined;
+  readonly width?: number | undefined;
   readonly answers?: ReadonlyArray<string>;
   readonly answerHeight?: number;
   readonly finished?: ReadonlyArray<string>;
@@ -733,31 +766,39 @@ it("threads waiting on an answer keep their full height while System items can s
   expectNoNestedScrolling();
 });
 
-it("in a very short box keeps a thread's title and one whole system row, scrolling the rest", async () => {
-  await using screen = await renderShortBox({
-    height: 250,
-    answers: ["First", "Second"],
-    // One account of each kind, so no batch action stands before the first row.
-    holds: 2,
-    apiCreditAccount: "A company account that pays for API credits",
-  });
-  const tree = screen.getByRole("tree", { name: "Threads needing you" }).element();
-  // The first approval's title line (its top 32px) stays in view.
-  expect(rect(tree).height).toBeGreaterThanOrEqual(32);
-  expect(rect(screen.getByText("First").element()).top).toBeGreaterThanOrEqual(
-    rect(tree).top - 0.5,
-  );
-  // A row with the API-credit cost note runs taller than the scroller's floor, but its icon,
-  // Check and the note that the click can bill sit in the part that shows.
-  const [first] = systemRows();
-  expect(whollyInside(first!.querySelector("svg")!, restScroller())).toBe(true);
-  expect(whollyInside(first!.querySelector("button")!, restScroller())).toBe(true);
-  expect(whollyInside(screen.getByText("The check may be billed").element(), restScroller())).toBe(
-    true,
-  );
-  expectWholeSystemRows();
-  expectNoNestedScrolling();
-});
+// regression: AB#14028 at the narrowest sidebar the cost note wrapped below the scroller's floor.
+it.each([
+  { host: "the details column", width: undefined },
+  { host: "the narrowest sidebar", width: 190 },
+])(
+  "in a very short box at $host keeps a thread's title and one whole system row, scrolling the rest",
+  async ({ width }) => {
+    await using screen = await renderShortBox({
+      height: 250,
+      width,
+      answers: ["First", "Second"],
+      // One account of each kind, so no batch action stands before the first row.
+      holds: 2,
+      apiCreditAccount: "A company account that pays for API credits",
+    });
+    const tree = screen.getByRole("tree", { name: "Threads needing you" }).element();
+    // The first approval's title line (its top 32px) stays in view.
+    expect(rect(tree).height).toBeGreaterThanOrEqual(32);
+    expect(rect(screen.getByText("First").element()).top).toBeGreaterThanOrEqual(
+      rect(tree).top - 0.5,
+    );
+    // A row with the API-credit cost note runs taller than the scroller's floor, but its icon,
+    // Check and the note that the click can bill sit in the part that shows.
+    const [first] = systemRows();
+    expect(whollyInside(first!.querySelector("svg")!, restScroller())).toBe(true);
+    expect(whollyInside(first!.querySelector("button")!, restScroller())).toBe(true);
+    expect(
+      whollyInside(screen.getByText("The check may be billed").element(), restScroller()),
+    ).toBe(true);
+    expectWholeSystemRows();
+    expectNoNestedScrolling();
+  },
+);
 
 it.each([
   { answers: [], height: 330 },

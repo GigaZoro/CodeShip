@@ -44,6 +44,7 @@ import {
   THREAD_SIDEBAR_NAV_RAIL_WIDTH,
 } from "./threadSidebarWidth";
 import { SortableThreadRow } from "./sidebar/SidebarThreadRow";
+import { NEEDS_YOU_DETAILS_SLOT_CLASS } from "./sidebar/needsYouColumn";
 import { useAway } from "./sidebar/whileAwayPresence";
 import { SidebarProvider } from "./ui/sidebar";
 
@@ -807,150 +808,238 @@ async function renderSidebarColumn(props: { width: number; height: number }) {
   });
 }
 
-// regression: AB#14028 in a small window the box scrolled inside itself and its actions outgrew
-// their rows. Every part the box can hold is filled, at the sidebar foot's real width and height.
-it.each([
-  { size: "small", height: 528, width: THREAD_LIST_WIDTH.default },
-  { size: "laptop", height: 772, width: THREAD_LIST_WIDTH.default },
-  { size: "small", height: 528, width: THREAD_LIST_WIDTH.narrowest },
-])(
-  "fits a full Needs you box in a $size window at a $width px list without nested scrolling",
-  async ({ height, width }) => {
-    using stack = new DisposableStack();
-    const style = document.createElement("style");
-    style.textContent = appCss;
-    document.head.append(style);
-    stack.defer(() => style.remove());
-    stack.defer(() => vi.mocked(useManualSteps).mockReset());
-    stack.defer(() => vi.mocked(useServerConfigs).mockReset());
-    stack.defer(() => vi.mocked(useAway).mockReset());
-    const activeProject = project("active");
-    const environmentId = activeProject.environmentId;
-    vi.mocked(useProjects).mockReturnValue([activeProject]);
-    vi.mocked(useServerConfigs).mockReturnValue(
-      new Map([
-        [
-          environmentId,
-          {
-            scratchWorkspaceRoot: null,
-            shellThreadFamilies: false,
-            environment: { capabilities: { threadFolders: false } },
-          } as unknown as EnvironmentServerConfig,
-        ],
-      ]),
-    );
-    const updatedAt = "2024-01-01T04:05:00.000Z";
-    const failedRuntime = (lastError: string) => ({
-      status: "failed" as const,
-      activeRunId: null,
-      providerInstanceId: ProviderInstanceId.make("codex"),
-      providerName: "Codex",
-      lastError,
-      updatedAt,
-    });
-    const waiting = Array.from({ length: 7 }, (_, index) => ({
-      ...threadShell(activeProject.id, index),
-      hasPendingApprovals: true,
-    }));
-    const failedByUser = {
-      ...threadShell(activeProject.id, 10),
-      title: "Failed run",
-      updatedAt,
-      runtime: failedRuntime("The provider stopped"),
-    };
-    const repairs = Array.from({ length: 10 }, (_, index) => ({
-      ...threadShell(activeProject.id, 20 + index),
-      createdBy: "agent" as const,
-      updatedAt,
-      runtime: failedRuntime(`Background job ${index} failed`),
-    }));
-    const finished = {
-      ...threadShell(activeProject.id, 40),
-      title: "Finished run",
-      latestRun: {
-        runId: "run-finished" as never,
-        status: "completed" as const,
-        assistantMessageId: null,
-        requestedAt: "2024-01-01T03:50:00.000Z",
-        startedAt: "2024-01-01T03:50:00.000Z",
-        completedAt: "2024-01-01T04:00:00.000Z",
-      },
-      lastVisitedAt: "2024-01-01T03:00:00.000Z",
-    };
-    vi.mocked(useQuietThreadShells).mockReturnValue([
-      ...waiting,
-      failedByUser,
-      ...repairs,
-      finished,
-    ]);
-    vi.mocked(useAway).mockReturnValue({
-      since: Date.parse("2024-01-01T03:30:00.000Z"),
-      until: Date.parse("2024-01-01T05:00:00.000Z"),
-    });
-    const signIn = (account: string) => ({
-      environmentId,
-      step: {
-        id: `login-expired:${account}`,
-        kind: "login-expired",
-        machine: "Mac",
-        instanceId: account,
-        driver: "claudeAgent",
-        accountName: account,
-      },
-    });
-    const steps = Array.from({ length: 10 }, (_, index) => ({
-      threadId: `step-${index}`,
-      title: `Link machine ${index}`,
-      step: `Link machine ${index}`,
-      kind: "hands-on",
+/** Every part the Needs you box can hold, as the sidebar reads it from its hooks. */
+function mockFullNeedsYouBox(props: { readonly signIns: number; readonly recovered: boolean }) {
+  const stack = new DisposableStack();
+  const style = document.createElement("style");
+  style.textContent = appCss;
+  document.head.append(style);
+  stack.defer(() => style.remove());
+  stack.defer(() => vi.mocked(useManualSteps).mockReset());
+  stack.defer(() => vi.mocked(useServerConfigs).mockReset());
+  stack.defer(() => vi.mocked(useAway).mockReset());
+  const activeProject = project("active");
+  const environmentId = activeProject.environmentId;
+  vi.mocked(useProjects).mockReturnValue([activeProject]);
+  vi.mocked(useServerConfigs).mockReturnValue(
+    new Map([
+      [
+        environmentId,
+        {
+          scratchWorkspaceRoot: null,
+          shellThreadFamilies: false,
+          environment: { capabilities: { threadFolders: false } },
+        } as unknown as EnvironmentServerConfig,
+      ],
+    ]),
+  );
+  const updatedAt = "2024-01-01T04:05:00.000Z";
+  const failedRuntime = (lastError: string) => ({
+    status: "failed" as const,
+    activeRunId: null,
+    providerInstanceId: ProviderInstanceId.make("codex"),
+    providerName: "Codex",
+    lastError,
+    updatedAt,
+  });
+  const waiting = Array.from({ length: 7 }, (_, index) => ({
+    ...threadShell(activeProject.id, index),
+    hasPendingApprovals: true,
+  }));
+  const failedByUser = {
+    ...threadShell(activeProject.id, 10),
+    title: "Failed run",
+    updatedAt,
+    runtime: failedRuntime("The provider stopped"),
+  };
+  const repairs = Array.from({ length: 10 }, (_, index) => ({
+    ...threadShell(activeProject.id, 20 + index),
+    createdBy: "agent" as const,
+    updatedAt,
+    runtime: failedRuntime(`Background job ${index} failed`),
+  }));
+  const finished = {
+    ...threadShell(activeProject.id, 40),
+    title: "Finished run",
+    latestRun: {
+      runId: "run-finished" as never,
+      status: "completed" as const,
+      assistantMessageId: null,
+      requestedAt: "2024-01-01T03:50:00.000Z",
+      startedAt: "2024-01-01T03:50:00.000Z",
+      completedAt: "2024-01-01T04:00:00.000Z",
+    },
+    lastVisitedAt: "2024-01-01T03:00:00.000Z",
+  };
+  // Continued on its own once its usage limit reset, while the user was away.
+  const recovered = {
+    ...threadShell(activeProject.id, 50),
+    title: "Recovered run",
+    limitRecovery: {
+      runId: "run-limited" as never,
+      resetAt: "2024-01-01T04:00:00.000Z",
+      autoResume: true,
+    },
+    latestRun: {
+      runId: "run-resumed" as never,
+      status: "running" as const,
+      assistantMessageId: null,
+      requestedAt: "2024-01-01T04:01:00.000Z",
+      startedAt: "2024-01-01T04:01:00.000Z",
+      completedAt: null,
+    },
+  };
+  vi.mocked(useQuietThreadShells).mockReturnValue([
+    ...waiting,
+    failedByUser,
+    ...repairs,
+    finished,
+    ...(props.recovered ? [recovered] : []),
+  ]);
+  vi.mocked(useAway).mockReturnValue({
+    since: Date.parse("2024-01-01T03:30:00.000Z"),
+    until: Date.parse("2024-01-01T05:00:00.000Z"),
+  });
+  const signIn = (account: string) => ({
+    environmentId,
+    step: {
+      id: `login-expired:${account}`,
+      kind: "login-expired",
       machine: "Mac",
-      updatedAt,
-      url: "https://thread.page",
-    }));
-    vi.mocked(useManualSteps).mockReturnValue({
-      state: {
-        view: {
-          status: "listed",
-          groups: [{ machine: "Mac", steps, detected: [signIn("work"), signIn("home")] }],
-          classes: [],
-          count: steps.length + 2,
-          reviewEnvironmentId: null,
-          chatHosts: [],
-          readFailures: [],
-          coverage: { read: 0, total: 0, oldestReadAt: null },
-        },
-        refreshing: false,
-        memoryStarvations: [],
+      instanceId: account,
+      driver: "claudeAgent",
+      accountName: account,
+    },
+  });
+  const steps = Array.from({ length: 10 }, (_, index) => ({
+    threadId: `step-${index}`,
+    title: `Link machine ${index}`,
+    step: `Link machine ${index}`,
+    kind: "hands-on",
+    machine: "Mac",
+    updatedAt,
+    url: "https://thread.page",
+  }));
+  const detected = ["work", "home"].slice(0, props.signIns).map(signIn);
+  vi.mocked(useManualSteps).mockReturnValue({
+    state: {
+      view: {
+        status: "listed",
+        groups: [{ machine: "Mac", steps, detected }],
+        classes: [],
+        count: steps.length + detected.length,
+        reviewEnvironmentId: null,
+        chatHosts: [],
+        readFailures: [],
+        coverage: { read: 0, total: 0, oldestReadAt: null },
       },
-      refresh: () => {},
-    } as unknown as ReturnType<typeof useManualSteps>);
-    await using screen = await renderSidebarColumn({ width, height });
-    const region = screen.getByRole("region", { name: "Needs you" });
+      refreshing: false,
+      memoryStarvations: [],
+    },
+    refresh: () => {},
+  } as unknown as ReturnType<typeof useManualSteps>);
+  return stack;
+}
+
+/** The chat's details column: a canvas of `height` whose slot hosts the box, restored after. */
+async function renderDetailsSlot(props: { height: number }) {
+  const canvas = document.createElement("div");
+  canvas.style.cssText = `position: relative; width: 720px; height: ${props.height}px`;
+  const slot = document.createElement("div");
+  slot.className = NEEDS_YOU_DETAILS_SLOT_CLASS;
+  slot.dataset.needsYouSlot = "";
+  canvas.append(slot);
+  document.body.append(canvas);
+  const screen = await render(
+    <SidebarProvider>
+      <Sidebar
+        routeReveal={{ observedKey: null, pendingKey: null, widenedKey: null }}
+        needsYouPanelTarget={slot}
+      />
+    </SidebarProvider>,
+    { router: "/" },
+  );
+  const unmount = screen[Symbol.asyncDispose].bind(screen);
+  return Object.assign(screen, {
+    [Symbol.asyncDispose]: async () => {
+      await unmount();
+      canvas.remove();
+    },
+  });
+}
+
+const scrollsInside = (element: Element) =>
+  ["auto", "scroll"].includes(getComputedStyle(element).overflowY) &&
+  element.scrollHeight > element.clientHeight + 0.5;
+
+/** Wholly in view: inside the box and inside every scroller between them. */
+function whollyInView(element: Element, box: Element) {
+  const { top, bottom } = element.getBoundingClientRect();
+  for (let frame = element.parentElement; frame !== null; frame = frame.parentElement) {
+    if (frame !== box && getComputedStyle(frame).overflowY === "visible") continue;
+    const rect = frame.getBoundingClientRect();
+    if (top < rect.top - 0.5 || bottom > rect.bottom + 0.5) return false;
+    if (frame === box) return true;
+  }
+  return false;
+}
+
+// regression: AB#14028 in a small window the box scrolled inside itself and its actions outgrew
+// their rows. Every part the box can hold is filled, at each host's real width and height: the
+// while-away strip with one count or two, and System items led by a batch action or by its row.
+// Past 40% of its column the box grows only as far as its floors need.
+it.each([
+  { size: "small", height: 528, width: "default", signIns: 2, recovered: false },
+  { size: "laptop", height: 772, width: "default", signIns: 2, recovered: false },
+  { size: "small", height: 528, width: "narrowest", signIns: 2, recovered: false },
+  { size: "small", height: 528, width: "narrowest", signIns: 2, recovered: true },
+  { size: "small", height: 528, width: "narrowest", signIns: 1, recovered: true },
+  { size: "small", height: 528, width: "details", signIns: 1, recovered: true },
+] as const)(
+  "fits a full Needs you box in a $size window at the $width width, $signIns sign-ins, recovered $recovered",
+  async ({ size, height, width, signIns, recovered }) => {
+    using _box = mockFullNeedsYouBox({ signIns, recovered });
+    const errors: string[] = [];
+    const recordError = (event: ErrorEvent) => errors.push(event.message);
+    window.addEventListener("error", recordError);
+    using _errors = { [Symbol.dispose]: () => window.removeEventListener("error", recordError) };
+    await using _screen =
+      width === "details"
+        ? await renderDetailsSlot({ height: 500 })
+        : await renderSidebarColumn({ width: THREAD_LIST_WIDTH[width], height });
+    const region = page.getByRole("region", { name: "Needs you" });
     const box = region.element();
     await expect.element(region.getByRole("button", { name: "Caught up" })).toBeInTheDocument();
     await expect.element(region.getByText("Finished run", { exact: true })).toBeInTheDocument();
-    expect(box.getBoundingClientRect().width).toBeLessThan(width);
-    expect(box.getBoundingClientRect().height).toBeLessThanOrEqual(height * 0.4);
-
+    if (recovered) await expect.element(region.getByText("1 recovered")).toBeInTheDocument();
+    const column = width === "details" ? 500 : height;
+    if (width === "details") expect(box.closest("[data-needs-you-slot]")).not.toBeNull();
+    expect(box.getBoundingClientRect().height).toBeLessThanOrEqual(
+      column * (size === "laptop" ? 0.4 : 0.6),
+    );
     expect(box.scrollHeight).toBeLessThanOrEqual(box.clientHeight + 0.5);
-    const scrolls = (element: Element) =>
-      ["auto", "scroll"].includes(getComputedStyle(element).overflowY) &&
-      element.scrollHeight > element.clientHeight + 0.5;
     const nested = [...box.querySelectorAll("*")].filter(
       (element) =>
-        scrolls(element) &&
+        scrollsInside(element) &&
         [...box.querySelectorAll("*")].some(
-          (outer) => outer !== element && outer.contains(element) && scrolls(outer),
+          (outer) => outer !== element && outer.contains(element) && scrollsInside(outer),
         ),
     );
     expect(nested).toEqual([]);
-    const inView = (element: Element) => {
-      const { top, bottom } = element.getBoundingClientRect();
-      const frame = box.getBoundingClientRect();
-      return top >= frame.top - 0.5 && bottom <= frame.bottom + 0.5;
-    };
-    expect(inView(region.getByRole("button", { name: /^Thread 0,/ }).element())).toBe(true);
-    expect(inView(region.getByRole("button", { name: /^Sign in to all/ }).element())).toBe(true);
+    // The first thread's title line, and the System heading with its first action whole: the
+    // batch row, or else the first row with all its text.
+    expect(whollyInView(region.getByText("Thread 0", { exact: true }).element(), box)).toBe(true);
+    expect(whollyInView(region.getByRole("button", { name: /^System items/ }).element(), box)).toBe(
+      true,
+    );
+    expect(
+      whollyInView(
+        signIns > 1
+          ? region.getByRole("button", { name: /^Sign in to all/ }).element()
+          : box.querySelector("[data-system-row]")!,
+        box,
+      ),
+    ).toBe(true);
 
     const titleSize = Number.parseFloat(
       getComputedStyle(region.getByText("Thread 0", { exact: true }).element()).fontSize,
@@ -962,63 +1051,129 @@ it.each([
     for (const action of actions) {
       expect(Number.parseFloat(getComputedStyle(action).fontSize)).toBeLessThanOrEqual(titleSize);
     }
+    // Measuring the floors must not resize what it watches, or the browser reports a loop, after
+    // the frame's observers have run.
+    let observed = false;
+    const probe = new ResizeObserver(() => {
+      observed = true;
+    });
+    probe.observe(box);
+    using _probe = { [Symbol.dispose]: () => probe.disconnect() };
+    await vi.waitFor(() => expect(observed).toBe(true));
+    expect(errors).toEqual([]);
   },
 );
 
 // regression: AB#13543 a long answer to a question ran past the box's right edge, cut off mid-word.
-it("wraps a long question answer inside the Needs you box at the narrowest list", async () => {
-  using stack = new DisposableStack();
-  const style = document.createElement("style");
-  style.textContent = appCss;
-  document.head.append(style);
-  stack.defer(() => style.remove());
-  const activeProject = project("active");
-  vi.mocked(useProjects).mockReturnValue([activeProject]);
-  vi.mocked(useQuietThreadShells).mockReturnValue([
-    { ...threadShell(activeProject.id, 0), title: "Asking", hasPendingUserInput: true },
-  ]);
-  const requests = Atom.make<PendingThreadRequests>({
-    approvals: [],
-    userInputs: [
+// regression: AB#14028 the answers were 16px targets, and long approval labels ran out of the box.
+it.each([
+  {
+    kind: "question",
+    requests: {
+      approvals: [],
+      userInputs: [
+        {
+          requestId: RuntimeRequestId.make("request-schema"),
+          createdAt: "2024-01-01T04:00:00.000Z",
+          questions: [
+            {
+              id: "schema",
+              header: "Schema",
+              question: "Which schemas should the tool use?",
+              multiSelect: false,
+              options: [
+                {
+                  label: "Strict schemas that reject unknown fields (Recommended)",
+                  description: "Strict",
+                },
+                { label: "Loose", description: "Loose" },
+              ],
+            },
+          ],
+          responseCapability: "live",
+          dismissible: false,
+        },
+      ],
+    },
+    longest: /^Strict schemas/,
+  },
+  {
+    kind: "approval",
+    requests: {
+      approvals: [
+        {
+          requestId: RuntimeRequestId.make("request-command"),
+          requestKind: "command",
+          createdAt: "2024-01-01T04:00:00.000Z",
+          detail: "pnpm install",
+          options: [
+            { decision: "decline", label: "No, and tell the agent what to do differently" },
+            { decision: "acceptForSession", label: "Yes, and do not ask again this session" },
+            { decision: "accept", label: "Yes, run this command once" },
+          ],
+          responseCapability: "live",
+        },
+      ],
+      userInputs: [],
+    },
+    longest: /^No, and tell the agent/,
+  },
+] satisfies ReadonlyArray<{ kind: string; requests: PendingThreadRequests; longest: RegExp }>)(
+  "wraps a $kind's long answers inside the Needs you box at the narrowest list, each a 24px target",
+  async ({ kind, requests, longest }) => {
+    using stack = new DisposableStack();
+    const style = document.createElement("style");
+    style.textContent = appCss;
+    document.head.append(style);
+    stack.defer(() => style.remove());
+    const activeProject = project("active");
+    vi.mocked(useProjects).mockReturnValue([activeProject]);
+    vi.mocked(useQuietThreadShells).mockReturnValue([
       {
-        requestId: RuntimeRequestId.make("request-schema"),
-        createdAt: "2024-01-01T04:00:00.000Z",
-        questions: [
-          {
-            id: "schema",
-            header: "Schema",
-            question: "Which schemas should the tool use?",
-            multiSelect: false,
-            options: [
-              {
-                label: "Strict schemas that reject unknown fields (Recommended)",
-                description: "Strict",
-              },
-              { label: "Loose", description: "Loose" },
-            ],
-          },
-        ],
-        responseCapability: "live",
-        dismissible: false,
+        ...threadShell(activeProject.id, 0),
+        title: "Asking",
+        ...(kind === "question" ? { hasPendingUserInput: true } : { hasPendingApprovals: true }),
       },
-    ],
-  });
-  const pending = vi
-    .spyOn(environmentThreadDetails, "pendingRequestsAtom")
-    .mockReturnValue(requests);
-  stack.defer(() => pending.mockRestore());
-  await using screen = await renderSidebarColumn({
-    width: THREAD_LIST_WIDTH.narrowest,
-    height: 772,
-  });
-  const region = screen.getByRole("region", { name: "Needs you" });
-  const answer = region.getByRole("button", { name: /^Strict schemas/ });
-  await expect.element(answer).toBeVisible();
-  const box = region.element().getBoundingClientRect();
-  expect(box.width).toBeLessThan(THREAD_LIST_WIDTH.narrowest);
-  const { left, right } = answer.element().getBoundingClientRect();
-  expect([left >= box.left, right <= box.right]).toEqual([true, true]);
-});
+    ]);
+    const pending = vi
+      .spyOn(environmentThreadDetails, "pendingRequestsAtom")
+      .mockReturnValue(Atom.make(requests));
+    stack.defer(() => pending.mockRestore());
+    await using screen = await renderSidebarColumn({
+      width: THREAD_LIST_WIDTH.narrowest,
+      height: 772,
+    });
+    const region = screen.getByRole("region", { name: "Needs you" });
+    const answer = region.getByRole("button", { name: longest });
+    await expect.element(answer).toBeVisible();
+    const box = region.element();
+    expect(box.getBoundingClientRect().width).toBeLessThan(THREAD_LIST_WIDTH.narrowest);
+    expect(box.scrollWidth).toBeLessThanOrEqual(box.clientWidth);
+    // The label runs onto more lines instead of past the edge.
+    expect(answer.element().getBoundingClientRect().height).toBeGreaterThanOrEqual(
+      2 * Number.parseFloat(getComputedStyle(answer.element()).lineHeight),
+    );
+    const actions = [
+      ...box.querySelectorAll<HTMLElement>('[data-sidebar-row] [data-slot="inline-button"]'),
+    ].filter((action) => action.closest("li")?.textContent?.includes("Asking"));
+    expect(actions.length).toBeGreaterThanOrEqual(2);
+    const edges = box.getBoundingClientRect();
+    for (const action of actions) {
+      const { left, right, width, height } = action.getBoundingClientRect();
+      expect([action.textContent, width >= 24, height >= 24]).toEqual([
+        action.textContent,
+        true,
+        true,
+      ]);
+      expect([action.textContent, left >= edges.left, right <= edges.right]).toEqual([
+        action.textContent,
+        true,
+        true,
+      ]);
+      expect(whollyInView(action, box)).toBe(true);
+    }
+  },
+);
 
 describe("sidebar filter menu", () => {
   it("opens the archived threads page without the command palette", async () => {

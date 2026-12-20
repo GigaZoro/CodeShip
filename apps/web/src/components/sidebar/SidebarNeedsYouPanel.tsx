@@ -2,8 +2,16 @@ import type { DetectedManualStepEntry } from "@t3tools/client-runtime/state/manu
 import type { WhileAwaySummary } from "@t3tools/client-runtime/state/needs-you-triage";
 import type { ScopedThreadRef } from "@t3tools/contracts";
 import { CircleCheckIcon, ChevronRightIcon, RotateCcwIcon } from "lucide-react";
-import { useState, type HTMLAttributes, type KeyboardEvent, type ReactNode } from "react";
+import {
+  useLayoutEffect,
+  useRef,
+  useState,
+  type HTMLAttributes,
+  type KeyboardEvent,
+  type ReactNode,
+} from "react";
 
+import { observeResize } from "../../lib/observeResize";
 import { attachTriageTree } from "../../lib/sidebarTree";
 import { workspaceAreaProps } from "../../lib/workspaceFocus";
 import { t, tn } from "~/i18n";
@@ -17,15 +25,65 @@ import {
   NEEDS_YOU_LATER_ROW_ID,
 } from "./NeedsYouBoxRow";
 import { SidebarNeedsYouHeader } from "./SidebarListMarkers";
+import { NEEDS_YOU_FLOOR_VARIABLE } from "./needsYouColumn";
 import {
   AutomationRepairRows,
   SidebarNeedsYouSystemGroup,
-  SYSTEM_GROUP_FLOOR_CLASS,
   type AutomationRepairGroup,
   type SystemBlockerSelection,
 } from "./SidebarNeedsYouSystemGroup";
 
 const GROUP_DIVIDER_CLASS = "mt-1 border-t border-border/60 pt-1";
+const REST_FLOOR_VARIABLE = "--needs-you-rest-floor";
+
+/**
+ * Holds the box's two lists at their floors and tells the host what the box needs at them, so its
+ * cap gives way before the box would scroll. The rest's floor is its heading and first action as
+ * drawn: rows wrap with the width and the language.
+ */
+function holdFloors(wrapper: HTMLElement) {
+  const host = wrapper.parentElement;
+  const section = wrapper.querySelector("section");
+  const rest = wrapper.querySelector<HTMLElement>("[data-needs-you-rest]");
+  const restContent = rest?.firstElementChild;
+  if (!host || !section || !rest || !restContent) return () => {};
+  const update = () => {
+    const lead = [...rest.querySelectorAll("[data-needs-you-lead]")].find(
+      (element) => element.getClientRects().length > 0,
+    );
+    if (lead === undefined) rest.style.removeProperty(REST_FLOOR_VARIABLE);
+    else {
+      const bottom = lead.getBoundingClientRect().bottom - rest.getBoundingClientRect().top;
+      rest.style.setProperty(REST_FLOOR_VARIABLE, `${bottom + rest.scrollTop}px`);
+    }
+    // The box as drawn, less what each list stands above its floor, plus what it scrolls.
+    const slack = [...section.querySelectorAll<HTMLElement>("[data-needs-you-list]")]
+      .filter((list) => list.getClientRects().length > 0)
+      .reduce(
+        (sum, list) =>
+          sum +
+          list.getBoundingClientRect().height -
+          Number.parseFloat(getComputedStyle(list).minHeight),
+        0,
+      );
+    const floor =
+      host.getBoundingClientRect().height - slack + section.scrollHeight - section.clientHeight;
+    host.style.setProperty(NEEDS_YOU_FLOOR_VARIABLE, `${Math.ceil(floor)}px`);
+  };
+  update();
+  // A floor moves the box's scrollbars, which resize what is watched here. Written from inside the
+  // observer, that resize lands in the same frame, which the browser reports as a loop.
+  let frame = 0;
+  const stop = observeResize([...section.children, restContent], () => {
+    cancelAnimationFrame(frame);
+    frame = requestAnimationFrame(update);
+  });
+  return () => {
+    stop();
+    cancelAnimationFrame(frame);
+    host.style.removeProperty(NEEDS_YOU_FLOOR_VARIABLE);
+  };
+}
 
 /**
  * The Needs you box, under the chat or at the sidebar foot: what changed while the user was away,
@@ -56,12 +114,42 @@ export function SidebarNeedsYouPanel(props: {
   const needsYou = waitingCount + systemCount > 0;
   const hasRows = waitingCount + props.finishedRows.length > 0;
   const restShown = systemCount + props.repairs.length + props.finishedRows.length > 0;
+  const wrapperRef = useRef<HTMLDivElement>(null);
+  const awayShown = props.whileAway !== null;
+  const threadsShown = waitingCount > 0;
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- measures the drawn parts, again whenever one comes or goes
+  useLayoutEffect(
+    () => (wrapperRef.current ? holdFloors(wrapperRef.current) : undefined),
+    [
+      // oxlint-disable-next-line react/exhaustive-effect-dependencies -- A part that comes or goes changes what is measured and watched.
+      awayShown,
+      needsYou,
+      threadsShown,
+      restShown,
+    ],
+  );
   return (
     <div
+      ref={wrapperRef}
       className="group/needs-you relative flex min-h-0 flex-col"
       onBlur={(event) => {
-        const next = event.relatedTarget;
-        if (next instanceof Node && !event.currentTarget.contains(next)) setKeysShown(false);
+        const wrapper = event.currentTarget;
+        const { relatedTarget, target } = event;
+        if (relatedTarget !== null) {
+          if (!wrapper.contains(relatedTarget)) setKeysShown(false);
+          return;
+        }
+        // With no destination the user left, unless the control went away or is busy, or the
+        // window lost focus. A removal finishes after this handler, so look then.
+        queueMicrotask(() => {
+          if (
+            target.isConnected &&
+            !target.matches(":disabled") &&
+            !wrapper.contains(document.activeElement)
+          ) {
+            setKeysShown(false);
+          }
+        });
       }}
     >
       <section
@@ -76,7 +164,7 @@ export function SidebarNeedsYouPanel(props: {
         }}
         className={cn(
           // Two scrollers side by side, never one in another: the threads that wait, and below
-          // them the rest. The box itself scrolls only when it is shorter than both their floors.
+          // them the rest. The box itself scrolls only when its host cannot give it both floors.
           // Its own text size, so inline actions read alike under the chat and at the sidebar foot.
           "flex min-h-0 flex-col overflow-y-auto overscroll-contain rounded-2xl border bg-sidebar p-1.5 text-sm text-sidebar-foreground shadow-sm",
           needsYou ? "border-warning/40" : "border-border",
@@ -101,6 +189,7 @@ export function SidebarNeedsYouPanel(props: {
               // (1e4). Shrink is shared by factor times height, so steps of 1e4 leave the higher
               // scroller whole to the pixel. Keep factors >= 1: a sum below 1 shrinks only that
               // share of the overflow.
+              data-needs-you-list=""
               className={cn(
                 "flex flex-col gap-px overflow-y-auto overscroll-contain",
                 props.rows.length > 0 ? "min-h-8" : "min-h-7 shrink-[100000000]",
@@ -126,24 +215,27 @@ export function SidebarNeedsYouPanel(props: {
             <div aria-hidden className={cn("shrink-0", GROUP_DIVIDER_CLASS)} />
           ) : null}
           {/* Stays mounted while empty, so the System group can still move focus off its last row. */}
+          {/* Its floor is a group heading, or the System heading and first action while open. */}
           <div
             hidden={!restShown}
-            className={cn(
-              "shrink-[10000] overflow-y-auto overscroll-contain",
-              SYSTEM_GROUP_FLOOR_CLASS,
-            )}
+            data-needs-you-list=""
+            data-needs-you-rest=""
+            className="min-h-[max(1.75rem,var(--needs-you-rest-floor,0px))] shrink-[10000] overflow-y-auto overscroll-contain"
           >
-            <SidebarNeedsYouSystemGroup selection={props.blockers} onSignIn={props.onSignIn} />
-            <AutomationRepairRows groups={props.repairs} onOpen={props.onOpenRepair} />
-            {props.finishedRows.length > 0 ? (
-              <FinishedTree
-                divided={systemCount + props.repairs.length > 0}
-                open={finishedOpen}
-                onToggle={() => setFinishedOpen((open) => !open)}
-                onSettleAll={props.onSettleAllFinished}
-                rows={props.finishedRows}
-              />
-            ) : null}
+            {/* Grows with what it holds, so a resize says when the floor may have moved. */}
+            <div>
+              <SidebarNeedsYouSystemGroup selection={props.blockers} onSignIn={props.onSignIn} />
+              <AutomationRepairRows groups={props.repairs} onOpen={props.onOpenRepair} />
+              {props.finishedRows.length > 0 ? (
+                <FinishedTree
+                  divided={systemCount + props.repairs.length > 0}
+                  open={finishedOpen}
+                  onToggle={() => setFinishedOpen((open) => !open)}
+                  onSettleAll={props.onSettleAllFinished}
+                  rows={props.finishedRows}
+                />
+              ) : null}
+            </div>
           </div>
         </div>
       </section>

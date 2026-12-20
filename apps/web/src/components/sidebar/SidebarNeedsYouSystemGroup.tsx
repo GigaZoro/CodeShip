@@ -53,14 +53,6 @@ export type AutomationRepairGroup = {
   readonly threads: ReadonlyArray<Pick<EnvironmentThreadShell, "id" | "environmentId" | "title">>;
 };
 
-/**
- * The least height of the scroller that holds this group in the box: its heading and, while it is
- * open, its first action, the batch row or else the first blocker (a heading and a row are 28px
- * and 44px). Past that the scroller scrolls rather than the box.
- */
-export const SYSTEM_GROUP_FLOOR_CLASS =
-  "min-h-7 has-[[data-system-floor=batch]]:min-h-14 has-[[data-system-floor=row]]:min-h-18";
-
 /** Releases an account's hold, so its next turn tries it again. */
 function useRetryUsageHold() {
   const retryUsageLimit = useAtomCommand(serverEnvironment.retryUsageLimit, {
@@ -107,6 +99,8 @@ function BlockerRow(props: {
   readonly blocker: OperatorBlocker;
   readonly onSignIn: (entries: ReadonlyArray<DetectedManualStepEntry>) => void;
   readonly index: number;
+  /** The group's first action, which a short box keeps whole in view. */
+  readonly lead: boolean;
 }) {
   const { blocker } = props;
   const timestampFormat = usePrimarySettings((settings) => settings.timestampFormat);
@@ -201,9 +195,8 @@ function BlockerRow(props: {
   return (
     <li
       data-system-row={props.index}
+      data-needs-you-lead={props.lead ? "" : undefined}
       data-ui-usage={`system-blocker:${blocker.kind}`}
-      // A row can wrap past the one row a short box keeps in view, so its icon and button sit by
-      // the title.
       className="flex min-h-11 list-none items-start gap-1.5 rounded-md px-2 py-1"
     >
       {/* Centres the icon on the 20px title line. */}
@@ -296,10 +289,13 @@ export function SidebarNeedsYouSystemGroup(props: {
     const rows = root.querySelectorAll<HTMLElement>("[data-system-row]");
     const target = rows[Math.min(index, rows.length - 1)]?.querySelector<HTMLElement>("button, a");
     // The last blocker took the whole group with it, so the box's own first row is next.
+    const box = root.closest("section");
     const next =
       target ??
       root.querySelector<HTMLElement>("[data-system-toggle]") ??
-      root.closest("section")?.querySelector<HTMLElement>("[data-sidebar-row]");
+      box?.querySelector<HTMLElement>("[data-sidebar-row]") ??
+      // Only the while-away strip is left.
+      box?.querySelector<HTMLElement>("button:not(:disabled), a[href]");
     // Focusing a row of this group records it again.
     focusedRow.current = null;
     // The rows scroll in a short box, so the next one may sit out of view.
@@ -347,7 +343,7 @@ export function SidebarNeedsYouSystemGroup(props: {
       data: { source: "user-action" },
     });
   };
-  const batchAction = (batch: (typeof batches)[number]) => {
+  const batchAction = (batch: (typeof batches)[number], index: number) => {
     const label = BATCH_LABELS[batch.kind](batch.members.length);
     const run =
       batch.kind === "usage-hold"
@@ -356,6 +352,7 @@ export function SidebarNeedsYouSystemGroup(props: {
     return (
       <Button
         key={batch.kind}
+        data-needs-you-lead={index === 0 ? "" : undefined}
         size="xs"
         variant="outline"
         aria-label={label.name}
@@ -374,7 +371,6 @@ export function SidebarNeedsYouSystemGroup(props: {
       aria-label={t("System items")}
       data-testid="sidebar-needs-you-system"
       data-sidebar-tree-exempt=""
-      data-system-floor={open ? (batches.length > 0 ? "batch" : "row") : undefined}
       className="contents"
       onFocus={(event) => {
         const row = (event.target as HTMLElement).closest<HTMLElement>("[data-system-row]");
@@ -418,6 +414,7 @@ export function SidebarNeedsYouSystemGroup(props: {
               key={blocker.key}
               blocker={blocker}
               index={index}
+              lead={index === 0 && batches.length === 0}
               onSignIn={props.onSignIn}
             />
           ))}

@@ -107,6 +107,13 @@ function needsYouReasonOf(thread: EnvironmentThreadShell): NeedsYouReason {
     : "failed";
 }
 
+/**
+ * A request's buttons wrap inside the box, long labels included, each a target of at least 24px
+ * with room between wrapped lines.
+ */
+const REQUEST_ACTIONS_CLASS =
+  "flex min-w-0 flex-wrap items-center gap-x-3 gap-y-1 ps-5 pt-1 wrap-anywhere [--inline-button-text-align:start] [--inline-button-white-space:normal] [&_[data-slot=inline-button]]:min-h-6 [&_[data-slot=inline-button]]:min-w-6 [&_[data-slot=inline-button]]:max-w-full";
+
 function firstLine(text: string): string {
   return text.trimStart().split("\n", 1)[0] ?? "";
 }
@@ -173,7 +180,7 @@ function ApprovalRequest(props: {
       </RequestLine>
       {live ? (
         // Buttons answer the request; the row's own click opens the thread.
-        <div className="flex items-center gap-3 ps-5 pt-1" onClick={stopRowActivation}>
+        <div className={REQUEST_ACTIONS_CLASS} onClick={stopRowActivation}>
           <ComposerPendingApprovalActions
             presentation="inline"
             requestId={approval.requestId}
@@ -236,10 +243,7 @@ function QuestionRequest(props: {
       </RequestLine>
       {answers !== null && userInput !== null ? (
         // Buttons answer the question; the row's own click opens the thread.
-        <div
-          className="flex min-w-0 flex-wrap items-center gap-x-3 ps-5 pt-1 wrap-anywhere [--inline-button-text-align:start] [--inline-button-white-space:normal] [&_[data-slot=inline-button]]:max-w-full"
-          onClick={stopRowActivation}
-        >
+        <div className={REQUEST_ACTIONS_CLASS} onClick={stopRowActivation}>
           {answers.map((answer, index) => (
             <InlineButton
               key={answer.value}
