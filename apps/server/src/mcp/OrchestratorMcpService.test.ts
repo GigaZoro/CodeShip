@@ -6005,15 +6005,22 @@ describe("OrchestratorMcpService provider resolution", () => {
       }),
   );
 
+  // The backslash is a separator on Windows and a literal on POSIX, so either host catches escaping.
+  const targetPath = NodePath.resolve(NodePath.sep, "work\\review candidate");
+  const targetHead = "c".repeat(40);
+  const targetInput = {
+    task: "Review the candidate.",
+    role: "review" as const,
+    reviewTarget: { path: targetPath, head: targetHead },
+  };
+
   it.effect(
     "a shared review compares the target checkout while the parent HEAD stays unchanged",
     () =>
       Effect.gen(function* () {
         const parentPath = NodePath.resolve("coordinator");
-        const targetPath = NodePath.resolve("review-candidate");
         const parentHead = "a".repeat(40);
         const previousHead = "b".repeat(40);
-        const targetHead = "c".repeat(40);
         const completedReview = (
           id: string,
           worktree: string,
@@ -6033,12 +6040,7 @@ describe("OrchestratorMcpService provider resolution", () => {
         const dispatched = yield* Ref.make<ReadonlyArray<OrchestrationV2ServerCommand>>([]);
         yield* Effect.gen(function* () {
           const service = yield* OrchestratorMcpService.OrchestratorMcpService;
-          const input = {
-            task: "Review the candidate.",
-            role: "review" as const,
-            isolation: "shared" as const,
-            reviewTarget: { path: targetPath, head: targetHead },
-          };
+          const input = { ...targetInput, isolation: "shared" as const };
           const result = yield* service.delegateTask(scope, input).pipe(Effect.result);
           assert.isTrue(
             Result.isSuccess(result),
@@ -6052,7 +6054,7 @@ describe("OrchestratorMcpService provider resolution", () => {
             head: targetHead,
             path: targetPath,
           });
-          assert.include(request.task, targetPath);
+          assert.include(request.task, `in checkout \`${targetPath}\``);
           assert.include(request.task, targetHead);
 
           yield* Ref.set(tasks, [completedReview("node:target-done", targetPath, targetHead)]);
@@ -6096,13 +6098,6 @@ describe("OrchestratorMcpService provider resolution", () => {
       }),
   );
 
-  const targetPath = NodePath.resolve("review-candidate");
-  const targetHead = "c".repeat(40);
-  const targetInput = {
-    task: "Review the candidate.",
-    role: "review" as const,
-    reviewTarget: { path: targetPath, head: targetHead },
-  };
   const withReviewCandidate = <A, E, R>(
     test: (
       service: OrchestratorMcpService.OrchestratorMcpService["Service"],
@@ -6204,7 +6199,7 @@ describe("OrchestratorMcpService provider resolution", () => {
         if (request?.type !== "delegated_task.request") return assert.fail("no review dispatched");
         assert.deepInclude(request.workspaceStrategy, { type: "worktree", baseRef: targetHead });
         assert.include(request.task, "Your checkout was created at commit");
-        assert.include(request.task, targetPath);
+        assert.include(request.task, `requested HEAD of \`${targetPath}\``);
         assert.notInclude(request.task, "Use that checkout explicitly");
       }),
     ),
