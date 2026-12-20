@@ -1,3 +1,10 @@
+import {
+  BLOCKED_MINUTES_RETENTION_DAYS,
+  type BlockedMinutesByClass,
+  type BlockedMinutesSummary,
+} from "@t3tools/client-runtime/state/needs-you-triage";
+import { NEEDS_YOU_REASON_CLASSES } from "@t3tools/client-runtime/state/thread-inbox";
+
 import { COMMAND_SOURCES, type CommandSource } from "../shortcuts/commandRuns";
 import type { UiCapture } from "./captureStore";
 import {
@@ -151,15 +158,92 @@ function countersSection(counters: UsageCounters, now: Date): string {
     .trimEnd();
 }
 
+function formatMinutes(value: number): string {
+  return value.toFixed(1);
+}
+
+function formatClassBreakdown(byClass: BlockedMinutesByClass): string {
+  return NEEDS_YOU_REASON_CLASSES.map(
+    (reasonClass) => `${code(reasonClass)} ${formatMinutes(byClass[reasonClass])}`,
+  ).join(", ");
+}
+
+function formatTrendLine(summary: BlockedMinutesSummary, recordedSince: string | null): string {
+  const { last7Days } = summary;
+  if (last7Days.direction === "insufficient-data" || last7Days.previousTotal === null) {
+    const since = recordedSince ? `; recording since ${recordedSince}` : "";
+    return `- 7-day trend: not enough history yet (needs 14 days${since})`;
+  }
+  const delta = last7Days.deltaMinutes ?? 0;
+  const absDelta = formatMinutes(Math.abs(delta));
+  const signedDelta = delta === 0 ? "0.0" : `${delta > 0 ? "+" : "-"}${absDelta}`;
+  const signedPercent =
+    last7Days.deltaPercent === null
+      ? null
+      : `${last7Days.deltaPercent > 0 ? "+" : ""}${last7Days.deltaPercent}%`;
+  const trend =
+    last7Days.direction === "flat"
+      ? `flat (${signedDelta} min${signedPercent === null ? "" : `, ${signedPercent}`})`
+      : `${last7Days.direction} ${absDelta} min${signedPercent === null ? "" : ` (${signedPercent})`}`;
+  return `- 7-day trend: ${trend} vs prior 7 days (${formatMinutes(last7Days.previousTotal)} min)`;
+}
+
+function blockedMinutesSection(
+  device: string,
+  blockedMinutes: {
+    readonly recordedSince: string | null;
+    readonly summary: BlockedMinutesSummary;
+  },
+): string {
+  const { recordedSince, summary } = blockedMinutes;
+  const lines = [
+    "## Needs you blocked minutes",
+    "",
+    `Device ${code(device)}. Agent-minutes threads waited in Needs you, measured from each thread's \`since\` time across connected environments. Linked desktops see the same fleet, so compare machines side by side or take the larger daily figure rather than adding them.`,
+  ];
+  if (recordedSince === null && summary.days.length === 0) {
+    return [...lines, "", "No blocked agent-minutes recorded yet."].join("\n");
+  }
+  if (recordedSince !== null) {
+    lines.push(
+      `Recorded by local day since ${recordedSince}; days older than ${BLOCKED_MINUTES_RETENTION_DAYS} are dropped.`,
+    );
+  }
+  lines.push(
+    "",
+    `- Today (${summary.today.day}): ${formatMinutes(summary.today.total)} min (${formatClassBreakdown(summary.today.byClass)})`,
+    `- Last 7 days (${summary.last7Days.from} to ${summary.last7Days.to}): ${formatMinutes(summary.last7Days.total)} min total, ${formatMinutes(summary.last7Days.dailyAverage)} min/day avg (${formatClassBreakdown(summary.last7Days.byClass)})`,
+    formatTrendLine(summary, recordedSince),
+  );
+  if (summary.days.length > 0) {
+    lines.push(
+      "",
+      "### Blocked minutes by day",
+      "",
+      "| Day | Total (min) | Blocked | Failed | Stalled | Review |",
+      "| --- | ---: | ---: | ---: | ---: | ---: |",
+      ...summary.days.map(
+        (day) =>
+          `| ${day.day} | ${formatMinutes(day.total)} | ${formatMinutes(day.byClass.blocked)} | ${formatMinutes(day.byClass.failed)} | ${formatMinutes(day.byClass.stalled)} | ${formatMinutes(day.byClass.review)} |`,
+      ),
+    );
+  }
+  return lines.join("\n");
+}
+
 export function uiFeedbackMarkdown(input: {
   readonly captures: ReadonlyArray<UiCapture>;
   readonly counters: UsageCounters;
+  readonly blockedMinutes?: {
+    readonly recordedSince: string | null;
+    readonly summary: BlockedMinutesSummary;
+  };
   readonly now: Date;
 }): string {
   const captures = input.captures.toSorted((left, right) =>
     left.createdAt.localeCompare(right.createdAt),
   );
-  return [
+  const sections = [
     "# CodeShip UI feedback",
     "",
     `Exported ${input.now.toISOString()}. ${captures.length} capture${captures.length === 1 ? "" : "s"}.`,
@@ -170,6 +254,10 @@ export function uiFeedbackMarkdown(input: {
     captures.length > 0 ? captures.map(captureSection).join("\n\n") : "No captures yet.",
     "",
     countersSection(input.counters, input.now),
-    "",
-  ].join("\n");
+  ];
+  if (input.blockedMinutes !== undefined) {
+    sections.push("", blockedMinutesSection(input.counters.device, input.blockedMinutes));
+  }
+  sections.push("");
+  return sections.join("\n");
 }

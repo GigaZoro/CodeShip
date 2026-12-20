@@ -1038,7 +1038,7 @@ describe("thread list folders", () => {
     ]);
   });
 
-  it("closes a folder down to the open thread and leads with every thread that needs you, longest wait first", () => {
+  it("closes a folder down to the open thread and leads with every thread that needs you, by reason class then longest wait", () => {
     const layout = buildThreadListV2Items({
       threads: [
         makeThread({ id: ThreadId.make("open"), title: "Open", projectId: projectA }),
@@ -1046,7 +1046,7 @@ describe("thread list folders", () => {
           id: ThreadId.make("approval"),
           title: "Approval",
           projectId: projectA,
-          updatedAt: "2026-06-01T01:00:00.000Z",
+          updatedAt: "2026-06-01T02:00:00.000Z",
           hasPendingApprovals: true,
         }),
         makeThread({ id: ThreadId.make("quiet"), title: "Quiet", projectId: projectA }),
@@ -1054,7 +1054,7 @@ describe("thread list folders", () => {
           id: ThreadId.make("settled-question"),
           title: "Settled question",
           projectId: projectA,
-          updatedAt: "2026-06-01T02:00:00.000Z",
+          updatedAt: "2026-06-01T03:00:00.000Z",
           hasPendingUserInput: true,
           settledOverride: "settled",
           settledAt: NOW,
@@ -1064,7 +1064,8 @@ describe("thread list folders", () => {
           title: "Other machine",
           environmentId: EnvironmentId.make("environment-remote"),
           projectId: projectB,
-          updatedAt: "2026-06-01T03:00:00.000Z",
+          // Older than the approval and question, yet still listed after them because guest review is lower urgency.
+          updatedAt: "2026-06-01T01:00:00.000Z",
           pinnedAt: NOW,
           pendingGuestMessageCount: 1,
         }),

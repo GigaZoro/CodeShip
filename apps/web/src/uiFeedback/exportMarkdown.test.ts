@@ -1,3 +1,4 @@
+import { selectBlockedMinutesByDay } from "@t3tools/client-runtime/state/needs-you-triage";
 import { assert, describe, it } from "vite-plus/test";
 
 import { uiFeedbackMarkdown } from "./exportMarkdown";
@@ -91,5 +92,71 @@ describe("uiFeedbackMarkdown", () => {
     });
 
     assert.include(markdown, "Nothing counted yet.");
+  });
+
+  it("includes daily Needs you blocked minutes and 7-day trend when provided", () => {
+    const startPrev = new Date(2026, 11, 10, 10, 0).getTime();
+    const startCurr = new Date(2026, 11, 20, 10, 0).getTime();
+    const summary = selectBlockedMinutesByDay({
+      now: now.getTime(),
+      timeZone: "local",
+      recordedSince: "2026-12-01",
+      intervals: [
+        { reasonClass: "blocked", since: startPrev, until: startPrev + 100 * 60_000 },
+        { reasonClass: "blocked", since: startCurr, until: startCurr + 40 * 60_000 },
+        { reasonClass: "failed", since: startCurr, until: startCurr + 20 * 60_000 },
+      ],
+    });
+    const markdown = uiFeedbackMarkdown({
+      now,
+      captures: [],
+      counters: { device: "device-1", days: {} },
+      blockedMinutes: { recordedSince: "2026-12-01", summary },
+    });
+
+    assert.include(markdown, "## Needs you blocked minutes");
+    assert.include(
+      markdown,
+      "- Today (2026-12-20): 60.0 min (`blocked` 40.0, `failed` 20.0, `stalled` 0.0, `review` 0.0)",
+    );
+    assert.include(
+      markdown,
+      "- Last 7 days (2026-12-14 to 2026-12-20): 60.0 min total, 8.6 min/day avg (`blocked` 40.0, `failed` 20.0, `stalled` 0.0, `review` 0.0)",
+    );
+    assert.include(markdown, "- 7-day trend: down 40.0 min (-40%) vs prior 7 days (100.0 min)");
+    assert.include(
+      markdown,
+      "### Blocked minutes by day\n\n| Day | Total (min) | Blocked | Failed | Stalled | Review |\n| --- | ---: | ---: | ---: | ---: | ---: |\n| 2026-12-20 | 60.0 | 40.0 | 20.0 | 0.0 | 0.0 |\n| 2026-12-10 | 100.0 | 100.0 | 0.0 | 0.0 | 0.0 |",
+    );
+
+    const flatSummary = selectBlockedMinutesByDay({
+      now: now.getTime(),
+      timeZone: "local",
+      recordedSince: "2026-12-01",
+      intervals: [
+        { reasonClass: "stalled", since: startPrev, until: startPrev + 50 * 60_000 },
+        { reasonClass: "stalled", since: startCurr, until: startCurr + 50 * 60_000 },
+      ],
+    });
+    assert.include(
+      uiFeedbackMarkdown({
+        now,
+        captures: [],
+        counters: { device: "device-1", days: {} },
+        blockedMinutes: { recordedSince: "2026-12-01", summary: flatSummary },
+      }),
+      "- 7-day trend: flat (0.0 min, 0%) vs prior 7 days (50.0 min)",
+    );
+
+    const emptySummary = selectBlockedMinutesByDay({ now: now.getTime(), timeZone: "local" });
+    assert.include(
+      uiFeedbackMarkdown({
+        now,
+        captures: [],
+        counters: { device: "device-1", days: {} },
+        blockedMinutes: { recordedSince: null, summary: emptySummary },
+      }),
+      "No blocked agent-minutes recorded yet.",
+    );
   });
 });

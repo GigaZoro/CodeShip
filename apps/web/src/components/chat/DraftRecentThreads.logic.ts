@@ -52,7 +52,7 @@ const byRecentActivity = (left: DraftRecentThread, right: DraftRecentThread) =>
 export function selectDraftRecentThreads<T extends DraftRecentThread>(
   threads: readonly T[],
   options: {
-    /** What needs the user now, longest wait first, as the sidebar collects it. */
+    /** What needs the user now, by reason class then longest wait first, as the sidebar collects it. */
     readonly waiting: readonly T[];
     readonly later: readonly T[];
     readonly hiddenTaskThreadKeys: ReadonlySet<string>;

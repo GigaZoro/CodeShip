@@ -30,6 +30,12 @@ import {
   subscribeUiCaptures,
   type UiCapture,
 } from "./captureStore";
+import {
+  clearBlockedMinutes,
+  hasBlockedMinutesData,
+  readBlockedMinutesLog,
+  subscribeBlockedMinutes,
+} from "./needsYouBlockedStore";
 import { readReminderState, UiFeedbackReminderMode, writeReminderState } from "./reminder";
 import {
   buildUiFeedbackMarkdown,
@@ -212,6 +218,7 @@ export function UiFeedbackSettingsSection() {
   const shortcut = shortcutLabelForCommand(keybindings, "uiFeedback.capture");
   const captures = useSyncExternalStore(subscribeUiCaptures, readUiCapturesSnapshot);
   const counters = useSyncExternalStore(subscribeUsageCounters, readUsageCounters);
+  const blockedMinutes = useSyncExternalStore(subscribeBlockedMinutes, readBlockedMinutesLog);
   const [reminder, setReminder] = useState(() => readReminderState());
   const [loadError, setLoadError] = useState(false);
 
@@ -253,6 +260,7 @@ export function UiFeedbackSettingsSection() {
     try {
       await clearUiCaptures();
       clearUsageCounters();
+      clearBlockedMinutes();
       refreshDesktopUiFeedbackExport();
     } catch (cause) {
       console.error("Could not clear UI feedback.", cause);
@@ -261,7 +269,10 @@ export function UiFeedbackSettingsSection() {
   };
 
   const countedSince = usageStart(counters);
-  const isEmpty = (captures?.length ?? 0) === 0 && countedSince === null;
+  const isEmpty =
+    (captures?.length ?? 0) === 0 &&
+    countedSince === null &&
+    !hasBlockedMinutesData(blockedMinutes);
 
   return (
     <SettingsSection
