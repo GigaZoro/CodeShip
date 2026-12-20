@@ -20,6 +20,7 @@ import { Atom } from "effect/reactivity";
 import { describe, expect, it, vi } from "vite-plus/test";
 import { page, userEvent } from "vite-plus/test/browser";
 
+import { afterObserverSteps } from "../../test/observerSteps";
 import { act, fakeTimers, render } from "../../test/render";
 import { openCommandPalette } from "../commandPaletteBus";
 import { DraftId, useComposerDraftStore } from "../composerDraftStore";
@@ -786,26 +787,25 @@ const THREAD_LIST_WIDTH = {
  * wide as the one in the report, restored after.
  */
 async function renderSidebarColumn(props: { width: number; height: number }) {
+  await using stack = new AsyncDisposableStack();
   const before = { width: window.innerWidth, height: window.innerHeight };
+  stack.defer(() => page.viewport(before.width, before.height));
   await page.viewport(1000, props.height);
-  const screen = await render(
-    <SidebarProvider style={{ height: props.height, minHeight: props.height }}>
-      <div className="flex min-w-0 flex-col" style={{ width: props.width }}>
-        <Sidebar
-          routeReveal={{ observedKey: null, pendingKey: null, widenedKey: null }}
-          needsYouPanelTarget={null}
-        />
-      </div>
-    </SidebarProvider>,
-    { router: "/" },
+  const screen = stack.use(
+    await render(
+      <SidebarProvider style={{ height: props.height, minHeight: props.height }}>
+        <div className="flex min-w-0 flex-col" style={{ width: props.width }}>
+          <Sidebar
+            routeReveal={{ observedKey: null, pendingKey: null, widenedKey: null }}
+            needsYouPanelTarget={null}
+          />
+        </div>
+      </SidebarProvider>,
+      { router: "/" },
+    ),
   );
-  const unmount = screen[Symbol.asyncDispose].bind(screen);
-  return Object.assign(screen, {
-    [Symbol.asyncDispose]: async () => {
-      await unmount();
-      await page.viewport(before.width, before.height);
-    },
-  });
+  const cleanup = stack.move();
+  return Object.assign(screen, { [Symbol.asyncDispose]: () => cleanup.disposeAsync() });
 }
 
 /** Every part the Needs you box can hold, as the sidebar reads it from its hooks. */
@@ -949,23 +949,22 @@ async function renderDetailsSlot(props: { height: number }) {
   slot.className = NEEDS_YOU_DETAILS_SLOT_CLASS;
   slot.dataset.needsYouSlot = "";
   canvas.append(slot);
+  await using stack = new AsyncDisposableStack();
   document.body.append(canvas);
-  const screen = await render(
-    <SidebarProvider>
-      <Sidebar
-        routeReveal={{ observedKey: null, pendingKey: null, widenedKey: null }}
-        needsYouPanelTarget={slot}
-      />
-    </SidebarProvider>,
-    { router: "/" },
+  stack.defer(() => canvas.remove());
+  const screen = stack.use(
+    await render(
+      <SidebarProvider>
+        <Sidebar
+          routeReveal={{ observedKey: null, pendingKey: null, widenedKey: null }}
+          needsYouPanelTarget={slot}
+        />
+      </SidebarProvider>,
+      { router: "/" },
+    ),
   );
-  const unmount = screen[Symbol.asyncDispose].bind(screen);
-  return Object.assign(screen, {
-    [Symbol.asyncDispose]: async () => {
-      await unmount();
-      canvas.remove();
-    },
-  });
+  const cleanup = stack.move();
+  return Object.assign(screen, { [Symbol.asyncDispose]: () => cleanup.disposeAsync() });
 }
 
 const scrollsInside = (element: Element) =>
@@ -994,7 +993,8 @@ it.each([
   { size: "small", height: 528, width: "narrowest", signIns: 2, recovered: false },
   { size: "small", height: 528, width: "narrowest", signIns: 2, recovered: true },
   { size: "small", height: 528, width: "narrowest", signIns: 1, recovered: true },
-  { size: "small", height: 528, width: "details", signIns: 1, recovered: true },
+  // The chat's column in that window, below its header.
+  { size: "small", height: 500, width: "details", signIns: 1, recovered: true },
 ] as const)(
   "fits a full Needs you box in a $size window at the $width width, $signIns sign-ins, recovered $recovered",
   async ({ size, height, width, signIns, recovered }) => {
@@ -1005,17 +1005,18 @@ it.each([
     using _errors = { [Symbol.dispose]: () => window.removeEventListener("error", recordError) };
     await using _screen =
       width === "details"
-        ? await renderDetailsSlot({ height: 500 })
+        ? await renderDetailsSlot({ height })
         : await renderSidebarColumn({ width: THREAD_LIST_WIDTH[width], height });
     const region = page.getByRole("region", { name: "Needs you" });
     const box = region.element();
     await expect.element(region.getByRole("button", { name: "Caught up" })).toBeInTheDocument();
     await expect.element(region.getByText("Finished run", { exact: true })).toBeInTheDocument();
     if (recovered) await expect.element(region.getByText("1 recovered")).toBeInTheDocument();
-    const column = width === "details" ? 500 : height;
+    // The box as it settles: what it measures in one frame it applies in the next.
+    await afterObserverSteps(box);
     if (width === "details") expect(box.closest("[data-needs-you-slot]")).not.toBeNull();
     expect(box.getBoundingClientRect().height).toBeLessThanOrEqual(
-      column * (size === "laptop" ? 0.4 : 0.6),
+      height * (size === "laptop" ? 0.4 : 0.6),
     );
     expect(box.scrollHeight).toBeLessThanOrEqual(box.clientHeight + 0.5);
     const nested = [...box.querySelectorAll("*")].filter(
@@ -1051,15 +1052,8 @@ it.each([
     for (const action of actions) {
       expect(Number.parseFloat(getComputedStyle(action).fontSize)).toBeLessThanOrEqual(titleSize);
     }
-    // Measuring the floors must not resize what it watches, or the browser reports a loop, after
-    // the frame's observers have run.
-    let observed = false;
-    const probe = new ResizeObserver(() => {
-      observed = true;
-    });
-    probe.observe(box);
-    using _probe = { [Symbol.dispose]: () => probe.disconnect() };
-    await vi.waitFor(() => expect(observed).toBe(true));
+    // Measuring the floors must not resize what it watches in that frame, or the browser reports
+    // a loop.
     expect(errors).toEqual([]);
   },
 );

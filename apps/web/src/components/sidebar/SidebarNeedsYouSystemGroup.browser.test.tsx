@@ -22,6 +22,7 @@ import { page, userEvent } from "vite-plus/test/browser";
 
 import "~/index.css";
 import { axeViolations } from "../../../test/axe";
+import { afterObserverSteps } from "../../../test/observerSteps";
 import { render } from "../../../test/render";
 import { SidebarNeedsYouPanel } from "./SidebarNeedsYouPanel";
 import { AutomationRepairRows, SidebarNeedsYouSystemGroup } from "./SidebarNeedsYouSystemGroup";
@@ -118,6 +119,15 @@ const hold = (instanceId: string, apiCredit = false): OperatorUsageHold => ({
   instanceId: instanceId as ProviderInstanceId,
   accountName: instanceId,
   hold: { instanceId: instanceId as ProviderInstanceId, ...(apiCredit ? { apiCredit } : {}) },
+});
+
+const starvation = (machine: string): MemoryStarvationEntry => ({
+  environmentId: `environment-${machine}` as EnvironmentId,
+  machine,
+  since: "2026-12-07T13:00:00.000Z",
+  latestAt: "2026-12-07T14:05:00.000Z",
+  shortage: { kind: "pressure", totalBytes: 24 * 1024 ** 3, pressure: "warn" },
+  holder: { name: "fseventsd", pid: 282, bytes: 9907 * 1024 ** 2 },
 });
 
 const view = (
@@ -311,19 +321,7 @@ it("an API-credit hold says a check can bill before the click and never joins Re
 
 it("a machine whose memory refuses every scheduled run names its largest process and links to the tasks", async () => {
   await using screen = await render(
-    <Harness
-      holds={[hold("codex")]}
-      starvations={[
-        {
-          environmentId,
-          machine: "Mac",
-          since: "2026-12-07T13:00:00.000Z",
-          latestAt: "2026-12-07T14:05:00.000Z",
-          shortage: { kind: "pressure", totalBytes: 24 * 1024 ** 3, pressure: "warn" },
-          holder: { name: "fseventsd", pid: 282, bytes: 9907 * 1024 ** 2 },
-        },
-      ]}
-    />,
+    <Harness holds={[hold("codex")]} starvations={[starvation("Mac")]} />,
     { router: "/" },
   );
   const rows = systemRows();
@@ -800,18 +798,41 @@ it.each([
     expect(rect(screen.getByText("First").element()).top).toBeGreaterThanOrEqual(
       rect(tree).top - 0.5,
     );
-    // A row with the API-credit cost note runs taller than the scroller's floor, but its icon,
-    // Check and the note that the click can bill sit in the part that shows.
+    // The scroller's floor ends below the first row as drawn, so the row with the API-credit cost
+    // note shows whole: its Check and the note that the click can bill.
     const [first] = systemRows();
-    expect(whollyInside(first!.querySelector("svg")!, restScroller())).toBe(true);
-    expect(whollyInside(first!.querySelector("button")!, restScroller())).toBe(true);
-    expect(
-      whollyInside(screen.getByText("The check may be billed").element(), restScroller()),
-    ).toBe(true);
+    expect(whollyInside(first!, restScroller())).toBe(true);
     expectWholeSystemRows();
     expectNoNestedScrolling();
   },
 );
+
+// regression: AB#14028 a taller row that became the first kept the scroller at the old row's floor.
+it("in a short box makes room for System items' new first row when it is taller", async () => {
+  await using screen = await render(
+    <Harness
+      detected={[detected("login-expired", "first")]}
+      starvations={[starvation("Mac"), starvation("Studio")]}
+      // Sorted after the two machines, the hold moves up as the sign-in leaves. Its name wraps
+      // to two lines, as the sign-in's does, so the list keeps its height.
+      holds={[hold("held account with a name long enough to wrap"), hold("paid", true)]}
+      box={{ waiting: numbered("Waiting", 2), maxHeight: 200 }}
+    />,
+    { router: "/" },
+  );
+  // Settled first, so no measurement put off from the first frames sees the change below.
+  await afterObserverSteps(box());
+  const list = screen.getByRole("list", { name: "Blocked by the system" }).element();
+  const height = rect(list).height;
+  expect(whollyInside(systemRows()[0]!, restScroller())).toBe(true);
+  state.lift(["login-expired:first"]);
+  await vi.waitFor(() =>
+    expect(systemRows()[0]!.getAttribute("data-ui-usage")).toBe("system-blocker:memory-starved"),
+  );
+  // The list keeps its height, so nothing it holds reports a resize.
+  expect(rect(list).height).toBe(height);
+  await vi.waitFor(() => expect(whollyInside(systemRows()[0]!, restScroller())).toBe(true));
+});
 
 it.each([
   { answers: [], height: 330 },

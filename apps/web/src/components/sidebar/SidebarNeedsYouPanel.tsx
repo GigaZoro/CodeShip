@@ -63,7 +63,7 @@ function holdFloors(wrapper: HTMLElement) {
         (sum, list) =>
           sum +
           list.getBoundingClientRect().height -
-          Number.parseFloat(getComputedStyle(list).minHeight),
+          (Number.parseFloat(getComputedStyle(list).minHeight) || 0),
         0,
       );
     const floor =
@@ -74,12 +74,21 @@ function holdFloors(wrapper: HTMLElement) {
   // A floor moves the box's scrollbars, which resize what is watched here. Written from inside the
   // observer, that resize lands in the same frame, which the browser reports as a loop.
   let frame = 0;
-  const stop = observeResize([...section.children, restContent], () => {
+  const schedule = () => {
     cancelAnimationFrame(frame);
     frame = requestAnimationFrame(update);
-  });
+  };
+  // A `display: contents` box never resizes, so what it holds is watched instead.
+  const parts = [...section.children].flatMap((part) =>
+    getComputedStyle(part).display === "contents" ? [...part.children] : [part],
+  );
+  const stopResizes = observeResize([...parts, restContent], schedule);
+  // A taller row that takes the first row's place moves the floor without resizing anything.
+  const changes = new MutationObserver(schedule);
+  changes.observe(section, { childList: true, subtree: true, characterData: true });
   return () => {
-    stop();
+    stopResizes();
+    changes.disconnect();
     cancelAnimationFrame(frame);
     host.style.removeProperty(NEEDS_YOU_FLOOR_VARIABLE);
   };
