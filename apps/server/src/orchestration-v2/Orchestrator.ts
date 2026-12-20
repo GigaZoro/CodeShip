@@ -9855,6 +9855,62 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       : "Not resumed: the chat that delegated this work has its result.";
   });
 
+  /**
+   * How many worktrees of this chat and of the delegates under it hold work no default branch has:
+   * changed files, or commits the default branch lacks (a squash that landed them counts as landed).
+   * A worktree Git cannot read counts as holding work, so an unknown never lets the chat settle.
+   * The project checkout is left out: its changes may be any chat's.
+   */
+  const worktreesHoldingWork = Effect.fnUntraced(function* (
+    threadId: ThreadId,
+    thread: OrchestrationV2AppThread,
+  ) {
+    const project = yield* projects
+      .get(thread.projectId)
+      .pipe(Effect.mapError((cause) => new OrchestratorProjectionError({ threadId, cause })));
+    const projectRoot = Option.isSome(project) ? project.value.workspaceRoot : null;
+    const family = yield* projectionStore
+      .getShellSnapshot({ projectId: thread.projectId, location: "active", familyOf: threadId })
+      .pipe(Effect.mapError((cause) => new OrchestratorProjectionError({ threadId, cause })));
+    const under = new Set<ThreadId>([threadId]);
+    for (let grew = true; grew;) {
+      grew = false;
+      for (const other of family.threads) {
+        const parent = other.lineage.parentThreadId;
+        if (parent !== null && under.has(parent) && !under.has(other.id)) {
+          under.add(other.id);
+          grew = true;
+        }
+      }
+    }
+    const worktrees = new Set(
+      [thread, ...family.threads.filter((other) => under.has(other.id))].flatMap((other) =>
+        other.worktreePath === null || other.worktreePath === projectRoot
+          ? []
+          : [other.worktreePath],
+      ),
+    );
+    let holding = 0;
+    for (const cwd of worktrees) {
+      const holds = yield* Effect.gen(function* () {
+        if (!(yield* fileSystem.exists(cwd))) return false;
+        const status = yield* git.statusDetailsLocal(cwd, { includeDivergence: false });
+        // A .git that Git rejects, as in a pruned worktree, may still hold work.
+        if (!status.isRepo) return yield* fileSystem.exists(path.join(cwd, ".git"));
+        return status.hasWorkingTreeChanges || (yield* git.countUnmergedCommits({ cwd })) > 0;
+      }).pipe(
+        Effect.catch((cause) =>
+          Effect.logWarning("orchestration-v2.stale-skip.worktree-unreadable", {
+            threadId,
+            cause,
+          }).pipe(Effect.as(true)),
+        ),
+      );
+      if (holds) holding++;
+    }
+    return holding;
+  });
+
   /** Why a scheduled chat's recovery is stale: its task is gone, replaced, or past its window. */
   const staleScheduledNotice = Effect.fnUntraced(function* (
     command: Extract<
@@ -9916,10 +9972,26 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       if (following !== null && DateTime.toEpochMillis(now) >= DateTime.toEpochMillis(following))
         notice = `Skipped: the run window for ${task.title} has ended.`;
     }
+    if (notice === undefined) return null;
+    // Skipping settles the chat, which would strand work only its run can land, and the claim it
+    // took for that work, so such a run goes on to the resume gate instead.
+    const holding = yield* worktreesHoldingWork(command.threadId, projection.thread);
+    if (holding > 0) {
+      yield* recordRecoveryDecision({
+        threadId: command.threadId,
+        runId: candidate.id,
+        demandId: candidate.demandId ?? null,
+        detail: { action: "stale_skip_declined_held_work", notice, worktrees: holding },
+      });
+      yield* Effect.logInfo("orchestration-v2.stale-skip.held-work", {
+        threadId: command.threadId,
+        runId: candidate.id,
+        worktrees: holding,
+      });
+      return null;
+    }
     // Only a scheduled chat's recovery is skipped here, so it settles as a finished agent-started chat.
-    return notice === undefined
-      ? null
-      : { notice, settledReason: "agent_started_complete" as const };
+    return { notice, settledReason: "agent_started_complete" as const };
   });
 
   const skipStaleRecovery = Effect.fn("Orchestrator.skipStaleRecovery")(function* (

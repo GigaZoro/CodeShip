@@ -253,6 +253,12 @@ branch moved after it stopped. It reads the move from the reflog, so `main` movi
 A refusal is recorded on the run and is final. A check that cannot run defers the resume instead of
 admitting it.
 
+Recovery of a scheduled occurrence that a newer occurrence overtook, or whose task or run window
+ended, is skipped and the chat settles, unless the chat's own worktree or a delegate's worktree under
+it holds changed files or commits the default branch lacks. Then the run goes to the gate instead,
+because only that run can land the work and release the claim it took for it. A worktree Git cannot
+read counts as holding work.
+
 Restart continuation is an environment-owned preference, on by default. A
 `settings.json` that fails to decode keeps the default unless its raw text still shows
 `"continueThreadsAfterServerUpdate": false`: settings writes are atomic, so only a hand

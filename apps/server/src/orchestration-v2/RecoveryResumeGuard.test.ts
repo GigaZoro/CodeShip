@@ -3288,6 +3288,7 @@ describe("Orchestrator recovery guards end-to-end", () => {
       readonly branch?: string;
       readonly scopeKey?: SpawnScopeKey;
       readonly stoppedBy?: "person";
+      readonly scheduledTaskId?: ScheduledTaskId;
     }) {
       const orchestrator = yield* Orchestrator.OrchestratorV2;
       const sink = yield* EventSink.EventSinkV2;
@@ -3307,11 +3308,27 @@ describe("Orchestrator recovery guards end-to-end", () => {
         createdBy: "agent",
         creationSource: "mcp",
       });
+      if (input.scheduledTaskId !== undefined) {
+        const sql = yield* SqlClient.SqlClient;
+        const startedIso = DateTime.formatIso(DateTime.add(yield* DateTime.now, { hours: -1 }));
+        yield* sql`
+          INSERT OR REPLACE INTO scheduled_tasks (
+            task_id, title, prompt, enabled, schedule_json, project_id, workspace_strategy_json,
+            model_selection_json, runtime_mode, interaction_mode, created_by, creation_source,
+            created_at, updated_at, next_run_at, last_run_at, last_run_status, run_count
+          ) VALUES (
+            ${input.scheduledTaskId}, 'Governance', 'Do the work.', 1, '{"type":"interval","everyMs":604800000}', ${projectId},
+            '{"type":"project"}', ${JSON.stringify({ instanceId: CLAUDE_A, model: "claude-opus-4-6" })}, 'full-access', 'default',
+            'user', 'web', ${startedIso}, ${startedIso}, ${startedIso}, ${startedIso}, 'running', 1
+          )
+        `;
+      }
       yield* orchestrator.dispatch({
         type: "message.dispatch",
         commandId: CommandId.make(`start:${threadId}`),
         messageId: MessageId.make(`start:${threadId}`),
         threadId,
+        ...(input.scheduledTaskId === undefined ? {} : { scheduledTaskId: input.scheduledTaskId }),
         text: "Do the work.",
         attachments: [],
         dispatchMode: { type: "defer_start" },
@@ -3439,7 +3456,7 @@ describe("Orchestrator recovery guards end-to-end", () => {
       yield* git(checkout, ["config", "user.email", "test@example.test"]);
       yield* commit(checkout, "README.md", T0_S - 3600);
       yield* git(checkout, ["worktree", "add", "-q", "-b", "feature/gate", worktree]);
-      return { checkout, worktree, commit };
+      return { checkout, worktree, commit, git };
     });
 
     const gateHarness = (name: string) =>
@@ -3605,5 +3622,215 @@ describe("Orchestrator recovery guards end-to-end", () => {
         }).pipe(Effect.provide(harness.layer), Effect.scoped);
       }),
     );
+
+    describe("a scheduled run a newer run overtook", () => {
+      const taskId = ScheduledTaskId.make("task:governance");
+      const threadId = ThreadId.make("thread:overtaken");
+
+      /** The task's next occurrence starts a minute after the run stopped at T0. */
+      const overtake = Effect.fnUntraced(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        yield* TestClock.adjust("1 minute");
+        const newerIso = DateTime.formatIso(yield* DateTime.now);
+        yield* sql`UPDATE scheduled_tasks SET last_run_at = ${newerIso} WHERE task_id = ${taskId}`;
+      });
+
+      const outcome = (cliStarts: number) =>
+        Effect.gen(function* () {
+          const orchestrator = yield* Orchestrator.OrchestratorV2;
+          const { thread, turnItems } = yield* orchestrator.getThreadProjection(threadId);
+          return {
+            settled: thread.settledOverride === "settled" ? thread.settledReason : null,
+            skipped: turnItems.some(
+              (item) => item.type === "system_notice" && item.message.startsWith("Skipped:"),
+            ),
+            cliStarts,
+          };
+        });
+
+      it.effect.each(resumers)(
+        "resumes it for %s while its worktree holds commits main lacks, instead of settling it",
+        (resumer) =>
+          Effect.gen(function* () {
+            const harness = yield* gateHarness(`stale-held-commit-${resumer}`);
+            yield* Effect.gen(function* () {
+              const orchestrator = yield* Orchestrator.OrchestratorV2;
+              const { worktree, commit } = yield* gitWorktree();
+              yield* commit(worktree, "fix-round.txt", T0_S - 60);
+              const run = yield* stoppedRun({
+                threadId,
+                worktreePath: worktree,
+                branch: "feature/gate",
+                scheduledTaskId: taskId,
+              });
+              yield* overtake();
+              yield* orchestrator.dispatch(resumeCommand(resumer, threadId, run.id, "held"));
+              assert.deepEqual(yield* outcome(yield* cliStartsFor(harness.turns, threadId)), {
+                settled: null,
+                skipped: false,
+                cliStarts: 1,
+              });
+            }).pipe(Effect.provide(harness.layer), Effect.scoped);
+          }),
+      );
+
+      it.effect("resumes it while its worktree holds an uncommitted file", () =>
+        Effect.gen(function* () {
+          const harness = yield* gateHarness("stale-held-file");
+          yield* Effect.gen(function* () {
+            const orchestrator = yield* Orchestrator.OrchestratorV2;
+            const fileSystem = yield* FileSystem.FileSystem;
+            const path = yield* Path.Path;
+            const { worktree } = yield* gitWorktree();
+            yield* fileSystem.writeFileString(path.join(worktree, "draft.txt"), "draft\n");
+            const run = yield* stoppedRun({
+              threadId,
+              worktreePath: worktree,
+              branch: "feature/gate",
+              scheduledTaskId: taskId,
+            });
+            yield* overtake();
+            yield* orchestrator.dispatch(
+              resumeCommand("network recovery", threadId, run.id, "held-file"),
+            );
+            assert.deepEqual(yield* outcome(yield* cliStartsFor(harness.turns, threadId)), {
+              settled: null,
+              skipped: false,
+              cliStarts: 1,
+            });
+          }).pipe(Effect.provide(harness.layer), Effect.scoped);
+        }),
+      );
+
+      it.effect("resumes it while a delegate's worktree holds commits main lacks", () =>
+        Effect.gen(function* () {
+          const harness = yield* gateHarness("stale-held-delegate");
+          yield* Effect.gen(function* () {
+            const orchestrator = yield* Orchestrator.OrchestratorV2;
+            const sink = yield* EventSink.EventSinkV2;
+            const path = yield* Path.Path;
+            const { checkout, worktree, commit, git } = yield* gitWorktree();
+            const delegateWorktree = path.join(path.dirname(checkout), "delegate");
+            yield* git(checkout, [
+              "worktree",
+              "add",
+              "-q",
+              "-b",
+              "feature/delegate",
+              delegateWorktree,
+            ]);
+            yield* commit(delegateWorktree, "delegate-fix.txt", T0_S - 60);
+            const run = yield* stoppedRun({
+              threadId,
+              worktreePath: worktree,
+              branch: "feature/gate",
+              scheduledTaskId: taskId,
+            });
+            const delegateId = ThreadId.make("thread:overtaken:delegate");
+            yield* orchestrator.dispatch({
+              type: "thread.create",
+              commandId: CommandId.make(`create:${delegateId}`),
+              projectId,
+              threadId: delegateId,
+              title: delegateId,
+              modelSelection: { instanceId: CLAUDE_A, model: "claude-opus-4-6" },
+              runtimeMode: "full-access",
+              interactionMode: "default",
+              branch: "feature/delegate",
+              worktreePath: delegateWorktree,
+              createdBy: "agent",
+              creationSource: "mcp",
+            });
+            const delegate = (yield* orchestrator.getThreadProjection(delegateId)).thread;
+            yield* sink.write({
+              commandId: CommandId.make(`lineage:${delegateId}`),
+              events: [
+                {
+                  id: EventId.make(`lineage:${delegateId}`),
+                  type: "thread.metadata-updated",
+                  threadId: delegateId,
+                  occurredAt: yield* DateTime.now,
+                  payload: {
+                    ...delegate,
+                    lineage: {
+                      parentThreadId: threadId,
+                      rootThreadId: threadId,
+                      relationshipToParent: "subagent" as const,
+                    },
+                  },
+                },
+              ],
+            });
+            yield* overtake();
+            yield* orchestrator.dispatch(
+              resumeCommand("network recovery", threadId, run.id, "held-delegate"),
+            );
+            assert.deepEqual(yield* outcome(yield* cliStartsFor(harness.turns, threadId)), {
+              settled: null,
+              skipped: false,
+              cliStarts: 1,
+            });
+          }).pipe(Effect.provide(harness.layer), Effect.scoped);
+        }),
+      );
+
+      it.effect("resumes it when its worktree's .git cannot be read", () =>
+        Effect.gen(function* () {
+          const harness = yield* gateHarness("stale-held-unreadable");
+          yield* Effect.gen(function* () {
+            const orchestrator = yield* Orchestrator.OrchestratorV2;
+            const fileSystem = yield* FileSystem.FileSystem;
+            const path = yield* Path.Path;
+            const { checkout } = yield* gitWorktree();
+            const pruned = path.join(path.dirname(checkout), "pruned");
+            yield* fileSystem.makeDirectory(pruned, { recursive: true });
+            yield* fileSystem.writeFileString(
+              path.join(pruned, ".git"),
+              `gitdir: ${path.join(pruned, "missing-admin-dir")}\n`,
+            );
+            const run = yield* stoppedRun({
+              threadId,
+              worktreePath: pruned,
+              branch: "feature/pruned",
+              scheduledTaskId: taskId,
+            });
+            yield* overtake();
+            yield* orchestrator.dispatch(
+              resumeCommand("network recovery", threadId, run.id, "unreadable"),
+            );
+            assert.deepEqual(yield* outcome(yield* cliStartsFor(harness.turns, threadId)), {
+              settled: null,
+              skipped: false,
+              cliStarts: 1,
+            });
+          }).pipe(Effect.provide(harness.layer), Effect.scoped);
+        }),
+      );
+
+      it.effect("still skips and settles it when no worktree holds work", () =>
+        Effect.gen(function* () {
+          const harness = yield* gateHarness("stale-clean");
+          yield* Effect.gen(function* () {
+            const orchestrator = yield* Orchestrator.OrchestratorV2;
+            const { worktree } = yield* gitWorktree();
+            const run = yield* stoppedRun({
+              threadId,
+              worktreePath: worktree,
+              branch: "feature/gate",
+              scheduledTaskId: taskId,
+            });
+            yield* overtake();
+            yield* orchestrator.dispatch(
+              resumeCommand("network recovery", threadId, run.id, "clean"),
+            );
+            assert.deepEqual(yield* outcome(yield* cliStartsFor(harness.turns, threadId)), {
+              settled: "agent_started_complete",
+              skipped: true,
+              cliStarts: 0,
+            });
+          }).pipe(Effect.provide(harness.layer), Effect.scoped);
+        }),
+      );
+    });
   });
 });
