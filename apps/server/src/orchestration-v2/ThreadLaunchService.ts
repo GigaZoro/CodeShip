@@ -113,6 +113,8 @@ export interface ThreadLaunchInitialMessage {
     | undefined;
   /** Ask the first run for a result as data matching this JSON Schema. */
   readonly outputSchema?: Readonly<Record<string, Schema.Json>> | undefined;
+  /** The repository is at its cap: the first run waits held for the repo-cap queue to start it. */
+  readonly holdForRepoCap?: true;
 }
 
 export interface ThreadLaunchInput extends ThreadWork {
@@ -1940,6 +1942,9 @@ const make = Effect.gen(function* () {
                 ...(input.initialMessage.outputSchema === undefined
                   ? {}
                   : { outputSchema: input.initialMessage.outputSchema }),
+                ...(input.initialMessage.holdForRepoCap === true
+                  ? { holdForRepoCap: true as const }
+                  : {}),
                 ...(input.generateTitle === true ? { titleSeed: input.title } : {}),
               };
         const claimDispatch =

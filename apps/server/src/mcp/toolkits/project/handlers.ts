@@ -1076,6 +1076,7 @@ export const layer = McpToolAccess.toLayer(ProjectToolkit, {
           !replaying && input.scratch !== true && interactionMode !== "plan" && tags.length === 0;
         const performLaunch = Effect.fn("mcp.performThreadLaunch")(function* (
           repoCapBypass: RepoCapBypass | undefined,
+          holdForRepoCap = false,
         ) {
           let startedRuntimeMode = launchRuntimeMode;
           if (!replaying) {
@@ -1146,6 +1147,7 @@ export const layer = McpToolAccess.toLayer(ProjectToolkit, {
                         ...(input.outputSchema === undefined
                           ? {}
                           : { outputSchema: input.outputSchema }),
+                        ...(holdForRepoCap ? { holdForRepoCap: true as const } : {}),
                       },
                     }),
                 createdBy: "agent",
@@ -1203,6 +1205,12 @@ export const layer = McpToolAccess.toLayer(ProjectToolkit, {
               ),
           );
         });
+        // Another machine's launch is refused, so that machine can place it elsewhere. A launch
+        // with no message has no run to hold.
+        const holdsAtCap =
+          !(caller === undefined && linkOrigin !== undefined) &&
+          (input.message !== undefined || attachments.length > 0);
+        let queuedReason: string | undefined;
         const result = !needsRepoSlot
           ? yield* performLaunch(undefined)
           : input.capExemption !== undefined
@@ -1226,7 +1234,15 @@ export const layer = McpToolAccess.toLayer(ProjectToolkit, {
                   : {}),
                 caller,
                 runId: caller?.activeRunId ?? null,
-                use: performLaunch,
+                use: (bypass) => performLaunch(bypass),
+                ...(holdsAtCap
+                  ? {
+                      hold: (reason: string) => {
+                        queuedReason = reason;
+                        return performLaunch(undefined, true);
+                      },
+                    }
+                  : {}),
               });
         const thread = result.projection.thread;
         // A concurrent request can accept the key after the shell lookup.
@@ -1247,6 +1263,10 @@ export const layer = McpToolAccess.toLayer(ProjectToolkit, {
           modelSelection: run?.modelSelection ?? thread.modelSelection,
           runId: run?.id ?? null,
           status: run?.status ?? null,
+          // A replay finds the run its first launch held, still waiting or since started.
+          ...(run?.status === "queued" && run.queueHeldByRepoCap === true
+            ? { queuedReason: queuedReason ?? RepoConcurrencyAdmission.REPO_CAP_HELD_START_REASON }
+            : {}),
         };
       });
       return Effect.gen(function* () {

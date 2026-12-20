@@ -215,7 +215,10 @@ the orchestrator also enforces the drain barrier alongside scheduled starts:
   handoff and the lease after it hold those too, since the server stops within minutes. When a
   drain holding everything ends inside an automatic one, the held people's messages start then.
   Who sent a start is read from the message (`typedByPersonInClient`); commands that carry no
-  author, such as queue commands and answers to a question, count as automatic.
+  author, such as queue commands and answers to a question, count as automatic. So a person's Send
+  now or resume of an agent's launch held for a repository slot waits out even an automatic drain;
+  the run keeps that person's start, so it takes no slot when the drain ends. Stop or cancelling
+  the run drops it.
 - Running turns, tool approvals, and `mode: "wait"` child delegations spawned by an active turn are
   never blocked, so in-flight turns can finish cleanly without deadlocking.
 - If a drain clears without restarting, the orchestrator's reactive `watchDraining` watcher releases

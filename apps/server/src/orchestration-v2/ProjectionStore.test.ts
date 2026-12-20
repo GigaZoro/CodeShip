@@ -3936,7 +3936,7 @@ const threadWorktreePathsIncludeArchivedOnRequest = Effect.gen(function* () {
     ordinal: number,
     status: OrchestrationV2RunStatus,
     account = providerInstanceId,
-    queueHeld = false,
+    queueHeld: boolean | "repo cap" = false,
   ) => {
     const threadId = ThreadId.make(id);
     const runId = RunId.make(`run:${id}:${ordinal}`);
@@ -3966,7 +3966,11 @@ const threadWorktreePathsIncludeArchivedOnRequest = Effect.gen(function* () {
         completedAt: status === "completed" ? now : null,
         checkpointId: null,
         contextHandoffId: null,
-        ...(queueHeld ? { queueHeld } : {}),
+        ...(queueHeld === "repo cap"
+          ? { queueHeld: true, queueHeldByRepoCap: true }
+          : queueHeld
+            ? { queueHeld }
+            : {}),
       },
     });
   };
@@ -4342,6 +4346,39 @@ const threadWorktreePathsIncludeArchivedOnRequest = Effect.gen(function* () {
       })
       .toSorted(),
     ["thread:active", "wake:pr-watched", "wake:task-open"],
+  );
+
+  // A chat whose first message waits held, in the repo-cap queue or after Stop, has changed nothing
+  // yet, so a shared checkout's changes are not its slot; once it has run a turn or a command, or
+  // its message waits unheld to start by itself, they may be.
+  for (const id of [
+    "cap:first-start",
+    "cap:cancelled-before",
+    "cap:ran-before",
+    "cap:command",
+    "cap:stopped",
+    "cap:waiting",
+  ]) {
+    yield* create(id, { worktreePath: "/worktrees/shared" });
+  }
+  yield* addRun("cap:stopped", 1, "queued", providerInstanceId, true);
+  yield* addRun("cap:waiting", 1, "queued");
+  yield* addRun("cap:cancelled-before", 1, "cancelled");
+  yield* addRun("cap:ran-before", 1, "completed");
+  yield* sql`
+    INSERT INTO command_runs (task_id, thread_id, run_id, command, cwd, directory, status, started_at, deadline_at)
+    VALUES ('node:cap:command:task', 'cap:command', 'run:cap:command', 'git status',
+      '/worktrees/shared', '/logs', 'exited', ${DateTime.formatIso(now)}, ${DateTime.formatIso(now)})
+  `;
+  for (const id of ["cap:first-start", "cap:cancelled-before", "cap:ran-before", "cap:command"]) {
+    yield* addRun(id, 2, "queued", providerInstanceId, "repo cap");
+  }
+  assert.deepEqual(
+    (yield* store.getRepoCapacityWorktrees())
+      .map(({ threadId }) => threadId as string)
+      .filter((threadId) => threadId.startsWith("cap:"))
+      .toSorted(),
+    ["cap:command", "cap:ran-before", "cap:waiting"],
   );
 
   // The schedule service owns this table; an exempt schedule's runs are known by their prompt.

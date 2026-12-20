@@ -80,6 +80,7 @@ import * as Orchestrator from "./Orchestrator.ts";
 
 const isAutoRouteUnavailableError = Schema.is(Orchestrator.OrchestratorAutoRouteUnavailableError);
 import * as ProjectionStore from "./ProjectionStore.ts";
+import * as RepoCapWakeQueue from "./RepoCapWakeQueue.ts";
 import * as EffectOutbox from "./EffectOutbox.ts";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import * as ProviderAdapterRegistry from "./ProviderAdapterRegistry.ts";
@@ -102,6 +103,7 @@ import * as ThreadManagement from "./ThreadManagementService.ts";
 import * as ThreadTitleRegeneration from "./ThreadTitleRegenerationService.ts";
 import * as ProviderReplayHarness from "./testkit/ProviderReplayHarness.ts";
 import * as RemoteDelegation from "../peer/RemoteDelegation.ts";
+import * as RepoConcurrencyAdmissionTestkit from "../peer/RepoConcurrencyAdmission.testkit.ts";
 import type * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
 
 const projectId = ProjectId.make("project:launch-test");
@@ -370,6 +372,7 @@ function makeHarness(options: HarnessOptions = {}) {
   return {
     layer: Layer.mergeAll(
       layerLaunch,
+      layerOrchestrator,
       layerRegistry,
       layerThreadManagement,
       layerTitleRegeneration,
@@ -6254,5 +6257,48 @@ it.effect(
       assert.isTrue(isAutoRouteUnavailableError(failure.cause));
       assert.isNull(yield* threads.getThreadShell(failedThreadId));
     }).pipe(Effect.provide(harness.layer));
+  },
+);
+
+it.effect(
+  "an agent's launch whose message waits for a repository slot is queued and held, and the repo-cap queue starts it once a slot frees",
+  () => {
+    const harness = makeHarness();
+    const slots = { free: 0 };
+    return Effect.gen(function* () {
+      const launches = yield* ThreadLaunch.ThreadLaunchService;
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const input = launchInput({
+        command: "command:launch-held-for-repo-cap",
+        thread: "thread:launch-held-for-repo-cap",
+        message: "Build it",
+      });
+      const launched = yield* launches.launch({
+        ...input,
+        createdBy: "agent",
+        creationSource: "mcp",
+        initialMessage: { ...input.initialMessage!, holdForRepoCap: true },
+      });
+      const firstRun = orchestrator
+        .getThreadProjection(launched.threadId)
+        .pipe(Effect.map((projection) => projection.runs[0]));
+      const queue = yield* RepoCapWakeQueue.make;
+      yield* queue.queueChanged;
+      const whileFull = (yield* firstRun)?.status;
+      slots.free = 1;
+      yield* queue.queueChanged;
+
+      const held = launched.projection.runs[0];
+      assert.deepEqual(
+        { status: held?.status, heldByRepoCap: held?.queueHeldByRepoCap, whileFull },
+        { status: "queued", heldByRepoCap: true, whileFull: "queued" },
+      );
+      assert.notEqual((yield* firstRun)?.status, "queued");
+      assert.equal(slots.free, 0);
+    }).pipe(
+      Effect.provide(
+        Layer.merge(harness.layer, RepoConcurrencyAdmissionTestkit.layerFreeSlots(slots)),
+      ),
+    );
   },
 );
