@@ -27,6 +27,7 @@ function withHookedRepo<T>(
   vp: string,
   use: (repo: {
     readonly dir: string;
+    readonly env: NodeJS.ProcessEnv;
     readonly git: (...args: ReadonlyArray<string>) => NodeChildProcess.SpawnSyncReturns<string>;
     readonly run: (...args: ReadonlyArray<string>) => string;
     readonly write: (file: string, text: string) => void;
@@ -69,7 +70,7 @@ function withHookedRepo<T>(
     }
     write("node_modules/.bin/vp", vp);
     NodeFS.chmodSync(NodePath.join(repo, "node_modules/.bin/vp"), 0o755);
-    return use({ dir: repo, git, run, write });
+    return use({ dir: repo, env, git, run, write });
   } finally {
     NodeFS.rmSync(root, { recursive: true, force: true });
   }
@@ -139,17 +140,47 @@ type GitInterception = { readonly args: string } & (
   | { readonly after: string }
 );
 
+/** Writes the repository's `git` script for `step`; returns the file it logs each matched command to. */
+function interceptGit(dir: string, step: GitInterception): string {
+  const interceptions = NodePath.join(dir, ".git/intercepted.log");
+  const realGit = (process.env.PATH ?? "")
+    .split(NodePath.delimiter)
+    .map((bin) => NodePath.join(bin, "git"))
+    .find((candidate) => NodeFS.existsSync(candidate));
+  if (!realGit) throw new Error("git is not on PATH");
+  const script = NodePath.join(dir, "node_modules/.bin/git");
+  NodeFS.writeFileSync(
+    script,
+    [
+      "#!/bin/sh",
+      `repo="${dir}"`,
+      `case " $* " in ${step.args})`,
+      `  echo "$*" >> "${interceptions}"`,
+      "instead" in step
+        ? `  ${step.instead}`
+        : "before" in step
+          ? `  ${step.before}; exec "${realGit}" "$@"`
+          : `  "${realGit}" "$@"; code=$?; ${step.after}; exit $code`,
+      "esac",
+      `exec "${realGit}" "$@"`,
+      "",
+    ].join("\n"),
+  );
+  NodeFS.chmodSync(script, 0o755);
+  return interceptions;
+}
+
 /**
  * Commits through the hook and the installed `vp`: commits `base`, writes and stages `staged`, then
- * writes `unstaged`. The staged task writes `rewrite.text` to the staged file `rewrite.file` when
- * it is given that file. `intercepted` says whether `interceptGit` met its command.
+ * writes `unstaged`. The staged task writes `rewrite.text` to each staged file of `rewrite.files`
+ * it is given. `intercepted` says whether `interceptGit` met its command.
  */
 function commitThroughInstalledVp<T>(
   input: {
     readonly base: Readonly<Record<string, string>>;
     readonly staged: Readonly<Record<string, string>>;
     readonly unstaged: Readonly<Record<string, string>>;
-    readonly rewrite: { readonly file: string; readonly text: string };
+    readonly rewrite: { readonly files: ReadonlyArray<string>; readonly text: string };
     readonly interceptGit?: GitInterception;
   },
   use: (repo: InstalledVpCommit) => T,
@@ -162,42 +193,21 @@ function commitThroughInstalledVp<T>(
     write("vite.config.ts", 'export default { staged: { "*": "node format.cjs" } };\n');
     write(
       "format.cjs",
-      `const fs = require("node:fs");\nfor (const file of process.argv.slice(2)) if (require("node:path").relative(__dirname, file) === ${JSON.stringify(input.rewrite.file)}) fs.writeFileSync(file, ${JSON.stringify(input.rewrite.text)});\n`,
+      `const fs = require("node:fs");\nconst rewrite = new Set(${JSON.stringify(input.rewrite.files)});\nfor (const file of process.argv.slice(2)) if (rewrite.has(require("node:path").relative(__dirname, file))) fs.writeFileSync(file, ${JSON.stringify(input.rewrite.text)});\n`,
     );
     run("add", "--", "vite.config.ts", "format.cjs", ...writeAll(input.base));
     run("commit", "-q", "--no-verify", "-m", "base");
     run("add", "--", ...writeAll(input.staged));
     writeAll(input.unstaged);
-    const interceptions = NodePath.join(dir, ".git/intercepted.log");
-    if (input.interceptGit) {
-      const realGit = (process.env.PATH ?? "")
-        .split(NodePath.delimiter)
-        .map((bin) => NodePath.join(bin, "git"))
-        .find((candidate) => NodeFS.existsSync(candidate));
-      if (!realGit) throw new Error("git is not on PATH");
-      const step = input.interceptGit;
-      write(
-        "node_modules/.bin/git",
-        [
-          "#!/bin/sh",
-          `repo="${dir}"`,
-          `case " $* " in ${step.args})`,
-          `  echo "$*" >> "${interceptions}"`,
-          "instead" in step
-            ? `  ${step.instead}`
-            : "before" in step
-              ? `  ${step.before}; exec "${realGit}" "$@"`
-              : `  "${realGit}" "$@"; code=$?; ${step.after}; exit $code`,
-          "esac",
-          `exec "${realGit}" "$@"`,
-          "",
-        ].join("\n"),
-      );
-      NodeFS.chmodSync(NodePath.join(dir, "node_modules/.bin/git"), 0o755);
-    }
+    const interceptions = input.interceptGit && interceptGit(dir, input.interceptGit);
     const commit = git("commit", "-q", "-m", "change");
     NodeFS.rmSync(NodePath.join(dir, ".git/index.lock"), { force: true });
-    return use({ commit, dir, intercepted: NodeFS.existsSync(interceptions), run });
+    return use({
+      commit,
+      dir,
+      intercepted: !!interceptions && NodeFS.existsSync(interceptions),
+      run,
+    });
   });
 }
 
@@ -215,7 +225,7 @@ const commitTwoPartlyStagedFiles = <T>(
       base: { "notes.txt": "base\n", "other.txt": "one\ntwo\nthree\n" },
       staged: { "notes.txt": "staged\n", "other.txt": "ONE\ntwo\nthree\n" },
       unstaged: { "notes.txt": "unstaged\n", "other.txt": "ONE\ntwo\nTHREE\n" },
-      rewrite: { file: "notes.txt", text: formatted },
+      rewrite: { files: ["notes.txt"], text: formatted },
       ...options,
     },
     use,
@@ -427,6 +437,67 @@ describe("pre-commit hook", () => {
     },
   );
 
+  // lint-staged hands the three-way restore's conflicts to `git update-index` on its input. Past a
+  // pipe's buffer, a git that dies before reading them all fails the rest of that write (EPIPE).
+  it.skipIf(isWindowsHost)(
+    "fails the commit, keeps the unstaged parts' patch and names it when a signal ends git before it reads every conflict",
+    () => {
+      // About 1 KB of conflict records a file, so 300 KB in all.
+      const files = Array.from({ length: 300 }, (_, index) => `${"conflict-".repeat(22)}${index}`);
+      const each = (text: string) => Object.fromEntries(files.map((file) => [file, text]));
+      commitThroughInstalledVp(
+        {
+          base: each("base\n"),
+          staged: each("staged\n"),
+          unstaged: each("unstaged\n"),
+          rewrite: { files, text: "formatted\n" },
+          interceptGit: { args: '*" update-index -z --index-info "*', instead: "kill -TERM $$" },
+        },
+        ({ commit, dir, intercepted }) => {
+          const patches = keptPatches(dir);
+          expect(commit.status).not.toBe(0);
+          expect(intercepted).toBe(true);
+          expect(Object.values(patches)).toEqual([expect.stringContaining("+unstaged")]);
+          expect(`${commit.stdout}${commit.stderr}`).toContain(Object.keys(patches)[0]);
+        },
+      );
+    },
+  );
+
+  // A first commit has no backup to revert to, so the unstaged parts can come back only from their
+  // patch, as with --no-stash. lint-staged takes SIGINT as a failed task.
+  it.skipIf(isWindowsHost).each([
+    { failure: "a task fails", task: "node -e process.exit(1)", whileHiding: ":" },
+    {
+      failure: "SIGINT reaches it while it hides the unstaged parts",
+      task: "node --version",
+      whileHiding: "kill -INT $PPID",
+    },
+  ])(
+    "puts a partly staged file's unstaged part back before a first commit when $failure in vp staged with its backup",
+    ({ task, whileHiding }) => {
+      withHookedRepo(RUN_INSTALLED_VP, ({ dir, env, run, write }) => {
+        write("vite.config.ts", `export default { staged: { "*": ${JSON.stringify(task)} } };\n`);
+        write("notes.txt", "staged\n");
+        run("add", "--", "vite.config.ts", "notes.txt");
+        write("notes.txt", "unstaged\n");
+        const interceptions = interceptGit(dir, { args: GIT_HIDE, before: whileHiding });
+        const bin = NodePath.join(dir, "node_modules/.bin");
+
+        const staged = NodeChildProcess.spawnSync(INSTALLED_VP, ["staged"], {
+          cwd: dir,
+          env: { ...env, PATH: `${bin}${NodePath.delimiter}${env.PATH ?? ""}` },
+          encoding: "utf8",
+        });
+
+        expect(staged.status).not.toBe(0);
+        expect(NodeFS.existsSync(interceptions)).toBe(true);
+        expect(run("show", ":notes.txt")).toBe("staged");
+        expect(NodeFS.readFileSync(NodePath.join(dir, "notes.txt"), "utf8")).toBe("unstaged\n");
+      });
+    },
+  );
+
   // Only Windows separates folders with a backslash; elsewhere it is part of a file's name.
   it.skipIf(isWindowsHost)(
     "gives a task the staged file src\\file.js, not src/file.js with its unstaged edit",
@@ -436,7 +507,7 @@ describe("pre-commit hook", () => {
           base: { "src/file.js": "base\n" },
           staged: { "src\\file.js": "staged\n" },
           unstaged: { "src/file.js": "PRIVATE\n" },
-          rewrite: { file: "src/file.js", text: "formatted\n" },
+          rewrite: { files: ["src/file.js"], text: "formatted\n" },
         },
         ({ commit, dir, run }) => {
           expect(commit.status, commit.stderr).toBe(0);
@@ -461,14 +532,14 @@ describe("pre-commit hook", () => {
         "file1.txt": "PRIVATE\n",
         "notes.txt": "unstaged\n",
       },
-      rewrite: { file: "notes.txt", text: "unstaged\n" },
+      rewrite: { files: ["notes.txt"], text: "unstaged\n" },
     },
     {
       label: "is staged and rewritten by a task",
       base: { "file[1].txt": "base\n", "file1.txt": "base\n" },
       staged: { "file[1].txt": "staged\n" },
       unstaged: { "file1.txt": "PRIVATE\n" },
-      rewrite: { file: "file[1].txt", text: "formatted\n" },
+      rewrite: { files: ["file[1].txt"], text: "formatted\n" },
     },
   ])("commits no unstaged edit of file1.txt when file[1].txt $label", (input) => {
     commitThroughInstalledVp(input, ({ commit, dir, run }) => {
