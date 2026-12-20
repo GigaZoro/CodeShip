@@ -199,6 +199,7 @@ const seedParentWithTerminalTask = (input: {
   readonly completionWake?: "always" | "settled_only";
   readonly deliveryTaskIds?: ReadonlyArray<NodeId>;
   readonly parentRunStatus?: "running" | "completed";
+  readonly parentAutoRoute?: OrchestrationV2Run["autoRoute"];
   readonly taskStatus?: "running" | "completed";
   readonly taskResult?: string | null;
   readonly siblingTasks?: ReadonlyArray<{
@@ -283,6 +284,7 @@ const seedParentWithTerminalTask = (input: {
             ordinal: 1,
             providerInstanceId: modelSelection.instanceId,
             modelSelection,
+            ...(input.parentAutoRoute ? { autoRoute: input.parentAutoRoute } : {}),
             providerThreadId,
             userMessageId: MessageId.make(`message:seed-user:${input.threadId}`),
             rootNodeId: input.rootNodeId,
@@ -1858,9 +1860,26 @@ it.layer(layerTest)("delegated completion delivery repairs", (it) => {
       }),
   );
 
+  const makeAutoRoute = (
+    selection: ModelSelection,
+  ): NonNullable<OrchestrationV2Run["autoRoute"]> => ({
+    version: 1,
+    driver,
+    selection,
+    entitlement: null,
+    decidedAt: "2026-12-10T00:22:18.000Z",
+    workClass: "scheduled",
+    reason: "provider_rotation",
+    alternative: null,
+    resetsAt: null,
+    observedAt: null,
+    inventory: "measured",
+  });
+
   const seedAutoParentWithQueuedDelivery = (input: {
     readonly key: string;
     readonly legacyAutoOwnerOnly?: boolean;
+    readonly missingDecision?: boolean;
     readonly wakeSelection?: ModelSelection;
     readonly wakeAutoRoute?: OrchestrationV2Run["autoRoute"];
   }) =>
@@ -1881,6 +1900,7 @@ it.layer(layerTest)("delegated completion delivery repairs", (it) => {
         deliveryTaskIds: [taskId],
         completionWake: "always",
         parentRunStatus: "running",
+        ...(input.missingDecision ? {} : { parentAutoRoute: makeAutoRoute(modelSelection) }),
         now,
       });
       const seeded = yield* orchestrator.getThreadProjection(threadId);
@@ -1897,7 +1917,7 @@ it.layer(layerTest)("delegated completion delivery repairs", (it) => {
               modelSelection: input.legacyAutoOwnerOnly
                 ? modelSelection
                 : { ...modelSelection, quotaAwareAuto: true },
-              ...(input.legacyAutoOwnerOnly ? { autoRouteOwnerRunId: originRunId } : {}),
+              autoRouteOwnerRunId: originRunId,
               updatedAt: now,
             },
           },
@@ -1946,6 +1966,12 @@ it.layer(layerTest)("delegated completion delivery repairs", (it) => {
     "starts a queued delegated completion on a started Auto thread without copying quotaAwareAuto onto the run",
     () =>
       Effect.gen(function* () {
+        // An owner id alone cannot authorize the wake.
+        const refused = yield* seedAutoParentWithQueuedDelivery({
+          key: "auto-queued-missing-decision",
+          missingDecision: true,
+        }).pipe(Effect.flip);
+        assert.equal(refused._tag, "OrchestratorAutoRouteUnavailableError");
         const { orchestrator, threadId, delivery, completeOriginAndResume } =
           yield* seedAutoParentWithQueuedDelivery({ key: "auto-queued-completion" });
         const queued = (yield* orchestrator.getThreadProjection(threadId)).runs.find(
@@ -1974,22 +2000,9 @@ it.layer(layerTest)("delegated completion delivery repairs", (it) => {
           ...modelSelection,
           model: "gpt-5.6",
         } satisfies ModelSelection;
-        const makeAutoRoute = () => ({
-          version: 1 as const,
-          driver,
-          selection: reroutedSelection,
-          entitlement: null,
-          decidedAt: "2026-12-10T00:22:18.000Z",
-          workClass: "scheduled" as const,
-          reason: "provider_rotation" as const,
-          alternative: null,
-          resetsAt: null,
-          observedAt: null,
-          inventory: "measured" as const,
-        });
-
         for (const scenario of [
           "stays-auto",
+          "cancelled-reroute",
           "legacy-auto-owner",
           "manually-pinned-different",
           "manually-pinned-same-model",
@@ -1999,28 +2012,44 @@ it.layer(layerTest)("delegated completion delivery repairs", (it) => {
               key: `auto-reroute-queued-${scenario}`,
               legacyAutoOwnerOnly: scenario === "legacy-auto-owner",
               wakeSelection: reroutedSelection,
-              wakeAutoRoute: makeAutoRoute(),
+              wakeAutoRoute: makeAutoRoute(reroutedSelection),
             });
 
-          if (scenario === "stays-auto") {
+          const followUpId = MessageId.make(`${threadId}:follow-up`);
+          if (scenario === "stays-auto" || scenario === "cancelled-reroute") {
             // A subsequent unpinned queued message behind a rerouted Auto completion sees the
-            // rerouted selection in queueTailModelSelection instead of the pre-reroute model.
+            // rerouted selection. Its decision still belongs to the completion.
             yield* orchestrator.dispatch({
               type: "message.dispatch",
               createdBy: "user",
               creationSource: "web",
               commandId: CommandId.make(`${threadId}:follow-up`),
               threadId,
-              messageId: MessageId.make(`${threadId}:follow-up`),
+              messageId: followUpId,
               text: "Follow-up behind rerouted completion",
               attachments: [],
+              // ThreadManagementService can already have resolved a stay on the latest pick.
+              ...(scenario === "cancelled-reroute"
+                ? {
+                    requestedModelSelection: { ...modelSelection, quotaAwareAuto: true },
+                    modelSelection: reroutedSelection,
+                  }
+                : {}),
               dispatchMode: { type: "queue_after_active" },
             });
-            const tailRun = (yield* orchestrator.getThreadProjection(threadId)).runs.find(
-              (run) => run.userMessageId === MessageId.make(`${threadId}:follow-up`),
-            );
+            const queued = (yield* orchestrator.getThreadProjection(threadId)).runs;
+            const tailRun = queued.find((run) => run.userMessageId === followUpId);
             assert.deepEqual(tailRun?.modelSelection, reroutedSelection);
             assert.isUndefined(tailRun?.modelSelection.quotaAwareAuto);
+            assert.isUndefined(tailRun?.autoRoute);
+            if (scenario === "cancelled-reroute") {
+              yield* orchestrator.dispatch({
+                type: "queued-run.cancel",
+                commandId: CommandId.make(`${threadId}:cancel-wake`),
+                threadId,
+                runId: queued.find((run) => run.userMessageId === delivery.messageId)!.id,
+              });
+            }
           }
 
           if (
@@ -2042,6 +2071,16 @@ it.layer(layerTest)("delegated completion delivery repairs", (it) => {
 
           const after = yield* orchestrator.getThreadProjection(threadId);
           const wake = after.runs.find((run) => run.userMessageId === delivery.messageId);
+          if (scenario === "cancelled-reroute") {
+            assert.equal(wake?.status, "cancelled");
+            const followUp = after.runs.find((run) => run.userMessageId === followUpId);
+            assert.equal(followUp?.status, "starting");
+            assert.deepEqual(followUp?.modelSelection, modelSelection);
+            assert.isUndefined(followUp?.autoRoute);
+            assert.isTrue(after.thread.modelSelection.quotaAwareAuto);
+            assert.equal(after.thread.autoRouteOwnerRunId, after.runs[0]!.id);
+            continue;
+          }
           assert.equal(wake?.status, "starting");
           if (scenario === "stays-auto" || scenario === "legacy-auto-owner") {
             assert.deepEqual(wake?.modelSelection, reroutedSelection);

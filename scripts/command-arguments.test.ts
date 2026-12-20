@@ -330,6 +330,8 @@ const EXEMPT: Readonly<Record<string, string>> = {
     "the scenario runs its embedded fake ACP command with its online flag path",
   "./scenarios/agent-browser-devtools-port-not-a-server.e2e.ts":
     "the scenario runs its embedded fake browser listener with a debugging port",
+  "./scenarios/claude-credit-confirmation.e2e.ts":
+    "the billing scenario runs an embedded fake Claude CLI for version and login checks only",
   "./scenarios/hermes-wrapper-keeps-background-reply.e2e.ts":
     "the scenario runs its embedded fake Hermes command with its gate path",
   "./scenarios/issues-refresh-reads-new-azure-state.e2e.ts":

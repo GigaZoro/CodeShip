@@ -1941,20 +1941,17 @@ function runStoppedAt(
   return hold?.startedAt ?? hold?.updatedAt ?? orchestrationV2RunWorkStartedAt(run);
 }
 
-/** The selection the thread will be on once every queued run has started. */
-function queueTailModelSelection(
+/** The last queued run that chooses a selection for messages behind it. */
+function queueTailSelectionOwner(
   projection: Pick<OrchestrationV2ThreadProjection, "thread" | "runs" | "messages">,
-): ModelSelection {
-  const lastTailRun = queuedRunsInDeliveryOrder(projection).findLast((run) => {
+): OrchestrationV2Run | undefined {
+  return queuedRunsInDeliveryOrder(projection).findLast((run) => {
     const message = projection.messages.find((candidate) => candidate.id === run.userMessageId);
     return (
       !followsCurrentConversation(message) ||
       (run.autoRoute !== undefined && threadIsAuto(projection.thread))
     );
   });
-  return lastTailRun === undefined
-    ? resolvedThreadModelSelection(projection)
-    : resolveStartedAutoSelection(projection, lastTailRun.modelSelection);
 }
 
 function attemptStillHeldForUsage(
@@ -11520,31 +11517,47 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     // restart command that stops the active run goes first, so nothing queued applies before it.
     // Buffered provider wakes drain output their own provider already produced.
     const incomingMessage = { ...command, delegatedCompletion };
-    // A message that names no model runs on the thread's pick when it starts, not a copy from now.
-    const followsThreadSelection =
-      command.modelSelection === undefined &&
-      (command.scheduledTaskId !== undefined ||
-        (shouldQueue &&
-          !followsCurrentConversation(incomingMessage) &&
-          !isBufferedProviderNotification(incomingMessage)));
-    if (
+    // ThreadManagementService also resolves a stay on Auto to a concrete selection.
+    // That selection follows the conversation just like a message naming no model.
+    const inheritsSelection =
+      command.modelSelection === undefined ||
+      (shouldQueue &&
+        command.requestedModelSelection?.quotaAwareAuto === true &&
+        command.autoRoute === undefined &&
+        command.automaticContinuationOfRunId === undefined &&
+        threadIsAuto(projection.thread));
+    const followsQueue =
       shouldQueue &&
+      inheritsSelection &&
+      !followsCurrentConversation(incomingMessage) &&
+      !isBufferedProviderNotification(incomingMessage);
+    const followsThreadSelection =
+      followsQueue ||
+      (command.modelSelection === undefined && command.scheduledTaskId !== undefined);
+    let admissionOwnerRunId = projection.thread.autoRouteOwnerRunId;
+    if (
+      followsQueue &&
       // A steer whose run ended keeps the thread's selection, as it did before it queued.
       queueBehindRun !== steerFollowUpSource &&
       steerWhenReadyRunId === undefined &&
-      command.modelSelection === undefined &&
-      queuedRunStop === undefined &&
-      !followsCurrentConversation(incomingMessage) &&
-      !isBufferedProviderNotification(incomingMessage)
+      queuedRunStop === undefined
     ) {
-      modelSelection = queueTailModelSelection(projection);
+      const tail = queueTailSelectionOwner(projection);
+      if (command.modelSelection === undefined)
+        modelSelection = tail
+          ? resolveStartedAutoSelection(projection, tail.modelSelection)
+          : resolvedThreadModelSelection(projection);
+      // A queued reroute owns the decision for its selection. Use it only to enqueue.
+      // At start the follow-up rechecks the actual owner, even if the queue changed.
+      if (tail?.autoRoute && modelSelectionsEqual(tail.modelSelection, modelSelection))
+        admissionOwnerRunId = tail.id;
     }
     // Admission and the thread lock are separate. A competing dispatch can invalidate a
     // decision between them. Do not create a runnable placeholder or commit its receipt.
     if (
       dispatchKeepsAuto(projection.thread, command, autoRoute) &&
       matchingAutoRoute(
-        projection.thread.autoRouteOwnerRunId,
+        admissionOwnerRunId,
         {
           ordinal: (previousRun?.ordinal ?? 0) + 1,
           modelSelection,
