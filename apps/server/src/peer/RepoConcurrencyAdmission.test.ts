@@ -182,6 +182,8 @@ function makeAdmissionDependencies(input: {
   readonly onPeerCallIfAvailable?: (
     environmentId: EnvironmentId,
   ) => Effect.Effect<Option.Option<unknown>, OrchestratorMcpFailure>;
+  /** Omit the legacy shadow-mode fallback so tests exercise the live default admission mode. */
+  readonly useDefaultAdmissionMode?: boolean;
 }) {
   const projectsMap = new Map<ProjectId, Project>([
     [TARGET_PROJECT_ID, makeProject(TARGET_PROJECT_ID, REPO_IDENTITY)],
@@ -190,6 +192,11 @@ function makeAdmissionDependencies(input: {
   ]);
   const threads = input.threads ?? new Map<ThreadId, OrchestrationV2AppThread>();
   return Layer.mergeAll(
+    input.useDefaultAdmissionMode === true
+      ? Layer.empty
+      : ConfigProvider.layerAdd(
+          ConfigProvider.fromEnv({ env: { T3CODE_IMPLEMENTATION_ADMISSION: "shadow" } }),
+        ),
     Layer.succeed(HostProcess.Platform, "linux" as NodeJS.Platform),
     MemoryAdmission.layerTest(),
     Layer.succeed(
@@ -775,7 +782,7 @@ describe("RepoConcurrencyAdmission.check", () => {
           return typeof responses === "string" ? responses : (responses[repoKey] ?? "PENDING");
         }),
     });
-  // No T3CODE_IMPLEMENTATION_ADMISSION: the default, shadow mode.
+  // No T3CODE_IMPLEMENTATION_ADMISSION: the default, enforce mode.
   const defaultModeSettings = (seats: number) =>
     ConfigProvider.layer(
       ConfigProvider.fromEnv({ env: { T3CODE_MACHINE_IMPLEMENTATION_SLOTS: String(seats) } }),
@@ -787,7 +794,62 @@ describe("RepoConcurrencyAdmission.check", () => {
     },
   };
 
-  it.effect("admits a drain in default shadow mode without probing peers at 18/3", () =>
+  it.effect(
+    "defaults to enforce mode without T3CODE_IMPLEMENTATION_ADMISSION and admits past legacy repo caps while honoring shadow rollback",
+    () =>
+      Effect.gen(function* () {
+        const records: Array<Record<string, unknown>> = [];
+        const enforcedLayer = makeAdmissionLayer({
+          useDefaultAdmissionMode: true,
+          peerLinks: [makeLink(PEER_A_ID)],
+          onPeerCall: () => Effect.succeed(overAdmittedPeer),
+          options: { limit: 3 },
+        }).pipe(Layer.provide(defaultModeSettings(8)), Layer.provide(recordingJournal(records)));
+        yield* Effect.gen(function* () {
+          const admission = yield* RepoConcurrencyAdmission.RepoConcurrencyAdmission;
+          const decision = yield* admission.check({ projectId: TARGET_PROJECT_ID });
+          assert.isTrue(decision.allowed);
+          assert.equal(records.at(-1)?.mode, "enforce");
+        }).pipe(Effect.provide(enforcedLayer));
+
+        const shadowLayer = makeAdmissionLayer({
+          useDefaultAdmissionMode: true,
+          peerLinks: [makeLink(PEER_A_ID)],
+          onPeerCall: () => Effect.succeed(overAdmittedPeer),
+          options: { limit: 3 },
+        }).pipe(Layer.provide(gateSettings("shadow", 8)));
+        yield* Effect.gen(function* () {
+          const admission = yield* RepoConcurrencyAdmission.RepoConcurrencyAdmission;
+          const decision = yield* admission.check({ projectId: TARGET_PROJECT_ID });
+          assert.isFalse(decision.allowed);
+        }).pipe(Effect.provide(shadowLayer));
+
+        const emptyEnvLayer = makeAdmissionLayer({
+          useDefaultAdmissionMode: true,
+          peerLinks: [makeLink(PEER_A_ID)],
+          onPeerCall: () => Effect.succeed(overAdmittedPeer),
+          options: { limit: 3 },
+        }).pipe(
+          Layer.provide(
+            ConfigProvider.layer(
+              ConfigProvider.fromEnv({
+                env: {
+                  T3CODE_IMPLEMENTATION_ADMISSION: "",
+                  T3CODE_MACHINE_IMPLEMENTATION_SLOTS: "8",
+                },
+              }),
+            ),
+          ),
+        );
+        yield* Effect.gen(function* () {
+          const admission = yield* RepoConcurrencyAdmission.RepoConcurrencyAdmission;
+          const decision = yield* admission.check({ projectId: TARGET_PROJECT_ID });
+          assert.isTrue(decision.allowed);
+        }).pipe(Effect.provide(emptyEnvLayer));
+      }),
+  );
+
+  it.effect("admits a drain in shadow mode without probing peers at 18/3", () =>
     Effect.gen(function* () {
       let probes = 0;
       const records: Array<Record<string, unknown>> = [];
@@ -795,7 +857,7 @@ describe("RepoConcurrencyAdmission.check", () => {
         peerLinks: [makeLink(PEER_A_ID)],
         onPeerCall: () => Effect.sync(() => (probes++, overAdmittedPeer)),
         options: { limit: 3 },
-      }).pipe(Layer.provide(defaultModeSettings(8)), Layer.provide(recordingJournal(records)));
+      }).pipe(Layer.provide(gateSettings("shadow", 8)), Layer.provide(recordingJournal(records)));
       yield* Effect.gen(function* () {
         const admission = yield* RepoConcurrencyAdmission.RepoConcurrencyAdmission;
         const drain = { projectId: TARGET_PROJECT_ID, scheduledPurpose: "drain" } as const;
@@ -933,7 +995,13 @@ describe("RepoConcurrencyAdmission.check", () => {
       assert.isFalse((yield* admission.check(batch)).allowed);
       yield* admission.finishDrainCheck!(drain.drainTaskId);
       assert.isTrue((yield* admission.check(batch)).allowed);
-    }).pipe(Effect.provide(makeAdmissionLayer({}).pipe(Layer.provide(defaultModeSettings(2))))),
+    }).pipe(
+      Effect.provide(
+        makeAdmissionLayer({ useDefaultAdmissionMode: true }).pipe(
+          Layer.provide(defaultModeSettings(2)),
+        ),
+      ),
+    ),
   );
 
   it.effect("bounds concurrent shadow-mode drains by this machine's seats", () =>
@@ -950,7 +1018,9 @@ describe("RepoConcurrencyAdmission.check", () => {
       }
     }).pipe(
       Effect.provide(
-        makeAdmissionLayer({ options: { limit: 3 } }).pipe(Layer.provide(defaultModeSettings(1))),
+        makeAdmissionLayer({ options: { limit: 3 } }).pipe(
+          Layer.provide(gateSettings("shadow", 1)),
+        ),
       ),
     ),
   );
@@ -998,7 +1068,9 @@ describe("RepoConcurrencyAdmission.check", () => {
       if (exempt.admitted) assert.equal(exempt.value.gateFailure, "machine_full");
     }).pipe(
       Effect.provide(
-        makeAdmissionLayer({ options: { limit: 3 } }).pipe(Layer.provide(defaultModeSettings(1))),
+        makeAdmissionLayer({ options: { limit: 3 } }).pipe(
+          Layer.provide(gateSettings("shadow", 1)),
+        ),
       ),
     ),
   );
@@ -2910,7 +2982,7 @@ describe("RepoConcurrencyAdmission.check", () => {
           onPeerList: () => listing,
           onPeerCallIfAvailable: () => reply,
         }).pipe(
-          Layer.provide(defaultModeSettings(3)),
+          Layer.provide(gateSettings("shadow", 3)),
           Layer.provide(recordingJournal(records)),
           Layer.provide(
             Layer.succeed(RepoCapTuner.RepoCapTuner, {
@@ -2993,7 +3065,7 @@ describe("RepoConcurrencyAdmission.check", () => {
         const layer = makeAdmissionLayer({
           peerLinks: links,
           onPeerCall: () => Effect.succeed(reply),
-        }).pipe(Layer.provide(recordingJournal(records)), Layer.provide(defaultModeSettings(3)));
+        }).pipe(Layer.provide(recordingJournal(records)), Layer.provide(gateSettings("shadow", 3)));
         yield* Effect.gen(function* () {
           const admission = yield* RepoConcurrencyAdmission.RepoConcurrencyAdmission;
           const check = admission.check({ projectId: TARGET_PROJECT_ID });
@@ -4426,7 +4498,7 @@ describe("RepoConcurrencyAdmission landing units", () => {
     () =>
       Effect.gen(function* () {
         const fixture = makeUnitFixture();
-        const deps = makeAdmissionDependencies(fixture);
+        const deps = makeAdmissionDependencies({ ...fixture, useDefaultAdmissionMode: true });
         const fullLayer = Layer.merge(
           deps,
           RepoConcurrencyAdmission.layerLive().pipe(

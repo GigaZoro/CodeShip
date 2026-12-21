@@ -165,6 +165,7 @@ export const WorkspaceStatFs = Context.Reference<StatFs>("t3/resourceTelemetry/W
 });
 
 const GIB = 1024 ** 3;
+const MAX_WORKSPACE_INSTALL_SAMPLE_BYTES = 4 * GIB;
 const decodeDiskLimit = Schema.decodeUnknownOption(
   Schema.fromJsonString(
     Schema.Struct({ after: Schema.Struct({ limit_bytes: Schema.Int, total_bytes: Schema.Int }) }),
@@ -355,6 +356,14 @@ export function withNewWorkspaceDiskReservation<A, E, R>(effect: Effect.Effect<A
   );
 }
 
+/** Releases the current reservation's claims early, even while outer holders still await setup. */
+export const releaseWorkspaceDiskReservation = Effect.gen(function* () {
+  const reservation = yield* currentReservation;
+  if (!reservation) return;
+  for (const [budget, claim] of reservation.claims) budget.reserved -= claim.bytes;
+  reservation.claims.clear();
+});
+
 export const recordWorkspaceInstall = Effect.gen(function* () {
   const reservation = yield* currentReservation;
   if (!reservation) return;
@@ -365,7 +374,8 @@ export const recordWorkspaceInstall = Effect.gen(function* () {
     if (budget.generation !== claim.generation || after?.volumeId !== claim.id) continue;
     const used = claim.before - after.availableBytes;
     if (used <= 0) continue;
-    budget.samples.push(used);
+    // Cap whole-volume deltas so unrelated disk writes during setup cannot deadlock workspace creation.
+    budget.samples.push(Math.min(used, MAX_WORKSPACE_INSTALL_SAMPLE_BYTES));
     if (budget.samples.length > 32) budget.samples.shift();
   }
 });

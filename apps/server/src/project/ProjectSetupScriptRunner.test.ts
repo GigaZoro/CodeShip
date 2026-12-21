@@ -220,6 +220,57 @@ describe("ProjectSetupScriptRunner", () => {
       ),
   );
 
+  it.effect(
+    "releases a hung setup terminal's workspace disk reservation after the hold bound even while an outer launch holder awaits completion",
+    () =>
+      Effect.gen(function* () {
+        const ready = yield* Deferred.make<Effect.Success<ReturnType<typeof setup>>>();
+        // Mirrors ThreadLaunchService wrapping background preparation and awaiting setup completion.
+        const launchHolder = yield* HostResources.withWorkspaceDiskReservation(
+          Effect.gen(function* () {
+            const first = yield* setup();
+            yield* Deferred.succeed(ready, first);
+            return yield* first.completion;
+          }),
+        ).pipe(Effect.forkChild({ startImmediately: true }));
+        const first = yield* Deferred.await(ready);
+
+        const next = yield* makeHarness({});
+        const error = yield* Effect.flip(next.start);
+        assert.include(error.message, "10 GiB");
+        assert.isEmpty(next.opens);
+
+        yield* TestClock.adjust("15 minutes");
+
+        assert.equal((yield* next.start).status, "started");
+        // The outer waiter's completion observer stays attached even after the disk hold expires.
+        yield* first.emit({ ...event, type: "closed" });
+        assert.equal((yield* Fiber.join(launchHolder)).exitCode, null);
+      }).pipe(
+        Effect.provideService(HostResources.WorkspaceStatFs, async () => ({
+          blocks: 100,
+          bsize: 1024 ** 3,
+          bavail: 15,
+          volumeId: "disk",
+          floorBytes: 10 * 1024 ** 3,
+          reservationBytes: 4 * 1024 ** 3,
+        })),
+        Effect.provide(NodeServices.layer),
+      ),
+  );
+
+  it.effect(
+    "unsubscribes the setup terminal listener on terminal close even when no caller awaits completion",
+    () =>
+      Effect.gen(function* () {
+        const first = yield* setup();
+        assert.isAbove(first.listeners.size, 0);
+        yield* first.emit({ ...event, type: "closed" });
+        yield* TestClock.adjust("1 second");
+        assert.equal(first.listeners.size, 0);
+      }),
+  );
+
   it.effect("runs the repository's t3.json setup action when the project has no action list", () =>
     Effect.gen(function* () {
       const { start } = yield* makeHarness({ projectScripts: [], projectFile: repoSetupFile });

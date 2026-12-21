@@ -29,6 +29,7 @@ import { withIsolatedMachineChecks } from "../../../peer/MachinePlacement.testki
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import * as Cause from "effect/Cause";
+import * as ConfigProvider from "effect/ConfigProvider";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
@@ -3194,7 +3195,15 @@ it.effect(
       );
       const raceDependencies = Layer.mergeAll(
         raceHarness.dependencies,
-        RepoConcurrencyAdmission.layerLive().pipe(Layer.provide(raceAdmissionDeps)),
+        RepoConcurrencyAdmission.layerLive().pipe(
+          Layer.provide(raceAdmissionDeps),
+          Layer.provide(
+            ConfigProvider.layerAdd(
+              ConfigProvider.fromEnv({ env: { T3CODE_IMPLEMENTATION_ADMISSION: "shadow" } }),
+              { asPrimary: true },
+            ),
+          ),
+        ),
       );
       const raceLayer = McpToolAccess.HandlersLayer.layer(ProjectHandlers.layer).pipe(
         Layer.provideMerge(raceDependencies),

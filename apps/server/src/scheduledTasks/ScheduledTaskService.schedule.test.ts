@@ -3760,6 +3760,12 @@ it.effect(
 
       const liveAdmissionLayer = RepoConcurrencyAdmission.layerLive().pipe(
         Layer.provide(admissionDeps),
+        Layer.provide(
+          ConfigProvider.layerAdd(
+            ConfigProvider.fromEnv({ env: { T3CODE_IMPLEMENTATION_ADMISSION: "shadow" } }),
+            { asPrimary: true },
+          ),
+        ),
       );
       const serviceLayer = runHistoryLayer(
         (input) =>

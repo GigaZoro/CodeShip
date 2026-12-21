@@ -15582,7 +15582,15 @@ describe("OrchestratorMcpService capacity and automatic placement", () => {
         const raceDeps = Layer.mergeAll(
           NodeServices.layer,
           ServerSettings.layerTest(),
-          RepoConcurrencyAdmission.layerLive().pipe(Layer.provide(liveAdmissionDeps)),
+          RepoConcurrencyAdmission.layerLive().pipe(
+            Layer.provide(liveAdmissionDeps),
+            Layer.provide(
+              ConfigProvider.layerAdd(
+                ConfigProvider.fromEnv({ env: { T3CODE_IMPLEMENTATION_ADMISSION: "shadow" } }),
+                { asPrimary: true },
+              ),
+            ),
+          ),
           Layer.mock(ProviderRegistry.ProviderRegistry)({
             getProviders: Effect.succeed([codexProvider]),
           }),

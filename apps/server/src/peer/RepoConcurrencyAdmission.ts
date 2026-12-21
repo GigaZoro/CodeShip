@@ -692,8 +692,8 @@ const make = Effect.fn("RepoConcurrencyAdmission.make")(function* (
   const budget = yield* MachinePlacement.readImplementationBudget;
   const enforce =
     (yield* Config.String("T3CODE_IMPLEMENTATION_ADMISSION").pipe(
-      Effect.orElseSucceed(() => "shadow"),
-    )) === "enforce";
+      Effect.orElseSucceed(() => "enforce"),
+    )).trim() !== "shadow";
   const mainHealthFor = yield* makeMainBranchHealth;
   const journal = yield* AdmissionJournal.AdmissionJournal;
   // A null deadline lasts through a live scheduler check. A timed entry bridges retries.

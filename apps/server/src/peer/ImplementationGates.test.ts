@@ -9,10 +9,14 @@ import {
 describe("implementation admission", () => {
   it("limits seats by both hardware dimensions and accepts a zero override", () => {
     const gib = 1024 ** 3;
-    assert.equal(deriveMachineBudget(32 * gib, 8).limit, 4);
-    assert.equal(deriveMachineBudget(12 * gib, 18).limit, 2);
-    assert.equal(deriveMachineBudget(32 * gib, 8, "0").limit, 0);
-    assert.equal(deriveMachineBudget(32 * gib, 8, "-1").limit, 4);
+    assert.equal(deriveMachineBudget(8 * gib, 4).limit, 1);
+    assert.equal(deriveMachineBudget(12 * gib, 8).limit, 3);
+    assert.equal(deriveMachineBudget(16 * gib, 8).limit, 5);
+    assert.equal(deriveMachineBudget(24 * gib, 12).limit, 9);
+    assert.equal(deriveMachineBudget(32 * gib, 12).limit, 12);
+    assert.equal(deriveMachineBudget(94 * gib, 18).limit, 18);
+    assert.equal(deriveMachineBudget(32 * gib, 12, "0").limit, 0);
+    assert.equal(deriveMachineBudget(32 * gib, 12, "-1").limit, 12);
   });
 
   it("charges a batch to the local machine", () => {

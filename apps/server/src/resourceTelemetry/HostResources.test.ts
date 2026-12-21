@@ -326,6 +326,36 @@ describe("workspace space policy", () => {
   );
 
   it.effect(
+    "bounds noisy whole-volume drops so unrelated disk writes cannot deadlock workspace setup",
+    () =>
+      Effect.gen(function* () {
+        let free = 70;
+        const check = yield* HostResources.makeWorkspaceDiskCheck.pipe(
+          Effect.provideService(HostResources.WorkspaceStatFs, async () => ({
+            blocks: 100,
+            bsize: GiB,
+            bavail: free,
+            floorBytes: 50 * GiB,
+            volumeId: "noisy-disk",
+          })),
+        );
+        // Simulate an unrelated 14 GiB write landing on the same volume while one setup runs.
+        yield* HostResources.withWorkspaceDiskReservation(
+          Effect.gen(function* () {
+            assert.isNull(yield* check("/common", "/worktrees"));
+            free -= 14;
+            yield* HostResources.recordWorkspaceInstall;
+          }),
+        );
+        // With 55 GiB free above a 50 GiB floor, a capped 4 GiB sample still admits new setups.
+        free = 55;
+        assert.isNull(yield* check("/common", "/worktrees"));
+        free = 53;
+        assert.equal((yield* check("/common", "/worktrees"))?.reservedBytes, 4 * GiB);
+      }).pipe(Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect(
     "reads the published machine limit only for a matching volume and probes free space live",
     () =>
       Effect.gen(function* () {

@@ -366,7 +366,8 @@ export const make = Effect.gen(function* () {
         return Effect.void;
       });
 
-      const completion = Deferred.await(done).pipe(
+      const awaitDone = Deferred.await(done);
+      const completion = awaitDone.pipe(
         // A shell with an empty prompt never prints one; do not wait forever.
         Effect.tap(() => Deferred.await(promptReturned).pipe(Effect.timeoutOption("1 second"))),
         Effect.ensuring(Effect.sync(() => unsubscribe())),
@@ -380,7 +381,7 @@ export const make = Effect.gen(function* () {
       const abandon = settle(null).pipe(
         Effect.andThen(Deferred.succeed(promptReturned, undefined)),
       );
-      return { completion, unsubscribe, flushPartialLine, abandon };
+      return { completion, awaitDone, unsubscribe, flushPartialLine, abandon };
     },
   );
 
@@ -680,33 +681,47 @@ export const make = Effect.gen(function* () {
       Effect.forkIn(serviceScope),
     );
 
-    // Setup can outlive both the launch and its caller. The terminal's own signal
-    // releases disk space even when nobody waits on the public completion effect.
-    const install =
+    // Always observe in serviceScope so an early launch failure cannot leak the terminal listener.
+    const completionFiber = observed
+      ? yield* observed.completion.pipe(Effect.forkIn(serviceScope, { startImmediately: true }))
+      : undefined;
+    // Setup can outlive both the launch and its caller. Release the shared disk claims on timeout
+    // so a hung terminal frees budget.reserved even while an outer launch holder awaits completion.
+    const installReservation =
       trigger === "setup" && observed
-        ? yield* observed.completion.pipe(
+        ? yield* observed.awaitDone.pipe(
             Effect.tap(({ exitCode }) =>
               exitCode === 0 ? HostResources.recordWorkspaceInstall : Effect.void,
+            ),
+            Effect.timeoutOption("15 minutes"),
+            Effect.tap((outcome) =>
+              Option.isNone(outcome) ? HostResources.releaseWorkspaceDiskReservation : Effect.void,
             ),
             HostResources.withWorkspaceDiskReservation,
             Effect.forkIn(serviceScope, { startImmediately: true }),
           )
         : undefined;
-    const completion = (install ? Fiber.join(install) : observed?.completion)?.pipe(
-      Effect.onInterrupt(() =>
-        Fiber.interrupt(commandWriter).pipe(
-          Effect.andThen(install ? Fiber.interrupt(install) : Effect.void),
-          Effect.andThen(Effect.sync(() => readiness.unsubscribe())),
-          Effect.andThen(terminalManager.close({ threadId: input.threadId, terminalId })),
-          Effect.ignore,
-        ),
-      ),
-      Effect.tap(({ exitCode }) =>
-        exitCode === 0
-          ? terminalManager.closeIdle({ threadId: input.threadId, terminalId })
-          : Effect.void,
-      ),
-    );
+    const completion = completionFiber
+      ? Fiber.join(completionFiber).pipe(
+          Effect.tap(() => (installReservation ? Fiber.join(installReservation) : Effect.void)),
+          Effect.onInterrupt(() =>
+            Fiber.interrupt(commandWriter).pipe(
+              Effect.andThen(
+                installReservation ? Fiber.interrupt(installReservation) : Effect.void,
+              ),
+              Effect.andThen(Fiber.interrupt(completionFiber)),
+              Effect.andThen(Effect.sync(() => readiness.unsubscribe())),
+              Effect.andThen(terminalManager.close({ threadId: input.threadId, terminalId })),
+              Effect.ignore,
+            ),
+          ),
+          Effect.tap(({ exitCode }) =>
+            exitCode === 0
+              ? terminalManager.closeIdle({ threadId: input.threadId, terminalId })
+              : Effect.void,
+          ),
+        )
+      : undefined;
 
     return {
       status: "started",
