@@ -616,7 +616,7 @@ const routed = Effect.fn("McpToolAccess.routed")(function* <Tools extends Record
             environmentId,
           },
           name === "t3_thread_launch"
-            ? { ignorableArguments: ["workKey", "kind", "round"] }
+            ? { ignorableArguments: ["workKey", "kind", "round", "capPriority"] }
             : undefined,
         );
         return forwarded === undefined ? result : yield* forwarded(params, target, result);

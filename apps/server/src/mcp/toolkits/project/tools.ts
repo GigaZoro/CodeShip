@@ -32,7 +32,7 @@ import {
   OrchestratorMcpFailure,
   OrchestratorMcpThreadIntent,
 } from "@t3tools/contracts/orchestratorMcp";
-import { RepoCapExemption } from "@t3tools/contracts/repoCap";
+import { RepoCapExemption, RepoCapPriority } from "@t3tools/contracts/repoCap";
 import {
   SourceControlCloneRepositoryInput,
   SourceControlCloneRepositoryResult,
@@ -261,6 +261,7 @@ const ThreadLaunchTool = Tool.make("t3_thread_launch", {
     workflowRun: Schema.optional(OrchestrationV2WorkflowOrigin),
     matchedRemote: Schema.optional(TrimmedNonEmptyString),
     capExemption: Schema.optional(RepoCapExemption),
+    capPriority: Schema.optional(RepoCapPriority),
     /** Set by a linked environment launching its agent's delegated task here, for the repo cap; ignored otherwise. */
     delegatedRole: Schema.optional(DelegatedTaskRole),
     /** A linked delegate's role and named overrides, resolved against this environment's settings. */

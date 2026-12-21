@@ -276,6 +276,7 @@ import * as MemoryAdmission from "./resourceTelemetry/MemoryAdmission.ts";
 import * as RepoCapTuner from "./peer/RepoCapTuner.ts";
 import * as RepoConcurrencyAdmission from "./peer/RepoConcurrencyAdmission.ts";
 import * as AdmissionJournal from "./peer/AdmissionJournal.ts";
+import * as RepoSlotReservations from "./peer/RepoSlotReservations.ts";
 import * as RepoWorktreeCapacity from "./peer/RepoWorktreeCapacity.ts";
 import * as ProcessResourceMonitor from "./diagnostics/ProcessResourceMonitor.ts";
 import * as TraceDiagnostics from "./diagnostics/TraceDiagnostics.ts";
@@ -798,6 +799,7 @@ const layerPeerMcpClient = PeerMcpClient.layer.pipe(Layer.provideMerge(PeerLinks
 
 const layerRepoConcurrencyAdmission = RepoConcurrencyAdmission.layer.pipe(
   Layer.provideMerge(RepoCapTuner.layer),
+  Layer.provideMerge(RepoSlotReservations.layer),
   Layer.provideMerge(RepoWorktreeCapacity.layer.pipe(Layer.provide(layerGitWorkflow))),
   Layer.provide(RuntimeLayer.layerProjectService),
   Layer.provide(ProjectionStoreV2.layer),

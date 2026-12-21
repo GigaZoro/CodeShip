@@ -996,6 +996,8 @@ export const layer = McpToolAccess.toLayer(ProjectToolkit, {
             delegatedTaskRole: _delegatedTaskRole,
             auto: _auto,
             modelSelection: _modelSelection,
+            // Only a chat on the machine that judges the launch can hold a place there.
+            capPriority: _capPriority,
             ...forwardedWithoutModel
           } = input;
           const launchedThere = yield* placement.forwarding
@@ -1224,6 +1226,8 @@ export const layer = McpToolAccess.toLayer(ProjectToolkit, {
                 ...(workspaceStrategy?.type === "existing_worktree"
                   ? { checkoutPath: workspaceStrategy.worktreePath }
                   : {}),
+                ...(input.capPriority === undefined ? {} : { capPriority: input.capPriority }),
+                ...(input.scopeKey === undefined ? {} : { scopeKey: input.scopeKey }),
                 caller,
                 runId: caller?.activeRunId ?? null,
                 use: performLaunch,
