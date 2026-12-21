@@ -27,7 +27,7 @@ import {
 } from "./baseSchemas.ts";
 import { MemoryStarvation } from "./hostMemory.ts";
 import { ServerProviderApiCredit } from "./provider.ts";
-import { RepoCapExemption, ThreadIntent } from "./repoCap.ts";
+import { RepoCapExemption, RepoCapPriority, ThreadIntent } from "./repoCap.ts";
 import {
   RUN_CONDITION_FAILING_STREAK,
   ScheduledTaskCapExemption,
@@ -398,6 +398,7 @@ export const OrchestratorMcpDelegateTaskInput = Schema.Struct({
   ),
   interactionMode: Schema.optional(OrchestratorMcpInteractionMode),
   capExemption: Schema.optional(RepoCapExemption),
+  capPriority: Schema.optional(RepoCapPriority),
 });
 export type OrchestratorMcpDelegateTaskInput = typeof OrchestratorMcpDelegateTaskInput.Type;
 
@@ -737,6 +738,7 @@ export const OrchestratorMcpCreateThreadsInput = Schema.Struct({
   ),
   clientRequestId: Schema.optional(OrchestratorMcpClientRequestId),
   capExemption: Schema.optional(RepoCapExemption),
+  capPriority: Schema.optional(RepoCapPriority),
 });
 export type OrchestratorMcpCreateThreadsInput = typeof OrchestratorMcpCreateThreadsInput.Type;
 
@@ -1383,6 +1385,20 @@ export const OrchestratorMcpImplementationSlotHolder = Schema.Struct({
 export type OrchestratorMcpImplementationSlotHolder =
   typeof OrchestratorMcpImplementationSlotHolder.Type;
 
+/** A refused blocker launch holding its repository's next free slot for the chat that asked. */
+export const OrchestratorMcpSlotReservation = Schema.Struct({
+  threadId: ThreadId,
+  repositoryKeys: Schema.Array(Schema.String),
+  slots: PositiveInt,
+  scopeKey: Schema.optional(Schema.String),
+  /** Its place in line: older reservations go first. */
+  since: IsoDateTime,
+  expiresAt: IsoDateTime,
+  /** When a slot was offered to the chat, which then has until `expiresAt` to take it. */
+  offeredAt: Schema.optional(IsoDateTime),
+});
+export type OrchestratorMcpSlotReservation = typeof OrchestratorMcpSlotReservation.Type;
+
 export const OrchestratorMcpMachineCapacity = Schema.Struct({
   bootId: Schema.optionalKey(TrimmedNonEmptyString),
   loadAverage1m: Schema.Finite,
@@ -1423,6 +1439,8 @@ export const OrchestratorMcpMachineCapacity = Schema.Struct({
   recentAdmissionDecisions: Schema.optional(
     Schema.Array(Schema.Record(Schema.String, Schema.Json)),
   ),
+  /** Refused blocker launches on this machine, oldest first; ordinary starts leave room for them. */
+  slotReservations: Schema.optional(Schema.Array(OrchestratorMcpSlotReservation)),
   occupiedImplementationSeats: Schema.optional(NonNegativeInt),
   finishedChangesByRepo: Schema.optional(Schema.Record(Schema.String, NonNegativeInt)),
   activeImplementationThreadsByRepo: Schema.optional(Schema.Record(Schema.String, NonNegativeInt)),

@@ -2367,6 +2367,12 @@ it.effect(
       expect(forwardedLaunches.at(-1)).not.toHaveProperty("modelSelection");
       forwardedLaunches.pop();
 
+      // That machine has no chat to keep a place for, and an older one refuses the argument.
+      yield* launch({ capPriority: "blocker" });
+      expect(forwardedLaunches.at(-1)).toMatchObject({ environmentId: peerId });
+      expect(forwardedLaunches.at(-1)).not.toHaveProperty("capPriority");
+      forwardedLaunches.pop();
+
       // When no account there may run Auto for the project, the launch starts here instead.
       peer.refusesAuto = true;
       expect(yield* launch({ auto: true })).toMatchObject({ projectId });

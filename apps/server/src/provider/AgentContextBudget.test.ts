@@ -307,18 +307,20 @@ it.effect("keeps previously published tool inputs available", () =>
         publishedSchema.properties.label = label;
       } else if (name === "delegate_task") {
         publishedSchema = withoutOptionalFields(inputSchema, [
+          "capPriority",
           "reviewTarget",
           "worktreeCommit",
           ...work,
         ]);
       } else if (name === "t3_thread_launch") {
         publishedSchema = withoutOptionalFields(inputSchema, [
+          "capPriority",
           "requiredWorktreeCommit",
           "reviewHead",
           ...work,
         ]);
       } else if (name === "create_threads") {
-        publishedSchema = withoutOptionalFields(inputSchema, work);
+        publishedSchema = withoutOptionalFields(inputSchema, ["capPriority", ...work]);
         const threads = publishedSchema.properties.threads as { items: PublishedInput };
         publishedSchema.properties.threads = {
           ...threads,

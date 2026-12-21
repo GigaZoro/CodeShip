@@ -1,0 +1,268 @@
+import { ProjectId, ThreadId } from "@t3tools/contracts/baseSchemas";
+import type { OrchestratorMcpSlotReservation } from "@t3tools/contracts/orchestratorMcp";
+import * as Context from "effect/Context";
+import * as DateTime from "effect/DateTime";
+import * as Duration from "effect/Duration";
+import * as Effect from "effect/Effect";
+import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
+import * as Schema from "effect/Schema";
+import * as Semaphore from "effect/Semaphore";
+import * as SqlClient from "effect/sql/SqlClient";
+import type * as SqlError from "effect/sql/SqlError";
+
+/** How long a chat offered a free slot has to take it before the slot goes to the next in line. */
+export const OFFER_HOLD = Duration.minutes(30);
+/** How long a reservation waits without a free slot or a retry that renews it. */
+export const RESERVATION_LAPSE = Duration.hours(24);
+
+/**
+ * A refused blocker launch holding its repository's next free slot for the chat that asked. Its
+ * times are wall-clock milliseconds: they outlive the process and linked machines compare them.
+ */
+export interface SlotReservation {
+  readonly requesterThreadId: ThreadId;
+  readonly projectId: ProjectId;
+  readonly repositoryKeys: ReadonlyArray<string>;
+  readonly slots: number;
+  readonly scopeKey?: string;
+  readonly checkoutPath?: string;
+  readonly createsWorktree: boolean;
+  /** This machine was full when it was last judged, so it holds a seat here besides its slot. */
+  readonly waitsForSeat: boolean;
+  /** Its place in line, kept when a refused retry renews it. */
+  readonly sinceMs: number;
+  readonly renewedAtMs: number;
+  readonly offeredAtMs?: number;
+}
+
+export type SlotReservationRequest = Omit<
+  SlotReservation,
+  "sinceMs" | "renewedAtMs" | "offeredAtMs"
+>;
+
+export const expiresAtMs = (reservation: SlotReservation): number =>
+  reservation.offeredAtMs === undefined
+    ? reservation.renewedAtMs + Duration.toMillis(RESERVATION_LAPSE)
+    : reservation.offeredAtMs + Duration.toMillis(OFFER_HOLD);
+
+/** A place refused for its repository alone leaves seats to other repositories until its offer. */
+export const holdsSeat = (reservation: SlotReservation): boolean =>
+  reservation.waitsForSeat || reservation.offeredAtMs !== undefined;
+
+const isoOf = (ms: number) => DateTime.formatIso(DateTime.makeUnsafe(ms));
+
+export const toWire = (reservation: SlotReservation): OrchestratorMcpSlotReservation => ({
+  threadId: reservation.requesterThreadId,
+  repositoryKeys: reservation.repositoryKeys,
+  slots: reservation.slots,
+  ...(reservation.scopeKey === undefined ? {} : { scopeKey: reservation.scopeKey }),
+  since: isoOf(reservation.sinceMs),
+  expiresAt: isoOf(expiresAtMs(reservation)),
+  ...(reservation.offeredAtMs === undefined ? {} : { offeredAt: isoOf(reservation.offeredAtMs) }),
+});
+
+/** Waiting blocker launches, one per chat and project, oldest first. */
+export class RepoSlotReservations extends Context.Service<
+  RepoSlotReservations,
+  {
+    readonly list: Effect.Effect<ReadonlyArray<SlotReservation>>;
+    /** Holds a place in line, or renews the chat's place and asks for a new offer. */
+    readonly register: (
+      request: SlotReservationRequest,
+      nowMs: number,
+    ) => Effect.Effect<SlotReservation>;
+    /** Removes and returns the chat's reservation in the project, if it has one. */
+    readonly take: (
+      requesterThreadId: ThreadId,
+      projectId: ProjectId,
+    ) => Effect.Effect<SlotReservation | undefined>;
+    /** Puts back a reservation whose start failed, unless the chat has registered again since. */
+    readonly restore: (reservation: SlotReservation) => Effect.Effect<void>;
+    readonly markOffered: (reservation: SlotReservation, nowMs: number) => Effect.Effect<void>;
+    readonly markWaitsForSeat: (
+      reservation: SlotReservation,
+      waitsForSeat: boolean,
+    ) => Effect.Effect<void>;
+  }
+>()("t3/peer/RepoSlotReservations") {}
+
+const keyOf = (requesterThreadId: ThreadId, projectId: ProjectId) =>
+  `${requesterThreadId}\u0000${projectId}`;
+
+const decodeKeys = Schema.decodeUnknownOption(
+  Schema.fromJsonString(Schema.Array(Schema.String).check(Schema.isMinLength(1))),
+);
+
+// A type alias, not an interface: sql.insert takes a Record, which an interface does not satisfy.
+type Row = {
+  readonly requester_thread_id: string;
+  readonly project_id: string;
+  readonly repository_keys_json: string;
+  readonly slots: number;
+  readonly scope_key: string | null;
+  readonly checkout_path: string | null;
+  readonly creates_worktree: number;
+  readonly waits_for_seat: number;
+  readonly since_ms: number;
+  readonly renewed_at_ms: number;
+  readonly offered_at_ms: number | null;
+};
+
+const fromRow = (row: Row): SlotReservation | undefined => {
+  const repositoryKeys = Option.getOrUndefined(decodeKeys(row.repository_keys_json));
+  if (repositoryKeys === undefined) return undefined;
+  return {
+    requesterThreadId: ThreadId.make(row.requester_thread_id),
+    projectId: ProjectId.make(row.project_id),
+    repositoryKeys,
+    slots: Math.max(1, Math.floor(row.slots)),
+    ...(row.scope_key === null ? {} : { scopeKey: row.scope_key }),
+    ...(row.checkout_path === null ? {} : { checkoutPath: row.checkout_path }),
+    createsWorktree: row.creates_worktree !== 0,
+    waitsForSeat: row.waits_for_seat !== 0,
+    sinceMs: row.since_ms,
+    renewedAtMs: row.renewed_at_ms,
+    ...(row.offered_at_ms === null ? {} : { offeredAtMs: row.offered_at_ms }),
+  };
+};
+
+const toRow = (reservation: SlotReservation): Row => ({
+  requester_thread_id: reservation.requesterThreadId,
+  project_id: reservation.projectId,
+  repository_keys_json: JSON.stringify(reservation.repositoryKeys),
+  slots: reservation.slots,
+  scope_key: reservation.scopeKey ?? null,
+  checkout_path: reservation.checkoutPath ?? null,
+  creates_worktree: reservation.createsWorktree ? 1 : 0,
+  waits_for_seat: reservation.waitsForSeat ? 1 : 0,
+  since_ms: reservation.sinceMs,
+  renewed_at_ms: reservation.renewedAtMs,
+  offered_at_ms: reservation.offeredAtMs ?? null,
+});
+
+const make = Effect.fn("RepoSlotReservations.make")(function* (
+  sql: SqlClient.SqlClient | undefined,
+) {
+  const byKey = new Map<string, SlotReservation>();
+  if (sql !== undefined) {
+    const rows = yield* sql<Row>`SELECT * FROM repo_slot_reservations`.pipe(
+      Effect.catch((error) =>
+        Effect.logError("repo-slot-reservations.load-failed", { error }).pipe(Effect.as([])),
+      ),
+    );
+    for (const row of rows) {
+      const reservation = fromRow(row);
+      if (reservation === undefined) {
+        yield* Effect.logWarning("repo-slot-reservations.unreadable-row", {
+          requesterThreadId: row.requester_thread_id,
+          projectId: row.project_id,
+        });
+        continue;
+      }
+      byKey.set(keyOf(reservation.requesterThreadId, reservation.projectId), reservation);
+    }
+  }
+  // Memory and the table change together, so a remove cannot land before the insert it follows.
+  const permit = yield* Semaphore.make(1);
+  // Memory stays authoritative for this process: a failed write only costs the place on restart.
+  const persist = (
+    write: (sql: SqlClient.SqlClient) => Effect.Effect<unknown, SqlError.SqlError>,
+  ) =>
+    sql === undefined
+      ? Effect.void
+      : write(sql).pipe(
+          Effect.asVoid,
+          Effect.catch((error) =>
+            Effect.logError("repo-slot-reservations.write-failed", { error }),
+          ),
+        );
+  const save = (reservation: SlotReservation) =>
+    Effect.sync(() =>
+      byKey.set(keyOf(reservation.requesterThreadId, reservation.projectId), reservation),
+    ).pipe(
+      Effect.andThen(
+        persist(
+          (sql) => sql`INSERT INTO repo_slot_reservations ${sql.insert(toRow(reservation))}
+              ON CONFLICT(requester_thread_id, project_id) DO UPDATE SET
+                repository_keys_json=excluded.repository_keys_json, slots=excluded.slots,
+                scope_key=excluded.scope_key, checkout_path=excluded.checkout_path,
+                creates_worktree=excluded.creates_worktree,
+                waits_for_seat=excluded.waits_for_seat, since_ms=excluded.since_ms,
+                renewed_at_ms=excluded.renewed_at_ms, offered_at_ms=excluded.offered_at_ms`,
+        ),
+      ),
+    );
+
+  const list = Effect.sync(() => [...byKey.values()].toSorted((a, b) => a.sinceMs - b.sinceMs));
+
+  const register = (request: SlotReservationRequest, nowMs: number) =>
+    permit.withPermits(1)(
+      Effect.gen(function* () {
+        const existing = byKey.get(keyOf(request.requesterThreadId, request.projectId));
+        const reservation: SlotReservation = {
+          ...request,
+          sinceMs: existing?.sinceMs ?? nowMs,
+          renewedAtMs: nowMs,
+        };
+        yield* save(reservation);
+        return reservation;
+      }),
+    );
+
+  const take = (requesterThreadId: ThreadId, projectId: ProjectId) =>
+    permit.withPermits(1)(
+      Effect.gen(function* () {
+        const key = keyOf(requesterThreadId, projectId);
+        const existing = byKey.get(key);
+        if (existing === undefined) return undefined;
+        byKey.delete(key);
+        yield* persist(
+          (sql) => sql`DELETE FROM repo_slot_reservations
+              WHERE requester_thread_id=${requesterThreadId} AND project_id=${projectId}`,
+        );
+        return existing;
+      }),
+    );
+
+  const restore = (reservation: SlotReservation) =>
+    permit.withPermits(1)(
+      Effect.suspend(() =>
+        byKey.has(keyOf(reservation.requesterThreadId, reservation.projectId))
+          ? Effect.void
+          : save(reservation),
+      ),
+    );
+
+  // A retry that renewed it meanwhile was judged later, so its own reading stands.
+  const update = Effect.fnUntraced(function* (
+    reservation: SlotReservation,
+    change: Partial<Pick<SlotReservation, "offeredAtMs" | "waitsForSeat">>,
+  ) {
+    const current = byKey.get(keyOf(reservation.requesterThreadId, reservation.projectId));
+    if (current?.renewedAtMs === reservation.renewedAtMs) yield* save({ ...current, ...change });
+  }, permit.withPermits(1));
+
+  return RepoSlotReservations.of({
+    list,
+    register,
+    take,
+    restore,
+    markOffered: Effect.fn("RepoSlotReservations.markOffered")((reservation, nowMs) =>
+      update(reservation, { offeredAtMs: nowMs }),
+    ),
+    markWaitsForSeat: Effect.fn("RepoSlotReservations.markWaitsForSeat")(
+      (reservation, waitsForSeat) => update(reservation, { waitsForSeat }),
+    ),
+  });
+});
+
+export const layer = Layer.effect(
+  RepoSlotReservations,
+  Effect.gen(function* () {
+    return yield* make(yield* SqlClient.SqlClient);
+  }),
+);
+
+/** Kept in memory only, for tests. */
+export const layerMemory = Layer.effect(RepoSlotReservations, make(undefined));

@@ -1,5 +1,6 @@
 import type { ProjectId, RunId, ThreadId } from "@t3tools/contracts/baseSchemas";
 import type { OrchestratorMcpFailure } from "@t3tools/contracts/orchestratorMcp";
+import type { RepoCapPriority } from "@t3tools/contracts/repoCap";
 import type {
   OrchestrationV2ConversationMessage,
   OrchestrationV2ThreadShell,
@@ -75,7 +76,8 @@ export const isUserRequestedLaunch = Effect.fn("RepoCapUserRequest.isUserRequest
 
 /**
  * Runs `use` in a repository slot. At a full cap it runs `use("user_requested")` instead when the
- * caller's turn `runId` is a person's request, and fails with the cap otherwise.
+ * caller's turn `runId` is a person's request, and fails with the cap otherwise. A blocker start
+ * either way uses up the caller's own reservation in the project.
  */
 export const withRepoSlotOrUserRequest = <A, E, R>(input: {
   readonly admission: Option.Option<RepoConcurrencyAdmission.RepoConcurrencyAdmission["Service"]>;
@@ -90,6 +92,9 @@ export const withRepoSlotOrUserRequest = <A, E, R>(input: {
   /** The checkout the new work runs in, when it is not its project's root. */
   readonly checkoutPath?: string | null;
   readonly createsWorktree?: boolean;
+  /** A Priority 1 or blocking launch: refused at the cap, it holds the next free slot. */
+  readonly capPriority?: RepoCapPriority;
+  readonly scopeKey?: string;
   readonly caller: ShellOrigin | undefined;
   readonly runId: RunId | null;
   readonly use: (
@@ -100,6 +105,10 @@ export const withRepoSlotOrUserRequest = <A, E, R>(input: {
   Effect.suspend(() => {
     // Only the admission's own refusal falls back; a cap failure from inside `use` is its own.
     let admitted = false;
+    const requester = {
+      ...(input.caller === undefined ? {} : { requesterThreadId: input.caller.id }),
+      ...(input.capPriority === undefined ? {} : { priority: input.capPriority }),
+    };
     return RepoConcurrencyAdmission.withRepoConcurrencySlot({
       admission: input.admission,
       projectId: input.projectId,
@@ -111,6 +120,8 @@ export const withRepoSlotOrUserRequest = <A, E, R>(input: {
       ...(input.wakeLeavesPassiveIntent === true ? { wakeLeavesPassiveIntent: true } : {}),
       ...(input.checkoutPath == null ? {} : { checkoutPath: input.checkoutPath }),
       ...(input.createsWorktree ? { createsWorktree: true } : {}),
+      ...requester,
+      ...(input.scopeKey === undefined ? {} : { scopeKey: input.scopeKey }),
       use: (decision) => {
         admitted = true;
         return input.use(undefined, decision);
@@ -132,6 +143,7 @@ export const withRepoSlotOrUserRequest = <A, E, R>(input: {
                 ? {}
                 : { requestedCount: input.requestedCount }),
               exempt: true,
+              ...requester,
               use: () => input.use("user_requested"),
             });
           }),
