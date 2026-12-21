@@ -219,6 +219,7 @@ const makeHarness = Effect.fn("test.make_self_update_harness")(function* (
     recordHold: (input) =>
       Effect.sync(() => {
         receipts.push(`held ${input.method} ${input.targetVersion} ${input.reason}`);
+        return true;
       }),
     settleAfterRestart: Effect.undefined,
     list: () => Effect.succeed([]),
@@ -952,8 +953,19 @@ it.layer(NodeServices.layer)("moving launchers when a self-update activates", (i
           .pipe(Effect.flip);
         expect(prepareFailure.preInstallFailureCode).toBe("db-pin-failed");
         expect(prepareFailure.reason).toContain("db-pin-failed");
+        expect(prepareFailure.reason).not.toContain(migrating.baseDir);
+        expect(prepareFailure.reason).not.toContain(migrating.dbPath);
+        expect(prepareFailure.reason).not.toContain("at ");
+        expect(prepareFailure.reason).not.toContain("Node.js");
         expect(migrating.order).toEqual(["download", "extract", "preflight"]);
         expect((yield* SubscriptionRef.get(migrating.drainRef)).holders).toBe(0);
+
+        const stageOnlyFailure = yield* migrating.selfUpdate
+          .update({ targetVersion: "1.1.0", stageOnly: true })
+          .pipe(Effect.flip);
+        expect(stageOnlyFailure.preInstallFailureCode).toBe("db-pin-failed");
+        expect(stageOnlyFailure.reason).not.toContain(migrating.dbPath);
+        expect(migrating.order).not.toContain("accept");
 
         const updateFailure = yield* migrating.selfUpdate
           .update({ targetVersion: "1.1.0" })
@@ -962,6 +974,43 @@ it.layer(NodeServices.layer)("moving launchers when a self-update activates", (i
         expect(updateFailure.reason).toContain("db-pin-failed");
         expect(migrating.order).not.toContain("accept");
         expect((yield* SubscriptionRef.get(migrating.drainRef)).holders).toBe(0);
+
+        const launcherSpaceRejected = yield* makeHarness({
+          preflightMigratesDatabase: true,
+          requestUpdate: () =>
+            Effect.fail(
+              new ServiceLauncherClient.ServiceLauncherRejectedError({
+                targetVersion: "1.1.0",
+                reason:
+                  "Not enough free disk space to back up the database before updating: 10.5 GB needed, 8.0 GB free. Free up disk space and try again. The server was not stopped.",
+                code: "db-backup-space",
+                neededFreeBytes: 11_274_289_152,
+              }),
+            ),
+        });
+        const launcherSpaceFailure = yield* launcherSpaceRejected.selfUpdate
+          .update({ targetVersion: "1.1.0" })
+          .pipe(Effect.flip);
+        expect(launcherSpaceFailure.preInstallFailureCode).toBe("db-backup-space");
+        expect(launcherSpaceFailure.neededFreeBytes).toBe(11_274_289_152);
+
+        const launcherCheckFailed = yield* makeHarness({
+          preflightMigratesDatabase: true,
+          requestUpdate: () =>
+            Effect.fail(
+              new ServiceLauncherClient.ServiceLauncherRejectedError({
+                targetVersion: "1.1.0",
+                reason:
+                  "Could not check that the database backup fits before updating: EACCES: permission denied, stat '/secret/host/path'. The server was not stopped.",
+                code: "db-backup-failed",
+              }),
+            ),
+        });
+        const launcherCheckError = yield* launcherCheckFailed.selfUpdate
+          .update({ targetVersion: "1.1.0" })
+          .pipe(Effect.flip);
+        expect(launcherCheckError.preInstallFailureCode).toBe("db-backup-failed");
+        expect(launcherCheckError.reason).not.toContain("/secret/host/path");
 
         const fullDisk = yield* makeHarness({
           preflightMigratesDatabase: true,

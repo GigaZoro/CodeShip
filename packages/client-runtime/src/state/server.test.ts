@@ -2659,4 +2659,198 @@ describe("manual update drain", () => {
         expect(AsyncResult.isSuccess(yield* Effect.promise(() => pending))).toBe(true);
       }).pipe(Effect.scoped),
   );
+
+  it.effect(
+    "stages and checks backup feasibility before opening server.drainForUpdate when serverUpdateStaging is advertised",
+    () =>
+      Effect.gen(function* () {
+        const drainCalls = yield* Ref.make(0);
+        const updateCalls: Array<{ readonly stageOnly?: boolean }> = [];
+        const backupFailure = new ServerSelfUpdateError({
+          reason:
+            "Not enough free disk space to back up the database before updating: 10.5 GB needed, 8.0 GB free. Free up disk space and try again. The server was not stopped.",
+          preInstallFailureCode: "db-backup-space",
+          neededFreeBytes: 11_274_289_152,
+        });
+        const config = {
+          ...CONFIG,
+          environment: {
+            ...CONFIG.environment,
+            serverVersion: "0.0.30",
+            capabilities: {
+              serverSelfUpdate: "boot-service",
+              serverSelfUpdateProgress: true,
+              serverUpdateStaging: true,
+              restartHold: true,
+              updateDrain: true,
+            },
+          },
+        } as ServerConfig;
+        let failStaging = true;
+        const readyEvents =
+          yield* Queue.unbounded<Parameters<typeof matchesServerUpdateReadyEvent>[1]>();
+        const holds = yield* Queue.unbounded<OrchestrationV2RestartHold>();
+        const drainOpened = yield* Deferred.make<void>();
+        const handoffStarted = yield* Deferred.make<void>();
+        let drainingAtStaging = false;
+        let drainingAtHandoff = false;
+        let drainOpen = false;
+        const client = {
+          [WS_METHODS.subscribeServerConfig]: () => Stream.never,
+          [WS_METHODS.subscribeServerLifecycle]: () => Stream.fromQueue(readyEvents),
+          [WS_METHODS.serverDrainForUpdate]: () =>
+            Stream.unwrap(
+              Ref.update(drainCalls, (n) => n + 1).pipe(
+                Effect.andThen(
+                  Effect.acquireRelease(
+                    Effect.sync(() => {
+                      drainOpen = true;
+                    }).pipe(Effect.andThen(Deferred.succeed(drainOpened, undefined))),
+                    () =>
+                      Effect.sync(() => {
+                        drainOpen = false;
+                      }),
+                  ),
+                ),
+                Effect.as(Stream.fromQueue(holds)),
+              ),
+            ),
+          [WS_METHODS.serverUpdateServerWithProgress]: (input: {
+            readonly targetVersion: string;
+            readonly stageOnly?: boolean;
+          }) =>
+            Stream.unwrap(
+              Effect.sync(() => {
+                updateCalls.push(
+                  input.stageOnly === undefined ? {} : { stageOnly: input.stageOnly },
+                );
+                if (input.stageOnly === true) {
+                  drainingAtStaging = drainOpen;
+                  return failStaging
+                    ? Stream.fail(backupFailure)
+                    : Stream.make(
+                        { type: "progress" as const, stage: "downloading" as const },
+                        {
+                          type: "complete" as const,
+                          result: {
+                            targetVersion: input.targetVersion,
+                            method: "boot-service" as const,
+                          },
+                        },
+                      );
+                }
+                drainingAtHandoff = drainOpen;
+                return Stream.fromEffect(
+                  Deferred.succeed(handoffStarted, undefined).pipe(
+                    Effect.as({
+                      type: "complete" as const,
+                      result: {
+                        targetVersion: input.targetVersion,
+                        method: "boot-service" as const,
+                        updateId: "u-staged",
+                      },
+                    }),
+                  ),
+                );
+              }),
+            ),
+        } as unknown as WsRpcProtocolClient;
+        const supervisor = EnvironmentSupervisor.EnvironmentSupervisor.of({
+          target: TARGET,
+          state: yield* SubscriptionRef.make(AVAILABLE_CONNECTION_STATE),
+          session: yield* SubscriptionRef.make(Option.some(session(client))),
+          prepared: yield* SubscriptionRef.make(Option.none<PreparedConnection>()),
+          connect: Effect.void,
+          disconnect: Effect.void,
+          retryNow: Effect.void,
+        });
+        const run: EnvironmentRegistry.EnvironmentRegistry["Service"]["run"] = (_id, effect) =>
+          Effect.provideService(effect, EnvironmentSupervisor.EnvironmentSupervisor, supervisor);
+        const runStream: EnvironmentRegistry.EnvironmentRegistry["Service"]["runStream"] = (
+          _id,
+          stream,
+        ) => Stream.provideService(stream, EnvironmentSupervisor.EnvironmentSupervisor, supervisor);
+        const environmentRegistry = EnvironmentRegistry.EnvironmentRegistry.of({
+          run,
+          runStream,
+          followStream: runStream,
+          stateChanges: () => Stream.never,
+          retryNow: () => Effect.void,
+        } as unknown as EnvironmentRegistry.EnvironmentRegistry["Service"]);
+        const runtime = Atom.runtime(
+          Layer.mergeAll(
+            Layer.succeed(EnvironmentRegistry.EnvironmentRegistry, environmentRegistry),
+            Layer.succeed(RpcPermissionGuard, { authorize: () => Effect.void }),
+            Layer.succeed(Persistence.EnvironmentCacheStore, {
+              loadServerConfig: () => Effect.succeedNone,
+            } as unknown as Persistence.EnvironmentCacheStore["Service"]),
+          ),
+        );
+        const atoms = createServerEnvironmentAtoms(runtime, {
+          initialConfigValueAtom: () => Atom.make(config),
+        });
+        const registry = yield* Effect.acquireRelease(Effect.sync(AtomRegistry.make), (value) =>
+          Effect.sync(() => value.dispose()),
+        );
+
+        const failed = yield* Effect.promise(() =>
+          runAtomCommand(
+            registry,
+            atoms.updateServer,
+            {
+              environmentId: TARGET.environmentId,
+              input: { targetVersion: "0.0.31" },
+            },
+            { reportFailure: false, reportDefect: false },
+          ),
+        );
+        expect(failed._tag).toBe("Failure");
+        expect(yield* Ref.get(drainCalls)).toBe(0);
+        expect(updateCalls).toEqual([{ stageOnly: true }]);
+
+        // Once backup feasibility passes, pre-drain staging finishes outside drain, then drain opens before handoff.
+        failStaging = false;
+        const succeeded = runAtomCommand(
+          registry,
+          atoms.updateServer,
+          {
+            environmentId: TARGET.environmentId,
+            input: { targetVersion: "0.0.31" },
+          },
+          { reportFailure: false, reportDefect: false },
+        );
+        yield* Deferred.await(drainOpened);
+        expect(drainingAtStaging).toBe(false);
+        yield* Queue.offer(holds, { work: [], runningTurns: [], draining: true });
+        yield* Queue.offer(readyEvents, {
+          version: 1,
+          sequence: 0,
+          type: "ready",
+          payload: {
+            at: "2026-08-31T00:00:00.000Z",
+            environment: { serverVersion: "0.0.30" },
+          },
+        } as Parameters<typeof matchesServerUpdateReadyEvent>[1]);
+        yield* Deferred.await(handoffStarted);
+        expect(drainingAtHandoff).toBe(true);
+        expect(updateCalls).toEqual([{ stageOnly: true }, { stageOnly: true }, {}]);
+
+        yield* Queue.offer(readyEvents, {
+          version: 1,
+          sequence: 1,
+          type: "ready",
+          payload: {
+            at: "2026-09-01T00:00:00.000Z",
+            environment: { serverVersion: "0.0.31" },
+            updateOutcome: {
+              id: "u-staged",
+              fromVersion: "0.0.30",
+              targetVersion: "0.0.31",
+              status: "committed",
+            },
+          },
+        } as Parameters<typeof matchesServerUpdateReadyEvent>[1]);
+        expect(AsyncResult.isSuccess(yield* Effect.promise(() => succeeded))).toBe(true);
+      }).pipe(Effect.scoped),
+  );
 });

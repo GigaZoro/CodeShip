@@ -18,6 +18,7 @@ import { RESTORE_OOMD_WATCH_SCRIPT } from "./cloud/userManagerOom.ts";
 import { windowsSystem32Path } from "@t3tools/shared/windowsSystem";
 import { isNoCopyOnWrite, markNoCopyOnWrite } from "./noCopyOnWrite.ts";
 import {
+  WAL_PIN_INSPECT_HEADER_FLAG,
   WAL_PIN_PINNED,
   WAL_PIN_REFUSALS,
   WAL_PIN_RELEASE,
@@ -538,6 +539,8 @@ async function removeAbandonedBackupCopies(backupRoot: string): Promise<void> {
 export interface DatabaseBackupPreconditionFailure {
   readonly code: ServerPreInstallFailureCode;
   readonly reason: string;
+  /** Local-only diagnostic detail; never sent over RPC or stored in update receipts. */
+  readonly diagnostic?: string;
   readonly neededFreeBytes?: number;
 }
 
@@ -554,13 +557,44 @@ const isDatabasePinFailureCode = (
 ): value is (typeof DATABASE_PIN_FAILURE_CODES)[number] =>
   (DATABASE_PIN_FAILURE_CODES as ReadonlyArray<string>).includes(value);
 
+export function publicDatabaseBackupFailureReason(code: ServerPreInstallFailureCode): string {
+  switch (code) {
+    case "db-pin-busy":
+      return "Database backup precondition failed (db-pin-busy): another process kept the SQLite WAL busy, so the database could not be pinned for backup. The server was not stopped.";
+    case "db-pin-timeout":
+      return "Database backup precondition failed (db-pin-timeout): pinning the SQLite WAL timed out before the update started. The server was not stopped.";
+    case "db-pin-not-wal":
+      return "Database backup precondition failed (db-pin-not-wal): the SQLite database left WAL mode while preparing the backup. The server was not stopped.";
+    case "db-pin-failed":
+      return "Database backup precondition failed (db-pin-failed): the SQLite WAL could not be pinned before updating. The server was not stopped.";
+    case "db-backup-failed":
+      return "Database backup precondition failed (db-backup-failed): could not verify that the database backup can be created before updating. The server was not stopped.";
+    default:
+      return `Database backup precondition failed (${code}). The server was not stopped.`;
+  }
+}
+
+const databaseBackupRoot = (baseDir: string) => NodePath.join(baseDir, "runtime", "db-backup");
+
+async function resolveBackupSpaceDirectory(baseDir: string, dbPath: string): Promise<string> {
+  const backupRoot = databaseBackupRoot(baseDir);
+  if (await pathExists(backupRoot).catch(() => false)) return backupRoot;
+  if (await pathExists(baseDir).catch(() => false)) {
+    await NodeFSP.mkdir(backupRoot, { recursive: true, mode: 0o700 }).catch(() => undefined);
+    for (const candidate of [backupRoot, NodePath.join(baseDir, "runtime"), baseDir]) {
+      if (await pathExists(candidate).catch(() => false)) return candidate;
+    }
+  }
+  return NodePath.dirname(dbPath);
+}
+
 async function databaseBackupSpaceBlocker(
   baseDir: string,
   dbPath: string,
   probe: Partial<BackupSpaceProbe> = {},
 ): Promise<{ readonly reason: string; readonly neededFreeBytes: number } | undefined> {
   const { readFreeBytes, avoidsFullCopy } = { ...filesystemBackupSpaceProbe, ...probe };
-  const backupRoot = NodePath.join(baseDir, "runtime", "db-backup");
+  const backupRoot = databaseBackupRoot(baseDir);
   await NodeFSP.mkdir(backupRoot, { recursive: true, mode: 0o700 });
   if (await isNoCopyOnWrite(dbPath)) await markNoCopyOnWrite(backupRoot);
   await removeAbandonedBackupCopies(backupRoot);
@@ -604,13 +638,19 @@ export async function checkDatabaseBackupPrecondition(
     readonly walPinStartTimeoutMs?: number;
   } = {},
 ): Promise<DatabaseBackupPreconditionFailure | undefined> {
+  let wal = false;
   try {
     if (!(await pathExists(dbPath))) return undefined;
-    const spaceBlocker = await databaseBackupSpaceBlocker(
-      baseDir,
-      dbPath,
-      options.backupSpaceProbe,
-    );
+    wal = await isWalDatabase(dbPath, options.signal);
+    const spaceProbe: Partial<BackupSpaceProbe> =
+      options.backupSpaceProbe?.avoidsFullCopy !== undefined
+        ? options.backupSpaceProbe
+        : {
+            ...options.backupSpaceProbe,
+            avoidsFullCopy: async (targetDbPath, backupRoot) =>
+              wal || (await backupCanClone(targetDbPath, backupRoot)),
+          };
+    const spaceBlocker = await databaseBackupSpaceBlocker(baseDir, dbPath, spaceProbe);
     if (spaceBlocker !== undefined) {
       return {
         code: "db-backup-space",
@@ -619,14 +659,16 @@ export async function checkDatabaseBackupPrecondition(
       };
     }
   } catch (cause) {
-    const detail = cause instanceof Error ? cause.message : String(cause);
+    if (options.signal?.aborted) throw cause;
+    const diagnostic = cause instanceof Error ? cause.message : String(cause);
     return {
       code: "db-backup-failed",
-      reason: `Could not check that the database backup fits before updating: ${detail}`,
+      reason: publicDatabaseBackupFailureReason("db-backup-failed"),
+      diagnostic,
     };
   }
 
-  if (await isWalDatabase(dbPath)) {
+  if (wal) {
     const probeId = `precondition-${NodeCrypto.randomUUID()}`;
     try {
       await startDatabasePin(
@@ -643,10 +685,11 @@ export async function checkDatabaseBackupPrecondition(
         cause instanceof DatabaseSnapshotError && isDatabasePinFailureCode(cause.reason)
           ? cause.reason
           : "db-pin-failed";
-      const detail = cause instanceof Error ? cause.message : String(cause);
+      const diagnostic = cause instanceof Error ? cause.message : String(cause);
       return {
         code,
-        reason: `Database backup precondition failed (${code}): ${detail} The server was not stopped.`,
+        reason: publicDatabaseBackupFailureReason(code),
+        diagnostic,
       };
     } finally {
       await releaseDatabasePin(probeId).catch(() => undefined);
@@ -654,7 +697,7 @@ export async function checkDatabaseBackupPrecondition(
   }
 
   try {
-    const backupRoot = NodePath.join(baseDir, "runtime", "db-backup");
+    const backupRoot = databaseBackupRoot(baseDir);
     await NodeFSP.access(backupRoot, NodeFS.constants.W_OK);
     for (const suffix of DB_FILE_SUFFIXES) {
       const source = `${dbPath}${suffix}`;
@@ -663,10 +706,11 @@ export async function checkDatabaseBackupPrecondition(
     }
     return undefined;
   } catch (cause) {
-    const detail = cause instanceof Error ? cause.message : String(cause);
+    const diagnostic = cause instanceof Error ? cause.message : String(cause);
     return {
       code: "db-backup-failed",
-      reason: `Database backup precondition failed (db-backup-failed): ${detail} The server was not stopped.`,
+      reason: publicDatabaseBackupFailureReason("db-backup-failed"),
+      diagnostic,
     };
   }
 }
@@ -683,9 +727,7 @@ export async function readDatabaseBackupCondition(
     const files = await statDatabaseFiles(target);
     return files.reduce((total, file) => total + file.size, 0);
   })().catch(() => null);
-  const probeDir = (await pathExists(baseDir).catch(() => false))
-    ? baseDir
-    : NodePath.dirname(dbPath);
+  const probeDir = await resolveBackupSpaceDirectory(baseDir, dbPath);
   const freeBytes = await readFreeBytes(probeDir).then(
     (bytes) => Math.max(0, Math.floor(bytes)),
     () => null,
@@ -699,6 +741,8 @@ const WAL_PIN_WAIT_MS = 30_000;
 // Backfilling a large WAL into the main file is part of taking the pin, so this only catches a hang.
 const WAL_PIN_START_TIMEOUT_MS = 5 * 60_000;
 const WAL_PIN_RELEASE_TIMEOUT_MS = 5_000;
+const WAL_PIN_HEADER_INSPECT_TIMEOUT_MS = 10_000;
+export const WAL_PIN_STDOUT_MAX_CHARS = 4_096;
 // The launcher's own stderr may go nowhere, so a helper crash reaches its log through the error.
 const WAL_PIN_STDERR_TAIL_CHARS = 2_000;
 
@@ -715,31 +759,44 @@ class DatabaseSnapshotError extends Error {
 
 const dbPins = new Map<string, NodeChildProcess.ChildProcess>();
 
-async function isWalDatabase(dbPath: string): Promise<boolean> {
-  let handle: NodeFSP.FileHandle | undefined;
-  try {
-    handle = await NodeFSP.open(dbPath, "r");
-    const header = Buffer.alloc(20);
-    const { bytesRead } = await handle.read(header, 0, 20, 0);
-    // Bytes 18 and 19 of the SQLite header are 2 when the file is in WAL mode.
-    return bytesRead === 20 && header[18] === 2 && header[19] === 2;
-  } catch {
-    return false;
-  } finally {
-    await handle?.close().catch(() => undefined);
-  }
-}
-
-// The pin is a separate process because closing a SQLite connection checkpoints: rolling back
-// kills it, and a killed process writes nothing. Its entry is the executable's own subcommand.
-function walPinArguments(dbPath: string, waitMs: number): ReadonlyArray<string> {
-  const command = [WAL_PIN_SUBCOMMAND, dbPath, String(waitMs)];
+// Closing any descriptor on dbPath inside a live server process releases its POSIX fcntl SQLite
+// locks; inspect the 20-byte header in the helper subprocess instead.
+function walPinCommandArguments(commandArgs: ReadonlyArray<string>): ReadonlyArray<string> {
+  const command = [WAL_PIN_SUBCOMMAND, ...commandArgs];
   if (NodeSea.isSea()) return command;
   const fromSource = import.meta.url.endsWith(".ts");
   const entry = NodeURL.fileURLToPath(
     new URL(fromSource ? "./bin.ts" : "./bin.mjs", import.meta.url),
   );
   return [...(fromSource ? ["--experimental-strip-types"] : []), entry, ...command];
+}
+
+function walPinArguments(dbPath: string, waitMs: number): ReadonlyArray<string> {
+  return walPinCommandArguments([dbPath, String(waitMs)]);
+}
+
+function isWalDatabase(dbPath: string, signal?: AbortSignal): Promise<boolean> {
+  return new Promise((resolve, reject) => {
+    if (signal?.aborted) return reject(signal.reason);
+    NodeChildProcess.execFile(
+      process.execPath,
+      walPinCommandArguments([WAL_PIN_INSPECT_HEADER_FLAG, dbPath]),
+      {
+        signal,
+        timeout: WAL_PIN_HEADER_INSPECT_TIMEOUT_MS,
+        killSignal: "SIGKILL",
+        maxBuffer: 64 * 1024,
+        windowsHide: true,
+      },
+      (error, stdout) => {
+        if (signal?.aborted) {
+          reject(signal.reason);
+          return;
+        }
+        resolve(error === null && stdout.trim() === "wal");
+      },
+    );
+  });
 }
 
 const isWalPinRefusal = (value: string): value is WalPinRefusal =>
@@ -818,9 +875,20 @@ function startDatabasePin(
     );
     signal.addEventListener("abort", onAbort, { once: true });
     helper.stdout.on("data", (chunk: Buffer) => {
-      output += stdoutDecoder.write(chunk);
+      const remainingBytes = Math.max(1, (WAL_PIN_STDOUT_MAX_CHARS + 1 - output.length) * 4);
+      output += stdoutDecoder.write(
+        chunk.byteLength > remainingBytes ? chunk.subarray(0, remainingBytes) : chunk,
+      );
       const lineEnd = output.indexOf("\n");
-      if (lineEnd === -1) return;
+      if (lineEnd === -1 || lineEnd > WAL_PIN_STDOUT_MAX_CHARS) {
+        if (output.length > WAL_PIN_STDOUT_MAX_CHARS) {
+          refuse(
+            "failed",
+            `The WAL pin output exceeded ${WAL_PIN_STDOUT_MAX_CHARS} characters without a newline.`,
+          );
+        }
+        return;
+      }
       const line = output.slice(0, lineEnd);
       if (line.startsWith(WAL_PIN_UNPINNABLE)) {
         const refusal = line.slice(WAL_PIN_UNPINNABLE.length);
@@ -981,7 +1049,7 @@ async function backupDatabaseOnce(
   await NodeFSP.rm(stagingDir, { recursive: true, force: true });
   await NodeFSP.mkdir(stagingDir, { recursive: true, mode: 0o700 });
   try {
-    const pinned = await isWalDatabase(pending.dbPath);
+    const pinned = await isWalDatabase(pending.dbPath, signal);
     if (pinned) {
       const pin = await startDatabasePin(
         pending.id,
@@ -1063,13 +1131,13 @@ async function restoreDatabaseBackup(
   const backupDir = databaseBackupDir(baseDir, pending.id);
   if (!(await pathExists(backupDir))) return;
 
+  await markDatabaseRestorePending(backupDir);
   const pinRecord = await readWalPinRecord(backupDir);
   if (pinRecord !== undefined) {
     await killDatabasePin(pending.id);
     await undoPinnedTrial(pending.dbPath, pinRecord);
     return;
   }
-  await markDatabaseRestorePending(backupDir);
   const directories = new Set([NodePath.dirname(pending.dbPath)]);
   // SQLite keeps -wal and -shm beside the resolved database file, not beside a symlink to it.
   const mainTarget = await restoreTarget(pending.dbPath);
@@ -1798,8 +1866,19 @@ export class Launcher {
     child: ManagedChild,
     message: Extract<ServiceLauncherChildMessage, { readonly type: "request-update" }>,
   ): Promise<void> {
-    const reject = (reason: string) =>
-      sendMessage(child.process, { type: "update-rejected", reason });
+    const reject = (
+      reason: string,
+      extra?: {
+        readonly code?: ServerPreInstallFailureCode;
+        readonly neededFreeBytes?: number;
+      },
+    ) =>
+      sendMessage(child.process, {
+        type: "update-rejected",
+        reason,
+        ...(extra?.code === undefined ? {} : { code: extra.code }),
+        ...(extra?.neededFreeBytes === undefined ? {} : { neededFreeBytes: extra.neededFreeBytes }),
+      });
     if (child.role !== "active") {
       await reject("Only the active server can request an update.");
       return;
@@ -1830,15 +1909,43 @@ export class Launcher {
     }
     const snapshotsDatabase = message.migratesDatabase !== false;
     // Failed checks must refuse updates rather than stop the server with unknown backup capacity.
-    const backupBlocker = snapshotsDatabase
-      ? await databaseBackupBlocker(this.#baseDir, message.dbPath, this.#backupSpaceProbe).catch(
-          (error: unknown) =>
-            `Could not check that the database backup fits before updating: ${error instanceof Error ? error.message : String(error)}. The server was not stopped.`,
-        )
-      : undefined;
+    let backupRejection:
+      | {
+          readonly reason: string;
+          readonly code: ServerPreInstallFailureCode;
+          readonly neededFreeBytes?: number;
+        }
+      | undefined;
+    if (snapshotsDatabase) {
+      try {
+        const spaceBlocker = await databaseBackupSpaceBlocker(
+          this.#baseDir,
+          message.dbPath,
+          this.#backupSpaceProbe,
+        );
+        if (spaceBlocker !== undefined) {
+          backupRejection = {
+            code: "db-backup-space",
+            reason: spaceBlocker.reason,
+            neededFreeBytes: spaceBlocker.neededFreeBytes,
+          };
+        }
+      } catch (error) {
+        const detail = error instanceof Error ? error.message : String(error);
+        backupRejection = {
+          code: "db-backup-failed",
+          reason: `Could not check that the database backup fits before updating: ${detail}. The server was not stopped.`,
+        };
+      }
+    }
     if (!child.process.connected) return;
-    if (backupBlocker !== undefined) {
-      await reject(backupBlocker);
+    if (backupRejection !== undefined) {
+      await reject(backupRejection.reason, {
+        code: backupRejection.code,
+        ...(backupRejection.neededFreeBytes === undefined
+          ? {}
+          : { neededFreeBytes: backupRejection.neededFreeBytes }),
+      });
       return;
     }
 

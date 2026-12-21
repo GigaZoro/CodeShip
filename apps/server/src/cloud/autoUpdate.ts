@@ -61,6 +61,7 @@ const AutoUpdateConditionSchema = Schema.Struct({
 type AutoUpdateCondition = typeof AutoUpdateConditionSchema.Type;
 
 const PreInstallHoldSchema = Schema.Struct({
+  holdId: Schema.optionalKey(Schema.String),
   code: ServerPreInstallFailureCode,
   reason: Schema.String,
   condition: AutoUpdateConditionSchema,
@@ -223,17 +224,26 @@ interface HoldOff {
 }
 
 /** How the last step of a drained check ended; `chats` sends it back to waiting. */
-type DrainedOutcome = "handed-off" | "chats" | undefined;
+type DrainedOutcome =
+  | "handed-off"
+  | "chats"
+  | { readonly _tag: "target-changed"; readonly target: AutomaticUpdateTarget }
+  | undefined;
 
 /** What a check waits for chats to finish before doing: an install, or a reboot. */
 interface DrainedStep {
   readonly schedule: UpdateSchedule;
+  /** Skip the initial idle-patience wait when re-preparing a changed target after releasing drain. */
+  readonly skipIdlePatience?: boolean;
   /** Fields of its log lines. */
-  readonly fields: Readonly<Record<string, string>>;
+  readonly fields: () => Readonly<Record<string, string>>;
   readonly drainLine: string;
   /** Runs once the patience is over, before the drain; `false` ends the check. */
   readonly beforeDrain: Effect.Effect<boolean>;
-  readonly finish: (afterPatience: boolean) => Effect.Effect<DrainedOutcome>;
+  readonly finish: (
+    afterPatience: boolean,
+    inAutomaticDrain: boolean,
+  ) => Effect.Effect<DrainedOutcome>;
   readonly fail: (reason: string) => Effect.Effect<void>;
 }
 
@@ -435,15 +445,25 @@ export const make = Effect.fn("cloud.auto_update.make")(function* () {
    * run of new releases does not reset the wait.
    */
   const recordAttempt = Effect.fn("cloud.auto_update.record_attempt")(
-    function* (targetVersion: string, preInstallHold?: PreInstallHold) {
+    function* (
+      targetVersion: string,
+      preInstallHold?: PreInstallHold,
+      options?: { readonly alreadyCounted?: boolean },
+    ) {
       const previous = yield* lastAttempt;
-      const attempts = (previous?.attempts ?? 0) + 1;
+      const attempts = options?.alreadyCounted
+        ? Math.max(1, previous?.attempts ?? 1)
+        : (previous?.attempts ?? 0) + 1;
       const delay = autoUpdateRetryDelay(attempts);
+      const retryAtMillis =
+        options?.alreadyCounted && previous !== undefined
+          ? previous.retryAtMillis
+          : (yield* Clock.currentTimeMillis) + Duration.toMillis(delay);
       yield* writeAttemptRecord({
         fromVersion: packageJson.version,
         targetVersion,
         attempts,
-        retryAtMillis: (yield* Clock.currentTimeMillis) + Duration.toMillis(delay),
+        retryAtMillis,
         ...(previous?.clearedSettledOutcomeId === undefined
           ? {}
           : { clearedSettledOutcomeId: previous.clearedSettledOutcomeId }),
@@ -460,14 +480,17 @@ export const make = Effect.fn("cloud.auto_update.make")(function* () {
   const recordFailure = Effect.fn("cloud.auto_update.record_failure")(function* (
     version: string,
     failure: ServerSelfUpdateError | string,
+    options?: { readonly alreadyCounted?: boolean },
   ) {
     const reason = typeof failure === "string" ? failure : failure.reason;
     const preInstallCode = typeof failure === "string" ? undefined : failure.preInstallFailureCode;
     const neededFreeBytes = typeof failure === "string" ? undefined : failure.neededFreeBytes;
+    const nowMillis = yield* Clock.currentTimeMillis;
     const hold =
       preInstallCode === undefined
         ? undefined
         : ({
+            holdId: `${version}:${preInstallCode}:${nowMillis}`,
             code: preInstallCode,
             reason,
             condition: yield* readCondition,
@@ -481,7 +504,7 @@ export const make = Effect.fn("cloud.auto_update.make")(function* () {
         reason,
       });
     }
-    yield* recordAttempt(version, hold).pipe(
+    yield* recordAttempt(version, hold, options).pipe(
       Effect.flatMap(({ attempts, delay }) =>
         Effect.logWarning("Automatic update failed.", {
           targetVersion: version,
@@ -577,30 +600,43 @@ export const make = Effect.fn("cloud.auto_update.make")(function* () {
       );
       if (desktop === undefined) return;
     }
-    let preStaged: ServerSelfUpdate.PreparedServerSelfUpdate | undefined;
-    return yield* whenDrained({
-      schedule,
-      fields: { targetVersion: version },
-      drainLine: "Automatic update drains: new scheduled starts wait for it.",
-      beforeDrain: canPrestage
-        ? prestage(version, schedule).pipe(
-            Effect.map((prepared) => {
-              preStaged = prepared;
-              return prepared !== undefined;
-            }),
-          )
-        : Effect.succeed(true),
-      finish: (afterPatience) =>
-        handOff(
-          schedule,
-          afterPatience,
-          preStaged,
-          desktop === undefined || desktopPin === undefined
-            ? undefined
-            : { pin: desktopPin, activate: desktop.activate },
-        ),
-      fail: (reason) => recordFailure(version, reason),
-    });
+    let currentTarget = target;
+    let skipIdlePatience = false;
+    while (true) {
+      const currentVersion = installerVersion(currentTarget);
+      let preStaged: ServerSelfUpdate.PreparedServerSelfUpdate | undefined;
+      const outcome = yield* whenDrained({
+        schedule,
+        skipIdlePatience,
+        fields: () => ({ targetVersion: currentVersion }),
+        drainLine: "Automatic update drains: new scheduled starts wait for it.",
+        beforeDrain: canPrestage
+          ? prestage(currentVersion, schedule).pipe(
+              Effect.map((prepared) => {
+                preStaged = prepared;
+                return prepared !== undefined;
+              }),
+            )
+          : Effect.succeed(true),
+        finish: (afterPatience, inAutomaticDrain) =>
+          handOff(
+            schedule,
+            afterPatience,
+            inAutomaticDrain,
+            preStaged,
+            desktop === undefined || desktopPin === undefined
+              ? undefined
+              : { pin: desktopPin, activate: desktop.activate },
+          ),
+        fail: (reason) => recordFailure(currentVersion, reason),
+      });
+      if (typeof outcome === "object" && outcome !== null && outcome._tag === "target-changed") {
+        currentTarget = outcome.target;
+        skipIdlePatience = true;
+        continue;
+      }
+      return outcome;
+    }
   }, Effect.scoped);
 
   /**
@@ -632,31 +668,36 @@ export const make = Effect.fn("cloud.auto_update.make")(function* () {
         ),
       );
     /** Finishes once idle before `deadline`; `"busy"` when it passes first. */
-    const finishOnceIdle = Effect.fnUntraced(function* (deadline: number) {
+    const finishOnceIdle = Effect.fnUntraced(function* (
+      deadline: number,
+      inAutomaticDrain: boolean,
+    ) {
       // A chat that starts while the step is prepared sends it back to waiting with the same
       // deadline: on a busy machine a fresh wait per such chat could put it off for good.
       while (true) {
         const idle = yield* idleBefore(deadline);
         if (idle === false) return undefined;
         if (idle === "busy") return "busy" as const;
-        const outcome = yield* step.finish(false);
+        const outcome = yield* step.finish(false, inAutomaticDrain);
         if (outcome !== "chats") return outcome;
       }
     });
     const patienceEnds =
       (yield* Clock.currentTimeMillis) + Duration.toMillis(AUTO_UPDATE_IDLE_PATIENCE);
-    const patient = yield* finishOnceIdle(patienceEnds);
+    const patient = step.skipIdlePatience
+      ? ("busy" as const)
+      : yield* finishOnceIdle(patienceEnds, false);
     if (patient !== "busy") return patient;
     if (!(yield* step.beforeDrain)) return;
-    yield* Effect.logInfo(step.drainLine, step.fields);
+    yield* Effect.logInfo(step.drainLine, step.fields());
     const drainThenFinish = Effect.gen(function* () {
       const drainEnds =
         (yield* Clock.currentTimeMillis) + Duration.toMillis(AUTO_UPDATE_DRAIN_LIMIT);
-      const drained = yield* finishOnceIdle(drainEnds);
+      const drained = yield* finishOnceIdle(drainEnds, true);
       if (drained !== "busy") return drained;
       const hold = yield* machineHold.restartHold;
       yield* Effect.logWarning("Automatic update stops waiting for chats to be idle.", {
-        ...step.fields,
+        ...step.fields(),
         cutThreadIds: (hold.runningTurns ?? []).map((turn) => turn.threadId),
       });
       // Work that never ends, such as a stuck tool call, would otherwise hold every later day too.
@@ -666,12 +707,12 @@ export const make = Effect.fn("cloud.auto_update.make")(function* () {
           orElse: () =>
             Effect.logWarning(
               "Automatic update stops waiting for background work.",
-              step.fields,
+              step.fields(),
             ).pipe(Effect.as(true)),
         }),
       );
       if (!listedWorkEnded) return;
-      return yield* step.finish(true);
+      return yield* step.finish(true, true);
     });
     return yield* (
       machineHold
@@ -777,6 +818,7 @@ export const make = Effect.fn("cloud.auto_update.make")(function* () {
   const handOff = Effect.fn("cloud.auto_update.hand_off")(function* (
     schedule: UpdateSchedule,
     afterPatience: boolean,
+    inAutomaticDrain: boolean,
     preStaged?: ServerSelfUpdate.PreparedServerSelfUpdate,
     desktop?: {
       readonly pin: PinnedRelease;
@@ -789,6 +831,9 @@ export const make = Effect.fn("cloud.auto_update.make")(function* () {
       const found = yield* findTarget(schedule);
       if (found._tag !== "due") return;
       version = installerVersion(found.target);
+      if (canPrestage && inAutomaticDrain && preStaged?.targetVersion !== version) {
+        return { _tag: "target-changed" as const, target: found.target };
+      }
     }
     const targetVersion = version;
     yield* Ref.set(schedule.attempted, version);
@@ -858,6 +903,9 @@ export const make = Effect.fn("cloud.auto_update.make")(function* () {
           }
           if (yield* Ref.get(counted)) {
             if (canPrestage) yield* reboot.cancelRebootAfterUpdate;
+            if (error.preInstallFailureCode !== undefined) {
+              return yield* recordFailure(version, error, { alreadyCounted: true });
+            }
             return yield* Effect.logWarning("Automatic update failed at the handoff.", {
               targetVersion: version,
               reason: error.reason,
@@ -943,7 +991,7 @@ export const make = Effect.fn("cloud.auto_update.make")(function* () {
     yield* Effect.logInfo("Automatic update found that the machine must reboot.");
     const outcome = yield* whenDrained({
       schedule,
-      fields: {},
+      fields: () => ({}),
       drainLine: "Automatic update drains for a reboot: new scheduled starts wait for it.",
       beforeDrain: Effect.succeed(true),
       finish: (afterPatience) => rebootNow(schedule, afterPatience),
@@ -952,6 +1000,55 @@ export const make = Effect.fn("cloud.auto_update.make")(function* () {
     if (outcome === "handed-off") return;
     yield* Effect.logInfo("Automatic update check ended without a reboot.");
   });
+
+  const holdPreInstallFailure = Effect.fn("cloud.auto_update.hold_pre_install_failure")(
+    function* (input: {
+      readonly record: AttemptRecord;
+      readonly hold: PreInstallHold;
+      readonly candidateVersion: string;
+      readonly dueVersion: string;
+      readonly persistInitialRecord: boolean;
+    }) {
+      if (input.persistInitialRecord) {
+        yield* writeAttemptRecord({
+          ...input.record,
+          preInstallHold: input.hold,
+        }).pipe(Effect.ignore({ log: true }));
+      }
+      if (!input.hold.receiptRecorded) {
+        const recorded = yield* receipts.recordHold({
+          method: updateMethod,
+          targetVersion: input.candidateVersion,
+          reason: input.hold.reason,
+          holdKey: input.hold.holdId,
+        });
+        if (recorded) {
+          yield* writeAttemptRecord({
+            ...input.record,
+            preInstallHold: { ...input.hold, receiptRecorded: true },
+          }).pipe(Effect.ignore({ log: true }));
+        }
+      }
+      const skip = [
+        "held-pre-install",
+        input.record.targetVersion,
+        input.hold.code,
+        input.candidateVersion,
+      ].join(" ");
+      if ((yield* Ref.getAndSet(reportedSkipRef, skip)) !== skip) {
+        yield* Effect.logInfo(
+          "Automatic update is holding off a release whose pre-install check failed.",
+          {
+            targetVersion: input.candidateVersion,
+            dueVersion: input.dueVersion,
+            code: input.hold.code,
+            reason: input.hold.reason,
+          },
+        );
+      }
+      return { _tag: "held" as const };
+    },
+  );
 
   const findTarget = Effect.fn("cloud.auto_update.find_target")(function* (
     schedule: UpdateSchedule,
@@ -1013,11 +1110,12 @@ export const make = Effect.fn("cloud.auto_update.make")(function* () {
       attempt?.clearedSettledOutcomeId !== settled.id
     ) {
       const hold: PreInstallHold = {
+        holdId: `settled:${settled.id}`,
         code: settled.reason,
         reason: settled.reason,
         condition: yield* readCondition,
         settledOutcomeId: settled.id,
-        receiptRecorded: true,
+        receiptRecorded: false,
       };
       const nextRecord: AttemptRecord = {
         fromVersion: packageJson.version,
@@ -1029,27 +1127,13 @@ export const make = Effect.fn("cloud.auto_update.make")(function* () {
           : { clearedSettledOutcomeId: attempt.clearedSettledOutcomeId }),
         preInstallHold: hold,
       };
-      yield* writeAttemptRecord(nextRecord).pipe(Effect.ignore({ log: true }));
-      yield* receipts.recordHold({
-        method: updateMethod,
-        targetVersion: candidateVersion,
-        reason: hold.reason,
+      return yield* holdPreInstallFailure({
+        record: nextRecord,
+        hold,
+        candidateVersion,
+        dueVersion: found.due,
+        persistInitialRecord: true,
       });
-      const skip = ["held-pre-install", settled.targetVersion, hold.code, candidateVersion].join(
-        " ",
-      );
-      if ((yield* Ref.getAndSet(reportedSkipRef, skip)) !== skip) {
-        yield* Effect.logInfo(
-          "Automatic update is holding off a release whose pre-install check failed.",
-          {
-            targetVersion: candidateVersion,
-            dueVersion: found.due,
-            code: hold.code,
-            reason: hold.reason,
-          },
-        );
-      }
-      return { _tag: "held" };
     }
 
     if (attempt?.preInstallHold !== undefined) {
@@ -1063,32 +1147,13 @@ export const make = Effect.fn("cloud.auto_update.make")(function* () {
           current: currentCondition,
         })
       ) {
-        if (!hold.receiptRecorded) {
-          yield* receipts.recordHold({
-            method: updateMethod,
-            targetVersion: candidateVersion,
-            reason: hold.reason,
-          });
-          yield* writeAttemptRecord({
-            ...attempt,
-            preInstallHold: { ...hold, receiptRecorded: true },
-          }).pipe(Effect.ignore({ log: true }));
-        }
-        const skip = ["held-pre-install", attempt.targetVersion, hold.code, candidateVersion].join(
-          " ",
-        );
-        if ((yield* Ref.getAndSet(reportedSkipRef, skip)) !== skip) {
-          yield* Effect.logInfo(
-            "Automatic update is holding off a release whose pre-install check failed.",
-            {
-              targetVersion: candidateVersion,
-              dueVersion: found.due,
-              code: hold.code,
-              reason: hold.reason,
-            },
-          );
-        }
-        return { _tag: "held" };
+        return yield* holdPreInstallFailure({
+          record: attempt,
+          hold,
+          candidateVersion,
+          dueVersion: found.due,
+          persistInitialRecord: false,
+        });
       }
       const clearedId = hold.settledOutcomeId ?? attempt.clearedSettledOutcomeId;
       const cleared: AttemptRecord = {

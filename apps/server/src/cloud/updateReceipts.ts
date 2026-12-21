@@ -104,13 +104,14 @@ export class UpdateReceipts extends Context.Service<
     }) => Effect.Effect<void>;
     /**
      * Records that automatic updates held a repeating pre-install failure without draining or
-     * retrying until a relevant condition changes. Never fails.
+     * retrying until a relevant condition changes. Never fails; returns `true` when persisted.
      */
     readonly recordHold: (input: {
       readonly method: ServerSelfUpdateMethod;
       readonly targetVersion: string;
       readonly reason: string;
-    }) => Effect.Effect<void>;
+      readonly holdKey?: string | undefined;
+    }) => Effect.Effect<boolean>;
     /**
      * Writes the receipt of the attempt an earlier server handed off, once its cut runs and lost
      * commands are recorded. Writes nothing when no attempt is pending.
@@ -180,12 +181,19 @@ export const make = Effect.fn("cloud.update_receipts.make")(function* (options?:
     ),
   );
 
+  const currentDrainMs = Effect.gen(function* () {
+    const nowNanos = yield* Clock.currentTimeNanos;
+    return drainStartedAtNanos === undefined
+      ? 0
+      : Number((nowNanos - drainStartedAtNanos) / 1_000_000n);
+  });
+
   const recordHandoff: UpdateReceipts["Service"]["recordHandoff"] = Effect.fn(
     "UpdateReceipts.recordHandoff",
   )(
     function* (input) {
       const nowMillis = yield* Clock.currentTimeMillis;
-      const nowNanos = yield* Clock.currentTimeNanos;
+      const drainMs = yield* currentDrainMs;
       const contents = yield* encodePendingAttempt({
         id: `update:${version}:${input.targetVersion}:${nowMillis}`,
         method: input.method,
@@ -193,10 +201,7 @@ export const make = Effect.fn("cloud.update_receipts.make")(function* (options?:
         targetVersion: input.targetVersion,
         updateId: input.updateId ?? null,
         handedOffAt: isoAt(nowMillis),
-        drainMs:
-          drainStartedAtNanos === undefined
-            ? 0
-            : Number((nowNanos - drainStartedAtNanos) / 1_000_000n),
+        drainMs,
       });
       yield* writePending(contents);
     },
@@ -379,12 +384,18 @@ export const make = Effect.fn("cloud.update_receipts.make")(function* (options?:
       readonly method: ServerSelfUpdateMethod;
       readonly targetVersion: string;
       readonly reason: string;
+      readonly holdKey?: string | undefined;
     }) {
       const nowMillis = yield* Clock.currentTimeMillis;
       const timestamp = isoAt(nowMillis);
       const seq = String(++preHandoffSeq).padStart(6, "0");
+      const id =
+        input.kind === "held" && input.holdKey !== undefined && input.holdKey !== ""
+          ? `update:hold:${version}:${input.targetVersion}:${input.holdKey}`
+          : `update:${version}:${input.targetVersion}:${nowMillis}:${seq}:${input.kind}`;
+      const drainMs = input.kind === "held" ? 0 : yield* currentDrainMs;
       const receipt: StoredReceipt = {
-        id: `update:${version}:${input.targetVersion}:${nowMillis}:${seq}:${input.kind}`,
+        id,
         method: input.method,
         track: "cold",
         fromVersion: version,
@@ -392,7 +403,7 @@ export const make = Effect.fn("cloud.update_receipts.make")(function* (options?:
         runningVersion: version,
         handedOffAt: timestamp,
         settledAt: timestamp,
-        drainMs: 0,
+        drainMs,
         turnsCut: {},
         lostCommands: 0,
         installer: {
@@ -438,9 +449,12 @@ export const make = Effect.fn("cloud.update_receipts.make")(function* (options?:
   )(
     function* (input) {
       yield* writePreHandoffReceipt({ kind: "held", ...input });
+      return true;
     },
     Effect.catchCause((cause) =>
-      Effect.logWarning("Could not record the held update receipt.", { cause }),
+      Effect.logWarning("Could not record the held update receipt.", { cause }).pipe(
+        Effect.as(false),
+      ),
     ),
   );
 

@@ -1477,8 +1477,58 @@ export function createServerEnvironmentAtoms<R, E>(
             const initialCapabilities = atomRegistry.get(configValueAtom(target.environmentId))
               ?.environment.capabilities;
             const supportsDrain = initialCapabilities?.updateDrain === true;
+            const waitsBeforeHandoff = supportsDrain || initialCapabilities?.restartHold === true;
+            // Stage and verify backup preconditions before opening the drain on boot-service servers
+            // that support staging, so doomed updates fail without holding back or cutting chats.
+            if (
+              waitsBeforeHandoff &&
+              target.input.stageOnly !== true &&
+              initialCapabilities?.serverSelfUpdate === "boot-service" &&
+              initialCapabilities?.serverUpdateStaging === true
+            ) {
+              const stageInput = { ...target.input, stageOnly: true };
+              yield* (
+                initialCapabilities.serverSelfUpdateProgress === true
+                  ? Effect.gen(function* () {
+                      const terminal = yield* Ref.make<Option.Option<ServerSelfUpdateResult>>(
+                        Option.none(),
+                      );
+                      const streamExit = yield* environmentRegistry
+                        .runStream(
+                          target.environmentId,
+                          runStream(WS_METHODS.serverUpdateServerWithProgress, stageInput),
+                        )
+                        .pipe(
+                          Stream.runForEach((event) =>
+                            event.type === "complete"
+                              ? Ref.set(terminal, Option.some(event.result))
+                              : Effect.sync(() => {
+                                  const state = serverUpdateStateForProgressEvent(
+                                    fromVersion,
+                                    targetVersion,
+                                    event,
+                                  );
+                                  currentStage = state.stage;
+                                  atomRegistry.set(stateAtom, state);
+                                }),
+                          ),
+                          Effect.exit,
+                        );
+                      return yield* resolveServerUpdateProgressResult(
+                        targetVersion,
+                        yield* Ref.get(terminal),
+                        streamExit,
+                        undefined,
+                      );
+                    })
+                  : environmentRegistry.run(
+                      target.environmentId,
+                      request(WS_METHODS.serverUpdateServer, stageInput),
+                    )
+              ).pipe(Effect.mapError(localizeServerSelfUpdateError));
+            }
             // Outside the config queue: a long wait must not hold other settings for this server.
-            if (supportsDrain || initialCapabilities?.restartHold === true) {
+            if (waitsBeforeHandoff) {
               const decision = yield* awaitRestartHoldClear(
                 target.environmentId,
                 atomRegistry,

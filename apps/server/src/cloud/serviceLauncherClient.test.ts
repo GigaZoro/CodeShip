@@ -200,6 +200,24 @@ it.effect("preserves a launcher rejection as a distinct error", () =>
       targetVersion: "1.1.0",
       reason: "requires local update",
     });
+
+    const spaceRejected = yield* Effect.forkChild(
+      client.requestUpdate({ targetVersion: "1.1.0", dbPath: "/tmp/state.sqlite" }),
+      { startImmediately: true },
+    );
+    yield* Effect.yieldNow;
+    host.emit({
+      type: "update-rejected",
+      reason: "Not enough free disk space to back up the database before updating.",
+      code: "db-backup-space",
+      neededFreeBytes: 2_147_483_648,
+    });
+    expect(yield* Fiber.join(spaceRejected).pipe(Effect.flip)).toMatchObject({
+      _tag: "ServiceLauncherRejectedError",
+      targetVersion: "1.1.0",
+      code: "db-backup-space",
+      neededFreeBytes: 2_147_483_648,
+    });
   }),
 );
 

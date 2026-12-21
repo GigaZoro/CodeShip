@@ -1,4 +1,8 @@
-import type { ServerSelfUpdateOutcome } from "@t3tools/contracts/serverUpdate";
+import { NonNegativeInt } from "@t3tools/contracts/baseSchemas";
+import {
+  ServerPreInstallFailureCode,
+  type ServerSelfUpdateOutcome,
+} from "@t3tools/contracts/serverUpdate";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as Context from "effect/Context";
 import * as Cause from "effect/Cause";
@@ -65,6 +69,8 @@ export class ServiceLauncherRejectedError extends Schema.TaggedError<ServiceLaun
   {
     targetVersion: Schema.String,
     reason: Schema.String,
+    code: Schema.optionalKey(ServerPreInstallFailureCode),
+    neededFreeBytes: Schema.optionalKey(NonNegativeInt),
   },
 ) {
   override get message(): string {
@@ -361,6 +367,10 @@ export const make = Effect.fn("cloud.service_launcher_client.make")(function* (o
                 new ServiceLauncherRejectedError({
                   targetVersion: input.targetVersion,
                   reason: reply.reason,
+                  ...(reply.code === undefined ? {} : { code: reply.code }),
+                  ...(reply.neededFreeBytes === undefined
+                    ? {}
+                    : { neededFreeBytes: reply.neededFreeBytes }),
                 }),
               )
             : Effect.die("service launcher returned an impossible update response"),

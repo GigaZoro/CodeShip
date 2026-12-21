@@ -268,7 +268,13 @@ interface HarnessOptions {
   readonly platform?: NodeJS.Platform;
   readonly kernelRelease?: string;
   readonly realReceipts?: boolean;
+  readonly failRecordHold?: boolean;
   readonly preInstallFailure?: {
+    readonly code: ServerPreInstallFailureCode;
+    readonly reason: string;
+    readonly neededFreeBytes?: number;
+  };
+  readonly activateFailure?: {
     readonly code: ServerPreInstallFailureCode;
     readonly reason: string;
     readonly neededFreeBytes?: number;
@@ -301,7 +307,10 @@ const makeHarness = Effect.fn("test.make_auto_update_harness")(function* (
   const failRead = yield* Ref.make(false);
   const failLookup = yield* Ref.make(false);
   const failUpdates = yield* Ref.make(options.failUpdates ?? false);
+  const failRecordHold = yield* Ref.make(options.failRecordHold ?? false);
   const preInstallFailure = yield* Ref.make(options.preInstallFailure);
+  const activateFailure = yield* Ref.make(options.activateFailure);
+  const holdReceiptWrites = yield* Ref.make(0);
   const condition = yield* Ref.make({
     build: "build-1",
     dbSizeBytes: 16 * 1024 ** 3,
@@ -433,6 +442,16 @@ const makeHarness = Effect.fn("test.make_auto_update_harness")(function* (
           }
           yield* yield* Ref.get(whilePreparing);
           if (beforeHandoff !== undefined) yield* beforeHandoff();
+          const lateFailure = yield* Ref.get(activateFailure);
+          if (lateFailure !== undefined) {
+            return yield* new ServerSelfUpdateError({
+              reason: lateFailure.reason,
+              preInstallFailureCode: lateFailure.code,
+              ...(lateFailure.neededFreeBytes === undefined
+                ? {}
+                : { neededFreeBytes: lateFailure.neededFreeBytes }),
+            });
+          }
           events.push(`handoff ${prepared.targetVersion}`);
           yield* Deferred.succeed(handedOff, undefined);
           return { targetVersion: prepared.targetVersion, method: "boot-service", updateId: "u1" };
@@ -538,7 +557,7 @@ const makeHarness = Effect.fn("test.make_auto_update_harness")(function* (
         : undefined,
     ),
   );
-  const receiptsLayer =
+  const baseReceiptsLayer =
     options.realReceipts === true
       ? UpdateReceipts.layer.pipe(
           Layer.provide(
@@ -567,10 +586,26 @@ const makeHarness = Effect.fn("test.make_auto_update_harness")(function* (
           recordHandoff: () => Effect.void,
           recordInstallFailure: () => Effect.void,
           recordPreInstallFailure: () => Effect.void,
-          recordHold: () => Effect.void,
+          recordHold: () => Effect.succeed(true),
           settleAfterRestart: Effect.undefined,
           list: () => Effect.succeed([]),
         });
+  const receiptsLayer = Layer.effect(
+    UpdateReceipts.UpdateReceipts,
+    Effect.gen(function* () {
+      const inner = yield* UpdateReceipts.UpdateReceipts;
+      return UpdateReceipts.UpdateReceipts.of({
+        ...inner,
+        recordHold: (input) =>
+          Ref.update(holdReceiptWrites, (n) => n + 1).pipe(
+            Effect.andThen(Ref.get(failRecordHold)),
+            Effect.flatMap((shouldFail) =>
+              shouldFail ? Effect.succeed(false) : inner.recordHold(input),
+            ),
+          ),
+      });
+    }),
+  ).pipe(Layer.provide(baseReceiptsLayer));
   // Built in the test's scope, so the restart hold's drain links live as long as the test.
   const services = yield* Layer.build(
     Layer.effect(
@@ -650,6 +685,9 @@ const makeHarness = Effect.fn("test.make_auto_update_harness")(function* (
     rebootRequest,
     helperRan,
     preInstallFailure,
+    activateFailure,
+    failRecordHold,
+    holdReceiptWrites,
     condition,
     receipts: receiptsService,
   };
@@ -1679,6 +1717,157 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layerMac))(
           yield* harness.auto.check();
           expect(harness.events).toEqual([`update ${NEWER}`, `handoff ${NEWER}`]);
         }),
+    );
+
+    it.effect(
+      "releases an active automatic drain before preparing a newer release published during the drain",
+      () =>
+        Effect.gen(function* () {
+          const reason =
+            "Not enough free disk space to back up the database before updating: 12.0 GB needed, 8.0 GB free. Free up disk space and try again. The server was not stopped.";
+          const harness = yield* makeHarness({
+            answering: true,
+            realReceipts: true,
+          });
+          const check = yield* Effect.forkChild(harness.auto.check());
+          yield* Deferred.await(harness.holdSeen);
+          expect(yield* harness.draining).toBe(false);
+
+          yield* TestClock.adjust(AutoUpdate.AUTO_UPDATE_IDLE_PATIENCE);
+          expect(harness.prepareEvents).toEqual([{ version: NEWER, draining: false }]);
+          expect(yield* harness.draining).toBe(true);
+
+          // A newer release appears while draining, and its backup precondition fails.
+          yield* Ref.set(harness.newest, NEWEST_AFTER);
+          yield* Ref.set(harness.preInstallFailure, {
+            code: "db-backup-space",
+            reason,
+            neededFreeBytes: 12 * 1024 ** 3,
+          });
+          yield* SubscriptionRef.set(harness.hold, { work: [] });
+          yield* Fiber.join(check);
+
+          // Replacement preparation ran only after releasing the drain bound to NEWER.
+          expect(harness.prepareEvents).toEqual([
+            { version: NEWER, draining: false },
+            { version: NEWEST_AFTER, draining: false },
+          ]);
+          expect(yield* harness.draining).toBe(false);
+          const receipts = yield* harness.receipts.list({ limit: 10 });
+          expect(receipts).toHaveLength(1);
+          expect(receipts[0]).toMatchObject({
+            targetVersion: NEWEST_AFTER,
+            drainMs: 0,
+            installer: { outcome: "failed", reason },
+          });
+
+          yield* TestClock.adjust(AutoUpdate.AUTO_UPDATE_CHECK_INTERVAL);
+          yield* harness.auto.check();
+          expect(harness.prepareEvents).toHaveLength(2);
+          const afterHold = yield* harness.receipts.list({ limit: 10 });
+          expect(afterHold).toHaveLength(2);
+          expect(afterHold[0]).toMatchObject({
+            targetVersion: NEWEST_AFTER,
+            hold: { reason },
+          });
+        }),
+    );
+
+    it.effect(
+      "holds a late launcher backup refusal at handoff without double-counting the attempt",
+      () =>
+        Effect.gen(function* () {
+          const fs = yield* FileSystem.FileSystem;
+          const reason =
+            "Not enough free disk space to back up the database before updating: 11.0 GB needed, 7.5 GB free. Free up disk space and try again. The server was not stopped.";
+          const harness = yield* makeHarness({
+            realReceipts: true,
+            activateFailure: {
+              code: "db-backup-space",
+              reason,
+              neededFreeBytes: 11 * 1024 ** 3,
+            },
+          });
+
+          yield* harness.auto.check();
+          expect(harness.events).toEqual([`update ${NEWER}`]);
+          expect(yield* harness.draining).toBe(false);
+          const persisted = JSON.parse(yield* fs.readFileString(harness.recordPath)) as {
+            readonly attempts: number;
+            readonly preInstallHold?: { readonly code: string; readonly receiptRecorded: boolean };
+          };
+          expect(persisted.attempts).toBe(1);
+          expect(persisted.preInstallHold).toMatchObject({
+            code: "db-backup-space",
+            receiptRecorded: false,
+          });
+          const afterFirst = yield* harness.receipts.list({ limit: 10 });
+          expect(afterFirst).toHaveLength(1);
+          expect(afterFirst[0]).toMatchObject({
+            targetVersion: NEWER,
+            installer: { outcome: "failed", reason },
+          });
+
+          yield* TestClock.adjust(AutoUpdate.AUTO_UPDATE_CHECK_INTERVAL);
+          yield* harness.auto.check();
+          expect(harness.events).toEqual([`update ${NEWER}`]);
+          const afterSecond = yield* harness.receipts.list({ limit: 10 });
+          expect(afterSecond).toHaveLength(2);
+          expect(afterSecond[0]).toMatchObject({
+            targetVersion: NEWER,
+            installer: { outcome: "not-applied", reason },
+            hold: { reason },
+          });
+        }),
+    );
+
+    it.effect("retries recording the hold receipt when an earlier persistence attempt failed", () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const reason =
+          "Not enough free disk space to back up the database before updating: 10.5 GB needed, 8.0 GB free. Free up disk space and try again. The server was not stopped.";
+        const harness = yield* makeHarness({
+          realReceipts: true,
+          failRecordHold: true,
+          preInstallFailure: {
+            code: "db-backup-space",
+            reason,
+            neededFreeBytes: 11 * 1024 ** 3,
+          },
+        });
+
+        yield* harness.auto.check();
+        expect(yield* harness.receipts.list({ limit: 10 })).toHaveLength(1);
+
+        // Check 2: hold blocks draining, recordHold fails (returns false), receiptRecorded stays false.
+        yield* TestClock.adjust(AutoUpdate.AUTO_UPDATE_CHECK_INTERVAL);
+        yield* harness.auto.check();
+        expect(yield* Ref.get(harness.holdReceiptWrites)).toBe(1);
+        expect(yield* harness.receipts.list({ limit: 10 })).toHaveLength(1);
+        const afterFailedWrite = JSON.parse(yield* fs.readFileString(harness.recordPath)) as {
+          readonly preInstallHold?: { readonly receiptRecorded: boolean };
+        };
+        expect(afterFailedWrite.preInstallHold?.receiptRecorded).toBe(false);
+
+        // Check 3: disk recovers enough to persist the receipt; recordHold succeeds once.
+        yield* Ref.set(harness.failRecordHold, false);
+        yield* TestClock.adjust(AutoUpdate.AUTO_UPDATE_CHECK_INTERVAL);
+        yield* harness.auto.check();
+        expect(yield* Ref.get(harness.holdReceiptWrites)).toBe(2);
+        const afterRetry = yield* harness.receipts.list({ limit: 10 });
+        expect(afterRetry).toHaveLength(2);
+        expect(afterRetry[0]?.hold).toEqual({ reason });
+        const afterSucceededWrite = JSON.parse(yield* fs.readFileString(harness.recordPath)) as {
+          readonly preInstallHold?: { readonly receiptRecorded: boolean };
+        };
+        expect(afterSucceededWrite.preInstallHold?.receiptRecorded).toBe(true);
+
+        // Check 4: receiptRecorded is now true, so no duplicate recordHold call occurs.
+        yield* TestClock.adjust(AutoUpdate.AUTO_UPDATE_CHECK_INTERVAL);
+        yield* harness.auto.check();
+        expect(yield* Ref.get(harness.holdReceiptWrites)).toBe(2);
+        expect(yield* harness.receipts.list({ limit: 10 })).toHaveLength(2);
+      }),
     );
 
     it.effect("asks the installed release to reboot when the OS needs it", () =>

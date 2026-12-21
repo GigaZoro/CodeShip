@@ -1,4 +1,7 @@
-import type { ServerSelfUpdateOutcome } from "@t3tools/contracts/serverUpdate";
+import type {
+  ServerPreInstallFailureCode,
+  ServerSelfUpdateOutcome,
+} from "@t3tools/contracts/serverUpdate";
 
 // Protocol 4 launchers coordinate selection writes and reconcile the unit. A remote update
 // replaces only the child, so an installed protocol-3 launcher stays until a local update or
@@ -170,6 +173,8 @@ export type ServiceLauncherParentMessage =
   | {
       readonly type: "update-rejected";
       readonly reason: string;
+      readonly code?: ServerPreInstallFailureCode;
+      readonly neededFreeBytes?: number;
     }
   | {
       readonly type: "committed";
@@ -397,12 +402,42 @@ export function decodeServiceLauncherChildMessage(
     : undefined;
 }
 
+const LAUNCHER_PRE_INSTALL_FAILURE_CODES = [
+  "db-backup-space",
+  "db-backup-failed",
+  "db-pin-busy",
+  "db-pin-timeout",
+  "db-pin-failed",
+  "db-pin-not-wal",
+  "db-pin-rollback-failed",
+  "preflight-blocked",
+  "target-runtime-missing",
+  "candidate-start-failed",
+  "rollback-interrupted",
+] as const satisfies ReadonlyArray<ServerPreInstallFailureCode>;
+
+const isLauncherPreInstallFailureCode = (value: unknown): value is ServerPreInstallFailureCode =>
+  typeof value === "string" &&
+  (LAUNCHER_PRE_INSTALL_FAILURE_CODES as ReadonlyArray<string>).includes(value);
+
 export function decodeServiceLauncherParentMessage(
   value: unknown,
 ): ServiceLauncherParentMessage | undefined {
   if (!isRecord(value)) return undefined;
   if (value.type === "update-rejected" && typeof value.reason === "string") {
-    return { type: value.type, reason: value.reason };
+    const code = isLauncherPreInstallFailureCode(value.code) ? value.code : undefined;
+    const neededFreeBytes =
+      typeof value.neededFreeBytes === "number" &&
+      Number.isInteger(value.neededFreeBytes) &&
+      value.neededFreeBytes >= 0
+        ? value.neededFreeBytes
+        : undefined;
+    return {
+      type: value.type,
+      reason: value.reason,
+      ...(code === undefined ? {} : { code }),
+      ...(neededFreeBytes === undefined ? {} : { neededFreeBytes }),
+    };
   }
   if (value.type === "update-accepted" && typeof value.updateId === "string") {
     return { type: value.type, updateId: value.updateId };

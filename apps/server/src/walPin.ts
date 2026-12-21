@@ -4,6 +4,7 @@ import * as NodeSqlite from "node:sqlite";
 
 /** A hidden subcommand: the installed single executable passes Node flags to the app, not Node. */
 export const WAL_PIN_SUBCOMMAND = "__wal-pin";
+export const WAL_PIN_INSPECT_HEADER_FLAG = "--inspect-header";
 export const WAL_PIN_PINNED = "pinned:";
 export const WAL_PIN_UNPINNABLE = "unpinnable:";
 export const WAL_PIN_RELEASE = "release";
@@ -24,8 +25,19 @@ interface CheckpointResult {
   readonly checkpointed: number;
 }
 
-/** `t3 __wal-pin <database> <wait-ms>`, which the service launcher starts for a migrating update. */
+/** `t3 __wal-pin <database> <wait-ms>` or `t3 __wal-pin --inspect-header <database>`. */
 export function runWalPinCommand(args: ReadonlyArray<string>): void {
+  if (args[0] === WAL_PIN_INSPECT_HEADER_FLAG) {
+    const dbPath = args[1];
+    if (dbPath === undefined || dbPath === "" || args.length !== 2) {
+      process.stderr.write(
+        `Usage: t3 ${WAL_PIN_SUBCOMMAND} ${WAL_PIN_INSPECT_HEADER_FLAG} <database>\n`,
+      );
+      process.exit(2);
+    }
+    process.stdout.write(`${inspectDatabaseHeaderWal(dbPath) ? "wal" : "other"}\n`);
+    process.exit(0);
+  }
   const [dbPath, waitText] = args;
   const waitMs = Number(waitText);
   if (dbPath === undefined || dbPath === "" || !Number.isFinite(waitMs) || waitMs < 0) {
@@ -33,6 +45,28 @@ export function runWalPinCommand(args: ReadonlyArray<string>): void {
     process.exit(2);
   }
   runWalPin(dbPath, waitMs);
+}
+
+// Read the 20-byte SQLite header in this child process so closing the descriptor cannot release
+// POSIX fcntl advisory locks held by the running server process.
+function inspectDatabaseHeaderWal(dbPath: string): boolean {
+  let fd: number | undefined;
+  try {
+    fd = NodeFS.openSync(dbPath, "r");
+    const header = Buffer.alloc(20);
+    const bytesRead = NodeFS.readSync(fd, header, 0, 20, 0);
+    return bytesRead === 20 && header[18] === 2 && header[19] === 2;
+  } catch {
+    return false;
+  } finally {
+    if (fd !== undefined) {
+      try {
+        NodeFS.closeSync(fd);
+      } catch {
+        // Nothing left to release before exit.
+      }
+    }
+  }
 }
 
 /**

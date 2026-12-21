@@ -443,4 +443,163 @@ describe("updateOutdatedHost", () => {
       expect(calls).toEqual(["compatibility:clear", "enabled:true"]);
     }),
   );
+
+  it.effect(
+    "stages before opening server.drainForUpdate when an outdated boot-service host supports serverUpdateStaging",
+    () =>
+      Effect.gen(function* () {
+        const requests: Array<{ readonly tag: string; readonly payload: unknown }> = [];
+        class StagingFailureSocket {
+          static readonly OPEN = 1;
+          readyState = 0;
+          private readonly listeners = new Map<string, Set<Listener>>();
+
+          constructor() {
+            queueMicrotask(() => {
+              this.readyState = StagingFailureSocket.OPEN;
+              this.emit({ type: "open" });
+            });
+          }
+
+          addEventListener(type: string, listener: Listener) {
+            const listeners = this.listeners.get(type) ?? new Set<Listener>();
+            listeners.add(listener);
+            this.listeners.set(type, listeners);
+          }
+
+          removeEventListener(type: string, listener: Listener) {
+            this.listeners.get(type)?.delete(listener);
+          }
+
+          send(data: string) {
+            const message = decodeJson(data);
+            if (!isRpcRequest(message)) return;
+            requests.push({ tag: message.tag, payload: message.payload });
+            if (message.tag === WS_METHODS.serverUpdateServer) {
+              queueMicrotask(() =>
+                this.emit({
+                  type: "message",
+                  data: encodeJson({
+                    _tag: "Exit",
+                    requestId: message.id,
+                    exit: {
+                      _tag: "Failure",
+                      cause: [
+                        {
+                          _tag: "Fail",
+                          error: {
+                            _tag: "ServerSelfUpdateError",
+                            reason: "Not enough free disk space to back up the database.",
+                            preInstallFailureCode: "db-backup-space",
+                          },
+                        },
+                      ],
+                    },
+                  }),
+                }),
+              );
+            }
+          }
+
+          close() {
+            this.readyState = 3;
+            this.emit({ type: "close", code: 1006 });
+          }
+
+          private emit(event: {
+            readonly type: string;
+            readonly data?: unknown;
+            readonly code?: number;
+          }) {
+            for (const listener of this.listeners.get(event.type) ?? []) listener(event);
+          }
+        }
+
+        const served: ExecutionEnvironmentDescriptor = {
+          ...descriptor(undefined, "0.0.45"),
+          capabilities: {
+            ...descriptor(undefined, "0.0.45").capabilities,
+            serverSelfUpdate: "boot-service",
+            serverUpdateStaging: true,
+            updateDrain: true,
+            restartHold: true,
+          },
+        };
+        const entries = yield* SubscriptionRef.make<
+          ReadonlyMap<EnvironmentId, ConnectionCatalogEntry>
+        >(
+          new Map([
+            [
+              TARGET.environmentId,
+              {
+                target: TARGET,
+                profile: Option.none(),
+                enabled: false,
+                unsupportedReason: "outdated",
+                serverUpdateRequired: true,
+              },
+            ],
+          ]),
+        );
+        const registry = EnvironmentRegistry.EnvironmentRegistry.of({
+          entries,
+          setCompatibility: () => Effect.void,
+          setEnabled: () => Effect.void,
+        } as unknown as EnvironmentRegistry.EnvironmentRegistry["Service"]);
+        const resolver = ConnectionResolver.ConnectionResolver.of({
+          prepare: () => Effect.die(new Error("bypass protocol gate")),
+          prepareForUpdate: () =>
+            Effect.succeed({
+              descriptor: served,
+              prepared: {
+                environmentId: TARGET.environmentId,
+                label: TARGET.label,
+                httpBaseUrl: TARGET.httpBaseUrl,
+                socketUrl: "wss://build.example.test/ws?wsTicket=ticket",
+                httpAuthorization: null,
+                target: TARGET,
+              },
+            }),
+        });
+        const httpClient = HttpClient.make((request) =>
+          Effect.sync(() =>
+            HttpClientResponse.fromWeb(request, new Response(encodeDescriptor(served))),
+          ),
+        );
+
+        const failure = yield* Effect.flip(
+          updateOutdatedHost(
+            TARGET.environmentId,
+            { targetVersion: "0.0.46" },
+            () => Effect.void,
+            Stream.never,
+          ).pipe(
+            Effect.provide(
+              Layer.mergeAll(
+                Layer.succeed(EnvironmentRegistry.EnvironmentRegistry, registry),
+                Layer.succeed(ConnectionResolver.ConnectionResolver, resolver),
+                Layer.succeed(
+                  RelayEnvironmentDiscovery.RelayEnvironmentDiscovery,
+                  RelayEnvironmentDiscovery.RelayEnvironmentDiscovery.of({
+                    state: yield* SubscriptionRef.make(
+                      RelayEnvironmentDiscovery.EMPTY_RELAY_ENVIRONMENT_DISCOVERY_STATE,
+                    ),
+                    refresh: Effect.void,
+                  }),
+                ),
+                Layer.succeed(HttpClient.HttpClient, httpClient),
+                Layer.succeed(
+                  Socket.WebSocketConstructor,
+                  () => new StagingFailureSocket() as unknown as globalThis.WebSocket,
+                ),
+              ),
+            ),
+          ),
+        );
+
+        expect(String(failure.message)).toContain("Not enough free disk space");
+        expect(requests.map((entry) => entry.tag)).toEqual([WS_METHODS.serverUpdateServer]);
+        expect(requests[0]?.payload).toEqual({ targetVersion: "0.0.46", stageOnly: true });
+      }),
+  );
 });

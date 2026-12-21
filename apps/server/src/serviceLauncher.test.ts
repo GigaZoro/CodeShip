@@ -36,6 +36,7 @@ import {
   serviceLauncherIsServing,
   serviceLauncherLockPath,
   stateDirOwned,
+  WAL_PIN_STDOUT_MAX_CHARS,
   writeServiceState,
 } from "./serviceLauncher.ts";
 import {
@@ -83,7 +84,10 @@ vi.mock("node:child_process", async (importOriginal) => {
   const spawn = (...args: Parameters<typeof actual.spawn>) => {
     const [, argv, options] = args;
     const child =
-      walPinScript.current !== undefined && Array.isArray(argv) && argv.includes("__wal-pin")
+      walPinScript.current !== undefined &&
+      Array.isArray(argv) &&
+      argv.includes("__wal-pin") &&
+      !argv.includes("--inspect-header")
         ? actual.spawn(process.execPath, ["-e", walPinScript.current], options ?? {})
         : actual.spawn(...args);
     spawnedChildren.push(child);
@@ -2701,7 +2705,7 @@ if (context.update?.status === "pending") {
       const root = yield* fs.makeTempDirectoryScoped({ prefix: "t3-service-launcher-space-" });
       const statePath = path.join(root, "runtime", "service-state.json");
       const databasePath = path.join(root, "userdata", "state.sqlite");
-      const replyPath = path.join(root, "rejection.txt");
+      const replyPath = path.join(root, "rejection.json");
       const trialMarker = path.join(root, "trial-started");
       yield* fs.makeDirectory(path.dirname(databasePath), { recursive: true });
       yield* fs.writeFileString(databasePath, "database");
@@ -2716,7 +2720,7 @@ if (context.update?.status === "pending") {
 } else if (context.update === undefined) {
   process.on("message", (message) => {
     if (message.type === "update-rejected") {
-      writeFileSync(paths.replyPath, message.reason);
+      writeFileSync(paths.replyPath, JSON.stringify(message));
       process.exit(0);
     }
   });
@@ -2753,8 +2757,15 @@ if (context.update?.status === "pending") {
         ),
       );
 
+      const reply = JSON.parse(yield* fs.readFileString(replyPath)) as {
+        readonly reason: string;
+        readonly code?: string;
+        readonly neededFreeBytes?: number;
+      };
       return {
-        reason: yield* fs.readFileString(replyPath),
+        reason: reply.reason,
+        code: reply.code,
+        neededFreeBytes: reply.neededFreeBytes,
         trialStarted: yield* fs.exists(trialMarker),
         state: yield* Effect.promise(() => readServiceState(statePath)),
       };
@@ -2762,13 +2773,15 @@ if (context.update?.status === "pending") {
 
   fakeRuntimeIt("refuses a backup that cannot fit and leaves the server running", () =>
     Effect.gen(function* () {
-      const { reason, trialStarted, state } = yield* requestRejectedUpdate({
+      const { reason, code, neededFreeBytes, trialStarted, state } = yield* requestRejectedUpdate({
         readFreeBytes: () => Promise.resolve(0),
         avoidsFullCopy: () => Promise.resolve(true),
       });
 
       assert.include(reason, "Not enough free disk space");
       assert.include(reason, "The server was not stopped");
+      assert.equal(code, "db-backup-space");
+      assert.isAbove(neededFreeBytes ?? 0, 0);
       assert.isFalse(trialStarted);
       assert.equal(state.activeVersion, "1.0.0");
       assert.isUndefined(state.update);
@@ -2777,7 +2790,7 @@ if (context.update?.status === "pending") {
 
   fakeRuntimeIt("refuses the update when free space cannot be checked", () =>
     Effect.gen(function* () {
-      const { reason, trialStarted, state } = yield* requestRejectedUpdate({
+      const { reason, code, trialStarted, state } = yield* requestRejectedUpdate({
         readFreeBytes: () => Promise.reject(new Error("statfs unavailable")),
       });
 
@@ -2785,6 +2798,7 @@ if (context.update?.status === "pending") {
         reason,
         "Could not check that the database backup fits before updating: statfs unavailable",
       );
+      assert.equal(code, "db-backup-failed");
       assert.isFalse(trialStarted);
       assert.equal(state.activeVersion, "1.0.0");
       assert.isUndefined(state.update);
@@ -3128,6 +3142,255 @@ setInterval(() => {}, 1_000);
         assert.isNotNull(afterCheckpoint.dbSizeBytes);
         assert.isBelow(afterCheckpoint.dbSizeBytes!, beforeCheckpoint.dbSizeBytes!);
         assert.equal(afterCheckpoint.freeBytes, 4 * 1024 ** 3);
+      }),
+  );
+
+  fakeRuntimeIt(
+    "preserves committed WAL writes across abrupt server exit when probing backup preconditions",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const root = yield* fs.makeTempDirectoryScoped({
+          prefix: "t3-service-launcher-durability-",
+        });
+        const databasePath = path.join(root, "userdata", "state.sqlite");
+        const scriptPath = path.join(root, "live-server.mjs");
+        const launcherModuleUrl = new URL("./serviceLauncher.ts", import.meta.url).href;
+        yield* fs.makeDirectory(path.dirname(databasePath), { recursive: true });
+        yield* fs.writeFileString(
+          scriptPath,
+          `
+import { DatabaseSync } from "node:sqlite";
+import { checkDatabaseBackupPrecondition, databaseBackupBlocker } from ${JSON.stringify(launcherModuleUrl)};
+
+const [baseDir, dbPath] = process.argv.slice(2);
+const db = new DatabaseSync(dbPath);
+db.exec("PRAGMA journal_mode = WAL; PRAGMA synchronous = FULL; PRAGMA wal_autocheckpoint = 0;");
+db.exec("CREATE TABLE durability (id INTEGER PRIMARY KEY);");
+db.exec("INSERT INTO durability (id) VALUES (1);");
+
+const spaceFailure = await databaseBackupBlocker(baseDir, dbPath, {
+  readFreeBytes: () => Promise.resolve(2 * 1024 ** 3),
+});
+if (spaceFailure !== undefined) throw new Error(spaceFailure);
+
+const preconditionFailure = await checkDatabaseBackupPrecondition(baseDir, dbPath, {
+  backupSpaceProbe: { readFreeBytes: () => Promise.resolve(2 * 1024 ** 3) },
+});
+if (preconditionFailure !== undefined) throw new Error(preconditionFailure.reason);
+
+db.exec("INSERT INTO durability (id) VALUES (2);");
+process.stdout.write("ready\\n");
+setInterval(() => {}, 1_000);
+`,
+        );
+
+        yield* Effect.promise(
+          () =>
+            new Promise<void>((resolve, reject) => {
+              const server = NodeChildProcess.spawn(
+                process.execPath,
+                ["--experimental-strip-types", scriptPath, root, databasePath],
+                { stdio: ["ignore", "pipe", "pipe"] },
+              );
+              let stdout = "";
+              let stderr = "";
+              let ready = false;
+              server.stdout.setEncoding("utf8");
+              server.stderr.setEncoding("utf8");
+              server.stderr.on("data", (chunk: string) => {
+                stderr += chunk;
+              });
+              server.stdout.on("data", (chunk: string) => {
+                stdout += chunk;
+                if (!ready && stdout.includes("ready\n")) {
+                  ready = true;
+                  server.kill("SIGKILL");
+                }
+              });
+              server.once("error", reject);
+              server.once("close", (code, signal) => {
+                if (ready && signal === "SIGKILL") resolve();
+                else
+                  reject(
+                    new Error(
+                      `live server exited early (${String(code ?? signal)}): ${stderr || stdout}`,
+                    ),
+                  );
+              });
+            }),
+        );
+
+        const reopened = new NodeSqlite.DatabaseSync(databasePath);
+        try {
+          const rows = reopened
+            .prepare("SELECT id FROM durability ORDER BY id")
+            .all()
+            .map((row) => Number(row.id));
+          assert.deepEqual(rows, [1, 2]);
+        } finally {
+          reopened.close();
+        }
+      }),
+  );
+
+  fakeRuntimeIt(
+    "finishes an interrupted pinned rollback on recovery instead of restarting the failed candidate",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const root = yield* fs.makeTempDirectoryScoped({
+          prefix: "t3-service-launcher-pinned-interrupt-",
+        });
+        const statePath = path.join(root, "runtime", "service-state.json");
+        const databasePath = path.join(root, "userdata", "state.sqlite");
+        const backupDir = path.join(root, "runtime", "db-backup", "u-pinned-interrupt");
+        const trialMarker = path.join(root, "trial-restarted");
+        const recoveredMarker = path.join(root, "recovered.json");
+        yield* fs.makeDirectory(path.dirname(databasePath), { recursive: true });
+        const db = new NodeSqlite.DatabaseSync(databasePath);
+        db.exec("PRAGMA journal_mode = WAL; CREATE TABLE items (id INTEGER PRIMARY KEY);");
+        db.exec("INSERT INTO items (id) VALUES (1);");
+        db.prepare("PRAGMA wal_checkpoint(FULL)").get();
+        db.close();
+        const mainStat = NodeFS.statSync(databasePath);
+        // Simulate a launcher crash after restoreDatabaseBackup wrote .restore-pending and removed
+        // the trial's WAL, before terminal rollback state was persisted.
+        yield* fs.makeDirectory(backupDir, { recursive: true });
+        yield* fs.writeFileString(
+          path.join(backupDir, "wal-pin.json"),
+          JSON.stringify({ size: mainStat.size, mtimeMs: mainStat.mtimeMs }),
+        );
+        yield* fs.writeFileString(path.join(backupDir, ".restore-pending"), "");
+        yield* fs.remove(`${databasePath}-wal`, { force: true });
+        yield* fs.remove(`${databasePath}-shm`, { force: true });
+
+        yield* writeFakeRuntime(
+          fs,
+          path,
+          path.join(root, "runtime", "versions", "1.0.0"),
+          `
+import { writeFileSync } from "node:fs";
+const context = JSON.parse(process.env.T3_SERVICE_LAUNCHER_CONTEXT);
+writeFileSync(${JSON.stringify(recoveredMarker)}, JSON.stringify(context));
+process.exit(0);
+`,
+        );
+        yield* writeFakeRuntime(
+          fs,
+          path,
+          path.join(root, "runtime", "versions", "1.1.0"),
+          `
+import { writeFileSync } from "node:fs";
+writeFileSync(${JSON.stringify(trialMarker)}, "restarted");
+process.exit(1);
+`,
+        );
+        yield* Effect.promise(() =>
+          writeServiceState(statePath, {
+            protocol: SERVICE_LAUNCHER_PROTOCOL,
+            activeVersion: "1.0.0",
+            update: {
+              id: "u-pinned-interrupt",
+              fromVersion: "1.0.0",
+              targetVersion: "1.1.0",
+              dbPath: databasePath,
+              status: "pending",
+            },
+          }),
+        );
+
+        const launcher = new Launcher(
+          root,
+          yield* Effect.promise(() => readServiceState(statePath)),
+        );
+        yield* Effect.promise(() =>
+          launcher.run().then(
+            () => Promise.reject(new Error("launcher unexpectedly completed")),
+            () => Promise.resolve(),
+          ),
+        );
+
+        assert.isFalse(yield* fs.exists(trialMarker));
+        assert.isFalse(yield* fs.exists(backupDir));
+        const state = yield* Effect.promise(() => readServiceState(statePath));
+        assert.equal(state.activeVersion, "1.0.0");
+        assert.deepInclude(state.update, {
+          id: "u-pinned-interrupt",
+          status: "failed",
+          reason: "rollback-interrupted",
+        });
+      }),
+  );
+
+  it.effect("probes backup recovery free space on runtime/db-backup rather than baseDir", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const root = yield* fs.makeTempDirectoryScoped({
+        prefix: "t3-service-launcher-separate-vol-",
+      });
+      const databasePath = path.join(root, "userdata", "state.sqlite");
+      const backupRoot = path.join(root, "runtime", "db-backup");
+      yield* fs.makeDirectory(path.dirname(databasePath), { recursive: true });
+      yield* fs.writeFileString(databasePath, "not-wal-database-contents");
+      const probe: BackupSpaceProbe = {
+        readFreeBytes: (directory) =>
+          Promise.resolve(directory === backupRoot ? 1 : 10 * 1024 ** 3),
+        avoidsFullCopy: () => Promise.resolve(false),
+      };
+
+      const failure = yield* Effect.promise(() =>
+        checkDatabaseBackupPrecondition(root, databasePath, { backupSpaceProbe: probe }),
+      );
+      assert.equal(failure?.code, "db-backup-space");
+
+      const condition = yield* Effect.promise(() =>
+        readDatabaseBackupCondition(root, databasePath, probe),
+      );
+      assert.equal(condition.freeBytes, 1);
+    }),
+  );
+
+  it.effect(
+    "bounds pre-newline WAL pin stdout and omits raw diagnostics from public precondition reasons",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const root = yield* fs.makeTempDirectoryScoped({
+          prefix: "t3-service-launcher-stdout-cap-",
+        });
+        const databasePath = path.join(root, "userdata", "state.sqlite");
+        yield* fs.makeDirectory(path.dirname(databasePath), { recursive: true });
+        const db = new NodeSqlite.DatabaseSync(databasePath);
+        db.exec("PRAGMA journal_mode = WAL; CREATE TABLE t (x);");
+        db.close();
+
+        yield* Effect.acquireRelease(
+          Effect.sync(() => {
+            walPinScript.current = `process.stdout.write("x".repeat(${WAL_PIN_STDOUT_MAX_CHARS + 512})); setInterval(() => {}, 1_000);`;
+          }),
+          () =>
+            Effect.sync(() => {
+              walPinScript.current = undefined;
+            }),
+        );
+
+        const failure = yield* Effect.promise(() =>
+          checkDatabaseBackupPrecondition(root, databasePath, {
+            backupSpaceProbe: { readFreeBytes: () => Promise.resolve(2 * 1024 ** 3) },
+            walPinStartTimeoutMs: 5_000,
+          }),
+        );
+        assert.equal(failure?.code, "db-pin-failed");
+        assert.include(failure?.diagnostic ?? "", `exceeded ${WAL_PIN_STDOUT_MAX_CHARS}`);
+        assert.notInclude(failure?.reason ?? "", root);
+        assert.notInclude(failure?.reason ?? "", "exceeded");
+        assert.notInclude(failure?.reason ?? "", "at ");
+        assert.notInclude(failure?.reason ?? "", "Node.js");
       }),
   );
 });

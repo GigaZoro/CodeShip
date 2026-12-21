@@ -340,17 +340,29 @@ it.layer(NodeServices.layer)("update receipts", (it) => {
             yield* TestClock.setTime(Date.parse(at("10:00:00")));
             const server = yield* boot(baseDir, "1.0.0");
             const reason =
-              "Database backup precondition failed (db-pin-failed): The WAL pin exited (9) before pinning.";
+              "Database backup precondition failed (db-pin-failed): the SQLite WAL could not be pinned before updating. The server was not stopped.";
             yield* server.recordPreInstallFailure({
               method: "boot-service",
               targetVersion: "1.1.0",
               reason,
             });
-            yield* server.recordHold({
-              method: "boot-service",
-              targetVersion: "1.1.0",
-              reason,
-            });
+            expect(
+              yield* server.recordHold({
+                method: "boot-service",
+                targetVersion: "1.1.0",
+                reason,
+                holdKey: "1.1.0:db-pin-failed:1",
+              }),
+            ).toBe(true);
+            // Retrying the same holdKey is idempotent and does not insert a duplicate row.
+            expect(
+              yield* server.recordHold({
+                method: "boot-service",
+                targetVersion: "1.1.0",
+                reason,
+                holdKey: "1.1.0:db-pin-failed:1",
+              }),
+            ).toBe(true);
 
             const receipts = yield* server.list({ limit: 10 });
             expect(receipts).toHaveLength(2);
@@ -376,6 +388,17 @@ it.layer(NodeServices.layer)("update receipts", (it) => {
               firstTurnCache: [],
             });
             expect(receipts[1]?.hold).toBeUndefined();
+
+            const sql = yield* SqlClient.SqlClient;
+            yield* sql`DROP TABLE server_update_receipts`;
+            expect(
+              yield* server.recordHold({
+                method: "boot-service",
+                targetVersion: "1.1.0",
+                reason,
+                holdKey: "1.1.0:db-pin-failed:2",
+              }),
+            ).toBe(false);
           }),
         ),
     );

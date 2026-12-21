@@ -163,6 +163,35 @@ export const updateOutdatedHost = Effect.fn("clientRuntime.connection.updateOutd
           ),
         );
         const client = yield* makeWsRpcProtocolClient.pipe(Effect.provide(protocolContext));
+        if (
+          input.stageOnly !== true &&
+          capabilities.serverSelfUpdate === "boot-service" &&
+          capabilities.serverUpdateStaging === true &&
+          (capabilities.updateDrain === true || capabilities.restartHold === true)
+        ) {
+          const stageInput = { ...input, stageOnly: true };
+          if (capabilities.serverSelfUpdateProgress === true) {
+            const terminal = yield* Ref.make(Option.none<ServerSelfUpdateResult>());
+            const streamExit = yield* client[WS_METHODS.serverUpdateServerWithProgress](
+              stageInput,
+            ).pipe(
+              Stream.runForEach((event) =>
+                event.type === "complete"
+                  ? Ref.set(terminal, Option.some(event.result))
+                  : onStage(event.stage),
+              ),
+              Effect.exit,
+            );
+            yield* resolveServerUpdateProgressResult(
+              input.targetVersion,
+              yield* Ref.get(terminal),
+              streamExit,
+              undefined,
+            );
+          } else {
+            yield* client[WS_METHODS.serverUpdateServer](stageInput);
+          }
+        }
         if (capabilities.updateDrain === true) {
           const drain = yield* openScopedDrainHoldStream(
             client[WS_METHODS.serverDrainForUpdate]({}),

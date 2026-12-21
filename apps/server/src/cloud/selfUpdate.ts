@@ -52,6 +52,7 @@ import * as ServiceLauncherClient from "./serviceLauncherClient.ts";
 import { decodeServiceUnit, isExactServiceVersion } from "./serviceProtocol.ts";
 import {
   checkDatabaseBackupPrecondition,
+  publicDatabaseBackupFailureReason,
   type DatabaseBackupPreconditionFailure,
 } from "../serviceLauncher.ts";
 import * as UpdateDrain from "./updateDrain.ts";
@@ -425,6 +426,13 @@ export const make = Effect.fn("cloud.server_self_update.make")(function* () {
         dbPath: serverConfig.dbPath,
       });
       if (failure === undefined) return;
+      if (failure.diagnostic !== undefined) {
+        yield* Effect.logWarning("Database backup precondition failed before server update.", {
+          targetVersion: prepared.targetVersion,
+          code: failure.code,
+          diagnostic: failure.diagnostic,
+        });
+      }
       return yield* new ServerSelfUpdateError({
         reason: failure.reason,
         preInstallFailureCode: failure.code,
@@ -456,13 +464,37 @@ export const make = Effect.fn("cloud.server_self_update.make")(function* () {
             migratesDatabase: prepared.migratesDatabase,
           })
           .pipe(
+            Effect.tapError((error) =>
+              error._tag === "ServiceLauncherRejectedError" &&
+              error.code !== undefined &&
+              error.code !== "db-backup-space"
+                ? Effect.logWarning(
+                    "Service launcher rejected the server update pre-install check.",
+                    {
+                      targetVersion: prepared.targetVersion,
+                      code: error.code,
+                      diagnostic: error.reason,
+                    },
+                  )
+                : Effect.void,
+            ),
             Effect.mapError((error) =>
-              failWith(
-                error._tag === "ServiceLauncherRejectedError"
-                  ? error.reason
-                  : "Could not ask the service launcher to activate the prepared update.",
-                error,
-              ),
+              error._tag === "ServiceLauncherRejectedError"
+                ? new ServerSelfUpdateError({
+                    reason:
+                      error.code !== undefined && error.code !== "db-backup-space"
+                        ? publicDatabaseBackupFailureReason(error.code)
+                        : error.reason,
+                    ...(error.code === undefined ? {} : { preInstallFailureCode: error.code }),
+                    ...(error.neededFreeBytes === undefined
+                      ? {}
+                      : { neededFreeBytes: error.neededFreeBytes }),
+                    cause: error,
+                  })
+                : failWith(
+                    "Could not ask the service launcher to activate the prepared update.",
+                    error,
+                  ),
             ),
             // The launcher may stop this server the moment it accepts, so the handoff is recorded first.
             Effect.tap((updateId) =>
@@ -672,11 +704,11 @@ export const make = Effect.fn("cloud.server_self_update.make")(function* () {
         launcherProtocol,
         reportProgress,
       );
+      yield* verifyBackupPrecondition(prepared);
       if (input.stageOnly === true) {
         yield* Ref.set(inFlight, false);
         return { targetVersion, method: "boot-service" as const };
       }
-      yield* verifyBackupPrecondition(prepared);
       return yield* handoffBootServiceRuntime(
         prepared,
         reportProgress,
