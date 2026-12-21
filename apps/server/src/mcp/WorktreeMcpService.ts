@@ -222,9 +222,9 @@ const make = Effect.gen(function* () {
         "invalid_request",
         `Branch '${input.branch}' already exists${
           checkoutPath === null ? "" : ` and is checked out at '${checkoutPath}'`
-        }. Choose a different branch name, or delete the existing branch${
+        }. Choose a different branch name. Before deleting the existing branch${
           checkoutPath === null ? "" : " and its worktree"
-        } first.`,
+        }, check that no other chat owns it.`,
       );
     }
 

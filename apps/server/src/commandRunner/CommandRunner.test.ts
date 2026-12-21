@@ -1092,6 +1092,192 @@ it.layer(layerTest, { excludeTestServices: true })("a command run apart from its
       }),
   );
 
+  describe.skipIf(isWindowsHost)("pipefail", () => {
+    it.effect.each([
+      ["false | true", 1],
+      ["yes | head -1", 141],
+    ] as const)("reports the failing pipeline stage in %s", ([command, code]) =>
+      Effect.gen(function* () {
+        const chat = yield* liveChat(`command-pipeline-${code}`);
+        const request = keyed({ command, shell: "bash" });
+        const started = yield* withServer((runner) =>
+          runner
+            .run(callerOf(chat.threadId), request)
+            .pipe(Effect.tap(() => nextWake(chat.threadId))),
+        );
+        const task = yield* taskOf(chat.threadId, started.taskId);
+        assert.equal(task?.status, "failed");
+        assert.include(task?.result ?? "", `Exited with code ${code} `);
+        assert.include(task?.result ?? "", "Shell: bash (pipefail on)");
+        if (code === 141) assert.include(task?.result ?? "", "SIGPIPE");
+        else assert.include(task?.result ?? "", "No output.");
+        assert.isTrue(started.pipefail);
+        const [receipt] = yield* withServer((runner) => runner.receipts(chat.threadId, 1));
+        assert.equal(receipt?.shell, "bash");
+        assert.isTrue(receipt?.pipefail);
+        assert.equal(receipt?.exitCode, code);
+      }),
+    );
+  });
+
+  it.effect.runIf(isDarwinHost)("enables pipefail for both zsh and the system sh on macOS", () =>
+    Effect.gen(function* () {
+      const cases = ["zsh", "sh"].flatMap((shell) =>
+        ["false | true", "false > /dev/null 2>&1 | true"].map((command) => ({ shell, command })),
+      );
+      for (const [index, { shell, command }] of cases.entries()) {
+        const chat = yield* liveChat(`command-pipeline-${shell}-${index}`);
+        const started = yield* withServer((runner) =>
+          runner
+            .run(callerOf(chat.threadId), keyed({ command }))
+            .pipe(Effect.tap(() => nextWake(chat.threadId))),
+        ).pipe(
+          Effect.provideService(HostProcess.Environment, {
+            ...process.env,
+            SHELL: `/bin/${shell}`,
+          }),
+        );
+        const task = yield* taskOf(chat.threadId, started.taskId);
+        assert.equal(task?.status, "failed", `${shell}: ${command}`);
+        assert.equal(started.shell, shell);
+        assert.isTrue(started.pipefail);
+      }
+    }),
+  );
+
+  it.effect.skipIf(isWindowsHost)("probes sh once and leaves pipefail off when unsupported", () =>
+    Effect.gen(function* () {
+      const chat = yield* liveChat("command-sh-unsupported");
+      const processes = yield* ProcessRunner.ProcessRunner;
+      let probes = 0;
+      yield* withServer((runner) =>
+        Effect.gen(function* () {
+          for (const command of ["false | true", "echo second"]) {
+            const started = yield* runner.run(callerOf(chat.threadId), keyed({ command }));
+            yield* nextWake(chat.threadId);
+            assert.equal(started.shell, "sh");
+            assert.isFalse(started.pipefail);
+            const [receipt] = yield* runner.receipts(chat.threadId, 1);
+            assert.isFalse(receipt?.pipefail);
+            assert.equal(receipt?.exitCode, 0);
+          }
+          assert.equal(probes, 1);
+        }),
+      ).pipe(
+        Effect.provideService(HostProcess.Environment, { ...process.env, SHELL: "/bin/sh" }),
+        Effect.provideService(ProcessRunner.ProcessRunner, {
+          run: (input) => {
+            if (input.command !== "/bin/sh") return processes.run(input);
+            probes++;
+            assert.deepEqual(input.args, ["-o", "pipefail", "-c", ":"]);
+            return processes.run({ ...input, args: ["-c", "exit 2"] });
+          },
+        }),
+      );
+    }),
+  );
+
+  it.effect.skipIf(isWindowsHost)(
+    "replays a finished command with its original shell and result",
+    () =>
+      Effect.gen(function* () {
+        const chat = yield* liveChat("command-replay-ended");
+        const request = keyed({ command: "echo done" });
+        const first = yield* withServer((runner) =>
+          runner
+            .run(callerOf(chat.threadId), request)
+            .pipe(Effect.tap(() => nextWake(chat.threadId))),
+        ).pipe(
+          Effect.provideService(HostProcess.Environment, { ...process.env, SHELL: "/bin/bash" }),
+        );
+        const task = yield* taskOf(chat.threadId, first.taskId);
+        const replay = yield* withServer((runner) =>
+          runner.run(callerOf(chat.threadId), request),
+        ).pipe(
+          Effect.provideService(HostProcess.Environment, { ...process.env, SHELL: "/bin/sh" }),
+        );
+        assert.equal(replay.taskId, first.taskId);
+        assert.equal(replay.result, task?.result);
+        assert.isUndefined(replay.next);
+        assert.equal(replay.shell, "bash");
+        assert.isTrue(replay.pipefail);
+      }),
+  );
+
+  it.effect("distinguishes missing, non-directory and inaccessible working folders", () =>
+    Effect.gen(function* () {
+      const chat = yield* liveChat("command-invalid-cwd");
+      const fs = yield* FileSystem.FileSystem;
+      const denied = NodePath.join(chat.workspace, "denied");
+      NodeFS.writeFileSync(NodePath.join(chat.workspace, "file"), "");
+      yield* withServer((runner) =>
+        Effect.gen(function* () {
+          for (const [cwd, expected] of [
+            ["missing", "No folder at"],
+            ["file", "Not a directory"],
+            [NodePath.join("file", "child"), "Not a directory"],
+            ["denied", "Permission denied"],
+          ] as const) {
+            const error = yield* runner
+              .run(callerOf(chat.threadId), keyed({ command: "echo never", cwd }))
+              .pipe(Effect.flip);
+            assert.equal(error.code, "invalid_request");
+            assert.include(error.message, expected);
+            assert.include(error.message, NodePath.join(chat.workspace, cwd));
+          }
+        }),
+      ).pipe(
+        Effect.provideService(FileSystem.FileSystem, {
+          ...fs,
+          stat: (path) =>
+            path === denied
+              ? Effect.fail(
+                  PlatformError.systemError({
+                    _tag: "PermissionDenied",
+                    module: "FileSystem",
+                    method: "stat",
+                    pathOrDescriptor: path,
+                  }),
+                )
+              : fs.stat(path),
+        }),
+      );
+    }),
+  );
+
+  it.effect.skipIf(isWindowsHost)("reports an unreadable log separately from empty output", () =>
+    Effect.gen(function* () {
+      const chat = yield* liveChat("command-unreadable-log");
+      const fs = yield* FileSystem.FileSystem;
+      const started = yield* withServer((runner) =>
+        runner
+          .run(callerOf(chat.threadId), keyed({ command: "echo checked" }))
+          .pipe(Effect.tap(() => nextWake(chat.threadId))),
+      ).pipe(
+        Effect.provideService(FileSystem.FileSystem, {
+          ...fs,
+          open: (path, options) =>
+            NodePath.basename(path) === "output.log" && options?.flag === "r"
+              ? Effect.fail(
+                  PlatformError.systemError({
+                    _tag: "PermissionDenied",
+                    module: "FileSystem",
+                    method: "open",
+                    pathOrDescriptor: path,
+                  }),
+                )
+              : fs.open(path, options),
+        }),
+      );
+      const result = (yield* taskOf(chat.threadId, started.taskId))?.result ?? "";
+      assert.include(result, "Output unavailable: permission denied");
+      assert.notInclude(result, "No output.");
+      assert.notInclude(result, "Full output:");
+      const [receipt] = yield* withServer((runner) => runner.receipts(chat.threadId, 1));
+      assert.isNull(receipt?.outputTailSha256);
+    }),
+  );
+
   it.effect.skipIf(isWindowsHost)(
     "keeps running through a restart and wakes its chat once with its end",
     () =>
@@ -1519,6 +1705,8 @@ it.layer(layerTest, { excludeTestServices: true })("a command run apart from its
             taskId: started.taskId,
             label: "Checks",
             command,
+            shell: started.shell,
+            pipefail: started.pipefail,
             cwd: chat.workspace,
             worktree: chat.workspace,
             head,
@@ -2090,7 +2278,11 @@ it.layer(layerTest, { excludeTestServices: true })("a command run apart from its
         assert.isTrue(`${output}last-line\n`.endsWith(tail));
         const task = yield* taskOf(chat.threadId, started.taskId);
         assert.equal(task?.status, "completed");
-        assert.include(task?.result ?? "", `last-line\nFull output: ${started.logPath}`);
+        assert.include(
+          task?.result ?? "",
+          `last-line\nTrimmed log (keeps the last 4 MiB at each trim): ${started.logPath}`,
+        );
+        assert.notInclude(task?.result ?? "", "Full output:");
       }),
   );
 
@@ -2436,6 +2628,8 @@ it.layer(layerTest, { excludeTestServices: true })("a command run apart from its
           (yield* taskOf(chat.threadId, refused.taskId))?.result ?? "",
           "Win32_Process.Create returned 9",
         );
+        assert.equal(refused.shell, "powershell");
+        assert.isFalse(refused.pipefail);
         const launch = yield* Deferred.await(launcher);
         assert.deepEqual(
           Buffer.from(launch.stdin ?? "", "base64")
@@ -2487,7 +2681,7 @@ it.layer(layerTest, { excludeTestServices: true })("a command run apart from its
 
   // PowerShell 5.1 drops a `"` inside an argument to a program, so `bash -c '<command>'` lost them.
   it.effect(
-    "hands a Windows bash command to Git Bash as a file whose path is its only argument, so PowerShell never reads it",
+    "hands Git Bash the pipefail option and an unchanged script file so PowerShell never parses it on Windows",
     () =>
       Effect.gen(function* () {
         const chat = yield* liveChat("command-windows-bash-file");
@@ -2515,7 +2709,7 @@ it.layer(layerTest, { excludeTestServices: true })("a command run apart from its
         assert.notInclude(powershell, "results.txt");
         assert.include(
           powershell,
-          `ProcessStartInfo]::new([IO.Path]::Combine($t3GitBash, 'bash.exe'), '"${bashScript.replaceAll("\\", "/")}"')`,
+          `ProcessStartInfo]::new([IO.Path]::Combine($t3GitBash, 'bash.exe'), '-o pipefail "${bashScript.replaceAll("\\", "/")}"')`,
         );
       }),
   );
@@ -3550,6 +3744,10 @@ it.layer(layerTest, { excludeTestServices: true })("a command run apart from its
             assert.equal(refused.code, "invalid_request");
             assert.include(refused.message, "clientRequestId-reused");
             assert.include(refused.message, "echo first");
+            const changedShell = yield* runner
+              .run(callerOf(chat.threadId), { ...request, shell: "bash" })
+              .pipe(Effect.flip);
+            assert.equal(changedShell.code, "invalid_request");
             const resent = yield* runner.run(callerOf(chat.threadId), request);
             assert.equal(resent.taskId, first.taskId);
           }).pipe(Effect.tap(() => nextWake(chat.threadId))),
@@ -7441,7 +7639,7 @@ it.layer(layerTest, { excludeTestServices: true })("launch reconciliation", (it)
           assert.equal((yield* commandRow(result.taskId))?.status, "unstarted");
           assert.equal(
             (yield* taskOf(chat.threadId, result.taskId))?.result,
-            `Could not start the command: injected spawn defect\nNo output.\nFull output: ${result.logPath}`,
+            `Could not start the command: injected spawn defect\nNo output.\nFull output: ${result.logPath}\nShell: powershell (pipefail off)`,
           );
         }),
       ).pipe(Effect.provide(fixture.layer));
@@ -8622,7 +8820,7 @@ describe.runIf(isWindowsHost)("Windows only", () => {
                 'echo "cat: $?"',
                 'cygpath -w "$PWD"',
                 "command -v node",
-                "exit 5",
+                "(exit 5) | true",
               ].join("\n"),
             },
             withNodeAndHome,
@@ -8986,7 +9184,7 @@ it.layer(layerTest, { excludeTestServices: true })("a command waiting for memory
             );
             const two = yield* runner.run(
               callerOf(second.threadId),
-              keyed({ command: "echo second" }),
+              keyed({ command: "echo second", shell: "bash" }),
             );
             // A pass that read the shortage after both were queued started neither.
             yield* Queue.clear(memory.reads);
@@ -9000,6 +9198,10 @@ it.layer(layerTest, { excludeTestServices: true })("a command waiting for memory
             assert.equal(waiting?.status, "pending");
             assert.match(waiting?.progress ?? "", MEMORY_WAIT);
             assert.equal(environmentReads, 0);
+            assert.isNull(one.shell);
+            assert.isNull(one.pipefail);
+            assert.equal(two.shell, "bash");
+            assert.isTrue(two.pipefail);
             yield* clock.catchUp;
             yield* memory.clear;
             yield* wakesOf([first.threadId, second.threadId]);
@@ -9012,7 +9214,7 @@ it.layer(layerTest, { excludeTestServices: true })("a command waiting for memory
             providerShell((_cwd, inherited) =>
               Effect.sync(() => {
                 environmentReads += 1;
-                return inherited;
+                return { ...inherited, SHELL: "/bin/bash" };
               }),
             ),
           ),
@@ -9022,6 +9224,9 @@ it.layer(layerTest, { excludeTestServices: true })("a command waiting for memory
           two.taskId,
         ]);
         assert.equal(environmentReads, 2);
+        const [receipt] = yield* withServer((runner) => runner.receipts(first.threadId, 1));
+        assert.equal(receipt?.shell, "bash");
+        assert.isTrue(receipt?.pipefail);
         const ran = (yield* commandRow(one.taskId))!;
         assert.isAtLeast(Date.parse(ran.started_at) - Date.parse(queued.started_at), HOUR_MS);
         assert.equal(Date.parse(ran.deadline_at) - Date.parse(ran.started_at), 5 * 60_000);

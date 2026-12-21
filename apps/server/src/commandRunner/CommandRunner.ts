@@ -18,9 +18,9 @@ import { admitWorkspaceProcess } from "../workspace/workspaceLease.ts";
 import { CommandId, NodeId, RunId, ThreadId } from "@t3tools/contracts/baseSchemas";
 import type { ModelSelection } from "@t3tools/contracts/modelSelection";
 import { clientRequestIdReusedMessage } from "../mcp/clientRequestReuse.ts";
-import type { OrchestrationV2TaskCommand } from "@t3tools/contracts/orchestrationV2";
 import {
   ORCHESTRATOR_MCP_COMMAND_DEFAULT_TIMEOUT_MINUTES,
+  ORCHESTRATOR_MCP_COMMAND_TAIL_CHARS,
   ORCHESTRATOR_MCP_RUNNING_TASK_NEXT,
   type OrchestratorMcpCommandCleanup,
   type OrchestratorMcpCommandReceipt,
@@ -178,11 +178,12 @@ const HOLDER_FILE = "group-holder";
 const LOG_TRIM_AT_BYTES = 8 * 1024 * 1024;
 const LOG_KEEP_BYTES = 4 * 1024 * 1024;
 const TRIMMED_MARKER = "[CodeShip removed earlier output to keep this log small]\n";
+const TRIMMED_BYTES = new TextEncoder().encode(TRIMMED_MARKER);
 const LOG_COPY_CHUNK_BYTES = 1024 * 1024;
 // Read double the diagnostic tail so dense ANSI sequences do not crowd out final lines.
 const RESULT_TAIL_READ_BYTES = 8 * 1024;
-export const RESULT_SUCCESS_TAIL_CHARS = 1536;
-export const RESULT_FAILURE_TAIL_CHARS = 4 * 1024;
+export const RESULT_SUCCESS_TAIL_CHARS = ORCHESTRATOR_MCP_COMMAND_TAIL_CHARS.success;
+export const RESULT_FAILURE_TAIL_CHARS = ORCHESTRATOR_MCP_COMMAND_TAIL_CHARS.failure;
 /** How long a cancel waits for its command to stop before it reports that cleanup is pending. */
 const CANCEL_REPORT_WAIT = Duration.seconds(15);
 const RETENTION = Duration.days(7);
@@ -264,6 +265,8 @@ interface CommandRunRow {
   readonly assertion_outcome: NonNullable<OrchestratorMcpCommandReceipt["assertionOutcome"]> | null;
   /** The shell it asked for; null is the platform's own. */
   readonly shell: "bash" | null;
+  readonly effective_shell: CommandShellName | null;
+  readonly pipefail: number | null;
   readonly cwd: string;
   readonly directory: string;
   /** Null from its record until its process starts. */
@@ -530,7 +533,17 @@ const isCommandStopError = Schema.is(CommandStopError);
 const failure = (code: OrchestratorMcpFailure["code"], message: string) =>
   new OrchestratorMcpFailure({ code, message });
 
-type CommandShellName = OrchestratorMcpRunCommandResult["shell"];
+type CommandShellName = NonNullable<OrchestratorMcpRunCommandResult["shell"]>;
+type ShellRecord = Pick<CommandRunRow, "effective_shell" | "pipefail">;
+const shellReport = (row: ShellRecord) => ({
+  shell: row.effective_shell,
+  pipefail: row.pipefail === null ? null : row.pipefail === 1,
+});
+
+const PIPEFAIL_ARGS = ["-o", "pipefail"] as const;
+// By default zsh sends `check > log | tail` to both the file and the pipe, and then loses the
+// check's exit status, pipefail or not. Without multios it redirects as bash does.
+const ZSH_ARGS = ["+o", "multios"] as const;
 
 /** What the tool description (`tools.ts`) says of each shell; the test keeps the two in step. */
 export const COMMAND_SHELL_LABELS: Readonly<Record<CommandShellName, string>> = {
@@ -662,7 +675,7 @@ const GIT_BASH_ALIASES = [
 
 /**
  * Runs a bash command's script in Git Bash. PowerShell 5.1's call operator drops a `"` inside an
- * argument, while Process.Start passes them as written: here only the script's path, in double
+ * argument, while Process.Start passes them as written: the options and script path in double
  * quotes, which Cygwin reads literally. With forward slashes, which Cygwin also reads as a Windows
  * path, no backslash can read as an escape (a `\\server` path's would).
  */
@@ -670,7 +683,7 @@ const runInGitBash = (scriptPath: string) => [
   ...FIND_GIT_BASH,
   `if (-not $t3GitBash) { [Console]::Error.WriteLine(${noGitBash("bash")}); exit 127 }`,
   "try {",
-  `  $t3Start = [Diagnostics.ProcessStartInfo]::new([IO.Path]::Combine($t3GitBash, 'bash.exe'), ${escapePowerShellStringLiteral(`"${scriptPath.replaceAll("\\", "/")}"`)})`,
+  `  $t3Start = [Diagnostics.ProcessStartInfo]::new([IO.Path]::Combine($t3GitBash, 'bash.exe'), ${escapePowerShellStringLiteral(`${PIPEFAIL_ARGS.join(" ")} "${scriptPath.replaceAll("\\", "/")}"`)})`,
   "  $t3Start.UseShellExecute = $false",
   "  $t3Bash = [Diagnostics.Process]::Start($t3Start)",
   '} catch { [Console]::Error.WriteLine("CodeShip could not start Git Bash: $_"); exit 1 }',
@@ -796,6 +809,30 @@ const make = Effect.gen(function* () {
       (entry): entry is [string, string] => entry[1] !== undefined && !isServerOnlyEnvKey(entry[0]),
     ),
   );
+  // The fallback is always /bin/sh. Some hosts provide dash without pipefail.
+  const shPipefail = yield* Effect.cached(
+    processRunner
+      .run({
+        command: "/bin/sh",
+        args: [...PIPEFAIL_ARGS, "-c", ":"],
+        timeout: Duration.seconds(5),
+        maxOutputBytes: 1024,
+        detached: false,
+      })
+      .pipe(
+        Effect.map((probe) => probe.code === 0),
+        Effect.catch((cause) =>
+          Effect.logWarning("command-runner.sh-probe-failed", { cause }).pipe(Effect.as(false)),
+        ),
+      ),
+  );
+  const queuedShell = (requested: OrchestratorMcpRunCommandInput["shell"]): ShellRecord =>
+    requested === "bash"
+      ? { effective_shell: "bash", pipefail: 1 }
+      : windows
+        ? { effective_shell: "powershell", pipefail: 0 }
+        : { effective_shell: null, pipefail: null };
+
   /** Commands whose end has not reached their task yet, by task id. */
   const watched = new Map<string, CommandRunRow>();
   const launching = new Set<string>();
@@ -1708,16 +1745,24 @@ const make = Effect.gen(function* () {
         Effect.gen(function* () {
           const file = yield* fs.open(logPathOf(row), { flag: "r" });
           const size = Number((yield* file.stat).size);
+          // A trim may have happened on an earlier server. Its marker survives later appends.
+          const trimmed =
+            size >= LOG_KEEP_BYTES &&
+            Option.match(yield* file.readAlloc(TRIMMED_BYTES.length), {
+              onNone: () => false,
+              onSome: (bytes) => new TextDecoder().decode(bytes) === TRIMMED_MARKER,
+            });
           const start = Math.max(0, size - RESULT_TAIL_READ_BYTES);
           yield* file.seek(BigInt(start), "start");
           const bytes = yield* file.readAlloc(size - start);
-          return Option.match(bytes, {
+          const output = Option.match(bytes, {
             onNone: () => "",
             onSome: (read) => decodeTail(read, start > 0, maxChars),
           });
+          return { output, trimmed };
         }),
       ),
-    ).pipe(Effect.orElseSucceed(() => ""));
+    ).pipe(Effect.result);
 
   const resultText = Effect.fn("CommandRunner.resultText")(function* (
     row: CommandRunRow,
@@ -1771,7 +1816,19 @@ const make = Effect.gen(function* () {
                   : `Exited with code ${row.exit_code} after ${elapsed}.`;
     const logPath = logPathOf(row);
     const maxChars = isCleanExit(row) ? RESULT_SUCCESS_TAIL_CHARS : RESULT_FAILURE_TAIL_CHARS;
-    const output = yield* readTail(row, maxChars);
+    const tail = yield* readTail(row, maxChars);
+    const output = tail._tag === "Success" ? tail.success.output : null;
+    const logReport =
+      tail._tag === "Failure"
+        ? [
+            `Output unavailable: ${tail.failure.reason._tag === "PermissionDenied" ? "permission denied" : tail.failure.reason._tag}.\nLog: ${logPath}`,
+          ]
+        : [
+            output === "" ? "No output." : `Last output:\n${output}`,
+            tail.success.trimmed
+              ? `Trimmed log (keeps the last ${LOG_KEEP_BYTES / (1024 * 1024)} MiB at each trim): ${logPath}`
+              : `Full output: ${logPath}`,
+          ];
     const left = stopLeftovers(row.stop_leftovers);
     const named = left
       .slice(0, LEFTOVERS_SHOWN)
@@ -1805,10 +1862,15 @@ const make = Effect.gen(function* () {
             `CodeShip could not stop ${left.length === 1 ? "a process" : `${left.length} processes`} the command started: ${named}${left.length > LEFTOVERS_SHOWN ? `; and ${left.length - LEFTOVERS_SHOWN} more` : ""}`,
           ]),
       ...(reason === undefined ? [] : [`Reason: ${reason}`]),
-      output === "" ? "No output." : `Last output:\n${output}`,
-      `Full output: ${logPath}`,
+      ...logReport,
+      ...(row.effective_shell === null
+        ? []
+        : [`Shell: ${row.effective_shell} (pipefail ${row.pipefail === 1 ? "on" : "off"})`]),
+      ...(row.pipefail === 1 && row.exit_code === 141
+        ? ["Exit 141 can mean SIGPIPE: a reader such as head closed the pipe early."]
+        : []),
     ].join("\n");
-    return { text, outputTailSha256: sha256Hex(output) };
+    return { text, outputTailSha256: output === null ? null : sha256Hex(output) };
   });
 
   /** What a report of this row tells a cancel it did; nothing when the command ended by itself. */
@@ -1934,7 +1996,7 @@ const make = Effect.gen(function* () {
           Effect.gen(function* () {
             const file = yield* fs.open(logPath, { flag: "r+" });
             const size = Number((yield* file.stat).size);
-            const marker = new TextEncoder().encode(TRIMMED_MARKER);
+            const marker = TRIMMED_BYTES;
             yield* file.seek(0n, "start");
             yield* file.writeAll(marker);
             let readAt = size - LOG_KEEP_BYTES;
@@ -2017,14 +2079,15 @@ const make = Effect.gen(function* () {
     row: CommandRunRow,
     loss: Loss,
   ) {
-    const output = yield* readTail(row);
+    const tail = yield* readTail(row);
     const endedAt = yield* nowIso;
     const lost: CommandRunRow = {
       ...row,
       ...loss,
       status: "lost",
       ended_at: endedAt,
-      lost_output: output === "" ? null : output,
+      lost_output:
+        tail._tag === "Success" && tail.success.output !== "" ? tail.success.output : null,
     };
     // With the loss, so a server that stops before it is placed leaves it for the next one.
     yield* sql.withTransaction(
@@ -2740,7 +2803,16 @@ const make = Effect.gen(function* () {
    * On Linux under systemd it also leaves the server's cgroup, in the agents slice.
    */
   const launch = Effect.fn("CommandRunner.launch")(function* (
-    { directory, task_id, command: requested, shell, cwd, expected_assertion }: CommandRunRow,
+    {
+      directory,
+      task_id,
+      command: requested,
+      effective_shell: shell,
+      pipefail,
+      cwd,
+      expected_assertion,
+    }: CommandRunRow,
+    shellPath: string,
     /** The command's whole environment, as the calling agent's own shell commands get it. */
     commandEnv: Readonly<Record<string, string>>,
   ) {
@@ -2784,7 +2856,9 @@ const make = Effect.gen(function* () {
           path.join(directory, PID_FILE),
           ...prefix,
           ...nice,
-          resolveCommandShell(platform, env, shell ?? undefined).path,
+          shellPath,
+          ...(pipefail === 1 ? PIPEFAIL_ARGS : []),
+          ...(shell === "zsh" ? ZSH_ARGS : []),
           "-c",
           command,
         ],
@@ -2922,6 +2996,7 @@ const make = Effect.gen(function* () {
     providerInstanceId: ProviderInstanceId,
     folder: string,
     modelSelection: ModelSelection,
+    requested: OrchestratorMcpRunCommandInput["shell"],
   ) {
     const instance = yield* providerInstances.getInstance(providerInstanceId);
     // A turned-off instance never resolved its secrets, so its environment would lack them.
@@ -2948,11 +3023,22 @@ const make = Effect.gen(function* () {
               ),
             ),
           );
-    return overrideEnvironment(
+    const env = overrideEnvironment(
       agentShellEnv,
       { [PortScanner.AGENT_THREAD_ENV]: threadId },
       platform,
     );
+    const shell = resolveCommandShell(
+      platform,
+      { SHELL: env.SHELL ?? hostCommandEnv.SHELL },
+      requested,
+    );
+    const pipefail = shell.name === "sh" ? yield* shPipefail : shell.name !== "powershell";
+    return {
+      env,
+      shellPath: shell.path,
+      record: { effective_shell: shell.name, pipefail: Number(pipefail) },
+    };
   });
 
   const runningCount = () => {
@@ -3014,6 +3100,7 @@ const make = Effect.gen(function* () {
       parentRun.providerInstanceId,
       records.thread.worktreePath ?? project?.workspaceRoot ?? row.cwd,
       parentRun.modelSelection,
+      row.shell ?? undefined,
     );
   });
 
@@ -3251,7 +3338,7 @@ const make = Effect.gen(function* () {
    */
   const launchWatched = Effect.fn("CommandRunner.launchWatched")(function* (
     row: CommandRunRow,
-    commandEnv: Readonly<Record<string, string>>,
+    { env: commandEnv, shellPath }: Effect.Success<ReturnType<typeof commandEnvironment>>,
   ) {
     const taskId = row.task_id;
     const started = yield* Effect.gen(function* () {
@@ -3290,6 +3377,7 @@ const make = Effect.gen(function* () {
         );
       const launched = yield* launch(
         row,
+        shellPath,
         row.required_operation === "landing"
           ? overrideEnvironment(
               commandEnv,
@@ -3384,6 +3472,7 @@ const make = Effect.gen(function* () {
           const limitMs = Date.parse(next.deadline_at) - Date.parse(next.started_at);
           const row: CommandRunRow = {
             ...next,
+            ...environment.success.record,
             status: "running",
             unit: windows ? `${jobUnitPrefix}${jobFor(next.directory)}` : null,
             started_at: DateTime.formatIso(now),
@@ -3395,7 +3484,8 @@ const make = Effect.gen(function* () {
           yield* sql`
               UPDATE command_runs
               SET status = ${row.status}, unit = ${row.unit}, started_at = ${row.started_at},
-                queued_at = ${row.queued_at}, deadline_at = ${row.deadline_at}
+                queued_at = ${row.queued_at}, deadline_at = ${row.deadline_at},
+                effective_shell = ${row.effective_shell}, pipefail = ${row.pipefail}
               WHERE task_id = ${row.task_id}
             `;
           // Its task runs before its command does. The start is refused once its task has a
@@ -3450,7 +3540,7 @@ const make = Effect.gen(function* () {
       }
       yield* adopted;
       const parent = yield* threads
-        .getThreadRecords(scope.thread.threadId, ["runs", "subagents"])
+        .getThreadRecords(scope.thread.threadId, ["runs"])
         .pipe(
           Effect.mapError(() => failure("thread_not_found", "The calling thread was not found.")),
         );
@@ -3496,47 +3586,97 @@ const make = Effect.gen(function* () {
         NodeCrypto.createHash("sha256").update(commandId).digest("hex").slice(0, 32),
       );
       const logPath = path.join(directory, LOG_FILE);
-      // A reused key names the first request's task, so a different command must not get it back.
-      const requireSameRequest = (
-        task: { readonly command?: OrchestrationV2TaskCommand | undefined } | undefined,
-      ) => {
+      // Re-read under the request lock: a concurrent call may have recorded or finished it.
+      const findRequest = threads.getThreadRecords(scope.thread.threadId, ["subagents"]).pipe(
+        Effect.map(({ subagents }) => subagents.find((task) => task.command?.logPath === logPath)),
+        Effect.mapError(() => failure("orchestration_error", "Unable to read the command task.")),
+      );
+      const result = (
+        taskId: NodeId,
+        shell: ShellRecord,
+        ended?: string | null,
+      ): OrchestratorMcpRunCommandResult => ({
+        taskId,
+        ...shellReport(shell),
+        logPath,
+        timeoutMinutes,
+        ...(ended == null ? { next: ORCHESTRATOR_MCP_RUNNING_TASK_NEXT } : { result: ended }),
+      });
+      const declaredAssertion = (taskId: string) =>
+        testFile !== undefined && input.expectedAssertion !== undefined
+          ? assertionRef(taskId, path.resolve(cwd, testFile), input.expectedAssertion)
+          : null;
+      const replay = Effect.fnUntraced(function* (task: Effect.Success<typeof findRequest>) {
         const earlier = task?.command;
+        if (task === undefined || earlier === undefined) return undefined;
+        const [saved] = yield* sql<
+          Pick<CommandRunRow, "shell" | "effective_shell" | "pipefail" | "expected_assertion">
+        >`
+          SELECT shell, effective_shell, pipefail, expected_assertion FROM command_runs
+          WHERE task_id = ${task.id} AND thread_id = ${scope.thread.threadId}
+        `.pipe(
+          Effect.tapError((cause) =>
+            Effect.logWarning("command-runner.replay-failed", { taskId: task.id, cause }),
+          ),
+          Effect.mapError(() =>
+            failure("orchestration_error", "Unable to read the recorded command."),
+          ),
+        );
+        // The task outlives log retention. Older tasks kept the requested shell only on the row.
+        const requested = saved?.shell ?? earlier.shell;
         if (
-          earlier === undefined ||
-          (earlier.command === input.command &&
-            earlier.cwd === cwd &&
-            earlier.timeoutMinutes === timeoutMinutes)
-        )
-          return Effect.void;
-        return failure(
-          "invalid_request",
-          clientRequestIdReusedMessage(input.clientRequestId, {
-            what: "command",
-            text: `${earlier.command} in ${earlier.cwd}`,
-          }),
-        );
-      };
+          earlier.command !== input.command ||
+          earlier.cwd !== cwd ||
+          earlier.timeoutMinutes !== timeoutMinutes ||
+          requested !== input.shell
+        ) {
+          return yield* failure(
+            "invalid_request",
+            clientRequestIdReusedMessage(input.clientRequestId, {
+              what: "command",
+              text: `${earlier.command} in ${earlier.cwd} (shell: ${requested ?? "default"})`,
+            }),
+          );
+        }
+        if (saved !== undefined && saved.expected_assertion !== declaredAssertion(task.id)) {
+          return yield* failure(
+            "invalid_request",
+            clientRequestIdReusedMessage(input.clientRequestId, {
+              what: "command",
+              text: "a different assertion declaration",
+            }),
+          );
+        }
+        // An interrupted first request can leave a pending task without its row. Finish recording it.
+        if (saved === undefined && task.result == null) return undefined;
+        return result(task.id, saved ?? { effective_shell: null, pipefail: null }, task.result);
+      });
       const releaseRequest = yield* holdRequestLock(scope.thread.threadId);
-      const recordedTask =
-        parent.subagents.find((task) => task.command?.logPath === logPath) ??
-        // Read again: a concurrent first start may have recorded it while this one waited.
-        (yield* threads
-          .getThreadRecords(scope.thread.threadId, ["subagents"])
-          .pipe(Effect.orElseSucceed(() => undefined)))?.subagents.find(
-          (task) => task.command?.logPath === logPath,
-        );
-      yield* requireSameRequest(recordedTask);
+      const recordedTask = yield* findRequest;
+      const recordedResult = yield* replay(recordedTask);
+      if (recordedResult !== undefined) return recordedResult;
       // A retry of a recorded request gets its task back, which its slot was checked for once.
       const slotMove =
         recordedTask === undefined
           ? yield* commandSlot(parent.thread, scope.thread.threadId, input.command, cwd)
           : undefined;
       yield* admitWorkspaceProcess([base ?? cwd, cwd]);
-      const isFolder = yield* fs.stat(cwd).pipe(
-        Effect.map((info) => info.type === "Directory"),
-        Effect.orElseSucceed(() => false),
+      const info = yield* fs.stat(cwd).pipe(
+        Effect.mapError(({ reason }) => {
+          const cause = reason.cause;
+          const message =
+            reason._tag === "NotFound"
+              ? `No folder at ${cwd}.`
+              : reason._tag === "PermissionDenied"
+                ? `Permission denied: ${cwd}.`
+                : cause instanceof Error && "code" in cause && cause.code === "ENOTDIR"
+                  ? `Not a directory: ${cwd}.`
+                  : `Could not inspect ${cwd} (${reason._tag}).`;
+          return failure("invalid_request", message);
+        }),
       );
-      if (!isFolder) return yield* failure("invalid_request", `No folder at ${cwd}.`);
+      if (info.type !== "Directory")
+        return yield* failure("invalid_request", `Not a directory: ${cwd}.`);
       // Before the environment read, which can start a process of the provider's own.
       const early = yield* waitingReason;
       const commandEnv =
@@ -3546,20 +3686,9 @@ const make = Effect.gen(function* () {
               scope.thread.providerInstanceId,
               base ?? cwd,
               parentRun.modelSelection,
+              input.shell,
             )
           : undefined;
-      const result = (taskId: NodeId): OrchestratorMcpRunCommandResult => ({
-        taskId,
-        // A queued command reads its agent's environment as it starts; the host's names it till then.
-        shell: resolveCommandShell(
-          platform,
-          windows ? {} : posixLaunchEnvironment(hostCommandEnv, commandEnv ?? {}).env,
-          input.shell,
-        ).name,
-        logPath,
-        timeoutMinutes,
-        next: ORCHESTRATOR_MCP_RUNNING_TASK_NEXT,
-      });
       // A request cancelled in here would leave a task, or a command, that nothing watches. The
       // admission permit keeps it from overtaking a command queued meanwhile, or starting as
       // memory runs short. The launch runs after both the permit and the lock, so a slow launcher
@@ -3572,6 +3701,7 @@ const make = Effect.gen(function* () {
               const waiting = early ?? (yield* waitingReason);
               // Set exactly when it starts now: one that waited before has no environment yet.
               const startEnv = waiting === undefined ? commandEnv : undefined;
+              const shellRecord = startEnv?.record ?? queuedShell(input.shell);
               const recorded = yield* threads
                 .dispatch({
                   type: "delegated_task.command.request",
@@ -3582,7 +3712,13 @@ const make = Effect.gen(function* () {
                   ...(input.label === undefined ? {} : { title: input.label }),
                   driver: COMMAND_DRIVER,
                   providerInstanceId: scope.thread.providerInstanceId,
-                  command: { command: input.command, cwd, logPath, timeoutMinutes },
+                  command: {
+                    command: input.command,
+                    cwd,
+                    logPath,
+                    timeoutMinutes,
+                    ...(input.shell === undefined ? {} : { shell: input.shell }),
+                  },
                   ...(waiting === undefined ? {} : { waiting }),
                 })
                 .pipe(
@@ -3599,19 +3735,10 @@ const make = Effect.gen(function* () {
               const taskEvent = recorded.storedEvents.find(
                 (stored) => stored.event.type === "subagent.updated",
               );
-              // A retried request recorded the task the first time. A concurrent retry may
-              // have read parent.subagents before the first attempt recorded it, so re-read
-              // once before failing.
               const prior =
-                taskEvent === undefined
-                  ? (parent.subagents.find((task) => task.command?.logPath === logPath) ??
-                    (yield* threads
-                      .getThreadRecords(scope.thread.threadId, ["subagents"])
-                      .pipe(Effect.orElseSucceed(() => undefined)))?.subagents.find(
-                      (task) => task.command?.logPath === logPath,
-                    ))
-                  : undefined;
-              yield* requireSameRequest(prior);
+                taskEvent === undefined ? (recordedTask ?? (yield* findRequest)) : undefined;
+              const priorResult = yield* replay(prior);
+              if (priorResult !== undefined) return { result: priorResult };
               const taskId =
                 taskEvent?.event.type === "subagent.updated"
                   ? taskEvent.event.payload.id
@@ -3630,151 +3757,117 @@ const make = Effect.gen(function* () {
                   Effect.ignore({ log: true }),
                   Effect.andThen(Effect.fail(failure("orchestration_error", result))),
                 );
-              const prepared = yield* lock
-                .withPermits(1)(
-                  Effect.gen(function* () {
-                    const expected =
-                      testFile !== undefined && input.expectedAssertion !== undefined
-                        ? assertionRef(taskId, path.resolve(cwd, testFile), input.expectedAssertion)
-                        : null;
-                    const [existing] = yield* sql<{ readonly expected_assertion: string | null }>`
-                    SELECT expected_assertion FROM command_runs WHERE task_id = ${taskId}
-                  `;
-                    if (existing) {
-                      if (existing.expected_assertion !== expected)
-                        return yield* failure(
-                          "invalid_request",
-                          clientRequestIdReusedMessage(input.clientRequestId, {
-                            what: "command",
-                            text: "a different assertion declaration",
-                          }),
-                        );
-                      return undefined;
-                    }
-                    // Its first request could not start it, and its task has yet to record why.
-                    const ending = unstartedEnds.get(taskId);
-                    if (ending !== undefined) return yield* unstarted(ending);
-                    // Read again here: stopForTask or stopForThread may already have looked for a
-                    // task cancelled, or a thread closed, since the request began.
-                    const records = yield* threads
-                      .getThreadRecords(scope.thread.threadId, ["subagents"], {
-                        subagentIds: [taskId],
-                      })
-                      .pipe(Effect.result);
-                    if (records._tag === "Failure") {
-                      return yield* unstarted(couldNotStart(records.failure.message));
-                    }
-                    const { thread, subagents } = records.success;
-                    // Cancelled, or its first request could not start it: the task already says why.
-                    const endedWith = subagents[0]?.result;
-                    if (endedWith != null) return yield* failure("orchestration_error", endedWith);
-                    const closed = closedOf(thread);
-                    if (closed !== undefined) return yield* unstarted(chatClosed(closed));
-                    const now = yield* DateTime.now;
-                    const row: CommandRunRow = {
-                      task_id: taskId,
-                      thread_id: scope.thread.threadId,
-                      run_id: parentRun.id,
-                      label: input.label ?? null,
-                      command: input.command,
-                      required_operation: operation,
-                      expected_assertion: expected,
-                      assertion_outcome: null,
-                      shell: input.shell ?? null,
-                      cwd,
-                      directory,
-                      pid: null,
-                      process_identity: null,
-                      windows_created_at: null,
-                      // A queued command gets its job as it starts.
-                      unit:
-                        windows && startEnv !== undefined
-                          ? `${jobUnitPrefix}${jobFor(directory)}`
-                          : null,
-                      status: startEnv === undefined ? "queued" : "running",
-                      exit_code: null,
-                      // While queued, when it was queued: its time limit is counted from its start.
-                      started_at: DateTime.formatIso(now),
-                      queued_at: null,
-                      deadline_at: DateTime.formatIso(
-                        DateTime.add(now, { minutes: timeoutMinutes }),
-                      ),
-                      ended_at: null,
-                      delivered_at: null,
-                      reported_at: null,
-                      last_alive_at: null,
-                      probe_error: null,
-                      lost_reason: null,
-                      lost_output: null,
-                      launch_error: null,
-                      exit_status_error: null,
-                      stop_leftovers: null,
-                      worktree: null,
-                      head_commit: null,
-                      head_branch: null,
-                      push_tracking_ref: null,
-                      push_baseline_tip: null,
-                      output_tail_sha256: null,
-                      cpu_seconds: null,
-                    };
-                    // Recorded before it starts, so a server that stops in between leaves the next
-                    // one a record to adopt it by, never a command nothing watches. A queued command
-                    // opens its launch gate only as it starts.
-                    const recordedRow = yield* fs
-                      .makeDirectory(directory, { recursive: true })
-                      .pipe(
-                        Effect.andThen(
-                          startEnv === undefined ? Effect.void : openLaunchGate(directory),
-                        ),
-                        Effect.andThen(
-                          sql`
+              const prepared = yield* lock.withPermits(1)(
+                Effect.gen(function* () {
+                  // Its first request could not start it, and its task has yet to record why.
+                  const ending = unstartedEnds.get(taskId);
+                  if (ending !== undefined) return yield* unstarted(ending);
+                  // Read again here: stopForTask or stopForThread may already have looked for a
+                  // task cancelled, or a thread closed, since the request began.
+                  const records = yield* threads
+                    .getThreadRecords(scope.thread.threadId, ["subagents"], {
+                      subagentIds: [taskId],
+                    })
+                    .pipe(Effect.result);
+                  if (records._tag === "Failure") {
+                    return yield* unstarted(couldNotStart(records.failure.message));
+                  }
+                  const { thread, subagents } = records.success;
+                  // Cancelled, or its first request could not start it: the task already says why.
+                  const endedWith = subagents[0]?.result;
+                  if (endedWith != null) return yield* failure("orchestration_error", endedWith);
+                  const closed = closedOf(thread);
+                  if (closed !== undefined) return yield* unstarted(chatClosed(closed));
+                  const now = yield* DateTime.now;
+                  const row: CommandRunRow = {
+                    task_id: taskId,
+                    thread_id: scope.thread.threadId,
+                    run_id: parentRun.id,
+                    label: input.label ?? null,
+                    command: input.command,
+                    required_operation: operation,
+                    expected_assertion: declaredAssertion(taskId),
+                    assertion_outcome: null,
+                    shell: input.shell ?? null,
+                    ...shellRecord,
+                    cwd,
+                    directory,
+                    pid: null,
+                    process_identity: null,
+                    windows_created_at: null,
+                    // A queued command gets its job as it starts.
+                    unit:
+                      windows && startEnv !== undefined
+                        ? `${jobUnitPrefix}${jobFor(directory)}`
+                        : null,
+                    status: startEnv === undefined ? "queued" : "running",
+                    exit_code: null,
+                    // While queued, when it was queued: its time limit is counted from its start.
+                    started_at: DateTime.formatIso(now),
+                    queued_at: null,
+                    deadline_at: DateTime.formatIso(DateTime.add(now, { minutes: timeoutMinutes })),
+                    ended_at: null,
+                    delivered_at: null,
+                    reported_at: null,
+                    last_alive_at: null,
+                    probe_error: null,
+                    lost_reason: null,
+                    lost_output: null,
+                    launch_error: null,
+                    exit_status_error: null,
+                    stop_leftovers: null,
+                    worktree: null,
+                    head_commit: null,
+                    head_branch: null,
+                    push_tracking_ref: null,
+                    push_baseline_tip: null,
+                    output_tail_sha256: null,
+                    cpu_seconds: null,
+                  };
+                  // Recorded before it starts, so a server that stops in between leaves the next
+                  // one a record to adopt it by, never a command nothing watches. A queued command
+                  // opens its launch gate only as it starts.
+                  const recordedRow = yield* fs.makeDirectory(directory, { recursive: true }).pipe(
+                    Effect.andThen(
+                      startEnv === undefined ? Effect.void : openLaunchGate(directory),
+                    ),
+                    Effect.andThen(
+                      sql`
                         INSERT INTO command_runs (
-                          task_id, thread_id, run_id, label, command, shell, cwd, directory, pid,
+                          task_id, thread_id, run_id, label, command, shell, effective_shell, pipefail, cwd, directory, pid,
                           process_identity, unit, status, exit_code, started_at, deadline_at,
                           ended_at, delivered_at, required_operation, expected_assertion
                         ) VALUES (
                           ${row.task_id}, ${row.thread_id}, ${row.run_id}, ${row.label},
-                          ${row.command}, ${row.shell}, ${row.cwd}, ${row.directory}, ${row.pid},
+                          ${row.command}, ${row.shell}, ${row.effective_shell}, ${row.pipefail}, ${row.cwd}, ${row.directory}, ${row.pid},
                           ${row.process_identity}, ${row.unit}, ${row.status}, ${row.exit_code},
                           ${row.started_at}, ${row.deadline_at}, ${row.ended_at}, ${row.delivered_at},
                           ${row.required_operation}, ${row.expected_assertion}
                         )
                       `,
-                        ),
-                        Effect.result,
-                      );
-                    if (recordedRow._tag === "Failure") {
-                      return yield* unstarted(couldNotStart(recordedRow.failure.message));
-                    }
-                    if (startEnv === undefined) {
-                      queue.push(row);
-                      return undefined;
-                    }
-                    watched.set(taskId, row);
-                    launching.add(taskId);
-                    return row;
-                  }),
-                )
-                .pipe(
-                  Effect.catchTags({
-                    SqlError: (cause) =>
-                      Effect.logWarning("command-runner.insert-failed", { taskId, cause }).pipe(
-                        Effect.andThen(
-                          Effect.fail(
-                            failure("orchestration_error", "Unable to record the command."),
-                          ),
-                        ),
-                      ),
-                  }),
-                );
-              return { taskId, prepared, startEnv };
+                    ),
+                    Effect.result,
+                  );
+                  if (recordedRow._tag === "Failure") {
+                    return yield* unstarted(couldNotStart(recordedRow.failure.message));
+                  }
+                  if (startEnv === undefined) {
+                    queue.push(row);
+                    return undefined;
+                  }
+                  watched.set(taskId, row);
+                  launching.add(taskId);
+                  return row;
+                }),
+              );
+              return { result: result(taskId, shellRecord), prepared, startEnv };
             }),
           );
           yield* releaseRequest;
           if (admitted.prepared !== undefined && admitted.startEnv !== undefined) {
             yield* launchWatched(admitted.prepared, admitted.startEnv);
           }
-          return result(admitted.taskId);
+          return admitted.result;
         }),
       );
       if (slotMove === undefined || Option.isNone(repoAdmission)) return yield* start;
@@ -4198,6 +4291,8 @@ const make = Effect.gen(function* () {
           | "task_id"
           | "label"
           | "command"
+          | "effective_shell"
+          | "pipefail"
           | "cwd"
           | "directory"
           | "worktree"
@@ -4212,8 +4307,9 @@ const make = Effect.gen(function* () {
           | "cpu_seconds"
         >
       >`
-        SELECT task_id, label, command, cwd, directory, worktree, head_commit, status, exit_code,
-          started_at, queued_at, ended_at, output_tail_sha256, assertion_outcome, cpu_seconds
+        SELECT task_id, label, command, effective_shell, pipefail, cwd, directory, worktree, head_commit,
+          status, exit_code, started_at, queued_at, ended_at, output_tail_sha256, assertion_outcome,
+          cpu_seconds
         FROM command_runs WHERE thread_id = ${threadId} ORDER BY rowid DESC LIMIT ${limit}
       `.pipe(
         Effect.tapError((cause) => Effect.logWarning("command-runner.receipts-failed", { cause })),
@@ -4222,6 +4318,7 @@ const make = Effect.gen(function* () {
       return rows.map((row): OrchestratorMcpCommandReceipt => ({
         taskId: NodeId.make(row.task_id),
         label: row.label,
+        ...shellReport(row),
         command: row.command,
         cwd: row.cwd,
         worktree: row.worktree,
