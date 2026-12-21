@@ -15,78 +15,383 @@ import { missingSetupPath, sealSetupTrees } from "./worktree-setup-proof.ts";
 /** How many times setup reruns an install that failed only because a file was in use. */
 export const INSTALL_BUSY_RETRIES = 1;
 
-const WARNING_PREFIX = /(?:^|[\s:|\[\](])(?:warn|warning)(?:[\s:|\]):,]|—|–|\s-|-\s|$)|⚠/i;
-const MIETTE_WARNING = /^\s*Diagnostic severity:\s*warning\b/i;
-const MIETTE_ERROR = /^\s*(?:Diagnostic severity:\s*error\b|Error:)/i;
+const ESC = "\u001b";
+const WINDOW_LIMIT = 8_192;
+const WINDOW_OVERLAP = 4_096;
+const CHUNK_STEP = 4_096;
+const EDGE_GUARD = 64;
+const HEAD_CAPTURE_LIMIT = 512;
+
+const WARNING_START_DELIM = /^(?:warn|warning)(?:[\s:|\]),]|—|–|\s-|-\s)|^⚠/i;
+const WARNING_START_FINAL = /^(?:warn|warning)$/i;
+const WARNING_DELIMITED = /(?:[\s:|[(])(?:warn|warning)(?:[\s:|\]),]|—|–|\s-|-\s)|⚠/i;
+const WARNING_AT_END = /(?:[\s:|[(])(?:warn|warning)$/i;
+const MIETTE_WARNING = /^Diagnostic severity:\s*warning\b/i;
+const MIETTE_ERROR = /^(?:Diagnostic severity:\s*error\b|Error:)/i;
+const INSTALL_HEADER = /^Error:\s*(?:×\s*)?installing dependencies$/;
+const LIFECYCLE_CODE_HEAD =
+  /^diagnostic code:\s*ERR_PNPM_(?:EXECUTOR_LIFECYCLE_SCRIPT_FAILED|RECURSIVE_RUN_FIRST_FAIL|LIFECYCLE_SCRIPT_FAILED)\b/;
+const ELIFECYCLE_HEAD = /^ELIFECYCLE\b/;
+const LIFECYCLE_EXIT_PHRASE =
+  /\b(?:exited with (?:exit )?(?:status|code)|Command failed with exit code)\b/;
 const BUSY_NODE_FILE = /\bEBUSY: resource busy or locked, [a-z]+ '/;
-const BUSY_WINDOWS_IMPORT =
-  /\bfailed to import "[^"\r\n]+" to "[^"\r\n]+": [^\r\n]*\(os error 32\)/;
-const LIFECYCLE_WRAPPER =
-  /^\s*(?:Error:\s*(?:×\s*)?installing dependencies\s*$|Caused by:\s*.+\b(?:exited with (?:exit )?(?:status|code)|Command failed with exit code)\b|diagnostic code:\s*ERR_PNPM_(?:EXECUTOR_LIFECYCLE_SCRIPT_FAILED|RECURSIVE_RUN_FIRST_FAIL|LIFECYCLE_SCRIPT_FAILED)\b|ELIFECYCLE\b)/;
-const TERMINAL_ERROR =
-  /\bfailed to import "[^"\r\n]+" to "[^"\r\n]+": |\(os error \d+\)|\bERR_PNPM_[A-Z0-9_]+\b|\bgetaddrinfo\s+[A-Z0-9_]+\b|(?:^|:\s*)(?:Uncaught\s+)?(?:[A-Z][A-Za-z]*Error|ERROR|FATAL|DOMException|AssertionError):|\bE(?:PERM|ACCES|NOENT|NOSPC|ISDIR|NOTDIR|NOTEMPTY|INVAL|EXIST|MFILE|NFILE|PIPE|TIMEDOUT|CONNREFUSED|CONNRESET|NOTFOUND|AI_AGAIN|ROFS|IO|FAULT|LOOP|NAMETOOLONG|XDEV):|^\s*Caused by:\s*\S/;
-const PENDING_LINE_LIMIT = 8_000;
+const IMPORT_PREFIX = /\bfailed to import "[^"\r\n]+" to "[^"\r\n]+": /;
+const OS_ERROR_CODE = /\(os error (\d+)\)/;
+const TERMINAL_TOKEN =
+  /\(os error \d+\)|\bERR_PNPM_[A-Z0-9_]+\b|\bgetaddrinfo[ \t]+[A-Z0-9_]+\b|\bE(?:PERM|ACCES|NOENT|NOSPC|ISDIR|NOTDIR|NOTEMPTY|INVAL|EXIST|MFILE|NFILE|PIPE|TIMEDOUT|CONNREFUSED|CONNRESET|NOTFOUND|AI_AGAIN|ROFS|IO|FAULT|LOOP|NAMETOOLONG|XDEV):/;
+const ERROR_LEAD_TOKEN =
+  /\b(?:(?:[A-Z][A-Za-z]*)?Error|ERROR|FATAL|DOMException|AssertionError)(?: \[[A-Z0-9_]+\])?:/g;
+
+const minOffset = (current: number | null, candidate: number) =>
+  current === null || candidate < current ? candidate : current;
+
+const isErrorLeadBoundary = (char: string) =>
+  char === "" || char === ":" || char === "│" || char === "|";
+
+const findErrorLeadOffset = (
+  window: string,
+  windowStart: number,
+  lastNonSpaceBeforeWindow: string,
+  scanEnd: number,
+) => {
+  ERROR_LEAD_TOKEN.lastIndex = 0;
+  for (let match = ERROR_LEAD_TOKEN.exec(window); match; match = ERROR_LEAD_TOKEN.exec(window)) {
+    if (match.index + match[0].length > scanEnd) break;
+    let i = match.index;
+    while (i > 0 && (window.charAt(i - 1) === " " || window.charAt(i - 1) === "\t")) i--;
+    if (i >= 8 && window.slice(i - 8, i) === "Uncaught") {
+      const before = i > 8 ? window.charAt(i - 9) : lastNonSpaceBeforeWindow;
+      if (
+        (i === 8 && (windowStart === 0 || isErrorLeadBoundary(before))) ||
+        (i > 8 && (before === " " || before === "\t" || isErrorLeadBoundary(before)))
+      ) {
+        i -= 8;
+        while (i > 0 && (window.charAt(i - 1) === " " || window.charAt(i - 1) === "\t")) i--;
+      }
+    }
+    if (
+      i > 0
+        ? isErrorLeadBoundary(window.charAt(i - 1))
+        : windowStart === 0 || isErrorLeadBoundary(lastNonSpaceBeforeWindow)
+    ) {
+      return windowStart + match.index;
+    }
+  }
+  return null;
+};
+
+const findWarningOffset = (window: string, windowStart: number, isFinal: boolean) => {
+  let found: number | null = null;
+  if (windowStart === 0) {
+    if (WARNING_START_DELIM.test(window) || (isFinal && WARNING_START_FINAL.test(window))) {
+      return 0;
+    }
+  }
+  const delim = WARNING_DELIMITED.exec(window);
+  if (delim) found = minOffset(found, windowStart + delim.index);
+  if (isFinal) {
+    const end = WARNING_AT_END.exec(window);
+    if (end) found = minOffset(found, windowStart + end.index);
+  }
+  return found;
+};
+
+const isIncompleteCsi = (tail: string) =>
+  tail === ESC || (tail.startsWith(`${ESC}[`) && /^[0-9;? -/]*$/.test(tail.slice(2)));
+
+const lastNonSpaceChar = (text: string, fallback: string) => {
+  for (let i = text.length - 1; i >= 0; i--) {
+    const ch = text.charAt(i);
+    if (!/\s/.test(ch)) return ch;
+  }
+  return fallback;
+};
 
 /**
  * Tracks whether a failing install ended due to transient file contention, independent of display
- * tail truncation. pnpm 12 opens each store file before creating the copy and writes package.json
- * last, so a rerun only adds missing files; EPERM stays terminal and os error 32 is Windows-only
- * (POSIX EPIPE). Warnings are ignored and later non-busy errors supersede earlier busy diagnostics.
+ * tail truncation or stream chunking. pnpm 12 opens each store file before creating the copy and
+ * writes package.json last, so a rerun only adds missing files; EPERM stays terminal and os error
+ * 32 is Windows-only (POSIX EPIPE). Warnings are ignored and later non-busy errors win.
  */
 export const createInstallFailureClassifier = (windows = windowsSetupHost) => {
   let retryable = false;
-  let inMietteWarning = false;
+  let seq = 0;
+  let lastDecisionSeq = 0;
 
-  const pushLine = (rawLine: string) => {
-    const line = NodeUtil.stripVTControlCharacters(rawLine);
-    if (!line.trim()) {
-      inMietteWarning = false;
-      return;
-    }
-    if (MIETTE_WARNING.test(line)) {
-      inMietteWarning = true;
-      return;
-    }
-    if (!/^\s/.test(line) || MIETTE_ERROR.test(line)) inMietteWarning = false;
+  const recordDecision = (next: boolean, decisionSeq: number) => {
+    if (decisionSeq < lastDecisionSeq) return;
+    lastDecisionSeq = decisionSeq;
+    retryable = next;
+  };
 
-    const busyMatch =
-      BUSY_NODE_FILE.exec(line) ?? (windows ? BUSY_WINDOWS_IMPORT.exec(line) : null);
-    if (busyMatch) {
-      if (inMietteWarning || WARNING_PREFIX.test(line.slice(0, busyMatch.index))) return;
-      retryable = true;
-      return;
-    }
+  type StreamEntry = {
+    pendingSeq: () => number | null;
+    flushPending: () => void;
+    push: (chunk: string) => void;
+  };
+  const streams: Array<StreamEntry> = [];
 
-    if (LIFECYCLE_WRAPPER.test(line)) return;
-    const terminalMatch = TERMINAL_ERROR.exec(line);
-    if (terminalMatch) {
-      if (inMietteWarning || WARNING_PREFIX.test(line.slice(0, terminalMatch.index))) return;
-      retryable = false;
-    }
+  const createStream = () => {
+    let inMietteWarning = false;
+    let afterCarriageReturn = false;
+    let ansiCarry = "";
+
+    let hasLine = false;
+    let contentSeq = 0;
+    let startsWithSpace = false;
+    let nonEmpty = false;
+    let leadingTrimmed = "";
+    let leadingTrimmedTruncated = false;
+    let causedByOffset: number | null = null;
+    let causedByHasPayload = false;
+    let lifecycleExitSeen = false;
+    let warningOffset: number | null = null;
+    let busyOffset: number | null = null;
+    let terminalOffset: number | null = null;
+    let importPending = false;
+    let importOffset: number | null = null;
+    let importAfterOffset = 0;
+    let window = "";
+    let windowStart = 0;
+    let lastNonSpaceBeforeWindow = "";
+
+    const resetLine = () => {
+      hasLine = false;
+      contentSeq = 0;
+      startsWithSpace = false;
+      nonEmpty = false;
+      leadingTrimmed = "";
+      leadingTrimmedTruncated = false;
+      causedByOffset = null;
+      causedByHasPayload = false;
+      lifecycleExitSeen = false;
+      warningOffset = null;
+      busyOffset = null;
+      terminalOffset = null;
+      importPending = false;
+      importOffset = null;
+      importAfterOffset = 0;
+      window = "";
+      windowStart = 0;
+      lastNonSpaceBeforeWindow = "";
+    };
+
+    const scanWindow = (isFinal: boolean) => {
+      const scanEnd = isFinal ? window.length : Math.max(0, window.length - EDGE_GUARD);
+      const warn = findWarningOffset(window, windowStart, isFinal);
+      if (warn !== null) warningOffset = minOffset(warningOffset, warn);
+
+      const busyNode = BUSY_NODE_FILE.exec(window);
+      if (busyNode && busyNode.index + busyNode[0].length <= scanEnd) {
+        busyOffset = minOffset(busyOffset, windowStart + busyNode.index);
+      }
+
+      if (importPending && importOffset !== null) {
+        const searchStart = Math.max(0, importAfterOffset - windowStart);
+        const code = OS_ERROR_CODE.exec(window.slice(searchStart));
+        if (code && searchStart + code.index + code[0].length <= scanEnd) {
+          importPending = false;
+          if (windows && code[1] === "32") busyOffset = minOffset(busyOffset, importOffset);
+          else terminalOffset = minOffset(terminalOffset, importOffset);
+        }
+      } else if (importOffset === null) {
+        const imp = IMPORT_PREFIX.exec(window);
+        if (imp && imp.index + imp[0].length <= scanEnd) {
+          const absStart = windowStart + imp.index;
+          const after = imp.index + imp[0].length;
+          importOffset = absStart;
+          importAfterOffset = windowStart + after;
+          const code = OS_ERROR_CODE.exec(window.slice(after));
+          if (code && after + code.index + code[0].length <= scanEnd) {
+            if (windows && code[1] === "32") busyOffset = minOffset(busyOffset, absStart);
+            else terminalOffset = minOffset(terminalOffset, absStart);
+          } else {
+            importPending = true;
+          }
+        }
+      }
+
+      if (causedByOffset !== null && !lifecycleExitSeen) {
+        const exit = LIFECYCLE_EXIT_PHRASE.exec(window);
+        if (exit && exit.index + exit[0].length <= scanEnd) lifecycleExitSeen = true;
+      }
+
+      const term = TERMINAL_TOKEN.exec(window);
+      if (term && term.index + term[0].length <= scanEnd) {
+        terminalOffset = minOffset(terminalOffset, windowStart + term.index);
+      }
+
+      const lead = findErrorLeadOffset(window, windowStart, lastNonSpaceBeforeWindow, scanEnd);
+      if (lead !== null) terminalOffset = minOffset(terminalOffset, lead);
+    };
+
+    const appendText = (text: string, arrivalSeq: number) => {
+      if (!text) return;
+      for (let offset = 0; offset < text.length; offset += CHUNK_STEP) {
+        const part = text.slice(offset, offset + CHUNK_STEP);
+        const absBase = windowStart + window.length;
+        if (!hasLine) {
+          hasLine = true;
+          startsWithSpace = /\s/.test(part.charAt(0));
+        }
+
+        for (let i = 0; i < part.length; i++) {
+          const ch = part.charAt(i);
+          const isSpace = /\s/.test(ch);
+          if (!isSpace) contentSeq = arrivalSeq;
+          if (!nonEmpty) {
+            if (isSpace) continue;
+            nonEmpty = true;
+          }
+          if (leadingTrimmed.length < HEAD_CAPTURE_LIMIT) {
+            leadingTrimmed += ch;
+            if (causedByOffset === null && leadingTrimmed === "Caused by:") {
+              causedByOffset = absBase + i - "Caused by:".length + 1;
+            }
+          } else if (!isSpace) {
+            leadingTrimmedTruncated = true;
+          }
+          if (
+            causedByOffset !== null &&
+            !causedByHasPayload &&
+            !isSpace &&
+            absBase + i >= causedByOffset + "Caused by:".length
+          ) {
+            causedByHasPayload = true;
+          }
+        }
+
+        window += part;
+        if (window.length > WINDOW_LIMIT) {
+          scanWindow(false);
+          const drop = window.length - WINDOW_OVERLAP;
+          lastNonSpaceBeforeWindow = lastNonSpaceChar(
+            window.slice(0, drop),
+            lastNonSpaceBeforeWindow,
+          );
+          window = window.slice(drop);
+          windowStart += drop;
+        }
+      }
+    };
+
+    const finalizeLine = () => {
+      if (!hasLine || !nonEmpty) {
+        inMietteWarning = false;
+        resetLine();
+        return;
+      }
+      scanWindow(true);
+      const lineSeq = contentSeq;
+      const head = leadingTrimmed.trimEnd();
+      if (MIETTE_WARNING.test(head)) {
+        inMietteWarning = true;
+        resetLine();
+        return;
+      }
+      if (!startsWithSpace || MIETTE_ERROR.test(head)) inMietteWarning = false;
+
+      if (importPending && importOffset !== null) {
+        terminalOffset = minOffset(terminalOffset, importOffset);
+      }
+
+      const isWrapper =
+        (!leadingTrimmedTruncated && INSTALL_HEADER.test(head)) ||
+        LIFECYCLE_CODE_HEAD.test(head) ||
+        ELIFECYCLE_HEAD.test(head) ||
+        (causedByOffset !== null && lifecycleExitSeen);
+
+      if (!isWrapper && !inMietteWarning) {
+        const validBusy =
+          busyOffset !== null && (warningOffset === null || busyOffset < warningOffset);
+        if (validBusy) {
+          recordDecision(true, lineSeq);
+        } else {
+          const effectiveTerminal =
+            causedByOffset !== null && causedByHasPayload
+              ? minOffset(terminalOffset, causedByOffset)
+              : terminalOffset;
+          if (
+            effectiveTerminal !== null &&
+            (warningOffset === null || effectiveTerminal < warningOffset)
+          ) {
+            recordDecision(false, lineSeq);
+          }
+        }
+      }
+      resetLine();
+    };
+
+    const stripAnsiChunk = (chunk: string) => {
+      const input = ansiCarry + chunk;
+      ansiCarry = "";
+      const esc = input.lastIndexOf(ESC);
+      if (esc !== -1 && input.length - esc <= 64 && isIncompleteCsi(input.slice(esc))) {
+        ansiCarry = input.slice(esc);
+        return NodeUtil.stripVTControlCharacters(input.slice(0, esc));
+      }
+      return NodeUtil.stripVTControlCharacters(input);
+    };
+
+    const push = (chunk: string) => {
+      if (!chunk) return;
+      const arrivalSeq = ++seq;
+      const clean = stripAnsiChunk(chunk);
+      if (!clean) return;
+      let start = 0;
+      if (afterCarriageReturn) {
+        afterCarriageReturn = false;
+        if (clean[0] === "\n") start = 1;
+      }
+      for (let i = start; i < clean.length; i++) {
+        const ch = clean.charAt(i);
+        if (ch === "\n" || ch === "\r") {
+          if (i > start) appendText(clean.slice(start, i), arrivalSeq);
+          finalizeLine();
+          if (ch === "\r") {
+            if (i + 1 < clean.length) {
+              if (clean.charAt(i + 1) === "\n") i++;
+            } else {
+              afterCarriageReturn = true;
+            }
+          }
+          start = i + 1;
+        }
+      }
+      if (start < clean.length) appendText(clean.slice(start), arrivalSeq);
+    };
+
+    const flushPending = () => {
+      afterCarriageReturn = false;
+      if (ansiCarry) {
+        const stray = NodeUtil.stripVTControlCharacters(ansiCarry);
+        ansiCarry = "";
+        if (stray) appendText(stray, hasLine ? contentSeq : ++seq);
+      }
+      if (hasLine) finalizeLine();
+    };
+
+    const entry: StreamEntry = {
+      pendingSeq: () =>
+        hasLine && nonEmpty ? contentSeq : ansiCarry ? Number.MAX_SAFE_INTEGER : null,
+      flushPending,
+      push,
+    };
+    streams.push(entry);
+    return { push };
+  };
+
+  const flush = () => {
+    const pending = streams
+      .map((stream) => ({ stream, seq: stream.pendingSeq() }))
+      .filter((entry): entry is { stream: StreamEntry; seq: number } => entry.seq !== null)
+      .sort((a, b) => a.seq - b.seq);
+    for (const { stream } of pending) stream.flushPending();
   };
 
   return {
-    pushLine,
-    createStream: () => {
-      let pending = "";
-      return {
-        push: (chunk: string) => {
-          pending += chunk;
-          const lines = pending.split(/\r?\n|\r/);
-          pending = lines.pop() ?? "";
-          for (const line of lines) pushLine(line);
-          if (pending.length > PENDING_LINE_LIMIT) {
-            pushLine(pending);
-            pending = "";
-          }
-        },
-        flush: () => {
-          if (!pending) return;
-          pushLine(pending);
-          pending = "";
-        },
-      };
-    },
+    createStream,
+    flush,
     isBusyFileFailure: () => retryable,
   };
 };

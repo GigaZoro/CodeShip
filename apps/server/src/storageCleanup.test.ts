@@ -3083,6 +3083,8 @@ describe("owned setup output", () => {
     "a busy install file before a long stack trace",
     "a busy install file on every attempt",
     "a busy warning before a failed install",
+    "a busy diagnostic before a plain error",
+    "an unterminated busy diagnostic before a stdout failure",
     "a failed install",
   ] as const;
   const checkSetups = <E>(
@@ -3127,6 +3129,8 @@ describe("owned setup output", () => {
       "a busy install file before a long stack trace",
       "a busy install file on every attempt",
       "a busy warning before a failed install",
+      "a busy diagnostic before a plain error",
+      "an unterminated busy diagnostic before a stdout failure",
       "a failed install",
     ];
     describe.skipIf(isWindowsHost)("POSIX", () => {
@@ -3271,6 +3275,12 @@ fs.mkdirSync("apps/server/node_modules", { recursive: true });
 fs.writeFileSync("apps/server/node_modules/helper.js", "module");
 const runs = fs.readFileSync(process.env.T3_TEST_INSTALL_LOG, "utf8").split("\n").length - 1;
 if (runs <= Number(process.env.T3_TEST_INSTALL_FAILURES)) {
+  if (process.env.T3_TEST_STDERR_UNTERMINATED) {
+    fs.writeSync(2, JSON.parse(process.env.T3_TEST_STDERR_UNTERMINATED));
+    await new Promise((resolve) => setTimeout(resolve, 25));
+    fs.writeSync(1, JSON.parse(process.env.T3_TEST_INSTALL_FAILURE) + "\n");
+    process.exit(1);
+  }
   const failure = JSON.parse(
     process.env.T3_TEST_WRAPPED_INSTALL_FAILURE && process.env.NO_GRAPHICS !== "1"
       ? process.env.T3_TEST_WRAPPED_INSTALL_FAILURE
@@ -3372,6 +3382,7 @@ fs.writeFileSync("node_modules/seen-inputs.json", JSON.stringify(Object.fromEntr
           type InstallFailureCase = {
             text: string;
             wrappedText?: string;
+            stderrUnterminated?: string;
             failures: number;
             reruns: number;
           };
@@ -3400,6 +3411,17 @@ fs.writeFileSync("node_modules/seen-inputs.json", JSON.stringify(Object.fromEntr
             },
             "a busy warning before a failed install": {
               text: busyWarningBeforeEperm,
+              failures: 1,
+              reruns: 0,
+            },
+            "a busy diagnostic before a plain error": {
+              text: [busyFile, ". postinstall: Error: incompatible Node version"].join("\n"),
+              failures: 1,
+              reruns: 0,
+            },
+            "an unterminated busy diagnostic before a stdout failure": {
+              text: "Error: EPERM: operation not permitted, rename 'node_modules/a' -> 'node_modules/b'",
+              stderrUnterminated: busyFile,
               failures: 1,
               reruns: 0,
             },
@@ -3439,6 +3461,9 @@ fs.writeFileSync("node_modules/seen-inputs.json", JSON.stringify(Object.fromEntr
             T3_TEST_INSTALL_FAILURE: JSON.stringify(installFailure?.text ?? ""),
             T3_TEST_WRAPPED_INSTALL_FAILURE: installFailure?.wrappedText
               ? JSON.stringify(installFailure.wrappedText)
+              : "",
+            T3_TEST_STDERR_UNTERMINATED: installFailure?.stderrUnterminated
+              ? JSON.stringify(installFailure.stderrUnterminated)
               : "",
             T3_TEST_INSTALL_FAILURES: String(installFailure?.failures ?? 0),
             T3_TEST_VP: fixturePackageManager,

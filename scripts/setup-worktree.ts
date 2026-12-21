@@ -260,14 +260,12 @@ const installOnce = async (cwd: string) => {
   activeInstall = child;
   const classifier = createInstallFailureClassifier();
   let output = "";
-  const streams: Array<ReturnType<typeof classifier.createStream>> = [];
   for (const [source, target] of [
     [child.stdout, process.stdout],
     [child.stderr, process.stderr],
   ] as const) {
     source.setEncoding("utf8");
     const stream = classifier.createStream();
-    streams.push(stream);
     source.on("data", (chunk: string) => {
       target.write(chunk);
       output = (output + chunk).slice(-8_000);
@@ -280,7 +278,7 @@ const installOnce = async (cwd: string) => {
       child.once("close", resolve);
     });
     requireActive();
-    for (const stream of streams) stream.flush();
+    classifier.flush();
     return status === 0
       ? undefined
       : {
