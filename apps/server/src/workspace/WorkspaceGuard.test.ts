@@ -433,7 +433,7 @@ it.effect.each(["HEAD", "lock", "unlock"] as const)(
 it.effect.each([
   { listExit: 0, expected: ["list", "list", "unlock", "lock"] },
   { listExit: 128, expected: ["list", "list"] },
-] as const)(
+])(
   "reads worktree registrations from Git without -z support (legacy list exits $listExit)",
   ({ listExit, expected }) =>
     Effect.gen(function* () {
