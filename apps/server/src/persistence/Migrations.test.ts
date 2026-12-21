@@ -1,3 +1,5 @@
+// The newest-fork-migration guard reads every persistence file, which the changed-test selector cannot see.
+// @test-input ./**/*.ts
 import { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import { ProjectId } from "@t3tools/contracts/baseSchemas";
 import { FailureQueueMigrationSettings } from "./CodeShipMigrations/083_FailureQueueHoldOwnership.ts";
