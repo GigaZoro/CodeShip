@@ -6320,7 +6320,26 @@ describe("OrchestratorMcpService provider resolution", () => {
         yield* Effect.addFinalizer(() =>
           Effect.sync(() => NodeFS.rmSync(root, { recursive: true, force: true })),
         );
-        const env = { ...process.env, GIT_CONFIG_GLOBAL: NodeOS.devNull, GIT_CONFIG_NOSYSTEM: "1" };
+        // Git for Windows opens /dev/null, not os.devNull (\\.\nul).
+        const env: NodeJS.ProcessEnv = {};
+        for (const [key, value] of Object.entries(process.env)) {
+          if (
+            ![
+              "GIT_CONFIG_GLOBAL",
+              "GIT_CONFIG_NOSYSTEM",
+              "GIT_EDITOR",
+              "GIT_DEFAULT_HASH",
+              "GIT_DIR",
+              "GIT_WORK_TREE",
+              "GIT_INDEX_FILE",
+            ].includes(key.toUpperCase())
+          ) {
+            env[key] = value;
+          }
+        }
+        env.GIT_CONFIG_GLOBAL = "/dev/null";
+        env.GIT_CONFIG_NOSYSTEM = "1";
+        env.GIT_EDITOR = "true";
         const git = (cwd: string, args: ReadonlyArray<string>) =>
           NodeChildProcess.spawnSync(
             "git",

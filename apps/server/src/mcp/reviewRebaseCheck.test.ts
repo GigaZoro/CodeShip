@@ -1,7 +1,6 @@
 // @effect-diagnostics nodeBuiltinImport:off -- Real git repositories in temp folders are the fixture.
 import * as NodeChildProcess from "node:child_process";
 import * as NodeFS from "node:fs";
-import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
 
 import * as NodeServices from "@effect/platform-node/NodeServices";
@@ -24,7 +23,6 @@ const STRIPPED_GIT_ENV = new Set([
   "GIT_CONFIG_GLOBAL",
   "GIT_CONFIG_NOSYSTEM",
   "GIT_CONFIG_PARAMETERS",
-  "GIT_CONFIG_COUNT",
   "GIT_AUTHOR_NAME",
   "GIT_AUTHOR_EMAIL",
   "GIT_COMMITTER_NAME",
@@ -39,7 +37,8 @@ const cleanGitEnv = (overrides?: NodeJS.ProcessEnv): NodeJS.ProcessEnv => {
   }
   return {
     ...env,
-    GIT_CONFIG_GLOBAL: NodeOS.devNull,
+    // Git for Windows opens /dev/null, not os.devNull (\\.\nul).
+    GIT_CONFIG_GLOBAL: "/dev/null",
     GIT_CONFIG_NOSYSTEM: "1",
     GIT_EDITOR: "true",
     GIT_AUTHOR_NAME: "t",
