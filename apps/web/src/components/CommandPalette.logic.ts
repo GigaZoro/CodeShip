@@ -43,6 +43,9 @@ import { type Project, type SidebarThreadSummary, type Thread } from "../types";
 
 export const RECENT_THREAD_LIMIT = 12;
 export const RECENT_THREADS_GROUP = "recent-threads";
+export const PALETTE_SHORTCUT_OPTIONS = {
+  context: { modelPickerOpen: false, editableFocus: true },
+} as const;
 const NO_THREAD_KEYS: ReadonlySet<string> = new Set();
 export const ITEM_ICON_CLASS = "size-4 text-icon-muted";
 export const ADDON_ICON_CLASS = "size-4";

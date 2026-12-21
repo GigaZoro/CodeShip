@@ -27,6 +27,11 @@ const SCRATCH_ROOT = "/home/user/.t3/scratch";
 const state = vi.hoisted(() => ({
   workspaceRoot: "",
   folder: "",
+  trackedFolders: [] as Array<{
+    readonly path: string;
+    readonly name: string;
+    readonly discovered: boolean;
+  }>,
   renders: [] as OrchestrationV2HtmlRenderListItem[],
   // A second connected machine ("other"), named Server; empty means one machine.
   serverRenders: null as OrchestrationV2HtmlRenderListItem[] | null,
@@ -87,6 +92,7 @@ vi.mock(import("~/state/entities"), async (importOriginal) => ({
           title: state.workspaceRoot === SCRATCH_ROOT ? "No project" : "plain",
           workspaceRoot: state.workspaceRoot,
           scripts: [],
+          ...(state.trackedFolders.length > 0 ? { trackedFolders: state.trackedFolders } : {}),
         }) as never,
   useProjects: (() => []) as never,
   useQuietThreadShell: ((ref: unknown) =>
@@ -210,12 +216,21 @@ import { AppAtomRegistryProvider } from "~/rpc/atomRegistry";
 import { Route as ArtifactsRoute } from "~/routes/_chat.artifacts";
 import { findUnlabeledUsageControls } from "~/uiFeedback/usageTarget";
 import { render } from "../../../test/render";
+import { useCommandPaletteStore } from "../../commandPaletteStore";
 import { DraftId } from "../../composerDraftStore";
 import { __setClientSettingsForTests } from "../../hooks/useSettings";
 import { useRightPanelStore } from "../../rightPanelStore";
 import { PopoverCreateHandle } from "../ui/popover";
 import { ChatCanvasContext } from "./ChatCanvasContext";
 import { resolveChatCanvasLayout } from "./chatCanvasLayout";
+import {
+  keepPaletteGitTargetAlive,
+  setRequestedPaletteGitRepository,
+  useGitActionsPaletteCatalog,
+  useGitActionsPaletteTargets,
+  useKeepAlivePaletteGitTarget,
+  useRequestedPaletteGitRepository,
+} from "./chatPaletteTarget";
 import { ThreadDetailsPanel } from "./ThreadDetailsPanel";
 
 const threadRef: ScopedThreadRef = {
@@ -238,6 +253,11 @@ const linkedPullRequest: ThreadPullRequestLink = {
 function setup(input: {
   workspaceRoot: string;
   folder: string;
+  trackedFolders?: Array<{
+    readonly path: string;
+    readonly name: string;
+    readonly discovered: boolean;
+  }>;
   pullRequests?: ThreadPullRequestLink[];
   configLoaded?: boolean;
   renders?: OrchestrationV2HtmlRenderListItem[];
@@ -247,10 +267,14 @@ function setup(input: {
   state.configLoaded = input.configLoaded ?? true;
   state.workspaceRoot = input.workspaceRoot;
   state.folder = input.folder;
+  state.trackedFolders = input.trackedFolders ?? [];
   state.renders = input.renders ?? [];
   state.serverRenders = input.serverRenders ?? null;
   state.rendersFailed = input.rendersFailed ?? false;
   state.pullRequests = input.pullRequests ?? [];
+  useCommandPaletteStore.setState({ open: false });
+  setRequestedPaletteGitRepository(null);
+  keepPaletteGitTargetAlive(null);
   __setClientSettingsForTests({
     ...DEFAULT_CLIENT_SETTINGS,
     threadDetailsItems: { gitActions: true, scripts: true, artifacts: input.renders !== undefined },
@@ -288,6 +312,8 @@ function Panel({
   onMachines = false,
   withScripts = false,
   isGitRepo = false,
+  worktreePath,
+  workspaceMutationId = null,
   pendingControlRequest = null,
 }: {
   fixture: ReturnType<typeof setup>;
@@ -296,6 +322,8 @@ function Panel({
   onMachines?: boolean;
   withScripts?: boolean;
   isGitRepo?: boolean;
+  worktreePath?: string | null;
+  workspaceMutationId?: string | null;
   pendingControlRequest?: {
     readonly threadKey: string;
     readonly control: "host" | "workspace" | "branch" | "previousWorktree";
@@ -304,6 +332,8 @@ function Panel({
 }) {
   const noop = () => {};
   const scriptResult = async () => ({ ok: true }) as never;
+  const resolvedWorktreePath =
+    worktreePath !== undefined ? worktreePath : draftEnvMode === undefined ? state.folder : null;
   return (
     <ChatCanvasContext
       value={{
@@ -325,7 +355,7 @@ function Panel({
         threadId={threadRef.threadId}
         projectId={ProjectId.make("project")}
         composerDraftTarget={threadRef}
-        worktreePath={draftEnvMode === undefined ? state.folder : null}
+        worktreePath={resolvedWorktreePath}
         isServerThread={draftEnvMode === undefined}
         {...(draftEnvMode !== undefined ? { draftId: DraftId.make("draft") } : {})}
         activeProjectName={state.workspaceRoot === SCRATCH_ROOT ? "No project" : "plain"}
@@ -336,7 +366,7 @@ function Panel({
         showOpenInPicker={false}
         openInShortcutEnabled={false}
         gitCwd={state.folder}
-        workspaceMutationId={null}
+        workspaceMutationId={workspaceMutationId}
         isGitRepo={isGitRepo}
         offersWorkspaceModes={isGitRepo}
         envLocked={draftEnvMode === undefined}
@@ -737,19 +767,20 @@ it.each([
   },
 );
 
-it("reveals the branch selector on a command palette control request even when Branch is hidden in Settings", async () => {
+it("reveals the branch selector on a command palette control request and restores configured visibility on collapse", async () => {
   using fixture = setup({
     workspaceRoot: "/work/repo",
     folder: "/work/repo",
   });
   __setClientSettingsForTests({
     ...DEFAULT_CLIENT_SETTINGS,
-    threadDetailsItems: { branch: false, environment: false },
+    threadDetailsItems: { branch: false, environment: false, scripts: true },
   });
   await using screen = await render(
     <Panel
       fixture={fixture}
       isGitRepo
+      withScripts
       pendingControlRequest={{
         threadKey: "environment:thread",
         control: "branch",
@@ -759,5 +790,104 @@ it("reveals the branch selector on a command palette control request even when B
   );
   await vi.waitFor(() => {
     expect(screen.container.querySelector("[data-thread-panel-run-context]")).not.toBeNull();
+  });
+  await expect.element(page.getByPlaceholder("Search refs...")).toBeVisible();
+  await userEvent.keyboard("{Escape}");
+
+  // Collapsing the details card clears the temporary reveal and folds controls away.
+  await expandControls();
+  await vi.waitFor(() => {
+    expect(screen.container.querySelector("[data-thread-panel-run-context]")).toBeNull();
+  });
+
+  // Expanding manually afterward respects the user's configured branch: false setting.
+  await expandControls();
+  await expect.element(page.getByRole("button", { name: "Project actions" })).toBeVisible();
+  expect(screen.container.querySelector("[data-thread-panel-run-context]")).toBeNull();
+});
+
+it("preserves tracked repository selection and keep-alive ownership across same-thread catalog refreshes", async () => {
+  using fixture = setup({
+    workspaceRoot: "/work/container",
+    folder: "/work/container",
+    trackedFolders: [{ path: "/work/container/api", name: "api", discovered: true }],
+  });
+  useCommandPaletteStore.setState({ open: true });
+  setRequestedPaletteGitRepository("/work/container/api");
+  keepPaletteGitTargetAlive({
+    threadKey: "environment:thread",
+    targetKey: "/work/container/api",
+  });
+
+  function BridgeProbe() {
+    const catalog = useGitActionsPaletteCatalog();
+    const targets = useGitActionsPaletteTargets();
+    const requested = useRequestedPaletteGitRepository();
+    const keepAlive = useKeepAlivePaletteGitTarget();
+    return (
+      <output data-testid="bridge-probe">
+        {JSON.stringify({
+          offersPrimaryGit: catalog?.offersPrimaryGit ?? null,
+          repos: catalog?.repositories.map((repo) => repo.name) ?? null,
+          hasApiTarget: targets.has("/work/container/api"),
+          requested,
+          keepAlive,
+        })}
+      </output>
+    );
+  }
+
+  const readProbe = () =>
+    JSON.parse(page.getByTestId("bridge-probe").element().textContent ?? "null") as {
+      readonly offersPrimaryGit: boolean | null;
+      readonly repos: ReadonlyArray<string> | null;
+      readonly hasApiTarget: boolean;
+      readonly requested: string | null;
+      readonly keepAlive: { readonly threadKey: string; readonly targetKey: string } | null;
+    };
+
+  await using screen = await render(
+    <>
+      <Panel fixture={fixture} isGitRepo={false} worktreePath={null} workspaceMutationId="rev-1" />
+      <BridgeProbe />
+    </>,
+  );
+
+  await vi.waitFor(() => {
+    const snapshot = readProbe();
+    expect(snapshot.offersPrimaryGit).toBe(false);
+    expect(snapshot.repos).toEqual(["api"]);
+    expect(snapshot.hasApiTarget).toBe(true);
+  });
+
+  // Refresh the same thread's catalog (adding another tracked folder) while the api submenu is open.
+  state.trackedFolders = [
+    { path: "/work/container/api", name: "api", discovered: true },
+    { path: "/work/container/web", name: "web", discovered: true },
+  ];
+  await screen.rerender(
+    <>
+      <Panel fixture={fixture} isGitRepo={false} worktreePath={null} workspaceMutationId="rev-2" />
+      <BridgeProbe />
+    </>,
+  );
+
+  await vi.waitFor(() => {
+    expect(readProbe().repos).toEqual(["api", "web"]);
+  });
+  const afterRefresh = readProbe();
+  expect(afterRefresh.requested).toBe("/work/container/api");
+  expect(afterRefresh.keepAlive).toEqual({
+    threadKey: "environment:thread",
+    targetKey: "/work/container/api",
+  });
+  expect(afterRefresh.hasApiTarget).toBe(true);
+
+  // Unmounting the bridge clears keep-alive ownership for that thread.
+  await screen.rerender(<BridgeProbe />);
+  await vi.waitFor(() => {
+    const snapshot = readProbe();
+    expect(snapshot.repos).toBeNull();
+    expect(snapshot.keepAlive).toBeNull();
   });
 });

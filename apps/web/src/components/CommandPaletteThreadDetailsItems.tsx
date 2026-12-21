@@ -301,7 +301,7 @@ function buildSingleTargetGitActionItems(
         icon: <GitBranchPlusIcon className={ITEM_ICON_CLASS} />,
         disabled: !target.canWriteSourceControl || target.isBusy,
         run: async () => {
-          keepPaletteGitTargetAlive(target.targetKey);
+          keepPaletteGitTargetAlive({ threadKey: target.threadKey, targetKey: target.targetKey });
           target.initializeGit();
         },
       },
@@ -323,7 +323,7 @@ function buildSingleTargetGitActionItems(
       ),
     run: async () => {
       if (item.disabled) return;
-      keepPaletteGitTargetAlive(target.targetKey);
+      keepPaletteGitTargetAlive({ threadKey: target.threadKey, targetKey: target.targetKey });
       defer(() => target.runMenuItem(item));
     },
   }));
@@ -337,7 +337,7 @@ function buildSingleTargetGitActionItems(
       searchTerms: ["git", "publish", "remote", "github", "repository"],
       icon: <CloudUploadIcon className={ITEM_ICON_CLASS} />,
       run: async () => {
-        keepPaletteGitTargetAlive(target.targetKey);
+        keepPaletteGitTargetAlive({ threadKey: target.threadKey, targetKey: target.targetKey });
         defer(() => target.openPublishDialog());
       },
     });
@@ -682,17 +682,12 @@ export function resolveLiveThreadServersGroups(
   if (groupValue.startsWith(THREAD_SERVER_GROUP_PREFIX)) {
     if (threadServersItem?.kind === "submenu") {
       const serverItems = threadServersItem.groups[0]?.items ?? [];
+      // Match exact pid:port identity so a new process reusing the same port is never targeted.
       const exactMatch = serverItems.find(
         (item): item is CommandPaletteSubmenuItem =>
           item.kind === "submenu" && item.groups[0]?.value === groupValue,
       );
       if (exactMatch) return exactMatch.groups;
-      const requestedPort = groupValue.slice(groupValue.lastIndexOf(":") + 1);
-      const portMatch = serverItems.find(
-        (item): item is CommandPaletteSubmenuItem =>
-          item.kind === "submenu" && item.groups[0]?.value.endsWith(`:${requestedPort}`) === true,
-      );
-      if (portMatch) return portMatch.groups;
     }
     return [
       {

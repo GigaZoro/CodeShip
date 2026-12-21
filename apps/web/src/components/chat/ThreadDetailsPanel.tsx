@@ -60,6 +60,7 @@ import { selectThreadPanelOpen, useRightPanelStore } from "../../rightPanelStore
 import { useCommandPaletteStore } from "../../commandPaletteStore";
 import { useThreadRepositoryPins } from "../../threadRepositoryPinsStore";
 import {
+  clearPaletteGitTargetKeepAlive,
   PRIMARY_GIT_TARGET_KEY,
   publishGitActionsPaletteCatalog,
   useKeepAlivePaletteGitTarget,
@@ -191,11 +192,13 @@ export function ThreadDetailsPanel(props: ThreadDetailsPanelProps) {
       ? revealedControl.control
       : null;
   const controlsExpanded = expandedKey === threadKey;
+  const controlsVisible = controlsExpanded || activeRevealedControl !== null;
   // A draft picks its machine and branch here before it is sent, so it keeps those controls open.
   const foldsControls =
     !isDraft &&
-    THREAD_DETAILS_ITEMS.some((item) => isFoldedThreadDetailsItem(item) && visible[item.id]);
-  const showControls = isDraft || controlsExpanded || activeRevealedControl !== null;
+    (activeRevealedControl !== null ||
+      THREAD_DETAILS_ITEMS.some((item) => isFoldedThreadDetailsItem(item) && visible[item.id]));
+  const showControls = isDraft || controlsVisible;
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- opens the requested workspace or branch control inside the details card after expanding it
   useEffect(() => {
     if (
@@ -366,8 +369,15 @@ export function ThreadDetailsPanel(props: ThreadDetailsPanelProps) {
                   threadId={props.threadId}
                   gitCwd={props.gitCwd}
                   isGitRepo={props.isGitRepo}
-                  expanded={controlsExpanded}
-                  onToggle={() => setExpandedKey(controlsExpanded ? null : threadKey)}
+                  expanded={controlsVisible}
+                  onToggle={() => {
+                    if (controlsVisible) {
+                      setExpandedKey(null);
+                      setRevealedControl(null);
+                    } else {
+                      setExpandedKey(threadKey);
+                    }
+                  }}
                 />
               </ThreadDetailsSection>
             ) : null}
@@ -629,7 +639,16 @@ function ThreadGitPaletteBridge(props: {
   const pinned = useThreadRepositoryPins(activeThreadRef);
   const paletteOpen = useCommandPaletteStore((state) => state.open);
   const requestedRepoKey = useRequestedPaletteGitRepository();
-  const keepAliveKey = useKeepAlivePaletteGitTarget();
+  const keepAliveTarget = useKeepAlivePaletteGitTarget();
+  const keepAliveKey =
+    keepAliveTarget !== null && keepAliveTarget.threadKey === props.threadKey
+      ? keepAliveTarget.targetKey
+      : null;
+
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- releases kept-alive Git dialog ownership only when leaving this thread
+  useEffect(() => {
+    return () => clearPaletteGitTargetKeepAlive(props.threadKey);
+  }, [props.threadKey]);
 
   const repositories = resolveThreadPaletteRepositories({
     changed: structure === null ? [] : threadChangedRepositories(structure.projection),

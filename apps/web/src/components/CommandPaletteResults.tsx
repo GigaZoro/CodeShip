@@ -16,6 +16,7 @@ import {
   type CommandPaletteGroup,
   type CommandPaletteRow,
   type CommandPaletteSubmenuItem,
+  PALETTE_SHORTCUT_OPTIONS,
 } from "./CommandPalette.logic";
 import {
   CommandCollection,
@@ -235,7 +236,11 @@ function DisabledCommandPaletteResultRow(props: {
   keybindings: ResolvedKeybindingsConfig;
 }) {
   const shortcutLabel = props.item.shortcutCommand
-    ? shortcutLabelForCommand(props.keybindings, props.item.shortcutCommand)
+    ? shortcutLabelForCommand(
+        props.keybindings,
+        props.item.shortcutCommand,
+        PALETTE_SHORTCUT_OPTIONS,
+      )
     : null;
   return (
     <div className="flex min-h-8 select-none items-center gap-2 rounded-sm px-2 py-1.5 text-base opacity-64 sm:min-h-7 sm:text-sm">
@@ -277,7 +282,11 @@ function CommandPaletteResultRow(props: {
   onExecuteItem: (item: CommandPaletteActionItem | CommandPaletteSubmenuItem) => void;
 }) {
   const shortcutLabel = props.item.shortcutCommand
-    ? shortcutLabelForCommand(props.keybindings, props.item.shortcutCommand)
+    ? shortcutLabelForCommand(
+        props.keybindings,
+        props.item.shortcutCommand,
+        PALETTE_SHORTCUT_OPTIONS,
+      )
     : null;
 
   return (
@@ -335,7 +344,11 @@ function CommandPaletteResultRow(props: {
           name={props.item.pin.name}
           pinned={props.item.pin.pinned}
           onToggle={props.item.pin.toggle}
-          shortcutLabel={shortcutLabelForCommand(props.keybindings, "thread.pin")}
+          shortcutLabel={shortcutLabelForCommand(
+            props.keybindings,
+            "thread.pin",
+            PALETTE_SHORTCUT_OPTIONS,
+          )}
         />
       ) : null}
       {props.item.timestamp ? (

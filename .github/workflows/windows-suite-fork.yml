@@ -105,6 +105,8 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v6
         with:
+          # Depth 2 brings HEAD^1 for uiSlotLimits.test.ts cap ratcheting.
+          fetch-depth: 2
           sparse-checkout: |
             /*
             !/.repos/

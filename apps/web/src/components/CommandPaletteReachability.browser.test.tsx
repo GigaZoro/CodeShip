@@ -67,9 +67,15 @@ const TEST_BINDINGS = compileResolvedKeybindingsConfig([
 
 const mocks = vi.hoisted(() => ({
   envId: "local" as EnvironmentId,
+  primaryEnvId: "local" as EnvironmentId,
   projects: [] as ReadonlyArray<Project>,
   threads: [] as ReadonlyArray<Thread>,
   activeThread: undefined as Thread | undefined,
+  activeDraftThread: null as {
+    environmentId: EnvironmentId;
+    projectId: ProjectId;
+    threadId: ThreadId;
+  } | null,
   bindings: [] as ReturnType<typeof compileResolvedKeybindingsConfig>,
   navigateToMainApp: vi.fn(async () => undefined),
   openDiscoveredPort: vi.fn(async () => ({ _tag: "Success" as const, value: undefined })),
@@ -95,6 +101,7 @@ vi.mock("../hooks/useHandleNewThread", async (original) => {
     useHandleNewThread: () => ({
       ...actual.useHandleNewThread(),
       activeThread: mocks.activeThread,
+      activeDraftThread: mocks.activeDraftThread,
       handleNewThread: vi.fn(async () => undefined),
     }),
   };
@@ -128,7 +135,7 @@ vi.mock("../state/entities", async (original) => ({
 
 vi.mock("../state/environments", async (original) => ({
   ...(await original<typeof import("../state/environments")>()),
-  usePrimaryEnvironmentId: () => mocks.envId,
+  usePrimaryEnvironmentId: () => mocks.primaryEnvId,
   useEnvironments: () => ({
     environments: [
       {
@@ -315,7 +322,9 @@ function setupPaletteFixture() {
   mocks.projects = [project];
   mocks.threads = [thread];
   mocks.activeThread = thread;
+  mocks.activeDraftThread = null;
 
+  const runProjectScript = vi.fn();
   const stopChatTarget = publishChatPaletteTarget({
     threadKey: TEST_THREAD_KEY,
     environmentId: TEST_ENV_ID,
@@ -326,7 +335,7 @@ function setupPaletteFixture() {
     availableEditors: ["cursor", "vscode"],
     scripts: project.scripts,
     canOperateTerminal: true,
-    runProjectScript: vi.fn(),
+    runProjectScript,
     canPickBranch: true,
     canPickWorkspace: true,
     canUsePreviousWorktree: true,
@@ -379,7 +388,10 @@ function setupPaletteFixture() {
   });
 
   return {
+    runProjectScript,
     [Symbol.dispose]: () => {
+      mocks.primaryEnvId = TEST_ENV_ID;
+      mocks.bindings = TEST_BINDINGS;
       stopChatTarget();
       stopGitTarget();
       stopAgentTarget();
@@ -556,6 +568,42 @@ describe("Command palette reachability", () => {
     }
   });
 
+  it.each(["thread", "draft"])(
+    "shows and runs the remote script shortcut with palette input focus in a %s",
+    async (route) => {
+      using fixture = setupPaletteFixture();
+      if (route === "draft") {
+        mocks.activeThread = undefined;
+        mocks.activeDraftThread = {
+          environmentId: TEST_ENV_ID,
+          projectId: TEST_PROJECT_ID,
+          threadId: TEST_THREAD_ID,
+        };
+      }
+      mocks.primaryEnvId = EnvironmentId.make("other-machine");
+      mocks.bindings = compileResolvedKeybindingsConfig([
+        { key: "ctrl+alt+y", command: "script.build.run", when: "editableFocus" },
+      ]);
+      const composer = makeComposerHandle();
+      await using _screen = await render(
+        <CommandPalette>
+          <RegisterComposerHandle handle={composer.handle} />
+        </CommandPalette>,
+      );
+
+      openCommandPalette({ query: ">Run script: Build" });
+      const option = page.getByRole("option", { name: /Run script: Build/ });
+      await expect.element(option).toBeVisible();
+      const label = shortcutLabelForCommand(mocks.bindings, "script.build.run", {
+        context: { editableFocus: true },
+      });
+      expect(label).not.toBeNull();
+      expect(option.element().textContent).toContain(label!);
+      await userEvent.keyboard("{Control>}{Alt>}y{/Alt}{/Control}");
+      await vi.waitFor(() => expect(fixture.runProjectScript).toHaveBeenCalledOnce());
+    },
+  );
+
   it("renders and runs a reachable palette entry (with shortcut) for every non-resting composer control", async () => {
     using _fixture = setupPaletteFixture();
     const composer = makeComposerHandle();
@@ -711,6 +759,59 @@ describe("Command palette reachability", () => {
     );
     expect(disappeared?.[0]?.items[0]?.title).toBe("Server is no longer running");
     expect(disappeared?.[0]?.items[0]?.disabled).toBe(true);
+
+    // If a different process (PID 5252) binds the same port 3000 after PID 4242 exits,
+    // the open submenu for 4242 must NOT retarget Stop server to 5252.
+    const replacedByNewPid = resolveLiveThreadServersGroups(
+      {
+        groups: [
+          { value: `${THREAD_SERVER_GROUP_PREFIX}4242:3000`, label: "localhost:3000", items: [] },
+        ],
+      },
+      {
+        kind: "submenu",
+        value: "action:thread-servers",
+        title: "Thread servers",
+        searchTerms: ["servers"],
+        icon: null,
+        addonIcon: null,
+        groups: [
+          {
+            value: "thread-servers:list",
+            label: "Thread servers",
+            items: [
+              {
+                kind: "submenu",
+                value: "thread-server:5252:3000",
+                title: "localhost:3000",
+                searchTerms: ["3000"],
+                icon: null,
+                addonIcon: null,
+                groups: [
+                  {
+                    value: `${THREAD_SERVER_GROUP_PREFIX}5252:3000`,
+                    label: "localhost:3000",
+                    items: [
+                      {
+                        kind: "action",
+                        value: "thread-server:stop:3000",
+                        title: "Stop server",
+                        searchTerms: ["stop"],
+                        icon: null,
+                        run: async () => {},
+                      },
+                    ],
+                  },
+                ],
+              },
+            ],
+          },
+        ],
+      },
+    );
+    expect(replacedByNewPid?.[0]?.items).toHaveLength(1);
+    expect(replacedByNewPid?.[0]?.items[0]?.title).toBe("Server is no longer running");
+    expect(replacedByNewPid?.[0]?.items[0]?.disabled).toBe(true);
   });
 
   it("omits Initialize Git in tracked-repository containers and routes Git actions to tracked repos", async () => {

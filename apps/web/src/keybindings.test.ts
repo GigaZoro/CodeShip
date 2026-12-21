@@ -1205,45 +1205,121 @@ describe("effectiveChatKeybindings", () => {
       { key: "mod+alt+r", command: "script.test.run" },
     ]);
 
-    const effective = effectiveChatKeybindings(primary, remote);
+    const options = { platform: "Linux" } as const;
+    const effective = effectiveChatKeybindings(primary, remote, options);
     const modOEvent = event({ key: "o", ctrlKey: true });
 
     // Dispatch runs the primary command on chord collision, never the colliding remote script.
     assert.strictEqual(
-      resolveChatShortcutCommand(modOEvent, primary, remote, { platform: "Linux" }),
+      resolveChatShortcutCommand(modOEvent, primary, remote, options),
       "editor.openFavorite",
     );
     assert.strictEqual(
-      shortcutLabelForCommand(effective, "editor.openFavorite", { platform: "Linux" }),
+      shortcutLabelForCommand(effective, "editor.openFavorite", options),
       "Ctrl+O",
     );
-    assert.isNull(shortcutLabelForCommand(effective, "script.build.run", { platform: "Linux" }));
+    assert.isNull(shortcutLabelForCommand(effective, "script.build.run", options));
     assert.strictEqual(
-      shortcutLabelForCommand(effective, "script.test.run", { platform: "Linux" }),
+      shortcutLabelForCommand(effective, "script.test.run", options),
       "Ctrl+Alt+R",
     );
-    assert.isNull(
-      shortcutLabelForCommand(effective, "script.local-only.run", { platform: "Linux" }),
-    );
+    assert.isNull(shortcutLabelForCommand(effective, "script.local-only.run", options));
   });
 
-  it("keeps primary keybindings unchanged on the primary environment", () => {
+  it("matches resolveChatShortcutCommand when a primary script shadows a primary app command or a remote app shadows a remote script", () => {
     const primary = compileResolvedKeybindingsConfig([
       { key: "mod+o", command: "editor.openFavorite" },
-      { key: "mod+o", command: "script.build.run" },
+      { key: "mod+o", command: "script.primary-override.run" },
+      { key: "mod+k", command: "commandPalette.toggle" },
+      { key: "mod+k", command: "script.primary-k.run" },
+    ]);
+    const remote = compileResolvedKeybindingsConfig([
+      { key: "mod+o", command: "script.remote-takeover.run" },
+      { key: "mod+r", command: "script.remote-shadowed.run" },
+      { key: "mod+r", command: "terminal.toggle" },
+    ]);
+
+    const options = { platform: "Linux" } as const;
+    const effective = effectiveChatKeybindings(primary, remote, options);
+
+    // Direction 1a: Primary script shadows primary app on mod+o; remote script takes over on mod+o.
+    assert.strictEqual(
+      resolveChatShortcutCommand(event({ key: "o", ctrlKey: true }), primary, remote, options),
+      "script.remote-takeover.run",
+    );
+    assert.isNull(shortcutLabelForCommand(effective, "editor.openFavorite", options));
+    assert.isNull(shortcutLabelForCommand(effective, "script.primary-override.run", options));
+    assert.strictEqual(
+      shortcutLabelForCommand(effective, "script.remote-takeover.run", options),
+      "Ctrl+O",
+    );
+
+    // Direction 1b: Primary script shadows primary app on mod+k and remote has nothing on mod+k -> neither fires.
+    assert.isNull(
+      resolveChatShortcutCommand(event({ key: "k", ctrlKey: true }), primary, remote, options),
+    );
+    assert.isNull(shortcutLabelForCommand(effective, "commandPalette.toggle", options));
+    assert.isNull(shortcutLabelForCommand(effective, "script.primary-k.run", options));
+
+    // Direction 2: Remote app shadows remote script on mod+r -> neither fires in dispatch or labels.
+    assert.isNull(
+      resolveChatShortcutCommand(event({ key: "r", ctrlKey: true }), primary, remote, options),
+    );
+    assert.isNull(shortcutLabelForCommand(effective, "script.remote-shadowed.run", options));
+    assert.isNull(shortcutLabelForCommand(effective, "terminal.toggle", options));
+  });
+
+  it.each([false, true])(
+    "matches resolveChatShortcutCommand when-clause shadowing with terminalFocus=%s",
+    (terminalFocus) => {
+      const primary = compile([{ shortcut: modShortcut("r"), command: "script.setup.run" }]);
+      const remote = compile([
+        { shortcut: modShortcut("r"), command: "script.deploy.run" },
+        {
+          shortcut: modShortcut("r"),
+          command: "terminal.new",
+          whenAst: whenIdentifier("terminalFocus"),
+        },
+      ]);
+      const options = { platform: "Linux", context: { terminalFocus } };
+      const effective = effectiveChatKeybindings(primary, remote, options);
+      const dispatch = resolveChatShortcutCommand(
+        event({ key: "r", ctrlKey: true }),
+        primary,
+        remote,
+        options,
+      );
+      assert.strictEqual(dispatch, terminalFocus ? null : "script.deploy.run");
+      assert.strictEqual(
+        shortcutLabelForCommand(effective, "script.deploy.run", options),
+        terminalFocus ? null : "Ctrl+R",
+      );
+      assert.isNull(shortcutLabelForCommand(effective, "terminal.new", options));
+    },
+  );
+
+  it("keeps primary keybindings unchanged on the primary environment and hides primary scripts before remote config loads", () => {
+    const primary = compileResolvedKeybindingsConfig([
+      { key: "mod+o", command: "editor.openFavorite" },
+      { key: "mod+alt+k", command: "script.local-only.run" },
+      { key: "mod+j", command: "terminal.toggle" },
+      { key: "mod+j", command: "script.shadows-terminal.run" },
     ]);
     assert.strictEqual(effectiveChatKeybindings(primary, undefined), primary);
     assert.strictEqual(effectiveChatKeybindings(primary, primary), primary);
 
     // Before a remote environment's keybindings arrive, passing [] hides primary scripts
-    // while preserving primary app shortcuts.
-    const unloadedRemote = effectiveChatKeybindings(primary, []);
+    // AND any primary app command shadowed by a primary script, while keeping unshadowed apps.
+    const options = { platform: "Linux" } as const;
+    const unloadedRemote = effectiveChatKeybindings(primary, [], options);
     assert.strictEqual(
-      shortcutLabelForCommand(unloadedRemote, "editor.openFavorite", { platform: "Linux" }),
+      shortcutLabelForCommand(unloadedRemote, "editor.openFavorite", options),
       "Ctrl+O",
     );
+    assert.isNull(shortcutLabelForCommand(unloadedRemote, "script.local-only.run", options));
+    assert.isNull(shortcutLabelForCommand(unloadedRemote, "terminal.toggle", options));
     assert.isNull(
-      shortcutLabelForCommand(unloadedRemote, "script.local-only.run", { platform: "Linux" }),
+      resolveChatShortcutCommand(event({ key: "j", ctrlKey: true }), primary, [], options),
     );
   });
 });

@@ -264,6 +264,7 @@ import {
   getCommandPaletteInputPlaceholder,
   getCommandPaletteMode,
   ITEM_ICON_CLASS,
+  PALETTE_SHORTCUT_OPTIONS,
   RECENT_THREAD_LIMIT,
   RECENT_THREADS_GROUP,
   createCommandPaletteSearchState,
@@ -634,9 +635,12 @@ function OpenCommandPaletteDialog(props: {
   const sidebarFolderControls = useSidebarFolderControls();
   const folderActions = useThreadFolderActions();
   const serverConfigs = useServerConfigs();
-  const activeThreadServerConfig = serverConfigs.get(
-    activeThread?.environmentId ?? ("" as EnvironmentId),
-  );
+  const currentProjectEnvironmentId =
+    activeThread?.environmentId ?? activeDraftThread?.environmentId ?? null;
+  const activeThreadServerConfig =
+    currentProjectEnvironmentId === null
+      ? undefined
+      : serverConfigs.get(currentProjectEnvironmentId);
   // Same offer as ChatView: side chats do not nest or start from subagents.
   const sideChatParent =
     activeThread &&
@@ -704,9 +708,10 @@ function OpenCommandPaletteDialog(props: {
   const primaryKeybindings = useAtomValue(primaryServerKeybindingsAtom);
   const keybindings = effectiveChatKeybindings(
     primaryKeybindings,
-    activeThread && activeThread.environmentId !== primaryEnvironmentId
+    currentProjectEnvironmentId !== null && currentProjectEnvironmentId !== primaryEnvironmentId
       ? (activeThreadServerConfig?.keybindings ?? [])
       : primaryKeybindings,
+    PALETTE_SHORTCUT_OPTIONS,
   );
   const nextNeedsYou = nextNeedsYouThread(
     useAtomValue(environmentThreadShells.needsYouThreadsAtom).threads,
@@ -923,8 +928,6 @@ function OpenCommandPaletteDialog(props: {
   const supportsThreadFind =
     environments.find((environment) => environment.environmentId === activeThread?.environmentId)
       ?.serverConfig?.threadFind === true;
-  const currentProjectEnvironmentId =
-    activeThread?.environmentId ?? activeDraftThread?.environmentId ?? null;
   const currentProjectId = activeThread?.projectId ?? activeDraftThread?.projectId ?? null;
   const scratchTargetEnvironmentId = scratchEnvironmentId(currentProjectEnvironmentId);
   const supportsTriage = (environmentId: EnvironmentId | null) =>
@@ -3239,10 +3242,7 @@ function OpenCommandPaletteDialog(props: {
       return;
     }
 
-    const command = resolveShortcutCommand(event, keybindings, {
-      platform: navigator.platform,
-      context: { modelPickerOpen: false, editableFocus: true },
-    });
+    const command = resolveShortcutCommand(event, keybindings, PALETTE_SHORTCUT_OPTIONS);
     if (
       command === null &&
       event.key === "Enter" &&

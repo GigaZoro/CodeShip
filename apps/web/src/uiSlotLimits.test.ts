@@ -1,5 +1,7 @@
-// @effect-diagnostics nodeBuiltinImport:off - the baseline caps are read from git history.
+// @effect-diagnostics nodeBuiltinImport:off - the baseline caps and workflow contracts are read from git/repo files.
 import * as NodeChildProcess from "node:child_process";
+import * as NodeFS from "node:fs";
+import * as NodePath from "node:path";
 
 import { SIDEBAR_NAV_DESTINATIONS } from "@t3tools/shared/navigationDestinations";
 import { describe, expect, it } from "vite-plus/test";
@@ -375,5 +377,52 @@ describe("UI slot ratchet rules", () => {
       navRailItems: 5,
       composerRestingControls: 1,
     });
+  });
+
+  it("verifies every CI workflow job that runs web tests checks out baseline history", () => {
+    const workflowsDir = NodePath.resolve(import.meta.dirname, "../../../.github/workflows");
+    const files = NodeFS.readdirSync(workflowsDir).filter((file) => file.endsWith(".yml"));
+    const checkedJobs: string[] = [];
+    const violations: string[] = [];
+
+    for (const file of files) {
+      const content = NodeFS.readFileSync(NodePath.join(workflowsDir, file), "utf8");
+      const jobsStart = content.indexOf("\njobs:\n");
+      if (jobsStart === -1) continue;
+      const jobsSection = content.slice(jobsStart + "\njobs:\n".length);
+      const jobBlocks = jobsSection.split(/\n(?= {2}[A-Za-z0-9_-]+:\n)/);
+
+      for (const block of jobBlocks) {
+        const jobMatch = /^ {2}([A-Za-z0-9_-]+):/.exec(block);
+        if (!jobMatch) continue;
+        const jobName = jobMatch[1]!;
+        const runsWebTests =
+          /--filter\s+["']?@t3tools\/web["']?\s+test\b/.test(block) ||
+          /\bvp\s+run\s+check:changed\b/.test(block);
+        if (!runsWebTests) continue;
+
+        checkedJobs.push(`${file}:${jobName}`);
+        const checkoutStep = /uses:\s*actions\/checkout@[^\n]+[\s\S]*?(?=\n {6}- |\s*$)/.exec(
+          block,
+        )?.[0];
+        const depthMatch = checkoutStep ? /fetch-depth:\s*(\d+)/.exec(checkoutStep) : null;
+        const fetchDepth = depthMatch ? Number(depthMatch[1]) : 1;
+        if (fetchDepth !== 0 && fetchDepth < 2) {
+          violations.push(
+            `${file}:${jobName} runs web tests with fetch-depth=${fetchDepth}; set fetch-depth: 2 (or 0) so uiSlotLimits.test.ts has baseline history.`,
+          );
+        }
+      }
+    }
+
+    expect(checkedJobs).toEqual(
+      expect.arrayContaining([
+        "ci.yml:test_web",
+        "release.yml:test_web",
+        "windows-suite-fork.yml:web",
+        "windows-check-fork.yml:check",
+      ]),
+    );
+    expect(violations).toEqual([]);
   });
 });

@@ -80,11 +80,16 @@ export function publishChatPaletteTarget(target: ChatPaletteTarget): () => void 
   };
 }
 
+interface KeepAlivePaletteGitTarget {
+  readonly threadKey: string;
+  readonly targetKey: string;
+}
+
 interface GitActionsPaletteState {
   readonly catalog: GitActionsPaletteCatalog | null;
   readonly targetsByKey: ReadonlyMap<string, GitActionsPaletteTarget>;
   readonly requestedRepoKey: string | null;
-  readonly keepAliveTargetKey: string | null;
+  readonly keepAliveTarget: KeepAlivePaletteGitTarget | null;
 }
 
 const EMPTY_TARGETS_MAP: ReadonlyMap<string, GitActionsPaletteTarget> = new Map();
@@ -93,7 +98,7 @@ const useGitActionsPaletteStore = create<GitActionsPaletteState>(() => ({
   catalog: null,
   targetsByKey: EMPTY_TARGETS_MAP,
   requestedRepoKey: null,
-  keepAliveTargetKey: null,
+  keepAliveTarget: null,
 }));
 
 export function useGitActionsPaletteCatalog(): GitActionsPaletteCatalog | null {
@@ -108,8 +113,8 @@ export function useRequestedPaletteGitRepository(): string | null {
   return useGitActionsPaletteStore((state) => state.requestedRepoKey);
 }
 
-export function useKeepAlivePaletteGitTarget(): string | null {
-  return useGitActionsPaletteStore((state) => state.keepAliveTargetKey);
+export function useKeepAlivePaletteGitTarget(): KeepAlivePaletteGitTarget | null {
+  return useGitActionsPaletteStore((state) => state.keepAliveTarget);
 }
 
 export function setRequestedPaletteGitRepository(key: string | null): void {
@@ -117,26 +122,35 @@ export function setRequestedPaletteGitRepository(key: string | null): void {
   useGitActionsPaletteStore.setState({ requestedRepoKey: key });
 }
 
-export function keepPaletteGitTargetAlive(key: string | null): void {
-  if (useGitActionsPaletteStore.getState().keepAliveTargetKey === key) return;
-  useGitActionsPaletteStore.setState({ keepAliveTargetKey: key });
+export function keepPaletteGitTargetAlive(target: KeepAlivePaletteGitTarget | null): void {
+  const current = useGitActionsPaletteStore.getState().keepAliveTarget;
+  if (
+    current === target ||
+    (current !== null &&
+      target !== null &&
+      current.threadKey === target.threadKey &&
+      current.targetKey === target.targetKey)
+  ) {
+    return;
+  }
+  useGitActionsPaletteStore.setState({ keepAliveTarget: target });
 }
 
-/** Offers a thread's Git target catalog (primary + tracked repos) until cleanup runs. */
+export function clearPaletteGitTargetKeepAlive(threadKey: string): void {
+  if (useGitActionsPaletteStore.getState().keepAliveTarget?.threadKey !== threadKey) return;
+  useGitActionsPaletteStore.setState({ keepAliveTarget: null });
+}
+
+/**
+ * Offers a thread's Git target catalog (primary + tracked repos) until cleanup runs.
+ * Preserves `requestedRepoKey` (owned by CommandPalette) and `keepAliveTarget` (released on
+ * thread switch/unmount) across same-thread catalog refreshes.
+ */
 export function publishGitActionsPaletteCatalog(catalog: GitActionsPaletteCatalog): () => void {
-  useGitActionsPaletteStore.setState((state) => ({
-    catalog,
-    ...(state.catalog?.threadKey !== catalog.threadKey
-      ? { requestedRepoKey: null, keepAliveTargetKey: null }
-      : {}),
-  }));
+  useGitActionsPaletteStore.setState({ catalog });
   return () => {
     if (useGitActionsPaletteStore.getState().catalog === catalog) {
-      useGitActionsPaletteStore.setState({
-        catalog: null,
-        requestedRepoKey: null,
-        keepAliveTargetKey: null,
-      });
+      useGitActionsPaletteStore.setState({ catalog: null });
     }
   };
 }
