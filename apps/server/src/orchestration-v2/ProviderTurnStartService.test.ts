@@ -328,7 +328,9 @@ function makeLocalCommandHarness(input: {
   readonly demandId?: string;
   readonly queueReleasedBy?: "client" | "mcp";
   readonly queueReleasedForFailure?: boolean;
-  readonly reopenedByPerson?: boolean;
+  readonly explicitWorktreeRetry?: boolean;
+  readonly attemptReason?: OrchestrationV2ThreadProjection["attempts"][number]["reason"];
+  readonly memoryAdmission?: OrchestrationV2ThreadProjection["runs"][number]["memoryAdmission"];
   readonly scheduledTaskId?: ScheduledTaskId;
   readonly logoutFailure?: string;
   readonly openFailure?: unknown;
@@ -428,7 +430,7 @@ function makeLocalCommandHarness(input: {
     ...(input.manualContinuation ? { manualContinuationOfRunId: RunId.make("stopped-run") } : {}),
     ...(input.demandId === undefined ? {} : { demandId: input.demandId }),
     ...(input.queueReleasedBy && { queueReleasedBy: input.queueReleasedBy }),
-    ...(input.reopenedByPerson === undefined ? {} : { reopenedByPerson: input.reopenedByPerson }),
+    ...(input.memoryAdmission === undefined ? {} : { memoryAdmission: input.memoryAdmission }),
     ...(input.queueReleasedForFailure
       ? {
           queueReleasedForFailure: {
@@ -556,10 +558,13 @@ function makeLocalCommandHarness(input: {
         providerInstanceId: newInstanceId,
         providerThreadId,
         providerTurnId: null,
-        reason: input.steeringRestart ? "steering_restart" : "initial",
+        reason: input.attemptReason ?? (input.steeringRestart ? "steering_restart" : "initial"),
         status: "pending",
         startedAt: null,
         completedAt: null,
+        ...(input.explicitWorktreeRetry === undefined
+          ? {}
+          : { explicitWorktreeRetry: input.explicitWorktreeRetry }),
       },
     ],
     nodes: [
@@ -4685,13 +4690,31 @@ effectIt.effect(
         },
       ]);
 
+      const legacyMemoryAdmission = {
+        waitingSince: DateTime.makeUnsafe("2026-09-04T11:55:00Z"),
+        admittedAt: DateTime.makeUnsafe("2026-09-04T12:00:00Z"),
+      };
       for (const release of [
-        { queueReleasedBy: "mcp" },
-        { queueReleasedBy: "mcp", queueReleasedForFailure: true },
+        { queueReleasedBy: "mcp" as const },
+        { queueReleasedBy: "mcp" as const, queueReleasedForFailure: true },
         { queueReleasedForFailure: true },
-        { queueReleasedBy: "client", reopenedByPerson: false },
-        { reopenedByPerson: false },
-      ] as const) {
+        { queueReleasedBy: "client" as const, explicitWorktreeRetry: false },
+        { explicitWorktreeRetry: false },
+        {
+          attemptReason: "provider_recovery" as const,
+          explicitWorktreeRetry: false,
+          queueReleasedBy: "client" as const,
+        },
+        { attemptReason: "provider_recovery" as const, queueReleasedBy: "client" as const },
+        {
+          attemptReason: "retry" as const,
+          explicitWorktreeRetry: false,
+          queueReleasedBy: "client" as const,
+        },
+        { attemptReason: "retry" as const },
+        { memoryAdmission: legacyMemoryAdmission },
+        { queueReleasedBy: "client" as const, memoryAdmission: legacyMemoryAdmission },
+      ]) {
         const unattended = makeLocalCommandHarness({
           text: "Continue",
           creationSource: "web",
@@ -4712,7 +4735,9 @@ effectIt.effect(
 
       for (const explicit of [
         { queueReleasedBy: "client" as const },
-        { queueReleasedBy: "mcp" as const, reopenedByPerson: true },
+        { queueReleasedBy: "mcp" as const, explicitWorktreeRetry: true },
+        { memoryAdmission: legacyMemoryAdmission, explicitWorktreeRetry: true },
+        { attemptReason: "steering_restart" as const, explicitWorktreeRetry: true },
       ]) {
         const resumedQueued = makeLocalCommandHarness({
           text: "Continue",

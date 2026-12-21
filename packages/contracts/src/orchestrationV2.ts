@@ -1247,12 +1247,6 @@ export const OrchestrationV2Run = Schema.Struct({
       completedAtMs: Schema.NullOr(NonNegativeInt),
     }),
   ),
-  /**
-   * Whether a person asked to reopen this terminal run (restart revival, undelivered retry, or
-   * preparation retry). When set, this decides worktree-recovery retry eligibility instead of the
-   * original message or earlier queue-release attribution.
-   */
-  reopenedByPerson: Schema.optional(Schema.Boolean),
   /** This queued selection needs a matching Auto decision before it can start. */
   queueNeedsAutoRoute: Schema.optional(Schema.Literal(true)),
   /** A changed account invalidates the decision, but the task's routing requirements still apply. */
@@ -1394,6 +1388,11 @@ export const OrchestrationV2RunAttempt = Schema.Struct({
   startedModes: Schema.optional(
     Schema.Struct({ runtimeMode: RuntimeMode, interactionMode: ProviderInteractionMode }),
   ),
+  /**
+   * Attempt-scoped worktree-recovery retry authority. Set when an attempt is reopened or replaces
+   * an earlier attempt so a prior human reopen or queue release cannot outlive its attempt.
+   */
+  explicitWorktreeRetry: Schema.optional(Schema.Boolean),
 });
 export type OrchestrationV2RunAttempt = typeof OrchestrationV2RunAttempt.Type;
 

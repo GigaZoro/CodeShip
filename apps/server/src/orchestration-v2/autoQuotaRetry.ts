@@ -355,6 +355,7 @@ export const retryRefusedAutoRun = Effect.fn("AutoQuotaRouting.retryRefusedRun")
         status: "pending",
         startedAt: null,
         completedAt: null,
+        explicitWorktreeRetry: false,
       };
       const rows = [
         {

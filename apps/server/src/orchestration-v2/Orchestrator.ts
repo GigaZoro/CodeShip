@@ -1695,13 +1695,11 @@ interface DispatchMessageOptions {
 function reopenedRun(
   run: OrchestrationV2Run,
   waitsForMemory: boolean,
-  askedByPerson: boolean,
   at: DateTime.Utc,
 ): OrchestrationV2Run {
   const { abort: _abort, interruptedAtToolLimit: _limit, memoryAdmission, ...rest } = run;
   return {
     ...rest,
-    reopenedByPerson: askedByPerson,
     ...(waitsForMemory
       ? {
           memoryAdmission: {
@@ -9081,6 +9079,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       OrchestrationV2RunAttempt["reason"],
       "steering_restart" | "provider_recovery"
     >;
+    readonly askedByPerson: boolean;
   }) {
     const targetRun = input.projection.runs.find((candidate) => candidate.id === input.targetRunId);
     if (targetRun === undefined) {
@@ -9684,6 +9683,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       status: "pending",
       startedAt: null,
       completedAt: null,
+      explicitWorktreeRetry: input.askedByPerson,
     };
     const nextRootNode: OrchestrationV2ExecutionNode = {
       id: nextRootNodeId,
@@ -11949,6 +11949,16 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         // A continuation restarts its run to recover it; any other mid-run send steers it.
         restartReason:
           continuationSourceRunId === undefined ? "steering_restart" : "provider_recovery",
+        askedByPerson:
+          continuationSourceRunId === undefined &&
+          typedByPersonInClient(command) &&
+          command.context?.guest === undefined &&
+          delegatedCompletion === undefined &&
+          notification === undefined &&
+          command.senderThreadId === undefined &&
+          command.linkedSender === undefined &&
+          command.idleCompaction === undefined &&
+          recoveryOrigin === null,
       });
       return;
     }
@@ -17323,6 +17333,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       ...(isRecoveryRun(queuedRun, projection) ? { recoveryOrigin: true as const } : {}),
       forceRestart: false,
       restartReason: "steering_restart",
+      askedByPerson: false,
     });
   });
 
@@ -18421,7 +18432,13 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     yield* emitEvent({
       ...scope,
       type: "run-attempt.updated",
-      payload: { ...attempt, status: "pending", startedAt: null, completedAt: null },
+      payload: {
+        ...attempt,
+        status: "pending",
+        startedAt: null,
+        completedAt: null,
+        explicitWorktreeRetry: askedByPerson,
+      },
     });
     yield* emitEvent({
       ...scope,
@@ -18429,7 +18446,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       payload: { ...rootNode, status: "pending", startedAt: null, completedAt: null },
     });
     const rerunRun: OrchestrationV2Run = {
-      ...reopenedRun(run, waitsForMemory, askedByPerson, rerun.at),
+      ...reopenedRun(run, waitsForMemory, rerun.at),
       status,
       queuePosition: null,
       startedAt: null,
@@ -18854,7 +18871,12 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     yield* emitEvent({
       ...scope,
       type: "run-attempt.updated",
-      payload: { ...state.attempt, status: "pending", completedAt: null },
+      payload: {
+        ...state.attempt,
+        status: "pending",
+        completedAt: null,
+        explicitWorktreeRetry: command.automatic !== true,
+      },
     });
     yield* emitEvent({
       ...scope,
@@ -18866,7 +18888,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       ...scope,
       type: "run.updated",
       payload: {
-        ...reopenedRun(state.run, waitsForMemory, command.automatic !== true, now),
+        ...reopenedRun(state.run, waitsForMemory, now),
         status: "preparing",
         completedAt: null,
       },

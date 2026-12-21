@@ -13963,7 +13963,7 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
   );
 
   it.effect.each(["automatic-restart", "mcp-resume", "client-resume"] as const)(
-    "records reopenedByPerson separately from historical client queueReleasedBy on %s revival",
+    "records explicitWorktreeRetry on the reopened attempt separately from historical client queueReleasedBy on %s revival",
     (revivalMode) =>
       Effect.gen(function* () {
         const orchestrator = yield* Orchestrator.OrchestratorV2;
@@ -14048,12 +14048,321 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
           });
         }
 
-        const reopened = (yield* orchestrator.getThreadProjection(threadId)).runs.find(
-          (run) => run.id === started.id,
+        const afterRevive = yield* orchestrator.getThreadProjection(threadId);
+        const reopened = afterRevive.runs.find((run) => run.id === started.id)!;
+        const reopenedAttempt = afterRevive.attempts.find(
+          (candidate) => candidate.id === reopened.activeAttemptId,
         )!;
         assert.equal(reopened.status, "starting");
         assert.equal(reopened.queueReleasedBy, "client");
-        assert.equal(reopened.reopenedByPerson, revivalMode === "client-resume");
+        assert.equal(reopenedAttempt.explicitWorktreeRetry, revivalMode === "client-resume");
+      }),
+  );
+
+  it.effect.each(["usage-limit-failover", "mcp-steer", "promote-steer", "person-steer"] as const)(
+    "scopes explicitWorktreeRetry to the reopened attempt across replacement attempt %s",
+    (replacement) =>
+      Effect.gen(function* () {
+        const orchestrator = yield* Orchestrator.OrchestratorV2;
+        const projections = yield* ProjectionStore.ProjectionStoreV2;
+        const recovery = yield* ProviderRuntimeRecoveryService.ProviderRuntimeRecoveryService;
+        const events = yield* EventSink.EventSinkV2;
+        const threadId = ThreadId.make(`runtime-layer-attempt-scope-${replacement}`);
+        yield* orchestrator.dispatch({
+          type: "thread.create",
+          commandId: CommandId.make(`${threadId}:create`),
+          threadId,
+          projectId: ProjectId.make(`${threadId}:project`),
+          createdBy: "user",
+          creationSource: "web",
+          title: "Attempt-scoped retry authority",
+          modelSelection,
+          runtimeMode: "full-access",
+          interactionMode: "default",
+          branch: null,
+          worktreePath: process.cwd(),
+        });
+        yield* orchestrator.dispatch({
+          type: "message.dispatch",
+          commandId: CommandId.make(`${threadId}:start`),
+          threadId,
+          messageId: MessageId.make(`${threadId}:start`),
+          text: "Initial work",
+          attachments: [],
+          modelSelection,
+          dispatchMode: { type: "start_immediately" },
+          createdBy: "user",
+          creationSource: "web",
+        });
+        const initial = (yield* orchestrator.getThreadProjection(threadId)).runs[0]!;
+        yield* recovery.reconcile("startup");
+        // Person explicitly reopens the restart-cut run, granting explicitWorktreeRetry on attempt 1.
+        yield* orchestrator.dispatch({
+          type: "prepared-run.retry",
+          commandId: CommandId.make(`${threadId}:person-reopen`),
+          threadId,
+          runId: initial.id,
+        });
+        const afterReopen = yield* orchestrator.getThreadProjection(threadId);
+        const reopenedRun = afterReopen.runs.find((run) => run.id === initial.id)!;
+        const firstAttempt = afterReopen.attempts.find(
+          (candidate) => candidate.id === reopenedRun.activeAttemptId,
+        )!;
+        assert.equal(firstAttempt.explicitWorktreeRetry, true);
+
+        // The reopened attempt reaches running with a live provider turn.
+        const { now } = yield* attachRunningTurn(threadId, reopenedRun, {
+          ...CodexProviderCapabilitiesV2,
+          turns: { ...CodexProviderCapabilitiesV2.turns, supportsActiveSteering: false },
+        });
+        const stoppedAt = DateTime.add(now, { minutes: 1 });
+
+        if (replacement === "usage-limit-failover") {
+          yield* events.write({
+            events: [
+              {
+                id: EventId.make(`${threadId}:limit-error`),
+                type: "turn-item.updated",
+                threadId,
+                occurredAt: now,
+                payload: {
+                  id: TurnItemId.make(`${threadId}:limit-error`),
+                  type: "error",
+                  threadId,
+                  runId: reopenedRun.id,
+                  nodeId: reopenedRun.rootNodeId,
+                  providerThreadId: null,
+                  providerTurnId: null,
+                  nativeItemRef: null,
+                  parentItemId: null,
+                  ordinal: 10,
+                  status: "running",
+                  title: "Usage limit reached",
+                  startedAt: now,
+                  completedAt: null,
+                  updatedAt: now,
+                  failure: {
+                    class: "usage_limit",
+                    message: "Plan limit reached.",
+                    code: "usageLimitExceeded",
+                    retryable: null,
+                    resetAt: DateTime.formatIso(DateTime.add(now, { days: 2 })),
+                  },
+                },
+              },
+            ],
+          });
+          const candidate = (yield* projections.getLimitRecoveryCandidates({
+            now: stoppedAt,
+            autoResume: false,
+            snooze: false,
+            waiting: true,
+          })).find((row) => row.id === threadId)!;
+          const providers = recoveryProviders(now);
+          const failover = limitFailoverCommand({
+            mcpSignInsNeeded: new Map(),
+            thread: candidate,
+            settings: {
+              ...DEFAULT_SERVER_SETTINGS,
+              providerInstances: { [alternateInstanceId]: { driver } },
+            },
+            providers,
+            recordedLimits: yield* projections.getUsageLimitedProviderInstances(
+              now,
+              runLiftsScope(providers),
+            ),
+            nowMs: DateTime.toEpochMillis(stoppedAt),
+          });
+          assert.isNotNull(failover);
+          yield* orchestrator.dispatch(failover!);
+        } else if (replacement === "promote-steer") {
+          yield* orchestrator.dispatch({
+            type: "message.dispatch",
+            commandId: CommandId.make(`${threadId}:queued`),
+            threadId,
+            messageId: MessageId.make(`${threadId}:queued`),
+            text: "Queued follow-up",
+            attachments: [],
+            dispatchMode: { type: "queue_after_active" },
+            createdBy: "user",
+            creationSource: "web",
+          });
+          const queuedRun = (yield* orchestrator.getThreadProjection(threadId)).runs.find(
+            (run) => run.status === "queued",
+          )!;
+          yield* orchestrator.dispatch({
+            type: "queued-message.promote-to-steer",
+            commandId: CommandId.make(`${threadId}:promote`),
+            threadId,
+            queuedRunId: queuedRun.id,
+            targetRunId: reopenedRun.id,
+          });
+        } else {
+          yield* orchestrator.dispatch({
+            type: "message.dispatch",
+            commandId: CommandId.make(`${threadId}:steer`),
+            threadId,
+            messageId: MessageId.make(`${threadId}:steer`),
+            ...(replacement === "mcp-steer" && reopenedRun.demandId !== undefined
+              ? { demandId: reopenedRun.demandId }
+              : {}),
+            text: "Steer running turn",
+            attachments: [],
+            modelSelection,
+            dispatchMode: { type: "steer_active", targetRunId: reopenedRun.id },
+            createdBy: replacement === "person-steer" ? "user" : "agent",
+            creationSource: replacement === "person-steer" ? "web" : "mcp",
+          });
+        }
+
+        const afterReplacement = yield* orchestrator.getThreadProjection(threadId);
+        const updatedRun = afterReplacement.runs.find((run) => run.id === reopenedRun.id)!;
+        const replacementAttempt = afterReplacement.attempts.find(
+          (candidate) => candidate.id === updatedRun.activeAttemptId,
+        )!;
+        assert.notEqual(replacementAttempt.id, firstAttempt.id);
+        assert.equal(
+          replacementAttempt.reason,
+          replacement === "usage-limit-failover" ? "provider_recovery" : "steering_restart",
+        );
+        assert.equal(replacementAttempt.explicitWorktreeRetry, replacement === "person-steer");
+      }),
+  );
+
+  it.effect(
+    "preserves a legacy memory-waiting run across startup reconcile and admits it without attempt retry authority while keeping proven human drain-held retries",
+    () =>
+      Effect.gen(function* () {
+        const orchestrator = yield* Orchestrator.OrchestratorV2;
+        const recovery = yield* ProviderRuntimeRecoveryService.ProviderRuntimeRecoveryService;
+        const events = yield* EventSink.EventSinkV2;
+        const now = yield* DateTime.now;
+        const threadId = ThreadId.make("runtime-layer-legacy-memory-admit");
+        yield* orchestrator.dispatch({
+          type: "thread.create",
+          commandId: CommandId.make(`${threadId}:create`),
+          threadId,
+          projectId: ProjectId.make(`${threadId}:project`),
+          createdBy: "user",
+          creationSource: "web",
+          title: "Legacy memory admission provenance",
+          modelSelection,
+          runtimeMode: "full-access",
+          interactionMode: "default",
+          branch: null,
+          worktreePath: process.cwd(),
+        });
+        yield* orchestrator.dispatch({
+          type: "message.dispatch",
+          commandId: CommandId.make(`${threadId}:start`),
+          threadId,
+          messageId: MessageId.make(`${threadId}:start`),
+          text: "Person message waiting for memory",
+          attachments: [],
+          modelSelection,
+          dispatchMode: { type: "start_immediately" },
+          createdBy: "user",
+          creationSource: "web",
+        });
+        const initial = (yield* orchestrator.getThreadProjection(threadId)).runs[0]!;
+        // Simulate a legacy persisted automatic retry already waiting for memory during upgrade
+        // (memoryAdmission present, queueReleasedBy: "client", no attempt explicitWorktreeRetry).
+        yield* events.write({
+          events: [
+            {
+              id: EventId.make(`${threadId}:legacy-memory-wait`),
+              type: "run.updated",
+              threadId,
+              runId: initial.id,
+              occurredAt: now,
+              payload: {
+                ...initial,
+                queueReleasedBy: "client",
+                memoryAdmission: { waitingSince: now },
+              },
+            },
+          ],
+        });
+
+        yield* recovery.reconcile("startup");
+        const preserved = (yield* orchestrator.getThreadProjection(threadId)).runs[0]!;
+        assert.equal(preserved.status, "starting");
+        assert.isTrue(orchestrationV2RunAwaitsMemory(preserved));
+
+        yield* orchestrator.dispatch({
+          type: "run.memory-admit",
+          commandId: CommandId.make(`${threadId}:admit`),
+          threadId,
+          runId: initial.id,
+        });
+        const afterAdmit = yield* orchestrator.getThreadProjection(threadId);
+        const admittedRun = afterAdmit.runs[0]!;
+        const admittedAttempt = afterAdmit.attempts.find(
+          (candidate) => candidate.id === admittedRun.activeAttemptId,
+        )!;
+        assert.isDefined(admittedRun.memoryAdmission?.admittedAt);
+        assert.isUndefined(admittedAttempt.explicitWorktreeRetry);
+
+        // Contrast: a post-upgrade person Retry during an update drain waits for memory too,
+        // and preserves explicitWorktreeRetry: true on its attempt when later admitted.
+        const drain = yield* UpdateDrain;
+        const drainThreadId = ThreadId.make("runtime-layer-human-drain-memory-admit");
+        yield* orchestrator.dispatch({
+          type: "thread.create",
+          commandId: CommandId.make(`${drainThreadId}:create`),
+          threadId: drainThreadId,
+          projectId: ProjectId.make(`${drainThreadId}:project`),
+          createdBy: "user",
+          creationSource: "web",
+          title: "Human drain-held retry provenance",
+          modelSelection,
+          runtimeMode: "full-access",
+          interactionMode: "default",
+          branch: null,
+          worktreePath: process.cwd(),
+        });
+        yield* orchestrator.dispatch({
+          type: "message.dispatch",
+          commandId: CommandId.make(`${drainThreadId}:start`),
+          threadId: drainThreadId,
+          messageId: MessageId.make(`${drainThreadId}:start`),
+          text: "Retry during drain",
+          attachments: [],
+          modelSelection,
+          dispatchMode: { type: "start_immediately" },
+          createdBy: "user",
+          creationSource: "web",
+        });
+        const drainRun = (yield* orchestrator.getThreadProjection(drainThreadId)).runs[0]!;
+        yield* recovery.reconcile("startup");
+        yield* Effect.gen(function* () {
+          yield* SubscriptionRef.set(drain, { holders: 1, peopleHolders: 1, admitting: 0 });
+          yield* orchestrator.dispatch({
+            type: "prepared-run.retry",
+            commandId: CommandId.make(`${drainThreadId}:person-retry`),
+            threadId: drainThreadId,
+            runId: drainRun.id,
+          });
+        }).pipe(
+          Effect.ensuring(
+            SubscriptionRef.set(drain, { holders: 0, peopleHolders: 0, admitting: 0 }),
+          ),
+        );
+        const heldHuman = (yield* orchestrator.getThreadProjection(drainThreadId)).runs[0]!;
+        assert.isTrue(orchestrationV2RunAwaitsMemory(heldHuman));
+        yield* orchestrator.dispatch({
+          type: "run.memory-admit",
+          commandId: CommandId.make(`${drainThreadId}:admit`),
+          threadId: drainThreadId,
+          runId: drainRun.id,
+        });
+        const afterHumanAdmit = yield* orchestrator.getThreadProjection(drainThreadId);
+        const admittedHumanRun = afterHumanAdmit.runs[0]!;
+        const admittedHumanAttempt = afterHumanAdmit.attempts.find(
+          (candidate) => candidate.id === admittedHumanRun.activeAttemptId,
+        )!;
+        assert.isDefined(admittedHumanRun.memoryAdmission?.admittedAt);
+        assert.equal(admittedHumanAttempt.explicitWorktreeRetry, true);
       }),
   );
 

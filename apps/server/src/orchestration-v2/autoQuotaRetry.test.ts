@@ -155,7 +155,12 @@ it.layer(runtime)("pre-prompt Auto refusals", (it) => {
         const previousThread = projection.providerThreads.find(
           (row) => row.id === starting.providerThreadId,
         )!;
-        const attempt = { ...projection.attempts[0]!, status: "running" as const, startedAt: at };
+        const attempt = {
+          ...projection.attempts[0]!,
+          status: "running" as const,
+          startedAt: at,
+          explicitWorktreeRetry: true,
+        };
         assert.isUndefined(starting.delegatedTaskId);
         assert.deepEqual(projection.thread.forkedFrom, { type: "node", nodeId: parentTask.id });
         const run = {
@@ -423,6 +428,8 @@ it.layer(runtime)("pre-prompt Auto refusals", (it) => {
           after.attempts.map((entry) => entry.status),
           ["superseded", "pending"],
         );
+        assert.equal(after.attempts[0]?.explicitWorktreeRetry, true);
+        assert.equal(after.attempts[1]?.explicitWorktreeRetry, false);
       }),
   );
 });

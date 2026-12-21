@@ -2273,13 +2273,14 @@ export const layer: Layer.Layer<
       });
       let plainRecreated: WorkspaceGuard.RecoveredWorktree | undefined;
       if (worktreePath !== null) {
-        const { thread, runs } = yield* projectionStore.getThreadRecords(
+        const { thread, runs, attempts } = yield* projectionStore.getThreadRecords(
           projection.thread.id,
-          ["runs"],
-          { runIds: [run.id] },
+          ["runs", "attempts"],
+          { runIds: [run.id], attemptIds: [attempt.id] },
         );
         const current = runs.find((candidate) => candidate.id === run.id);
         if (current?.activeAttemptId !== attempt.id || current.status !== "starting") return;
+        const currentAttempt = attempts.find((candidate) => candidate.id === attempt.id) ?? attempt;
         const { sandboxPolicy } = resolvedRuntimePolicy;
         const readOnly =
           RuntimePolicy.isReadOnlyGuestRun(thread, current) ||
@@ -2301,19 +2302,24 @@ export const layer: Layer.Layer<
           (isPersonOnReturnCompaction ||
             current.demandId === undefined ||
             current.demandId === originalDemandId("message", thread.id, message.id));
+        // Retry authority belongs to this attempt alone. Legacy memory-admitted retries and
+        // non-initial replacement attempts without explicit attempt provenance fail closed so
+        // automatic retries cannot fall back to historical human attribution.
+        const unattendedWithoutAttemptProvenance =
+          currentAttempt.explicitWorktreeRetry === undefined &&
+          (current.memoryAdmission !== undefined || currentAttempt.reason !== "initial");
         const followUpAt =
-          current.reopenedByPerson === false
+          currentAttempt.explicitWorktreeRetry === false || unattendedWithoutAttemptProvenance
             ? undefined
             : isPersonMessage
               ? DateTime.toEpochMillis(message.createdAt)
               : undefined;
-        // Reopened runs follow who asked to reopen them so automatic retries and MCP revivals
-        // cannot reuse an earlier human release or original message after a newer failure.
         // Otherwise, the person who wrote a queued message may not have resumed it; older failure
         // acknowledgements don't say who resumed the queue, so they can't authorize a retry.
-        const explicitRetry =
-          current.reopenedByPerson !== undefined
-            ? current.reopenedByPerson
+        const explicitRetry = unattendedWithoutAttemptProvenance
+          ? false
+          : currentAttempt.explicitWorktreeRetry !== undefined
+            ? currentAttempt.explicitWorktreeRetry
             : current.queueReleasedBy === "client" ||
               (current.queueReleasedBy === undefined &&
                 current.queueReleasedForFailure === undefined &&
