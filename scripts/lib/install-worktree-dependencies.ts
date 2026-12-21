@@ -21,7 +21,11 @@ export const INSTALL_BUSY_RETRIES = 1;
  * package.json last, so the rerun only adds missing files. EPERM and access denied also mean real
  * permission errors, so they end setup at once.
  */
-export const isBusyFileFailure = (output: string) => /\(os error 32\)|\bEBUSY\b/.test(output);
+export const isBusyFileFailure = (output: string, windows = windowsSetupHost) =>
+  /\bEBUSY: resource busy or locked, (?:copyfile|link|mkdir|open|rename|rmdir|symlink|unlink) '/.test(
+    output,
+  ) ||
+  (windows && /\bfailed to import "[^"\r\n]+" to "[^"\r\n]+": .*\(os error 32\)/.test(output));
 
 const GIT_OUTPUT_LIMIT = 8 * 1024 * 1024;
 const git = (cwd: string, ...args: string[]) =>

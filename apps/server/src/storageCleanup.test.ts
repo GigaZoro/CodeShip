@@ -3079,6 +3079,7 @@ describe("owned setup output", () => {
     "a build cache added after setup",
     "a hangup during install",
     "a busy install file",
+    "a busy file during an in-place install",
     "a busy install file on every attempt",
     "a failed install",
   ] as const;
@@ -3120,6 +3121,7 @@ describe("owned setup output", () => {
       "a build cache added after setup",
       "a reused setup owner pid",
       "a busy install file",
+      "a busy file during an in-place install",
       "a busy install file on every attempt",
       "a failed install",
     ];
@@ -3223,7 +3225,11 @@ describe("owned setup output", () => {
           if (!isWindowsHost) yield* fs.writeFileString(mainEnv, "example-main-value");
           if (scenario === "a real dotenv file")
             yield* fs.writeFileString(worktreeEnv, "local-value");
-          if (scenario === "a dirty install input" || scenario === "two in-place reruns")
+          const dirtyInstallInput =
+            scenario === "a dirty install input" ||
+            scenario === "a busy file during an in-place install" ||
+            scenario === "two in-place reruns";
+          if (dirtyInstallInput)
             yield* fs.writeFileString(
               NodePath.join(worktree, ".pnpmfile.cjs"),
               "use live checkout",
@@ -3244,8 +3250,9 @@ if (process.env.T3_TEST_HANG_INSTALL) {
   setInterval(() => {}, 60_000);
   await new Promise(() => {});
 }
-const inWindowsStage = process.platform === "win32" && process.cwd().includes(path.sep + "setup-stage" + path.sep);
-fs.appendFileSync(process.env.T3_TEST_INSTALL_LOG, (inWindowsStage ? "stage" : "install") + "\n");
+const inStage = process.cwd().includes(path.sep + "setup-stage" + path.sep);
+const inWindowsStage = process.platform === "win32" && inStage;
+fs.appendFileSync(process.env.T3_TEST_INSTALL_LOG, (inStage ? "stage" : "install") + "\n");
 if (!inWindowsStage && process.env.T3_TEST_FAIL_FALLBACK) throw new Error("failed fallback");
 if (inWindowsStage && process.env.T3_TEST_SETUP_PID) {
   fs.writeFileSync("owner-sentinel.txt", "keep");
@@ -3320,23 +3327,26 @@ fs.writeFileSync("node_modules/seen-inputs.json", JSON.stringify(Object.fromEntr
           const failStage = scenario === "a failed private install";
           const stageStream =
             scenario === "unverifiable staged setup output" || failFallback || failStage;
-          const busyFile =
-            'failed to import "store/files/01/ab" to "node_modules/.pnpm/example/node_modules/example/index.js": The process cannot access the file because it is being used by another process. (os error 32)';
-          const installFailure = (
-            {
-              "a busy install file": { text: busyFile, runs: 1 },
-              "a busy install file on every attempt": { text: busyFile, runs: Infinity },
-              "a failed install": {
-                text: "ERR_PNPM_FETCH_404  GET example: Not Found - 404",
-                runs: 1,
-              },
-            } as Partial<Record<(typeof scenarios)[number], { text: string; runs: number }>>
-          )[scenario];
-          const reruns =
-            installFailure?.text === busyFile
-              ? Math.min(installFailure.runs, INSTALL_BUSY_RETRIES)
-              : 0;
-          const failInstall = installFailure !== undefined && installFailure.runs > reruns;
+          const busyFile = isWindowsHost
+            ? 'failed to import "store/files/01/ab" to "node_modules/.pnpm/example/node_modules/example/index.js": The process cannot access the file because it is being used by another process. (os error 32)'
+            : "EBUSY: resource busy or locked, open 'node_modules/.pnpm/example/node_modules/example/index.js'";
+          const busyOnce = { text: busyFile, failures: 1, reruns: 1 };
+          const installFailures: Partial<Record<(typeof scenarios)[number], typeof busyOnce>> = {
+            "a busy install file": busyOnce,
+            "a busy file during an in-place install": busyOnce,
+            "a busy install file on every attempt": {
+              text: busyFile,
+              failures: Infinity,
+              reruns: INSTALL_BUSY_RETRIES,
+            },
+            "a failed install": {
+              text: "getaddrinfo EBUSY registry.npmjs.org",
+              failures: 1,
+              reruns: 0,
+            },
+          };
+          const installFailure = installFailures[scenario];
+          const failInstall = installFailure && installFailure.failures > installFailure.reruns;
           const retryStep = "Installing dependencies again after a file was in use.\n";
           const outsidePnpmfile = scenario === "a staged pnpmfile outside the checkout";
           const outsideConfig = NodePath.join(fixturePackageManager, "outside.cjs");
@@ -3357,7 +3367,7 @@ fs.writeFileSync("node_modules/seen-inputs.json", JSON.stringify(Object.fromEntr
             T3_TEST_HANG_INSTALL: "",
             T3_TEST_BUSY_FILE: busyFile,
             T3_TEST_INSTALL_FAILURE: installFailure?.text ?? "",
-            T3_TEST_INSTALL_FAILURES: String(installFailure?.runs ?? 0),
+            T3_TEST_INSTALL_FAILURES: String(installFailure?.failures ?? 0),
             T3_TEST_VP: fixturePackageManager,
             T3_TEST_STORE: isWindowsHost ? fixturePackageManager : "",
             T3CODE_PROJECT_ROOT: repo,
@@ -3534,8 +3544,9 @@ fs.writeFileSync("node_modules/seen-inputs.json", JSON.stringify(Object.fromEntr
             !race && !failFallback && !failStage && !failInstall,
           );
           if (installFailure) {
+            const { reruns } = installFailure;
             expect(yield* fs.readFileString(installLog)).toBe(
-              (isWindowsHost ? "stage\n" : "install\n").repeat(1 + reruns),
+              (dirtyInstallInput ? "install\n" : "stage\n").repeat(1 + reruns),
             );
             expect(setup.output.split(retryStep).length - 1).toBe(reruns);
             if (failInstall) {
@@ -3616,9 +3627,8 @@ fs.writeFileSync("node_modules/seen-inputs.json", JSON.stringify(Object.fromEntr
             outsidePnpmfile ||
             stageStream ||
             interruptedInstall ||
-            scenario === "two in-place reruns" ||
-            scenario === "a real dotenv file" ||
-            scenario === "a dirty install input";
+            dirtyInstallInput ||
+            scenario === "a real dotenv file";
           expect(yield* fs.exists(proof)).toBe(!race && (!inPlace || isWindowsHost));
           const expectLocalReceipt = () =>
             Effect.gen(function* () {
@@ -3640,10 +3650,16 @@ fs.writeFileSync("node_modules/seen-inputs.json", JSON.stringify(Object.fromEntr
             ]);
             expect(state.pnpmfiles).toEqual([NodePath.join(worktree, ".pnpmfile.cjs")]);
           }
-          if (scenario === "a dirty install input")
+          if (dirtyInstallInput) {
             expect(
               yield* fs.readFileString(NodePath.join(worktree, "node_modules/seen-input.cjs")),
             ).toBe("use live checkout");
+            expect(yield* fs.exists(NodePath.join(worktree, ".t3/setup-install-in-place"))).toBe(
+              false,
+            );
+            expect(yield* fs.exists(failed)).toBe(false);
+            if (!isWindowsHost) expect(yield* fs.readFileString(done)).toBe("");
+          }
           if (!race && !isWindowsHost)
             expect(yield* fs.readFileString(worktreeEnv)).toBe(
               scenario === "a real dotenv file" ? "local-value" : "example-main-value",
