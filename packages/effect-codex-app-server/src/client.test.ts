@@ -268,6 +268,167 @@ it.layer(NodeServices.layer)("effect-codex-app-server client", (it) => {
       assert.equal(yield* handle.exitCode, 0);
     }),
   );
+
+  it.effect(
+    "preserves Codex 0.179.0 thread/start isolation fields without altering ordinary starts",
+    () =>
+      Effect.gen(function* () {
+        const { stdio, input, output } = yield* makeInMemoryStdio();
+        const client = yield* CodexClient.make(stdio);
+        const sent: Array<{
+          readonly id: number;
+          readonly method: string;
+          readonly params: unknown;
+        }> = [];
+
+        const sendReply = (id: number, result: unknown) =>
+          Queue.offer(input, new TextEncoder().encode(`${JSON.stringify({ id, result })}\n`));
+
+        const responder = yield* Effect.gen(function* () {
+          for (let index = 0; index < 2; index += 1) {
+            const raw = yield* Queue.take(output);
+            const frame = JSON.parse(raw) as {
+              readonly id: number;
+              readonly method: string;
+              readonly params: Record<string, unknown>;
+            };
+            sent.push(frame);
+            if (index === 0) {
+              yield* sendReply(frame.id, {
+                isolatedDynamicTools: true,
+                model: "gpt-5.4",
+                modelProvider: "openai",
+                serviceTier: null,
+                disabledPluginIds: [],
+                cwd: "/tmp/review-workspace",
+                runtimeWorkspaceRoots: [],
+                instructionSources: [],
+                approvalPolicy: "untrusted",
+                approvalsReviewer: "user",
+                sandbox: { type: "readOnly", networkAccess: false },
+                activePermissionProfile: null,
+                reasoningEffort: null,
+                multiAgentMode: "explicitRequestOnly",
+                thread: {
+                  id: "thread-isolated",
+                  environments: [],
+                  sessionId: "session-isolated",
+                  forkedFromId: null,
+                  parentThreadId: null,
+                  preview: "",
+                  ephemeral: true,
+                  modelProvider: "openai",
+                  model: "gpt-5.4",
+                  reasoningEffort: null,
+                  createdAt: 1,
+                  updatedAt: 1,
+                  status: { type: "idle" },
+                  cwd: "/tmp/review-workspace",
+                  cliVersion: "0.179.0",
+                  source: "vscode",
+                  projectId: null,
+                  turns: [],
+                },
+              });
+            } else {
+              yield* sendReply(frame.id, {
+                model: "gpt-5.4",
+                modelProvider: "openai",
+                serviceTier: null,
+                cwd: "/tmp/ordinary",
+                instructionSources: ["/tmp/ordinary/AGENTS.md"],
+                approvalPolicy: "on-request",
+                approvalsReviewer: "user",
+                sandbox: { type: "dangerFullAccess" },
+                reasoningEffort: null,
+                thread: {
+                  id: "thread-ordinary",
+                  sessionId: "session-ordinary",
+                  forkedFromId: null,
+                  parentThreadId: null,
+                  preview: "",
+                  ephemeral: false,
+                  modelProvider: "openai",
+                  model: "gpt-5.4",
+                  reasoningEffort: null,
+                  createdAt: 1,
+                  updatedAt: 1,
+                  status: { type: "idle" },
+                  cwd: "/tmp/ordinary",
+                  cliVersion: "0.172.0",
+                  source: "vscode",
+                  projectId: null,
+                  turns: [],
+                },
+              });
+            }
+          }
+        }).pipe(Effect.forkScoped);
+
+        const isolatedResponse = yield* client.request("thread/start", {
+          ephemeral: true,
+          isolatedDynamicTools: true,
+          baseInstructions: "Review only assigned material.",
+          developerInstructions: "Use only read_material.",
+          environments: [],
+          runtimeWorkspaceRoots: [],
+          cwd: "/tmp/review-workspace",
+          model: "gpt-5.4",
+          sandbox: "read-only",
+          approvalPolicy: "untrusted",
+          approvalsReviewer: "user",
+          dynamicTools: [
+            {
+              type: "function",
+              name: "read_material",
+              description: "Read assigned material.",
+              inputSchema: {
+                type: "object",
+                properties: { handle: { type: "string" } },
+                required: ["handle"],
+              },
+            },
+          ],
+        });
+        const ordinaryResponse = yield* client.request("thread/start", {
+          cwd: "/tmp/ordinary",
+          model: "gpt-5.4",
+        });
+        yield* Fiber.join(responder);
+
+        assert.deepInclude(sent[0]?.params, {
+          ephemeral: true,
+          isolatedDynamicTools: true,
+          baseInstructions: "Review only assigned material.",
+          developerInstructions: "Use only read_material.",
+          environments: [],
+          runtimeWorkspaceRoots: [],
+          sandbox: "read-only",
+        });
+        assert.deepEqual(
+          (
+            sent[0]?.params as
+              | { readonly dynamicTools?: ReadonlyArray<{ readonly name: string }> }
+              | undefined
+          )?.dynamicTools?.map((tool) => tool.name),
+          ["read_material"],
+        );
+        assert.equal(isolatedResponse.isolatedDynamicTools, true);
+        assert.deepEqual(isolatedResponse.runtimeWorkspaceRoots, []);
+        assert.deepEqual(isolatedResponse.instructionSources, []);
+        assert.isNull(isolatedResponse.activePermissionProfile);
+        assert.equal(isolatedResponse.multiAgentMode, "explicitRequestOnly");
+        assert.deepEqual(isolatedResponse.thread.environments, []);
+
+        assert.notProperty(sent[1]?.params, "isolatedDynamicTools");
+        assert.notProperty(sent[1]?.params, "dynamicTools");
+        assert.notProperty(sent[1]?.params, "environments");
+        assert.notProperty(sent[1]?.params, "runtimeWorkspaceRoots");
+        assert.isUndefined(ordinaryResponse.isolatedDynamicTools);
+        assert.isUndefined(ordinaryResponse.thread.environments);
+        assert.isUndefined(ordinaryResponse.runtimeWorkspaceRoots);
+      }),
+  );
 });
 
 it.live("reports the stderr error when the process exits before initialize", () =>

@@ -14,6 +14,7 @@ import {
   ThreadId,
   TurnItemId,
 } from "@t3tools/contracts/baseSchemas";
+import { ChatAttachmentId, ChatFileAttachment } from "@t3tools/contracts/chatAttachment";
 import type { ModelSelection } from "@t3tools/contracts/modelSelection";
 import {
   AUTHENTICATION_FAILED_FAILURE_CODE,
@@ -79,6 +80,7 @@ import { layerHeldProcessGroups, signalSpawnedGroup } from "@t3tools/shared/proc
 import { makeSleepingHost } from "@t3tools/shared/testing/hostSleep";
 
 import packageJson from "../../../package.json" with { type: "json" };
+import * as McpProviderSession from "@t3tools/provider-core/server/mcpSession";
 import * as McpProviderSessions from "@t3tools/provider-core/server/McpProviderSessions";
 import * as ProviderEventLoggers from "@t3tools/provider-core/server/ProviderEventLoggers";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
@@ -93,6 +95,7 @@ import * as PortScanner from "../../preview/PortScanner.ts";
 import { resolveProviderCompatibility } from "../../provider/providerCompatibility.ts";
 import * as CodexAdapterV2 from "./CodexAdapterV2.ts";
 import * as ProjectionStore from "../ProjectionStore.ts";
+import * as ReviewAssignmentRegistry from "../../mcp/ReviewAssignmentRegistry.ts";
 import { compactionDelegatedTasksNote } from "../RestartBackgroundNote.ts";
 import type { DetachedStdioHandle } from "../../sessionHost/DetachedStdioHandle.ts";
 import * as SessionHostService from "../../sessionHost/SessionHostService.ts";
@@ -17247,4 +17250,1081 @@ describe("CodexAdapterV2 item ordinals after a takeover", () => {
       [["0", pending]],
     );
   });
+});
+
+describe("CodexAdapterV2 restricted review isolation", () => {
+  const reviewCwd = "/tmp/t3-codex-review-isolated";
+  const reviewHandle = "assignment-codex-1";
+  const isReviewRefusal = Schema.is(McpProviderSession.ReviewAssignmentRefusedError);
+  const reviewRefusalIn = (
+    error: unknown,
+  ): McpProviderSession.ReviewAssignmentRefusedError | undefined => {
+    for (let current = error; Predicate.isObject(current); current = current.cause) {
+      if (isReviewRefusal(current)) return current;
+    }
+    return undefined;
+  };
+
+  interface SyntheticCodexPeerOptions {
+    readonly threadStartResult?:
+      | Record<string, unknown>
+      | ((params: unknown) => Record<string, unknown>);
+    readonly threadStartError?: { readonly code: number; readonly message: string };
+    readonly mcpServersResult?: Record<string, unknown>;
+    readonly mcpServersError?: { readonly code: number; readonly message: string };
+    readonly hooksResult?: Record<string, unknown>;
+    readonly hooksError?: { readonly code: number; readonly message: string };
+    readonly installedAppsResult?: Record<string, unknown>;
+    readonly installedAppsError?: { readonly code: number; readonly message: string };
+  }
+
+  const makeCleanIsolatedThreadStartResult = (cwd = reviewCwd): Record<string, unknown> => ({
+    isolatedDynamicTools: true,
+    model: "gpt-5.4",
+    modelProvider: "openai",
+    serviceTier: null,
+    disabledPluginIds: [],
+    cwd,
+    runtimeWorkspaceRoots: [],
+    instructionSources: [],
+    approvalPolicy: "untrusted",
+    approvalsReviewer: "user",
+    sandbox: { type: "readOnly", networkAccess: false },
+    activePermissionProfile: null,
+    reasoningEffort: null,
+    multiAgentMode: "explicitRequestOnly",
+    thread: {
+      id: "native-codex-restricted-1",
+      environments: [],
+      sessionId: "session-codex-restricted-1",
+      forkedFromId: null,
+      parentThreadId: null,
+      preview: "",
+      ephemeral: true,
+      modelProvider: "openai",
+      model: "gpt-5.4",
+      reasoningEffort: null,
+      createdAt: 1_776_643_200,
+      updatedAt: 1_776_643_200,
+      status: { type: "idle" },
+      path: null,
+      cwd,
+      cliVersion: "0.179.0",
+      source: "vscode",
+      projectId: null,
+      turns: [],
+    },
+  });
+
+  const makeSyntheticCodexReviewHarness = (peerOptions: SyntheticCodexPeerOptions = {}) =>
+    Effect.gen(function* () {
+      const requests: Array<{ readonly method: string; readonly params: unknown }> = [];
+      const incoming = yield* Queue.unbounded<Uint8Array, Cause.Done>();
+      const clientResponses = yield* Queue.unbounded<Record<string, unknown>>();
+      const emit = (frame: unknown) =>
+        Queue.offer(incoming, new TextEncoder().encode(`${JSON.stringify(frame)}\n`));
+      const makeClient = () =>
+        CodexClient.make(
+          Stdio.make({
+            args: Effect.succeed([]),
+            stdin: Stream.fromQueue(incoming),
+            stdout: () =>
+              Sink.forEach((chunk: string | Uint8Array) =>
+                Effect.gen(function* () {
+                  const frame = JSON.parse(
+                    typeof chunk === "string" ? chunk : new TextDecoder().decode(chunk),
+                  ) as {
+                    readonly id?: number;
+                    readonly method?: string;
+                    readonly params?: unknown;
+                    readonly result?: unknown;
+                    readonly error?: unknown;
+                  };
+                  if (frame.method === undefined) {
+                    yield* Queue.offer(clientResponses, frame as Record<string, unknown>);
+                    return;
+                  }
+                  if (frame.id === undefined) return;
+                  requests.push({ method: frame.method, params: frame.params });
+                  const reply = (result: unknown) => emit({ id: frame.id, result });
+                  const replyError = (error: { readonly code: number; readonly message: string }) =>
+                    emit({ id: frame.id, error });
+                  switch (frame.method) {
+                    case "initialize":
+                      yield* reply({
+                        userAgent: "codex-test/0.179.0",
+                        codexHome: "/tmp/synthetic-codex-home",
+                        platformFamily: "unix",
+                        platformOs: "macos",
+                      });
+                      return;
+                    case "config/read":
+                      yield* reply({ config: {}, origins: {} });
+                      return;
+                    case "thread/start":
+                      if (peerOptions.threadStartError !== undefined) {
+                        yield* replyError(peerOptions.threadStartError);
+                        return;
+                      }
+                      yield* reply(
+                        typeof peerOptions.threadStartResult === "function"
+                          ? peerOptions.threadStartResult(frame.params)
+                          : (peerOptions.threadStartResult ?? makeCleanIsolatedThreadStartResult()),
+                      );
+                      return;
+                    case "mcpServerStatus/list":
+                      if (peerOptions.mcpServersError !== undefined) {
+                        yield* replyError(peerOptions.mcpServersError);
+                        return;
+                      }
+                      yield* reply(peerOptions.mcpServersResult ?? { data: [], nextCursor: null });
+                      return;
+                    case "hooks/list":
+                      if (peerOptions.hooksError !== undefined) {
+                        yield* replyError(peerOptions.hooksError);
+                        return;
+                      }
+                      yield* reply(
+                        peerOptions.hooksResult ?? {
+                          data: [{ cwd: reviewCwd, hooks: [], warnings: [], errors: [] }],
+                        },
+                      );
+                      return;
+                    case "app/installed":
+                      if (peerOptions.installedAppsError !== undefined) {
+                        yield* replyError(peerOptions.installedAppsError);
+                        return;
+                      }
+                      yield* reply(peerOptions.installedAppsResult ?? { apps: [] });
+                      return;
+                    case "thread/unsubscribe":
+                      yield* reply({ status: "unsubscribed" });
+                      return;
+                    case "turn/start":
+                      yield* reply({
+                        turn: makeCodexReplayTurn({ id: "turn-unexpected", status: "inProgress" }),
+                      });
+                      return;
+                    default:
+                      yield* replyError({
+                        code: -32601,
+                        message: `Unexpected method ${frame.method}`,
+                      });
+                  }
+                }),
+              ),
+            stderr: () => Sink.drain,
+          }),
+          {},
+        );
+
+      const adapter = yield* CodexAdapterV2.makeCodexAdapterV2({
+        instanceId: CodexAdapterV2.CODEX_DEFAULT_INSTANCE_ID,
+        settings: DEFAULT_CODEX_SETTINGS,
+        environment: {},
+        clientFactory: { open: () => makeClient() },
+        digest: yield* Digest.Digest,
+        fileSystem: yield* FileSystem.FileSystem,
+        idAllocator: yield* IdAllocator.IdAllocatorV2,
+        serverConfig: yield* ProviderReplayHarness.makeReplayServerConfig(
+          "codex-restricted-review",
+        ).pipe(Effect.orDie),
+      });
+
+      const threadId = ThreadId.make("thread-codex-restricted-review");
+      const providerSessionId = ProviderSessionId.make("provider-session-codex-restricted");
+      const restrictedPolicy = ProviderAdapter.ProviderAdapterV2RuntimePolicy.make({
+        runtimeMode: "approval-required",
+        interactionMode: "default",
+        cwd: reviewCwd,
+        reviewAssignment: { handle: reviewHandle },
+      });
+      const mcpSessions = yield* McpProviderSessions.McpProviderSessions;
+      const setReviewSession = (handle = reviewHandle, cwd = reviewCwd) =>
+        mcpSessions.set({
+          environmentId: EnvironmentId.make("environment-codex-review"),
+          threadId,
+          providerSessionId,
+          providerInstanceId: CodexAdapterV2.CODEX_DEFAULT_INSTANCE_ID,
+          endpoint: "http://127.0.0.1:43123/mcp/review-assignment",
+          authorizationHeader: "Bearer review-token",
+          browserToolsAvailable: false,
+          reviewAssignment: {
+            handle,
+            cwd,
+            attest: () => Effect.void,
+          },
+        });
+
+      return {
+        adapter,
+        threadId,
+        providerSessionId,
+        restrictedPolicy,
+        requests,
+        emit,
+        clientResponses,
+        mcpSessions,
+        setReviewSession,
+      };
+    });
+
+  const provideTestServices = <A, E, R>(effect: Effect.Effect<A, E, R>) =>
+    effect.pipe(
+      Effect.provide(
+        Layer.mergeAll(
+          IdAllocator.layer,
+          McpProviderSessions.layer,
+          NodeServices.layer,
+          NodeCrypto.layer,
+        ),
+      ),
+    );
+
+  it.effect(
+    "preserves Codex 0.179.0 isolation params for restricted review and still fails closed without tool/context inventory",
+    () =>
+      Effect.gen(function* () {
+        const harness = yield* makeSyntheticCodexReviewHarness();
+        yield* harness.setReviewSession();
+        const runtime = yield* harness.adapter.openSession({
+          threadId: harness.threadId,
+          providerSessionId: harness.providerSessionId,
+          modelSelection: CODEX_TEST_MODEL_SELECTION,
+          runtimePolicy: harness.restrictedPolicy,
+        });
+
+        const refused = yield* runtime
+          .ensureThread({
+            threadId: harness.threadId,
+            modelSelection: CODEX_TEST_MODEL_SELECTION,
+            runtimePolicy: harness.restrictedPolicy,
+          })
+          .pipe(Effect.flip);
+
+        const refusal = reviewRefusalIn(refused);
+        assert.isDefined(refusal);
+        assert.include(refusal!.reason, "effective tool or context inventory");
+        assert.deepInclude(makeProviderFailure({ cause: refused }), {
+          code: "restricted_review_refused",
+          retryable: false,
+        });
+
+        const startRequest = harness.requests.find((entry) => entry.method === "thread/start");
+        assert.isDefined(startRequest);
+        assert.deepInclude(startRequest!.params, {
+          ephemeral: true,
+          isolatedDynamicTools: true,
+          environments: [],
+          runtimeWorkspaceRoots: [],
+          cwd: reviewCwd,
+          model: "gpt-5.4",
+          sandbox: "read-only",
+          approvalPolicy: "untrusted",
+          approvalsReviewer: "user",
+        });
+        assert.isString(
+          (startRequest!.params as { readonly baseInstructions?: unknown }).baseInstructions,
+        );
+        assert.isString(
+          (startRequest!.params as { readonly developerInstructions?: unknown })
+            .developerInstructions,
+        );
+        assert.notProperty(startRequest!.params, "config");
+        assert.deepEqual(
+          (
+            startRequest!.params as {
+              readonly dynamicTools?: ReadonlyArray<{
+                readonly name: string;
+                readonly type: string;
+              }>;
+            }
+          ).dynamicTools?.map((tool) => ({ type: tool.type, name: tool.name })),
+          [{ type: "function", name: McpProviderSession.REVIEW_ASSIGNMENT_TOOL }],
+        );
+        assert.isTrue(harness.requests.some((entry) => entry.method === "thread/unsubscribe"));
+        assert.isFalse(harness.requests.some((entry) => entry.method === "turn/start"));
+      }).pipe(provideTestServices),
+  );
+
+  const deniedSurfaceCases: ReadonlyArray<readonly [string, SyntheticCodexPeerOptions, string]> = [
+    [
+      "omitted isolatedDynamicTools (unsupported protocol)",
+      {
+        threadStartResult: (() => {
+          const { isolatedDynamicTools: _omitted, ...rest } = makeCleanIsolatedThreadStartResult();
+          return rest;
+        })(),
+      },
+      "did not apply isolatedDynamicTools",
+    ],
+    [
+      "isolatedDynamicTools false",
+      {
+        threadStartResult: {
+          ...makeCleanIsolatedThreadStartResult(),
+          isolatedDynamicTools: false,
+        },
+      },
+      "did not apply isolatedDynamicTools",
+    ],
+    [
+      "non-ephemeral thread",
+      {
+        threadStartResult: {
+          ...makeCleanIsolatedThreadStartResult(),
+          thread: {
+            ...(makeCleanIsolatedThreadStartResult().thread as Record<string, unknown>),
+            ephemeral: false,
+          },
+        },
+      },
+      "not ephemeral",
+    ],
+    [
+      "pre-existing turns",
+      {
+        threadStartResult: {
+          ...makeCleanIsolatedThreadStartResult(),
+          thread: {
+            ...(makeCleanIsolatedThreadStartResult().thread as Record<string, unknown>),
+            turns: [{ id: "turn-existing", status: "completed", items: [] }],
+          },
+        },
+      },
+      "already contains turns",
+    ],
+    [
+      "missing thread environments",
+      {
+        threadStartResult: {
+          ...makeCleanIsolatedThreadStartResult(),
+          thread: {
+            ...(makeCleanIsolatedThreadStartResult().thread as Record<string, unknown>),
+            environments: null,
+          },
+        },
+      },
+      "did not report thread environments",
+    ],
+    [
+      "attached thread environment",
+      {
+        threadStartResult: {
+          ...makeCleanIsolatedThreadStartResult(),
+          thread: {
+            ...(makeCleanIsolatedThreadStartResult().thread as Record<string, unknown>),
+            environments: [
+              { environmentId: "local", cwd: reviewCwd, runtimeWorkspaceRoots: [reviewCwd] },
+            ],
+          },
+        },
+      },
+      "attached environments",
+    ],
+    [
+      "attached runtime workspace roots",
+      {
+        threadStartResult: {
+          ...makeCleanIsolatedThreadStartResult(),
+          runtimeWorkspaceRoots: [reviewCwd],
+        },
+      },
+      "attached workspace roots",
+    ],
+    [
+      "loaded instruction files",
+      {
+        threadStartResult: {
+          ...makeCleanIsolatedThreadStartResult(),
+          instructionSources: ["/home/user/.codex/AGENTS.md"],
+        },
+      },
+      "loaded instruction files",
+    ],
+    [
+      "writable sandbox",
+      {
+        threadStartResult: {
+          ...makeCleanIsolatedThreadStartResult(),
+          sandbox: {
+            type: "workspaceWrite",
+            writableRoots: [],
+            networkAccess: false,
+            excludeTmpdirEnvVar: false,
+            excludeSlashTmp: false,
+          },
+        },
+      },
+      "not read-only without network access",
+    ],
+    [
+      "read-only sandbox with network access",
+      {
+        threadStartResult: {
+          ...makeCleanIsolatedThreadStartResult(),
+          sandbox: { type: "readOnly", networkAccess: true },
+        },
+      },
+      "not read-only without network access",
+    ],
+    [
+      "active permission profile",
+      {
+        threadStartResult: {
+          ...makeCleanIsolatedThreadStartResult(),
+          activePermissionProfile: { id: ":workspace", extends: null },
+        },
+      },
+      "permission profile",
+    ],
+    [
+      "mismatched cwd",
+      {
+        threadStartResult: {
+          ...makeCleanIsolatedThreadStartResult(),
+          cwd: "/workspace/repo",
+        },
+      },
+      "working directory is not isolated",
+    ],
+    [
+      "mismatched model",
+      {
+        threadStartResult: {
+          ...makeCleanIsolatedThreadStartResult(),
+          model: "gpt-other",
+        },
+      },
+      "requested model",
+    ],
+    [
+      "connected MCP server",
+      {
+        mcpServersResult: {
+          data: [
+            {
+              name: "t3-code",
+              runtimeStatus: "connected",
+              pluginId: null,
+              httpOrigin: null,
+              serverInfo: null,
+              serverCapabilities: null,
+              toolListMeta: null,
+              tools: {},
+              toolsError: null,
+              resources: [],
+              resourceTemplates: [],
+              authStatus: "unsupported",
+            },
+          ],
+          nextCursor: null,
+        },
+      },
+      "MCP servers are connected",
+    ],
+    [
+      "paginated MCP server inventory",
+      {
+        mcpServersResult: { data: [], nextCursor: "page-2" },
+      },
+      "MCP servers are connected",
+    ],
+    [
+      "loaded hook",
+      {
+        hooksResult: {
+          data: [
+            {
+              cwd: reviewCwd,
+              hooks: [
+                {
+                  currentHash: "sha256:synthetic",
+                  displayOrder: 0,
+                  enabled: true,
+                  eventName: "preToolUse",
+                  handlerType: "command",
+                  isManaged: false,
+                  key: "hook-1",
+                  source: "user",
+                  sourcePath: "/home/user/.codex/hooks.json",
+                  matcher: ".*",
+                  command: "echo hi",
+                  timeoutSec: 30,
+                  trustStatus: "trusted",
+                },
+              ],
+              warnings: [],
+              errors: [],
+            },
+          ],
+        },
+      },
+      "hooks are loaded",
+    ],
+    [
+      "enabled connector app",
+      {
+        installedAppsResult: {
+          apps: [{ id: "app-1", runtimeName: "GitHub", enabled: true, callable: false }],
+        },
+      },
+      "apps or connectors are enabled",
+    ],
+    [
+      "rejected thread/start",
+      {
+        threadStartError: { code: -32600, message: "isolatedDynamicTools unsupported" },
+      },
+      "rejected isolatedDynamicTools",
+    ],
+    [
+      "unsupported mcpServerStatus/list RPC",
+      {
+        mcpServersError: { code: -32601, message: "Method not found" },
+      },
+      "did not report thread MCP servers",
+    ],
+  ];
+
+  it.effect.each(deniedSurfaceCases)(
+    "refuses restricted Codex thread when peer reports %s before any turn",
+    ([, peerOptions, expectedReason]) =>
+      Effect.gen(function* () {
+        const harness = yield* makeSyntheticCodexReviewHarness(peerOptions);
+        yield* harness.setReviewSession();
+        const runtime = yield* harness.adapter.openSession({
+          threadId: harness.threadId,
+          providerSessionId: harness.providerSessionId,
+          modelSelection: CODEX_TEST_MODEL_SELECTION,
+          runtimePolicy: harness.restrictedPolicy,
+        });
+
+        const refused = yield* runtime
+          .ensureThread({
+            threadId: harness.threadId,
+            modelSelection: CODEX_TEST_MODEL_SELECTION,
+            runtimePolicy: harness.restrictedPolicy,
+          })
+          .pipe(Effect.flip);
+
+        const refusal = reviewRefusalIn(refused);
+        assert.isDefined(refusal);
+        assert.include(refusal!.reason, expectedReason);
+        assert.isFalse(harness.requests.some((entry) => entry.method === "turn/start"));
+        if (peerOptions.threadStartError === undefined) {
+          assert.isTrue(harness.requests.some((entry) => entry.method === "thread/unsubscribe"));
+        }
+      }).pipe(provideTestServices),
+  );
+
+  it.effect(
+    "refuses mismatched policies, disallowed turn shapes, and resume/fork/steer/rollback before RPC",
+    () =>
+      Effect.gen(function* () {
+        const harness = yield* makeSyntheticCodexReviewHarness();
+        const now = yield* DateTime.now;
+        const idAllocator = yield* IdAllocator.IdAllocatorV2;
+
+        const adoptRefused = yield* harness.adapter
+          .openSession({
+            threadId: harness.threadId,
+            providerSessionId: harness.providerSessionId,
+            modelSelection: CODEX_TEST_MODEL_SELECTION,
+            runtimePolicy: harness.restrictedPolicy,
+            adoptRunningProcess: true,
+          })
+          .pipe(Effect.flip);
+        assert.include(
+          reviewRefusalIn(adoptRefused)?.reason ?? "",
+          "adopt a running provider process",
+        );
+
+        const runtime = yield* harness.adapter.openSession({
+          threadId: harness.threadId,
+          providerSessionId: harness.providerSessionId,
+          modelSelection: CODEX_TEST_MODEL_SELECTION,
+          runtimePolicy: harness.restrictedPolicy,
+        });
+
+        const missingSession = yield* runtime
+          .ensureThread({
+            threadId: harness.threadId,
+            modelSelection: CODEX_TEST_MODEL_SELECTION,
+            runtimePolicy: harness.restrictedPolicy,
+          })
+          .pipe(Effect.flip);
+        assert.include(reviewRefusalIn(missingSession)?.reason ?? "", "no review-only MCP session");
+
+        yield* harness.setReviewSession("other-assignment");
+        const mismatchedHandle = yield* runtime
+          .ensureThread({
+            threadId: harness.threadId,
+            modelSelection: CODEX_TEST_MODEL_SELECTION,
+            runtimePolicy: harness.restrictedPolicy,
+          })
+          .pipe(Effect.flip);
+        assert.include(reviewRefusalIn(mismatchedHandle)?.reason ?? "", "another assignment");
+
+        yield* harness.setReviewSession();
+        const fullAccessRefused = yield* runtime
+          .ensureThread({
+            threadId: harness.threadId,
+            modelSelection: CODEX_TEST_MODEL_SELECTION,
+            runtimePolicy: { ...harness.restrictedPolicy, runtimeMode: "full-access" },
+          })
+          .pipe(Effect.flip);
+        assert.include(reviewRefusalIn(fullAccessRefused)?.reason ?? "", "approval-required mode");
+
+        const providerThread: OrchestrationV2ProviderThread = {
+          id: idAllocator.derive.providerThread({
+            driver: CodexAdapterV2.CODEX_DRIVER_KIND,
+            nativeThreadId: "native-codex-preexisting",
+          }),
+          appThreadId: harness.threadId,
+          providerSessionId: harness.providerSessionId,
+          providerInstanceId: CodexAdapterV2.CODEX_DEFAULT_INSTANCE_ID,
+          driver: CodexAdapterV2.CODEX_DRIVER_KIND,
+          status: "idle",
+          nativeThreadRef: {
+            driver: CodexAdapterV2.CODEX_DRIVER_KIND,
+            nativeId: "native-codex-preexisting",
+            strength: "strong",
+          },
+          nativeConversationHeadRef: null,
+          ownerNodeId: null,
+          forkedFrom: null,
+          firstRunOrdinal: 1,
+          lastRunOrdinal: 1,
+          handoffIds: [],
+          createdAt: now,
+          updatedAt: now,
+        };
+        const baseTurn = {
+          ...makeCodexTestTurnInput({
+            threadId: harness.threadId,
+            providerThread,
+            now,
+            attemptId: RunAttemptId.make("attempt-codex-restricted-1"),
+            text: "Review the plan",
+          }),
+          runtimePolicy: harness.restrictedPolicy,
+        };
+
+        const attachmentRefused = yield* runtime
+          .startTurn({
+            ...baseTurn,
+            message: {
+              ...baseTurn.message,
+              attachments: [
+                ChatFileAttachment.make({
+                  type: "file",
+                  id: ChatAttachmentId.make("review-att"),
+                  name: "plan.md",
+                  mimeType: "text/markdown",
+                  sizeBytes: 128,
+                }),
+              ],
+            },
+          })
+          .pipe(Effect.flip);
+        assert.include(reviewRefusalIn(attachmentRefused)?.reason ?? "", "no attachments");
+
+        const directTurnRefused = yield* runtime.startTurn(baseTurn).pipe(Effect.flip);
+        assert.include(
+          reviewRefusalIn(directTurnRefused)?.reason ?? "",
+          "effective tool or context inventory",
+        );
+
+        const resumeRefused = yield* runtime
+          .resumeThread({
+            threadId: harness.threadId,
+            providerThread,
+            runtimePolicy: harness.restrictedPolicy,
+          })
+          .pipe(Effect.flip);
+        assert.include(reviewRefusalIn(resumeRefused)?.reason ?? "", "cannot resume");
+
+        const forkRefused = yield* runtime
+          .forkThread({
+            sourceProviderThread: providerThread,
+            targetThreadId: ThreadId.make("thread-codex-fork-target"),
+            runtimePolicy: harness.restrictedPolicy,
+          })
+          .pipe(Effect.flip);
+        assert.include(reviewRefusalIn(forkRefused)?.reason ?? "", "cannot fork");
+
+        const steerRefused = yield* runtime
+          .steerTurn({
+            threadId: harness.threadId,
+            runId: baseTurn.runId,
+            providerThread,
+            providerTurnId: idAllocator.derive.providerTurn({
+              driver: CodexAdapterV2.CODEX_DRIVER_KIND,
+              nativeTurnId: "turn-1",
+            }),
+            message: baseTurn.message,
+          })
+          .pipe(Effect.flip);
+        assert.include(reviewRefusalIn(steerRefused)?.reason ?? "", "steering");
+
+        const rollbackRefused = yield* runtime
+          .rollbackThread({
+            providerThread,
+            target: {
+              type: "thread_start",
+              checkpointId: CheckpointId.make("checkpoint-codex-restricted"),
+              appRunOrdinal: 0,
+            },
+            providerThreadTurns: [],
+          })
+          .pipe(Effect.flip);
+        assert.include(reviewRefusalIn(rollbackRefused)?.reason ?? "", "cannot roll back");
+
+        const compactRefused = yield* runtime.compactThread!(baseTurn).pipe(Effect.flip);
+        assert.include(reviewRefusalIn(compactRefused)?.reason ?? "", "cannot compact");
+
+        assert.deepEqual(harness.requests, []);
+      }).pipe(provideTestServices),
+  );
+
+  it.effect("refuses every unsupported policy and turn shape in restrictedCodexReview", () =>
+    Effect.gen(function* () {
+      const now = yield* DateTime.now;
+      const idAllocator = yield* IdAllocator.IdAllocatorV2;
+      const threadId = ThreadId.make("thread-codex-restricted-shapes");
+      const providerSessionId = ProviderSessionId.make("provider-session-codex-shapes");
+      const providerThread: OrchestrationV2ProviderThread = {
+        id: idAllocator.derive.providerThread({
+          driver: CodexAdapterV2.CODEX_DRIVER_KIND,
+          nativeThreadId: "native-codex-shapes",
+        }),
+        appThreadId: threadId,
+        providerSessionId,
+        providerInstanceId: CodexAdapterV2.CODEX_DEFAULT_INSTANCE_ID,
+        driver: CodexAdapterV2.CODEX_DRIVER_KIND,
+        status: "idle",
+        nativeThreadRef: {
+          driver: CodexAdapterV2.CODEX_DRIVER_KIND,
+          nativeId: "native-codex-shapes",
+          strength: "strong",
+        },
+        nativeConversationHeadRef: null,
+        ownerNodeId: null,
+        forkedFrom: null,
+        firstRunOrdinal: 1,
+        lastRunOrdinal: 1,
+        handoffIds: [],
+        createdAt: now,
+        updatedAt: now,
+      };
+      const restrictedPolicy = ProviderAdapter.ProviderAdapterV2RuntimePolicy.make({
+        runtimeMode: "approval-required",
+        interactionMode: "default",
+        cwd: reviewCwd,
+        reviewAssignment: { handle: reviewHandle },
+      });
+      const mcpSession: McpProviderSession.McpProviderSessionConfig = {
+        environmentId: EnvironmentId.make("environment-codex-shapes"),
+        threadId,
+        providerSessionId,
+        providerInstanceId: CodexAdapterV2.CODEX_DEFAULT_INSTANCE_ID,
+        endpoint: "http://127.0.0.1:43123/mcp/review-assignment",
+        authorizationHeader: "Bearer review-token",
+        browserToolsAvailable: false,
+        reviewAssignment: { handle: reviewHandle, cwd: reviewCwd, attest: () => Effect.void },
+      };
+      const baseTurn = {
+        ...makeCodexTestTurnInput({
+          threadId,
+          providerThread,
+          now,
+          attemptId: RunAttemptId.make("attempt-codex-shapes"),
+          text: "Review the plan",
+        }),
+        runtimePolicy: restrictedPolicy,
+      };
+
+      assert.isUndefined(
+        yield* CodexAdapterV2.restrictedCodexReview({
+          runtimePolicy: CODEX_TEST_RUNTIME_POLICY,
+          mcpSession: undefined,
+        }),
+      );
+
+      for (const [label, input, expected] of [
+        [
+          "session without declared policy",
+          { runtimePolicy: CODEX_TEST_RUNTIME_POLICY, mcpSession },
+          "does not declare",
+        ],
+        [
+          "policy/thread handle mismatch",
+          {
+            runtimePolicy: restrictedPolicy,
+            mcpSession,
+            turnInput: {
+              ...baseTurn,
+              appThread: { ...baseTurn.appThread, reviewAssignment: { handle: "other-handle" } },
+            },
+          },
+          "different assignments",
+        ],
+        [
+          "plan interaction mode",
+          { runtimePolicy: { ...restrictedPolicy, interactionMode: "plan" as const }, mcpSession },
+          "default interaction mode",
+        ],
+        [
+          "guest share",
+          { runtimePolicy: { ...restrictedPolicy, readOnlyGuestShare: true as const }, mcpSession },
+          "guest share",
+        ],
+        [
+          "extra workspace roots",
+          {
+            runtimePolicy: {
+              ...restrictedPolicy,
+              workspace: { folders: [], extraRoots: ["/workspace/extra"] },
+            },
+            mcpSession,
+          },
+          "extra workspace roots",
+        ],
+        [
+          "provider continuation",
+          {
+            runtimePolicy: restrictedPolicy,
+            mcpSession,
+            turnInput: {
+              ...baseTurn,
+              message: {
+                ...baseTurn.message,
+                createdBy: "agent" as const,
+                creationSource: "provider" as const,
+              },
+            },
+          },
+          "continue an interrupted turn",
+        ],
+        [
+          "auto mode instructions",
+          {
+            runtimePolicy: restrictedPolicy,
+            mcpSession,
+            turnInput: { ...baseTurn, autoModeInstructions: "Auto" },
+          },
+          "auto mode",
+        ],
+        [
+          "additional app context",
+          {
+            runtimePolicy: restrictedPolicy,
+            mcpSession,
+            turnInput: { ...baseTurn, appContext: [{ key: "extra", text: "note" }] },
+          },
+          "additional app context",
+        ],
+        [
+          "goal command",
+          {
+            runtimePolicy: restrictedPolicy,
+            mcpSession,
+            turnInput: { ...baseTurn, message: { ...baseTurn.message, text: "/goal ship it" } },
+          },
+          "goals are not supported",
+        ],
+      ] as const) {
+        const refused = yield* CodexAdapterV2.restrictedCodexReview(input).pipe(Effect.flip);
+        assert.include(refused.reason, expected, label);
+      }
+    }).pipe(provideTestServices),
+  );
+
+  it.effect("binds read_material dynamic tool calls strictly to an attested assignment", () =>
+    Effect.gen(function* () {
+      const registry = yield* ReviewAssignmentRegistry.ReviewAssignmentRegistry;
+      const owner = ThreadId.make("thread-codex-owner");
+      const threadId = ThreadId.make("thread-codex-dynamic-tool");
+      const pin = { handle: reviewHandle, path: "plan.md" } as const;
+      const receipts: Array<{ readonly runId: string; readonly sha256: string }> = [];
+      yield* registry.register({
+        handle: reviewHandle,
+        owner,
+        allowedReads: [pin],
+        read: async () => new TextEncoder().encode("# Plan\nStep 1\n"),
+        record: async (receipt) => {
+          receipts.push({ runId: receipt.runId, sha256: receipt.sha256 });
+        },
+      });
+      const session = yield* registry.openSession({
+        threadId,
+        handle: reviewHandle,
+        owner,
+        providerInstanceId: CodexAdapterV2.CODEX_DEFAULT_INSTANCE_ID,
+      });
+      const baseCall: CodexSchema.DynamicToolCallParams = {
+        threadId: "native-codex-restricted-1",
+        turnId: "turn-attested-1",
+        callId: "call-1",
+        namespace: null,
+        tool: McpProviderSession.REVIEW_ASSIGNMENT_TOOL,
+        arguments: pin,
+      };
+
+      const unattestedBinding = yield* CodexAdapterV2.handleRestrictedCodexDynamicToolCall(
+        { session, attestedTurnId: undefined },
+        baseCall,
+      );
+      const unattestedSession = yield* CodexAdapterV2.handleRestrictedCodexDynamicToolCall(
+        { session, attestedTurnId: "turn-attested-1" },
+        baseCall,
+      );
+      assert.isFalse(unattestedBinding.success);
+      assert.isFalse(unattestedSession.success);
+
+      const digest = McpProviderSession.reviewEvidenceDigest("synthetic");
+      yield* session.attest({
+        runId: "run-attested-1",
+        driver: "claudeAgent",
+        nativeAccount: digest,
+        model: "synthetic-model",
+        effort: null,
+        effectiveTools: [
+          `${McpProviderSession.REVIEW_ASSIGNMENT_MCP_SERVER}/${McpProviderSession.REVIEW_ASSIGNMENT_TOOL}`,
+        ],
+        mcpServers: [McpProviderSession.REVIEW_ASSIGNMENT_MCP_SERVER],
+        cwd: session.cwd,
+        instructionDigest: digest,
+        promptDigest: digest,
+      });
+
+      const binding: CodexAdapterV2.RestrictedCodexDynamicToolBinding = {
+        session,
+        attestedTurnId: "turn-attested-1",
+      };
+      const allowed = yield* CodexAdapterV2.handleRestrictedCodexDynamicToolCall(binding, baseCall);
+      assert.deepEqual(allowed, {
+        success: true,
+        contentItems: [{ type: "inputText", text: "# Plan\nStep 1\n" }],
+      });
+      assert.lengthOf(receipts, 1);
+      assert.equal(receipts[0]?.runId, "run-attested-1");
+
+      for (const deniedCall of [
+        { ...baseCall, turnId: "turn-other" },
+        { ...baseCall, namespace: "other" },
+        { ...baseCall, tool: "shell" },
+        { ...baseCall, arguments: { handle: "other-handle", path: "plan.md" } },
+        { ...baseCall, arguments: { handle: reviewHandle, path: "secret.txt" } },
+        { ...baseCall, arguments: "not-an-object" },
+      ] satisfies ReadonlyArray<CodexSchema.DynamicToolCallParams>) {
+        const denied = yield* CodexAdapterV2.handleRestrictedCodexDynamicToolCall(
+          binding,
+          deniedCall,
+        );
+        assert.deepEqual(denied, {
+          success: false,
+          contentItems: [{ type: "inputText", text: "Material read unavailable." }],
+        });
+      }
+      assert.lengthOf(receipts, 1);
+
+      yield* registry.revoke({ owner, handle: reviewHandle });
+      const afterRevoke = yield* CodexAdapterV2.handleRestrictedCodexDynamicToolCall(
+        binding,
+        baseCall,
+      );
+      assert.isFalse(afterRevoke.success);
+    }).pipe(
+      Effect.provide(ReviewAssignmentRegistry.layer.pipe(Layer.provideMerge(NodeServices.layer))),
+    ),
+  );
+
+  it.effect(
+    "keeps ordinary Codex sessions unchanged and rejects unknown item/tool/call requests",
+    () =>
+      Effect.gen(function* () {
+        const harness = yield* makeSyntheticCodexReviewHarness({
+          threadStartResult: {
+            model: "gpt-5.4",
+            modelProvider: "openai",
+            serviceTier: null,
+            cwd: "/workspace",
+            instructionSources: ["/workspace/AGENTS.md"],
+            approvalPolicy: "never",
+            approvalsReviewer: "user",
+            sandbox: { type: "dangerFullAccess" },
+            reasoningEffort: null,
+            thread: {
+              id: "native-codex-ordinary-1",
+              sessionId: "session-codex-ordinary-1",
+              forkedFromId: null,
+              parentThreadId: null,
+              preview: "",
+              ephemeral: false,
+              modelProvider: "openai",
+              model: "gpt-5.4",
+              reasoningEffort: null,
+              createdAt: 1_776_643_200,
+              updatedAt: 1_776_643_200,
+              status: { type: "idle" },
+              cwd: "/workspace",
+              cliVersion: "0.179.0",
+              source: "vscode",
+              projectId: null,
+              turns: [],
+            },
+          },
+        });
+        yield* harness.mcpSessions.set({
+          environmentId: EnvironmentId.make("environment-codex-ordinary"),
+          threadId: harness.threadId,
+          providerSessionId: harness.providerSessionId,
+          providerInstanceId: CodexAdapterV2.CODEX_DEFAULT_INSTANCE_ID,
+          endpoint: "http://127.0.0.1:43123/mcp",
+          authorizationHeader: "Bearer ordinary-token",
+          browserToolsAvailable: true,
+        });
+
+        const runtime = yield* harness.adapter.openSession({
+          threadId: harness.threadId,
+          providerSessionId: harness.providerSessionId,
+          modelSelection: CODEX_TEST_MODEL_SELECTION,
+          runtimePolicy: CODEX_TEST_RUNTIME_POLICY,
+        });
+        const providerThread = yield* runtime.ensureThread({
+          threadId: harness.threadId,
+          modelSelection: CODEX_TEST_MODEL_SELECTION,
+          runtimePolicy: CODEX_TEST_RUNTIME_POLICY,
+        });
+
+        assert.equal(providerThread.nativeThreadRef?.nativeId, "native-codex-ordinary-1");
+        const startRequest = harness.requests.find((entry) => entry.method === "thread/start");
+        assert.isDefined(startRequest);
+        assert.notProperty(startRequest!.params, "isolatedDynamicTools");
+        assert.notProperty(startRequest!.params, "dynamicTools");
+        assert.notProperty(startRequest!.params, "environments");
+        assert.notProperty(startRequest!.params, "runtimeWorkspaceRoots");
+        assert.notProperty(startRequest!.params, "baseInstructions");
+        assert.notProperty(startRequest!.params, "developerInstructions");
+        assert.property(startRequest!.params, "config");
+
+        yield* harness.emit({
+          id: 777,
+          method: "item/tool/call",
+          params: {
+            threadId: "native-codex-ordinary-1",
+            turnId: "turn-1",
+            callId: "call-ordinary",
+            namespace: null,
+            tool: McpProviderSession.REVIEW_ASSIGNMENT_TOOL,
+            arguments: { handle: reviewHandle },
+          },
+        });
+        const toolCallReply = yield* Queue.take(harness.clientResponses);
+        assert.equal(toolCallReply.id, 777);
+        assert.deepInclude(toolCallReply.error, { code: -32601 });
+      }).pipe(provideTestServices),
+  );
 });

@@ -62,19 +62,11 @@ export interface ReviewAssignmentSnapshot {
   readonly sha256: string;
 }
 
-export class ReviewMaterialUnavailableError extends Schema.TaggedError<ReviewMaterialUnavailableError>()(
-  "ReviewMaterialUnavailableError",
-  {},
-) {
-  override get message() {
-    return "Material read unavailable.";
-  }
-}
-
 /**
- * Only these adapters verify every model input and tool before inference. Codex is absent: its
- * app-server (0.172) reports no thread's effective tools, skills or feature state before the first
- * prompt, so it cannot prove a review's isolation.
+ * Only these adapters verify every model input and tool before inference. Codex stays absent on
+ * app-server 0.179.0: `isolatedDynamicTools` echoes a startup policy boolean without pre-inference
+ * effective tool or thread-scoped context, skills, plugin, memory or feature inventories.
+ * Antigravity lacks equivalent pre-inference verification as well.
  */
 export const RESTRICTED_REVIEW_DRIVERS: ReadonlySet<string> = new Set(["claudeAgent"]);
 export const RESTRICTED_REVIEW_RUNTIME_MODE = "approval-required" satisfies RuntimeMode;
@@ -173,7 +165,7 @@ export class ReviewAssignmentRegistry extends Context.Service<
     readonly readMaterial: (
       caller: { readonly threadId: ThreadId; readonly handle: string },
       input: unknown,
-    ) => Effect.Effect<string, ReviewMaterialUnavailableError>;
+    ) => Effect.Effect<string, McpProviderSession.ReviewMaterialUnavailableError>;
     readonly evidence: (threadId: ThreadId) => Effect.Effect<ReviewAssignmentEvidence | undefined>;
   }
 >()("t3/mcp/ReviewAssignmentRegistry") {}
@@ -487,6 +479,7 @@ const make = Effect.gen(function* () {
       handle: input.handle,
       cwd: session.cwd,
       attest,
+      readMaterial: (readInput) => readSessionMaterial(input.threadId, session, readInput),
     } satisfies McpProviderSession.ReviewAssignmentSession;
   });
 
@@ -499,22 +492,21 @@ const make = Effect.gen(function* () {
     yield* removeWorkspace(session.cwd);
   });
 
-  const readMaterial = Effect.fn("ReviewAssignmentRegistry.readMaterial")(function* (
-    caller: { readonly threadId: ThreadId; readonly handle: string },
+  const readSessionMaterial = Effect.fn("ReviewAssignmentRegistry.readSessionMaterial")(function* (
+    threadId: ThreadId,
+    session: OpenSession,
     input: unknown,
   ) {
-    const session = sessions.get(caller.threadId);
-    const runId = session?.attestedRunId;
+    const runId = session.attestedRunId;
     if (
-      session === undefined ||
-      session.handle !== caller.handle ||
-      currentBroker(caller.handle) !== session.broker ||
+      sessions.get(threadId) !== session ||
+      currentBroker(session.handle) !== session.broker ||
       runId === undefined
     ) {
-      return yield* new ReviewMaterialUnavailableError();
+      return yield* new McpProviderSession.ReviewMaterialUnavailableError();
     }
     const broker = session.broker;
-    const record = recordFor(caller.threadId);
+    const record = recordFor(threadId);
     const bound = bindReviewMaterial({
       allowedReads: broker.allowedReads,
       read: broker.read,
@@ -540,8 +532,19 @@ const make = Effect.gen(function* () {
     });
     return yield* Effect.tryPromise({
       try: () => bound.read_material(input),
-      catch: () => new ReviewMaterialUnavailableError(),
+      catch: () => new McpProviderSession.ReviewMaterialUnavailableError(),
     });
+  });
+
+  const readMaterial = Effect.fn("ReviewAssignmentRegistry.readMaterial")(function* (
+    caller: { readonly threadId: ThreadId; readonly handle: string },
+    input: unknown,
+  ) {
+    const session = sessions.get(caller.threadId);
+    if (session === undefined || session.handle !== caller.handle) {
+      return yield* new McpProviderSession.ReviewMaterialUnavailableError();
+    }
+    return yield* readSessionMaterial(caller.threadId, session, input);
   });
 
   const evidence = Effect.fn("ReviewAssignmentRegistry.evidence")((threadId: ThreadId) =>

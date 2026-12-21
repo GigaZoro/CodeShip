@@ -2115,6 +2115,270 @@ const CODEX_T3_MCP_SERVERS: ReadonlySet<string> = new Set([
 ]);
 const CODEX_DIRECT_ONLY_T3_TOOLS = ["t3_thread_wait", "delegate_task"];
 
+const CODEX_RESTRICTED_REVIEW_BASE_INSTRUCTIONS =
+  "You review one assignment. Your only tool is read_material, which returns the material you are assigned. Base every finding on what it returns.";
+
+const CODEX_RESTRICTED_REVIEW_DEVELOPER_INSTRUCTIONS =
+  "Call only read_material with the assignment handle and any requested path or side. Do not rely on workspace files, external tools, or prior context.";
+
+const CODEX_REVIEW_READ_MATERIAL_TOOL_SPEC = {
+  type: "function",
+  name: McpProviderSession.REVIEW_ASSIGNMENT_TOOL,
+  description:
+    "Read one file of your review assignment. Pass the assignment `handle` and any `path` your task names. Omit `side` unless your task names one.",
+  inputSchema: {
+    type: "object",
+    properties: {
+      handle: { type: "string" },
+      side: { type: "string" },
+      path: { type: "string" },
+    },
+    required: ["handle"],
+    additionalProperties: false,
+  },
+} as const satisfies CodexSchema.V2ThreadStartParams__DynamicToolSpec;
+
+const CODEX_MISSING_INVENTORY_REASON =
+  "Codex app-server does not report the thread's effective tool or context inventory before inference";
+
+const isReviewAssignmentRefusedError = Schema.is(McpProviderSession.ReviewAssignmentRefusedError);
+
+/**
+ * A Codex thread or turn runs as a restricted review only when its policy and MCP session name
+ * the same assignment and no unsupported option is present. Ordinary sessions return `undefined`.
+ */
+export function restrictedCodexReview(input: {
+  readonly runtimePolicy: ProviderAdapter.ProviderAdapterV2RuntimePolicy | undefined;
+  readonly mcpSession: McpProviderSession.McpProviderSessionConfig | undefined;
+  readonly turnInput?: ProviderAdapter.ProviderAdapterV2TurnInput;
+}): Effect.Effect<
+  McpProviderSession.ReviewAssignmentSession | undefined,
+  McpProviderSession.ReviewAssignmentRefusedError
+> {
+  const policyDeclared = input.runtimePolicy?.reviewAssignment;
+  const threadDeclared = input.turnInput?.appThread.reviewAssignment;
+  const session = input.mcpSession?.reviewAssignment;
+  if (policyDeclared === undefined && threadDeclared === undefined && session === undefined) {
+    return Effect.undefined;
+  }
+  const refuse = (reason: string) =>
+    Effect.fail(new McpProviderSession.ReviewAssignmentRefusedError({ reason }));
+  if (
+    policyDeclared !== undefined &&
+    threadDeclared !== undefined &&
+    policyDeclared.handle !== threadDeclared.handle
+  ) {
+    return refuse("the runtime policy and thread declare different assignments");
+  }
+  const declared = policyDeclared ?? threadDeclared;
+  if (declared === undefined) {
+    return refuse("the provider session serves a review the thread does not declare");
+  }
+  if (session === undefined) return refuse("the thread has no review-only MCP session");
+  if (session.handle !== declared.handle) {
+    return refuse("the MCP session serves another assignment");
+  }
+  const policy = input.runtimePolicy;
+  if (policy === undefined) return refuse("the thread has no runtime policy");
+  if (policy.runtimeMode !== "approval-required") {
+    return refuse("a restricted review requires approval-required mode");
+  }
+  if (policy.interactionMode !== "default") {
+    return refuse("a restricted review requires the default interaction mode");
+  }
+  if (policy.readOnlyGuestShare === true) {
+    return refuse("guest share is not supported");
+  }
+  if ((policy.workspace?.extraRoots?.length ?? 0) > 0) {
+    return refuse("extra workspace roots are not allowed");
+  }
+  if (input.turnInput !== undefined) {
+    if (
+      input.turnInput.restartContinuationOfRunId !== undefined ||
+      input.turnInput.resume === true ||
+      (input.turnInput.message.createdBy === "agent" &&
+        input.turnInput.message.creationSource === "provider")
+    ) {
+      return refuse("a restricted review does not continue an interrupted turn");
+    }
+    if (input.turnInput.message.attachments.length > 0) {
+      return refuse("a restricted review takes no attachments");
+    }
+    if (input.turnInput.autoModeInstructions !== undefined) {
+      return refuse("auto mode is not supported");
+    }
+    if ((input.turnInput.appContext?.length ?? 0) > 0) {
+      return refuse("additional app context is not allowed");
+    }
+    if (parseGoalCommand(input.turnInput.message) !== null) {
+      return refuse("goals are not supported in a restricted review");
+    }
+  }
+  return Effect.succeed(session);
+}
+
+/** Isolation payload for restricted review `thread/start` only; ordinary threads never send it. */
+function buildRestrictedCodexThreadStartParams(input: {
+  readonly session: McpProviderSession.ReviewAssignmentSession;
+  readonly model: string;
+}): typeof CodexClient.V2ThreadStartParams.Type {
+  return {
+    ephemeral: true,
+    isolatedDynamicTools: true,
+    baseInstructions: CODEX_RESTRICTED_REVIEW_BASE_INSTRUCTIONS,
+    developerInstructions: CODEX_RESTRICTED_REVIEW_DEVELOPER_INSTRUCTIONS,
+    environments: [],
+    runtimeWorkspaceRoots: [],
+    cwd: input.session.cwd,
+    model: input.model,
+    sandbox: "read-only",
+    approvalPolicy: "untrusted",
+    approvalsReviewer: "user",
+    dynamicTools: [CODEX_REVIEW_READ_MATERIAL_TOOL_SPEC],
+  };
+}
+
+function verifyRestrictedCodexThreadStartResponse(input: {
+  readonly response: typeof CodexClient.V2ThreadStartResponse.Type;
+  readonly session: McpProviderSession.ReviewAssignmentSession;
+  readonly expectedModel: string;
+}): Effect.Effect<void, McpProviderSession.ReviewAssignmentRefusedError> {
+  const { response, session } = input;
+  const refuse = (reason: string) =>
+    Effect.fail(new McpProviderSession.ReviewAssignmentRefusedError({ reason }));
+  if (response.isolatedDynamicTools !== true) {
+    return refuse("Codex did not apply isolatedDynamicTools");
+  }
+  if (response.thread.ephemeral !== true) {
+    return refuse("the Codex thread is not ephemeral");
+  }
+  if (response.thread.turns.length > 0) {
+    return refuse("the Codex thread already contains turns");
+  }
+  if (!Array.isArray(response.thread.environments)) {
+    return refuse("Codex did not report thread environments");
+  }
+  if (response.thread.environments.length > 0) {
+    return refuse("Codex attached environments to the restricted thread");
+  }
+  if (!Array.isArray(response.runtimeWorkspaceRoots)) {
+    return refuse("Codex did not report runtime workspace roots");
+  }
+  if (response.runtimeWorkspaceRoots.length > 0) {
+    return refuse("Codex attached workspace roots to the restricted thread");
+  }
+  if (!Array.isArray(response.instructionSources)) {
+    return refuse("Codex did not report instruction sources");
+  }
+  if (response.instructionSources.length > 0) {
+    return refuse("Codex loaded instruction files");
+  }
+  if (response.sandbox.type !== "readOnly" || response.sandbox.networkAccess !== false) {
+    return refuse("Codex sandbox is not read-only without network access");
+  }
+  if (response.approvalPolicy !== "untrusted" || response.approvalsReviewer !== "user") {
+    return refuse("Codex approval policy does not match restricted review");
+  }
+  if (response.activePermissionProfile !== null) {
+    return refuse("Codex applied a permission profile or omitted profile provenance");
+  }
+  if (response.cwd !== session.cwd || response.thread.cwd !== session.cwd) {
+    return refuse("the Codex working directory is not isolated");
+  }
+  if (
+    response.model.length === 0 ||
+    response.model !== input.expectedModel ||
+    (response.thread.model != null && response.thread.model !== input.expectedModel)
+  ) {
+    return refuse("Codex did not start with the requested model");
+  }
+  if (
+    response.modelProvider.length === 0 ||
+    response.thread.modelProvider !== response.modelProvider
+  ) {
+    return refuse("Codex reported mismatched model providers");
+  }
+  return Effect.void;
+}
+
+/**
+ * Verifies every isolation surface Codex reports after `thread/start` and refuses absent, extra,
+ * unknown or mismatched surfaces as well as protocols lacking effective tool/context inventory.
+ */
+function verifyRestrictedCodexThread(input: {
+  readonly response: typeof CodexClient.V2ThreadStartResponse.Type;
+  readonly session: McpProviderSession.ReviewAssignmentSession;
+  readonly expectedModel: string;
+  readonly mcpServers: CodexSchema.V2ListMcpServerStatusResponse;
+  readonly hooks: CodexSchema.V2HooksListResponse;
+  readonly installedApps: CodexSchema.V2AppsInstalledResponse;
+}): Effect.Effect<never, McpProviderSession.ReviewAssignmentRefusedError> {
+  return verifyRestrictedCodexThreadStartResponse(input).pipe(
+    Effect.andThen(
+      Effect.suspend(() => {
+        const refuse = (reason: string) =>
+          Effect.fail(new McpProviderSession.ReviewAssignmentRefusedError({ reason }));
+        if (input.mcpServers.data.length > 0 || input.mcpServers.nextCursor != null) {
+          return refuse("MCP servers are connected to the restricted Codex thread");
+        }
+        if (input.hooks.data.some((entry) => entry.hooks.length > 0 || entry.errors.length > 0)) {
+          return refuse("hooks are loaded on the restricted Codex thread");
+        }
+        if (input.installedApps.apps.some((app) => app.enabled || app.callable)) {
+          return refuse("apps or connectors are enabled on the restricted Codex thread");
+        }
+        // Codex 0.179.0 returns only the boolean `isolatedDynamicTools` startup ack: no RPC reports
+        // effective tools or thread-scoped context, skills, plugin, memory or feature inventories.
+        return refuse(CODEX_MISSING_INVENTORY_REASON);
+      }),
+    ),
+  );
+}
+
+export interface RestrictedCodexDynamicToolBinding {
+  readonly session: McpProviderSession.ReviewAssignmentSession;
+  readonly attestedTurnId: string | undefined;
+}
+
+const deniedDynamicToolResponse = (): CodexSchema.DynamicToolCallResponse => ({
+  contentItems: [{ type: "inputText", text: "Material read unavailable." }],
+  success: false,
+});
+
+/**
+ * Binds `item/tool/call` for a restricted Codex thread to its attested assignment's `read_material`
+ * callback. Any unattested thread, mismatched turn/handle, namespace, or other tool is refused.
+ */
+export const handleRestrictedCodexDynamicToolCall = Effect.fn(
+  "CodexAdapterV2.handleRestrictedCodexDynamicToolCall",
+)(function* (
+  binding: RestrictedCodexDynamicToolBinding,
+  payload: CodexSchema.DynamicToolCallParams,
+): Effect.fn.Return<CodexSchema.DynamicToolCallResponse> {
+  if (
+    binding.attestedTurnId === undefined ||
+    payload.turnId !== binding.attestedTurnId ||
+    payload.namespace != null ||
+    payload.tool !== McpProviderSession.REVIEW_ASSIGNMENT_TOOL ||
+    binding.session.readMaterial === undefined ||
+    payload.arguments === null ||
+    typeof payload.arguments !== "object" ||
+    Array.isArray(payload.arguments) ||
+    Reflect.get(payload.arguments, "handle") !== binding.session.handle
+  ) {
+    return deniedDynamicToolResponse();
+  }
+  return yield* binding.session.readMaterial(payload.arguments).pipe(
+    Effect.map((text): CodexSchema.DynamicToolCallResponse => ({
+      contentItems: [{ type: "inputText", text }],
+      success: true,
+    })),
+    Effect.catchTags({
+      ReviewMaterialUnavailableError: () => Effect.succeed(deniedDynamicToolResponse()),
+    }),
+  );
+});
+
 /** Names of the stdio MCP servers in a `config/read` config, the ones Codex starts per thread. */
 function codexStdioMcpServerNames(mcpServers: unknown): ReadonlyArray<string> {
   if (mcpServers === null || typeof mcpServers !== "object") return [];
@@ -2708,6 +2972,7 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
     snapshot?: CodexRateLimitSnapshot,
   ) {
     if (isOpenSessionError(cause) && cause.failure !== undefined) return yield* cause;
+    if (isReviewAssignmentRefusedError(cause)) return yield* cause;
     const signedOut = Effect.gen(function* () {
       yield* onAuthenticationFailed;
       // Signing in again is the only fix, so the start settles instead of retrying.
@@ -2806,6 +3071,18 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
     }),
     openSession: Effect.fn("CodexAdapterV2.openSession")(
       function* (input) {
+        if (
+          input.runtimePolicy.reviewAssignment !== undefined &&
+          input.adoptRunningProcess === true
+        ) {
+          return yield* new ProviderAdapter.ProviderAdapterOpenSessionError({
+            driver: CODEX_PROVIDER,
+            providerSessionId: input.providerSessionId,
+            cause: new McpProviderSession.ReviewAssignmentRefusedError({
+              reason: "a restricted review cannot adopt a running provider process",
+            }),
+          });
+        }
         const onUsageLimits = adapterOptions.bindUsageLimits
           ? yield* adapterOptions.bindUsageLimits
           : undefined;
@@ -3127,6 +3404,7 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
         const mcpStartupFailures = new Map<string, Map<string, CodexMcpStartupFailure>>();
         // By server name: the shared app-server signs a server in for every thread at once.
         const mcpSignIns = new Map<string, CodexMcpSignIn>();
+        const restrictedReviewThreads = new Map<string, RestrictedCodexDynamicToolBinding>();
         const turnTokenUsageByThread = new Map<string, CodexTurnTokenUsageState>();
         const usageStateForThread = (nativeThreadId: string) => {
           let state = turnTokenUsageByThread.get(nativeThreadId);
@@ -7688,6 +7966,16 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
           }).pipe(Effect.orDie),
         );
 
+        yield* client.handleServerRequest("item/tool/call", (payload) => {
+          const binding = restrictedReviewThreads.get(payload.threadId);
+          if (binding === undefined) {
+            return Effect.fail(
+              CodexErrors.CodexAppServerRequestError.methodNotFound("item/tool/call"),
+            );
+          }
+          return handleRestrictedCodexDynamicToolCall(binding, payload);
+        });
+
         const makeRootTerminalEvent = Effect.fn("CodexAdapterV2.makeRootTerminalEvent")(
           function* (input: {
             readonly context: ActiveCodexTurnContext;
@@ -9590,17 +9878,94 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
             }
             return false;
           }),
-          ensureThread: (threadInput) =>
-            rejectIfRetired.pipe(
-              Effect.andThen(ensureInitialized),
-              Effect.andThen(
-                Effect.all([
-                  mcpSessions.read(threadInput.threadId),
-                  readStdioMcpServers(threadInput.runtimePolicy.cwd),
-                ]),
-              ),
-              Effect.flatMap(([mcpSession, stdioMcpServers]) =>
-                client.request("thread/start", {
+          ensureThread: Effect.fn("CodexAdapterV2.ensureThread")(
+            function* (threadInput) {
+              yield* rejectIfRetired;
+              const mcpSession = yield* mcpSessions.read(threadInput.threadId);
+              const restricted = yield* restrictedCodexReview({
+                runtimePolicy: threadInput.runtimePolicy,
+                mcpSession,
+              });
+              if (restricted !== undefined) {
+                yield* ensureInitialized;
+                const startParams = buildRestrictedCodexThreadStartParams({
+                  session: restricted,
+                  model: threadInput.modelSelection.model,
+                });
+                const response = yield* client.request("thread/start", startParams).pipe(
+                  withWorkspaceRoutingRetries("thread/start"),
+                  Effect.mapError(
+                    () =>
+                      new McpProviderSession.ReviewAssignmentRefusedError({
+                        reason: "Codex rejected isolatedDynamicTools thread startup",
+                      }),
+                  ),
+                );
+                const nativeThreadId = response.thread.id;
+                restrictedReviewThreads.set(nativeThreadId, {
+                  session: restricted,
+                  attestedTurnId: undefined,
+                });
+                const cleanupRestrictedThread = Effect.gen(function* () {
+                  restrictedReviewThreads.delete(nativeThreadId);
+                  yield* client
+                    .request("thread/unsubscribe", { threadId: nativeThreadId })
+                    .pipe(Effect.ignore);
+                });
+                return yield* Effect.gen(function* () {
+                  yield* verifyRestrictedCodexThreadStartResponse({
+                    response,
+                    session: restricted,
+                    expectedModel: threadInput.modelSelection.model,
+                  });
+                  const [mcpServers, hooks, installedApps] = yield* Effect.all([
+                    client
+                      .request("mcpServerStatus/list", {
+                        threadId: nativeThreadId,
+                        detail: "toolsAndAuthOnly",
+                      })
+                      .pipe(
+                        withAppServerDeadline("mcpServerStatus/list"),
+                        Effect.mapError(
+                          () =>
+                            new McpProviderSession.ReviewAssignmentRefusedError({
+                              reason: "Codex did not report thread MCP servers",
+                            }),
+                        ),
+                      ),
+                    client.request("hooks/list", { threadId: nativeThreadId }).pipe(
+                      withAppServerDeadline("hooks/list"),
+                      Effect.mapError(
+                        () =>
+                          new McpProviderSession.ReviewAssignmentRefusedError({
+                            reason: "Codex did not report thread hooks",
+                          }),
+                      ),
+                    ),
+                    client.request("app/installed", { threadId: nativeThreadId }).pipe(
+                      withAppServerDeadline("app/installed"),
+                      Effect.mapError(
+                        () =>
+                          new McpProviderSession.ReviewAssignmentRefusedError({
+                            reason: "Codex did not report thread apps",
+                          }),
+                      ),
+                    ),
+                  ]);
+                  return yield* verifyRestrictedCodexThread({
+                    response,
+                    session: restricted,
+                    expectedModel: threadInput.modelSelection.model,
+                    mcpServers,
+                    hooks,
+                    installedApps,
+                  });
+                }).pipe(Effect.onError(() => cleanupRestrictedThread));
+              }
+              yield* ensureInitialized;
+              const stdioMcpServers = yield* readStdioMcpServers(threadInput.runtimePolicy.cwd);
+              const response = yield* client
+                .request("thread/start", {
                   ...codexThreadRuntimeParams({
                     expectedExecutionProfile: threadInput.expectedExecutionProfile,
                     threadId: threadInput.threadId,
@@ -9613,45 +9978,54 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
                   ...(IdAllocator.isDelegatedTaskThread(threadInput.threadId)
                     ? { threadSource: "subagent" }
                     : {}),
-                }),
+                })
+                .pipe(withWorkspaceRoutingRetries("thread/start"));
+              appThreadByNativeThread.set(response.thread.id, threadInput.threadId);
+              yield* reportStartupPhase();
+              return providerThreadFromCodexThread({
+                appThreadId: threadInput.threadId,
+                idAllocator,
+                ownerNodeId: null,
+                providerSessionId: input.providerSessionId,
+                providerInstanceId: adapterOptions.instanceId,
+                thread: response.thread,
+              });
+            },
+            (effect, threadInput) =>
+              effect.pipe(
+                Effect.catch(sessionStartupFailure),
+                Effect.mapError(
+                  (cause) =>
+                    new ProviderAdapter.ProviderAdapterEnsureThreadError({
+                      driver: CODEX_PROVIDER,
+                      threadId: threadInput.threadId,
+                      cause,
+                    }),
+                ),
               ),
-              Effect.tap((response) => {
-                appThreadByNativeThread.set(response.thread.id, threadInput.threadId);
-                return reportStartupPhase();
-              }),
-              Effect.map((response): OrchestrationV2ProviderThread =>
-                providerThreadFromCodexThread({
-                  appThreadId: threadInput.threadId,
-                  idAllocator,
-                  ownerNodeId: null,
-                  providerSessionId: input.providerSessionId,
-                  providerInstanceId: adapterOptions.instanceId,
-                  thread: response.thread,
-                }),
-              ),
-              withWorkspaceRoutingRetries("thread/start"),
-              Effect.catch(sessionStartupFailure),
-              Effect.mapError(
-                (cause) =>
-                  new ProviderAdapter.ProviderAdapterEnsureThreadError({
-                    driver: CODEX_PROVIDER,
-                    threadId: threadInput.threadId,
-                    cause,
-                  }),
-              ),
-            ),
+          ),
           resumeThread: Effect.fn("CodexAdapterV2.resumeThread")(
             function* (threadInput) {
               yield* rejectIfRetired;
               const nativeThreadId = yield* getNativeThreadId(threadInput.providerThread);
               const appThreadId = threadInput.threadId ?? threadInput.providerThread.appThreadId;
+              const mcpSession = yield* readMcpSession(appThreadId);
+              if (
+                threadInput.runtimePolicy?.reviewAssignment !== undefined ||
+                mcpSession?.reviewAssignment !== undefined ||
+                restrictedReviewThreads.has(nativeThreadId)
+              ) {
+                return yield* new McpProviderSession.ReviewAssignmentRefusedError({
+                  reason: "a restricted Codex review cannot resume a native thread",
+                });
+              }
               if (appThreadId != null) appThreadByNativeThread.set(nativeThreadId, appThreadId);
               const resume = resumeNativeThread(nativeThreadId, {
                 excludeTurns: true,
                 ...codexThreadRuntimeParams({
                   expectedExecutionProfile: threadInput.expectedExecutionProfile,
                   threadId: appThreadId,
-                  mcpSession: yield* readMcpSession(appThreadId),
+                  mcpSession,
                   stdioMcpServers: yield* readStdioMcpServers(threadInput.runtimePolicy?.cwd),
                   ...(threadInput.modelSelection === undefined
                     ? {}
@@ -9718,6 +10092,22 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
           ),
           compactThread: Effect.fn("CodexAdapterV2.compactThread")(
             function* (turnInput) {
+              const mcpSession = yield* mcpSessions.read(turnInput.threadId);
+              if (
+                turnInput.runtimePolicy.reviewAssignment !== undefined ||
+                turnInput.appThread.reviewAssignment !== undefined ||
+                mcpSession?.reviewAssignment !== undefined
+              ) {
+                return yield* new ProviderAdapter.ProviderAdapterTurnStartError({
+                  driver: CODEX_PROVIDER,
+                  threadId: turnInput.threadId,
+                  providerThreadId: turnInput.providerThread.id,
+                  runId: turnInput.runId,
+                  cause: new McpProviderSession.ReviewAssignmentRefusedError({
+                    reason: "a restricted Codex review cannot compact a native thread",
+                  }),
+                });
+              }
               if (turnInput.expectedExecutionProfile && !turnInput.workspaceFundingAccount)
                 return yield* ProviderAdapter.executionProfileRefusal(
                   CODEX_PROVIDER,
@@ -9787,16 +10177,48 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
             ),
           ),
           resumeTurn: (input) => runtime.startTurn(ProviderAdapter.resumeTurnInput(input)),
-          startTurn: (turnInput) => {
+          startTurn: Effect.fn("CodexAdapterV2.startTurn")(function* (turnInput) {
+            const mcpSession = yield* mcpSessions.read(turnInput.threadId);
+            const restricted = yield* restrictedCodexReview({
+              runtimePolicy: turnInput.runtimePolicy,
+              mcpSession,
+              turnInput,
+            }).pipe(
+              Effect.mapError(
+                (cause) =>
+                  new ProviderAdapter.ProviderAdapterTurnStartError({
+                    driver: CODEX_PROVIDER,
+                    threadId: turnInput.threadId,
+                    providerThreadId: turnInput.providerThread.id,
+                    runId: turnInput.runId,
+                    cause,
+                  }),
+              ),
+            );
+            const nativeThreadId = turnInput.providerThread.nativeThreadRef?.nativeId;
+            if (
+              restricted !== undefined ||
+              (nativeThreadId != null && restrictedReviewThreads.has(nativeThreadId))
+            ) {
+              return yield* new ProviderAdapter.ProviderAdapterTurnStartError({
+                driver: CODEX_PROVIDER,
+                threadId: turnInput.threadId,
+                providerThreadId: turnInput.providerThread.id,
+                runId: turnInput.runId,
+                cause: new McpProviderSession.ReviewAssignmentRefusedError({
+                  reason: CODEX_MISSING_INVENTORY_REASON,
+                }),
+              });
+            }
             const expected = turnInput.expectedExecutionProfile;
-            if (expected === undefined) return startTurn(turnInput);
-            return confirmExecutionProfile(turnInput, expected).pipe(
+            if (expected === undefined) return yield* startTurn(turnInput);
+            yield* confirmExecutionProfile(turnInput, expected).pipe(
               Effect.mapError((cause) =>
                 ProviderAdapter.executionProfileRefusal(CODEX_PROVIDER, turnInput, cause),
               ),
-              Effect.andThen(() => startTurn(turnInput)),
             );
-          },
+            return yield* startTurn(turnInput);
+          }),
           adoptTurn: Effect.fn("CodexAdapterV2.adoptTurn")(
             function* (adoptInput) {
               if (adoptedOutput === undefined) {
@@ -9887,6 +10309,19 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
           steerTurn: Effect.fn("CodexAdapterV2.steerTurn")(
             function* (turnInput) {
               const threadId = yield* getNativeThreadId(turnInput.providerThread);
+              if (
+                restrictedReviewThreads.has(threadId) ||
+                (yield* mcpSessions.read(turnInput.threadId))?.reviewAssignment !== undefined
+              ) {
+                return yield* new ProviderAdapter.ProviderAdapterSteerRunError({
+                  driver: CODEX_PROVIDER,
+                  providerThreadId: turnInput.providerThread.id,
+                  providerTurnId: turnInput.providerTurnId,
+                  cause: new McpProviderSession.ReviewAssignmentRefusedError({
+                    reason: "a restricted review does not accept steering",
+                  }),
+                });
+              }
               const latestTurnId = latestRunTurnId(turnInput.providerTurnId);
               const held = heldGoalTurn(turnInput.providerThread, latestTurnId);
               const providerTurnId =
@@ -10751,6 +11186,15 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
           rollbackThread: Effect.fn("CodexAdapterV2.rollbackThread")(
             function* (threadInput) {
               const threadId = yield* getNativeThreadId(threadInput.providerThread);
+              if (
+                restrictedReviewThreads.has(threadId) ||
+                (yield* readMcpSession(threadInput.providerThread.appThreadId))
+                  ?.reviewAssignment !== undefined
+              ) {
+                return yield* new McpProviderSession.ReviewAssignmentRefusedError({
+                  reason: "a restricted Codex review cannot roll back a native thread",
+                });
+              }
               const numTurns = yield* resolveCodexRollbackTurnCount(threadInput);
               const nativeConversationHeadRef =
                 threadInput.target.type === "provider_turn"
@@ -10825,6 +11269,20 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
           forkThread: Effect.fn("CodexAdapterV2.forkThread")(
             function* (threadInput) {
               const threadId = yield* getNativeThreadId(threadInput.sourceProviderThread);
+              const [targetMcpSession, sourceMcpSession] = yield* Effect.all([
+                mcpSessions.read(threadInput.targetThreadId),
+                readMcpSession(threadInput.sourceProviderThread.appThreadId),
+              ]);
+              if (
+                threadInput.runtimePolicy?.reviewAssignment !== undefined ||
+                targetMcpSession?.reviewAssignment !== undefined ||
+                sourceMcpSession?.reviewAssignment !== undefined ||
+                restrictedReviewThreads.has(threadId)
+              ) {
+                return yield* new McpProviderSession.ReviewAssignmentRefusedError({
+                  reason: "a restricted Codex review cannot fork a native thread",
+                });
+              }
               const boundary = yield* resolveCodexForkBoundary(threadInput);
               const fork = client.request("thread/fork", {
                 threadId,
@@ -10832,7 +11290,7 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
                 ...(boundary.lastTurnId === undefined ? {} : { lastTurnId: boundary.lastTurnId }),
                 ...codexThreadRuntimeParams({
                   threadId: threadInput.targetThreadId,
-                  mcpSession: yield* mcpSessions.read(threadInput.targetThreadId),
+                  mcpSession: targetMcpSession,
                   stdioMcpServers: yield* readStdioMcpServers(threadInput.runtimePolicy?.cwd),
                   ...(threadInput.modelSelection === undefined
                     ? {}

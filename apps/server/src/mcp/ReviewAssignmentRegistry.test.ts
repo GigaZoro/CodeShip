@@ -400,3 +400,44 @@ it.effect("drops the oldest idle assignment, never one a session reads, when it 
     assert.deepEqual(held, [true, false, true, true]);
   }).pipe(Effect.provide(registryLayer)),
 );
+
+it.effect("binds session.readMaterial to the open session's attestation and lifecycle", () =>
+  Effect.gen(function* () {
+    const { registry, session, evidence, receipts } = yield* openReview;
+    assert.isDefined(session.readMaterial);
+    const readViaSession = session.readMaterial!;
+
+    const beforeAttest = yield* readViaSession(pin).pipe(Effect.flip);
+    yield* session.attest(evidence);
+    const text = yield* readViaSession(pin);
+    const outsidePin = yield* readViaSession({ ...pin, path: "src/secret.ts" }).pipe(Effect.flip);
+
+    assert.equal(beforeAttest._tag, "ReviewMaterialUnavailableError");
+    assert.equal(text, "const answer = 42;\n");
+    assert.equal(outsidePin._tag, "ReviewMaterialUnavailableError");
+    assert.deepEqual(
+      receipts.map((receipt) => receipt.runId),
+      ["run-1"],
+    );
+
+    const replacement = yield* registry.openSession({
+      threadId,
+      handle,
+      owner,
+      providerInstanceId,
+    });
+    yield* replacement.attest({ ...evidence, runId: "run-2" });
+    const fromReplaced = yield* readViaSession(pin).pipe(Effect.flip);
+    assert.equal(fromReplaced._tag, "ReviewMaterialUnavailableError");
+
+    yield* registry.revoke({ owner, handle });
+    const afterRevoke = yield* replacement.readMaterial!(pin).pipe(Effect.flip);
+    assert.equal(afterRevoke._tag, "ReviewMaterialUnavailableError");
+  }).pipe(Effect.provide(registryLayer)),
+);
+
+it("keeps Codex and Antigravity excluded from restricted review drivers", () => {
+  assert.isTrue(ReviewAssignmentRegistry.RESTRICTED_REVIEW_DRIVERS.has("claudeAgent"));
+  assert.isFalse(ReviewAssignmentRegistry.RESTRICTED_REVIEW_DRIVERS.has("codex"));
+  assert.isFalse(ReviewAssignmentRegistry.RESTRICTED_REVIEW_DRIVERS.has("antigravity"));
+});

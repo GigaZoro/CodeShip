@@ -48,8 +48,8 @@ export class CodexAppServerClient extends Context.Service<
     readonly flushOutgoing: CodexProtocol.CodexAppServerPatchedProtocol["flushOutgoing"];
     readonly request: <M extends CodexRpc.ClientRequestMethod>(
       method: M,
-      payload: CodexRpc.ClientRequestParamsByMethod[M],
-    ) => Effect.Effect<CodexRpc.ClientRequestResponsesByMethod[M], CodexError.CodexAppServerError>;
+      payload: ClientRequestParams<M>,
+    ) => Effect.Effect<ClientRequestResponse<M>, CodexError.CodexAppServerError>;
     readonly notify: <M extends CodexRpc.ClientNotificationMethod>(
       method: M,
       payload: CodexRpc.ClientNotificationParamsByMethod[M],
@@ -91,6 +91,57 @@ type ServerNotificationHandler = (
   payload: unknown,
 ) => Effect.Effect<void, CodexError.CodexAppServerError>;
 
+/** The generated `thread/start` schema omits these experimental fields; this is what the wire accepts. */
+export const V2ThreadStartParams = CodexSchema.V2ThreadStartParams.pipe(
+  Schema.fieldsAssign({
+    isolatedDynamicTools: Schema.optionalKey(Schema.Boolean),
+    dynamicTools: Schema.optionalKey(
+      Schema.Union([Schema.Array(CodexSchema.V2ThreadStartParams__DynamicToolSpec), Schema.Null]),
+    ),
+    environments: Schema.optionalKey(
+      Schema.Union([
+        Schema.Array(CodexSchema.V2ThreadStartParams__TurnEnvironmentParams),
+        Schema.Null,
+      ]),
+    ),
+    runtimeWorkspaceRoots: Schema.optionalKey(
+      Schema.Union([Schema.Array(CodexSchema.V2ThreadStartParams__AbsolutePathBuf), Schema.Null]),
+    ),
+    selectedCapabilityRoots: Schema.optionalKey(
+      Schema.Union([
+        Schema.Array(CodexSchema.V2ThreadStartParams__SelectedCapabilityRoot),
+        Schema.Null,
+      ]),
+    ),
+  }),
+);
+
+const V2ThreadStartResponseThread = CodexSchema.V2ThreadStartResponse__Thread.pipe(
+  Schema.fieldsAssign({
+    environments: Schema.optionalKey(
+      Schema.Union([
+        Schema.Array(CodexSchema.V2ThreadStartResponse__ThreadEnvironment),
+        Schema.Null,
+      ]),
+    ),
+  }),
+);
+
+/** The generated `thread/start` response schema omits these fields; this is what the wire returns. */
+export const V2ThreadStartResponse = CodexSchema.V2ThreadStartResponse.pipe(
+  Schema.fieldsAssign({
+    isolatedDynamicTools: Schema.optionalKey(Schema.Boolean),
+    runtimeWorkspaceRoots: Schema.optionalKey(
+      Schema.Array(CodexSchema.V2ThreadStartResponse__AbsolutePathBuf),
+    ),
+    activePermissionProfile: Schema.optionalKey(
+      Schema.Union([CodexSchema.V2ThreadStartResponse__ActivePermissionProfile, Schema.Null]),
+    ),
+    multiAgentMode: Schema.optionalKey(CodexSchema.V2ThreadStartResponse__MultiAgentMode),
+    thread: V2ThreadStartResponseThread,
+  }),
+);
+
 /** The generated `turn/start` schema omits these fields; this is what the wire accepts. */
 export const V2TurnStartParams = CodexSchema.V2TurnStartParams.pipe(
   Schema.fieldsAssign({
@@ -99,8 +150,27 @@ export const V2TurnStartParams = CodexSchema.V2TurnStartParams.pipe(
       Schema.Record(Schema.String, CodexSchema.V2TurnStartParams__AdditionalContextEntry),
     ),
     cyberAccessProgram: Schema.optionalKey(CodexSchema.V2TurnStartParams__CyberAccessProgram),
+    environments: Schema.optionalKey(
+      Schema.Union([
+        Schema.Array(CodexSchema.V2TurnStartParams__TurnEnvironmentParams),
+        Schema.Null,
+      ]),
+    ),
+    runtimeWorkspaceRoots: Schema.optionalKey(
+      Schema.Union([Schema.Array(CodexSchema.V2TurnStartParams__AbsolutePathBuf), Schema.Null]),
+    ),
   }),
 );
+
+type ClientRequestParams<M extends CodexRpc.ClientRequestMethod> = M extends "thread/start"
+  ? typeof V2ThreadStartParams.Type
+  : M extends "turn/start"
+    ? typeof V2TurnStartParams.Type
+    : CodexRpc.ClientRequestParamsByMethod[M];
+
+type ClientRequestResponse<M extends CodexRpc.ClientRequestMethod> = M extends "thread/start"
+  ? typeof V2ThreadStartResponse.Type
+  : CodexRpc.ClientRequestResponsesByMethod[M];
 
 export const make = Effect.fn("effect-codex-app-server/CodexAppServerClient.make")(function* (
   stdio: Stdio.Stdio,
@@ -134,21 +204,19 @@ export const make = Effect.fn("effect-codex-app-server/CodexAppServerClient.make
 
   const getClientRequestParamSchema = <M extends CodexRpc.ClientRequestMethod>(
     method: M,
-  ):
-    | Schema.Codec<CodexRpc.ClientRequestParamsByMethod[M], CodexRpc.ClientRequestParamsByMethod[M]>
-    | undefined =>
-    method === "turn/start"
-      ? (V2TurnStartParams as never)
-      : (CodexRpc.CLIENT_REQUEST_PARAMS[method] as never);
+  ): Schema.Codec<ClientRequestParams<M>, ClientRequestParams<M>> | undefined =>
+    method === "thread/start"
+      ? (V2ThreadStartParams as never)
+      : method === "turn/start"
+        ? (V2TurnStartParams as never)
+        : (CodexRpc.CLIENT_REQUEST_PARAMS[method] as never);
 
   const getClientRequestResponseSchema = <M extends CodexRpc.ClientRequestMethod>(
     method: M,
-  ):
-    | Schema.Codec<
-        CodexRpc.ClientRequestResponsesByMethod[M],
-        CodexRpc.ClientRequestResponsesByMethod[M]
-      >
-    | undefined => CodexRpc.CLIENT_REQUEST_RESPONSES[method] as never;
+  ): Schema.Codec<ClientRequestResponse<M>, ClientRequestResponse<M>> | undefined =>
+    method === "thread/start"
+      ? (V2ThreadStartResponse as never)
+      : (CodexRpc.CLIENT_REQUEST_RESPONSES[method] as never);
 
   const getClientNotificationParamSchema = <M extends CodexRpc.ClientNotificationMethod>(
     method: M,
@@ -242,17 +310,13 @@ export const make = Effect.fn("effect-codex-app-server/CodexAppServerClient.make
 
   const request = <M extends CodexRpc.ClientRequestMethod>(
     method: M,
-    payload: CodexRpc.ClientRequestParamsByMethod[M],
-  ): Effect.Effect<CodexRpc.ClientRequestResponsesByMethod[M], CodexError.CodexAppServerError> =>
+    payload: ClientRequestParams<M>,
+  ): Effect.Effect<ClientRequestResponse<M>, CodexError.CodexAppServerError> =>
     encodeOptionalPayload(method, getClientRequestParamSchema(method), payload).pipe(
       Effect.flatMap((encoded) => transport.request(method, encoded)),
       Effect.flatMap(
-        (
-          raw,
-        ): Effect.Effect<
-          CodexRpc.ClientRequestResponsesByMethod[M],
-          CodexError.CodexAppServerError
-        > => decodeOptionalPayload(method, getClientRequestResponseSchema(method), raw),
+        (raw): Effect.Effect<ClientRequestResponse<M>, CodexError.CodexAppServerError> =>
+          decodeOptionalPayload(method, getClientRequestResponseSchema(method), raw),
       ),
     );
 

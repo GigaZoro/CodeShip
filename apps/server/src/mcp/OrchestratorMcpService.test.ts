@@ -11009,10 +11009,16 @@ describe("OrchestratorMcpService provider resolution", () => {
     () =>
       Effect.gen(function* () {
         const claudeInstanceId = ProviderInstanceId.make("claude_work");
+        const antigravityInstanceId = ProviderInstanceId.make("antigravity");
         const claudeDriver = ProviderDriverKind.make("claudeAgent");
         const codexDriver = ProviderDriverKind.make("codex");
+        const antigravityDriver = ProviderDriverKind.make("antigravity");
         const commands: Array<{ readonly modelSelection?: unknown }> = [];
-        const previewed: Array<{ readonly runtimeMode?: unknown; readonly codex: boolean }> = [];
+        const previewed: Array<{
+          readonly runtimeMode?: unknown;
+          readonly codex: boolean;
+          readonly antigravity: boolean;
+        }> = [];
         let ready = true;
         const task = {
           id: taskId,
@@ -11026,6 +11032,11 @@ describe("OrchestratorMcpService provider resolution", () => {
         };
         const providers = [
           providerSnapshot({ instanceId: codexInstanceId, driver: codexDriver, model: "gpt-5.4" }),
+          providerSnapshot({
+            instanceId: antigravityInstanceId,
+            driver: antigravityDriver,
+            model: "gemini-3-pro",
+          }),
           providerSnapshot({
             instanceId: claudeInstanceId,
             driver: claudeDriver,
@@ -11064,6 +11075,10 @@ describe("OrchestratorMcpService provider resolution", () => {
                     instanceId: codexInstanceId,
                     model: "gpt-5.4",
                   }),
+                  antigravity: request.accepts(providers[1]!, {
+                    instanceId: antigravityInstanceId,
+                    model: "gemini-3-pro",
+                  }),
                 });
                 // As AutoQuotaRouting, a profile that lacks a required option is not a route.
                 const offered = (request.requiredOptions ?? []).every(
@@ -11098,6 +11113,7 @@ describe("OrchestratorMcpService provider resolution", () => {
             providerInstances: {
               [claudeInstanceId]: { driver: claudeDriver },
               [codexInstanceId]: { driver: codexDriver },
+              [antigravityInstanceId]: { driver: antigravityDriver },
             },
             delegatedTaskModelSelections: {
               review: {
@@ -11108,7 +11124,7 @@ describe("OrchestratorMcpService provider resolution", () => {
             },
           }),
           providerRegistryLayer(providers),
-          adapterRegistryLayer([codexInstanceId, claudeInstanceId]),
+          adapterRegistryLayer([codexInstanceId, claudeInstanceId, antigravityInstanceId]),
           Layer.mock(ReviewAssignmentRegistry.ReviewAssignmentRegistry)({
             isRegistered: () => Effect.succeed(true),
           }),
@@ -11156,6 +11172,24 @@ describe("OrchestratorMcpService provider resolution", () => {
             Array(previewed.length).fill("approval-required"),
           );
           assert.isFalse(previewed.some((entry) => entry.codex));
+          assert.isFalse(previewed.some((entry) => entry.antigravity));
+          for (const [instanceId, model] of [
+            [codexInstanceId, "gpt-5.4"],
+            [antigravityInstanceId, "gemini-3-pro"],
+          ] as const) {
+            const explicitRefused = yield* service
+              .delegateTask(scope, {
+                task: "Review the diff.",
+                role: "review",
+                target: { providerInstanceId: instanceId, model },
+                isolation: { type: "assignment", handle: "assignment-1" },
+                mode: "async",
+                clientRequestId: `restricted-explicit-${instanceId}`,
+              })
+              .pipe(Effect.flip);
+            assert.equal(explicitRefused.code, "restricted_review_unsupported");
+          }
+          assert.equal(commands.length, 2);
         }).pipe(Effect.provide(layerOrchestratorService.pipe(Layer.provideMerge(dependencies))));
       }),
   );

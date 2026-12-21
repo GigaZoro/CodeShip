@@ -47,6 +47,15 @@ export interface ReviewAssignmentSessionEvidence {
   readonly promptDigest: string;
 }
 
+export class ReviewMaterialUnavailableError extends Schema.TaggedError<ReviewMaterialUnavailableError>()(
+  "ReviewMaterialUnavailableError",
+  {},
+) {
+  override get message(): string {
+    return "Material read unavailable.";
+  }
+}
+
 /**
  * A restricted review session runs in `cwd`, an empty directory outside every checkout, and has
  * no tool but `read_material` on this config's endpoint. The adapter calls `attest` with what the
@@ -58,6 +67,8 @@ export interface ReviewAssignmentSession {
   readonly attest: (
     evidence: ReviewAssignmentSessionEvidence,
   ) => Effect.Effect<void, ReviewAssignmentRefusedError>;
+  /** Session-bound reader for adapters serving `read_material` directly as a dynamic tool. */
+  readonly readMaterial?: (input: unknown) => Effect.Effect<string, ReviewMaterialUnavailableError>;
 }
 
 /** Hex SHA-256 of a value's canonical JSON: the digest form review evidence carries. */

@@ -2160,26 +2160,53 @@ it.effect.each(["compactThread", "adoptTurn"] as const)(
     }),
 );
 
-it.effect(
-  "ProviderSessionManagerV2 never starts a restricted review on a driver that cannot verify it",
-  () =>
+it.effect.each(["codex", "antigravity"] as const)(
+  "ProviderSessionManagerV2 never opens or starts a restricted review on %s",
+  (driverName) =>
     Effect.gen(function* () {
       const state = yield* Ref.make(emptyState);
       const started = yield* Ref.make(0);
+      const driver = ProviderDriverKind.make(driverName);
       yield* Effect.gen(function* () {
         const eventSink = yield* EventSink.EventSinkV2;
         const idAllocator = yield* IdAllocator.IdAllocatorV2;
         const manager = yield* ProviderSessionManager.ProviderSessionManagerV2;
         const projectionStore = yield* ProjectionStore.ProjectionStoreV2;
+        yield* (yield* ReviewAssignmentRegistry.ReviewAssignmentRegistry).register(reviewBroker);
         const now = yield* DateTime.now;
-        const threadId = ThreadId.make("thread-provider-session-manager-restricted-review");
+        const threadId = ThreadId.make(
+          `thread-provider-session-manager-restricted-review-${driverName}`,
+        );
         const providerSessionId = yield* idAllocator.allocate.providerSession({
           providerInstanceId: modelSelection.instanceId,
           threadId,
         });
         yield* eventSink.write({
-          events: [yield* makeThreadCreatedEvent({ idAllocator, threadId, now })],
+          events: [
+            yield* makeThreadCreatedEvent({
+              idAllocator,
+              threadId,
+              now,
+              delegatedBy: reviewBroker.owner,
+            }),
+          ],
         });
+
+        const openRefused = yield* manager
+          .open({
+            threadId,
+            providerSessionId,
+            modelSelection,
+            runtimePolicy: { ...runtimePolicy, reviewAssignment: { handle: "assignment-1" } },
+          })
+          .pipe(Effect.flip);
+        assert.equal(openRefused._tag, "ProviderSessionOpenError");
+        assert.instanceOf(
+          "cause" in openRefused ? openRefused.cause : undefined,
+          McpProviderSession.ReviewAssignmentRefusedError,
+        );
+        assert.equal((yield* Ref.get(state)).openCount, 0);
+
         const runtime = yield* manager.open({
           threadId,
           providerSessionId,
@@ -2227,6 +2254,8 @@ it.effect(
           layerTest({
             state,
             idleTimeoutMs: 60_000,
+            driver,
+            reviewAssignments: true,
             startTurn: Ref.update(started, (count) => count + 1),
           }),
         ),
