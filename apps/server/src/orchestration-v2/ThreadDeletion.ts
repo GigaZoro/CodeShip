@@ -1,3 +1,4 @@
+import { isDecidedDelegatedTaskDelivery } from "@t3tools/contracts/orchestrationV2";
 import type {
   OrchestrationV2Command,
   OrchestrationV2DomainEvent,
@@ -155,13 +156,7 @@ export const planThreadDeletion = Effect.fn("ThreadDeletion.planThreadDeletion")
       },
     });
     for (const task of tasks) {
-      if (
-        task.completionDelivery?.state === "acknowledged" ||
-        task.completionDelivery?.state === "delivered" ||
-        task.completionDelivery?.state === "disposed"
-      ) {
-        continue;
-      }
+      if (isDecidedDelegatedTaskDelivery(task.completionDelivery)) continue;
       yield* emitEvent({
         type: "subagent.updated",
         threadId: parentRun.threadId,

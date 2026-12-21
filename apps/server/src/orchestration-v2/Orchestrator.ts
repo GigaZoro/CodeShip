@@ -32,6 +32,7 @@ import {
   isCompactionCommandMessage,
   isDeliveredProviderTurn,
   isDelegatedAppThread,
+  isDecidedDelegatedTaskDelivery,
   isOrchestrationV2TerminalRunStatus,
   isOrchestrationV2WorkActive,
   isProviderNativeSubagentThread,
@@ -6299,12 +6300,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           } as const);
     yield* emitEvent(delegatedCompletionUpdated(parentRun, nextCohort, input.now));
     for (const task of tasks) {
-      if (
-        keptTaskIds.has(task.id) ||
-        task.completionDelivery?.state === "acknowledged" ||
-        task.completionDelivery?.state === "delivered" ||
-        task.completionDelivery?.state === "disposed"
-      ) {
+      if (keptTaskIds.has(task.id) || isDecidedDelegatedTaskDelivery(task.completionDelivery)) {
         continue;
       }
       yield* emitEvent({
@@ -20975,11 +20971,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       yield* increment(unrecordedReviewsTotal, { reason: missing.reason });
       yield* Effect.logInfo("orchestration-v2.review-unrecorded", { taskId: input.task.id });
     }
-    if (
-      taskDelivery?.state === "acknowledged" ||
-      taskDelivery?.state === "delivered" ||
-      taskDelivery?.state === "disposed"
-    ) {
+    if (isDecidedDelegatedTaskDelivery(taskDelivery)) {
       return {
         task: input.updatedTask,
         cohortUpdate: undefined,

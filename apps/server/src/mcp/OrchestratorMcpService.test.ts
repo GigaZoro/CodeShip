@@ -271,7 +271,7 @@ describe("OrchestratorMcpService", () => {
                   assert.equal(command.taskId, taskId);
                   yield* Ref.update(observations, (ids) => [...ids, command.observedByRunId]);
                 }
-                return {} as never;
+                return { sequence: 1, storedEvents: [] } as never;
               }),
           }),
           ServerSettings.layerTest(),
@@ -439,7 +439,7 @@ describe("OrchestratorMcpService", () => {
               Effect.flatMap((attempt) =>
                 attempt === 1
                   ? Effect.fail(new Error("simulated acknowledgement failure") as never)
-                  : Effect.succeed({} as never),
+                  : Effect.succeed({ sequence: 1, storedEvents: [] } as never),
               ),
             ),
         }),
@@ -589,7 +589,7 @@ describe("OrchestratorMcpService", () => {
               command.type === "delegated_task.completion-delivery.observe"
                 ? [...fingerprints, command.resultFingerprint]
                 : fingerprints,
-            ).pipe(Effect.as({} as never)),
+            ).pipe(Effect.as({ sequence: 1, storedEvents: [] } as never)),
         }),
         ServerSettings.layerTest(),
         Layer.mock(ProviderRegistry.ProviderRegistry)({ getProviders: Effect.succeed([]) }),
@@ -713,7 +713,7 @@ describe("OrchestratorMcpService", () => {
               command.type === "delegated_task.completion-delivery.observe"
                 ? [...fingerprints, command.resultFingerprint]
                 : fingerprints,
-            ).pipe(Effect.as({} as never)),
+            ).pipe(Effect.as({ sequence: 1, storedEvents: [] } as never)),
         }),
         ServerSettings.layerTest(),
         Layer.mock(ProviderRegistry.ProviderRegistry)({ getProviders: Effect.succeed([]) }),
@@ -825,7 +825,10 @@ describe("OrchestratorMcpService", () => {
             readFails
               ? Effect.fail(new OrchestratorProjectionError({ threadId: childThreadId }))
               : Effect.succeed(awaitsRestart),
-          dispatch: () => Ref.update(dispatched, (count) => count + 1).pipe(Effect.as({} as never)),
+          dispatch: () =>
+            Ref.update(dispatched, (count) => count + 1).pipe(
+              Effect.as({ sequence: 1, storedEvents: [] } as never),
+            ),
         }),
         ServerSettings.layerTest(),
         Layer.mock(ProviderRegistry.ProviderRegistry)({ getProviders: Effect.succeed([]) }),
@@ -1077,7 +1080,7 @@ describe("OrchestratorMcpService", () => {
           getThreadRecords: (threadId) =>
             Effect.succeed(threadId === parentThreadId ? parentProjection : childProjection()),
           delegatedTaskResultPending: () => Effect.succeed(false),
-          dispatch: () => Effect.succeed({} as never),
+          dispatch: () => Effect.succeed({ sequence: 1, storedEvents: [] } as never),
         }),
         ServerSettings.layerTest(),
         Layer.mock(ProviderRegistry.ProviderRegistry)({ getProviders: Effect.succeed([]) }),
@@ -1199,7 +1202,7 @@ describe("OrchestratorMcpService", () => {
               run: childRun() as unknown as OrchestrationV2ThreadProjection["runs"][number],
               timedOut: !finished || firstRun,
             }),
-          dispatch: () => Effect.succeed({} as never),
+          dispatch: () => Effect.succeed({ sequence: 1, storedEvents: [] } as never),
         }),
         ServerSettings.layerTest(),
         Layer.mock(ProviderRegistry.ProviderRegistry)({ getProviders: Effect.succeed([]) }),
@@ -1388,7 +1391,7 @@ describe("OrchestratorMcpService", () => {
           listAppOwnedChildThreadIds: () => Effect.succeed([]),
           dispatch: (command) =>
             Ref.update(dispatched, (commands) => [...commands, command]).pipe(
-              Effect.as({} as never),
+              Effect.as({ sequence: 1, storedEvents: [] } as never),
             ),
         }),
         ServerSettings.layerTest(),
@@ -1492,7 +1495,7 @@ describe("OrchestratorMcpService", () => {
                 Effect.andThen(
                   command.type === "subagent.stop" ? Ref.set(status, "cancelled") : Effect.void,
                 ),
-                Effect.as({} as never),
+                Effect.as({ sequence: 1, storedEvents: [] } as never),
               ),
           }),
           ServerSettings.layerTest(),
@@ -1705,7 +1708,7 @@ describe("OrchestratorMcpService", () => {
             ),
           dispatch: (command) =>
             Ref.update(dispatched, (commands) => [...commands, command]).pipe(
-              Effect.as({} as never),
+              Effect.as({ sequence: 1, storedEvents: [] } as never),
             ),
           stopDelegatedTasks: () => Effect.void,
         }),
@@ -1794,7 +1797,7 @@ describe("OrchestratorMcpService", () => {
               Effect.andThen(
                 command.type === "delegated_task.completion-delivery.dispose"
                   ? Effect.fail(new Error("simulated disposal failure") as never)
-                  : Effect.succeed({} as never),
+                  : Effect.succeed({ sequence: 1, storedEvents: [] } as never),
               ),
             ),
           stopDelegatedTasks: () => Effect.void,
@@ -1897,7 +1900,7 @@ describe("OrchestratorMcpService", () => {
                       cause: new Error("refused by the orchestrator"),
                     }) as never,
                   )
-                : Effect.succeed({} as never),
+                : Effect.succeed({ sequence: 1, storedEvents: [] } as never),
           }),
           ServerSettings.layerTest(),
           Layer.mock(ProviderRegistry.ProviderRegistry)({ getProviders: Effect.succeed([]) }),
@@ -1983,7 +1986,7 @@ describe("OrchestratorMcpService", () => {
               Effect.andThen(
                 command.type === "delegated_task.completion-delivery.dispose"
                   ? Effect.fail(new Error("simulated disposal failure") as never)
-                  : Effect.succeed({} as never),
+                  : Effect.succeed({ sequence: 1, storedEvents: [] } as never),
               ),
             ),
           stopDelegatedTasks: () => Effect.void,
@@ -2156,7 +2159,7 @@ describe("OrchestratorMcpService", () => {
             ),
           dispatch: (command) =>
             Ref.update(dispatched, (commands) => [...commands, command]).pipe(
-              Effect.as({} as never),
+              Effect.as({ sequence: 1, storedEvents: [] } as never),
             ),
           cancelDelegatedTask: ({ command, stopDescendants }) =>
             stopDescendants(() => Effect.die("No remote descendants in this test")).pipe(
@@ -2511,7 +2514,7 @@ describe("OrchestratorMcpService provider resolution", () => {
         childThreadId,
         model: "gpt-5.4",
         status: ready && terminal ? "completed" : "running",
-        result: ready && parentCompletion ? "done" : null,
+        result: ready && terminal ? "done" : null,
         ...(acknowledgedBy === undefined
           ? {}
           : { completionDelivery: { state: "acknowledged", observedByRunId: acknowledgedBy } }),
@@ -2655,8 +2658,8 @@ describe("OrchestratorMcpService provider resolution", () => {
         assert.isFalse(result.waitTimedOut);
         if (terminal) {
           assert.equal(result.status, "completed");
+          assert.equal(result.summary, "done");
           if (parentCompletion) {
-            assert.equal(result.summary, "done");
             assert.deepEqual(
               yield* Ref.get(observedBy),
               callerSettled || callerReplaced ? [] : [parentRunId],
@@ -2677,34 +2680,47 @@ describe("OrchestratorMcpService provider resolution", () => {
     }),
   );
 
-  // The child's run.updated can wake the wait before the parent's row records the result, or the
-  // observation can land on a changed attempt, so the wait's read may acknowledge nothing. Left
-  // undecided, the task held the parent's release, so every wait upgrades its wake.
+  // The child's run.updated can wake the wait before the parent's row records the result. A wait
+  // that returned then acknowledged nothing and held the parent's release, so it now waits for
+  // the row, and any wait its own read did not settle upgrades its wake.
   it.effect.each([
-    { read: "finds the row unrecorded", rowSettled: false, acknowledges: true, fails: "never" },
-    { read: "acknowledges the result", rowSettled: true, acknowledges: true, fails: "never" },
     {
-      read: "is accepted on a changed attempt",
-      rowSettled: true,
-      acknowledges: false,
+      row: "records the result after the child's run",
+      recorded: "late",
+      decides: true,
       fails: "never",
     },
     {
-      read: "finds the row unrecorded and the first upgrade fails",
-      rowSettled: false,
-      acknowledges: true,
+      row: "has the result with the child's run",
+      recorded: "with-child",
+      decides: true,
+      fails: "never",
+    },
+    { row: "never records the result", recorded: "never", decides: true, fails: "never" },
+    {
+      row: "has the result but the observation decides nothing",
+      recorded: "with-child",
+      decides: false,
+      fails: "never",
+    },
+    {
+      row: "has the result, the observation decides nothing and the first upgrade fails",
+      recorded: "with-child",
+      decides: false,
       fails: "first",
     },
     {
-      read: "finds the row unrecorded and an earlier wait's upgrades were rejected",
-      rowSettled: false,
-      acknowledges: true,
+      row: "has the result, the observation decides nothing and an earlier wait's upgrades were rejected",
+      recorded: "with-child",
+      decides: false,
       fails: "first-wait",
     },
-  ] as const)("a task wait whose own read $read after the child's result", (variant) =>
+  ] as const)("a task wait whose parent row $row", (variant) =>
     Effect.gen(function* () {
       const childEvents = yield* Queue.unbounded<OrchestrationV2StoredEvent>();
+      const parentEvents = yield* Queue.unbounded<OrchestrationV2StoredEvent>();
       const subscribed = yield* Deferred.make<void>();
+      const childReadAfterResult = yield* Deferred.make<void>();
       const firstUpgrade = yield* Deferred.make<void>();
       const readAfterAcknowledgement = yield* Deferred.make<void>();
       const upgrades = yield* Ref.make<
@@ -2715,9 +2731,9 @@ describe("OrchestratorMcpService provider resolution", () => {
       const rejected = new Set<string>();
       let wait = 1;
       let childDone = false;
+      let rowRecorded = false;
       let acknowledged = false;
       let wakesAlways = false;
-      const settled = () => childDone && variant.rowSettled;
       const task = () => ({
         id: taskId,
         threadId: parentThreadId,
@@ -2729,8 +2745,8 @@ describe("OrchestratorMcpService provider resolution", () => {
         childThreadId,
         model: "gpt-5.4",
         completionWake: wakesAlways ? "always" : "settled_only",
-        status: settled() ? "completed" : "running",
-        result: settled() ? "done" : null,
+        status: rowRecorded ? "completed" : "running",
+        result: rowRecorded ? "done" : null,
         ...(acknowledged
           ? { completionDelivery: { state: "acknowledged", observedByRunId: parentRunId } }
           : {}),
@@ -2766,6 +2782,11 @@ describe("OrchestratorMcpService provider resolution", () => {
           ? Deferred.succeed(readAfterAcknowledgement, undefined).pipe(Effect.andThen(Effect.never))
           : Effect.succeed(parentProjection([task()])),
       );
+      const childRead = Effect.suspend(() =>
+        (childDone ? Deferred.succeed(childReadAfterResult, undefined) : Effect.void).pipe(
+          Effect.andThen(Effect.sync(child)),
+        ),
+      );
       const upgrade = (commandId: string) =>
         Ref.modify(upgrades, (all) => {
           const ok =
@@ -2783,6 +2804,12 @@ describe("OrchestratorMcpService provider resolution", () => {
               ? Effect.void
               : Effect.fail(new OrchestratorProjectionError({ threadId: parentThreadId })),
           ),
+          Effect.as({ sequence: 1, storedEvents: [] } as never),
+        );
+      const stream = (queue: Queue.Queue<OrchestrationV2StoredEvent>, ready: boolean) =>
+        (ready ? Stream.fromEffect(Deferred.succeed(subscribed, undefined)) : Stream.empty).pipe(
+          Stream.drain,
+          Stream.concat(Stream.fromQueue(queue)),
         );
       const dependencies = Layer.mergeAll(
         NodeServices.layer,
@@ -2792,29 +2819,34 @@ describe("OrchestratorMcpService provider resolution", () => {
           hasReceipt: () => Effect.succeed(false),
           assertProviderInstanceEnabled: () => Effect.void,
           isProviderInstanceEnabledForProject: () => Effect.succeed(true),
-          getThreadRecords: (threadId) =>
-            threadId === parentThreadId ? parentRead : Effect.sync(child),
+          getThreadRecords: (threadId) => (threadId === parentThreadId ? parentRead : childRead),
           delegatedTaskResultPending: () => Effect.succeed(false),
           streamStoredEventsFrom: (input) =>
             input?.threadId === childThreadId && input.eventType === "run.updated"
-              ? Stream.fromEffect(Deferred.succeed(subscribed, undefined)).pipe(
-                  Stream.drain,
-                  Stream.concat(Stream.fromQueue(childEvents)),
-                )
-              : Stream.never,
+              ? stream(childEvents, true)
+              : input?.threadId === parentThreadId && input.eventType === "subagent.updated"
+                ? stream(parentEvents, false)
+                : Stream.never,
           dispatch: (command) =>
             Effect.suspend(() => {
               if (command.type === "delegated_task.wake-policy") return upgrade(command.commandId);
               const observer = "observedByRunId" in command ? command.observedByRunId : null;
-              if (observer === null) return Effect.void;
-              if (variant.acknowledges) acknowledged = true;
-              return Ref.update(observedBy, (ids) => [...ids, observer]);
-            }).pipe(
-              Effect.as({
-                sequence: 1,
-                storedEvents: [{ event: { type: "subagent.updated", payload: task() } }],
-              } as never),
-            ),
+              if (observer !== null && variant.decides) acknowledged = true;
+              return (
+                observer === null
+                  ? Effect.void
+                  : Ref.update(observedBy, (ids) => [...ids, observer])
+              ).pipe(
+                Effect.as({
+                  sequence: 1,
+                  // An observation the handler cannot apply commits no row.
+                  storedEvents:
+                    observer !== null && !variant.decides
+                      ? []
+                      : [{ event: { type: "subagent.updated", payload: task() } }],
+                } as never),
+              );
+            }),
         }),
         ServerSettings.layerTest(),
         providerRegistryLayer([
@@ -2841,10 +2873,24 @@ describe("OrchestratorMcpService provider resolution", () => {
         const waiting = yield* delegate.pipe(Effect.forkChild);
         yield* Deferred.await(subscribed);
         childDone = true;
+        rowRecorded = variant.recorded === "with-child";
         yield* Queue.offer(childEvents, {
           sequence: 3,
           event: { type: "run.updated", threadId: childThreadId, payload: { id: childRunId } },
         } as unknown as OrchestrationV2StoredEvent);
+        if (variant.recorded !== "with-child") {
+          yield* Deferred.await(childReadAfterResult);
+          for (let turn = 0; turn < 20; turn += 1) yield* Effect.yieldNow;
+          assert.isUndefined(waiting.pollUnsafe(), "the wait ended before the row recorded it");
+        }
+        if (variant.recorded === "late") {
+          rowRecorded = true;
+          yield* Queue.offer(parentEvents, {
+            sequence: 4,
+            event: { type: "subagent.updated", threadId: parentThreadId, payload: task() },
+          } as unknown as OrchestrationV2StoredEvent);
+        }
+        if (variant.recorded === "never") yield* TestClock.adjust(Duration.millis(1_000));
         // A retry sleeps on the test clock, which moves only once the first upgrade has run.
         const clock =
           variant.fails === "never"
@@ -2866,8 +2912,11 @@ describe("OrchestratorMcpService provider resolution", () => {
         if (Option.isNone(outcome)) return;
         assert.equal(outcome.value.status, "completed");
         assert.equal(outcome.value.summary, "done");
-        assert.isFalse(outcome.value.waitTimedOut, "the wait itself must return the result");
-        assert.deepEqual(yield* Ref.get(observedBy), variant.rowSettled ? [parentRunId] : []);
+        assert.equal(outcome.value.waitTimedOut, variant.recorded === "never");
+        assert.deepEqual(
+          yield* Ref.get(observedBy),
+          variant.recorded === "never" ? [] : [parentRunId],
+        );
         if (variant.fails === "first-wait") {
           wait = 2;
           const replayed = yield* delegate;
@@ -2876,19 +2925,23 @@ describe("OrchestratorMcpService provider resolution", () => {
         if (clock !== undefined) yield* Fiber.interrupt(clock);
         const all = yield* Ref.get(upgrades);
         const ids = all.map((entry) => entry.id);
-        const expected = {
-          never: [true],
-          first: [false, true],
-          "first-wait": [false, false, false, false, true],
-        }[variant.fails];
+        const settledByItsRead = variant.recorded !== "never" && variant.decides;
+        const expected = settledByItsRead
+          ? []
+          : {
+              never: [true],
+              first: [false, true],
+              "first-wait": [false, false, false, false, true],
+            }[variant.fails];
         assert.deepEqual(
           all.map((entry) => entry.ok),
           expected,
-          "every wait must end with its wake upgraded",
+          settledByItsRead
+            ? "a wait whose read acknowledged the result must not upgrade after it"
+            : "a wait its read did not settle must end with its wake upgraded",
         );
         const firstWait = all.filter((entry) => entry.wait === 1).map((entry) => entry.id);
         assert.equal(new Set(firstWait).size, firstWait.length, "a retry reused a rejected id");
-        assert.isTrue(wakesAlways);
         if (variant.fails === "first-wait") {
           // Only attempt 0 keeps its id across waits, so a replayed tools/call still dedups.
           assert.equal(ids[3], ids[0]);
@@ -3133,7 +3186,7 @@ describe("OrchestratorMcpService provider resolution", () => {
                     turnItemId: command.turnItemId,
                   })
                 : Effect.void
-            ).pipe(Effect.as({} as never));
+            ).pipe(Effect.as({ sequence: 1, storedEvents: [] } as never));
           },
         }),
         ServerSettings.layerTest(),
@@ -13313,7 +13366,7 @@ describe("OrchestratorMcpService provider resolution", () => {
             if (command.type !== "secret_request.record") return Effect.die("Unexpected command");
             return Ref.update(statuses, (values) => [...values, command.secretStatus]).pipe(
               Effect.andThen(Deferred.succeed(pending, undefined)),
-              Effect.as({} as never),
+              Effect.as({ sequence: 1, storedEvents: [] } as never),
             );
           },
         }),

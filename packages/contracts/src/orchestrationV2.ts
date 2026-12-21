@@ -911,6 +911,17 @@ export const OrchestrationV2DelegatedCompletionTaskDelivery = Schema.Struct({
 export type OrchestrationV2DelegatedCompletionTaskDelivery =
   typeof OrchestrationV2DelegatedCompletionTaskDelivery.Type;
 
+/** A delivery the planner never offers again: the parent saw the result, or it was set aside. */
+export function isDecidedDelegatedTaskDelivery(
+  delivery: OrchestrationV2DelegatedCompletionTaskDelivery | undefined,
+): boolean {
+  return (
+    delivery?.state === "acknowledged" ||
+    delivery?.state === "delivered" ||
+    delivery?.state === "disposed"
+  );
+}
+
 export const OrchestrationV2DelegatedCompletionDelivery = Schema.Struct({
   generation: PositiveInt,
   messageId: MessageId,
