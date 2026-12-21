@@ -260,52 +260,10 @@ describe("runMigrations", () => {
         assert.deepEqual(yield* sql`SELECT request_key, requested_ms FROM auto_quota_shadow`, [
           { request_key: "existing", requested_ms: null },
         ]);
-        assert.deepEqual(yield* runMigrations(), [
-          [60, "WorkflowParticipantIndexJsonValid"],
-          [61, "CommandRunReceipts"],
-          [62, "ApiCreditGrantStop"],
-          [63, "LiveWorktreeIndex"],
-          [64, "LiveWorktreeIndexJsonValid"],
-          [65, "ServerUpdateReceipts"],
-          [66, "CommandRunCpuSeconds"],
-          [67, "PeerLinkRejected"],
-          [68, "ReviewRecordIndexes"],
-          [69, "McpToolCatalog"],
-          [70, "AutoDecisionEvents"],
-          [71, "DemandBudget"],
-          [72, "ClaudeLaunches"],
-          [73, "SupersededHeadWatch"],
-          [74, "MonitoringFixChats"],
-          [75, "MonitoringThreadsCreatedAtIndex"],
-          [76, "ResetFalseApiCreditEntrypointExhaustion"],
-          [77, "SubagentRunIndex"],
-          [78, "WorktreeOwnership"],
-          [79, "AutoQuotaExclusions"],
-          [80, "ScheduledTaskIntervalBackoff"],
-          [81, "ThreadPullRequestLinksIndex"],
-          [82, "ApiCreditCheckUsage"],
-          [83, "FailureQueueHoldOwnership"],
-          [84, "FailureLedger"],
-          [85, "FailureLedgerBackfill"],
-          [86, "FailureTurnIdentity"],
-          [87, "ScheduledTaskCapacityWait"],
-          [88, "ThreadWorkIdentity"],
-          [89, "OverflowReceipts"],
-          [90, "CommandFailureOwnership"],
-          [91, "NativeCommandFailures"],
-          [92, "LinkedToolRequests"],
-          [93, "UnusedSideChatReceipts"],
-          [94, "DelegateResultReceipts"],
-          [95, "PinnedReviewIndexes"],
-          [96, "FailureLedgerState"],
-          [97, "SubagentFailureReceipts"],
-          [98, "PendingRemoteLaunches"],
-          [99, "CommandQueuedAt"],
-          [100, "ApiCreditBillingProtection"],
-          [101, "LandingFailureReceipts"],
-          [102, "CommandAssertions"],
-          [103, "UndeliveredSubagentsIndex"],
-        ]);
+        assert.deepEqual(
+          yield* runMigrations(),
+          codeShipMigrationManifest.filter(([id]) => id > 59),
+        );
         assert.deepEqual(yield* sql`SELECT request_key, exclusions_json FROM auto_quota_shadow`, [
           { request_key: "existing", exclusions_json: null },
         ]);
@@ -554,6 +512,27 @@ it.effect("registers every migration file", () =>
         manifest,
       );
     }
+  }).pipe(Effect.provide(NodeServices.layer)),
+);
+
+// A landing renumbers a branch's fork migration only when Migrations.ts is its sole conflict, and it rewrites stop
+// points but not [id, "Name"] literals: a list naming every new migration conflicts on each concurrent one (AB#14228).
+it.effect("names the newest fork migration by number only in Migrations.ts", () =>
+  Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+    const newest = codeShipMigrationManifest.at(-1);
+    assert.ok(newest);
+    const [id, name] = newest;
+    const entry = new RegExp(`\\[\\s*${id}\\s*,\\s*"${name}"\\s*\\]`);
+    const naming: Array<string> = [];
+    for (const file of yield* fs.readDirectory(import.meta.dirname, { recursive: true })) {
+      if (!file.endsWith(".ts") || file === "Migrations.ts") continue;
+      if (entry.test(yield* fs.readFileString(path.join(import.meta.dirname, file)))) {
+        naming.push(file);
+      }
+    }
+    assert.deepStrictEqual(naming, []);
   }).pipe(Effect.provide(NodeServices.layer)),
 );
 
