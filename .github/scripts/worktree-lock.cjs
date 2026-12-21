@@ -230,7 +230,18 @@ function inspectWorktreeLock({
     return { locked: false, lockPath, self: true, marker };
   }
   const startedMs = typeof marker.startedAt === "string" ? Date.parse(marker.startedAt) : NaN;
-  if (!Number.isFinite(startedMs) || now() - startedMs > WORKTREE_LOCK_MAX_AGE_MS) {
+  const hasUpdatedAt = marker.updatedAt !== undefined;
+  const updatedMs = typeof marker.updatedAt === "string" ? Date.parse(marker.updatedAt) : NaN;
+  const activeAtMs = hasUpdatedAt
+    ? Number.isFinite(updatedMs)
+      ? Math.max(startedMs, updatedMs)
+      : NaN
+    : startedMs;
+  if (
+    !Number.isFinite(startedMs) ||
+    !Number.isFinite(activeAtMs) ||
+    now() - activeAtMs > WORKTREE_LOCK_MAX_AGE_MS
+  ) {
     removeWorktreeLockIfTokenMatches(lockPath, marker.token);
     return { locked: false, lockPath, clearedStale: "expired" };
   }

@@ -15,6 +15,7 @@ import {
   type TestSpecification,
 } from "vite-plus/test/node";
 import { CHECKOUT_HEAD_ENV, relativeTestPath, TEST_PROGRESS_ENV } from "./cached-tests.ts";
+import { createProgressRecorder } from "./test-progress.ts";
 import { validateNestedVitestOptions } from "./cached-vitest-options.ts";
 import { SLOW_TEST_TIMEOUT_RATIO, testDurationOutlier } from "./windows-stall.ts";
 import { formatTestFailureMarker } from "../../.github/scripts/check-test-failures.cjs";
@@ -564,22 +565,7 @@ async function runCachedTestGroup(args: string[]) {
   // Read once and unset, so a test file that runs check:changed itself cannot report into it.
   const progressPath = process.env[TEST_PROGRESS_ENV];
   delete process.env[TEST_PROGRESS_ENV];
-  let progressWriteFailed = false;
-  let lastProgressWrite = -Infinity;
-  const recordProgress = (force: boolean) => {
-    if (!progressPath || progressWriteFailed) return;
-    const now = performance.now();
-    if (!force && now - lastProgressWrite < 1000) return;
-    lastProgressWrite = now;
-    try {
-      NodeFS.appendFileSync(progressPath, "\n");
-    } catch {
-      progressWriteFailed = true;
-      process.stderr.write(
-        "check:changed could not record test progress; its hang guard counts from the last progress recorded.\n",
-      );
-    }
-  };
+  const recordProgress = createProgressRecorder(progressPath);
   let ambiguousModule: string | undefined;
   let completed = false;
   const member = (file: string) => requested.has(NodePath.resolve(file));

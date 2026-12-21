@@ -170,7 +170,7 @@ test("AB#7681: inspectWorktreeLock auto-clears corrupt, expired, wrong-host, dea
     });
     assert.equal(fs.existsSync(lockPath), false);
 
-    // 3. Expired marker (> WORKTREE_LOCK_MAX_AGE_MS)
+    // 3. Expired marker (> WORKTREE_LOCK_MAX_AGE_MS without a fresh updatedAt heartbeat)
     writeMarker({
       pid: process.pid,
       host: "host-a",
@@ -180,6 +180,60 @@ test("AB#7681: inspectWorktreeLock auto-clears corrupt, expired, wrong-host, dea
       branch: "feat",
       head: "a".repeat(40),
       startedAt: new Date(FIXED_NOW - WORKTREE_LOCK_MAX_AGE_MS - 1000).toISOString(),
+    });
+    assert.deepEqual(
+      inspectWorktreeLock({
+        cwd: dir,
+        now: () => FIXED_NOW,
+        readHost: () => "host-a",
+        probePid: () => "alive",
+      }),
+      { locked: false, lockPath, clearedStale: "expired" },
+    );
+    assert.equal(fs.existsSync(lockPath), false);
+
+    // 3b. Active landing past startedAt + WORKTREE_LOCK_MAX_AGE_MS (e.g. 20m prep + 6h check)
+    // stays locked when updatedAt was recently refreshed, and expires once updatedAt ages out.
+    const refreshedMarker = {
+      pid: process.pid,
+      host: "host-a",
+      hostScoped: true,
+      started: "12345",
+      token: "tok-refreshed",
+      branch: "feat",
+      head: "a".repeat(40),
+      startedAt: new Date(FIXED_NOW - WORKTREE_LOCK_MAX_AGE_MS - 20 * 60_000).toISOString(),
+      updatedAt: new Date(FIXED_NOW - 5 * 60_000).toISOString(),
+    };
+    writeMarker(refreshedMarker);
+    const liveRefreshed = inspectWorktreeLock({
+      cwd: dir,
+      now: () => FIXED_NOW,
+      readHost: () => "host-a",
+      readStarted: () => "12345",
+      probePid: () => "alive",
+    });
+    assert.equal(liveRefreshed.locked, true);
+    assert.equal(fs.existsSync(lockPath), true);
+
+    assert.deepEqual(
+      inspectWorktreeLock({
+        cwd: dir,
+        now: () => FIXED_NOW + WORKTREE_LOCK_MAX_AGE_MS,
+        readHost: () => "host-a",
+        readStarted: () => "12345",
+        probePid: () => "alive",
+      }),
+      { locked: false, lockPath, clearedStale: "expired" },
+    );
+    assert.equal(fs.existsSync(lockPath), false);
+
+    // 3c. Malformed updatedAt is treated as expired rather than immortal.
+    writeMarker({
+      ...refreshedMarker,
+      token: "tok-bad-updated",
+      startedAt: new Date(FIXED_NOW - 1000).toISOString(),
+      updatedAt: "not-a-timestamp",
     });
     assert.deepEqual(
       inspectWorktreeLock({
@@ -416,6 +470,66 @@ test("AB#7681: the hooks' lock check enforces lock exit codes and ref-transactio
       lock.release();
     }
     assert.equal(checkLockMain([], { cwd: dir, env: {} }), 0);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("AB#13915: acquireWorktreeLock renews updatedAt across preparation and a 6h check so concurrent lock checks keep blocking", () => {
+  const { root, git, clone, commit } = setup();
+  try {
+    const dir = clone("long-lander");
+    commit(dir, "change.txt");
+    const head = git(dir, "rev-parse", "HEAD");
+    const branch = git(dir, "branch", "--show-current");
+    let wall = Date.parse("2026-12-21T00:00:00Z");
+    const lock = acquireWorktreeLock({
+      cwd: dir,
+      branch,
+      head,
+      now: () => wall,
+      renewIntervalMs: 0,
+      readHost: () => "host-a",
+      readStarted: () => "proc-1",
+      probePid: () => "alive",
+    });
+    try {
+      const initial = JSON.parse(fs.readFileSync(lock.lockPath, "utf8"));
+      assert.equal(initial.updatedAt, initial.startedAt);
+
+      // Simulate 20m prep + 6h progressing pre-turn check with periodic renewals along the way.
+      wall += 20 * 60_000;
+      assert.equal(lock.renew(), true);
+      wall += WORKTREE_LOCK_MAX_AGE_MS - 10 * 60_000;
+      assert.equal(lock.renew(), true);
+      wall += 10 * 60_000;
+
+      // Now 6h20m past startedAt (> WORKTREE_LOCK_MAX_AGE_MS), concurrent lock check still blocks.
+      assert.throws(
+        () =>
+          checkWorktreeLock({
+            cwd: dir,
+            env: {},
+            now: () => wall,
+            readHost: () => "host-a",
+            readStarted: () => "proc-1",
+            probePid: () => "alive",
+          }),
+        /refusing to modify worktree while a landing is active/,
+      );
+
+      // Renewal must never overwrite a lock owned by another token.
+      const foreign = { ...initial, token: "foreign-token" };
+      fs.writeFileSync(lock.lockPath, JSON.stringify(foreign));
+      assert.equal(lock.renew(), false);
+      assert.equal(JSON.parse(fs.readFileSync(lock.lockPath, "utf8")).token, "foreign-token");
+      // Restore own token so release cleans up normally.
+      fs.writeFileSync(lock.lockPath, JSON.stringify(lock.marker));
+    } finally {
+      lock.release();
+    }
+    assert.equal(lock.renew(), false);
+    assert.equal(fs.existsSync(lock.lockPath), false);
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }

@@ -1184,6 +1184,7 @@ describe("cachedTestTasks", () => {
       await NodeFSP.mkdir(lib, { recursive: true });
       for (const file of [
         "run-cached-test-group.ts",
+        "test-progress.ts",
         "windows-stall.ts",
         "cached-vitest-options.ts",
         "cached-tests.ts",
@@ -1473,8 +1474,10 @@ describe("cachedTestTasks", () => {
       await write(
         "pkg/Passes.test.ts",
         `import {expect, test} from "vite-plus/test";
+         import {writeFileSync} from "node:fs";
          test("passes without inheriting progress env", () => {
            expect(process.env[${JSON.stringify(TEST_PROGRESS_ENV)}]).toBeUndefined();
+           writeFileSync(import.meta.filename + ".ran", "ran");
          });`,
       );
       await write(
@@ -1490,6 +1493,10 @@ describe("cachedTestTasks", () => {
         "--",
       );
       expect(result.status, result.stdout + result.stderr).toBe(1);
+      // Execution receipt is only written after the env-unset assertion succeeds.
+      expect(await executionReceipt(directory, "Passes.test.ts")).toBe("ran");
+      expect(result.stdout).toContain('__T3_TEST_FAILURE__={"file":"pkg/Fails.test.ts"');
+      expect(result.stdout).not.toContain('__T3_TEST_FAILURE__={"file":"pkg/Passes.test.ts"');
       // At least one test-case write plus one module-end write per file (strictly > 2 proves mid-file progress).
       expect(await NodeFSP.readFile(progress, "utf8")).toMatch(/^\n{3,}$/);
     }));

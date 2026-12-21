@@ -92,6 +92,7 @@ import {
   gitPaths,
   hostUncachedTests,
   installFingerprint,
+  isChangedTestScript,
   isFileAt,
   isReferenceRepoPath,
   MAX_SERVER_CHAINS,
@@ -119,6 +120,8 @@ import {
   stageTestCache,
   testCachePartition,
 } from "./lib/staged-test-cache.ts";
+import { NODE_TEST_PROGRESS_REPORTER } from "./lib/node-test-progress.ts";
+import { VITEST_PROGRESS_REPORTER } from "./lib/test-progress.ts";
 
 const GiB = 1024 ** 3;
 // A test step's limit grows by this much per selected file: with one slot, a step runs its files one at a time.
@@ -596,6 +599,7 @@ const RunConcurrency = Schema.Struct({
   setBy: Schema.Literals(["override", "cores", "memory"]),
   cores: Schema.Number,
   memoryBytes: Schema.Number,
+  memoryKind: Schema.Literals(["available", "total"]),
   maxWorkers: Schema.optional(Schema.Number),
 });
 type RunConcurrency = typeof RunConcurrency.Type;
@@ -611,52 +615,73 @@ const awakeTimeoutOption = <A, E, R>(effect: Effect.Effect<A, E, R>, seconds: nu
   Effect.raceFirst(Effect.asSome(effect), Effect.as(awakeSeconds(seconds), Option.none<A>()));
 
 /**
- * Interrupts `run` once it has gone `hangSeconds` of time awake without calling `progressed`, or has run `maxSeconds`
- * in all, and says which, counting seconds as `awakeSeconds` does.
+ * Interrupts `run` once it has gone `hangSeconds` of time awake without calling `progressed` or reporting file
+ * progress through `pollProgress`, or has run `maxSeconds` in all, and says which, counting seconds as
+ * `awakeSeconds` does. Sampling pending progress inside the guard's own tick prevents a separate watcher timer
+ * from missing a completion recorded right before the hang deadline.
  */
-const awakeHangGuard = <A, E, R>(
-  run: (progressed: () => void) => Effect.Effect<A, E, R>,
+const awakeHangGuard = Effect.fnUntraced(function* <A, E, R>(
+  run: (
+    progressed: () => void,
+    pollProgress: (check: () => Effect.Effect<boolean>) => () => void,
+  ) => Effect.Effect<A, E, R>,
   hangSeconds: number,
   maxSeconds: number,
-) => {
+) {
   let idleSeconds = 0;
+  let sawProgress = false;
+  let poll: (() => Effect.Effect<boolean>) | undefined;
+  const progressed = () => {
+    sawProgress = true;
+    idleSeconds = 0;
+  };
+  const registerPoll = (check: () => Effect.Effect<boolean>) => {
+    poll = check;
+    return () => {
+      if (poll === check) poll = undefined;
+    };
+  };
   const guard = Effect.gen(function* () {
     for (let seconds = 1; ; seconds++) {
       yield* Effect.sleep("1 second");
-      idleSeconds++;
+      const polled = poll !== undefined ? yield* poll() : false;
+      if (polled || sawProgress) {
+        sawProgress = false;
+        idleSeconds = 0;
+      } else {
+        idleSeconds++;
+      }
       if (idleSeconds >= hangSeconds || seconds >= maxSeconds) {
         return { ran: false as const, seconds, hung: idleSeconds >= hangSeconds };
       }
     }
   });
-  return Effect.raceFirst(
-    Effect.map(
-      run(() => {
-        idleSeconds = 0;
-      }),
-      (value) => ({ ran: true as const, value }),
-    ),
+  return yield* Effect.raceFirst(
+    Effect.map(run(progressed, registerPoll), (value) => ({ ran: true as const, value })),
     guard,
   );
-};
+});
 
-/** Calls `progressed` once for each second awake in which the test groups appended to `file`, until interrupted. */
-export const watchTestProgress = (file: string, progressed: () => void) => {
+/** Returns a tick poller that reports `true` whenever test runners have appended to `file` since the previous poll. */
+export const createTestProgressPoller = (file: string): (() => Effect.Effect<boolean>) => {
   let size = 0;
-  return Effect.sleep("1 second").pipe(
-    Effect.andThen(Effect.try({ try: () => NodeFS.statSync(file).size, catch: String })),
-    Effect.map((current) => {
-      if (current <= size) return;
-      size = current;
-      progressed();
-    }),
-    Effect.forever,
-    Effect.catch((error) =>
-      Console.log(
-        `check:changed stopped reading the test step's progress (${error}); its hang guard counts from the last progress it read.`,
-      ),
-    ),
-  );
+  let failed = false;
+  return () => {
+    if (failed) return Effect.succeed(false);
+    return Effect.try({ try: () => NodeFS.statSync(file).size, catch: String }).pipe(
+      Effect.map((current) => {
+        if (current <= size) return false;
+        size = current;
+        return true;
+      }),
+      Effect.catch((error) => {
+        failed = true;
+        return Console.log(
+          `check:changed stopped reading the test step's progress (${error}); its hang guard counts from the last progress it read.`,
+        ).pipe(Effect.as(false));
+      }),
+    );
+  };
 };
 
 export const noticingSleep = Effect.fn("checkChanged.noticingSleep")(function* <
@@ -760,11 +785,12 @@ export interface Step<R> {
   readonly name: string;
   // Gets the number of budget slots the step holds, which is how many workers it may run.
   // Reports each piece of output through `collect` as it arrives, so a step killed at its timeout still has it,
-  // and each piece of finished work through `progressed`, which restarts the hang guard of a step with `maxSeconds`.
+  // and finished work through `progressed` or a `pollProgress` poller sampled on each guard tick.
   readonly run: (
     slots: number,
     collect: (chunk: string) => void,
     progressed: () => void,
+    pollProgress: (check: () => Effect.Effect<boolean>) => () => void,
   ) => Effect.Effect<
     {
       readonly ok: boolean;
@@ -807,15 +833,20 @@ export const nodeTestSteps = <R>(
   files: ReadonlyArray<string>,
   timeoutSeconds: (files: number) => number,
   run: (batch: ReadonlyArray<string>) => Step<R>["run"],
+  maxSeconds?: (files: number) => number | undefined,
 ): Array<Step<R>> =>
-  batched(files, (batch, part) => ({
-    name: `node --test (${batch.length} files)${part}`,
-    workers: batch.length,
-    serial: true,
-    slowTest: true,
-    timeoutSeconds: timeoutSeconds(batch.length),
-    run: run(batch),
-  }));
+  batched(files, (batch, part) => {
+    const max = maxSeconds?.(batch.length);
+    return {
+      name: `node --test (${batch.length} files)${part}`,
+      workers: batch.length,
+      serial: true,
+      slowTest: true,
+      timeoutSeconds: timeoutSeconds(batch.length),
+      ...(max === undefined ? {} : { maxSeconds: max }),
+      run: run(batch),
+    };
+  });
 
 // Interrupting a step closes its process scopes, killing its process group (or tree on Windows).
 // Under the landing turn the first FAIL or TIMEOUT stops every remaining step; outside it, a
@@ -888,13 +919,14 @@ export const runSteps = Effect.fn("checkChanged.runSteps")(function* <R>(
         let collected = "";
         const ended = yield* untilStopped(
           awakeHangGuard(
-            (progressed) =>
+            (progressed, pollProgress) =>
               step.run(
                 slots,
                 (chunk) => {
                   collected += chunk;
                 },
                 progressed,
+                pollProgress,
               ),
             timeoutSeconds,
             step.maxSeconds ?? timeoutSeconds,
@@ -1097,7 +1129,8 @@ export const timeoutLines = (
     concurrency?.setBy === "memory"
       ? [
           `    This run had ${concurrency.slots} ${concurrency.slots === 1 ? "slot" : "slots"}: each slot takes ` +
-            `${SLOT_MEMORY_BYTES / GiB} GiB of memory, and ${(concurrency.memoryBytes / GiB).toFixed(1)} GiB was available.`,
+            `${SLOT_MEMORY_BYTES / GiB} GiB of memory, and ${(concurrency.memoryBytes / GiB).toFixed(1)} GiB ` +
+            `${concurrency.memoryKind === "total" ? "total memory was installed" : "was available"}.`,
         ]
       : [];
   const reasons = [...starved, ...memory];
@@ -2313,16 +2346,24 @@ export const suiteSteps = (
     directory: string,
     slots: number,
     collect: (chunk: string) => void,
+    progressed: () => void,
+    pollProgress: (check: () => Effect.Effect<boolean>) => () => void,
   ) => ReturnType<Step<never>["run"]>,
+  maxSeconds?: (directory: string) => number | undefined,
 ): Array<Step<never>> =>
-  directories.map((directory) => ({
-    name: `suite ${directory}`,
-    run: (slots, collect) => run(directory, slots, collect),
-    // apps/server runs its test files one at a time, so more workers would sit idle.
-    workers: directory === "apps/server" ? 1 : concurrency,
-    serial: true,
-    slowTest: true,
-  }));
+  directories.map((directory) => {
+    const max = maxSeconds?.(directory);
+    return {
+      name: `suite ${directory}`,
+      run: (slots, collect, progressed, pollProgress) =>
+        run(directory, slots, collect, progressed, pollProgress),
+      // apps/server runs its test files one at a time, so more workers would sit idle.
+      workers: directory === "apps/server" ? 1 : concurrency,
+      serial: true,
+      slowTest: true,
+      ...(max === undefined ? {} : { maxSeconds: max }),
+    };
+  });
 
 // Without -z, Git quotes a path that holds a quote, backslash, control or non-ASCII character.
 const gitNames = (root: string, objects: string, args: ReadonlyArray<string>) =>
@@ -2598,7 +2639,8 @@ const checkChangedRun = Effect.fn("checkChanged.run")(function* (
       "1";
   metrics.onCheckMode(failFast ? "fail-fast" : "full");
   const cores = NodeOS.availableParallelism();
-  const memoryBytes = platform === "darwin" ? NodeOS.totalmem() : process.availableMemory();
+  const memoryKind = platform === "darwin" ? ("total" as const) : ("available" as const);
+  const memoryBytes = memoryKind === "total" ? NodeOS.totalmem() : process.availableMemory();
   const chosen = Option.match(
     yield* override("concurrency", input.concurrency, "CHECK_CHANGED_CONCURRENCY"),
     {
@@ -2613,7 +2655,13 @@ const checkChangedRun = Effect.fn("checkChanged.run")(function* (
     readMachineCheckPolicy(home, hostname),
   );
   const workerOptions = checkPolicy !== null ? { maxWorkers: checkPolicy.max_workers } : {};
-  const runConcurrency: RunConcurrency = { ...chosen, cores, memoryBytes, ...workerOptions };
+  const runConcurrency: RunConcurrency = {
+    ...chosen,
+    cores,
+    memoryBytes,
+    memoryKind,
+    ...workerOptions,
+  };
   metrics.onConcurrency(runConcurrency);
   const timeoutOverride = yield* override("timeout", input.timeout, "CHECK_CHANGED_TIMEOUT");
   const explicitTimeout = Option.isSome(timeoutOverride);
@@ -2625,31 +2673,78 @@ const checkChangedRun = Effect.fn("checkChanged.run")(function* (
   );
   const testStepLimit = (files: number) =>
     testStepTimeoutSeconds(files, timeoutSeconds, explicitTimeout, testStepBudget);
+  const testStepMax = (files: number) =>
+    testStepMaxSeconds(
+      testStepLimit(files),
+      explicitTimeout,
+      landing,
+      Option.isSome(testStepBudget),
+    );
 
   if (input.suites.length > 0) {
+    const vitestSuites = new Set<string>();
     for (const directory of input.suites) {
       const manifest = path.join(root, directory, "package.json");
-      const hasTest = yield* fs.readFileString(manifest).pipe(
-        Effect.map((text) => text.includes('"test":')),
-        Effect.orElseSucceed(() => false),
+      const testScript = yield* fs.readFileString(manifest).pipe(
+        Effect.map((text) => {
+          const parsed = JSON.parse(text) as { readonly scripts?: { readonly test?: unknown } };
+          return typeof parsed.scripts?.test === "string" ? parsed.scripts.test : undefined;
+        }),
+        Effect.orElseSucceed(() => undefined),
       );
-      if (!hasTest) {
+      if (testScript === undefined) {
         return yield* Effect.fail(
           `check:changed: ${directory} has no package.json with a test script.`,
         );
       }
+      if (isChangedTestScript(testScript)) vitestSuites.add(directory);
     }
+    const suiteMax = testStepMax(Infinity);
     const results = yield* runSteps(
-      suiteSteps(input.suites, concurrency, (directory, slots, collect) =>
-        spawnVpIsolated(
-          fs,
-          spawner,
-          platform,
-          ["run", "--filter", `./${directory}`, "test"],
-          root,
-          { T3CODE_TEST_MAX_WORKERS: String(slots) },
-          collect,
-        ),
+      suiteSteps(
+        input.suites,
+        concurrency,
+        (directory, slots, collect, _progressed, pollProgress) =>
+          vitestSuites.has(directory)
+            ? Effect.scoped(
+                Effect.gen(function* () {
+                  const temp = yield* makeScopedTempDir(fs, "t3-check-changed-suite-", platform);
+                  const progress = path.join(temp, "progress");
+                  yield* fs.writeFileString(progress, "");
+                  const clearPoll = pollProgress(createTestProgressPoller(progress));
+                  yield* Effect.addFinalizer(() => Effect.sync(clearPoll));
+                  return yield* spawnVpIsolated(
+                    fs,
+                    spawner,
+                    platform,
+                    [
+                      "run",
+                      "--filter",
+                      `./${directory}`,
+                      "test",
+                      "--reporter=default",
+                      `--reporter=${VITEST_PROGRESS_REPORTER}`,
+                    ],
+                    root,
+                    { T3CODE_TEST_MAX_WORKERS: String(slots), [TEST_PROGRESS_ENV]: progress },
+                    collect,
+                  );
+                }),
+              ).pipe(
+                Effect.provideService(FileSystem.FileSystem, fs),
+                Effect.provideService(Path.Path, path),
+                Effect.catch((error) => Effect.succeed({ ok: false, output: String(error) })),
+              )
+            : spawnVpIsolated(
+                fs,
+                spawner,
+                platform,
+                ["run", "--filter", `./${directory}`, "test"],
+                root,
+                { T3CODE_TEST_MAX_WORKERS: String(slots) },
+                collect,
+              ),
+        (directory) => (vitestSuites.has(directory) ? suiteMax : undefined),
       ),
       {
         concurrency,
@@ -3244,19 +3339,14 @@ const checkChangedRun = Effect.fn("checkChanged.run")(function* (
   const cacheDirectory = yield* budgetDirectory(root);
   const slotDirectory = yield* hostBudgetDirectory();
   const testStepTimeout = testStepLimit(vitestTests.length);
-  const testStepMax = testStepMaxSeconds(
-    testStepTimeout,
-    explicitTimeout,
-    landing,
-    Option.isSome(testStepBudget),
-  );
+  const testStepUpperBound = testStepMax(vitestTests.length);
   const requestedTestSlots = Math.min(
     testWorkers,
     checkPolicy === null ? concurrency : Math.min(concurrency, checkPolicy.max_workers),
   );
   const testStep: Step<never> = {
     name: `test (${vitestTests.length} files)`,
-    run: (slots, collect, progressed) =>
+    run: (slots, collect, _progressed, pollProgress) =>
       Effect.scoped(
         Effect.gen(function* () {
           const temp = yield* makeScopedTempDir(fs, "t3-check-changed-tests-", platform);
@@ -3299,7 +3389,8 @@ const checkChangedRun = Effect.fn("checkChanged.run")(function* (
           );
           const progress = path.join(temp, "progress");
           yield* fs.writeFileString(progress, "");
-          yield* Effect.forkScoped(watchTestProgress(progress, progressed));
+          const clearPoll = pollProgress(createTestProgressPoller(progress));
+          yield* Effect.addFinalizer(() => Effect.sync(clearPoll));
           const env = {
             ...changedTestRequestEnv(request, testRuntime, workers, cache, state, head, install),
             ...hostCapabilitiesEnv(hostCapabilities),
@@ -3363,7 +3454,7 @@ const checkChangedRun = Effect.fn("checkChanged.run")(function* (
     serial: true,
     slowTest: true,
     timeoutSeconds: testStepTimeout,
-    ...(testStepMax === undefined ? {} : { maxSeconds: testStepMax }),
+    ...(testStepUpperBound === undefined ? {} : { maxSeconds: testStepUpperBound }),
   };
 
   const steps: Array<Step<never>> = [
@@ -3405,26 +3496,42 @@ const checkChangedRun = Effect.fn("checkChanged.run")(function* (
     ...nodeTestSteps(
       nodeTests,
       testStepLimit,
-      (batch) => (slots, collect) =>
-        spawnVpIsolated(
-          fs,
-          spawner,
-          platform,
-          [
-            "exec",
-            "node",
-            "--test",
-            `--test-concurrency=${slots}`,
-            "--test-reporter=spec",
-            "--test-reporter-destination=stdout",
-            "--test-reporter=./.github/scripts/check-test-failures.cjs",
-            "--test-reporter-destination=stdout",
-            ...batch,
-          ],
-          root,
-          {},
-          collect,
+      (batch) => (slots, collect, _progressed, pollProgress) =>
+        Effect.scoped(
+          Effect.gen(function* () {
+            const temp = yield* makeScopedTempDir(fs, "t3-check-changed-node-tests-", platform);
+            const progress = path.join(temp, "progress");
+            yield* fs.writeFileString(progress, "");
+            const clearPoll = pollProgress(createTestProgressPoller(progress));
+            yield* Effect.addFinalizer(() => Effect.sync(clearPoll));
+            return yield* spawnVpIsolated(
+              fs,
+              spawner,
+              platform,
+              [
+                "exec",
+                "node",
+                "--test",
+                `--test-concurrency=${slots}`,
+                "--test-reporter=spec",
+                "--test-reporter-destination=stdout",
+                "--test-reporter=./.github/scripts/check-test-failures.cjs",
+                "--test-reporter-destination=stdout",
+                `--test-reporter=${NODE_TEST_PROGRESS_REPORTER}`,
+                `--test-reporter-destination=${progress}`,
+                ...batch,
+              ],
+              root,
+              {},
+              collect,
+            );
+          }),
+        ).pipe(
+          Effect.provideService(FileSystem.FileSystem, fs),
+          Effect.provideService(Path.Path, path),
+          Effect.catch((error) => Effect.succeed({ ok: false, output: String(error) })),
         ),
+      testStepMax,
     ),
     ...(vitestTests.length > 0 ? [testStep] : []),
     // CI's Test Web job runs the same check; the fork's CI skips it, so the gate runs it here too.

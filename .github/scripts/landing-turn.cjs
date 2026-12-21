@@ -112,6 +112,9 @@ const PRE_TURN_TEST_STEP_MAX_SECONDS = Math.floor(TURN_MAX_MS / 1000);
 // renewal origin did not answer is tried again before the lease runs out.
 const LEASE_TTL_MS = 10 * 60 * 1000;
 const LEASE_RENEW_MS = LEASE_TTL_MS / 3;
+// Active landings refresh the worktree lock's `updatedAt` timestamp so a long pre-turn check + wait
+// never expires the lock while the lander is still alive, while a dead or uncleaned lock still expires.
+const WORKTREE_LOCK_RENEW_MS = LEASE_TTL_MS;
 // What a landing keeps back from its turn for the checks that are not the test step, and for the push.
 const LEASE_RESERVE_MS = 20 * 60 * 1000;
 const POLL_MS = 5000;
@@ -3668,12 +3671,23 @@ function acquireWorktreeLock({
   readHost,
   readStarted,
   probePid,
+  renewIntervalMs = WORKTREE_LOCK_RENEW_MS,
 }) {
   const lockPath = worktreeLockPath(cwd, env);
   if (!lockPath) {
-    return { token: null, lockPath: null, marker: null, updateHead() {}, release() {} };
+    return {
+      token: null,
+      lockPath: null,
+      marker: null,
+      updateHead() {},
+      renew() {
+        return false;
+      },
+      release() {},
+    };
   }
   const bootHost = (readHost ?? (() => dirtyMarkerHost({ platform })))();
+  const startedAt = new Date(now()).toISOString();
   const marker = {
     pid: process.pid,
     host: bootHost ?? os.hostname(),
@@ -3682,7 +3696,8 @@ function acquireWorktreeLock({
     token: randomUUID(),
     branch: branch || null,
     head,
-    startedAt: new Date(now()).toISOString(),
+    startedAt,
+    updatedAt: startedAt,
     owner: `pid:${process.pid}`,
   };
   const payload = serializeLock(marker);
@@ -3736,9 +3751,31 @@ function acquireWorktreeLock({
   const prevToken = activeWorktreeTokens.get(key);
   activeWorktreeTokens.set(key, marker.token);
   let released = false;
+  const persistOwnedLock = (patch) => {
+    if (released) return false;
+    try {
+      const current = JSON.parse(fs.readFileSync(lockPath, "utf8"));
+      if (!current || current.token !== marker.token) return false;
+      Object.assign(marker, patch);
+      writeFileAtomic(lockPath, serializeLock(marker));
+      return true;
+    } catch {
+      return false;
+    }
+  };
+  const renew = () => {
+    if (released) return false;
+    return persistOwnedLock({ updatedAt: new Date(now()).toISOString() });
+  };
+  const renewTimer =
+    Number.isFinite(renewIntervalMs) && renewIntervalMs > 0
+      ? setInterval(renew, renewIntervalMs)
+      : null;
+  renewTimer?.unref?.();
   const release = () => {
     if (released) return;
     released = true;
+    if (renewTimer) clearInterval(renewTimer);
     if (prevToken === undefined) activeWorktreeTokens.delete(key);
     else activeWorktreeTokens.set(key, prevToken);
     for (const stopSignal of STOP_SIGNALS) process.removeListener(stopSignal, onStopSignal);
@@ -3763,9 +3800,9 @@ function acquireWorktreeLock({
     marker,
     updateHead(nextHead) {
       if (released || !nextHead || marker.head === nextHead) return;
-      marker.head = nextHead;
-      writeFileAtomic(lockPath, serializeLock(marker));
+      persistOwnedLock({ head: nextHead, updatedAt: new Date(now()).toISOString() });
     },
+    renew,
     release,
   };
 }

@@ -69,6 +69,7 @@ import {
   splitTests,
   suiteSteps,
   tempDirEnv,
+  createTestProgressPoller,
   testStepMaxSeconds,
   testStepTimeoutSeconds,
   timeoutLines,
@@ -77,8 +78,8 @@ import {
   parseTreeEntries,
   testsReaching,
   uncachedTests,
-  watchTestProgress,
 } from "./check-changed.ts";
+import { NODE_TEST_PROGRESS_REPORTER } from "./lib/node-test-progress.ts";
 import { localVitePlusCommand } from "./check-changed-command.ts";
 import { cachedTestTasks, changedTestRequestEnv, hostUncachedTests } from "./lib/cached-tests.ts";
 import { PUBLISH_INTERVAL, stageTestCache, testCachePartition } from "./lib/staged-test-cache.ts";
@@ -262,14 +263,23 @@ describe("check:changed", { timeout: CHECK_RUN_MS }, () => {
   });
 
   it("budgets each full suite as a serial slowTest step, one worker for the server", () => {
-    const steps = suiteSteps(["apps/web", "apps/server"], 6, () =>
-      Effect.succeed({ ok: true, output: "" }),
+    const steps = suiteSteps(
+      ["apps/web", "apps/server"],
+      6,
+      () => Effect.succeed({ ok: true, output: "" }),
+      (dir) => (dir === "apps/server" ? 10_800 : undefined),
     );
     assert.deepStrictEqual(
-      steps.map(({ name, workers, serial, slowTest }) => [name, workers, serial, slowTest]),
+      steps.map(({ name, workers, serial, slowTest, maxSeconds }) => [
+        name,
+        workers,
+        serial,
+        slowTest,
+        maxSeconds,
+      ]),
       [
-        ["suite apps/web", 6, true, true],
-        ["suite apps/server", 1, true, true],
+        ["suite apps/web", 6, true, true, undefined],
+        ["suite apps/server", 1, true, true, 10_800],
       ],
     );
   });
@@ -1573,7 +1583,7 @@ describe("check:changed", { timeout: CHECK_RUN_MS }, () => {
             {
               name: "stalls at limit",
               timeoutSeconds: 10,
-              maxSeconds: 18,
+              maxSeconds: 19,
               run: (_slots, _collect, progressed) =>
                 Effect.sleep("8500 millis").pipe(
                   Effect.tap(() => Effect.sync(progressed)),
@@ -1602,7 +1612,7 @@ describe("check:changed", { timeout: CHECK_RUN_MS }, () => {
             [
               "stalls at limit",
               "TIMEOUT",
-              "killed after 18s: no progress for 10s",
+              "killed after 19s: no progress for 10s",
               { requested: 1, held: 1, starvedMs: 0 },
             ],
             [
@@ -1617,8 +1627,71 @@ describe("check:changed", { timeout: CHECK_RUN_MS }, () => {
       }),
   );
 
+  it.effect(
+    "samples pending file progress before declaring a hang at the boundary and counts a full idle interval after it",
+    () =>
+      Effect.gen(function* () {
+        const directory = yield* slotDirectory;
+        const stepWithProgressFile = (
+          name: string,
+          progressAtMs: number,
+          finishAtMs: number | undefined,
+          maxSeconds: number,
+        ): Step<never> => ({
+          name,
+          timeoutSeconds: 10,
+          maxSeconds,
+          run: (_slots, _collect, _progressed, pollProgress) =>
+            Effect.scoped(
+              Effect.gen(function* () {
+                const file = NodePath.join(directory, `${name.replaceAll(" ", "-")}.progress`);
+                NodeFS.writeFileSync(file, "");
+                const clear = pollProgress(createTestProgressPoller(file));
+                yield* Effect.addFinalizer(() =>
+                  Effect.sync(() => {
+                    clear();
+                    NodeFS.rmSync(file, { force: true });
+                  }),
+                );
+                yield* Effect.sleep(`${progressAtMs} millis`);
+                NodeFS.appendFileSync(file, "\n");
+                if (finishAtMs === undefined) return yield* Effect.never;
+                yield* Effect.sleep(`${finishAtMs - progressAtMs} millis`);
+                return { ok: true, output: "" };
+              }),
+            ),
+        });
+
+        const fiber = yield* runSteps(
+          [
+            stepWithProgressFile("at 9.1s", 9100, 10_200, 60),
+            stepWithProgressFile("at 9.7s", 9700, 10_200, 60),
+            stepWithProgressFile("hangs after 9.7s", 9700, undefined, 60),
+          ],
+          { concurrency: 3, timeoutSeconds: 3600, slotDirectory: directory },
+        ).pipe(Effect.forkChild);
+        for (let step = 0; step < 220; step++) yield* TestClock.adjust("100 millis");
+        const results = yield* Fiber.join(fiber);
+
+        assert.deepStrictEqual(
+          results.map(({ name, outcome, time }) => [name, outcome, time]),
+          [
+            ["at 9.1s", "pass", "10.2s"],
+            ["at 9.7s", "pass", "10.2s"],
+            ["hangs after 9.7s", "TIMEOUT", "killed after 20s: no progress for 10s"],
+          ],
+        );
+      }),
+  );
+
   it("names the slots a timed-out step held and how long it was short of them", () => {
-    const cores = { slots: 6, setBy: "cores", cores: 18, memoryBytes: 40 * GiB } as const;
+    const cores = {
+      slots: 6,
+      setBy: "cores",
+      cores: 18,
+      memoryBytes: 40 * GiB,
+      memoryKind: "available",
+    } as const;
     assert.deepStrictEqual(
       timeoutLines(
         [
@@ -1639,7 +1712,7 @@ describe("check:changed", { timeout: CHECK_RUN_MS }, () => {
     );
   });
 
-  it("names free memory as what set a timed-out run's slots", () => {
+  it("names available or total memory accurately when memory set a timed-out run's slots", () => {
     assert.deepStrictEqual(
       timeoutLines(
         [
@@ -1649,7 +1722,13 @@ describe("check:changed", { timeout: CHECK_RUN_MS }, () => {
             slots: { requested: 1, held: 1, starvedMs: 0 },
           },
         ],
-        { slots: 1, setBy: "memory", cores: 16, memoryBytes: 1.4 * GiB },
+        {
+          slots: 1,
+          setBy: "memory",
+          cores: 16,
+          memoryBytes: 1.4 * GiB,
+          memoryKind: "available",
+        },
       ),
       [
         "  TIMEOUT: ran past its time limit and was killed; this is not a check failure.",
@@ -1665,7 +1744,13 @@ describe("check:changed", { timeout: CHECK_RUN_MS }, () => {
             slots: { requested: 2, held: 1, starvedMs: 3_600_000 },
           },
         ],
-        { slots: 2, setBy: "memory", cores: 16, memoryBytes: 13 * GiB },
+        {
+          slots: 2,
+          setBy: "memory",
+          cores: 16,
+          memoryBytes: 13 * GiB,
+          memoryKind: "available",
+        },
       ),
       [
         "  TIMEOUT: ran past its time limit and was killed; this is not a check failure.",
@@ -1674,10 +1759,33 @@ describe("check:changed", { timeout: CHECK_RUN_MS }, () => {
         "    This run had 2 slots: each slot takes 6 GiB of memory, and 13.0 GiB was available.",
       ],
     );
+    // macOS sizes from NodeOS.totalmem(), never reporting installed memory as available memory.
+    assert.deepStrictEqual(
+      timeoutLines(
+        [
+          {
+            name: "test (199 files)",
+            outcome: "TIMEOUT",
+            slots: { requested: 2, held: 2, starvedMs: 0 },
+          },
+        ],
+        { slots: 2, setBy: "memory", cores: 10, memoryBytes: 16 * GiB, memoryKind: "total" },
+      ),
+      [
+        "  TIMEOUT: ran past its time limit and was killed; this is not a check failure.",
+        "    This run had 2 slots: each slot takes 6 GiB of memory, and 16.0 GiB total memory was installed.",
+      ],
+    );
   });
 
   it("advises a longer timeout only when neither slots nor memory explain a TIMEOUT", () => {
-    const cores = { slots: 6, setBy: "cores", cores: 18, memoryBytes: 40 * GiB } as const;
+    const cores = {
+      slots: 6,
+      setBy: "cores",
+      cores: 18,
+      memoryBytes: 40 * GiB,
+      memoryKind: "available",
+    } as const;
     const step = { name: "lint", slots: { requested: 1, held: 1, starvedMs: 0 } };
     assert.deepStrictEqual(timeoutLines([{ ...step, outcome: "pass" }], cores), []);
     assert.deepStrictEqual(timeoutLines([{ ...step, outcome: "TIMEOUT" }], cores), [
@@ -2849,25 +2957,21 @@ describe("check:changed", { timeout: CHECK_RUN_MS }, () => {
     assert.strictEqual(testStepMaxSeconds(5400, false, true, true), undefined);
   });
 
-  it.effect("reports progress once for each second in which test groups finished files", () =>
+  it.effect("polls a progress file only when test runners append new bytes", () =>
     Effect.gen(function* () {
       const file = NodePath.join(yield* slotDirectory, "progress");
       NodeFS.writeFileSync(file, "");
-      let progressed = 0;
-      const watcher = yield* watchTestProgress(file, () => progressed++).pipe(Effect.forkChild);
-      yield* TestClock.adjust("1 second");
+      const poll = createTestProgressPoller(file);
+      assert.strictEqual(yield* poll(), false);
       NodeFS.appendFileSync(file, "\n\n");
-      yield* TestClock.adjust("1 second");
-      yield* TestClock.adjust("1 second");
+      assert.strictEqual(yield* poll(), true);
+      assert.strictEqual(yield* poll(), false);
       NodeFS.appendFileSync(file, "\n");
-      yield* TestClock.adjust("1 second");
-      yield* Fiber.interrupt(watcher);
-
-      assert.strictEqual(progressed, 2);
+      assert.strictEqual(yield* poll(), true);
     }),
   );
 
-  it("gives each node --test batch the test step's time limit for its file count", () => {
+  it("gives each node --test batch its time limit and progress ceiling when not fixed", () => {
     const files = Array.from(
       { length: 36 },
       (_, index) => `.github/scripts/case-${index}.test.cjs`,
@@ -2876,17 +2980,144 @@ describe("check:changed", { timeout: CHECK_RUN_MS }, () => {
       files,
       (count) => testStepTimeoutSeconds(count, 900, false),
       () => () => Effect.never,
+      (count) => testStepMaxSeconds(testStepTimeoutSeconds(count, 900, false), false, false),
     );
     assert.deepStrictEqual(
-      steps.map(({ name, workers, serial, timeoutSeconds }) => ({
+      steps.map(({ name, workers, serial, timeoutSeconds, maxSeconds }) => ({
         name,
         workers,
         serial,
         timeoutSeconds,
+        maxSeconds,
       })),
-      [{ name: "node --test (36 files)", workers: 36, serial: true, timeoutSeconds: 3600 }],
+      [
+        {
+          name: "node --test (36 files)",
+          workers: 36,
+          serial: true,
+          timeoutSeconds: 3600,
+          maxSeconds: 10_800,
+        },
+      ],
     );
+    const fixed = nodeTestSteps(
+      files,
+      (count) => testStepTimeoutSeconds(count, 600, true),
+      () => () => Effect.never,
+      (count) => testStepMaxSeconds(testStepTimeoutSeconds(count, 600, true), true, false),
+    );
+    assert.strictEqual(fixed[0]?.timeoutSeconds, 600);
+    assert.strictEqual(fixed[0]?.maxSeconds, undefined);
   });
+
+  it("reports each finished node --test case to the progress file for the hang guard", () => {
+    const dir = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "t3-node-test-prog-"));
+    try {
+      const progress = NodePath.join(dir, "progress");
+      const testFile = NodePath.join(dir, "sample.test.mjs");
+      NodeFS.writeFileSync(progress, "");
+      NodeFS.writeFileSync(
+        testFile,
+        `import test from "node:test";
+         test("passes", () => {});
+         test("fails", () => { throw new Error("expected"); });`,
+      );
+      const res = NodeChildProcess.spawnSync(
+        process.execPath,
+        [
+          "--test",
+          `--test-reporter=${NODE_TEST_PROGRESS_REPORTER}`,
+          `--test-reporter-destination=${progress}`,
+          testFile,
+        ],
+        { encoding: "utf8" },
+      );
+      assert.strictEqual(res.status, 1);
+      assert.strictEqual(NodeFS.readFileSync(progress, "utf8"), "\n\n");
+    } finally {
+      NodeFS.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it.effect(
+    "keeps a progressing node --test batch alive under contention and kills a stuck one",
+    () =>
+      Effect.gen(function* () {
+        const directory = yield* slotDirectory;
+        const holding = yield* Deferred.make<void>();
+        const release = yield* Deferred.make<void>();
+        const other = yield* runSteps(
+          [
+            {
+              name: "other run",
+              workers: 3,
+              run: () =>
+                Deferred.succeed(holding, undefined).pipe(
+                  Effect.andThen(Deferred.await(release)),
+                  Effect.as({ ok: true, output: "" }),
+                ),
+            },
+          ],
+          { concurrency: 4, timeoutSeconds: 3600, slotDirectory: directory },
+        ).pipe(Effect.forkChild);
+        yield* Deferred.await(holding);
+
+        const batchFiles = Array.from({ length: 4 }, (_, i) => `.github/scripts/f-${i}.test.cjs`);
+        const progress = NodePath.join(directory, "node-batch.progress");
+        NodeFS.writeFileSync(progress, "");
+        const [progressingBatch] = nodeTestSteps(
+          batchFiles,
+          () => 10,
+          () => (_slots, _collect, _progressed, pollProgress) =>
+            Effect.scoped(
+              Effect.gen(function* () {
+                const clear = pollProgress(createTestProgressPoller(progress));
+                yield* Effect.addFinalizer(() => Effect.sync(clear));
+                for (let i = 0; i < 4; i++) {
+                  yield* Effect.sleep("5 seconds");
+                  NodeFS.appendFileSync(progress, "\n");
+                }
+                return { ok: true, output: "" };
+              }),
+            ),
+          () => 60,
+        );
+        const [stuckBatch] = nodeTestSteps(
+          [".github/scripts/stuck.test.cjs"],
+          () => 10,
+          () => () => Effect.never,
+          () => 60,
+        );
+
+        const fiber = yield* runSteps([progressingBatch!, stuckBatch!], {
+          concurrency: 4,
+          timeoutSeconds: 3600,
+          slotDirectory: directory,
+        }).pipe(Effect.forkChild);
+        for (let second = 0; second < 35; second++) yield* TestClock.adjust("1 second");
+        const results = yield* Fiber.join(fiber);
+        yield* Deferred.succeed(release, undefined);
+        yield* Fiber.join(other);
+
+        assert.deepStrictEqual(
+          results.map(({ name, outcome, time, slots }) => [name, outcome, time, slots]),
+          [
+            [
+              "node --test (4 files)",
+              "pass",
+              "20.0s",
+              { requested: 4, held: 1, starvedMs: 20_000 },
+            ],
+            [
+              "node --test (1 files)",
+              "TIMEOUT",
+              "killed after 10s: no progress for 10s",
+              { requested: 1, held: 1, starvedMs: 0 },
+            ],
+          ],
+        );
+      }),
+  );
 
   it("splits a path list into steps whose arguments fit a Windows command line", () => {
     assert.deepStrictEqual(argumentBatches([], 10), []);
@@ -4634,6 +4865,7 @@ function cachedGroupFixture() {
     "scripts/lib/server-test-durations.ts",
     "scripts/lib/cached-vitest-options.ts",
     "scripts/lib/run-cached-test-group.ts",
+    "scripts/lib/test-progress.ts",
     "scripts/lib/windows-stall.ts",
     ".github/scripts/check-test-failures.cjs",
     ".github/scripts/git-history.cjs",
@@ -4746,6 +4978,8 @@ function launcherFixture(caller: Readonly<Record<string, string>> = {}) {
     "scripts/lib/server-test-durations.ts",
     "scripts/lib/cached-vitest-options.ts",
     "scripts/lib/run-cached-test-group.ts",
+    "scripts/lib/test-progress.ts",
+    "scripts/lib/node-test-progress.ts",
     "scripts/lib/windows-stall.ts",
     "scripts/lib/staged-test-cache.ts",
     "scripts/lib/erased-type-edit.ts",
@@ -5371,11 +5605,14 @@ it("runs node --test before Vitest, stops remaining slow steps under CHECK_CHANG
   );
 
   const oneSlot = { requested: 1, held: 1, starvedMs: expect.any(Number) };
+  const expectedMemoryKind =
+    HostProcess.Platform.defaultValue() === "darwin" ? "total" : "available";
   const onOneSlot = {
     slots: 1,
     setBy: "override",
     cores: expect.any(Number),
     memoryBytes: expect.any(Number),
+    memoryKind: expectedMemoryKind,
   };
   // Under --concurrency 1, steps run and log one by one in list order: node --test before Vitest.
   const passing = project.run("", "", project.source, ["--concurrency", "1"], {
@@ -6794,6 +7031,7 @@ it("writes CHECK_CHANGED_METRICS_FILE on pass and fail, excludes slot wait from 
         setBy: "override",
         cores: expect.any(Number),
         memoryBytes: expect.any(Number),
+        memoryKind: HostProcess.Platform.defaultValue() === "darwin" ? "total" : "available",
       },
     });
 
@@ -6822,6 +7060,7 @@ it("writes CHECK_CHANGED_METRICS_FILE on pass and fail, excludes slot wait from 
         setBy: "override",
         cores: expect.any(Number),
         memoryBytes: expect.any(Number),
+        memoryKind: HostProcess.Platform.defaultValue() === "darwin" ? "total" : "available",
       },
     });
 
