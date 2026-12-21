@@ -16275,17 +16275,19 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
   );
 
   it.effect.each([
-    { text: "Rebase onto main", restarts: 2, resent: true },
+    { text: "Rebase onto main", restarts: 2, resent: true, thread: "restart-unconfirmed-2" },
     // A /goal reaches the provider verbatim, so an unconfirmed one is not replayed.
-    { text: "/goal Ship the release", restarts: 1, resent: false },
+    { text: "/goal Ship the release", restarts: 1, resent: false, thread: "restart-unconfirmed-1" },
+    // A second copy of an incident fix prompt could start a second fix on the same incident.
+    { text: "Fix the incident", restarts: 1, resent: false, thread: "incident-fix:9688:1" },
   ] as const)(
     "keeps the doubt about a message the restart may have sent: %j",
-    ({ text, restarts, resent }) =>
+    ({ text, restarts, resent, thread }) =>
       Effect.gen(function* () {
         const orchestrator = yield* Orchestrator.OrchestratorV2;
         const recovery = yield* ProviderRuntimeRecoveryService.ProviderRuntimeRecoveryService;
         const eventSink = yield* EventSink.EventSinkV2;
-        const threadId = ThreadId.make(`restart-unconfirmed-${restarts}`);
+        const threadId = ThreadId.make(thread);
         yield* orchestrator.dispatch({
           type: "thread.create",
           createdBy: "user",

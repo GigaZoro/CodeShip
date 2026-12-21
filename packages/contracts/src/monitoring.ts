@@ -2,9 +2,11 @@ import * as Schema from "effect/Schema";
 
 import {
   CommandId,
+  EnvironmentId,
   ForwardCompatibleArray,
   IsoDateTime,
   NonNegativeInt,
+  PositiveInt,
   ProjectId,
   RunId,
   ThreadId,
@@ -645,6 +647,66 @@ export const MonitoringFixOutcomeResult = Schema.Struct({
 });
 export type MonitoringFixOutcomeResult = typeof MonitoringFixOutcomeResult.Type;
 
+export const IncidentFixPlatform = Schema.Literals(["linux", "darwin", "windows"]);
+export type IncidentFixPlatform = typeof IncidentFixPlatform.Type;
+
+export const IncidentFixEntryPoint = Schema.Literals([
+  "monitoring",
+  "starter",
+  "manual",
+  "chat_doctor",
+  "peer",
+]);
+export type IncidentFixEntryPoint = typeof IncidentFixEntryPoint.Type;
+
+/** Whole-commit revert authorization details (same platform, 45m+ landing refusal, no fix queued). */
+export const IncidentFixRevertRequest = Schema.Struct({
+  culpritSha: TrimmedNonEmptyString.check(Schema.isPattern(/^[0-9a-f]{7,40}$/i)),
+  culpritPlatform: IncidentFixPlatform,
+  verdictAt: IsoDateTime,
+  landingRefused: Schema.Boolean,
+  fixQueued: Schema.Boolean,
+});
+export type IncidentFixRevertRequest = typeof IncidentFixRevertRequest.Type;
+
+export const IncidentFixRequest = Schema.Struct({
+  incidentId: PositiveInt,
+  environmentId: EnvironmentId.check(Schema.isMaxLength(200)),
+  disposition: Schema.Literals(["code", "tracking"]),
+  lastSeenAt: Schema.optional(IsoDateTime),
+  reproduced: Schema.optional(Schema.Boolean),
+  /** When set, the fix worker may start only on a host matching this OS platform. */
+  platform: Schema.optional(IncidentFixPlatform),
+  entryPoint: Schema.optional(IncidentFixEntryPoint),
+  /** Optional whole-commit revert request through land-main's approval path (capped at 2/day). */
+  revert: Schema.optional(IncidentFixRevertRequest),
+});
+export type IncidentFixRequest = typeof IncidentFixRequest.Type;
+
+export const IncidentOccurrence = Schema.Struct({
+  incidentFix: IncidentFixRequest,
+  ownerLabel: Schema.optional(TrimmedNonEmptyString.check(Schema.isMaxLength(200))),
+  projectId: ProjectId.check(Schema.isMaxLength(200)),
+  threadId: ThreadId.check(Schema.isMaxLength(200)),
+  code: MonitoringFindingCode,
+  receiptId: TrimmedNonEmptyString.check(Schema.isMaxLength(200)),
+  observedAt: IsoDateTime,
+});
+export type IncidentOccurrence = typeof IncidentOccurrence.Type;
+
+export const IncidentFixOutcome = Schema.Struct({
+  incidentId: PositiveInt,
+  threadId: ThreadId.check(Schema.isMaxLength(200)),
+  outcome: Schema.Literals(["fixed", "failed", "abandoned"]),
+  /** Durable fencing revision from the claim; mismatched revisions are rejected as stale. */
+  fencingRevision: Schema.optional(PositiveInt),
+});
+export type IncidentFixOutcome = typeof IncidentFixOutcome.Type;
+
+const INCIDENT_FIX_THREAD_ID_PATTERN = /^incident-fix:\d+:\d+$/;
+export const isIncidentFixThreadId = (threadId: string): boolean =>
+  INCIDENT_FIX_THREAD_ID_PATTERN.test(threadId);
+
 /**
  * Starts a chat that traces one weak point to its root cause and fixes it. The chats are this
  * environment's; the server reads their analyses, so the chat sees what Monitoring saw.
@@ -652,6 +714,7 @@ export type MonitoringFixOutcomeResult = typeof MonitoringFixOutcomeResult.Type;
 const fixChatFields = {
   /** A retry with this id opens the fix chat that the first attempt started. */
   commandId: CommandId,
+  incidentFix: Schema.optional(IncidentFixRequest),
   /** Where the user asked; absent means web. */
   creationSource: Schema.optional(Schema.Literals(["web", "mobile"])),
   code: MonitoringFindingCode,

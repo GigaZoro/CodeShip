@@ -1,6 +1,15 @@
-import { EnvironmentId, NodeId, ProjectId, RunId, ThreadId } from "@t3tools/contracts/baseSchemas";
+import {
+  CommandId,
+  EnvironmentId,
+  NodeId,
+  ProjectId,
+  RunId,
+  ThreadId,
+} from "@t3tools/contracts/baseSchemas";
 import { type ChatAttachment, ChatAttachmentId } from "@t3tools/contracts/chatAttachment";
+import type { ExecutionEnvironmentDescriptor } from "@t3tools/contracts/environment";
 import { GitCommandError } from "@t3tools/contracts/git";
+import type { IncidentFixRequest, MonitoringThreadSummary } from "@t3tools/contracts/monitoring";
 import type { ModelSelection } from "@t3tools/contracts/modelSelection";
 import type {
   OrchestrationV2AppThread,
@@ -30,6 +39,7 @@ import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import * as Cause from "effect/Cause";
 import * as ConfigProvider from "effect/ConfigProvider";
+import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
@@ -38,6 +48,7 @@ import * as FileSystem from "effect/FileSystem";
 import * as Path from "effect/Path";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
+import * as SqlClient from "effect/sql/SqlClient";
 import * as Stream from "effect/Stream";
 import { ChildProcessSpawner } from "effect/process";
 import * as TestClock from "effect/testing/TestClock";
@@ -48,6 +59,12 @@ import * as AccountRouting from "../../../orchestration-v2/AccountRouting.ts";
 import * as ProjectionStore from "../../../orchestration-v2/ProjectionStore.ts";
 import * as ProviderAdapterRegistry from "../../../orchestration-v2/ProviderAdapterRegistry.ts";
 import * as ThreadLaunch from "../../../orchestration-v2/ThreadLaunchService.ts";
+import * as IncidentFixes from "../../../monitoring/IncidentFixes.ts";
+import * as MonitoringFixChats from "../../../monitoring/MonitoringFixChats.ts";
+import * as Monitoring from "../../../monitoring/MonitoringService.ts";
+import * as T3ProjectFileLoader from "../../../project/T3ProjectFileLoader.ts";
+import * as Sqlite from "../../../persistence/Sqlite.ts";
+import * as ServerEnvironment from "../../../environment/ServerEnvironment.ts";
 import * as ThreadManagement from "../../../orchestration-v2/ThreadManagementService.ts";
 import { originalDemandId } from "../../../orchestration-v2/demandId.ts";
 import * as ServerConfig from "../../../config.ts";
@@ -154,7 +171,8 @@ const clientLaunchHarness = (input: {
   }>;
   /** The caller's runs, and the commands the launch dispatched on it. */
   readonly callerRuns?: ReadonlyArray<
-    Pick<OrchestrationV2Run, "id" | "ordinal" | "status" | "rootNodeId">
+    Pick<OrchestrationV2Run, "id" | "ordinal" | "status" | "rootNodeId"> &
+      Partial<Pick<OrchestrationV2Run, "modelSelection">>
   >;
   readonly dispatched?: Array<OrchestrationV2ServerCommand>;
   /** Projection reads beyond usage limits, such as the ones the user exemption makes. */
@@ -186,6 +204,7 @@ const clientLaunchHarness = (input: {
     return input.launchShell?.(shell, read) ?? shell;
   };
   const layerDependencies = Layer.mergeAll(
+    Layer.mock(IncidentFixes.IncidentFixes)({}),
     ProviderAdapterRegistry.layerFromAdapters([]),
     ServerSettings.layerTest({
       fallbackModelSelection: input.fallbackModel ?? null,
@@ -1325,6 +1344,442 @@ it.effect("a launch reusing a clientRequestId with a different message is refuse
       result: { code: "invalid_request" },
     });
     expect(JSON.stringify(refused?.result)).toContain("clientRequestId-reused");
+    expect(launched).toHaveLength(1);
+  }),
+);
+
+it.effect(
+  "the starter, Chat Doctor and Monitoring share one worker while receipts arrive (AB#9688)",
+  () =>
+    Effect.gen(function* () {
+      const launched: Array<ThreadLaunch.ThreadLaunchInput> = [];
+      const openingLaunched = yield* Deferred.make<void>();
+      const releaseOpening = yield* Deferred.make<void>();
+      const runId = RunId.make("incident-run");
+      const run = {
+        id: runId,
+        status: "running" as OrchestrationV2Run["status"],
+        ordinal: 1,
+        rootNodeId: null,
+        modelSelection: {
+          instanceId: ProviderInstanceId.make("claudeAgent"),
+          model: "claude-opus",
+        },
+      };
+      const { projectId, dependencies: base } = clientLaunchHarness({
+        runtimeModeCeiling: "auto",
+        launched,
+        callerRuns: [run],
+        launchShell: (shell) => ({
+          ...shell,
+          activeRunId: runId,
+          settledAt: run.status === "failed" ? DateTime.makeUnsafe(0) : null,
+        }),
+        onLaunch: () =>
+          Deferred.succeed(openingLaunched, undefined).pipe(
+            Effect.andThen(Deferred.await(releaseOpening)),
+          ),
+      });
+      const environmentId = EnvironmentId.make("env-local");
+      const incidentFix = { incidentId: 9688, environmentId, disposition: "code" as const };
+      const tracking = { ...incidentFix, incidentId: 9689, disposition: "tracking" as const };
+      const evidence = ThreadId.make("evidence");
+      const trackingEvidence = ThreadId.make("tracking");
+      const code = "run_failures" as const;
+      const fixtures = Layer.mergeAll(
+        base,
+        Layer.mock(ServerEnvironment.ServerEnvironment)({
+          getEnvironmentId: Effect.succeed(environmentId),
+          getDescriptor: Effect.succeed({
+            environmentId,
+            label: "Local Linux",
+            platform: { os: "linux", arch: "x64" },
+            serverVersion: "test",
+          } as unknown as ExecutionEnvironmentDescriptor),
+        }),
+        Layer.mock(T3ProjectFileLoader.T3ProjectFileLoader)({ load: () => Effect.succeedNone }),
+        Layer.mock(Monitoring.MonitoringService)({
+          summaries: (ids) =>
+            Effect.succeed(
+              ids.map(
+                (threadId) =>
+                  ({
+                    threadId,
+                    projectId,
+                    title: "Evidence",
+                    findings: [{ code, count: 1, wastedMs: 1, detail: null }],
+                  }) as unknown as MonitoringThreadSummary,
+              ),
+            ),
+        }),
+        Sqlite.layerMemory,
+      );
+      const incidentFixes = IncidentFixes.layer.pipe(
+        Layer.provide(
+          Layer.mock(GitVcsDriver.GitVcsDriver)({
+            fetchRemoteTrackingBranch: () => Effect.void,
+            resolveCommit: () => Effect.succeed({ commitSha: "main-fix-base" }),
+            resolveDefaultBranchName: () => Effect.succeed("main"),
+          }),
+        ),
+        Layer.provide(fixtures),
+        Layer.orDie,
+      );
+      const dependencies = Layer.merge(fixtures, incidentFixes);
+      const provided = yield* Layer.build(dependencies);
+      const toolkit = yield* ProjectToolkit.pipe(
+        Effect.provide(McpToolAccess.HandlersLayer.layer(ProjectHandlers.layer)),
+      );
+      const monitor = yield* MonitoringFixChats.MonitoringFixChats.pipe(
+        Effect.provide(MonitoringFixChats.layer),
+        Effect.provide(provided),
+      );
+      type Selection = Pick<IncidentFixRequest, "incidentId" | "environmentId" | "disposition"> & {
+        readonly entryPoint?: NonNullable<IncidentFixRequest["entryPoint"]>;
+      };
+      const record = (index: number, entry: Selection = incidentFix, threadId = evidence) =>
+        toolkit
+          .handle("t3_incident_record_occurrence", {
+            incidentFix: entry,
+            projectId,
+            threadId,
+            code,
+            receiptId: `receipt-${index}`,
+            observedAt: "1970-01-01T00:00:00.000Z",
+          })
+          .pipe(
+            Stream.unwrap,
+            Stream.runCollect,
+            Effect.provide(provided),
+            Effect.tap((replies) =>
+              Effect.sync(() => {
+                expect(replies.at(-1)).toMatchObject({
+                  isFailure: false,
+                  result: { recorded: true },
+                });
+              }),
+            ),
+          );
+      const fix = (message: string, entry: Selection = incidentFix) =>
+        toolkit
+          .handle("t3_incident_fix_launch", {
+            incidentFix: entry,
+            title: "Fix incident",
+            projectId,
+            message,
+          })
+          .pipe(
+            Stream.unwrap,
+            Stream.runCollect,
+            Effect.provide(provided),
+            Effect.map((replies) => replies.at(-1)),
+          );
+      const fromMonitoring = (threadId: ThreadId) =>
+        monitor.start({
+          projectId,
+          code,
+          threadIds: [threadId],
+          commandId: CommandId.make("button"),
+          creationSource: "web",
+        });
+      yield* record(0);
+      yield* record(0, tracking, trackingEvidence);
+
+      const starter = yield* fix("Starter", { ...incidentFix, entryPoint: "starter" }).pipe(
+        Effect.forkChild,
+      );
+      expect(
+        yield* Effect.raceFirst(Deferred.await(openingLaunched), Fiber.join(starter)),
+      ).toBeUndefined();
+      const doctor = yield* fix("Chat Doctor", { ...incidentFix, entryPoint: "chat_doctor" }).pipe(
+        Effect.forkChild,
+      );
+      const monitoring = yield* fromMonitoring(evidence).pipe(Effect.forkChild);
+      yield* Effect.forEach(
+        Array.from({ length: 20 }, (_, index) => index),
+        (index) => record(index),
+        {
+          concurrency: "unbounded",
+        },
+      );
+      yield* Deferred.succeed(releaseOpening, undefined);
+      const results = [yield* Fiber.join(starter), yield* Fiber.join(doctor)];
+      expect(launched).toHaveLength(1);
+      expect(launched[0]?.initialMessage?.text).toContain("fencingRevision=1");
+      expect(yield* Fiber.join(monitoring)).toMatchObject({ threadId: launched[0]?.threadId });
+      for (const result of results) {
+        expect(result).toMatchObject({
+          isFailure: false,
+          result: { threadId: launched[0]?.threadId, fencingRevision: 1 },
+        });
+      }
+      const sql = yield* SqlClient.SqlClient.pipe(Effect.provide(provided));
+      expect(
+        yield* sql`
+          SELECT COUNT(*) AS count FROM monitoring_incident_occurrences WHERE incident_id = ${incidentFix.incidentId}
+        `,
+      ).toEqual([{ count: 20 }]);
+      // The recorded tracking disposition also wins over a later caller that asks for a code fix.
+      expect(yield* fix("Try tracking", { ...tracking, disposition: "code" })).toMatchObject({
+        isFailure: true,
+      });
+      expect(yield* fromMonitoring(trackingEvidence).pipe(Effect.flip)).toMatchObject({
+        reason: "launch-failed",
+      });
+      expect(launched).toHaveLength(1);
+
+      run.status = "failed";
+      const secondReply = yield* fix("Second cycle");
+      expect(secondReply).toMatchObject({
+        isFailure: false,
+        result: { fencingRevision: 2 },
+      });
+      expect(launched).toHaveLength(2);
+      expect(yield* fix("Third cycle")).toMatchObject({
+        isFailure: true,
+        result: { message: expect.stringContaining("Blocked-Needs-Human") },
+      });
+      expect(launched).toHaveLength(2);
+    }),
+);
+
+it.effect(
+  "lets a worker launched by a fenced link report during its run and rejects stale revisions",
+  () =>
+    Effect.gen(function* () {
+      const threadId = ThreadId.make("incident-fix:314:1");
+      const shell = {
+        ...McpToolAccessTestkit.liveThreadShell(threadId),
+        linkOrigin: {
+          sessionId: "linked-session",
+          label: "Linked machine",
+          access: "auto" as const,
+        },
+      };
+      const { dependencies } = clientLaunchHarness({
+        runtimeModeCeiling: "auto",
+        launched: [],
+        callerThreads: [{ shell, attachments: [] }],
+      });
+      const report = {
+        incidentId: 314,
+        threadId,
+        outcome: "fixed" as const,
+        fencingRevision: 2,
+      };
+      const toolkit = yield* ProjectToolkit.pipe(
+        Effect.provide(McpToolAccess.HandlersLayer.layer(ProjectHandlers.layer)),
+      );
+      const serviceLayer = Layer.merge(
+        dependencies,
+        Layer.mock(IncidentFixes.IncidentFixes)({
+          reportOutcome: (input, callerId) =>
+            input.fencingRevision !== 2
+              ? Effect.fail(new IncidentFixes.IncidentFixError({ reason: "stale-callback" }))
+              : Effect.sync(() => {
+                  expect(input).toMatchObject(report);
+                  expect(callerId).toBe(threadId);
+                  return { pending: true };
+                }),
+        }),
+      );
+      const staleReplies = yield* toolkit
+        .handle("t3_incident_fix_outcome", { ...report, fencingRevision: 1 })
+        .pipe(Stream.unwrap, Stream.runCollect, Effect.provide(serviceLayer));
+      expect(staleReplies.at(-1)).toMatchObject({
+        isFailure: true,
+        result: { code: "invalid_request" },
+      });
+      const replies = yield* toolkit
+        .handle("t3_incident_fix_outcome", report)
+        .pipe(Stream.unwrap, Stream.runCollect, Effect.provide(serviceLayer));
+      expect(replies.at(-1)).toMatchObject({
+        isFailure: false,
+        result: { recorded: true, message: "Recorded. Checked when the worker’s run ends." },
+      });
+    }),
+);
+
+it.effect(
+  "reattaches an incident worker created before its run starts without failing on appended instructions and surfaces revert authorization",
+  () =>
+    Effect.gen(function* () {
+      const launched: Array<ThreadLaunch.ThreadLaunchInput> = [];
+      const environmentId = EnvironmentId.make("env-reattach");
+      const verdictAt = "2026-12-11T00:00:00.000Z";
+      yield* TestClock.setTime(Date.parse("2026-12-11T01:00:00.000Z"));
+      const { projectId, dependencies: base } = clientLaunchHarness({
+        runtimeModeCeiling: "auto",
+        launched,
+        launchShell: (shell) => ({
+          ...shell,
+          activeRunId: null,
+          latestRunId: null,
+        }),
+      });
+      const fixtures = Layer.mergeAll(
+        base,
+        Layer.mock(ServerEnvironment.ServerEnvironment)({
+          getEnvironmentId: Effect.succeed(environmentId),
+          getDescriptor: Effect.succeed({
+            environmentId,
+            label: "Local Linux",
+            platform: { os: "linux", arch: "x64" },
+            serverVersion: "test",
+          } as unknown as ExecutionEnvironmentDescriptor),
+        }),
+        Layer.mock(GitVcsDriver.GitVcsDriver)({
+          fetchRemoteTrackingBranch: () => Effect.void,
+          resolveCommit: () => Effect.succeed({ commitSha: "1".repeat(40) }),
+          resolveDefaultBranchName: () => Effect.succeed("main"),
+        }),
+        Sqlite.layerMemory,
+      );
+      const incidentFixes = IncidentFixes.layer.pipe(Layer.provide(fixtures), Layer.orDie);
+      const provided = yield* Layer.build(Layer.merge(fixtures, incidentFixes));
+      const toolkit = yield* ProjectToolkit.pipe(
+        Effect.provide(McpToolAccess.HandlersLayer.layer(ProjectHandlers.layer)),
+      );
+      const culpritSha = "a".repeat(40);
+      const incidentFix = {
+        incidentId: 9756,
+        environmentId,
+        disposition: "code" as const,
+        reproduced: true,
+        platform: "linux" as const,
+        revert: {
+          culpritSha,
+          culpritPlatform: "linux" as const,
+          verdictAt,
+          landingRefused: true,
+          fixQueued: false,
+        },
+      };
+      const first = yield* toolkit
+        .handle("t3_incident_fix_launch", {
+          incidentFix,
+          title: "Revert culprit",
+          projectId,
+          message: "Starter prompt",
+        })
+        .pipe(Stream.unwrap, Stream.runCollect, Effect.provide(provided));
+      expect(first.at(-1)).toMatchObject({
+        isFailure: false,
+        result: {
+          fencingRevision: 1,
+          revertAuthorized: { culpritSha, platform: "linux" },
+        },
+      });
+      // Reattach while claim.thread exists and claim.run is still null (different entry point message).
+      const reattached = yield* toolkit
+        .handle("t3_incident_fix_launch", {
+          incidentFix: { ...incidentFix, entryPoint: "chat_doctor" as const },
+          title: "Revert culprit",
+          projectId,
+          message: "Chat Doctor prompt",
+        })
+        .pipe(Stream.unwrap, Stream.runCollect, Effect.provide(provided));
+      expect(reattached.at(-1)).toMatchObject({
+        isFailure: false,
+        result: {
+          threadId: launched[0]?.threadId,
+          fencingRevision: 1,
+          revertAuthorized: { culpritSha, platform: "linux" },
+        },
+      });
+    }),
+);
+
+it.effect("surfaces revertAuthorized when adopting an incident worker with an existing run", () =>
+  Effect.gen(function* () {
+    const launched: Array<ThreadLaunch.ThreadLaunchInput> = [];
+    const environmentId = EnvironmentId.make("env-existing-run-revert");
+    const runId = RunId.make("incident-revert-run");
+    const verdictAt = "2026-12-11T00:00:00.000Z";
+    yield* TestClock.setTime(Date.parse("2026-12-11T01:00:00.000Z"));
+    const run = {
+      id: runId,
+      status: "running" as OrchestrationV2Run["status"],
+      ordinal: 1,
+      rootNodeId: null,
+      modelSelection: {
+        instanceId: ProviderInstanceId.make("claudeAgent"),
+        model: "claude-opus",
+      },
+    };
+    const { projectId, dependencies: base } = clientLaunchHarness({
+      runtimeModeCeiling: "auto",
+      launched,
+      callerRuns: [run],
+      launchShell: (shell) => ({
+        ...shell,
+        activeRunId: runId,
+        latestRunId: runId,
+      }),
+    });
+    const fixtures = Layer.mergeAll(
+      base,
+      Layer.mock(ServerEnvironment.ServerEnvironment)({
+        getEnvironmentId: Effect.succeed(environmentId),
+        getDescriptor: Effect.succeed({
+          environmentId,
+          label: "Local Linux",
+          platform: { os: "linux", arch: "x64" },
+          serverVersion: "test",
+        } as unknown as ExecutionEnvironmentDescriptor),
+      }),
+      Layer.mock(GitVcsDriver.GitVcsDriver)({
+        fetchRemoteTrackingBranch: () => Effect.void,
+        resolveCommit: () => Effect.succeed({ commitSha: "1".repeat(40) }),
+        resolveDefaultBranchName: () => Effect.succeed("main"),
+      }),
+      Sqlite.layerMemory,
+    );
+    const incidentFixes = IncidentFixes.layer.pipe(Layer.provide(fixtures), Layer.orDie);
+    const provided = yield* Layer.build(Layer.merge(fixtures, incidentFixes));
+    const toolkit = yield* ProjectToolkit.pipe(
+      Effect.provide(McpToolAccess.HandlersLayer.layer(ProjectHandlers.layer)),
+    );
+    const culpritSha = "b".repeat(40);
+    const incidentFix = {
+      incidentId: 9757,
+      environmentId,
+      disposition: "code" as const,
+      reproduced: true,
+      platform: "linux" as const,
+      revert: {
+        culpritSha,
+        culpritPlatform: "linux" as const,
+        verdictAt,
+        landingRefused: true,
+        fixQueued: false,
+      },
+    };
+    yield* toolkit
+      .handle("t3_incident_fix_launch", {
+        incidentFix,
+        title: "Revert culprit",
+        projectId,
+        message: "Starter prompt",
+      })
+      .pipe(Stream.unwrap, Stream.runCollect, Effect.provide(provided));
+    const adopted = yield* toolkit
+      .handle("t3_incident_fix_launch", {
+        incidentFix: { ...incidentFix, entryPoint: "chat_doctor" as const },
+        title: "Revert culprit",
+        projectId,
+        message: "Chat Doctor prompt",
+      })
+      .pipe(Stream.unwrap, Stream.runCollect, Effect.provide(provided));
+    expect(adopted.at(-1)).toMatchObject({
+      isFailure: false,
+      result: {
+        threadId: launched[0]?.threadId,
+        runId,
+        fencingRevision: 1,
+        revertAuthorized: { culpritSha, platform: "linux" },
+      },
+    });
     expect(launched).toHaveLength(1);
   }),
 );
