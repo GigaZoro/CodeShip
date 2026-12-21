@@ -6368,6 +6368,7 @@ describe("OrchestratorMcpService provider resolution", () => {
           },
         };
         const dispatched = yield* Ref.make<ReadonlyArray<OrchestrationV2ServerCommand>>([]);
+        const truncateDiffTree = yield* Ref.make(false);
         yield* Effect.gen(function* () {
           const service = yield* OrchestratorMcpService.OrchestratorMcpService;
           const review = (clientRequestId: string, isolation: "worktree" | "shared") =>
@@ -6404,6 +6405,16 @@ describe("OrchestratorMcpService provider resolution", () => {
           assert.equal(unpinned.refusal?.code, "review_round_limit");
           assert.include(unpinned.refusal?.message ?? "", `not pinned to ${rebasedHead}`);
 
+          // Truncated git output from the rebase check fails closed rather than passing an empty diff.
+          yield* Ref.set(truncateDiffTree, true);
+          const truncated = yield* review("rebase-truncated", "worktree");
+          yield* Ref.set(truncateDiffTree, false);
+          assert.notProperty(truncated.command, "reviewRebase");
+          assert.include(
+            truncated.refusal?.message ?? "",
+            `Git could not compare ${rebasedHead} with ${approvedHead}`,
+          );
+
           const extraHead = commit("notes.txt", ["One more change."]);
           const extra = yield* review("rebase-and-more", "worktree");
           assert.notProperty(extra.command, "reviewRebase");
@@ -6416,9 +6427,15 @@ describe("OrchestratorMcpService provider resolution", () => {
             layerOrchestratorServiceWithGit({
               // The project and the parent checkout are both this repository.
               execute: ({ args }) =>
-                Effect.sync(() => {
+                Effect.gen(function* () {
+                  const truncated =
+                    args.includes("diff-tree") && (yield* Ref.get(truncateDiffTree));
                   const result = git(root, args);
-                  return { exitCode: result.status ?? 1, stdout: result.stdout ?? "" } as never;
+                  return {
+                    exitCode: result.status ?? 1,
+                    stdout: result.stdout ?? "",
+                    stdoutTruncated: truncated,
+                  } as never;
                 }),
               resolveCommit: ({ revision }) =>
                 Effect.succeed({ commitSha: run("rev-parse", revision) }),

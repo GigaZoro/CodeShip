@@ -711,6 +711,56 @@ it.layer(layerFor(SqlitePersistence.layerMemory))("delegated review rounds", (it
         });
       }
 
+      // Even when reviewRebase is present, Orchestrator requires pinned reviewEvidence that can record a verdict.
+      const unpinnedRebase = yield* Orchestrator.OrchestratorV2.use((orchestrator) =>
+        orchestrator.dispatch({
+          type: "delegated_task.request",
+          createdBy: "agent",
+          creationSource: "mcp",
+          commandId: CommandId.make("command:review:rebase-unverified:no-evidence"),
+          parentThreadId: parent.threadId,
+          parentRunId: parent.runId,
+          parentNodeId: parent.rootNodeId,
+          task: "Review the rebase without pinned evidence.",
+          modelSelection,
+          runtimeMode: "full-access",
+          interactionMode: "default",
+          review: { head: REBASED_HEAD },
+          reviewRebase: rebaseOf(REBASED_HEAD),
+        }),
+      ).pipe(Effect.flip);
+      assert.deepInclude(unpinnedRebase, {
+        _tag: "OrchestratorReviewRoundLimitError",
+        rounds: 3,
+        rebaseRefusal: "unverified",
+        approvedHead: APPROVED_HEAD,
+      });
+
+      const commandTaskRebase = yield* Orchestrator.OrchestratorV2.use((orchestrator) =>
+        orchestrator.dispatch({
+          type: "delegated_task.request",
+          createdBy: "agent",
+          creationSource: "mcp",
+          commandId: CommandId.make("command:review:rebase-unverified:slash-command"),
+          parentThreadId: parent.threadId,
+          parentRunId: parent.runId,
+          parentNodeId: parent.rootNodeId,
+          task: "/compact",
+          modelSelection,
+          runtimeMode: "full-access",
+          interactionMode: "default",
+          review: { head: REBASED_HEAD },
+          reviewEvidence: { subject: rebased },
+          reviewRebase: rebaseOf(REBASED_HEAD),
+        }),
+      ).pipe(Effect.flip);
+      assert.deepInclude(commandTaskRebase, {
+        _tag: "OrchestratorReviewRoundLimitError",
+        rounds: 3,
+        rebaseRefusal: "unverified",
+        approvedHead: APPROVED_HEAD,
+      });
+
       // A refusal spends nothing, so the verified review still has its slot.
       yield* requestLocalReview(
         parent,
@@ -779,6 +829,47 @@ it.layer(layerFor(SqlitePersistence.layerMemory))("delegated review rounds", (it
           head: REBASED_HEAD,
         });
       }
+      // Unpinned or remote retries targeting the open rebase commit report unverified, not used.
+      const unpinnedSame = yield* Orchestrator.OrchestratorV2.use((orchestrator) =>
+        orchestrator.dispatch({
+          type: "delegated_task.request",
+          createdBy: "agent",
+          creationSource: "mcp",
+          commandId: CommandId.make("command:review:rebase-joined:unpinned-same"),
+          parentThreadId: parent.threadId,
+          parentRunId: parent.runId,
+          parentNodeId: parent.rootNodeId,
+          task: "Join the rebase review unpinned.",
+          modelSelection,
+          runtimeMode: "full-access",
+          interactionMode: "default",
+          review: { head: REBASED_HEAD },
+        }),
+      ).pipe(Effect.flip);
+      assert.deepInclude(unpinnedSame, {
+        rounds: 4,
+        rebaseRefusal: "unverified",
+        approvedHead: APPROVED_HEAD,
+      });
+
+      const remoteSame = yield* requestReview(parent, "rebase-joined:remote-same", {
+        head: REBASED_HEAD,
+      }).pipe(Effect.flip);
+      assert.deepInclude(remoteSame, {
+        rounds: 4,
+        rebaseRefusal: "unverified",
+        approvedHead: APPROVED_HEAD,
+      });
+
+      const remoteUnpinned = yield* requestReview(parent, "rebase-joined:remote-unpinned").pipe(
+        Effect.flip,
+      );
+      assert.deepInclude(remoteUnpinned, {
+        rounds: 4,
+        rebaseRefusal: "unverified",
+        approvedHead: APPROVED_HEAD,
+      });
+
       const otherHead = "5".repeat(40);
       const refused = yield* requestLocalReview(
         parent,
@@ -1439,17 +1530,43 @@ it("refuses a reviewer who would join a stored round past the limit", () => {
 
 it("reads round 3 as approved only when each verdict it recorded approves one commit", () => {
   const reviewer = { driver, providerInstanceId: instanceId, model: "gpt-5.4" };
-  const task = (head: string, verdict: "approved" | "changes_required" | "unstated") => ({
+  const task = (
+    reviewSubject: OrchestrationV2ReviewSubject,
+    verdict: "approved" | "changes_required" | "unstated",
+  ) => ({
     status: "completed" as const,
-    review: { part: 1, round: 3, subject: { ...subject, head }, outcome: { verdict, reviewer } },
+    review: { part: 1, round: 3, subject: reviewSubject, outcome: { verdict, reviewer } },
   });
-  const approved = task(APPROVED_HEAD, "approved");
+  const approved = task({ ...subject, head: APPROVED_HEAD }, "approved");
+  const remoteApproved = task({ head: APPROVED_HEAD }, "approved");
 
-  assert.deepInclude(approvedLastRound([approved, task(APPROVED_HEAD, "unstated")], 1), {
+  assert.deepInclude(
+    approvedLastRound([approved, task({ ...subject, head: APPROVED_HEAD }, "unstated")], 1),
+    { head: APPROVED_HEAD, base: subject.base },
+  );
+  // A remote verdict without base before a local verdict with base still yields the recorded base.
+  assert.deepInclude(approvedLastRound([remoteApproved, approved], 1), {
     head: APPROVED_HEAD,
+    base: subject.base,
   });
-  assert.isUndefined(approvedLastRound([approved, task(REBASED_HEAD, "approved")], 1));
-  assert.isUndefined(approvedLastRound([approved, task(APPROVED_HEAD, "changes_required")], 1));
-  assert.isUndefined(approvedLastRound([task(APPROVED_HEAD, "unstated")], 1));
+  assert.deepInclude(approvedLastRound([approved, remoteApproved], 1), {
+    head: APPROVED_HEAD,
+    base: subject.base,
+  });
+  assert.deepEqual(approvedLastRound([remoteApproved], 1), { head: APPROVED_HEAD });
+  // Disagreement between recorded bases fails closed rather than picking one arbitrarily.
+  assert.isUndefined(
+    approvedLastRound(
+      [approved, task({ ...subject, head: APPROVED_HEAD, base: "f".repeat(40) }, "approved")],
+      1,
+    ),
+  );
+  assert.isUndefined(
+    approvedLastRound([approved, task({ ...subject, head: REBASED_HEAD }, "approved")], 1),
+  );
+  assert.isUndefined(
+    approvedLastRound([approved, task({ ...subject, head: APPROVED_HEAD }, "changes_required")], 1),
+  );
+  assert.isUndefined(approvedLastRound([task({ ...subject, head: APPROVED_HEAD }, "unstated")], 1));
   assert.isUndefined(approvedLastRound([approved], 2));
 });

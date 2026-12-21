@@ -32,7 +32,11 @@ import * as Effect from "effect/Effect";
 // @effect-diagnostics-next-line nodeBuiltinImport:off -- delegateTaskInputProblem stays pure so the mcp-tool-use eval runs T3's own check; the server's Path service is node:path.
 import * as NodePath from "node:path";
 
-import { reviewRetryHint, reviewVerdictSchema } from "../orchestration-v2/reviewRecord.ts";
+import {
+  type RebaseReviewRefusal,
+  reviewRetryHint,
+  reviewVerdictSchema,
+} from "../orchestration-v2/reviewRecord.ts";
 import { outputRequestProblem } from "../orchestration-v2/runOutput.ts";
 
 /** How much a runtime mode allows, narrowest first. */
@@ -386,7 +390,7 @@ export function reviewRoundLimitFailure(
   refused: {
     readonly part: number;
     readonly rounds: number;
-    readonly rebaseRefusal: "not_approved" | "unverified" | "used";
+    readonly rebaseRefusal: RebaseReviewRefusal;
     readonly approvedHead?: string | undefined;
   },
   /** What the delegate tool's git check found wrong with the review as a rebase review. */

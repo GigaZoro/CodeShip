@@ -5134,7 +5134,9 @@ const make = Effect.gen(function* () {
                   timeoutMs: 15_000,
                 })
                 .pipe(
-                  Effect.map((result) => (result.exitCode === 0 ? result.stdout : null)),
+                  Effect.map((result) =>
+                    !result.stdoutTruncated && result.exitCode === 0 ? result.stdout : null,
+                  ),
                   Effect.orElseSucceed(() => null),
                 );
             const watchGit: SupersededHeadGit = (args) =>
@@ -5146,7 +5148,11 @@ const make = Effect.gen(function* () {
                   timeoutMs: 15_000,
                 })
                 .pipe(
-                  Effect.map((result) => ({ exitCode: result.exitCode, stdout: result.stdout })),
+                  Effect.map((result) =>
+                    result.stdoutTruncated
+                      ? null
+                      : { exitCode: result.exitCode, stdout: result.stdout },
+                  ),
                   Effect.catchCause(() => Effect.succeed(null)),
                 );
             const rebaseGit: SupersededHeadGit = (args) =>
@@ -5159,7 +5165,11 @@ const make = Effect.gen(function* () {
                   allowNonZeroExit: true,
                 })
                 .pipe(
-                  Effect.map((result) => ({ exitCode: result.exitCode, stdout: result.stdout })),
+                  Effect.map((result) =>
+                    result.stdoutTruncated
+                      ? null
+                      : { exitCode: result.exitCode, stdout: result.stdout },
+                  ),
                   Effect.catchCause(() => Effect.succeed(null)),
                 );
             const baseRef = (yield* defaultWorktreeStrategy(gitDriver, cwd).pipe(
@@ -7217,7 +7227,9 @@ const make = Effect.gen(function* () {
           timeoutMs: 15_000,
         })
         .pipe(
-          Effect.map((result) => ({ exitCode: result.exitCode, stdout: result.stdout })),
+          Effect.map((result) =>
+            result.stdoutTruncated ? null : { exitCode: result.exitCode, stdout: result.stdout },
+          ),
           Effect.catchCause(() => Effect.succeed(null)),
         );
 

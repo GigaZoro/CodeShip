@@ -73,6 +73,7 @@ import {
   type OrchestrationV2ServerCommand,
   type OrchestrationV2StoredEvent,
   type OrchestrationV2Subagent,
+  type OrchestrationV2SubagentReview,
   type OrchestrationV2ThreadHistoryPage,
   type OrchestrationV2ThreadLinkMetadata,
   type OrchestrationV2ThreadProjection,
@@ -324,8 +325,10 @@ import {
   openingTurnOf,
   placeRebaseReview,
   placeReviewRound,
+  REBASE_REVIEW_REFUSALS,
   reviewRetryHint,
   unrecordedReview,
+  verdictRequest,
   withReviewEvidence,
   withReviewOutcome,
 } from "./reviewRecord.ts";
@@ -585,19 +588,20 @@ export class OrchestratorReviewRoundLimitError extends Schema.TaggedError<Orches
     part: Schema.Number,
     rounds: Schema.Number,
     /** Why the part's one rebase review after its last regular round was not this review. */
-    rebaseRefusal: Schema.Literals(["not_approved", "unverified", "used"]),
+    rebaseRefusal: Schema.Literals(REBASE_REVIEW_REFUSALS),
     /** The commit the part's last regular round approved. */
     approvedHead: Schema.optional(Schema.String),
   },
 ) {
   override get message(): string {
+    const approved = this.approvedHead ?? "a commit";
     switch (this.rebaseRefusal) {
       case "not_approved":
         return `Thread ${this.threadId} already delegated ${this.rounds} review rounds of part ${this.part} of its change. Re-plan or split the change before another.`;
       case "unverified":
-        return `Thread ${this.threadId} may review part ${this.part} of its change once more only as ${this.approvedHead}, which its last round approved, rebased onto a later base, and this review was not verified as that.`;
+        return `Thread ${this.threadId} may review part ${this.part} of its change once more only as ${approved}, which its last round approved, rebased onto a later base, and this review was not verified as that.`;
       case "used":
-        return `Thread ${this.threadId} already started the one rebase review of part ${this.part} of its change after its last round approved ${this.approvedHead}.`;
+        return `Thread ${this.threadId} already started the one rebase review of part ${this.part} of its change after its last round approved ${approved}.`;
     }
   }
 }
@@ -605,7 +609,11 @@ export class OrchestratorReviewRoundLimitError extends Schema.TaggedError<Orches
 interface ReviewRoundCommand {
   readonly commandId: CommandId;
   readonly parentThreadId: ThreadId;
+  readonly task: string;
   readonly review?: OrchestrationV2DelegatedReviewRequest | undefined;
+  readonly reviewEvidence?:
+    | Pick<OrchestrationV2SubagentReview, "subject" | "serverNote">
+    | undefined;
   readonly reviewRebase?: { readonly approvedHead: string; readonly head: string } | undefined;
 }
 
@@ -17869,10 +17877,16 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     const { subagents } = yield* projectionStore
       .getThreadRecords(threadId, ["subagents"])
       .pipe(Effect.mapError((cause) => new OrchestratorProjectionError({ threadId, cause })));
+    const subject = command.reviewEvidence?.subject;
+    const pinnedHead =
+      subject !== undefined && verdictRequest(subject, command.task) !== undefined
+        ? subject.head
+        : undefined;
     const place = placeRebaseReview({
       latest,
       tasks: subagents,
       head: command.review?.head,
+      pinnedHead,
       rebase: command.reviewRebase,
     });
     if ("refused" in place) {

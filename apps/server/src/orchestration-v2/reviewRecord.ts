@@ -236,15 +236,22 @@ export function approvedLastRound(
       : [],
   );
   const [first] = verdicts;
-  return first !== undefined &&
-    verdicts.every(
+  if (
+    first === undefined ||
+    !verdicts.every(
       ({ subject, verdict }) => verdict === "approved" && subject.head === first.subject.head,
     )
-    ? first.subject
-    : undefined;
+  ) {
+    return undefined;
+  }
+  const withBase = verdicts.filter(({ subject }) => subject.base !== undefined);
+  const bases = new Set(withBase.map(({ subject }) => subject.base));
+  if (bases.size > 1) return undefined;
+  return withBase[0]?.subject ?? first.subject;
 }
 
-export type RebaseReviewRefusal = "not_approved" | "unverified" | "used";
+export const REBASE_REVIEW_REFUSALS = ["not_approved", "unverified", "used"] as const;
+export type RebaseReviewRefusal = (typeof REBASE_REVIEW_REFUSALS)[number];
 
 /**
  * Where a review goes once its part has used its regular rounds (review rule 8): after an approved
@@ -254,33 +261,42 @@ export type RebaseReviewRefusal = "not_approved" | "unverified" | "used";
 export function placeRebaseReview(input: {
   readonly latest: ProjectionReviewRound;
   readonly tasks: ReadonlyArray<RoundTask>;
-  /** The commit the review is recorded for. */
+  /** The commit the review targets, even when unpinned. */
   readonly head: string | undefined;
+  /** The pinned commit a verdict will be recorded for, when the review can record one. */
+  readonly pinnedHead: string | undefined;
   readonly rebase: { readonly approvedHead: string; readonly head: string } | undefined;
 }):
   | { readonly part: number; readonly round: number }
   | { readonly refused: RebaseReviewRefusal; readonly approvedHead?: string } {
-  const { latest, tasks, head, rebase } = input;
+  const { latest, tasks, head, pinnedHead, rebase } = input;
   const approved = approvedLastRound(tasks, latest.part);
   if (approved === undefined) return { refused: "not_approved" };
   const verified =
     rebase !== undefined &&
+    pinnedHead !== undefined &&
     rebase.approvedHead === approved.head &&
-    rebase.head === head &&
-    head !== approved.head;
+    rebase.head === pinnedHead &&
+    pinnedHead !== approved.head &&
+    (head === undefined || head === pinnedHead);
   const place = { part: latest.part, round: DELEGATED_REBASE_REVIEW_ROUND };
   if (latest.round < DELEGATED_REBASE_REVIEW_ROUND) {
     return verified ? place : { refused: "unverified", approvedHead: approved.head };
   }
-  const joins =
-    verified &&
-    !latest.answered &&
-    latest.round === DELEGATED_REBASE_REVIEW_ROUND &&
-    tasks.every(
-      ({ review }) =>
-        review?.part !== latest.part || review.round !== latest.round || review.head === head,
-    );
-  return joins ? place : { refused: "used", approvedHead: approved.head };
+  const openRebaseRound = !latest.answered && latest.round === DELEGATED_REBASE_REVIEW_ROUND;
+  const matchesOpenCommit = (candidate: string | undefined) =>
+    candidate === undefined ||
+    tasks.every(({ review }) => {
+      if (review?.part !== latest.part || review.round !== latest.round) return true;
+      return (review.subject?.head ?? review.head) === candidate;
+    });
+  if (openRebaseRound) {
+    if (verified && matchesOpenCommit(pinnedHead)) return place;
+    if (matchesOpenCommit(head) && matchesOpenCommit(pinnedHead)) {
+      return { refused: "unverified", approvedHead: approved.head };
+    }
+  }
+  return { refused: "used", approvedHead: approved.head };
 }
 
 /** Only a task with a verified subject can appear in `t3_review_records`. */
