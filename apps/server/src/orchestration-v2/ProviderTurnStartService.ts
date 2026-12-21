@@ -37,6 +37,7 @@ import { readQuotaCoordinatorBrief } from "./autoCoordinatorAccount.ts";
 import { matchingAutoRoute } from "./autoRouteProof.ts";
 import {
   AutoQuotaFundingUnverified,
+  AutoQuotaUsageLimited,
   verifyInitializedAutoRoute,
   retryRefusedAutoRun,
 } from "./autoQuotaRetry.ts";
@@ -399,6 +400,7 @@ const isProviderAdapterOpenSessionError = Schema.is(
   ProviderAdapter.ProviderAdapterOpenSessionError,
 );
 const isProviderFailure = Schema.is(OrchestrationV2ProviderFailure);
+const isAutoQuotaUsageLimited = Schema.is(AutoQuotaUsageLimited);
 
 /** Cap transparent in-run usage-limit retries so a broken fleet never loops. */
 const MAX_IN_RUN_USAGE_LIMIT_FAILOVERS = 2;
@@ -5310,6 +5312,13 @@ export const layer: Layer.Layer<
         runtimePolicy: activeRuntimePolicy,
         // Only a start the adapter knows stopped before the prompt can be resent without running it twice.
         startFailure: (error) => {
+          if (
+            ProviderAdapter.isTurnStartError(error) &&
+            error.beforePrompt === true &&
+            isAutoQuotaUsageLimited(error.cause)
+          ) {
+            return Effect.succeed(error.cause.failure);
+          }
           const routing = routingStartFailure(error, runningRun);
           if (routing !== undefined) return Effect.succeed(routing);
           return refusedBeforePrompt(error)

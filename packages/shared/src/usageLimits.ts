@@ -249,6 +249,7 @@ export function refusalScopeCoversModel(
   scope: string,
   model: string | null | undefined,
 ): boolean {
+  if (scope.startsWith("model:")) return model === scope.slice("model:".length);
   if (provider?.driver === "antigravity" && isAntigravityQuotaMeter(scope)) {
     return (
       model != null &&
@@ -256,7 +257,8 @@ export function refusalScopeCoversModel(
         reportedQuotaMeter(provider, scope)
     );
   }
-  return usageScopeCoversModel(scope, model);
+  // A provider with a meter for a single model may report its full slug, including punctuation.
+  return model === scope || usageScopeCoversModel(scope, model);
 }
 
 /**
@@ -291,6 +293,24 @@ export function meterReadingShowsRoom(
   );
 }
 
+function windowFamily(driver: ServerProvider["driver"], window: ServerProviderUsageWindow) {
+  return driver === "claudeAgent" ? claudeUsageWindowScope(window.id) : undefined;
+}
+
+/** Keep the same family or pool when a matched window is saved as a refusal. */
+export function usageWindowRefusalScope(
+  provider: Pick<ServerProvider, "driver" | "models" | "usageLimits">,
+  window: ServerProviderUsageWindow,
+  model: string | null,
+): string | undefined {
+  if (model === null || usageWindowAppliesToModel(provider, window, null)) return undefined;
+  const scope = usageWindowScope(provider.driver, window);
+  if (typeof scope === "string" && isAntigravityQuotaMeter(scope)) return scope;
+  const family = scope === "model" ? windowFamily(provider.driver, window) : undefined;
+  // A bare word such as "alpha" would also hold a sibling such as "alpha-mini".
+  return family ?? `model:${model}`;
+}
+
 /** Whether a rate window covers a canonical model slug. Pass null for account-wide windows. */
 export function usageWindowAppliesToModel(
   provider: Pick<ServerProvider, "driver" | "models" | "usageLimits">,
@@ -310,8 +330,7 @@ export function usageWindowAppliesToModel(
   if (typeof scope === "object") return scope.models.includes(model);
   switch (scope) {
     case "model": {
-      const family =
-        provider.driver === "claudeAgent" ? claudeUsageWindowScope(window.id) : undefined;
+      const family = windowFamily(provider.driver, window);
       if (family !== undefined) return usageScopeCoversModel(family, model);
       return window.model === undefined
         ? window.modelIds !== undefined || window.providerIds !== undefined

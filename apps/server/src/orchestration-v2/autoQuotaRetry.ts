@@ -7,6 +7,7 @@ import {
 import type { DelegatedTaskRole } from "@t3tools/contracts/delegatedTaskRole";
 import {
   appendAutoRouteRefusal,
+  OrchestrationV2ProviderFailure,
   MAX_AUTO_ROUTE_REFUSALS,
   type AutoRouteDecision,
   type OrchestrationV2AppThread,
@@ -22,6 +23,7 @@ import type { ProviderWorkflowParticipation } from "@t3tools/contracts/providerW
 import { AutoAccountCheckOfflineError } from "@t3tools/provider-core/server/failure";
 import type { IdAllocatorV2 } from "@t3tools/provider-core/server/IdAllocator";
 import { modelSelectionsEqual } from "@t3tools/shared/model";
+import { CHATGPT_APP_CAP_CODE } from "@t3tools/shared/usageLimits";
 import * as Schema from "effect/Schema";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
@@ -42,6 +44,13 @@ import { NetworkProbe } from "./NetworkProbe.ts";
 export class AutoQuotaFundingUnverified extends Schema.TaggedError<AutoQuotaFundingUnverified>()(
   "AutoQuotaFundingUnverified",
   { message: Schema.String },
+) {}
+
+export class AutoQuotaUsageLimited extends Schema.TaggedError<AutoQuotaUsageLimited>()(
+  "AutoQuotaUsageLimited",
+  {
+    failure: OrchestrationV2ProviderFailure,
+  },
 ) {}
 
 export const verifyInitializedAutoRoute = Effect.fn("AutoQuotaRouting.verifyInitializedRoute")(
@@ -143,25 +152,44 @@ export const verifyInitializedAutoRoute = Effect.fn("AutoQuotaRouting.verifyInit
           : yield* input.registry.fundingForWorkspace({ provider: current, cwd, model });
       funding.set(instanceId, new Map([[model, actual]]));
     }
-    const allowed = autoQuotaCapacities({
+    const route = autoQuotaCapacities({
       ...context,
       selections: [decision.selection],
       workspaceFundingByModel: funding,
-    }).some(
-      (entitlement) =>
-        entitlement.driver === decision.driver &&
-        entitlement.key === decision.entitlement &&
-        entitlement.routes.some(
-          (route) =>
-            route.recovery.kind === "ready" &&
-            route.onCredits === (decision.onCredits === true) &&
-            modelSelectionsEqual(route.selection, decision.selection),
-        ),
-    );
-    if (!allowed)
+    })
+      .find(
+        (entitlement) =>
+          entitlement.driver === decision.driver && entitlement.key === decision.entitlement,
+      )
+      ?.routes.find(
+        (candidate) =>
+          candidate.onCredits === (decision.onCredits === true) &&
+          modelSelectionsEqual(candidate.selection, decision.selection),
+      );
+    if (!route || route.refusal?.authRefreshFailure)
       return yield* new AutoQuotaFundingUnverified({
         message: "Auto could not confirm the selected login and funding for this workspace.",
       });
+    // Only this exact, funded selection can be waiting for a reset. A backoff is not a provider reset.
+    if (route.recovery.kind !== "ready") {
+      return yield* new AutoQuotaUsageLimited({
+        failure: {
+          class: "usage_limit",
+          code: route.refusal?.appCap
+            ? CHATGPT_APP_CAP_CODE
+            : route.refusal?.apiCredit
+              ? "api_credit_rate_limited"
+              : "usage_limit_reached",
+          message: "The selected account reached its usage limit before the turn started.",
+          retryable: true,
+          resetAt:
+            route.recovery.kind === "measured"
+              ? DateTime.formatIso(DateTime.makeUnsafe(route.recovery.atMs))
+              : null,
+          ...(route.refusal?.modelScope ? { modelScope: route.refusal.modelScope } : {}),
+        },
+      });
+    }
     return current.auth.fundingScope === "workspace"
       ? {
           auth: current.auth,

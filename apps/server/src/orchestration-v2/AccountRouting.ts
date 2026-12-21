@@ -89,6 +89,7 @@ import {
   usageObservationFresh,
   usageWindowLimitEnd,
   usageWindowAppliesToModel,
+  usageWindowRefusalScope,
   usageWindowScope,
 } from "@t3tools/shared/usageLimits";
 import * as Cause from "effect/Cause";
@@ -187,6 +188,11 @@ const limitEndIso = (end: number) =>
 interface LimitEnd {
   readonly end: number;
   readonly estimated: boolean;
+  /** Preserve the scope and source of the hold whose end we picked. */
+  readonly refusal?: Pick<
+    ProjectionStore.RecordedUsageLimit,
+    "modelScope" | "appCap" | "apiCredit" | "authRefreshFailure"
+  >;
 }
 
 /** When a refusal stops holding: its future reset, else the bounded hold from the refusal. */
@@ -247,7 +253,9 @@ export function refusalEnds(
     )
       return [];
     const end = recordedUsageLimitEnd(provider, refusal);
-    return end.end > nowMs ? [end] : [];
+    if (!(end.end > nowMs)) return [];
+    const { resetAt: _reset, refusedAt: _start, ...scope } = refusal;
+    return [Object.keys(scope).length ? { ...end, refusal: scope } : end];
   });
 }
 
@@ -294,9 +302,11 @@ function runsOnCredits(provider: ServerProvider, input: LimitInput, model: strin
 function usedUpWindowEnd(provider: ServerProvider, input: LimitInput, model: string | null) {
   const window = exhaustedUsageWindow(provider, input.nowMs, model);
   if (window === undefined || provider.usageLimits === undefined) return null;
+  const modelScope = usageWindowRefusalScope(provider, window, model);
   return {
     end: usageWindowLimitEnd(provider.usageLimits, window),
-    estimated: window.resetsAt === undefined,
+    estimated: !Number.isFinite(Date.parse(window.resetsAt ?? "")),
+    ...(modelScope ? { refusal: { modelScope } } : {}),
   };
 }
 
@@ -723,6 +733,7 @@ export function automaticAccountEligibility(
     onCredits,
     limitedUntilMs: recovery?.end ?? null,
     ...(recovery?.estimated ? { limitedUntilEstimated: true as const } : {}),
+    ...(recovery?.refusal ? { refusal: recovery.refusal } : {}),
   } as const;
 }
 

@@ -31,6 +31,10 @@ export interface AutoQuotaRoute {
   readonly onCredits: boolean;
   readonly expiringPlanResetMs?: number;
   readonly recovery: AutoQuotaRecovery;
+  readonly refusal?: Extract<
+    ReturnType<typeof automaticAccountEligibility>,
+    { readonly model: string }
+  >["refusal"];
   readonly inventory: "measured" | "partial" | "unknown";
   readonly windows: ReadonlyArray<
     ReturnType<typeof usageWindowCapacity> & {
@@ -340,6 +344,7 @@ export function autoQuotaCapacities(
           onCredits: admission.onCredits,
           ...(expiring !== null ? { expiringPlanResetMs: expiring } : {}),
           recovery: recoveryOf(admission, input.nowMs),
+          ...(admission.refusal ? { refusal: admission.refusal } : {}),
           inventory,
           windows,
         });

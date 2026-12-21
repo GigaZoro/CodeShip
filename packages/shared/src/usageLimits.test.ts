@@ -43,6 +43,7 @@ import {
   paceRemainingPercent,
   poolResetSummary,
   refusalScopeCoversModel,
+  usageWindowRefusalScope,
   formatDuration,
   formatResetsIn,
   nearLimitWindow,
@@ -4625,4 +4626,18 @@ describe("usageLimitTone", () => {
       ]),
     );
   });
+});
+
+it("a model-specific Auto refusal covers only the exact selected slug", () => {
+  expect(refusalScopeCoversModel(undefined, "gpt-5.4", "gpt-5.4")).toBe(true);
+  expect(refusalScopeCoversModel(undefined, "gpt-5.4", "gpt-5.4-mini")).toBe(false);
+  expect(refusalScopeCoversModel(undefined, "gpt-5.4", null)).toBe(false);
+  const provider = { driver: ProviderDriverKind.make("custom"), models: [] };
+  const scope = usageWindowRefusalScope(
+    provider,
+    { id: "single", model: "alpha", kind: "other", label: "Alpha", usedPercent: 100 },
+    "alpha",
+  )!;
+  expect(refusalScopeCoversModel(provider, scope, "alpha")).toBe(true);
+  expect(refusalScopeCoversModel(provider, scope, "alpha-mini")).toBe(false);
 });

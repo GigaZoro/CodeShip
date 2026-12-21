@@ -85,6 +85,116 @@ const context = (providers: ServerProvider[], model = "alpha") => ({
 });
 
 describe("autoQuotaCapacities", () => {
+  effectIt.effect(
+    "reports only confirmed Auto limits and keeps unknown account resets separate from model windows",
+    () =>
+      Effect.gen(function* () {
+        const initial = provider("claudeAgent", "claude-test");
+        const selection = { instanceId: initial.instanceId, model: "claude-opus-5-5" };
+        const base: ServerProvider = {
+          ...initial,
+          models: [{ slug: selection.model, name: "Opus", isCustom: false, capabilities: null }],
+        };
+        const candidates = context([base], selection.model);
+        const decision: AutoRouteDecision = {
+          version: 1,
+          driver: base.driver,
+          selection,
+          entitlement: autoQuotaCapacities(candidates)[0]!.key,
+          accountBinding: autoQuotaAccountBinding(base, candidates.settings),
+          decidedAt: at(-2),
+          workClass: "scheduled",
+          reason: "only_available",
+          alternative: null,
+          resetsAt: null,
+          observedAt: null,
+          inventory: "unknown",
+        };
+        const limited: ServerProvider = {
+          ...base,
+          usageLimits: { ...base.usageLimits!, windows: [pool("seven_day_opus", 100, 60)] },
+        };
+        const check = (
+          observed: ServerProvider | null,
+          auto = decision,
+          online = true,
+          recordedLimits = candidates.recordedLimits,
+          owner = true,
+        ) =>
+          verifyInitializedAutoRoute({
+            projectId,
+            threadId: ThreadId.make("background"),
+            cwd: "/workspace",
+            decision: auto,
+            registered: candidates.executableInstanceIds,
+            registry: {
+              observeAutoStartAccount: () => Effect.succeed(observed),
+              confirmAutoCredentialOwner: () => Effect.succeed(owner),
+            },
+            accounts: {
+              quotaCandidateContext: () =>
+                Effect.succeed({
+                  ...candidates,
+                  recordedLimits,
+                  providers: [observed ?? limited],
+                  mcpSignInsNeeded: new Map(),
+                }),
+            },
+          }).pipe(Effect.flip, Effect.provideService(NetworkProbe, Effect.succeed(online)));
+        for (const funding of ["unknown", "metered", undefined] as const) {
+          expect(
+            yield* check({
+              ...limited,
+              auth: { status: "authenticated", ...(funding ? { funding } : {}) },
+            }),
+          ).toMatchObject({ _tag: "AutoQuotaFundingUnverified" });
+        }
+        expect(
+          yield* check({
+            ...limited,
+            usageLimits: { ...limited.usageLimits!, credentialFingerprint: "other" },
+          }),
+        ).toMatchObject({ _tag: "AutoQuotaFundingUnverified" });
+        expect(yield* check(limited, { ...decision, onCredits: true })).toMatchObject({
+          _tag: "AutoQuotaFundingUnverified",
+        });
+        expect(yield* check(null)).toMatchObject({ _tag: "AutoQuotaFundingUnverified" });
+        expect(yield* check(null, decision, false)).toBeInstanceOf(AutoAccountCheckOfflineError);
+        expect(yield* check(limited)).toMatchObject({
+          failure: { class: "usage_limit", modelScope: "opus", resetAt: at(60) },
+        });
+        expect(yield* check(limited, decision, true, undefined, false)).toMatchObject({
+          _tag: "AutoQuotaFundingUnverified",
+        });
+        const cooldown = new Map([
+          [
+            base.instanceId,
+            [{ refusedAt: at(-1), resetAt: null, authRefreshFailure: true as const }],
+          ],
+        ]);
+        expect(yield* check(base, decision, true, cooldown)).toMatchObject({
+          _tag: "AutoQuotaFundingUnverified",
+        });
+        for (const resetsAt of [undefined, "bad-reset"]) {
+          const window = { ...pool("seven_day_opus", 100), ...(resetsAt ? { resetsAt } : {}) };
+          expect(
+            yield* check({
+              ...limited,
+              usageLimits: { ...limited.usageLimits!, windows: [window] },
+            }),
+          ).toMatchObject({ failure: { class: "usage_limit", modelScope: "opus", resetAt: null } });
+        }
+        const unknown = yield* check({
+          ...limited,
+          usageLimits: { ...limited.usageLimits!, usageAllowed: false },
+        });
+        expect(unknown).toMatchObject({ failure: { class: "usage_limit" } });
+        if ("failure" in unknown) {
+          expect(unknown.failure.modelScope).toBeUndefined();
+          expect(unknown.failure.resetAt).toBeNull();
+        }
+      }),
+  );
   it("measures only complete stream inventories and keeps separate setup logins distinct", () => {
     const streamed = (id: string, fingerprint: string, omitSession = false) => ({
       ...provider("claudeAgent", id),
