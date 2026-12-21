@@ -16,7 +16,6 @@ import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
-import * as Ref from "effect/Ref";
 import * as Schedule from "effect/Schedule";
 import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
@@ -29,11 +28,13 @@ import * as Socket from "effect/socket/Socket";
 import { fetchRemoteEnvironmentDescriptor } from "../environment/descriptor.ts";
 import { makeWsRpcProtocolClient, PING_TIMEOUT } from "../rpc/protocol.ts";
 import {
+  collectServerUpdateProgressStream,
   isLegacyUpdateHandoffLoss,
   localizeServerSelfUpdateError,
   openScopedDrainHoldStream,
   type RestartHoldDecision,
-  resolveServerUpdateProgressResult,
+  shouldStageBootServiceUpdateBeforeWait,
+  stageBootServiceUpdateBeforeWait,
 } from "../state/server.ts";
 import * as RelayEnvironmentDiscovery from "../relay/discovery.ts";
 import * as ConnectionResolver from "./resolver.ts";
@@ -163,34 +164,15 @@ export const updateOutdatedHost = Effect.fn("clientRuntime.connection.updateOutd
           ),
         );
         const client = yield* makeWsRpcProtocolClient.pipe(Effect.provide(protocolContext));
-        if (
-          input.stageOnly !== true &&
-          capabilities.serverSelfUpdate === "boot-service" &&
-          capabilities.serverUpdateStaging === true &&
-          (capabilities.updateDrain === true || capabilities.restartHold === true)
-        ) {
-          const stageInput = { ...input, stageOnly: true };
-          if (capabilities.serverSelfUpdateProgress === true) {
-            const terminal = yield* Ref.make(Option.none<ServerSelfUpdateResult>());
-            const streamExit = yield* client[WS_METHODS.serverUpdateServerWithProgress](
-              stageInput,
-            ).pipe(
-              Stream.runForEach((event) =>
-                event.type === "complete"
-                  ? Ref.set(terminal, Option.some(event.result))
-                  : onStage(event.stage),
-              ),
-              Effect.exit,
-            );
-            yield* resolveServerUpdateProgressResult(
-              input.targetVersion,
-              yield* Ref.get(terminal),
-              streamExit,
-              undefined,
-            );
-          } else {
-            yield* client[WS_METHODS.serverUpdateServer](stageInput);
-          }
+        if (shouldStageBootServiceUpdateBeforeWait(input, capabilities)) {
+          yield* stageBootServiceUpdateBeforeWait({
+            input,
+            supportsProgress: capabilities.serverSelfUpdateProgress === true,
+            runWithProgress: (stageInput) =>
+              client[WS_METHODS.serverUpdateServerWithProgress](stageInput),
+            runUnary: (stageInput) => client[WS_METHODS.serverUpdateServer](stageInput),
+            onProgress: (event) => onStage(event.stage),
+          });
         }
         if (capabilities.updateDrain === true) {
           const drain = yield* openScopedDrainHoldStream(
@@ -215,36 +197,20 @@ export const updateOutdatedHost = Effect.fn("clientRuntime.connection.updateOutd
           yield* onStage("downloading");
         }
 
+        const selfUpdateMethod = capabilities.serverSelfUpdate;
         const updateResult: ServerSelfUpdateResult =
           capabilities.serverSelfUpdateProgress === true
-            ? yield* Effect.gen(function* () {
-                const terminal = yield* Ref.make(Option.none<ServerSelfUpdateResult>());
-                let receivedProgress = false;
-                const streamExit = yield* client[WS_METHODS.serverUpdateServerWithProgress](
-                  input,
-                ).pipe(
-                  Stream.runForEach((event) =>
-                    event.type === "complete"
-                      ? Ref.set(terminal, Option.some(event.result))
-                      : Effect.sync(() => {
-                          receivedProgress = true;
-                        }).pipe(Effect.andThen(onStage(event.stage))),
-                  ),
-                  Effect.exit,
-                );
-                const selfUpdateMethod = capabilities.serverSelfUpdate;
+            ? yield* collectServerUpdateProgressStream({
+                targetVersion: input.targetVersion,
+                stream: client[WS_METHODS.serverUpdateServerWithProgress](input),
+                onEvent: (event) =>
+                  event.type === "progress" ? onStage(event.stage) : Effect.void,
                 // Desktop preparation needs its terminal commit token.
-                const accepted =
+                acceptedOnProgressLoss: (receivedProgress) =>
                   receivedProgress &&
                   (selfUpdateMethod === "boot-service" || selfUpdateMethod === "respawn")
                     ? { targetVersion: input.targetVersion, method: selfUpdateMethod }
-                    : undefined;
-                return yield* resolveServerUpdateProgressResult(
-                  input.targetVersion,
-                  yield* Ref.get(terminal),
-                  streamExit,
-                  accepted,
-                );
+                    : undefined,
               })
             : yield* client[WS_METHODS.serverUpdateServer](input).pipe(
                 // Older servers can drop the socket before acknowledging the restart.

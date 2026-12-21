@@ -420,18 +420,59 @@ const isLauncherPreInstallFailureCode = (value: unknown): value is ServerPreInst
   typeof value === "string" &&
   (LAUNCHER_PRE_INSTALL_FAILURE_CODES as ReadonlyArray<string>).includes(value);
 
+export const SAFE_PUBLIC_LAUNCHER_REJECTION_REASONS: ReadonlySet<string> = new Set([
+  "Only the active server can request an update.",
+  "The requesting server is not the selected active version.",
+  "Another server update is already pending.",
+  "The requested target is not an exact version.",
+  "Remote updates must select a newer server version.",
+  "The requested database path is not absolute.",
+  "The requested target runtime is missing or incomplete.",
+]);
+
+const PUBLIC_BACKUP_SPACE_REJECTION_PATTERN =
+  /^Not enough free disk space to back up the database before updating: (\d+(?:\.\d+)?) GB needed, \d+(?:\.\d+)? GB free\. Free up disk space and try again\. The server was not stopped\.$/;
+
+export const isSafePublicBackupSpaceReason = (reason: string): boolean =>
+  PUBLIC_BACKUP_SPACE_REJECTION_PATTERN.test(reason);
+
+// Older installed launchers emit untyped backup rejection strings without `code` or `neededFreeBytes`.
+export function inferLegacyUpdateRejectionMetadata(reason: string): {
+  readonly code?: ServerPreInstallFailureCode;
+  readonly neededFreeBytes?: number;
+} {
+  const spaceMatch = PUBLIC_BACKUP_SPACE_REJECTION_PATTERN.exec(reason);
+  if (spaceMatch !== null) {
+    const neededGb = Number(spaceMatch[1]);
+    return {
+      code: "db-backup-space",
+      ...(Number.isFinite(neededGb) && neededGb >= 0
+        ? { neededFreeBytes: Math.ceil((neededGb + 0.05) * 1024 ** 3) }
+        : {}),
+    };
+  }
+  if (reason.startsWith("Could not check that the database backup fits before updating:")) {
+    return { code: "db-backup-failed" };
+  }
+  return {};
+}
+
 export function decodeServiceLauncherParentMessage(
   value: unknown,
 ): ServiceLauncherParentMessage | undefined {
   if (!isRecord(value)) return undefined;
   if (value.type === "update-rejected" && typeof value.reason === "string") {
-    const code = isLauncherPreInstallFailureCode(value.code) ? value.code : undefined;
-    const neededFreeBytes =
+    const explicitCode = isLauncherPreInstallFailureCode(value.code) ? value.code : undefined;
+    const explicitNeededFreeBytes =
       typeof value.neededFreeBytes === "number" &&
       Number.isInteger(value.neededFreeBytes) &&
       value.neededFreeBytes >= 0
         ? value.neededFreeBytes
         : undefined;
+    const legacy =
+      explicitCode === undefined ? inferLegacyUpdateRejectionMetadata(value.reason) : {};
+    const code = explicitCode ?? legacy.code;
+    const neededFreeBytes = explicitNeededFreeBytes ?? legacy.neededFreeBytes;
     return {
       type: value.type,
       reason: value.reason,

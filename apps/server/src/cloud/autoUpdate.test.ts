@@ -50,7 +50,10 @@ import { UpdateDrain } from "./updateDrain.ts";
 import * as UpdateReceipts from "./updateReceipts.ts";
 import * as ServerSelfUpdate from "./selfUpdate.ts";
 import * as ServiceLauncherClient from "./serviceLauncherClient.ts";
-import { SERVICE_LAUNCHER_PROTOCOL } from "./serviceProtocol.ts";
+import {
+  decodeServiceLauncherParentMessage,
+  SERVICE_LAUNCHER_PROTOCOL,
+} from "./serviceProtocol.ts";
 
 const NEWER = "999.0.0";
 const NEWEST_AFTER = "999.0.1";
@@ -1818,6 +1821,122 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layerMac))(
             installer: { outcome: "not-applied", reason },
             hold: { reason },
           });
+        }),
+    );
+
+    it.effect(
+      "holds an untyped legacy launcher backup refusal after the attempt was already counted",
+      () =>
+        Effect.gen(function* () {
+          const fs = yield* FileSystem.FileSystem;
+          const legacyReason =
+            "Not enough free disk space to back up the database before updating: 11.0 GB needed, 7.5 GB free. Free up disk space and try again. The server was not stopped.";
+          const decoded = decodeServiceLauncherParentMessage({
+            type: "update-rejected",
+            reason: legacyReason,
+          });
+          expect(decoded).toMatchObject({
+            type: "update-rejected",
+            code: "db-backup-space",
+            neededFreeBytes: Math.ceil(11.05 * 1024 ** 3),
+          });
+          if (decoded?.type !== "update-rejected" || decoded.code === undefined) {
+            return yield* Effect.die("expected normalized legacy update-rejected message");
+          }
+          const harness = yield* makeHarness({
+            realReceipts: true,
+            activateFailure: {
+              code: decoded.code,
+              reason: decoded.reason,
+              ...(decoded.neededFreeBytes === undefined
+                ? {}
+                : { neededFreeBytes: decoded.neededFreeBytes }),
+            },
+          });
+
+          yield* harness.auto.check();
+          expect(harness.events).toEqual([`update ${NEWER}`]);
+          const persisted = JSON.parse(yield* fs.readFileString(harness.recordPath)) as {
+            readonly attempts: number;
+            readonly preInstallHold?: {
+              readonly code: string;
+              readonly neededFreeBytes?: number;
+            };
+          };
+          expect(persisted.attempts).toBe(1);
+          expect(persisted.preInstallHold).toMatchObject({
+            code: "db-backup-space",
+            neededFreeBytes: Math.ceil(11.05 * 1024 ** 3),
+          });
+
+          yield* TestClock.adjust(AutoUpdate.AUTO_UPDATE_CHECK_INTERVAL);
+          yield* harness.auto.check();
+          expect(harness.prepareEvents).toEqual([{ version: NEWER, draining: false }]);
+          expect(harness.events).toEqual([`update ${NEWER}`]);
+          const receipts = yield* harness.receipts.list({ limit: 10 });
+          expect(receipts).toHaveLength(2);
+          expect(receipts[0]).toMatchObject({
+            targetVersion: NEWER,
+            installer: { outcome: "not-applied", reason: legacyReason },
+            hold: { reason: legacyReason },
+          });
+        }),
+    );
+
+    it.effect(
+      "preserves the original drain and cut-grace deadlines when newer releases arrive mid-drain",
+      () =>
+        Effect.gen(function* () {
+          const drainStart = yield* Clock.currentTimeMillis;
+          const drainHarness = yield* makeHarness({ answering: true });
+          const drainCheck = yield* Effect.forkChild(drainHarness.auto.check());
+          yield* Deferred.await(drainHarness.holdSeen);
+          yield* TestClock.adjust(AutoUpdate.AUTO_UPDATE_IDLE_PATIENCE);
+          expect(drainHarness.prepareEvents).toEqual([{ version: NEWER, draining: false }]);
+          expect(yield* drainHarness.draining).toBe(true);
+
+          yield* TestClock.adjust("2 hours");
+          yield* Ref.set(drainHarness.newest, NEWEST_AFTER);
+          yield* TestClock.adjust("1 hour");
+          yield* Fiber.join(drainCheck);
+
+          expect((yield* Clock.currentTimeMillis) - drainStart).toBe(
+            Duration.toMillis(AutoUpdate.AUTO_UPDATE_IDLE_PATIENCE) +
+              Duration.toMillis(AutoUpdate.AUTO_UPDATE_DRAIN_LIMIT),
+          );
+          expect(drainHarness.prepareEvents).toEqual([
+            { version: NEWER, draining: false },
+            { version: NEWEST_AFTER, draining: false },
+          ]);
+          expect(drainHarness.events).toEqual([
+            `update ${NEWEST_AFTER}`,
+            `handoff ${NEWEST_AFTER}`,
+          ]);
+
+          const graceStart = yield* Clock.currentTimeMillis;
+          const graceHarness = yield* makeHarness({ hold: [work("stuck")] });
+          const graceCheck = yield* Effect.forkChild(graceHarness.auto.check());
+          yield* Deferred.await(graceHarness.holdSeen);
+          yield* TestClock.adjust(AutoUpdate.AUTO_UPDATE_IDLE_PATIENCE);
+          yield* TestClock.adjust(AutoUpdate.AUTO_UPDATE_DRAIN_LIMIT);
+          yield* TestClock.adjust("30 minutes");
+          yield* Ref.set(graceHarness.newest, NEWEST_AFTER);
+          yield* TestClock.adjust("30 minutes");
+          yield* Fiber.join(graceCheck);
+
+          expect((yield* Clock.currentTimeMillis) - graceStart).toBe(
+            Duration.toMillis(AutoUpdate.AUTO_UPDATE_IDLE_PATIENCE) +
+              Duration.toMillis(AutoUpdate.AUTO_UPDATE_DRAIN_LIMIT) +
+              Duration.toMillis(AutoUpdate.AUTO_UPDATE_CUT_GRACE),
+          );
+          expect(graceHarness.prepareEvents).toEqual([
+            { version: NEWER, draining: false },
+            { version: NEWEST_AFTER, draining: false },
+          ]);
+          expect(graceHarness.events).toEqual([
+            `update ${NEWEST_AFTER}`,
+            `handoff ${NEWEST_AFTER}`,
+          ]);
         }),
     );
 

@@ -78,9 +78,35 @@ vi.mock("node:fs/promises", async (importOriginal) => {
 });
 
 const walPinScript = vi.hoisted(() => ({ current: undefined as string | undefined }));
+const walHeaderInspectHandler = vi.hoisted(() => ({
+  current: undefined as ((callIndex: number) => string | undefined) | undefined,
+  calls: 0,
+}));
 
 vi.mock("node:child_process", async (importOriginal) => {
   const actual = await importOriginal<typeof NodeChildProcess>();
+  const execFile = (...args: Parameters<typeof actual.execFile>) => {
+    const [, argv] = args;
+    if (
+      walHeaderInspectHandler.current !== undefined &&
+      Array.isArray(argv) &&
+      argv.includes("__wal-pin") &&
+      argv.includes("--inspect-header")
+    ) {
+      walHeaderInspectHandler.calls += 1;
+      const script = walHeaderInspectHandler.current(walHeaderInspectHandler.calls);
+      if (script !== undefined) {
+        const nextArgs = [...args] as Parameters<typeof actual.execFile>;
+        nextArgs[1] = ["-e", script];
+        return actual.execFile(...nextArgs);
+      }
+    }
+    return actual.execFile(...args);
+  };
+  for (const symbol of Object.getOwnPropertySymbols(actual.execFile)) {
+    const descriptor = Object.getOwnPropertyDescriptor(actual.execFile, symbol);
+    if (descriptor !== undefined) Object.defineProperty(execFile, symbol, descriptor);
+  }
   const spawn = (...args: Parameters<typeof actual.spawn>) => {
     const [, argv, options] = args;
     const child =
@@ -94,7 +120,11 @@ vi.mock("node:child_process", async (importOriginal) => {
     for (const listener of spawnListeners) listener(child);
     return child;
   };
-  return { ...actual, spawn: spawn as typeof actual.spawn };
+  return {
+    ...actual,
+    execFile: execFile as typeof actual.execFile,
+    spawn: spawn as typeof actual.spawn,
+  };
 });
 
 const writeSparseFile = (filePath: string, size: number) =>
@@ -3244,67 +3274,211 @@ setInterval(() => {}, 1_000);
         const root = yield* fs.makeTempDirectoryScoped({
           prefix: "t3-service-launcher-pinned-interrupt-",
         });
+        const crashRoot = yield* fs.makeTempDirectoryScoped({
+          prefix: "t3-service-launcher-pinned-crash-",
+        });
         const statePath = path.join(root, "runtime", "service-state.json");
         const databasePath = path.join(root, "userdata", "state.sqlite");
-        const backupDir = path.join(root, "runtime", "db-backup", "u-pinned-interrupt");
-        const trialMarker = path.join(root, "trial-restarted");
-        const recoveredMarker = path.join(root, "recovered.json");
         yield* fs.makeDirectory(path.dirname(databasePath), { recursive: true });
         const db = new NodeSqlite.DatabaseSync(databasePath);
         db.exec("PRAGMA journal_mode = WAL; CREATE TABLE items (id INTEGER PRIMARY KEY);");
         db.exec("INSERT INTO items (id) VALUES (1);");
-        db.prepare("PRAGMA wal_checkpoint(FULL)").get();
         db.close();
-        const mainStat = NodeFS.statSync(databasePath);
-        // Simulate a launcher crash after restoreDatabaseBackup wrote .restore-pending and removed
-        // the trial's WAL, before terminal rollback state was persisted.
-        yield* fs.makeDirectory(backupDir, { recursive: true });
-        yield* fs.writeFileString(
-          path.join(backupDir, "wal-pin.json"),
-          JSON.stringify({ size: mainStat.size, mtimeMs: mainStat.mtimeMs }),
-        );
-        yield* fs.writeFileString(path.join(backupDir, ".restore-pending"), "");
-        yield* fs.remove(`${databasePath}-wal`, { force: true });
-        yield* fs.remove(`${databasePath}-shm`, { force: true });
 
-        yield* writeFakeRuntime(
-          fs,
-          path,
-          path.join(root, "runtime", "versions", "1.0.0"),
-          `
+        const childSource = `
+import { DatabaseSync } from "node:sqlite";
 import { writeFileSync } from "node:fs";
+import { dirname, join } from "node:path";
 const context = JSON.parse(process.env.T3_SERVICE_LAUNCHER_CONTEXT);
-writeFileSync(${JSON.stringify(recoveredMarker)}, JSON.stringify(context));
-process.exit(0);
-`,
-        );
-        yield* writeFakeRuntime(
-          fs,
-          path,
-          path.join(root, "runtime", "versions", "1.1.0"),
-          `
-import { writeFileSync } from "node:fs";
-writeFileSync(${JSON.stringify(trialMarker)}, "restarted");
-process.exit(1);
-`,
-        );
+if (context.update?.status === "pending") {
+  const baseDir = dirname(dirname(context.update.dbPath));
+  writeFileSync(join(baseDir, "trial-started"), "started");
+  const trialDb = new DatabaseSync(context.update.dbPath);
+  trialDb.exec("PRAGMA journal_mode = WAL; PRAGMA wal_autocheckpoint = 0; INSERT INTO items (id) VALUES (2);");
+  trialDb.close();
+  process.exit(1);
+} else if (context.update === undefined) {
+  process.send({ type: "request-update", targetVersion: "1.1.0", dbPath: ${JSON.stringify(databasePath)} });
+  setInterval(() => {}, 1_000);
+} else {
+  process.exit(0);
+}
+`;
+        for (const version of ["1.0.0", "1.1.0"]) {
+          yield* writeFakeRuntime(
+            fs,
+            path,
+            path.join(root, "runtime", "versions", version),
+            childSource,
+          );
+        }
         yield* Effect.promise(() =>
           writeServiceState(statePath, {
             protocol: SERVICE_LAUNCHER_PROTOCOL,
             activeVersion: "1.0.0",
+          }),
+        );
+
+        const pausedAtWalRemoval = Promise.withResolvers<void>();
+        const resumeWalRemoval = Promise.withResolvers<void>();
+        yield* Effect.acquireRelease(
+          Effect.sync(() => {
+            slowRm.path = `${databasePath}-wal`;
+            slowRm.started = () => pausedAtWalRemoval.resolve();
+            slowRm.wait = resumeWalRemoval.promise;
+          }),
+          () =>
+            Effect.sync(() => {
+              slowRm.path = undefined;
+              slowRm.started = undefined;
+              slowRm.wait = undefined;
+              resumeWalRemoval.resolve();
+            }),
+        );
+
+        const firstLauncher = new Launcher(
+          root,
+          yield* Effect.promise(() => readServiceState(statePath)),
+        );
+        const firstRun = firstLauncher.run().then(
+          () => Promise.reject(new Error("launcher unexpectedly completed")),
+          () => Promise.resolve(),
+        );
+        yield* Effect.promise(() => pausedAtWalRemoval.promise);
+
+        // Before -wal is unlinked, restoreDatabaseBackup must already have persisted .restore-pending.
+        const midRollbackState = yield* Effect.promise(() => readServiceState(statePath));
+        assert.equal(midRollbackState.update?.status, "pending");
+        const updateId = midRollbackState.update?.id;
+        assert.isDefined(updateId);
+        const liveBackupDir = path.join(root, "runtime", "db-backup", updateId);
+        assert.isTrue(yield* fs.exists(path.join(liveBackupDir, "wal-pin.json")));
+        assert.isTrue(yield* fs.exists(path.join(liveBackupDir, ".restore-pending")));
+
+        // Snapshot that exact on-disk rollback state into crashRoot with -wal removed, before terminal state is written.
+        yield* Effect.promise(() =>
+          NodeFSP.cp(path.join(root, "runtime"), path.join(crashRoot, "runtime"), {
+            recursive: true,
+          }),
+        );
+        const crashDatabasePath = path.join(crashRoot, "userdata", "state.sqlite");
+        yield* fs.makeDirectory(path.dirname(crashDatabasePath), { recursive: true });
+        yield* Effect.promise(() => NodeFSP.link(databasePath, crashDatabasePath));
+        const crashStatePath = path.join(crashRoot, "runtime", "service-state.json");
+        const crashTrialMarker = path.join(crashRoot, "trial-started");
+        yield* Effect.promise(() =>
+          writeServiceState(crashStatePath, {
+            protocol: SERVICE_LAUNCHER_PROTOCOL,
+            activeVersion: "1.0.0",
             update: {
-              id: "u-pinned-interrupt",
+              id: updateId,
               fromVersion: "1.0.0",
               targetVersion: "1.1.0",
-              dbPath: databasePath,
+              dbPath: crashDatabasePath,
               status: "pending",
             },
+          }),
+        );
+
+        resumeWalRemoval.resolve();
+        yield* Effect.promise(() => firstRun);
+
+        const recoveryLauncher = new Launcher(
+          crashRoot,
+          yield* Effect.promise(() => readServiceState(crashStatePath)),
+        );
+        yield* Effect.promise(() =>
+          recoveryLauncher.run().then(
+            () => Promise.reject(new Error("recovery launcher unexpectedly completed")),
+            () => Promise.resolve(),
+          ),
+        );
+
+        assert.isFalse(yield* fs.exists(crashTrialMarker));
+        assert.isFalse(yield* fs.exists(path.join(crashRoot, "runtime", "db-backup", updateId)));
+        const recoveredState = yield* Effect.promise(() => readServiceState(crashStatePath));
+        assert.equal(recoveredState.activeVersion, "1.0.0");
+        assert.deepInclude(recoveredState.update, {
+          id: updateId,
+          status: "failed",
+          reason: "rollback-interrupted",
+        });
+      }),
+  );
+
+  fakeRuntimeEach(["timeout", "left-wal"] as const)(
+    "fails closed without copying a 16 GiB database when snapshot header inspection hits %s",
+    (scenario) =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const root = yield* fs.makeTempDirectoryScoped({
+          prefix: "t3-service-launcher-header-failclosed-",
+        });
+        const statePath = path.join(root, "runtime", "service-state.json");
+        const databasePath = path.join(root, "userdata", "state.sqlite");
+        const trialMarker = path.join(root, "trial-started");
+        yield* fs.makeDirectory(path.dirname(databasePath), { recursive: true });
+        const db = new NodeSqlite.DatabaseSync(databasePath);
+        db.exec("PRAGMA journal_mode = WAL; CREATE TABLE items (id INTEGER PRIMARY KEY);");
+        db.close();
+        // 16 GiB sparse file with 2 GiB free passes WAL-pin headroom (1.6 GiB) but cannot fit a copy (16.8 GiB).
+        yield* Effect.promise(() => NodeFSP.truncate(databasePath, 16 * 1024 ** 3));
+
+        yield* Effect.acquireRelease(
+          Effect.sync(() => {
+            walHeaderInspectHandler.calls = 0;
+            walHeaderInspectHandler.current = (callIndex) =>
+              callIndex === 1
+                ? undefined
+                : scenario === "timeout"
+                  ? "setInterval(() => {}, 1_000);"
+                  : 'process.stdout.write("non-wal\\n");';
+          }),
+          () =>
+            Effect.sync(() => {
+              walHeaderInspectHandler.current = undefined;
+              walHeaderInspectHandler.calls = 0;
+            }),
+        );
+
+        const childSource = `
+import { writeFileSync } from "node:fs";
+const context = JSON.parse(process.env.T3_SERVICE_LAUNCHER_CONTEXT);
+if (context.update?.status === "pending") {
+  writeFileSync(${JSON.stringify(trialMarker)}, "started");
+  process.exit(1);
+} else if (context.update === undefined) {
+  process.send({ type: "request-update", targetVersion: "1.1.0", dbPath: ${JSON.stringify(databasePath)} });
+  setInterval(() => {}, 1_000);
+} else {
+  process.exit(0);
+}
+`;
+        for (const version of ["1.0.0", "1.1.0"]) {
+          yield* writeFakeRuntime(
+            fs,
+            path,
+            path.join(root, "runtime", "versions", version),
+            childSource,
+          );
+        }
+        yield* Effect.promise(() =>
+          writeServiceState(statePath, {
+            protocol: SERVICE_LAUNCHER_PROTOCOL,
+            activeVersion: "1.0.0",
           }),
         );
 
         const launcher = new Launcher(
           root,
           yield* Effect.promise(() => readServiceState(statePath)),
+          {
+            walPinHeaderInspectTimeoutMs: 50,
+            backupSpaceProbe: {
+              readFreeBytes: () => Promise.resolve(2 * 1024 ** 3),
+            },
+          },
         );
         yield* Effect.promise(() =>
           launcher.run().then(
@@ -3314,13 +3488,12 @@ process.exit(1);
         );
 
         assert.isFalse(yield* fs.exists(trialMarker));
-        assert.isFalse(yield* fs.exists(backupDir));
+        assert.deepEqual(yield* fs.readDirectory(path.join(root, "runtime", "db-backup")), []);
         const state = yield* Effect.promise(() => readServiceState(statePath));
         assert.equal(state.activeVersion, "1.0.0");
         assert.deepInclude(state.update, {
-          id: "u-pinned-interrupt",
           status: "failed",
-          reason: "rollback-interrupted",
+          reason: scenario === "timeout" ? "db-backup-failed" : "db-backup-space",
         });
       }),
   );
@@ -3351,6 +3524,26 @@ process.exit(1);
         readDatabaseBackupCondition(root, databasePath, probe),
       );
       assert.equal(condition.freeBytes, 1);
+
+      // An inaccessible or uncreatable backup mount reports unknown free space rather than baseDir's volume.
+      const unmountedRoot = yield* fs.makeTempDirectoryScoped({
+        prefix: "t3-service-launcher-unmounted-backup-",
+      });
+      const unmountedDbPath = path.join(unmountedRoot, "userdata", "state.sqlite");
+      yield* fs.makeDirectory(path.dirname(unmountedDbPath), { recursive: true });
+      yield* fs.writeFileString(unmountedDbPath, "not-wal-database-contents");
+      yield* fs.writeFileString(path.join(unmountedRoot, "runtime"), "blocks-mkdir");
+      let parentVolumeProbes = 0;
+      const unmountedCondition = yield* Effect.promise(() =>
+        readDatabaseBackupCondition(unmountedRoot, unmountedDbPath, {
+          readFreeBytes: () => {
+            parentVolumeProbes += 1;
+            return Promise.resolve(12 * 1024 ** 3);
+          },
+        }),
+      );
+      assert.equal(parentVolumeProbes, 0);
+      assert.equal(unmountedCondition.freeBytes, null);
     }),
   );
 

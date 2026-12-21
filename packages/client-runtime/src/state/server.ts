@@ -29,6 +29,7 @@ import {
   type ServerProviderWorkspaceSnapshot,
   ServerSelfUpdateError,
   applyWorkflowRunsUpdate,
+  type ServerSelfUpdateInput,
   type ServerSelfUpdateProgressEvent,
   type ServerSelfUpdateResult,
   offlineVacuumBytes,
@@ -545,6 +546,83 @@ export const waitForDesktopUpdateTarget = Effect.fn("waitForDesktopUpdateTarget"
     reason: DESKTOP_RESUMED_WITHOUT_UPDATE,
   });
 });
+
+export function shouldStageBootServiceUpdateBeforeWait(
+  input: ServerSelfUpdateInput,
+  capabilities:
+    | {
+        readonly serverSelfUpdate?: string | undefined;
+        readonly serverUpdateStaging?: boolean | undefined;
+        readonly updateDrain?: boolean | undefined;
+        readonly restartHold?: boolean | undefined;
+      }
+    | undefined,
+): boolean {
+  return (
+    input.stageOnly !== true &&
+    capabilities?.serverSelfUpdate === "boot-service" &&
+    capabilities.serverUpdateStaging === true &&
+    (capabilities.updateDrain === true || capabilities.restartHold === true)
+  );
+}
+
+export const collectServerUpdateProgressStream = Effect.fn("collectServerUpdateProgressStream")(
+  function* <E>(options: {
+    readonly targetVersion: string;
+    readonly stream: Stream.Stream<ServerSelfUpdateProgressEvent, E>;
+    readonly onEvent: (event: ServerSelfUpdateProgressEvent) => Effect.Effect<void>;
+    readonly acceptedOnProgressLoss?: (
+      receivedProgress: boolean,
+    ) => ServerSelfUpdateResult | undefined;
+  }) {
+    let receivedProgress = false;
+    const terminal = yield* Ref.make<Option.Option<ServerSelfUpdateResult>>(Option.none());
+    const streamExit = yield* options.stream.pipe(
+      Stream.runForEach((event) => {
+        if (event.type === "progress") receivedProgress = true;
+        return options
+          .onEvent(event)
+          .pipe(
+            Effect.andThen(
+              event.type === "complete"
+                ? Ref.set(terminal, Option.some(event.result))
+                : Effect.void,
+            ),
+          );
+      }),
+      Effect.exit,
+    );
+    return yield* resolveServerUpdateProgressResult(
+      options.targetVersion,
+      yield* Ref.get(terminal),
+      streamExit,
+      options.acceptedOnProgressLoss?.(receivedProgress),
+    );
+  },
+);
+
+export const stageBootServiceUpdateBeforeWait = <E>(options: {
+  readonly input: ServerSelfUpdateInput;
+  readonly supportsProgress: boolean;
+  readonly runWithProgress: (
+    stageInput: ServerSelfUpdateInput,
+  ) => Stream.Stream<ServerSelfUpdateProgressEvent, E>;
+  readonly runUnary: (
+    stageInput: ServerSelfUpdateInput,
+  ) => Effect.Effect<ServerSelfUpdateResult, E>;
+  readonly onProgress: (
+    event: Extract<ServerSelfUpdateProgressEvent, { readonly type: "progress" }>,
+  ) => Effect.Effect<void>;
+}) => {
+  const stageInput: ServerSelfUpdateInput = { ...options.input, stageOnly: true };
+  return options.supportsProgress
+    ? collectServerUpdateProgressStream({
+        targetVersion: stageInput.targetVersion,
+        stream: options.runWithProgress(stageInput),
+        onEvent: (event) => (event.type === "progress" ? options.onProgress(event) : Effect.void),
+      })
+    : options.runUnary(stageInput);
+};
 
 export function serverUpdateStateForProgressEvent(
   fromVersion: string,
@@ -1480,52 +1558,31 @@ export function createServerEnvironmentAtoms<R, E>(
             const waitsBeforeHandoff = supportsDrain || initialCapabilities?.restartHold === true;
             // Stage and verify backup preconditions before opening the drain on boot-service servers
             // that support staging, so doomed updates fail without holding back or cutting chats.
-            if (
-              waitsBeforeHandoff &&
-              target.input.stageOnly !== true &&
-              initialCapabilities?.serverSelfUpdate === "boot-service" &&
-              initialCapabilities?.serverUpdateStaging === true
-            ) {
-              const stageInput = { ...target.input, stageOnly: true };
-              yield* (
-                initialCapabilities.serverSelfUpdateProgress === true
-                  ? Effect.gen(function* () {
-                      const terminal = yield* Ref.make<Option.Option<ServerSelfUpdateResult>>(
-                        Option.none(),
-                      );
-                      const streamExit = yield* environmentRegistry
-                        .runStream(
-                          target.environmentId,
-                          runStream(WS_METHODS.serverUpdateServerWithProgress, stageInput),
-                        )
-                        .pipe(
-                          Stream.runForEach((event) =>
-                            event.type === "complete"
-                              ? Ref.set(terminal, Option.some(event.result))
-                              : Effect.sync(() => {
-                                  const state = serverUpdateStateForProgressEvent(
-                                    fromVersion,
-                                    targetVersion,
-                                    event,
-                                  );
-                                  currentStage = state.stage;
-                                  atomRegistry.set(stateAtom, state);
-                                }),
-                          ),
-                          Effect.exit,
-                        );
-                      return yield* resolveServerUpdateProgressResult(
-                        targetVersion,
-                        yield* Ref.get(terminal),
-                        streamExit,
-                        undefined,
-                      );
-                    })
-                  : environmentRegistry.run(
-                      target.environmentId,
-                      request(WS_METHODS.serverUpdateServer, stageInput),
-                    )
-              ).pipe(Effect.mapError(localizeServerSelfUpdateError));
+            if (shouldStageBootServiceUpdateBeforeWait(target.input, initialCapabilities)) {
+              yield* stageBootServiceUpdateBeforeWait({
+                input: target.input,
+                supportsProgress: initialCapabilities?.serverSelfUpdateProgress === true,
+                runWithProgress: (stageInput) =>
+                  environmentRegistry.runStream(
+                    target.environmentId,
+                    runStream(WS_METHODS.serverUpdateServerWithProgress, stageInput),
+                  ),
+                runUnary: (stageInput) =>
+                  environmentRegistry.run(
+                    target.environmentId,
+                    request(WS_METHODS.serverUpdateServer, stageInput),
+                  ),
+                onProgress: (event) =>
+                  Effect.sync(() => {
+                    const state = serverUpdateStateForProgressEvent(
+                      fromVersion,
+                      targetVersion,
+                      event,
+                    );
+                    currentStage = state.stage;
+                    atomRegistry.set(stateAtom, state);
+                  }),
+              }).pipe(Effect.mapError(localizeServerSelfUpdateError));
             }
             // Outside the config queue: a long wait must not hold other settings for this server.
             if (waitsBeforeHandoff) {
@@ -1593,62 +1650,40 @@ export function createServerEnvironmentAtoms<R, E>(
 
                 const supportsProgress =
                   currentConfig?.environment.capabilities.serverSelfUpdateProgress === true;
+                const selfUpdateMethod = currentConfig?.environment.capabilities.serverSelfUpdate;
                 const updateResult: ServerSelfUpdateResult = supportsProgress
-                  ? yield* Effect.gen(function* () {
-                      let receivedProgress = false;
-                      const terminal = yield* Ref.make<Option.Option<ServerSelfUpdateResult>>(
-                        Option.none(),
-                      );
-                      const streamExit = yield* environmentRegistry
-                        .runStream(
-                          target.environmentId,
-                          Stream.unwrap(
-                            acceptingSession.pipe(
-                              Effect.map((session) =>
-                                runStreamInSession(
-                                  session,
-                                  WS_METHODS.serverUpdateServerWithProgress,
-                                  target.input,
-                                ),
+                  ? yield* collectServerUpdateProgressStream({
+                      targetVersion,
+                      stream: environmentRegistry.runStream(
+                        target.environmentId,
+                        Stream.unwrap(
+                          acceptingSession.pipe(
+                            Effect.map((session) =>
+                              runStreamInSession(
+                                session,
+                                WS_METHODS.serverUpdateServerWithProgress,
+                                target.input,
                               ),
                             ),
                           ),
-                        )
-                        .pipe(
-                          Stream.runForEach((event) =>
-                            Effect.sync(() => {
-                              receivedProgress ||= event.type === "progress";
-                              const state = serverUpdateStateForProgressEvent(
-                                fromVersion,
-                                targetVersion,
-                                event,
-                              );
-                              currentStage = state.stage;
-                              atomRegistry.set(stateAtom, state);
-                            }).pipe(
-                              Effect.andThen(
-                                event.type === "complete"
-                                  ? Ref.set(terminal, Option.some(event.result))
-                                  : Effect.void,
-                              ),
-                            ),
-                          ),
-                          Effect.exit,
-                        );
-                      const selfUpdateMethod =
-                        currentConfig?.environment.capabilities.serverSelfUpdate;
+                        ),
+                      ),
+                      onEvent: (event) =>
+                        Effect.sync(() => {
+                          const state = serverUpdateStateForProgressEvent(
+                            fromVersion,
+                            targetVersion,
+                            event,
+                          );
+                          currentStage = state.stage;
+                          atomRegistry.set(stateAtom, state);
+                        }),
                       // Desktop preparation needs its terminal commit token.
-                      const accepted =
+                      acceptedOnProgressLoss: (receivedProgress) =>
                         receivedProgress &&
                         (selfUpdateMethod === "boot-service" || selfUpdateMethod === "respawn")
                           ? { targetVersion, method: selfUpdateMethod }
-                          : undefined;
-                      return yield* resolveServerUpdateProgressResult(
-                        targetVersion,
-                        yield* Ref.get(terminal),
-                        streamExit,
-                        accepted,
-                      );
+                          : undefined,
                     })
                   : yield* Effect.gen(function* () {
                       const selfUpdateMethod =

@@ -5,6 +5,8 @@ import * as NodeSqlite from "node:sqlite";
 /** A hidden subcommand: the installed single executable passes Node flags to the app, not Node. */
 export const WAL_PIN_SUBCOMMAND = "__wal-pin";
 export const WAL_PIN_INSPECT_HEADER_FLAG = "--inspect-header";
+export const WAL_PIN_HEADER_WAL = "wal";
+export const WAL_PIN_HEADER_NON_WAL = "non-wal";
 export const WAL_PIN_PINNED = "pinned:";
 export const WAL_PIN_UNPINNABLE = "unpinnable:";
 export const WAL_PIN_RELEASE = "release";
@@ -35,8 +37,16 @@ export function runWalPinCommand(args: ReadonlyArray<string>): void {
       );
       process.exit(2);
     }
-    process.stdout.write(`${inspectDatabaseHeaderWal(dbPath) ? "wal" : "other"}\n`);
-    process.exit(0);
+    try {
+      const wal = inspectDatabaseHeaderWal(dbPath);
+      process.stdout.write(`${wal ? WAL_PIN_HEADER_WAL : WAL_PIN_HEADER_NON_WAL}\n`);
+      process.exit(0);
+    } catch (cause) {
+      process.stderr.write(
+        `Could not inspect SQLite header: ${cause instanceof Error ? cause.message : String(cause)}\n`,
+      );
+      process.exit(1);
+    }
   }
   const [dbPath, waitText] = args;
   const waitMs = Number(waitText);
@@ -48,23 +58,18 @@ export function runWalPinCommand(args: ReadonlyArray<string>): void {
 }
 
 // Read the 20-byte SQLite header in this child process so closing the descriptor cannot release
-// POSIX fcntl advisory locks held by the running server process.
+// POSIX fcntl advisory locks held by the running server process. Throw on read errors so callers fail closed.
 function inspectDatabaseHeaderWal(dbPath: string): boolean {
-  let fd: number | undefined;
+  const fd = NodeFS.openSync(dbPath, "r");
   try {
-    fd = NodeFS.openSync(dbPath, "r");
     const header = Buffer.alloc(20);
     const bytesRead = NodeFS.readSync(fd, header, 0, 20, 0);
     return bytesRead === 20 && header[18] === 2 && header[19] === 2;
-  } catch {
-    return false;
   } finally {
-    if (fd !== undefined) {
-      try {
-        NodeFS.closeSync(fd);
-      } catch {
-        // Nothing left to release before exit.
-      }
+    try {
+      NodeFS.closeSync(fd);
+    } catch {
+      // Nothing left to release before exit.
     }
   }
 }

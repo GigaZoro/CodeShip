@@ -49,7 +49,13 @@ import { bootServiceProgramOf, bootServiceUnitPath } from "./bootService.ts";
 import { runStagedServicePreflight } from "./servicePreflight.ts";
 import type { SupportedLauncherProtocol } from "./serviceProtocol.ts";
 import * as ServiceLauncherClient from "./serviceLauncherClient.ts";
-import { decodeServiceUnit, isExactServiceVersion } from "./serviceProtocol.ts";
+import {
+  decodeServiceUnit,
+  inferLegacyUpdateRejectionMetadata,
+  isExactServiceVersion,
+  isSafePublicBackupSpaceReason,
+  SAFE_PUBLIC_LAUNCHER_REJECTION_REASONS,
+} from "./serviceProtocol.ts";
 import {
   checkDatabaseBackupPrecondition,
   publicDatabaseBackupFailureReason,
@@ -260,10 +266,8 @@ export const make = Effect.fn("cloud.server_self_update.make")(function* () {
   } else {
     yield* pruneOnStart.pipe(Effect.forkScoped);
   }
-  const failWith = (reason: string, cause?: unknown) =>
-    cause === undefined
-      ? new ServerSelfUpdateError({ reason })
-      : new ServerSelfUpdateError({ reason, cause });
+  // Keep raw internal causes out of ServerSelfUpdateError: Schema.Defect() serializes cause over RPC.
+  const failWith = (reason: string) => new ServerSelfUpdateError({ reason });
 
   const holdDrainAfterHandoff = (targetVersion?: string) =>
     UpdateDrain.holdInBackgroundRef(
@@ -379,18 +383,25 @@ export const make = Effect.fn("cloud.server_self_update.make")(function* () {
           Effect.flatMap((preflight) => Ref.set(migratesDatabase, preflight.migratesDatabase)),
         ),
     }).pipe(
+      Effect.tapError((error) =>
+        error._tag === "PinnedRuntimePreflightBlockedError"
+          ? Effect.void
+          : Effect.logWarning("Could not stage server runtime before update.", {
+              targetVersion,
+              step: error.step,
+              cause: error,
+            }),
+      ),
       Effect.mapError((error) => {
         if (error._tag === "PinnedRuntimePreflightBlockedError") {
           return new ServerSelfUpdateError({
             reason: error.reason,
             preInstallFailureCode: "preflight-blocked",
-            cause: error,
           });
         }
         if (mirror !== undefined && isUnpublishedRelease(error)) {
           return failWith(
             `${mirror.organization}'s update mirror has no t3@${targetVersion} for this machine.`,
-            error,
           );
         }
         const downloadFailure = [
@@ -401,7 +412,6 @@ export const make = Effect.fn("cloud.server_self_update.make")(function* () {
           .join(" ");
         return failWith(
           `Could not prepare t3@${targetVersion} while ${error.step}${downloadFailure ? ` (${downloadFailure})` : ""}.`,
-          error,
         );
       }),
     );
@@ -464,37 +474,47 @@ export const make = Effect.fn("cloud.server_self_update.make")(function* () {
             migratesDatabase: prepared.migratesDatabase,
           })
           .pipe(
-            Effect.tapError((error) =>
-              error._tag === "ServiceLauncherRejectedError" &&
-              error.code !== undefined &&
-              error.code !== "db-backup-space"
-                ? Effect.logWarning(
-                    "Service launcher rejected the server update pre-install check.",
+            Effect.catch((error) =>
+              Effect.gen(function* () {
+                if (error._tag !== "ServiceLauncherRejectedError") {
+                  yield* Effect.logWarning(
+                    "Could not ask the service launcher to activate the prepared update.",
                     {
                       targetVersion: prepared.targetVersion,
-                      code: error.code,
-                      diagnostic: error.reason,
+                      cause: error,
                     },
-                  )
-                : Effect.void,
-            ),
-            Effect.mapError((error) =>
-              error._tag === "ServiceLauncherRejectedError"
-                ? new ServerSelfUpdateError({
-                    reason:
-                      error.code !== undefined && error.code !== "db-backup-space"
-                        ? publicDatabaseBackupFailureReason(error.code)
-                        : error.reason,
-                    ...(error.code === undefined ? {} : { preInstallFailureCode: error.code }),
-                    ...(error.neededFreeBytes === undefined
-                      ? {}
-                      : { neededFreeBytes: error.neededFreeBytes }),
-                    cause: error,
-                  })
-                : failWith(
+                  );
+                  return yield* failWith(
                     "Could not ask the service launcher to activate the prepared update.",
-                    error,
-                  ),
+                  );
+                }
+                const legacy =
+                  error.code === undefined ? inferLegacyUpdateRejectionMetadata(error.reason) : {};
+                const code = error.code ?? legacy.code;
+                const neededFreeBytes = error.neededFreeBytes ?? legacy.neededFreeBytes;
+                const publicReason =
+                  code === "db-backup-space"
+                    ? isSafePublicBackupSpaceReason(error.reason)
+                      ? error.reason
+                      : publicDatabaseBackupFailureReason("db-backup-space")
+                    : code !== undefined
+                      ? publicDatabaseBackupFailureReason(code)
+                      : SAFE_PUBLIC_LAUNCHER_REJECTION_REASONS.has(error.reason)
+                        ? error.reason
+                        : "The service launcher rejected the server update request. The server was not stopped.";
+                if (publicReason !== error.reason) {
+                  yield* Effect.logWarning("Service launcher rejected the server update request.", {
+                    targetVersion: prepared.targetVersion,
+                    ...(code === undefined ? {} : { code }),
+                    diagnostic: error.reason,
+                  });
+                }
+                return yield* new ServerSelfUpdateError({
+                  reason: publicReason,
+                  ...(code === undefined ? {} : { preInstallFailureCode: code }),
+                  ...(neededFreeBytes === undefined ? {} : { neededFreeBytes }),
+                });
+              }),
             ),
             // The launcher may stop this server the moment it accepts, so the handoff is recorded first.
             Effect.tap((updateId) =>

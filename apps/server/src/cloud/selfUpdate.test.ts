@@ -15,6 +15,7 @@ import * as Layer from "effect/Layer";
 import * as NodeSqlite from "node:sqlite";
 import * as Exit from "effect/Exit";
 import * as Path from "effect/Path";
+import * as Schema from "effect/Schema";
 import * as Scope from "effect/Scope";
 import * as Stream from "effect/Stream";
 import * as SubscriptionRef from "effect/SubscriptionRef";
@@ -1011,6 +1012,81 @@ it.layer(NodeServices.layer)("moving launchers when a self-update activates", (i
           .pipe(Effect.flip);
         expect(launcherCheckError.preInstallFailureCode).toBe("db-backup-failed");
         expect(launcherCheckError.reason).not.toContain("/secret/host/path");
+
+        const legacySpaceRejected = yield* makeHarness({
+          preflightMigratesDatabase: true,
+          launcherProtocol: 3,
+          requestUpdate: () =>
+            Effect.fail(
+              new ServiceLauncherClient.ServiceLauncherRejectedError({
+                targetVersion: "1.1.0",
+                reason:
+                  "Not enough free disk space to back up the database before updating: 10.5 GB needed, 8.0 GB free. Free up disk space and try again. The server was not stopped.",
+              }),
+            ),
+        });
+        const legacySpaceError = yield* legacySpaceRejected.selfUpdate
+          .update({ targetVersion: "1.1.0" })
+          .pipe(Effect.flip);
+        expect(legacySpaceError.preInstallFailureCode).toBe("db-backup-space");
+        expect(legacySpaceError.neededFreeBytes).toBe(Math.ceil(10.55 * 1024 ** 3));
+
+        const legacyCheckFailed = yield* makeHarness({
+          preflightMigratesDatabase: true,
+          launcherProtocol: 3,
+          requestUpdate: () =>
+            Effect.fail(
+              new ServiceLauncherClient.ServiceLauncherRejectedError({
+                targetVersion: "1.1.0",
+                reason:
+                  "Could not check that the database backup fits before updating: EACCES: permission denied, stat '/secret/host/path'. The server was not stopped.",
+              }),
+            ),
+        });
+        const legacyCheckError = yield* legacyCheckFailed.selfUpdate
+          .update({ targetVersion: "1.1.0" })
+          .pipe(Effect.flip);
+        expect(legacyCheckError.preInstallFailureCode).toBe("db-backup-failed");
+
+        const untypedStateWriteRejected = yield* makeHarness({
+          preflightMigratesDatabase: true,
+          requestUpdate: () =>
+            Effect.fail(
+              new ServiceLauncherClient.ServiceLauncherRejectedError({
+                targetVersion: "1.1.0",
+                reason: "EACCES: permission denied, open '/secret/host/runtime/service-state.json'",
+              }),
+            ),
+        });
+        const untypedStateWriteError = yield* untypedStateWriteRejected.selfUpdate
+          .update({ targetVersion: "1.1.0" })
+          .pipe(Effect.flip);
+        expect(untypedStateWriteError.preInstallFailureCode).toBeUndefined();
+        expect(untypedStateWriteError.reason).toBe(
+          "The service launcher rejected the server update request. The server was not stopped.",
+        );
+
+        const encodeRpcError = Schema.encodeEffect(Schema.toCodecJson(ServerSelfUpdateError));
+        for (const rpcError of [
+          prepareFailure,
+          stageOnlyFailure,
+          updateFailure,
+          launcherCheckError,
+          legacyCheckError,
+          untypedStateWriteError,
+        ]) {
+          const encoded = yield* encodeRpcError(rpcError);
+          if (typeof encoded !== "object" || encoded === null || Array.isArray(encoded)) {
+            return yield* Effect.die("expected encoded RPC error object");
+          }
+          const wire = JSON.stringify(encoded);
+          expect("cause" in encoded).toBe(false);
+          expect(wire).not.toContain("/secret/host");
+          expect(wire).not.toContain(migrating.baseDir);
+          expect(wire).not.toContain(migrating.dbPath);
+          expect(wire).not.toMatch(/\n\s*at /);
+          expect(wire).not.toContain("Node.js");
+        }
 
         const fullDisk = yield* makeHarness({
           preflightMigratesDatabase: true,

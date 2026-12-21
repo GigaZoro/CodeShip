@@ -18,6 +18,8 @@ import { RESTORE_OOMD_WATCH_SCRIPT } from "./cloud/userManagerOom.ts";
 import { windowsSystem32Path } from "@t3tools/shared/windowsSystem";
 import { isNoCopyOnWrite, markNoCopyOnWrite } from "./noCopyOnWrite.ts";
 import {
+  WAL_PIN_HEADER_NON_WAL,
+  WAL_PIN_HEADER_WAL,
   WAL_PIN_INSPECT_HEADER_FLAG,
   WAL_PIN_PINNED,
   WAL_PIN_REFUSALS,
@@ -522,7 +524,7 @@ const filesystemBackupSpaceProbe: BackupSpaceProbe = {
     return stats.bavail * stats.bsize;
   },
   avoidsFullCopy: async (dbPath, backupRoot) =>
-    (await isWalDatabase(dbPath)) || (await backupCanClone(dbPath, backupRoot)),
+    (await inspectWalDatabaseHeader(dbPath)) || (await backupCanClone(dbPath, backupRoot)),
 };
 
 // A killed launcher skips the backup's cleanup, and retries only clear their own update's copy.
@@ -567,6 +569,8 @@ export function publicDatabaseBackupFailureReason(code: ServerPreInstallFailureC
       return "Database backup precondition failed (db-pin-not-wal): the SQLite database left WAL mode while preparing the backup. The server was not stopped.";
     case "db-pin-failed":
       return "Database backup precondition failed (db-pin-failed): the SQLite WAL could not be pinned before updating. The server was not stopped.";
+    case "db-backup-space":
+      return "Database backup precondition failed (db-backup-space): not enough free disk space to back up the database before updating. The server was not stopped.";
     case "db-backup-failed":
       return "Database backup precondition failed (db-backup-failed): could not verify that the database backup can be created before updating. The server was not stopped.";
     default:
@@ -576,24 +580,16 @@ export function publicDatabaseBackupFailureReason(code: ServerPreInstallFailureC
 
 const databaseBackupRoot = (baseDir: string) => NodePath.join(baseDir, "runtime", "db-backup");
 
-async function resolveBackupSpaceDirectory(baseDir: string, dbPath: string): Promise<string> {
-  const backupRoot = databaseBackupRoot(baseDir);
-  if (await pathExists(backupRoot).catch(() => false)) return backupRoot;
-  if (await pathExists(baseDir).catch(() => false)) {
-    await NodeFSP.mkdir(backupRoot, { recursive: true, mode: 0o700 }).catch(() => undefined);
-    for (const candidate of [backupRoot, NodePath.join(baseDir, "runtime"), baseDir]) {
-      if (await pathExists(candidate).catch(() => false)) return candidate;
-    }
-  }
-  return NodePath.dirname(dbPath);
-}
+type BackupSpaceCheckOutcome =
+  | { readonly status: "blocked"; readonly reason: string; readonly neededFreeBytes: number }
+  | { readonly status: "ok"; readonly copyCapacityVerified: boolean };
 
 async function databaseBackupSpaceBlocker(
   baseDir: string,
   dbPath: string,
   probe: Partial<BackupSpaceProbe> = {},
-): Promise<{ readonly reason: string; readonly neededFreeBytes: number } | undefined> {
-  const { readFreeBytes, avoidsFullCopy } = { ...filesystemBackupSpaceProbe, ...probe };
+): Promise<BackupSpaceCheckOutcome> {
+  const readFreeBytes = probe.readFreeBytes ?? filesystemBackupSpaceProbe.readFreeBytes;
   const backupRoot = databaseBackupRoot(baseDir);
   await NodeFSP.mkdir(backupRoot, { recursive: true, mode: 0o700 });
   if (await isNoCopyOnWrite(dbPath)) await markNoCopyOnWrite(backupRoot);
@@ -601,15 +597,27 @@ async function databaseBackupSpaceBlocker(
   const [files, free] = await Promise.all([statDatabaseFiles(dbPath), readFreeBytes(backupRoot)]);
   const size = files.reduce((total, file) => total + file.size, 0);
   const fullCopyBytes = size * 1.05;
-  if (free >= fullCopyBytes) return undefined;
+  if (free >= fullCopyBytes) return { status: "ok", copyCapacityVerified: true };
   const clonedBytes = Math.max(
     CLONED_BACKUP_MIN_HEADROOM_BYTES,
     size * CLONED_BACKUP_HEADROOM_FRACTION,
   );
-  const needed = (await avoidsFullCopy(dbPath, backupRoot)) ? clonedBytes : fullCopyBytes;
-  if (free >= needed) return undefined;
+  let avoids: boolean;
+  let copyCapacityVerified: boolean;
+  if (probe.avoidsFullCopy !== undefined) {
+    avoids = await probe.avoidsFullCopy(dbPath, backupRoot);
+    copyCapacityVerified = !avoids;
+  } else {
+    const wal = await inspectWalDatabaseHeader(dbPath);
+    const canClone = wal ? false : await backupCanClone(dbPath, backupRoot);
+    avoids = wal || canClone;
+    copyCapacityVerified = !wal;
+  }
+  const needed = avoids ? clonedBytes : fullCopyBytes;
+  if (free >= needed) return { status: "ok", copyCapacityVerified };
   const gb = (bytes: number) => (bytes / GIB).toFixed(1);
   return {
+    status: "blocked",
     neededFreeBytes: Math.ceil(needed),
     reason: `Not enough free disk space to back up the database before updating: ${gb(needed)} GB needed, ${gb(free)} GB free. Free up disk space and try again. The server was not stopped.`,
   };
@@ -621,7 +629,8 @@ export async function databaseBackupBlocker(
   dbPath: string,
   probe: Partial<BackupSpaceProbe> = {},
 ): Promise<string | undefined> {
-  return (await databaseBackupSpaceBlocker(baseDir, dbPath, probe))?.reason;
+  const outcome = await databaseBackupSpaceBlocker(baseDir, dbPath, probe);
+  return outcome.status === "blocked" ? outcome.reason : undefined;
 }
 
 /**
@@ -636,12 +645,17 @@ export async function checkDatabaseBackupPrecondition(
     readonly signal?: AbortSignal;
     readonly walPinWaitMs?: number;
     readonly walPinStartTimeoutMs?: number;
+    readonly walPinHeaderInspectTimeoutMs?: number;
   } = {},
 ): Promise<DatabaseBackupPreconditionFailure | undefined> {
   let wal = false;
   try {
     if (!(await pathExists(dbPath))) return undefined;
-    wal = await isWalDatabase(dbPath, options.signal);
+    wal = await inspectWalDatabaseHeader(
+      dbPath,
+      options.signal,
+      options.walPinHeaderInspectTimeoutMs,
+    );
     const spaceProbe: Partial<BackupSpaceProbe> =
       options.backupSpaceProbe?.avoidsFullCopy !== undefined
         ? options.backupSpaceProbe
@@ -650,12 +664,12 @@ export async function checkDatabaseBackupPrecondition(
             avoidsFullCopy: async (targetDbPath, backupRoot) =>
               wal || (await backupCanClone(targetDbPath, backupRoot)),
           };
-    const spaceBlocker = await databaseBackupSpaceBlocker(baseDir, dbPath, spaceProbe);
-    if (spaceBlocker !== undefined) {
+    const spaceCheck = await databaseBackupSpaceBlocker(baseDir, dbPath, spaceProbe);
+    if (spaceCheck.status === "blocked") {
       return {
         code: "db-backup-space",
-        reason: spaceBlocker.reason,
-        neededFreeBytes: spaceBlocker.neededFreeBytes,
+        reason: spaceCheck.reason,
+        neededFreeBytes: spaceCheck.neededFreeBytes,
       };
     }
   } catch (cause) {
@@ -727,11 +741,13 @@ export async function readDatabaseBackupCondition(
     const files = await statDatabaseFiles(target);
     return files.reduce((total, file) => total + file.size, 0);
   })().catch(() => null);
-  const probeDir = await resolveBackupSpaceDirectory(baseDir, dbPath);
-  const freeBytes = await readFreeBytes(probeDir).then(
-    (bytes) => Math.max(0, Math.floor(bytes)),
-    () => null,
-  );
+  const freeBytes = await (async () => {
+    const backupRoot = databaseBackupRoot(baseDir);
+    await NodeFSP.mkdir(backupRoot, { recursive: true, mode: 0o700 });
+    await NodeFSP.access(backupRoot, NodeFS.constants.R_OK | NodeFS.constants.X_OK);
+    const bytes = await readFreeBytes(backupRoot);
+    return Number.isFinite(bytes) ? Math.max(0, Math.floor(bytes)) : null;
+  })().catch(() => null);
   return { dbSizeBytes, freeBytes };
 }
 
@@ -775,7 +791,11 @@ function walPinArguments(dbPath: string, waitMs: number): ReadonlyArray<string> 
   return walPinCommandArguments([dbPath, String(waitMs)]);
 }
 
-function isWalDatabase(dbPath: string, signal?: AbortSignal): Promise<boolean> {
+function inspectWalDatabaseHeader(
+  dbPath: string,
+  signal?: AbortSignal,
+  timeoutMs = WAL_PIN_HEADER_INSPECT_TIMEOUT_MS,
+): Promise<boolean> {
   return new Promise((resolve, reject) => {
     if (signal?.aborted) return reject(signal.reason);
     NodeChildProcess.execFile(
@@ -783,17 +803,41 @@ function isWalDatabase(dbPath: string, signal?: AbortSignal): Promise<boolean> {
       walPinCommandArguments([WAL_PIN_INSPECT_HEADER_FLAG, dbPath]),
       {
         signal,
-        timeout: WAL_PIN_HEADER_INSPECT_TIMEOUT_MS,
+        timeout: timeoutMs,
         killSignal: "SIGKILL",
         maxBuffer: 64 * 1024,
         windowsHide: true,
       },
-      (error, stdout) => {
+      (error, stdout, stderr) => {
         if (signal?.aborted) {
           reject(signal.reason);
           return;
         }
-        resolve(error === null && stdout.trim() === "wal");
+        if (error !== null) {
+          const detail = stderr.trim() || error.message;
+          reject(
+            new DatabaseSnapshotError(
+              "db-backup-failed",
+              `Could not inspect the SQLite header before snapshot: ${detail}`,
+            ),
+          );
+          return;
+        }
+        const trimmed = stdout.trim();
+        if (trimmed === WAL_PIN_HEADER_WAL) {
+          resolve(true);
+          return;
+        }
+        if (trimmed === WAL_PIN_HEADER_NON_WAL) {
+          resolve(false);
+          return;
+        }
+        reject(
+          new DatabaseSnapshotError(
+            "db-backup-failed",
+            `Unexpected SQLite header inspection output: ${JSON.stringify(sliceCodeUnitHead(trimmed, 200))}.`,
+          ),
+        );
       },
     );
   });
@@ -1032,6 +1076,9 @@ async function backupDatabaseOnce(
     readonly signal: AbortSignal;
     readonly pinWaitMs: number;
     readonly pinStartTimeoutMs?: number;
+    readonly headerInspectTimeoutMs?: number;
+    readonly backupSpaceProbe?: Partial<BackupSpaceProbe>;
+    readonly copyCapacityVerified?: boolean;
   },
 ): Promise<"not-needed" | "kept" | "pinned" | "copied"> {
   const { signal } = options;
@@ -1045,11 +1092,27 @@ async function backupDatabaseOnce(
     await NodeFSP.rm(backupDir, { recursive: true, force: true });
   }
 
+  const pinned = await inspectWalDatabaseHeader(
+    pending.dbPath,
+    signal,
+    options.headerInspectTimeoutMs,
+  );
+  if (!pinned && options.copyCapacityVerified !== true) {
+    const copySpace = await databaseBackupSpaceBlocker(baseDir, pending.dbPath, {
+      ...options.backupSpaceProbe,
+      avoidsFullCopy:
+        options.backupSpaceProbe?.avoidsFullCopy ??
+        ((targetDbPath, backupRoot) => backupCanClone(targetDbPath, backupRoot)),
+    });
+    if (copySpace.status === "blocked") {
+      throw new DatabaseSnapshotError("db-backup-space", copySpace.reason);
+    }
+  }
+
   const stagingDir = `${backupDir}.staging`;
   await NodeFSP.rm(stagingDir, { recursive: true, force: true });
   await NodeFSP.mkdir(stagingDir, { recursive: true, mode: 0o700 });
   try {
-    const pinned = await isWalDatabase(pending.dbPath, signal);
     if (pinned) {
       const pin = await startDatabasePin(
         pending.id,
@@ -1421,6 +1484,8 @@ export class Launcher {
   readonly #stopChildOverIpc: boolean;
   readonly #walPinWaitMs: number;
   readonly #walPinStartTimeoutMs: number;
+  readonly #walPinHeaderInspectTimeoutMs: number;
+  #copyCapacityVerifiedUpdateId: string | undefined;
 
   constructor(
     baseDir: string,
@@ -1439,6 +1504,7 @@ export class Launcher {
       readonly stopChildOverIpc?: boolean;
       readonly walPinWaitMs?: number;
       readonly walPinStartTimeoutMs?: number;
+      readonly walPinHeaderInspectTimeoutMs?: number;
     } = {},
   ) {
     this.#launcherVersion =
@@ -1459,6 +1525,8 @@ export class Launcher {
     this.#stopChildOverIpc = options.stopChildOverIpc ?? process.platform === "win32";
     this.#walPinWaitMs = options.walPinWaitMs ?? WAL_PIN_WAIT_MS;
     this.#walPinStartTimeoutMs = options.walPinStartTimeoutMs ?? WAL_PIN_START_TIMEOUT_MS;
+    this.#walPinHeaderInspectTimeoutMs =
+      options.walPinHeaderInspectTimeoutMs ?? WAL_PIN_HEADER_INSPECT_TIMEOUT_MS;
     this.#statePath = NodePath.join(baseDir, "runtime", SERVICE_STATE_FILE);
     this.#state = state;
   }
@@ -1728,6 +1796,11 @@ export class Launcher {
         signal: this.#stopSignal.signal,
         pinWaitMs: this.#walPinWaitMs,
         pinStartTimeoutMs: this.#walPinStartTimeoutMs,
+        headerInspectTimeoutMs: this.#walPinHeaderInspectTimeoutMs,
+        ...(this.#backupSpaceProbe === undefined
+          ? {}
+          : { backupSpaceProbe: this.#backupSpaceProbe }),
+        copyCapacityVerified: this.#copyCapacityVerifiedUpdateId === pending.id,
       });
       this.#log(
         `[service-launcher] Database snapshot for update ${pending.id}: ${snapshot} in ${seconds()} s.\n`,
@@ -1916,19 +1989,22 @@ export class Launcher {
           readonly neededFreeBytes?: number;
         }
       | undefined;
+    let copyCapacityVerified = !snapshotsDatabase;
     if (snapshotsDatabase) {
       try {
-        const spaceBlocker = await databaseBackupSpaceBlocker(
+        const spaceCheck = await databaseBackupSpaceBlocker(
           this.#baseDir,
           message.dbPath,
           this.#backupSpaceProbe,
         );
-        if (spaceBlocker !== undefined) {
+        if (spaceCheck.status === "blocked") {
           backupRejection = {
             code: "db-backup-space",
-            reason: spaceBlocker.reason,
-            neededFreeBytes: spaceBlocker.neededFreeBytes,
+            reason: spaceCheck.reason,
+            neededFreeBytes: spaceCheck.neededFreeBytes,
           };
+        } else {
+          copyCapacityVerified = spaceCheck.copyCapacityVerified;
         }
       } catch (error) {
         const detail = error instanceof Error ? error.message : String(error);
@@ -1957,6 +2033,7 @@ export class Launcher {
       ...(snapshotsDatabase ? {} : { migratesDatabase: false }),
       status: "pending",
     };
+    this.#copyCapacityVerifiedUpdateId = copyCapacityVerified ? pending.id : undefined;
     const next: ServiceState = { ...this.#state, update: pending };
     try {
       await this.#selectState(next);

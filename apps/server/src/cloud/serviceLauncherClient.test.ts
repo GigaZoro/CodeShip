@@ -218,6 +218,39 @@ it.effect("preserves a launcher rejection as a distinct error", () =>
       code: "db-backup-space",
       neededFreeBytes: 2_147_483_648,
     });
+
+    const legacySpaceRejected = yield* Effect.forkChild(
+      client.requestUpdate({ targetVersion: "1.1.0", dbPath: "/tmp/state.sqlite" }),
+      { startImmediately: true },
+    );
+    yield* Effect.yieldNow;
+    host.emit({
+      type: "update-rejected",
+      reason:
+        "Not enough free disk space to back up the database before updating: 10.5 GB needed, 8.0 GB free. Free up disk space and try again. The server was not stopped.",
+    });
+    expect(yield* Fiber.join(legacySpaceRejected).pipe(Effect.flip)).toMatchObject({
+      _tag: "ServiceLauncherRejectedError",
+      targetVersion: "1.1.0",
+      code: "db-backup-space",
+      neededFreeBytes: Math.ceil(10.55 * 1024 ** 3),
+    });
+
+    const legacyCheckFailed = yield* Effect.forkChild(
+      client.requestUpdate({ targetVersion: "1.1.0", dbPath: "/tmp/state.sqlite" }),
+      { startImmediately: true },
+    );
+    yield* Effect.yieldNow;
+    host.emit({
+      type: "update-rejected",
+      reason:
+        "Could not check that the database backup fits before updating: EIO: i/o error, stat '/secret/host/state.sqlite'. The server was not stopped.",
+    });
+    expect(yield* Fiber.join(legacyCheckFailed).pipe(Effect.flip)).toMatchObject({
+      _tag: "ServiceLauncherRejectedError",
+      targetVersion: "1.1.0",
+      code: "db-backup-failed",
+    });
   }),
 );
 

@@ -230,11 +230,17 @@ type DrainedOutcome =
   | { readonly _tag: "target-changed"; readonly target: AutomaticUpdateTarget }
   | undefined;
 
+/** Mutable deadline state shared across replacement-target preparations within one check. */
+interface DrainedDeadlines {
+  readonly patienceEnds: number;
+  drainEnds?: number;
+  cutGraceEndsNanos?: bigint;
+}
+
 /** What a check waits for chats to finish before doing: an install, or a reboot. */
 interface DrainedStep {
   readonly schedule: UpdateSchedule;
-  /** Skip the initial idle-patience wait when re-preparing a changed target after releasing drain. */
-  readonly skipIdlePatience?: boolean;
+  readonly deadlines?: DrainedDeadlines;
   /** Fields of its log lines. */
   readonly fields: () => Readonly<Record<string, string>>;
   readonly drainLine: string;
@@ -575,6 +581,12 @@ export const make = Effect.fn("cloud.auto_update.make")(function* () {
     };
   });
 
+  const makeDrainedDeadlines = Effect.gen(function* () {
+    return {
+      patienceEnds: (yield* Clock.currentTimeMillis) + Duration.toMillis(AUTO_UPDATE_IDLE_PATIENCE),
+    } as DrainedDeadlines;
+  });
+
   const install = Effect.fn("cloud.auto_update.install")(function* (
     target: AutomaticUpdateTarget,
     schedule: UpdateSchedule,
@@ -600,14 +612,14 @@ export const make = Effect.fn("cloud.auto_update.make")(function* () {
       );
       if (desktop === undefined) return;
     }
+    const deadlines = yield* makeDrainedDeadlines;
     let currentTarget = target;
-    let skipIdlePatience = false;
     while (true) {
       const currentVersion = installerVersion(currentTarget);
       let preStaged: ServerSelfUpdate.PreparedServerSelfUpdate | undefined;
       const outcome = yield* whenDrained({
         schedule,
-        skipIdlePatience,
+        deadlines,
         fields: () => ({ targetVersion: currentVersion }),
         drainLine: "Automatic update drains: new scheduled starts wait for it.",
         beforeDrain: canPrestage
@@ -632,7 +644,6 @@ export const make = Effect.fn("cloud.auto_update.make")(function* () {
       });
       if (typeof outcome === "object" && outcome !== null && outcome._tag === "target-changed") {
         currentTarget = outcome.target;
-        skipIdlePatience = true;
         continue;
       }
       return outcome;
@@ -682,18 +693,15 @@ export const make = Effect.fn("cloud.auto_update.make")(function* () {
         if (outcome !== "chats") return outcome;
       }
     });
-    const patienceEnds =
-      (yield* Clock.currentTimeMillis) + Duration.toMillis(AUTO_UPDATE_IDLE_PATIENCE);
-    const patient = step.skipIdlePatience
-      ? ("busy" as const)
-      : yield* finishOnceIdle(patienceEnds, false);
+    const deadlines = step.deadlines ?? (yield* makeDrainedDeadlines);
+    const patient = yield* finishOnceIdle(deadlines.patienceEnds, false);
     if (patient !== "busy") return patient;
     if (!(yield* step.beforeDrain)) return;
     yield* Effect.logInfo(step.drainLine, step.fields());
     const drainThenFinish = Effect.gen(function* () {
-      const drainEnds =
+      deadlines.drainEnds ??=
         (yield* Clock.currentTimeMillis) + Duration.toMillis(AUTO_UPDATE_DRAIN_LIMIT);
-      const drained = yield* finishOnceIdle(drainEnds, true);
+      const drained = yield* finishOnceIdle(deadlines.drainEnds, true);
       if (drained !== "busy") return drained;
       const hold = yield* machineHold.restartHold;
       yield* Effect.logWarning("Automatic update stops waiting for chats to be idle.", {
@@ -701,16 +709,27 @@ export const make = Effect.fn("cloud.auto_update.make")(function* () {
         cutThreadIds: (hold.runningTurns ?? []).map((turn) => turn.threadId),
       });
       // Work that never ends, such as a stuck tool call, would otherwise hold every later day too.
-      const listedWorkEnded = yield* waitFor(waitForListedWork).pipe(
-        Effect.timeoutOrElse({
-          duration: AUTO_UPDATE_CUT_GRACE,
-          orElse: () =>
-            Effect.logWarning(
-              "Automatic update stops waiting for background work.",
-              step.fields(),
-            ).pipe(Effect.as(true)),
-        }),
-      );
+      const nowBeforeGraceNanos = yield* Clock.monotonicTimeNanos;
+      deadlines.cutGraceEndsNanos ??=
+        nowBeforeGraceNanos + Duration.toNanosUnsafe(AUTO_UPDATE_CUT_GRACE);
+      const listedWorkEnded =
+        nowBeforeGraceNanos >= deadlines.cutGraceEndsNanos
+          ? hold.work.length === 0
+            ? true
+            : yield* Effect.logWarning(
+                "Automatic update stops waiting for background work.",
+                step.fields(),
+              ).pipe(Effect.as(true))
+          : yield* waitFor(waitForListedWork).pipe(
+              Effect.timeoutOrElse({
+                duration: Duration.nanos(deadlines.cutGraceEndsNanos - nowBeforeGraceNanos),
+                orElse: () =>
+                  Effect.logWarning(
+                    "Automatic update stops waiting for background work.",
+                    step.fields(),
+                  ).pipe(Effect.as(true)),
+              }),
+            );
       if (!listedWorkEnded) return;
       return yield* step.finish(true, true);
     });
