@@ -114,7 +114,7 @@ test(
     await composer.getByRole("textbox").fill("Here is the screenshot.");
     await pasteWideScreenshot(browser);
     await expectHeldImageCompressions(browser, 1);
-    await composer.getByRole("button", "Stop generation").tap();
+    await composer.getByRole("button", "Stop agent").tap();
     await question.waitFor({ state: "hidden" });
 
     await finishImageCompression(browser);

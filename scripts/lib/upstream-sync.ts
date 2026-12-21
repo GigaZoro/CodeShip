@@ -19,6 +19,7 @@ import {
 import { gitPaths, isReferenceRepoPath } from "./cached-tests.ts";
 import { PACKAGE_IMPORT, RELATIVE_REFERENCE, importResolver } from "./import-targets.ts";
 import { accountLockfile, type RollbackAllowance } from "./lockfile-accounting.ts";
+import { checkUpstreamScenarioDrift, type UpstreamScenarioDrift } from "./scenario-labels.ts";
 
 // A busy main moves every few minutes while a sync's checks take an hour, so a sync that chased
 // it by re-merging never ended. These limits make a run land or hold within a working morning.
@@ -615,6 +616,46 @@ export function checkCommand(worktree: string, env: NodeJS.ProcessEnv) {
     env: { ...env, CHECK_CHANGED_TIMEOUT: env.CHECK_CHANGED_TIMEOUT ?? CHECK_TIMEOUT_SECONDS },
     covers,
   };
+}
+
+/** Normalizes a repository-relative scenario path (`scripts/scenarios/...`) for `vp run scenarios` (cwd `scripts/`). */
+export function toScenarioRunnerPath(repoPath: string): string {
+  const normalized = repoPath.replaceAll("\\", "/").replace(/^\.\//, "");
+  return normalized.startsWith("scripts/") ? normalized.slice("scripts/".length) : normalized;
+}
+
+/** Scenarios added or modified since the sync's base, normalized for `vp run scenarios`. */
+export function changedScenarioFiles(worktree: string): {
+  readonly base: string;
+  readonly files: ReadonlyArray<string>;
+} {
+  const state = readState(worktree);
+  const diff = gitBytesOrThrow(
+    worktree,
+    "diff",
+    "--no-renames",
+    "--name-only",
+    "--diff-filter=AM",
+    "-z",
+    state.base,
+    "HEAD",
+    "--",
+    "scripts/scenarios",
+  );
+  const files = gitPaths(diff)
+    .filter((file) => file.endsWith(".e2e.ts"))
+    .map(toScenarioRunnerPath);
+  return { base: state.base, files };
+}
+
+/** Scans every scenario for upstream-only UI labels or missing settings routes before step 7a runs. */
+export function scenarioDriftCheck(worktree: string): {
+  readonly ok: boolean;
+  readonly findings: ReadonlyArray<UpstreamScenarioDrift>;
+  readonly output: string;
+} {
+  const state = readState(worktree);
+  return checkUpstreamScenarioDrift(worktree, state.upstream);
 }
 
 /** Records a pass of `checkCommand`'s command, which covers its commit only if the checkout is still on it. */

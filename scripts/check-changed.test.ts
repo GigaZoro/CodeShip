@@ -69,6 +69,7 @@ import {
   suiteSteps,
   tempDirEnv,
   testStepTimeoutSeconds,
+  translationGuardMode,
   type Step,
   invalidUncachedTests,
   parseTreeEntries,
@@ -4557,7 +4558,9 @@ function launcherFixture(caller: Readonly<Record<string, string>> = {}) {
     "scripts/lib/windows-stall.ts",
     "scripts/lib/staged-test-cache.ts",
     "scripts/lib/erased-type-edit.ts",
+    "scripts/lib/i18n-messages.ts",
     "scripts/lib/import-targets.ts",
+    "scripts/lib/scenario-labels.ts",
     ".github/scripts/ci-changes.cjs",
     ".github/scripts/check-node-runtime.cjs",
     ".github/scripts/check-changed-receipt.cjs",
@@ -6867,4 +6870,15 @@ it("refuses to run when an uncached test entry is missing, replaced by a directo
   expect(ignored.status, ignored.stdout + ignored.stderr).toBe(1);
   expect(ignored.stdout + ignored.stderr).toContain(missingEntry);
   expect(project.calls()).toEqual([]);
+});
+
+it("runs translation and scenario-label checks for deletion-only UI source changes", () => {
+  expect(translationGuardMode(["apps/web/src/components/RemovedView.tsx"])).toBe("translations");
+  expect(translationGuardMode(["packages/shared/src/removedLabels.ts"])).toBe("translations");
+  expect(translationGuardMode(["packages/client-runtime/src/i18n/locales/uk.ts"])).toBe(
+    "translations",
+  );
+  expect(translationGuardMode(["scripts/scenarios/nested/sub.e2e.ts"])).toBe("scenario-labels");
+  expect(translationGuardMode(["scripts/lib/scenario-labels.ts"])).toBe("scenario-labels");
+  expect(translationGuardMode(["apps/server/src/index.ts"])).toBe("none");
 });

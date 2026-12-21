@@ -11,6 +11,7 @@ import {
   I18N_SOURCE_DIRS,
   type SourceMessage,
 } from "./lib/i18n-messages.ts";
+import { checkRemovedScenarioLabels } from "./lib/scenario-labels.ts";
 
 const DEFAULT_ROOT = NodePath.resolve(import.meta.dirname, "..");
 const CATALOGS = { uk: "packages/client-runtime/src/i18n/locales/uk.ts" } as const;
@@ -26,6 +27,7 @@ interface RunOptions {
   readonly root: string;
   readonly sourceDirs: ReadonlyArray<string>;
   readonly scoped: boolean;
+  readonly scenarioLabelsBase?: string | undefined;
 }
 
 function catalogPath(root: string, language: keyof typeof CATALOGS) {
@@ -160,6 +162,24 @@ function check(options: RunOptions) {
       `${language}: ${messages.size} messages, ${Object.keys(catalog).length} translated`,
     );
   }
+  if (options.scenarioLabelsBase) {
+    // Scoped `--source-dir` runs only inspect a subset of UI sources, so never pass that partial
+    // message map as the complete active key set for scenario label removal checks.
+    const scenarioResult = checkRemovedScenarioLabels(
+      options.root,
+      options.scenarioLabelsBase,
+      options.scoped
+        ? undefined
+        : {
+            sourceDirs: options.sourceDirs,
+            sourceMessages: messages,
+          },
+    );
+    if (!scenarioResult.ok) {
+      failed = true;
+      console.error(scenarioResult.output);
+    }
+  }
   if (failed) {
     console.error("To fix, follow .agents/skills/translate-ui/SKILL.md.");
     process.exitCode = 1;
@@ -214,6 +234,7 @@ function parseCliArgs(argv: readonly string[]): {
 } {
   let root = DEFAULT_ROOT;
   const sourceDirs: string[] = [];
+  let scenarioLabelsBase: string | undefined;
   const positional: string[] = [];
   for (let index = 0; index < argv.length; index += 1) {
     const arg = argv[index]!;
@@ -227,6 +248,11 @@ function parseCliArgs(argv: readonly string[]): {
       if (!value) throw new Error("--source-dir requires a directory");
       sourceDirs.push(value);
       index += 1;
+    } else if (arg === "--check-scenario-labels") {
+      const value = argv[index + 1];
+      if (!value) throw new Error("--check-scenario-labels requires a base commit");
+      scenarioLabelsBase = value;
+      index += 1;
     } else {
       positional.push(arg);
     }
@@ -239,6 +265,7 @@ function parseCliArgs(argv: readonly string[]): {
       root,
       sourceDirs: sourceDirs.length > 0 ? sourceDirs : I18N_SOURCE_DIRS,
       scoped: sourceDirs.length > 0,
+      scenarioLabelsBase,
     },
   };
 }
@@ -251,7 +278,7 @@ else if (parsed.command === "missing" && parsed.positional.length === 1 && parse
   merge(parsed.positional, parsed.options);
 } else {
   console.error(
-    "Usage: node scripts/i18n-catalog.ts check | missing <file> | merge <file>... [--cwd <dir>] [--source-dir <dir>]",
+    "Usage: node scripts/i18n-catalog.ts check | missing <file> | merge <file>... [--cwd <dir>] [--source-dir <dir>] [--check-scenario-labels <base>]",
   );
   process.exitCode = 1;
 }

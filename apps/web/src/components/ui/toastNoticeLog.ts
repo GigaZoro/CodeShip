@@ -34,6 +34,8 @@ export interface NoticeData {
   repeatCount?: number;
   threadRef?: { readonly environmentId: string; readonly threadId: string } | null;
   threadId?: string | null;
+  /** Identifies a thread notice for coalescing and logging without scoping toast visibility to that route. */
+  noticeThreadKey?: string | null;
   expandableContent?: ReactNode;
 }
 
@@ -92,20 +94,20 @@ function deliveryOf(data: NoticeData | undefined): NoticeDelivery {
 
 function threadKeyOf(data: NoticeData | undefined): string | null {
   if (data?.threadRef) return `${data.threadRef.environmentId}:${data.threadRef.threadId}`;
-  return data?.threadId ?? null;
+  return data?.threadId ?? data?.noticeThreadKey ?? null;
 }
 
 function coalesceKeyOf(record: NoticeRecord): string | null {
   // Different messages from one emitter stay apart; only a string title can be compared.
   if (typeof record.title !== "string") return null;
-  return [
+  return JSON.stringify([
     record.channel,
     record.delivery,
     record.source,
     record.threadKey ?? "",
     record.type,
     record.title,
-  ].join("\u0000");
+  ]);
 }
 
 export interface NoticeLog {

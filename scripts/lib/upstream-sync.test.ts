@@ -5,6 +5,7 @@ import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
 import { describe, expect, it, onTestFinished, vi } from "vite-plus/test";
 
+import { list as listScenarios } from "e2e/runner";
 import { isLinuxHost } from "@t3tools/shared/testing/hostPlatform";
 import machineConfig from "../../machine-config.json" with { type: "json" };
 
@@ -16,6 +17,7 @@ import {
 } from "../../.github/scripts/landing-turn.cjs";
 import {
   begin,
+  changedScenarioFiles,
   checkCommand,
   keepingLease,
   land,
@@ -23,7 +25,9 @@ import {
   recordCheck,
   release,
   RUN_LIMIT_MS,
+  scenarioDriftCheck,
   status,
+  toScenarioRunnerPath,
   writeReleaseNote,
 } from "./upstream-sync.ts";
 
@@ -132,6 +136,7 @@ function fixture(
   const sync = path("sync");
   return {
     sync,
+    upstream,
     originMain: () => git(path("origin.git"), "rev-parse", "main"),
     /** What origin's sync lease holds, or null without one. */
     originLease: (): { expires_at: string; paths: Array<string> } | null => {
@@ -1164,6 +1169,129 @@ it("requires a trusted checkout and an install-input review for every held sync"
   expect(accounting).toMatch(/both checks.*newest main merge.*upstream merge/i);
   expect(accounting).toContain("--allow");
   expect(accounting).toMatch(/without `--allow` first/i);
+});
+
+it("runs the scenarios the upstream merge added or changed before it lands", () => {
+  const prompt = NodeFS.readFileSync(
+    new URL("../../automations/upstream-sync.md", import.meta.url),
+    "utf8",
+  );
+  const verify = prompt.slice(prompt.indexOf("\n7. Verify"), prompt.indexOf("\n8. Land"));
+  const land = prompt.slice(prompt.indexOf("\n8. Land"), prompt.indexOf("\n9. Hold"));
+
+  expect(verify).toContain("`node scripts/upstream-sync.ts scenarios`");
+  expect(verify).toContain(
+    "`vp run scenarios --target web <files>` without `--pass-with-no-tests`",
+  );
+  expect(verify).toContain("`node scripts/upstream-sync.ts check` (7a) scans every");
+  expect(land).toContain("7a to 7d pass");
+});
+
+it("normalizes git scenario paths so e2e selects every added, modified, or renamed scenario", async () => {
+  const { sync, upstream } = fixture({
+    seed: {
+      "scripts/scenarios/unchanged.e2e.ts": 'test("unchanged", WEB, async () => {});\n',
+      "scripts/scenarios/old-name.e2e.ts": [
+        'import { expect } from "e2e";',
+        'test("renamed", WEB, async ({ screen }) => {',
+        '  await expect(screen.getByText("one")).toBeVisible();',
+        '  await expect(screen.getByText("two")).toBeVisible();',
+        '  await expect(screen.getByText("three")).toBeVisible();',
+        "});",
+      ].join("\n"),
+    },
+    upstream: {
+      "scripts/scenarios/edit-from-here-keeps-thread-mention.e2e.ts":
+        'test("added", WEB, async () => {});\n',
+      "scripts/scenarios/nested/sub-flow.e2e.ts": 'test("nested", WEB, async () => {});\n',
+    },
+  });
+  // Rename and slightly edit old-name.e2e.ts on upstream so Git classifies the diff as R (rename).
+  const renamed = "scripts/scenarios/new-name.e2e.ts";
+  NodeFS.renameSync(
+    NodePath.join(upstream, "scripts/scenarios/old-name.e2e.ts"),
+    NodePath.join(upstream, renamed),
+  );
+  NodeFS.writeFileSync(
+    NodePath.join(upstream, renamed),
+    [
+      'import { expect } from "e2e";',
+      'test("renamed and edited", WEB, async ({ screen }) => {',
+      '  await expect(screen.getByText("one")).toBeVisible();',
+      '  await expect(screen.getByText("two")).toBeVisible();',
+      '  await expect(screen.getByText("three")).toBeVisible();',
+      "});",
+    ].join("\n"),
+  );
+  git(upstream, "add", "-A");
+  git(upstream, "commit", "-m", "rename and edit scenario");
+  git(sync, "fetch", "upstream");
+
+  expect(begin(sync, START).status).toBe("merged");
+
+  const changed = changedScenarioFiles(sync);
+  expect(changed.files).toEqual([
+    "scenarios/edit-from-here-keeps-thread-mention.e2e.ts",
+    "scenarios/nested/sub-flow.e2e.ts",
+    "scenarios/new-name.e2e.ts",
+  ]);
+  expect(toScenarioRunnerPath("scripts\\scenarios\\demo.e2e.ts")).toBe("scenarios/demo.e2e.ts");
+
+  // Verify against the real e2e selector: repo-relative `scripts/...` fails to match while the
+  // normalized path selects the web scenario with zero unmatched positionals.
+  const scriptsDir = NodePath.resolve(import.meta.dirname, "..");
+  const rawPath = "scripts/scenarios/edit-from-here-keeps-thread-mention.e2e.ts";
+  const rawSelection = await listScenarios({
+    cwd: scriptsDir,
+    targets: ["web"],
+    files: [rawPath],
+    passWithNoTests: true,
+  });
+  expect(rawSelection.unmatched).toEqual([rawPath]);
+  expect(rawSelection.pairs.filter((pair) => pair.disposition === "run")).toHaveLength(0);
+
+  const normalizedSelection = await listScenarios({
+    cwd: scriptsDir,
+    targets: ["web"],
+    files: [changed.files[0]!],
+  });
+  expect(normalizedSelection.unmatched).toEqual([]);
+  expect(normalizedSelection.pairs.filter((pair) => pair.disposition === "run")).toHaveLength(1);
+});
+
+it("blocks upstream-sync check when a merged scenario uses an upstream-only label or missing route", () => {
+  const { sync } = fixture({
+    seed: {
+      "apps/web/src/ChatView.tsx": 'export const label = t("Edit and keep files");\n',
+      "apps/web/src/routes/_chat.settings.general.tsx": "export {};\n",
+      "packages/client-runtime/src/i18n/locales/uk.ts":
+        'const catalog = { "Edit and keep files": "Редагувати й зберегти файли" };\nexport default catalog;\n',
+    },
+    upstream: {
+      "apps/web/src/UpstreamOnly.tsx": 'export const label = t("Revert and keep changes");\n',
+      "scripts/scenarios/drifted.e2e.ts": [
+        'await t3.open("/settings/labs");',
+        'await screen.getByRole("button", "Revert and keep changes").tap();',
+      ].join("\n"),
+    },
+  });
+  expect(begin(sync, START).status).toBe("merged");
+  NodeFS.rmSync(NodePath.join(sync, "apps/web/src/UpstreamOnly.tsx"));
+  const failed = scenarioDriftCheck(sync);
+  expect(failed.ok).toBe(false);
+  expect(failed.findings).toEqual([
+    { file: "scripts/scenarios/drifted.e2e.ts", kind: "label", value: "Revert and keep changes" },
+    { file: "scripts/scenarios/drifted.e2e.ts", kind: "route", value: "/settings/labs" },
+  ]);
+
+  NodeFS.writeFileSync(
+    NodePath.join(sync, "scripts/scenarios/drifted.e2e.ts"),
+    [
+      'await t3.open("/settings/general");',
+      'await screen.getByRole("button", "Edit and keep files").tap();',
+    ].join("\n"),
+  );
+  expect(scenarioDriftCheck(sync).ok).toBe(true);
 });
 
 function launchesWithoutQuotaAwareAuto(prompt: string) {

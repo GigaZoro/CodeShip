@@ -1,5 +1,6 @@
 import type { AnyRouter } from "@tanstack/react-router";
-import { EnvironmentId } from "@t3tools/contracts";
+import { threadKey } from "@t3tools/client-runtime/state/entities";
+import { EnvironmentId, ThreadId } from "@t3tools/contracts";
 import * as DateTime from "effect/DateTime";
 import * as Option from "effect/Option";
 import { Atom, AtomRegistry } from "effect/reactivity";
@@ -525,6 +526,16 @@ it("opening a thread or removing its environment closes only its in-app toasts, 
   );
   state.shells.set("two", shell(completed));
   expect(state.toast).toHaveBeenCalledTimes(4);
+  expect(
+    state.toast.mock.calls.map(
+      ([options]) => (options as { data?: { noticeThreadKey?: string } }).data?.noticeThreadKey,
+    ),
+  ).toEqual([
+    threadKey({ environmentId: EnvironmentId.make("one"), threadId: ThreadId.make("thread") }),
+    threadKey({ environmentId: EnvironmentId.make("one"), threadId: ThreadId.make("thread") }),
+    threadKey({ environmentId: EnvironmentId.make("one"), threadId: ThreadId.make("other") }),
+    threadKey({ environmentId: EnvironmentId.make("two"), threadId: ThreadId.make("thread") }),
+  ]);
 
   app.openThread("one", "thread");
   expect(state.closeToast.mock.calls).toEqual([["one-completed"], ["one-approval"]]);

@@ -35,12 +35,21 @@ test(
         if (type !== "message" || typeof listener !== "function") {
           return addEventListener.call(this, type, listener, options);
         }
+        // Large RPC frames arrive split across `\u001e`-prefixed parts (`socketFrameParts.ts`).
+        let pending = "";
         return addEventListener.call(
           this,
           type,
           (event: Event) => {
-            const data = (event as MessageEvent).data;
-            if (typeof data !== "string") return listener.call(this, event);
+            const raw = (event as MessageEvent).data;
+            if (typeof raw !== "string") return listener.call(this, event);
+            if (raw.startsWith("\u001e")) {
+              pending += raw.slice(1);
+              return listener.call(this, new MessageEvent("message", { data: '{"_tag":"Pong"}' }));
+            }
+            const data = pending === "" ? raw : pending + raw;
+            const joined = pending !== "";
+            pending = "";
             const parsed = JSON.parse(data);
             let changed = false;
             for (const message of [parsed].flat()) {
@@ -58,7 +67,9 @@ test(
             }
             return listener.call(
               this,
-              changed ? new MessageEvent("message", { data: JSON.stringify(parsed) }) : event,
+              changed || joined
+                ? new MessageEvent("message", { data: changed ? JSON.stringify(parsed) : data })
+                : event,
             );
           },
           options,
@@ -66,25 +77,25 @@ test(
       } as typeof WebSocket.prototype.addEventListener;
     }, project);
 
-    await t3.open("/settings/labs");
-    await screen.getByLabel("Boring sidebar (group by project)", { exact: true }).tap();
-    await screen.getByLabel("Two-line folder rows", { exact: true }).waitFor();
+    await t3.open("/settings/general");
+    await screen.getByRole("combobox", "Group threads").tap();
+    await screen.getByRole("option", "By project").tap();
+
+    await t3.open(thread);
+    const englishFolder = screen.getByTestId("sidebar-project-folder");
+    await expect(englishFolder).toContainText("No project", { timeout: 60_000 });
 
     await t3.open("/settings/general");
-    const openFolder = screen.getByTestId("sidebar-project-folder");
-    await expect(openFolder).toContainText("No project", { timeout: 60_000 });
     await screen.getByLabel("Language", { exact: true }).tap();
-    await screen.getByText("日本語", { exact: true }).tap();
-    await screen.getByLabel("言語", { exact: true }).waitFor();
-    // Settings leaves the sidebar mounted. Keep this failure through the capture after reopening.
-    await expect.soft(openFolder).toContainText("プロジェクトなし");
+    await screen.getByText("Українська", { exact: true }).tap();
+    await screen.getByLabel("Мова", { exact: true }).waitFor();
 
     await t3.open(thread);
     const folder = screen.getByTestId("sidebar-project-folder");
-    await folder.getByText(/^(?:No project|プロジェクトなし)$/, { exact: true }).waitFor({
+    await folder.getByText(/^(?:No project|Немає проєкту)$/, { exact: true }).waitFor({
       timeout: 60_000,
     });
-    await app.screenshot("scratch-folder-in-japanese");
-    await expect(folder).toContainText("プロジェクトなし");
+    await app.screenshot("scratch-folder-in-ukrainian");
+    await expect(folder).toContainText("Немає проєкту");
   },
 );

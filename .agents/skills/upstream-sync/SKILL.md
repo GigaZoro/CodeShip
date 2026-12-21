@@ -82,7 +82,11 @@ repair that touches it.
    [automations/upstream-sync.md](../../../automations/upstream-sync.md) step 7 requires. Fix
    tests one side broke against the other side's code. For a large sync, split repairs by area
    across worktrees and merge them back. Lint packages/client-runtime too once its
-   untranslated-text coverage lands.
+   untranslated-text coverage lands. `node scripts/upstream-sync.ts check` scans every scenario
+   for upstream-only UI labels and missing settings routes; then list changed scenarios with
+   `node scripts/upstream-sync.ts scenarios` and run `vp run scenarios --target web <files>`
+   without `--pass-with-no-tests` (step 7d, bounded to ~30 min) and port label, route, or
+   language failures to the fork's UI.
 3. Spot-check the app in Ukrainian and in the development pseudo-language
    (Settings → General → Language → Pseudo, dev builds only): untranslated text shows up
    without the `⟦…⟧` brackets.

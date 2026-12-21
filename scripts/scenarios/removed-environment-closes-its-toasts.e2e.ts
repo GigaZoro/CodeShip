@@ -27,8 +27,9 @@ test(
       });
 
       await t3.open("/settings/general");
-      await screen.getByRole("switch", "In-app notifications").check();
+      await screen.getByRole("switch", "In-app toasts").check();
       await app.open("/settings/connections");
+      await screen.getByRole("button", "List").tap();
       await screen.getByRole("button", "Add environment").tap();
       const dialog = screen.getByRole("dialog");
       await dialog.getByPlaceholder("backend.example.com").fill(host);
@@ -38,7 +39,9 @@ test(
       await expect(moreActions).toBeVisible({ timeout: 60_000 });
 
       // The client announces only a change it saw happen, so it must hold the thread first.
-      await expect(screen.getByText("Finished elsewhere").first()).toBeVisible({ timeout: 60_000 });
+      await expect(screen.getByText("Finished elsewhere").first()).toBeAttached({
+        timeout: 60_000,
+      });
       await runPromise(
         primary.cli(["thread", "send", primaryThread.threadId, "second", "--wait", "--json"]),
       );

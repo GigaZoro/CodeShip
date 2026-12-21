@@ -79,6 +79,7 @@ import {
   isRepositoryCommandManifest,
   isRepositoryCommandSource,
 } from "./lib/repository-command-source.ts";
+import { checkRemovedScenarioLabels } from "./lib/scenario-labels.ts";
 import {
   ARGUMENT_CHARACTERS,
   cachedTestTasks,
@@ -1261,6 +1262,25 @@ export const ignoredInputs = Effect.fn("checkChanged.ignoredInputs")(function* (
 const PHONE_CLIENT_WIRE_PATH =
   /^(packages\/(contracts|client-runtime)\/(src|fixtures)\/|apps\/server\/src\/(ws|orchestration-v2\/Orchestrator)\.ts$)/;
 // Directories `scripts/i18n-catalog.ts` reads messages from.
+export function translationGuardMode(
+  files: ReadonlyArray<string>,
+): "translations" | "scenario-labels" | "none" {
+  if (files.some((file) => CODE.test(file) && TRANSLATED_SOURCE.test(file))) {
+    return "translations";
+  }
+  if (
+    files.some(
+      (file) =>
+        file === "packages/client-runtime/src/i18n/locales/uk.ts" ||
+        file.startsWith("scripts/scenarios/") ||
+        file === "scripts/lib/scenario-labels.ts",
+    )
+  ) {
+    return "scenario-labels";
+  }
+  return "none";
+}
+
 const TRANSLATED_SOURCE = /^(apps\/(web|mobile|desktop)|packages\/(client-runtime|shared))\/src\//;
 // The render scenarios mount most of the web client, so any of its source or the harness can move a budget.
 const RENDER_BUDGET_SECONDS = 600;
@@ -3157,9 +3177,29 @@ const checkChangedRun = Effect.fn("checkChanged.run")(function* (
     ...(present.includes("docs/operations/development.md")
       ? [command("doc lines", ["exec", "node", ".github/scripts/doc-lines.cjs"])]
       : []),
-    ...(code.some((file) => TRANSLATED_SOURCE.test(file))
-      ? [command("translations", ["run", "i18n:check"])]
-      : []),
+    ...(translationGuardMode(files) === "translations"
+      ? [
+          command("translations", [
+            "exec",
+            "node",
+            "scripts/i18n-catalog.ts",
+            "check",
+            "--check-scenario-labels",
+            base,
+          ]),
+        ]
+      : translationGuardMode(files) === "scenario-labels"
+        ? [
+            {
+              name: "scenario labels",
+              run: () =>
+                Effect.try({
+                  try: () => checkRemovedScenarioLabels(root, base),
+                  catch: (error) => ({ ok: false, output: String(error) }),
+                }).pipe(Effect.catch((result) => Effect.succeed(result))),
+            },
+          ]
+        : []),
     ...(runKnip
       ? knipPasses.map((args, index) => command(`knip ${index + 1}/${knipPasses.length}`, args))
       : []),

@@ -324,6 +324,7 @@ export function startThreadNotifications(
           ),
         data: {
           source: "thread-notification",
+          noticeThreadKey: toastKey,
           hideCopyButton: true,
           leadingIcon:
             kind === "completion" ? (
