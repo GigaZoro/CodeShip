@@ -1,8 +1,10 @@
 import { describe, expect, it } from "@effect/vitest";
 import type { ProviderOptionDescriptor } from "@t3tools/contracts/model";
+import type { OrchestratorMcpDelegateTaskInput } from "@t3tools/contracts/orchestratorMcp";
 import * as Effect from "effect/Effect";
 
 import {
+  delegateTaskInputProblem,
   requireOfferedOptions,
   reviewRecordNote,
   reviewRoundLimitFailure,
@@ -215,5 +217,68 @@ describe("reviewRoundLimitFailure", () => {
     );
     expect(retry).toBeGreaterThan(0);
     expect(retry).toBeLessThan(message.indexOf("review rule 8"));
+  });
+});
+
+describe("delegateTaskInputProblem", () => {
+  const head = "b71e9d0b71e9d0b71e9d0b71e9d0b71e9d0b71e9";
+  const reviewTarget = { path: "/repo", head };
+  const task = (extra: Partial<OrchestratorMcpDelegateTaskInput>) =>
+    ({ task: "Review.", role: "review", ...extra }) as OrchestratorMcpDelegateTaskInput;
+
+  it.each([
+    [
+      "worktreeCommit without a worktree",
+      task({ worktreeCommit: head }),
+      false,
+      'worktreeCommit requires isolation "worktree".',
+    ],
+    [
+      "both pins",
+      task({ isolation: "worktree", worktreeCommit: head, reviewTarget }),
+      false,
+      "Pass either worktreeCommit or reviewTarget.",
+    ],
+    [
+      "a relative reviewTarget path",
+      task({ reviewTarget: { path: "repo", head } }),
+      false,
+      "reviewTarget.path must be an absolute checkout path.",
+    ],
+    [
+      "a reviewTarget on a linked environment",
+      task({ reviewTarget }),
+      true,
+      "reviewTarget requires a review on this machine with shared or worktree isolation.",
+    ],
+    [
+      "a reviewTarget under assignment isolation",
+      task({ reviewTarget, isolation: { type: "assignment", handle: "assignment-1" } }),
+      false,
+      "reviewTarget requires a review on this machine with shared or worktree isolation.",
+    ],
+    [
+      "a reviewTarget on a command",
+      task({ task: "/compact", reviewTarget }),
+      false,
+      "A command cannot be asked for a result. Ask for it in a message.",
+    ],
+    [
+      "auto with a model",
+      task({ auto: true, target: { model: "gpt-6.1-sol" } }),
+      false,
+      "Pass auto:true or a target provider or model, not both.",
+    ],
+  ] as const)("refuses %s", (_, input, remote, problem) => {
+    expect(delegateTaskInputProblem(input, remote)).toBe(problem);
+  });
+
+  it.each([
+    ["a worktree at a commit", task({ isolation: "worktree", worktreeCommit: head }), false],
+    ["a pinned review on this machine", task({ reviewTarget }), false],
+    ["a task on a linked environment", task({}), true],
+    ["auto with options only", task({ auto: true, target: { options: [] } }), false],
+  ] as const)("accepts %s", (_, input, remote) => {
+    expect(delegateTaskInputProblem(input, remote)).toBeNull();
   });
 });

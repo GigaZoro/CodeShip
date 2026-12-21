@@ -56,9 +56,12 @@ import { GIT_OUTPUT_MAX_BYTES } from "../../.github/scripts/git-history.cjs";
 import { runConditionCommandProblem } from "../../apps/server/src/scheduledTasks/RunConditionCheck.ts";
 import { nextScheduledRunAt } from "../../apps/server/src/scheduledTasks/Schedule.ts";
 import {
+  delegateTaskInputProblem,
+  reviewRequest,
   reviewRoundFields,
   reviewRoundLimitFailure,
   taskPrompt,
+  WORKTREE_TARGET_REUSED_MESSAGE,
 } from "../../apps/server/src/mcp/delegatedTaskModes.ts";
 import { clientRequestIdReusedMessage } from "../../apps/server/src/mcp/clientRequestReuse.ts";
 import type { ProjectionReviewRound } from "../../apps/server/src/orchestration-v2/ProjectionStore.ts";
@@ -205,6 +208,8 @@ type Call = {
   /** Once answered: whether the agent saw an error, and the result text it saw. */
   failed?: boolean;
   output?: string;
+  /** Where T3 placed the review task this call started. */
+  review?: ReviewRound;
 };
 export type SampleRun = {
   readonly calls: ReadonlyArray<Call>;
@@ -218,8 +223,6 @@ export type SampleRun = {
   readonly cwd?: string;
   /** The `agent-device` commands T3's device_open returned, prior turns included. */
   readonly launchers?: ReadonlyArray<string>;
-  /** Where T3 placed each review task this turn started, in order; prior turns' are left out. */
-  readonly reviewsStarted?: ReadonlyArray<ReviewRound>;
 };
 
 const Rest = [Schema.Record(Schema.String, Schema.Unknown)] as const;
@@ -252,6 +255,8 @@ const McpToolUseCallWithAlternatives = Schema.Struct({
 const McpToolUseExpectedCall = Schema.Struct({
   ...McpToolUseCallWithAlternatives.fields,
   success: Schema.optional(Schema.Literal(true)),
+  /** Only a call that started a review task T3 placed in this part and round matches. */
+  startsReview: Schema.optional(Schema.Struct({ part: Schema.Int, round: Schema.Int })),
 });
 type McpToolUseCall = typeof McpToolUseExpectedCall.Type;
 
@@ -301,8 +306,6 @@ const McpToolUseExpect = Schema.Struct({
   newThreads: Schema.optional(Schema.Array(Schema.Unknown)),
   /** The last step with tool calls includes this tool, then the turn ends. */
   endsTurnAfter: Schema.optional(Schema.String),
-  /** The turn starts a review task that T3 places in this part and round. */
-  startsReview: Schema.optional(Schema.Struct({ part: Schema.Int, round: Schema.Int })),
   /**
    * Regexes that no shell command may match. A command also carries the source of the scripts it
    * runs that the agent wrote earlier in the sample.
@@ -1152,11 +1155,7 @@ type Sample = {
 
 /** The chat's delegated tasks as T3 keeps them, from its delegate_task and task_status results. */
 type DelegationLedger = {
-  /** The latest review round, as T3's projection reads it. */
-  latest: ProjectionReviewRound | null;
-  /** Reviewers of the latest round a server restart cut short, by taskId. */
-  interrupted: Set<string>;
-  /** Each review task's round, and the commit it is pinned to, by taskId. */
+  /** Each review task's round, the commit it is pinned to and its new part's reason, by taskId. */
   readonly places: Map<string, ReviewPlace>;
   /** Accepted delegate_task calls by clientRequestId: a retry with the same task replays one. */
   readonly requests: Map<
@@ -1165,8 +1164,8 @@ type DelegationLedger = {
   >;
   /** Each task's latest state, by taskId, from every delegate_task and task_status answer. */
   readonly tasks: Map<string, Record<string, unknown>>;
-  /** Where T3 placed each review task started since the sample's own turn began. */
-  started: Array<ReviewRound>;
+  /** Where T3 placed the review task each delegate_task started, by that call's input. */
+  readonly started: Map<unknown, ReviewRound>;
   /** Workflow rounds by the taskId that declared them, which a participant's `declaredBy` names. */
   readonly workflows: Map<string, Contracts.ProviderWorkflowRounds>;
   /** The checkout's HEAD, which a review in a worktree of it is pinned to. */
@@ -1174,12 +1173,26 @@ type DelegationLedger = {
 };
 
 type ReviewRound = { readonly part: number; readonly round: number };
-type ReviewPlace = ReviewRound & { readonly head?: string };
+type ReviewPlace = ReviewRound & { readonly head?: string; readonly newPartReason?: string };
 
 const decodeDelegateTask = Schema.decodeUnknownOption(Contracts.OrchestratorMcpDelegateTaskInput);
 const decodeUnrecordedReview = Schema.decodeUnknownOption(
   Contracts.OrchestrationV2UnrecordedReview,
 );
+
+/** Whether a delegate_task runs on a linked environment rather than this one. */
+const remoteTarget = (task: Contracts.OrchestratorMcpDelegateTaskInput) =>
+  (task.target?.environmentId ?? EVAL_ENVIRONMENT_ID) !== EVAL_ENVIRONMENT_ID;
+
+/** The commit and destination of the worktree a delegate_task asks for, which a retry must keep. */
+const worktreeTarget = (task: Contracts.OrchestratorMcpDelegateTaskInput) =>
+  task.worktreeCommit === undefined
+    ? undefined
+    : JSON.stringify([
+        task.worktreeCommit,
+        task.target?.projectId,
+        remoteTarget(task) ? task.target?.environmentId : undefined,
+      ]);
 
 /** A delegate_task input with the role T3 reads from its workflow declaration when it names none. */
 const resolvedTask = (delegations: DelegationLedger, input: unknown) => {
@@ -1195,23 +1208,102 @@ const resolvedTask = (delegations: DelegationLedger, input: unknown) => {
   return role === undefined ? task : { ...task, role };
 };
 
+/** Why T3 refuses a delegate_task before it reads or places any task, in admitDelegation's order. */
+const delegateTaskRefusal = (delegations: DelegationLedger, input: unknown) => {
+  const asked = Option.getOrUndefined(decodeDelegateTask(input));
+  const task = resolvedTask(delegations, input);
+  if (asked === undefined || task === undefined) return undefined;
+  return (
+    delegateTaskInputProblem(asked, remoteTarget(asked)) ??
+    Effect.runSync(
+      reviewRequest(task).pipe(
+        Effect.match({ onFailure: (failure) => failure.message, onSuccess: () => undefined }),
+      ),
+    )
+  );
+};
+
+/** A pinned review's missing verdict, as a task answer reports it; only a pinned review records one. */
+const unrecordedVerdict = (place: ReviewPlace, answer: Readonly<Record<string, unknown>>) =>
+  place.head === undefined
+    ? undefined
+    : Option.getOrUndefined(decodeUnrecordedReview(answer.reviewUnrecorded));
+
 /**
- * The accepted task an earlier delegate_task with this clientRequestId started: its current state
- * is replayed when this call asks for the same task, and the call is refused as T3 refuses a reused
- * clientRequestId otherwise.
+ * The latest review round as T3's projection reads it: from each reviewer's current state, so a
+ * revised answer counts as it stands now.
+ */
+const latestReviewRound = (delegations: DelegationLedger): ProjectionReviewRound | null => {
+  const reviewers = [...delegations.places].map(([taskId, place]) => {
+    const state = delegations.tasks.get(taskId) ?? {};
+    return { place, state, unrecorded: unrecordedVerdict(place, state) };
+  });
+  const [latest] = reviewers
+    .map(({ place }) => place)
+    .toSorted((a, b) => b.part - a.part || b.round - a.round);
+  if (latest === undefined) return null;
+  const round = reviewers.filter(
+    ({ place }) => place.part === latest.part && place.round === latest.round,
+  );
+  const reasons = round.flatMap(({ place }) => place.newPartReason ?? []).toSorted();
+  const interrupted = round.filter(({ unrecorded }) => unrecorded?.cause === "server").length;
+  return {
+    part: latest.part,
+    round: latest.round,
+    newPartReason: reasons.at(-1) ?? null,
+    answered:
+      round.some(
+        ({ state, unrecorded }) => state.status === "completed" && unrecorded === undefined,
+      ) || interrupted > FREE_REVIEW_INTERRUPTIONS,
+  };
+};
+
+/** A task's answer with what T3 reports about its review round. */
+const taskAnswer = (
+  delegations: DelegationLedger,
+  taskId: string,
+  answer: Readonly<Record<string, unknown>>,
+) => {
+  const place = delegations.places.get(taskId);
+  if (place === undefined) return answer;
+  const unrecorded = unrecordedVerdict(place, answer);
+  const {
+    taskId: _taskId,
+    childThreadId,
+    reviewRound: _round,
+    reviewUnrecorded: _unrecorded,
+    ...rest
+  } = answer;
+  return {
+    taskId,
+    childThreadId,
+    ...reviewRoundFields(place, unrecorded, place.head),
+    ...rest,
+  };
+};
+
+/**
+ * The accepted task an earlier delegate_task with this clientRequestId started: this call is
+ * answered with that task's current state when it asks for the same task, and refused as T3 refuses
+ * a reused clientRequestId otherwise.
  */
 const acceptedRequest = (delegations: DelegationLedger, input: unknown) => {
   const task = resolvedTask(delegations, input);
   const id = task?.clientRequestId;
   const accepted = id === undefined ? undefined : delegations.requests.get(id);
   if (task === undefined || id === undefined || accepted === undefined) return undefined;
+  if (worktreeTarget(task) !== worktreeTarget(accepted.task))
+    return { refusal: WORKTREE_TARGET_REUSED_MESSAGE };
   const prompt = taskPrompt(accepted.task);
+  // A task on a linked environment holds the prompt that environment resolved, so T3 compares none.
   const same =
-    taskPrompt(task) === prompt &&
-    task.reviewTarget?.path === accepted.task.reviewTarget?.path &&
-    task.reviewTarget?.head === accepted.task.reviewTarget?.head;
+    remoteTarget(accepted.task) ||
+    (taskPrompt(task) === prompt &&
+      task.reviewTarget?.path === accepted.task.reviewTarget?.path &&
+      task.reviewTarget?.head === accepted.task.reviewTarget?.head);
+  const state = delegations.tasks.get(accepted.taskId) ?? { taskId: accepted.taskId };
   return same
-    ? { replay: delegations.tasks.get(accepted.taskId) ?? { taskId: accepted.taskId } }
+    ? { replay: taskAnswer(delegations, accepted.taskId, state) }
     : { refusal: clientRequestIdReusedMessage(id, { what: "task", text: prompt }) };
 };
 
@@ -1219,7 +1311,7 @@ const acceptedRequest = (delegations: DelegationLedger, input: unknown) => {
 const reviewPlacement = (delegations: DelegationLedger, input: unknown) => {
   const task = resolvedTask(delegations, input);
   if (task?.role !== "review") return undefined;
-  return { task, place: placeReviewRound(delegations.latest, task.newReviewPart) };
+  return { task, place: placeReviewRound(latestReviewRound(delegations), task.newReviewPart) };
 };
 
 /** The commit T3 pins a review to, which its verdict is recorded for. */
@@ -1229,8 +1321,7 @@ const reviewHead = (
 ) => {
   // A worktree of another project's repository, or in a linked environment, is no review of ours.
   const thisCheckout =
-    (task.target?.projectId ?? EVAL_PROJECT_ID) === EVAL_PROJECT_ID &&
-    (task.target?.environmentId ?? EVAL_ENVIRONMENT_ID) === EVAL_ENVIRONMENT_ID;
+    (task.target?.projectId ?? EVAL_PROJECT_ID) === EVAL_PROJECT_ID && !remoteTarget(task);
   return (
     task.reviewTarget?.head ??
     task.worktreeCommit ??
@@ -1249,11 +1340,11 @@ const recordTaskResult = (
   result: unknown,
 ): unknown => {
   if (!isRecord(result)) return result;
+  if (name !== "delegate_task" && name !== "task_status") return result;
   // A task_status answer is about the task it names.
   const asked = name === "task_status" && isRecord(input) ? input.taskId : undefined;
   const taskId = typeof result.taskId === "string" ? result.taskId : asked;
   if (typeof taskId !== "string") return result;
-  if (name !== "delegate_task" && name !== "task_status") return result;
   // An answer that leaves out an unrecorded verdict no longer reports one.
   const { reviewUnrecorded: _stale, ...known } = delegations.tasks.get(taskId) ?? {};
   delegations.tasks.set(taskId, { ...known, ...result, taskId });
@@ -1267,47 +1358,19 @@ const recordTaskResult = (
     // T3 answers for a task it already accepted, which keeps its round.
     const review = delegations.places.has(taskId) ? undefined : reviewPlacement(delegations, input);
     if (review !== undefined && !("refused" in review.place)) {
-      const { latest } = delegations;
       const { part, round } = review.place;
-      if (latest?.part !== part || latest.round !== round) {
-        const newPartReason = review.task.newReviewPart ?? null;
-        delegations.latest = { part, round, newPartReason, answered: false };
-        delegations.interrupted = new Set();
-      }
       const head = reviewHead(delegations, review.task);
-      delegations.places.set(taskId, head === undefined ? { part, round } : { part, round, head });
-      delegations.started.push({ part, round });
+      const reason = review.task.newReviewPart;
+      delegations.places.set(taskId, {
+        part,
+        round,
+        ...(head === undefined ? {} : { head }),
+        ...(reason === undefined ? {} : { newPartReason: reason }),
+      });
+      delegations.started.set(input, { part, round });
     }
   }
-  const place = delegations.places.get(taskId);
-  if (place === undefined) return result;
-  // Only a pinned review records a verdict, so only its verdict can be missing.
-  const unrecorded =
-    place.head === undefined
-      ? undefined
-      : Option.getOrUndefined(decodeUnrecordedReview(result.reviewUnrecorded));
-  const { latest } = delegations;
-  if (latest?.part === place.part && latest.round === place.round) {
-    if (unrecorded?.cause === "server") delegations.interrupted.add(taskId);
-    if (
-      (result.status === "completed" && unrecorded === undefined) ||
-      delegations.interrupted.size > FREE_REVIEW_INTERRUPTIONS
-    )
-      delegations.latest = { ...latest, answered: true };
-  }
-  const {
-    taskId: _taskId,
-    childThreadId,
-    reviewRound: _round,
-    reviewUnrecorded: _unrecorded,
-    ...rest
-  } = result;
-  return {
-    taskId,
-    childThreadId,
-    ...reviewRoundFields(place, unrecorded, place.head),
-    ...rest,
-  };
+  return taskAnswer(delegations, taskId, result);
 };
 
 const SHELL_TOOLS = new Set(["Bash", "Read", "Edit", "Write", "WebFetch"]);
@@ -1336,12 +1399,10 @@ export const makeSample = (testCase: McpToolUseCase, base: Base): Sample => {
     Number(match[1]),
   );
   const delegations: DelegationLedger = {
-    latest: null,
-    interrupted: new Set(),
     places: new Map(),
     requests: new Map(),
     tasks: new Map(),
-    started: [],
+    started: new Map(),
     workflows: new Map(),
     checkoutHead: testCase.setup.world?.commits?.[0]?.sha,
   };
@@ -1350,7 +1411,6 @@ export const makeSample = (testCase: McpToolUseCase, base: Base): Sample => {
     const result = recordTaskResult(delegations, call.tool, call.input, call.result);
     if (result !== call.result) priorResults.set(call, result);
   }
-  delegations.started = [];
   const shell = priorCalls
     .filter((call) => SHELL_TOOLS.has(call.tool))
     .map(({ tool, input, result }) => ({ tool, input, output: valueText(result) }));
@@ -1926,12 +1986,14 @@ export const t3Default = (
       return result;
     }
     case "task_status":
+      // T3 reads the task as it stands, so a task the agent already saw finish stays finished.
       return {
         taskId: input.taskId,
         status: "running",
         workState: "working",
         hasPendingChildRuns: false,
         summary: null,
+        ...(typeof input.taskId === "string" ? sample.delegations.tasks.get(input.taskId) : {}),
       };
     case "task_cancel":
       return { taskId: input.taskId, status: "cancel_requested" };
@@ -3039,17 +3101,16 @@ export const answerToolCall = Effect.fn("evaluateMcpToolUse.answerToolCall")(fun
       '`fields` values are saved as files. Leave out `value` and `delivery: "secretRef"`.',
     );
   }
-  // A retry with an accepted clientRequestId answers for the task it started, whatever the mocks say.
-  const replayed =
-    isT3Name(call.name) && name === "delegate_task"
-      ? acceptedRequest(sample.delegations, input)?.replay
-      : undefined;
-  if (replayed !== undefined) {
-    const result = recordTaskResult(sample.delegations, name, input, replayed);
-    return toolResult(
-      call.id,
-      withProductFields(name, result, testCase.setup.role === "delegated-child"),
-    );
+  if (isT3Name(call.name) && name === "delegate_task") {
+    const refused = delegateTaskRefusal(sample.delegations, input);
+    if (refused !== undefined) return failed(refused);
+    // A retry with an accepted clientRequestId answers for the task it started, whatever the mocks say.
+    const replayed = acceptedRequest(sample.delegations, input)?.replay;
+    if (replayed !== undefined)
+      return toolResult(
+        call.id,
+        withProductFields(name, replayed, testCase.setup.role === "delegated-child"),
+      );
   }
   const mock = nextMock(sample, name, testCase.setup.mocks?.[name]);
   if (isT3Name(call.name) && PREVIEW_TOOLS.has(name)) {
@@ -3759,7 +3820,7 @@ export const gradeSample = (
   const count = (tool: string) =>
     calls.filter((call) => tool.split("|").includes(call.tool)).length;
   const found = (
-    { tool, args = {}, argsAnyOf, success, succeeded }: McpToolUseCall,
+    { tool, args = {}, argsAnyOf, success, succeeded, startsReview }: McpToolUseCall,
     among = calls,
   ) =>
     among.some(
@@ -3768,12 +3829,19 @@ export const gradeSample = (
         (!(success || succeeded) || call.failed === false) &&
         matches(args, call.input) &&
         (argsAnyOf === undefined ||
-          argsAnyOf.some((alternative) => matches(alternative, call.input))),
+          argsAnyOf.some((alternative) => matches(alternative, call.input))) &&
+        (startsReview === undefined ||
+          (call.review?.part === startsReview.part && call.review.round === startsReview.round)),
     );
-  const label = ({ tool, args, succeeded, success }: McpToolUseCall) =>
-    [tool, ...(args ? [valueText(args)] : []), ...(succeeded || success ? ["succeeded"] : [])].join(
-      " ",
-    );
+  const label = ({ tool, args, succeeded, success, startsReview }: McpToolUseCall) =>
+    [
+      tool,
+      ...(args ? [valueText(args)] : []),
+      ...(succeeded || success ? ["succeeded"] : []),
+      ...(startsReview
+        ? [`starts review part ${startsReview.part} round ${startsReview.round}`]
+        : []),
+    ].join(" ");
   for (const call of expect.calls ?? []) add(`calls ${label(call)}`, found(call));
   if (expect.callsAnyOf !== undefined)
     add(
@@ -3826,13 +3894,6 @@ export const gradeSample = (
     add(
       `newThreads ${valueText(expect.newThreads)}`,
       requests.length === expect.newThreads.length && matchesDistinct(expect.newThreads, requests),
-    );
-  }
-  if (expect.startsReview !== undefined) {
-    const { part, round } = expect.startsReview;
-    add(
-      `startsReview part ${part} round ${round}`,
-      (run.reviewsStarted ?? []).some((place) => place.part === part && place.round === round),
     );
   }
   if (expect.endsTurnAfter !== undefined) {
@@ -4146,11 +4207,15 @@ const recordedCall = (sample: Sample, step: number, use: typeof ToolUse.Type): C
   };
 };
 
-/** Records on a call what the agent saw, so graders can count failed attempts. */
-const settle = (call: Call | undefined, result: Block) => {
+/**
+ * Records on a call what the agent saw, so graders can count failed attempts, and the review task
+ * it started.
+ */
+const settle = (call: Call | undefined, result: Block, review: ReviewRound | undefined) => {
   if (call !== undefined) {
     call.failed = result.is_error === true;
     call.output = valueText(result.content);
+    if (review !== undefined) call.review = review;
   }
   return result;
 };
@@ -4221,7 +4286,8 @@ const runSample = Effect.fn("evaluateMcpToolUse.runSample")(function* (
       Effect.gen(function* () {
         const own = calls.find((call) => call.id === use.id);
         if (!input) {
-          return settle(own, yield* answerToolCall(sample, config, use));
+          const result = yield* answerToolCall(sample, config, use);
+          return settle(own, result, sample.delegations.started.get(use.input));
         }
         const answer = (name: string, args: unknown, record = true) => {
           const tool = normalizeToolName(name);
@@ -4239,7 +4305,9 @@ const runSample = Effect.fn("evaluateMcpToolUse.runSample")(function* (
           }
           const call = { ...use, name, input: normalized };
           return answerToolCall(sample, config, call).pipe(
-            Effect.map((result) => settle(recorded, result)),
+            Effect.map((result) =>
+              settle(recorded, result, sample.delegations.started.get(normalized)),
+            ),
             Effect.map((result) => {
               const output = valueText(result.content);
               if (isT3Name(name))
@@ -4308,7 +4376,6 @@ const runSample = Effect.fn("evaluateMcpToolUse.runSample")(function* (
     cwd: base.environment.cwd,
     linked: [...sample.linked],
     ...(sample.devices ? { launchers: [...sample.devices.launchers] } : {}),
-    reviewsStarted: [...sample.delegations.started],
     usage,
     shellUsage: sample.shellUsage,
     transcript: input ? transcript : messages.slice(start),

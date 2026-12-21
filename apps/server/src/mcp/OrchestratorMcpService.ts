@@ -221,11 +221,9 @@ import { placeholderThreadTitle } from "../orchestration-v2/placeholderThreadTit
 import * as ThreadLaunchService from "../orchestration-v2/ThreadLaunchService.ts";
 import * as GitVcsDriver from "../vcs/GitVcsDriver.ts";
 import { isLiveThreadCheckout, reviewCheckoutProblem } from "../vcs/projectWorktree.ts";
-import { outputRequestProblem } from "../orchestration-v2/runOutput.ts";
 import {
   instructionDigest,
   openingTurnOf,
-  reviewVerdictSchema,
   unrecordedReview,
 } from "../orchestration-v2/reviewRecord.ts";
 import { makeKeyedGate } from "../keyedGate.ts";
@@ -249,6 +247,7 @@ import {
 import * as Metrics from "../observability/Metrics.ts";
 import {
   advertisedSlug,
+  delegateTaskInputProblem,
   delegatedTaskRolePreference,
   findAdvertisedModel,
   interactionModeRank,
@@ -260,6 +259,7 @@ import {
   reviewDeltaNote,
   isSameReviewTarget,
   isSameTaskPrompt,
+  namesProvider,
   reviewRecordNote,
   reviewRequest,
   reviewRoundLimitFailure,
@@ -268,6 +268,7 @@ import {
   runtimeModeRank,
   taskPrompt,
   withRoleEffort,
+  WORKTREE_TARGET_REUSED_MESSAGE,
 } from "./delegatedTaskModes.ts";
 import {
   LAUNCH_REFUSAL_WAIT_MS,
@@ -4828,12 +4829,8 @@ const make = Effect.gen(function* () {
         const remoteEnvironmentId = PeerForwarding.remoteTarget(scope, input.target?.environmentId);
         const isRemoteTarget = remoteEnvironmentId !== undefined;
         const worktreeCommit = input.worktreeCommit;
-        if (worktreeCommit !== undefined && input.isolation !== "worktree") {
-          return yield* failure("invalid_request", 'worktreeCommit requires isolation "worktree".');
-        }
-        if (worktreeCommit !== undefined && reviewTarget !== undefined) {
-          return yield* failure("invalid_request", "Pass either worktreeCommit or reviewTarget.");
-        }
+        const inputProblem = delegateTaskInputProblem(input, isRemoteTarget);
+        if (inputProblem !== null) return yield* failure("invalid_request", inputProblem);
         const worktreeTarget =
           worktreeCommit === undefined
             ? undefined
@@ -4850,24 +4847,6 @@ const make = Effect.gen(function* () {
           task.worktreeTarget?.commit === worktreeTarget?.commit &&
           task.worktreeTarget?.projectId === worktreeTarget?.projectId &&
           task.worktreeTarget?.environmentId === worktreeTarget?.environmentId;
-        if (reviewTarget !== undefined) {
-          if (!path.isAbsolute(reviewTarget.path)) {
-            return yield* failure(
-              "invalid_request",
-              "reviewTarget.path must be an absolute checkout path.",
-            );
-          }
-          if (isRemoteTarget || typeof input.isolation === "object") {
-            return yield* failure(
-              "invalid_request",
-              "reviewTarget requires a review on this machine with shared or worktree isolation.",
-            );
-          }
-          const outputProblem = outputRequestProblem(reviewVerdictSchema(reviewTarget), {
-            text: input.task,
-          });
-          if (outputProblem !== null) return yield* failure("invalid_request", outputProblem);
-        }
         if (input.workflowParticipation?.rounds !== undefined) {
           let changed = false;
           const mapNonEmpty = <A, B>(
@@ -4902,16 +4881,7 @@ const make = Effect.gen(function* () {
         if (reviewAssignment !== undefined) {
           yield* requireRestrictableReview(scope.thread.threadId, input, reviewAssignment);
         }
-        const namesProvider =
-          input.target?.model !== undefined ||
-          input.target?.driverKind !== undefined ||
-          input.target?.providerInstanceId !== undefined;
-        if (input.auto === true && namesProvider) {
-          return yield* failure(
-            "invalid_request",
-            "Pass auto:true or a target provider or model, not both.",
-          );
-        }
+        const targetNamesProvider = namesProvider(input.target);
         const key = yield* requestKey(input.clientRequestId);
         const commandId = stableCommandId({ scope, requestKey: key, operation: "delegate-task" });
         // The local command ID is shared by both routes. Also find remote tasks accepted before it was shared.
@@ -5012,10 +4982,7 @@ const make = Effect.gen(function* () {
         const parentRootNodeId = parentRun.rootNodeId;
         if (original !== undefined) {
           if (!matchesWorktreeTarget(original)) {
-            return yield* failure(
-              "invalid_request",
-              "This clientRequestId was accepted with a different worktree commit or destination. Use a new clientRequestId.",
-            );
+            return yield* failure("invalid_request", WORKTREE_TARGET_REUSED_MESSAGE);
           }
           yield* requireAcceptedIsolation({
             accepted:
@@ -5394,7 +5361,7 @@ const make = Effect.gen(function* () {
                       input.auto === undefined &&
                       (input.role === "review" || input.workflowParticipation !== undefined) &&
                       !roleSelection &&
-                      !namesProvider &&
+                      !targetNamesProvider &&
                       (parentRun.autoRoute !== undefined ||
                         parent.thread.autoRouteOwnerRunId !== undefined))
                   ? autoModePick({ settings: currentSettings, accounts: providers, projectId })
@@ -5844,10 +5811,7 @@ const make = Effect.gen(function* () {
               );
             }
             if (!matchesWorktreeTarget(taskEvent.event.payload)) {
-              return yield* failure(
-                "invalid_request",
-                "This clientRequestId was accepted with a different worktree commit or destination. Use a new clientRequestId.",
-              );
+              return yield* failure("invalid_request", WORKTREE_TARGET_REUSED_MESSAGE);
             }
             const taskId = taskEvent.event.payload.id;
             const childThreadId = taskEvent.event.payload.childThreadId;

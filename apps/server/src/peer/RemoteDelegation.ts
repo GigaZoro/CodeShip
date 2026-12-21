@@ -84,6 +84,7 @@ import {
   reviewRoundLimitFailure,
   taskPrompt,
   withoutAgentModePicks,
+  WORKTREE_TARGET_REUSED_MESSAGE,
 } from "../mcp/delegatedTaskModes.ts";
 import { followUpOwnerRun } from "../orchestration-v2/CommandPolicy.ts";
 import { instructionDigest, verdictRequest } from "../orchestration-v2/reviewRecord.ts";
@@ -1207,8 +1208,7 @@ const make = Effect.gen(function* () {
               ) {
                 return yield* new OrchestratorMcpFailure({
                   code: "invalid_request",
-                  message:
-                    "This clientRequestId was accepted with a different worktree commit or destination. Use a new clientRequestId.",
+                  message: WORKTREE_TARGET_REUSED_MESSAGE,
                 });
               }
               return { taskId };

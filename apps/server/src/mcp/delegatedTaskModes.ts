@@ -28,8 +28,11 @@ import {
 } from "@t3tools/shared/model";
 import { ACP_SESSION_MODE_OPTION_ID } from "@t3tools/provider-acp/server/sessionConfig";
 import * as Effect from "effect/Effect";
+// @effect-diagnostics-next-line nodeBuiltinImport:off -- delegateTaskInputProblem stays pure so the mcp-tool-use eval runs T3's own check; the server's Path service is node:path.
+import * as NodePath from "node:path";
 
-import { reviewRetryHint } from "../orchestration-v2/reviewRecord.ts";
+import { reviewRetryHint, reviewVerdictSchema } from "../orchestration-v2/reviewRecord.ts";
+import { outputRequestProblem } from "../orchestration-v2/runOutput.ts";
 
 /** How much a runtime mode allows, narrowest first. */
 export function runtimeModeRank(mode: RuntimeMode): number {
@@ -299,6 +302,47 @@ export function taskPrompt(input: OrchestratorMcpDelegateTaskInput): string {
   return input.role === undefined || input.role === "general"
     ? input.task
     : `Act as the ${input.role} sub-agent for this task.\n\n${input.task}`;
+}
+
+/**
+ * Why T3 refuses a delegate_task from its input alone, before it reads any task, or null when it
+ * does not. `remote` says the task targets a linked environment.
+ */
+export function delegateTaskInputProblem(
+  input: OrchestratorMcpDelegateTaskInput,
+  remote: boolean,
+): string | null {
+  const { reviewTarget, worktreeCommit } = input;
+  if (worktreeCommit !== undefined && input.isolation !== "worktree")
+    return 'worktreeCommit requires isolation "worktree".';
+  if (worktreeCommit !== undefined && reviewTarget !== undefined)
+    return "Pass either worktreeCommit or reviewTarget.";
+  if (reviewTarget !== undefined) {
+    if (!NodePath.isAbsolute(reviewTarget.path))
+      return "reviewTarget.path must be an absolute checkout path.";
+    if (remote || typeof input.isolation === "object")
+      return "reviewTarget requires a review on this machine with shared or worktree isolation.";
+    const outputProblem = outputRequestProblem(reviewVerdictSchema(reviewTarget), {
+      text: input.task,
+    });
+    if (outputProblem !== null) return outputProblem;
+  }
+  return input.auto === true && namesProvider(input.target)
+    ? "Pass auto:true or a target provider or model, not both."
+    : null;
+}
+
+/** The refusal of a retry whose worktree commit or destination differs from its accepted task's. */
+export const WORKTREE_TARGET_REUSED_MESSAGE =
+  "This clientRequestId was accepted with a different worktree commit or destination. Use a new clientRequestId.";
+
+/** Whether a delegate_task target picks its provider or model rather than leaving that to Auto. */
+export function namesProvider(target: OrchestratorMcpDelegateTaskInput["target"]): boolean {
+  return (
+    target?.model !== undefined ||
+    target?.driverKind !== undefined ||
+    target?.providerInstanceId !== undefined
+  );
 }
 
 /** What a task asks of its parent's review count: a review task counts, others must not ask. */
