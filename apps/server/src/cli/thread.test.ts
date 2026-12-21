@@ -11,10 +11,12 @@ import { isWindowsHost } from "@t3tools/shared/testing/hostPlatform";
 import * as NetService from "@t3tools/shared/Net";
 import * as ConfigProvider from "effect/ConfigProvider";
 import * as DateTime from "effect/DateTime";
+import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
+import * as Logger from "effect/Logger";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import { ChildProcess, ChildProcessSpawner } from "effect/process";
@@ -31,6 +33,9 @@ import {
 } from "../serverRuntimeState.ts";
 import { initRepoWithCommit, layerTest, makeTmpDir } from "../vcs/GitVcsDriverCore.testkit.ts";
 import {
+  WorktreeBackupBatchTimeout,
+  WorktreeBackupCacheTimeout,
+  WorktreeBackupInventoryTimeout,
   decodeReleaseRequest,
   releasePath,
   worktreeReleaseName,
@@ -363,7 +368,19 @@ const releaseCliFixture = Effect.gen(function* () {
     if (!row?.requestJson) return yield* Effect.die("missing SQLite worktree release record");
     return yield* decodeReleaseRequest(row.requestJson);
   });
-  return { temp, checkout, db, dbPath, bind, release, durableRef, requestFile, request };
+  return {
+    temp,
+    stateDir,
+    repo,
+    checkout,
+    db,
+    dbPath,
+    bind,
+    release,
+    durableRef,
+    requestFile,
+    request,
+  };
 });
 
 it.live("release-worktree queues an ordinary request when --save-ignored is omitted", () =>
@@ -488,6 +505,185 @@ it.live.skipIf(isWindowsHost)(
           message: `Cannot preserve tracked POSIX metadata. Cannot verify the index against HEAD. Check for staged changes. (umask ${umask}). Inspect the checkout and retry release-worktree.`,
         },
       );
+    }).pipe(Effect.provide(releaseCliLayer), Effect.scoped),
+);
+
+it.live(
+  "release-worktree --save-ignored prints the offending path, failed check, and remedy while keeping cause",
+  () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const { temp, repo, checkout, bind, release } = yield* releaseCliFixture;
+      bind("owner", checkout);
+      yield* fs.writeFileString(path.join(repo, ".git/info/exclude"), ".t3/\n");
+      const nested = path.join(checkout, ".t3", "provider-homes", "codex", ".tmp", "plugins");
+      yield* fs.makeDirectory(path.join(nested, ".git"), { recursive: true });
+      yield* fs.writeFileString(path.join(nested, "secret.env"), "never-leak-this-body");
+
+      const refusal = yield* Effect.flip(release("owner", checkout, "--save-ignored"));
+
+      assert.strictEqual(refusal._tag, "ThreadUsageError");
+      assert.match(refusal.message, /^Could not safely inspect all ignored files:/);
+      assert.include(refusal.message, ".t3/provider-homes/codex/.tmp/plugins");
+      assert.match(refusal.message, /nested repository/i);
+      assert.include(refusal.message, "--no-save-ignored");
+      assert.notInclude(refusal.message, checkout);
+      assert.notInclude(refusal.message, temp);
+      assert.notInclude(refusal.message, "never-leak-this-body");
+      assert.strictEqual(
+        refusal._tag === "ThreadUsageError" &&
+          refusal.cause instanceof Error &&
+          "_tag" in refusal.cause
+          ? refusal.cause._tag
+          : undefined,
+        "WorktreeBackupError",
+      );
+    }).pipe(Effect.provide(releaseCliLayer), Effect.scoped),
+);
+
+it.live(
+  "release-worktree --save-ignored translates backup prep, disappearing backup dir, cleanup warning, and timeout into safe CLI diagnostics",
+  () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const { temp, stateDir, repo, checkout, bind, release } = yield* releaseCliFixture;
+      bind("owner", checkout);
+      yield* fs.writeFileString(path.join(repo, ".git/info/exclude"), "dist/\n");
+      yield* fs.makeDirectory(path.join(checkout, "dist"), { recursive: true });
+      yield* fs.writeFileString(path.join(checkout, "dist", "out.js"), "bundle");
+
+      const logged: string[] = [];
+      const captureLogger = Logger.layer(
+        [
+          Logger.make(({ message }) => {
+            logged.push(JSON.stringify(message));
+          }),
+        ],
+        { mergeWithExisting: false },
+      );
+
+      // 1. A regular file blocking worktree-releases normalizes fs.makeDirectory into ThreadUsageError.
+      const releaseDir = path.join(stateDir, WORKTREE_RELEASE_DIRECTORY);
+      yield* fs.writeFileString(releaseDir, "not a directory");
+      const blockedPrepRefusal = yield* Effect.flip(
+        release("owner", checkout, "--save-ignored").pipe(Effect.provide(captureLogger)),
+      );
+      assert.strictEqual(blockedPrepRefusal._tag, "ThreadUsageError");
+      assert.match(
+        blockedPrepRefusal.message,
+        /^Could not safely inspect all ignored files: backup directory could not be prepared/,
+      );
+      assert.notInclude(blockedPrepRefusal.message, temp);
+      assert.notInclude(blockedPrepRefusal.message, checkout);
+      assert.strictEqual(
+        blockedPrepRefusal._tag === "ThreadUsageError" &&
+          blockedPrepRefusal.cause instanceof Error &&
+          "_tag" in blockedPrepRefusal.cause
+          ? blockedPrepRefusal.cause._tag
+          : undefined,
+        "WorktreeBackupError",
+      );
+      yield* fs.remove(releaseDir);
+
+      // 2. Disappearing backup directory produces safe ThreadUsageError and no noisy retained-backup warning.
+      const disappearingFs = FileSystem.makeNoop({
+        ...fs,
+        makeTempDirectory: (options) =>
+          fs
+            .makeTempDirectory(options)
+            .pipe(Effect.tap((created) => fs.remove(created, { recursive: true }))),
+      });
+      const missingDirRefusal = yield* Effect.flip(
+        release("owner", checkout, "--save-ignored").pipe(
+          Effect.provideService(FileSystem.FileSystem, disappearingFs),
+          Effect.provide(captureLogger),
+        ),
+      );
+      assert.strictEqual(missingDirRefusal._tag, "ThreadUsageError");
+      assert.match(
+        missingDirRefusal.message,
+        /^Could not safely inspect all ignored files: backup directory could not be inspected/,
+      );
+      assert.notInclude(missingDirRefusal.message, temp);
+      assert.notInclude(missingDirRefusal.message, checkout);
+      assert.strictEqual(
+        missingDirRefusal._tag === "ThreadUsageError" &&
+          missingDirRefusal.cause instanceof Error &&
+          "_tag" in missingDirRefusal.cause
+          ? missingDirRefusal.cause._tag
+          : undefined,
+        "WorktreeBackupError",
+      );
+      assert.isFalse(
+        logged.some((entry) => entry.includes("Retained unpublished worktree backup")),
+      );
+
+      // 3. A genuinely retained backup (e.g. symlinked temp dir causing discardUnpublished failure) logs only safe metadata.
+      if (!isWindowsHost) {
+        const externalTarget = path.join(temp, "redirected-saved-target");
+        yield* fs.makeDirectory(externalTarget, { recursive: true });
+        const redirectingFs = FileSystem.makeNoop({
+          ...fs,
+          makeTempDirectory: (options) =>
+            fs
+              .makeTempDirectory(options)
+              .pipe(
+                Effect.tap((created) =>
+                  fs
+                    .remove(created, { recursive: true })
+                    .pipe(Effect.andThen(fs.symlink(externalTarget, created))),
+                ),
+              ),
+        });
+        const redirectedRefusal = yield* Effect.flip(
+          release("owner", checkout, "--save-ignored").pipe(
+            Effect.provideService(FileSystem.FileSystem, redirectingFs),
+            Effect.provide(captureLogger),
+          ),
+        );
+        assert.strictEqual(redirectedRefusal._tag, "ThreadUsageError");
+        assert.include(redirectedRefusal.message, "backup directory path is redirected");
+        const warningLogs = logged.filter((entry) =>
+          entry.includes("Retained unpublished worktree backup"),
+        );
+        assert.isAbove(warningLogs.length, 0);
+        for (const entry of warningLogs) {
+          assert.notInclude(entry, temp);
+          assert.notInclude(entry, checkout);
+          assert.include(entry, "Backup directory changed");
+        }
+      }
+
+      // 4. Inventory batch timeout translates cleanly into ThreadUsageError with safe detail.
+      const timeoutRefusal = yield* Effect.flip(
+        release("owner", checkout, "--save-ignored").pipe(
+          Effect.provideService(WorktreeBackupBatchTimeout, Duration.zero),
+          Effect.provideService(WorktreeBackupInventoryTimeout, Duration.infinity),
+          Effect.provideService(WorktreeBackupCacheTimeout, Duration.infinity),
+          Effect.provide(captureLogger),
+        ),
+      );
+      assert.strictEqual(timeoutRefusal._tag, "ThreadUsageError");
+      assert.match(
+        timeoutRefusal.message,
+        /^Could not safely inspect all ignored files: timed out inspecting ignored entries near "/,
+      );
+      assert.notInclude(timeoutRefusal.message, temp);
+      assert.notInclude(timeoutRefusal.message, checkout);
+      assert.strictEqual(
+        timeoutRefusal._tag === "ThreadUsageError" &&
+          timeoutRefusal.cause instanceof Error &&
+          "_tag" in timeoutRefusal.cause
+          ? timeoutRefusal.cause._tag
+          : undefined,
+        "WorktreeBackupError",
+      );
+      for (const entry of logged) {
+        assert.notInclude(entry, temp);
+        assert.notInclude(entry, checkout);
+      }
     }).pipe(Effect.provide(releaseCliLayer), Effect.scoped),
 );
 

@@ -2314,6 +2314,62 @@ it.live("disposes partial capture after a sibling directory fails inspection", (
   ),
 );
 
+it.live(
+  "nested repository refuses --save-ignored and holds --no-save-ignored until removed, then cleanup removes the worktree",
+  () =>
+    runCleanupTest(
+      Effect.gen(function* () {
+        const fixture = yield* cleanupFixture(undefined, true);
+        fixture.disable();
+        const runId = RunId.make("delivered");
+        const owner = shell({
+          branch: "feature",
+          worktreePath: fixture.worktree,
+          status: "completed",
+          latestRunId: runId,
+          latestRunCompletedAt: at(0),
+        });
+        fixture.setThreads([owner]);
+        const devRepo = NodePath.join(
+          fixture.worktree,
+          ".t3",
+          "provider-homes",
+          "codex",
+          ".tmp",
+          "plugins",
+        );
+        yield* fixture.fs.writeFileString(
+          NodePath.join(fixture.repo, ".git/info/exclude"),
+          ".t3/\n",
+        );
+        yield* fixture.fs.makeDirectory(NodePath.join(devRepo, ".git"), { recursive: true });
+        const input = {
+          stateDir: fixture.config.stateDir,
+          threadId: owner.id,
+          runId,
+          worktreePath: fixture.worktree,
+          durableRef: "refs/heads/main",
+        };
+        const refusal = yield* queueWorktreeRelease({ ...input, saveIgnored: true }).pipe(
+          Effect.flip,
+        );
+        expect(refusal.message).toContain(".t3/provider-homes/codex/.tmp/plugins");
+        expect(refusal.message).toMatch(/nested repository/i);
+
+        // Retrying without --save-ignored while the nested repository remains still holds cleanup.
+        yield* queueWorktreeRelease(input);
+        expect((yield* fixture.service.runNow).entries[0]?.outcome).toBe("kept");
+        expect(yield* fixture.fs.exists(fixture.worktree)).toBe(true);
+
+        // Clearing the named regenerable dev folder lets ordinary release remove the worktree.
+        yield* fixture.fs.remove(NodePath.join(fixture.worktree, ".t3"), { recursive: true });
+        yield* queueWorktreeRelease(input);
+        expect((yield* fixture.service.runNow).entries[0]?.outcome).toBe("removed");
+        expect(yield* fixture.fs.exists(fixture.worktree)).toBe(false);
+      }),
+    ),
+);
+
 it.live.each(["redundant", "unique", "published"] as const)(
   "disposes only unpublished redundant backup links after a %s staging failure",
   (kind) =>
