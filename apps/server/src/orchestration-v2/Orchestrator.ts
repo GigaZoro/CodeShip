@@ -6283,9 +6283,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             .filter(
               (task) =>
                 !wakeTaskIds.includes(task.id) &&
-                task.completionDelivery?.state !== "acknowledged" &&
-                task.completionDelivery?.state !== "delivered" &&
-                task.completionDelivery?.state !== "disposed",
+                !isDecidedDelegatedTaskDelivery(task.completionDelivery),
             )
             .map((task) => task.id)
         : [],
@@ -15669,13 +15667,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         cause: `Delegated task ${command.taskId} is not an app-owned task of thread ${command.parentThreadId}.`,
       });
     }
-    if (task.completionWake === command.completionWake) {
-      return yield* new OrchestratorDispatchError({
-        commandId: command.commandId,
-        commandType: command.type,
-        cause: `Delegated task ${command.taskId} already wakes the parent with completionWake ${command.completionWake}.`,
-      });
-    }
+    // A repeated request changes nothing; its dispatch still re-offers the parent's open
+    // deliveries, so a retry after an upgrade whose offer failed delivers the result.
+    if (task.completionWake === command.completionWake) return;
     const now = yield* DateTime.now;
     const emitEvent = emit(events, command);
     const updatedTask: OrchestrationV2Subagent = {
@@ -19528,13 +19522,10 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       if (run.delegatedCompletion?.delivery != null) cohortRunIds.add(run.id);
     }
     for (const task of subagents) {
-      const delivery = task.completionDelivery?.state;
       if (
         task.origin === "app_owned" &&
         task.runId !== null &&
-        delivery !== "acknowledged" &&
-        delivery !== "delivered" &&
-        delivery !== "disposed"
+        !isDecidedDelegatedTaskDelivery(task.completionDelivery)
       ) {
         cohortRunIds.add(task.runId);
       }
@@ -22730,6 +22721,13 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     } satisfies OrchestratorV2DispatchResult;
   });
 
+  // A wake's offer runs after its commit and can fail there. A repeated or replayed request
+  // offers again (idempotently), so a retry delivers the result without a restart.
+  const reofferRepeatedWake = (command: OrchestrationV2ServerCommand) =>
+    command.type === "delegated_task.wake-policy" && command.completionWake === "always"
+      ? mapDispatchError(command)(offerDelegatedCompletionDeliveries(command.parentThreadId))
+      : Effect.void;
+
   /** `sideChatIds` are the live side chats a delete, archive, or unarchive cascades to, read under their locks. */
   const dispatchWithReceiptEffect = Effect.fn("orchestrationV2.dispatch.withReceipt")(function* (
     command: OrchestrationV2ServerCommand,
@@ -22746,7 +22744,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       .getByCommandId(command.commandId)
       .pipe(mapDispatchError(command));
     if (Option.isSome(existingReceipt)) {
-      return yield* replayCommandReceipt(command, existingReceipt.value);
+      const replayed = yield* replayCommandReceipt(command, existingReceipt.value);
+      yield* reofferRepeatedWake(command);
+      return replayed;
     }
 
     // Recheck under the lock; the user may have raised modes since sender preflight.
@@ -22835,6 +22835,8 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
               command.type === "run.memory-wait" ||
               // A person's Send or Stop, or a delete, got to the held run first.
               command.type === "run.repo-cap-admit" ||
+              // A repeated wake request re-offers the parent's open deliveries after the plan.
+              command.type === "delegated_task.wake-policy" ||
               (command.type === "thread.delete" && command.onlyIfUnused === true),
             (_planned) =>
               new OrchestratorDispatchError({
@@ -23042,6 +23044,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         return { _tag: "committed" as const, committed };
       }),
     );
+    if (committedOrResult._tag !== "committed") yield* reofferRepeatedWake(command);
     if (committedOrResult._tag === "replay") {
       return committedOrResult.result;
     }

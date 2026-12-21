@@ -3282,11 +3282,12 @@ const make = Effect.gen(function* () {
         })
         .pipe(Effect.as(Option.none()), Effect.catchCause(Effect.succeedSome));
       if (Option.isNone(failed)) return;
-      // The handler refuses a wake the task already has, so only the row tells that from a loss.
+      // A repeated upgrade re-offers the result, so a wake that committed before its offer failed
+      // is retried too. Only a task that no longer exists has nothing left to offer.
       const row = (yield* loadTasks(scope.thread.threadId, [taskId])).find(
         (candidate) => candidate.id === taskId,
       );
-      if (row === undefined || row.completionWake === "always") return;
+      if (row === undefined) return;
       yield* Effect.logWarning("orchestrator-mcp.delegate-task.wake-policy-attempt-failed", {
         taskId,
         attempt,

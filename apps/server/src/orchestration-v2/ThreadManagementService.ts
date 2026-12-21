@@ -11,6 +11,7 @@ import {
 import { modelSelectionsEqual, pinnedModelSelection } from "@t3tools/shared/model";
 import { latestExecutedRun } from "@t3tools/shared/orchestrationV2ThreadError";
 import {
+  isDecidedDelegatedTaskDelivery,
   isDelegatedAppThread,
   isListedThreadLineage,
   isOrchestrationV2TerminalRunStatus,
@@ -3240,10 +3241,7 @@ const make = Effect.gen(function* () {
           isOrchestrationV2WorkActive(task.status)) ||
         (task.origin === "app_owned" &&
           (isOrchestrationV2WorkActive(task.status) ||
-            (task.runId !== null &&
-              task.completionDelivery?.state !== "acknowledged" &&
-              task.completionDelivery?.state !== "delivered" &&
-              task.completionDelivery?.state !== "disposed"))),
+            (task.runId !== null && !isDecidedDelegatedTaskDelivery(task.completionDelivery)))),
     );
     return (
       hasStoppableRun ||

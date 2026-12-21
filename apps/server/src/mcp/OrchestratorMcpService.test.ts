@@ -2720,7 +2720,7 @@ describe("OrchestratorMcpService provider resolution", () => {
       const childEvents = yield* Queue.unbounded<OrchestrationV2StoredEvent>();
       const parentEvents = yield* Queue.unbounded<OrchestrationV2StoredEvent>();
       const subscribed = yield* Deferred.make<void>();
-      const childReadAfterResult = yield* Deferred.make<void>();
+      const rowReadAfterChild = yield* Deferred.make<void>();
       const firstUpgrade = yield* Deferred.make<void>();
       const readAfterAcknowledgement = yield* Deferred.make<void>();
       const upgrades = yield* Ref.make<
@@ -2731,6 +2731,7 @@ describe("OrchestratorMcpService provider resolution", () => {
       const rejected = new Set<string>();
       let wait = 1;
       let childDone = false;
+      let childReadDone = false;
       let rowRecorded = false;
       let acknowledged = false;
       let wakesAlways = false;
@@ -2777,16 +2778,19 @@ describe("OrchestratorMcpService provider resolution", () => {
             : [],
         }) as unknown as OrchestrationV2ThreadProjection;
       // Nothing after the acknowledgement needs the parent's records, so such a read never ends.
+      // The row read after a done child read is the one that finds the result unrecorded.
       const parentRead = Effect.suspend(() =>
         acknowledged
           ? Deferred.succeed(readAfterAcknowledgement, undefined).pipe(Effect.andThen(Effect.never))
-          : Effect.succeed(parentProjection([task()])),
+          : (childReadDone && !rowRecorded
+              ? Deferred.succeed(rowReadAfterChild, undefined)
+              : Effect.void
+            ).pipe(Effect.as(parentProjection([task()]))),
       );
-      const childRead = Effect.suspend(() =>
-        (childDone ? Deferred.succeed(childReadAfterResult, undefined) : Effect.void).pipe(
-          Effect.andThen(Effect.sync(child)),
-        ),
-      );
+      const childRead = Effect.sync(() => {
+        if (childDone) childReadDone = true;
+        return child();
+      });
       const upgrade = (commandId: string) =>
         Ref.modify(upgrades, (all) => {
           const ok =
@@ -2879,7 +2883,7 @@ describe("OrchestratorMcpService provider resolution", () => {
           event: { type: "run.updated", threadId: childThreadId, payload: { id: childRunId } },
         } as unknown as OrchestrationV2StoredEvent);
         if (variant.recorded !== "with-child") {
-          yield* Deferred.await(childReadAfterResult);
+          yield* Deferred.await(rowReadAfterChild);
           for (let turn = 0; turn < 20; turn += 1) yield* Effect.yieldNow;
           assert.isUndefined(waiting.pollUnsafe(), "the wait ended before the row recorded it");
         }

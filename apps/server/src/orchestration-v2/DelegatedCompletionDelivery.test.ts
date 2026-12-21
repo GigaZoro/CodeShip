@@ -3250,6 +3250,59 @@ it.layer(Layer.merge(layerTest, ProviderContinuationRequests.layer))(
       }),
     );
 
+    it.effect("a repeated wake upgrade offers a result whose first offer failed", () =>
+      Effect.gen(function* () {
+        const orchestrator = yield* Orchestrator.OrchestratorV2;
+        const requests = yield* ProviderContinuationRequests.ProviderContinuationRequests;
+        const now = yield* DateTime.now;
+        const threadId = ThreadId.make("thread:wake-upgrade-retry");
+        const runId = RunId.make("run:wake-upgrade-retry");
+        const taskId = NodeId.make("task:wake-upgrade-retry");
+        // The state an upgrade leaves when it commits and its offer then fails: always, claimed,
+        // and no continuation request queued.
+        yield* seedParentWithTerminalTask({
+          threadId,
+          projectId: ProjectId.make("project:wake-upgrade-retry"),
+          runId,
+          rootNodeId: NodeId.make("root:wake-upgrade-retry"),
+          taskId,
+          deliveryState: "claimed",
+          deliveryTaskIds: [taskId],
+          completionWake: "always",
+          now,
+        });
+        const upgrade = (key: string) =>
+          orchestrator.dispatch({
+            type: "delegated_task.wake-policy",
+            commandId: CommandId.make(`command:wake-upgrade-retry:${key}`),
+            parentThreadId: threadId,
+            taskId,
+            completionWake: "always",
+          });
+        const before = yield* orchestrator.getThreadProjection(threadId);
+        const retried = yield* upgrade("retry");
+        assert.lengthOf(retried.storedEvents, 0);
+        const wake = yield* requests.take.pipe(Effect.timeout("2 seconds"));
+        assert.equal(wake.threadId, threadId);
+        assert.equal(wake.delegatedCompletion?.parentRunId, runId);
+        yield* upgrade("retry");
+        const replayed = yield* requests.take.pipe(Effect.timeout("2 seconds"));
+        assert.equal(replayed.delegatedCompletion?.messageId, wake.delegatedCompletion?.messageId);
+        const extra = yield* TestClock.withLive(
+          requests.take.pipe(Effect.timeoutOption("200 millis")),
+        );
+        assert.equal(extra._tag, "None", "a third continuation request was offered");
+        assert.deepEqual(yield* orchestrator.getThreadProjection(threadId), before);
+        // Later tests recover every open delivery; this one's must not reach their queue.
+        yield* orchestrator.dispatch({
+          type: "delegated_task.completion-delivery.dispose",
+          commandId: CommandId.make("command:wake-upgrade-retry:dispose"),
+          parentThreadId: threadId,
+          taskId,
+        });
+      }),
+    );
+
     it.effect("recovers a reserved delivery without loading conversation history", () =>
       Effect.gen(function* () {
         const orchestrator = yield* Orchestrator.OrchestratorV2;

@@ -8,6 +8,7 @@ import {
 } from "@t3tools/contracts/baseSchemas";
 import { ModelSelection } from "@t3tools/contracts/modelSelection";
 import {
+  isDecidedDelegatedTaskDelivery,
   isOrchestrationV2WorkActive,
   type OrchestrationV2AppThread,
   OrchestrationV2DomainEvent,
@@ -155,15 +156,12 @@ export const delegatedTaskWillWake = (records: {
   records.thread.deletedAt === null &&
   records.subagents.some((task) => {
     const run = records.runs.find((candidate) => candidate.id === task.runId);
-    const delivery = task.completionDelivery?.state;
     return (
       task.origin === "app_owned" &&
       isOrchestrationV2WorkActive(task.status) &&
       run !== undefined &&
       (run.delegatedCompletion?.disposition ?? "open") === "open" &&
-      delivery !== "acknowledged" &&
-      delivery !== "delivered" &&
-      delivery !== "disposed"
+      !isDecidedDelegatedTaskDelivery(task.completionDelivery)
     );
   });
 
