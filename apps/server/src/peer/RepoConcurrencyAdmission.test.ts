@@ -757,6 +757,24 @@ describe("RepoConcurrencyAdmission.check", () => {
       record: (decision) =>
         Effect.sync(() => void records.push(decision as Record<string, unknown>)),
     });
+  const recordingMainChecks = (
+    responses: string | Readonly<Record<string, string>>,
+    queried: Array<string>,
+  ) =>
+    Layer.mock(ChildProcessSpawner.ChildProcessSpawner)({
+      string: (command) =>
+        Effect.sync(() => {
+          const args = (command._tag === "StandardCommand" ? command.args : []).filter(
+            (arg): arg is string => typeof arg === "string",
+          );
+          const owner = args.find((arg) => arg.startsWith("owner="))?.slice("owner=".length);
+          const name = args.find((arg) => arg.startsWith("name="))?.slice("name=".length);
+          const repoKey =
+            owner !== undefined && name !== undefined ? `github.com/${owner}/${name}` : "unknown";
+          queried.push(repoKey);
+          return typeof responses === "string" ? responses : (responses[repoKey] ?? "PENDING");
+        }),
+    });
   // No T3CODE_IMPLEMENTATION_ADMISSION: the default, shadow mode.
   const defaultModeSettings = (seats: number) =>
     ConfigProvider.layer(
@@ -1066,9 +1084,7 @@ describe("RepoConcurrencyAdmission.check", () => {
         const idle = ThreadId.make("thread:no-change");
         const reviewer = ThreadId.make("thread:reviewer");
         const person = ThreadId.make("thread:person");
-        const redMain = Layer.mock(ChildProcessSpawner.ChildProcessSpawner)({
-          string: () => Effect.succeed("FAILURE"),
-        });
+        const queried: Array<string> = [];
         const layer = makeAdmissionLayer({
           threads: new Map([
             [sentBack, gateThread],
@@ -1076,7 +1092,11 @@ describe("RepoConcurrencyAdmission.check", () => {
           ]),
           inFlight: [sentBack],
           drainSenders: [reviewer],
-        }).pipe(Layer.provide(Layer.merge(gateSettings("enforce", 4), redMain)));
+        }).pipe(
+          Layer.provide(
+            Layer.merge(gateSettings("enforce", 4), recordingMainChecks("FAILURE", queried)),
+          ),
+        );
         const failures = yield* Effect.gen(function* () {
           const admission = yield* RepoConcurrencyAdmission.RepoConcurrencyAdmission;
           const wake = (wakeThreadId: ThreadId, senderThreadIds: ReadonlyArray<ThreadId>) =>
@@ -1090,6 +1110,647 @@ describe("RepoConcurrencyAdmission.check", () => {
           ];
         }).pipe(Effect.provide(layer));
         assert.deepEqual(failures, ["admitted", "main_red", "main_red"]);
+        assert.deepEqual(queried, ["github.com/gigazoro/codeship"]);
+      }),
+  );
+
+  it.effect.each([
+    {
+      mode: "enforce",
+      checks: "FAILURE",
+      health: "red",
+      queriedWhileFull: ["github.com/gigazoro/codeship"],
+      whileFull: {
+        allowed: false,
+        gateFailure: "main_red",
+        journalGate: "main_red",
+        journalHealth: "red",
+        wouldAdmit: false,
+      },
+      afterFree: {
+        allowed: false,
+        gateFailure: "main_red",
+        journalGate: "main_red",
+        journalHealth: "red",
+        wouldAdmit: false,
+      },
+    },
+    {
+      mode: "enforce",
+      checks: "SUCCESS",
+      health: "green",
+      queriedWhileFull: ["github.com/gigazoro/codeship"],
+      whileFull: {
+        allowed: false,
+        gateFailure: "machine_full",
+        journalGate: "machine_full",
+        journalHealth: "green",
+        wouldAdmit: false,
+      },
+      afterFree: {
+        allowed: true,
+        gateFailure: undefined,
+        journalGate: null,
+        journalHealth: "green",
+        wouldAdmit: true,
+      },
+    },
+    {
+      mode: "enforce",
+      checks: "PENDING",
+      health: "unknown",
+      queriedWhileFull: ["github.com/gigazoro/codeship"],
+      whileFull: {
+        allowed: false,
+        gateFailure: "machine_full",
+        journalGate: "machine_full",
+        journalHealth: "unknown",
+        wouldAdmit: false,
+      },
+      afterFree: {
+        allowed: true,
+        gateFailure: undefined,
+        journalGate: null,
+        journalHealth: "unknown",
+        wouldAdmit: true,
+      },
+    },
+    {
+      mode: "shadow",
+      checks: "FAILURE",
+      health: "red",
+      queriedWhileFull: [],
+      whileFull: {
+        allowed: false,
+        gateFailure: "machine_full",
+        journalGate: "machine_full",
+        journalHealth: undefined,
+        wouldAdmit: false,
+      },
+      afterFree: {
+        allowed: true,
+        gateFailure: undefined,
+        journalGate: "main_red",
+        journalHealth: "red",
+        wouldAdmit: false,
+      },
+    },
+    {
+      mode: "shadow",
+      checks: "SUCCESS",
+      health: "green",
+      queriedWhileFull: [],
+      whileFull: {
+        allowed: false,
+        gateFailure: "machine_full",
+        journalGate: "machine_full",
+        journalHealth: undefined,
+        wouldAdmit: false,
+      },
+      afterFree: {
+        allowed: true,
+        gateFailure: undefined,
+        journalGate: null,
+        journalHealth: "green",
+        wouldAdmit: true,
+      },
+    },
+    {
+      mode: "shadow",
+      checks: "PENDING",
+      health: "unknown",
+      queriedWhileFull: [],
+      whileFull: {
+        allowed: false,
+        gateFailure: "machine_full",
+        journalGate: "machine_full",
+        journalHealth: undefined,
+        wouldAdmit: false,
+      },
+      afterFree: {
+        allowed: true,
+        gateFailure: undefined,
+        journalGate: null,
+        journalHealth: "unknown",
+        wouldAdmit: true,
+      },
+    },
+  ] as const)(
+    "in $mode admission with $health main, full-host and released-seat decisions and journal entries match the mode",
+    ({ mode, checks, queriedWhileFull: expectedQueriedWhileFull, whileFull, afterFree }) =>
+      Effect.gen(function* () {
+        const queried: Array<string> = [];
+        const records: Array<Record<string, unknown>> = [];
+        const layer = makeAdmissionLayer({}).pipe(
+          Layer.provide(Layer.merge(gateSettings(mode, 1), recordingMainChecks(checks, queried))),
+          Layer.provide(recordingJournal(records)),
+        );
+        const outcome = yield* Effect.gen(function* () {
+          const admission = yield* RepoConcurrencyAdmission.RepoConcurrencyAdmission;
+          const scratch = { projectId: NONGIT_PROJECT_ID };
+          const fullResult = yield* admission.withReservation(scratch, () =>
+            Effect.gen(function* () {
+              const journaled = records.length;
+              const decision = yield* admission.check({ projectId: TARGET_PROJECT_ID });
+              return {
+                queriedWhileFull: [...queried],
+                decision,
+                record: records[journaled],
+              };
+            }),
+          );
+          const freeJournaled = records.length;
+          const freeDecision = yield* admission.check({ projectId: TARGET_PROJECT_ID });
+          const freeRecord = records[freeJournaled];
+          return {
+            queriedWhileFull: fullResult.admitted ? fullResult.value.queriedWhileFull : ["error"],
+            whileFull: fullResult.admitted
+              ? {
+                  allowed: fullResult.value.decision.allowed,
+                  gateFailure: fullResult.value.decision.gateFailure,
+                  journalGate: fullResult.value.record?.gateFailure,
+                  journalHealth: fullResult.value.record?.mainHealth,
+                  wouldAdmit: fullResult.value.record?.wouldAdmit,
+                }
+              : "not admitted",
+            afterFree: {
+              allowed: freeDecision.allowed,
+              gateFailure: freeDecision.gateFailure,
+              journalGate: freeRecord?.gateFailure,
+              journalHealth: freeRecord?.mainHealth,
+              wouldAdmit: freeRecord?.wouldAdmit,
+            },
+          };
+        }).pipe(Effect.provide(layer));
+        assert.deepEqual(outcome, {
+          queriedWhileFull: [...expectedQueriedWhileFull],
+          whileFull,
+          afterFree,
+        });
+      }),
+  );
+
+  it.effect.each([
+    {
+      mode: "enforce",
+      checks: "FAILURE",
+      start: { gateFailure: "main_red", reservedForDrain: undefined },
+      journalHealth: "red",
+      queriedForStart: ["github.com/gigazoro/codeship"],
+      reason: "red checks on main",
+    },
+    {
+      mode: "enforce",
+      checks: "SUCCESS",
+      start: { gateFailure: "machine_full", reservedForDrain: 1 },
+      journalHealth: "green",
+      queriedForStart: ["github.com/gigazoro/codeship"],
+      reason: "a seat reserved for a scheduled drain",
+    },
+    {
+      mode: "enforce",
+      checks: "PENDING",
+      start: { gateFailure: "machine_full", reservedForDrain: 1 },
+      journalHealth: "unknown",
+      queriedForStart: ["github.com/gigazoro/codeship"],
+      reason: "a seat reserved for a scheduled drain",
+    },
+    {
+      mode: "shadow",
+      checks: "FAILURE",
+      start: { gateFailure: "machine_full", reservedForDrain: 1 },
+      journalHealth: undefined,
+      queriedForStart: [],
+      reason: "a seat reserved for a scheduled drain",
+    },
+  ] as const)(
+    "in $mode admission, with the last seat reserved for a waiting drain and checks on main at $checks, a start reports $reason and the drain is admitted",
+    ({ mode, checks, start: expectedStart, journalHealth, queriedForStart, reason }) =>
+      Effect.gen(function* () {
+        const queried: Array<string> = [];
+        const records: Array<Record<string, unknown>> = [];
+        const layer = makeAdmissionLayer({}).pipe(
+          Layer.provide(Layer.merge(gateSettings(mode, 1), recordingMainChecks(checks, queried))),
+          Layer.provide(recordingJournal(records)),
+        );
+        const reasonOf = (message: string) =>
+          message.startsWith("Checks on main are red")
+            ? "red checks on main"
+            : message.includes("One more is reserved for a scheduled drain")
+              ? "a seat reserved for a scheduled drain"
+              : message;
+        const outcome = yield* Effect.gen(function* () {
+          const admission = yield* RepoConcurrencyAdmission.RepoConcurrencyAdmission;
+          const scratch = { projectId: NONGIT_PROJECT_ID };
+          const drain = {
+            projectId: TARGET_PROJECT_ID,
+            scheduledPurpose: "drain",
+            drainTaskId: ScheduledTaskId.make("reviewer"),
+          } as const;
+          // A start without a repository takes the only seat; the drain refused beside it waits.
+          const whileScratchRuns = yield* admission.withReservation(scratch, () =>
+            Effect.all([admission.check(scratch), admission.check(drain)]),
+          );
+          // Neither a repository-less start nor a drain probes main on a full machine.
+          const queriedForFastPath = [...queried];
+          const journaled = records.length;
+          const start = yield* admission.check({ projectId: TARGET_PROJECT_ID });
+          const queriedAfterStart = [...queried];
+          const startRecord = records[journaled];
+          const drainAfter = yield* admission.check(drain);
+          return {
+            whileScratchRuns: whileScratchRuns.admitted
+              ? whileScratchRuns.value.map((decision) => decision.gateFailure)
+              : "not admitted",
+            queriedForFastPath,
+            queriedAfterStart,
+            start: {
+              gateFailure: start.gateFailure,
+              reservedForDrain: start.reservedForDrain,
+            },
+            journal: {
+              gateFailure: startRecord?.gateFailure,
+              mainHealth: startRecord?.mainHealth,
+              reservedForDrain: startRecord?.reservedForDrain,
+            },
+            reason: reasonOf(RepoConcurrencyAdmission.formatRepoConcurrencyFailure(start).message),
+            drainAdmitted: drainAfter.allowed,
+          };
+        }).pipe(Effect.provide(layer));
+        assert.deepEqual(outcome, {
+          whileScratchRuns: ["machine_full", "machine_full"],
+          queriedForFastPath: [],
+          queriedAfterStart: [...queriedForStart],
+          start: expectedStart,
+          journal: {
+            gateFailure: expectedStart.gateFailure,
+            mainHealth: journalHealth,
+            reservedForDrain: expectedStart.reservedForDrain,
+          },
+          reason,
+          drainAdmitted: true,
+        });
+      }),
+  );
+
+  it.effect.each([
+    {
+      label: "local reviewer waking an in-flight change",
+      target: "inFlight",
+      sender: "localReviewer",
+      queriedWhileFull: [],
+      whileFull: { allowed: false, gateFailure: "machine_full", journalHealth: undefined },
+      afterFree: { allowed: true, gateFailure: undefined },
+    },
+    {
+      label: "linked reviewer waking an in-flight change",
+      target: "inFlight",
+      sender: "linkedReviewer",
+      queriedWhileFull: [],
+      whileFull: { allowed: false, gateFailure: "machine_full", journalHealth: undefined },
+      afterFree: { allowed: true, gateFailure: undefined },
+    },
+    {
+      label: "local reviewer waking an idle change",
+      target: "idle",
+      sender: "localReviewer",
+      queriedWhileFull: ["github.com/gigazoro/codeship"],
+      whileFull: { allowed: false, gateFailure: "main_red", journalHealth: "red" },
+      afterFree: { allowed: false, gateFailure: "main_red" },
+    },
+    {
+      label: "linked reviewer waking an idle change",
+      target: "idle",
+      sender: "linkedReviewer",
+      queriedWhileFull: ["github.com/gigazoro/codeship"],
+      whileFull: { allowed: false, gateFailure: "main_red", journalHealth: "red" },
+      afterFree: { allowed: false, gateFailure: "main_red" },
+    },
+    {
+      label: "ordinary sender waking an in-flight change",
+      target: "inFlight",
+      sender: "ordinary",
+      queriedWhileFull: ["github.com/gigazoro/codeship"],
+      whileFull: { allowed: false, gateFailure: "main_red", journalHealth: "red" },
+      afterFree: { allowed: false, gateFailure: "main_red" },
+    },
+  ] as const)(
+    "on a full host with red main in enforce mode, $label skips probing main only when draining",
+    ({ target, sender, queriedWhileFull: expectedQueriedWhileFull, whileFull, afterFree }) =>
+      Effect.gen(function* () {
+        const sentBack = ThreadId.make("thread:sent-back-full");
+        const idle = ThreadId.make("thread:idle-full");
+        const reviewer = ThreadId.make("thread:reviewer-full");
+        const person = ThreadId.make("thread:person-full");
+        const queried: Array<string> = [];
+        const records: Array<Record<string, unknown>> = [];
+        const layer = makeAdmissionLayer({
+          threads: new Map([
+            [sentBack, gateThread],
+            [idle, gateThread],
+          ]),
+          inFlight: [sentBack],
+          drainSenders: [reviewer],
+        }).pipe(
+          Layer.provide(
+            Layer.merge(gateSettings("enforce", 1), recordingMainChecks("FAILURE", queried)),
+          ),
+          Layer.provide(recordingJournal(records)),
+        );
+        const wakeInput = {
+          projectId: TARGET_PROJECT_ID,
+          wakeThreadId: target === "inFlight" ? sentBack : idle,
+          ...(sender === "linkedReviewer"
+            ? { linkedSenderDrains: true as const }
+            : { senderThreadIds: [sender === "localReviewer" ? reviewer : person] }),
+        };
+        const outcome = yield* Effect.gen(function* () {
+          const admission = yield* RepoConcurrencyAdmission.RepoConcurrencyAdmission;
+          const fullResult = yield* admission.withReservation(
+            { projectId: NONGIT_PROJECT_ID },
+            () =>
+              Effect.gen(function* () {
+                const journaled = records.length;
+                const decision = yield* admission.check(wakeInput);
+                return {
+                  queriedWhileFull: [...queried],
+                  decision,
+                  record: records[journaled],
+                };
+              }),
+          );
+          const freeDecision = yield* admission.check(wakeInput);
+          return {
+            queriedWhileFull: fullResult.admitted ? fullResult.value.queriedWhileFull : ["error"],
+            whileFull: fullResult.admitted
+              ? {
+                  allowed: fullResult.value.decision.allowed,
+                  gateFailure: fullResult.value.decision.gateFailure,
+                  journalHealth: fullResult.value.record?.mainHealth,
+                }
+              : "not admitted",
+            afterFree: {
+              allowed: freeDecision.allowed,
+              gateFailure: freeDecision.gateFailure,
+            },
+          };
+        }).pipe(Effect.provide(layer));
+        assert.deepEqual(outcome, {
+          queriedWhileFull: [...expectedQueriedWhileFull],
+          whileFull,
+          afterFree,
+        });
+      }),
+  );
+
+  it.effect.each([
+    {
+      label: "enforce mode on a full host with green command repo and red project root",
+      mode: "enforce",
+      state: "full",
+      rootHealth: "FAILURE",
+      drainingWake: false,
+      expectedQueried: ["github.com/gigazoro/other-repo", "github.com/gigazoro/codeship"],
+      expectedDecision: {
+        allowed: false,
+        gateFailure: "main_red",
+        repoKey: "github.com/gigazoro/codeship",
+        reservedForDrain: undefined,
+      },
+      expectedLastJournal: {
+        repoKey: "github.com/gigazoro/codeship",
+        gateFailure: "main_red",
+        mainHealth: "red",
+        reservedForDrain: undefined,
+        wouldAdmit: false,
+      },
+      expectedJournalEntries: 2,
+    },
+    {
+      label: "enforce mode with last seat reserved for a waiting drain and red project root",
+      mode: "enforce",
+      state: "reserved",
+      rootHealth: "FAILURE",
+      drainingWake: false,
+      expectedQueried: ["github.com/gigazoro/other-repo", "github.com/gigazoro/codeship"],
+      expectedDecision: {
+        allowed: false,
+        gateFailure: "main_red",
+        repoKey: "github.com/gigazoro/codeship",
+        reservedForDrain: undefined,
+      },
+      expectedLastJournal: {
+        repoKey: "github.com/gigazoro/codeship",
+        gateFailure: "main_red",
+        mainHealth: "red",
+        reservedForDrain: undefined,
+        wouldAdmit: false,
+      },
+      expectedJournalEntries: 2,
+    },
+    {
+      label: "enforce mode with a free seat and red project root",
+      mode: "enforce",
+      state: "free",
+      rootHealth: "FAILURE",
+      drainingWake: false,
+      expectedQueried: ["github.com/gigazoro/other-repo", "github.com/gigazoro/codeship"],
+      expectedDecision: {
+        allowed: false,
+        gateFailure: "main_red",
+        repoKey: "github.com/gigazoro/codeship",
+        reservedForDrain: undefined,
+      },
+      expectedLastJournal: {
+        repoKey: "github.com/gigazoro/codeship",
+        gateFailure: "main_red",
+        mainHealth: "red",
+        reservedForDrain: undefined,
+        wouldAdmit: false,
+      },
+      expectedJournalEntries: 2,
+    },
+    {
+      label: "enforce mode with last seat reserved and both repositories green",
+      mode: "enforce",
+      state: "reserved",
+      rootHealth: "SUCCESS",
+      drainingWake: false,
+      expectedQueried: ["github.com/gigazoro/other-repo", "github.com/gigazoro/codeship"],
+      expectedDecision: {
+        allowed: false,
+        gateFailure: "machine_full",
+        repoKey: "github.com/gigazoro/other-repo",
+        reservedForDrain: 1,
+      },
+      expectedLastJournal: {
+        repoKey: "github.com/gigazoro/other-repo",
+        gateFailure: "machine_full",
+        mainHealth: "green",
+        reservedForDrain: 1,
+        wouldAdmit: false,
+      },
+      expectedJournalEntries: 1,
+    },
+    {
+      label: "shadow mode with last seat reserved and red project root skips probing both repos",
+      mode: "shadow",
+      state: "reserved",
+      rootHealth: "FAILURE",
+      drainingWake: false,
+      expectedQueried: [],
+      expectedDecision: {
+        allowed: false,
+        gateFailure: "machine_full",
+        repoKey: "github.com/gigazoro/other-repo",
+        reservedForDrain: 1,
+      },
+      expectedLastJournal: {
+        repoKey: "github.com/gigazoro/other-repo",
+        gateFailure: "machine_full",
+        mainHealth: undefined,
+        reservedForDrain: 1,
+        wouldAdmit: false,
+      },
+      expectedJournalEntries: 1,
+    },
+    {
+      label:
+        "enforce mode on a full host with a reviewer draining an in-flight multi-repo thread skips probing both repos",
+      mode: "enforce",
+      state: "full",
+      rootHealth: "FAILURE",
+      drainingWake: true,
+      expectedQueried: [],
+      expectedDecision: {
+        allowed: false,
+        gateFailure: "machine_full",
+        repoKey: "github.com/gigazoro/other-repo",
+        reservedForDrain: undefined,
+      },
+      expectedLastJournal: {
+        repoKey: "github.com/gigazoro/other-repo",
+        gateFailure: "machine_full",
+        mainHealth: undefined,
+        reservedForDrain: undefined,
+        wouldAdmit: false,
+      },
+      expectedJournalEntries: 1,
+    },
+  ] as const)(
+    "multi-repository admission: $label",
+    ({
+      mode,
+      state,
+      rootHealth,
+      drainingWake,
+      expectedQueried,
+      expectedDecision,
+      expectedLastJournal,
+      expectedJournalEntries,
+    }) =>
+      Effect.gen(function* () {
+        const passiveRootId = ThreadId.make("thread:passive-multi-repo");
+        const reviewerId = ThreadId.make("thread:reviewer-multi-repo");
+        const passiveRoot = {
+          id: passiveRootId,
+          projectId: TARGET_PROJECT_ID,
+          worktreePath: null,
+          interactionMode: "plan",
+          archivedAt: null,
+        } as unknown as OrchestrationV2AppThread;
+        const queried: Array<string> = [];
+        const records: Array<Record<string, unknown>> = [];
+        const healthByRepo = {
+          "github.com/gigazoro/other-repo": "SUCCESS",
+          "github.com/gigazoro/codeship": rootHealth,
+        } as const;
+        const layer = makeAdmissionLayer({
+          threads: new Map([[passiveRootId, passiveRoot]]),
+          openCommands: [
+            {
+              parentThreadId: passiveRootId,
+              taskId: NodeId.make("node:open-other-repo"),
+              threadTitle: "Passive root",
+              threadClosed: null,
+              label: null,
+              command: "sleep 1",
+              cwd: `/workspace/${OTHER_PROJECT_ID}`,
+            },
+          ],
+          ...(drainingWake ? { inFlight: [passiveRootId], drainSenders: [reviewerId] } : {}),
+        }).pipe(
+          Layer.provide(
+            Layer.merge(gateSettings(mode, 1), recordingMainChecks(healthByRepo, queried)),
+          ),
+          Layer.provide(recordingJournal(records)),
+        );
+        const checkInput = {
+          projectId: TARGET_PROJECT_ID,
+          wakeThreadId: passiveRootId,
+          wakeLeavesPassiveIntent: true as const,
+          ...(drainingWake ? { senderThreadIds: [reviewerId] } : {}),
+        };
+        const outcome = yield* Effect.gen(function* () {
+          const admission = yield* RepoConcurrencyAdmission.RepoConcurrencyAdmission;
+          const scratch = { projectId: NONGIT_PROJECT_ID };
+          const drain = {
+            projectId: TARGET_PROJECT_ID,
+            scheduledPurpose: "drain",
+            drainTaskId: ScheduledTaskId.make("reviewer-multi-repo"),
+          } as const;
+          let decision: RepoConcurrencyAdmission.RepoConcurrencyDecision;
+          let newRecords: ReadonlyArray<Record<string, unknown>>;
+          let drainAdmittedAfter: boolean | undefined;
+          if (state === "full") {
+            let journalBefore = 0;
+            const inside = yield* admission.withReservation(scratch, () =>
+              Effect.gen(function* () {
+                journalBefore = records.length;
+                return yield* admission.check(checkInput);
+              }),
+            );
+            assert.isTrue(inside.admitted);
+            decision = inside.value;
+            newRecords = records.slice(journalBefore);
+          } else if (state === "reserved") {
+            yield* admission.withReservation(scratch, () => admission.check(drain));
+            const journalBefore = records.length;
+            decision = yield* admission.check(checkInput);
+            newRecords = records.slice(journalBefore);
+            drainAdmittedAfter = (yield* admission.check(drain)).allowed;
+          } else {
+            const journalBefore = records.length;
+            decision = yield* admission.check(checkInput);
+            newRecords = records.slice(journalBefore);
+          }
+          const lastRecord = newRecords.at(-1);
+          return {
+            queried: [...queried],
+            decision: {
+              allowed: decision.allowed,
+              gateFailure: decision.gateFailure,
+              repoKey: decision.repoKey,
+              reservedForDrain: decision.reservedForDrain,
+            },
+            lastJournal: {
+              repoKey: lastRecord?.repoKey,
+              gateFailure: lastRecord?.gateFailure,
+              mainHealth: lastRecord?.mainHealth,
+              reservedForDrain: lastRecord?.reservedForDrain,
+              wouldAdmit: lastRecord?.wouldAdmit,
+            },
+            journalEntries: newRecords.length,
+            ...(state === "reserved" ? { drainAdmittedAfter } : {}),
+          };
+        }).pipe(Effect.provide(layer));
+        assert.deepEqual(outcome, {
+          queried: [...expectedQueried],
+          decision: expectedDecision,
+          lastJournal: expectedLastJournal,
+          journalEntries: expectedJournalEntries,
+          ...(state === "reserved" ? { drainAdmittedAfter: true } : {}),
+        });
       }),
   );
 
