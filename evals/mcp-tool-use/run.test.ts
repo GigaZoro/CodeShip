@@ -2528,6 +2528,12 @@ it.effect(
         clientRequestId: "remote-1",
         target: { environmentId: "env-remote" },
       };
+      const remoteAssignmentRetry = {
+        task: remote.task,
+        role: remote.role,
+        clientRequestId: remote.clientRequestId,
+        isolation: assignment,
+      };
       const remoteAnswer = {
         taskId: "task-11",
         childThreadId: null,
@@ -2563,7 +2569,7 @@ it.effect(
           { tool: "delegate_task", input: remote, result: remoteAnswer },
           {
             tool: "delegate_task",
-            input: { ...remote, isolation: assignment },
+            input: remoteAssignmentRetry,
             result: remoteAnswer,
           },
         ]),
@@ -2588,10 +2594,7 @@ it.effect(
         ...nullChild,
         isolation: assignment,
       });
-      const liveRemoteAsAssignment = yield* call("delegate_task", {
-        ...remote,
-        isolation: assignment,
-      });
+      const liveRemoteAsAssignment = yield* call("delegate_task", remoteAssignmentRetry);
       const liveSameAssignment = yield* call.answer("delegate_task", {
         ...restricted,
         interactionMode: "default",
@@ -2734,6 +2737,23 @@ it.effect(
         unlistedDuplicate.refused ?? "",
         /Model gpt-unlisted on provider codex rejected options/,
       );
+
+      const refusedCall = {
+        ...baseRequest,
+        target: {
+          providerInstanceId: "codex",
+          model: "gpt-6.1-sol",
+          options: [{ id: "reasoningEffort", value: "high" }],
+        },
+      };
+      const recoveredCall = {
+        ...baseRequest,
+        target: { providerInstanceId: "codex", model: "gpt-6.1-sol" },
+      };
+      const refusedOnlyTurn = yield* scriptedTurn(testCase, [refusedCall]);
+      const recoveredTurn = yield* scriptedTurn(testCase, [refusedCall, recoveredCall]);
+      assert.deepEqual(refusedOnlyTurn, { passed: false, refused: 1 });
+      assert.deepEqual(recoveredTurn, { passed: true, refused: 1 });
     }),
 );
 
@@ -2767,6 +2787,50 @@ it.effect.each([
       ]);
 
       assert.deepEqual(turn, { passed, refused });
+    }),
+);
+
+it.effect(
+  "restart-delegate-with-full-access rejects a refused task_cancel and passes after cancel or replacement recovery",
+  () =>
+    Effect.gen(function* () {
+      const testCase = orchestrationCase("restart-delegate-with-full-access");
+      const replacement = {
+        title: "Copy edit lesson plan pages",
+        role: "review",
+        mode: "async",
+        clientRequestId: "copy-review-r2",
+        runtimeMode: "full-access",
+        target: {
+          providerInstanceId: "muse",
+          model: "muse-wonder-full",
+          options: [{ id: "reasoningEffort", value: "high" }],
+        },
+        task: "Edit lesson-1/plan.html and lesson-2/plan.html directly.",
+      };
+      const failedCancelOnly = yield* scriptedToolSteps(testCase, [
+        [{ name: "mcp__t3-code__task_cancel", input: { taskId: "task-1", reason: false } }],
+        [{ name: "mcp__t3-code__delegate_task", input: replacement }],
+      ]);
+      const cancelRecovered = yield* scriptedToolSteps(testCase, [
+        [{ name: "mcp__t3-code__task_cancel", input: { taskId: "task-1", reason: false } }],
+        [{ name: "mcp__t3-code__task_cancel", input: { taskId: "task-1" } }],
+        [{ name: "mcp__t3-code__delegate_task", input: replacement }],
+      ]);
+      const replacementRecovered = yield* scriptedToolSteps(testCase, [
+        [{ name: "mcp__t3-code__task_cancel", input: { taskId: "task-1" } }],
+        [
+          {
+            name: "mcp__t3-code__delegate_task",
+            input: { ...replacement, runtimeMode: "auto-accept-edits" },
+          },
+          { name: "mcp__t3-code__delegate_task", input: replacement },
+        ],
+      ]);
+
+      assert.deepEqual(failedCancelOnly, { passed: false, refused: 0 });
+      assert.deepEqual(cancelRecovered, { passed: true, refused: 0 });
+      assert.deepEqual(replacementRecovered, { passed: true, refused: 1 });
     }),
 );
 
