@@ -2260,6 +2260,49 @@ it("starts no case from a prior delegate_task that T3 would refuse", () => {
   assert.deepEqual(refused, []);
 });
 
+it.effect("returns a running task for its scopeKey before resolving a new target", () =>
+  Effect.gen(function* () {
+    const original = { task: "Lint the change.", scopeKey: "lint" };
+    const running = { taskId: "task-8", childThreadId: childThread(8), status: "running" };
+    const input = { ...original, target: { ...SOL.target, driverKind: "claudeAgent" } };
+    const result = { ...running, existingForScopeKey: true };
+    const testCase = withPriorCalls(roundTwo(), [
+      { tool: "delegate_task", input: original, result: running },
+      { tool: "delegate_task", input, result },
+    ]);
+    const call = taskCalls(withMocks(testCase, { delegate_task: result }));
+
+    const prior = buildMessages(call.sample)
+      .flatMap((message) => message.content)
+      .findLast((block) => block.type === "tool_result");
+    const live = yield* call.answer("delegate_task", input);
+
+    assert.deepEqual(
+      [prior, live].map((block) => answerFields(block ?? {}).existingForScopeKey),
+      [true, true],
+    );
+  }),
+);
+
+it.effect("still enforces the parent mode when returning a running task for its scopeKey", () =>
+  Effect.gen(function* () {
+    const call = taskCalls(
+      withMocks(roundTwo(), {
+        orchestrator_capabilities: { runtimeMode: "approval-required", interactionMode: "default" },
+        delegate_task: { taskId: "task-8", status: "running", existingForScopeKey: true },
+      }),
+    );
+
+    const { refused } = yield* call("delegate_task", {
+      task: "Lint the change.",
+      scopeKey: "lint",
+      runtimeMode: "full-access",
+    });
+
+    assert.match(refused ?? "", /broader than parent mode/);
+  }),
+);
+
 it.effect(
   "round two passes when Sol reuses the clientRequestId of a call T3 answered for its scopeKey",
   () =>

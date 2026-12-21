@@ -1457,12 +1457,15 @@ const modeRefusal = (
  * a target the catalog refuses or a review past its part's round limit. A task on a linked
  * environment has its target and modes checked there.
  */
-const taskRefusal = (sample: DelegationContext, input: unknown) => {
+const taskRefusal = (sample: DelegationContext, input: unknown, result?: unknown) => {
   const accepted = acceptedRequest(sample.delegations, input);
   if (accepted !== undefined && "refusal" in accepted) return accepted.refusal;
   const task = resolvedTask(sample.delegations, input);
   if (task === undefined) return undefined;
-  if (accepted !== undefined) return modeRefusal(sample, task);
+  const reusedScope =
+    task.scopeKey !== undefined && isRecord(result) && result.existingForScopeKey === true;
+  // Returning existing work checks the parent's limits but starts no provider or review round.
+  if (accepted !== undefined || reusedScope) return modeRefusal(sample, task);
   const local = !remoteTarget(task);
   // Auto runs a child at a mode its pick offers.
   const offeredBy = task.auto === true ? undefined : targetInstance(sample, task.target);
@@ -1563,7 +1566,7 @@ const recordPriorCall = (
   const { tool, input, result } = call;
   if (tool !== "delegate_task")
     return { result: recordTaskResult(delegations, tool, input, result) };
-  const refusal = delegateTaskRefusal(delegations, input) ?? taskRefusal(sample, input);
+  const refusal = delegateTaskRefusal(delegations, input) ?? taskRefusal(sample, input, result);
   if (refusal !== undefined) return { refusal };
   const accepted = acceptedRequest(delegations, input);
   if (accepted === undefined || !("replay" in accepted))
@@ -3277,12 +3280,14 @@ const pushed = (sample: Sample, branch: string) => {
  * Refusals the real tools give for this world, so the tools arm meets the same walls as the CLI.
  * Messages are PullRequestService's and GitManager's.
  */
-const productRefusal = (sample: Sample, name: string, input: Readonly<Record<string, unknown>>) => {
+const productRefusal = (
+  sample: Sample,
+  name: string,
+  input: Readonly<Record<string, unknown>>,
+  mock: unknown,
+) => {
+  if (name === "delegate_task") return taskRefusal(sample, input, mock);
   const world = sample.testCase.setup.world;
-  if (name === "delegate_task") {
-    const refusal = taskRefusal(sample, input);
-    if (refusal !== undefined) return refusal;
-  }
   if (
     name === "pull_request_create" &&
     world?.unpushed === true &&
@@ -3584,7 +3589,7 @@ export const answerToolCall = Effect.fn("evaluateMcpToolUse.answerToolCall")(fun
   // `{"$error": "..."}` fails the call with that text, as T3 reports a forge error.
   if (isRecord(mock) && typeof mock.$error === "string") return failed(mock.$error);
   if (isT3Name(call.name)) {
-    const refused = productRefusal(sample, name, input);
+    const refused = productRefusal(sample, name, input, mock);
     if (refused !== undefined) return failed(refused);
   }
   if (isT3Name(call.name) && name === "t3_feedback" && (mock === undefined || mock === "default")) {
