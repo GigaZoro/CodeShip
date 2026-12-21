@@ -9,7 +9,7 @@ export type SettleGateUnmergedWork =
 
 type SettleGateReceipt = Pick<
   OrchestratorMcpCommandReceipt,
-  "command" | "status" | "exitCode" | "assertionOutcome"
+  "command" | "status" | "exitCode" | "assertionOutcome" | "pipefail"
 >;
 
 export interface SettleGateInput {
@@ -77,7 +77,7 @@ export function settleRefusals(input: SettleGateInput): ReadonlyArray<string> {
       reasons.push(
         `The newest check or test receipt did not pass, and an older pass does not cover it: ${shown(newest)}.`,
       );
-    } else if (!provesCheckPassed(newest.command)) {
+    } else if (!provesCheckPassed(newest.command, { pipefail: newest.pipefail === true })) {
       reasons.push(
         `The newest receipt shows exit 0 for the shell command, but the check could have been skipped or its failure hidden: ${shown(newest)}. Run the check on its own with t3_command_run; its result already carries the output tail and log path, so it needs no \`| tail\` or exit-code wrapper.`,
       );

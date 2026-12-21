@@ -4,7 +4,12 @@ import { describe, expect, it } from "@effect/vitest";
 
 import { settleRefusals } from "./settleGate.ts";
 
-const passed = { command: "vp run check:changed", status: "exited", exitCode: 0 } as const;
+const passed = {
+  command: "vp run check:changed",
+  status: "exited",
+  exitCode: 0,
+  pipefail: null,
+} as const;
 const landed = { unmergedCommitCount: 0, changedFileCount: 0 };
 
 describe("settleRefusals", () => {
@@ -102,7 +107,7 @@ describe("settleRefusals", () => {
       "a failed unrelated command after a pass",
       {
         unmergedWork: landed,
-        receipts: [{ command: "ls nope", status: "exited", exitCode: 2 }, passed],
+        receipts: [{ command: "ls nope", status: "exited", exitCode: 2, pipefail: null }, passed],
       },
       0,
     ],
@@ -121,8 +126,13 @@ describe("settleRefusals", () => {
       {
         unmergedWork: landed,
         receipts: [
-          { command: "pnpm exec vp test run a.test.ts", status: "exited", exitCode: 0 },
-          { command: "npx vitest run a.test.ts", status: "exited", exitCode: 1 },
+          {
+            command: "pnpm exec vp test run a.test.ts",
+            status: "exited",
+            exitCode: 0,
+            pipefail: null,
+          },
+          { command: "npx vitest run a.test.ts", status: "exited", exitCode: 1, pipefail: null },
         ],
       },
       0,
@@ -284,7 +294,7 @@ describe("settleRefusals", () => {
     const [reason] = settleRefusals({
       codeOutcome: true,
       unmergedWork: landed,
-      receipts: [{ command, status: "exited", exitCode: 1 }, passed],
+      receipts: [{ ...passed, command, exitCode: 1 }, passed],
     });
     expect(reason).toContain(command);
   });
@@ -306,8 +316,23 @@ describe("settleRefusals", () => {
     String.raw`printf 'vp test\n'`,
     'rm -rf "$ROOT/node_modules/vitest"',
   ])("does not take a command that only names a check for one: %s", (command) => {
-    const receipts = [{ command, status: "exited", exitCode: 1 } as const, passed];
+    const receipts = [{ ...passed, command, exitCode: 1 }, passed];
     expect(settleRefusals({ codeOutcome: true, unmergedWork: landed, receipts })).toEqual([]);
+  });
+
+  it.each([
+    ["vp test run a.test.ts | tail -5", true, 0],
+    ["vp test run a.test.ts | tail -5", false, 1],
+    ["set +o pipefail; vp test run a.test.ts | tail -5", true, 1],
+    ["vp test run a.test.ts; echo done", true, 1],
+  ])("judges `%s` by the pipefail its runner recorded (%s)", (command, pipefail, refusals) => {
+    expect(
+      settleRefusals({
+        codeOutcome: true,
+        unmergedWork: landed,
+        receipts: [{ ...passed, command, pipefail }],
+      }),
+    ).toHaveLength(refusals);
   });
 
   it("names each receipt it saw and why none counted when no check ran", () => {
@@ -315,8 +340,13 @@ describe("settleRefusals", () => {
       codeOutcome: true,
       unmergedWork: landed,
       receipts: [
-        { command: "node tools/context-budget.mjs", status: "exited", exitCode: 0 },
-        { command: "node tools/delivery-dispatch.mjs plan", status: "exited", exitCode: 0 },
+        { command: "node tools/context-budget.mjs", status: "exited", exitCode: 0, pipefail: null },
+        {
+          command: "node tools/delivery-dispatch.mjs plan",
+          status: "exited",
+          exitCode: 0,
+          pipefail: null,
+        },
       ],
     });
     expect(reason).toContain(
@@ -325,7 +355,7 @@ describe("settleRefusals", () => {
   });
 
   it("says a thread with no receipts has none, and bounds a long receipt list", () => {
-    const other = { command: "ls", status: "exited", exitCode: 0 } as const;
+    const other = { command: "ls", status: "exited", exitCode: 0, pipefail: null } as const;
     const [none] = settleRefusals({ codeOutcome: true, unmergedWork: landed, receipts: [] });
     const [many] = settleRefusals({
       codeOutcome: true,
@@ -343,7 +373,14 @@ describe("settleRefusals", () => {
       settleRefusals({
         codeOutcome: false,
         unmergedWork: landed,
-        receipts: [{ command: "node tools/context-budget.mjs", status: "exited", exitCode: 0 }],
+        receipts: [
+          {
+            command: "node tools/context-budget.mjs",
+            status: "exited",
+            exitCode: 0,
+            pipefail: null,
+          },
+        ],
       }),
     ).toEqual([]);
   });

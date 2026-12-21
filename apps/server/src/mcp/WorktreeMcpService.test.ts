@@ -505,6 +505,7 @@ describe("t3_worktree_handoff", () => {
       expect(error.message).toContain("feature/taken");
       expect(error.message).toContain("already exists");
       expect(error.message).toContain("/elsewhere/checkout");
+      expect(error.message).toContain("no other chat owns");
       expect(harness.createWorktree).not.toHaveBeenCalled();
       expect(harness.fetchWorktreeBaseCommit).not.toHaveBeenCalled();
     });
