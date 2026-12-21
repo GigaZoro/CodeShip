@@ -2870,10 +2870,10 @@ const make = Effect.gen(function* () {
     source: TaskResultRead,
   ) {
     const resultFingerprint = terminalTaskResultFingerprint(task);
-    if (resultFingerprint === null) return false;
+    if (resultFingerprint === null) return;
     const observingRun = taskResultReader(scope.thread, parent);
     if (observingRun?.id !== reader.id || observingRun.activeAttemptId !== reader.activeAttemptId)
-      return false;
+      return;
     const logObservationError = (
       error: Effect.Error<ReturnType<typeof threadManagement.dispatch>>,
     ) =>
@@ -2885,7 +2885,7 @@ const make = Effect.gen(function* () {
         cause: error,
       });
     const state = task.completionDelivery?.state;
-    if (state === "disposed" && source === "implicit") return true;
+    if (state === "disposed" && source === "implicit") return;
     const refresh = state === "acknowledged" || state === "disposed";
     let runsForRefresh: ReadonlyArray<OrchestrationV2Run> = parent.runs;
     const previousObserverRunId = task.completionDelivery?.observedByRunId;
@@ -2902,7 +2902,7 @@ const make = Effect.gen(function* () {
       }
     }
     if (refresh && !canRefreshDelegatedTaskObservation(task, runsForRefresh, observingRun)) {
-      return true;
+      return;
     }
     const dispatch = threadManagement.dispatch({
       type: "delegated_task.completion-delivery.observe",
@@ -2921,7 +2921,7 @@ const make = Effect.gen(function* () {
     });
     if (refresh) {
       yield* dispatch.pipe(Effect.catch(logObservationError));
-      return true;
+      return;
     }
     yield* dispatch.pipe(
       Effect.mapError((error) =>
@@ -2931,7 +2931,6 @@ const make = Effect.gen(function* () {
         ),
       ),
     );
-    return true;
   });
 
   const readTask = Effect.fn("OrchestratorMcpService.readTask")(function* (
@@ -2939,15 +2938,14 @@ const make = Effect.gen(function* () {
     taskId: NodeId,
     waitTimedOut = false,
     delivery?: "task-status" | TaskResultReader,
-    deliverySettled?: Ref.Ref<boolean>,
   ): Effect.fn.Return<OrchestratorMcpDelegateTaskResult, OrchestratorMcpFailure> {
     yield* requireCapability(scope);
     const source: TaskResultRead = delivery === "task-status" ? "task-status" : "implicit";
-    const observe = Effect.fn("OrchestratorMcpService.observeIfTerminal")(function* (
+    const observeIfTerminal = Effect.fn("OrchestratorMcpService.observeIfTerminal")(function* (
       currentTask: OrchestrationV2Subagent,
       returned: Pick<OrchestratorMcpDelegateTaskResult, "status" | "summary">,
     ) {
-      if (delivery === undefined || !isTerminalTaskStatus(returned.status)) return false;
+      if (delivery === undefined || !isTerminalTaskStatus(returned.status)) return;
       // A row read before its child settled has no result yet, so it is read again. Only the
       // result and status this read returned are acknowledged: a newer run that settled in
       // between, even with the same text, would otherwise count as delivered unseen.
@@ -2963,24 +2961,14 @@ const make = Effect.gen(function* () {
         observedTask.result !== returned.summary ||
         observedTask.status !== returned.status
       )
-        return false;
-      if (observedTask.completionDelivery?.state === "disposed" && source === "implicit")
-        return true;
+        return;
+      if (observedTask.completionDelivery?.state === "disposed" && source === "implicit") return;
       const parentProjection = yield* loadCallerRecords(scope.thread.threadId, ["runs"]);
       const reader =
         delivery === "task-status" ? taskResultReader(scope.thread, parentProjection) : delivery;
-      if (reader === undefined) return false;
-      return yield* observeTaskResult(scope, observedTask, parentProjection, reader, source);
+      if (reader === undefined) return;
+      yield* observeTaskResult(scope, observedTask, parentProjection, reader, source);
     });
-    const observeIfTerminal = (
-      currentTask: OrchestrationV2Subagent,
-      returned: Pick<OrchestratorMcpDelegateTaskResult, "status" | "summary">,
-    ) =>
-      observe(currentTask, returned).pipe(
-        Effect.flatMap((settled) =>
-          deliverySettled === undefined ? Effect.void : Ref.set(deliverySettled, settled),
-        ),
-      );
     const task = (yield* loadTasks(scope.thread.threadId, [taskId])).find(
       (candidate) =>
         candidate.id === taskId &&
@@ -3225,7 +3213,7 @@ const make = Effect.gen(function* () {
     restore: <A, E, R>(effect: Effect.Effect<A, E, R>) => Effect.Effect<A, E, R>,
   ): Effect.fn.Return<void, OrchestratorMcpFailure> {
     const settled = yield* restore(
-      waitForTask(scope, taskId, reader, LAUNCH_REFUSAL_WAIT_MS, launchSettled, undefined),
+      waitForTask(scope, taskId, reader, LAUNCH_REFUSAL_WAIT_MS, launchSettled),
     ).pipe(Effect.orElseSucceed(() => Option.none<OrchestratorMcpDelegateTaskResult>()));
     if (Option.isNone(settled)) return;
     const refused = yield* launchRefusalOf(settled.value);
@@ -3233,8 +3221,8 @@ const make = Effect.gen(function* () {
   });
 
   /**
-   * Blocks for `mode=wait`. A wait that ends without a result its own read acknowledged,
-   * including an interrupted tools/call, upgrades the wake so the result still reaches the parent.
+   * Blocks for `mode=wait`. However the wait ends, including an interrupted tools/call, it
+   * upgrades the wake: the planner skips a result a read acknowledged and delivers any other.
    */
   const awaitTask = Effect.fn("OrchestratorMcpService.awaitTask")(function* (
     scope: McpThreadInvocationScope,
@@ -3248,41 +3236,40 @@ const make = Effect.gen(function* () {
       MAX_WAIT_TIMEOUT_MS,
       Math.max(1, requestedTimeoutMs ?? DEFAULT_WAIT_TIMEOUT_MS),
     );
+    // Attempt 0 keeps one id so a replayed tools/call dedups. A rejected receipt answers every
+    // replay of its id, so each retry gets an id no earlier wait used.
+    const retryKey = yield* requestKey(undefined);
     const attempts = yield* Ref.make(0);
-    // A rejected receipt answers every replay of its command id, so each retry gets its own id.
     const upgradeAttempt = Effect.gen(function* () {
       const attempt = yield* Ref.getAndUpdate(attempts, (count) => count + 1);
-      const dispatched = yield* threadManagement
+      const failed = yield* threadManagement
         .dispatch({
           type: "delegated_task.wake-policy",
-          commandId: stableCommandId({
-            scope,
-            requestKey: taskId,
-            operation:
-              attempt === 0
-                ? "delegated-task-completion-wake"
-                : `delegated-task-completion-wake-retry-${attempt}`,
-          }),
+          commandId: stableCommandId(
+            attempt === 0
+              ? { scope, requestKey: taskId, operation: "delegated-task-completion-wake" }
+              : {
+                  scope,
+                  requestKey: `${taskId}:${retryKey}`,
+                  operation: `delegated-task-completion-wake-retry-${attempt}`,
+                },
+          ),
           parentThreadId: scope.thread.threadId,
           taskId,
           completionWake: "always",
         })
-        .pipe(
-          Effect.as(true),
-          Effect.catchCause((cause) =>
-            Effect.logWarning("orchestrator-mcp.delegate-task.wake-policy-attempt-failed", {
-              taskId,
-              attempt,
-              cause,
-            }).pipe(Effect.as(false)),
-          ),
-        );
-      if (dispatched) return;
+        .pipe(Effect.as(Option.none()), Effect.catchCause(Effect.succeedSome));
+      if (Option.isNone(failed)) return;
       // The handler refuses a wake the task already has, so only the row tells that from a loss.
       const row = (yield* loadTasks(scope.thread.threadId, [taskId])).find(
         (candidate) => candidate.id === taskId,
       );
       if (row === undefined || row.completionWake === "always") return;
+      yield* Effect.logWarning("orchestrator-mcp.delegate-task.wake-policy-attempt-failed", {
+        taskId,
+        attempt,
+        cause: failed.value,
+      });
       return yield* failure(
         "orchestration_error",
         `Unable to upgrade the completion wake of delegated task ${taskId}.`,
@@ -3299,21 +3286,11 @@ const make = Effect.gen(function* () {
     );
     const delivered = (waited: Option.Option<OrchestratorMcpDelegateTaskResult>) =>
       Option.isSome(waited) && isTerminalTaskStatus(waited.value.status);
-    // The wait can return the child's run before the parent's row records it, so its read
-    // acknowledged nothing; the planner then delivers it and skips one a reader did acknowledge.
-    // Only the wait and the fallback read are restored, so nothing interruptible follows an
-    // acknowledgement and the finalizer runs uninterruptibly.
-    const deliverySettled = yield* Ref.make(false);
-    const waited = yield* restore(
-      waitForTask(scope, taskId, reader, timeoutMs, undefined, deliverySettled),
-    ).pipe(
-      Effect.onExit((exit) =>
-        Ref.get(deliverySettled).pipe(
-          Effect.flatMap((settled) =>
-            Exit.isSuccess(exit) && delivered(exit.value) && settled ? Effect.void : upgradeWake,
-          ),
-        ),
-      ),
+    // The wait's read may acknowledge nothing: the child's run can wake it before the parent's
+    // row records the result, or the observation may land on a changed attempt. Only the wait and
+    // the fallback read are restored, so the upgrade runs uninterruptibly however the wait ends.
+    const waited = yield* restore(waitForTask(scope, taskId, reader, timeoutMs, undefined)).pipe(
+      Effect.ensuring(upgradeWake),
     );
     if (Option.isSome(waited) && delivered(waited)) return waited.value;
     return yield* restore(readTask(scope, taskId, Option.isNone(waited), reader));
@@ -3425,7 +3402,6 @@ const make = Effect.gen(function* () {
       reader: TaskResultReader,
       _timeoutMs: number,
       until?: (result: OrchestratorMcpDelegateTaskResult) => boolean,
-      deliverySettled?: Ref.Ref<boolean>,
     ) {
       const wakes = until ?? endsTaskWait;
       const streamError = (error: unknown) =>
@@ -3437,7 +3413,7 @@ const make = Effect.gen(function* () {
       const afterSequence = yield* threadManagement
         .getThreadEventSequence(scope.thread.threadId)
         .pipe(Effect.mapError(streamError));
-      const initial = yield* readTask(scope, taskId, false, reader, deliverySettled);
+      const initial = yield* readTask(scope, taskId, false, reader);
       if (wakes(initial)) {
         return Option.some(initial);
       }
@@ -3471,12 +3447,12 @@ const make = Effect.gen(function* () {
         { concurrency: "unbounded" },
       ).pipe(
         Stream.mapError(streamError),
-        Stream.mapEffect(() => readTask(scope, taskId, false, reader, deliverySettled)),
+        Stream.mapEffect(() => readTask(scope, taskId, false, reader)),
         Stream.filter(wakes),
         Stream.runHead,
       );
     },
-    (effect, _scope, _taskId, _reader, timeoutMs, _until, _deliverySettled) =>
+    (effect, _scope, _taskId, _reader, timeoutMs, _until) =>
       effect.pipe(Effect.timeoutOption(Duration.millis(timeoutMs)), Effect.map(Option.flatten)),
   );
 

@@ -1077,31 +1077,37 @@ it.layer(layerTest)("delegated completion delivery repairs", (it) => {
     }),
   );
 
-  it.effect.each(["running", "completed"] as const)(
-    "a wake upgrade offers an undecided terminal result when the parent run is %s",
-    (parentRunStatus) =>
+  it.effect.each([
+    { parentRunStatus: "running", deliveryState: "undecided" },
+    { parentRunStatus: "completed", deliveryState: "undecided" },
+    { parentRunStatus: "running", deliveryState: "acknowledged" },
+    { parentRunStatus: "completed", deliveryState: "acknowledged" },
+  ] as const)(
+    "a wake upgrade of an $deliveryState terminal result while the parent run is $parentRunStatus",
+    ({ parentRunStatus, deliveryState }) =>
       Effect.gen(function* () {
         const orchestrator = yield* Orchestrator.OrchestratorV2;
         const now = yield* DateTime.now;
-        const threadId = ThreadId.make(`thread:wake-upgrade-undecided-${parentRunStatus}`);
-        const runId = RunId.make(`run:wake-upgrade-undecided-${parentRunStatus}`);
-        const taskId = NodeId.make(`node:wake-upgrade-undecided-${parentRunStatus}-task`);
-        // A wait returned this settled_only result before the row settled, and the parent's
-        // run may end before the wait upgrades the wake; either way the result is offered.
+        const key = `${deliveryState}-${parentRunStatus}`;
+        const threadId = ThreadId.make(`thread:wake-upgrade-${key}`);
+        const runId = RunId.make(`run:wake-upgrade-${key}`);
+        const taskId = NodeId.make(`node:wake-upgrade-${key}-task`);
+        // Every wait upgrades its wake. One that returned a settled_only result before the row
+        // settled left it undecided, so it is offered; one whose read acknowledged it is not.
         yield* seedParentWithTerminalTask({
           threadId,
-          projectId: ProjectId.make(`project:wake-upgrade-undecided-${parentRunStatus}`),
+          projectId: ProjectId.make(`project:wake-upgrade-${key}`),
           runId,
-          rootNodeId: NodeId.make(`node:wake-upgrade-undecided-${parentRunStatus}-root`),
+          rootNodeId: NodeId.make(`node:wake-upgrade-${key}-root`),
           taskId,
-          deliveryState: "undecided",
+          deliveryState,
           completionWake: "settled_only",
           parentRunStatus,
           now,
         });
         yield* orchestrator.dispatch({
           type: "delegated_task.wake-policy",
-          commandId: CommandId.make(`command:wake-upgrade-undecided-${parentRunStatus}`),
+          commandId: CommandId.make(`command:wake-upgrade-${key}`),
           parentThreadId: threadId,
           taskId,
           completionWake: "always",
@@ -1110,8 +1116,13 @@ it.layer(layerTest)("delegated completion delivery repairs", (it) => {
         const task = projection.subagents.find((candidate) => candidate.id === taskId);
         const parentRun = projection.runs.find((candidate) => candidate.id === runId);
         assert.equal(task?.completionWake, "always");
-        assert.equal(task?.completionDelivery?.state, "claimed");
-        assert.deepEqual(parentRun?.delegatedCompletion?.delivery?.taskIds, [taskId]);
+        if (deliveryState === "undecided") {
+          assert.equal(task?.completionDelivery?.state, "claimed");
+          assert.deepEqual(parentRun?.delegatedCompletion?.delivery?.taskIds, [taskId]);
+        } else {
+          assert.equal(task?.completionDelivery?.state, "acknowledged");
+          assert.notInclude(parentRun?.delegatedCompletion?.delivery?.taskIds ?? [], taskId);
+        }
       }),
   );
 
