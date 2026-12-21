@@ -1,3 +1,10 @@
+import {
+  activateLanguage,
+  getActiveLanguage,
+  getFormattingLocale,
+  isPseudoLanguageActive,
+} from "@t3tools/shared/i18n";
+import { resolveTerminalSessionLabel } from "@t3tools/shared/terminalLabelsCopy";
 import { describe, expect, it } from "vite-plus/test";
 
 import { loadLanguage } from "./catalogs.ts";
@@ -41,5 +48,37 @@ describe("loadLanguage", () => {
       formattingLocale: "uk-UA",
       pseudo: true,
     });
+  });
+
+  it("translates idle terminal labels via the shipped Ukrainian catalog while keeping running commands", async () => {
+    const previous = {
+      language: getActiveLanguage(),
+      catalog: {},
+      formattingLocale: getFormattingLocale(),
+      pseudo: isPseudoLanguageActive(),
+    };
+    try {
+      const { activation, error } = await loadLanguage("uk", {
+        languages: ["uk-UA"],
+        locale: "uk-UA",
+      });
+      expect(error).toBeUndefined();
+      activateLanguage(activation);
+
+      expect(
+        resolveTerminalSessionLabel("term-2", {
+          label: "Terminal 2",
+          hasRunningSubprocess: false,
+        }),
+      ).toBe("Термінал 2");
+      expect(
+        resolveTerminalSessionLabel("term-2", {
+          label: "sleep",
+          hasRunningSubprocess: true,
+        }),
+      ).toBe("sleep");
+    } finally {
+      activateLanguage(previous);
+    }
   });
 });

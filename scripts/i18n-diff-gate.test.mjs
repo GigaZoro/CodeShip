@@ -13,6 +13,7 @@ import {
 } from "./i18n-diff-gate.mjs";
 
 const SCRIPT_PATH = NodeURL.fileURLToPath(new URL("./i18n-diff-gate.mjs", import.meta.url));
+const CATALOG_SCRIPT_PATH = NodeURL.fileURLToPath(new URL("./i18n-catalog.ts", import.meta.url));
 
 function withTempWorkspace(fn) {
   const dir = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "t3-i18n-gate-test-"));
@@ -121,6 +122,27 @@ describe("i18n-diff-gate", () => {
     });
   });
 
+  it("reports a message passed to a parameter typed as t as missing", () => {
+    withTempWorkspace((dir) => {
+      writeFile(
+        dir,
+        "packages/shared/src/terminalLabels.ts",
+        'export const label = (n: string, resolve: typeof t = t) => resolve("Terminal {number}", { number: n });',
+      );
+      writeFile(
+        dir,
+        "packages/client-runtime/src/i18n/locales/uk.ts",
+        ["const catalog = {", "};", "export default catalog;"].join("\n"),
+      );
+
+      const result = checkI18nParity({ cwd: dir, sourceDirs: ["packages/shared/src"] });
+
+      expect(result.locales[0].missing).toEqual([
+        { key: "Terminal {number}", file: "packages/shared/src/terminalLabels.ts" },
+      ]);
+    });
+  });
+
   it("detects stale keys and broken placeholder/untranslated entries", () => {
     withTempWorkspace((dir) => {
       writeFile(
@@ -184,6 +206,160 @@ describe("i18n-diff-gate", () => {
         ["de", 1],
         ["uk", 0],
       ]);
+    });
+  });
+
+  it("preserves translations across check, missing, merge and --needs-run when a translator interface moves to another file", () => {
+    withTempWorkspace((dir) => {
+      const catalogRel = "packages/client-runtime/src/i18n/locales/uk.ts";
+      for (const sourceDir of [
+        "apps/web/src",
+        "apps/mobile/src",
+        "apps/desktop/src",
+        "packages/client-runtime/src",
+        "packages/shared/src",
+      ]) {
+        NodeFS.mkdirSync(NodePath.join(dir, sourceDir), { recursive: true });
+      }
+      const runCatalog = (args) =>
+        NodeChildProcess.spawnSync(process.execPath, [CATALOG_SCRIPT_PATH, ...args, "--cwd", dir], {
+          encoding: "utf8",
+        });
+      const runGate = () =>
+        NodeChildProcess.spawnSync(process.execPath, [SCRIPT_PATH, "--needs-run", "--cwd", dir], {
+          encoding: "utf8",
+        });
+
+      const viewBody = [
+        "export function label(ctx: Context) {",
+        '  void Promise.resolve("done");',
+        '  return ctx.resolve("Terminal {number}", { number: 2 });',
+        "}",
+        'export const count = ({ plural }: { plural: typeof tn }, n: number) => plural(n, "{count} region", "{count} regions");',
+      ].join("\n");
+
+      // Version 1: Context declared in the same file, empty catalog.
+      writeFile(
+        dir,
+        "apps/web/src/View.ts",
+        ["interface Context { readonly resolve: typeof t; }", viewBody].join("\n"),
+      );
+      writeFile(dir, catalogRel, "const catalog = {\n};\nexport default catalog;\n");
+
+      const inlineMissingPath = NodePath.join(dir, "missing-inline.json");
+      expect(runCatalog(["check"]).status).toBe(1);
+      expect(runCatalog(["missing", inlineMissingPath]).status).toBe(0);
+      const inlineMissing = JSON.parse(NodeFS.readFileSync(inlineMissingPath, "utf8"));
+      const inlineGate = runGate();
+      expect(inlineGate.status).toBe(0);
+
+      // Version 2: Move Context to Context.ts while keeping View.ts's call unchanged.
+      writeFile(
+        dir,
+        "apps/web/src/Context.ts",
+        "export interface Context { readonly resolve: typeof t; }\n",
+      );
+      writeFile(
+        dir,
+        "apps/web/src/View.ts",
+        ['import type { Context } from "./Context";', viewBody].join("\n"),
+      );
+
+      const importedMissingPath = NodePath.join(dir, "missing-imported.json");
+      expect(runCatalog(["check"]).status).toBe(1);
+      expect(runCatalog(["missing", importedMissingPath]).status).toBe(0);
+      const importedMissing = JSON.parse(NodeFS.readFileSync(importedMissingPath, "utf8"));
+      expect(importedMissing).toEqual(inlineMissing);
+      expect(importedMissing).toEqual([
+        { message: "Terminal {number}", file: "apps/web/src/View.ts" },
+        {
+          message: "{count} regions",
+          plural: true,
+          one: "{count} region",
+          file: "apps/web/src/View.ts",
+        },
+      ]);
+      const importedGate = runGate();
+      expect(importedGate.status).toBe(0);
+      expect(JSON.parse(importedGate.stdout.trim()).locales[0].missing).toEqual([
+        { key: "Terminal {number}", file: "apps/web/src/View.ts" },
+        { key: "{count} regions", file: "apps/web/src/View.ts" },
+      ]);
+
+      // Populate valid Ukrainian translations and verify `merge {}` retains them.
+      writeFile(
+        dir,
+        catalogRel,
+        [
+          'import type { MessageCatalog } from "@t3tools/shared/i18n";',
+          "const catalog: MessageCatalog = {",
+          '  "Terminal {number}": "Термінал {number}",',
+          '  "{count} regions": {',
+          '    one: "{count} область",',
+          '    few: "{count} області",',
+          '    many: "{count} областей",',
+          '    other: "{count} області",',
+          "  },",
+          "};",
+          "export default catalog;",
+          "",
+        ].join("\n"),
+      );
+      const emptyMergePath = NodePath.join(dir, "empty.json");
+      NodeFS.writeFileSync(emptyMergePath, "{}\n", "utf8");
+      expect(runCatalog(["merge", emptyMergePath]).status).toBe(0);
+      expect(runCatalog(["check"]).status).toBe(0);
+      expect(runGate().status).toBe(NEEDS_RUN_SKIP_EXIT_CODE);
+
+      // Removing the last call still prunes the now-stale entry on an unscoped merge.
+      writeFile(dir, "apps/web/src/View.ts", "export const empty = true;\n");
+      expect(runCatalog(["merge", emptyMergePath]).status).toBe(0);
+      expect(runCatalog(["check"]).status).toBe(0);
+      expect(runGate().status).toBe(NEEDS_RUN_SKIP_EXIT_CODE);
+      expect(NodeFS.readFileSync(NodePath.join(dir, catalogRel), "utf8")).not.toContain(
+        "Terminal {number}",
+      );
+    });
+  });
+
+  it("does not prune or flag unrelated translations during scoped --source-dir merge and check", () => {
+    withTempWorkspace((dir) => {
+      const catalogRel = "packages/client-runtime/src/i18n/locales/uk.ts";
+      writeFile(dir, "apps/web/src/WebView.tsx", 'export const a = t("Web action");\n');
+      writeFile(dir, "apps/mobile/src/MobileView.tsx", 'export const b = t("Mobile action");\n');
+      writeFile(
+        dir,
+        catalogRel,
+        [
+          'import type { MessageCatalog } from "@t3tools/shared/i18n";',
+          "const catalog: MessageCatalog = {",
+          '  "Mobile action": "Мобільна дія",',
+          "};",
+          "export default catalog;",
+          "",
+        ].join("\n"),
+      );
+      const patchPath = NodePath.join(dir, "web-patch.json");
+      NodeFS.writeFileSync(patchPath, JSON.stringify({ "Web action": "Веб-дія" }), "utf8");
+
+      const mergeResult = NodeChildProcess.spawnSync(
+        process.execPath,
+        [CATALOG_SCRIPT_PATH, "merge", patchPath, "--cwd", dir, "--source-dir", "apps/web/src"],
+        { encoding: "utf8" },
+      );
+      expect(mergeResult.status).toBe(0);
+      const mergedCatalog = NodeFS.readFileSync(NodePath.join(dir, catalogRel), "utf8");
+      expect(mergedCatalog).toContain('"Web action": "Веб-дія"');
+      expect(mergedCatalog).toContain('"Mobile action": "Мобільна дія"');
+
+      // A scoped check passes when the scoped surface's translations are complete, without
+      // reporting unrelated surface translations as stale.
+      const scopedCheck = NodeChildProcess.spawnSync(
+        process.execPath,
+        [CATALOG_SCRIPT_PATH, "check", "--cwd", dir, "--source-dir", "apps/web/src"],
+        { encoding: "utf8" },
+      );
+      expect(scopedCheck.status).toBe(0);
     });
   });
 });

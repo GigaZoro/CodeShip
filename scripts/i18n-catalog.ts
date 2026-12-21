@@ -1,21 +1,18 @@
 // @effect-diagnostics nodeBuiltinImport:off globalConsole:off - A synchronous maintainer script over source files.
 /**
- * Syncs UI catalogs with the `t`/`tx`/`msg`/`tn` literals in source (`tn` keys on its `other` form).
+ * Syncs UI catalogs with the messages source translates (`lib/i18n-messages.ts`; `tn` keys on its `other` form).
  * Usage: `check` | `missing <file>` (to translate) | `merge <file>...` (adds, prunes stale, rewrites).
  */
 import * as NodeFS from "node:fs";
 import * as NodePath from "node:path";
-// The compiler API; TypeScript 7 no longer exports it.
-import ts from "typescript-legacy";
 
-const ROOT = NodePath.resolve(import.meta.dirname, "..");
-const SOURCE_DIRS = [
-  "apps/web/src",
-  "apps/mobile/src",
-  "apps/desktop/src",
-  "packages/client-runtime/src",
-  "packages/shared/src",
-];
+import {
+  collectSourceMessages,
+  I18N_SOURCE_DIRS,
+  type SourceMessage,
+} from "./lib/i18n-messages.ts";
+
+const DEFAULT_ROOT = NodePath.resolve(import.meta.dirname, "..");
 const CATALOGS = { uk: "packages/client-runtime/src/i18n/locales/uk.ts" } as const;
 const GLOSSARY = ".agents/skills/translate-ui/glossary.md";
 const PLURAL_CATEGORIES = ["zero", "one", "two", "few", "many", "other"] as const;
@@ -24,95 +21,32 @@ const PLACEHOLDER = /\{(\w+)\}/g;
 type PluralForms = Partial<Record<(typeof PLURAL_CATEGORIES)[number], string>>;
 type Entry = string | PluralForms;
 type Catalog = Record<string, Entry>;
-interface Message {
-  readonly plural: boolean;
-  /** The English singular, for plural messages. */
-  readonly one?: string;
-  readonly files: Set<string>;
+
+interface RunOptions {
+  readonly root: string;
+  readonly sourceDirs: ReadonlyArray<string>;
+  readonly scoped: boolean;
 }
 
-function sourceFiles(dir: string): string[] {
-  const files: string[] = [];
-  for (const entry of NodeFS.readdirSync(dir, { withFileTypes: true })) {
-    const path = NodePath.join(dir, entry.name);
-    if (entry.isDirectory()) {
-      if (entry.name !== "node_modules" && entry.name !== "locales")
-        files.push(...sourceFiles(path));
-    } else if (/\.tsx?$/.test(entry.name) && !/\.(test|spec|bench)\.tsx?$/.test(entry.name)) {
-      files.push(path);
-    }
-  }
-  return files;
+function catalogPath(root: string, language: keyof typeof CATALOGS) {
+  return NodePath.join(root, CATALOGS[language]);
 }
 
-function literalText(node: ts.Node | undefined): string | undefined {
-  return node && (ts.isStringLiteral(node) || ts.isNoSubstitutionTemplateLiteral(node))
-    ? node.text
-    : undefined;
-}
-
-/** The literal, or each literal branch of `cond ? "A" : "B"`, which the `t` types also accept. */
-function literalTexts(node: ts.Node | undefined): string[] {
-  if (node && ts.isParenthesizedExpression(node)) return literalTexts(node.expression);
-  if (node && ts.isConditionalExpression(node)) {
-    return [...literalTexts(node.whenTrue), ...literalTexts(node.whenFalse)];
-  }
-  const text = literalText(node);
-  return text === undefined ? [] : [text];
-}
-
-function collectMessages(): Map<string, Message> {
-  const messages = new Map<string, Message>();
-  const add = (key: string, file: string, plural: boolean, one?: string) => {
-    const existing = messages.get(key);
-    if (existing) existing.files.add(file);
-    else
-      messages.set(key, { plural, ...(one === undefined ? {} : { one }), files: new Set([file]) });
-  };
-  for (const dir of SOURCE_DIRS) {
-    for (const path of sourceFiles(NodePath.join(ROOT, dir))) {
-      const text = NodeFS.readFileSync(path, "utf8");
-      if (!/\b(?:t|tx|tn|msg)\(/.test(text)) continue;
-      const file = NodePath.relative(ROOT, path);
-      const source = ts.createSourceFile(path, text, ts.ScriptTarget.Latest, false);
-      const visit = (node: ts.Node) => {
-        if (ts.isCallExpression(node) && ts.isIdentifier(node.expression)) {
-          const name = node.expression.text;
-          if (name === "t" || name === "tx" || name === "msg") {
-            for (const key of literalTexts(node.arguments[0])) add(key, file, false);
-          } else if (name === "tn") {
-            const one = literalText(node.arguments[1]);
-            const other = literalText(node.arguments[2]);
-            if (one !== undefined && other !== undefined) add(other, file, true, one);
-          }
-        }
-        ts.forEachChild(node, visit);
-      };
-      visit(source);
-    }
-  }
-  return messages;
-}
-
-function catalogPath(language: keyof typeof CATALOGS) {
-  return NodePath.join(ROOT, CATALOGS[language]);
-}
-
-function readCatalog(language: keyof typeof CATALOGS): Catalog {
-  const text = NodeFS.readFileSync(catalogPath(language), "utf8");
-  const match = text.match(/const catalog: MessageCatalog = (\{[\s\S]*\});\n/);
+function readCatalog(root: string, language: keyof typeof CATALOGS): Catalog {
+  const text = NodeFS.readFileSync(catalogPath(root, language), "utf8");
+  const match = text.match(/const catalog(?:: MessageCatalog)? = (\{[\s\S]*\});\n/);
   if (!match?.[1]) throw new Error(`Could not find the catalog object in ${CATALOGS[language]}.`);
   return Function(`"use strict"; return (${match[1]});`)() as Catalog;
 }
 
-function writeCatalog(language: keyof typeof CATALOGS, catalog: Catalog) {
+function writeCatalog(root: string, language: keyof typeof CATALOGS, catalog: Catalog) {
   const sorted = Object.fromEntries(
     Object.keys(catalog)
       .toSorted((a, b) => a.localeCompare(b, "en"))
       .map((key) => [key, catalog[key]]),
   );
   NodeFS.writeFileSync(
-    catalogPath(language),
+    catalogPath(root, language),
     `import type { MessageCatalog } from "@t3tools/shared/i18n";\n\n` +
       `// Generated by \`node scripts/i18n-catalog.ts\`; keys are the English messages.\n` +
       `const catalog: MessageCatalog = ${JSON.stringify(sorted, null, 2)};\n\nexport default catalog;\n`,
@@ -128,7 +62,7 @@ function placeholders(text: string) {
  * translation drops. Plural forms may use either English form's placeholders and may omit
  * {count}, as in Ukrainian "одна гілка".
  */
-function entryProblems(key: string, message: Message, entry: Entry): string[] {
+function entryProblems(key: string, message: SourceMessage, entry: Entry): string[] {
   const problems: string[] = [];
   if (message.plural && typeof entry === "string") problems.push("plural message needs forms");
   if (!message.plural && typeof entry !== "string") problems.push("message is not plural");
@@ -158,8 +92,12 @@ const LETTER_RUN = /\p{L}{2,}/gu;
 const CODE_TOKEN = /\/|^[\p{Ll}\d]+(?:[-_.][\p{Ll}\d]+)+$/u;
 
 /** Words of the glossary's "Keep in English" bullets, lowercased. */
-function keptEnglishWords(): Set<string> {
-  const glossary = NodeFS.readFileSync(NodePath.join(ROOT, GLOSSARY), "utf8");
+function keptEnglishWords(root: string): Set<string> {
+  const localGlossary = NodePath.join(root, GLOSSARY);
+  const glossaryPath = NodeFS.existsSync(localGlossary)
+    ? localGlossary
+    : NodePath.join(DEFAULT_ROOT, GLOSSARY);
+  const glossary = NodeFS.readFileSync(glossaryPath, "utf8");
   const section = glossary.split("## Keep in English")[1]?.split("\n## ")[0] ?? "";
   const items = section
     .split("\n- ")
@@ -178,14 +116,14 @@ function untranslatedWords(key: string, kept: Set<string>): string[] {
     .filter((word) => !kept.has(word.toLowerCase()));
 }
 
-function check() {
-  const kept = keptEnglishWords();
-  const messages = collectMessages();
+function check(options: RunOptions) {
+  const kept = keptEnglishWords(options.root);
+  const messages = collectSourceMessages(options.root, options.sourceDirs);
   let failed = false;
   for (const language of Object.keys(CATALOGS) as Array<keyof typeof CATALOGS>) {
-    const catalog = readCatalog(language);
+    const catalog = readCatalog(options.root, language);
     const missing = [...messages.keys()].filter((key) => !Object.hasOwn(catalog, key));
-    const stale = Object.keys(catalog).filter((key) => !messages.has(key));
+    const stale = options.scoped ? [] : Object.keys(catalog).filter((key) => !messages.has(key));
     const categories = new Intl.PluralRules(language).resolvedOptions().pluralCategories;
     const broken = [...messages].flatMap(([key, message]) => {
       if (!Object.hasOwn(catalog, key)) return [];
@@ -228,9 +166,9 @@ function check() {
   }
 }
 
-function writeMissing(outPath: string) {
-  const messages = collectMessages();
-  const catalog = readCatalog("uk");
+function writeMissing(outPath: string, options: RunOptions) {
+  const messages = collectSourceMessages(options.root, options.sourceDirs);
+  const catalog = readCatalog(options.root, "uk");
   const missing = [...messages]
     .filter(([key]) => !Object.hasOwn(catalog, key))
     .map(([key, message]) => ({
@@ -242,9 +180,9 @@ function writeMissing(outPath: string) {
   console.log(`${missing.length} untranslated messages written to ${outPath}`);
 }
 
-function merge(inputs: readonly string[]) {
-  const messages = collectMessages();
-  const catalog = readCatalog("uk");
+function merge(inputs: readonly string[], options: RunOptions) {
+  const messages = collectSourceMessages(options.root, options.sourceDirs);
+  const catalog = readCatalog(options.root, "uk");
   for (const input of inputs) {
     const translations = JSON.parse(NodeFS.readFileSync(input, "utf8")) as Catalog;
     for (const [key, entry] of Object.entries(translations)) {
@@ -258,16 +196,62 @@ function merge(inputs: readonly string[]) {
       catalog[key] = entry;
     }
   }
-  for (const key of Object.keys(catalog)) if (!messages.has(key)) delete catalog[key];
-  writeCatalog("uk", catalog);
-  console.log(`uk: ${Object.keys(catalog).length} of ${messages.size} messages translated`);
+  if (!options.scoped) {
+    for (const key of Object.keys(catalog)) if (!messages.has(key)) delete catalog[key];
+  }
+  writeCatalog(options.root, "uk", catalog);
+  console.log(
+    options.scoped
+      ? `uk: ${Object.keys(catalog).length} translations kept (scoped --source-dir merge skipped pruning stale keys)`
+      : `uk: ${Object.keys(catalog).length} of ${messages.size} messages translated`,
+  );
 }
 
-const [command, ...args] = process.argv.slice(2);
-if (command === "check" && args.length === 0) check();
-else if (command === "missing" && args.length === 1 && args[0]) writeMissing(args[0]);
-else if (command === "merge" && args.length > 0) merge(args);
-else {
-  console.error("Usage: node scripts/i18n-catalog.ts check | missing <file> | merge <file>...");
+function parseCliArgs(argv: readonly string[]): {
+  readonly command: string | undefined;
+  readonly positional: string[];
+  readonly options: RunOptions;
+} {
+  let root = DEFAULT_ROOT;
+  const sourceDirs: string[] = [];
+  const positional: string[] = [];
+  for (let index = 0; index < argv.length; index += 1) {
+    const arg = argv[index]!;
+    if (arg === "--cwd") {
+      const value = argv[index + 1];
+      if (!value) throw new Error("--cwd requires a directory");
+      root = NodePath.resolve(value);
+      index += 1;
+    } else if (arg === "--source-dir") {
+      const value = argv[index + 1];
+      if (!value) throw new Error("--source-dir requires a directory");
+      sourceDirs.push(value);
+      index += 1;
+    } else {
+      positional.push(arg);
+    }
+  }
+  const [command, ...rest] = positional;
+  return {
+    command,
+    positional: rest,
+    options: {
+      root,
+      sourceDirs: sourceDirs.length > 0 ? sourceDirs : I18N_SOURCE_DIRS,
+      scoped: sourceDirs.length > 0,
+    },
+  };
+}
+
+const parsed = parseCliArgs(process.argv.slice(2));
+if (parsed.command === "check" && parsed.positional.length === 0) check(parsed.options);
+else if (parsed.command === "missing" && parsed.positional.length === 1 && parsed.positional[0]) {
+  writeMissing(parsed.positional[0], parsed.options);
+} else if (parsed.command === "merge" && parsed.positional.length > 0) {
+  merge(parsed.positional, parsed.options);
+} else {
+  console.error(
+    "Usage: node scripts/i18n-catalog.ts check | missing <file> | merge <file>... [--cwd <dir>] [--source-dir <dir>]",
+  );
   process.exitCode = 1;
 }
