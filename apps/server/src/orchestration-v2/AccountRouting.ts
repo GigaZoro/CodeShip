@@ -1921,6 +1921,14 @@ export function nextScheduledFallbackFailoverRoomAt(
   return Number.isFinite(earliest) ? earliest : null;
 }
 
+interface StartedAutoInput extends LaunchInput {
+  readonly acceptsRecovery?: (
+    context: AccountRoutingContext,
+    instanceId: ProviderInstanceId,
+    model: string,
+  ) => boolean;
+}
+
 export type StartedAutoRoute =
   | { readonly kind: "unavailable" }
   | { readonly kind: "stay"; readonly selection: ModelSelection }
@@ -1937,16 +1945,19 @@ export type StartedAutoRoute =
  * re-routing across models/providers.
  */
 export function startedAutoRoute(
-  input: AccountRoutingContext & McpSignIns & LaunchInput,
+  input: AccountRoutingContext & McpSignIns & StartedAutoInput,
 ): StartedAutoRoute {
   const owner = pinnedModelSelection(input.selection);
   const current = input.providers.find((provider) => provider.instanceId === owner.instanceId);
   if (current === undefined) return { kind: "reroute" };
   const admission = automaticAccountEligibility(current, { ...input, model: owner.model });
+  const accepts = (instanceId: ProviderInstanceId, model: string, onCredits: boolean) =>
+    !onCredits &&
+    pendingSignIns(input, instanceId).length === 0 &&
+    (input.acceptsRecovery?.(input, instanceId, model) ?? true);
   if (
     admission.kind === "eligible" &&
-    !admission.onCredits &&
-    pendingSignIns(input, current.instanceId).length === 0
+    accepts(current.instanceId, admission.model, admission.onCredits)
   ) {
     return { kind: "stay", selection: owner };
   }
@@ -1960,8 +1971,7 @@ export function startedAutoRoute(
   }).find(
     (account) =>
       account.instanceId !== current.instanceId &&
-      !account.onCredits &&
-      pendingSignIns(input, account.instanceId).length === 0,
+      accepts(account.instanceId, account.model, account.onCredits),
   );
   if (target !== undefined) {
     return {
@@ -2490,7 +2500,7 @@ export class AccountRouting extends Context.Service<
      * can move to another account of the same provider, or needs Auto to re-route it elsewhere.
      */
     readonly routeStartedAuto?: (
-      input: LaunchInput & CreditRequest,
+      input: StartedAutoInput & CreditRequest,
     ) => Effect.Effect<StartedAutoRoute>;
     /**
      * `usageBlock` for a scheduled occurrence. The usage of each account in the way is read again

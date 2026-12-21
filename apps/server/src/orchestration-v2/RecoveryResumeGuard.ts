@@ -14,6 +14,7 @@ import { latestExecutedRun } from "@t3tools/shared/orchestrationV2ThreadError";
 import {
   exhaustedUsageWindow,
   finalDayWeeklyReset,
+  shouldUseClaudeApiCredits,
   usageObservationFresh,
   usageWindowAppliesToModel,
   usageWindowLimitEnd,
@@ -394,13 +395,20 @@ export function evaluateRecoveryScarcity(input: {
   if (refusalEnds(target, targetRefusals, input.nowMs, canonicalTargetModel).length > 0) {
     return { kind: "defer", reason: "target_usage_limited" };
   }
-  if (!limits || limits.unavailable?.reason === "unsupported" || limits.windows.length === 0) {
-    return { kind: "allow", reason: "sufficient_headroom" };
-  }
   // A routing estimate can reach zero without any usage. For a stream-only login,
   // deferring on that estimate would prevent the turn that refreshes the reading.
-  if (exhaustedUsageWindow(target, input.nowMs, canonicalTargetModel)) {
+  if (
+    limits?.unavailable?.reason !== "unsupported" &&
+    exhaustedUsageWindow(target, input.nowMs, canonicalTargetModel)
+  ) {
     return { kind: "defer", reason: "low_remaining_headroom", remainingPercent: 0 };
+  }
+  // Claude can spend an earlier-expiring grant even while its plan has room.
+  if (shouldUseClaudeApiCredits(target, input.nowMs, canonicalTargetModel)) {
+    return { kind: "defer", reason: "target_allowance_exhausted" };
+  }
+  if (!limits || limits.unavailable?.reason === "unsupported" || limits.windows.length === 0) {
+    return { kind: "allow", reason: "sufficient_headroom" };
   }
   const readAt = fullReadAt(limits);
   let minRemaining = 100;

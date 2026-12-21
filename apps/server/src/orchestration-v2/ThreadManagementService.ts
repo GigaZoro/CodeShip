@@ -92,6 +92,12 @@ import * as Stream from "effect/Stream";
 import { boundedCandidates, type DispatchRecorder, evidenceKey } from "./StopDecisionEvidence.ts";
 import * as AccountRouting from "./AccountRouting.ts";
 import * as AutoQuotaRouting from "./AutoQuotaRouting.ts";
+import {
+  abortRecoveryAdmission,
+  classifyRecoverySend,
+  evaluateRecoveryScarcity,
+  threadStartedByUser,
+} from "./RecoveryResumeGuard.ts";
 import { queuedRunsInDeliveryOrder } from "./QueuedRunOrder.ts";
 import { excludesQuotaVendor } from "./chooseQuotaDestination.ts";
 import { derive } from "@t3tools/provider-core/server/IdAllocator";
@@ -1354,6 +1360,58 @@ const make = Effect.gen(function* () {
     return routed === command.modelSelection ? command : { ...command, modelSelection: routed };
   });
 
+  const recoveryAccountFilter = Effect.fn("ThreadManagementService.recoveryAccountFilter")(
+    function* (command: Extract<OrchestrationV2ServerCommand, { type: "message.dispatch" }>) {
+      if (
+        command.automaticContinuationOfRunId === undefined &&
+        command.usageLimitContinuationOfRunId === undefined &&
+        (command.createdBy === "user" ||
+          (command.creationSource !== "mcp" && command.manualContinuationOfRunId === undefined))
+      )
+        return;
+      const projection = yield* orchestrator.getThreadRecords(command.threadId, ["runs"]);
+      const origin = classifyRecoverySend({
+        command,
+        projection,
+        hasDelegatedCompletion: command.delegatedCompletion !== undefined,
+      });
+      const abort =
+        origin === null
+          ? abortRecoveryAdmission(
+              command,
+              projection.runs,
+              DateTime.toEpochMillis(yield* DateTime.now),
+            )
+          : undefined;
+      const targetId =
+        origin?.targetRunId ?? (abort?.kind === "admit" ? abort.lease.runId : undefined);
+      if (targetId === undefined) return;
+      const { messages, providerThreads } = yield* orchestrator.getThreadRecords(
+        command.threadId,
+        ["messages", "providerThreads"],
+        { messageRoles: ["user"] },
+      );
+      if (threadStartedByUser({ ...projection, messages })) return;
+      const source = providerThreads.find((p) => p.id === projection.thread.activeProviderThreadId);
+      const previous = projection.runs.find((run) => run.id === targetId);
+      return (
+        context: AccountRouting.AccountRoutingContext,
+        targetInstanceId: ProviderInstanceId,
+        targetModel: string,
+      ) =>
+        evaluateRecoveryScarcity({
+          ...context,
+          targetInstanceId,
+          targetModel,
+          sourceDriver:
+            source?.driver ??
+            context.providers.find((p) => p.instanceId === previous?.providerInstanceId)?.driver ??
+            null,
+          startedByUser: false,
+        }).kind === "allow";
+    },
+  );
+
   /** Routes the first turn or an Auto turn before anything checks its target. */
   const routeDispatchAccount = (
     command: OrchestrationV2ServerCommand,
@@ -1505,7 +1563,7 @@ const make = Effect.gen(function* () {
         if (yield* hasReceipt(command.commandId)) return command;
         if (started && !restricted) {
           const owner = pinnedModelSelection(
-            thread.modelSelection.quotaAwareAuto
+            thread.modelSelection.quotaAwareAuto && thread.autoRouteOwnerRunId !== undefined
               ? (thread.latestRunModelSelection ?? thread.modelSelection)
               : thread.modelSelection,
           );
@@ -1515,6 +1573,10 @@ const make = Effect.gen(function* () {
             command.automaticContinuationOfRunId !== undefined &&
             !modelSelectionsEqual(selection, owner)
               ? pinnedModelSelection(selection)
+              : undefined;
+          const acceptsRecovery =
+            command.type === "message.dispatch" && !recoveryTarget
+              ? yield* recoveryAccountFilter(command)
               : undefined;
           const checked =
             !recoveryTarget &&
@@ -1526,6 +1588,7 @@ const make = Effect.gen(function* () {
                   scheduled: input.scheduled,
                   background,
                   requesterThreadId: input.threadId,
+                  ...(acceptsRecovery && { acceptsRecovery }),
                 })
               : ({ kind: "reroute" } as const);
           if (checked.kind === "unavailable") return yield* routingUnavailable(command.commandId);

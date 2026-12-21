@@ -179,7 +179,10 @@ const layerDispatchChokepointTest =
           ? RunId.make("last-auto-run")
           : null,
       latestRunModelSelection: options.latestRunModelSelection,
-      ...(options.restrictedReview ? { lineage: { relationshipToParent: "subagent" } } : {}),
+      lineage: {
+        relationshipToParent: options.restrictedReview ? "subagent" : "root",
+        parentThreadId: null,
+      },
       ...(options.autoRouteOwnerRunId ? { autoRouteOwnerRunId: options.autoRouteOwnerRunId } : {}),
       deletedAt: null,
       modelSelection,
@@ -426,7 +429,7 @@ it.effect.each([
   },
 );
 
-it.effect("a delegated task keeps the Claude plan account, model and options it names", () => {
+function claudeAccounts() {
   const claude = ProviderDriverKind.make("claudeAgent");
   const paid = ProviderInstanceId.make("claude_paid");
   const first = ProviderInstanceId.make("claude_first");
@@ -498,9 +501,8 @@ it.effect("a delegated task keeps the Claude plan account, model and options it 
     model: "claude-sonnet-5-5",
     options: [{ id: "effort", value: "high" }],
   };
-  const dispatched: Array<OrchestrationV2ServerCommand> = [];
-  const layerTest = layerDispatchChokepointTest(settingsLayer, {
-    accountRouting: AccountRouting.layer.pipe(
+  const routing = (providers: ReadonlyArray<ServerProvider>) =>
+    AccountRouting.layer.pipe(
       Layer.provide(
         Layer.mergeAll(
           settingsLayer,
@@ -508,14 +510,23 @@ it.effect("a delegated task keeps the Claude plan account, model and options it 
           Layer.mock(ProviderMcp.ProviderMcp)({ listLoaded: () => Effect.succeedNone }),
           Layer.mock(ProjectionStore.ProjectionStoreV2)({
             getUsageLimitedProviderInstances: () => Effect.succeed(new Map()),
+            getAutoRoutingConstraints: () => Effect.undefined,
           }),
           Layer.mock(ProviderRegistry.ProviderRegistry)({
-            getProviders: Effect.succeed(accounts),
+            getProviders: Effect.succeed(providers),
           }),
         ),
       ),
       Layer.orDie,
-    ),
+    );
+  return { accounts, first, named, paid, settingsLayer, modelSelection, routing };
+}
+
+it.effect("a delegated task keeps the Claude plan account, model and options it names", () => {
+  const { accounts, first, paid, settingsLayer, modelSelection, routing } = claudeAccounts();
+  const dispatched: Array<OrchestrationV2ServerCommand> = [];
+  const layerTest = layerDispatchChokepointTest(settingsLayer, {
+    accountRouting: routing(accounts),
   })(dispatched);
 
   return Effect.gen(function* () {
@@ -546,6 +557,100 @@ it.effect("a delegated task keeps the Claude plan account, model and options it 
     expect(dispatched[0]).toHaveProperty("modelSelection", modelSelection);
   }).pipe(Effect.provide(layerTest));
 });
+
+it.effect.each([
+  { scenario: "exhausted plan with a grant", used: 100, configured: false, grantFirst: false },
+  { scenario: "low headroom", used: 85, configured: false, grantFirst: false },
+  { scenario: "account changed after the failure", used: 20, configured: true, grantFirst: false },
+  { scenario: "sibling would use credits", used: 100, configured: false, grantFirst: true },
+] as const)(
+  "resumes a failed Auto thread on a sibling plan ($scenario)",
+  ({ used, configured, grantFirst }) => {
+    const { accounts, first, named, paid, settingsLayer, modelSelection, routing } =
+      claudeAccounts();
+    const [api, plan, sibling] = accounts;
+    const owner = { instanceId: paid, model: modelSelection.model };
+    const runId = RunId.make("run:thread-management:started");
+    const providers: ServerProvider[] = [
+      {
+        ...plan!,
+        instanceId: paid,
+        payPerUse: { ...api!.payPerUse!, linkedPlanInstanceId: paid },
+        usageLimits: {
+          ...sibling!.usageLimits!,
+          windows: [{ ...sibling!.usageLimits!.windows[0]!, usedPercent: used }],
+        },
+      },
+      {
+        ...plan!,
+        ...(grantFirst
+          ? { payPerUse: { ...api!.payPerUse!, billingConfirmedUntil: "2026-11-08T23:00:00.000Z" } }
+          : {}),
+      },
+      sibling!,
+    ].map((provider) => ({ ...provider, auth: { status: "authenticated", funding: "included" } }));
+    const dispatched: OrchestrationV2ServerCommand[] = [];
+    const layer = layerDispatchChokepointTest(settingsLayer, {
+      started: true,
+      modelSelection: { ...owner, instanceId: configured ? named : paid, quotaAwareAuto: true },
+      latestRunModelSelection: owner,
+      ...(configured ? {} : { autoRouteOwnerRunId: runId }),
+      runs: () => [
+        { id: runId, status: "failed", modelSelection: owner, providerInstanceId: paid },
+      ],
+      accountRouting: routing(providers),
+      quotaRouting: Layer.mock(AutoQuotaRouting.AutoQuotaRouting)({
+        withAdmission: (effect) => effect,
+        select: (request) => {
+          const chosen = providers.find((p) =>
+            request.accepts(p, { ...owner, instanceId: p.instanceId }),
+          );
+          if (!chosen)
+            return Effect.fail(
+              new AutoQuotaRouting.QuotaRouteUnavailable({ message: "No account" }),
+            );
+          return Effect.succeed({
+            version: 1,
+            selection: { ...owner, instanceId: chosen.instanceId },
+            driver: chosen.driver,
+            entitlement: "claude-plan",
+            workClass: "interactive",
+            decidedAt: chosen.checkedAt,
+            reason: "only_available",
+            alternative: null,
+            observedAt: null,
+            resetsAt: null,
+            inventory: "measured",
+          });
+        },
+      }),
+    })(dispatched);
+    return Effect.gen(function* () {
+      yield* TestClock.setTime(Date.parse("2026-11-08T00:03:00.000Z"));
+      const threads = yield* ThreadManagementService.ThreadManagementService;
+      yield* threads.dispatch({
+        type: "message.dispatch",
+        commandId: CommandId.make("command:resume-auto"),
+        threadId: ThreadId.make("thread:thread-management:chokepoint"),
+        messageId: MessageId.make("message:resume-auto"),
+        text: "Resume",
+        attachments: [],
+        dispatchMode: { type: "start_immediately" },
+        createdBy: "agent",
+        creationSource: "mcp",
+      });
+      const selection = { ...owner, instanceId: configured || grantFirst ? named : first };
+      expect(dispatched).toMatchObject([
+        {
+          modelSelection: selection,
+          requestedModelSelection: { quotaAwareAuto: true },
+          autoRoute: { selection },
+          autoRoutePreviousRunId: runId,
+        },
+      ]);
+    }).pipe(Effect.provide(layer));
+  },
+);
 
 it.effect(
   "a replay of an already-accepted command id dispatches despite the instance now being disabled",
