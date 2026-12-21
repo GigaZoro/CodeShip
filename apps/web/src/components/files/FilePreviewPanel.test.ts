@@ -378,6 +378,88 @@ Third}`;
     expect(read).toHaveBeenCalledTimes(5);
   });
 
+  it("isolates output budgets between overlapping document previews", async () => {
+    const pixels = new Uint8Array(4 * 1024 * 1024);
+    pixels.set(
+      Buffer.from(
+        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVQIHWP4z8DwHwAFgAI/ScLbtAAAAABJRU5ErkJggg==",
+        "base64",
+      ),
+    );
+    const makeSlideArchive = (slideCount: number) =>
+      new JSZip()
+        .file(
+          "content.xml",
+          '<o:document-content xmlns:o="urn:oasis:names:tc:opendocument:xmlns:office:1.0" xmlns:d="urn:oasis:names:tc:opendocument:xmlns:drawing:1.0" xmlns:l="http://www.w3.org/1999/xlink"><o:body>' +
+            '<d:page><d:image l:href="picture.png"/></d:page>'.repeat(slideCount) +
+            "</o:body></o:document-content>",
+        )
+        .file("picture.png", pixels);
+
+    // Two 2-slide decks (~11 MiB each) overlap: neither exceeds 16 MiB on its own, though together they would.
+    const first = makeSlideArchive(2);
+    const second = makeSlideArchive(2);
+    const firstImage = first.file("picture.png")!;
+    const realAsync = firstImage.async.bind(firstImage);
+    let releaseFirstImage = () => {};
+    let firstPaused = () => {};
+    const firstPausedReady = new Promise<void>((resolve) => {
+      firstPaused = resolve;
+    });
+    let pauseNext = true;
+    vi.spyOn(firstImage, "async").mockImplementation(((type: unknown, onUpdate?: unknown) => {
+      if (type === "base64" && pauseNext) {
+        pauseNext = false;
+        firstPaused();
+        return new Promise<string>((resolve, reject) => {
+          releaseFirstImage = () => {
+            void realAsync("base64").then(resolve, reject);
+          };
+        });
+      }
+      return realAsync(type as never, onUpdate as never);
+    }) as typeof firstImage.async);
+
+    const firstPreview = openDocument(first, "odp");
+    await firstPausedReady;
+    const secondResult = await openDocument(second, "odp");
+    releaseFirstImage();
+    const firstResult = await firstPreview;
+
+    expect(firstResult.type).toBe("document");
+    expect(secondResult.type).toBe("document");
+
+    // A smaller concurrent preview must also not reset an oversized preview's 16 MiB budget.
+    const oversized = makeSlideArchive(4);
+    const small = makeSlideArchive(1);
+    const oversizedImage = oversized.file("picture.png")!;
+    const realOversizedAsync = oversizedImage.async.bind(oversizedImage);
+    let releaseOversized = () => {};
+    let oversizedPaused = () => {};
+    const oversizedPausedReady = new Promise<void>((resolve) => {
+      oversizedPaused = resolve;
+    });
+    let pauseOversized = true;
+    vi.spyOn(oversizedImage, "async").mockImplementation(((type: unknown, onUpdate?: unknown) => {
+      if (type === "base64" && pauseOversized) {
+        pauseOversized = false;
+        oversizedPaused();
+        return new Promise<string>((resolve, reject) => {
+          releaseOversized = () => {
+            void realOversizedAsync("base64").then(resolve, reject);
+          };
+        });
+      }
+      return realOversizedAsync(type as never, onUpdate as never);
+    }) as typeof oversizedImage.async);
+
+    const oversizedPreview = openDocument(oversized, "odp");
+    await oversizedPausedReady;
+    expect((await openDocument(small, "odp")).type).toBe("document");
+    releaseOversized();
+    await expect(oversizedPreview).rejects.toMatchObject({ code: "rendered-too-large" });
+  });
+
   it("reads saved notebook cells and preferred outputs without executing code", () => {
     const result = openNotebook(
       bytes(

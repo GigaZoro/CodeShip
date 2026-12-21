@@ -20,6 +20,8 @@ const TABLE_PREVIEW_MAX_COLUMNS = 50;
 // `text` and `attrs` hold decoded values: escaped text is decoded once, CDATA stays literal.
 type XmlNode = { name: string; attrs: Record<string, string>; children: XmlNode[]; text: string };
 type OrderedXml = { [key: string]: OrderedXml[] | Record<string, string> | string };
+const EMPTY_ATTRS: Record<string, string> = Object.freeze({});
+const EMPTY_CHILDREN: XmlNode[] = [];
 const escape = (value: string) =>
   value
     .replaceAll("&", "&amp;")
@@ -39,6 +41,26 @@ const namespacePrefixes: Record<string, string> = {
   "http://www.idpf.org/2007/opf": "",
   "urn:oasis:names:tc:opendocument:xmlns:container": "",
 };
+
+function decodeXmlText(value: string): string {
+  return value.includes("&") ? decodeEntities(value) : value;
+}
+
+function expandXmlName(
+  name: string,
+  namespaces: Record<string, string>,
+  attribute = false,
+): string {
+  if (name.startsWith("#")) return name;
+  const colon = name.indexOf(":");
+  if (colon < 0 && attribute) return name;
+  const uri = namespaces[colon < 0 ? "" : name.slice(0, colon)];
+  if (!uri) return name;
+  const prefix = Object.hasOwn(namespacePrefixes, uri) ? namespacePrefixes[uri] : undefined;
+  const local = name.slice(colon + 1);
+  return prefix === undefined ? "{" + uri + "}" + local : prefix ? prefix + ":" + local : local;
+}
+
 function parseXml(source: string): XmlNode {
   // EPUB XHTML commonly declares an external DTD: discard it without resolving it. Any other
   // declaration is rejected; CDATA, comments and processing instructions pass through untouched.
@@ -69,57 +91,72 @@ function parseXml(source: string): XmlNode {
     inherited: Record<string, string>,
   ): XmlNode[] {
     if (depth > 100) throw new PreviewError({ code: "xml-too-deep" });
-    return items.map((item) => {
+    const result: XmlNode[] = new Array(items.length);
+    for (let index = 0; index < items.length; index++) {
       if (++count > 100_000) throw new PreviewError({ code: "xml-too-much-content" });
-      const name = Object.keys(item).find((key) => key !== ":@") ?? "#text";
+      const item = items[index]!;
+      let name = "#text";
+      for (const key in item) {
+        if (key !== ":@") {
+          name = key;
+          break;
+        }
+      }
       const value = item[name];
       if (name === "#cdata") {
         const literal = Array.isArray(value)
           ? value.map((part) => part["#text"] ?? "").join("")
           : "";
-        return { name: "#text", attrs: {}, children: [], text: literal };
+        result[index] = {
+          name: "#text",
+          attrs: EMPTY_ATTRS,
+          children: EMPTY_CHILDREN,
+          text: literal,
+        };
+        continue;
       }
-      const attrs = Object.fromEntries(
-        Object.entries((item[":@"] ?? {}) as Record<string, string>).map(([key, value]) => {
+      const rawAttrs = item[":@"] as Record<string, string> | undefined;
+      let namespaces = inherited;
+      let attrs = EMPTY_ATTRS;
+      if (rawAttrs !== undefined) {
+        const isPi = name.startsWith("?");
+        const decodedEntries: Array<[string, string]> = [];
+        for (const key in rawAttrs) {
+          const rawValue = rawAttrs[key]!;
           // fast-xml-parser accepts raw '<' in element attributes, which can mask declarations
           // above. Processing instructions end at their first '?>', so their data may hold '<'.
-          if (!name.startsWith("?") && value.includes("<"))
-            throw new PreviewError({ code: "xml-invalid" });
-          return [key, decodeEntities(value)];
-        }),
-      );
-      const namespaces = Object.create(inherited) as Record<string, string>;
-      for (const [key, value] of Object.entries(attrs)) {
-        if (key === "xmlns") namespaces[""] = value;
-        else if (key.startsWith("xmlns:")) namespaces[key.slice(6)] = value;
+          if (!isPi && rawValue.includes("<")) throw new PreviewError({ code: "xml-invalid" });
+          const decoded = decodeXmlText(rawValue);
+          decodedEntries.push([key, decoded]);
+          if (key === "xmlns" || key.startsWith("xmlns:")) {
+            if (namespaces === inherited) {
+              namespaces = Object.create(inherited) as Record<string, string>;
+            }
+            namespaces[key === "xmlns" ? "" : key.slice(6)] = decoded;
+          }
+        }
+        if (decodedEntries.length > 0) {
+          attrs = {};
+          for (const [key, decoded] of decodedEntries) {
+            attrs[expandXmlName(key, namespaces, true)] = decoded;
+          }
+        }
       }
-      const expanded = (name: string, attribute = false) => {
-        if (name.startsWith("#")) return name;
-        const colon = name.indexOf(":");
-        if (colon < 0 && attribute) return name;
-        const uri = namespaces[colon < 0 ? "" : name.slice(0, colon)];
-        if (!uri) return name;
-        const prefix = Object.hasOwn(namespacePrefixes, uri) ? namespacePrefixes[uri] : undefined;
-        const local = name.slice(colon + 1);
-        return prefix === undefined
-          ? "{" + uri + "}" + local
-          : prefix
-            ? prefix + ":" + local
-            : local;
+      result[index] = {
+        name: expandXmlName(name, namespaces),
+        attrs,
+        children:
+          Array.isArray(value) && value.length > 0
+            ? convert(value, depth + 1, namespaces)
+            : EMPTY_CHILDREN,
+        text: typeof value === "string" ? decodeXmlText(value) : "",
       };
-      return {
-        name: expanded(name),
-        attrs: Object.fromEntries(
-          Object.entries(attrs).map(([key, value]) => [expanded(key, true), value]),
-        ),
-        children: Array.isArray(value) ? convert(value, depth + 1, namespaces) : [],
-        text: typeof value === "string" ? decodeEntities(value) : "",
-      };
-    });
+    }
+    return result;
   }
   return {
     name: "root",
-    attrs: {},
+    attrs: EMPTY_ATTRS,
     children: convert(ordered, 0, Object.create(null) as Record<string, string>),
     text: "",
   };
@@ -182,7 +219,25 @@ function htmlImagesFit(html: string) {
     if (!base64ImageFits(match[1]!)) return false;
   return true;
 }
-async function imageData(archive: JSZip, path: string | null): Promise<string> {
+interface MarkupBudget {
+  bytes: number;
+}
+function createMarkupBudget(): MarkupBudget {
+  return { bytes: 0 };
+}
+function reserveMarkup(budget: MarkupBudget, size: number) {
+  budget.bytes += size;
+  if (budget.bytes > 16 * 1024 * 1024) throw new PreviewError({ code: "rendered-too-large" });
+}
+function boundedMarkup(budget: MarkupBudget, value: string): string {
+  reserveMarkup(budget, value.length);
+  return value;
+}
+async function imageData(
+  archive: JSZip,
+  path: string | null,
+  budget: MarkupBudget,
+): Promise<string> {
   if (!path) return "";
   const mime = (
     { png: "png", jpg: "jpeg", jpeg: "jpeg", gif: "gif", webp: "webp" } as Record<string, string>
@@ -191,17 +246,8 @@ async function imageData(archive: JSZip, path: string | null): Promise<string> {
   if (!mime || !entry) return "";
   const bytes = await entry.async("uint8array");
   if (bytes.length > 4 * 1024 * 1024 || !imageFits(bytes)) return "";
-  reserveMarkup(4 * Math.ceil(bytes.length / 3) + 100);
+  reserveMarkup(budget, 4 * Math.ceil(bytes.length / 3) + 100);
   return `data:image/${mime};base64,${await entry.async("base64")}`;
-}
-let markupBytes = 0;
-function reserveMarkup(size: number) {
-  markupBytes += size;
-  if (markupBytes > 16 * 1024 * 1024) throw new PreviewError({ code: "rendered-too-large" });
-}
-function boundedMarkup(value: string): string {
-  reserveMarkup(value.length);
-  return value;
 }
 const HTML_TAGS = new Set([
   "p",
@@ -242,22 +288,54 @@ const HTML_TAGS = new Set([
   "dt",
   "dd",
 ]);
-async function epubHtml(node: XmlNode, archive: JSZip, base: string): Promise<string> {
-  if (node.name === "#text") return pipe(text(node), escape, boundedMarkup);
-  const tag =
-    node.name
-      .replace(/^\{[^}]*\}/, "")
-      .split(":")
-      .at(-1) ?? "";
-  if (["head", "script", "style", "iframe", "object", "embed", "svg", "math", "form"].includes(tag))
-    return "";
-  if (tag === "br" || tag === "hr") return boundedMarkup(`<${tag}>`);
-  if (tag === "img") {
-    const src = await imageData(archive, archivePath(base, node.attrs.src ?? ""));
-    return src ? `<img src="${src}" alt="${boundedMarkup(escape(node.attrs.alt ?? ""))}">` : "";
-  }
-  let children = "";
-  for (const child of node.children) children += await epubHtml(child, archive, base);
+const EPUB_SKIP_TAGS = new Set([
+  "head",
+  "script",
+  "style",
+  "iframe",
+  "object",
+  "embed",
+  "svg",
+  "math",
+  "form",
+]);
+const ODF_SKIP_TAGS = new Set([
+  "office:annotation",
+  "presentation:notes",
+  "svg:title",
+  "svg:desc",
+  "text:tracked-changes",
+  "office:scripts",
+  "draw:object",
+  "draw:object-ole",
+  "text:table-of-content-source",
+  "text:illustration-index-source",
+  "text:table-index-source",
+  "text:object-index-source",
+  "text:user-index-source",
+  "text:alphabetical-index-source",
+  "text:bibliography-source",
+  "table:covered-table-cell",
+]);
+const ODF_HTML_TAGS: Record<string, string> = {
+  "text:p": "p",
+  "text:h": "h2",
+  "text:span": "span",
+  "text:list": "ul",
+  "text:list-item": "li",
+  "table:table": "table",
+  "table:table-row": "tr",
+  "table:table-cell": "td",
+};
+const isPromise = (value: string | Promise<string>): value is Promise<string> =>
+  typeof value !== "string";
+
+function wrapEpubElement(
+  node: XmlNode,
+  tag: string,
+  children: string,
+  budget: MarkupBudget,
+): string {
   if (!HTML_TAGS.has(tag)) return children;
   const spans =
     tag === "td" || tag === "th"
@@ -267,75 +345,61 @@ async function epubHtml(node: XmlNode, archive: JSZip, base: string): Promise<st
           )
           .join("")
       : "";
-  reserveMarkup(tag.length * 2 + spans.length + 5);
+  reserveMarkup(budget, tag.length * 2 + spans.length + 5);
   return `<${tag}${spans}>${children}</${tag}>`;
 }
-async function odfHtml(
+async function finishEpubHtmlAsync(
+  node: XmlNode,
+  tag: string,
+  archive: JSZip,
+  base: string,
+  budget: MarkupBudget,
+  prefix: string,
+  pending: Promise<string>,
+  nextIndex: number,
+): Promise<string> {
+  let children = prefix + (await pending);
+  for (let index = nextIndex; index < node.children.length; index++) {
+    children += await epubHtml(node.children[index]!, archive, base, budget);
+  }
+  return wrapEpubElement(node, tag, children, budget);
+}
+function epubHtml(
   node: XmlNode,
   archive: JSZip,
-  imageAlt = "",
-  inRepeatedRow = false,
-): Promise<string> {
-  if (node.name === "#text") return pipe(text(node), escape, boundedMarkup);
-  if (node.name === "text:s" || node.name === "text:tab")
-    return boundedMarkup(
-      `<span data-odf-whitespace>${node.name === "text:tab" ? "&#9;" : " ".repeat(repeat(node.attrs["text:c"], 100))}</span>`,
+  base: string,
+  budget: MarkupBudget,
+): string | Promise<string> {
+  if (node.name === "#text") return boundedMarkup(budget, pipe(text(node), escape));
+  const rawName = node.name;
+  const braceEnd = rawName.startsWith("{") ? rawName.indexOf("}") : -1;
+  const afterUri = braceEnd >= 0 ? rawName.slice(braceEnd + 1) : rawName;
+  const colon = afterUri.lastIndexOf(":");
+  const tag = colon >= 0 ? afterUri.slice(colon + 1) : afterUri;
+  if (EPUB_SKIP_TAGS.has(tag)) return "";
+  if (tag === "br" || tag === "hr") return boundedMarkup(budget, `<${tag}>`);
+  if (tag === "img") {
+    return imageData(archive, archivePath(base, node.attrs.src ?? ""), budget).then((src) =>
+      src ? `<img src="${src}" alt="${boundedMarkup(budget, escape(node.attrs.alt ?? ""))}">` : "",
     );
-  if (node.name === "text:line-break") return boundedMarkup("<br>");
-  if (node.name === "draw:image") {
-    const src = await imageData(
-      archive,
-      archivePath("content.xml", node.attrs["xlink:href"] ?? ""),
-    );
-    return src ? `<img src="${src}" alt="${boundedMarkup(escape(imageAlt))}">` : "";
   }
-  if (
-    [
-      "office:annotation",
-      "presentation:notes",
-      "svg:title",
-      "svg:desc",
-      "text:tracked-changes",
-      "office:scripts",
-      "draw:object",
-      "draw:object-ole",
-      "text:table-of-content-source",
-      "text:illustration-index-source",
-      "text:table-index-source",
-      "text:object-index-source",
-      "text:user-index-source",
-      "text:alphabetical-index-source",
-      "text:bibliography-source",
-      "table:covered-table-cell",
-    ].includes(node.name)
-  )
-    return "";
-  const childImageAlt =
-    node.name === "draw:frame"
-      ? ["svg:title", "svg:desc"]
-          .map((name) => node.children.find((child) => child.name === name))
-          .map((child) => (child ? text(child).trim() : ""))
-          .filter(Boolean)
-          .join(" ")
-      : "";
   let children = "";
-  const repeatedRow =
-    node.name === "table:table-row"
-      ? Number(node.attrs["table:number-rows-repeated"]) > 1
-      : inRepeatedRow;
-  for (const child of node.children)
-    children += await odfHtml(child, archive, childImageAlt, repeatedRow);
-  const tags: Record<string, string> = {
-    "text:p": "p",
-    "text:h": "h2",
-    "text:span": "span",
-    "text:list": "ul",
-    "text:list-item": "li",
-    "table:table": "table",
-    "table:table-row": "tr",
-    "table:table-cell": "td",
-  };
-  const tag = tags[node.name];
+  for (let index = 0; index < node.children.length; index++) {
+    const rendered = epubHtml(node.children[index]!, archive, base, budget);
+    if (isPromise(rendered)) {
+      return finishEpubHtmlAsync(node, tag, archive, base, budget, children, rendered, index + 1);
+    }
+    children += rendered;
+  }
+  return wrapEpubElement(node, tag, children, budget);
+}
+function wrapOdfElement(
+  node: XmlNode,
+  children: string,
+  repeatedRow: boolean,
+  budget: MarkupBudget,
+): string {
+  const tag = ODF_HTML_TAGS[node.name];
   if (!tag) return children;
   const count =
     tag === "tr"
@@ -355,8 +419,79 @@ async function odfHtml(
         spans += ` ${name}="${Math.min(span, max)}"`;
     }
   const markup = `<${tag}${spans}>${children}</${tag}>`;
-  reserveMarkup(count * markup.length - children.length);
+  reserveMarkup(budget, count * markup.length - children.length);
   return markup.repeat(count);
+}
+async function finishOdfHtmlAsync(
+  node: XmlNode,
+  archive: JSZip,
+  budget: MarkupBudget,
+  childImageAlt: string,
+  repeatedRow: boolean,
+  prefix: string,
+  pending: Promise<string>,
+  nextIndex: number,
+): Promise<string> {
+  let children = prefix + (await pending);
+  for (let index = nextIndex; index < node.children.length; index++) {
+    children += await odfHtml(node.children[index]!, archive, budget, childImageAlt, repeatedRow);
+  }
+  return wrapOdfElement(node, children, repeatedRow, budget);
+}
+function odfHtml(
+  node: XmlNode,
+  archive: JSZip,
+  budget: MarkupBudget,
+  imageAlt = "",
+  inRepeatedRow = false,
+): string | Promise<string> {
+  if (node.name === "#text") return boundedMarkup(budget, pipe(text(node), escape));
+  if (node.name === "text:s" || node.name === "text:tab")
+    return boundedMarkup(
+      budget,
+      `<span data-odf-whitespace>${node.name === "text:tab" ? "&#9;" : " ".repeat(repeat(node.attrs["text:c"], 100))}</span>`,
+    );
+  if (node.name === "text:line-break") return boundedMarkup(budget, "<br>");
+  if (node.name === "draw:image") {
+    return imageData(
+      archive,
+      archivePath("content.xml", node.attrs["xlink:href"] ?? ""),
+      budget,
+    ).then((src) =>
+      src ? `<img src="${src}" alt="${boundedMarkup(budget, escape(imageAlt))}">` : "",
+    );
+  }
+  if (ODF_SKIP_TAGS.has(node.name)) return "";
+  const childImageAlt =
+    node.name === "draw:frame"
+      ? ["svg:title", "svg:desc"]
+          .map((name) => node.children.find((child) => child.name === name))
+          .map((child) => (child ? text(child).trim() : ""))
+          .filter(Boolean)
+          .join(" ")
+      : "";
+  let children = "";
+  const repeatedRow =
+    node.name === "table:table-row"
+      ? Number(node.attrs["table:number-rows-repeated"]) > 1
+      : inRepeatedRow;
+  for (let index = 0; index < node.children.length; index++) {
+    const rendered = odfHtml(node.children[index]!, archive, budget, childImageAlt, repeatedRow);
+    if (isPromise(rendered)) {
+      return finishOdfHtmlAsync(
+        node,
+        archive,
+        budget,
+        childImageAlt,
+        repeatedRow,
+        children,
+        rendered,
+        index + 1,
+      );
+    }
+    children += rendered;
+  }
+  return wrapOdfElement(node, children, repeatedRow, budget);
 }
 function repeat(value: string | undefined, max: number) {
   const count = Number(value ?? 1);
@@ -368,7 +503,7 @@ export async function openDocument(
   archive: JSZip,
   kind: "odt" | "ods" | "odp",
 ): Promise<OfficeWorkerResult> {
-  markupBytes = 0;
+  const budget = createMarkupBudget();
   const source = await archive.file("content.xml")?.async("string");
   if (!source) throw new PreviewError({ code: "odf-no-content" });
   const root = parseXml(source);
@@ -442,13 +577,13 @@ export async function openDocument(
   for (const page of pages) {
     rendered.push({
       title: page.attrs["draw:name"] || undefined,
-      html: await odfHtml(page, archive),
+      html: await odfHtml(page, archive, budget),
     });
   }
   return { type: "document", navigation: kind === "odp" ? "slide" : "page", pages: rendered };
 }
 export async function openEpub(archive: JSZip): Promise<OfficeWorkerResult> {
-  markupBytes = 0;
+  const budget = createMarkupBudget();
   const container = parseXml((await archive.file("META-INF/container.xml")?.async("string")) ?? "");
   const fullPath = find(container, "rootfile")[0]?.attrs["full-path"] ?? "";
   const rootfile = [archivePath("", fullPath), fullPath].find((path) => path && archive.file(path));
@@ -457,6 +592,10 @@ export async function openEpub(archive: JSZip): Promise<OfficeWorkerResult> {
   const manifest = new Map(find(packageRoot, "item").map((item) => [item.attrs.id, item]));
   const spine = find(packageRoot, "itemref");
   if (!spine.length || spine.length > 500) throw new PreviewError({ code: "epub-chapter-count" });
+  const parsedChapters = new Map<
+    string,
+    { readonly chapter: XmlNode; readonly title: string | undefined }
+  >();
   const pages = [];
   for (const itemref of spine) {
     const item = manifest.get(itemref.attrs.idref);
@@ -464,12 +603,20 @@ export async function openEpub(archive: JSZip): Promise<OfficeWorkerResult> {
     const path = archivePath(rootfile, item.attrs.href ?? "");
     const entry = path ? archive.file(path) : null;
     if (!entry || !path) continue;
-    const chapter = parseXml(await entry.async("string"));
-    const title = text(find(chapter, "title")[0] ?? find(chapter, "h1")[0] ?? chapter).trim();
-    const last = title.charCodeAt(119);
+    let parsed = parsedChapters.get(path);
+    if (parsed === undefined) {
+      const chapter = parseXml(await entry.async("string"));
+      const rawTitle = text(find(chapter, "title")[0] ?? find(chapter, "h1")[0] ?? chapter).trim();
+      const last = rawTitle.charCodeAt(119);
+      parsed = {
+        chapter,
+        title: rawTitle.slice(0, last >= 0xd800 && last <= 0xdbff ? 119 : 120) || undefined,
+      };
+      parsedChapters.set(path, parsed);
+    }
     pages.push({
-      title: title.slice(0, last >= 0xd800 && last <= 0xdbff ? 119 : 120) || undefined,
-      html: await epubHtml(chapter, archive, path),
+      title: parsed.title,
+      html: await epubHtml(parsed.chapter, archive, path, budget),
     });
   }
   if (!pages.length) throw new PreviewError({ code: "epub-no-chapters" });

@@ -1,4 +1,3 @@
-import type { ThreadStructure } from "@t3tools/client-runtime/state/shell";
 import {
   EnvironmentId,
   ChatAttachmentId,
@@ -45,9 +44,12 @@ const mocks = await vi.hoisted(async () => {
     editQueuedRun: vi.fn<(value: unknown) => Promise<{ readonly _tag: "Success" | "Failure" }>>(),
     promoteQueuedRun: vi.fn<(value: unknown) => Promise<{ readonly _tag: "Success" }>>(),
     promoteCommand: {},
-    // The projection's runs per thread, written by each test to stand in for the server.
+    // The projection's runs and messages per thread, written by each test to stand in for the server.
     threadRuns: Atom.family((_key: string) =>
       Atom.make<ReadonlyArray<RunStatus> | null>(null).pipe(Atom.keepAlive),
+    ),
+    threadMessages: Atom.family((_key: string) =>
+      Atom.make<ReadonlyArray<unknown>>([]).pipe(Atom.keepAlive),
     ),
   };
 });
@@ -65,6 +67,7 @@ const runsKey = (ref: ScopedThreadRef) => `${ref.environmentId}:${ref.threadId}`
 
 vi.mock("../../state/threads", async () => {
   const { Atom } = await import("effect/reactivity");
+  const { ProviderInstanceId: MockProviderInstanceId } = await import("@t3tools/contracts");
   const key = (ref: ScopedThreadRef) => `${ref.environmentId}:${ref.threadId}`;
   return {
     threadEnvironment: {
@@ -78,12 +81,23 @@ vi.mock("../../state/threads", async () => {
         Atom.make((get) => {
           const runs = get(mocks.threadRuns(key(ref)));
           if (runs === null) return null;
+          const defaultRunSelection = {
+            instanceId: MockProviderInstanceId.make("codex"),
+            model: "gpt-5.4",
+          };
           // A Claude-like session whose running turn takes steering.
           return {
             projection: {
-              thread: { id: ref.threadId, activeProviderThreadId: null },
-              runs,
-              messages: [],
+              thread: {
+                id: ref.threadId,
+                activeProviderThreadId: null,
+                modelSelection: {
+                  instanceId: MockProviderInstanceId.make("codex"),
+                  model: "current-model",
+                },
+              },
+              runs: runs.map((run) => ({ modelSelection: defaultRunSelection, ...run })),
+              messages: get(mocks.threadMessages(key(ref))),
               providerThreads: [],
               providerSessions: [
                 {
@@ -114,35 +128,19 @@ const RUN = RunId.make("run-1");
 
 type HookResult = ReturnType<typeof useQueuedRunEdit>;
 
-function projection(runs: ReadonlyArray<RunStatus>, messages: ReadonlyArray<unknown>) {
-  return {
-    runs,
-    messages,
-    thread: {
-      modelSelection: { instanceId: ProviderInstanceId.make("codex"), model: "current-model" },
-    },
-  } as unknown as ThreadStructure;
-}
-
 function setRuns(ref: ScopedThreadRef, status: string) {
   appAtomRegistry.set(mocks.threadRuns(runsKey(ref)), [{ id: RUN, status }]);
 }
 
 function Harness(props: {
   readonly threadRef: ScopedThreadRef;
-  readonly runStatus: string;
   readonly hookRef: RefObject<HookResult | null>;
-  readonly messages: ReadonlyArray<unknown>;
 }) {
   const result = useQueuedRunEdit({
     environmentId: ENV,
     routeThreadRef: props.threadRef,
     threadDraftTarget: props.threadRef,
     activeThreadId: props.threadRef.threadId,
-    serverProjection: projection(
-      [{ id: RUN, status: props.runStatus, modelSelection: savedContent("").modelSelection }],
-      props.messages,
-    ),
     promptRef: { current: "" },
     composerRef: { current: null },
   });
@@ -176,13 +174,14 @@ function Harness(props: {
 
 function view(
   threadRef: ScopedThreadRef,
-  runStatus: string,
+  _runStatus: string,
   hook: { current: HookResult | null },
   messages: ReadonlyArray<unknown> = [],
 ) {
+  appAtomRegistry.set(mocks.threadMessages(runsKey(threadRef)), messages);
   return (
     <AppAtomRegistryProvider>
-      <Harness threadRef={threadRef} runStatus={runStatus} hookRef={hook} messages={messages} />
+      <Harness threadRef={threadRef} hookRef={hook} />
     </AppAtomRegistryProvider>
   );
 }
@@ -194,6 +193,8 @@ function setup() {
   useComposerDraftStore.setState({ draftsByThreadKey: {}, draftThreadsByThreadKey: {} });
   setRuns(THREAD_A, "queued");
   setRuns(THREAD_B, "queued");
+  appAtomRegistry.set(mocks.threadMessages(runsKey(THREAD_A)), []);
+  appAtomRegistry.set(mocks.threadMessages(runsKey(THREAD_B)), []);
   return { hook: { current: null as HookResult | null } };
 }
 

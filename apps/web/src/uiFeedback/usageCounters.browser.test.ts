@@ -6,6 +6,7 @@ import {
   flushUsageCounters,
   readUsageCounters,
   recordUsage,
+  resetUsageCountersForTests,
   syncUsageCounters,
 } from "./usageCounters";
 
@@ -16,13 +17,12 @@ const stored = () => JSON.parse(localStorage.getItem(STORAGE_KEY) ?? "null");
 
 /** Pins the clock to `today`, which loading prunes against, and leaves no counters behind. */
 function countersTest(): Disposable {
+  resetUsageCountersForTests();
   const timers = fakeTimers();
   vi.setSystemTime(today);
   return {
     [Symbol.dispose]() {
-      clearUsageCounters();
-      localStorage.removeItem(STORAGE_KEY);
-      localStorage.removeItem(LEGACY_STORAGE_KEY);
+      resetUsageCountersForTests();
       timers[Symbol.dispose]();
     },
   };

@@ -107,6 +107,7 @@ export function QueuedRunsControl({
   const projection = useQuietThreadProjection(
     scopeThreadRef(props.environmentId, props.threadId),
   )?.projection;
+  const projectionThread = projection?.thread;
   const promote = useAtomCommand(threadEnvironment.promoteQueuedRun);
   const resume = useAtomCommand(threadEnvironment.resumeThreadQueue);
   const cancel = useAtomCommand(threadEnvironment.cancelQueuedRun);
@@ -246,7 +247,7 @@ export function QueuedRunsControl({
   // Undo queues the message again, at the end of the queue.
   const restore = (
     removed: (typeof queued)[number],
-    thread: NonNullable<typeof projection>["thread"],
+    thread: NonNullable<typeof projectionThread>,
   ) => {
     if (!removed.message) return;
     void startTurn({
@@ -271,7 +272,7 @@ export function QueuedRunsControl({
 
   const remove = async (runId: RunId) => {
     const removed = queued.find((entry) => entry.run.id === runId);
-    const thread = projection?.thread;
+    const thread = projectionThread;
     setBusyRunId(runId);
     const result = await cancel({
       environmentId: props.environmentId,

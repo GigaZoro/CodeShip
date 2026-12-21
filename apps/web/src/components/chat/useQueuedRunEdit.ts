@@ -7,7 +7,6 @@ import {
   makeQueuedRunsAtom,
 } from "@t3tools/client-runtime/queued-run-edit";
 import type { ComposerDispatchMode } from "@t3tools/client-runtime/state/composer-dispatch";
-import type { ThreadStructure } from "@t3tools/client-runtime/state/shell";
 import { deriveThreadQueueWorkflowState } from "@t3tools/client-runtime/state/thread-workflows";
 import {
   PROVIDER_SEND_TURN_MAX_ATTACHMENTS,
@@ -215,7 +214,6 @@ export function useQueuedRunEdit(input: {
   readonly routeThreadRef: ScopedThreadRef;
   readonly threadDraftTarget: ComposerThreadTarget;
   readonly activeThreadId: ThreadId | null;
-  readonly serverProjection: ThreadStructure | null;
   readonly promptRef: { current: string };
   readonly composerRef: RefObject<ChatComposerHandle | null>;
 }) {
@@ -224,7 +222,6 @@ export function useQueuedRunEdit(input: {
     routeThreadRef,
     threadDraftTarget,
     activeThreadId,
-    serverProjection,
     promptRef,
     composerRef,
   } = input;
@@ -289,9 +286,13 @@ export function useQueuedRunEdit(input: {
   const beginEdit = useStableCallback((request: EditQueuedRunRequest) => {
     if (activeThreadId === null) return;
     if (editing !== null && editing.runId !== request.runId) clearEditDraft(editing.runId);
+    const threadRef = { environmentId, threadId: activeThreadId };
+    const projection = appAtomRegistry.get(
+      environmentThreadDetails.quietThreadAtom(threadRef),
+    )?.projection;
     const target = queuedRunEditDraftId(routeThreadRef, request.runId);
     const sentText = stripAttachmentOnlyBootstrapPrompt(request.text);
-    const message = serverProjection?.messages.find((message) => message.id === request.messageId);
+    const message = projection?.messages.find((message) => message.id === request.messageId);
     const context = message?.context;
     const referenced = new Set(collectInlineContextIds(sentText));
     const records = (context?.records ?? []).filter((record) => referenced.has(record.contextId));
@@ -303,10 +304,10 @@ export function useQueuedRunEdit(input: {
     store.clearComposerContent(target);
     store.clearDraftThread(target);
     store.setPrompt(target, text);
-    const run = serverProjection?.runs.find((run) => run.id === request.runId);
+    const run = projection?.runs.find((run) => run.id === request.runId);
     const followsThreadSelection = message?.followsThreadSelection === true;
     const originalModelSelection = followsThreadSelection
-      ? serverProjection?.thread.modelSelection
+      ? projection?.thread.modelSelection
       : run?.modelSelection;
     if (run && !followsThreadSelection)
       store.setModelSelection(target, run.modelSelection, { explicit: true, replaceOptions: true });
@@ -319,7 +320,6 @@ export function useQueuedRunEdit(input: {
       records.filter((record): record is EnvironmentContextRecord => record.kind === "environment"),
     );
     if (reply) store.setReplyTo(target, reply);
-    const threadRef = { environmentId, threadId: activeThreadId };
     queuedRunEdits.begin(
       editKey,
       {

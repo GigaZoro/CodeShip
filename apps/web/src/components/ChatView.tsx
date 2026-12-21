@@ -466,6 +466,17 @@ const EMPTY_COMPOSER_BANNER_ITEMS: ReadonlyArray<ThreadNotice> = [];
 
 const EMPTY_PENDING_FILE_SURFACE_IDS: ReadonlySet<string> = new Set();
 
+function hasUncommittedQueuedMessage(
+  optimisticMessages: ReadonlyArray<ChatMessage>,
+  committedMessages: ReadonlyArray<{ readonly id: MessageId }> | undefined,
+): boolean {
+  return optimisticMessages.some(
+    (message) =>
+      message.inputIntent === "queued_turn" &&
+      !committedMessages?.some((committed) => committed.id === message.id),
+  );
+}
+
 type ChatViewProps =
   | {
       environmentId: EnvironmentId;
@@ -596,7 +607,6 @@ export default function ChatView(props: ChatViewProps) {
     routeThreadRef,
     threadDraftTarget: baseComposerDraftTarget,
     activeThreadId: serverThread !== null || draftThread !== null ? threadId : null,
-    serverProjection,
     promptRef,
     composerRef,
   });
@@ -615,8 +625,9 @@ export default function ChatView(props: ChatViewProps) {
   const threadDetailLoading = threadSyncPhase === "loading";
   // Held back briefly, so a quick sync does not flash a status line at the end of the timeline.
   const delayedThreadSyncPhase = useDelayedStatus(routeThreadKey, threadSyncPhase);
+  const activeProviderThreadId = serverProjection?.thread.activeProviderThreadId;
   const activeProviderThread = serverProjection?.providerThreads.find(
-    (thread) => thread.id === serverProjection.thread.activeProviderThreadId,
+    (thread) => thread.id === activeProviderThreadId,
   );
   const activeThreadLiveTokenUsage = latestProviderTurnTokenUsage(
     serverProjection?.providerTurns ?? [],
@@ -3241,7 +3252,6 @@ export default function ChatView(props: ChatViewProps) {
       routeThreadRef,
       routeThreadKey,
       currentRouteThreadKeyRef,
-      serverProjection,
       activeThread,
       timelineMessages,
       phase,
@@ -3639,11 +3649,7 @@ export default function ChatView(props: ChatViewProps) {
   // something, by its own rule: an optimistic message stops counting once the server has it.
   const hasQueuedTurns =
     queuedRunCount > 0 ||
-    optimisticUserMessages.some(
-      (message) =>
-        message.inputIntent === "queued_turn" &&
-        !serverProjection?.messages.some((committed) => committed.id === message.id),
-    );
+    hasUncommittedQueuedMessage(optimisticUserMessages, serverProjection?.messages);
   const scrollToEndAttention = pendingApprovals.some(
     (approval) => !heldApprovalRequestIds.has(approval.requestId),
   )

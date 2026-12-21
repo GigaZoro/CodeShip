@@ -18,8 +18,9 @@ import {
 import * as Schema from "effect/Schema";
 
 import { getLocalStorageItem, setLocalStorageItem } from "../hooks/useLocalStorage";
+import { BLOCKED_MINUTES_STORAGE_KEY } from "./storageKeys";
 
-export const BLOCKED_MINUTES_STORAGE_KEY = "t3code:ui-feedback:blocked-minutes:v1";
+export { BLOCKED_MINUTES_STORAGE_KEY };
 const FLUSH_DELAY_MS = 2_000;
 
 const BlockedReasonClassSchema = Schema.Literals(NEEDS_YOU_REASON_CLASSES);
@@ -350,4 +351,19 @@ export function clearBlockedMinutes(now = new Date()): void {
 export function subscribeBlockedMinutes(listener: () => void): () => void {
   listeners.add(listener);
   return () => listeners.delete(listener);
+}
+
+export function resetBlockedMinutesForTests(): void {
+  if (flushTimer !== null) {
+    clearTimeout(flushTimer);
+    flushTimer = null;
+  }
+  state = null;
+  activeByKey = new Map();
+  pending = null;
+  try {
+    localStorage.removeItem(BLOCKED_MINUTES_STORAGE_KEY);
+  } catch {
+    // Tests without a writable localStorage still reset in-memory state.
+  }
 }

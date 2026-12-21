@@ -1,6 +1,7 @@
 import * as Schema from "effect/Schema";
 
 import { getLocalStorageItem, setLocalStorageItem } from "../hooks/useLocalStorage";
+import { REMINDER_STORAGE_KEY as STORAGE_KEY } from "./storageKeys";
 
 export const UiFeedbackReminderMode = Schema.Literals(["auto", "on", "off"]);
 export type UiFeedbackReminderMode = typeof UiFeedbackReminderMode.Type;
@@ -14,7 +15,6 @@ const ReminderDocument = Schema.Struct({
 });
 export type UiFeedbackReminderState = typeof ReminderDocument.Type;
 
-const STORAGE_KEY = "t3code:ui-feedback:reminder:v1";
 export const REMINDER_HOUR = 18;
 const QUIET_DAYS_BEFORE_AUTO_REMINDER = 2;
 const DAY_MS = 86_400_000;

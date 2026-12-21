@@ -20,6 +20,7 @@ import {
   observeNeedsYouBlocked,
   readBlockedMinutesLog,
   reconcileBlockedMinutesFromStorage,
+  resetBlockedMinutesForTests,
   syncBlockedMinutesForExport,
 } from "./needsYouBlockedStore";
 import { buildUiFeedbackMarkdown } from "./uiFeedbackExport";
@@ -29,14 +30,12 @@ const environmentId = EnvironmentId.make("environment-1");
 const baseNow = new Date(2026, 11, 20, 12, 0, 0);
 
 function blockedTest(): Disposable {
+  resetBlockedMinutesForTests();
   const timers = fakeTimers();
   vi.setSystemTime(baseNow);
   return {
     [Symbol.dispose]() {
-      observeNeedsYouBlocked(collectNeedsYouThreads([], { now: baseNow.toISOString() }), baseNow);
-      clearBlockedMinutes(baseNow);
-      localStorage.removeItem(BLOCKED_MINUTES_STORAGE_KEY);
-      reconcileBlockedMinutesFromStorage(baseNow);
+      resetBlockedMinutesForTests();
       timers[Symbol.dispose]();
     },
   };
@@ -366,5 +365,36 @@ describe("needsYouBlockedStore", () => {
     // Both threads remain open from the 12:01 clear to the 12:03 flush -> 2 min each = 4 min total, none before 12:01.
     assert.strictEqual(summary.today.total, 4);
     assert.strictEqual(summary.last7Days.direction, "insufficient-data");
+  });
+
+  it("isolates blocked-minutes tests from stale persisted episodes left by earlier app mounts", () => {
+    // Simulate an earlier browser test mounting UiFeedbackHost with a fixture Needs-You thread
+    // created months ago and flushing on unmount before this test starts.
+    const leakedObservedAt = new Date(2026, 11, 20, 21, 19, 0);
+    const leakedThread = approvalThread("leaked-fixture", new Date("2026-03-17T19:12:28.000Z"));
+    observeNeedsYouBlocked(
+      collectNeedsYouThreads([leakedThread], { now: leakedObservedAt.toISOString() }),
+      leakedObservedAt,
+    );
+    flushBlockedMinutes(leakedObservedAt);
+
+    using _test = blockedTest();
+    const start = new Date(2026, 11, 20, 11, 45, 0);
+    const thread = approvalThread("clean", start);
+    observeNeedsYouBlocked(
+      collectNeedsYouThreads([thread], { now: baseNow.toISOString() }),
+      baseNow,
+    );
+    const tenMinutesLater = new Date(2026, 11, 20, 12, 10, 0);
+    const exported = syncBlockedMinutesForExport(tenMinutesLater);
+    const summary = selectBlockedMinutesByDay({
+      intervals: Object.values(exported.episodes),
+      archivedMs: exported.archivedMs,
+      now: tenMinutesLater.getTime(),
+      timeZone: "local",
+      recordedSince: exported.recordedSince,
+      clearedAtMs: exported.clearedAtMs,
+    });
+    assert.strictEqual(summary.today.byClass.blocked, 25);
   });
 });

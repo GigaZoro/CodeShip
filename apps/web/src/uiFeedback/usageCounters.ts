@@ -6,11 +6,13 @@ import {
   setLocalStorageItem,
 } from "../hooks/useLocalStorage";
 import { randomUUID } from "../lib/utils";
+import {
+  LEGACY_USAGE_COUNTERS_STORAGE_KEY as LEGACY_STORAGE_KEY,
+  USAGE_COUNTERS_STORAGE_KEY,
+} from "./storageKeys";
 
-export const USAGE_COUNTERS_STORAGE_KEY = "t3code:ui-feedback:counters:v2";
+export { USAGE_COUNTERS_STORAGE_KEY };
 const STORAGE_KEY = USAGE_COUNTERS_STORAGE_KEY;
-/** Counts from before they were dated; read once, moved into `undated`, then removed. */
-const LEGACY_STORAGE_KEY = "t3code:ui-feedback:counters:v1";
 /** Bounds storage: a new key past this cap is dropped, existing keys keep counting. */
 const MAX_USAGE_COUNTER_KEYS = 400;
 /** Days kept, today included; older days are dropped when counters load or save. */
@@ -257,4 +259,19 @@ export function clearUsageCounters(): void {
 export function subscribeUsageCounters(listener: () => void): () => void {
   listeners.add(listener);
   return () => listeners.delete(listener);
+}
+
+export function resetUsageCountersForTests(): void {
+  if (flushTimer !== null) {
+    clearTimeout(flushTimer);
+    flushTimer = null;
+  }
+  state = null;
+  unsaved = new Map();
+  try {
+    localStorage.removeItem(STORAGE_KEY);
+    localStorage.removeItem(LEGACY_STORAGE_KEY);
+  } catch {
+    // Tests without a writable localStorage still reset in-memory state.
+  }
 }
