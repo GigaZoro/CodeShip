@@ -114,6 +114,7 @@ class ThreadToolMissingError extends Schema.TaggedError<ThreadToolMissingError>(
 
 export class ThreadUsageError extends Schema.TaggedError<ThreadUsageError>()("ThreadUsageError", {
   detail: Schema.String,
+  cause: Schema.optional(Schema.Defect()),
 }) {
   override readonly [Runtime.errorReported] = false;
   override get message(): string {
@@ -1205,7 +1206,7 @@ const releaseWorktreeCommand = Command.make("release-worktree", {
                   }),
             ),
           WorktreeBackupError: (error) =>
-            Effect.fail(new ThreadUsageError({ detail: error.message })),
+            Effect.fail(new ThreadUsageError({ detail: error.message, cause: error })),
         }),
         reportThreadErrors,
       );
