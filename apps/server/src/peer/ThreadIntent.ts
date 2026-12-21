@@ -284,7 +284,7 @@ export function provesCheckPassed(
   command: string,
   options: { readonly pipefail?: boolean } = {},
 ): boolean {
-  const steps = tokenizeShellList(command);
+  const steps = tokenizeShellList(command, { redirections: true });
   if (!steps) return false;
   const lastSequence = steps.findLastIndex((step) => step.separator === ";");
   let pipefail = options.pipefail ?? false;

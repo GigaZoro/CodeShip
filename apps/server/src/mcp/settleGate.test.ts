@@ -126,6 +126,11 @@ describe("settleRefusals", () => {
     "vp test &&",
     "exit 0; vp test",
     "builtin exit 0; vp test",
+    "vp test run a.test.ts 2>&1 | tail -5",
+    "vp test run a.test.ts\necho done",
+    "vp test run a.test.ts > >(tee log)",
+    "sh <<EOF\nvp test\nEOF",
+    "vp test run a.test.ts 2>",
   ])("refuses a zero exit that cannot prove the newest check passed: %s", (command) => {
     const [reason] = settleRefusals({
       codeOutcome: true,

@@ -17,6 +17,11 @@ describe("provesCheckPassed", () => {
     "printf input | node scripts/upstream-sync.ts",
     "vp test -t 'a || b & c' && vp test -t \"x; y | z\"",
     String.raw`vp test -t a\|b`,
+    "vp test run a.test.ts > log 2>&1",
+    'vp test run a.test.ts &>> "$S/log" && echo ok',
+    "set -o pipefail\nvp test run a.test.ts 2>&1 | tail -5",
+    "cd apps/server &&\n  vp test run a.test.ts\n",
+    "vp test run \\\n  a.test.ts;",
   ])("accepts a zero exit from %s", (command) => {
     expect(ThreadIntent.provesCheckPassed(command)).toBe(true);
   });
