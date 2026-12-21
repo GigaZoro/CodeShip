@@ -249,12 +249,13 @@ const requireActive = () => {
 /** Runs one install; returns the end of its output when it fails. */
 const installOnce = async (cwd: string) => {
   requireActive();
-  // Closed stdin and --yes keep pnpm unattended. The shell also handles Windows vp shims.
+  // Closed stdin and --yes keep pnpm unattended; NO_GRAPHICS keeps miette diagnostics on one line
+  // so busy-file detection matches pnpm 12 output. The shell also handles Windows vp shims.
   const child = NodeChildProcess.spawn("vp i --frozen-lockfile -- --yes", {
     cwd,
     shell: true,
     stdio: ["ignore", "pipe", "pipe"],
-    env: { ...process.env, T3CODE_WORKTREE_PATH: cwd },
+    env: { ...process.env, NO_GRAPHICS: "1", T3CODE_WORKTREE_PATH: cwd },
   });
   activeInstall = child;
   let output = "";

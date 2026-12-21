@@ -3243,7 +3243,7 @@ import * as path from "node:path";
 if (process.env.T3_TEST_REJECT_INSTALL) throw new Error("unexpected repeat install");
 if (process.env.T3_TEST_HANG_INSTALL) {
   // Ends with its pipe, so it outlives neither the test nor a setup that exited before it connected.
-  process.stderr.write(process.env.T3_TEST_BUSY_FILE + "\n");
+  process.stderr.write(JSON.parse(process.env.T3_TEST_BUSY_FILE) + "\n");
   const pipe = net.connect(process.env.T3_TEST_HANG_INSTALL, () => pipe.write(String(process.pid)));
   pipe.on("error", () => {});
   pipe.on("close", () => process.exit(1));
@@ -3253,6 +3253,7 @@ if (process.env.T3_TEST_HANG_INSTALL) {
 const inStage = process.cwd().includes(path.sep + "setup-stage" + path.sep);
 const inWindowsStage = process.platform === "win32" && inStage;
 fs.appendFileSync(process.env.T3_TEST_INSTALL_LOG, (inStage ? "stage" : "install") + "\n");
+fs.appendFileSync(process.env.T3_TEST_NO_GRAPHICS_LOG, (process.env.NO_GRAPHICS ?? "") + "\n");
 if (!inWindowsStage && process.env.T3_TEST_FAIL_FALLBACK) throw new Error("failed fallback");
 if (inWindowsStage && process.env.T3_TEST_SETUP_PID) {
   fs.writeFileSync("owner-sentinel.txt", "keep");
@@ -3266,7 +3267,12 @@ fs.mkdirSync("apps/server/node_modules", { recursive: true });
 fs.writeFileSync("apps/server/node_modules/helper.js", "module");
 const runs = fs.readFileSync(process.env.T3_TEST_INSTALL_LOG, "utf8").split("\n").length - 1;
 if (runs <= Number(process.env.T3_TEST_INSTALL_FAILURES)) {
-  process.stderr.write(process.env.T3_TEST_INSTALL_FAILURE + "\n");
+  const failure = JSON.parse(
+    process.env.T3_TEST_WRAPPED_INSTALL_FAILURE && process.env.NO_GRAPHICS !== "1"
+      ? process.env.T3_TEST_WRAPPED_INSTALL_FAILURE
+      : process.env.T3_TEST_INSTALL_FAILURE,
+  );
+  process.stderr.write(failure + "\n");
   process.exit(1);
 }
 if (!fs.existsSync("apps/server/node_modules/hardlinked.txt")) {
@@ -3327,8 +3333,21 @@ fs.writeFileSync("node_modules/seen-inputs.json", JSON.stringify(Object.fromEntr
           const failStage = scenario === "a failed private install";
           const stageStream =
             scenario === "unverifiable staged setup output" || failFallback || failStage;
+          const windowsBusyFile = [
+            "Error: installing dependencies",
+            "    Diagnostic severity: error",
+            '    Caused by: failed to import "C:\\\\Users\\\\Admin\\\\AppData\\\\Local\\\\pnpm\\\\store\\\\v11\\\\files\\\\01\\\\ba1c5f69c1" to "C:\\\\worktree\\\\.t3\\\\setup-stage\\\\repo\\\\node_modules\\\\.pnpm\\\\example\\\\node_modules\\\\example\\\\index.js": The process cannot access the file because it is being used by another process. (os error 32)',
+          ].join("\n");
+          const windowsWrappedBusyFile = [
+            "Error:   × installing dependencies",
+            '  ╰─▶ failed to import "C:\\\\Users\\\\Admin\\\\AppData\\\\Local\\\\pnpm\\\\store\\\\v11\\\\',
+            '      files\\\\01\\\\ba1c5f69c1" to "C:\\\\worktree\\\\.t3\\\\setup-stage\\\\repo\\\\',
+            '      node_modules\\\\.pnpm\\\\example\\\\node_modules\\\\example\\\\index.js": The',
+            "      process cannot access the file because it is being used by another",
+            "      process. (os error 32)",
+          ].join("\n");
           const busyFile = isWindowsHost
-            ? 'failed to import "store/files/01/ab" to "node_modules/.pnpm/example/node_modules/example/index.js": The process cannot access the file because it is being used by another process. (os error 32)'
+            ? windowsBusyFile
             : "EBUSY: resource busy or locked, open 'node_modules/.pnpm/example/node_modules/example/index.js'";
           const busyOnce = { text: busyFile, failures: 1, reruns: 1 };
           const installFailures: Partial<Record<(typeof scenarios)[number], typeof busyOnce>> = {
@@ -3351,22 +3370,32 @@ fs.writeFileSync("node_modules/seen-inputs.json", JSON.stringify(Object.fromEntr
           const outsidePnpmfile = scenario === "a staged pnpmfile outside the checkout";
           const outsideConfig = NodePath.join(fixturePackageManager, "outside.cjs");
           const installLog = NodePath.join(fixturePackageManager, "install.log");
+          const noGraphicsLog = NodePath.join(fixturePackageManager, "no-graphics.log");
           if (outsidePnpmfile) yield* fs.writeFileString(outsideConfig, "preserve");
           const hostEnvEntries = Object.entries(process.env);
           const hostPath =
             hostEnvEntries.find(([name]) => name.toUpperCase() === "PATH")?.[1] ?? "";
           const env = {
-            ...Object.fromEntries(hostEnvEntries.filter(([name]) => name.toUpperCase() !== "PATH")),
+            ...Object.fromEntries(
+              hostEnvEntries.filter(
+                ([name]) => name.toUpperCase() !== "PATH" && name.toUpperCase() !== "NO_GRAPHICS",
+              ),
+            ),
             T3_TEST_CONCURRENT_WORKTREE: race ? worktree : "",
             T3_TEST_NODE: process.execPath,
             T3_TEST_INSTALL_LOG: installLog,
+            T3_TEST_NO_GRAPHICS_LOG: noGraphicsLog,
             T3_TEST_OUTSIDE_PNPMFILE: outsidePnpmfile ? outsideConfig : "",
             T3_TEST_STAGE_STREAM: stageStream ? "1" : "",
             T3_TEST_FAIL_STAGE: failStage ? "1" : "",
             T3_TEST_FAIL_FALLBACK: failFallback ? "1" : "",
             T3_TEST_HANG_INSTALL: "",
-            T3_TEST_BUSY_FILE: busyFile,
-            T3_TEST_INSTALL_FAILURE: installFailure?.text ?? "",
+            T3_TEST_BUSY_FILE: JSON.stringify(busyFile),
+            T3_TEST_INSTALL_FAILURE: JSON.stringify(installFailure?.text ?? ""),
+            T3_TEST_WRAPPED_INSTALL_FAILURE:
+              isWindowsHost && installFailure?.text === busyFile
+                ? JSON.stringify(windowsWrappedBusyFile)
+                : "",
             T3_TEST_INSTALL_FAILURES: String(installFailure?.failures ?? 0),
             T3_TEST_VP: fixturePackageManager,
             T3_TEST_STORE: isWindowsHost ? fixturePackageManager : "",
@@ -3548,6 +3577,7 @@ fs.writeFileSync("node_modules/seen-inputs.json", JSON.stringify(Object.fromEntr
             expect(yield* fs.readFileString(installLog)).toBe(
               (dirtyInstallInput ? "install\n" : "stage\n").repeat(1 + reruns),
             );
+            expect(yield* fs.readFileString(noGraphicsLog)).toBe("1\n".repeat(1 + reruns));
             expect(setup.output.split(retryStep).length - 1).toBe(reruns);
             if (failInstall) {
               expect(yield* fs.readFileString(failed)).toContain(installFailure.text);

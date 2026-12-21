@@ -19,13 +19,12 @@ export const INSTALL_BUSY_RETRIES = 1;
  * A store file another program holds open for a moment, such as a Windows antivirus scan, ends an
  * install that a rerun finishes: pnpm 12 opens a store file before it creates the copy and writes
  * package.json last, so the rerun only adds missing files. EPERM and access denied also mean real
- * permission errors, so they end setup at once.
+ * permission errors, so they end setup at once; numeric os error 32 is Windows-only (POSIX EPIPE).
  */
 export const isBusyFileFailure = (output: string, windows = windowsSetupHost) =>
-  /\bEBUSY: resource busy or locked, (?:copyfile|link|mkdir|open|rename|rmdir|symlink|unlink) '/.test(
-    output,
-  ) ||
-  (windows && /\bfailed to import "[^"\r\n]+" to "[^"\r\n]+": .*\(os error 32\)/.test(output));
+  /\bEBUSY: resource busy or locked, [a-z]+ '/.test(output) ||
+  (windows &&
+    /\bfailed to import "[^"\r\n]+" to "[^"\r\n]+": [^\r\n]*\(os error 32\)/.test(output));
 
 const GIT_OUTPUT_LIMIT = 8 * 1024 * 1024;
 const git = (cwd: string, ...args: string[]) =>
