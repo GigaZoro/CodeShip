@@ -1247,6 +1247,12 @@ export const OrchestrationV2Run = Schema.Struct({
       completedAtMs: Schema.NullOr(NonNegativeInt),
     }),
   ),
+  /**
+   * Whether a person asked to reopen this terminal run (restart revival, undelivered retry, or
+   * preparation retry). When set, this decides worktree-recovery retry eligibility instead of the
+   * original message or earlier queue-release attribution.
+   */
+  reopenedByPerson: Schema.optional(Schema.Boolean),
   /** This queued selection needs a matching Auto decision before it can start. */
   queueNeedsAutoRoute: Schema.optional(Schema.Literal(true)),
   /** A changed account invalidates the decision, but the task's routing requirements still apply. */

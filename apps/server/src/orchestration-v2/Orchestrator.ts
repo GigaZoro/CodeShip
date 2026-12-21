@@ -1695,13 +1695,20 @@ interface DispatchMessageOptions {
 function reopenedRun(
   run: OrchestrationV2Run,
   waitsForMemory: boolean,
+  askedByPerson: boolean,
   at: DateTime.Utc,
 ): OrchestrationV2Run {
   const { abort: _abort, interruptedAtToolLimit: _limit, memoryAdmission, ...rest } = run;
-  if (!waitsForMemory) return rest;
   return {
     ...rest,
-    memoryAdmission: { waitingSince: memoryAdmission?.waitingSince ?? run.completedAt ?? at },
+    reopenedByPerson: askedByPerson,
+    ...(waitsForMemory
+      ? {
+          memoryAdmission: {
+            waitingSince: memoryAdmission?.waitingSince ?? run.completedAt ?? at,
+          },
+        }
+      : {}),
   };
 }
 
@@ -18397,11 +18404,12 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       readonly at: DateTime.Utc;
       // Only a start a person makes, or one asked for by hand, skips the memory admission.
       readonly waitsForMemory: boolean;
+      readonly askedByPerson: boolean;
     },
     events: Ref.Ref<Array<OrchestrationV2DomainEvent>>,
     effects: Ref.Ref<Array<PendingOrchestrationEffectV2>>,
   ) {
-    const { run, attempt, rootNode, status, waitsForMemory } = rerun;
+    const { run, attempt, rootNode, status, waitsForMemory, askedByPerson } = rerun;
     const emitEvent = emit(events, command);
     const scope = {
       threadId: command.threadId,
@@ -18421,7 +18429,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       payload: { ...rootNode, status: "pending", startedAt: null, completedAt: null },
     });
     const rerunRun: OrchestrationV2Run = {
-      ...reopenedRun(run, waitsForMemory, rerun.at),
+      ...reopenedRun(run, waitsForMemory, askedByPerson, rerun.at),
       status,
       queuePosition: null,
       startedAt: null,
@@ -18439,11 +18447,15 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
   const reviveRestartCutRun = Effect.fn("Orchestrator.reviveRestartCutRun")(function* (
     command: RevivingCommand,
     projection: RerunProjection,
-    revival: { readonly run: OrchestrationV2Run; readonly waitsForMemory: boolean },
+    revival: {
+      readonly run: OrchestrationV2Run;
+      readonly waitsForMemory: boolean;
+      readonly askedByPerson: boolean;
+    },
     events: Ref.Ref<Array<OrchestrationV2DomainEvent>>,
     effects: Ref.Ref<Array<PendingOrchestrationEffectV2>>,
   ) {
-    const { run, waitsForMemory } = revival;
+    const { run, waitsForMemory, askedByPerson } = revival;
     const attempt = projection.attempts.find((candidate) => candidate.id === run.activeAttemptId);
     const rootNode = projection.nodes.find((candidate) => candidate.id === run.rootNodeId);
     const runItems = projection.turnItems.filter((item) => item.runId === run.id);
@@ -18543,6 +18555,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         status: prepare ? "preparing" : "starting",
         at: now,
         waitsForMemory,
+        askedByPerson,
       },
       events,
       effects,
@@ -18605,7 +18618,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       (yield* reviveRestartCutRun(
         command,
         projection,
-        { run: cut, waitsForMemory },
+        { run: cut, waitsForMemory, askedByPerson },
         events,
         effects,
       )) === undefined
@@ -18624,7 +18637,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       const declined = yield* reviveRestartCutRun(
         command,
         projection,
-        { run, waitsForMemory },
+        { run, waitsForMemory, askedByPerson: command.automatic !== true },
         events,
         effects,
       );
@@ -18736,6 +18749,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           status: "starting",
           at: now,
           waitsForMemory,
+          askedByPerson: command.automatic !== true,
         },
         events,
         effects,
@@ -18852,7 +18866,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       ...scope,
       type: "run.updated",
       payload: {
-        ...reopenedRun(state.run, waitsForMemory, now),
+        ...reopenedRun(state.run, waitsForMemory, command.automatic !== true, now),
         status: "preparing",
         completedAt: null,
       },

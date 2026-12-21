@@ -950,15 +950,9 @@ const make = Effect.gen(function* () {
       const reservedBranches = Effect.fn("ThreadLaunchService.reservedBranches")(function* (
         sharedWorktree?: string,
       ) {
-        const snapshot = yield* threads.getShellSnapshot({
-          projectId: input.projectId,
-          location: "active",
-          unsettledOnly: true,
-        });
-        return snapshot.threads.flatMap((candidate) =>
-          candidate.id !== threadId &&
-          candidate.worktreePath !== sharedWorktree &&
-          candidate.branch !== null
+        const reserved = yield* projections.listUnsettledActiveThreadBranches(input.projectId);
+        return reserved.flatMap((candidate) =>
+          candidate.id !== threadId && candidate.worktreePath !== sharedWorktree
             ? [candidate.branch]
             : [],
         );

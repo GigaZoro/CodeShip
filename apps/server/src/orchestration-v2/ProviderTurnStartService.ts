@@ -2301,14 +2301,23 @@ export const layer: Layer.Layer<
           (isPersonOnReturnCompaction ||
             current.demandId === undefined ||
             current.demandId === originalDemandId("message", thread.id, message.id));
-        const followUpAt = isPersonMessage ? DateTime.toEpochMillis(message.createdAt) : undefined;
-        // The person who wrote a queued message may not have resumed it. Older failure
+        const followUpAt =
+          current.reopenedByPerson === false
+            ? undefined
+            : isPersonMessage
+              ? DateTime.toEpochMillis(message.createdAt)
+              : undefined;
+        // Reopened runs follow who asked to reopen them so automatic retries and MCP revivals
+        // cannot reuse an earlier human release or original message after a newer failure.
+        // Otherwise, the person who wrote a queued message may not have resumed it; older failure
         // acknowledgements don't say who resumed the queue, so they can't authorize a retry.
         const explicitRetry =
-          current.queueReleasedBy === "client" ||
-          (current.queueReleasedBy === undefined &&
-            current.queueReleasedForFailure === undefined &&
-            isPersonMessage);
+          current.reopenedByPerson !== undefined
+            ? current.reopenedByPerson
+            : current.queueReleasedBy === "client" ||
+              (current.queueReleasedBy === undefined &&
+                current.queueReleasedForFailure === undefined &&
+                isPersonMessage);
         const failRecovery = Effect.fn("ProviderTurnStartService.failRecovery")(function* (
           error:
             | WorktreeRecreateNoBaseError

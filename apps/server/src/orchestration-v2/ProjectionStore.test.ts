@@ -5593,6 +5593,131 @@ const assertProjectScopedShells = Effect.fn("assertProjectScopedShells")(functio
   return { projectId, activeThreadId, forkThreadId, otherThreadId };
 });
 
+it.effect("lists unsettled active thread branches for one project without fork ancestors", () =>
+  Effect.gen(function* () {
+    const store = yield* ProjectionStore.ProjectionStoreV2;
+    const now = yield* DateTime.now;
+    const projectId = ProjectId.make("project:reserved-branches");
+    const otherProjectId = ProjectId.make("project:reserved-branches-other");
+    const id = (name: string) => ThreadId.make(`thread:reserved-branches:${name}`);
+    const create = (input: {
+      readonly name: string;
+      readonly projectId?: ProjectId;
+      readonly branch: string | null;
+      readonly worktreePath: string | null;
+      readonly archivedAt?: DateTime.Utc | null;
+      readonly deletedAt?: DateTime.Utc | null;
+      readonly settledAt?: DateTime.Utc | null;
+      readonly settledOverride?: "active" | "settled" | null;
+      readonly forkedFromThreadId?: ThreadId;
+    }) =>
+      store.apply({
+        id: EventId.make(`event:reserved-branches:${input.name}`),
+        type: "thread.created",
+        threadId: id(input.name),
+        occurredAt: now,
+        payload: {
+          createdBy: "user",
+          creationSource: "web",
+          id: id(input.name),
+          projectId: input.projectId ?? projectId,
+          title: input.name,
+          providerInstanceId,
+          modelSelection,
+          runtimeMode: "full-access",
+          interactionMode: "default",
+          branch: input.branch,
+          worktreePath: input.worktreePath,
+          activeProviderThreadId: null,
+          lineage: {
+            parentThreadId: null,
+            relationshipToParent: null,
+            rootThreadId: id(input.name),
+          },
+          forkedFrom:
+            input.forkedFromThreadId === undefined
+              ? null
+              : {
+                  type: "run",
+                  threadId: input.forkedFromThreadId,
+                  runId: RunId.make("run:reserved-branches:ancestor"),
+                },
+          createdAt: now,
+          updatedAt: now,
+          archivedAt: input.archivedAt ?? null,
+          settledOverride: input.settledOverride ?? null,
+          settledAt: input.settledAt ?? null,
+          lastVisitedAt: null,
+          deletedAt: input.deletedAt ?? null,
+        },
+      });
+
+    yield* create({
+      name: "archived-ancestor",
+      branch: "feat/archived-ancestor",
+      worktreePath: "/repo-wt/archived-ancestor",
+      archivedAt: now,
+    });
+    yield* create({
+      name: "active-unsettled",
+      branch: "feat/active-unsettled",
+      worktreePath: "/repo-wt/active-unsettled",
+    });
+    yield* create({
+      name: "active-fork",
+      branch: "feat/active-fork",
+      worktreePath: "/repo-wt/active-fork",
+      forkedFromThreadId: id("archived-ancestor"),
+    });
+    yield* create({
+      name: "branchless",
+      branch: null,
+      worktreePath: "/repo-wt/branchless",
+    });
+    yield* create({
+      name: "settled-at",
+      branch: "feat/settled-at",
+      worktreePath: "/repo-wt/settled-at",
+      settledAt: now,
+    });
+    yield* create({
+      name: "settled-override",
+      branch: "feat/settled-override",
+      worktreePath: "/repo-wt/settled-override",
+      settledOverride: "settled",
+    });
+    yield* create({
+      name: "deleted",
+      branch: "feat/deleted",
+      worktreePath: "/repo-wt/deleted",
+      deletedAt: now,
+    });
+    yield* create({
+      name: "other-project",
+      projectId: otherProjectId,
+      branch: "feat/other-project",
+      worktreePath: "/repo-wt/other-project",
+    });
+
+    const rows = yield* store.listUnsettledActiveThreadBranches(projectId);
+    assert.sameDeepMembers(
+      [...rows],
+      [
+        {
+          id: id("active-unsettled"),
+          branch: "feat/active-unsettled",
+          worktreePath: "/repo-wt/active-unsettled",
+        },
+        {
+          id: id("active-fork"),
+          branch: "feat/active-fork",
+          worktreePath: "/repo-wt/active-fork",
+        },
+      ],
+    );
+  }).pipe(Effect.provide(layerTest)),
+);
+
 it.effect("SQL shells read a subagent family and a worktree's threads", () =>
   Effect.gen(function* () {
     const store = yield* ProjectionStore.ProjectionStoreV2;

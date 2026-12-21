@@ -979,6 +979,15 @@ export interface ProjectionStoreV2Shape {
   readonly listActiveThreads: (
     projectId?: ProjectId,
   ) => Effect.Effect<ReadonlyArray<ActiveThreadListEntry>, ProjectionStoreV2Error>;
+  /** Branch and worktree identity of unsettled active threads in a project. */
+  readonly listUnsettledActiveThreadBranches: (projectId: ProjectId) => Effect.Effect<
+    ReadonlyArray<{
+      readonly id: ThreadId;
+      readonly branch: string;
+      readonly worktreePath: string | null;
+    }>,
+    ProjectionStoreV2Error
+  >;
   /** Older settled thread ids below a cursor, newest settle first, and per-project counts. */
   readonly listOlderSettledThreads: (
     query: OlderSettledThreadsQuery,
@@ -13836,6 +13845,33 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
       }));
     }, Effect.mapError(shellSnapshotReadError));
 
+    const listUnsettledActiveThreadBranches = Effect.fn(
+      "ProjectionStore.listUnsettledActiveThreadBranches",
+    )(function* (projectId: ProjectId) {
+      const rows = yield* sql<{
+        readonly thread_id: string;
+        readonly branch: string;
+        readonly worktree_path: string | null;
+      }>`
+        SELECT
+          t.thread_id,
+          json_extract(t.payload_json, '$.branch') AS branch,
+          json_extract(t.payload_json, '$.worktreePath') AS worktree_path
+        FROM orchestration_v2_projection_threads t
+        WHERE t.deleted_at IS NULL
+          AND t.archived_at IS NULL
+          AND t.project_id = ${projectId}
+          AND json_extract(t.payload_json, '$.branch') IS NOT NULL
+          AND json_extract(t.payload_json, '$.settledAt') IS NULL
+          AND json_extract(t.payload_json, '$.settledOverride') IS NOT 'settled'
+      `;
+      return rows.map((row) => ({
+        id: ThreadId.make(row.thread_id),
+        branch: row.branch,
+        worktreePath: row.worktree_path,
+      }));
+    }, Effect.mapError(shellSnapshotReadError));
+
     const getThreadLinkMetadata = Effect.fn("ProjectionStore.getThreadLinkMetadata")(function* (
       threadIds: ReadonlyArray<ThreadId>,
     ) {
@@ -14075,6 +14111,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
       countThreads: readOnReader(countThreads),
       listActiveShellIndex: readOnReader(listActiveShellIndex),
       listActiveThreads: readOnReader(listActiveThreads),
+      listUnsettledActiveThreadBranches: readOnReader(listUnsettledActiveThreadBranches),
       readShellSnapshot: readOnReader(readShellSnapshot),
       listOlderSettledThreads: readOnReader(listOlderSettledThreads),
       getThreadShell: readOnReader(getThreadShell),

@@ -328,6 +328,7 @@ function makeLocalCommandHarness(input: {
   readonly demandId?: string;
   readonly queueReleasedBy?: "client" | "mcp";
   readonly queueReleasedForFailure?: boolean;
+  readonly reopenedByPerson?: boolean;
   readonly scheduledTaskId?: ScheduledTaskId;
   readonly logoutFailure?: string;
   readonly openFailure?: unknown;
@@ -427,6 +428,7 @@ function makeLocalCommandHarness(input: {
     ...(input.manualContinuation ? { manualContinuationOfRunId: RunId.make("stopped-run") } : {}),
     ...(input.demandId === undefined ? {} : { demandId: input.demandId }),
     ...(input.queueReleasedBy && { queueReleasedBy: input.queueReleasedBy }),
+    ...(input.reopenedByPerson === undefined ? {} : { reopenedByPerson: input.reopenedByPerson }),
     ...(input.queueReleasedForFailure
       ? {
           queueReleasedForFailure: {
@@ -4687,6 +4689,8 @@ effectIt.effect(
         { queueReleasedBy: "mcp" },
         { queueReleasedBy: "mcp", queueReleasedForFailure: true },
         { queueReleasedForFailure: true },
+        { queueReleasedBy: "client", reopenedByPerson: false },
+        { reopenedByPerson: false },
       ] as const) {
         const unattended = makeLocalCommandHarness({
           text: "Continue",
@@ -4706,30 +4710,35 @@ effectIt.effect(
         ]);
       }
 
-      const resumedQueued = makeLocalCommandHarness({
-        text: "Continue",
-        createdBy: "agent",
-        queueReleasedBy: "client",
-        worktreesDir,
-        worktreePath,
-        workspaceRoot,
-        fileSystem,
-        realGuard: true,
-      });
-      resumedQueued.createWorktree.mockReturnValue(branchInUse);
-      yield* resumedQueued.startWithRetry;
-      expect(resumedQueued.createWorktree).toHaveBeenCalledTimes(1);
-      expect(resumedQueued.projection().turnItems).toMatchObject([
-        {
-          type: "error",
-          failure: {
-            code: "workspace_missing:branch_in_use",
-            message: expect.stringContaining(
-              "its branch is already checked out in another worktree",
-            ),
+      for (const explicit of [
+        { queueReleasedBy: "client" as const },
+        { queueReleasedBy: "mcp" as const, reopenedByPerson: true },
+      ]) {
+        const resumedQueued = makeLocalCommandHarness({
+          text: "Continue",
+          createdBy: "agent",
+          ...explicit,
+          worktreesDir,
+          worktreePath,
+          workspaceRoot,
+          fileSystem,
+          realGuard: true,
+        });
+        resumedQueued.createWorktree.mockReturnValue(branchInUse);
+        yield* resumedQueued.startWithRetry;
+        expect(resumedQueued.createWorktree).toHaveBeenCalledTimes(1);
+        expect(resumedQueued.projection().turnItems).toMatchObject([
+          {
+            type: "error",
+            failure: {
+              code: "workspace_missing:branch_in_use",
+              message: expect.stringContaining(
+                "its branch is already checked out in another worktree",
+              ),
+            },
           },
-        },
-      ]);
+        ]);
+      }
 
       // A human return compaction in web or mobile bypasses circuit_open and retries recovery.
       for (const creationSource of ["web", "mobile"] as const) {

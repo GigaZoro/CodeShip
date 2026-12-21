@@ -13962,6 +13962,101 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
       }),
   );
 
+  it.effect.each(["automatic-restart", "mcp-resume", "client-resume"] as const)(
+    "records reopenedByPerson separately from historical client queueReleasedBy on %s revival",
+    (revivalMode) =>
+      Effect.gen(function* () {
+        const orchestrator = yield* Orchestrator.OrchestratorV2;
+        const recovery = yield* ProviderRuntimeRecoveryService.ProviderRuntimeRecoveryService;
+        const threadId = ThreadId.make(`runtime-layer-reopen-retry-${revivalMode}`);
+        const scheduledMessageId = MessageId.make(`${threadId}:scheduled`);
+        yield* orchestrator.dispatch({
+          type: "thread.create",
+          commandId: CommandId.make(`${threadId}:create`),
+          threadId,
+          projectId: ProjectId.make(`${threadId}:project`),
+          createdBy: "user",
+          creationSource: "web",
+          title: "Restart revival retry authority",
+          modelSelection,
+          runtimeMode: "full-access",
+          interactionMode: "default",
+          branch: null,
+          worktreePath: process.cwd(),
+        });
+        yield* orchestrator.dispatch({
+          type: "message.dispatch",
+          commandId: CommandId.make(`${threadId}:active`),
+          threadId,
+          messageId: MessageId.make(`${threadId}:active`),
+          text: "Busy",
+          attachments: [],
+          modelSelection,
+          dispatchMode: { type: "start_immediately" },
+          createdBy: "user",
+          creationSource: "web",
+        });
+        const active = (yield* orchestrator.getThreadProjection(threadId)).runs[0]!;
+        yield* orchestrator.dispatch({
+          type: "message.dispatch",
+          commandId: CommandId.make(`${threadId}:scheduled`),
+          threadId,
+          messageId: scheduledMessageId,
+          scheduledTaskId: ScheduledTaskId.make(`${threadId}:task`),
+          text: "Scheduled",
+          attachments: [],
+          dispatchMode: { type: "queue_after_active" },
+          createdBy: "user",
+          creationSource: "web",
+        });
+        yield* orchestrator.dispatch({
+          type: "run.interrupt",
+          commandId: CommandId.make(`${threadId}:stop`),
+          threadId,
+          runId: active.id,
+          holdQueue: true,
+        });
+        yield* orchestrator.dispatch({
+          type: "queue.resume",
+          commandId: CommandId.make(`${threadId}:person-resume`),
+          threadId,
+        });
+        yield* orchestrator.resumeQueuedRuns;
+        const started = (yield* orchestrator.getThreadProjection(threadId)).runs.find(
+          (run) => run.userMessageId === scheduledMessageId,
+        )!;
+        assert.equal(started.status, "starting");
+        assert.equal(started.queueReleasedBy, "client");
+
+        yield* recovery.reconcile("startup");
+        const cut = (yield* orchestrator.getThreadProjection(threadId)).runs.find(
+          (run) => run.id === started.id,
+        )!;
+        assert.equal(cut.status, "cancelled");
+        assert.equal(cut.queueReleasedBy, "client");
+
+        if (revivalMode === "automatic-restart") {
+          yield* continueRestartedRun({ threadId, sourceRunId: started.id }).pipe(
+            Effect.provide(ServerSettings.layerTest()),
+          );
+        } else {
+          yield* orchestrator.dispatch({
+            type: "queue.resume",
+            commandId: CommandId.make(`${threadId}:revive-${revivalMode}`),
+            threadId,
+            ...(revivalMode === "mcp-resume" ? { respectRepoCapHold: true as const } : {}),
+          });
+        }
+
+        const reopened = (yield* orchestrator.getThreadProjection(threadId)).runs.find(
+          (run) => run.id === started.id,
+        )!;
+        assert.equal(reopened.status, "starting");
+        assert.equal(reopened.queueReleasedBy, "client");
+        assert.equal(reopened.reopenedByPerson, revivalMode === "client-resume");
+      }),
+  );
+
   it.effect(
     "starts a queued scheduled delivery that pinned a model on its pin after the thread moved",
     () =>

@@ -317,6 +317,7 @@ function makeHarness(options: HarnessOptions = {}) {
             });
           }),
         ).pipe(Layer.provide(layerThreadManagement));
+  const layerProjections = ProjectionStore.layer.pipe(Layer.provide(layerDatabase));
   const layerLaunch = ThreadLaunch.layer.pipe(
     Layer.provide(
       Layer.mergeAll(
@@ -324,7 +325,7 @@ function makeHarness(options: HarnessOptions = {}) {
         layerLaunchThreads,
         layerReceipts,
         layerOrchestrator,
-        ProjectionStore.layer.pipe(Layer.provide(layerDatabase)),
+        layerProjections,
         NodeServices.layer,
         IdAllocator.layer,
         options.getLaunchSettings === undefined
@@ -379,6 +380,7 @@ function makeHarness(options: HarnessOptions = {}) {
       layerThreadManagement,
       layerTitleRegeneration,
       layerOutbox,
+      layerProjections,
       layerDatabase,
       layerExternalServices,
     ),
@@ -6281,10 +6283,12 @@ it.effect("does not claim a temporary branch when reservations cannot be read", 
   return Effect.gen(function* () {
     const launches = yield* ThreadLaunch.ThreadLaunchService;
     const threads = yield* ThreadManagement.ThreadManagementService;
+    const projections = yield* ProjectionStore.ProjectionStoreV2;
     const threadId = ThreadId.make("thread:reservation-unavailable");
-    using snapshot = vi.spyOn(threads, "getShellSnapshot");
-    snapshot.mockReturnValueOnce(
-      Effect.fail(new Orchestrator.OrchestratorProjectionError({ threadId })),
+    using shellSnapshot = vi.spyOn(threads, "getShellSnapshot");
+    using reservations = vi.spyOn(projections, "listUnsettledActiveThreadBranches");
+    reservations.mockReturnValueOnce(
+      Effect.fail(new ProjectionStore.ProjectionStoreReadError({ threadId })),
     );
     yield* launches.launch(
       launchInput({
@@ -6296,6 +6300,7 @@ it.effect("does not claim a temporary branch when reservations cannot be read", 
     );
     const projection = yield* preparationSettled(threadId);
     assert.equal(harness.createWorktree.mock.calls.length, 0);
+    assert.equal(shellSnapshot.mock.calls.length, 0);
     assert.equal(projection.runs[0]?.status, "failed");
   }).pipe(Effect.provide(harness.layer));
 });
@@ -6317,6 +6322,7 @@ it.effect.each([
     return Effect.gen(function* () {
       const launches = yield* ThreadLaunch.ThreadLaunchService;
       const threads = yield* ThreadManagement.ThreadManagementService;
+      const projections = yield* ProjectionStore.ProjectionStoreV2;
       const tracker = yield* WorktreeSetupTracker.WorktreeSetupTracker;
       const threadId = ThreadId.make("thread:reservation");
       if (reserved !== null) {
@@ -6335,13 +6341,14 @@ it.effect.each([
           creationSource: "web",
         });
       }
-      const getSnapshot = threads.getShellSnapshot;
-      using snapshot = vi.spyOn(threads, "getShellSnapshot");
+      using shellSnapshot = vi.spyOn(threads, "getShellSnapshot");
+      const listBranches = projections.listUnsettledActiveThreadBranches;
+      using reservations = vi.spyOn(projections, "listUnsettledActiveThreadBranches");
       if (reserved === null) {
-        snapshot
-          .mockImplementationOnce(getSnapshot)
+        reservations
+          .mockImplementationOnce(listBranches)
           .mockReturnValueOnce(
-            Effect.fail(new Orchestrator.OrchestratorProjectionError({ threadId })),
+            Effect.fail(new ProjectionStore.ProjectionStoreReadError({ threadId })),
           );
       }
       yield* launches.launch(
@@ -6361,12 +6368,10 @@ it.effect.each([
       if (reserved === "T3") {
         assert.match(harness.createWorktree.mock.calls[0]![0].newRefName!, /^t3-[0-9a-f]{8}$/);
       }
-      assert.equal(snapshot.mock.calls.length, 2);
-      assert.deepInclude(snapshot.mock.calls[0]?.[0], {
-        projectId,
-        location: "active",
-        unsettledOnly: true,
-      });
+      assert.equal(reservations.mock.calls.length, 2);
+      assert.equal(reservations.mock.calls[0]?.[0], projectId);
+      assert.equal(reservations.mock.calls[1]?.[0], projectId);
+      assert.equal(shellSnapshot.mock.calls.length, 0);
       const notice = projection.turnItems.find((item) => item.type === "system_notice");
       assert.include(
         notice?.type === "system_notice" ? notice.message : "",

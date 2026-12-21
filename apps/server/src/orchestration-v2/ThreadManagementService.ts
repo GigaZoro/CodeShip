@@ -1871,7 +1871,13 @@ const make = Effect.gen(function* () {
         ? null
         : yield* orchestrator.getThreadShell(sent.sourceThreadId);
       if (source !== null) {
-        yield* admitForkWorkspace(source).pipe(
+        yield* admitForkWorkspace(source, {
+          explicitRetry: typedByPersonInClient({
+            createdBy: sent.createdBy,
+            creationSource: sent.creationSource,
+            scheduledTaskId: undefined,
+          }),
+        }).pipe(
           Effect.provideService(WorkspaceGuard.WorkspaceGuard, workspaceGuard),
           Effect.mapError(
             (cause) =>

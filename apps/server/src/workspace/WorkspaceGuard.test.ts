@@ -149,7 +149,12 @@ const brokenCheckout = (worktreePath: string) => {
 /** Sends `thread.fork` through ThreadManagementService and lists what reached the orchestrator. */
 const dispatchFork = Effect.fn("test.dispatchFork")(function* (
   source: ReturnType<typeof threadAt>,
-  options: { readonly recorded?: boolean; readonly receiptReadFails?: boolean } = {},
+  options: {
+    readonly recorded?: boolean;
+    readonly receiptReadFails?: boolean;
+    readonly createdBy?: "user" | "agent" | "system";
+    readonly creationSource?: "web" | "mobile" | "mcp" | "server";
+  } = {},
 ) {
   const guard = yield* WorkspaceGuard.WorkspaceGuard;
   const dispatched: Array<string> = [];
@@ -212,8 +217,8 @@ const dispatchFork = Effect.fn("test.dispatchFork")(function* (
         sourcePoint: { type: "latest_stable" },
         title: "Side chat",
         sideChat: true,
-        createdBy: "user",
-        creationSource: "web",
+        createdBy: options.createdBy ?? "user",
+        creationSource: options.creationSource ?? "web",
       } as never),
     );
   }).pipe(Effect.provide(layerDispatch));
@@ -1299,6 +1304,85 @@ describe.skipIf(isWindowsHost)("WorkspaceGuard", () => {
         const store = yield* WorktreeOwnershipStore;
         assert.isNull(yield* store.readRecoveryBreaker(worktreePath));
       }).pipe(Effect.provide(layerGuardWithStore)),
+    );
+
+    it.effect(
+      "MCP thread.fork respects a tripped breaker without re-running recovery, while a person's fork retries",
+      () => {
+        let worktreeListCalls = 0;
+        const countingGit = Layer.mergeAll(
+          layerRealGit,
+          Layer.effect(
+            GitVcsDriver.GitVcsDriver,
+            Effect.gen(function* () {
+              const real = yield* GitVcsDriver.GitVcsDriver;
+              return {
+                ...real,
+                execute: (input) =>
+                  Effect.suspend(() => {
+                    if (input.args[0] === "worktree" && input.args[1] === "list") {
+                      worktreeListCalls += 1;
+                    }
+                    return real.execute(input);
+                  }),
+              };
+            }),
+          ).pipe(Layer.provide(layerRealGit)),
+        );
+        const layerCountingGuard = WorkspaceGuard.layer.pipe(
+          Layer.provide(guardDependencies),
+          Layer.provideMerge(layerStore),
+          Layer.provideMerge(countingGit),
+        );
+        const forkErrorReason = (exit: Exit.Exit<unknown, unknown>) => {
+          const failure = failureOf(exit);
+          if (typeof failure !== "object" || failure === null || !("_tag" in failure)) {
+            return undefined;
+          }
+          if (failure._tag !== "OrchestratorCommandRejectedError") return failure._tag;
+          const cause = "cause" in failure ? failure.cause : undefined;
+          return typeof cause === "object" &&
+            cause !== null &&
+            "_tag" in cause &&
+            cause._tag === "ThreadForkWorkspaceError" &&
+            "reason" in cause
+            ? cause.reason
+            : undefined;
+        };
+
+        return Effect.gen(function* () {
+          const fs = yield* FileSystem.FileSystem;
+          const { root, thread } = yield* missingWorktree("feat/fork-breaker");
+          git(root, "worktree", "prune");
+          const holder = NodePath.join(yield* fs.makeTempDirectoryScoped(), "holder");
+          git(root, "worktree", "add", "-q", holder, "feat/fork-breaker");
+          const guard = yield* WorkspaceGuard.WorkspaceGuard;
+
+          const first = yield* Effect.exit(guard.ensure(thread, { entryPoint: "turn-start" }));
+          assert.strictEqual(reasonOf(first), "branch_in_use");
+          assert.strictEqual(worktreeListCalls, 1);
+
+          const second = yield* Effect.exit(guard.ensure(thread, { entryPoint: "turn-start" }));
+          assert.strictEqual(reasonOf(second), "circuit_open");
+          assert.strictEqual(worktreeListCalls, 1);
+
+          const mcpFork = yield* dispatchFork(thread, {
+            createdBy: "agent",
+            creationSource: "mcp",
+          });
+          assert.strictEqual(forkErrorReason(mcpFork.exit), "circuit_open");
+          assert.deepEqual(mcpFork.dispatched, []);
+          assert.strictEqual(worktreeListCalls, 1);
+
+          const humanFork = yield* dispatchFork(thread, {
+            createdBy: "user",
+            creationSource: "web",
+          });
+          assert.strictEqual(forkErrorReason(humanFork.exit), "branch_in_use");
+          assert.deepEqual(humanFork.dispatched, []);
+          assert.strictEqual(worktreeListCalls, 2);
+        }).pipe(Effect.provide(layerCountingGuard));
+      },
     );
 
     it.effect.each([true, false])(

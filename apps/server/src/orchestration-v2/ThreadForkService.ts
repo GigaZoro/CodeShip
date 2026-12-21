@@ -55,13 +55,14 @@ export class ThreadForkWorkspaceError extends Schema.TaggedError<ThreadForkWorks
 /** A fork inherits the source's checkout, so the source must hold a live one first. */
 export const admitForkWorkspace = Effect.fn("ThreadForkService.admitForkWorkspace")(function* (
   source: WorkspaceGuard.WorktreeThread,
+  options: { readonly explicitRetry: boolean },
 ) {
   const worktreePath = source.worktreePath;
   if (worktreePath === null) return;
   const guard = yield* WorkspaceGuard.WorkspaceGuard;
   yield* withWorkspaceLease(
     worktreePath,
-    guard.ensure(source, { entryPoint: "fork", explicitRetry: true }),
+    guard.ensure(source, { entryPoint: "fork", explicitRetry: options.explicitRetry }),
   ).pipe(
     Effect.mapError(
       (cause) =>
