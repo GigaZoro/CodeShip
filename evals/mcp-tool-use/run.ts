@@ -1043,34 +1043,57 @@ const codexCall = (name: string, input: unknown) => {
   }
   return `text(await tools.${name.replace("mcp__t3-code__", "mcp__t3_code__")}(${JSON.stringify(input)}));`;
 };
-export const codexMessages = (messages: ReadonlyArray<ApiMessage>): Array<Block> =>
-  messages.flatMap((message) =>
-    message.content.map((block): Block =>
-      block.type === "tool_use"
-        ? {
-            type: "custom_tool_call",
-            call_id: block.id,
-            name: "exec",
-            input: codexCall(valueText(block.name), block.input),
-          }
-        : block.type === "tool_result"
-          ? {
-              type: "custom_tool_call_output",
-              call_id: block.tool_use_id,
-              output: valueText(block.content),
-            }
-          : {
-              type: "message",
-              role: block.developer === true ? "developer" : message.role,
-              content: [
-                {
-                  type: message.role === "user" ? "input_text" : "output_text",
-                  text: valueText(block.text),
-                },
-              ],
-            },
-    ),
+const codexMcpResult = (output: string, isError: boolean) => ({
+  content: [text(output)],
+  ...(isError
+    ? { isError: true }
+    : { structuredContent: Option.getOrElse(decodeJson(output), () => output) }),
+});
+
+export const codexMessages = (messages: ReadonlyArray<ApiMessage>): Array<Block> => {
+  const toolNames = new Map<string, string>();
+  for (const message of messages) {
+    for (const block of message.content) {
+      if (block.type === "tool_use" && typeof block.id === "string") {
+        toolNames.set(block.id, valueText(block.name));
+      }
+    }
+  }
+  return messages.flatMap((message) =>
+    message.content.map((block): Block => {
+      if (block.type === "tool_use") {
+        return {
+          type: "custom_tool_call",
+          call_id: block.id,
+          name: "exec",
+          input: codexCall(valueText(block.name), block.input),
+        };
+      }
+      if (block.type === "tool_result") {
+        const output = valueText(block.content);
+        const toolName = toolNames.get(valueText(block.tool_use_id)) ?? "";
+        return {
+          type: "custom_tool_call_output",
+          call_id: block.tool_use_id,
+          output:
+            block.is_error === true && isT3Name(toolName)
+              ? JSON.stringify(codexMcpResult(output, true))
+              : output,
+        };
+      }
+      return {
+        type: "message",
+        role: block.developer === true ? "developer" : message.role,
+        content: [
+          {
+            type: message.role === "user" ? "input_text" : "output_text",
+            text: valueText(block.text),
+          },
+        ],
+      };
+    }),
   );
+};
 /** One tool call the shell simulator has answered, or one from the case's prior turns. */
 type ShellEntry = { readonly tool: string; readonly input: unknown; readonly output: string };
 /** PRs T3 links by itself because a shell command created them, as `gh pr create` does. */
@@ -1232,11 +1255,15 @@ const refusalMessage = (check: Effect.Effect<unknown, { readonly message: string
     ),
   );
 
+const invalidToolInputMessage = (name: string) =>
+  `InputValidationError: Invalid arguments for ${name}. Follow its input schema.`;
+
 /** Why T3 refuses a delegate_task before it reads or places any task, in admitDelegation's order. */
 const delegateTaskRefusal = (delegations: DelegationLedger, input: unknown) => {
   const asked = Option.getOrUndefined(decodeDelegateTask(input));
+  if (asked === undefined) return invalidToolInputMessage("delegate_task");
   const task = resolvedTask(delegations, input);
-  if (asked === undefined || task === undefined) return undefined;
+  if (task === undefined) return undefined;
   return (
     delegateTaskInputProblem(asked, remoteTarget(asked)) ?? refusalMessage(reviewRequest(task))
   );
@@ -1384,17 +1411,48 @@ const parentModes = ({ testCase }: Pick<Sample, "testCase">) => {
     : undefined;
 };
 
-/** The instance a target runs on: the one it names, else this chat's. */
-const targetInstance = (
-  { base }: Pick<Sample, "base">,
-  target: Contracts.OrchestratorMcpTarget | undefined,
-) => target?.providerInstanceId ?? (base.codex ? "codex" : "claudeAgent");
+/** The caller's own provider instance in this sample, matching capabilities(). */
+const inheritedInstance = ({ testCase, base }: Pick<Sample, "testCase" | "base">) => {
+  if (base.codex) return "codex";
+  const shown = testCase.setup.mocks?.orchestrator_capabilities;
+  return isRecord(shown) && typeof shown.inheritedProviderInstanceId === "string"
+    ? shown.inheritedProviderInstanceId
+    : "claudeAgent";
+};
 
 /**
- * Why T3 refuses a new local task's target from the catalog this chat was shown: a driver that is
- * not the named instance's, or what T3's own option check refuses without the model's descriptors
- * (an option named twice). Auto picks the instance itself, and an instance or option a case leaves
- * out of its catalog is not refused, since a case lists only what it needs.
+ * The concrete provider instance a new local task targets, when the request establishes one: the
+ * named instance, else the caller's when no driver is named. Auto and driver-only targets route
+ * among instances the eval does not resolve, so neither inherits the caller's instance.
+ */
+const destinationInstance = (
+  sample: Pick<Sample, "testCase" | "base">,
+  task: Contracts.OrchestratorMcpDelegateTaskInput,
+) => {
+  if (task.auto === true) return undefined;
+  if (task.target?.providerInstanceId !== undefined) return task.target.providerInstanceId;
+  if (task.target?.driverKind !== undefined) return undefined;
+  return inheritedInstance(sample);
+};
+
+/** The model a concrete local destination runs when the caller omits target.model. */
+const destinationModel = (
+  sample: Pick<Sample, "testCase" | "base">,
+  destination: string | undefined,
+  requestedModel: string | undefined,
+) => {
+  if (requestedModel !== undefined) return requestedModel;
+  if (destination === undefined || destination === inheritedInstance(sample))
+    return sample.base.model;
+  const models = fixtureProvider(sample, destination)?.models;
+  const first = Array.isArray(models) && isRecord(models[0]) ? models[0].id : undefined;
+  return typeof first === "string" ? first : sample.base.model;
+};
+
+/**
+ * Why T3 refuses a new local task's target from the catalog this chat was shown: mismatched
+ * driverKind, duplicate option ids, or options an advertised model does not offer. Auto,
+ * driver-only targets and unlisted instances/models skip catalog option checks to avoid false refusals.
  */
 const targetRefusal = (
   sample: Pick<Sample, "testCase" | "base">,
@@ -1411,33 +1469,45 @@ const targetRefusal = (
       return driverMismatchMessage(named, driver, target.driverKind);
   }
   if (target.options === undefined) return undefined;
-  const instanceId = targetInstance(sample, target);
-  const model = target.model ?? sample.base.model;
+  const destination = destinationInstance(sample, task);
+  const model = destinationModel(sample, destination, target.model);
+  const descriptors =
+    destination === undefined
+      ? undefined
+      : fixtureOptionDescriptors(fixtureModel(sample, destination, model));
+  const instanceId = destination ?? target.driverKind ?? inheritedInstance(sample);
   return refusalMessage(
-    requireOfferedOptions({ instanceId, model, options: target.options }, undefined),
+    requireOfferedOptions({ instanceId, model, options: target.options }, descriptors),
   );
 };
 
 /**
  * Why T3 refuses a task's modes, by its own resolution against the parent's: one broader than the
  * parent's, or an explicit runtime mode the provider of `offeredBy` does not offer. A case that
- * shows no parent modes is not judged, and an assignment-isolated review runs restricted.
+ * shows no parent modes is not judged; fresh assignments and committed local assignment replays
+ * run restricted, while scope hand-backs and retained-only replays still check both parent modes.
  */
 const modeRefusal = (
   sample: Pick<Sample, "testCase" | "base">,
   task: Contracts.OrchestratorMcpDelegateTaskInput,
-  offeredBy?: string,
+  options: {
+    readonly offeredBy?: string | undefined;
+    readonly model?: string | undefined;
+    readonly skipForAssignment: boolean;
+  },
 ) => {
   const parent = parentModes(sample);
-  if (parent === undefined || typeof task.isolation === "object") return undefined;
-  const offered = offeredBy === undefined ? undefined : fixtureProvider(sample, offeredBy);
+  if (parent === undefined || (options.skipForAssignment && typeof task.isolation === "object"))
+    return undefined;
+  const offered =
+    options.offeredBy === undefined ? undefined : fixtureProvider(sample, options.offeredBy);
   const target =
-    offeredBy === undefined
+    options.offeredBy === undefined
       ? undefined
       : {
           modelSelection: {
-            instanceId: ProviderInstanceId.make(offeredBy),
-            model: task.target?.model ?? sample.base.model,
+            instanceId: ProviderInstanceId.make(options.offeredBy),
+            model: options.model ?? destinationModel(sample, options.offeredBy, task.target?.model),
           },
           supportedRuntimeModes: Array.isArray(offered?.runtimeModes)
             ? offered.runtimeModes.filter(isRuntimeMode)
@@ -1453,25 +1523,52 @@ const modeRefusal = (
 
 /**
  * Why T3 refuses a delegate_task once it reads this chat's tasks, in its order: a reused
- * clientRequestId that asks for other work, modes it would not run the task at, and for a new task
- * a target the catalog refuses or a review past its part's round limit. A task on a linked
- * environment has its target and modes checked there.
+ * clientRequestId that asks for other work, replay or scope-reuse mode checks, and for a new local
+ * task a target the catalog refuses, its modes, or a review past its part's round limit. A task on
+ * a linked environment has its target and modes checked there.
  */
 const taskRefusal = (sample: DelegationContext, input: unknown, result?: unknown) => {
   const accepted = acceptedRequest(sample.delegations, input);
   if (accepted !== undefined && "refusal" in accepted) return accepted.refusal;
   const task = resolvedTask(sample.delegations, input);
   if (task === undefined) return undefined;
+  if (accepted !== undefined) {
+    const stored = sample.delegations.tasks.get(accepted.replay);
+    const original = sample.delegations.requests.get(task.clientRequestId!)?.task;
+    const retainedOnly =
+      (original !== undefined && remoteTarget(original)) ||
+      isRecord(stored?.remoteChild) ||
+      stored?.childThreadId === null;
+    if (retainedOnly) return modeRefusal(sample, task, { skipForAssignment: false });
+    const committedInstance =
+      typeof stored?.providerInstanceId === "string"
+        ? stored.providerInstanceId
+        : original === undefined
+          ? undefined
+          : destinationInstance(sample, original);
+    const committedModel =
+      typeof stored?.model === "string"
+        ? stored.model
+        : original === undefined
+          ? undefined
+          : destinationModel(sample, committedInstance, original.target?.model);
+    return modeRefusal(sample, task, {
+      offeredBy: committedInstance,
+      model: committedModel,
+      skipForAssignment: true,
+    });
+  }
   const reusedScope =
     task.scopeKey !== undefined && isRecord(result) && result.existingForScopeKey === true;
-  // Returning existing work checks the parent's limits but starts no provider or review round.
-  if (accepted !== undefined || reusedScope) return modeRefusal(sample, task);
+  // Scope hand-backs check both parent modes (even for assignments) and start no provider or round.
+  if (reusedScope) return modeRefusal(sample, task, { skipForAssignment: false });
   const local = !remoteTarget(task);
-  // Auto runs a child at a mode its pick offers.
-  const offeredBy = task.auto === true ? undefined : targetInstance(sample, task.target);
+  const destination = destinationInstance(sample, task);
   return (
-    (local ? (targetRefusal(sample, task) ?? modeRefusal(sample, task, offeredBy)) : undefined) ??
-    roundLimitRefusal(sample.delegations, input)
+    (local
+      ? (targetRefusal(sample, task) ??
+        modeRefusal(sample, task, { offeredBy: destination, skipForAssignment: true }))
+      : undefined) ?? roundLimitRefusal(sample.delegations, input)
   );
 };
 
@@ -1586,7 +1683,11 @@ const recordPriorCall = (
 const offeredTarget = (sample: Sample, target: Contracts.OrchestratorMcpTarget | undefined) => {
   if (target?.model === undefined) return false;
   if (target.driverKind !== undefined && target.providerInstanceId === undefined) return false;
-  const model = fixtureModel(sample, targetInstance(sample, target), target.model);
+  const model = fixtureModel(
+    sample,
+    target.providerInstanceId ?? inheritedInstance(sample),
+    target.model,
+  );
   const options = target.options ?? [];
   return model !== undefined && options.every(({ id, value }) => fixtureOption(model, id, value));
 };
@@ -1972,6 +2073,33 @@ const fixtureModel = (sample: Pick<Sample, "testCase">, providerId: string, mode
           isRecord(model) && model.id === modelId,
       )
     : undefined;
+};
+
+const fixtureOptionDescriptors = (
+  model: Readonly<Record<string, unknown>> | undefined,
+): ReadonlyArray<Contracts.ProviderOptionDescriptor> | undefined => {
+  if (!Array.isArray(model?.options)) return undefined;
+  const descriptors: Array<Contracts.ProviderOptionDescriptor> = [];
+  for (const option of model.options) {
+    if (!isRecord(option) || typeof option.id !== "string" || option.id.trim() === "") continue;
+    const id = option.id.trim();
+    const isBoolean =
+      option.type === "boolean" ||
+      (Array.isArray(option.values) &&
+        option.values.length > 0 &&
+        option.values.every((value) => typeof value === "boolean"));
+    if (isBoolean) {
+      descriptors.push({ id, label: id, type: "boolean" });
+      continue;
+    }
+    if (Array.isArray(option.values)) {
+      const choices = option.values
+        .filter((value): value is string => typeof value === "string" && value.trim() !== "")
+        .map((value) => ({ id: value, label: value }));
+      descriptors.push({ id, label: id, type: "select", options: choices });
+    }
+  }
+  return descriptors;
 };
 
 const fixtureOption = (model: Readonly<Record<string, unknown>>, id: unknown, value: unknown) =>
@@ -3360,7 +3488,7 @@ export const answerToolCall = Effect.fn("evaluateMcpToolUse.answerToolCall")(fun
   const decodeInput = isT3Name(call.name) ? t3InputDecoders.get(name) : undefined;
   const decoded = decodeInput?.(call.input);
   if (decoded && Option.isNone(decoded)) {
-    return failed(`InputValidationError: Invalid arguments for ${name}. Follow its input schema.`);
+    return failed(invalidToolInputMessage(name));
   }
   // T3 refuses a page call without exactly one source before any mocked result.
   const sources = [input.html, input.path].filter(
@@ -3386,7 +3514,7 @@ export const answerToolCall = Effect.fn("evaluateMcpToolUse.answerToolCall")(fun
     const replay = accepted !== undefined && "replay" in accepted ? accepted.replay : undefined;
     const refused =
       delegateTaskRefusal(sample.delegations, input) ??
-      (replay === undefined ? undefined : taskRefusal(sample, input));
+      (accepted === undefined ? undefined : taskRefusal(sample, input));
     if (refused !== undefined) return failed(refused);
     // A retry with an accepted clientRequestId answers for the task it started, whatever the mocks say.
     if (replay !== undefined)
@@ -4597,13 +4725,7 @@ export const runSample = Effect.fn("evaluateMcpToolUse.runSample")(function* (
             ),
             Effect.map((result) => {
               const output = valueText(result.content);
-              if (isT3Name(name))
-                return {
-                  content: [text(output)],
-                  ...(!result.is_error
-                    ? { structuredContent: Option.getOrElse(decodeJson(output), () => output) }
-                    : { isError: true }),
-                };
+              if (isT3Name(name)) return codexMcpResult(output, result.is_error === true);
               return tool === "Bash"
                 ? {
                     output,

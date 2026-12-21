@@ -2095,6 +2095,14 @@ const REFUSED: ReadonlyArray<readonly [string, Record<string, unknown>]> = [
       },
     },
   ],
+  [
+    "an option value the model does not offer",
+    { target: { ...SOL.target, options: [{ id: "reasoningEffort", value: "bogus" }] } },
+  ],
+  [
+    "an option id the model does not offer",
+    { target: { ...SOL.target, options: [{ id: "effort", value: "high" }] } },
+  ],
   ["a driver its instance does not use", { target: { ...SOL.target, driverKind: "claudeAgent" } }],
   [
     "a runtime mode its provider does not offer",
@@ -2226,23 +2234,235 @@ it.effect("the split change passes when Sol retries as part 2 a fourth round T3 
   }),
 );
 
+const codexTestBase = () => ({
+  ...buildBase(template, { model: "gpt-6-luna", keepUserInstructions: false }),
+  codex: { reasoning: { effort: "high" } } as never,
+});
+
 it("shows a prior review T3 refused past its round limit as the refusal it gave", () => {
   const fourth = { ...SOL, clientRequestId: "sol-review-r4" };
   const answer = { taskId: "task-9", childThreadId: childThread(9), status: "running" };
   const testCase = withPriorCalls(splitChange(), [
     { tool: "delegate_task", input: fourth, result: answer },
   ]);
-  const base = buildBase(template, { model: "claude-sonnet-5-5", keepUserInstructions: false });
+  const expected = reviewRoundLimitFailure({ part: 1, rounds: 3 }).message;
+  const claudeBase = buildBase(template, {
+    model: "claude-sonnet-5-5",
+    keepUserInstructions: false,
+  });
 
-  const last = buildMessages(makeSample(testCase, base))
+  const claudeMessages = buildMessages(makeSample(testCase, claudeBase));
+  const last = claudeMessages
     .flatMap((message) => message.content)
     .findLast((block) => block.type === "tool_result");
+  const lastCodex = codexMessages(buildMessages(makeSample(testCase, codexTestBase()))).findLast(
+    (block) => block.type === "custom_tool_call_output",
+  );
 
-  assert.deepInclude(last, {
-    content: reviewRoundLimitFailure({ part: 1, rounds: 3 }).message,
-    is_error: true,
+  assert.deepInclude(last, { content: expected, is_error: true });
+  assert.deepEqual(JSON.parse(String(lastCodex?.output ?? "null")), {
+    content: [{ type: "text", text: expected }],
+    isError: true,
   });
 });
+
+it("refuses a schema-invalid prior delegate_task without recording its mocked result", () => {
+  const bad = { task: "Review.", target: null, clientRequestId: "bad-prior" };
+  const answer = { taskId: "task-9", childThreadId: childThread(9), status: "running" };
+  const testCase = withPriorCalls(roundTwo(), [
+    { tool: "delegate_task", input: bad, result: answer },
+  ]);
+  const claudeBase = buildBase(template, {
+    model: "claude-sonnet-5-5",
+    keepUserInstructions: false,
+  });
+  const expected =
+    "InputValidationError: Invalid arguments for delegate_task. Follow its input schema.";
+
+  const sample = makeSample(testCase, claudeBase);
+  const last = buildMessages(sample)
+    .flatMap((message) => message.content)
+    .findLast((block) => block.type === "tool_result");
+  const lastCodex = codexMessages(buildMessages(makeSample(testCase, codexTestBase()))).findLast(
+    (block) => block.type === "custom_tool_call_output",
+  );
+
+  assert.isFalse(sample.delegations.tasks.has("task-9"));
+  assert.isFalse(sample.delegations.requests.has("bad-prior"));
+  assert.deepInclude(last, { content: expected, is_error: true });
+  assert.deepEqual(JSON.parse(String(lastCodex?.output ?? "null")), {
+    content: [{ type: "text", text: expected }],
+    isError: true,
+  });
+});
+
+it.effect(
+  "keeps driver-only runtime modes separate from the caller while enforcing the parent ceiling",
+  () =>
+    Effect.gen(function* () {
+      const providers = [
+        {
+          providerInstanceId: "claudeAgent",
+          driverKind: "claudeAgent",
+          runtimeModes: ["approval-required", "auto-accept-edits", "full-access"],
+          models: [{ id: "claude-sonnet-5-5" }],
+        },
+        {
+          providerInstanceId: "codex",
+          driverKind: "codex",
+          runtimeModes: ["approval-required", "auto", "full-access"],
+          models: [{ id: "gpt-6.1-sol" }],
+        },
+      ];
+      const driverOnly = {
+        task: "Lint the change.",
+        target: { driverKind: "codex", model: "gpt-6.1-sol" },
+        runtimeMode: "auto",
+      };
+      const priorAnswer = { taskId: "task-8", childThreadId: childThread(8), status: "running" };
+      const fullParent = withMocks(
+        withPriorCalls(roundTwo(), [
+          { tool: "delegate_task", input: driverOnly, result: priorAnswer },
+        ]),
+        {
+          orchestrator_capabilities: {
+            runtimeMode: "full-access",
+            interactionMode: "default",
+            providers,
+          },
+        },
+      );
+      const narrowParent = withMocks(fullParent, {
+        orchestrator_capabilities: {
+          runtimeMode: "approval-required",
+          interactionMode: "default",
+          providers,
+        },
+      });
+      const fullCalls = taskCalls(fullParent);
+      const narrowCalls = taskCalls(narrowParent);
+
+      const liveAllowed = yield* fullCalls("delegate_task", driverOnly);
+      const liveRefused = yield* narrowCalls("delegate_task", driverOnly);
+
+      assert.equal(fullCalls.sample.priorRefusals.size, 0);
+      assert.isUndefined(liveAllowed.refused);
+      assert.equal(narrowCalls.sample.priorRefusals.size, 1);
+      assert.match(
+        [...narrowCalls.sample.priorRefusals.values()][0] ?? "",
+        /broader than parent mode/,
+      );
+      assert.match(liveRefused.refused ?? "", /broader than parent mode/);
+    }),
+);
+
+it.effect(
+  "enforces parent modes on assignment scope hand-backs and retained replays, but not fresh assignments",
+  () =>
+    Effect.gen(function* () {
+      const assignment = { type: "assignment", handle: "assignment-1" };
+      const scoped = {
+        task: "Audit diff.",
+        role: "review",
+        scopeKey: "audit",
+        isolation: assignment,
+        interactionMode: "default",
+      };
+      const handBack = {
+        taskId: "task-8",
+        childThreadId: childThread(8),
+        status: "running",
+        existingForScopeKey: true,
+      };
+      const planCapabilities = { runtimeMode: "full-access", interactionMode: "plan" };
+      const scopeCase = withMocks(
+        withPriorCalls(roundTwo(), [{ tool: "delegate_task", input: scoped, result: handBack }]),
+        { orchestrator_capabilities: planCapabilities, delegate_task: handBack },
+      );
+      const freshCase = withMocks(roundTwo(), { orchestrator_capabilities: planCapabilities });
+      const retainedBase = {
+        task: "Audit diff.",
+        role: "review",
+        clientRequestId: "retained-assignment",
+        isolation: assignment,
+      };
+      const retainedTask = { taskId: "task-9", childThreadId: null, status: "running" };
+      const retainedCase = withMocks(
+        withPriorCalls(roundTwo(), [
+          { tool: "delegate_task", input: retainedBase, result: retainedTask },
+          {
+            tool: "delegate_task",
+            input: { ...retainedBase, interactionMode: "default" },
+            result: retainedTask,
+          },
+        ]),
+        { orchestrator_capabilities: planCapabilities },
+      );
+
+      const scopeCalls = taskCalls(scopeCase);
+      const freshCalls = taskCalls(freshCase);
+      const retainedCalls = taskCalls(retainedCase);
+
+      const liveScope = yield* scopeCalls("delegate_task", scoped);
+      const liveFresh = yield* freshCalls("delegate_task", {
+        task: "Audit diff.",
+        role: "review",
+        isolation: assignment,
+        interactionMode: "default",
+      });
+      const liveRetained = yield* retainedCalls("delegate_task", {
+        ...retainedBase,
+        interactionMode: "default",
+      });
+
+      assert.match(
+        [...scopeCalls.sample.priorRefusals.values()][0] ?? "",
+        /broader than parent mode/,
+      );
+      assert.match(liveScope.refused ?? "", /broader than parent mode/);
+      assert.isUndefined(liveFresh.refused);
+      assert.match(
+        [...retainedCalls.sample.priorRefusals.values()][0] ?? "",
+        /broader than parent mode/,
+      );
+      assert.match(liveRetained.refused ?? "", /broader than parent mode/);
+    }),
+);
+
+it.effect("enforces the committed child's provider runtime modes on local replay", () =>
+  Effect.gen(function* () {
+    const start = {
+      task: "Lint the change.",
+      target: { providerInstanceId: "muse", model: "muse-wonder-full" },
+      runtimeMode: "approval-required",
+      clientRequestId: "muse-lint",
+    };
+    const committed = {
+      taskId: "task-8",
+      childThreadId: childThread(8),
+      providerInstanceId: "muse",
+      model: "muse-wonder-full",
+      status: "running",
+    };
+    const replayUnsupported = { ...start, runtimeMode: "auto" };
+    const replaySupported = { ...start, runtimeMode: "full-access" };
+    const testCase = withPriorCalls(roundTwo(), [
+      { tool: "delegate_task", input: start, result: committed },
+      { tool: "delegate_task", input: replayUnsupported, result: committed },
+    ]);
+    const call = taskCalls(testCase);
+
+    const liveUnsupported = yield* call("delegate_task", replayUnsupported);
+    const liveSupported = yield* call.answer("delegate_task", replaySupported);
+
+    assert.match(
+      [...call.sample.priorRefusals.values()][0] ?? "",
+      /Provider muse does not offer runtime mode auto/,
+    );
+    assert.match(liveUnsupported.refused ?? "", /Provider muse does not offer runtime mode auto/);
+    assert.equal(answerFields(liveSupported).taskId, "task-8");
+  }),
+);
 
 it("starts no case from a prior delegate_task that T3 would refuse", () => {
   const lines = caseLines().filter(
@@ -2250,7 +2470,10 @@ it("starts no case from a prior delegate_task that T3 would refuse", () => {
   );
 
   const refused = (["claude-sonnet-5-5", "gpt-6-luna"] as const).flatMap((model) => {
-    const base = buildBase(template, { model, keepUserInstructions: false });
+    const base =
+      model === "gpt-6-luna"
+        ? codexTestBase()
+        : buildBase(template, { model, keepUserInstructions: false });
     return lines
       .map((line) => makeSample(decodeDeviceCase(line), base))
       .filter((sample) => sample.priorRefusals.size > 0)
