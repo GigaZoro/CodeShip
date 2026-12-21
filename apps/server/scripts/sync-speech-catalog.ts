@@ -4,15 +4,15 @@ import * as NodeFS from "node:fs";
 import * as NodeModule from "node:module";
 import * as NodePath from "node:path";
 
-import { catalog } from "@handy-computer/models";
-import { format } from "vite-plus/fmt";
-import * as Schema from "effect/Schema";
-
-import manifest from "../package.json" with { type: "json" };
 import { parseCommandLine } from "../../../scripts/lib/command-line.ts";
-import { renderSpeechCatalog } from "./speech-catalog.ts";
 
+// Refuse bad options before loading the catalog, formatter and runtime packages.
 const { values } = parseCommandLine({ options: { check: { type: "boolean" } } });
+const { catalog } = await import("@handy-computer/models");
+const { format } = await import("vite-plus/fmt");
+const Schema = await import("effect/Schema");
+const { default: manifest } = await import("../package.json", { with: { type: "json" } });
+const { renderSpeechCatalog } = await import("./speech-catalog.ts");
 const require = NodeModule.createRequire(import.meta.url);
 const source = require.resolve("@handy-computer/models/catalog.json");
 const sourceManifest = Schema.decodeSync(

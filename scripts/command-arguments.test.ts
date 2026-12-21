@@ -85,7 +85,10 @@ const REFUSES: Readonly<Record<string, ReadonlyArray<Refusal>>> = {
   ],
   "../apps/desktop/scripts/build-apple-speech.mjs": [[[UNREAD], 1, unknownOption(UNREAD)]],
   "../evals/mcp-tool-use/compare-arms.ts": [[[UNREAD], 1, unknownOption(UNREAD)]],
-  "../evals/workflow-authoring/run.ts": [[[UNREAD], 1, unknownOption(UNREAD)]],
+  "../evals/workflow-authoring/run.ts": [
+    [[UNREAD], 1, unknownOption(UNREAD)],
+    [[], 1, "Use --out <directory> [--model <id>] [--skill <file>]."],
+  ],
   "./scenarios/start-app.ts": [[[UNREAD], 1, `Unrecognized flag: ${UNREAD}`]],
   "../.github/scripts/bounded-git.cjs": [
     [[UNREAD, "status"], 2, "usage: bounded-git.cjs <timeoutMs> <git args…>"],
@@ -170,12 +173,29 @@ const REFUSES: Readonly<Record<string, ReadonlyArray<Refusal>>> = {
   ],
   "../apps/server/scripts/record-kiro-acp-replay-fixture.ts": [
     [[UNREAD], 1, unknownOption(UNREAD)],
+    [[], 1, "Pass --scenario <fixture name>[,<fixture name>...] without empty names."],
+    [
+      ["--scenario", "simple,second", "--out", "a.ndjson"],
+      1,
+      "--out requires exactly one replay scenario.",
+    ],
   ],
   "../apps/server/scripts/sync-speech-catalog.ts": [[[UNREAD], 1, unknownOption(UNREAD)]],
   "../evals/mcp-tool-use/regrade.ts": [[[UNREAD], 1, unknownOption(UNREAD)]],
-  "../evals/pr-content/run.ts": [[[UNREAD], 1, unknownOption(UNREAD)]],
-  "../evals/voice-cleanup/run.ts": [[[UNREAD], 1, unknownOption(UNREAD)]],
+  "../evals/pr-content/run.ts": [
+    [[UNREAD], 1, unknownOption(UNREAD)],
+    [["--model", "offline", "--out", "results", "--case", "invalid"], 1, "Unknown --case"],
+  ],
+  "../evals/voice-cleanup/run.ts": [
+    [[UNREAD], 1, unknownOption(UNREAD)],
+    [["--model", "offline", "--out", "results", "--samples", "0"], 1, "Use --out <directory>"],
+  ],
   "../apps/server/scripts/auto-quota-report.ts": [
+    [
+      [UNREAD],
+      2,
+      "Usage: node apps/server/scripts/auto-quota-report.ts <statev2.sqlite> [since-ISO]",
+    ],
     [
       ["statev2.sqlite", "2026-11-26T00:00:00Z", UNREAD],
       2,
@@ -542,19 +562,41 @@ function readsArgv(text: string): boolean {
   return visit(module) === true;
 }
 
-const releaseNotes = "../.github/scripts/release-notes.cjs";
+// Give these commands only their argument helpers. Importing the evaluation or
+// provider runtime before refusing bad input must fail even on a fast machine.
+const isolatedCommands = new Map<string, readonly string[]>([
+  ["../.github/scripts/release-notes.cjs", [".github/scripts/git-history.cjs"]],
+  ["../evals/mcp-tool-use/compare-arms.ts", []],
+  ["../evals/mcp-tool-use/regrade.ts", ["scripts/lib/command-line.ts"]],
+  [
+    "../evals/pr-content/run.ts",
+    ["scripts/lib/command-line.ts", "apps/server/src/textGeneration/TextGenerationPresets.ts"],
+  ],
+  [
+    "../evals/voice-cleanup/run.ts",
+    ["scripts/lib/command-line.ts", "evals/voice-cleanup/cases.ts"],
+  ],
+  ["../evals/workflow-authoring/run.ts", []],
+  ["../evals/mcp-tool-use/trim-capture.ts", ["scripts/lib/command-line.ts"]],
+  ["../apps/server/scripts/sync-speech-catalog.ts", ["scripts/lib/command-line.ts"]],
+  ["../apps/server/scripts/run-replay-recorder.ts", []],
+  ["../apps/server/scripts/auto-quota-report.ts", []],
+  [
+    "../apps/server/scripts/record-kiro-acp-replay-fixture.ts",
+    ["apps/server/scripts/replayRecorderArguments.ts", "scripts/lib/command-line.ts"],
+  ],
+]);
+
 function commandPath(file: string, sandbox: string): string {
   const path = toRepositoryPath(file);
-  if (file !== releaseNotes) return NodePath.join(root, path);
-  const target = NodePath.join(sandbox, path);
-  NodeFS.mkdirSync(NodePath.dirname(target), { recursive: true });
-  for (const script of [NodePath.basename(path), "git-history.cjs"]) {
-    NodeFS.copyFileSync(
-      NodePath.join(root, NodePath.dirname(path), script),
-      NodePath.join(NodePath.dirname(target), script),
-    );
+  const helpers = isolatedCommands.get(file);
+  if (!helpers) return NodePath.join(root, path);
+  for (const source of [path, ...helpers]) {
+    const target = NodePath.join(sandbox, source);
+    NodeFS.mkdirSync(NodePath.dirname(target), { recursive: true });
+    NodeFS.copyFileSync(NodePath.join(root, source), target);
   }
-  return target;
+  return NodePath.join(sandbox, path);
 }
 
 function expectRefusal(
@@ -790,8 +832,16 @@ describe("command-line scripts", () => {
     },
   );
 
-  it("runs the release notes command from a disposable copy", () => {
-    const file = releaseNotes;
+  // Derived from REFUSES so dropping a registry entry cannot also drop its check.
+  it("isolates every evaluation and server script that refuses input", () => {
+    const required = Object.keys(REFUSES).filter((file) =>
+      /^\.\.\/(?:evals|apps\/server\/scripts)\//.test(file),
+    );
+    expect(required.filter((file) => !isolatedCommands.has(file))).toEqual([]);
+  });
+
+  it.each([...isolatedCommands.keys()])("checks refusals for %s in a disposable copy", (file) => {
+    expect(REFUSES[file]?.length).toBeGreaterThan(0);
     const sandbox = NodeFS.mkdtempSync(NodePath.join(empty, "copy-"));
     const path = commandPath(file, sandbox);
     expect(NodePath.relative(sandbox, NodeFS.realpathSync(path))).toBe(
