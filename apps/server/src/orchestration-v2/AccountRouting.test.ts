@@ -15,6 +15,7 @@ import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
 import * as SqlClient from "effect/sql/SqlClient";
 import * as AccountRouting from "./AccountRouting.ts";
+import { evaluateRecoveryScarcity } from "./RecoveryResumeGuard.ts";
 import { verifyInitializedAutoRoute } from "./autoQuotaRetry.ts";
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
 import * as ApiCreditRecovery from "../provider/ApiCreditRecovery.ts";
@@ -159,6 +160,48 @@ describe("pay-per-use account priority", () => {
     model: opus.model,
     driver: claude,
     mcpSignInsNeeded: new Map(),
+  });
+
+  const recovery = (account: ServerProvider) =>
+    evaluateRecoveryScarcity({
+      ...input([account]),
+      targetInstanceId: account.instanceId,
+      targetModel: opus.model,
+      sourceDriver: claude,
+      startedByUser: false,
+    });
+
+  it("defers credit-funded recovery even when a grant expires before a healthy plan", () => {
+    const credit = api("available", "2026-11-03T18:00:00.000Z");
+    const plan = provider(second, {
+      payPerUse: credit.payPerUse!,
+      usageLimits: { ...full, windows: [{ ...full.windows[0]!, usedPercent: 20 }] },
+    });
+    for (const account of [credit, plan]) {
+      assert.deepEqual(recovery(account), { kind: "defer", reason: "target_would_spend_credits" });
+    }
+  });
+
+  it("preserves recovery deferral when no sibling can take the turn", () => {
+    const owner = provider(second, {
+      auth: { status: "authenticated", funding: "included" },
+      usageLimits: full,
+      payPerUse: api("available").payPerUse!,
+    });
+    const selection = { instanceId: second, model: opus.model };
+    assert.deepEqual(recovery(owner), {
+      kind: "defer",
+      reason: "low_remaining_headroom",
+      remainingPercent: 0,
+    });
+    assert.deepEqual(
+      startedAutoRoute({
+        ...input([owner]),
+        selection,
+        acceptsRecovery: () => recovery(owner).kind === "allow",
+      }),
+      { kind: "stay", selection },
+    );
   });
 
   it.each([

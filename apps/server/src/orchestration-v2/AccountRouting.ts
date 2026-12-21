@@ -1951,14 +1951,13 @@ export function startedAutoRoute(
   const current = input.providers.find((provider) => provider.instanceId === owner.instanceId);
   if (current === undefined) return { kind: "reroute" };
   const admission = automaticAccountEligibility(current, { ...input, model: owner.model });
-  const accepts = (instanceId: ProviderInstanceId, model: string, onCredits: boolean) =>
-    !onCredits &&
-    pendingSignIns(input, instanceId).length === 0 &&
-    (input.acceptsRecovery?.(input, instanceId, model) ?? true);
-  if (
+  const acceptsRecovery = (instanceId: ProviderInstanceId, model: string) =>
+    input.acceptsRecovery?.(input, instanceId, model) ?? true;
+  const canStay =
     admission.kind === "eligible" &&
-    accepts(current.instanceId, admission.model, admission.onCredits)
-  ) {
+    !admission.onCredits &&
+    pendingSignIns(input, current.instanceId).length === 0;
+  if (canStay && acceptsRecovery(current.instanceId, admission.model)) {
     return { kind: "stay", selection: owner };
   }
   const target = accountsWithRoom({
@@ -1971,7 +1970,9 @@ export function startedAutoRoute(
   }).find(
     (account) =>
       account.instanceId !== current.instanceId &&
-      accepts(account.instanceId, account.model, account.onCredits),
+      !account.onCredits &&
+      pendingSignIns(input, account.instanceId).length === 0 &&
+      acceptsRecovery(account.instanceId, account.model),
   );
   if (target !== undefined) {
     return {
@@ -1979,7 +1980,8 @@ export function startedAutoRoute(
       selection: selectionForAccount(input.providers, target, owner.options),
     };
   }
-  return { kind: "reroute" };
+  // If only scarcity ruled the owner out, preserve the guard's deferral so workers retry.
+  return canStay ? { kind: "stay", selection: owner } : { kind: "reroute" };
 }
 
 /** The fallback model selection, when it or another account of its provider can take the launch now. */

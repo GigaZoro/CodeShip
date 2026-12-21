@@ -343,6 +343,7 @@ export type RecoveryScarcityDecision =
       readonly kind: "defer";
       readonly reason:
         | "target_allowance_exhausted"
+        | "target_would_spend_credits"
         | "target_usage_limited"
         | "low_remaining_headroom"
         | "lockout_spillover_headroom";
@@ -403,9 +404,9 @@ export function evaluateRecoveryScarcity(input: {
   ) {
     return { kind: "defer", reason: "low_remaining_headroom", remainingPercent: 0 };
   }
-  // Claude can spend an earlier-expiring grant even while its plan has room.
+  // This includes API-only accounts and grants that expire before the plan resets.
   if (shouldUseClaudeApiCredits(target, input.nowMs, canonicalTargetModel)) {
-    return { kind: "defer", reason: "target_allowance_exhausted" };
+    return { kind: "defer", reason: "target_would_spend_credits" };
   }
   if (!limits || limits.unavailable?.reason === "unsupported" || limits.windows.length === 0) {
     return { kind: "allow", reason: "sufficient_headroom" };
