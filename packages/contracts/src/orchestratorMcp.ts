@@ -583,14 +583,27 @@ export type OrchestratorMcpRunCommandInput = typeof OrchestratorMcpRunCommandInp
 
 export const ORCHESTRATOR_MCP_COMMAND_SHELLS = ["powershell", "bash", "zsh", "sh"] as const;
 
+export const ORCHESTRATOR_MCP_COMMAND_TAIL_CHARS = { success: 1536, failure: 4096 } as const;
+
+const commandShellFields = {
+  shell: Schema.NullOr(Schema.Literals(ORCHESTRATOR_MCP_COMMAND_SHELLS)).annotate({
+    description: "Effective shell, null until known.",
+  }),
+  pipefail: Schema.NullOr(Schema.Boolean).annotate({
+    description:
+      "With pipefail any failing step fails the pipeline. Child scripts like bash script.sh need their own setting.",
+  }),
+};
+
 export const OrchestratorMcpRunCommandResult = Schema.Struct({
   taskId: NodeId,
-  shell: Schema.Literals(ORCHESTRATOR_MCP_COMMAND_SHELLS).annotate({
-    description: "The shell that runs the command.",
+  ...commandShellFields,
+  logPath: Schema.String.annotate({
+    description: `Full log unless marked trimmed. Results show up to ${ORCHESTRATOR_MCP_COMMAND_TAIL_CHARS.success} characters on success, ${ORCHESTRATOR_MCP_COMMAND_TAIL_CHARS.failure} on failure.`,
   }),
-  logPath: Schema.String,
   timeoutMinutes: PositiveInt,
-  next: OrchestratorMcpRunningTaskNext,
+  next: Schema.optional(OrchestratorMcpRunningTaskNext),
+  result: Schema.optional(Schema.String),
 });
 export type OrchestratorMcpRunCommandResult = typeof OrchestratorMcpRunCommandResult.Type;
 
@@ -608,6 +621,7 @@ export type OrchestratorMcpCommandRunStatus = typeof OrchestratorMcpCommandRunSt
 /** What the server itself recorded about one `t3_command_run` command, not what an agent said. */
 export const OrchestratorMcpCommandReceipt = Schema.Struct({
   taskId: NodeId,
+  ...commandShellFields,
   label: Schema.NullOr(Schema.String),
   command: Schema.String,
   cwd: Schema.String,
@@ -627,7 +641,7 @@ export const OrchestratorMcpCommandReceipt = Schema.Struct({
   endedAt: Schema.NullOr(IsoDateTime),
   outputTailSha256: Schema.NullOr(Schema.String).annotate({
     description:
-      "SHA-256 of the UTF-8 last output its end reported; null until that report. A quoted tail that hashes otherwise was changed.",
+      "SHA-256 of the reported UTF-8 output tail, null before reporting or if unreadable.",
   }),
   cpuSeconds: Schema.NullOr(Schema.Number).annotate({
     description:

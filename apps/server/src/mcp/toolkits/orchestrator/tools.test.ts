@@ -5,7 +5,11 @@ import { Tool } from "effect/ai";
 
 import { ORCHESTRATOR_MCP_COMMAND_SHELLS } from "@t3tools/contracts/orchestratorMcp";
 
-import { COMMAND_SHELL_LABELS } from "../../../commandRunner/CommandRunner.ts";
+import {
+  COMMAND_SHELL_LABELS,
+  RESULT_SUCCESS_TAIL_CHARS,
+  RESULT_FAILURE_TAIL_CHARS,
+} from "../../../commandRunner/CommandRunner.ts";
 import { advertisedJsonSchema } from "../../advertisedJsonSchema.ts";
 import { OrchestratorToolkit } from "./tools.ts";
 
@@ -32,6 +36,10 @@ it("names the shell t3_command_run uses on each platform and how to run POSIX sy
   expect(description).toContain("$LASTEXITCODE");
   expect(description).toContain("a `bash` or `sh` runs Git Bash");
   expect(description).toContain("through `wsl`");
+  expect(description).toContain("pipefail");
+  expect(description).toContain("bash script.sh");
+  expect(description).toContain(String(RESULT_SUCCESS_TAIL_CHARS));
+  expect(description).toContain(String(RESULT_FAILURE_TAIL_CHARS));
 });
 
 // The runner reports one of these in every result; the description has to name each.
