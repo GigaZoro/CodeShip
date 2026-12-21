@@ -231,8 +231,15 @@ describe("runMigrations", () => {
         assert.equal(after.find((column) => column.name === "exit_status_error")?.notnull, 0);
         assert.equal(after.find((column) => column.name === "stop_leftovers")?.notnull, 0);
         assert.deepEqual(
-          yield* sql`SELECT reported_at, delivered_at FROM command_runs WHERE task_id = 'old-delivered'`,
-          [{ reported_at: "2026-11-19T00:01:00Z", delivered_at: "2026-11-19T00:01:00Z" }],
+          yield* sql`SELECT reported_at, delivered_at, effective_shell, pipefail FROM command_runs WHERE task_id = 'old-delivered'`,
+          [
+            {
+              reported_at: "2026-11-19T00:01:00Z",
+              delivered_at: "2026-11-19T00:01:00Z",
+              effective_shell: null,
+              pipefail: null,
+            },
+          ],
         );
         assert.deepEqual(
           (yield* codeShipHistory).filter(

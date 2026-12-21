@@ -32,6 +32,7 @@ it("names the shell t3_command_run uses on each platform and how to run POSIX sy
   expect(description).toContain("$LASTEXITCODE");
   expect(description).toContain("a `bash` or `sh` runs Git Bash");
   expect(description).toContain("through `wsl`");
+  expect(description).toContain("any failing step fails a pipeline (child scripts set their own)");
 });
 
 // The runner reports one of these in every result; the description has to name each.

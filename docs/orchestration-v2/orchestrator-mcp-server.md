@@ -166,7 +166,17 @@ It takes `command`, a `clientRequestId`, an optional `cwd` (the thread's checkou
 `timeoutMinutes` (default 60, at most 720), and `shell`, whose one value `bash` runs the command
 unchanged in bash on every OS: the user's shell when it is bash, else `bash` from `PATH`, and Git
 Bash on Windows. A retry of a call reuses its `clientRequestId` and gets the command that call
-started, so a command runs once however often its call is retried. It returns the `taskId`, the log path and the timeout. The command gets the whole environment the calling agent's own shell commands get in
+started. Changing the command, folder, timeout or requested shell needs a new key. A retry after
+completion returns the task's saved `result` in place of the instruction to wait.
+
+The reply includes `taskId`, the log path, the timeout, `shell` and `pipefail`. A queued command
+can report null for the last two until it can read the provider's environment. Bash (including Git
+Bash), Zsh and versions of `/bin/sh` that support it start with `-o pipefail`. A pipeline then fails
+if any step fails, with the status of the rightmost failing step. Child scripts such as
+`bash script.sh` need to set their own pipefail. PowerShell keeps its own exit rules.
+Exit 141 with pipefail can mean a reader such as `head` closed the pipe early.
+
+The command gets the whole environment the calling agent's own shell commands get in
 the thread's folder: the host environment without the server's own variables, then the
 variables set on the agent's provider account, which every provider starts its agent with, then
 its provider's rules. For Claude that is
@@ -217,7 +227,7 @@ Ctrl+Break or close event in that console can end the command but never the wrap
 command reads its input from `NUL`, as from `/dev/null` elsewhere, so a command that reads input
 ends instead of waiting on a console nobody can type in. A `shell: "bash"` command goes unchanged
 into a file, and its script starts Git Bash's `bash.exe` through `Process.Start` with that file's
-path, in double quotes and with forward slashes, as its only argument: PowerShell 5.1 drops every
+path, in double quotes and with forward slashes, after `-o pipefail`. PowerShell 5.1 drops every
 `"` inside an argument it passes to a program, while Cygwin reads a double-quoted path literally
 and a forward slash never as an escape. Any other command's script first makes `bash` and `sh`,
 with or without `.exe`, PowerShell aliases of Git
@@ -234,7 +244,10 @@ provider is turned off or not running, or cannot read them, including
 Claude settings an organization's policy helper computes (a `policyHelper` or a per-OS
 `policyHelpers` entry, neither of which `resolveSettings` applies), the call fails and nothing
 runs. The command's end completes the task through the same durable delivery as a delegated
-task's result, which wakes the thread once with the exit code and the last output.
+task's result, which wakes the thread once with the exit code and up to 1536 characters of output
+on success or 4096 on failure. Read `logPath` for the full log unless the result says it was
+trimmed. Each trim keeps the last 4 MiB once the file exceeds 8 MiB. An unreadable log reports
+the reason.
 `task_status` reads the task, and `task_cancel` kills the command's process tree and says what it stopped (see `task_cancel`). Native
 background shells stay for work left running, such as dev servers and watchers; the update hold
 lists neither. [Server updates](../internals/server-updates.md) describes how the command
@@ -246,8 +259,9 @@ Lists a thread's `t3_command_run` commands, newest first (`limit` 1 to 100, defa
 defaults to the caller's). Each receipt is what the server recorded, never what the agent said: the
 command, its folder, the git checkout and commit that folder had when the command started (read
 before the command runs, so a command that commits or lands still names the commit it ran at; null
-outside git), its status and exit code, when it was queued if it waited for memory or CPU before it
-started, and the SHA-256 of the UTF-8 "Last output" its end reported. A report that quotes that tail
+outside git), its shell and pipefail setting (null when unknown), its status and exit code, when it
+was queued if it waited for memory or CPU before it started, and the SHA-256 of the UTF-8 "Last
+output" its end reported (null if unavailable). A report that quotes that tail
 can be checked against the hash. The settle gate reads the same receipts through
 `CommandRunner.receipts`.
 

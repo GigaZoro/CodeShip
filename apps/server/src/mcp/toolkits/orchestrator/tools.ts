@@ -187,7 +187,7 @@ const WorkflowStopTool = Tool.make("t3_workflow_stop", {
 const CommandRunTool = Tool.make("t3_command_run", {
   description:
     `Label limit ${ORCHESTRATOR_MCP_COMMAND_LABEL_MAX_LENGTH} characters. ` +
-    'Run finite commands in Full access and default mode. Survives restarts, sends exit code and tail. Stop via task_cancel. Never run dev servers or watchers here. Runs bash or zsh on macOS and Linux, else /bin/sh. Windows PowerShell 5.1 on Windows (no `&&` or `||`, strips inner quotes). For POSIX (grep, status=$?) set `shell: "bash"` (Git Bash, C:/ paths). Chain PowerShell with `; if ($LASTEXITCODE) { exit $LASTEXITCODE }`. There a `bash` or `sh` runs Git Bash, WSL through `wsl`. Child apps need Git Bash’s full path.',
+    'Run finite commands in Full access and default mode. Survives restarts, sends exit code and tail. In bash, zsh and sh with pipefail, any failing step fails a pipeline (child scripts set their own). Stop via task_cancel. Never run dev servers or watchers here. Runs bash or zsh on macOS and Linux, else /bin/sh. Windows PowerShell 5.1 on Windows (no `&&` or `||`, strips inner quotes). For POSIX (grep, status=$?) set `shell: "bash"` (Git Bash, C:/ paths). Chain PowerShell with `; if ($LASTEXITCODE) { exit $LASTEXITCODE }`. There a `bash` or `sh` runs Git Bash, WSL through `wsl`. Child apps need Git Bash’s full path.',
   parameters: OrchestratorMcpRunCommandInput,
   success: OrchestratorMcpRunCommandResult,
   failure: OrchestratorMcpFailure,

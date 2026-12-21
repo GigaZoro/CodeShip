@@ -29,8 +29,9 @@ export const recordFixClaim = Effect.fn("FailureLedger.fixClaim")(function* (
     status: string;
     exit_code: number | null;
     expected_assertion: string | null;
+    pipefail: number | null;
   }>`
-    SELECT command,status,exit_code,expected_assertion FROM command_runs
+    SELECT command,status,exit_code,expected_assertion,pipefail FROM command_runs
     WHERE thread_id=${message.threadId} AND ended_at BETWEEN ${fix.started_at} AND ${occurredAt}
     ORDER BY ended_at DESC
   `;
@@ -39,7 +40,7 @@ export const recordFixClaim = Effect.fn("FailureLedger.fixClaim")(function* (
     proof?.status === "exited" &&
     proof.exit_code === 0 &&
     proof.expected_assertion === null &&
-    provesCheckPassed(proof.command)
+    provesCheckPassed(proof.command, { pipefail: proof.pipefail === 1 })
   )
     return;
   yield* sql`INSERT INTO failure_events(attempt_id,producer,stage,class,code,occurred_at,evidence)
