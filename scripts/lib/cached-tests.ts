@@ -364,19 +364,20 @@ export function gitEnvironment(env: NodeJS.ProcessEnv = process.env): GitEnviron
  * git or a tool wrote a file git reads.
  */
 export function gitEnvironmentChanges(before: GitEnvironment | null, after: GitEnvironment | null) {
-  if (before === null || after === null || before.version !== after.version) {
+  const changes: string[] = [];
+  if (before?.version !== after?.version) {
     const version = (probe: GitEnvironment | null) =>
       probe === null ? "no git" : probe.version.replace(/^git version /, "");
-    return version(before) === version(after)
-      ? []
-      : [`git, which changed from ${version(before)} to ${version(after)}`];
+    const from = version(before);
+    const to = version(after);
+    changes.push(from === to ? "Git's version output" : `git, which changed from ${from} to ${to}`);
   }
-  return [
-    ...(before.config !== after.config ? ["Git's system config"] : []),
-    ...GIT_DEFAULT_FILES.filter((name) => before.defaults[name] !== after.defaults[name]).map(
-      (name) => `~/.config/git/${name}`,
-    ),
-  ];
+  if (before === null || after === null) return changes;
+  if (before.config !== after.config) changes.push("Git's system config");
+  for (const name of GIT_DEFAULT_FILES) {
+    if (before.defaults[name] !== after.defaults[name]) changes.push(`~/.config/git/${name}`);
+  }
+  return changes;
 }
 
 const readInstallFile = (file: string) => unlessAbsent(() => NodeFS.readFileSync(file));

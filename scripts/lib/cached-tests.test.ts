@@ -444,6 +444,24 @@ describe("cachedTestTasks", () => {
     },
   );
 
+  it("detects a changed Git probe even when the version labels match", () => {
+    const before = {
+      version: "git version 2.50.1",
+      config: "first",
+      defaults: { ignore: null, attributes: null },
+    };
+    const after = { ...before, version: "2.50.1" };
+    expect(changedTestRuntime("darwin", "arm64", {}, before)).not.toBe(
+      changedTestRuntime("darwin", "arm64", {}, after),
+    );
+    expect(gitEnvironmentChanges(before, after)).toEqual(["Git's version output"]);
+    expect(gitEnvironmentChanges(before, { ...after, config: "second" })).toEqual([
+      "Git's version output",
+      "Git's system config",
+    ]);
+    expect(gitEnvironmentChanges(null, null)).toEqual([]);
+  });
+
   it.skipIf(isWindowsHost)("names the git that an update replaced", async () => {
     const root = await NodeFSP.mkdtemp(NodePath.join(NodeOS.tmpdir(), "cached-test-git-version-"));
     try {
