@@ -14,6 +14,7 @@ import {
   hasSetupEntry,
   installWorktreeDependencies,
   inspectWindowsInPlaceModules,
+  readWindowsWalkEntryHint,
   setupCheckout,
   setupStatus,
   windowsInstallInputsUnchanged,
@@ -21,14 +22,19 @@ import {
 } from "./lib/install-worktree-dependencies.ts";
 import {
   checkWindowsWorktreeFiles,
+  formatWindowsWalkProgress,
   removeWindowsDependencyStage,
+  windowsWalkBudgetMs,
   WindowsWorktreeInspectionError,
   windowsSetupHost as isWindows,
 } from "./lib/windows-worktree-files.ts";
 import {
   cancelSetupSteps,
+  setupCancelSignal,
   setupCheck,
   setupStep,
+  setupStepBudgetMs,
+  setupStepProgress,
   startSetupHeartbeat,
 } from "./lib/worktree-setup-progress.ts";
 import {
@@ -92,7 +98,7 @@ const readMarker = (file: string, limit: number, allowHardlink = false) => {
   return NodeFS.readFileSync(file, "utf8");
 };
 
-type StageIdentity = Pick<NodeFS.BigIntStats, "ino" | "birthtimeNs">;
+type StageIdentity = Pick<NodeFS.BigIntStats, "dev" | "ino" | "birthtimeNs">;
 const stageKey = (stage: StageIdentity) => `${stage.ino}/${stage.birthtimeNs}`;
 const stageWarning = (error: unknown) => {
   const reason = error instanceof Error ? error.message : String(error);
@@ -144,7 +150,9 @@ const verifyLegacyStage = async (admin: string) => {
 };
 
 const cleanDependencyStage = async (
-  source: { owned: StageIdentity } | { terminal: string | undefined; admin: string },
+  source:
+    | { owned: StageIdentity; common?: string | undefined }
+    | { terminal: string | undefined; admin: string; common?: string | undefined },
 ) => {
   try {
     const stage = NodeFS.lstatSync(staging, { bigint: true, throwIfNoEntry: false });
@@ -175,7 +183,16 @@ const cleanDependencyStage = async (
       ? BigInt(match[3])
       : NodeFS.lstatSync(stageReceipt, { bigint: true }).mtimeNs;
     setupStep("Removing the dependency stage");
-    await removeWindowsDependencyStage(staging, stage.ino, finished);
+    const expectedEntries = source.common
+      ? await readWindowsWalkEntryHint(worktree, source.common)
+      : undefined;
+    await removeWindowsDependencyStage(staging, stage.ino, finished, {
+      expectedVolumeSerial: "owned" in source ? source.owned.dev : stage.dev,
+      scanTimeoutMs: windowsWalkBudgetMs({ expectedEntries, maxBudgetMs: setupStepBudgetMs() }),
+      signal: setupCancelSignal(),
+      expectedEntries,
+      onProgress: (event) => setupStepProgress(formatWindowsWalkProgress(event, "remove")),
+    });
     process.stderr.write(`Removed dependency stage at ${staging}.\n`);
     if (readMarker(stageReceipt, 128) === receipt) NodeFS.unlinkSync(stageReceipt);
   } catch (error) {
@@ -386,6 +403,7 @@ const setup = async () => {
   const ownClaim = isWindows ? NodeFS.lstatSync(claim, { bigint: true }) : undefined;
   let running = false;
   let deferredStage: StageIdentity | undefined;
+  let deferredCommonDir: string | undefined;
   const deferCleanup = (stage: StageIdentity) => {
     try {
       recordStage(stage, "remove");
@@ -448,13 +466,14 @@ const setup = async () => {
     if (!canRecordProof && (previous !== undefined || previousFailure !== undefined))
       throw new Error("Existing setup markers could not be verified. Keeping them in place.");
     if (isWindows && canRecordProof && context) {
+      deferredCommonDir = context.common;
       const terminal =
         previousFailure !== undefined
           ? failedMarker
           : previousDone !== undefined
             ? doneMarker
             : undefined;
-      await cleanDependencyStage({ terminal, admin: context.admin });
+      await cleanDependencyStage({ terminal, admin: context.admin, common: context.common });
     }
     if (previous !== undefined) NodeFS.unlinkSync(runningMarker);
     if (previousFailure !== undefined) NodeFS.unlinkSync(failedMarker);
@@ -462,13 +481,23 @@ const setup = async () => {
     running = true;
     const verifiedModules = new Set<string>();
     if (context && priorProof) {
+      const expectedEntries = isWindows
+        ? await readWindowsWalkEntryHint(worktree, context.common)
+        : undefined;
       const sameFiles = await setupCheck("Checking the installed dependencies", async (signal) => {
-        if (isWindows)
+        if (isWindows) {
           await checkWindowsWorktreeFiles(worktree, {
             modules: Object.keys(priorProof.modules),
             targets: Object.keys(priorProof.modules),
+            scanTimeoutMs: windowsWalkBudgetMs({
+              expectedEntries,
+              maxBudgetMs: setupStepBudgetMs(),
+            }),
+            expectedEntries,
             signal,
+            onProgress: (event) => setupStepProgress(formatWindowsWalkProgress(event, "inspect")),
           });
+        }
         return matchesSetupFiles(priorProof, worktree, signal);
       });
       const canReuse = isWindows
@@ -518,6 +547,7 @@ const setup = async () => {
         claimName,
         install,
         deferCleanup,
+        context.common,
       ));
     if (!sealed) {
       requireActive();
@@ -537,7 +567,7 @@ const setup = async () => {
     const recorded =
       sealed ||
       (isWindows && canRecordProof && context
-        ? await inspectWindowsInPlaceModules(worktree).catch((error) => {
+        ? await inspectWindowsInPlaceModules(worktree, context.common).catch((error) => {
             const reason =
               error instanceof WindowsWorktreeInspectionError
                 ? error.message
@@ -580,7 +610,8 @@ const setup = async () => {
     throw error;
   } finally {
     if (running && readMarker(runningMarker, 32) === `${process.pid}\n`) {
-      if (deferredStage !== undefined) await cleanDependencyStage({ owned: deferredStage });
+      if (deferredStage !== undefined)
+        await cleanDependencyStage({ owned: deferredStage, common: deferredCommonDir });
       NodeFS.unlinkSync(runningMarker);
     }
     if (isWindows) {

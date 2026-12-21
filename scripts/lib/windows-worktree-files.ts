@@ -2,24 +2,80 @@
 import * as NodeChildProcess from "node:child_process";
 import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
+import { SETUP_HEARTBEAT_MS, SETUP_STEP_LIMIT_MS } from "./worktree-setup-progress.ts";
 
 // oxlint-disable-next-line t3code/no-global-process-runtime -- Setup runs before workspace dependencies are available.
 export const windowsSetupHost = NodeOS.platform() === "win32";
 
-const readyMarker = "ready\n";
+/** Minimum sustained throughput (entries/s) used to derive a walk's scan budget from expected entries. */
+export const WINDOWS_WALK_MIN_RATE_PER_SEC = 442;
+const WINDOWS_WALK_BUDGET_FLOOR_MS = 60_000;
+const WINDOWS_WALK_DEFAULT_WORKERS = 12;
+const WINDOWS_WALK_MAX_WORKERS = 16;
+const WINDOWS_WALK_HOST_WORKER_CAP = 16;
+const MAX_LINE_BYTES = 16 * 1024;
+const MAX_STDERR_BYTES = 4 * 1024;
+
+const readyMarker = "ready";
 const maxDisplayPathLength = 360;
 const pathPrefixLength = 140;
 const pathSuffixLength = maxDisplayPathLength - pathPrefixLength - "...".length;
 
+export interface WindowsWorktreeProgress {
+  readonly type: "progress" | "done";
+  readonly entries: number;
+  readonly rate: number;
+  readonly elapsedMs: number;
+  readonly workers: number;
+  readonly maxWorkers: number;
+  readonly activeWalkers: number;
+  readonly peakInFlight: number;
+  readonly openDirs: number;
+  readonly peakOpenDirs: number;
+  readonly queueDepth: number;
+  readonly avgOpenMs: number;
+  readonly cpuMs: number;
+  readonly projectedTotalMs?: number | undefined;
+  readonly projectedOverrunMs?: number | undefined;
+}
+
+export interface WindowsWorktreeWalkOptions {
+  readonly links?: readonly string[] | undefined;
+  readonly modules?: readonly string[] | undefined;
+  readonly privateStage?: boolean | undefined;
+  readonly targets?: readonly string[] | undefined;
+  readonly noWriters?: boolean | undefined;
+  readonly scanTimeoutMs?: number | undefined;
+  readonly signal?: AbortSignal | undefined;
+  readonly maxWorkers?: number | undefined;
+  readonly progressIntervalMs?: number | undefined;
+  readonly expectedEntries?: number | undefined;
+  readonly onProgress?: ((event: WindowsWorktreeProgress) => void) | undefined;
+}
+
+export interface WindowsWorktreeRemovalOptions {
+  readonly expectedVolumeSerial?: bigint | undefined;
+  readonly scanTimeoutMs?: number | undefined;
+  readonly signal?: AbortSignal | undefined;
+  readonly maxWorkers?: number | undefined;
+  readonly progressIntervalMs?: number | undefined;
+  readonly expectedEntries?: number | undefined;
+  readonly onProgress?: ((event: WindowsWorktreeProgress) => void) | undefined;
+}
+
 // NTFS exposes streams and reparse tags on the entry itself when opened without traversal.
+// Written in C# 5 syntax for Windows PowerShell 5.1 (.NET Framework 4.x) Add-Type compilation.
 const worktreeFiles = String.raw`
 using System;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.Globalization;
 using System.IO;
 using System.Runtime.InteropServices;
 using System.Security.AccessControl;
 using System.Security.Principal;
+using System.Text;
+using System.Threading;
 using Microsoft.Win32.SafeHandles;
 
 public static class WorktreeFiles {
@@ -28,25 +84,54 @@ public static class WorktreeFiles {
   const uint SafeAttributes = Directory | Reparse | FileAttributeTemporary | 0x02 | 0x20 | 0x80;
   const uint SafeDirectoryAttributes = SafeAttributes & ~FileAttributeTemporary;
   const uint Junction = 0xa0000003, Symlink = 0xa000000c;
-  const int FileStreamInfo = 7, FileAttributeTagInfo = 9, FileEaInformation = 7;
-  const int FileBasicInfo = 0, FileIdInfo = 18, FileDispositionInfoEx = 21;
-  const uint Delete = 0x10000, DispositionDelete = 1, PosixSemantics = 2, IgnoreReadOnly = 0x10;
-  const uint ReadControl = 0x20000, ReadAttributes = 0x80, ReadEa = 8;
-  const uint ShareReadWrite = 3, OpenExisting = 3, BackupSemanticsAndOpenReparse = 0x02200000;
+  const int FileBasicInfo = 0, FileStreamInfo = 7, FileAttributeTagInfo = 9;
+  const int FileFullDirectoryInfo = 14, FileIdInfo = 18, FileDispositionInfoEx = 21;
+  const int NtFileEaInformation = 7;
+  const uint FileListDirectory = 0x1, FileReadData = 0x1, ReadEa = 0x8, ReadAttributes = 0x80;
+  const uint Delete = 0x10000, ReadControl = 0x20000, Synchronize = 0x100000;
+  const uint DispositionDelete = 1, PosixSemantics = 2, IgnoreReadOnly = 0x10;
+  const uint ShareRead = 1, ShareReadWrite = 3, OpenExisting = 3;
+  const uint BackupSemanticsAndOpenReparse = 0x02200000;
+  const uint ObjCaseInsensitive = 0x40;
+  const uint FileDirectoryFile = 0x1, FileSynchronousIoNonalert = 0x20;
+  const uint FileOpenForBackupIntent = 0x4000, FileOpenReparsePoint = 0x200000;
   const uint OwnerAndDacl = 5, DaclAutoInherit = 1;
+  // Read/execute/sync rights allowed on inherited ACEs without checking parent write grants.
+  const uint ReadOnlyAccessMask = 0xA01200A9u;
+  const int MaxEntries = 2000000, MaxDepth = 128, MaxSecurityBufferBytes = 1024 * 1024;
+  const int DefaultWorkers = ${WINDOWS_WALK_DEFAULT_WORKERS};
+  const int MaxAllowedWorkers = ${WINDOWS_WALK_MAX_WORKERS};
+  const int HostWorkerCap = ${WINDOWS_WALK_HOST_WORKER_CAP};
+  const int HostWalkerSlots = 8;
+  const long EpochFileTime = 116444736000000000L;
+  const string WalkerSlotPrefix = @"Local\CodeShipWorktreeWalkerV1-";
 
   [StructLayout(LayoutKind.Sequential)]
   struct GenericMapping {
     public uint Read, Write, Execute, All;
   }
 
-  [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
-  struct FindData {
+  [StructLayout(LayoutKind.Sequential)]
+  struct UnicodeString {
+    public ushort Length;
+    public ushort MaximumLength;
+    public IntPtr Buffer;
+  }
+
+  [StructLayout(LayoutKind.Sequential)]
+  struct ObjectAttributes {
+    public int Length;
+    public IntPtr RootDirectory;
+    public IntPtr ObjectName;
     public uint Attributes;
-    public System.Runtime.InteropServices.ComTypes.FILETIME Creation, Access, Write;
-    public uint SizeHigh, SizeLow, Reserved0, Reserved1;
-    [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 260)] public string Name;
-    [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 14)] public string ShortName;
+    public IntPtr SecurityDescriptor;
+    public IntPtr SecurityQualityOfService;
+  }
+
+  [StructLayout(LayoutKind.Sequential)]
+  struct IoStatusBlock {
+    public IntPtr Status;
+    public IntPtr Information;
   }
 
   [DllImport("kernel32.dll", CharSet = CharSet.Unicode, ExactSpelling = true, SetLastError = true)]
@@ -56,24 +141,28 @@ public static class WorktreeFiles {
   static extern bool GetFileInformationByHandleEx(SafeFileHandle h, int kind, byte[] buffer, int length);
   [DllImport("kernel32.dll", SetLastError = true)]
   static extern bool SetFileInformationByHandle(SafeFileHandle h, int kind, ref uint flags, int length);
-  [DllImport("ntdll.dll")]
-  static extern int NtQueryInformationFile(SafeFileHandle h, IntPtr status, out int result, int length, int kind);
+  [DllImport("kernel32.dll", CharSet = CharSet.Unicode, ExactSpelling = true, SetLastError = true)]
+  static extern bool GetVolumeInformationByHandleW(SafeFileHandle h, IntPtr volumeName, int volumeNameSize,
+    out uint volumeSerial, out uint maxComponentLength, out uint fileSystemFlags,
+    StringBuilder fileSystemName, int fileSystemNameSize);
+  [DllImport("ntdll.dll", ExactSpelling = true)]
+  static extern int NtOpenFile(out IntPtr handle, uint access, ref ObjectAttributes oa,
+    out IoStatusBlock iosb, uint share, uint options);
+  [DllImport("ntdll.dll", ExactSpelling = true)]
+  static extern int NtQueryInformationFile(SafeFileHandle h, out IoStatusBlock status,
+    out int result, int length, int kind);
+  [DllImport("ntdll.dll", ExactSpelling = true)]
+  static extern uint RtlNtStatusToDosError(int status);
   [DllImport("advapi32.dll", SetLastError = true)]
   static extern bool GetKernelObjectSecurity(SafeFileHandle h, uint info, byte[] descriptor, int length,
     out int needed);
   [DllImport("advapi32.dll", SetLastError = true)]
   static extern bool CreatePrivateObjectSecurityEx(byte[] parent, IntPtr creator, out IntPtr result,
     IntPtr objectType, bool directory, uint flags, IntPtr token, ref GenericMapping mapping);
-  [DllImport("advapi32.dll")]
+  [DllImport("advapi32.dll", SetLastError = true)]
   static extern bool DestroyPrivateObjectSecurity(ref IntPtr descriptor);
-  [DllImport("advapi32.dll")]
+  [DllImport("advapi32.dll", SetLastError = true)]
   static extern int GetSecurityDescriptorLength(IntPtr descriptor);
-  [DllImport("kernel32.dll", CharSet = CharSet.Unicode, ExactSpelling = true, SetLastError = true)]
-  static extern IntPtr FindFirstFileW(string pattern, out FindData data);
-  [DllImport("kernel32.dll", CharSet = CharSet.Unicode, ExactSpelling = true, SetLastError = true)]
-  static extern bool FindNextFileW(IntPtr h, out FindData data);
-  [DllImport("kernel32.dll")]
-  static extern bool FindClose(IntPtr h);
 
   sealed class Refusal : Exception {
     public readonly string Check;
@@ -85,8 +174,8 @@ public static class WorktreeFiles {
     }
 
     public string ToJson(string entryPath) {
-      var sb = new System.Text.StringBuilder(128);
-      sb.Append("{\"check\":");
+      var sb = new StringBuilder(160);
+      sb.Append("{\"type\":\"refusal\",\"check\":");
       AppendJsonString(sb, Check);
       if (Bits != 0) {
         sb.Append(",\"bits\":");
@@ -100,12 +189,12 @@ public static class WorktreeFiles {
   }
 
   static string ShortenPath(string value) {
-    if (value.Length == 0) return ".";
+    if (String.IsNullOrEmpty(value)) return ".";
     if (value.Length <= ${maxDisplayPathLength}) return value;
     return value.Substring(0, ${pathPrefixLength}) + "..." + value.Substring(value.Length - ${pathSuffixLength});
   }
 
-  static void AppendJsonString(System.Text.StringBuilder sb, string value) {
+  static void AppendJsonString(StringBuilder sb, string value) {
     sb.Append('"');
     for (int i = 0; i < value.Length; i++) {
       char c = value[i];
@@ -122,44 +211,222 @@ public static class WorktreeFiles {
     sb.Append('"');
   }
 
+  static void WriteLine(string line) {
+    Console.Out.Write(line);
+    Console.Out.Write('\n');
+    Console.Out.Flush();
+  }
+
   static void Require(bool ok, string check, int code = 0, uint bits = 0) {
     if (!ok) throw new Refusal(check, code, bits);
   }
 
-  public static string Run(string root, string[] links, string[] modules, bool privateStage, string[] targets, bool noWriters, string removeStageId, string finished) {
-    Scan scan = null;
-    try {
-      var drive = new DriveInfo(Path.GetPathRoot(root));
-      Require(drive.DriveType == DriveType.Fixed && drive.DriveFormat == "NTFS", "volume");
-      using (var user = WindowsIdentity.GetCurrent()) {
-        scan = new Scan(links, modules, privateStage, targets, user, noWriters);
-        try { scan.Root(root, removeStageId, finished); }
-        finally { Marshal.FreeHGlobal(scan.Status); }
-      }
-      return "verified";
-    } catch (Exception error) {
-      var refusal = error as Refusal ?? new Refusal("native-inspection");
-      return refusal.ToJson(scan == null ? "." : scan.CurrentPath);
+  static void UpdateMax(ref int target, int candidate) {
+    int current = Volatile.Read(ref target);
+    while (candidate > current) {
+      int prev = Interlocked.CompareExchange(ref target, candidate, current);
+      if (prev == current) return;
+      current = prev;
     }
   }
 
-  sealed class Scan {
+  public static void Run(
+    string root,
+    string[] links,
+    string[] modules,
+    bool privateStage,
+    string[] targets,
+    bool noWriters,
+    string removeStageId,
+    string finished,
+    string expectedVolumeSerial,
+    int maxWorkers,
+    int progressIntervalMs,
+    long expectedEntries,
+    long budgetMs
+  ) {
+    Scan scan = null;
+    try {
+      using (var user = WindowsIdentity.GetCurrent()) {
+        scan = new Scan(
+          links,
+          modules,
+          privateStage,
+          targets,
+          user,
+          noWriters,
+          maxWorkers,
+          progressIntervalMs,
+          expectedEntries,
+          budgetMs
+        );
+        scan.Execute(root, removeStageId, finished, expectedVolumeSerial);
+      }
+      WriteLine(scan.FormatStatsJson("done"));
+    } catch (Exception error) {
+      Refusal refusal;
+      string entryPath;
+      if (scan != null && scan.TryGetRecordedFailure(out refusal, out entryPath)) {
+        WriteLine(refusal.ToJson(entryPath));
+      } else {
+        refusal = error as Refusal ?? new Refusal("native-inspection");
+        entryPath = scan == null ? "." : scan.FallbackPath;
+        WriteLine(refusal.ToJson(entryPath));
+      }
+    } finally {
+      if (scan != null) scan.Dispose();
+    }
+  }
+
+  struct ChildEntry {
+    public readonly string Name;
+    public readonly string Relative;
+    public readonly bool ExpectDir;
+
+    public ChildEntry(string name, string relative, bool expectDir) {
+      Name = name;
+      Relative = relative;
+      ExpectDir = expectDir;
+    }
+  }
+
+  sealed class DirState {
+    public readonly SafeFileHandle Handle;
+    public readonly DirState Parent;
+    public readonly string Relative;
+    public readonly bool InsideModules;
+    public readonly bool Selected;
+    public readonly int Depth;
+    public readonly byte[] SecurityBytes;
+    public readonly HashSet<SecurityIdentifier> InheritedWriteSids;
+    public readonly bool IsRemoval;
+    public readonly bool IsRootParent;
+
+    public HashSet<string> SeenNames;
+    public List<ChildEntry> Batch;
+    public int NextIndex;
+    public bool EnumDone;
+    public bool EnumInFlight;
+    public int PendingChildren;
+    public bool CompletionClaimed;
+    int DisposedFlag;
+
+    public DirState(
+      SafeFileHandle handle,
+      DirState parent,
+      string relative,
+      bool insideModules,
+      bool selected,
+      int depth,
+      byte[] securityBytes,
+      HashSet<SecurityIdentifier> inheritedWriteSids,
+      bool isRemoval,
+      bool isRootParent
+    ) {
+      Handle = handle;
+      Parent = parent;
+      Relative = relative;
+      InsideModules = insideModules;
+      Selected = selected;
+      Depth = depth;
+      SecurityBytes = securityBytes;
+      InheritedWriteSids = inheritedWriteSids;
+      IsRemoval = isRemoval;
+      IsRootParent = isRootParent;
+      if (!isRootParent) SeenNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+    }
+
+    public void DisposeHandle() {
+      if (Interlocked.Exchange(ref DisposedFlag, 1) == 0) {
+        Handle.Dispose();
+      }
+    }
+  }
+
+  sealed class WorkerState : IDisposable {
+    public byte[] Buffer = new byte[65536];
+    public byte[] EnumBuffer = new byte[65536];
+    public IntPtr UnicodeStringPtr;
+    public string CurrentPath = ".";
+
+    public WorkerState() {
+      UnicodeStringPtr = Marshal.AllocHGlobal(Marshal.SizeOf(typeof(UnicodeString)));
+    }
+
+    public void Dispose() {
+      if (UnicodeStringPtr != IntPtr.Zero) {
+        Marshal.FreeHGlobal(UnicodeStringPtr);
+        UnicodeStringPtr = IntPtr.Zero;
+      }
+    }
+  }
+
+  struct WorkTask {
+    public bool IsEnum;
+    public DirState Dir;
+    public ChildEntry Child;
+  }
+
+  sealed class Scan : IDisposable {
     readonly HashSet<string> Links, Modules;
     readonly HashSet<string> Targets, Ancestors;
     readonly bool PrivateStage, NoWriters;
-    readonly SecurityIdentifier Owner;
+    readonly SecurityIdentifier Owner, SystemSid, AdminsSid;
     readonly IntPtr Token;
-    readonly byte[] Buffer = new byte[65536];
-    public readonly IntPtr Status = Marshal.AllocHGlobal(2 * IntPtr.Size);
-    int Count;
+    readonly int MaxWorkers;
+    readonly int ProgressIntervalMs;
+    readonly long ExpectedEntries;
+    readonly long BudgetMs;
+    readonly Stopwatch WalkClock = new Stopwatch();
+    readonly object Sync = new object();
+    readonly object FailureLock = new object();
+    readonly object DoneSync = new object();
+    readonly Stack<DirState> ActiveDirs = new Stack<DirState>();
+    readonly HashSet<DirState> OpenDirs = new HashSet<DirState>();
+
+    EventWaitHandle OwnWalkerSlot;
     ulong StageId;
     long Finished;
-    public string CurrentPath = ".";
+    uint ExpectedVolumeSerial;
+    bool HasExpectedVolumeSerial;
+    uint ParentVolumeSerial;
 
-    public Scan(string[] links, string[] modules, bool privateStage, string[] targets, WindowsIdentity user, bool noWriters) {
+    int Count;
+    long EntriesDone;
+    int InFlightOpens;
+    int PeakInFlightOpens;
+    int OpenDirCount;
+    int PeakOpenDirCount;
+    int BusyWorkers;
+    int RunningWorkers;
+    int ReadyWorkers;
+    int EffectiveWorkers;
+    int LatencyCap;
+    int ActiveWalkers = 1;
+    long TotalOpens;
+    long TotalOpenTicks;
+    long WindowOpens;
+    long WindowOpenTicks;
+    volatile bool StopRequested;
+    Refusal FirstFailure;
+    string FirstFailurePath;
+    public string FallbackPath = ".";
+
+    public Scan(
+      string[] links,
+      string[] modules,
+      bool privateStage,
+      string[] targets,
+      WindowsIdentity user,
+      bool noWriters,
+      int maxWorkers,
+      int progressIntervalMs,
+      long expectedEntries,
+      long budgetMs
+    ) {
       NoWriters = noWriters;
-      Links = new HashSet<string>(links, StringComparer.Ordinal);
-      Modules = new HashSet<string>(modules, StringComparer.Ordinal);
+      Links = new HashSet<string>(links ?? new string[0], StringComparer.Ordinal);
+      Modules = new HashSet<string>(modules ?? new string[0], StringComparer.Ordinal);
       PrivateStage = privateStage;
       if (targets != null) {
         Targets = new HashSet<string>(targets, StringComparer.OrdinalIgnoreCase);
@@ -171,10 +438,213 @@ public static class WorktreeFiles {
       }
       Owner = user.Owner;
       Token = user.Token;
+      SystemSid = new SecurityIdentifier(WellKnownSidType.LocalSystemSid, null);
+      AdminsSid = new SecurityIdentifier(WellKnownSidType.BuiltinAdministratorsSid, null);
+      int requestedWorkers = maxWorkers <= 0 ? DefaultWorkers : maxWorkers;
+      if (requestedWorkers < 1) requestedWorkers = 1;
+      if (requestedWorkers > MaxAllowedWorkers) requestedWorkers = MaxAllowedWorkers;
+      MaxWorkers = requestedWorkers;
+      LatencyCap = MaxWorkers;
+      EffectiveWorkers = MaxWorkers;
+      ProgressIntervalMs = progressIntervalMs <= 0 ? ${SETUP_HEARTBEAT_MS} : progressIntervalMs;
+      ExpectedEntries = expectedEntries > 0 ? expectedEntries : 0;
+      BudgetMs = budgetMs > 0 ? budgetMs : 0;
+      AcquireWalkerSlot();
+      ActiveWalkers = CountActiveWalkers();
+      EffectiveWorkers = ComputeEffectiveWorkers(ActiveWalkers, LatencyCap);
     }
 
-    SafeFileHandle Open(string path, uint access, bool readOnly = false) {
-      var handle = CreateFileW(path, readOnly ? access | 1u : access, readOnly ? 1u : ShareReadWrite, IntPtr.Zero, OpenExisting,
+    public void Dispose() {
+      DisposeAllOpenDirs();
+      if (OwnWalkerSlot != null) {
+        try { OwnWalkerSlot.Dispose(); } catch { }
+        OwnWalkerSlot = null;
+      }
+    }
+
+    void AcquireWalkerSlot() {
+      for (int i = 0; i < HostWalkerSlots; i++) {
+        try {
+          bool created;
+          var slot = new EventWaitHandle(false, EventResetMode.ManualReset, WalkerSlotPrefix + i.ToString(CultureInfo.InvariantCulture), out created);
+          if (created) {
+            OwnWalkerSlot = slot;
+            return;
+          }
+          slot.Dispose();
+        } catch {
+          return;
+        }
+      }
+    }
+
+    int CountActiveWalkers() {
+      int active = 0;
+      for (int i = 0; i < HostWalkerSlots; i++) {
+        try {
+          EventWaitHandle existing;
+          if (EventWaitHandle.TryOpenExisting(WalkerSlotPrefix + i.ToString(CultureInfo.InvariantCulture), out existing)) {
+            active++;
+            existing.Dispose();
+          }
+        } catch {
+          return 1;
+        }
+      }
+      return active > 0 ? active : 1;
+    }
+
+    int ComputeEffectiveWorkers(int walkers, int latencyCap) {
+      int hostShare = HostWorkerCap / (walkers > 0 ? walkers : 1);
+      if (hostShare < 1) hostShare = 1;
+      int cap = Math.Min(MaxWorkers, Math.Min(hostShare, latencyCap));
+      return cap < 1 ? 1 : cap;
+    }
+
+    public bool TryGetRecordedFailure(out Refusal refusal, out string entryPath) {
+      lock (FailureLock) {
+        refusal = FirstFailure;
+        entryPath = FirstFailurePath;
+        return refusal != null;
+      }
+    }
+
+    void RecordFailure(Exception error, string path) {
+      bool isTypedRefusal = error is Refusal;
+      var refusal = error as Refusal ?? new Refusal("native-inspection");
+      string normalized = path ?? ".";
+      lock (FailureLock) {
+        if (FirstFailure == null) {
+          FirstFailure = refusal;
+          FirstFailurePath = normalized;
+        } else {
+          bool firstIsTyped = FirstFailure.Check != "native-inspection";
+          if (isTypedRefusal && !firstIsTyped) {
+            FirstFailure = refusal;
+            FirstFailurePath = normalized;
+          } else if (isTypedRefusal == firstIsTyped) {
+            int pathCmp = StringComparer.Ordinal.Compare(normalized, FirstFailurePath);
+            if (pathCmp < 0 || (pathCmp == 0 && StringComparer.Ordinal.Compare(refusal.Check, FirstFailure.Check) < 0)) {
+              FirstFailure = refusal;
+              FirstFailurePath = normalized;
+            }
+          }
+        }
+      }
+      StopRequested = true;
+      lock (Sync) {
+        Monitor.PulseAll(Sync);
+      }
+    }
+
+    void RecordOpenTiming(long ticks) {
+      Interlocked.Increment(ref TotalOpens);
+      Interlocked.Add(ref TotalOpenTicks, ticks);
+      Interlocked.Increment(ref WindowOpens);
+      Interlocked.Add(ref WindowOpenTicks, ticks);
+    }
+
+    void AdjustConcurrency() {
+      int walkers = CountActiveWalkers();
+      long windowCount = Interlocked.Exchange(ref WindowOpens, 0);
+      long windowTicks = Interlocked.Exchange(ref WindowOpenTicks, 0);
+      int nextLatencyCap = LatencyCap;
+      if (windowCount >= 32) {
+        double avgMs = (windowTicks * 1000.0) / (Stopwatch.Frequency * (double)windowCount);
+        int floor = Math.Min(MaxWorkers, 4);
+        if (avgMs > 80.0) {
+          nextLatencyCap = Math.Max(Math.Min(MaxWorkers, 2), nextLatencyCap - 2);
+        } else if (avgMs > 30.0) {
+          nextLatencyCap = Math.Max(floor, nextLatencyCap - 2);
+        } else if (avgMs < 15.0 && nextLatencyCap < MaxWorkers) {
+          nextLatencyCap = Math.Min(MaxWorkers, nextLatencyCap + 1);
+        }
+      }
+      LatencyCap = nextLatencyCap;
+      ActiveWalkers = walkers;
+      int nextEffective = ComputeEffectiveWorkers(walkers, nextLatencyCap);
+      lock (Sync) {
+        bool increased = nextEffective > EffectiveWorkers;
+        EffectiveWorkers = nextEffective;
+        if (increased) Monitor.PulseAll(Sync);
+      }
+    }
+
+    public string FormatStatsJson(string kind) {
+      long elapsedMs = Math.Max(1L, WalkClock.ElapsedMilliseconds);
+      long entries = Interlocked.Read(ref EntriesDone);
+      long rate = (long)Math.Round((entries * 1000.0) / elapsedMs);
+      long opens = Interlocked.Read(ref TotalOpens);
+      long openTicks = Interlocked.Read(ref TotalOpenTicks);
+      double avgOpenMs = opens > 0
+        ? Math.Round((openTicks * 1000.0) / (Stopwatch.Frequency * (double)opens), 2)
+        : 0.0;
+      int openDirs = Volatile.Read(ref OpenDirCount);
+      int peakOpenDirs = Volatile.Read(ref PeakOpenDirCount);
+      int peakInFlight = Volatile.Read(ref PeakInFlightOpens);
+      int workers;
+      int queueDepth;
+      lock (Sync) {
+        workers = EffectiveWorkers;
+        queueDepth = ActiveDirs.Count;
+      }
+      long cpuMs = -1;
+      try {
+        cpuMs = (long)Math.Round(Process.GetCurrentProcess().TotalProcessorTime.TotalMilliseconds);
+      } catch {
+        cpuMs = -1;
+      }
+      var sb = new StringBuilder(256);
+      sb.Append("{\"type\":");
+      AppendJsonString(sb, kind);
+      sb.Append(",\"entries\":");
+      sb.Append(entries.ToString(CultureInfo.InvariantCulture));
+      sb.Append(",\"rate\":");
+      sb.Append(rate.ToString(CultureInfo.InvariantCulture));
+      sb.Append(",\"elapsedMs\":");
+      sb.Append(elapsedMs.ToString(CultureInfo.InvariantCulture));
+      sb.Append(",\"workers\":");
+      sb.Append(workers.ToString(CultureInfo.InvariantCulture));
+      sb.Append(",\"maxWorkers\":");
+      sb.Append(MaxWorkers.ToString(CultureInfo.InvariantCulture));
+      sb.Append(",\"activeWalkers\":");
+      sb.Append(ActiveWalkers.ToString(CultureInfo.InvariantCulture));
+      sb.Append(",\"peakInFlight\":");
+      sb.Append(peakInFlight.ToString(CultureInfo.InvariantCulture));
+      sb.Append(",\"openDirs\":");
+      sb.Append(openDirs.ToString(CultureInfo.InvariantCulture));
+      sb.Append(",\"peakOpenDirs\":");
+      sb.Append(peakOpenDirs.ToString(CultureInfo.InvariantCulture));
+      sb.Append(",\"queueDepth\":");
+      sb.Append(queueDepth.ToString(CultureInfo.InvariantCulture));
+      sb.Append(",\"avgOpenMs\":");
+      sb.Append(avgOpenMs.ToString("0.##", CultureInfo.InvariantCulture));
+      sb.Append(",\"cpuMs\":");
+      sb.Append(cpuMs.ToString(CultureInfo.InvariantCulture));
+      if (kind == "progress" && ExpectedEntries > 0 && entries > 0 && elapsedMs >= 1000) {
+        long projectedTotalMs = (long)Math.Round((ExpectedEntries * (double)elapsedMs) / entries);
+        sb.Append(",\"projectedTotalMs\":");
+        sb.Append(projectedTotalMs.ToString(CultureInfo.InvariantCulture));
+        if (BudgetMs > 0 && projectedTotalMs > BudgetMs) {
+          sb.Append(",\"projectedOverrunMs\":");
+          sb.Append((projectedTotalMs - BudgetMs).ToString(CultureInfo.InvariantCulture));
+        }
+      }
+      sb.Append('}');
+      return sb.ToString();
+    }
+
+    static bool TryReadNtfsVolume(SafeFileHandle handle, out uint volumeSerial) {
+      volumeSerial = 0;
+      uint maxComp, fsFlags;
+      var fsName = new StringBuilder(64);
+      if (!GetVolumeInformationByHandleW(handle, IntPtr.Zero, 0, out volumeSerial, out maxComp, out fsFlags, fsName, fsName.Capacity))
+        return false;
+      return String.Equals(fsName.ToString(), "NTFS", StringComparison.OrdinalIgnoreCase);
+    }
+
+    SafeFileHandle OpenAbsolute(string path, uint access, uint share) {
+      var handle = CreateFileW(path, access, share, IntPtr.Zero, OpenExisting,
         BackupSemanticsAndOpenReparse, IntPtr.Zero);
       if (handle.IsInvalid) {
         int error = Marshal.GetLastWin32Error();
@@ -184,62 +654,142 @@ public static class WorktreeFiles {
       return handle;
     }
 
-    uint ReadAttributesAndTag(SafeFileHandle handle, out uint tag) {
-      Require(GetFileInformationByHandleEx(handle, FileAttributeTagInfo, Buffer, Buffer.Length),
+    SafeFileHandle OpenRelative(WorkerState worker, SafeFileHandle parentHandle, string name,
+      uint access, uint share, uint options) {
+      Require(name != null && name.Length > 0 && name.Length <= 32767 &&
+        name != "." && name != ".." &&
+        name.IndexOf('\\') < 0 && name.IndexOf('/') < 0 &&
+        name.IndexOf(':') < 0 && name.IndexOf('\0') < 0,
+        "ambiguous-entry-name");
+      bool addedRef = false;
+      GCHandle pinnedName = default(GCHandle);
+      long started = Stopwatch.GetTimestamp();
+      int inFlight = Interlocked.Increment(ref InFlightOpens);
+      UpdateMax(ref PeakInFlightOpens, inFlight);
+      IntPtr rawHandle = IntPtr.Zero;
+      int ntStatus;
+      try {
+        parentHandle.DangerousAddRef(ref addedRef);
+        pinnedName = GCHandle.Alloc(name, GCHandleType.Pinned);
+        var us = new UnicodeString();
+        us.Length = (ushort)(name.Length * 2);
+        us.MaximumLength = (ushort)(name.Length * 2);
+        us.Buffer = pinnedName.AddrOfPinnedObject();
+        Marshal.StructureToPtr(us, worker.UnicodeStringPtr, false);
+        var oa = new ObjectAttributes();
+        oa.Length = Marshal.SizeOf(typeof(ObjectAttributes));
+        oa.RootDirectory = parentHandle.DangerousGetHandle();
+        oa.ObjectName = worker.UnicodeStringPtr;
+        oa.Attributes = ObjCaseInsensitive;
+        oa.SecurityDescriptor = IntPtr.Zero;
+        oa.SecurityQualityOfService = IntPtr.Zero;
+        IoStatusBlock iosb;
+        ntStatus = NtOpenFile(out rawHandle, access | Synchronize, ref oa, out iosb, share,
+          options | FileOpenForBackupIntent | FileOpenReparsePoint | FileSynchronousIoNonalert);
+      } finally {
+        long elapsed = Stopwatch.GetTimestamp() - started;
+        Interlocked.Decrement(ref InFlightOpens);
+        RecordOpenTiming(elapsed);
+        if (pinnedName.IsAllocated) pinnedName.Free();
+        if (addedRef) parentHandle.DangerousRelease();
+      }
+      if (ntStatus < 0) {
+        if (rawHandle != IntPtr.Zero && rawHandle != new IntPtr(-1)) {
+          using (var stale = new SafeFileHandle(rawHandle, true)) { }
+        }
+        uint dos = RtlNtStatusToDosError(ntStatus);
+        int code = (dos != 0 && dos != 317 && dos <= int.MaxValue) ? (int)dos : ntStatus;
+        Require(false, "open-entry", code);
+      }
+      var handle = new SafeFileHandle(rawHandle, true);
+      if (handle.IsInvalid) {
+        handle.Dispose();
+        Require(false, "open-entry");
+      }
+      return handle;
+    }
+
+    uint ReadAttributesAndTag(WorkerState worker, SafeFileHandle handle, out uint tag) {
+      Require(GetFileInformationByHandleEx(handle, FileAttributeTagInfo, worker.Buffer, 8),
         "read-attributes", Marshal.GetLastWin32Error());
-      tag = BitConverter.ToUInt32(Buffer, 4);
-      return BitConverter.ToUInt32(Buffer, 0);
+      tag = BitConverter.ToUInt32(worker.Buffer, 4);
+      return BitConverter.ToUInt32(worker.Buffer, 0);
     }
 
-    RawSecurityDescriptor ReadSecurity(SafeFileHandle handle) {
+    RawSecurityDescriptor ReadSecurity(WorkerState worker, SafeFileHandle handle) {
       int needed;
-      Require(GetKernelObjectSecurity(handle, OwnerAndDacl, Buffer, Buffer.Length, out needed),
-        "read-security", Marshal.GetLastWin32Error());
-      return new RawSecurityDescriptor(Buffer, 0);
+      if (!GetKernelObjectSecurity(handle, OwnerAndDacl, worker.Buffer, worker.Buffer.Length, out needed)) {
+        int error = Marshal.GetLastWin32Error();
+        if (error == 122 && needed > worker.Buffer.Length && needed <= MaxSecurityBufferBytes) {
+          worker.Buffer = new byte[needed];
+          Require(GetKernelObjectSecurity(handle, OwnerAndDacl, worker.Buffer, worker.Buffer.Length, out needed),
+            "read-security", Marshal.GetLastWin32Error());
+        } else {
+          Require(false, "read-security", error);
+        }
+      }
+      return new RawSecurityDescriptor(worker.Buffer, 0);
     }
 
-    public void Root(string root, string removeStageId, string finished) {
-      if (!String.IsNullOrEmpty(removeStageId))
-        Require(UInt64.TryParse(removeStageId, out StageId) && StageId != 0, "stage-id");
-      if (!String.IsNullOrEmpty(finished)) {
-        Require(Int64.TryParse(finished, out Finished) && Finished > 0, "stage-time");
-        Finished += new DateTime(1970, 1, 1, 0, 0, 0, DateTimeKind.Utc).ToFileTimeUtc();
-      }
-      const string extended = @"\\?\";
-      CurrentPath = "..";
-      using (var parent = Open(extended + Path.GetDirectoryName(root), ReadControl | ReadAttributes)) {
-        uint tag;
-        Require((ReadAttributesAndTag(parent, out tag) & (Directory | Reparse)) == Directory,
-          "reparse-parent");
-        Entry(extended + root, "", false, Targets == null, 0, StageId == 0 ? ReadSecurity(parent) : null);
-      }
+    static byte[] SerializeSecurity(RawSecurityDescriptor sd) {
+      if (sd == null) return null;
+      var bytes = new byte[sd.BinaryLength];
+      sd.GetBinaryForm(bytes, 0);
+      return bytes;
     }
 
-    void CheckSecurity(RawSecurityDescriptor entry, RawSecurityDescriptor parent, bool directory) {
+    static HashSet<SecurityIdentifier> CollectInheritedWriteSids(RawSecurityDescriptor sd) {
+      var sids = new HashSet<SecurityIdentifier>();
+      if (sd == null || sd.DiscretionaryAcl == null) return sids;
+      foreach (GenericAce ace in sd.DiscretionaryAcl) {
+        var common = ace as CommonAce;
+        if (common != null && common.AceType == AceType.AccessAllowed &&
+            (((uint)common.AccessMask) & ~ReadOnlyAccessMask) != 0) {
+          sids.Add(common.SecurityIdentifier);
+        }
+      }
+      return sids;
+    }
+
+    void CheckSecurity(WorkerState worker, RawSecurityDescriptor entry, DirState parentDir, bool directory) {
       var acl = entry.DiscretionaryAcl;
       Require(Owner.Equals(entry.Owner), "entry-owner");
       Require(acl != null && (entry.ControlFlags & ControlFlags.DiscretionaryAclProtected) == 0,
         "acl-inheritance");
       bool allInherited = true;
       foreach (GenericAce ace in acl) allInherited &= (ace.AceFlags & AceFlags.Inherited) != 0;
-      if (allInherited) return;
+      if (allInherited) {
+        foreach (GenericAce ace in acl) {
+          var common = ace as CommonAce;
+          Require(common != null, "explicit-ace");
+          if (common.AceType == AceType.AccessAllowed &&
+              (((uint)common.AccessMask) & ~ReadOnlyAccessMask) != 0) {
+            var sid = common.SecurityIdentifier;
+            Require(Owner.Equals(sid) || SystemSid.Equals(sid) || AdminsSid.Equals(sid) ||
+              (parentDir != null && parentDir.InheritedWriteSids != null && parentDir.InheritedWriteSids.Contains(sid)),
+              "explicit-ace");
+          }
+        }
+        return;
+      }
       Require((entry.ControlFlags & ControlFlags.DiscretionaryAclAutoInherited) == 0,
         "explicit-ace");
 
       // Older NTFS DACLs can contain inherited entries without INHERITED_ACE.
       // Accept that representation only when it matches Windows' inheritance calculation.
-      var parentBytes = new byte[parent.BinaryLength];
-      parent.GetBinaryForm(parentBytes, 0);
       var mapping = new GenericMapping { Read = 0x120089, Write = 0x120116,
         Execute = 0x1200a0, All = 0x1f01ff };
       IntPtr expected;
-      Require(CreatePrivateObjectSecurityEx(parentBytes, IntPtr.Zero, out expected, IntPtr.Zero,
-        directory, DaclAutoInherit, Token, ref mapping), "derive-acl", Marshal.GetLastWin32Error());
+      Require(parentDir != null && parentDir.SecurityBytes != null &&
+        CreatePrivateObjectSecurityEx(parentDir.SecurityBytes, IntPtr.Zero, out expected, IntPtr.Zero,
+          directory, DaclAutoInherit, Token, ref mapping),
+        "derive-acl", Marshal.GetLastWin32Error());
       try {
         int length = GetSecurityDescriptorLength(expected);
-        Require(length > 0 && length <= Buffer.Length, "derived-acl-size");
-        Marshal.Copy(expected, Buffer, 0, length);
-        var inherited = new RawSecurityDescriptor(Buffer, 0).DiscretionaryAcl;
+        Require(length > 0 && length <= MaxSecurityBufferBytes, "derived-acl-size");
+        if (length > worker.Buffer.Length) worker.Buffer = new byte[length];
+        Marshal.Copy(expected, worker.Buffer, 0, length);
+        var inherited = new RawSecurityDescriptor(worker.Buffer, 0).DiscretionaryAcl;
         Require(inherited != null && inherited.Revision == acl.Revision && inherited.Count == acl.Count,
           "explicit-ace");
         for (int i = 0; i < acl.Count; i++) {
@@ -249,91 +799,569 @@ public static class WorktreeFiles {
       } finally { DestroyPrivateObjectSecurity(ref expected); }
     }
 
-    void Entry(string path, string relative, bool insideModules, bool selected, int depth, RawSecurityDescriptor parent) {
-      CurrentPath = relative;
-      Require(depth < 128 && ++Count <= 2000000, "inspection-limit");
+    void RegisterOpenDir(DirState dir) {
+      lock (Sync) {
+        OpenDirs.Add(dir);
+      }
+      int current = Interlocked.Increment(ref OpenDirCount);
+      UpdateMax(ref PeakOpenDirCount, current);
+    }
+
+    void UnregisterAndDisposeDir(DirState dir) {
+      dir.DisposeHandle();
+      bool removed;
+      lock (Sync) {
+        removed = OpenDirs.Remove(dir);
+      }
+      if (removed) Interlocked.Decrement(ref OpenDirCount);
+    }
+
+    void DisposeAllOpenDirs() {
+      List<DirState> remaining;
+      lock (Sync) {
+        remaining = new List<DirState>(OpenDirs);
+        OpenDirs.Clear();
+      }
+      remaining.Sort(delegate(DirState a, DirState b) { return b.Depth.CompareTo(a.Depth); });
+      for (int i = 0; i < remaining.Count; i++) {
+        remaining[i].DisposeHandle();
+      }
+      Volatile.Write(ref OpenDirCount, 0);
+    }
+
+    bool EnumerateNextBatch(WorkerState worker, DirState dir, out List<ChildEntry> batch) {
+      batch = null;
+      while (!StopRequested) {
+        byte[] buf = worker.EnumBuffer;
+        if (!GetFileInformationByHandleEx(dir.Handle, FileFullDirectoryInfo, buf, buf.Length)) {
+          int err = Marshal.GetLastWin32Error();
+          if (err == 18) return false; // ERROR_NO_MORE_FILES
+          if (err == 122 && buf.Length < MaxSecurityBufferBytes) {
+            buf = new byte[Math.Min(buf.Length * 2, MaxSecurityBufferBytes)];
+            worker.EnumBuffer = buf;
+            continue;
+          }
+          worker.CurrentPath = dir.Relative;
+          Require(false, "enumerate-directory", err);
+        }
+        var leaves = new List<ChildEntry>();
+        var dirs = new List<ChildEntry>();
+        int offset = 0;
+        while (true) {
+          Require(offset >= 0 && offset + 68 <= buf.Length, "enumerate-directory");
+          int next = BitConverter.ToInt32(buf, offset);
+          uint attrs = BitConverter.ToUInt32(buf, offset + 56);
+          int nameBytes = BitConverter.ToInt32(buf, offset + 60);
+          Require(nameBytes > 0 && (nameBytes & 1) == 0 && offset + 68 + nameBytes <= buf.Length,
+            "enumerate-directory");
+          string name = Encoding.Unicode.GetString(buf, offset + 68, nameBytes);
+          if (name != "." && name != "..") {
+            string child = dir.Relative.Length == 0 ? name : dir.Relative + "/" + name;
+            if (dir.IsRemoval || dir.Selected || Targets.Contains(child) || Ancestors.Contains(child)) {
+              worker.CurrentPath = child;
+              Require(dir.SeenNames.Add(name) && !name.EndsWith(".") && !name.EndsWith(" ") &&
+                !name.Contains("\ufffd") && name.IndexOf('\\') < 0 && name.IndexOf('/') < 0 &&
+                name.IndexOf(':') < 0 && name.IndexOf('\0') < 0,
+                "ambiguous-entry-name");
+              bool expectDir = (attrs & (Directory | Reparse)) == Directory;
+              if (expectDir) dirs.Add(new ChildEntry(name, child, true));
+              else leaves.Add(new ChildEntry(name, child, false));
+              worker.CurrentPath = dir.Relative;
+            }
+          }
+          if (next == 0) break;
+          Require(next > 0 && offset + next <= buf.Length, "enumerate-directory");
+          offset += next;
+        }
+        if (leaves.Count > 0 || dirs.Count > 0) {
+          // Process leaves before subdirectories so LIFO keeps open directory handles bounded.
+          if (dirs.Count > 0) leaves.AddRange(dirs);
+          batch = leaves;
+          return true;
+        }
+      }
+      return false;
+    }
+
+    void DeleteHandle(WorkerState worker, SafeFileHandle handle, string relative) {
+      worker.CurrentPath = relative;
+      uint flags = DispositionDelete | PosixSemantics | IgnoreReadOnly;
+      Require(SetFileInformationByHandle(handle, FileDispositionInfoEx, ref flags, 4),
+        "remove-entry", Marshal.GetLastWin32Error());
+    }
+
+    void CascadeCompletion(WorkerState worker, DirState start, bool decrementStart, bool markEnumDone) {
+      DirState toFinish = null;
+      lock (Sync) {
+        if (decrementStart) start.PendingChildren--;
+        if (markEnumDone) {
+          start.EnumDone = true;
+          start.EnumInFlight = false;
+          start.SeenNames = null;
+        }
+        if (!StopRequested && start.EnumDone && !start.EnumInFlight &&
+            start.PendingChildren == 0 && !start.CompletionClaimed) {
+          start.CompletionClaimed = true;
+          toFinish = start;
+        }
+      }
+      while (toFinish != null) {
+        DirState cur = toFinish;
+        toFinish = null;
+        try {
+          if (cur.IsRemoval && !cur.IsRootParent && !StopRequested) {
+            DeleteHandle(worker, cur.Handle, cur.Relative);
+            Interlocked.Increment(ref EntriesDone);
+          }
+        } finally {
+          // Close the directory handle before decrementing parent's PendingChildren so NTFS
+          // finishes unlinking this directory before its parent can be deleted.
+          UnregisterAndDisposeDir(cur);
+        }
+        if (cur.Parent != null) {
+          lock (Sync) {
+            cur.Parent.PendingChildren--;
+            if (!StopRequested && cur.Parent.EnumDone && !cur.Parent.EnumInFlight &&
+                cur.Parent.PendingChildren == 0 && !cur.Parent.CompletionClaimed) {
+              cur.Parent.CompletionClaimed = true;
+              toFinish = cur.Parent;
+            }
+          }
+        }
+      }
+    }
+
+    void InspectEntry(
+      WorkerState worker,
+      DirState parentDir,
+      string name,
+      string relative,
+      bool expectDir,
+      bool isRoot,
+      bool insideModules,
+      bool selected,
+      int depth,
+      out bool transferredToChildDir
+    ) {
+      transferredToChildDir = false;
+      worker.CurrentPath = relative;
+      Require(depth < MaxDepth && Interlocked.Increment(ref Count) <= MaxEntries, "inspection-limit");
       if (StageId != 0) {
-        RemoveEntry(path, relative, depth);
+        RemoveEntry(worker, parentDir, name, relative, expectDir, isRoot, depth, out transferredToChildDir);
         return;
       }
-      using (var handle = Open(path, ReadControl | ReadAttributes | ReadEa, NoWriters && Targets.Contains(relative))) {
+      bool noWritersTarget = NoWriters && Targets != null && Targets.Contains(relative);
+      bool openAsDir = isRoot || expectDir;
+      uint access = ReadControl | ReadAttributes | ReadEa;
+      if (openAsDir || noWritersTarget) access |= FileListDirectory;
+      uint share = noWritersTarget ? ShareRead : ShareReadWrite;
+      uint openOptions = (!isRoot && expectDir) ? FileDirectoryFile : 0u;
+      SafeFileHandle handle = OpenRelative(worker, parentDir.Handle, name, access, share, openOptions);
+      try {
         uint tag;
-        uint attrs = ReadAttributesAndTag(handle, out tag);
-        bool directory = (attrs & Directory) != 0, reparse = (attrs & Reparse) != 0;
+        uint attrs = ReadAttributesAndTag(worker, handle, out tag);
+        bool directory = (attrs & Directory) != 0;
+        bool reparse = (attrs & Reparse) != 0;
+        if (directory && !reparse && !openAsDir) {
+          handle.Dispose();
+          handle = OpenRelative(worker, parentDir.Handle, name,
+            ReadControl | ReadAttributes | ReadEa | FileListDirectory, share, FileDirectoryFile);
+          attrs = ReadAttributesAndTag(worker, handle, out tag);
+          directory = (attrs & Directory) != 0;
+          reparse = (attrs & Reparse) != 0;
+          Require(directory && !reparse, "open-entry");
+        }
         uint refused = attrs & ~(directory ? SafeDirectoryAttributes : SafeAttributes);
-        Require(!reparse || depth > 0, "reparse-root", bits: refused);
-        Require(refused == 0, "unsupported-attributes", bits: refused);
-        if (reparse)
-          Require(depth > 0 && (tag == Junction && directory || tag == Symlink) &&
+        Require(!reparse || depth > 0, "reparse-root", 0, refused);
+        Require(refused == 0, "unsupported-attributes", 0, refused);
+        if (reparse) {
+          Require(depth > 0 && ((tag == Junction && directory) || tag == Symlink) &&
             (PrivateStage || insideModules || Links.Contains(relative)), "reparse-point");
-        else
+        } else {
           insideModules = insideModules || Modules.Contains(relative);
+        }
 
-        if (GetFileInformationByHandleEx(handle, FileStreamInfo, Buffer, Buffer.Length)) {
-          Require(BitConverter.ToInt32(Buffer, 0) == 0 && BitConverter.ToInt32(Buffer, 4) == 14 &&
-            System.Text.Encoding.Unicode.GetString(Buffer, 24, 14) == "::$DATA", "private-stream");
+        if (GetFileInformationByHandleEx(handle, FileStreamInfo, worker.Buffer, worker.Buffer.Length)) {
+          Require(BitConverter.ToInt32(worker.Buffer, 0) == 0 &&
+            BitConverter.ToInt32(worker.Buffer, 4) == 14 &&
+            Encoding.Unicode.GetString(worker.Buffer, 24, 14) == "::$DATA",
+            "private-stream");
         } else {
           int error = Marshal.GetLastWin32Error();
           Require((directory || reparse) && error == 38, "read-streams", error); // ERROR_HANDLE_EOF
         }
         int eaSize;
-        int eaStatus = NtQueryInformationFile(handle, Status, out eaSize, 4, FileEaInformation);
+        IoStatusBlock eaIosb;
+        int eaStatus = NtQueryInformationFile(handle, out eaIosb, out eaSize, 4, NtFileEaInformation);
         Require(eaStatus == 0, "read-extended-attributes", eaStatus);
         Require(eaSize == 0, "private-extended-attributes");
-        var security = ReadSecurity(handle);
-        CheckSecurity(security, parent, directory);
-        if (directory && !reparse)
-          Children(path, relative, insideModules, selected || Targets.Contains(relative), depth, security);
+        var security = ReadSecurity(worker, handle);
+        CheckSecurity(worker, security, parentDir, directory);
+        Interlocked.Increment(ref EntriesDone);
+
+        if (directory && !reparse) {
+          bool childSelected = selected || (Targets != null && Targets.Contains(relative));
+          var dirState = new DirState(
+            handle,
+            parentDir,
+            relative,
+            insideModules,
+            childSelected,
+            depth,
+            SerializeSecurity(security),
+            CollectInheritedWriteSids(security),
+            false,
+            false
+          );
+          List<ChildEntry> firstBatch;
+          if (!EnumerateNextBatch(worker, dirState, out firstBatch) || StopRequested) {
+            dirState.SeenNames = null;
+            return;
+          }
+          dirState.Batch = firstBatch;
+          dirState.NextIndex = 0;
+          RegisterOpenDir(dirState);
+          transferredToChildDir = true;
+          handle = null; // Ownership transferred to dirState.
+          lock (Sync) {
+            ActiveDirs.Push(dirState);
+            Monitor.PulseAll(Sync);
+          }
+        }
+      } finally {
+        if (handle != null) handle.Dispose();
       }
     }
 
     // Keep each ancestor open without delete sharing. A reparse point is a leaf, and
     // deletion acts on the very handle inspected, even for read-only store hardlinks.
-    void RemoveEntry(string path, string relative, int depth) {
-      using (var handle = Open(path, Delete | ReadAttributes)) {
+    void RemoveEntry(
+      WorkerState worker,
+      DirState parentDir,
+      string name,
+      string relative,
+      bool expectDir,
+      bool isRoot,
+      int depth,
+      out bool transferredToChildDir
+    ) {
+      transferredToChildDir = false;
+      bool openAsDir = isRoot || expectDir;
+      uint access = Delete | ReadAttributes | (openAsDir ? FileListDirectory : 0u);
+      uint openOptions = (!isRoot && expectDir) ? FileDirectoryFile : 0u;
+      SafeFileHandle handle = OpenRelative(worker, parentDir.Handle, name, access, ShareReadWrite, openOptions);
+      try {
         uint tag;
-        uint attrs = ReadAttributesAndTag(handle, out tag);
+        uint attrs = ReadAttributesAndTag(worker, handle, out tag);
         bool directory = (attrs & (Directory | Reparse)) == Directory;
+        if (directory && !openAsDir) {
+          handle.Dispose();
+          handle = OpenRelative(worker, parentDir.Handle, name,
+            Delete | ReadAttributes | FileListDirectory, ShareReadWrite, FileDirectoryFile);
+          attrs = ReadAttributesAndTag(worker, handle, out tag);
+          directory = (attrs & (Directory | Reparse)) == Directory;
+          Require(directory, "open-entry");
+        }
         if (depth == 0) {
-          Require(directory && GetFileInformationByHandleEx(handle, FileIdInfo, Buffer, Buffer.Length)
-            && BitConverter.ToUInt64(Buffer, 8) == StageId, "stage-changed");
+          uint rootVolSerial;
+          Require(directory &&
+            TryReadNtfsVolume(handle, out rootVolSerial) &&
+            rootVolSerial == ParentVolumeSerial &&
+            (!HasExpectedVolumeSerial || rootVolSerial == ExpectedVolumeSerial) &&
+            GetFileInformationByHandleEx(handle, FileIdInfo, worker.Buffer, 24) &&
+            BitConverter.ToUInt64(worker.Buffer, 8) == StageId &&
+            BitConverter.ToUInt64(worker.Buffer, 16) == 0,
+            "stage-changed");
         }
         // Partial removal changes directory write times, but cannot create new entries.
-        if (Finished != 0)
-          Require(GetFileInformationByHandleEx(handle, FileBasicInfo, Buffer, Buffer.Length)
-            && BitConverter.ToInt64(Buffer, 0) <= Finished
-            && (directory || BitConverter.ToInt64(Buffer, 16) <= Finished), "stage-entry-changed");
-        if (directory) Children(path, relative, false, true, depth, null);
-        uint flags = DispositionDelete | PosixSemantics | IgnoreReadOnly;
-        Require(SetFileInformationByHandle(handle, FileDispositionInfoEx, ref flags, 4),
-          "remove-entry", Marshal.GetLastWin32Error());
+        if (Finished != 0) {
+          Require(GetFileInformationByHandleEx(handle, FileBasicInfo, worker.Buffer, 40) &&
+            BitConverter.ToInt64(worker.Buffer, 0) <= Finished &&
+            (directory || BitConverter.ToInt64(worker.Buffer, 16) <= Finished),
+            "stage-entry-changed");
+        }
+        if (directory) {
+          var dirState = new DirState(
+            handle,
+            parentDir,
+            relative,
+            false,
+            true,
+            depth,
+            null,
+            null,
+            true,
+            false
+          );
+          List<ChildEntry> firstBatch;
+          if (!EnumerateNextBatch(worker, dirState, out firstBatch)) {
+            dirState.SeenNames = null;
+            if (!StopRequested) {
+              DeleteHandle(worker, handle, relative);
+              Interlocked.Increment(ref EntriesDone);
+            }
+            return;
+          }
+          if (StopRequested) return;
+          dirState.Batch = firstBatch;
+          dirState.NextIndex = 0;
+          RegisterOpenDir(dirState);
+          transferredToChildDir = true;
+          handle = null; // Ownership transferred to dirState; deleted post-order in CascadeCompletion.
+          lock (Sync) {
+            ActiveDirs.Push(dirState);
+            Monitor.PulseAll(Sync);
+          }
+          return;
+        }
+        if (!StopRequested) {
+          DeleteHandle(worker, handle, relative);
+          Interlocked.Increment(ref EntriesDone);
+        }
+      } finally {
+        if (handle != null) handle.Dispose();
       }
     }
 
-    void Children(string path, string relative, bool insideModules, bool selected, int depth, RawSecurityDescriptor parent) {
-      FindData data;
-      var find = FindFirstFileW(path + @"\*", out data);
-      if (find == new IntPtr(-1)) {
-        int error = Marshal.GetLastWin32Error();
-        Require(error == 2, "open-directory", error); // ERROR_FILE_NOT_FOUND for an empty directory
-        return;
+    bool TryDequeueLocked(out WorkTask task) {
+      task = default(WorkTask);
+      while (ActiveDirs.Count > 0) {
+        DirState dir = ActiveDirs.Peek();
+        if (dir.NextIndex < dir.Batch.Count) {
+          task.IsEnum = false;
+          task.Dir = dir;
+          task.Child = dir.Batch[dir.NextIndex++];
+          dir.PendingChildren++;
+          if (dir.NextIndex == dir.Batch.Count && dir.EnumDone) {
+            ActiveDirs.Pop();
+          }
+          return true;
+        }
+        if (!dir.EnumDone && !dir.EnumInFlight) {
+          ActiveDirs.Pop();
+          dir.EnumInFlight = true;
+          task.IsEnum = true;
+          task.Dir = dir;
+          return true;
+        }
+        ActiveDirs.Pop();
       }
-      try {
-        var names = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-        do {
-          string name = data.Name;
-          if (name == "." || name == "..") continue;
-          string child = relative.Length == 0 ? name : relative + "/" + name;
-          if (!selected && !Targets.Contains(child) && !Ancestors.Contains(child)) continue;
-          CurrentPath = child;
-          Require(names.Add(name) && !name.EndsWith(".") && !name.EndsWith(" ") && !name.Contains("\ufffd"),
-            "ambiguous-entry-name");
-          Entry(path + @"\" + name, child, insideModules, selected, depth + 1, parent);
-          CurrentPath = relative;
-        } while (FindNextFileW(find, out data));
-        int error = Marshal.GetLastWin32Error();
-        Require(error == 18, "enumerate-directory", error); // ERROR_NO_MORE_FILES
-      } finally { FindClose(find); }
+      return false;
+    }
+
+    void WorkerLoop(int workerIndex, ManualResetEventSlim startGate, int totalWorkers) {
+      if (Interlocked.Increment(ref ReadyWorkers) == totalWorkers) {
+        startGate.Set();
+      } else {
+        startGate.Wait();
+      }
+      using (var worker = new WorkerState()) {
+        try {
+          while (true) {
+            WorkTask task;
+            lock (Sync) {
+              while (true) {
+                if (StopRequested) return;
+                if (workerIndex >= EffectiveWorkers && ActiveDirs.Count > 0) {
+                  Monitor.Wait(Sync);
+                  continue;
+                }
+                if (TryDequeueLocked(out task)) {
+                  BusyWorkers++;
+                  break;
+                }
+                if (BusyWorkers == 0) {
+                  Monitor.PulseAll(Sync);
+                  return;
+                }
+                Monitor.Wait(Sync);
+              }
+            }
+            bool transferred = false;
+            try {
+              if (task.IsEnum) {
+                List<ChildEntry> nextBatch;
+                if (EnumerateNextBatch(worker, task.Dir, out nextBatch) && !StopRequested) {
+                  lock (Sync) {
+                    task.Dir.Batch = nextBatch;
+                    task.Dir.NextIndex = 0;
+                    task.Dir.EnumInFlight = false;
+                    ActiveDirs.Push(task.Dir);
+                    Monitor.PulseAll(Sync);
+                  }
+                } else {
+                  CascadeCompletion(worker, task.Dir, false, true);
+                }
+              } else {
+                InspectEntry(
+                  worker,
+                  task.Dir,
+                  task.Child.Name,
+                  task.Child.Relative,
+                  task.Child.ExpectDir,
+                  false,
+                  task.Dir.InsideModules,
+                  task.Dir.Selected,
+                  task.Dir.Depth + 1,
+                  out transferred
+                );
+              }
+            } catch (Exception error) {
+              RecordFailure(error, worker.CurrentPath);
+              if (task.IsEnum) {
+                lock (Sync) {
+                  task.Dir.EnumInFlight = false;
+                  Monitor.PulseAll(Sync);
+                }
+              }
+            } finally {
+              if (!task.IsEnum && !transferred) {
+                try {
+                  CascadeCompletion(worker, task.Dir, true, false);
+                } catch (Exception error) {
+                  RecordFailure(error, worker.CurrentPath);
+                }
+              }
+              lock (Sync) {
+                BusyWorkers--;
+                if (BusyWorkers == 0 || StopRequested) Monitor.PulseAll(Sync);
+              }
+            }
+          }
+        } finally {
+          lock (DoneSync) {
+            RunningWorkers--;
+            if (RunningWorkers == 0) Monitor.PulseAll(DoneSync);
+          }
+        }
+      }
+    }
+
+    public void Execute(string root, string removeStageId, string finished, string expectedVolumeSerial) {
+      WalkClock.Start();
+      if (!String.IsNullOrEmpty(removeStageId))
+        Require(UInt64.TryParse(removeStageId, NumberStyles.None, CultureInfo.InvariantCulture, out StageId) && StageId != 0, "stage-id");
+      if (!String.IsNullOrEmpty(finished)) {
+        long parsedFinished;
+        Require(Int64.TryParse(finished, NumberStyles.None, CultureInfo.InvariantCulture, out parsedFinished) &&
+          parsedFinished > 0 && parsedFinished <= Int64.MaxValue - EpochFileTime, "stage-time");
+        Finished = parsedFinished + EpochFileTime;
+      }
+      if (!String.IsNullOrEmpty(expectedVolumeSerial)) {
+        uint parsedSerial;
+        Require(UInt32.TryParse(expectedVolumeSerial, NumberStyles.None, CultureInfo.InvariantCulture, out parsedSerial),
+          "stage-changed");
+        ExpectedVolumeSerial = parsedSerial;
+        HasExpectedVolumeSerial = true;
+      }
+      string normalizedRoot = root == null ? "" : root.TrimEnd('\\', '/');
+      Require(normalizedRoot.Length >= 3 && normalizedRoot[1] == ':', "volume");
+      var drive = new DriveInfo(Path.GetPathRoot(normalizedRoot));
+      Require(drive.DriveType == DriveType.Fixed && drive.DriveFormat == "NTFS", "volume");
+
+      string parentDir = Path.GetDirectoryName(normalizedRoot);
+      string rootName = Path.GetFileName(normalizedRoot);
+      FallbackPath = "..";
+      Require(!String.IsNullOrEmpty(parentDir) && !String.IsNullOrEmpty(rootName), "reparse-parent");
+
+      using (var initWorker = new WorkerState()) {
+        initWorker.CurrentPath = "..";
+        SafeFileHandle parentHandle = OpenAbsolute(@"\\?\" + parentDir,
+          ReadControl | ReadAttributes | FileListDirectory, ShareReadWrite);
+        DirState rootParentDir = null;
+        try {
+          uint parentVolSerial;
+          initWorker.CurrentPath = ".";
+          FallbackPath = ".";
+          Require(TryReadNtfsVolume(parentHandle, out parentVolSerial), "volume");
+          ParentVolumeSerial = parentVolSerial;
+          initWorker.CurrentPath = "..";
+          FallbackPath = "..";
+          uint parentTag;
+          Require((ReadAttributesAndTag(initWorker, parentHandle, out parentTag) & (Directory | Reparse)) == Directory,
+            "reparse-parent");
+          RawSecurityDescriptor parentSecurity = StageId == 0 ? ReadSecurity(initWorker, parentHandle) : null;
+          rootParentDir = new DirState(
+            parentHandle,
+            null,
+            "..",
+            false,
+            false,
+            -1,
+            SerializeSecurity(parentSecurity),
+            CollectInheritedWriteSids(parentSecurity),
+            false,
+            true
+          );
+          rootParentDir.EnumDone = true;
+          rootParentDir.PendingChildren = 1;
+          RegisterOpenDir(rootParentDir);
+          parentHandle = null; // Owned by rootParentDir.
+        } finally {
+          if (parentHandle != null) parentHandle.Dispose();
+        }
+
+        FallbackPath = ".";
+        bool transferred;
+        try {
+          InspectEntry(initWorker, rootParentDir, rootName, "", true, true, false, Targets == null, 0, out transferred);
+        } catch (Exception error) {
+          RecordFailure(error, initWorker.CurrentPath);
+          throw;
+        }
+        if (!transferred) {
+          CascadeCompletion(initWorker, rootParentDir, true, false);
+          Refusal failure;
+          string failurePath;
+          if (TryGetRecordedFailure(out failure, out failurePath)) throw failure;
+          return;
+        }
+      }
+
+      int workerCount = MaxWorkers;
+      var threads = new Thread[workerCount];
+      ReadyWorkers = 0;
+      using (var startGate = new ManualResetEventSlim(false)) {
+        RunningWorkers = workerCount;
+        for (int i = 0; i < workerCount; i++) {
+          int index = i;
+          var thread = new Thread(delegate() { WorkerLoop(index, startGate, workerCount); });
+          thread.IsBackground = true;
+          threads[i] = thread;
+          thread.Start();
+        }
+
+        long lastProgressMs = 0;
+        long lastAdjustMs = 0;
+        int waitSliceMs = Math.Min(2000, Math.Max(1, ProgressIntervalMs));
+        while (true) {
+          lock (DoneSync) {
+            if (RunningWorkers == 0) break;
+            Monitor.Wait(DoneSync, waitSliceMs);
+            if (RunningWorkers == 0) break;
+          }
+          long nowMs = WalkClock.ElapsedMilliseconds;
+          if (nowMs - lastAdjustMs >= 2000) {
+            lastAdjustMs = nowMs;
+            AdjustConcurrency();
+          }
+          if (!StopRequested && nowMs - lastProgressMs >= ProgressIntervalMs) {
+            lastProgressMs = nowMs;
+            WriteLine(FormatStatsJson("progress"));
+          }
+        }
+
+        for (int i = 0; i < threads.Length; i++) {
+          threads[i].Join();
+        }
+      }
+
+      DisposeAllOpenDirs();
+      Refusal recorded;
+      string recordedPath;
+      if (TryGetRecordedFailure(out recorded, out recordedPath)) {
+        throw recorded;
+      }
     }
   }
 }
@@ -348,7 +1376,11 @@ Add-Type -TypeDefinition ([Text.Encoding]::UTF8.GetString([Convert]::FromBase64S
 [Console]::Out.Flush()
 $inputData = [Console]::In.ReadToEnd() | ConvertFrom-Json
 $targets = if ($null -eq $inputData.targets) { $null } else { ,([string[]]$inputData.targets) }
-[Console]::Write([WorktreeFiles]::Run($inputData.root, [string[]]$inputData.links, [string[]]$inputData.modules, $inputData.privateStage, $targets, $inputData.noWriters, $inputData.removeStageId, $inputData.finished))
+$maxWorkers = if ($null -eq $inputData.maxWorkers) { 0 } else { [int]$inputData.maxWorkers }
+$progressIntervalMs = if ($null -eq $inputData.progressIntervalMs) { 0 } else { [int]$inputData.progressIntervalMs }
+$expectedEntries = if ($null -eq $inputData.expectedEntries) { 0L } else { [long]$inputData.expectedEntries }
+$budgetMs = if ($null -eq $inputData.budgetMs) { 0L } else { [long]$inputData.budgetMs }
+[WorktreeFiles]::Run($inputData.root, [string[]]$inputData.links, [string[]]$inputData.modules, [bool]$inputData.privateStage, $targets, [bool]$inputData.noWriters, $inputData.removeStageId, $inputData.finished, $inputData.expectedVolumeSerial, $maxWorkers, $progressIntervalMs, $expectedEntries, $budgetMs)
 } catch {
   [Console]::Write('powershell-bootstrap')
 }
@@ -379,46 +1411,172 @@ type WindowsWorktreeRefusal = {
   readonly entryPath?: string;
 };
 
-const parseInspectionRefusal = (result: string): WindowsWorktreeRefusal => {
-  if (result === "powershell-bootstrap") return { check: result };
-  if (!result.startsWith("{") || !result.endsWith("}")) return { check: "incomplete-result" };
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(result);
-  } catch {
-    return { check: "incomplete-result" };
+const isNonNegativeFinite = (value: unknown): value is number =>
+  typeof value === "number" && Number.isFinite(value) && value >= 0;
+
+const parseProgressRecord = (
+  record: Record<string, unknown>,
+  expectedType: "progress" | "done",
+): WindowsWorktreeProgress | null => {
+  const {
+    type,
+    entries,
+    rate,
+    elapsedMs,
+    workers,
+    maxWorkers,
+    activeWalkers,
+    peakInFlight,
+    openDirs,
+    peakOpenDirs,
+    queueDepth,
+    avgOpenMs,
+    cpuMs,
+    projectedTotalMs,
+    projectedOverrunMs,
+  } = record;
+  if (type !== expectedType) return null;
+  if (
+    !isNonNegativeFinite(entries) ||
+    !isNonNegativeFinite(rate) ||
+    !isNonNegativeFinite(elapsedMs) ||
+    !isNonNegativeFinite(workers) ||
+    !isNonNegativeFinite(maxWorkers) ||
+    !isNonNegativeFinite(activeWalkers) ||
+    !isNonNegativeFinite(peakInFlight) ||
+    !isNonNegativeFinite(openDirs) ||
+    !isNonNegativeFinite(peakOpenDirs) ||
+    !isNonNegativeFinite(queueDepth) ||
+    !isNonNegativeFinite(avgOpenMs) ||
+    typeof cpuMs !== "number" ||
+    !Number.isFinite(cpuMs) ||
+    cpuMs < -1
+  ) {
+    return null;
   }
-  if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
-    return { check: "incomplete-result" };
-  }
-  const record = parsed as Record<string, unknown>;
+  if (projectedTotalMs !== undefined && !isNonNegativeFinite(projectedTotalMs)) return null;
+  if (projectedOverrunMs !== undefined && !isNonNegativeFinite(projectedOverrunMs)) return null;
+  return {
+    type: expectedType,
+    entries,
+    rate,
+    elapsedMs,
+    workers,
+    maxWorkers,
+    activeWalkers,
+    peakInFlight,
+    openDirs,
+    peakOpenDirs,
+    queueDepth,
+    avgOpenMs,
+    cpuMs,
+    ...(projectedTotalMs !== undefined ? { projectedTotalMs } : {}),
+    ...(projectedOverrunMs !== undefined ? { projectedOverrunMs } : {}),
+  };
+};
+
+const parseRefusalRecord = (record: Record<string, unknown>): WindowsWorktreeRefusal | null => {
   for (const key of Object.keys(record)) {
-    if (key !== "check" && key !== "bits" && key !== "path") {
-      return { check: "incomplete-result" };
+    if (key !== "type" && key !== "check" && key !== "bits" && key !== "path") {
+      return null;
     }
   }
+  if (record.type !== undefined && record.type !== "refusal") return null;
   const { check, bits, path } = record;
   if (typeof check !== "string" || check === "verified" || !inspectionCheckPattern.test(check)) {
-    return { check: "incomplete-result" };
+    return null;
   }
   if (
     bits !== undefined &&
     (typeof bits !== "number" || !Number.isInteger(bits) || bits <= 0 || bits > 0xffffffff)
   ) {
-    return { check: "incomplete-result" };
+    return null;
   }
   if (
     typeof path !== "string" ||
     path.length === 0 ||
     (check === "unsupported-attributes" && bits === undefined)
   ) {
-    return { check: "incomplete-result" };
+    return null;
   }
   return {
     check,
     ...(bits !== undefined ? { refusedAttributes: bits } : {}),
     entryPath: path,
   };
+};
+
+type ParsedWalkerLine =
+  | { readonly kind: "progress"; readonly event: WindowsWorktreeProgress }
+  | { readonly kind: "done"; readonly event: WindowsWorktreeProgress }
+  | { readonly kind: "refusal"; readonly refusal: WindowsWorktreeRefusal }
+  | { readonly kind: "invalid" };
+
+const parseWalkerLine = (line: string): ParsedWalkerLine => {
+  if (!line.startsWith("{") || !line.endsWith("}")) return { kind: "invalid" };
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(line);
+  } catch {
+    return { kind: "invalid" };
+  }
+  if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
+    return { kind: "invalid" };
+  }
+  const record = parsed as Record<string, unknown>;
+  if (record.type === "progress") {
+    const event = parseProgressRecord(record, "progress");
+    return event ? { kind: "progress", event } : { kind: "invalid" };
+  }
+  if (record.type === "done") {
+    const event = parseProgressRecord(record, "done");
+    return event ? { kind: "done", event } : { kind: "invalid" };
+  }
+  const refusal = parseRefusalRecord(record);
+  return refusal ? { kind: "refusal", refusal } : { kind: "invalid" };
+};
+
+/**
+ * Derives a walk's scan timeout from expected entry count and the shared setup step limit so
+ * callers do not duplicate fixed timeouts.
+ */
+export const windowsWalkBudgetMs = (options?: {
+  readonly expectedEntries?: number | undefined;
+  readonly maxBudgetMs?: number | undefined;
+  readonly minBudgetMs?: number | undefined;
+}) => {
+  const maxBudgetMs = Math.max(1, Math.floor(options?.maxBudgetMs ?? SETUP_STEP_LIMIT_MS));
+  const expectedEntries = options?.expectedEntries;
+  if (expectedEntries === undefined || !Number.isFinite(expectedEntries) || expectedEntries <= 0) {
+    return maxBudgetMs;
+  }
+  const minBudgetMs = Math.min(
+    maxBudgetMs,
+    Math.max(1, Math.floor(options?.minBudgetMs ?? WINDOWS_WALK_BUDGET_FLOOR_MS)),
+  );
+  const derivedMs = Math.ceil((expectedEntries / WINDOWS_WALK_MIN_RATE_PER_SEC) * 1000);
+  return Math.max(minBudgetMs, Math.min(maxBudgetMs, derivedMs));
+};
+
+const formatDurationMinutes = (ms: number) => `${(ms / 60_000).toFixed(1)} min`;
+const formatDurationSeconds = (ms: number) => `${(ms / 1000).toFixed(1)} s`;
+
+export const formatWindowsWalkProgress = (
+  event: WindowsWorktreeProgress,
+  mode: "inspect" | "remove" = "inspect",
+) => {
+  const walkersNote = event.activeWalkers > 1 ? `, ${event.activeWalkers} active walkers` : "";
+  if (event.type === "done") {
+    const verb = mode === "remove" ? "removed" : "verified";
+    return `${verb} ${event.entries} entries in ${formatDurationSeconds(event.elapsedMs)} (${event.rate} entries/s, peak ${event.peakInFlight} opens, peak ${event.peakOpenDirs} open dirs, avg open ${event.avgOpenMs} ms${walkersNote})`;
+  }
+  const projection =
+    event.projectedTotalMs !== undefined
+      ? event.projectedOverrunMs !== undefined && event.projectedOverrunMs > 0
+        ? `, est. ${formatDurationMinutes(event.projectedTotalMs)}, projected overrun +${formatDurationMinutes(event.projectedOverrunMs)}`
+        : `, est. ${formatDurationMinutes(event.projectedTotalMs)}`
+      : "";
+  return `${event.entries} entries (${event.rate} entries/s, ${event.workers}/${event.maxWorkers} workers, ${event.openDirs} open dirs, avg open ${event.avgOpenMs} ms${walkersNote}${projection})`;
 };
 
 // @effect-diagnostics-next-line extendsNativeError:off - runs before workspace dependencies are installed without an Effect runtime.
@@ -449,14 +1607,8 @@ export class WindowsWorktreeInspectionError extends Error {
 
 const runWindowsWorktreeFiles = (
   root: string,
-  options: {
-    links?: readonly string[];
-    modules?: readonly string[];
-    privateStage?: boolean;
-    targets?: readonly string[];
-    noWriters?: boolean;
-    scanTimeoutMs?: number;
-    signal?: AbortSignal;
+  options: WindowsWorktreeWalkOptions & {
+    readonly expectedVolumeSerial?: bigint | undefined;
   },
   removeStageId?: bigint,
   finishedNs?: bigint,
@@ -467,8 +1619,18 @@ const runWindowsWorktreeFiles = (
       reject(new WindowsWorktreeInspectionError("local-ntfs-required"));
       return;
     }
-    let scanTimer: ReturnType<typeof setTimeout> | undefined;
-    const child = NodeChildProcess.execFile(
+    if (options.signal?.aborted) {
+      const timeoutAbort =
+        options.signal.reason instanceof Error && options.signal.reason.name === "TimeoutError";
+      reject(new WindowsWorktreeInspectionError(timeoutAbort ? "scan-timeout" : "scan-aborted"));
+      return;
+    }
+
+    const scanTimeoutMs =
+      options.scanTimeoutMs ?? windowsWalkBudgetMs({ expectedEntries: options.expectedEntries });
+    const bootstrapTimeoutMs = Math.max(scanTimeoutMs, SETUP_STEP_LIMIT_MS);
+    const progressIntervalMs = options.progressIntervalMs ?? SETUP_HEARTBEAT_MS;
+    const child = NodeChildProcess.spawn(
       NodePath.join(systemRoot, "System32", "WindowsPowerShell", "v1.0", "powershell.exe"),
       [
         "-NoLogo",
@@ -477,22 +1639,50 @@ const runWindowsWorktreeFiles = (
         "-EncodedCommand",
         Buffer.from(inspect, "utf16le").toString("base64"),
       ],
-      { windowsHide: true, signal: options.signal, timeout: 600_000, maxBuffer: 64 * 1024 },
-      (error, stdout) => {
-        clearTimeout(scanTimer);
-        const hasReady = stdout.startsWith(readyMarker);
-        const result = hasReady ? stdout.slice(readyMarker.length) : stdout;
-        if (error) reject(new WindowsWorktreeInspectionError("powershell-process"));
-        else if (stdout !== readyMarker + "verified") {
-          const refusal = hasReady
-            ? parseInspectionRefusal(result)
-            : result === "powershell-bootstrap"
-              ? { check: result }
-              : { check: "incomplete-result" };
-          reject(new WindowsWorktreeInspectionError(refusal.check, refusal));
-        } else resolve();
-      },
+      { windowsHide: true, stdio: ["pipe", "pipe", "pipe"] },
     );
+
+    let settled = false;
+    let ready = false;
+    let lineBuffer = "";
+    let stderrBytes = 0;
+    let doneEvent: WindowsWorktreeProgress | undefined;
+    let refusalEvent: WindowsWorktreeRefusal | undefined;
+    let protocolInvalid = false;
+    let bootstrapTimer: ReturnType<typeof setTimeout> | undefined;
+    let scanTimer: ReturnType<typeof setTimeout> | undefined;
+
+    const cleanup = () => {
+      clearTimeout(bootstrapTimer);
+      clearTimeout(scanTimer);
+      options.signal?.removeEventListener("abort", onAbort);
+    };
+
+    const fail = (error: WindowsWorktreeInspectionError, killChild = false) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      if (killChild) child.kill();
+      reject(error);
+    };
+
+    const succeed = () => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      resolve();
+    };
+
+    const onAbort = () => {
+      const timeoutAbort =
+        options.signal?.reason instanceof Error && options.signal.reason.name === "TimeoutError";
+      fail(
+        new WindowsWorktreeInspectionError(timeoutAbort ? "scan-timeout" : "scan-aborted"),
+        true,
+      );
+    };
+    options.signal?.addEventListener("abort", onAbort, { once: true });
+
     const { links = [], modules = [], privateStage = false, targets } = options;
     // PowerShell 5.1 can read redirected stdin in the console codepage.
     const payload = JSON.stringify({
@@ -504,35 +1694,154 @@ const runWindowsWorktreeFiles = (
       noWriters: options.noWriters,
       removeStageId: removeStageId?.toString(),
       finished: finishedNs === undefined ? undefined : (finishedNs / 100n).toString(),
+      expectedVolumeSerial: options.expectedVolumeSerial?.toString(),
+      maxWorkers: options.maxWorkers,
+      progressIntervalMs,
+      expectedEntries: options.expectedEntries,
+      budgetMs: scanTimeoutMs,
     }).replace(
       /[^\x20-\x7e]/g,
       (character) => "\\u" + character.charCodeAt(0).toString(16).padStart(4, "0"),
     );
-    child.stdin?.on("error", () => reject(new WindowsWorktreeInspectionError("powershell-input")));
+
+    const handleLine = (rawLine: string) => {
+      const line = rawLine.endsWith("\r") ? rawLine.slice(0, -1) : rawLine;
+      if (!ready) {
+        if (line === readyMarker) {
+          ready = true;
+          clearTimeout(bootstrapTimer);
+          // PowerShell startup and Add-Type can dominate wall time on a busy host.
+          scanTimer = setTimeout(() => {
+            fail(new WindowsWorktreeInspectionError("scan-timeout"), true);
+          }, scanTimeoutMs);
+          child.stdin?.end(payload);
+          return;
+        }
+        if (line === "powershell-bootstrap") {
+          fail(new WindowsWorktreeInspectionError("powershell-bootstrap"), true);
+          return;
+        }
+        protocolInvalid = true;
+        return;
+      }
+      if (line.length === 0) return;
+      if (doneEvent || refusalEvent) {
+        protocolInvalid = true;
+        return;
+      }
+      const parsed = parseWalkerLine(line);
+      if (parsed.kind === "progress") {
+        try {
+          options.onProgress?.(parsed.event);
+        } catch {
+          // A caller progress hook error must not abort a valid inspection.
+        }
+        return;
+      }
+      if (parsed.kind === "done") {
+        doneEvent = parsed.event;
+        return;
+      }
+      if (parsed.kind === "refusal") {
+        refusalEvent = parsed.refusal;
+        return;
+      }
+      protocolInvalid = true;
+    };
+
+    bootstrapTimer = setTimeout(() => {
+      fail(new WindowsWorktreeInspectionError("bootstrap-timeout"), true);
+    }, bootstrapTimeoutMs);
+
+    child.on("error", () => fail(new WindowsWorktreeInspectionError("powershell-spawn")));
+    child.stdin?.on("error", () =>
+      fail(new WindowsWorktreeInspectionError("powershell-input"), true),
+    );
+    child.stderr?.on("data", (chunk: Buffer | string) => {
+      // Drain stderr with a fixed cap so PowerShell never blocks on a full pipe.
+      if (stderrBytes < MAX_STDERR_BYTES) {
+        stderrBytes += typeof chunk === "string" ? Buffer.byteLength(chunk) : chunk.length;
+      }
+    });
+    child.stdout?.setEncoding("utf8");
+    child.stdout?.on("data", (chunk: Buffer | string) => {
+      if (settled) return;
+      lineBuffer += chunk.toString();
+      let newline = lineBuffer.indexOf("\n");
+      while (newline !== -1) {
+        const line = lineBuffer.slice(0, newline);
+        lineBuffer = lineBuffer.slice(newline + 1);
+        if (Buffer.byteLength(line) > MAX_LINE_BYTES) {
+          fail(new WindowsWorktreeInspectionError("powershell-output-limit"), true);
+          return;
+        }
+        handleLine(line);
+        if (settled) return;
+        newline = lineBuffer.indexOf("\n");
+      }
+      if (Buffer.byteLength(lineBuffer) > MAX_LINE_BYTES) {
+        fail(new WindowsWorktreeInspectionError("powershell-output-limit"), true);
+      }
+    });
+    child.on("close", (code, exitSignal) => {
+      if (settled) return;
+      const trailing = lineBuffer.endsWith("\r") ? lineBuffer.slice(0, -1) : lineBuffer;
+      lineBuffer = "";
+      if (trailing.length > 0) handleLine(trailing);
+      if (settled) return;
+      if (!ready) {
+        if (exitSignal) fail(new WindowsWorktreeInspectionError("powershell-killed"));
+        else if (code !== 0)
+          fail(
+            new WindowsWorktreeInspectionError(
+              code === null ? "powershell-process" : `powershell-exit/${code}`,
+            ),
+          );
+        else fail(new WindowsWorktreeInspectionError("incomplete-result"));
+        return;
+      }
+      if (exitSignal) {
+        fail(new WindowsWorktreeInspectionError("powershell-killed"));
+        return;
+      }
+      if (code !== 0) {
+        fail(
+          new WindowsWorktreeInspectionError(
+            code === null ? "powershell-process" : `powershell-exit/${code}`,
+          ),
+        );
+        return;
+      }
+      if (protocolInvalid) {
+        fail(new WindowsWorktreeInspectionError("incomplete-result"));
+        return;
+      }
+      if (refusalEvent) {
+        fail(new WindowsWorktreeInspectionError(refusalEvent.check, refusalEvent));
+        return;
+      }
+      if (doneEvent) {
+        try {
+          options.onProgress?.(doneEvent);
+        } catch {
+          // Completion reporting must not invalidate a verified walk.
+        }
+        succeed();
+        return;
+      }
+      fail(new WindowsWorktreeInspectionError("incomplete-result"));
+    });
+
     // The full native source exceeds CreateProcess's command-line limit when encoded as UTF-16.
     child.stdin?.write(Buffer.from(worktreeFiles).toString("base64") + "\n");
-    let preamble = "";
-    const onOutput = (chunk: Buffer | string) => {
-      preamble += chunk.toString();
-      if (preamble.length < readyMarker.length) return;
-      child.stdout?.off("data", onOutput);
-      if (preamble !== readyMarker) return;
-      // PowerShell startup and Add-Type can dominate the wall time on a busy host.
-      if (options.scanTimeoutMs !== undefined) {
-        scanTimer = setTimeout(() => {
-          reject(new WindowsWorktreeInspectionError("scan-timeout"));
-          child.kill();
-        }, options.scanTimeoutMs);
-      }
-      child.stdin?.end(payload);
-    };
-    child.stdout?.on("data", onOutput);
   });
 
-export const checkWindowsWorktreeFiles = (
-  root: string,
-  options: Parameters<typeof runWindowsWorktreeFiles>[1] = {},
-) => runWindowsWorktreeFiles(root, options);
+export const checkWindowsWorktreeFiles = (root: string, options: WindowsWorktreeWalkOptions = {}) =>
+  runWindowsWorktreeFiles(root, options);
 
-export const removeWindowsDependencyStage = (stage: string, id: bigint, finishedNs?: bigint) =>
-  runWindowsWorktreeFiles(stage, {}, id, finishedNs);
+export const removeWindowsDependencyStage = (
+  stage: string,
+  id: bigint,
+  finishedNs?: bigint,
+  options: WindowsWorktreeRemovalOptions = {},
+) => runWindowsWorktreeFiles(stage, options, id, finishedNs);

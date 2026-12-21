@@ -7,34 +7,63 @@ export const SETUP_TOTAL_LIMIT_MS = 30 * 60_000;
 export const SETUP_HEARTBEAT_MS = 60_000;
 /** The longest one quiet step of the setup may run. */
 export const SETUP_STEP_LIMIT_MS = 10 * 60_000;
+/** Minimum remaining budget kept when deriving a step deadline near the total setup limit. */
+const SETUP_STEP_BUDGET_FLOOR_MS = 30_000;
 
 let startStep: ((label: string) => void) | undefined;
+let reportStepProgress: ((detail: string) => void) | undefined;
+let setupDeadlineMs: number | undefined;
 
 /** Names the step the setup starts now; the heartbeat says it is still working while it runs. */
 export const setupStep = (label: string) => startStep?.(label);
 
+/**
+ * Writes a live progress or summary line for the current step on the shared heartbeat channel and
+ * resets the quiet-step heartbeat interval so consecutive setup lines stay inside one beat.
+ */
+export const setupStepProgress = (detail: string) => reportStepProgress?.(detail);
+
+/**
+ * Returns the remaining millisecond budget for one setup step, derived from the shared step limit
+ * and, while a setup run is active, bounded by the remaining total setup limit.
+ */
+export const setupStepBudgetMs = (reserveMs = 0) => {
+  if (setupDeadlineMs === undefined) return SETUP_STEP_LIMIT_MS;
+  const remaining = setupDeadlineMs - performance.now() - Math.max(0, reserveMs);
+  return Math.max(SETUP_STEP_BUDGET_FLOOR_MS, Math.min(SETUP_STEP_LIMIT_MS, Math.floor(remaining)));
+};
+
 export const startSetupHeartbeat = (write: (text: string) => void) => {
   let timer: ReturnType<typeof setInterval> | undefined;
-  // Each step restarts the beat, so its time counts from its own start and no two of the setup's
-  // lines are more than one beat apart, whatever the programs it runs print or leave unfinished.
-  const beat = (label: string) => {
+  let currentLabel = "Preparing the worktree";
+  let stepStartedAt = performance.now();
+  setupDeadlineMs = stepStartedAt + SETUP_TOTAL_LIMIT_MS;
+  // Each step and live progress line restarts the beat timer, so no two lines are more than one
+  // beat apart while elapsed minutes continue counting from when the current step started.
+  const scheduleBeat = () => {
     clearInterval(timer);
-    let beats = 0;
     timer = setInterval(() => {
-      beats += 1;
-      const minutes = Math.round((beats * SETUP_HEARTBEAT_MS) / 60_000);
-      write(`${label}: still working after ${minutes} min.\n`);
+      const minutes = Math.max(1, Math.round((performance.now() - stepStartedAt) / 60_000));
+      write(`${currentLabel}: still working after ${minutes} min.\n`);
     }, SETUP_HEARTBEAT_MS);
     timer.unref();
   };
   startStep = (label) => {
+    currentLabel = label;
+    stepStartedAt = performance.now();
     write(`${label}.\n`);
-    beat(label);
+    scheduleBeat();
   };
-  beat("Preparing the worktree");
+  reportStepProgress = (detail) => {
+    write(`${currentLabel}: ${detail}.\n`);
+    scheduleBeat();
+  };
+  scheduleBeat();
   return () => {
     clearInterval(timer);
     startStep = undefined;
+    reportStepProgress = undefined;
+    setupDeadlineMs = undefined;
   };
 };
 
@@ -43,15 +72,16 @@ const cancelled = new AbortController();
 /** Ends the quiet steps in progress and every later one, so a stopped setup stops working. */
 export const cancelSetupSteps = (reason: string) => cancelled.abort(new Error(reason));
 
+/** Aborts when setup receives a cancellation signal, without duplicating a step's own timeout. */
+export const setupCancelSignal = () => cancelled.signal;
+
 /** Bounds one quiet step of the setup and ends it when the setup is cancelled. */
-export const setupStepSignal = () => {
+export const setupStepSignal = (limitMs = setupStepBudgetMs()) => {
   const step = new AbortController();
+  const minutes = Math.round((limitMs / 60_000) * 10) / 10;
   setTimeout(
-    () =>
-      step.abort(
-        new Error(`The setup step did not finish within ${SETUP_STEP_LIMIT_MS / 60_000} minutes.`),
-      ),
-    SETUP_STEP_LIMIT_MS,
+    () => step.abort(new Error(`The setup step did not finish within ${minutes} minutes.`)),
+    limitMs,
   ).unref();
   return AbortSignal.any([step.signal, cancelled.signal]);
 };

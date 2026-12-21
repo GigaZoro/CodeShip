@@ -19,6 +19,7 @@ import {
 import * as Cause from "effect/Cause";
 import * as Clock from "effect/Clock";
 import * as DateTime from "effect/DateTime";
+import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Option from "effect/Option";
@@ -93,6 +94,7 @@ import {
   WindowsWorktreeInspectionError,
   windowsSetupHost,
 } from "../../../../scripts/lib/windows-worktree-files.ts";
+import { SETUP_STEP_LIMIT_MS } from "../../../../scripts/lib/worktree-setup-progress.ts";
 import {
   checkoutDirectoryIdentity,
   clearWindowsRemovalLock,
@@ -2197,7 +2199,7 @@ const windowsInspectionHold = (
     try: (signal) => checkWindowsWorktreeFiles(root, { ...options, signal }),
     catch: releaseIoError("inspect Windows worktree files", root),
   }).pipe(
-    Effect.timeout("10 minutes"),
+    Effect.timeout(Duration.millis(SETUP_STEP_LIMIT_MS)),
     Effect.as(null),
     Effect.catch((error) =>
       Effect.succeed(

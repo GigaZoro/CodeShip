@@ -1,16 +1,72 @@
 // @effect-diagnostics nodeBuiltinImport:off -- Setup runs before dependencies are installed.
 import * as NodeChildProcess from "node:child_process";
+import * as NodeCrypto from "node:crypto";
 import * as NodeFSP from "node:fs/promises";
 import * as NodePath from "node:path";
 import * as NodeUtil from "node:util";
 import {
   checkWindowsWorktreeFiles,
+  formatWindowsWalkProgress,
   removeWindowsDependencyStage,
+  windowsWalkBudgetMs,
   WindowsWorktreeInspectionError,
   windowsSetupHost,
 } from "./windows-worktree-files.ts";
-import { SETUP_STEP_LIMIT_MS, setupStep, setupStepSignal } from "./worktree-setup-progress.ts";
+import {
+  setupCancelSignal,
+  setupStep,
+  setupStepBudgetMs,
+  setupStepProgress,
+  setupStepSignal,
+} from "./worktree-setup-progress.ts";
 import { missingSetupPath, sealSetupTrees } from "./worktree-setup-proof.ts";
+
+const WINDOWS_WALK_HINT_NAME = "t3-windows-walk-hint.json";
+
+const lockfileHash = async (cwd: string) => {
+  const raw = await NodeFSP.readFile(NodePath.join(cwd, "pnpm-lock.yaml")).catch(missingSetupPath);
+  return raw ? NodeCrypto.createHash("sha256").update(raw).digest("hex") : undefined;
+};
+
+export const readWindowsWalkEntryHint = async (cwd: string, commonDir: string) => {
+  try {
+    const hash = await lockfileHash(cwd);
+    if (!hash) return undefined;
+    const raw = await NodeFSP.readFile(NodePath.join(commonDir, WINDOWS_WALK_HINT_NAME), "utf8");
+    const parsed = JSON.parse(raw) as { lockfileHash?: unknown; entries?: unknown };
+    if (
+      parsed.lockfileHash === hash &&
+      typeof parsed.entries === "number" &&
+      Number.isSafeInteger(parsed.entries) &&
+      parsed.entries > 0 &&
+      parsed.entries <= 2_000_000
+    ) {
+      return parsed.entries;
+    }
+  } catch {
+    // Missing or unreadable walk hint simply falls back to the shared step budget.
+  }
+  return undefined;
+};
+
+const writeWindowsWalkEntryHint = async (cwd: string, commonDir: string, entries: number) => {
+  if (!Number.isSafeInteger(entries) || entries <= 0 || entries > 2_000_000) return;
+  const hash = await lockfileHash(cwd).catch(() => undefined);
+  if (!hash) return;
+  const target = NodePath.join(commonDir, WINDOWS_WALK_HINT_NAME);
+  const temp = NodePath.join(
+    commonDir,
+    `${WINDOWS_WALK_HINT_NAME}.${process.pid}.${NodeCrypto.randomBytes(4).toString("hex")}.tmp`,
+  );
+  try {
+    await NodeFSP.writeFile(temp, JSON.stringify({ lockfileHash: hash, entries }) + "\n", {
+      mode: 0o600,
+    });
+    await NodeFSP.rename(temp, target);
+  } catch {
+    await NodeFSP.unlink(temp).catch(() => undefined);
+  }
+};
 
 const GIT_OUTPUT_LIMIT = 8 * 1024 * 1024;
 const git = (cwd: string, ...args: string[]) =>
@@ -74,7 +130,7 @@ export const setupCheckout = async (worktree: string, project: string) => {
   )
     return null;
   const head = git(worktree, "rev-parse", "--verify", "HEAD");
-  return { admin, head };
+  return { admin, common, head };
 };
 
 const cleanSetupInputs = (status: string) =>
@@ -232,7 +288,7 @@ export const windowsInstallTargetsSafe = async (cwd: string, verified: ReadonlyS
   return true;
 };
 
-export const inspectWindowsInPlaceModules = async (cwd: string) => {
+export const inspectWindowsInPlaceModules = async (cwd: string, commonDir?: string) => {
   const manifests = await localWorkspaceManifests(cwd);
   if (!manifests) return null;
   const modules: string[] = [];
@@ -244,11 +300,31 @@ export const inspectWindowsInPlaceModules = async (cwd: string) => {
   }
   if (!modules.includes("node_modules")) return null;
   setupStep("Checking the installed dependencies");
+  const expectedEntries = commonDir ? await readWindowsWalkEntryHint(cwd, commonDir) : undefined;
+  const stepBudgetMs = setupStepBudgetMs();
+  const walkBudgetMs = windowsWalkBudgetMs({ expectedEntries, maxBudgetMs: stepBudgetMs });
+  const startedAt = performance.now();
+  let completedEntries: number | undefined;
   // The in-place install already published these files and only their proof makes them releasable,
-  // so a cancelled setup still finishes this check.
-  const signal = AbortSignal.timeout(SETUP_STEP_LIMIT_MS);
-  await checkWindowsWorktreeFiles(cwd, { modules, targets: modules, signal });
-  return sealSetupTrees(cwd, modules, signal);
+  // so a cancelled setup still finishes this check within the shared step budget.
+  await checkWindowsWorktreeFiles(cwd, {
+    modules,
+    targets: modules,
+    scanTimeoutMs: walkBudgetMs,
+    expectedEntries,
+    onProgress: (event) => {
+      setupStepProgress(formatWindowsWalkProgress(event, "inspect"));
+      if (event.type === "done") completedEntries = event.entries;
+    },
+  });
+  if (commonDir && completedEntries !== undefined) {
+    await writeWindowsWalkEntryHint(cwd, commonDir, completedEntries);
+  }
+  const remainingSealMs = Math.max(
+    1_000,
+    Math.floor(stepBudgetMs - (performance.now() - startedAt)),
+  );
+  return sealSetupTrees(cwd, modules, AbortSignal.timeout(remainingSealMs));
 };
 
 const canRunPreparePrivately = async (cwd: string, manifests: readonly string[]) => {
@@ -379,7 +455,8 @@ export const installWorktreeDependencies = async (
   staging: string,
   owner: string,
   install: (cwd: string) => Promise<void>,
-  deferCleanup?: (stage: { ino: bigint; birthtimeNs: bigint }) => void,
+  deferCleanup?: (stage: { dev: bigint; ino: bigint; birthtimeNs: bigint }) => void,
+  commonDir?: string,
 ) => {
   if (
     !cleanSetupInputs(setupStatus(worktree)) ||
@@ -420,7 +497,27 @@ export const installWorktreeDependencies = async (
     if (stage) {
       try {
         setupStep("Checking the dependency stage files");
-        await checkWindowsWorktreeFiles(staging, { privateStage: true, signal: setupStepSignal() });
+        const expectedEntries = commonDir
+          ? await readWindowsWalkEntryHint(worktree, commonDir)
+          : undefined;
+        const walkBudgetMs = windowsWalkBudgetMs({
+          expectedEntries,
+          maxBudgetMs: setupStepBudgetMs(),
+        });
+        let completedEntries: number | undefined;
+        await checkWindowsWorktreeFiles(staging, {
+          privateStage: true,
+          scanTimeoutMs: walkBudgetMs,
+          expectedEntries,
+          signal: setupCancelSignal(),
+          onProgress: (event) => {
+            setupStepProgress(formatWindowsWalkProgress(event, "inspect"));
+            if (event.type === "done") completedEntries = event.entries;
+          },
+        });
+        if (commonDir && completedEntries !== undefined) {
+          await writeWindowsWalkEntryHint(worktree, commonDir, completedEntries);
+        }
       } catch (error) {
         if (!(error instanceof WindowsWorktreeInspectionError)) throw error;
         process.stderr.write(`${error.message} for the dependency stage.\n`);
@@ -489,7 +586,17 @@ export const installWorktreeDependencies = async (
   } finally {
     // The setup owner defers Windows cleanup so a lock cannot mask the install result.
     if (stage && deferCleanup) deferCleanup(stage);
-    else if (stage) await removeWindowsDependencyStage(staging, stage.ino);
-    else await NodeFSP.rm(staging, { recursive: true, force: true });
+    else if (stage) {
+      const expectedEntries = commonDir
+        ? await readWindowsWalkEntryHint(worktree, commonDir)
+        : undefined;
+      await removeWindowsDependencyStage(staging, stage.ino, undefined, {
+        expectedVolumeSerial: stage.dev,
+        scanTimeoutMs: windowsWalkBudgetMs({ expectedEntries, maxBudgetMs: setupStepBudgetMs() }),
+        signal: setupCancelSignal(),
+        expectedEntries,
+        onProgress: (event) => setupStepProgress(formatWindowsWalkProgress(event, "remove")),
+      });
+    } else await NodeFSP.rm(staging, { recursive: true, force: true });
   }
 };

@@ -3,8 +3,11 @@ import {
   SETUP_HEARTBEAT_MS,
   SETUP_IDLE_LIMIT_MS,
   SETUP_STEP_LIMIT_MS,
+  SETUP_TOTAL_LIMIT_MS,
   setupCheck,
   setupStep,
+  setupStepBudgetMs,
+  setupStepProgress,
   startSetupHeartbeat,
 } from "./worktree-setup-progress.ts";
 
@@ -139,4 +142,48 @@ it("reports a cancelled check as cancelled", async () => {
   progress.cancelSetupSteps("Cancelled by SIGHUP.");
 
   await expect(checked).rejects.toThrow("Cancelled by SIGHUP.");
+});
+
+it("streams live step progress on the shared heartbeat channel without widening gaps", () => {
+  const { lines, text } = startHeartbeat();
+
+  setupStep("Checking the dependency stage files");
+  vi.advanceTimersByTime(SETUP_HEARTBEAT_MS / 2);
+  setupStepProgress("50000 entries (1000 entries/s)");
+  vi.advanceTimersByTime(SETUP_HEARTBEAT_MS);
+  setupStepProgress("verified 100000 entries in 90.0 s (1111 entries/s)");
+
+  expect(text()).toEqual([
+    "Checking the dependency stage files.\n",
+    "Checking the dependency stage files: 50000 entries (1000 entries/s).\n",
+    "Checking the dependency stage files: still working after 2 min.\n",
+    "Checking the dependency stage files: verified 100000 entries in 90.0 s (1111 entries/s).\n",
+  ]);
+  const times = [0, ...lines.map(({ at }) => at)];
+  const longest = Math.max(...times.slice(1).map((at, index) => at - times[index]!));
+  expect(longest).toBeLessThanOrEqual(SETUP_HEARTBEAT_MS);
+});
+
+it("derives remaining step budgets from the shared total and step limits", () => {
+  expect(setupStepBudgetMs()).toBe(SETUP_STEP_LIMIT_MS);
+  startHeartbeat();
+
+  expect(setupStepBudgetMs()).toBe(SETUP_STEP_LIMIT_MS);
+  vi.advanceTimersByTime(SETUP_TOTAL_LIMIT_MS - 3 * 60_000);
+  expect(setupStepBudgetMs()).toBe(3 * 60_000);
+  expect(setupStepBudgetMs(60_000)).toBe(2 * 60_000);
+  vi.advanceTimersByTime(3 * 60_000);
+  expect(setupStepBudgetMs()).toBe(30_000);
+});
+
+it("aborts setupCancelSignal without duplicating step timeouts", async () => {
+  vi.useFakeTimers();
+  const progress = await freshProgress();
+  const signal = progress.setupCancelSignal();
+
+  vi.advanceTimersByTime(SETUP_STEP_LIMIT_MS * 2);
+  expect(signal.aborted).toBe(false);
+
+  progress.cancelSetupSteps("Cancelled by SIGINT.");
+  expect(signal.aborted).toBe(true);
 });
