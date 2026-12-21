@@ -122,3 +122,89 @@ export const setupCheck = async (
   if (signal.aborted) throw signal.reason;
   return passed;
 };
+
+export interface BoundedInstallChild {
+  readonly pid?: number | undefined;
+  readonly stdout: NodeJS.ReadableStream | null;
+  readonly stderr: NodeJS.ReadableStream | null;
+  kill(signal?: NodeJS.Signals | number): boolean;
+  on(event: "error", listener: (error: Error) => void): unknown;
+  once(event: "close", listener: (code: number | null) => void): unknown;
+}
+
+/**
+ * Runs an installer child process bounded by the remaining total setup deadline. Once the child
+ * has spawned (has a PID), errors emitted by `kill()` (such as EPERM) do not settle the promise
+ * until `close` confirms the installer actually exited so ownership markers remain held.
+ */
+export const awaitBoundedInstall = async (
+  spawnChild: () => BoundedInstallChild,
+  options: {
+    readonly onChild?: (child: BoundedInstallChild | undefined) => void;
+    readonly onOutput?: (stream: "stdout" | "stderr", chunk: string) => void;
+    readonly assertActive: () => void;
+  },
+) => {
+  options.assertActive();
+  if (setupStepBudgetMs() <= 0) {
+    throw new DOMException("The setup total time limit was reached.", "TimeoutError");
+  }
+  const child = spawnChild();
+  options.onChild?.(child);
+  let output = "";
+  for (const [kind, source] of [
+    ["stdout", child.stdout],
+    ["stderr", child.stderr],
+  ] as const) {
+    if (!source) continue;
+    source.setEncoding("utf8");
+    source.on("data", (chunk: string) => {
+      options.onOutput?.(kind, chunk);
+      output = (output + chunk).slice(-8_000);
+    });
+  }
+  let timedOut = false;
+  let deadlineTimer: ReturnType<typeof setTimeout> | undefined;
+  const triggerTimeout = () => {
+    timedOut = true;
+    try {
+      child.kill("SIGTERM");
+    } catch {
+      // Preserve marker ownership until the child actually closes.
+    }
+  };
+  try {
+    const status = await new Promise<number | null>((resolve, reject) => {
+      let settled = false;
+      child.on("error", (error) => {
+        if (!settled && child.pid === undefined) {
+          settled = true;
+          reject(error);
+        }
+      });
+      child.once("close", (code) => {
+        if (settled) return;
+        settled = true;
+        resolve(code);
+      });
+      // Recompute the remaining total budget after spawn so spawn latency cannot stretch the limit.
+      const remainingTotalMs = setupRemainingTotalMs();
+      if (remainingTotalMs !== undefined) {
+        if (remainingTotalMs <= 0) {
+          triggerTimeout();
+        } else {
+          deadlineTimer = setTimeout(triggerTimeout, remainingTotalMs);
+          deadlineTimer.unref();
+        }
+      }
+    });
+    options.assertActive();
+    if (timedOut || setupStepBudgetMs() <= 0) {
+      throw new DOMException("The setup total time limit was reached.", "TimeoutError");
+    }
+    if (status !== 0) throw new Error(output.trimEnd().split("\n").slice(-30).join("\n"));
+  } finally {
+    clearTimeout(deadlineTimer);
+    options.onChild?.(undefined);
+  }
+};

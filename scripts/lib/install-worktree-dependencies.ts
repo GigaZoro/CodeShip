@@ -778,9 +778,6 @@ export const installWorktreeDependencies = async (
       return null;
     });
     if (!digests) return null;
-    if (setupStepBudgetMs() <= 0) {
-      throw new DOMException("The setup total time limit was reached.", "TimeoutError");
-    }
 
     if (
       git(worktree, "rev-parse", "--verify", "HEAD") !== head ||
@@ -791,6 +788,16 @@ export const installWorktreeDependencies = async (
     for (const name of modules) {
       if (!(await stillAbsent(worktree, name)))
         throw new Error(`Setup destination already exists: ${name}`);
+    }
+    if (setupCancelSignal().aborted) {
+      throw setupCancelSignal().reason instanceof Error
+        ? setupCancelSignal().reason
+        : new Error("Cancelled.");
+    }
+    if (setupStepBudgetMs() <= 0) {
+      throw new DOMException("The setup total time limit was reached.", "TimeoutError");
+    }
+    for (const name of modules) {
       await NodeFSP.rename(NodePath.join(payload, name), NodePath.join(worktree, name));
     }
     return digests;

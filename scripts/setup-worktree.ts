@@ -26,9 +26,10 @@ import {
   windowsSetupHost as isWindows,
 } from "./lib/windows-worktree-files.ts";
 import {
+  awaitBoundedInstall,
+  type BoundedInstallChild,
   cancelSetupSteps,
   setupCheck,
-  setupRemainingTotalMs,
   setupStep,
   setupStepBudgetMs,
   startSetupHeartbeat,
@@ -265,12 +266,16 @@ const clearEmptyWindowsClaim = async (directory: string) => {
 };
 
 let cancelSignal: NodeJS.Signals | undefined;
-let activeInstall: NodeChildProcess.ChildProcess | undefined;
+let activeInstall: BoundedInstallChild | undefined;
 for (const signal of ["SIGINT", "SIGTERM", "SIGHUP"] as const) {
   process.on(signal, () => {
     cancelSignal = signal;
     cancelSetupSteps(`Cancelled by ${signal}.`);
-    activeInstall?.kill(signal);
+    try {
+      activeInstall?.kill(signal);
+    } catch {
+      // Preserve marker ownership until the child actually closes.
+    }
   });
 }
 const requireActive = () => {
@@ -282,54 +287,26 @@ const requireBudget = () => {
   }
 };
 
-const install = async (cwd: string) => {
-  requireActive();
-  requireBudget();
-  const remainingTotalMs = setupRemainingTotalMs();
-  // Closed stdin and --yes keep pnpm unattended. The shell also handles Windows vp shims.
-  const child = NodeChildProcess.spawn("vp i --frozen-lockfile -- --yes", {
-    cwd,
-    shell: true,
-    stdio: ["ignore", "pipe", "pipe"],
-    env: { ...process.env, T3CODE_WORKTREE_PATH: cwd },
-  });
-  activeInstall = child;
-  let timedOut = false;
-  const deadlineTimer =
-    remainingTotalMs === undefined
-      ? undefined
-      : setTimeout(() => {
-          timedOut = true;
-          child.kill("SIGTERM");
-        }, remainingTotalMs);
-  deadlineTimer?.unref();
-  let output = "";
-  for (const [source, target] of [
-    [child.stdout, process.stdout],
-    [child.stderr, process.stderr],
-  ] as const) {
-    source.setEncoding("utf8");
-    source.on("data", (chunk: string) => {
-      target.write(chunk);
-      output = (output + chunk).slice(-8_000);
-    });
-  }
-  try {
-    const status = await new Promise<number | null>((resolve, reject) => {
-      child.once("error", reject);
-      child.once("close", resolve);
-    });
-    requireActive();
-    if (timedOut) {
-      throw new DOMException("The setup total time limit was reached.", "TimeoutError");
-    }
-    requireBudget();
-    if (status !== 0) throw new Error(output.trimEnd().split("\n").slice(-30).join("\n"));
-  } finally {
-    clearTimeout(deadlineTimer);
-    activeInstall = undefined;
-  }
-};
+const install = async (cwd: string) =>
+  awaitBoundedInstall(
+    () =>
+      // Closed stdin and --yes keep pnpm unattended. The shell also handles Windows vp shims.
+      NodeChildProcess.spawn("vp i --frozen-lockfile -- --yes", {
+        cwd,
+        shell: true,
+        stdio: ["ignore", "pipe", "pipe"],
+        env: { ...process.env, T3CODE_WORKTREE_PATH: cwd },
+      }),
+    {
+      onChild: (child) => {
+        activeInstall = child;
+      },
+      onOutput: (stream, chunk) => {
+        (stream === "stdout" ? process.stdout : process.stderr).write(chunk);
+      },
+      assertActive: requireActive,
+    },
+  );
 
 const installInPlace = async (verified: ReadonlySet<string>) => {
   if (isWindows && !(await windowsInstallTargetsSafe(worktree, verified)))
@@ -562,6 +539,8 @@ const setup = async () => {
         if (previousDone === priorProof.marker) return;
         // A run that stopped after writing the proof left no success marker.
         if (!(await hasSetupDone(doneMarker, priorProof.marker, rootDevice))) {
+          requireActive();
+          requireBudget();
           if (previousDone !== undefined) NodeFS.unlinkSync(doneMarker);
           publishDone(priorProof.marker);
         }
@@ -649,9 +628,10 @@ const setup = async () => {
       });
     }
     warnAboutStore();
+    const alreadyDone = isWindows && (await hasSetupEntry(doneMarker));
     requireActive();
     requireBudget();
-    if (!(isWindows && (await hasSetupEntry(doneMarker)))) publishDone(marker);
+    if (!alreadyDone) publishDone(marker);
   } catch (error) {
     if (running && !NodeFS.lstatSync(doneMarker, { throwIfNoEntry: false })) {
       const detail = error instanceof Error ? error.message : String(error);

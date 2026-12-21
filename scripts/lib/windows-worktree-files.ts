@@ -104,11 +104,12 @@ public static class WorktreeFiles {
   const uint GenericRead = 0x80000000u, GenericWrite = 0x40000000u;
   const uint DispositionDelete = 1, PosixSemantics = 2, IgnoreReadOnly = 0x10;
   const uint ShareNone = 0, ShareRead = 1, ShareReadWrite = 3, ShareDelete = 4;
-  const uint OpenExisting = 3, OpenAlways = 4;
+  const uint OpenExisting = 3;
+  const uint FileOpen = 1, FileOpenIf = 3;
+  const uint FileAttributeNormal = 0x80;
   const uint BackupSemanticsAndOpenReparse = 0x02200000;
-  const uint FileAttributeNormalAndOpenReparse = 0x00200080;
   const uint ObjCaseInsensitive = 0x40;
-  const uint FileDirectoryFile = 0x1, FileSynchronousIoNonalert = 0x20;
+  const uint FileDirectoryFile = 0x1, FileSynchronousIoNonalert = 0x20, FileNonDirectoryFile = 0x40;
   const uint FileOpenForBackupIntent = 0x4000, FileOpenReparsePoint = 0x200000;
   const uint OwnerAndDacl = 5, DaclAutoInherit = 1;
   // Read/execute/sync rights allowed on inherited ACEs without checking parent write grants.
@@ -162,6 +163,10 @@ public static class WorktreeFiles {
   static extern bool GetVolumeInformationByHandleW(SafeFileHandle h, IntPtr volumeName, int volumeNameSize,
     out uint volumeSerial, out uint maxComponentLength, out uint fileSystemFlags,
     StringBuilder fileSystemName, int fileSystemNameSize);
+  [DllImport("ntdll.dll", ExactSpelling = true)]
+  static extern int NtCreateFile(out IntPtr handle, uint access, ref ObjectAttributes oa,
+    out IoStatusBlock iosb, IntPtr allocationSize, uint fileAttributes, uint share,
+    uint createDisposition, uint createOptions, IntPtr eaBuffer, uint eaLength);
   [DllImport("ntdll.dll", ExactSpelling = true)]
   static extern int NtOpenFile(out IntPtr handle, uint access, ref ObjectAttributes oa,
     out IoStatusBlock iosb, uint share, uint options);
@@ -331,26 +336,11 @@ public static class WorktreeFiles {
     }
   }
 
-  static string ToLongPath(string path) {
-    return path.StartsWith(@"\\?\", StringComparison.Ordinal) ? path : @"\\?\" + path;
-  }
-
-  static bool TryCheckNonReparseDirectory(string dir, out bool exists) {
-    exists = false;
-    using (var handle = CreateFileW(ToLongPath(dir), ReadAttributes, ShareReadWrite,
-        IntPtr.Zero, OpenExisting, BackupSemanticsAndOpenReparse, IntPtr.Zero)) {
-      if (handle.IsInvalid) {
-        int err = Marshal.GetLastWin32Error();
-        if (err == 2 || err == 3) return false;
-        exists = true;
-        return false;
-      }
-      exists = true;
-      var buf = new byte[8];
-      if (!GetFileInformationByHandleEx(handle, FileAttributeTagInfo, buf, 8)) return false;
-      uint attrs = BitConverter.ToUInt32(buf, 0);
-      return (attrs & (Directory | Reparse)) == Directory;
-    }
+  static bool IsNonReparseDirectoryHandle(SafeFileHandle handle) {
+    var buf = new byte[8];
+    if (!GetFileInformationByHandleEx(handle, FileAttributeTagInfo, buf, 8)) return false;
+    uint attrs = BitConverter.ToUInt32(buf, 0);
+    return (attrs & (Directory | Reparse)) == Directory;
   }
 
   static bool IsNonReparseRegularFile(SafeFileHandle handle) {
@@ -360,61 +350,185 @@ public static class WorktreeFiles {
     return (attrs & (Directory | Reparse)) == 0;
   }
 
-  static string ResolvePermitDirectory(string ns) {
+  static bool TryNtCreateRelative(
+    SafeFileHandle parentHandle,
+    string name,
+    uint access,
+    uint share,
+    uint disposition,
+    uint options,
+    out SafeFileHandle handle,
+    out int error
+  ) {
+    handle = null;
+    error = 0;
+    bool addedRef = false;
+    GCHandle pinnedName = default(GCHandle);
+    IntPtr usPtr = IntPtr.Zero;
+    IntPtr rawHandle = IntPtr.Zero;
+    int ntStatus;
     try {
-      string baseDir = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
-      if (String.IsNullOrEmpty(baseDir)) return null;
-      string fullBase = Path.GetFullPath(baseDir).TrimEnd('\\', '/');
-      string rootPath = Path.GetPathRoot(fullBase);
-      if (String.IsNullOrEmpty(rootPath) || fullBase.Length < 3 || fullBase[1] != ':') return null;
-      // Validate every existing ancestor segment from the volume root downward before creating
-      // any permit descendant directory, and never fall back to per-session Temp directories.
-      string current = rootPath.TrimEnd('\\');
-      string remainder = fullBase.Substring(rootPath.Length);
-      if (remainder.Length > 0) {
+      parentHandle.DangerousAddRef(ref addedRef);
+      pinnedName = GCHandle.Alloc(name, GCHandleType.Pinned);
+      usPtr = Marshal.AllocHGlobal(Marshal.SizeOf(typeof(UnicodeString)));
+      var us = new UnicodeString();
+      us.Length = (ushort)(name.Length * 2);
+      us.MaximumLength = (ushort)(name.Length * 2);
+      us.Buffer = pinnedName.AddrOfPinnedObject();
+      Marshal.StructureToPtr(us, usPtr, false);
+      var oa = new ObjectAttributes();
+      oa.Length = Marshal.SizeOf(typeof(ObjectAttributes));
+      oa.RootDirectory = parentHandle.DangerousGetHandle();
+      oa.ObjectName = usPtr;
+      oa.Attributes = ObjCaseInsensitive;
+      oa.SecurityDescriptor = IntPtr.Zero;
+      oa.SecurityQualityOfService = IntPtr.Zero;
+      IoStatusBlock iosb;
+      ntStatus = NtCreateFile(out rawHandle, access | Synchronize, ref oa, out iosb,
+        IntPtr.Zero, FileAttributeNormal, share, disposition,
+        options | FileOpenForBackupIntent | FileOpenReparsePoint | FileSynchronousIoNonalert,
+        IntPtr.Zero, 0);
+    } finally {
+      if (usPtr != IntPtr.Zero) Marshal.FreeHGlobal(usPtr);
+      if (pinnedName.IsAllocated) pinnedName.Free();
+      if (addedRef) parentHandle.DangerousRelease();
+    }
+    if (ntStatus < 0) {
+      if (rawHandle != IntPtr.Zero && rawHandle != new IntPtr(-1)) {
+        using (var stale = new SafeFileHandle(rawHandle, true)) { }
+      }
+      uint dos = RtlNtStatusToDosError(ntStatus);
+      error = (dos != 0 && dos != 317 && dos <= int.MaxValue) ? (int)dos : ntStatus;
+      return false;
+    }
+    var opened = new SafeFileHandle(rawHandle, true);
+    if (opened.IsInvalid) {
+      opened.Dispose();
+      error = 0;
+      return false;
+    }
+    handle = opened;
+    return true;
+  }
+
+  // Keeps every validated ancestor directory from LocalApplicationData down to the permit namespace
+  // open without FILE_SHARE_DELETE so no ancestor can be replaced with a junction after validation.
+  sealed class PermitPool : IDisposable {
+    readonly List<SafeFileHandle> AncestorHandles;
+    public readonly SafeFileHandle DirHandle;
+
+    PermitPool(List<SafeFileHandle> ancestorHandles, SafeFileHandle dirHandle) {
+      AncestorHandles = ancestorHandles;
+      DirHandle = dirHandle;
+    }
+
+    public static PermitPool OpenAnchored(string ns) {
+      var opened = new List<SafeFileHandle>();
+      try {
+        string baseDir = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
+        if (String.IsNullOrEmpty(baseDir)) return null;
+        string fullBase = Path.GetFullPath(baseDir).TrimEnd('\\', '/');
+        string rootPath = Path.GetPathRoot(fullBase);
+        if (String.IsNullOrEmpty(rootPath) || fullBase.Length < 3 || fullBase[1] != ':') return null;
+
+        SafeFileHandle parent = CreateFileW(@"\\?\" + rootPath, ReadAttributes, ShareReadWrite | ShareDelete,
+          IntPtr.Zero, OpenExisting, BackupSemanticsAndOpenReparse, IntPtr.Zero);
+        if (parent.IsInvalid) {
+          parent.Dispose();
+          return null;
+        }
+        opened.Add(parent);
+
+        string remainder = fullBase.Substring(rootPath.Length);
         string[] baseParts = remainder.Split(new char[] { '\\', '/' }, StringSplitOptions.RemoveEmptyEntries);
+        if (baseParts.Length == 0) {
+          DisposeList(opened);
+          return null;
+        }
         for (int i = 0; i < baseParts.Length; i++) {
-          current = current + "\\" + baseParts[i];
-          bool exists;
-          if (!TryCheckNonReparseDirectory(current, out exists)) return null;
+          SafeFileHandle next;
+          int err;
+          if (!TryNtCreateRelative(parent, baseParts[i], FileListDirectory | ReadAttributes, ShareReadWrite,
+              FileOpen, FileDirectoryFile, out next, out err)) {
+            if (i == 0 && err == 5) {
+              if (!TryNtCreateRelative(parent, baseParts[i], ReadAttributes, ShareReadWrite,
+                  FileOpen, FileDirectoryFile, out next, out err)) {
+                DisposeList(opened);
+                return null;
+              }
+            } else {
+              DisposeList(opened);
+              return null;
+            }
+          }
+          if (!IsNonReparseDirectoryHandle(next)) {
+            next.Dispose();
+            DisposeList(opened);
+            return null;
+          }
+          opened.Add(next);
+          parent = next;
         }
-      }
-      string[] subdirs = new string[] { "CodeShip", "worktree-walk-permits", ns };
-      for (int i = 0; i < subdirs.Length; i++) {
-        current = current + "\\" + subdirs[i];
-        bool exists;
-        if (!TryCheckNonReparseDirectory(current, out exists)) {
-          if (exists) return null;
-          System.IO.Directory.CreateDirectory(current);
-          if (!TryCheckNonReparseDirectory(current, out exists)) return null;
+
+        string[] subdirs = new string[] { "CodeShip", "worktree-walk-permits", ns };
+        for (int i = 0; i < subdirs.Length; i++) {
+          SafeFileHandle next;
+          int err;
+          if (!TryNtCreateRelative(parent, subdirs[i], FileListDirectory | ReadAttributes, ShareReadWrite,
+              FileOpenIf, FileDirectoryFile, out next, out err)) {
+            DisposeList(opened);
+            return null;
+          }
+          if (!IsNonReparseDirectoryHandle(next)) {
+            next.Dispose();
+            DisposeList(opened);
+            return null;
+          }
+          opened.Add(next);
+          parent = next;
         }
+
+        return new PermitPool(opened, parent);
+      } catch {
+        DisposeList(opened);
+        return null;
       }
-      return current;
-    } catch {
-      return null;
+    }
+
+    static void DisposeList(List<SafeFileHandle> handles) {
+      for (int i = handles.Count - 1; i >= 0; i--) {
+        try { handles[i].Dispose(); } catch { }
+      }
+      handles.Clear();
+    }
+
+    public void Dispose() {
+      DisposeList(AncestorHandles);
     }
   }
 
-  // Enforces a hard cross-session worker cap via exclusive OS file locks (FILE_SHARE_NONE).
+  // Enforces a hard cross-session worker cap via handle-anchored exclusive OS file locks (FILE_SHARE_NONE).
   // The Windows kernel releases open file handles automatically on TerminateProcess.
   sealed class WorkerPermit : IDisposable {
-    readonly string[] SlotPaths;
+    readonly SafeFileHandle PermitDirHandle;
+    readonly string[] SlotNames;
     readonly int Cap;
     readonly int StartOffset;
     SafeFileHandle HeldHandle;
     public bool Failed;
     public int AcquireError;
 
-    public WorkerPermit(string permitDir, int cap, int startOffset) {
+    public WorkerPermit(SafeFileHandle permitDirHandle, int cap, int startOffset) {
+      PermitDirHandle = permitDirHandle;
       Cap = cap;
       StartOffset = startOffset < 0 ? 0 : startOffset;
-      if (String.IsNullOrEmpty(permitDir)) {
+      if (permitDirHandle == null || permitDirHandle.IsInvalid) {
         Failed = true;
         return;
       }
-      SlotPaths = new string[cap];
+      SlotNames = new string[cap];
       for (int i = 0; i < cap; i++) {
-        SlotPaths[i] = ToLongPath(Path.Combine(permitDir, "slot-" + i.ToString(CultureInfo.InvariantCulture) + ".lock"));
+        SlotNames[i] = "slot-" + i.ToString(CultureInfo.InvariantCulture) + ".lock";
       }
     }
 
@@ -426,15 +540,16 @@ public static class WorktreeFiles {
 
     public bool TryAcquireNonBlocking() {
       if (HeldHandle != null) return true;
-      if (Failed || SlotPaths == null) {
+      if (Failed || SlotNames == null || PermitDirHandle == null || PermitDirHandle.IsInvalid) {
         Failed = true;
         return false;
       }
       for (int k = 0; k < Cap; k++) {
         int idx = (StartOffset + k) % Cap;
-        var handle = CreateFileW(SlotPaths[idx], GenericWrite, ShareNone, IntPtr.Zero,
-          OpenAlways, FileAttributeNormalAndOpenReparse, IntPtr.Zero);
-        if (!handle.IsInvalid) {
+        SafeFileHandle handle;
+        int err;
+        if (TryNtCreateRelative(PermitDirHandle, SlotNames[idx], GenericWrite | ReadAttributes, ShareNone,
+            FileOpenIf, FileNonDirectoryFile, out handle, out err)) {
           if (IsNonReparseRegularFile(handle)) {
             HeldHandle = handle;
             return true;
@@ -444,8 +559,6 @@ public static class WorktreeFiles {
           AcquireError = 0;
           return false;
         }
-        int err = Marshal.GetLastWin32Error();
-        handle.Dispose();
         if (err == 32) continue; // ERROR_SHARING_VIOLATION: held by another worker/session.
         Failed = true;
         AcquireError = err;
@@ -575,7 +688,7 @@ public static class WorktreeFiles {
     readonly IntPtr Token;
     readonly int MaxWorkers;
     readonly int HostCap;
-    readonly string PermitDir;
+    readonly PermitPool Pool;
     readonly int ProcessId;
     readonly int ProgressIntervalMs;
     readonly long ExpectedEntries;
@@ -662,7 +775,7 @@ public static class WorktreeFiles {
       MaxWorkers = requestedWorkers;
       WorkerDeques = new LinkedList<DirState>[MaxWorkers];
       for (int i = 0; i < MaxWorkers; i++) WorkerDeques[i] = new LinkedList<DirState>();
-      PermitDir = ResolvePermitDirectory(SanitizeNamespace(hostConcurrencyNamespace));
+      Pool = PermitPool.OpenAnchored(SanitizeNamespace(hostConcurrencyNamespace));
       try {
         using (var proc = Process.GetCurrentProcess()) { ProcessId = proc.Id; }
       } catch {
@@ -684,23 +797,27 @@ public static class WorktreeFiles {
         OwnWalkerSlot = null;
         OwnWalkerSlotIndex = -1;
       }
+      if (Pool != null) {
+        Pool.Dispose();
+      }
     }
 
-    string WalkerSlotPath(int index) {
-      return ToLongPath(Path.Combine(PermitDir, "walker-" + index.ToString(CultureInfo.InvariantCulture) + ".lock"));
+    static string WalkerSlotName(int index) {
+      return "walker-" + index.ToString(CultureInfo.InvariantCulture) + ".lock";
     }
 
     void AcquireWalkerPresence() {
-      if (String.IsNullOrEmpty(PermitDir)) {
+      if (Pool == null) {
         PresenceOverflow = true;
         return;
       }
       for (int i = 0; i < HostWalkerPresenceSlots; i++) {
         // Hold GENERIC_WRITE with FILE_SHARE_READ: peer claimers (GENERIC_WRITE) and presence
         // observers (GENERIC_READ + FILE_SHARE_READ) both see ERROR_SHARING_VIOLATION while live.
-        var handle = CreateFileW(WalkerSlotPath(i), GenericWrite, ShareRead, IntPtr.Zero,
-          OpenAlways, FileAttributeNormalAndOpenReparse, IntPtr.Zero);
-        if (!handle.IsInvalid) {
+        SafeFileHandle handle;
+        int err;
+        if (TryNtCreateRelative(Pool.DirHandle, WalkerSlotName(i), GenericWrite | ReadAttributes, ShareRead,
+            FileOpenIf, FileNonDirectoryFile, out handle, out err)) {
           if (IsNonReparseRegularFile(handle)) {
             OwnWalkerSlot = handle;
             OwnWalkerSlotIndex = i;
@@ -710,8 +827,6 @@ public static class WorktreeFiles {
           PresenceOverflow = true;
           return;
         }
-        int err = Marshal.GetLastWin32Error();
-        handle.Dispose();
         if (err == 32) continue;
         PresenceOverflow = true;
         return;
@@ -720,21 +835,20 @@ public static class WorktreeFiles {
     }
 
     int CountActiveWalkers() {
-      if (PresenceOverflow || String.IsNullOrEmpty(PermitDir)) return HostWalkerPresenceSlots + 1;
+      if (PresenceOverflow || Pool == null) return HostWalkerPresenceSlots + 1;
       int active = 0;
       for (int i = 0; i < HostWalkerPresenceSlots; i++) {
         if (i == OwnWalkerSlotIndex) {
           active++;
           continue;
         }
-        var handle = CreateFileW(WalkerSlotPath(i), GenericRead, ShareRead, IntPtr.Zero,
-          OpenExisting, FileAttributeNormalAndOpenReparse, IntPtr.Zero);
-        if (!handle.IsInvalid) {
+        SafeFileHandle handle;
+        int err;
+        if (TryNtCreateRelative(Pool.DirHandle, WalkerSlotName(i), GenericRead, ShareRead,
+            FileOpen, FileNonDirectoryFile, out handle, out err)) {
           handle.Dispose();
           continue;
         }
-        int err = Marshal.GetLastWin32Error();
-        handle.Dispose();
         if (err == 32) {
           active++;
         } else if (err != 2 && err != 3) {
@@ -1556,7 +1670,7 @@ public static class WorktreeFiles {
           startGate.Wait();
         }
         using (var worker = new WorkerState())
-        using (var permit = new WorkerPermit(PermitDir, HostCap, (ProcessId + workerIndex) % HostCap)) {
+        using (var permit = new WorkerPermit(Pool == null ? null : Pool.DirHandle, HostCap, (ProcessId + workerIndex) % HostCap)) {
           permit.RequireAvailable();
           while (true) {
             if (StopRequested) return;
@@ -1712,9 +1826,9 @@ public static class WorktreeFiles {
         HasExpectedVolumeSerial = true;
       }
       FallbackPath = ".";
-      Require(!String.IsNullOrEmpty(PermitDir), "concurrency-permit");
+      Require(Pool != null, "concurrency-permit");
       using (var initWorker = new WorkerState())
-      using (var rootPermit = new WorkerPermit(PermitDir, HostCap, ProcessId % HostCap)) {
+      using (var rootPermit = new WorkerPermit(Pool.DirHandle, HostCap, ProcessId % HostCap)) {
         rootPermit.RequireAvailable();
         long lastWaitProgressMs = 0;
         while (!StopRequested && !rootPermit.TryAcquireNonBlocking()) {

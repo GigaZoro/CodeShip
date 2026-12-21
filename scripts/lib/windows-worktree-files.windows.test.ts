@@ -397,6 +397,33 @@ describe.runIf(isWindowsHost)("Windows worktree file inspection (NTFS)", () => {
         }),
       ).rejects.toMatchObject({ check: "concurrency-permit" });
       expect(NodeFS.existsSync(emptyStage)).toBe(true);
+      expect(NodeFS.readdirSync(redirectTarget)).toEqual([]);
+
+      // Live permit directory handles stay pinned without FILE_SHARE_DELETE throughout the walk.
+      const pinnedNs = uniqueConcurrencyNamespace("pin");
+      const pinnedDir = NodePath.join(permitPool, pinnedNs);
+      let renameAttempted = false;
+      let permitRenameError: unknown;
+      await expect(
+        checkWindowsWorktreeFiles(root, {
+          privateStage: true,
+          maxWorkers: 1,
+          progressIntervalMs: 1,
+          hostConcurrencyNamespace: pinnedNs,
+          onProgress: (event) => {
+            if (event.type !== "progress" || renameAttempted || event.entries < 5) return;
+            renameAttempted = true;
+            try {
+              NodeFS.renameSync(pinnedDir, `${pinnedDir}-moved`);
+            } catch (error) {
+              permitRenameError = error;
+            }
+          },
+        }),
+      ).resolves.toBeUndefined();
+      expect(renameAttempted).toBe(true);
+      expect(permitRenameError).toBeInstanceOf(Error);
+      expect(NodeFS.existsSync(pinnedDir)).toBe(true);
     }
 
     await expect(
