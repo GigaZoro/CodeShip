@@ -1,3 +1,0 @@
-## 2026-12-06 — One live task per delegated piece of work
-
-- A chat that delegates work under a `scopeKey` now has at most one live task for it, whichever path delegates it. While a task is still running (or waiting on its own work), delegating its `scopeKey` again hands it back; cancel it first to start over. Once an earlier task ends (including failing on a usage limit), delegating the same work again starts a new task and marks the earlier ones replaced, so no automatic or agent resume runs them again; their resume settles with a notice that the delegating chat started a newer task (including for pre-upgrade superseded tasks).

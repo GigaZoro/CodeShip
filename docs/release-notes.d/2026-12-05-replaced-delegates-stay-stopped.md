@@ -1,3 +1,0 @@
-## 2026-12-05 — Delegates their parent moved past are not resumed
-
-- A chat another chat on this machine delegated that hit a usage limit, lost its connection or failed over is no longer resumed automatically once the chat that delegated it has its result or cancelled it. It settles with a notice instead of redoing work its parent may already have replaced, and other agents, here or on a linked machine, can no longer resume it either: their resume settles it with the same notice, and the agent is told it did not run. Once a chat delegated from another machine is settled here, only the chat that delegated it can resume it. Restarts the parent still waits for, and anything a person sends, are unchanged.

@@ -1,3 +1,2836 @@
+## 2026-12-21 — Wake-up turns survive a slow account check, a closed session or a usage limit
+
+- An Auto turn whose account check doesn't finish in time now retries by itself instead of failing with "The provider could not start this turn" and losing the run. This happened most to wake-up turns that start when a delegated task or background command ends on a busy machine.
+- The same holds when the account check itself fails or runs out of time, for example a Claude CLI that does not answer or an Antigravity health check that cannot finish: Auto moves the turn to another account when it has one, or retries it, instead of failing it for good.
+- A turn whose provider session closed, or whose sign-in changed, before the turn could use it now retries on a new session instead of failing. The message never reached the agent, so nothing runs twice.
+- When the account an Auto chat runs on has reached its usage limit, a later turn stops as "Usage limit reached" instead of failing as a setup error. It then follows your usage-limit settings like any limited chat: it switches to another account, or resumes when the limit resets if the provider reported when that is.
+
+## 2026-12-21 — Auto compares available allowances from the first request
+
+- Auto prefers accounts with room over accounts with missing readings or nearly depleted limits. It compares separate model allowances on the same login.
+- Manual chats no longer push an account to the back of Auto’s rotation. New requests take work already underway into account.
+- Starting an Auto chat no longer requires a second search through past provider turns.
+
+## 2026-12-21 — Auto can resume on another account
+
+- When an agent resumes a failed Auto chat, CodeShip honors an account switch and looks for another account with plan allowance from the same provider before deferring the resume.
+
+## 2026-12-21 — check:changed says what changed in Git when it discards the test step
+
+- When `vp run check:changed` discards its test results because Git's environment changed mid-run, it now names the change. An update that replaces git shows as `git, which changed from <old version> to <new version>`, so you know to run again. It also names a change to Git's system config, or to the `~/.config/git/ignore` or `attributes` file when something wrote one. Before, it said only "the Git environment", which left no clue to the cause.
+
+## 2026-12-21 — Awaited Claude tasks wait out long foreground work
+
+- A Claude chat that awaited a background task no longer fails with "Claude did not return a verifiable report for the awaited native tasks" (or "did not finish the root segment") while Claude is still busy with a long foreground command or subagent. Claude Code reports such a call only through heartbeats every 30 seconds, and CodeShip now counts them as progress for the report deadline, so a report queued behind that call, or one that runs a subagent, has time to finish.
+- A running command's row now refreshes from those heartbeats too, so it no longer looks stalled while the command runs.
+
+## 2026-12-21 — Faster feedback on invalid command options
+
+- The Auto quota report, Kiro replay recorder, speech catalog sync and evaluation tools for MCP, workflows, pull requests and voice cleanup now report invalid options before loading the runtime. This avoids startup timeouts on busy Windows machines.
+- The MCP tool-use comparison finds its default cases file on Windows.
+
+## 2026-12-21 — Keep full-host starts waiting unless failing main checks are enforced
+
+- With `T3CODE_IMPLEMENTATION_ADMISSION=enforce`, a gated implementation start on red `main` now reports failing main checks even when the machine is full or holding its last seat for a waiting drain, instead of reporting only a full host or reserved drain seat.
+- In default `shadow` mode, a full host keeps reporting `machine_full` (and any reserved drain seat) without enforcing red `main` checks or probing `main` under the machine lock.
+- Scheduled drains, repository-less starts, and local or linked reviewers waking an in-flight change skip probing `main` on a full host while keeping priority for waiting drains.
+
+## 2026-12-21 — Landings renumber a branch's new fork migration again
+
+- The fork migration upgrade test now takes its expected list from the migration registry instead of naming every migration. Two branches that each added a fork migration no longer both edit that test, so a landing can renumber the later one instead of stopping on a rebase conflict. A new test fails if any persistence file other than the registry names the newest fork migration by number.
+
+## 2026-12-21 — Server orchestration lifecycle tests no longer read the live repository checkout
+
+- Fixed `runtimeLayer.test.ts`'s automatic-restart revival test so it no longer uses a nonexistent scheduled task ID or `process.cwd()` as a thread worktree, which previously depended on uncommitted or unmerged branch state and failed on clean `main` checkouts.
+- Added a `GitVcsDriver.BeforeGitExecute` hook and guarded both `GitVcsDriver` and `VcsProcess` in `runtimeLayer.test.ts` so invoking Git against the live repository checkout (including during stale scheduled recovery) fails immediately instead of silently depending on host branch state.
+
+## 2026-12-21 — Needs you no longer takes over the thread list
+
+- In a window too narrow for the Details column, and on pages other than a thread, the **Needs you** box no longer sits at the bottom of the thread list, where it took up to 60% of the sidebar. A **Needs you** button beside the thread search shows how many items wait on you and opens the same box over the list: approve, decline, **Later**, settle, **System items**, automation problems, **Finished, not seen** and **While you were away** all work there as before. Your chats keep the whole list.
+- In wider windows the box stays at the bottom of the Details column.
+
+## 2026-12-21 — Queued messages after restarts
+
+- The composer guide explains when messages waiting for account capacity resume automatically and when they wait for you to resume an interrupted turn.
+
+## 2026-12-21 — One rebase review after an approved third round
+
+- When review round 3 approved a commit and main moved before it landed, `delegate_task` now starts one review of that commit rebased onto the new main, instead of refusing it as a fourth round. Before, the review the landing rule asks for could not start at all.
+- The server checks the rebase in git first. The new base must descend from the approved one. The rebased commit must have no merge commits and must not contain the approved commit. It must change nothing beyond the approved change replayed onto the new main, apart from files that conflicted in the replay. The reviewer must be pinned to the rebased commit in this environment.
+- Any other fourth review, a round 3 that did not approve, and a second rebase review are still refused, and the refusal says why. The count survives a server restart.
+
+## 2026-12-21 — Clearer decisions, usage limits and settings
+
+- Approval buttons have their own row on narrow screens. Finished chats keep the last plan and show unfinished steps. New chats keep a link back to waiting work when the decision is out of view.
+- Remove individual issue filters without losing the rest of the search. Check the selected change, project, computer or provider before viewing a diff, starting a chat, signing in or scheduling a task.
+- Usage distinguishes expired readings from remaining capacity and links signed-out providers to setup. Settings separates provider enablement from sign-in and shows when a different model will start a new chat.
+- Preview the same conversation in each theme. Reset confirmations identify the section. Diagnostics groups repeated failures and keeps process controls in a separate menu.
+- Release dates and package names have more room on small screens. GitHub links in open-source notices use HTTPS.
+
+## 2026-12-21 — Clearer file requests for restricted reviewers
+
+- The `read_material` tool tells reviewers to omit `side` unless their task names one. This helps them read plans and briefs that have no base or head version.
+
+## 2026-12-21 — Faster EPUB previews and lower chat memory use
+
+- Opening overlapping OpenDocument or EPUB file previews no longer lets them interfere with each other's size limit, and large EPUB chapters render much faster.
+- Switching between threads no longer pins replaced thread snapshots in memory through retained chat view handlers.
+
+## 2026-12-21 — Windows worktree setup accepts temporary pnpm workspace state
+
+- Windows worktree setup and release verification now accept `FILE_ATTRIBUTE_TEMPORARY` on installed files such as `node_modules/.pnpm-workspace-state-v1.json` instead of failing the private dependency stage and falling back to a second in-place install.
+- Windows worktree inspection refusals now include the entry's relative path and any refused attribute bits in setup and worktree-release messages so future unsupported attributes show up in the first failing log.
+
+## 2026-12-21 — Clearer worktree recovery and safer branch names
+
+- If another worktree is using a missing checkout's branch, CodeShip now explains the conflict and keeps the original error visible.
+- Sending a message after an idle period or resuming a held queue in the app retries recovery. Background activity and agent queue resumes respect a previous failure, and an agent resuming the queue keeps the retry your own message or Resume already allowed.
+- CodeShip checks other active threads' branches before creating a temporary branch and again before renaming it. If the first check fails, setup stops before checkout. If the second check fails or a custom name conflicts, the worktree keeps its temporary branch.
+
+## 2026-12-21 — Finished chats' worktrees no longer wait forever in the release queue
+
+- A worktree release no longer waits on a durable effect that already failed. A failed effect is final, so only pending and running effects hold a release now.
+- A task started with `mode: "wait"` no longer holds its parent's worktree release. The child's run can finish before the parent's task row records the result, and a wait that returned at that moment marked nothing as received. The wait now ends only once the parent's row has the result, so its read marks the result as received. A wait that ends any other way switches its task to normal delivery, even after the parent's run has ended: on a timeout, an interrupted call, or a read that marked nothing. A failed switch is retried, and so is a switch whose delivery failed after it took effect. The result is then delivered without a restart.
+
+## 2026-12-21 — Worktree release accepts pnpm file: dependency links
+
+- Releasing a checkout no longer stops at "unverified hard links" when a pnpm `file:` dependency hard-linked tracked package files into the checkout's own `node_modules`. This includes package files with stricter permissions, a release with `--save-ignored`, and a release requeued with or without it, whose backups keep copies of those links. A tracked file with any other hard link still holds the release, and the refusal names the step that clears it.
+
+## 2026-12-20 — The ACP terminal fallback shows only the input it sends
+
+- A terminal fallback call whose stdin holds a JSON string instead of an object no longer shows input it never sent. `acp-mcp-call` refuses that input, so the tool call now shows without it.
+
+## 2026-12-20 — Antigravity keeps its workflow skill out of your project on every runtime
+
+- T3.CodeShip now turns off Antigravity's `run_workflow` tool in every Antigravity session. This covers the built-in Antigravity provider and Antigravity added through the ACP Registry, including its status and sign-in checks, however the `agy` command is named or wrapped. Before, those registry sessions, and a custom `agy` build whose version T3.CodeShip could not read, still wrote `skills/system/run-workflow/SKILL.md` into the project folder, where it could be committed with your work.
+
+## 2026-12-20 — Auto's usage history no longer stalls the server
+
+- Before choosing an account, Auto reads up to 35 days of usage history. Those reads used the database's single writer and held it for up to a minute at a time, about once a minute, so other work waited behind them. A resumed chat's tool list could time out after 30 seconds. They now run on a background reader, so they never block writes or quick lookups.
+
+## 2026-12-20 — Maintainers: the shared test cache tests no longer fail at random on Windows
+
+- Maintainers: in `scripts/check-changed.test.ts`, the stand-in for another run that writes the shared test cache now waits for readers before it commits, as `check:changed`'s own publish does. Without that wait, its commit could meet the last publish's brief read on Windows and fail the run with "database is locked". The stand-in now reports that wait and the tests require it, so losing it fails them on every platform. A commit that fails, or a stand-in that stops before it commits, fails the test that waits for it instead of the whole run.
+
+## 2026-12-20 — Claude reports when tasks finish together
+
+- A new regression test checks that Claude’s report reaches the chat exactly once when another background task finishes during the reply.
+
+## 2026-12-20 — Show the command label limit before a run
+
+- Agents can see the 120-character label limit when starting a command, so they can shorten a long label before CodeShip rejects the request.
+
+## 2026-12-20 — check:changed passes the React Compiler filter before the test files
+
+- `vp run check:changed` now passes the React Compiler coverage step's test-name filter before the coverage test files instead of last. On a Mac whose endpoint security agent kills a process when its working directory and last argument pass 1 KiB, a change to about a dozen or more client source files used to fail that step at once with exit 137 and no output, which also stopped `land`.
+
+## 2026-12-20 — UI feedback counters are dated, count commands and name every control
+
+- UI feedback's usage counters now keep a count for each day of the last 60 days, so the export shows the last 7 days next to the total. Counts from before this update are kept as one undated span. The export names the device with a random id, so exports from several devices can be added up.
+- Each command you run is counted by how you ran it: with its keybinding (a menu bar shortcut included), from the command palette, or from the desktop menu bar. Each choice a command offers, such as a snooze time, adds to that one command once, a command reached through steps in the palette counts once, and a click that a shortcut makes for you is not counted as a click. Every project action counts as one command, so action names stay private.
+- The composer's model chip has its own counter, and the model, effort and permission choices in its picker each count separately. Every thread details and composer control now has its own id, so no click lands in an "unlabeled" bucket. Tests fail when a control in the nav rail, thread details or composer of an open or new thread has no id, or when a command runs without being counted.
+- With no project open, leaving the command palette's file search with Escape keeps the cursor in the search box, even when you press it right away.
+
+## 2026-12-20 — Check simulated Windows directory listings
+
+- A tool-use evaluation flags a Windows directory listing that omits a declared file before the agent can act on the misleading result.
+
+## 2026-12-20 — Distinguish model stream errors in evaluations
+
+- Tool-use evaluations can read replies with different event spacing and report an interrupted or failed response without printing its payload.
+
+## 2026-12-20 — Distinguish deliberate test failures from broken checks
+
+- An agent reproducing a bug in one Vitest file can declare the exact assertion it expects to fail. CodeShip keeps the real exit code and leaves a confirmed reproduction out of repeated failure warnings.
+- A different failure or an unexpected pass still gets your attention. Required checks stay mandatory, and verifying a fix takes a separate passing run.
+
+## 2026-12-20 — Agent instructions pass long text by file or stdin
+
+- ACP agents whose T3 tools are missing now end the terminal fallback call with `-` and feed the tool's JSON arguments on stdin: a quoted heredoc on macOS and Linux, a pipe in PowerShell. `acp-mcp-call` no longer takes the arguments as a command-line argument; it exits with status 2 if it gets them that way, or if stdin is a terminal. On a Mac whose endpoint security agent kills a node process when its working directory and last argument pass 1 KiB, a long delegate brief used to stop the call silently with exit 137. Calls that feed the JSON on stdin show up as T3 tool calls, including Windows calls through `T3_ACP_MCP_CALL`.
+- The ship skill and the weekly upstream sync and UI feedback triage tasks now pass comments, item bodies and criteria to the work-item helpers in files.
+
+## 2026-12-20 — See why a chat is waiting
+
+- Queued messages explain what’s holding them up. During a server update, an idle chat no longer shows “Working” or “Thinking”, and “Send now” stays hidden while the update prevents it.
+- When a task finishes and the chat is waiting for its result, the chat and sidebar show that work is still pending. On mobile, tap the “Waiting to continue” row to see details.
+
+## 2026-12-20 — Check how agents run long test suites
+
+- The command routing evaluation now lets an agent look up the integration test script before starting it. Only launching the suite through the managed command tool satisfies the check.
+
+## 2026-12-20 — Long answers stay inside the Needs you box
+
+- A long one-tap answer to a thread's question now wraps inside the **Needs you** box instead of running past its edge in a narrow sidebar.
+- Approval buttons with long labels wrap the same way, and every answer and approval button in the box is at least 24 pixels tall and wide, so it is easy to hit.
+
+## 2026-12-20 — The Needs you box fits its space again
+
+- In small and laptop-height windows, the **Needs you** box no longer scrolls as a whole or nests scrollbars inside each other. Threads that need you scroll in their own list, and **System items**, automation problems and **Finished, not seen** scroll together in one list below them, so the threads stay in view.
+- When a short window leaves too little room for the first waiting thread and the first **System items** action, the box grows past its usual 40% of the column, up to 60%, just enough to show both whole.
+- **Open**, **and N more**, **Settle** and answer buttons in the box now match the size of their row's text instead of the page's larger default.
+- **While you were away** takes two lines and lists only what finished or recovered. It no longer shows a "need you now" count that disagreed with the **Needs you** count below it.
+- The keyboard keys no longer take space in the box or cover it unasked. While you move through the box with the keyboard, a small **? for keys** label on its lower edge offers them (screen readers read it too), and `?` shows or hides the list.
+
+## 2026-12-20 — Needs you orders by urgency class and tracks blocked agent-minutes
+
+- **Needs you** now orders waiting threads by urgency class first — approvals and questions (`blocked`), then failed and usage-limited runs (`failed`), then stalled runs (`stalled`), then guest requests (`review`) — with the longest wait first inside each class, shared across web, desktop, and mobile (including **Next thread that needs you** and the empty composer list).
+- The UI feedback Markdown export now records daily agent-minutes blocked on you in **Needs you**, split by reason class, with a 7-day daily average and 7-day trend for the weekly UI feedback triage.
+
+## 2026-12-20 — Auto-park skips unfinished chats and preserves armed usage-limit recovery
+
+- Idle worktree auto-parking only parks `idle` and `completed` chats with no failed rollback, enforced in both the settlement sweep and the auto-settle commit guard, so failed, interrupted, cancelled, queued, and rolled-back chats stay active for recovery.
+- Automatic settlement now also leaves failed chats with armed usage-limit auto-resume (`limitRecovery.autoResume`) active instead of settling them and clearing their scheduled resume.
+
+## 2026-12-20 — Pending messages stay visible
+
+- Switch chats or open Settings while a message is sending. When you return, the chat still shows your message and the send button shows whether it’s waiting for confirmation.
+
+## 2026-12-20 — Keep failed checks visible across restarts
+
+- CodeShip now records a failed landing even when the reporting tool is missing or the command stops early. It recovers the report without repeating the push.
+- Required checks keep their classification after a folder change or a shell wrapper. The audit uses the original command record, so a software update cannot change which check it expects to find.
+
+## 2026-12-20 — Recover lost proof keys across legacy direct routes and same-port Tailscale Serve
+
+- Direct sign-ins saved before proof-key thumbprints were recorded now detect a lost device key from the token's own `jkt` claim and update sibling encrypted and Tailscale MagicDNS routes when pairing again, even when another saved route returns an expired credential refusal first.
+- Hosts using Tailscale Serve on the same port as the server no longer advertise plain HTTP tailnet IP routes that fail against the HTTPS Serve listener.
+
+## 2026-12-20 — Refresh Windows server test timings
+
+- Server test shards balance on fresher Windows timings, taken from the last three successful runs on main.
+
+## 2026-12-20 — Review instructions preserve checkout paths
+
+- Server tests on every platform now catch doubled backslashes in the checkout paths sent to
+  reviewers, whether they use a shared checkout or a separate worktree.
+
+## 2026-12-20 — Review rounds tell agents what the next call needs
+
+- A review result before the last round now says the next round is a new `delegate_task` whose task restates the findings, since its reviewer does not see the earlier round. Agents had sent round 2 briefs that only said "the findings are fixed".
+- A refused fourth review round now first tells an agent whose change was already re-planned or split to retry in the same turn with `newReviewPart`, and only then quotes the stop rule. Agents had announced the retry and ended the turn without making it.
+- The MCP tool-use eval places review rounds with the orchestrator's own rule, reports each review task's round and retry hint as the server does, refuses a fourth round and an invalid `delegate_task` with T3's own checks, and answers a reused `clientRequestId` with the task's current state the way T3 does. Its two review-round cases now pass only when the call they ask for is the one that starts the review, and only for a review T3 would admit from what the eval knows: one in a workflow, another project or an assignment, or after a reviewer finished, earns no credit.
+
+## 2026-12-20 — The server log says how a provider session's close ended after its stop was cancelled
+
+- When a provider session's stop was cancelled while the session was still closing, the close went on but the server log never said whether it finished or failed. It now records either outcome, the same way it does for a close that outlasts its 30-second wait, so a provider process that failed to stop shows up in the log.
+
+## 2026-12-20 — A skipped scheduled run no longer strands unlanded work
+
+- When a newer occurrence of a scheduled task overtakes a failed run, or its task or run window has ended, recovery no longer settles the chat while a repository of the chat or of a delegate under it, in any project or task folder, still holds changed files or commits that are not on the remote default branch. Recovery then offers the run its resume instead, which goes ahead only if the usual resume checks allow it, so it can land that work and release its claim. An agent cannot start the chat's next queued occurrence over that work.
+
+## 2026-12-20 — Web UI gates: shared fixture states and render-count budget
+
+- Added a shared web UI fixture-state module (`apps/web/test/uiFixtureStates.tsx`) covering six canonical workspace states (`idle`, `working`, `failure`, `needs-you`, `notice-overflow`, and `calm`) in both light and dark themes, built on the browser render helper and used by the render scenarios.
+- Added a 300-row sidebar single-thread update scenario (`app-sidebar-300-row-update`) to the web render suite so sidebar row isolation regressions are caught before landing.
+- Extended `scripts/render-metrics.ts check` (and `vp run check:changed`) to enforce component render-count budgets alongside commit-count budgets against `apps/web/test/render-baseline.json`.
+
+## 2026-12-20 — UI slots ratchet downward and hidden controls stay reachable
+
+- **Command palette reachability:** Added command palette entries (with their shortcuts) for hidden-by-default thread details (`Open in editor`, `Project scripts`, `Web assistants`, `Git actions` including tracked repositories, and `Thread servers`), rail navigation (`Open threads`), and non-resting composer controls (`Choose model`, `Change reasoning effort`, `Change permissions`, `Choose machine`, `Change workspace mode`, `Switch branch`, `Use previous worktree`, `Stash prompt`, and `Start or finish dictation`).
+- **Accessible row overflow markers:** Thread hover-card overflow markers now open reliably on keyboard focus with Escape dismissal on web, and appear in the long-press menu on mobile (with a direct action to open overflowed pull requests).
+- **UI slot ratcheting:** Locked UI slot caps in `uiSlotLimits.test.ts` to ratchet downward only and added the removal-first rule before UI additions in `docs/internals/10_web-ui.md` and the triage prompt.
+
+## 2026-12-20 — Windows batch launchers keep literal paths
+
+- Provider and editor launchers on Windows now open the intended file when a folder or argument contains text like `%USERNAME%`.
+
+## 2026-12-20 — Windows: a command that never got a host no longer keeps retrying cleanup
+
+- On Windows, when a `t3_command_run` command could not start at all, for example because AppLocker or WDAC blocks CodeShip's process host, CodeShip no longer retries cleanup for that command every second for as long as it runs. This covers commands started after the update. After a restart, CodeShip stops a command host only when the host's own command line shows it was started for that command; another process that merely mentions the command no longer counts.
+
+## 2026-12-20 — Free disk space without losing unfinished branches
+
+- Use the worktree queue in Settings to unload a clean checkout, cancel a pending unload, or resume the saved commit on the same machine.
+- CodeShip keeps private files and uncertain work in place and protects unrelated Git registrations during recovery.
+- New worktrees and setup jobs check available disk space together. Cleanup reports label size estimates.
+
+## 2026-12-20 — Worktree release accepts Git merge, rebase, and rerere leftovers
+
+- Queued worktree releases no longer stall on an empty `MERGE_RR` file left by commits with `rerere.enabled=true`, a stale `REBASE_HEAD` left by a finished rebase whose commit is on a durable ref, or a `COMMIT_EDITMSG` carrying Git's editor comment template or an earlier durable worktree commit's message. Non-empty `MERGE_RR`, active merge/rebase markers, symlinks, and unpreserved commit messages still hold release.
+
+## 2026-12-20 — A slow worktree setup no longer times out while it is still working
+
+- A delegate whose worktree setup ran a long quiet step, such as checking dependency files on a busy Windows machine, no longer fails after 10 minutes without output. The setup now names each long step and reports it is still working every minute, so the 10-minute limit only catches a setup that stopped making progress. The 30-minute overall limit is unchanged.
+- When CodeShip stops waiting for a delegate's worktree setup, it now stops that setup too, instead of leaving it installing dependencies in the background.
+- When checking a worktree's installed dependencies runs out of time, setup now says so and leaves them in place, instead of reporting that the installed files changed.
+
+## 2026-12-19 — ACP wakes count as started only when the agent starts a turn
+
+- On Grok and on ACP agents that report their own work state, a wake now counts as started when the agent itself opens a turn for it, even if the turn fails before its first word. On other ACP agents a wake counts as started once the model writes text or calls a tool. A late tool update that arrives after the agent went idle no longer counts as a started wake. Auto's quota history reads this record.
+
+## 2026-12-19 — Auto Claude turns now pass payer verification when using included API credits
+
+- Fixed an issue where Auto turns routed to a Claude subscription account with active included API credits failed before starting with `"Claude could not verify the payer of its active query."`, because the live query check only recognized OAuth subscription sessions after the adapter switched the process to `ANTHROPIC_API_KEY`.
+- The live payer check now verifies included API-credit turns fail-closed against the configured first-party `ANTHROPIC_API_KEY`, the `sdk-ts` entrypoint, settings that do not override them, and an active API-credit grant balance.
+- Both this check and the OAuth check now refuse a launch or settings environment that selects another backend, gateway, socket, credential source, settings file, Keychain item or home, and settings Claude could not read cleanly. They also refuse a Claude config folder that Claude and CodeShip could read differently: a lower-case spelling, a relative or untrimmed folder, or one in another Unicode form, and, when no config folder is set, a server home in such a form. The provider's funding status refuses an inherited backend selector even when settings switch it off.
+- A refused payer or credit check refuses only that turn: a Claude process that already ran turns keeps its background work for the next checked turn, and a process that never took a prompt is closed.
+
+## 2026-12-19 — Codex keeps the persistent reasoning effort when its model list is briefly unavailable
+
+- A Codex chat or scheduled task that uses `persistent` reasoning, for example on `gpt-6.3-astra`, no longer fails to start with `The model ... does not support "reasoningEffort=persistent"` while Codex cannot list its models for a while. Before, a failed model-list check made CodeShip fall back to a built-in effort list that did not include `persistent`, even though the model offers it.
+- The effort picker now shows this effort as "Persistent".
+- Failure reports and usage reports now include the `persistent` effort instead of leaving it out.
+
+## 2026-12-19 — A fork branch started from upstream's default branch finds its pull request
+
+- In a fork checkout, where `origin` is your fork and `upstream` is the original repository, a branch you start from `upstream/main` and push to your fork under its own name now shows its pull request, even when upstream has a branch of the same name. Before, CodeShip looked for a pull request from upstream's `main` instead. It also checks again as soon as you push that branch for the first time, instead of after a delay.
+
+## 2026-12-19 — A stopped unmerged-work check leaves no merge files in the checkout
+
+- When a check for unmerged commits timed out or was cancelled while a repository's custom merge driver was running, Git left the driver's `.merge_file_*` inputs in the thread's checkout as stray untracked files. The check now runs that merge in a temporary folder outside the checkout. It reads which files use a merge driver from the `.gitattributes` committed at `HEAD`, which needs Git 2.40 or later; on older Git, or when a driver's command names a path inside the checkout, a branch whose merge needs that driver stays counted as unmerged.
+
+## 2026-12-19 — The snapshot shortcut and command lookups keep time when the system clock jumps
+
+- The desktop snapshot shortcut's double-press guard and the 30-second cache of where commands such as `git` and `codex` were found now measure elapsed time on a clock that only moves forward. Before, if the system clock moved back (a time sync, a manual change, or waking from sleep), the shortcut could ignore presses and a stale command location could be reused until the clock caught up.
+- Maintainers: a new lint rule, `t3code/no-wall-clock-duration`, reports an elapsed time, time limit or deadline computed from `Date.now()`, `Clock.currentTimeMillis` or `Clock.currentTimeNanos` outside tests. A per-file baseline holds the existing cases and can only shrink. `node scripts/lint-baseline.ts` now applies each ratchet's ignore patterns, which it previously skipped.
+
+## 2026-12-19 — An environment can move a paired device's sign-in to a new key
+
+- A device paired with an environment can now move its sign-in to a new key, without pairing again, by proving in one request that it holds both its current key and the new one. The sign-in on the old key stops working at once, and the device keeps its name and access in Machines & access. This lets a later update keep the desktop app's key somewhere safer without signing it out of your environments; an environment without this update refuses the move and the device keeps its current sign-in.
+
+## 2026-12-19 — A device that lost its sign-in key asks to pair again
+
+- When a device can no longer prove the key its sign-in to an environment is tied to, T3 Code now says the device needs to pair again instead of retrying the connection forever. If another connected machine has a full-access link to that environment, the device pairs again by itself; otherwise Settings, the chat banner, the sidebar, the Machines page and the mobile app offer Pair again. Pairing again updates every saved address of that machine that lost its sign-in, and leaves the others alone; a plain HTTP address outside your tailnet forgets the lost sign-in and needs pairing over that address to sign in again. A key the device cannot read is reported as a device problem and never asks to pair.
+
+## 2026-12-19 — Every PowerShell script CodeShip writes on Windows reads as UTF-8
+
+- The Visual Studio debugger script now starts with the UTF-8 marker that Windows PowerShell 5.1 needs, as a background command's script already did. Every PowerShell script the server writes now goes through one writer that adds the marker, and a lint check rejects any other way of writing one. A future script that holds a folder name or other text outside English can no longer have it garbled.
+
+## 2026-12-19 — A Mac that sleeps no longer fails Claude and Codex turns as unanswered
+
+- A Claude turn that was waiting on the API when the Mac went to sleep no longer fails on wake with "Claude sent nothing for 10 minutes". The 10-minute limit now counts only time the computer was awake, so a closed lid or Maintenance Sleep is not taken for an API that stopped answering.
+- The same applies to the retry budget of Claude and Codex turns: only awake minutes count toward its 10 minutes, so a turn that was retrying a busy or rate-limited API when the Mac slept no longer fails at once on wake.
+- A turn the API really leaves unanswered for 10 awake minutes still fails as before, with the same message.
+
+## 2026-12-19 — Working threads in the sidebar stay readable while they rest
+
+- A thread that works in the background still rests quieter than threads that need you, but its row no longer fades. Its title rests in a quieter color that keeps enough contrast to read (WCAG AA, 4.5:1) in Calm and Vivid, light and dark, and its status keeps its own color, so a stalled thread still shows Stalled in its warning color. Before, the whole row faded, which dropped its status and project text to about 2.7:1. Hovering or focusing the row still brings the title to full strength. Rows on the Settled shelf rest in that same color, so they stay readable in every theme, also with an unsent draft, and a working thread's title keeps it while the title is being renamed.
+
+## 2026-12-19 — A provider session that is still closing when the computer sleeps is no longer given up on at wake
+
+- When a provider session stops, T3.CodeShip waits up to 30 seconds for it to close before moving on. That wait now counts only time the computer was awake. A session still closing when a Mac or Windows PC went to sleep is no longer treated as stuck the moment it wakes.
+- Server shutdown waits for sessions that are still closing in the same way, including a session whose stop was cancelled while it was closing.
+- A close that really takes 30 awake seconds is still logged and left to finish on its own, as before.
+
+## 2026-12-19 — Chats whose change waits in a pull request free their implementation slot
+
+- A chat whose pushed, clean work is the head of a watched, open pull request into the default branch no longer keeps a repository slot or machine seat while it waits to merge, so new work can start. It counts again once it starts a turn, gets new local changes or commits, or its pull request is sent back, fails a check or conflicts. At most the repository's cap of such chats are released; `T3CODE_SUBMITTED_RELEASE_LIMIT` changes that limit.
+
+## 2026-12-19 — `check:changed` keeps passed test groups from a killed run
+
+- `check:changed` now shares the test groups that passed every 15 seconds while its tests run, instead of only after the test step ends. A run that is killed, or whose machine restarts, keeps those groups, and the next run replays them instead of running them again. A change to the test inputs during the run still keeps that run's results out of the shared cache.
+- When a publish fails, the summary names it, and later runs rerun those groups. Landing records now count test cache hits and misses and measure the publish time as the `testCachePublish` phase.
+
+## 2026-12-19 — A hung disk holds at most one file system call during Usage scans
+
+- When a disk that holds transcripts stops answering, for example a network mount that went away, Usage scans now start at most one file system call on it, where they used to start one per file or folder until every Node file system thread was stuck. Saved usage, other disks and the rest of the server keep answering. This covers listing and reading transcripts, resolving a transcript folder's real path and disk, and the checks that a folder or an expired file still exists. Antigravity history, which Usage reads on its own path, is not covered yet. When the first file Usage opens on a disk stops answering before it opens, it holds back the rest of that disk the same way: Usage shows that disk's saved usage until the file answers.
+- A disk that stops answering in the middle of a scan keeps the calls already started on it. Once Usage gives up on that scan, later scans start at most one more call on the disk until those return.
+- If the server starts while a disk is already unresponsive, it does not yet know which folders share that disk, so Usage holds at most two calls on folders whose disk it has not seen answer. Until one of them returns, those folders show their saved usage.
+- An expired transcript whose existence check has not answered is no longer counted as deleted: it is checked again once the check returns, and its usage stays in Usage until a check finds the file gone.
+
+## 2026-12-19 — Usage removes the files of saves that never finished
+
+- When the server stopped partway through saving Usage history (a crash, power loss or kill), the unfinished save stayed in the Usage cache folder for good. One save can be tens of megabytes. Usage now removes an unfinished save once it has gone a day without changing. A save that another running server is still writing is never removed.
+
+## 2026-12-19 — Usage forgets old answers when a restart moves provider history
+
+- When a server restarts with a different home folder or a different variable that tells a provider where it keeps its history (such as `CODEX_HOME` or `CLAUDE_CONFIG_DIR`), connected apps now drop the Usage answers they kept from before and ask again. They used to keep showing totals counted from the old folders until a manual refresh. A restart that changes nothing a provider reads still keeps those answers, though apps ask again once after the first restart on this version.
+
+## 2026-12-19 — A hung usage folder no longer holds CodeShip's server open at shutdown
+
+- At shutdown the server saves the transcript usage it has not saved yet. When the disk holding saved usage stopped answering, for example a network folder that dropped, that save waited forever and the server never finished stopping. It now gives up after 10 seconds, logs an error with the folder and how many usage rows were not saved, and finishes stopping. The next start reads again the transcripts those rows came from, if they are still there.
+
+## 2026-12-19 — A stopping server spends its Usage save time only on saving
+
+- The 10 seconds a stopping server gives to saving Usage history no longer go to removing unfinished saves from the Usage cache folder. A running server removes them right after one of its saves instead, so a slow folder cannot cost the history that save would keep.
+
+## 2026-12-19 — Background service updates no longer copy the whole database
+
+- Installed builds now pin the database for a background service update instead of copying it. Before, the pin never started in the installed `t3` executable, so every migrating update copied the whole database without checking free space, and on a large database it failed with `db-backup-failed`. If the database cannot be pinned, for example because another process keeps it busy, the update fails with a `db-pin-*` reason that names the cause, and the server restarts on its current version.
+
+## 2026-12-19 — Windows: a command host that starts late after a restart is stopped
+
+- On Windows, if CodeShip restarted while a `t3_command_run` command was still launching, and the command's host process started after CodeShip had already reported the command as never started, that host could keep running. CodeShip now keeps watching such a launch and stops its job. It stops the job only when the job's member is the host started for that command.
+
+## 2026-12-18 — A background command always says why it stopped or did not start
+
+- When you archive a chat while one of its background commands (`t3_command_run`) is still running, CodeShip stops the command and records "Stopped: the chat was archived." as the command's result, with whether its cleanup is still pending and its last output. If recording that result fails the first time, CodeShip keeps retrying. Before, one failure left the command marked as cancelled, with no word about the archived chat. This also holds when the chat was archived while CodeShip was not running, and a command you cancelled before archiving the chat still says it was cancelled.
+- When a background command could not start, or CodeShip stopped after the command was asked for but before it was recorded, the command's result says why it did not start. If recording that fails, CodeShip keeps retrying, and a retry of the same request starts nothing in the meantime. Before, one failure left the agent waiting on the command.
+
+## 2026-12-18 — Claude custom models get their own Ultracode and Fast mode in every check
+
+- For a Claude custom model, CodeShip now checks the settings Claude Code will actually start with: the model's own Ultracode and Fast mode laid over the instance's launch `--settings`. It previously checked the launch values alone, so it could judge those settings valid, or pick up their environment, when the chat's model said otherwise.
+- A restricted review now refuses a custom model with Ultracode on before Claude starts, as it already did for built-in models. A model change made while a restricted review runs waits for its next turn, which checks it first, instead of switching the running review.
+
+## 2026-12-18 — Every MCP tool is checked for what agents see of it
+
+- The checks that keep each MCP tool's parameter descriptions visible to agents, and its unknown arguments refused, now also cover `read_material`, the one tool a restricted reviewer gets. A new toolkit can no longer be added without these checks: a test fails until it is listed with the others. Nothing changes in what agents see today.
+
+## 2026-12-18 — A landing cut off mid-way is settled against main when it runs again
+
+- A landing run again after its lander died, or after its answer was lost, now checks main first, and again while it waits or rebases. When main already holds the change, as the same commit or as a rebased copy, the landing pushes nothing, moves the worktree to main's copy and reports that commit as landed. Before, it ran every check again and pushed nothing new. If main had moved on, it reported someone else's commit as the landed one.
+- A remote landing whose lander stopped is followed again on its host, not started a second time. A new landing starts only once the host reports that the run ended without landing and main lacks the change. If neither the host nor main can say, the landing stays `remote-disconnected`, and running it again follows the same run.
+
+## 2026-12-18 — A hung git call costs a landing test one minute, not ten or more
+
+- The landing tests now give each call to main a minute, and stop at origin's first failure instead of trying again for 10 minutes. One git call a test fixture hung used to hold `check:changed`, and every landing waiting on it, for more than 12 minutes. A test fails when a landing test, or a script it runs in a child process, takes the landing functions from anywhere but the test kit. Real landings keep their own limits, and so does the landing command a test starts.
+
+## 2026-12-18 — Faster lint for objects changed inside functions
+
+- Lint rules that read an options object no longer slow down quadratically when a file changes that object inside many functions and passes it to many tests.
+- `vp run check:changed` lints every file, not only the changed ones, when a change touches the lint config, the repository's own lint rules or the linter's version, so a new rule cannot land while it flags a file the change never touched.
+- Evals that start a Codex app-server stop it within a second of a timeout, even when it ignores the first request to exit.
+
+## 2026-12-18 — Low-priority work on a Mac no longer holds background commands in the queue
+
+- On macOS, a background command an agent runs (`t3_command_run`) no longer waits behind other work that runs at a lower priority (a higher nice value), such as stress tests. macOS counts that work as ordinary CPU use. CodeShip now reads each process's priority and leaves out the CPU time of work that stays at a lower priority than its commands. Work at the same or a higher priority, root processes, processes whose priority or owner changes, and anything it cannot read still hold commands back.
+- A command that waited in the queue for memory or CPU now says how long it waited, apart from how long it ran. Its command receipt also records when it was queued.
+
+## 2026-12-18 — Failed native subagents get a failure receipt
+
+- A provider subagent that fails without a failed turn item in its parent chat, such as a member of a Claude workflow stopped by a usage limit, now records a failure receipt, including when its turn item ends without failing. A turn item that arrives later, or a repeat of the same failure with a later time, adds no second count; a retried subagent that fails again counts again. The upgrade adds receipts for such failures from the past week.
+
+## 2026-12-18 — Needs you stays in its box when the chat has no Details column
+
+- In a window too narrow for the Details column, and on pages other than a thread, Needs you is now the same box it is under the chat, at the bottom of the thread list. It takes at most 40% of the sidebar and scrolls inside, so your chats stay in view however many threads wait on you or automation failures pile up.
+- "Automation could not fix these problems" moves into that box as well, in place of the folded heading in the thread list from 2026-12-17. Its causes show open; choose the heading to fold them away.
+
+## 2026-12-18 — A landing whose chat ended leaves main's queue
+
+- Maintainers: on macOS and Linux, a local `landing-turn.cjs land` now gives up within seconds once the process that started it has ended, such as the shell of a chat that closed. It leaves the check slot queue, stops its checks and leaves main's landing queue, then ends with `orphaned` without pushing or reporting a failure. Before, it held its place for hours while the landers behind it waited. A landing that already holds the turn still finishes its push, and a remote landing, whose run on the landing host outlives the chat by design, keeps its place.
+
+## 2026-12-18 — Review subagents no longer leave their worktrees behind
+
+- A subagent started on its parent's commit, such as a reviewer, now settles once it hands its result back, and its worktree is removed after its parent settles when "Delete merged worktrees" is on. Before, a parent that amended that commit before landing it left the subagent waiting for unmerged work and its checkout on disk for good. A subagent that committed, changed files or left its branch is still kept.
+
+## 2026-12-18 — The Windows PowerShell installer repairs a damaged install
+
+- Running `irm https://t3.codes/install.ps1 | iex` again now reinstalls a version whose install was left half done (a folder or an empty file where its completion record belongs). Before, the installer stopped with an error and the version stayed broken.
+- The installer also works when `T3CODE_HOME` is a relative path and you have changed folders in PowerShell. Before, it could fail at the end, while setting up the `t3` command.
+
+## 2026-12-18 — Real Git tests no longer race Git's 30-second default time limit
+
+- Tests that run real Git through the worktree release and provider start paths no longer use Git's 30-second default time limit, so a busy Windows runner (for example one installing an antivirus update) can no longer fail them on that limit. CodeShip itself keeps the same time limit for Git.
+
+## 2026-12-18 — A refused worktree release saves nothing and says how to fix it
+
+- `t3 thread release-worktree` now checks tracked file metadata before it saves a backup, so a refused release leaves no backup folder behind.
+- The refusal names the step that clears it. For a tracked file that pnpm hard-linked into `node_modules` through a `file:` dependency, it names the linked package folder: replace each tracked file there with its own copy, then release with `--save-ignored`. Owner, permission and macOS provenance refusals name their fix too, and **Storage & cleanup** shows the same text for a kept checkout.
+
+## 2026-12-18 — A subagent on another machine survives a restart while it starts
+
+- When CodeShip restarted while a subagent was still starting on a linked machine, the task here failed with "Thread … was not found", and the subagent could still start there with nothing watching it. CodeShip now asks that machine for the subagent again after the restart and follows it to its result.
+- A subagent cancelled while it was still starting there is now stopped once it has started, also across a restart.
+
+## 2026-12-18 — A clean worktree no longer counts unchanged binary files as changed
+
+- A worktree whose binary files only had their file times changed, for example when a dependency install linked or unlinked them, no longer shows those files as changed. Before, `t3_worktree_status` could report changed files in a clean worktree, and Settle refused to finish the chat until some other Git command happened to clear it. Only files whose content changed are now listed and counted, in the Changes list, the commit dialog and Settle alike.
+- Status checks of such a worktree are faster, since CodeShip no longer reads those binary files a second time.
+
+## 2026-12-18 — A timed-out helper command no longer holds CodeShip past its time limit
+
+- The T3 Connect relay checks which `cloudflared` it has by running `cloudflared version` with a 10-second limit. If that check hung and ignored the request to stop, CodeShip used to wait for it with no end, both at the time limit and when the check was cancelled. It now force-stops the check one second later, and a later check of a working `cloudflared` finds it as before.
+- The same holds for the other short commands CodeShip and the desktop app run with a time limit, such as process listings, Windows path lookups, browser and font checks, Keychain reads and cleanup, the Linux primary-paste setting, the main-branch health check, the downloaded Codex check, package-manager update checks, and ACP Registry package lookups and installs: a command that ignores the stop request is force-stopped one second after its limit.
+
+## 2026-12-18 — Windows background commands start one PowerShell, not two
+
+- A background command an agent runs on Windows (`t3_command_run`) now starts directly in the PowerShell that runs it. It no longer waits for a second PowerShell and cmd to start first, so each command begins sooner and uses fewer processes. CodeShip still stops everything the command started, records its exit status and picks it up again after a restart.
+- Text outside English, such as arrows, accents or Cyrillic, now stays exact in such a command. This covers what it reads from a program, what it pipes into one, and what its log shows. Windows PowerShell 5.1 used to replace or garble it.
+
+## 2026-12-18 — A Windows folder CodeShip cannot remove names the programs using it
+
+- When Windows refuses to remove a chat's worktree, a scratch folder or a background command's run folder because a program still works in it or has a file open there, the error now names that program and its process id, for example `in use by node.exe (pid 4120)`. Close that program, or end it in Task Manager, and try again. The server log records the same names; it never records their command lines.
+- macOS and Linux are unchanged.
+
+## 2026-12-17 — Auto no longer refuses a Claude account because its check ran slowly
+
+- When Auto picked a Claude account, the account check before the turn gave up after 8 seconds. On a busy machine that check often takes longer, so the turn failed with "The provider could not start this turn" even though the account had room. That happened to about one Auto start in seven. Every provider now gets the 60 seconds Codex already had.
+
+## 2026-12-17 — The Auto line above the composer says when Auto chose
+
+- The line above the composer that explains Auto's last choice now says how long ago Auto made it, and keeps that time current. Auto picks a route again for every message, so when the account it chose has since run out of usage or been turned off, the line says so and that the next message will be routed again.
+- On the web, the line hides while a model you picked in the composer waits for your next message, since that model replaces Auto.
+
+## 2026-12-17 — Failure receipts show what retention removed
+
+- Each `t3 failure-receipts` page now names its ledger generation, the highest record retention removed and an anchor for the record at the reader's cursor, so incident review can tell lost records from ordinary gaps in numbering and notice a restored backup.
+
+## 2026-12-17 — Messages in long chats send within the confirm window again
+
+- A message in a long chat whose provider session is shared with many other chats no longer times out with "did not confirm the message within 60 seconds". Each send used to spend 15 to 20 seconds reading that chat's provider threads, several times over.
+- An Auto command the server has already refused no longer waits behind other Auto sends, or holds them up, each time an automatic resume retries it.
+
+## 2026-12-17 — Every automatic resume passes the same check
+
+- Network and overload recovery, usage-limit recovery, restart continuation and another agent's resume (such as Chat Doctor's) now ask one question before a stopped run continues. A run a person or agent stopped, a chat that is archived, deleted or settled, a run a later chat took over under the same scope key, and a run whose own worktree branch moved after it stopped are no longer resumed by any of them. The refusal and its reason are recorded on the run, a refused usage-limit recovery stops retrying, and a resume still goes ahead when only `main` moved. When the check cannot read the worktree, the resume waits instead of going ahead.
+
+## 2026-12-17 — Reviews can confirm a commit passed its checks
+
+- `node .github/scripts/check-changed-receipt.cjs covers <sha>` tells a review whether `vp run check:changed` passed for that commit against its own base. It exits 0 when it did, 1 when it did not (and names the command to run), and 2 when it cannot tell or the commit is already on main.
+- The ship skill and the contributor guides now say to run `vp run check:changed` on the committed head before any review round, so reviews start on commits that can land.
+
+## 2026-12-17 — Automation failures no longer push chats out of the sidebar
+
+- In a window too narrow for the details column, "Automation could not fix these problems" now sits in the thread list as one heading with a count, so your chats stay in view. Open it to see the causes. Wherever it shows, the list scrolls past a set height, and each long error shows two lines until you open it.
+
+## 2026-12-16 — Different edits to the same file can proceed
+
+- Antigravity and other ACP agents can try different edits to the same file without being stopped early. CodeShip still stops repeated failures of the same edit, even when the error message changes.
+
+## 2026-12-16 — Failed ACP edits keep their details
+
+- When an ACP v1 agent sends a null update, CodeShip keeps the attempted edit and the error message the agent already reported.
+
+## 2026-12-16 — Antigravity tool access after sign-in
+
+- Antigravity chats can read CodeShip tool files after sign-in. If a tool file is unreadable, the chat now explains the problem before sending your prompt.
+
+## 2026-12-16 — Clearer reports when a delegated run stops
+
+- When a loop guard stops a delegated run, the parent now sees the last three eligible ACP and Codex calls. The report marks unconfirmed changes as unknown and tells the parent to check the workspace before continuing.
+
+## 2026-12-16 — GitHub pull requests stay in your fork by default
+
+- Adding an `upstream` remote no longer sends a pull request to the parent repository. CodeShip uses `origin` unless you select another remote with `gh repo set-default`. The server's `GH_REPO` environment variable no longer overrides your checkout's selection.
+
+## 2026-12-16 — Interrupted reviews flag missing verdicts
+
+- When a server restart interrupts a review, the parent agent sees why the verdict could not count and how to retry the same commit with a fresh reviewer.
+
+## 2026-12-16 — More reliable landing recovery tests
+
+- Landing tests now simulate a lost reply only when Git accepts the lease update. Rejected pushes keep their error messages, and other clones stay connected.
+
+## 2026-12-16 — A stalled landing no longer holds main's landing turn
+
+- A landing that makes no progress for 30 minutes while it holds main's landing turn now gives the turn back, and the next landing in the queue takes it. Checks are exempt, since the turn's three-hour end already limits them. Before, one landing waited on a git call that never finished and held main for 2 hours 20 minutes, so nothing landed in that time.
+- The lease now shows which step its landing is in and when that step started, so a stuck landing is visible from the lease alone.
+- A landing's git calls no longer start git's automatic maintenance. Stopping a landing could freeze that maintenance forever, and the frozen process kept the landing waiting and held the repository's maintenance lock.
+- A landing's command no longer waits for its output to close once the command and everything it started have ended.
+
+## 2026-12-16 — More reliable Windows checks for linked replies
+
+- The Windows test for a dropped reply receipt now checks that a linked machine retries the confirmation once, even when the first request overlaps a scheduled retry.
+
+## 2026-12-16 — Reliable checks for linked replies
+
+- The test for a dropped reply receipt now gives a slow linked machine time to identify itself before the retry. This fixes an intermittent failure on Windows.
+
+## 2026-12-16 — Package backups on macOS
+
+- CodeShip can now back up package files at the hard-link limit when macOS gives the original and copy matching provenance. A mismatch still keeps the checkout intact.
+
+## 2026-12-16 — Mobile app stays idle outside a new task
+
+- The mobile app no longer wakes every minute to refresh the new-task model choice while no new-task draft is open; sending a task starts the model the composer shows.
+
+## 2026-12-16 — Maintenance: the ref snapshot eviction test no longer times out on a busy machine
+
+- For people who work on T3.CodeShip: the test that proves one repository's outdated branch lists never push another repository's out of the cache ran 70 rounds of real Git, about 50 seconds on a quiet Mac, and passed its two-minute limit when landing checks shared the machine. It now gives the Git driver room for two cached branch lists, so about 25 Git starts reach the same eviction instead of about 560. It takes a quarter of a second on a quiet machine and about one second with four copies running beside a full CPU load. A new control test fails if the driver ignores that smaller room, and the main test now also checks that the busy repository's new branch appears once its list is refreshed.
+
+## 2026-12-16 — Tool discovery in resumed chats
+
+- Resumed agents can load their saved tool list while CodeShip is writing other changes to the database.
+
+## 2026-12-16 — Unused macOS release run reader removed
+
+- Removed `.github/scripts/release-macos-run.cjs`, which reported the macOS build a Release (fork) run started. Its only caller was the weekly dependency upgrade task, which has been retired. Releases themselves are unchanged.
+
+## 2026-12-16 — Testing scheduled HTTP requests
+
+- The testing guide explains how to advance a simulated clock without timing out a real request and links to a working example.
+
+## 2026-12-16 — Scheduled reviews get the next available seat
+
+- When a scheduled review marked as a drain has to wait, new implementation work leaves it the next free seat on that machine. Memory and live-run limits still apply.
+- Automatic implementation starts now respect the machine's seat limit in the default shadow mode, including in projects without a Git repository. Hosts with fewer than two CPU cores or less than 8 GiB of RAM default to zero seats. Set `T3CODE_MACHINE_IMPLEMENTATION_SLOTS` on the server and restart it to change the limit.
+- Run history shows when a check found no work, even on a full machine. It also distinguishes a full machine, a reserved seat and failing checks on main from a repository at its concurrency limit.
+
+## 2026-12-16 — Scheduled work and archived chats
+
+- Scheduled tasks show when a chat failed after it started. The work timestamp requires a completion report and a matching completed run. Missing evidence shows as unknown.
+- Reports and stall handling in a reused chat apply to the run that started the work. The task list refreshes when the run finishes.
+- Agents can page through archived chats and filter them by status, project and snooze state.
+
+## 2026-12-16 — Balance server tests by platform
+
+- Server test shards and cached test groups now use the same platform timings. Refreshing timings leaves cached results reusable.
+- Windows checks flag individual tests that exceed a quarter of their timeout, including tests in new files.
+
+## 2026-12-16 — Usage keeps less history in memory
+
+- The server compresses saved **Usage** history once no Usage request has read it for 10 to 20 minutes. On one real history, that cut the memory it held from 21 MB to 6.4 MB. A date range ending today decompresses only the transcripts it reaches, and totals do not change.
+
+## 2026-12-16 — Usage no longer re-imports an older cache it already saved
+
+- When CodeShip stopped after saving usage from an older build's cache but before removing that cache, every later start read the whole cache again and rewrote all saved usage. A start now removes it unread. A cache an older build writes later is still imported in full.
+
+## 2026-12-16 — Make the worker deadline test deterministic
+
+- The server test now waits for the simulated Windows host to start before advancing its clock. Slow filesystem checks can no longer expire the test before the host starts.
+
+## 2026-12-16 — Check disk space before creating a worktree
+
+- CodeShip checks the repository and worktree drives before creating a branch. If either has less than 1 GiB free, it reports how much space remains. If the drive fills during checkout, CodeShip explains the Git error without exposing file names.
+
+## 2026-12-16 — Keep stricter file permissions across worktree release
+
+- On Linux and macOS, `t3 thread release-worktree` can preserve stricter permissions on tracked files. CodeShip checks that it can restore them before removing the checkout and reports unsupported metadata when you request release.
+
+## 2026-12-16 — Windows worktree setup frees temporary disk space
+
+- When Windows worktree setup falls back to installing dependencies in place, it removes the temporary copy even if the install fails. A retry also cleans up copies left by earlier completed runs.
+
+## 2026-12-15 — Antigravity resumes after a lost connection
+
+- With **Retry threads after network errors** on, Antigravity threads that stop because of a DNS lookup failure or a socket timeout can resume automatically when the connection returns.
+
+## 2026-12-15 — Auto no longer picks Antigravity's orchestrator models
+
+- Auto skips Gemini Pro Orchestrator and Antigravity's other orchestrator models. Each runs several agents for every turn, so deep-tier tasks that Auto sent to one used many times a single model's quota and could stop at the tool-call limit with nothing done. Deep-tier work on Antigravity now runs on a single-agent model: Gemini Argon where your account lists it, else Gemini Neon. When work runs out of usage and Auto picks another model for it, that model is never an orchestrator either, even when an account's default model is one or an orchestrator has the same name as the model Auto chose. You can still pick an orchestrator model yourself.
+
+## 2026-12-15 — Codex chats no longer stall for two minutes when Codex restarts
+
+- When T3.CodeShip restarts the shared Codex app server while a chat or delegate is starting, the start now fails at once and is retried on the new server, instead of hanging for two minutes and failing.
+
+## 2026-12-15 — Cleanup recognizes delivered delegate results
+
+- CodeShip can release a finished checkout when the parent received the full result in a notification that named the child thread. A notification that only points to the result still needs a separate record that the parent read it.
+- Closing a verified unused side chat no longer blocks release of its shared checkout after cleanup finishes. Chats that had work or lack this evidence still keep the checkout.
+- The Windows suite now checks that related chats can release and reopen a shared checkout without losing local work.
+
+## 2026-12-15 — Chats report when a guard stops their work
+
+- When a guard stops a launched or delegated chat, the chat that started it gets the reason and a short, redacted record of recent calls. Only one automatic retry can start within 30 minutes. Stopping a chat yourself sends no recovery wake.
+
+## 2026-12-15 — Release checkouts after idle dependency cleanup
+
+- CodeShip can release a finished checkout after idle cleanup removes all its
+  dependency folders, including after a commit or a build. A partial install,
+  changed setup marker or unverified cache backup keeps the checkout.
+
+## 2026-12-15 — Cleanup handles late delegate wakes and closed side chats
+
+- Cleanup also counts a delegate result as delivered when the parent got it in an older notification that carried several results, or when the result arrived while its notification waited to start. A notification sent before the child's latest result does not count.
+- A deleted chat refuses new messages, and a side chat that did any work before it was closed keeps its shared checkout. A steered message that missed its turn ends quietly once its chat is deleted, with no error or retry.
+
+## 2026-12-15 — Clearer result when linking both ways loses the answer
+
+- When you link a machine both ways and its answer is lost after it may have linked back, you are told the link back could not be confirmed, instead of being told it was not made. Check that machine's Linked environments before linking again.
+
+## 2026-12-15 — Release completed checkouts across linked machines
+
+- A remote delegate can hand back a clean checkout after the launching machine confirms it saved the full reply. The launching machine retries interrupted confirmations, including after a restart.
+- The release command explains this check. Thread status shows whether the peer confirmed the latest completed run, so you can check without sending a new message.
+
+## 2026-12-15 — Safer retries on linked machines
+
+- If a linked machine stops answering, agents can retry a terminal command or a scheduled task with the same request ID without typing the command or starting the task twice.
+
+## 2026-12-15 — Long requests to linked machines over T3 Connect
+
+- Cloning a project, fetching a scheduled task's prompt or preparing pull request guides on a linked machine over T3 Connect no longer fails after about 100 seconds. Both machines need this version.
+
+## 2026-12-15 — Landing tests that lose a push's answer no longer hang on some commit ids
+
+- Maintainers: The test helper that drops one answer from origin found the end of origin's list of refs by looking for the text 0000. A commit id that held those digits ended the list early, so every push through the helper hung until its time limit, and a landing test failed after about 12 minutes once in a few hundred runs. The helper now reads the list packet by packet, and a test pushes through it while origin lists such a commit.
+
+## 2026-12-15 — Mac release retries reuse the prepared bundle
+
+- When GitHub cannot assign a Mac to a release build, CodeShip can try another Mac image without copying the release bundle again.
+
+## 2026-12-15 — Fewer delays for Mac updates
+
+- Mac releases can now build and test the signed app on the same Apple silicon runner, avoiding a second wait when GitHub is short of Macs.
+
+## 2026-12-15 — Better runner selection for Mac releases
+
+- When a Mac build succeeds but verification cannot get a runner, the next automatic selection accounts for that later failure.
+
+## 2026-12-15 — Auto runs that start while the machine is offline wait for the network
+
+- When Auto cannot check the chosen account because the machine has no network, for example during a power cut that takes the router down, the run no longer fails as "The provider could not start this turn" after trying every other account. It says the network is unreachable and starts again by itself once the network is back, when "Retry threads after network errors" is on. Each account check that gets no answer now writes its reason to the server log.
+
+## 2026-12-15 — The cause of refused fetches in partial-clone landings is known and tested
+
+- Maintainers: Git before 2.98 can treat a file version it merged earlier in the same rebase as missing. It then asks origin for that version together with the ones it really lacks, origin refuses the whole fetch, and the landing fails. The fetch before each rebase, added on 2026-11-29, keeps such a request off origin, because Git finds everything it names locally. A new test reproduces the refusal against a real origin with lazy fetching on, and the code now states the cause.
+
+## 2026-12-15 — Clearer controls in narrow chats
+
+- The composer keeps the model, access level and checkout visible when space gets tight. Chat titles and Usage filters have more room on small screens.
+- Thread details show the pending decision and model on separate lines. The test and review actions say when they ask the agent to fix code, and ending a terminal session has a distinct label.
+
+## 2026-12-15 — The ship skill says what to do when a landing finds the drive full
+
+- Maintainers: the ship skill now covers the `low-disk` landing result. Free space, then run `land` again directly or come back later through a scheduled task, rather than wrapping it in a waiting script, which hides the landing from CodeShip and keeps the chat from settling. No change to the app.
+
+## 2026-12-15 — Clearer Claude account totals and better use of weekly allowances
+
+- **Usage → Limits** groups likely duplicate Claude weekly reports across machines. Choose **Show all reports** to check them separately.
+- Auto and account switching favor usable subscription quota in the last 24 hours before its weekly reset. Session limits, provider holds and API credit limits still apply.
+
+## 2026-12-15 — Worktree backups at the hard-link limit
+
+- CodeShip can preserve package files that have run out of hard links. It keeps an independent copy and checks it again before releasing the checkout.
+
+## 2026-12-15 — Maintenance: worktree release tests no longer hang on a slow machine
+
+- For people who work on T3.CodeShip: the tests that hold a new checkout's background index refresh used to hang for two minutes when Git's first refresh was slow, as on a busy Windows runner, or when the refresh failed before its copy. They now always reach that background refresh, and when a refresh ends early the test fails at once and names the step it never reached.
+
+## 2026-12-14 — Maintenance: tests for what an earlier Antigravity turn leaves behind
+
+- For people who work on T3.CodeShip: tests now check that a scheduled wake-up an earlier turn left, with a duration no real timer has, does not keep the next turn open, and that a subagent an earlier turn started keeps the next turn open until it reports back.
+
+## 2026-12-14 — Antigravity turns end when the agent is really done
+
+- A turn that ends on a temporary Antigravity outage (a broken stream, or a 502, 503 or 504 error) now continues by itself instead of failing.
+- A usage limit stated as a wait now counts from when the error happened, so the reset time is correct even if CodeShip reads the error later.
+- A turn stays open while a subagent works on a follow-up message, and while a scheduled wake-up is pending, even one this version cannot fully read. It still ends once the agent is done.
+- A background command the agent started, such as a dev server, no longer keeps the turn open.
+- A subagent that has been silent for ten minutes (thirty while a tool it started, such as a command or a scheduled wake-up, still runs), or was stopped, no longer keeps the turn open, even in a conversation that has started many subagents.
+- Unfinished steps left by an earlier cancelled turn no longer stop CodeShip from noticing that the next turn is done.
+
+## 2026-12-14 — Less disk activity when checking Antigravity limits
+
+- CodeShip cleans up temporary files after each check, even when it times out, and skips rewriting unchanged sign-in files.
+- Automatic checks wait longer after repeated failures. Choose **Refresh limits** to retry right away.
+
+## 2026-12-14 — Auto runs the model nearest the tier a task asks for
+
+- Auto now sends standard-tier work to Claude Sonnet and fast-tier work to Claude Haiku. Before, a standard-tier task on a Claude account ran on Opus at extra-high effort and used up the plan faster. Deep and frontier work still gets Opus.
+- When a provider has no model in the requested tier, Auto picks the nearest tier it does have, preferring the stronger one when two are equally near, and never one below the task's minimum.
+- An Auto thread keeps the tier its task asked for when a usage limit moves it to another provider, when its queued message starts on another account, and when Auto routes a later message again.
+
+## 2026-12-14 — Codex retries a ChatGPT model list that did not load
+
+- A Codex turn on a shared ChatGPT account no longer fails at once with "Could not load your ChatGPT models. Check your connection and retry." when the connection drops, the request times out, or ChatGPT is busy or rate limiting. The turn retries like other session-open failures that pass. An Auto turn still moves to another provider first, and now retries Codex when no other provider is available.
+- A model list ChatGPT refuses for another reason, or one this version cannot read, still stops the turn. Server traces now record what ChatGPT answered.
+
+## 2026-12-14 — Delegated tasks wait for memory
+
+- A task an agent delegates while the machine is short of memory now waits its turn and starts by itself once memory frees up, instead of being refused. `task_status` reports it as queued with the reason, the child chat says **Waiting for memory**, it keeps its place through a restart, and **Stop** or `task_cancel` takes it out of the line. A task another machine delegates here is still refused, so that machine can run it elsewhere.
+
+## 2026-12-14 — Commits catch long lines in the development guide
+
+- Maintainers: a commit that stages Markdown now fails when a line of the development guide runs over its 240-character limit, instead of the landing failing on it later.
+
+## 2026-12-14 — The commit line check reads only a staged development guide
+
+- Maintainers: a commit no longer fails on a long line left unstaged in the development guide. The line check reads the guide only when the commit stages it, after formatting.
+
+## 2026-12-14 — Fleet pauses no longer turn scheduled tasks off
+
+- A fleet pause now holds a machine's scheduler instead of switching its tasks off, so resuming leaves every task as it was, including tasks that ran during the pause and tasks shared with machines the pause left running.
+- After a resume, due work runs under the usual missed-run rules. A one-time task whose time passed during the pause runs too.
+- The scheduled tasks page shows which machines a pause holds. **Run now** is refused on a paused machine until the pause is resumed.
+- If a pause from an older version switched tasks off, they come back on when that pause is resumed.
+
+## 2026-12-14 — Landings wait out another checkout's packed-refs lock
+
+- `node .github/scripts/landing-turn.cjs land` no longer fails with "Unable to create '.git/packed-refs.lock': File exists" when a git command in another worktree holds that lock while the landing deletes one of its temporary refs. Git now waits up to 30 seconds for the lock instead of one.
+- If the lock is still held after that, the landing goes on and prints the temporary ref it could not delete, with the `git -C <worktree> update-ref -d` command that removes it. A worktree that still has that ref cannot be handed off until the ref is removed.
+- Under the same lock, git exits successfully but leaves `REBASE_HEAD`, `CHERRY_PICK_HEAD` or `AUTO_MERGE` behind, which also kept the worktree from being handed off. The landing now deletes them, waiting for the lock in the same way, after its rebase onto main, after undoing that rebase, and after moving the worktree to a commit landed on another machine.
+
+## 2026-12-14 — Linked-environment reviews record their verdict
+
+- A review delegated to a linked environment with `worktreeCommit` now gets the same review-record note and verdict request as a local one, and `t3_review_records` lists its verdict for that commit, naming the reviewer's thread and environment.
+- A verdict there counts only from the reviewer's first turn, as it does here: a report without a submission, or a submission after the run ended, records `unstated`, and a thread there that got another message or turn, or whose instruction was edited while it waited, records nothing.
+- The reviewer's turns in the linked environment start only on a checkout at the reviewed commit, as a local pinned review's do.
+- A linked environment running a T3.CodeShip version that cannot report the reviewer's turn refuses such a review before it starts, and asks to be updated.
+
+## 2026-12-14 — Long T3 tool calls no longer stop Antigravity turns as stalled
+
+- An Antigravity turn that waits on a long T3 tool call, such as `request_secret`, a first `preview_open`, `t3_project_clone` or `html_render`, or on a question to you, is no longer stopped as stalled after 10 minutes. The turn's stall and inactivity timers start again when the call ends.
+- When a call's request is aborted or the agent's process is replaced, the call stops holding the turn at once. A call that never ends stops holding the turn after the longest time that tool can wait.
+
+## 2026-12-14 — Agents learn where a misplaced tool argument belongs
+
+- T3 tools now refuse an unknown key inside an argument sent as JSON text, such as `delegate_task`'s `target` or `schedule_task`'s `schedule`, as they already did for the same argument sent as an object. Before, the key was dropped and the call ran without it.
+- A refused argument now comes with a hint: where its key belongs (`"model" belongs inside "target".`), or the close name the agent likely meant (`Did you mean "target.model" instead of "target.modl"?`). When unknown keys sit in different objects, the message lists the keys each object accepts.
+- A call to a linked environment refuses a nested argument that machine's version does not take, even when the caller marked it as safe to leave out. Only a whole top-level argument is left out.
+- `delegate_task` describes a workflow participant's `targets`, `differentDriverFrom` and target `environmentId` in its schema, so agents see those rules.
+
+## 2026-12-14 — Scheduled runs skipped for memory
+
+- When memory has refused every scheduled run on a machine for an hour, **Needs you** now says so under **System items**, with the process that holds the most memory and its size, on web, desktop and mobile. It clears once a scheduled run starts there. Agents see the same notice in `list_scheduled_tasks`, and the server logs one warning per streak.
+
+## 2026-12-14 — System items in narrow windows
+
+- **System items** (expired sign-ins, MCP sign-ins, usage holds, Manual steps and machines short of memory) now appear at the top of the thread list when the chat is too narrow for the Details column and on pages other than a thread, as waiting threads already did. Before, they showed only in the docked **Needs you** box.
+
+## 2026-12-14 — The commit hook's context budget check tests what is being committed
+
+- Maintainers: a commit that changes the agent-context budget's text, its recorded values or its test now runs `AgentContextBudget.test.ts`, and the hook refuses the commit and names the files when any of them has edits left unstaged. The test reads the working tree, so before this it could pass on edits the commit did not hold, and the landing failed minutes later.
+- The hook's tests run the real hook through `git commit` on Windows too.
+
+## 2026-12-14 — Landings renumber the fork's own migrations
+
+- Maintainers: when two branches add the same CodeShip migration number, the later landing renumbers its migration after main's and goes on, as it already did for upstream migrations. It also updates the paths to the moved migration and the test stop points the branch added for it; when one still names the old number, the landing stops instead.
+
+## 2026-12-14 — Long resumes no longer fail the turn
+
+- On a busy machine, reloading a long chat's history could take longer than the idle timeout. CodeShip then closed the provider session, and the turn failed with "The provider could not start this turn." CodeShip now keeps the session open until the reload finishes.
+
+## 2026-12-14 — Scheduled checks keep running while accounts are out of usage
+
+- A scheduled task with **Check before running** now runs its check even when every account it could use is out of usage, since the check needs no model. **Run history** shows what the check found, and the run is skipped for usage only when the check finds work. Check-only tasks, such as a canary that records each run, no longer leave hours without a record while a machine is limited.
+- A **One machine** task whose machine claimed a time and then skipped it for memory or usage after the check leaves that time to the next machine in its order.
+
+## 2026-12-14 — Fast tool calls run one after another no longer trip the loop guard
+
+- When Antigravity or Codex runs a step's tool calls one after another and they fail within milliseconds, the calls still count as one attempt, so the loop guard no longer stops a healthy run before the model sees a single result. Three real retry steps that hit the same error still stop it, whether or not the model writes anything between them.
+
+## 2026-12-14 — Servers report the commit they run
+
+- `t3_environment_read` and the server's `server-runtime.json` now show the `main` commit a server was built from (`serverCommitSha`), whether the build has changes beyond it (`buildDirty`), and its `gitVersion`, so you can tell whether a machine already runs a fix.
+
+## 2026-12-14 — Automatic settlement keeps chats with unlanded work in other repositories
+
+- A chat that committed to or pushed a branch in another repository stays active, and is not parked, until that branch's work reaches the repository's default branch, a pull request ends at its latest commit, or you delete the branch. Before, only the chat's own worktree was checked.
+
+## 2026-12-14 — The ship skill confirms a queued worktree release with `release-queue`
+
+- The ship skill's release step now has agents confirm a queued worktree release with `t3 thread release-queue --json`. It used to send them to look for a request file, but the server keeps release requests in its database.
+
+## 2026-12-14 — Link IPv4-only machines over Tailscale
+
+- Linked environments can use a machine's MagicDNS name in both directions, even when Tailscale Serve is off and the server listens only on IPv4.
+
+## 2026-12-14 — Upstream sync tests pass on a loaded machine
+
+- Maintainers: the upstream sync tests start fewer processes, and the slowest of them takes about half as long, so they no longer time out on a busy machine and fail landings that have nothing to do with them. A sync run that renews its own lease no longer fetches that lease back from origin first.
+
+## 2026-12-14 — A landing on a Windows PC no longer counts sleep as failure time
+
+- A landing started on a Windows PC that then sleeps keeps waiting when the PC wakes, even if the network is not back yet. Before, the hours asleep counted toward the ten minutes after which a lander gives up on an unreachable origin, as they once did on a Mac.
+- A landing waiting in the queue through a night asleep, on a Mac or a Windows PC, keeps waiting when the machine wakes. Before, sleeping past the three hours a wait may see nothing move ended it at the first look after waking.
+- Time limits on a landing's fetches and pushes, and the wait before it takes over an abandoned lease, also leave out a Windows PC's sleep.
+- `check:changed` gives test groups that failed while a Windows PC slept their one retry, as it already did on a Mac. A time sync that moves the computer's clock no longer looks like a sleep.
+
+## 2026-12-14 — Windows stall diagnostics guard catches more broken wirings
+
+- For people who work on T3.CodeShip: the workflow test that keeps the Windows stall sampler and diagnostics in every Windows test job of the changed-files and full-suite workflows now also fails when anything else in the job names the stall report script (a step running it early would stop sampling before the tests) and when a matrix axis multiplies a job under one name. Outside the step that starts the sampler, a job's expressions may read only named `github` properties other than the token, and no secrets, so forms that carry the whole context, such as `toJSON(github)`, fail it too.
+
+## 2026-12-14 — Windows stalled process starts
+
+- Fixed Git and other commands on Windows being reported as timed out when Windows was slow to start them but the start then succeeded. This also covers commands that were waiting in line behind a stalled start. If a start stays stuck for more than a minute after the command's time limit, the command is still reported as timed out. Each start that takes longer than a second is now logged with how long it took.
+
+## 2026-12-14 — Full Windows suite jobs report the runner's early stall window
+
+- For people who work on T3.CodeShip: the full Windows suite that runs after each push to `main` (eight server shards, Web and Other packages) now samples the runner's busiest processes, disk and clock gaps from right after checkout, as the changed-files Windows check already did. At the end of every job, whether its tests passed or failed, it prints the samples from job minutes 3 to 10, where the recurring stall falls, with the boot time, Defender status and scheduled tasks. A stall later in the job is sampled but not yet printed. The diagnostics never change a job's result, and a workflow test fails when a Windows job of either workflow loses them.
+
+## 2026-12-14 — Workflow participants keep review rules and no longer wait on skipped peers
+
+- A `delegate_task` whose workflow participant declares `role: "review"` is now a review even when the call leaves `role` out. It counts toward the three review rounds, cannot be started by a reviewer, and is pinned and recorded like any other review.
+- A workflow participant delegated without a target from an Auto parent that has already settled on a model now uses Auto routing, so the participant's own targets decide its provider.
+- A participant whose `differentDriverFrom` names a `maySkip` participant, or one whose task failed, was cancelled or was interrupted, no longer waits forever for it. Whichever of the two takes its seat later still has to use a different provider: Auto leaves the other's provider out and says why when nothing else fits, and a target that names that provider, or a linked environment that offers it, is refused as `Workflow refusal [independence]`.
+
+## 2026-12-14 — Workflow refusals say why
+
+- A `delegate_task` that a workflow refuses now names the reason in its message, such as `Workflow refusal [participant_taken]` or `Workflow refusal [target_mismatch]`. When the participant is unknown, its role differs, or it is already taken, the message also lists the declared participants and the tasks that already hold the workflow's participants. A target mismatch names each target the chosen provider, model or options fail.
+- Unknown, already taken and wrong-role participants are refused before the task's worktree, review checkout or Auto route is prepared, and before a linked environment is contacted. These refusals now use the `invalid_request` code.
+- A task delegated to a named model in another environment no longer reports only "Unable to record the delegated task." when its workflow refuses it: the message now includes the reason.
+- Auto no longer says it has "no eligible provider with verified funding" when the real problem is a workflow refusal, such as a participant that is already taken, unknown, or belongs to a declaration that has finished. It reports the workflow refusal instead.
+- MCP tool analytics record arguments that fail a tool's schema as `invalid_params`, not as a handler exception.
+
+## 2026-12-14 — Worktrees start on a slow network
+
+- A new worktree based on `origin/HEAD` no longer fails when the remote takes too long to say which branch is its default. Worktree setup now uses the default branch your last fetch recorded, as it already did when fetching that branch takes too long. Each time it does, the server log gets a warning naming the remote and the local ref it used. Without such a local record, setup still fails with the timeout message.
+
+## 2026-12-14 — Worktree release accepts finished nested native subagents
+
+- `t3 thread release-worktree` and storage cleanup no longer refuse a checkout with "A thread sharing this checkout has no run to release." when it was shared with a finished native subagent started inside another native subagent, such as a Workflow critic in a brainstorm. Such a subagent releases under its parent's run once it and every native subagent above it have finished.
+- A nested subagent that is still running, or whose parent has a run of its own the subagent did not record, still holds the checkout.
+
+## 2026-12-14 — New worktree threads no longer fail setup while their branch is renamed
+
+- A new worktree thread no longer fails with "Workspace preparation failed during run setup script: Setup script exited with 1." when its setup script ran Git while the thread's generated branch name was being applied. The setup script now starts once the branch has its final name.
+- Branch naming still runs alongside fetch and checkout. When naming takes longer than checkout, the setup script now waits for it.
+
+## 2026-12-13 — Auto supports Claude one-year setup tokens when paid extra usage is off
+
+- Auto can now select Claude one-year setup-token accounts once a recent turn's rate-limit telemetry confirms paid extra usage is policy-disabled (or capped at `$0`), instead of rejecting them as `funding_unverified` because setup tokens lack `get_usage` scope.
+- Workspace funding checks for setup tokens validate the full settings and environment guard (including Bedrock, Vertex, and Foundry) without spawning extra Claude CLI subprocesses, and Auto-funded turns stop immediately if paid overage turns on mid-turn.
+- Regular Claude sign-ins with a `$0` monthly spend cap (and `spend` disabled) are also recognized as included quota.
+
+## 2026-12-13 — A new look for CodeShip and clearer provider limits
+
+- Start a thread under a new sailing illustration. The two-sail icon, charcoal theme, sidebar and thread details share a quieter look.
+- Hover over or focus **Usage** to compare the remaining limits of multiple providers. An exhausted Claude session no longer hides an available Codex allowance.
+- Open **Release notes** from the sidebar or command palette, even with no conversation open.
+- Switch Work and Fleet pages from a compact menu on narrow screens. Monitoring controls and extension tabs have room of their own.
+- Pasted pairing tokens stay masked on screen.
+
+## 2026-12-13 — More reliable image draft checks
+
+- The browser test for keeping a new draft after an image-only send fails now waits for image preparation and the first send request.
+
+## 2026-12-13 — More accurate failure reports
+
+- Failed background commands appear separately from failed subagents. A command shown in chat and recorded by its runner counts once.
+- Busy days keep a compact record of each failure after the daily detail limit. Updates recover older records where the original evidence is still available and flag gaps where it has expired.
+
+## 2026-12-13 — Long chats can keep working past 1,000 tool calls
+
+- Interactive runs now default to a 10,000-call ceiling and check progress every 1,000 calls, continuing in place when recent settled calls succeeded with distinct inputs. Repeated failures, repetitive polling, and explicit lower limits (including a configured 1,000-call cap) still stop the run.
+- When an interactive run reaches its tool limit, queued messages wait so you can resume the interrupted task first.
+
+## 2026-12-13 — More room for controls on small screens
+
+- On narrow screens, Projects, Scheduled tasks and Usage now give their controls a separate row so you can read the title and reach every action. Project filters fit in two columns on the smallest screens.
+
+## 2026-12-13 — Keep repository counts steady when a linked machine stops answering
+
+- CodeShip remembers a linked machine’s work for up to ten minutes after its last valid report. A restart or a revoked link clears the old counts immediately.
+- Automatic repository limits now wait for a complete set of fresh capacity reports.
+
+## 2026-12-13 — Reliable preview server checks
+
+- Preview server tests now use simulated process IDs consistently, so a matching Windows test worker ID can no longer make a safe test stop fail.
+
+## 2026-12-13 — Keep remote tasks running after an unreadable launch reply
+
+- CodeShip follows the original remote task when a launch reply is unreadable. If it cannot confirm the outcome, it shows a link to the remote thread and leaves the child running.
+- Concurrent retries share one repository slot. Cancelling a task also ends the wait for its next launch attempt.
+
+## 2026-12-13 — Windows command output
+
+- Fixed a hang when a Windows command finished writing output but kept waiting for input.
+
+## 2026-12-12 — Keep chat folders focused on active work
+
+- Web and desktop hide empty folders and show filed history under Settled. Choose a folder in the sidebar filter to find its past chats.
+- Choose **Manage folders** in the sidebar filter to rename or delete a folder even when all its chats have settled. Deleting a folder keeps the chats.
+- Scheduled task groups no longer move chats. Previously auto-filed settled runs leave their folders unless you moved them.
+
+## 2026-12-12 — Child chats start folded on web and desktop
+
+- Expand a chat’s agent count to open any descendant. The count summarizes activity and flags failures. Active children whose parent is elsewhere share one expandable row.
+- A saved **Nest child chats** preference still applies. Folding chats leaves them active.
+
+## 2026-12-12 — Auto keeps Claude sign-ins separate
+
+- Claude setup tokens no longer inherit the account, workspace, reset credits or synced skills of a browser login in the same folder.
+- Auto records why it skipped other accounts separately from the selected account’s funding check.
+- This version can open runs when a newer linked server sends unfamiliar routing details. Auto stops after 32 refusals to avoid retrying accounts that already declined the turn.
+
+## 2026-12-12 — More reliable Auto model selection and recovery
+
+- Auto skips Gemini models that share an exhausted Antigravity allowance and keeps models with separate quota available.
+- Automatic recovery sends a continuation prompt when a provider needs one.
+- Auto gives Codex time to verify the active account before starting a turn.
+
+## 2026-12-12 — Auto can use Claude’s streamed usage readings
+
+- Auto can compare Claude’s five-hour and weekly allowances without waiting for a usage check that a setup token can’t provide.
+- Weekly readings stay useful after ten minutes. Auto allows less room as a reading ages and stops using it at reset.
+- CodeShip keeps usage readings across a restart when it can verify the same login. Separate Claude setup tokens keep separate allowances.
+
+## 2026-12-12 — Sign-in guidance when Auto skips an account
+
+- Auto explains how to verify a plan when a shared ChatGPT connection lacks a workspace ID or a Claude setup token leaves extra usage unverified.
+
+## 2026-12-12 — Find recurring automation problems
+
+- The Needs you panel groups unresolved agent runs by cause after two Chat Doctor passes or six hours. Expand a row to open the affected chats. These reports leave the decision count unchanged.
+
+## 2026-12-12 — Capacity replay includes recent landings
+
+- Repository capacity replay now counts successful landings from both versions of the landing journal. Only local records with phase data contribute to the recheck rate.
+
+## 2026-12-12 — Keep related agent chats together
+
+- Launch tools accept a shared work key, a kind and a round. A child chat inherits its parent’s work key by default. Scheduled runs carry the task’s identity.
+- Existing active chats gain a key when a parent, task, linked issue, pull request or title identifies the work.
+
+## 2026-12-12 — Steadier cleanup in the Windows Claude account test
+
+- The Claude account isolation test can retry cleanup if Windows briefly locks either temporary folder.
+
+## 2026-12-12 — One usage row per Claude setup token
+
+- Usage counts a Claude setup token shared across machines once, even when the machines use different account names or omit the email. The weekly total uses the latest reading.
+
+## 2026-12-12 — Queued Codex messages
+
+- Fixed a race that could leave a finished Codex turn marked as running and block the next queued message.
+
+## 2026-12-12 — Worktree delegation from No project
+
+- When a delegated task requests a worktree in a project that cannot provide one, CodeShip asks for the repository's `target.projectId` before creating the child chat.
+
+## 2026-12-12 — Check failure capture without filing test incidents
+
+- Run `t3 report-failure --audit` to check five capture paths in memory and compare recent failed operations with local receipts. The audit returns counts and pass results without changing the app database.
+
+## 2026-12-12 — Failure counts during a burst
+
+- Added a regression test that checks every failure is counted once when a daily limit sends later attempts to overflow. It also checks that a new day or a different error code starts with full detail.
+
+## 2026-12-12 — Lighter file previews
+
+- Office, archive, image and large text previews load less code before they show a file, and start faster, most noticeably on slow or busy machines.
+
+## 2026-12-12 — New chats start while an automatic update waits
+
+- Your first message in a new chat can start while CodeShip waits for other chats to finish before an automatic update. You no longer need to click **Send now**.
+
+## 2026-12-12 — Check database upgrades across gaps in migration history
+
+- Compatibility checks now recreate the previous version’s database even when a lower-numbered migration ships later.
+
+## 2026-12-12 — Check a shared task on linked machines
+
+- Run `t3 environment task-status <task-id> --peer <environment-id>` to check when a shared task last ran or skipped. Repeat `--peer` for more machines. The JSON output distinguishes a missing task from a machine that could not answer.
+
+## 2026-12-12 — Linked tasks report the selected model options
+
+- Delegating to another machine now shows the options selected there, including reasoning effort. Retried requests return the same selection.
+
+## 2026-12-12 — Keep a local record of failed attempts
+
+- Failed turns and required operations remain visible after a retry succeeds. Ordinary nonzero command exits stay out of the incident queue.
+- Use `t3 report-failure --summary` to see daily counts. The new `t3 failure-receipts` command returns a bounded page of redacted records for incident review.
+
+## 2026-12-12 — Faster previews for long Word documents
+
+- Long Word documents open with less processing while keeping their lists, styles and section settings.
+
+## 2026-12-12 — Scheduled maintenance uses Auto
+
+- Scheduled maintenance can use any eligible provider with available quota. Weekly upstream sync requests deep reasoning. Schedules and spending limits stay the same.
+
+## 2026-12-12 — Check which machines can read ThreadPage
+
+- Manual steps shows failed reads by machine alongside your list and flags stale results. A refused token links to the affected machine’s settings.
+
+## 2026-12-12 — Distinguish model option refusals
+
+- Incident reports distinguish a provider rejecting an advertised option from a request for an unavailable option. Reports without catalog evidence keep their original grouping.
+
+## 2026-12-12 — Lint from a package directory
+
+- Contributors can run lint from a package directory and get the same CodeShip rules as at the repository root.
+
+## 2026-12-12 — Pinned checkout tests on macOS
+
+- The test for installing dependencies at a pinned commit now works when the temporary folder is reached through a symbolic link.
+
+## 2026-12-12 — Command launchers no longer depend on startup order
+
+- Maintenance for macOS and Linux: each part of the server that runs commands now takes the process launcher set up for it, never the one another part set up first. Windows still shares one command worker (AB#12256).
+- Maintenance: two tests of command time limits no longer fail when a Windows test machine starts a process slowly (AB#12494).
+- Maintenance: the test that keeps background Git apart from user Git waits for every start, so checks on a Mac no longer fail on a slow lookup (AB#11657).
+
+## 2026-12-12 — Queued prompts can switch accounts when usage runs out
+
+- With switch-and-resume enabled, CodeShip checks account availability again when a prompt reaches the front of the queue, including after a wait for a repository slot. If every eligible account is full, the prompt stays queued.
+
+## 2026-12-12 — Recognize quoted model option refusals
+
+- Delegated launches now recognize the provider's quoted option error. Codex, Claude and ACP report whether the catalog offered a refused effort when they can verify it.
+
+## 2026-12-12 — Scheduled tasks keep their place when a repository is busy
+
+- When a repository fills up, a waiting scheduled task keeps its place across retries. A recurring task can no longer take the last slot ahead of an older recovery check on the same server. Other repositories continue to run independently.
+
+## 2026-12-12 — Check scheduled tasks at a glance
+
+- On web and desktop, Scheduled tasks and the Scheduled sidebar show each task’s health, last successful run and ten recent outcomes. Expand a healthy group to inspect its tasks.
+- Fixed-time tasks appear as Late when they are over a minute overdue and no check or run is in progress. Linked machines show health as of their last successful update.
+
+## 2026-12-12 — Keep each retry's original failure
+
+- Failure reports preserve the original cause when a provider updates the same turn during a retry. Replaying a report after recovery keeps the same incident fingerprint.
+
+## 2026-12-12 — Report feedback about shared task checks
+
+- `t3 feedback` now accepts `t3 environment task-status` as a subject.
+
+## 2026-12-12 — Read 1Password secrets without desktop prompts on macOS and Windows
+
+- Choose **Service account** in **Settings → Secrets** to read a dedicated vault while the 1Password app is locked. Existing desktop connections keep their approval settings.
+- If Claude cannot read its API credits key, CodeShip shows recovery steps for your selected 1Password sign-in method. Your subscription stays available.
+- If a voice key is unreadable, CodeShip points you to **Settings → Voice** and confirms that no audio was sent.
+
+## 2026-12-12 — More time for active worktree setup
+
+- Delegates pinned to a commit can start after a long setup that keeps reporting progress. The wait stops after 10 minutes of silence or 30 minutes overall.
+
+## 2026-12-11 — Recheck funding when Auto switches accounts
+
+- Auto checks that the chosen account, model and workspace still have included capacity when a turn starts, including after a retry or handoff. If funding cannot be verified, the turn waits or reports why it could not start.
+- Automatic retries and background writing skip Gemini API-key and Agent Platform accounts. Paid Claude extra usage no longer counts as available plan capacity.
+- Auto keeps the task’s model requirements when you edit or resume a queued message, switch accounts or change workspaces. If CodeShip cannot verify a switch, it leaves the current turn and queued message in place.
+
+## 2026-12-11 — Scheduled Auto routing and quota diagnostics
+
+- Auto can use verified Codex subscriptions when Codex reports its built-in ChatGPT backend URL. Scheduled quota skips record why Auto excluded each account.
+
+## 2026-12-11 — Auto rechecks alternate accounts
+
+- Auto rechecks stale provider status before routing work. If an account refuses before receiving the prompt, a recovered alternate can take the retry after Auto verifies its funding.
+
+## 2026-12-11 — Confirm billing before using Claude API credits
+
+- Existing and new accounts need a local billing confirmation in Usage before CodeShip can use API credits. Check the key, promotional balance and payment settings in Anthropic Console first.
+- If your key expires before the grant ends, you can confirm billing for the replacement key against the same grant.
+- Try again releases plan holds only. Check API credit is a separate, potentially billable action in chat and Usage. A reported charge disables credit use until you review the account and explicitly lift the stop.
+
+## 2026-12-11 — Keep completed Claude work when a grant reaches its limit
+
+- CodeShip keeps a successful answer and blocks the next call at the grant limit. Background requests and credit checks with missing prices are priced again when rates return. Missing token counts still stop the account.
+- Usage now counts reported tokens as soon as a background request or credit check finishes, even when the request fails. Correcting a grant date preserves token counts that are still waiting for prices.
+
+## 2026-12-11 — Delegated Codex tasks recover from workspace routing outages
+
+- Codex retries temporary workspace routing failures and can resume delegated work after a longer outage. The child's chat shows the scheduled retry time, and Stop cancels the retry. If recovery runs out, the parent gets the failure and the run ID it can use to resume the child.
+
+## 2026-12-11 — Start delegated reviews at the requested commit
+
+- Pass a full commit SHA with worktree isolation to start a delegate at that revision, including in another project or on a linked machine. Pinned delegates wait up to 10 minutes for setup. A timeout leaves the setup action running.
+
+## 2026-12-11 — Delegated reviews follow the target checkout
+
+- Reviews can name another local checkout and its commit. Follow-up rounds check that checkout, and shared reviewers can record a verdict for the commit they reviewed.
+
+## 2026-12-11 — Safer automatic recovery
+
+- CodeShip limits automatic recovery to one retry per request. When switching providers, it starts a fresh session with a short summary and leaves the raw transcript behind.
+- When allowance runs low, unattended retries wait. Chats you started remain eligible.
+
+## 2026-12-11 — Timed tasks respect chat account limits
+
+- When a timed task continues a chat whose account is out of usage, it can use an eligible fallback account with room. If all eligible accounts are limited and a reset is known, the task skips that occurrence and shows the reset in run history. Interval schedules keep their usual cadence.
+
+## 2026-12-11 — Landing checks get CPU priority on managed Linux servers
+
+- Checks holding the landing turn get more CPU time under contention. Landing metrics compare weighted and unweighted checks and flag days when the median slows down.
+
+## 2026-12-11 — Manual-step review usage
+
+- Provider usage from manual-step reviews and repeat reviews is now attributed to the request that triggered the model call.
+
+## 2026-12-11 — Repository slots on offline machines
+
+- When a linked machine misses a capacity check, its repository slots are parked if its last successful answer is at least ten minutes old. This can happen on the first missed check. New work can use the slots. Capacity reports and refusals show parked threads and the age of the answer. Returning work counts again and keeps running even if the repository temporarily exceeds its limit.
+
+## 2026-12-11 — Linked environments explain why a peer call failed
+
+- Linked environments report an offline relay and tell you to bring the machine or app back online. Peer tools distinguish handshake failures, malformed replies, invalid tool results, and confirmed version differences. Handshake errors explain when the tool was never sent.
+
+## 2026-12-11 — Queued messages resume after provider failures
+
+- Chat messages, pull request updates, and delegated completions keep their queue order. After a lost connection or provider overload, automatic recovery retries the failed turn before starting queued work.
+
+## 2026-12-11 — Quota-aware Auto honors routing tiers
+
+- Auto prefers the requested capability tier for new work when an eligible model has room.
+  If that tier is unavailable, Auto can use another tier that meets the requested minimum.
+
+## 2026-12-11 — Review threads can run landing and check tests
+
+- Review threads can run tests for the landing and changed-files scripts through the managed command runner and keep their verification receipts.
+- Commands that reference protected scripts require an implementation thread unless every step is a focused test or an allowed read-only command.
+
+## 2026-12-11 — Loop guard distinguishes tool inputs
+
+- The run loop guard counts failures separately for different tool inputs, such as searches in different folders or lookups for different issues. It can still stop a run that alternates between the same failed calls or repeatedly fails when the provider omits the input.
+
+## 2026-12-11 — Scheduled Auto tasks respect vendor exclusions
+
+- Scheduled tasks on Auto now skip a run when no eligible provider remains after applying vendor exclusions. A task can still use another model on a provider that offers several vendors. If an eligible account is out of usage, the existing reset and retry rules still apply.
+
+## 2026-12-11 — Idle interval tasks run less often
+
+- Interval tasks that confirm there is no work can wait longer between runs, up to two hours. Finding work or choosing **Run now** restores the regular interval.
+
+## 2026-12-11 — Chats that changed nothing can settle
+
+- A chat whose worktree is clean and still holds exactly the files it started with now settles without a check or test receipt, since there is no work to verify. Scheduled runs that look around and find nothing to do no longer stay active in the sidebar.
+- When the settle gate refuses a chat, it now lists the `t3_command_run` receipts it saw and says why none of them counted, so the agent knows which check to run.
+
+## 2026-12-11 — Quota-aware follow-ups for weekly upstream sync
+
+- The weekly upstream sync uses quota-aware Auto when it starts a follow-up chat, so it can select an account with available usage.
+
+## 2026-12-11 — Windows CI stall diagnostics
+
+- Windows landing checks report the job minute of unusually slow tests with recorded timings and show process activity around those delays.
+
+## 2026-12-11 — Windows review test cleanup
+
+- Every scoped checkpoint replay test workspace retries briefly when Windows reports its directory busy during cleanup and tolerates a directory that is already gone.
+- The assignment-isolated Claude review tests release their services before removing the temporary workspace.
+
+## 2026-12-11 — Compare hosted Windows checks with local replays
+
+- Maintainers can measure Windows check times and compare results on the same public commits
+  without uploading a branch or starting another Actions run.
+
+## 2026-12-11 — Git timeouts during workspace recovery
+
+- Workspace recovery retries Git reads once after a timeout. If Git still times out while recovering a missing folder, the terminal reports the timeout and asks you to retry. An existing folder still opens so you can inspect it.
+
+## 2026-12-10 — Auto can choose an account for branch names and background text
+
+- In Settings → Providers & models → Models, choose Auto for titles, source-control writing or review guides. CodeShip uses the workspace’s cached provider availability and allowances to choose an eligible account and model before sending the request.
+- When an account refuses a background request because its allowance ran out, CodeShip can retry on another eligible account. An available credit balance on the account that just refused the call can no longer send the same request straight back to it.
+
+## 2026-12-10 — Storage cleanup removes large checkpoint backlogs in bounded steps
+
+- Storage cleanup deletes a deleted thread's checkpoint refs in batches of 1,000 instead of one transaction per repository. A repository with tens of thousands of leftover checkpoints no longer times out on every sweep: each batch keeps its progress, and the next sweep continues from where a failed one stopped. Symbolic checkpoint refs are still removed without touching their targets, and refs outside the deleted threads' checkpoints stay untouched.
+
+## 2026-12-10 — A landing whose local check fails cancels its GitHub Windows run
+
+- Maintainers: when the local check before the queue, or the one under the turn, fails, the landing now cancels the `windows-check-fork.yml` run it dispatched instead of only ceasing to wait, so the Windows runners go free for other landings. A run GitHub has not listed yet is looked for up to two minutes. A cancel GitHub refuses is logged and never changes the landing's result; a run that already finished, a push run of `main`, and another lander's run are never cancelled.
+
+## 2026-12-10 — Landing checks fail fast outside the turn and run directly affected tests first
+
+- Maintainers: `scripts/check-changed.ts` now separates fail-fast mode (`CHECK_CHANGED_FAIL_FAST=1`) from `T3_LANDING_TURN` so pre-wait and speculative landing checks stop remaining test groups and slow steps at the first test failure while static checks still finish and slot priority stays with the turn holder. `CHECK_CHANGED_FAIL_FAST` is stripped from spawned step and test environments, and landing records in `t3-landing/landings.jsonl` record `checkMode`.
+- Maintainers: `scripts/check-changed.ts` and `scripts/lib/cached-tests.ts` now run `node --test` suites before the Vitest step and move server test groups holding an edited test, an adjacent test, or a test referencing an edited file by non-module relative path or `@test-input` to the front of their balanced server chain without changing group membership, chain loads, or cache keys.
+
+## 2026-12-10 — One Limits row per Claude subscription
+
+- **Usage → Limits** counts a Claude subscription once across machines, including when a machine reports usage without an email address.
+
+## 2026-12-10 — A full machine sends delegated work to a free linked machine instead of refusing it
+
+- `delegate_task` now picks a machine before this machine's seats and repository cap are checked, as new worktree threads already did. A full machine no longer refuses work a linked machine with free seats can run, and a task you send to a named machine is never refused by this machine's seats.
+- Machines with healthy memory are ranked by a free implementation seat first, then by free landing checkouts, how many seats are taken, and CPU load. A linked machine with every seat taken is skipped. Windows machines are ranked by their measured CPU use instead of counting as idle.
+- A chat's work that is not pushed yet no longer keeps its delegations here: when a linked machine wins, the chat's own branch is pushed so that machine can start from it. Work on a default branch or a detached HEAD, a branch whose push would land on a default branch, or a push that fails, still starts here.
+- A delegate with no role, the general role, or a role whose model is set in Settings, can now go to a linked machine, which picks that role's model from its own settings. A child of an implementation chat still starts on that chat's machine unless it is short of memory, and a task you asked for yourself still starts here.
+
+## 2026-12-10 — Check again after a lost desktop installer
+
+- When the downloaded desktop installer goes missing, the update button in the sidebar and Settings now offers Check again instead of disappearing.
+- A download the updater reports without an installer file now shows as a failed download you can retry, instead of an update that says it is ready but cannot install.
+
+## 2026-12-10 — Queued wakes in Auto threads no longer fail with unresolved Auto selection
+
+- Fixed a race in Auto threads where queued delegated-task or background-command wakeups, queued unpinned or edited messages, and internal server wakes inherited `quotaAwareAuto: true` onto the starting run and failed with "Auto could not select a provider: This server could not resolve the Auto selection." Started Auto threads now resolve their run selection cleanly while keeping Auto enabled on the thread, preserve queued Auto reroutes while Auto remains on, and strip stale Auto routing when the user manually pins a model.
+
+## 2026-12-10 — Landing checkouts respect Git worktree locks
+
+- Landing cleanup preserves unrelated worktree registrations and locked legacy checkouts. Landings can use another warm slot when the preferred checkout is locked.
+- Warm checkouts can recover after file checkout is interrupted. A pre-turn check reports the paths and reasons when all warm slots are Git-locked. Existing locks marked `initializing` are preserved because users can set the same reason.
+
+## 2026-12-10 — Landing checks skip an unchanged install and report cache hits
+
+- Maintainers: a landing's warm checkout stamps the install it holds (every `package.json`, the lockfile, workspace and settings files, patches, local tarballs, the files of `file:` directory dependencies, the install command and the Node version). A check in a reused checkout with the same stamp skips `vp i`, and a reset that prunes a `node_modules` drops the stamp; if that check then fails, the landing installs in full and checks once more, so a skipped install never fails a landing.
+- Maintainers: the check under the turn first tries the warm checkout its pre-wait check used, which holds that commit's install and caches.
+- Maintainers: each landing record counts the installs its checks ran or skipped and, when `check:changed`'s metrics file reports them as `testCache: { hits, misses }`, the test groups it replayed from cache or ran. `node scripts/landing-metrics.ts` shows both per day with their rates.
+
+## 2026-12-10 — Cancelled landings no longer leave locked overflow checkouts registered
+
+- A landing cancelled while Git was still creating its temporary overflow checkout left that checkout registered and locked, and `git worktree prune` skips locked entries, so `git worktree list` kept growing. Removing an overflow checkout now unlocks that checkout's own registration, however far Git got, so the prune that follows deletes it. Other worktrees' locks are untouched, a checkout someone moved elsewhere keeps its lock, and a cleanup that cannot ask Git keeps the checkout marked so the next landing retries it.
+
+## 2026-12-10 — Changes waiting to land no longer refuse new starts
+
+- Two finished changes waiting to land no longer refuse an implementation start with `landing_buffer_full`: one stale pull request could stop every agent start in its repository. The landing backlog no longer blocks a start; the existing machine and repository capacity gates and red checks on main still apply. A reviewer's or drain schedule's send still passes red checks on main when its chat has a change under way, ready or sent back for rework.
+- A change counts as waiting to land only when it is ready and not landed yet: an open, non-draft pull request not blocked by requested changes, a missing required review, failing or still-running checks, conflicts or a required rebase, or a review round in which every reviewer recorded an approval and whose change no merged pull request or successful landing turn has landed since. Since the landing script lands the checkout it runs in, a landing counts only as a command task (`t3_command_run`) started in the chat's own checkout (its project's root when it has none): a provider's own shell records neither where nor when a command started, so a landing run there proves nothing and its change stays counted until its chat settles. A delegated chat lands through the chats above it only from a checkout of its own, and their landings count only as a landing command started in the delegated chat's own checkout (paths compared with their case). Their landings of their own branch and merges do not prove the change landed, so it stays counted until its chat settles. A review still running (including a newer round after an approval), asking for changes or ending without a verdict, an approval beside another reviewer's veto in the same round (a reviewer that failed or was interrupted vetoes until the retry that replaces it answers), a draft, a conflicting pull request, a red pull request, a chat a landing command landed but not settled yet and a reviewer's own chat are no longer counted.
+- A chat with an open pull request waits on that pull request, not on a review beside it, and a pull request merged as recorded on any chat, deleted ones included, or found not up for merge by a later sync on a chat that is still synced, no longer counts as ready on another; the last sync of a deleted, archived or settled chat, or of a dismissed link, does not hold back a copy still synced, copies are matched by the pull request's canonical identity, so one server's links agree however they spell its host, and a link that does not match the pull request link format in every field, the dates of a synced link and its merge date included, proves neither a merge nor a block; a chat whose own link does not (a JSON `null` included), or whose review date does not parse, is passed over, while a merge its other links record still counts. A merge recorded at the instant of an approval landed it, and a merge recorded on any chat lands the earlier reviews of every chat linking that pull request, one whose own link has not synced yet included; a stale open copy of a merged pull request no longer hides a later review. A stack pull request a chat dismissed lands its reviews only when its own copy saw the merge, dated by the earliest record of that merge, so a later merge elsewhere or a late sync no longer lands a review that came after it. A landing counts only for a successful command that runs nothing but `node .github/scripts/landing-turn.cjs land` (or `land-rebased`) with plain or literally quoted arguments and output redirections, directly or as the one quoted script, with no quotes inside it, of a plain one-line `bash -c` or `pwsh -Command` wrapper: any other shell syntax could move, end or mask the landing in bash or PowerShell, so such a command proves nothing and its change stays counted until its chat settles. A landing command is dated by when it started, so a review finished while it ran still counts, and it stays proven after the command runner prunes its record; a parent chat's landing record that cannot be read proves nothing and holds up no other chat; a landing between the reviewers of one round leaves that round's veto standing. A review is dated by when it finished.
+- A pull request now records when it became ready to land, so one linked long ago as a draft does not jump ahead; one already ready keeps the age it was linked with, and one that another chat's copy found blocked is ready only since it was found up for merge again, even after that copy recovers, since each link now remembers when it was last found blocked, and never from a pass recorded before that block. Sends held for a full repository start the change that has been ready longest first, ahead of older sends, since landing it frees a seat. A delegated chat's ready change moves the chat it lands through ahead when it works from a checkout of its own, or its own send when that chat has none waiting or cannot start, the reviewer's send that lands it starts ahead of that chat's other sends, and a chat, pull request link, reviewer or command record that cannot be read no longer holds up the line; a chat with an unreadable reviewer record, or one that parses but is no reviewer record, is passed over, so a veto that cannot be read approves nothing. Checking for changes under way still scans the chats that link any pull request, but decodes only the links with the same pull request numbers and then compares their canonical identities, so it stays quick with many chats.
+
+## 2026-12-10 — A chat whose worktree folder is gone no longer settles with unlanded work
+
+- Automatic settling no longer treats a chat whose worktree folder was removed as finished on sight. It checks the chat's branch in the project's repository, first locally and then on the remote. A branch that reached the default branch, or whose merged pull request ends at the branch tip (a squash merge), settles as before. Work that has not landed is parked, with its tip kept under a private ref, so it stays recoverable and holds no slot. A check that fails is retried a few times and then left open with one logged finding; it is never counted as landed.
+
+## 2026-12-10 — A locked 1Password no longer disables accounts that can run without its key
+
+- A Claude plan account whose API credits key is a 1Password reference no longer shows **Disabled. Could not read apiKey from its secret provider** while 1Password is locked. It runs on its plan login without spending API credits, and uses the key after you unlock 1Password and click **Refresh** in **Settings → Providers**.
+- An Antigravity account signed in with Google runs the same way when its optional API key cannot be read.
+- Accounts that need the key, such as pay-per-use Claude accounts and Antigravity accounts signed in with a Gemini API key or Agent Platform, still stop until it can be read.
+
+## 2026-12-10 — Scheduled desktop updates install the checked release
+
+- Scheduled desktop updates download and verify the selected installer while chats are still running. A release published during the wait cannot replace it. A missing or changed installer stops the update before the app restarts.
+
+## 2026-12-10 — Worktree recovery respects held releases and retried forks
+
+- Starting a turn no longer recreates a worktree whose release record is held for recovery; the thread stops with a message instead, and the worktree's lock and files stay as they were.
+- Forking a thread whose worktree is waiting to be released now checks that the folder still holds that thread's Git checkout, and refuses the fork when it does not.
+- Retrying a fork whose first attempt went through returns that fork again, even if the source thread's worktree was released in between.
+
+## 2026-12-10 — One guard restores missing worktrees, and never deletes leftover files
+
+- Sending a message, starting a turn, opening a terminal, forking a thread, rolling back to a checkpoint and starting a provider session all check a thread's worktree the same way, and only one recovery runs per worktree at a time. Forking from a thread whose worktree was removed now restores it first instead of failing.
+- A worktree folder that lost its Git checkout but still holds files is moved aside to a hidden `.<name>.codeship-rescue-<n>` folder next to it, never deleted. When three such folders already exist, the thread stops with a clear message instead.
+- Recovery leaves worktrees a person locked alone, keeps CodeShip's own lock, restores a detached checkout at its exact commit, and stops instead of guessing when the last known commit and the pushed branch have diverged. When the restored commit differs from the last one the thread saw, the agent is told so before it continues.
+- A recovery that fails is not retried automatically for the same commit; sending a new message tries once more.
+
+## 2026-12-10 — Worktree cleanup survives a reboot
+
+- CodeShip can release an unchanged worktree after a reboot changes its volume’s device number. This also covers worktrees set up or queued for release before the update. Changes to installed files still keep the worktree in place.
+
+## 2026-12-09 — Antigravity stall watchdog honors `CronExpression` schedules and active foreground tools
+
+- Antigravity's native `schedule` watchdog now parses 5-field `CronExpression` schedules (anchoring recurring ticks to the prompt's last stream progress with bounded jitter and a 2-hour cap), so healthy turns waiting on cron intervals like `*/20 * * * *` no longer abort after 10 minutes with `model_request_stalled`, while unfired crons and abandoned prior-prompt crons still behave as expected.
+- Antigravity's idle-stall watchdog now pauses while a non-`schedule` foreground ACP tool call (such as `t3_thread_wait`, `delegate_task`, or a long `run_command`) is `pending` or `in_progress`, while keeping native `schedule` calls governed by their bounded deadline and daemon commands non-blocking.
+
+## 2026-12-09 — Antigravity thought_level fallback normalization
+
+- Saved scheduled-task, settings, and Auto selections that still specify Antigravity's legacy `thinking_level` option now translate consistently to `thought_level` across routing (including when the named Antigravity account is enabled), descriptor/UI selection builders, delegation, and ACP session configuration/profile confirmation before sending a prompt, while keeping pre-send value validation strict.
+
+## 2026-12-09 — Auto chats now start atomically on an available provider without showing an empty limited thread
+
+- Starting a new chat in Auto mode now selects an eligible provider before committing the thread and its first message together, so chats no longer flash empty with "Send a message to start the conversation." or leave orphaned empty threads when Auto routing fails.
+- Auto-mode threads no longer show the pinned-provider "Every <provider> account is out of usage" banner while another eligible provider can take the next turn.
+- Started Auto threads re-routing to another provider no longer carry the previous provider's option IDs (such as Claude `effort`) as cross-provider requirements.
+- When Auto has no eligible route at launch, the server now returns the Auto unavailability detail instead of a generic "Failed to launch thread" error.
+
+## 2026-12-09 — `orchestrator_capabilities` marks accounts usage-limited from exhausted meters before the first refusal
+
+- `orchestrator_capabilities` now refreshes stale usage readings for runnable accounts (bounded to 5s when `usage: true` is omitted) before computing `usageLimited` and `limitedUntil`, so exhausted weekly meters mark an account limited before a doomed launch is refused.
+- Multi-pool Antigravity accounts whose advertised models are all exhausted now report `usageLimited: true` with the earliest pool reset time and `usage.usageAllowed: false`, and subscription accounts whose provider reports `usageAllowed: false` with no meters are also marked `usageLimited: true`.
+
+## 2026-12-09 — `orchestrator_capabilities` names each model's reasoning option and echoes its search
+
+- Each model option in `orchestrator_capabilities` now carries `role: "reasoning"` when it sets how hard the model thinks (Antigravity's `thought_level`, Pi's `thinking`, Codex's `reasoningEffort`, and the rest), so agents no longer keep their own list of effort option ids. Agent session modes carry `role: "mode"`.
+- A result built with `search` now says so at the top level, so a router can refuse a narrowed listing instead of mistaking it for every model.
+- Pi's Thinking option, and ACP agents that report their reasoning level under the `thinking` category, are now treated as the effort control everywhere: a usage-limit fallback keeps their effort, role-based delegation sets it, and an effort the agent does not offer is refused before the prompt is sent.
+
+## 2026-12-09 — Maintenance: `check-changed.test.ts` cases no longer time out under load
+
+- Maintainers: the fixture cases in `scripts/check-changed.test.ts` that make two to four whole `check:changed` runs shared one 60-second limit, so on a loaded machine they ran at up to 99% of it and failed landings that changed only a `scripts/` file. Each run is now killed and reported after 60 seconds of its own (180 on Windows), the case's limit covers its runs, the file's unit cases keep the usual limit, and a case that makes more runs than its limit covers fails at once and names the fix.
+
+## 2026-12-09 — Use sdk-ts entrypoint for Claude API-credit launches
+
+- Claude runs using included API credits (chats, restricted reviews, and text generation) now send `CLAUDE_CODE_ENTRYPOINT=sdk-ts` instead of `t3-code`, so Anthropic accepts monthly subscriber API credits instead of returning `Credit balance is too low`.
+- A one-time migration clears `Credit balance is too low` exhaustion records that have no grant or charge stop so accounts affected by pre-fix builds recover automatically.
+
+## 2026-12-09 — Keep Claude subscription accounts live when optional API credits keys are locked
+
+- Keep Claude subscription accounts running and authenticated when an optional included API credits key cannot be read from a locked secret provider (such as 1Password), instead of taking the entire Claude account offline.
+- Report unavailable provider snapshots as **Unavailable** with their actual reason across Settings, thread notices, mobile, and `orchestrator_capabilities` rather than mislabeling them as **Disabled**.
+- Show both subscription account status and a dedicated included API credits status line and row in Settings → Providers & models (web and mobile), and distinguish unavailable/locked API credits from expired credits on the Usage page.
+
+## 2026-12-09 — Keep streamed usage meters for Claude setup-token logins
+
+- Claude setup-token and first-party OAuth accounts whose CLI probe omits `apiKeySource` now accept and preserve streamed `rate_limit_event` usage windows instead of being marked `unsupported`, so weekly-exhausted setup-token accounts show live meters instead of falling back to `Held until ...` refusal banners.
+
+## 2026-12-09 — Codex OAuth refresh failures now fail over with a short cooldown
+
+- When a managed Codex ChatGPT session fails to open because OAuth token renewal fails or times out before any agent work starts, T3.CodeShip now classifies the error as a transient refresh failure (`auth_refresh_failed`) instead of leaving the run stranded without failover.
+- Zero-work runs that fail during OAuth refresh automatically fail over to another eligible same-provider account or to the scheduled task's `fallbackModelSelections`, while keeping the account authenticated instead of permanently signing it out.
+- Account routing applies a short 5-minute cooldown to an account after an OAuth refresh failure so consecutive scheduled runs skip the failing account until the transient outage passes.
+
+## 2026-12-09 — Each running subagent takes its own machine seat
+
+- A machine's implementation seats now count every running turn in a landing unit, children included, instead of letting up to three children share their landing chat's seat. A busy machine no longer admits more parallel work than its seats allow.
+- A chat that only waits on a subagent it delegated (a `t3_thread_wait` or `delegate_task` wait, or an idle chat with an active delegate) lends its seat to that subagent, so delegating work does not cost an extra seat. A chat waiting on any other thread keeps its own seat.
+- Idle chats of a landing unit, such as children with unmerged commits, keep only the unit's one seat, so they no longer crowd out the unit's running work.
+- A subagent that takes a seat in its landing chat's unit starts on that chat's machine. Repository slots still count each landing unit once, since only the landing chat lands.
+
+## 2026-12-09 — Settings → Diagnostics answers "Why did it die?"
+
+- The server now records what happened around a crash, a freeze, a process stopped for running out of memory, and many clients disconnecting at once, with how much memory was in use and what kind it was. Diagnostics lists the newest of these for the selected environment. Records stay on the server's machine for up to 7 days and at most 200 MB.
+- Memory details and the checks on individual agent processes need a Linux server.
+
+## 2026-12-09 — A newer release no longer strands a downloaded desktop update
+
+- When the desktop app finds a newer release after it has already downloaded one, the earlier download stays installable until the newer one starts downloading. Before, the earlier download was dropped at once, so an automatic or manual install was refused and the machine could stay on an old build.
+- A refused desktop install now logs why, with the update state, the downloaded and expected versions and any update action already running.
+
+## 2026-12-09 — Surface stopped local Tailscale when a Tailscale-only machine appears offline
+
+- When a saved machine connects only over Tailscale and local desktop Tailscale is stopped, signed out, or not installed, CodeShip now blames this device's Tailscale status instead of reporting the remote machine as plain Offline.
+- Connection diagnostics in Settings > Connections and the chat offline banner now point to starting, signing in to, or installing Tailscale on this device, and the sidebar, Machines popover, and Machines table show the local Tailscale state directly.
+- On web and mobile clients where local Tailscale cannot be probed, connection diagnostics for failed Tailscale-only routes now suggest checking Tailscale on this device first.
+
+## 2026-12-09 — Drains start on an over-admitted repository, and refusals name their gate
+
+- A scheduled drain (landing or review work) is now judged only by this machine's free seats and memory in the default admission mode too, so a repository already over its cap is no longer kept there by refusing the very work that brings it back down, and the drain no longer waits on peer probes.
+- Exempt starts (broken-main fixes and incidents) take their seats at once instead of waiting behind an ordinary start's peer probe, and drains now count them.
+- A refused start says which gate refused it: `repo_capacity_full` failures carry `gateFailure` (`machine_full`, `main_red` or `landing_buffer_full`), a start short of memory fails as `memory_short`, and deferred scheduled runs log the gate.
+
+## 2026-12-09 — A delegation to a named machine is admitted by that machine
+
+- `delegate_task` with `target.environmentId` naming another machine no longer gets refused because this machine's repository seats are full or its memory is short. The named machine decides whether to start the task.
+- If the named machine declines, the refusal now says it came from that machine, not this one.
+
+## 2026-12-09 — Filter non-actionable usage holds and preserve plan refusal retries
+
+- Usage holds and Needs You now omit disabled, unavailable, and signed-out accounts as well as consolidated Claude subscription accounts whose plan still has room or whose `Check API credit` button would be refused (`grantStopped` or earlier-expiring plan capacity).
+- Clicking `Try again` on a consolidated Claude subscription account with an active plan refusal now lifts the plan refusal without running a billable API credit check, and the retry toast only reports `API credit available` when the server actually ran and confirmed an API credit check.
+
+## 2026-12-09 — Prevent thread deadlocks after retiring stalled Antigravity runtimes
+
+- Antigravity turns whose process is retired after answering no longer stay open waiting on background `schedule` tools from the stopped process, so the turn completes cleanly and the next turn starts a fresh runtime.
+- Mid-turn prompt steering in ACP now fails cleanly with a new-turn retry instead of hanging forever if the underlying prompt fails or interrupts before dispatch, and `ProviderTurnControlService.steer` enforces an awake timeout so a hung provider steer can no longer wedge a thread's effect queue in `starting`.
+
+## 2026-12-09 — GitManager tests start fewer processes (AB#11344)
+
+- The server's GitManager tests start git the way the server does, without a holder shell around each command, and their test remotes no longer start `git gc --auto` after every push.
+- The bundled "createPullRequest pushes the branch before opening its PR" test is now eight tests, and each GitManager test fails once it starts more than 300 git processes, so no test nears its 120 s limit on a Mac where every process start is slow.
+
+## 2026-12-09 — Landing records name the step that failed, and metrics show the waits and the time lost
+
+- Every landing that does not land records which step it failed at (a check:changed step such as lint or test, the install, a timeout, the Windows check, a conflict, a lost turn, a refusal or the remote host), with a hash that matches the same failing checks across landings without naming them.
+- `node scripts/landing-metrics.ts` reports p50/p90 of the slot waits, rebase, the Windows wait and the remote phases, the queueing share, and the time lost to every attempt that did not land by status and by failed step. Repeat `--file` to report the whole fleet from each machine's copied records.
+
+## 2026-12-09 — Landing no longer dies with "kill EPERM" on macOS
+
+- A landing that stopped a finished command no longer crashes with a bare `kill EPERM` when that command left an exited, not yet reaped child in a process group of its own. macOS refuses to signal a group of only such processes, and the landing now treats that group as already gone.
+
+## 2026-12-09 — The fork macOS release avoids pools that just missed
+
+- After a hosted macOS pool gives no runner, the next attempt now goes to a pool whose newest outcome is a served job, else one not seen missing, instead of one that missed in the previous run. A pool that served a job hours ago but has missed since is no longer preferred.
+
+## 2026-12-09 — The fork macOS release retries on the pool that last served a job
+
+- When a hosted macOS pool gives no runner, the next attempt now goes to a pool that recently served a job before it rotates to the next one in order. Each miss costs about 15 minutes, so this cuts the waits while hosted capacity is short.
+
+## 2026-12-09 — Move macOS release signing off congested ARM64 runners and add xcode-27 fallback
+
+- Maintainers: **Release (fork) macOS** now routes the isolated `Sign` job onto standard hosted Intel macOS runners (`macos-26-intel` / `macos-15-intel`, falling back to ARM64 pools if both miss) via `release-desktop.yml`'s new `sign_runner` input, and expands the ARM64 pool rotation for `Build` and `Verify` to include `xcode-27` (`macos-26` → `macos-15` → `xcode-27`). This cuts scarce ARM64 runner acquisitions per release from 3 to 2 while keeping `Build`, `Sign`, and `Verify` isolated in separate jobs.
+
+## 2026-12-09 — Zero-work scheduled runs fail over across providers even without a reset time
+
+- When a zero-work scheduled task run hits a provider usage limit that reports no reset time (such as a ChatGPT/Codex sharing limit), recovery now evaluates same-provider failover and the task's saved `fallbackModelSelections` across providers instead of stopping with `no_actionable_reset`.
+- Workspace preparation items (`Preparing workspace`) are no longer counted as completed agent work when checking whether a stopped run did zero work.
+
+## 2026-12-09 — Autonomous starts go to idle laptops instead of the busy server
+
+- Automatic placement compares each machine's taken implementation seats with its own seat limit, so an idle one-seat laptop now wins over a server holding a third of its nine seats. Placement used to divide by landing checkouts, which made the server look emptier.
+- Auto launches and delegates inheriting Auto can now be placed on a linked machine that supports Auto and reports a usable account. The machine they are sent to picks its own account. If that machine has no account it may use for the project, the work starts on this machine instead.
+- A one-machine scheduled task first goes to the online machine with the largest share of its seats free. The project's machine order breaks ties and still decides a contested claim. A machine that does not answer waits behind the ones that do.
+
+## 2026-12-09 — MCP delegation and launch tools now reject explicit null model targets
+
+- `delegate_task` with explicit `target: null` is now rejected before decoding or creating a child thread, instead of silently stripping `null` to `undefined` and falling back to the parent model or Auto.
+- `create_threads` (`threads[i].target: null`), `t3_thread_launch` (`modelSelection: null`), and `schedule_task` (`modelSelection: null`) enforce the same validation while omitted targets and harmless optional `null` fields continue working unchanged.
+
+## 2026-12-09 — A failed remote landing probe refuses instead of landing locally
+
+- Maintainers: when `t3.landingRemoteHost` (or `--remote` / `T3_LANDING_REMOTE_HOST`) is set and the landing host fails its SSH probe, `landing-turn.cjs land` no longer falls back silently to a slow local landing. It exits 1 with `remote-refused`, names the fix (SSH trust, host key, missing node or checkout), and records the reason as `remoteFallback` with no host name. `land --local` lands here on purpose. Unreachable or timed-out hosts get one more probe first.
+- `scripts/landing-metrics.ts` reports, per day, how many landings ran on the landing host, how many were refused, and why.
+- The remote probe and run also find node in `~/.local/bin`.
+
+## 2026-12-09 — Repository slots follow the checkout a chat works in
+
+- A chat now takes its repository slot in the repository its checkout belongs to, not the one its project names. A chat at a project's root counts under every repository it has a command running in, such as one it lands and another it checks, and under its project's repository when it has none. A delegate started from a parent's worktree is checked against the parent's repository.
+- A chat at a project's root that starts a command in another repository, such as its landing or check:changed, must first get a slot there, even while it still lands a different one. When that repository is full, the command is refused with the usual full-repository message instead of running over the limit. Retrying a command that already started gives back its task instead of that refusal, also when two retries arrive at once.
+- A chat in its own worktree keeps its slot in its own repository while it runs a check or landing in another one, so its own repository no longer looks free.
+- A child chat shares its landing chat's slot only when its own checkout belongs to its landing chat's repository, and stays in that unit wherever its commands run. A child working in another checkout leads its own unit there. A child may land a repository its landing chat does not live in, instead of being told to leave the landing to its parent.
+- Threads launched into an existing worktree, threads created next to a parent's worktree, and scheduled runs that start a thread in an existing worktree are checked against the repository they will work in. A scheduled run that continues a thread is checked where that thread already works.
+- A full repository now holds back only its own queued messages. Messages for a worktree of another repository in the same project, or for a clone of the same repository without its upstream remote, are no longer held behind it.
+- A delegate started with the review, research, design, test or general role takes no repository slot. A delegate with no role still takes one. Switching a test or general delegate to implementation gives it a slot again.
+- Chats in clones of one repository that answer to different keys, such as a fork without its upstream remote and a clone of upstream alone, now each count against a repository checked under both keys, on this machine and on linked machines, instead of counting as one.
+- A chat at a project's root keeps its place in a repository for the rest of its turn after its command there ends, so its next command there in the same turn is not refused. Two commands a chat starts at once in another repository are checked one after the other, so they cannot both take its last free slot.
+- A delegate started with `isolation: "worktree"` is checked against its project's own repository, where its new worktree lives, not against its parent's checkout.
+- A chat at a project's root that is switched to implementation, or is woken to start work, is checked in its project's repository, where it works once its older commands end, and in each other repository its turn works in, each against that repository's own limit. A finished change waiting to land counts under the repository it lands in, also when it waits as a ready pull request with no landing running.
+- Starts that are still being admitted count once under every key of their repository, and a start that joins a unit already counted in that repository, such as a wake of a chat that already holds its slot there, holds back no extra seat or slot while it starts. A child sharing its landing chat's seat that moves into another repository still holds back a slot there.
+- A chat at a project's root with a turn running and no command of its own yet stays counted at its root, so a full repository no longer looks free while it works there.
+- A start that works in several clones of one repository, such as a fork without its upstream remote and a clone of upstream alone, holds back one slot there, not one per clone.
+- A child that shares its landing chat's seat is checked against the landing rules of the repository it adds a slot to, while machine capacity checks only the seats it adds. Draining work stays exempt.
+- A ready pull request on a forge served from a host with a port, such as a self-hosted Azure DevOps or Gitea server, now matches its repository and counts as finished work waiting to land.
+- A running chat taking a slot in a second repository waits behind that repository's idle chats like any other start, instead of skipping them because it already holds a slot elsewhere. The same holds for a passive chat switched to implementation.
+- Subagent runs are looked up through an index, so slot counting stays fast with many runs.
+- A chat at a project's root whose command into another repository is refused because the machine ran short of memory while it waited is told memory is short, instead of being told the repository is full.
+- A chat or child that already counts under one key of a repository, such as a fork without its upstream remote, and starts work in a checkout that also answers to the upstream key now waits behind that key's idle chats, instead of being treated as already holding a slot there.
+
+## 2026-12-09 — Auto-settle never-started cancelled agent launches on sweep and `t3_queue` cancel
+
+- Agent-started and scheduled threads whose initial queued run was cancelled before starting (`status: "cancelled"`, `latestRunStartedAt: null`, zero executed runs, zero turn items) now auto-settle with reason `cancelled_before_start` after a 5-minute grace window without triggering unmerged-work holds, releasing their live worktree ownership hold while preserving the recorded worktree path.
+- `t3_queue(action="cancel")` now accepts `settleIfUnstarted` (defaulting to `true` for agent callers, `false` for human UI cancels) to atomically cancel and settle a never-started launched thread under the thread lock, returning `{ sequence, cancelled, settled }`.
+- Human-started drafts and threads that executed at least one run before a later cancellation remain untouched.
+
+## 2026-12-09 — Ship skill no longer auto-settles human-started threads unasked
+
+- Updated `.agents/skills/ship/SKILL.md` so finishing a shipment settles the current thread only when owned disposable worktree release is confirmed (or none remained) and either the user explicitly asked to settle/close it or the thread was started by an agent/automation (`createdBy !== "user"`).
+- Human-started interactive chats now stay active after shipping so you see the final report instead of having it hidden in Settled, and threads whose worktree release failed and stayed retained are not settled prematurely.
+
+## 2026-12-09 — Scheduled Auto runs stop repeating usage-limited accounts
+
+- Scheduled Auto runs now keep usage-limit refusals across occurrences even when a provider rejects before prompt send or reports a stale/missing reset time, falling back to a bounded cooldown and moving to another account or model pool with room.
+- Scheduled Auto tasks (including tasks continuing an existing Auto thread) skip occurrences cleanly as usage-limited when every eligible Auto route is out of usage, even when the next reset time is unknown, and no longer prematurely probe and lift fresh refusals within an hour.
+- Added a per-account gauge (`t3_scheduled_consecutive_limited_starts`) and warning log when consecutive scheduled runs fail with a usage limit.
+
+## 2026-12-09 — SQLite worktree ownership tracking
+
+- Added SQLite worktree ownership tracking (`workspaces`, `worktree_owners`, `worktree_backups`, and `codeship_worktree_owners_v1`) with `BEGIN IMMEDIATE` lifecycle transitions, per-worktree singleflight serialization, boot-epoch crash reconciliation of stale `releasing` rows, live-owner migration backfill, and one-shot legacy release receipt import support (AB#11448).
+
+## 2026-12-09 — Storage cleanup tolerates slow Git on loaded machines
+
+- Releasing a finished worktree no longer fails when Git is slow to report the worktree's admin folder.
+
+## 2026-12-09 — Storage cleanup no longer mistakes a new checkout's index refresh for a Git lock
+
+- Storage cleanup waits for the server's own background index refresh of a newly created worktree before checking `index.lock`, so a just-created checkout is no longer reported as "Git index is locked" while that refresh swaps its index in.
+
+## 2026-12-09 — Tailscale HTTPS routes recover automatically after startup and Tailscale restarts
+
+- When T3.CodeShip starts while Tailscale is stopped, restarting, or temporarily unreachable, it now keeps retrying in the background and adds its Tailscale HTTPS route automatically once Tailscale is back online instead of leaving the machine unreachable until a server restart.
+- Missing Tailscale HTTPS routes (after a Serve reset, a restart race, or another server shutting down cleanly) are now restored automatically while routes held by other live servers or apps are still left untouched, and changes in why a route cannot be added are logged.
+
+## 2026-12-09 — Cut over worktree release tracking to SQLite and remove sidecar receipts
+
+- Cut over `storageCleanup`, `ProviderTurnStartService`, `CheckpointRollbackService`, `restoreMissingWorktree`, `GitVcsDriverCore`, `worktreeRelease`, and CLI `release-worktree` / `release-queue` / `backups` onto `WorktreeOwnershipStore` in SQLite, enabled one-shot startup import of legacy release receipt JSON files on server boot, and deleted `worktreeReleaseReceipt.ts` (AB#11448, AB#11449).
+
+## 2026-12-09 — Worktree release now supports finished provider-native subagents
+
+- `t3 thread release-worktree` and storage cleanup now accept runless provider-native subagent threads (`thread:subagent:*`) that share a checkout once every recorded native subagent run on their parent has finished (including Antigravity native subagents that finish in `idle` with a `completed_at` timestamp).
+- Running, unrecorded, or superseded native subagents continue to hold the checkout safely until complete.
+
+## 2026-12-08 — Preserve Antigravity models during transient empty-catalog responses
+
+- Antigravity now keeps its cached models, learned thinking levels, and Auto runtime mode under a warning status when a session opens with an empty model catalog during a transient Google backend or DNS outage, instead of clearing the model list or locking the account in a false 5-hour usage-limit hold.
+- Fresh Auto chats fail over before sending when an ACP session cannot load its model catalog, pinned chats retry automatically on an extended backoff once the provider's endpoint answers again, and manual model refreshes report an error when zero models are returned.
+
+## 2026-12-08 — Auto mode routes to Antigravity Gemini when Claude and Codex are out of usage
+
+- Auto mode now recognizes Antigravity's `thought_level` reasoning option alongside legacy `thinking_level`, so Gemini Neon models on Antigravity remain eligible for Auto routing and new chats start normally even when Claude, Codex, and Antigravity third-party allowances are exhausted.
+
+## 2026-12-08 — Keep and toggle Auto on started chats, with cross-provider failover
+
+- **Auto** now stays active after a chat starts and can be turned on or off at any time on an already-started chat (web, desktop, and mobile) whenever provider handoff is supported.
+- When a started **Auto** chat hits a usage limit and every account of its current provider is out of plan allowance, T3.CodeShip automatically switches it to another Auto-eligible model or provider with subscription plan allowance (never pay-per-use API credits) and continues where it left off, handing off conversation context when crossing providers.
+- Sending a follow-up message on a started **Auto** chat keeps the current provider while it has plan room and automatically re-routes via quota-aware Auto if its current provider is limited or unavailable.
+
+## 2026-12-08 — Benign search no-match exits and search queries no longer show as failed tools
+
+- Search commands (`rg`, `grep`, `egrep`, `fgrep`, and `git grep`, including pipelines ending in them and `cd <dir> && <search>`) that exit with code `1` and no error output are no longer classified as failed tools in turn folds, command receipts, wire projections, or the run loop guard; exit code `2+` and stderr errors still report as failures.
+- Completed `file_search`, `web_search`, and approval/input request items no longer scan their search pattern or prompt text as tool failure output.
+
+## 2026-12-08 — Scriptable Claude OAuth token CLI and HTTP endpoint
+
+- Added `t3 provider claude-token set --instance <id> [--expires YYYY-MM-DD]` to install or rotate Claude one-year OAuth tokens via stdin through the running server without editing `settings.json`, printing `{"instance":"<id>","status":"installed"|"unchanged"}` with distinct exit codes.
+- Added `t3 provider claude-token status` (and `--json`) to inspect per-instance Claude token status, fingerprint prefix, and expiry without exposing tokens or emails.
+- Added authenticated `providers:manage` HTTP endpoints on `EnvironmentHttpApi` backed by `ServerSettingsService` so token saves serialize cleanly with concurrent settings edits and skip writes when the stored fingerprint already matches.
+
+## 2026-12-08 — Consolidate Claude API credits into existing accounts
+
+- Consolidate Claude monthly API credits into existing Claude subscription accounts with **Use included API credits** enabled by default, automatically migrating legacy separate pay-per-use Claude API credit accounts and their stored keys on startup.
+
+## 2026-12-08 — Runaway demands are recorded against a budget envelope
+
+- A request whose tokens, provider turns, or child chats grow past what earlier requests of its kind used is recorded in `auto_decision_events` for later review. Nothing is stopped or parked.
+
+## 2026-12-08 — Existing-worktree threads keep their branch and recover if removed
+
+- Launching a thread into an existing Git worktree without naming a branch now records the worktree's checked-out branch instead of leaving it blank, so follow-up turns restore the same branch if the checkout is later removed.
+- Threads already bound to a managed worktree with no recorded branch (or a detached HEAD) now recreate the checkout from the project's base commit when missing or left with leftover folders, while still honoring release receipts, read-only guards, and refusing to fabricate unmanaged directories.
+
+## 2026-12-08 — Resolve saved fallbacks across enabled provider accounts and record unresolved fallbacks
+
+- When a saved scheduled-task or settings fallback names a disabled, signed-out, or removed account, CodeShip now searches the same model across other enabled accounts of that provider in failover order instead of dropping the fallback, and translates legacy Antigravity `thinking_level` options to `thought_level`.
+- Scheduled task runs now record any saved fallback that resolves to no eligible account (with its reason) on both started and usage-limited skipped runs, and surface it in run history across web and mobile.
+
+## 2026-12-08 — macOS fork releases resume completed stages across hosted runner images
+
+- Maintainers: when a macOS `Sign` or `Verify` job misses its hosted runner, **Release (fork) macOS** now switches to the alternate ARM64 image (`macos-26` or `macos-15`) and resumes from the verified `desktop-stage-mac-arm64` or `desktop-mac-arm64` artifact while keeping `Build`, `Sign`, and `Verify` isolated in separate jobs. Also fixed legacy `Verify` recovery requiring unused `verify-unpacked`/`verify-scripts` artifacts and fixed rerun attempt detection when GitHub re-mints higher job IDs for carried-forward upstream jobs.
+
+## 2026-12-08 — Expandable Fix chats list in Monitoring
+
+- Monitoring now shows a collapsed **Fix chats** section under **Weak points** on web and mobile that loads on demand when opened.
+- Each row lists the start date, weak point, recorded scope, live status (`Running`, `Waiting on you`, `Settled`, `Chat deleted`, or `Unknown`), an **Open chat** link, and an undoable **Not a fix** action.
+
+## 2026-12-08 — Record Monitoring fix chats
+
+- Monitoring now records each chat started from **Fix root cause** with its weak point, scope, start time, analyzer version, and display snapshot, and exposes them through `monitoring.listFixChats` with live chat status joined on read.
+- Existing `monitoring-fix:` chats are backfilled automatically on startup.
+
+## 2026-12-08 — Compute honest before/after counts for Monitoring fix chats
+
+- Monitoring now provides `monitoring.fixOutcome`, recomputing an excluded 28-day baseline (preceding the clicked window and cut off at earlier fixes) and post-fix counts (chats created after the fix chat settled) on read.
+- Excludes fix chats and their delegated children from both windows, reports unanalyzed/reopened/deleted integrity counts, holds results while in-scope chats are unanalyzed, and flags analyzer version changes.
+
+## 2026-12-08 — Honest before/after verdicts on Monitoring fix chats
+
+- Settled **Fix chats** rows on web and mobile now display a statistically calibrated verdict from live `monitoring.fixOutcome` counts: **Too early** (with an estimated check-due date), **Not seen in N chats since**, **Lower**, **No change**, **Back** (with a **Fix again** action that links the previous fix chat), **Too rare to measure by trend**, or **Not measurable**.
+- Added a 50-peak placebo calibration fixture test in `packages/client-runtime` to guard against overconfident verdicts.
+
+## 2026-12-08 — Per-weak-point share-of-chats-hit sparklines
+
+- Each **Weak points** row on web and mobile now renders a static rolling 7-day SVG sparkline of the share of chats hit (by day settled), with gaps for days under 5 chats, a **Rare** indicator for low-volume codes, and ticks on fix-chat dates.
+
+## 2026-12-08 — One Auto that picks the model itself
+
+- **Auto** now has no settings. It picks the provider, account and model for every new chat, delegation and scheduled task from the usage each account has left, spending the allowance that resets soonest first. Automatic routing — Auto, usage-limit recovery and failover, scheduled-task failover, driver-only delegation and text-generation fallback — spends only plan allowance and never picks a pay-per-use API-credit account; a chat that explicitly names a pay-per-use account still moves to plan allowance that runs out sooner. Settings › Providers no longer has an Auto mode section with a coordinator model, effort or account.
+- The model picker shows a route icon and **Auto** instead of a provider icon and account badge. After Auto chooses, it reads **Auto · Opus 5.5** (or whichever model runs), with no effort suffix. Mobile's composer and thread settings show the same.
+- Default models (app-wide and per project), delegated-role models, drafts and scheduled tasks saved with the old Auto now use the new Auto. Chats already created, queued messages, scheduled-task fallbacks and background text generation saved with the old Auto stay on the account and model the old Auto chose.
+- A task an Auto chat delegates without asking for Auto runs on the model that chat runs on.
+- Auto is offered only when the connected machine's T3.CodeShip runs it. Update older machines to pick Auto there.
+- Maintainers: removed classic Auto (`autoAccount`, `autoModeProvider`, `autoModeModels`, the `autoMode` capability, `AutoComplexityRouting` and the quota-aware rollout canary). `quotaAwareAuto` is the only Auto flag. A saved `autoAccount: true` decodes as `quotaAwareAuto: true` in pick fields (`ModelPick`: default, delegated-role and scheduled-task models) and as the pinned selection everywhere else.
+
+## 2026-12-08 — One-way machine isolation: signed-out T3 Connect status and shared scheduled task opt-out
+
+- **Settings → Machines & access → T3 Connect** now shows active tunnel status and reachability, and lets you turn T3 Connect off or adjust host-side preferences, even when the desktop app is signed out of T3 Connect (supporting one-way access where other devices reach a host that sees no other machines).
+- Added a per-machine **Follow shared scheduled tasks** setting (`followSharedScheduledTasks`, default on) in **Settings → Machines & access** (and mobile **Settings → Maintenance & about**). Turning it off keeps a machine isolated from shared scheduled tasks without having to exclude it on every task.
+
+## 2026-12-08 — Linked machines handle mid-call tool-list notices without false version mismatches
+
+- Linked environment MCP calls (`tools/call` and `tools/list`) now parse SSE streams event by event and match the JSON-RPC response by request `id`, ignoring interleaved server notifications such as `notifications/tools/list_changed` instead of failing with a false version mismatch (AB#10778).
+
+## 2026-12-08 — Plain decimal numbers in spawned Node test fixtures
+
+- Spawned Node test fixtures now write plain decimal PIDs and process priorities via `process.stdout.write` instead of `console.log(number)` or `node -p`, preventing `FORCE_COLOR` ANSI escape codes from breaking numeric parsing on Windows CI.
+
+## 2026-12-08 — Machines popover stays inside the window as resources load
+
+- Opening the **Machines** popover (and other popovers whose content loads asynchronously) now repositions and scrolls inside the window once readings expand it, instead of extending past the bottom edge out of view.
+
+## 2026-12-08 — Bound server traces, pace SQLite checkpoints, and speed up database compaction
+
+- Lowered the default server trace ring from 128 to 8 rotated files (512 MiB total) and removed per-item trace spans in storage cleanup and agent session scanning that flooded the trace log.
+- Paced background SQLite WAL checkpoints with a 30-second minimum interval, a 16,000-frame bypass cap, and a 32,000-frame writer autocheckpoint backstop to prevent full-sync storms during compaction while keeping `checkpoint_fullfsync` durability enabled.
+- Moved online database fragmentation scans to a traced background reader, skipped online `dbstat` scans above 512 MiB so large databases no longer pin the WAL during compaction, ran global event-store pruning ahead of per-thread passes, and skipped permanently kept `thread.created` rows during event-prune paging (AB#8139).
+
+## 2026-12-08 — Resuming a stopped chat with `t3_thread_send` succeeds cleanly
+
+- Calling `t3_thread_send` with `continuationOfRunId` to resume a stopped run or recover a stalled run now recognizes the projected `"Resumed thread"` notification item instead of failing with `without a durable run projection` after starting the resumed run.
+
+## 2026-12-08 — Vitest browser reconnect reliability
+
+- Browser tests now start cleanly when Vitest reconnects after a dropped initial WebSocket upgrade.
+
+## 2026-12-08 — Delegated workflow participation validates nested keys and clarifies declaration errors
+
+- MCP tool calls now reject unknown nested object keys (such as `workflowParticipation.declaredRounds` or `model` placed directly on a workflow participant) with the unknown path and accepted keys for that object, instead of silently stripping them during decoding.
+- Delegating a workflow participant with a missing `declaredBy` task ID or an unknown `participant` now returns distinct, actionable error messages telling the caller whether the declaring task must be created first or which participants exist in the declared rounds.
+- Workflow targets that include the local environment's own `environmentId` are now normalized to local targets instead of failing target matching, and agent orchestration instructions clarify waiting for the declaring task's returned `taskId` before passing `declaredBy`.
+
+## 2026-12-08 — Always-on witness declared for CodeShip scheduled tasks
+
+- Declared `Zoro-VPS` as `automation_witness` in `machine-config.json` so `machine-config check` verifies the CodeShip project's always-on quorum witness across all machines (AB#8597).
+
+## 2026-12-07 — Antigravity accounts sign in and stay separate again
+
+- Signing in to Antigravity works again with Google's runtime 1.5.25. It failed with "Could not save the Antigravity sign-in" because that runtime put the sign-in in the system keychain instead of the account's own folder.
+- Each Antigravity account uses its own Google account again. With 1.5.25 on a Mac, every account could run as the one in the keychain. Accounts signed in before that update carry over, so you don't need to sign in again.
+- If a sign-in still can't be saved, the message says whether to update or to check disk space and permissions, and the server log has the reason.
+- Signing out of an Antigravity account also removes the sign-in an earlier runtime saved.
+- On macOS and Linux, an Antigravity update that is found to share one sign-in between accounts is not installed.
+
+## 2026-12-07 — Antigravity chats open on a slow disk
+
+- An Antigravity chat no longer fails to open after 90 seconds while Google's runtime is still saving its tool files, which can take minutes on a busy disk. It now has up to four minutes, and one that stops making progress still fails after 90 seconds.
+
+## 2026-12-07 — Claude API credit accounts count only their own spend
+
+- A pay-per-use Claude account's credit is now measured from the sessions that account ran. Plan usage in the same history folder no longer counts against it, so accounts stopped for credit they had not spent become available again by themselves. An account still stops at 90% of its credit, or when its own usage cannot be priced or read.
+- A thread moved between a plan account and a pay-per-use account counts only for the part each one ran.
+- Two pay-per-use accounts can no longer use the same API key.
+
+## 2026-12-07 — Chats with unlanded work can continue at the repository limit
+
+- A message to an idle chat that already holds an implementation slot starts when fewer chats than the limit are running. Before, enough idle chats with unlanded work could fill the limit and keep each other waiting. New work still waits for a free slot.
+
+## 2026-12-07 — No settled copies of your own chats
+
+- When several accounts share one sessions folder, CodeShip no longer imports a chat it started itself as a second, settled chat. Before, the copy could look like the original had been settled with its work unfinished.
+
+## 2026-12-07 — Automatic Mac updates no longer wait for a missing build
+
+- When the newest release has no Mac build yet, the automatic update installs the newest release that has one. Before, the Mac app stayed on its old version.
+
+## 2026-12-07 — Links open in the mobile app again
+
+- Opening a link to the mobile app, such as a pairing link, failed since the upstream sync of 26 November, because two screens claimed the same address. Links open again, and a test now fails when two screens share one.
+
+## 2026-12-07 — Needs you puts finished threads last and says holds in fewer words
+
+- In the **Needs you** box, threads waiting on you come first, then **System items**, then finished threads, which give way first when the box is short. At laptop height a whole approval fits above them. A long machine name no longer cuts off when a hold ends.
+- A held API-credit account now takes a few short lines with a **Check** button, and says the check can be billed right under the account name, where a short box still shows it. The Usage page keeps the full explanation.
+- Tab reaches finished threads even when nothing else waits, and a system item that changes in the background no longer takes the keyboard back to the box.
+
+## 2026-12-07 — Threads that need you stay visible above many System items
+
+- When **Needs you** runs short of height, the **System items** group now gives way first: it keeps its heading and its first row and scrolls the rest, so the threads waiting on your answer above it stay readable instead of shrinking to a clipped line.
+
+## 2026-12-07 — Older pairings stay signed in
+
+- A device paired before sign-ins renewed no longer drops its connection 30 days after pairing. Once the app and the host are both up to date, the next connection moves it to a sign-in that renews, with the same access.
+
+## 2026-12-07 — Orchestrator capabilities answer again after a manual start
+
+- `orchestrator_capabilities` no longer fails with an internal server error once an implementation start without a scheduled purpose has been recorded; its recent admission decisions now hold the same JSON the admission journal file does.
+
+## 2026-12-07 — A queued landing also stops on a migration conflict it cannot renumber
+
+- A landing that waits for main's landing turn now ends at once when main takes a migration and the branch's commit changes the migration registry by more than appending to it, so the lander could not renumber it. A branch that only appends keeps its place and is renumbered as before.
+
+## 2026-12-07 — Branch renames finish on a busy machine
+
+- When a branch rename runs out of time halfway, the chat's checkout now moves to the renamed branch. Before, it could stay on a branch that no longer existed, with every file shown as added.
+
+## 2026-12-07 — Threads stopped by an overloaded provider resume on their own
+
+- When Claude answers "API Error: 529 Overloaded" and the turn stops, the thread now resumes by itself, as it already did after a lost internet connection. The first try comes after two to three minutes, and the waits grow while the provider stays overloaded, for roughly four to seven hours in all. Codex and Kimi threads resume the same way when they report an overload.
+- A thread you stopped, snoozed, settled or archived is left alone. **Resume** continues an overloaded thread right away, and **Retry threads after network errors** in Settings → Threads → Recovery turns the automatic resume off.
+- After a lost connection, a resumed turn that only kept retrying the connection no longer counts as progress, so it can no longer restart at once over and over for up to a day.
+
+## 2026-12-07 — Finish works when an expired login was already renewed
+
+- The sign-in dialog, and Sign in to all on phones, now turn on Finish (or Next) when an expired or ending login has already been renewed, for example in a terminal or in an earlier sign-in. Before, the button stayed off beside "Signed in until" and only Skip worked.
+- The list of sign-ins a machine needs no longer repeats an answer from up to 20 seconds earlier, so a finished sign-in leaves the list sooner.
+
+## 2026-12-07 — Notifications no longer cover the button you are using
+
+- Notifications still appear in the top-right corner. When the button or field you just pressed or focused is under them, they move to the bottom edge, so a failure message no longer hides the button that retries it, such as Restore after a partial failure in Archived threads. This works on phones and on desktop, and with the keyboard as well as the pointer.
+
+## 2026-12-07 — Opening the Mac app during an update no longer cancels it, and linked environments stay in view
+
+- If you open T3.CodeShip on a Mac while its update is still installing, it now says so, closes after a few seconds and opens by itself once the update is in. Before, opening it made macOS cancel the update. Choose **Cancel update and open** to keep using the current version.
+- **Settings → Machines & access** shows **Linked environments**, with its switch and links, in the Map view too. Before, they showed only in the List view.
+- Messages about linking machines now name the right settings page.
+
+## 2026-12-07 — Safer upstream dependency syncs
+
+- Upstream syncs check for dependency downgrades at each consumer and review held updates before installing them.
+
+## 2026-12-06 — Every implementation start leaves an admission record
+
+- Exempt and repository-less starts now write an admission journal record like every other start, so the journal covers each start.
+- `orchestrator_capabilities` lists the newest admission decisions under `capacity.recentAdmissionDecisions`, answering "why is this waiting?".
+- A server test fails when a new file starts threads without going through the admission service or being classified.
+
+## 2026-12-06 — Restore several archived threads at once
+
+- On the Archived threads page, tick threads (or **Select all archived threads**) and choose **Restore N** to unarchive them together. Threads that fail to restore stay ticked, and the page tells you how many failed.
+- You can reach Archived threads straight from the thread list's filter menu, without the command palette.
+
+## 2026-12-06 — Auto says when the provider it passed over resets
+
+- When Auto picks a provider because its allowance resets sooner, the explanation now also says when the other provider resets. MCP run readbacks carry the same time as `alternativeResetsAt`.
+
+## 2026-12-06 — Auto moves into Favorites in the model picker
+
+- The model picker no longer has a separate **Auto** tab. **Auto** is now the first row under **Favorites**, and typing "Auto" in the search box finds it from any tab.
+- When Auto mode is off, the row offers **Turn on in Settings**.
+
+## 2026-12-06 — Checks and reviews stop once their branch is pushed past them
+
+- When a non-default branch's exact push-tracking ref advances past the tip observed when work started to a newer descendant commit, CodeShip cancels pure checks (`vp` build/test/typecheck/check/check:changed, `vitest`, `node --test`, `node scripts/check-changed.ts`, `pnpm test`, `dotnet test`) and reviews still running on the older commit and frees their check slots and reviewers. This works for pushes made from a terminal or another machine (once fetched), including across server restarts, with no new task and no window open.
+- Starting the same pure check, or a review of the same part in the same checkout, on a strictly newer descendant commit also cancels the copy still running on the older ancestor (only after the replacement launches). Rerunning on an older or reset commit leaves newer work running.
+- Compound commands (such as check-and-land or check-and-push), landings, git pushes/commits, wrapped shell commands, shared/default branches (`main`, `master`, remote `HEAD`), detached checkouts, pre-existing ahead remote tips, and force-pushes or history rewrites that drop the older commit are never auto-cancelled. Each cancelled task's result says which commit replaced it.
+
+## 2026-12-06 — Claude reports awaited background tasks after an earlier follow-up
+
+- A Claude turn that waits for its own background task no longer fails with "Claude did not finish the root segment for the awaited native tasks" when you sent a follow-up message before Claude started waiting. Claude now reports the task's result as usual.
+
+## 2026-12-06 — Codex checks the reasoning effort against what the model offers
+
+- Before sending a Codex turn, the requested reasoning effort is now checked against the efforts the chosen model advertises, so a new effort level works without an app change and one the model does not offer is still refused before the prompt is sent.
+- A refused delegated launch no longer advises dropping to the `high` effort for the earlier `max` and `ultra` failure, which is fixed.
+
+## 2026-12-06 — `t3 browser setup` also allows the Codex CLI sandbox
+
+- On Ubuntu 23.10 and later, `sudo t3 browser setup` now also installs an AppArmor profile for the bubblewrap that the npm Codex CLI bundles. Without it, Codex threads in a sandboxed mode could not run shell commands on such hosts (`bwrap: loopback: Failed RTM_NEWADDR`).
+
+## 2026-12-06 — Codex chats recover from a lock CodeShip itself holds
+
+- When a Codex turn cannot start because another CodeShip session still has the conversation open, as after a usage-limit account switch, CodeShip now asks that session to let go and tries once more. Before, the chat stopped with "This conversation is open in another Codex client" until someone sent a new message. The message still appears if the conversation stays locked after that attempt.
+
+## 2026-12-06 — One live task per delegated piece of work
+
+- A chat that delegates work under a `scopeKey` now has at most one live task for it, whichever path delegates it. While a task is still running (or waiting on its own work), delegating its `scopeKey` again hands it back; cancel it first to start over. Once an earlier task ends (including failing on a usage limit), delegating the same work again starts a new task and marks the earlier ones replaced, so no automatic or agent resume runs them again; their resume settles with a notice that the delegating chat started a newer task (including for pre-upgrade superseded tasks).
+
+## 2026-12-06 — Find sidebar destinations in the desktop Go menu
+
+- Open **Go** to jump to any page, including those under **Work** or **Fleet**, even when the sidebar is hidden. Each page appears once, and pages this app can't open, such as Pull requests without a supported forge, are hidden. Choose **Help → Keybindings** to see your shortcuts.
+
+## 2026-12-06 — Extensions show what differs between machines
+
+- The **Skills**, **Plugins**, and **MCP servers** tabs of **Extensions** now have **Differences only (N)**. With several machines it is on by default while something differs, so drift stands out instead of drowning in items every machine has.
+- One line says how many identical items are hidden ("Same on all 4 machines"), with **Show identical** to list them again.
+- **Plugins** can now **Compare** machines too: a plugin another machine lacks, or has in another version or on/off state, is marked **Not on** or **Differs on**.
+
+## 2026-12-06 — Landing refuses a missing release note at once
+
+- Maintainers: `land` now stops with `release-notes-failed` before it queues for a check slot when the commit lacks its release note fragment or edits `docs/release-notes.md`, instead of finding out after the wait. The ship skill also asks for `vp run knip:check` before landing a change that adds or removes exports. No change to the app.
+- Maintainers: `check:changed` now gives each `node --test` step the same per-file time limit as the Vitest step, so a loaded machine running the script tests one at a time no longer kills a landing's script tests at 900 seconds.
+
+## 2026-12-06 — Landing checks guarded to run side by side
+
+- A landing test now proves the under-turn local check and the Windows check both start before either finishes, and that a failed local check cancels the Windows run, so a landing's lease lasts as long as the slower check, not both.
+
+## 2026-12-06 — A landing that conflicts with main says so while it queues
+
+- A change waiting for its turn to land now notices when main moved in a way that conflicts with it and stops at once with the conflicting files, instead of waiting an hour or more for its turn and then failing. The change can be fixed and landed again straight away.
+
+## 2026-12-06 — Landing metrics classify failed attempts
+
+- `node scripts/landing-metrics.ts` now shows, per day, why attempts did not land (code, repeat, infra, Windows, conflict) and whether it was before or after the wait, plus the failure rate of the check under the turn.
+
+## 2026-12-06 — Landing test steps use the full landing budget
+
+- Maintainers: every `check:changed` test step (Vitest, React Compiler and `node --test`) now gets the whole test-step budget a landing passes, before its turn as under it, so a few heavy test files on a loaded machine are no longer cut off at 900 seconds. No change to the app.
+
+## 2026-12-06 — Linux SnapShot cleanup
+
+- KDE and Hyprland SnapShot now clean up the temporary screenshot once when capture feedback finishes and its helper exits.
+
+## 2026-12-06 — Open Machines from either sidebar popover
+
+- Choose **All machines and pairing** from the sidebar’s **Fleet** or machine badge popover to open
+  the **Machines** page. Live machine load refreshes while the popover is open.
+
+## 2026-12-06 — Machines only draw attention when something is wrong
+
+- On web and desktop, the sidebar's machine list and the **Machines** page show a healthy machine as one quiet line and say **All N normal**. A bar appears only for a resource or usage limit that is running high, and an offline machine offers **Reconnect**.
+- **Fleet** and **Usage** in the sidebar rail now open a summary on click, tap or Enter, so **Reconnect** works without a mouse. Their buttons open the pages.
+
+## 2026-12-06 — Machines as a sortable table
+
+- The **Machines** page now shows one table row per machine: its state, threads working, threads that need you, manual steps, CPU, memory, free disk and the usage limit closest to running out. Select a heading to sort, and **Details** on a row for swap, uptime and links.
+- **Machines & access** in the page header opens Settings > Machines & access, which now links back to **Machines**.
+
+## 2026-12-06 — Machine meter severity on mobile
+
+- On iOS and Android, Machines shows Warning or Critical next to high resource readings. Screen readers announce the severity and percentage together.
+
+## 2026-12-06 — Monitoring opens without an empty band above the filters
+
+- Monitoring no longer keeps a blank strip above the filters for notes that are not there. The counts of chats still being analyzed, or that could not be analyzed, now sit at the end of the filter row. Where they fit beside the filters, the overview stays still when they appear; on a narrow window they wrap below the filters.
+
+## 2026-12-06 — Blocking system items now show in Needs you
+
+- An expired provider sign-in, an MCP server that needs sign-in, an account on a usage hold and open Manual steps now appear in a **System items** group at the bottom of **Needs you**, below the approvals. It shows three rows, **and N more** lists the rest in place, and **Sign in** or **Try again** resolves a row in place. Two or more of one kind offer one action for all, except API-credit checks, which can bill and always need their own click.
+- The **Problems** icon is gone from the side rail. Pull request checks and failed scheduled runs no longer appear there; the Manual steps page, its shortcut and its command palette entries still work.
+
+## 2026-12-06 — Settings survive downgrades
+
+- Editing settings preserves fields saved by a newer version so they are still available when you upgrade again.
+
+## 2026-12-06 — One Projects page for project administration
+
+- **Projects** now shows each project as one compact row with its needs-you, working and finished counts. Select the arrow on a row to see its thread previews.
+- **Defaults** in the page header opens the settings for every project (where new projects start, host-folder clones, conversation import). **Project settings** in a row's menu opens that project's sheet.
+- **Settings → Projects** is gone on web and desktop. Old links and settings search results open the Projects page with the right sheet, and `/projects?project=<id>` opens that project's settings.
+
+## 2026-12-06 — Windows suite no longer fails on a stale provider status list
+
+- The provider status guard test no longer hard-codes the list of renderers, so removing or adding one no longer fails the full Windows suite. It still fails when any renderer reads a raw provider status.
+
+## 2026-12-06 — Pull requests open on what needs action
+
+- The Pull requests page opens on a **Needs action** view (failing checks, conflicts, changes requested, ready to merge), with **Reviewing** and **All** beside it and a count on each.
+- Active filters show as chips you can remove with one press.
+- An open pull request's header leads with one action for its state, such as **Fix checks in a thread**.
+
+## 2026-12-06 — A benchmark of what each code review route finds
+
+- A new maintainer benchmark measures how many planted and previously shipped bugs the Claude, Codex, cheap-pair and combined review routes find, with confidence intervals, noise and the bugs both primary reviewers miss.
+- It runs weekly on included subscription usage only and publishes its latest summary for review routing.
+
+## 2026-12-06 — Scheduled tasks open in a side sheet
+
+- Opening, creating, duplicating or moving a scheduled task now happens in a side sheet next to the table, with its own link, so Back closes it and the link reopens it. Webhook deliveries open in the same sheet.
+- Saving, deleting or moving a task that someone changed since you opened it no longer overwrites their change: CodeShip keeps the newer version and offers **Load latest version**. This applies on web, desktop, mobile and to agents that edit schedules.
+- A move copies the task to the new machine before removing it from the old one, and takes the copy back if the original changed meanwhile.
+
+## 2026-12-06 — Find failing scheduled tasks sooner
+
+- Scheduled tasks that need attention move up the list. Select **Failing (N)** to see only tasks with a failed last run in your current scope.
+- Task rows show the share of recorded occurrences that failed in the last seven days when the machine provides run counts.
+
+## 2026-12-06 — Scheduled tasks as one table
+
+- The **Scheduled tasks** page on web and desktop now lists every task from every machine in one table, with no machine to switch to. Failing tasks come first, and a shared task is one row with a badge for each machine.
+- Each row has **Run now**, **Pause** or **Resume**, and **Run history** buttons that name the task; the rest stays in its **Actions** menu. At narrow widths the table scrolls inside its own frame.
+
+## 2026-12-06 — Memory caps for each agent and command on Linux
+
+- On Linux, each agent session and each `t3_command_run` command now has its own memory cap, so one runaway process can no longer take the whole machine.
+- An agent that goes over its cap stops with a "memory cap exceeded" error that names the cap and its peak, instead of a bare kill. A command reports the same in its result.
+- The agents slice no longer throttles every agent on reclaimable cache (`MemoryHigh` is off).
+
+## 2026-12-06 — Section titles and key figures look the same across pages
+
+- Usage, Monitoring and Manual steps now share one section title: semibold, with a rule above it and an optional note beneath. Section titles no longer blend into the text around them.
+- The key figures on Usage and Monitoring share one layout, with larger values.
+- Manual steps uses the same page width and spacing as the other pages.
+- The unselected options of segmented switches, such as the period switch on Monitoring, are darker so they stay readable, no longer look selected when hovered, and the selected option stays marked in forced-colors mode.
+- Each sign-in on Manual steps has one keyboard stop, its Sign in button, instead of a button inside a button. Clicking the row still works.
+
+## 2026-12-06 — Settling counts checks run through pnpm exec or npx
+
+- A test or check started with `pnpm exec`, `npx` or a similar package runner now counts as verification. Before, the settle gate skipped such a passing run and refused the chat over an older failed one.
+
+## 2026-12-06 — Branch names and titles skip accounts that are out of usage
+
+- Generated branch names, thread titles, commit messages and other background text now skip an account a chat has already found out of usage, instead of sending to it first.
+- When the provider refuses one of these calls because the account is out of usage, it moves to another account with usage left, and later calls skip the refused account until its limit is expected to reset. A limit on one model family, such as Opus, holds only that family, and a short rate limit does not take the account out of rotation.
+
+## 2026-12-06 — Open artifacts from thread details
+
+- On web and desktop, turn on **Artifacts** in the thread details card to open pages published in that thread. They remain listed when newer pages from other threads fill the gallery. You can retry if the list fails to load.
+- The **Artifacts** gallery groups pages by thread and starts with the most recent publications. Threads with matching titles have distinct headings, and links to older pages still offer a way to open the requested artifact.
+
+## 2026-12-06 — Usage Limits fits narrow windows
+
+- **Usage → Limits** shows **All accounts** for providers with multiple accounts. Open **Account shares** to read each contribution to the stacked bar. Narrow windows show account cards with tappable quota details and reset controls. Resize during a reset to keep following its progress and result.
+- **Claude API credits** appears in **Cost** and **Tokens**.
+
+## 2026-12-06 — Usage limits as one table per provider
+
+- **Usage → Limits** on web and desktop now shows one table per provider, with a row for each account and a column for each limit window. The account closest to running out comes first.
+- Each account's reset credits appear once, in their own column with **Use reset**.
+
+## 2026-12-06 — More reliable Windows tests
+
+- The quota guard accepts new renderers that use the shared thresholds and still detects local thresholds. Workspace preview tests load the panel during setup so a developer-server module fetch cannot interrupt the test body.
+
+## 2026-12-06 — Branch checks pass on Windows without Developer Mode
+
+- The migrate-dev-db, agent session scanner and Scratch folder tests no longer need permission to create file symlinks. On a Windows machine without Developer Mode or admin rights, `check:changed` no longer fails them with EPERM: they link folders with junctions, and the one case that needs a real file symlink is reported as skipped.
+
+## 2026-12-05 — Machine resource warnings are easier to spot
+
+- On web and desktop, machine resource meters show distinct icons for warning and critical readings and announce the severity to screen readers.
+- Usage account initials use a high-contrast palette across all account colours.
+
+## 2026-12-05 — Implementation admission decisions are kept long enough to compare
+
+- Each server now writes one dated line per implementation admission decision to `repo-admission-decisions.ndjson` in its logs directory, with the free memory and check slots at that moment, and keeps about a month of them at the usual rate, or about eleven days at three times that rate. Before, a busy server dropped the shadow decisions within days, before the seven-day comparison could read them.
+- Maintainers read this file instead of the `repo.admission.decision` entries in the server log. Admission itself behaves as before.
+
+## 2026-12-05 — Implementation admission rollout checks
+
+- The rollout runbook uses a 24-hour shadow smoke check after installation and a replay of the preceding week before enforcement.
+
+## 2026-12-05 — Smaller agent instructions for this repository
+
+- AGENTS.md is 30% smaller, so every agent session in this repository starts with less context; the surface checklist, the dangers list and the verification rules are unchanged.
+- The agent context budget now also measures AGENTS.md, so it cannot grow unnoticed.
+
+## 2026-12-05 — Antigravity setup no longer offers an install a custom executable refuses
+
+- An Antigravity instance that runs a custom executable no longer shows Install, Update, Retry or Remove downloaded runtime in its setup, which always failed with "This instance uses a custom executable". Setup now says to clear the binary path to let T3.CodeShip install and update Antigravity.
+
+## 2026-12-05 — Antigravity sign-ins save again on runtime 1.5.25
+
+- Signing in to Antigravity no longer fails with "Could not save the Antigravity sign-in". Runtime 1.5.25 keeps every Google sign-in in `antigravity-oauth-token` instead of `acp_token.json` or `acp_business_token.json`, and T3 now accepts both, so the subscription usage panel reads it too.
+- Accounts signed in before the runtime update must sign in again once in Settings, because runtime 1.5.25 no longer reads the old token file.
+- Auto routing confirms which Google account a runtime 1.5.25 sign-in belongs to again, using the access token the runtime refreshes, so those accounts take part in quota-aware routing.
+
+## 2026-12-05 — Antigravity limits are back in Usage → Limits
+
+- Usage → Limits shows the Gemini and Claude/GPT allowances of Antigravity Google sign-ins again. Antigravity 1.5.25 dropped the `/usage` command, so they are now read with `agy usage`, which needs Antigravity 1.5.22 or newer.
+- An Antigravity account whose limits cannot be read now shows why in Usage → Limits instead of disappearing. Business (Gemini Enterprise) sign-ins show a notice until `agy usage` reads them.
+- Antigravity quota errors that arrive as JSON keep their reset time and the model they refused.
+
+## 2026-12-05 — Landing report can include approval waits
+
+- Maintainers: `node scripts/landing-metrics.ts --approvals <statev2.sqlite copy>` adds the per-client approval counts and waiting minutes to the landing report.
+
+## 2026-12-05 — Auto threads leave a provider that can't run
+
+- An Auto thread whose provider has no account that can run (signed out, disabled or unavailable) now continues on another provider on its next message, with a note in the thread, instead of refusing every message.
+
+## 2026-12-05 — Maintenance: reliable checkpoint cleanup checks
+
+- Maintainers: the storage cleanup test checks that deleted chats lose their checkpoint refs even when unrelated history fills more than a megabyte of Git output.
+
+## 2026-12-05 — A refused Claude subscription fails over
+
+- When Claude refuses an account (for example, a payment past due), the account is now held for an hour and work moves to another account, instead of failing on it again and again.
+
+## 2026-12-05 — Codex conversations continue after switching accounts
+
+- When a Codex conversation moves to another account, after a usage limit or by your choice, the previous account's process now lets go of it. Before, the next turn could fail with "This conversation is open in another Codex client" although no other client had it open.
+
+## 2026-12-05 — Codex max and ultra reasoning efforts no longer fail before sending
+
+- Starting a Codex turn with the `max` or `ultra` reasoning effort failed with "model does not support reasoningEffort=ultra" even though the model offers it. Both are now accepted.
+
+## 2026-12-05 — Command output reads like a terminal cell
+
+- An expanded command keeps its command, receipt and a copy button in a header that stays in view while you scroll its output.
+- A height button steps the output through five lines, a panel and most of the window; each thread remembers the choice.
+- While a command runs and you have scrolled up, "Jump to latest" brings you back to the newest output.
+- Find in output steps through matches, and the warning button shows only error lines.
+- File paths and `file:line` locations in a finished command's output open in the file panel, and web links open in the browser.
+- A finished command's long output keeps its first lines as well as its last, and says how many lines between them were left out.
+- The command running now shows its last five lines under its collapsed row, in a space that does not jump as output arrives.
+
+## 2026-12-05 — Reap finished command processes
+
+- CodeShip stops remaining subprocesses when a POSIX command exits and its process group still has a verified holder.
+
+## 2026-12-05 — A refused delegate launch comes back at once with its known cause
+
+- `delegate_task` now waits up to 5 seconds for the child's session to open. When the provider refuses an option such as a reasoning effort, the caller gets an `option_unsupported` refusal naming the option and value, with the options the launch used, instead of a task id that fails later.
+- A refusal that an open work item already tracks says so (item, times seen, and a hint that expires).
+
+## 2026-12-05 — Delegated tasks keep unlanded work in view
+
+- A delegated task no longer settles by itself while its worktree has unmerged work, including when its parent chat is already settled or runs on another machine.
+- A chat whose message is waiting for a repository slot or for an update to finish no longer settles automatically and drops that message.
+
+## 2026-12-05 — A landing checks desktop packaging once
+
+- The unsigned desktop packaging check no longer starts a second run for the temporary branches a landing pushes.
+
+## 2026-12-05 — Desktop packaging is checked before main
+
+- A change to desktop packaging now builds the unsigned Linux and Windows apps and verifies them against the staged build before it lands, so a packaging mistake no longer first shows up as a failed release (AB#8483).
+- Maintainers: a release or preview build without fork Codex metadata no longer fails its Linux command-line archive smoke test on a missing flag.
+
+## 2026-12-05 — Failed calls say why they failed
+
+- A failed command or tool call shows its first error line under the collapsed row, on web, desktop and mobile. Screen readers announce it.
+- Failed calls stay visible: a folded turn, a group of tool calls and a retried attempt no longer hide them.
+- Press `F8` and `Shift+F8`, or use the command palette's "Jump to next failed call" and "Jump to previous failed call", to move to the next or previous failed call; the first press picks a failed call already on screen. Press `Enter` to open its output.
+- Failed and usage-limited threads in Needs you show the first line of their error.
+
+## 2026-12-05 — Steadier test runs
+
+- The code highlighting test no longer fails on a slow test machine.
+
+## 2026-12-05 — Reviewer schedules can start with a full landing buffer
+
+- A schedule marked to drain existing work can pass the repository landing gate with a full buffer or red main. Machine seats and live memory still gate its start. Older peers keep their local setting when the schedule is shared.
+
+## 2026-12-05 — Landing does not repeat a check it already passed
+
+- Maintainers: a landing that starts again on the same code against the same `main`, after a Windows rejection, a lost turn or a refused push, now skips the `check:changed` it already passed instead of running it again. No change to the app.
+
+## 2026-12-05 — Landing changes conflict less and catch unformatted files early
+
+- Maintainers: `land` now stops with `format-failed` before it queues when a file the branch changes is not formatted, which a conflict resolved by hand often leaves. The landing docs and tests are split into smaller pieces so two landing changes collide less often. No change to the app.
+
+## 2026-12-05 — Reviewers on linked machines drain a full landing buffer
+
+- Under implementation admission enforcement, review feedback sent from a reviewer on a linked machine now passes a full landing buffer like a local reviewer's, whether it starts at once or waits held; an ordinary chat on a linked machine still waits.
+
+## 2026-12-05 — Monitoring puts weak points and their chats first
+
+- The web Monitoring page now shows the totals, then Weak points beside the Chats list on wide windows, so choosing a weak point shows the chats it hit without scrolling. Where the time goes, Steps, Daily trend and Breakdowns start closed and remember being opened.
+- Clear filters now appears when only a weak point filters the list, and the period and filters stay in place when you go to a chat and come back.
+
+## 2026-12-05 — The side rail keeps six places, grouped pages hold the rest
+
+- The rail now shows Threads, Projects, Work, Fleet, Usage and Settings. Work holds tabs for Manual steps, Pull requests, Scheduled tasks, Artifacts, Extensions and (on desktop) ThreadPage; Fleet holds Monitoring and Machines. The tabs sit in each page's header, and every page is still in the command palette, at its old link and behind its keybinding.
+- Chosen from a week of click counts: Threads, Usage, Settings and Monitoring were used most; Pull requests, Scheduled tasks, Artifacts and Machines had no clicks.
+
+## 2026-12-05 — Idle worktree chats are parked so they stop holding repository slots
+
+- A chat with its own worktree that is still open after 12 idle hours (configurable under Settings → Threads → Auto-settle) is settled as parked, so the next run can start. Its branch's latest commit is recorded in the repository, and its folder, uncommitted files and staged changes stay as they are.
+- A failing tracker handoff command, a commit that cannot be recorded, or a wake while parking leave the chat open and log the reason.
+- Typing in a terminal, starting work, switching branches, restoring a checkpoint or unarchiving a chat in that folder while it is being parked leaves the chat open. A parked chat keeps its idle terminals.
+- Storage cleanup keeps the worktree of a chat you un-settled until that chat runs again.
+
+## 2026-12-05 — A linked machine that refuses its link now shows as needing a new link
+
+- When a linked environment answers 401 (for example after it revoked the link or restarted its sessions), the link is listed as failing with "Link it again with a new pairing code" instead of reachable, and linking that machine again from the link card or `t3_environment_link` starts pairing without unlinking it first.
+- The linked machine now logs why it rejected a link's session token (revoked, unknown or bad signature, with the session id only).
+
+## 2026-12-05 — The checkout recovery test no longer fails on a busy machine
+
+- A test of checkout recovery now waits for the recreated checkout's background index refresh before it runs Git there. Nothing changes in the app.
+
+## 2026-12-05 — Delegates their parent moved past are not resumed
+
+- A chat another chat on this machine delegated that hit a usage limit, lost its connection or failed over is no longer resumed automatically once the chat that delegated it has its result or cancelled it. It settles with a notice instead of redoing work its parent may already have replaced, and other agents, here or on a linked machine, can no longer resume it either: their resume settles it with the same notice, and the agent is told it did not run. Once a chat delegated from another machine is settled here, only the chat that delegated it can resume it. Restarts the parent still waits for, and anything a person sends, are unchanged.
+
+## 2026-12-05 — Reviews skip changes that were already reviewed
+
+- A delegated review of a change that is unchanged, or only rebased over files it does not touch or import, starts no new reviewer and no new round.
+- A later review round is told to look only at what changed since the reviewed commit.
+
+## 2026-12-05 — Review records
+
+- A completed `role: "review"` task run in its own worktree now leaves a record the server writes itself: the commit the reviewer's checkout was verified to be at, its base, tree and branch, the reviewer's model, and the verdict the reviewer submitted with `t3_submit_output`. The new `t3_review_records` tool lists them by branch or commit, so an approval no longer lives only in chat text. Only a review finished in the reviewer's first turn is recorded: one that was woken, resumed or sent another message has to be asked again.
+- A review run in its own worktree in the same environment is no longer refused as `review_unchanged` or narrowed to the delta since an earlier round: it reads the whole change.
+
+## 2026-12-05 — Enforced machine budgets keep review and rework moving
+
+- Under implementation admission enforcement, urgent and person-requested starts hold their machine seats while starting, so another start cannot take them.
+- A full landing buffer is passed only by messages from review threads or drain schedules, not by any message to a chat with an open pull request, and rework still needs a free machine seat.
+- A waiting message that the buffer or seat limit refuses no longer holds back review feedback or messages that need no new seat behind it.
+
+## 2026-12-05 — Scheduled Auto runs start on an account with usage left
+
+- A scheduled task set to Auto account switching now picks its account before the first prompt, as a new thread does. It no longer sends that prompt to its saved account when that account is already out of usage and another account has room.
+
+## 2026-12-05 — A busy Windows PC no longer freezes the server while its memory is read back from disk
+
+- On Windows, the server now asks the system to keep up to 1 GB of its memory resident (a thirty-second of the machine's memory on smaller machines). Under memory pressure Windows trimmed that memory and the server stopped answering for several seconds while reading it back.
+- The processes the server starts are not affected.
+
+## 2026-12-05 — Worktree setup recovers from a reused process id
+
+- Setting up a worktree again after an interrupted setup no longer reports "Another worktree setup is running" when an unrelated program has since taken the old process id.
+
+## 2026-12-05 — Keep thread tool definitions stable across updates
+
+- Existing threads keep their MCP tool definitions, order and initially listed tools across server updates, preserving that part of the model's prompt cache.
+- If the stored tool list cannot be read, the server returns a retryable error rather than a list the thread never saw.
+- Earlier releases did not save the list each thread saw, so a thread that is already running when this update installs gets its list frozen at its next request. It also has to search again for tools it had loaded on demand.
+
+## 2026-12-05 — The weekly UI feedback triage has a backup machine
+
+- The fork's weekly UI feedback triage now runs on Zoro-PC with MacBook-Pro-Andrii as its backup, instead of on the MacBook alone.
+- A run reads both desktop apps' UI feedback exports: its own from disk and the other machine's through Linked environments, and names any it could not read.
+
+## 2026-12-05 — The weekly upstream sync files its follow-ups as work items
+
+- Maintainers: when the weekly sync from T3 Code is held or leaves a problem behind, it now files a work item in the CodeShip Azure DevOps project, which is started like any other, instead of a ThreadPage thread that nothing picked up. No change to the app.
+
+## 2026-12-05 — Windows worktree inspections account for startup
+
+- Healthy Windows worktrees can be released when PowerShell starts slowly under system load.
+
+## 2026-12-05 — Pending worktree releases show why they are held
+
+- Run `t3 thread release-queue` to see pending worktree releases and their last known hold reasons. Storage Settings and `t3 doctor` show how many requests are pending or stale and how long the oldest has waited. A request is stale after 24 hours.
+- If Git has already removed a checkout and its commit remains reachable from the approved refs, CodeShip preserves the release receipt for the next time the thread opens.
+
+## 2026-12-05 — Worktree release withdrawal preserves newer requests
+
+- CodeShip withdraws approvals superseded by a finished run and preserves their backups. If another release request arrives during withdrawal, cleanup keeps the newer request available for inspection.
+
+## 2026-12-04 — Agent-context budget catches repeated text
+
+- The agent-context budget test now fails when one description sentence is copied onto more than a few tools, and the pre-commit hook runs it when MCP contract or `mcp/` files are staged.
+
+## 2026-12-04 — Antigravity setup offers the update an outdated runtime needs
+
+- When the managed Antigravity runtime predates the Antigravity CLI, Antigravity setup now lists it as installed and offers to update or reinstall it, as its message asks, instead of showing "Not installed" with **Retry installation**.
+- That message now names T3.CodeShip instead of T3 Code.
+
+## 2026-12-04 — Approval answers record which client gave them
+
+- Maintainers: each answered approval or question now records whether the phone, desktop or web client answered it, and whether no desktop or web client was in use. `node scripts/approval-metrics.ts <statev2.sqlite copy>` summarizes answers, waiting minutes and unanswered requests per client.
+
+## 2026-12-04 — Finished threads settle after a few idle hours
+
+- A finished thread in a worktree now settles on its own after 3 idle hours once its work is on the default branch (by commit or by content, so rebased and squash-merged work counts) or it has no changes. Threads with uncommitted or unlanded work stay, and no pull request is opened for them.
+- Change or turn off the hours under Settings, Threads, "Auto-settle finished threads whose work landed". The older "days of inactivity" rule is unchanged.
+
+## 2026-12-04 — Steadier Windows checks for task-folder rewinds
+
+- Maintenance: the task-folder rewind tests no longer fail on slow Windows runners when a checkpoint baseline takes longer than its five-second limit. The limit in the app is unchanged.
+
+## 2026-12-04 — Reused request ids are refused
+
+- Reusing a `clientRequestId` for a different command, task, launch or message now fails with a `clientRequestId-reused` error instead of returning the earlier request's result. An identical resend still returns the first one.
+
+## 2026-12-04 — Command receipts show CPU use
+
+- A command receipt now records the CPU seconds its systemd scope used, so a command that kept burning cores after its run ended shows up (Linux with systemd).
+
+## 2026-12-04 — Cursor status no longer waits on usage
+
+- Cursor's status now appears right away when Cursor's usage server is slow; usage limits fill in when it answers.
+
+## 2026-12-04 — Delegated tasks no longer inherit the coordinator's top effort
+
+- A task delegated without an effort now runs at its role's effort (low for research and tests, medium for implementation, design and general work, high for reviews) instead of the coordinator's, which was often the highest. An effort named in the task's target, a role or Auto setting, or Auto itself is kept as chosen.
+
+## 2026-12-04 — Saved machines reconnect when a signed-in desktop's T3 Connect sign-in loads late
+
+- A signed-in desktop whose T3 Connect sign-in failed to load now retries it when a machine tries to connect, so saved machines come back without reloading the window.
+- A stuck sign-in step no longer blocks later ones forever; it times out after 30 seconds and retries.
+
+## 2026-12-04 — Fleet landing wait pools exact counts
+
+- Repository cap tuning now decides from counts of landing-turn waits per threshold (2, 10, 30 and 60 minutes) that linked machines add together, instead of a median of each machine's median. A fast machine and a slow one no longer hide each other's long waits.
+- `capacity.landingWaitForTurnByRepo` in `orchestrator_capabilities` reports those counts in place of `p50Ms`.
+
+## 2026-12-04 — Fleet pauses reach machines that were offline
+
+- A fleet-wide scheduled-task pause is now saved per machine, so a machine that was offline when it was requested receives it on reconnect, before any of its schedules launch.
+- The pause covers local-only scheduled tasks, leaves exempt machines untouched, and reports each machine as pending or verified; a machine counts as verified only after it reports that none of its scheduled tasks are on.
+- Resuming turns back on only the tasks the pause turned off.
+
+## 2026-12-04 — Landing records name the tests a Windows check failed
+
+- A landing that the Windows check rejects now records which tests failed, not only the shard, so a repeated Windows failure can be traced to its test.
+
+## 2026-12-04 — macOS release fallback reuses the prepared Codex package
+
+- When GitHub gives the macOS release no runner on its first image and the build switches to the other, it now reuses the prepared Codex metadata package instead of needing a second macOS runner to rebuild it.
+
+## 2026-12-04 — Faster macOS release recovery
+
+- Retry macOS signing or verification with the existing build artifacts after a hosted runner miss, without waiting for GitHub's scheduled retry.
+
+## 2026-12-04 — macOS release packaging
+
+- macOS release builds select an SDK that supports Apple Speech on both hosted runner images.
+
+## 2026-12-04 — Resume macOS release jobs after a runner shortage
+
+- When signing or verification cannot get a hosted macOS runner, release recovery can reuse the completed build on its next attempt.
+
+## 2026-12-04 — Mobile share of the landing gate
+
+- Maintainers can run `node scripts/mobile-share-replay.ts` to see which share of recent landings pulls the mobile package into `check:changed`, and which change triggers it.
+
+## 2026-12-04 — Quiet chats stop polling
+
+- A chat whose last two agent-started turns changed nothing (no edit, no command, only status reads) no longer starts another turn from a timer wake. It waits for a finished task, a pull request change or a message.
+
+## 2026-12-04 — Worktree release ignores a zero-filled commit message
+
+- A worktree whose `COMMIT_EDITMSG` a power cut left filled with NUL bytes, or holding only whitespace, no longer holds its release as an unpreserved commit message. A file with real text still does.
+
+## 2026-12-04 — One check worker budget per machine
+
+- `check:changed` now draws its worker slots from one budget per machine and user, so checks in two clones or repositories at once no longer run twice the safe worker count. Landing priority and crash release are unchanged. `CHECK_CHANGED_BUDGET_DIR` overrides where the budget lives.
+
+## 2026-12-04 — Parallel tool calls no longer trip the loop guard
+
+- Antigravity, Codex and other ACP agents that issue several tool calls in one step no longer abort a run when those calls fail together; they count as one attempt, as they already did for Claude. Three consecutive failing steps still stop the run.
+
+## 2026-12-04 — Phone compatibility test
+
+- A new test replays what the released phone app sends (pairing, reconnecting, alerts, approve, deny and sending a message) against the current server and contracts, so a server change can no longer silently break remote approvals.
+
+## 2026-12-04 — Stable codes for generic turn failures
+
+- Generic provider failures ("could not start this turn", "event stream closed", "session could not be opened", "conversation could not be resumed") and uncertain context handoffs now carry a stable failure code, so tools such as Chat Doctor no longer depend on the wording.
+
+## 2026-12-04 — Remote delegation settle tests
+
+- Fix the remote delegation test fixture so settle and stop cases no longer hang for 120 seconds on Windows and Linux.
+
+## 2026-12-04 — Forked scope closes name who waits for them
+
+- Maintainers: a source check now fails when a `Scope.close` sits inside a forked fiber without a `scope-close-awaited:` comment naming who waits for it. The live stream budget carries a test that its owner's close waits for a failure-triggered source close.
+
+## 2026-12-04 — App version in the settings sidebar
+
+- On wider screens, the settings sidebar shows the current app version. Select it to open the Version row in Maintenance & about.
+
+## 2026-12-04 — Cleanup keeps local submodule Git data
+
+- Automatic worktree cleanup now keeps a checkout whose populated submodule holds local-only Git data, such as exclude rules, extra configuration or hooks, instead of force-removing it.
+
+## 2026-12-04 — Usage-limit resumes back off
+
+- A thread that hits a usage limit again right after an automatic resume now waits longer past the reset each time, with jitter and a 30 minute cap, instead of retrying on the reset.
+
+## 2026-12-04 — Faster Windows cleanup fixture check
+
+- The Windows landing gate checks the cleanup fixture’s ignored directories directly, avoiding an extra full checkout scan before release verification.
+
+## 2026-12-04 — Windows process host compile retries
+
+- The Windows process host build repeats a compiler run that fails without output instead of failing the launch (AB#10072).
+
+## 2026-12-04 — Windows command recovery ignores clock changes
+
+- After a restart, a Windows command whose pid file has no recorded creation time is no longer judged by wall-clock times, so setting the clock back can no longer mark it lost. Commands recorded with a creation time were already matched by it.
+
+## 2026-12-03 — ACP model switch replay
+
+- The Windows landing check now drives the ACP model switch replay through the shared scenario runner, which advances the test clock and waits for each turn before dispatching the next command.
+
+## 2026-12-03 — ACP workspace permissions on Windows
+
+- Check both path resolution orders when a Windows ACP edit includes a parent directory segment. Auto-approval requires both destinations to stay within the authorized folders.
+
+## 2026-12-03 — Contributor notes on Windows checks and worktree release
+
+- The development guide now says how to run `check:changed` from Windows bash and how to avoid CRLF in scripted edits.
+- The ship skill now says to release a worktree before retiring its branch and to use `git --no-optional-locks` in it.
+
+## 2026-12-03 — Auto brief keeps a stable prefix
+
+- Auto's coordination brief now opens with fixed rules and puts the provider roster, reviewers and Settings primary in a footer, so a provider's prompt cache keeps the unchanged part when quota state changes.
+
+## 2026-12-03 — Auto brief no longer lists two models under one name
+
+- Auto's coordinator brief now lists each native model once: when two Claude models share an alias (such as Fable 5.1 and 5.2 under "fable"), only the first is listed, so the coordinator can no longer pick the wrong one.
+- Maintainers: a roster check in the provider tests fails when a current catalog model has no launch alias or shares one with another.
+
+## 2026-12-03 — The server logs why each client connection ended
+
+- The server now writes `client-connections.ndjson` beside its trace file. Each client disconnect is recorded with its close code, socket error or expired or revoked session and how long it was connected, as is every request that took more than 3 seconds, timed until its reply was sent.
+- Together with `event-loop-stalls.ndjson`, this tells a client crash or dropped network apart from a server stall.
+
+## 2026-12-03 — Automatic updates reboot Linux servers that need it
+
+- On a Linux server running T3.CodeShip as its background service, the automatic update reboots the machine when the operating system asks for a reboot, once chats have finished, and the machine comes back on the new release with its chats resuming.
+- With no release to install, the nightly update time still drains and reboots a machine that needs it, so kernel fixes do not wait for a release. That reboot never stops a running chat, and it waits for a successful release check.
+- Machines without the reboot helper (`/usr/local/sbin/agent-reboot-if-required`) keep restarting only T3.CodeShip.
+
+## 2026-12-03 — macOS release runner recovery
+
+- Fork macOS releases carry runner fallback across tags and report when GitHub could not assign a runner.
+
+## 2026-12-03 — Finished helpers settle again
+
+- A parent settling a finished delegated helper is no longer refused by the settle gate, which only checks a thread settling itself.
+
+## 2026-12-03 — Idle agent sessions keep open approvals and free their helper processes
+
+- An idle agent session keeps running while an approval or question waits for your answer, for about 4 hours past its idle timeout, so a later answer still reaches the agent.
+- Idle Antigravity sessions now stop the helper processes they started as well as the main agent process, so idle threads free their memory.
+
+## 2026-12-03 — Chromium setup for changed-file checks
+
+- The changed-file gate now installs the Chromium builds required by the selected server and web browser tests.
+
+## 2026-12-03 — Reliable Kiro fork checks
+
+- The Windows check closes the source Kiro session before replaying the fork. ACP replay tests now report unmatched protocol frames after shutdown.
+
+## 2026-12-03 — Landing conflicts name their files
+
+- A landing that stops on a rebase conflict now lists the conflicting files in its error and result line, so the conflict can be resolved without rebasing again to find them.
+
+## 2026-12-03 — Landing overlap warnings and conflict metrics
+
+- Remote landings now show overlapping branches on the submitting machine before staging work.
+- The local landing metrics report ranks files involved in rebase conflicts so maintainers can find recurring overlap.
+
+## 2026-12-03 — Free local check slots after Windows landing failures
+
+- When Windows rejects a landing, CodeShip stops the local check and frees its checkout slot and any landing turn it holds. Later landings can recover a checkout interrupted during setup.
+
+## 2026-12-03 — Clearer landing failures and reliable checkpoint restores
+
+- Landing diagnostics retain the failing test file and case for selected Vitest and Node.js tests.
+- Rewinding a checkpoint after storage cleanup no longer races the background Git index refresh when recreating its worktrees.
+
+## 2026-12-03 — Landing stops on a conflict while it waits
+
+- A landing queued for a checkout slot now rebases onto a main that moves during the wait, so a conflict ends it at once instead of after up to an hour.
+
+## 2026-12-03 — Machine implementation budgets in shadow mode
+
+- Servers report how many implementation seats local memory and CPU support. Operators can override the limit, including setting it to zero.
+- Admission logs compare the current cap with local seat availability and the repository's landing buffer before operators enable enforcement.
+
+## 2026-12-03 — Machine check slots
+
+- Capacity now reflects the landing checkout limit and accounts for checks started over SSH. Peer placement skips hosts with insufficient or unknown available memory.
+- Managed machines use their declared check slots and test worker limits. On Linux and macOS, eligible checks also run at the declared lower CPU priority.
+
+## 2026-12-03 — macOS release recovery
+
+- Retry macOS releases when GitHub cannot assign a build runner, with a second hosted ARM64 image available.
+- Flag three consecutive failed macOS release versions in the release retry workflow.
+
+## 2026-12-03 — Codex sessions on a shared ChatGPT sign-in keep working past their first token
+
+- A Codex session signed in through the shared ChatGPT account now fetches its renewed token while it runs. Before, once the first token expired, every turn in that session failed at start with "400 Bad Request" until Codex was restarted, and Auto and delegated tasks kept sending work to it.
+
+## 2026-12-03 — Signed desktop launch verification
+
+- Restore signed desktop release verification with the Node inspector disabled in packaged apps.
+
+## 2026-12-03 — Landed work frees repository slots
+
+- Idle worktrees with landed work release their implementation slots. Active turns, running commands and unlanded work keep their slots.
+- A repository capacity refusal lists the threads holding slots and why they count, including details reported by linked machines.
+- Existing idle worktrees with unlanded changes count toward capacity. Land the work or settle or archive the thread when the remaining work is no longer needed.
+
+## 2026-12-03 — Repository capacity replay
+
+- Added a read-only report that collapses scheduled capacity retries, counts evidence-backed causes and unknowns, and measures how often landings rechecked under the turn.
+
+## 2026-12-03 — Scheduled tasks keep their model across accounts
+
+- A scheduled task set to switch accounts automatically now runs the model it names on the account with the most allowance left for its reset, instead of Auto's own model.
+- Accounts are ranked by remaining allowance per hour until their weekly reset.
+
+## 2026-12-03 — Windows port-scan process lookup
+
+- Port discovery looks up Windows process names from the environment the server was started with.
+
+## 2026-12-03 — Windows server test fixes
+
+- Windows-only fixture assumptions in the provider, workflow and theme server tests no longer fail the Windows suite.
+
+## 2026-12-03 — Windows usage snapshots
+
+- Saved usage snapshots publish on Windows even when a test or caller names another host platform.
+
+## 2026-12-03 — Clean service stops
+
+- Stopping the Linux service no longer cuts the server's shutdown short: the launcher chain now waits up to 60 s for the server and the unit allows 90 s.
+- Finished commands no longer leave their systemd scope running when a background process outlives them.
+
+## 2026-12-03 — Settling needs proof
+
+- An agent's request to settle a chat is now refused, with the reasons, while its worktree has unmerged work, the unmerged-work check failed, or the newest check or test run through `t3_command_run` did not pass.
+
+## 2026-12-03 — Theme publishing keeps a folder that appears at the theme path on Windows
+
+- `t3 theme set` no longer moves a folder that appears at the destination just before publishing into a backup file on Windows. The folder is restored and the command reports that the destination is a directory.
+
+## 2026-12-03 — Balance Windows landing tests by duration
+
+- Assign the slowest measured Windows test files to separate runners so several long Git and worktree suites do not hold up the same shard.
+
+## 2026-12-03 — Windows device tool cleanup waits out busy files
+
+- On Windows, cleaning up old device tool installs now waits when another program briefly holds the cleanup lock, instead of failing.
+- If the cleanup lock cannot be read until cleanup gives up, the error now says why.
+
+## 2026-12-03 — Windows landing reliability
+
+- Added regression coverage for Windows HTML previews reloading when a stylesheet or script changes.
+- Windows landing checks use native paths and shell fixtures, wait for the work they assert on, and retry temporary worktree removal when another process briefly holds a file lock.
+
+## 2026-12-03 — Parallel Windows landing checks
+
+- Windows landing checks distribute selected Vitest files across eight runners and stop sibling jobs on failure.
+- Landing records identify failing Windows steps, worker startup retries and tracked Cursor cleanup failures.
+
+## 2026-12-03 — Quoted worktree layout tests on Windows
+
+- Added regression coverage for quoted Windows worktree layout commands and redirects.
+
+## 2026-12-03 — Windows relay and worktree test coverage
+
+- Verify relay client ledger behavior on Windows and make Git worktree test fixtures tolerate transient Windows file locks.
+
+## 2026-12-03 — Windows server launcher and provider test fixes
+
+- The server's external-launcher, uninstall, service-launcher, user-manager OOM, Claude executable and Kiro provider tests no longer fail on Windows. Tests that need a POSIX shell script, a systemd unit or a macOS bundle now skip there, and the Windows uninstall shim and PowerShell reveal checks run on every host.
+
+## 2026-12-03 — Background service waits for a slow Windows start-time check
+
+- On Windows, the background service no longer treats the T3 home as still taken when PowerShell is slow to report whether an older server's process ID now belongs to another program. It now waits as long as server startup does for that check.
+
+## 2026-12-03 — Windows test fixes for shared code
+
+- Very deeply nested quotes and lists in an exported thread are now shown as source immediately instead of after a multi-second parse.
+- Windows test runs no longer fail on a locked cache cleanup.
+
+## 2026-12-03 — Windows test fixtures
+
+- Run provider shim, desktop WSL configuration, and mobile clone permission checks with fixtures that work on Windows.
+
+## 2026-12-03 — Windows process and provider test fixes
+
+- Process launcher tests no longer fail on Windows when a stopped process resets its connection, or when Windows ends a helper process together with the process that started it.
+- Provider registry tests no longer miss a status update that arrives before they start listening, which made them time out on slower machines.
+
+## 2026-12-03 — Windows test fixes for SSH and scripts
+
+- Windows test runs no longer fail on the SSH remote Node detection and archive reuse tests, which need a POSIX shell, on path separators in license notices and the dev runner, or on the build-record workflow test.
+
+## 2026-12-03 — Windows suite portability
+
+- Release the SQLite writer before reporting an invalid database so Windows can remove or replace the file.
+- Use portable fixtures for boot services, runtime downloads, worktree storage, and checkout tests on Windows.
+
+## 2026-12-03 — Windows test suite fixes
+
+- Desktop preview session, backend configuration and CLI launcher tests no longer fail on Windows for path-separator or POSIX-only reasons.
+- Tests that drive POSIX remote-host shell scripts through Git Bash are skipped on Windows, where they cannot represent a remote host.
+
+## 2026-12-03 — Windows temporary folder cleanup waits out busy folders
+
+- On Windows, temporary folders used for commit messages, provider installs and similar work are now removed even when another program briefly holds them, instead of failing the operation. Cleanup gives up after seven retries if the folder stays locked.
+
+## 2026-12-03 — Windows web browser test fixes
+
+- The web app's browser tests no longer fail on Windows for path-separator, line-ending or timing reasons.
+- Minimap wheel scrolling is now covered with reduced motion enabled.
+
+## 2026-12-03 — Windows landing worker startup
+
+- Retry the affected test file once when a Windows Vitest worker times out before collecting it.
+
+## 2026-12-02 — Branded empty, launch and all-clear screens
+
+- New chats, empty project views, the hosted connection screen and the startup splash now carry a static CodeShip illustration drawn in your active theme's colours with one short line of plain copy.
+- When no thread is open and every active agent has finished without pending questions, approvals or failures, the idle view switches to a dedicated "All clear" screen.
+- Forced colours hide the decorative illustrations while keeping the plain copy readable, and a brief one-shot entrance plays only at Calm or Expressive motion when reduced motion is off.
+
+## 2026-12-02 — Bundled default Inter and JetBrains Mono fonts
+
+- CodeShip now bundles the variable `Inter` and `JetBrains Mono` OFL-1.1 webfonts (with OFL license notices under `/licenses/`) as the default sans-serif and monospace font pairing, so web and desktop clients render consistent typography even when neither font is installed locally.
+- Critical Latin variable `.woff2` subsets are preloaded and paired with metric-matched fallback `@font-face` rules to eliminate cold-load layout shifts.
+- Custom font-family settings for UI, code, composer, and terminal continue to override the bundled defaults.
+
+## 2026-12-02 — Live theme preview in the command palette
+
+- Highlighting any theme while browsing **Change theme** (or searching themes) in the command palette now previews it live across the app without saving it yet.
+- Moving off a theme, pressing **Backspace**, or closing the command palette restores your previous theme right away; selecting a theme saves it as before.
+
+## 2026-12-02 — Safer macOS command process checks
+
+- The server checks command process start times without creating a separate process group for the lookup.
+
+## 2026-12-02 — Monitoring names the longest-running helper in "Waited on helpers"
+
+- Monitoring: the "Waited on helpers" weak point now names the chat's longest-running helper in monitoring details and fix chats.
+
+## 2026-12-02 — Diff word-emphasis highlight restored
+
+- Fixed inline word-level diff highlights (added and removed spans) falling back to Pierre defaults instead of the app's theme emphasis tint.
+
+## 2026-12-02 — One-line fleet status strip
+
+- Added an opt-in **Fleet status strip** toggle under **Settings → General** that displays a
+  fixed-height, single-line strip of status icons for active chats across all connected machines at
+  the bottom of the sidebar, sorted by status priority.
+- Each icon exposes a plain-word accessible name and tooltip and can be navigated by keyboard
+  (`ArrowLeft`, `ArrowRight`, `Home`, `End`, `Enter`) or clicked to jump straight to that chat.
+
+## 2026-12-02 — Fork release stages the Vite web asset manifest
+
+- Maintainers: `release-fork.yml` now copies `apps/server/dist/client/.vite/manifest.json` to `vite-manifest.release.json` before uploading `js-bundle` so `release-desktop.yml` restores it and the CLI archive smoke test passes.
+
+## 2026-12-02 — A stopped landing stops its relaunch, and a conflict says so
+
+- Maintainers: stopping a landing that had rebased onto a newer main now stops the landing it relaunched and that landing's checks too, also on a remote host, instead of leaving them running.
+- Maintainers: a landing that stops on a rebase conflict prints `{"status":"conflict"}` like every other outcome, so a remote landing reports `conflict` rather than `remote-failed`.
+
+## 2026-12-02 — Landings and their tests work on Apple's git and a nearly full disk
+
+- Maintainers: on Apple's git 2.39, a landing in a partial clone fetches its rebase's file versions before the rebase again, including when the branch has commits not yet pushed. The landing tests pass on that git and no longer depend on the host's free disk space (`T3_LANDING_MIN_FREE_BYTES` sets another floor than 10 GiB) or on how fast macOS reaps a killed process.
+
+## 2026-12-02 — Notification sounds that tell events apart
+
+- Settings → General → Thread notifications has a new "Different sound for each event" option when sound is on. Done, Needs you and Failed each get their own sound, an on/off switch, a volume slider and a Preview button.
+- Bursts play one sound (a more urgent event still gets through), at most four sounds play per minute, and the thread you are looking at in a focused window stays silent.
+- Nothing changes until you turn the option on.
+
+## 2026-12-02 — Linked environments use reachable addresses for link-back
+
+- Link-back prefers HTTPS, including the server’s T3 Connect tunnel, and skips addresses that cannot carry peer credentials securely.
+- If no usable address is available, CodeShip reports it before creating a pairing code.
+
+## 2026-12-02 — Pi extension startup on Windows
+
+- Pi retries when a concurrent Windows reader briefly locks its MCP extension during an update.
+
+## 2026-12-02 — Portable server tests
+
+- Run Codex launch and auth-watch tests without a Codex installation, and verify deeply nested snapshot bytes on Windows.
+
+## 2026-12-02 — Repository slots grow faster when landing is idle
+
+- The automatic limit on active implementation threads can grow by two slots per repository when the fleet's estimated median landing wait is under 2 minutes and at least 4 check slots were free at every sample that day.
+- When the estimated median landing wait exceeds an hour, the limit drops by two slots to ease the backlog. The tuner still makes one decision per day and keeps the automatic limit between 3 and 8.
+
+## 2026-12-02 — A send to an idle thread at the repository cap now waits instead of failing
+
+- When an agent or a linked machine sends a message or attachments to an idle implementation thread and its repository is at the concurrency limit, the send is no longer refused with `repo_capacity_full`. It is queued on the thread, held, and the result says `delivery: "queued"` with a `queuedReason`. The thread starts by itself, oldest send first, when a slot frees; the limit still never goes over. Later agent sends to that thread join the same line in order. Your own messages from the app still start at once and release what waits.
+- Maintainers: `RepoCapWakeQueue` admits the held sends through the same reservation a fresh wake takes. It rechecks every 30 seconds and when a run ends or a thread is archived, deleted or settled.
+
+## 2026-12-02 — Scheduled delivery
+
+- The central delivery schedule can now pick up CodeShip work and ship it through CodeShip’s existing landing gate.
+
+## 2026-12-02 — Scroll-edge shadows and sticky current-prompt header
+
+- Added CSS scroll-driven top edge shadows to the sidebar, conversation timeline, and diff panes that appear only once scrolled and step aside in forced-colors mode.
+- Added a compact one-line sticky header during active agent turns that keeps your current prompt in view while scrolling and jumps back to the prompt row on click.
+
+## 2026-12-02 — Windows CI verification finds runs when GitHub's filter lags
+
+- The landing verifier checks recent Windows CI runs for the exact commit when GitHub's commit filter returns no matches.
+
+## 2026-12-02 — Cleaner suggested CLI commands on Windows
+
+- Commands that `t3` prints for PowerShell, such as `t3 up --base-dir C:\Users\you\.t3`, no longer wrap flags and plain paths in quotes. Values with spaces or special characters stay quoted.
+
+## 2026-12-02 — Windows fixes for layout commands, previews, checkpoints, commits and device tools
+
+- On Windows, a project's `t3.json` worktree layout command that quotes a path (for example one with spaces) now runs as written instead of failing.
+- On Windows, editing a stylesheet or script that an open HTML preview loads now reloads that preview, as it already did on macOS and Linux.
+- On Windows, restoring a checkpoint in a project that is a subfolder of its repository now completes instead of reporting that untracked files remain.
+- On Windows, committing or reviewing changes from a project that is a subfolder of its repository no longer fails while files are still conflicted.
+- On Windows, two cleanups of old device tool installs running at the same time no longer fail with "operation not permitted".
+- Checkpoint restores now remove every file they should even when T3.CodeShip was started with Git's pathspec environment variables (such as `GIT_LITERAL_PATHSPECS`) set.
+- Restored the Windows server checks that blocked landings after the latest upstream sync.
+
+## 2026-12-02 — Windows provider checks
+
+- Reuse the managed Cursor SQLite store during sandbox prewarm so Windows can remove the workspace database after sessions close.
+- Run more OpenCode, ACP Registry, and GitHub transport checks on Windows with native fixtures.
+
+## 2026-12-01 — Maintenance: ACP Registry tar test no longer times out on macOS
+
+- Maintainers: the ACP Registry tar-archive test now reaches its 1 MiB listing with 1,450 files under long nested paths instead of 5,000, and builds the archive with `COPYFILE_DISABLE=1`. On macOS tar otherwise read Mac metadata for each file, and each extra file cost disk time, which pushed the test past its timeout.
+
+## 2026-12-01 — Antigravity connection errors are named and retryable
+
+- When Antigravity loses its connection to Google, before or during a reply, the failed turn now says so, carries the HTTP status and is marked retryable, instead of "Antigravity stopped this turn because of an error."
+- Other Antigravity errors now show their own first line, with secrets removed.
+
+## 2026-12-01 — Antigravity models come back once their quota reads free again
+
+- When an Antigravity account refuses a Gemini or third-party model for quota, that model is held only until a newer usage reading shows its quota has room again. Before, the hold lasted until the refusal's reset time even after the quota had recovered. Delegation, Auto routing and the model list now offer the model again as soon as that reading arrives.
+
+## 2026-12-01 — A refused Antigravity quota waits an hour before a reading frees it
+
+- An Antigravity quota that refused a model is freed by a usage reading only when that reading was taken at least an hour after the refusal. Antigravity can refuse while its usage bar still shows room, so an earlier reading could have retried the refused model over and over.
+
+## 2026-12-01 — Worktree release ignores a harmless macOS git notice
+
+- Releasing a finished worktree no longer stops with "Incomplete Git inspection" on Macs whose Command Line Tools git reports `child setpgid ... Operation not permitted` while still succeeding. Any other git warning still stops the release.
+
+## 2026-12-01 — Unpushed base commits on Azure DevOps are refused up front
+
+- Starting a thread or a remote delegate from a commit that was never pushed to Azure DevOps now says to push it first, before any thread is created. It used to create the thread, which then failed with "the remote end hung up unexpectedly".
+
+## 2026-12-01 — Command receipts for t3_command_run
+
+- Every `t3_command_run` command now leaves a receipt the server writes itself: the command, its folder, the git checkout and commit it started at, its exit code, and the SHA-256 of the last output its end reported. The new `t3_command_receipts` tool lists a thread's receipts, newest first, so a test or build result can be cited from the record instead of the agent's own summary.
+
+## 2026-12-01 — Finished commands show a one-line receipt
+
+- Finished command rows in the chat, on web and mobile, now show how the command ended: a check on success, then its duration, exit code and output line count. A failed command keeps its failure mark. Any part the provider did not report is left out, so Claude commands show no exit code, and a command whose start and end arrived together shows no duration.
+- A folded turn now adds the total time spent in commands (background monitors excluded), for example "Worked for 8m · 14 tools · 6 files · 3m in commands".
+- Claude turn usage no longer shows a made-up reasoning token count of 0.
+
+## 2026-12-01 — Monitoring counts compaction time as time lost
+
+- Monitoring now counts the time a chat spends compacting its context as time lost, so "Context compacted" chats are ranked by the minutes they lost instead of showing none. Chats already analyzed are analyzed again.
+- OpenCode: an automatic compaction in the middle of a turn no longer reports the whole turn as its duration.
+
+## 2026-12-01 — The delivery manifest names CodeShip's iteration and secret scan
+
+- Maintainers: `project.agent.yaml` now gives the Azure DevOps iteration path and states the landing the shared delivery engine uses, and delivery-engine runs on CodeShip pass the shared secret scan as well as `vp run check:changed`.
+
+## 2026-12-01 — Diff and tool colours in themes
+
+- Themes can set their own colours for added, removed and hunk-header lines in diffs and
+  for running, successful and failed tool calls, with backgrounds for diff lines. Themes that leave
+  them out get colours derived from their palette.
+- The theme editor lists these colours under "Diffs and tool calls" in advanced mode, with
+  a button to return any of them to the derived colour.
+- The blue and orange diff colour scheme still takes precedence over a theme's diff colours.
+- The theme editor's contrast check covers diff tints on both surfaces, changed-word emphasis
+  and tool text, and a typed diff colour that is not valid is flagged instead of kept.
+- The blue and orange diff scheme uses a darker orange for removed-line text in light mode so it meets contrast guidelines.
+
+## 2026-12-01 — Edit rows show their size and first hunk
+
+- Edit rows in the chat show how many lines they added and removed (`+12 -3`) without expanding
+  them.
+- Expanding any edit, not only a failed one, now shows its first hunk (up to 40 lines, syntax
+  coloured) above **Open diff**. The row takes its final height as soon as it opens, so the
+  timeline no longer jumps when the diff arrives. Shared (guest) chats still show no diffs.
+
+## 2026-12-01 — Icon bench for brand-mark candidates
+
+- Maintainers: `vp run icons:bench` renders brand-mark candidates at every size CodeShip draws them (16 to 1024 px, 1x and 2x, as the bare mark and the app tile), with blur, greyscale, Android and iOS masks and a Dock row, into one contact sheet. It prints how much of each rendition is anti-aliased, with gates at 16 and 20 px. `docs/operations/brand-icons.md` lists every place the mark and app tile are drawn, with their sizes.
+
+## 2026-12-01 — Identity rail for projects and machines
+
+- **Settings → Appearance → Identity rail** adds a 2px colored line to sidebar rows and a hairline
+  under the chat header, so you can tell which project or machine a chat belongs to before you
+  type. Choose **Project** (default), **Machine** or **Off**.
+- Rail colors are checked for at least 3:1 contrast against the sidebar, the chat header and the
+  active, selected and hovered rows in every built-in theme, and stay clear of the reds and ambers
+  that status uses. Projects use their icon color, on web and mobile alike. A machine's rail is its
+  badge color, so one machine never shows two.
+- **Machine colors** in Appearance lets you pick a color for each machine, or leave it on
+  **Automatic**, which skips colors you picked. It recolors the badge too, so it shows whatever the
+  rail setting is, follows you to your other devices, and has a reset for all picks.
+- Projects whose automatic color was red, rose, orange, amber or yellow now get pink or lime, so
+  they don't read as a status.
+- Machine badges no longer use red or amber, so a machine that had one now shows a new color.
+- The project label and machine badge stay, and forced-colors mode shows a short letter tag
+  instead of the line.
+
+## 2026-12-01 — A landing conflict in the landing scripts no longer wedges the worktree
+
+- Maintainers: when a landing's rebase conflicts in the landing script or a lock hook, it now stops with the conflict and leaves the branch as it was. Before, every ref update failed on the half-rebased file, `git rebase --abort` included.
+- The lock hooks run a copy of the check that the lander saves in the git folder beside its lock, not the checkout's scripts, and the lander's own rebase runs no hooks.
+
+## 2026-12-01 — Manual steps of one cause show as one item
+
+- Agents now mark each manual step with its class (the root cause), why it needs you (money, a bot check, a legal requirement, hardware or break-glass), the check that closes it and the work item that fixes the cause. Steps of one class from any machine show as one item under **Same cause** on the Manual steps page and the mobile thread list, counted once in the badge; open it to decide each step.
+- Agents refuse to file a step for any other reason, close a step once its check passes, and open a work item to fix the class when a second step of it appears within 30 days.
+
+## 2026-12-01 — A chat that starts right after your computer wakes no longer fails on an MCP sign-in
+
+- When renewing an expired MCP sign-in failed just after a wake, a Claude chat that started within the next minute stopped with "Claude has not renewed an expired MCP sign-in yet", and a delegated task stayed failed. The chat now waits for the next try, up to three tries a minute apart, and then starts. It shows that message only when a renewal is still running after four minutes.
+
+## 2026-12-01 — A usage-limit stop no longer counts as a failed run in Monitoring
+
+- Monitoring listed a chat under "Runs failed" when a usage limit had stopped one of its runs, and counted that run's whole working time as lost, although "Stopped by usage limits" already counted the same stop. A run whose last error is a usage limit now counts only under usage limits. A run that failover carried past a limit and that then failed for another reason still counts as a failed run.
+- Past chats are analyzed again, so their weak points and lost time change too.
+- A fix chat for "Runs failed" is now told that time lost is the working time of the failed runs and that usage-limit stops are counted elsewhere.
+
+## 2026-12-01 — Motion levels and a pause for looping indicators
+
+- **Settings → Appearance → Motion** replaces the panel animation slider with **Off**, **Calm** and
+  **Expressive**. Calm, the default, slides panels briefly and runs spinners, pulses and shimmer
+  only in the chat in front of you. Your old slider value carries over: 0 ms becomes Off, up to
+  200 ms Calm, longer Expressive.
+- **Pause continuous indicators** stops every looping indicator, in Settings or from the command
+  palette. While your system asks for reduced motion, every loop stays still. The Calm preset now
+  also lowers Expressive motion to Calm.
+
+## 2026-12-01 — Delegated tasks stay on the Claude account they name
+
+- A delegated task, new thread or scheduled run that names a Claude plan account without Auto now
+  runs on that account. Before, adding any pay-per-use Claude account, even a disabled one, could
+  silently move it to another account.
+- With **Switch accounts at usage limits** off, a thread on a plan account you picked now stays on
+  it and waits for its reset at a limit. Before, a pay-per-use account could let its next turn move
+  to another account. **Usage** now says which threads still move. With switching on, limited
+  threads switch as before.
+- Leaving a pay-per-use account for plan capacity now keeps the model and options you chose.
+- A pay-per-use account that is signed out, disabled, turned off for the project or barred from
+  background work no longer changes the order of your plan accounts for that work.
+
+## 2026-12-01 — Child chats can nest under their parent
+
+- A new opt-in setting, **Nest child chats** (Settings → General, or the command palette), lists
+  forks and launched chats under the chat they came from, folded by default with a count, up to
+  two levels deep. It works on web, desktop and mobile, and pins and folders still decide where a
+  chat lists.
+- On web and desktop, **Show only this chat's family** in a row's context menu or the command
+  palette shows only the chat that family started from and every chat that came from it, behind a
+  strip that clears the filter.
+
+## 2026-12-01 — Pay-per-use Claude accounts stop at their free grant
+
+- CodeShip now stops a pay-per-use Claude account once its estimated spend this cycle reaches its grant less a 10% safety margin, even while Anthropic still accepts calls. Nothing more is routed to it until the next cycle. Usage → API credits and agents' usage readout show **Grant used: stopped by CodeShip**. Spend that cannot be fully priced, or history that cannot be read or is shared with another account, counts as spent. Raising the grant lifts the stop once the estimate is back under it.
+- If Anthropic reports a payment or charge for an account (anything other than "credit balance is too low"), CodeShip disables that account and shows why. Turn off automatic reload in Anthropic Console billing, enable the account again, then use **Check API credit** to lift the stop.
+- **Check API credit** does not run on an account stopped at its grant.
+
+## 2026-12-01 — Provider update tests skip POSIX-only installs on Windows
+
+- For people who work on T3.CodeShip: five provider update tests that build POSIX-style npm, pnpm and Yarn installs no longer run on Windows hosts that can create symlinks, where they always failed and blocked landings whose changes selected them.
+
+## 2026-12-01 — Quota-aware Auto for new work
+
+- On environments participating in the canary, choose **Auto** to let the destination pick an eligible account and model for a new thread, delegation or scheduled task. It checks funding, remaining allowance and the providers needed for upcoming workflow rounds. An established conversation keeps its provider. When Auto has no eligible route, a launch is refused before any thread is created, and an assignment-isolated review routes only among Claude accounts.
+- Usage meters exposed through MCP now include the percentage remaining and the time until a reported reset. When every candidate is limited, a one-time scheduled task can wait for the earliest known recovery.
+- A scheduled task's `excludeVendorFamily` constraint also steers quota-aware Auto. When no other vendor family has room, the task still runs on an excluded one. Tier constraints don't change quota-aware picks, which always use each provider's top Auto profile.
+- Maintainers: every fresh quota-aware Auto launch (chat, delegation, `t3_thread_launch`, scheduled task and Auto reviewer) goes through `AutoQuotaRouting`. It keeps the AB#7420 guarantees (project permissions, runtime modes, required options, pins, named targets, child affinity, provider-then-account rotation when meters are unknown) and reads its rotation from recorded starts, so it survives a restart. It commits each decision on the run inside its admission permit and a retried command keeps its first route, so it replaces the in-memory `FreshAutoLaunchLedger`, which has no reservations left to release. Its workflow protection, built from accepted workflow declarations, also keeps the cross-provider combinations that brainstorms and reviews need, so it replaces the separate `CrossProviderWorkflowLedger` preservation in the entry below, which had no caller yet. Removed the duplicate `FreshAutoSelector`, the unwired `AutoQuotaAllowance` evaluator with `AccountRouting.usableAllowances`, and the `ProviderWorkflowRequirements` stage model with `@t3tools/shared/providerWorkflow`.
+
+## 2026-12-01 — Restarting a stalled run recovers it instead of counting as a steer
+
+- When T3.CodeShip restarts a run after a usage limit, the restart is now recorded as a recovery. Monitoring counts it as a retry and no longer reports it as "Restarted to steer" with advice to give the whole brief up front. Only a message you send while a run is going counts as a steer.
+- An agent can now recover a run whose provider went silent by sending `t3_thread_send` with `mode: "restart"` and `continuationOfRunId` set to that run. The run restarts as a recovery, even when the agent works on a different task. Before, such a restart from another task waited in the queue behind the stalled run and never started. A restart that names a run that is no longer the chat's running run is refused.
+
+## 2026-12-01 — Remote landings survive a dropped SSH connection
+
+- Maintainers: a landing offloaded to another machine (`land --remote`) now runs detached there, so a dropped SSH connection or a sleeping laptop no longer kills it hours into its checks or its wait for the turn. The lander reconnects and picks up the output where it stopped, and stopping the lander stops the remote run. It reports `remote-disconnected` only when it cannot reach the run again for about a quarter of an hour.
+- Maintainers: the remote probe reports the checkout's folder as it is on disk, so `~/Projects/CodeShip` is found under its real name on case-insensitive volumes.
+
+## 2026-12-01 — Render budget check installs its browser
+
+- Maintainers: `vp run check:changed` installs Chromium before the render budget runs, so a web or shared source change no longer fails the Windows check for lack of a browser.
+
+## 2026-12-01 — Maintenance: the render budget check passes on macOS
+
+- Maintainers: the app render scenarios open the diff panel with the same shortcut the app binds (Cmd+D on macOS, Ctrl+D elsewhere), so `node scripts/render-metrics.ts check` and `vp run check:changed` no longer time out on a Mac.
+
+## 2026-12-01 — The per-repository implementation cap tunes itself from landing waits
+
+- The fleet-wide cap on active or landing implementation threads per repository now moves between 3 and 8 by itself, at most one step a day: up when yesterday's fleet median wait for the landing turn was under 10 minutes and at least 2 check slots stayed free all day, down when that wait was over 30 minutes. It starts at 4, each server keeps its value across restarts, and a machine that sat out some days takes the newest decision a linked machine made instead of tuning from a stale value. `T3CODE_REPO_IMPLEMENTATION_CAP` still sets a fixed cap that wins.
+- `orchestrator_capabilities` reports the cap in use per repository (`capacity.repoImplementationCapByRepo`), its latest tuning decision (`capacity.repoCapDecisionByRepo`) and yesterday's local landing-turn wait (`capacity.landingWaitForTurnByRepo`), so linked machines tune from the same numbers. Older linked machines that do not report them still count.
+
+## 2026-12-01 — Retired settings stop following you between machines
+
+- Settings that are no longer shared between machines are now dropped from each machine's shared settings and refused when a linked machine still sends them, instead of being passed between machines forever.
+- Maintainers: `RETIRED_SHARED_SETTING_KEYS` in `packages/contracts/src/sharedSettings.ts` lists shared keys that are gone, and `migrateRetiredSettingsKeys` in `apps/server/src/serverSettings.ts` is the one place a retired or renamed `settings.json` key is mapped to the keys that replace it when settings load.
+
+## 2026-12-01 — Review a linked agent’s settlement request
+
+- In Machines & access or mobile Connections, review the caller and exact chat before approving or
+  denying a one-time settlement.
+
+## 2026-12-01 — Chats that handed off their remaining work settle instead of waiting for you
+
+- An agent's guidance for settling a chat no longer treats a follow-up it filed for an automation, or work another chat holds, as unfinished. Once the chat's own requested work is done and verified and nothing it started is still running, it settles and names each handed-off item as pending with its link. Before, such chats stayed active with nothing left to wake them until you came back to ask.
+- A chat with its own unmerged commits or a failed check still stays open, and an agent may not file work it can do now just to settle.
+- Maintainers: the MCP tool-use evals add `settle-answer-after-handoff` and `settle-after-landing-with-handoff`.
+
+## 2026-12-01 — Chats no longer settle while a finished command or delegate is reporting back
+
+- A chat waiting on a background command or delegated task no longer auto-settles in the moment that work finishes, before the agent has read its result. Such chats used to drop out of the active list and reappear a second later.
+
+## 2026-12-01 — Chats sharing a worktree settle without stranding its work
+
+- A chat that shares its worktree with another active chat, such as one it launched with
+  `create_threads`, now settles on its own instead of staying active forever. The last active chat
+  in that worktree keeps its unmerged work in view and gets its pull request, and the "run when the
+  thread settles" action waits for it, so it never runs under a chat still working there.
+
+## 2026-12-01 — Maintenance: the slot-contention test now runs on macOS
+
+- Maintainers: the `SQLITE_NOTADB` slot test in `scripts/check-changed.test.ts` matched the slot by its unresolved temp path, which never equals the resolved path macOS reports, so it injected no failure there.
+
+## 2026-12-01 — Agents stop starting duplicate work and children in removed worktrees
+
+- `delegate_task` and `t3_thread_launch` take an optional `scopeKey` naming the work, such as a work item id. While a task or open thread with that key is still running, the agent gets it back (marked `existingForScopeKey`) instead of a second one; two launches for the same key at the same moment start only one.
+- `delegate_task` and `create_threads` refuse to start a child in, or from, the caller's worktree once that worktree has been removed, instead of creating a thread bound to a folder that no longer exists.
+
+## 2026-12-01 — Status shapes, unread markers and one-shot moments
+
+- Every chat status in the sidebar now has its own shape, drawn in the text colour, so states
+  stay apart in greyscale and Windows high contrast. Goal and usage limit no longer reuse the
+  working and failed shapes.
+- A finished chat you have not opened keeps one dot on its row until you open it. It replaces the
+  row's other marker rather than adding one.
+- When a chat finishes, needs you or fails while you watch, its row plays one short moment
+  (under half a second) that settles into the marker: a sweep, a beacon, or a colour change.
+  Moments never replay when you scroll or reopen the sidebar, a burst plays one, and Off or
+  reduced motion plays none.
+- Themes, including imported theme files, can set optional colours for calm, attention, alarm
+  and done-unread status, as text and surface (`statusRoles`). Themes without them look the
+  same as before.
+
+## 2026-12-01 — Monitoring's "Stopped by hand" counts only your stops
+
+- **Stopped by hand** in Monitoring now counts only runs you stopped with Stop or Force stop, and
+  only their time as lost. Before, it also counted runs a scheduled task skipped, runs an agent
+  stopped and child chats stopped along with their parent. Their failures were then counted twice.
+- An agent that stops a chat without giving a reason is now shown as **Stopped by an agent**, and a
+  chat stopped along with its parent as **Stopped with its parent**. Before, both read **Stopped by
+  user**.
+- Stored analyses are made again with the new count.
+
+## 2026-12-01 — The upstream sync goes first on the files it resolves
+
+- Maintainers: while the weekly upstream sync resolves conflicts, other changes to those files, and to the files that import them, wait to land. `land` and the pre-push check name the time the hold ends; every other change lands as usual. A sync that stops renewing its hold frees main within 90 minutes.
+
+## 2026-12-01 — The ThreadPage token can come from 1Password
+
+- **Settings → Threads → ThreadPage** takes the token from a secret source such as 1Password, as well as typed in. A token rotated only in 1Password is picked up the next time ThreadPage refuses the old one, so Manual steps and scheduled checks keep working without pasting it on every machine.
+- After a refusal, the server reads 1Password again at most once a minute, then less often, up to once an hour while nothing changes, to stay under the service account's daily read limit. **Refresh provider status** in **Settings → Providers & models** reads it at once.
+- When the token cannot be read from its secret provider, Manual steps says so and links to the setting, and a scheduled task's ThreadPage check answers `not_connected`.
+
+## 2026-12-01 — An agent's turn-end settle or archive survives a server restart
+
+- When an agent settles or archives its own chat during its turn, the request is now saved with the chat. If T3.CodeShip restarts or updates before the turn ends, the chat still settles or archives once the turn completes. Before, the request was lost and the chat stayed active. As before, a failed turn leaves the chat as it was, and so does pinning, snoozing or unsettling the chat, or sending it a new message, before the turn ends.
+
+## 2026-12-01 — The update popup shows every change, with a time that does not drift
+
+- The update popup now lists all the changes of each release, in the order the release notes give them. Before, a wrapped line counted as a change of its own, only the last few lines showed, and each was cut at 220 characters.
+- Every release in the popup is headed the same way, by its version and when it was cut, for example "2026.1201.10 · today at 9:02 AM". A relative age ("14h ago") sits beside the time only when the exact time is known, so a release known only by its day is never given a false age.
+- Releases named by their day, such as 2026.1130.9, show that day. A release with more changes than the popup holds says how many more are on GitHub.
+
+## 2026-12-01 — Every update leaves a receipt
+
+- After each update, the server writes a receipt when it next starts. The receipt records the old
+  and new version, how long the server waited for running work to finish, how many agent turns the
+  restart cut (per provider), and how many awaited background commands were lost. It also records
+  whether the installer applied the update, rolled it back, failed or never ran, with its log when
+  there is one. For each chat that was active just before the update, it records how much of that
+  chat's first turn afterwards came from the provider's prompt cache.
+- Agents can read the receipts with the `t3_environment_update_receipts` tool.
+
+## 2026-12-01 — Upgrade chaos harness gates every merge
+
+- Maintainers: a new CI job, Upgrade Chaos, runs on Linux, Windows and macOS. It boots real servers with a fake provider CLI that streams tokens and calls T3 tools, then swaps to the next release mid-turn, rolls back, and kills the server during an app tool call. It captures each agent's `tools/list` and fails when the tool list drifts. It also kills the server or a child agent while a parent waits in `delegate_task` and right after an interrupt, and checks that the right turns resume in the right worktree and that parents wake (AB#8097). Known update defects are recorded as expected failures linked to their fixes (AB#8111 frozen tool list; AB#8103 pinned install, in the desktop update tests), so the job stays green until a fix flips its case. Run it locally with `T3CODE_UPGRADE_CHAOS=1 vp test run` in `apps/server`.
+
+## 2026-12-01 — Updates from T3 Code (266e92fa9d)
+
+- T3.CodeShip now tracks issues: connect GitHub, GitLab, Azure DevOps, Forgejo or Linear (several accounts and teams), browse and filter them on the new Issues page on web and mobile, save filter views, and link issues to chats so agents can read and update them.
+- Durable workflows arrive on web and mobile. A run can ask you questions with described choices, carry tags and a subject you can search by, and named pools cap how many runs work at once.
+- Agents can read, open, update and merge pull requests, read failing CI logs and re-run checks, and land a whole GitHub stack in one merge, all through T3.CodeShip's tools.
+- Linked environments go further: link several at once, read and join their chats, open their localhost previews and forwarded ports on this machine, and see every machine on the new environments map.
+- The whole app is translated into every supported language. On a Mac you can dictate with Apple Speech, and dictation keeps recording into its chat when you switch away.
+- A project can now cover several repositories, worktree layout commands run only after you approve them, and `t3.json` can name sparse-checkout patterns for new worktrees.
+- Side chats, subagents and linked chats open the same way everywhere, cmd+K can settle, pin or snooze the current chat, starting providers show their real startup step, and many smaller fixes and speedups come along.
+
+## 2026-12-01 — Usage meters keep one warning threshold
+
+- Maintainers: the check that every web and mobile usage meter reads the shared warning threshold now also catches a cutoff compared against a variable named `percent`, the form the mobile API credit bar used.
+
 ## 2026-11-30 — Migrations keep the previous release able to open the database
 
 - Maintainers: a new test migrates a database to the previous release's migrations, then to
@@ -856,6 +3689,12 @@
 ## 2026-11-27 — Claude turns survive a slow settings read
 
 - When a busy machine delays the worker that reads another Claude account's settings past its 30-second deadline, CodeShip reads them once more. If that read also runs out of time, the turn is retried as one whose message was never sent, instead of failing with "Claude's settings could not be resolved (account-worker: timeout)".
+
+## 2026-11-26 — Updates from T3 Code
+
+- The Issues page brings issues from configured trackers into one list. You can narrow it by project or status.
+- Chat timestamps follow system time-zone changes while the app is open. Scheduled times update when you change zones, too.
+- Pair existing linked environments again after upgrading. Renewed links now keep access to the threads they started, and unlinking a machine revokes its renewed credentials.
 
 ## 2026-11-26 — Faster checks for test-cache regressions
 
@@ -1872,6 +4711,32 @@
 ## 2026-11-20 — Thread creation retries survive a removed provider
 
 - When an agent retries a thread creation that was already accepted, it gets back the thread it created even if that thread's provider instance has since been removed.
+
+## 2026-11-19 — A held upstream sync resumes after upstream moves on
+
+- Maintainers: `node scripts/upstream-sync.ts begin` on a sync branch a held run pushed now reports `resumed` and keeps the upstream that branch merged, also when upstream has new commits since. It used to start a second upstream merge on top of the resolved one.
+- Maintainers: when `node scripts/upstream-sync.ts land` merges a main whose newest release-notes entry is newer than the sync's entries, the sync's entries now take that date, so the notes it puts on top stay newest first. Before, the release-notes check rejected them. When the new date would repeat a heading, `land` holds on the release-notes conflict instead.
+
+## 2026-11-19 — Follow-ups to the T3 Code update
+
+- On Windows, when a spawn helper fails, stopping the commands it started now times each command from its own start rather than from when it was queued. This narrows the chance that a process started meanwhile by a reused process id is stopped with them. A tree stop that fails or cannot start is now logged, and no longer falls back to ending the command by a process id that may already name another process. When a command's launch fails, or its spawn helper fails before it starts, its output now ends and its pending input writes fail, and input written or ended after the helper has let a command go fails at once. A command cancelled through its abort signal now reports the cancellation and is stopped with the signal it asked for, as Node does. A command reports that it closed only once its output has ended, also when its spawn helper fails.
+- Where commands start through spawn helpers (on Windows, and on Linux without GNU `env -C`), a command still running when the server shuts its spawn helpers down can still receive input, be stopped and report when it exits. A command whose output is closed after it exits, while a process it started still holds that output, now finishes instead of keeping the server running.
+- Maintainers: the lint rule against two tests with one title now recognizes `@effect/vitest`'s `layer`, and aliases of its `it` such as `it as effectIt`, only where the name resolves to that import as a value. A local helper or parameter named `layer` no longer opens a describe block, and tests written with an aliased `it` count. The rules that prefer `Effect.catchTags` and `Effect.fn` likewise no longer miss a call beside a local type named like the import.
+- Maintainers: when `node scripts/upstream-sync.ts begin` resumes a held sync branch that lacks the current main, it now fetches and merges main in as one of the run's merges, dating the sync's release-notes entries as `land` does, and prints the files left to resolve. Before, a branch held on a conflict with main had to be merged by hand, which skipped that dating and failed the release-notes check. If that merge is aborted instead, `land` merges main again rather than trying a push main refuses.
+
+## 2026-11-19 — Updates from T3 Code
+
+- A first run now opens one Welcome page instead of a three-step wizard.
+- Kiro joins the providers, and Claude Fable 5.2 is in the model picker. The picker checks for new models when it opens, and you can @-mention a model in the composer to name it for the agent.
+- A stopped chat resumes its provider session where it left off, `/clear` starts a fresh session in the same chat, and a scheduled task can run in one chat with a fresh session each run.
+- Agents can restyle T3.CodeShip with theme colors and CSS, and other apps can use T3.CodeShip through MCP: run **Use T3.CodeShip in another app (MCP)** from the command palette.
+- The computer stays awake while agents work (**Keep awake while agents work**, on by default), and you can send a message while its attachments still upload.
+- T3 Connect asks you to approve each new device, and an agent's sign-in can be approved through T3 Connect instead of a code.
+- Cursor usage and limits come from the Cursor account the Cursor agent signs in with, a `CURSOR_API_KEY`, or a token you give for limits. The **Enable Cursor usage** prompt and its macOS Keychain access are gone, and a machine with only the Cursor CLI's login shows no Cursor usage.
+- Pull request comments can be added to the chat, and watched pull requests react to check suites and host events instead of waiting for the two-minute sweep. GitLab reviews can request changes, and a merged merge request can be reverted.
+- In Ukrainian, the mobile app also translates the message of its alerts for an archived project, a draft or pending task being discarded, triage that could not start, and a server that could not be deregistered.
+- A subagent's thread settles when its parent thread settles, is archived or is deleted, even with automatic settlement turned off, and never opens a pull request for its work.
+- Maintainers: `vp run typecheck` and `vp run check:changed` print only Effect's errors and warnings. Its suggestions, which numbered several hundred after this update's Effect upgrade, stay in the editor.
 
 ## 2026-11-19 — Automatic updates run daily on desktop and background servers
 

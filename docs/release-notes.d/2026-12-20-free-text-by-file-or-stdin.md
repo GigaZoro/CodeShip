@@ -1,4 +1,0 @@
-## 2026-12-20 — Agent instructions pass long text by file or stdin
-
-- ACP agents whose T3 tools are missing now end the terminal fallback call with `-` and feed the tool's JSON arguments on stdin: a quoted heredoc on macOS and Linux, a pipe in PowerShell. `acp-mcp-call` no longer takes the arguments as a command-line argument; it exits with status 2 if it gets them that way, or if stdin is a terminal. On a Mac whose endpoint security agent kills a node process when its working directory and last argument pass 1 KiB, a long delegate brief used to stop the call silently with exit 137. Calls that feed the JSON on stdin show up as T3 tool calls, including Windows calls through `T3_ACP_MCP_CALL`.
-- The ship skill and the weekly upstream sync and UI feedback triage tasks now pass comments, item bodies and criteria to the work-item helpers in files.

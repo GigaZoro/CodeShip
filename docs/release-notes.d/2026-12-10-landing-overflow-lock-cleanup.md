@@ -1,3 +1,0 @@
-## 2026-12-10 — Cancelled landings no longer leave locked overflow checkouts registered
-
-- A landing cancelled while Git was still creating its temporary overflow checkout left that checkout registered and locked, and `git worktree prune` skips locked entries, so `git worktree list` kept growing. Removing an overflow checkout now unlocks that checkout's own registration, however far Git got, so the prune that follows deletes it. Other worktrees' locks are untouched, a checkout someone moved elsewhere keeps its lock, and a cleanup that cannot ask Git keeps the checkout marked so the next landing retries it.

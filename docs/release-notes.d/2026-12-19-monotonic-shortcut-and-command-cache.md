@@ -1,4 +1,0 @@
-## 2026-12-19 — The snapshot shortcut and command lookups keep time when the system clock jumps
-
-- The desktop snapshot shortcut's double-press guard and the 30-second cache of where commands such as `git` and `codex` were found now measure elapsed time on a clock that only moves forward. Before, if the system clock moved back (a time sync, a manual change, or waking from sleep), the shortcut could ignore presses and a stale command location could be reused until the clock caught up.
-- Maintainers: a new lint rule, `t3code/no-wall-clock-duration`, reports an elapsed time, time limit or deadline computed from `Date.now()`, `Clock.currentTimeMillis` or `Clock.currentTimeNanos` outside tests. A per-file baseline holds the existing cases and can only shrink. `node scripts/lint-baseline.ts` now applies each ratchet's ignore patterns, which it previously skipped.

@@ -1,3 +1,0 @@
-## 2026-12-19 — A stopped unmerged-work check leaves no merge files in the checkout
-
-- When a check for unmerged commits timed out or was cancelled while a repository's custom merge driver was running, Git left the driver's `.merge_file_*` inputs in the thread's checkout as stray untracked files. The check now runs that merge in a temporary folder outside the checkout. It reads which files use a merge driver from the `.gitattributes` committed at `HEAD`, which needs Git 2.40 or later; on older Git, or when a driver's command names a path inside the checkout, a branch whose merge needs that driver stays counted as unmerged.

@@ -1,3 +1,0 @@
-## 2026-12-20 — Maintainers: the shared test cache tests no longer fail at random on Windows
-
-- Maintainers: in `scripts/check-changed.test.ts`, the stand-in for another run that writes the shared test cache now waits for readers before it commits, as `check:changed`'s own publish does. Without that wait, its commit could meet the last publish's brief read on Windows and fail the run with "database is locked". The stand-in now reports that wait and the tests require it, so losing it fails them on every platform. A commit that fails, or a stand-in that stops before it commits, fails the test that waits for it instead of the whole run.
