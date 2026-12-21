@@ -1,6 +1,42 @@
+import { EnvironmentId, ThreadId } from "@t3tools/contracts";
 import { describe, expect, it } from "vite-plus/test";
 
-import { subagentCardDetail, subagentDetailPreview } from "./subagentDisplay.js";
+import {
+  isBackgroundCommand,
+  subagentCardDetail,
+  subagentDetailPreview,
+  subagentGroupSummary,
+} from "./subagentDisplay.js";
+
+describe("background command presentation", () => {
+  const agent = { origin: "app_owned", childThreadId: null, status: "failed" } as const;
+  const command = {
+    ...agent,
+    command: { command: "vp test run", cwd: "/repo", logPath: "/logs/test", timeoutMinutes: 5 },
+  };
+
+  it("counts commands separately from agents without changing the failure signal", () => {
+    expect(subagentGroupSummary([command, command])).toEqual({
+      label: "2 commands",
+      failed: true,
+      active: false,
+    });
+    expect(subagentGroupSummary([agent, agent]).label).toBe("2 subagents");
+    expect(subagentGroupSummary([command, { ...agent, status: "running" }])).toEqual({
+      label: "2 tasks",
+      failed: true,
+      active: true,
+    });
+  });
+
+  it("requires an app-owned command without a local or remote child", () => {
+    expect(isBackgroundCommand({ ...command, origin: "provider_native" })).toBe(false);
+    const threadId = ThreadId.make("child");
+    const remoteChild = { threadId, environmentId: EnvironmentId.make("linked"), label: "remote" };
+    expect(isBackgroundCommand({ ...command, childThreadId: threadId })).toBe(false);
+    expect(isBackgroundCommand({ ...command, remoteChild })).toBe(false);
+  });
+});
 
 describe("subagentDetailPreview", () => {
   it("prefers progress for live work and results for settled work", () => {
