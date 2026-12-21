@@ -2367,7 +2367,7 @@ describe("chat folders", () => {
       chatFolders,
     });
 
-  it("lists saved folders first before the other chats, active before settled, matching names loosely", () => {
+  it("lists active chats in saved folders and puts filed history in Settled", () => {
     const layout = build([
       makeThread({ id: ThreadId.make("plain"), title: "Plain" }),
       makeThread({
@@ -2398,13 +2398,13 @@ describe("chat folders", () => {
     expect(layout.items.map((item) => item.thread.id)).toEqual([
       "opt",
       "auto",
-      "settled-auto",
       "plain",
+      "settled-auto",
     ]);
     expect(layout.hiddenSettledCount).toBe(0);
   });
 
-  it("shows an empty saved folder in the full list only", () => {
+  it("keeps an empty saved folder manageable without listing it in active work", () => {
     const withEmpty = buildHomeChatFolders({
       saved: ["Empty"],
       names: ["Optimization", "Unsaved"],
@@ -2423,15 +2423,12 @@ describe("chat folders", () => {
       }).folderHeaders.map((header) => [header.folder.label, header.index]);
 
     expect({ full: headers(null), oneMachine: headers(threads[0]!.environmentId) }).toEqual({
-      full: [
-        ["Empty", 0],
-        ["Optimization", 0],
-      ],
+      full: [["Optimization", 0]],
       oneMachine: [["Optimization", 0]],
     });
   });
 
-  it("lists a folder's settled chats as far as its older ones are loaded, with a row for the rest", () => {
+  it("keeps older filed chats behind the same Settled page limit and folder filter", () => {
     const threads = [
       makeThread({ id: ThreadId.make("plain"), title: "Plain" }),
       makeThread({ id: ThreadId.make("auto"), title: "Auto", folder: "Autopilot" }),
@@ -2450,69 +2447,97 @@ describe("chat folders", () => {
         settledAt: "2026-05-01T00:00:00.000Z",
       }),
     ];
-    // "Archive" is named only by older chats that are not loaded.
-    const chatFolderOlder = new Map([
-      [
-        "chat-folder:autopilot",
-        {
-          isListed: (thread: EnvironmentThreadShell) => thread.id !== "below",
-          unloadedCount: 3,
-          state: null,
-        },
-      ],
-      [
-        "chat-folder:archive",
-        { isListed: () => true, unloadedCount: 2, state: "loading" as const },
-      ],
-    ]);
-    const layout = (folderExpanded: Readonly<Record<string, boolean>> | undefined) =>
+    const layout = (settledFolder?: string) =>
+      buildThreadListV2Items({
+        threads: [
+          ...threads,
+          makeThread({
+            id: ThreadId.make("elsewhere"),
+            title: "Other",
+            settledOverride: "settled",
+            settledAt: NOW,
+          }),
+        ],
+        environmentId: null,
+        searchQuery: "",
+        now: NOW,
+        chatFolders,
+        settledFolder,
+        settledLimit: 1,
+      });
+    const filtered = layout("autopilot");
+    expect(layout().settledCount).toBe(3);
+    expect(filtered.items.map((item) => item.thread.id)).toEqual(["auto", "plain", "recent"]);
+    expect(filtered.hiddenSettledCount).toBe(1);
+    expect(filtered.settledCount).toBe(2);
+    expect(layout("other").settledCount).toBe(0);
+  });
+
+  it("settling the last chat hides its folder but leaves its history reachable", () => {
+    const saved = makeThread({
+      id: ThreadId.make("only"),
+      title: "Only",
+      folder: "Optimization",
+      settledOverride: "settled",
+      settledAt: NOW,
+    });
+    const result = build([saved]);
+    expect(result.folderHeaders).toEqual([]);
+    expect(result.settledCount).toBe(1);
+    expect(result.listedSettledThreads).toEqual([saved]);
+    expect(chatFolders?.folders.map((folder) => folder.label)).toContain("Optimization");
+  });
+
+  it("folds deep descendants in one step and keeps children of unlisted parents reachable", () => {
+    const child = (id: string, parent: string) =>
+      makeThread({
+        id: ThreadId.make(id),
+        title: id,
+        launchedFrom: { threadId: ThreadId.make(parent) },
+      });
+    const threads = [
+      child("b", "a"),
+      child("c", "b"),
+      child("other", "away"),
+      makeThread({ id: ThreadId.make("a"), title: "Root" }),
+    ];
+    const layout = (open: boolean) =>
       buildThreadListV2Items({
         threads,
         environmentId: null,
         searchQuery: "",
         now: NOW,
-        chatFolders: buildHomeChatFolders({
-          saved: [],
-          names: ["Autopilot", "Archive"],
-          folderExpanded,
-        }),
-        chatFolderOlder,
+        chatNesting: { openState: new Map([[`${environmentId}:a`, open]]) },
+        folderExpanded: { "agents:unlisted": open },
       });
-    const open = layout(undefined);
-    const items = buildThreadListV2ListItems({
-      items: open.items,
-      pendingTasks: [],
-      folderHeaders: open.folderHeaders,
-      folderFooters: open.folderFooters,
-    });
-    const closed = layout({ "chat-folder:autopilot": false });
+    expect(layout(false).items.map((item) => [item.thread.id, item.nestedChildCount])).toEqual([
+      ["a", 2],
+    ]);
+    expect(layout(false).folderHeaders[0]?.hiddenCount).toBe(1);
+    expect(layout(true).items.map((item) => item.thread.id)).toEqual(["a", "b", "c", "other"]);
+  });
 
-    expect({
-      rows: items.map((item) =>
-        item.type === "v2-thread"
-          ? item.item.thread.id
-          : item.type === "v2-folder-more"
-            ? `${item.folderKey} +${item.hiddenCount} (${item.listedCount} listed, ${item.state})`
-            : item.key,
-      ),
-      listed: Object.fromEntries(open.listedFolderSettledCounts),
-      closedHidden: closed.folderHeaders.map((header) => [header.folder.label, header.hiddenCount]),
-    }).toEqual({
-      rows: [
-        "v2-folder:chat-folder:archive",
-        "chat-folder:archive +2 (0 listed, loading)",
-        "v2-folder:chat-folder:autopilot",
-        "auto",
-        "recent",
-        "chat-folder:autopilot +4 (1 listed, null)",
-        "plain",
-      ],
-      listed: { "chat-folder:archive": 0, "chat-folder:autopilot": 1 },
-      closedHidden: [
-        ["Archive", 0],
-        ["Autopilot", 6],
-      ],
+  it("turns off workstream grouping without rewriting assignments or hiding unclassified chats", () => {
+    const threads = [
+      makeThread({ id: ThreadId.make("launch"), title: "Launch", kind: "landing" }),
+      makeThread({ id: ThreadId.make("plain"), title: "Plain" }),
+      makeThread({ id: ThreadId.make("filed"), title: "Filed", folder: "Optimization" }),
+    ];
+    const layout = buildThreadListV2Items({
+      threads,
+      environmentId: null,
+      searchQuery: "",
+      now: NOW,
+      chatFolders,
+      workstreamLabels: new Map(),
     });
+    expect(layout.folderHeaders.map((h) => h.folder.label)).toEqual([
+      "Optimization",
+      "Landing",
+      "Unclassified",
+    ]);
+    expect(layout.items.map((item) => item.thread.id)).toEqual(["filed", "launch", "plain"]);
+    expect(build(threads).folderHeaders.map((h) => h.folder.label)).toEqual(["Optimization"]);
   });
 
   it("leaves pinned and snoozed chats where they are", () => {
@@ -2531,10 +2556,7 @@ describe("chat folders", () => {
       }),
     ]);
 
-    // The saved folder still shows, empty, after the pinned row.
-    expect(layout.folderHeaders.map((header) => [header.folder.label, header.index])).toEqual([
-      ["Optimization", 1],
-    ]);
+    expect(layout.folderHeaders).toEqual([]);
     expect(layout.items.map((item) => item.thread.id)).toEqual(["pinned"]);
     expect(layout.snoozedCount).toBe(1);
   });

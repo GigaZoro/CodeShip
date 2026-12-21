@@ -621,7 +621,7 @@ export const ThreadListV2FolderHeader = memo(function ThreadListV2FolderHeader(p
         onPress={() => props.onToggle(folder)}
         style={({ pressed }) => ({ opacity: pressed ? 0.6 : 1 })}
       >
-        {folder.kind === "chats" ? (
+        {folder.kind === "chats" || folder.kind === "automatic" ? (
           <SymbolView name="folder" size={16} tintColorClassName={mutedTint} />
         ) : folder.kind === "project" ? (
           props.project ? (
@@ -1090,6 +1090,7 @@ export const ThreadListV2Row = memo(function ThreadListV2Row(props: {
   readonly inProjectFolder?: boolean;
   /** Set when the setting nests child chats: the row's depth under its parent chat. */
   readonly nestDepth?: number | undefined;
+  readonly agentSummary?: string | undefined;
   readonly nestedChildCount?: number | undefined;
   readonly nestedChildrenExpanded?: boolean | undefined;
   readonly onSetNestedChildrenOpen?: (threadKey: string, open: boolean) => void;
@@ -1278,7 +1279,11 @@ export const ThreadListV2Row = memo(function ThreadListV2Row(props: {
   const nestedChildCount = props.nestedChildCount ?? 0;
   const nestedChildrenExpanded = props.nestedChildrenExpanded === true;
   const nestedChildrenLabel =
-    nestedChildCount > 0 ? tn(nestedChildCount, "{count} child chat", "{count} child chats") : null;
+    nestedChildCount > 0
+      ? [tn(nestedChildCount, "{count} child chat", "{count} child chats"), props.agentSummary]
+          .filter(Boolean)
+          .join(", ")
+      : null;
   const nestedChildrenActionLabel = nestedChildrenExpanded
     ? t("Hide child chats")
     : t("Show child chats");
@@ -2309,6 +2314,18 @@ export const ThreadListV2Row = memo(function ThreadListV2Row(props: {
           )}
         </View>
       </View>
+      {props.agentSummary ? (
+        <Text
+          className={cn(
+            "text-xs",
+            selected
+              ? selectedThreadRowColors.mutedForegroundClassName
+              : rowAppearance.mutedForegroundClassName,
+          )}
+        >
+          {props.agentSummary}
+        </Text>
+      ) : null}
       {props.searchMatch ? (
         <View className="mt-1" style={{ paddingLeft: titleTextInset }}>
           <ThreadSearchMatchExcerpt

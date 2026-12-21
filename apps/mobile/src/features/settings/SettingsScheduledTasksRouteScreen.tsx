@@ -1,3 +1,6 @@
+import { allScheduledTasksUp } from "@t3tools/client-runtime/scheduled-task-attention";
+import { TaskHealthLine } from "./TaskHealthLine";
+import { NO_GROUP_PREFERENCE_KEY, useTaskGroupExpansion } from "./useTaskGroupExpansion";
 import { t, tn, tx } from "../../lib/i18n";
 import * as Dialog from "../../components/ui/Dialog";
 import { useAtomValue } from "@effect/atom-react";
@@ -23,6 +26,7 @@ import type {
 import {
   formatLastRunAgo,
   formatScheduledTaskRunTime,
+  taskHealthSummary,
   formatTimeAgo,
   pinnedTaskRunThreadId,
   resolveScheduledTaskPlacement,
@@ -150,7 +154,6 @@ import { resolveInheritedDefaultModelSelection } from "@t3tools/shared/serverSet
 import { useEnvironmentQuery } from "../../state/query";
 import { usePaginatedBranches } from "../../state/queries";
 import { connectedEnvironmentIdsAtom } from "../../state/presentation";
-import { mobilePreferencesAtom, saveMobilePreferences } from "../../state/preferences";
 import { ListSection } from "../../components/ui/ListSection";
 import { serverEnvironment } from "../../state/server";
 import { threadEnvironment } from "../../state/threads";
@@ -261,9 +264,6 @@ const canOperateAllAtom = Atom.family((key: string) =>
     ),
   ).pipe(Atom.withLabel(`mobile-scheduled-task-can-operate:${key}`)),
 );
-
-/** The collapsed-groups preference stores this for the tasks without a group. */
-const NO_GROUP_PREFERENCE_KEY = "\u0000no-group";
 
 /** Keyed by environment ids: the task lists each one stored for the machines it links to. */
 const linkedScheduledTaskListsAtom = Atom.family((key: string) =>
@@ -755,7 +755,7 @@ function ScheduledTasksContent(props: { readonly workspace?: boolean }) {
         : "",
     ),
   );
-  const collapsedKeys = useCollapsedScheduledTaskGroups();
+  const groupExpansion = useTaskGroupExpansion();
   const projectNameOf = (environmentId: EnvironmentId, projectId: ProjectId) => {
     for (const group of projectGroups) {
       const member = group.members.find(
@@ -856,8 +856,7 @@ function ScheduledTasksContent(props: { readonly workspace?: boolean }) {
                 items={section.items}
                 environments={visibleEnvironments}
                 statsLists={statsLists}
-                collapsed={collapsedKeys.isCollapsed(section.key ?? NO_GROUP_PREFERENCE_KEY)}
-                onToggle={() => collapsedKeys.toggle(section.key ?? NO_GROUP_PREFERENCE_KEY)}
+                expansion={groupExpansion}
                 now={now}
                 labelOf={labelOf}
                 projectIdsFor={projectIdsFor}
@@ -2483,28 +2482,6 @@ function WebhookScheduleDetails({
   );
 }
 
-function useCollapsedScheduledTaskGroups() {
-  const preferences = useAtomValue(mobilePreferencesAtom);
-  const save = useAtomCommand(saveMobilePreferences);
-  const collapsed = AsyncResult.isSuccess(preferences)
-    ? (preferences.value.collapsedScheduledTaskGroups ?? [])
-    : [];
-  return {
-    isCollapsed: (key: string) => collapsed.includes(key),
-    toggle: (key: string) =>
-      save({
-        transform: (current) => {
-          const keys = current.collapsedScheduledTaskGroups ?? [];
-          return {
-            collapsedScheduledTaskGroups: keys.includes(key)
-              ? keys.filter((candidate) => candidate !== key)
-              : [...keys, key],
-          };
-        },
-      }),
-  };
-}
-
 /**
  * One group of tasks across the visible machines: a header with its numbers and Pause group, then
  * the shared tasks, then each machine's own tasks (their rows name the machine).
@@ -2515,8 +2492,7 @@ function ScheduledTaskGroupSection({
   items,
   environments,
   statsLists,
-  collapsed,
-  onToggle,
+  expansion,
   now,
   labelOf,
   projectIdsFor,
@@ -2533,8 +2509,7 @@ function ScheduledTaskGroupSection({
     readonly environmentId: EnvironmentId;
     readonly tasks: ReadonlyArray<ScheduledTaskRunStats>;
   }>;
-  readonly collapsed: boolean;
-  readonly onToggle: () => void;
+  readonly expansion: ReturnType<typeof useTaskGroupExpansion>;
   readonly now: number;
   readonly labelOf: (environmentId: EnvironmentId) => string;
   readonly projectIdsFor: (environmentId: EnvironmentId) => readonly ProjectId[] | null;
@@ -2550,12 +2525,20 @@ function ScheduledTaskGroupSection({
   );
   // A shared task changes through one copy only; sync carries it to the others.
   const changeable = items.map(scheduledTaskListItemGroupCopy);
-  const summary = summarizeScheduledTaskGroup(
-    items.flatMap(scheduledTaskListItemCopies),
-    (environmentId, taskId) =>
-      statsLists
-        .find((list) => list.environmentId === environmentId)
-        ?.tasks.find((stats) => stats.id === taskId),
+  const copies = items.flatMap(scheduledTaskListItemCopies);
+  const normal =
+    groupKey !== null &&
+    allScheduledTasksUp(
+      copies.map((copy) => copy.task),
+      now,
+    );
+  const key = groupKey ?? NO_GROUP_PREFERENCE_KEY;
+  const collapsed = expansion.isCollapsed(key, normal);
+  const onToggle = () => expansion.toggle(key, normal);
+  const summary = summarizeScheduledTaskGroup(copies, (environmentId, taskId) =>
+    statsLists
+      .find((list) => list.environmentId === environmentId)
+      ?.tasks.find((stats) => stats.id === taskId),
   );
   const action =
     groupKey === null ? null : scheduledTaskGroupAction(changeable.map(({ task }) => task));
@@ -2640,7 +2623,12 @@ function ScheduledTaskGroupSection({
         };
   const healthText =
     healthParts === null ? null : t("24h: {runs} · {failed} · {limited}", healthParts);
-  const summaryText = [tn(summary.count, "{count} task", "{count} tasks"), nextRun]
+  const summaryText = [
+    normal
+      ? tn(summary.count, "{count} process normal", "{count} processes normal")
+      : tn(summary.count, "{count} task", "{count} tasks"),
+    nextRun,
+  ]
     .filter((part) => part !== null)
     .join(" · ");
 
@@ -2770,6 +2758,10 @@ function SharedTaskRow({
   readonly onDuplicate: (environmentId: EnvironmentId, task: ScheduledTask) => void;
 }) {
   const { environmentId, task } = group.primary;
+  const health = taskHealthSummary(
+    group.copies.map((copy) => copy.task),
+    now,
+  );
   const groupCopy = scheduledTaskGroupCopy(group);
   const folderMenu = useScheduledTaskFolderMenu(groupCopy.environmentId);
   const openThread = useOpenScheduledTaskThread();
@@ -2888,7 +2880,7 @@ function SharedTaskRow({
           oneMachine
             ? t("Edit {title}, runs on one machine", { title: task.title })
             : t("Edit {title}, runs on every machine", { title: task.title })
-        }${task.description ? `, ${task.description}` : ""}${[...failingChecks].map(([id, text]) => `, ${labelOf(id)}: ${text}`).join("")}`}
+        }${task.description ? `, ${task.description}` : ""}, ${health.accessibilityLabel}${[...failingChecks].map(([id, text]) => `, ${labelOf(id)}: ${text}`).join("")}`}
         onPress={() => onEdit(environmentId, task)}
         className="min-w-0 flex-1 gap-1 active:opacity-70"
       >
@@ -2901,8 +2893,8 @@ function SharedTaskRow({
         <Text className="text-sm text-foreground-muted" numberOfLines={2}>
           {describeSchedule(task)}
           {` · ${oneMachine ? t("One machine") : t("Every machine")}`}
-          {task.enabled ? "" : ` · ${t("Paused")}`}
         </Text>
+        <TaskHealthLine summary={health} />
         {group.copies.map((copy) => (
           <View key={copy.environmentId} className="gap-0.5">
             <Text className="text-sm text-foreground-muted" numberOfLines={2}>
@@ -3107,16 +3099,17 @@ function LinkedMachineTasks({
                   project,
                   describeSchedule(task),
                   // An offline machine runs nothing, so its reported next run would mislead.
-                  !task.enabled
-                    ? t("Paused")
-                    : !offline && task.nextRunAt !== null
-                      ? formatNextScheduledTaskRun(task.nextRunAt, now)
-                      : null,
+                  task.enabled && !offline && task.nextRunAt !== null
+                    ? formatNextScheduledTaskRun(task.nextRunAt, now)
+                    : null,
                   lastRun,
                 ]
                   .filter((part) => part !== null && part !== "")
                   .join(" · ")}
               </Text>
+              <TaskHealthLine
+                summary={taskHealthSummary([{ ...task, snapshotAt: machine.seenAt }], now)}
+              />
               {noWorkSkip === null ? null : (
                 <Text className="text-sm text-foreground-muted" numberOfLines={1}>
                   {noWorkSkip}
@@ -3291,6 +3284,7 @@ function EnvironmentTasks({
   };
 
   const renderTask = (task: ScheduledTask, index: number) => {
+    const health = taskHealthSummary([task], now);
     const runThreadId = lastRunThreadId(task);
     const boundThreadId =
       scheduledTaskThreadMode(task) === "new_thread" ? null : (task.threadId ?? null);
@@ -3308,7 +3302,7 @@ function EnvironmentTasks({
       >
         <Pressable
           accessibilityRole="button"
-          accessibilityLabel={`${task.title}${inGroup ? t(", on {machine}", { machine: environment.label }) : ""}${project === null ? "" : t(", in {project}", { project })}${task.description ? `, ${task.description}` : ""}${task.shared ? (task.shared.runOn === "one" ? t(", runs on one machine") : t(", runs on every machine")) : ""}${task.modelUnavailableHere ? t(", runs the default model here") : ""}${noWorkSkip === null ? "" : `, ${noWorkSkip}`}${failingCheck === null ? "" : `, ${failingCheck}`}`}
+          accessibilityLabel={`${task.title}, ${health.accessibilityLabel}${inGroup ? t(", on {machine}", { machine: environment.label }) : ""}${project === null ? "" : t(", in {project}", { project })}${task.description ? `, ${task.description}` : ""}${task.shared ? (task.shared.runOn === "one" ? t(", runs on one machine") : t(", runs on every machine")) : ""}${task.modelUnavailableHere ? t(", runs the default model here") : ""}${noWorkSkip === null ? "" : `, ${noWorkSkip}`}${failingCheck === null ? "" : `, ${failingCheck}`}`}
           accessibilityHint={
             runThreadId === null ? t("Opens the task editor.") : t("Opens the task's last run.")
           }
@@ -3328,11 +3322,9 @@ function EnvironmentTasks({
             {inGroup ? `${environment.label} · ` : ""}
             {project === null ? "" : `${project} · `}
             {describeSchedule(task, tasks.data?.timeZone)}
-            {!task.enabled
-              ? ` · ${t("Paused")}`
-              : task.nextRunAt
-                ? ` · ${formatNextScheduledTaskRun(task.nextRunAt, now)}`
-                : ""}
+            {task.enabled && task.nextRunAt
+              ? ` · ${formatNextScheduledTaskRun(task.nextRunAt, now)}`
+              : ""}
             {task.modelUnavailableHere ? ` · ${t("Runs the default model here")}` : ""}
             {task.shared
               ? task.shared.runOn === "one"
@@ -3341,6 +3333,7 @@ function EnvironmentTasks({
               : ""}
             {lastRunText(task, now) ? ` · ${lastRunText(task, now)}` : ""}
           </Text>
+          <TaskHealthLine summary={health} />
           {noWorkSkip === null ? null : (
             <Text className="text-sm text-foreground-muted" numberOfLines={1}>
               {noWorkSkip}

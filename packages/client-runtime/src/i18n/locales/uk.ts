@@ -4123,6 +4123,7 @@ const catalog: MessageCatalog = {
   "Chat analysis": "Аналіз чату",
   "Chat code block": "Блок коду з чату",
   "Chat deleted": "Чат видалено",
+  "Chat folders": "Папки чатів",
   "chat width": "ширина чату",
   "Chat width": "Ширина чату",
   "ChatGPT account": "Обліковий запис ChatGPT",
@@ -12182,6 +12183,7 @@ const catalog: MessageCatalog = {
   "Originally queued, then promoted to steer the active turn":
     "Спершу було в черзі, потім підвищено до скерування активного ходу",
   Other: "Інше",
+  "Other agent chats": "Інші чати агентів",
   "Other Bluetooth": "Інші Bluetooth",
   "Other files": "Інші файли",
   "Other folders": "Інші папки",

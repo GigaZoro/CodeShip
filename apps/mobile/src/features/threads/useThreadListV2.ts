@@ -4,7 +4,7 @@ import {
   type OlderSettledScope,
   type OlderSettledViewTargets,
 } from "@t3tools/client-runtime/state/threads";
-import { threadFolderKey, type EnvironmentId } from "@t3tools/contracts";
+import type { EnvironmentId } from "@t3tools/contracts";
 import {
   useCallback,
   useLayoutEffect,
@@ -15,11 +15,7 @@ import {
 } from "react";
 
 import { scopedProjectKey } from "../../lib/scopedEntities";
-import {
-  useOlderSettledShelf,
-  useOlderSettledShelfGrowth,
-  useOlderSettledShelves,
-} from "../../state/olderSettledShelf";
+import { useOlderSettledShelf, useOlderSettledShelfGrowth } from "../../state/olderSettledShelf";
 import type { PendingNewTask } from "../../state/use-pending-new-tasks";
 import {
   buildThreadListV2Items,
@@ -29,9 +25,7 @@ import {
   threadListV2LayoutTime,
   THREAD_LIST_V2_SETTLED_INITIAL_COUNT,
   THREAD_LIST_V2_SETTLED_PAGE_COUNT,
-  type ThreadListV2ChatFolderOlder,
   type ThreadListV2ChatFolders,
-  type ThreadListV2Folder,
   type ThreadListV2Grouping,
 } from "./threadListV2";
 import { computeThreadMoveAvailability } from "./threadOrder";
@@ -49,8 +43,6 @@ function useKeySet(newlineSeparatedKeys: string): ReadonlySet<string> {
 }
 
 type LayoutInput = Parameters<typeof buildThreadListV2Items>[0];
-
-const NO_FOLDERS: ReadonlyArray<ThreadListV2Folder> = [];
 
 /**
  * The React Compiler drops unread dependencies, so pass the expired-grace version through
@@ -96,6 +88,10 @@ export function useThreadListV2(input: {
   readonly selectedThreadKey: string | null;
   readonly grouping: ThreadListV2Grouping | null;
   readonly chatFolders: ThreadListV2ChatFolders | null;
+  readonly settledFolder?: string | undefined;
+  readonly workstreamLabels?: LayoutInput["workstreamLabels"];
+  readonly unlandedRuns?: LayoutInput["unlandedRuns"];
+  readonly folderExpanded?: LayoutInput["folderExpanded"];
   readonly chatNesting: LayoutInput["chatNesting"];
 }) {
   const { threads, workingShelfEnabled, grouping, chatFolders } = input;
@@ -140,6 +136,7 @@ export function useThreadListV2(input: {
           .map((ref) => scopedProjectKey(ref.environmentId, ref.projectId))
           .sort(),
     input.searchQuery.trim(),
+    input.settledFolder,
   ]);
   // A target holds only in the view it was raised in; another view starts from the first page.
   const filterViewKey = JSON.stringify([
@@ -166,10 +163,13 @@ export function useThreadListV2(input: {
     : settledTarget.scopeKey === scopeKey
       ? (settledTarget.count ?? initialCount)
       : initialCount;
-  // Filed chats list in their folders, which page their own older chats.
+  // Omit folder completely for all history. A null scope would exclude every filed chat.
   const settledScopes = useMemo(
-    () => scopes.map((scope) => ({ ...scope, folder: null })),
-    [scopes],
+    () =>
+      input.settledFolder === undefined
+        ? scopes
+        : scopes.map((scope) => ({ ...scope, folder: input.settledFolder })),
+    [scopes, input.settledFolder],
   );
   const olderSettledShelf = useOlderSettledShelf(
     {
@@ -185,46 +185,6 @@ export function useThreadListV2(input: {
     },
   );
   const { isListed, unloadedCount } = olderSettledShelf;
-  // Settled chats each folder shows, once the user asks it for older ones.
-  const folderTargets = targets?.folders;
-  const folders = chatFolders?.folders ?? NO_FOLDERS;
-  const folderShelfInputs = useMemo(
-    () =>
-      folders.map((folder) => {
-        return {
-          id: folder.key,
-          scopes: scopes.map((scope) => ({ ...scope, folder: threadFolderKey(folder.label) })),
-          expanded: folder.expanded,
-          visibleCount: filtered ? 0 : (folderTargets?.get(folder.key) ?? 0),
-          searching,
-          filtered,
-        };
-      }),
-    [folders, folderTargets, scopes, searching, filtered],
-  );
-  const folderShelves = useOlderSettledShelves(folderShelfInputs, {
-    requested: targets?.folderPages,
-    setRequested: pageRequestSetters.folder,
-  });
-  const chatFolderOlder = useMemo(
-    () =>
-      new Map(
-        folders.flatMap((folder, index) => {
-          const shelf = folderShelves[index];
-          if (shelf === undefined) return [];
-          const older: ThreadListV2ChatFolderOlder = {
-            isListed: shelf.isListed,
-            unloadedCount: shelf.unloadedCount,
-            hasMorePages: shelf.hasMorePages,
-            visibleCount: filtered ? folderTargets?.get(folder.key) : undefined,
-            state: shelf.loading ? "loading" : null,
-            failed: shelf.failed,
-          };
-          return [[folder.key, older] as const];
-        }),
-      ),
-    [folders, folderShelves, filtered, folderTargets],
-  );
   const layout = useMemo(
     () =>
       buildThreadListV2Items({
@@ -253,7 +213,10 @@ export function useThreadListV2(input: {
         selectedThreadKey: input.selectedThreadKey,
         grouping,
         chatFolders,
-        chatFolderOlder,
+        settledFolder: input.settledFolder,
+        workstreamLabels: input.workstreamLabels,
+        folderExpanded: input.folderExpanded,
+        unlandedRuns: input.unlandedRuns,
         chatNesting: input.chatNesting,
         isListedSettled: isListed,
         unloadedSettledCount: unloadedCount,
@@ -286,7 +249,10 @@ export function useThreadListV2(input: {
       input.selectedThreadKey,
       grouping,
       chatFolders,
-      chatFolderOlder,
+      input.settledFolder,
+      input.workstreamLabels,
+      input.folderExpanded,
+      input.unlandedRuns,
       input.chatNesting,
       isListed,
       unloadedCount,
@@ -326,12 +292,6 @@ export function useThreadListV2(input: {
   ]);
   useOlderSettledShelfGrowth([
     { shelf: olderSettledShelf, listedCount: layout.listedSettledThreads.length },
-    ...folders.flatMap((folder, index) => {
-      const shelf = folderShelves[index];
-      return shelf === undefined
-        ? []
-        : [{ shelf, listedCount: layout.listedFolderSettledCounts.get(folder.key) ?? 0 }];
-    }),
   ]);
   const paging = {
     showMoreSettled: () => {
@@ -346,28 +306,7 @@ export function useThreadListV2(input: {
         });
       }
     },
-    showMoreInFolder: (folderKey: string) => {
-      const shelf = folderShelves[folders.findIndex((folder) => folder.key === folderKey)];
-      const footer = layout.folderFooters.find((entry) => entry.folderKey === folderKey);
-      if (shelf === undefined || footer === undefined) return;
-      const count = filtered
-        ? shelf.showMoreFiltered(
-            footer.listedCount,
-            layout.listedFolderSettledCounts.get(folderKey) ?? 0,
-          )
-        : footer.listedCount + THREAD_LIST_V2_SETTLED_PAGE_COUNT;
-      setViewTargets((current) => ({
-        ...current,
-        folders: new Map(
-          [...(current.folders ?? [])].filter(([key]) =>
-            folders.some((folder) => folder.key === key),
-          ),
-        ).set(folderKey, count),
-      }));
-    },
     retrySettled: olderSettledShelf.retry,
-    retryFolder: (folderKey: string) =>
-      folderShelves[folders.findIndex((folder) => folder.key === folderKey)]?.retry(),
   };
   // LegendList can keep a footer's handlers across a filter change, since the footer compares
   // equal, so they act on the committed shelves when pressed.
@@ -377,15 +316,7 @@ export function useThreadListV2(input: {
     committedPaging.current = paging;
   });
   const showMoreSettled = useCallback(() => committedPaging.current.showMoreSettled(), []);
-  const showMoreInFolder = useCallback(
-    (folderKey: string) => committedPaging.current.showMoreInFolder(folderKey),
-    [],
-  );
   const retrySettled = useCallback(() => committedPaging.current.retrySettled(), []);
-  const retryFolder = useCallback(
-    (folderKey: string) => committedPaging.current.retryFolder(folderKey),
-    [],
-  );
   const contentOnlyThreadKeys = useKeySet([...layout.contentOnlyThreadKeys].sort().join("\n"));
   const pendingTasks = useMemo(() => {
     const scopedProjectKeys =
@@ -411,7 +342,6 @@ export function useThreadListV2(input: {
         items: layout.items,
         pendingTasks,
         folderHeaders: layout.folderHeaders,
-        folderFooters: layout.folderFooters,
         needsYouCount: layout.needsYouCount,
         needsYouLaterCount: layout.needsYouLaterCount,
         finishedNotSeenCount: layout.finishedNotSeenCount,
@@ -461,9 +391,7 @@ export function useThreadListV2(input: {
     items,
     contentOnlyThreadKeys,
     olderSettledShelf,
-    retryFolder,
     retrySettled,
-    showMoreInFolder,
     showMoreSettled,
     getListedArrangement,
   };

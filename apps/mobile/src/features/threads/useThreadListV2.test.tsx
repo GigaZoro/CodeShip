@@ -50,7 +50,7 @@ it("reuses a large thread list across tab renders and updates when its inputs ch
   vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
   using _globals = { [Symbol.dispose]: () => vi.unstubAllGlobals() };
   const shelfAtom = Atom.make<ReadonlyMap<EnvironmentId, OlderSettledShelfEnvironment>>(new Map());
-  // The Settled shelf reads `shelfAtom`; the list has no chat folders, whose shelves read none.
+  // The Settled shelf reads `shelfAtom` across all folders unless the user picks one.
   const settledShelves = Atom.make((get) => [get(shelfAtom)]);
   const noShelves = Atom.make<
     ReadonlyArray<ReadonlyMap<EnvironmentId, OlderSettledShelfEnvironment>>
@@ -142,7 +142,7 @@ it("reuses a large thread list across tab renders and updates when its inputs ch
     snoozePresetMinute: nextMinute.now,
   });
 
-  // Each chat folder has a shelf of its own older chats, which must keep the list stable too.
+  // Filing an active chat must keep the resulting list stable across tab changes.
   const chatFolders: (typeof input)["chatFolders"] = {
     folders: [
       {
@@ -382,7 +382,7 @@ it("reuses a large thread list across tab renders and updates when its inputs ch
   expect(olderSettledThreads.retryPages).not.toHaveBeenCalled();
   seen.at(-1)!.retrySettled();
   expect(vi.mocked(olderSettledThreads.retryPages).mock.calls).toEqual([
-    [undefined, { environmentId, projectIds: null, folder: null }, 1],
+    [undefined, { environmentId, projectIds: null }, 1],
   ]);
   expect(seen.at(-1)!.settledFooter?.failed).toBe(true);
   await act(async () =>
@@ -427,13 +427,15 @@ it("reuses a large thread list across tab renders and updates when its inputs ch
   vi.mocked(olderSettledThreads.retryPages).mockClear();
   keptRetrySettled();
   expect(vi.mocked(olderSettledThreads.retryPages).mock.calls).toEqual([
-    [undefined, { environmentId: otherEnvironmentId, projectIds: null, folder: null }, 1],
+    [undefined, { environmentId: otherEnvironmentId, projectIds: null }, 1],
   ]);
 
   const folderInput = {
     ...input,
     chatFolders,
-    settledShelfExpanded: false,
+    settledFolder: "autopilot",
+    settledShelfExpanded: true,
+    settledLimit: 0,
     projectRefs: [{ environmentId, projectId: ProjectId.make("project-test") }],
   };
   const folderPages = () =>
@@ -554,7 +556,7 @@ it("reuses a large thread list across tab renders and updates when its inputs ch
     return scope.pages === 0 ? readyFolder : pendingFolder;
   });
   await act(async () => root.render(<Probe input={folderInput} tab="chats" />));
-  await act(async () => seen.at(-1)!.showMoreInFolder("chat-folder:autopilot"));
+  await act(async () => seen.at(-1)!.showMoreSettled());
   expect(folderPages()).toBeGreaterThan(0);
   await act(async () =>
     root.render(
@@ -576,13 +578,13 @@ it("reuses a large thread list across tab renders and updates when its inputs ch
   };
   await act(async () => root.render(<Probe input={firstView} tab="chats" />));
   expect(readPage.mock.calls).toEqual([]);
-  const keptShowMoreInFolder = seen.at(-1)!.showMoreInFolder;
-  await act(async () => seen.at(-1)!.showMoreInFolder("chat-folder:autopilot"));
+  const keptShowMoreForFolder = seen.at(-1)!.showMoreSettled;
+  await act(async () => seen.at(-1)!.showMoreSettled());
   expect(folderPages()).toBe(1);
   await act(async () => {
     await untilPage(1);
   });
-  await act(async () => seen.at(-1)!.showMoreInFolder("chat-folder:autopilot"));
+  await act(async () => seen.at(-1)!.showMoreSettled());
   expect(folderPages()).toBe(2);
   await act(async () => {
     await untilPage(2);
@@ -603,10 +605,6 @@ it("reuses a large thread list across tab renders and updates when its inputs ch
     ],
   ]);
 
-  const collapsedFolders = {
-    ...chatFolders,
-    folders: chatFolders.folders.map((folder) => ({ ...folder, expanded: false })),
-  };
   const disposed = new Promise<void>((resolve) => {
     registry.onNodeRemoved = (node) => {
       if (node.atom.label?.[0].startsWith("environment-data:orchestration:older-settled-page:")) {
@@ -618,7 +616,7 @@ it("reuses a large thread list across tab renders and updates when its inputs ch
     };
   });
   await act(async () =>
-    root.render(<Probe input={{ ...firstView, chatFolders: collapsedFolders }} tab="chats" />),
+    root.render(<Probe input={{ ...firstView, settledShelfExpanded: false }} tab="chats" />),
   );
   expect(folderPages()).toBe(0);
   await disposed;
@@ -626,7 +624,7 @@ it("reuses a large thread list across tab renders and updates when its inputs ch
   readPage.mockClear();
   const nextView = { ...firstView, selectedTags: ["odd"] };
   await act(async () =>
-    root.render(<Probe input={{ ...nextView, chatFolders: collapsedFolders }} tab="chats" />),
+    root.render(<Probe input={{ ...nextView, settledShelfExpanded: false }} tab="chats" />),
   );
   await act(async () => root.render(<Probe input={nextView} tab="chats" />));
   const reopenedDepth = folderPages() ?? 0;
@@ -635,7 +633,7 @@ it("reuses a large thread list across tab renders and updates when its inputs ch
       await untilPage(reopenedDepth);
     });
   expect.soft(readPage.mock.calls).toEqual([]);
-  await act(async () => keptShowMoreInFolder("chat-folder:autopilot"));
+  await act(async () => keptShowMoreForFolder());
   await act(async () => {
     await untilPage(1);
   });

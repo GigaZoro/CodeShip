@@ -181,9 +181,10 @@ scheduled run starts there; its **Open** shows the scheduled tasks.
 
 ### Automation repairs
 
-On web and desktop, **Automation could not fix these problems** groups failed agent runs,
-stalled runs and unmerged work by cause, in **Needs you**. Expand a group to open its chats, or
-choose the heading to fold the groups away.
+**Automation could not fix these problems** groups failed agent runs, stalled runs and
+unmerged work by cause. Look in **Needs you** on web and desktop or above the chat list on
+mobile. Select the heading and a group to open its chats. Select the heading again to fold
+the groups away.
 
 A group appears after two Chat Doctor checks or six hours. A retry or settlement clears the
 old run. Chat Doctor checks the checkout again to clear merged changes. These reports leave
@@ -257,9 +258,10 @@ there and refresh every few minutes. To change them, add the machine under
 
 ### Check scheduled task health
 
-On web and desktop, **Scheduled tasks** and the **Scheduled** sidebar show the last successful
-run and up to ten recent outcomes, newest on the right. A skip counts as a sign the scheduler
-is running, even when it found no work. It leaves the last successful run unchanged.
+Check **Scheduled tasks** or the **Scheduled** sidebar on web and desktop. On mobile, open
+**Tasks** or look at a scheduled task pinned above your chats. Each row shows the last confirmed
+work and up to ten recent outcomes, newest on the right. A skip means the scheduler ran
+but leaves the time of the last confirmed work unchanged.
 
 - **Up** means the task is enabled and no problem has been detected.
 - **Late** means an interval task has gone more than two intervals plus one minute without a
@@ -268,6 +270,8 @@ is running, even when it found no work. It leaves the last successful run unchan
   checking its run condition or already running stays out of Late.
 - **Down** means the latest occurrence failed or the run condition is repeatedly failing.
 - **Paused** means the task is switched off.
+- **Unknown** means the machine could not confirm the outcome, for example when an older
+  machine reports that the task started without saying how it ended.
 
 Linked machines show health and history as of their last successful update. Check that time
 before acting on a late task. A folder whose tasks are all Up starts folded into a **processes normal**
@@ -458,15 +462,15 @@ the row's long-press menu.
 
 ### Nest child chats
 
-On web and desktop, forks and launched chats start folded under their root chat by default.
-Click the agent count to see all descendants, then click a chat to open it. You can also press
+Forks and launched chats start folded under their root chat by default. Select the agent count
+to see all descendants, then select a chat to open it. On web and desktop, you can also press
 Right and Left on the focused root to unfold and fold it. The open chat stays visible when folded.
 
-The icons beside the total count working agents, failed agents, and idle agents with unmerged
+The summary counts working agents, failed agents, and idle agents with unmerged
 work. An idle agent counts once if it has an open pull request or Chat Doctor found local
 changes for its current run. A red dot flags a failed descendant even when folded.
-Expand **Agent chats without a listed parent** to find active chats whose parent is elsewhere,
-for example pinned or settled. Folding a group never settles its chats.
+In an ungrouped list, expand **Agent chats without a listed parent** (**Other agent chats**
+on mobile) to find active chats whose parent is elsewhere, for example pinned or settled. Folding a group never settles its chats.
 
 To list chats separately, turn off **Settings → General → Nest child chats** or run **Stop nesting
 child chats** from the command palette. On mobile, use **Settings → General → Child chats**
@@ -497,7 +501,8 @@ cannot drag or move threads within it. Your saved order returns when you turn it
 
 ### Group active chats by workstream
 
-On web and desktop, open the filter next to the sidebar search and turn on **Group by workstream**.
+Turn on **Group by workstream** in the filter next to the sidebar search on web and desktop.
+On mobile, open **Chat folders** above the chat list and select **Group by workstream**.
 Your own folders stay first. Unfiled active chats follow in groups such as **Delivery speed**,
 **Token optimization** and **Landing**. Expand a group to open a chat. With nesting on, a family
 stays together under its root chat. The Working shelf still gives you a shortcut to running chats.
@@ -588,17 +593,19 @@ palette, or right-click a chat and choose **Move to folder → New folder…**. 
 with **Remove from folder**. With several chats selected, the right-click menu moves them all. On
 mobile, open a chat's menu and choose **Move to folder**.
 
-On web and desktop, folders show active chats above the project and machine folders.
+Folders show active chats above the project and machine folders. On web and desktop,
 **Show N more** expands the preview and **Show less** folds it again. When the last chat
 leaves the active list, the folder disappears from the sidebar. Saved names are still available
 under **Move to folder**. Pinned and snoozed chats stay in **Pinned** and **Snoozed**.
 
 Settling a chat moves it to **Settled** and keeps the folder you chose. In the sidebar filter
-menu, choose a folder next to **Settled** to see its past chats. **All folders** restores the
-full history. Reopening a chat brings it back to its folder.
+menu, choose a folder next to **Settled** to see its past chats. On mobile, choose
+**Chat folders → Filter settled chats by folder**. **All folders** restores the full history. Reopening a chat brings it back to its folder.
 
 To rename or delete a folder, choose it under **Manage folders** in the sidebar filter menu.
-This works even for an empty folder or one holding only settled chats. You can also right-click
+On mobile, open **Chat folders**, then choose **Rename folder…** or **Delete folder…** and
+select the folder. This works even for an empty folder or one holding only settled chats.
+On web and desktop you can also right-click
 a visible folder to rename it, delete it, or move it up or down. A rename applies to chats
 on connected machines, including settled chats. Deleting a folder removes the assignment and
 keeps the chats. Neither action changes [scheduled task groups](#group-scheduled-tasks).

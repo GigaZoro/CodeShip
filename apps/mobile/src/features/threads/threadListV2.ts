@@ -13,10 +13,7 @@ import {
   type SnoozePreset,
 } from "@t3tools/client-runtime/state/thread-settled";
 import type { EnvironmentThreadShell } from "@t3tools/client-runtime/state/shell";
-import {
-  hasMoreSettledMatches,
-  settledFooterHiddenCount,
-} from "@t3tools/client-runtime/state/threads";
+import { settledFooterHiddenCount } from "@t3tools/client-runtime/state/threads";
 import { resolveThreadProviderStack } from "@t3tools/client-runtime/state/models";
 import {
   threadSearchMatchKey,
@@ -54,21 +51,26 @@ import {
   type ThreadLastActivityOrder,
   type ThreadListSort,
 } from "@t3tools/client-runtime/state/thread-sort";
-import { isListedThreadLineage, type EnvironmentId, type ProjectId } from "@t3tools/contracts";
-import { chatParentRef } from "@t3tools/client-runtime/chat-origin";
 import {
-  type ChatNestingAccessors,
-  type ChatParentOpenState,
-  type NestedChatRow,
-  nestChatRows,
-} from "@t3tools/client-runtime/chat-nesting";
+  threadFolderKey,
+  isListedThreadLineage,
+  type EnvironmentId,
+  type ProjectId,
+} from "@t3tools/contracts";
+import {
+  SIDEBAR_CHAT_NESTING,
+  sidebarChatRows,
+  type SidebarChatRow,
+} from "@t3tools/client-runtime/chat-families";
+import { groupChatWorkstreams } from "@t3tools/client-runtime/chat-workstreams";
+import { type ChatParentOpenState, nestChatRows } from "@t3tools/client-runtime/chat-nesting";
 import type { SnoozePresetSetting } from "@t3tools/contracts/settings";
 import type { MenuAction } from "@react-native-menu/menu";
 
 import type { ThreadListProvider } from "../../state/thread-list-environments";
 import type { ThreadListArrangement, ThreadMoveAvailability } from "./threadOrder";
 
-import { msg, t } from "../../lib/i18n";
+import { msg, t, tn } from "../../lib/i18n";
 import { relativeTime } from "../../lib/time";
 import type { PendingNewTask } from "../../state/use-pending-new-tasks";
 
@@ -393,6 +395,7 @@ export interface ThreadListV2Item {
   readonly finishedNotSeen?: boolean;
   /** "Nest child chats": the row's depth in its chat tree and the rows listed under it. */
   readonly nestDepth?: number;
+  readonly agentSummary?: string;
   readonly nestedChildCount?: number;
   readonly nestedChildrenExpanded?: boolean;
 }
@@ -407,16 +410,6 @@ export function threadListChatKey(thread: {
   return `${thread.environmentId}:${thread.id}`;
 }
 
-const THREAD_LIST_CHAT_NESTING: ChatNestingAccessors<EnvironmentThreadShell> = {
-  keyOf: threadListChatKey,
-  parentKeyOf: (thread) => {
-    const parent = chatParentRef(thread);
-    return parent === null
-      ? null
-      : threadListChatKey({ environmentId: parent.environmentId, id: parent.threadId });
-  },
-};
-
 interface ThreadListV2FolderBase {
   readonly key: string;
   readonly label: string;
@@ -426,6 +419,7 @@ interface ThreadListV2FolderBase {
 }
 
 export type ThreadListV2Folder =
+  | (ThreadListV2FolderBase & { readonly kind: "automatic" })
   | (ThreadListV2FolderBase & {
       readonly kind: "project";
       /** The scoped key of the project whose favicon the folder shows. */
@@ -441,28 +435,16 @@ export type ThreadListV2Folder =
   /** A user-named folder of chats, filed by the thread's own `folder`. */
   | (ThreadListV2FolderBase & {
       readonly kind: "chats";
-      /** Saved on a machine, so the full list shows it while empty. */
+      /** Saved independently of the threads currently listed. */
       readonly saved: boolean;
     });
 
-/** Named chat folders list before the other active threads, with their settled chats too. */
+/** Manual folders appear above other active chats. */
 export interface ThreadListV2ChatFolders {
-  /** In display order. A folder with no listed chats is left out unless it is saved. */
+  /** Saved and discovered names, including hidden ones available for management. */
   readonly folders: ReadonlyArray<ThreadListV2Folder>;
   /** The key of the folder a thread is filed in, or null for none. */
   readonly folderKeyOf: (thread: EnvironmentThreadShell) => string | null;
-}
-
-/** A chat folder's older settled chats, which load in pages as its shelf grows. */
-export interface ThreadListV2ChatFolderOlder {
-  /** Whether the folder may list a settled chat yet. */
-  readonly isListed: (thread: EnvironmentThreadShell) => boolean;
-  /** Settled chats of the folder in scope that are not local. */
-  readonly unloadedCount: number;
-  readonly hasMorePages?: boolean;
-  readonly visibleCount?: number | undefined;
-  readonly state: "loading" | null;
-  readonly failed?: boolean;
 }
 
 /** Active and working threads go in folders; pinned threads and the shelves stay shared. */
@@ -484,19 +466,6 @@ export interface ThreadListV2FolderHeader {
   readonly hiddenCount: number;
 }
 
-/** The "show more" row of an open chat folder that does not list all its chats yet. */
-export interface ThreadListV2FolderFooter {
-  /** Where the folder's rows end in the layout's items. */
-  readonly index: number;
-  readonly folderKey: string;
-  /** Null when a filter hides how many of its older chats not loaded yet match. */
-  readonly hiddenCount: number | null;
-  /** Settled chats the folder lists now; a press asks it for a page more. */
-  readonly listedCount: number;
-  readonly state: "loading" | null;
-  readonly failed: boolean;
-}
-
 export interface ThreadListV2Layout {
   /** The first `needsYouCount` items are the threads waiting on the user. */
   readonly items: ThreadListV2Item[];
@@ -506,13 +475,10 @@ export interface ThreadListV2Layout {
   /** The next items, after the Needs you ones: threads the user started that finished unseen. */
   readonly finishedNotSeenCount: number;
   readonly folderHeaders: ReadonlyArray<ThreadListV2FolderHeader>;
-  readonly folderFooters: ReadonlyArray<ThreadListV2FolderFooter>;
   /** Null when a filter hides how many older settled threads not loaded yet match. */
   readonly hiddenSettledCount: number | null;
   /** The settled rows the shelf may list, before its visible limit. */
   readonly listedSettledThreads: ReadonlyArray<EnvironmentThreadShell>;
-  /** How many settled chats each chat folder lists, by its key. */
-  readonly listedFolderSettledCounts: ReadonlyMap<string, number>;
   readonly workingCount: number;
   readonly workingShelfHeaderIndex: number | null;
   readonly snoozedCount: number;
@@ -593,16 +559,6 @@ export interface ThreadListV2FolderListItem {
   readonly hiddenCount: number;
 }
 
-export interface ThreadListV2FolderMoreListItem {
-  readonly type: "v2-folder-more";
-  readonly key: string;
-  readonly folderKey: string;
-  readonly hiddenCount: number | null;
-  readonly listedCount: number;
-  readonly state: "loading" | null;
-  readonly failed: boolean;
-}
-
 export interface ThreadListV2SettledShelfListItem {
   readonly type: "v2-settled-shelf";
   readonly key: "v2-settled-shelf";
@@ -615,7 +571,6 @@ export type ThreadListV2ListItem =
   | ThreadListV2ThreadListItem
   | ThreadListV2PendingListItem
   | ThreadListV2FolderListItem
-  | ThreadListV2FolderMoreListItem
   | ThreadListV2NeedsYouHeaderListItem
   | ThreadListV2FinishedNotSeenHeaderListItem
   | ThreadListV2WorkingShelfListItem
@@ -629,7 +584,6 @@ export function isThreadListV2ListItem(value: {
     value.type === "v2-thread" ||
     value.type === "v2-pending" ||
     value.type === "v2-folder" ||
-    value.type === "v2-folder-more" ||
     value.type === "v2-needs-you" ||
     value.type === "v2-finished-not-seen" ||
     value.type === "v2-working-shelf" ||
@@ -655,6 +609,7 @@ export function threadListV2ListItemsAreEqual(
         previous.item.needsYou === item.item.needsYou &&
         previous.item.finishedNotSeen === item.item.finishedNotSeen &&
         previous.item.nestDepth === item.item.nestDepth &&
+        previous.item.agentSummary === item.item.agentSummary &&
         previous.item.nestedChildCount === item.item.nestedChildCount &&
         previous.item.nestedChildrenExpanded === item.item.nestedChildrenExpanded &&
         previous.item.waitingSince === item.item.waitingSince &&
@@ -684,15 +639,6 @@ export function threadListV2ListItemsAreEqual(
         previous.key === item.key &&
         previous.hiddenCount === item.hiddenCount &&
         threadListV2FoldersAreEqual(previous.folder, item.folder)
-      );
-    case "v2-folder-more":
-      return (
-        previous.type === "v2-folder-more" &&
-        previous.key === item.key &&
-        previous.hiddenCount === item.hiddenCount &&
-        previous.listedCount === item.listedCount &&
-        previous.state === item.state &&
-        previous.failed === item.failed
       );
     case "v2-needs-you":
       return (
@@ -756,8 +702,9 @@ function threadListV2FoldersAreEqual(
         previous.environmentId === folder.environmentId &&
         previous.offline === folder.offline
       );
+    case "automatic":
     case "chats":
-      return folder.kind === "chats";
+      return folder.kind === previous.kind;
   }
 }
 
@@ -788,7 +735,6 @@ export function buildThreadListV2ListItems(input: {
   readonly items: ReadonlyArray<ThreadListV2Item>;
   readonly pendingTasks: ReadonlyArray<PendingNewTask>;
   readonly folderHeaders?: ReadonlyArray<ThreadListV2FolderHeader>;
-  readonly folderFooters?: ReadonlyArray<ThreadListV2FolderFooter>;
   readonly needsYouCount?: number;
   readonly needsYouLaterCount?: number;
   readonly finishedNotSeenCount?: number;
@@ -899,33 +845,15 @@ export function buildThreadListV2ListItems(input: {
     ...pendingItems,
   ];
   const folderHeaders = input.folderHeaders ?? [];
-  const folderFooters = input.folderFooters ?? [];
   let folderHeaderIndex = 0;
-  let folderFooterIndex = 0;
   let folderKind: ThreadListV2Folder["kind"] | null = null;
   let inMachineFolder = false;
   let inProjectFolder = false;
   // A closed folder can end the active rows, so its header sits at `activeEnd`.
   for (let index = finishedEnd; index <= activeEnd; index += 1) {
-    // An empty folder's header, its footer and the next folder's header can share one index.
     for (;;) {
-      const footer = folderFooters[folderFooterIndex];
       const header = folderHeaders[folderHeaderIndex];
-      if (
-        footer?.index === index &&
-        footer.folderKey === folderHeaders[folderHeaderIndex - 1]?.folder.key
-      ) {
-        result.push({
-          type: "v2-folder-more",
-          key: `v2-folder-more:${footer.folderKey}`,
-          folderKey: footer.folderKey,
-          hiddenCount: footer.hiddenCount,
-          listedCount: footer.listedCount,
-          state: footer.state,
-          failed: footer.failed,
-        });
-        folderFooterIndex += 1;
-      } else if (header?.index === index) {
+      if (header?.index === index) {
         // A nested project folder sits in a machine folder, whose machine its rows leave out too.
         folderKind =
           header.folder.kind === "project" && header.folder.nested ? "machine" : header.folder.kind;
@@ -1056,10 +984,12 @@ export function buildThreadListV2Items(input: {
   readonly hasMoreSettledPages?: boolean;
   readonly settledReadFailed?: boolean;
   readonly grouping?: ThreadListV2Grouping | null;
-  /** User-named folders: their chats, settled ones too, leave the lists below. */
+  /** Only unpinned active chats appear in their manual folders. */
   readonly chatFolders?: ThreadListV2ChatFolders | null;
-  /** Each chat folder's older settled chats, by its key; without it a folder lists every chat. */
-  readonly chatFolderOlder?: ReadonlyMap<string, ThreadListV2ChatFolderOlder>;
+  readonly settledFolder?: string | undefined;
+  readonly workstreamLabels?: ReadonlyMap<string, readonly string[]> | undefined;
+  readonly folderExpanded?: Readonly<Record<string, boolean>> | undefined;
+  readonly unlandedRuns?: ReadonlyMap<string, string> | undefined;
   /** Scoped keys of threads that scheduled tasks placed nowhere; they list only while they need the user. */
   readonly hiddenTaskThreadKeys?: ReadonlySet<string>;
   /** Set while "Nest child chats" is on: lists forks and launched chats under their parent. */
@@ -1085,11 +1015,12 @@ export function buildThreadListV2Items(input: {
 
   const workingShelfEnabled = input.workingShelfEnabled === true;
   const grouping = input.grouping ?? null;
+  const grouped = grouping !== null || input.workstreamLabels !== undefined;
   const sort = input.sort ?? "default";
   const activeManualOrder = threadListActiveManualOrder({
     sort,
     workingShelfEnabled,
-    grouped: grouping !== null,
+    grouped,
   });
   const pinned: EnvironmentThreadShell[] = [];
   const active: EnvironmentThreadShell[] = [];
@@ -1098,7 +1029,6 @@ export function buildThreadListV2Items(input: {
   const snoozed: EnvironmentThreadShell[] = [];
   const chatFolders = input.chatFolders ?? null;
   const chatActive: EnvironmentThreadShell[] = [];
-  const chatSettled: EnvironmentThreadShell[] = [];
   let nextSnoozeWakeAt: string | null = null;
   const queuedThreadKeys = input.queuedThreadKeys?.size ? input.queuedThreadKeys : undefined;
   const statusFilter = input.statusFilter ?? "all";
@@ -1179,7 +1109,12 @@ export function buildThreadListV2Items(input: {
       queuedThreadKeys?.has(`${thread.environmentId}:${thread.id}`) === true;
     const filed = chatFolders?.folderKeyOf(thread) != null;
     if (supportsSettlement && thread.settledOverride === "settled" && !hasQueuedMessages) {
-      (filed ? chatSettled : settled).push(thread);
+      if (
+        input.settledFolder === undefined ||
+        rankedMatches !== null ||
+        (thread.folder && threadFolderKey(thread.folder) === input.settledFolder)
+      )
+        settled.push(thread);
     } else if (thread.pinnedAt != null) {
       pinned.push(thread);
     } else {
@@ -1195,7 +1130,7 @@ export function buildThreadListV2Items(input: {
     // Searching lists every match by rank across shelves, as the palette and
     // the web sidebar do, then threads listed for their messages in the
     // server's order. Each row keeps its shelf's look.
-    const slim = new Set([...snoozed, ...settled, ...chatSettled]);
+    const slim = new Set([...snoozed, ...settled]);
     const snoozedThreads = new Set(snoozed);
     const pinnedThreads = new Set(pinned);
     const threadByKey = new Map(
@@ -1211,7 +1146,6 @@ export function buildThreadListV2Items(input: {
     const results = [...rankedMatches, ...contentOnly];
     return {
       folderHeaders: [],
-      folderFooters: [],
       items: results.map((thread, index) => ({
         thread,
         variant: slim.has(thread) ? "slim" : "card",
@@ -1225,7 +1159,6 @@ export function buildThreadListV2Items(input: {
       finishedNotSeenCount: 0,
       hiddenSettledCount: 0,
       listedSettledThreads: [],
-      listedFolderSettledCounts: new Map(),
       workingCount: 0,
       workingShelfHeaderIndex: null,
       snoozedCount: 0,
@@ -1238,16 +1171,15 @@ export function buildThreadListV2Items(input: {
     };
   }
 
-  const groupedActive =
-    grouping === null
-      ? active
-      : [...active, ...working.filter((thread) => !chatActive.includes(thread))];
+  const groupedActive = !grouped
+    ? active
+    : [...active, ...working.filter((thread) => !chatActive.includes(thread))];
   // Folders order by the latest message, as on web; one manual order cannot span folders.
   // They hold working threads too, which the Working shelf also lists.
   const orderedActive =
     sort !== "default"
       ? sortThreadList(groupedActive, sort, input.lastActivityOrder)
-      : grouping !== null
+      : grouped
         ? sortWorkingThreadsBySend(groupedActive)
         : workingShelfEnabled
           ? sortInboxThreadsByReturn(active, input.inboxReturnAt)
@@ -1304,18 +1236,24 @@ export function buildThreadListV2Items(input: {
         );
 
   // Each list nests on its own; Working shelf rows can be copies of folder rows.
-  type NestedRows = Map<EnvironmentThreadShell, NestedChatRow<EnvironmentThreadShell>>;
+  type NestedRows = Map<EnvironmentThreadShell, SidebarChatRow>;
+  const unlisted = new Set<EnvironmentThreadShell>();
   const nestedRows: NestedRows = new Map();
   const workingNestedRows: NestedRows = new Map();
   const nest = (
     list: ReadonlyArray<EnvironmentThreadShell>,
     into: NestedRows = nestedRows,
+    groupUnlisted = false,
   ): ReadonlyArray<EnvironmentThreadShell> => {
     if (input.chatNesting == null) return list;
-    const rows = nestChatRows(list, THREAD_LIST_CHAT_NESTING, {
+    const result = sidebarChatRows(list, {
+      groupUnlisted,
+      ...(input.unlandedRuns ? { unlandedRuns: input.unlandedRuns } : {}),
       openState: input.chatNesting.openState,
       revealKey: selectedThreadKey,
     });
+    const { rows } = result;
+    for (const thread of result.unlisted) unlisted.add(thread);
     for (const row of rows) into.set(row.thread, row);
     return rows.map((row) => row.thread);
   };
@@ -1323,7 +1261,7 @@ export function buildThreadListV2Items(input: {
   const topLevelRows = (list: ReadonlyArray<EnvironmentThreadShell>) =>
     input.chatNesting == null
       ? list
-      : nestChatRows(list, THREAD_LIST_CHAT_NESTING, { openState: NO_OPEN_CHAT_PARENTS }).map(
+      : nestChatRows(list, SIDEBAR_CHAT_NESTING, { openState: NO_OPEN_CHAT_PARENTS }).map(
           (row) => row.thread,
         );
   const nestFields = (thread: EnvironmentThreadShell, from: NestedRows = nestedRows) => {
@@ -1333,6 +1271,25 @@ export function buildThreadListV2Items(input: {
       : {
           nestDepth: row.depth,
           nestedChildCount: row.childCount,
+          ...(row.rollup
+            ? {
+                agentSummary: [
+                  row.rollup.working
+                    ? tn(row.rollup.working, "{count} working", "{count} working")
+                    : null,
+                  row.rollup.failed ? t("{count} failed", { count: row.rollup.failed }) : null,
+                  row.rollup.idleUnmerged
+                    ? tn(
+                        row.rollup.idleUnmerged,
+                        "{count} idle with unmerged work",
+                        "{count} idle with unmerged work",
+                      )
+                    : null,
+                ]
+                  .filter(Boolean)
+                  .join(" · "),
+              }
+            : {}),
           nestedChildrenExpanded: row.expanded,
         };
   };
@@ -1404,7 +1361,6 @@ export function buildThreadListV2Items(input: {
   const pushFolderHeader = (
     folder: ThreadListV2Folder,
     folderThreads: ReadonlyArray<EnvironmentThreadShell>,
-    unlistedCount = 0,
   ) => {
     const visible = folder.expanded
       ? folderThreads
@@ -1414,94 +1370,55 @@ export function buildThreadListV2Items(input: {
     folderHeaders.push({
       index: items.length,
       folder,
-      hiddenCount: folderThreads.length - visible.length + (folder.expanded ? 0 : unlistedCount),
+      hiddenCount: folderThreads.length - visible.length,
     });
     return visible;
   };
-  const folderFooters: ThreadListV2FolderFooter[] = [];
-  const listedFolderSettledCounts = new Map<string, number>();
   // The Working shelf row of a thread listed in a folder is a copy of that row.
   const listedInFolder = new Set<EnvironmentThreadShell>();
   const pushFolderThread = (thread: EnvironmentThreadShell) => {
     listedInFolder.add(thread);
     pushActive(thread);
   };
-  // The full list shows a saved folder while empty, so it can still be renamed or deleted here.
-  const showSavedChatFolders =
-    query.length === 0 && input.environmentId === null && projectKeys === null;
   if (chatFolders !== null) {
-    // Active chats first, then settled ones, each in the list's own order.
     const filedByFolder = groupThreads(
-      [
-        ...(sort === "default"
-          ? sortWorkingThreadsBySend(chatActive)
-          : sortThreadList(chatActive, sort, input.lastActivityOrder)),
-        ...sortSettledThreads(chatSettled),
-      ],
+      sort === "default"
+        ? sortWorkingThreadsBySend(chatActive)
+        : sortThreadList(chatActive, sort, input.lastActivityOrder),
       (thread) => chatFolders.folderKeyOf(thread) ?? "",
     );
-    const settledChats = new Set(chatSettled);
     for (const folder of chatFolders.folders) {
-      const filed = filedByFolder.get(folder.key) ?? [];
-      // Settled chats list only as far as the folder's older ones are loaded.
-      const older = input.chatFolderOlder?.get(folder.key);
-      const folderThreads =
-        older === undefined
-          ? filed
-          : filed.filter((thread) => !settledChats.has(thread) || older.isListed(thread));
-      const folderOlder = uncountedOlder(older?.unloadedCount ?? 0, older?.hasMorePages);
-      const listedCount = folderThreads.filter((thread) => settledChats.has(thread)).length;
-      const shownCount = Math.min(listedCount, older?.visibleCount ?? Infinity);
-      let remainingSettled = shownCount;
-      const visible =
-        shownCount === listedCount
-          ? folderThreads
-          : folderThreads.filter((thread) => !settledChats.has(thread) || remainingSettled-- > 0);
-      const unlistedCount = folderOlder.counted + filed.length - visible.length;
-      const hasMore = hasMoreSettledMatches(
-        older?.hasMorePages ?? (older?.unloadedCount ?? 0) > 0,
-        filed.length,
-        visible.length,
-      );
-      const savedEmpty = showSavedChatFolders && folder.kind === "chats" && folder.saved;
-      if (
-        folderThreads.length === 0 &&
-        unlistedCount === 0 &&
-        !folderOlder.uncounted &&
-        older?.failed !== true &&
-        !savedEmpty
-      )
-        continue;
-      listedFolderSettledCounts.set(folder.key, listedCount);
-      for (const thread of nest(pushFolderHeader(folder, visible, unlistedCount))) {
-        if (settledChats.has(thread)) {
-          items.push({
-            thread,
-            variant: "slim",
-            snoozed: false,
-            pinned: false,
-            wokeAt: null,
-            isLast: false,
-            ...nestFields(thread),
-          });
-        } else {
-          pushFolderThread(thread);
-        }
-      }
-      if (folder.expanded && (hasMore || older?.failed === true)) {
-        folderFooters.push({
-          index: items.length,
-          folderKey: folder.key,
-          hiddenCount: !hasMore ? 0 : filtered || unlistedCount === 0 ? null : unlistedCount,
-          listedCount: shownCount,
-          state: older?.state ?? null,
-          failed: older?.failed === true,
-        });
-      }
+      const filed = filedByFolder.get(folder.key);
+      if (!filed) continue;
+      for (const thread of nest(pushFolderHeader(folder, filed))) pushFolderThread(thread);
     }
   }
-  if (grouping === null) {
-    for (const thread of nest(orderedActive)) pushActive(thread);
+  const automaticFolder = (
+    key: string,
+    label: string,
+    expandedByDefault: boolean,
+  ): ThreadListV2Folder => ({
+    kind: "automatic",
+    key,
+    label,
+    expandedByDefault,
+    expanded: input.folderExpanded?.[key] ?? expandedByDefault,
+  });
+  if (input.workstreamLabels) {
+    for (const stream of groupChatWorkstreams(
+      orderedActive,
+      input.workstreamLabels,
+      input.chatNesting != null,
+    )) {
+      const folder = automaticFolder("workstream:" + stream.key, stream.label, true);
+      for (const thread of nest(pushFolderHeader(folder, stream.threads))) pushFolderThread(thread);
+    }
+  } else if (grouping === null) {
+    for (const thread of nest(orderedActive, nestedRows, true)) pushActive(thread);
+    if (unlisted.size) {
+      const folder = automaticFolder("agents:unlisted", t("Other agent chats"), false);
+      for (const thread of pushFolderHeader(folder, [...unlisted])) pushActive(thread);
+    }
   } else {
     const threadsByFolder = groupThreads(orderedActive, grouping.folderKeyOf);
     for (const folder of grouping.folders) {
@@ -1576,7 +1493,6 @@ export function buildThreadListV2Items(input: {
     needsYouLaterCount: needsYou.filter((thread) => putOff.has(thread)).length,
     finishedNotSeenCount: finishedNotSeen.length,
     folderHeaders,
-    folderFooters,
     hiddenSettledCount: settledFooterHiddenCount({
       filtered,
       hasMorePages: input.hasMoreSettledPages ?? (input.unloadedSettledCount ?? 0) > 0,
@@ -1584,7 +1500,6 @@ export function buildThreadListV2Items(input: {
       displayCount: settledTotal - pagedSettled.length,
     }),
     listedSettledThreads: listedSettled,
-    listedFolderSettledCounts,
     workingCount: orderedWorking.length,
     workingShelfHeaderIndex,
     snoozedCount: orderedSnoozed.length,
@@ -1595,7 +1510,9 @@ export function buildThreadListV2Items(input: {
     contentOnlyThreadKeys,
     listedSections: {
       pinned: topLevelRows(orderedPinned),
-      active: topLevelRows(orderedActive),
+      active: topLevelRows(
+        unlisted.size ? orderedActive.filter((thread) => !unlisted.has(thread)) : orderedActive,
+      ),
       activeManualOrder,
     },
   };

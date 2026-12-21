@@ -1,3 +1,4 @@
+import { taskHealthSummary } from "./scheduledTaskPins.ts";
 import { ScheduledTaskRunSkipReason, ScheduledTaskRunOutcome } from "@t3tools/contracts";
 import type { ScheduledTask } from "@t3tools/contracts";
 import { describe, expect, it } from "vite-plus/test";
@@ -130,6 +131,29 @@ describe("scheduledTaskHealth", () => {
     lastRunStatus: "failed",
     lastRunAt: old,
   } as const;
+
+  it("announces the most urgent copy and its ten recent outcomes in reading order", () => {
+    const summary = taskHealthSummary(
+      [
+        { ...task, enabled: false },
+        {
+          ...task,
+          lastRunAt: at,
+          runSummary: {
+            latestAt: at,
+            lastSucceededAt: old,
+            lastWorkedAt: old,
+            outcomes: ["failed", ...Array(9).fill("completed"), "skipped"],
+          },
+        },
+      ],
+      now,
+    );
+    expect(summary.state).toBe("Down");
+    expect(summary.outcomes.map((item) => item.symbol).join("")).toBe("✓✓✓✓✓✓✓✓✓×");
+    expect(summary.accessibilityLabel).toContain("completed, failed");
+    expect(summary.accessibilityLabel).not.toContain("skipped");
+  });
 
   it("does not label a failed turn as worked when a linked server only sent dispatch history", () => {
     const runSummary = { latestAt: at, lastSucceededAt: at, outcomes: ["succeeded"] };

@@ -40,12 +40,11 @@ export interface OlderSettledShelfInput {
 export type OlderSettledShelf = ReturnType<typeof useOlderSettledShelves>[number];
 
 /**
- * Shelves of older settled threads when shells leave them out, such as the Settled shelf and one
- * per folder: which rows each may list, how many threads it holds in all, and the pages read below
+ * Shelves of older settled threads when shells leave them out, including a folder filter: which rows each may list, how many threads it holds in all, and the pages read below
  * each environment's cut, whose rows merge into the thread list. `useOlderSettledShelfGrowth`
  * reads the next pages. A shelf keeps its pages by its `id`.
  */
-export function useOlderSettledShelves(
+function useOlderSettledShelves(
   inputs: ReadonlyArray<OlderSettledShelfInput & { readonly id: string }>,
   requestState?: OlderSettledShelfRequestState,
 ) {

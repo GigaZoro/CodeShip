@@ -1,8 +1,13 @@
+import { useNowMinuteMs } from "../../lib/clock";
+import { allScheduledTasksUp } from "@t3tools/client-runtime/scheduled-task-attention";
+import { TaskHealthLine } from "../settings/TaskHealthLine";
+import { NO_GROUP_PREFERENCE_KEY, useTaskGroupExpansion } from "../settings/useTaskGroupExpansion";
 import { hiddenScheduledTaskThreadKeysAtom } from "../../state/threads";
 import { useAtomValue } from "@effect/atom-react";
 import type { MenuAction } from "@react-native-menu/menu";
 import { scopeThreadRef } from "@t3tools/client-runtime/environment";
 import {
+  taskHealthSummary,
   collectPinnedTasks,
   groupPinnedTasks,
   intervalWaitProgress,
@@ -46,7 +51,7 @@ import type { StatusColors } from "@t3tools/contracts/settings";
 import { useNavigation } from "@react-navigation/native";
 import { AsyncResult, Atom } from "effect/reactivity";
 import { memo } from "react";
-import { View } from "react-native";
+import { Pressable, View } from "react-native";
 
 import * as Dialog from "../../components/ui/Dialog";
 import { SymbolView } from "../../components/ui/AppSymbol";
@@ -78,7 +83,7 @@ import { useAppearancePreferences } from "../settings/appearance/AppearancePrefe
 import { useVisibleSecondClock } from "./use-visible-second-clock";
 import { useVisibleWorkingDurationLabel } from "./use-visible-working-duration-label";
 import { useThreadListRowContentClassName } from "./useThreadListRowDensity";
-import { t } from "../../lib/i18n";
+import { t, tn } from "../../lib/i18n";
 
 const pinnedTasksAtom = Atom.family((environmentIdsKey: string) =>
   Atom.make((get) =>
@@ -221,6 +226,10 @@ const PinnedTaskRow = memo(function PinnedTaskRow(props: {
   );
   const appearance = getThreadListV2RowAppearance(theme, sidebarPane, selected);
   const rowStatus = pinnedTaskGroupRowStatus(copies);
+  const health = taskHealthSummary(
+    copies.map((copy) => copy.task),
+    useNowMinuteMs(),
+  );
   const { statusColors } = useAppearancePreferences();
   const display =
     rowStatus.run === null
@@ -524,6 +533,7 @@ const PinnedTaskRow = memo(function PinnedTaskRow(props: {
           </View>
         ) : null}
       </View>
+      <TaskHealthLine summary={health} pinnedRun={rowStatus.run} />
       {rowStatus.skipped !== null ? (
         <SkippedLine skipped={rowStatus.skipped} className={appearance.mutedForegroundClassName} />
       ) : null}
@@ -547,7 +557,10 @@ const PinnedTaskRow = memo(function PinnedTaskRow(props: {
           accessibilityRole="button"
           accessibilityLabel={[
             task.title,
-            pinnedTaskStatusLabel(rowStatus),
+            pinnedTaskStatusLabel(
+              rowStatus.run?.spoken === health.state ? { ...rowStatus, run: null } : rowStatus,
+            ),
+            health.accessibilityLabel,
             describeSchedule(task),
             ...(props.showMachine ? machineLabels : []),
           ]
@@ -601,6 +614,8 @@ export function ThreadListPinnedTasks(props: {
           (ref) => ref.environmentId === environmentId && ref.projectId === task.projectId,
         )),
   );
+  const expansion = useTaskGroupExpansion();
+  const now = useNowMinuteMs();
   if (entries.length === 0) return null;
   const groups = groupPinnedTasks(entries);
   const sections = groupScheduledTaskItems(
@@ -623,27 +638,51 @@ export function ThreadListPinnedTasks(props: {
   return (
     <View className={cn(props.pane === "sidebar" && "pb-2")}>
       {grouped
-        ? sections.map((section) => (
-            <View key={section.key ?? ""}>
-              <View className="flex-row items-center gap-2 px-4 py-2">
-                <SymbolView name="folder" size={14} tintColorClassName="accent-icon" />
-                <Text
-                  accessibilityRole="header"
-                  className="min-w-0 flex-1 text-sm font-t3-medium text-foreground-muted"
-                  numberOfLines={1}
+        ? sections.map((section) => {
+            const key = section.key ?? NO_GROUP_PREFERENCE_KEY;
+            const normal =
+              section.key !== null &&
+              allScheduledTasksUp(
+                section.items.flatMap((group) => group.copies.map((copy) => copy.task)),
+                now,
+              );
+            const collapsed = expansion.isCollapsed(key, normal);
+            const paused = section.items.every((group) =>
+              group.copies.every((copy) => !copy.task.enabled),
+            );
+            return (
+              <View key={key}>
+                <Pressable
+                  accessibilityRole="button"
+                  accessibilityState={{ expanded: !collapsed }}
+                  onPress={() => expansion.toggle(key, normal)}
+                  className="min-h-11 flex-row items-center gap-2 px-4 py-2 active:opacity-70"
                 >
-                  {section.label ?? t("No group")}
-                </Text>
-                {section.items.every((group) => group.copies.every(({ task }) => !task.enabled)) ? (
-                  <Text className="text-xs text-foreground-muted">{t("Paused")}</Text>
-                ) : null}
-                <Text className="text-xs text-foreground-muted tabular-nums">
-                  {section.items.length}
-                </Text>
+                  <SymbolView
+                    name={collapsed ? "chevron.right" : "chevron.down"}
+                    size={14}
+                    tintColorClassName="accent-chevron"
+                  />
+                  <Text className="min-w-0 flex-1 text-sm font-t3-medium text-foreground-muted">
+                    {section.label ?? t("No group")}
+                  </Text>
+                  {paused ? (
+                    <Text className="text-xs text-foreground-muted">{t("Paused")}</Text>
+                  ) : null}
+                  <Text className="shrink text-xs text-foreground-muted tabular-nums">
+                    {normal
+                      ? tn(
+                          section.items.length,
+                          "{count} process normal",
+                          "{count} processes normal",
+                        )
+                      : section.items.length}
+                  </Text>
+                </Pressable>
+                {collapsed ? null : renderEntries(section.items)}
               </View>
-              {renderEntries(section.items)}
-            </View>
-          ))
+            );
+          })
         : renderEntries(groups)}
     </View>
   );

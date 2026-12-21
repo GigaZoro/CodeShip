@@ -1,3 +1,4 @@
+import { ChatListViews, useChatListViews } from "../threads/ChatListViews";
 import { useContentTopInset } from "../../components/ui/useBarInset";
 import { usePaneRole } from "../../components/ui/Pane";
 import { ScreenContent } from "../../components/ui/ScreenContent";
@@ -61,7 +62,7 @@ import {
 import { useWorkspaceListEmptyTopInset } from "../layout/workspace/workspace-list-insets";
 import { useNativeWorkspaceColumnsSupported } from "../../native/NativeWorkspaceColumns";
 import { useThreadSearch } from "../../state/queries";
-import { useSavedThreadFolders, useThreadFolderNames } from "../../state/thread-folders";
+import { useSavedThreadFolders } from "../../state/thread-folders";
 import { requestThreadMessageJump } from "../threads/threadMessageJump";
 import { useThreadListSearchMatches } from "../threads/useThreadListSearchMatches";
 import { useThreadListV2 } from "../threads/useThreadListV2";
@@ -415,6 +416,8 @@ export function HomeScreen(props: HomeScreenProps) {
     toggleSettledShelf,
     toggleSnoozedShelf,
     toggleWorkingShelf,
+    workstreams,
+    toggleWorkstreams,
     chatNesting,
     setNestedChildrenOpen,
   } = useThreadListV2ShelfPreferences();
@@ -436,13 +439,6 @@ export function HomeScreen(props: HomeScreenProps) {
           environment.connectionState !== "connecting",
       })),
   });
-  const chatFolders = buildHomeChatFolders({
-    saved: useSavedThreadFolders(),
-    names: useThreadFolderNames(),
-    folderExpanded,
-  });
-  const toggleThreadListFolder = (folder: ThreadListV2Folder) =>
-    toggleFolder(folder.key, folder.expandedByDefault);
   const now = useThreadListNow(props.threads);
   const listEnvironments = useAtomValue(threadListEnvironmentsAtom);
   const {
@@ -462,15 +458,29 @@ export function HomeScreen(props: HomeScreenProps) {
   const hiddenTaskThreadKeys = useScheduledTaskHiddenThreadKeys(
     JSON.stringify([...settlementEnvironmentIds]),
   );
+  const chatViews = useChatListViews({
+    threads: props.threads,
+    environmentId: props.selectedEnvironmentId,
+    projectRefs: v2ScopedProjectGroup?.projectRefs ?? null,
+    workstreams,
+    now,
+    hiddenTaskThreadKeys,
+    searching: props.searchQuery.trim().length > 0,
+  });
+  const chatFolders = buildHomeChatFolders({
+    saved: useSavedThreadFolders(),
+    names: chatViews.names,
+    folderExpanded,
+  });
+  const toggleThreadListFolder = (folder: ThreadListV2Folder) =>
+    toggleFolder(folder.key, folder.expandedByDefault);
   const lastActivityOrder = useAtomValue(environmentThreadShells.lastActivityOrderAtom(props.sort));
   const {
     layout: threadListV2Layout,
     items: threadListV2Items,
     contentOnlyThreadKeys,
     settledFooter,
-    retryFolder,
     retrySettled,
-    showMoreInFolder,
     showMoreSettled,
     getListedArrangement,
   } = useThreadListV2({
@@ -500,6 +510,8 @@ export function HomeScreen(props: HomeScreenProps) {
     selectedThreadKey,
     grouping,
     chatFolders,
+    ...chatViews.layout,
+    folderExpanded,
     chatNesting,
   });
   const handleMoveThread = (thread: EnvironmentThreadShell, direction: ThreadMoveDestination) =>
@@ -577,17 +589,6 @@ export function HomeScreen(props: HomeScreenProps) {
         />
       );
     }
-    if (item.type === "v2-folder-more") {
-      return (
-        <ThreadListV2OlderThreadsFooter
-          pane={primaryColumn ? "sidebar" : "screen"}
-          hiddenCount={item.hiddenCount}
-          state={item.state}
-          onShowMore={() => showMoreInFolder(item.folderKey)}
-          onRetry={item.failed ? () => retryFolder(item.folderKey) : undefined}
-        />
-      );
-    }
     if (item.type === "v2-needs-you") {
       return (
         <ThreadListV2NeedsYouHeader
@@ -660,6 +661,7 @@ export function HomeScreen(props: HomeScreenProps) {
         inMachineFolder={item.inMachineFolder}
         inProjectFolder={item.inProjectFolder}
         nestDepth={item.item.nestDepth}
+        agentSummary={item.item.agentSummary}
         nestedChildCount={item.item.nestedChildCount}
         nestedChildrenExpanded={item.item.nestedChildrenExpanded}
         onSetNestedChildrenOpen={setNestedChildrenOpen}
@@ -804,6 +806,16 @@ export function HomeScreen(props: HomeScreenProps) {
           onMachineGroupingToggle={toggleMachineGrouping}
         />
       ) : null}
+      {props.searchQuery.trim() ? null : (
+        <ChatListViews
+          view={chatViews}
+          workstreams={workstreams}
+          toggleWorkstreams={toggleWorkstreams}
+          openSettled={() => {
+            if (!settledShelfExpanded) toggleSettledShelf();
+          }}
+        />
+      )}
       {hasSearchQuery ? null : (
         <ThreadListPinnedTasks
           environmentIdsKey={JSON.stringify([...settlementEnvironmentIds])}

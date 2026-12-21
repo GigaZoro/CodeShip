@@ -1,3 +1,4 @@
+import { ChatListViews, useChatListViews } from "./ChatListViews";
 import { useActiveNewTask } from "../../state/active-new-task";
 import { ThreadUndoNotice } from "../home/ThreadUndoNotice";
 import { useAndroidControlSizing } from "../../components/ui/useAndroidControlSizing";
@@ -32,7 +33,7 @@ import { scopedProjectKey, scopedThreadKey } from "../../lib/scopedEntities";
 import { useOpenArchivedThreads } from "../archive/useOpenArchivedThreads";
 import { useOpenArtifacts } from "../artifacts/useOpenArtifacts";
 import { useProjects } from "../../state/entities";
-import { useSavedThreadFolders, useThreadFolderNames } from "../../state/thread-folders";
+import { useSavedThreadFolders } from "../../state/thread-folders";
 import { useThreadSearch } from "../../state/queries";
 import { useThreadListV2ShelfPreferences } from "./use-thread-list-v2-shelf-preferences";
 import { useThreadListNow } from "./use-thread-list-now";
@@ -264,6 +265,8 @@ function ThreadNavigationSidebarPane(props: ThreadNavigationSidebarProps) {
     toggleSettledShelf,
     toggleSnoozedShelf,
     toggleWorkingShelf,
+    workstreams,
+    toggleWorkstreams,
     chatNesting,
     setNestedChildrenOpen,
   } = useThreadListV2ShelfPreferences();
@@ -294,13 +297,6 @@ function ThreadNavigationSidebarPane(props: ThreadNavigationSidebarProps) {
         };
       }),
   });
-  const chatFolders = buildHomeChatFolders({
-    saved: useSavedThreadFolders(),
-    names: useThreadFolderNames(),
-    folderExpanded,
-  });
-  const toggleThreadListFolder = (folder: ThreadListV2Folder) =>
-    toggleFolder(folder.key, folder.expandedByDefault);
   const now = useThreadListNow(threads);
   const listEnvironments = useAtomValue(threadListEnvironmentsAtom);
   const {
@@ -320,6 +316,22 @@ function ThreadNavigationSidebarPane(props: ThreadNavigationSidebarProps) {
   const hiddenTaskThreadKeys = useScheduledTaskHiddenThreadKeys(
     JSON.stringify([...settlementEnvironmentIds]),
   );
+  const chatViews = useChatListViews({
+    threads: launchingThreads,
+    environmentId: options.selectedEnvironmentId,
+    projectRefs: selectedProjectScope?.projectRefs ?? null,
+    workstreams,
+    now,
+    hiddenTaskThreadKeys,
+    searching: props.searchQuery.trim().length > 0,
+  });
+  const chatFolders = buildHomeChatFolders({
+    saved: useSavedThreadFolders(),
+    names: chatViews.names,
+    folderExpanded,
+  });
+  const toggleThreadListFolder = (folder: ThreadListV2Folder) =>
+    toggleFolder(folder.key, folder.expandedByDefault);
   const lastActivityOrder = useAtomValue(
     environmentThreadShells.lastActivityOrderAtom(options.sort),
   );
@@ -328,9 +340,7 @@ function ThreadNavigationSidebarPane(props: ThreadNavigationSidebarProps) {
     items: threadListV2Items,
     contentOnlyThreadKeys,
     settledFooter,
-    retryFolder,
     retrySettled,
-    showMoreInFolder,
     showMoreSettled,
     getListedArrangement,
   } = useThreadListV2({
@@ -360,6 +370,8 @@ function ThreadNavigationSidebarPane(props: ThreadNavigationSidebarProps) {
     selectedThreadKey,
     grouping,
     chatFolders,
+    ...chatViews.layout,
+    folderExpanded,
     chatNesting,
   });
   const moveListedThread = (thread: EnvironmentThreadShell, direction: ThreadMoveDestination) =>
@@ -405,6 +417,14 @@ function ThreadNavigationSidebarPane(props: ThreadNavigationSidebarProps) {
   };
   const pinnedTasksHeader = props.searchQuery.trim() ? null : (
     <>
+      <ChatListViews
+        view={chatViews}
+        workstreams={workstreams}
+        toggleWorkstreams={toggleWorkstreams}
+        openSettled={() => {
+          if (!settledShelfExpanded) toggleSettledShelf();
+        }}
+      />
       <ThreadListPinnedTasks
         environmentIdsKey={JSON.stringify([...settlementEnvironmentIds])}
         environmentId={options.selectedEnvironmentId}
@@ -516,6 +536,7 @@ function ThreadNavigationSidebarPane(props: ThreadNavigationSidebarProps) {
             inMachineFolder={item.inMachineFolder}
             inProjectFolder={item.inProjectFolder}
             nestDepth={item.item.nestDepth}
+            agentSummary={item.item.agentSummary}
             nestedChildCount={item.item.nestedChildCount}
             nestedChildrenExpanded={item.item.nestedChildrenExpanded}
             onSetNestedChildrenOpen={setNestedChildrenOpen}
@@ -604,16 +625,6 @@ function ThreadNavigationSidebarPane(props: ThreadNavigationSidebarProps) {
             newThreadTargets={homeFolderNewThreadTargets(item.folder, projectScopes)}
             onToggle={toggleThreadListFolder}
             onNewThreadInProject={props.onNewThreadInProject}
-          />
-        );
-      case "v2-folder-more":
-        return (
-          <ThreadListV2OlderThreadsFooter
-            pane="sidebar"
-            hiddenCount={item.hiddenCount}
-            state={item.state}
-            onShowMore={() => showMoreInFolder(item.folderKey)}
-            onRetry={item.failed ? () => retryFolder(item.folderKey) : undefined}
           />
         );
       case "v2-needs-you":

@@ -217,6 +217,7 @@ export interface Preferences {
   /** Device-local counterparts of the web `sidebarGroupByProject` and `sidebarGroupByMachine`. */
   readonly threadListGroupByProject?: boolean;
   readonly threadListGroupByMachine?: boolean;
+  readonly threadListWorkstreams?: boolean;
   /** Folders the user opened or closed, by folder key; the rest keep their default. */
   readonly threadListFolderExpanded?: Readonly<Record<string, boolean>>;
   readonly threadListFilters?: ThreadListFilters;
@@ -401,6 +402,7 @@ function sanitizePreferences(parsed: Preferences): Preferences {
     threadListManualStepsExpanded?: boolean;
     threadListGroupByProject?: boolean;
     threadListGroupByMachine?: boolean;
+    threadListWorkstreams?: boolean;
     threadListFolderExpanded?: Readonly<Record<string, boolean>>;
     threadListFilters?: ThreadListFilters;
     pullRequestListFilters?: PullRequestListPreferences;
@@ -613,6 +615,8 @@ function sanitizePreferences(parsed: Preferences): Preferences {
   } else if (legacyGroupBy === "machine") {
     preferences.threadListGroupByMachine = true;
   }
+  if (typeof parsed.threadListWorkstreams === "boolean")
+    preferences.threadListWorkstreams = parsed.threadListWorkstreams;
   if (isFolderExpanded(parsed.threadListFolderExpanded)) {
     preferences.threadListFolderExpanded = parsed.threadListFolderExpanded;
   }

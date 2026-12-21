@@ -1,3 +1,4 @@
+import { ThreadListAutomationRepairs } from "./ThreadListAutomationRepairs";
 import { useAtomCommand } from "../../state/use-atom-command";
 import { useAtomValue } from "@effect/atom-react";
 import { formatTimeAgo } from "@t3tools/client-runtime/scheduled-task-pins";
@@ -532,7 +533,14 @@ export function ThreadListManualSteps(props: {
   const { state, refresh } = useManualSteps();
   const { expanded, toggle } = useManualStepsExpanded();
   const nowMs = useNowMinuteMs();
-  if (!shown(state)) return null;
+  const problems = (
+    <ThreadListAutomationRepairs
+      observations={state?.repairs}
+      nowMs={nowMs}
+      onSelectThread={props.onSelectThread}
+    />
+  );
+  if (!shown(state)) return problems;
   const starvations = state.memoryStarvations ?? [];
   const count = (state.view.status === "listed" ? state.view.count : 0) + starvations.length;
   const reviewEnvironmentId =
@@ -540,6 +548,7 @@ export function ThreadListManualSteps(props: {
   const label = t("Manual steps");
   return (
     <View className={cn(props.pane === "sidebar" && "pb-2")}>
+      {problems}
       <ThreadListV2Section
         label={expanded || count === 0 ? label : t("{label} ({count})", { label, count })}
         pane={props.pane}

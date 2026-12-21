@@ -1,3 +1,8 @@
+import {
+  pinnedTaskRowStatus,
+  taskHealthSummary,
+} from "@t3tools/client-runtime/scheduled-task-pins";
+import { TaskHealthLine } from "./TaskHealthLine";
 import { RegistryContext } from "@effect/atom-react";
 import {
   EnvironmentId,
@@ -5,15 +10,21 @@ import {
   ProviderInstanceId,
   ScheduledTaskId,
   type ScheduledTask,
+  type LinkedScheduledTaskMachine,
 } from "@t3tools/contracts";
-import { Atom } from "effect/reactivity";
+import { AsyncResult, Atom } from "effect/reactivity";
 import { act, type ReactNode } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vite-plus/test";
 
 const { Children, mocks } = vi.hoisted(() => ({
   Children: ({ children }: { children?: ReactNode }) => children,
-  mocks: { upsert: vi.fn(), alert: vi.fn(), tasks: [] as ScheduledTask[] },
+  mocks: {
+    upsert: vi.fn(),
+    alert: vi.fn(),
+    tasks: [] as ScheduledTask[],
+    linked: [] as LinkedScheduledTaskMachine[],
+  },
 }));
 vi.mock("react-native", () => ({
   Platform: { OS: "ios" },
@@ -26,6 +37,7 @@ vi.mock("react-native", () => ({
 vi.mock("@react-navigation/native", () => ({
   useNavigation: () => ({ isFocused: () => false }),
   usePreventRemove: () => {},
+  useFocusEffect: () => {},
 }));
 vi.mock("react-native-safe-area-context", () => ({ useSafeAreaInsets: () => ({ bottom: 0 }) }));
 vi.mock("@expo/ui/community/datetime-picker", () => ({ DateTimePicker: () => null }));
@@ -124,10 +136,17 @@ vi.mock("../../state/entities", () => {
   };
 });
 vi.mock("./settings-environment-filter", () => {
-  const serverConfig = { environment: { capabilities: {}, platform: {} } };
+  const serverConfig = {
+    environment: { capabilities: { linkedScheduledTasks: true }, platform: {} },
+  };
   return {
     useSettingsEnvironmentFilter: () => ({
-      selectedTargets: [{ environmentId: "environment", label: "Environment", serverConfig }],
+      selectedTargets: [
+        { environmentId: "environment", label: "Environment", serverConfig },
+        ...(mocks.linked.length
+          ? [{ environmentId: "target", label: "Target", serverConfig }]
+          : []),
+      ],
       availableTargets: [
         { environmentId: "environment", label: "Environment", serverConfig },
         { environmentId: "target", label: "Target", serverConfig },
@@ -141,7 +160,7 @@ vi.mock("../../state/sharedScheduledTasks", () => ({
   useSharedScheduledTaskSnapshots: () => [],
 }));
 vi.mock("../../state/preferences", () => ({
-  mobilePreferencesAtom: {},
+  mobilePreferencesAtom: Atom.make(AsyncResult.success({})),
   saveMobilePreferences: {},
   updateMobilePreferencesAtom: {},
 }));
@@ -157,7 +176,8 @@ vi.mock("../../state/session", () => ({
 }));
 vi.mock("../../state/server", () => ({
   serverEnvironment: {
-    scheduledTasksLive: () => ({}),
+    scheduledTasksLive: () => Atom.make(AsyncResult.success({ tasks: mocks.tasks, threads: [] })),
+    linkedScheduledTasksLive: () => Atom.make(AsyncResult.success({ machines: mocks.linked })),
     upsertScheduledTask: { permissionAtom: () => Atom.make(true) },
   },
 }));
@@ -175,7 +195,10 @@ import {
   scheduledTaskEditorSessionAtom,
   startScheduledTaskEditor,
 } from "./scheduled-task-editor-state";
-import { SettingsScheduledTaskEditRouteScreen } from "./SettingsScheduledTasksRouteScreen";
+import {
+  ScheduledTasksScreen,
+  SettingsScheduledTaskEditRouteScreen,
+} from "./SettingsScheduledTasksRouteScreen";
 
 let root: Root;
 let container: HTMLDivElement;
@@ -211,6 +234,7 @@ beforeEach(() => {
     lastRunError: null,
     runCount: 0,
   };
+  mocks.linked = [];
   mocks.tasks = [task];
   const draft = editDraft(task);
   startScheduledTaskEditor({
@@ -237,6 +261,70 @@ function button(label: string) {
   if (!element) throw new Error(`Missing button: ${label}`);
   return element;
 }
+it("shows Paused once even when the pinned task has no timing or a failure takes the badge", () => {
+  const task = { ...mocks.tasks[0]!, enabled: false };
+  for (const status of ["paused", "failed"] as const) {
+    const row = pinnedTaskRowStatus(task, status);
+    act(() =>
+      root.render(
+        <>
+          {row.run?.text}
+          <TaskHealthLine summary={taskHealthSummary([task], 0)} pinnedRun={row.run} />
+        </>,
+      ),
+    );
+    expect(container.textContent?.match(/Paused/g)).toHaveLength(1);
+    if (status === "failed") expect(container.textContent).toContain(row.run!.text);
+  }
+});
+
+it("judges an offline linked task at the last successful read and shows outcomes oldest first", () => {
+  const { id, title, prompt, enabled, projectId, schedule } = mocks.tasks[0]!;
+  const worked = "2026-01-04T05:00:00.000Z";
+  mocks.tasks = [];
+  mocks.linked = [
+    {
+      environmentId: EnvironmentId.make("offline"),
+      label: "Laptop",
+      seenAt: "2026-01-05T04:58:00.000Z",
+      checkedAt: "2026-01-05T05:05:00.000Z",
+      error: "Offline",
+      tasks: [
+        {
+          id,
+          title,
+          prompt,
+          enabled,
+          projectId,
+          projectTitle: "Project",
+          schedule,
+          nextRunAt: "2026-01-05T05:00:00.000Z",
+          lastRunAt: worked,
+          lastRunStatus: "succeeded",
+          shared: false,
+          runSummary: {
+            latestAt: worked,
+            lastSucceededAt: worked,
+            lastWorkedAt: worked,
+            outcomes: ["completed", "failed"],
+          },
+        },
+      ],
+    },
+  ];
+  act(() =>
+    root.render(
+      <RegistryContext.Provider value={appAtomRegistry}>
+        <ScheduledTasksScreen />
+      </RegistryContext.Provider>,
+    ),
+  );
+  expect(container.textContent).toContain("Offline · last seen");
+  expect(container.textContent).toContain("Up · Worked");
+  expect(container.textContent).toContain("× ✓");
+  expect(container.textContent).not.toContain("Late");
+});
+
 describe("scheduled task batched edits", () => {
   it("submits the selected interval when saved before React commits", async () => {
     await act(async () => {

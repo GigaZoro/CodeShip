@@ -151,6 +151,10 @@
       "types": "./src/chatNesting.ts",
       "default": "./src/chatNesting.ts"
     },
+    "./chat-families": {
+      "types": "./src/chatFamilies.ts",
+      "default": "./src/chatFamilies.ts"
+    },
     "./chat-workstreams": {
       "types": "./src/chatWorkstreams.ts",
       "default": "./src/chatWorkstreams.ts"

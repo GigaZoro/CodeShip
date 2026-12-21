@@ -7,7 +7,7 @@ import {
 } from "@t3tools/contracts";
 
 import { getFormattingLocale, msg, t, type Message } from "@t3tools/shared/i18n";
-import { sortTasksForAttention } from "./scheduledTaskAttention.ts";
+import { scheduledTaskHealth, sortTasksForAttention } from "./scheduledTaskAttention.ts";
 import { noWorkSkipText, shownNoWorkSkip } from "./scheduledTaskRunCondition.ts";
 import { planPinnedReorder } from "./state/threadSort.ts";
 import {
@@ -670,4 +670,64 @@ export function scheduledTaskHiddenThreadKeys(
   return next.size === previous.size && [...next].every((key) => previous.has(key))
     ? previous
     : next;
+}
+
+function outcomeDisplay(outcome: string) {
+  switch (outcome) {
+    case "completed":
+      return { symbol: "✓", label: t("completed"), tone: "success-foreground" as const };
+    case "no_work":
+      return { symbol: "–", label: t("No work"), tone: "muted-foreground" as const };
+    case "unknown":
+      return { symbol: "?", label: t("Unknown"), tone: "muted-foreground" as const };
+    case "succeeded":
+      return { symbol: "·", label: t("started"), tone: "muted-foreground" as const };
+    case "skipped":
+      return { symbol: "–", label: t("skipped"), tone: "muted-foreground" as const };
+    case "failed":
+      return { symbol: "×", label: t("failed"), tone: "destructive" as const };
+    case "running":
+      return { symbol: "●", label: t("running"), tone: "info-foreground" as const };
+    default:
+      return { symbol: "?", label: outcome, tone: "muted-foreground" as const };
+  }
+}
+
+const severity = { down: 4, late: 3, unknown: 2, paused: 1, up: 0 };
+
+/** Show the most urgent copy and describe each symbol in chronological order. */
+export function taskHealthSummary(
+  tasks: readonly Parameters<typeof scheduledTaskHealth>[0][],
+  nowMs: number,
+) {
+  const health = tasks
+    .map((task) => scheduledTaskHealth(task, nowMs))
+    .reduce((a, b) => (severity[b.state] > severity[a.state] ? b : a));
+  const state = {
+    up: t("Up"),
+    unknown: t("Unknown"),
+    late: t("Late"),
+    down: t("Down"),
+    paused: t("Paused"),
+  }[health.state];
+  const outcomes = health.outcomes.slice(0, 10).reverse().map(outcomeDisplay);
+  const history = t("Recent runs, oldest first: {runs}", {
+    runs: outcomes.map((item) => item.label).join(", "),
+  });
+  const worked =
+    health.lastWorkedAt === null && outcomes.length === 0
+      ? t("Not run yet")
+      : health.lastWorkedAt === null
+        ? t("No confirmed work")
+        : t("Worked {ago}", { ago: formatTimeAgo(health.lastWorkedAt, nowMs) });
+  return {
+    health,
+    state,
+    worked,
+    outcomes,
+    history,
+    accessibilityLabel: [state, worked, outcomes.length ? history : null]
+      .filter(Boolean)
+      .join(". "),
+  };
 }

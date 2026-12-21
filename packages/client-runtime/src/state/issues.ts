@@ -26,6 +26,7 @@ import {
   createEnvironmentRpcQueryAtomFamily,
   createEnvironmentRpcSubscriptionAtomFamily,
   createEnvironmentQueryAtomFamily,
+  selectEnvironmentQueryData,
 } from "./runtime.ts";
 import type { EnvironmentRegistry } from "../connection/registry.ts";
 import * as EnvironmentSupervisor from "../connection/supervisor.ts";
@@ -225,6 +226,38 @@ export function createIssueEnvironmentAtoms<R, E>(
     scope,
     key,
   });
+  // Reuse a single subscription for the same set of scoped labels on either client.
+  // Keep the cache key to the reference, so edits to a linked title never remount the read.
+  type LabelTarget = readonly [string, EnvironmentId, IssueRef];
+  const labelsFor = Atom.family((key: string) =>
+    Atom.make((get): ReadonlyMap<string, readonly string[]> => {
+      const result = new Map<string, readonly string[]>();
+      for (const [id, environmentId, input] of JSON.parse(key) as LabelTarget[]) {
+        const issue = selectEnvironmentQueryData(get(detail({ environmentId, input }, "sidebar")));
+        if (issue)
+          result.set(
+            id,
+            issue.labels.map((label) => label.name),
+          );
+      }
+      return result;
+    }).pipe(Atom.withLabel("issues:workstream-labels")),
+  );
+  const workstreamLabels = (
+    targets: ReadonlyMap<
+      string,
+      { readonly environmentId: EnvironmentId; readonly link: IssueRef }
+    >,
+  ) =>
+    labelsFor(
+      JSON.stringify(
+        Array.from(
+          targets,
+          ([id, { environmentId, link }]) =>
+            [id, environmentId, detailRef(link)] satisfies LabelTarget,
+        ),
+      ),
+    );
   const refreshDetail = (
     { environmentId, input }: { readonly environmentId: EnvironmentId; readonly input: IssueRef },
     registry: AtomRegistry.AtomRegistry,
@@ -284,6 +317,7 @@ export function createIssueEnvironmentAtoms<R, E>(
       },
     }),
     detail,
+    workstreamLabels,
     /** Marks a detail atom so its next read skips the server's shared copy of the issue. */
     oweDetailRefresh: owe,
     /** Older comments past the cursor the detail handed over; the panel prepends what arrives. */

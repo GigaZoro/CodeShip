@@ -29,7 +29,7 @@ const threadFolderNamesKeyAtom = Atom.make((get): string => {
     .join(NAME_SEPARATOR);
 }).pipe(Atom.keepAlive, Atom.withLabel("mobile:thread-folders:names"));
 
-/** The folders saved on every machine, which show while empty. */
+/** The folders saved on every machine, including empty ones available for management. */
 export function useSavedThreadFolders(): ReadonlyArray<string> {
   return useAtomValue(savedThreadFoldersAtom);
 }

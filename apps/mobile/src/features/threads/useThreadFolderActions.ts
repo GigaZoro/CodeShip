@@ -11,13 +11,14 @@ import {
 } from "@t3tools/client-runtime/thread-folders";
 import { AuthOrchestrationOperateScope, type EnvironmentId } from "@t3tools/contracts";
 import * as Haptics from "expo-haptics";
+import { Atom } from "effect/reactivity";
 
 import * as Dialog from "../../components/ui/Dialog";
 import { t } from "../../lib/i18n";
 import { appAtomRegistry } from "../../state/atom-registry";
 import { connectedEnvironmentIdsAtom } from "../../state/presentation";
 import { environmentServerConfigsAtom } from "../../state/server";
-import { readEnvironmentScope } from "../../state/session";
+import { environmentSession, sessionHasScope, readEnvironmentScope } from "../../state/session";
 import { savedThreadFoldersAtom, threadEnvironment } from "../../state/threads";
 import { useAtomCommand } from "../../state/use-atom-command";
 import { promptThreadFolderName } from "./ThreadFolderNamePrompt";
@@ -28,12 +29,20 @@ export function environmentSupportsThreadFolders(environmentId: EnvironmentId): 
   );
 }
 
+export const threadFolderTargetsAtom = Atom.make((get) =>
+  threadFolderTargets({
+    configs: get(environmentServerConfigsAtom),
+    connected: get(connectedEnvironmentIdsAtom),
+    canWrite: (environmentId) =>
+      sessionHasScope(
+        get(environmentSession.sessionStateAtom(environmentId)),
+        AuthOrchestrationOperateScope,
+      ),
+  }),
+).pipe(Atom.withLabel("mobile:thread-folders:targets"));
+
 export function readThreadFolderTargets(): ReadonlyArray<EnvironmentId> {
-  return threadFolderTargets({
-    configs: appAtomRegistry.get(environmentServerConfigsAtom),
-    connected: appAtomRegistry.get(connectedEnvironmentIdsAtom),
-    canWrite: (environmentId) => readEnvironmentScope(environmentId, AuthOrchestrationOperateScope),
-  });
+  return appAtomRegistry.get(threadFolderTargetsAtom);
 }
 
 function failureMessage(failure: unknown, fallback: string): string {

@@ -15,7 +15,7 @@ export function useThreadListV2ShelfPreferences() {
   const settledShelfExpanded =
     loaded && preferencesResult.value.threadListSettledShelfExpanded === true;
   const workingShelfEnabled = loaded && preferencesResult.value.workingShelfEnabled !== false;
-  const nestChildChats = loaded && preferencesResult.value.nestChildChats === true;
+  const nestChildChats = loaded && preferencesResult.value.nestChildChats !== false;
   const chatParentOpenState = useAtomValue(chatParentOpenStateAtom);
   const setChatParentOpenState = useAtomSet(chatParentOpenStateAtom);
   const chatNesting = nestChildChats ? { openState: chatParentOpenState } : null;
@@ -26,6 +26,13 @@ export function useThreadListV2ShelfPreferences() {
   const grouping: SidebarGrouping = {
     project: loaded && preferencesResult.value.threadListGroupByProject === true,
     machine: loaded && preferencesResult.value.threadListGroupByMachine === true,
+  };
+  const workstreams = loaded && preferencesResult.value.threadListWorkstreams === true;
+  const toggleWorkstreams = () => {
+    if (loaded)
+      void savePreferences({
+        transform: (current) => ({ threadListWorkstreams: current.threadListWorkstreams !== true }),
+      });
   };
   const folderExpanded = loaded ? preferencesResult.value.threadListFolderExpanded : undefined;
 
@@ -57,13 +64,14 @@ export function useThreadListV2ShelfPreferences() {
 
   const setProjectGrouping = (value: boolean) => {
     if (!loaded) return;
-    void savePreferences({ threadListGroupByProject: value });
+    void savePreferences({ threadListGroupByProject: value, threadListWorkstreams: false });
   };
   const toggleMachineGrouping = () => {
     if (!loaded) return;
     void savePreferences({
       transform: (current) => ({
         threadListGroupByMachine: current.threadListGroupByMachine !== true,
+        threadListWorkstreams: false,
       }),
     });
   };
@@ -82,6 +90,8 @@ export function useThreadListV2ShelfPreferences() {
 
   return {
     loaded,
+    workstreams,
+    toggleWorkstreams,
     grouping,
     folderExpanded,
     setProjectGrouping,

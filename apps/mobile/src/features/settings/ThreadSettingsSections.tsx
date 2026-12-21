@@ -395,7 +395,7 @@ export function WorkingSectionSettings() {
   const workingShelfEnabled =
     AsyncResult.isSuccess(preferences) && preferences.value.workingShelfEnabled !== false;
   const nestChildChats =
-    AsyncResult.isSuccess(preferences) && preferences.value.nestChildChats === true;
+    AsyncResult.isSuccess(preferences) && preferences.value.nestChildChats !== false;
 
   return (
     <View className="gap-3">

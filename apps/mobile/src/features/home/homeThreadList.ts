@@ -268,7 +268,7 @@ export function homeFolderNewThreadTargets(
     }
     return [];
   }
-  if (folder.kind === "chats" || folder.offline) return [];
+  if (folder.kind !== "machine" || folder.offline) return [];
   return projectScopes.flatMap((scope) => {
     const onMachine = scope.projects.filter(
       (project) => project.environmentId === folder.environmentId,

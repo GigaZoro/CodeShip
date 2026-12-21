@@ -1,8 +1,7 @@
 import { threadIssueKeyOf, type ThreadIssueLink } from "@t3tools/contracts";
 import { t } from "@t3tools/shared/i18n";
 import { nestChatRows } from "./chatNesting.ts";
-import { chatParentRef } from "./chatOrigin.ts";
-import { scopedThreadKey, scopeThreadRef } from "./environment/scoped.ts";
+import { SIDEBAR_CHAT_NESTING } from "./chatFamilies.ts";
 import type { EnvironmentThreadShell } from "./state/models.ts";
 import { resolveThreadStatus } from "./state/threadStatus.ts";
 
@@ -86,12 +85,6 @@ export interface ChatWorkstream extends Stream {
   oldest: string;
 }
 
-const keyOf = (chat: Chat) => scopedThreadKey(scopeThreadRef(chat.environmentId, chat.id));
-const parentKeyOf = (chat: Chat) => {
-  const parent = chatParentRef(chat);
-  return parent === null ? null : scopedThreadKey(parent);
-};
-
 /** The caller has already separated manual folders and shelves. The root chooses its family's
  * stream, even while the child is in a different stage or the rows arrive out of order. */
 export function groupChatWorkstreams(
@@ -100,11 +93,9 @@ export function groupChatWorkstreams(
   nest: boolean,
 ): ChatWorkstream[] {
   const rows = nest
-    ? nestChatRows(
-        threads,
-        { keyOf, parentKeyOf },
-        { openState: new Map(threads.map((thread) => [keyOf(thread), true])) },
-      )
+    ? nestChatRows(threads, SIDEBAR_CHAT_NESTING, {
+        openState: new Map(threads.map((thread) => [SIDEBAR_CHAT_NESTING.keyOf(thread), true])),
+      })
     : threads.map((thread) => ({ thread, depth: 0 }));
   const groups = new Map<string, ChatWorkstream>();
   let current: ChatWorkstream | undefined;
