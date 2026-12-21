@@ -2228,6 +2228,41 @@ it.layer(layerTest)("Git worktree locks and removal", (it) => {
       }),
   );
 
+  it.effect("prunes a missing checkout from legacy Git's CRLF worktree list", () =>
+    Effect.gen(function* () {
+      const cwd = yield* makeTmpDir();
+      yield* initRepoWithCommit(cwd);
+      const checkout = NodePath.join(yield* makeTmpDir("git-worktrees-"), "missing");
+      yield* git(cwd, ["worktree", "add", "-b", "legacy", checkout]);
+      yield* (yield* FileSystem.FileSystem).remove(checkout, { recursive: true });
+      const listed = yield* git(cwd, ["worktree", "list", "--porcelain"]);
+      const delegate = yield* ChildProcessSpawner.ChildProcessSpawner;
+      const spawner = ChildProcessSpawner.make((command) => {
+        if (
+          ChildProcess.isStandardCommand(command) &&
+          command.args.includes("worktree") &&
+          command.args.includes("list")
+        ) {
+          return Effect.succeed(
+            command.args.includes("-z")
+              ? ChildProcessSpawner.makeHandle({
+                  ...makeFailedHandle("usage: git worktree list [--porcelain]"),
+                  exitCode: Effect.succeed(ChildProcessSpawner.ExitCode(129)),
+                })
+              : makeSuccessfulHandle(listed.replace(/\r?\n/g, "\r\n") + "\r\n\r\n"),
+          );
+        }
+        return delegate.spawn(command);
+      });
+      const driver = yield* makeGitVcsDriverCore().pipe(
+        Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
+        Effect.provide(layerServerConfig),
+      );
+      yield* driver.pruneWorktrees({ cwd, path: checkout });
+      assert.notInclude(yield* git(cwd, ["worktree", "list", "--porcelain"]), "refs/heads/legacy");
+    }),
+  );
+
   it.effect(
     "removes only the requested missing registration and leaves a staged Windows sibling alone",
     () =>

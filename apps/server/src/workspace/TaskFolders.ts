@@ -122,6 +122,8 @@ export class TaskFolders extends Context.Service<
     readonly create: (input: {
       readonly plan: TaskFolderPlan;
       readonly branch: string;
+      /** A generated branch may also need another name after checking the sibling repositories. */
+      readonly temporaryBranchReservations?: ReadonlyArray<string>;
       /** Where the project folder's branch starts; unused when it is not a repository. */
       readonly projectStart: { readonly refName: string; readonly baseRefName: string };
       /**
@@ -693,15 +695,15 @@ const make = Effect.gen(function* () {
   const freeBranchName = (
     branch: string,
     names: ReadonlyArray<ReadonlyArray<string>>,
-    rename?: { readonly avoidBranches?: ReadonlyArray<string> },
+    options: { readonly flattenParent: boolean; readonly avoidBranches?: ReadonlyArray<string> },
   ) => {
     const candidate = availableWorktreeBranch(
       branch,
-      names.flat().concat(rename?.avoidBranches ?? []),
+      names.flat().concat(options.avoidBranches ?? []),
       {
         first: 2,
         last: BRANCH_NAME_ATTEMPTS,
-        flattenParent: rename !== undefined,
+        flattenParent: options.flattenParent,
       },
     );
     if (candidate !== null) return Effect.succeed(candidate);
@@ -1159,21 +1161,32 @@ const make = Effect.gen(function* () {
     const projectNames = taskPlan.projectIsRepository
       ? yield* git.listLocalBranchNames(taskPlan.projectRoot).pipe(Effect.mapError(listFailed))
       : [];
-    // A temporary name nests under its prefix, which a repository may hold as a branch.
+    const occupied = [...names, projectNames, input.temporaryBranchReservations ?? []];
+    // Legacy temporary names also switch to the current prefix when their parent is taken.
     const requested =
       isTemporaryWorktreeBranch(input.branch) &&
-      [...names, projectNames].some((list) =>
+      occupied.some((list) =>
         list.some((existing) =>
           input.branch.toLowerCase().startsWith(`${existing.toLowerCase()}/`),
         ),
       )
         ? flattenTemporaryWorktreeBranchName(input.branch)
         : input.branch;
-    // A name the project folder already has is Git's to refuse, as for a single worktree.
-    const branch =
-      availableWorktreeBranch(requested, projectNames) === null
-        ? requested
-        : yield* freeBranchName(requested, [...names, projectNames]);
+    // Only a literal project ref conflict is Git's to refuse. A case-only match can succeed
+    // in this project and still fail in a sibling, so it needs the combined allocator.
+    const projectConflict =
+      input.temporaryBranchReservations === undefined &&
+      projectNames.some(
+        (name) =>
+          name === requested ||
+          name.startsWith(`${requested}/`) ||
+          requested.startsWith(`${name}/`),
+      );
+    const branch = projectConflict
+      ? requested
+      : yield* freeBranchName(requested, occupied, {
+          flattenParent: input.temporaryBranchReservations !== undefined,
+        });
     const root = yield* allocateRoot(taskPlan, branch);
     const empty: TaskFolder = {
       root,
@@ -1654,7 +1667,7 @@ const make = Effect.gen(function* () {
             (yield* branchNames(cwds).pipe(Effect.mapError(renameFailed))).map((list) =>
               list.filter((existing) => existing !== input.oldBranch),
             ),
-            input,
+            { flattenParent: true, avoidBranches: input.avoidBranches ?? [] },
           );
     const renamed: string[] = [];
     yield* Effect.forEach(

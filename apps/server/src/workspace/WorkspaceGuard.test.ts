@@ -611,7 +611,7 @@ describe.skipIf(isWindowsHost)("WorkspaceGuard", () => {
         const { worktreePath, thread } = yield* missingWorktree("feat/send");
         const guard = yield* WorkspaceGuard.WorkspaceGuard;
 
-        yield* guard.restore(thread);
+        yield* guard.restore(thread, { explicitRetry: true });
 
         assert.isTrue(isLive(worktreePath));
         assert.strictEqual((yield* guard.takeRecreated(thread.id))?.worktreePath, worktreePath);
@@ -1292,7 +1292,9 @@ describe.skipIf(isWindowsHost)("WorkspaceGuard", () => {
         yield* Effect.exit(guard.ensure(thread, { entryPoint: "turn-start" }));
         git(root, "worktree", "unlock", worktreePath);
 
-        yield* guard.ensure(thread, { entryPoint: "send", explicitRetry: true });
+        const blocked = yield* Effect.exit(guard.restore(thread, { explicitRetry: false }));
+        assert.strictEqual(reasonOf(blocked), "circuit_open");
+        yield* guard.restore(thread, { explicitRetry: true });
 
         const store = yield* WorktreeOwnershipStore;
         assert.isNull(yield* store.readRecoveryBreaker(worktreePath));

@@ -1235,13 +1235,13 @@ export const OrchestrationV2Run = Schema.Struct({
   queueHeldByFailure: Schema.optional(RunId),
   /** An idle queue awaiting account capacity needs admission again after restart. */
   queueWaitingForQuota: Schema.optional(Schema.Boolean),
+  /** A queue can be resumed after an ordinary Stop without acknowledging a failure. */
+  queueReleasedBy: Schema.optional(Schema.Literals(["client", "mcp"])),
   /** A manual release survives quota retries and restarts until a new attempt or failure. */
   queueReleasedForFailure: Schema.optional(
     Schema.Struct({
       runId: RunId,
       completedAtMs: Schema.NullOr(NonNegativeInt),
-      /** Older acknowledgements do not establish who requested recovery. */
-      releasedBy: Schema.optional(Schema.Literals(["client", "mcp"])),
     }),
   ),
   /** This queued selection needs a matching Auto decision before it can start. */

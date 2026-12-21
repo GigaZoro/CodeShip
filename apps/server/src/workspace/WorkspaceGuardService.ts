@@ -284,7 +284,10 @@ export class WorkspaceGuard extends Context.Service<
       expectedRepoRoot: string,
     ) => Effect.Effect<LiveWorktreeHead | null, WorkspaceGitTimeout>;
     /** Send path: takes the lease itself and keeps a recreated checkout for turn start's setup. */
-    readonly restore: (thread: WorktreeThread) => Effect.Effect<void, WorktreeRecoveryError>;
+    readonly restore: (
+      thread: WorktreeThread,
+      options: { readonly explicitRetry: boolean },
+    ) => Effect.Effect<void, WorktreeRecoveryError>;
     /** A checkout this guard recreated for the thread whose setup has not run yet. */
     readonly takeRecreated: (threadId: ThreadId) => Effect.Effect<RecoveredWorktree | undefined>;
   }

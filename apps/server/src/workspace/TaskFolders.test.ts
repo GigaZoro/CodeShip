@@ -965,6 +965,49 @@ it.live("starts each repository from the base branch where it has one", () =>
   ),
 );
 
+it.live("keeps reservations when a sibling forces a different temporary branch", () =>
+  withState((state) =>
+    Effect.gen(function* () {
+      const { path, tmp, run, repository } = yield* fixture;
+      const sibling = yield* repository("shop/web");
+      yield* run(sibling, "branch", "t3");
+      state.workspaceRoot = path.join(tmp, "shop");
+      state.trackedFolders = tracked(sibling);
+      const folders = yield* TaskFolders.TaskFolders;
+      const plan = yield* folders.plan({ projectId });
+      const { branch } = yield* folders.create({
+        plan: plan!,
+        branch: "t3/12345678",
+        temporaryBranchReservations: ["T3-12345678", "t3-12345678-2"],
+        projectStart: { refName: "main", baseRefName: "main" },
+        startFromOrigin: false,
+        projectCommands: "permitted",
+      });
+      assert.equal(branch, "t3-12345678-3");
+    }),
+  ),
+);
+
+it.live("avoids a sibling's exact name when only the case differs in the project", () =>
+  withState((state) =>
+    Effect.gen(function* () {
+      const { run, repository } = yield* fixture;
+      const project = yield* repository("shop/api");
+      const sibling = yield* repository("shop/web");
+      yield* run(project, "branch", "Topic");
+      yield* run(sibling, "branch", "topic");
+      state.workspaceRoot = project;
+      state.trackedFolders = tracked(sibling);
+
+      const { taskFolder, branch } = yield* create("topic");
+      assert.equal(branch, "topic-2");
+      for (const cwd of [taskFolder.projectPath, taskFolder.repositories[0]!.worktreePath]) {
+        assert.equal(yield* run(cwd, "symbolic-ref", "--short", "HEAD"), branch);
+      }
+    }),
+  ),
+);
+
 it.live("gives every repository one branch name when one of them already has it", () =>
   withState((state) =>
     Effect.gen(function* () {

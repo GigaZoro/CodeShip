@@ -13949,6 +13949,8 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
         const after = yield* orchestrator.getThreadProjection(threadId);
         const delivered = after.runs.find((run) => run.userMessageId === scheduledMessageId)!;
         assert.equal(delivered.status, "starting");
+        assert.equal(delivered.queueReleasedBy, "client");
+        assert.isUndefined(delivered.queueReleasedForFailure);
         assert.deepEqual(delivered.modelSelection, newerSelection);
         assert.equal(
           after.attempts.find((attempt) => attempt.id === delivered.activeAttemptId)
@@ -14034,11 +14036,14 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
           type: "queue.resume",
           commandId: CommandId.make(`${threadId}:resume`),
           threadId,
+          respectRepoCapHold: true,
         });
         yield* orchestrator.resumeQueuedRuns;
         const after = yield* orchestrator.getThreadProjection(threadId);
         const delivered = after.runs.find((run) => run.userMessageId === scheduledMessageId)!;
         assert.equal(delivered.status, "starting");
+        assert.equal(delivered.queueReleasedBy, "mcp");
+        assert.isUndefined(delivered.queueReleasedForFailure);
         // The pin wins: the run starts on the selection the delivery named, not the thread's later pick.
         assert.deepEqual(delivered.modelSelection, pinnedSelection);
         assert.equal(
@@ -18847,10 +18852,8 @@ it.layer(layerTest)("usage-limit recovery", (it) => {
             respectRepoCapHold: true,
           });
           const agentRelease = (yield* orchestrator.getThreadProjection(threadId)).runs[1];
-          assert.deepInclude(agentRelease?.queueReleasedForFailure, {
-            runId: source.id,
-            releasedBy: "mcp",
-          });
+          assert.equal(agentRelease?.queueReleasedForFailure?.runId, source.id);
+          assert.equal(agentRelease?.queueReleasedBy, "mcp");
           yield* orchestrator.dispatch({
             type: "queue.resume",
             commandId: CommandId.make("tool-limit-release:user-release"),
@@ -18861,10 +18864,8 @@ it.layer(layerTest)("usage-limit recovery", (it) => {
           assert.equal(released?.status, "queued");
           assert.isFalse(released?.queueHeld);
           assert.isTrue(released?.queueHeldByUpdateDrain);
-          assert.deepInclude(released?.queueReleasedForFailure, {
-            runId: source.id,
-            releasedBy: "client",
-          });
+          assert.equal(released?.queueReleasedForFailure?.runId, source.id);
+          assert.equal(released?.queueReleasedBy, "client");
 
           yield* orchestrator.dispatch({
             type: "message.dispatch",

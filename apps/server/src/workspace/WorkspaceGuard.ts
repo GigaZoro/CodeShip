@@ -360,12 +360,15 @@ export const layer = Layer.effect(
       reviewCheckoutProblem: Effect.fn("WorkspaceGuard.reviewCheckoutProblem")(
         (target: Parameters<typeof reviewCheckoutProblem>[1]) => reviewCheckoutProblem(git, target),
       ),
-      restore: Effect.fn("WorkspaceGuard.restore")(function* (thread: WorktreeThread) {
+      restore: Effect.fn("WorkspaceGuard.restore")(function* (
+        thread: WorktreeThread,
+        { explicitRetry }: { readonly explicitRetry: boolean },
+      ) {
         const worktreePath = thread.worktreePath;
         if (worktreePath === null) return;
         const outcome = yield* withWorkspaceLease(
           path.resolve(worktreePath),
-          guard.ensure(thread, { entryPoint: "send", explicitRetry: true }),
+          guard.ensure(thread, { entryPoint: "send", explicitRetry }),
         ).pipe(
           Effect.catchTags({
             WorkspaceLeasePathError: (cause) =>

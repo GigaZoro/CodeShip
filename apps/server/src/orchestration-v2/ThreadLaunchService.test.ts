@@ -2226,7 +2226,7 @@ it.effect(
         // Removing the managed worktree and restoring on follow-up recreates the same branch.
         yield* git(workspaceRoot, ["worktree", "remove", "--force", worktreePath]);
         assert.isFalse(yield* fs.exists(worktreePath));
-        yield* worktreeRestore.restore(prepared.thread);
+        yield* worktreeRestore.restore(prepared.thread, { explicitRetry: true });
         assert.isTrue(yield* fs.exists(worktreePath));
         assert.equal(
           (yield* git(worktreePath, ["symbolic-ref", "--short", "HEAD"])).stdout.trim(),
@@ -6276,8 +6276,33 @@ it.effect(
   },
 );
 
+it.effect("does not claim a temporary branch when reservations cannot be read", () => {
+  const harness = makeHarness({});
+  return Effect.gen(function* () {
+    const launches = yield* ThreadLaunch.ThreadLaunchService;
+    const threads = yield* ThreadManagement.ThreadManagementService;
+    const threadId = ThreadId.make("thread:reservation-unavailable");
+    using snapshot = vi.spyOn(threads, "getShellSnapshot");
+    snapshot.mockReturnValueOnce(
+      Effect.fail(new Orchestrator.OrchestratorProjectionError({ threadId })),
+    );
+    yield* launches.launch(
+      launchInput({
+        command: "launch:reservation-unavailable",
+        thread: threadId,
+        message: "Start",
+        workspace: { type: "worktree", baseRef: "main" },
+      }),
+    );
+    const projection = yield* preparationSettled(threadId);
+    assert.equal(harness.createWorktree.mock.calls.length, 0);
+    assert.equal(projection.runs[0]?.status, "failed");
+  }).pipe(Effect.provide(harness.layer));
+});
+
 it.effect.each([
   { mode: "static", reserved: null },
+  { mode: "custom", reserved: "T3" },
   { mode: "custom", reserved: "TOPIC/Child" },
   { mode: "custom", reserved: "TOPIC" },
   { mode: "custom", reserved: "topic/child/held" },
@@ -6286,7 +6311,8 @@ it.effect.each([
   ({ mode, reserved }) => {
     const harness = makeHarness({
       serverSettings: { branchNamingMode: mode },
-      generateBranchName: () => Effect.succeed({ branch: "topic/child" }),
+      generateBranchName: () =>
+        Effect.succeed({ branch: reserved === "T3" ? "t3" : "topic/child" }),
     });
     return Effect.gen(function* () {
       const launches = yield* ThreadLaunch.ThreadLaunchService;
@@ -6309,11 +6335,14 @@ it.effect.each([
           creationSource: "web",
         });
       }
+      const getSnapshot = threads.getShellSnapshot;
       using snapshot = vi.spyOn(threads, "getShellSnapshot");
       if (reserved === null) {
-        snapshot.mockReturnValueOnce(
-          Effect.fail(new Orchestrator.OrchestratorProjectionError({ threadId })),
-        );
+        snapshot
+          .mockImplementationOnce(getSnapshot)
+          .mockReturnValueOnce(
+            Effect.fail(new Orchestrator.OrchestratorProjectionError({ threadId })),
+          );
       }
       yield* launches.launch(
         launchInput({
@@ -6329,6 +6358,10 @@ it.effect.each([
       );
       const projection = yield* threads.getThreadProjection(threadId);
       assert.equal(harness.renameBranch.mock.calls.length, 0);
+      if (reserved === "T3") {
+        assert.match(harness.createWorktree.mock.calls[0]![0].newRefName!, /^t3-[0-9a-f]{8}$/);
+      }
+      assert.equal(snapshot.mock.calls.length, 2);
       assert.deepInclude(snapshot.mock.calls[0]?.[0], {
         projectId,
         location: "active",

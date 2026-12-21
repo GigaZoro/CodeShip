@@ -1,6 +1,6 @@
 import type { ProjectId } from "@t3tools/contracts/baseSchemas";
 import type { TaskFolder } from "@t3tools/contracts/workspaceFolders";
-import { gitOutputLine } from "@t3tools/shared/git";
+import { gitOutputLine, normalizeLegacyWorktreeList } from "@t3tools/shared/git";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as FileSystem from "effect/FileSystem";
@@ -213,7 +213,7 @@ export const makeWorktreeRecovery = Effect.gen(function* () {
       const legacy = withNul.exitCode === 129 ? yield* readGit(cwd, args) : null;
       if ((legacy ?? withNul).exitCode !== 0)
         return { lock: null, branchCheckedOutElsewhere: false };
-      const records = legacy === null ? withNul.stdout : legacy.stdout.replace(/\r?\n/g, "\0");
+      const records = legacy === null ? withNul.stdout : normalizeLegacyWorktreeList(legacy.stdout);
       let lock: { readonly entry: string; readonly reason: string } | null = null;
       let branchCheckedOutElsewhere = false;
       const target = yield* canonical(worktreePath);

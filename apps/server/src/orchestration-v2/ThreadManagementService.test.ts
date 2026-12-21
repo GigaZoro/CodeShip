@@ -1069,24 +1069,30 @@ it.effect("a buffered provider wake-up stays on its account when routing would m
 });
 
 it.effect.each([
-  { label: "fails a send that starts a turn", running: false },
-  { label: "still steers a running turn", running: true },
-])("sendToThread with a missing worktree that cannot be recreated $label", ({ running }) => {
+  { label: "rejects an agent send", running: false, source: "mcp" },
+  { label: "still steers a running turn", running: true, source: "mcp" },
+  { label: "does not retry for a scheduled send", running: false, source: "scheduled" },
+  { label: "does not retry for another demand", running: false, source: "forwarded" },
+  { label: "retries for a client send", running: false, source: "client" },
+])("sendToThread with a missing worktree $label", ({ running, source }) => {
   const projectId = ProjectId.make("project:thread-management:worktree-gone");
   const threadId = ThreadId.make("thread:thread-management:worktree-gone");
   const dispatched: Array<string> = [];
+  const retries: boolean[] = [];
   const layerTest = ThreadManagementService.layerWithLegacyImporter.pipe(
     Layer.provide(
       Layer.mock(WorkspaceGuard.WorkspaceGuard)({
         takeRecreated: () => Effect.undefined,
-        restore: () =>
-          Effect.fail(
+        restore: (_, options) => {
+          retries.push(options.explicitRetry);
+          return Effect.fail(
             new WorkspaceGuard.WorktreeRecreateError({
               worktreePath: "/worktrees/gone",
               branch: "t3/gone",
               cause: new Error("branch_checked_out_in_worktree"),
             }),
-          ),
+          );
+        },
       }),
     ),
     Layer.provide(
@@ -1150,8 +1156,10 @@ it.effect.each([
         text: "Reply with ok.",
         attachments: [],
         mode: "auto",
-        createdBy: "agent",
-        creationSource: "mcp",
+        createdBy: source === "mcp" ? "agent" : "user",
+        creationSource: source === "mcp" ? "mcp" : "web",
+        ...(source === "scheduled" ? { scheduledTaskId: ScheduledTaskId.make("scheduled") } : {}),
+        ...(source === "forwarded" ? { demandId: "other" } : {}),
       }),
     );
     // The mock records no message, so a dispatched send ends in the projection read.
@@ -1161,6 +1169,7 @@ it.effect.each([
         : "ThreadManagementWorktreeRestoreError",
     );
     expect(dispatched).toEqual(running ? ["message.dispatch"] : []);
+    expect(retries).toEqual(running ? [] : [source === "client"]);
   }).pipe(Effect.provide(layerTest));
 });
 

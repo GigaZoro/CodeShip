@@ -48,6 +48,7 @@ import {
   availableWorktreeBranch,
   dedupeRemoteBranchesWithLocalMatches,
   gitOutputLine,
+  normalizeLegacyWorktreeList,
 } from "@t3tools/shared/git";
 import { summarizeChangedFiles } from "@t3tools/shared/changedFileKind";
 import * as HostProcess from "@t3tools/shared/HostProcess";
@@ -2283,7 +2284,6 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
       Effect.map((result) => result.stdout),
     );
 
-  // Pre-2.36 Git rejects worktree list -z; normalize its line fallback to NUL records.
   const executeWorktreeList = Effect.fn("executeWorktreeList")(function* (
     operation: string,
     cwd: string,
@@ -2297,7 +2297,7 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
     });
     if (result.exitCode === 0) return result;
     const lineResult = yield* executeGit(operation, cwd, args, options);
-    return { ...lineResult, stdout: lineResult.stdout.replaceAll("\n", "\0") };
+    return { ...lineResult, stdout: normalizeLegacyWorktreeList(lineResult.stdout) };
   });
 
   const readWorktreeBranchPaths = Effect.fn("GitVcsDriver.readWorktreeBranchPaths")(function* (
@@ -2379,7 +2379,7 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
     );
     const branch = availableWorktreeBranch(
       requestedBranch,
-      stdout.split("\n").concat(avoidBranches ?? []),
+      stdout.split(/\r?\n/).concat(avoidBranches ?? []),
       { first: 1, last: 100, flattenParent: true },
     );
     if (branch !== null) return branch;

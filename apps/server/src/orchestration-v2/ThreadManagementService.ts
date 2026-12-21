@@ -102,7 +102,9 @@ import {
 import { queuedRunsInDeliveryOrder } from "./QueuedRunOrder.ts";
 import { excludesQuotaVendor } from "./chooseQuotaDestination.ts";
 import { derive } from "@t3tools/provider-core/server/IdAllocator";
+import { typedByPersonInClient } from "./CommandPolicy.ts";
 import * as CommandReceiptStore from "./CommandReceiptStore.ts";
+import { originalDemandId } from "./demandId.ts";
 import * as Orchestrator from "./Orchestrator.ts";
 import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
 import { projectedRowEncodedBytes } from "./threadHistoryPaging.ts";
@@ -2155,7 +2157,16 @@ const make = Effect.gen(function* () {
       // replays its answer. A live steer and a receipt replay without a target turn need no workspace.
       if (dispatchMode.type !== "steer_active") {
         yield* workspaceGuard
-          .restore(target.thread)
+          .restore(target.thread, {
+            explicitRetry:
+              typedByPersonInClient(input) &&
+              input.senderThreadId === undefined &&
+              input.linkedSender === undefined &&
+              !input.agentRecovery &&
+              input.demandSourceRunId === undefined &&
+              (input.demandId === undefined ||
+                input.demandId === originalDemandId("message", input.threadId, input.messageId)),
+          })
           .pipe(
             Effect.catch((cause) =>
               receipt === undefined

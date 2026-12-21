@@ -1801,6 +1801,7 @@ function withQueueHold(run: OrchestrationV2Run, queueHeld: boolean): Orchestrati
   const {
     queueWaitingForQuota: _quota,
     queueHeldByFailure: _byFailure,
+    queueReleasedBy,
     queueReleasedForFailure: release,
     queueHeldByRestart: _byRestart,
     queueHeldByUpdateDrain: _byDrain,
@@ -1810,6 +1811,7 @@ function withQueueHold(run: OrchestrationV2Run, queueHeld: boolean): Orchestrati
   return {
     ...rest,
     queueHeld,
+    ...(!queueHeld && queueReleasedBy ? { queueReleasedBy } : {}),
     ...(!queueHeld && release ? { queueReleasedForFailure: release } : {}),
   };
 }
@@ -1836,16 +1838,16 @@ function releaseQueue(
   run: OrchestrationV2Run,
   latest: OrchestrationV2Run | null | undefined,
   draining: boolean,
-  releasedBy: "client" | "mcp",
+  queueReleasedBy: "client" | "mcp",
 ): OrchestrationV2Run {
   return {
     ...withQueueHold(run, false),
+    queueReleasedBy,
     ...(latest && (latest.status === "failed" || interruptedAtToolLimit(latest))
       ? {
           queueReleasedForFailure: {
             runId: latest.id,
             completedAtMs: latest.completedAt?.epochMilliseconds ?? null,
-            releasedBy,
           },
         }
       : {}),
@@ -18641,7 +18643,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     const emitEvent = emit(events, command);
     for (const run of runs) {
       if (run.status === "queued" && run.queueReleasedForFailure?.runId === command.runId) {
-        const { queueReleasedForFailure: _release, ...rest } = run;
+        const { queueReleasedForFailure: _release, queueReleasedBy: _actor, ...rest } = run;
         yield* emitEvent({
           type: "run.updated",
           threadId: command.threadId,

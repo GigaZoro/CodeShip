@@ -326,7 +326,8 @@ function makeLocalCommandHarness(input: {
   readonly creationSource?: "web" | "mobile" | "mcp" | "server";
   readonly idleCompaction?: "beforeCacheExpires" | "onReturn";
   readonly demandId?: string;
-  readonly queueReleasedForFailure?: "client" | "mcp" | "unknown";
+  readonly queueReleasedBy?: "client" | "mcp";
+  readonly queueReleasedForFailure?: boolean;
   readonly scheduledTaskId?: ScheduledTaskId;
   readonly logoutFailure?: string;
   readonly openFailure?: unknown;
@@ -425,14 +426,12 @@ function makeLocalCommandHarness(input: {
       : {}),
     ...(input.manualContinuation ? { manualContinuationOfRunId: RunId.make("stopped-run") } : {}),
     ...(input.demandId === undefined ? {} : { demandId: input.demandId }),
+    ...(input.queueReleasedBy && { queueReleasedBy: input.queueReleasedBy }),
     ...(input.queueReleasedForFailure
       ? {
           queueReleasedForFailure: {
             runId: RunId.make("failed-run"),
             completedAtMs: DateTime.toEpochMillis(now),
-            ...(input.queueReleasedForFailure === "unknown"
-              ? {}
-              : { releasedBy: input.queueReleasedForFailure }),
           },
         }
       : {}),
@@ -4684,11 +4683,15 @@ effectIt.effect(
         },
       ]);
 
-      for (const releasedBy of ["mcp", "unknown"] as const) {
+      for (const release of [
+        { queueReleasedBy: "mcp" },
+        { queueReleasedBy: "mcp", queueReleasedForFailure: true },
+        { queueReleasedForFailure: true },
+      ] as const) {
         const unattended = makeLocalCommandHarness({
           text: "Continue",
-          createdBy: "agent",
-          queueReleasedForFailure: releasedBy,
+          creationSource: "web",
+          ...release,
           worktreesDir,
           worktreePath,
           workspaceRoot,
@@ -4706,7 +4709,7 @@ effectIt.effect(
       const resumedQueued = makeLocalCommandHarness({
         text: "Continue",
         createdBy: "agent",
-        queueReleasedForFailure: "client",
+        queueReleasedBy: "client",
         worktreesDir,
         worktreePath,
         workspaceRoot,

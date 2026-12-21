@@ -946,6 +946,23 @@ const make = Effect.gen(function* () {
         },
       );
 
+      // An active thread may need to recreate its branch even after the local ref was deleted.
+      const reservedBranches = Effect.fn("ThreadLaunchService.reservedBranches")(function* (
+        sharedWorktree?: string,
+      ) {
+        const snapshot = yield* threads.getShellSnapshot({
+          projectId: input.projectId,
+          location: "active",
+          unsettledOnly: true,
+        });
+        return snapshot.threads.flatMap((candidate) =>
+          candidate.id !== threadId &&
+          candidate.worktreePath !== sharedWorktree &&
+          candidate.branch !== null
+            ? [candidate.branch]
+            : [],
+        );
+      });
       const requestedBranch = input.workspaceStrategy.branch;
       const generatedTemporaryBranch =
         input.workspaceStrategy.type === "worktree" && requestedBranch === undefined;
@@ -967,6 +984,8 @@ const make = Effect.gen(function* () {
       } else {
         branch = yield* launchBranch(input.workspaceStrategy, project.workspaceRoot);
       }
+      const temporaryBranch =
+        generatedTemporaryBranch || (branch !== null && isTemporaryWorktreeBranch(branch));
       let worktreePath =
         input.workspaceStrategy.type === "existing_worktree"
           ? input.workspaceStrategy.worktreePath
@@ -977,7 +996,7 @@ const make = Effect.gen(function* () {
         initialMessage !== undefined &&
         (input.workspaceStrategy.type === "worktree" || worktreePath !== null) &&
         branch !== null &&
-        (generatedTemporaryBranch || isTemporaryWorktreeBranch(branch))
+        temporaryBranch
           ? yield* generateBranchNameFor(
               worktreePath ?? project.workspaceRoot,
               initialMessage,
@@ -1102,11 +1121,7 @@ const make = Effect.gen(function* () {
             }));
           }
         }
-        if (
-          branch !== null &&
-          projectIsRepository &&
-          (generatedTemporaryBranch || isTemporaryWorktreeBranch(branch))
-        ) {
+        if (branch !== null && projectIsRepository && temporaryBranch) {
           const parts = branch.split("/");
           for (let depth = 1; depth < parts.length; depth++) {
             if (
@@ -1122,6 +1137,25 @@ const make = Effect.gen(function* () {
                 : flattenTemporaryWorktreeBranchName(branch);
               break;
             }
+          }
+        }
+        const avoidBranches = temporaryBranch
+          ? yield* reservedBranches().pipe(
+              Effect.mapError(mapError(input, "provision-worktree", threadId)),
+            )
+          : undefined;
+        if (taskPlan === null && branch !== null && avoidBranches !== undefined) {
+          branch = availableWorktreeBranch(branch, avoidBranches, {
+            first: 1,
+            last: 100,
+            flattenParent: true,
+          });
+          if (branch === null) {
+            return yield* mapError(
+              input,
+              "provision-worktree",
+              threadId,
+            )("No temporary branch name is available for this worktree.");
           }
         }
         yield* setupTracker.stageStatus(threadId, "checkout", "running");
@@ -1200,6 +1234,9 @@ const make = Effect.gen(function* () {
                 .create({
                   plan: taskPlan,
                   branch: branch!,
+                  ...(avoidBranches === undefined
+                    ? {}
+                    : { temporaryBranchReservations: avoidBranches }),
                   projectStart: { refName: startRef, baseRefName },
                   baseBranch:
                     input.workspaceStrategy.siblingBaseRef ?? input.workspaceStrategy.baseRef,
@@ -1290,7 +1327,7 @@ const make = Effect.gen(function* () {
         worktreePath !== null &&
         branch !== null &&
         initialMessage !== undefined &&
-        (generatedTemporaryBranch || isTemporaryWorktreeBranch(branch))
+        temporaryBranch
       ) {
         const oldBranch = branch;
         const worktreeCwd = worktreePath;
@@ -1301,20 +1338,7 @@ const make = Effect.gen(function* () {
         branchRename = yield* generatedName.pipe(
           Effect.flatMap(({ branch: newBranch, exactName }) =>
             Effect.gen(function* () {
-              // Avoid reusing a branch name still owned by another unsettled thread whose local
-              // branch was deleted, or later recovery collides with this checkout.
-              const snapshot = yield* threads.getShellSnapshot({
-                projectId: input.projectId,
-                location: "active",
-                unsettledOnly: true,
-              });
-              const avoidBranches = snapshot.threads.flatMap((candidate) =>
-                candidate.id !== threadId &&
-                candidate.worktreePath !== worktreeCwd &&
-                candidate.branch !== null
-                  ? [candidate.branch]
-                  : [],
-              );
+              const avoidBranches = yield* reservedBranches(worktreeCwd);
               if (exactName && availableWorktreeBranch(newBranch, avoidBranches) === null) {
                 return yield* new TextGenerationError({
                   operation: "generateBranchName",
