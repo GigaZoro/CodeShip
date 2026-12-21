@@ -247,12 +247,14 @@ import {
 import * as Metrics from "../observability/Metrics.ts";
 import {
   advertisedSlug,
+  ASSIGNMENT_ISOLATION_REUSED_MESSAGE,
   delegateTaskInputProblem,
   delegatedTaskRolePreference,
   driverMismatchMessage,
   findAdvertisedModel,
   interactionModeRank,
   overrideOptions,
+  REMOTE_ASSIGNMENT_ISOLATION_REUSED_MESSAGE,
   requireOfferedOptions,
   refuseAgentModePick,
   resolveInteractionMode,
@@ -2044,7 +2046,7 @@ const make = Effect.gen(function* () {
         if (input.requested === undefined) return;
         return yield* failure(
           "restricted_review_unsupported",
-          "This clientRequestId was accepted as a task in another environment, where assignment isolation does not run. Use a new clientRequestId.",
+          REMOTE_ASSIGNMENT_ISOLATION_REUSED_MESSAGE,
         );
       }
       const childThreadId = input.accepted.childThreadId;
@@ -2055,10 +2057,7 @@ const make = Effect.gen(function* () {
               .getThreadRecords(childThreadId, [])
               .pipe(Effect.mapError(threadManagementFailure))).thread.reviewAssignment;
       if (accepted?.handle === input.requested?.handle) return;
-      return yield* failure(
-        "invalid_request",
-        "This clientRequestId was accepted with different isolation. Use a new clientRequestId for a different task.",
-      );
+      return yield* failure("invalid_request", ASSIGNMENT_ISOLATION_REUSED_MESSAGE);
     },
   );
 

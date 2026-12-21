@@ -56,8 +56,10 @@ import { GIT_OUTPUT_MAX_BYTES } from "../../.github/scripts/git-history.cjs";
 import { runConditionCommandProblem } from "../../apps/server/src/scheduledTasks/RunConditionCheck.ts";
 import { nextScheduledRunAt } from "../../apps/server/src/scheduledTasks/Schedule.ts";
 import {
+  ASSIGNMENT_ISOLATION_REUSED_MESSAGE,
   delegateTaskInputProblem,
   driverMismatchMessage,
+  REMOTE_ASSIGNMENT_ISOLATION_REUSED_MESSAGE,
   requireOfferedOptions,
   resolveInteractionMode,
   resolveRuntimeMode,
@@ -1075,10 +1077,9 @@ export const codexMessages = (messages: ReadonlyArray<ApiMessage>): Array<Block>
         return {
           type: "custom_tool_call_output",
           call_id: block.tool_use_id,
-          output:
-            block.is_error === true && isT3Name(toolName)
-              ? JSON.stringify(codexMcpResult(output, true))
-              : output,
+          output: isT3Name(toolName)
+            ? JSON.stringify(codexMcpResult(output, block.is_error === true))
+            : output,
         };
       }
       return {
@@ -1351,6 +1352,9 @@ const currentTask = (delegations: DelegationLedger, taskId: string) => {
   });
 };
 
+const assignmentHandle = (task: Contracts.OrchestratorMcpDelegateTaskInput) =>
+  typeof task.isolation === "object" ? task.isolation.handle : undefined;
+
 /**
  * The accepted task an earlier delegate_task with this clientRequestId started: this call replays
  * that task when it asks for the same task, and is refused as T3 refuses a reused clientRequestId
@@ -1359,24 +1363,37 @@ const currentTask = (delegations: DelegationLedger, taskId: string) => {
 const acceptedRequest = (
   delegations: DelegationLedger,
   input: unknown,
-): { readonly refusal: string } | { readonly replay: string } | undefined => {
+):
+  | { readonly refusal: string }
+  | { readonly replay: string; readonly original: Contracts.OrchestratorMcpDelegateTaskInput }
+  | undefined => {
   const task = resolvedTask(delegations, input);
   const id = task?.clientRequestId;
   const accepted = id === undefined ? undefined : delegations.requests.get(id);
   if (task === undefined || id === undefined || accepted === undefined) return undefined;
   if (worktreeTarget(task) !== worktreeTarget(accepted.task))
     return { refusal: WORKTREE_TARGET_REUSED_MESSAGE };
+  const stored = delegations.tasks.get(accepted.taskId);
+  const remote = remoteTarget(accepted.task) || isRecord(stored?.remoteChild);
+  const requestedHandle = assignmentHandle(task);
+  if (remote) {
+    if (requestedHandle !== undefined)
+      return { refusal: REMOTE_ASSIGNMENT_ISOLATION_REUSED_MESSAGE };
+  } else {
+    const acceptedHandle =
+      stored?.childThreadId === null ? undefined : assignmentHandle(accepted.task);
+    if (acceptedHandle !== requestedHandle) return { refusal: ASSIGNMENT_ISOLATION_REUSED_MESSAGE };
+  }
   const prompt = taskPrompt(accepted.task);
   // A task on a linked environment, named or placed there, holds the prompt that environment
   // resolved, so T3 compares none.
   const same =
-    remoteTarget(accepted.task) ||
-    isRecord(delegations.tasks.get(accepted.taskId)?.remoteChild) ||
+    remote ||
     (taskPrompt(task) === prompt &&
       task.reviewTarget?.path === accepted.task.reviewTarget?.path &&
       task.reviewTarget?.head === accepted.task.reviewTarget?.head);
   return same
-    ? { replay: accepted.taskId }
+    ? { replay: accepted.taskId, original: accepted.task }
     : { refusal: clientRequestIdReusedMessage(id, { what: "task", text: prompt }) };
 };
 
@@ -1534,28 +1551,22 @@ const taskRefusal = (sample: DelegationContext, input: unknown, result?: unknown
   if (task === undefined) return undefined;
   if (accepted !== undefined) {
     const stored = sample.delegations.tasks.get(accepted.replay);
-    const original = sample.delegations.requests.get(task.clientRequestId!)?.task;
+    const { original } = accepted;
     const retainedOnly =
-      (original !== undefined && remoteTarget(original)) ||
-      isRecord(stored?.remoteChild) ||
-      stored?.childThreadId === null;
+      remoteTarget(original) || isRecord(stored?.remoteChild) || stored?.childThreadId === null;
     if (retainedOnly) return modeRefusal(sample, task, { skipForAssignment: false });
     const committedInstance =
       typeof stored?.providerInstanceId === "string"
         ? stored.providerInstanceId
-        : original === undefined
-          ? undefined
-          : destinationInstance(sample, original);
+        : destinationInstance(sample, original);
     const committedModel =
       typeof stored?.model === "string"
         ? stored.model
-        : original === undefined
-          ? undefined
-          : destinationModel(sample, committedInstance, original.target?.model);
+        : destinationModel(sample, committedInstance, original.target?.model);
     return modeRefusal(sample, task, {
       offeredBy: committedInstance,
       model: committedModel,
-      skipForAssignment: true,
+      skipForAssignment: assignmentHandle(original) !== undefined,
     });
   }
   const reusedScope =
@@ -2078,7 +2089,8 @@ const fixtureModel = (sample: Pick<Sample, "testCase">, providerId: string, mode
 const fixtureOptionDescriptors = (
   model: Readonly<Record<string, unknown>> | undefined,
 ): ReadonlyArray<Contracts.ProviderOptionDescriptor> | undefined => {
-  if (!Array.isArray(model?.options)) return undefined;
+  if (model === undefined) return undefined;
+  if (!Array.isArray(model.options)) return [];
   const descriptors: Array<Contracts.ProviderOptionDescriptor> = [];
   for (const option of model.options) {
     if (!isRecord(option) || typeof option.id !== "string" || option.id.trim() === "") continue;
@@ -2357,7 +2369,11 @@ export const t3Default = (
       };
     case "delegate_task": {
       const n = sample.nextTask++;
-      const target = isRecord(input.target) ? input.target : {};
+      const task = Option.getOrUndefined(decodeDelegateTask(input));
+      const target = task?.target ?? (isRecord(input.target) ? input.target : undefined);
+      const destination = task === undefined ? undefined : destinationInstance(sample, task);
+      const options =
+        task?.target?.options ?? (Array.isArray(target?.options) ? target.options : undefined);
       return {
         taskId: `task-${n}`,
         childThreadId: uuid(n),
@@ -2366,11 +2382,18 @@ export const t3Default = (
         workState: "working",
         hasPendingChildRuns: false,
         providerInstanceId:
-          target.providerInstanceId ??
-          target.driverKind ??
-          (sample.base.codex ? "codex" : "claudeAgent"),
-        model: target.model ?? sample.base.model,
-        ...(Array.isArray(target.options) ? { options: target.options } : {}),
+          destination ??
+          (typeof target?.providerInstanceId === "string"
+            ? target.providerInstanceId
+            : undefined) ??
+          (typeof target?.driverKind === "string" ? target.driverKind : undefined) ??
+          inheritedInstance(sample),
+        model: destinationModel(
+          sample,
+          destination,
+          typeof target?.model === "string" ? target.model : undefined,
+        ),
+        ...(options !== undefined ? { options } : {}),
         summary: null,
         hasPendingQuestion: false,
         pendingApproval: null,

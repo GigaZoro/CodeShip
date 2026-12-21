@@ -336,6 +336,14 @@ export function delegateTaskInputProblem(
 export const WORKTREE_TARGET_REUSED_MESSAGE =
   "This clientRequestId was accepted with a different worktree commit or destination. Use a new clientRequestId.";
 
+/** The refusal of a retry that asks for assignment isolation on a task accepted in another environment. */
+export const REMOTE_ASSIGNMENT_ISOLATION_REUSED_MESSAGE =
+  "This clientRequestId was accepted as a task in another environment, where assignment isolation does not run. Use a new clientRequestId.";
+
+/** The refusal of a retry whose assignment isolation differs from its accepted local task's. */
+export const ASSIGNMENT_ISOLATION_REUSED_MESSAGE =
+  "This clientRequestId was accepted with different isolation. Use a new clientRequestId for a different task.";
+
 /** The refusal of a target whose driverKind is not the driver of the instance it names. */
 export const driverMismatchMessage = (instanceId: string, driver: string, requested: string) =>
   `Provider instance ${instanceId} uses driver ${driver}, not ${requested}.`;

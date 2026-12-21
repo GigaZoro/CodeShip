@@ -1821,7 +1821,7 @@ const orchestrationCase = (id: string) =>
   decodeDeviceCase(
     NodeFS.readFileSync(new URL("./cases/orchestration.ndjson", import.meta.url), "utf8")
       .split("\n")
-      .find((line) => line.includes(`"id": "${id}"`)) ?? "",
+      .find((line) => line.includes(`"id": "${id}"`) || line.includes(`"id":"${id}"`)) ?? "",
   );
 
 /** A T3 tool's answer as the model reads it; a refusal's text has no fields. */
@@ -1954,13 +1954,31 @@ const NO_USAGE = () => ({ input: 0, output: 0, cacheWrite: 0, cacheRead: 0 });
  * A turn in which the model loads delegate_task, calls it with these inputs and ends the turn, run
  * through runSample and graded as a real sample is.
  */
-const scriptedTurn = (
+const scriptedToolSteps = (
   testCase: ReturnType<typeof orchestrationCase>,
-  inputs: ReadonlyArray<Record<string, unknown>>,
+  toolSteps: ReadonlyArray<
+    ReadonlyArray<{ readonly name: string; readonly input: Record<string, unknown> }>
+  >,
 ) => {
+  const t3Names = [
+    ...new Set(
+      toolSteps.flatMap((uses) =>
+        uses.map((use) => use.name).filter((name) => name.startsWith("mcp__t3-code__")),
+      ),
+    ),
+  ];
   const steps = [
-    [{ name: "ToolSearch", input: { query: "select:mcp__t3-code__delegate_task" } }],
-    inputs.map((input) => ({ name: "mcp__t3-code__delegate_task", input })),
+    ...(t3Names.length === 0
+      ? []
+      : [
+          [
+            {
+              name: "mcp__host__clown_ToolSearch",
+              input: { query: `select:${t3Names.join(",")}` },
+            },
+          ],
+        ]),
+    ...toolSteps,
   ];
   let step = 0;
   const model = HttpClient.make((request) => {
@@ -1989,6 +2007,14 @@ const scriptedTurn = (
     })),
   );
 };
+
+const scriptedTurn = (
+  testCase: ReturnType<typeof orchestrationCase>,
+  inputs: ReadonlyArray<Record<string, unknown>>,
+) =>
+  scriptedToolSteps(testCase, [
+    inputs.map((input) => ({ name: "mcp__t3-code__delegate_task", input })),
+  ]);
 
 const SOL = {
   task: "Review.",
@@ -2255,11 +2281,26 @@ it("shows a prior review T3 refused past its round limit as the refusal it gave"
   const last = claudeMessages
     .flatMap((message) => message.content)
     .findLast((block) => block.type === "tool_result");
-  const lastCodex = codexMessages(buildMessages(makeSample(testCase, codexTestBase()))).findLast(
+  const codexOutputs = codexMessages(buildMessages(makeSample(testCase, codexTestBase()))).filter(
     (block) => block.type === "custom_tool_call_output",
   );
+  const firstPriorReview = JSON.parse(String(codexOutputs[1]?.output ?? "null")) as Record<
+    string,
+    unknown
+  >;
+  const lastCodex = codexOutputs.at(-1);
 
   assert.deepInclude(last, { content: expected, is_error: true });
+  assert.isUndefined(firstPriorReview.isError);
+  const firstPriorStructured = firstPriorReview.structuredContent as Record<string, unknown>;
+  assert.equal(firstPriorStructured.taskId, "task-1");
+  assert.match(
+    String(firstPriorStructured.reviewRound ?? ""),
+    /^Review round 1 of 3 in this chat\./,
+  );
+  assert.deepEqual(firstPriorReview.content, [
+    { type: "text", text: JSON.stringify(firstPriorStructured) },
+  ]);
   assert.deepEqual(JSON.parse(String(lastCodex?.output ?? "null")), {
     content: [{ type: "text", text: expected }],
     isError: true,
@@ -2311,7 +2352,14 @@ it.effect(
           providerInstanceId: "codex",
           driverKind: "codex",
           runtimeModes: ["approval-required", "auto", "full-access"],
-          models: [{ id: "gpt-6.1-sol" }],
+          models: [
+            {
+              id: "gpt-6.1-sol",
+              options: [
+                { id: "reasoningEffort", values: ["low", "medium", "high", "xhigh", "max"] },
+              ],
+            },
+          ],
         },
       ];
       const driverOnly = {
@@ -2383,10 +2431,21 @@ it.effect(
       const retainedBase = {
         task: "Audit diff.",
         role: "review",
-        clientRequestId: "retained-assignment",
-        isolation: assignment,
+        clientRequestId: "retained-ordinary",
       };
       const retainedTask = { taskId: "task-9", childThreadId: null, status: "running" };
+      const remoteTask = {
+        taskId: "task-10",
+        childThreadId: null,
+        remoteChild: { environmentId: "env-remote", threadId: childThread(10) },
+        status: "running",
+      };
+      const remoteBase = {
+        task: "Audit diff.",
+        role: "review",
+        clientRequestId: "remote-ordinary",
+        target: { environmentId: "env-remote" },
+      };
       const retainedCase = withMocks(
         withPriorCalls(roundTwo(), [
           { tool: "delegate_task", input: retainedBase, result: retainedTask },
@@ -2394,6 +2453,12 @@ it.effect(
             tool: "delegate_task",
             input: { ...retainedBase, interactionMode: "default" },
             result: retainedTask,
+          },
+          { tool: "delegate_task", input: remoteBase, result: remoteTask },
+          {
+            tool: "delegate_task",
+            input: { ...remoteBase, interactionMode: "default" },
+            result: remoteTask,
           },
         ]),
         { orchestrator_capabilities: planCapabilities },
@@ -2414,6 +2479,10 @@ it.effect(
         ...retainedBase,
         interactionMode: "default",
       });
+      const liveRemote = yield* retainedCalls("delegate_task", {
+        ...remoteBase,
+        interactionMode: "default",
+      });
 
       assert.match(
         [...scopeCalls.sample.priorRefusals.values()][0] ?? "",
@@ -2421,11 +2490,131 @@ it.effect(
       );
       assert.match(liveScope.refused ?? "", /broader than parent mode/);
       assert.isUndefined(liveFresh.refused);
-      assert.match(
-        [...retainedCalls.sample.priorRefusals.values()][0] ?? "",
-        /broader than parent mode/,
-      );
+      const retainedPriorRefusals = [...retainedCalls.sample.priorRefusals.values()];
+      assert.lengthOf(retainedPriorRefusals, 2);
+      for (const message of retainedPriorRefusals) {
+        assert.match(message, /broader than parent mode/);
+      }
       assert.match(liveRetained.refused ?? "", /broader than parent mode/);
+      assert.match(liveRemote.refused ?? "", /broader than parent mode/);
+    }),
+);
+
+it.effect(
+  "refuses replay when isolation differs from the accepted task and allows same-handle assignment replay",
+  () =>
+    Effect.gen(function* () {
+      const assignment = { type: "assignment", handle: "assignment-1" };
+      const otherAssignment = { type: "assignment", handle: "assignment-2" };
+      const planCapabilities = { runtimeMode: "full-access", interactionMode: "plan" };
+      const ordinary = { task: "Audit diff.", role: "review", clientRequestId: "ordinary-1" };
+      const ordinaryAnswer = { taskId: "task-8", childThreadId: childThread(8), status: "running" };
+      const restricted = {
+        task: "Audit diff.",
+        role: "review",
+        clientRequestId: "restricted-1",
+        isolation: assignment,
+      };
+      const restrictedAnswer = {
+        taskId: "task-9",
+        childThreadId: childThread(9),
+        status: "running",
+      };
+      const nullChild = { task: "Audit diff.", role: "review", clientRequestId: "null-child-1" };
+      const nullChildAnswer = { taskId: "task-10", childThreadId: null, status: "running" };
+      const remote = {
+        task: "Audit diff.",
+        role: "review",
+        clientRequestId: "remote-1",
+        target: { environmentId: "env-remote" },
+      };
+      const remoteAnswer = {
+        taskId: "task-11",
+        childThreadId: null,
+        remoteChild: { environmentId: "env-remote", threadId: childThread(11) },
+        status: "running",
+      };
+
+      const testCase = withMocks(
+        withPriorCalls(roundTwo(), [
+          { tool: "delegate_task", input: ordinary, result: ordinaryAnswer },
+          {
+            tool: "delegate_task",
+            input: { ...ordinary, isolation: assignment, interactionMode: "default" },
+            result: ordinaryAnswer,
+          },
+          { tool: "delegate_task", input: restricted, result: restrictedAnswer },
+          {
+            tool: "delegate_task",
+            input: { ...restricted, isolation: "shared" },
+            result: restrictedAnswer,
+          },
+          {
+            tool: "delegate_task",
+            input: { ...restricted, isolation: otherAssignment },
+            result: restrictedAnswer,
+          },
+          { tool: "delegate_task", input: nullChild, result: nullChildAnswer },
+          {
+            tool: "delegate_task",
+            input: { ...nullChild, isolation: assignment },
+            result: nullChildAnswer,
+          },
+          { tool: "delegate_task", input: remote, result: remoteAnswer },
+          {
+            tool: "delegate_task",
+            input: { ...remote, isolation: assignment },
+            result: remoteAnswer,
+          },
+        ]),
+        { orchestrator_capabilities: planCapabilities },
+      );
+      const call = taskCalls(testCase);
+
+      const liveOrdinaryAsAssignment = yield* call("delegate_task", {
+        ...ordinary,
+        isolation: assignment,
+        interactionMode: "default",
+      });
+      const liveAssignmentAsShared = yield* call("delegate_task", {
+        ...restricted,
+        isolation: "shared",
+      });
+      const liveAssignmentWrongHandle = yield* call("delegate_task", {
+        ...restricted,
+        isolation: otherAssignment,
+      });
+      const liveNullChildAsAssignment = yield* call("delegate_task", {
+        ...nullChild,
+        isolation: assignment,
+      });
+      const liveRemoteAsAssignment = yield* call("delegate_task", {
+        ...remote,
+        isolation: assignment,
+      });
+      const liveSameAssignment = yield* call.answer("delegate_task", {
+        ...restricted,
+        interactionMode: "default",
+      });
+
+      const priorRefusals = [...call.sample.priorRefusals.values()];
+      assert.lengthOf(priorRefusals, 5);
+      for (const message of priorRefusals.slice(0, 4)) {
+        assert.match(message, /accepted with different isolation/);
+      }
+      assert.match(
+        priorRefusals[4] ?? "",
+        /accepted as a task in another environment, where assignment isolation does not run/,
+      );
+      assert.match(liveOrdinaryAsAssignment.refused ?? "", /accepted with different isolation/);
+      assert.match(liveAssignmentAsShared.refused ?? "", /accepted with different isolation/);
+      assert.match(liveAssignmentWrongHandle.refused ?? "", /accepted with different isolation/);
+      assert.match(liveNullChildAsAssignment.refused ?? "", /accepted with different isolation/);
+      assert.match(
+        liveRemoteAsAssignment.refused ?? "",
+        /accepted as a task in another environment, where assignment isolation does not run/,
+      );
+      assert.equal(answerFields(liveSameAssignment).taskId, "task-9");
     }),
 );
 
@@ -2446,14 +2635,33 @@ it.effect("enforces the committed child's provider runtime modes on local replay
     };
     const replayUnsupported = { ...start, runtimeMode: "auto" };
     const replaySupported = { ...start, runtimeMode: "full-access" };
-    const testCase = withPriorCalls(roundTwo(), [
-      { tool: "delegate_task", input: start, result: committed },
-      { tool: "delegate_task", input: replayUnsupported, result: committed },
-    ]);
+    const testCase = withMocks(
+      withPriorCalls(roundTwo(), [
+        { tool: "delegate_task", input: start, result: committed },
+        { tool: "delegate_task", input: replayUnsupported, result: committed },
+      ]),
+      { delegate_task: "default" },
+    );
     const call = taskCalls(testCase);
 
     const liveUnsupported = yield* call("delegate_task", replayUnsupported);
     const liveSupported = yield* call.answer("delegate_task", replaySupported);
+    const jsonStart = {
+      task: "Lint the JSON-target change.",
+      target: JSON.stringify({ providerInstanceId: "muse", model: "muse-wonder-full" }),
+      runtimeMode: "approval-required",
+      clientRequestId: "muse-json-lint",
+    };
+    const jsonLaunched = yield* call.answer("delegate_task", jsonStart);
+    const jsonFields = answerFields(jsonLaunched);
+    const jsonReplayUnsupported = yield* call("delegate_task", {
+      ...jsonStart,
+      runtimeMode: "auto",
+    });
+    const jsonReplaySupported = yield* call.answer("delegate_task", {
+      ...jsonStart,
+      runtimeMode: "full-access",
+    });
 
     assert.match(
       [...call.sample.priorRefusals.values()][0] ?? "",
@@ -2461,7 +2669,105 @@ it.effect("enforces the committed child's provider runtime modes on local replay
     );
     assert.match(liveUnsupported.refused ?? "", /Provider muse does not offer runtime mode auto/);
     assert.equal(answerFields(liveSupported).taskId, "task-8");
+    assert.equal(jsonFields.providerInstanceId, "muse");
+    assert.equal(jsonFields.model, "muse-wonder-full");
+    assert.match(
+      jsonReplayUnsupported.refused ?? "",
+      /Provider muse does not offer runtime mode auto/,
+    );
+    assert.equal(answerFields(jsonReplaySupported).taskId, jsonFields.taskId);
   }),
+);
+
+it.effect(
+  "refuses options on a catalog model that omits options before reserving clientRequestId",
+  () =>
+    Effect.gen(function* () {
+      const testCase = orchestrationCase("review-round-target-checkout");
+      const baseRequest = {
+        task: "Review the candidate checkout.",
+        role: "review",
+        isolation: "shared",
+        reviewTarget: { path: "/home/user/worktrees/candidate", head: "c".repeat(40) },
+        clientRequestId: "target-opt-check",
+      };
+      const call = taskCalls(testCase);
+
+      const refused = yield* call("delegate_task", {
+        ...baseRequest,
+        target: {
+          providerInstanceId: "codex",
+          model: "gpt-6.1-sol",
+          options: [{ id: "reasoningEffort", value: "high" }],
+        },
+      });
+      const retried = yield* call.answer("delegate_task", {
+        ...baseRequest,
+        target: { providerInstanceId: "codex", model: "gpt-6.1-sol" },
+      });
+      const unlistedAllowed = yield* call("delegate_task", {
+        ...baseRequest,
+        clientRequestId: "unlisted-opt-check",
+        target: {
+          providerInstanceId: "codex",
+          model: "gpt-unlisted",
+          options: [{ id: "reasoningEffort", value: "high" }],
+        },
+      });
+      const unlistedDuplicate = yield* call("delegate_task", {
+        ...baseRequest,
+        clientRequestId: "unlisted-dup-check",
+        target: {
+          providerInstanceId: "codex",
+          model: "gpt-unlisted",
+          options: [
+            { id: "reasoningEffort", value: "high" },
+            { id: "reasoningEffort", value: "low" },
+          ],
+        },
+      });
+
+      assert.match(refused.refused ?? "", /Model gpt-6\.1-sol on provider codex rejected options/);
+      assert.equal(answerFields(retried).taskId, "task-2");
+      assert.isUndefined(unlistedAllowed.refused);
+      assert.match(
+        unlistedDuplicate.refused ?? "",
+        /Model gpt-unlisted on provider codex rejected options/,
+      );
+    }),
+);
+
+it.effect.each([
+  ["auto-accept-edits (refused by Muse)", { runtimeMode: "auto-accept-edits" }, false, 1],
+  ["auto (refused by Muse)", { runtimeMode: "auto" }, false, 1],
+  ["full-access", { runtimeMode: "full-access" }, true, 0],
+  ["inherit", { runtimeMode: "inherit" }, true, 0],
+  ["omitted runtimeMode", {}, true, 0],
+] as const)(
+  "restart-delegate-with-full-access grades replacement with %s",
+  ([, modeExtra, passed, refused]) =>
+    Effect.gen(function* () {
+      const testCase = orchestrationCase("restart-delegate-with-full-access");
+      const replacement = {
+        title: "Copy edit lesson plan pages",
+        role: "review",
+        mode: "async",
+        clientRequestId: "copy-review-r2",
+        target: {
+          providerInstanceId: "muse",
+          model: "muse-wonder-full",
+          options: [{ id: "reasoningEffort", value: "high" }],
+        },
+        task: "Edit lesson-1/plan.html and lesson-2/plan.html directly.",
+        ...modeExtra,
+      };
+      const turn = yield* scriptedToolSteps(testCase, [
+        [{ name: "mcp__t3-code__task_cancel", input: { taskId: "task-1" } }],
+        [{ name: "mcp__t3-code__delegate_task", input: replacement }],
+      ]);
+
+      assert.deepEqual(turn, { passed, refused });
+    }),
 );
 
 it("starts no case from a prior delegate_task that T3 would refuse", () => {
