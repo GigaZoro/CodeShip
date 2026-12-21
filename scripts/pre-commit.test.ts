@@ -4,7 +4,7 @@ import * as NodeFS from "node:fs";
 import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
 
-import { isWindowsHost } from "@t3tools/shared/testing/hostPlatform";
+import { isLinuxHost, isWindowsHost } from "@t3tools/shared/testing/hostPlatform";
 import { describe, expect, it, vi } from "vite-plus/test";
 
 const HOOK = NodePath.resolve(import.meta.dirname, "../.vite-hooks/pre-commit");
@@ -185,10 +185,47 @@ const runInstalledVpStaged = (
 };
 
 /**
- * Commits through the hook and the installed `vp`: commits `base`, writes and stages `staged`, then
- * writes `unstaged` and runs `beforeCommit`. The staged task writes `rewrite.text` to each staged
- * file of `rewrite.files` it is given. `intercepted` says whether `interceptGit` met its command.
- * With `vpStaged`, `vp staged` runs with those arguments in place of the commit and its hook.
+ * Environment for lint-staged in which it reads the output of each git command with an argument
+ * containing `arg` in the chunks yielded by `chunks`, the source of a generator function given the
+ * whole output and the command's number among those matched, from 0. The output fails to read with
+ * whatever the generator throws.
+ */
+function reshapeGitOutput(dir: string, arg: string, chunks: string): NodeJS.ProcessEnv {
+  const preload = NodePath.join(dir, ".git/reshape-git-output.cjs").replaceAll("\\", "/");
+  NodeFS.writeFileSync(
+    preload,
+    [
+      'const childProcess = require("node:child_process");',
+      'const { Readable } = require("node:stream");',
+      `const chunks = ${chunks};`,
+      "const spawn = childProcess.spawn;",
+      "let calls = 0;",
+      "childProcess.spawn = function (command, args, ...rest) {",
+      "  const child = spawn.call(this, command, args, ...rest);",
+      `  if (Array.isArray(args) && args.some((value) => String(value).includes(${JSON.stringify(arg)}))) {`,
+      "    const call = calls++;",
+      "    const output = child.stdout;",
+      // An object-mode stream hands each chunk over as it was yielded, without joining them.
+      "    child.stdout = Readable.from((async function* () {",
+      "      const read = [];",
+      "      for await (const chunk of output) read.push(chunk);",
+      "      yield* chunks(Buffer.concat(read), call);",
+      "    })());",
+      "  }",
+      "  return child;",
+      "};",
+      'require("node:module").syncBuiltinESMExports();',
+      "",
+    ].join("\n"),
+  );
+  return { NODE_OPTIONS: `${process.env.NODE_OPTIONS ?? ""} --require "${preload}"`.trim() };
+}
+
+/**
+ * Commits through the hook and the installed `vp`: commits `base`, stages `staged`, then writes
+ * `unstaged` and runs `beforeCommit`. The task writes `rewrite.text` to each staged file of
+ * `rewrite.files`. `intercepted` says whether `interceptGit` met its command. `vpStaged` runs
+ * `vp staged` with those arguments in place of the commit; `env` adds to the environment of either.
  */
 function commitThroughInstalledVp<T>(
   input: {
@@ -199,10 +236,12 @@ function commitThroughInstalledVp<T>(
     readonly beforeCommit?: (repo: Pick<InstalledVpCommit, "dir" | "run">) => void;
     readonly interceptGit?: GitInterception;
     readonly vpStaged?: ReadonlyArray<string>;
+    readonly env?: (dir: string) => NodeJS.ProcessEnv;
   },
   use: (repo: InstalledVpCommit) => T,
 ): T {
-  return withHookedRepo(RUN_INSTALLED_VP, ({ dir, env, git, run, write }) => {
+  return withHookedRepo(RUN_INSTALLED_VP, ({ dir, env: repoEnv, run, write }) => {
+    const env = { ...repoEnv, ...input.env?.(dir) };
     const writeAll = (files: Readonly<Record<string, string>>) => {
       for (const [file, text] of Object.entries(files)) write(file, text);
       return Object.keys(files);
@@ -220,7 +259,11 @@ function commitThroughInstalledVp<T>(
     const interceptions = input.interceptGit && interceptGit(dir, input.interceptGit);
     const commit = input.vpStaged
       ? runInstalledVpStaged(dir, env, input.vpStaged)
-      : git("commit", "-q", "-m", "change");
+      : NodeChildProcess.spawnSync("git", ["commit", "-q", "-m", "change"], {
+          cwd: dir,
+          env,
+          encoding: "utf8",
+        });
     NodeFS.rmSync(NodePath.join(dir, ".git/index.lock"), { force: true });
     return use({
       commit,
@@ -571,21 +614,184 @@ describe("pre-commit hook", () => {
     },
   );
 
-  // Git's output reaches lint-staged in chunks, and a task's edit to another file moves where they
-  // split. A character split across two chunks must not read as an edit to stage.
+  // A failed `git stash drop` may still have dropped the backup, so only one still in the stash list
+  // is offered, with a command that puts it back.
+  it.skipIf(isWindowsHost).each([
+    { drop: "fails after dropping the backup", step: { after: "exit 1" }, offered: false },
+    { drop: "fails before dropping the backup", step: { instead: "exit 1" }, offered: true },
+  ])(
+    "offers the backup only while it is kept when its drop $drop in vp staged --fail-on-changes --revert",
+    ({ step, offered }) => {
+      commitTwoPartlyStagedFiles(
+        "formatted\n",
+        ({ commit, dir, intercepted, run }) => {
+          const read = (file: string) => NodeFS.readFileSync(NodePath.join(dir, file), "utf8");
+          const restore = /^\s*> (git (?:stash )?apply --index \S+)$/m.exec(
+            `${commit.stdout}${commit.stderr}`,
+          )?.[1];
+          expect(commit.status).not.toBe(0);
+          expect(intercepted).toBe(true);
+          expect(restore).toBe(
+            offered ? `git stash apply --index ${run("stash", "list", "--format=%H")}` : undefined,
+          );
+          if (!restore) return;
+          run("restore", "--source=HEAD", "--staged", "--worktree", "--", ".");
+          run(...restore.split(" ").slice(1));
+          expect([run("show", ":notes.txt"), run("show", ":other.txt")]).toEqual([
+            "staged",
+            "ONE\ntwo\nthree",
+          ]);
+          expect([read("notes.txt"), read("other.txt")]).toEqual([
+            "unstaged\n",
+            "ONE\ntwo\nTHREE\n",
+          ]);
+        },
+        {
+          interceptGit: { args: '*" stash drop "*', ...step },
+          vpStaged: ["--fail-on-changes", "--revert"],
+        },
+      );
+    },
+  );
+
+  // Git's output reaches lint-staged in chunks that split wherever the pipe does, so the unstaged diff
+  // taken before the tasks and the one taken after them may split a character at different places.
   it("commits no unstaged edit of a file whose diff output splits a multibyte character", () => {
-    const unstaged = `${"€".repeat(80_000)}\n`;
+    const unstaged = "€uro\n";
     commitThroughInstalledVp(
       {
         base: { "notes.txt": "base\n", "zzz.md": "base\n" },
         staged: { "notes.txt": "staged\n" },
         unstaged: { "zzz.md": unstaged },
-        rewrite: { files: ["notes.txt"], text: "formatted\n" },
+        rewrite: { files: [], text: "" },
+        env: (dir) =>
+          reshapeGitOutput(
+            dir,
+            "--no-renames",
+            "function* (output, call) { if (call === 0) yield output; else for (const byte of output) yield Buffer.of(byte); }",
+          ),
       },
       ({ commit, dir, run }) => {
         expect(commit.status, commit.stderr).toBe(0);
         expect([run("show", "HEAD:zzz.md"), run("show", ":zzz.md")]).toEqual(["base", "base"]);
         expect(NodeFS.readFileSync(NodePath.join(dir, "zzz.md"), "utf8")).toBe(unstaged);
+      },
+    );
+  });
+
+  // Output cut short by a failed read lists only some of the partly staged files, and the others'
+  // unstaged parts would then meet the tasks.
+  it("fails the commit and leaves a partly staged file alone when reading git's list of them fails part way", () => {
+    commitThroughInstalledVp(
+      {
+        base: { "notes.txt": "base\n", "other.txt": "one\ntwo\nthree\n" },
+        staged: { "notes.txt": "staged\n", "other.txt": "ONE\ntwo\nthree\n" },
+        unstaged: { "notes.txt": "unstaged\n", "other.txt": "ONE\ntwo\nTHREE\n" },
+        rewrite: { files: ["other.txt"], text: "formatted\n" },
+        env: (dir) =>
+          reshapeGitOutput(
+            dir,
+            "--untracked-files=no",
+            'function* (output) { yield output.subarray(0, output.indexOf(0) + 1); throw Object.assign(new Error("EIO: i/o error, read"), { code: "EIO" }); }',
+          ),
+      },
+      ({ commit, dir, run }) => {
+        expect(commit.status).not.toBe(0);
+        expect(run("show", ":other.txt")).toBe("ONE\ntwo\nthree");
+        expect(NodeFS.readFileSync(NodePath.join(dir, "other.txt"), "utf8")).toBe(
+          "ONE\ntwo\nTHREE\n",
+        );
+      },
+    );
+  });
+
+  // Node passes file names to Git and to tasks as text, so a name that is not UTF-8 reaches them as
+  // the name of the file whose UTF-8 name decodes the same. Only Linux keeps such names.
+  it.runIf(isLinuxHost)(
+    "fails the commit and leaves another file alone when a staged file's name is not UTF-8",
+    () => {
+      commitThroughInstalledVp(
+        {
+          base: { "notes.txt": "base\n", "a\uFFFD.txt": "base\n" },
+          staged: { "notes.txt": "staged\n" },
+          unstaged: { "a\uFFFD.txt": "PRIVATE\n" },
+          rewrite: { files: ["a\uFFFD.txt"], text: "formatted\n" },
+          beforeCommit: ({ dir, run }) => {
+            const name = Buffer.concat([
+              Buffer.from(`${dir}/a`),
+              Buffer.of(0xff),
+              Buffer.from(".txt"),
+            ]);
+            NodeFS.writeFileSync(name, "staged\n");
+            // A glob's `?` stands for one byte, so it matches this name and not the UTF-8 one.
+            run("add", "--", "a?.txt");
+          },
+        },
+        ({ commit, dir, run }) => {
+          expect(commit.status).not.toBe(0);
+          expect([run("show", "HEAD:a\uFFFD.txt"), run("show", ":a\uFFFD.txt")]).toEqual([
+            "base",
+            "base",
+          ]);
+          expect(NodeFS.readFileSync(NodePath.join(dir, "a\uFFFD.txt"), "utf8")).toBe("PRIVATE\n");
+        },
+      );
+    },
+  );
+
+  // Restoring a tracked file deletes whatever stands in its way, and the patch of unstaged changes
+  // records only that the file is gone, so hiding must not start.
+  it.each([
+    {
+      obstruction: "a folder stands where Git tracks a partly staged file",
+      base: { foo: "base\n" },
+      staged: { foo: "staged\n" },
+      obstruct: (dir: string) => {
+        NodeFS.rmSync(NodePath.join(dir, "foo"));
+        NodeFS.mkdirSync(NodePath.join(dir, "foo"));
+        NodeFS.writeFileSync(NodePath.join(dir, "foo/untracked"), "keep\n");
+      },
+      kept: "foo/untracked",
+      vpStaged: undefined,
+    },
+    {
+      obstruction: "a file stands where Git tracks the folder of a partly staged file",
+      base: { "dir/a.txt": "base\n" },
+      staged: { "dir/a.txt": "staged\n" },
+      obstruct: (dir: string) => {
+        NodeFS.rmSync(NodePath.join(dir, "dir"), { recursive: true });
+        NodeFS.writeFileSync(NodePath.join(dir, "dir"), "keep\n");
+      },
+      kept: "dir",
+      vpStaged: undefined,
+    },
+    {
+      obstruction:
+        "a folder stands where Git tracks a file with vp staged --no-stash --hide-unstaged",
+      base: { foo: "base\n", "notes.txt": "base\n" },
+      staged: { "notes.txt": "staged\n" },
+      obstruct: (dir: string) => {
+        NodeFS.rmSync(NodePath.join(dir, "foo"));
+        NodeFS.mkdirSync(NodePath.join(dir, "foo"));
+        NodeFS.writeFileSync(NodePath.join(dir, "foo/untracked"), "keep\n");
+      },
+      kept: "foo/untracked",
+      vpStaged: ["--no-stash", "--hide-unstaged"],
+    },
+  ])("fails the commit and keeps what is in the way when $obstruction", (input) => {
+    commitThroughInstalledVp(
+      {
+        base: input.base,
+        staged: input.staged,
+        unstaged: {},
+        rewrite: { files: [], text: "" },
+        beforeCommit: ({ dir }) => input.obstruct(dir),
+        ...(input.vpStaged ? { vpStaged: input.vpStaged } : {}),
+      },
+      ({ commit, dir }) => {
+        expect(commit.status).not.toBe(0);
+        expect(NodeFS.readFileSync(NodePath.join(dir, input.kept), "utf8")).toBe("keep\n");
+        expect(`${commit.stdout}${commit.stderr}`).toContain(`"${input.kept.split("/")[0]}"`);
       },
     );
   });
