@@ -69,7 +69,9 @@ const decide = Effect.fn("reviewCarryForward.decide")(function* (input: {
   const touched = moved.filter((file) => mine.includes(file));
   const readAt = (file: string) =>
     git(["show", `${head}:${file}`]).pipe(
-      Effect.map((content) => (content === null ? "" : content.slice(0, MAX_FILE_BYTES))),
+      Effect.map((content) =>
+        content === null || Buffer.byteLength(content, "utf8") > MAX_FILE_BYTES ? null : content,
+      ),
     );
   const related = new Set(touched);
   const mineStems = new Set(mine.filter((file) => CODE_FILE.test(file)).map(importStem));
@@ -78,11 +80,19 @@ const decide = Effect.fn("reviewCarryForward.decide")(function* (input: {
     [...stems].some((stem) =>
       new RegExp(`[/"'.]${escapeRegExp(stem)}(?:["'.]|$)`, "m").test(content),
     );
-  for (const file of moved.filter((file) => CODE_FILE.test(file) && !related.has(file))) {
-    if (mentions(yield* readAt(file), mineStems)) related.add(file);
+  if (mineStems.size > 0) {
+    for (const file of moved.filter((file) => CODE_FILE.test(file) && !related.has(file))) {
+      const content = yield* readAt(file);
+      if (content === null) return done({ kind: "full" });
+      if (mentions(content, mineStems)) related.add(file);
+    }
   }
-  for (const file of mine.filter((file) => CODE_FILE.test(file))) {
-    if (mentions(yield* readAt(file), movedStems)) related.add(file);
+  if (movedStems.size > 0) {
+    for (const file of mine.filter((file) => CODE_FILE.test(file))) {
+      const content = yield* readAt(file);
+      if (content === null) return done({ kind: "full" });
+      if (mentions(content, movedStems)) related.add(file);
+    }
   }
   return done(
     related.size === 0

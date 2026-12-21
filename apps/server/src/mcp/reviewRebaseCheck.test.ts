@@ -29,9 +29,10 @@ const STRIPPED_GIT_ENV = new Set([
   "GIT_AUTHOR_EMAIL",
   "GIT_COMMITTER_NAME",
   "GIT_COMMITTER_EMAIL",
+  "GIT_DEFAULT_HASH",
 ]);
 
-const cleanGitEnv = (): NodeJS.ProcessEnv => {
+const cleanGitEnv = (overrides?: NodeJS.ProcessEnv): NodeJS.ProcessEnv => {
   const env: NodeJS.ProcessEnv = {};
   for (const [key, value] of Object.entries(process.env)) {
     if (!STRIPPED_GIT_ENV.has(key.toUpperCase())) env[key] = value;
@@ -45,6 +46,7 @@ const cleanGitEnv = (): NodeJS.ProcessEnv => {
     GIT_AUTHOR_EMAIL: "t@t",
     GIT_COMMITTER_NAME: "t",
     GIT_COMMITTER_EMAIL: "t@t",
+    ...overrides,
   };
 };
 
@@ -55,60 +57,62 @@ const SOURCE = ['import { a } from "a";', 'import { b } from "b";', "", "export 
  * Main's change sits within git's context lines of the approved hunk, so the rebased patch differs
  * from the approved one while replaying it changes nothing else: AB#11551's refused rebase.
  */
-const approvedThenMainMoved = Effect.fn("reviewRebaseCheck.test.approvedThenMainMoved")(
-  function* () {
-    const dir = yield* makeFixtureDirectory({ prefix: "review-rebase-" });
-    const env = cleanGitEnv();
-    const run = (...args: string[]) =>
-      NodeChildProcess.execFileSync("git", args, {
-        cwd: dir,
-        encoding: "utf8",
-        env,
-        stdio: "pipe",
-      }).trim();
-    const write = (file: string, lines: ReadonlyArray<string>) => {
-      const target = NodePath.join(dir, file);
-      NodeFS.mkdirSync(NodePath.dirname(target), { recursive: true });
-      NodeFS.writeFileSync(target, lines.join("\n"));
-    };
-    const commit = (message: string) => {
-      run("add", "-A");
-      run("commit", "-qm", message);
-      return run("rev-parse", "HEAD");
-    };
-    const gitIn =
-      (cwd: string): SupersededHeadGit =>
-      (args) =>
-        Effect.sync(() => {
-          const result = NodeChildProcess.spawnSync("git", args, {
-            cwd,
-            encoding: "utf8",
-            env,
-          });
-          return result.status === null ? null : { exitCode: result.status, stdout: result.stdout };
+const approvedThenMainMoved = Effect.fn("reviewRebaseCheck.test.approvedThenMainMoved")(function* (
+  envOverrides?: NodeJS.ProcessEnv,
+) {
+  const dir = yield* makeFixtureDirectory({ prefix: "review-rebase-" });
+  const env = cleanGitEnv(envOverrides);
+  const run = (...args: string[]) =>
+    NodeChildProcess.execFileSync("git", args, {
+      cwd: dir,
+      encoding: "utf8",
+      env,
+      stdio: "pipe",
+    }).trim();
+  const write = (file: string, lines: ReadonlyArray<string>) => {
+    const target = NodePath.join(dir, file);
+    NodeFS.mkdirSync(NodePath.dirname(target), { recursive: true });
+    NodeFS.writeFileSync(target, lines.join("\n"));
+  };
+  const commit = (message: string) => {
+    run("add", "-A");
+    run("commit", "-qm", message);
+    return run("rev-parse", "HEAD");
+  };
+  const gitIn =
+    (cwd: string): SupersededHeadGit =>
+    (args) =>
+      Effect.sync(() => {
+        const result = NodeChildProcess.spawnSync("git", args, {
+          cwd,
+          encoding: "utf8",
+          env,
         });
-    const git = gitIn(dir);
-    run("init", "-q", "-b", "main");
-    write("src.ts", SOURCE);
-    write("notes.txt", ["one", ""]);
-    commit("first");
-    write("notes.txt", ["one", "two", ""]);
-    const base = commit("base");
-    run("checkout", "-q", "-b", "feature");
-    write("src.ts", SOURCE.with(3, "export const x = 2;"));
-    const approved = commit("change x");
-    run("checkout", "-q", "main");
-    write("src.ts", SOURCE.toSpliced(1, 0, 'import { m } from "m";'));
-    const moved = commit("main adds an import");
-    run("checkout", "-q", "feature");
-    return { dir, run, write, commit, git, gitIn, base, approved, moved };
-  },
-);
+        return result.status === null ? null : { exitCode: result.status, stdout: result.stdout };
+      });
+  const git = gitIn(dir);
+  run("init", "-q", "-b", "main");
+  write("src.ts", SOURCE);
+  write("notes.txt", ["one", ""]);
+  commit("first");
+  write("notes.txt", ["one", "two", ""]);
+  const base = commit("base");
+  run("checkout", "-q", "-b", "feature");
+  write("src.ts", SOURCE.with(3, "export const x = 2;"));
+  const approved = commit("change x");
+  run("checkout", "-q", "main");
+  write("src.ts", SOURCE.toSpliced(1, 0, 'import { m } from "m";'));
+  const moved = commit("main adds an import");
+  run("checkout", "-q", "feature");
+  return { dir, run, write, commit, git, gitIn, base, approved, moved };
+});
 
 type Repo = Effect.Success<ReturnType<typeof approvedThenMainMoved>>;
 
-const withRepo = <E>(body: (repo: Repo) => Effect.Effect<void, E>) =>
-  Effect.scoped(Effect.flatMap(approvedThenMainMoved(), body));
+const withRepo = <E>(
+  body: (repo: Repo) => Effect.Effect<void, E>,
+  envOverrides?: NodeJS.ProcessEnv,
+) => Effect.scoped(Effect.flatMap(approvedThenMainMoved(envOverrides), body));
 
 const rebased = (repo: Repo) => {
   repo.run("rebase", "-q", "main");
@@ -183,41 +187,49 @@ it.layer(NodeServices.layer)("rebaseReviewProblem", (it) => {
     ),
   );
 
-  it.effect("refuses an unapproved submodule change even when diff.ignoreSubmodules=all", () =>
-    withRepo((repo) =>
-      Effect.gen(function* () {
-        const subSha1 = "1".repeat(40);
-        const subSha2 = "2".repeat(40);
-        repo.run("config", "diff.ignoreSubmodules", "all");
-        repo.run("checkout", "-q", "main");
-        NodeFS.mkdirSync(NodePath.join(repo.dir, "sub"), { recursive: true });
-        repo.run("update-index", "--add", "--cacheinfo", `160000,${subSha1},sub`);
-        repo.run("commit", "-qm", "add submodule gitlink");
-        const baseWithSub = repo.run("rev-parse", "HEAD");
-        repo.run("checkout", "-q", "-B", "feature", baseWithSub);
-        repo.write("src.ts", SOURCE.with(3, "export const x = 2;"));
-        repo.run("add", "src.ts");
-        repo.run("commit", "-qm", "change x");
-        const approved = repo.run("rev-parse", "HEAD");
-        repo.run("checkout", "-q", "main");
-        repo.write("notes.txt", ["one", "two", "main", ""]);
-        repo.run("add", "notes.txt");
-        repo.run("commit", "-qm", "main moves");
-        const moved = repo.run("rev-parse", "HEAD");
-        repo.run("checkout", "-q", "feature");
-        repo.run("rebase", "-q", "main");
-        repo.run("update-index", "--cacheinfo", `160000,${subSha2},sub`);
-        repo.run("commit", "-q", "--amend", "--no-edit");
-        const head = repo.run("rev-parse", "HEAD");
-        assert.include(repo.run("ls-tree", head, "sub"), `160000 commit ${subSha2}`);
-        const problem = yield* rebaseReviewProblem(
-          repo.git,
-          { head: approved, base: baseWithSub },
-          { head, base: moved },
-        );
-        assert.equal(problem, `${head} changes sub beyond ${approved} replayed onto ${moved}.`);
-      }),
-    ),
+  it.effect.each([
+    { label: "sha1", oidLength: 40, env: undefined },
+    { label: "sha256", oidLength: 64, env: { GIT_DEFAULT_HASH: "sha256" } },
+  ])(
+    "refuses an unapproved submodule change even when diff.ignoreSubmodules=all ($label)",
+    ({ oidLength, env }) =>
+      withRepo(
+        (repo) =>
+          Effect.gen(function* () {
+            assert.equal(repo.base.length, oidLength);
+            const subSha1 = "1".repeat(repo.base.length);
+            const subSha2 = "2".repeat(repo.base.length);
+            repo.run("config", "diff.ignoreSubmodules", "all");
+            repo.run("checkout", "-q", "main");
+            NodeFS.mkdirSync(NodePath.join(repo.dir, "sub"), { recursive: true });
+            repo.run("update-index", "--add", "--cacheinfo", `160000,${subSha1},sub`);
+            repo.run("commit", "-qm", "add submodule gitlink");
+            const baseWithSub = repo.run("rev-parse", "HEAD");
+            repo.run("checkout", "-q", "-B", "feature", baseWithSub);
+            repo.write("src.ts", SOURCE.with(3, "export const x = 2;"));
+            repo.run("add", "src.ts");
+            repo.run("commit", "-qm", "change x");
+            const approved = repo.run("rev-parse", "HEAD");
+            repo.run("checkout", "-q", "main");
+            repo.write("notes.txt", ["one", "two", "main", ""]);
+            repo.run("add", "notes.txt");
+            repo.run("commit", "-qm", "main moves");
+            const moved = repo.run("rev-parse", "HEAD");
+            repo.run("checkout", "-q", "feature");
+            repo.run("rebase", "-q", "main");
+            repo.run("update-index", "--cacheinfo", `160000,${subSha2},sub`);
+            repo.run("commit", "-q", "--amend", "--no-edit");
+            const head = repo.run("rev-parse", "HEAD");
+            assert.include(repo.run("ls-tree", head, "sub"), `160000 commit ${subSha2}`);
+            const problem = yield* rebaseReviewProblem(
+              repo.git,
+              { head: approved, base: baseWithSub },
+              { head, base: moved },
+            );
+            assert.equal(problem, `${head} changes sub beyond ${approved} replayed onto ${moved}.`);
+          }),
+        env,
+      ),
   );
 
   it.effect("uses repo-root paths from a subdirectory even when diff.relative=true", () =>
@@ -363,7 +375,7 @@ it.layer(NodeServices.layer)("rebaseReviewProblem", (it) => {
     withRepo((repo) =>
       Effect.gen(function* () {
         const head = rebased(repo);
-        const missing = "f".repeat(40);
+        const missing = "f".repeat(repo.base.length);
         assert.equal(
           yield* rebaseReviewProblem(
             repo.git,

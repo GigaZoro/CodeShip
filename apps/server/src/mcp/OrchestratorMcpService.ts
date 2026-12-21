@@ -1952,6 +1952,29 @@ const make = Effect.gen(function* () {
   const projects = yield* ProjectService.ProjectService;
   const threadLaunch = yield* ThreadLaunchService.ThreadLaunchService;
   const gitDriver = yield* GitVcsDriver.GitVcsDriver;
+  const gitWithStatus =
+    (
+      cwd: string,
+      operation: string,
+      options?: { readonly timeoutMs?: number; readonly allowNonZeroExit?: boolean },
+    ): SupersededHeadGit =>
+    (args) =>
+      gitDriver
+        .execute({
+          operation,
+          cwd,
+          args,
+          timeoutMs: options?.timeoutMs ?? 15_000,
+          ...(options?.allowNonZeroExit === undefined
+            ? {}
+            : { allowNonZeroExit: options.allowNonZeroExit }),
+        })
+        .pipe(
+          Effect.map((result) =>
+            result.stdoutTruncated ? null : { exitCode: result.exitCode, stdout: result.stdout },
+          ),
+          Effect.catchCause(() => Effect.succeed(null)),
+        );
   const fileSystem = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
   const serverSettings = yield* ServerSettings.ServerSettingsService;
@@ -5125,53 +5148,16 @@ const make = Effect.gen(function* () {
               pinnedProject?.workspaceRoot ??
               parent.thread.worktreePath ??
               (yield* requireProject(parent.thread.projectId)).workspaceRoot;
+            const probeGit = gitWithStatus(cwd, "OrchestratorMcpService.reviewProbe");
             const git = (args: ReadonlyArray<string>) =>
-              gitDriver
-                .execute({
-                  operation: "OrchestratorMcpService.reviewProbe",
-                  cwd,
-                  args,
-                  timeoutMs: 15_000,
-                })
-                .pipe(
-                  Effect.map((result) =>
-                    !result.stdoutTruncated && result.exitCode === 0 ? result.stdout : null,
-                  ),
-                  Effect.orElseSucceed(() => null),
-                );
-            const watchGit: SupersededHeadGit = (args) =>
-              gitDriver
-                .execute({
-                  operation: "OrchestratorMcpService.reviewWatchCapture",
-                  cwd,
-                  args,
-                  timeoutMs: 15_000,
-                })
-                .pipe(
-                  Effect.map((result) =>
-                    result.stdoutTruncated
-                      ? null
-                      : { exitCode: result.exitCode, stdout: result.stdout },
-                  ),
-                  Effect.catchCause(() => Effect.succeed(null)),
-                );
-            const rebaseGit: SupersededHeadGit = (args) =>
-              gitDriver
-                .execute({
-                  operation: "OrchestratorMcpService.reviewRebaseCheck",
-                  cwd,
-                  args,
-                  timeoutMs: 30_000,
-                  allowNonZeroExit: true,
-                })
-                .pipe(
-                  Effect.map((result) =>
-                    result.stdoutTruncated
-                      ? null
-                      : { exitCode: result.exitCode, stdout: result.stdout },
-                  ),
-                  Effect.catchCause(() => Effect.succeed(null)),
-                );
+              probeGit(args).pipe(
+                Effect.map((result) => (result?.exitCode === 0 ? result.stdout : null)),
+              );
+            const watchGit = gitWithStatus(cwd, "OrchestratorMcpService.reviewWatchCapture");
+            const rebaseGit = gitWithStatus(cwd, "OrchestratorMcpService.reviewRebaseCheck", {
+              timeoutMs: 30_000,
+              allowNonZeroExit: true,
+            });
             const baseRef = (yield* defaultWorktreeStrategy(gitDriver, cwd).pipe(
               Effect.catchCause(() => Effect.undefined),
             ))?.baseRef;
@@ -7216,23 +7202,6 @@ const make = Effect.gen(function* () {
   const scopedDelegationGate = makeKeyedGate();
   const { admitDelegation, ...methods } = service;
 
-  const gitForWatch =
-    (cwd: string, operation: string): SupersededHeadGit =>
-    (args) =>
-      gitDriver
-        .execute({
-          operation,
-          cwd,
-          args,
-          timeoutMs: 15_000,
-        })
-        .pipe(
-          Effect.map((result) =>
-            result.stdoutTruncated ? null : { exitCode: result.exitCode, stdout: result.stdout },
-          ),
-          Effect.catchCause(() => Effect.succeed(null)),
-        );
-
   /** A review of a strictly newer descendant HEAD stops the same part's reviews still running on an older ancestor. */
   const cancelSupersededReviews = Effect.fn("OrchestratorMcpService.cancelSupersededReviews")(
     function* (scope: McpThreadInvocationScope, taskId: NodeId) {
@@ -7260,7 +7229,7 @@ const make = Effect.gen(function* () {
         }
       }
       if (cwd === undefined) return;
-      const git = gitForWatch(cwd, "OrchestratorMcpService.supersededReviewCheck");
+      const git = gitWithStatus(cwd, "OrchestratorMcpService.supersededReviewCheck");
       const ancestorCache = new Map<string, boolean>();
       const staleToCancel: Array<(typeof candidates)[number]> = [];
       for (const stale of candidates) {
@@ -7370,7 +7339,7 @@ const make = Effect.gen(function* () {
       groups.values(),
       ({ pushWatch, head, tasks }) =>
         Effect.gen(function* () {
-          const git = gitForWatch(pushWatch.worktree, "OrchestratorMcpService.pushedPastReview");
+          const git = gitWithStatus(pushWatch.worktree, "OrchestratorMcpService.pushedPastReview");
           const tip = yield* pushedPast(git, {
             head,
             trackingRef: pushWatch.trackingRef,
