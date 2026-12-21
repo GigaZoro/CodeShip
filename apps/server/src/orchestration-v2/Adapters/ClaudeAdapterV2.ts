@@ -133,6 +133,7 @@ import {
   type SDKMessage,
   type SDKRateLimitInfo,
   type SDKResultMessage,
+  type SDKToolProgressMessage,
   type SDKUserMessage,
   type AccountInfo as ClaudeAccountInfo,
   type SDKControlGetContextUsageResponse,
@@ -6325,6 +6326,19 @@ function isClaudeRootProgressFrame(message: SDKMessage): boolean {
   return isClaudePromptEchoGatedFrame(message) && message.type !== "result";
 }
 
+/**
+ * The tool call a tool_progress frame reports on. Claude Code's heartbeats carry
+ * their own id (`<call id>-heartbeat-<n>`) and name the running call as their parent.
+ */
+function claudeToolProgressToolUseId(message: SDKToolProgressMessage): string {
+  const parent = message.parent_tool_use_id;
+  return message.heartbeat === true &&
+    parent !== null &&
+    message.tool_use_id.startsWith(`${parent}-heartbeat-`)
+    ? parent
+    : message.tool_use_id;
+}
+
 function claudeFrameToolUseIds(message: SDKMessage): ReadonlyArray<string> {
   const ids: Array<string> = [];
   const parent = Reflect.get(message, "parent_tool_use_id");
@@ -6939,6 +6953,8 @@ interface ActiveClaudeTurnContext {
       { toolUseId: string; receipt: string; notificationKey: string; claimed: boolean }
     >;
     readonly rootToolUseIds: Set<string>;
+    /** Root calls not yet answered by their result: only their heartbeats are progress. */
+    readonly runningRootToolUseIds: Set<string>;
     readonly eligible: Map<string, string>;
     readonly prompted: Set<string>;
     readonly pending: Set<string>;
@@ -14071,7 +14087,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
           yield* trackClaudeGoal({ nativeThreadId: liveQuery.nativeThreadId, context, message });
 
           if (message.type === "tool_progress") {
-            yield* announceRunningToolCall(context, message.tool_use_id);
+            yield* announceRunningToolCall(context, claudeToolProgressToolUseId(message));
           }
 
           if (message.type === "stream_event" && !message.parent_tool_use_id) {
@@ -14952,11 +14968,11 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
           for (const toolUse of claudeToolUseBlocksFromAssistantMessage(message)) {
             if (providerStepId !== undefined) context.toolStepIds.set(toolUse.id, providerStepId);
             const nativeToolInput = claudeNativeToolInputFromUnknown(toolUse.input);
-            if (
-              parentToolUseIdFromSdkMessage(message) === null &&
-              (toolUse.name === "Bash" || toolUse.name === "Monitor")
-            ) {
-              context.nativeTaskWait.rootToolUseIds.add(toolUse.id);
+            if (parentToolUseIdFromSdkMessage(message) === null) {
+              context.nativeTaskWait.runningRootToolUseIds.add(toolUse.id);
+              if (toolUse.name === "Bash" || toolUse.name === "Monitor") {
+                context.nativeTaskWait.rootToolUseIds.add(toolUse.id);
+              }
             }
             if (toolUse.name === "Agent") {
               rememberClaudeSubagentLaunch(
@@ -15004,6 +15020,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
           for (const { toolResult, output } of claudeToolResultEntriesFromMessage(message)) {
             // A foreground fork's stream opens with a placeholder result for its own launch call.
             if (parentToolUseIdFromSdkMessage(message) === toolResult.tool_use_id) continue;
+            context.nativeTaskWait.runningRootToolUseIds.delete(toolResult.tool_use_id);
             const subagent = yield* resolveSubagentByToolUseId(context, toolResult.tool_use_id);
             const runHandles = parseClaudeWorkflowRunHandles(claudeNativeToolOutputValue(output));
             if (subagent !== undefined && runHandles !== undefined) {
@@ -15861,6 +15878,12 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
             const report = wait.report;
             const lifecycle = claudePromptLifecycle(message);
             const echoed = claudeEchoedPromptUuids(message);
+            // A foreground root call (a long Bash, an Agent subagent) emits only heartbeats
+            // until it returns, so they are the root's progress. Without them a turn that is
+            // still working, or a report or steer queued behind it, looks idle to the deadlines.
+            const rootToolHeartbeat =
+              message.type === "tool_progress" &&
+              wait.runningRootToolUseIds.has(claudeToolProgressToolUseId(message));
             if (report === null) {
               const latestInputUuid = wait.latestSteerUuid ?? context.promptUuid;
               const started =
@@ -15875,6 +15898,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
                 watch !== null &&
                 watch.uuid === latestInputUuid &&
                 (started ||
+                  rootToolHeartbeat ||
                   (echoed.length === 0 &&
                     (wait.latestSteerUuid === null || wait.rootStartedUuid === latestInputUuid) &&
                     isClaudeRootProgressFrame(message)))
@@ -15904,6 +15928,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
               }
               if (
                 ownedProgress ||
+                rootToolHeartbeat ||
                 (report.working && echoed.length === 0 && isClaudeRootProgressFrame(message))
               )
                 report.progress++;
@@ -18182,6 +18207,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
                 hookLaunches: new Map(),
                 completedBeforeMark: new Map(),
                 rootToolUseIds: new Set(),
+                runningRootToolUseIds: new Set(),
                 eligible: new Map(),
                 prompted: new Set(),
                 pending: new Set(),

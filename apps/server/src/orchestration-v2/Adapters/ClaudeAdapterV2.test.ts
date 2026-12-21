@@ -13530,77 +13530,85 @@ describe("ClaudeAdapterV2 background wake turns", () => {
     ),
   );
 
-  it.effect("re-announces a running tool every half minute while Claude reports its progress", () =>
-    Effect.gen(function* () {
-      const harness = yield* makeWakeHarness;
-      yield* harness.runtime.startTurn(
-        makeClaudeTestTurnInput({
-          threadId: harness.threadId,
-          providerThread: harness.providerThread,
-          now: yield* DateTime.now,
-          attemptId: RunAttemptId.make("tool-progress"),
-          text: "Run the long build",
-          attachments: [],
-        }),
-      );
-      const id = "long-build";
-      yield* harness.offerAndWait(
-        claudeSdkFrame({
-          type: "assistant",
-          uuid: "long-build-assistant",
-          session_id: WAKE_NATIVE_SESSION,
-          parent_tool_use_id: null,
-          message: {
-            id: "long-build-message",
-            type: "message",
-            role: "assistant",
-            model: "claude-sonnet-4-6",
-            content: [{ type: "tool_use", id, name: "Bash", input: { command: "make all" } }],
-          },
-        }),
-      );
-      const progress = (seconds: number) =>
-        harness.offerAndWait(
-          claudeSdkFrame({
-            type: "tool_progress",
-            uuid: `long-build-progress-${seconds}`,
-            session_id: WAKE_NATIVE_SESSION,
-            parent_tool_use_id: null,
-            tool_use_id: id,
-            tool_name: "Bash",
-            elapsed_time_seconds: seconds,
+  it.effect.each(["progress", "heartbeats"] as const)(
+    "re-announces a running tool every half minute while Claude reports its %s",
+    (shape) =>
+      Effect.gen(function* () {
+        const harness = yield* makeWakeHarness;
+        yield* harness.runtime.startTurn(
+          makeClaudeTestTurnInput({
+            threadId: harness.threadId,
+            providerThread: harness.providerThread,
+            now: yield* DateTime.now,
+            attemptId: RunAttemptId.make("tool-progress"),
+            text: "Run the long build",
+            attachments: [],
           }),
         );
-      yield* TestClock.adjust("30 seconds");
-      yield* progress(30);
-      yield* TestClock.adjust("31 seconds");
-      yield* progress(61);
-      yield* TestClock.adjust("29 seconds");
-      yield* progress(90);
-      const updates = harness.events.flatMap((event) =>
-        event.type === "turn_item.updated" && event.turnItem.type === "command_execution"
-          ? [event.turnItem]
-          : [],
-      );
-      assert.deepEqual(
-        updates.map((item) => [item.status, DateTime.toEpochMillis(item.updatedAt)]),
-        [
-          ["running", 0],
-          ["running", 30_000],
-          ["running", 61_000],
-        ],
-      );
-    }).pipe(
-      Effect.scoped,
-      Effect.provide(
-        Layer.mergeAll(
-          IdAllocator.layer,
-          McpProviderSessions.layer,
-          NodeServices.layer,
-          NodeCrypto.layer,
+        const id = "long-build";
+        yield* harness.offerAndWait(
+          claudeSdkFrame({
+            type: "assistant",
+            uuid: "long-build-assistant",
+            session_id: WAKE_NATIVE_SESSION,
+            parent_tool_use_id: null,
+            message: {
+              id: "long-build-message",
+              type: "message",
+              role: "assistant",
+              model: "claude-sonnet-4-6",
+              content: [{ type: "tool_use", id, name: "Bash", input: { command: "make all" } }],
+            },
+          }),
+        );
+        // Claude Code's heartbeats carry their own id and name the running call as parent.
+        const progress = (seconds: number) =>
+          harness.offerAndWait(
+            claudeSdkFrame({
+              type: "tool_progress",
+              uuid: `long-build-progress-${seconds}`,
+              session_id: WAKE_NATIVE_SESSION,
+              ...(shape === "heartbeats"
+                ? {
+                    parent_tool_use_id: id,
+                    tool_use_id: `${id}-heartbeat-${Math.round(seconds / 30)}`,
+                    heartbeat: true,
+                  }
+                : { parent_tool_use_id: null, tool_use_id: id }),
+              tool_name: "Bash",
+              elapsed_time_seconds: seconds,
+            }),
+          );
+        yield* TestClock.adjust("30 seconds");
+        yield* progress(30);
+        yield* TestClock.adjust("31 seconds");
+        yield* progress(61);
+        yield* TestClock.adjust("29 seconds");
+        yield* progress(90);
+        const updates = harness.events.flatMap((event) =>
+          event.type === "turn_item.updated" && event.turnItem.type === "command_execution"
+            ? [event.turnItem]
+            : [],
+        );
+        assert.deepEqual(
+          updates.map((item) => [item.status, DateTime.toEpochMillis(item.updatedAt)]),
+          [
+            ["running", 0],
+            ["running", 30_000],
+            ["running", 61_000],
+          ],
+        );
+      }).pipe(
+        Effect.scoped,
+        Effect.provide(
+          Layer.mergeAll(
+            IdAllocator.layer,
+            McpProviderSessions.layer,
+            NodeServices.layer,
+            NodeCrypto.layer,
+          ),
         ),
       ),
-    ),
   );
 
   it.effect.each([
@@ -24474,6 +24482,8 @@ describe("ClaudeAdapterV2 background wake turns", () => {
     ["Bash", "with successive discarded wakes after two missing receipts", "local_bash"],
     ["Bash", "with coalesced discarded wakes after two missing receipts", "local_bash"],
     ["Bash", "without the initial root result", "local_bash"],
+    ["Bash", "with a long root tool call before the initial root result", "local_bash"],
+    ["Bash", "with a steer queued behind a long root tool call", "local_bash"],
     ["Bash", "between two explicit markers", "local_bash"],
     ["Bash", "before its marker", "local_bash"],
     ["Bash", "before its launch hook", "local_bash"],
@@ -24489,6 +24499,8 @@ describe("ClaudeAdapterV2 background wake turns", () => {
     ["Bash", "while steered before and during its report", "local_bash"],
     ["Bash", "after a steer folded into the root turn before its marker", "local_bash"],
     ["Bash", "with its report answered in the task's own notification turn", "local_bash"],
+    ["Bash", "with its report queued behind a long root tool call", "local_bash"],
+    ["Bash", "with its report running a long foreground subagent", "local_bash"],
     ["Bash", "before another task finishes during the report", "local_bash"],
   ] as const)(
     "keeps the original turn open after explicitly awaiting native %s notified %s",
@@ -24619,6 +24631,46 @@ describe("ClaudeAdapterV2 background wake turns", () => {
               parent_tool_use_id: null,
               uuid,
               session_id: WAKE_NATIVE_SESSION,
+            });
+          // Recorded shape: while a foreground call runs, Claude Code's only frames are its
+          // heartbeats every 30 seconds, which name the running call as their parent.
+          const heartbeats = (call: { id: string; name: string }, from: number, to: number) =>
+            Effect.gen(function* () {
+              for (let beat = from; beat <= to; beat++) {
+                yield* TestClock.adjust("30 seconds");
+                yield* harness.offerAndWait(
+                  claudeSdkFrame({
+                    type: "tool_progress",
+                    uuid: `00000000-0000-4000-8000-0000000007${beat.toString(16).padStart(2, "0")}`,
+                    session_id: WAKE_NATIVE_SESSION,
+                    tool_use_id: `${call.id}-heartbeat-${beat}`,
+                    tool_name: call.name,
+                    parent_tool_use_id: call.id,
+                    elapsed_time_seconds: beat * 30,
+                    heartbeat: true,
+                  }),
+                );
+              }
+            });
+          const runLongRootTool = (call: { id: string; name: string; input: unknown }) =>
+            Effect.gen(function* () {
+              yield* harness.offerAndWait(
+                toolUse("00000000-0000-4000-8000-0000000006a0", call.id, call.name, call.input),
+              );
+              yield* heartbeats(call, 1, 22);
+              assert.lengthOf(harness.terminalEvents(), 0);
+              yield* harness.offerAndWait(
+                claudeSdkFrame({
+                  type: "user",
+                  uuid: "00000000-0000-4000-8000-0000000006c0",
+                  session_id: WAKE_NATIVE_SESSION,
+                  parent_tool_use_id: null,
+                  message: {
+                    role: "user",
+                    content: [{ type: "tool_result", tool_use_id: call.id, content: "Done." }],
+                  },
+                }),
+              );
             });
           const taskInput = {
             ...(taskType === "monitor_ws"
@@ -24936,7 +24988,16 @@ describe("ClaudeAdapterV2 background wake turns", () => {
           );
           if (stopBeforeFrames) yield* deliverLaunchFrames();
           const secondMarker = notificationTiming === "between two explicit markers";
-          if (secondMarker || notificationTiming === "without the initial root result") {
+          const steeredBehindRootTool =
+            notificationTiming === "with a steer queued behind a long root tool call";
+          const rootToolBeforeBoundary =
+            steeredBehindRootTool ||
+            notificationTiming === "with a long root tool call before the initial root result";
+          if (
+            secondMarker ||
+            rootToolBeforeBoundary ||
+            notificationTiming === "without the initial root result"
+          ) {
             const monitorId = "second-awaitable-task";
             const monitorToolUseId = "toolu_second_monitor";
             if (secondMarker) {
@@ -24959,19 +25020,37 @@ describe("ClaudeAdapterV2 background wake turns", () => {
             yield* harness.offerAndWait(wakeNotification);
             assert.lengthOf(harness.offeredMessages, 1);
             if (!secondMarker) {
-              yield* TestClock.adjust("4 minutes");
-              yield* harness.offerAndWait(
-                claudeSdkFrame({
-                  ...makeAssistantTextFrame({
-                    uuid: "00000000-0000-4000-8000-000000000631",
-                    text: "Still checking the result.",
+              if (rootToolBeforeBoundary) {
+                if (steeredBehindRootTool) {
+                  // Claude holds the steer until the running call returns.
+                  yield* steerAwait("awaited-task-steer-behind-root-tool");
+                  assert.lengthOf(harness.offeredMessages, 2);
+                }
+                // The root segment is busy, not idle, until its foreground call ends.
+                const call = {
+                  id: "toolu_long_root_bash",
+                  name: "Bash",
+                  input: { command: "git worktree list", timeout: 600_000 },
+                };
+                yield* runLongRootTool(call);
+                // Once the call has returned, a heartbeat for it is no longer progress.
+                yield* heartbeats(call, 23, 39);
+              } else {
+                yield* TestClock.adjust("4 minutes");
+                yield* harness.offerAndWait(
+                  claudeSdkFrame({
+                    ...makeAssistantTextFrame({
+                      uuid: "00000000-0000-4000-8000-000000000631",
+                      text: "Still checking the result.",
+                    }),
+                    user_message_uuid: harness.promptUuid(0),
                   }),
-                  user_message_uuid: harness.promptUuid(0),
-                }),
-              );
-              yield* TestClock.adjust("1 minute");
+                );
+                yield* TestClock.adjust("1 minute");
+              }
               assert.lengthOf(harness.terminalEvents(), 0);
               yield* TestClock.adjust("5 minutes");
+              assert.lengthOf(harness.terminalEvents(), 1);
               const terminal = yield* Queue.take(harness.terminalReceipts);
               assert.equal(terminal.providerTurnId, providerTurnId);
               assert.equal(terminal.status, "failed");
@@ -25197,6 +25276,14 @@ describe("ClaudeAdapterV2 background wake turns", () => {
           if (!notificationTiming.startsWith("without")) {
             // A fresh notification wake can be for another watcher queued ahead of the report.
             yield* harness.offerAndWait(wakeTurnInit);
+            // The report waits in Claude Code's queue until the wake's foreground call ends.
+            if (notificationTiming === "with its report queued behind a long root tool call") {
+              yield* runLongRootTool({
+                id: "toolu_long_root_bash",
+                name: "Bash",
+                input: { command: "git worktree list", timeout: 600_000 },
+              });
+            }
             yield* harness.offerAndWait(wakeAssistant);
             yield* harness.offerAndWait(wakeResult);
           }
@@ -25254,6 +25341,14 @@ describe("ClaudeAdapterV2 background wake turns", () => {
               claudeSdkFrame({ type: "command_lifecycle", command_uuid: reportUuid, state }),
             );
           if (!hasEcho || serviceEndsDuringReport) yield* reportLifecycle("started");
+          if (notificationTiming === "with its report running a long foreground subagent") {
+            yield* reportLifecycle("started");
+            yield* runLongRootTool({
+              id: "toolu_long_root_agent",
+              name: "Agent",
+              input: { description: "Check the task logs", prompt: "Check the task logs." },
+            });
+          }
           if (serviceEndsDuringReport) {
             yield* harness.offerAndWait(serviceNotice);
             assert.lengthOf(harness.offeredMessages, reportIndex + 1);
