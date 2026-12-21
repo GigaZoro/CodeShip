@@ -36,6 +36,7 @@ import {
 } from "../orchestration-v2/ProjectionStore.ts";
 import * as MachinePlacement from "./MachinePlacement.ts";
 import { machineCheckTestHome, withIsolatedMachineChecks } from "./MachinePlacement.testkit.ts";
+import * as RepoWorktreeCapacity from "./RepoWorktreeCapacity.ts";
 import { isCheckOrTestCommand } from "./ThreadIntent.ts";
 
 const GIB = 1024 ** 3;
@@ -779,6 +780,8 @@ describe("MachinePlacement.readLocalCapacity counts each slot under its checkout
     readonly blocked?: boolean;
     /** What starts its worktree again while it is idle. */
     readonly wakeReason?: "active delegate" | "usage limit";
+    /** What the check of its worktree finds while nothing would start it. */
+    readonly idleWork?: string;
   }
 
   const read = (input: {
@@ -846,14 +849,14 @@ describe("MachinePlacement.readLocalCapacity counts each slot under its checkout
         getRepoCapacityWorktrees: () =>
           Effect.succeed(
             input.threads.flatMap((fixture) =>
-              fixture.wakeReason === undefined
+              fixture.wakeReason === undefined && fixture.idleWork === undefined
                 ? []
                 : [
                     {
                       threadId: idOf(fixture.name),
                       projectId: fixture.projectId ?? PARENT_PROJECT_ID,
                       revision: "r1",
-                      wakeReason: fixture.wakeReason,
+                      wakeReason: fixture.wakeReason ?? null,
                     },
                   ],
             ),
@@ -874,6 +877,12 @@ describe("MachinePlacement.readLocalCapacity counts each slot under its checkout
           }),
       }),
       ...slotDeps,
+      worktreeCapacity: {
+        read: ({ threadId }) =>
+          Effect.succeed(
+            input.threads.find((fixture) => idOf(fixture.name) === threadId)?.idleWork ?? null,
+          ),
+      },
       ...(input.wake === undefined ? {} : { wakeThreadId: idOf(input.wake) }),
       ...(input.wakeCheckout === undefined ? {} : { wakeCheckoutPath: input.wakeCheckout }),
       wakeLeavesPassiveIntent: input.wakeLeavesPassiveIntent,
@@ -1000,6 +1009,31 @@ describe("MachinePlacement.readLocalCapacity counts each slot under its checkout
         capacity.activeImplementationThreadsByRepo,
         Object.fromEntries(CODESHIP_KEYS.map((key) => [key, 1])),
       );
+    }),
+  );
+
+  it.effect("leaves an idle child's work in its parent's worktree to the parent", () =>
+    Effect.gen(function* () {
+      const { capacity } = yield* read({
+        threads: [
+          { name: "settled-parent", worktreePath: "/wt/codeship-parent", turning: false },
+          {
+            name: "child-in-parent-worktree",
+            parent: "settled-parent",
+            worktreePath: "/wt/codeship-parent",
+            turning: false,
+            idleWork: RepoWorktreeCapacity.UNMERGED,
+          },
+          {
+            name: "child-in-own-worktree",
+            parent: "settled-parent",
+            worktreePath: "/wt/codeship-child",
+            turning: false,
+            idleWork: RepoWorktreeCapacity.UNMERGED,
+          },
+        ],
+      });
+      assert.deepEqual(holderNames(capacity, CODESHIP_KEYS[0]!), ["child-in-own-worktree"]);
     }),
   );
 

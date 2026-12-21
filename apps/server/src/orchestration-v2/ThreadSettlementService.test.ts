@@ -2754,6 +2754,20 @@ describe("ThreadSettlementServiceV2 worker", () => {
       currentThreads: [appThread(thread.id, null, parkWorktree)],
       ...options,
     });
+  // A delegate_task child with its own worktree, idle past the threshold with its work unlanded.
+  const idleDelegate = (id: string, parentDone: boolean) =>
+    idleThread(id, 13, {
+      lineage: {
+        parentThreadId: ThreadId.make("park-delegator"),
+        relationshipToParent: "subagent",
+        rootThreadId: ThreadId.make("park-delegator"),
+      },
+      createdBy: "agent",
+      creationSource: "mcp",
+      parentWorktreePath: "/worktrees/delegator",
+      parentDone,
+      hasPersonWrittenMessage: false,
+    });
   /** Runs one startup sweep and reports what parking was asked, sent and logged. */
   const sweepOnce = Effect.fnUntraced(function* (
     thread: SettlementShell,
@@ -2789,6 +2803,17 @@ describe("ThreadSettlementServiceV2 worker", () => {
           decisions: ["parked"],
         });
       }
+    }),
+  );
+
+  it.effect("parks an idle delegated chat once its delegator is done", () =>
+    Effect.gen(function* () {
+      yield* TestClock.setTime(Date.parse(NOW));
+      const outcome = yield* sweepOnce(idleDelegate("park-delegate-done", true));
+      expect({ parks: outcome.parks, settled: outcome.settled }).toEqual({
+        parks: 1,
+        settled: ["parked"],
+      });
     }),
   );
 
@@ -2871,6 +2896,11 @@ describe("ThreadSettlementServiceV2 worker", () => {
           {
             name: "launched chat",
             thread: idleThread("park-launcher", 13, { hasActiveLaunchedChat: true }),
+            options: {},
+          },
+          {
+            name: "delegator still at work",
+            thread: idleDelegate("park-delegate-working", false),
             options: {},
           },
           {
