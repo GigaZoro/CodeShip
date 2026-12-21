@@ -854,6 +854,18 @@ cannot be verified is kept. On macOS and Linux this includes installed files wit
 custom extended attributes or access control lists, and checkouts set up before
 CodeShip recorded that metadata. Add `--save-ignored` to preserve every ignored file.
 
+If a `--save-ignored` release cannot safely back up an ignored file, it queues nothing and removes
+its partial backup. The refusal names the entry by its path inside the checkout, says what is
+wrong with it (such as a nested repository, an extra extended attribute like macOS's
+`com.apple.metadata:com_apple_backup_excludeItem`, a directory ACL or flag, a special file, or the
+entry limit), and gives the step that clears it. Build caches and dev output that can be
+regenerated, such as Cargo `target/` folders, dev provider homes or downloaded Electron binaries,
+do not belong in a backup: move or remove the named entry, or clear the named metadata, then retry
+with `--save-ignored`. Use `--no-save-ignored` instead only when nothing ignored is left outside
+the checkout's verified setup output; nested repositories and other ignored files still keep the
+checkout. If the warning `Retained unpublished worktree backup` appears, leave that backup in place
+and look at it with `t3 thread backups`.
+
 You can release a finished checkout even if idle cleanup removed all dependency
 folders after you committed your work. Keep the setup marker, environment links
 and saved backups intact. CodeShip keeps partial installations and any checkout
