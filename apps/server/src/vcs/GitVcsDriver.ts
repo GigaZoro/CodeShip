@@ -464,6 +464,16 @@ export const BackgroundGitWork = Context.Reference<boolean>("t3/vcs/BackgroundGi
   defaultValue: () => false,
 });
 
+/**
+ * Optional hook run before a Git command starts, outside spawn error conversion so test guards can
+ * fail with a defect instead of turning into a typed GitCommandError.
+ */
+export const BeforeGitExecute = Context.Reference<
+  ((input: ExecuteGitInput) => Effect.Effect<void>) | null
+>("t3/vcs/BeforeGitExecute", {
+  defaultValue: () => null,
+});
+
 export class GitVcsDriver extends Context.Service<
   GitVcsDriver,
   {

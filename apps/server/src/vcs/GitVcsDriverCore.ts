@@ -1577,6 +1577,7 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
       }),
     );
   const automaticFetchInterval = yield* VcsAutomaticFetchInterval;
+  const buildBeforeGitExecute = yield* GitVcsDriver.BeforeGitExecute;
   const defaultCommandTimeout = yield* GitVcsDriver.DefaultCommandTimeout;
   const defaultTimeoutMs = Duration.isFinite(defaultCommandTimeout)
     ? Duration.toMillis(defaultCommandTimeout)
@@ -1871,6 +1872,11 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
 
   const executeRaw: GitVcsDriver.GitVcsDriver["Service"]["execute"] = Effect.fnUntraced(
     function* (input) {
+      const callBeforeGitExecute = yield* GitVcsDriver.BeforeGitExecute;
+      if (buildBeforeGitExecute !== null) yield* buildBeforeGitExecute(input);
+      if (callBeforeGitExecute !== null && callBeforeGitExecute !== buildBeforeGitExecute) {
+        yield* callBeforeGitExecute(input);
+      }
       const commandInput = {
         ...input,
         args: [...input.args],

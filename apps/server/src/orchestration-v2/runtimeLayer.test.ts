@@ -119,6 +119,7 @@ import type { ProviderInstance } from "@t3tools/provider-core/server/driver";
 import * as VcsDriverRegistry from "../vcs/VcsDriverRegistry.ts";
 import * as GitVcsDriver from "../vcs/GitVcsDriver.ts";
 import * as VcsProcess from "../vcs/VcsProcess.ts";
+import { isWithinRoot } from "../workspace/KnownWorkspaces.ts";
 import * as WorkspacePaths from "../workspace/WorkspacePaths.ts";
 import * as LegacyV1ThreadImporter from "./legacy/LegacyV1ThreadImporter.ts";
 import { toSafeThreadAttachmentSegment } from "../attachmentStore.ts";
@@ -219,82 +220,109 @@ const OWED_SCOPE_KEY = SpawnScopeKey.make("ado:10774:owed");
 
 // Keep runtimeLayer tests independent of the host checkout's dirty or ahead Git state: real Git
 // tests create temporary repositories under os.tmpdir().
-const layerVcsProcessTest = Layer.effect(
-  VcsProcess.VcsProcess,
-  Effect.gen(function* () {
-    const inner = yield* VcsProcess.VcsProcess;
-    const fileSystem = yield* FileSystem.FileSystem;
-    const path = yield* Path.Path;
-    const platform = yield* HostProcess.Platform;
-    const canonicalPath = (value: string) => {
-      const resolved = path.resolve(value);
-      return fileSystem.realPath(resolved).pipe(
-        Effect.orElseSucceed(() => resolved),
-        Effect.map((candidate) => (platform === "win32" ? candidate.toLowerCase() : candidate)),
-      );
-    };
-    const liveCheckoutRoot = yield* canonicalPath(path.resolve(import.meta.dirname, "../../../.."));
-    const isInsideLiveCheckout = (cwd: string) =>
-      Effect.map(canonicalPath(cwd), (resolved) => {
-        const rel = path.relative(liveCheckoutRoot, resolved);
-        return rel === "" || (!rel.startsWith("..") && !path.isAbsolute(rel));
-      });
-    const targetPathsOf = (input: VcsProcess.VcsProcessInput): ReadonlyArray<string> => {
-      const targets = [input.cwd];
-      if (input.command === "git") {
-        let effectiveCwd = input.cwd;
-        for (let i = 0; i < input.args.length; i += 1) {
-          const arg = input.args[i]!;
-          if (arg === "--") break;
-          if (arg === "-C") {
-            const value = input.args[i + 1];
-            if (value !== undefined) {
-              effectiveCwd = path.resolve(effectiveCwd, value);
-              targets.push(effectiveCwd);
-              i += 1;
-            }
-          } else if (arg.startsWith("-C") && arg.length > 2) {
-            effectiveCwd = path.resolve(effectiveCwd, arg.slice(2));
+const makeLiveCheckoutGitGuard = Effect.gen(function* () {
+  const fileSystem = yield* FileSystem.FileSystem;
+  const path = yield* Path.Path;
+  const platform = yield* HostProcess.Platform;
+  const canonicalPath = (value: string) => {
+    const resolved = path.resolve(value);
+    return fileSystem.realPath(resolved).pipe(
+      Effect.orElseSucceed(() => resolved),
+      Effect.map((candidate) => (platform === "win32" ? candidate.toLowerCase() : candidate)),
+    );
+  };
+  const liveCheckoutRoot = yield* canonicalPath(path.resolve(import.meta.dirname, "../../../.."));
+  const targetPathsOf = (input: {
+    readonly command: string;
+    readonly cwd: string;
+    readonly args: ReadonlyArray<string>;
+    readonly env?: NodeJS.ProcessEnv;
+  }): ReadonlyArray<string> => {
+    const targets = [input.cwd];
+    if (input.command === "git") {
+      let effectiveCwd = input.cwd;
+      for (let i = 0; i < input.args.length; i += 1) {
+        const arg = input.args[i]!;
+        if (arg === "--") break;
+        if (arg === "-C") {
+          const value = input.args[i + 1];
+          if (value !== undefined) {
+            effectiveCwd = path.resolve(effectiveCwd, value);
             targets.push(effectiveCwd);
-          } else if (arg === "--git-dir" || arg === "--work-tree") {
-            const value = input.args[i + 1];
-            if (value !== undefined) {
-              targets.push(path.resolve(effectiveCwd, value));
-              i += 1;
-            }
-          } else if (arg.startsWith("--git-dir=") || arg.startsWith("--work-tree=")) {
-            targets.push(path.resolve(effectiveCwd, arg.slice(arg.indexOf("=") + 1)));
+            i += 1;
           }
-        }
-        for (const [key, value] of Object.entries(input.env ?? {})) {
-          const upper = key.toUpperCase();
-          if (
-            value &&
-            (upper === "GIT_DIR" || upper === "GIT_COMMON_DIR" || upper === "GIT_WORK_TREE")
-          ) {
+        } else if (arg.startsWith("-C") && arg.length > 2) {
+          effectiveCwd = path.resolve(effectiveCwd, arg.slice(2));
+          targets.push(effectiveCwd);
+        } else if (arg === "--git-dir" || arg === "--work-tree") {
+          const value = input.args[i + 1];
+          if (value !== undefined) {
             targets.push(path.resolve(effectiveCwd, value));
+            i += 1;
           }
+        } else if (arg.startsWith("--git-dir=") || arg.startsWith("--work-tree=")) {
+          targets.push(path.resolve(effectiveCwd, arg.slice(arg.indexOf("=") + 1)));
         }
       }
-      return targets;
-    };
-    return {
-      run: (input) =>
-        Effect.gen(function* () {
-          for (const candidate of targetPathsOf(input)) {
-            if (yield* isInsideLiveCheckout(candidate)) {
-              return yield* Effect.die(
-                new Error(
-                  `runtimeLayer.test.ts must not run VcsProcess (${input.operation}) inside the live repository checkout (${candidate}); use a synthetic path or a temp repo under os.tmpdir().`,
-                ),
-              );
-            }
-          }
-          return yield* inner.run(input);
+      for (const [key, value] of Object.entries(input.env ?? {})) {
+        const upper = key.toUpperCase();
+        if (
+          value &&
+          (upper === "GIT_DIR" || upper === "GIT_COMMON_DIR" || upper === "GIT_WORK_TREE")
+        ) {
+          targets.push(path.resolve(effectiveCwd, value));
+        }
+      }
+    }
+    return targets;
+  };
+  return (input: {
+    readonly operation: string;
+    readonly command: string;
+    readonly cwd: string;
+    readonly args: ReadonlyArray<string>;
+    readonly env?: NodeJS.ProcessEnv;
+  }) =>
+    Effect.gen(function* () {
+      for (const candidate of targetPathsOf(input)) {
+        const resolved = yield* canonicalPath(candidate);
+        if (isWithinRoot(path, resolved, liveCheckoutRoot)) {
+          return yield* Effect.die(
+            new Error(
+              `runtimeLayer.test.ts must not run Git (${input.operation}) inside the live repository checkout (${candidate}); use a synthetic path or a temp repo under os.tmpdir().`,
+            ),
+          );
+        }
+      }
+    });
+});
+
+const layerVcsProcessTest = Layer.mergeAll(
+  Layer.effect(
+    VcsProcess.VcsProcess,
+    Effect.gen(function* () {
+      const inner = yield* VcsProcess.VcsProcess;
+      const assertNotLiveCheckout = yield* makeLiveCheckoutGitGuard;
+      return {
+        run: (input) => Effect.andThen(assertNotLiveCheckout(input), inner.run(input)),
+      };
+    }),
+  ).pipe(Layer.provide(VcsProcess.layer)),
+  Layer.effect(
+    GitVcsDriver.BeforeGitExecute,
+    Effect.map(
+      makeLiveCheckoutGitGuard,
+      (assertNotLiveCheckout) => (input) =>
+        assertNotLiveCheckout({
+          operation: input.operation,
+          command: "git",
+          cwd: input.cwd,
+          args: input.args,
+          ...(input.env !== undefined ? { env: input.env } : {}),
         }),
-    };
-  }),
-).pipe(Layer.provide(VcsProcess.layer));
+    ),
+  ),
+);
 
 const layerVcsDriverRegistryTest = VcsDriverRegistry.layer.pipe(
   Layer.provide(layerVcsProcessTest),
@@ -14142,45 +14170,95 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
       }),
   );
 
-  it.effect("refuses VcsProcess commands targeting the live repository checkout", () =>
-    Effect.gen(function* () {
-      const vcsProcess = yield* VcsProcess.VcsProcess;
-      const fileSystem = yield* FileSystem.FileSystem;
-      const blocked = yield* Effect.exit(
-        vcsProcess.run({
-          operation: "test.liveCheckoutGuard",
-          command: "git",
-          args: ["status"],
-          cwd: process.cwd(),
-        }),
-      );
-      assert.isTrue(Exit.isFailure(blocked));
-      if (Exit.isFailure(blocked)) {
-        assert.include(Cause.pretty(blocked.cause), "must not run VcsProcess");
-      }
+  it.effect(
+    "refuses live-checkout Git commands across VcsProcess and automatic restart recovery",
+    () =>
+      Effect.gen(function* () {
+        const orchestrator = yield* Orchestrator.OrchestratorV2;
+        const recovery = yield* ProviderRuntimeRecoveryService.ProviderRuntimeRecoveryService;
+        const vcsProcess = yield* VcsProcess.VcsProcess;
+        const fileSystem = yield* FileSystem.FileSystem;
 
-      const tempDir = yield* fileSystem.makeTempDirectoryScoped({ prefix: "t3-vcs-guard-" });
-      const blockedByDashC = yield* Effect.exit(
-        vcsProcess.run({
-          operation: "test.liveCheckoutGuard.dashC",
+        // Consumer-level regression for AB#14436: stale scheduled recovery calling GitVcsDriver
+        // against process.cwd() must die instead of passing or failing based on branch state.
+        const threadId = ThreadId.make("runtime-layer-live-checkout-recovery-guard");
+        const scheduledMessageId = MessageId.make(`${threadId}:scheduled`);
+        yield* orchestrator.dispatch({
+          type: "thread.create",
+          commandId: CommandId.make(`${threadId}:create`),
+          threadId,
+          projectId: ProjectId.make(`${threadId}:project`),
+          createdBy: "user",
+          creationSource: "web",
+          title: "Live checkout recovery guard",
+          modelSelection,
+          runtimeMode: "full-access",
+          interactionMode: "default",
+          branch: null,
+          worktreePath: process.cwd(),
+        });
+        yield* orchestrator.dispatch({
+          type: "message.dispatch",
+          commandId: CommandId.make(`${threadId}:scheduled`),
+          threadId,
+          messageId: scheduledMessageId,
+          scheduledTaskId: ScheduledTaskId.make(`${threadId}:missing-task`),
+          text: "Stale scheduled task",
+          attachments: [],
+          modelSelection,
+          dispatchMode: { type: "start_immediately" },
+          createdBy: "user",
+          creationSource: "web",
+        });
+        const started = (yield* orchestrator.getThreadProjection(threadId)).runs.find(
+          (run) => run.userMessageId === scheduledMessageId,
+        )!;
+        yield* recovery.reconcile("startup");
+        const blockedRecovery = yield* Effect.exit(
+          continueRestartedRun({ threadId, sourceRunId: started.id }).pipe(
+            Effect.provide(ServerSettings.layerTest()),
+          ),
+        );
+        assert.isTrue(Exit.isFailure(blockedRecovery));
+        if (Exit.isFailure(blockedRecovery)) {
+          assert.include(Cause.pretty(blockedRecovery.cause), "must not run Git");
+        }
+
+        const blocked = yield* Effect.exit(
+          vcsProcess.run({
+            operation: "test.liveCheckoutGuard",
+            command: "git",
+            args: ["status"],
+            cwd: process.cwd(),
+          }),
+        );
+        assert.isTrue(Exit.isFailure(blocked));
+        if (Exit.isFailure(blocked)) {
+          assert.include(Cause.pretty(blocked.cause), "must not run Git");
+        }
+
+        const tempDir = yield* fileSystem.makeTempDirectoryScoped({ prefix: "t3-vcs-guard-" });
+        const blockedByDashC = yield* Effect.exit(
+          vcsProcess.run({
+            operation: "test.liveCheckoutGuard.dashC",
+            command: "git",
+            args: ["-C", process.cwd(), "status"],
+            cwd: tempDir,
+          }),
+        );
+        assert.isTrue(Exit.isFailure(blockedByDashC));
+        if (Exit.isFailure(blockedByDashC)) {
+          assert.include(Cause.pretty(blockedByDashC.cause), "must not run Git");
+        }
+
+        const allowed = yield* vcsProcess.run({
+          operation: "test.liveCheckoutGuard.tempDir",
           command: "git",
-          args: ["-C", process.cwd(), "status"],
+          args: ["--version"],
           cwd: tempDir,
-        }),
-      );
-      assert.isTrue(Exit.isFailure(blockedByDashC));
-      if (Exit.isFailure(blockedByDashC)) {
-        assert.include(Cause.pretty(blockedByDashC.cause), "must not run VcsProcess");
-      }
-
-      const allowed = yield* vcsProcess.run({
-        operation: "test.liveCheckoutGuard.tempDir",
-        command: "git",
-        args: ["--version"],
-        cwd: tempDir,
-      });
-      assert.equal(allowed.exitCode, 0);
-    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+        });
+        assert.equal(allowed.exitCode, 0);
+      }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
   );
 
   it.effect.each(["usage-limit-failover", "mcp-steer", "promote-steer", "person-steer"] as const)(
