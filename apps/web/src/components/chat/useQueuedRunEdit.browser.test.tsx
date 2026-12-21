@@ -174,7 +174,6 @@ function Harness(props: {
 
 function view(
   threadRef: ScopedThreadRef,
-  _runStatus: string,
   hook: { current: HookResult | null },
   messages: ReadonlyArray<unknown> = [],
 ) {
@@ -238,7 +237,7 @@ describe("useQueuedRunEdit", () => {
     async (prefix) => {
       const { hook } = setup();
       mocks.editQueuedRun.mockResolvedValue({ _tag: "Success" });
-      await using screen = await render(view(THREAD_A, "queued", hook));
+      await using screen = await render(view(THREAD_A, hook));
       using toast = vi.spyOn(toastManager, "add");
       const attachments = [
         {
@@ -306,7 +305,7 @@ describe("useQueuedRunEdit", () => {
         { id: activeRun, status: "running", activeAttemptId: "attempt-1" },
         { id: RUN, status: "queued" },
       ]);
-      await using _screen = await render(view(THREAD_A, "queued", hook));
+      await using _screen = await render(view(THREAD_A, hook));
       await beginChangedEdit(hook);
       await act(() => requireHook(hook).saveEdit(savedContent("changed"), () => {}, submission));
       expect(mocks.editQueuedRun).toHaveBeenCalledOnce();
@@ -327,7 +326,7 @@ describe("useQueuedRunEdit", () => {
   it("saves an effort-only prompt without claiming removed attachments remain", async () => {
     const { hook } = setup();
     mocks.editQueuedRun.mockResolvedValue({ _tag: "Success" });
-    await using screen = await render(view(THREAD_A, "queued", hook));
+    await using screen = await render(view(THREAD_A, hook));
     await act(() =>
       requireHook(hook).beginEdit({
         runId: RUN,
@@ -367,7 +366,7 @@ describe("useQueuedRunEdit", () => {
     const messages = [
       { id: messageId, text, context: { version: 1, records: [thread, machine, unreferenced] } },
     ];
-    await using _screen = await render(view(THREAD_A, "queued", hook, messages));
+    await using _screen = await render(view(THREAD_A, hook, messages));
 
     await act(() => requireHook(hook).beginEdit({ runId: RUN, messageId, text, attachments: [] }));
 
@@ -437,7 +436,7 @@ describe("useQueuedRunEdit", () => {
         context: { version: 1, records: [kept, removed, removedImageRecord, keptFileRecord] },
       },
     ];
-    await using _screen = await render(view(THREAD_A, "queued", hook, messages));
+    await using _screen = await render(view(THREAD_A, hook, messages));
     await act(() =>
       requireHook(hook).beginEdit({
         runId: RUN,
@@ -474,7 +473,7 @@ describe("useQueuedRunEdit", () => {
 
   it("adds terminal context to the queued message being edited", async () => {
     const { hook } = setup();
-    await using _screen = await render(view(THREAD_A, "queued", hook));
+    await using _screen = await render(view(THREAD_A, hook));
     await beginChangedEdit(hook);
     const target = requireHook(hook).draftTarget;
     const inserted = useComposerDraftStore.getState().insertTerminalContext(
@@ -500,12 +499,12 @@ describe("useQueuedRunEdit", () => {
 
   it("keeps an open edit when the user leaves the thread and comes back", async () => {
     const { hook } = setup();
-    await using screen = await render(view(THREAD_A, "queued", hook));
+    await using screen = await render(view(THREAD_A, hook));
     await beginChangedEdit(hook);
 
-    await screen.rerender(view(THREAD_B, "queued", hook));
+    await screen.rerender(view(THREAD_B, hook));
     expect(requireHook(hook).isEditing).toBe(false);
-    await screen.rerender(view(THREAD_A, "queued", hook));
+    await screen.rerender(view(THREAD_A, hook));
 
     expect(requireHook(hook).editingRunId).toBe(RUN);
     expect(
@@ -515,10 +514,10 @@ describe("useQueuedRunEdit", () => {
 
   it("moves a changed edit into the thread draft when its run starts while the user is away", async () => {
     const { hook } = setup();
-    await using screen = await render(view(THREAD_A, "queued", hook));
+    await using screen = await render(view(THREAD_A, hook));
     await beginChangedEdit(hook);
 
-    await screen.rerender(view(THREAD_B, "queued", hook));
+    await screen.rerender(view(THREAD_B, hook));
     expect(promptOf(THREAD_A)).toBe("");
     await act(() => setRuns(THREAD_A, "running"));
 
@@ -533,7 +532,7 @@ describe("useQueuedRunEdit", () => {
         finishSave = resolve;
       }),
     );
-    await using screen = await render(view(THREAD_A, "queued", hook));
+    await using screen = await render(view(THREAD_A, hook));
     await beginChangedEdit(hook);
 
     // Not inside act(): act would hold the projection update until the save settles.
@@ -542,7 +541,7 @@ describe("useQueuedRunEdit", () => {
     // The server applied the edit and then started the run; the projection
     // reports the start before the edit's acknowledgement arrives.
     await act(() => setRuns(THREAD_A, "running"));
-    await screen.rerender(view(THREAD_A, "running", hook));
+    await screen.rerender(view(THREAD_A, hook));
     finishSave({ _tag: "Success" });
     await act(() => saved);
 
@@ -570,7 +569,7 @@ describe("useQueuedRunEdit", () => {
         started();
         return saving;
       });
-      await using _screen = await render(view(THREAD_A, "queued", hook));
+      await using _screen = await render(view(THREAD_A, hook));
       await beginChangedEdit(hook);
       const image = {
         type: "image" as const,
@@ -630,7 +629,7 @@ describe("useQueuedRunEdit", () => {
         finishSave = resolve;
       }),
     );
-    await using screen = await render(view(THREAD_A, "queued", hook));
+    await using screen = await render(view(THREAD_A, hook));
     await beginChangedEdit(hook);
     // Not inside act(): act would hold the rerenders until the save settles.
     const saved = requireHook(hook).saveEdit(savedContent("changed"), () => {});
@@ -638,7 +637,7 @@ describe("useQueuedRunEdit", () => {
 
     // Leaving the thread unmounts the chat view; coming back mounts a new one.
     await screen.rerender(<AppAtomRegistryProvider>{null}</AppAtomRegistryProvider>);
-    await screen.rerender(view(THREAD_A, "queued", hook));
+    await screen.rerender(view(THREAD_A, hook));
     expect(requireHook(hook).isSaving).toBe(true);
     await beginChangedEdit(hook);
     await act(() =>
@@ -662,9 +661,7 @@ it.each([false, true])(
     const { hook } = setup();
     mocks.editQueuedRun.mockResolvedValue({ _tag: "Success" });
     await using _screen = await render(
-      view(THREAD_A, "queued", hook, [
-        { id: MessageId.make("message-1"), followsThreadSelection: true },
-      ]),
+      view(THREAD_A, hook, [{ id: MessageId.make("message-1"), followsThreadSelection: true }]),
     );
     await beginChangedEdit(hook);
     const selection = { instanceId: ProviderInstanceId.make("codex"), model: "chosen-model" };

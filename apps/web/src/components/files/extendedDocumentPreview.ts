@@ -142,13 +142,15 @@ function parseXml(source: string): XmlNode {
           }
         }
       }
+      let children = EMPTY_CHILDREN;
+      if (Array.isArray(value)) {
+        if (depth >= 100) throw new PreviewError({ code: "xml-too-deep" });
+        if (value.length > 0) children = convert(value, depth + 1, namespaces);
+      }
       result[index] = {
         name: expandXmlName(name, namespaces),
         attrs,
-        children:
-          Array.isArray(value) && value.length > 0
-            ? convert(value, depth + 1, namespaces)
-            : EMPTY_CHILDREN,
+        children,
         text: typeof value === "string" ? decodeXmlText(value) : "",
       };
     }
@@ -592,32 +594,46 @@ export async function openEpub(archive: JSZip): Promise<OfficeWorkerResult> {
   const manifest = new Map(find(packageRoot, "item").map((item) => [item.attrs.id, item]));
   const spine = find(packageRoot, "itemref");
   if (!spine.length || spine.length > 500) throw new PreviewError({ code: "epub-chapter-count" });
-  const parsedChapters = new Map<
-    string,
-    { readonly chapter: XmlNode; readonly title: string | undefined }
-  >();
-  const pages = [];
+  const spineEntries: Array<{
+    readonly path: string;
+    readonly entry: JSZip.JSZipObject;
+  }> = [];
+  const remainingUses = new Map<string, number>();
   for (const itemref of spine) {
     const item = manifest.get(itemref.attrs.idref);
     if (!item || item.attrs["media-type"] !== "application/xhtml+xml") continue;
     const path = archivePath(rootfile, item.attrs.href ?? "");
     const entry = path ? archive.file(path) : null;
     if (!entry || !path) continue;
-    let parsed = parsedChapters.get(path);
-    if (parsed === undefined) {
-      const chapter = parseXml(await entry.async("string"));
-      const rawTitle = text(find(chapter, "title")[0] ?? find(chapter, "h1")[0] ?? chapter).trim();
-      const last = rawTitle.charCodeAt(119);
-      parsed = {
-        chapter,
-        title: rawTitle.slice(0, last >= 0xd800 && last <= 0xdbff ? 119 : 120) || undefined,
-      };
-      parsedChapters.set(path, parsed);
+    spineEntries.push({ path, entry });
+    remainingUses.set(path, (remainingUses.get(path) ?? 0) + 1);
+  }
+  // Cache rendered markup only for paths referenced multiple times in the spine, evicting on last use.
+  // Each cached entry's size is already bounded by the 16 MiB output budget, and ASTs are never retained.
+  const repeatedChapters = new Map<
+    string,
+    { readonly title: string | undefined; readonly html: string; readonly budgetBytes: number }
+  >();
+  const pages = [];
+  for (const { path, entry } of spineEntries) {
+    const remaining = (remainingUses.get(path) ?? 1) - 1;
+    remainingUses.set(path, remaining);
+    const cached = repeatedChapters.get(path);
+    if (cached !== undefined) {
+      if (remaining === 0) repeatedChapters.delete(path);
+      reserveMarkup(budget, cached.budgetBytes);
+      pages.push({ title: cached.title, html: cached.html });
+      continue;
     }
-    pages.push({
-      title: parsed.title,
-      html: await epubHtml(parsed.chapter, archive, path, budget),
-    });
+    const chapter = parseXml(await entry.async("string"));
+    const rawTitle = text(find(chapter, "title")[0] ?? find(chapter, "h1")[0] ?? chapter).trim();
+    const last = rawTitle.charCodeAt(119);
+    const title = rawTitle.slice(0, last >= 0xd800 && last <= 0xdbff ? 119 : 120) || undefined;
+    const budgetBefore = budget.bytes;
+    const html = await epubHtml(chapter, archive, path, budget);
+    const budgetBytes = budget.bytes - budgetBefore;
+    if (remaining > 0) repeatedChapters.set(path, { title, html, budgetBytes });
+    pages.push({ title, html });
   }
   if (!pages.length) throw new PreviewError({ code: "epub-no-chapters" });
   return { type: "document", navigation: "chapter", pages };

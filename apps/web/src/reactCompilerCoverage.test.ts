@@ -11,13 +11,16 @@ const repoRoot = NodePath.resolve(
   "../../..",
 );
 
+const normalizeWebSourcePath = (relativePath: string) =>
+  `apps/web/src/${relativePath.replaceAll("\\", "/")}`;
+
 const webSourceFiles = NodeFS.readdirSync(NodePath.join(repoRoot, "apps/web/src"), {
   recursive: true,
 })
   .map(String)
   .filter((file) => /\.tsx?$/.test(file) && !/\.(test|browser)\.tsx?$/.test(file))
   .filter((file) => !file.endsWith(".gen.ts"))
-  .map((file) => `apps/web/src/${file}`);
+  .map(normalizeWebSourcePath);
 
 // ChatView is ~9k lines. Compiling it takes ~9s on a fast machine and can pass the
 // 15s project limit on loaded CI runners, so slow files get a 60s limit below.
@@ -197,6 +200,18 @@ const compile = async (file: string) => {
 // Lint reports most compiler bailouts, but not every one (try/finally, throw
 // inside try). A skipped file still builds, just unmemoized, so check the output.
 describe("React Compiler coverage", () => {
+  it("discovers every slow and projection-guarded file with normalized POSIX paths", () => {
+    const discovered = new Set(webSourceFiles);
+    for (const file of [...slowFiles, ...projectionClosureGuardFiles]) {
+      expect(discovered.has(file)).toBe(true);
+    }
+    expect(normalizeWebSourcePath("components\\ChatView.tsx")).toBe(
+      "apps/web/src/components/ChatView.tsx",
+    );
+    expect(normalizeWebSourcePath("components\\chat\\useQueuedRunEdit.ts")).toBe(
+      "apps/web/src/components/chat/useQueuedRunEdit.ts",
+    );
+  });
   it.each(webSourceFiles.filter((file) => !slowFiles.has(file)))("compiles %s", compile);
   // oxlint-disable-next-line t3code/no-test-timeout-or-unreasoned-skip -- CPU-bound compile of a huge file, not a hidden wait.
   it.each([...slowFiles])("compiles %s", compile, 60_000);
