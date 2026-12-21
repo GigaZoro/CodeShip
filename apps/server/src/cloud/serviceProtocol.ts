@@ -402,23 +402,22 @@ export function decodeServiceLauncherChildMessage(
     : undefined;
 }
 
-const LAUNCHER_PRE_INSTALL_FAILURE_CODES = [
-  "db-backup-space",
-  "db-backup-failed",
-  "db-pin-busy",
-  "db-pin-timeout",
-  "db-pin-failed",
-  "db-pin-not-wal",
-  "db-pin-rollback-failed",
-  "preflight-blocked",
-  "target-runtime-missing",
-  "candidate-start-failed",
-  "rollback-interrupted",
-] as const satisfies ReadonlyArray<ServerPreInstallFailureCode>;
+const LAUNCHER_PRE_INSTALL_FAILURE_CODE_MAP = {
+  "db-backup-space": true,
+  "db-backup-failed": true,
+  "db-pin-busy": true,
+  "db-pin-timeout": true,
+  "db-pin-failed": true,
+  "db-pin-not-wal": true,
+  "db-pin-rollback-failed": true,
+  "preflight-blocked": true,
+  "target-runtime-missing": true,
+  "candidate-start-failed": true,
+  "rollback-interrupted": true,
+} as const satisfies Record<ServerPreInstallFailureCode, true>;
 
 const isLauncherPreInstallFailureCode = (value: unknown): value is ServerPreInstallFailureCode =>
-  typeof value === "string" &&
-  (LAUNCHER_PRE_INSTALL_FAILURE_CODES as ReadonlyArray<string>).includes(value);
+  typeof value === "string" && Object.hasOwn(LAUNCHER_PRE_INSTALL_FAILURE_CODE_MAP, value);
 
 export const SAFE_PUBLIC_LAUNCHER_REJECTION_REASONS: ReadonlySet<string> = new Set([
   "Only the active server can request an update.",

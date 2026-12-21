@@ -9,6 +9,7 @@ import * as NodeFS from "node:fs";
 import * as NodeFSP from "node:fs/promises";
 import * as NodePath from "node:path";
 import * as NodeSea from "node:sea";
+import * as NodeStreamPromises from "node:stream/promises";
 import * as NodeStringDecoder from "node:string_decoder";
 import * as NodeURL from "node:url";
 import * as NodeUtil from "node:util";
@@ -18,12 +19,14 @@ import { RESTORE_OOMD_WATCH_SCRIPT } from "./cloud/userManagerOom.ts";
 import { windowsSystem32Path } from "@t3tools/shared/windowsSystem";
 import { isNoCopyOnWrite, markNoCopyOnWrite } from "./noCopyOnWrite.ts";
 import {
+  WAL_PIN_CLONE_FILE_FLAG,
   WAL_PIN_HEADER_NON_WAL,
   WAL_PIN_HEADER_WAL,
   WAL_PIN_INSPECT_HEADER_FLAG,
   WAL_PIN_PINNED,
   WAL_PIN_REFUSALS,
   WAL_PIN_RELEASE,
+  WAL_PIN_RELEASED,
   WAL_PIN_SUBCOMMAND,
   WAL_PIN_UNPINNABLE,
   type WalPinRecord,
@@ -366,8 +369,10 @@ async function serviceLogPath(
 const DB_FILE_SUFFIXES = ["", "-wal", "-shm"] as const;
 const RESTORE_MARKER = ".restore-pending";
 
+const databaseBackupRoot = (baseDir: string) => NodePath.join(baseDir, "runtime", "db-backup");
+
 const databaseBackupDir = (baseDir: string, updateId: string) =>
-  NodePath.join(baseDir, "runtime", "db-backup", updateId);
+  NodePath.join(databaseBackupRoot(baseDir), updateId);
 
 const databaseBackupFile = (backupDir: string, suffix: (typeof DB_FILE_SUFFIXES)[number]) =>
   NodePath.join(backupDir, suffix === "" ? "database" : `database${suffix}`);
@@ -436,8 +441,10 @@ async function syncDirectory(directory: string): Promise<void> {
 }
 
 const BACKUP_CLONE_PROBE_TIMEOUT_MS = 10_000;
+const BACKUP_FULL_COPY_TIMEOUT_MS = 30 * 60_000;
 
-function runCp(
+function runBoundedExecFile(
+  command: string,
   args: ReadonlyArray<string>,
   options?: {
     readonly signal?: AbortSignal | undefined;
@@ -450,10 +457,11 @@ function runCp(
       return;
     }
     NodeChildProcess.execFile(
-      "cp",
+      command,
       args,
       {
         signal: options?.signal,
+        windowsHide: true,
         ...(options?.timeoutMs === undefined
           ? {}
           : { timeout: options.timeoutMs, killSignal: "SIGKILL" as const }),
@@ -468,6 +476,28 @@ function runCp(
       },
     );
   });
+}
+
+function runStrictCloneCommand(
+  platform: NodeJS.Platform,
+  source: string,
+  destination: string,
+  options?: {
+    readonly signal?: AbortSignal | undefined;
+    readonly timeoutMs?: number | undefined;
+  },
+): Promise<{ readonly ok: boolean; readonly timedOut: boolean }> {
+  if (platform === "darwin") {
+    return runBoundedExecFile(
+      process.execPath,
+      walPinCommandArguments([WAL_PIN_CLONE_FILE_FLAG, source, destination]),
+      options,
+    );
+  }
+  if (platform === "linux") {
+    return runBoundedExecFile("cp", ["--reflink=always", source, destination], options);
+  }
+  return Promise.resolve({ ok: false, timedOut: false });
 }
 
 async function darwinCanCloneFiles(
@@ -504,30 +534,37 @@ async function tryCloneDatabaseFile(
   } else if (platform !== "linux") {
     return false;
   }
-  const args =
-    platform === "darwin" ? ["-c", source, destination] : ["--reflink=always", source, destination];
   const timeoutMs = options?.timeoutMs ?? BACKUP_CLONE_PROBE_TIMEOUT_MS;
-  const result = await runCp(args, { signal: options?.signal, timeoutMs });
+  const tempClone = `${destination}.clone-${process.pid}-${NodeCrypto.randomUUID()}`;
+  const result = await runStrictCloneCommand(platform, source, tempClone, {
+    signal: options?.signal,
+    timeoutMs,
+  });
   if (options?.signal?.aborted) {
-    await NodeFSP.rm(destination, { force: true }).catch(() => undefined);
+    await NodeFSP.rm(tempClone, { force: true }).catch(() => undefined);
     options.signal.throwIfAborted();
   }
   if (result.timedOut) {
-    await NodeFSP.rm(destination, { force: true }).catch(() => undefined);
+    await NodeFSP.rm(tempClone, { force: true }).catch(() => undefined);
     throw new DatabaseSnapshotError(
       "db-backup-failed",
       `Timed out cloning the database snapshot after ${timeoutMs} ms.`,
     );
   }
   if (!result.ok) {
-    await NodeFSP.rm(destination, { force: true }).catch(() => undefined);
+    await NodeFSP.rm(tempClone, { force: true }).catch(() => undefined);
     return false;
+  }
+  try {
+    await NodeFSP.rename(tempClone, destination);
+  } catch (cause) {
+    await NodeFSP.rm(tempClone, { force: true }).catch(() => undefined);
+    throw cause;
   }
   return true;
 }
 
-// macOS fs.copyFile clone flags fall back to full copies.
-async function copyDatabaseFile(
+async function streamCopyDatabaseFile(
   source: string,
   destination: string,
   options?: {
@@ -535,27 +572,73 @@ async function copyDatabaseFile(
     readonly timeoutMs?: number | undefined;
   },
 ): Promise<void> {
-  // oxlint-disable-next-line t3code/no-global-process-runtime -- Standalone launcher has no Effect runtime.
-  const platform = process.platform;
-  // cp -c replaces files and breaks hard links; copy into hard-linked destinations instead.
-  const hardLinked =
-    platform === "darwin" &&
-    ((await NodeFSP.stat(destination).catch(() => undefined))?.nlink ?? 1) > 1;
-  const args =
-    platform === "darwin" && !hardLinked
-      ? ["-c", source, destination]
-      : platform === "linux"
-        ? ["--reflink=auto", source, destination]
-        : undefined;
-  if (args !== undefined) {
-    const result = await runCp(args, {
-      signal: options?.signal,
-      timeoutMs: options?.timeoutMs ?? BACKUP_CLONE_PROBE_TIMEOUT_MS,
-    });
-    if (result.ok) return;
-  }
   options?.signal?.throwIfAborted();
-  await NodeFSP.copyFile(source, destination);
+  const timeoutMs = options?.timeoutMs ?? BACKUP_FULL_COPY_TIMEOUT_MS;
+  const timeoutController = new AbortController();
+  const timer = setTimeout(() => timeoutController.abort(), timeoutMs);
+  const transferSignal =
+    options?.signal === undefined
+      ? timeoutController.signal
+      : AbortSignal.any([options.signal, timeoutController.signal]);
+  const existingDest = await NodeFSP.lstat(destination).catch((cause: unknown) => {
+    if ((cause as NodeJS.ErrnoException).code === "ENOENT") return undefined;
+    throw cause;
+  });
+  // Hard-linked restore targets are overwritten in place so link peers keep sharing the inode.
+  const writeInPlace =
+    existingDest !== undefined && existingDest.isFile() && existingDest.nlink > 1;
+  const targetPath = writeInPlace
+    ? destination
+    : `${destination}.copy-${process.pid}-${NodeCrypto.randomUUID()}`;
+  try {
+    await NodeStreamPromises.pipeline(
+      NodeFS.createReadStream(source),
+      NodeFS.createWriteStream(targetPath, { flags: "w", mode: 0o600 }),
+      { signal: transferSignal },
+    );
+    if (!writeInPlace) {
+      await NodeFSP.rename(targetPath, destination);
+    }
+  } catch (cause) {
+    if (!writeInPlace) {
+      await NodeFSP.rm(targetPath, { force: true }).catch(() => undefined);
+    }
+    if (options?.signal?.aborted) {
+      options.signal.throwIfAborted();
+    }
+    if (timeoutController.signal.aborted) {
+      throw new DatabaseSnapshotError(
+        "db-backup-failed",
+        `Timed out copying the database snapshot after ${timeoutMs} ms.`,
+      );
+    }
+    throw cause;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function copyDatabaseFile(
+  source: string,
+  destination: string,
+  options?: {
+    readonly signal?: AbortSignal | undefined;
+    readonly cloneProbeTimeoutMs?: number | undefined;
+    readonly fullCopyTimeoutMs?: number | undefined;
+  },
+): Promise<void> {
+  const cloned = await tryCloneDatabaseFile(source, destination, {
+    signal: options?.signal,
+    timeoutMs: options?.cloneProbeTimeoutMs,
+  }).catch((cause: unknown) => {
+    if (options?.signal?.aborted) throw cause;
+    return false;
+  });
+  if (cloned) return;
+  await streamCopyDatabaseFile(source, destination, {
+    signal: options?.signal,
+    timeoutMs: options?.fullCopyTimeoutMs,
+  });
 }
 
 const GIB = 1024 ** 3;
@@ -575,7 +658,7 @@ async function statDatabaseFiles(dbPath: string): Promise<ReadonlyArray<NodeFS.S
   return stats;
 }
 
-// cp -c silently copies across volumes; require one device matching the APFS system volume's filesystem type.
+// Probe strict copy-on-write cloning (`clonefile(2)` on macOS, `--reflink=always` on Linux).
 async function backupCanClone(
   dbPath: string,
   backupRoot: string,
@@ -596,9 +679,10 @@ async function backupCanClone(
       });
       if (stat !== undefined) sources.push(stat);
     }
-    return darwinCanCloneFiles(sources, backupRoot);
+    if (!(await darwinCanCloneFiles(sources, backupRoot))) return false;
+  } else if (platform !== "linux") {
+    return false;
   }
-  if (platform !== "linux") return false;
   const timeoutMs = options?.timeoutMs ?? BACKUP_CLONE_PROBE_TIMEOUT_MS;
   const probe = NodePath.join(backupRoot, `.clone-probe-${NodeCrypto.randomUUID()}`);
   try {
@@ -606,7 +690,7 @@ async function backupCanClone(
       options?.signal?.throwIfAborted();
       const source = `${dbPath}${suffix}`;
       if (suffix !== "" && !(await pathExists(source))) continue;
-      const result = await runCp(["--reflink=always", source, `${probe}${suffix}`], {
+      const result = await runStrictCloneCommand(platform, source, `${probe}${suffix}`, {
         signal: options?.signal,
         timeoutMs,
       });
@@ -614,7 +698,7 @@ async function backupCanClone(
       if (result.timedOut) {
         throw new DatabaseSnapshotError(
           "db-backup-failed",
-          `Timed out probing reflink clone support after ${timeoutMs} ms.`,
+          `Timed out probing copy-on-write clone support after ${timeoutMs} ms.`,
         );
       }
       if (!result.ok) return false;
@@ -661,18 +745,18 @@ export interface DatabaseBackupPreconditionFailure {
   readonly neededFreeBytes?: number;
 }
 
-const DATABASE_PIN_FAILURE_CODES = [
-  "db-pin-busy",
-  "db-pin-timeout",
-  "db-pin-failed",
-  "db-pin-not-wal",
-  "db-pin-rollback-failed",
-] as const satisfies ReadonlyArray<ServerPreInstallFailureCode>;
+type DatabasePinFailureCode = Extract<ServerPreInstallFailureCode, `db-pin-${string}`>;
 
-const isDatabasePinFailureCode = (
-  value: string,
-): value is (typeof DATABASE_PIN_FAILURE_CODES)[number] =>
-  (DATABASE_PIN_FAILURE_CODES as ReadonlyArray<string>).includes(value);
+const DATABASE_PIN_FAILURE_CODE_MAP = {
+  "db-pin-busy": true,
+  "db-pin-timeout": true,
+  "db-pin-failed": true,
+  "db-pin-not-wal": true,
+  "db-pin-rollback-failed": true,
+} as const satisfies Record<DatabasePinFailureCode, true>;
+
+const isDatabasePinFailureCode = (value: string): value is DatabasePinFailureCode =>
+  Object.hasOwn(DATABASE_PIN_FAILURE_CODE_MAP, value);
 
 export function publicDatabaseBackupFailureReason(code: ServerPreInstallFailureCode): string {
   switch (code) {
@@ -693,7 +777,19 @@ export function publicDatabaseBackupFailureReason(code: ServerPreInstallFailureC
   }
 }
 
-const databaseBackupRoot = (baseDir: string) => NodePath.join(baseDir, "runtime", "db-backup");
+async function ensureWritableBackupRoot(
+  baseDir: string,
+  signal?: AbortSignal | undefined,
+): Promise<string> {
+  signal?.throwIfAborted();
+  const backupRoot = databaseBackupRoot(baseDir);
+  await NodeFSP.mkdir(backupRoot, { recursive: true, mode: 0o700 });
+  await NodeFSP.access(backupRoot, NodeFS.constants.R_OK | NodeFS.constants.X_OK);
+  const writeProbe = NodePath.join(backupRoot, `.write-probe-${NodeCrypto.randomUUID()}`);
+  await NodeFSP.mkdir(writeProbe, { mode: 0o700 });
+  await NodeFSP.rmdir(writeProbe);
+  return backupRoot;
+}
 
 type DatabaseSnapshotStrategy = "wal-pin" | "clone-only" | "full-copy";
 
@@ -715,8 +811,7 @@ async function databaseBackupSpaceBlocker(
 ): Promise<BackupSpaceCheckOutcome> {
   options?.signal?.throwIfAborted();
   const readFreeBytes = probe.readFreeBytes ?? filesystemBackupSpaceProbe.readFreeBytes;
-  const backupRoot = databaseBackupRoot(baseDir);
-  await NodeFSP.mkdir(backupRoot, { recursive: true, mode: 0o700 });
+  const backupRoot = await ensureWritableBackupRoot(baseDir, options?.signal);
   if (await isNoCopyOnWrite(dbPath)) await markNoCopyOnWrite(backupRoot);
   if (options?.cleanAbandonedStaging !== false) {
     await removeAbandonedBackupCopies(backupRoot);
@@ -747,7 +842,7 @@ async function databaseBackupSpaceBlocker(
     avoids = wal || canClone;
     strategy = wal ? "wal-pin" : "clone-only";
   }
-  const needed = avoids ? clonedBytes : fullCopyBytes;
+  const needed = avoids ? Math.min(fullCopyBytes, clonedBytes) : fullCopyBytes;
   if (free >= needed) {
     return { status: "ok", strategy: avoids ? strategy : "full-copy" };
   }
@@ -830,6 +925,7 @@ export async function checkDatabaseBackupPrecondition(
 
   if (wal) {
     const probeId = `precondition-${NodeCrypto.randomUUID()}`;
+    let pinFailure: DatabaseBackupPreconditionFailure | undefined;
     try {
       await startDatabasePin(
         probeId,
@@ -838,27 +934,38 @@ export async function checkDatabaseBackupPrecondition(
         options.signal ?? new AbortController().signal,
         options.walPinStartTimeoutMs ?? WAL_PIN_START_TIMEOUT_MS,
       );
-      return undefined;
     } catch (cause) {
-      if (options.signal?.aborted) throw cause;
+      if (options.signal?.aborted) {
+        await killDatabasePin(probeId).catch(() => undefined);
+        throw cause;
+      }
       const code: ServerPreInstallFailureCode =
         cause instanceof DatabaseSnapshotError && isDatabasePinFailureCode(cause.reason)
           ? cause.reason
           : "db-pin-failed";
       const diagnostic = cause instanceof Error ? cause.message : String(cause);
-      return {
+      pinFailure = {
         code,
         reason: publicDatabaseBackupFailureReason(code),
         diagnostic,
       };
-    } finally {
-      await releaseDatabasePin(probeId).catch(() => undefined);
     }
+    const release = await releaseDatabasePin(probeId).catch((cause: unknown) => ({
+      clean: false,
+      diagnostic: cause instanceof Error ? cause.message : String(cause),
+    }));
+    if (pinFailure !== undefined) return pinFailure;
+    if (!release.clean) {
+      return {
+        code: "db-pin-failed",
+        reason: publicDatabaseBackupFailureReason("db-pin-failed"),
+        ...(release.diagnostic === undefined ? {} : { diagnostic: release.diagnostic }),
+      };
+    }
+    return undefined;
   }
 
   try {
-    const backupRoot = databaseBackupRoot(baseDir);
-    await NodeFSP.access(backupRoot, NodeFS.constants.W_OK);
     for (const suffix of DB_FILE_SUFFIXES) {
       const source = `${dbPath}${suffix}`;
       if (suffix !== "" && !(await pathExists(source))) continue;
@@ -888,9 +995,7 @@ export async function readDatabaseBackupCondition(
     return files.reduce((total, file) => total + file.size, 0);
   })().catch(() => null);
   const freeBytes = await (async () => {
-    const backupRoot = databaseBackupRoot(baseDir);
-    await NodeFSP.mkdir(backupRoot, { recursive: true, mode: 0o700 });
-    await NodeFSP.access(backupRoot, NodeFS.constants.R_OK | NodeFS.constants.X_OK);
+    const backupRoot = await ensureWritableBackupRoot(baseDir);
     const bytes = await readFreeBytes(backupRoot);
     return Number.isFinite(bytes) ? Math.max(0, Math.floor(bytes)) : null;
   })().catch(() => null);
@@ -919,7 +1024,19 @@ class DatabaseSnapshotError extends Error {
   }
 }
 
-const dbPins = new Map<string, NodeChildProcess.ChildProcess>();
+interface ActiveDatabasePin {
+  readonly process: NodeChildProcess.ChildProcess;
+  releasing: boolean;
+  closed: boolean;
+  releasedAck: boolean;
+  postPinOutput: string;
+  prematureExit:
+    | { readonly code: number | null; readonly signal: NodeJS.Signals | null }
+    | undefined;
+  stdinError: Error | undefined;
+}
+
+const dbPins = new Map<string, ActiveDatabasePin>();
 
 // Closing any descriptor on dbPath inside a live server process releases its POSIX fcntl SQLite
 // locks; inspect the 20-byte header in the helper subprocess instead.
@@ -1028,6 +1145,12 @@ function startDatabasePin(
     const helper = NodeChildProcess.spawn(process.execPath, walPinArguments(dbPath, waitMs), {
       stdio: ["pipe", "pipe", "pipe"],
     });
+    let activePin: ActiveDatabasePin | undefined;
+    let stdinError: Error | undefined;
+    helper.stdin.on("error", (error) => {
+      stdinError = error;
+      if (activePin !== undefined) activePin.stdinError ??= error;
+    });
     const stdoutDecoder = new NodeStringDecoder.StringDecoder("utf8");
     const stderrDecoder = new NodeStringDecoder.StringDecoder("utf8");
     let settled = false;
@@ -1065,6 +1188,22 @@ function startDatabasePin(
     );
     signal.addEventListener("abort", onAbort, { once: true });
     helper.stdout.on("data", (chunk: Buffer) => {
+      if (settled) {
+        if (
+          activePin !== undefined &&
+          !activePin.releasedAck &&
+          activePin.postPinOutput.length < 256
+        ) {
+          const remaining = Math.max(1, (256 - activePin.postPinOutput.length) * 4);
+          activePin.postPinOutput += stdoutDecoder.write(
+            chunk.byteLength > remaining ? chunk.subarray(0, remaining) : chunk,
+          );
+          if (activePin.postPinOutput.split("\n").includes(WAL_PIN_RELEASED)) {
+            activePin.releasedAck = true;
+          }
+        }
+        return;
+      }
       const remainingBytes = Math.max(1, (WAL_PIN_STDOUT_MAX_CHARS + 1 - output.length) * 4);
       output += stdoutDecoder.write(
         chunk.byteLength > remainingBytes ? chunk.subarray(0, remainingBytes) : chunk,
@@ -1097,7 +1236,25 @@ function startDatabasePin(
         );
       }
       if (!finish()) return;
-      dbPins.set(updateId, helper);
+      const remainder = output.slice(lineEnd + 1, lineEnd + 257);
+      const pinState: ActiveDatabasePin = {
+        process: helper,
+        releasing: false,
+        closed,
+        releasedAck: remainder.split("\n").includes(WAL_PIN_RELEASED),
+        postPinOutput: remainder,
+        prematureExit: pinHasExited(helper)
+          ? { code: helper.exitCode, signal: helper.signalCode }
+          : undefined,
+        stdinError,
+      };
+      activePin = pinState;
+      helper.once("exit", (code, exitSignal) => {
+        if (!pinState.releasing) {
+          pinState.prematureExit ??= { code, signal: exitSignal };
+        }
+      });
+      dbPins.set(updateId, pinState);
       resolve(record);
     });
     helper.once("error", (cause) => {
@@ -1107,6 +1264,18 @@ function startDatabasePin(
     // close, not exit: a refusal printed just before exiting is still unread at exit.
     helper.once("close", (code, exitSignal) => {
       closed = true;
+      if (activePin !== undefined) {
+        activePin.closed = true;
+        if (!activePin.releasedAck && activePin.postPinOutput.length < 256) {
+          activePin.postPinOutput += stdoutDecoder.end();
+          if (activePin.postPinOutput.split("\n").includes(WAL_PIN_RELEASED)) {
+            activePin.releasedAck = true;
+          }
+        }
+        if (!activePin.releasing) {
+          activePin.prematureExit ??= { code, signal: exitSignal };
+        }
+      }
       stderrTail = sliceCodeUnitTail(stderrTail + stderrDecoder.end(), WAL_PIN_STDERR_TAIL_CHARS);
       const stderr = stderrTail.trim();
       refuse(
@@ -1132,28 +1301,64 @@ const pinHasExited = (helper: NodeChildProcess.ChildProcess) =>
   helper.exitCode !== null || helper.signalCode !== null;
 
 // Keeps whatever the trial wrote: the update committed, or nobody may roll the database back.
-async function releaseDatabasePin(updateId: string): Promise<void> {
-  const helper = dbPins.get(updateId);
-  if (helper === undefined) return;
+async function releaseDatabasePin(
+  updateId: string,
+): Promise<{ readonly clean: boolean; readonly diagnostic?: string }> {
+  const active = dbPins.get(updateId);
+  if (active === undefined) return { clean: true };
   dbPins.delete(updateId);
-  if (pinHasExited(helper)) return;
-  await new Promise<void>((resolve) => {
+  const helper = active.process;
+  if (active.prematureExit !== undefined || active.closed || pinHasExited(helper)) {
+    const status = active.prematureExit ?? { code: helper.exitCode, signal: helper.signalCode };
+    return {
+      clean: false,
+      diagnostic: `The WAL pin exited prematurely (${String(status.code ?? status.signal)}) before release.`,
+    };
+  }
+  active.releasing = true;
+  return await new Promise((resolve) => {
+    let settled = false;
+    const finish = (clean: boolean, diagnostic?: string) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolve(diagnostic === undefined ? { clean } : { clean, diagnostic });
+    };
     const timer = setTimeout(() => {
       helper.kill("SIGKILL");
-      resolve();
+      finish(false, `Timed out releasing the WAL pin after ${WAL_PIN_RELEASE_TIMEOUT_MS} ms.`);
     }, WAL_PIN_RELEASE_TIMEOUT_MS);
-    helper.once("exit", () => {
-      clearTimeout(timer);
-      resolve();
-    });
-    helper.stdin?.end(`${WAL_PIN_RELEASE}\n`);
+    const onClose = (code: number | null, exitSignal: NodeJS.Signals | null) => {
+      const clean =
+        active.releasedAck && code === 0 && exitSignal === null && active.stdinError === undefined;
+      finish(
+        clean,
+        clean
+          ? undefined
+          : `The WAL pin failed during release (${String(active.stdinError?.message ?? code ?? exitSignal ?? "unacknowledged")}).`,
+      );
+    };
+    helper.once("close", onClose);
+    if (active.closed) {
+      onClose(helper.exitCode, helper.signalCode);
+      return;
+    }
+    try {
+      helper.stdin?.end(`${WAL_PIN_RELEASE}\n`);
+    } catch (cause) {
+      const detail = cause instanceof Error ? cause.message : String(cause);
+      helper.kill("SIGKILL");
+      finish(false, `Could not write release to the WAL pin: ${detail}`);
+    }
   });
 }
 
 async function killDatabasePin(updateId: string): Promise<void> {
-  const helper = dbPins.get(updateId);
-  if (helper === undefined) return;
+  const active = dbPins.get(updateId);
+  if (active === undefined) return;
   dbPins.delete(updateId);
+  active.releasing = true;
+  const helper = active.process;
   if (pinHasExited(helper)) return;
   await new Promise<void>((resolve) => {
     helper.once("exit", () => resolve());
@@ -1222,10 +1427,11 @@ async function backupDatabaseOnce(
     readonly signal: AbortSignal;
     readonly pinWaitMs: number;
     readonly pinStartTimeoutMs?: number;
-    readonly headerInspectTimeoutMs?: number;
-    readonly cloneProbeTimeoutMs?: number;
-    readonly backupSpaceProbe?: Partial<BackupSpaceProbe>;
-    readonly approvedStrategy?: DatabaseSnapshotStrategy;
+    readonly headerInspectTimeoutMs?: number | undefined;
+    readonly cloneProbeTimeoutMs?: number | undefined;
+    readonly fullCopyTimeoutMs?: number | undefined;
+    readonly backupSpaceProbe?: Partial<BackupSpaceProbe> | undefined;
+    readonly approvedStrategy?: DatabaseSnapshotStrategy | undefined;
   },
 ): Promise<"not-needed" | "kept" | "pinned" | "copied"> {
   const { signal } = options;
@@ -1234,7 +1440,9 @@ async function backupDatabaseOnce(
   if (await pathExists(backupDir)) {
     const record = await readWalPinRecord(backupDir);
     if (record === undefined || dbPins.has(pending.id)) return "kept";
-    // The launcher restarted mid-trial and lost its pin: undo that trial, then pin again.
+    // The launcher restarted mid-trial and lost its pin: mark restore pending before undoing so a
+    // failed undo retains durable recovery state instead of discarding the pin record.
+    await markDatabaseRestorePending(backupDir, pending.dbPath);
     await undoPinnedTrial(pending.dbPath, record);
     await NodeFSP.rm(backupDir, { recursive: true, force: true });
   }
@@ -1319,13 +1527,16 @@ async function backupDatabaseOnce(
               throw new DatabaseSnapshotError("db-backup-space", fullCopySpace.reason);
             }
             copyStrategy = "full-copy";
-            signal.throwIfAborted();
-            await NodeFSP.copyFile(source, destination);
+            await streamCopyDatabaseFile(source, destination, {
+              signal,
+              timeoutMs: options.fullCopyTimeoutMs,
+            });
           }
         } else {
           await copyDatabaseFile(source, destination, {
             signal,
-            timeoutMs: options.cloneProbeTimeoutMs,
+            cloneProbeTimeoutMs: options.cloneProbeTimeoutMs,
+            fullCopyTimeoutMs: options.fullCopyTimeoutMs,
           });
         }
         await syncFile(destination);
@@ -1344,21 +1555,46 @@ async function backupDatabaseOnce(
 const restoreMarkerPath = (baseDir: string, updateId: string) =>
   NodePath.join(databaseBackupDir(baseDir, updateId), RESTORE_MARKER);
 
-const databaseRestorePending = (baseDir: string, pending: PendingServiceUpdate) =>
-  pathExists(restoreMarkerPath(baseDir, pending.id));
+async function readPendingDatabaseRestore(
+  baseDir: string,
+  updateId: string,
+): Promise<{ readonly pending: true; readonly dbPath?: string } | { readonly pending: false }> {
+  const markerPath = restoreMarkerPath(baseDir, updateId);
+  if (!(await pathExists(markerPath))) return { pending: false };
+  try {
+    const parsed: unknown = JSON.parse(await NodeFSP.readFile(markerPath, "utf8"));
+    const dbPath =
+      typeof parsed === "object" &&
+      parsed !== null &&
+      "dbPath" in parsed &&
+      typeof parsed.dbPath === "string" &&
+      NodePath.isAbsolute(parsed.dbPath)
+        ? parsed.dbPath
+        : undefined;
+    return dbPath === undefined ? { pending: true } : { pending: true, dbPath };
+  } catch {
+    return { pending: true };
+  }
+}
 
 // Mark before live writes so recovery cannot boot a partial restore.
-async function markDatabaseRestorePending(backupDir: string): Promise<void> {
+async function markDatabaseRestorePending(backupDir: string, dbPath: string): Promise<void> {
   const markerPath = NodePath.join(backupDir, RESTORE_MARKER);
-  if (!(await pathExists(markerPath))) {
-    const handle = await NodeFSP.open(markerPath, "wx", 0o600);
-    try {
-      await handle.sync();
-    } finally {
-      await handle.close();
-    }
-    await syncDirectory(backupDir);
+  const payload = `${JSON.stringify({ dbPath })}\n`;
+  if (await pathExists(markerPath)) {
+    const existing = await NodeFSP.readFile(markerPath, "utf8").catch(() => "");
+    if (existing.trim() !== "") return;
+    await replaceFileDurably(markerPath, payload);
+    return;
   }
+  const handle = await NodeFSP.open(markerPath, "wx", 0o600);
+  try {
+    await handle.writeFile(payload);
+    await handle.sync();
+  } finally {
+    await handle.close();
+  }
+  await syncDirectory(backupDir);
 }
 
 // Resolve symlink targets even if a crashed cp -c left the final target missing.
@@ -1387,11 +1623,15 @@ async function restoreTarget(path: string): Promise<string> {
 async function restoreDatabaseBackup(
   baseDir: string,
   pending: PendingServiceUpdate,
+  options?: {
+    readonly cloneProbeTimeoutMs?: number | undefined;
+    readonly fullCopyTimeoutMs?: number | undefined;
+  },
 ): Promise<void> {
   const backupDir = databaseBackupDir(baseDir, pending.id);
   if (!(await pathExists(backupDir))) return;
 
-  await markDatabaseRestorePending(backupDir);
+  await markDatabaseRestorePending(backupDir, pending.dbPath);
   const pinRecord = await readWalPinRecord(backupDir);
   if (pinRecord !== undefined) {
     await killDatabasePin(pending.id);
@@ -1410,7 +1650,10 @@ async function restoreDatabaseBackup(
     if (await pathExists(source)) {
       // Restore into the symlink target; cloning would replace the link.
       const target = await restoreTarget(livePath);
-      await copyDatabaseFile(source, target);
+      await copyDatabaseFile(source, target, {
+        cloneProbeTimeoutMs: options?.cloneProbeTimeoutMs,
+        fullCopyTimeoutMs: options?.fullCopyTimeoutMs,
+      });
       await syncFile(target);
       directories.add(NodePath.dirname(target));
     } else {
@@ -1683,6 +1926,7 @@ export class Launcher {
   readonly #walPinStartTimeoutMs: number;
   readonly #walPinHeaderInspectTimeoutMs: number;
   readonly #cloneProbeTimeoutMs: number;
+  readonly #fullCopyTimeoutMs: number;
   #approvedSnapshot:
     | { readonly updateId: string; readonly strategy: DatabaseSnapshotStrategy }
     | undefined;
@@ -1706,6 +1950,7 @@ export class Launcher {
       readonly walPinStartTimeoutMs?: number;
       readonly walPinHeaderInspectTimeoutMs?: number;
       readonly cloneProbeTimeoutMs?: number;
+      readonly fullCopyTimeoutMs?: number;
     } = {},
   ) {
     this.#launcherVersion =
@@ -1729,6 +1974,7 @@ export class Launcher {
     this.#walPinHeaderInspectTimeoutMs =
       options.walPinHeaderInspectTimeoutMs ?? WAL_PIN_HEADER_INSPECT_TIMEOUT_MS;
     this.#cloneProbeTimeoutMs = options.cloneProbeTimeoutMs ?? BACKUP_CLONE_PROBE_TIMEOUT_MS;
+    this.#fullCopyTimeoutMs = options.fullCopyTimeoutMs ?? BACKUP_FULL_COPY_TIMEOUT_MS;
     this.#statePath = NodePath.join(baseDir, "runtime", SERVICE_STATE_FILE);
     this.#state = state;
   }
@@ -1861,10 +2107,17 @@ export class Launcher {
   }
 
   async #serviceStartDiskSpaceBlocker(): Promise<string | undefined> {
+    const restoreState =
+      this.#state.update === undefined
+        ? { pending: false as const }
+        : await readPendingDatabaseRestore(this.#baseDir, this.#state.update.id).catch(() => ({
+            pending: false as const,
+          }));
     const databasePath =
       this.#state.update?.status === "pending"
         ? this.#state.update.dbPath
-        : NodePath.join(this.#baseDir, "userdata", "statev2.sqlite");
+        : ((restoreState.pending ? restoreState.dbPath : undefined) ??
+          NodePath.join(this.#baseDir, "userdata", "statev2.sqlite"));
     const resolvedDatabasePath = await restoreTarget(databasePath).catch(() => databasePath);
     const freeBytes = async (directory: string): Promise<number> => {
       try {
@@ -1967,7 +2220,30 @@ export class Launcher {
   /** Runs the service from the recorded state, whose update may still be pending after a restart. */
   async #resume(): Promise<void> {
     const update = this.#state.update;
+    const restoreState =
+      update === undefined
+        ? { pending: false as const }
+        : await readPendingDatabaseRestore(this.#baseDir, update.id);
     if (update?.status !== "pending") {
+      if (update !== undefined && restoreState.pending) {
+        if (await this.#deferForDiskSpace(() => this.#resume())) return;
+        const pendingRestore: PendingServiceUpdate = {
+          id: update.id,
+          fromVersion: update.fromVersion,
+          targetVersion: update.targetVersion,
+          dbPath: restoreState.dbPath ?? NodePath.join(this.#baseDir, "userdata", "statev2.sqlite"),
+          status: "pending",
+        };
+        try {
+          await restoreDatabaseBackup(this.#baseDir, pendingRestore, {
+            cloneProbeTimeoutMs: this.#cloneProbeTimeoutMs,
+            fullCopyTimeoutMs: this.#fullCopyTimeoutMs,
+          });
+        } catch (cause) {
+          await this.#failUnsafeRollback(pendingRestore, cause);
+          return;
+        }
+      }
       if (update !== undefined) {
         await discardDatabaseBackup(this.#baseDir, update.id).catch(() => undefined);
       }
@@ -1978,7 +2254,7 @@ export class Launcher {
       }
       return;
     }
-    if (await databaseRestorePending(this.#baseDir, update)) {
+    if (restoreState.pending) {
       await this.#returnToPrevious(update, "failed", "rollback-interrupted");
       return;
     }
@@ -2000,6 +2276,7 @@ export class Launcher {
         pinStartTimeoutMs: this.#walPinStartTimeoutMs,
         headerInspectTimeoutMs: this.#walPinHeaderInspectTimeoutMs,
         cloneProbeTimeoutMs: this.#cloneProbeTimeoutMs,
+        fullCopyTimeoutMs: this.#fullCopyTimeoutMs,
         ...(this.#backupSpaceProbe === undefined
           ? {}
           : { backupSpaceProbe: this.#backupSpaceProbe }),
@@ -2013,6 +2290,10 @@ export class Launcher {
     } catch (cause) {
       // A stop aborts the snapshot and leaves the update pending for the next start.
       if (this.#stopRequested) return;
+      if ((await readPendingDatabaseRestore(this.#baseDir, pending.id)).pending) {
+        await this.#failUnsafeRollback(pending, cause);
+        return;
+      }
       const reason = cause instanceof DatabaseSnapshotError ? cause.reason : "db-backup-failed";
       const detail = cause instanceof Error ? cause.message : String(cause);
       this.#log(
@@ -2325,6 +2606,8 @@ export class Launcher {
         // launcher at the service's next start instead.
         this.#lockPath !== undefined ||
         this.#state.update?.status === "pending" ||
+        (this.#state.update !== undefined &&
+          (await readPendingDatabaseRestore(this.#baseDir, this.#state.update.id)).pending) ||
         compareExactServiceVersions(target, own) <= 0 ||
         !(await runtimeExists(this.#baseDir, target))
       ) {
@@ -2557,6 +2840,31 @@ export class Launcher {
     else await this.#startChild(this.#state.activeVersion, "active", update);
   }
 
+  async #failUnsafeRollback(pending: PendingServiceUpdate, cause: unknown): Promise<never> {
+    const finalReason = cause instanceof DatabaseSnapshotError ? cause.reason : "db-restore-failed";
+    const detail = cause instanceof Error ? cause.message : String(cause);
+    const outcome = terminalUpdate({ pending, status: "failed", reason: finalReason });
+    if (
+      this.#state.activeVersion !== pending.fromVersion ||
+      this.#state.update?.id !== outcome.id ||
+      this.#state.update.status !== outcome.status ||
+      this.#state.update.reason !== outcome.reason
+    ) {
+      await this.#selectState({
+        ...this.#state,
+        activeVersion: pending.fromVersion,
+        update: outcome,
+      });
+    }
+    await this.#repointServiceUnit(pending.fromVersion);
+    this.#log(
+      `[service-launcher] Database rollback for update ${pending.id} failed (${finalReason}): ${detail} Keeping recovery state; refusing to start until the database is restored.\n`,
+    );
+    throw cause instanceof Error
+      ? cause
+      : new Error(`Database rollback for update ${pending.id} failed (${finalReason}): ${detail}`);
+  }
+
   async #returnToPrevious(
     pending: PendingServiceUpdate,
     status: "rolled-back" | "failed",
@@ -2574,21 +2882,18 @@ export class Launcher {
       )
     )
       return;
-    let finalStatus = status;
-    let finalReason = reason;
     if (!options?.skipRestore) {
       try {
-        await restoreDatabaseBackup(this.#baseDir, pending);
+        await restoreDatabaseBackup(this.#baseDir, pending, {
+          cloneProbeTimeoutMs: this.#cloneProbeTimeoutMs,
+          fullCopyTimeoutMs: this.#fullCopyTimeoutMs,
+        });
       } catch (cause) {
-        if (!(cause instanceof DatabaseSnapshotError)) throw cause;
-        finalStatus = "failed";
-        finalReason = cause.reason;
-        this.#log(
-          `[service-launcher] Database rollback for update ${pending.id} failed (${cause.reason}): ${cause.message} Restarting the current version.\n`,
-        );
+        await this.#failUnsafeRollback(pending, cause);
+        return;
       }
     }
-    const outcome = terminalUpdate({ pending, status: finalStatus, reason: finalReason });
+    const outcome = terminalUpdate({ pending, status, reason });
     const next: ServiceState = {
       ...this.#state,
       activeVersion: pending.fromVersion,

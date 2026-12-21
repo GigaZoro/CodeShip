@@ -6,6 +6,8 @@ import * as NodeFS from "node:fs";
 // @effect-diagnostics-next-line nodeBuiltinImport:off - models the service manager reading disk through the launcher's Promise callback.
 import * as NodeFSP from "node:fs/promises";
 import * as NodeSqlite from "node:sqlite";
+// @effect-diagnostics-next-line nodeBuiltinImport:off - feeds deterministic chunked readable streams to full-copy cancellation tests.
+import * as NodeStream from "node:stream";
 
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import type * as Scope from "effect/Scope";
@@ -56,6 +58,10 @@ const spawnedChildren = vi.hoisted((): Array<NodeChildProcess.ChildProcess> => [
 const spawnListeners = vi.hoisted(() => new Set<(child: NodeChildProcess.ChildProcess) => void>());
 
 const failRm = vi.hoisted(() => ({ path: undefined as string | undefined }));
+const failMkdirUnder = vi.hoisted(() => ({ dir: undefined as string | undefined }));
+const createReadStreamHook = vi.hoisted(() => ({
+  current: undefined as ((source: string) => NodeJS.ReadableStream | undefined) | undefined,
+}));
 
 const slowRm = vi.hoisted(() => ({
   path: undefined as string | undefined,
@@ -63,8 +69,31 @@ const slowRm = vi.hoisted(() => ({
   wait: undefined as Promise<void> | undefined,
 }));
 
+vi.mock("node:fs", async (importOriginal) => {
+  const actual = await importOriginal<typeof NodeFS>();
+  const createReadStream: typeof actual.createReadStream = (path, options) => {
+    const hooked = createReadStreamHook.current?.(String(path));
+    if (hooked !== undefined) return hooked as NodeFS.ReadStream;
+    return actual.createReadStream(path, options as Parameters<typeof actual.createReadStream>[1]);
+  };
+  return { ...actual, createReadStream };
+});
+
 vi.mock("node:fs/promises", async (importOriginal) => {
   const actual = await importOriginal<typeof NodeFSP>();
+  const mkdir = ((...args: Parameters<typeof actual.mkdir>) => {
+    const [target] = args;
+    const dir = failMkdirUnder.dir;
+    const targetText = String(target);
+    if (
+      dir !== undefined &&
+      targetText !== dir &&
+      (targetText.startsWith(`${dir}/`) || targetText.startsWith(`${dir}\\`))
+    ) {
+      return Promise.reject(Object.assign(new Error("EACCES"), { code: "EACCES" }));
+    }
+    return actual.mkdir(...args);
+  }) as typeof actual.mkdir;
   const rm: typeof actual.rm = async (path, options) => {
     if (path === slowRm.path) {
       slowRm.started?.();
@@ -74,7 +103,7 @@ vi.mock("node:fs/promises", async (importOriginal) => {
       ? Promise.reject(Object.assign(new Error("EACCES"), { code: "EACCES" }))
       : actual.rm(path, options);
   };
-  return { ...actual, rm };
+  return { ...actual, mkdir, rm };
 });
 
 const walPinScript = vi.hoisted(() => ({ current: undefined as string | undefined }));
@@ -90,7 +119,11 @@ vi.mock("node:child_process", async (importOriginal) => {
   const actual = await importOriginal<typeof NodeChildProcess>();
   const execFile = (...args: Parameters<typeof actual.execFile>) => {
     const [command, argv] = args;
-    if (command === "cp" && cpExecHandler.current !== undefined && Array.isArray(argv)) {
+    if (
+      cpExecHandler.current !== undefined &&
+      Array.isArray(argv) &&
+      (command === "cp" || (argv.includes("__wal-pin") && argv.includes("--clone-file")))
+    ) {
       const script = cpExecHandler.current(argv);
       if (script !== undefined) {
         const nextArgs = [...args] as Parameters<typeof actual.execFile>;
@@ -125,7 +158,8 @@ vi.mock("node:child_process", async (importOriginal) => {
       walPinScript.current !== undefined &&
       Array.isArray(argv) &&
       argv.includes("__wal-pin") &&
-      !argv.includes("--inspect-header")
+      !argv.includes("--inspect-header") &&
+      !argv.includes("--clone-file")
         ? actual.spawn(process.execPath, ["-e", walPinScript.current], options ?? {})
         : actual.spawn(...args);
     spawnedChildren.push(child);
@@ -2420,7 +2454,7 @@ if (context.update?.status === "pending") {
   );
 
   fakeRuntimeEach(["during-trial", "mid-trial-restart"] as const)(
-    "records db-pin-rollback-failed and keeps the WAL when a pinned trial cannot be rolled back (%s)",
+    "records db-pin-rollback-failed, retains recovery state, and refuses to boot until restored (%s)",
     (phase) =>
       Effect.gen(function* () {
         const fs = yield* FileSystem.FileSystem;
@@ -2431,6 +2465,7 @@ if (context.update?.status === "pending") {
         const statePath = path.join(root, "runtime", "service-state.json");
         const databasePath = path.join(root, "userdata", "state.sqlite");
         const trialMarker = path.join(root, "trial-started");
+        const activeBootAfterFailureMarker = path.join(root, "active-booted-after-failure");
         const logPath = path.join(root, "launcher.log");
         yield* fs.makeDirectory(path.dirname(databasePath), { recursive: true });
         const seed = new NodeSqlite.DatabaseSync(databasePath);
@@ -2438,7 +2473,12 @@ if (context.update?.status === "pending") {
         seed.close();
         const logFd = NodeFS.openSync(logPath, "a");
         yield* Effect.addFinalizer(() => Effect.sync(() => NodeFS.closeSync(logFd)));
-        const encoded = JSON.stringify({ root, databasePath, trialMarker });
+        const encoded = JSON.stringify({
+          root,
+          databasePath,
+          trialMarker,
+          activeBootAfterFailureMarker,
+        });
         const childSource = `
 import { readFileSync, utimesSync, writeFileSync } from "node:fs";
 import { DatabaseSync } from "node:sqlite";
@@ -2459,6 +2499,7 @@ if (context.update?.status === "pending") {
   process.send({ type: "request-update", targetVersion: "1.1.0", dbPath: paths.databasePath });
   setInterval(() => {}, 1_000);
 } else {
+  writeFileSync(paths.activeBootAfterFailureMarker, JSON.stringify(context.update));
   process.exit(0);
 }
 `;
@@ -2505,22 +2546,66 @@ if (context.update?.status === "pending") {
           yield* Effect.promise(() => readServiceState(statePath)),
           { output: logFd },
         );
-        yield* Effect.promise(() =>
+        const failure = yield* Effect.promise(() =>
           launcher.run().then(
-            () => Promise.reject(new Error("launcher unexpectedly completed")),
-            () => Promise.resolve(),
+            () => new Error("launcher unexpectedly completed"),
+            (cause: unknown) => (cause instanceof Error ? cause : new Error(String(cause))),
           ),
         );
+        assert.include(failure.message, "The database file changed during the update trial");
 
         const state = yield* Effect.promise(() => readServiceState(statePath));
         assert.deepInclude(state.update, { status: "failed", reason: "db-pin-rollback-failed" });
         assert.equal(state.activeVersion, "1.0.0");
         assert.equal(yield* fs.exists(trialMarker), phase === "during-trial");
+        assert.isFalse(yield* fs.exists(activeBootAfterFailureMarker));
         assert.isTrue(yield* fs.exists(`${databasePath}-wal`));
-        assert.deepEqual(yield* fs.readDirectory(path.join(root, "runtime", "db-backup")), []);
+        const updateId = state.update?.id;
+        assert.isDefined(updateId);
+        const backupDir = path.join(root, "runtime", "db-backup", updateId);
+        assert.isTrue(yield* fs.exists(path.join(backupDir, "wal-pin.json")));
+        assert.isTrue(yield* fs.exists(path.join(backupDir, ".restore-pending")));
         const log = yield* fs.readFileString(logPath);
         assert.include(log, "(db-pin-rollback-failed)");
-        assert.include(log, "The database file changed during the update trial");
+        assert.include(log, "Keeping recovery state; refusing to start");
+
+        // A restarted launcher still refuses to boot 1.0.0 while the unverified recovery marker remains.
+        const secondLauncher = new Launcher(
+          root,
+          yield* Effect.promise(() => readServiceState(statePath)),
+          { output: logFd },
+        );
+        const secondFailure = yield* Effect.promise(() =>
+          secondLauncher.run().then(
+            () => new Error("second launcher unexpectedly completed"),
+            (cause: unknown) => (cause instanceof Error ? cause : new Error(String(cause))),
+          ),
+        );
+        assert.include(secondFailure.message, "The database file changed during the update trial");
+        assert.isFalse(yield* fs.exists(activeBootAfterFailureMarker));
+        assert.isTrue(yield* fs.exists(path.join(backupDir, "wal-pin.json")));
+        assert.isTrue(yield* fs.exists(path.join(backupDir, ".restore-pending")));
+
+        // Once the main database metadata matches the pin record again, recovery finishes rollback and boots 1.0.0.
+        const currentStat = yield* Effect.promise(() => NodeFSP.stat(databasePath));
+        yield* fs.writeFileString(
+          path.join(backupDir, "wal-pin.json"),
+          JSON.stringify({ size: currentStat.size, mtimeMs: currentStat.mtimeMs }),
+        );
+        const thirdLauncher = new Launcher(
+          root,
+          yield* Effect.promise(() => readServiceState(statePath)),
+          { output: logFd },
+        );
+        yield* Effect.promise(() =>
+          thirdLauncher.run().then(
+            () => Promise.reject(new Error("third launcher unexpectedly completed")),
+            () => Promise.resolve(),
+          ),
+        );
+        assert.isTrue(yield* fs.exists(activeBootAfterFailureMarker));
+        assert.isFalse(yield* fs.exists(`${databasePath}-wal`));
+        assert.deepEqual(yield* fs.readDirectory(path.join(root, "runtime", "db-backup")), []);
       }),
   );
 
@@ -3446,7 +3531,9 @@ if (context.update?.status === "pending") {
             walHeaderInspectHandler.calls = 0;
             walHeaderInspectHandler.current = (callIndex) =>
               callIndex === 1
-                ? undefined
+                ? scenario === "timeout"
+                  ? 'process.stdout.write("wal\\n");'
+                  : undefined
                 : scenario === "timeout"
                   ? "setInterval(() => {}, 1_000);"
                   : 'process.stdout.write("non-wal\\n");';
@@ -3467,6 +3554,12 @@ if (context.update?.status === "pending") {
   writeFileSync(${JSON.stringify(trialMarker)}, "started");
   process.exit(1);
 } else if (context.update === undefined) {
+  process.on("message", (message) => {
+    if (message?.type === "update-rejected") {
+      console.error("Unexpected update-rejected:", JSON.stringify(message));
+      process.exit(2);
+    }
+  });
   process.send({ type: "request-update", targetVersion: "1.1.0", dbPath: ${JSON.stringify(databasePath)} });
   setInterval(() => {}, 1_000);
 } else {
@@ -3643,7 +3736,7 @@ if (context.update?.status === "pending") {
           }),
         );
         assert.equal(timedOut?.code, "db-backup-failed");
-        assert.include(timedOut?.diagnostic ?? "", "Timed out probing reflink clone support");
+        assert.include(timedOut?.diagnostic ?? "", "Timed out probing copy-on-write clone support");
         assert.deepEqual(yield* fs.readDirectory(backupRoot), []);
 
         // 2. Stopping the launcher cancels an in-flight post-stop clone probe without hanging or leaking probe files.
@@ -3773,6 +3866,384 @@ if (context.update?.status === "pending") {
         assert.notInclude(failure?.reason ?? "", "exceeded");
         assert.notInclude(failure?.reason ?? "", "at ");
         assert.notInclude(failure?.reason ?? "", "Node.js");
+      }),
+  );
+
+  it.effect(
+    "rejects unwritable backup directories across WAL preflight, space checks, and recovery probes",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const root = yield* fs.makeTempDirectoryScoped({
+          prefix: "t3-service-launcher-unwritable-backup-",
+        });
+        const databasePath = path.join(root, "userdata", "state.sqlite");
+        const backupRoot = path.join(root, "runtime", "db-backup");
+        yield* fs.makeDirectory(path.dirname(databasePath), { recursive: true });
+        yield* fs.makeDirectory(backupRoot, { recursive: true });
+        const db = new NodeSqlite.DatabaseSync(databasePath);
+        db.exec("PRAGMA journal_mode = WAL; CREATE TABLE t (x); INSERT INTO t VALUES (1);");
+        db.close();
+
+        yield* Effect.acquireRelease(
+          Effect.sync(() => {
+            failMkdirUnder.dir = backupRoot;
+          }),
+          () =>
+            Effect.sync(() => {
+              failMkdirUnder.dir = undefined;
+            }),
+        );
+
+        const walPreflight = yield* Effect.promise(() =>
+          checkDatabaseBackupPrecondition(root, databasePath, {
+            backupSpaceProbe: { readFreeBytes: () => Promise.resolve(8 * 1024 ** 3) },
+          }),
+        );
+        assert.equal(walPreflight?.code, "db-backup-failed");
+
+        const blockerError = yield* Effect.promise(() =>
+          databaseBackupBlocker(root, databasePath, {
+            readFreeBytes: () => Promise.resolve(8 * 1024 ** 3),
+          }).then(
+            () => undefined,
+            (cause: unknown) => (cause as NodeJS.ErrnoException).code,
+          ),
+        );
+        assert.equal(blockerError, "EACCES");
+
+        const unwritableCondition = yield* Effect.promise(() =>
+          readDatabaseBackupCondition(root, databasePath, {
+            readFreeBytes: () => Promise.resolve(8 * 1024 ** 3),
+          }),
+        );
+        assert.isNotNull(unwritableCondition.dbSizeBytes);
+        assert.isNull(unwritableCondition.freeBytes);
+
+        failMkdirUnder.dir = undefined;
+        const writableCondition = yield* Effect.promise(() =>
+          readDatabaseBackupCondition(root, databasePath, {
+            readFreeBytes: () => Promise.resolve(8 * 1024 ** 3),
+          }),
+        );
+        assert.equal(writableCondition.freeBytes, 8 * 1024 ** 3);
+        const recoveredPreflight = yield* Effect.promise(() =>
+          checkDatabaseBackupPrecondition(root, databasePath, {
+            backupSpaceProbe: { readFreeBytes: () => Promise.resolve(8 * 1024 ** 3) },
+          }),
+        );
+        assert.isUndefined(recoveredPreflight);
+      }),
+  );
+
+  it.effect(
+    "calculates small-database neededFreeBytes from full-copy space rather than 1 GiB clone headroom",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const root = yield* fs.makeTempDirectoryScoped({
+          prefix: "t3-service-launcher-small-db-space-",
+        });
+        const databasePath = path.join(root, "userdata", "state.sqlite");
+        const mib = 1024 ** 2;
+        yield* fs.makeDirectory(path.dirname(databasePath), { recursive: true });
+        yield* writeSparseFile(databasePath, 200 * mib);
+
+        const blocked = yield* Effect.promise(() =>
+          checkDatabaseBackupPrecondition(root, databasePath, {
+            backupSpaceProbe: {
+              readFreeBytes: () => Promise.resolve(128 * mib),
+              avoidsFullCopy: () => Promise.resolve(true),
+            },
+          }),
+        );
+        assert.equal(blocked?.code, "db-backup-space");
+        assert.equal(blocked?.neededFreeBytes, Math.ceil(200 * mib * 1.05));
+
+        const recovered = yield* Effect.promise(() =>
+          checkDatabaseBackupPrecondition(root, databasePath, {
+            backupSpaceProbe: {
+              readFreeBytes: () => Promise.resolve(512 * mib),
+              avoidsFullCopy: () => Promise.resolve(true),
+            },
+          }),
+        );
+        assert.isUndefined(recovered);
+      }),
+  );
+
+  fakeRuntimeIt(
+    "fails WAL preflight cleanly without uncaught EPIPE when the helper dies right after pinning",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const root = yield* fs.makeTempDirectoryScoped({
+          prefix: "t3-service-launcher-walpin-epipe-",
+        });
+        const databasePath = path.join(root, "userdata", "state.sqlite");
+        const scriptPath = path.join(root, "preflight-epipe.mjs");
+        const launcherModuleUrl = new URL("./serviceLauncher.ts", import.meta.url).href;
+        yield* fs.makeDirectory(path.dirname(databasePath), { recursive: true });
+        const db = new NodeSqlite.DatabaseSync(databasePath);
+        db.exec("PRAGMA journal_mode = WAL; CREATE TABLE t (x); INSERT INTO t VALUES (1);");
+        db.close();
+
+        yield* fs.writeFileString(
+          scriptPath,
+          `
+import { createRequire, syncBuiltinESMExports } from "node:module";
+const require = createRequire(import.meta.url);
+const cp = require("node:child_process");
+const realSpawn = cp.spawn;
+let uncaught = null;
+process.on("uncaughtException", (err) => {
+  uncaught = err;
+  console.error("UNCAUGHT:", err);
+  process.exit(99);
+});
+process.on("unhandledRejection", (err) => {
+  uncaught = err;
+  console.error("UNHANDLED:", err);
+  process.exit(98);
+});
+
+const scripts = [
+  'process.stdout.write(\\'pinned:{"size":4096,"mtimeMs":1}\\\\n\\'); process.stdin.destroy(); process.exit(1);',
+  'process.stdout.write(\\'pinned:{"size":4096,"mtimeMs":1}\\\\n\\'); process.stdin.destroy(); setTimeout(() => process.exit(1), 2);',
+  'process.stdout.write(\\'pinned:{"size":4096,"mtimeMs":1}\\\\n\\'); process.exit(0);',
+];
+let turn = 0;
+cp.spawn = (cmd, args, opts) => {
+  if (Array.isArray(args) && args.includes("__wal-pin") && !args.includes("--inspect-header") && !args.includes("--clone-file")) {
+    const chosen = scripts[turn++ % scripts.length];
+    return realSpawn(process.execPath, ["-e", chosen], opts);
+  }
+  return realSpawn(cmd, args, opts);
+};
+syncBuiltinESMExports();
+
+const { checkDatabaseBackupPrecondition } = await import(${JSON.stringify(launcherModuleUrl)});
+const [baseDir, dbPath] = process.argv.slice(2);
+for (let i = 0; i < 6; i++) {
+  const result = await checkDatabaseBackupPrecondition(baseDir, dbPath, {
+    backupSpaceProbe: { readFreeBytes: () => Promise.resolve(2 * 1024 ** 3) },
+  });
+  if (result?.code !== "db-pin-failed") {
+    throw new Error("Expected db-pin-failed, got " + JSON.stringify(result));
+  }
+}
+await new Promise((resolve) => setTimeout(resolve, 25));
+if (uncaught !== null) {
+  throw uncaught;
+}
+process.stdout.write("clean-epipe-check\\n");
+`,
+        );
+
+        const output = yield* Effect.promise(
+          () =>
+            new Promise<string>((resolve, reject) => {
+              NodeChildProcess.execFile(
+                process.execPath,
+                ["--experimental-strip-types", scriptPath, root, databasePath],
+                { timeout: 30_000, maxBuffer: 64 * 1024 },
+                (error, stdout, stderr) => {
+                  if (error !== null) {
+                    reject(new Error(`isolated preflight crashed: ${stderr || error.message}`));
+                    return;
+                  }
+                  resolve(stdout);
+                },
+              );
+            }),
+        );
+        assert.include(output, "clean-epipe-check");
+      }),
+  );
+
+  it.effect("strictly fails the __wal-pin --clone-file helper without copying bytes on error", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const root = yield* fs.makeTempDirectoryScoped({
+        prefix: "t3-service-launcher-strict-clone-",
+      });
+      const targetPath = path.join(root, "target.sqlite");
+      const symlinkPath = path.join(root, "symlink.sqlite");
+      const destinationPath = path.join(root, "destination.sqlite");
+      yield* fs.writeFileString(targetPath, "sqlite-contents");
+      if (HostProcess.Platform.defaultValue() !== "win32") {
+        yield* fs.symlink(targetPath, symlinkPath);
+      }
+      const sourcePath =
+        HostProcess.Platform.defaultValue() === "darwin" ? symlinkPath : targetPath;
+      const binPath = yield* path.fromFileUrl(new URL("./bin.ts", import.meta.url));
+
+      const exitCode = yield* Effect.promise(
+        () =>
+          new Promise<number | null>((resolve) => {
+            NodeChildProcess.execFile(
+              process.execPath,
+              [
+                "--experimental-strip-types",
+                binPath,
+                "__wal-pin",
+                "--clone-file",
+                sourcePath,
+                destinationPath,
+              ],
+              { timeout: 15_000, windowsHide: true },
+              (error) => {
+                resolve(
+                  error === null
+                    ? 0
+                    : typeof (error as { code?: unknown }).code === "number"
+                      ? ((error as { code: number }).code ?? 1)
+                      : 1,
+                );
+              },
+            );
+          }),
+      );
+      assert.equal(exitCode, 1);
+      assert.isFalse(yield* fs.exists(destinationPath));
+    }),
+  );
+
+  fakeRuntimeIt(
+    "completes legitimate slow full copies past cloneProbeTimeoutMs and aborts in-flight full copies on stop",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const root = yield* fs.makeTempDirectoryScoped({
+          prefix: "t3-service-launcher-slow-copy-",
+        });
+        const statePath = path.join(root, "runtime", "service-state.json");
+        const databasePath = path.join(root, "userdata", "state.sqlite");
+        const backupRoot = path.join(root, "runtime", "db-backup");
+        const observedBackupPath = path.join(root, "observed-backup.txt");
+        yield* fs.makeDirectory(path.dirname(databasePath), { recursive: true });
+        yield* fs.writeFileString(databasePath, "chunk-one-chunk-two");
+
+        const childSource = `
+import { readFileSync, writeFileSync } from "node:fs";
+const context = JSON.parse(process.env.T3_SERVICE_LAUNCHER_CONTEXT);
+if (context.update?.status === "pending") {
+  writeFileSync(
+    ${JSON.stringify(observedBackupPath)},
+    readFileSync(${JSON.stringify(backupRoot)} + "/" + context.update.id + "/database", "utf8"),
+  );
+  writeFileSync(context.update.dbPath, "corrupted-by-trial");
+  process.exit(1);
+} else if (context.update === undefined) {
+  process.send({ type: "request-update", targetVersion: "1.1.0", dbPath: ${JSON.stringify(databasePath)} });
+  setInterval(() => {}, 1_000);
+} else {
+  process.exit(0);
+}
+`;
+        for (const version of ["1.0.0", "1.1.0"]) {
+          yield* writeFakeRuntime(
+            fs,
+            path,
+            path.join(root, "runtime", "versions", version),
+            childSource,
+          );
+        }
+        yield* Effect.promise(() =>
+          writeServiceState(statePath, {
+            protocol: SERVICE_LAUNCHER_PROTOCOL,
+            activeVersion: "1.0.0",
+          }),
+        );
+
+        // 1. A legitimate full copy taking 3x cloneProbeTimeoutMs succeeds and restores intact.
+        yield* Effect.acquireRelease(
+          Effect.sync(() => {
+            cpExecHandler.current = () => "process.exit(1);";
+            createReadStreamHook.current = (source) => {
+              if (source !== databasePath) return undefined;
+              const stream = new NodeStream.PassThrough();
+              stream.write("chunk-one-");
+              // @effect-diagnostics-next-line globalTimers:off - outlives the launcher's real 40 ms cloneProbeTimeoutMs timer.
+              setTimeout(() => {
+                stream.end("chunk-two");
+              }, 120);
+              return stream;
+            };
+          }),
+          () =>
+            Effect.sync(() => {
+              cpExecHandler.current = undefined;
+              createReadStreamHook.current = undefined;
+            }),
+        );
+
+        const slowCopyLauncher = new Launcher(
+          root,
+          yield* Effect.promise(() => readServiceState(statePath)),
+          {
+            cloneProbeTimeoutMs: 40,
+            backupSpaceProbe: {
+              readFreeBytes: () => Promise.resolve(1024 ** 3),
+              avoidsFullCopy: () => Promise.resolve(false),
+            },
+          },
+        );
+        yield* Effect.promise(() =>
+          slowCopyLauncher.run().then(
+            () => Promise.reject(new Error("slowCopyLauncher unexpectedly completed")),
+            () => Promise.resolve(),
+          ),
+        );
+        assert.equal(yield* fs.readFileString(observedBackupPath), "chunk-one-chunk-two");
+        assert.equal(yield* fs.readFileString(databasePath), "chunk-one-chunk-two");
+        const afterRollback = yield* Effect.promise(() => readServiceState(statePath));
+        assert.equal(afterRollback.update?.status, "rolled-back");
+
+        // 2. Stopping the launcher after a full-copy transfer begins cancels the stream and cleans up partial files.
+        const transferStarted = Promise.withResolvers<void>();
+        let activeStream: NodeStream.PassThrough | undefined;
+        createReadStreamHook.current = (source) => {
+          if (source !== databasePath) return undefined;
+          const stream = new NodeStream.PassThrough();
+          activeStream = stream;
+          stream.write("partial-bytes");
+          transferStarted.resolve();
+          return stream;
+        };
+        const pendingState = {
+          protocol: SERVICE_LAUNCHER_PROTOCOL,
+          activeVersion: "1.0.0",
+          update: {
+            id: "u-full-copy-cancel",
+            fromVersion: "1.0.0",
+            targetVersion: "1.1.0",
+            dbPath: databasePath,
+            status: "pending" as const,
+          },
+        };
+        yield* Effect.promise(() => writeServiceState(statePath, pendingState));
+        const spawnsBeforeCancel = spawnedChildren.length;
+        const cancelLauncher = new Launcher(root, pendingState, {
+          backupSpaceProbe: {
+            readFreeBytes: () => Promise.resolve(1024 ** 3),
+            avoidsFullCopy: () => Promise.resolve(false),
+          },
+        });
+        const running = cancelLauncher.run();
+        yield* Effect.promise(() => transferStarted.promise);
+        yield* Effect.promise(() => cancelLauncher.stop("SIGTERM"));
+        yield* Effect.promise(() => running);
+
+        assert.isTrue(activeStream?.destroyed ?? false);
+        assert.equal(spawnedChildren.length, spawnsBeforeCancel);
+        assert.deepEqual(yield* fs.readDirectory(backupRoot), []);
+        assert.deepEqual(yield* Effect.promise(() => readServiceState(statePath)), pendingState);
       }),
   );
 });

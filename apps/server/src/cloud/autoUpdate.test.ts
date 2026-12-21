@@ -54,6 +54,10 @@ import {
   decodeServiceLauncherParentMessage,
   SERVICE_LAUNCHER_PROTOCOL,
 } from "./serviceProtocol.ts";
+import {
+  checkDatabaseBackupPrecondition,
+  readDatabaseBackupCondition,
+} from "../serviceLauncher.ts";
 
 const NEWER = "999.0.0";
 const NEWEST_AFTER = "999.0.1";
@@ -2074,6 +2078,159 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layerMac))(
         expect(yield* Ref.get(harness.holdReceiptWrites)).toBe(2);
         expect(yield* harness.receipts.list({ limit: 10 })).toHaveLength(2);
       }),
+    );
+
+    it.effect(
+      "clears a small-database space hold once free space passes the full-copy threshold below 1 GiB clone headroom",
+      () =>
+        Effect.gen(function* () {
+          const fs = yield* FileSystem.FileSystem;
+          const path = yield* Path.Path;
+          const root = yield* fs.makeTempDirectoryScoped({
+            prefix: "t3-auto-update-small-db-hold-",
+          });
+          const databasePath = path.join(root, "userdata", "state.sqlite");
+          const mib = 1024 ** 2;
+          yield* fs.makeDirectory(path.dirname(databasePath), { recursive: true });
+          yield* fs.writeFileString(databasePath, "");
+          yield* fs.truncate(databasePath, 200 * mib);
+
+          const firstFailure = yield* Effect.promise(() =>
+            checkDatabaseBackupPrecondition(root, databasePath, {
+              backupSpaceProbe: {
+                readFreeBytes: () => Promise.resolve(128 * mib),
+                avoidsFullCopy: () => Promise.resolve(true),
+              },
+            }),
+          );
+          expect(firstFailure?.code).toBe("db-backup-space");
+          expect(firstFailure?.neededFreeBytes).toBe(Math.ceil(200 * mib * 1.05));
+          if (firstFailure === undefined) {
+            return yield* Effect.die("expected small database space failure at 128 MiB");
+          }
+
+          const initialCondition = yield* Effect.promise(() =>
+            readDatabaseBackupCondition(root, databasePath, {
+              readFreeBytes: () => Promise.resolve(128 * mib),
+            }),
+          );
+          const harness = yield* makeHarness({
+            realReceipts: true,
+            initialCondition,
+            preInstallFailure: firstFailure,
+          });
+
+          yield* harness.auto.check();
+          expect(harness.prepareEvents).toEqual([{ version: NEWER, draining: false }]);
+
+          // At 128 MiB free, the hold blocks retries without draining.
+          yield* TestClock.adjust(AutoUpdate.AUTO_UPDATE_CHECK_INTERVAL);
+          yield* harness.auto.check();
+          expect(harness.prepareEvents).toHaveLength(1);
+
+          // At 512 MiB free (above 210 MiB full-copy space, below 1 GiB clone headroom), both precondition and hold clear.
+          const recoveredPrecondition = yield* Effect.promise(() =>
+            checkDatabaseBackupPrecondition(root, databasePath, {
+              backupSpaceProbe: {
+                readFreeBytes: () => Promise.resolve(512 * mib),
+                avoidsFullCopy: () => Promise.resolve(true),
+              },
+            }),
+          );
+          expect(recoveredPrecondition).toBeUndefined();
+          const recoveredCondition = yield* Effect.promise(() =>
+            readDatabaseBackupCondition(root, databasePath, {
+              readFreeBytes: () => Promise.resolve(512 * mib),
+            }),
+          );
+          yield* Ref.update(harness.condition, (prev) => ({
+            ...prev,
+            ...recoveredCondition,
+          }));
+          yield* Ref.set(harness.preInstallFailure, undefined);
+
+          yield* TestClock.adjust(AutoUpdate.AUTO_UPDATE_CHECK_INTERVAL);
+          yield* harness.auto.check();
+          expect(harness.events).toEqual([
+            `update ${NEWER}`,
+            `update ${NEWER}`,
+            `handoff ${NEWER}`,
+          ]);
+        }),
+    );
+
+    it.effect(
+      "holds when runtime/db-backup cannot create staging directories and clears once writability returns",
+      () =>
+        Effect.gen(function* () {
+          const fs = yield* FileSystem.FileSystem;
+          const path = yield* Path.Path;
+          const root = yield* fs.makeTempDirectoryScoped({
+            prefix: "t3-auto-update-unwritable-backup-",
+          });
+          const databasePath = path.join(root, "userdata", "state.sqlite");
+          const blockedBackupFile = path.join(root, "runtime", "db-backup");
+          yield* fs.makeDirectory(path.dirname(databasePath), { recursive: true });
+          yield* fs.writeFileString(databasePath, "sqlite-payload");
+          yield* fs.makeDirectory(path.dirname(blockedBackupFile), { recursive: true });
+          yield* fs.writeFileString(blockedBackupFile, "not-a-writable-directory");
+
+          const failure = yield* Effect.promise(() =>
+            checkDatabaseBackupPrecondition(root, databasePath, {
+              backupSpaceProbe: { readFreeBytes: () => Promise.resolve(8 * 1024 ** 3) },
+            }),
+          );
+          expect(failure?.code).toBe("db-backup-failed");
+          if (failure === undefined) {
+            return yield* Effect.die("expected unwritable backup precondition failure");
+          }
+
+          const unwritableCondition = yield* Effect.promise(() =>
+            readDatabaseBackupCondition(root, databasePath, {
+              readFreeBytes: () => Promise.resolve(8 * 1024 ** 3),
+            }),
+          );
+          expect(unwritableCondition.freeBytes).toBeNull();
+
+          const harness = yield* makeHarness({
+            realReceipts: true,
+            initialCondition: unwritableCondition,
+            preInstallFailure: failure,
+          });
+          yield* harness.auto.check();
+          expect(harness.prepareEvents).toEqual([{ version: NEWER, draining: false }]);
+
+          yield* TestClock.adjust(AutoUpdate.AUTO_UPDATE_CHECK_INTERVAL);
+          yield* harness.auto.check();
+          expect(harness.prepareEvents).toHaveLength(1);
+
+          yield* fs.remove(blockedBackupFile);
+          const writableCondition = yield* Effect.promise(() =>
+            readDatabaseBackupCondition(root, databasePath, {
+              readFreeBytes: () => Promise.resolve(8 * 1024 ** 3),
+            }),
+          );
+          expect(writableCondition.freeBytes).toBe(8 * 1024 ** 3);
+          const recoveredPrecondition = yield* Effect.promise(() =>
+            checkDatabaseBackupPrecondition(root, databasePath, {
+              backupSpaceProbe: { readFreeBytes: () => Promise.resolve(8 * 1024 ** 3) },
+            }),
+          );
+          expect(recoveredPrecondition).toBeUndefined();
+
+          yield* Ref.update(harness.condition, (prev) => ({
+            ...prev,
+            ...writableCondition,
+          }));
+          yield* Ref.set(harness.preInstallFailure, undefined);
+          yield* TestClock.adjust(AutoUpdate.AUTO_UPDATE_CHECK_INTERVAL);
+          yield* harness.auto.check();
+          expect(harness.events).toEqual([
+            `update ${NEWER}`,
+            `update ${NEWER}`,
+            `handoff ${NEWER}`,
+          ]);
+        }),
     );
 
     it.effect("asks the installed release to reboot when the OS needs it", () =>
