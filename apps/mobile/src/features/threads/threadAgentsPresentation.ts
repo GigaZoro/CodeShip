@@ -2,6 +2,7 @@ import { msg, t } from "../../lib/i18n";
 import { resolveLinkedThreadOpen } from "@t3tools/client-runtime/linked-thread";
 import {
   formatSubagentDisplayTitle,
+  isBackgroundCommand,
   resolveSubagentMetadata,
   subagentCardDetail,
   subagentDetailPreview,
@@ -71,6 +72,19 @@ export function subagentThreadTarget(
     : { ...target, linked: { viaEnvironmentId: environmentId, label: remote.label } };
 }
 
+type SubagentRowInput = Pick<
+  OrchestrationV2Subagent,
+  | "title"
+  | "prompt"
+  | "status"
+  | "progress"
+  | "result"
+  | "childThreadId"
+  | "remoteChild"
+  | "command"
+> &
+  Partial<Pick<OrchestrationV2Subagent, "origin">>;
+
 function rowTitle(
   subagent: Pick<OrchestrationV2Subagent, "title" | "prompt">,
   resolve: typeof t,
@@ -89,8 +103,8 @@ function rowTone(status: OrchestrationV2Subagent["status"]): SubagentRowTone {
   return "stopped";
 }
 
-function rowStatusLabel(status: OrchestrationV2Subagent["status"], resolve: typeof t): string {
-  switch (status) {
+function rowStatusLabel(subagent: SubagentRowInput, resolve: typeof t): string {
+  switch (subagent.status) {
     case "pending":
     case "running":
       return resolve(msg("Working"));
@@ -101,7 +115,9 @@ function rowStatusLabel(status: OrchestrationV2Subagent["status"], resolve: type
     case "completed":
       return resolve(msg("Completed"));
     case "failed":
-      return resolve(msg("Failed"));
+      return isBackgroundCommand(subagent)
+        ? resolve(msg("Command failed"))
+        : resolve(msg("Failed"));
     case "cancelled":
       return resolve(msg("Cancelled"));
     case "interrupted":
@@ -110,10 +126,7 @@ function rowStatusLabel(status: OrchestrationV2Subagent["status"], resolve: type
 }
 
 export function resolveSubagentRowPresentation(
-  subagent: Pick<
-    OrchestrationV2Subagent,
-    "title" | "prompt" | "status" | "progress" | "result" | "childThreadId" | "remoteChild"
-  >,
+  subagent: SubagentRowInput,
   canOpenRemote = false,
   resolve: typeof t = t,
 ): SubagentRowPresentation {
@@ -121,7 +134,7 @@ export function resolveSubagentRowPresentation(
   return {
     title: rowTitle(subagent, resolve),
     detail: subagentDetailPreview(subagent),
-    statusLabel: rowStatusLabel(subagent.status, resolve),
+    statusLabel: rowStatusLabel(subagent, resolve),
     tone: rowTone(subagent.status),
     live,
     canOpenThread:

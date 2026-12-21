@@ -105,6 +105,7 @@ export function SubagentRowDetail(props: {
 }
 
 export function SubagentTooltipContent(props: {
+  isCommand?: boolean;
   title: string;
   model: string | null;
   providerInstanceId: ProviderInstanceId;
@@ -244,7 +245,9 @@ export function SubagentTooltipContent(props: {
                   : props.status === "completed"
                     ? t("completed")
                     : props.status === "failed"
-                      ? t("failed")
+                      ? props.isCommand
+                        ? t("Command failed")
+                        : t("failed")
                       : props.status === "cancelled"
                         ? t("cancelled")
                         : props.status === "interrupted"

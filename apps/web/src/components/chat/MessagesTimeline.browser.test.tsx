@@ -27,7 +27,8 @@ import {
   type ReactElement,
 } from "react";
 import * as DateTime from "effect/DateTime";
-import { Atom, AsyncResult } from "effect/reactivity";
+import { RegistryContext } from "@effect/atom-react";
+import { Atom, AsyncResult, AtomRegistry } from "effect/reactivity";
 import { describe, expect, it, onTestFinished, vi } from "vite-plus/test";
 import { DEFAULT_CLIENT_SETTINGS } from "@t3tools/contracts/settings";
 
@@ -467,6 +468,101 @@ describe("MessagesTimeline work rows", () => {
       />,
     );
     await vi.waitFor(() => expect(distanceFromEnd()).toBeLessThan(2));
+  });
+
+  it("identifies failed commands in the timeline without reporting failed agents", async () => {
+    setup();
+    const entries = ["ownership", "cleanup"].map((id) => ({
+      kind: "event" as const,
+      id,
+      createdAt: CREATED_AT,
+      projectedItem: v2Item("subagent", {
+        id,
+        subagentId: NodeId.make(id),
+        origin: "app_owned",
+        driver: ProviderDriverKind.make("codex"),
+        providerInstanceId: ProviderInstanceId.make("codex"),
+        childThreadId: null,
+        title: `Reproducing ${id}`,
+        command: { command: "vp test run", cwd: "/repo", logPath: "/logs/test", timeoutMinutes: 5 },
+        status: "failed",
+        result: "Exited with code 1 after 55s.",
+      }),
+    }));
+    await using screen = await renderTimeline(entries, { foldFinishedWork: "never" });
+    await vi.waitFor(() =>
+      expect(screen.button("2 commands").getAttribute("aria-description")).toBe("2 failed"),
+    );
+    await click(screen.button("2 commands"));
+    await vi.waitFor(() => {
+      expect(screen.button("2 commands").getAttribute("aria-expanded")).toBe("true");
+      expect(screen.text()).toContain("Command failed");
+      expect(screen.text()).toContain("Exited with code 1 after 55s.");
+      expect(screen.container.querySelectorAll('[aria-description="Command failed"]')).toHaveLength(
+        2,
+      );
+    });
+  });
+
+  it("uses live command metadata when the original card has no command", async () => {
+    setup();
+    const registry = AtomRegistry.make();
+    using _registry = { [Symbol.dispose]: () => registry.dispose() };
+    const id = NodeId.make("live-command");
+    const task = {
+      origin: "app_owned",
+      driver: ProviderDriverKind.make("codex"),
+      providerInstanceId: ProviderInstanceId.make("codex"),
+      childThreadId: null,
+      title: "Reproducing release receipt replacement",
+      status: "running",
+      result: null,
+      startedAt: null,
+      completedAt: null,
+      updatedAt: DateTime.makeUnsafe(CREATED_AT),
+    } as const;
+    const projection = (status: "running" | "failed") => ({
+      projection: {
+        subagents: [
+          {
+            ...task,
+            id,
+            status,
+            command: {
+              command: "vp test run",
+              cwd: "/repo",
+              logPath: "/logs/test",
+              timeoutMinutes: 5,
+            },
+            result: status === "failed" ? "Exited with code 1 after 55s." : null,
+          },
+        ],
+        turnItems: [],
+        visibleTurnItems: [],
+      },
+    });
+    const thread = Atom.make(projection("running"));
+    using _threadAtom = vi
+      .spyOn(environmentThreadDetails, "threadAtom")
+      .mockReturnValue(thread as never);
+    const entry: Entry = {
+      kind: "event",
+      id,
+      createdAt: CREATED_AT,
+      projectedItem: v2Item("subagent", { ...task, subagentId: id }),
+    };
+    await using screen = await renderElement(
+      <RegistryContext value={registry}>
+        <MessagesTimeline {...baseProps()} timelineEntries={[entry]} foldFinishedWork="never" />
+      </RegistryContext>,
+    );
+    await vi.waitFor(() => expect(screen.text()).toContain("Running"));
+    await act(() => registry.set(thread, projection("failed")));
+    await vi.waitFor(() => {
+      expect(screen.text()).toContain("Command failed");
+      expect(screen.text()).toContain("Exited with code 1 after 55s.");
+      expect(screen.container.querySelector('[aria-description="Command failed"]')).not.toBeNull();
+    });
   });
 
   it.each(["delegated", "legacy", "missing"] as const)(

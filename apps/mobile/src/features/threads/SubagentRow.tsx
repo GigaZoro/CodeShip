@@ -27,21 +27,11 @@ type SubagentWorkspaceKind = ReturnType<
   typeof resolveSubagentMetadata
 >["workspace"][number]["kind"];
 
-type SubagentRowSubagent = Pick<
-  OrchestrationV2Subagent,
-  | "threadId"
-  | "childThreadId"
-  | "model"
-  | "modelSelection"
-  | "driver"
-  | "providerInstanceId"
-  | "title"
-  | "prompt"
-  | "status"
-  | "progress"
-  | "result"
-  | "remoteChild"
->;
+type SubagentRowSubagent = Parameters<typeof resolveSubagentRowPresentation>[0] &
+  Pick<
+    OrchestrationV2Subagent,
+    "threadId" | "model" | "modelSelection" | "driver" | "providerInstanceId"
+  >;
 
 export function SubagentRow(props: {
   readonly environmentId: EnvironmentId;
