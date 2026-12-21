@@ -1264,6 +1264,23 @@ export const OrchestrationV2Run = Schema.Struct({
    * frees; a person's message or Send now still starts it at once.
    */
   queueHeldByRepoCap: Schema.optional(Schema.Boolean),
+  /**
+   * Requirements of a launch held at the repository cap. They outlive Stop and cancellation
+   * of one message. A person can skip the wait for one start without changing the launch.
+   */
+  repoCapLaunch: Schema.optional(Schema.Literals(["slot", "slot_and_memory"])),
+  /**
+   * A person started this message of such a launch, but something else (an update drain, a quota
+   * wait) put the start off. The later automatic start goes ahead for them; a hold such as Stop
+   * ends it.
+   */
+  repoCapStartedByPerson: Schema.optional(Schema.Literal(true)),
+  /**
+   * True while this run's current `cancelled` state came from server-restart recovery and has not
+   * yet been consumed by requeue or revival; false once requeued or revived so a later explicit
+   * cancellation cannot be mistaken for a restart cut even at equal clock times.
+   */
+  cancelledByRestart: Schema.optional(Schema.Boolean),
   requestedAt: Schema.DateTimeUtc,
   startedAt: Schema.NullOr(Schema.DateTimeUtc),
   completedAt: Schema.NullOr(Schema.DateTimeUtc),
@@ -5310,7 +5327,10 @@ type LaunchCommand =
       readonly abortWake?: true;
       readonly expectedHeldAttemptId?: RunAttemptId;
     })
-  | Extract<OrchestrationV2Command, { readonly type: "delegated_task.request" }>;
+  | (Extract<OrchestrationV2Command, { readonly type: "delegated_task.request" }> & {
+      /** Server-only: the repository was at its cap, so the child's first run waits held for a slot. */
+      readonly holdForRepoCap?: true;
+    });
 type ThreadCreateCommand = Extract<OrchestrationV2Command, { readonly type: "thread.create" }>;
 type MetadataUpdateCommand = Extract<
   OrchestrationV2Command,
@@ -5402,6 +5422,8 @@ export type OrchestrationV2ServerCommand =
             readonly routingConstraints?: AutoRoutingConstraints;
             readonly autoRoute?: AutoRouteDecision;
             readonly degradedReason?: AutoRoutingDegradationReason;
+            /** The repository was at its cap, so the first run waits held for a slot. */
+            readonly holdForRepoCap?: true;
           })
         | undefined;
     })

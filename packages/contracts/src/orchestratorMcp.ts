@@ -753,6 +753,8 @@ export const OrchestratorMcpCreatedThread = Schema.Struct({
   link: Schema.optional(Schema.String),
   runId: Schema.NullOr(RunId),
   status: OrchestratorMcpCreatedThreadStatus,
+  /** Why a queued thread has not started: its repository is at its implementation limit. It starts by itself when a slot frees. */
+  queuedReason: Schema.optional(Schema.String),
   title: Schema.String,
   createdBy: OrchestrationV2Actor,
   creationSource: OrchestrationV2CreationSource,

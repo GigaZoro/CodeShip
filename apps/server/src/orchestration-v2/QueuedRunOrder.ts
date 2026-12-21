@@ -1,3 +1,4 @@
+import type { RunId } from "@t3tools/contracts/baseSchemas";
 import type {
   OrchestrationV2Run,
   OrchestrationV2ThreadProjection,
@@ -51,4 +52,92 @@ export function queuedRunsInDeliveryOrder(
       messageIndex += 1;
     }
   }
+}
+
+// A start a person asked for that something put off goes first, as the person picked it.
+export function intendedQueuedRun(
+  ordered: ReadonlyArray<OrchestrationV2Run>,
+  selectedRunId?: RunId,
+): OrchestrationV2Run | undefined {
+  if (selectedRunId !== undefined) {
+    return ordered.find((run) => run.id === selectedRunId);
+  }
+  return ordered.find((run) => run.repoCapStartedByPerson === true) ?? ordered[0];
+}
+
+// A start that Stop or a failure ended before its provider started changed nothing.
+const endedBeforeStart = (run: OrchestrationV2Run) =>
+  run.status === "interrupted" || run.status === "failed";
+
+// What a thread that has never started was asked to start with, which lives on its first message.
+// Whichever message starts first takes it: one reordered ahead, left after it was cancelled, or
+// sent after a start that ended before its provider started.
+const unstartedLaunch = (runs: ReadonlyArray<OrchestrationV2Run>) =>
+  runs.some((run) => run.startedAt !== null)
+    ? []
+    : runs.filter(
+        (run) => run.status === "queued" || run.status === "cancelled" || endedBeforeStart(run),
+      );
+
+export function pendingWorkspacePreparation(
+  runs: ReadonlyArray<OrchestrationV2Run>,
+  worktreePath: string | null,
+): OrchestrationV2Run["workspacePreparation"] {
+  const launch = unstartedLaunch(runs);
+  // A start that ended leaves the workspace as it left it: ready, or a missing worktree that
+  // holds the thread until a person retries its setup.
+  if (launch.some((run) => endedBeforeStart(run) && run.workspacePreparation !== undefined)) {
+    return undefined;
+  }
+  const preparation = launch.find(
+    (run) => run.workspacePreparation !== undefined,
+  )?.workspacePreparation;
+  // A restart can cut a launch after its worktree was made; the thread already has it.
+  return preparation?.type === "worktree" && worktreePath !== null ? undefined : preparation;
+}
+
+/** The memory wait an agent's launch asked for, which its thread's first start still keeps. */
+export function pendingMemoryWait(
+  runs: ReadonlyArray<OrchestrationV2Run>,
+): OrchestrationV2Run["memoryAdmission"] {
+  // A person's start can skip memory and then stop before the provider runs. Keep the
+  // launch's place independently of the attempt's admission, until a provider actually runs.
+  const launch = unstartedLaunch(runs).find((run) => run.repoCapLaunch === "slot_and_memory");
+  // Only a launch still queued keeps its admission: every other one ended before a provider ran,
+  // a restart's cut included.
+  if (!launch || (launch.memoryAdmission?.admittedAt !== undefined && launch.status === "queued")) {
+    return undefined;
+  }
+  return { waitingSince: launch.requestedAt };
+}
+
+/** Whether an agent's launch the cap held still needs a repository slot before anything starts. */
+export function awaitsRepoCapLaunch(runs: ReadonlyArray<OrchestrationV2Run>): boolean {
+  return unstartedLaunch(runs).some((run) => run.repoCapLaunch !== undefined);
+}
+
+/** The workspace the run starts in: the launch's while the thread has never started, else none. */
+export function withPendingWorkspacePreparation(
+  runs: ReadonlyArray<OrchestrationV2Run>,
+  worktreePath: string | null,
+  run: OrchestrationV2Run,
+): OrchestrationV2Run {
+  const { workspacePreparation: _own, ...rest } = run;
+  const workspacePreparation = pendingWorkspacePreparation(runs, worktreePath);
+  return workspacePreparation === undefined ? rest : { ...rest, workspacePreparation };
+}
+
+/** The run as a person starts it: at once, without a memory wait it was not admitted from. */
+export function withoutMemoryWait(run: OrchestrationV2Run): OrchestrationV2Run {
+  if (run.memoryAdmission === undefined || run.memoryAdmission.admittedAt !== undefined) return run;
+  const { memoryAdmission: _wait, ...rest } = run;
+  return rest;
+}
+
+export function withPendingMemoryWait(
+  runs: ReadonlyArray<OrchestrationV2Run>,
+  run: OrchestrationV2Run,
+): OrchestrationV2Run {
+  const memoryAdmission = run.memoryAdmission ?? pendingMemoryWait(runs);
+  return memoryAdmission === undefined ? run : { ...run, memoryAdmission };
 }

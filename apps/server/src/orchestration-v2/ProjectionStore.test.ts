@@ -3875,6 +3875,7 @@ const threadWorktreePathsIncludeArchivedOnRequest = Effect.gen(function* () {
       settled?: boolean;
       tags?: ReadonlyArray<string>;
       reviewAssignment?: { handle: string };
+      projectId?: ProjectId;
     },
   ) => {
     const threadId = ThreadId.make(id);
@@ -3884,7 +3885,7 @@ const threadWorktreePathsIncludeArchivedOnRequest = Effect.gen(function* () {
       createdBy: "user" as const,
       creationSource: "web" as const,
       id: threadId,
-      projectId: ProjectId.make("project:worktree-paths"),
+      projectId: input.projectId ?? ProjectId.make("project:worktree-paths"),
       title: `Title for ${id}`,
       providerInstanceId,
       modelSelection,
@@ -3967,7 +3968,8 @@ const threadWorktreePathsIncludeArchivedOnRequest = Effect.gen(function* () {
     ordinal: number,
     status: OrchestrationV2RunStatus,
     account = providerInstanceId,
-    queueHeld = false,
+    queueHeld: boolean | "repo cap" = false,
+    launch: { readonly repoCapLaunch?: true; readonly neverStarted?: true } = {},
   ) => {
     const threadId = ThreadId.make(id);
     const runId = RunId.make(`run:${id}:${ordinal}`);
@@ -3993,11 +3995,19 @@ const threadWorktreePathsIncludeArchivedOnRequest = Effect.gen(function* () {
         activeAttemptId: null,
         status,
         requestedAt: now,
-        startedAt: status === "queued" || status === "cancelled" ? null : now,
+        startedAt:
+          status === "queued" || status === "cancelled" || launch.neverStarted === true
+            ? null
+            : now,
         completedAt: status === "completed" ? now : null,
         checkpointId: null,
         contextHandoffId: null,
-        ...(queueHeld ? { queueHeld } : {}),
+        ...(queueHeld === "repo cap"
+          ? { queueHeld: true, queueHeldByRepoCap: true }
+          : queueHeld
+            ? { queueHeld }
+            : {}),
+        ...(launch.repoCapLaunch === true ? { repoCapLaunch: "slot" as const } : {}),
       },
     });
   };
@@ -4049,11 +4059,13 @@ const threadWorktreePathsIncludeArchivedOnRequest = Effect.gen(function* () {
     turn:
       | { readonly runId: RunId; readonly cwd: string; readonly key: string }
       | undefined = undefined,
+    child: string | undefined = undefined,
   ) => {
     const threadId = ThreadId.make(id);
-    const nodeId = NodeId.make(`node:${id}:task${turn === undefined ? "" : `:${turn.key}`}`);
+    const key = turn?.key ?? child;
+    const nodeId = NodeId.make(`node:${id}:task${key === undefined ? "" : `:${key}`}`);
     return store.apply({
-      id: EventId.make(`event:${id}:task${turn === undefined ? "" : `:${turn.key}`}`),
+      id: EventId.make(`event:${id}:task${key === undefined ? "" : `:${key}`}`),
       type: "subagent.updated",
       threadId,
       nodeId,
@@ -4070,7 +4082,7 @@ const threadWorktreePathsIncludeArchivedOnRequest = Effect.gen(function* () {
         driver,
         providerInstanceId,
         providerThreadId: null,
-        childThreadId: command === undefined ? ThreadId.make(`${id}:child`) : null,
+        childThreadId: command === undefined ? ThreadId.make(child ?? `${id}:child`) : null,
         ...(command === undefined
           ? {}
           : {
@@ -4100,6 +4112,32 @@ const threadWorktreePathsIncludeArchivedOnRequest = Effect.gen(function* () {
   ] as const) {
     yield* create(id, { worktreePath: `/worktrees/${id}` });
     yield* addTask(id, origin, status);
+  }
+  // A parent whose own turn has ended holds a seat while any child it waits on runs, but not for
+  // children still waiting for the cap, here in another project's repository.
+  const childProjectId = ProjectId.make("project:worktree-paths-children");
+  for (const [id, children] of [
+    ["wake:task-held-child", ["queued"]],
+    ["wake:task-admitted-child", ["starting"]],
+    ["wake:task-held-and-running-children", ["queued", "running"]],
+  ] as const) {
+    yield* create(id, { worktreePath: `/worktrees/${id}` });
+    yield* addRun(id, 1, "completed");
+    for (const childRun of children) {
+      const child = `${id}:child:${childRun}`;
+      yield* create(child, { worktreePath: null, projectId: childProjectId });
+      yield* addRun(
+        child,
+        1,
+        childRun,
+        providerInstanceId,
+        childRun === "queued" ? "repo cap" : false,
+        childRun === "running"
+          ? { repoCapLaunch: true }
+          : { repoCapLaunch: true, neverStarted: true },
+      );
+      yield* addTask(id, "app_owned", "running", undefined, undefined, child);
+    }
   }
   yield* create("wake:stale-task", { worktreePath: "/worktrees/stale-task" });
   yield* create("wake:stale-task:child", { worktreePath: null });
@@ -4372,7 +4410,67 @@ const threadWorktreePathsIncludeArchivedOnRequest = Effect.gen(function* () {
         return thread.threadId;
       })
       .toSorted(),
-    ["thread:active", "wake:pr-watched", "wake:task-open"],
+    [
+      "thread:active",
+      "wake:pr-watched",
+      "wake:task-admitted-child",
+      "wake:task-held-and-running-children",
+      "wake:task-open",
+    ],
+  );
+
+  // A chat whose first message waits held, in the repo-cap queue or after Stop, has changed nothing
+  // yet, so a shared checkout's changes are not its slot; once it has run a turn or a command, or
+  // its message waits unheld to start by itself, they may be.
+  for (const id of [
+    "cap:first-start",
+    "cap:cancelled-before",
+    "cap:ran-before",
+    "cap:command",
+    "cap:stopped",
+    "cap:waiting",
+    "cap:launch-stopped-before-start",
+    "cap:launch-failed-before-start",
+    "cap:launch-stopped-idle",
+    "cap:turn-stopped-before-start",
+  ]) {
+    yield* create(id, { worktreePath: "/worktrees/shared" });
+  }
+  yield* addRun("cap:stopped", 1, "queued", providerInstanceId, true);
+  yield* addRun("cap:waiting", 1, "queued");
+  // A launch's start that Stop or a failure ended before its provider started changed nothing; a
+  // person's thread stopped like that keeps its slot, since an agent's resume of it asks for none.
+  const neverStartedLaunch = { repoCapLaunch: true, neverStarted: true } as const;
+  for (const [id, ended] of [
+    ["cap:launch-stopped-before-start", "interrupted"],
+    ["cap:launch-failed-before-start", "failed"],
+    ["cap:launch-stopped-idle", "interrupted"],
+  ] as const) {
+    yield* addRun(id, 1, ended, providerInstanceId, false, neverStartedLaunch);
+  }
+  for (const id of ["cap:launch-stopped-before-start", "cap:launch-failed-before-start"]) {
+    yield* addRun(id, 2, "queued", providerInstanceId, "repo cap", { repoCapLaunch: true });
+  }
+  yield* addRun("cap:turn-stopped-before-start", 1, "interrupted", providerInstanceId, false, {
+    neverStarted: true,
+  });
+  yield* addRun("cap:turn-stopped-before-start", 2, "queued", providerInstanceId, true);
+  yield* addRun("cap:cancelled-before", 1, "cancelled");
+  yield* addRun("cap:ran-before", 1, "completed");
+  yield* sql`
+    INSERT INTO command_runs (task_id, thread_id, run_id, command, cwd, directory, status, started_at, deadline_at)
+    VALUES ('node:cap:command:task', 'cap:command', 'run:cap:command', 'git status',
+      '/worktrees/shared', '/logs', 'exited', ${DateTime.formatIso(now)}, ${DateTime.formatIso(now)})
+  `;
+  for (const id of ["cap:first-start", "cap:cancelled-before", "cap:ran-before", "cap:command"]) {
+    yield* addRun(id, 2, "queued", providerInstanceId, "repo cap");
+  }
+  assert.deepEqual(
+    (yield* store.getRepoCapacityWorktrees())
+      .map(({ threadId }) => threadId as string)
+      .filter((threadId) => threadId.startsWith("cap:"))
+      .toSorted(),
+    ["cap:command", "cap:ran-before", "cap:turn-stopped-before-start", "cap:waiting"],
   );
 
   // The schedule service owns this table; an exempt schedule's runs are known by their prompt.

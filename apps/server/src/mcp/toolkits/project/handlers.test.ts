@@ -42,7 +42,12 @@ import { ChildProcessSpawner } from "effect/process";
 import * as TestClock from "effect/testing/TestClock";
 
 import * as DocumentText from "../../../provider/DocumentText.ts";
+import { ClaudeProviderCapabilitiesV2 } from "../../../orchestration-v2/Adapters/ClaudeAdapterV2.ts";
+import * as Orchestrator from "../../../orchestration-v2/Orchestrator.ts";
 import { OrchestratorRuntimeModeAboveCeilingError } from "../../../orchestration-v2/Orchestrator.ts";
+import * as RepoCapWakeQueue from "../../../orchestration-v2/RepoCapWakeQueue.ts";
+import * as ProviderReplayHarness from "../../../orchestration-v2/testkit/ProviderReplayHarness.ts";
+import * as SqlitePersistence from "../../../persistence/Sqlite.ts";
 import * as AccountRouting from "../../../orchestration-v2/AccountRouting.ts";
 import * as ProjectionStore from "../../../orchestration-v2/ProjectionStore.ts";
 import * as ProviderAdapterRegistry from "../../../orchestration-v2/ProviderAdapterRegistry.ts";
@@ -59,6 +64,7 @@ import * as ManagedProjectFolders from "../../../project/ManagedProjectFolders.t
 import * as PeerForwarding from "../../../peer/PeerForwarding.ts";
 import * as PeerLinks from "../../../peer/PeerLinks.ts";
 import * as RepoConcurrencyAdmission from "../../../peer/RepoConcurrencyAdmission.ts";
+import * as RepoConcurrencyAdmissionTestkit from "../../../peer/RepoConcurrencyAdmission.testkit.ts";
 import * as SourceControlProviderRegistry from "../../../sourceControl/SourceControlProviderRegistry.ts";
 import * as Repositories from "../../../sourceControl/SourceControlRepositoryService.ts";
 import * as GitVcsDriver from "../../../vcs/GitVcsDriver.ts";
@@ -331,7 +337,10 @@ const clientLaunchHarness = (input: {
                         id: RunId.make(`run:${launch.commandId}`),
                         userMessageId: launch.initialMessage.messageId,
                         modelSelection: launch.modelSelection,
-                        status: "running",
+                        // The orchestrator queues a message held for a repository slot.
+                        ...(launch.initialMessage.holdForRepoCap === true
+                          ? { status: "queued", queueHeld: true, queueHeldByRepoCap: true }
+                          : { status: "running" }),
                       },
                     ],
               messages:
@@ -2970,6 +2979,194 @@ it.effect(
       expect(answered.result).toMatchObject({ code: "repo_capacity_full" });
       expect(answered.launched).toHaveLength(0);
     }),
+);
+
+it.effect(
+  "t3_thread_launch holds an agent's message at a full repo cap, and refuses a forwarded launch or red main",
+  () =>
+    Effect.gen(function* () {
+      const fullCap = (gateFailure?: "main_red") =>
+        RepoConcurrencyAdmission.layerTest(({ requestedCount }) =>
+          Effect.succeed({
+            allowed: false,
+            activeCount: 4,
+            requestedCount: requestedCount ?? 1,
+            limit: 4,
+            repoKey: "github.com/pingdotgg/t3code",
+            breakdown: [{ environmentId: "local" as const, label: "local", count: 4 }],
+            ...(gateFailure === undefined ? {} : { gateFailure }),
+          }),
+        );
+      const runLaunch = (options: {
+        readonly linked?: boolean;
+        readonly gateFailure?: "main_red";
+        readonly message?: string;
+      }) =>
+        Effect.gen(function* () {
+          const launched: Array<ThreadLaunch.ThreadLaunchInput> = [];
+          const harness = clientLaunchHarness({
+            runtimeModeCeiling: "full-access",
+            launched,
+            ...(options.linked === true ? { client: { linked: true } } : {}),
+          });
+          const dependencies = Layer.mergeAll(harness.dependencies, fullCap(options.gateFailure));
+          const toolkit = yield* ProjectToolkit.pipe(
+            Effect.provide(
+              McpToolAccess.HandlersLayer.layer(ProjectHandlers.layer).pipe(
+                Layer.provide(dependencies),
+              ),
+            ),
+          );
+          const chunks = yield* toolkit
+            .handle("t3_thread_launch", {
+              projectId: harness.projectId,
+              title: "Queued work",
+              ...(options.message === undefined ? {} : { message: options.message }),
+            } as never)
+            .pipe(Stream.unwrap, Stream.runCollect, Effect.provide(dependencies));
+          return { result: chunks.at(-1)?.result, launched };
+        });
+
+      const held = yield* runLaunch({ message: "Fix the bug." });
+      expect(held.launched).toHaveLength(1);
+      expect(held.launched[0]?.initialMessage?.holdForRepoCap).toBe(true);
+      expect(held.launched[0]?.repoCapBypass).toBeUndefined();
+      expect(held.result).toMatchObject({ status: "queued" });
+      expect((held.result as { queuedReason?: string }).queuedReason).toContain(
+        "starts by itself when a slot frees",
+      );
+
+      // Another machine can place a launch it forwarded elsewhere, so this one refuses it.
+      const forwarded = yield* runLaunch({ linked: true, message: "Fix the bug." });
+      expect(forwarded.result).toMatchObject({ code: "repo_capacity_full" });
+      expect(forwarded.launched).toHaveLength(0);
+
+      // A slot freeing does not repair main, so that cap refuses and names the exemption.
+      const redMain = yield* runLaunch({ gateFailure: "main_red", message: "Fix the bug." });
+      expect(redMain.result).toMatchObject({ code: "repo_capacity_full", gateFailure: "main_red" });
+      expect(redMain.launched).toHaveLength(0);
+
+      // A launch with no message has no run to hold.
+      const empty = yield* runLaunch({});
+      expect(empty.result).toMatchObject({ code: "repo_capacity_full" });
+      expect(empty.launched).toHaveLength(0);
+    }),
+);
+
+it.effect(
+  "t3_thread_launch at a full repo cap reports the orchestrator's own held run as queued, and the repo-cap queue starts it once a slot frees",
+  () => {
+    const slots = { free: 0 };
+    const layerOrchestrator = ProviderReplayHarness.layerWithRegistry(
+      { name: "launch-at-repo-cap" },
+      ProviderAdapterRegistry.layerFromAdapters([
+        {
+          instanceId: ProviderInstanceId.make("claudeAgent"),
+          driver: ProviderDriverKind.make("claudeAgent"),
+          getCapabilities: () => Effect.succeed(ClaudeProviderCapabilitiesV2),
+          planSelectionTransition: () => Effect.succeed({ type: "apply_on_next_turn" as const }),
+          openSession: () => Effect.die("The repo-cap queue starts runs without a provider."),
+        },
+      ]),
+      { databaseLayer: SqlitePersistence.layerMemory, runEffectWorker: false },
+    );
+    // The thread.create ThreadLaunchService sends for a launch at the project root; its own test
+    // covers that it carries the hold.
+    const layerLaunch = Layer.unwrap(
+      Effect.gen(function* () {
+        const orchestrator = yield* Orchestrator.OrchestratorV2;
+        return Layer.mock(ThreadLaunch.ThreadLaunchService)({
+          checkWorktreeBase: () => Effect.void,
+          launch: (launch) =>
+            Effect.gen(function* () {
+              const threadId = launch.threadId ?? ThreadId.make(launch.commandId);
+              const message = launch.initialMessage;
+              yield* orchestrator.dispatch({
+                type: "thread.create",
+                commandId: launch.commandId,
+                threadId,
+                projectId: launch.projectId,
+                title: launch.title,
+                modelSelection: launch.modelSelection,
+                runtimeMode: launch.runtimeMode,
+                interactionMode: launch.interactionMode,
+                branch: null,
+                worktreePath: null,
+                createdBy: launch.createdBy,
+                creationSource: launch.creationSource,
+                ...(message?.messageId === undefined
+                  ? {}
+                  : {
+                      initialMessage: {
+                        messageId: message.messageId,
+                        text: message.text,
+                        attachments: message.attachments,
+                        ...(message.holdForRepoCap === true
+                          ? { holdForRepoCap: true as const }
+                          : {}),
+                        workspaceStrategy: { type: "root" as const },
+                      },
+                    }),
+              });
+              return {
+                threadId,
+                projection: yield* orchestrator.getThreadProjection(threadId),
+                resumed: false,
+              };
+            }).pipe(Effect.orDie),
+        });
+      }),
+    ).pipe(Layer.provide(layerOrchestrator));
+    const harness = clientLaunchHarness({ runtimeModeCeiling: "full-access", launched: [] });
+    // Built once, so the tool, the wake queue and the assertions read one database.
+    const dependencies = Layer.mergeAll(
+      harness.dependencies,
+      RepoConcurrencyAdmissionTestkit.layerFreeSlots(slots),
+      layerLaunch,
+      layerOrchestrator,
+    );
+    return Effect.gen(function* () {
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const toolkit = yield* ProjectToolkit.pipe(
+        Effect.provide(McpToolAccess.HandlersLayer.layer(ProjectHandlers.layer)),
+      );
+      const chunks = yield* toolkit
+        .handle("t3_thread_launch", {
+          projectId: harness.projectId,
+          title: "Queued work",
+          message: "Fix the bug.",
+        } as never)
+        .pipe(Stream.unwrap, Stream.runCollect);
+      const result = chunks.at(-1)?.result as {
+        readonly threadId: ThreadId;
+        readonly status?: string;
+        readonly queuedReason?: string;
+      };
+      const firstRun = orchestrator
+        .getThreadProjection(result.threadId)
+        .pipe(Effect.map((projection) => projection.runs[0]));
+      const held = yield* firstRun;
+      const queue = yield* RepoCapWakeQueue.make;
+      yield* queue.queueChanged;
+      const whileFull = (yield* firstRun)?.status;
+      slots.free = 1;
+      yield* queue.queueChanged;
+
+      expect({ status: result.status, queuedReason: result.queuedReason }).toEqual({
+        status: "queued",
+        queuedReason: RepoConcurrencyAdmission.formatRepoCapHeldStartReason(
+          RepoConcurrencyAdmissionTestkit.repoAtCap,
+        ),
+      });
+      expect({ status: held?.status, heldByRepoCap: held?.queueHeldByRepoCap, whileFull }).toEqual({
+        status: "queued",
+        heldByRepoCap: true,
+        whileFull: "queued",
+      });
+      expect((yield* firstRun)?.status).not.toBe("queued");
+      expect(slots.free).toBe(0);
+    }).pipe(Effect.provide(dependencies));
+  },
 );
 
 it.effect(

@@ -901,12 +901,15 @@ export function continuationStartRetryDelayMs(
 }
 
 export function isRestartContinuationSource(
-  source: Pick<OrchestrationV2Run, "status" | "activeAttemptId" | "restartCancelledBackgroundWork">,
+  source: Pick<
+    OrchestrationV2Run,
+    "status" | "activeAttemptId" | "restartCancelledBackgroundWork" | "cancelledByRestart"
+  >,
   providerTurns: ReadonlyArray<Pick<ProviderTurnState, "runAttemptId" | "status">>,
 ): boolean {
   return isRestartNoteSource(source, providerTurns)
     ? (source.restartCancelledBackgroundWork ?? []).some(isAwaitedWork)
-    : source.status === "cancelled";
+    : source.status === "cancelled" && source.cancelledByRestart !== false;
 }
 
 /** Built once per call so long threads are read a bounded number of times, not once per run. */

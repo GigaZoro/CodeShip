@@ -99,7 +99,7 @@ import {
   evaluateRecoveryScarcity,
   threadStartedByUser,
 } from "./RecoveryResumeGuard.ts";
-import { queuedRunsInDeliveryOrder } from "./QueuedRunOrder.ts";
+import { intendedQueuedRun, queuedRunsInDeliveryOrder } from "./QueuedRunOrder.ts";
 import { excludesQuotaVendor } from "./chooseQuotaDestination.ts";
 import { derive } from "@t3tools/provider-core/server/IdAllocator";
 import { typedByPersonInClient } from "./CommandPolicy.ts";
@@ -1907,10 +1907,10 @@ const make = Effect.gen(function* () {
           messageIds: runs.map((queued) => queued.userMessageId),
         },
       );
-      const queued =
-        sent.type === "queued-run.start"
-          ? runs.find((candidate) => candidate.id === sent.runId)
-          : queuedRunsInDeliveryOrder({ runs, messages })[0];
+      const queued = intendedQueuedRun(
+        queuedRunsInDeliveryOrder({ runs, messages }),
+        sent.type === "queued-run.start" ? sent.runId : undefined,
+      );
       if (!queued?.queueNeedsAutoRoute) return yield* run;
       const message = messages.find((entry) => entry.id === queued.userMessageId);
       const background = isBackgroundRun(thread, queued, message);

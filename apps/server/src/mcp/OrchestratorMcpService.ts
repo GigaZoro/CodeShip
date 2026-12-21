@@ -3096,8 +3096,14 @@ const make = Effect.gen(function* () {
           : runStatus === "queued" || runStatus === "starting"
             ? runStatus
             : "running";
-    const waitsForMemory =
-      status === "queued" && statusRun !== undefined && orchestrationV2RunAwaitsMemory(statusRun);
+    const queuedReason =
+      status !== "queued" || statusRun === undefined
+        ? undefined
+        : orchestrationV2RunAwaitsMemory(statusRun)
+          ? MEMORY_QUEUED_REASON
+          : statusRun.queueHeldByRepoCap === true
+            ? RepoConcurrencyAdmission.REPO_CAP_HELD_START_REASON
+            : undefined;
     const derivedResult =
       task.result !== null
         ? task.result
@@ -3154,7 +3160,7 @@ const make = Effect.gen(function* () {
       childRunId: childRun?.id ?? null,
       childNodeId: task.id,
       status,
-      ...(waitsForMemory ? { queuedReason: MEMORY_QUEUED_REASON } : {}),
+      ...(queuedReason === undefined ? {} : { queuedReason }),
       workState,
       hasPendingChildRuns: hasPendingChildRuns(childProjection, childRun),
       providerInstanceId: modelSelection.instanceId,
@@ -5283,7 +5289,11 @@ const make = Effect.gen(function* () {
           nonImplementationRole === undefined &&
           !isPlanInteractionMode;
         const dispatchDelegation = Effect.fn("OrchestratorMcpService.dispatchDelegation")(
-          function* (repoCapBypass: RepoCapBypass | undefined, nonGitWorktree: boolean) {
+          function* (
+            repoCapBypass: RepoCapBypass | undefined,
+            nonGitWorktree: boolean,
+            holdForRepoCap = false,
+          ) {
             if (explicitEnvironmentId !== undefined) {
               return {
                 taskId: yield* delegateToEnvironment(explicitEnvironmentId).pipe(
@@ -5771,7 +5781,12 @@ const make = Effect.gen(function* () {
                 // delegations deliver through the blocking tool call until `awaitTask`
                 // gives up the wait (timeout, cancelled call) and upgrades the wake.
                 completionWake: input.mode === "wait" ? "settled_only" : "always",
-                ...(waitForMemory ? { waitForMemory: true as const } : {}),
+                // A held child starts when a slot frees, so memory is judged then.
+                ...(holdForRepoCap
+                  ? { holdForRepoCap: true as const, waitForMemory: true as const }
+                  : waitForMemory
+                    ? { waitForMemory: true as const }
+                    : {}),
                 ...(reviewForDispatch === undefined ? {} : { review: reviewForDispatch }),
                 ...(serverNote === ""
                   ? {}
@@ -5821,11 +5836,12 @@ const make = Effect.gen(function* () {
             );
             // The child's preparing run already counts against the repo cap, so its checkout is
             // prepared after the admission reservation ends rather than counted twice meanwhile.
-            // A child held for memory is prepared by the workspace.prepare its admission adds;
-            // preparing it here too could set up the same checkout twice.
+            // A child held for memory or a repository slot is prepared by the workspace.prepare
+            // its admission adds; preparing it here too could set up the same checkout twice.
             const prepareChildRun =
               childThreadId !== null &&
               childRunEvent?.event.type === "run.created" &&
+              childRunEvent.event.payload.queueHeldByRepoCap !== true &&
               childRunEvent.event.payload.workspacePreparation !== undefined &&
               childRunEvent.event.payload.memoryAdmission === undefined
                 ? threadLaunch.prepareRun({
@@ -5953,6 +5969,7 @@ const make = Effect.gen(function* () {
                     caller: parent.thread,
                     runId: parentRun.id,
                     use: (bypass) => dispatchDelegation(bypass, nonGitWorktree),
+                    hold: () => dispatchDelegation(undefined, nonGitWorktree, true),
                   });
           if (prepareChildRun !== undefined) yield* prepareChildRun;
           return { scope, parentRun, taskId, existingForScopeKey: false };
@@ -6278,6 +6295,8 @@ const make = Effect.gen(function* () {
         }
         const createBatch = Effect.fn("OrchestratorMcpService.createThreadsBatch")(function* (
           repoCapBypass: RepoCapBypass | undefined,
+          /** Why the repository's cap holds each implementation thread's first run for a slot. */
+          heldReason?: string,
         ) {
           // Every thread's provider re-check shares the request's one wait.
           const recheckBy = yield* recheckDeadline;
@@ -6423,6 +6442,9 @@ const make = Effect.gen(function* () {
                         }),
                         text: request.prompt,
                         attachments: [],
+                        ...(heldReason !== undefined && !holdsNoSlot(request)
+                          ? { holdForRepoCap: true as const }
+                          : {}),
                       };
                 const created = yield* threadManagement
                   .dispatch({
@@ -6571,6 +6593,13 @@ const make = Effect.gen(function* () {
                   ),
                   runId: run?.id ?? null,
                   status: run?.status ?? "idle",
+                  // A replay finds the run its first request held, still waiting or since started.
+                  ...(run?.status === "queued" && run.queueHeldByRepoCap === true
+                    ? {
+                        queuedReason:
+                          heldReason ?? RepoConcurrencyAdmission.REPO_CAP_HELD_START_REASON,
+                      }
+                    : {}),
                   title: projection.thread.title,
                   createdBy: projection.thread.createdBy,
                   creationSource: projection.thread.creationSource,
@@ -6601,7 +6630,14 @@ const make = Effect.gen(function* () {
                   checkoutPath: parent.thread.worktreePath,
                   caller: parent.thread,
                   runId: parentRun.id,
-                  use: createBatch,
+                  use: (bypass) => createBatch(bypass),
+                  // A thread without a prompt has no first run to hold, so at the cap the batch is
+                  // refused, as a launch without a message is.
+                  ...(input.threads.every(
+                    (request) => holdsNoSlot(request) || request.prompt !== undefined,
+                  )
+                    ? { hold: (reason: string) => createBatch(undefined, reason) }
+                    : {}),
                 });
         return { threads: created };
       },

@@ -45,7 +45,10 @@ import * as RepoConcurrencyAdmission from "../../../peer/RepoConcurrencyAdmissio
 import { isNonImplementationThread } from "../../../peer/ThreadIntent.ts";
 import * as ScheduledTasks from "../../../scheduledTasks/ScheduledTaskService.ts";
 import { repoCapQueueHeldMessage } from "../../../orchestration-v2/Orchestrator.ts";
-import { queuedRunsInDeliveryOrder } from "../../../orchestration-v2/QueuedRunOrder.ts";
+import {
+  awaitsRepoCapLaunch,
+  queuedRunsInDeliveryOrder,
+} from "../../../orchestration-v2/QueuedRunOrder.ts";
 import { rejectionText } from "../../../orchestration-v2/runOutput.ts";
 import { ThreadToolkit } from "./tools.ts";
 import { SettlementRequests } from "../../../peer/SettlementRequests.ts";
@@ -588,17 +591,19 @@ export const layer = McpToolAccess.toLayer(ThreadToolkit, {
         if (input.action === "resume") {
           // Starting a message that waits for a repository slot by hand would exceed the cap; the
           // repo-cap queue starts it when a slot frees.
-          const { projection } = yield* readThread(input.threadId, ["runs", "messages"]);
-          const waitingForSlot = queuedRunsInDeliveryOrder(projection).filter(
-            (run) => run.queueHeldByRepoCap === true,
-          );
+          const { scope, caller, projection } = yield* readThread(input.threadId, [
+            "runs",
+            "messages",
+          ]);
+          const queued = queuedRunsInDeliveryOrder(projection);
+          const waitingForSlot = queued.filter((run) => run.queueHeldByRepoCap === true);
           if (waitingForSlot.length > 0) {
             return yield* new OrchestratorMcpFailure({
               code: "invalid_request",
               message: repoCapQueueHeldMessage(waitingForSlot.length),
             });
           }
-          return yield* dispatch(input.threadId, (common) =>
+          const resume = dispatch(input.threadId, (common) =>
             input.queuedRunId === undefined
               ? { ...common, type: "queue.resume", respectRepoCapHold: true }
               : {
@@ -608,6 +613,30 @@ export const layer = McpToolAccess.toLayer(ThreadToolkit, {
                   respectRepoCapHold: true,
                 },
           );
+          // Resuming an unstarted held launch after Stop still takes a repository slot; general
+          // idle resumes outside the held-launch lifecycle remain separate (AB#8193).
+          if (
+            queued.length === 0 ||
+            !awaitsRepoCapLaunch(projection.runs) ||
+            !RepoConcurrencyAdmission.wakesIdleImplementationThread({
+              target: projection,
+              senderThreadId: caller?.id,
+              linkedCaller: scope.client?.linked === true,
+              mode: "queue",
+            })
+          )
+            return yield* resume;
+          return yield* withRepoSlotOrUserRequest({
+            admission: yield* Effect.serviceOption(
+              RepoConcurrencyAdmission.RepoConcurrencyAdmission,
+            ),
+            projections: yield* Effect.serviceOption(ProjectionStore.ProjectionStoreV2),
+            projectId: projection.thread.projectId,
+            wakeThreadId: projection.thread.id,
+            caller,
+            runId: caller?.activeRunId ?? null,
+            use: () => resume,
+          });
         }
         const runId = yield* required(input.queuedRunId, "queuedRunId");
         switch (input.action) {
