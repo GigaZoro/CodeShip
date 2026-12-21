@@ -59,12 +59,14 @@ import { AccountRouting, layer as accountRoutingLayer, runLiftsScope } from "./A
 import { limitFailoverCommand, limitRecoveryCommand } from "./UsageLimitRecoveryWorker.ts";
 import { PullRequestProviderError } from "@t3tools/source-control-core/server/PullRequestProvider";
 import { createOrchestrationV2TurnItemVisibility } from "@t3tools/shared/orchestrationV2Timeline";
+import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as McpProviderSessions from "@t3tools/provider-core/server/McpProviderSessions";
 import * as SourceControlProviderRegistry from "../sourceControl/SourceControlProviderRegistry.ts";
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, it } from "@effect/vitest";
 import { vi } from "vite-plus/test";
+import * as Cause from "effect/Cause";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
@@ -215,8 +217,87 @@ const autoDecision = {
 const alternateInstanceId = ProviderInstanceId.make("codex_alternate");
 const OWED_SCOPE_KEY = SpawnScopeKey.make("ado:10774:owed");
 
+// Keep runtimeLayer tests independent of the host checkout's dirty or ahead Git state: real Git
+// tests create temporary repositories under os.tmpdir().
+const layerVcsProcessTest = Layer.effect(
+  VcsProcess.VcsProcess,
+  Effect.gen(function* () {
+    const inner = yield* VcsProcess.VcsProcess;
+    const fileSystem = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+    const platform = yield* HostProcess.Platform;
+    const canonicalPath = (value: string) => {
+      const resolved = path.resolve(value);
+      return fileSystem.realPath(resolved).pipe(
+        Effect.orElseSucceed(() => resolved),
+        Effect.map((candidate) => (platform === "win32" ? candidate.toLowerCase() : candidate)),
+      );
+    };
+    const liveCheckoutRoot = yield* canonicalPath(path.resolve(import.meta.dirname, "../../../.."));
+    const isInsideLiveCheckout = (cwd: string) =>
+      Effect.map(canonicalPath(cwd), (resolved) => {
+        const rel = path.relative(liveCheckoutRoot, resolved);
+        return rel === "" || (!rel.startsWith("..") && !path.isAbsolute(rel));
+      });
+    const targetPathsOf = (input: VcsProcess.VcsProcessInput): ReadonlyArray<string> => {
+      const targets = [input.cwd];
+      if (input.command === "git") {
+        let effectiveCwd = input.cwd;
+        for (let i = 0; i < input.args.length; i += 1) {
+          const arg = input.args[i]!;
+          if (arg === "--") break;
+          if (arg === "-C") {
+            const value = input.args[i + 1];
+            if (value !== undefined) {
+              effectiveCwd = path.resolve(effectiveCwd, value);
+              targets.push(effectiveCwd);
+              i += 1;
+            }
+          } else if (arg.startsWith("-C") && arg.length > 2) {
+            effectiveCwd = path.resolve(effectiveCwd, arg.slice(2));
+            targets.push(effectiveCwd);
+          } else if (arg === "--git-dir" || arg === "--work-tree") {
+            const value = input.args[i + 1];
+            if (value !== undefined) {
+              targets.push(path.resolve(effectiveCwd, value));
+              i += 1;
+            }
+          } else if (arg.startsWith("--git-dir=") || arg.startsWith("--work-tree=")) {
+            targets.push(path.resolve(effectiveCwd, arg.slice(arg.indexOf("=") + 1)));
+          }
+        }
+        for (const [key, value] of Object.entries(input.env ?? {})) {
+          const upper = key.toUpperCase();
+          if (
+            value &&
+            (upper === "GIT_DIR" || upper === "GIT_COMMON_DIR" || upper === "GIT_WORK_TREE")
+          ) {
+            targets.push(path.resolve(effectiveCwd, value));
+          }
+        }
+      }
+      return targets;
+    };
+    return {
+      run: (input) =>
+        Effect.gen(function* () {
+          for (const candidate of targetPathsOf(input)) {
+            if (yield* isInsideLiveCheckout(candidate)) {
+              return yield* Effect.die(
+                new Error(
+                  `runtimeLayer.test.ts must not run VcsProcess (${input.operation}) inside the live repository checkout (${candidate}); use a synthetic path or a temp repo under os.tmpdir().`,
+                ),
+              );
+            }
+          }
+          return yield* inner.run(input);
+        }),
+    };
+  }),
+).pipe(Layer.provide(VcsProcess.layer));
+
 const layerVcsDriverRegistryTest = VcsDriverRegistry.layer.pipe(
-  Layer.provide(VcsProcess.layer),
+  Layer.provide(layerVcsProcessTest),
   Layer.provide(layerServerConfig),
   Layer.provide(layerPlatformTest),
 );
@@ -457,6 +538,7 @@ const makeRuntimeTestLayer = (database = SqlitePersistence.layerMemory) =>
     Layer.provide(layerServerConfig),
     Layer.provideMerge(ServerSettings.layerTest()),
     Layer.provide(layerTestProviderInstanceRegistry),
+    Layer.provideMerge(layerVcsProcessTest),
     Layer.provide(layerGitWorkflowTest),
     Layer.provide(layerProjectServiceTest),
     Layer.provide(layerPlatformTest),
@@ -493,6 +575,7 @@ const layerLegacyImportTest = Layer.merge(RuntimeLayer.layer, layerProjectionRep
   Layer.provide(layerServerConfig),
   Layer.provide(Layer.merge(ServerSettings.layerTest(), MemoryAdmission.layerTest())),
   Layer.provide(layerTestProviderInstanceRegistry),
+  Layer.provide(layerVcsProcessTest),
   Layer.provide(layerGitWorkflowTest),
   Layer.provide(layerProjectServiceTest),
   Layer.provide(layerPlatformTest),
@@ -625,6 +708,7 @@ const layerProjectDeletionTest = Layer.mergeAll(
   Layer.provideMerge(layerServerConfig),
   Layer.provide(Layer.merge(ServerSettings.layerTest(), MemoryAdmission.layerTest())),
   Layer.provide(layerTestProviderInstanceRegistry),
+  Layer.provide(layerVcsProcessTest),
   Layer.provide(layerGitWorkflowTest),
   Layer.provideMerge(layerPlatformTest),
 );
@@ -13969,7 +14053,7 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
         const orchestrator = yield* Orchestrator.OrchestratorV2;
         const recovery = yield* ProviderRuntimeRecoveryService.ProviderRuntimeRecoveryService;
         const threadId = ThreadId.make(`runtime-layer-reopen-retry-${revivalMode}`);
-        const scheduledMessageId = MessageId.make(`${threadId}:scheduled`);
+        const queuedMessageId = MessageId.make(`${threadId}:queued`);
         yield* orchestrator.dispatch({
           type: "thread.create",
           commandId: CommandId.make(`${threadId}:create`),
@@ -13982,7 +14066,7 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
           runtimeMode: "full-access",
           interactionMode: "default",
           branch: null,
-          worktreePath: process.cwd(),
+          worktreePath: `/workspace/${threadId}`,
         });
         yield* orchestrator.dispatch({
           type: "message.dispatch",
@@ -13999,15 +14083,14 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
         const active = (yield* orchestrator.getThreadProjection(threadId)).runs[0]!;
         yield* orchestrator.dispatch({
           type: "message.dispatch",
-          commandId: CommandId.make(`${threadId}:scheduled`),
+          commandId: CommandId.make(`${threadId}:queued`),
           threadId,
-          messageId: scheduledMessageId,
-          scheduledTaskId: ScheduledTaskId.make(`${threadId}:task`),
-          text: "Scheduled",
+          messageId: queuedMessageId,
+          text: "Queued unattended work",
           attachments: [],
           dispatchMode: { type: "queue_after_active" },
-          createdBy: "user",
-          creationSource: "web",
+          createdBy: "agent",
+          creationSource: "mcp",
         });
         yield* orchestrator.dispatch({
           type: "run.interrupt",
@@ -14023,7 +14106,7 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
         });
         yield* orchestrator.resumeQueuedRuns;
         const started = (yield* orchestrator.getThreadProjection(threadId)).runs.find(
-          (run) => run.userMessageId === scheduledMessageId,
+          (run) => run.userMessageId === queuedMessageId,
         )!;
         assert.equal(started.status, "starting");
         assert.equal(started.queueReleasedBy, "client");
@@ -14059,6 +14142,47 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
       }),
   );
 
+  it.effect("refuses VcsProcess commands targeting the live repository checkout", () =>
+    Effect.gen(function* () {
+      const vcsProcess = yield* VcsProcess.VcsProcess;
+      const fileSystem = yield* FileSystem.FileSystem;
+      const blocked = yield* Effect.exit(
+        vcsProcess.run({
+          operation: "test.liveCheckoutGuard",
+          command: "git",
+          args: ["status"],
+          cwd: process.cwd(),
+        }),
+      );
+      assert.isTrue(Exit.isFailure(blocked));
+      if (Exit.isFailure(blocked)) {
+        assert.include(Cause.pretty(blocked.cause), "must not run VcsProcess");
+      }
+
+      const tempDir = yield* fileSystem.makeTempDirectoryScoped({ prefix: "t3-vcs-guard-" });
+      const blockedByDashC = yield* Effect.exit(
+        vcsProcess.run({
+          operation: "test.liveCheckoutGuard.dashC",
+          command: "git",
+          args: ["-C", process.cwd(), "status"],
+          cwd: tempDir,
+        }),
+      );
+      assert.isTrue(Exit.isFailure(blockedByDashC));
+      if (Exit.isFailure(blockedByDashC)) {
+        assert.include(Cause.pretty(blockedByDashC.cause), "must not run VcsProcess");
+      }
+
+      const allowed = yield* vcsProcess.run({
+        operation: "test.liveCheckoutGuard.tempDir",
+        command: "git",
+        args: ["--version"],
+        cwd: tempDir,
+      });
+      assert.equal(allowed.exitCode, 0);
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  );
+
   it.effect.each(["usage-limit-failover", "mcp-steer", "promote-steer", "person-steer"] as const)(
     "scopes explicitWorktreeRetry to the reopened attempt across replacement attempt %s",
     (replacement) =>
@@ -14080,7 +14204,7 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
           runtimeMode: "full-access",
           interactionMode: "default",
           branch: null,
-          worktreePath: process.cwd(),
+          worktreePath: `/workspace/${threadId}`,
         });
         yield* orchestrator.dispatch({
           type: "message.dispatch",
