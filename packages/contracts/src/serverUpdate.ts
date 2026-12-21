@@ -51,10 +51,34 @@ export const ServerSelfUpdateProgressEvent = Schema.Union([
 ]);
 export type ServerSelfUpdateProgressEvent = typeof ServerSelfUpdateProgressEvent.Type;
 
+const SERVER_PRE_INSTALL_FAILURE_CODES = [
+  "db-backup-space",
+  "db-backup-failed",
+  "db-pin-busy",
+  "db-pin-timeout",
+  "db-pin-failed",
+  "db-pin-not-wal",
+  "db-pin-rollback-failed",
+  "preflight-blocked",
+  "target-runtime-missing",
+  "candidate-start-failed",
+  "rollback-interrupted",
+] as const;
+export const ServerPreInstallFailureCode = Schema.Literals(SERVER_PRE_INSTALL_FAILURE_CODES);
+export type ServerPreInstallFailureCode = typeof ServerPreInstallFailureCode.Type;
+
+export const isServerPreInstallFailureCode = (
+  value: string | undefined,
+): value is ServerPreInstallFailureCode =>
+  value !== undefined &&
+  (SERVER_PRE_INSTALL_FAILURE_CODES as ReadonlyArray<string>).includes(value);
+
 export class ServerSelfUpdateError extends Schema.TaggedError<ServerSelfUpdateError>()(
   "ServerSelfUpdateError",
   {
     reason: TrimmedNonEmptyString,
+    preInstallFailureCode: Schema.optionalKey(ServerPreInstallFailureCode),
+    neededFreeBytes: Schema.optionalKey(NonNegativeInt),
     /** Set when the host's desktop app refused only because its build and saved tracks differ. */
     trackMismatch: Schema.optionalKey(
       Schema.Struct({
@@ -96,6 +120,10 @@ export type ServerUpdateFirstTurnCache = typeof ServerUpdateFirstTurnCache.Type;
 /** The most receipts one read returns. */
 export const SERVER_UPDATE_RECEIPTS_MAX = 50;
 
+const ServerUpdateHold = Schema.Struct({
+  reason: TrimmedNonEmptyString,
+});
+
 /** What one update attempt cost, written by the server that started after it. */
 export const ServerUpdateReceipt = Schema.Struct({
   id: TrimmedNonEmptyString,
@@ -120,6 +148,8 @@ export const ServerUpdateReceipt = Schema.Struct({
     logPath: Schema.NullOr(Schema.String),
     reason: Schema.NullOr(Schema.String),
   }),
+  /** Set when automatic updates held a repeating pre-install failure without draining. */
+  hold: Schema.optionalKey(ServerUpdateHold),
   firstTurnCache: Schema.Array(ServerUpdateFirstTurnCache),
 });
 export type ServerUpdateReceipt = typeof ServerUpdateReceipt.Type;

@@ -50,6 +50,10 @@ import { runStagedServicePreflight } from "./servicePreflight.ts";
 import type { SupportedLauncherProtocol } from "./serviceProtocol.ts";
 import * as ServiceLauncherClient from "./serviceLauncherClient.ts";
 import { decodeServiceUnit, isExactServiceVersion } from "./serviceProtocol.ts";
+import {
+  checkDatabaseBackupPrecondition,
+  type DatabaseBackupPreconditionFailure,
+} from "../serviceLauncher.ts";
 import * as UpdateDrain from "./updateDrain.ts";
 import * as UpdateReceipts from "./updateReceipts.ts";
 
@@ -73,6 +77,18 @@ export interface PreparedServerSelfUpdate {
   readonly runtimePath: string;
   readonly migratesDatabase: boolean;
 }
+
+export class DatabaseBackupPrecondition extends Context.Reference<
+  (input: {
+    readonly baseDir: string;
+    readonly dbPath: string;
+  }) => Effect.Effect<DatabaseBackupPreconditionFailure | undefined>
+>("t3/cloud/selfUpdate/DatabaseBackupPrecondition", {
+  defaultValue:
+    () =>
+    ({ baseDir, dbPath }) =>
+      Effect.promise((signal) => checkDatabaseBackupPrecondition(baseDir, dbPath, { signal })),
+}) {}
 
 export class ServerSelfUpdate extends Context.Service<
   ServerSelfUpdate,
@@ -206,6 +222,7 @@ export const make = Effect.fn("cloud.server_self_update.make")(function* () {
   const serviceScope = yield* Effect.scope;
   const updateDrain = yield* UpdateDrain.UpdateDrain;
   const receipts = yield* UpdateReceipts.UpdateReceipts;
+  const backupPrecondition = yield* DatabaseBackupPrecondition;
   // The version each prepared desktop update installs, for its receipt when a client commits it.
   const desktopTargets = new Map<string, string>();
   const inFlight = yield* Ref.make(false);
@@ -363,7 +380,11 @@ export const make = Effect.fn("cloud.server_self_update.make")(function* () {
     }).pipe(
       Effect.mapError((error) => {
         if (error._tag === "PinnedRuntimePreflightBlockedError") {
-          return failWith(error.reason, error);
+          return new ServerSelfUpdateError({
+            reason: error.reason,
+            preInstallFailureCode: "preflight-blocked",
+            cause: error,
+          });
         }
         if (mirror !== undefined && isUnpublishedRelease(error)) {
           return failWith(
@@ -395,6 +416,24 @@ export const make = Effect.fn("cloud.server_self_update.make")(function* () {
     });
     return prepared;
   });
+
+  const verifyBackupPrecondition = Effect.fn("cloud.server_self_update.verify_backup_precondition")(
+    function* (prepared: PreparedServerSelfUpdate) {
+      if (!prepared.migratesDatabase) return;
+      const failure = yield* backupPrecondition({
+        baseDir: serverConfig.baseDir,
+        dbPath: serverConfig.dbPath,
+      });
+      if (failure === undefined) return;
+      return yield* new ServerSelfUpdateError({
+        reason: failure.reason,
+        preInstallFailureCode: failure.code,
+        ...(failure.neededFreeBytes === undefined
+          ? {}
+          : { neededFreeBytes: failure.neededFreeBytes }),
+      });
+    },
+  );
 
   const handoffBootServiceRuntime = Effect.fn("cloud.server_self_update.handoff_runtime")(
     function* (
@@ -500,8 +539,10 @@ export const make = Effect.fn("cloud.server_self_update.make")(function* () {
     }
     return yield* Effect.gen(function* () {
       const cached = yield* cachedPreparedFor(targetVersion);
-      if (cached !== undefined) return cached;
-      return yield* stageBootServiceRuntime(targetVersion, launcherProtocol, reportProgress);
+      const ready =
+        cached ?? (yield* stageBootServiceRuntime(targetVersion, launcherProtocol, reportProgress));
+      yield* verifyBackupPrecondition(ready);
+      return ready;
     }).pipe(Effect.ensuring(Ref.set(inFlight, false)));
   });
 
@@ -536,6 +577,9 @@ export const make = Effect.fn("cloud.server_self_update.make")(function* () {
       const ready =
         cached ??
         (yield* stageBootServiceRuntime(prepared.targetVersion, launcherProtocol, reportProgress));
+      if (cached === undefined) {
+        yield* verifyBackupPrecondition(ready);
+      }
       return yield* handoffBootServiceRuntime(
         ready,
         reportProgress,
@@ -632,6 +676,7 @@ export const make = Effect.fn("cloud.server_self_update.make")(function* () {
         yield* Ref.set(inFlight, false);
         return { targetVersion, method: "boot-service" as const };
       }
+      yield* verifyBackupPrecondition(prepared);
       return yield* handoffBootServiceRuntime(
         prepared,
         reportProgress,

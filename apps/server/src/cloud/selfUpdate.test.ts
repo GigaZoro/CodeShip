@@ -53,6 +53,7 @@ interface HarnessOptions {
   readonly environment?: NodeJS.ProcessEnv;
   readonly homeDirectory?: string;
   readonly platform?: NodeJS.Platform;
+  readonly backupPrecondition?: typeof ServerSelfUpdate.DatabaseBackupPrecondition.Service;
 }
 
 // The process list `lsof` prints when no t3 runtime is running.
@@ -211,6 +212,14 @@ const makeHarness = Effect.fn("test.make_self_update_harness")(function* (
       Effect.sync(() => {
         receipts.push(`failed ${reason}`);
       }),
+    recordPreInstallFailure: (input) =>
+      Effect.sync(() => {
+        receipts.push(`pre-install-failed ${input.method} ${input.targetVersion} ${input.reason}`);
+      }),
+    recordHold: (input) =>
+      Effect.sync(() => {
+        receipts.push(`held ${input.method} ${input.targetVersion} ${input.reason}`);
+      }),
     settleAfterRestart: Effect.undefined,
     list: () => Effect.succeed([]),
   });
@@ -220,6 +229,10 @@ const makeHarness = Effect.fn("test.make_self_update_harness")(function* (
     admitting: 0,
   });
   const selfUpdate = yield* ServerSelfUpdate.make().pipe(
+    Effect.provideService(
+      ServerSelfUpdate.DatabaseBackupPrecondition,
+      options.backupPrecondition ?? ServerSelfUpdate.DatabaseBackupPrecondition.defaultValue(),
+    ),
     Effect.provideService(UpdateDrain.UpdateDrain, drainRef),
     Effect.provideService(UpdateReceipts.UpdateReceipts, updateReceipts),
     Effect.provideService(ProcessRunner.ProcessRunner, runner),
@@ -917,6 +930,61 @@ it.layer(NodeServices.layer)("moving launchers when a self-update activates", (i
         expect((yield* fs.readDirectory(versionsDir)).toSorted()).toEqual(
           [packageJson.version, newerVersion].toSorted(),
         );
+      }),
+  );
+
+  it.effect(
+    "checks the database backup precondition before handing off a migrating update and skips non-migrating ones",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const migrating = yield* makeHarness({ preflightMigratesDatabase: true });
+        yield* fs.makeDirectory(path.dirname(migrating.dbPath), { recursive: true });
+        // Invalid SQLite page size with WAL header markers makes the WAL pin fail deterministically.
+        const corruptWalHeader = Buffer.alloc(4096);
+        corruptWalHeader.write("SQLite format 3\0", 0, "latin1");
+        corruptWalHeader.set([0, 3, 2, 2], 16);
+        yield* fs.writeFile(migrating.dbPath, corruptWalHeader);
+
+        const prepareFailure = yield* migrating.selfUpdate
+          .prepare({ targetVersion: "1.1.0" })
+          .pipe(Effect.flip);
+        expect(prepareFailure.preInstallFailureCode).toBe("db-pin-failed");
+        expect(prepareFailure.reason).toContain("db-pin-failed");
+        expect(migrating.order).toEqual(["download", "extract", "preflight"]);
+        expect((yield* SubscriptionRef.get(migrating.drainRef)).holders).toBe(0);
+
+        const updateFailure = yield* migrating.selfUpdate
+          .update({ targetVersion: "1.1.0" })
+          .pipe(Effect.flip);
+        expect(updateFailure.preInstallFailureCode).toBe("db-pin-failed");
+        expect(updateFailure.reason).toContain("db-pin-failed");
+        expect(migrating.order).not.toContain("accept");
+        expect((yield* SubscriptionRef.get(migrating.drainRef)).holders).toBe(0);
+
+        const fullDisk = yield* makeHarness({
+          preflightMigratesDatabase: true,
+          backupPrecondition: () =>
+            Effect.succeed({
+              code: "db-backup-space",
+              reason:
+                "Not enough free disk space to back up the database before updating: 10.5 GB needed, 8.0 GB free.",
+              neededFreeBytes: 11_274_289_152,
+            }),
+        });
+        const spaceFailure = yield* fullDisk.selfUpdate
+          .prepare({ targetVersion: "1.1.0" })
+          .pipe(Effect.flip);
+        expect(spaceFailure.preInstallFailureCode).toBe("db-backup-space");
+        expect(spaceFailure.neededFreeBytes).toBe(11_274_289_152);
+        expect(fullDisk.order).not.toContain("accept");
+
+        const nonMigrating = yield* makeHarness({ preflightMigratesDatabase: false });
+        yield* fs.makeDirectory(path.dirname(nonMigrating.dbPath), { recursive: true });
+        yield* fs.writeFile(nonMigrating.dbPath, corruptWalHeader);
+        const prepared = yield* nonMigrating.selfUpdate.prepare({ targetVersion: "1.1.0" });
+        expect(prepared.migratesDatabase).toBe(false);
       }),
   );
 });

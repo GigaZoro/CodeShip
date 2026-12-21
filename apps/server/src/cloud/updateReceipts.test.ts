@@ -330,5 +330,54 @@ it.layer(NodeServices.layer)("update receipts", (it) => {
         }),
       ),
     );
+
+    it.effect(
+      "records pre-install failures and held attempts without draining or cutting work",
+      () =>
+        withDatabase(
+          Effect.gen(function* () {
+            const baseDir = yield* (yield* FileSystem.FileSystem).makeTempDirectoryScoped();
+            yield* TestClock.setTime(Date.parse(at("10:00:00")));
+            const server = yield* boot(baseDir, "1.0.0");
+            const reason =
+              "Database backup precondition failed (db-pin-failed): The WAL pin exited (9) before pinning.";
+            yield* server.recordPreInstallFailure({
+              method: "boot-service",
+              targetVersion: "1.1.0",
+              reason,
+            });
+            yield* server.recordHold({
+              method: "boot-service",
+              targetVersion: "1.1.0",
+              reason,
+            });
+
+            const receipts = yield* server.list({ limit: 10 });
+            expect(receipts).toHaveLength(2);
+            expect(receipts[0]).toMatchObject({
+              fromVersion: "1.0.0",
+              targetVersion: "1.1.0",
+              runningVersion: "1.0.0",
+              drainMs: 0,
+              turnsCut: {},
+              lostCommands: 0,
+              installer: { outcome: "not-applied", exitCode: null, reason },
+              hold: { reason },
+              firstTurnCache: [],
+            });
+            expect(receipts[1]).toMatchObject({
+              fromVersion: "1.0.0",
+              targetVersion: "1.1.0",
+              runningVersion: "1.0.0",
+              drainMs: 0,
+              turnsCut: {},
+              lostCommands: 0,
+              installer: { outcome: "failed", exitCode: null, reason },
+              firstTurnCache: [],
+            });
+            expect(receipts[1]?.hold).toBeUndefined();
+          }),
+        ),
+    );
   });
 });

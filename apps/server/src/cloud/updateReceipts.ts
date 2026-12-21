@@ -94,6 +94,24 @@ export class UpdateReceipts extends Context.Service<
      */
     readonly recordInstallFailure: (reason: string) => Effect.Effect<void>;
     /**
+     * Records an update attempt that failed a pre-install check before draining or stopping this
+     * server. Never fails.
+     */
+    readonly recordPreInstallFailure: (input: {
+      readonly method: ServerSelfUpdateMethod;
+      readonly targetVersion: string;
+      readonly reason: string;
+    }) => Effect.Effect<void>;
+    /**
+     * Records that automatic updates held a repeating pre-install failure without draining or
+     * retrying until a relevant condition changes. Never fails.
+     */
+    readonly recordHold: (input: {
+      readonly method: ServerSelfUpdateMethod;
+      readonly targetVersion: string;
+      readonly reason: string;
+    }) => Effect.Effect<void>;
+    /**
      * Writes the receipt of the attempt an earlier server handed off, once its cut runs and lost
      * commands are recorded. Writes nothing when no attempt is pending.
      */
@@ -354,6 +372,78 @@ export const make = Effect.fn("cloud.update_receipts.make")(function* (options?:
     ),
   );
 
+  let preHandoffSeq = 0;
+  const writePreHandoffReceipt = Effect.fn("UpdateReceipts.writePreHandoffReceipt")(
+    function* (input: {
+      readonly kind: "pre-install-failed" | "held";
+      readonly method: ServerSelfUpdateMethod;
+      readonly targetVersion: string;
+      readonly reason: string;
+    }) {
+      const nowMillis = yield* Clock.currentTimeMillis;
+      const timestamp = isoAt(nowMillis);
+      const seq = String(++preHandoffSeq).padStart(6, "0");
+      const receipt: StoredReceipt = {
+        id: `update:${version}:${input.targetVersion}:${nowMillis}:${seq}:${input.kind}`,
+        method: input.method,
+        track: "cold",
+        fromVersion: version,
+        targetVersion: input.targetVersion,
+        runningVersion: version,
+        handedOffAt: timestamp,
+        settledAt: timestamp,
+        drainMs: 0,
+        turnsCut: {},
+        lostCommands: 0,
+        installer: {
+          outcome: input.kind === "held" ? "not-applied" : "failed",
+          exitCode: null,
+          logPath: yield* installerLogPath(input.method),
+          reason: input.reason,
+        },
+        ...(input.kind === "held" ? { hold: { reason: input.reason } } : {}),
+      };
+      const receiptJson = yield* encodeStoredReceipt(receipt);
+      const warmJson = yield* encodeWarmThreads([]);
+      yield* sql`
+        INSERT OR IGNORE INTO server_update_receipts
+          (receipt_id, settled_at, receipt_json, warm_thread_ids_json)
+        VALUES (${receipt.id}, ${timestamp}, ${receiptJson}, ${warmJson})
+      `;
+      yield* Effect.logInfo("Recorded the server update receipt.", {
+        receiptId: receipt.id,
+        fromVersion: receipt.fromVersion,
+        targetVersion: receipt.targetVersion,
+        outcome: receipt.installer.outcome,
+        ...(receipt.hold === undefined ? {} : { holdReason: receipt.hold.reason }),
+        turnsCut: {},
+        lostCommands: 0,
+      });
+    },
+  );
+
+  const recordPreInstallFailure: UpdateReceipts["Service"]["recordPreInstallFailure"] = Effect.fn(
+    "UpdateReceipts.recordPreInstallFailure",
+  )(
+    function* (input) {
+      yield* writePreHandoffReceipt({ kind: "pre-install-failed", ...input });
+    },
+    Effect.catchCause((cause) =>
+      Effect.logWarning("Could not record the pre-install update failure receipt.", { cause }),
+    ),
+  );
+
+  const recordHold: UpdateReceipts["Service"]["recordHold"] = Effect.fn(
+    "UpdateReceipts.recordHold",
+  )(
+    function* (input) {
+      yield* writePreHandoffReceipt({ kind: "held", ...input });
+    },
+    Effect.catchCause((cause) =>
+      Effect.logWarning("Could not record the held update receipt.", { cause }),
+    ),
+  );
+
   // The old server holds every start from the handoff on, so the first turn after it ran on the
   // new server, even one recovery resumed before the receipt settled.
   const firstTurnCache = Effect.fn("UpdateReceipts.firstTurnCache")(function* (
@@ -416,7 +506,14 @@ export const make = Effect.fn("cloud.update_receipts.make")(function* (options?:
     Effect.mapError(receiptsError("listUpdateReceipts")),
   );
 
-  return UpdateReceipts.of({ recordHandoff, recordInstallFailure, settleAfterRestart, list });
+  return UpdateReceipts.of({
+    recordHandoff,
+    recordInstallFailure,
+    recordPreInstallFailure,
+    recordHold,
+    settleAfterRestart,
+    list,
+  });
 });
 
 const noTurnYet = (warm: WarmThread): ServerUpdateFirstTurnCache => ({

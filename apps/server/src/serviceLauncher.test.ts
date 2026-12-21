@@ -23,9 +23,11 @@ import {
   renderBootServiceUnit,
 } from "./cloud/bootService.ts";
 import {
+  checkDatabaseBackupPrecondition,
   databaseBackupBlocker,
   Launcher,
   main,
+  readDatabaseBackupCondition,
   readServiceEnvironment,
   type BackupSpaceProbe,
   readServiceState,
@@ -3052,5 +3054,80 @@ setInterval(() => {}, 1_000);
       assert.include(blocker ?? "", "10.5 GB needed, 8.0 GB free");
       assert.include(blocker ?? "", "The server was not stopped");
     }),
+  );
+
+  it.effect(
+    "checks database backup preconditions before draining and reads backup conditions",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const root = yield* fs.makeTempDirectoryScoped({
+          prefix: "t3-service-launcher-precondition-",
+        });
+        const databasePath = path.join(root, "userdata", "state.sqlite");
+
+        assert.isUndefined(
+          yield* Effect.promise(() => checkDatabaseBackupPrecondition(root, databasePath)),
+        );
+
+        yield* fs.makeDirectory(path.dirname(databasePath), { recursive: true });
+        const writer = new NodeSqlite.DatabaseSync(databasePath);
+        writer.exec(
+          "PRAGMA journal_mode = WAL; PRAGMA wal_autocheckpoint = 0; CREATE TABLE t (x); INSERT INTO t VALUES (1);",
+        );
+        writer.close();
+
+        assert.isUndefined(
+          yield* Effect.promise(() =>
+            checkDatabaseBackupPrecondition(root, databasePath, {
+              backupSpaceProbe: { readFreeBytes: () => Promise.resolve(2 * 1024 ** 3) },
+            }),
+          ),
+        );
+
+        const busyWriter = new NodeSqlite.DatabaseSync(databasePath);
+        busyWriter.exec("PRAGMA wal_autocheckpoint = 0;");
+        const reader = new NodeSqlite.DatabaseSync(databasePath);
+        reader.exec("BEGIN");
+        reader.prepare("SELECT count(*) FROM t").get();
+        let readerOpen = true;
+        const closeReader = () => {
+          if (!readerOpen) return;
+          readerOpen = false;
+          reader.close();
+        };
+        yield* Effect.addFinalizer(() => Effect.sync(closeReader));
+        busyWriter.exec("INSERT INTO t VALUES (2)");
+        busyWriter.close();
+
+        const busy = yield* Effect.promise(() =>
+          checkDatabaseBackupPrecondition(root, databasePath, {
+            backupSpaceProbe: { readFreeBytes: () => Promise.resolve(2 * 1024 ** 3) },
+            walPinWaitMs: 100,
+          }),
+        );
+        assert.equal(busy?.code, "db-pin-busy");
+        assert.include(busy?.reason ?? "", "db-pin-busy");
+
+        const beforeCheckpoint = yield* Effect.promise(() =>
+          readDatabaseBackupCondition(root, databasePath, {
+            readFreeBytes: () => Promise.resolve(4 * 1024 ** 3),
+          }),
+        );
+        closeReader();
+        const checkpointer = new NodeSqlite.DatabaseSync(databasePath);
+        checkpointer.prepare("PRAGMA wal_checkpoint(TRUNCATE)").all();
+        checkpointer.close();
+        const afterCheckpoint = yield* Effect.promise(() =>
+          readDatabaseBackupCondition(root, databasePath, {
+            readFreeBytes: () => Promise.resolve(4 * 1024 ** 3),
+          }),
+        );
+        assert.isNotNull(beforeCheckpoint.dbSizeBytes);
+        assert.isNotNull(afterCheckpoint.dbSizeBytes);
+        assert.isBelow(afterCheckpoint.dbSizeBytes!, beforeCheckpoint.dbSizeBytes!);
+        assert.equal(afterCheckpoint.freeBytes, 4 * 1024 ** 3);
+      }),
   );
 });

@@ -36,9 +36,10 @@ opens a read transaction, then checkpoints the WAL into the main file from a
 second connection. A checkpoint cannot copy frames past an open reader's
 snapshot, so every trial write stays in the WAL. The helper pins only once that
 checkpoint is complete; a commit that lands between the snapshot and the
-checkpoint leaves it short, and the helper starts over. Rollback kills the helper
-(a clean close would checkpoint), deletes the WAL and its index, and checks that
-the main file's size and mtime are unchanged. The snapshot costs the WAL's
+checkpoint leaves it short, and the helper starts over. Rollback kills the helper (a clean close would checkpoint), checks that the main
+file's size and mtime are unchanged, and deletes the WAL and its index; if the
+main file changed or the WAL files cannot be removed, rollback preserves the WAL,
+records `db-pin-rollback-failed`, and restarts the previous version. The snapshot costs the WAL's
 growth, not the database's size, and the space check sizes it that way, so a WAL
 database the helper cannot pin (another process keeps the checkpoint busy, or the
 helper dies or times out) fails the update with a `db-pin-*` reason and restarts
@@ -160,8 +161,12 @@ next allowed attempt: 15 minutes, doubling per attempt up to six hours. The reco
 process, so an install that did not apply, a launcher update that failed, or a handoff that left
 the same version running waits out that time, and new releases do not reset it. A record from an
 older version is ignored, and an unreadable one is replaced. A release the launcher rolled back,
-or a desktop update that did not apply, is skipped until a newer release is due. Manual updates
-can be started at any time.
+or a desktop update that did not apply, is skipped until a newer release is due. A deterministic
+pre-install failure (such as a failed backup space check, a failed WAL pin, a blocked preflight,
+or a failed launcher snapshot) records a pre-install failure receipt without draining, then holds
+that target in `runtime/automatic-update.json` (`preInstallHold`, recording one hold receipt with
+`hold.reason`) until a newer target version is due, the running build changes, the database
+shrinks, or free disk space recovers. Manual updates can be started at any time.
 
 On a Linux boot service, the update also reboots the machine when the OS asks for one
 (`/var/run/reboot-required`), through the root helper agent-config's `setup-linux-server.sh reboot`
@@ -226,9 +231,11 @@ the orchestrator also enforces the drain barrier alongside scheduled starts:
   `watchRestartHold` reacts to drain state changes immediately.
 
 For launcher-managed (`boot-service`) automatic updates, [`ServerSelfUpdate.prepare`](../../apps/server/src/cloud/selfUpdate.ts)
-downloads, verifies, and preflights the release outside `UpdateDrain` (caching the prepared runtime
-in memory by version and database migration head), and `activatePrepared` hands it off inside the
-drain barrier so download time does not hold back chats or scheduled starts.
+downloads, verifies, preflights the release, and checks the database backup precondition (free
+space and WAL pin or copy readability when `migratesDatabase` is `true`) outside `UpdateDrain`
+(caching the staged runtime in memory by version and database migration head), and
+`activatePrepared` hands it off inside the drain barrier so download time and doomed backup
+preconditions never hold back or cut chats.
 
 Manual updates ("Update when it finishes" and remote server updates) use the same barrier when the
 server advertises the `updateDrain` capability: clients open the streaming `server.drainForUpdate`

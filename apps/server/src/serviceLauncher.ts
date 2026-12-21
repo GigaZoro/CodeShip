@@ -1,6 +1,7 @@
 // @effect-diagnostics nodeBuiltinImport:off
 // @effect-diagnostics globalTimers:off
 // The launcher must survive unloadable server versions; use Node built-ins without Effect.
+import type { ServerPreInstallFailureCode } from "@t3tools/contracts/serverUpdate";
 import { readRegularFileUtf8 } from "@t3tools/shared/regularFile";
 import * as NodeChildProcess from "node:child_process";
 import * as NodeCrypto from "node:crypto";
@@ -534,12 +535,30 @@ async function removeAbandonedBackupCopies(backupRoot: string): Promise<void> {
   }
 }
 
-/** Check before stopping the server so full disks refuse updates without an outage. */
-export async function databaseBackupBlocker(
+export interface DatabaseBackupPreconditionFailure {
+  readonly code: ServerPreInstallFailureCode;
+  readonly reason: string;
+  readonly neededFreeBytes?: number;
+}
+
+const DATABASE_PIN_FAILURE_CODES = [
+  "db-pin-busy",
+  "db-pin-timeout",
+  "db-pin-failed",
+  "db-pin-not-wal",
+  "db-pin-rollback-failed",
+] as const satisfies ReadonlyArray<ServerPreInstallFailureCode>;
+
+const isDatabasePinFailureCode = (
+  value: string,
+): value is (typeof DATABASE_PIN_FAILURE_CODES)[number] =>
+  (DATABASE_PIN_FAILURE_CODES as ReadonlyArray<string>).includes(value);
+
+async function databaseBackupSpaceBlocker(
   baseDir: string,
   dbPath: string,
   probe: Partial<BackupSpaceProbe> = {},
-): Promise<string | undefined> {
+): Promise<{ readonly reason: string; readonly neededFreeBytes: number } | undefined> {
   const { readFreeBytes, avoidsFullCopy } = { ...filesystemBackupSpaceProbe, ...probe };
   const backupRoot = NodePath.join(baseDir, "runtime", "db-backup");
   await NodeFSP.mkdir(backupRoot, { recursive: true, mode: 0o700 });
@@ -556,7 +575,122 @@ export async function databaseBackupBlocker(
   const needed = (await avoidsFullCopy(dbPath, backupRoot)) ? clonedBytes : fullCopyBytes;
   if (free >= needed) return undefined;
   const gb = (bytes: number) => (bytes / GIB).toFixed(1);
-  return `Not enough free disk space to back up the database before updating: ${gb(needed)} GB needed, ${gb(free)} GB free. Free up disk space and try again. The server was not stopped.`;
+  return {
+    neededFreeBytes: Math.ceil(needed),
+    reason: `Not enough free disk space to back up the database before updating: ${gb(needed)} GB needed, ${gb(free)} GB free. Free up disk space and try again. The server was not stopped.`,
+  };
+}
+
+/** Check before stopping the server so full disks refuse updates without an outage. */
+export async function databaseBackupBlocker(
+  baseDir: string,
+  dbPath: string,
+  probe: Partial<BackupSpaceProbe> = {},
+): Promise<string | undefined> {
+  return (await databaseBackupSpaceBlocker(baseDir, dbPath, probe))?.reason;
+}
+
+/**
+ * Verifies that a migrating update can pin the WAL or fit a copy before draining chats or stopping
+ * the running server.
+ */
+export async function checkDatabaseBackupPrecondition(
+  baseDir: string,
+  dbPath: string,
+  options: {
+    readonly backupSpaceProbe?: Partial<BackupSpaceProbe>;
+    readonly signal?: AbortSignal;
+    readonly walPinWaitMs?: number;
+    readonly walPinStartTimeoutMs?: number;
+  } = {},
+): Promise<DatabaseBackupPreconditionFailure | undefined> {
+  try {
+    if (!(await pathExists(dbPath))) return undefined;
+    const spaceBlocker = await databaseBackupSpaceBlocker(
+      baseDir,
+      dbPath,
+      options.backupSpaceProbe,
+    );
+    if (spaceBlocker !== undefined) {
+      return {
+        code: "db-backup-space",
+        reason: spaceBlocker.reason,
+        neededFreeBytes: spaceBlocker.neededFreeBytes,
+      };
+    }
+  } catch (cause) {
+    const detail = cause instanceof Error ? cause.message : String(cause);
+    return {
+      code: "db-backup-failed",
+      reason: `Could not check that the database backup fits before updating: ${detail}`,
+    };
+  }
+
+  if (await isWalDatabase(dbPath)) {
+    const probeId = `precondition-${NodeCrypto.randomUUID()}`;
+    try {
+      await startDatabasePin(
+        probeId,
+        dbPath,
+        options.walPinWaitMs ?? WAL_PIN_WAIT_MS,
+        options.signal ?? new AbortController().signal,
+        options.walPinStartTimeoutMs ?? WAL_PIN_START_TIMEOUT_MS,
+      );
+      return undefined;
+    } catch (cause) {
+      if (options.signal?.aborted) throw cause;
+      const code: ServerPreInstallFailureCode =
+        cause instanceof DatabaseSnapshotError && isDatabasePinFailureCode(cause.reason)
+          ? cause.reason
+          : "db-pin-failed";
+      const detail = cause instanceof Error ? cause.message : String(cause);
+      return {
+        code,
+        reason: `Database backup precondition failed (${code}): ${detail} The server was not stopped.`,
+      };
+    } finally {
+      await releaseDatabasePin(probeId).catch(() => undefined);
+    }
+  }
+
+  try {
+    const backupRoot = NodePath.join(baseDir, "runtime", "db-backup");
+    await NodeFSP.access(backupRoot, NodeFS.constants.W_OK);
+    for (const suffix of DB_FILE_SUFFIXES) {
+      const source = `${dbPath}${suffix}`;
+      if (suffix !== "" && !(await pathExists(source))) continue;
+      await NodeFSP.access(source, NodeFS.constants.R_OK);
+    }
+    return undefined;
+  } catch (cause) {
+    const detail = cause instanceof Error ? cause.message : String(cause);
+    return {
+      code: "db-backup-failed",
+      reason: `Database backup precondition failed (db-backup-failed): ${detail} The server was not stopped.`,
+    };
+  }
+}
+
+export async function readDatabaseBackupCondition(
+  baseDir: string,
+  dbPath: string,
+  probe: Partial<BackupSpaceProbe> = {},
+): Promise<{ readonly dbSizeBytes: number | null; readonly freeBytes: number | null }> {
+  const readFreeBytes = probe.readFreeBytes ?? filesystemBackupSpaceProbe.readFreeBytes;
+  const dbSizeBytes = await (async () => {
+    if (!(await pathExists(dbPath))) return null;
+    const target = await restoreTarget(dbPath);
+    const files = await statDatabaseFiles(target);
+    return files.reduce((total, file) => total + file.size, 0);
+  })().catch(() => null);
+  const probeDir = (await pathExists(baseDir).catch(() => false))
+    ? baseDir
+    : NodePath.dirname(dbPath);
+  const freeBytes = await readFreeBytes(probeDir).then(
+    (bytes) => Math.max(0, Math.floor(bytes)),
+    () => null,
+  );
+  return { dbSizeBytes, freeBytes };
 }
 
 const WAL_PIN_RECORD = "wal-pin.json";

@@ -1,10 +1,13 @@
 import { samePinnedRelease, type PinnedRelease } from "@t3tools/contracts/resourceTelemetry";
 import {
+  isServerPreInstallFailureCode,
+  ServerPreInstallFailureCode,
   ServerSelfUpdateError,
   type ServerSelfUpdateOutcome,
   type ServerSelfUpdateResult,
 } from "@t3tools/contracts/serverUpdate";
 import { cliReleaseChannelOf, type CliReleaseChannel } from "@t3tools/shared/cliRelease";
+import * as HostProcess from "@t3tools/shared/HostProcess";
 import { writeFileStringAtomically } from "@t3tools/shared/atomicWrite";
 import {
   isRestartHoldEmpty,
@@ -38,13 +41,35 @@ import * as ServiceLauncherClient from "./serviceLauncherClient.ts";
 import * as MachineReboot from "./machineReboot.ts";
 import { MachineRestartHold } from "./machineRestartHold.ts";
 import { compareExactServiceVersions } from "./serviceProtocol.ts";
+import { readDatabaseBackupCondition } from "../serviceLauncher.ts";
+import * as UpdateReceipts from "./updateReceipts.ts";
+import type { BuildProvenance } from "../../../../scripts/lib/build-provenance.ts";
+
+declare const __T3CODE_BUILD_PROVENANCE__: BuildProvenance | undefined;
 
 /**
  * Releases land every few minutes, and each install restarts the server. Checking this rarely,
  * starting from a boot, keeps a run of releases from becoming a run of restarts.
  */
-const AUTO_UPDATE_CHECK_INTERVAL = Duration.minutes(30);
+export const AUTO_UPDATE_CHECK_INTERVAL = Duration.minutes(30);
 const DESKTOP_PIN_RECHECK_TIMEOUT = Duration.seconds(30);
+const AutoUpdateConditionSchema = Schema.Struct({
+  build: Schema.String,
+  dbSizeBytes: Schema.NullOr(Schema.Number),
+  freeBytes: Schema.NullOr(Schema.Number),
+});
+type AutoUpdateCondition = typeof AutoUpdateConditionSchema.Type;
+
+const PreInstallHoldSchema = Schema.Struct({
+  code: ServerPreInstallFailureCode,
+  reason: Schema.String,
+  condition: AutoUpdateConditionSchema,
+  neededFreeBytes: Schema.optionalKey(Schema.Number),
+  settledOutcomeId: Schema.optionalKey(Schema.String),
+  receiptRecorded: Schema.Boolean,
+});
+type PreInstallHold = typeof PreInstallHoldSchema.Type;
+
 /**
  * The last automatic attempt from the running version. It outlives the process: a handoff stops
  * it, and an install that did not apply starts this version again, which must then wait.
@@ -55,11 +80,90 @@ const AttemptRecord = Schema.fromJsonString(
     targetVersion: Schema.String,
     attempts: Schema.Int,
     retryAtMillis: Schema.Number,
+    preInstallHold: Schema.optionalKey(PreInstallHoldSchema),
+    clearedSettledOutcomeId: Schema.optionalKey(Schema.String),
   }),
 );
 type AttemptRecord = typeof AttemptRecord.Type;
 const decodeAttemptRecord = Schema.decodeUnknownEffect(AttemptRecord);
 const encodeAttemptRecord = Schema.encodeEffect(AttemptRecord);
+
+const MIN_FREE_SPACE_RECOVERY_BYTES = 1024 * 1024;
+const MAX_FREE_SPACE_RECOVERY_THRESHOLD_BYTES = 64 * 1024 * 1024;
+
+function hasRelevantConditionChange(input: {
+  readonly heldTargetVersion: string;
+  readonly hold: PreInstallHold;
+  readonly candidateVersion: string;
+  readonly current: AutoUpdateCondition;
+}): boolean {
+  if (compareExactServiceVersions(input.candidateVersion, input.heldTargetVersion) > 0) {
+    return true;
+  }
+  if (input.current.build !== input.hold.condition.build) {
+    return true;
+  }
+  if (
+    input.current.dbSizeBytes !== null &&
+    input.hold.condition.dbSizeBytes !== null &&
+    input.current.dbSizeBytes < input.hold.condition.dbSizeBytes
+  ) {
+    return true;
+  }
+  if (input.current.freeBytes !== null) {
+    if (input.hold.neededFreeBytes !== undefined) {
+      if (input.current.freeBytes >= input.hold.neededFreeBytes) return true;
+    } else if (input.hold.condition.freeBytes !== null) {
+      const threshold = Math.max(
+        MIN_FREE_SPACE_RECOVERY_BYTES,
+        Math.min(
+          MAX_FREE_SPACE_RECOVERY_THRESHOLD_BYTES,
+          Math.floor(input.hold.condition.freeBytes * 0.05),
+        ),
+      );
+      if (input.current.freeBytes >= input.hold.condition.freeBytes + threshold) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+export class AutoUpdateConditionProbe extends Context.Reference<
+  (input: {
+    readonly baseDir: string;
+    readonly dbPath: string;
+  }) => Effect.Effect<AutoUpdateCondition, never, FileSystem.FileSystem>
+>("t3/cloud/autoUpdate/AutoUpdateConditionProbe", {
+  defaultValue:
+    () =>
+    ({ baseDir, dbPath }) =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const executablePath = yield* HostProcess.ExecutablePath;
+        const provenanceSha =
+          typeof __T3CODE_BUILD_PROVENANCE__ === "undefined"
+            ? undefined
+            : (__T3CODE_BUILD_PROVENANCE__?.commitSha ?? undefined);
+        const execSignature = yield* fs.stat(executablePath).pipe(
+          Effect.map((stat) => {
+            const mtime = Option.getOrUndefined(
+              Option.map(stat.mtime, (date) => Math.trunc(date.getTime())),
+            );
+            return `${stat.size}:${mtime ?? "unknown"}`;
+          }),
+          Effect.orElseSucceed(() => "unknown"),
+        );
+        const { dbSizeBytes, freeBytes } = yield* Effect.promise(() =>
+          readDatabaseBackupCondition(baseDir, dbPath),
+        );
+        return {
+          build: [packageJson.version, provenanceSha ?? executablePath, execSignature].join("@"),
+          dbSizeBytes,
+          freeBytes,
+        };
+      }),
+}) {}
 /** A failed attempt waits this long, doubling per further failure up to the cap. */
 export const AUTO_UPDATE_RETRY_BASE = Duration.minutes(15);
 export const AUTO_UPDATE_RETRY_MAX = Duration.hours(6);
@@ -284,9 +388,16 @@ export const make = Effect.fn("cloud.auto_update.make")(function* () {
   const policy = yield* ManagedPolicy.ManagedPolicy;
   const config = yield* ServerConfig.ServerConfig;
   const reboot = yield* MachineReboot.MachineReboot;
+  const receipts = yield* UpdateReceipts.UpdateReceipts;
+  const conditionProbe = yield* AutoUpdateConditionProbe;
   const fs = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
   const recordPath = path.join(config.baseDir, "runtime", "automatic-update.json");
+  const updateMethod =
+    config.mode === "desktop" ? ("desktop-app" as const) : ("boot-service" as const);
+  const readCondition = conditionProbe({ baseDir: config.baseDir, dbPath: config.dbPath }).pipe(
+    Effect.provideService(FileSystem.FileSystem, fs),
+  );
   const nowLocal = DateTime.now.pipe(
     Effect.map((now) => DateTime.setZone(now, DateTime.zoneMakeLocal())),
   );
@@ -309,24 +420,35 @@ export const make = Effect.fn("cloud.auto_update.make")(function* () {
     ),
   );
 
+  const writeAttemptRecord = (record: AttemptRecord) =>
+    encodeAttemptRecord(record).pipe(
+      Effect.flatMap((contents) =>
+        writeFileStringAtomically({ filePath: recordPath, contents }).pipe(
+          Effect.provideService(FileSystem.FileSystem, fs),
+          Effect.provideService(Path.Path, path),
+        ),
+      ),
+    );
+
   /**
    * Counts an attempt and sets when the next may start. Attempts count per running version, so a
    * run of new releases does not reset the wait.
    */
   const recordAttempt = Effect.fn("cloud.auto_update.record_attempt")(
-    function* (targetVersion: string) {
-      const attempts = ((yield* lastAttempt)?.attempts ?? 0) + 1;
+    function* (targetVersion: string, preInstallHold?: PreInstallHold) {
+      const previous = yield* lastAttempt;
+      const attempts = (previous?.attempts ?? 0) + 1;
       const delay = autoUpdateRetryDelay(attempts);
-      const contents = yield* encodeAttemptRecord({
+      yield* writeAttemptRecord({
         fromVersion: packageJson.version,
         targetVersion,
         attempts,
         retryAtMillis: (yield* Clock.currentTimeMillis) + Duration.toMillis(delay),
+        ...(previous?.clearedSettledOutcomeId === undefined
+          ? {}
+          : { clearedSettledOutcomeId: previous.clearedSettledOutcomeId }),
+        ...(preInstallHold === undefined ? {} : { preInstallHold }),
       });
-      yield* writeFileStringAtomically({ filePath: recordPath, contents }).pipe(
-        Effect.provideService(FileSystem.FileSystem, fs),
-        Effect.provideService(Path.Path, path),
-      );
       return { attempts, delay };
     },
     Effect.mapError(
@@ -337,14 +459,36 @@ export const make = Effect.fn("cloud.auto_update.make")(function* () {
 
   const recordFailure = Effect.fn("cloud.auto_update.record_failure")(function* (
     version: string,
-    reason: string,
+    failure: ServerSelfUpdateError | string,
   ) {
-    yield* recordAttempt(version).pipe(
+    const reason = typeof failure === "string" ? failure : failure.reason;
+    const preInstallCode = typeof failure === "string" ? undefined : failure.preInstallFailureCode;
+    const neededFreeBytes = typeof failure === "string" ? undefined : failure.neededFreeBytes;
+    const hold =
+      preInstallCode === undefined
+        ? undefined
+        : ({
+            code: preInstallCode,
+            reason,
+            condition: yield* readCondition,
+            ...(neededFreeBytes === undefined ? {} : { neededFreeBytes }),
+            receiptRecorded: false,
+          } satisfies PreInstallHold);
+    if (preInstallCode !== undefined) {
+      yield* receipts.recordPreInstallFailure({
+        method: updateMethod,
+        targetVersion: version,
+        reason,
+      });
+    }
+    yield* recordAttempt(version, hold).pipe(
       Effect.flatMap(({ attempts, delay }) =>
         Effect.logWarning("Automatic update failed.", {
           targetVersion: version,
           attempts,
-          retryInMinutes: Math.round(Duration.toMinutes(delay)),
+          ...(preInstallCode === undefined
+            ? { retryInMinutes: Math.round(Duration.toMinutes(delay)) }
+            : { code: preInstallCode }),
           reason,
         }),
       ),
@@ -428,11 +572,7 @@ export const make = Effect.fn("cloud.auto_update.make")(function* () {
       desktop = yield* Effect.raceFirst(
         selfUpdate
           .prepareDesktop(desktopPin)
-          .pipe(
-            Effect.catch((error) =>
-              recordFailure(version, error.reason).pipe(Effect.as(undefined)),
-            ),
-          ),
+          .pipe(Effect.catch((error) => recordFailure(version, error).pipe(Effect.as(undefined)))),
         schedule.changed.pipe(Effect.as(undefined)),
       );
       if (desktop === undefined) return;
@@ -552,7 +692,7 @@ export const make = Effect.fn("cloud.auto_update.make")(function* () {
         .prepare({ targetVersion: version })
         .pipe(
           Effect.catch((error) =>
-            recordFailure(version, error.reason).pipe(
+            recordFailure(version, error).pipe(
               Effect.as(undefined as ServerSelfUpdate.PreparedServerSelfUpdate | undefined),
             ),
           ),
@@ -723,7 +863,7 @@ export const make = Effect.fn("cloud.auto_update.make")(function* () {
               reason: error.reason,
             });
           }
-          return yield* recordFailure(version, error.reason);
+          return yield* recordFailure(version, error);
         }),
       ),
     );
@@ -860,12 +1000,114 @@ export const make = Effect.fn("cloud.auto_update.make")(function* () {
       return { _tag: "held" };
     }
     const found = target.value;
+    const candidateVersion = installerVersion(found);
+    const nowMillis = DateTime.toEpochMillis(now);
+    const settled = launcher.settledOutcome;
+    let attempt = yield* lastAttempt;
+
+    if (
+      settled?.status === "failed" &&
+      isServerPreInstallFailureCode(settled.reason) &&
+      compareExactServiceVersions(settled.targetVersion, candidateVersion) >= 0 &&
+      attempt?.preInstallHold?.settledOutcomeId !== settled.id &&
+      attempt?.clearedSettledOutcomeId !== settled.id
+    ) {
+      const hold: PreInstallHold = {
+        code: settled.reason,
+        reason: settled.reason,
+        condition: yield* readCondition,
+        settledOutcomeId: settled.id,
+        receiptRecorded: true,
+      };
+      const nextRecord: AttemptRecord = {
+        fromVersion: packageJson.version,
+        targetVersion: settled.targetVersion,
+        attempts: Math.max(1, attempt?.attempts ?? 1),
+        retryAtMillis: nowMillis,
+        ...(attempt?.clearedSettledOutcomeId === undefined
+          ? {}
+          : { clearedSettledOutcomeId: attempt.clearedSettledOutcomeId }),
+        preInstallHold: hold,
+      };
+      yield* writeAttemptRecord(nextRecord).pipe(Effect.ignore({ log: true }));
+      yield* receipts.recordHold({
+        method: updateMethod,
+        targetVersion: candidateVersion,
+        reason: hold.reason,
+      });
+      const skip = ["held-pre-install", settled.targetVersion, hold.code, candidateVersion].join(
+        " ",
+      );
+      if ((yield* Ref.getAndSet(reportedSkipRef, skip)) !== skip) {
+        yield* Effect.logInfo(
+          "Automatic update is holding off a release whose pre-install check failed.",
+          {
+            targetVersion: candidateVersion,
+            dueVersion: found.due,
+            code: hold.code,
+            reason: hold.reason,
+          },
+        );
+      }
+      return { _tag: "held" };
+    }
+
+    if (attempt?.preInstallHold !== undefined) {
+      const hold = attempt.preInstallHold;
+      const currentCondition = yield* readCondition;
+      if (
+        !hasRelevantConditionChange({
+          heldTargetVersion: attempt.targetVersion,
+          hold,
+          candidateVersion,
+          current: currentCondition,
+        })
+      ) {
+        if (!hold.receiptRecorded) {
+          yield* receipts.recordHold({
+            method: updateMethod,
+            targetVersion: candidateVersion,
+            reason: hold.reason,
+          });
+          yield* writeAttemptRecord({
+            ...attempt,
+            preInstallHold: { ...hold, receiptRecorded: true },
+          }).pipe(Effect.ignore({ log: true }));
+        }
+        const skip = ["held-pre-install", attempt.targetVersion, hold.code, candidateVersion].join(
+          " ",
+        );
+        if ((yield* Ref.getAndSet(reportedSkipRef, skip)) !== skip) {
+          yield* Effect.logInfo(
+            "Automatic update is holding off a release whose pre-install check failed.",
+            {
+              targetVersion: candidateVersion,
+              dueVersion: found.due,
+              code: hold.code,
+              reason: hold.reason,
+            },
+          );
+        }
+        return { _tag: "held" };
+      }
+      const clearedId = hold.settledOutcomeId ?? attempt.clearedSettledOutcomeId;
+      const cleared: AttemptRecord = {
+        fromVersion: attempt.fromVersion,
+        targetVersion: attempt.targetVersion,
+        attempts: attempt.attempts,
+        retryAtMillis: nowMillis,
+        ...(clearedId === undefined ? {} : { clearedSettledOutcomeId: clearedId }),
+      };
+      yield* writeAttemptRecord(cleared).pipe(Effect.ignore({ log: true }));
+      attempt = cleared;
+    }
+
     const decision = decideAutoUpdate({
       dueVersion: found.due,
-      settledOutcome: launcher.settledOutcome,
+      settledOutcome: settled,
       notAppliedDesktopVersion: yield* selfUpdate.notAppliedDesktopVersion,
-      attempt: yield* lastAttempt,
-      nowMillis: DateTime.toEpochMillis(now),
+      attempt,
+      nowMillis,
     });
     if (decision._tag === "update") {
       const refusal = managedUpdateRefusal(policy.document, schedule.channel);
@@ -934,7 +1176,11 @@ export const make = Effect.fn("cloud.auto_update.make")(function* () {
     const next = Math.min(
       millis + Duration.toMillis(AUTO_UPDATE_CHECK_INTERVAL),
       adjacentInstallTimes(now, current.automaticUpdateTime).next,
-      attempt !== undefined && attempt.retryAtMillis > millis ? attempt.retryAtMillis : Infinity,
+      attempt !== undefined &&
+        attempt.preInstallHold === undefined &&
+        attempt.retryAtMillis > millis
+        ? attempt.retryAtMillis
+        : Infinity,
     );
     yield* Effect.sleep(Duration.millis(next - millis));
   });
