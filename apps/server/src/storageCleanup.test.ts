@@ -3535,7 +3535,9 @@ fs.writeFileSync("node_modules/seen-inputs.json", JSON.stringify(Object.fromEntr
           if (race) expect(setup.output).toContain("setup destinations changed");
           if (stageStream) {
             if (!failStage)
-              expect(setup.output).toContain("Windows worktree inspection failed (private-stream)");
+              expect(setup.output).toContain(
+                "Windows worktree inspection failed (private-stream at repo/node_modules/.pnpm/example/node_modules/example/index.js)",
+              );
             expect(setup.output).not.toContain("-EncodedCommand");
             expect(yield* fs.readFileString(installLog)).toBe(
               failStage ? "stage\n" : "stage\ninstall\n",
@@ -3964,14 +3966,15 @@ fs.writeFileSync("node_modules/seen-inputs.json", JSON.stringify(Object.fromEntr
                             scenario === "an unknown proof directory with saved ignored files"
                           ? "Worktree setup metadata requires its owner (Unrecognized setup proof)"
                           : scenario === "a private file stream" ||
-                              scenario === "a private directory stream" ||
                               scenario === "a tracked stream on repeat"
-                            ? "Windows worktree contains data or filesystem entries that could not be verified (private-stream)"
-                            : scenario === "a custom dependency ACL"
-                              ? "Windows worktree contains data or filesystem entries that could not be verified (explicit-ace)"
-                              : scenario === "an external junction"
-                                ? "Standard setup output changed or could not be verified (Dependency links outside the worktree)"
-                                : "Standard setup output changed or could not be verified",
+                            ? "Windows worktree contains data or filesystem entries that could not be verified (private-stream at tracked.txt)"
+                            : scenario === "a private directory stream"
+                              ? "Windows worktree contains data or filesystem entries that could not be verified (private-stream at node_modules)"
+                              : scenario === "a custom dependency ACL"
+                                ? "Windows worktree contains data or filesystem entries that could not be verified (explicit-ace at node_modules/.pnpm/example/node_modules/example/index.js)"
+                                : scenario === "an external junction"
+                                  ? "Standard setup output changed or could not be verified (Dependency links outside the worktree)"
+                                  : "Standard setup output changed or could not be verified",
                 },
           );
           expect(yield* fs.exists(worktree)).toBe(!released);
@@ -4155,7 +4158,7 @@ const inspectsAutoMerge = (kind: (typeof AUTO_MERGE_KINDS)[number]) =>
       } else {
         expect(result?.reason).toBe(
           kind === "symlink" && isWindowsHost
-            ? "Worktree metadata requires its owner (reparse-point)"
+            ? "Worktree metadata requires its owner (reparse-point at AUTO_MERGE)"
             : kind === "symlink" || kind === "oversized"
               ? "Worktree metadata requires its owner"
               : "Worktree has an unpreserved auto-merge tree",
@@ -6139,7 +6142,7 @@ it.live.skipIf(!isWindowsHost)(
         expect(report.entries.find((entry) => entry.threadId === owner.id)).toMatchObject({
           outcome: "kept",
           reason:
-            "Windows worktree contains data or filesystem entries that could not be verified (private-stream)",
+            "Windows worktree contains data or filesystem entries that could not be verified (private-stream at tracked.txt)",
         });
         expect(yield* Effect.promise(() => NodeFSP.readFile(stream, "utf8"))).toBe("owner data");
         expect(yield* fixture.ownershipStore.getWorkspace(fixture.worktree)).toMatchObject({

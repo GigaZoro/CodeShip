@@ -2202,7 +2202,7 @@ const windowsInspectionHold = (
     Effect.catch((error) =>
       Effect.succeed(
         error.cause instanceof WindowsWorktreeInspectionError
-          ? `${reason} (${error.cause.check})`
+          ? `${reason} (${error.cause.detail})`
           : failedCheckHold(reason, "inspecting Windows worktree files", error),
       ),
     ),
