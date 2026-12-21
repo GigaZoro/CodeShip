@@ -3282,16 +3282,17 @@ it.layer(Layer.merge(layerTest, ProviderContinuationRequests.layer))(
         const before = yield* orchestrator.getThreadProjection(threadId);
         const retried = yield* upgrade("retry");
         assert.lengthOf(retried.storedEvents, 0);
-        const wake = yield* requests.take.pipe(Effect.timeout("2 seconds"));
+        const wake = yield* requests.take;
         assert.equal(wake.threadId, threadId);
         assert.equal(wake.delegatedCompletion?.parentRunId, runId);
         yield* upgrade("retry");
-        const replayed = yield* requests.take.pipe(Effect.timeout("2 seconds"));
+        const replayed = yield* requests.take;
         assert.equal(replayed.delegatedCompletion?.messageId, wake.delegatedCompletion?.messageId);
-        const extra = yield* TestClock.withLive(
-          requests.take.pipe(Effect.timeoutOption("200 millis")),
-        );
-        assert.equal(extra._tag, "None", "a third continuation request was offered");
+        // The queue is FIFO and each offer runs inside its awaited dispatch, so a sentinel taken
+        // next proves the two upgrades queued nothing else.
+        const sentinel = { ...wake, detail: "sentinel" };
+        yield* requests.offer(sentinel);
+        assert.equal((yield* requests.take).detail, "sentinel", "a third request was offered");
         assert.deepEqual(yield* orchestrator.getThreadProjection(threadId), before);
         // Later tests recover every open delivery; this one's must not reach their queue.
         yield* orchestrator.dispatch({

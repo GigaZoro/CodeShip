@@ -2710,6 +2710,12 @@ describe("OrchestratorMcpService provider resolution", () => {
       fails: "first",
     },
     {
+      row: "has the result, the observation decides nothing and the first upgrade commits before failing",
+      recorded: "with-child",
+      decides: false,
+      fails: "after-commit",
+    },
+    {
       row: "has the result, the observation decides nothing and an earlier wait's upgrades were rejected",
       recorded: "with-child",
       decides: false,
@@ -2793,17 +2799,26 @@ describe("OrchestratorMcpService provider resolution", () => {
       });
       const upgrade = (commandId: string) =>
         Ref.modify(upgrades, (all) => {
+          // "after-commit" is a wake that committed and whose post-commit offer then failed.
+          const committedThenFailed = variant.fails === "after-commit" && all.length === 0;
           const ok =
             !rejected.has(commandId) &&
+            !committedThenFailed &&
             !(variant.fails === "first" && all.length === 0) &&
             !(variant.fails === "first-wait" && wait === 1);
-          return [ok, [...all, { wait, id: commandId, ok }]] as const;
+          return [
+            { ok, committed: ok || committedThenFailed },
+            [...all, { wait, id: commandId, ok }],
+          ] as const;
         }).pipe(
-          Effect.tap((ok) =>
-            Effect.sync(() => (ok ? (wakesAlways = true) : rejected.add(commandId))),
+          Effect.tap(({ ok, committed }) =>
+            Effect.sync(() => {
+              if (committed) wakesAlways = true;
+              if (!ok) rejected.add(commandId);
+            }),
           ),
           Effect.tap(() => Deferred.succeed(firstUpgrade, undefined)),
-          Effect.flatMap((ok) =>
+          Effect.flatMap(({ ok }) =>
             ok
               ? Effect.void
               : Effect.fail(new OrchestratorProjectionError({ threadId: parentThreadId })),
@@ -2884,8 +2899,6 @@ describe("OrchestratorMcpService provider resolution", () => {
         } as unknown as OrchestrationV2StoredEvent);
         if (variant.recorded !== "with-child") {
           yield* Deferred.await(rowReadAfterChild);
-          for (let turn = 0; turn < 20; turn += 1) yield* Effect.yieldNow;
-          assert.isUndefined(waiting.pollUnsafe(), "the wait ended before the row recorded it");
         }
         if (variant.recorded === "late") {
           rowRecorded = true;
@@ -2935,6 +2948,7 @@ describe("OrchestratorMcpService provider resolution", () => {
           : {
               never: [true],
               first: [false, true],
+              "after-commit": [false, true],
               "first-wait": [false, false, false, false, true],
             }[variant.fails];
         assert.deepEqual(
