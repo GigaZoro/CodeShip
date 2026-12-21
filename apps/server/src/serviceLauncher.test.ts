@@ -74,10 +74,16 @@ vi.mock("node:fs/promises", async (importOriginal) => {
   return { ...actual, rm };
 });
 
+const walPinScript = vi.hoisted(() => ({ current: undefined as string | undefined }));
+
 vi.mock("node:child_process", async (importOriginal) => {
   const actual = await importOriginal<typeof NodeChildProcess>();
   const spawn = (...args: Parameters<typeof actual.spawn>) => {
-    const child = actual.spawn(...args);
+    const [, argv, options] = args;
+    const child =
+      walPinScript.current !== undefined && Array.isArray(argv) && argv.includes("__wal-pin")
+        ? actual.spawn(process.execPath, ["-e", walPinScript.current], options ?? {})
+        : actual.spawn(...args);
     spawnedChildren.push(child);
     for (const listener of spawnListeners) listener(child);
     return child;
@@ -2279,6 +2285,295 @@ if (context.update?.status === "pending") {
         const log = yield* fs.readFileString(logPath);
         assert.include(log, `(db-pin-${refusal})`);
         assert.include(log, detail);
+      }),
+  );
+
+  fakeRuntimeIt(
+    "fails the update with db-pin-timeout when the WAL pin does not answer before the start deadline",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const root = yield* fs.makeTempDirectoryScoped({
+          prefix: "t3-service-launcher-walpin-timeout-",
+        });
+        const statePath = path.join(root, "runtime", "service-state.json");
+        const databasePath = path.join(root, "userdata", "state.sqlite");
+        const trialMarker = path.join(root, "trial-started");
+        const logPath = path.join(root, "launcher.log");
+        yield* fs.makeDirectory(path.dirname(databasePath), { recursive: true });
+        const writer = new NodeSqlite.DatabaseSync(databasePath);
+        writer.exec(
+          "PRAGMA journal_mode = WAL; PRAGMA wal_autocheckpoint = 0; CREATE TABLE t (x); INSERT INTO t VALUES (1);",
+        );
+        const reader = new NodeSqlite.DatabaseSync(databasePath);
+        reader.exec("BEGIN");
+        reader.prepare("SELECT count(*) FROM t").get();
+        yield* Effect.addFinalizer(() => Effect.sync(() => reader.close()));
+        writer.exec("INSERT INTO t VALUES (2)");
+        writer.close();
+        const logFd = NodeFS.openSync(logPath, "a");
+        yield* Effect.addFinalizer(() => Effect.sync(() => NodeFS.closeSync(logFd)));
+        const encoded = JSON.stringify({ databasePath, trialMarker });
+        const childSource = `
+import { writeFileSync } from "node:fs";
+const paths = ${encoded};
+const context = JSON.parse(process.env.T3_SERVICE_LAUNCHER_CONTEXT);
+if (context.update?.status === "pending") {
+  writeFileSync(paths.trialMarker, "started");
+  process.exit(1);
+} else if (context.update === undefined) {
+  process.send({ type: "request-update", targetVersion: "1.1.0", dbPath: paths.databasePath });
+  setInterval(() => {}, 1_000);
+} else {
+  process.exit(0);
+}
+`;
+        for (const version of ["1.0.0", "1.1.0"]) {
+          yield* writeFakeRuntime(
+            fs,
+            path,
+            path.join(root, "runtime", "versions", version),
+            childSource,
+          );
+        }
+        yield* Effect.promise(() =>
+          writeServiceState(statePath, {
+            protocol: SERVICE_LAUNCHER_PROTOCOL,
+            activeVersion: "1.0.0",
+          }),
+        );
+
+        const launcher = new Launcher(
+          root,
+          yield* Effect.promise(() => readServiceState(statePath)),
+          {
+            walPinWaitMs: 1_500,
+            walPinStartTimeoutMs: 50,
+            output: logFd,
+          },
+        );
+        yield* Effect.promise(() =>
+          launcher.run().then(
+            () => Promise.reject(new Error("launcher unexpectedly completed")),
+            () => Promise.resolve(),
+          ),
+        );
+
+        const state = yield* Effect.promise(() => readServiceState(statePath));
+        assert.deepInclude(state.update, { status: "failed", reason: "db-pin-timeout" });
+        assert.equal(state.activeVersion, "1.0.0");
+        assert.isFalse(yield* fs.exists(trialMarker));
+        assert.deepEqual(yield* fs.readDirectory(path.join(root, "runtime", "db-backup")), []);
+        const log = yield* fs.readFileString(logPath);
+        assert.include(log, "(db-pin-timeout)");
+        assert.include(log, "The WAL pin did not answer within 50 ms.");
+      }),
+  );
+
+  fakeRuntimeEach(["during-trial", "mid-trial-restart"] as const)(
+    "records db-pin-rollback-failed and keeps the WAL when a pinned trial cannot be rolled back (%s)",
+    (phase) =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const root = yield* fs.makeTempDirectoryScoped({
+          prefix: "t3-service-launcher-pin-rollback-",
+        });
+        const statePath = path.join(root, "runtime", "service-state.json");
+        const databasePath = path.join(root, "userdata", "state.sqlite");
+        const trialMarker = path.join(root, "trial-started");
+        const logPath = path.join(root, "launcher.log");
+        yield* fs.makeDirectory(path.dirname(databasePath), { recursive: true });
+        const seed = new NodeSqlite.DatabaseSync(databasePath);
+        seed.exec("PRAGMA journal_mode = WAL; CREATE TABLE t (x); INSERT INTO t VALUES (1);");
+        seed.close();
+        const logFd = NodeFS.openSync(logPath, "a");
+        yield* Effect.addFinalizer(() => Effect.sync(() => NodeFS.closeSync(logFd)));
+        const encoded = JSON.stringify({ root, databasePath, trialMarker });
+        const childSource = `
+import { readFileSync, utimesSync, writeFileSync } from "node:fs";
+import { DatabaseSync } from "node:sqlite";
+const paths = ${encoded};
+const context = JSON.parse(process.env.T3_SERVICE_LAUNCHER_CONTEXT);
+if (context.update?.status === "pending") {
+  writeFileSync(paths.trialMarker, "started");
+  const db = new DatabaseSync(paths.databasePath);
+  db.exec("PRAGMA journal_mode = WAL; PRAGMA wal_autocheckpoint = 0; INSERT INTO t VALUES (2);");
+  db.close();
+  const pinRecord = JSON.parse(
+    readFileSync(paths.root + "/runtime/db-backup/" + context.update.id + "/wal-pin.json", "utf8"),
+  );
+  const moved = new Date(pinRecord.mtimeMs + 10_000);
+  utimesSync(paths.databasePath, moved, moved);
+  process.exit(1);
+} else if (context.update === undefined) {
+  process.send({ type: "request-update", targetVersion: "1.1.0", dbPath: paths.databasePath });
+  setInterval(() => {}, 1_000);
+} else {
+  process.exit(0);
+}
+`;
+        for (const version of ["1.0.0", "1.1.0"]) {
+          yield* writeFakeRuntime(
+            fs,
+            path,
+            path.join(root, "runtime", "versions", version),
+            childSource,
+          );
+        }
+        if (phase === "mid-trial-restart") {
+          const backupDir = path.join(root, "runtime", "db-backup", "update-1");
+          yield* fs.makeDirectory(backupDir, { recursive: true });
+          yield* fs.writeFileString(
+            path.join(backupDir, "wal-pin.json"),
+            JSON.stringify({ size: 1, mtimeMs: 1 }),
+          );
+          yield* fs.writeFileString(`${databasePath}-wal`, "uncheckpointed trial wal");
+          yield* Effect.promise(() =>
+            writeServiceState(statePath, {
+              protocol: SERVICE_LAUNCHER_PROTOCOL,
+              activeVersion: "1.0.0",
+              update: {
+                id: "update-1",
+                fromVersion: "1.0.0",
+                targetVersion: "1.1.0",
+                dbPath: databasePath,
+                status: "pending",
+              },
+            }),
+          );
+        } else {
+          yield* Effect.promise(() =>
+            writeServiceState(statePath, {
+              protocol: SERVICE_LAUNCHER_PROTOCOL,
+              activeVersion: "1.0.0",
+            }),
+          );
+        }
+
+        const launcher = new Launcher(
+          root,
+          yield* Effect.promise(() => readServiceState(statePath)),
+          { output: logFd },
+        );
+        yield* Effect.promise(() =>
+          launcher.run().then(
+            () => Promise.reject(new Error("launcher unexpectedly completed")),
+            () => Promise.resolve(),
+          ),
+        );
+
+        const state = yield* Effect.promise(() => readServiceState(statePath));
+        assert.deepInclude(state.update, { status: "failed", reason: "db-pin-rollback-failed" });
+        assert.equal(state.activeVersion, "1.0.0");
+        assert.equal(yield* fs.exists(trialMarker), phase === "during-trial");
+        assert.isTrue(yield* fs.exists(`${databasePath}-wal`));
+        assert.deepEqual(yield* fs.readDirectory(path.join(root, "runtime", "db-backup")), []);
+        const log = yield* fs.readFileString(logPath);
+        assert.include(log, "(db-pin-rollback-failed)");
+        assert.include(log, "The database file changed during the update trial");
+      }),
+  );
+
+  fakeRuntimeEach([
+    { stream: "stdout", preserved: "🔐", dropped: "🔒" },
+    { stream: "stderr", preserved: "🔥", dropped: "🧯" },
+  ] as const)(
+    "truncates WAL pin $stream diagnostics without splitting UTF-8 sequences or UTF-16 surrogate pairs",
+    ({ stream, preserved, dropped }) =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const root = yield* fs.makeTempDirectoryScoped({
+          prefix: "t3-service-launcher-walpin-utf8-",
+        });
+        const statePath = path.join(root, "runtime", "service-state.json");
+        const databasePath = path.join(root, "userdata", "state.sqlite");
+        yield* fs.makeDirectory(path.dirname(databasePath), { recursive: true });
+        const seed = new NodeSqlite.DatabaseSync(databasePath);
+        seed.exec("PRAGMA journal_mode = WAL; CREATE TABLE t (x);");
+        seed.close();
+        const childSource = `
+const context = JSON.parse(process.env.T3_SERVICE_LAUNCHER_CONTEXT);
+if (context.update === undefined) {
+  process.send({ type: "request-update", targetVersion: "1.1.0", dbPath: ${JSON.stringify(databasePath)} });
+  setInterval(() => {}, 1_000);
+} else {
+  process.exit(0);
+}
+`;
+        for (const version of ["1.0.0", "1.1.0"]) {
+          yield* writeFakeRuntime(
+            fs,
+            path,
+            path.join(root, "runtime", "versions", version),
+            childSource,
+          );
+        }
+        yield* Effect.promise(() =>
+          writeServiceState(statePath, {
+            protocol: SERVICE_LAUNCHER_PROTOCOL,
+            activeVersion: "1.0.0",
+          }),
+        );
+
+        const script =
+          stream === "stdout"
+            ? `
+const payload = Buffer.from("🔐" + "x".repeat(197) + "🔒after\\n", "utf8");
+process.stdout.write(payload.subarray(0, 2));
+setTimeout(() => process.stdout.write(payload.subarray(2)), 15);
+`
+            : `
+const payload = Buffer.from("🧯" + "e".repeat(1997) + "🔥", "utf8");
+const split = payload.length - 2;
+process.stderr.write(payload.subarray(0, split));
+setTimeout(() => {
+  process.stderr.write(payload.subarray(split));
+  process.exit(1);
+}, 15);
+`;
+        const captured: Array<string> = [];
+        yield* Effect.acquireRelease(
+          Effect.sync(() => {
+            walPinScript.current = script;
+            return vi.spyOn(process.stderr, "write").mockImplementation((chunk) => {
+              captured.push(
+                typeof chunk === "string" ? chunk : Buffer.from(chunk).toString("utf8"),
+              );
+              return true;
+            });
+          }),
+          (spy) =>
+            Effect.sync(() => {
+              walPinScript.current = undefined;
+              spy.mockRestore();
+            }),
+        );
+
+        const launcher = new Launcher(
+          root,
+          yield* Effect.promise(() => readServiceState(statePath)),
+        );
+        yield* Effect.promise(() =>
+          launcher.run().then(
+            () => Promise.reject(new Error("launcher unexpectedly completed")),
+            () => Promise.resolve(),
+          ),
+        );
+
+        const state = yield* Effect.promise(() => readServiceState(statePath));
+        assert.deepInclude(state.update, { status: "failed", reason: "db-pin-failed" });
+        const log = captured.join("");
+        assert.isTrue(
+          captured.every((entry) => entry.isWellFormed()),
+          "expected every logged string to be well-formed UTF-16",
+        );
+        assert.notInclude(log, "\uFFFD");
+        assert.notMatch(log, /\\ud[89abcef][0-9a-f]{2}/i);
+        assert.include(log, preserved);
+        assert.notInclude(log, dropped);
       }),
   );
 

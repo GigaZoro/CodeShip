@@ -8,6 +8,7 @@ import * as NodeFS from "node:fs";
 import * as NodeFSP from "node:fs/promises";
 import * as NodePath from "node:path";
 import * as NodeSea from "node:sea";
+import * as NodeStringDecoder from "node:string_decoder";
 import * as NodeURL from "node:url";
 import * as NodeUtil from "node:util";
 import { isProcessAlive } from "@t3tools/shared/processProbe";
@@ -610,22 +611,53 @@ function walPinArguments(dbPath: string, waitMs: number): ReadonlyArray<string> 
 const isWalPinRefusal = (value: string): value is WalPinRefusal =>
   (WAL_PIN_REFUSALS as ReadonlyArray<string>).includes(value);
 
+const isHighSurrogate = (code: number) => code >= 0xd800 && code <= 0xdbff;
+const isLowSurrogate = (code: number) => code >= 0xdc00 && code <= 0xdfff;
+
+function sliceCodeUnitHead(text: string, maxUnits: number): string {
+  if (maxUnits <= 0) return "";
+  if (text.length <= maxUnits) return text.toWellFormed();
+  const end =
+    isHighSurrogate(text.charCodeAt(maxUnits - 1)) && isLowSurrogate(text.charCodeAt(maxUnits))
+      ? maxUnits - 1
+      : maxUnits;
+  return text.slice(0, end).toWellFormed();
+}
+
+function sliceCodeUnitTail(text: string, maxUnits: number): string {
+  if (maxUnits <= 0) return "";
+  if (text.length <= maxUnits) return text.toWellFormed();
+  const start = text.length - maxUnits;
+  const cut =
+    isLowSurrogate(text.charCodeAt(start)) && isHighSurrogate(text.charCodeAt(start - 1))
+      ? start + 1
+      : start;
+  return text.slice(cut).toWellFormed();
+}
+
 function startDatabasePin(
   updateId: string,
   dbPath: string,
   waitMs: number,
   signal: AbortSignal,
+  startTimeoutMs = WAL_PIN_START_TIMEOUT_MS,
 ): Promise<WalPinRecord> {
   return new Promise((resolve, reject) => {
     if (signal.aborted) return reject(signal.reason);
     const helper = NodeChildProcess.spawn(process.execPath, walPinArguments(dbPath, waitMs), {
       stdio: ["pipe", "pipe", "pipe"],
     });
+    const stdoutDecoder = new NodeStringDecoder.StringDecoder("utf8");
+    const stderrDecoder = new NodeStringDecoder.StringDecoder("utf8");
     let settled = false;
+    let closed = false;
     let output = "";
     let stderrTail = "";
     helper.stderr.on("data", (chunk: Buffer) => {
-      stderrTail = (stderrTail + chunk.toString("utf8")).slice(-WAL_PIN_STDERR_TAIL_CHARS);
+      stderrTail = sliceCodeUnitTail(
+        stderrTail + stderrDecoder.write(chunk),
+        WAL_PIN_STDERR_TAIL_CHARS,
+      );
     });
     const finish = () => {
       if (settled) return false;
@@ -636,19 +668,23 @@ function startDatabasePin(
     };
     const fail = (cause: unknown) => {
       if (!finish()) return;
+      if (closed || helper.pid === undefined || pinHasExited(helper)) {
+        reject(cause);
+        return;
+      }
+      helper.once("close", () => reject(cause));
       helper.kill("SIGKILL");
-      reject(cause);
     };
     const refuse = (reason: string, message: string) =>
       fail(new DatabaseSnapshotError(`db-pin-${reason}`, message));
     const onAbort = () => fail(signal.reason);
     const timer = setTimeout(
-      () => refuse("timeout", `The WAL pin did not answer within ${WAL_PIN_START_TIMEOUT_MS} ms.`),
-      WAL_PIN_START_TIMEOUT_MS,
+      () => refuse("timeout", `The WAL pin did not answer within ${startTimeoutMs} ms.`),
+      startTimeoutMs,
     );
     signal.addEventListener("abort", onAbort, { once: true });
     helper.stdout.on("data", (chunk: Buffer) => {
-      output += chunk.toString("utf8");
+      output += stdoutDecoder.write(chunk);
       const lineEnd = output.indexOf("\n");
       if (lineEnd === -1) return;
       const line = output.slice(0, lineEnd);
@@ -656,24 +692,30 @@ function startDatabasePin(
         const refusal = line.slice(WAL_PIN_UNPINNABLE.length);
         return refuse(
           isWalPinRefusal(refusal) ? refusal : "failed",
-          `The WAL pin refused: ${line}`,
+          `The WAL pin refused: ${line.toWellFormed()}`,
         );
       }
       const record = line.startsWith(WAL_PIN_PINNED)
         ? parseWalPinRecord(line.slice(WAL_PIN_PINNED.length))
         : undefined;
       if (record === undefined) {
-        return refuse("failed", `The WAL pin printed ${JSON.stringify(line.slice(0, 200))}.`);
+        return refuse(
+          "failed",
+          `The WAL pin printed ${JSON.stringify(sliceCodeUnitHead(line, 200))}.`,
+        );
       }
       if (!finish()) return;
       dbPins.set(updateId, helper);
       resolve(record);
     });
-    helper.once("error", (cause) =>
-      refuse("failed", `The WAL pin could not start: ${cause.message}`),
-    );
+    helper.once("error", (cause) => {
+      if (helper.pid === undefined) closed = true;
+      refuse("failed", `The WAL pin could not start: ${cause.message}`);
+    });
     // close, not exit: a refusal printed just before exiting is still unread at exit.
     helper.once("close", (code, exitSignal) => {
+      closed = true;
+      stderrTail = sliceCodeUnitTail(stderrTail + stderrDecoder.end(), WAL_PIN_STDERR_TAIL_CHARS);
       const stderr = stderrTail.trim();
       refuse(
         "failed",
@@ -741,19 +783,40 @@ async function readWalPinRecord(backupDir: string): Promise<WalPinRecord | undef
 // The pin kept the main file as the update found it, so a changed size or mtime means something
 // wrote to it and there is no safe database to boot.
 async function undoPinnedTrial(dbPath: string, record: WalPinRecord): Promise<void> {
-  const target = await restoreTarget(dbPath);
-  const stat = await NodeFSP.stat(target);
+  let target: string;
+  let stat: NodeFS.Stats;
+  try {
+    target = await restoreTarget(dbPath);
+    stat = await NodeFSP.stat(target);
+  } catch (cause) {
+    const detail = cause instanceof Error ? cause.message : String(cause);
+    throw new DatabaseSnapshotError(
+      "db-pin-rollback-failed",
+      `Could not inspect pinned database for rollback: ${detail}`,
+    );
+  }
   if (stat.size !== record.size || stat.mtimeMs !== record.mtimeMs) {
-    throw new Error("The database file changed during the update trial; it cannot be rolled back.");
+    throw new DatabaseSnapshotError(
+      "db-pin-rollback-failed",
+      "The database file changed during the update trial; it cannot be rolled back.",
+    );
   }
-  const directories = new Set<string>();
-  for (const base of new Set([dbPath, target])) {
-    for (const suffix of ["-wal", "-shm"] as const) {
-      await NodeFSP.rm(`${base}${suffix}`, { force: true });
+  try {
+    const directories = new Set<string>();
+    for (const base of new Set([dbPath, target])) {
+      for (const suffix of ["-wal", "-shm"] as const) {
+        await NodeFSP.rm(`${base}${suffix}`, { force: true });
+      }
+      directories.add(NodePath.dirname(base));
     }
-    directories.add(NodePath.dirname(base));
+    for (const directory of directories) await syncDirectory(directory);
+  } catch (cause) {
+    const detail = cause instanceof Error ? cause.message : String(cause);
+    throw new DatabaseSnapshotError(
+      "db-pin-rollback-failed",
+      `Could not remove trial WAL files during rollback: ${detail}`,
+    );
   }
-  for (const directory of directories) await syncDirectory(directory);
 }
 
 // Preserve completed backups; restarted trials may already have changed the live database.
@@ -763,7 +826,11 @@ async function undoPinnedTrial(dbPath: string, record: WalPinRecord): Promise<vo
 async function backupDatabaseOnce(
   baseDir: string,
   pending: PendingServiceUpdate,
-  options: { readonly signal: AbortSignal; readonly pinWaitMs: number },
+  options: {
+    readonly signal: AbortSignal;
+    readonly pinWaitMs: number;
+    readonly pinStartTimeoutMs?: number;
+  },
 ): Promise<"not-needed" | "kept" | "pinned" | "copied"> {
   const { signal } = options;
   if (pending.migratesDatabase === false) return "not-needed";
@@ -782,7 +849,13 @@ async function backupDatabaseOnce(
   try {
     const pinned = await isWalDatabase(pending.dbPath);
     if (pinned) {
-      const pin = await startDatabasePin(pending.id, pending.dbPath, options.pinWaitMs, signal);
+      const pin = await startDatabasePin(
+        pending.id,
+        pending.dbPath,
+        options.pinWaitMs,
+        signal,
+        options.pinStartTimeoutMs,
+      );
       const recordPath = NodePath.join(stagingDir, WAL_PIN_RECORD);
       await NodeFSP.writeFile(recordPath, JSON.stringify(pin), { mode: 0o600 });
       await syncFile(recordPath);
@@ -856,13 +929,13 @@ async function restoreDatabaseBackup(
   const backupDir = databaseBackupDir(baseDir, pending.id);
   if (!(await pathExists(backupDir))) return;
 
-  await markDatabaseRestorePending(backupDir);
   const pinRecord = await readWalPinRecord(backupDir);
   if (pinRecord !== undefined) {
     await killDatabasePin(pending.id);
     await undoPinnedTrial(pending.dbPath, pinRecord);
     return;
   }
+  await markDatabaseRestorePending(backupDir);
   const directories = new Set([NodePath.dirname(pending.dbPath)]);
   // SQLite keeps -wal and -shm beside the resolved database file, not beside a symlink to it.
   const mainTarget = await restoreTarget(pending.dbPath);
@@ -1145,6 +1218,7 @@ export class Launcher {
   #servingLock: { readonly close: () => void } | undefined;
   readonly #stopChildOverIpc: boolean;
   readonly #walPinWaitMs: number;
+  readonly #walPinStartTimeoutMs: number;
 
   constructor(
     baseDir: string,
@@ -1162,6 +1236,7 @@ export class Launcher {
       /** Windows `kill()` is TerminateProcess, which skips the server's shutdown finalizers. */
       readonly stopChildOverIpc?: boolean;
       readonly walPinWaitMs?: number;
+      readonly walPinStartTimeoutMs?: number;
     } = {},
   ) {
     this.#launcherVersion =
@@ -1181,6 +1256,7 @@ export class Launcher {
     // oxlint-disable-next-line t3code/no-global-process-runtime -- Standalone launcher has no Effect runtime.
     this.#stopChildOverIpc = options.stopChildOverIpc ?? process.platform === "win32";
     this.#walPinWaitMs = options.walPinWaitMs ?? WAL_PIN_WAIT_MS;
+    this.#walPinStartTimeoutMs = options.walPinStartTimeoutMs ?? WAL_PIN_START_TIMEOUT_MS;
     this.#statePath = NodePath.join(baseDir, "runtime", SERVICE_STATE_FILE);
     this.#state = state;
   }
@@ -1449,6 +1525,7 @@ export class Launcher {
       const snapshot = await backupDatabaseOnce(this.#baseDir, pending, {
         signal: this.#stopSignal.signal,
         pinWaitMs: this.#walPinWaitMs,
+        pinStartTimeoutMs: this.#walPinStartTimeoutMs,
       });
       this.#log(
         `[service-launcher] Database snapshot for update ${pending.id}: ${snapshot} in ${seconds()} s.\n`,
@@ -1461,7 +1538,7 @@ export class Launcher {
       this.#log(
         `[service-launcher] Database snapshot for update ${pending.id} failed after ${seconds()} s (${reason}): ${detail} Restarting the current version.\n`,
       );
-      await this.#returnToPrevious(pending, "failed", reason);
+      await this.#returnToPrevious(pending, "failed", reason, undefined, { skipRestore: true });
       return;
     }
     if (this.#stopRequested) return;
@@ -1953,15 +2030,33 @@ export class Launcher {
     status: "rolled-back" | "failed",
     reason: string,
     child?: ManagedChild,
+    options?: { readonly skipRestore?: boolean },
   ): Promise<void> {
     if (child !== undefined) {
       this.#child = null;
       await this.#terminate(child.process);
     }
-    if (await this.#deferForDiskSpace(() => this.#returnToPrevious(pending, status, reason)))
+    if (
+      await this.#deferForDiskSpace(() =>
+        this.#returnToPrevious(pending, status, reason, undefined, options),
+      )
+    )
       return;
-    await restoreDatabaseBackup(this.#baseDir, pending);
-    const outcome = terminalUpdate({ pending, status, reason });
+    let finalStatus = status;
+    let finalReason = reason;
+    if (!options?.skipRestore) {
+      try {
+        await restoreDatabaseBackup(this.#baseDir, pending);
+      } catch (cause) {
+        if (!(cause instanceof DatabaseSnapshotError)) throw cause;
+        finalStatus = "failed";
+        finalReason = cause.reason;
+        this.#log(
+          `[service-launcher] Database rollback for update ${pending.id} failed (${cause.reason}): ${cause.message} Restarting the current version.\n`,
+        );
+      }
+    }
+    const outcome = terminalUpdate({ pending, status: finalStatus, reason: finalReason });
     const next: ServiceState = {
       ...this.#state,
       activeVersion: pending.fromVersion,
