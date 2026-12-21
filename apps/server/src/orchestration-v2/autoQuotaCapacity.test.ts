@@ -13,8 +13,10 @@ import {
   AutoAccountCheckOfflineError,
   AutoStartAccountUnanswered,
 } from "@t3tools/provider-core/server/failure";
+import { AUTO_ACCOUNT_USAGE_LIMITED_FAILURE_CODE } from "@t3tools/shared/usageLimits";
 import { verifyInitializedAutoRoute } from "./autoQuotaRetry.ts";
 import { NetworkProbe } from "./NetworkProbe.ts";
+import type { RecordedUsageLimit } from "./ProjectionStore.ts";
 import { describe, expect, it } from "vite-plus/test";
 import {
   autoQuotaAccountBinding,
@@ -364,6 +366,157 @@ describe("autoQuotaCapacities", () => {
           ? result.failure.failure
           : result._tag,
       ).toEqual(row.limit === null ? "Success" : expect.objectContaining(row.limit));
+    }),
+  );
+
+  // A scheduled or delegated turn on the Claude login Auto chose, which is out of Opus quota.
+  const limitedClaudeStart = () => {
+    const model = "claude-opus-5-5";
+    const account: ServerProvider = {
+      ...provider("claudeAgent", "claude-test"),
+      models: [{ slug: model, name: "Opus", isCustom: false, capabilities: null }],
+    };
+    const candidates = context([account], model);
+    const decision: AutoRouteDecision = {
+      version: 1,
+      driver: account.driver,
+      selection: candidates.selections[0]!,
+      entitlement: autoQuotaCapacities(candidates)[0]!.key,
+      accountBinding: autoQuotaAccountBinding(account, candidates.settings),
+      decidedAt: at(-2),
+      workClass: "scheduled",
+      reason: "only_available",
+      alternative: null,
+      resetsAt: null,
+      observedAt: null,
+      inventory: "unknown",
+    };
+    const refusalOf = (input: {
+      readonly limits?: Partial<NonNullable<ServerProvider["usageLimits"]>>;
+      readonly auth?: ServerProvider["auth"];
+      readonly recorded?: RecordedUsageLimit;
+      readonly onCredits?: true;
+      readonly owner?: false;
+      readonly online?: false;
+    }) => {
+      const observed: ServerProvider = {
+        ...account,
+        auth: input.auth ?? account.auth,
+        usageLimits: {
+          ...account.usageLimits!,
+          ...(input.recorded ? {} : { windows: [pool("seven_day_opus", 100, 60)] }),
+          ...input.limits,
+        },
+      };
+      return verifyInitializedAutoRoute({
+        projectId,
+        threadId: ThreadId.make("thread:background"),
+        cwd: "/work",
+        decision: { ...decision, ...(input.onCredits ? { onCredits: true } : {}) },
+        registered: candidates.executableInstanceIds,
+        registry: {
+          observeAutoStartAccount: () => Effect.succeed(observed),
+          confirmAutoCredentialOwner: () => Effect.succeed(input.owner ?? true),
+        },
+        accounts: {
+          quotaCandidateContext: () =>
+            Effect.succeed({
+              ...candidates,
+              providers: [observed],
+              recordedLimits: new Map(
+                input.recorded ? [[account.instanceId, [input.recorded]]] : [],
+              ),
+              mcpSignInsNeeded: new Map(),
+            }),
+        },
+      }).pipe(
+        Effect.flip,
+        Effect.provideService(NetworkProbe, Effect.succeed(input.online ?? true)),
+      );
+    };
+    return { refusalOf };
+  };
+
+  // regression: AB#13833 a background turn's limit lost its model and took a guessed end as a reset
+  effectIt.effect.each([
+    {
+      case: "a model window with a reset",
+      input: {},
+      names: { modelScope: "opus", resetAt: at(60) },
+    },
+    {
+      case: "a model window with no reset",
+      input: { limits: { windows: [pool("seven_day_opus", 100)] } },
+      names: { modelScope: "opus" },
+    },
+    {
+      case: "a model window with an unreadable reset",
+      input: { limits: { windows: [{ ...pool("seven_day_opus", 100), resetsAt: "soon" }] } },
+      names: { modelScope: "opus" },
+    },
+    {
+      case: "an account window",
+      input: { limits: { windows: [pool("five_hour", 100, 60)] } },
+      names: { resetAt: at(60) },
+    },
+    { case: "a closed allowance", input: { limits: { usageAllowed: false } }, names: {} },
+    {
+      case: "a refusal another chat recorded",
+      input: { recorded: { refusedAt: at(-1), resetAt: at(45), modelScope: "opus" } },
+      names: { modelScope: "opus", resetAt: at(45) },
+    },
+    {
+      case: "a recorded refusal with no reset",
+      input: { recorded: { refusedAt: at(-1), resetAt: null, modelScope: "opus" } },
+      names: { modelScope: "opus" },
+    },
+  ] as const)("stops a background start on $case with only what is known about it", (row) =>
+    Effect.gen(function* () {
+      const refused = yield* limitedClaudeStart().refusalOf(row.input);
+
+      expect("failure" in refused ? refused.failure : refused).toEqual({
+        class: "usage_limit",
+        message: "The account Auto chose for this chat has reached its usage limit.",
+        code: AUTO_ACCOUNT_USAGE_LIMITED_FAILURE_CODE,
+        retryable: true,
+        ...row.names,
+      });
+    }),
+  );
+
+  effectIt.effect.each([
+    {
+      case: "its funding is unknown",
+      input: { auth: { status: "authenticated", funding: "unknown" } },
+    },
+    {
+      case: "its funding is metered",
+      input: { auth: { status: "authenticated", funding: "metered" } },
+    },
+    { case: "its funding is missing", input: { auth: { status: "authenticated" } } },
+    { case: "another login answered", input: { limits: { credentialFingerprint: "other" } } },
+    { case: "its login has another owner", input: { owner: false } },
+    { case: "the turn was routed to credits", input: { onCredits: true } },
+  ] as const)("does not call a limited account limited while $case", (row) =>
+    Effect.gen(function* () {
+      const refused = yield* limitedClaudeStart().refusalOf(row.input);
+
+      expect(refused).toMatchObject({ _tag: "AutoQuotaFundingUnverified" });
+      expect(refused).not.toHaveProperty("failure");
+    }),
+  );
+
+  effectIt.effect.each([
+    { network: "online", online: undefined, expected: AutoStartAccountUnanswered },
+    { network: "offline", online: false, expected: AutoAccountCheckOfflineError },
+  ] as const)("leaves a start to a retry after a failed login renewal while $network", (row) =>
+    Effect.gen(function* () {
+      const refused = yield* limitedClaudeStart().refusalOf({
+        recorded: { refusedAt: at(-1), resetAt: null, authRefreshFailure: true },
+        ...(row.online === undefined ? {} : { online: row.online }),
+      });
+
+      expect(refused).toBeInstanceOf(row.expected);
     }),
   );
 

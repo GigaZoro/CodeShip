@@ -22,7 +22,11 @@ import {
   usageWindowAppliesToModel,
   usageWindowScope,
 } from "@t3tools/shared/usageLimits";
-import { automaticAccountEligibility, type AccountRoutingContext } from "./AccountRouting.ts";
+import {
+  automaticAccountEligibility,
+  type AccountRoutingContext,
+  type LimitRefusal,
+} from "./AccountRouting.ts";
 import { quotaEvidenceKey, quotaRouteKey } from "./AutoQuotaShadow.ts";
 
 export type AutoQuotaRecovery =
@@ -39,6 +43,7 @@ export interface AutoQuotaRoute {
   readonly unreadWeek?: true;
   readonly softDraining?: boolean;
   readonly recovery: AutoQuotaRecovery;
+  readonly refusal?: LimitRefusal;
   readonly inventory: "measured" | "partial" | "unknown";
   readonly windows: ReadonlyArray<
     ReturnType<typeof usageWindowCapacity> & {
@@ -394,6 +399,7 @@ export function autoQuotaCapacities(
             ? { softDraining: true }
             : {}),
           recovery: recoveryOf(admission, input.nowMs),
+          ...(admission.refusal ? { refusal: admission.refusal } : {}),
           inventory,
           windows,
         });

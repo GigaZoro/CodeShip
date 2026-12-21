@@ -61,6 +61,7 @@ import * as Statement from "effect/sql/Statement";
 import { projectThreadAwarenessV2 } from "@t3tools/shared/agentAwareness";
 import {
   AUTH_REFRESH_FAILURE_COOLDOWN_MS,
+  AUTO_ACCOUNT_USAGE_LIMITED_FAILURE_CODE,
   usageHoldMs,
   usageScopeCoversModel,
 } from "@t3tools/shared/usageLimits";
@@ -14136,6 +14137,22 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
           },
         ],
       );
+      // CodeShip's own stop on a limit it already knew asked no provider, so it cannot hold longer.
+      yield* store.apply({
+        id: EventId.make("event:limit-shell:known-limit-stop"),
+        type: "turn-item.updated",
+        threadId,
+        runId: original.id,
+        nodeId: original.rootNodeId!,
+        driver,
+        providerInstanceId,
+        occurredAt: now,
+        payload: {
+          ...limitItem,
+          failure: { ...limitItem.failure, code: AUTO_ACCOUNT_USAGE_LIMITED_FAILURE_CODE },
+        },
+      });
+      assert.deepEqual([...(yield* store.getUsageLimitedProviderInstances(now, coversScope))], []);
       // An unscoped model_not_supported row (e.g. legacy DB row) must never latch a 5h account-wide hold.
       yield* store.apply({
         id: EventId.make("event:limit-shell:model-not-supported-unscoped"),
@@ -18184,6 +18201,13 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
           refusedAt,
           resetAt: DateTime.formatIso(resetAt),
           code: "chatgpt_app_cap",
+        });
+        // CodeShip's own later stop on the known limit keeps the refusal it stopped on as the hold.
+        yield* store.recordUsageLimitRefusal({
+          providerInstanceId: scoped,
+          refusedAt: DateTime.add(refusedAt, { seconds: 30 }),
+          code: AUTO_ACCOUNT_USAGE_LIMITED_FAILURE_CODE,
+          modelScope: "opus",
         });
 
         const active = yield* store.getUsageLimitedProviderInstances(

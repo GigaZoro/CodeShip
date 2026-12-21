@@ -17,6 +17,7 @@ import {
 } from "@t3tools/contracts/orchestrationV2";
 import type { ProviderDriverKind } from "@t3tools/contracts/providerInstance";
 import { redactSensitiveText, stripTerminalEscapes } from "@t3tools/shared/redaction";
+import { modelHoldScope } from "@t3tools/shared/usageLimits";
 import * as DateTime from "effect/DateTime";
 import * as Cause from "effect/Cause";
 import * as Option from "effect/Option";
@@ -174,15 +175,6 @@ export function isConfirmedPreSendOptionOrModelRejection(cause: unknown): boolea
     current = record.cause;
   }
   return false;
-}
-
-/** The words a model slug is matched by in a model-scoped hold: `gpt-6.2-astra` is `gpt_6_2_astra`. */
-export function modelHoldScope(model: string): string {
-  return model
-    .toLowerCase()
-    .split(/[^a-z0-9]+/)
-    .filter(Boolean)
-    .join("_");
 }
 
 export const MAX_PROVIDER_FAILURE_MESSAGE_LENGTH = 4_096;

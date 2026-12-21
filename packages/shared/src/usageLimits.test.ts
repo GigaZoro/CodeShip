@@ -42,6 +42,7 @@ import {
   paceRemainingPercent,
   poolResetSummary,
   refusalScopeCoversModel,
+  usageWindowRefusalScope,
   formatDuration,
   formatResetsIn,
   nearLimitWindow,
@@ -4543,5 +4544,48 @@ describe("usageLimitTone", () => {
         "apps/web/src/components/usage/UsageLimitsPooled.tsx",
       ]),
     );
+  });
+});
+
+describe("usageWindowRefusalScope", () => {
+  it.each([
+    [
+      "the family of a Claude weekly window",
+      "claudeAgent",
+      { id: "seven_day_opus" },
+      "claude-opus-5-5",
+      "opus",
+    ],
+    [
+      "the pool of an Antigravity window",
+      "antigravity",
+      { id: "gemini-5h" },
+      "gemini-4-neon",
+      "gemini-default",
+    ],
+    [
+      "one model a window names",
+      "custom",
+      { id: "single", model: "alpha-1.5" },
+      "alpha-1.5",
+      "alpha_1_5",
+    ],
+    [
+      "nothing narrower than an account window",
+      "claudeAgent",
+      { id: "five_hour" },
+      "claude-opus-5-5",
+      undefined,
+    ],
+  ] as const)("names %s", (_case, driver, window, model, expected) => {
+    const provider = { driver: ProviderDriverKind.make(driver), models: [] };
+
+    const scope = usageWindowRefusalScope(
+      provider,
+      { kind: "weekly", label: "Window", usedPercent: 100, ...window },
+      model,
+    );
+
+    expect(scope).toBe(expected);
   });
 });

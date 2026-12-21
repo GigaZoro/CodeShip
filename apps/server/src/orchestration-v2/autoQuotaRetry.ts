@@ -28,6 +28,7 @@ import {
 } from "@t3tools/provider-core/server/failure";
 import type { IdAllocatorV2 } from "@t3tools/provider-core/server/IdAllocator";
 import { modelSelectionsEqual } from "@t3tools/shared/model";
+import { AUTO_ACCOUNT_USAGE_LIMITED_FAILURE_CODE } from "@t3tools/shared/usageLimits";
 import * as Schema from "effect/Schema";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
@@ -45,8 +46,6 @@ import {
 import type { AutoQuotaRouting } from "./AutoQuotaRouting.ts";
 import type { EventSinkV2 } from "./EventSink.ts";
 import { NetworkProbe } from "./NetworkProbe.ts";
-
-export const AUTO_ACCOUNT_USAGE_LIMITED_FAILURE_CODE = "auto_account_usage_limited";
 
 /** `failure` is the usage limit of the chosen account, which settles the run as one. */
 export class AutoQuotaFundingUnverified extends Schema.TaggedError<AutoQuotaFundingUnverified>()(
@@ -174,26 +173,28 @@ export const verifyInitializedAutoRoute = Effect.fn("AutoQuotaRouting.verifyInit
             );
       funding.set(instanceId, new Map([[model, actual]]));
     }
-    const recoveries = autoQuotaCapacities({
+    const route = autoQuotaCapacities({
       ...context,
       selections: [decision.selection],
       workspaceFundingByModel: funding,
-    }).flatMap((entitlement) =>
-      entitlement.driver === decision.driver && entitlement.key === decision.entitlement
-        ? entitlement.routes.flatMap((route) =>
-            route.onCredits === (decision.onCredits === true) &&
-            modelSelectionsEqual(route.selection, decision.selection)
-              ? [route.recovery]
-              : [],
-          )
-        : [],
-    );
-    if (!recoveries.some((recovery) => recovery.kind === "ready")) {
-      const limited = recoveries[0];
-      if (limited === undefined)
-        return yield* new AutoQuotaFundingUnverified({
-          message: "Auto could not confirm the selected login and funding for this workspace.",
-        });
+    })
+      .find(
+        (entitlement) =>
+          entitlement.driver === decision.driver && entitlement.key === decision.entitlement,
+      )
+      ?.routes.find(
+        (candidate) =>
+          candidate.onCredits === (decision.onCredits === true) &&
+          modelSelectionsEqual(candidate.selection, decision.selection),
+      );
+    if (route === undefined)
+      return yield* new AutoQuotaFundingUnverified({
+        message: "Auto could not confirm the selected login and funding for this workspace.",
+      });
+    // A login whose renewal just failed says nothing about its usage, and is tried again in minutes.
+    if (route.refusal?.authRefreshFailure)
+      return yield* answered(unansweredAutoProbe("credential_owner", "login_refresh_cooldown"));
+    if (route.recovery.kind !== "ready") {
       const message = "The account Auto chose for this chat has reached its usage limit.";
       return yield* new AutoQuotaFundingUnverified({
         message,
@@ -202,7 +203,12 @@ export const verifyInitializedAutoRoute = Effect.fn("AutoQuotaRouting.verifyInit
           message,
           code: AUTO_ACCOUNT_USAGE_LIMITED_FAILURE_CODE,
           retryable: true,
-          resetAt: "atMs" in limited ? DateTime.formatIso(DateTime.makeUnsafe(limited.atMs)) : null,
+          // Recovery resumes at this time, so a guessed end stays out, as for a provider's refusal.
+          resetAt:
+            route.recovery.kind === "measured"
+              ? DateTime.formatIso(DateTime.makeUnsafe(route.recovery.atMs))
+              : null,
+          modelScope: route.refusal?.modelScope,
         }),
       });
     }

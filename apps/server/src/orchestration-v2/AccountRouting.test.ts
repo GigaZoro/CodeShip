@@ -3662,6 +3662,7 @@ describe("a thread whose provider has no account with room", () => {
         model,
         onCredits: false,
         limitedUntilMs: Date.parse(meterReset),
+        refusal: { modelScope: "gemini-default" },
       });
     });
 
@@ -7808,6 +7809,7 @@ describe("startedAutoRoute and autoLimitFailoverTarget", () => {
         onCredits: false,
         limitedUntilMs: expectedHoldEndMs,
         limitedUntilEstimated: true,
+        refusal: { modelScope: "third-party" },
       },
     );
     assert.deepEqual(

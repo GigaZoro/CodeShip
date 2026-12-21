@@ -37,6 +37,7 @@ export const unansweredAutoProbe = (
     | "no_usage"
     | "no_owner"
     | "account_unready"
+    | "login_refresh_cooldown"
     | "instance_replaced",
 ): Effect.Effect<never, AutoStartAccountUnanswered> =>
   Effect.logWarning("provider.auto-probe-failed", { probe, reason }).pipe(

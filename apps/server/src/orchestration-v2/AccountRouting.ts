@@ -88,6 +88,7 @@ import {
   usageObservationFresh,
   usageWindowLimitEnd,
   usageWindowAppliesToModel,
+  usageWindowRefusalScope,
   usageWindowScope,
 } from "@t3tools/shared/usageLimits";
 import * as Cause from "effect/Cause";
@@ -185,10 +186,17 @@ const APP_CAP_RETRY_MS = 60 * 60_000;
 const limitEndIso = (end: number) =>
   Number.isFinite(end) ? DateTime.formatIso(DateTime.makeUnsafe(end)) : null;
 
+/** The model a limit covers, unless the whole account, and whether it is a failed login renewal. */
+export type LimitRefusal = Pick<
+  ProjectionStore.RecordedUsageLimit,
+  "modelScope" | "authRefreshFailure"
+>;
+
 /** When a limit stops holding, and whether that time is a guess rather than one the provider read. */
 interface LimitEnd {
   readonly end: number;
   readonly estimated: boolean;
+  readonly refusal?: LimitRefusal;
 }
 
 /** When a refusal stops holding: its future reset, else the bounded hold from the refusal. */
@@ -249,7 +257,18 @@ export function refusalEnds(
     )
       return [];
     const end = recordedUsageLimitEnd(provider, refusal);
-    return end.end > nowMs ? [end] : [];
+    if (!(end.end > nowMs)) return [];
+    const { modelScope, authRefreshFailure } = refusal;
+    if (modelScope === undefined && authRefreshFailure === undefined) return [end];
+    return [
+      {
+        ...end,
+        refusal: {
+          ...(modelScope === undefined ? {} : { modelScope }),
+          ...(authRefreshFailure === undefined ? {} : { authRefreshFailure }),
+        },
+      },
+    ];
   });
 }
 
@@ -296,9 +315,11 @@ function runsOnCredits(provider: ServerProvider, input: LimitInput, model: strin
 function usedUpWindowEnd(provider: ServerProvider, input: LimitInput, model: string | null) {
   const window = exhaustedUsageWindow(provider, input.nowMs, model);
   if (window === undefined || provider.usageLimits === undefined) return null;
+  const modelScope = usageWindowRefusalScope(provider, window, model);
   return {
     end: usageWindowLimitEnd(provider.usageLimits, window),
-    estimated: window.resetsAt === undefined,
+    estimated: !Number.isFinite(Date.parse(window.resetsAt ?? "")),
+    ...(modelScope ? { refusal: { modelScope } } : {}),
   };
 }
 
@@ -742,6 +763,13 @@ export function automaticAccountEligibility(
       ? knownLimitEnd(limit)
       : null;
   const limited = limit !== null || !usageAllowed;
+  const standing = {
+    model,
+    onCredits,
+    limitedUntilMs: recovery?.end ?? null,
+    ...(recovery?.estimated ? { limitedUntilEstimated: true as const } : {}),
+    ...(recovery?.refusal ? { refusal: recovery.refusal } : {}),
+  };
   if (funding !== "included") {
     // An unprobed workspace-scoped account that is already out of usage reports `usage_limited`
     // (preserving reset wake-ups and truthful stop evidence) without spawning a workspace probe.
@@ -752,23 +780,11 @@ export function automaticAccountEligibility(
       limited &&
       !isExplicitWorkspaceFundingReading(provider, model, input)
     ) {
-      return {
-        kind: "usage_limited",
-        model,
-        onCredits,
-        limitedUntilMs: recovery?.end ?? null,
-        ...(recovery?.estimated ? { limitedUntilEstimated: true as const } : {}),
-      } as const;
+      return { kind: "usage_limited", ...standing } as const;
     }
     return { kind: "funding_unverified" } as const;
   }
-  return {
-    kind: !limited ? "eligible" : "usage_limited",
-    model,
-    onCredits,
-    limitedUntilMs: recovery?.end ?? null,
-    ...(recovery?.estimated ? { limitedUntilEstimated: true as const } : {}),
-  } as const;
+  return { kind: !limited ? "eligible" : "usage_limited", ...standing } as const;
 }
 
 /** The model this subscription account would run for `model` now, or null when it cannot take the turn. */

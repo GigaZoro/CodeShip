@@ -157,6 +157,7 @@ import type * as Statement from "effect/sql/Statement";
 import { MCP_APP_OUTPUT_KEY } from "@t3tools/shared/mcpApp";
 import {
   AUTH_REFRESH_FAILURE_COOLDOWN_MS,
+  AUTO_ACCOUNT_USAGE_LIMITED_FAILURE_CODE,
   CHATGPT_APP_CAP_CODE,
 } from "@t3tools/shared/usageLimits";
 import { normalizeProjectPathForComparison } from "@t3tools/shared/path";
@@ -7172,6 +7173,9 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
             ) AS priority
             FROM limited
             WHERE provider_instance_id IS NOT NULL
+              -- CodeShip's own stop on a limit it already knew is no new evidence of that limit:
+              -- counted, each background turn would extend a hold with no reset.
+              AND code IS NOT ${AUTO_ACCOUNT_USAGE_LIMITED_FAILURE_CODE}
               AND NOT EXISTS (
                 SELECT 1 FROM orchestration_v2_usage_limit_lifts lift
                 WHERE lift.provider_instance_id = limited.provider_instance_id

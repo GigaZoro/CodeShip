@@ -11,10 +11,11 @@ import {
   ProviderOptionSelectionError,
 } from "@t3tools/provider-core/server/failure";
 import * as AccountRouting from "./AccountRouting.ts";
-import {
-  AUTO_ACCOUNT_USAGE_LIMITED_FAILURE_CODE,
-  AutoQuotaFundingUnverified,
-} from "./autoQuotaRetry.ts";
+import { autoQuotaAccountBinding, autoQuotaEntitlementKey } from "./autoQuotaCapacity.ts";
+import { AutoQuotaFundingUnverified } from "./autoQuotaRetry.ts";
+import { limitRecoveryCommand } from "./LimitRecoveryDecision.ts";
+import { DEFAULT_SERVER_SETTINGS } from "@t3tools/contracts/settings";
+import { AUTO_ACCOUNT_USAGE_LIMITED_FAILURE_CODE } from "@t3tools/shared/usageLimits";
 import { linkDirectory } from "@t3tools/shared/testing/symlinks";
 import * as ProviderAdapterRegistry from "./ProviderAdapterRegistry.ts";
 import * as ProviderSkillsTestkit from "../provider/ProviderSkills.testkit.ts";
@@ -343,6 +344,8 @@ function makeLocalCommandHarness(input: {
   readonly skillFailure?: ProviderSkills.ProviderSkillInvocationError;
   readonly ensureThreadFailure?: unknown;
   readonly retryAuto?: AutoQuotaRouting["Service"]["select"];
+  /** The accounts an Auto turn's start check reads, answered by the login that owns them. */
+  readonly autoStart?: AccountRouting.AutoQuotaCandidateContext;
   readonly historyReadFailureAfterFallback?: unknown;
   readonly resumeThread?: ProviderAdapter.ProviderAdapterV2SessionRuntime["resumeThread"];
   readonly hostLoadPerCpu?: number;
@@ -415,6 +418,7 @@ function makeLocalCommandHarness(input: {
   readonly activeCommandCwds?: ReadonlyArray<string>;
   readonly occupiedWorkspaces?: ReadonlyArray<string>;
 }) {
+  const { autoStart } = input;
   const settledRuns: Array<string> = [];
   const recordedSilentRefusals: Array<
     Parameters<ProjectionStore.ProjectionStoreV2Shape["recordUsageLimitRefusal"]>[0]
@@ -1563,13 +1567,26 @@ function makeLocalCommandHarness(input: {
           input.stateDir,
         ),
         Layer.mock(ProviderRegistry.ProviderRegistry)({
-          getProviders: Effect.succeed([]),
+          getProviders: Effect.succeed(autoStart?.providers ?? []),
+          ...(autoStart === undefined
+            ? {}
+            : {
+                observeAutoStartAccount: (id) =>
+                  Effect.succeed(autoStart.providers.find((p) => p.instanceId === id) ?? null),
+                observeAutoStartModels: () => Effect.undefined,
+                confirmAutoCredentialOwner: () => Effect.succeed(true),
+              }),
           ...(input.autoStartAccount === undefined
             ? {}
             : { observeAutoStartAccount: input.autoStartAccount }),
         }),
         Layer.mock(ProviderAdapterRegistry.ProviderAdapterRegistryV2)({
-          list: () => Effect.succeed([ProviderInstanceId.make("claude_work")]),
+          list: () =>
+            Effect.succeed(
+              autoStart
+                ? [...autoStart.executableInstanceIds]
+                : [ProviderInstanceId.make("claude_work")],
+            ),
         }),
         input.retryAuto === undefined
           ? Layer.empty
@@ -1577,9 +1594,14 @@ function makeLocalCommandHarness(input: {
               select: input.retryAuto,
               withAdmission: (effect) => effect,
             }),
-        input.creditRefusal === undefined && input.autoStartAccount === undefined
+        input.creditRefusal === undefined &&
+          input.autoStartAccount === undefined &&
+          autoStart === undefined
           ? Layer.empty
           : Layer.mock(AccountRouting.AccountRouting)({
+              ...(autoStart === undefined
+                ? {}
+                : { quotaCandidateContext: () => Effect.succeed(autoStart) }),
               creditRefusal: () => Effect.succeed(input.creditRefusal ?? null),
             }),
         layerNoTaskFolders,
@@ -6726,6 +6748,172 @@ effectIt.effect.each(["decision", "owner", "thread"] as const)(
     }),
 );
 
+function executeNativeStart(
+  harness: ReturnType<typeof makeLocalCommandHarness>,
+  startTurn: ProviderAdapter.ProviderAdapterV2SessionRuntime["startTurn"],
+) {
+  const executionLayer = RunExecutionService.layer.pipe(
+    Layer.provide(
+      Layer.mergeAll(
+        McpAppModelContext.layerEmpty,
+        PreviewAgentActivity.layer,
+        Layer.mock(CheckpointService.CheckpointServiceV2)({ captureBaseline: () => Effect.void }),
+        Layer.mock(TurnItemPositionStore.TurnItemPositionStoreV2)({}),
+        Layer.mock(ProviderEventIngestor.ProviderEventIngestorV2)({}),
+        Layer.mock(EventSink.EventSinkV2)({
+          consumeProviderEvents: () => Effect.never,
+          writeIfRunCurrent: harness.writeIfRunCurrent,
+        }),
+        IdAllocator.layer,
+        ThreadCommandExecutor.layer,
+        ServerSettings.layerTest(),
+      ),
+    ),
+  );
+  harness.startRootRun.mockImplementation((input) =>
+    Effect.gen(function* () {
+      const execution = yield* RunExecutionService.RunExecutionServiceV2;
+      const runtime = {
+        ...input.session,
+        instanceId: input.run.providerInstanceId,
+        confirmsExecutionProfile: true as const,
+        events: Stream.never,
+        startTurn,
+      };
+      yield* execution.startRootRun({
+        ...input,
+        session: {
+          ...runtime,
+          startTurn: (turn) => ProviderAdapter.dispatchProviderTurn(runtime, turn),
+        },
+      });
+    }).pipe(Effect.provide(executionLayer.pipe(Layer.orDie))),
+  );
+}
+
+// regression: AB#13833 a background turn on a limited Auto account was not left to usage-limit recovery
+effectIt.effect.each([
+  { delivery: "scheduled wake", recorded: false },
+  { delivery: "delegated completion", recorded: true },
+])(
+  "persists a verified usage limit before sending a $delivery on the prior Auto account",
+  ({ recorded }) =>
+    Effect.gen(function* () {
+      const instanceId = ProviderInstanceId.make("codex-personal");
+      const driver = ProviderDriverKind.make("codex");
+      const checkedAt = "2026-09-04T12:00:00.000Z";
+      const resetAt = "2026-09-04T14:00:00.000Z";
+      const model = "gpt-5.4";
+      const context: AccountRouting.AutoQuotaCandidateContext = {
+        projectId: ProjectId.make("project:auto"),
+        settings: {
+          ...DEFAULT_SERVER_SETTINGS,
+          providerInstances: { [instanceId]: { driver, enabled: true } },
+        },
+        nowMs: Date.parse(checkedAt),
+        executableInstanceIds: new Set([instanceId]),
+        selections: [{ instanceId, model }],
+        mcpSignInsNeeded: new Map(),
+        recordedLimits: recorded
+          ? new Map([[instanceId, [{ refusedAt: checkedAt, resetAt, modelScope: "gpt" }]]])
+          : new Map(),
+        providers: [
+          {
+            driver,
+            instanceId,
+            enabled: true,
+            installed: true,
+            status: "ready",
+            checkedAt,
+            version: null,
+            auth: { status: "authenticated", funding: "included" },
+            models: [{ slug: model, name: model, isCustom: false, capabilities: null }],
+            slashCommands: [],
+            skills: [],
+            usageLimits: {
+              accountKey: "test-owner",
+              checkedAt,
+              windows: recorded
+                ? []
+                : [
+                    {
+                      id: "session",
+                      kind: "session",
+                      label: "Session",
+                      scope: "account",
+                      usedPercent: 100,
+                      resetsAt: resetAt,
+                    },
+                  ],
+            },
+          },
+        ],
+      };
+      const harness = makeLocalCommandHarness({
+        text: "Continue on the same account",
+        nativeTurn: true,
+        autoStart: context,
+        ...(recorded
+          ? { createdBy: "agent" as const }
+          : { scheduledTaskId: ScheduledTaskId.make("task") }),
+      });
+      const projection = harness.projection();
+      const current = projection.runs.at(-1)!;
+      const previous = context.providers[0]!;
+      const owner = {
+        ...current,
+        id: RunId.make("prior-auto-run"),
+        ordinal: current.ordinal - 1,
+        status: "completed" as const,
+        autoRoute: {
+          version: 1 as const,
+          driver,
+          selection: current.modelSelection,
+          entitlement: autoQuotaEntitlementKey(previous, context.providers),
+          accountBinding: autoQuotaAccountBinding(previous, context.settings),
+          workClass: "interactive" as const,
+          decidedAt: "2026-09-04T11:00:00Z",
+          reason: "only_available" as const,
+          alternative: null,
+          observedAt: null,
+          resetsAt: null,
+          inventory: "unknown" as const,
+        },
+      };
+      harness.setProjection({
+        ...projection,
+        thread: { ...projection.thread, archivedAt: null, autoRouteOwnerRunId: owner.id },
+        messages: projection.messages.map((message) =>
+          recorded && message.id === current.userMessageId
+            ? {
+                ...message,
+                delegatedCompletion: {
+                  parentRunId: owner.id,
+                  generation: 1,
+                  taskIds: [NodeId.make("child")],
+                },
+              }
+            : message,
+        ),
+        runs: [owner, current],
+      });
+      const send = vi.fn(() => Effect.void);
+      executeNativeStart(harness, send);
+      yield* harness.start;
+      expect(send).not.toHaveBeenCalled();
+      const result = harness.projection();
+      expect(result.runs.at(-1)?.status).toBe("failed");
+      const error = result.turnItems.find((item) => item.type === "error");
+      expect(error?.failure).toMatchObject({ class: "usage_limit", resetAt });
+      expect(error?.failure.modelScope).toBe(recorded ? "gpt" : undefined);
+      const shell = ProjectionStore.threadShellFromProjection(result);
+      expect(limitRecoveryCommand(shell, true, context.nowMs)).toMatchObject({
+        type: "thread.limit-recovery.arm",
+        limitRecovery: { runId: current.id, resetAt },
+      });
+    }),
+);
+
 effectIt.effect.each(["owned", "restored", "pinned"] as const)(
   "prepares a subsequent %s turn from the durable thread owner",
   (kind) =>
@@ -7560,33 +7748,7 @@ effectIt.effect.each([
         }),
       ),
     );
-    const executionLayer = RunExecutionService.layer.pipe(
-      Layer.provide(
-        Layer.mergeAll(
-          McpAppModelContext.layerEmpty,
-          PreviewAgentActivity.layer,
-          Layer.mock(CheckpointService.CheckpointServiceV2)({ captureBaseline: () => Effect.void }),
-          Layer.mock(TurnItemPositionStore.TurnItemPositionStoreV2)({}),
-          Layer.mock(ProviderEventIngestor.ProviderEventIngestorV2)({}),
-          Layer.mock(EventSink.EventSinkV2)({
-            consumeProviderEvents: () => Effect.never,
-            writeIfRunCurrent: harness.writeIfRunCurrent,
-          }),
-          IdAllocator.layer,
-          ThreadCommandExecutor.layer,
-          ServerSettings.layerTest(),
-        ),
-      ),
-    );
-    harness.startRootRun.mockImplementation((input) =>
-      Effect.gen(function* () {
-        const execution = yield* RunExecutionService.RunExecutionServiceV2;
-        yield* execution.startRootRun({
-          ...input,
-          session: { ...input.session, events: Stream.never, startTurn },
-        });
-      }).pipe(Effect.provide(executionLayer.pipe(Layer.orDie))),
-    );
+    executeNativeStart(harness, startTurn);
     yield* harness.start;
     const projection = harness.projection();
     expect(projection.runs.at(-1)?.status).toBe("failed");
