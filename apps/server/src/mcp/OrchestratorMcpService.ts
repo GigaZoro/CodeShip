@@ -134,7 +134,10 @@ import {
   resolveSelectableModel,
   pinnedModelSelection,
 } from "@t3tools/shared/model";
-import { backgroundWorkHoldsCompletion } from "@t3tools/shared/orchestrationV2PendingBackgroundWork";
+import {
+  backgroundWorkHoldsCompletion,
+  isTerminalDelegatedTaskStatus,
+} from "@t3tools/shared/orchestrationV2PendingBackgroundWork";
 import { runRanAfter } from "@t3tools/shared/orchestrationV2ThreadError";
 import { resolveScheduledTaskDefaultModelSelection } from "@t3tools/shared/projectSettings";
 import { resolveProjectSettings } from "@t3tools/shared/projectSettings";
@@ -318,6 +321,13 @@ const TASK_WAKE_EVENTS = [
   { thread: "child", eventType: "runtime-request.updated" },
 ] as const;
 const SECRET_REQUEST_POLL_INTERVAL_MS = 500;
+// The parent's task row settles a few hundred milliseconds after the child's run ends.
+const TASK_ROW_SETTLE_TIMEOUT_MS = 10_000;
+const TASK_DELIVERY_SETTLED_STATES: ReadonlySet<string> = new Set([
+  "acknowledged",
+  "delivered",
+  "disposed",
+]);
 const MAX_LISTED_TASKS = 10;
 const DEFAULT_THREAD_LIST_LIMIT = 10;
 const DEFAULT_THREAD_READ_LIMIT = 10;
@@ -3274,9 +3284,74 @@ const make = Effect.gen(function* () {
         Exit.isSuccess(exit) && delivered(exit.value) ? Effect.void : upgradeWake,
       ),
     );
-    if (Option.isSome(waited) && delivered(waited)) return waited.value;
+    if (Option.isSome(waited) && delivered(waited)) {
+      // A cancel while the row settles upgrades the wake, so the result still reaches the parent.
+      return yield* restore(acknowledgeOnceRowSettles(scope, taskId, reader, waited.value)).pipe(
+        Effect.onInterrupt(() => upgradeWake),
+      );
+    }
     return yield* restore(readTask(scope, taskId, Option.isNone(waited), reader));
   });
+
+  /**
+   * A wait can return the child's finished run before the parent's task row records it, so its
+   * read cannot be acknowledged yet. Left unacknowledged, a settled_only task never counts as
+   * delivered and holds its parent's worktree release forever. This waits, briefly, for the row
+   * to settle and acknowledges the result through a fresh read; the caller always gets a result.
+   */
+  const acknowledgeOnceRowSettles = Effect.fn("OrchestratorMcpService.acknowledgeOnceRowSettles")(
+    function* (
+      scope: McpThreadInvocationScope,
+      taskId: NodeId,
+      reader: TaskResultReader,
+      returned: OrchestratorMcpDelegateTaskResult,
+    ) {
+      const awaitsAcknowledgement = (task: OrchestrationV2Subagent) =>
+        terminalTaskResultFingerprint(task) !== null &&
+        !TASK_DELIVERY_SETTLED_STATES.has(task.completionDelivery?.state ?? "");
+      const afterSequence = yield* threadManagement.getThreadEventSequence(scope.thread.threadId);
+      const row = (yield* loadTasks(scope.thread.threadId, [taskId])).find(
+        (candidate) => candidate.id === taskId,
+      );
+      if (row === undefined) return returned;
+      if (isTerminalDelegatedTaskStatus(row.status)) {
+        return awaitsAcknowledgement(row)
+          ? yield* readTask(scope, taskId, false, reader)
+          : returned;
+      }
+      const settled = yield* threadManagement
+        .streamStoredEventsFrom({
+          threadId: scope.thread.threadId,
+          afterSequence,
+          eventType: "subagent.updated",
+        })
+        .pipe(
+          Stream.filter(
+            ({ event }) =>
+              event.type === "subagent.updated" &&
+              event.payload.id === taskId &&
+              isTerminalDelegatedTaskStatus(event.payload.status),
+          ),
+          Stream.runHead,
+          Effect.timeoutOption(Duration.millis(TASK_ROW_SETTLE_TIMEOUT_MS)),
+          Effect.map(Option.flatten),
+        );
+      if (Option.isNone(settled) || !awaitsAcknowledgement(settled.value.event.payload)) {
+        return returned;
+      }
+      return yield* readTask(scope, taskId, false, reader);
+    },
+    (effect, scope, taskId, _reader, returned) =>
+      effect.pipe(
+        Effect.catch((error) =>
+          Effect.logWarning("orchestrator-mcp.delegate-task.acknowledge-after-settle-failed", {
+            threadId: scope.thread.threadId,
+            taskId,
+            error,
+          }).pipe(Effect.as(returned)),
+        ),
+      ),
+  );
 
   /**
    * Has the command's runner stop it, which reports what happened: the command's end once it has

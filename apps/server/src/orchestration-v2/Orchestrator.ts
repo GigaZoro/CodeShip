@@ -21873,6 +21873,66 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     }
   });
 
+  /**
+   * A settled_only task finished under a live spawning run was returned by its wait (every other
+   * exit upgrades the wake to `always`), but the read can miss the row settling. Once the run
+   * ends nothing delivers it, so it is disposed here instead of holding the worktree release.
+   */
+  const disposeWaitReturnedResults = Effect.fn("Orchestrator.disposeWaitReturnedResults")(
+    function* (threadId: ThreadId, endedRunId?: RunId) {
+      const candidates = (yield* projectionStore.getThreadRecords(
+        threadId,
+        ["subagents"],
+        endedRunId === undefined
+          ? { omitSettledSubagents: true }
+          : { subagentRunIds: [endedRunId] },
+      )).subagents.filter(
+        (task) =>
+          task.origin === "app_owned" &&
+          task.runId !== null &&
+          (endedRunId === undefined || task.runId === endedRunId) &&
+          isTerminalDelegatedTaskStatus(task.status) &&
+          (task.completionWake ?? "settled_only") === "settled_only" &&
+          task.completionDelivery === undefined,
+      );
+      if (candidates.length === 0) return;
+      const endedRunIds =
+        endedRunId === undefined
+          ? new Set(
+              (yield* projectionStore.getThreadRecords(threadId, ["runs"], {
+                runIds: Array.from(new Set(candidates.map((task) => task.runId!))),
+              })).runs
+                .filter((run) => delegatedTaskTerminalStatus(run.status) !== null)
+                .map((run) => run.id),
+            )
+          : new Set([endedRunId]);
+      const now = yield* DateTime.now;
+      const events = candidates
+        .filter((task) => endedRunIds.has(task.runId!))
+        .map((task) => ({
+          type: "subagent.updated" as const,
+          threadId,
+          runId: task.runId!,
+          nodeId: task.id,
+          driver: task.driver,
+          providerInstanceId: task.providerInstanceId,
+          occurredAt: now,
+          payload: {
+            ...task,
+            completionDelivery: { state: "disposed" as const, observedByRunId: null },
+            updatedAt: now,
+          },
+        }));
+      if (events.length === 0) return;
+      yield* writeSystemEvents(events);
+      yield* Effect.logInfo("orchestration-v2.wait-returned-results-disposed", {
+        threadId,
+        runId: endedRunId ?? null,
+        count: events.length,
+      });
+    },
+  );
+
   const dispatchNotificationAccepted = Effect.fn("orchestrationV2.notificationAccepted")(function* (
     command: Extract<OrchestrationV2Command, { type: "notification.delivery.accept" }>,
     events: Ref.Ref<Array<OrchestrationV2DomainEvent>>,
@@ -23482,6 +23542,15 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
               }),
             ),
           );
+        yield* threadDispatch.withLock(threadId, disposeWaitReturnedResults(threadId, run.id)).pipe(
+          Effect.catchCause((cause) =>
+            Effect.logWarning("Failed to settle results returned by a task wait", {
+              threadId,
+              runId: run.id,
+              cause,
+            }),
+          ),
+        );
         yield* threadDispatch
           .withLock(
             threadId,
@@ -23749,6 +23818,27 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         Effect.logWarning("Failed to inspect delegated completion delivery during recovery", {
           cause,
         }),
+      ),
+    );
+    // Runs that ended before results returned by a wait were settled at run end.
+    yield* projectionStore.getRecoveryThreadIds("wait-returned-results").pipe(
+      Effect.flatMap((threadIds) =>
+        Effect.forEach(
+          threadIds,
+          (threadId) =>
+            threadDispatch.withLock(threadId, disposeWaitReturnedResults(threadId)).pipe(
+              Effect.catchCause((cause) =>
+                Effect.logWarning("Failed to settle results returned by a task wait", {
+                  threadId,
+                  cause,
+                }),
+              ),
+            ),
+          { discard: true },
+        ),
+      ),
+      Effect.catchCause((cause) =>
+        Effect.logWarning("Failed to inspect results returned by task waits", { cause }),
       ),
     );
     // Recovery leaves a steer the provider had not read pending, and no run update follows it.

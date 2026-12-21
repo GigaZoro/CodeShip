@@ -5415,6 +5415,69 @@ it.effect.each(
     ),
 );
 
+it.effect.each(
+  (
+    [
+      ["failed", "removed"],
+      ["pending", "kept"],
+      ["running", "kept"],
+    ] as const
+  ).map(([status, outcome]) => ({ status, outcome })),
+)(
+  "a $status durable effect of a finished owner leaves its worktree $outcome",
+  ({ status, outcome }) =>
+    runCleanupTest(
+      Effect.gen(function* () {
+        yield* TestClock.setTime(NOW_MS);
+        const sql = yield* SqlClient.SqlClient;
+        const fixture = yield* cleanupFixture(undefined, true, sql);
+        fixture.disable();
+        const ownerId = ThreadId.make("thread-1");
+        const ownerRun = RunId.make("owner-run");
+        const finishedAt = DateTime.formatIso(at(-DAY_MS));
+        fixture.setThreads([
+          shell({
+            branch: "feature",
+            worktreePath: fixture.worktree,
+            status: "completed",
+            latestRunId: ownerRun,
+            latestRunCompletedAt: at(-DAY_MS),
+          }),
+        ]);
+        yield* sql`INSERT INTO orchestration_v2_projection_runs
+          (run_id, thread_id, ordinal, provider, status, requested_at, completed_at, payload_json)
+          VALUES (${ownerRun}, ${ownerId}, 1, 'test', 'completed', ${finishedAt}, ${finishedAt}, '{}')`;
+        // A failed effect is terminal: the outbox never retries it, so it cannot hold a release.
+        yield* sql`INSERT INTO orchestration_v2_effect_outbox ${sql.insert({
+          effect_id: "steer",
+          command_id: "steer",
+          thread_id: ownerId,
+          effect_type: "provider-turn.steer",
+          payload_json: "{}",
+          status,
+          available_at: finishedAt,
+          created_at: finishedAt,
+          updated_at: finishedAt,
+        })}`;
+        yield* queueWorktreeRelease({
+          stateDir: fixture.config.stateDir,
+          threadId: ownerId,
+          runId: ownerRun,
+          worktreePath: fixture.worktree,
+          durableRef: "refs/heads/main",
+        });
+        const entry = (yield* fixture.service.runNow).entries.find(
+          (row) => row.threadId === ownerId,
+        );
+        expect(entry?.outcome, entry?.reason).toBe(outcome);
+        if (outcome === "kept") {
+          expect(entry?.reason).toContain("durable effect is pending");
+        }
+        expect(yield* fixture.fs.exists(fixture.worktree)).toBe(outcome === "kept");
+      }).pipe(Effect.provide(sqliteWithOwnershipLayer)),
+    ),
+);
+
 it.live("releases the bound family only after every member settles and delivers", () =>
   runCleanupTest(
     Effect.gen(function* () {

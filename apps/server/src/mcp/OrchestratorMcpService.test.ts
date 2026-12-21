@@ -2671,6 +2671,134 @@ describe("OrchestratorMcpService provider resolution", () => {
     }),
   );
 
+  // The child's run.updated wakes the wait before the parent's row records the result, so the
+  // wait's own read cannot acknowledge it; unacknowledged, the task held the parent's release.
+  it.effect("a task wait acknowledges a child result once the parent's row settles", () =>
+    Effect.gen(function* () {
+      const childEvents = yield* Queue.unbounded<OrchestrationV2StoredEvent>();
+      const subscribed = yield* Deferred.make<void>();
+      const observed = yield* Ref.make<ReadonlyArray<string>>([]);
+      const childRunId = RunId.make("run:mcp-settle-child");
+      let childDone = false;
+      let rowSettled = false;
+      const task = () => ({
+        id: taskId,
+        threadId: parentThreadId,
+        runId: parentRunId,
+        parentNodeId,
+        origin: "app_owned",
+        providerInstanceId: codexInstanceId,
+        driver: "codex",
+        childThreadId,
+        model: "gpt-5.4",
+        status: rowSettled ? "completed" : "running",
+        result: rowSettled ? "done" : null,
+      });
+      const child = () =>
+        ({
+          ...childProjection,
+          runs: [
+            {
+              id: childRunId,
+              ordinal: 1,
+              status: childDone ? "completed" : "running",
+              startedAt: DateTime.makeUnsafe(0),
+              completedAt: childDone ? DateTime.makeUnsafe(1) : null,
+            },
+          ],
+          messages: childDone
+            ? [
+                {
+                  id: MessageId.make("message:mcp-settle-result"),
+                  runId: childRunId,
+                  role: "assistant",
+                  text: "done",
+                  createdAt: DateTime.makeUnsafe(1),
+                  updatedAt: DateTime.makeUnsafe(1),
+                },
+              ]
+            : [],
+        }) as unknown as OrchestrationV2ThreadProjection;
+      const settleRow = Effect.sync(() => {
+        rowSettled = true;
+        return {
+          sequence: 4,
+          event: { type: "subagent.updated", threadId: parentThreadId, payload: task() },
+        } as unknown as OrchestrationV2StoredEvent;
+      });
+      const dependencies = Layer.mergeAll(
+        NodeServices.layer,
+        NodeCrypto.layer,
+        Layer.mock(ThreadManagementService.ThreadManagementService)({
+          getThreadEventSequence: () => Effect.succeed(0),
+          hasReceipt: () => Effect.succeed(false),
+          assertProviderInstanceEnabled: () => Effect.void,
+          isProviderInstanceEnabledForProject: () => Effect.succeed(true),
+          getThreadRecords: (threadId) =>
+            Effect.sync(() => (threadId === parentThreadId ? parentProjection([task()]) : child())),
+          delegatedTaskResultPending: () => Effect.succeed(false),
+          streamStoredEventsFrom: (input) => {
+            if (input?.threadId === childThreadId && input.eventType === "run.updated") {
+              return Stream.fromEffect(Deferred.succeed(subscribed, undefined)).pipe(
+                Stream.drain,
+                Stream.concat(Stream.fromQueue(childEvents)),
+              );
+            }
+            // The row settles only after the wait has already returned the child's result.
+            if (input?.threadId === parentThreadId && input.eventType === "subagent.updated") {
+              return Stream.suspend(() =>
+                childDone
+                  ? Stream.fromEffect(settleRow).pipe(Stream.concat(Stream.never))
+                  : Stream.never,
+              );
+            }
+            return Stream.never;
+          },
+          dispatch: (command) =>
+            (command.type === "delegated_task.completion-delivery.observe"
+              ? Ref.update(observed, (all) => [...all, command.resultFingerprint])
+              : Effect.void
+            ).pipe(
+              Effect.as({
+                sequence: 1,
+                storedEvents: [{ event: { type: "subagent.updated", payload: task() } }],
+              } as never),
+            ),
+        }),
+        ServerSettings.layerTest(),
+        providerRegistryLayer([
+          providerSnapshot({
+            instanceId: codexInstanceId,
+            driver: ProviderDriverKind.make("codex"),
+            model: "gpt-5.4",
+          }),
+        ]),
+        adapterRegistryLayer([codexInstanceId]),
+        Layer.mock(ProjectService.ProjectService)({ getById: () => Effect.succeedNone }),
+        Layer.mock(SecretRequests.SecretRequests)({}),
+        Layer.mock(RemoteDelegation.RemoteDelegation)({}),
+        Layer.mock(CommandRunner.CommandRunner)({}),
+        Layer.mock(ScheduledTaskService.ScheduledTaskService)({}),
+      );
+      yield* Effect.gen(function* () {
+        const service = yield* OrchestratorMcpService.OrchestratorMcpService;
+        const waiting = yield* service
+          .delegateTask(scope, { task: "Review the change.", mode: "wait" })
+          .pipe(Effect.forkChild);
+        yield* Deferred.await(subscribed);
+        childDone = true;
+        yield* Queue.offer(childEvents, {
+          sequence: 3,
+          event: { type: "run.updated", threadId: childThreadId, payload: { id: childRunId } },
+        } as unknown as OrchestrationV2StoredEvent);
+        const result = yield* Fiber.join(waiting);
+        assert.equal(result.status, "completed");
+        assert.equal(result.summary, "done");
+        assert.deepEqual(yield* Ref.get(observed), [resultFingerprint("done")]);
+      }).pipe(Effect.provide(layerOrchestratorService.pipe(Layer.provide(dependencies))));
+    }),
+  );
+
   it.effect.each([
     { name: "project-disabled", disabled: true },
     { name: "account window", window: "5h" },

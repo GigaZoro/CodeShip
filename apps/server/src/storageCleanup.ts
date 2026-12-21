@@ -1960,7 +1960,7 @@ const make = Effect.gen(function* () {
     const pending = yield* sql`
       SELECT 1 WHERE EXISTS (
         SELECT 1 FROM orchestration_v2_effect_outbox WHERE thread_id = ${shell.id}
-          AND status NOT IN ('succeeded','cancelled')
+          AND status IN ('pending','running')
       ) OR EXISTS (
         SELECT 1 FROM orchestration_v2_projection_runs WHERE thread_id = ${shell.id}
           AND status IN ('preparing','queued','starting','running','waiting')
@@ -2011,7 +2011,7 @@ const make = Effect.gen(function* () {
           SELECT 1 FROM orchestration_v2_projection_runs WHERE thread_id = ${shell.id}
         ) OR EXISTS (
           SELECT 1 FROM orchestration_v2_effect_outbox WHERE thread_id = ${shell.id}
-            AND status NOT IN ('succeeded','cancelled')
+            AND status IN ('pending','running')
         ) OR EXISTS (
           SELECT 1 FROM orchestration_v2_projection_subagents
           WHERE thread_id = ${shell.id}
