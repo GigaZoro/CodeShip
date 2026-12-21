@@ -28,6 +28,7 @@ import {
   readRunSummary,
   relativeTestPath,
   serverTestChainCount,
+  TEST_PROGRESS_ENV,
 } from "./cached-tests.ts";
 import { readsCheckoutGit } from "./run-cached-test-group.ts";
 
@@ -538,6 +539,7 @@ describe("cachedTestTasks", () => {
         expect(task.command).toContain(" --passWithNoTests");
         expect(task.cache && task.cache.untrackedEnv).toEqual([
           "T3CODE_TEST_MAX_WORKERS",
+          TEST_PROGRESS_ENV,
           "T3_TEST_WINDOWS_RECEIPT",
           "T3_TEST_WINDOWS_OUTLIERS",
           "T3_TEST_WINDOWS_JOB_START",
@@ -545,7 +547,13 @@ describe("cachedTestTasks", () => {
           "TEMP",
           "TMPDIR",
         ]);
-        for (const name of ["T3CODE_TEST_MAX_WORKERS", "TMP", "TEMP", "TMPDIR"]) {
+        for (const name of [
+          "T3CODE_TEST_MAX_WORKERS",
+          TEST_PROGRESS_ENV,
+          "TMP",
+          "TEMP",
+          "TMPDIR",
+        ]) {
           expect(task.cache && task.cache.env).not.toContain(name);
         }
         const trackedEnv = task.cache ? task.cache.env : [];
@@ -1456,6 +1464,34 @@ describe("cachedTestTasks", () => {
       const result = runGroup("pkg", "--allow-excluded", "./Selected.test.ts", "--");
       expect(result.status, result.stdout + result.stderr).toBe(0);
       expect(await executionReceipt(directory, "Selected.test.ts")).toBe("ran");
+    }));
+
+  it("records each test case and file a check:changed group finishes, passed or failed, for the step's hang guard", () =>
+    withTestPackage("vp test run", async ({ directory, runtimeEnv, write, runGroup }) => {
+      const progress = NodePath.join(directory, "progress");
+      runtimeEnv[TEST_PROGRESS_ENV] = progress;
+      await write(
+        "pkg/Passes.test.ts",
+        `import {expect, test} from "vite-plus/test";
+         test("passes without inheriting progress env", () => {
+           expect(process.env[${JSON.stringify(TEST_PROGRESS_ENV)}]).toBeUndefined();
+         });`,
+      );
+      await write(
+        "pkg/Fails.test.ts",
+        `import {test} from "vite-plus/test"; test("fails", () => { throw new Error("expected"); });`,
+      );
+
+      const result = runGroup(
+        "pkg",
+        "--allow-excluded",
+        "./Passes.test.ts",
+        "./Fails.test.ts",
+        "--",
+      );
+      expect(result.status, result.stdout + result.stderr).toBe(1);
+      // At least one test-case write plus one module-end write per file (strictly > 2 proves mid-file progress).
+      expect(await NodeFSP.readFile(progress, "utf8")).toMatch(/^\n{3,}$/);
     }));
 
   const withTestPackage = (test: string, body: Parameters<typeof withFixture>[0]) =>

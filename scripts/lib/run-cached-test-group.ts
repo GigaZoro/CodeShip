@@ -14,7 +14,7 @@ import {
   type TestRunEndReason,
   type TestSpecification,
 } from "vite-plus/test/node";
-import { CHECKOUT_HEAD_ENV, relativeTestPath } from "./cached-tests.ts";
+import { CHECKOUT_HEAD_ENV, relativeTestPath, TEST_PROGRESS_ENV } from "./cached-tests.ts";
 import { validateNestedVitestOptions } from "./cached-vitest-options.ts";
 import { SLOW_TEST_TIMEOUT_RATIO, testDurationOutlier } from "./windows-stall.ts";
 import { formatTestFailureMarker } from "../../.github/scripts/check-test-failures.cjs";
@@ -561,6 +561,25 @@ async function runCachedTestGroup(args: string[]) {
   const outliersPath = allowExcluded ? process.env.T3_TEST_WINDOWS_OUTLIERS : undefined;
   const jobStarted = Number(process.env.T3_TEST_WINDOWS_JOB_START);
   let outlierWriteFailed = false;
+  // Read once and unset, so a test file that runs check:changed itself cannot report into it.
+  const progressPath = process.env[TEST_PROGRESS_ENV];
+  delete process.env[TEST_PROGRESS_ENV];
+  let progressWriteFailed = false;
+  let lastProgressWrite = -Infinity;
+  const recordProgress = (force: boolean) => {
+    if (!progressPath || progressWriteFailed) return;
+    const now = performance.now();
+    if (!force && now - lastProgressWrite < 1000) return;
+    lastProgressWrite = now;
+    try {
+      NodeFS.appendFileSync(progressPath, "\n");
+    } catch {
+      progressWriteFailed = true;
+      process.stderr.write(
+        "check:changed could not record test progress; its hang guard counts from the last progress recorded.\n",
+      );
+    }
+  };
   let ambiguousModule: string | undefined;
   let completed = false;
   const member = (file: string) => requested.has(NodePath.resolve(file));
@@ -576,6 +595,7 @@ async function runCachedTestGroup(args: string[]) {
   }
   function observeTestCase(test: TestCase) {
     if (!member(test.module.moduleId)) return;
+    recordProgress(false);
     const relative = relativeTestPath(checkout, test.module.moduleId);
     const file =
       relative.startsWith("..") || NodePath.isAbsolute(relative)
@@ -646,6 +666,7 @@ async function runCachedTestGroup(args: string[]) {
       const key = identity(spec);
       if (active.get(spec.taskId) !== key) return;
       active.delete(spec.taskId);
+      recordProgress(true);
       if (["passed", "skipped"].includes(module.state())) finished.add(key);
       else finished.delete(key);
     },
@@ -728,7 +749,11 @@ async function runCachedTestGroup(args: string[]) {
         {
           stdio: "inherit",
           timeout: 15 * 60_000,
-          env: { ...process.env, T3_TEST_WORKER_RETRY: "1" },
+          env: {
+            ...process.env,
+            T3_TEST_WORKER_RETRY: "1",
+            ...(progressPath ? { [TEST_PROGRESS_ENV]: progressPath } : {}),
+          },
         },
       );
       if (retry.status === 0) {

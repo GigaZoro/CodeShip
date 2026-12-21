@@ -98,6 +98,7 @@ import {
   nameKey,
   serverTestChainCount,
   TEST_FILE,
+  TEST_PROGRESS_ENV,
   unlessAbsent,
 } from "./lib/cached-tests.ts";
 import {
@@ -141,6 +142,30 @@ export const testStepTimeoutSeconds = (
         Math.min(Math.max(timeoutSeconds, TEST_FILE_SECONDS * files), TEST_STEP_MAX_SECONDS),
       );
 
+// Matches TURN_MAX_MS in .github/scripts/worktree-lock.cjs (3 hours; checked by scripts/check-changed.test.ts):
+// an ordinary Vitest step that keeps finishing tests on fewer slots than it asked for (low memory or other runs)
+// may run up to this ceiling while its hang guard still kills a stuck step at its per-file limit.
+const LANDING_BUDGET_SECONDS = 10_800;
+
+// A step held to a share of its slots by other runs ran about three times as long as its quiet time (AB#13915), so
+// when a caller already sets CHECK_CHANGED_TEST_STEP_MAX (such as a pre-turn landing's 10800 s budget), twice that
+// budget bounds the step's total while its hang guard ends one that stops finishing tests.
+const TEST_STEP_MAX_FACTOR = 2;
+
+// The Vitest step's limit is a hang guard: the step may run to this upper limit while it keeps finishing tests. A
+// caller's --timeout stays a fixed limit, as does the landing turn's lease budget, which the turn cannot outrun.
+export const testStepMaxSeconds = (
+  limitSeconds: number,
+  explicit: boolean,
+  landing: boolean,
+  hasBudget = false,
+) =>
+  explicit || landing
+    ? undefined
+    : hasBudget
+      ? TEST_STEP_MAX_FACTOR * limitSeconds
+      : Math.max(LANDING_BUDGET_SECONDS, TEST_STEP_MAX_FACTOR * limitSeconds);
+
 export const argumentBatches = (
   items: ReadonlyArray<string>,
   limit = ARGUMENT_CHARACTERS,
@@ -183,10 +208,18 @@ const batched = <S>(
   );
 };
 
+const SLOT_MEMORY_BYTES = 6 * GiB;
+
 // A typecheck or test step can take several cores and gigabytes of memory, so
 // allow one step per two cores and per 6 GiB of available memory.
-export const defaultConcurrency = (cores: number, availableBytes: number) =>
-  Math.max(1, Math.min(Math.floor(cores / 2), Math.floor(availableBytes / (6 * GiB))));
+export const defaultConcurrency = (cores: number, availableBytes: number) => {
+  const byCores = Math.floor(cores / 2);
+  const byMemory = Math.floor(availableBytes / SLOT_MEMORY_BYTES);
+  return {
+    slots: Math.max(1, Math.min(byCores, byMemory)),
+    setBy: byMemory < byCores ? ("memory" as const) : ("cores" as const),
+  };
+};
 
 // Another run frees its slots without telling this one, so a run that found none looks again this often.
 const SLOT_POLL_INTERVAL = "1 second";
@@ -545,7 +578,27 @@ const sharedBudget = (
   return { take, close, flushWait, slotWaitMs: () => totalSlotWaitMs };
 };
 
-export type Outcome = "pass" | "FAIL" | "TIMEOUT" | "STOPPED";
+const OutcomeSchema = Schema.Literals(["pass", "FAIL", "TIMEOUT", "STOPPED"]);
+export type Outcome = typeof OutcomeSchema.Type;
+
+// The budget slots a step asked for and held, and how long it held fewer: from asking until it held them all, or
+// until it ended.
+const StepSlots = Schema.Struct({
+  requested: Schema.Number,
+  held: Schema.Number,
+  starvedMs: Schema.Number,
+});
+type StepSlots = typeof StepSlots.Type;
+
+// The run's budget slots and what set them, with the inputs the default reads and the machine policy's worker cap.
+const RunConcurrency = Schema.Struct({
+  slots: Schema.Number,
+  setBy: Schema.Literals(["override", "cores", "memory"]),
+  cores: Schema.Number,
+  memoryBytes: Schema.Number,
+  maxWorkers: Schema.optional(Schema.Number),
+});
+type RunConcurrency = typeof RunConcurrency.Type;
 
 // Not traced: it only waits. On macOS and Windows a timer counts the time asleep, so one long timer would end on
 // the first wake past it. Each tick counts as a second however late it fires: a sleep costs one.
@@ -556,6 +609,55 @@ const awakeSeconds = Effect.fnUntraced(function* (seconds: number) {
 /** `None` once `effect` has run for `seconds` of the machine's time awake, and is interrupted. */
 const awakeTimeoutOption = <A, E, R>(effect: Effect.Effect<A, E, R>, seconds: number) =>
   Effect.raceFirst(Effect.asSome(effect), Effect.as(awakeSeconds(seconds), Option.none<A>()));
+
+/**
+ * Interrupts `run` once it has gone `hangSeconds` of time awake without calling `progressed`, or has run `maxSeconds`
+ * in all, and says which, counting seconds as `awakeSeconds` does.
+ */
+const awakeHangGuard = <A, E, R>(
+  run: (progressed: () => void) => Effect.Effect<A, E, R>,
+  hangSeconds: number,
+  maxSeconds: number,
+) => {
+  let idleSeconds = 0;
+  const guard = Effect.gen(function* () {
+    for (let seconds = 1; ; seconds++) {
+      yield* Effect.sleep("1 second");
+      idleSeconds++;
+      if (idleSeconds >= hangSeconds || seconds >= maxSeconds) {
+        return { ran: false as const, seconds, hung: idleSeconds >= hangSeconds };
+      }
+    }
+  });
+  return Effect.raceFirst(
+    Effect.map(
+      run(() => {
+        idleSeconds = 0;
+      }),
+      (value) => ({ ran: true as const, value }),
+    ),
+    guard,
+  );
+};
+
+/** Calls `progressed` once for each second awake in which the test groups appended to `file`, until interrupted. */
+export const watchTestProgress = (file: string, progressed: () => void) => {
+  let size = 0;
+  return Effect.sleep("1 second").pipe(
+    Effect.andThen(Effect.try({ try: () => NodeFS.statSync(file).size, catch: String })),
+    Effect.map((current) => {
+      if (current <= size) return;
+      size = current;
+      progressed();
+    }),
+    Effect.forever,
+    Effect.catch((error) =>
+      Console.log(
+        `check:changed stopped reading the test step's progress (${error}); its hang guard counts from the last progress it read.`,
+      ),
+    ),
+  );
+};
 
 export const noticingSleep = Effect.fn("checkChanged.noticingSleep")(function* <
   A extends {
@@ -657,10 +759,12 @@ export const formatSlowPassingTestsSummary = (
 export interface Step<R> {
   readonly name: string;
   // Gets the number of budget slots the step holds, which is how many workers it may run.
-  // Reports each piece of output through `collect` as it arrives, so a step killed at its timeout still has it.
+  // Reports each piece of output through `collect` as it arrives, so a step killed at its timeout still has it,
+  // and each piece of finished work through `progressed`, which restarts the hang guard of a step with `maxSeconds`.
   readonly run: (
     slots: number,
     collect: (chunk: string) => void,
+    progressed: () => void,
   ) => Effect.Effect<
     {
       readonly ok: boolean;
@@ -680,6 +784,20 @@ export interface Step<R> {
   readonly slowTest?: boolean;
   // Replaces the run's timeout for a step whose work grows with its input.
   readonly timeoutSeconds?: number;
+  // Makes the timeout a hang guard: the step ends once it reports no progress for that long, or at this many
+  // seconds in all.
+  readonly maxSeconds?: number;
+}
+
+export interface StepResult {
+  readonly name: string;
+  readonly outcome: Outcome;
+  readonly time: string;
+  readonly note: ReadonlyArray<string>;
+  readonly slowTests: ReadonlyArray<SlowPassingTest>;
+  readonly failedTests?: FailedStep["failedTests"];
+  // Absent for a step stopped before it held a slot.
+  readonly slots?: StepSlots;
 }
 
 // node --test runs each file in its own process, so a batch holds a slot for each file it runs at once.
@@ -754,37 +872,48 @@ export const runSteps = Effect.fn("checkChanged.runSteps")(function* <R>(
           : Effect.asSome(effect);
       const isStopped =
         stopSignal !== undefined ? Deferred.isDone(stopSignal) : Effect.succeed(false);
-      const stoppedResult = () => ({
+      const stoppedResult = (): StepResult => ({
         name: step.name,
-        outcome: "STOPPED" as const,
+        outcome: "STOPPED",
         time: "",
         note:
           !options.landing && slowStopCause !== undefined
             ? [`stopped after ${slowStopCause.name} ended ${slowStopCause.outcome}`]
             : [],
-        slowTests: [] as ReadonlyArray<SlowPassingTest>,
+        slowTests: [],
       });
       const timed = Effect.fnUntraced(function* (slots: number) {
         const timeoutSeconds = step.timeoutSeconds ?? options.timeoutSeconds;
         const started = yield* Clock.currentTimeMillis;
         let collected = "";
-        const ran = yield* untilStopped(
-          awakeTimeoutOption(
-            step.run(slots, (chunk) => {
-              collected += chunk;
-            }),
+        const ended = yield* untilStopped(
+          awakeHangGuard(
+            (progressed) =>
+              step.run(
+                slots,
+                (chunk) => {
+                  collected += chunk;
+                },
+                progressed,
+              ),
             timeoutSeconds,
+            step.maxSeconds ?? timeoutSeconds,
           ),
         );
-        if (Option.isNone(ran)) return stoppedResult();
-        const result = ran.value;
+        if (Option.isNone(ended)) return stoppedResult();
+        const result = ended.value.ran ? Option.some(ended.value.value) : Option.none();
         const seconds = ((yield* Clock.currentTimeMillis) - started) / 1000;
         const outcome: Outcome = Option.match(result, {
           onNone: () => "TIMEOUT",
           onSome: ({ ok }) => (ok ? "pass" : "FAIL"),
         });
-        const time =
-          outcome === "TIMEOUT" ? `killed after ${timeoutSeconds}s` : `${seconds.toFixed(1)}s`;
+        const time = ended.value.ran
+          ? `${seconds.toFixed(1)}s`
+          : step.maxSeconds === undefined
+            ? `killed after ${timeoutSeconds}s`
+            : ended.value.hung
+              ? `killed after ${ended.value.seconds}s: no progress for ${timeoutSeconds}s`
+              : `killed after ${ended.value.seconds}s: its upper limit`;
         yield* Console.log(`\n> vp ${step.name}  ${outcome}  ${time}`);
         const { output, note, slowTests } = Option.match(result, {
           onSome: (stepResult) => ({
@@ -813,6 +942,7 @@ export const runSteps = Effect.fn("checkChanged.runSteps")(function* <R>(
       const limited = Effect.scoped(
         Effect.gen(function* () {
           const requested = Math.min(step.workers ?? 1, maxWorkers);
+          let asked = 0n;
           const slots = yield* untilStopped(
             admission.withPermit(
               Effect.gen(function* () {
@@ -823,13 +953,28 @@ export const runSteps = Effect.fn("checkChanged.runSteps")(function* <R>(
                     { interruptible: true },
                   );
                 }
+                asked = yield* Clock.monotonicTimeNanos;
                 return yield* budget.take(requested);
               }),
             ),
           );
           // A step whose slots came as the run stopped does not start.
           if (Option.isNone(slots) || (yield* isStopped)) return stoppedResult();
-          const result = yield* timed(slots.value);
+          const held = slots.value;
+          const sinceAsked = Effect.map(Clock.monotonicTimeNanos, (now) =>
+            Math.round(Number(now - asked) / 1e6),
+          );
+          const heldAllMs = held < requested ? undefined : yield* sinceAsked;
+          if (held < requested) {
+            yield* Console.log(
+              `check:changed: ${step.name} holds ${held} of the ${requested} slots it asked for; other steps or runs hold the rest.`,
+            );
+          }
+          const ran = yield* timed(held);
+          const result: StepResult = {
+            ...ran,
+            slots: { requested, held, starvedMs: heldAllMs ?? (yield* sinceAsked) },
+          };
           // Stops affected steps before this step frees its slots, so none of them starts on one.
           if (result.outcome === "FAIL" || result.outcome === "TIMEOUT") {
             if (options.landing) {
@@ -907,6 +1052,12 @@ const TestCacheMetrics = Schema.Struct({
   publishMs: Schema.Number,
 });
 type TestCacheMetrics = typeof TestCacheMetrics.Type;
+const StepMetrics = Schema.Struct({
+  name: Schema.String,
+  outcome: OutcomeSchema,
+  slots: StepSlots,
+});
+type StepMetrics = typeof StepMetrics.Type;
 const encodeCheckMetrics = Schema.encodeEffect(
   Schema.fromJsonString(
     Schema.Struct({
@@ -914,10 +1065,46 @@ const encodeCheckMetrics = Schema.encodeEffect(
       slotWaitMs: Schema.Number,
       failedSteps: Schema.Array(FailedStep),
       checkMode: CheckMode,
+      steps: Schema.Array(StepMetrics),
+      concurrency: Schema.optional(RunConcurrency),
       testCache: Schema.optional(TestCacheMetrics),
     }),
   ),
 );
+const stepMetricsOf = (results: ReadonlyArray<StepResult>): Array<StepMetrics> =>
+  results.flatMap(({ name, outcome, slots }) =>
+    slots === undefined ? [] : [{ name, outcome, slots }],
+  );
+
+// Says what kept timed-out steps short of slots: other runs holding the ones a step asked for, or available memory
+// setting fewer for the whole run. Without either, the timeout was too short for the machine.
+export const timeoutLines = (
+  results: ReadonlyArray<Pick<StepResult, "name" | "outcome" | "slots">>,
+  concurrency: RunConcurrency | undefined,
+) => {
+  const timedOut = results.filter((result) => result.outcome === "TIMEOUT");
+  if (timedOut.length === 0) return [];
+  const header = "  TIMEOUT: ran past its time limit and was killed; this is not a check failure.";
+  const starved = timedOut.flatMap(({ name, slots }) =>
+    slots !== undefined && slots.held < slots.requested
+      ? [
+          `    ${name} held ${slots.held} of the ${slots.requested} slots it asked for, and was short of them for ` +
+            `${(slots.starvedMs / 1000).toFixed(1)}s: other steps or check:changed runs held the rest when it started.`,
+        ]
+      : [],
+  );
+  const memory =
+    concurrency?.setBy === "memory"
+      ? [
+          `    This run had ${concurrency.slots} ${concurrency.slots === 1 ? "slot" : "slots"}: each slot takes ` +
+            `${SLOT_MEMORY_BYTES / GiB} GiB of memory, and ${(concurrency.memoryBytes / GiB).toFixed(1)} GiB was available.`,
+        ]
+      : [];
+  const reasons = [...starved, ...memory];
+  return reasons.length > 0
+    ? [header, ...reasons]
+    : [`${header} Raise --timeout or lower --concurrency.`];
+};
 // The landing turn backs off a commit whose steps failed, so it learns which ones did.
 const failedStepsOf = (
   results: ReadonlyArray<{
@@ -2369,6 +2556,8 @@ const checkChangedRun = Effect.fn("checkChanged.run")(function* (
     readonly slotWaitMs: () => number;
     readonly onFailedSteps: (steps: ReadonlyArray<FailedStep>) => void;
     readonly onCheckMode: (mode: CheckMode) => void;
+    readonly onSteps: (steps: ReadonlyArray<StepMetrics>) => void;
+    readonly onConcurrency: (concurrency: RunConcurrency) => void;
     readonly onTestCache: (testCache: TestCacheMetrics) => void;
   },
 ) {
@@ -2408,20 +2597,24 @@ const checkChangedRun = Effect.fn("checkChanged.run")(function* (
     Option.getOrElse(yield* Config.option(Config.String(CHECK_FAIL_FAST_ENV)), () => "").trim() ===
       "1";
   metrics.onCheckMode(failFast ? "fail-fast" : "full");
-  const concurrency = Option.getOrElse(
+  const cores = NodeOS.availableParallelism();
+  const memoryBytes = platform === "darwin" ? NodeOS.totalmem() : process.availableMemory();
+  const chosen = Option.match(
     yield* override("concurrency", input.concurrency, "CHECK_CHANGED_CONCURRENCY"),
-    () =>
-      defaultConcurrency(
-        NodeOS.availableParallelism(),
-        platform === "darwin" ? NodeOS.totalmem() : process.availableMemory(),
-      ),
+    {
+      onSome: (slots) => ({ slots, setBy: "override" as const }),
+      onNone: () => defaultConcurrency(cores, memoryBytes),
+    },
   );
+  const concurrency = chosen.slots;
   const home = yield* HostProcess.HomeDirectory;
   const hostname = yield* HostProcess.Hostname;
   const { settings: checkPolicy } = yield* Effect.sync(() =>
     readMachineCheckPolicy(home, hostname),
   );
   const workerOptions = checkPolicy !== null ? { maxWorkers: checkPolicy.max_workers } : {};
+  const runConcurrency: RunConcurrency = { ...chosen, cores, memoryBytes, ...workerOptions };
+  metrics.onConcurrency(runConcurrency);
   const timeoutOverride = yield* override("timeout", input.timeout, "CHECK_CHANGED_TIMEOUT");
   const explicitTimeout = Option.isSome(timeoutOverride);
   const timeoutSeconds = Option.getOrElse(timeoutOverride, () => 900);
@@ -2430,7 +2623,8 @@ const checkChangedRun = Effect.fn("checkChanged.run")(function* (
     Option.none(),
     "CHECK_CHANGED_TEST_STEP_MAX",
   );
-  const testStepMaxSeconds = Option.getOrElse(testStepBudget, () => TEST_STEP_MAX_SECONDS);
+  const testStepLimit = (files: number) =>
+    testStepTimeoutSeconds(files, timeoutSeconds, explicitTimeout, testStepBudget);
 
   if (input.suites.length > 0) {
     for (const directory of input.suites) {
@@ -2460,7 +2654,8 @@ const checkChangedRun = Effect.fn("checkChanged.run")(function* (
       {
         concurrency,
         ...workerOptions,
-        timeoutSeconds: explicitTimeout ? timeoutSeconds : testStepMaxSeconds,
+        // A suite runs every file of its package.
+        timeoutSeconds: testStepLimit(Infinity),
         slotDirectory: yield* hostBudgetDirectory(),
         landing,
         failFast,
@@ -2468,11 +2663,13 @@ const checkChangedRun = Effect.fn("checkChanged.run")(function* (
       },
     );
     metrics.onFailedSteps(failedStepsOf(results));
+    metrics.onSteps(stepMetricsOf(results));
     const waitedMs = metrics.slotWaitMs();
     yield* Console.log(
       [
         "\ncheck:changed suites summary",
         ...results.map((r) => `  ${r.outcome}  ${r.name}  ${r.time}`),
+        ...timeoutLines(results, runConcurrency),
         ...(waitedMs >= 50 ? [`  slot wait: ${(waitedMs / 1000).toFixed(1)}s`] : []),
       ].join("\n"),
     );
@@ -2872,9 +3069,15 @@ const checkChangedRun = Effect.fn("checkChanged.run")(function* (
     ),
   ).vitestTests;
   if (vitestTests.length > 0 && vitestTests.length === allVitestTests.length) {
+    const limit = testStepLimit(vitestTests.length);
+    const max = testStepMaxSeconds(limit, explicitTimeout, landing, Option.isSome(testStepBudget));
     yield* Console.log(
-      `check:changed: this change selects every test file (${vitestTests.length}). The test step ` +
-        `ends within ${explicitTimeout ? "--timeout" : `${testStepMaxSeconds}s`}; ` +
+      `check:changed: this change selects every test file (${vitestTests.length}). The test step ends ` +
+        (explicitTimeout
+          ? "within --timeout; "
+          : max === undefined
+            ? `within ${limit}s; `
+            : `once it finishes no test for ${limit}s, and within ${max}s; `) +
         "for a full run, use each package's own test script (vp run -r test).",
     );
   }
@@ -3040,11 +3243,20 @@ const checkChangedRun = Effect.fn("checkChanged.run")(function* (
 
   const cacheDirectory = yield* budgetDirectory(root);
   const slotDirectory = yield* hostBudgetDirectory();
-  const testStepLimit = (files: number) =>
-    testStepTimeoutSeconds(files, timeoutSeconds, explicitTimeout, testStepBudget);
+  const testStepTimeout = testStepLimit(vitestTests.length);
+  const testStepMax = testStepMaxSeconds(
+    testStepTimeout,
+    explicitTimeout,
+    landing,
+    Option.isSome(testStepBudget),
+  );
+  const requestedTestSlots = Math.min(
+    testWorkers,
+    checkPolicy === null ? concurrency : Math.min(concurrency, checkPolicy.max_workers),
+  );
   const testStep: Step<never> = {
     name: `test (${vitestTests.length} files)`,
-    run: (slots, collect) =>
+    run: (slots, collect, progressed) =>
       Effect.scoped(
         Effect.gen(function* () {
           const temp = yield* makeScopedTempDir(fs, "t3-check-changed-tests-", platform);
@@ -3080,10 +3292,19 @@ const checkChangedRun = Effect.fn("checkChanged.run")(function* (
             Math.min(serverGroups, serverChains),
           );
           const workers = Math.max(1, Math.floor(slots / concurrencyLimit));
+          yield* Console.log(
+            `check:changed: the test step runs ${concurrencyLimit} test ${concurrencyLimit === 1 ? "group" : "groups"} ` +
+              `at a time with ${workers} ${workers === 1 ? "worker" : "workers"} each, ` +
+              `on ${slots} of ${requestedTestSlots} requested slots (concurrency ${concurrency}).`,
+          );
+          const progress = path.join(temp, "progress");
+          yield* fs.writeFileString(progress, "");
+          yield* Effect.forkScoped(watchTestProgress(progress, progressed));
           const env = {
             ...changedTestRequestEnv(request, testRuntime, workers, cache, state, head, install),
             ...hostCapabilitiesEnv(hostCapabilities),
             ...tempDirEnv(stepTmp),
+            [TEST_PROGRESS_ENV]: progress,
           };
           yield* keepModuleCache(inRoot(`node_modules/.vitest-cache/check-changed/${install}`));
           const result = yield* runTestGroups(
@@ -3141,7 +3362,8 @@ const checkChangedRun = Effect.fn("checkChanged.run")(function* (
     workers: testWorkers,
     serial: true,
     slowTest: true,
-    timeoutSeconds: testStepLimit(vitestTests.length),
+    timeoutSeconds: testStepTimeout,
+    ...(testStepMax === undefined ? {} : { maxSeconds: testStepMax }),
   };
 
   const steps: Array<Step<never>> = [
@@ -3250,6 +3472,7 @@ const checkChangedRun = Effect.fn("checkChanged.run")(function* (
     onSlotWaitMs: metrics.onSlotWaitMs,
   });
   metrics.onFailedSteps(failedStepsOf(results));
+  metrics.onSteps(stepMetricsOf(results));
 
   const summary = ["check:changed summary"];
   for (const result of results) {
@@ -3259,12 +3482,7 @@ const checkChangedRun = Effect.fn("checkChanged.run")(function* (
   summary.push(
     ...formatSlowPassingTestsSummary(results.flatMap((result) => result.slowTests ?? [])),
   );
-  if (results.some((result) => result.outcome === "TIMEOUT")) {
-    summary.push(
-      "  TIMEOUT: ran past its time limit and was killed; this is not a check failure. " +
-        "Raise --timeout or lower --concurrency.",
-    );
-  }
+  summary.push(...timeoutLines(results, runConcurrency));
   if (results.some((result) => result.outcome === "STOPPED")) {
     const slowStepNames = new Set(
       stepsToRun.filter((step) => step.slowTest).map((step) => step.name),
@@ -3369,6 +3587,8 @@ const checkChanged = Effect.fn("checkChanged")(function* (input: {
   let failedSteps: ReadonlyArray<FailedStep> = [];
   let checkMode: CheckMode = "full";
   let testCache: TestCacheMetrics | undefined;
+  let steps: ReadonlyArray<StepMetrics> = [];
+  let concurrency: RunConcurrency | undefined;
   const recordSlotWaitMs = (ms: number) => {
     if (Number.isFinite(ms) && ms > 0) totalSlotWaitMs += ms;
   };
@@ -3383,6 +3603,8 @@ const checkChanged = Effect.fn("checkChanged")(function* (input: {
           slotWaitMs: Math.round(totalSlotWaitMs),
           failedSteps,
           checkMode,
+          steps,
+          ...(concurrency === undefined ? {} : { concurrency }),
           ...(testCache === undefined ? {} : { testCache }),
         });
         yield* fs.writeFileString(temp, payload);
@@ -3403,6 +3625,12 @@ const checkChanged = Effect.fn("checkChanged")(function* (input: {
     },
     onCheckMode: (mode) => {
       checkMode = mode;
+    },
+    onSteps: (ran) => {
+      steps = ran;
+    },
+    onConcurrency: (chosen) => {
+      concurrency = chosen;
     },
     onTestCache: (counts) => {
       testCache = counts;

@@ -185,6 +185,8 @@ const checkoutEnv = "T3_CHECK_CHANGED_TEST_CHECKOUT";
  * Git state.
  */
 export const CHECKOUT_HEAD_ENV = "T3_CHECK_CHANGED_TEST_HEAD";
+/** A file a check:changed group appends a line to as its test cases and files finish. */
+export const TEST_PROGRESS_ENV = "T3_CHECK_CHANGED_TEST_PROGRESS";
 const searchPathEnv = "T3_CHECK_CHANGED_TEST_PATH";
 const workspaceRoot = NodePath.resolve(import.meta.dirname, "../..");
 // Tests run without the user's global Git config, as on CI. Git for Windows maps /dev/null too.
@@ -959,11 +961,12 @@ export function cachedTestTasks(
                   : []),
               ],
               output: [],
-              // Worker count (scripts/lib/test-workers.ts) and the step's isolated temp directory
-              // reach tests without entering the cache key.
+              // Worker count (scripts/lib/test-workers.ts), the step's progress file and its isolated
+              // temp directory reach tests without entering the cache key.
               untrackedEnv: changed
                 ? [
                     testWorkersEnv,
+                    TEST_PROGRESS_ENV,
                     "T3_TEST_WINDOWS_RECEIPT",
                     "T3_TEST_WINDOWS_OUTLIERS",
                     "T3_TEST_WINDOWS_JOB_START",

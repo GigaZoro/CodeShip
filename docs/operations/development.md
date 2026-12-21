@@ -65,7 +65,9 @@ On a large machine a run takes about as long as its slowest step, usually
 knip's exports pass at about 10 s. Pass `--concurrency <n>` or set `CHECK_CHANGED_CONCURRENCY` to
 change the limit (`1` runs the steps one by one). A step that runs past `--timeout <seconds>` or
 `CHECK_CHANGED_TIMEOUT` (default 900), counted in time the machine is awake, is killed with every process it started and reported as
-`TIMEOUT`, not as a failing check. On macOS and Windows, whose test timers count sleep, if the machine slept during a failed
+`TIMEOUT`, not as a failing check.
+The summary then says what held the step back: the slots it held of those it asked for and how long it was short of them, or the available memory that set the run's slots.
+On macOS and Windows, whose test timers count sleep, if the machine slept during a failed
 test attempt, failed and unfinished groups run once more. A run whose checkout changed while it ran fails and lists the
 changed paths. One nobody edited was written inside the checkout by a check or a tool, which should
 write under the system temp folder or a gitignored folder instead. Test groups run concurrently within the test step's worker
@@ -134,6 +136,10 @@ turn, what the lease has left under it), and every test step gets all of it: a f
 loaded machine outlast any per-file allowance, and a timeout there fails the landing with no failing
 test. A hung `node --test` file, which has no per-test timeout, can use that whole budget; under the
 turn, a lost lease also stops it.
+Outside the landing turn and without `--timeout` or `CHECK_CHANGED_TIMEOUT`, the Vitest step's limit is a hang guard: the step ends once its test groups finish no test or file for that long.
+Its total time stops at the landing budget (`TURN_MAX_MS`, three hours) for an ordinary run, or twice `CHECK_CHANGED_TEST_STEP_MAX` when a caller supplies one.
+So a step that runs on fewer slots than it asked for, because other runs held them or little memory was available, is not killed while it still finishes tests.
+`node --test`, React Compiler and suite steps report no progress, so their limits stay fixed.
 
 The checks select their files from the tree a commit of the checkout would get under Git's own
 settings: tracked changes and untracked files that are not ignored. Each pass, a cached one

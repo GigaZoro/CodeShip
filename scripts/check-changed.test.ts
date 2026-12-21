@@ -2,6 +2,7 @@
 import * as NodeChildProcess from "node:child_process";
 import * as NodeFS from "node:fs";
 import * as NodeFSP from "node:fs/promises";
+import * as NodeModule from "node:module";
 import * as NodeNet from "node:net";
 import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
@@ -68,12 +69,15 @@ import {
   splitTests,
   suiteSteps,
   tempDirEnv,
+  testStepMaxSeconds,
   testStepTimeoutSeconds,
+  timeoutLines,
   type Step,
   invalidUncachedTests,
   parseTreeEntries,
   testsReaching,
   uncachedTests,
+  watchTestProgress,
 } from "./check-changed.ts";
 import { localVitePlusCommand } from "./check-changed-command.ts";
 import { cachedTestTasks, changedTestRequestEnv, hostUncachedTests } from "./lib/cached-tests.ts";
@@ -250,11 +254,11 @@ describe("check:changed", { timeout: CHECK_RUN_MS }, () => {
   });
 
   it("bounds the default concurrency by the scarcer of cores and available memory", () => {
-    assert.strictEqual(defaultConcurrency(32, 128 * GiB), 16);
-    assert.strictEqual(defaultConcurrency(32, 20 * GiB), 3);
-    assert.strictEqual(defaultConcurrency(4, 15 * GiB), 2);
-    assert.strictEqual(defaultConcurrency(4, 2 * GiB), 1);
-    assert.strictEqual(defaultConcurrency(1, 64 * GiB), 1);
+    assert.deepStrictEqual(defaultConcurrency(32, 128 * GiB), { slots: 16, setBy: "cores" });
+    assert.deepStrictEqual(defaultConcurrency(32, 20 * GiB), { slots: 3, setBy: "memory" });
+    assert.deepStrictEqual(defaultConcurrency(4, 15 * GiB), { slots: 2, setBy: "cores" });
+    assert.deepStrictEqual(defaultConcurrency(4, 2 * GiB), { slots: 1, setBy: "memory" });
+    assert.deepStrictEqual(defaultConcurrency(1, 64 * GiB), { slots: 1, setBy: "cores" });
   });
 
   it("budgets each full suite as a serial slowTest step, one worker for the server", () => {
@@ -1531,6 +1535,157 @@ describe("check:changed", { timeout: CHECK_RUN_MS }, () => {
     }),
   );
 
+  it.effect(
+    "keeps a step that progresses on fewer slots than it asked for past its timeout, and ends a stuck one",
+    () =>
+      Effect.gen(function* () {
+        const directory = yield* slotDirectory;
+        const holding = yield* Deferred.make<void>();
+        const release = yield* Deferred.make<void>();
+        const other = yield* runSteps(
+          [
+            {
+              name: "other run",
+              run: () =>
+                Deferred.succeed(holding, undefined).pipe(
+                  Effect.andThen(Deferred.await(release)),
+                  Effect.as({ ok: true, output: "" }),
+                ),
+            },
+          ],
+          { concurrency: 5, timeoutSeconds: 3600, slotDirectory: directory },
+        ).pipe(Effect.forkChild);
+        yield* Deferred.await(holding);
+        // Finishes a file every 5 seconds.
+        const finishing =
+          (files: number): Step<never>["run"] =>
+          (_slots, _collect, progressed) =>
+            Effect.gen(function* () {
+              for (let file = 0; file < files; file++) {
+                yield* Effect.sleep("5 seconds");
+                progressed();
+              }
+              return { ok: true, output: "" };
+            });
+        const fiber = yield* runSteps(
+          [
+            { name: "stuck", timeoutSeconds: 10, maxSeconds: 60, run: () => Effect.never },
+            {
+              name: "stalls at limit",
+              timeoutSeconds: 10,
+              maxSeconds: 18,
+              run: (_slots, _collect, progressed) =>
+                Effect.sleep("8500 millis").pipe(
+                  Effect.tap(() => Effect.sync(progressed)),
+                  Effect.andThen(Effect.never),
+                ),
+            },
+            { name: "endless", timeoutSeconds: 10, maxSeconds: 40, run: finishing(Infinity) },
+            { name: "slow", workers: 4, timeoutSeconds: 10, maxSeconds: 60, run: finishing(6) },
+          ],
+          { concurrency: 5, timeoutSeconds: 3600, slotDirectory: directory },
+        ).pipe(Effect.forkChild);
+        for (let second = 0; second < 45; second++) yield* TestClock.adjust("1 second");
+        const results = yield* Fiber.join(fiber);
+        yield* Deferred.succeed(release, undefined);
+        yield* Fiber.join(other);
+
+        assert.deepStrictEqual(
+          results.map(({ name, outcome, time, slots }) => [name, outcome, time, slots]),
+          [
+            [
+              "stuck",
+              "TIMEOUT",
+              "killed after 10s: no progress for 10s",
+              { requested: 1, held: 1, starvedMs: 0 },
+            ],
+            [
+              "stalls at limit",
+              "TIMEOUT",
+              "killed after 18s: no progress for 10s",
+              { requested: 1, held: 1, starvedMs: 0 },
+            ],
+            [
+              "endless",
+              "TIMEOUT",
+              "killed after 40s: its upper limit",
+              { requested: 1, held: 1, starvedMs: 0 },
+            ],
+            ["slow", "pass", "30.0s", { requested: 4, held: 1, starvedMs: 30_000 }],
+          ],
+        );
+      }),
+  );
+
+  it("names the slots a timed-out step held and how long it was short of them", () => {
+    const cores = { slots: 6, setBy: "cores", cores: 18, memoryBytes: 40 * GiB } as const;
+    assert.deepStrictEqual(
+      timeoutLines(
+        [
+          {
+            name: "test (2917 files)",
+            outcome: "TIMEOUT",
+            slots: { requested: 6, held: 1, starvedMs: 10_834_200 },
+          },
+          { name: "lint", outcome: "pass", slots: { requested: 1, held: 1, starvedMs: 0 } },
+        ],
+        cores,
+      ),
+      [
+        "  TIMEOUT: ran past its time limit and was killed; this is not a check failure.",
+        "    test (2917 files) held 1 of the 6 slots it asked for, and was short of them for 10834.2s: " +
+          "other steps or check:changed runs held the rest when it started.",
+      ],
+    );
+  });
+
+  it("names free memory as what set a timed-out run's slots", () => {
+    assert.deepStrictEqual(
+      timeoutLines(
+        [
+          {
+            name: "test (199 files)",
+            outcome: "TIMEOUT",
+            slots: { requested: 1, held: 1, starvedMs: 0 },
+          },
+        ],
+        { slots: 1, setBy: "memory", cores: 16, memoryBytes: 1.4 * GiB },
+      ),
+      [
+        "  TIMEOUT: ran past its time limit and was killed; this is not a check failure.",
+        "    This run had 1 slot: each slot takes 6 GiB of memory, and 1.4 GiB was available.",
+      ],
+    );
+    assert.deepStrictEqual(
+      timeoutLines(
+        [
+          {
+            name: "test (199 files)",
+            outcome: "TIMEOUT",
+            slots: { requested: 2, held: 1, starvedMs: 3_600_000 },
+          },
+        ],
+        { slots: 2, setBy: "memory", cores: 16, memoryBytes: 13 * GiB },
+      ),
+      [
+        "  TIMEOUT: ran past its time limit and was killed; this is not a check failure.",
+        "    test (199 files) held 1 of the 2 slots it asked for, and was short of them for 3600.0s: " +
+          "other steps or check:changed runs held the rest when it started.",
+        "    This run had 2 slots: each slot takes 6 GiB of memory, and 13.0 GiB was available.",
+      ],
+    );
+  });
+
+  it("advises a longer timeout only when neither slots nor memory explain a TIMEOUT", () => {
+    const cores = { slots: 6, setBy: "cores", cores: 18, memoryBytes: 40 * GiB } as const;
+    const step = { name: "lint", slots: { requested: 1, held: 1, starvedMs: 0 } };
+    assert.deepStrictEqual(timeoutLines([{ ...step, outcome: "pass" }], cores), []);
+    assert.deepStrictEqual(timeoutLines([{ ...step, outcome: "TIMEOUT" }], cores), [
+      "  TIMEOUT: ran past its time limit and was killed; this is not a check failure. " +
+        "Raise --timeout or lower --concurrency.",
+    ]);
+  });
+
   it.effect.each([true, false])(
     "stops every other step at the first failure only under the landing turn (%s)",
     (landing) =>
@@ -2674,6 +2829,43 @@ describe("check:changed", { timeout: CHECK_RUN_MS }, () => {
     assert.strictEqual(testStepTimeoutSeconds(0, 900, false), 900);
     assert.strictEqual(testStepTimeoutSeconds(0, 900, false, preTurn), 10_800);
   });
+
+  it("bounds a progressing Vitest step by the landing budget or twice CHECK_CHANGED_TEST_STEP_MAX unless fixed", () => {
+    const { TURN_MAX_MS } = NodeModule.createRequire(import.meta.url)(
+      "../.github/scripts/worktree-lock.cjs",
+    ) as { TURN_MAX_MS: number };
+    const landingBudgetSeconds = Math.floor(TURN_MAX_MS / 1000);
+    // Ordinary runs use the landing turn's ceiling while their hang guard stays at the per-file limit.
+    assert.strictEqual(testStepMaxSeconds(960, false, false), landingBudgetSeconds);
+    assert.strictEqual(testStepMaxSeconds(3600, false, false), landingBudgetSeconds);
+    // Before its turn a landing passes CHECK_CHANGED_TEST_STEP_MAX=10800; a tighter caller budget scales by 2x too.
+    assert.strictEqual(
+      testStepMaxSeconds(landingBudgetSeconds, false, false, true),
+      2 * landingBudgetSeconds,
+    );
+    assert.strictEqual(testStepMaxSeconds(1200, false, false, true), 2400);
+    // An explicit --timeout is the caller's own deadline, and under the turn the lease's.
+    assert.strictEqual(testStepMaxSeconds(600, true, false), undefined);
+    assert.strictEqual(testStepMaxSeconds(5400, false, true, true), undefined);
+  });
+
+  it.effect("reports progress once for each second in which test groups finished files", () =>
+    Effect.gen(function* () {
+      const file = NodePath.join(yield* slotDirectory, "progress");
+      NodeFS.writeFileSync(file, "");
+      let progressed = 0;
+      const watcher = yield* watchTestProgress(file, () => progressed++).pipe(Effect.forkChild);
+      yield* TestClock.adjust("1 second");
+      NodeFS.appendFileSync(file, "\n\n");
+      yield* TestClock.adjust("1 second");
+      yield* TestClock.adjust("1 second");
+      NodeFS.appendFileSync(file, "\n");
+      yield* TestClock.adjust("1 second");
+      yield* Fiber.interrupt(watcher);
+
+      assert.strictEqual(progressed, 2);
+    }),
+  );
 
   it("gives each node --test batch the test step's time limit for its file count", () => {
     const files = Array.from(
@@ -5178,6 +5370,13 @@ it("runs node --test before Vitest, stops remaining slow steps under CHECK_CHANG
      });`,
   );
 
+  const oneSlot = { requested: 1, held: 1, starvedMs: expect.any(Number) };
+  const onOneSlot = {
+    slots: 1,
+    setBy: "override",
+    cores: expect.any(Number),
+    memoryBytes: expect.any(Number),
+  };
   // Under --concurrency 1, steps run and log one by one in list order: node --test before Vitest.
   const passing = project.run("", "", project.source, ["--concurrency", "1"], {
     CHECK_CHANGED_FAIL_FAST: "1",
@@ -5197,6 +5396,11 @@ it("runs node --test before Vitest, stops remaining slow steps under CHECK_CHANG
     slotWaitMs: 0,
     failedSteps: [],
     checkMode: "fail-fast",
+    steps: expect.arrayContaining([
+      { name: "test (1 files)", outcome: "pass", slots: oneSlot },
+      { name: "node --test (1 files)", outcome: "pass", slots: oneSlot },
+    ]),
+    concurrency: onOneSlot,
     testCache: { hits: 0, misses: 1, publishMs: expect.any(Number) },
   });
 
@@ -5229,6 +5433,10 @@ it("runs node --test before Vitest, stops remaining slow steps under CHECK_CHANG
       },
     ],
     checkMode: "fail-fast",
+    steps: expect.arrayContaining([
+      { name: "node --test (1 files)", outcome: "FAIL", slots: oneSlot },
+    ]),
+    concurrency: onOneSlot,
   });
 });
 
@@ -6543,9 +6751,15 @@ it("writes CHECK_CHANGED_METRICS_FILE on pass and fail, excludes slot wait from 
     const firstPayload = JSON.parse(NodeFS.readFileSync(firstMetrics, "utf8")) as {
       schema: number;
       slotWaitMs: number;
+      steps: Array<{ slots: { requested: number; held: number; starvedMs: number } }>;
+      concurrency: { slots: number; setBy: string };
     };
     expect(firstPayload.schema).toBe(1);
     expect(firstPayload.slotWaitMs).toBeGreaterThanOrEqual(50);
+    // The first step asked for the slot another run held, so it records that wait as time short of it.
+    expect(firstPayload.steps[0]?.slots.starvedMs).toBeGreaterThanOrEqual(50);
+    expect(firstPayload.steps.every(({ slots }) => slots.held === 1)).toBe(true);
+    expect(firstPayload.concurrency).toMatchObject({ slots: 1, setBy: "override" });
     expect(
       project.settings().every((settings) => !("CHECK_CHANGED_METRICS_FILE" in settings)),
     ).toBe(true);
@@ -6574,6 +6788,13 @@ it("writes CHECK_CHANGED_METRICS_FILE on pass and fail, excludes slot wait from 
       slotWaitMs: 0,
       failedSteps: [],
       checkMode: "full",
+      steps: [],
+      concurrency: {
+        slots: 1,
+        setBy: "override",
+        cores: expect.any(Number),
+        memoryBytes: expect.any(Number),
+      },
     });
 
     // Failing runs still emit metrics, naming the steps that failed for the landing turn's back-off.
@@ -6588,6 +6809,20 @@ it("writes CHECK_CHANGED_METRICS_FILE on pass and fail, excludes slot wait from 
       slotWaitMs: 0,
       failedSteps: [{ name: "lint", outcome: "FAIL" }],
       checkMode: "full",
+      steps: expect.arrayContaining([
+        {
+          name: "lint",
+          outcome: "FAIL",
+          slots: { requested: 1, held: 1, starvedMs: expect.any(Number) },
+        },
+      ]),
+      concurrency: {
+        // project.run passes --concurrency 6 when no --concurrency flag is supplied.
+        slots: 6,
+        setBy: "override",
+        cores: expect.any(Number),
+        memoryBytes: expect.any(Number),
+      },
     });
 
     // When rename fails (destination is an existing directory), warn without failing and remove the *.tmp file.
