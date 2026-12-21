@@ -37,8 +37,10 @@ import {
   type StartChatAsUserResult,
 } from "../orchestration-v2/startChatAsUser.ts";
 import * as ThreadManagement from "../orchestration-v2/ThreadManagementService.ts";
+import * as ThreadLaunch from "../orchestration-v2/ThreadLaunchService.ts";
 import * as ManagedProjectFolders from "../project/ManagedProjectFolders.ts";
 import * as Project from "../project/ProjectService.ts";
+import * as IncidentFixes from "./IncidentFixes.ts";
 import * as Monitoring from "./MonitoringService.ts";
 import { computeFixOutcome } from "./MonitoringFixOutcome.ts";
 import {
@@ -236,7 +238,8 @@ function monitoringFixChatMessage(
   code: MonitoringFindingCode,
   hits: ReadonlyArray<Hit>,
   projectTitles: ReadonlyMap<ProjectId, string>,
-  previousFixThreadId?: ThreadId,
+  previousFixThreadId: ThreadId | undefined,
+  linkedIncidents: ReadonlyArray<number>,
 ): string {
   const text = WEAK_POINT_TEXT[code];
   const lostMs = hits.reduce((sum, hit) => sum + hit.wastedMs, 0);
@@ -246,6 +249,11 @@ function monitoringFixChatMessage(
     "",
     `Weak point: ${text.title}`,
     `What it means: ${text.definition}`,
+    ...(linkedIncidents.length === 0
+      ? []
+      : [
+          `Already tracked under ${linkedIncidents.map((id) => `AB#${id}`).join(", ")}. Investigate the unlinked chats below.`,
+        ]),
     ...(previousFixThreadId === undefined
       ? []
       : [
@@ -314,6 +322,8 @@ const make = Effect.gen(function* () {
   const projects = yield* Project.ProjectService;
   const managedFolders = yield* ManagedProjectFolders.ManagedProjectFolders;
   const threads = yield* ThreadManagement.ThreadManagementService;
+  const threadLaunch = yield* ThreadLaunch.ThreadLaunchService;
+  const incidents = yield* IncidentFixes.IncidentFixes;
   const startChatAsUser = yield* makeStartChatAsUser;
   const resumeChatAsUser = yield* makeResumeChatAsUser;
 
@@ -361,124 +371,252 @@ const make = Effect.gen(function* () {
     `.pipe(Effect.mapError(() => failure("launch-failed", "Could not record the fix chat.")));
   });
 
-  const start: MonitoringFixChats["Service"]["start"] = Effect.fn("MonitoringFixChats.start")(
-    function* (input) {
-      const commandId = CommandId.make(`monitoring-fix:${input.commandId}`);
-      const firstMessageId = MessageId.make(`monitoring-fix-message:${input.commandId}`);
-      const threadId = ThreadId.make(commandId);
-      const scope: MonitoringFixChatScope =
-        "view" in input ? { view: input.view } : { threadIds: [...new Set(input.threadIds)] };
-      const shell = yield* threads
+  const deleteUncreatedFixChat = Effect.fn("MonitoringFixChats.deleteUncreatedFixChat")(
+    function* (threadId: ThreadId) {
+      const existing = yield* threads
         .getThreadShell(threadId)
-        .pipe(Effect.mapError(() => failure("launch-failed", "Could not read the chat.")));
-      const started = shell === null || shell.deletedAt !== null ? null : shell;
-      // A retry of a start whose answer was lost opens its chat once the first message, sent as
-      // the user, went in, even after its chats were analyzed again. Before that the chat has
-      // nothing to work from, so the start goes on and the launch sends the message.
-      if (started !== null && started.latestUserMessageAt !== null) {
-        const resumed = yield* resumeChatAsUser({ commandId, firstMessageId }).pipe(
-          Effect.mapError((error) => failure(error.reason, error.detail)),
-        );
-        const now = DateTime.formatIso(yield* DateTime.now);
-        yield* recordFixChat({
-          threadId: resumed.threadId,
-          code: input.code,
-          startedAt: formatShellDate(started.createdAt) ?? now,
-          scope,
-          snapshot: null,
-        });
-        return resumed;
+        .pipe(Effect.orElseSucceed(() => undefined));
+      // Keep the row unless the chat is known to be absent: a retry or restart reconciles it.
+      if (existing === null || existing?.deletedAt != null) {
+        yield* sql`DELETE FROM monitoring_fix_chats WHERE thread_id = ${threadId}`;
       }
-      let chats: ReadonlyArray<MonitoringThreadSummary>;
-      let viewSnapshot: MonitoringFixChatSnapshot | null = null;
-      if ("view" in input) {
-        const scoped = yield* monitoring
-          .findingScope({ ...input.view, findingCode: input.code })
-          .pipe(Effect.mapError((error) => failure("launch-failed", error.message)));
-        chats = scoped.examples;
-        viewSnapshot = {
-          hitChats: scoped.hitChats,
-          scopeChats: scoped.scopeChats,
-          wastedMs: scoped.wastedMs,
-        };
-      } else {
-        chats = yield* monitoring
-          .summaries([...new Set(input.threadIds)])
-          .pipe(Effect.mapError((error) => failure("launch-failed", error.message)));
+    },
+    (effect) => Effect.ignore(effect),
+  );
+
+  const loadView = Effect.fn("MonitoringFixChats.loadView")(
+    (input: Extract<MonitoringFixChatInput, { view: unknown }>) =>
+      monitoring
+        .findingScope({ ...input.view, findingCode: input.code })
+        .pipe(Effect.mapError((error) => failure("launch-failed", error.message))),
+  );
+  type StartEvidence = {
+    readonly view?: Effect.Success<ReturnType<typeof loadView>>;
+    readonly excluded?: ReadonlySet<ThreadId>;
+    readonly linkedIncidents?: ReadonlyArray<number>;
+  };
+
+  const startWeakPoint = Effect.fn("MonitoringFixChats.startWeakPoint")(function* (
+    input: MonitoringFixChatInput,
+    claim: IncidentFixes.IncidentFixClaim | undefined,
+    evidence: StartEvidence,
+  ) {
+    const commandId = claim?.commandId ?? CommandId.make(`monitoring-fix:${input.commandId}`);
+    const firstMessageId =
+      claim?.firstMessageId ?? MessageId.make(`monitoring-fix-message:${input.commandId}`);
+    const threadId = claim?.threadId ?? ThreadId.make(commandId);
+    const scope: MonitoringFixChatScope =
+      "view" in input ? { view: input.view } : { threadIds: [...new Set(input.threadIds)] };
+    const shell =
+      claim !== undefined
+        ? claim.thread
+        : yield* threads
+            .getThreadShell(threadId)
+            .pipe(Effect.mapError(() => failure("launch-failed", "Could not read the chat.")));
+    const started = shell === null || shell.deletedAt !== null ? null : shell;
+    // A retry of a start whose answer was lost opens its chat once the first message, sent as
+    // the user, went in, even after its chats were analyzed again. Before that the chat has
+    // nothing to work from, so the start goes on and the launch sends the message.
+    if (started !== null && (claim?.run != null || started.latestUserMessageAt !== null)) {
+      const resumed =
+        claim?.run != null
+          ? { threadId, resumed: true as const }
+          : yield* resumeChatAsUser({ commandId, firstMessageId }).pipe(
+              Effect.mapError((error) => failure(error.reason, error.detail)),
+            );
+      if (claim?.run?.status === "preparing") {
+        yield* threadLaunch.prepareRun({ commandId, threadId, runId: claim.run.id });
       }
-      const hits = chats
-        .flatMap((chat): ReadonlyArray<Hit> => {
-          const [finding, ...duplicates] = chat.findings.filter(
-            (candidate) => candidate.code === input.code,
-          );
-          if (finding === undefined) return [];
-          const hit = {
-            chat,
-            count: finding.count,
-            wastedMs: finding.wastedMs,
-            detail: finding.detail,
-          };
-          for (const duplicate of duplicates) {
-            hit.count += duplicate.count;
-            hit.wastedMs += duplicate.wastedMs;
-          }
-          return [hit];
-        })
-        .toSorted((left, right) => right.wastedMs - left.wastedMs);
-      if (hits.length === 0) {
-        return yield* failure(
-          "no-chats",
-          "None of these chats still shows this weak point. Monitoring may have analyzed them again.",
-        );
-      }
-      const snapshot: MonitoringFixChatSnapshot = viewSnapshot ?? {
-        hitChats: hits.length,
-        scopeChats: "threadIds" in input ? new Set(input.threadIds).size : null,
-        wastedMs: hits.reduce((sum, hit) => sum + hit.wastedMs, 0),
+      const now = DateTime.formatIso(yield* DateTime.now);
+      yield* recordFixChat({
+        threadId: resumed.threadId,
+        code: input.code,
+        startedAt: formatShellDate(started.createdAt) ?? now,
+        scope,
+        snapshot: null,
+      });
+      return resumed;
+    }
+    let chats: ReadonlyArray<MonitoringThreadSummary>;
+    let viewSnapshot: MonitoringFixChatSnapshot | null = null;
+    if ("view" in input) {
+      const scoped = evidence.view ?? (yield* loadView(input));
+      chats = scoped.examples;
+      viewSnapshot = {
+        hitChats: scoped.hitChats,
+        scopeChats: scoped.scopeChats,
+        wastedMs: scoped.wastedMs,
       };
-      const projectTitles = new Map<ProjectId, string>();
-      for (const projectId of new Set([
-        input.projectId,
-        ...hits.map((hit) => hit.chat.projectId),
-      ])) {
-        const project = yield* projects
-          .getById(projectId)
-          .pipe(Effect.mapError(() => failure("launch-failed", "Could not read the project.")));
-        if (Option.isSome(project)) projectTitles.set(projectId, project.value.title);
-      }
-      // The client picked the project that lost the most time, where the cause most likely
-      // lives; the chat can still reach the others.
-      const projectId =
-        started?.projectId ??
-        (projectTitles.has(input.projectId) ? input.projectId : yield* scratchProject);
-      const launched = yield* startChatAsUser({
-        commandId,
-        firstMessageId,
-        projectId,
-        title: `Fix weak point: ${WEAK_POINT_TEXT[input.code].title}`,
-        text: monitoringFixChatMessage(input.code, hits, projectTitles, input.previousFixThreadId),
-        creationSource: input.creationSource ?? "web",
-        workspace: "project-default",
-      }).pipe(
-        Effect.mapError(
-          (error) =>
-            new MonitoringFixChatError({
-              reason: error.reason,
-              detail: error.detail,
-              ...(error.quotaAwareAutoUnsupported === true && {
-                quotaAwareAutoUnsupported: error.quotaAwareAutoUnsupported,
-              }),
-            }),
+    } else {
+      chats = yield* monitoring
+        .summaries([...new Set(input.threadIds)])
+        .pipe(Effect.mapError((error) => failure("launch-failed", error.message)));
+    }
+    const hits = chats
+      .filter((chat) => !evidence.excluded?.has(chat.threadId))
+      .flatMap((chat): ReadonlyArray<Hit> => {
+        const [finding, ...duplicates] = chat.findings.filter(
+          (candidate) => candidate.code === input.code,
+        );
+        if (finding === undefined) return [];
+        const hit = {
+          chat,
+          count: finding.count,
+          wastedMs: finding.wastedMs,
+          detail: finding.detail,
+        };
+        for (const duplicate of duplicates) {
+          hit.count += duplicate.count;
+          hit.wastedMs += duplicate.wastedMs;
+        }
+        return [hit];
+      })
+      .toSorted((left, right) => right.wastedMs - left.wastedMs);
+    if (hits.length === 0) {
+      return yield* failure(
+        "no-chats",
+        evidence.linkedIncidents?.length
+          ? `These examples already belong to ${evidence.linkedIncidents.map((id) => `AB#${id}`).join(", ")}. Open the incident’s evidence chat to fix it.`
+          : "None of these chats still shows this weak point. Monitoring may have analyzed them again.",
+      );
+    }
+    const snapshot: MonitoringFixChatSnapshot = (evidence.excluded?.size ? null : viewSnapshot) ?? {
+      hitChats: hits.length,
+      scopeChats: "threadIds" in input ? new Set(input.threadIds).size : null,
+      wastedMs: hits.reduce((sum, hit) => sum + hit.wastedMs, 0),
+    };
+    const projectTitles = new Map<ProjectId, string>();
+    for (const projectId of new Set([input.projectId, ...hits.map((hit) => hit.chat.projectId)])) {
+      const project = yield* projects
+        .getById(projectId)
+        .pipe(Effect.mapError(() => failure("launch-failed", "Could not read the project.")));
+      if (Option.isSome(project)) projectTitles.set(projectId, project.value.title);
+    }
+    // Incident fixes must stay bound to their registered project and never fall back to Scratch.
+    // Plain weak-point chats still fall back to Scratch when the original project was removed.
+    const projectId =
+      claim !== undefined
+        ? input.projectId
+        : (started?.projectId ??
+          (projectTitles.has(input.projectId) ? input.projectId : yield* scratchProject));
+    const recordedScope: MonitoringFixChatScope = evidence.excluded?.size
+      ? { threadIds: hits.map(({ chat }) => chat.threadId) }
+      : scope;
+    const startedAt = DateTime.formatIso(yield* DateTime.now);
+    // Record durably before launch so a crash after acceptance still preserves the fix chat row.
+    yield* recordFixChat({
+      threadId,
+      code: input.code,
+      startedAt,
+      scope: recordedScope,
+      snapshot,
+    });
+    const launched = yield* startChatAsUser({
+      commandId,
+      firstMessageId,
+      projectId,
+      title: `Fix weak point: ${WEAK_POINT_TEXT[input.code].title}`,
+      text: [
+        monitoringFixChatMessage(
+          input.code,
+          hits,
+          projectTitles,
+          input.previousFixThreadId,
+          evidence.linkedIncidents ?? [],
         ),
+        ...(claim === undefined ? [] : [IncidentFixes.incidentWorkerInstructions(claim)]),
+      ].join("\n\n"),
+      creationSource: input.creationSource ?? "web",
+      workspace: "project-default",
+    }).pipe(
+      Effect.tapError(() => deleteUncreatedFixChat(threadId)),
+      Effect.mapError(
+        (error) =>
+          new MonitoringFixChatError({
+            reason: error.reason,
+            detail: error.detail,
+            ...(error.quotaAwareAutoUnsupported === true && {
+              quotaAwareAutoUnsupported: error.quotaAwareAutoUnsupported,
+            }),
+          }),
+      ),
+    );
+    if (launched.threadId !== threadId) {
+      yield* sql`DELETE FROM monitoring_fix_chats WHERE thread_id = ${threadId}`.pipe(
+        Effect.ignore,
       );
       yield* recordFixChat({
         threadId: launched.threadId,
         code: input.code,
-        startedAt: DateTime.formatIso(yield* DateTime.now),
-        scope,
+        startedAt,
+        scope: recordedScope,
         snapshot,
       });
-      return launched;
+    }
+    return launched;
+  });
+
+  const start: MonitoringFixChats["Service"]["start"] = Effect.fn("MonitoringFixChats.start")(
+    function* (input) {
+      if (input.incidentFix !== undefined) {
+        return yield* incidents
+          .withClaim(
+            { ...input.incidentFix, entryPoint: input.incidentFix.entryPoint ?? "monitoring" },
+            input.projectId,
+            (claim) => startWeakPoint(input, claim, {}),
+          )
+          .pipe(
+            Effect.mapError((error) =>
+              error._tag === "IncidentFixError" ? failure("launch-failed", error.message) : error,
+            ),
+          );
+      }
+      const commandId = CommandId.make(`monitoring-fix:${input.commandId}`);
+      const shell = yield* threads
+        .getThreadShell(ThreadId.make(commandId))
+        .pipe(Effect.mapError(() => failure("launch-failed", "Could not read the chat.")));
+      if (shell !== null && shell.deletedAt === null && shell.latestUserMessageAt !== null) {
+        return yield* startWeakPoint(input, undefined, {});
+      }
+      const view = "view" in input ? yield* loadView(input) : undefined;
+      const evidenceIds =
+        "view" in input
+          ? (view?.examples ?? []).map((chat) => chat.threadId)
+          : [...new Set(input.threadIds)];
+      const linked = yield* incidents
+        .fromEvidence(evidenceIds, input.code)
+        .pipe(Effect.mapError((error) => failure("launch-failed", error.message)));
+      const byIncident = new Map(linked.map((match) => [match.incidentFix.incidentId, match]));
+      if (linked.length === 0) {
+        return yield* startWeakPoint(input, undefined, view === undefined ? {} : { view });
+      }
+      const linkedChats = new Set(linked.map((match) => match.threadId));
+      const allLinked = evidenceIds.every((id) => linkedChats.has(id));
+      if (view === undefined && allLinked && byIncident.size === 1) {
+        const [match] = byIncident.values();
+        return yield* incidents
+          .withClaim(
+            { ...match!.incidentFix, entryPoint: "monitoring" },
+            match!.projectId,
+            (claim) => startWeakPoint({ ...input, projectId: match!.projectId }, claim, {}),
+          )
+          .pipe(
+            Effect.mapError((error) =>
+              error._tag === "IncidentFixError" ? failure("launch-failed", error.message) : error,
+            ),
+          );
+      }
+      if (view === undefined && allLinked && byIncident.size > 1) {
+        return yield* failure(
+          "launch-failed",
+          new IncidentFixes.IncidentFixError({ reason: "ambiguous" }).message,
+        );
+      }
+      return yield* startWeakPoint(input, undefined, {
+        ...(view === undefined ? {} : { view }),
+        excluded: linkedChats,
+        linkedIncidents: [...byIncident.keys()].toSorted((left, right) => left - right),
+      });
     },
     (effect, input) =>
       effect.pipe(
@@ -567,20 +705,34 @@ const make = Effect.gen(function* () {
   const setDismissed: MonitoringFixChats["Service"]["setDismissed"] = Effect.fn(
     "MonitoringFixChats.setDismissed",
   )(function* (input) {
-    const dismissedAt = input.dismissed ? DateTime.formatIso(yield* DateTime.now) : null;
-    yield* sql`
-      UPDATE monitoring_fix_chats
-      SET dismissed_at = ${dismissedAt}
-      WHERE thread_id = ${input.threadId}
-    `.pipe(
-      Effect.mapError(
-        (cause) =>
-          new MonitoringError({
-            message: "Could not update the fix chat record.",
-            cause,
-          }),
-      ),
-    );
+    const recordedAt = DateTime.formatIso(yield* DateTime.now);
+    const dismissedAt = input.dismissed ? recordedAt : null;
+    const action = input.dismissed ? "dismissed" : "restored";
+    // Dismissal is UI metadata only: retain full dismissal history and never treat dismissal as
+    // incident resolution or mutate incident_fix_attempts.
+    yield* sql
+      .withTransaction(
+        Effect.gen(function* () {
+          yield* sql`
+            UPDATE monitoring_fix_chats
+            SET dismissed_at = ${dismissedAt}
+            WHERE thread_id = ${input.threadId}
+          `;
+          yield* sql`
+            INSERT INTO monitoring_fix_chat_dismissal_history (thread_id, action, recorded_at)
+            VALUES (${input.threadId}, ${action}, ${recordedAt})
+          `;
+        }),
+      )
+      .pipe(
+        Effect.mapError(
+          (cause) =>
+            new MonitoringError({
+              message: "Could not update the fix chat record.",
+              cause,
+            }),
+        ),
+      );
     return { threadId: input.threadId, dismissedAt };
   });
 

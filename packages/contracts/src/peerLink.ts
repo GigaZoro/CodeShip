@@ -2,6 +2,7 @@ import * as Schema from "effect/Schema";
 
 import { AuthEnvironmentScope, AuthMcpClientAccess } from "./auth.ts";
 import { EnvironmentId, ThreadId, TrimmedNonEmptyString, TurnItemId } from "./baseSchemas.ts";
+import { ExecutionEnvironmentPlatform } from "./environment.ts";
 
 export const SettlementProposal = Schema.Struct({
   requestId: Schema.String,
@@ -66,6 +67,7 @@ export const PeerLinkSummary = Schema.Struct({
   ...PeerLink.fields,
   status: PeerLinkStatus,
   bootId: Schema.optionalKey(TrimmedNonEmptyString),
+  platform: Schema.optionalKey(ExecutionEnvironmentPlatform),
   /**
    * The version it runs answered in a way this one cannot read, naming the side to update. It
    * stays while that version runs there, which a later readable answer does not change.

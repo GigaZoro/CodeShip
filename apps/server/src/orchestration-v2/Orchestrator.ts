@@ -20,6 +20,7 @@ import {
 import { isReadOnlyGuestShare, pendingGuestMessageCount } from "@t3tools/contracts/guestShare";
 import { threadIssueKeysEqual } from "@t3tools/contracts/issue";
 import { managedRuntimeModeCeilingMessage } from "@t3tools/contracts/managedPolicy";
+import { isIncidentFixThreadId } from "@t3tools/contracts/monitoring";
 import {
   AutoRoutingConstraints,
   hasVendorExclusions,
@@ -7032,7 +7033,11 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         cause: `Artifact ${command.attachmentId} was not published by thread ${command.threadId}.`,
       });
     }
-    if (command.type === "thread.archive" && thread.archivedAt !== null) {
+    if (
+      command.type === "thread.archive" &&
+      thread.archivedAt !== null &&
+      command.retireIncidentFix !== true
+    ) {
       return yield* new OrchestratorDispatchError({
         commandId: command.commandId,
         commandType: command.type,
@@ -7040,10 +7045,35 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       });
     }
     if (command.type === "thread.archive") {
+      if (command.retireIncidentFix === true && !isIncidentFixThreadId(thread.id)) {
+        return yield* new OrchestratorDispatchError({
+          commandId: command.commandId,
+          commandType: command.type,
+          cause: "Only an incident fix worker can be retired.",
+        });
+      }
       // Archiving detaches the provider session, which would end a live turn as failed.
       // Archiving a parent stops and archives its side chats alongside it.
       if (options?.cascadeSideChat !== true) {
         const { runs } = yield* loadProjectionForCommand(command, ["runs"], { turnItemTypes: [] });
+        const observed =
+          command.expectedLatestRunId === undefined
+            ? null
+            : yield* projectionStore
+                .getThreadShell(command.threadId)
+                .pipe(mapDispatchError(command));
+        if (
+          command.expectedLatestRunId !== undefined &&
+          ((observed?.latestRunId ?? observed?.activeRunId ?? null) !==
+            command.expectedLatestRunId ||
+            runs.some((run) => !isOrchestrationV2TerminalRunStatus(run.status)))
+        ) {
+          return yield* new OrchestratorDispatchError({
+            commandId: command.commandId,
+            commandType: command.type,
+            cause: `Thread ${command.threadId} changed or has unfinished work.`,
+          });
+        }
         const blocker = runs.some((run) => run.status === "starting" || run.status === "running")
           ? "is still running. Stop it before archiving."
           : command.onlyIfNoQueuedMessage === true &&
@@ -7068,6 +7098,13 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           cause: `Thread ${command.threadId} has running delegated tasks. Wait for them or cancel them before archiving.`,
         });
       }
+    }
+    if (command.type === "thread.unarchive" && thread.incidentFixRetired === true) {
+      return yield* new OrchestratorDispatchError({
+        commandId: command.commandId,
+        commandType: command.type,
+        cause: "This incident fix worker was retired.",
+      });
     }
     if (command.type === "thread.unarchive" && thread.archivedAt === null) {
       return yield* new OrchestratorDispatchError({
@@ -7522,7 +7559,8 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         case "thread.archive":
           return {
             ...thread,
-            archivedAt: now,
+            archivedAt: thread.archivedAt ?? now,
+            ...(command.retireIncidentFix === true ? { incidentFixRetired: true as const } : {}),
             titleRegeneration: null,
             organizeAfterRun: null,
             guestShare: null,
@@ -18475,14 +18513,18 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     const notices = restartRetryNotices(run.id, runItems);
     const delivery = restartRetryDelivery(run, notices);
     // A /goal goes to the provider verbatim, without the note, and replaying it resets the goal.
+    // An incident fix worker never blindly replays a prompt whose delivery is unconfirmed.
     const replaysGoalBlindly =
       delivery === "unconfirmed" && messages.some((message) => parseGoalCommand(message) !== null);
+    const replaysIncidentFixBlindly =
+      delivery === "unconfirmed" && isIncidentFixThreadId(command.threadId);
     if (
       attempt === undefined ||
       rootNode === undefined ||
       run.restartContinuationOfRunId !== undefined ||
       messages.some((message) => message.delegatedCompletion !== undefined) ||
       replaysGoalBlindly ||
+      replaysIncidentFixBlindly ||
       !cutByRestart(run, runItems) ||
       runItems.some(
         (item) =>
@@ -22101,7 +22143,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           }
           yield* dispatchThreadMutation(
             {
-              ...command,
+              type: command.type,
               commandId: CommandId.make(`${command.commandId}:side-chat:${threadId}`),
               threadId,
             },
