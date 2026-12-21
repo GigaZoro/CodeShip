@@ -630,7 +630,7 @@ export function useThreadLifecycle(input: ThreadLifecycleInput) {
               createdAt,
             },
           });
-    if (result._tag === "Failure" && !pendingMessage.acknowledged()) {
+    if (result._tag === "Failure" && !pendingMessage.acknowledgedAfterFailure()) {
       pendingMessage.discard();
       if (currentRouteThreadKeyRef.current === routeThreadKey) resetLocalDispatch();
       if (!isAtomCommandInterrupted(result)) {

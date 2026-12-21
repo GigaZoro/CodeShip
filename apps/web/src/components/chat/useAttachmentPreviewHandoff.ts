@@ -45,9 +45,8 @@ export function useAttachmentPreviewHandoff(input: AttachmentPreviewHandoffInput
     }),
   );
 
-  // Each handoff whose server previews are all minted, as [messageId, serverUrls, blobUrls].
-  const pendingPreloads: Array<readonly [MessageId, ReadonlyArray<string>, ReadonlyArray<string>]> =
-    [];
+  // Each handoff whose server previews are all minted, as [messageId, serverUrls].
+  const pendingPreloads: Array<readonly [MessageId, ReadonlyArray<string>]> = [];
   for (const row of serverVisibleTurnItems) {
     if (row.item.type !== "user_message") continue;
     const handoffUrls = handoffByMessageId[row.item.messageId];
@@ -64,7 +63,7 @@ export function useAttachmentPreviewHandoff(input: AttachmentPreviewHandoffInput
     ) {
       continue;
     }
-    pendingPreloads.push([row.item.messageId, serverPreviewUrls, handoffUrls]);
+    pendingPreloads.push([row.item.messageId, serverPreviewUrls]);
   }
   const loadedHandoffMessageIds = useAtomValue(
     loadedHandoffMessageIdsAtom(JSON.stringify(pendingPreloads)),

@@ -13,7 +13,10 @@ export interface OptimisticUserMessages {
   readonly messages: ChatMessage[];
   readonly sending: boolean;
   readonly handoff: Readonly<Record<string, ReadonlyArray<string>>>;
-  readonly previews: Set<string>;
+  readonly previews: {
+    readonly track: (urls: ReadonlyArray<string>) => void;
+    readonly release: (urls: ReadonlyArray<string>) => void;
+  };
 }
 
 // The view and each outstanding dispatch hold the same scoped atom. Navigating away can
@@ -21,11 +24,25 @@ export interface OptimisticUserMessages {
 export const optimisticUserMessagesAtom = Atom.family((_routeThreadKey: string) =>
   Atom.writable(
     (get): OptimisticUserMessages => {
-      const previews = new Set<string>();
+      const owned = new Set<string>();
       get.addFinalizer(() => {
-        for (const url of previews) URL.revokeObjectURL(url);
+        for (const url of owned) URL.revokeObjectURL(url);
       });
-      return { messages: [], sending: false, handoff: {}, previews };
+      return {
+        messages: [],
+        sending: false,
+        handoff: {},
+        previews: {
+          track(urls) {
+            for (const url of urls) owned.add(url);
+          },
+          release(urls) {
+            for (const url of urls) {
+              if (owned.delete(url)) URL.revokeObjectURL(url);
+            }
+          },
+        },
+      };
     },
     (context, state: OptimisticUserMessages) => context.setSelf(state),
   ),
@@ -53,29 +70,30 @@ export function createSendInFlight(routeThreadKey: string) {
   };
 }
 
-function releasePreviews(state: OptimisticUserMessages, urls: ReadonlyArray<string>) {
-  for (const url of urls) {
-    if (state.previews.delete(url)) URL.revokeObjectURL(url);
-  }
-}
-
 export function beginOptimisticMessage(routeThreadKey: string, message: ChatMessage) {
   const atom = optimisticUserMessagesAtom(routeThreadKey);
+  const previews = collectUserMessageBlobPreviewUrls(message);
   appAtomRegistry.update(atom, (state) => {
-    for (const url of collectUserMessageBlobPreviewUrls(message)) state.previews.add(url);
+    state.previews.track(previews);
     return { ...state, messages: [...state.messages, message] };
   });
 
-  // Only a server echo can retire this row while the send holds the atom. Check the
-  // live projection too, in case the reply failed before the view committed the echo.
   return {
-    acknowledged: () =>
-      !appAtomRegistry
-        .get(visibleOptimisticUserMessagesAtom(routeThreadKey))
-        .messages.some((row) => row.id === message.id),
+    acknowledgedAfterFailure: () => {
+      // Only a server echo can retire this row while the send holds the atom. Include
+      // an echo the view hasn't committed yet, without starting a detail subscription
+      // for an unopened draft or a chat the user has left.
+      const visible = visibleOptimisticUserMessagesAtom(routeThreadKey);
+      const state = appAtomRegistry.get(appAtomRegistry.getNodes().has(visible) ? visible : atom);
+      if (state.messages.some((row) => row.id === message.id)) return false;
+      console.warn("Message dispatch reply failed after server acknowledgement.", {
+        messageId: message.id,
+      });
+      return true;
+    },
     discard: () => {
       appAtomRegistry.update(atom, (state) => {
-        releasePreviews(state, collectUserMessageBlobPreviewUrls(message));
+        state.previews.release(previews);
         return { ...state, messages: state.messages.filter((row) => row.id !== message.id) };
       });
     },
@@ -102,11 +120,12 @@ export function reconcileOptimisticUserMessages(
 
 export function finishOptimisticHandoffs(routeThreadKey: string, loaded: ReadonlyArray<MessageId>) {
   appAtomRegistry.update(optimisticUserMessagesAtom(routeThreadKey), (state) => {
+    if (!loaded.some((id) => state.handoff[id] !== undefined)) return state;
     const handoff = { ...state.handoff };
     for (const id of loaded) {
       const urls = handoff[id];
       if (!urls) continue;
-      releasePreviews(state, urls);
+      state.previews.release(urls);
       delete handoff[id];
     }
     return { ...state, handoff };
@@ -161,7 +180,7 @@ const preloadImage = Effect.fn("optimisticUserMessages.preloadImage")(function* 
 
 // Preloads are independent so a change to one handoff does not restart the others.
 const handoffPreloadAtom = Atom.family((key: string) => {
-  const [serverUrls] = JSON.parse(key) as [string[], string[]];
+  const serverUrls = JSON.parse(key) as string[];
   return Atom.make(
     typeof Image === "undefined"
       ? Effect.never
@@ -170,16 +189,14 @@ const handoffPreloadAtom = Atom.family((key: string) => {
 });
 
 /**
- * The message ids, among `[messageId, serverUrls, blobUrls]` entries, whose server previews have
+ * The message ids, among `[messageId, serverUrls]` entries, whose server previews have
  * loaded. Each handoff preloads in its own atom, so a change to the set does not restart the rest.
  */
 export const loadedHandoffMessageIdsAtom = Atom.family((key: string) => {
-  const preloads = JSON.parse(key) as Array<[MessageId, string[], string[]]>;
+  const preloads = JSON.parse(key) as Array<[MessageId, string[]]>;
   return Atom.make((get) =>
-    preloads.flatMap(([messageId, serverUrls, blobUrls]) =>
-      AsyncResult.isSuccess(get(handoffPreloadAtom(JSON.stringify([serverUrls, blobUrls]))))
-        ? [messageId]
-        : [],
+    preloads.flatMap(([messageId, serverUrls]) =>
+      AsyncResult.isSuccess(get(handoffPreloadAtom(JSON.stringify(serverUrls)))) ? [messageId] : [],
     ),
   );
 });

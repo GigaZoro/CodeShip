@@ -738,7 +738,11 @@ export default function ChatView(props: ChatViewProps) {
   const optimisticAtom = optimisticUserMessagesAtom(routeThreadKey);
   const heldOptimisticUserMessages = useAtomValue(optimisticAtom);
   // Acknowledged messages leave the timeline in the same render the server's copy enters it.
-  const optimisticState = useAtomValue(visibleOptimisticUserMessagesAtom(routeThreadKey));
+  const optimisticState = useAtomValue(
+    routeThreadDetailRef === null
+      ? optimisticAtom
+      : visibleOptimisticUserMessagesAtom(routeThreadKey),
+  );
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- retire server echoes from the shared send state only after this view commits
   useLayoutEffect(() => {
     if (optimisticState === heldOptimisticUserMessages) return;

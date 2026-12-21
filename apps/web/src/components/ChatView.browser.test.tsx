@@ -69,7 +69,7 @@ const PNG = Uint8Array.from(
 );
 
 /** Accepts every attachment upload without sending its bytes, until disposed. */
-function acceptAttachmentUploads(): Disposable {
+function acceptAttachmentUploads(ready: Promise<void> = Promise.resolve()): Disposable {
   const mint = answerRpc(WS_METHODS.attachmentsCreateUploadUrl, () =>
     Effect.succeed({ attachmentId: "upload-1", relativeUrl: "/upload", expiresAt: 0 }),
   );
@@ -81,7 +81,7 @@ function acceptAttachmentUploads(): Disposable {
   const send = vi.spyOn(XMLHttpRequest.prototype, "send").mockImplementation(function (
     this: XMLHttpRequest,
   ) {
-    queueMicrotask(() => this.dispatchEvent(new ProgressEvent("load")));
+    void ready.then(() => this.dispatchEvent(new ProgressEvent("load")));
   });
   return {
     [Symbol.dispose]: () => {
@@ -458,15 +458,17 @@ it("a new draft does not load its reserved thread before the server lists it", a
 
 it("a failed image-only first send of a new thread keeps the new draft", async () => {
   using _environment = installFakeEnvironment([]);
+  using fetchSpy = vi.spyOn(globalThis, "fetch");
   __setClientSettingsForTests({
     ...DEFAULT_CLIENT_SETTINGS,
     onboardingCompletedAt: "2026-01-01T00:00:00.000Z",
   });
   const draftId = DraftId.make("draft-image-only-interrupted");
+  const threadId = ThreadId.make("thread-image-only-interrupted");
   useComposerDraftStore
     .getState()
     .setProjectDraftThreadId(scopeProjectRef(ENVIRONMENT_ID, PROJECT_ID), draftId, {
-      threadId: ThreadId.make("thread-image-only-interrupted"),
+      threadId,
     });
   // A refusal fails at once; an interrupted launch would wait for a reconnect and be resent.
   using launch = holdRpc(
@@ -479,7 +481,8 @@ it("a failed image-only first send of a new thread keeps the new draft", async (
     // AppRoot brings its own router.
     router: false,
   });
-  using _uploads = acceptAttachmentUploads();
+  const upload = Promise.withResolvers<void>();
+  using _uploads = acceptAttachmentUploads(upload.promise);
   const editor = page.getByTestId("composer-editor");
   await expect.element(editor).toBeVisible();
   // The send needs the project, which arrives with the shell snapshot.
@@ -493,6 +496,11 @@ it("a failed image-only first send of a new thread keeps the new draft", async (
     .dispatchEvent(new ClipboardEvent("paste", { clipboardData, bubbles: true, cancelable: true }));
   await expect.element(page.getByRole("button", { name: "Preview shot.png" })).toBeEnabled();
   await userEvent.keyboard("{Enter}");
+  await expect.element(page.getByRole("button", { name: "Submitting message" })).toBeDisabled();
+  // A pending image must not subscribe to the reserved thread before the shell lists it.
+  const detail = environmentThreadDetails.quietThreadAtom(scopeThreadRef(ENVIRONMENT_ID, threadId));
+  const subscribedDuringUpload = appAtomRegistry.getNodes().has(detail);
+  upload.resolve();
   await launch.received;
   await userEvent.keyboard("next draft");
   await expect.element(editor).toHaveTextContent("next draft");
@@ -503,6 +511,12 @@ it("a failed image-only first send of a new thread keeps the new draft", async (
   expect(launch.calls).toHaveLength(1);
   // With no text there is nothing to copy.
   expect(page.getByText("Copy message", { exact: true }).query()).toBeNull();
+  expect(subscribedDuringUpload).toBe(false);
+  expect(
+    fetchSpy.mock.calls
+      .map(([input]) => String(input instanceof Request ? input.url : input))
+      .filter((url) => url.includes(`/api/orchestration/threads/${threadId}/`)),
+  ).toEqual([]);
 });
 
 it.each(["new", "existing"] as const)(

@@ -11,6 +11,7 @@ import {
   loadedHandoffMessageIdsAtom,
   optimisticUserMessagesAtom,
   reconcileOptimisticUserMessages,
+  visibleOptimisticUserMessagesAtom,
 } from "./optimisticUserMessages";
 
 function message(id: string, previewUrl?: string): ChatMessage {
@@ -53,7 +54,8 @@ describe("optimistic user messages", () => {
     const pending = beginOptimisticMessage(key, message("m2"));
     appAtomRegistry.update(atom, (state) => reconcileOptimisticUserMessages(state, ids("m1")));
     expect(appAtomRegistry.get(atom).messages.map((row) => row.id)).toEqual(["m2"]);
-    expect(pending.acknowledged()).toBe(false);
+    expect(pending.acknowledgedAfterFailure()).toBe(false);
+    expect(appAtomRegistry.getNodes().has(visibleOptimisticUserMessagesAtom(key))).toBe(false);
     pending.discard();
     expect(reconcileOptimisticUserMessages(appAtomRegistry.get(atom), ids()).messages).toEqual([]);
   });
@@ -76,7 +78,7 @@ describe("optimistic user messages", () => {
     lockA.current = false;
     expect(appAtomRegistry.get(a)).toMatchObject({ sending: false, messages: [] });
     expect(appAtomRegistry.get(b)).toMatchObject({ sending: true, messages: [message("b")] });
-    expect(second.acknowledged()).toBe(false);
+    expect(second.acknowledgedAfterFailure()).toBe(false);
     lockB.current = false;
   });
 
@@ -102,11 +104,18 @@ describe("optimistic user messages", () => {
     const sent = message("m1", "blob:m1");
     const pending = beginOptimisticMessage(key, sent);
     appAtomRegistry.update(atom, (state) => reconcileOptimisticUserMessages(state, ids("m1")));
-    expect(pending.acknowledged()).toBe(true);
+    using warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    expect(pending.acknowledgedAfterFailure()).toBe(true);
+    expect(warn).toHaveBeenCalledWith(expect.stringContaining("acknowledgement"), {
+      messageId: sent.id,
+    });
     expect(appAtomRegistry.get(atom)).toMatchObject({ messages: [], handoff: { m1: ["blob:m1"] } });
     expect(revoke).not.toHaveBeenCalled();
     finishOptimisticHandoffs(key, [sent.id]);
     expect(appAtomRegistry.get(atom).handoff).toEqual({});
+    const finished = appAtomRegistry.get(atom);
+    finishOptimisticHandoffs(key, [sent.id]);
+    expect(appAtomRegistry.get(atom)).toBe(finished);
     expect(revoke.mock.calls).toEqual([["blob:m1"]]);
   });
 
@@ -140,8 +149,8 @@ describe("handoff preloads", () => {
       const registry = AtomRegistry.make();
       const atom = loadedHandoffMessageIdsAtom(
         JSON.stringify([
-          ["m-loaded", ["https://server/a.png", "https://server/b.png"], ["blob:a", "blob:b"]],
-          ["m-failed", ["https://server/c.png"], ["blob:c"]],
+          ["m-loaded", ["https://server/a.png", "https://server/b.png"]],
+          ["m-failed", ["https://server/c.png"]],
         ]),
       );
       const release = registry.mount(atom);

@@ -1648,7 +1648,7 @@ export function useComposerSend(input: ComposerSendInput) {
         }
       }
       const startResult = await startPromise;
-      if (startResult._tag === "Failure" && !pendingMessage.acknowledged()) {
+      if (startResult._tag === "Failure" && !pendingMessage.acknowledgedAfterFailure()) {
         failure = startResult;
       } else {
         turnStartSucceeded = true;
