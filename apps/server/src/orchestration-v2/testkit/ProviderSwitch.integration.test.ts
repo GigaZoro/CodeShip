@@ -39,7 +39,9 @@ import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
 
 import * as SqlitePersistence from "../../persistence/Sqlite.ts";
+import { AutoStartAccountUnanswered } from "../../provider/ProviderRegistry.ts";
 import { CommandPolicyCapabilityUnsupportedError } from "../CommandPolicy.ts";
+import { networkRecoveryPlans } from "../NetworkRecoveryPlan.ts";
 import {
   ClaudeAgentSdkQueryRunnerError,
   ClaudeAppendSystemPromptFileError,
@@ -117,6 +119,7 @@ function makeTestAdapter(input: {
   readonly failStartOnce?: Ref.Ref<boolean>;
   readonly refuseStarts?: Ref.Ref<number>;
   readonly refusalCause?: unknown;
+  readonly beforePrompt?: true;
   readonly failInjectionOnce?: Ref.Ref<boolean>;
   readonly nativeThreadGeneration?: Ref.Ref<number>;
   readonly failResume?: boolean;
@@ -314,6 +317,7 @@ function makeTestAdapter(input: {
                   threadId: turnInput.threadId,
                   providerThreadId: turnInput.providerThread.id,
                   runId: turnInput.runId,
+                  ...(input.beforePrompt ? { beforePrompt: true } : {}),
                   cause:
                     input.refusalCause ?? new ClaudeBackgroundWorkBlocksQueryReplacementError(),
                 });
@@ -4885,6 +4889,136 @@ describe("orchestration v2 provider switching", () => {
           ),
         );
       }),
+  );
+
+  // regression: AB#12873 a failed pre-prompt check lost the command result that woke a scheduled chat
+  it.effect.each([
+    {
+      driver: CLAUDE_DRIVER,
+      capabilities: ClaudeProviderCapabilitiesV2,
+      modelSelection: CLAUDE_MODEL_SELECTION,
+    },
+    {
+      driver: ProviderDriverKind.make("antigravity"),
+      capabilities: AcpProviderCapabilitiesV2,
+      modelSelection: {
+        instanceId: ProviderInstanceId.make("antigravity"),
+        model: "gemini-4-neon",
+      },
+    },
+  ])("delivers a scheduled $driver wake once after its first start fails", (provider) =>
+    Effect.gen(function* () {
+      const capturedTurns = yield* Ref.make<ReadonlyArray<CapturedTurn>>([]);
+      const refuseStarts = yield* Ref.make(0);
+      const runtimeStarts = yield* Ref.make<ReadonlyArray<string>>([]);
+      const registry = ProviderAdapterRegistry.layerFromAdapters([
+        makeTestAdapter({
+          ...provider,
+          instanceId: provider.modelSelection.instanceId,
+          responseByRunOrdinal: { 1: "Waiting for the command.", 2: "Result received." },
+          capturedTurns,
+          runtimeStarts,
+          refuseStarts,
+          beforePrompt: true,
+          refusalCause: new AutoStartAccountUnanswered(),
+        }),
+      ]);
+      yield* Effect.gen(function* () {
+        const orchestrator = yield* Orchestrator.OrchestratorV2;
+        const projections = yield* ProjectionStore.ProjectionStoreV2;
+        const sessions = yield* ProviderSessionManager.ProviderSessionManagerV2;
+        const sql = yield* SqlClient.SqlClient;
+        const taskId = ScheduledTaskId.make("scheduled-command");
+        const now = yield* DateTime.now;
+        const nowIso = DateTime.formatIso(now);
+        // Recovery follows the command wake back to its schedule and skips a deleted task.
+        yield* sql`
+          INSERT INTO scheduled_tasks (
+            task_id, title, prompt, enabled, schedule_json, project_id, workspace_strategy_json,
+            model_selection_json, runtime_mode, interaction_mode, created_by, creation_source,
+            created_at, updated_at, next_run_at, last_run_at, last_run_status, run_count
+          ) VALUES (
+            ${taskId}, 'Scheduled command', 'Run the command', 1, '{"type":"interval","everyMs":3600000}',
+            ${projectId}, '{"type":"project"}', ${JSON.stringify(provider.modelSelection)},
+            'full-access', 'default', 'user', 'web', ${nowIso}, ${nowIso},
+            ${DateTime.formatIso(DateTime.add(now, { hours: 1 }))}, ${nowIso}, 'running', 1
+          )
+        `;
+        yield* orchestrator.dispatch({
+          type: "thread.create",
+          commandId: CommandId.make("scheduled:create"),
+          threadId,
+          projectId,
+          title: "Scheduled command",
+          modelSelection: provider.modelSelection,
+          runtimeMode: "full-access",
+          interactionMode: "default",
+          branch: null,
+          worktreePath: null,
+          createdBy: "user",
+          creationSource: "web",
+        });
+        yield* orchestrator.dispatch({
+          type: "message.dispatch",
+          commandId: CommandId.make("scheduled:start"),
+          threadId,
+          messageId: MessageId.make("scheduled:start"),
+          scheduledTaskId: taskId,
+          text: "Run the command",
+          attachments: [],
+          dispatchMode: { type: "queue_after_active" },
+          createdBy: "user",
+          creationSource: "web",
+        });
+        const first = yield* waitForIdle(threadId);
+        assert.equal(first.runs[0]?.status, "completed");
+        yield* Ref.set(refuseStarts, 1);
+        const text = "Command finished with exit code 0";
+        yield* orchestrator.dispatch({
+          type: "message.dispatch",
+          commandId: CommandId.make("command:wake"),
+          threadId,
+          messageId: MessageId.make("command:wake"),
+          text,
+          attachments: [],
+          dispatchMode: { type: "queue_after_active" },
+          notification: { source: { kind: "command" }, outcome: "completed", summary: text },
+          createdBy: "agent",
+          creationSource: "server",
+        });
+        const wake = (yield* waitForIdle(threadId)).runs[1]!;
+        assert.equal(wake.status, "failed");
+        const plans = yield* networkRecoveryPlans(projections, yield* DateTime.now, true, threadId);
+        assert.lengthOf(plans, 1);
+        const retry = plans[0]!.command;
+        assert.deepInclude(retry, { type: "prepared-run.retry", runId: wake.id, automatic: true });
+
+        // The idle session can disappear while recovery waits for admission.
+        yield* sessions.close(first.providerSessions[0]!.id);
+        const starts = (yield* Ref.get(runtimeStarts)).length;
+        yield* orchestrator.dispatch(retry);
+        const recovered = yield* waitForIdle(threadId);
+        assert.lengthOf(recovered.runs, 2);
+        assert.deepInclude(recovered.runs[1], { id: wake.id, status: "completed" });
+        assert.lengthOf(yield* Ref.get(runtimeStarts), starts + 1);
+        const turns = yield* Ref.get(capturedTurns);
+        assert.lengthOf(turns, 2);
+        assert.include(turns[1]!.text, text);
+        assert.deepEqual(
+          yield* networkRecoveryPlans(projections, yield* DateTime.now, true, threadId),
+          [],
+        );
+      }).pipe(
+        Effect.provide(
+          Layer.merge(
+            SqlitePersistence.layerMemory,
+            layerSwitchHarness({ name: "scheduled-wake-retry" }, registry, {
+              retryThreadsAfterNetworkErrors: true,
+            }),
+          ),
+        ),
+      );
+    }),
   );
 
   it.live.each([
