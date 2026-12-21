@@ -4178,11 +4178,23 @@ describe("verified funding for automatic admission", () => {
   );
 
   it.effect.each([
-    { driver: "codex", model: "gpt-6.2-astra", optionId: "reasoningEffort", retrying: false },
-    { driver: "antigravity", model: "gemini-4-neon", optionId: "thought_level", retrying: true },
+    {
+      driver: "codex",
+      model: "gpt-6.2-astra",
+      optionId: "reasoningEffort",
+      retrying: false,
+      primaryCheck: "stalls",
+    },
+    {
+      driver: "antigravity",
+      model: "gemini-4-neon",
+      optionId: "thought_level",
+      retrying: true,
+      primaryCheck: "fails",
+    },
   ] as const)(
-    "rechecks unavailable $driver accounts before choosing an Auto route (retry=$retrying)",
-    ({ driver, model, optionId, retrying }) =>
+    "rechecks unavailable $driver accounts before choosing an Auto route (retry=$retrying, the other check $primaryCheck)",
+    ({ driver, model, optionId, retrying, primaryCheck }) =>
       Effect.gen(function* () {
         yield* TestClock.setTime(nowMs);
         const instanceId = ProviderInstanceId.make(driver);
@@ -4283,7 +4295,9 @@ describe("verified funding for automatic admission", () => {
                         Effect.andThen(
                           id === instanceId
                             ? Ref.set(snapshots, [ready, signedOut]).pipe(Effect.as(ready))
-                            : Effect.never,
+                            : primaryCheck === "fails"
+                              ? Effect.fail(new ProviderRegistry.AutoStartAccountUnanswered())
+                              : Effect.never,
                         ),
                       ),
                   }),

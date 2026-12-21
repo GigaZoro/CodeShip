@@ -535,16 +535,24 @@ const isAfterWakeTimeout = (cause: object) =>
 const isAcpCatalogUnavailableError = (cause: object) =>
   Predicate.isTagged(cause, "AcpCatalogUnavailableError");
 
+const isAutoStartAccountUnanswered = (cause: object) =>
+  Predicate.isTagged(cause, "AutoStartAccountUnanswered");
+
+const isSessionReleasedBeforeTurn = (cause: object) =>
+  Predicate.isTagged(cause, "ProviderSessionReleasedBeforeTurnError");
+
 /**
- * The agent never got the message, so a sleep, stall, lost connection or timeout (provider
- * deadlines expire meanwhile) retries it, and so does an unexplained failure right after a wake,
- * unless the provider refused it for a reason only the user can change.
+ * The agent never got the message, so a transient failure (or any right after a wake) retries it
+ * unless only the user can fix it; provider deadlines expire meanwhile. A usage limit settles as
+ * one, so the run waits for a reset or another account instead of a resend that meets it again.
  */
 function unstartedTurnFailure(
   error: unknown,
   wait: StartWait | undefined,
   shown?: { readonly message: string; readonly explained: boolean },
 ): OrchestrationV2ProviderFailure {
+  const usageLimit = usageLimitFailureFromError(error);
+  if (usageLimit !== undefined) return usageLimit;
   const explained = shown?.explained === true || providerFailureExplained(error);
   const waitingFixes =
     !refusedUntilChanged(error) &&
@@ -554,6 +562,8 @@ function unstartedTurnFailure(
       isProviderStartStepTimeoutError(error) ||
       causedBy(error, isClaudeSettingsTimeout) ||
       causedBy(error, isAcpCatalogUnavailableError) ||
+      causedBy(error, isAutoStartAccountUnanswered) ||
+      causedBy(error, isSessionReleasedBeforeTurn) ||
       [shown?.message, providerFailureDiagnostic(error)].some(
         (text) => providerErrorClass(text) === "transport_error",
       ));

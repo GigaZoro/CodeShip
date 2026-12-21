@@ -9,6 +9,10 @@ import {
   ProviderOptionSelectionError,
 } from "@t3tools/provider-core/server/failure";
 import * as AccountRouting from "./AccountRouting.ts";
+import {
+  AUTO_ACCOUNT_USAGE_LIMITED_FAILURE_CODE,
+  AutoQuotaFundingUnverified,
+} from "./autoQuotaRetry.ts";
 import { linkDirectory } from "@t3tools/shared/testing/symlinks";
 import * as ProviderAdapterRegistry from "./ProviderAdapterRegistry.ts";
 import * as ProviderSkillsTestkit from "../provider/ProviderSkills.testkit.ts";
@@ -385,6 +389,8 @@ function makeLocalCommandHarness(input: {
   readonly sessionLive?: boolean;
   /** Account routing says this turn would spend prepaid credits the user did not allow it. */
   readonly creditRefusal?: AccountRouting.CreditRefusal;
+  /** The fresh account check an Auto turn runs before its prompt is sent. */
+  readonly autoStartAccount?: ProviderRegistry.ProviderRegistry["Service"]["observeAutoStartAccount"];
   readonly activeTerminalWorkspaces?: ReadonlyArray<string>;
   readonly activeCommandCwds?: ReadonlyArray<string>;
   readonly occupiedWorkspaces?: ReadonlyArray<string>;
@@ -1486,6 +1492,9 @@ function makeLocalCommandHarness(input: {
         ),
         Layer.mock(ProviderRegistry.ProviderRegistry)({
           getProviders: Effect.succeed([]),
+          ...(input.autoStartAccount === undefined
+            ? {}
+            : { observeAutoStartAccount: input.autoStartAccount }),
         }),
         Layer.mock(ProviderAdapterRegistry.ProviderAdapterRegistryV2)({
           list: () => Effect.succeed([ProviderInstanceId.make("claude_work")]),
@@ -1496,7 +1505,7 @@ function makeLocalCommandHarness(input: {
               select: input.retryAuto,
               withAdmission: (effect) => effect,
             }),
-        input.creditRefusal === undefined
+        input.creditRefusal === undefined && input.autoStartAccount === undefined
           ? Layer.empty
           : Layer.mock(AccountRouting.AccountRouting)({
               creditRefusal: () => Effect.succeed(input.creditRefusal ?? null),
@@ -6012,6 +6021,72 @@ const routeThroughAuto = (
   return decision;
 };
 
+// regression: AB#12873 an Auto account check a busy machine held past its deadline failed a wake turn for good
+effectIt.effect.each([
+  {
+    case: "did not finish",
+    check: () => Effect.fail(new ProviderRegistry.AutoStartAccountUnanswered()),
+    class: "transport_error",
+    code: ORCHESTRATION_V2_PROMPT_NOT_SENT_FAILURE_CODE,
+  },
+  {
+    case: "found no ready account",
+    check: () => Effect.succeed(null),
+    class: "provider_error",
+    code: "turn_start_failed",
+  },
+] as const)("settles a wake turn whose Auto account check $case as $class", (row) =>
+  Effect.gen(function* () {
+    const harness = makeLocalCommandHarness({
+      text: "Delegated task finished.",
+      createdBy: "agent",
+      nativeTurn: true,
+      autoStartAccount: row.check,
+    });
+    const projection = harness.projection();
+    const current = projection.runs.at(-1)!;
+    const owner = {
+      ...current,
+      id: RunId.make("original-auto-owner"),
+      ordinal: current.ordinal - 1,
+      status: "completed" as const,
+      autoRoute: {
+        version: 1 as const,
+        selection: current.modelSelection,
+        driver: ProviderDriverKind.make("codex"),
+        entitlement: null,
+        workClass: "interactive" as const,
+        decidedAt: "2026-11-01T00:00:00Z",
+        reason: "only_available" as const,
+        alternative: null,
+        observedAt: null,
+        resetsAt: null,
+        inventory: "unknown" as const,
+      },
+    };
+    harness.setProjection({
+      ...projection,
+      thread: { ...projection.thread, autoRouteOwnerRunId: owner.id },
+      runs: [owner, current],
+    });
+    const failures: Array<OrchestrationV2ProviderFailure> = [];
+    harness.startRootRun.mockImplementation((runInput) =>
+      Effect.gen(function* () {
+        const turn = yield* runInput.prepareTurn!(
+          { ...runInput, threadId: runInput.run.threadId, runId: runInput.run.id } as never,
+          false,
+        );
+        const refused = yield* Effect.flip(turn.turnInput.verifyAutoFunding!);
+        failures.push(yield* runInput.startFailure(refused));
+      }).pipe(Effect.orDie),
+    );
+
+    yield* harness.start;
+
+    expect(failures).toEqual([expect.objectContaining({ class: row.class, code: row.code })]);
+  }),
+);
+
 effectIt.effect.each([
   { step: "open", known: true, tag: "CursorModelUnavailableError" },
   { step: "load", known: true, tag: "CursorModelUnavailableError" },
@@ -6327,6 +6402,8 @@ effectIt.effect(
 
 const START_FAILURE_MESSAGE =
   "The provider could not start this turn. Retry the turn; if it keeps failing, check the provider setup and server logs.";
+const AUTO_LIMITED_MESSAGE = "The account Auto chose for this chat has reached its usage limit.";
+const AUTO_LIMIT_RESET_AT = "2026-12-15T04:00:00.000Z";
 
 effectIt.effect.each([
   {
@@ -6413,6 +6490,75 @@ effectIt.effect.each([
     class: "transport_error",
     code: ORCHESTRATION_V2_PROMPT_NOT_SENT_FAILURE_CODE,
   },
+  // regression: AB#12873 a wake turn on a busy machine was lost to an account check it outwaited
+  {
+    case: "for an Auto account check that did not finish",
+    cause: "account check did not finish",
+    beforePrompt: true,
+    pause: undefined,
+    sinceWakeMs: undefined,
+    class: "transport_error",
+    code: ORCHESTRATION_V2_PROMPT_NOT_SENT_FAILURE_CODE,
+  },
+  {
+    case: "on Antigravity, for an Auto account check that did not finish",
+    driver: "antigravity",
+    cause: "account check did not finish",
+    beforePrompt: true,
+    pause: undefined,
+    sinceWakeMs: undefined,
+    class: "transport_error",
+    code: ORCHESTRATION_V2_PROMPT_NOT_SENT_FAILURE_CODE,
+  },
+  // regression: AB#12873 a wake turn whose session was released before it began was lost
+  {
+    case: "for a session released before the turn held it",
+    cause: "session released before the turn",
+    beforePrompt: true,
+    pause: undefined,
+    sinceWakeMs: undefined,
+    class: "transport_error",
+    code: ORCHESTRATION_V2_PROMPT_NOT_SENT_FAILURE_CODE,
+  },
+  {
+    case: "on Antigravity, for a session released before the turn held it",
+    driver: "antigravity",
+    cause: "session released before the turn",
+    beforePrompt: true,
+    pause: undefined,
+    sinceWakeMs: undefined,
+    class: "transport_error",
+    code: ORCHESTRATION_V2_PROMPT_NOT_SENT_FAILURE_CODE,
+  },
+  {
+    case: "for a sign-in that changed before the turn held its session",
+    cause: "sign-in changed before the turn",
+    beforePrompt: true,
+    pause: undefined,
+    sinceWakeMs: undefined,
+    class: "transport_error",
+    code: ORCHESTRATION_V2_PROMPT_NOT_SENT_FAILURE_CODE,
+  },
+  // A wait does not lift a usage limit: the run waits for its reset instead of a resend.
+  {
+    case: "30 seconds after a wake, for an Auto account its usage limit holds",
+    cause: "Auto account at its usage limit",
+    beforePrompt: true,
+    pause: undefined,
+    sinceWakeMs: 30_000,
+    class: "usage_limit",
+    code: AUTO_ACCOUNT_USAGE_LIMITED_FAILURE_CODE,
+  },
+  {
+    case: "on Antigravity, for an Auto account its usage limit holds",
+    driver: "antigravity",
+    cause: "Auto account at its usage limit",
+    beforePrompt: true,
+    pause: undefined,
+    sinceWakeMs: undefined,
+    class: "usage_limit",
+    code: AUTO_ACCOUNT_USAGE_LIMITED_FAILURE_CODE,
+  },
   {
     case: "for Claude settings the account worker failed to read",
     cause: "settings read failed",
@@ -6447,7 +6593,7 @@ effectIt.effect.each([
     const { pause } = row;
     const harness = makeLocalCommandHarness({ text: "Continue", nativeTurn: true });
     const failures: Array<OrchestrationV2ProviderFailure> = [];
-    const driver = ProviderDriverKind.make("claudeAgent");
+    const driver = ProviderDriverKind.make("driver" in row ? row.driver : "claudeAgent");
     const registrationTimeout = new ClaudeMcpRegistrationTimeoutError({
       slept: false,
       stalled: false,
@@ -6473,6 +6619,27 @@ effectIt.effect.each([
       "settings read failed": new ClaudeSettingsResolveError({
         phase: "account-worker",
         kind: "nonzero-exit",
+      }),
+      "account check did not finish": new ProviderRegistry.AutoStartAccountUnanswered(),
+      "session released before the turn":
+        new ProviderSessionManager.ProviderSessionReleasedBeforeTurnError({
+          providerSessionId: ProviderSessionId.make("provider-session:start-failure"),
+          signInChanging: false,
+        }),
+      "sign-in changed before the turn":
+        new ProviderSessionManager.ProviderSessionReleasedBeforeTurnError({
+          providerSessionId: ProviderSessionId.make("provider-session:start-failure"),
+          signInChanging: true,
+        }),
+      "Auto account at its usage limit": new AutoQuotaFundingUnverified({
+        message: AUTO_LIMITED_MESSAGE,
+        failure: {
+          class: "usage_limit",
+          message: AUTO_LIMITED_MESSAGE,
+          code: AUTO_ACCOUNT_USAGE_LIMITED_FAILURE_CODE,
+          retryable: true,
+          resetAt: AUTO_LIMIT_RESET_AT,
+        },
       }),
     } as const;
     const cause = Object.hasOwn(causes, row.cause)
@@ -6513,6 +6680,14 @@ effectIt.effect.each([
       "missing --append-system-prompt text": { message: cause.message },
       "settings read timed out": { message: cause.message },
       "settings read failed": { message: cause.message },
+      "account check did not finish": { message: START_FAILURE_MESSAGE },
+      "session released before the turn": { message: START_FAILURE_MESSAGE },
+      "sign-in changed before the turn": { message: START_FAILURE_MESSAGE },
+      "Auto account at its usage limit": {
+        message: AUTO_LIMITED_MESSAGE,
+        retryable: true,
+        resetAt: AUTO_LIMIT_RESET_AT,
+      },
     } as const;
     expect(failures).toEqual([
       expect.objectContaining({

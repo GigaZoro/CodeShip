@@ -10,6 +10,7 @@ import { DEFAULT_SERVER_SETTINGS } from "@t3tools/contracts/settings";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 import { AutoAccountCheckOfflineError } from "@t3tools/provider-core/server/failure";
+import { AutoStartAccountUnanswered } from "../provider/ProviderRegistry.ts";
 import { verifyInitializedAutoRoute } from "./autoQuotaRetry.ts";
 import { NetworkProbe } from "./NetworkProbe.ts";
 import { describe, expect, it } from "vite-plus/test";
@@ -216,9 +217,80 @@ describe("autoQuotaCapacities", () => {
       }),
   );
 
-  effectIt.effect(
-    "defers an Auto account it cannot check while offline and still refuses it online (AB#13127)",
-    () =>
+  // regression: AB#12873 a wake turn on a limited account failed as a setup error, never recovered
+  effectIt.effect.each([
+    { case: "has room", windows: [pool("session", 10, 90)], usageAllowed: true, limit: null },
+    {
+      case: "is limited until a measured reset",
+      windows: [pool("session", 100, 90)],
+      usageAllowed: undefined,
+      limit: { class: "usage_limit", retryable: true, resetAt: at(90) },
+    },
+    {
+      case: "is limited with no known end",
+      windows: [],
+      usageAllowed: false,
+      limit: { class: "usage_limit", retryable: true },
+    },
+  ] as const)("refuses an initialized route whose account $case only as its usage limit", (row) =>
+    Effect.gen(function* () {
+      const original = provider("custom-a", "limited", row.windows);
+      const account: ServerProvider = {
+        ...original,
+        usageLimits: {
+          ...original.usageLimits!,
+          ...(row.usageAllowed === undefined ? {} : { usageAllowed: row.usageAllowed }),
+        },
+      };
+      const candidates = { ...context([account]), mcpSignInsNeeded: new Map() };
+      const decision: AutoRouteDecision = {
+        version: 1,
+        driver: account.driver,
+        selection: candidates.selections[0]!,
+        entitlement: autoQuotaCapacities(candidates)[0]!.key,
+        accountBinding: autoQuotaAccountBinding(account, candidates.settings),
+        decidedAt: at(-60),
+        workClass: "interactive",
+        reason: "only_available",
+        alternative: null,
+        resetsAt: null,
+        observedAt: null,
+        inventory: "unknown",
+      };
+
+      const result = yield* verifyInitializedAutoRoute({
+        projectId,
+        threadId: ThreadId.make("thread:limited"),
+        cwd: "/work",
+        decision,
+        registered: candidates.executableInstanceIds,
+        registry: { observeAutoStartAccount: () => Effect.succeed(account) },
+        accounts: { quotaCandidateContext: () => Effect.succeed(candidates) },
+      }).pipe(Effect.result);
+
+      expect(
+        result._tag === "Failure" && "failure" in result.failure
+          ? result.failure.failure
+          : result._tag,
+      ).toEqual(row.limit === null ? "Success" : expect.objectContaining(row.limit));
+    }),
+  );
+
+  effectIt.effect.each([
+    {
+      check: "found no account",
+      answer: () => Effect.succeed(null),
+      online: "AutoQuotaFundingUnverified",
+    },
+    // regression: AB#12873 a check that never answered was settled as a refusal
+    {
+      check: "never answered",
+      answer: () => Effect.fail(new AutoStartAccountUnanswered()),
+      online: "AutoStartAccountUnanswered",
+    },
+  ] as const)(
+    "defers an Auto account whose check $check while offline and fails it online as $online (AB#13127)",
+    (row) =>
       Effect.gen(function* () {
         const account = provider("claudeAgent", "claudeAgent_school");
         const decision: AutoRouteDecision = {
@@ -241,7 +313,7 @@ describe("autoQuotaCapacities", () => {
             decision,
             cwd: "/work",
             registered: new Set([account.instanceId]),
-            registry: { observeAutoStartAccount: () => Effect.succeed(null) },
+            registry: { observeAutoStartAccount: row.answer },
             accounts: {
               quotaCandidateContext: () => Effect.die("an unchecked account is not routed"),
             },
@@ -249,7 +321,7 @@ describe("autoQuotaCapacities", () => {
         const offline = yield* verify(false);
         expect(offline).toBeInstanceOf(AutoAccountCheckOfflineError);
         expect(offline).toMatchObject({ instanceId: account.instanceId });
-        expect((yield* verify(true))._tag).toBe("AutoQuotaFundingUnverified");
+        expect((yield* verify(true))._tag).toBe(row.online);
       }),
   );
 

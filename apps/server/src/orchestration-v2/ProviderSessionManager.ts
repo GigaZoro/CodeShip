@@ -267,6 +267,21 @@ export class ProviderSessionActivityError extends Schema.TaggedError<ProviderSes
   }
 }
 
+/** The session left before the turn could hold it, so the prompt was never sent and a new session can take it. */
+export class ProviderSessionReleasedBeforeTurnError extends Schema.TaggedError<ProviderSessionReleasedBeforeTurnError>()(
+  "ProviderSessionReleasedBeforeTurnError",
+  {
+    providerSessionId: ProviderSessionId,
+    signInChanging: Schema.Boolean,
+  },
+) {
+  override get message(): string {
+    return this.signInChanging
+      ? "Provider sign-in is changing. Try again after it finishes."
+      : "The provider session was released while the turn started.";
+  }
+}
+
 export const ProviderSessionManagerV2Error = Schema.Union([
   ProviderSessionOpenError,
   ProviderWorkspaceMissingError,
@@ -3562,9 +3577,10 @@ export const layerWithOptions = (
                             providerThreadId: input.providerThread.id,
                             runId: input.runId,
                             beforePrompt: true,
-                            cause: changingCredentials.has(runtime.instanceId)
-                              ? "Provider sign-in is changing. Try again after it finishes."
-                              : "The provider session was released while the turn started.",
+                            cause: new ProviderSessionReleasedBeforeTurnError({
+                              providerSessionId,
+                              signInChanging: changingCredentials.has(runtime.instanceId),
+                            }),
                           }),
                         ),
                   ),

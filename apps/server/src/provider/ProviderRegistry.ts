@@ -72,13 +72,24 @@ import type { ProviderSnapshotSource } from "./builtInProviderCatalog.ts";
 
 export type ProviderMaintenanceActionKind = "update";
 
+/** A fresh account check that did not finish says nothing about the account, so a retry can pass. */
+export class AutoStartAccountUnanswered extends Schema.TaggedError<AutoStartAccountUnanswered>()(
+  "AutoStartAccountUnanswered",
+  { detail: Schema.optional(Schema.String) },
+) {
+  override get message(): string {
+    return `Auto could not verify the active provider account: ${this.detail ?? "its account check did not finish."}`;
+  }
+}
+
 export class ProviderRegistry extends Context.Service<
   ProviderRegistry,
   {
     readonly getProviders: Effect.Effect<ReadonlyArray<ServerProvider>>;
+    /** Null when the check found no ready account. */
     readonly observeAutoStartAccount?: (
       id: ProviderInstanceId,
-    ) => Effect.Effect<ServerProvider | null>;
+    ) => Effect.Effect<ServerProvider | null, AutoStartAccountUnanswered>;
     /** Undefined keeps the machine catalog; null means no current observation of this workspace. */
     readonly autoWorkspaceModels?: (input: {
       readonly provider: ServerProvider;
@@ -2153,6 +2164,20 @@ export const layer = Layer.effect(
               reason,
               ...details,
             }).pipe(Effect.as(null));
+          const unanswered = (
+            reason: string,
+            details: Record<string, unknown> = {},
+            detail?: string,
+          ) =>
+            Effect.logWarning("provider auto-start account check unanswered", {
+              instanceId: id,
+              reason,
+              ...details,
+            }).pipe(
+              Effect.andThen(
+                Effect.fail(new AutoStartAccountUnanswered(detail === undefined ? {} : { detail })),
+              ),
+            );
           const instance = yield* instanceRegistry.getInstance(id);
           if (!instance?.enabled) return yield* unobserved("instance not enabled");
           const source = buildSnapshotSource(instance);
@@ -2162,19 +2187,26 @@ export const layer = Layer.effect(
             Effect.catchCause((cause) => {
               if (Cause.hasInterruptsOnly(cause)) return Effect.interrupt;
               const reason = autoProbeFailureReason(cause);
-              return unobserved(reason === "timeout" ? "refresh timed out" : "refresh failed", {
+              return unanswered(reason === "timeout" ? "refresh timed out" : "refresh failed", {
                 cause: reason,
               });
             }),
           );
-          if (fresh === null) return null;
           if (!(yield* isCurrentInstance(instance)))
-            return yield* unobserved("instance replaced during refresh");
-          if (!fresh.enabled || fresh.status !== "ready")
-            return yield* unobserved("account not ready", {
-              enabled: fresh.enabled,
-              status: fresh.status,
-            });
+            return yield* unanswered("instance replaced during refresh");
+          if (!fresh.enabled || fresh.status !== "ready") {
+            const details = { enabled: fresh.enabled, status: fresh.status };
+            // A probe that timed out or failed says nothing about the account, even with a kept login.
+            const probeFailed =
+              fresh.enabled &&
+              fresh.installed &&
+              fresh.status !== "disabled" &&
+              (fresh.auth.status === "unknown" ||
+                (fresh.status === "error" && fresh.auth.status !== "unauthenticated"));
+            return yield* probeFailed
+              ? unanswered("account check unanswered", details, fresh.message)
+              : unobserved("account not ready", details);
+          }
           const providers = yield* syncProvider(fresh);
           const current = providers.find((row) => row.instanceId === id);
           return current?.usageLimits ? { ...fresh, usageLimits: current.usageLimits } : fresh;

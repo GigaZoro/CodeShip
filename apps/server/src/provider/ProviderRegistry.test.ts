@@ -5536,6 +5536,7 @@ it.layer(
         }),
     );
 
+    // regression: AB#12873 a check that never answered read as no account and lost the run
     it.effect.each(["codex", "claudeAgent"] as const)(
       "gives the selected %s account a full fresh check but never a cached login",
       (driverKind) =>
@@ -5564,7 +5565,8 @@ it.layer(
             if (
               logLevel === "Warn" &&
               Array.isArray(message) &&
-              message[0] === "provider auto-start account not observed"
+              typeof message[0] === "string" &&
+              message[0].startsWith("provider auto-start account ")
             )
               unobserved.push(message[1]);
           });
@@ -5635,13 +5637,13 @@ it.layer(
             assert.deepStrictEqual(yield* registry.refreshInstance(selectedInstanceId), [
               withBundledCompatibility(cachedProvider),
             ]);
-            assert.isNull(yield* registry.observeAutoStartAccount!(selectedInstanceId));
             const observe = registry.observeAutoStartAccount!(selectedInstanceId);
+            assert.include(yield* Effect.flip(observe), { _tag: "AutoStartAccountUnanswered" });
             refresh = Effect.never;
-            const stalled = yield* observe.pipe(Effect.forkChild);
+            const stalled = yield* observe.pipe(Effect.flip, Effect.forkChild);
             yield* TestClock.adjust("60 seconds");
             assert.isDefined(stalled.pollUnsafe());
-            assert.isNull(yield* Fiber.join(stalled));
+            assert.include(yield* Fiber.join(stalled), { _tag: "AutoStartAccountUnanswered" });
             // Each account Auto could not observe says why (AB#13127).
             expect(unobserved).toMatchObject([
               {
@@ -5663,6 +5665,42 @@ it.layer(
             yield* TestClock.adjust("20 seconds");
             assert.equal((yield* Fiber.join(observation))?.version, "2.0.0");
             assert.lengthOf(unobserved, 2);
+
+            // A check that answers without a ready account is final.
+            for (const answer of [
+              { status: "error", auth: { status: "unauthenticated" } },
+              { status: "warning", auth: { status: "authenticated" } },
+              { installed: false, status: "error", auth: { status: "unknown" } },
+              { enabled: false, status: "warning", auth: { status: "unknown" } },
+              { status: "disabled", auth: { status: "unknown" } },
+            ] as const) {
+              refresh = Effect.succeed({ ...cachedProvider, ...answer });
+              assert.isNull(yield* observe);
+            }
+
+            // A probe that failed or ran out of its own time says nothing about the account.
+            const probeTimeout = "Claude Agent CLI did not answer `claude --version` within 20s.";
+            const healthCheck = "Antigravity could not complete its local health check.";
+            for (const answer of [
+              { status: "error", auth: { status: "unknown" }, message: probeTimeout },
+              { status: "warning", auth: { status: "unknown" }, message: probeTimeout },
+              { status: "error", auth: { status: "authenticated" }, message: healthCheck },
+            ] as const) {
+              refresh = Effect.succeed({ ...cachedProvider, ...answer });
+              assert.include(yield* Effect.flip(observe), {
+                _tag: "AutoStartAccountUnanswered",
+                message: `Auto could not verify the active provider account: ${answer.message}`,
+              });
+            }
+            refresh = Effect.succeed({
+              ...cachedProvider,
+              status: "warning",
+              auth: { status: "unknown" },
+            });
+            assert.equal(
+              (yield* Effect.flip(observe)).message,
+              "Auto could not verify the active provider account: its account check did not finish.",
+            );
           }).pipe(
             Effect.provide(runtimeServices),
             Effect.provide(Logger.layer([unobservedLogger], { mergeWithExisting: false })),

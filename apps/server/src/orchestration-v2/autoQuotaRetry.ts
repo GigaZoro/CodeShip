@@ -12,6 +12,7 @@ import {
   type OrchestrationV2AppThread,
   type OrchestrationV2DomainEvent,
   type OrchestrationV2ExecutionNode,
+  OrchestrationV2ProviderFailure,
   type OrchestrationV2ProviderThread,
   type OrchestrationV2Run,
   type OrchestrationV2RunAttempt,
@@ -19,7 +20,10 @@ import {
 } from "@t3tools/contracts/orchestrationV2";
 import type { RuntimeMode } from "@t3tools/contracts/providerPolicy";
 import type { ProviderWorkflowParticipation } from "@t3tools/contracts/providerWorkflow";
-import { AutoAccountCheckOfflineError } from "@t3tools/provider-core/server/failure";
+import {
+  AutoAccountCheckOfflineError,
+  makeProviderFailure,
+} from "@t3tools/provider-core/server/failure";
 import type { IdAllocatorV2 } from "@t3tools/provider-core/server/IdAllocator";
 import { modelSelectionsEqual } from "@t3tools/shared/model";
 import * as Schema from "effect/Schema";
@@ -28,7 +32,7 @@ import * as Effect from "effect/Effect";
 import * as Equal from "effect/Equal";
 import * as Option from "effect/Option";
 import type { ProviderAdapterRegistryV2 } from "./ProviderAdapterRegistry.ts";
-import type { ProviderRegistry } from "../provider/ProviderRegistry.ts";
+import { AutoStartAccountUnanswered, type ProviderRegistry } from "../provider/ProviderRegistry.ts";
 import type { AccountRouting } from "./AccountRouting.ts";
 import {
   autoQuotaAccountBinding,
@@ -39,10 +43,15 @@ import type { AutoQuotaRouting } from "./AutoQuotaRouting.ts";
 import type { EventSinkV2 } from "./EventSink.ts";
 import { NetworkProbe } from "./NetworkProbe.ts";
 
+export const AUTO_ACCOUNT_USAGE_LIMITED_FAILURE_CODE = "auto_account_usage_limited";
+
+/** `failure` is the usage limit of the chosen account, which settles the run as one. */
 export class AutoQuotaFundingUnverified extends Schema.TaggedError<AutoQuotaFundingUnverified>()(
   "AutoQuotaFundingUnverified",
-  { message: Schema.String },
+  { message: Schema.String, failure: Schema.optional(OrchestrationV2ProviderFailure) },
 ) {}
+
+const isAccountCheckUnanswered = Schema.is(AutoStartAccountUnanswered);
 
 export const verifyInitializedAutoRoute = Effect.fn("AutoQuotaRouting.verifyInitializedRoute")(
   function* (input: {
@@ -64,15 +73,22 @@ export const verifyInitializedAutoRoute = Effect.fn("AutoQuotaRouting.verifyInit
         message: "The initialized provider workspace is unknown.",
       });
     const observed = input.registry.observeAutoStartAccount
-      ? yield* input.registry.observeAutoStartAccount(instanceId)
+      ? yield* input.registry.observeAutoStartAccount(instanceId).pipe(
+          Effect.catchTags({
+            AutoStartAccountUnanswered: (unanswered) => Effect.succeed(unanswered),
+          }),
+        )
       : null;
-    if (!observed) {
+    if (!observed || isAccountCheckUnanswered(observed)) {
       // Offline, every account fails this check, so it is a lost connection to retry, not a refusal.
       const isOnline = yield* NetworkProbe;
       if (!(yield* isOnline)) return yield* new AutoAccountCheckOfflineError({ instanceId });
-      return yield* new AutoQuotaFundingUnverified({
-        message: "Auto could not verify the active provider account.",
-      });
+      return yield* (
+        observed ??
+        new AutoQuotaFundingUnverified({
+          message: "Auto could not verify the active provider account.",
+        })
+      );
     }
     const context = yield* input.accounts.quotaCandidateContext({
       projectId: input.projectId,
@@ -143,25 +159,38 @@ export const verifyInitializedAutoRoute = Effect.fn("AutoQuotaRouting.verifyInit
           : yield* input.registry.fundingForWorkspace({ provider: current, cwd, model });
       funding.set(instanceId, new Map([[model, actual]]));
     }
-    const allowed = autoQuotaCapacities({
+    const recoveries = autoQuotaCapacities({
       ...context,
       selections: [decision.selection],
       workspaceFundingByModel: funding,
-    }).some(
-      (entitlement) =>
-        entitlement.driver === decision.driver &&
-        entitlement.key === decision.entitlement &&
-        entitlement.routes.some(
-          (route) =>
-            route.recovery.kind === "ready" &&
+    }).flatMap((entitlement) =>
+      entitlement.driver === decision.driver && entitlement.key === decision.entitlement
+        ? entitlement.routes.flatMap((route) =>
             route.onCredits === (decision.onCredits === true) &&
-            modelSelectionsEqual(route.selection, decision.selection),
-        ),
+            modelSelectionsEqual(route.selection, decision.selection)
+              ? [route.recovery]
+              : [],
+          )
+        : [],
     );
-    if (!allowed)
+    if (!recoveries.some((recovery) => recovery.kind === "ready")) {
+      const limited = recoveries[0];
+      if (limited === undefined)
+        return yield* new AutoQuotaFundingUnverified({
+          message: "Auto could not confirm the selected login and funding for this workspace.",
+        });
+      const message = "The account Auto chose for this chat has reached its usage limit.";
       return yield* new AutoQuotaFundingUnverified({
-        message: "Auto could not confirm the selected login and funding for this workspace.",
+        message,
+        failure: makeProviderFailure({
+          class: "usage_limit",
+          message,
+          code: AUTO_ACCOUNT_USAGE_LIMITED_FAILURE_CODE,
+          retryable: true,
+          resetAt: "atMs" in limited ? DateTime.formatIso(DateTime.makeUnsafe(limited.atMs)) : null,
+        }),
       });
+    }
     return current.auth.fundingScope === "workspace"
       ? {
           auth: current.auth,

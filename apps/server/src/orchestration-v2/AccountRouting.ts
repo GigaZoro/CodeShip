@@ -3150,7 +3150,12 @@ export const layer = Layer.effect(
             // A candidate must not hold up ready accounts for the full turn-start probe budget.
             yield* Effect.forEach(
               recheck,
-              (provider) => observe(provider.instanceId).pipe(Effect.timeoutOption("8 seconds")),
+              (provider) =>
+                observe(provider.instanceId).pipe(
+                  Effect.timeoutOption("8 seconds"),
+                  // Its span records the failure; the reads below keep the last snapshot.
+                  Effect.ignore,
+                ),
               { concurrency: 4, discard: true },
             );
             snapshots = yield* providerRegistry.getProviders;

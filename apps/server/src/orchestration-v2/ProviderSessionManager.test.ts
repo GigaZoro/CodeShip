@@ -2052,9 +2052,12 @@ it.effect(
             }),
           );
         });
-        assert.include(yield* startOnReleasedRuntime, {
-          _tag: "ProviderAdapterTurnStartError",
-          beforePrompt: true,
+        const refused = yield* startOnReleasedRuntime;
+        assert.include(refused, { _tag: "ProviderAdapterTurnStartError", beforePrompt: true });
+        // Typed, so the turn start retries it on a new session instead of losing the run.
+        assert.include("cause" in refused ? refused.cause : undefined, {
+          _tag: "ProviderSessionReleasedBeforeTurnError",
+          signInChanging: false,
         });
 
         // Nor may it leave its turn busy on a replacement opened under the same id.
