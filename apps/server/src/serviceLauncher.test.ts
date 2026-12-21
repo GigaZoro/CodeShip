@@ -82,11 +82,23 @@ const walHeaderInspectHandler = vi.hoisted(() => ({
   current: undefined as ((callIndex: number) => string | undefined) | undefined,
   calls: 0,
 }));
+const cpExecHandler = vi.hoisted(() => ({
+  current: undefined as ((args: ReadonlyArray<string>) => string | undefined) | undefined,
+}));
 
 vi.mock("node:child_process", async (importOriginal) => {
   const actual = await importOriginal<typeof NodeChildProcess>();
   const execFile = (...args: Parameters<typeof actual.execFile>) => {
-    const [, argv] = args;
+    const [command, argv] = args;
+    if (command === "cp" && cpExecHandler.current !== undefined && Array.isArray(argv)) {
+      const script = cpExecHandler.current(argv);
+      if (script !== undefined) {
+        const nextArgs = [...args] as Parameters<typeof actual.execFile>;
+        nextArgs[0] = process.execPath;
+        nextArgs[1] = ["-e", script];
+        return actual.execFile(...nextArgs);
+      }
+    }
     if (
       walHeaderInspectHandler.current !== undefined &&
       Array.isArray(argv) &&
@@ -3424,6 +3436,10 @@ if (context.update?.status === "pending") {
         db.close();
         // 16 GiB sparse file with 2 GiB free passes WAL-pin headroom (1.6 GiB) but cannot fit a copy (16.8 GiB).
         yield* Effect.promise(() => NodeFSP.truncate(databasePath, 16 * 1024 ** 3));
+        if (scenario === "left-wal") {
+          // nlink > 1 also disables APFS clone eligibility on macOS so every OS/filesystem takes the non-clone path.
+          yield* Effect.promise(() => NodeFSP.link(databasePath, `${databasePath}.pinlink`));
+        }
 
         yield* Effect.acquireRelease(
           Effect.sync(() => {
@@ -3434,11 +3450,13 @@ if (context.update?.status === "pending") {
                 : scenario === "timeout"
                   ? "setInterval(() => {}, 1_000);"
                   : 'process.stdout.write("non-wal\\n");';
+            cpExecHandler.current = () => "process.exit(1);";
           }),
           () =>
             Effect.sync(() => {
               walHeaderInspectHandler.current = undefined;
               walHeaderInspectHandler.calls = 0;
+              cpExecHandler.current = undefined;
             }),
         );
 
@@ -3474,7 +3492,7 @@ if (context.update?.status === "pending") {
           root,
           yield* Effect.promise(() => readServiceState(statePath)),
           {
-            walPinHeaderInspectTimeoutMs: 50,
+            ...(scenario === "timeout" ? { walPinHeaderInspectTimeoutMs: 200 } : {}),
             backupSpaceProbe: {
               readFreeBytes: () => Promise.resolve(2 * 1024 ** 3),
             },
@@ -3495,6 +3513,177 @@ if (context.update?.status === "pending") {
           status: "failed",
           reason: scenario === "timeout" ? "db-backup-failed" : "db-backup-space",
         });
+      }),
+  );
+
+  fakeRuntimeIt(
+    "refuses to fall back to an unchecked full copy when a clone-only snapshot cannot clone",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const root = yield* fs.makeTempDirectoryScoped({
+          prefix: "t3-service-launcher-clone-only-",
+        });
+        const statePath = path.join(root, "runtime", "service-state.json");
+        const databasePath = path.join(root, "userdata", "state.sqlite");
+        const trialMarker = path.join(root, "trial-started");
+        yield* fs.makeDirectory(path.dirname(databasePath), { recursive: true });
+        yield* fs.writeFileString(databasePath, "non-wal-sqlite-payload");
+        // 16 GiB sparse non-WAL database with 2 GiB free fits clone headroom (1.6 GiB) only, not a full copy (16.8 GiB).
+        yield* Effect.promise(() => NodeFSP.truncate(databasePath, 16 * 1024 ** 3));
+
+        yield* Effect.acquireRelease(
+          Effect.sync(() => {
+            cpExecHandler.current = () => "process.exit(1);";
+          }),
+          () =>
+            Effect.sync(() => {
+              cpExecHandler.current = undefined;
+            }),
+        );
+
+        const childSource = `
+import { writeFileSync } from "node:fs";
+const context = JSON.parse(process.env.T3_SERVICE_LAUNCHER_CONTEXT);
+if (context.update?.status === "pending") {
+  writeFileSync(${JSON.stringify(trialMarker)}, "started");
+  process.exit(1);
+} else if (context.update === undefined) {
+  process.send({ type: "request-update", targetVersion: "1.1.0", dbPath: ${JSON.stringify(databasePath)} });
+  setInterval(() => {}, 1_000);
+} else {
+  process.exit(0);
+}
+`;
+        for (const version of ["1.0.0", "1.1.0"]) {
+          yield* writeFakeRuntime(
+            fs,
+            path,
+            path.join(root, "runtime", "versions", version),
+            childSource,
+          );
+        }
+        yield* Effect.promise(() =>
+          writeServiceState(statePath, {
+            protocol: SERVICE_LAUNCHER_PROTOCOL,
+            activeVersion: "1.0.0",
+          }),
+        );
+
+        let avoidsCalls = 0;
+        const launcher = new Launcher(
+          root,
+          yield* Effect.promise(() => readServiceState(statePath)),
+          {
+            backupSpaceProbe: {
+              readFreeBytes: () => Promise.resolve(2 * 1024 ** 3),
+              avoidsFullCopy: () => {
+                avoidsCalls += 1;
+                return Promise.resolve(true);
+              },
+            },
+          },
+        );
+        yield* Effect.promise(() =>
+          launcher.run().then(
+            () => Promise.reject(new Error("launcher unexpectedly completed")),
+            () => Promise.resolve(),
+          ),
+        );
+
+        assert.equal(avoidsCalls, 1);
+        assert.isFalse(yield* fs.exists(trialMarker));
+        assert.deepEqual(yield* fs.readDirectory(path.join(root, "runtime", "db-backup")), []);
+        const state = yield* Effect.promise(() => readServiceState(statePath));
+        assert.equal(state.activeVersion, "1.0.0");
+        assert.deepInclude(state.update, {
+          status: "failed",
+          reason: "db-backup-space",
+        });
+      }),
+  );
+
+  it.effect.skipIf(HostProcess.Platform.defaultValue() !== "linux")(
+    "bounds and cancels stalled Linux reflink clone probes and cleans up probe files",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const root = yield* fs.makeTempDirectoryScoped({
+          prefix: "t3-service-launcher-clone-probe-",
+        });
+        const statePath = path.join(root, "runtime", "service-state.json");
+        const databasePath = path.join(root, "userdata", "state.sqlite");
+        const backupRoot = path.join(root, "runtime", "db-backup");
+        yield* fs.makeDirectory(path.dirname(databasePath), { recursive: true });
+        yield* fs.writeFileString(databasePath, "non-wal-sqlite-payload");
+        yield* Effect.promise(() => NodeFSP.truncate(databasePath, 16 * 1024 ** 3));
+
+        const probeStarted = Promise.withResolvers<void>();
+        yield* Effect.acquireRelease(
+          Effect.sync(() => {
+            cpExecHandler.current = (argv) => {
+              const dest = argv.at(-1);
+              if (dest !== undefined) NodeFS.writeFileSync(dest, "probe");
+              return "setInterval(() => {}, 1_000);";
+            };
+          }),
+          () =>
+            Effect.sync(() => {
+              cpExecHandler.current = undefined;
+            }),
+        );
+
+        // 1. Timeout fails closed as db-backup-failed and cleans up temporary .clone-probe-* files.
+        const timedOut = yield* Effect.promise(() =>
+          checkDatabaseBackupPrecondition(root, databasePath, {
+            cloneProbeTimeoutMs: 100,
+            backupSpaceProbe: { readFreeBytes: () => Promise.resolve(2 * 1024 ** 3) },
+          }),
+        );
+        assert.equal(timedOut?.code, "db-backup-failed");
+        assert.include(timedOut?.diagnostic ?? "", "Timed out probing reflink clone support");
+        assert.deepEqual(yield* fs.readDirectory(backupRoot), []);
+
+        // 2. Stopping the launcher cancels an in-flight post-stop clone probe without hanging or leaking probe files.
+        for (const version of ["1.0.0", "1.1.0"]) {
+          yield* writeFakeRuntime(
+            fs,
+            path,
+            path.join(root, "runtime", "versions", version),
+            "setInterval(() => {}, 1_000);\n",
+          );
+        }
+        const pendingState = {
+          protocol: SERVICE_LAUNCHER_PROTOCOL,
+          activeVersion: "1.0.0",
+          update: {
+            id: "u-clone-cancel",
+            fromVersion: "1.0.0",
+            targetVersion: "1.1.0",
+            dbPath: databasePath,
+            status: "pending" as const,
+          },
+        };
+        yield* Effect.promise(() => writeServiceState(statePath, pendingState));
+        cpExecHandler.current = (argv) => {
+          const dest = argv.at(-1);
+          if (dest !== undefined) NodeFS.writeFileSync(dest, "probe");
+          probeStarted.resolve();
+          return "setInterval(() => {}, 1_000);";
+        };
+        const launcher = new Launcher(root, pendingState, {
+          cloneProbeTimeoutMs: 30_000,
+          backupSpaceProbe: { readFreeBytes: () => Promise.resolve(2 * 1024 ** 3) },
+        });
+        const running = launcher.run();
+        yield* Effect.promise(() => probeStarted.promise);
+        yield* Effect.promise(() => launcher.stop("SIGTERM"));
+        yield* Effect.promise(() => running);
+
+        assert.deepEqual(yield* fs.readDirectory(backupRoot), []);
+        assert.deepEqual(yield* Effect.promise(() => readServiceState(statePath)), pendingState);
       }),
   );
 

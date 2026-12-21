@@ -47,8 +47,9 @@ helper dies or times out) fails the update with a `db-pin-*` reason and restarts
 the old version instead of copying it. The installed `t3` is a single executable
 that hands Node flags to the app, so the helper runs as its hidden `__wal-pin`
 subcommand (`t3code/no-node-flags-for-exec-path` refuses the flags form). A
-database that is not in WAL mode is copied: SQLite's main file, WAL, and
-shared-memory file. Either way trial migrations are reversible without down
+database that is not in WAL mode is cloned or copied (SQLite's main file, WAL, and
+shared-memory file); when only clone headroom fits, a failed clone rechecks full-copy
+capacity before falling back to a full copy. Either way trial migrations are reversible without down
 migrations. The snapshot is
 made once per update and survives launcher restarts; replacing it during a retry
 could capture changes from the failed trial. A pin dies with the launcher, so a
@@ -167,7 +168,8 @@ pre-install failure (such as a failed backup space check, a failed WAL pin, a bl
 or a failed launcher snapshot) records a pre-install failure receipt without draining, then holds
 that target in `runtime/automatic-update.json` (`preInstallHold`, recording one hold receipt with
 `hold.reason`) until a newer target version is due, the running build changes, the database
-shrinks, or free disk space recovers. Manual updates can be started at any time.
+shrinks, or backup disk space recovers (including becoming measurable again after an inaccessible
+mount). Manual updates can be started at any time.
 
 On a Linux boot service, the update also reboots the machine when the OS asks for one
 (`/var/run/reboot-required`), through the root helper agent-config's `setup-linux-server.sh reboot`

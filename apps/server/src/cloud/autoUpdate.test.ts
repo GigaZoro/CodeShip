@@ -282,6 +282,11 @@ interface HarnessOptions {
     readonly reason: string;
     readonly neededFreeBytes?: number;
   };
+  readonly initialCondition?: {
+    readonly build?: string;
+    readonly dbSizeBytes?: number | null;
+    readonly freeBytes?: number | null;
+  };
 }
 
 const makeHarness = Effect.fn("test.make_auto_update_harness")(function* (
@@ -314,10 +319,20 @@ const makeHarness = Effect.fn("test.make_auto_update_harness")(function* (
   const preInstallFailure = yield* Ref.make(options.preInstallFailure);
   const activateFailure = yield* Ref.make(options.activateFailure);
   const holdReceiptWrites = yield* Ref.make(0);
-  const condition = yield* Ref.make({
-    build: "build-1",
-    dbSizeBytes: 16 * 1024 ** 3,
-    freeBytes: 8 * 1024 ** 3,
+  const condition = yield* Ref.make<{
+    readonly build: string;
+    readonly dbSizeBytes: number | null;
+    readonly freeBytes: number | null;
+  }>({
+    build: options.initialCondition?.build ?? "build-1",
+    dbSizeBytes:
+      options.initialCondition !== undefined && "dbSizeBytes" in options.initialCondition
+        ? (options.initialCondition.dbSizeBytes ?? null)
+        : 16 * 1024 ** 3,
+    freeBytes:
+      options.initialCondition !== undefined && "freeBytes" in options.initialCondition
+        ? (options.initialCondition.freeBytes ?? null)
+        : 8 * 1024 ** 3,
   });
   const settings = yield* Ref.make({
     ...DEFAULT_SERVER_SETTINGS,
@@ -1719,6 +1734,78 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layerMac))(
           yield* TestClock.adjust(AutoUpdate.AUTO_UPDATE_CHECK_INTERVAL);
           yield* harness.auto.check();
           expect(harness.events).toEqual([`update ${NEWER}`, `handoff ${NEWER}`]);
+        }),
+    );
+
+    it.effect(
+      "rechecks a held release when an inaccessible backup volume becomes measurable again and persists a fresh hold if it still fails",
+      () =>
+        Effect.gen(function* () {
+          const initialReason =
+            "Database backup precondition failed (db-backup-failed): could not verify that the database backup can be created before updating. The server was not stopped.";
+          const pinReason =
+            "Database backup precondition failed (db-pin-failed): the SQLite WAL could not be pinned before updating. The server was not stopped.";
+          const harness = yield* makeHarness({
+            realReceipts: true,
+            initialCondition: { freeBytes: null, dbSizeBytes: null },
+            preInstallFailure: {
+              code: "db-backup-failed",
+              reason: initialReason,
+            },
+          });
+
+          // Check 1: backup directory and DB are inaccessible (null), holds without draining.
+          yield* harness.auto.check();
+          expect(harness.prepareEvents).toEqual([{ version: NEWER, draining: false }]);
+          expect(yield* harness.draining).toBe(false);
+
+          // Check 2: backup directory remains inaccessible (null), hold stays active.
+          yield* TestClock.adjust(AutoUpdate.AUTO_UPDATE_CHECK_INTERVAL);
+          yield* harness.auto.check();
+          expect(harness.prepareEvents).toHaveLength(1);
+          const whileUnmounted = yield* harness.receipts.list({ limit: 10 });
+          expect(whileUnmounted).toHaveLength(2);
+          expect(whileUnmounted[0]).toMatchObject({
+            targetVersion: NEWER,
+            hold: { reason: initialReason },
+          });
+
+          // Check 3: freeBytes transitions from null to measurable (even 1 KiB), triggering a non-draining retry; a new failure persists a fresh hold.
+          yield* Ref.update(harness.condition, (prev) => ({
+            ...prev,
+            freeBytes: 1_024,
+          }));
+          yield* Ref.set(harness.preInstallFailure, {
+            code: "db-pin-failed",
+            reason: pinReason,
+          });
+          yield* TestClock.adjust(AutoUpdate.AUTO_UPDATE_CHECK_INTERVAL);
+          yield* harness.auto.check();
+          expect(harness.prepareEvents).toEqual([
+            { version: NEWER, draining: false },
+            { version: NEWER, draining: false },
+          ]);
+          expect(yield* harness.draining).toBe(false);
+
+          // Check 4: unchanged measurable freeBytes (1 KiB) and null dbSizeBytes now hold the new db-pin-failed failure without retrying.
+          yield* TestClock.adjust(AutoUpdate.AUTO_UPDATE_CHECK_INTERVAL);
+          yield* harness.auto.check();
+          expect(harness.prepareEvents).toHaveLength(2);
+          const afterFreshHold = yield* harness.receipts.list({ limit: 10 });
+          expect(afterFreshHold[0]).toMatchObject({
+            targetVersion: NEWER,
+            hold: { reason: pinReason },
+          });
+
+          // Check 5: dbSizeBytes transitions from null to measurable and precondition succeeds, handing off cleanly.
+          yield* Ref.update(harness.condition, (prev) => ({
+            ...prev,
+            dbSizeBytes: 16 * 1024 ** 3,
+          }));
+          yield* Ref.set(harness.preInstallFailure, undefined);
+          yield* TestClock.adjust(AutoUpdate.AUTO_UPDATE_CHECK_INTERVAL);
+          yield* harness.auto.check();
+          expect(harness.events.at(-1)).toBe(`handoff ${NEWER}`);
         }),
     );
 

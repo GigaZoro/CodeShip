@@ -104,17 +104,20 @@ function hasRelevantConditionChange(input: {
   if (input.current.build !== input.hold.condition.build) {
     return true;
   }
-  if (
-    input.current.dbSizeBytes !== null &&
-    input.hold.condition.dbSizeBytes !== null &&
-    input.current.dbSizeBytes < input.hold.condition.dbSizeBytes
-  ) {
-    return true;
+  if (input.current.dbSizeBytes !== null) {
+    if (input.hold.condition.dbSizeBytes === null) {
+      return true;
+    }
+    if (input.current.dbSizeBytes < input.hold.condition.dbSizeBytes) {
+      return true;
+    }
   }
   if (input.current.freeBytes !== null) {
     if (input.hold.neededFreeBytes !== undefined) {
       if (input.current.freeBytes >= input.hold.neededFreeBytes) return true;
-    } else if (input.hold.condition.freeBytes !== null) {
+    } else if (input.hold.condition.freeBytes === null) {
+      return true;
+    } else {
       const threshold = Math.max(
         MIN_FREE_SPACE_RECOVERY_BYTES,
         Math.min(

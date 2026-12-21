@@ -435,17 +435,105 @@ async function syncDirectory(directory: string): Promise<void> {
   }
 }
 
-function runCp(args: ReadonlyArray<string>, signal?: AbortSignal): Promise<boolean> {
+const BACKUP_CLONE_PROBE_TIMEOUT_MS = 10_000;
+
+function runCp(
+  args: ReadonlyArray<string>,
+  options?: {
+    readonly signal?: AbortSignal | undefined;
+    readonly timeoutMs?: number | undefined;
+  },
+): Promise<{ readonly ok: boolean; readonly timedOut: boolean }> {
   return new Promise((resolve) => {
-    NodeChildProcess.execFile("cp", args, { signal }, (error) => resolve(error === null));
+    if (options?.signal?.aborted) {
+      resolve({ ok: false, timedOut: false });
+      return;
+    }
+    NodeChildProcess.execFile(
+      "cp",
+      args,
+      {
+        signal: options?.signal,
+        ...(options?.timeoutMs === undefined
+          ? {}
+          : { timeout: options.timeoutMs, killSignal: "SIGKILL" as const }),
+      },
+      (error) => {
+        const timedOut =
+          error !== null &&
+          ((error as NodeJS.ErrnoException & { killed?: boolean }).killed === true ||
+            (error as NodeJS.ErrnoException).code === "ETIMEDOUT") &&
+          !options?.signal?.aborted;
+        resolve({ ok: error === null, timedOut });
+      },
+    );
   });
+}
+
+async function darwinCanCloneFiles(
+  sources: ReadonlyArray<NodeFS.Stats>,
+  targetDirectory: string,
+): Promise<boolean> {
+  const [directoryStat, targetFs, systemFs] = await Promise.all([
+    NodeFSP.stat(targetDirectory),
+    NodeFSP.statfs(targetDirectory),
+    NodeFSP.statfs("/"),
+  ]);
+  if (targetFs.type !== systemFs.type) return false;
+  return sources.every(
+    (source) => source.isFile() && source.dev === directoryStat.dev && source.nlink === 1,
+  );
+}
+
+async function tryCloneDatabaseFile(
+  source: string,
+  destination: string,
+  options?: {
+    readonly signal?: AbortSignal | undefined;
+    readonly timeoutMs?: number | undefined;
+  },
+): Promise<boolean> {
+  options?.signal?.throwIfAborted();
+  // oxlint-disable-next-line t3code/no-global-process-runtime -- Standalone launcher has no Effect runtime.
+  const platform = process.platform;
+  if (platform === "darwin") {
+    const destStat = await NodeFSP.stat(destination).catch(() => undefined);
+    if ((destStat?.nlink ?? 1) > 1) return false;
+    const sourceStat = await NodeFSP.lstat(source);
+    if (!(await darwinCanCloneFiles([sourceStat], NodePath.dirname(destination)))) return false;
+  } else if (platform !== "linux") {
+    return false;
+  }
+  const args =
+    platform === "darwin" ? ["-c", source, destination] : ["--reflink=always", source, destination];
+  const timeoutMs = options?.timeoutMs ?? BACKUP_CLONE_PROBE_TIMEOUT_MS;
+  const result = await runCp(args, { signal: options?.signal, timeoutMs });
+  if (options?.signal?.aborted) {
+    await NodeFSP.rm(destination, { force: true }).catch(() => undefined);
+    options.signal.throwIfAborted();
+  }
+  if (result.timedOut) {
+    await NodeFSP.rm(destination, { force: true }).catch(() => undefined);
+    throw new DatabaseSnapshotError(
+      "db-backup-failed",
+      `Timed out cloning the database snapshot after ${timeoutMs} ms.`,
+    );
+  }
+  if (!result.ok) {
+    await NodeFSP.rm(destination, { force: true }).catch(() => undefined);
+    return false;
+  }
+  return true;
 }
 
 // macOS fs.copyFile clone flags fall back to full copies.
 async function copyDatabaseFile(
   source: string,
   destination: string,
-  signal?: AbortSignal,
+  options?: {
+    readonly signal?: AbortSignal | undefined;
+    readonly timeoutMs?: number | undefined;
+  },
 ): Promise<void> {
   // oxlint-disable-next-line t3code/no-global-process-runtime -- Standalone launcher has no Effect runtime.
   const platform = process.platform;
@@ -459,8 +547,14 @@ async function copyDatabaseFile(
       : platform === "linux"
         ? ["--reflink=auto", source, destination]
         : undefined;
-  if (args !== undefined && (await runCp(args, signal))) return;
-  signal?.throwIfAborted();
+  if (args !== undefined) {
+    const result = await runCp(args, {
+      signal: options?.signal,
+      timeoutMs: options?.timeoutMs ?? BACKUP_CLONE_PROBE_TIMEOUT_MS,
+    });
+    if (result.ok) return;
+  }
+  options?.signal?.throwIfAborted();
   await NodeFSP.copyFile(source, destination);
 }
 
@@ -482,27 +576,48 @@ async function statDatabaseFiles(dbPath: string): Promise<ReadonlyArray<NodeFS.S
 }
 
 // cp -c silently copies across volumes; require one device matching the APFS system volume's filesystem type.
-async function backupCanClone(dbPath: string, backupRoot: string): Promise<boolean> {
+async function backupCanClone(
+  dbPath: string,
+  backupRoot: string,
+  options?: {
+    readonly signal?: AbortSignal | undefined;
+    readonly timeoutMs?: number | undefined;
+  },
+): Promise<boolean> {
+  options?.signal?.throwIfAborted();
   // oxlint-disable-next-line t3code/no-global-process-runtime -- Standalone launcher has no Effect runtime.
   const platform = process.platform;
   if (platform === "darwin") {
-    const [backupDirectory, backupFs, systemFs] = await Promise.all([
-      NodeFSP.stat(backupRoot),
-      NodeFSP.statfs(backupRoot),
-      NodeFSP.statfs("/"),
-    ]);
-    if (backupFs.type !== systemFs.type) return false;
-    return (await statDatabaseFiles(dbPath)).every(
-      (source) => source.dev === backupDirectory.dev && source.nlink === 1,
-    );
+    const sources: Array<NodeFS.Stats> = [];
+    for (const suffix of DB_FILE_SUFFIXES) {
+      const stat = await NodeFSP.lstat(`${dbPath}${suffix}`).catch((cause: unknown) => {
+        if (suffix !== "" && (cause as NodeJS.ErrnoException).code === "ENOENT") return undefined;
+        throw cause;
+      });
+      if (stat !== undefined) sources.push(stat);
+    }
+    return darwinCanCloneFiles(sources, backupRoot);
   }
   if (platform !== "linux") return false;
+  const timeoutMs = options?.timeoutMs ?? BACKUP_CLONE_PROBE_TIMEOUT_MS;
   const probe = NodePath.join(backupRoot, `.clone-probe-${NodeCrypto.randomUUID()}`);
   try {
     for (const suffix of DB_FILE_SUFFIXES) {
+      options?.signal?.throwIfAborted();
       const source = `${dbPath}${suffix}`;
       if (suffix !== "" && !(await pathExists(source))) continue;
-      if (!(await runCp(["--reflink=always", source, `${probe}${suffix}`]))) return false;
+      const result = await runCp(["--reflink=always", source, `${probe}${suffix}`], {
+        signal: options?.signal,
+        timeoutMs,
+      });
+      options?.signal?.throwIfAborted();
+      if (result.timedOut) {
+        throw new DatabaseSnapshotError(
+          "db-backup-failed",
+          `Timed out probing reflink clone support after ${timeoutMs} ms.`,
+        );
+      }
+      if (!result.ok) return false;
     }
     return true;
   } finally {
@@ -580,41 +695,62 @@ export function publicDatabaseBackupFailureReason(code: ServerPreInstallFailureC
 
 const databaseBackupRoot = (baseDir: string) => NodePath.join(baseDir, "runtime", "db-backup");
 
+type DatabaseSnapshotStrategy = "wal-pin" | "clone-only" | "full-copy";
+
 type BackupSpaceCheckOutcome =
   | { readonly status: "blocked"; readonly reason: string; readonly neededFreeBytes: number }
-  | { readonly status: "ok"; readonly copyCapacityVerified: boolean };
+  | { readonly status: "ok"; readonly strategy: DatabaseSnapshotStrategy };
 
 async function databaseBackupSpaceBlocker(
   baseDir: string,
   dbPath: string,
   probe: Partial<BackupSpaceProbe> = {},
+  options?: {
+    readonly signal?: AbortSignal | undefined;
+    readonly headerInspectTimeoutMs?: number | undefined;
+    readonly cloneProbeTimeoutMs?: number | undefined;
+    readonly knownWal?: boolean | undefined;
+    readonly cleanAbandonedStaging?: boolean | undefined;
+  },
 ): Promise<BackupSpaceCheckOutcome> {
+  options?.signal?.throwIfAborted();
   const readFreeBytes = probe.readFreeBytes ?? filesystemBackupSpaceProbe.readFreeBytes;
   const backupRoot = databaseBackupRoot(baseDir);
   await NodeFSP.mkdir(backupRoot, { recursive: true, mode: 0o700 });
   if (await isNoCopyOnWrite(dbPath)) await markNoCopyOnWrite(backupRoot);
-  await removeAbandonedBackupCopies(backupRoot);
+  if (options?.cleanAbandonedStaging !== false) {
+    await removeAbandonedBackupCopies(backupRoot);
+  }
   const [files, free] = await Promise.all([statDatabaseFiles(dbPath), readFreeBytes(backupRoot)]);
   const size = files.reduce((total, file) => total + file.size, 0);
   const fullCopyBytes = size * 1.05;
-  if (free >= fullCopyBytes) return { status: "ok", copyCapacityVerified: true };
+  if (free >= fullCopyBytes) return { status: "ok", strategy: "full-copy" };
   const clonedBytes = Math.max(
     CLONED_BACKUP_MIN_HEADROOM_BYTES,
     size * CLONED_BACKUP_HEADROOM_FRACTION,
   );
   let avoids: boolean;
-  let copyCapacityVerified: boolean;
+  let strategy: DatabaseSnapshotStrategy;
   if (probe.avoidsFullCopy !== undefined) {
     avoids = await probe.avoidsFullCopy(dbPath, backupRoot);
-    copyCapacityVerified = !avoids;
+    strategy = options?.knownWal === true ? "wal-pin" : "clone-only";
   } else {
-    const wal = await inspectWalDatabaseHeader(dbPath);
-    const canClone = wal ? false : await backupCanClone(dbPath, backupRoot);
+    const wal =
+      options?.knownWal ??
+      (await inspectWalDatabaseHeader(dbPath, options?.signal, options?.headerInspectTimeoutMs));
+    const canClone = wal
+      ? false
+      : await backupCanClone(dbPath, backupRoot, {
+          signal: options?.signal,
+          timeoutMs: options?.cloneProbeTimeoutMs,
+        });
     avoids = wal || canClone;
-    copyCapacityVerified = !wal;
+    strategy = wal ? "wal-pin" : "clone-only";
   }
   const needed = avoids ? clonedBytes : fullCopyBytes;
-  if (free >= needed) return { status: "ok", copyCapacityVerified };
+  if (free >= needed) {
+    return { status: "ok", strategy: avoids ? strategy : "full-copy" };
+  }
   const gb = (bytes: number) => (bytes / GIB).toFixed(1);
   return {
     status: "blocked",
@@ -646,6 +782,7 @@ export async function checkDatabaseBackupPrecondition(
     readonly walPinWaitMs?: number;
     readonly walPinStartTimeoutMs?: number;
     readonly walPinHeaderInspectTimeoutMs?: number;
+    readonly cloneProbeTimeoutMs?: number;
   } = {},
 ): Promise<DatabaseBackupPreconditionFailure | undefined> {
   let wal = false;
@@ -662,9 +799,18 @@ export async function checkDatabaseBackupPrecondition(
         : {
             ...options.backupSpaceProbe,
             avoidsFullCopy: async (targetDbPath, backupRoot) =>
-              wal || (await backupCanClone(targetDbPath, backupRoot)),
+              wal ||
+              (await backupCanClone(targetDbPath, backupRoot, {
+                signal: options.signal,
+                timeoutMs: options.cloneProbeTimeoutMs,
+              })),
           };
-    const spaceCheck = await databaseBackupSpaceBlocker(baseDir, dbPath, spaceProbe);
+    const spaceCheck = await databaseBackupSpaceBlocker(baseDir, dbPath, spaceProbe, {
+      signal: options.signal,
+      headerInspectTimeoutMs: options.walPinHeaderInspectTimeoutMs,
+      cloneProbeTimeoutMs: options.cloneProbeTimeoutMs,
+      knownWal: wal,
+    });
     if (spaceCheck.status === "blocked") {
       return {
         code: "db-backup-space",
@@ -1077,8 +1223,9 @@ async function backupDatabaseOnce(
     readonly pinWaitMs: number;
     readonly pinStartTimeoutMs?: number;
     readonly headerInspectTimeoutMs?: number;
+    readonly cloneProbeTimeoutMs?: number;
     readonly backupSpaceProbe?: Partial<BackupSpaceProbe>;
-    readonly copyCapacityVerified?: boolean;
+    readonly approvedStrategy?: DatabaseSnapshotStrategy;
   },
 ): Promise<"not-needed" | "kept" | "pinned" | "copied"> {
   const { signal } = options;
@@ -1097,16 +1244,35 @@ async function backupDatabaseOnce(
     signal,
     options.headerInspectTimeoutMs,
   );
-  if (!pinned && options.copyCapacityVerified !== true) {
-    const copySpace = await databaseBackupSpaceBlocker(baseDir, pending.dbPath, {
-      ...options.backupSpaceProbe,
-      avoidsFullCopy:
-        options.backupSpaceProbe?.avoidsFullCopy ??
-        ((targetDbPath, backupRoot) => backupCanClone(targetDbPath, backupRoot)),
-    });
+  let copyStrategy: "clone-only" | "full-copy" | undefined =
+    options.approvedStrategy === "full-copy" || options.approvedStrategy === "clone-only"
+      ? options.approvedStrategy
+      : undefined;
+  if (!pinned && copyStrategy === undefined) {
+    const copySpace = await databaseBackupSpaceBlocker(
+      baseDir,
+      pending.dbPath,
+      {
+        ...options.backupSpaceProbe,
+        avoidsFullCopy:
+          options.backupSpaceProbe?.avoidsFullCopy ??
+          ((targetDbPath, backupRoot) =>
+            backupCanClone(targetDbPath, backupRoot, {
+              signal,
+              timeoutMs: options.cloneProbeTimeoutMs,
+            })),
+      },
+      {
+        signal,
+        headerInspectTimeoutMs: options.headerInspectTimeoutMs,
+        cloneProbeTimeoutMs: options.cloneProbeTimeoutMs,
+        knownWal: false,
+      },
+    );
     if (copySpace.status === "blocked") {
       throw new DatabaseSnapshotError("db-backup-space", copySpace.reason);
     }
+    copyStrategy = copySpace.strategy === "full-copy" ? "full-copy" : "clone-only";
   }
 
   const stagingDir = `${backupDir}.staging`;
@@ -1130,7 +1296,38 @@ async function backupDatabaseOnce(
         const source = `${pending.dbPath}${suffix}`;
         if (suffix !== "" && !(await pathExists(source))) continue;
         const destination = databaseBackupFile(stagingDir, suffix);
-        await copyDatabaseFile(source, destination, signal);
+        if (copyStrategy === "clone-only") {
+          const cloned = await tryCloneDatabaseFile(source, destination, {
+            signal,
+            timeoutMs: options.cloneProbeTimeoutMs,
+          });
+          if (!cloned) {
+            const fullCopySpace = await databaseBackupSpaceBlocker(
+              baseDir,
+              pending.dbPath,
+              {
+                ...options.backupSpaceProbe,
+                avoidsFullCopy: () => Promise.resolve(false),
+              },
+              {
+                signal,
+                knownWal: false,
+                cleanAbandonedStaging: false,
+              },
+            );
+            if (fullCopySpace.status === "blocked") {
+              throw new DatabaseSnapshotError("db-backup-space", fullCopySpace.reason);
+            }
+            copyStrategy = "full-copy";
+            signal.throwIfAborted();
+            await NodeFSP.copyFile(source, destination);
+          }
+        } else {
+          await copyDatabaseFile(source, destination, {
+            signal,
+            timeoutMs: options.cloneProbeTimeoutMs,
+          });
+        }
         await syncFile(destination);
       }
     }
@@ -1485,7 +1682,10 @@ export class Launcher {
   readonly #walPinWaitMs: number;
   readonly #walPinStartTimeoutMs: number;
   readonly #walPinHeaderInspectTimeoutMs: number;
-  #copyCapacityVerifiedUpdateId: string | undefined;
+  readonly #cloneProbeTimeoutMs: number;
+  #approvedSnapshot:
+    | { readonly updateId: string; readonly strategy: DatabaseSnapshotStrategy }
+    | undefined;
 
   constructor(
     baseDir: string,
@@ -1505,6 +1705,7 @@ export class Launcher {
       readonly walPinWaitMs?: number;
       readonly walPinStartTimeoutMs?: number;
       readonly walPinHeaderInspectTimeoutMs?: number;
+      readonly cloneProbeTimeoutMs?: number;
     } = {},
   ) {
     this.#launcherVersion =
@@ -1527,6 +1728,7 @@ export class Launcher {
     this.#walPinStartTimeoutMs = options.walPinStartTimeoutMs ?? WAL_PIN_START_TIMEOUT_MS;
     this.#walPinHeaderInspectTimeoutMs =
       options.walPinHeaderInspectTimeoutMs ?? WAL_PIN_HEADER_INSPECT_TIMEOUT_MS;
+    this.#cloneProbeTimeoutMs = options.cloneProbeTimeoutMs ?? BACKUP_CLONE_PROBE_TIMEOUT_MS;
     this.#statePath = NodePath.join(baseDir, "runtime", SERVICE_STATE_FILE);
     this.#state = state;
   }
@@ -1797,10 +1999,13 @@ export class Launcher {
         pinWaitMs: this.#walPinWaitMs,
         pinStartTimeoutMs: this.#walPinStartTimeoutMs,
         headerInspectTimeoutMs: this.#walPinHeaderInspectTimeoutMs,
+        cloneProbeTimeoutMs: this.#cloneProbeTimeoutMs,
         ...(this.#backupSpaceProbe === undefined
           ? {}
           : { backupSpaceProbe: this.#backupSpaceProbe }),
-        copyCapacityVerified: this.#copyCapacityVerifiedUpdateId === pending.id,
+        ...(this.#approvedSnapshot?.updateId === pending.id
+          ? { approvedStrategy: this.#approvedSnapshot.strategy }
+          : {}),
       });
       this.#log(
         `[service-launcher] Database snapshot for update ${pending.id}: ${snapshot} in ${seconds()} s.\n`,
@@ -1989,13 +2194,18 @@ export class Launcher {
           readonly neededFreeBytes?: number;
         }
       | undefined;
-    let copyCapacityVerified = !snapshotsDatabase;
+    let approvedStrategy: DatabaseSnapshotStrategy | undefined;
     if (snapshotsDatabase) {
       try {
         const spaceCheck = await databaseBackupSpaceBlocker(
           this.#baseDir,
           message.dbPath,
           this.#backupSpaceProbe,
+          {
+            signal: this.#stopSignal.signal,
+            headerInspectTimeoutMs: this.#walPinHeaderInspectTimeoutMs,
+            cloneProbeTimeoutMs: this.#cloneProbeTimeoutMs,
+          },
         );
         if (spaceCheck.status === "blocked") {
           backupRejection = {
@@ -2004,9 +2214,10 @@ export class Launcher {
             neededFreeBytes: spaceCheck.neededFreeBytes,
           };
         } else {
-          copyCapacityVerified = spaceCheck.copyCapacityVerified;
+          approvedStrategy = spaceCheck.strategy;
         }
       } catch (error) {
+        if (this.#stopRequested) return;
         const detail = error instanceof Error ? error.message : String(error);
         backupRejection = {
           code: "db-backup-failed",
@@ -2033,7 +2244,10 @@ export class Launcher {
       ...(snapshotsDatabase ? {} : { migratesDatabase: false }),
       status: "pending",
     };
-    this.#copyCapacityVerifiedUpdateId = copyCapacityVerified ? pending.id : undefined;
+    this.#approvedSnapshot =
+      approvedStrategy === undefined
+        ? undefined
+        : { updateId: pending.id, strategy: approvedStrategy };
     const next: ServiceState = { ...this.#state, update: pending };
     try {
       await this.#selectState(next);
