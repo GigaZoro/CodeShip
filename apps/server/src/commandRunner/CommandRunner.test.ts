@@ -3903,6 +3903,58 @@ it.layer(layerTest, { excludeTestServices: true })("a command run apart from its
       }),
     );
 
+    it.effect.skipIf(!holdsGroups)(
+      "names what runs as another user in the group of a command that exited",
+      () =>
+        Effect.gen(function* () {
+          const chat = yield* liveChat("command-exit-foreign-member");
+          NodeFS.writeFileSync(NodePath.join(chat.workspace, "member.cjs"), IGNORES_SIGTERM_SCRIPT);
+          const pidFile = NodePath.join(chat.workspace, "member.pid");
+          const memberReady = awaitFile(pidFile);
+          const started = yield* withServer((runner) =>
+            runner.run(
+              callerOf(chat.threadId),
+              keyed({ command: `'${process.execPath}' member.cjs & ${WAIT_FOR_GO}` }),
+            ),
+          );
+          yield* memberReady;
+          const member = Number(NodeFS.readFileSync(pidFile, "utf8"));
+          const memberStart = posixStartOf(member);
+          assert.isDefined(memberStart);
+          yield* Effect.addFinalizer(() =>
+            Effect.sync(() => {
+              // still runs here: ps lists the member's pid with the start it had.
+              if (posixStartOf(member) === memberStart) process.kill(member, "SIGKILL");
+            }),
+          );
+          const group = (yield* commandRow(started.taskId))!.pid!;
+          // As for a process of another user left alone in the group: the group's signal, which
+          // only the stop sends, reaches no member, and the member refuses its own.
+          const kill = process.kill.bind(process);
+          const refused = vi.spyOn(process, "kill").mockImplementation((pid, signal) => {
+            if (pid !== member && pid !== -group) return kill(pid, signal);
+            throw Object.assign(new Error(`kill EPERM ${pid}`), { code: "EPERM" });
+          });
+          yield* Effect.addFinalizer(() => Effect.sync(() => refused.mockRestore()));
+          const reported = yield* Deferred.make<void>();
+          yield* withServer(() =>
+            Effect.sync(() => NodeFS.writeFileSync(NodePath.join(chat.workspace, "go"), "")).pipe(
+              Effect.andThen(Deferred.await(reported)),
+            ),
+          ).pipe(
+            Effect.provideService(
+              Statement.CurrentTransformer,
+              observeDelivery(started.taskId, reported, "reported_at"),
+            ),
+          );
+
+          assert.include(
+            (yield* taskOf(chat.threadId, started.taskId))?.result ?? "",
+            `process ${member} (runs as another user, which CodeShip may not signal)`,
+          );
+        }),
+    );
+
     it.effect("still reports a kill when the first delivery of its result fails", () =>
       Effect.gen(function* () {
         const chat = yield* liveChat("command-deadline-killed-redelivered");

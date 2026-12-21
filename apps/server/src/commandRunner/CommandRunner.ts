@@ -1411,10 +1411,11 @@ const make = Effect.gen(function* () {
       if (reached && group === "SIGKILL") killedAny = true;
       // A zombie keeps its group signalable, but nothing of it runs.
       const members =
-        reached && table !== undefined
+        ours && table !== undefined
           ? [...table.byPid.values()].filter((listed) => listed.pgid === row.pid && !listed.zombie)
           : [];
-      // The group's signal passes over a member it may not reach without an error.
+      // The group's signal passes over a member it may not reach without an error, and reads as an
+      // empty group once only such members are left, so each member is asked on its own.
       for (const member of members) if (!denied.has(member.pid)) yield* signalStray(member, 0);
       yield* persist;
       for (const stray of table === undefined
@@ -1425,6 +1426,7 @@ const make = Effect.gen(function* () {
         if (denied.has(stray.pid) || (ours && stray.pgid === row.pid)) continue;
         if ((yield* signalStray(stray, strays)) && strays === "SIGKILL") killedAny = true;
       }
+      // A group no signal reaches has nothing of ours left: a member the table still lists has ended.
       const groupRuns =
         reached && (table === undefined || members.some((member) => !denied.has(member.pid)));
       return groupRuns || [...followed.keys()].some((pid) => !denied.has(pid))
