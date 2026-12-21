@@ -301,8 +301,11 @@ declared panels enter the panel metrics. An undeclared brainstorm can appear as 
 Open workflows remain pending. Latency measures elapsed time from dispatch entry to an attributable
 native start with a provider-assigned turn ID. The expiry count covers completed turns whose native
 start is timed and whose dispatched profile matches the proposed route. Idle expiry and external
-consumption cannot be attributed to that turn. Unlinked requests and decisions outside the latest
-16,384 records cannot establish outcomes. Decisions with missing workspace funding evidence are
+consumption cannot be attributed to that turn. Routine event cleanup now preserves links to the
+surviving runs, workflow participants and accepted route changes for the latest 16,384 decisions.
+Purging a thread removes its links. Older links lost before this update cannot be reconstructed
+from command acceptance alone. Unlinked requests cannot establish outcomes.
+Decisions with missing workspace funding evidence are
 counted separately. Missing billing, quality, ownership and avoidability evidence stays unknown.
 
 Auto has no switch. When its routing misbehaves, record the affected request and release a fix, or

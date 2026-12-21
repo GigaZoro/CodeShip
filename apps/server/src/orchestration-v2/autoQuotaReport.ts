@@ -1,5 +1,4 @@
 import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
-import { ModelSelection } from "@t3tools/contracts/modelSelection";
 import {
   isOrchestrationV2TerminalRunStatus,
   type AutoRouteDecision,
@@ -18,6 +17,16 @@ import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
 import { attributableNativeTurn } from "./AutoQuotaHistory.ts";
+import {
+  boundRoute,
+  decodeSelection,
+  quotaLinkEvents,
+  rebindEvidence,
+  rebindKey,
+  subjectKey,
+  type QuotaLinkEvent,
+  type Rebind,
+} from "./AutoQuotaLinks.ts";
 import { quotaEvidenceKey, quotaRouteKey } from "./AutoQuotaShadow.ts";
 import { releasesWorkflowParticipant } from "./workflowRefusal.ts";
 
@@ -48,6 +57,9 @@ interface Outcome {
 
 interface Attempt {
   readonly run_id: string;
+  readonly thread_id: string;
+  readonly attempt_id: string;
+  readonly status: string;
   readonly ordinal: number;
   readonly reason: string | null;
   readonly account: string;
@@ -55,33 +67,52 @@ interface Attempt {
   readonly native_start: string | null;
   readonly timed_start: string | null;
   readonly refused: string | null;
-  readonly replacement: string | null;
 }
 
-const routeKey = (json: string | null) => quotaRouteKey(Option.getOrNull(decodeSelection(json)));
-
-function dispatchEvidence(sample: Sample, attempts: readonly Attempt[]) {
-  let expected = sample.actual_route;
+function dispatchEvidence(
+  sample: Sample,
+  attempts: readonly Attempt[],
+  rebinds: ReadonlyMap<string, Rebind>,
+) {
+  let expected = attempts[0] ? boundRoute(attempts[0].run_id, sample.actual_route) : null;
   let rebound = false;
   let ordinal = 0;
   for (const attempt of attempts) {
     if (++ordinal !== attempt.ordinal || !expected) break;
+    const next = attempts[ordinal];
+    const proof =
+      attempt.status === "superseded" && next?.ordinal === ordinal + 1
+        ? rebinds.get(
+            rebindKey(
+              attempt.thread_id,
+              attempt.run_id,
+              attempt.attempt_id,
+              attempt.account,
+              next.attempt_id,
+              next.account,
+            ),
+          )
+        : undefined;
     if (attempt.native_start !== null) {
-      if (attempt.refused !== null || (ordinal > 1 && attempt.reason !== "retry")) break;
-      const route = routeKey(attempt.dispatched);
+      if (proof || attempt.refused !== null || (ordinal > 1 && attempt.reason !== "retry")) break;
       const dispatched = Option.getOrNull(decodeSelection(attempt.dispatched));
+      const route = quotaRouteKey(dispatched);
       if (!route || dispatched?.instanceId !== attempt.account) break;
       return {
         kind: "started" as const,
         route,
-        matches: route === expected,
+        matches: boundRoute(attempt.run_id, route) === expected,
         rebound,
         timedStart: attempt.timed_start,
       };
     }
-    if (routeKey(attempt.refused) !== expected) break;
-    if (attempt.replacement === null) return { kind: "refused" as const };
-    expected = routeKey(attempt.replacement);
+    if (!proof) {
+      const refused = quotaRouteKey(Option.getOrNull(decodeSelection(attempt.refused)));
+      if (boundRoute(attempt.run_id, refused) === expected) return { kind: "refused" as const };
+      break;
+    }
+    if (proof.refused_key !== expected) break;
+    expected = proof.replacement_key;
     rebound = true;
   }
   return { kind: "unknown" as const };
@@ -101,7 +132,6 @@ export interface Participant {
   readonly in_flight: number;
 }
 
-const decodeSelection = Schema.decodeUnknownOption(Schema.fromJsonString(ModelSelection));
 const encodeIds = Schema.encodeSync(Schema.fromJsonString(Schema.Array(Schema.String)));
 const decodeRounds = Schema.decodeUnknownOption(Schema.fromJsonString(ProviderWorkflowRounds));
 
@@ -205,22 +235,72 @@ const readReport = Effect.fn("AutoQuotaShadow.report")(function* (sinceMs: numbe
     linked.add(request);
     keys.set(id, linked);
   };
+  const rebinds = new Map<string, Rebind>();
+  const remember = (proof: Rebind) => {
+    const prior = rebinds.get(proof.subject_key);
+    if (
+      prior &&
+      (prior.refused_key !== proof.refused_key || prior.replacement_key !== proof.replacement_key)
+    ) {
+      rebinds.set(proof.subject_key, {
+        subject_key: proof.subject_key,
+        refused_key: null,
+        replacement_key: null,
+      });
+    } else rebinds.set(proof.subject_key, proof);
+  };
+  const [retained] =
+    yield* sql`SELECT 1 FROM sqlite_master WHERE type='table' AND name='auto_quota_links'`;
+  if (retained && samples.length) {
+    const links = yield* sql<
+      Rebind & { readonly kind: "run" | "task" | "rebind"; readonly request_key: string }
+    >`
+      SELECT l.* FROM auto_quota_links l JOIN auto_quota_shadow s USING(request_key)
+      WHERE s.mode='canary' AND s.observed_ms >= ${sinceMs}`;
+    const archived = {
+      run: new Map<string, Set<Sample>>(),
+      task: new Map<string, Set<Sample>>(),
+    };
+    for (const row of links) {
+      if (row.kind === "rebind") remember(row);
+      else link(archived[row.kind], row.subject_key, requests.get(row.request_key)!);
+    }
+    for (const kind of ["run", "task"] as const) {
+      const unresolved = archived[kind];
+      const source =
+        kind === "run"
+          ? sql`SELECT thread_id, run_id AS id FROM orchestration_v2_projection_runs`
+          : sql`SELECT thread_id, subagent_id AS id FROM orchestration_v2_projection_subagents`;
+      let after = "";
+      while (unresolved.size) {
+        const page = yield* sql<{ readonly id: string; readonly thread_id: string }>`
+          ${source} WHERE id > ${after} ORDER BY id LIMIT 512`;
+        for (const row of page) {
+          const key = subjectKey(kind, row.thread_id, row.id);
+          const matched = unresolved.get(key);
+          if (!matched) continue;
+          for (const sample of matched) link(kind === "run" ? runs : tasks, row.id, sample);
+          unresolved.delete(key);
+          if (!unresolved.size) break;
+        }
+        if (page.length < 512) break;
+        after = page[page.length - 1]!.id;
+      }
+    }
+  }
   let cursor = samples.reduce((earliest, s) => Math.min(earliest, s.event_cursor), Infinity);
   while (Number.isFinite(cursor)) {
     // Keep request identifiers out of the journal. Only scan events committed after the first sampled decision.
-    const page = yield* sql<{
-      sequence: number;
-      command_id: string;
-      event_type: string;
-      subject: string | null;
-    }>`
-      SELECT sequence, command_id, event_type,
-        COALESCE(CASE event_type WHEN 'run.created' THEN json_extract(metadata_json,'$.runId') ELSE json_extract(metadata_json,'$.nodeId') END, json_extract(payload_json,'$.id')) AS subject
-      FROM orchestration_events WHERE application_event_version=2 AND aggregate_kind='thread' AND sequence > ${cursor} AND command_id IS NOT NULL
-        AND (event_type = 'run.created' OR (event_type = 'subagent.updated' AND json_extract(payload_json,'$.replacedByTaskId') IS NULL)) ORDER BY sequence LIMIT 512`;
+    const page =
+      yield* sql<QuotaLinkEvent>`${quotaLinkEvents(sql)} AND sequence > ${cursor} ORDER BY sequence LIMIT 512`;
     for (const e of page) {
+      if (e.event_type === "run.updated") {
+        const proof = rebindEvidence(e);
+        if (proof) remember(proof);
+        continue;
+      }
       const sample = requests.get(quotaEvidenceKey("request", e.command_id));
-      if (sample && e.sequence > sample.event_cursor && e.subject)
+      if (sample && e.sequence > sample.event_cursor && typeof e.subject === "string" && e.subject)
         link(e.event_type === "run.created" ? runs : tasks, e.subject, sample);
     }
     if (page.length < 512) break;
@@ -252,7 +332,7 @@ const readReport = Effect.fn("AutoQuotaShadow.report")(function* (sinceMs: numbe
   }
   const attempts = results.length
     ? yield* sql<Attempt>`
-      SELECT a.run_id, a.attempt_ordinal AS ordinal, a.provider_instance_id AS account,
+      SELECT a.run_id, a.thread_id, a.attempt_id, a.status, a.attempt_ordinal AS ordinal, a.provider_instance_id AS account,
         json_extract(a.payload_json,'$.reason') AS reason,
         CASE WHEN COUNT(p.provider_turn_id) > 0 THEN (
           SELECT json_extract(e.payload_json,'$.modelSelection')
@@ -271,28 +351,14 @@ const readReport = Effect.fn("AutoQuotaShadow.report")(function* (sinceMs: numbe
         CASE WHEN MIN(p.started_at) = MIN(CASE
           WHEN json_extract(p.payload_json,'$.nativeTurnRef.strength')='strong' THEN p.started_at END)
           THEN MIN(p.started_at) END AS timed_start,
-        COALESCE(json_extract(rebind.payload_json,'$.autoRouteRefusals[#-1].selection'),
-          CASE WHEN a.status='failed' AND r.status='failed'
+        CASE WHEN a.status='failed' AND r.status='failed'
             AND a.attempt_id=json_extract(r.payload_json,'$.activeAttemptId')
             AND a.provider_instance_id=json_extract(r.payload_json,'$.autoRouteRefusals[#-1].selection.instanceId')
-            THEN json_extract(r.payload_json,'$.autoRouteRefusals[#-1].selection') END) AS refused,
-        json_extract(rebind.payload_json,'$.autoRoute.selection') AS replacement
+            THEN json_extract(r.payload_json,'$.autoRouteRefusals[#-1].selection') END AS refused
       FROM orchestration_v2_projection_run_attempts a
       JOIN orchestration_v2_projection_runs r ON r.run_id=a.run_id AND r.thread_id=a.thread_id
       LEFT JOIN orchestration_v2_projection_provider_turns p ON p.run_attempt_id=a.attempt_id
         AND ${attributableNativeTurn(sql)}
-      LEFT JOIN orchestration_events rebind ON rebind.command_id='auto-refusal:'||a.attempt_id
-        AND rebind.application_event_version=2 AND rebind.aggregate_kind='thread'
-        AND rebind.stream_id=a.thread_id AND rebind.event_type='run.updated'
-        AND json_extract(rebind.payload_json,'$.id')=a.run_id AND a.status='superseded'
-        AND a.provider_instance_id=json_extract(rebind.payload_json,'$.autoRouteRefusals[#-1].selection.instanceId')
-        AND EXISTS (
-          SELECT 1 FROM orchestration_v2_projection_run_attempts next
-          WHERE next.attempt_id=json_extract(rebind.payload_json,'$.activeAttemptId')
-            AND next.thread_id=a.thread_id AND next.run_id=a.run_id
-            AND next.attempt_ordinal=a.attempt_ordinal+1
-            AND next.provider_instance_id=json_extract(rebind.payload_json,'$.autoRoute.selection.instanceId')
-        )
       WHERE a.run_id IN (SELECT value FROM json_each(${runIds}))
       GROUP BY a.attempt_id ORDER BY a.run_id, a.attempt_ordinal`
     : [];
@@ -300,7 +366,12 @@ const readReport = Effect.fn("AutoQuotaShadow.report")(function* (sinceMs: numbe
   const dispatches = new Map(
     [...outcomes].flatMap(([sample, rows]) =>
       rows.length === 1
-        ? [[sample, dispatchEvidence(sample, runAttempts.get(rows[0]!.run_id) ?? [])] as const]
+        ? [
+            [
+              sample,
+              dispatchEvidence(sample, runAttempts.get(rows[0]!.run_id) ?? [], rebinds),
+            ] as const,
+          ]
         : [],
     ),
   );

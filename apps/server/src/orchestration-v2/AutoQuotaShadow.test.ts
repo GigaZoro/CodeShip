@@ -36,6 +36,7 @@ import * as ProjectService from "../project/ProjectService.ts";
 import { ProviderInstanceRegistry } from "../provider/ProviderInstanceRegistry.ts";
 import * as AccountRouting from "./AccountRouting.ts";
 import * as AutoQuotaRouting from "./AutoQuotaRouting.ts";
+import * as ProjectionMaintenance from "./ProjectionMaintenance.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
 import { readQuotaRotationStarts } from "./AutoQuotaHistory.ts";
 import { runMigrations } from "../persistence/Migrations.ts";
@@ -77,9 +78,11 @@ const sample = {
 };
 
 const threadId = ThreadId.make("thread");
-const fixtureLayer = Layer.merge(EventStore.layer, ProjectionStore.layer).pipe(
-  Layer.provideMerge(NodeSqliteClient.layer({ filename: ":memory:" })),
-);
+const fixtureLayer = Layer.mergeAll(
+  EventStore.layer,
+  ProjectionStore.layer,
+  ProjectionMaintenance.layer,
+).pipe(Layer.provideMerge(NodeSqliteClient.layer({ filename: ":memory:" })));
 
 const makeFixture = Effect.fn("AutoQuotaShadow.testFixture")(function* () {
   const sql = yield* SqlClient.SqlClient;
@@ -271,6 +274,18 @@ const makeFixture = Effect.fn("AutoQuotaShadow.testFixture")(function* () {
   return { create, refuse, start };
 });
 
+const prune = Effect.gen(function* () {
+  const sql = yield* SqlClient.SqlClient;
+  const maintenance = yield* ProjectionMaintenance.ProjectionMaintenanceV2;
+  yield* sql`INSERT OR REPLACE INTO orchestration_v2_projection_metadata
+    (projection_name, schema_version, last_sequence, updated_at)
+    SELECT 'thread-projections', ${ProjectionStore.ORCHESTRATION_V2_PROJECTION_SCHEMA_VERSION},
+      MAX(sequence), 'today' FROM orchestration_events`;
+  yield* maintenance.pruneEventStore();
+  yield* TestClock.adjust("1 day");
+  expect((yield* maintenance.pruneEventStore()).deletedEventCount).toBeGreaterThan(0);
+});
+
 it.effect(
   "keeps the first pre-dispatch comparison and correlates actual run and workflow outcomes without storing identifying labels",
   () =>
@@ -450,7 +465,108 @@ it.effect(
         plannedVersusDispatched: { known: 1, acceptedRebinds: 1, mismatches: 0 },
         dispatchEvidence: { nativeStarts: 1, refusedBeforeSend: 1, unknown: 1 },
       });
+      const beforePrune = yield* readQuotaShadowReport(0);
+      yield* prune;
+      expect(yield* readQuotaShadowReport(0)).toEqual(beforePrune);
+      const links = yield* sql`SELECT * FROM auto_quota_links`;
+      expect(links.filter((row) => row.kind === "run")).toHaveLength(5);
+      expect(links.filter((row) => row.kind === "rebind")).toHaveLength(1);
+      expect(encode(links)).not.toMatch(
+        /private-|fallback|initial-auto|native-thread|replacement-rebound/,
+      );
+      yield* sql`DELETE FROM auto_quota_shadow`;
+      expect(yield* sql`SELECT * FROM auto_quota_links`).toEqual([]);
     }).pipe(Effect.provide(fixtureLayer)),
+);
+
+it.effect("matches a later route change to a pruned run only for the recorded attempts", () =>
+  Effect.gen(function* () {
+    yield* runMigrations();
+    const sql = yield* SqlClient.SqlClient;
+    const { create, refuse, start } = yield* makeFixture();
+    yield* recordQuotaShadow(sample);
+    const initial = yield* create(sample.requestId, "deferred", { autoRoute: proposed });
+    yield* create("unrelated", "head");
+    // Missing metadata must not prevent cleanup when the payload identifies the run.
+    yield* sql`UPDATE orchestration_events SET metadata_json='{broken' WHERE command_id=${sample.requestId}`;
+    yield* prune;
+    expect(yield* sql`SELECT kind FROM auto_quota_links`).toEqual([{ kind: "run" }]);
+    const changed = yield* refuse(initial, {
+      ...proposed,
+      selection: { ...selection, instanceId: ProviderInstanceId.make("fallback") },
+    });
+    yield* start(changed, atMs + 3000, { strength: "strong", attemptOrdinal: 2 });
+    const combined = yield* readQuotaShadowReport(0);
+    expect(combined.auto.plannedVersusDispatched).toEqual({
+      known: 1,
+      mismatches: 0,
+      acceptedRebinds: 1,
+    });
+    yield* TestClock.adjust("1 day");
+    yield* prune;
+    expect(yield* sql`SELECT kind FROM auto_quota_links WHERE kind='rebind'`).toHaveLength(1);
+    expect(yield* readQuotaShadowReport(0)).toEqual(combined);
+    yield* sql`UPDATE orchestration_v2_projection_run_attempts SET provider_instance_id='unrelated'
+      WHERE attempt_id=${initial.activeAttemptId}`;
+    expect((yield* readQuotaShadowReport(0)).auto.dispatchEvidence).toEqual({
+      nativeStarts: 0,
+      refusedBeforeSend: 0,
+      unknown: 1,
+    });
+  }).pipe(Effect.provide(fixtureLayer)),
+);
+
+it.effect("prunes delegated links atomically, preserves ambiguity and forgets purged threads", () =>
+  Effect.gen(function* () {
+    yield* runMigrations();
+    const sql = yield* SqlClient.SqlClient;
+    const maintenance = yield* ProjectionMaintenance.ProjectionMaintenanceV2;
+    const { create } = yield* makeFixture();
+    yield* recordQuotaShadow({ ...sample, workClass: "delegated", requestedRounds: 1 });
+    yield* create("unrelated", "parent");
+    const workflowParticipation = {
+      participant: "critic",
+      rounds: [{ id: "one", participants: [{ id: "critic" }] }],
+    };
+    yield* sql`INSERT INTO orchestration_v2_projection_subagents(
+      subagent_id,thread_id,run_id,parent_node_id,provider,driver,origin,status,updated_at,completion_delivery_state,payload_json)
+      VALUES ('critic-task','thread','parent','root','custom','custom','app_owned','completed','today','delivered',
+      ${encode({ workflowParticipation, modelSelection: selection })})`;
+    yield* sql`INSERT INTO orchestration_events (
+      event_id, aggregate_kind, stream_id, stream_version, event_type, command_id,
+      occurred_at, actor_kind, payload_json, metadata_json, application_event_version
+    ) VALUES ('task-event', 'thread', ${threadId},
+      (SELECT MAX(stream_version)+1 FROM orchestration_events WHERE stream_id=${threadId}),
+      'subagent.updated', ${sample.requestId}, '2026-11-26T08:00:00Z', 'server',
+      '{"id":"critic-task"}','{}',2)`;
+    yield* recordQuotaShadow({ ...sample, requestId: "multiple" });
+    yield* create("multiple", "first");
+    yield* create("multiple", "second");
+    yield* create("unrelated", "head");
+    const before = yield* readQuotaShadowReport(0);
+    expect(before.auto).toMatchObject({
+      ambiguousRunLinks: 1,
+      linkedRuns: 0,
+      panels: { requested: 1, full: 1 },
+    });
+    yield* sql`CREATE TRIGGER stop_delete BEFORE DELETE ON orchestration_events
+      WHEN OLD.event_id='task-event' BEGIN SELECT RAISE(ABORT,'interrupted prune'); END`;
+    yield* Effect.flip(prune);
+    expect(yield* sql`SELECT * FROM auto_quota_links`).toEqual([]);
+    expect(yield* readQuotaShadowReport(0)).toEqual(before);
+    yield* sql`DROP TRIGGER stop_delete`;
+    yield* maintenance.pruneEventStore();
+    expect(yield* sql`SELECT kind FROM auto_quota_links WHERE kind='task'`).toHaveLength(1);
+    expect(yield* readQuotaShadowReport(0)).toEqual(before);
+    yield* sql`UPDATE orchestration_v2_projection_threads SET deleted_at='today' WHERE thread_id=${threadId}`;
+    yield* maintenance.purgeDeletedThread(threadId);
+    expect(yield* sql`SELECT * FROM auto_quota_links`).toEqual([]);
+    expect((yield* readQuotaShadowReport(0)).auto).toMatchObject({
+      linkedRuns: 0,
+      ambiguousRunLinks: 0,
+      panels: { unknown: 1 },
+    });
+  }).pipe(Effect.provide(fixtureLayer)),
 );
 
 it.effect("persists a verified winner even when another account has no funding proof", () =>

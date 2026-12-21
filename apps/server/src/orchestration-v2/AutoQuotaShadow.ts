@@ -7,8 +7,10 @@ import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
 
-export const quotaEvidenceKey = (domain: "request" | "project" | "route", value: string) =>
-  NodeCrypto.createHash("sha256").update(domain).update("\0").update(value).digest("hex");
+export const quotaEvidenceKey = (
+  domain: "request" | "project" | "route" | "thread" | "run" | "task" | "rebind" | "bound-route",
+  value: string,
+) => NodeCrypto.createHash("sha256").update(domain).update("\0").update(value).digest("hex");
 
 export function quotaRouteKey(selection: ModelSelection | null): string | null {
   if (!selection) return null;

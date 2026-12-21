@@ -23,6 +23,8 @@ import {
   EVENT_LOG_PRUNED_THROUGH,
 } from "../persistence/OrchestrationEventStore.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
+import { retainQuotaLinks } from "./AutoQuotaLinks.ts";
+import { quotaEvidenceKey } from "./AutoQuotaShadow.ts";
 import { stripTurnItemPayloadColumns, turnItemPayloadSql } from "./TurnItemPayloadColumns.ts";
 import { projectTurnItemForWire } from "./WireProjection.ts";
 
@@ -312,9 +314,15 @@ export const layer: Layer.Layer<ProjectionMaintenanceV2, never, SqlClient.SqlCli
       let deleted = 0;
       let cursor = 0;
       while (cursor < throughSequence) {
-        const rows = yield* sql<{ readonly sequence: number; readonly prunable: number }>`
+        const rows = yield* sql<{
+          readonly sequence: number;
+          readonly prunable: number;
+          readonly may_link: number;
+        }>`
           SELECT
             event.sequence,
+            event.command_id IS NOT NULL AND (event.event_type IN ('run.created','subagent.updated')
+              OR event.command_id GLOB 'auto-refusal:*') AS may_link,
             CASE
               -- Codex usage history reads the selection a run attempt started with.
               WHEN event.event_type = 'run.updated'
@@ -363,6 +371,7 @@ export const layer: Layer.Layer<ProjectionMaintenanceV2, never, SqlClient.SqlCli
               }
               const obsolete = candidates.filter((sequence) => !referenced.has(sequence));
               if (obsolete.length === 0) return 0;
+              if (rows.some((row) => row.may_link)) yield* retainQuotaLinks(sql, obsolete);
               yield* sql`DELETE FROM orchestration_events WHERE sequence IN ${sql.in(obsolete)}`;
               return obsolete.length;
             }),
@@ -653,6 +662,7 @@ export const layer: Layer.Layer<ProjectionMaintenanceV2, never, SqlClient.SqlCli
               event_type = 'run.updated' AND json_extract(payload_json, '$.status') = 'running'
             )
         `;
+        yield* sql`DELETE FROM auto_quota_links WHERE thread_key=${quotaEvidenceKey("thread", threadId)}`;
         for (const table of DELETED_THREAD_CONTENT_TABLES) {
           yield* drain(sql`
             DELETE FROM ${sql(table)}
