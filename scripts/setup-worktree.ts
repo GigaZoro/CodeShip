@@ -11,11 +11,11 @@ import {
   processStartTimeCommand,
 } from "../packages/shared/src/processStartTime.ts";
 import {
+  createInstallFailureClassifier,
   hasSetupEntry,
   INSTALL_BUSY_RETRIES,
   installWorktreeDependencies,
   inspectWindowsInPlaceModules,
-  isBusyFileFailure,
   setupCheckout,
   setupStatus,
   windowsInstallInputsUnchanged,
@@ -258,15 +258,20 @@ const installOnce = async (cwd: string) => {
     env: { ...process.env, NO_GRAPHICS: "1", T3CODE_WORKTREE_PATH: cwd },
   });
   activeInstall = child;
+  const classifier = createInstallFailureClassifier();
   let output = "";
+  const streams: Array<ReturnType<typeof classifier.createStream>> = [];
   for (const [source, target] of [
     [child.stdout, process.stdout],
     [child.stderr, process.stderr],
   ] as const) {
     source.setEncoding("utf8");
+    const stream = classifier.createStream();
+    streams.push(stream);
     source.on("data", (chunk: string) => {
       target.write(chunk);
       output = (output + chunk).slice(-8_000);
+      stream.push(chunk);
     });
   }
   try {
@@ -275,7 +280,13 @@ const installOnce = async (cwd: string) => {
       child.once("close", resolve);
     });
     requireActive();
-    return status === 0 ? undefined : output.trimEnd().split("\n").slice(-30).join("\n");
+    for (const stream of streams) stream.flush();
+    return status === 0
+      ? undefined
+      : {
+          message: output.trimEnd().split("\n").slice(-30).join("\n"),
+          retryable: classifier.isBusyFileFailure(),
+        };
   } finally {
     activeInstall = undefined;
   }
@@ -285,7 +296,7 @@ const install = async (cwd: string) => {
   for (let reruns = 0; ; reruns++) {
     const failure = await installOnce(cwd);
     if (failure === undefined) return;
-    if (reruns === INSTALL_BUSY_RETRIES || !isBusyFileFailure(failure)) throw new Error(failure);
+    if (reruns === INSTALL_BUSY_RETRIES || !failure.retryable) throw new Error(failure.message);
     setupStep("Installing dependencies again after a file was in use");
   }
 };

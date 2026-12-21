@@ -3080,7 +3080,9 @@ describe("owned setup output", () => {
     "a hangup during install",
     "a busy install file",
     "a busy file during an in-place install",
+    "a busy install file before a long stack trace",
     "a busy install file on every attempt",
+    "a busy warning before a failed install",
     "a failed install",
   ] as const;
   const checkSetups = <E>(
@@ -3122,7 +3124,9 @@ describe("owned setup output", () => {
       "a reused setup owner pid",
       "a busy install file",
       "a busy file during an in-place install",
+      "a busy install file before a long stack trace",
       "a busy install file on every attempt",
+      "a busy warning before a failed install",
       "a failed install",
     ];
     describe.skipIf(isWindowsHost)("POSIX", () => {
@@ -3349,14 +3353,55 @@ fs.writeFileSync("node_modules/seen-inputs.json", JSON.stringify(Object.fromEntr
           const busyFile = isWindowsHost
             ? windowsBusyFile
             : "EBUSY: resource busy or locked, open 'node_modules/.pnpm/example/node_modules/example/index.js'";
-          const busyOnce = { text: busyFile, failures: 1, reruns: 1 };
-          const installFailures: Partial<Record<(typeof scenarios)[number], typeof busyOnce>> = {
+          const deepStackTail = [
+            ...Array.from(
+              { length: 40 },
+              (_, index) => `. postinstall:     at frame${index} (/proj/index.js:${index + 1}:1)`,
+            ),
+            ". postinstall: Node.js v25.8.1",
+            ". postinstall: Failed",
+            "Error: installing dependencies",
+            "    Diagnostic severity: error",
+            "    Caused by: . postinstall: `node post.mjs` exited with exit status: 1",
+            "diagnostic code: ERR_PNPM_EXECUTOR_LIFECYCLE_SCRIPT_FAILED",
+          ].join("\n");
+          const busyWarningBeforeEperm = [
+            ". postinstall: WARN cleanup failed: EBUSY: resource busy or locked, unlink 'node_modules/.pnpm/example/tmp'",
+            ". postinstall: Error: EPERM: operation not permitted, rename 'node_modules/a' -> 'node_modules/b'",
+          ].join("\n");
+          type InstallFailureCase = {
+            text: string;
+            wrappedText?: string;
+            failures: number;
+            reruns: number;
+          };
+          const busyOnce: InstallFailureCase = {
+            text: busyFile,
+            ...(isWindowsHost ? { wrappedText: windowsWrappedBusyFile } : {}),
+            failures: 1,
+            reruns: 1,
+          };
+          const installFailures: Partial<Record<(typeof scenarios)[number], InstallFailureCase>> = {
             "a busy install file": busyOnce,
             "a busy file during an in-place install": busyOnce,
+            "a busy install file before a long stack trace": {
+              text: `${busyFile}\n${deepStackTail}`,
+              ...(isWindowsHost
+                ? { wrappedText: `${windowsWrappedBusyFile}\n${deepStackTail}` }
+                : {}),
+              failures: 1,
+              reruns: 1,
+            },
             "a busy install file on every attempt": {
               text: busyFile,
+              ...(isWindowsHost ? { wrappedText: windowsWrappedBusyFile } : {}),
               failures: Infinity,
               reruns: INSTALL_BUSY_RETRIES,
+            },
+            "a busy warning before a failed install": {
+              text: busyWarningBeforeEperm,
+              failures: 1,
+              reruns: 0,
             },
             "a failed install": {
               text: "getaddrinfo EBUSY registry.npmjs.org",
@@ -3392,10 +3437,9 @@ fs.writeFileSync("node_modules/seen-inputs.json", JSON.stringify(Object.fromEntr
             T3_TEST_HANG_INSTALL: "",
             T3_TEST_BUSY_FILE: JSON.stringify(busyFile),
             T3_TEST_INSTALL_FAILURE: JSON.stringify(installFailure?.text ?? ""),
-            T3_TEST_WRAPPED_INSTALL_FAILURE:
-              isWindowsHost && installFailure?.text === busyFile
-                ? JSON.stringify(windowsWrappedBusyFile)
-                : "",
+            T3_TEST_WRAPPED_INSTALL_FAILURE: installFailure?.wrappedText
+              ? JSON.stringify(installFailure.wrappedText)
+              : "",
             T3_TEST_INSTALL_FAILURES: String(installFailure?.failures ?? 0),
             T3_TEST_VP: fixturePackageManager,
             T3_TEST_STORE: isWindowsHost ? fixturePackageManager : "",
@@ -4039,6 +4083,7 @@ fs.writeFileSync("node_modules/seen-inputs.json", JSON.stringify(Object.fromEntr
             scenario === "an unpublished success marker" ||
             scenario === "a hangup during install" ||
             scenario === "a busy install file" ||
+            scenario === "a busy install file before a long stack trace" ||
             scenario === "a prior proof without dependencies";
           const result = (yield* fixture.service.runNow).entries[0];
           expect(result).toMatchObject(

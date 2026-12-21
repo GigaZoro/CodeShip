@@ -15,16 +15,81 @@ import { missingSetupPath, sealSetupTrees } from "./worktree-setup-proof.ts";
 /** How many times setup reruns an install that failed only because a file was in use. */
 export const INSTALL_BUSY_RETRIES = 1;
 
+const WARNING_PREFIX = /(?:^|[\s:|\[\](])(?:warn|warning)(?:[\s:|\]):,]|—|–|\s-|-\s|$)|⚠/i;
+const MIETTE_WARNING = /^\s*Diagnostic severity:\s*warning\b/i;
+const MIETTE_ERROR = /^\s*(?:Diagnostic severity:\s*error\b|Error:)/i;
+const BUSY_NODE_FILE = /\bEBUSY: resource busy or locked, [a-z]+ '/;
+const BUSY_WINDOWS_IMPORT =
+  /\bfailed to import "[^"\r\n]+" to "[^"\r\n]+": [^\r\n]*\(os error 32\)/;
+const LIFECYCLE_WRAPPER =
+  /^\s*(?:Error:\s*(?:×\s*)?installing dependencies\s*$|Caused by:\s*.+\b(?:exited with (?:exit )?(?:status|code)|Command failed with exit code)\b|diagnostic code:\s*ERR_PNPM_(?:EXECUTOR_LIFECYCLE_SCRIPT_FAILED|RECURSIVE_RUN_FIRST_FAIL|LIFECYCLE_SCRIPT_FAILED)\b|ELIFECYCLE\b)/;
+const TERMINAL_ERROR =
+  /\bfailed to import "[^"\r\n]+" to "[^"\r\n]+": |\(os error \d+\)|\bERR_PNPM_[A-Z0-9_]+\b|\bgetaddrinfo\s+[A-Z0-9_]+\b|(?:^|:\s*)(?:Uncaught\s+)?(?:[A-Z][A-Za-z]*Error|ERROR|FATAL|DOMException|AssertionError):|\bE(?:PERM|ACCES|NOENT|NOSPC|ISDIR|NOTDIR|NOTEMPTY|INVAL|EXIST|MFILE|NFILE|PIPE|TIMEDOUT|CONNREFUSED|CONNRESET|NOTFOUND|AI_AGAIN|ROFS|IO|FAULT|LOOP|NAMETOOLONG|XDEV):|^\s*Caused by:\s*\S/;
+const PENDING_LINE_LIMIT = 8_000;
+
 /**
- * A store file another program holds open for a moment, such as a Windows antivirus scan, ends an
- * install that a rerun finishes: pnpm 12 opens a store file before it creates the copy and writes
- * package.json last, so the rerun only adds missing files. EPERM and access denied also mean real
- * permission errors, so they end setup at once; numeric os error 32 is Windows-only (POSIX EPIPE).
+ * Tracks whether a failing install ended due to transient file contention, independent of display
+ * tail truncation. pnpm 12 opens each store file before creating the copy and writes package.json
+ * last, so a rerun only adds missing files; EPERM stays terminal and os error 32 is Windows-only
+ * (POSIX EPIPE). Warnings are ignored and later non-busy errors supersede earlier busy diagnostics.
  */
-export const isBusyFileFailure = (output: string, windows = windowsSetupHost) =>
-  /\bEBUSY: resource busy or locked, [a-z]+ '/.test(output) ||
-  (windows &&
-    /\bfailed to import "[^"\r\n]+" to "[^"\r\n]+": [^\r\n]*\(os error 32\)/.test(output));
+export const createInstallFailureClassifier = (windows = windowsSetupHost) => {
+  let retryable = false;
+  let inMietteWarning = false;
+
+  const pushLine = (rawLine: string) => {
+    const line = NodeUtil.stripVTControlCharacters(rawLine);
+    if (!line.trim()) {
+      inMietteWarning = false;
+      return;
+    }
+    if (MIETTE_WARNING.test(line)) {
+      inMietteWarning = true;
+      return;
+    }
+    if (!/^\s/.test(line) || MIETTE_ERROR.test(line)) inMietteWarning = false;
+
+    const busyMatch =
+      BUSY_NODE_FILE.exec(line) ?? (windows ? BUSY_WINDOWS_IMPORT.exec(line) : null);
+    if (busyMatch) {
+      if (inMietteWarning || WARNING_PREFIX.test(line.slice(0, busyMatch.index))) return;
+      retryable = true;
+      return;
+    }
+
+    if (LIFECYCLE_WRAPPER.test(line)) return;
+    const terminalMatch = TERMINAL_ERROR.exec(line);
+    if (terminalMatch) {
+      if (inMietteWarning || WARNING_PREFIX.test(line.slice(0, terminalMatch.index))) return;
+      retryable = false;
+    }
+  };
+
+  return {
+    pushLine,
+    createStream: () => {
+      let pending = "";
+      return {
+        push: (chunk: string) => {
+          pending += chunk;
+          const lines = pending.split(/\r?\n|\r/);
+          pending = lines.pop() ?? "";
+          for (const line of lines) pushLine(line);
+          if (pending.length > PENDING_LINE_LIMIT) {
+            pushLine(pending);
+            pending = "";
+          }
+        },
+        flush: () => {
+          if (!pending) return;
+          pushLine(pending);
+          pending = "";
+        },
+      };
+    },
+    isBusyFileFailure: () => retryable,
+  };
+};
 
 const GIT_OUTPUT_LIMIT = 8 * 1024 * 1024;
 const git = (cwd: string, ...args: string[]) =>
