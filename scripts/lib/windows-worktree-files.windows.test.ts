@@ -1,5 +1,6 @@
 // @effect-diagnostics nodeBuiltinImport:off -- Exercise the dependency-free Windows NTFS walker directly.
 import * as NodeChildProcess from "node:child_process";
+import * as NodeCrypto from "node:crypto";
 import * as NodeFS from "node:fs";
 import * as NodeFSP from "node:fs/promises";
 import * as NodeOS from "node:os";
@@ -19,6 +20,47 @@ const execFile = NodeUtil.promisify(NodeChildProcess.execFile);
 const FILE_ATTRIBUTE_ARCHIVE = 0x20;
 const FILE_ATTRIBUTE_TEMPORARY = 0x100;
 const FILE_ATTRIBUTE_OFFLINE = 0x1000;
+
+const uniqueConcurrencyNamespace = (label: string) =>
+  `t3test-${label}-${NodeCrypto.randomBytes(6).toString("hex")}`;
+
+async function spawnWindowsHelper(command: string, env: Record<string, string>) {
+  const systemRoot = process.env.SystemRoot;
+  if (!systemRoot) throw new Error("SystemRoot is not set");
+  const child = NodeChildProcess.spawn(
+    NodePath.join(systemRoot, "System32", "WindowsPowerShell", "v1.0", "powershell.exe"),
+    ["-NoLogo", "-NoProfile", "-NonInteractive", "-Command", command],
+    {
+      windowsHide: true,
+      stdio: ["pipe", "pipe", "pipe"],
+      env: { ...process.env, ...env },
+    },
+  );
+  onTestFinished(() => {
+    child.stdin?.end("release\n");
+    child.kill();
+  });
+  await new Promise<void>((resolve, reject) => {
+    let out = "";
+    let err = "";
+    child.once("error", reject);
+    child.once("exit", (code) => reject(new Error(`Helper exited early (${code}): ${err}`)));
+    child.stderr?.on("data", (chunk: Buffer | string) => {
+      err += chunk.toString();
+    });
+    child.stdout?.on("data", (chunk: Buffer | string) => {
+      out += chunk.toString();
+      if (out.includes("ready")) resolve();
+    });
+  });
+  return {
+    release: () =>
+      new Promise<void>((resolve) => {
+        child.once("close", () => resolve());
+        child.stdin?.end("release\n");
+      }),
+  };
+}
 
 async function setWindowsFileAttributes(filePath: string, attributes: number) {
   const systemRoot = process.env.SystemRoot;
@@ -137,10 +179,11 @@ describe.runIf(isWindowsHost)("Windows worktree file inspection (NTFS)", () => {
     });
   });
 
-  it("runs concurrent opens in parallel, reports progress and entries/s, and fails closed on a deep refusal", async () => {
+  it("runs concurrent opens in parallel, reports progress and entries/s, and picks deterministic earliest refusal", async () => {
     const temp = await NodeFSP.mkdtemp(NodePath.join(NodeOS.tmpdir(), "windows-worktree-par-"));
     onTestFinished(() => NodeFSP.rm(temp, { recursive: true, force: true }));
     const root = await NodeFSP.realpath(temp);
+    const ns = uniqueConcurrencyNamespace("par");
     await Promise.all(
       Array.from({ length: 48 }, (_, index) =>
         NodeFSP.writeFile(
@@ -155,6 +198,7 @@ describe.runIf(isWindowsHost)("Windows worktree file inspection (NTFS)", () => {
     await expect(
       checkWindowsWorktreeFiles(root, {
         privateStage: true,
+        hostConcurrencyNamespace: ns,
         progressIntervalMs: 10,
         expectedEntries: 950,
         onProgress: (event) => events.push(event),
@@ -168,17 +212,88 @@ describe.runIf(isWindowsHost)("Windows worktree file inspection (NTFS)", () => {
     expect(done!.peakInFlight).toBeGreaterThanOrEqual(4);
     expect(done!.openDirs).toBe(0);
 
-    const planted = NodePath.join(root, "branch-11", "nested", "file-017.txt");
-    await NodeFSP.writeFile(`${planted}:private`, "planted-refusal");
+    // Plant both a deep earlier refusal and a shallow later refusal; every concurrency level must
+    // report the lexicographically earliest refusal rather than whichever worker finished first.
+    const deepEarlier = NodePath.join(root, "branch-01", "nested", "file-020.txt");
+    const shallowLater = NodePath.join(root, "branch-15", "shallow.txt");
+    await NodeFSP.writeFile(`${deepEarlier}:private`, "deep-refusal");
+    await NodeFSP.writeFile(shallowLater, "shallow\n");
+    await NodeFSP.writeFile(`${shallowLater}:private`, "shallow-refusal");
 
-    const error = await checkWindowsWorktreeFiles(root, { privateStage: true }).catch(
-      (cause: unknown) => cause,
+    for (const maxWorkers of [1, 4, 12]) {
+      const error = await checkWindowsWorktreeFiles(root, {
+        privateStage: true,
+        maxWorkers,
+        hostConcurrencyNamespace: ns,
+      }).catch((cause: unknown) => cause);
+      expect(error).toBeInstanceOf(WindowsWorktreeInspectionError);
+      expect(error).toMatchObject({
+        check: "private-stream",
+        entryPath: "branch-01/nested/file-020.txt",
+      });
+    }
+  });
+
+  it("enforces cross-process worker permits and clamps cleanly on presence overflow", async () => {
+    const temp = await NodeFSP.mkdtemp(NodePath.join(NodeOS.tmpdir(), "windows-worktree-cap-"));
+    onTestFinished(() => NodeFSP.rm(temp, { recursive: true, force: true }));
+    const root = await NodeFSP.realpath(temp);
+    await createBranchTree(root, 12, 30);
+
+    const capNs = uniqueConcurrencyNamespace("cap");
+    const permitHolder = await spawnWindowsHelper(
+      "$held = @(); for ($i = 0; $i -lt 4; $i++) { $m = New-Object System.Threading.Mutex($false, ('Local\\' + $env:T3_TEST_NS + '-slot-' + $i)); [void]$m.WaitOne(); $held += $m }; [Console]::WriteLine('ready'); [Console]::Out.Flush(); [void][Console]::In.ReadLine(); foreach ($m in $held) { $m.ReleaseMutex(); $m.Dispose() }",
+      { T3_TEST_NS: capNs },
     );
-    expect(error).toBeInstanceOf(WindowsWorktreeInspectionError);
-    expect(error).toMatchObject({
-      check: "private-stream",
-      entryPath: "branch-11/nested/file-017.txt",
-    });
+
+    const eventsA: WindowsWorktreeProgress[] = [];
+    const eventsB: WindowsWorktreeProgress[] = [];
+    await Promise.all([
+      checkWindowsWorktreeFiles(root, {
+        privateStage: true,
+        maxWorkers: 6,
+        hostWorkerCap: 6,
+        hostConcurrencyNamespace: capNs,
+        onProgress: (event) => eventsA.push(event),
+      }),
+      checkWindowsWorktreeFiles(root, {
+        privateStage: true,
+        maxWorkers: 6,
+        hostWorkerCap: 6,
+        hostConcurrencyNamespace: capNs,
+        onProgress: (event) => eventsB.push(event),
+      }),
+    ]);
+    await permitHolder.release();
+
+    const doneA = eventsA.find((event) => event.type === "done");
+    const doneB = eventsB.find((event) => event.type === "done");
+    expect(doneA).toBeDefined();
+    expect(doneB).toBeDefined();
+    expect(doneA!.peakInFlight).toBeLessThanOrEqual(2);
+    expect(doneB!.peakInFlight).toBeLessThanOrEqual(2);
+
+    const overflowNs = uniqueConcurrencyNamespace("ovf");
+    const presenceHolder = await spawnWindowsHelper(
+      "$held = @(); for ($i = 0; $i -lt 16; $i++) { $e = New-Object System.Threading.EventWaitHandle($false, [System.Threading.EventResetMode]::ManualReset, ('Local\\' + $env:T3_TEST_NS + '-walker-' + $i)); $held += $e }; [Console]::WriteLine('ready'); [Console]::Out.Flush(); [void][Console]::In.ReadLine(); foreach ($e in $held) { $e.Dispose() }",
+      { T3_TEST_NS: overflowNs },
+    );
+    const overflowEvents: WindowsWorktreeProgress[] = [];
+    await expect(
+      checkWindowsWorktreeFiles(root, {
+        privateStage: true,
+        maxWorkers: 6,
+        hostWorkerCap: 6,
+        hostConcurrencyNamespace: overflowNs,
+        onProgress: (event) => overflowEvents.push(event),
+      }),
+    ).resolves.toBeUndefined();
+    await presenceHolder.release();
+
+    const doneOverflow = overflowEvents.find((event) => event.type === "done");
+    expect(doneOverflow).toBeDefined();
+    expect(doneOverflow!.workers).toBe(1);
+    expect(doneOverflow!.peakInFlight).toBeLessThanOrEqual(1);
   });
 
   it("holds ancestor directories and root parent without delete sharing during the walk", async () => {
@@ -235,12 +350,11 @@ describe.runIf(isWindowsHost)("Windows worktree file inspection (NTFS)", () => {
     });
   });
 
-  it("removes a multi-level stage with hardlinks and junctions in parallel post-order and validates stage identity", async () => {
-    const systemRoot = process.env.SystemRoot;
-    if (!systemRoot) throw new Error("SystemRoot is not set");
+  it("removes a multi-level stage with overlapping hardlinks and junctions in parallel post-order and validates stage identity", async () => {
     const temp = await NodeFSP.mkdtemp(NodePath.join(NodeOS.tmpdir(), "windows-worktree-rm-"));
     onTestFinished(() => NodeFSP.rm(temp, { recursive: true, force: true }));
     const base = await NodeFSP.realpath(temp);
+    const ns = uniqueConcurrencyNamespace("rm");
     const outside = NodePath.join(base, "outside");
     const sentinel = NodePath.join(outside, "keep.txt");
     await NodeFSP.mkdir(outside, { recursive: true });
@@ -272,6 +386,7 @@ describe.runIf(isWindowsHost)("Windows worktree file inspection (NTFS)", () => {
     await expect(
       removeWindowsDependencyStage(stage, stageStat.ino, finishedNs, {
         expectedVolumeSerial: stageStat.dev ^ 1n,
+        hostConcurrencyNamespace: ns,
       }),
     ).rejects.toMatchObject({ check: "stage-changed" });
     expect(NodeFS.existsSync(stage)).toBe(true);
@@ -279,66 +394,112 @@ describe.runIf(isWindowsHost)("Windows worktree file inspection (NTFS)", () => {
     await expect(
       removeWindowsDependencyStage(stage, stageStat.ino, 922337203685477580700n, {
         expectedVolumeSerial: stageStat.dev,
+        hostConcurrencyNamespace: ns,
       }),
     ).rejects.toMatchObject({ check: "stage-time" });
     expect(NodeFS.existsSync(stage)).toBe(true);
 
-    // Same-name delete-sharing control: holding a file without FileShare.Delete refuses removal.
+    // External delete-sharing controls: both a 1-link file and a 2-link hardlink held without
+    // FileShare.Delete must still refuse removal with open-entry/32 under parallel workers.
     const lockedStage = NodePath.join(base, "locked-stage");
     const lockedTarget = NodePath.join(lockedStage, "held.txt");
     await NodeFSP.mkdir(lockedStage, { recursive: true });
     await NodeFSP.writeFile(lockedTarget, "held");
     const lockedStat = await NodeFSP.lstat(lockedStage, { bigint: true });
     const lockedFinishedNs = lockedStat.mtimeNs + 60_000_000_000n;
-    const locker = NodeChildProcess.spawn(
-      NodePath.join(systemRoot, "System32", "WindowsPowerShell", "v1.0", "powershell.exe"),
-      [
-        "-NoLogo",
-        "-NoProfile",
-        "-NonInteractive",
-        "-Command",
-        "$fs = [System.IO.File]::Open($env:T3_TEST_LOCK_PATH, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]::ReadWrite); [Console]::WriteLine('locked'); [Console]::Out.Flush(); [void][Console]::In.ReadLine(); $fs.Dispose()",
-      ],
-      {
-        windowsHide: true,
-        stdio: ["pipe", "pipe", "ignore"],
-        env: { ...process.env, T3_TEST_LOCK_PATH: lockedTarget },
-      },
-    );
-    onTestFinished(() => {
-      locker.stdin?.end("release\n");
-      locker.kill();
-    });
-    await new Promise<void>((resolve, reject) => {
-      let out = "";
-      locker.once("error", reject);
-      locker.once("exit", (code) => reject(new Error(`Locker exited early (${code})`)));
-      locker.stdout?.on("data", (chunk: Buffer | string) => {
-        out += chunk.toString();
-        if (out.includes("locked")) resolve();
-      });
-    });
+    const lockCommand =
+      "$fs = [System.IO.File]::Open($env:T3_TEST_LOCK_PATH, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]::ReadWrite); [Console]::WriteLine('ready'); [Console]::Out.Flush(); [void][Console]::In.ReadLine(); $fs.Dispose()";
+    const singleLocker = await spawnWindowsHelper(lockCommand, { T3_TEST_LOCK_PATH: lockedTarget });
     await expect(
       removeWindowsDependencyStage(lockedStage, lockedStat.ino, lockedFinishedNs, {
         expectedVolumeSerial: lockedStat.dev,
-        maxWorkers: 1,
+        maxWorkers: 8,
+        hostConcurrencyNamespace: ns,
       }),
     ).rejects.toMatchObject({ check: "open-entry/32", entryPath: "held.txt" });
-    await new Promise<void>((resolve) => {
-      locker.once("close", () => resolve());
-      locker.stdin?.end("release\n");
-    });
+    await singleLocker.release();
     await expect(
       removeWindowsDependencyStage(lockedStage, lockedStat.ino, lockedFinishedNs, {
         expectedVolumeSerial: lockedStat.dev,
+        hostConcurrencyNamespace: ns,
       }),
     ).resolves.toBeUndefined();
     expect(NodeFS.existsSync(lockedStage)).toBe(false);
+
+    const lockedHardlinkStage = NodePath.join(base, "locked-hardlink-stage");
+    const outsideAnchor = NodePath.join(outside, "hardlink-anchor.txt");
+    const insideHardlink = NodePath.join(lockedHardlinkStage, "inside-alias.txt");
+    await NodeFSP.mkdir(lockedHardlinkStage, { recursive: true });
+    await NodeFSP.writeFile(outsideAnchor, "anchor");
+    await NodeFSP.link(outsideAnchor, insideHardlink);
+    const hlLockStat = await NodeFSP.lstat(lockedHardlinkStage, { bigint: true });
+    const hlLockFinishedNs = hlLockStat.mtimeNs + 60_000_000_000n;
+    const hardlinkLocker = await spawnWindowsHelper(lockCommand, {
+      T3_TEST_LOCK_PATH: insideHardlink,
+    });
+    await expect(
+      removeWindowsDependencyStage(lockedHardlinkStage, hlLockStat.ino, hlLockFinishedNs, {
+        expectedVolumeSerial: hlLockStat.dev,
+        maxWorkers: 8,
+        hostConcurrencyNamespace: ns,
+      }),
+    ).rejects.toMatchObject({ check: "open-entry/32", entryPath: "inside-alias.txt" });
+    await hardlinkLocker.release();
+    await expect(
+      removeWindowsDependencyStage(lockedHardlinkStage, hlLockStat.ino, hlLockFinishedNs, {
+        expectedVolumeSerial: hlLockStat.dev,
+        maxWorkers: 8,
+        hostConcurrencyNamespace: ns,
+      }),
+    ).resolves.toBeUndefined();
+    expect(NodeFS.existsSync(lockedHardlinkStage)).toBe(false);
+    expect(await NodeFSP.readFile(outsideAnchor, "utf8")).toBe("anchor");
+
+    // Dense overlapping hardlink stage: 16 sibling directories link the same 48 external files in
+    // identical order so parallel workers contend on aliases while external anchors stay intact.
+    const denseAnchors = NodePath.join(outside, "dense-anchors");
+    const denseStage = NodePath.join(base, "dense-hardlink-stage");
+    await NodeFSP.mkdir(denseAnchors, { recursive: true });
+    await NodeFSP.mkdir(denseStage, { recursive: true });
+    const anchorPaths = await Promise.all(
+      Array.from({ length: 48 }, async (_, index) => {
+        const file = NodePath.join(denseAnchors, `shared-${String(index).padStart(2, "0")}.txt`);
+        await NodeFSP.writeFile(file, `shared-${index}`);
+        return file;
+      }),
+    );
+    await Promise.all(
+      Array.from({ length: 16 }, async (_, dirIndex) => {
+        const dir = NodePath.join(denseStage, `hl-${String(dirIndex).padStart(2, "0")}`);
+        await NodeFSP.mkdir(dir, { recursive: true });
+        await Promise.all(
+          anchorPaths.map((anchor, fileIndex) =>
+            NodeFSP.link(
+              anchor,
+              NodePath.join(dir, `alias-${String(fileIndex).padStart(2, "0")}.txt`),
+            ),
+          ),
+        );
+      }),
+    );
+    const denseStat = await NodeFSP.lstat(denseStage, { bigint: true });
+    const denseFinishedNs = denseStat.mtimeNs + 60_000_000_000n;
+    await expect(
+      removeWindowsDependencyStage(denseStage, denseStat.ino, denseFinishedNs, {
+        expectedVolumeSerial: denseStat.dev,
+        maxWorkers: 12,
+        hostConcurrencyNamespace: ns,
+      }),
+    ).resolves.toBeUndefined();
+    expect(NodeFS.existsSync(denseStage)).toBe(false);
+    expect(await NodeFSP.readFile(anchorPaths[0]!, "utf8")).toBe("shared-0");
+    expect(await NodeFSP.readFile(anchorPaths[47]!, "utf8")).toBe("shared-47");
 
     const events: WindowsWorktreeProgress[] = [];
     await expect(
       removeWindowsDependencyStage(stage, stageStat.ino, finishedNs, {
         expectedVolumeSerial: stageStat.dev,
+        hostConcurrencyNamespace: ns,
         onProgress: (event) => events.push(event),
       }),
     ).resolves.toBeUndefined();

@@ -14,7 +14,7 @@ import {
   hasSetupEntry,
   installWorktreeDependencies,
   inspectWindowsInPlaceModules,
-  readWindowsWalkEntryHint,
+  runWindowsSetupWalk,
   setupCheckout,
   setupStatus,
   windowsInstallInputsUnchanged,
@@ -22,19 +22,13 @@ import {
 } from "./lib/install-worktree-dependencies.ts";
 import {
   checkWindowsWorktreeFiles,
-  formatWindowsWalkProgress,
-  removeWindowsDependencyStage,
-  windowsWalkBudgetMs,
   WindowsWorktreeInspectionError,
   windowsSetupHost as isWindows,
 } from "./lib/windows-worktree-files.ts";
 import {
   cancelSetupSteps,
-  setupCancelSignal,
   setupCheck,
   setupStep,
-  setupStepBudgetMs,
-  setupStepProgress,
   startSetupHeartbeat,
 } from "./lib/worktree-setup-progress.ts";
 import {
@@ -183,15 +177,17 @@ const cleanDependencyStage = async (
       ? BigInt(match[3])
       : NodeFS.lstatSync(stageReceipt, { bigint: true }).mtimeNs;
     setupStep("Removing the dependency stage");
-    const expectedEntries = source.common
-      ? await readWindowsWalkEntryHint(worktree, source.common)
-      : undefined;
-    await removeWindowsDependencyStage(staging, stage.ino, finished, {
-      expectedVolumeSerial: "owned" in source ? source.owned.dev : stage.dev,
-      scanTimeoutMs: windowsWalkBudgetMs({ expectedEntries, maxBudgetMs: setupStepBudgetMs() }),
-      signal: setupCancelSignal(),
-      expectedEntries,
-      onProgress: (event) => setupStepProgress(formatWindowsWalkProgress(event, "remove")),
+    await runWindowsSetupWalk({
+      worktree,
+      root: staging,
+      commonDir: source.common,
+      mode: "remove",
+      cancelPolicy: "setup",
+      remove: {
+        id: stage.ino,
+        finishedNs: finished,
+        expectedVolumeSerial: "owned" in source ? source.owned.dev : stage.dev,
+      },
     });
     process.stderr.write(`Removed dependency stage at ${staging}.\n`);
     if (readMarker(stageReceipt, 128) === receipt) NodeFS.unlinkSync(stageReceipt);
@@ -481,21 +477,18 @@ const setup = async () => {
     running = true;
     const verifiedModules = new Set<string>();
     if (context && priorProof) {
-      const expectedEntries = isWindows
-        ? await readWindowsWalkEntryHint(worktree, context.common)
-        : undefined;
       const sameFiles = await setupCheck("Checking the installed dependencies", async (signal) => {
         if (isWindows) {
-          await checkWindowsWorktreeFiles(worktree, {
-            modules: Object.keys(priorProof.modules),
-            targets: Object.keys(priorProof.modules),
-            scanTimeoutMs: windowsWalkBudgetMs({
-              expectedEntries,
-              maxBudgetMs: setupStepBudgetMs(),
-            }),
-            expectedEntries,
-            signal,
-            onProgress: (event) => setupStepProgress(formatWindowsWalkProgress(event, "inspect")),
+          await runWindowsSetupWalk({
+            worktree,
+            root: worktree,
+            commonDir: context.common,
+            mode: "inspect",
+            cancelPolicy: signal,
+            inspectOptions: {
+              modules: Object.keys(priorProof.modules),
+              targets: Object.keys(priorProof.modules),
+            },
           });
         }
         return matchesSetupFiles(priorProof, worktree, signal);

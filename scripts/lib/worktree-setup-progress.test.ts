@@ -164,7 +164,7 @@ it("streams live step progress on the shared heartbeat channel without widening 
   expect(longest).toBeLessThanOrEqual(SETUP_HEARTBEAT_MS);
 });
 
-it("derives remaining step budgets from the shared total and step limits", () => {
+it("derives remaining step budgets from the shared total and step limits without overrunning", () => {
   expect(setupStepBudgetMs()).toBe(SETUP_STEP_LIMIT_MS);
   startHeartbeat();
 
@@ -173,7 +173,19 @@ it("derives remaining step budgets from the shared total and step limits", () =>
   expect(setupStepBudgetMs()).toBe(3 * 60_000);
   expect(setupStepBudgetMs(60_000)).toBe(2 * 60_000);
   vi.advanceTimersByTime(3 * 60_000);
-  expect(setupStepBudgetMs()).toBe(30_000);
+  expect(setupStepBudgetMs()).toBe(0);
+  vi.advanceTimersByTime(60_000);
+  expect(setupStepBudgetMs()).toBe(0);
+});
+
+it("aborts setupStepSignal immediately with TimeoutError when the budget is exhausted", async () => {
+  vi.useFakeTimers();
+  const progress = await freshProgress();
+  const exhausted = progress.setupStepSignal(0);
+
+  expect(exhausted.aborted).toBe(true);
+  expect(exhausted.reason).toBeInstanceOf(Error);
+  expect((exhausted.reason as Error).name).toBe("TimeoutError");
 });
 
 it("aborts setupCancelSignal without duplicating step timeouts", async () => {

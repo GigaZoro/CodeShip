@@ -7,8 +7,6 @@ export const SETUP_TOTAL_LIMIT_MS = 30 * 60_000;
 export const SETUP_HEARTBEAT_MS = 60_000;
 /** The longest one quiet step of the setup may run. */
 export const SETUP_STEP_LIMIT_MS = 10 * 60_000;
-/** Minimum remaining budget kept when deriving a step deadline near the total setup limit. */
-const SETUP_STEP_BUDGET_FLOOR_MS = 30_000;
 
 let startStep: ((label: string) => void) | undefined;
 let reportStepProgress: ((detail: string) => void) | undefined;
@@ -25,12 +23,13 @@ export const setupStepProgress = (detail: string) => reportStepProgress?.(detail
 
 /**
  * Returns the remaining millisecond budget for one setup step, derived from the shared step limit
- * and, while a setup run is active, bounded by the remaining total setup limit.
+ * and, while a setup run is active, strictly bounded by the remaining total setup limit (0 once
+ * exhausted).
  */
 export const setupStepBudgetMs = (reserveMs = 0) => {
   if (setupDeadlineMs === undefined) return SETUP_STEP_LIMIT_MS;
   const remaining = setupDeadlineMs - performance.now() - Math.max(0, reserveMs);
-  return Math.max(SETUP_STEP_BUDGET_FLOOR_MS, Math.min(SETUP_STEP_LIMIT_MS, Math.floor(remaining)));
+  return Math.max(0, Math.min(SETUP_STEP_LIMIT_MS, Math.floor(remaining)));
 };
 
 export const startSetupHeartbeat = (write: (text: string) => void) => {
@@ -78,11 +77,15 @@ export const setupCancelSignal = () => cancelled.signal;
 /** Bounds one quiet step of the setup and ends it when the setup is cancelled. */
 export const setupStepSignal = (limitMs = setupStepBudgetMs()) => {
   const step = new AbortController();
-  const minutes = Math.round((limitMs / 60_000) * 10) / 10;
-  setTimeout(
-    () => step.abort(new Error(`The setup step did not finish within ${minutes} minutes.`)),
-    limitMs,
-  ).unref();
+  if (limitMs <= 0) {
+    step.abort(new DOMException("The setup total time limit was reached.", "TimeoutError"));
+  } else {
+    const minutes = Math.round((limitMs / 60_000) * 10) / 10;
+    setTimeout(
+      () => step.abort(new Error(`The setup step did not finish within ${minutes} minutes.`)),
+      limitMs,
+    ).unref();
+  }
   return AbortSignal.any([step.signal, cancelled.signal]);
 };
 

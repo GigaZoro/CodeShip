@@ -9,6 +9,8 @@ export const windowsSetupHost = NodeOS.platform() === "win32";
 
 /** Minimum sustained throughput (entries/s) used to derive a walk's scan budget from expected entries. */
 export const WINDOWS_WALK_MIN_RATE_PER_SEC = 442;
+/** Shared upper entry bound enforced by the native walker and lockfile entry hints. */
+export const WINDOWS_WALK_MAX_ENTRIES = 2_000_000;
 const WINDOWS_WALK_BUDGET_FLOOR_MS = 60_000;
 const WINDOWS_WALK_DEFAULT_WORKERS = 12;
 const WINDOWS_WALK_MAX_WORKERS = 16;
@@ -46,8 +48,14 @@ export interface WindowsWorktreeWalkOptions {
   readonly targets?: readonly string[] | undefined;
   readonly noWriters?: boolean | undefined;
   readonly scanTimeoutMs?: number | undefined;
+  /** Monotonic wall-time ceiling across PowerShell bootstrap and scanning combined. */
+  readonly totalTimeoutMs?: number | undefined;
   readonly signal?: AbortSignal | undefined;
   readonly maxWorkers?: number | undefined;
+  /** Optional session-local mutex namespace to isolate or test cross-process concurrency caps. */
+  readonly hostConcurrencyNamespace?: string | undefined;
+  /** Optional cross-process worker permit ceiling (1..16, default 16). */
+  readonly hostWorkerCap?: number | undefined;
   readonly progressIntervalMs?: number | undefined;
   readonly expectedEntries?: number | undefined;
   readonly onProgress?: ((event: WindowsWorktreeProgress) => void) | undefined;
@@ -56,8 +64,12 @@ export interface WindowsWorktreeWalkOptions {
 export interface WindowsWorktreeRemovalOptions {
   readonly expectedVolumeSerial?: bigint | undefined;
   readonly scanTimeoutMs?: number | undefined;
+  /** Monotonic wall-time ceiling across PowerShell bootstrap and removal combined. */
+  readonly totalTimeoutMs?: number | undefined;
   readonly signal?: AbortSignal | undefined;
   readonly maxWorkers?: number | undefined;
+  readonly hostConcurrencyNamespace?: string | undefined;
+  readonly hostWorkerCap?: number | undefined;
   readonly progressIntervalMs?: number | undefined;
   readonly expectedEntries?: number | undefined;
   readonly onProgress?: ((event: WindowsWorktreeProgress) => void) | undefined;
@@ -84,13 +96,13 @@ public static class WorktreeFiles {
   const uint SafeAttributes = Directory | Reparse | FileAttributeTemporary | 0x02 | 0x20 | 0x80;
   const uint SafeDirectoryAttributes = SafeAttributes & ~FileAttributeTemporary;
   const uint Junction = 0xa0000003, Symlink = 0xa000000c;
-  const int FileBasicInfo = 0, FileStreamInfo = 7, FileAttributeTagInfo = 9;
+  const int FileBasicInfo = 0, FileStandardInfo = 1, FileStreamInfo = 7, FileAttributeTagInfo = 9;
   const int FileFullDirectoryInfo = 14, FileIdInfo = 18, FileDispositionInfoEx = 21;
   const int NtFileEaInformation = 7;
-  const uint FileListDirectory = 0x1, FileReadData = 0x1, ReadEa = 0x8, ReadAttributes = 0x80;
+  const uint FileListDirectory = 0x1, ReadEa = 0x8, ReadAttributes = 0x80;
   const uint Delete = 0x10000, ReadControl = 0x20000, Synchronize = 0x100000;
   const uint DispositionDelete = 1, PosixSemantics = 2, IgnoreReadOnly = 0x10;
-  const uint ShareRead = 1, ShareReadWrite = 3, OpenExisting = 3;
+  const uint ShareRead = 1, ShareReadWrite = 3, ShareDelete = 4, OpenExisting = 3;
   const uint BackupSemanticsAndOpenReparse = 0x02200000;
   const uint ObjCaseInsensitive = 0x40;
   const uint FileDirectoryFile = 0x1, FileSynchronousIoNonalert = 0x20;
@@ -98,13 +110,14 @@ public static class WorktreeFiles {
   const uint OwnerAndDacl = 5, DaclAutoInherit = 1;
   // Read/execute/sync rights allowed on inherited ACEs without checking parent write grants.
   const uint ReadOnlyAccessMask = 0xA01200A9u;
-  const int MaxEntries = 2000000, MaxDepth = 128, MaxSecurityBufferBytes = 1024 * 1024;
+  const int MaxEntries = ${WINDOWS_WALK_MAX_ENTRIES}, MaxDepth = 128, MaxSecurityBufferBytes = 1024 * 1024;
   const int DefaultWorkers = ${WINDOWS_WALK_DEFAULT_WORKERS};
   const int MaxAllowedWorkers = ${WINDOWS_WALK_MAX_WORKERS};
-  const int HostWorkerCap = ${WINDOWS_WALK_HOST_WORKER_CAP};
-  const int HostWalkerSlots = 8;
+  const int DefaultHostWorkerCap = ${WINDOWS_WALK_HOST_WORKER_CAP};
+  const int HostWalkerPresenceSlots = 16;
   const long EpochFileTime = 116444736000000000L;
-  const string WalkerSlotPrefix = @"Local\CodeShipWorktreeWalkerV1-";
+  // Non-elevated users cannot create Global\ kernel objects without SeCreateGlobalPrivilege.
+  const string DefaultPermitNamespace = "CodeShipWorktreeWalkPermitV1";
 
   [StructLayout(LayoutKind.Sequential)]
   struct GenericMapping {
@@ -230,6 +243,17 @@ public static class WorktreeFiles {
     }
   }
 
+  static string SanitizeNamespace(string value) {
+    if (String.IsNullOrEmpty(value) || value.Length > 64) return DefaultPermitNamespace;
+    for (int i = 0; i < value.Length; i++) {
+      char c = value[i];
+      bool ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+        (c >= '0' && c <= '9') || c == '-' || c == '_';
+      if (!ok) return DefaultPermitNamespace;
+    }
+    return value;
+  }
+
   public static void Run(
     string root,
     string[] links,
@@ -241,6 +265,8 @@ public static class WorktreeFiles {
     string finished,
     string expectedVolumeSerial,
     int maxWorkers,
+    string hostConcurrencyNamespace,
+    int hostWorkerCap,
     int progressIntervalMs,
     long expectedEntries,
     long budgetMs
@@ -256,6 +282,8 @@ public static class WorktreeFiles {
           user,
           noWriters,
           maxWorkers,
+          hostConcurrencyNamespace,
+          hostWorkerCap,
           progressIntervalMs,
           expectedEntries,
           budgetMs
@@ -275,6 +303,97 @@ public static class WorktreeFiles {
       }
     } finally {
       if (scan != null) scan.Dispose();
+    }
+  }
+
+  // Enforces a hard cross-process worker cap via named kernel Mutexes so permits auto-recover
+  // on TerminateProcess without leaking across walkers.
+  sealed class WorkerPermit : IDisposable {
+    Mutex[] Slots;
+    WaitHandle[] WaitHandles;
+    readonly int Cap;
+    readonly int StartOffset;
+    int HeldIndex = -1;
+    public readonly bool FallbackLocal;
+
+    public WorkerPermit(string prefix, int cap, int startOffset) {
+      Cap = cap;
+      StartOffset = startOffset < 0 ? 0 : startOffset;
+      Slots = new Mutex[cap];
+      WaitHandles = new WaitHandle[cap];
+      bool ok = true;
+      for (int i = 0; i < cap; i++) {
+        try {
+          Slots[i] = new Mutex(false, prefix + "slot-" + i.ToString(CultureInfo.InvariantCulture));
+          WaitHandles[i] = Slots[i];
+        } catch {
+          ok = false;
+          break;
+        }
+      }
+      if (!ok) {
+        Dispose();
+        FallbackLocal = true;
+      }
+    }
+
+    public bool IsHeld { get { return HeldIndex >= 0; } }
+
+    public bool TryAcquireNonBlocking() {
+      if (HeldIndex >= 0) return true;
+      if (Slots == null) return false;
+      for (int k = 0; k < Cap; k++) {
+        int idx = (StartOffset + k) % Cap;
+        try {
+          if (Slots[idx].WaitOne(0)) {
+            HeldIndex = idx;
+            return true;
+          }
+        } catch (AbandonedMutexException) {
+          HeldIndex = idx;
+          return true;
+        }
+      }
+      return false;
+    }
+
+    public bool TryAcquireWait(int timeoutMs) {
+      if (HeldIndex >= 0) return true;
+      if (Slots == null) return false;
+      try {
+        int idx = WaitHandle.WaitAny(WaitHandles, timeoutMs);
+        if (idx >= 0 && idx < Cap) {
+          HeldIndex = idx;
+          return true;
+        }
+      } catch (AbandonedMutexException ex) {
+        if (ex.MutexIndex >= 0 && ex.MutexIndex < Cap) {
+          HeldIndex = ex.MutexIndex;
+          return true;
+        }
+      }
+      return false;
+    }
+
+    public void Release() {
+      if (HeldIndex < 0 || Slots == null) return;
+      int idx = HeldIndex;
+      HeldIndex = -1;
+      try { Slots[idx].ReleaseMutex(); } catch { }
+    }
+
+    public void Dispose() {
+      Release();
+      if (Slots != null) {
+        for (int i = 0; i < Slots.Length; i++) {
+          if (Slots[i] != null) {
+            try { Slots[i].Dispose(); } catch { }
+            Slots[i] = null;
+          }
+        }
+        Slots = null;
+        WaitHandles = null;
+      }
     }
   }
 
@@ -363,8 +482,20 @@ public static class WorktreeFiles {
 
   struct WorkTask {
     public bool IsEnum;
+    public bool IsPrune;
+    public bool IsDeferredRemoval;
     public DirState Dir;
     public ChildEntry Child;
+  }
+
+  struct DeferredRemoval {
+    public readonly DirState ParentDir;
+    public readonly ChildEntry Child;
+
+    public DeferredRemoval(DirState parentDir, ChildEntry child) {
+      ParentDir = parentDir;
+      Child = child;
+    }
   }
 
   sealed class Scan : IDisposable {
@@ -374,6 +505,9 @@ public static class WorktreeFiles {
     readonly SecurityIdentifier Owner, SystemSid, AdminsSid;
     readonly IntPtr Token;
     readonly int MaxWorkers;
+    readonly int HostCap;
+    readonly string PermitPrefix;
+    readonly int ProcessId;
     readonly int ProgressIntervalMs;
     readonly long ExpectedEntries;
     readonly long BudgetMs;
@@ -381,10 +515,15 @@ public static class WorktreeFiles {
     readonly object Sync = new object();
     readonly object FailureLock = new object();
     readonly object DoneSync = new object();
-    readonly Stack<DirState> ActiveDirs = new Stack<DirState>();
+    readonly LinkedList<DirState>[] WorkerDeques;
+    readonly Queue<DeferredRemoval> DeferredRemovals = new Queue<DeferredRemoval>();
     readonly HashSet<DirState> OpenDirs = new HashSet<DirState>();
 
     EventWaitHandle OwnWalkerSlot;
+    bool PresenceOverflow;
+    bool DrainingDeferred;
+    bool DeferredInFlight;
+    volatile bool PermitFallback;
     ulong StageId;
     long Finished;
     uint ExpectedVolumeSerial;
@@ -408,6 +547,7 @@ public static class WorktreeFiles {
     long WindowOpens;
     long WindowOpenTicks;
     volatile bool StopRequested;
+    volatile string FailureCutoff;
     Refusal FirstFailure;
     string FirstFailurePath;
     public string FallbackPath = ".";
@@ -420,6 +560,8 @@ public static class WorktreeFiles {
       WindowsIdentity user,
       bool noWriters,
       int maxWorkers,
+      string hostConcurrencyNamespace,
+      int hostWorkerCap,
       int progressIntervalMs,
       long expectedEntries,
       long budgetMs
@@ -440,16 +582,27 @@ public static class WorktreeFiles {
       Token = user.Token;
       SystemSid = new SecurityIdentifier(WellKnownSidType.LocalSystemSid, null);
       AdminsSid = new SecurityIdentifier(WellKnownSidType.BuiltinAdministratorsSid, null);
+      int requestedHostCap = hostWorkerCap <= 0 ? DefaultHostWorkerCap : hostWorkerCap;
+      if (requestedHostCap < 1) requestedHostCap = 1;
+      if (requestedHostCap > MaxAllowedWorkers) requestedHostCap = MaxAllowedWorkers;
+      HostCap = requestedHostCap;
       int requestedWorkers = maxWorkers <= 0 ? DefaultWorkers : maxWorkers;
       if (requestedWorkers < 1) requestedWorkers = 1;
-      if (requestedWorkers > MaxAllowedWorkers) requestedWorkers = MaxAllowedWorkers;
+      if (requestedWorkers > HostCap) requestedWorkers = HostCap;
       MaxWorkers = requestedWorkers;
+      WorkerDeques = new LinkedList<DirState>[MaxWorkers];
+      for (int i = 0; i < MaxWorkers; i++) WorkerDeques[i] = new LinkedList<DirState>();
+      PermitPrefix = @"Local\" + SanitizeNamespace(hostConcurrencyNamespace) + "-";
+      try {
+        using (var proc = Process.GetCurrentProcess()) { ProcessId = proc.Id; }
+      } catch {
+        ProcessId = 0;
+      }
       LatencyCap = MaxWorkers;
-      EffectiveWorkers = MaxWorkers;
       ProgressIntervalMs = progressIntervalMs <= 0 ? ${SETUP_HEARTBEAT_MS} : progressIntervalMs;
       ExpectedEntries = expectedEntries > 0 ? expectedEntries : 0;
       BudgetMs = budgetMs > 0 ? budgetMs : 0;
-      AcquireWalkerSlot();
+      AcquireWalkerPresence();
       ActiveWalkers = CountActiveWalkers();
       EffectiveWorkers = ComputeEffectiveWorkers(ActiveWalkers, LatencyCap);
     }
@@ -462,42 +615,51 @@ public static class WorktreeFiles {
       }
     }
 
-    void AcquireWalkerSlot() {
-      for (int i = 0; i < HostWalkerSlots; i++) {
+    void AcquireWalkerPresence() {
+      for (int i = 0; i < HostWalkerPresenceSlots; i++) {
         try {
           bool created;
-          var slot = new EventWaitHandle(false, EventResetMode.ManualReset, WalkerSlotPrefix + i.ToString(CultureInfo.InvariantCulture), out created);
+          var slot = new EventWaitHandle(
+            false,
+            EventResetMode.ManualReset,
+            PermitPrefix + "walker-" + i.ToString(CultureInfo.InvariantCulture),
+            out created
+          );
           if (created) {
             OwnWalkerSlot = slot;
             return;
           }
           slot.Dispose();
         } catch {
+          PresenceOverflow = true;
           return;
         }
       }
+      PresenceOverflow = true;
     }
 
     int CountActiveWalkers() {
+      if (PresenceOverflow) return HostWalkerPresenceSlots + 1;
       int active = 0;
-      for (int i = 0; i < HostWalkerSlots; i++) {
+      for (int i = 0; i < HostWalkerPresenceSlots; i++) {
         try {
           EventWaitHandle existing;
-          if (EventWaitHandle.TryOpenExisting(WalkerSlotPrefix + i.ToString(CultureInfo.InvariantCulture), out existing)) {
+          if (EventWaitHandle.TryOpenExisting(PermitPrefix + "walker-" + i.ToString(CultureInfo.InvariantCulture), out existing)) {
             active++;
             existing.Dispose();
           }
         } catch {
-          return 1;
+          return HostWalkerPresenceSlots + 1;
         }
       }
       return active > 0 ? active : 1;
     }
 
     int ComputeEffectiveWorkers(int walkers, int latencyCap) {
-      int hostShare = HostWorkerCap / (walkers > 0 ? walkers : 1);
+      int hostShare = HostCap / (walkers > 0 ? walkers : 1);
       if (hostShare < 1) hostShare = 1;
       int cap = Math.Min(MaxWorkers, Math.Min(hostShare, latencyCap));
+      if (PermitFallback && cap > 2) cap = 2;
       return cap < 1 ? 1 : cap;
     }
 
@@ -513,6 +675,9 @@ public static class WorktreeFiles {
       bool isTypedRefusal = error is Refusal;
       var refusal = error as Refusal ?? new Refusal("native-inspection");
       string normalized = path ?? ".";
+      bool hardStop = StageId != 0 || !isTypedRefusal || refusal.Check == "inspection-limit" ||
+        normalized.Length == 0 || normalized == "." || normalized == "..";
+      string nextCutoff = null;
       lock (FailureLock) {
         if (FirstFailure == null) {
           FirstFailure = refusal;
@@ -530,11 +695,25 @@ public static class WorktreeFiles {
             }
           }
         }
+        if (!hardStop && FirstFailure != null && FirstFailure.Check != "native-inspection") {
+          nextCutoff = FirstFailurePath;
+        }
       }
-      StopRequested = true;
+      if (hardStop) {
+        StopRequested = true;
+      } else if (nextCutoff != null) {
+        FailureCutoff = nextCutoff;
+      }
       lock (Sync) {
         Monitor.PulseAll(Sync);
       }
+    }
+
+    bool IsPastInspectCutoff(string relative) {
+      if (StageId != 0) return false;
+      string cutoff = FailureCutoff;
+      return cutoff != null && relative.Length > 0 &&
+        StringComparer.Ordinal.Compare(relative, cutoff) >= 0;
     }
 
     void RecordOpenTiming(long ticks) {
@@ -564,9 +743,9 @@ public static class WorktreeFiles {
       ActiveWalkers = walkers;
       int nextEffective = ComputeEffectiveWorkers(walkers, nextLatencyCap);
       lock (Sync) {
-        bool increased = nextEffective > EffectiveWorkers;
+        bool changed = nextEffective != EffectiveWorkers;
         EffectiveWorkers = nextEffective;
-        if (increased) Monitor.PulseAll(Sync);
+        if (changed) Monitor.PulseAll(Sync);
       }
     }
 
@@ -583,14 +762,17 @@ public static class WorktreeFiles {
       int peakOpenDirs = Volatile.Read(ref PeakOpenDirCount);
       int peakInFlight = Volatile.Read(ref PeakInFlightOpens);
       int workers;
-      int queueDepth;
+      int queueDepth = 0;
       lock (Sync) {
         workers = EffectiveWorkers;
-        queueDepth = ActiveDirs.Count;
+        for (int i = 0; i < WorkerDeques.Length; i++) queueDepth += WorkerDeques[i].Count;
+        queueDepth += DeferredRemovals.Count;
       }
       long cpuMs = -1;
       try {
-        cpuMs = (long)Math.Round(Process.GetCurrentProcess().TotalProcessorTime.TotalMilliseconds);
+        using (var proc = Process.GetCurrentProcess()) {
+          cpuMs = (long)Math.Round(proc.TotalProcessorTime.TotalMilliseconds);
+        }
       } catch {
         cpuMs = -1;
       }
@@ -777,12 +959,12 @@ public static class WorktreeFiles {
 
       // Older NTFS DACLs can contain inherited entries without INHERITED_ACE.
       // Accept that representation only when it matches Windows' inheritance calculation.
+      Require(parentDir != null && parentDir.SecurityBytes != null, "derive-acl");
       var mapping = new GenericMapping { Read = 0x120089, Write = 0x120116,
         Execute = 0x1200a0, All = 0x1f01ff };
-      IntPtr expected;
-      Require(parentDir != null && parentDir.SecurityBytes != null &&
-        CreatePrivateObjectSecurityEx(parentDir.SecurityBytes, IntPtr.Zero, out expected, IntPtr.Zero,
-          directory, DaclAutoInherit, Token, ref mapping),
+      IntPtr expected = IntPtr.Zero;
+      Require(CreatePrivateObjectSecurityEx(parentDir.SecurityBytes, IntPtr.Zero, out expected, IntPtr.Zero,
+        directory, DaclAutoInherit, Token, ref mapping),
         "derive-acl", Marshal.GetLastWin32Error());
       try {
         int length = GetSecurityDescriptorLength(expected);
@@ -829,9 +1011,13 @@ public static class WorktreeFiles {
       Volatile.Write(ref OpenDirCount, 0);
     }
 
+    static int CompareChildEntries(ChildEntry a, ChildEntry b) {
+      return StringComparer.Ordinal.Compare(a.Relative, b.Relative);
+    }
+
     bool EnumerateNextBatch(WorkerState worker, DirState dir, out List<ChildEntry> batch) {
       batch = null;
-      while (!StopRequested) {
+      while (!StopRequested && !IsPastInspectCutoff(dir.Relative)) {
         byte[] buf = worker.EnumBuffer;
         if (!GetFileInformationByHandleEx(dir.Handle, FileFullDirectoryInfo, buf, buf.Length)) {
           int err = Marshal.GetLastWin32Error();
@@ -863,9 +1049,11 @@ public static class WorktreeFiles {
                 !name.Contains("\ufffd") && name.IndexOf('\\') < 0 && name.IndexOf('/') < 0 &&
                 name.IndexOf(':') < 0 && name.IndexOf('\0') < 0,
                 "ambiguous-entry-name");
-              bool expectDir = (attrs & (Directory | Reparse)) == Directory;
-              if (expectDir) dirs.Add(new ChildEntry(name, child, true));
-              else leaves.Add(new ChildEntry(name, child, false));
+              if (!IsPastInspectCutoff(child)) {
+                bool expectDir = (attrs & (Directory | Reparse)) == Directory;
+                if (expectDir) dirs.Add(new ChildEntry(name, child, true));
+                else leaves.Add(new ChildEntry(name, child, false));
+              }
               worker.CurrentPath = dir.Relative;
             }
           }
@@ -874,7 +1062,10 @@ public static class WorktreeFiles {
           offset += next;
         }
         if (leaves.Count > 0 || dirs.Count > 0) {
-          // Process leaves before subdirectories so LIFO keeps open directory handles bounded.
+          // Process leaves before subdirectories in Ordinal order so LIFO bounds open directory
+          // handles while converging quickly toward the lexicographically earliest failure.
+          if (leaves.Count > 1) leaves.Sort(CompareChildEntries);
+          if (dirs.Count > 1) dirs.Sort(CompareChildEntries);
           if (dirs.Count > 0) leaves.AddRange(dirs);
           batch = leaves;
           return true;
@@ -933,6 +1124,7 @@ public static class WorktreeFiles {
 
     void InspectEntry(
       WorkerState worker,
+      int workerIndex,
       DirState parentDir,
       string name,
       string relative,
@@ -941,13 +1133,20 @@ public static class WorktreeFiles {
       bool insideModules,
       bool selected,
       int depth,
-      out bool transferredToChildDir
+      bool isDeferredRetry,
+      out bool transferredToChildDir,
+      out bool deferredRemoval
     ) {
       transferredToChildDir = false;
+      deferredRemoval = false;
+      if (IsPastInspectCutoff(relative)) return;
       worker.CurrentPath = relative;
-      Require(depth < MaxDepth && Interlocked.Increment(ref Count) <= MaxEntries, "inspection-limit");
+      if (!isDeferredRetry) {
+        Require(depth < MaxDepth && Interlocked.Increment(ref Count) <= MaxEntries, "inspection-limit");
+      }
       if (StageId != 0) {
-        RemoveEntry(worker, parentDir, name, relative, expectDir, isRoot, depth, out transferredToChildDir);
+        RemoveEntry(worker, workerIndex, parentDir, name, relative, expectDir, isRoot, depth, isDeferredRetry,
+          out transferredToChildDir, out deferredRemoval);
         return;
       }
       bool noWritersTarget = NoWriters && Targets != null && Targets.Contains(relative);
@@ -999,7 +1198,7 @@ public static class WorktreeFiles {
         CheckSecurity(worker, security, parentDir, directory);
         Interlocked.Increment(ref EntriesDone);
 
-        if (directory && !reparse) {
+        if (directory && !reparse && !IsPastInspectCutoff(relative)) {
           bool childSelected = selected || (Targets != null && Targets.Contains(relative));
           var dirState = new DirState(
             handle,
@@ -1024,7 +1223,7 @@ public static class WorktreeFiles {
           transferredToChildDir = true;
           handle = null; // Ownership transferred to dirState.
           lock (Sync) {
-            ActiveDirs.Push(dirState);
+            WorkerDeques[workerIndex].AddLast(dirState);
             Monitor.PulseAll(Sync);
           }
         }
@@ -1033,23 +1232,69 @@ public static class WorktreeFiles {
       }
     }
 
+    bool TryCheckHardlinkCandidate(WorkerState worker, SafeFileHandle parentHandle, string name, out bool isHardlink) {
+      isHardlink = false;
+      try {
+        using (var probe = OpenRelative(worker, parentHandle, name, ReadAttributes,
+            ShareReadWrite | ShareDelete, 0u)) {
+          if (!GetFileInformationByHandleEx(probe, FileStandardInfo, worker.Buffer, 24)) return false;
+          uint links = BitConverter.ToUInt32(worker.Buffer, 16);
+          bool isDir = worker.Buffer[21] != 0;
+          isHardlink = !isDir && links > 1;
+          return true;
+        }
+      } catch {
+        return false;
+      }
+    }
+
+    void EnqueueDeferredRemoval(DirState parentDir, ChildEntry child) {
+      lock (Sync) {
+        DeferredRemovals.Enqueue(new DeferredRemoval(parentDir, child));
+        if (DeferredRemovals.Count >= 64) {
+          DrainingDeferred = true;
+        }
+        Monitor.PulseAll(Sync);
+      }
+    }
+
     // Keep each ancestor open without delete sharing. A reparse point is a leaf, and
     // deletion acts on the very handle inspected, even for read-only store hardlinks.
     void RemoveEntry(
       WorkerState worker,
+      int workerIndex,
       DirState parentDir,
       string name,
       string relative,
       bool expectDir,
       bool isRoot,
       int depth,
-      out bool transferredToChildDir
+      bool isDeferredRetry,
+      out bool transferredToChildDir,
+      out bool deferredRemoval
     ) {
       transferredToChildDir = false;
+      deferredRemoval = false;
       bool openAsDir = isRoot || expectDir;
       uint access = Delete | ReadAttributes | (openAsDir ? FileListDirectory : 0u);
       uint openOptions = (!isRoot && expectDir) ? FileDirectoryFile : 0u;
-      SafeFileHandle handle = OpenRelative(worker, parentDir.Handle, name, access, ShareReadWrite, openOptions);
+      SafeFileHandle handle;
+      try {
+        handle = OpenRelative(worker, parentDir.Handle, name, access, ShareReadWrite, openOptions);
+      } catch (Refusal err) {
+        if (err.Check != "open-entry/32" || openAsDir || isRoot || isDeferredRetry || MaxWorkers <= 1) {
+          throw;
+        }
+        // Two workers deleting hardlink aliases of the same file can collide on DELETE sharing.
+        // Defer multi-link aliases to a quiescent serial pass while preserving external-lock refusal.
+        bool isHardlink;
+        if (TryCheckHardlinkCandidate(worker, parentDir.Handle, name, out isHardlink) && isHardlink) {
+          EnqueueDeferredRemoval(parentDir, new ChildEntry(name, relative, false));
+          deferredRemoval = true;
+          return;
+        }
+        handle = OpenRelative(worker, parentDir.Handle, name, access, ShareReadWrite, openOptions);
+      }
       try {
         uint tag;
         uint attrs = ReadAttributesAndTag(worker, handle, out tag);
@@ -1109,7 +1354,7 @@ public static class WorktreeFiles {
           transferredToChildDir = true;
           handle = null; // Ownership transferred to dirState; deleted post-order in CascadeCompletion.
           lock (Sync) {
-            ActiveDirs.Push(dirState);
+            WorkerDeques[workerIndex].AddLast(dirState);
             Monitor.PulseAll(Sync);
           }
           return;
@@ -1123,70 +1368,175 @@ public static class WorktreeFiles {
       }
     }
 
-    bool TryDequeueLocked(out WorkTask task) {
+    bool HasDequeWorkLocked() {
+      for (int i = 0; i < WorkerDeques.Length; i++) {
+        if (WorkerDeques[i].Count > 0) return true;
+      }
+      return false;
+    }
+
+    bool HasPendingWorkLocked() {
+      return DeferredRemovals.Count > 0 || HasDequeWorkLocked();
+    }
+
+    bool TryDequeueFromDequeLocked(LinkedList<DirState> deque, bool steal, out WorkTask task) {
       task = default(WorkTask);
-      while (ActiveDirs.Count > 0) {
-        DirState dir = ActiveDirs.Peek();
+      string cutoff = StageId == 0 ? FailureCutoff : null;
+      while (deque.Count > 0) {
+        LinkedListNode<DirState> node = steal ? deque.First : deque.Last;
+        DirState dir = node.Value;
+        if (cutoff != null && dir.Relative.Length > 0 &&
+            StringComparer.Ordinal.Compare(dir.Relative, cutoff) >= 0) {
+          deque.Remove(node);
+          task.IsPrune = true;
+          task.Dir = dir;
+          return true;
+        }
+        if (cutoff != null) {
+          while (dir.NextIndex < dir.Batch.Count &&
+              StringComparer.Ordinal.Compare(dir.Batch[dir.NextIndex].Relative, cutoff) >= 0) {
+            dir.NextIndex++;
+          }
+        }
         if (dir.NextIndex < dir.Batch.Count) {
-          task.IsEnum = false;
           task.Dir = dir;
           task.Child = dir.Batch[dir.NextIndex++];
           dir.PendingChildren++;
           if (dir.NextIndex == dir.Batch.Count && dir.EnumDone) {
-            ActiveDirs.Pop();
+            deque.Remove(node);
           }
           return true;
         }
         if (!dir.EnumDone && !dir.EnumInFlight) {
-          ActiveDirs.Pop();
+          deque.Remove(node);
+          if (cutoff != null && dir.Relative.Length > 0 &&
+              StringComparer.Ordinal.Compare(dir.Relative, cutoff) >= 0) {
+            task.IsPrune = true;
+            task.Dir = dir;
+            return true;
+          }
           dir.EnumInFlight = true;
           task.IsEnum = true;
           task.Dir = dir;
           return true;
         }
-        ActiveDirs.Pop();
+        deque.Remove(node);
       }
       return false;
     }
 
-    void WorkerLoop(int workerIndex, ManualResetEventSlim startGate, int totalWorkers) {
-      if (Interlocked.Increment(ref ReadyWorkers) == totalWorkers) {
-        startGate.Set();
-      } else {
-        startGate.Wait();
+    bool TryDequeueLocked(int workerIndex, out WorkTask task) {
+      task = default(WorkTask);
+      if (DeferredInFlight) return false;
+      if (DeferredRemovals.Count > 0 && (DrainingDeferred || !HasDequeWorkLocked())) {
+        if (BusyWorkers > 0) return false;
+        DeferredRemoval deferred = DeferredRemovals.Dequeue();
+        if (DeferredRemovals.Count == 0) DrainingDeferred = false;
+        DeferredInFlight = true;
+        task.IsDeferredRemoval = true;
+        task.Dir = deferred.ParentDir;
+        task.Child = deferred.Child;
+        return true;
       }
-      using (var worker = new WorkerState()) {
-        try {
-          while (true) {
-            WorkTask task;
+      // Owner pops LIFO from its own deque; idle peers steal shallowest work from another deque.
+      if (TryDequeueFromDequeLocked(WorkerDeques[workerIndex], false, out task)) return true;
+      int total = WorkerDeques.Length;
+      for (int offset = 1; offset < total; offset++) {
+        int peer = (workerIndex + offset) % total;
+        if (TryDequeueFromDequeLocked(WorkerDeques[peer], true, out task)) return true;
+      }
+      task = default(WorkTask);
+      return false;
+    }
+
+    void WorkerLoop(int workerIndex, ManualResetEventSlim startGate, int totalWorkers) {
+      try {
+        if (Interlocked.Increment(ref ReadyWorkers) == totalWorkers) {
+          startGate.Set();
+        } else {
+          startGate.Wait();
+        }
+        using (var worker = new WorkerState())
+        using (var permit = new WorkerPermit(PermitPrefix, HostCap, (ProcessId + workerIndex) % HostCap)) {
+          if (permit.FallbackLocal) {
+            PermitFallback = true;
             lock (Sync) {
-              while (true) {
+              if (EffectiveWorkers > 2) EffectiveWorkers = 2;
+            }
+          }
+          while (true) {
+            if (StopRequested) return;
+            int currentEffective;
+            bool hasWork;
+            lock (Sync) {
+              currentEffective = EffectiveWorkers;
+              hasWork = HasPendingWorkLocked();
+              if (!hasWork && BusyWorkers == 0) {
+                Monitor.PulseAll(Sync);
+                return;
+              }
+            }
+            if (workerIndex >= currentEffective || !hasWork) {
+              permit.Release();
+              lock (Sync) {
                 if (StopRequested) return;
-                if (workerIndex >= EffectiveWorkers && ActiveDirs.Count > 0) {
-                  Monitor.Wait(Sync);
-                  continue;
-                }
-                if (TryDequeueLocked(out task)) {
-                  BusyWorkers++;
-                  break;
-                }
-                if (BusyWorkers == 0) {
+                if (!HasPendingWorkLocked() && BusyWorkers == 0) {
                   Monitor.PulseAll(Sync);
                   return;
                 }
-                Monitor.Wait(Sync);
+                if (workerIndex >= EffectiveWorkers || !HasPendingWorkLocked()) {
+                  Monitor.Wait(Sync, 200);
+                }
+              }
+              continue;
+            }
+            if (!permit.FallbackLocal && !permit.IsHeld) {
+              bool acquired = workerIndex == 0
+                ? permit.TryAcquireWait(100)
+                : permit.TryAcquireNonBlocking();
+              if (!acquired) {
+                if (workerIndex > 0) {
+                  lock (Sync) {
+                    if (StopRequested) return;
+                    if (!HasPendingWorkLocked() && BusyWorkers == 0) {
+                      Monitor.PulseAll(Sync);
+                      return;
+                    }
+                    Monitor.Wait(Sync, 50);
+                  }
+                }
+                continue;
               }
             }
+
+            WorkTask task;
+            lock (Sync) {
+              if (StopRequested) return;
+              if (workerIndex >= EffectiveWorkers) continue;
+              if (!TryDequeueLocked(workerIndex, out task)) {
+                if (!HasPendingWorkLocked() && BusyWorkers == 0) {
+                  Monitor.PulseAll(Sync);
+                  return;
+                }
+                Monitor.Wait(Sync, 50);
+                continue;
+              }
+              BusyWorkers++;
+            }
+
             bool transferred = false;
+            bool deferred = false;
             try {
-              if (task.IsEnum) {
+              if (task.IsPrune) {
+                CascadeCompletion(worker, task.Dir, false, true);
+              } else if (task.IsEnum) {
                 List<ChildEntry> nextBatch;
                 if (EnumerateNextBatch(worker, task.Dir, out nextBatch) && !StopRequested) {
                   lock (Sync) {
                     task.Dir.Batch = nextBatch;
                     task.Dir.NextIndex = 0;
                     task.Dir.EnumInFlight = false;
-                    ActiveDirs.Push(task.Dir);
+                    WorkerDeques[workerIndex].AddLast(task.Dir);
                     Monitor.PulseAll(Sync);
                   }
                 } else {
@@ -1195,6 +1545,7 @@ public static class WorktreeFiles {
               } else {
                 InspectEntry(
                   worker,
+                  workerIndex,
                   task.Dir,
                   task.Child.Name,
                   task.Child.Relative,
@@ -1203,19 +1554,32 @@ public static class WorktreeFiles {
                   task.Dir.InsideModules,
                   task.Dir.Selected,
                   task.Dir.Depth + 1,
-                  out transferred
+                  task.IsDeferredRemoval,
+                  out transferred,
+                  out deferred
                 );
               }
             } catch (Exception error) {
               RecordFailure(error, worker.CurrentPath);
               if (task.IsEnum) {
-                lock (Sync) {
-                  task.Dir.EnumInFlight = false;
-                  Monitor.PulseAll(Sync);
+                if (!StopRequested) {
+                  try {
+                    CascadeCompletion(worker, task.Dir, false, true);
+                  } catch {
+                    lock (Sync) {
+                      task.Dir.EnumInFlight = false;
+                      Monitor.PulseAll(Sync);
+                    }
+                  }
+                } else {
+                  lock (Sync) {
+                    task.Dir.EnumInFlight = false;
+                    Monitor.PulseAll(Sync);
+                  }
                 }
               }
             } finally {
-              if (!task.IsEnum && !transferred) {
+              if (!task.IsEnum && !task.IsPrune && !transferred && !deferred) {
                 try {
                   CascadeCompletion(worker, task.Dir, true, false);
                 } catch (Exception error) {
@@ -1223,16 +1587,19 @@ public static class WorktreeFiles {
                 }
               }
               lock (Sync) {
+                if (task.IsDeferredRemoval) DeferredInFlight = false;
                 BusyWorkers--;
-                if (BusyWorkers == 0 || StopRequested) Monitor.PulseAll(Sync);
+                if (BusyWorkers == 0 || StopRequested || task.IsDeferredRemoval) Monitor.PulseAll(Sync);
               }
             }
           }
-        } finally {
-          lock (DoneSync) {
-            RunningWorkers--;
-            if (RunningWorkers == 0) Monitor.PulseAll(DoneSync);
-          }
+        }
+      } catch (Exception error) {
+        RecordFailure(error, ".");
+      } finally {
+        lock (DoneSync) {
+          RunningWorkers--;
+          if (RunningWorkers == 0) Monitor.PulseAll(DoneSync);
         }
       }
     }
@@ -1303,8 +1670,9 @@ public static class WorktreeFiles {
 
         FallbackPath = ".";
         bool transferred;
+        bool deferred;
         try {
-          InspectEntry(initWorker, rootParentDir, rootName, "", true, true, false, Targets == null, 0, out transferred);
+          InspectEntry(initWorker, 0, rootParentDir, rootName, "", true, true, false, Targets == null, 0, false, out transferred, out deferred);
         } catch (Exception error) {
           RecordFailure(error, initWorker.CurrentPath);
           throw;
@@ -1320,43 +1688,58 @@ public static class WorktreeFiles {
 
       int workerCount = MaxWorkers;
       var threads = new Thread[workerCount];
+      int startedThreads = 0;
       ReadyWorkers = 0;
       using (var startGate = new ManualResetEventSlim(false)) {
-        RunningWorkers = workerCount;
-        for (int i = 0; i < workerCount; i++) {
-          int index = i;
-          var thread = new Thread(delegate() { WorkerLoop(index, startGate, workerCount); });
-          thread.IsBackground = true;
-          threads[i] = thread;
-          thread.Start();
-        }
+        try {
+          for (int i = 0; i < workerCount; i++) {
+            int index = i;
+            var thread = new Thread(delegate() { WorkerLoop(index, startGate, workerCount); });
+            thread.IsBackground = true;
+            lock (DoneSync) { RunningWorkers++; }
+            try {
+              thread.Start();
+            } catch {
+              lock (DoneSync) { RunningWorkers--; }
+              throw;
+            }
+            threads[startedThreads++] = thread;
+          }
 
-        long lastProgressMs = 0;
-        long lastAdjustMs = 0;
-        int waitSliceMs = Math.Min(2000, Math.Max(1, ProgressIntervalMs));
-        while (true) {
-          lock (DoneSync) {
-            if (RunningWorkers == 0) break;
-            Monitor.Wait(DoneSync, waitSliceMs);
-            if (RunningWorkers == 0) break;
+          long lastProgressMs = 0;
+          long lastAdjustMs = 0;
+          int waitSliceMs = Math.Min(250, Math.Max(1, ProgressIntervalMs));
+          while (true) {
+            lock (DoneSync) {
+              if (RunningWorkers == 0) break;
+              Monitor.Wait(DoneSync, waitSliceMs);
+              if (RunningWorkers == 0) break;
+            }
+            long nowMs = WalkClock.ElapsedMilliseconds;
+            if (nowMs - lastAdjustMs >= 250) {
+              lastAdjustMs = nowMs;
+              AdjustConcurrency();
+            }
+            if (!StopRequested && nowMs - lastProgressMs >= ProgressIntervalMs) {
+              lastProgressMs = nowMs;
+              WriteLine(FormatStatsJson("progress"));
+            }
           }
-          long nowMs = WalkClock.ElapsedMilliseconds;
-          if (nowMs - lastAdjustMs >= 2000) {
-            lastAdjustMs = nowMs;
-            AdjustConcurrency();
+        } finally {
+          // Always release the barrier, wake waiters, and join every started worker before
+          // disposing any shared directory handles, even after partial startup or I/O exceptions.
+          StopRequested = true;
+          startGate.Set();
+          lock (Sync) {
+            Monitor.PulseAll(Sync);
           }
-          if (!StopRequested && nowMs - lastProgressMs >= ProgressIntervalMs) {
-            lastProgressMs = nowMs;
-            WriteLine(FormatStatsJson("progress"));
+          for (int i = 0; i < startedThreads; i++) {
+            threads[i].Join();
           }
-        }
-
-        for (int i = 0; i < threads.Length; i++) {
-          threads[i].Join();
+          DisposeAllOpenDirs();
         }
       }
 
-      DisposeAllOpenDirs();
       Refusal recorded;
       string recordedPath;
       if (TryGetRecordedFailure(out recorded, out recordedPath)) {
@@ -1377,10 +1760,11 @@ Add-Type -TypeDefinition ([Text.Encoding]::UTF8.GetString([Convert]::FromBase64S
 $inputData = [Console]::In.ReadToEnd() | ConvertFrom-Json
 $targets = if ($null -eq $inputData.targets) { $null } else { ,([string[]]$inputData.targets) }
 $maxWorkers = if ($null -eq $inputData.maxWorkers) { 0 } else { [int]$inputData.maxWorkers }
+$hostWorkerCap = if ($null -eq $inputData.hostWorkerCap) { 0 } else { [int]$inputData.hostWorkerCap }
 $progressIntervalMs = if ($null -eq $inputData.progressIntervalMs) { 0 } else { [int]$inputData.progressIntervalMs }
 $expectedEntries = if ($null -eq $inputData.expectedEntries) { 0L } else { [long]$inputData.expectedEntries }
 $budgetMs = if ($null -eq $inputData.budgetMs) { 0L } else { [long]$inputData.budgetMs }
-[WorktreeFiles]::Run($inputData.root, [string[]]$inputData.links, [string[]]$inputData.modules, [bool]$inputData.privateStage, $targets, [bool]$inputData.noWriters, $inputData.removeStageId, $inputData.finished, $inputData.expectedVolumeSerial, $maxWorkers, $progressIntervalMs, $expectedEntries, $budgetMs)
+[WorktreeFiles]::Run($inputData.root, [string[]]$inputData.links, [string[]]$inputData.modules, [bool]$inputData.privateStage, $targets, [bool]$inputData.noWriters, $inputData.removeStageId, $inputData.finished, $inputData.expectedVolumeSerial, $maxWorkers, $inputData.hostConcurrencyNamespace, $hostWorkerCap, $progressIntervalMs, $expectedEntries, $budgetMs)
 } catch {
   [Console]::Write('powershell-bootstrap')
 }
@@ -1538,14 +1922,16 @@ const parseWalkerLine = (line: string): ParsedWalkerLine => {
 
 /**
  * Derives a walk's scan timeout from expected entry count and the shared setup step limit so
- * callers do not duplicate fixed timeouts.
+ * callers do not duplicate fixed timeouts. Returns 0 when `maxBudgetMs` is already exhausted.
  */
 export const windowsWalkBudgetMs = (options?: {
   readonly expectedEntries?: number | undefined;
   readonly maxBudgetMs?: number | undefined;
   readonly minBudgetMs?: number | undefined;
 }) => {
-  const maxBudgetMs = Math.max(1, Math.floor(options?.maxBudgetMs ?? SETUP_STEP_LIMIT_MS));
+  const rawMax = options?.maxBudgetMs ?? SETUP_STEP_LIMIT_MS;
+  if (!Number.isFinite(rawMax) || rawMax <= 0) return 0;
+  const maxBudgetMs = Math.floor(rawMax);
   const expectedEntries = options?.expectedEntries;
   if (expectedEntries === undefined || !Number.isFinite(expectedEntries) || expectedEntries <= 0) {
     return maxBudgetMs;
@@ -1566,9 +1952,10 @@ export const formatWindowsWalkProgress = (
   mode: "inspect" | "remove" = "inspect",
 ) => {
   const walkersNote = event.activeWalkers > 1 ? `, ${event.activeWalkers} active walkers` : "";
+  const cpuNote = event.cpuMs >= 0 ? `, cpu ${formatDurationSeconds(event.cpuMs)}` : "";
   if (event.type === "done") {
     const verb = mode === "remove" ? "removed" : "verified";
-    return `${verb} ${event.entries} entries in ${formatDurationSeconds(event.elapsedMs)} (${event.rate} entries/s, peak ${event.peakInFlight} opens, peak ${event.peakOpenDirs} open dirs, avg open ${event.avgOpenMs} ms${walkersNote})`;
+    return `${verb} ${event.entries} entries in ${formatDurationSeconds(event.elapsedMs)} (${event.rate} entries/s, peak ${event.peakInFlight} opens, peak ${event.peakOpenDirs} open dirs, avg open ${event.avgOpenMs} ms${cpuNote}${walkersNote})`;
   }
   const projection =
     event.projectedTotalMs !== undefined
@@ -1576,7 +1963,7 @@ export const formatWindowsWalkProgress = (
         ? `, est. ${formatDurationMinutes(event.projectedTotalMs)}, projected overrun +${formatDurationMinutes(event.projectedOverrunMs)}`
         : `, est. ${formatDurationMinutes(event.projectedTotalMs)}`
       : "";
-  return `${event.entries} entries (${event.rate} entries/s, ${event.workers}/${event.maxWorkers} workers, ${event.openDirs} open dirs, avg open ${event.avgOpenMs} ms${walkersNote}${projection})`;
+  return `${event.entries} entries (${event.rate} entries/s, ${event.workers}/${event.maxWorkers} workers, peak ${event.peakInFlight} opens, ${event.openDirs} open dirs, queue ${event.queueDepth}, avg open ${event.avgOpenMs} ms${cpuNote}${walkersNote}${projection})`;
 };
 
 // @effect-diagnostics-next-line extendsNativeError:off - runs before workspace dependencies are installed without an Effect runtime.
@@ -1598,6 +1985,9 @@ export class WindowsWorktreeInspectionError extends Error {
     const refusedAttributes = options?.refusedAttributes;
     const detail = formatInspectionDetail(check, refusedAttributes, entryPath);
     super(`Windows worktree inspection failed (${detail})`);
+    if (check === "scan-timeout" || check === "bootstrap-timeout") {
+      this.name = "TimeoutError";
+    }
     this.check = check;
     this.detail = detail;
     if (entryPath !== undefined) this.entryPath = entryPath;
@@ -1628,19 +2018,38 @@ const runWindowsWorktreeFiles = (
 
     const scanTimeoutMs =
       options.scanTimeoutMs ?? windowsWalkBudgetMs({ expectedEntries: options.expectedEntries });
-    const bootstrapTimeoutMs = Math.max(scanTimeoutMs, SETUP_STEP_LIMIT_MS);
+    if (scanTimeoutMs <= 0) {
+      reject(new WindowsWorktreeInspectionError("scan-timeout"));
+      return;
+    }
+    const totalTimeoutMs = options.totalTimeoutMs;
+    if (totalTimeoutMs !== undefined && (!Number.isFinite(totalTimeoutMs) || totalTimeoutMs <= 0)) {
+      reject(new WindowsWorktreeInspectionError("scan-timeout"));
+      return;
+    }
+    const totalDeadlineMs =
+      totalTimeoutMs === undefined ? undefined : performance.now() + totalTimeoutMs;
+    const bootstrapTimeoutMs =
+      totalTimeoutMs === undefined ? Math.max(scanTimeoutMs, SETUP_STEP_LIMIT_MS) : totalTimeoutMs;
     const progressIntervalMs = options.progressIntervalMs ?? SETUP_HEARTBEAT_MS;
-    const child = NodeChildProcess.spawn(
-      NodePath.join(systemRoot, "System32", "WindowsPowerShell", "v1.0", "powershell.exe"),
-      [
-        "-NoLogo",
-        "-NoProfile",
-        "-NonInteractive",
-        "-EncodedCommand",
-        Buffer.from(inspect, "utf16le").toString("base64"),
-      ],
-      { windowsHide: true, stdio: ["pipe", "pipe", "pipe"] },
-    );
+
+    let child: NodeChildProcess.ChildProcess;
+    try {
+      child = NodeChildProcess.spawn(
+        NodePath.join(systemRoot, "System32", "WindowsPowerShell", "v1.0", "powershell.exe"),
+        [
+          "-NoLogo",
+          "-NoProfile",
+          "-NonInteractive",
+          "-EncodedCommand",
+          Buffer.from(inspect, "utf16le").toString("base64"),
+        ],
+        { windowsHide: true, stdio: ["pipe", "pipe", "pipe"] },
+      );
+    } catch {
+      reject(new WindowsWorktreeInspectionError("powershell-spawn"));
+      return;
+    }
 
     let settled = false;
     let ready = false;
@@ -1662,7 +2071,13 @@ const runWindowsWorktreeFiles = (
       if (settled) return;
       settled = true;
       cleanup();
-      if (killChild) child.kill();
+      if (killChild) {
+        try {
+          child.kill();
+        } catch {
+          // Process may have already exited.
+        }
+      }
       reject(error);
     };
 
@@ -1684,25 +2099,28 @@ const runWindowsWorktreeFiles = (
     options.signal?.addEventListener("abort", onAbort, { once: true });
 
     const { links = [], modules = [], privateStage = false, targets } = options;
-    // PowerShell 5.1 can read redirected stdin in the console codepage.
-    const payload = JSON.stringify({
-      root,
-      links,
-      modules,
-      privateStage,
-      targets,
-      noWriters: options.noWriters,
-      removeStageId: removeStageId?.toString(),
-      finished: finishedNs === undefined ? undefined : (finishedNs / 100n).toString(),
-      expectedVolumeSerial: options.expectedVolumeSerial?.toString(),
-      maxWorkers: options.maxWorkers,
-      progressIntervalMs,
-      expectedEntries: options.expectedEntries,
-      budgetMs: scanTimeoutMs,
-    }).replace(
-      /[^\x20-\x7e]/g,
-      (character) => "\\u" + character.charCodeAt(0).toString(16).padStart(4, "0"),
-    );
+    const buildPayload = (budgetMs: number) =>
+      // PowerShell 5.1 can read redirected stdin in the console codepage.
+      JSON.stringify({
+        root,
+        links,
+        modules,
+        privateStage,
+        targets,
+        noWriters: options.noWriters,
+        removeStageId: removeStageId?.toString(),
+        finished: finishedNs === undefined ? undefined : (finishedNs / 100n).toString(),
+        expectedVolumeSerial: options.expectedVolumeSerial?.toString(),
+        maxWorkers: options.maxWorkers,
+        hostConcurrencyNamespace: options.hostConcurrencyNamespace,
+        hostWorkerCap: options.hostWorkerCap,
+        progressIntervalMs,
+        expectedEntries: options.expectedEntries,
+        budgetMs,
+      }).replace(
+        /[^\x20-\x7e]/g,
+        (character) => "\\u" + character.charCodeAt(0).toString(16).padStart(4, "0"),
+      );
 
     const handleLine = (rawLine: string) => {
       const line = rawLine.endsWith("\r") ? rawLine.slice(0, -1) : rawLine;
@@ -1710,11 +2128,24 @@ const runWindowsWorktreeFiles = (
         if (line === readyMarker) {
           ready = true;
           clearTimeout(bootstrapTimer);
+          const remainingTotalMs =
+            totalDeadlineMs === undefined
+              ? scanTimeoutMs
+              : Math.floor(totalDeadlineMs - performance.now());
+          if (remainingTotalMs <= 0) {
+            fail(new WindowsWorktreeInspectionError("scan-timeout"), true);
+            return;
+          }
+          const effectiveScanMs = Math.min(scanTimeoutMs, remainingTotalMs);
           // PowerShell startup and Add-Type can dominate wall time on a busy host.
           scanTimer = setTimeout(() => {
             fail(new WindowsWorktreeInspectionError("scan-timeout"), true);
-          }, scanTimeoutMs);
-          child.stdin?.end(payload);
+          }, effectiveScanMs);
+          try {
+            child.stdin?.end(buildPayload(effectiveScanMs));
+          } catch {
+            fail(new WindowsWorktreeInspectionError("powershell-input"), true);
+          }
           return;
         }
         if (line === "powershell-bootstrap") {
@@ -1756,6 +2187,12 @@ const runWindowsWorktreeFiles = (
     child.on("error", () => fail(new WindowsWorktreeInspectionError("powershell-spawn")));
     child.stdin?.on("error", () =>
       fail(new WindowsWorktreeInspectionError("powershell-input"), true),
+    );
+    child.stdout?.on("error", () =>
+      fail(new WindowsWorktreeInspectionError("powershell-output"), true),
+    );
+    child.stderr?.on("error", () =>
+      fail(new WindowsWorktreeInspectionError("powershell-output"), true),
     );
     child.stderr?.on("data", (chunk: Buffer | string) => {
       // Drain stderr with a fixed cap so PowerShell never blocks on a full pipe.
@@ -1833,7 +2270,11 @@ const runWindowsWorktreeFiles = (
     });
 
     // The full native source exceeds CreateProcess's command-line limit when encoded as UTF-16.
-    child.stdin?.write(Buffer.from(worktreeFiles).toString("base64") + "\n");
+    try {
+      child.stdin?.write(Buffer.from(worktreeFiles).toString("base64") + "\n");
+    } catch {
+      fail(new WindowsWorktreeInspectionError("powershell-input"), true);
+    }
   });
 
 export const checkWindowsWorktreeFiles = (root: string, options: WindowsWorktreeWalkOptions = {}) =>
