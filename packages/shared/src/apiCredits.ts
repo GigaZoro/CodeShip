@@ -12,6 +12,8 @@ import {
   apiCreditExpiresAt,
   formatDuration,
   hasCurrentApiCreditConfirmation,
+  hasKnownApiCreditSpend,
+  isValidApiCreditSpend,
 } from "./usageLimits.ts";
 
 /**
@@ -165,25 +167,25 @@ function accountState(credit: ServerProviderApiCredit, now: number): ApiCreditAc
   )
     return "unpriced";
   if (credit.configurationError === undefined) {
-    if (credit.unpricedUsage) return "unpriced";
+    if (!hasKnownApiCreditSpend(credit)) return "unpriced";
     if (expiryMillis(credit.cycleEnd) <= now) return "expired";
     if (!hasCurrentApiCreditConfirmation(credit, now)) return "unattested";
   }
   if (credit.enabled === false) return "disabled";
   if (credit.configurationError !== undefined) return "error";
-  if (credit.grantStopped || credit.balanceState === "exhausted") return "spent";
+  if (
+    credit.grantStopped ||
+    credit.balanceState === "exhausted" ||
+    credit.stopKind === "grant_reached" ||
+    credit.stopKind === "provider_refused"
+  )
+    return "spent";
   return credit.estimatedRemainingUsd === null ? "unknown" : "available";
 }
 
 // Provider snapshots include the recorded spend. Only Usage computes a remaining estimate.
 function providerAccountState(credit: ServerProviderApiCredit, now: number) {
   const state = accountState(credit, now);
-  if (
-    credit.spendUsd === null &&
-    (state === "unknown" || state === "available" || state === "spent")
-  ) {
-    return "unpriced";
-  }
   return state === "unknown" ? "available" : state;
 }
 
@@ -321,7 +323,7 @@ export function formatApiCreditTotal(summary: ApiCreditSummary): string {
 }
 
 function unpricedAmount(spendUsd: number | null, grant: string): string {
-  return spendUsd !== null && spendUsd > 0
+  return isValidApiCreditSpend(spendUsd) && spendUsd > 0
     ? t("At least {spend} spent of {grant}", { spend: formatUsd(spendUsd), grant })
     : t("Unknown cost");
 }

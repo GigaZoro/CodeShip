@@ -60,11 +60,20 @@ it("excludes an unconfirmed key and a charge stop even when the raw amount is av
     ["unattested", { unattested: true, enabled: false }],
     ["charge_stopped", { chargeStopped: true, unattested: true, enabled: false }],
     ["unpriced", { unpricedUsage: true }],
+    ["unpriced", { spendUsd: null }],
+    ["unpriced", { spendUsd: -1 }],
+    ["unpriced", { spendUsd: Number.NaN }],
+    ["unpriced", { spendUsd: Number.POSITIVE_INFINITY }],
+    ["spent", { stopKind: "grant_reached" }],
+    ["spent", { stopKind: "provider_refused" }],
   ] as const) {
     const credit = { ...account.credit, ...guard };
     const summary = summarizeApiCredits([{ ...row, apiAccounts: [{ ...account, credit }] }], NOW);
     expect(summary.accounts[0]?.state).toBe(state);
     expect(summarizeProviderApiCredit(credit, NOW).state).toBe(state);
+    if (state === "unpriced" && "spendUsd" in guard) {
+      expect(formatApiCreditAmount(summary.accounts[0]!)).toBe("Unknown cost");
+    }
     expect(summary.next).toBeNull();
     expect(summary.usableGrantUsd).toBe(0);
   }
@@ -81,6 +90,9 @@ it("distinguishes a provider snapshot without an estimate from an unsafe credit 
   for (const guard of [
     { grantUsd: 0 },
     { spendUsd: null },
+    { spendUsd: -1 },
+    { spendUsd: Number.POSITIVE_INFINITY },
+    { spendUsd: Number.NaN },
     { unpricedUsage: true },
     { stopKind: "missing_usage" },
     { stopKind: "pricing_unavailable" },

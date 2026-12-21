@@ -5,7 +5,11 @@ import { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import type { ServerProvider } from "@t3tools/contracts/server";
 import type { ClaudeSettings } from "@t3tools/contracts/settings";
 import { settingsSecretLiteral } from "@t3tools/contracts/settingsSecretValue";
-import { refusalScopeCoversModel, shouldUseClaudeApiCredits } from "@t3tools/shared/usageLimits";
+import {
+  isValidApiCreditSpend,
+  refusalScopeCoversModel,
+  shouldUseClaudeApiCredits,
+} from "@t3tools/shared/usageLimits";
 import * as Cause from "effect/Cause";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
@@ -22,6 +26,7 @@ import * as SqlClient from "effect/sql/SqlClient";
 import * as Digest from "effect/crypto/Digest";
 import * as ServerSettings from "../serverSettings.ts";
 import type { AccountSpend, UsageService } from "../usage/UsageService.ts";
+import { creditStopReport, type CreditStopReport } from "./ApiCreditStops.ts";
 import { makeClaudeLaunchJournal } from "./claudeLaunchJournal.ts";
 import {
   makeApiCreditCheckUsage,
@@ -69,7 +74,9 @@ export function apiCreditCycle(anchor: string, nowMs: number) {
  */
 const API_CREDIT_GRANT_SAFETY_MARGIN = 0.1;
 
-export const API_CREDIT_GRANT_USED_REASON = `Grant used: stopped by CodeShip. Estimated spend this cycle reached the grant less a ${API_CREDIT_GRANT_SAFETY_MARGIN * 100}% safety margin, or could not be fully priced. It resumes next cycle.`;
+export const API_CREDIT_GRANT_USED_REASON = `CodeShip stopped API credit use because estimated spending reached the grant less a ${API_CREDIT_GRANT_SAFETY_MARGIN * 100}% safety margin or could not be fully priced. Review this account in Usage → API credits.`;
+const API_CREDIT_UNPRICED_REASON =
+  "Spending is unknown. CodeShip will check again when usage and prices are available.";
 
 export const API_CREDIT_CHARGE_REASON =
   "Anthropic reported a payment or charge. CodeShip blocked these API credits. Review billing and automatic reload in Anthropic Console. A credit check cannot lift this stop.";
@@ -79,6 +86,18 @@ export const BILLING_CONFIRMATION_REQUIRED =
 
 function grantCapUsd(grantUsd: number): number {
   return grantUsd * (1 - API_CREDIT_GRANT_SAFETY_MARGIN);
+}
+
+// Keep the fresh snapshot authoritative for charge stops. Only the matching meter
+// reading knows whether the grant stop was caused by an incomplete history.
+export function grantStopReason(
+  balance: ServerProviderApiCredit,
+  reading?: ServerProviderApiCredit,
+): string {
+  if (balance.chargeStopped) return API_CREDIT_CHARGE_REASON;
+  if (balance.unpricedUsage || (reading?.cycleEnd === balance.cycleEnd && reading.unpricedUsage))
+    return API_CREDIT_UNPRICED_REASON;
+  return API_CREDIT_GRANT_USED_REASON;
 }
 
 /** Unknown spend counts as spent: the grant is the only money agents may use. */
@@ -174,7 +193,9 @@ interface BalanceRow {
  */
 export class ApiCreditSpend extends Context.Service<
   ApiCreditSpend,
-  Pick<UsageService["Service"], "readAccountSpend" | "priceTokens">
+  Pick<UsageService["Service"], "readAccountSpend" | "priceTokens"> & {
+    readonly publishCreditStops?: (report: CreditStopReport) => Effect.Effect<void>;
+  }
 >()("t3/provider/ApiCreditBalance/ApiCreditSpend") {}
 
 export class ApiCreditBalance extends Context.Service<
@@ -614,17 +635,13 @@ export const make = Effect.gen(function* () {
     for (const [instanceId, balance] of balances) {
       if (balance.stopKind === "charge_reported") yield* disable(instanceId);
       const spent = history.get(instanceId);
+      const combined =
+        isValidApiCreditSpend(balance.spendUsd) && isValidApiCreditSpend(spent?.spendUsd)
+          ? balance.spendUsd + spent.spendUsd
+          : null;
+      const spendUsd = isValidApiCreditSpend(combined) ? combined : null;
       const unpricedUsage =
-        balance.unpricedUsage ||
-        spent === undefined ||
-        spent.unpricedUsage ||
-        spent.spendUsd === null ||
-        !Number.isFinite(spent.spendUsd) ||
-        spent.spendUsd < 0;
-      const spendUsd =
-        balance.spendUsd === null && spent?.spendUsd == null
-          ? null
-          : (balance.spendUsd ?? 0) + (spent?.spendUsd ?? 0);
+        balance.unpricedUsage || spent?.unpricedUsage === true || spendUsd === null;
       const stop = apiCreditGrantStopReached({
         grantUsd: balance.grantUsd,
         spendUsd,
@@ -640,9 +657,17 @@ export const make = Effect.gen(function* () {
       }
       result.set(instanceId, {
         ...current,
-        ...(stop && !current.stopKind
-          ? { stopKind: unpricedUsage ? ("meter_fault" as const) : ("grant_reached" as const) }
-          : {}),
+        ...(unpricedUsage && !current.chargeStopped
+          ? {
+              reason: API_CREDIT_UNPRICED_REASON,
+              stopKind:
+                current.unpricedUsage && current.stopKind
+                  ? current.stopKind
+                  : ("meter_fault" as const),
+            }
+          : stop && !current.stopKind
+            ? { stopKind: "grant_reached" as const }
+            : {}),
         spendUsd,
         unpricedUsage,
         estimatedRemainingUsd:
@@ -652,6 +677,8 @@ export const make = Effect.gen(function* () {
       });
     }
     if (changed) yield* PubSub.publish(changes, undefined);
+    if (usage.publishCreditStops)
+      yield* usage.publishCreditStops(creditStopReport(result, history));
     return result as ReadonlyMap<ProviderInstanceId, ServerProviderApiCredit>;
   });
   const meter = meterLock.withPermit(meterUnlocked());
@@ -661,12 +688,14 @@ export const make = Effect.gen(function* () {
     // A producer can be interrupted as history is read. Capture its completion
     // signal first, so even a receipt abandoned during the read forces a recheck.
     const receipt = active.get(instanceId);
-    yield* meterUnlocked();
+    const reading = (yield* meterUnlocked()).get(instanceId);
     const balance = yield* snapshot(instanceId);
     if (balance === undefined || balance.balanceState === "exhausted")
       return yield* new ApiCreditExhausted({
         instanceId,
-        reason: balance?.reason ?? "API credit is not configured or is exhausted.",
+        reason: balance?.grantStopped
+          ? grantStopReason(balance, reading)
+          : (balance?.reason ?? "API credit is not configured or is exhausted."),
       });
     return receipt?.cycleEnd === balance.cycleEnd ? receipt.done : undefined;
   }, meterLock.withPermit);

@@ -1,6 +1,18 @@
 {
   "customNotices": [
     {
+      "bundles": ["server"],
+      "license": "MIT",
+      "name": "LiteLLM Anthropic model pricing",
+      "sourceUrl": "https://github.com/BerriAI/litellm/blob/c88f817e5b1b7d5bfa7cfb1a1c6a36c134dcf4d9/model_prices_and_context_window.json",
+      "generatedNotices": [
+        {
+          "licenseId": "MIT",
+          "copyrights": ["Copyright (c) 2023 Berri AI"]
+        }
+      ]
+    },
+    {
       "bundles": ["desktop", "mobile"],
       "license": "MIT",
       "name": "Apple Speech engine (adapted from @react-native-ai/apple)",

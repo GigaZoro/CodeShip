@@ -65,10 +65,12 @@ import {
 } from "./usageAggregation.ts";
 import {
   attributeClaudeSpend,
+  CLAUDE_LAUNCH_RETENTION_MS,
   launchSpendsGrantOf,
   type ClaudeLaunch,
   type MeteredClaudeAccount,
 } from "./claudeSpendAttribution.ts";
+import anthropicRates from "./anthropicRates.json" with { type: "json" };
 import {
   createOverrideRateTable,
   parseRateTable,
@@ -136,6 +138,7 @@ const LITELLM_RATES_API_URL =
 const RATES_TTL_MS = 24 * 60 * 60 * 1000;
 
 const RATES_REFRESH_FLOOR_MS = 60 * 1000;
+const METER_RATE_WAIT_MS = 5_000;
 
 // mtime slack includes writes just before local midnight on the window's first day.
 const MTIME_SLACK_MS = 36 * 60 * 60 * 1000;
@@ -301,6 +304,11 @@ function sharedSessions(
 }
 
 export interface AccountSpend {
+  /** One or more of the same records count against more than one distinct grant. */
+  readonly sharedSpend?: true;
+  readonly unpricedModels?: ReadonlyArray<string>;
+  /** Positive history spend with no matching launch in a fully retained journal. */
+  readonly noApiLaunches?: true;
   readonly spendUsd: number | null;
   readonly unpricedUsage: boolean;
 }
@@ -516,6 +524,14 @@ export const make = Effect.gen(function* () {
   let ratesLastFailedAtMs: number | null = null;
   let ratesStatus: UsagePricing["status"] = "unavailable";
   const ratesLock = yield* Semaphore.make(1);
+  // All first-party Anthropic entries in the pinned LiteLLM snapshot go through the
+  // regular parser. Never fill gaps in a newer table with older prices.
+  const fallbackRates = yield* Effect.cached(
+    Effect.sync(() => parseRateTable(anthropicRates.models)),
+  );
+  const meterRates = Effect.suspend(() =>
+    rates.size === 0 ? fallbackRates : Effect.succeed(rates),
+  );
 
   const pricing = (): UsagePricing => ({
     status: ratesStatus,
@@ -553,6 +569,21 @@ export const make = Effect.gen(function* () {
     ),
   );
 
+  // One wait budget per fetch, including the mirror. Other receipts must not
+  // start a new five-second wait while the same request holds ratesLock.
+  let meterWaitUntilMs: number | undefined;
+  const fetchRateTable = Effect.gen(function* () {
+    meterWaitUntilMs = (yield* monotonicMillis) + METER_RATE_WAIT_MS;
+    const primary = yield* fetchRates(LITELLM_RATES_URL);
+    return primary ?? (yield* fetchRates(LITELLM_RATES_API_URL, "application/vnd.github.raw+json"));
+  }).pipe(
+    Effect.ensuring(
+      Effect.sync(() => {
+        meterWaitUntilMs = undefined;
+      }),
+    ),
+  );
+
   const loadRates = Effect.fn("UsageService.loadRates")(function* (force: boolean) {
     const now = yield* Clock.currentTimeMillis;
     const maxAgeMs = force ? RATES_REFRESH_FLOOR_MS : RATES_TTL_MS;
@@ -560,10 +591,7 @@ export const make = Effect.gen(function* () {
     if (ratesFetchedAtMs !== null && now - ratesFetchedAtMs < maxAgeMs) return;
     if (ratesLastFailedAtMs !== null && now - ratesLastFailedAtMs < RATES_REFRESH_FLOOR_MS) return;
 
-    let fetched = yield* fetchRates(LITELLM_RATES_URL);
-    if (fetched === null) {
-      fetched = yield* fetchRates(LITELLM_RATES_API_URL, "application/vnd.github.raw+json");
-    }
+    const fetched = yield* fetchRateTable;
     if (fetched === null) {
       ratesLastFailedAtMs = yield* Clock.currentTimeMillis;
       if (rates.size > 0) ratesStatus = "cached";
@@ -582,6 +610,9 @@ export const make = Effect.gen(function* () {
   });
 
   const ensureRates = (force: boolean) => ratesLock.withPermit(loadRates(force));
+  const warmRates = ratesLock
+    .withPermitsIfAvailable(1)(loadRates(false))
+    .pipe(Effect.forkIn(scope));
 
   // Rates are kept for RATES_TTL_MS, so a model released after the table was fetched would stay unpriced
   // that long. A scan that meets a model the table does not list refetches early: once per model against
@@ -599,6 +630,22 @@ export const make = Effect.gen(function* () {
     // A failed fetch leaves the models unchecked, so a later scan tries again.
     if (ratesFetchedAtMs === null || now - ratesFetchedAtMs >= RATES_REFRESH_FLOOR_MS) return;
     for (const model of unlisted) checkedUnlistedModels.add(model);
+  });
+
+  // Only an unpriced debit can delay admission. The budget includes waiting behind a
+  // background refresh. An unknown or still-unpriced model stays blocked.
+  const refreshMissingRates = Effect.fn("UsageService.refreshMissingRates")(function* (
+    models: ReadonlySet<string>,
+  ) {
+    const now = yield* monotonicMillis;
+    const waitMs = meterWaitUntilMs === undefined ? METER_RATE_WAIT_MS : meterWaitUntilMs - now;
+    if (waitMs > 0) {
+      // A timeout limits this reader, not the fetch. It may be the force refresh
+      // that acquired the lock first, and its late result can still price a receipt.
+      const refresh = yield* refreshForUnlistedModels(models).pipe(Effect.forkIn(scope));
+      yield* Fiber.join(refresh).pipe(Effect.timeoutOption(waitMs));
+    }
+    return yield* meterRates;
   });
 
   const refreshRates = ensureRates(true).pipe(
@@ -803,17 +850,22 @@ export const make = Effect.gen(function* () {
   };
   const savedUsageGaps = new Map<
     string,
-    { readonly kind: SavedUsageGapKind; readonly path: string }
+    {
+      readonly kind: SavedUsageGapKind;
+      readonly path: string;
+      readonly damagedFiles?: readonly string[];
+    }
   >();
   const gapKey = (kind: SavedUsageGapKind, file: string) => `${kind}\0${file}`;
   const reportGap = Effect.fn("UsageService.reportSavedUsageGap")(function* (
     kind: SavedUsageGapKind,
     file: string,
     cause: unknown,
+    damagedFiles?: readonly string[],
   ) {
     const key = gapKey(kind, file);
     if (savedUsageGaps.has(key)) return;
-    savedUsageGaps.set(key, { kind, path: file });
+    savedUsageGaps.set(key, { kind, path: file, ...(damagedFiles ? { damagedFiles } : {}) });
     yield* Effect.logError(SAVED_USAGE_GAPS[kind].log, { path: file, cause });
   });
   const recoverGap = (kind: SavedUsageGapKind, file: string) =>
@@ -823,8 +875,19 @@ export const make = Effect.gen(function* () {
   const clearGap = (kind: SavedUsageGapKind, file: string) => {
     savedUsageGaps.delete(gapKey(kind, file));
   };
-  const savedUsageGapMessage = () => {
-    const kinds = new Set([...savedUsageGaps.values()].map(({ kind }) => kind));
+  const savedUsageGapMessage = (meterDir?: string) => {
+    const kinds = new Set<SavedUsageGapKind>();
+    for (const { kind, damagedFiles } of savedUsageGaps.values()) {
+      // A shard may contain several providers. Only narrow a gap when every lost row
+      // has an absolute path in a readable index. A lost shard or source can affect any home.
+      if (
+        meterDir !== undefined &&
+        damagedFiles &&
+        !damagedFiles.some((file) => isWithinDirectory(file, meterDir))
+      )
+        continue;
+      kinds.add(kind);
+    }
     const messages = (Object.keys(SAVED_USAGE_GAPS) as SavedUsageGapKind[])
       .filter((kind) => kinds.has(kind))
       .map((kind) => SAVED_USAGE_GAPS[kind].message);
@@ -856,7 +919,17 @@ export const make = Effect.gen(function* () {
       : null;
     const complete = Option.isSome(shape) && entriesDropped === 0 && sourcesDropped === 0;
     const metadata = Option.getOrUndefined(shape);
+    const dropped =
+      !complete && metadata && sourcesDropped === 0 && Option.isSome(fileRows)
+        ? Object.keys(fileRows.value.files).filter((file) => !entries.has(file))
+        : [];
+    const damagedFiles =
+      dropped.length > 0 &&
+      dropped.every((file) => path.isAbsolute(file) && path.normalize(file) === file)
+        ? dropped
+        : undefined;
     return {
+      damagedFiles,
       version,
       entries,
       sources,
@@ -977,11 +1050,16 @@ export const make = Effect.gen(function* () {
     mergedInputs.set(file, "incomplete");
     clearGap("read", file);
     if (claimedPath !== undefined) clearGap("claim", claimedPath);
-    yield* reportGap("incomplete", file, {
-      version: decoded.version ?? null,
-      entriesDropped: decoded.entriesDropped,
-      sourcesDropped: decoded.sourcesDropped,
-    });
+    yield* reportGap(
+      "incomplete",
+      file,
+      {
+        version: decoded.version ?? null,
+        entriesDropped: decoded.entriesDropped,
+        sourcesDropped: decoded.sourcesDropped,
+      },
+      decoded.damagedFiles,
+    );
     return "incomplete" as const;
   });
 
@@ -2470,6 +2548,7 @@ export const make = Effect.gen(function* () {
         scannedFiles: 0,
         skippedFiles: 0,
         malformedRecords: 0,
+        latestMalformedMs: -Infinity,
         sessionIds: new Set<string>(),
         counted: false,
       }));
@@ -2491,6 +2570,11 @@ export const make = Effect.gen(function* () {
         const count = counts[source]!;
         const { dir } = scannedDirs[source]!;
         count.malformedRecords += file.malformedRecords.length;
+        if (attribute) {
+          for (const timestamp of file.malformedRecords) {
+            count.latestMalformedMs = Math.max(count.latestMalformedMs, timestamp);
+          }
+        }
         if (file.records.length === 0) {
           count.skippedFiles++;
           continue;
@@ -2525,8 +2609,8 @@ export const make = Effect.gen(function* () {
         }
       }
 
-      const sources: UsageSource[] = [];
-      const savedUsageMessage = savedUsageGapMessage();
+      const sources: Array<UsageSource & { readonly latestMalformedMs?: number }> = [];
+      const summaryGap = attribute ? undefined : savedUsageGapMessage();
       for (const [
         index,
         {
@@ -2543,6 +2627,7 @@ export const make = Effect.gen(function* () {
       ] of scannedDirs.entries()) {
         const { scannedFiles, skippedFiles, malformedRecords, sessionIds, counted } =
           counts[index]!;
+        const savedUsageMessage = attribute ? savedUsageGapMessage(dir) : summaryGap;
         const savedUsageGap = savedUsageMessage !== undefined && transcriptFormats.has(provider);
         const sourceMessage = savedUsageGap
           ? [message, savedUsageMessage].filter(Boolean).join(" ")
@@ -2562,7 +2647,7 @@ export const make = Effect.gen(function* () {
                 ? status === "failed"
                   ? "failed"
                   : "missing"
-                : malformedRecords > 0
+                : malformedRecords > 0 && !attribute
                   ? status === undefined || status === "ok"
                     ? "partial"
                     : status
@@ -2570,6 +2655,11 @@ export const make = Effect.gen(function* () {
           scannedFiles,
           skippedFiles,
           malformedRecords,
+          // The ordinary summary uses calendar days. Grants sharing one directory may
+          // have different start times even within the same day.
+          ...(attribute && malformedRecords > 0
+            ? { latestMalformedMs: counts[index]!.latestMalformedMs }
+            : {}),
           distinctSessions: sessionIds.size,
           message:
             malformedRecords > 0
@@ -2601,7 +2691,19 @@ export const make = Effect.gen(function* () {
       } satisfies UsageSummary;
     });
 
-    if (flight === undefined) return yield* finish();
+    if (flight === undefined) {
+      const first = yield* finish();
+      if (!attribute) return first;
+      const missing = new Set(
+        first.buckets.filter((bucket) => bucket.unpricedRecords > 0).map((bucket) => bucket.model),
+      );
+      if (missing.size === 0) return first;
+      const refreshed = yield* refreshMissingRates(missing);
+      if (refreshed === scanRates) return first;
+      scanRates = refreshed;
+      scanPricing = pricing();
+      return yield* finish();
+    }
 
     const windowEndMs =
       hourlyWindow?.untilTimeMs ??
@@ -2839,17 +2941,30 @@ export const make = Effect.gen(function* () {
   const priceTokens: UsageService["Service"]["priceTokens"] = Effect.fn("UsageService.priceTokens")(
     function* (items) {
       const { settings } = yield* readSettings;
-      yield* ensureRates(false);
+      if (items.length === 0) return [];
+      yield* loadSavedRates;
+      yield* warmRates;
       const overrides = createOverrideRateTable(settings.usagePriceOverrides);
       const aliases = resolveModelAliases(settings.usageModelAliases);
-      return items.map(({ model, totals }) => {
-        const priced = priceUsage(
-          rates,
-          { model: aliases.get(model) ?? model, totals, speed: "standard", reportedCostUsd: null },
-          overrides,
-        );
-        return priced.costSource === "unpriced" ? null : priced.costUsd;
-      });
+      const records = items.map(({ model, totals }) => ({
+        model: aliases.get(model) ?? model,
+        totals,
+        speed: "standard" as const,
+        reportedCostUsd: null,
+      }));
+      const price = (table: RateTable) =>
+        records.map((record) => {
+          const priced = priceUsage(table, record, overrides);
+          return priced.costSource === "unpriced" ? null : priced.costUsd;
+        });
+      const current = yield* meterRates;
+      const first = price(current);
+      const missing = new Set(
+        records.filter((_, index) => first[index] === null).map((record) => record.model),
+      );
+      if (missing.size === 0) return first;
+      const refreshed = yield* refreshMissingRates(missing);
+      return refreshed === current ? first : price(refreshed);
     },
   );
 
@@ -2871,6 +2986,7 @@ export const make = Effect.gen(function* () {
     const transcriptDirs = new Map<string, TranscriptSource>();
     const metered: Array<MeteredClaudeAccount> = [];
     const launchedDirs = new Map<ProviderInstanceId, ReadonlySet<string>>();
+    const withoutLaunches = new Set<ProviderInstanceId>();
     const resolveDirs = (instanceIds: ReadonlyArray<ProviderInstanceId>, claudeDirs: string[]) =>
       resolveTranscriptDirs(
         settings,
@@ -2884,18 +3000,17 @@ export const make = Effect.gen(function* () {
         Effect.map(({ dirs }) => new Map(dirs.map((source) => [source.dir, source]))),
       );
     for (const account of meterable) {
-      const launched = [
-        ...new Set(
-          launches
-            .filter(
-              (launch) =>
-                launch.historyDir !== "" &&
-                launchSpendsGrantOf(launch, account) &&
-                (launch.endedAtMs ?? Infinity) >= account.sinceMs,
-            )
-            .map((launch) => launch.historyDir),
-        ),
-      ];
+      const matching = launches.filter(
+        (launch) =>
+          launchSpendsGrantOf(launch, account) && (launch.endedAtMs ?? Infinity) >= account.sinceMs,
+      );
+      if (
+        matching.length === 0 &&
+        account.sinceMs >= DateTime.toEpochMillis(now) - CLAUDE_LAUNCH_RETENTION_MS
+      ) {
+        withoutLaunches.add(account.instanceId);
+      }
+      const launched = [...new Set(matching.map(({ historyDir }) => historyDir).filter(Boolean))];
       const ownDirs = yield* resolveDirs([account.instanceId], []);
       const ranIn = yield* resolveDirs([], launched);
       for (const [dir, source] of [...ownDirs, ...ranIn]) transcriptDirs.set(dir, source);
@@ -2928,17 +3043,15 @@ export const make = Effect.gen(function* () {
       )).keys(),
     );
     const earliestSinceMs = Math.min(...metered.map(({ sinceMs }) => sinceMs));
-    // Metering gates paid turns, so it never waits on the network: it prices with the rates on
-    // hand and refreshes stale ones in the background. What they cannot price counts as spent.
-    // Not under ratesLock: a refresh holds it for the whole fetch.
     yield* loadSavedRates;
-    yield* ensureRates(false).pipe(Effect.forkIn(scope));
     const startedAtMs = DateTime.toEpochMillis(now);
     const windowStartMs = earliestSinceMs - MTIME_SLACK_MS;
     const listings = new Map<string, Listing>();
     const scannedDirs = yield* Effect.forEach([...transcriptDirs.values()], (source) =>
       scanTranscriptDir(source, windowStartMs, listings, () => {}),
     );
+    // Start a background refresh for stale prices. Only unpriced debits wait for it.
+    yield* warmRates;
     const summary = yield* aggregateSummary(
       {
         timeZone: "UTC",
@@ -2954,7 +3067,7 @@ export const make = Effect.gen(function* () {
         windowStartMs,
         retentionCutoffMs: retainedSince,
         startedAtMs,
-        rates,
+        rates: yield* meterRates,
         pricing: pricing(),
       },
       undefined,
@@ -2966,7 +3079,7 @@ export const make = Effect.gen(function* () {
         };
       },
     );
-    for (const [index, { instanceId, historyDirs }] of metered.entries()) {
+    for (const [index, { instanceId, historyDirs, sinceMs }] of metered.entries()) {
       const buckets = summary.buckets.filter((bucket) =>
         bucket.sourcePath?.split(PAYER_SEPARATOR).includes(String(index)),
       );
@@ -2976,16 +3089,38 @@ export const make = Effect.gen(function* () {
       // A history folder Claude has not created yet holds no spend. With no folder at all, or one
       // the account ran in gone, its spend cannot be known.
       const incomplete = sources.some(
-        ({ status, fingerprint }) =>
-          status !== "ok" &&
-          (status !== "missing" || launchedDirs.get(instanceId)!.has(fingerprint.resolvedHomePath)),
+        ({ status, fingerprint, latestMalformedMs }) =>
+          (latestMalformedMs !== undefined && latestMalformedMs >= sinceMs) ||
+          (status !== "ok" &&
+            (status !== "missing" ||
+              launchedDirs.get(instanceId)!.has(fingerprint.resolvedHomePath))),
       );
+      const spendUsd =
+        sources.length === 0 ? null : buckets.reduce((total, bucket) => total + bucket.costUsd, 0);
+      const shared = buckets.some(
+        (bucket) =>
+          (bucket.costUsd > 0 || bucket.unpricedRecords > 0) &&
+          bucket.sourcePath
+            ?.split(PAYER_SEPARATOR)
+            .some(
+              (payer) =>
+                metered[Number(payer)]!.linkedPlanInstanceId !==
+                metered[index]!.linkedPlanInstanceId,
+            ),
+      );
+      const unpricedModels = [
+        ...new Set(
+          buckets.filter((bucket) => bucket.unpricedRecords > 0).map((bucket) => bucket.model),
+        ),
+      ].sort();
       result.set(instanceId, {
-        spendUsd:
-          sources.length === 0
-            ? null
-            : buckets.reduce((total, bucket) => total + bucket.costUsd, 0),
-        unpricedUsage: incomplete || buckets.some((bucket) => bucket.unpricedRecords > 0),
+        spendUsd,
+        unpricedUsage: incomplete || unpricedModels.length > 0,
+        ...(unpricedModels.length > 0 ? { unpricedModels } : {}),
+        ...(shared ? { sharedSpend: true as const } : {}),
+        ...(spendUsd !== null && spendUsd > 0 && withoutLaunches.has(instanceId)
+          ? { noApiLaunches: true as const }
+          : {}),
       });
     }
     yield* schedulePersist;
