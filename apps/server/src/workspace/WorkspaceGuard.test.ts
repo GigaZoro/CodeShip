@@ -1187,6 +1187,126 @@ describe.skipIf(isWindowsHost)("WorkspaceGuard", () => {
         assert.isNull(yield* store.readRecoveryBreaker(worktreePath));
       }).pipe(Effect.provide(layerGuardWithStore)),
     );
+
+    it.effect(
+      "marks a WorktreeRecreateError as breakerTripped when recoverCheckout trips the breaker",
+      () => {
+        const failingGit = Layer.mergeAll(
+          layerRealGit,
+          Layer.effect(
+            GitWorkflowService.GitWorkflowService,
+            Effect.gen(function* () {
+              const real = yield* GitWorkflowService.GitWorkflowService;
+              return {
+                ...real,
+                createWorktree: (input) =>
+                  Effect.fail(
+                    new GitCommandError({
+                      operation: "GitVcsDriver.createWorktree",
+                      command: "git worktree add",
+                      cwd: input.cwd,
+                      detail: "fatal: generic recreate failure",
+                    }),
+                  ),
+              };
+            }),
+          ).pipe(Layer.provide(layerRealGit)),
+        );
+        const layerFailingGuard = WorkspaceGuard.layer.pipe(
+          Layer.provide(guardDependencies),
+          Layer.provideMerge(layerStore),
+          Layer.provideMerge(failingGit),
+        );
+        return Effect.gen(function* () {
+          const { worktreePath, thread } = yield* missingWorktree("feat/breaker-flag");
+          const guard = yield* WorkspaceGuard.WorkspaceGuard;
+          const first = failureOf(
+            yield* Effect.exit(guard.ensure(thread, { entryPoint: "turn-start" })),
+          );
+          const store = yield* WorktreeOwnershipStore;
+
+          assert.strictEqual(first?._tag, "WorktreeRecreateError");
+          assert.isTrue(WorkspaceGuard.isWorkspaceBreakerTripped(first));
+          assert.strictEqual(
+            yield* store.readRecoveryBreaker(worktreePath),
+            "feat/breaker-flag@unknown",
+          );
+        }).pipe(Effect.provide(layerFailingGuard));
+      },
+    );
+  });
+
+  describe("branch_in_use", () => {
+    it.effect(
+      "fails closed with branch_in_use without moving leftover files when another worktree holds the branch",
+      () =>
+        Effect.gen(function* () {
+          const { root, worktreePath, thread } = yield* missingWorktree("cs/run-11");
+          git(root, "worktree", "prune");
+          const { worktreesDir } = yield* ServerConfig.ServerConfig;
+          const otherWorktree = NodePath.join(worktreesDir, "project", "other-run-11");
+          git(root, "worktree", "add", "-q", otherWorktree, "cs/run-11");
+          NodeFS.mkdirSync(worktreePath, { recursive: true });
+          NodeFS.writeFileSync(NodePath.join(worktreePath, "draft.md"), "unsaved work");
+          const guard = yield* WorkspaceGuard.WorkspaceGuard;
+
+          const error = failureOf(
+            yield* Effect.exit(guard.ensure(thread, { entryPoint: "turn-start" })),
+          );
+
+          assert.strictEqual(error?._tag, "WorkspaceMissingDiagnostic");
+          assert.strictEqual(
+            error?._tag === "WorkspaceMissingDiagnostic" ? error.reason : undefined,
+            "branch_in_use",
+          );
+          assert.strictEqual(
+            error?._tag === "WorkspaceMissingDiagnostic" ? error.code : undefined,
+            "workspace_missing:branch_in_use",
+          );
+          assert.include(
+            error?.message ?? "",
+            "its branch is already checked out in another worktree",
+          );
+          assert.deepEqual(NodeFS.readdirSync(worktreePath), ["draft.md"]);
+          assert.isTrue(isLive(otherWorktree));
+
+          git(root, "worktree", "remove", "--force", otherWorktree);
+          const recovered = yield* guard.ensure(thread, {
+            entryPoint: "turn-start",
+            explicitRetry: true,
+          });
+          assert.strictEqual(recovered._tag, "recovered");
+          assert.isTrue(isLive(worktreePath));
+          const store = yield* WorktreeOwnershipStore;
+          assert.isNull(yield* store.readRecoveryBreaker(worktreePath));
+        }).pipe(Effect.provide(layerGuardWithStore)),
+    );
+
+    it.effect(
+      "still recovers a detached worktree when another worktree checks out its old branch",
+      () =>
+        Effect.gen(function* () {
+          const { root, worktreePath, thread } = yield* missingWorktree("cs/detached-run");
+          const head = git(root, "rev-parse", "cs/detached-run");
+          git(root, "worktree", "prune");
+          const { worktreesDir } = yield* ServerConfig.ServerConfig;
+          const otherWorktree = NodePath.join(worktreesDir, "project", "other-detached-run");
+          git(root, "worktree", "add", "-q", otherWorktree, "cs/detached-run");
+          const store = yield* WorktreeOwnershipStore;
+          yield* store.upsertWorkspace({
+            worktreePath,
+            lastKnownHeadSha: head,
+            headState: "detached",
+          });
+          const guard = yield* WorkspaceGuard.WorkspaceGuard;
+
+          const outcome = yield* guard.ensure(thread, { entryPoint: "turn-start" });
+
+          assert.strictEqual(outcome._tag, "recovered");
+          assert.strictEqual(git(worktreePath, "rev-parse", "HEAD"), head);
+          assert.strictEqual(git(worktreePath, "branch", "--show-current"), "");
+        }).pipe(Effect.provide(layerGuardWithStore)),
+    );
   });
 
   it.effect("a checkout repaired by hand clears the breaker left from its failed recovery", () =>

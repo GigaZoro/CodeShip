@@ -196,6 +196,36 @@ it.layer(layerTest)("Git references and remote configuration", (it) => {
       }),
   );
 
+  it.effect(
+    "skips branch names listed in avoidBranches case-insensitively without flattening",
+    () =>
+      Effect.gen(function* () {
+        const cwd = yield* makeTmpDir();
+        yield* initRepoWithCommit(cwd);
+        const driver = yield* GitVcsDriver.GitVcsDriver;
+        yield* git(cwd, ["checkout", "-b", "t3-abcd1234"]);
+
+        const renamed = yield* driver.renameBranch({
+          cwd,
+          oldBranch: "t3-abcd1234",
+          newBranch: "cs/autopilot-run",
+          avoidBranches: ["cs/autopilot-run", "CS/Autopilot-Run-1"],
+        });
+
+        assert.equal(renamed.branch, "cs/autopilot-run-2");
+        assert.equal(yield* git(cwd, ["branch", "--show-current"]), "cs/autopilot-run-2");
+
+        const exact = yield* driver.renameBranch({
+          cwd,
+          oldBranch: "cs/autopilot-run-2",
+          newBranch: "cs/autopilot-run",
+          exactName: true,
+          avoidBranches: ["cs/autopilot-run"],
+        });
+        assert.equal(exact.branch, "cs/autopilot-run");
+      }),
+  );
+
   it.effect("refuses exhausted automatic suffixes without changing existing branches", () =>
     Effect.gen(function* () {
       const cwd = yield* makeTmpDir();

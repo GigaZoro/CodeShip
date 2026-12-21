@@ -267,6 +267,8 @@ export interface GitRenameBranchInput {
   cwd: string;
   oldBranch: string;
   newBranch: string;
+  /** Additional branch names to skip when choosing an automatic suffix (e.g. unsettled threads). */
+  avoidBranches?: ReadonlyArray<string>;
 }
 
 export interface GitRenameBranchResult {

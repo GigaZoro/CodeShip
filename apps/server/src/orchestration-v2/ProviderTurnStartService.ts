@@ -2284,20 +2284,27 @@ export const layer: Layer.Layer<
         const readOnly =
           RuntimePolicy.isReadOnlyGuestRun(thread, current) ||
           (Predicate.hasProperty(sandboxPolicy, "type") && sandboxPolicy.type === "readOnly");
-        const followUpAt =
+        // Client on-return compaction is sent directly by the user's own submit; its demand belongs
+        // to the following user message, so it still counts as an explicit human retry.
+        const isPersonOnReturnCompaction =
+          message.idleCompaction === "onReturn" && isCompactionCommandMessage(message);
+        const isPersonMessage =
           typedByPersonInClient(message) &&
           message.role === "user" &&
           message.context?.guest === undefined &&
           !message.delegatedCompletion &&
-          !message.idleCompaction &&
+          (message.idleCompaction === undefined || isPersonOnReturnCompaction) &&
           !message.notification &&
           !message.senderThreadId &&
           !current.automaticContinuationOfRunId &&
           !current.restartContinuationOfRunId &&
-          (current.demandId === undefined ||
-            current.demandId === originalDemandId("message", thread.id, message.id))
-            ? DateTime.toEpochMillis(message.createdAt)
-            : undefined;
+          (isPersonOnReturnCompaction ||
+            current.demandId === undefined ||
+            current.demandId === originalDemandId("message", thread.id, message.id));
+        const followUpAt = isPersonMessage ? DateTime.toEpochMillis(message.createdAt) : undefined;
+        // A person releasing a failure-held queue also explicitly asked to retry recovery.
+        const explicitRetry =
+          followUpAt !== undefined || current.queueReleasedForFailure !== undefined;
         const failRecovery = Effect.fn("ProviderTurnStartService.failRecovery")(function* (
           error:
             | WorktreeRecreateNoBaseError
@@ -2330,7 +2337,15 @@ export const layer: Layer.Layer<
             return;
           }
           const setupFailed = error._tag === "RecoveredWorktreeSetupError";
-          if (retriesLater(error) && (!setupFailed || error.disposition === "retryable"))
+          // An automatic run whose recovery tripped the breaker would immediately hit circuit_open
+          // on retry, hiding this failure behind the breaker error.
+          const breakerBlocksRetry =
+            !explicitRetry && WorkspaceGuard.isWorkspaceBreakerTripped(error);
+          if (
+            retriesLater(error) &&
+            !breakerBlocksRetry &&
+            (!setupFailed || error.disposition === "retryable")
+          )
             return yield* error;
           if (setupFailed && error.disposition === "cancelled") {
             yield* settleRunBeforeStart({
@@ -2364,7 +2379,7 @@ export const layer: Layer.Layer<
           workspaceGuard.ensure(projection.thread, {
             entryPoint: "turn-start",
             readOnly,
-            explicitRetry: followUpAt !== undefined,
+            explicitRetry,
           }),
         );
         if (guarded._tag === "Failure") {
@@ -2385,6 +2400,12 @@ export const layer: Layer.Layer<
               Effect.mapError((cause) => {
                 if (cause._tag === "GitCommandError" && cause.operation === familyHookOperation)
                   return new RecoveredWorktreeSetupError({ detail: cause.detail });
+                if (WorkspaceGuard.isWorkspaceBranchCheckedOut(cause))
+                  return new WorkspaceGuard.WorkspaceMissingDiagnostic({
+                    reason: "branch_in_use",
+                    worktreePath,
+                    branch,
+                  });
                 return cause._tag === "WorktreeRecreateNoBaseError" ||
                   cause._tag === "RecoveredWorktreeSetupError" ||
                   cause._tag === "WorktreeReleaseReceiptError" ||
@@ -2425,7 +2446,7 @@ export const layer: Layer.Layer<
               workspaceGuard.ensure(projection.thread, {
                 entryPoint: "turn-start",
                 readOnly,
-                explicitRetry: followUpAt !== undefined,
+                explicitRetry,
                 overrideUnheldRelease: true,
               }),
             );

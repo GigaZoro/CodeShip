@@ -6275,3 +6275,85 @@ it.effect(
     }).pipe(Effect.provide(harness.layer));
   },
 );
+
+it.effect(
+  "passes unsettled same-project threads' branches as avoidBranches when renaming a generated branch",
+  () => {
+    let createdCount = 0;
+    const harness = makeHarness({
+      createWorktree: (input) =>
+        Effect.sync(() => {
+          createdCount += 1;
+          return {
+            worktree: {
+              path: `/repo-worktrees/feature-${createdCount}`,
+              refName: input.newRefName,
+              headSha: "abc",
+            },
+          } as never;
+        }),
+      generateBranchName: () => Effect.succeed({ branch: "cs/polybot-ado-autopilot-run-11" }),
+      renameBranch: (input) => {
+        const blocked = new Set((input.avoidBranches ?? []).map((name) => name.toLowerCase()));
+        const branch = blocked.has(input.newBranch.toLowerCase())
+          ? `${input.newBranch}-1`
+          : input.newBranch;
+        return Effect.succeed({ branch });
+      },
+    });
+    return Effect.gen(function* () {
+      const launches = yield* ThreadLaunch.ThreadLaunchService;
+      const threads = yield* ThreadManagement.ThreadManagementService;
+      const tracker = yield* WorktreeSetupTracker.WorktreeSetupTracker;
+      const waitPrepared = (id: ThreadId) =>
+        tracker.stream(id).pipe(
+          Stream.filter((snapshot) => snapshot?.phase === "done"),
+          Stream.runHead,
+        );
+      const unsettled = yield* launches.launch(
+        launchInput({
+          command: "command:launch:unsettled-branch-owner",
+          thread: "thread:launch:unsettled-branch-owner",
+          message: "Run 1",
+          workspace: { type: "worktree", baseRef: "main" },
+        }),
+      );
+      yield* waitPrepared(unsettled.threadId);
+      const settled = yield* launches.launch(
+        launchInput({
+          command: "command:launch:settled-branch-owner",
+          thread: "thread:launch:settled-branch-owner",
+          workspace: { type: "worktree", baseRef: "main", branch: "cs/settled-run-1" },
+        }),
+      );
+      yield* waitPrepared(settled.threadId);
+      yield* threads.dispatch({
+        type: "thread.settle",
+        commandId: CommandId.make("command:settle-branch-owner"),
+        threadId: settled.threadId,
+      });
+
+      const next = yield* launches.launch(
+        launchInput({
+          command: "command:launch:avoid-unsettled-branch",
+          thread: "thread:launch:avoid-unsettled-branch",
+          message: "Run 3",
+          workspace: { type: "worktree", baseRef: "main" },
+        }),
+      );
+      yield* waitPrepared(next.threadId);
+
+      assert.equal(
+        (yield* threads.getThreadShell(unsettled.threadId))?.branch,
+        "cs/polybot-ado-autopilot-run-11",
+      );
+      assert.equal(
+        (yield* threads.getThreadShell(next.threadId))?.branch,
+        "cs/polybot-ado-autopilot-run-11-1",
+      );
+      const lastRename = harness.renameBranch.mock.calls.at(-1)?.[0];
+      assert.include(lastRename?.avoidBranches ?? [], "cs/polybot-ado-autopilot-run-11");
+      assert.notInclude(lastRename?.avoidBranches ?? [], "cs/settled-run-1");
+    }).pipe(Effect.provide(harness.layer));
+  },
+);

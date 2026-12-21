@@ -18,6 +18,7 @@ import {
   formatWorkspaceRecoveryNotice,
   isWorkspaceDiskFull,
   isWorkspaceGitTimeout,
+  isWorktreeRecreateError,
   makeOwnershipReads,
   WorkspaceGuard,
   WorkspaceMissingDiagnostic,
@@ -33,6 +34,7 @@ import {
 
 export {
   formatWorkspaceRecoveryNotice,
+  isWorkspaceBreakerTripped,
   layerNoop,
   MANAGED_WORKTREE_LOCK_REASON,
   WorkspaceGuard,
@@ -199,10 +201,23 @@ const makeWorkspaceGuard = Effect.gen(function* () {
         refreshIndexInBackground: options.refreshIndexInBackground ?? true,
       })
       .pipe(
-        Effect.tapError((cause) =>
-          isWorkspaceGitTimeout(cause) || isWorkspaceDiskFull(cause)
-            ? Effect.void
-            : writeBreaker(worktreePath, epoch),
+        Effect.catchIf(
+          (cause) => !isWorkspaceGitTimeout(cause) && !isWorkspaceDiskFull(cause),
+          (cause) =>
+            writeBreaker(worktreePath, epoch).pipe(
+              Effect.andThen(
+                Effect.fail(
+                  isWorktreeRecreateError(cause) && !cause.breakerTripped
+                    ? new WorktreeRecreateError({
+                        worktreePath: cause.worktreePath,
+                        branch: cause.branch,
+                        cause: cause.cause,
+                        breakerTripped: true,
+                      })
+                    : cause,
+                ),
+              ),
+            ),
         ),
       );
     yield* writeBreaker(worktreePath, null);

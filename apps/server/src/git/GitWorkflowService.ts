@@ -223,6 +223,7 @@ export class GitWorkflowService extends Context.Service<
       readonly cwd: string;
       readonly oldBranch: string;
       readonly newBranch: string;
+      readonly avoidBranches?: ReadonlyArray<string>;
     }) => Effect.Effect<{ readonly branch: string }, GitManagerServiceError>;
   }
 >()("t3/git/GitWorkflowService") {}

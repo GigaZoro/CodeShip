@@ -16,11 +16,7 @@ import {
   ThreadId,
 } from "@t3tools/contracts/baseSchemas";
 import type { ChatAttachment } from "@t3tools/contracts/chatAttachment";
-import {
-  GitCommandError,
-  type GitManagerServiceError,
-  TextGenerationError,
-} from "@t3tools/contracts/git";
+import { GitCommandError, TextGenerationError } from "@t3tools/contracts/git";
 import type { AutoRoutingConstraints, ModelSelection } from "@t3tools/contracts/modelSelection";
 import {
   type OrchestrationV2Actor,
@@ -1303,33 +1299,50 @@ const make = Effect.gen(function* () {
             : Fiber.join(branchName);
         branchRename = yield* generatedName.pipe(
           Effect.flatMap(({ branch: newBranch, exactName }) =>
-            Effect.suspend(
-              (): Effect.Effect<
-                { readonly branch: string },
-                GitManagerServiceError | TaskFolderError
-              > =>
-                createdTaskFolder === null
-                  ? git.renameBranch({
-                      cwd: worktreeCwd,
-                      oldBranch,
-                      newBranch,
-                      ...(exactName ? { exactName: true } : {}),
-                    })
-                  : taskFolders.renameBranch({
-                      root: createdTaskFolder,
-                      oldBranch,
-                      newBranch,
-                      ...(exactName ? { exactName: true } : {}),
-                    }),
-            ).pipe(
+            Effect.gen(function* () {
+              // Avoid reusing a branch name still owned by another unsettled thread whose local
+              // branch was deleted, or later recovery collides with this checkout.
+              const avoidBranches = exactName
+                ? []
+                : yield* threads
+                    .getShellSnapshot({ projectId: input.projectId, location: "active" })
+                    .pipe(
+                      Effect.map((snapshot) =>
+                        snapshot.threads
+                          .filter(
+                            (candidate) =>
+                              candidate.id !== threadId &&
+                              candidate.worktreePath !== worktreeCwd &&
+                              candidate.branch !== null &&
+                              candidate.branch !== oldBranch &&
+                              candidate.settledAt === null &&
+                              candidate.settledOverride !== "settled",
+                          )
+                          .map((candidate) => candidate.branch!),
+                      ),
+                      Effect.orElseSucceed((): ReadonlyArray<string> => []),
+                    );
+              const renameInput = {
+                oldBranch,
+                newBranch,
+                ...(exactName ? { exactName: true } : {}),
+                ...(avoidBranches.length > 0 ? { avoidBranches } : {}),
+              };
               // A cancel must see the renamed branch, or its cleanup deletes the old name.
-              Effect.tap((renamed) =>
-                Effect.sync(() => {
+              return yield* Effect.uninterruptible(
+                Effect.gen(function* () {
+                  const renamed =
+                    createdTaskFolder === null
+                      ? yield* git.renameBranch({ cwd: worktreeCwd, ...renameInput })
+                      : yield* taskFolders.renameBranch({
+                          root: createdTaskFolder,
+                          ...renameInput,
+                        });
                   createdBranch = renamed.branch;
+                  return renamed;
                 }),
-              ),
-              Effect.uninterruptible,
-            ),
+              );
+            }),
           ),
           Effect.flatMap((renamed) =>
             Effect.gen(function* () {

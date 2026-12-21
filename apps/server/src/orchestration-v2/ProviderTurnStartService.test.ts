@@ -131,6 +131,7 @@ import {
 } from "../vcs/familyWorktreeCheckout.ts";
 import * as TerminalManager from "../terminal/Manager.ts";
 import { prepareLinkedWorktreeRemoval, windowsRemovalStage } from "../vcs/worktreeRemoval.ts";
+import { originalDemandId } from "./demandId.ts";
 import { layerNoTaskFolders, layerRealGit } from "./ProviderTurnStartService.testkit.ts";
 import * as WorktreeSetupTracker from "../project/WorktreeSetupTracker.ts";
 import * as ProjectService from "../project/ProjectService.ts";
@@ -322,6 +323,10 @@ function makeLocalCommandHarness(input: {
   readonly previousNativeSession?: boolean;
   readonly previousMessages?: ReadonlyArray<string>;
   readonly createdBy?: "agent" | "system";
+  readonly creationSource?: "web" | "mobile" | "mcp" | "server";
+  readonly idleCompaction?: "beforeCacheExpires" | "onReturn";
+  readonly demandId?: string;
+  readonly queueReleasedForFailure?: boolean;
   readonly scheduledTaskId?: ScheduledTaskId;
   readonly logoutFailure?: string;
   readonly openFailure?: unknown;
@@ -419,6 +424,15 @@ function makeLocalCommandHarness(input: {
       ? { automaticContinuationOfRunId: RunId.make("stopped-run") }
       : {}),
     ...(input.manualContinuation ? { manualContinuationOfRunId: RunId.make("stopped-run") } : {}),
+    ...(input.demandId === undefined ? {} : { demandId: input.demandId }),
+    ...(input.queueReleasedForFailure
+      ? {
+          queueReleasedForFailure: {
+            runId: RunId.make("failed-run"),
+            completedAtMs: DateTime.toEpochMillis(now),
+          },
+        }
+      : {}),
     ...(input.pinnedReviewHead === undefined && input.linkedReviewHead === undefined
       ? {}
       : { outputSchema: { type: "object" } }),
@@ -471,7 +485,8 @@ function makeLocalCommandHarness(input: {
     attachments: [],
     streaming: false,
     createdBy: input.createdBy ?? "user",
-    creationSource: input.createdBy === undefined ? "web" : "mcp",
+    creationSource: input.creationSource ?? (input.createdBy === undefined ? "web" : "mcp"),
+    ...(input.idleCompaction === undefined ? {} : { idleCompaction: input.idleCompaction }),
     ...(input.scheduledTaskId === undefined ? {} : { scheduledTaskId: input.scheduledTaskId }),
     createdAt: now,
     updatedAt: now,
@@ -4538,6 +4553,218 @@ effectIt.effect(
         },
       ]);
       expect(JSON.stringify(harness.events)).not.toContain("private git diagnostic");
+    }).pipe(Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)), Effect.scoped),
+);
+
+effectIt.effect(
+  "settles an automatic turn's breaker-tripping WorktreeRecreateError on attempt 1 instead of retrying into circuit_open",
+  () =>
+    Effect.gen(function* () {
+      const fileSystem = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const worktreesDir = yield* fileSystem.makeTempDirectoryScoped({
+        prefix: "t3-recreate-auto-breaker-",
+      });
+      const worktreePath = path.join(worktreesDir, "project", "restore");
+      const workspaceRoot = path.join(worktreesDir, "repo");
+      yield* fileSystem.makeDirectory(workspaceRoot);
+      const harness = makeLocalCommandHarness({
+        text: "Continue",
+        createdBy: "agent",
+        worktreesDir,
+        worktreePath,
+        workspaceRoot,
+        fileSystem,
+        realGuard: true,
+      });
+      harness.createWorktree.mockImplementation(() =>
+        Effect.fail(
+          new GitCommandError({
+            operation: "GitVcsDriver.createWorktree",
+            command: "git worktree add",
+            cwd: workspaceRoot,
+            detail: "fatal: generic recreate failure",
+          }),
+        ),
+      );
+
+      yield* harness.startWithRetry;
+
+      expect(harness.createWorktree).toHaveBeenCalledTimes(1);
+      expect(harness.projection().runs.at(-1)).toMatchObject({ status: "failed", startedAt: null });
+      expect(harness.projection().turnItems).toMatchObject([
+        {
+          type: "error",
+          failure: {
+            message: `Could not recreate the worktree for branch 'feature/restore' at ${worktreePath}.`,
+          },
+        },
+      ]);
+    }).pipe(Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)), Effect.scoped),
+);
+
+effectIt.effect(
+  "diagnoses branch_checked_out_in_worktree on attempt 1 and lets human onReturn compaction retry past a tripped breaker",
+  () =>
+    Effect.gen(function* () {
+      const fileSystem = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const worktreesDir = yield* fileSystem.makeTempDirectoryScoped({
+        prefix: "t3-recreate-branch-in-use-",
+      });
+      const worktreePath = path.join(worktreesDir, "project", "restore");
+      const workspaceRoot = path.join(worktreesDir, "repo");
+      yield* fileSystem.makeDirectory(workspaceRoot);
+
+      const initial = makeLocalCommandHarness({
+        text: "/compact",
+        previousMessages: ["Earlier prompt"],
+        idleCompaction: "onReturn",
+        demandId: originalDemandId("message", "thread-native-account-command", "owner-follow-up"),
+        worktreesDir,
+        worktreePath,
+        workspaceRoot,
+        fileSystem,
+        realGuard: true,
+      });
+      initial.tryHandlePromptCommand.mockReturnValue(Effect.succeed(false));
+      initial.createWorktree.mockImplementation(() =>
+        Effect.fail(
+          new GitCommandError({
+            operation: "GitVcsDriver.createWorktree",
+            command: "git worktree add",
+            cwd: workspaceRoot,
+            detail: "git worktree add failed (branch_checked_out_in_worktree) Exit code 128.",
+            reason: "branch_checked_out_in_worktree",
+          }),
+        ),
+      );
+
+      yield* initial.startWithRetry;
+
+      expect(initial.createWorktree).toHaveBeenCalledTimes(1);
+      expect(initial.projection().turnItems).toMatchObject([
+        {
+          type: "error",
+          failure: {
+            code: "workspace_missing:branch_in_use",
+            message: expect.stringContaining(
+              "its branch is already checked out in another worktree",
+            ),
+          },
+        },
+      ]);
+
+      // Background beforeCacheExpires compaction still respects the tripped breaker.
+      const backgroundCompact = makeLocalCommandHarness({
+        text: "/compact",
+        previousMessages: ["Earlier prompt"],
+        createdBy: "agent",
+        creationSource: "server",
+        idleCompaction: "beforeCacheExpires",
+        worktreesDir,
+        worktreePath,
+        workspaceRoot,
+        fileSystem,
+        realGuard: true,
+      });
+      backgroundCompact.tryHandlePromptCommand.mockReturnValue(Effect.succeed(false));
+      yield* backgroundCompact.startWithRetry;
+      expect(backgroundCompact.createWorktree).not.toHaveBeenCalled();
+      expect(backgroundCompact.projection().turnItems).toMatchObject([
+        {
+          type: "error",
+          failure: {
+            code: "workspace_missing:circuit_open",
+            message: expect.stringContaining("the last automatic recovery failed"),
+          },
+        },
+      ]);
+
+      // A human releasing a failure-held queued run also bypasses circuit_open.
+      const resumedQueued = makeLocalCommandHarness({
+        text: "Continue",
+        createdBy: "agent",
+        queueReleasedForFailure: true,
+        worktreesDir,
+        worktreePath,
+        workspaceRoot,
+        fileSystem,
+        realGuard: true,
+      });
+      resumedQueued.createWorktree.mockImplementation(() =>
+        Effect.fail(
+          new GitCommandError({
+            operation: "GitVcsDriver.createWorktree",
+            command: "git worktree add",
+            cwd: workspaceRoot,
+            detail: "git worktree add failed (branch_checked_out_in_worktree) Exit code 128.",
+            reason: "branch_checked_out_in_worktree",
+          }),
+        ),
+      );
+      yield* resumedQueued.startWithRetry;
+      expect(resumedQueued.createWorktree).toHaveBeenCalledTimes(1);
+      expect(resumedQueued.projection().turnItems).toMatchObject([
+        {
+          type: "error",
+          failure: {
+            code: "workspace_missing:branch_in_use",
+            message: expect.stringContaining(
+              "its branch is already checked out in another worktree",
+            ),
+          },
+        },
+      ]);
+
+      // A human return compaction in web or mobile bypasses circuit_open and retries recovery.
+      for (const creationSource of ["web", "mobile"] as const) {
+        const humanOnReturn = makeLocalCommandHarness({
+          text: "/compact",
+          previousMessages: ["Earlier prompt"],
+          creationSource,
+          idleCompaction: "onReturn",
+          ...(creationSource === "web"
+            ? {
+                demandId: originalDemandId(
+                  "message",
+                  "thread-native-account-command",
+                  "owner-follow-up-2",
+                ),
+              }
+            : {}),
+          worktreesDir,
+          worktreePath,
+          workspaceRoot,
+          fileSystem,
+          realGuard: true,
+        });
+        humanOnReturn.tryHandlePromptCommand.mockReturnValue(Effect.succeed(false));
+        humanOnReturn.createWorktree.mockImplementation(() =>
+          Effect.fail(
+            new GitCommandError({
+              operation: "GitVcsDriver.createWorktree",
+              command: "git worktree add",
+              cwd: workspaceRoot,
+              detail: "git worktree add failed (branch_checked_out_in_worktree) Exit code 128.",
+              reason: "branch_checked_out_in_worktree",
+            }),
+          ),
+        );
+        yield* humanOnReturn.startWithRetry;
+        expect(humanOnReturn.createWorktree).toHaveBeenCalledTimes(1);
+        expect(humanOnReturn.projection().turnItems).toMatchObject([
+          {
+            type: "error",
+            failure: {
+              code: "workspace_missing:branch_in_use",
+              message: expect.stringContaining(
+                "its branch is already checked out in another worktree",
+              ),
+            },
+          },
+        ]);
+      }
     }).pipe(Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)), Effect.scoped),
 );
 

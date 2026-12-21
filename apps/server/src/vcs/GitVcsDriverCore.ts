@@ -2362,6 +2362,7 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
   const resolveAvailableBranchName = Effect.fn("resolveAvailableBranchName")(function* (
     cwd: string,
     requestedBranch: string,
+    avoidBranches?: ReadonlyArray<string>,
   ) {
     // Exceeding the limit fails the command, so the set is never built from a partial list.
     const { stdout } = yield* executeGit(
@@ -2383,6 +2384,17 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
       const segments = branch.split("/");
       for (let index = 1; index < segments.length; index += 1) {
         blockedNames.add(segments.slice(0, index).join("/"));
+      }
+    }
+    if (avoidBranches !== undefined) {
+      for (const avoided of avoidBranches) {
+        const normalized = avoided.trim().toLowerCase();
+        if (normalized.length === 0) continue;
+        blockedNames.add(normalized);
+        const avoidedSegments = normalized.split("/");
+        for (let index = 1; index < avoidedSegments.length; index += 1) {
+          blockedNames.add(avoidedSegments.slice(0, index).join("/"));
+        }
       }
     }
     // An ancestor ref blocks every suffix beneath it, so flatten to a sibling.
@@ -8959,7 +8971,7 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
       Effect.gen(function* () {
         const targetBranch = input.exactName
           ? input.newBranch
-          : yield* resolveAvailableBranchName(input.cwd, input.newBranch);
+          : yield* resolveAvailableBranchName(input.cwd, input.newBranch, input.avoidBranches);
 
         yield* executeGit(
           "GitVcsDriver.renameBranch",

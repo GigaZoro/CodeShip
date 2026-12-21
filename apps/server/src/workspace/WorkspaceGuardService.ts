@@ -28,6 +28,7 @@ export class WorktreeRecreateError extends Schema.TaggedError<WorktreeRecreateEr
     worktreePath: Schema.String,
     branch: Schema.NullOr(Schema.String),
     cause: Schema.Defect(),
+    breakerTripped: Schema.optional(Schema.Boolean),
   },
 ) {
   private get diskFailure() {
@@ -54,9 +55,13 @@ export class WorktreeRecreateError extends Schema.TaggedError<WorktreeRecreateEr
   }
 }
 
-const isWorktreeRecreateError = Schema.is(WorktreeRecreateError);
+export const isWorktreeRecreateError = Schema.is(WorktreeRecreateError);
 export const isWorkspaceDiskFull = (cause: unknown) =>
   isWorktreeRecreateError(cause) && cause.reason === "disk_full";
+export const isWorkspaceBreakerTripped = (cause: unknown) =>
+  isWorktreeRecreateError(cause) && cause.breakerTripped === true;
+export const isWorkspaceBranchCheckedOut = (cause: unknown) =>
+  isGitCommandError(cause) && cause.reason === "branch_checked_out_in_worktree";
 
 export class WorktreeRecreateNoBaseError extends Schema.TaggedError<WorktreeRecreateNoBaseError>()(
   "WorktreeRecreateNoBaseError",
@@ -76,6 +81,7 @@ export const WorkspaceMissingReason = Schema.Literals([
   "foreign_checkout",
   "corrupted_zombie_nonempty",
   "human_locked",
+  "branch_in_use",
   "diverged",
   "detached_head_missing",
   "read_only",
@@ -93,6 +99,7 @@ export const workspaceMissingReasonText: Record<WorkspaceMissingReason, string> 
   corrupted_zombie_nonempty:
     "it lost its Git checkout but still holds files, which could not be moved aside",
   human_locked: "its Git worktree entry is locked by someone else",
+  branch_in_use: "its branch is already checked out in another worktree",
   diverged: "the last known commit and the pushed branch have diverged",
   detached_head_missing: "its detached commit no longer exists",
   read_only: "a read-only run cannot recreate it",
@@ -112,6 +119,10 @@ export class WorkspaceMissingDiagnostic extends Schema.TaggedError<WorkspaceMiss
     foundSha: Schema.optional(Schema.String),
   },
 ) {
+  get code(): string {
+    return `workspace_missing:${this.reason}`;
+  }
+
   override get message(): string {
     const shas =
       this.expectedSha !== undefined && this.foundSha !== undefined

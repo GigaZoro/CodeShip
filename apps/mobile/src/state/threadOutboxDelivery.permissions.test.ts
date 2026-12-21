@@ -641,6 +641,7 @@ describe("compaction before a queued send", () => {
       text: "/compact",
       attachments: [],
       idleCompaction: "onReturn",
+      compactionForMessageId: "message",
     },
     dispatchMode: "queue",
   };

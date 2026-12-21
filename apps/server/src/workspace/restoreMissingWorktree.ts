@@ -16,6 +16,7 @@ import { makeIsManagedWorktreePath } from "../worktreesDirectory.ts";
 import * as TaskFolders from "./TaskFolders.ts";
 import { gitObjectIdPattern } from "./WorktreeOwnershipStore.ts";
 import {
+  isWorkspaceBranchCheckedOut,
   isWorkspaceGitTimeout,
   isWorkspaceMissingDiagnostic,
   MANAGED_WORKTREE_LOCK_REASON,
@@ -185,21 +186,34 @@ export const makeWorktreeRecovery = Effect.gen(function* () {
     ),
   );
 
-  const worktreeLock = Effect.fn("WorkspaceGuard.worktreeLock")(function* (
-    cwd: string,
-    worktreePath: string,
-  ) {
-    const listed = yield* readGit(cwd, ["worktree", "list", "--porcelain"]);
-    if (listed.exitCode !== 0) return null;
-    for (const block of listed.stdout.split(/\r?\n\r?\n/)) {
-      const lines = block.split(/\r?\n/);
-      const entry = lines.find((line) => line.startsWith("worktree "))?.slice("worktree ".length);
-      if (entry === undefined || !(yield* samePath(entry, worktreePath))) continue;
-      const locked = lines.find((line) => line === "locked" || line.startsWith("locked "));
-      return locked === undefined ? null : { entry, reason: locked.slice("locked".length).trim() };
-    }
-    return null;
-  });
+  const inspectRegisteredWorktrees = Effect.fn("WorkspaceGuard.inspectRegisteredWorktrees")(
+    function* (cwd: string, worktreePath: string, branch: string | null) {
+      const listed = yield* readGit(cwd, ["worktree", "list", "--porcelain"]);
+      if (listed.exitCode !== 0) return { lock: null, branchCheckedOutElsewhere: false };
+      let lock: { readonly entry: string; readonly reason: string } | null = null;
+      let branchCheckedOutElsewhere = false;
+      const targetBranchRef = branch === null ? null : `refs/heads/${branch}`;
+      for (const block of listed.stdout.split(/\r?\n\r?\n/)) {
+        const lines = block.split(/\r?\n/);
+        const entry = lines.find((line) => line.startsWith("worktree "))?.slice("worktree ".length);
+        if (entry === undefined) continue;
+        if (yield* samePath(entry, worktreePath)) {
+          const locked = lines.find((line) => line === "locked" || line.startsWith("locked "));
+          if (locked !== undefined) {
+            lock = { entry, reason: locked.slice("locked".length).trim() };
+          }
+          continue;
+        }
+        if (targetBranchRef !== null) {
+          const entryBranch = lines
+            .find((line) => line.startsWith("branch "))
+            ?.slice("branch ".length);
+          if (entryBranch === targetBranchRef) branchCheckedOutElsewhere = true;
+        }
+      }
+      return { lock, branchCheckedOutElsewhere };
+    },
+  );
 
   const commitOf = (cwd: string, revision: string) =>
     readGit(cwd, ["rev-parse", "--verify", "--quiet", `${revision}^{commit}`]).pipe(
@@ -377,10 +391,21 @@ export const makeWorktreeRecovery = Effect.gen(function* () {
         branch,
       });
     }
-    const lock = yield* worktreeLock(cwd, worktreePath);
+    const { lock, branchCheckedOutElsewhere } = yield* inspectRegisteredWorktrees(
+      cwd,
+      worktreePath,
+      input.detached ? null : branch,
+    );
     if (lock !== null && lock.reason !== MANAGED_WORKTREE_LOCK_REASON) {
       return yield* new WorkspaceMissingDiagnostic({
         reason: "human_locked",
+        worktreePath,
+        branch,
+      });
+    }
+    if (branchCheckedOutElsewhere) {
+      return yield* new WorkspaceMissingDiagnostic({
+        reason: "branch_in_use",
         worktreePath,
         branch,
       });
@@ -437,6 +462,9 @@ export const makeWorktreeRecovery = Effect.gen(function* () {
     (cause: unknown): WorktreeRecoveryError => {
       if (isWorkspaceGitTimeout(cause) || isWorkspaceMissingDiagnostic(cause)) return cause;
       if (isWorktreeRecreateNoBaseError(cause)) return cause;
+      if (isWorkspaceBranchCheckedOut(cause)) {
+        return new WorkspaceMissingDiagnostic({ reason: "branch_in_use", worktreePath, branch });
+      }
       return new WorktreeRecreateError({ worktreePath, branch, cause });
     };
 

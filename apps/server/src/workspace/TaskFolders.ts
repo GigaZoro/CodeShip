@@ -202,6 +202,7 @@ export class TaskFolders extends Context.Service<
       readonly oldBranch: string;
       readonly newBranch: string;
       readonly exactName?: boolean;
+      readonly avoidBranches?: ReadonlyArray<string>;
     }) => Effect.Effect<{ readonly branch: string }, TaskFolderError>;
     /**
      * Puts back whatever is missing; `recreate` checks a branch out again at a path. When the
@@ -695,10 +696,19 @@ const make = Effect.gen(function* () {
     operation: TaskFolderError["operation"],
     branch: string,
     names: ReadonlyArray<ReadonlyArray<string>>,
+    avoidBranches?: ReadonlyArray<string>,
   ) => {
+    const avoided = new Set(
+      (avoidBranches ?? [])
+        .map((name) => name.trim().toLowerCase())
+        .filter((name) => name.length > 0),
+    );
     for (let attempt = 1; attempt <= BRANCH_NAME_ATTEMPTS; attempt++) {
       const candidate = attempt === 1 ? branch : `${branch}-${attempt}`;
-      if (!names.some((list) => list.some((existing) => collides(existing, candidate))))
+      if (
+        !avoided.has(candidate.toLowerCase()) &&
+        !names.some((list) => list.some((existing) => collides(existing, candidate)))
+      )
         return Effect.succeed(candidate);
     }
     return Effect.fail(
@@ -1648,6 +1658,7 @@ const make = Effect.gen(function* () {
             (yield* branchNames(cwds).pipe(Effect.mapError(renameFailed))).map((list) =>
               list.filter((existing) => existing !== input.oldBranch),
             ),
+            input.avoidBranches,
           );
     const renamed: string[] = [];
     yield* Effect.forEach(

@@ -1009,6 +1009,19 @@ it.live("gives every repository one branch name when one of them already has it"
         yield* run(path.join(taskFolder.root, "web"), "symbolic-ref", "--short", "HEAD"),
         "fix-login-2",
       );
+      assert.deepEqual(
+        yield* (yield* TaskFolders.TaskFolders).renameBranch({
+          root: taskFolder.root,
+          oldBranch: "fix-login-2",
+          newBranch: "cs/autopilot-run",
+          avoidBranches: ["CS/Autopilot-Run"],
+        }),
+        { branch: "cs/autopilot-run-2" },
+      );
+      assert.equal(
+        yield* run(path.join(taskFolder.root, "web"), "symbolic-ref", "--short", "HEAD"),
+        "cs/autopilot-run-2",
+      );
     }),
   ),
 );
