@@ -91,7 +91,7 @@ const noBlockers = selectOperatorBlockers({
   canRetryHold: () => true,
 });
 
-/** The box under the chat while the Details column offers a slot, at the sidebar foot after. */
+/** The box under the chat while the Details column offers a slot, then behind the closed header button. */
 function SidebarWithMovingBox() {
   const [slot, setSlot] = useState<HTMLElement | null>(null);
   const [slotOffered, setSlotOffered] = useState(true);
@@ -121,13 +121,13 @@ function SidebarWithMovingBox() {
   return (
     <div>
       <div ref={fallbackRef} {...needsYouFocusTargetProps()} />
-      {slot === null ? box : createPortal(box, slot)}
+      {slot === null ? null : createPortal(box, slot)}
       {slotOffered ? <div ref={setSlot} /> : null}
     </div>
   );
 }
 
-it("the box moving from under the chat to the sidebar foot hands focus to the sidebar", async () => {
+it("the box moving from under the chat to the header button hands focus to the sidebar", async () => {
   await using screen = await render(<SidebarWithMovingBox />, { router: "/" });
   const hide = screen.getByRole("button", { name: "Hide details" });
   (hide.element() as HTMLElement).focus();

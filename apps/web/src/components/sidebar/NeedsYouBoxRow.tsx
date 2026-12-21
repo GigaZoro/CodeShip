@@ -23,6 +23,7 @@ import {
 import { ClockIcon, Undo2Icon } from "lucide-react";
 import {
   memo,
+  use,
   useImperativeHandle,
   useRef,
   useState,
@@ -35,7 +36,7 @@ import {
 import { t } from "~/i18n";
 import { announce } from "~/lib/announce";
 import { observeIntersection } from "~/lib/observeIntersection";
-import { visibleNeedsYouAtom } from "./needsYouColumn";
+import { NeedsYouFloatingContext, visibleNeedsYouAtom } from "./needsYouColumn";
 import { latinLetterOf } from "~/lib/sidebarTree";
 import { cn } from "~/lib/utils";
 import { requestWorkspaceContentFocus } from "~/lib/workspaceFocus";
@@ -70,6 +71,9 @@ export function handleTriageKeyDown(
     readonly [action in "open" | (typeof TRIAGE_KEYS)[keyof typeof TRIAGE_KEYS]]?:
       | (() => unknown)
       | undefined;
+  } & {
+    /** Defaults to true; false in the header popover so Base UI handles Escape to close it. */
+    readonly leaveOnEscape?: boolean;
   },
 ) {
   if (
@@ -82,8 +86,10 @@ export function handleTriageKeyDown(
     return;
   const letter = latinLetterOf(event);
   if (event.key === "Enter") actions.open?.();
-  else if (event.key === "Escape") requestWorkspaceContentFocus();
-  else if (letter in TRIAGE_KEYS) {
+  else if (event.key === "Escape") {
+    if (actions.leaveOnEscape === false) return;
+    requestWorkspaceContentFocus();
+  } else if (letter in TRIAGE_KEYS) {
     // A held key would act again on the row that takes focus next.
     if (!event.repeat) actions[TRIAGE_KEYS[letter as keyof typeof TRIAGE_KEYS]]?.();
   } else return;
@@ -375,6 +381,7 @@ export const NeedsYouBoxRow = memo(function NeedsYouBoxRow(props: {
       setVisible(false);
     };
   };
+  const floating = use(NeedsYouFloatingContext);
   const laterLabel = later ? t("Move back to Needs you") : t("Decide later");
   const failure = reason === "failed" || reason === "limited";
   const handleKeyDown = (event: KeyboardEvent) =>
@@ -384,6 +391,7 @@ export const NeedsYouBoxRow = memo(function NeedsYouBoxRow(props: {
       decline: () => approvalRef.current?.decide("decline"),
       later: props.laterSupported ? toggleLater : undefined,
       settle: failure && props.settlementSupported ? () => props.onSettle(threadRef) : undefined,
+      leaveOnEscape: !floating,
     });
   return (
     <li role="none" className="list-none">
@@ -503,6 +511,7 @@ export const FinishedNotSeenRow = memo(function FinishedNotSeenRow(props: {
   onSettle: (threadRef: ScopedThreadRef) => void;
 }) {
   const { thread } = props;
+  const floating = use(NeedsYouFloatingContext);
   const threadRef = scopeThreadRef(thread.environmentId, thread.id);
   const accessibility = resolveSidebarRowAccessibility({
     title: thread.title,
@@ -525,6 +534,7 @@ export const FinishedNotSeenRow = memo(function FinishedNotSeenRow(props: {
           handleTriageKeyDown(event, {
             open: () => props.onOpen(threadRef),
             settle: props.settlementSupported ? () => props.onSettle(threadRef) : undefined,
+            leaveOnEscape: !floating,
           })
         }
         className={cn(

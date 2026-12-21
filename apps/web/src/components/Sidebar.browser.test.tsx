@@ -17,6 +17,7 @@ import {
 } from "@t3tools/contracts";
 import { isMacPlatform } from "@t3tools/shared/keybindings";
 import { Atom } from "effect/reactivity";
+import { useState } from "react";
 import { describe, expect, it, vi } from "vite-plus/test";
 import { page, userEvent } from "vite-plus/test/browser";
 
@@ -678,13 +679,15 @@ it("keeps persistent automation failures reachable without a details column", as
     </SidebarProvider>,
     { router: "/" },
   );
+  await userEvent.click(screen.getByRole("button", { name: /^Needs you/ }));
   const repairs = screen.getByRole("region", { name: "Automation could not fix these problems" });
   await userEvent.click(repairs.getByText(/Background upload failed/));
   await expect.element(repairs.getByRole("button", { name: "Thread 0" })).toBeVisible();
 });
 
 // regression: AB#13518 Needs you rows and automation failures filled the sidebar above the chats
-it("keeps the chat list in view under many automation failures without a details column", async () => {
+// regression: without a details column the box took up to 60% of the sidebar under the chats
+it("leaves the thread list its height without a details column, and opens Needs you from the header", async () => {
   using stack = new DisposableStack();
   const style = document.createElement("style");
   style.textContent = appCss;
@@ -735,9 +738,40 @@ it("keeps the chat list in view under many automation failures without a details
     .getBoundingClientRect();
   expect(row.top).toBeGreaterThanOrEqual(list.top);
   expect(row.bottom).toBeLessThanOrEqual(list.bottom);
-  // The box under the list keeps the share it has under the chat.
-  const box = screen.getByRole("region", { name: "Needs you" }).element();
-  expect(box.getBoundingClientRect().height).toBeLessThanOrEqual(600 * 0.4);
+  // Nothing of the box sits in the sidebar: the list runs to the footer.
+  const dialog = screen.getByRole("dialog", { name: "Needs you" });
+  await expect.element(dialog).not.toBeInTheDocument();
+  await expect.element(screen.getByRole("region", { name: "Needs you" })).not.toBeInTheDocument();
+  expect(list.height).toBeGreaterThan(600 * 0.6);
+  await userEvent.click(screen.getByRole("button", { name: "Needs you (12)" }));
+  await expect.element(dialog).toBeVisible();
+  // Floating mode labels the dialog once instead of nesting a duplicate Needs you region.
+  await expect.element(screen.getByRole("region", { name: "Needs you" })).not.toBeInTheDocument();
+  await afterPopoverTransition(dialog.element());
+  // It floats over the list, within the sidebar's width and the window.
+  const box = dialog.element().querySelector("section")!.getBoundingClientRect();
+  expect(box.width).toBeLessThanOrEqual(list.width);
+  expect(box.bottom).toBeLessThanOrEqual(window.innerHeight);
+  // Pressing ? in the floating box shows the key list in-flow below the scrollers, never over rows.
+  const firstRow = dialog.getByRole("button", { name: /Approval needed/ }).first();
+  (firstRow.element() as HTMLElement).focus();
+  await userEvent.keyboard("?");
+  const legend = dialog.getByRole("paragraph");
+  await expect.element(legend).toBeVisible();
+  const restScroller = dialog.element().querySelector<HTMLElement>("[data-needs-you-rest]")!;
+  expect(restScroller.getBoundingClientRect().bottom).toBeLessThanOrEqual(
+    legend.element().getBoundingClientRect().top + 0.5,
+  );
+  // Pressing Escape from a row closes the popover and returns focus to its header button.
+  await userEvent.keyboard("{Escape}");
+  await expect.element(dialog).not.toBeInTheDocument();
+  const trigger = screen.getByRole("button", { name: "Needs you (12)" });
+  await expect.element(trigger).toHaveFocus();
+  // Opening a thread from the popover closes it so the chat and sidebar stay unobstructed.
+  await userEvent.click(trigger);
+  await expect.element(dialog).toBeVisible();
+  await userEvent.click(dialog.getByRole("button", { name: /Approval needed/ }).first());
+  await expect.element(dialog).not.toBeInTheDocument();
 });
 
 it("keeps system items reachable without a details column", async () => {
@@ -771,9 +805,82 @@ it("keeps system items reachable without a details column", async () => {
     </SidebarProvider>,
     { router: "/" },
   );
+  await userEvent.click(screen.getByRole("button", { name: "Needs you (1)" }));
+  const link = screen.getByRole("link", { name: "Open scheduled tasks on Mac" });
+  await expect.element(link).toBeVisible();
+  await userEvent.click(link);
+  await expect.element(screen.getByRole("dialog", { name: "Needs you" })).not.toBeInTheDocument();
+});
+
+it("moves an open Needs you popover cleanly into the Details column slot when one appears", async () => {
+  const activeProject = project("active");
+  vi.mocked(useProjects).mockReturnValue([activeProject]);
+  vi.mocked(useQuietThreadShells).mockReturnValue([
+    { ...threadShell(activeProject.id, 1), hasPendingApprovals: true },
+  ]);
+  const slot = document.createElement("div");
+  slot.dataset.needsYouSlot = "";
+  document.body.append(slot);
+  using _slot = { [Symbol.dispose]: () => slot.remove() };
+  function Host() {
+    const [target, setTarget] = useState<HTMLElement | null>(null);
+    return (
+      <SidebarProvider>
+        <button type="button" onClick={() => setTarget(slot)}>
+          Attach details slot
+        </button>
+        <Sidebar
+          routeReveal={{ observedKey: null, pendingKey: null, widenedKey: null }}
+          needsYouPanelTarget={target}
+        />
+      </SidebarProvider>
+    );
+  }
+  await using screen = await render(<Host />, { router: "/" });
+  await userEvent.click(screen.getByRole("button", { name: "Needs you (1)" }));
+  await expect.element(page.getByRole("dialog", { name: "Needs you" })).toBeVisible();
+  await userEvent.click(screen.getByRole("button", { name: "Attach details slot" }));
   await expect
-    .element(screen.getByRole("link", { name: "Open scheduled tasks on Mac" }))
-    .toBeVisible();
+    .element(screen.getByRole("button", { name: "Needs you (1)" }))
+    .not.toBeInTheDocument();
+  await expect.element(page.getByRole("dialog", { name: "Needs you" })).not.toBeInTheDocument();
+  await vi.waitFor(() => {
+    const regions = document.querySelectorAll('[role="region"][aria-label="Needs you"]');
+    expect(regions).toHaveLength(1);
+    expect(regions[0]?.closest("[data-needs-you-slot]")).toBe(slot);
+  });
+});
+
+// regression: touchBackdrop used z-[130] while panel popovers used z-(--z-sheet), so on touch
+// screens every tap inside the Needs you popover hit the backdrop and closed it.
+it("keeps an open Needs you popover tappable above its touch backdrop", async () => {
+  using stack = new DisposableStack();
+  const style = document.createElement("style");
+  style.textContent = `${appCss}\n[data-slot="popover-backdrop"] { display: block !important; }`;
+  document.head.append(style);
+  stack.defer(() => style.remove());
+  const activeProject = project("active");
+  vi.mocked(useProjects).mockReturnValue([activeProject]);
+  vi.mocked(useQuietThreadShells).mockReturnValue([
+    { ...threadShell(activeProject.id, 1), hasPendingApprovals: true },
+  ]);
+  await using screen = await render(
+    <SidebarProvider>
+      <Sidebar
+        routeReveal={{ observedKey: null, pendingKey: null, widenedKey: null }}
+        needsYouPanelTarget={null}
+      />
+    </SidebarProvider>,
+    { router: "/" },
+  );
+  await userEvent.click(screen.getByRole("button", { name: "Needs you (1)" }));
+  const dialog = screen.getByRole("dialog", { name: "Needs you" });
+  const row = dialog.getByRole("button", { name: /Approval needed/ });
+  await expect.element(row).toBeVisible();
+  await afterPopoverTransition(dialog.element());
+  const rect = row.element().getBoundingClientRect();
+  const hit = document.elementFromPoint(rect.left + rect.width / 2, rect.top + rect.height / 2);
+  expect(hit?.closest('[data-slot="popover-popup"]')).not.toBeNull();
 });
 
 /** The thread list's widths in the app's sidebar, without its nav rail: the 16rem default and the floor. */
@@ -971,6 +1078,13 @@ const scrollsInside = (element: Element) =>
   ["auto", "scroll"].includes(getComputedStyle(element).overflowY) &&
   element.scrollHeight > element.clientHeight + 0.5;
 
+/** Waits for a popover's scale-in transition so bounding rects measure the settled layout. */
+async function afterPopoverTransition(element: Element) {
+  const popup = element.closest('[data-slot="popover-popup"]');
+  if (!popup) return;
+  await Promise.allSettled(popup.getAnimations().map((animation) => animation.finished));
+}
+
 /** Wholly in view: inside the box and inside every scroller between them. */
 function whollyInView(element: Element, box: Element) {
   const { top, bottom } = element.getBoundingClientRect();
@@ -984,17 +1098,17 @@ function whollyInView(element: Element, box: Element) {
 }
 
 // regression: AB#14028 in a small window the box scrolled inside itself and its actions outgrew
-// their rows. Every part the box can hold is filled, at each host's real width and height: the
-// while-away strip with one count or two, and System items led by a batch action or by its row.
-// Past 40% of its column the box grows only as far as its floors need.
+// their rows. Every part the box can hold is filled at each host's width and height: under the
+// chat it caps at 40% (up to 60% for its floors), over the thread list it fits below the header.
 it.each([
   { size: "small", height: 528, width: "default", signIns: 2, recovered: false },
   { size: "laptop", height: 772, width: "default", signIns: 2, recovered: false },
   { size: "small", height: 528, width: "narrowest", signIns: 2, recovered: false },
   { size: "small", height: 528, width: "narrowest", signIns: 2, recovered: true },
   { size: "small", height: 528, width: "narrowest", signIns: 1, recovered: true },
-  // The chat's column in that window, below its header.
+  // The chat's column in those windows, below its header.
   { size: "small", height: 500, width: "details", signIns: 1, recovered: true },
+  { size: "laptop", height: 744, width: "details", signIns: 2, recovered: false },
 ] as const)(
   "fits a full Needs you box in a $size window at the $width width, $signIns sign-ins, recovered $recovered",
   async ({ size, height, width, signIns, recovered }) => {
@@ -1007,17 +1121,32 @@ it.each([
       width === "details"
         ? await renderDetailsSlot({ height })
         : await renderSidebarColumn({ width: THREAD_LIST_WIDTH[width], height });
-    const region = page.getByRole("region", { name: "Needs you" });
-    const box = region.element();
-    await expect.element(region.getByRole("button", { name: "Caught up" })).toBeInTheDocument();
-    await expect.element(region.getByText("Finished run", { exact: true })).toBeInTheDocument();
-    if (recovered) await expect.element(region.getByText("1 recovered")).toBeInTheDocument();
+    const container =
+      width === "details"
+        ? page.getByRole("region", { name: "Needs you" })
+        : page.getByRole("dialog", { name: "Needs you" });
+    if (width !== "details") {
+      if (width === "narrowest") {
+        // At 13rem the decorative search icon yields so "Search" stays unclipped beside 4 buttons.
+        const search = page.getByRole("combobox", { name: "Search threads" }).element();
+        expect(search.getBoundingClientRect().width).toBeGreaterThanOrEqual(50);
+      }
+      await userEvent.click(page.getByRole("button", { name: /^Needs you/ }));
+    }
+    const box =
+      width === "details" ? container.element() : container.element().querySelector("section")!;
+    await expect.element(container.getByRole("button", { name: "Caught up" })).toBeInTheDocument();
+    await expect.element(container.getByText("Finished run", { exact: true })).toBeInTheDocument();
+    if (recovered) await expect.element(container.getByText("1 recovered")).toBeInTheDocument();
     // The box as it settles: what it measures in one frame it applies in the next.
     await afterObserverSteps(box);
-    if (width === "details") expect(box.closest("[data-needs-you-slot]")).not.toBeNull();
-    expect(box.getBoundingClientRect().height).toBeLessThanOrEqual(
-      height * (size === "laptop" ? 0.4 : 0.6),
-    );
+    await afterPopoverTransition(box);
+    if (width === "details") {
+      expect(box.closest("[data-needs-you-slot]")).not.toBeNull();
+      expect(box.getBoundingClientRect().height).toBeLessThanOrEqual(
+        height * (size === "laptop" ? 0.4 : 0.6),
+      );
+    } else expect(box.getBoundingClientRect().bottom).toBeLessThanOrEqual(height);
     expect(box.scrollHeight).toBeLessThanOrEqual(box.clientHeight + 0.5);
     const nested = [...box.querySelectorAll("*")].filter(
       (element) =>
@@ -1029,21 +1158,23 @@ it.each([
     expect(nested).toEqual([]);
     // The first thread's title line, and the System heading with its first action whole: the
     // batch row, or else the first row with all its text.
-    expect(whollyInView(region.getByText("Thread 0", { exact: true }).element(), box)).toBe(true);
-    expect(whollyInView(region.getByRole("button", { name: /^System items/ }).element(), box)).toBe(
+    expect(whollyInView(container.getByText("Thread 0", { exact: true }).element(), box)).toBe(
       true,
     );
     expect(
+      whollyInView(container.getByRole("button", { name: /^System items/ }).element(), box),
+    ).toBe(true);
+    expect(
       whollyInView(
         signIns > 1
-          ? region.getByRole("button", { name: /^Sign in to all/ }).element()
+          ? container.getByRole("button", { name: /^Sign in to all/ }).element()
           : box.querySelector("[data-system-row]")!,
         box,
       ),
     ).toBe(true);
 
     const titleSize = Number.parseFloat(
-      getComputedStyle(region.getByText("Thread 0", { exact: true }).element()).fontSize,
+      getComputedStyle(container.getByText("Thread 0", { exact: true }).element()).fontSize,
     );
     const actions = [...box.querySelectorAll<HTMLElement>('[data-slot="inline-button"]')];
     expect(actions.map((action) => action.textContent)).toEqual(
@@ -1137,10 +1268,13 @@ it.each([
       width: THREAD_LIST_WIDTH.narrowest,
       height: 772,
     });
-    const region = screen.getByRole("region", { name: "Needs you" });
-    const answer = region.getByRole("button", { name: longest });
+    await userEvent.click(screen.getByRole("button", { name: "Needs you (1)" }));
+    const dialog = screen.getByRole("dialog", { name: "Needs you" });
+    const answer = dialog.getByRole("button", { name: longest });
     await expect.element(answer).toBeVisible();
-    const box = region.element();
+    const box = dialog.element().querySelector("section")!;
+    await afterObserverSteps(box);
+    await afterPopoverTransition(box);
     expect(box.getBoundingClientRect().width).toBeLessThan(THREAD_LIST_WIDTH.narrowest);
     expect(box.scrollWidth).toBeLessThanOrEqual(box.clientWidth);
     // The label runs onto more lines instead of past the edge.

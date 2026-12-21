@@ -3,6 +3,7 @@ import type { WhileAwaySummary } from "@t3tools/client-runtime/state/needs-you-t
 import type { ScopedThreadRef } from "@t3tools/contracts";
 import { CircleCheckIcon, ChevronRightIcon, RotateCcwIcon } from "lucide-react";
 import {
+  use,
   useLayoutEffect,
   useRef,
   useState,
@@ -25,7 +26,11 @@ import {
   NEEDS_YOU_LATER_ROW_ID,
 } from "./NeedsYouBoxRow";
 import { SidebarNeedsYouHeader } from "./SidebarListMarkers";
-import { NEEDS_YOU_FLOOR_VARIABLE } from "./needsYouColumn";
+import {
+  NEEDS_YOU_FLOOR_VARIABLE,
+  NeedsYouFloatingContext,
+  needsYouBadgeCount,
+} from "./needsYouColumn";
 import {
   AutomationRepairRows,
   SidebarNeedsYouSystemGroup,
@@ -35,6 +40,25 @@ import {
 
 const GROUP_DIVIDER_CLASS = "mt-1 border-t border-border/60 pt-1";
 const REST_FLOOR_VARIABLE = "--needs-you-rest-floor";
+
+/** Product of ancestor CSS vertical scales (such as a popover's scale-98 entrance transition). */
+function verticalScaleOf(element: HTMLElement): number {
+  let scale = 1;
+  for (let node: HTMLElement | null = element; node !== null; node = node.parentElement) {
+    const style = getComputedStyle(node);
+    if (style.scale && style.scale !== "none") {
+      const parts = style.scale.trim().split(/\s+/);
+      const y = Number.parseFloat(parts[1] ?? parts[0] ?? "1");
+      if (Number.isFinite(y) && y > 0) scale *= y;
+    }
+    if (style.transform && style.transform !== "none") {
+      const matrix = new DOMMatrixReadOnly(style.transform);
+      const y = Math.hypot(matrix.c, matrix.d);
+      if (Number.isFinite(y) && y > 0) scale *= y;
+    }
+  }
+  return scale;
+}
 
 /**
  * Holds the box's two lists at their floors and tells the host what the box needs at them, so its
@@ -48,12 +72,14 @@ function holdFloors(wrapper: HTMLElement) {
   const restContent = rest?.firstElementChild;
   if (!host || !section || !rest || !restContent) return () => {};
   const update = () => {
+    const scaleY = verticalScaleOf(section);
     const lead = [...rest.querySelectorAll("[data-needs-you-lead]")].find(
       (element) => element.getClientRects().length > 0,
     );
     if (lead === undefined) rest.style.removeProperty(REST_FLOOR_VARIABLE);
     else {
-      const bottom = lead.getBoundingClientRect().bottom - rest.getBoundingClientRect().top;
+      const bottom =
+        (lead.getBoundingClientRect().bottom - rest.getBoundingClientRect().top) / scaleY;
       rest.style.setProperty(REST_FLOOR_VARIABLE, `${bottom + rest.scrollTop}px`);
     }
     // The box as drawn, less what each list stands above its floor, plus what it scrolls.
@@ -62,12 +88,15 @@ function holdFloors(wrapper: HTMLElement) {
       .reduce(
         (sum, list) =>
           sum +
-          list.getBoundingClientRect().height -
+          list.getBoundingClientRect().height / scaleY -
           (Number.parseFloat(getComputedStyle(list).minHeight) || 0),
         0,
       );
     const floor =
-      host.getBoundingClientRect().height - slack + section.scrollHeight - section.clientHeight;
+      host.getBoundingClientRect().height / scaleY -
+      slack +
+      section.scrollHeight -
+      section.clientHeight;
     host.style.setProperty(NEEDS_YOU_FLOOR_VARIABLE, `${Math.ceil(floor)}px`);
   };
   update();
@@ -95,9 +124,10 @@ function holdFloors(wrapper: HTMLElement) {
 }
 
 /**
- * The Needs you box, under the chat or at the sidebar foot: what changed while the user was away,
- * what needs them, what they put off, what the system and automation are stuck on, and what
- * finished that they have not seen. Only the Needs you rows and System items count for the badge.
+ * The Needs you box, under the chat or opened from the sidebar header: what changed while the user
+ * was away, what needs them, what they put off, what the system and automation are stuck on, and
+ * what finished that they have not seen. Only the Needs you rows and System items count for the
+ * badge.
  */
 export function SidebarNeedsYouPanel(props: {
   rows: readonly ReactNode[];
@@ -114,6 +144,8 @@ export function SidebarNeedsYouPanel(props: {
   onCaughtUp: () => void;
   /** Lets the sidebar know whether focus sits in the box, for when the box goes away. */
   focusProps?: Pick<HTMLAttributes<HTMLElement>, "onFocus" | "onBlur">;
+  /** Floating in the sidebar header popover rather than anchored at the bottom of the chat column. */
+  floating?: boolean;
 }) {
   const [laterOpen, setLaterOpen] = useState(false);
   const [finishedOpen, setFinishedOpen] = useState(true);
@@ -162,7 +194,7 @@ export function SidebarNeedsYouPanel(props: {
       }}
     >
       <section
-        {...workspaceAreaProps("needs-you", 6, t("Needs you"))}
+        {...workspaceAreaProps("needs-you", 6, props.floating ? undefined : t("Needs you"))}
         {...{ [OWNS_LETTER_KEYS_ATTRIBUTE]: "" }}
         {...props.focusProps}
         onKeyDown={(event) => {
@@ -174,8 +206,9 @@ export function SidebarNeedsYouPanel(props: {
         className={cn(
           // Two scrollers side by side, never one in another: the threads that wait, and below
           // them the rest. The box itself scrolls only when its host cannot give it both floors.
-          // Its own text size, so inline actions read alike under the chat and at the sidebar foot.
-          "flex min-h-0 flex-col overflow-y-auto overscroll-contain rounded-2xl border bg-sidebar p-1.5 text-sm text-sidebar-foreground shadow-sm",
+          // Its own text size, so inline actions read alike under the chat and over the thread list.
+          "flex min-h-0 flex-col overflow-y-auto overscroll-contain rounded-2xl border bg-sidebar p-1.5 text-sm text-sidebar-foreground",
+          props.floating ? "shadow-lg" : "shadow-sm",
           needsYou ? "border-warning/40" : "border-border",
         )}
       >
@@ -184,71 +217,75 @@ export function SidebarNeedsYouPanel(props: {
         ) : null}
         {needsYou ? (
           <ul role="none" className="shrink-0">
-            <SidebarNeedsYouHeader count={props.rows.length + systemCount} />
+            <SidebarNeedsYouHeader count={needsYouBadgeCount(props.rows.length, systemCount)} />
           </ul>
         ) : null}
         {/* Takes no space of its own: the keyboard covers both trees, and lets go when no thread is
             left to return to. */}
-        <div ref={hasRows ? attachTriageTree : undefined} className="contents">
-          {waitingCount > 0 ? (
-            <ul
-              role="tree"
-              aria-label={t("Threads needing you")}
-              // With only put-off threads (shrink 1e8) this list gives way first, then the rest
-              // (1e4). Shrink is shared by factor times height, so steps of 1e4 leave the higher
-              // scroller whole to the pixel. Keep factors >= 1: a sum below 1 shrinks only that
-              // share of the overflow.
+        <NeedsYouFloatingContext value={props.floating === true}>
+          <div ref={hasRows ? attachTriageTree : undefined} className="contents">
+            {waitingCount > 0 ? (
+              <ul
+                role="tree"
+                aria-label={t("Threads needing you")}
+                // With only put-off threads (shrink 1e8) this list gives way first, then the rest
+                // (1e4). Shrink is shared by factor times height, so steps of 1e4 leave the higher
+                // scroller whole to the pixel. Keep factors >= 1: a sum below 1 shrinks only that
+                // share of the overflow.
+                data-needs-you-list=""
+                className={cn(
+                  "flex flex-col gap-px overflow-y-auto overscroll-contain",
+                  props.rows.length > 0 ? "min-h-8" : "min-h-7 shrink-[100000000]",
+                )}
+              >
+                {props.rows}
+                {props.laterRows.length > 0 ? (
+                  <>
+                    <GroupRow
+                      id={NEEDS_YOU_LATER_ROW_ID}
+                      divided={props.rows.length > 0}
+                      open={laterOpen}
+                      onToggle={() => setLaterOpen((open) => !open)}
+                      label={t("Later")}
+                      count={props.laterRows.length}
+                    />
+                    {laterOpen ? props.laterRows : null}
+                  </>
+                ) : null}
+              </ul>
+            ) : null}
+            {restShown && needsYou ? (
+              <div aria-hidden className={cn("shrink-0", GROUP_DIVIDER_CLASS)} />
+            ) : null}
+            {/* Stays mounted while empty, so the System group can still move focus off its last row. */}
+            {/* Its floor is a group heading, or the System heading and first action while open. */}
+            <div
+              hidden={!restShown}
               data-needs-you-list=""
-              className={cn(
-                "flex flex-col gap-px overflow-y-auto overscroll-contain",
-                props.rows.length > 0 ? "min-h-8" : "min-h-7 shrink-[100000000]",
-              )}
+              data-needs-you-rest=""
+              className="min-h-[max(1.75rem,var(--needs-you-rest-floor,0px))] shrink-[10000] overflow-y-auto overscroll-contain"
             >
-              {props.rows}
-              {props.laterRows.length > 0 ? (
-                <>
-                  <GroupRow
-                    id={NEEDS_YOU_LATER_ROW_ID}
-                    divided={props.rows.length > 0}
-                    open={laterOpen}
-                    onToggle={() => setLaterOpen((open) => !open)}
-                    label={t("Later")}
-                    count={props.laterRows.length}
+              {/* Grows with what it holds, so a resize says when the floor may have moved. */}
+              <div>
+                <SidebarNeedsYouSystemGroup selection={props.blockers} onSignIn={props.onSignIn} />
+                <AutomationRepairRows groups={props.repairs} onOpen={props.onOpenRepair} />
+                {props.finishedRows.length > 0 ? (
+                  <FinishedTree
+                    divided={systemCount + props.repairs.length > 0}
+                    open={finishedOpen}
+                    onToggle={() => setFinishedOpen((open) => !open)}
+                    onSettleAll={props.onSettleAllFinished}
+                    rows={props.finishedRows}
                   />
-                  {laterOpen ? props.laterRows : null}
-                </>
-              ) : null}
-            </ul>
-          ) : null}
-          {restShown && needsYou ? (
-            <div aria-hidden className={cn("shrink-0", GROUP_DIVIDER_CLASS)} />
-          ) : null}
-          {/* Stays mounted while empty, so the System group can still move focus off its last row. */}
-          {/* Its floor is a group heading, or the System heading and first action while open. */}
-          <div
-            hidden={!restShown}
-            data-needs-you-list=""
-            data-needs-you-rest=""
-            className="min-h-[max(1.75rem,var(--needs-you-rest-floor,0px))] shrink-[10000] overflow-y-auto overscroll-contain"
-          >
-            {/* Grows with what it holds, so a resize says when the floor may have moved. */}
-            <div>
-              <SidebarNeedsYouSystemGroup selection={props.blockers} onSignIn={props.onSignIn} />
-              <AutomationRepairRows groups={props.repairs} onOpen={props.onOpenRepair} />
-              {props.finishedRows.length > 0 ? (
-                <FinishedTree
-                  divided={systemCount + props.repairs.length > 0}
-                  open={finishedOpen}
-                  onToggle={() => setFinishedOpen((open) => !open)}
-                  onSettleAll={props.onSettleAllFinished}
-                  rows={props.finishedRows}
-                />
-              ) : null}
+                ) : null}
+              </div>
             </div>
           </div>
-        </div>
+        </NeedsYouFloatingContext>
+        {props.floating ? <TriageKeysLegend shown={keysShown} floating /> : null}
       </section>
-      <TriageKeys shown={keysShown} />
+      <TriageKeysCue shown={keysShown} />
+      {props.floating ? null : <TriageKeysLegend shown={keysShown} floating={false} />}
     </div>
   );
 }
@@ -306,8 +343,13 @@ function GroupRow(props: {
   count: number;
   action?: ReactNode;
 }) {
+  const floating = use(NeedsYouFloatingContext);
   const handleKeyDown = (event: KeyboardEvent) =>
-    handleTriageKeyDown(event, { open: props.onToggle, settle: props.onSettle });
+    handleTriageKeyDown(event, {
+      open: props.onToggle,
+      settle: props.onSettle,
+      leaveOnEscape: !floating,
+    });
   return (
     <li role="none" className={cn("list-none", props.divided && GROUP_DIVIDER_CLASS)}>
       <div
@@ -376,11 +418,25 @@ const TRIAGE_KEY_LIST = [
 ] as const;
 
 /**
- * The box's keys. While the keyboard is in the box a label on its lower edge offers them, sitting
- * in the box's padding and inset so it covers nothing; `?` lists them above the box until pressed
- * again or the keyboard leaves.
+ * The box's `?` cue on its lower edge while keyboard focus sits in the box, sitting in the box's
+ * padding and inset so it covers nothing.
  */
-function TriageKeys(props: { shown: boolean }) {
+function TriageKeysCue(props: { shown: boolean }) {
+  return (
+    <span
+      hidden={props.shown}
+      className="pointer-events-none invisible absolute bottom-0 left-1/2 z-10 -translate-x-1/2 translate-y-1/2 rounded-full border bg-sidebar px-1.5 text-2xs leading-3.5 text-muted-foreground group-has-[:focus-visible]/needs-you:visible"
+    >
+      {t("? for keys")}
+    </span>
+  );
+}
+
+/**
+ * Lists the box's triage keys after `?` until pressed again or focus leaves: above the box under
+ * the chat, or in-flow at the foot of the floating box so it never covers rows or the header.
+ */
+function TriageKeysLegend(props: { shown: boolean; floating: boolean }) {
   const labels = {
     move: t("move"),
     approve: t("approve"),
@@ -392,24 +448,24 @@ function TriageKeys(props: { shown: boolean }) {
     hideKeys: t("hide keys"),
   };
   return (
-    <>
-      <span
-        hidden={props.shown}
-        className="pointer-events-none invisible absolute bottom-0 left-1/2 z-10 -translate-x-1/2 translate-y-1/2 rounded-full border bg-sidebar px-1.5 text-2xs leading-3.5 text-muted-foreground group-has-[:focus-visible]/needs-you:visible"
-      >
-        {t("? for keys")}
-      </span>
-      <div aria-live="polite" className="absolute inset-x-0 bottom-full z-10 mb-1">
-        {props.shown ? (
-          <p className="invisible flex flex-wrap items-center gap-x-2 gap-y-0.5 rounded-lg border bg-popover px-2 py-1 text-2xs text-muted-foreground shadow-md group-focus-within/needs-you:visible">
-            {TRIAGE_KEY_LIST.map(([key, action]) => (
-              <span key={action} className="inline-flex items-center gap-1">
-                <Kbd variant="outline">{key}</Kbd> {labels[action]}
-              </span>
-            ))}
-          </p>
-        ) : null}
-      </div>
-    </>
+    <div
+      aria-live="polite"
+      className={props.floating ? "shrink-0" : "absolute inset-x-0 bottom-full z-10 mb-1"}
+    >
+      {props.shown ? (
+        <p
+          className={cn(
+            "invisible flex flex-wrap items-center gap-x-2 gap-y-0.5 rounded-lg border bg-popover px-2 py-1 text-2xs text-muted-foreground group-focus-within/needs-you:visible",
+            props.floating ? "mt-1" : "shadow-md",
+          )}
+        >
+          {TRIAGE_KEY_LIST.map(([key, action]) => (
+            <span key={action} className="inline-flex items-center gap-1">
+              <Kbd variant="outline">{key}</Kbd> {labels[action]}
+            </span>
+          ))}
+        </p>
+      ) : null}
+    </div>
   );
 }

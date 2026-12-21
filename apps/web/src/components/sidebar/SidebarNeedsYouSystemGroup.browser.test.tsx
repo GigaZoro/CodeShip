@@ -623,8 +623,8 @@ const manualStep = (title: string): ManualStep => ({
 });
 
 /**
- * The box in the chat's details column, which caps it at 40% of the chat's height, or at the
- * sidebar foot's 240px.
+ * The box in the chat's details column, which caps it at 40% of the chat's height, or in a tight
+ * 240px host to exercise its layout floors.
  */
 async function renderShortBox(props: {
   readonly height: number;
@@ -891,7 +891,7 @@ it("at laptop height fits the while-away strip, repairs and every group without 
 });
 
 it.each([
-  { host: "the sidebar foot of a small window", width: 240 as const, height: 211 },
+  { host: "a tight 240×211 host", width: 240 as const, height: 211 },
   { host: "the details column of a laptop window", width: undefined, height: 315 },
 ])("fits batch actions and every group at $host without nested scrolling", async (host) => {
   await using screen = await renderShortBox({

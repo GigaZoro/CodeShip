@@ -116,8 +116,9 @@ they started, including scheduled runs. Persistent problems appear under
 The longest wait comes first, and each row shows how long it has waited and what the thread asks. Approve or decline an
 approval, pick an answer to a question that offers choices, or settle a failed run, right in the
 box; select a row to open its thread. When the chat is too narrow for the Details column, and on
-pages other than a thread, the same box sits at the bottom of the thread list, so your chats stay
-in view above it. On mobile they appear at the top of the thread list, below scheduled task rows;
+pages other than a thread, the **Needs you** button beside the thread search opens the same box
+over the thread list, with its count on the button, so your chats keep the whole list. On mobile
+they appear at the top of the thread list, below scheduled task rows;
 an approval's row offers allow and decline, and a question's row its choices, right in the list.
 
 Agents ask you only about money: spending it, such as a paid plan, real funds, or money being
@@ -139,8 +140,8 @@ set to resume on its own is not listed.
 
 Triage the box from the keyboard: once a row has focus, `J` and `K` (or the arrow keys) move, `A`
 approves, `D` declines, `L` puts the thread off until later, `E` settles a failed run, `Enter`
-opens the thread and `Esc` returns to the chat. Press `?` in the box to show or hide these keys;
-**Settings → Keybindings** lists them too. Settling shows **Undo** for 8 seconds.
+opens the thread and `Esc` closes the box or returns to the chat. Press `?` in the box to show or
+hide these keys; **Settings → Keybindings** lists them too. Settling shows **Undo** for 8 seconds.
 
 Below the threads that need you, **Finished, not seen** lists threads you started that finished
 since you last opened them. They don't count toward the Needs you badges. Open one, settle it with

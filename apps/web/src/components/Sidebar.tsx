@@ -29,7 +29,8 @@ import { readLoadedChatParentRef } from "../lib/chatParent";
 import { attachSidebarTree } from "../lib/sidebarTree";
 import { type EnvironmentId, type ScopedProjectRef } from "@t3tools/contracts";
 import { type EnvironmentServerConfig } from "@t3tools/client-runtime/connection";
-import { NEEDS_YOU_HOST_CAP_CLASS } from "./sidebar/needsYouColumn";
+import { needsYouBadgeCount } from "./sidebar/needsYouColumn";
+import { SidebarNeedsYouButton } from "./sidebar/SidebarNeedsYouButton";
 import { SidebarNeedsYouPanel } from "./sidebar/SidebarNeedsYouPanel";
 import { useOperatorBlockers } from "./sidebar/useOperatorBlockers";
 import {
@@ -1621,7 +1622,7 @@ export default function Sidebar({
   needsYouPanelTarget,
 }: {
   routeReveal: SidebarRouteReveal;
-  /** The chat's Details-column slot for the Needs you box; null draws it at the sidebar foot. */
+  /** The chat's Details-column slot for the Needs you box; null puts it behind the header button. */
   needsYouPanelTarget: HTMLElement | null;
 }) {
   const {
@@ -2210,12 +2211,20 @@ export default function Sidebar({
     awaySummary !== null && awaySummary.finished + awaySummary.recovered > 0 ? awaySummary : null;
   const repairGroups = collectAutomationRepairs(threads, operatorBlockers.repairs, nowMs);
   const needsYouBoxShown =
-    !isSearchingThreads &&
-    (repairGroups.length > 0 ||
-      needsYouThreads.length > 0 ||
-      finishedNotSeenThreads.length > 0 ||
-      operatorBlockers.blockers.length > 0 ||
-      whileAway !== null);
+    repairGroups.length > 0 ||
+    needsYouThreads.length > 0 ||
+    finishedNotSeenThreads.length > 0 ||
+    operatorBlockers.blockers.length > 0 ||
+    whileAway !== null;
+  const needsYouInPopover = needsYouBoxShown && needsYouPanelTarget === null;
+  const [needsYouPopoverOpen, setNeedsYouPopoverOpen] = useState(false);
+  // Stays true until Base UI finishes its closing transition so a mid-open unmount never strands a portal.
+  const [needsYouPopoverMounted, setNeedsYouPopoverMounted] = useState(false);
+  if (!needsYouInPopover && needsYouPopoverOpen) setNeedsYouPopoverOpen(false);
+  const handleNeedsYouPopoverOpenChange = (open: boolean) => {
+    setNeedsYouPopoverOpen(open);
+    if (open) setNeedsYouPopoverMounted(true);
+  };
   const needsYouFocusFallbackRef = useRef<HTMLDivElement>(null);
   const signInWalk = useSignInWalk();
   const needsYouFocusProps = useNeedsYouFocusFallback(
@@ -4563,6 +4572,14 @@ export default function Sidebar({
       ? shortcutLabelForCommand(keybindings, "chat.newLocal")
       : undefined);
   const newThreadInProjectShortcutLabel = shortcutLabelForCommand(keybindings, "chat.newLocal");
+  const openFromNeedsYouBox = (threadRef: ScopedThreadRef) => {
+    setNeedsYouPopoverOpen(false);
+    return navigateToThread(threadRef);
+  };
+  const signInFromNeedsYouBox: typeof signInWalk.start = (entries) => {
+    setNeedsYouPopoverOpen(false);
+    signInWalk.start(entries);
+  };
   const renderBoxRow = (thread: EnvironmentThreadShell, placement: "box" | "later") => {
     const threadKey = threadShellKey(thread);
     const projectKey = `${thread.environmentId}:${thread.projectId}` as const;
@@ -4580,7 +4597,7 @@ export default function Sidebar({
         laterSupported={
           serverConfigs.get(thread.environmentId)?.environment.capabilities.threadLater === true
         }
-        onOpen={navigateToThread}
+        onOpen={openFromNeedsYouBox}
         onDecideLater={decideLater}
         onPutBack={putBackNeedsYou}
         onSettle={settleFromBox}
@@ -4598,27 +4615,36 @@ export default function Sidebar({
         project={projectByKey.get(projectKey) ?? null}
         projectDisplayName={projectDisplayNameByKey.get(projectKey) ?? null}
         settlementSupported={serverConfigs.has(thread.environmentId)}
-        onOpen={navigateToThread}
+        onOpen={openFromNeedsYouBox}
         onSettle={settleFromBox}
       />
     );
   };
-  // One box, under the chat when its Details column offers a slot, else at the foot of the list.
-  const needsYouPanel = needsYouBoxShown ? (
+  const needsYouPanelMounted =
+    needsYouBoxShown && (needsYouPanelTarget !== null || needsYouPopoverMounted);
+  const needsYouCount = needsYouBoxShown
+    ? needsYouBadgeCount(
+        operatorBlockers.entries.reduce((sum, entry) => sum + (entry.type === "thread" ? 1 : 0), 0),
+        operatorBlockers.blockers.length,
+      )
+    : 0;
+  // One box: under the chat when its Details column offers a slot, else behind the header button.
+  const needsYouPanel = needsYouPanelMounted ? (
     <SidebarNeedsYouPanel
       rows={operatorBlockers.entries.flatMap((entry) =>
         entry.type === "thread" ? [renderBoxRow(entry.thread, "box")] : [],
       )}
       laterRows={needsYouLaterThreads.map((thread) => renderBoxRow(thread, "later"))}
       blockers={operatorBlockers}
-      onSignIn={signInWalk.start}
+      onSignIn={signInFromNeedsYouBox}
       repairs={repairGroups}
-      onOpenRepair={navigateToThread}
+      onOpenRepair={openFromNeedsYouBox}
       finishedRows={finishedNotSeenThreads.map(renderFinishedRow)}
       onSettleAllFinished={settleAllFinished}
       whileAway={whileAway}
       onCaughtUp={markCaughtUp}
       focusProps={needsYouFocusProps}
+      floating={needsYouPanelTarget === null}
     />
   ) : null;
   return (
@@ -4634,6 +4660,20 @@ export default function Sidebar({
           >
             <SidebarThreadHeader
               hasProjects={projectGroups.length > 0}
+              needsYou={
+                needsYouInPopover || needsYouPopoverMounted ? (
+                  <SidebarNeedsYouButton
+                    shown={needsYouInPopover}
+                    open={needsYouPopoverOpen}
+                    onOpenChange={handleNeedsYouPopoverOpenChange}
+                    onCloseComplete={() => setNeedsYouPopoverMounted(false)}
+                    count={needsYouCount}
+                    anchor={needsYouFocusFallbackRef}
+                  >
+                    {needsYouInPopover ? needsYouPanel : null}
+                  </SidebarNeedsYouButton>
+                ) : null
+              }
               projectScope={
                 <Combobox
                   items={scopeItems}
@@ -5848,19 +5888,9 @@ export default function Sidebar({
           ) : null}
         </SidebarGroup>
       </SidebarContent>
-      {needsYouPanel === null ? null : needsYouPanelTarget === null ? (
-        // Capped as under the chat, so the threads keep the rest of the sidebar.
-        <div
-          className={cn(
-            "flex shrink-0 flex-col px-(--sidebar-content-inset) pb-(--sidebar-content-inset)",
-            NEEDS_YOU_HOST_CAP_CLASS,
-          )}
-        >
-          {needsYouPanel}
-        </div>
-      ) : (
-        createPortal(needsYouPanel, needsYouPanelTarget, "details-column-foot")
-      )}
+      {needsYouPanel !== null && needsYouPanelTarget !== null
+        ? createPortal(needsYouPanel, needsYouPanelTarget, "details-column-foot")
+        : null}
       <SidebarChromeFooter />
     </SidebarFolderDrop>
   );
