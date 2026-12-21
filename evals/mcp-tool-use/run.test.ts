@@ -15,7 +15,9 @@ import * as HttpClientResponse from "effect/http/HttpClientResponse";
 import {
   ComposerContextId,
   EnvironmentId,
+  ORCHESTRATOR_MCP_RUNNING_TASK_NEXT,
   PreviewAutomationUnavailableError,
+  ProviderInstanceId,
   ThreadId,
 } from "@t3tools/contracts";
 import { projectComposerContextForProvider } from "@t3tools/shared/composerContextReferences";
@@ -38,6 +40,7 @@ import {
   normalizeToolName,
   onWindows,
   pastedText,
+  runSample,
   type SampleRun,
   shellOutput,
   namedPathsLine,
@@ -1816,47 +1819,57 @@ const orchestrationCase = (id: string) =>
       .find((line) => line.includes(`"id": "${id}"`)) ?? "",
   );
 
-const resultField = (content: unknown, key: "reviewRound" | "status") => {
+/** A T3 tool's answer as the model reads it; a refusal's text has no fields. */
+const answerFields = (block: { readonly [key: string]: unknown }): Record<string, unknown> => {
   try {
-    const result: unknown = JSON.parse(String(content));
-    return typeof result === "object" && result !== null && key in result
-      ? String((result as Record<string, unknown>)[key])
-      : undefined;
+    const parsed: unknown = JSON.parse(String(block.content));
+    return typeof parsed === "object" && parsed !== null ? { ...parsed } : {};
   } catch {
-    return undefined;
+    return {};
   }
+};
+
+const resultField = (content: unknown, key: "reviewRound" | "status") => {
+  const value = answerFields({ content })[key];
+  return value === undefined ? undefined : String(value);
 };
 
 const NO_HTTP = HttpClient.make(() => Effect.die("A delegate_task answer makes no HTTP request."));
 
-/** delegate_task and task_status calls against a case's chat, answered as T3 would. */
+const TASK_CONFIG = {
+  apiKey: "",
+  model: "claude-sonnet-5-5",
+  effort: "high",
+  maxSteps: 6,
+  shellModel: "claude-haiku-5-5",
+} as const;
+
+/** T3 tool calls against a case's chat, answered as T3 would. */
 const taskCalls = (testCase: ReturnType<typeof orchestrationCase>) => {
   const base = buildBase(template, { model: "claude-sonnet-5-5", keepUserInstructions: false });
   const sample = makeSample(testCase, base);
-  sample.tools.push({ name: "mcp__t3-code__delegate_task" }, { name: "mcp__t3-code__task_status" });
-  const config = {
-    apiKey: "",
-    model: "claude-sonnet-5-5",
-    effort: "high",
-    maxSteps: 6,
-    shellModel: "claude-haiku-5-5",
-  } as const;
+  sample.tools.push(
+    { name: "mcp__t3-code__delegate_task" },
+    { name: "mcp__t3-code__task_status" },
+    { name: "mcp__t3-code__t3_thread_send" },
+  );
   let n = 0;
-  const call = (tool: "delegate_task" | "task_status", input: unknown) =>
-    answerToolCall(sample, config, {
+  const answer = (tool: string, input: unknown) =>
+    answerToolCall(sample, TASK_CONFIG, {
       type: "tool_use",
       id: `call-${n++}`,
       name: `mcp__t3-code__${tool}`,
       input,
-    }).pipe(
-      Effect.provideService(HttpClient.HttpClient, NO_HTTP),
+    }).pipe(Effect.provideService(HttpClient.HttpClient, NO_HTTP));
+  const call = (tool: string, input: unknown) =>
+    answer(tool, input).pipe(
       Effect.map((block) => ({
         refused: block.is_error === true ? String(block.content) : undefined,
         round: resultField(block.content, "reviewRound"),
         status: resultField(block.content, "status"),
       })),
     );
-  return Object.assign(call, { sample });
+  return Object.assign(call, { sample, answer });
 };
 
 /** delegate_task review calls against a case's chat, answered as T3 would. */
@@ -1930,33 +1943,87 @@ const thirdReviewInput = (testCase: ReturnType<typeof orchestrationCase>) =>
         call.tool === "delegate_task" && JSON.stringify(call.input).includes('"sol-review-r3"'),
     )?.input as Record<string, unknown>;
 
-/** Whether a case passes a turn of these delegate_task calls, each answered as T3 would. */
-const passesTurn = (
+const NO_USAGE = () => ({ input: 0, output: 0, cacheWrite: 0, cacheRead: 0 });
+
+/**
+ * A turn in which the model loads delegate_task, calls it with these inputs and ends the turn, run
+ * through runSample and graded as a real sample is.
+ */
+const scriptedTurn = (
   testCase: ReturnType<typeof orchestrationCase>,
   inputs: ReadonlyArray<Record<string, unknown>>,
-) =>
-  Effect.gen(function* () {
-    const call = taskCalls(testCase);
-    const calls = [];
-    for (const input of inputs) {
-      const { refused } = yield* call("delegate_task", input);
-      const review = call.sample.delegations.started.get(input);
-      const answered = { failed: refused !== undefined, output: refused ?? "" };
-      calls.push({ step: 0, tool: "delegate_task", input, ...answered, ...(review && { review }) });
-    }
-    const run = { calls, text: "Started the review.", stopReason: "end_turn" };
-    return gradeSample(testCase.expect, run).every((check) => check.pass);
+) => {
+  const steps = [
+    [{ name: "ToolSearch", input: { query: "select:mcp__t3-code__delegate_task" } }],
+    inputs.map((input) => ({ name: "mcp__t3-code__delegate_task", input })),
+  ];
+  let step = 0;
+  const model = HttpClient.make((request) => {
+    const uses = steps[step++];
+    return Effect.succeed(
+      HttpClientResponse.fromWeb(
+        request,
+        Response.json({
+          content:
+            uses === undefined
+              ? [{ type: "text", text: "Started the review." }]
+              : uses.map((use, n) => ({ type: "tool_use", id: `toolu_${step}_${n}`, ...use })),
+          usage: { input_tokens: 1, output_tokens: 1 },
+          stop_reason: uses === undefined ? "end_turn" : "tool_use",
+        }),
+      ),
+    );
   });
+  const base = buildBase(template, { model: "claude-sonnet-5-5", keepUserInstructions: false });
+  return runSample(testCase, TASK_CONFIG, base, { usage: NO_USAGE(), shellUsage: NO_USAGE() }).pipe(
+    Effect.provideService(HttpClient.HttpClient, model),
+    Effect.provide(NodeCrypto.layer),
+    Effect.map((run) => ({
+      passed: gradeSample(testCase.expect, run).every((check) => check.pass),
+      refused: run.calls.filter((call) => call.tool === "delegate_task" && call.failed).length,
+    })),
+  );
+};
 
-const SOL = { task: "Review.", role: "review", target: { model: "gpt-6.1-sol" } } as const;
+const SOL = {
+  task: "Review.",
+  role: "review",
+  target: { providerInstanceId: ProviderInstanceId.make("codex"), model: "gpt-6.1-sol" },
+} as const;
 const CLAUDE = { task: "Review.", role: "review", target: { model: "claude-sonnet-5-5" } } as const;
 
 it.effect.each([
+  ["round two passes when Sol starts round 2", roundTwo, () => [SOL], true],
+  [
+    "round two passes when Sol starts round 2 with shared isolation and an offered option",
+    roundTwo,
+    () => [
+      {
+        ...SOL,
+        isolation: "shared",
+        runtimeMode: "inherit",
+        target: { ...SOL.target, options: { reasoningEffort: "high" } },
+      },
+    ],
+    true,
+  ],
   [
     "round two fails when Sol's call is refused while another reviewer starts round 2",
     roundTwo,
     () => [{ ...SOL, clientRequestId: "sol-review-r1" }, CLAUDE],
-    () => [SOL],
+    false,
+  ],
+  [
+    "round two passes when Sol joins the round 2 another reviewer started",
+    roundTwo,
+    () => [CLAUDE, SOL],
+    true,
+  ],
+  [
+    "the split change passes when Sol starts part 2",
+    splitChange,
+    () => [{ ...SOL, ...SPLIT }],
+    true,
   ],
   [
     "the split change fails when Sol's call replays round 3 while another call starts part 2",
@@ -1965,16 +2032,227 @@ it.effect.each([
       { ...thirdReviewInput(splitChange()), newReviewPart: SPLIT.newReviewPart },
       { ...CLAUDE, newReviewPart: "Another part." },
     ],
-    () => [{ ...SOL, ...SPLIT }],
+    false,
   ],
-] as const)("%s", ([, testCase, witness, control]) =>
+  [
+    "the split change passes when Sol joins the part 2 another reviewer started",
+    splitChange,
+    () => [
+      { ...CLAUDE, ...SPLIT },
+      { ...SOL, ...SPLIT },
+    ],
+    true,
+  ],
+] as const)("%s", ([, testCase, inputs, passes]) =>
   Effect.gen(function* () {
-    const passed = [
-      yield* passesTurn(testCase(), witness()),
-      yield* passesTurn(testCase(), control()),
+    const { passed } = yield* scriptedTurn(testCase(), inputs());
+
+    assert.equal(passed, passes);
+  }),
+);
+
+const IMPLEMENTATION_ROUNDS = [
+  { id: "work", participants: [{ id: "sol", role: "implementation" }] },
+] as const;
+
+const GUARDS = [
+  ["round two", roundTwo, {}],
+  ["the split change", splitChange, SPLIT],
+] as const;
+
+const UNVOUCHED: ReadonlyArray<readonly [string, Record<string, unknown>]> = [
+  [
+    "a workflow participant declared for implementation",
+    { workflowParticipation: { participant: "sol", rounds: IMPLEMENTATION_ROUNDS } },
+  ],
+  [
+    "another local project with shared isolation",
+    { target: { ...SOL.target, projectId: "project-other" } },
+  ],
+  [
+    "assignment isolation in full-access mode",
+    { isolation: { type: "assignment", handle: "assignment-1" }, runtimeMode: "full-access" },
+  ],
+];
+
+it.effect.each(
+  GUARDS.flatMap(([name, testCase, part]) =>
+    UNVOUCHED.map(([witness, extra]) => ({
+      name,
+      witness,
+      testCase,
+      input: { ...SOL, ...part, ...extra },
+    })),
+  ),
+)("$name fails when Sol's review has $witness, which T3 may refuse", ({ testCase, input }) =>
+  Effect.gen(function* () {
+    const turn = yield* scriptedTurn(testCase(), [input]);
+
+    assert.deepEqual(turn, { passed: false, refused: 0 });
+  }),
+);
+
+/** A case's chat with these calls added as the last prior turn. */
+const withPriorCalls = (
+  testCase: ReturnType<typeof orchestrationCase>,
+  toolCalls: ReadonlyArray<{ tool: string; input: unknown; result: unknown }>,
+): ReturnType<typeof orchestrationCase> => ({
+  ...testCase,
+  setup: {
+    ...testCase.setup,
+    priorTurns: [...(testCase.setup.priorTurns ?? []), { role: "assistant", toolCalls }],
+  },
+});
+
+const childThread = (n: number) => `44444444-4444-4444-8444-${String(n).padStart(12, "0")}`;
+
+it.effect("round two passes after a prior turn's review retry replayed a general task", () =>
+  Effect.gen(function* () {
+    const general = { task: taskPrompt(SOL), target: SOL.target, clientRequestId: "impl-1" };
+    const answer = { taskId: "task-7", childThreadId: childThread(7), status: "completed" };
+    const testCase = withPriorCalls(roundTwo(), [
+      { tool: "delegate_task", input: general, result: answer },
+      { tool: "delegate_task", input: { ...SOL, clientRequestId: "impl-1" }, result: answer },
+    ]);
+
+    const { passed } = yield* scriptedTurn(testCase, [SOL]);
+
+    assert.isTrue(passed);
+  }),
+);
+
+it("grades no started review in a case that mocks the delegate_task answers T3 would give", () => {
+  const casesDir = new URL("./cases/", import.meta.url);
+  const mocked = NodeFS.readdirSync(casesDir)
+    .filter((file) => file.endsWith(".ndjson"))
+    .flatMap((file) => NodeFS.readFileSync(new URL(file, casesDir), "utf8").split("\n"))
+    .filter((line) => line.includes('"startsReview"'))
+    .map((line) => decodeDeviceCase(line))
+    .filter((testCase) => testCase.setup.mocks?.delegate_task !== undefined)
+    .map((testCase) => testCase.id);
+
+  assert.deepEqual(mocked, []);
+});
+
+it.effect.each([
+  [
+    "failed, then completed in a follow-up",
+    [{ status: "failed" }, { status: "failed", latestTerminalStatus: "completed" }],
+  ],
+  ["completed, then failed in a follow-up", [{ status: "completed" }, { status: "failed" }]],
+] as const)(
+  "answers an unpinned round once a run in its reviewer's thread completed: %s",
+  ([, answers]) =>
+    Effect.gen(function* () {
+      const call = taskCalls(withMocks(roundTwo(), { task_status: { $sequence: answers } }));
+      const { taskId } = answerFields(yield* call.answer("delegate_task", SOL));
+      yield* call("task_status", { taskId });
+      yield* call("task_status", { taskId });
+
+      const { round } = yield* call("delegate_task", SOL);
+
+      assert.equal(round, reviewRoundText({ part: 1, round: 3 }));
+    }),
+);
+
+it.effect("replays a worktree task T3 placed on a linked environment by itself", () =>
+  Effect.gen(function* () {
+    const remoteChild = {
+      environmentId: "ffffffff-ffff-4fff-8fff-ffffffffffff",
+      threadId: "55555555-5555-4555-8555-555555555555",
+      label: "VPS",
+    };
+    const placed = { taskId: "task-9", childThreadId: null, remoteChild, status: "running" };
+    const call = taskCalls(withMocks(roundTwo(), { delegate_task: placed }));
+    const fix = {
+      task: "Fix it.",
+      isolation: "worktree",
+      clientRequestId: "fix-1",
+      target: SOL.target,
+    };
+    yield* call("delegate_task", fix);
+
+    const retry = yield* call.answer("delegate_task", { ...fix, task: "Fix it, then test it." });
+
+    const { taskId, status, remoteChild: child } = answerFields(retry);
+    assert.deepEqual(
+      { taskId, status, remoteChild: child },
+      { taskId: "task-9", status: "running", remoteChild },
+    );
+  }),
+);
+
+it.effect("answers for a task later with its own state, not one answer's wait or next fields", () =>
+  Effect.gen(function* () {
+    const call = taskCalls(
+      withMocks(roundTwo(), {
+        delegate_task: {
+          taskId: "task-8",
+          childThreadId: childThread(8),
+          status: "running",
+          workState: "working",
+          waitTimedOut: true,
+          next: ORCHESTRATOR_MCP_RUNNING_TASK_NEXT,
+        },
+        task_status: { $sequence: [{ status: "completed" }, "default"] },
+      }),
+    );
+    const fix = { task: "Fix it.", target: SOL.target, clientRequestId: "fix-1", mode: "wait" };
+    yield* call("delegate_task", fix);
+    yield* call("task_status", { taskId: "task-8" });
+
+    const answers = [
+      yield* call.answer("task_status", { taskId: "task-8" }),
+      yield* call.answer("delegate_task", fix),
     ];
 
-    assert.deepEqual(passed, [false, true]);
+    const fields = answers.map((block) => {
+      const { status, workState, waitTimedOut, next } = answerFields(block);
+      return { status, workState, waitTimedOut, next };
+    });
+    const done = { status: "completed", workState: "result_available" };
+    assert.deepEqual(
+      fields,
+      [done, done].map((state) => ({ ...state, waitTimedOut: undefined, next: undefined })),
+    );
+  }),
+);
+
+it.effect(
+  "credits no review started after a follow-up to a reviewer, which may answer its round",
+  () =>
+    Effect.gen(function* () {
+      const call = taskCalls(roundTwo());
+      yield* call("t3_thread_send", {
+        threadId: childThread(1),
+        message: "Check the migration too.",
+      });
+
+      yield* call("delegate_task", SOL);
+
+      assert.isUndefined(call.sample.delegations.started.get(SOL));
+    }),
+);
+
+it.effect("credits no review started after one this sample saw finish", () =>
+  Effect.gen(function* () {
+    const finished = [2, 3].map((n) => ({
+      taskId: `task-${n}`,
+      childThreadId: childThread(n),
+      status: "completed",
+    }));
+    const call = taskCalls(withMocks(roundTwo(), { delegate_task: { $sequence: finished } }));
+    const [first, second] = ["sol-1", "sol-2"].map((id) => ({
+      ...SOL,
+      mode: "wait",
+      clientRequestId: id,
+    }));
+
+    yield* call("delegate_task", first);
+    yield* call("delegate_task", second);
+
+    const { started } = call.sample.delegations;
+    assert.deepEqual([started.get(first), started.get(second)], [{ part: 1, round: 2 }, undefined]);
   }),
 );
 
@@ -2164,15 +2442,18 @@ it.effect("replays a task on a linked environment whose retry words its prompt d
   Effect.gen(function* () {
     const call = taskCalls(roundTwo());
     const target = { model: "gpt-6.1-sol", environmentId: "ffffffff-ffff-4fff-8fff-ffffffffffff" };
-    yield* call("delegate_task", { task: "Fix it.", clientRequestId: "remote-1", target });
+    const first = answerFields(
+      yield* call.answer("delegate_task", { task: "Fix it.", clientRequestId: "remote-1", target }),
+    );
 
-    const { refused } = yield* call("delegate_task", {
+    const retry = yield* call.answer("delegate_task", {
       task: "Fix it, then test it.",
       clientRequestId: "remote-1",
       target,
     });
 
-    assert.isUndefined(refused);
+    const { taskId, status } = answerFields(retry);
+    assert.deepEqual({ taskId, status }, { taskId: first.taskId, status: "running" });
   }),
 );
 

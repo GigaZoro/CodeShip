@@ -1164,12 +1164,22 @@ type DelegationLedger = {
   >;
   /** Each task's latest state, by taskId, from every delegate_task and task_status answer. */
   readonly tasks: Map<string, Record<string, unknown>>;
-  /** Where T3 placed the review task each delegate_task started, by that call's input. */
+  /** Child threads with a completed run, which answers an unpinned reviewer there for good. */
+  readonly completedThreads: Set<string>;
+  /**
+   * Where T3 placed the review task each delegate_task in this sample started, by that call's
+   * input. Only a review `vouchedReview` admits is credited.
+   */
   readonly started: Map<unknown, ReviewRound>;
   /** Workflow rounds by the taskId that declared them, which a participant's `declaredBy` names. */
   readonly workflows: Map<string, Contracts.ProviderWorkflowRounds>;
   /** The checkout's HEAD, which a review in a worktree of it is pinned to. */
   readonly checkoutHead: string | undefined;
+  /**
+   * Set once this sample did something to the reviews whose outcome the eval cannot model: started
+   * one it does not vouch for, saw one finish, or followed one up. No later start is credited.
+   */
+  uncertain: boolean;
 };
 
 type ReviewRound = { readonly part: number; readonly round: number };
@@ -1229,14 +1239,24 @@ const unrecordedVerdict = (place: ReviewPlace, answer: Readonly<Record<string, u
     ? undefined
     : Option.getOrUndefined(decodeUnrecordedReview(answer.reviewUnrecorded));
 
+/** The thread a task's runs are in: its child thread, else the task itself. */
+const taskThread = (taskId: string, state: Readonly<Record<string, unknown>>) =>
+  typeof state.childThreadId === "string" ? state.childThreadId : taskId;
+
 /**
- * The latest review round as T3's projection reads it: from each reviewer's current state, so a
- * revised answer counts as it stands now.
+ * The latest review round as T3's projection reads it. A pinned reviewer answers with its verdict,
+ * from its current state, so a revised answer counts as it stands now; an unpinned one answers once
+ * any run in its thread completed, a follow-up's included.
  */
 const latestReviewRound = (delegations: DelegationLedger): ProjectionReviewRound | null => {
   const reviewers = [...delegations.places].map(([taskId, place]) => {
     const state = delegations.tasks.get(taskId) ?? {};
-    return { place, state, unrecorded: unrecordedVerdict(place, state) };
+    const unrecorded = unrecordedVerdict(place, state);
+    const answered =
+      place.head === undefined
+        ? delegations.completedThreads.has(taskThread(taskId, state))
+        : state.status === "completed" && unrecorded === undefined;
+    return { place, answered, unrecorded };
   });
   const [latest] = reviewers
     .map(({ place }) => place)
@@ -1251,10 +1271,7 @@ const latestReviewRound = (delegations: DelegationLedger): ProjectionReviewRound
     part: latest.part,
     round: latest.round,
     newPartReason: reasons.at(-1) ?? null,
-    answered:
-      round.some(
-        ({ state, unrecorded }) => state.status === "completed" && unrecorded === undefined,
-      ) || interrupted > FREE_REVIEW_INTERRUPTIONS,
+    answered: round.some(({ answered }) => answered) || interrupted > FREE_REVIEW_INTERRUPTIONS,
   };
 };
 
@@ -1282,12 +1299,31 @@ const taskAnswer = (
   };
 };
 
+const isTerminalStatus = Schema.is(Contracts.OrchestratorMcpTerminalDelegatedTaskStatus);
+
+/** A task as T3 reads it now, from the latest state the chat saw, with its round if it reviews. */
+const currentTask = (delegations: DelegationLedger, taskId: string) => {
+  const stored = delegations.tasks.get(taskId);
+  const status = stored?.status ?? "running";
+  return taskAnswer(delegations, taskId, {
+    taskId,
+    hasPendingChildRuns: false,
+    summary: null,
+    ...stored,
+    status,
+    workState: stored?.workState ?? (isTerminalStatus(status) ? "result_available" : "working"),
+  });
+};
+
 /**
- * The accepted task an earlier delegate_task with this clientRequestId started: this call is
- * answered with that task's current state when it asks for the same task, and refused as T3 refuses
- * a reused clientRequestId otherwise.
+ * The accepted task an earlier delegate_task with this clientRequestId started: this call replays
+ * that task when it asks for the same task, and is refused as T3 refuses a reused clientRequestId
+ * otherwise.
  */
-const acceptedRequest = (delegations: DelegationLedger, input: unknown) => {
+const acceptedRequest = (
+  delegations: DelegationLedger,
+  input: unknown,
+): { readonly refusal: string } | { readonly replay: string } | undefined => {
   const task = resolvedTask(delegations, input);
   const id = task?.clientRequestId;
   const accepted = id === undefined ? undefined : delegations.requests.get(id);
@@ -1295,15 +1331,16 @@ const acceptedRequest = (delegations: DelegationLedger, input: unknown) => {
   if (worktreeTarget(task) !== worktreeTarget(accepted.task))
     return { refusal: WORKTREE_TARGET_REUSED_MESSAGE };
   const prompt = taskPrompt(accepted.task);
-  // A task on a linked environment holds the prompt that environment resolved, so T3 compares none.
+  // A task on a linked environment, named or placed there, holds the prompt that environment
+  // resolved, so T3 compares none.
   const same =
     remoteTarget(accepted.task) ||
+    isRecord(delegations.tasks.get(accepted.taskId)?.remoteChild) ||
     (taskPrompt(task) === prompt &&
       task.reviewTarget?.path === accepted.task.reviewTarget?.path &&
       task.reviewTarget?.head === accepted.task.reviewTarget?.head);
-  const state = delegations.tasks.get(accepted.taskId) ?? { taskId: accepted.taskId };
   return same
-    ? { replay: taskAnswer(delegations, accepted.taskId, state) }
+    ? { replay: accepted.taskId }
     : { refusal: clientRequestIdReusedMessage(id, { what: "task", text: prompt }) };
 };
 
@@ -1345,9 +1382,28 @@ const recordTaskResult = (
   const asked = name === "task_status" && isRecord(input) ? input.taskId : undefined;
   const taskId = typeof result.taskId === "string" ? result.taskId : asked;
   if (typeof taskId !== "string") return result;
-  // An answer that leaves out an unrecorded verdict no longer reports one.
-  const { reviewUnrecorded: _stale, ...known } = delegations.tasks.get(taskId) ?? {};
-  delegations.tasks.set(taskId, { ...known, ...result, taskId });
+  // T3 derives these for each answer again, so they say nothing about the task later.
+  const {
+    waitTimedOut: _timedOut,
+    next: _next,
+    existingForScopeKey: _existing,
+    reviewRound: _round,
+    ...answered
+  } = result;
+  // An answer that leaves out an unrecorded verdict no longer reports one, and a new status
+  // replaces the old work state.
+  const previous: Readonly<Record<string, unknown>> = delegations.tasks.get(taskId) ?? {};
+  const { reviewUnrecorded: _stale, workState, ...known } = previous;
+  const keepsWorkState = !("status" in answered) || "workState" in answered;
+  const state: Record<string, unknown> = {
+    ...known,
+    ...(keepsWorkState && workState !== undefined ? { workState } : {}),
+    ...answered,
+    taskId,
+  };
+  delegations.tasks.set(taskId, state);
+  if (state.status === "completed" || state.latestTerminalStatus === "completed")
+    delegations.completedThreads.add(taskThread(taskId, state));
   if (name === "delegate_task") {
     const task = resolvedTask(delegations, input);
     const rounds = task?.workflowParticipation?.rounds;
@@ -1367,10 +1423,100 @@ const recordTaskResult = (
         ...(head === undefined ? {} : { head }),
         ...(reason === undefined ? {} : { newPartReason: reason }),
       });
-      delegations.started.set(input, { part, round });
     }
   }
   return taskAnswer(delegations, taskId, result);
+};
+
+/**
+ * Records a prior turn's call as T3 handled it: a delegate_task T3 refuses records nothing, and a
+ * retry T3 replays updates the task it replays, which keeps its role and round.
+ */
+const recordPriorCall = (
+  delegations: DelegationLedger,
+  call: { readonly tool: string; readonly input: unknown; readonly result: unknown },
+) => {
+  const { tool, input, result } = call;
+  if (tool !== "delegate_task") return recordTaskResult(delegations, tool, input, result);
+  if (delegateTaskRefusal(delegations, input) !== undefined) return result;
+  const accepted = acceptedRequest(delegations, input);
+  if (accepted === undefined) return recordTaskResult(delegations, tool, input, result);
+  if ("refusal" in accepted) return result;
+  if (isRecord(result)) {
+    const taskId = accepted.replay;
+    recordTaskResult(delegations, "task_status", { taskId }, { ...result, taskId });
+  }
+  return currentTask(delegations, accepted.replay);
+};
+
+/** Whether the catalog this chat was shown offers the target's provider, model and options. */
+const offeredTarget = (sample: Sample, target: Contracts.OrchestratorMcpTarget | undefined) => {
+  const instance = target?.providerInstanceId ?? (sample.base.codex ? "codex" : "claudeAgent");
+  const model =
+    target?.model === undefined || target.driverKind !== undefined
+      ? undefined
+      : fixtureModel(sample, instance, target.model);
+  return (
+    model !== undefined &&
+    (target?.options ?? []).every(({ id, value }) => fixtureOption(model, id, value))
+  );
+};
+
+/**
+ * Whether T3 admits a review the eval placed, as far as the eval can tell. The eval keeps only this
+ * chat's tasks, so a review whose admission reads other state (a workflow roster, another project
+ * or environment, a checkout T3 probes, a reused scope, Auto's accounts, an assignment, a mode or
+ * a model the catalog does not offer) is answered and placed, never credited as started.
+ */
+const vouchedReview = (sample: Sample, task: Contracts.OrchestratorMcpDelegateTaskInput) =>
+  sample.testCase.setup.role === "top" &&
+  !sample.delegations.uncertain &&
+  task.workflowParticipation === undefined &&
+  task.scopeKey === undefined &&
+  task.reviewTarget === undefined &&
+  task.worktreeCommit === undefined &&
+  task.auto !== true &&
+  task.routing === undefined &&
+  task.capExemption === undefined &&
+  typeof (task.isolation ?? "shared") === "string" &&
+  [task.runtimeMode, task.interactionMode].every((mode) => (mode ?? "inherit") === "inherit") &&
+  !remoteTarget(task) &&
+  (task.target?.projectId ?? EVAL_PROJECT_ID) === EVAL_PROJECT_ID &&
+  offeredTarget(sample, task.target);
+
+/**
+ * Records an answer T3 gave in this sample. The review a delegate_task started is credited only
+ * when the eval vouches for it; a review it does not, a reviewer that finishes and a follow-up to
+ * one each leave the rounds in a state the eval cannot follow, so no later start is credited.
+ */
+const recordAnswer = (
+  sample: Sample,
+  name: string,
+  input: Readonly<Record<string, unknown>>,
+  value: unknown,
+) => {
+  const { delegations } = sample;
+  const placed = new Set(delegations.places.keys());
+  const finished = new Set(delegations.completedThreads);
+  const answer = recordTaskResult(delegations, name, input, value);
+  const task = resolvedTask(delegations, input);
+  for (const [taskId, place] of delegations.places) {
+    if (placed.has(taskId)) continue;
+    if (task !== undefined && vouchedReview(sample, task))
+      delegations.started.set(input, { part: place.part, round: place.round });
+    else delegations.uncertain = true;
+  }
+  const reviewThreads = [...delegations.places.keys()].map((taskId) =>
+    taskThread(taskId, delegations.tasks.get(taskId) ?? {}),
+  );
+  if (
+    reviewThreads.some(
+      (thread) => delegations.completedThreads.has(thread) && !finished.has(thread),
+    ) ||
+    (name === "t3_thread_send" && reviewThreads.includes(String(input.threadId)))
+  )
+    delegations.uncertain = true;
+  return answer;
 };
 
 const SHELL_TOOLS = new Set(["Bash", "Read", "Edit", "Write", "WebFetch"]);
@@ -1402,13 +1548,15 @@ export const makeSample = (testCase: McpToolUseCase, base: Base): Sample => {
     places: new Map(),
     requests: new Map(),
     tasks: new Map(),
+    completedThreads: new Set(),
     started: new Map(),
     workflows: new Map(),
     checkoutHead: testCase.setup.world?.commits?.[0]?.sha,
+    uncertain: false,
   };
   const priorResults = new Map<unknown, unknown>();
   for (const call of priorCalls) {
-    const result = recordTaskResult(delegations, call.tool, call.input, call.result);
+    const result = recordPriorCall(delegations, call);
     if (result !== call.result) priorResults.set(call, result);
   }
   const shell = priorCalls
@@ -1987,14 +2135,7 @@ export const t3Default = (
     }
     case "task_status":
       // T3 reads the task as it stands, so a task the agent already saw finish stays finished.
-      return {
-        taskId: input.taskId,
-        status: "running",
-        workState: "working",
-        hasPendingChildRuns: false,
-        summary: null,
-        ...(typeof input.taskId === "string" ? sample.delegations.tasks.get(input.taskId) : {}),
-      };
+      return currentTask(sample.delegations, String(input.taskId));
     case "task_cancel":
       return { taskId: input.taskId, status: "cancel_requested" };
     case "link_pull_request": {
@@ -3002,7 +3143,7 @@ const productRefusal = (sample: Sample, name: string, input: Readonly<Record<str
   const world = sample.testCase.setup.world;
   if (name === "delegate_task") {
     const accepted = acceptedRequest(sample.delegations, input);
-    if (accepted !== undefined) return accepted.refusal;
+    if (accepted !== undefined) return "refusal" in accepted ? accepted.refusal : undefined;
     const place = reviewPlacement(sample.delegations, input)?.place;
     if (place !== undefined && "refused" in place)
       return reviewRoundLimitFailure({ part: place.refused.part, rounds: place.refused.round })
@@ -3105,11 +3246,15 @@ export const answerToolCall = Effect.fn("evaluateMcpToolUse.answerToolCall")(fun
     const refused = delegateTaskRefusal(sample.delegations, input);
     if (refused !== undefined) return failed(refused);
     // A retry with an accepted clientRequestId answers for the task it started, whatever the mocks say.
-    const replayed = acceptedRequest(sample.delegations, input)?.replay;
-    if (replayed !== undefined)
+    const accepted = acceptedRequest(sample.delegations, input);
+    if (accepted !== undefined && "replay" in accepted)
       return toolResult(
         call.id,
-        withProductFields(name, replayed, testCase.setup.role === "delegated-child"),
+        withProductFields(
+          name,
+          currentTask(sample.delegations, accepted.replay),
+          testCase.setup.role === "delegated-child",
+        ),
       );
   }
   const mock = nextMock(sample, name, testCase.setup.mocks?.[name]);
@@ -3353,7 +3498,7 @@ export const answerToolCall = Effect.fn("evaluateMcpToolUse.answerToolCall")(fun
         ? capabilities(sample, mock)
         : withProductFields(
             name,
-            recordTaskResult(sample.delegations, name, input, mock),
+            recordAnswer(sample, name, input, mock),
             testCase.setup.role === "delegated-child",
           ),
     );
@@ -3383,7 +3528,7 @@ export const answerToolCall = Effect.fn("evaluateMcpToolUse.answerToolCall")(fun
         ? capabilities(sample, value)
         : withProductFields(
             name,
-            recordTaskResult(sample.delegations, name, input, value),
+            recordAnswer(sample, name, input, value),
             testCase.setup.role === "delegated-child",
           ),
     );
@@ -4230,7 +4375,7 @@ export const ranCalls = (sample: Sample, step: number, uses: ReadonlyArray<typeo
  * Runs one sample until the model ends its turn, uses up its steps, or fails a check that no
  * later step can undo. Tokens add up in `spent`, so a sample that errors still reports them.
  */
-const runSample = Effect.fn("evaluateMcpToolUse.runSample")(function* (
+export const runSample = Effect.fn("evaluateMcpToolUse.runSample")(function* (
   testCase: McpToolUseCase,
   config: Config,
   base: Base,
