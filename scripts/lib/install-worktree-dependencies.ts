@@ -8,6 +8,7 @@ import * as NodeUtil from "node:util";
 import {
   checkWindowsWorktreeFiles,
   formatWindowsWalkProgress,
+  isWindowsWalkStopError,
   removeWindowsDependencyStage,
   WINDOWS_WALK_MAX_ENTRIES,
   windowsWalkBudgetMs,
@@ -212,10 +213,13 @@ export const runWindowsSetupWalk = async (params: {
       : params.cancelPolicy === "none"
         ? undefined
         : params.cancelPolicy;
-  if (signal?.aborted) {
-    const timeoutAbort = signal.reason instanceof Error && signal.reason.name === "TimeoutError";
-    throw new WindowsWorktreeInspectionError(timeoutAbort ? "scan-timeout" : "scan-aborted");
-  }
+  const checkStop = () => {
+    if (signal?.aborted) {
+      const timeoutAbort = signal.reason instanceof Error && signal.reason.name === "TimeoutError";
+      throw new WindowsWorktreeInspectionError(timeoutAbort ? "scan-timeout" : "scan-aborted");
+    }
+  };
+  checkStop();
   const stepBudgetMs = setupStepBudgetMs();
   if (stepBudgetMs <= 0) {
     throw new WindowsWorktreeInspectionError("scan-timeout");
@@ -224,12 +228,9 @@ export const runWindowsSetupWalk = async (params: {
   const expectedEntries = params.commonDir
     ? await readWindowsWalkEntryHint(params.worktree, params.commonDir, stepBudgetMs, signal)
     : undefined;
-  if (signal?.aborted) {
-    const timeoutAbort = signal.reason instanceof Error && signal.reason.name === "TimeoutError";
-    throw new WindowsWorktreeInspectionError(timeoutAbort ? "scan-timeout" : "scan-aborted");
-  }
+  checkStop();
   const remainingAfterHintMs = Math.floor(stepDeadlineMs - performance.now());
-  if (remainingAfterHintMs <= 0) {
+  if (remainingAfterHintMs <= 0 || setupStepBudgetMs() <= 0) {
     throw new WindowsWorktreeInspectionError("scan-timeout");
   }
   const walkBudgetMs = windowsWalkBudgetMs({
@@ -277,6 +278,10 @@ export const runWindowsSetupWalk = async (params: {
       remainingAfterWalkMs,
       signal,
     );
+  }
+  checkStop();
+  if (setupStepBudgetMs() <= 0) {
+    throw new WindowsWorktreeInspectionError("scan-timeout");
   }
   return Math.max(0, Math.floor(stepDeadlineMs - performance.now()));
 };
@@ -712,8 +717,8 @@ export const installWorktreeDependencies = async (
       } catch (error) {
         if (
           !(error instanceof WindowsWorktreeInspectionError) ||
-          error.check === "scan-aborted" ||
-          (error.name === "TimeoutError" && setupStepBudgetMs() <= 0)
+          isWindowsWalkStopError(error) ||
+          setupStepBudgetMs() <= 0
         ) {
           throw error;
         }

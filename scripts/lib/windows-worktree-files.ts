@@ -376,13 +376,14 @@ public static class WorktreeFiles {
     readonly int Cap;
     readonly int StartOffset;
     SafeFileHandle HeldHandle;
-    public bool FallbackLocal;
+    public bool Failed;
+    public int AcquireError;
 
     public WorkerPermit(string permitDir, int cap, int startOffset) {
       Cap = cap;
       StartOffset = startOffset < 0 ? 0 : startOffset;
       if (String.IsNullOrEmpty(permitDir)) {
-        FallbackLocal = true;
+        Failed = true;
         return;
       }
       SlotPaths = new string[cap];
@@ -393,9 +394,16 @@ public static class WorktreeFiles {
 
     public bool IsHeld { get { return HeldHandle != null; } }
 
+    public void RequireAvailable() {
+      if (Failed) Require(false, "concurrency-permit", AcquireError);
+    }
+
     public bool TryAcquireNonBlocking() {
       if (HeldHandle != null) return true;
-      if (FallbackLocal || SlotPaths == null) return false;
+      if (Failed || SlotPaths == null) {
+        Failed = true;
+        return false;
+      }
       for (int k = 0; k < Cap; k++) {
         int idx = (StartOffset + k) % Cap;
         var handle = CreateFileW(SlotPaths[idx], GenericWrite, ShareNone, IntPtr.Zero,
@@ -406,13 +414,15 @@ public static class WorktreeFiles {
             return true;
           }
           handle.Dispose();
-          FallbackLocal = true;
+          Failed = true;
+          AcquireError = 0;
           return false;
         }
         int err = Marshal.GetLastWin32Error();
         handle.Dispose();
         if (err == 32) continue; // ERROR_SHARING_VIOLATION: held by another worker/session.
-        FallbackLocal = true;
+        Failed = true;
+        AcquireError = err;
         return false;
       }
       return false;
@@ -557,7 +567,6 @@ public static class WorktreeFiles {
     bool PresenceOverflow;
     bool DrainingDeferred;
     bool DeferredInFlight;
-    volatile bool PermitFallback;
     long LastLatencyAdjustMs;
     ulong StageId;
     long Finished;
@@ -628,7 +637,6 @@ public static class WorktreeFiles {
       WorkerDeques = new LinkedList<DirState>[MaxWorkers];
       for (int i = 0; i < MaxWorkers; i++) WorkerDeques[i] = new LinkedList<DirState>();
       PermitDir = ResolvePermitDirectory(SanitizeNamespace(hostConcurrencyNamespace));
-      if (PermitDir == null) PermitFallback = true;
       try {
         using (var proc = Process.GetCurrentProcess()) { ProcessId = proc.Id; }
       } catch {
@@ -714,7 +722,6 @@ public static class WorktreeFiles {
       int hostShare = HostCap / (walkers > 0 ? walkers : 1);
       if (hostShare < 1) hostShare = 1;
       int cap = Math.Min(MaxWorkers, Math.Min(hostShare, latencyCap));
-      if (PermitFallback && cap > 2) cap = 2;
       return cap < 1 ? 1 : cap;
     }
 
@@ -731,6 +738,8 @@ public static class WorktreeFiles {
       var refusal = error as Refusal ?? new Refusal("native-inspection");
       string normalized = path ?? ".";
       bool hardStop = StageId != 0 || !isTypedRefusal || refusal.Check == "inspection-limit" ||
+        refusal.Check == "concurrency-permit" ||
+        refusal.Check.StartsWith("concurrency-permit/", StringComparison.Ordinal) ||
         normalized.Length == 0 || normalized == "." || normalized == "..";
       string nextCutoff = null;
       lock (FailureLock) {
@@ -1519,12 +1528,7 @@ public static class WorktreeFiles {
         }
         using (var worker = new WorkerState())
         using (var permit = new WorkerPermit(PermitDir, HostCap, (ProcessId + workerIndex) % HostCap)) {
-          if (permit.FallbackLocal) {
-            PermitFallback = true;
-            lock (Sync) {
-              if (EffectiveWorkers > 2) EffectiveWorkers = 2;
-            }
-          }
+          permit.RequireAvailable();
           while (true) {
             if (StopRequested) return;
             int currentEffective;
@@ -1551,24 +1555,18 @@ public static class WorktreeFiles {
               }
               continue;
             }
-            if (!permit.FallbackLocal && !permit.IsHeld) {
+            if (!permit.IsHeld) {
               if (!permit.TryAcquireNonBlocking()) {
-                if (permit.FallbackLocal) {
-                  PermitFallback = true;
-                  lock (Sync) {
-                    if (EffectiveWorkers > 2) EffectiveWorkers = 2;
+                permit.RequireAvailable();
+                lock (Sync) {
+                  if (StopRequested) return;
+                  if (!HasPendingWorkLocked() && BusyWorkers == 0) {
+                    Monitor.PulseAll(Sync);
+                    return;
                   }
-                } else {
-                  lock (Sync) {
-                    if (StopRequested) return;
-                    if (!HasPendingWorkLocked() && BusyWorkers == 0) {
-                      Monitor.PulseAll(Sync);
-                      return;
-                    }
-                    Monitor.Wait(Sync, workerIndex == 0 ? 25 : 50);
-                  }
-                  continue;
+                  Monitor.Wait(Sync, workerIndex == 0 ? 25 : 50);
                 }
+                continue;
               }
             }
 
@@ -1684,36 +1682,33 @@ public static class WorktreeFiles {
         ExpectedVolumeSerial = parsedSerial;
         HasExpectedVolumeSerial = true;
       }
-      string normalizedRoot = root == null ? "" : root.TrimEnd('\\', '/');
-      Require(normalizedRoot.Length >= 3 && normalizedRoot[1] == ':', "volume");
-      var drive = new DriveInfo(Path.GetPathRoot(normalizedRoot));
-      Require(drive.DriveType == DriveType.Fixed && drive.DriveFormat == "NTFS", "volume");
-
-      string parentDir = Path.GetDirectoryName(normalizedRoot);
-      string rootName = Path.GetFileName(normalizedRoot);
-      FallbackPath = "..";
-      Require(!String.IsNullOrEmpty(parentDir) && !String.IsNullOrEmpty(rootName), "reparse-parent");
-
+      FallbackPath = ".";
+      Require(!String.IsNullOrEmpty(PermitDir), "concurrency-permit");
       using (var initWorker = new WorkerState())
       using (var rootPermit = new WorkerPermit(PermitDir, HostCap, ProcessId % HostCap)) {
-        if (rootPermit.FallbackLocal) {
-          PermitFallback = true;
-        } else {
-          long lastWaitProgressMs = 0;
-          while (!StopRequested && !rootPermit.TryAcquireNonBlocking()) {
-            if (rootPermit.FallbackLocal) {
-              PermitFallback = true;
-              break;
-            }
-            long nowMs = WalkClock.ElapsedMilliseconds;
-            if (nowMs - lastWaitProgressMs >= ProgressIntervalMs) {
-              lastWaitProgressMs = nowMs;
-              WriteLine(FormatStatsJson("progress"));
-            }
-            Thread.Sleep(25);
+        rootPermit.RequireAvailable();
+        long lastWaitProgressMs = 0;
+        while (!StopRequested && !rootPermit.TryAcquireNonBlocking()) {
+          rootPermit.RequireAvailable();
+          long nowMs = WalkClock.ElapsedMilliseconds;
+          if (nowMs - lastWaitProgressMs >= ProgressIntervalMs) {
+            lastWaitProgressMs = nowMs;
+            WriteLine(FormatStatsJson("progress"));
           }
-          if (StopRequested) return;
+          Thread.Sleep(25);
         }
+        if (StopRequested) return;
+
+        string normalizedRoot = root == null ? "" : root.TrimEnd('\\', '/');
+        Require(normalizedRoot.Length >= 3 && normalizedRoot[1] == ':', "volume");
+        var drive = new DriveInfo(Path.GetPathRoot(normalizedRoot));
+        Require(drive.DriveType == DriveType.Fixed && drive.DriveFormat == "NTFS", "volume");
+
+        string parentDir = Path.GetDirectoryName(normalizedRoot);
+        string rootName = Path.GetFileName(normalizedRoot);
+        FallbackPath = "..";
+        Require(!String.IsNullOrEmpty(parentDir) && !String.IsNullOrEmpty(rootName), "reparse-parent");
+
         initWorker.CurrentPath = "..";
         SafeFileHandle parentHandle = OpenAbsolute(@"\\?\" + parentDir,
           ReadControl | ReadAttributes | FileListDirectory, ShareReadWrite);
@@ -2076,6 +2071,11 @@ export class WindowsWorktreeInspectionError extends Error {
     if (refusedAttributes !== undefined) this.refusedAttributes = refusedAttributes;
   }
 }
+
+export const isWindowsWalkStopError = (error: unknown) =>
+  error instanceof Error &&
+  (error.name === "TimeoutError" ||
+    (error instanceof WindowsWorktreeInspectionError && error.check === "scan-aborted"));
 
 const runWindowsWorktreeFiles = (
   root: string,

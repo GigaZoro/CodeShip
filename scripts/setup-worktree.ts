@@ -21,6 +21,7 @@ import {
   windowsInstallTargetsSafe,
 } from "./lib/install-worktree-dependencies.ts";
 import {
+  isWindowsWalkStopError,
   WindowsWorktreeInspectionError,
   windowsSetupHost as isWindows,
 } from "./lib/windows-worktree-files.ts";
@@ -28,6 +29,7 @@ import {
   cancelSetupSteps,
   setupCheck,
   setupStep,
+  setupStepBudgetMs,
   startSetupHeartbeat,
 } from "./lib/worktree-setup-progress.ts";
 import {
@@ -199,6 +201,9 @@ const cleanDependencyStage = async (
     if (readMarker(stageReceipt, 128) === receipt) NodeFS.unlinkSync(stageReceipt);
   } catch (error) {
     stageWarning(error);
+    if (!("owned" in source) && (isWindowsWalkStopError(error) || setupStepBudgetMs() <= 0)) {
+      throw error;
+    }
   }
 };
 
@@ -243,11 +248,7 @@ const clearEmptyWindowsClaim = async (directory: string) => {
       inspectOptions: { targets: [] },
     });
   } catch (error) {
-    if (
-      !(error instanceof WindowsWorktreeInspectionError) ||
-      error.name === "TimeoutError" ||
-      error.check === "scan-aborted"
-    )
+    if (!(error instanceof WindowsWorktreeInspectionError) || isWindowsWalkStopError(error))
       throw error;
     return `${error.message}. ${preserved}`;
   }
@@ -274,9 +275,15 @@ for (const signal of ["SIGINT", "SIGTERM", "SIGHUP"] as const) {
 const requireActive = () => {
   if (cancelSignal) throw new Error(`Cancelled by ${cancelSignal}.`);
 };
+const requireBudget = () => {
+  if (setupStepBudgetMs() <= 0) {
+    throw new DOMException("The setup total time limit was reached.", "TimeoutError");
+  }
+};
 
 const install = async (cwd: string) => {
   requireActive();
+  requireBudget();
   // Closed stdin and --yes keep pnpm unattended. The shell also handles Windows vp shims.
   const child = NodeChildProcess.spawn("vp i --frozen-lockfile -- --yes", {
     cwd,
@@ -410,8 +417,7 @@ const setup = async () => {
     } catch (error) {
       if (
         !(error instanceof WindowsWorktreeInspectionError) ||
-        error.name === "TimeoutError" ||
-        error.check === "scan-aborted" ||
+        isWindowsWalkStopError(error) ||
         error.check === "reparse-root" ||
         error.check === "reparse-parent" ||
         !sameSetupFile(await NodeFSP.lstat(markerDir, { bigint: true }), markerDirectory)
@@ -475,8 +481,7 @@ const setup = async () => {
         if (
           (await hasSetupEntry(NodePath.join(context.admin, setupProofName))) ||
           !(error instanceof WindowsWorktreeInspectionError) ||
-          error.name === "TimeoutError" ||
-          error.check === "scan-aborted"
+          isWindowsWalkStopError(error)
         )
           throw error;
         process.stderr.write(`${error.message} for Git setup metadata. Installing in place.\n`);
@@ -579,6 +584,7 @@ const setup = async () => {
       ));
     if (!sealed) {
       requireActive();
+      requireBudget();
       if (deferredStage !== undefined)
         process.stderr.write(
           "Attempting an in-place install before removing the dependency stage.\n",

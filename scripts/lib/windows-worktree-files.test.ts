@@ -932,12 +932,52 @@ describe("Windows worktree inspection", () => {
     const stopHeartbeat = startSetupHeartbeat(() => undefined);
     onTestFinished(stopHeartbeat);
 
+    const stallLstat = () => {
+      let release!: () => void;
+      lstatHook = () =>
+        new Promise<NodeFS.Stats>((_, reject) => {
+          release = () => reject(Object.assign(new Error("late"), { code: "ENOENT" }));
+        }) as ReturnType<typeof NodeFSP.lstat>;
+      return async () => {
+        release();
+        await Promise.resolve();
+      };
+    };
+
+    const stallWriteFile = () => {
+      let createdTempPath: string | undefined;
+      let releaseWrite!: () => void;
+      let markWriteStarted!: () => void;
+      const writeStarted = new Promise<void>((resolve) => {
+        markWriteStarted = resolve;
+      });
+      writeFileHook = (file, data, opts) => {
+        createdTempPath = String(file);
+        markWriteStarted();
+        return new Promise<void>((resolve, reject) => {
+          releaseWrite = () => {
+            try {
+              NodeFS.writeFileSync(
+                createdTempPath!,
+                data as string,
+                opts as NodeFS.WriteFileOptions,
+              );
+              resolve();
+            } catch (error) {
+              reject(error);
+            }
+          };
+        });
+      };
+      return {
+        writeStarted,
+        tempPath: () => createdTempPath,
+        release: () => releaseWrite(),
+      };
+    };
+
     // 1) Stalled hint lstat expires at the 2s hint cap and lets the walk proceed without waiting.
-    let releaseReadLstat!: () => void;
-    lstatHook = () =>
-      new Promise<NodeFS.Stats>((_, reject) => {
-        releaseReadLstat = () => reject(Object.assign(new Error("late"), { code: "ENOENT" }));
-      }) as ReturnType<typeof NodeFSP.lstat>;
+    const releaseReadLstat = stallLstat();
     const cappedChild = createMockChild({ once: true });
     const cappedWalk = runWindowsSetupWalk({
       worktree: worktreeDir,
@@ -953,16 +993,11 @@ describe("Windows worktree inspection", () => {
     cappedChild.stdout.write(`${donePayload()}\n`);
     cappedChild.close(0);
     await expect(cappedWalk).resolves.toBeGreaterThan(0);
-    releaseReadLstat();
-    await Promise.resolve();
+    await releaseReadLstat();
 
     // 2) Cancellation aborts a stalled hint immediately without spawning PowerShell.
     vi.mocked(NodeChildProcess.spawn).mockClear();
-    let releaseCancelLstat!: () => void;
-    lstatHook = () =>
-      new Promise<NodeFS.Stats>((_, reject) => {
-        releaseCancelLstat = () => reject(Object.assign(new Error("late"), { code: "ENOENT" }));
-      }) as ReturnType<typeof NodeFSP.lstat>;
+    const releaseCancelLstat = stallLstat();
     const controller = new AbortController();
     const cancelledWalk = runWindowsSetupWalk({
       worktree: worktreeDir,
@@ -978,16 +1013,11 @@ describe("Windows worktree inspection", () => {
     controller.abort(new Error("cancelled"));
     await cancelledExpectation;
     expect(NodeChildProcess.spawn).not.toHaveBeenCalled();
-    releaseCancelLstat();
-    await Promise.resolve();
+    await releaseCancelLstat();
 
     // 3) Exhausting remaining setup budget during stalled hint fails closed without spawning.
     vi.mocked(NodeChildProcess.spawn).mockClear();
-    let releaseBudgetLstat!: () => void;
-    lstatHook = () =>
-      new Promise<NodeFS.Stats>((_, reject) => {
-        releaseBudgetLstat = () => reject(Object.assign(new Error("late"), { code: "ENOENT" }));
-      }) as ReturnType<typeof NodeFSP.lstat>;
+    const releaseBudgetLstat = stallLstat();
     const remainingBefore = SETUP_TOTAL_LIMIT_MS - 2_600;
     vi.advanceTimersByTime(remainingBefore);
     const exhaustedWalk = runWindowsSetupWalk({
@@ -1004,8 +1034,7 @@ describe("Windows worktree inspection", () => {
     await vi.advanceTimersByTimeAsync(500);
     await exhaustedExpectation;
     expect(NodeChildProcess.spawn).not.toHaveBeenCalled();
-    releaseBudgetLstat();
-    await Promise.resolve();
+    await releaseBudgetLstat();
 
     // 4) Stalled hint save times out after 2s and cleans up its temp file when writeFile settles late.
     lstatHook = undefined;
@@ -1013,26 +1042,7 @@ describe("Windows worktree inspection", () => {
     const stopFresh = startSetupHeartbeat(() => undefined);
     onTestFinished(stopFresh);
     const hintPath = NodePath.join(commonDir, "t3-windows-walk-hint.json");
-    let createdTempPath: string | undefined;
-    let releaseWrite!: () => void;
-    let markWriteStarted!: () => void;
-    const writeStarted = new Promise<void>((resolve) => {
-      markWriteStarted = resolve;
-    });
-    writeFileHook = (file, data, opts) => {
-      createdTempPath = String(file);
-      markWriteStarted();
-      return new Promise<void>((resolve, reject) => {
-        releaseWrite = () => {
-          try {
-            NodeFS.writeFileSync(createdTempPath!, data as string, opts as NodeFS.WriteFileOptions);
-            resolve();
-          } catch (error) {
-            reject(error);
-          }
-        };
-      });
-    };
+    const stalledSave = stallWriteFile();
     const saveChild = createMockChild({ once: true });
     const saveWalk = runWindowsSetupWalk({
       worktree: worktreeDir,
@@ -1046,12 +1056,68 @@ describe("Windows worktree inspection", () => {
     saveChild.stdout.write("ready\n");
     saveChild.stdout.write(`${donePayload({ entries: 50_000 })}\n`);
     saveChild.close(0);
-    await writeStarted;
+    await stalledSave.writeStarted;
     await vi.advanceTimersByTimeAsync(2_000);
     await expect(saveWalk).resolves.toBeGreaterThan(0);
-    expect(createdTempPath).toBeDefined();
-    releaseWrite();
-    await vi.waitFor(() => expect(NodeFS.existsSync(createdTempPath!)).toBe(false));
+    expect(stalledSave.tempPath()).toBeDefined();
+    stalledSave.release();
+    await vi.waitFor(() => expect(NodeFS.existsSync(stalledSave.tempPath()!)).toBe(false));
     expect(NodeFS.existsSync(hintPath)).toBe(false);
+
+    // 5) Cancellation during hint saving rejects with scan-aborted instead of returning normally.
+    vi.mocked(NodeChildProcess.spawn).mockClear();
+    const cancelSaveController = new AbortController();
+    const cancelledSave = stallWriteFile();
+    const cancelSaveChild = createMockChild({ once: true });
+    const cancelSaveWalk = runWindowsSetupWalk({
+      worktree: worktreeDir,
+      root,
+      commonDir,
+      mode: "inspect",
+      cancelPolicy: cancelSaveController.signal,
+      saveHint: true,
+    });
+    const cancelSaveExpectation = expect(cancelSaveWalk).rejects.toMatchObject({
+      check: "scan-aborted",
+    });
+    await vi.waitFor(() => expect(NodeChildProcess.spawn).toHaveBeenCalledOnce());
+    cancelSaveChild.stdout.write("ready\n");
+    cancelSaveChild.stdout.write(`${donePayload({ entries: 50_000 })}\n`);
+    cancelSaveChild.close(0);
+    await cancelledSave.writeStarted;
+    cancelSaveController.abort(new Error("cancelled"));
+    await cancelSaveExpectation;
+    cancelledSave.release();
+    await vi.waitFor(() => expect(NodeFS.existsSync(cancelledSave.tempPath()!)).toBe(false));
+
+    // 6) Total budget exhaustion during hint saving rejects with TimeoutError instead of continuing.
+    vi.mocked(NodeChildProcess.spawn).mockClear();
+    stopFresh();
+    const stopNearEnd = startSetupHeartbeat(() => undefined);
+    onTestFinished(stopNearEnd);
+    vi.advanceTimersByTime(SETUP_TOTAL_LIMIT_MS - 500);
+    const exhaustedSave = stallWriteFile();
+    const exhaustedSaveChild = createMockChild({ once: true });
+    const exhaustedSaveWalk = runWindowsSetupWalk({
+      worktree: worktreeDir,
+      root,
+      commonDir,
+      mode: "inspect",
+      cancelPolicy: "none",
+      saveHint: true,
+    });
+    const exhaustedSaveExpectation = expect(exhaustedSaveWalk).rejects.toMatchObject({
+      name: "TimeoutError",
+      check: "scan-timeout",
+    });
+    await vi.waitFor(() => expect(NodeChildProcess.spawn).toHaveBeenCalledOnce());
+    exhaustedSaveChild.stdout.write("ready\n");
+    exhaustedSaveChild.stdout.write(`${donePayload({ entries: 50_000 })}\n`);
+    exhaustedSaveChild.close(0);
+    await exhaustedSave.writeStarted;
+    await vi.advanceTimersByTimeAsync(500);
+    await exhaustedSaveExpectation;
+    exhaustedSave.release();
+    await vi.waitFor(() => expect(NodeFS.existsSync(exhaustedSave.tempPath()!)).toBe(false));
   });
 });
