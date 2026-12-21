@@ -1814,6 +1814,9 @@ for (const scenario of [
   "provider-failure",
   "provider-failure-no-room",
   "reordered",
+  "restart-reordered",
+  "restart-cut-off",
+  "restart-cut-on",
   "switch-off",
   "near-reset",
   "repo-cap-no-room",
@@ -1909,7 +1912,8 @@ for (const scenario of [
         });
 
         const staleDestination = scenario === "stale-destination";
-        for (const index of scenario === "reordered" || staleDestination ? [0, 1, 2] : [0, 1]) {
+        const reordered = scenario === "reordered" || scenario === "restart-reordered";
+        for (const index of reordered || staleDestination ? [0, 1, 2] : [0, 1]) {
           yield* orchestrator.dispatch({
             type: "message.dispatch",
             commandId: CommandId.make(`${threadId}:${index}`),
@@ -1934,6 +1938,51 @@ for (const scenario of [
         assert.isDefined(active);
         assert.isDefined(queued);
         const now = yield* DateTime.now;
+        if (scenario === "restart-cut-off" || scenario === "restart-cut-on") {
+          const continues = scenario === "restart-cut-on";
+          yield* settings.updateSettings({ continueThreadsAfterServerUpdate: continues });
+          const recovery = yield* ProviderRuntimeRecoveryService.ProviderRuntimeRecoveryService;
+          const outbox = yield* EffectOutbox.EffectOutboxV2;
+          yield* eventSink.write({
+            events: [
+              {
+                id: EventId.make(`${threadId}:running`),
+                type: "run.updated",
+                threadId,
+                runId: active.id,
+                occurredAt: now,
+                payload: { ...active, status: "running", startedAt: now },
+              },
+              {
+                id: EventId.make(`${threadId}:waiting`),
+                type: "run.updated",
+                threadId,
+                runId: queued.id,
+                occurredAt: now,
+                payload: { ...queued, queueWaitingForQuota: true },
+              },
+            ],
+          });
+          yield* recovery.reconcile("startup");
+          const resume = yield* outbox.get(`effect:restart-continuation:${active.id}`);
+          assert.equal(Option.isSome(resume), continues);
+          yield* orchestrator.resumeQueuedRuns;
+          const cut = yield* orchestrator.getThreadProjection(threadId);
+          assert.equal(cut.runs.find((run) => run.id === active.id)?.status, "cancelled");
+          const held = cut.runs.find((run) => run.id === queued.id);
+          assert.equal(held?.status, "queued");
+          assert.isTrue(held?.queueHeld);
+          assert.equal(held?.queueHeldByRestart === true, continues);
+          if (continues) {
+            yield* continueRestartedRun({ threadId, sourceRunId: active.id }).pipe(
+              Effect.provide(ServerSettings.layerTest()),
+            );
+            const resumed = yield* orchestrator.getThreadProjection(threadId);
+            assert.equal(resumed.runs.find((run) => run.id === active.id)?.status, "starting");
+            assert.equal(resumed.runs.find((run) => run.id === queued.id)?.status, "queued");
+          }
+          return;
+        }
         // Exhaustion happens after enqueue. The thread-local case precedes its global record.
         const manualRelease =
           scenario.endsWith("-after-failure") ||
@@ -1969,7 +2018,7 @@ for (const scenario of [
         if (
           scenario === "after-reset" ||
           scenario === "cancel-before-reset" ||
-          scenario === "reordered" ||
+          reordered ||
           scenario === "switch-off" ||
           scenario === "near-reset"
         ) {
@@ -2000,7 +2049,7 @@ for (const scenario of [
               commandId: CommandId.make(`${threadId}:cancel`),
             });
           }
-          if (scenario === "reordered") {
+          if (reordered) {
             assert.isDefined(second);
             yield* orchestrator.dispatch({
               type: "queued-run.reorder",
@@ -2010,9 +2059,21 @@ for (const scenario of [
               commandId: CommandId.make(`${threadId}:reorder`),
             });
           }
+          if (scenario === "restart-reordered") {
+            yield* settings.updateSettings({ continueThreadsAfterServerUpdate: false });
+            const before = yield* orchestrator.getThreadProjection(threadId);
+            assert.isTrue(before.runs.find((run) => run.id === queued.id)?.queueWaitingForQuota);
+            assert.isNotTrue(
+              before.runs.find((run) => run.id === second?.id)?.queueWaitingForQuota,
+            );
+            const recovery = yield* ProviderRuntimeRecoveryService.ProviderRuntimeRecoveryService;
+            yield* recovery.reconcile("startup");
+            recordedLimits.clear();
+            yield* orchestrator.resumeQueuedRuns;
+          }
           if (scenario === "switch-off")
             yield* settings.updateSettings({ failoverLimitedThreads: false });
-          yield* TestClock.adjust("5 minutes");
+          if (scenario !== "restart-reordered") yield* TestClock.adjust("5 minutes");
         } else if (scenario === "worktree-failure") {
           yield* eventSink.write({
             events: [
@@ -2360,7 +2421,7 @@ for (const scenario of [
           if (scenario !== "worktree-failure") assert.equal(started?.queueHeldByFailure, active.id);
           return;
         }
-        if (scenario === "reordered") {
+        if (reordered) {
           assert.equal(started?.status, "queued");
           assert.equal(after.runs.find((run) => run.id === second?.id)?.status, "starting");
           return;
