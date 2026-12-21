@@ -289,7 +289,8 @@ export type ProjectionRecoveryKind =
   | "restart-continuations"
   | "subagent-results"
   | "delegated-completions"
-  | "unread-steers";
+  | "unread-steers"
+  | "wait-returned-results";
 
 export type ProjectionLimitRecoveryCandidate = Pick<
   OrchestrationV2ThreadShell,
@@ -7316,6 +7317,17 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
                   AND CASE WHEN json_valid(item.payload_json)
                     THEN json_extract(item.payload_json, '$.inputIntent') IN ('steer', 'promoted_queued_to_steer')
                     ELSE 0 END
+              `;
+            case "wait-returned-results":
+              return sql`
+                SELECT task.thread_id FROM orchestration_v2_projection_subagents AS task
+                JOIN orchestration_v2_projection_runs AS run ON run.run_id = task.run_id
+                WHERE task.origin = 'app_owned'
+                  AND task.status IN ('completed', 'failed', 'cancelled', 'interrupted')
+                  AND task.completion_delivery_state IS NULL
+                  AND run.status IN ('completed', 'interrupted', 'failed', 'cancelled')
+                  AND coalesce(CASE WHEN json_valid(task.payload_json)
+                    THEN json_extract(task.payload_json, '$.completionWake') END, 'settled_only') = 'settled_only'
               `;
             case "delegated-completions":
               return sql`
