@@ -1585,6 +1585,25 @@ process.disconnect();
           "systemctl --user restart t3code.service",
         ]);
       }
+
+      const unrestoredFailedState = JSON.stringify({
+        protocol: SERVICE_LAUNCHER_PROTOCOL,
+        activeVersion: "1.2.3",
+        update: {
+          id: "unrestored-rollback",
+          fromVersion: "1.2.3",
+          targetVersion: "1.2.4",
+          dbPath: "/var/lib/t3/statev2.sqlite",
+          restorePending: true,
+          status: "failed",
+          reason: "db-pin-rollback-failed",
+        },
+      });
+      yield* fs.writeFileString(statePath, unrestoredFailedState);
+      expect((yield* service.install({ allowDowngrade: true }).pipe(Effect.flip))._tag).toBe(
+        "BootServiceUpdatePendingError",
+      );
+      expect(serviceStateHasPendingUpdate(yield* fs.readFileString(statePath))).toBe(true);
     }),
   );
 

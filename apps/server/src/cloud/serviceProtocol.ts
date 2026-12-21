@@ -122,10 +122,25 @@ export interface PendingServiceUpdate {
   readonly dbPath: string;
   /** False when the target applies no migration, so no snapshot was made. Absent means true. */
   readonly migratesDatabase?: boolean;
+  /** Set once rollback or mid-trial undo begins so an interrupted or failed restore blocks startup. */
+  readonly restorePending?: true;
   readonly status: "pending";
 }
 
-export type ServiceUpdateRecord = PendingServiceUpdate | ServerSelfUpdateOutcome;
+export interface UnrestoredFailedServiceUpdate {
+  readonly id: string;
+  readonly fromVersion: string;
+  readonly targetVersion: string;
+  readonly dbPath: string;
+  readonly restorePending: true;
+  readonly status: "failed";
+  readonly reason: string;
+}
+
+export type ServiceUpdateRecord =
+  | PendingServiceUpdate
+  | UnrestoredFailedServiceUpdate
+  | ServerSelfUpdateOutcome;
 
 export interface ServiceState {
   readonly protocol: typeof SERVICE_LAUNCHER_PROTOCOL;
@@ -197,6 +212,11 @@ export const isExactServiceVersion = (version: string): boolean =>
 const isRecord = (value: unknown): value is Record<string, unknown> =>
   typeof value === "object" && value !== null && !Array.isArray(value);
 
+const isAbsoluteDatabasePath = (value: unknown): value is string =>
+  typeof value === "string" &&
+  value.trim() !== "" &&
+  (value.startsWith("/") || /^[A-Za-z]:[\\/]/.test(value) || value.startsWith("\\\\"));
+
 function decodeServiceUpdate(value: unknown): ServiceUpdateRecord | undefined {
   if (!isRecord(value)) return undefined;
   const { id, fromVersion, targetVersion, status } = value;
@@ -211,14 +231,35 @@ function decodeServiceUpdate(value: unknown): ServiceUpdateRecord | undefined {
     return undefined;
   }
   if (status === "pending") {
-    return typeof value.dbPath === "string" && value.dbPath.trim() !== ""
+    if (value.restorePending !== undefined && value.restorePending !== true) {
+      return undefined;
+    }
+    return isAbsoluteDatabasePath(value.dbPath)
       ? {
           id,
           fromVersion,
           targetVersion,
           dbPath: value.dbPath,
           ...(value.migratesDatabase === false ? { migratesDatabase: false } : {}),
+          ...(value.restorePending === true ? { restorePending: true } : {}),
           status,
+        }
+      : undefined;
+  }
+  if (value.restorePending !== undefined) {
+    return status === "failed" &&
+      value.restorePending === true &&
+      typeof value.reason === "string" &&
+      value.reason.trim() !== "" &&
+      isAbsoluteDatabasePath(value.dbPath)
+      ? {
+          id,
+          fromVersion,
+          targetVersion,
+          dbPath: value.dbPath,
+          restorePending: true,
+          status,
+          reason: value.reason,
         }
       : undefined;
   }
@@ -328,7 +369,11 @@ export function parseLegacyServiceState(value: string) {
 export function serviceStateHasPendingUpdate(value: string): boolean {
   try {
     const parsed: unknown = JSON.parse(value);
-    return isRecord(parsed) && isRecord(parsed.update) && parsed.update.status === "pending";
+    return (
+      isRecord(parsed) &&
+      isRecord(parsed.update) &&
+      (parsed.update.status === "pending" || parsed.update.restorePending === true)
+    );
   } catch {
     return false;
   }
@@ -364,6 +409,9 @@ export function decodeServiceLauncherContext(value: string): ServiceLauncherCont
   }
   const update = parsed.update === undefined ? undefined : decodeServiceUpdate(parsed.update);
   if (parsed.update !== undefined && update === undefined) return undefined;
+  if (update !== undefined && "restorePending" in update && update.restorePending === true) {
+    return undefined;
+  }
   const selectedVersion =
     update?.status === "pending" || update?.status === "committed"
       ? update.targetVersion

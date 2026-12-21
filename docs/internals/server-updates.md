@@ -37,10 +37,10 @@ second connection. A checkpoint cannot copy frames past an open reader's
 snapshot, so every trial write stays in the WAL. The helper pins only once that
 checkpoint is complete; a commit that lands between the snapshot and the
 checkpoint leaves it short, and the helper starts over. Rollback kills the helper (a clean close would checkpoint), checks that the main
-file's size and mtime are unchanged, and deletes the WAL and its index; if that
-check or removing the trial WAL files fails, rollback records `db-pin-rollback-failed`,
-retains the WAL, backup record, and `.restore-pending` marker, and refuses to boot
-either release until restoration succeeds. The snapshot costs the WAL's
+file's size and mtime are unchanged, and deletes the WAL and its index; if the
+main-file check fails, rollback leaves the WAL untouched, and if that check or
+removing the trial WAL files fails, it records `db-pin-rollback-failed` with
+recovery still pending and refuses to boot either release until restoration succeeds. The snapshot costs the WAL's
 growth, not the database's size, and the space check sizes it that way, so a WAL
 database the helper cannot pin (another process keeps the checkpoint busy, or the
 helper dies or times out) fails the update with a `db-pin-*` reason and restarts

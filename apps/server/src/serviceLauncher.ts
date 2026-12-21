@@ -41,6 +41,7 @@ import type {
   ServiceLauncherParentMessage,
   ServiceState,
   ServiceUpdateRecord,
+  UnrestoredFailedServiceUpdate,
 } from "./cloud/serviceProtocol.ts";
 import {
   compareExactServiceVersions,
@@ -521,20 +522,28 @@ async function tryCloneDatabaseFile(
   options?: {
     readonly signal?: AbortSignal | undefined;
     readonly timeoutMs?: number | undefined;
+    readonly timeoutErrorCode?: "db-backup-failed" | "db-restore-failed" | undefined;
   },
 ): Promise<boolean> {
   options?.signal?.throwIfAborted();
+  const destStat = await NodeFSP.lstat(destination).catch((cause: unknown) => {
+    if ((cause as NodeJS.ErrnoException).code === "ENOENT") return undefined;
+    throw cause;
+  });
+  // Renaming a temp clone over a hard-linked or symlinked destination would detach its link target.
+  if (destStat !== undefined && (!destStat.isFile() || destStat.nlink > 1)) {
+    return false;
+  }
   // oxlint-disable-next-line t3code/no-global-process-runtime -- Standalone launcher has no Effect runtime.
   const platform = process.platform;
   if (platform === "darwin") {
-    const destStat = await NodeFSP.stat(destination).catch(() => undefined);
-    if ((destStat?.nlink ?? 1) > 1) return false;
     const sourceStat = await NodeFSP.lstat(source);
     if (!(await darwinCanCloneFiles([sourceStat], NodePath.dirname(destination)))) return false;
   } else if (platform !== "linux") {
     return false;
   }
   const timeoutMs = options?.timeoutMs ?? BACKUP_CLONE_PROBE_TIMEOUT_MS;
+  const timeoutErrorCode = options?.timeoutErrorCode ?? "db-backup-failed";
   const tempClone = `${destination}.clone-${process.pid}-${NodeCrypto.randomUUID()}`;
   const result = await runStrictCloneCommand(platform, source, tempClone, {
     signal: options?.signal,
@@ -546,9 +555,10 @@ async function tryCloneDatabaseFile(
   }
   if (result.timedOut) {
     await NodeFSP.rm(tempClone, { force: true }).catch(() => undefined);
+    const action = timeoutErrorCode === "db-restore-failed" ? "restoring" : "cloning";
     throw new DatabaseSnapshotError(
-      "db-backup-failed",
-      `Timed out cloning the database snapshot after ${timeoutMs} ms.`,
+      timeoutErrorCode,
+      `Timed out ${action} the database snapshot after ${timeoutMs} ms.`,
     );
   }
   if (!result.ok) {
@@ -570,51 +580,60 @@ async function streamCopyDatabaseFile(
   options?: {
     readonly signal?: AbortSignal | undefined;
     readonly timeoutMs?: number | undefined;
+    readonly writeInPlace?: boolean | undefined;
+    readonly timeoutErrorCode?: "db-backup-failed" | "db-restore-failed" | undefined;
   },
 ): Promise<void> {
   options?.signal?.throwIfAborted();
   const timeoutMs = options?.timeoutMs ?? BACKUP_FULL_COPY_TIMEOUT_MS;
+  const timeoutErrorCode = options?.timeoutErrorCode ?? "db-backup-failed";
   const timeoutController = new AbortController();
-  const timer = setTimeout(() => timeoutController.abort(), timeoutMs);
-  const transferSignal =
-    options?.signal === undefined
-      ? timeoutController.signal
-      : AbortSignal.any([options.signal, timeoutController.signal]);
-  const existingDest = await NodeFSP.lstat(destination).catch((cause: unknown) => {
-    if ((cause as NodeJS.ErrnoException).code === "ENOENT") return undefined;
-    throw cause;
-  });
-  // Hard-linked restore targets are overwritten in place so link peers keep sharing the inode.
-  const writeInPlace =
-    existingDest !== undefined && existingDest.isFile() && existingDest.nlink > 1;
-  const targetPath = writeInPlace
-    ? destination
-    : `${destination}.copy-${process.pid}-${NodeCrypto.randomUUID()}`;
+  let timer: NodeJS.Timeout | undefined;
   try {
-    await NodeStreamPromises.pipeline(
-      NodeFS.createReadStream(source),
-      NodeFS.createWriteStream(targetPath, { flags: "w", mode: 0o600 }),
-      { signal: transferSignal },
-    );
-    if (!writeInPlace) {
-      await NodeFSP.rename(targetPath, destination);
-    }
-  } catch (cause) {
-    if (!writeInPlace) {
-      await NodeFSP.rm(targetPath, { force: true }).catch(() => undefined);
-    }
-    if (options?.signal?.aborted) {
-      options.signal.throwIfAborted();
-    }
-    if (timeoutController.signal.aborted) {
-      throw new DatabaseSnapshotError(
-        "db-backup-failed",
-        `Timed out copying the database snapshot after ${timeoutMs} ms.`,
+    timer = setTimeout(() => timeoutController.abort(), timeoutMs);
+    const transferSignal =
+      options?.signal === undefined
+        ? timeoutController.signal
+        : AbortSignal.any([options.signal, timeoutController.signal]);
+    const existingDest = await NodeFSP.lstat(destination).catch((cause: unknown) => {
+      if ((cause as NodeJS.ErrnoException).code === "ENOENT") return undefined;
+      throw cause;
+    });
+    // Restore writes in place under durable restorePending state so rollback needs no extra full copy;
+    // hard-linked targets also overwrite in place so link peers keep sharing the inode.
+    const writeInPlace =
+      options?.writeInPlace === true ||
+      (existingDest !== undefined && existingDest.isFile() && existingDest.nlink > 1);
+    const targetPath = writeInPlace
+      ? destination
+      : `${destination}.copy-${process.pid}-${NodeCrypto.randomUUID()}`;
+    try {
+      await NodeStreamPromises.pipeline(
+        NodeFS.createReadStream(source),
+        NodeFS.createWriteStream(targetPath, { flags: "w", mode: 0o600 }),
+        { signal: transferSignal },
       );
+      if (!writeInPlace) {
+        await NodeFSP.rename(targetPath, destination);
+      }
+    } catch (cause) {
+      if (!writeInPlace) {
+        await NodeFSP.rm(targetPath, { force: true }).catch(() => undefined);
+      }
+      if (options?.signal?.aborted) {
+        options.signal.throwIfAborted();
+      }
+      if (timeoutController.signal.aborted) {
+        const action = timeoutErrorCode === "db-restore-failed" ? "restoring" : "copying";
+        throw new DatabaseSnapshotError(
+          timeoutErrorCode,
+          `Timed out ${action} the database snapshot after ${timeoutMs} ms.`,
+        );
+      }
+      throw cause;
     }
-    throw cause;
   } finally {
-    clearTimeout(timer);
+    if (timer !== undefined) clearTimeout(timer);
   }
 }
 
@@ -625,11 +644,14 @@ async function copyDatabaseFile(
     readonly signal?: AbortSignal | undefined;
     readonly cloneProbeTimeoutMs?: number | undefined;
     readonly fullCopyTimeoutMs?: number | undefined;
+    readonly writeInPlace?: boolean | undefined;
+    readonly timeoutErrorCode?: "db-backup-failed" | "db-restore-failed" | undefined;
   },
 ): Promise<void> {
   const cloned = await tryCloneDatabaseFile(source, destination, {
     signal: options?.signal,
     timeoutMs: options?.cloneProbeTimeoutMs,
+    timeoutErrorCode: options?.timeoutErrorCode,
   }).catch((cause: unknown) => {
     if (options?.signal?.aborted) throw cause;
     return false;
@@ -638,6 +660,8 @@ async function copyDatabaseFile(
   await streamCopyDatabaseFile(source, destination, {
     signal: options?.signal,
     timeoutMs: options?.fullCopyTimeoutMs,
+    writeInPlace: options?.writeInPlace,
+    timeoutErrorCode: options?.timeoutErrorCode,
   });
 }
 
@@ -1029,11 +1053,27 @@ interface ActiveDatabasePin {
   releasing: boolean;
   closed: boolean;
   releasedAck: boolean;
+  unexpectedStdout: boolean;
   postPinOutput: string;
   prematureExit:
     | { readonly code: number | null; readonly signal: NodeJS.Signals | null }
     | undefined;
   stdinError: Error | undefined;
+}
+
+function recordPostPinStdout(pinState: ActiveDatabasePin, text: string): void {
+  if (text === "") return;
+  if (!pinState.releasing) {
+    pinState.unexpectedStdout = true;
+    return;
+  }
+  if (pinState.postPinOutput.length < 256) {
+    pinState.postPinOutput += text.slice(0, 256 - pinState.postPinOutput.length);
+  }
+  // Accept only a newline-terminated acknowledgement emitted after release began.
+  if (pinState.postPinOutput.split(/\r?\n/).slice(0, -1).includes(WAL_PIN_RELEASED)) {
+    pinState.releasedAck = true;
+  }
 }
 
 const dbPins = new Map<string, ActiveDatabasePin>();
@@ -1189,18 +1229,14 @@ function startDatabasePin(
     signal.addEventListener("abort", onAbort, { once: true });
     helper.stdout.on("data", (chunk: Buffer) => {
       if (settled) {
-        if (
-          activePin !== undefined &&
-          !activePin.releasedAck &&
-          activePin.postPinOutput.length < 256
-        ) {
+        if (activePin !== undefined && !activePin.releasedAck && !activePin.unexpectedStdout) {
           const remaining = Math.max(1, (256 - activePin.postPinOutput.length) * 4);
-          activePin.postPinOutput += stdoutDecoder.write(
-            chunk.byteLength > remaining ? chunk.subarray(0, remaining) : chunk,
+          recordPostPinStdout(
+            activePin,
+            stdoutDecoder.write(
+              chunk.byteLength > remaining ? chunk.subarray(0, remaining) : chunk,
+            ),
           );
-          if (activePin.postPinOutput.split("\n").includes(WAL_PIN_RELEASED)) {
-            activePin.releasedAck = true;
-          }
         }
         return;
       }
@@ -1236,13 +1272,13 @@ function startDatabasePin(
         );
       }
       if (!finish()) return;
-      const remainder = output.slice(lineEnd + 1, lineEnd + 257);
       const pinState: ActiveDatabasePin = {
         process: helper,
         releasing: false,
         closed,
-        releasedAck: remainder.split("\n").includes(WAL_PIN_RELEASED),
-        postPinOutput: remainder,
+        releasedAck: false,
+        unexpectedStdout: output.length > lineEnd + 1,
+        postPinOutput: "",
         prematureExit: pinHasExited(helper)
           ? { code: helper.exitCode, signal: helper.signalCode }
           : undefined,
@@ -1266,12 +1302,7 @@ function startDatabasePin(
       closed = true;
       if (activePin !== undefined) {
         activePin.closed = true;
-        if (!activePin.releasedAck && activePin.postPinOutput.length < 256) {
-          activePin.postPinOutput += stdoutDecoder.end();
-          if (activePin.postPinOutput.split("\n").includes(WAL_PIN_RELEASED)) {
-            activePin.releasedAck = true;
-          }
-        }
+        recordPostPinStdout(activePin, stdoutDecoder.end());
         if (!activePin.releasing) {
           activePin.prematureExit ??= { code, signal: exitSignal };
         }
@@ -1330,12 +1361,16 @@ async function releaseDatabasePin(
     }, WAL_PIN_RELEASE_TIMEOUT_MS);
     const onClose = (code: number | null, exitSignal: NodeJS.Signals | null) => {
       const clean =
-        active.releasedAck && code === 0 && exitSignal === null && active.stdinError === undefined;
+        !active.unexpectedStdout &&
+        active.releasedAck &&
+        code === 0 &&
+        exitSignal === null &&
+        active.stdinError === undefined;
       finish(
         clean,
         clean
           ? undefined
-          : `The WAL pin failed during release (${String(active.stdinError?.message ?? code ?? exitSignal ?? "unacknowledged")}).`,
+          : `The WAL pin failed during release (${String(active.stdinError?.message ?? (active.unexpectedStdout ? "unexpected-stdout" : undefined) ?? code ?? exitSignal ?? "unacknowledged")}).`,
       );
     };
     helper.once("close", onClose);
@@ -1366,15 +1401,35 @@ async function killDatabasePin(updateId: string): Promise<void> {
   });
 }
 
-async function readWalPinRecord(backupDir: string): Promise<WalPinRecord | undefined> {
+async function isRegularFilePath(target: string): Promise<boolean> {
   try {
-    return JSON.parse(
-      await NodeFSP.readFile(NodePath.join(backupDir, WAL_PIN_RECORD), "utf8"),
-    ) as WalPinRecord;
+    return (await NodeFSP.lstat(target)).isFile();
   } catch (cause) {
-    if ((cause as NodeJS.ErrnoException).code === "ENOENT") return undefined;
+    if ((cause as NodeJS.ErrnoException).code === "ENOENT") return false;
     throw cause;
   }
+}
+
+async function readWalPinRecord(backupDir: string): Promise<WalPinRecord | undefined> {
+  const recordPath = NodePath.join(backupDir, WAL_PIN_RECORD);
+  if (!(await pathExists(recordPath))) return undefined;
+  let parsed: WalPinRecord | undefined;
+  try {
+    parsed = parseWalPinRecord(await NodeFSP.readFile(recordPath, "utf8"));
+  } catch (cause) {
+    const detail = cause instanceof Error ? cause.message : String(cause);
+    throw new DatabaseSnapshotError(
+      "db-pin-rollback-failed",
+      `Could not read WAL pin record for rollback: ${detail}`,
+    );
+  }
+  if (parsed === undefined) {
+    throw new DatabaseSnapshotError(
+      "db-pin-rollback-failed",
+      "WAL pin record for rollback is invalid or incomplete.",
+    );
+  }
+  return parsed;
 }
 
 // The pin kept the main file as the update found it, so a changed size or mtime means something
@@ -1432,6 +1487,7 @@ async function backupDatabaseOnce(
     readonly fullCopyTimeoutMs?: number | undefined;
     readonly backupSpaceProbe?: Partial<BackupSpaceProbe> | undefined;
     readonly approvedStrategy?: DatabaseSnapshotStrategy | undefined;
+    readonly persistRestoreIntent?: (() => Promise<void>) | undefined;
   },
 ): Promise<"not-needed" | "kept" | "pinned" | "copied"> {
   const { signal } = options;
@@ -1439,10 +1495,20 @@ async function backupDatabaseOnce(
   const backupDir = databaseBackupDir(baseDir, pending.id);
   if (await pathExists(backupDir)) {
     const record = await readWalPinRecord(backupDir);
-    if (record === undefined || dbPins.has(pending.id)) return "kept";
-    // The launcher restarted mid-trial and lost its pin: mark restore pending before undoing so a
-    // failed undo retains durable recovery state instead of discarding the pin record.
-    await markDatabaseRestorePending(backupDir, pending.dbPath);
+    if (record === undefined) {
+      if (!(await pathExists(databaseBackupFile(backupDir, "")))) {
+        throw new DatabaseSnapshotError(
+          "db-restore-failed",
+          `Existing database recovery snapshot for update ${pending.id} is incomplete.`,
+        );
+      }
+      return "kept";
+    }
+    if (dbPins.has(pending.id)) return "kept";
+    // The launcher restarted mid-trial and lost its pin: persist recovery intent in service-state.json
+    // before touching backupDir or live WAL files so even marker-creation EACCES fails closed.
+    await options.persistRestoreIntent?.();
+    await markDatabaseRestorePending(backupDir);
     await undoPinnedTrial(pending.dbPath, record);
     await NodeFSP.rm(backupDir, { recursive: true, force: true });
   }
@@ -1555,46 +1621,11 @@ async function backupDatabaseOnce(
 const restoreMarkerPath = (baseDir: string, updateId: string) =>
   NodePath.join(databaseBackupDir(baseDir, updateId), RESTORE_MARKER);
 
-async function readPendingDatabaseRestore(
-  baseDir: string,
-  updateId: string,
-): Promise<{ readonly pending: true; readonly dbPath?: string } | { readonly pending: false }> {
-  const markerPath = restoreMarkerPath(baseDir, updateId);
-  if (!(await pathExists(markerPath))) return { pending: false };
-  try {
-    const parsed: unknown = JSON.parse(await NodeFSP.readFile(markerPath, "utf8"));
-    const dbPath =
-      typeof parsed === "object" &&
-      parsed !== null &&
-      "dbPath" in parsed &&
-      typeof parsed.dbPath === "string" &&
-      NodePath.isAbsolute(parsed.dbPath)
-        ? parsed.dbPath
-        : undefined;
-    return dbPath === undefined ? { pending: true } : { pending: true, dbPath };
-  } catch {
-    return { pending: true };
-  }
-}
-
-// Mark before live writes so recovery cannot boot a partial restore.
-async function markDatabaseRestorePending(backupDir: string, dbPath: string): Promise<void> {
+// Secondary crash marker inside backupDir; authoritative dbPath and restorePending live in service-state.json.
+async function markDatabaseRestorePending(backupDir: string): Promise<void> {
   const markerPath = NodePath.join(backupDir, RESTORE_MARKER);
-  const payload = `${JSON.stringify({ dbPath })}\n`;
-  if (await pathExists(markerPath)) {
-    const existing = await NodeFSP.readFile(markerPath, "utf8").catch(() => "");
-    if (existing.trim() !== "") return;
-    await replaceFileDurably(markerPath, payload);
-    return;
-  }
-  const handle = await NodeFSP.open(markerPath, "wx", 0o600);
-  try {
-    await handle.writeFile(payload);
-    await handle.sync();
-  } finally {
-    await handle.close();
-  }
-  await syncDirectory(backupDir);
+  if (await pathExists(markerPath)) return;
+  await replaceFileDurably(markerPath, "1\n");
 }
 
 // Resolve symlink targets even if a crashed cp -c left the final target missing.
@@ -1624,15 +1655,42 @@ async function restoreDatabaseBackup(
   baseDir: string,
   pending: PendingServiceUpdate,
   options?: {
+    readonly signal?: AbortSignal | undefined;
     readonly cloneProbeTimeoutMs?: number | undefined;
     readonly fullCopyTimeoutMs?: number | undefined;
+    readonly requireSnapshot?: boolean | undefined;
   },
 ): Promise<void> {
+  options?.signal?.throwIfAborted();
+  if (!NodePath.isAbsolute(pending.dbPath)) {
+    throw new DatabaseSnapshotError(
+      "db-restore-failed",
+      "The recovery database path is not absolute.",
+    );
+  }
+  if (pending.migratesDatabase === false) return;
   const backupDir = databaseBackupDir(baseDir, pending.id);
-  if (!(await pathExists(backupDir))) return;
+  if (!(await pathExists(backupDir))) {
+    if (options?.requireSnapshot === true) {
+      throw new DatabaseSnapshotError(
+        "db-restore-failed",
+        `Database recovery snapshot for update ${pending.id} is missing.`,
+      );
+    }
+    return;
+  }
 
-  await markDatabaseRestorePending(backupDir, pending.dbPath);
   const pinRecord = await readWalPinRecord(backupDir);
+  const mainBackup = databaseBackupFile(backupDir, "");
+  if (pinRecord === undefined && !(await isRegularFilePath(mainBackup))) {
+    throw new DatabaseSnapshotError(
+      "db-restore-failed",
+      `Database recovery snapshot for update ${pending.id} is incomplete.`,
+    );
+  }
+
+  await markDatabaseRestorePending(backupDir);
+  options?.signal?.throwIfAborted();
   if (pinRecord !== undefined) {
     await killDatabasePin(pending.id);
     await undoPinnedTrial(pending.dbPath, pinRecord);
@@ -1642,17 +1700,21 @@ async function restoreDatabaseBackup(
   // SQLite keeps -wal and -shm beside the resolved database file, not beside a symlink to it.
   const mainTarget = await restoreTarget(pending.dbPath);
   for (const suffix of DB_FILE_SUFFIXES) {
+    options?.signal?.throwIfAborted();
     const livePath = suffix === "" ? pending.dbPath : `${mainTarget}${suffix}`;
     if (livePath !== `${pending.dbPath}${suffix}`) {
       await NodeFSP.rm(`${pending.dbPath}${suffix}`, { force: true });
     }
     const source = databaseBackupFile(backupDir, suffix);
-    if (await pathExists(source)) {
-      // Restore into the symlink target; cloning would replace the link.
+    if (suffix === "" || (await isRegularFilePath(source))) {
+      // Restore into the symlink target in place so symlinks, hard links, and 1x-copy disk budgets hold.
       const target = await restoreTarget(livePath);
       await copyDatabaseFile(source, target, {
+        signal: options?.signal,
         cloneProbeTimeoutMs: options?.cloneProbeTimeoutMs,
         fullCopyTimeoutMs: options?.fullCopyTimeoutMs,
+        writeInPlace: true,
+        timeoutErrorCode: "db-restore-failed",
       });
       await syncFile(target);
       directories.add(NodePath.dirname(target));
@@ -1729,7 +1791,9 @@ function terminalUpdate<S extends TerminalStatus>(input: {
   readonly pending: PendingServiceUpdate;
   readonly status: S;
   readonly reason?: string;
-}): Exclude<ServiceUpdateRecord, PendingServiceUpdate> & { readonly status: S } {
+}): Exclude<ServiceUpdateRecord, PendingServiceUpdate | UnrestoredFailedServiceUpdate> & {
+  readonly status: S;
+} {
   return {
     id: input.pending.id,
     fromVersion: input.pending.fromVersion,
@@ -2107,17 +2171,10 @@ export class Launcher {
   }
 
   async #serviceStartDiskSpaceBlocker(): Promise<string | undefined> {
-    const restoreState =
-      this.#state.update === undefined
-        ? { pending: false as const }
-        : await readPendingDatabaseRestore(this.#baseDir, this.#state.update.id).catch(() => ({
-            pending: false as const,
-          }));
     const databasePath =
-      this.#state.update?.status === "pending"
+      this.#state.update !== undefined && "dbPath" in this.#state.update
         ? this.#state.update.dbPath
-        : ((restoreState.pending ? restoreState.dbPath : undefined) ??
-          NodePath.join(this.#baseDir, "userdata", "statev2.sqlite"));
+        : NodePath.join(this.#baseDir, "userdata", "statev2.sqlite");
     const resolvedDatabasePath = await restoreTarget(databasePath).catch(() => databasePath);
     const freeBytes = async (directory: string): Promise<number> => {
       try {
@@ -2220,30 +2277,53 @@ export class Launcher {
   /** Runs the service from the recorded state, whose update may still be pending after a restart. */
   async #resume(): Promise<void> {
     const update = this.#state.update;
-    const restoreState =
-      update === undefined
-        ? { pending: false as const }
-        : await readPendingDatabaseRestore(this.#baseDir, update.id);
-    if (update?.status !== "pending") {
-      if (update !== undefined && restoreState.pending) {
-        if (await this.#deferForDiskSpace(() => this.#resume())) return;
-        const pendingRestore: PendingServiceUpdate = {
-          id: update.id,
-          fromVersion: update.fromVersion,
-          targetVersion: update.targetVersion,
-          dbPath: restoreState.dbPath ?? NodePath.join(this.#baseDir, "userdata", "statev2.sqlite"),
-          status: "pending",
-        };
-        try {
-          await restoreDatabaseBackup(this.#baseDir, pendingRestore, {
-            cloneProbeTimeoutMs: this.#cloneProbeTimeoutMs,
-            fullCopyTimeoutMs: this.#fullCopyTimeoutMs,
-          });
-        } catch (cause) {
-          await this.#failUnsafeRollback(pendingRestore, cause);
-          return;
-        }
+    if (update !== undefined && "restorePending" in update && update.restorePending === true) {
+      if (update.status === "pending") {
+        await this.#returnToPrevious(update, "failed", "rollback-interrupted", undefined, {
+          requireSnapshot: true,
+        });
+        return;
       }
+      if (await this.#deferForDiskSpace(() => this.#resume())) return;
+      const pendingRestore: PendingServiceUpdate = {
+        id: update.id,
+        fromVersion: update.fromVersion,
+        targetVersion: update.targetVersion,
+        dbPath: update.dbPath,
+        restorePending: true,
+        status: "pending",
+      };
+      try {
+        await restoreDatabaseBackup(this.#baseDir, pendingRestore, {
+          signal: this.#stopSignal.signal,
+          cloneProbeTimeoutMs: this.#cloneProbeTimeoutMs,
+          fullCopyTimeoutMs: this.#fullCopyTimeoutMs,
+          requireSnapshot: true,
+        });
+      } catch (cause) {
+        if (this.#stopRequested) return;
+        await this.#failUnsafeRollback(pendingRestore, cause);
+        return;
+      }
+      const settled = terminalUpdate({
+        pending: pendingRestore,
+        status: "failed",
+        reason: update.reason,
+      });
+      await this.#selectState({
+        ...this.#state,
+        activeVersion: update.fromVersion,
+        update: settled,
+      });
+      await discardDatabaseBackup(this.#baseDir, update.id).catch(() => undefined);
+      try {
+        await this.#startChild(this.#state.activeVersion, "active", settled);
+      } finally {
+        await this.#repointServiceUnit(this.#state.activeVersion);
+      }
+      return;
+    }
+    if (update?.status !== "pending") {
       if (update !== undefined) {
         await discardDatabaseBackup(this.#baseDir, update.id).catch(() => undefined);
       }
@@ -2254,29 +2334,50 @@ export class Launcher {
       }
       return;
     }
-    if (restoreState.pending) {
-      await this.#returnToPrevious(update, "failed", "rollback-interrupted");
+    if (await pathExists(restoreMarkerPath(this.#baseDir, update.id))) {
+      await this.#returnToPrevious(update, "failed", "rollback-interrupted", undefined, {
+        requireSnapshot: true,
+      });
       return;
     }
     if (!(await runtimeExists(this.#baseDir, update.targetVersion))) {
-      await this.#returnToPrevious(update, "failed", "target-runtime-missing");
+      const hadBackup = await pathExists(databaseBackupDir(this.#baseDir, update.id));
+      await this.#returnToPrevious(update, "failed", "target-runtime-missing", undefined, {
+        requireSnapshot: hadBackup,
+      });
       return;
     }
     await this.#startTrial(update);
+  }
+
+  async #persistRestoreIntent(pending: PendingServiceUpdate): Promise<PendingServiceUpdate> {
+    if (pending.migratesDatabase === false || pending.restorePending === true) return pending;
+    const marked: PendingServiceUpdate = { ...pending, restorePending: true };
+    if (this.#state.update?.id === pending.id && this.#state.update.status === "pending") {
+      await this.#selectState({ ...this.#state, update: marked });
+    }
+    return marked;
   }
 
   async #startTrial(pending: PendingServiceUpdate): Promise<void> {
     if (await this.#deferForDiskSpace(() => this.#startTrial(pending))) return;
     const started = performance.now();
     const seconds = () => ((performance.now() - started) / 1_000).toFixed(1);
+    let currentPending = pending;
+    const hadExistingBackup =
+      pending.migratesDatabase !== false &&
+      (await pathExists(databaseBackupDir(this.#baseDir, pending.id)));
     try {
-      const snapshot = await backupDatabaseOnce(this.#baseDir, pending, {
+      const snapshot = await backupDatabaseOnce(this.#baseDir, currentPending, {
         signal: this.#stopSignal.signal,
         pinWaitMs: this.#walPinWaitMs,
         pinStartTimeoutMs: this.#walPinStartTimeoutMs,
         headerInspectTimeoutMs: this.#walPinHeaderInspectTimeoutMs,
         cloneProbeTimeoutMs: this.#cloneProbeTimeoutMs,
         fullCopyTimeoutMs: this.#fullCopyTimeoutMs,
+        persistRestoreIntent: async () => {
+          currentPending = await this.#persistRestoreIntent(currentPending);
+        },
         ...(this.#backupSpaceProbe === undefined
           ? {}
           : { backupSpaceProbe: this.#backupSpaceProbe }),
@@ -2284,14 +2385,23 @@ export class Launcher {
           ? { approvedStrategy: this.#approvedSnapshot.strategy }
           : {}),
       });
+      if (currentPending.restorePending === true) {
+        const { restorePending: _cleared, ...readyPending } = currentPending;
+        await this.#selectState({ ...this.#state, update: readyPending });
+        currentPending = readyPending;
+      }
       this.#log(
         `[service-launcher] Database snapshot for update ${pending.id}: ${snapshot} in ${seconds()} s.\n`,
       );
     } catch (cause) {
       // A stop aborts the snapshot and leaves the update pending for the next start.
       if (this.#stopRequested) return;
-      if ((await readPendingDatabaseRestore(this.#baseDir, pending.id)).pending) {
-        await this.#failUnsafeRollback(pending, cause);
+      if (
+        hadExistingBackup ||
+        currentPending.restorePending === true ||
+        (await pathExists(restoreMarkerPath(this.#baseDir, pending.id)).catch(() => true))
+      ) {
+        await this.#failUnsafeRollback(currentPending, cause);
         return;
       }
       const reason = cause instanceof DatabaseSnapshotError ? cause.reason : "db-backup-failed";
@@ -2299,14 +2409,16 @@ export class Launcher {
       this.#log(
         `[service-launcher] Database snapshot for update ${pending.id} failed after ${seconds()} s (${reason}): ${detail} Restarting the current version.\n`,
       );
-      await this.#returnToPrevious(pending, "failed", reason, undefined, { skipRestore: true });
+      await this.#returnToPrevious(currentPending, "failed", reason, undefined, {
+        skipRestore: true,
+      });
       return;
     }
     if (this.#stopRequested) return;
     try {
-      await this.#startChild(pending.targetVersion, "trial", pending);
+      await this.#startChild(currentPending.targetVersion, "trial", currentPending);
     } catch {
-      await this.#returnToPrevious(pending, "failed", "candidate-start-failed");
+      await this.#returnToPrevious(currentPending, "failed", "candidate-start-failed");
     }
   }
 
@@ -2446,7 +2558,12 @@ export class Launcher {
       await reject("The requesting server is not the selected active version.");
       return;
     }
-    if (this.#state.update?.status === "pending") {
+    if (
+      this.#state.update?.status === "pending" ||
+      (this.#state.update !== undefined &&
+        "restorePending" in this.#state.update &&
+        this.#state.update.restorePending === true)
+    ) {
       await reject("Another server update is already pending.");
       return;
     }
@@ -2607,7 +2724,8 @@ export class Launcher {
         this.#lockPath !== undefined ||
         this.#state.update?.status === "pending" ||
         (this.#state.update !== undefined &&
-          (await readPendingDatabaseRestore(this.#baseDir, this.#state.update.id)).pending) ||
+          "restorePending" in this.#state.update &&
+          this.#state.update.restorePending === true) ||
         compareExactServiceVersions(target, own) <= 0 ||
         !(await runtimeExists(this.#baseDir, target))
       ) {
@@ -2759,6 +2877,8 @@ export class Launcher {
         pending,
         "rolled-back",
         `candidate-exited:${String(code ?? signal ?? "unknown")}`,
+        undefined,
+        { requireSnapshot: pending.migratesDatabase !== false },
       );
       return;
     }
@@ -2785,7 +2905,7 @@ export class Launcher {
   async #idleWhileStateDirOwned(): Promise<void> {
     this.#clearTimer();
     const pending = this.#state.update;
-    if (pending?.status === "pending") {
+    if (pending?.status === "pending" && pending.restorePending !== true) {
       const discarded = await discardDatabaseBackup(this.#baseDir, pending.id).then(
         () => true,
         () => false,
@@ -2835,21 +2955,32 @@ export class Launcher {
     this.#clearTimer();
     await this.#claimServing();
     this.#log("[service-launcher] The T3 home is free again. Starting the server.\n");
-    const update = this.#state.update;
-    if (update?.status === "pending") await this.#startTrial(update);
-    else await this.#startChild(this.#state.activeVersion, "active", update);
+    await this.#resume();
   }
 
   async #failUnsafeRollback(pending: PendingServiceUpdate, cause: unknown): Promise<never> {
     const finalReason = cause instanceof DatabaseSnapshotError ? cause.reason : "db-restore-failed";
     const detail = cause instanceof Error ? cause.message : String(cause);
-    const outcome = terminalUpdate({ pending, status: "failed", reason: finalReason });
-    if (
-      this.#state.activeVersion !== pending.fromVersion ||
-      this.#state.update?.id !== outcome.id ||
-      this.#state.update.status !== outcome.status ||
-      this.#state.update.reason !== outcome.reason
-    ) {
+    const outcome: UnrestoredFailedServiceUpdate = {
+      id: pending.id,
+      fromVersion: pending.fromVersion,
+      targetVersion: pending.targetVersion,
+      dbPath: pending.dbPath,
+      restorePending: true,
+      status: "failed",
+      reason: finalReason,
+    };
+    const current = this.#state.update;
+    const alreadyRecorded =
+      this.#state.activeVersion === pending.fromVersion &&
+      current !== undefined &&
+      current.id === outcome.id &&
+      current.status === "failed" &&
+      current.reason === outcome.reason &&
+      "restorePending" in current &&
+      current.restorePending === true &&
+      current.dbPath === outcome.dbPath;
+    if (!alreadyRecorded) {
       await this.#selectState({
         ...this.#state,
         activeVersion: pending.fromVersion,
@@ -2870,7 +3001,7 @@ export class Launcher {
     status: "rolled-back" | "failed",
     reason: string,
     child?: ManagedChild,
-    options?: { readonly skipRestore?: boolean },
+    options?: { readonly skipRestore?: boolean; readonly requireSnapshot?: boolean },
   ): Promise<void> {
     if (child !== undefined) {
       this.#child = null;
@@ -2882,25 +3013,32 @@ export class Launcher {
       )
     )
       return;
+    let currentPending = pending;
     if (!options?.skipRestore) {
       try {
-        await restoreDatabaseBackup(this.#baseDir, pending, {
+        currentPending = await this.#persistRestoreIntent(currentPending);
+        await restoreDatabaseBackup(this.#baseDir, currentPending, {
+          signal: this.#stopSignal.signal,
           cloneProbeTimeoutMs: this.#cloneProbeTimeoutMs,
           fullCopyTimeoutMs: this.#fullCopyTimeoutMs,
+          requireSnapshot:
+            options?.requireSnapshot === true ||
+            (child?.role === "trial" && currentPending.migratesDatabase !== false),
         });
       } catch (cause) {
-        await this.#failUnsafeRollback(pending, cause);
+        if (this.#stopRequested) return;
+        await this.#failUnsafeRollback(currentPending, cause);
         return;
       }
     }
-    const outcome = terminalUpdate({ pending, status, reason });
+    const outcome = terminalUpdate({ pending: currentPending, status, reason });
     const next: ServiceState = {
       ...this.#state,
-      activeVersion: pending.fromVersion,
+      activeVersion: currentPending.fromVersion,
       update: outcome,
     };
     await this.#selectState(next);
-    await discardDatabaseBackup(this.#baseDir, pending.id).catch(() => undefined);
+    await discardDatabaseBackup(this.#baseDir, currentPending.id).catch(() => undefined);
     try {
       await this.#startChild(next.activeVersion, "active", outcome);
     } finally {
