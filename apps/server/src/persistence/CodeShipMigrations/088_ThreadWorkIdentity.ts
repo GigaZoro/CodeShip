@@ -1,3 +1,4 @@
+import { titleWorkKey as issueKey } from "@t3tools/contracts/orchestrationV2";
 import * as Effect from "effect/Effect";
 import * as SqlClient from "effect/sql/SqlClient";
 import { scheduledTaskWorkKey } from "../../scheduledTasks/scheduledTaskWorkKey.ts";
@@ -56,12 +57,6 @@ interface LegacyThread {
 function unique(values: ReadonlyArray<string>) {
   const keys = new Set(values);
   return keys.size === 1 ? values[0] : undefined;
-}
-
-function issueKey(title: string | undefined) {
-  return unique(
-    Array.from((title ?? "").matchAll(/\bAB#([1-9][0-9]{0,15})\b/gi), (match) => "AB#" + match[1]),
-  );
 }
 
 /** Separate planning from updates so the exact lookup can run against a read-only snapshot. */

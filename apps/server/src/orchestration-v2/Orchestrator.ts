@@ -1,4 +1,4 @@
-import { threadWork } from "@t3tools/contracts/orchestrationV2";
+import { launchWork } from "@t3tools/contracts/orchestrationV2";
 import {
   CommandId,
   type GuestMessageId,
@@ -6383,7 +6383,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         ? {}
         : { launchedFrom: command.launchedFrom }),
       ...(command.repoCapBypass === undefined ? {} : { repoCapBypass: command.repoCapBypass }),
-      ...threadWork(command),
+      ...launchWork(command),
       ...(command.scopeKey === undefined ? {} : { scopeKey: command.scopeKey }),
       lineage: {
         parentThreadId: null,
@@ -14362,7 +14362,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           : [...new Set([...(inheritedTags ?? []), ...command.tags])];
       const childThread: OrchestrationV2AppThread = {
         ...baseChildThread,
-        ...threadWork(command, parentProjection.thread),
+        ...launchWork(command, parentProjection.thread),
         runtimeMode: command.runtimeMode,
         interactionMode: command.interactionMode,
         ...(mergedTags === undefined ? {} : { tags: mergedTags }),

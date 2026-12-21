@@ -239,6 +239,28 @@ export const ThreadWork = Schema.Struct({
 });
 export type ThreadWork = typeof ThreadWork.Type;
 
+/** Only explicit AB references identify an item. Two mentions of the same item are fine. */
+export function titleWorkKey(title: string | undefined): string | undefined {
+  let key: string | undefined;
+  for (const match of (title ?? "").matchAll(/\bAB#([1-9][0-9]{0,15})\b/gi)) {
+    const candidate = "AB#" + match[1];
+    if (key !== undefined && key !== candidate) return undefined;
+    key = candidate;
+  }
+  return key;
+}
+
+/** Infer once at creation. Reading, replaying or renaming a chat cannot change its identity. */
+export function launchWork(
+  input: ThreadWork & { readonly title?: string | undefined },
+  parent?: Pick<ThreadWork, "workKey">,
+): ThreadWork {
+  const work = threadWork(input, parent);
+  if (work.workKey !== undefined) return work;
+  const workKey = titleWorkKey(input.title);
+  return workKey === undefined ? work : { ...work, workKey };
+}
+
 /** A child may name its own key. Its kind and round always describe its own work. */
 export function threadWork(input: ThreadWork, parent?: Pick<ThreadWork, "workKey">): ThreadWork {
   const workKey = input.workKey ?? parent?.workKey;

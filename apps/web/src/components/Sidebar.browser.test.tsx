@@ -1170,6 +1170,61 @@ it.each([
 );
 
 describe("sidebar filter menu", () => {
+  it("groups only unfiled active families by workstream and returns to the original view", async () => {
+    using stack = new DisposableStack();
+    const style = document.createElement("style");
+    style.textContent = appCss;
+    document.head.append(style);
+    stack.defer(() => style.remove());
+    stack.defer(() => localStorage.removeItem("t3code:sidebar-workstreams"));
+    const previous = getClientSettings();
+    stack.defer(() => __setClientSettingsForTests(previous));
+    __setClientSettingsForTests({
+      ...DEFAULT_CLIENT_SETTINGS,
+      sidebarGroupByProject: false,
+      sidebarNestChildChats: true,
+    });
+    const owner = project("active");
+    const parent = { ...threadShell(owner.id, 78), kind: "landing" as const };
+    const child = { ...threadShell(owner.id, 79), launchedFrom: { threadId: parent.id } };
+    vi.mocked(useProjects).mockReturnValue([owner]);
+    vi.mocked(useQuietThreadShells).mockReturnValue([
+      parent,
+      child,
+      { ...threadShell(owner.id, 80), folder: "My work", kind: "landing" },
+      {
+        ...threadShell(owner.id, 81),
+        settledAt: "2026-01-01T00:00:00.000Z",
+        settledOverride: "settled",
+      },
+      threadShell(owner.id, 82),
+    ]);
+    await using screen = await renderSidebarColumn({ width: 320, height: 800 });
+    const filter = screen.getByRole("combobox", {
+      name: /^Filter (and group threads|threads by project)/,
+    });
+    const toggle = async () => {
+      await userEvent.click(filter);
+      await userEvent.click(page.getByRole("switch", { name: "Group by workstream" }));
+      await userEvent.keyboard("{Escape}");
+    };
+    await toggle();
+    const landing = screen.getByRole("button", { name: /^Landing\b/ });
+    await expect.element(landing).toBeVisible();
+    await expect.element(screen.getByText("Unclassified", { exact: true })).toBeVisible();
+    await userEvent.click(landing);
+    await expect
+      .element(screen.getByRole("button", { name: /^Thread 78/ }))
+      .not.toBeInTheDocument();
+    await expect.element(screen.getByText("My work", { exact: true })).toBeVisible();
+    await userEvent.click(landing);
+    await userEvent.click(screen.getByRole("button", { name: /Show child chats.*1 agent/ }));
+    await expect.element(screen.getByRole("button", { name: /^Thread 79/ })).toBeVisible();
+    await toggle();
+    await expect.element(landing).not.toBeInTheDocument();
+    await expect.element(screen.getByText("My work", { exact: true })).toBeVisible();
+  });
+
   it("opens the archived threads page without the command palette", async () => {
     const activeProject = project("active");
     vi.mocked(useProjects).mockReturnValue([activeProject]);

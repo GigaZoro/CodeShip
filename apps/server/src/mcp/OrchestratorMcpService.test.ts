@@ -6552,8 +6552,9 @@ describe("OrchestratorMcpService provider resolution", () => {
               commandId: CommandId.make("parent:create"),
               threadId: parentThreadId,
               projectId,
-              title: "MCP parent",
-              workKey: "AB#9452",
+              // A new root created after the backfill must give its children the same identity.
+              title: parentEnabled ? "MCP parent AB#99" : "MCP parent AB#9452",
+              ...(parentEnabled ? { workKey: "AB#9452" } : {}),
               kind: "brainstorm",
               round: 3,
               modelSelection: { instanceId: codexInstanceId, model: "gpt-5.4" },

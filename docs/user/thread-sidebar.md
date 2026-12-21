@@ -495,6 +495,21 @@ choice.
 While this is on, the active list is ordered by when each thread last came back to you, so you
 cannot drag or move threads within it. Your saved order returns when you turn it off.
 
+### Group active chats by workstream
+
+On web and desktop, open the filter next to the sidebar search and turn on **Group by workstream**.
+Your own folders stay first. Unfiled active chats follow in groups such as **Delivery speed**,
+**Token optimization** and **Landing**. Expand a group to open a chat. With nesting on, a family
+stays together under its root chat. The Working shelf still gives you a shortcut to running chats.
+
+To name a stream, add a label such as `Workstream: Release engineering` to the linked issue.
+That label takes priority over a recognized theme such as `Delivery-Speed`, then a lane such as
+`Lane G`. The client reads a limited number of linked issues. If a label is unavailable, the
+chat's launch details can still identify landing and scheduled work. Conflicting labels and chats
+without a clear stream stay in **Unclassified**.
+
+Turn the switch off to return to your previous grouping. This view never moves or settles chats.
+
 ### Group threads by project or machine
 
 On web and desktop, open the filter button next to the sidebar search and pick **Group by**

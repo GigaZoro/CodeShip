@@ -10,6 +10,11 @@ test(
   WEB,
   async ({ t3, app, screen, browser }) => {
     const project = await t3.project("Workspace");
+    await t3.thread({
+      project,
+      title: "Check startup latency",
+      messages: ["Compare startup timing"],
+    });
     const active = await t3.thread({
       project,
       title: "Release checklist",
@@ -54,6 +59,23 @@ test(
     await expect(screen.getByText("Landing", { exact: true })).toBeVisible({ timeout: 60_000 });
     await app.screenshot("active-folders");
     await expect(screen.getByText("Delivery speed", { exact: true })).not.toBeVisible();
+    const filter = screen.getByRole("combobox", /^Filter (and group threads|threads by project)/);
+    const toggleStreams = async () => {
+      await filter.tap();
+      await screen.getByRole("switch", "Group by workstream").tap();
+      await browser.keyboard.press("Escape");
+    };
+    await toggleStreams();
+    const stream = screen.getByRole("button", /^Unclassified/);
+    const row = screen.getByRole("button", /^Check startup latency/);
+    await expect(row).toBeVisible();
+    await stream.tap();
+    await expect(row).not.toBeVisible();
+    await expect(screen.getByText("Landing", { exact: true })).toBeVisible();
+    await app.screenshot("active-workstreams");
+    await toggleStreams();
+    await expect(stream).not.toBeVisible();
+    await expect(row).toBeVisible();
     await screen.getByRole("button", "Settled 2").tap();
     const otherRow = screen.getByRole("button", "Earlier release", { exact: false });
     await expect(otherRow).toBeVisible();
@@ -66,7 +88,6 @@ test(
       screen.getByRole("button", "Previous latency check", { exact: false }),
     ).toBeVisible();
     await app.screenshot("settled-history");
-    const filter = screen.getByRole("combobox", /^Filter (and group threads|threads by project)/);
     const manage = screen.getByRole("combobox", "Manage folders");
     await filter.tap();
     await manage.tap();

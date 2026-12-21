@@ -240,6 +240,7 @@ import CodeShipMigration0099 from "./CodeShipMigrations/099_CommandQueuedAt.ts";
 import CodeShipMigration0100 from "./CodeShipMigrations/100_ApiCreditBillingProtection.ts";
 import CodeShipMigration0101 from "./CodeShipMigrations/101_LandingFailureReceipts.ts";
 import CodeShipMigration0102 from "./CodeShipMigrations/102_CommandAssertions.ts";
+import CodeShipMigration0103 from "./CodeShipMigrations/103_RefreshThreadWorkIdentity.ts";
 
 const migrationEntries = [
   [1, "OrchestrationEvents", Migration0001],
@@ -467,6 +468,7 @@ const codeShipMigrationEntries = [
   [100, "ApiCreditBillingProtection", CodeShipMigration0100],
   [101, "LandingFailureReceipts", CodeShipMigration0101],
   [102, "CommandAssertions", CodeShipMigration0102],
+  [103, "RefreshThreadWorkIdentity", CodeShipMigration0103],
 ] as const;
 
 export const codeShipMigrationManifest = codeShipMigrationEntries.map(
