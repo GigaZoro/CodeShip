@@ -2677,54 +2677,29 @@ describe("OrchestratorMcpService provider resolution", () => {
     }),
   );
 
-  // The child's run.updated wakes the wait before the parent's row records the result, so the
+  // The child's run.updated can wake the wait before the parent's row records the result, so the
   // wait's read acknowledged nothing. Left undecided, the task held the parent's release, so the
-  // wait upgrades its wake unless the row shows the result already settled.
+  // wait upgrades its wake unless its own read acknowledged the result.
   it.effect.each([
+    { read: "finds the row unrecorded", rowSettled: false, upgradeFails: false, upgrades: 1 },
+    { read: "acknowledges the result", rowSettled: true, upgradeFails: false, upgrades: 0 },
     {
-      check: "finds the row unrecorded",
-      rowAcknowledged: false,
-      parentRead: "ok",
-      cancel: false,
-      upgrades: ["always"],
+      read: "finds the row unrecorded and an upgrade fails",
+      rowSettled: false,
+      upgradeFails: true,
+      upgrades: 2,
     },
-    {
-      check: "finds the result acknowledged",
-      rowAcknowledged: true,
-      parentRead: "ok",
-      cancel: false,
-      upgrades: [],
-    },
-    {
-      check: "outlives the wait's deadline",
-      rowAcknowledged: false,
-      parentRead: "stall",
-      cancel: false,
-      upgrades: ["always"],
-    },
-    {
-      check: "fails",
-      rowAcknowledged: false,
-      parentRead: "fail",
-      cancel: false,
-      upgrades: ["always"],
-    },
-    {
-      check: "is cancelled",
-      rowAcknowledged: false,
-      parentRead: "stall",
-      cancel: true,
-      upgrades: ["always"],
-    },
-  ] as const)("a task wait whose delivery check $check after the child's result", (variant) =>
+  ] as const)("a task wait whose own read $read after the child's result", (variant) =>
     Effect.gen(function* () {
       const childEvents = yield* Queue.unbounded<OrchestrationV2StoredEvent>();
       const subscribed = yield* Deferred.make<void>();
-      const checking = yield* Deferred.make<void>();
-      const upgrades = yield* Ref.make<ReadonlyArray<string>>([]);
+      const readAfterAcknowledgement = yield* Deferred.make<void>();
+      const upgradeIds = yield* Ref.make<ReadonlyArray<string>>([]);
+      const observedBy = yield* Ref.make<ReadonlyArray<RunId>>([]);
       const childRunId = RunId.make("run:mcp-settle-child");
       let childDone = false;
-      let waitReturned = false;
+      let acknowledged = false;
+      const settled = () => childDone && variant.rowSettled;
       const task = () => ({
         id: taskId,
         threadId: parentThreadId,
@@ -2735,9 +2710,10 @@ describe("OrchestratorMcpService provider resolution", () => {
         driver: "codex",
         childThreadId,
         model: "gpt-5.4",
-        status: rowReadsAfterResult >= 2 && variant.rowAcknowledged ? "completed" : "running",
-        result: rowReadsAfterResult >= 2 && variant.rowAcknowledged ? "done" : null,
-        ...(rowReadsAfterResult >= 2 && variant.rowAcknowledged
+        completionWake: "settled_only",
+        status: settled() ? "completed" : "running",
+        result: settled() ? "done" : null,
+        ...(acknowledged
           ? { completionDelivery: { state: "acknowledged", observedByRunId: parentRunId } }
           : {}),
       });
@@ -2766,20 +2742,13 @@ describe("OrchestratorMcpService provider resolution", () => {
               ]
             : [],
         }) as unknown as OrchestrationV2ThreadProjection;
-      // After the child read that builds the result, the wait's own read reloads the row once;
-      // the next read is the delivery check.
-      let rowReadsAfterResult = 0;
-      const parentRead = Effect.suspend(() => {
-        if (waitReturned) rowReadsAfterResult += 1;
-        if (rowReadsAfterResult < 2) return Effect.succeed(parentProjection([task()]));
-        if (variant.parentRead === "fail") {
-          return Effect.fail(new OrchestratorProjectionError({ threadId: parentThreadId }));
-        }
-        if (variant.parentRead === "stall") {
-          return Deferred.succeed(checking, undefined).pipe(Effect.andThen(Effect.never));
-        }
-        return Effect.succeed(parentProjection([task()]));
-      });
+      // Any read after the acknowledgement could be interrupted, and a cancel there would drop a
+      // result the planner then counts as delivered, so such a read never ends.
+      const parentRead = Effect.suspend(() =>
+        acknowledged
+          ? Deferred.succeed(readAfterAcknowledgement, undefined).pipe(Effect.andThen(Effect.never))
+          : Effect.succeed(parentProjection([task()])),
+      );
       const dependencies = Layer.mergeAll(
         NodeServices.layer,
         NodeCrypto.layer,
@@ -2789,13 +2758,7 @@ describe("OrchestratorMcpService provider resolution", () => {
           assertProviderInstanceEnabled: () => Effect.void,
           isProviderInstanceEnabledForProject: () => Effect.succeed(true),
           getThreadRecords: (threadId) =>
-            threadId === parentThreadId
-              ? parentRead
-              : Effect.sync(() => {
-                  // The child read that builds the wait's result comes last before it returns.
-                  if (childDone) waitReturned = true;
-                  return child();
-                }),
+            threadId === parentThreadId ? parentRead : Effect.sync(child),
           delegatedTaskResultPending: () => Effect.succeed(false),
           streamStoredEventsFrom: (input) =>
             input?.threadId === childThreadId && input.eventType === "run.updated"
@@ -2805,10 +2768,24 @@ describe("OrchestratorMcpService provider resolution", () => {
                 )
               : Stream.never,
           dispatch: (command) =>
-            (command.type === "delegated_task.wake-policy"
-              ? Ref.update(upgrades, (all) => [...all, command.completionWake])
-              : Effect.void
-            ).pipe(
+            Effect.suspend(() => {
+              if (command.type === "delegated_task.wake-policy") {
+                return Ref.modify(upgradeIds, (ids) => [
+                  ids.length,
+                  [...ids, command.commandId],
+                ]).pipe(
+                  Effect.flatMap((attempt) =>
+                    variant.upgradeFails && attempt === 0
+                      ? Effect.fail(new OrchestratorProjectionError({ threadId: parentThreadId }))
+                      : Effect.void,
+                  ),
+                );
+              }
+              const observer = "observedByRunId" in command ? command.observedByRunId : null;
+              if (observer === null) return Effect.void;
+              acknowledged = true;
+              return Ref.update(observedBy, (ids) => [...ids, observer]);
+            }).pipe(
               Effect.as({
                 sequence: 1,
                 storedEvents: [{ event: { type: "subagent.updated", payload: task() } }],
@@ -2836,26 +2813,39 @@ describe("OrchestratorMcpService provider resolution", () => {
           .delegateTask(scope, { task: "Review the change.", mode: "wait", timeoutMs: 1_000 })
           .pipe(Effect.forkChild);
         yield* Deferred.await(subscribed);
-        // The child finishes 1 ms before the deadline, so a stalled check is cut after 1 ms.
-        yield* TestClock.adjust(999);
         childDone = true;
         yield* Queue.offer(childEvents, {
           sequence: 3,
           event: { type: "run.updated", threadId: childThreadId, payload: { id: childRunId } },
         } as unknown as OrchestrationV2StoredEvent);
-        if (variant.parentRead === "stall") {
-          yield* Deferred.await(checking);
-          if (variant.cancel) {
-            yield* Fiber.interrupt(waiting);
-            assert.deepEqual(yield* Ref.get(upgrades), [...variant.upgrades]);
-            return;
-          }
-          yield* TestClock.adjust(1);
-        }
-        const result = yield* Fiber.join(waiting);
-        assert.equal(result.status, "completed");
-        assert.equal(result.summary, "done");
-        assert.deepEqual(yield* Ref.get(upgrades), [...variant.upgrades]);
+        // The retry sleeps on the test clock, so the clock moves until the wait returns.
+        const clock = variant.upgradeFails
+          ? yield* TestClock.adjust(Duration.millis(50)).pipe(
+              Effect.andThen(Effect.yieldNow),
+              Effect.forever,
+              Effect.forkChild,
+            )
+          : undefined;
+        const outcome = yield* Effect.raceFirst(
+          Fiber.join(waiting).pipe(Effect.asSome),
+          Deferred.await(readAfterAcknowledgement).pipe(Effect.as(Option.none())),
+        );
+        assert.isTrue(
+          Option.isSome(outcome),
+          "the wait read the parent again after acknowledging, so a cancel there drops the result",
+        );
+        if (clock !== undefined) yield* Fiber.interrupt(clock);
+        if (Option.isNone(outcome)) return;
+        assert.equal(outcome.value.status, "completed");
+        assert.equal(outcome.value.summary, "done");
+        assert.deepEqual(yield* Ref.get(observedBy), variant.rowSettled ? [parentRunId] : []);
+        const ids = yield* Ref.get(upgradeIds);
+        assert.equal(ids.length, variant.upgrades);
+        assert.equal(
+          new Set(ids).size,
+          ids.length,
+          "a retried upgrade reused a rejected command id",
+        );
       }).pipe(Effect.provide(layerOrchestratorService.pipe(Layer.provide(dependencies))));
     }),
   );

@@ -5755,8 +5755,33 @@ it.live(
         });
         expect((yield* fixture.service.runNow).entries[0]?.outcome).toBe("kept");
 
-        // Once only the approved finished native subagent remains, cleanup removes the worktree.
         yield* sql`DELETE FROM orchestration_v2_projection_subagents WHERE subagent_id = 'node:native-2'`;
+
+        // The native child's pending or running durable effect holds the release; a failed one
+        // is terminal, so it does not.
+        const effectAt = DateTime.formatIso(at(-DAY_MS));
+        yield* sql`INSERT INTO orchestration_v2_effect_outbox ${sql.insert({
+          effect_id: "native-steer",
+          command_id: "native-steer",
+          thread_id: nativeChild.id,
+          effect_type: "provider-turn.steer",
+          payload_json: "{}",
+          status: "pending",
+          available_at: effectAt,
+          created_at: effectAt,
+          updated_at: effectAt,
+        })}`;
+        for (const status of ["pending", "running"]) {
+          yield* sql`UPDATE orchestration_v2_effect_outbox SET status = ${status} WHERE effect_id = 'native-steer'`;
+          const held = (yield* fixture.service.runNow).entries.find(
+            (item) => item.threadId === owner.id,
+          );
+          expect(held?.outcome, held?.reason).toBe("kept");
+          expect(held?.reason).toContain("durable effect is pending");
+        }
+        yield* sql`UPDATE orchestration_v2_effect_outbox SET status = 'failed' WHERE effect_id = 'native-steer'`;
+
+        // Once only the approved finished native subagent remains, cleanup removes the worktree.
         const report = yield* fixture.service.runNow;
         const entry = report.entries.find((item) => item.threadId === owner.id);
         expect(entry?.outcome, entry?.reason).toBe("removed");
