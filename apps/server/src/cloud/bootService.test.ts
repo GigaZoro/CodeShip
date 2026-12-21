@@ -32,6 +32,7 @@ import {
   decodeServiceUnit,
   disabledServiceTask,
   parseServiceState,
+  serializeServiceState,
   serviceTaskIsDisabled,
   SERVICE_ENV_FILE,
   SERVICE_LAUNCHER_PROTOCOL,
@@ -1268,6 +1269,35 @@ process.disconnect();
       );
       expect(yield* fs.readFileString(statePath)).toBe(pendingState);
     }),
+  );
+
+  it.effect(
+    "refuses install and marks status non-current while an unrestored failed update awaits recovery",
+    () =>
+      Effect.gen(function* () {
+        const { service, fs, statePath } = yield* makeHarness();
+        yield* service.install();
+        const unrestoredState = serializeServiceState({
+          protocol: SERVICE_LAUNCHER_PROTOCOL,
+          activeVersion: "1.2.3",
+          update: {
+            id: "u-unrestored",
+            fromVersion: "1.2.3",
+            targetVersion: "1.2.4",
+            dbPath: "/tmp/state.sqlite",
+            restorePending: true,
+            status: "failed",
+            reason: "db-restore-failed",
+          },
+        });
+        yield* fs.writeFileString(statePath, unrestoredState);
+
+        expect(serviceStateHasPendingUpdate(unrestoredState)).toBe(true);
+        expect((yield* service.status).current).toBe(false);
+        const error = yield* service.install({ start: false }).pipe(Effect.flip);
+        expect(error._tag).toBe("BootServiceUpdatePendingError");
+        expect(yield* fs.readFileString(statePath)).toBe(unrestoredState);
+      }),
   );
 
   it.effect("pauses only this home's running service for maintenance, even when it fails", () =>

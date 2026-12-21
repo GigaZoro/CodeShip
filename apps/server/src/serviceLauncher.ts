@@ -52,6 +52,7 @@ import {
   disabledServiceTask,
   encodeServiceTask,
   parseServiceState,
+  serializeServiceState,
   serviceTaskIsDisabled,
   serviceUnitBaseDirOf,
   serviceUnitLogPathOf,
@@ -1394,10 +1395,26 @@ async function killDatabasePin(updateId: string): Promise<void> {
   dbPins.delete(updateId);
   active.releasing = true;
   const helper = active.process;
-  if (pinHasExited(helper)) return;
-  await new Promise<void>((resolve) => {
-    helper.once("exit", () => resolve());
+  const closeStreams = () => {
+    helper.stdin?.destroy();
+    helper.stdout?.destroy();
+    helper.stderr?.destroy();
+  };
+  if (active.closed || (pinHasExited(helper) && helper.pid === undefined)) {
+    closeStreams();
+    return;
+  }
+  if (!pinHasExited(helper)) {
     helper.kill("SIGKILL");
+  }
+  closeStreams();
+  if (active.closed) return;
+  await new Promise<void>((resolve) => {
+    if (active.closed) {
+      resolve();
+      return;
+    }
+    helper.once("close", () => resolve());
   });
 }
 
@@ -1488,6 +1505,8 @@ async function backupDatabaseOnce(
     readonly backupSpaceProbe?: Partial<BackupSpaceProbe> | undefined;
     readonly approvedStrategy?: DatabaseSnapshotStrategy | undefined;
     readonly persistRestoreIntent?: (() => Promise<void>) | undefined;
+    readonly completeRestoreIntent?: (() => Promise<void>) | undefined;
+    readonly onExistingBackupRetired?: (() => void) | undefined;
   },
 ): Promise<"not-needed" | "kept" | "pinned" | "copied"> {
   const { signal } = options;
@@ -1506,11 +1525,14 @@ async function backupDatabaseOnce(
     }
     if (dbPins.has(pending.id)) return "kept";
     // The launcher restarted mid-trial and lost its pin: persist recovery intent in service-state.json
-    // before touching backupDir or live WAL files so even marker-creation EACCES fails closed.
+    // before touching backupDir or live WAL files, then retire restorePending before removing backupDir.
     await options.persistRestoreIntent?.();
     await markDatabaseRestorePending(backupDir);
     await undoPinnedTrial(pending.dbPath, record);
+    await options.completeRestoreIntent?.();
     await NodeFSP.rm(backupDir, { recursive: true, force: true });
+    await syncDirectory(NodePath.dirname(backupDir)).catch(() => undefined);
+    options.onExistingBackupRetired?.();
   }
 
   const pinned = await inspectWalDatabaseHeader(
@@ -1612,7 +1634,7 @@ async function backupDatabaseOnce(
     await syncDirectory(NodePath.dirname(backupDir));
     return pinned ? "pinned" : "copied";
   } catch (cause) {
-    await releaseDatabasePin(pending.id).catch(() => undefined);
+    await killDatabasePin(pending.id).catch(() => undefined);
     await NodeFSP.rm(stagingDir, { recursive: true, force: true }).catch(() => undefined);
     throw cause;
   }
@@ -1661,6 +1683,7 @@ async function restoreDatabaseBackup(
     readonly requireSnapshot?: boolean | undefined;
   },
 ): Promise<void> {
+  await killDatabasePin(pending.id);
   options?.signal?.throwIfAborted();
   if (!NodePath.isAbsolute(pending.dbPath)) {
     throw new DatabaseSnapshotError(
@@ -1692,7 +1715,6 @@ async function restoreDatabaseBackup(
   await markDatabaseRestorePending(backupDir);
   options?.signal?.throwIfAborted();
   if (pinRecord !== undefined) {
-    await killDatabasePin(pending.id);
     await undoPinnedTrial(pending.dbPath, pinRecord);
     return;
   }
@@ -1750,7 +1772,7 @@ function adoptLegacyServiceState(contents: string): ServiceState | undefined {
 
 export async function writeServiceState(filePath: string, state: ServiceState): Promise<void> {
   await NodeFSP.mkdir(NodePath.dirname(filePath), { recursive: true, mode: 0o700 });
-  await replaceFileDurably(filePath, `${JSON.stringify(state, null, 2)}\n`);
+  await replaceFileDurably(filePath, serializeServiceState(state));
 }
 
 async function replaceFileDurably(filePath: string, contents: string | Uint8Array): Promise<void> {
@@ -2124,6 +2146,9 @@ export class Launcher {
     const child = this.#child?.process;
     this.#child = null;
     if (child !== undefined) await this.#terminate(child);
+    if (this.#state.update !== undefined) {
+      await killDatabasePin(this.#state.update.id).catch(() => undefined);
+    }
     this.#completion.reject(error);
   }
 
@@ -2159,6 +2184,9 @@ export class Launcher {
       const child = this.#child?.process;
       this.#child = null;
       if (child !== undefined) await this.#terminate(child, signal);
+      if (this.#state.update !== undefined) {
+        await killDatabasePin(this.#state.update.id).catch(() => undefined);
+      }
       this.#done = true;
       this.#completion.resolve("stopped");
     });
@@ -2364,9 +2392,15 @@ export class Launcher {
     const started = performance.now();
     const seconds = () => ((performance.now() - started) / 1_000).toFixed(1);
     let currentPending = pending;
-    const hadExistingBackup =
+    let existingBackupActive =
       pending.migratesDatabase !== false &&
       (await pathExists(databaseBackupDir(this.#baseDir, pending.id)));
+    const clearPendingRestoreIntent = async () => {
+      if (currentPending.restorePending !== true) return;
+      const { restorePending: _cleared, ...readyPending } = currentPending;
+      await this.#selectState({ ...this.#state, update: readyPending });
+      currentPending = readyPending;
+    };
     try {
       const snapshot = await backupDatabaseOnce(this.#baseDir, currentPending, {
         signal: this.#stopSignal.signal,
@@ -2378,6 +2412,10 @@ export class Launcher {
         persistRestoreIntent: async () => {
           currentPending = await this.#persistRestoreIntent(currentPending);
         },
+        completeRestoreIntent: clearPendingRestoreIntent,
+        onExistingBackupRetired: () => {
+          existingBackupActive = false;
+        },
         ...(this.#backupSpaceProbe === undefined
           ? {}
           : { backupSpaceProbe: this.#backupSpaceProbe }),
@@ -2385,11 +2423,7 @@ export class Launcher {
           ? { approvedStrategy: this.#approvedSnapshot.strategy }
           : {}),
       });
-      if (currentPending.restorePending === true) {
-        const { restorePending: _cleared, ...readyPending } = currentPending;
-        await this.#selectState({ ...this.#state, update: readyPending });
-        currentPending = readyPending;
-      }
+      await clearPendingRestoreIntent();
       this.#log(
         `[service-launcher] Database snapshot for update ${pending.id}: ${snapshot} in ${seconds()} s.\n`,
       );
@@ -2397,7 +2431,7 @@ export class Launcher {
       // A stop aborts the snapshot and leaves the update pending for the next start.
       if (this.#stopRequested) return;
       if (
-        hadExistingBackup ||
+        existingBackupActive ||
         currentPending.restorePending === true ||
         (await pathExists(restoreMarkerPath(this.#baseDir, pending.id)).catch(() => true))
       ) {
@@ -2418,7 +2452,9 @@ export class Launcher {
     try {
       await this.#startChild(currentPending.targetVersion, "trial", currentPending);
     } catch {
-      await this.#returnToPrevious(currentPending, "failed", "candidate-start-failed");
+      await this.#returnToPrevious(currentPending, "failed", "candidate-start-failed", undefined, {
+        requireSnapshot: currentPending.migratesDatabase !== false,
+      });
     }
   }
 
@@ -2959,6 +2995,7 @@ export class Launcher {
   }
 
   async #failUnsafeRollback(pending: PendingServiceUpdate, cause: unknown): Promise<never> {
+    await killDatabasePin(pending.id).catch(() => undefined);
     const finalReason = cause instanceof DatabaseSnapshotError ? cause.reason : "db-restore-failed";
     const detail = cause instanceof Error ? cause.message : String(cause);
     const outcome: UnrestoredFailedServiceUpdate = {
@@ -3003,27 +3040,55 @@ export class Launcher {
     child?: ManagedChild,
     options?: { readonly skipRestore?: boolean; readonly requireSnapshot?: boolean },
   ): Promise<void> {
+    const skipRestore = options?.skipRestore === true;
+    const requireSnapshot =
+      !skipRestore &&
+      (options?.requireSnapshot === true ||
+        pending.restorePending === true ||
+        (child?.role === "trial" && pending.migratesDatabase !== false));
+    const nextOptions =
+      skipRestore || !requireSnapshot ? options : { ...options, requireSnapshot: true };
     if (child !== undefined) {
       this.#child = null;
       await this.#terminate(child.process);
     }
+    let currentPending = pending;
+    if (!skipRestore) {
+      await killDatabasePin(currentPending.id).catch(() => undefined);
+      if (
+        requireSnapshot ||
+        (await pathExists(databaseBackupDir(this.#baseDir, currentPending.id)).catch(() => true))
+      ) {
+        try {
+          currentPending = await this.#persistRestoreIntent(currentPending);
+        } catch (cause) {
+          if (this.#stopRequested) return;
+          if (
+            await this.#deferForDiskSpace(() =>
+              this.#returnToPrevious(currentPending, status, reason, undefined, nextOptions),
+            )
+          ) {
+            return;
+          }
+          await this.#failUnsafeRollback(currentPending, cause);
+          return;
+        }
+      }
+    }
     if (
       await this.#deferForDiskSpace(() =>
-        this.#returnToPrevious(pending, status, reason, undefined, options),
+        this.#returnToPrevious(currentPending, status, reason, undefined, nextOptions),
       )
     )
       return;
-    let currentPending = pending;
-    if (!options?.skipRestore) {
+    if (!skipRestore) {
       try {
         currentPending = await this.#persistRestoreIntent(currentPending);
         await restoreDatabaseBackup(this.#baseDir, currentPending, {
           signal: this.#stopSignal.signal,
           cloneProbeTimeoutMs: this.#cloneProbeTimeoutMs,
           fullCopyTimeoutMs: this.#fullCopyTimeoutMs,
-          requireSnapshot:
-            options?.requireSnapshot === true ||
-            (child?.role === "trial" && currentPending.migratesDatabase !== false),
+          requireSnapshot,
         });
       } catch (cause) {
         if (this.#stopRequested) return;

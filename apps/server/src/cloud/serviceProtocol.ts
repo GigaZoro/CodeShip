@@ -230,10 +230,42 @@ function decodeServiceUpdate(value: unknown): ServiceUpdateRecord | undefined {
   ) {
     return undefined;
   }
-  if (status === "pending") {
-    if (value.restorePending !== undefined && value.restorePending !== true) {
+  if (value.restorePending !== undefined) {
+    if (
+      status !== "pending" ||
+      value.restorePending !== true ||
+      value.dbPath !== undefined ||
+      value.reason !== undefined ||
+      !isAbsoluteDatabasePath(value.restoreDbPath)
+    ) {
       return undefined;
     }
+    if (value.failureReason !== undefined) {
+      return typeof value.failureReason === "string" &&
+        value.failureReason.trim() !== "" &&
+        value.migratesDatabase === undefined
+        ? {
+            id,
+            fromVersion,
+            targetVersion,
+            dbPath: value.restoreDbPath,
+            restorePending: true,
+            status: "failed",
+            reason: value.failureReason,
+          }
+        : undefined;
+    }
+    return {
+      id,
+      fromVersion,
+      targetVersion,
+      dbPath: value.restoreDbPath,
+      ...(value.migratesDatabase === false ? { migratesDatabase: false } : {}),
+      restorePending: true,
+      status: "pending",
+    };
+  }
+  if (status === "pending") {
     return isAbsoluteDatabasePath(value.dbPath)
       ? {
           id,
@@ -241,25 +273,7 @@ function decodeServiceUpdate(value: unknown): ServiceUpdateRecord | undefined {
           targetVersion,
           dbPath: value.dbPath,
           ...(value.migratesDatabase === false ? { migratesDatabase: false } : {}),
-          ...(value.restorePending === true ? { restorePending: true } : {}),
           status,
-        }
-      : undefined;
-  }
-  if (value.restorePending !== undefined) {
-    return status === "failed" &&
-      value.restorePending === true &&
-      typeof value.reason === "string" &&
-      value.reason.trim() !== "" &&
-      isAbsoluteDatabasePath(value.dbPath)
-      ? {
-          id,
-          fromVersion,
-          targetVersion,
-          dbPath: value.dbPath,
-          restorePending: true,
-          status,
-          reason: value.reason,
         }
       : undefined;
   }
@@ -347,6 +361,40 @@ export function parseServiceState(value: string): ServiceState | undefined {
     return undefined;
   }
 }
+
+// Older installers block only on `status === "pending"`, while older launchers accept pending
+// records only when `dbPath` is a non-empty string. Persisting `restorePending` states as
+// `status: "pending"` with `restoreDbPath` (and no `dbPath`) makes older installers block and
+// older launchers reject startup without discarding the recovery snapshot.
+function encodeServiceState(state: ServiceState): Record<string, unknown> {
+  const { update } = state;
+  if (update === undefined || !("restorePending" in update) || update.restorePending !== true) {
+    return {
+      protocol: state.protocol,
+      activeVersion: state.activeVersion,
+      ...(update === undefined ? {} : { update }),
+    };
+  }
+  return {
+    protocol: state.protocol,
+    activeVersion: state.activeVersion,
+    update: {
+      id: update.id,
+      fromVersion: update.fromVersion,
+      targetVersion: update.targetVersion,
+      restoreDbPath: update.dbPath,
+      ...(update.status === "pending" && update.migratesDatabase === false
+        ? { migratesDatabase: false }
+        : {}),
+      ...(update.status === "failed" ? { failureReason: update.reason } : {}),
+      restorePending: true,
+      status: "pending",
+    },
+  };
+}
+
+export const serializeServiceState = (state: ServiceState): string =>
+  `${JSON.stringify(encodeServiceState(state), null, 2)}\n`;
 
 export function parseLegacyServiceState(value: string) {
   try {

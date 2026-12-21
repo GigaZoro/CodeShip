@@ -58,9 +58,12 @@ records that on its pending state, so the space check and the copy are both skip
 An older launcher ignores the field and snapshots every update, so the launcher
 needs a local service update to benefit.
 
-Rollback stops the trial before restoring. A durable restore marker makes an
-interrupted restore finish before either version boots. Keep the snapshot until
-commit, or until both restoration and the terminal rollback state are durable.
+Rollback stops the trial before restoring. `service-state.json` records
+`restorePending` before rollback or mid-trial undo touches recovery state, encoded so
+older installers block and older launchers refuse startup rather than discarding the
+snapshot, and `.restore-pending` provides a secondary crash marker inside the backup
+directory. Keep the snapshot until commit, or until both restoration and the terminal
+rollback state are durable.
 Restoring with no snapshot leaves the database as the trial left it: the previous
 schema, and little else written, because the trial accepts no commands and runs no
 background work before commit. Attachments and other files outside SQLite are outside this

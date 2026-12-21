@@ -1676,7 +1676,8 @@ export const make = Effect.fn("cloud.boot_service.make")(function* (input: {
         Option.isSome(runtimeSentinel) &&
         runtimeSentinel.value.trim() === input.cliVersion &&
         state?.activeVersion === input.cliVersion &&
-        state?.update?.status !== "pending",
+        state?.update?.status !== "pending" &&
+        !Option.exists(stateText, serviceStateHasPendingUpdate),
       unitPath,
       logPath,
     };
