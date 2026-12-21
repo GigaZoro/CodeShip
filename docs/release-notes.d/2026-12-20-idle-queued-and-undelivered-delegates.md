@@ -1,4 +1,4 @@
-## 2026-12-20 — Truthful queued and delegated wait state
+## 2026-12-20 — See why a chat is waiting
 
-- Idle chats with a queued follow-up message (for example during an update drain) no longer show a fake Working/Thinking indicator or a no-op Send now button; each queued message now explains why it is waiting.
-- Finished delegated subagents and commands whose results have not yet been delivered back to their parent chat now stay visible as "Waiting to continue" in the chat, sidebar, and mobile views (without a destructive Stop button) until the parent resumes.
+- Queued messages explain what’s holding them up. During a server update, an idle chat no longer shows “Working” or “Thinking”, and “Send now” stays hidden while the update prevents it.
+- When a task finishes and the chat is waiting for its result, the chat and sidebar show that work is still pending. On mobile, tap the “Waiting to continue” row to see details.

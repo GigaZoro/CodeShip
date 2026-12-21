@@ -828,14 +828,9 @@ function ThreadDetailBody(
       key: "undelivered",
       icon: allCommands ? "terminal" : "person.2",
       label: undeliveredResults.title,
-      accessibilityLabel: `${undeliveredResults.title}: ${undeliveredResults.items
-        .map((item) => item.label)
-        .join(", ")}`,
-      onOpen: openBackgroundWork,
       action: {
-        label: t("Details"),
-        accessibilityLabel: t("Open background work"),
-        disabled: false,
+        detailsLabel: t("Details"),
+        accessibilityHint: t("Open background work"),
         onPress: openBackgroundWork,
       },
     };

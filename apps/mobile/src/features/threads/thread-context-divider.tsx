@@ -64,12 +64,18 @@ export interface ThreadStatusLineModel {
   readonly accessibilityLabel?: string;
   /** Tapping the label opens the state's detail. */
   readonly onOpen?: () => void;
-  readonly action: {
-    readonly label: string;
-    readonly accessibilityLabel: string;
-    readonly disabled: boolean;
-    readonly onPress: () => void;
-  };
+  readonly action:
+    | {
+        readonly detailsLabel: string;
+        readonly accessibilityHint: string;
+        readonly onPress: () => void;
+      }
+    | {
+        readonly label: string;
+        readonly accessibilityLabel: string;
+        readonly disabled: boolean;
+        readonly onPress: () => void;
+      };
 }
 
 /** A thread state that closes the feed with its one action, left-aligned as on web. */
@@ -87,6 +93,21 @@ export function ThreadStatusLine(props: {
       </Text>
     </>
   );
+  if ("detailsLabel" in action) {
+    return (
+      <Pressable
+        accessibilityRole="button"
+        accessibilityLabel={`${line.label}, ${action.detailsLabel}`}
+        accessibilityHint={action.accessibilityHint}
+        onPress={action.onPress}
+        className="mb-1 min-h-[48px] flex-row items-center gap-1.5 px-1 active:opacity-70"
+      >
+        {body}
+        <Text className="text-xs text-foreground-muted">·</Text>
+        <Text className="font-t3-medium text-xs text-foreground">{action.detailsLabel}</Text>
+      </Pressable>
+    );
+  }
   return (
     <View className="mb-3 flex-row items-center gap-1.5 px-1 py-1">
       {line.onOpen ? (
