@@ -105,6 +105,36 @@ describe("settleRefusals", () => {
     expect(settleRefusals({ codeOutcome: true, ...facts })).toHaveLength(refusals);
   });
 
+  it.each([
+    "true || vp test run a.test.ts",
+    "false && vp run check:changed",
+    "vp test run a.test.ts; echo done",
+    "vp test run a.test.ts | tail -5",
+    "vp test & echo done",
+    "node .github/scripts/landing-turn.cjs land || true",
+    "set -o pipefail; set +o pipefail; vp test | tail",
+    "set -o pipefail; command set +o pipefail; vp test | tail",
+    "cd missing && set -o pipefail; vp test | tail",
+    "echo setup | set -o pipefail; vp test | tail",
+    "false && set -o pipefail; vp test | tail",
+    "(vp test)",
+    "! vp test",
+    "if true; then echo ok; vp test; fi",
+    "while false; do echo ok; vp test; done",
+    "echo $(vp test)",
+    "vp test 'unfinished",
+    "vp test &&",
+    "exit 0; vp test",
+    "builtin exit 0; vp test",
+  ])("refuses a zero exit that cannot prove the newest check passed: %s", (command) => {
+    const [reason] = settleRefusals({
+      codeOutcome: true,
+      unmergedWork: landed,
+      receipts: [{ ...passed, command }, passed],
+    });
+    expect(reason).toContain(command);
+  });
+
   it("names each receipt it saw and why none counted when no check ran", () => {
     const [reason] = settleRefusals({
       codeOutcome: true,

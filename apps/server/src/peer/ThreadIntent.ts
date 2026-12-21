@@ -1,5 +1,6 @@
 import type { OrchestrationV2AppThread } from "@t3tools/contracts/orchestrationV2";
 import { isNonImplementationTag } from "@t3tools/contracts/repoCap";
+import { tokenizeShellList } from "../process/shellList.ts";
 
 // A package-runner prefix (`pnpm exec`, `npx`) still runs the same check; missing it let the
 // settle gate skip a passing `pnpm exec vp test` and judge an older failed run instead.
@@ -256,6 +257,56 @@ function isLandingOrCheckStep(words: ReadonlyArray<string>, landingOnly = false)
 
 export function isLandingOrCheckRun(command: string): boolean {
   return someShellStep(command, (tokens) => isLandingOrCheckStep(tokens.map(unquoteWord)));
+}
+
+function isVerificationStep(words: ReadonlyArray<string>): boolean {
+  return (
+    CHECK_OR_TEST_COMMAND_PATTERN.test(words.map((word) => word.replace(/\s/g, "\0")).join(" ")) ||
+    isLandingOrCheckStep(words)
+  );
+}
+
+// Select the newest attempt before judging its proof. Even a negated check supersedes an older pass.
+export function isVerificationCommand(command: string): boolean {
+  return someShellStep(command, (tokens) => {
+    const prefix = /^(?:!|if|then|elif|else|while|until|do)$/;
+    let start = 0;
+    while (prefix.test(tokens[start] ?? "")) start += 1;
+    return isVerificationStep(tokens.slice(start).map(unquoteWord));
+  });
+}
+
+const SHELL_CONTROL =
+  /^(?:!|if|then|elif|else|fi|for|while|until|do|done|case|esac|select|repeat|function|exit|return|exec|eval|source|\.|trap|setopt|unsetopt|builtin|command|emulate)$/;
+
+/** Whether a zero exit from this shell list establishes success of every check in it. */
+export function provesCheckPassed(
+  command: string,
+  options: { readonly pipefail?: boolean } = {},
+): boolean {
+  const steps = tokenizeShellList(command);
+  if (!steps) return false;
+  const lastSequence = steps.findLastIndex((step) => step.separator === ";");
+  let pipefail = options.pipefail ?? false;
+  let checked = false;
+  for (const [index, { words, separator }] of steps.entries()) {
+    if (separator === "||" || separator === "&") return false;
+    const program = words.find((word) => !/^\w+=/.test(word)) ?? "";
+    if (SHELL_CONTROL.test(program)) return false;
+    if (program === "false" && separator === "&&") return false;
+    if (program === "set") {
+      // A pipeline can run set in a child. A later semicolon can mask a skipped && step.
+      const previous = steps[index - 1]?.separator;
+      if (previous === "|" || separator === "|" || (previous === "&&" && index <= lastSequence))
+        return false;
+      if (words.length !== 3 || words[2] !== "pipefail" || (words[1] !== "-o" && words[1] !== "+o"))
+        return false;
+      pipefail = words[1] === "-o";
+    }
+    checked ||= isVerificationStep(words);
+    if (checked && (separator === ";" || (separator === "|" && !pipefail))) return false;
+  }
+  return checked;
 }
 
 /** Only these two CLI commands write their own terminal landing receipt. */

@@ -1,6 +1,6 @@
 import type { OrchestratorMcpCommandReceipt } from "@t3tools/contracts/orchestratorMcp";
 
-import { isCheckOrTestCommand, isLandingOrCheckRun } from "../peer/ThreadIntent.ts";
+import { isVerificationCommand, provesCheckPassed } from "../peer/ThreadIntent.ts";
 
 export type SettleGateUnmergedWork =
   | { readonly unmergedCommitCount: number; readonly changedFileCount: number }
@@ -22,9 +22,6 @@ export interface SettleGateInput {
 
 const RECEIPTS_NAMED_MAX = 5;
 const COMMAND_SHOWN_MAX_CHARS = 120;
-
-const isVerification = (command: string) =>
-  isCheckOrTestCommand(command) || isLandingOrCheckRun(command);
 
 const shown = (receipt: SettleGateReceipt) => {
   const command =
@@ -64,8 +61,7 @@ export function settleRefusals(input: SettleGateInput): ReadonlyArray<string> {
     }
   }
   if (input.codeOutcome) {
-    const checks = input.receipts.filter((receipt) => isVerification(receipt.command));
-    const newest = checks[0];
+    const newest = input.receipts.find(({ command }) => isVerificationCommand(command));
     if (newest === undefined) {
       reasons.push(
         `The worktree differs from its snapshot when this chat started (or has none), and no check or test ran through t3_command_run, so no receipt shows the work was verified. ${receiptsSeen(input.receipts)} Run the checks with t3_command_run.`,
@@ -73,6 +69,10 @@ export function settleRefusals(input: SettleGateInput): ReadonlyArray<string> {
     } else if (newest.status !== "exited" || newest.exitCode !== 0) {
       reasons.push(
         `The newest check or test receipt did not pass, and an older pass does not cover it: ${shown(newest)}.`,
+      );
+    } else if (!provesCheckPassed(newest.command)) {
+      reasons.push(
+        `The newest receipt shows exit 0 for the shell command, but the check could have been skipped or its failure hidden: ${shown(newest)}. Run the check on its own with t3_command_run.`,
       );
     }
   }

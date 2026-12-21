@@ -6,6 +6,31 @@ import { fallbackCommandWitnesses, protectedCommandWitnesses } from "./ThreadInt
 const { isLandingOrCheckCommand, isLandingOrCheckRun } = ThreadIntent;
 
 const landing = "node .github/scripts/landing-turn.cjs land";
+
+describe("provesCheckPassed", () => {
+  it.each([
+    "cd apps/server && pnpm exec vp test && echo done",
+    "echo setup; npm run check:changed",
+    "set -o pipefail; vp test | tail -5 | cat && echo done",
+    "set -o pipefail && vp test | tee log",
+    "cd apps/server && set -o pipefail && vp test | tail",
+    "printf input | node scripts/upstream-sync.ts",
+    "vp test -t 'a || b & c' && vp test -t \"x; y | z\"",
+    String.raw`vp test -t a\|b`,
+  ])("accepts a zero exit from %s", (command) => {
+    expect(ThreadIntent.provesCheckPassed(command)).toBe(true);
+  });
+
+  it("uses the runner's pipefail setting until the shell disables it", () => {
+    const pipeline = "vp test | tail";
+    expect(ThreadIntent.provesCheckPassed(pipeline, { pipefail: true })).toBe(true);
+    expect(ThreadIntent.provesCheckPassed("set +o pipefail; " + pipeline, { pipefail: true })).toBe(
+      false,
+    );
+    expect(ThreadIntent.provesCheckPassed("echo 'set -o pipefail'; " + pipeline)).toBe(false);
+  });
+});
+
 const wrappedLandings = [
   String.raw`node .github\scripts\landing-turn.cjs land`,
   String.raw`node C:\repo\.github\scripts\landing-turn.cjs land`,
