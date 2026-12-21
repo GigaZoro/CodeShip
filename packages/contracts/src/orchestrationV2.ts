@@ -1561,6 +1561,9 @@ export function isAppOwnedTaskWork(task: {
 /** Review rounds a thread may delegate for one part of a change; then it re-plans or splits it. */
 export const DELEGATED_REVIEW_ROUND_LIMIT = 3;
 
+/** The one round after an approved last round: a review of that commit rebased onto a later base. */
+export const DELEGATED_REBASE_REVIEW_ROUND = DELEGATED_REVIEW_ROUND_LIMIT + 1;
+
 /** One line saying how a change was re-planned or split since its last review. */
 export const DelegatedReviewNewPartReason = TrimmedNonEmptyString.check(
   Schema.isMaxLength(300),
@@ -5383,6 +5386,11 @@ export type OrchestrationV2ServerCommand =
       readonly launchAlreadyRouted?: true;
       /** Server-only: only the delegate tool pins a reviewer's checkout, so no client can claim it. */
       readonly reviewEvidence?: Pick<OrchestrationV2SubagentReview, "subject" | "serverNote">;
+      /** Server-only: the delegate tool checked in git that `head` is `approvedHead` rebased onto a later base. */
+      readonly reviewRebase?: {
+        readonly approvedHead: OrchestrationV2ReviewSubject["head"];
+        readonly head: OrchestrationV2ReviewSubject["head"];
+      };
       /** Server-only: the delegate tool validated it, so a client cannot start a restricted child. */
       readonly reviewAssignment?: OrchestrationV2ReviewAssignment;
       /** Server-only: why the delegated task's admission let it past the repository cap. */

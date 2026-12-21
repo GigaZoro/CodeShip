@@ -222,6 +222,7 @@ import * as ThreadLaunchService from "../orchestration-v2/ThreadLaunchService.ts
 import * as GitVcsDriver from "../vcs/GitVcsDriver.ts";
 import { isLiveThreadCheckout, reviewCheckoutProblem } from "../vcs/projectWorktree.ts";
 import {
+  approvedLastRound,
   instructionDigest,
   openingTurnOf,
   unrecordedReview,
@@ -281,6 +282,7 @@ import {
 } from "./delegatedLaunchRefusal.ts";
 import { probeReviewedCheckout } from "./reviewProbe.ts";
 import { decideReviewCarry, supersededReviews } from "./reviewCarryForward.ts";
+import { rebaseReviewProblem } from "./reviewRebaseCheck.ts";
 import {
   captureCheckoutPushWatch,
   isStrictAncestor,
@@ -5058,6 +5060,8 @@ const make = Effect.gen(function* () {
         let reviewForDispatch = review;
         let deltaNote = "";
         let reviewedCheckout: OrchestrationV2ReviewSubject | undefined;
+        let reviewRebase: { approvedHead: string; head: string } | undefined;
+        let rebaseProblem: string | undefined;
         const isRetryOfAcceptedDelegation =
           original !== undefined || (yield* threadManagement.hasReceipt(commandId));
         const membership = input.workflowParticipation;
@@ -5145,6 +5149,19 @@ const make = Effect.gen(function* () {
                   Effect.map((result) => ({ exitCode: result.exitCode, stdout: result.stdout })),
                   Effect.catchCause(() => Effect.succeed(null)),
                 );
+            const rebaseGit: SupersededHeadGit = (args) =>
+              gitDriver
+                .execute({
+                  operation: "OrchestratorMcpService.reviewRebaseCheck",
+                  cwd,
+                  args,
+                  timeoutMs: 30_000,
+                  allowNonZeroExit: true,
+                })
+                .pipe(
+                  Effect.map((result) => ({ exitCode: result.exitCode, stdout: result.stdout })),
+                  Effect.catchCause(() => Effect.succeed(null)),
+                );
             const baseRef = (yield* defaultWorktreeStrategy(gitDriver, cwd).pipe(
               Effect.catchCause(() => Effect.undefined),
             ))?.baseRef;
@@ -5159,31 +5176,49 @@ const make = Effect.gen(function* () {
                   }).pipe(Effect.catchCause(() => Effect.undefined));
             const { head } = checkout;
             // A review of a new part starts fresh, so only a later round of the same part compares.
-            const previous =
-              implicitPinnedReview || review.newPartReason !== undefined
-                ? undefined
+            const tasks =
+              review.newPartReason !== undefined
+                ? []
                 : (yield* threadManagement
                     .getThreadRecords(scope.thread.threadId, ["subagents"])
-                    .pipe(Effect.mapError(threadManagementFailure))).subagents
-                    .filter(
-                      (task) =>
-                        task.review?.head !== undefined &&
-                        task.status === "completed" &&
-                        unrecordedReview(task) === undefined &&
-                        (reviewTarget === undefined
-                          ? task.review.subject?.path === undefined
-                          : identity !== undefined &&
-                            task.review.worktree === identity.worktree &&
-                            (task.review.outcome?.verdict === "approved" ||
-                              task.review.outcome?.verdict === "changes_required")),
-                    )
-                    .toSorted(
-                      (a, b) =>
-                        (b.review?.part ?? 0) - (a.review?.part ?? 0) ||
-                        (b.review?.round ?? 0) - (a.review?.round ?? 0),
-                    )[0];
+                    .pipe(Effect.mapError(threadManagementFailure))).subagents;
+            // After an approved last round only that commit rebased onto a later base is reviewed again.
+            const approved = approvedLastRound(
+              tasks,
+              Math.max(0, ...tasks.map((task) => task.review?.part ?? 0)),
+            );
+            const rebase =
+              approved === undefined
+                ? undefined
+                : {
+                    approvedHead: approved.head,
+                    problem:
+                      approved.head === head
+                        ? `${head} is the commit that round already approved.`
+                        : yield* rebaseReviewProblem(rebaseGit, approved, checkout),
+                  };
+            const previous = implicitPinnedReview
+              ? undefined
+              : tasks
+                  .filter(
+                    (task) =>
+                      task.review?.head !== undefined &&
+                      task.status === "completed" &&
+                      unrecordedReview(task) === undefined &&
+                      (reviewTarget === undefined
+                        ? task.review.subject?.path === undefined
+                        : identity !== undefined &&
+                          task.review.worktree === identity.worktree &&
+                          (task.review.outcome?.verdict === "approved" ||
+                            task.review.outcome?.verdict === "changes_required")),
+                  )
+                  .toSorted(
+                    (a, b) =>
+                      (b.review?.part ?? 0) - (a.review?.part ?? 0) ||
+                      (b.review?.round ?? 0) - (a.review?.round ?? 0),
+                  )[0];
             if (previous?.review?.head === undefined) {
-              return { checkout, identity, previous: undefined };
+              return { checkout, identity, rebase, previous: undefined };
             }
             const reviewed = previous.review.head;
             // A record covers the whole commit, so a change of target HEAD always gets a full review.
@@ -5196,6 +5231,7 @@ const make = Effect.gen(function* () {
             return {
               checkout,
               identity,
+              rebase,
               previous: { task: previous, reviewed, decision },
             };
           }).pipe(Effect.catchCause(() => Effect.undefined));
@@ -5221,8 +5257,12 @@ const make = Effect.gen(function* () {
             }
           }
           if (probed !== undefined) {
-            const { checkout, identity, previous } = probed;
+            const { checkout, identity, rebase, previous } = probed;
             reviewedCheckout = checkout;
+            rebaseProblem = rebase?.problem;
+            if (rebase !== undefined && rebase.problem === undefined) {
+              reviewRebase = { approvedHead: rebase.approvedHead, head: checkout.head };
+            }
             reviewForDispatch = {
               ...review,
               head: checkout.head,
@@ -5735,6 +5775,11 @@ const make = Effect.gen(function* () {
             }
             const parentNodeId = parentRootNodeId;
             const serverNote = (subject === undefined ? "" : reviewRecordNote(subject)) + deltaNote;
+            // Only a pinned reviewer's verdict is recorded for the commit the slot is spent on.
+            if (reviewRebase !== undefined && subject?.head !== reviewRebase.head) {
+              rebaseProblem = `Its reviewer was not pinned to ${reviewRebase.head}: pass worktreeCommit, reviewTarget or isolation "worktree".`;
+              reviewRebase = undefined;
+            }
             // ThreadManagementService.dispatch is the chokepoint for this command
             // type's own enablement check, using the same command id and its
             // receipt-replay exemption, so no separate assert runs here.
@@ -5776,6 +5821,7 @@ const make = Effect.gen(function* () {
                 ...(serverNote === ""
                   ? {}
                   : { reviewEvidence: { ...(subject ? { subject } : {}), serverNote } }),
+                ...(reviewRebase === undefined ? {} : { reviewRebase }),
                 ...(reviewAssignment === undefined ? {} : { reviewAssignment }),
                 ...(nonImplementationRole === undefined
                   ? {}
@@ -5789,7 +5835,7 @@ const make = Effect.gen(function* () {
                   error._tag === "ThreadManagementProviderInstanceDisabledError"
                     ? threadManagementFailure(error)
                     : error._tag === "OrchestratorReviewRoundLimitError"
-                      ? reviewRoundLimitFailure(error)
+                      ? reviewRoundLimitFailure(error, rebaseProblem)
                       : error._tag === "OrchestratorAutoRouteUnavailableError"
                         ? failure("auto_mode_unavailable", error.detail)
                         : failure(

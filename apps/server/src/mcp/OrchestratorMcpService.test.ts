@@ -5702,6 +5702,10 @@ describe("OrchestratorMcpService provider resolution", () => {
     /** Completes when the first dispatch starts, before its delay. */
     readonly dispatchStarted?: Deferred.Deferred<void>;
     readonly childRuns?: ReadonlyArray<Record<string, unknown>>;
+    /** The orchestrator's refusal of a sent command, if it refuses one. */
+    readonly refuse?: (
+      command: OrchestrationV2ServerCommand,
+    ) => Orchestrator.OrchestratorReviewRoundLimitError | undefined;
   }) =>
     Layer.mergeAll(
       NodeServices.layer,
@@ -5730,6 +5734,8 @@ describe("OrchestratorMcpService provider resolution", () => {
         dispatch: (command) =>
           Effect.gen(function* () {
             yield* Ref.update(input.dispatched, (commands) => [...commands, command]);
+            const refusal = input.refuse?.(command);
+            if (refusal !== undefined) return yield* refusal;
             if (input.dispatchStarted !== undefined) {
               yield* Deferred.succeed(input.dispatchStarted, undefined);
             }
@@ -6299,6 +6305,146 @@ describe("OrchestratorMcpService provider resolution", () => {
               resolveDefaultBranchName: () => Effect.succeed("main"),
               resolveCommit: () => Effect.succeed({ commitSha: head }),
             }).pipe(Layer.provide(spawnDependencies({ tasks, dispatched }))),
+          ),
+        );
+      }),
+  );
+
+  it.effect(
+    "a review after round 3 approved a commit is its rebase review only when git shows it is",
+    () =>
+      Effect.gen(function* () {
+        const root = NodeFS.realpathSync(
+          NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "mcp-rebase-review-")),
+        );
+        yield* Effect.addFinalizer(() =>
+          Effect.sync(() => NodeFS.rmSync(root, { recursive: true, force: true })),
+        );
+        const env = { ...process.env, GIT_CONFIG_GLOBAL: NodeOS.devNull, GIT_CONFIG_NOSYSTEM: "1" };
+        const git = (cwd: string, args: ReadonlyArray<string>) =>
+          NodeChildProcess.spawnSync(
+            "git",
+            ["-c", "user.name=Test", "-c", "user.email=test@example.test", ...args],
+            { cwd, env, encoding: "utf8" },
+          );
+        const run = (...args: ReadonlyArray<string>) => git(root, args).stdout.trim();
+        const commit = (file: string, lines: ReadonlyArray<string>) => {
+          NodeFS.writeFileSync(NodePath.join(root, file), `${lines.join("\n")}\n`);
+          run("add", file);
+          run("commit", "-q", "-m", `change ${file}`);
+          return run("rev-parse", "HEAD");
+        };
+        const source = [
+          'import { a } from "a";',
+          'import { b } from "b";',
+          "",
+          "export const x = 1;",
+        ];
+        run("init", "-q", "-b", "main");
+        const approvedBase = commit("app.ts", source);
+        run("checkout", "-q", "-b", "cs/change");
+        const approvedHead = commit("app.ts", [...source.slice(0, 3), "export const x = 2;"]);
+        run("checkout", "-q", "main");
+        // Main changes the file the change touches, so the approval does not simply carry over.
+        const laterBase = commit("app.ts", ["// Generated.", ...source]);
+        run("update-ref", "refs/remotes/origin/main", laterBase);
+        run("checkout", "-q", "cs/change");
+        run("rebase", "-q", "main");
+        const rebasedHead = run("rev-parse", "HEAD");
+        assert.notEqual(rebasedHead, approvedHead);
+
+        const tasks = yield* Ref.make<ReadonlyArray<Record<string, unknown>>>([]);
+        const approvedRound = {
+          id: NodeId.make("node:approved-round-3"),
+          origin: "app_owned",
+          status: "completed",
+          childThreadId,
+          review: {
+            part: 1,
+            round: 3,
+            head: approvedHead,
+            subject: { head: approvedHead, base: approvedBase },
+            outcome: { verdict: "approved" },
+          },
+        };
+        const dispatched = yield* Ref.make<ReadonlyArray<OrchestrationV2ServerCommand>>([]);
+        yield* Effect.gen(function* () {
+          const service = yield* OrchestratorMcpService.OrchestratorMcpService;
+          const review = (clientRequestId: string, isolation: "worktree" | "shared") =>
+            Effect.gen(function* () {
+              yield* Ref.set(tasks, [approvedRound]);
+              const result = yield* service
+                .delegateTask(scope, {
+                  task: "Review the rebase.",
+                  mode: "async",
+                  role: "review",
+                  isolation,
+                  clientRequestId,
+                })
+                .pipe(Effect.result);
+              const command = (yield* Ref.get(dispatched)).at(-1);
+              assert.equal(command?.type, "delegated_task.request");
+              return {
+                refusal: Result.isFailure(result) ? result.failure : undefined,
+                command: command?.type === "delegated_task.request" ? command : undefined,
+              };
+            });
+
+          const rebase = yield* review("rebase", "worktree");
+          assert.isUndefined(rebase.refusal);
+          assert.deepEqual(rebase.command?.reviewRebase, { approvedHead, head: rebasedHead });
+          assert.deepInclude(rebase.command?.review, { head: rebasedHead });
+          assert.deepInclude(rebase.command?.reviewEvidence?.subject, {
+            head: rebasedHead,
+            base: laterBase,
+          });
+
+          const unpinned = yield* review("rebase-unpinned", "shared");
+          assert.notProperty(unpinned.command, "reviewRebase");
+          assert.equal(unpinned.refusal?.code, "review_round_limit");
+          assert.include(unpinned.refusal?.message ?? "", `not pinned to ${rebasedHead}`);
+
+          const extraHead = commit("notes.txt", ["One more change."]);
+          const extra = yield* review("rebase-and-more", "worktree");
+          assert.notProperty(extra.command, "reviewRebase");
+          assert.include(
+            extra.refusal?.message ?? "",
+            `this review is not one: ${extraHead} changes notes.txt beyond ${approvedHead} replayed onto ${laterBase}.`,
+          );
+        }).pipe(
+          Effect.provide(
+            layerOrchestratorServiceWithGit({
+              // The project and the parent checkout are both this repository.
+              execute: ({ args }) =>
+                Effect.sync(() => {
+                  const result = git(root, args);
+                  return { exitCode: result.status ?? 1, stdout: result.stdout ?? "" } as never;
+                }),
+              resolveCommit: ({ revision }) =>
+                Effect.succeed({ commitSha: run("rev-parse", revision) }),
+              resolvePrimaryRemoteName: () => Effect.succeed("origin"),
+              resolveDefaultBranchName: () => Effect.succeed("main"),
+            }).pipe(
+              Layer.provide(
+                spawnDependencies({
+                  tasks,
+                  dispatched,
+                  parentWorktreePath: root,
+                  // As the orchestrator does once round 3 approved a commit.
+                  refuse: (command) =>
+                    command.type === "delegated_task.request" && command.reviewRebase === undefined
+                      ? new Orchestrator.OrchestratorReviewRoundLimitError({
+                          commandId: command.commandId,
+                          threadId: parentThreadId,
+                          part: 1,
+                          rounds: 3,
+                          rebaseRefusal: "unverified",
+                          approvedHead,
+                        })
+                      : undefined,
+                }),
+              ),
+            ),
           ),
         );
       }),
@@ -11001,6 +11147,7 @@ describe("OrchestratorMcpService provider resolution", () => {
                     threadId: parentThreadId,
                     part: 1,
                     rounds: 3,
+                    rebaseRefusal: "not_approved",
                   }),
                 )
               : Effect.sync(() => {

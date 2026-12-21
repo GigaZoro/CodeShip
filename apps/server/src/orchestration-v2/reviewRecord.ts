@@ -10,7 +10,11 @@ import type {
   OrchestrationV2SubagentReview,
   OrchestrationV2UnrecordedReview,
 } from "@t3tools/contracts/orchestrationV2";
-import { DELEGATED_REVIEW_ROUND_LIMIT } from "@t3tools/contracts/orchestrationV2";
+import {
+  DELEGATED_REBASE_REVIEW_ROUND,
+  DELEGATED_REVIEW_ROUND_LIMIT,
+  isOrchestrationV2WorkActive,
+} from "@t3tools/contracts/orchestrationV2";
 import type { OrchestratorMcpReviewRecord } from "@t3tools/contracts/orchestratorMcp";
 // @effect-diagnostics-next-line nodeBuiltinImport:off -- Effect's Digest is effectful; these review helpers stay plain functions.
 import * as NodeCrypto from "node:crypto";
@@ -191,7 +195,7 @@ export function reviewRetryHint(unrecorded: OrchestrationV2UnrecordedReview, hea
  * A review task's round in its parent thread. Reviewers started before the latest round has a
  * completed review join it; a new part (the change re-planned or split) starts at round 1, and
  * reviewers of that part named with the same reason before it is answered join it. Past the
- * round limit it is refused with the latest round.
+ * round limit it is refused with the latest round, which `placeRebaseReview` then judges.
  */
 export function placeReviewRound(
   latest: ProjectionReviewRound | null,
@@ -207,6 +211,76 @@ export function placeReviewRound(
       ? { part: latest.part, round: latest.round + 1 }
       : { part: latest.part + 1, round: 1 };
   return place.round > DELEGATED_REVIEW_ROUND_LIMIT ? { refused: latest } : place;
+}
+
+type RoundTask = Pick<OrchestrationV2Subagent, "review" | "status">;
+
+/**
+ * The commit a part's last regular round approved, as it was reviewed: every review of that round
+ * finished, and every verdict it recorded approves this one commit. A round with a finding, a
+ * review still running, or no recorded verdict has none.
+ */
+export function approvedLastRound(
+  tasks: ReadonlyArray<RoundTask>,
+  part: number,
+): OrchestrationV2ReviewSubject | undefined {
+  const round = tasks.filter(
+    ({ review }) => review?.part === part && review.round === DELEGATED_REVIEW_ROUND_LIMIT,
+  );
+  if (round.some(({ status }) => isOrchestrationV2WorkActive(status))) return undefined;
+  const verdicts = round.flatMap(({ review }) =>
+    review?.subject !== undefined &&
+    review.outcome !== undefined &&
+    review.outcome.verdict !== "unstated"
+      ? [{ subject: review.subject, verdict: review.outcome.verdict }]
+      : [],
+  );
+  const [first] = verdicts;
+  return first !== undefined &&
+    verdicts.every(
+      ({ subject, verdict }) => verdict === "approved" && subject.head === first.subject.head,
+    )
+    ? first.subject
+    : undefined;
+}
+
+export type RebaseReviewRefusal = "not_approved" | "unverified" | "used";
+
+/**
+ * Where a review goes once its part has used its regular rounds (review rule 8): after an approved
+ * last round, one review of the approved commit rebased onto a later base, as the delegate tool
+ * verified it in git. Another reviewer of that commit joins it until it is answered.
+ */
+export function placeRebaseReview(input: {
+  readonly latest: ProjectionReviewRound;
+  readonly tasks: ReadonlyArray<RoundTask>;
+  /** The commit the review is recorded for. */
+  readonly head: string | undefined;
+  readonly rebase: { readonly approvedHead: string; readonly head: string } | undefined;
+}):
+  | { readonly part: number; readonly round: number }
+  | { readonly refused: RebaseReviewRefusal; readonly approvedHead?: string } {
+  const { latest, tasks, head, rebase } = input;
+  const approved = approvedLastRound(tasks, latest.part);
+  if (approved === undefined) return { refused: "not_approved" };
+  const verified =
+    rebase !== undefined &&
+    rebase.approvedHead === approved.head &&
+    rebase.head === head &&
+    head !== approved.head;
+  const place = { part: latest.part, round: DELEGATED_REBASE_REVIEW_ROUND };
+  if (latest.round < DELEGATED_REBASE_REVIEW_ROUND) {
+    return verified ? place : { refused: "unverified", approvedHead: approved.head };
+  }
+  const joins =
+    verified &&
+    !latest.answered &&
+    latest.round === DELEGATED_REBASE_REVIEW_ROUND &&
+    tasks.every(
+      ({ review }) =>
+        review?.part !== latest.part || review.round !== latest.round || review.head === head,
+    );
+  return joins ? place : { refused: "used", approvedHead: approved.head };
 }
 
 /** Only a task with a verified subject can appear in `t3_review_records`. */

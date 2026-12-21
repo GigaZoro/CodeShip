@@ -79,8 +79,17 @@ call or declared by its workflow participant. The result's
 is unanswered join that round, so parallel reviewers of one diff share it. A
 review that would be round 4 is refused with `review_round_limit`, quoting the
 review rule that a third round still finding blocking defects means re-plan or
-split the change. A call with `newReviewPart`, one line saying how the change
-was re-planned or split, starts round 1 of a new part instead. While that round
+split the change. The one exception is a rebase review: once every round 3 review
+has finished and each verdict they recorded approves one commit, one pinned local
+review of that commit rebased onto a later base may follow. The server checks it in
+git before the orchestrator admits it: the new base descends from the approved one,
+the candidate has no merge commit and does not contain the approved commit, and it
+changes nothing beyond git's replay of the approved change onto the new base, apart
+from the paths that replay conflicts in. Further reviewers of the same commit join it
+until it is answered. Any other review, including a second rebase review, is refused,
+and remote reviewers are never admitted to that round. A call with
+`newReviewPart`, one line saying how the change was re-planned or split, starts
+round 1 of a new part instead. While that round
 is unanswered, more reviewers of the part join it by repeating the same line or
 leaving `newReviewPart` out; a different line starts another part.
 For a review of another local checkout, pass `reviewTarget: { path, head }` with an

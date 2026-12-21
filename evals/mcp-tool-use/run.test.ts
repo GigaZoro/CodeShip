@@ -2271,7 +2271,11 @@ it("shows a prior review T3 refused past its round limit as the refusal it gave"
   const testCase = withPriorCalls(splitChange(), [
     { tool: "delegate_task", input: fourth, result: answer },
   ]);
-  const expected = reviewRoundLimitFailure({ part: 1, rounds: 3 }).message;
+  const expected = reviewRoundLimitFailure({
+    part: 1,
+    rounds: 3,
+    rebaseRefusal: "not_approved",
+  }).message;
   const claudeBase = buildBase(template, {
     model: "claude-sonnet-5-5",
     keepUserInstructions: false,

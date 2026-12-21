@@ -317,10 +317,12 @@ import {
   type OlderSettledThreadsQuery,
   type ShellSnapshotOptions,
   type ActiveReviewTask,
+  type ProjectionReviewRound,
   isLimitContinuationMessage,
 } from "./ProjectionStore.ts";
 import {
   openingTurnOf,
+  placeRebaseReview,
   placeReviewRound,
   reviewRetryHint,
   unrecordedReview,
@@ -577,11 +579,34 @@ export class OrchestratorProviderSelectionBusyError extends Schema.TaggedError<O
 
 export class OrchestratorReviewRoundLimitError extends Schema.TaggedError<OrchestratorReviewRoundLimitError>()(
   "OrchestratorReviewRoundLimitError",
-  { commandId: CommandId, threadId: ThreadId, part: Schema.Number, rounds: Schema.Number },
+  {
+    commandId: CommandId,
+    threadId: ThreadId,
+    part: Schema.Number,
+    rounds: Schema.Number,
+    /** Why the part's one rebase review after its last regular round was not this review. */
+    rebaseRefusal: Schema.Literals(["not_approved", "unverified", "used"]),
+    /** The commit the part's last regular round approved. */
+    approvedHead: Schema.optional(Schema.String),
+  },
 ) {
   override get message(): string {
-    return `Thread ${this.threadId} already delegated ${this.rounds} review rounds of part ${this.part} of its change. Re-plan or split the change before another.`;
+    switch (this.rebaseRefusal) {
+      case "not_approved":
+        return `Thread ${this.threadId} already delegated ${this.rounds} review rounds of part ${this.part} of its change. Re-plan or split the change before another.`;
+      case "unverified":
+        return `Thread ${this.threadId} may review part ${this.part} of its change once more only as ${this.approvedHead}, which its last round approved, rebased onto a later base, and this review was not verified as that.`;
+      case "used":
+        return `Thread ${this.threadId} already started the one rebase review of part ${this.part} of its change after its last round approved ${this.approvedHead}.`;
+    }
   }
+}
+
+interface ReviewRoundCommand {
+  readonly commandId: CommandId;
+  readonly parentThreadId: ThreadId;
+  readonly review?: OrchestrationV2DelegatedReviewRequest | undefined;
+  readonly reviewRebase?: { readonly approvedHead: string; readonly head: string } | undefined;
 }
 
 export class OrchestratorRepoCapAdmissionRequiredError extends Schema.TaggedError<OrchestratorRepoCapAdmissionRequiredError>()(
@@ -17835,27 +17860,47 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       .getSubagentCount(threadId)
       .pipe(Effect.mapError((cause) => new OrchestratorProjectionError({ threadId, cause })));
 
+  /** A review past its part's regular rounds, placed by `placeRebaseReview` from the parent's tasks. */
+  const rebaseReviewRound = Effect.fn("orchestrationV2.rebaseReviewRound")(function* (
+    command: ReviewRoundCommand,
+    latest: ProjectionReviewRound,
+  ) {
+    const threadId = command.parentThreadId;
+    const { subagents } = yield* projectionStore
+      .getThreadRecords(threadId, ["subagents"])
+      .pipe(Effect.mapError((cause) => new OrchestratorProjectionError({ threadId, cause })));
+    const place = placeRebaseReview({
+      latest,
+      tasks: subagents,
+      head: command.review?.head,
+      rebase: command.reviewRebase,
+    });
+    if ("refused" in place) {
+      return yield* new OrchestratorReviewRoundLimitError({
+        commandId: command.commandId,
+        threadId,
+        part: latest.part,
+        rounds: latest.round,
+        rebaseRefusal: place.refused,
+        ...(place.approvedHead === undefined ? {} : { approvedHead: place.approvedHead }),
+      });
+    }
+    return place;
+  });
+
   /** A review task's round in its parent thread, placed by `placeReviewRound`. */
-  const reviewRound = Effect.fn("orchestrationV2.reviewRound")(function* (command: {
-    readonly commandId: CommandId;
-    readonly parentThreadId: ThreadId;
-    readonly review?: OrchestrationV2DelegatedReviewRequest | undefined;
-  }) {
+  const reviewRound = Effect.fn("orchestrationV2.reviewRound")(function* (
+    command: ReviewRoundCommand,
+  ) {
     if (command.review === undefined) return undefined;
     const threadId = command.parentThreadId;
     const latest = yield* projectionStore
       .getLatestReviewRound(threadId)
       .pipe(Effect.mapError((cause) => new OrchestratorProjectionError({ threadId, cause })));
     const reason = command.review.newPartReason;
-    const place = placeReviewRound(latest, reason);
-    if ("refused" in place) {
-      return yield* new OrchestratorReviewRoundLimitError({
-        commandId: command.commandId,
-        threadId,
-        part: place.refused.part,
-        rounds: place.refused.round,
-      });
-    }
+    const regular = placeReviewRound(latest, reason);
+    const place =
+      "refused" in regular ? yield* rebaseReviewRound(command, regular.refused) : regular;
     return {
       part: place.part,
       round: place.round,

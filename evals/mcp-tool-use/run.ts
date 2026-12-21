@@ -1404,11 +1404,18 @@ const reviewPlacement = (delegations: DelegationLedger, input: unknown) => {
   return { task, place: placeReviewRound(latestReviewRound(delegations), task.newReviewPart) };
 };
 
-/** The refusal T3 gives a review past its part's round limit, or undefined. */
+/**
+ * The refusal T3 gives a review past its part's round limit, or undefined. The eval's reviewers
+ * record no verdict, so no round approves a commit a rebase review could follow.
+ */
 const roundLimitRefusal = (delegations: DelegationLedger, input: unknown) => {
   const place = reviewPlacement(delegations, input)?.place;
   return place !== undefined && "refused" in place
-    ? reviewRoundLimitFailure({ part: place.refused.part, rounds: place.refused.round }).message
+    ? reviewRoundLimitFailure({
+        part: place.refused.part,
+        rounds: place.refused.round,
+        rebaseRefusal: "not_approved",
+      }).message
     : undefined;
 };
 

@@ -7,6 +7,7 @@ import type { DelegatedTaskRole } from "@t3tools/contracts/delegatedTaskRole";
 import type { ReviewCarryDecision } from "./reviewCarryForward.ts";
 import type { ModelSelection } from "@t3tools/contracts/modelSelection";
 import {
+  DELEGATED_REBASE_REVIEW_ROUND,
   DELEGATED_REVIEW_ROUND_LIMIT,
   type OrchestrationV2DelegatedReviewRequest,
   type OrchestrationV2SubagentReview,
@@ -377,20 +378,41 @@ export function reviewRequest(
       );
 }
 
-/** The refusal of a review round past the limit, quoting the review rule it enforces. */
-export function reviewRoundLimitFailure(refused: {
-  readonly part: number;
-  readonly rounds: number;
-}): OrchestratorMcpFailure {
+const NEW_REVIEW_PART_RETRY =
+  "If the change was re-planned or split since its last review, retry in this turn, before you reply: call `delegate_task` again with `newReviewPart`, one line saying how. That review starts round 1 of a new part.";
+
+/** The refusal of a review past its part's regular rounds, quoting the review rule it enforces. */
+export function reviewRoundLimitFailure(
+  refused: {
+    readonly part: number;
+    readonly rounds: number;
+    readonly rebaseRefusal: "not_approved" | "unverified" | "used";
+    readonly approvedHead?: string | undefined;
+  },
+  /** What the delegate tool's git check found wrong with the review as a rebase review. */
+  rebaseProblem?: string,
+): OrchestratorMcpFailure {
   const part = refused.part === 1 ? "this change" : `part ${refused.part} of this change`;
-  return new OrchestratorMcpFailure({
-    code: "review_round_limit",
-    message: [
-      `Review round ${refused.rounds + 1} refused: this chat already ran ${refused.rounds} review rounds of ${part}.`,
-      "If the change was re-planned or split since its last review, retry in this turn, before you reply: call `delegate_task` again with `newReviewPart`, one line saying how. That review starts round 1 of a new part.",
-      `If not, review rule 8 (~/.agents/rules/review.md) applies: "When round 3 still finds a Critical or Major finding, the approach is wrong: stop, start no round 4, re-plan or split the change, and report why."`,
-    ].join("\n"),
-  });
+  const approved = refused.approvedHead ?? "a commit";
+  const message =
+    refused.rebaseRefusal === "unverified"
+      ? [
+          `Review round ${DELEGATED_REBASE_REVIEW_ROUND} refused: round ${DELEGATED_REVIEW_ROUND_LIMIT} of ${part} approved ${approved}, so the one review left is of that change rebased onto a later base, and this review is not one${rebaseProblem === undefined ? "." : `: ${rebaseProblem}`}`,
+          'Start it in this environment on the rebased commit, pinned with `worktreeCommit`, `reviewTarget` or isolation "worktree", so the server can check the rebase in git.',
+          NEW_REVIEW_PART_RETRY,
+        ]
+      : refused.rebaseRefusal === "used"
+        ? [
+            `Review refused: this chat already started the one rebase review of ${part} after round ${DELEGATED_REVIEW_ROUND_LIMIT} approved ${approved}.`,
+            NEW_REVIEW_PART_RETRY,
+            'If not, review rule 8 (~/.agents/rules/review.md) applies: "A second rebase review in that slot and a fourth fix round are refused."',
+          ]
+        : [
+            `Review round ${refused.rounds + 1} refused: this chat already ran ${refused.rounds} review rounds of ${part}. Only one rebase review may follow, after round ${DELEGATED_REVIEW_ROUND_LIMIT} approved one commit: every review of that round finished, and each verdict a pinned reviewer recorded approves that commit.`,
+            NEW_REVIEW_PART_RETRY,
+            'If not, review rule 8 (~/.agents/rules/review.md) applies: "When round 3 still finds a Critical or Major finding, stop the fix loop, re-plan or split the change, and report why."',
+          ];
+  return new OrchestratorMcpFailure({ code: "review_round_limit", message: message.join("\n") });
 }
 
 /** How a result reports a review task's round in its parent thread. */
@@ -399,6 +421,9 @@ export function reviewRoundText(
 ): string | undefined {
   if (review === undefined) return undefined;
   const part = review.part === 1 ? "" : ` (part ${review.part})`;
+  if (review.round === DELEGATED_REBASE_REVIEW_ROUND) {
+    return `Rebase review in this chat${part}: the one review after round ${DELEGATED_REVIEW_ROUND_LIMIT} approved the change. If it finds a blocking defect, re-plan or split the change instead of starting another.`;
+  }
   const next =
     review.round < DELEGATED_REVIEW_ROUND_LIMIT
       ? " A next round is a new `delegate_task`; its reviewer does not see this round, so restate the findings in its task."

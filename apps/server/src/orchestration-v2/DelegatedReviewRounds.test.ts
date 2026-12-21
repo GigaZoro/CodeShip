@@ -37,7 +37,12 @@ import { CodexProviderCapabilitiesV2 } from "./Adapters/CodexAdapterV2.ts";
 import * as EventSink from "./EventSink.ts";
 import * as Orchestrator from "./Orchestrator.ts";
 import * as ProviderAdapterRegistry from "./ProviderAdapterRegistry.ts";
-import { placeReviewRound, REVIEW_VERDICT_SCHEMA, reviewRecordOf } from "./reviewRecord.ts";
+import {
+  approvedLastRound,
+  placeReviewRound,
+  REVIEW_VERDICT_SCHEMA,
+  reviewRecordOf,
+} from "./reviewRecord.ts";
 import { checkOutput, rejectionText } from "./runOutput.ts";
 import { seedLiveParent as seedLiveParentThread } from "./testkit/LiveParentThread.ts";
 import * as ProviderReplayHarness from "./testkit/ProviderReplayHarness.ts";
@@ -100,7 +105,12 @@ const requestReview = (
   );
 
 /** A reviewer in this environment, with a thread of its own. */
-const requestLocalReview = (parent: Parent, key: string, subject?: OrchestrationV2ReviewSubject) =>
+const requestLocalReview = (
+  parent: Parent,
+  key: string,
+  subject?: OrchestrationV2ReviewSubject,
+  reviewRebase?: { readonly approvedHead: string; readonly head: string },
+) =>
   Orchestrator.OrchestratorV2.use((orchestrator) =>
     orchestrator.dispatch({
       type: "delegated_task.request",
@@ -122,6 +132,7 @@ const requestLocalReview = (parent: Parent, key: string, subject?: Orchestration
               ...(subject.path === undefined ? {} : { worktree: subject.path }),
             },
       ...(subject === undefined ? {} : { reviewEvidence: { subject } }),
+      ...(reviewRebase === undefined ? {} : { reviewRebase }),
     }),
   );
 
@@ -260,6 +271,13 @@ const subject = {
   tree: "c".repeat(40),
   branch: "cs/reviewed",
 };
+
+const APPROVED_HEAD = "3".repeat(40);
+const REBASED_HEAD = "4".repeat(40);
+/** `APPROVED_HEAD` rebased onto a later base. */
+const rebased = { ...subject, head: REBASED_HEAD, base: "e".repeat(40) };
+/** What the delegate tool passes once git shows `head` is `APPROVED_HEAD` rebased. */
+const rebaseOf = (head: string) => ({ approvedHead: APPROVED_HEAD, head });
 
 const recordsFor = (parent: Parent, query: { branch?: string; head?: string }) =>
   Orchestrator.OrchestratorV2.use((orchestrator) =>
@@ -583,6 +601,31 @@ const messageReviewer = (
 
 const seedLiveParent = (name: string) => seedLiveParentThread({ name, driver, modelSelection });
 
+/** A pinned review of `head` that ends with `verdict`. */
+const pinnedRound = (parent: Parent, key: string, head: string, verdict: string) =>
+  Effect.gen(function* () {
+    yield* requestLocalReview(parent, key, { ...subject, head });
+    yield* finishLocalReview(parent, key, { verdict });
+  });
+
+/**
+ * Pinned rounds 1 to 3 of the first part; round 3 ends with `verdict` on `APPROVED_HEAD`.
+ * Keys start with `test`: the tests of one layer share command ids.
+ */
+const pinnedThreeRounds = (parent: Parent, test: string, verdict = "approved") =>
+  Effect.gen(function* () {
+    for (const round of [1, 2]) {
+      yield* pinnedRound(
+        parent,
+        `${test}:pinned-${round}`,
+        String(round).repeat(40),
+        "changes_required",
+      );
+    }
+    yield* pinnedRound(parent, `${test}:pinned-3`, APPROVED_HEAD, verdict);
+    assert.deepInclude((yield* taskFor(parent, `${test}:pinned-3`)).review, { part: 1, round: 3 });
+  });
+
 it.layer(layerFor(SqlitePersistence.layerMemory))("delegated review rounds", (it) => {
   it.effect("start rounds 1 to 3, refuse round 4, and start a re-planned part at round 1", () =>
     Effect.gen(function* () {
@@ -591,7 +634,8 @@ it.layer(layerFor(SqlitePersistence.layerMemory))("delegated review rounds", (it
 
       const refused = yield* requestReview(parent, "round-4").pipe(Effect.flip);
       assert.equal(refused._tag, "OrchestratorReviewRoundLimitError");
-      assert.deepInclude(refused, { part: 1, rounds: 3 });
+      // Unpinned reviewers record no verdict, so no rebase review may follow either.
+      assert.deepInclude(refused, { part: 1, rounds: 3, rebaseRefusal: "not_approved" });
 
       // The refusal records no receipt, so the same call goes through once it says how it split.
       const newPartReason = "Split the schema migration into its own change.";
@@ -601,6 +645,148 @@ it.layer(layerFor(SqlitePersistence.layerMemory))("delegated review rounds", (it
         round: 1,
         newPartReason,
       });
+    }),
+  );
+
+  it.effect("admit one rebase review after round 3 approved, recorded for the rebased commit", () =>
+    Effect.gen(function* () {
+      const parent = yield* seedLiveParent("rebase-review");
+      yield* pinnedThreeRounds(parent, "rebase-review");
+
+      yield* requestLocalReview(parent, "rebase-review:rebase", rebased, rebaseOf(REBASED_HEAD));
+      assert.deepInclude((yield* taskFor(parent, "rebase-review:rebase")).review, {
+        part: 1,
+        round: 4,
+        head: REBASED_HEAD,
+      });
+      yield* finishLocalReview(parent, "rebase-review:rebase", { verdict: "approved" });
+      assert.deepInclude((yield* recordsFor(parent, { head: REBASED_HEAD }))[0], {
+        part: 1,
+        round: 4,
+        verdict: "approved",
+      });
+
+      const otherHead = "5".repeat(40);
+      for (const [key, reviewed, rebase] of [
+        ["rebase-review:rebase-again", rebased, rebaseOf(REBASED_HEAD)],
+        ["rebase-review:rebase-another", { ...rebased, head: otherHead }, rebaseOf(otherHead)],
+        ["rebase-review:ordinary", rebased, undefined],
+      ] as const) {
+        const refused = yield* requestLocalReview(parent, key, reviewed, rebase).pipe(Effect.flip);
+        assert.deepInclude(refused, {
+          _tag: "OrchestratorReviewRoundLimitError",
+          part: 1,
+          rounds: 4,
+          rebaseRefusal: "used",
+          approvedHead: APPROVED_HEAD,
+        });
+      }
+    }),
+  );
+
+  it.effect("refuse a fourth review the server did not verify as the approved commit rebased", () =>
+    Effect.gen(function* () {
+      const parent = yield* seedLiveParent("rebase-unverified");
+      yield* pinnedThreeRounds(parent, "rebase-unverified");
+      for (const [key, reviewed, rebase] of [
+        ["rebase-unverified:ordinary", rebased, undefined],
+        [
+          "rebase-unverified:other-approval",
+          rebased,
+          { approvedHead: "9".repeat(40), head: REBASED_HEAD },
+        ],
+        ["rebase-unverified:other-commit", rebased, rebaseOf("5".repeat(40))],
+        [
+          "rebase-unverified:unchanged-commit",
+          { ...subject, head: APPROVED_HEAD },
+          rebaseOf(APPROVED_HEAD),
+        ],
+      ] as const) {
+        const refused = yield* requestLocalReview(parent, key, reviewed, rebase).pipe(Effect.flip);
+        assert.deepInclude(refused, {
+          part: 1,
+          rounds: 3,
+          rebaseRefusal: "unverified",
+          approvedHead: APPROVED_HEAD,
+        });
+      }
+
+      // A refusal spends nothing, so the verified review still has its slot.
+      yield* requestLocalReview(
+        parent,
+        "rebase-unverified:rebase",
+        rebased,
+        rebaseOf(REBASED_HEAD),
+      );
+      assert.deepInclude((yield* taskFor(parent, "rebase-unverified:rebase")).review, { round: 4 });
+    }),
+  );
+
+  it.effect("refuse a rebase review unless every review of round 3 finished approving it", () =>
+    Effect.gen(function* () {
+      const changes = yield* seedLiveParent("rebase-after-findings");
+      yield* pinnedThreeRounds(changes, "rebase-after-findings", "changes_required");
+      const afterFindings = yield* requestLocalReview(
+        changes,
+        "rebase-after-findings:rebase",
+        rebased,
+        rebaseOf(REBASED_HEAD),
+      ).pipe(Effect.flip);
+      assert.deepInclude(afterFindings, { rounds: 3, rebaseRefusal: "not_approved" });
+      assert.notProperty(afterFindings, "approvedHead");
+
+      const running = yield* seedLiveParent("rebase-while-reviewing");
+      for (const round of [1, 2]) {
+        yield* pinnedRound(
+          running,
+          `rebase-while-reviewing:pinned-${round}`,
+          String(round).repeat(40),
+          "changes_required",
+        );
+      }
+      yield* requestLocalReview(running, "rebase-while-reviewing:approves", {
+        ...subject,
+        head: APPROVED_HEAD,
+      });
+      yield* requestLocalReview(running, "rebase-while-reviewing:still-reviewing", {
+        ...subject,
+        head: APPROVED_HEAD,
+      });
+      yield* finishLocalReview(running, "rebase-while-reviewing:approves", { verdict: "approved" });
+      assert.deepInclude(
+        (yield* taskFor(running, "rebase-while-reviewing:still-reviewing")).review,
+        { round: 3 },
+      );
+      const whileReviewing = yield* requestLocalReview(
+        running,
+        "rebase-while-reviewing:rebase",
+        rebased,
+        rebaseOf(REBASED_HEAD),
+      ).pipe(Effect.flip);
+      assert.deepInclude(whileReviewing, { rounds: 3, rebaseRefusal: "not_approved" });
+    }),
+  );
+
+  it.effect("let another reviewer join the open rebase review of the same commit only", () =>
+    Effect.gen(function* () {
+      const parent = yield* seedLiveParent("rebase-joined");
+      yield* pinnedThreeRounds(parent, "rebase-joined");
+      for (const key of ["rebase-joined:rebase", "rebase-joined:rebase-second-reviewer"]) {
+        yield* requestLocalReview(parent, key, rebased, rebaseOf(REBASED_HEAD));
+        assert.deepInclude((yield* taskFor(parent, key)).review, {
+          part: 1,
+          round: 4,
+          head: REBASED_HEAD,
+        });
+      }
+      const otherHead = "5".repeat(40);
+      const refused = yield* requestLocalReview(
+        parent,
+        "rebase-joined:rebase-another",
+        { ...rebased, head: otherHead },
+        rebaseOf(otherHead),
+      ).pipe(Effect.flip);
+      assert.deepInclude(refused, { rounds: 4, rebaseRefusal: "used" });
     }),
   );
 
@@ -1186,6 +1372,36 @@ it.effect("keeps the review count of a parent thread across a server restart", (
   }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
 );
 
+it.effect("spends the one rebase review for good across a server restart", () =>
+  Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+    const directory = yield* fs.makeTempDirectoryScoped({ prefix: "rebase-review-" });
+    const database = SqlitePersistence.layerFromPath(path.join(directory, "statev2.sqlite")).pipe(
+      Layer.provide(NodeServices.layer),
+    );
+
+    const parent = yield* Effect.gen(function* () {
+      const seeded = yield* seedLiveParent("rebase-restart");
+      yield* pinnedThreeRounds(seeded, "rebase-restart");
+      return seeded;
+    }).pipe(Effect.provide(layerFor(database)));
+    yield* Effect.gen(function* () {
+      yield* requestLocalReview(parent, "rebase", rebased, rebaseOf(REBASED_HEAD));
+      assert.deepInclude((yield* taskFor(parent, "rebase")).review, { round: 4 });
+      yield* finishLocalReview(parent, "rebase", { verdict: "changes_required" });
+    }).pipe(Effect.provide(layerFor(database)));
+
+    const refused = yield* requestLocalReview(
+      parent,
+      "rebase-again",
+      rebased,
+      rebaseOf(REBASED_HEAD),
+    ).pipe(Effect.flip, Effect.provide(layerFor(database)));
+    assert.deepInclude(refused, { rounds: 4, rebaseRefusal: "used" });
+  }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+);
+
 it("drops a client's claim to have pinned a reviewer's checkout", () => {
   const decoded = decodeCommand({
     type: "delegated_task.request",
@@ -1201,8 +1417,10 @@ it("drops a client's claim to have pinned a reviewer's checkout", () => {
     interactionMode: "default",
     review: { head: HEAD, subject },
     reviewEvidence: { subject },
+    reviewRebase: { approvedHead: APPROVED_HEAD, head: HEAD },
   });
   assert.notProperty(decoded, "reviewEvidence");
+  assert.notProperty(decoded, "reviewRebase");
   assert.deepEqual(decoded.type === "delegated_task.request" ? decoded.review : null, {
     head: HEAD,
   });
@@ -1217,4 +1435,21 @@ it("refuses a reviewer who would join a stored round past the limit", () => {
   };
 
   assert.deepEqual(placeReviewRound(latest, undefined), { refused: latest });
+});
+
+it("reads round 3 as approved only when each verdict it recorded approves one commit", () => {
+  const reviewer = { driver, providerInstanceId: instanceId, model: "gpt-5.4" };
+  const task = (head: string, verdict: "approved" | "changes_required" | "unstated") => ({
+    status: "completed" as const,
+    review: { part: 1, round: 3, subject: { ...subject, head }, outcome: { verdict, reviewer } },
+  });
+  const approved = task(APPROVED_HEAD, "approved");
+
+  assert.deepInclude(approvedLastRound([approved, task(APPROVED_HEAD, "unstated")], 1), {
+    head: APPROVED_HEAD,
+  });
+  assert.isUndefined(approvedLastRound([approved, task(REBASED_HEAD, "approved")], 1));
+  assert.isUndefined(approvedLastRound([approved, task(APPROVED_HEAD, "changes_required")], 1));
+  assert.isUndefined(approvedLastRound([task(APPROVED_HEAD, "unstated")], 1));
+  assert.isUndefined(approvedLastRound([approved], 2));
 });
