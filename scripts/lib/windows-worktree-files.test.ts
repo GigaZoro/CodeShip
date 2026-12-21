@@ -8,6 +8,7 @@ import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
 import * as NodeStream from "node:stream";
 import { isWindowsHost } from "@t3tools/shared/testing/hostPlatform";
+import { symlinksSupported } from "@t3tools/shared/testing/symlinks";
 import { afterEach, describe, expect, it, onTestFinished, vi } from "vite-plus/test";
 
 import { runWindowsSetupWalk } from "./install-worktree-dependencies.ts";
@@ -680,6 +681,14 @@ describe("Windows worktree inspection", () => {
       check: "powershell-bootstrap",
       detail: "powershell-bootstrap",
     });
+
+    const postReadyBootstrap = launchInspector();
+    postReadyBootstrap.stdout.write("ready\npowershell-bootstrap");
+    postReadyBootstrap.close(0);
+    await expect(postReadyBootstrap.result).rejects.toMatchObject({
+      check: "powershell-bootstrap",
+      detail: "powershell-bootstrap",
+    });
   });
 
   it("passes removal volume serial, budget, expected entries, concurrency namespace, and worker config to PowerShell", async () => {
@@ -865,34 +874,6 @@ describe("Windows worktree inspection", () => {
     hinted.close(0);
     await expect(hinted.result).resolves.toBeGreaterThan(0);
 
-    // Symlinked hint file is rejected nonfatally by lstat / O_NOFOLLOW.
-    const outsideHint = NodePath.join(tempDir, "outside-hint.json");
-    await NodeFSP.writeFile(
-      outsideHint,
-      JSON.stringify({ lockfileHash: lockHash, entries: 123_456 }),
-      "utf8",
-    );
-    await NodeFSP.unlink(hintPath);
-    await NodeFSP.symlink(outsideHint, hintPath);
-    vi.mocked(NodeChildProcess.spawn).mockClear();
-    const symlinked = launchMockChild(
-      () =>
-        runWindowsSetupWalk({
-          worktree: worktreeDir,
-          root,
-          commonDir,
-          mode: "inspect",
-          cancelPolicy: "setup",
-        }),
-      { useFakeTimers: false },
-    );
-    await vi.waitFor(() => expect(NodeChildProcess.spawn).toHaveBeenCalledOnce());
-    symlinked.stdout.write("ready\n");
-    expect(symlinked.readPayload().expectedEntries).toBeUndefined();
-    symlinked.stdout.write(`${donePayload()}\n`);
-    symlinked.close(0);
-    await expect(symlinked.result).resolves.toBeGreaterThan(0);
-
     // Exhausted shared setup deadline fails closed immediately without spawning PowerShell,
     // including for quiet metadata walks (reportProgress: false).
     stopHeartbeat();
@@ -912,6 +893,46 @@ describe("Windows worktree inspection", () => {
       }),
     ).rejects.toMatchObject({ name: "TimeoutError", check: "scan-timeout" });
     expect(NodeChildProcess.spawn).not.toHaveBeenCalled();
+  });
+
+  it.runIf(symlinksSupported)("ignores a symlinked walk hint file nonfatally", async () => {
+    const tempDir = await NodeFSP.mkdtemp(NodePath.join(NodeOS.tmpdir(), "windows-hint-link-"));
+    onTestFinished(() => NodeFSP.rm(tempDir, { recursive: true, force: true }));
+    const worktreeDir = NodePath.join(tempDir, "wt");
+    const commonDir = NodePath.join(tempDir, "common");
+    await NodeFSP.mkdir(worktreeDir, { recursive: true });
+    await NodeFSP.mkdir(commonDir, { recursive: true });
+    const lockContent = "lockfileVersion: '9.0'\n";
+    await NodeFSP.writeFile(NodePath.join(worktreeDir, "pnpm-lock.yaml"), lockContent, "utf8");
+    const lockHash = NodeCrypto.createHash("sha256").update(lockContent).digest("hex");
+    const outsideHint = NodePath.join(tempDir, "outside-hint.json");
+    const hintPath = NodePath.join(commonDir, "t3-windows-walk-hint.json");
+    await NodeFSP.writeFile(
+      outsideHint,
+      JSON.stringify({ lockfileHash: lockHash, entries: 123_456 }),
+      "utf8",
+    );
+    await NodeFSP.symlink(outsideHint, hintPath);
+
+    const stopHeartbeat = startSetupHeartbeat(() => undefined);
+    onTestFinished(stopHeartbeat);
+    const symlinked = launchMockChild(
+      () =>
+        runWindowsSetupWalk({
+          worktree: worktreeDir,
+          root,
+          commonDir,
+          mode: "inspect",
+          cancelPolicy: "setup",
+        }),
+      { useFakeTimers: false },
+    );
+    await vi.waitFor(() => expect(NodeChildProcess.spawn).toHaveBeenCalledOnce());
+    symlinked.stdout.write("ready\n");
+    expect(symlinked.readPayload().expectedEntries).toBeUndefined();
+    symlinked.stdout.write(`${donePayload()}\n`);
+    symlinked.close(0);
+    await expect(symlinked.result).resolves.toBeGreaterThan(0);
   });
 
   it("bounds stalled hint reads, cancellation, exhausted budget, and late hint saves cleanly", async () => {
@@ -1119,5 +1140,35 @@ describe("Windows worktree inspection", () => {
     await exhaustedSaveExpectation;
     exhaustedSave.release();
     await vi.waitFor(() => expect(NodeFS.existsSync(exhaustedSave.tempPath()!)).toBe(false));
+
+    // 7) Step deadline expiry during hint saving rejects with TimeoutError even when total budget remains.
+    vi.mocked(NodeChildProcess.spawn).mockClear();
+    stopNearEnd();
+    const stopStepBound = startSetupHeartbeat(() => undefined);
+    onTestFinished(stopStepBound);
+    const stepExpiredSave = stallWriteFile();
+    const stepExpiredChild = createMockChild({ once: true });
+    const stepExpiredWalk = runWindowsSetupWalk({
+      worktree: worktreeDir,
+      root,
+      commonDir,
+      mode: "inspect",
+      cancelPolicy: "none",
+      saveHint: true,
+    });
+    const stepExpiredExpectation = expect(stepExpiredWalk).rejects.toMatchObject({
+      name: "TimeoutError",
+      check: "scan-timeout",
+    });
+    await vi.waitFor(() => expect(NodeChildProcess.spawn).toHaveBeenCalledOnce());
+    stepExpiredChild.stdout.write("ready\n");
+    await vi.advanceTimersByTimeAsync(SETUP_STEP_LIMIT_MS - 500);
+    stepExpiredChild.stdout.write(`${donePayload({ entries: 50_000 })}\n`);
+    stepExpiredChild.close(0);
+    await stepExpiredSave.writeStarted;
+    await vi.advanceTimersByTimeAsync(500);
+    await stepExpiredExpectation;
+    stepExpiredSave.release();
+    await vi.waitFor(() => expect(NodeFS.existsSync(stepExpiredSave.tempPath()!)).toBe(false));
   });
 });

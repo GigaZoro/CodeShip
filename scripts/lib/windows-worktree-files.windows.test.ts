@@ -295,6 +295,29 @@ describe.runIf(isWindowsHost)("Windows worktree file inspection (NTFS)", () => {
       check: "ambiguous-entry-name",
       entryPath: "z.txt ",
     });
+
+    // Depth-limit refusals remain path-local in inspect mode: at depth 127, directory `a` must
+    // beat leaf `z` even though leaves are queued before subdirectories.
+    const deepRoot = await NodeFSP.mkdtemp(NodePath.join(NodeOS.tmpdir(), "windows-worktree-dep-"));
+    const deepReal = await NodeFSP.realpath(deepRoot);
+    const deepPrefix = `\\\\?\\${deepReal}`;
+    const deepParent = `${deepPrefix}\\${Array.from({ length: 127 }, () => "d").join("\\")}`;
+    onTestFinished(() => NodeFSP.rm(deepPrefix, { recursive: true, force: true }));
+    await NodeFSP.mkdir(`${deepParent}\\a`, { recursive: true });
+    await NodeFSP.writeFile(`${deepParent}\\z`, "leaf\n");
+    const expectedDeepPath = `${"d/".repeat(127)}a`;
+    for (const maxWorkers of [1, 4]) {
+      await expect(
+        checkWindowsWorktreeFiles(deepReal, {
+          privateStage: true,
+          maxWorkers,
+          hostConcurrencyNamespace: ns,
+        }),
+      ).rejects.toMatchObject({
+        check: "inspection-limit",
+        entryPath: expectedDeepPath,
+      });
+    }
   });
 
   it("enforces cross-session worker permits including empty roots, fails closed on bad permit storage, and clamps on presence overflow", async () => {

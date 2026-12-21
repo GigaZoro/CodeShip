@@ -184,10 +184,12 @@ public static class WorktreeFiles {
   sealed class Refusal : Exception {
     public readonly string Check;
     public readonly uint Bits;
+    public readonly bool HardStop;
 
-    public Refusal(string check, int code = 0, uint bits = 0) : base(check) {
+    public Refusal(string check, int code = 0, uint bits = 0, bool hardStop = false) : base(check) {
       Check = check + (code == 0 ? "" : "/" + code.ToString(CultureInfo.InvariantCulture));
       Bits = bits;
+      HardStop = hardStop;
     }
 
     public string ToJson(string entryPath) {
@@ -234,8 +236,8 @@ public static class WorktreeFiles {
     Console.Out.Flush();
   }
 
-  static void Require(bool ok, string check, int code = 0, uint bits = 0) {
-    if (!ok) throw new Refusal(check, code, bits);
+  static void Require(bool ok, string check, int code = 0, uint bits = 0, bool hardStop = false) {
+    if (!ok) throw new Refusal(check, code, bits, hardStop);
   }
 
   public static bool ShouldSampleLatencyWindow(long pendingSamples, long elapsedMs) {
@@ -333,10 +335,17 @@ public static class WorktreeFiles {
     return path.StartsWith(@"\\?\", StringComparison.Ordinal) ? path : @"\\?\" + path;
   }
 
-  static bool IsNonReparseDirectory(string dir) {
-    using (var handle = CreateFileW(ToLongPath(dir), ReadAttributes | FileListDirectory, ShareReadWrite,
+  static bool TryCheckNonReparseDirectory(string dir, out bool exists) {
+    exists = false;
+    using (var handle = CreateFileW(ToLongPath(dir), ReadAttributes, ShareReadWrite,
         IntPtr.Zero, OpenExisting, BackupSemanticsAndOpenReparse, IntPtr.Zero)) {
-      if (handle.IsInvalid) return false;
+      if (handle.IsInvalid) {
+        int err = Marshal.GetLastWin32Error();
+        if (err == 2 || err == 3) return false;
+        exists = true;
+        return false;
+      }
+      exists = true;
       var buf = new byte[8];
       if (!GetFileInformationByHandleEx(handle, FileAttributeTagInfo, buf, 8)) return false;
       uint attrs = BitConverter.ToUInt32(buf, 0);
@@ -354,16 +363,33 @@ public static class WorktreeFiles {
   static string ResolvePermitDirectory(string ns) {
     try {
       string baseDir = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
-      if (String.IsNullOrEmpty(baseDir)) baseDir = Path.GetTempPath();
       if (String.IsNullOrEmpty(baseDir)) return null;
-      string appDir = Path.GetFullPath(Path.Combine(baseDir, "CodeShip"));
-      string poolDir = Path.Combine(appDir, "worktree-walk-permits");
-      string nsDir = Path.Combine(poolDir, ns);
-      System.IO.Directory.CreateDirectory(nsDir);
-      if (!IsNonReparseDirectory(appDir) || !IsNonReparseDirectory(poolDir) || !IsNonReparseDirectory(nsDir)) {
-        return null;
+      string fullBase = Path.GetFullPath(baseDir).TrimEnd('\\', '/');
+      string rootPath = Path.GetPathRoot(fullBase);
+      if (String.IsNullOrEmpty(rootPath) || fullBase.Length < 3 || fullBase[1] != ':') return null;
+      // Validate every existing ancestor segment from the volume root downward before creating
+      // any permit descendant directory, and never fall back to per-session Temp directories.
+      string current = rootPath.TrimEnd('\\');
+      string remainder = fullBase.Substring(rootPath.Length);
+      if (remainder.Length > 0) {
+        string[] baseParts = remainder.Split(new char[] { '\\', '/' }, StringSplitOptions.RemoveEmptyEntries);
+        for (int i = 0; i < baseParts.Length; i++) {
+          current = current + "\\" + baseParts[i];
+          bool exists;
+          if (!TryCheckNonReparseDirectory(current, out exists)) return null;
+        }
       }
-      return nsDir;
+      string[] subdirs = new string[] { "CodeShip", "worktree-walk-permits", ns };
+      for (int i = 0; i < subdirs.Length; i++) {
+        current = current + "\\" + subdirs[i];
+        bool exists;
+        if (!TryCheckNonReparseDirectory(current, out exists)) {
+          if (exists) return null;
+          System.IO.Directory.CreateDirectory(current);
+          if (!TryCheckNonReparseDirectory(current, out exists)) return null;
+        }
+      }
+      return current;
     } catch {
       return null;
     }
@@ -737,7 +763,7 @@ public static class WorktreeFiles {
       bool isTypedRefusal = error is Refusal;
       var refusal = error as Refusal ?? new Refusal("native-inspection");
       string normalized = path ?? ".";
-      bool hardStop = StageId != 0 || !isTypedRefusal || refusal.Check == "inspection-limit" ||
+      bool hardStop = StageId != 0 || !isTypedRefusal || refusal.HardStop ||
         refusal.Check == "concurrency-permit" ||
         refusal.Check.StartsWith("concurrency-permit/", StringComparison.Ordinal) ||
         normalized.Length == 0 || normalized == "." || normalized == "..";
@@ -1212,7 +1238,10 @@ public static class WorktreeFiles {
       if (IsPastInspectCutoff(relative)) return;
       worker.CurrentPath = relative;
       if (!isDeferredRetry) {
-        Require(depth < MaxDepth && Interlocked.Increment(ref Count) <= MaxEntries, "inspection-limit");
+        // Depth exhaustion is path-local so inspect mode still selects the lexicographically
+        // earliest refusal; global entry exhaustion stops the walk immediately.
+        Require(depth < MaxDepth, "inspection-limit");
+        Require(Interlocked.Increment(ref Count) <= MaxEntries, "inspection-limit", 0, 0, true);
       }
       if (StageId != 0) {
         RemoveEntry(worker, workerIndex, parentDir, name, relative, expectDir, isRoot, depth, isDeferredRetry,
@@ -2077,6 +2106,11 @@ export const isWindowsWalkStopError = (error: unknown) =>
   (error.name === "TimeoutError" ||
     (error instanceof WindowsWorktreeInspectionError && error.check === "scan-aborted"));
 
+export const windowsWalkAbortError = (signal: AbortSignal) => {
+  const timeoutAbort = signal.reason instanceof Error && signal.reason.name === "TimeoutError";
+  return new WindowsWorktreeInspectionError(timeoutAbort ? "scan-timeout" : "scan-aborted");
+};
+
 const runWindowsWorktreeFiles = (
   root: string,
   options: WindowsWorktreeWalkOptions & {
@@ -2092,9 +2126,7 @@ const runWindowsWorktreeFiles = (
       return;
     }
     if (options.signal?.aborted) {
-      const timeoutAbort =
-        options.signal.reason instanceof Error && options.signal.reason.name === "TimeoutError";
-      reject(new WindowsWorktreeInspectionError(timeoutAbort ? "scan-timeout" : "scan-aborted"));
+      reject(windowsWalkAbortError(options.signal));
       return;
     }
 
@@ -2171,10 +2203,10 @@ const runWindowsWorktreeFiles = (
     };
 
     const onAbort = () => {
-      const timeoutAbort =
-        options.signal?.reason instanceof Error && options.signal.reason.name === "TimeoutError";
       fail(
-        new WindowsWorktreeInspectionError(timeoutAbort ? "scan-timeout" : "scan-aborted"),
+        options.signal
+          ? windowsWalkAbortError(options.signal)
+          : new WindowsWorktreeInspectionError("scan-aborted"),
         true,
       );
     };
@@ -2206,6 +2238,10 @@ const runWindowsWorktreeFiles = (
 
     const handleLine = (rawLine: string) => {
       const line = rawLine.endsWith("\r") ? rawLine.slice(0, -1) : rawLine;
+      if (line === "powershell-bootstrap") {
+        fail(new WindowsWorktreeInspectionError("powershell-bootstrap"), true);
+        return;
+      }
       if (!ready) {
         if (line === readyMarker) {
           ready = true;
@@ -2228,10 +2264,6 @@ const runWindowsWorktreeFiles = (
           } catch {
             fail(new WindowsWorktreeInspectionError("powershell-input"), true);
           }
-          return;
-        }
-        if (line === "powershell-bootstrap") {
-          fail(new WindowsWorktreeInspectionError("powershell-bootstrap"), true);
           return;
         }
         protocolInvalid = true;

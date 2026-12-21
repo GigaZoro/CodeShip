@@ -11,6 +11,7 @@ import {
   isWindowsWalkStopError,
   removeWindowsDependencyStage,
   WINDOWS_WALK_MAX_ENTRIES,
+  windowsWalkAbortError,
   windowsWalkBudgetMs,
   WindowsWorktreeInspectionError,
   windowsSetupHost,
@@ -215,8 +216,7 @@ export const runWindowsSetupWalk = async (params: {
         : params.cancelPolicy;
   const checkStop = () => {
     if (signal?.aborted) {
-      const timeoutAbort = signal.reason instanceof Error && signal.reason.name === "TimeoutError";
-      throw new WindowsWorktreeInspectionError(timeoutAbort ? "scan-timeout" : "scan-aborted");
+      throw windowsWalkAbortError(signal);
     }
   };
   checkStop();
@@ -280,10 +280,11 @@ export const runWindowsSetupWalk = async (params: {
     );
   }
   checkStop();
-  if (setupStepBudgetMs() <= 0) {
+  const remainingAfterSaveMs = Math.max(0, Math.floor(stepDeadlineMs - performance.now()));
+  if (remainingAfterSaveMs <= 0 || setupStepBudgetMs() <= 0) {
     throw new WindowsWorktreeInspectionError("scan-timeout");
   }
-  return Math.max(0, Math.floor(stepDeadlineMs - performance.now()));
+  return remainingAfterSaveMs;
 };
 
 const GIT_OUTPUT_LIMIT = 8 * 1024 * 1024;
@@ -763,15 +764,23 @@ export const installWorktreeDependencies = async (
     }
     await NodeFSP.rm(cwd, { recursive: true });
     setupStep("Sealing the installed dependencies");
-    const digests = await sealSetupTrees(payload, modules, setupStepSignal(), staging).catch(
-      (error) => {
-        process.stderr.write(
-          `Dependencies could not be sealed (${error instanceof Error ? error.message : String(error)}).\n`,
-        );
-        return null;
-      },
-    );
+    const sealSignal = setupStepSignal();
+    const digests = await sealSetupTrees(payload, modules, sealSignal, staging).catch((error) => {
+      if (sealSignal.aborted) {
+        throw sealSignal.reason instanceof Error ? sealSignal.reason : error;
+      }
+      if (isWindowsWalkStopError(error) || setupStepBudgetMs() <= 0) {
+        throw error;
+      }
+      process.stderr.write(
+        `Dependencies could not be sealed (${error instanceof Error ? error.message : String(error)}).\n`,
+      );
+      return null;
+    });
     if (!digests) return null;
+    if (setupStepBudgetMs() <= 0) {
+      throw new DOMException("The setup total time limit was reached.", "TimeoutError");
+    }
 
     if (
       git(worktree, "rev-parse", "--verify", "HEAD") !== head ||

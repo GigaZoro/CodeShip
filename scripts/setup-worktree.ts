@@ -1,4 +1,4 @@
-// @effect-diagnostics nodeBuiltinImport:off - runs before `vp i`, so only Node built-ins exist.
+// @effect-diagnostics nodeBuiltinImport:off globalTimers:off - runs before `vp i`, so only Node built-ins exist.
 import * as NodeChildProcess from "node:child_process";
 import * as NodeCrypto from "node:crypto";
 import * as NodeFS from "node:fs";
@@ -28,6 +28,7 @@ import {
 import {
   cancelSetupSteps,
   setupCheck,
+  setupRemainingTotalMs,
   setupStep,
   setupStepBudgetMs,
   startSetupHeartbeat,
@@ -284,6 +285,7 @@ const requireBudget = () => {
 const install = async (cwd: string) => {
   requireActive();
   requireBudget();
+  const remainingTotalMs = setupRemainingTotalMs();
   // Closed stdin and --yes keep pnpm unattended. The shell also handles Windows vp shims.
   const child = NodeChildProcess.spawn("vp i --frozen-lockfile -- --yes", {
     cwd,
@@ -292,6 +294,15 @@ const install = async (cwd: string) => {
     env: { ...process.env, T3CODE_WORKTREE_PATH: cwd },
   });
   activeInstall = child;
+  let timedOut = false;
+  const deadlineTimer =
+    remainingTotalMs === undefined
+      ? undefined
+      : setTimeout(() => {
+          timedOut = true;
+          child.kill("SIGTERM");
+        }, remainingTotalMs);
+  deadlineTimer?.unref();
   let output = "";
   for (const [source, target] of [
     [child.stdout, process.stdout],
@@ -309,8 +320,13 @@ const install = async (cwd: string) => {
       child.once("close", resolve);
     });
     requireActive();
+    if (timedOut) {
+      throw new DOMException("The setup total time limit was reached.", "TimeoutError");
+    }
+    requireBudget();
     if (status !== 0) throw new Error(output.trimEnd().split("\n").slice(-30).join("\n"));
   } finally {
+    clearTimeout(deadlineTimer);
     activeInstall = undefined;
   }
 };
@@ -542,6 +558,7 @@ const setup = async () => {
           !(await hasSetupEntry(staging));
       if (sameFiles && canReuse) {
         requireActive();
+        requireBudget();
         if (previousDone === priorProof.marker) return;
         // A run that stopped after writing the proof left no success marker.
         if (!(await hasSetupDone(doneMarker, priorProof.marker, rootDevice))) {
@@ -633,6 +650,7 @@ const setup = async () => {
     }
     warnAboutStore();
     requireActive();
+    requireBudget();
     if (!(isWindows && (await hasSetupEntry(doneMarker)))) publishDone(marker);
   } catch (error) {
     if (running && !NodeFS.lstatSync(doneMarker, { throwIfNoEntry: false })) {

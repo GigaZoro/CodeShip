@@ -5,6 +5,7 @@ import {
   SETUP_STEP_LIMIT_MS,
   SETUP_TOTAL_LIMIT_MS,
   setupCheck,
+  setupRemainingTotalMs,
   setupStep,
   setupStepBudgetMs,
   setupStepProgress,
@@ -164,21 +165,26 @@ it("streams live step progress on the shared heartbeat channel without widening 
   expect(longest).toBeLessThanOrEqual(SETUP_HEARTBEAT_MS);
 });
 
-it("derives remaining step budgets from the shared total and step limits without overrunning", () => {
+it("derives remaining step and total budgets from the shared limits without overrunning", () => {
   expect(setupStepBudgetMs()).toBe(SETUP_STEP_LIMIT_MS);
+  expect(setupRemainingTotalMs()).toBeUndefined();
   startHeartbeat();
 
   expect(setupStepBudgetMs()).toBe(SETUP_STEP_LIMIT_MS);
+  expect(setupRemainingTotalMs()).toBe(SETUP_TOTAL_LIMIT_MS);
   vi.advanceTimersByTime(SETUP_TOTAL_LIMIT_MS - 3 * 60_000);
+  expect(setupRemainingTotalMs()).toBe(3 * 60_000);
   expect(setupStepBudgetMs()).toBe(3 * 60_000);
   expect(setupStepBudgetMs(60_000)).toBe(2 * 60_000);
   vi.advanceTimersByTime(3 * 60_000);
+  expect(setupRemainingTotalMs()).toBe(0);
   expect(setupStepBudgetMs()).toBe(0);
   vi.advanceTimersByTime(60_000);
+  expect(setupRemainingTotalMs()).toBe(0);
   expect(setupStepBudgetMs()).toBe(0);
 });
 
-it("aborts setupStepSignal immediately with TimeoutError when the budget is exhausted", async () => {
+it("aborts setupStepSignal with TimeoutError for both exhausted and timed-out limits", async () => {
   vi.useFakeTimers();
   const progress = await freshProgress();
   const exhausted = progress.setupStepSignal(0);
@@ -186,6 +192,14 @@ it("aborts setupStepSignal immediately with TimeoutError when the budget is exha
   expect(exhausted.aborted).toBe(true);
   expect(exhausted.reason).toBeInstanceOf(Error);
   expect((exhausted.reason as Error).name).toBe("TimeoutError");
+
+  const timed = progress.setupStepSignal(60_000);
+  expect(timed.aborted).toBe(false);
+  vi.advanceTimersByTime(60_000);
+  expect(timed.aborted).toBe(true);
+  expect(timed.reason).toBeInstanceOf(Error);
+  expect((timed.reason as Error).name).toBe("TimeoutError");
+  expect((timed.reason as Error).message).toBe("The setup step did not finish within 1 minutes.");
 });
 
 it("aborts setupCancelSignal without duplicating step timeouts", async () => {

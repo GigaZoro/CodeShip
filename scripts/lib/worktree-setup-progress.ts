@@ -22,6 +22,15 @@ export const setupStep = (label: string) => startStep?.(label);
 export const setupStepProgress = (detail: string) => reportStepProgress?.(detail);
 
 /**
+ * Returns remaining milliseconds until the shared total setup deadline, or `undefined` when no
+ * setup heartbeat is active.
+ */
+export const setupRemainingTotalMs = () => {
+  if (setupDeadlineMs === undefined) return undefined;
+  return Math.max(0, Math.floor(setupDeadlineMs - performance.now()));
+};
+
+/**
  * Returns the remaining millisecond budget for one setup step, derived from the shared step limit
  * and, while a setup run is active, strictly bounded by the remaining total setup limit (0 once
  * exhausted).
@@ -82,7 +91,13 @@ export const setupStepSignal = (limitMs = setupStepBudgetMs()) => {
   } else {
     const minutes = Math.round((limitMs / 60_000) * 10) / 10;
     setTimeout(
-      () => step.abort(new Error(`The setup step did not finish within ${minutes} minutes.`)),
+      () =>
+        step.abort(
+          new DOMException(
+            `The setup step did not finish within ${minutes} minutes.`,
+            "TimeoutError",
+          ),
+        ),
       limitMs,
     ).unref();
   }
