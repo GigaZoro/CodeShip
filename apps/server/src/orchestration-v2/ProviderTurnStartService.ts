@@ -2302,9 +2302,10 @@ export const layer: Layer.Layer<
             current.demandId === undefined ||
             current.demandId === originalDemandId("message", thread.id, message.id));
         const followUpAt = isPersonMessage ? DateTime.toEpochMillis(message.createdAt) : undefined;
-        // A person releasing a failure-held queue also explicitly asked to retry recovery.
-        const explicitRetry =
-          followUpAt !== undefined || current.queueReleasedForFailure !== undefined;
+        // A queued message may predate the failure. Only its release can acknowledge that failure.
+        const explicitRetry = current.queueReleasedForFailure
+          ? current.queueReleasedForFailure.releasedBy === "client"
+          : isPersonMessage;
         const failRecovery = Effect.fn("ProviderTurnStartService.failRecovery")(function* (
           error:
             | WorktreeRecreateNoBaseError

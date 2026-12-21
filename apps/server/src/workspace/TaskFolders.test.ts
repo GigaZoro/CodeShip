@@ -1026,6 +1026,30 @@ it.live("gives every repository one branch name when one of them already has it"
   ),
 );
 
+it.live.each([
+  { reserved: "TOPIC", expected: "topic-child-2" },
+  { reserved: "Topic/Child/next", expected: "topic/child-2" },
+  { reserved: "topic/sibling", expected: "topic/child" },
+])("honors the reserved branch hierarchy for $reserved", ({ reserved, expected }) =>
+  withState((state) =>
+    Effect.gen(function* () {
+      const { path, tmp, run, repository } = yield* fixture;
+      state.workspaceRoot = path.join(tmp, "shop");
+      state.trackedFolders = tracked(yield* repository("shop/api"), yield* repository("shop/web"));
+      const { taskFolder, branch } = yield* create("temporary");
+      yield* (yield* TaskFolders.TaskFolders).renameBranch({
+        root: taskFolder.root,
+        oldBranch: branch,
+        newBranch: "topic/child",
+        avoidBranches: [reserved, "TOPIC-child/held"],
+      });
+      for (const repo of taskFolder.repositories) {
+        assert.equal(yield* run(repo.worktreePath, "symbolic-ref", "--short", "HEAD"), expected);
+      }
+    }),
+  ),
+);
+
 it.live("removes what it created when one repository fails", () =>
   withState((state) =>
     Effect.gen(function* () {

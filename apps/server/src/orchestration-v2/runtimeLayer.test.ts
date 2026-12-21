@@ -18842,6 +18842,17 @@ it.layer(layerTest)("usage-limit recovery", (it) => {
           yield* SubscriptionRef.set(drain, { holders: 1, peopleHolders: 1, admitting: 0 });
           yield* orchestrator.dispatch({
             type: "queue.resume",
+            commandId: CommandId.make("tool-limit-release:mcp-release"),
+            threadId,
+            respectRepoCapHold: true,
+          });
+          const agentRelease = (yield* orchestrator.getThreadProjection(threadId)).runs[1];
+          assert.deepInclude(agentRelease?.queueReleasedForFailure, {
+            runId: source.id,
+            releasedBy: "mcp",
+          });
+          yield* orchestrator.dispatch({
+            type: "queue.resume",
             commandId: CommandId.make("tool-limit-release:user-release"),
             threadId,
           });
@@ -18850,7 +18861,10 @@ it.layer(layerTest)("usage-limit recovery", (it) => {
           assert.equal(released?.status, "queued");
           assert.isFalse(released?.queueHeld);
           assert.isTrue(released?.queueHeldByUpdateDrain);
-          assert.equal(released?.queueReleasedForFailure?.runId, source.id);
+          assert.deepInclude(released?.queueReleasedForFailure, {
+            runId: source.id,
+            releasedBy: "client",
+          });
 
           yield* orchestrator.dispatch({
             type: "message.dispatch",

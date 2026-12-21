@@ -44,7 +44,11 @@ import * as Stream from "effect/Stream";
 import { ChildProcess, ChildProcessSpawner } from "effect/process";
 
 import { splitsSurrogatePair } from "@t3tools/shared/assistantCitations";
-import { dedupeRemoteBranchesWithLocalMatches, gitOutputLine } from "@t3tools/shared/git";
+import {
+  availableWorktreeBranch,
+  dedupeRemoteBranchesWithLocalMatches,
+  gitOutputLine,
+} from "@t3tools/shared/git";
 import { summarizeChangedFiles } from "@t3tools/shared/changedFileKind";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import { compactTraceAttributes } from "@t3tools/shared/observability";
@@ -637,6 +641,10 @@ const GIT_FAILURE_REASON_PATTERNS: ReadonlyArray<readonly [RegExp, GitCommandFai
   [GIT_DISK_FULL, "disk_full"],
   [/would clobber existing tag/i, "tag_would_be_clobbered"],
   [/is already (?:used by worktree at|checked out at)/i, "branch_checked_out_in_worktree"],
+  [
+    /^fatal: refusing to fetch into branch '[^\n]+' checked out at /im,
+    "branch_checked_out_in_worktree",
+  ],
   [/a branch named .+ already exists/i, "branch_already_exists"],
   // A ref cannot nest under an existing ref, nor contain one.
   [/'refs\/[^'\n]+' exists; cannot create 'refs\//i, "ref_name_conflict"],
@@ -2244,11 +2252,9 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
   ) =>
     new GitCommandError({
       ...gitCommandContext(input),
+      ...gitFailureFacts(result),
       detail: remoteFailureDetail(result.stderr) ?? input.fallbackErrorDetail,
       diagnostics: result.diagnostics,
-      ...(result.exitCode === null ? {} : { exitCode: result.exitCode }),
-      stdoutLength: result.stdout.length,
-      stderrLength: result.stderr.length,
     });
 
   const executeRemote: GitVcsDriver.GitVcsDriver["Service"]["executeRemote"] = (input) =>
@@ -2371,51 +2377,20 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
       ["for-each-ref", "--format=%(refname:strip=2)", "refs/heads/"],
       { maxOutputBytes: 16 * 1024 * 1024 },
     );
-    // Reserve case variants too: loose refs can live on case-insensitive filesystems.
-    const branches = new Set(
-      stdout
-        .split("\n")
-        .filter(Boolean)
-        .map((name) => name.toLowerCase()),
+    const branch = availableWorktreeBranch(
+      requestedBranch,
+      stdout.split("\n").concat(avoidBranches ?? []),
+      { first: 1, last: 100, flattenParent: true },
     );
-    // A branch nested under a name (`t3-fix/child`) blocks it as surely as one with the name.
-    const blockedNames = new Set(branches);
-    for (const branch of branches) {
-      const segments = branch.split("/");
-      for (let index = 1; index < segments.length; index += 1) {
-        blockedNames.add(segments.slice(0, index).join("/"));
-      }
-    }
-    if (avoidBranches !== undefined) {
-      for (const avoided of avoidBranches) {
-        const normalized = avoided.trim().toLowerCase();
-        if (normalized.length === 0) continue;
-        blockedNames.add(normalized);
-        const avoidedSegments = normalized.split("/");
-        for (let index = 1; index < avoidedSegments.length; index += 1) {
-          blockedNames.add(avoidedSegments.slice(0, index).join("/"));
-        }
-      }
-    }
-    // An ancestor ref blocks every suffix beneath it, so flatten to a sibling.
-    const segments = requestedBranch.split("/");
-    const blockedByParent = segments.some(
-      (_, index) => index > 0 && branches.has(segments.slice(0, index).join("/").toLowerCase()),
-    );
-    const desiredBranch = blockedByParent ? segments.join("-") : requestedBranch;
-    if (!blockedNames.has(desiredBranch.toLowerCase())) return desiredBranch;
-    for (let suffix = 1; suffix <= 100; suffix += 1) {
-      const candidate = `${desiredBranch}-${suffix}`;
-      if (!blockedNames.has(candidate.toLowerCase())) return candidate;
-    }
+    if (branch !== null) return branch;
 
     return yield* new GitCommandError({
       ...gitCommandContext({
         operation: "GitVcsDriver.renameBranch",
         cwd,
-        args: ["branch", "-m", "--", desiredBranch],
+        args: ["branch", "-m", "--", requestedBranch],
       }),
-      detail: `Could not find an available branch name for '${desiredBranch}'.`,
+      detail: `Could not find an available branch name for '${requestedBranch}'.`,
     });
   });
 

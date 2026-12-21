@@ -692,6 +692,7 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("GitWorkflowServi
         );
         assert.deepEqual(created, ["rebased", "archived", "forgotten", "moved"]);
         assert.include(refused.message, "another worktree");
+        assert.propertyVal(refused, "reason", "branch_checked_out_in_worktree");
       }).pipe(
         Effect.provide(
           GitWorkflowService.layer.pipe(

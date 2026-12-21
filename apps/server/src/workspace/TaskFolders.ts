@@ -28,7 +28,11 @@ import {
   type WorktreeLayoutCommandKind,
 } from "@t3tools/contracts/workspaceFolders";
 import { resolveProjectSettings } from "@t3tools/shared/projectSettings";
-import { flattenTemporaryWorktreeBranchName, isTemporaryWorktreeBranch } from "@t3tools/shared/git";
+import {
+  availableWorktreeBranch,
+  flattenTemporaryWorktreeBranchName,
+  isTemporaryWorktreeBranch,
+} from "@t3tools/shared/git";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import { windowsSystem32Path } from "@t3tools/shared/windowsSystem";
 import * as KeyedLock from "@t3tools/shared/KeyedLock";
@@ -686,34 +690,24 @@ const make = Effect.gen(function* () {
     Effect.forEach(cwds, (cwd) => git.listLocalBranchNames(cwd), {
       concurrency: REPOSITORY_CONCURRENCY,
     });
-  // Git stores branches as files, so a name also collides with one it nests under or contains.
-  const collides = (existing: string, candidate: string) =>
-    existing === candidate ||
-    existing.startsWith(`${candidate}/`) ||
-    candidate.startsWith(`${existing}/`);
-
   const freeBranchName = (
-    operation: TaskFolderError["operation"],
     branch: string,
     names: ReadonlyArray<ReadonlyArray<string>>,
-    avoidBranches?: ReadonlyArray<string>,
+    rename?: { readonly avoidBranches?: ReadonlyArray<string> },
   ) => {
-    const avoided = new Set(
-      (avoidBranches ?? [])
-        .map((name) => name.trim().toLowerCase())
-        .filter((name) => name.length > 0),
+    const candidate = availableWorktreeBranch(
+      branch,
+      names.flat().concat(rename?.avoidBranches ?? []),
+      {
+        first: 2,
+        last: BRANCH_NAME_ATTEMPTS,
+        flattenParent: rename !== undefined,
+      },
     );
-    for (let attempt = 1; attempt <= BRANCH_NAME_ATTEMPTS; attempt++) {
-      const candidate = attempt === 1 ? branch : `${branch}-${attempt}`;
-      if (
-        !avoided.has(candidate.toLowerCase()) &&
-        !names.some((list) => list.some((existing) => collides(existing, candidate)))
-      )
-        return Effect.succeed(candidate);
-    }
+    if (candidate !== null) return Effect.succeed(candidate);
     return Effect.fail(
       new TaskFolderError({
-        operation,
+        operation: "create",
         detail: `No branch name based on "${branch}" is free in every repository.`,
       }),
     );
@@ -1169,14 +1163,17 @@ const make = Effect.gen(function* () {
     const requested =
       isTemporaryWorktreeBranch(input.branch) &&
       [...names, projectNames].some((list) =>
-        list.some((existing) => input.branch.startsWith(`${existing}/`)),
+        list.some((existing) =>
+          input.branch.toLowerCase().startsWith(`${existing.toLowerCase()}/`),
+        ),
       )
         ? flattenTemporaryWorktreeBranchName(input.branch)
         : input.branch;
     // A name the project folder already has is Git's to refuse, as for a single worktree.
-    const branch = projectNames.some((existing) => collides(existing, requested))
-      ? requested
-      : yield* freeBranchName("create", requested, [...names, projectNames]);
+    const branch =
+      availableWorktreeBranch(requested, projectNames) === null
+        ? requested
+        : yield* freeBranchName(requested, [...names, projectNames]);
     const root = yield* allocateRoot(taskPlan, branch);
     const empty: TaskFolder = {
       root,
@@ -1653,12 +1650,11 @@ const make = Effect.gen(function* () {
       input.exactName === true
         ? input.newBranch
         : yield* freeBranchName(
-            "create",
             input.newBranch,
             (yield* branchNames(cwds).pipe(Effect.mapError(renameFailed))).map((list) =>
               list.filter((existing) => existing !== input.oldBranch),
             ),
-            input.avoidBranches,
+            input,
           );
     const renamed: string[] = [];
     yield* Effect.forEach(

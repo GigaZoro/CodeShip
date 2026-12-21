@@ -132,6 +132,36 @@ export function isTemporaryWorktreeBranch(refName: string): boolean {
   return TEMP_WORKTREE_BRANCH_PATTERN.test(refName.trim().toLowerCase());
 }
 
+/** A loose Git ref occupies a file, so neither its parents nor its descendants can be refs. */
+export function availableWorktreeBranch(
+  requested: string,
+  occupied: ReadonlyArray<string>,
+  suffixes?: { first: number; last: number; flattenParent: boolean },
+): string | null {
+  const target = requested.toLowerCase();
+  const blocked = new Set<string>();
+  let base = requested;
+  for (const ref of occupied) {
+    const name = ref.trim().toLowerCase();
+    if (!name) continue;
+    if (target.startsWith(`${name}/`)) {
+      if (!suffixes?.flattenParent) return null;
+      base = requested.replaceAll("/", "-");
+    }
+    blocked.add(name);
+    for (let slash = name.indexOf("/"); slash !== -1; slash = name.indexOf("/", slash + 1)) {
+      blocked.add(name.slice(0, slash));
+    }
+  }
+  if (!blocked.has(base.toLowerCase())) return base;
+  if (!suffixes) return null;
+  for (let suffix = suffixes.first; suffix <= suffixes.last; suffix++) {
+    const candidate = `${base}-${suffix}`;
+    if (!blocked.has(candidate.toLowerCase())) return candidate;
+  }
+  return null;
+}
+
 const stripGitSuffix = (path: string) => path.replace(/\.git$/i, "");
 
 function canonicalPathSegment(segment: string): string {

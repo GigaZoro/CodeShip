@@ -6276,6 +6276,73 @@ it.effect(
   },
 );
 
+it.effect.each([
+  { mode: "static", reserved: null },
+  { mode: "custom", reserved: "TOPIC/Child" },
+  { mode: "custom", reserved: "TOPIC" },
+  { mode: "custom", reserved: "topic/child/held" },
+] as const)(
+  "keeps the temporary branch when $mode ownership is unavailable or conflicts with $reserved",
+  ({ mode, reserved }) => {
+    const harness = makeHarness({
+      serverSettings: { branchNamingMode: mode },
+      generateBranchName: () => Effect.succeed({ branch: "topic/child" }),
+    });
+    return Effect.gen(function* () {
+      const launches = yield* ThreadLaunch.ThreadLaunchService;
+      const threads = yield* ThreadManagement.ThreadManagementService;
+      const tracker = yield* WorktreeSetupTracker.WorktreeSetupTracker;
+      const threadId = ThreadId.make("thread:reservation");
+      if (reserved !== null) {
+        yield* threads.dispatch({
+          type: "thread.create",
+          commandId: CommandId.make("launch:reserved-owner"),
+          threadId: ThreadId.make("thread:reserved-owner"),
+          projectId,
+          title: "Owner",
+          modelSelection,
+          runtimeMode: "full-access",
+          interactionMode: "default",
+          branch: reserved,
+          worktreePath: "/repo-worktrees/owner",
+          createdBy: "user",
+          creationSource: "web",
+        });
+      }
+      using snapshot = vi.spyOn(threads, "getShellSnapshot");
+      if (reserved === null) {
+        snapshot.mockReturnValueOnce(
+          Effect.fail(new Orchestrator.OrchestratorProjectionError({ threadId })),
+        );
+      }
+      yield* launches.launch(
+        launchInput({
+          command: "launch:reservation",
+          thread: threadId,
+          message: "Start",
+          workspace: { type: "worktree", baseRef: "main" },
+        }),
+      );
+      yield* tracker.stream(threadId).pipe(
+        Stream.filter((entry) => entry?.phase === "done"),
+        Stream.runHead,
+      );
+      const projection = yield* threads.getThreadProjection(threadId);
+      assert.equal(harness.renameBranch.mock.calls.length, 0);
+      assert.deepInclude(snapshot.mock.calls[0]?.[0], {
+        projectId,
+        location: "active",
+        unsettledOnly: true,
+      });
+      const notice = projection.turnItems.find((item) => item.type === "system_notice");
+      assert.include(
+        notice?.type === "system_notice" ? notice.message : "",
+        `stays ${projection.thread.branch}.`,
+      );
+    }).pipe(Effect.provide(harness.layer));
+  },
+);
+
 it.effect(
   "passes unsettled same-project threads' branches as avoidBranches when renaming a generated branch",
   () => {

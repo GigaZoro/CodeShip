@@ -326,7 +326,7 @@ function makeLocalCommandHarness(input: {
   readonly creationSource?: "web" | "mobile" | "mcp" | "server";
   readonly idleCompaction?: "beforeCacheExpires" | "onReturn";
   readonly demandId?: string;
-  readonly queueReleasedForFailure?: boolean;
+  readonly queueReleasedForFailure?: "client" | "mcp" | "unknown";
   readonly scheduledTaskId?: ScheduledTaskId;
   readonly logoutFailure?: string;
   readonly openFailure?: unknown;
@@ -430,6 +430,9 @@ function makeLocalCommandHarness(input: {
           queueReleasedForFailure: {
             runId: RunId.make("failed-run"),
             completedAtMs: DateTime.toEpochMillis(now),
+            ...(input.queueReleasedForFailure === "unknown"
+              ? {}
+              : { releasedBy: input.queueReleasedForFailure }),
           },
         }
       : {}),
@@ -4628,17 +4631,16 @@ effectIt.effect(
         realGuard: true,
       });
       initial.tryHandlePromptCommand.mockReturnValue(Effect.succeed(false));
-      initial.createWorktree.mockImplementation(() =>
-        Effect.fail(
-          new GitCommandError({
-            operation: "GitVcsDriver.createWorktree",
-            command: "git worktree add",
-            cwd: workspaceRoot,
-            detail: "git worktree add failed (branch_checked_out_in_worktree) Exit code 128.",
-            reason: "branch_checked_out_in_worktree",
-          }),
-        ),
+      const branchInUse = Effect.fail(
+        new GitCommandError({
+          operation: "GitVcsDriver.createWorktree",
+          command: "git worktree add",
+          cwd: workspaceRoot,
+          detail: "git worktree add failed (branch_checked_out_in_worktree) Exit code 128.",
+          reason: "branch_checked_out_in_worktree",
+        }),
       );
+      initial.createWorktree.mockReturnValue(branchInUse);
 
       yield* initial.startWithRetry;
 
@@ -4669,6 +4671,7 @@ effectIt.effect(
         realGuard: true,
       });
       backgroundCompact.tryHandlePromptCommand.mockReturnValue(Effect.succeed(false));
+      backgroundCompact.createWorktree.mockReturnValue(branchInUse);
       yield* backgroundCompact.startWithRetry;
       expect(backgroundCompact.createWorktree).not.toHaveBeenCalled();
       expect(backgroundCompact.projection().turnItems).toMatchObject([
@@ -4681,28 +4684,36 @@ effectIt.effect(
         },
       ]);
 
-      // A human releasing a failure-held queued run also bypasses circuit_open.
+      for (const releasedBy of ["mcp", "unknown"] as const) {
+        const unattended = makeLocalCommandHarness({
+          text: "Continue",
+          createdBy: "agent",
+          queueReleasedForFailure: releasedBy,
+          worktreesDir,
+          worktreePath,
+          workspaceRoot,
+          fileSystem,
+          realGuard: true,
+        });
+        unattended.createWorktree.mockReturnValue(branchInUse);
+        yield* unattended.startWithRetry;
+        expect(unattended.createWorktree).not.toHaveBeenCalled();
+        expect(unattended.projection().turnItems).toMatchObject([
+          { type: "error", failure: { code: "workspace_missing:circuit_open" } },
+        ]);
+      }
+
       const resumedQueued = makeLocalCommandHarness({
         text: "Continue",
         createdBy: "agent",
-        queueReleasedForFailure: true,
+        queueReleasedForFailure: "client",
         worktreesDir,
         worktreePath,
         workspaceRoot,
         fileSystem,
         realGuard: true,
       });
-      resumedQueued.createWorktree.mockImplementation(() =>
-        Effect.fail(
-          new GitCommandError({
-            operation: "GitVcsDriver.createWorktree",
-            command: "git worktree add",
-            cwd: workspaceRoot,
-            detail: "git worktree add failed (branch_checked_out_in_worktree) Exit code 128.",
-            reason: "branch_checked_out_in_worktree",
-          }),
-        ),
-      );
+      resumedQueued.createWorktree.mockReturnValue(branchInUse);
       yield* resumedQueued.startWithRetry;
       expect(resumedQueued.createWorktree).toHaveBeenCalledTimes(1);
       expect(resumedQueued.projection().turnItems).toMatchObject([
@@ -4740,17 +4751,7 @@ effectIt.effect(
           realGuard: true,
         });
         humanOnReturn.tryHandlePromptCommand.mockReturnValue(Effect.succeed(false));
-        humanOnReturn.createWorktree.mockImplementation(() =>
-          Effect.fail(
-            new GitCommandError({
-              operation: "GitVcsDriver.createWorktree",
-              command: "git worktree add",
-              cwd: workspaceRoot,
-              detail: "git worktree add failed (branch_checked_out_in_worktree) Exit code 128.",
-              reason: "branch_checked_out_in_worktree",
-            }),
-          ),
-        );
+        humanOnReturn.createWorktree.mockReturnValue(branchInUse);
         yield* humanOnReturn.startWithRetry;
         expect(humanOnReturn.createWorktree).toHaveBeenCalledTimes(1);
         expect(humanOnReturn.projection().turnItems).toMatchObject([

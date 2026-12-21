@@ -102,15 +102,17 @@ const makeWorkspaceGuard = Effect.gen(function* () {
           Effect.map((key) => {
             if (value === null) memoryBreakers.delete(key);
             else memoryBreakers.set(key, value);
+            return true;
           }),
         )
-      : ownershipStore
-          .writeRecoveryBreaker(worktreePath, value)
-          .pipe(
-            Effect.catch((cause) =>
-              Effect.logWarning("failed to persist the workspace recovery breaker", { cause }),
+      : ownershipStore.writeRecoveryBreaker(worktreePath, value).pipe(
+          Effect.as(true),
+          Effect.catch((cause) =>
+            Effect.logWarning("failed to persist the workspace recovery breaker", { cause }).pipe(
+              Effect.as(false),
             ),
-          );
+          ),
+        );
   const recordHead = Effect.fn("WorkspaceGuard.recordHead")(function* (
     thread: WorktreeThread,
     worktreePath: string,
@@ -205,9 +207,9 @@ const makeWorkspaceGuard = Effect.gen(function* () {
           (cause) => !isWorkspaceGitTimeout(cause) && !isWorkspaceDiskFull(cause),
           (cause) =>
             writeBreaker(worktreePath, epoch).pipe(
-              Effect.andThen(
+              Effect.flatMap((written) =>
                 Effect.fail(
-                  isWorktreeRecreateError(cause) && !cause.breakerTripped
+                  written && isWorktreeRecreateError(cause) && !cause.breakerTripped
                     ? new WorktreeRecreateError({
                         worktreePath: cause.worktreePath,
                         branch: cause.branch,

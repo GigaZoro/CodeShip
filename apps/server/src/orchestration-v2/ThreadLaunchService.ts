@@ -62,6 +62,7 @@ import * as Schema from "effect/Schema";
 import * as Scope from "effect/Scope";
 import * as Stream from "effect/Stream";
 import {
+  availableWorktreeBranch,
   buildTemporaryWorktreeBranchName,
   flattenTemporaryWorktreeBranchName,
   formatGeneratedBranchName,
@@ -1302,31 +1303,29 @@ const make = Effect.gen(function* () {
             Effect.gen(function* () {
               // Avoid reusing a branch name still owned by another unsettled thread whose local
               // branch was deleted, or later recovery collides with this checkout.
-              const avoidBranches = exactName
-                ? []
-                : yield* threads
-                    .getShellSnapshot({ projectId: input.projectId, location: "active" })
-                    .pipe(
-                      Effect.map((snapshot) =>
-                        snapshot.threads
-                          .filter(
-                            (candidate) =>
-                              candidate.id !== threadId &&
-                              candidate.worktreePath !== worktreeCwd &&
-                              candidate.branch !== null &&
-                              candidate.branch !== oldBranch &&
-                              candidate.settledAt === null &&
-                              candidate.settledOverride !== "settled",
-                          )
-                          .map((candidate) => candidate.branch!),
-                      ),
-                      Effect.orElseSucceed((): ReadonlyArray<string> => []),
-                    );
+              const snapshot = yield* threads.getShellSnapshot({
+                projectId: input.projectId,
+                location: "active",
+                unsettledOnly: true,
+              });
+              const avoidBranches = snapshot.threads.flatMap((candidate) =>
+                candidate.id !== threadId &&
+                candidate.worktreePath !== worktreeCwd &&
+                candidate.branch !== null
+                  ? [candidate.branch]
+                  : [],
+              );
+              if (exactName && availableWorktreeBranch(newBranch, avoidBranches) === null) {
+                return yield* new TextGenerationError({
+                  operation: "generateBranchName",
+                  detail: "The custom branch name conflicts with another active thread's branch.",
+                });
+              }
               const renameInput = {
                 oldBranch,
                 newBranch,
                 ...(exactName ? { exactName: true } : {}),
-                ...(avoidBranches.length > 0 ? { avoidBranches } : {}),
+                ...(!exactName && avoidBranches.length > 0 ? { avoidBranches } : {}),
               };
               // A cancel must see the renamed branch, or its cleanup deletes the old name.
               return yield* Effect.uninterruptible(

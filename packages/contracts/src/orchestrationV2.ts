@@ -1237,7 +1237,12 @@ export const OrchestrationV2Run = Schema.Struct({
   queueWaitingForQuota: Schema.optional(Schema.Boolean),
   /** A manual release survives quota retries and restarts until a new attempt or failure. */
   queueReleasedForFailure: Schema.optional(
-    Schema.Struct({ runId: RunId, completedAtMs: Schema.NullOr(NonNegativeInt) }),
+    Schema.Struct({
+      runId: RunId,
+      completedAtMs: Schema.NullOr(NonNegativeInt),
+      /** Older acknowledgements do not establish who requested recovery. */
+      releasedBy: Schema.optional(Schema.Literals(["client", "mcp"])),
+    }),
   ),
   /** This queued selection needs a matching Auto decision before it can start. */
   queueNeedsAutoRoute: Schema.optional(Schema.Literal(true)),

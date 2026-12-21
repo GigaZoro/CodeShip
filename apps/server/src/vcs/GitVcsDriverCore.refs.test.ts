@@ -226,6 +226,25 @@ it.layer(layerTest)("Git references and remote configuration", (it) => {
       }),
   );
 
+  it.effect.each([
+    { reserved: "TOPIC", expected: "topic-child-1" },
+    { reserved: "Topic/Child/next", expected: "topic/child-1" },
+    { reserved: "topic/sibling", expected: "topic/child" },
+  ])("honors the reserved branch hierarchy for $reserved", ({ reserved, expected }) =>
+    Effect.gen(function* () {
+      const cwd = yield* makeTmpDir();
+      const { initialBranch } = yield* initRepoWithCommit(cwd);
+      const driver = yield* GitVcsDriver.GitVcsDriver;
+      yield* driver.renameBranch({
+        cwd,
+        oldBranch: initialBranch,
+        newBranch: "topic/child",
+        avoidBranches: [reserved, "TOPIC-child/held"],
+      });
+      assert.equal(yield* git(cwd, ["branch", "--show-current"]), expected);
+    }),
+  );
+
   it.effect("refuses exhausted automatic suffixes without changing existing branches", () =>
     Effect.gen(function* () {
       const cwd = yield* makeTmpDir();

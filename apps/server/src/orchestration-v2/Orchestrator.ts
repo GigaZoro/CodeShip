@@ -1830,12 +1830,13 @@ function releasedForFailure(
   );
 }
 
-// Stop can replace a failure hold. A person's release acknowledges the latest
+// Stop can replace a failure hold. A release acknowledges the latest
 // failure even then, but never a later failure of the same retried run.
-function releaseQueueByUser(
+function releaseQueue(
   run: OrchestrationV2Run,
   latest: OrchestrationV2Run | null | undefined,
   draining: boolean,
+  releasedBy: "client" | "mcp",
 ): OrchestrationV2Run {
   return {
     ...withQueueHold(run, false),
@@ -1844,6 +1845,7 @@ function releaseQueueByUser(
           queueReleasedForFailure: {
             runId: latest.id,
             completedAtMs: latest.completedAt?.epochMilliseconds ?? null,
+            releasedBy,
           },
         }
       : {}),
@@ -12175,7 +12177,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         runId: held.id,
         providerInstanceId: held.providerInstanceId,
         occurredAt: nowForQueue,
-        payload: releaseQueueByUser(held, latestRun, updateDraining),
+        payload: releaseQueue(held, latestRun, updateDraining, "client"),
       });
     }
     if (shouldQueue) {
@@ -12475,7 +12477,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             occurredAt: now,
             payload: {
               ...(heldRunsToRelease.includes(queued)
-                ? releaseQueueByUser(queued, latestRun, updateDraining)
+                ? releaseQueue(queued, latestRun, updateDraining, "client")
                 : queued),
               queuePosition: (queued.queuePosition ?? queued.ordinal) + 1,
             },
@@ -22423,8 +22425,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         const queued = projection.runs.filter((run) => run.status === "queued");
         const drainState = yield* getDrainStateRef(updateDrain);
         const draining = drainHoldsStart(drainState, "automatic");
-        // Resuming the queue or Send now is a start asked for by hand; during an update drain,
-        // release manual holds, keep runs whose author the drain blocks held, and skip reviving cut runs.
+        // Only the MCP paths for Resume and Send now must respect an existing repo-cap hold.
+        const releasedBy = command.respectRepoCapHold === true ? "mcp" : "client";
+        // A drain blocks reviving cut runs, but each queued message keeps its own author's drain policy.
         const revived = draining
           ? false
           : yield* reviveLatestRestartCutRun(
@@ -22432,8 +22435,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
               {
                 runs: projection.runs,
                 waitsForMemory: false,
-                // An agent resumes the queue through MCP; the person through the client.
-                askedByPerson: command.respectRepoCapHold !== true,
+                askedByPerson: releasedBy === "client",
               },
               events,
               effects,
@@ -22454,10 +22456,11 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             (candidate) => candidate.id === run.userMessageId,
           );
           const author = message === undefined ? "automatic" : drainStartedBy(message);
-          const unheld = releaseQueueByUser(
+          const unheld = releaseQueue(
             run,
             latestFailure,
             drainHoldsStart(drainState, author),
+            releasedBy,
           );
           yield* emit(
             events,

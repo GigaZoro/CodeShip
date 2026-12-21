@@ -1,5 +1,6 @@
 import type { ProjectId } from "@t3tools/contracts/baseSchemas";
 import type { TaskFolder } from "@t3tools/contracts/workspaceFolders";
+import { gitOutputLine } from "@t3tools/shared/git";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as FileSystem from "effect/FileSystem";
@@ -60,11 +61,10 @@ export const makeWorktreeRecovery = Effect.gen(function* () {
     );
   const gitOrFail = (cwd: string, args: ReadonlyArray<string>) => runGit(cwd, args, false);
   // A missing worktree under a symlinked parent still matches Git's resolved entry.
-  const canonical = (target: string) => canonicalize(fileSystem, path, path.resolve(target));
-  const samePath = Effect.fn("WorkspaceGuard.samePath")(function* (left: string, right: string) {
-    const [a, b] = [yield* canonical(left), yield* canonical(right)];
-    return path.sep === "\\" ? a.toLowerCase() === b.toLowerCase() : a === b;
-  });
+  const canonical = (target: string) =>
+    canonicalize(fileSystem, path, path.resolve(target)).pipe(
+      Effect.map((resolved) => (path.sep === "\\" ? resolved.toLowerCase() : resolved)),
+    );
 
   const probeGit = (cwd: string, args: ReadonlyArray<string>, allowNonZeroExit: boolean) =>
     readGit(cwd, args, allowNonZeroExit).pipe(
@@ -73,7 +73,9 @@ export const makeWorktreeRecovery = Effect.gen(function* () {
       ),
     );
   const readLayout = (cwd: string, args: ReadonlyArray<string>) =>
-    probeGit(cwd, args, false).pipe(Effect.map((result) => result?.stdout.trim() ?? null));
+    probeGit(cwd, args, false).pipe(
+      Effect.map((result) => (result === null ? null : gitOutputLine(result.stdout))),
+    );
   const commonDirOf = (cwd: string) =>
     readLayout(cwd, ["rev-parse", "--path-format=absolute", "--git-common-dir"]);
 
@@ -108,7 +110,7 @@ export const makeWorktreeRecovery = Effect.gen(function* () {
     // An unborn HEAD fails the HEAD lookups; the layout lines still decide liveness.
     const layout =
       result.exitCode === 0
-        ? result.stdout
+        ? gitOutputLine(result.stdout)
         : yield* readLayout(worktreePath, [
             "rev-parse",
             "--path-format=absolute",
@@ -117,11 +119,28 @@ export const makeWorktreeRecovery = Effect.gen(function* () {
           ]);
     if (layout === null) return null;
     const lines = layout.split(/\r?\n/);
-    const [topLevel, commonDir, headLine, symbolic] = lines.map((line) => line.trim());
+    const symbolic = result.exitCode === 0 && lines.length >= 4 ? lines.pop() : undefined;
+    const headLine = result.exitCode === 0 && lines.length >= 3 ? lines.pop() : undefined;
+    // rev-parse has no NUL mode. Ask separately only when a path spans multiple lines.
+    const [topLevel, commonDir] =
+      lines.length > 2
+        ? [
+            yield* readLayout(worktreePath, [
+              "rev-parse",
+              "--path-format=absolute",
+              "--show-toplevel",
+            ]),
+            yield* commonDirOf(worktreePath),
+          ]
+        : lines;
     if (!topLevel || !commonDir) return null;
-    if (!(yield* samePath(topLevel, worktreePath))) return null;
+    if ((yield* canonical(topLevel)) !== (yield* canonical(worktreePath))) return null;
     const expectedCommonDir = yield* commonDirOf(expectedRepoRoot);
-    if (expectedCommonDir === null || !(yield* samePath(commonDir, expectedCommonDir))) return null;
+    if (
+      expectedCommonDir === null ||
+      (yield* canonical(commonDir)) !== (yield* canonical(expectedCommonDir))
+    )
+      return null;
     const headSha = headLine && gitObjectIdPattern.test(headLine) ? headLine : null;
     return {
       headSha,
@@ -188,27 +207,27 @@ export const makeWorktreeRecovery = Effect.gen(function* () {
 
   const inspectRegisteredWorktrees = Effect.fn("WorkspaceGuard.inspectRegisteredWorktrees")(
     function* (cwd: string, worktreePath: string, branch: string | null) {
-      const listed = yield* readGit(cwd, ["worktree", "list", "--porcelain"]);
-      if (listed.exitCode !== 0) return { lock: null, branchCheckedOutElsewhere: false };
+      const args = ["worktree", "list", "--porcelain"];
+      const withNul = yield* readGit(cwd, [...args, "-z"]);
+      // Git before 2.36 rejects -z with a usage error.
+      const legacy = withNul.exitCode === 129 ? yield* readGit(cwd, args) : null;
+      if ((legacy ?? withNul).exitCode !== 0)
+        return { lock: null, branchCheckedOutElsewhere: false };
+      const records = legacy === null ? withNul.stdout : legacy.stdout.replace(/\r?\n/g, "\0");
       let lock: { readonly entry: string; readonly reason: string } | null = null;
       let branchCheckedOutElsewhere = false;
-      const targetBranchRef = branch === null ? null : `refs/heads/${branch}`;
-      for (const block of listed.stdout.split(/\r?\n\r?\n/)) {
-        const lines = block.split(/\r?\n/);
-        const entry = lines.find((line) => line.startsWith("worktree "))?.slice("worktree ".length);
-        if (entry === undefined) continue;
-        if (yield* samePath(entry, worktreePath)) {
-          const locked = lines.find((line) => line === "locked" || line.startsWith("locked "));
-          if (locked !== undefined) {
-            lock = { entry, reason: locked.slice("locked".length).trim() };
-          }
-          continue;
-        }
-        if (targetBranchRef !== null) {
-          const entryBranch = lines
-            .find((line) => line.startsWith("branch "))
-            ?.slice("branch ".length);
-          if (entryBranch === targetBranchRef) branchCheckedOutElsewhere = true;
+      const target = yield* canonical(worktreePath);
+      for (const block of records.split("\0\0")) {
+        const [name, ...fields] = block.split("\0");
+        if (!name?.startsWith("worktree ")) continue;
+        const locked = fields.find((field) => field === "locked" || field.startsWith("locked "));
+        const holdsBranch = branch !== null && fields.includes(`branch refs/heads/${branch}`);
+        if (!holdsBranch && locked === undefined) continue;
+        const entry = name.slice("worktree ".length);
+        if ((yield* canonical(entry)) !== target) {
+          if (holdsBranch) branchCheckedOutElsewhere = true;
+        } else if (locked !== undefined) {
+          lock = { entry, reason: locked.slice("locked".length).trim() };
         }
       }
       return { lock, branchCheckedOutElsewhere };
