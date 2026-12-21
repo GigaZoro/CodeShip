@@ -1,24 +1,5 @@
 import { parseCommandLine } from "../../scripts/lib/command-line.ts";
-import * as NodeServices from "@effect/platform-node/NodeServices";
-import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
-import {
-  CodexSettings,
-  DEFAULT_SPEECH_POST_PROCESSING_PROMPT,
-  ProviderInstanceId,
-} from "@t3tools/contracts";
-import * as Effect from "effect/Effect";
-import * as FileSystem from "effect/FileSystem";
-import * as Layer from "effect/Layer";
-import * as Path from "effect/Path";
-import * as Random from "effect/Random";
-import * as Result from "effect/Result";
-import * as Schema from "effect/Schema";
-import * as FetchHttpClient from "effect/http/FetchHttpClient";
-import * as ServerConfig from "../../apps/server/src/config.ts";
-import { makeCodexTextGeneration } from "../../apps/server/src/textGeneration/CodexTextGeneration.ts";
-import { buildTranscriptionPostProcessingPrompt } from "../../apps/server/src/textGeneration/TranscriptionPostProcessing.ts";
 import { cases } from "./cases.ts";
-import { makeOpenCodeTextGeneration } from "./opencode.ts";
 
 const { values } = parseCommandLine({
   options: {
@@ -45,6 +26,25 @@ if (
     "Use --out <directory> --model <configured model> [--provider codex|opencode] [--case <id>] [--samples <count>].",
   );
 }
+const NodeServices = await import("@effect/platform-node/NodeServices");
+const NodeCrypto = await import("@effect/platform-node/NodeCrypto");
+const { CodexSettings, DEFAULT_SPEECH_POST_PROCESSING_PROMPT, ProviderInstanceId } =
+  await import("@t3tools/contracts");
+const Effect = await import("effect/Effect");
+const FileSystem = await import("effect/FileSystem");
+const Layer = await import("effect/Layer");
+const Path = await import("effect/Path");
+const Random = await import("effect/Random");
+const Result = await import("effect/Result");
+const Schema = await import("effect/Schema");
+const FetchHttpClient = await import("effect/http/FetchHttpClient");
+const ServerConfig = await import("../../apps/server/src/config.ts");
+const { makeCodexTextGeneration } =
+  await import("../../apps/server/src/textGeneration/CodexTextGeneration.ts");
+const { buildTranscriptionPostProcessingPrompt } =
+  await import("../../apps/server/src/textGeneration/TranscriptionPostProcessing.ts");
+const { makeOpenCodeTextGeneration } = await import("./opencode.ts");
+
 const Results = Schema.fromJsonString(
   Schema.Array(
     Schema.Struct({

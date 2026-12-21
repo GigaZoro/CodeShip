@@ -32,6 +32,7 @@ export function ThreadAgentActionsPanel(props: {
           <TooltipTrigger
             render={
               <ThreadDetailsControl
+                usageId="agent-actions.edit"
                 size="icon-xs"
                 variant="ghost"
                 part="icon"
@@ -59,6 +60,7 @@ export function ThreadAgentActionsPanel(props: {
               delay={400}
               render={
                 <ThreadDetailsControl
+                  usageId="agent-actions.ask"
                   size="sm"
                   variant="ghost"
                   part="row"

@@ -5,7 +5,11 @@ import {
   DEFAULT_TEXT_GENERATION_MODEL_BY_PROVIDER,
   type ModelCapabilities,
 } from "@t3tools/contracts/model";
-import type { AutoCapabilityTier, ModelSelection } from "@t3tools/contracts/modelSelection";
+import {
+  AutoCapabilityTier,
+  type AutoRoutingConstraints,
+  type ModelSelection,
+} from "@t3tools/contracts/modelSelection";
 import {
   isProviderAvailable,
   isProviderTextGenerationCapable,
@@ -303,17 +307,51 @@ type AutoProfileModel = Pick<ServerProviderModel, "slug"> & {
 
 const QUOTA_AUTO_TIERS: ReadonlyArray<readonly [AutoCapabilityTier, RegExp]> = [
   ["frontier", /^(?:gpt-.*astra|gemini-.*neon)\b/i],
-  ["fast", /^(?:claude-.*(?:haiku|sonnet)|gpt-.*(?:luna|sol|mini)|gemini-.*(?:flash|hydrogen))\b/i],
-  ["standard", /^(?:gpt-.*terra|gemini-.*carbon)\b/i],
+  ["fast", /^(?:claude-.*haiku|gpt-.*(?:luna|sol|mini)|gemini-.*(?:flash|hydrogen))\b/i],
+  ["standard", /^(?:claude-.*sonnet|gpt-.*terra|gemini-.*carbon)\b/i],
   ["deep", /^(?:gpt-.*codex|gemini-.*(?:argon|pro))\b/i],
 ];
 
+const ORCHESTRATOR_NAME = /(?:^|[^a-z0-9])orchestrator(?:[^a-z0-9]|$)/i;
+
+/**
+ * Antigravity's orchestrator models run several agents per turn, at many times one model's quota,
+ * so Auto never picks one. Either identity can name it: a provider family can hide its slug.
+ */
+export const isMetaOrchestratorModel = (
+  model: Pick<AutoProfileModel, "slug" | "nativeModelFamily">,
+): boolean =>
+  [model.slug, model.nativeModelFamily].some(
+    (identity) =>
+      typeof identity === "string" && ORCHESTRATOR_NAME.test(identity.split("/").at(-1)!),
+  );
+
 export function quotaAwareAutoModelTier(model: AutoProfileModel): AutoCapabilityTier | null {
-  if (model.isCustom) return null;
+  if (model.isCustom || isMetaOrchestratorModel(model)) return null;
   const slug = (model.nativeModelFamily ?? model.slug).split("/").at(-1)!;
   const family = (antigravityModelFamily(slug) ?? slug).replace(/^openai\./i, "");
   if (CLAUDE_OPUS_FAMILY.test(family)) return "frontier";
   return QUOTA_AUTO_TIERS.find(([, pattern]) => pattern.test(family))?.[0] ?? null;
+}
+
+/**
+ * How far `model` is from the tier Auto was asked for: 0 at that tier or when none was asked for,
+ * then nearest first, the higher of two equally near, and a model without a tier last. Null when
+ * the model misses the floor.
+ */
+export function quotaAwareAutoTierDistance(
+  model: AutoProfileModel,
+  constraints: Pick<AutoRoutingConstraints, "capabilityTier" | "minTier"> | undefined,
+): number | null {
+  const tiers = AutoCapabilityTier.literals;
+  const { capabilityTier, minTier } = constraints ?? {};
+  const tier = quotaAwareAutoModelTier(model);
+  const rank = tier === null ? -1 : tiers.indexOf(tier);
+  if (minTier !== undefined && rank < tiers.indexOf(minTier)) return null;
+  if (capabilityTier === undefined) return 0;
+  if (tier === null) return 2 * tiers.length;
+  const above = rank - tiers.indexOf(capabilityTier);
+  return 2 * Math.abs(above) - Number(above > 0);
 }
 
 interface AutoProfileAccount {
@@ -348,7 +386,12 @@ function fallbackAutoProfiles(
 ): ModelSelection[] {
   const preference = (model: AutoProfileModel) => (model.isDefault ? 0 : model.isLegacy ? 2 : 1);
   return account.models
-    .filter((m) => acceptsModel(m.slug) && supportsNativeAutoOptions(m, required))
+    .filter(
+      (m) =>
+        !isMetaOrchestratorModel(m) &&
+        acceptsModel(m.slug) &&
+        supportsNativeAutoOptions(m, required),
+    )
     .sort((a, b) => preference(a) - preference(b))
     .map((m) => {
       const normalized =
@@ -380,7 +423,7 @@ function nativeAutoProfile(
   const requested = required.find((o) => profile.optionIds.includes(o.id));
   if (requested !== undefined && typeof requested.value !== "string") return null;
   const eligible = account.models.flatMap((model) => {
-    if (model.isCustom || !acceptsModel(model.slug)) return [];
+    if (model.isCustom || isMetaOrchestratorModel(model) || !acceptsModel(model.slug)) return [];
     const identity =
       account.driver === "antigravity"
         ? (antigravityModelFamily(model.slug) ?? model.nativeModelFamily)

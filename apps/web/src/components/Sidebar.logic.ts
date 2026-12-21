@@ -855,6 +855,7 @@ type ThreadStatusInput = Pick<
 > & {
   lastVisitedAt?: string | null | undefined;
   pendingBackgroundTasks?: SidebarThreadSummary["pendingBackgroundTasks"] | undefined;
+  undeliveredResults?: SidebarThreadSummary["undeliveredResults"] | undefined;
   blockedOnThreadWait?: boolean | undefined;
 };
 
@@ -1263,18 +1264,16 @@ export function capSidebarFolderThreads<T>(
 const NO_BOXED_THREAD_KEYS: ReadonlySet<string> = new Set();
 
 /**
- * The rows a thread selection may hold, in list order. Needs you rows drawn in the box under the
- * chat show no selection, Later ones may be folded away, so no range or bulk action reaches them.
+ * The rows a thread selection may hold, in list order. Needs you rows drawn in the Needs you box
+ * show no selection, Later ones may be folded away, so no range or bulk action reaches them.
  */
 export function resolveSidebarSelectableThreads(input: {
   readonly orderedThreadKeys: readonly string[];
   readonly listedThreadKeys: { readonly has: (key: string) => boolean };
-  readonly boxedThreadKeys: readonly string[] | null;
+  readonly boxedThreadKeys: readonly string[];
 }): { readonly orderedKeys: readonly string[]; readonly has: (key: string) => boolean } {
   const boxed =
-    input.boxedThreadKeys === null || input.boxedThreadKeys.length === 0
-      ? NO_BOXED_THREAD_KEYS
-      : new Set(input.boxedThreadKeys);
+    input.boxedThreadKeys.length === 0 ? NO_BOXED_THREAD_KEYS : new Set(input.boxedThreadKeys);
   return {
     orderedKeys:
       boxed.size === 0
@@ -1781,15 +1780,14 @@ export function resolveThreadStatusPill(input: {
   ) {
     return input.stalled === true ? statusPill("stalled") : statusPill("working", true);
   }
-  if (
-    thread.runtime?.status === "preparing" ||
-    thread.runtime?.status === "starting" ||
-    thread.runtime?.status === "queued"
-  ) {
+  if (thread.runtime?.status === "preparing" || thread.runtime?.status === "starting") {
     return input.stalled === true ? statusPill("stalled") : statusPill("starting", true);
   }
   if (isThreadWaitingOnWork(thread)) {
     return { ...statusPill("waiting"), waitingOn: threadWaitingOnCount(thread) };
+  }
+  if (thread.runtime?.status === "queued") {
+    return statusPill("waiting");
   }
   // A failed run goes to the inbox even while background work holds the thread.
   if (hasUnseenRunFailure(thread)) {

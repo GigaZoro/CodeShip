@@ -1,5 +1,5 @@
 import { t } from "~/i18n";
-import type { ContextMenuItem, KeybindingCommand, ScopedThreadRef } from "@t3tools/contracts";
+import type { ContextMenuItem, ScopedThreadRef } from "@t3tools/contracts";
 import {
   CircleCheckIcon,
   ClockIcon,
@@ -17,7 +17,7 @@ import {
 
 import { useThreadActionMenu } from "../hooks/useThreadActionMenu";
 import { ADDON_ICON_CLASS, type CommandPaletteSubmenuItem } from "./CommandPalette.logic";
-import type { ThreadActionMenuId } from "./threadActionMenu.logic";
+import { threadActionMenuCommand, type ThreadActionMenuId } from "./threadActionMenu.logic";
 
 import {
   threadPreferenceCommand,
@@ -196,6 +196,7 @@ export function useActiveThreadPaletteItems(
           searchTerms: [...searchTerms, choice.id, choice.label],
           icon: <Icon className={ITEM_ICON_CLASS} />,
           ...(index === 0 ? { shortcutCommand } : {}),
+          choiceOf: shortcutCommand,
           run: async () => {
             const command = threadPreferenceCommand(choice.id, thread.id, randomUUID);
             if (command)
@@ -268,6 +269,7 @@ export function useActiveThreadPaletteItems(
           icon: <AlarmClockIcon className={ITEM_ICON_CLASS} />,
           // The shortcut lists the presets rather than picking one, so only the first row shows it.
           ...(index === 0 ? { shortcutCommand: "thread.snooze" as const } : {}),
+          choiceOf: "thread.snooze",
           run: async () => {
             const picked = pickSnoozePreset(
               presets,
@@ -285,6 +287,7 @@ export function useActiveThreadPaletteItems(
         searchTerms: ["snooze", "later", "remind", "custom", "thread"],
         title: t("Snooze: Custom…"),
         icon: <AlarmClockIcon className={ITEM_ICON_CLASS} />,
+        choiceOf: "thread.snooze",
         run: async () => {
           const choice = await requestCustomSnooze();
           if (choice) await snoozeWith(choice.snoozedUntil);
@@ -381,13 +384,15 @@ const ICONS: Record<string, LucideIcon> = {
 // The palette has its own rows for these, and no inline title editor for rename.
 const SKIPPED: ReadonlySet<ThreadActionMenuId> = new Set(["rename", "project-settings"]);
 
-const SHORTCUTS: Partial<Record<ThreadActionMenuId, KeybindingCommand>> = {
-  settle: "thread.settle",
-  unsettle: "thread.settle",
-  pin: "thread.pin",
-  unpin: "thread.pin",
-  "regenerate-title": "thread.regenerateTitle",
-};
+// Rows whose key, pressed in the palette, runs them. The palette's own rows show the other keys,
+// and the snooze, notifications and color keys list choices instead.
+const RUN_BY_KEY: ReadonlySet<ThreadActionMenuId> = new Set([
+  "settle",
+  "unsettle",
+  "pin",
+  "unpin",
+  "regenerate-title",
+]);
 
 /** The open thread's menu actions (settle, pin, snooze, archive...) as palette rows. */
 export function useCommandPaletteThreadActions(input: {
@@ -403,6 +408,7 @@ export function useCommandPaletteThreadActions(input: {
   ): CommandPaletteActionItem | CommandPaletteSubmenuItem | null => {
     if (SKIPPED.has(item.id)) return null;
     const Icon = item.icon ? ICONS[item.icon] : undefined;
+    const command = threadActionMenuCommand(item.id);
     const shared = {
       value: `thread-action:${item.id}`,
       searchTerms: [],
@@ -410,6 +416,7 @@ export function useCommandPaletteThreadActions(input: {
       icon: Icon ? <Icon className={ITEM_ICON_CLASS} /> : null,
       ...(item.detail ? { description: item.detail } : {}),
       ...(item.disabled ? { disabled: true } : {}),
+      ...(command ? { choiceOf: command } : {}),
     };
     if (item.children) {
       // Palette search lists children directly, so they inherit the parent's disabled state.
@@ -424,11 +431,10 @@ export function useCommandPaletteThreadActions(input: {
         groups: [{ value: shared.value, label: item.label, items: children }],
       };
     }
-    const shortcutCommand = SHORTCUTS[item.id];
     return {
       ...shared,
       kind: "action",
-      ...(shortcutCommand ? { shortcutCommand } : {}),
+      ...(command && RUN_BY_KEY.has(item.id) ? { shortcutCommand: command } : {}),
       ...(item.checked !== undefined ? { checked: item.checked } : {}),
       run: () => menu.run(item.id),
     };

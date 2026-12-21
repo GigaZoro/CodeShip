@@ -13,7 +13,7 @@ import * as Option from "effect/Option";
 import * as Ref from "effect/Ref";
 import * as Schema from "effect/Schema";
 
-import type { DesktopUpdateChannel } from "@t3tools/contracts";
+import type { DesktopUpdateChannel, MenuActionOrigin } from "@t3tools/contracts";
 import * as Electron from "electron";
 
 import { makeComponentLogger } from "../app/DesktopObservability.ts";
@@ -56,10 +56,12 @@ const { logError: logMenuError } = makeComponentLogger("desktop-menu");
 
 const dispatchMenuAction = Effect.fn("desktop.menu.dispatchMenuAction")(function* (
   action: string,
+  origin: MenuActionOrigin = "menu",
 ): Effect.fn.Return<void, DesktopWindow.DesktopWindowError, DesktopWindow.DesktopWindow> {
   const desktopWindow = yield* DesktopWindow.DesktopWindow;
   yield* desktopWindow.dispatchMenuAction(action, {
     reveal: action !== "paste-as-text",
+    origin,
   });
 });
 
@@ -209,24 +211,28 @@ export const make = Effect.gen(function* () {
     );
   };
 
+  // An accelerator is a key the person pressed, so the renderer counts its run as a keybinding.
+  const menuActionClick =
+    (action: string) =>
+    (
+      _item: Electron.MenuItem,
+      _window: Electron.BaseWindow | undefined,
+      event: Electron.KeyboardEvent,
+    ) => {
+      const origin = event.triggeredByAccelerator === true ? "shortcut" : "menu";
+      runMenuEffect(action, dispatchMenuAction(action, origin));
+    };
+
   const configure = Effect.gen(function* () {
     const hidden = yield* Ref.get(hiddenDestinations);
     const checkForUpdatesClick = () => {
       runMenuEffect("check-for-updates", handleCheckForUpdatesMenuClick);
     };
-    const settingsClick = () => {
-      runMenuEffect("open-settings", dispatchMenuAction("open-settings"));
-    };
-    const keybindingsClick = () => {
-      runMenuEffect("open-keybindings", dispatchMenuAction("open-keybindings"));
-    };
+    const settingsClick = menuActionClick("open-settings");
+    const keybindingsClick = menuActionClick("open-keybindings");
     // No accelerators: keybindings are user-configurable, so a fixed label could name the wrong keys.
-    const newThreadClick = () => {
-      runMenuEffect("chat.new", dispatchMenuAction("chat.new"));
-    };
-    const commandPaletteClick = () => {
-      runMenuEffect("commandPalette.open", dispatchMenuAction("commandPalette.open"));
-    };
+    const newThreadClick = menuActionClick("chat.new");
+    const commandPaletteClick = menuActionClick("commandPalette.open");
     // Chromium and the renderer already handle this chord; injecting another paste duplicates text.
     const pasteAsTextClick = (
       _item: Electron.MenuItem,
@@ -412,7 +418,7 @@ export const make = Effect.gen(function* () {
             id: action,
             label: t(NAVIGATION_DESTINATIONS[id].label),
             visible: !hidden.has(id),
-            click: () => runMenuEffect(action, dispatchMenuAction(action)),
+            click: menuActionClick(action),
           };
         }),
       },

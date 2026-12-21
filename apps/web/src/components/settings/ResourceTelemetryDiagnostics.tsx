@@ -1,5 +1,5 @@
 import { thrownErrorMessage } from "@t3tools/client-runtime/errors";
-import { ProcessSignalActions } from "./ProcessSignalActions";
+import { ProcessSignalActions, processSignalTarget } from "./ProcessSignalActions";
 import { AuthEnvironmentMaintainScope } from "@t3tools/contracts";
 import { RefreshIcon } from "~/components/ui/refresh-icon";
 import {
@@ -504,11 +504,13 @@ function canSignalProcess(process: ResourceTelemetryProcess): boolean {
 }
 
 function ProcessActions({
+  environmentLabel,
   process,
   canMaintainEnvironment,
   signalingKeys,
   onSignal,
 }: {
+  environmentLabel: string;
   process: ResourceTelemetryProcess;
   canMaintainEnvironment: boolean;
   signalingKeys: ReadonlySet<string>;
@@ -520,6 +522,11 @@ function ProcessActions({
   const isSignaling = signalingKeys.has(processIdentityKey(process));
   return (
     <ProcessSignalActions
+      target={processSignalTarget(
+        formatProcessName(process),
+        process.identity.pid,
+        environmentLabel,
+      )}
       disabled={!canMaintainEnvironment || isSignaling}
       onSignal={(signal) => onSignal(process, signal)}
     />
@@ -527,11 +534,13 @@ function ProcessActions({
 }
 
 function ProcessTable({
+  environmentLabel,
   processes,
   canMaintainEnvironment,
   signalingKeys,
   onSignal,
 }: {
+  environmentLabel: string;
   processes: ReadonlyArray<ResourceTelemetryProcess>;
   canMaintainEnvironment: boolean;
   signalingKeys: ReadonlySet<string>;
@@ -586,7 +595,9 @@ function ProcessTable({
               <th className="px-3 py-2 text-right font-semibold">{t("Read Total")}</th>
               <th className="px-3 py-2 text-right font-semibold">{t("Write Total")}</th>
               <th className="px-3 py-2 text-right font-semibold">{"PID"}</th>
-              <th className="px-2 py-2 text-right font-semibold sm:pr-4">{t("Kill")}</th>
+              <th className="px-2 py-2 text-right font-semibold sm:pr-4">
+                <span className="sr-only">{t("Process actions")}</span>
+              </th>
             </tr>
           </thead>
           <tbody className="divide-y divide-border/50">
@@ -638,6 +649,7 @@ function ProcessTable({
                 </td>
                 <td className="px-2 py-2 text-right sm:pr-4">
                   <ProcessActions
+                    environmentLabel={environmentLabel}
                     process={process}
                     canMaintainEnvironment={canMaintainEnvironment}
                     signalingKeys={signalingKeys}
@@ -800,19 +812,27 @@ function AttributionTable({ entries }: { entries: ReadonlyArray<ResourceAttribut
 }
 
 export function ResourceTelemetryDiagnostics({
+  environmentLabel,
   environmentId,
 }: {
+  environmentLabel: string;
   environmentId: EnvironmentId | null;
 }) {
   // Pending signals and retries belong to one environment, so a switch starts fresh.
   return (
-    <ResourceTelemetryDiagnosticsBody key={environmentId ?? ""} environmentId={environmentId} />
+    <ResourceTelemetryDiagnosticsBody
+      environmentLabel={environmentLabel}
+      key={environmentId ?? ""}
+      environmentId={environmentId}
+    />
   );
 }
 
 function ResourceTelemetryDiagnosticsBody({
+  environmentLabel,
   environmentId,
 }: {
+  environmentLabel: string;
   environmentId: EnvironmentId | null;
 }) {
   const registry = useContext(RegistryContext);
@@ -865,8 +885,12 @@ function ResourceTelemetryDiagnosticsBody({
       let confirmed = false;
       try {
         confirmed = await ensureLocalApi().dialogs.confirm(
-          t("Send SIGKILL to process {pid}? This cannot be handled by the process.", {
-            pid: process.identity.pid,
+          t("Force stop {target}? The process cannot save its work before it stops.", {
+            target: processSignalTarget(
+              formatProcessName(process),
+              process.identity.pid,
+              environmentLabel,
+            ),
           }),
           { variant: "destructive" },
         );
@@ -1332,6 +1356,7 @@ function ResourceTelemetryDiagnosticsBody({
         >
           <div className="overflow-hidden rounded-[inherit]">
             <ProcessTable
+              environmentLabel={environmentLabel}
               processes={snapshot?.processes ?? []}
               canMaintainEnvironment={canMaintainEnvironment}
               signalingKeys={signalingKeys}

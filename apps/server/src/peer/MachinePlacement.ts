@@ -56,7 +56,9 @@ import { sourceControlDefinitions } from "../sourceControl/sourceControlDefiniti
 import type * as PeerForwarding from "./PeerForwarding.ts";
 import type * as PeerLinks from "./PeerLinks.ts";
 import type * as RepoCapTuner from "./RepoCapTuner.ts";
+import * as RepoCapTuning from "./RepoCapTuning.ts";
 import * as RepoWorktreeCapacity from "./RepoWorktreeCapacity.ts";
+import { gitObjectIdPattern, SAVED_WORK_PREFIX } from "../workspace/WorktreeOwnershipStore.ts";
 import {
   isCheckOrTestCommand,
   isLandCommand,
@@ -106,7 +108,7 @@ export interface ReadLocalCapacityDeps extends SlotRepositoryDeps {
       Partial<
         Pick<
           ProjectionStore.ProjectionStoreV2["Service"],
-          "getThreadsAwaitingLanding" | "getTurnCommandCheckouts" | "getThreadShell"
+          "getThreadsAwaitingLanding" | "getTurnCommandCheckouts" | "isBlockedOnThreadWait"
         >
       >
   >;
@@ -124,7 +126,28 @@ export interface ReadLocalCapacityDeps extends SlotRepositoryDeps {
   readonly wakeLeavesPassiveIntent?: boolean | undefined;
   /** Publishes the tuned caps and landing waits to `orchestrator_capabilities`. */
   readonly repoCapTuner?: Option.Option<Pick<RepoCapTuner.RepoCapTuner["Service"], "published">>;
+  /**
+   * The implementation cap of the repository with these keys, which bounds how many submitted
+   * threads it releases; without it, `T3CODE_REPO_IMPLEMENTATION_CAP` or the initial cap.
+   */
+  readonly repoCap?: ((keys: ReadonlyArray<string>) => Effect.Effect<number>) | undefined;
 }
+
+/** Overrides how many submitted threads a repository releases; 0 releases none. */
+const SUBMITTED_RELEASE_LIMIT_ENV = "T3CODE_SUBMITTED_RELEASE_LIMIT";
+
+const readRepoCapOverride = Config.String(RepoCapTuning.REPO_IMPLEMENTATION_CAP_ENV).pipe(
+  Config.option,
+  Effect.map((raw) => RepoCapTuning.parseRepoCapOverride(Option.getOrUndefined(raw))),
+  Effect.orElseSucceed(() => null),
+);
+
+/** `T3CODE_SUBMITTED_RELEASE_LIMIT` as a nonnegative integer; null when unset or invalid. */
+const readReleaseLimit = Config.Int(SUBMITTED_RELEASE_LIMIT_ENV).pipe(
+  Config.option,
+  Effect.map((limit) => Option.getOrNull(Option.filter(limit, (value) => value >= 0))),
+  Effect.orElseSucceed(() => null),
+);
 
 export interface ResolveAutomaticPlacementInput {
   readonly scope: McpInvocationScope;
@@ -252,6 +275,7 @@ export interface SlotRepository {
   readonly identity: RepositoryIdentity | null;
   /** The checkout the identity was read from, or the project's root. */
   readonly workspaceRoot: string;
+  readonly checkoutPath?: string | null;
 }
 
 /** The repository of `checkoutPath`, or of the project when the checkout has none to read. */
@@ -390,18 +414,13 @@ export function makeSlotRepositoryResolver(
   /** The keys a thread is counted under before any wake moves it. */
   const heldKeysOf = (thread: Pick<SlotThread, "id" | "projectId" | "worktreePath">) =>
     keysOfCheckouts(thread.projectId, heldCheckoutsOf(thread));
-  /** The repositories `keysOf` names, kept apart so each is checked against its own cap. */
-  const repositoriesOf = Effect.fnUntraced(function* (
-    thread: Pick<SlotThread, "id" | "projectId" | "worktreePath">,
-  ) {
-    const byKeys = new Map<string, SlotRepository>();
-    for (const checkout of checkoutsOf(thread)) {
-      const repository = yield* ofCheckout(thread.projectId, checkout);
-      const keys = keysOfRepository(repository).join("\n");
-      if (keys !== "" && !byKeys.has(keys)) byKeys.set(keys, repository);
-    }
-    return [...byKeys.values()];
-  });
+  // Keep each physical checkout, even when it shares capacity keys or has no remote.
+  const repositoriesOf = (thread: Pick<SlotThread, "id" | "projectId" | "worktreePath">) =>
+    Effect.forEach(checkoutsOf(thread), (checkout) =>
+      ofCheckout(thread.projectId, checkout).pipe(
+        Effect.map((repo) => ({ ...repo, checkoutPath: checkout })),
+      ),
+    );
   /**
    * The keys a root chat stays counted under until its turn ends whatever its commands do: its
    * turn's commands' checkouts, or its root while its turn has none.
@@ -464,6 +483,26 @@ const isReadyPullRequest = (link: ThreadPullRequestLink) =>
   link.snapshot?.state === "open" &&
   !link.snapshot.isDraft &&
   link.snapshot.reviewDecision !== "changes-requested";
+
+/**
+ * The heads of a thread's pull requests that its change is submitted in: ready ones its watch saw
+ * a head of, unless a failing check, conflict or required rebase sends the change back for rework.
+ */
+const submittedHeadsOf = (
+  thread: Pick<OrchestrationV2AppThread, "pullRequests">,
+): ReadonlyArray<RepoWorktreeCapacity.PullRequestHead> =>
+  (thread.pullRequests ?? []).flatMap((link) => {
+    const sha = (link.watch ?? link.endedWatch)?.headSha;
+    const { snapshot } = link;
+    return sha == null ||
+      snapshot === null ||
+      !isReadyPullRequest(link) ||
+      snapshot.checksState === "failing" ||
+      snapshot.mergeability === "conflicting" ||
+      snapshot.rebaseRequired === true
+      ? []
+      : [{ sha, baseBranch: snapshot.baseBranch }];
+  });
 
 /**
  * Where a change with no landing running waits to land: its ready pull requests' repositories,
@@ -560,8 +599,7 @@ interface UnitMember extends SeatMember {
 /**
  * The machine seats a landing unit takes: one for each running turn. A member blocked on another
  * thread runs nothing, so a running child it delegated takes its seat; a chain of such waits holds
- * one seat. It takes its own seat only when no child of it runs. Idle members keep only the
- * unit's one seat, so a seat never runs two turns and a waiting chat gets its seat back.
+ * one seat. Idle work keeps its repository slot without consuming a machine seat.
  */
 export function unitSeats(members: ReadonlyArray<SeatMember>): number {
   if (members.length === 0) return 0;
@@ -570,10 +608,9 @@ export function unitSeats(members: ReadonlyArray<SeatMember>): number {
       member.running && member.parentId !== null ? [member.parentId] : [],
     ),
   );
-  const seats = members.filter(
+  return members.filter(
     (member) => member.running && !(member.lends && runningParents.has(member.threadId)),
   ).length;
-  return Math.max(1, seats);
 }
 
 /** `members` with `joining` in place of the members they are, as when those threads start. */
@@ -599,13 +636,9 @@ function unitSlots(
   return slots;
 }
 
-/** Machine seats the landing units take with the members `counts` accepts. */
-function unitSeatCount(
-  units: ReadonlyMap<ThreadId, ReadonlyArray<UnitMember>>,
-  counts: (member: UnitMember) => boolean,
-): number {
+function unitSeatCount(units: ReadonlyMap<ThreadId, ReadonlyArray<UnitMember>>): number {
   let seats = 0;
-  for (const members of units.values()) seats += unitSeats(members.filter(counts));
+  for (const members of units.values()) seats += unitSeats(members);
   return seats;
 }
 
@@ -661,7 +694,6 @@ export interface WakeDelta {
 }
 
 export interface LocalCapacityWithUnits {
-  readonly wakeDrainsBuffer: boolean;
   readonly capacity: OrchestratorMcpMachineCapacity;
   /** Each counted landing unit on this machine by its landing chat, without `wakeThreadId`; kept off the wire. */
   readonly unitsByHead: ReadonlyMap<ThreadId, CountedUnit>;
@@ -677,12 +709,12 @@ export interface LocalCapacityWithUnits {
   readonly wakeRunning: WakeDelta | undefined;
   /** Whether `wakeThreadId` itself keeps a slot while idle. */
   readonly wakeHoldsSlot: boolean;
-  /** This machine's occupied seats that only idle threads keep, `wakeThreadId` left out. */
-  readonly idleSeats: number;
   /** Slots under any of `targetRepoKeys`, each unit counted once; 0 without them. */
   readonly targetSlots: number;
   /** Finished units waiting to land under any of `targetRepoKeys`, each counted once. */
   readonly targetFinished: number;
+  /** Submitted threads released from their slots under any of `targetRepoKeys`, or anywhere without them. */
+  readonly submittedReleased: number;
 }
 
 /**
@@ -762,7 +794,6 @@ export const readLocalCapacityWithUnits = Effect.fn("MachinePlacement.readLocalC
         return {
           occupiedImplementationSeats,
           finishedChangesByRepo,
-          finishedThreadIds,
           activeThreads,
           activeLandingCommands,
           activeImplementationThreadsByRepo,
@@ -774,9 +805,9 @@ export const readLocalCapacityWithUnits = Effect.fn("MachinePlacement.readLocalC
           wake: { seats: wakeSlots, slots: wakeSlots },
           wakeRunning: undefined,
           wakeHoldsSlot: false,
-          idleSeats: 0,
           targetSlots,
           targetFinished,
+          submittedReleased: 0,
         };
       }
 
@@ -859,12 +890,19 @@ export const readLocalCapacityWithUnits = Effect.fn("MachinePlacement.readLocalC
       for (const [key, units] of finishedUnitsByKey) finishedChangesByRepo[key] = units.size;
       targetFinished = finishedTargetUnits.size;
 
+      // A command result wakes its parent without admission. Keep its seat through delivery,
+      // even after the process has stopped using its checkout.
+      const commandWakeIds = new Set(
+        openCommands
+          .filter((command) => command.threadClosed === null)
+          .map((command) => command.parentThreadId),
+      );
       const commandThreadIds = new Set(liveCommands.map((command) => command.parentThreadId));
       const landingThreadIds = new Set(landingCommands.map((command) => command.parentThreadId));
       const worktreesByThread = new Map(worktrees.map((entry) => [entry.threadId, entry]));
       const countedThreadIds = new Set([
         ...turningThreadIds,
-        ...commandThreadIds,
+        ...commandWakeIds,
         ...worktreesByThread.keys(),
       ]);
       if (deps.wakeThreadId !== undefined) countedThreadIds.add(deps.wakeThreadId);
@@ -873,7 +911,7 @@ export const readLocalCapacityWithUnits = Effect.fn("MachinePlacement.readLocalC
       let wakeHoldsSlot = false;
       let wakeUnitHead: ThreadId | undefined;
       let wakeMember: SeatMember | undefined;
-      let idleSeats = 0;
+      let submittedReleased = 0;
 
       if (countedThreadIds.size > 0) {
         const threadEntries = yield* Effect.forEach(
@@ -908,33 +946,52 @@ export const readLocalCapacityWithUnits = Effect.fn("MachinePlacement.readLocalC
             landingThreadIds.has(threadId) ||
             (threadId === deps.wakeThreadId && deps.wakeLeavesPassiveIntent === true),
         );
+        // A turn with no repository has no holder reason to report. Its wait only matters
+        // if a local child could borrow its seat, including a child about to wake.
+        const parentsWithRunningChildren = new Set<ThreadId>();
+        const candidates = implementationCandidates.map(({ threadId, thread }) => {
+          const worktree = worktreesByThread.get(threadId);
+          const usageLimited =
+            worktree?.wakeReason === "usage limit" && !commandThreadIds.has(threadId);
+          const activity =
+            (usageLimited && "usage limit") ||
+            (turningThreadIds.has(threadId) && "active turn") ||
+            (landingThreadIds.has(threadId) && "landing or check command") ||
+            (commandThreadIds.has(threadId) && "running command") ||
+            worktree?.wakeReason ||
+            null;
+          if (
+            thread.lineage?.relationshipToParent === "subagent" &&
+            thread.lineage.parentThreadId != null &&
+            (threadId === deps.wakeThreadId ||
+              commandWakeIds.has(threadId) ||
+              (activity !== null && isRunningReason(activity)))
+          )
+            parentsWithRunningChildren.add(thread.lineage.parentThreadId);
+          return { threadId, thread, worktree, activity };
+        });
         const { worktreeCapacity } = deps;
         const implementationThreads = yield* Effect.forEach(
-          implementationCandidates,
-          Effect.fnUntraced(function* ({ threadId, thread }) {
+          candidates,
+          Effect.fnUntraced(function* ({ threadId, thread, worktree, activity }) {
             const keys = yield* repositories.keysOf({ ...thread, id: threadId });
-            if (threadId !== deps.wakeThreadId && keys.length === 0) return null;
-            const worktree = worktreesByThread.get(threadId);
-            const usageLimited =
-              worktree?.wakeReason === "usage limit" && !commandThreadIds.has(threadId);
-            const turning = turningThreadIds.has(threadId) && !usageLimited;
             const waiting =
-              turning &&
-              !commandThreadIds.has(threadId) &&
-              store.getThreadShell !== undefined &&
-              (yield* fallbackOnNonInterrupt(store.getThreadShell(threadId), () => null))
-                ?.blockedOnThreadWait === true;
-            let reason: string | null =
-              (usageLimited && "usage limit") ||
-              (waiting && WAITING_ON_THREAD_REASON) ||
-              (turning && "active turn") ||
-              (landingThreadIds.has(threadId) && "landing or check command") ||
-              (commandThreadIds.has(threadId) && "running command") ||
-              worktree?.wakeReason ||
-              null;
+              activity === "active turn" &&
+              !commandWakeIds.has(threadId) &&
+              (keys.length > 0 || parentsWithRunningChildren.has(threadId)) &&
+              (yield* fallbackOnNonInterrupt(
+                Effect.suspend(
+                  () => store.isBlockedOnThreadWait?.(threadId) ?? Effect.succeed(false),
+                ),
+                () => false,
+              ));
+            let reason: string | null = waiting ? WAITING_ON_THREAD_REASON : activity;
+            // A submitted thread that keeps its slot shows why it would without its pull request.
+            const parkedReason = reason ?? RepoWorktreeCapacity.UNMERGED;
+            const submittedTo = submittedHeadsOf(thread);
             const cwd = thread.worktreePath;
             const identity =
-              reason === null &&
+              (reason === null || (reason === "watched pull request" && submittedTo.length > 0)) &&
               worktree !== undefined &&
               cwd != null &&
               worktreeCapacity !== undefined
@@ -952,31 +1009,59 @@ export const readLocalCapacityWithUnits = Effect.fn("MachinePlacement.readLocalC
                   link.snapshot?.state === "merged" &&
                   (link.watch !== undefined || link.endedWatch !== undefined),
               );
-              reason = yield* worktreeCapacity.read({
+              const checked = yield* worktreeCapacity.read({
                 threadId,
                 cwd,
                 revision: worktree.revision,
                 ...(watchedMerge
                   ? { mergedPullRequestRepositoryKey: repositoryGroupingKeyOf(identity) }
                   : {}),
+                ...(submittedTo.length === 0 ? {} : { submittedTo }),
               });
+              if (checked === RepoWorktreeCapacity.SUBMITTED || reason === null) reason = checked;
             }
-            if (reason === null && threadId !== deps.wakeThreadId) return null;
+            const wakeOnly = reason === null && threadId !== deps.wakeThreadId;
+            if (wakeOnly && !commandWakeIds.has(threadId)) return null;
             const head = yield* repositories.unitHead(thread, readThread);
-            return { threadId, thread, head, reason, keys };
+            return { threadId, thread, head, reason, parkedReason, keys: wakeOnly ? [] : keys };
           }),
           // Each new checkout may run git once; the lookups are cached after that.
           { concurrency: 8 },
         );
+        type CountedThread = NonNullable<(typeof implementationThreads)[number]>;
+        const createdMs = ({ thread }: CountedThread) =>
+          thread.createdAt == null ? 0 : DateTime.toEpochMillis(thread.createdAt);
+        // The oldest submitted threads are released, so the same ones stay released between reads.
+        const submitted = implementationThreads
+          .filter(
+            (entry): entry is CountedThread =>
+              entry !== null &&
+              entry.reason === RepoWorktreeCapacity.SUBMITTED &&
+              entry.threadId !== deps.wakeThreadId &&
+              entry.keys.length > 0,
+          )
+          .toSorted((a, b) => createdMs(a) - createdMs(b) || a.threadId.localeCompare(b.threadId));
+        const released = new Set<ThreadId>();
+        if (submitted.length > 0) {
+          const override = yield* readReleaseLimit;
+          const defaultCap = (yield* readRepoCapOverride) ?? RepoCapTuning.REPO_CAP_INITIAL;
+          const releasedByKey = new Map<string, number>();
+          for (const entry of submitted) {
+            const limit =
+              override ??
+              (deps.repoCap === undefined ? defaultCap : yield* deps.repoCap(entry.keys));
+            if (!entry.keys.every((key) => (releasedByKey.get(key) ?? 0) < limit)) continue;
+            released.add(entry.threadId);
+            for (const key of entry.keys) releasedByKey.set(key, (releasedByKey.get(key) ?? 0) + 1);
+            if (targetRepoKeys === undefined || inTarget(entry.keys)) submittedReleased += 1;
+          }
+        }
         const units = new Map<ThreadId, Array<UnitMember>>();
-        const addToUnits = (
-          entry: NonNullable<(typeof implementationThreads)[number]>,
-          running: boolean,
-          lends: boolean,
-        ) => {
+        const addToUnits = (entry: CountedThread, reason: string) => {
           const unit = entry.head ?? entry.threadId;
           const members = units.get(unit) ?? [];
           const { lineage } = entry.thread;
+          const commandWake = commandWakeIds.has(entry.threadId);
           members.push({
             threadId: entry.threadId,
             parentId:
@@ -984,8 +1069,8 @@ export const readLocalCapacityWithUnits = Effect.fn("MachinePlacement.readLocalC
                 ? (lineage.parentThreadId ?? null)
                 : null,
             keys: entry.keys,
-            running,
-            lends,
+            running: commandWake || isRunningReason(reason),
+            lends: !commandWake && LENDING_REASONS.has(reason),
           });
           units.set(unit, members);
         };
@@ -996,9 +1081,16 @@ export const readLocalCapacityWithUnits = Effect.fn("MachinePlacement.readLocalC
         const running = (member: UnitMember) => member.running;
         for (const entry of implementationThreads) {
           if (entry === null || entry.threadId === deps.wakeThreadId) continue;
-          const { threadId, thread, head, reason, keys } = entry;
-          const holderReason = reason ?? "implementation";
-          addToUnits(entry, isRunningReason(holderReason), LENDING_REASONS.has(holderReason));
+          if (released.has(entry.threadId)) {
+            // Submission releases the checkout, but a command result can still resume its parent.
+            if (commandWakeIds.has(entry.threadId))
+              addToUnits({ ...entry, keys: [] }, "command delivery");
+            continue;
+          }
+          const { threadId, thread, head, reason, parkedReason, keys } = entry;
+          const holderReason =
+            reason === RepoWorktreeCapacity.SUBMITTED ? parkedReason : (reason ?? "implementation");
+          addToUnits(entry, holderReason);
           for (const key of keys) {
             (implementationSlotHoldersByRepo[key] ??= []).push({
               threadId,
@@ -1030,9 +1122,7 @@ export const readLocalCapacityWithUnits = Effect.fn("MachinePlacement.readLocalC
         };
         countUnits(unitsByHead, everyKey);
         countUnits(runningUnitsByHead, running);
-        occupiedImplementationSeats = unitSeatCount(units, everyKey);
-        const runningSeats = unitSeatCount(units, running);
-        idleSeats = occupiedImplementationSeats - runningSeats;
+        occupiedImplementationSeats = unitSeatCount(units);
         targetSlots = unitSlots(units, (member) => inTarget(member.keys));
         // Counted after the others, so its slots are the difference it makes to its own unit. It
         // runs once started, so it is a running member too.
@@ -1053,17 +1143,17 @@ export const readLocalCapacityWithUnits = Effect.fn("MachinePlacement.readLocalC
             before: ReadonlyArray<number>,
           ) =>
             Math.max(0, ...slotsByKey(counts).map((slots, index) => slots - (before[index] ?? 0)));
-          addToUnits(woken, true, false);
+          addToUnits(woken, "active turn");
           wakeMember = units.get(woken.head ?? woken.threadId)?.at(-1);
           wake = {
-            seats: unitSeatCount(units, everyKey) - occupiedImplementationSeats,
+            seats: unitSeatCount(units) - occupiedImplementationSeats,
             slots:
               targetRepoKeys === undefined
                 ? unitSlots(units, everyKey) - slotsBefore
                 : slotsAdded(everyKey, targetBefore),
           };
           wakeRunning = {
-            seats: unitSeatCount(units, running) - runningSeats,
+            seats: wake.seats,
             slots:
               targetRepoKeys === undefined
                 ? unitSlots(units, running) - runningSlotsBefore
@@ -1088,7 +1178,6 @@ export const readLocalCapacityWithUnits = Effect.fn("MachinePlacement.readLocalC
       return {
         occupiedImplementationSeats,
         finishedChangesByRepo,
-        finishedThreadIds,
         activeThreads,
         activeLandingCommands,
         activeImplementationThreadsByRepo,
@@ -1100,9 +1189,9 @@ export const readLocalCapacityWithUnits = Effect.fn("MachinePlacement.readLocalC
         wake,
         wakeRunning,
         wakeHoldsSlot,
-        idleSeats,
         targetSlots,
         targetFinished,
+        submittedReleased,
       };
     });
 
@@ -1124,9 +1213,6 @@ export const readLocalCapacityWithUnits = Effect.fn("MachinePlacement.readLocalC
     const loadPerCore = hostMetrics.loadAverage1m / Math.max(1, hostMetrics.cpuCores);
 
     return {
-      wakeDrainsBuffer:
-        deps.wakeThreadId !== undefined &&
-        projectionCounts.finishedThreadIds.has(deps.wakeThreadId),
       capacity: {
         implementationBudget: yield* readImplementationBudget,
         occupiedImplementationSeats: projectionCounts.occupiedImplementationSeats,
@@ -1151,9 +1237,9 @@ export const readLocalCapacityWithUnits = Effect.fn("MachinePlacement.readLocalC
       wake: projectionCounts.wake,
       wakeRunning: projectionCounts.wakeRunning,
       wakeHoldsSlot: projectionCounts.wakeHoldsSlot,
-      idleSeats: projectionCounts.idleSeats,
       targetSlots: projectionCounts.targetSlots,
       targetFinished: projectionCounts.targetFinished,
+      submittedReleased: projectionCounts.submittedReleased,
     };
   },
 );
@@ -1479,6 +1565,45 @@ const readPublishableBranch = Effect.fn("MachinePlacement.readPublishableBranch"
     const target = yield* resolvePushTarget(cwd, { branch, hasUpstream: upstream.length > 0 });
     if (target === null || isDefaultBranchName(target.branchName, defaultBranches)) {
       return undefined;
+    }
+    // Resuming work does not authorize publishing it. A pin already on the destination
+    // should not prevent placement of every later branch descended from it.
+    const env = { GIT_NO_LAZY_FETCH: "1", GIT_ALLOW_PROTOCOL: "", GIT_NO_REPLACE_OBJECTS: "1" };
+    const saved = yield* git.execute({
+      operation: "MachinePlacement.readSavedWork",
+      cwd,
+      args: ["for-each-ref", "--merged=HEAD", "--format=%(objectname)", SAVED_WORK_PREFIX],
+      env,
+    });
+    if (saved.stdoutTruncated || saved.stderrTruncated || saved.stderr.trim()) return undefined;
+    if (saved.stdout.trim()) {
+      const tips = new Set(saved.stdout.trim().split(/\r?\n/));
+      if (
+        !/^[\w.-]+$/.test(target.remoteName) ||
+        ![...tips].every((tip) => gitObjectIdPattern.test(tip))
+      )
+        return undefined;
+      const privateWork = yield* git.execute({
+        operation: "MachinePlacement.checkSavedWorkAtDestination",
+        cwd,
+        args: [
+          "rev-list",
+          "--max-count=1",
+          "--not",
+          `--remotes=${target.remoteName}`,
+          "--not",
+          "--stdin",
+        ],
+        env,
+        stdin: [...tips].join("\n") + "\n",
+      });
+      if (
+        privateWork.stdoutTruncated ||
+        privateWork.stderrTruncated ||
+        privateWork.stdout.trim() ||
+        privateWork.stderr.trim()
+      )
+        return undefined;
     }
     return branch;
   });

@@ -60,6 +60,7 @@ import {
   OPEN_MODEL_ACCESS_RELEASE,
 } from "../acp/AntigravityAcpSupport.ts";
 import type * as AcpSessionRuntime from "@t3tools/provider-acp/server/AcpSessionRuntime";
+import { prepareAntigravityToolFiles } from "../acp/AntigravityClientFiles.ts";
 import type { ServerProviderDraft } from "@t3tools/provider-core/server/snapshotProbe";
 import {
   antigravityToolFilesSavedAt,
@@ -70,6 +71,7 @@ import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import * as ProviderContinuationRequests from "@t3tools/provider-core/server/ProviderContinuationRequests";
 import {
   makeAntigravityAdapterV2,
+  type AntigravityAdapterV2Runtime,
   type AntigravityAdapterV2RuntimeInput,
 } from "../../orchestration-v2/Adapters/AntigravityAdapterV2.ts";
 import { makeAcpNativeLoggerFactory } from "@t3tools/provider-acp/server/nativeLogging";
@@ -438,7 +440,7 @@ export const AntigravityDriver: ProviderDriver<
       input: AntigravityAdapterV2RuntimeInput,
       profileDirectory = profiles.active,
     ): Effect.fn.Return<
-      AcpSessionRuntime.AcpSessionRuntime["Service"],
+      AntigravityAdapterV2Runtime,
       AcpErrors.AcpError | ProviderSetupError,
       Scope.Scope
     > {
@@ -452,11 +454,24 @@ export const AntigravityDriver: ProviderDriver<
           : { ...processEnvironment, ...threadEnvironment },
         profileDirectory,
       );
+      const toolFiles = runtimeInput.clientFileReads
+        ? yield* prepareAntigravityToolFiles(
+            instanceId,
+            directories.profile,
+            profileDirectory,
+          ).pipe(
+            Effect.provideService(FileSystem.FileSystem, fileSystem),
+            Effect.provideService(Path.Path, path),
+          )
+        : undefined;
       const runtime = yield* makeAntigravityAcpRuntime({
         ...runtimeInput,
         authMethod: auth.authMethod,
         childProcessSpawner: spawner,
-        spawn,
+        spawn: toolFiles?.additionalDirectory
+          ? { ...spawn, args: [...spawn.args, "--add-dir", toolFiles.additionalDirectory] }
+          : spawn,
+        ...(toolFiles ? { sessionPreflight: toolFiles.preflight } : {}),
         sessionOpenProgress: antigravityToolFilesSavedAt(profileDirectory).pipe(
           Effect.provideService(FileSystem.FileSystem, fileSystem),
           Effect.provideService(Path.Path, path),
@@ -487,6 +502,7 @@ export const AntigravityDriver: ProviderDriver<
           : Effect.void;
       return {
         ...runtime,
+        toolFiles,
         setMode: (modeId: string) =>
           runtime.getModeState.pipe(
             Effect.flatMap((modeState) =>
@@ -663,10 +679,11 @@ export const AntigravityDriver: ProviderDriver<
       return sawModels;
     }, Effect.scoped);
 
+    const browserAuth = antigravityAuthUsesBrowser(auth.authMethod);
     const authFlow: AntigravityAuth = yield* makeAntigravityAuth({
       instanceId,
       makeRuntime: makeDisposableRuntime,
-      stage: antigravityAuthUsesBrowser(auth.authMethod) ? profiles.stage : false,
+      stage: browserAuth ? profiles.stage : false,
       // A new sign-in may be another account; drop any in-flight quota read first.
       onAuthenticated: (started, runtime) =>
         Effect.suspend(() => provider.onSignedIn).pipe(
@@ -806,7 +823,7 @@ export const AntigravityDriver: ProviderDriver<
           Effect.catch(() => Effect.logWarning("Could not save Antigravity permission modes.")),
         ),
       supportsTextGeneration: Effect.suspend(() =>
-        isAntigravityTextGenerationAvailable(profiles.active),
+        browserAuth ? isAntigravityTextGenerationAvailable(profiles.active) : Effect.succeed(false),
       ).pipe(
         Effect.provideService(FileSystem.FileSystem, fileSystem),
         Effect.provideService(Path.Path, path),
@@ -857,6 +874,7 @@ export const AntigravityDriver: ProviderDriver<
         }),
     });
     const textGeneration = yield* makeAntigravityTextGeneration({
+      browserAuth,
       get profileDirectory() {
         return profiles.active;
       },

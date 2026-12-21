@@ -34,8 +34,10 @@ import { isLinuxHost, isWindowsHost } from "@t3tools/shared/testing/hostPlatform
 import {
   argumentBatches,
   adjacentTests,
+  compilerCoverageArgs,
   changedPaths,
   changedWhileCheckingMessage,
+  changesLintRules,
   checkoutState,
   comparisonBase,
   defaultConcurrency,
@@ -75,9 +77,9 @@ import {
 } from "./check-changed.ts";
 import { localVitePlusCommand } from "./check-changed-command.ts";
 import { cachedTestTasks, changedTestRequestEnv, hostUncachedTests } from "./lib/cached-tests.ts";
-import { stageTestCache, testCachePartition } from "./lib/staged-test-cache.ts";
+import { PUBLISH_INTERVAL, stageTestCache, testCachePartition } from "./lib/staged-test-cache.ts";
 import { decide, readWorkspace } from "../.github/scripts/ci-changes.cjs";
-import { workingTree } from "../.github/scripts/check-changed-receipt.cjs";
+import { recordPass, workingTree } from "../.github/scripts/check-changed-receipt.cjs";
 
 vi.mock("node:fs/promises", { spy: true });
 
@@ -101,6 +103,76 @@ function storedPasses(cache: string) {
     .all()
     .map((row) => row.key);
 }
+
+function storedValues(cache: string) {
+  using database = new NodeSqlite.DatabaseSync(cacheDb(cache), { readOnly: true });
+  return database
+    .prepare(
+      "SELECT CAST(key AS TEXT) || '=' || CAST(value AS TEXT) AS pass FROM passes ORDER BY key",
+    )
+    .all()
+    .map((row) => row.pass);
+}
+
+// Another run writing the shared cache: holds the write lock of the database at workerData until
+// told how many milliseconds later to commit, in a thread of its own since SQLite's wait blocks the
+// test's. Each try of a publish waiting for the lock reads for a moment, and a rollback journal's
+// COMMIT fails at once on a reader unless it has a busy timeout.
+const SHARED_WRITER = [
+  'const { parentPort, workerData } = require("node:worker_threads");',
+  'const database = new (require("node:sqlite").DatabaseSync)(workerData);',
+  'database.exec("PRAGMA busy_timeout = 10000");',
+  'database.exec("BEGIN IMMEDIATE");',
+  'parentPort.postMessage({ step: "locked", busyTimeout: database.prepare("PRAGMA busy_timeout").get().timeout });',
+  'parentPort.once("message", (delay) => setTimeout(() => { parentPort.postMessage({ step: "committing" }); database.exec("COMMIT"); database.close(); parentPort.postMessage({ step: "committed" }); parentPort.close(); }, delay));',
+].join("\n");
+
+interface SharedWriterStep {
+  readonly step: "locked" | "committing" | "committed";
+  readonly busyTimeout?: number;
+}
+
+const holdSharedWriteLock = (database: string) =>
+  Effect.gen(function* () {
+    const writer = yield* Effect.acquireRelease(
+      Effect.sync(
+        () => new NodeWorkerThreads.Worker(SHARED_WRITER, { eval: true, workerData: database }),
+      ),
+      (worker) => Effect.promise(() => worker.terminate()),
+    );
+    // Listening from the start: a worker that fails or exits before a step fails whoever awaits it,
+    // and only its own message, never its exit, shows that it committed.
+    const ended = new Promise<Error>((resolve) => {
+      writer.once("error", (error) =>
+        resolve(error instanceof Error ? error : new Error(`The writer threw ${String(error)}`)),
+      );
+      writer.once("exit", (code) => resolve(new Error(`The writer exited (${code}) unfinished`)));
+    });
+    const reached = (step: SharedWriterStep["step"]) => {
+      const message = new Promise<SharedWriterStep>((resolve) => {
+        writer.on("message", (value: SharedWriterStep) => value.step === step && resolve(value));
+      });
+      return Effect.promise(() => Promise.race([message, ended])).pipe(
+        Effect.filterOrElse(
+          (result): result is SharedWriterStep => !(result instanceof Error),
+          (error) => Effect.die(error),
+        ),
+      );
+    };
+    const locked = reached("locked");
+    const committing = reached("committing");
+    const committed = reached("committed");
+    const { busyTimeout } = yield* locked;
+    // Without its wait the writer still passes whenever no read overlaps its COMMIT, as on most runs.
+    assert.isAbove(busyTimeout ?? 0, 0, "the writer waits for readers before it commits");
+    return {
+      commitAfter: (delay: number) =>
+        // oxlint-disable-next-line unicorn/require-post-message-target-origin -- Node workers do not accept a target origin.
+        writer.postMessage(delay),
+      committing: Effect.asVoid(committing),
+      committed: Effect.asVoid(committed),
+    };
+  });
 
 // A fixture's whole check:changed run starts node, git and Vite+ several times over and can take 30 s on a
 // loaded machine. Each run is killed past the project's test timeout, and since a run blocks the worker,
@@ -150,16 +222,31 @@ describe("check:changed", { timeout: CHECK_RUN_MS }, () => {
     ["apps/web/src/components/chat/TimelineWorkGroupRows.tsx", true],
     ["apps/web/src/components/sidebar/SidebarThreadRow.tsx", true],
     ["apps/web/test/appScenarios.renders.tsx", true],
+    ["apps/web/test/uiFixtureStates.tsx", true],
     ["apps/web/vite.config.ts", true],
     ["packages/client-runtime/src/state/threads.ts", true],
     ["scripts/render-metrics.ts", true],
     ["packages/contracts/src/orchestration.ts", true],
     ["pnpm-lock.yaml", true],
     ["apps/web/src/components/ChatMarkdown.browser.test.tsx", false],
+    ["apps/web/src/uiFixtureStates.browser.test.tsx", false],
     ["scripts/render-metrics.test.ts", false],
     ["apps/server/src/ws.ts", false],
   ])("runs the render budget when %s changes: %s", (file, runs) => {
     expect(movesRenderBudget(file)).toBe(runs);
+  });
+
+  it.each([
+    ["vite.config.ts", true],
+    ["pnpm-lock.yaml", true],
+    ["oxlint-plugin-t3code/utils.ts", true],
+    ["oxlint-plugin-t3code/rules/require-force-kill-under-deadline.ts", true],
+    ["oxlint-plugin-t3code/rules/require-force-kill-under-deadline.test.ts", false],
+    ["oxlint-plugin-t3code/test/utils.ts", false],
+    ["apps/web/vite.config.ts", false],
+    ["evals/shared/codexSubscription.ts", false],
+  ])("lints the whole repository when %s changes: %s", (file, whole) => {
+    expect(changesLintRules(file)).toBe(whole);
   });
 
   it("bounds the default concurrency by the scarcer of cores and available memory", () => {
@@ -354,6 +441,7 @@ describe("check:changed", { timeout: CHECK_RUN_MS }, () => {
   it.effect.each([
     {
       platform: "linux" as const,
+      cache: { hits: 1, misses: 3 },
       attempts: ([first, middle, last, independent]: Keys) => [
         {
           limit: 2,
@@ -367,12 +455,14 @@ describe("check:changed", { timeout: CHECK_RUN_MS }, () => {
     {
       platform: "linux" as const,
       landing: true,
+      cache: { hits: 1, misses: 2 },
       attempts: ([first, middle, , independent]: Keys) => [
         { limit: 2, completed: [], tasks: [hit(first), failed(middle, 1), failed(independent, 1)] },
       ],
     },
     {
       platform: "win32" as const,
+      cache: { hits: 1, misses: 3 },
       attempts: ([first, middle, last, independent]: Keys) => [
         { limit: 2, completed: [], tasks: [hit(first), failed(middle, 1), failed(independent, 1)] },
         { limit: 1, completed: [first], tasks: [failed(middle, 1)] },
@@ -382,7 +472,7 @@ describe("check:changed", { timeout: CHECK_RUN_MS }, () => {
     },
   ])(
     "resumes after a middle server failure and an interrupted independent group on $platform (landing: $landing)",
-    ({ platform, landing = false, attempts: plan }) =>
+    ({ platform, landing = false, cache: counts, attempts: plan }) =>
       Effect.gen(function* () {
         const fs = yield* FileSystem.FileSystem;
         const directory = yield* slotDirectory;
@@ -429,7 +519,7 @@ describe("check:changed", { timeout: CHECK_RUN_MS }, () => {
           { landing },
         );
         assert.deepStrictEqual(attempts, []);
-        assert.deepStrictEqual(result, { ok: false, output: expected });
+        assert.deepStrictEqual(result, { ok: false, output: expected, cache: counts });
       }).pipe(Effect.provide(NodeServices.layer)),
   );
 
@@ -488,6 +578,41 @@ describe("check:changed", { timeout: CHECK_RUN_MS }, () => {
     }).pipe(Effect.provide(NodeServices.layer)),
   );
 
+  it.effect.each([
+    {
+      name: "whose summary cannot be read",
+      spoil: (cache: string) =>
+        NodeFS.writeFileSync(NodePath.join(cache, "v18", "last-summary.json"), "{ truncated"),
+    },
+    {
+      name: "whose cache cannot be listed",
+      spoil: (cache: string) => {
+        NodeFS.rmSync(cache, { recursive: true });
+        NodeFS.writeFileSync(cache, "");
+      },
+    },
+  ])("passes the test groups $name, counting none", ({ spoil }) =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const directory = yield* slotDirectory;
+      const cache = NodePath.join(directory, "cache");
+      yield* fs.makeDirectory(NodePath.join(cache, "v18"), { recursive: true });
+      const result = yield* runTestGroups(
+        cache,
+        NodePath.join(directory, "request.json"),
+        { files: ["packages/shared/a.test.ts"], groupSize: 1, uncached: [] },
+        1,
+        "linux",
+        () => Effect.sync(() => (spoil(cache), { ok: true, output: "passed\n" })),
+      );
+      assert.deepStrictEqual(result, {
+        ok: true,
+        output: "passed\n",
+        cache: { hits: 0, misses: 0 },
+      });
+    }).pipe(Effect.provide(NodeServices.layer)),
+  );
+
   it.effect(
     "stops remaining test groups at the first real failure when failFast is enabled without a landing turn",
     () =>
@@ -539,6 +664,7 @@ describe("check:changed", { timeout: CHECK_RUN_MS }, () => {
         assert.deepStrictEqual(result, {
           ok: false,
           output: `${middle} failed\n\ncheck:changed: a test group failed in fail-fast mode; the remaining groups were not run.\n`,
+          cache: { hits: 1, misses: 2 },
         });
 
         // A sleep-affected group still gets its one retry before failFast stops remaining groups.
@@ -565,16 +691,26 @@ describe("check:changed", { timeout: CHECK_RUN_MS }, () => {
   );
 
   it.effect.each([
-    { name: "a sleep", wallElapsed: 900_000, awakeElapsed: 1000, slept: true },
-    { name: "an awake stall", wallElapsed: 900_000, awakeElapsed: 900_000, slept: false },
-  ])("distinguishes $name at test exit", ({ wallElapsed, awakeElapsed, slept }) =>
+    { name: "a sleep", elapsedMs: 900_000, awakeElapsed: 1000, slept: true },
+    { name: "an awake stall", elapsedMs: 900_000, awakeElapsed: 900_000, slept: false },
+    // NTP or the Windows time service can step the wall clock by minutes while the tests run.
+    {
+      name: "a stepped wall clock",
+      elapsedMs: 5000,
+      awakeElapsed: 5000,
+      wallStep: 600_000,
+      slept: false,
+    },
+  ])("distinguishes $name at test exit", ({ elapsedMs, awakeElapsed, wallStep = 0, slept }) =>
     Effect.gen(function* () {
       const clock = yield* Clock.Clock;
+      let monotonicMs = 0;
       let wall = 0;
       let awake = 0;
       const result = yield* noticingSleep(
         Effect.sync(() => {
-          wall += wallElapsed;
+          monotonicMs += elapsedMs;
+          wall += elapsedMs + wallStep;
           awake += awakeElapsed;
           return { ok: false };
         }),
@@ -583,6 +719,7 @@ describe("check:changed", { timeout: CHECK_RUN_MS }, () => {
         Effect.provideService(Clock.Clock, {
           ...clock,
           currentTimeMillis: Effect.sync(() => wall),
+          monotonicTimeNanos: Effect.sync(() => BigInt(monotonicMs) * 1_000_000n),
         }),
       );
       assert.deepStrictEqual(result, { ok: false, slept });
@@ -634,6 +771,100 @@ describe("check:changed", { timeout: CHECK_RUN_MS }, () => {
       yield* Fiber.interrupt(fiber);
       assert.deepStrictEqual(storedPasses(shared), ["earlier", "interrupted", "success"]);
     }).pipe(Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect.each([
+    { name: "seeded from the shared cache", earlier: ["earlier"] },
+    { name: "Vite+ creates while the tests run", earlier: [] },
+  ])(
+    "publishes the groups that passed while the tests still run, in a version $name",
+    ({ earlier }) =>
+      Effect.gen(function* () {
+        const directory = yield* slotDirectory;
+        const shared = NodePath.join(directory, "shared");
+        const cache = NodePath.join(directory, "private");
+        for (const key of earlier) storePass(shared, key);
+        yield* Effect.scoped(
+          Effect.gen(function* () {
+            yield* stageTestCache(shared, cache, Effect.succeed([]));
+            storePass(cache, "group 1");
+            storePass(cache, "group 2");
+            yield* TestClock.adjust(PUBLISH_INTERVAL);
+            storePass(cache, "group 3");
+            yield* TestClock.adjust(PUBLISH_INTERVAL);
+            // No finalizer has run, so a run killed now keeps every group.
+            assert.deepStrictEqual(storedPasses(shared), [
+              ...earlier,
+              "group 1",
+              "group 2",
+              "group 3",
+            ]);
+          }),
+        );
+      }).pipe(Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect("publishes a row only after an input check that started after its last write", () =>
+    Effect.gen(function* () {
+      const directory = yield* slotDirectory;
+      const shared = NodePath.join(directory, "shared");
+      const cache = NodePath.join(directory, "private");
+      let checks = 0;
+      // Vite+ keeps writing while the inputs are compared.
+      const changes = Effect.sync(() => {
+        if (checks++ === 0) {
+          using database = new NodeSqlite.DatabaseSync(cacheDb(cache));
+          database
+            .prepare("UPDATE passes SET value = ? WHERE key = ?")
+            .run(Buffer.from("rewritten"), Buffer.from("second"));
+          storePass(cache, "third");
+        }
+        return [];
+      });
+      yield* Effect.scoped(
+        Effect.gen(function* () {
+          yield* stageTestCache(shared, cache, changes);
+          storePass(cache, "first");
+          storePass(cache, "second");
+          yield* TestClock.adjust(PUBLISH_INTERVAL);
+          assert.deepStrictEqual(storedValues(shared), ["first=pass"]);
+        }),
+      );
+      assert.deepStrictEqual(storedValues(shared), [
+        "first=pass",
+        "second=rewritten",
+        "third=pass",
+      ]);
+    }).pipe(Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect(
+    "keeps a run's passes out of the shared cache once its inputs changed, even after they change back",
+    () =>
+      Effect.gen(function* () {
+        const directory = yield* slotDirectory;
+        const shared = NodePath.join(directory, "shared");
+        const cache = NodePath.join(directory, "private");
+        storePass(shared, "earlier");
+        const answers = [["vite.config.ts"]];
+        const outcome = yield* Effect.scoped(
+          Effect.gen(function* () {
+            const { finish } = yield* stageTestCache(
+              shared,
+              cache,
+              Effect.sync(() => answers.shift() ?? []),
+            );
+            storePass(cache, "group 1");
+            yield* TestClock.adjust(PUBLISH_INTERVAL);
+            storePass(cache, "group 2");
+            return yield* finish;
+          }),
+        );
+        assert.deepStrictEqual(
+          [outcome.changed, storedPasses(shared)],
+          [["vite.config.ts"], ["earlier"]],
+        );
+      }).pipe(Effect.provide(NodeServices.layer)),
   );
 
   it.effect("leaves previously published passes intact when the guard changes", () =>
@@ -734,23 +965,109 @@ describe("check:changed", { timeout: CHECK_RUN_MS }, () => {
     }).pipe(Effect.provide(NodeServices.layer)),
   );
 
-  it.effect("rolls back a version when a published table has a different schema", () =>
+  it.effect("rolls back and reports a version when a published table has a different schema", () =>
     Effect.gen(function* () {
       const directory = yield* slotDirectory;
       const shared = NodePath.join(directory, "shared");
       const cache = NodePath.join(directory, "private");
       storePass(shared, "earlier");
-      yield* Effect.scoped(
+      const outcome = yield* Effect.scoped(
         Effect.gen(function* () {
-          yield* stageTestCache(shared, cache, Effect.succeed([]));
+          const { finish } = yield* stageTestCache(shared, cache, Effect.succeed([]));
           storePass(cache, "new");
-          using source = new NodeSqlite.DatabaseSync(cacheDb(cache));
-          using destination = new NodeSqlite.DatabaseSync(cacheDb(shared));
-          source.exec("CREATE TABLE other (key BLOB PRIMARY KEY, value BLOB)");
-          destination.exec("CREATE TABLE other (key BLOB PRIMARY KEY, value TEXT)");
+          {
+            using source = new NodeSqlite.DatabaseSync(cacheDb(cache));
+            using destination = new NodeSqlite.DatabaseSync(cacheDb(shared));
+            source.exec("CREATE TABLE other (key BLOB PRIMARY KEY, value BLOB)");
+            destination.exec("CREATE TABLE other (key BLOB PRIMARY KEY, value TEXT)");
+          }
+          return yield* finish;
         }),
       );
-      assert.deepStrictEqual(storedPasses(shared), ["earlier"]);
+      assert.deepStrictEqual(
+        [outcome.publishFailures, storedPasses(shared)],
+        [["v18: Schema differs for table other"], ["earlier"]],
+      );
+    }).pipe(Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect(
+    "waits for another run to release the shared cache in the last publish, after one while the tests ran found it busy",
+    () =>
+      Effect.gen(function* () {
+        const directory = yield* slotDirectory;
+        const shared = NodePath.join(directory, "shared");
+        const cache = NodePath.join(directory, "private");
+        storePass(shared, "earlier");
+        const writer = yield* holdSharedWriteLock(cacheDb(shared));
+        const outcome = yield* Effect.scoped(
+          Effect.gen(function* () {
+            const { finish } = yield* stageTestCache(shared, cache, Effect.succeed([]));
+            storePass(cache, "group 1");
+            yield* TestClock.adjust(PUBLISH_INTERVAL);
+            assert.deepStrictEqual(storedPasses(shared), ["earlier"]);
+            // Well inside the last publish's wait, which starts at once.
+            writer.commitAfter(500);
+            return yield* finish;
+          }),
+        );
+        yield* writer.committed;
+        assert.deepStrictEqual(
+          [outcome.publishFailures, storedPasses(shared)],
+          [[], ["earlier", "group 1"]],
+        );
+      }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect("commits the other run's write once a read that overlaps its commit ends", () =>
+    Effect.gen(function* () {
+      const shared = NodePath.join(yield* slotDirectory, "shared");
+      storePass(shared, "earlier");
+      const writer = yield* holdSharedWriteLock(cacheDb(shared));
+      {
+        using reader = new NodeSqlite.DatabaseSync(cacheDb(shared));
+        reader.exec("BEGIN");
+        reader.prepare("SELECT count(*) FROM passes").get();
+        writer.commitAfter(0);
+        yield* writer.committing;
+        reader.exec("COMMIT");
+      }
+      yield* writer.committed;
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect.each([
+    { name: "warns about", read: false, warnings: 1 },
+    { name: "leaves to the step", read: true, warnings: 0 },
+  ])("$name the versions it could not publish when the step ends", ({ read, warnings }) =>
+    Effect.gen(function* () {
+      const directory = yield* slotDirectory;
+      const shared = NodePath.join(directory, "shared");
+      const cache = NodePath.join(directory, "private");
+      storePass(shared, "earlier");
+      const warned: Array<string> = [];
+      yield* Effect.scoped(
+        Effect.gen(function* () {
+          const { finish } = yield* stageTestCache(shared, cache, Effect.succeed([]));
+          storePass(cache, "new");
+          {
+            using source = new NodeSqlite.DatabaseSync(cacheDb(cache));
+            using destination = new NodeSqlite.DatabaseSync(cacheDb(shared));
+            source.exec("CREATE TABLE other (key BLOB PRIMARY KEY, value BLOB)");
+            destination.exec("CREATE TABLE other (key BLOB PRIMARY KEY, value TEXT)");
+          }
+          if (read) yield* finish;
+        }),
+      ).pipe(
+        Effect.provideService(Console.Console, {
+          ...globalThis.console,
+          warn: (...args: ReadonlyArray<unknown>) => void warned.push(args.join(" ")),
+        } as Console.Console),
+      );
+      assert.strictEqual(
+        warned.filter((line) => line.includes("v18: Schema differs for table other")).length,
+        warnings,
+      );
     }).pipe(Effect.provide(NodeServices.layer)),
   );
 
@@ -2389,6 +2706,26 @@ describe("check:changed", { timeout: CHECK_RUN_MS }, () => {
     ]);
   });
 
+  it("passes the React Compiler test-name pattern before the coverage test files", () => {
+    const tests = [
+      "apps/web/src/reactCompilerCoverage.test.ts",
+      "apps/mobile/src/reactCompilerCoverage.test.ts",
+    ];
+    const pattern = Array.from(
+      { length: 72 },
+      (_, index) => `compiles apps/web/src/components/Changed${index}\\.tsx$`,
+    ).join("|");
+    assert.deepStrictEqual(compilerCoverageArgs(tests, pattern), [
+      "test",
+      "run",
+      "--maxWorkers",
+      "1",
+      "-t",
+      pattern,
+      ...tests,
+    ]);
+  });
+
   it("names each changed file once, by the tree or, where the tree hides it, by its bytes", () => {
     const before = new Map([
       ["crlf.ts", "lf digest"],
@@ -3987,6 +4324,52 @@ it("compares against an explicit ref instead of the closest remote main", async 
   assert.strictEqual(result.ref, "origin/main");
 });
 
+// A review's admission asks the receipt CLI whether a pass covers the commit, and that CLI works out the
+// commit's base on its own, so it must accept the base a run with no ref picks, whichever remotes there are.
+it.each([{ origin: "A" }, { origin: "A", upstream: "B" }, { "team/upstream": "B" }] as const)(
+  "picks a base whose recorded pass the review admission's covers accepts, with remote mains %o",
+  async (remotes) => {
+    using project = fixture(remotes);
+    const { base } = await compare(project.root, Option.none());
+    const objects = NodePath.join(project.root, ".git", "check-changed-objects");
+    NodeFS.mkdirSync(objects);
+    recordPass(project.root, workingTree(project.root, objects), base);
+    const covers = NodeChildProcess.spawnSync(
+      process.execPath,
+      [
+        NodePath.join(import.meta.dirname, "../.github/scripts/check-changed-receipt.cjs"),
+        "covers",
+        "HEAD",
+      ],
+      { cwd: project.root, encoding: "utf8", env },
+    );
+    assert.deepStrictEqual(
+      { status: covers.status, stderr: covers.stderr },
+      { status: 0, stderr: "" },
+    );
+  },
+);
+
+it("records the pass of a run with no ref where the review admission's covers finds it", () => {
+  using project = launcherFixture();
+  project.git("remote", "add", "origin", NodePath.join(project.root, "missing"));
+  project.git("update-ref", "refs/remotes/origin/main", "HEAD");
+  project.write(project.source, "export const value = 2;\n");
+  project.commit("change");
+  const run = project.run("", "", project.source, [], {}, project.root, null);
+  expect(run.status, run.stdout + run.stderr).toBe(0);
+  expect(run.stdout).toContain("push gate: recorded this pass for HEAD");
+  const covers = NodeChildProcess.spawnSync(
+    process.execPath,
+    [".github/scripts/check-changed-receipt.cjs", "covers", "HEAD"],
+    { cwd: project.root, encoding: "utf8", env },
+  );
+  expect({ status: covers.status, stderr: covers.stderr }).toStrictEqual({
+    status: 0,
+    stderr: "",
+  });
+});
+
 it("lists the ignored inputs that main's pathspecs list, without entering node_modules", async () => {
   using project = fixture({});
   const git = (...args: Array<string>) =>
@@ -4056,7 +4439,7 @@ function cachedGroupFixture() {
   const write = (file: string, content: string) => writeUnder(root, file, content);
   for (const file of [
     "scripts/lib/cached-tests.ts",
-    "scripts/lib/windows-landing.ts",
+    "scripts/lib/server-test-durations.ts",
     "scripts/lib/cached-vitest-options.ts",
     "scripts/lib/run-cached-test-group.ts",
     "scripts/lib/windows-stall.ts",
@@ -4168,7 +4551,7 @@ function launcherFixture(caller: Readonly<Record<string, string>> = {}) {
     "scripts/check-changed-command.ts",
     "scripts/lib/repository-command-source.ts",
     "scripts/lib/cached-tests.ts",
-    "scripts/lib/windows-landing.ts",
+    "scripts/lib/server-test-durations.ts",
     "scripts/lib/cached-vitest-options.ts",
     "scripts/lib/run-cached-test-group.ts",
     "scripts/lib/windows-stall.ts",
@@ -4179,6 +4562,7 @@ function launcherFixture(caller: Readonly<Record<string, string>> = {}) {
     ".github/scripts/check-node-runtime.cjs",
     ".github/scripts/check-changed-receipt.cjs",
     ".github/scripts/landing-turn.cjs",
+    ".github/scripts/awake-clock.cjs",
     ".github/scripts/landing-record.cjs",
     ".github/scripts/check-test-failures.cjs",
     ".github/scripts/windows-check.cjs",
@@ -4462,14 +4846,14 @@ function launcherFixture(caller: Readonly<Record<string, string>> = {}) {
       checkArgs: ReadonlyArray<string> = [],
       extraEnv?: Record<string, string>,
       checkout = root,
-      base = "HEAD",
+      base: string | null = "HEAD",
     ) {
       countCheckRun();
       return spawnCheckRun(
         process.execPath,
         [
           "scripts/check-changed.ts",
-          base,
+          ...(base === null ? [] : [base]),
           ...(checkArgs.includes("--concurrency") ? [] : ["--concurrency", "6"]),
           ...checkArgs,
         ],
@@ -4813,6 +5197,7 @@ it("runs node --test before Vitest, stops remaining slow steps under CHECK_CHANG
     slotWaitMs: 0,
     failedSteps: [],
     checkMode: "fail-fast",
+    testCache: { hits: 0, misses: 1, publishMs: expect.any(Number) },
   });
 
   // With CHECK_CHANGED_FAIL_FAST=1 and no T3_LANDING_TURN, a failing node --test stops the Vitest
@@ -5222,13 +5607,42 @@ it("selectTestTempBase checks /dev/shm directory, mountinfo noexec, free space, 
   expect(shortTmpProbe).not.toHaveBeenCalled();
 });
 
-it("runs apps/server groups in parallel chains with distinct group TMPDIRs and replays cache across chain counts", () => {
+it("rejects stale server duration keys when a test is renamed", () => {
+  using project = launcherFixture();
+  const old = "apps/server/src/old.test.ts";
+  project.write(old, "export {};");
+  project.write(
+    "apps/server/src/testUtils/shardWeights.json",
+    JSON.stringify({ [old]: { linux: 10 } }),
+  );
+  project.commit("record a server test");
+  project.git("mv", old, "apps/server/src/renamed.test.ts");
+  const check = project.run();
+  expect(check.stdout + check.stderr).toContain(`Stale server test durations: ${old}`);
+  expect(check.status).toBe(1);
+});
+
+it("runs apps/server groups in parallel chains with distinct group TMPDIRs and replays cache across chain counts and duration updates", () => {
   using project = launcherFixture();
   project.write("pnpm-workspace.yaml", "packages:\n  - packages/*\n  - apps/*\n");
   project.write(
     "apps/server/package.json",
     JSON.stringify({ name: "@t3tools/server", scripts: { test: "vp test run" } }) + "\n",
   );
+  const sequencer = "apps/server/src/testUtils/weightedShardSequencer.ts";
+  project.write(
+    sequencer,
+    NodeFS.readFileSync(NodePath.join(import.meta.dirname, "..", sequencer), "utf8"),
+  );
+  project.write(
+    "apps/server/vite.config.ts",
+    `
+    import { WeightedShardSequencer } from "./src/testUtils/weightedShardSequencer.ts";
+    export default { test: { sequence: { sequencer: WeightedShardSequencer } } };
+  `,
+  );
+  const table = "apps/server/src/testUtils/shardWeights.json";
+  project.write(table, "{}");
   project.commit("add server package");
 
   // These three names each hash-split into their own group under CHANGED_TEST_GROUP_SIZE = 4.
@@ -5280,7 +5694,11 @@ it("runs apps/server groups in parallel chains with distinct group TMPDIRs and r
   for (const dir of groupTmps) expect(NodeFS.existsSync(dir)).toBe(false);
   expect(NodeFS.existsSync(stepTmp!)).toBe(false);
 
-  // Lowering concurrency changes serverChains (3 -> 1) and task dependsOn, yet every group replays from cache.
+  // Neither the timing data nor the resulting change in chain order is a test input.
+  project.write(
+    table,
+    JSON.stringify({ [serverFiles[0]!]: { linux: 110, win32: 200, darwin: 150 } }),
+  );
   const serial = project.run("", "", project.source, ["--concurrency", "1"]);
   expect(serial.status, serial.stdout + serial.stderr).toBe(0);
   expect(serial.stdout).toContain("pass  test (3 files)");
@@ -5798,6 +6216,30 @@ it.skipIf(isWindowsHost)(
     expect(summaryOf(result.stdout)).toContain("the checkout's file modes or untracked names");
   },
 );
+
+it("names the Git file a test wrote when it discards the test step", () => {
+  using project = launcherFixture();
+  const attributes = NodePath.join(
+    NodePath.dirname(project.capabilities),
+    ".config",
+    "git",
+    "attributes",
+  );
+  project.write(
+    "fixture.test.ts",
+    `import { mkdirSync, writeFileSync } from "node:fs";
+     import { dirname } from "node:path";
+     import { it } from "vite-plus/test";
+     it("writes a file git reads by default", () => {
+       mkdirSync(dirname(${JSON.stringify(attributes)}), { recursive: true });
+       writeFileSync(${JSON.stringify(attributes)}, "* text=auto\\n");
+     });`,
+  );
+
+  const result = project.run();
+  expect(result.status, result.stdout + result.stderr).toBe(1);
+  expect(summaryOf(result.stdout)).toContain("~/.config/git/attributes");
+});
 
 it("passes kept provider variables to every test", () => {
   using project = launcherFixture();

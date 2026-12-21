@@ -35,6 +35,7 @@ import {
 } from "../ui/number-field";
 import { SettingResetButton, SettingsRow, SettingsSection } from "./settingsLayout";
 import { DatabaseStorageNotice } from "./DatabaseStorageNotice";
+import { WorktreeQueuePanel } from "./WorktreeQueuePanel";
 import { AdvancedSettings } from "./AdvancedSettings";
 import { FoldedSettingsSection } from "./FoldedSettingsSection";
 import {
@@ -356,7 +357,9 @@ function CleanupResults({
                           count: entry.files.toLocaleString(getFormattingLocale()),
                         })
                       : null,
-                    entry.bytes !== null ? formatBytes(entry.bytes) : null,
+                    entry.bytes !== null
+                      ? t("Estimated {size}", { size: formatBytes(entry.bytes) })
+                      : null,
                   ]
                     .filter(Boolean)
                     .join(" · ")}
@@ -465,7 +468,7 @@ function CleanupSection() {
         : "",
       description: report
         ? [
-            t("Last run {when}. {size} recovered.", {
+            t("Last run {when}. An estimated {size} recovered.", {
               when: formatRelativeTimeLabel(report.finishedAt, nowMs),
               size: formatBytes(report.bytesFreed),
             }),
@@ -882,6 +885,9 @@ export function StorageCleanupSections() {
   const { connectedEnvironments } = useSettingsScope();
   return (
     <SettingsSection id="storage" title={t("Storage & cleanup")} variant="plain">
+      <SettingScope setting="storage-worktree-queue" requires={["worktreeQueue"]}>
+        <WorktreeQueuePanel />
+      </SettingScope>
       <SettingScope setting="storage-worktrees">
         <WorktreeCleanupSection />
       </SettingScope>

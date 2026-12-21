@@ -280,7 +280,7 @@ describe("EnvironmentProviderSettings routing", () => {
       },
     };
     await using _screen = await render(panel());
-    await userEvent.click(page.getByRole("switch", { name: "Enable Work" }).first());
+    await userEvent.click(page.getByRole("switch", { name: "Enable provider Work" }).first());
 
     expect(state.mutateProviderInstance).toHaveBeenCalledWith(
       {

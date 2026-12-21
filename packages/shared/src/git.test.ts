@@ -4,6 +4,7 @@ import { describe, expect, it } from "vite-plus/test";
 
 import {
   applyGitStatusStreamEvent,
+  availableWorktreeBranch,
   formatGeneratedBranchName,
   buildTemporaryWorktreeBranchName,
   flattenTemporaryWorktreeBranchName,
@@ -16,6 +17,12 @@ import {
   sanitizeFeatureBranchName,
   WORKTREE_BRANCH_PREFIX,
 } from "./git.ts";
+
+it("preserves Unicode whitespace in occupied branch names", () => {
+  const occupied = ["topic\u00a0"];
+  expect(availableWorktreeBranch("topic\u00a0", occupied)).toBeNull();
+  expect(availableWorktreeBranch("topic", occupied)).toBe("topic");
+});
 
 describe("normalizeGitRemoteUrl", () => {
   it.each([

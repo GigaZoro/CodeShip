@@ -43,6 +43,10 @@ public static class CodeShipJobHost {
  [DllImport("kernel32.dll", SetLastError=true)] static extern bool QueryInformationJobObject(IntPtr job, int kind, IntPtr data, uint size, IntPtr returned);
  [DllImport("kernel32.dll", SetLastError=true)] static extern bool TerminateJobObject(IntPtr job, uint code);
  [DllImport("kernel32.dll", SetLastError=true)] static extern bool IsProcessInJob(IntPtr process, IntPtr job, out bool member);
+ [DllImport("kernel32.dll", SetLastError=true)] static extern bool AssignProcessToJobObject(IntPtr job, IntPtr process);
+ [DllImport("kernel32.dll")] static extern IntPtr GetCurrentProcess();
+ [DllImport("kernel32.dll", CharSet=CharSet.Unicode, SetLastError=true)] static extern IntPtr CreateFile(string name, uint access, uint share, IntPtr security, uint disposition, uint flags, IntPtr template);
+ [DllImport("kernel32.dll", SetLastError=true)] static extern bool SetFilePointerEx(IntPtr file, long distance, IntPtr moved, uint method);
  [DllImport("kernel32.dll")] static extern bool CloseHandle(IntPtr handle);
  [DllImport("kernelbase.dll")] static extern bool CompareObjectHandles(IntPtr first, IntPtr second);
  [DllImport("kernel32.dll", CharSet=CharSet.Unicode, SetLastError=true)] static extern bool CreateProcess(string app, StringBuilder command, IntPtr processAttributes, IntPtr threadAttributes, bool inherit, uint flags, IntPtr environment, string cwd, ref StartupEx startup, out ProcessInfo process);
@@ -107,6 +111,12 @@ public static class CodeShipJobHost {
    return length==0 ? "" : Marshal.PtrToStringUni(Marshal.ReadIntPtr(p,IntPtr.Size),length/2);
   } finally { Marshal.FreeHGlobal(p); }
  }
+ // The launcher quotes the host path first, then its arguments: text a member only passes along
+ // sits elsewhere in its command line.
+ static bool LaunchedWith(string line, string arguments) {
+  int end=line.StartsWith("\"",StringComparison.Ordinal) ? line.IndexOf('"',1) : -1;
+  return end>0 && line.Substring(end+1).StartsWith(" "+arguments+" ",StringComparison.Ordinal);
+ }
  static void Publish(string path, string text) {
   File.WriteAllText(path + ".tmp", text);
   File.Move(path + ".tmp", path);
@@ -116,6 +126,23 @@ public static class CodeShipJobHost {
   IntPtr p=Marshal.AllocHGlobal(48);
   try { Check(QueryInformationJobObject(job,1,p,48,IntPtr.Zero)); return unchecked((uint)Marshal.ReadInt32(p,40)); }
   finally { Marshal.FreeHGlobal(p); }
+ }
+ // JOBOBJECT_BASIC_PROCESS_ID_LIST: two counts, then a pointer-sized pid each from offset 8.
+ static List<int> Members(IntPtr job) {
+  for(int room=64;;) {
+   int size=checked(8+room*IntPtr.Size);
+   IntPtr p=Marshal.AllocHGlobal(size);
+   try {
+    Marshal.WriteInt64(p,0,0);
+    bool ok=QueryInformationJobObject(job,3,p,(uint)size,IntPtr.Zero);
+    if(!ok && Marshal.GetLastWin32Error()!=234) throw new Win32Exception();
+    int assigned=Marshal.ReadInt32(p), listed=Marshal.ReadInt32(p,4);
+    if(!ok || listed<assigned) { room=checked(Math.Max(room*2,assigned+16)); continue; }
+    var pids=new List<int>();
+    for(int i=0;i<listed;i++) pids.Add((int)Marshal.ReadIntPtr(p,8+i*IntPtr.Size).ToInt64());
+    return pids;
+   } finally { Marshal.FreeHGlobal(p); }
+  }
  }
  static void Limits(IntPtr job, bool closed) {
   int size=IntPtr.Size==8?144:112;
@@ -171,6 +198,106 @@ public static class CodeShipJobHost {
    } finally { Marshal.FreeHGlobal(table); }
   }
   foreach(var handle in toClose) CloseHandle(handle);
+ }
+ // The command's processes hold the log open for writing, so this opens it sharing writes.
+ static void Report(string log, string line) {
+  try {
+   using(var file=new FileStream(log,FileMode.Append,FileAccess.Write,FileShare.ReadWrite|FileShare.Delete)) {
+    var bytes=Encoding.UTF8.GetBytes(line+Environment.NewLine);
+    file.Write(bytes,0,bytes.Length);
+   }
+  } catch(Exception error) { Console.Error.WriteLine(line+Environment.NewLine+"Could not write it to the command log: "+error.Message); }
+ }
+ static IntPtr Inheritable(string name, uint access, uint disposition) {
+  IntPtr handle=CreateFile(name,access,3,IntPtr.Zero,disposition,0,IntPtr.Zero);
+  Check(handle!=new IntPtr(-1));
+  if(!SetHandleInformation(handle,1,1)) { var error=new Win32Exception(); CloseHandle(handle); throw error; }
+  return handle;
+ }
+ // A command's host joins the command's job before it publishes its own pid, so the pid names a
+ // member a job stop proves, and outlives the command to publish its exit status before it ends the
+ // job and itself. The command gets the log as its output, NUL as its input (a command that reads
+ // it ends instead of waiting) and a console of its own with no window: the host has no console, so
+ // no console event of the command's (Ctrl+C, Ctrl+Break, its closing) reaches it.
+ static int Command(string[] args) {
+  if(args.Length<5) throw new ArgumentException("command takes a job name, the command's folder, its working folder and its command line.");
+  string folder=Path.GetFullPath(args[2]), log=Path.Combine(folder,"output.log");
+  IntPtr job=IntPtr.Zero, input=IntPtr.Zero, output=IntPtr.Zero, attributes=IntPtr.Zero, inherited=IntPtr.Zero;
+  bool initialized=false, started=false;
+  ProcessInfo child=new ProcessInfo();
+  int code=125;
+  string status=null;
+  try {
+   // Windows will not remove a folder a process works in.
+   Directory.SetCurrentDirectory(Environment.SystemDirectory);
+   IntPtr named=CreateJobObject(IntPtr.Zero,args[1]);
+   Check(named!=IntPtr.Zero);
+   // Another command's job: this host must not end it below.
+   if(Marshal.GetLastWin32Error()==183) { CloseHandle(named); throw new InvalidOperationException("Job name already exists"); }
+   job=named;
+   Limits(job,false);
+   Check(AssignProcessToJobObject(job,GetCurrentProcess()));
+   Publish(Path.Combine(folder,"pid"),Process.GetCurrentProcess().Id+" ft:"+Created(GetCurrentProcess()));
+   try { Directory.Move(Path.Combine(folder,"launch-pending"),Path.Combine(folder,"launch-started")); }
+   catch(Exception gate) {
+    code=1;
+    status="1";
+    Report(log,Directory.Exists(Path.Combine(folder,"launch-cancelled")) ? "Command launch was cancelled before it started." : "Could not take the command start gate: "+gate.Message);
+    return code;
+   }
+   input=Inheritable("NUL",0x80000000,3);
+   output=Inheritable(log,0x40000000,4);
+   // As cmd's >> does: write access, from the log's end. Not append access alone, which Cygwin and
+   // MSYS programs (Git Bash's) take for a read-only handle and write nothing to.
+   Check(SetFilePointerEx(output,0,IntPtr.Zero,2));
+   IntPtr size=IntPtr.Zero;
+   InitializeProcThreadAttributeList(IntPtr.Zero,1,0,ref size);
+   attributes=Marshal.AllocHGlobal(size);
+   Check(InitializeProcThreadAttributeList(attributes,1,0,ref size));
+   initialized=true;
+   inherited=Marshal.AllocHGlobal(2*IntPtr.Size);
+   Marshal.WriteIntPtr(inherited,input);
+   Marshal.WriteIntPtr(inherited,IntPtr.Size,output);
+   Check(UpdateProcThreadAttribute(attributes,0,new IntPtr(0x20002),inherited,new IntPtr(2*IntPtr.Size),IntPtr.Zero,IntPtr.Zero));
+   var startup=new StartupEx { attributes=attributes };
+   startup.startup.cb=Marshal.SizeOf(typeof(StartupEx));
+   startup.startup.flags=0x100;
+   startup.startup.input=input; startup.startup.output=output; startup.startup.error=output;
+   var command=new StringBuilder();
+   for(int i=4;i<args.Length;i++) { if(i>4)command.Append(' '); command.Append(Quote(args[i])); }
+   // CREATE_NO_WINDOW | EXTENDED_STARTUPINFO_PRESENT; the command inherits this host's job.
+   Check(CreateProcess(null,command,IntPtr.Zero,IntPtr.Zero,true,0x08080000,IntPtr.Zero,args[3],ref startup,out child));
+   started=true;
+   Check(WaitForSingleObject(child.process,0xffffffff)!=0xffffffff);
+   uint exit;
+   Check(GetExitCodeProcess(child.process,out exit));
+   code=unchecked((int)exit);
+   status=code.ToString();
+   return code;
+  } catch(Exception error) {
+   // A command whose end this host did not see gets no status: its job ends below, unrecorded.
+   if(!started) status="125";
+   Report(log,(started ? "Could not wait for the command: " : "Could not start the command: ")+error.Message);
+   return code;
+  } finally {
+   if(child.process!=IntPtr.Zero) CloseHandle(child.process);
+   if(child.thread!=IntPtr.Zero) CloseHandle(child.thread);
+   if(input!=IntPtr.Zero) CloseHandle(input);
+   if(output!=IntPtr.Zero) CloseHandle(output);
+   if(initialized) DeleteProcThreadAttributeList(attributes);
+   if(attributes!=IntPtr.Zero) Marshal.FreeHGlobal(attributes);
+   if(inherited!=IntPtr.Zero) Marshal.FreeHGlobal(inherited);
+   if(status!=null) {
+    try { Publish(Path.Combine(folder,"exit-status"),status); }
+    catch(Exception error) { Report(log,"Could not record the command's exit status: "+error.Message); }
+   }
+   if(job!=IntPtr.Zero) {
+    // Ends what the command left running, and this host with it.
+    try { Limits(job,true); Check(TerminateJobObject(job,unchecked((uint)code))); }
+    catch(Exception error) { Report(log,"Could not end the command's job: "+error.Message); }
+    CloseHandle(job);
+   }
+  }
  }
  static string Quote(string arg) {
   if(arg.IndexOf('\0') >= 0) throw new ArgumentException("A process argument contains NUL.");
@@ -290,17 +417,17 @@ public static class CodeShipJobHost {
   bool initialized=false, started=false;
   ProcessInfo child=new ProcessInfo();
   string diagnostic=null;
-  string record = args.Length > 2 && (args[0] == "run" || args[0] == "run-raw") ? args[2] : "";
   try {
    if(args.Length < 2) throw new ArgumentException("Expected an operation and a job name or pid.");
    if(args[0]=="stop-tree") return StopTree(args);
+   if(args[0]=="command") return Command(args);
    if(args[0]=="git-path") {
     string target=args[2];
     bool script=target.EndsWith(".cmd",StringComparison.OrdinalIgnoreCase)||target.EndsWith(".bat",StringComparison.OrdinalIgnoreCase);
     // cmd expands a variable once, so a % or ! in the path stays as written; the shim never sees it.
     if(script) Environment.SetEnvironmentVariable("T3CODE_GIT_SHIM",target);
-    args=script ? new[] { "run-raw",args[1],"",Path.Combine(Environment.SystemDirectory,"cmd.exe"),"/d","/v:off","/s","/c","\"set \"T3CODE_GIT_SHIM=\" & \"%T3CODE_GIT_SHIM%\" --exec-path\"" }
-     : new[] { "run",args[1],"",target,"--exec-path" };
+    args=script ? new[] { "run-raw",args[1],Path.Combine(Environment.SystemDirectory,"cmd.exe"),"/d","/v:off","/s","/c","\"set \"T3CODE_GIT_SHIM=\" & \"%T3CODE_GIT_SHIM%\" --exec-path\"" }
+     : new[] { "run",args[1],target,"--exec-path" };
    }
    if(args[0]=="identity") {
     IntPtr process = OpenProcess(0x1000, false, int.Parse(args[1]));
@@ -308,6 +435,24 @@ public static class CodeShipJobHost {
     // The open handle keeps the pid from passing on, so both answers are about one process.
     try { Console.WriteLine(args.Length<3 ? Created(process).ToString() : Created(process)+(CommandLine(process).IndexOf(args[2],StringComparison.Ordinal)>=0 ? " named" : " other")); }
     finally { CloseHandle(process); }
+    return 0;
+   }
+   // A launch whose gate closed before its host published a pid: its job's name alone never
+   // authorizes a stop, a member whose command line is the host started for that command's folder does.
+   if(args[0]=="stop-launch") {
+    if(args.Length!=3) throw new ArgumentException("stop-launch takes a job name and the text its host's command line holds.");
+    job=OpenJobObject(14,false,args[1]);
+    if(job==IntPtr.Zero) { if(Marshal.GetLastWin32Error()==2) { Console.WriteLine("Job already gone."); return 0; } throw new Win32Exception(); }
+    foreach(int pid in Members(job)) {
+     IntPtr member=OpenProcess(0x1000,false,pid);
+     if(member==IntPtr.Zero) { if(Marshal.GetLastWin32Error()==87) continue; throw new Win32Exception(); }
+     try {
+      bool inside;
+      Check(IsProcessInJob(member,job,out inside));
+      if(inside && LaunchedWith(CommandLine(member),args[2])) { Stop(job); return 0; }
+     } finally { CloseHandle(member); }
+    }
+    Console.WriteLine("Job not ours: no member is this command's host.");
     return 0;
    }
    if(args[0]=="stop" || args[0]=="count") {
@@ -331,11 +476,13 @@ public static class CodeShipJobHost {
     return 0;
    }
    bool owned=args[0]=="owned" || args[0]=="owned-raw";
-   if((args[0]!="run" && args[0]!="run-raw" && !owned) || args.Length < 4) throw new ArgumentException("Expected run or owned, job name, pid file or control descriptor and command.");
+   // The command follows the job name, and an owned one's control descriptor.
+   int commandAt=owned ? 3 : 2;
+   if((args[0]!="run" && args[0]!="run-raw" && !owned) || args.Length <= commandAt) throw new ArgumentException("Expected run or owned, job name, control descriptor if owned, and command.");
    if(!owned) {
-    string destination=record.Length==0 ? Environment.GetEnvironmentVariable("T3CODE_WINDOWS_JOB_DIAGNOSTIC") : Path.Combine(Path.GetDirectoryName(Path.GetFullPath(record)),"output.log");
+    string destination=Environment.GetEnvironmentVariable("T3CODE_WINDOWS_JOB_DIAGNOSTIC");
     Environment.SetEnvironmentVariable("T3CODE_WINDOWS_JOB_DIAGNOSTIC",null);
-    if(String.IsNullOrEmpty(destination)) throw new ArgumentException("An unrecorded command host requires a separate diagnostic file.");
+    if(String.IsNullOrEmpty(destination)) throw new ArgumentException("A run requires a separate diagnostic file.");
     diagnostic=Path.GetFullPath(destination);
     // cmd.exe opens redirected output without sharing existing writers.
     using(var writable=new FileStream(diagnostic,FileMode.Append,FileAccess.Write,FileShare.ReadWrite)) {}
@@ -375,8 +522,15 @@ public static class CodeShipJobHost {
    startup.cb=Marshal.SizeOf(typeof(StartupEx));
    startup.flags|=0x100;
    startup.input=GetStdHandle(-10); startup.output=GetStdHandle(-11); startup.error=GetStdHandle(-12);
-   var command=new StringBuilder();
-   for(int i=3;i<args.Length;i++) { if(i>3)command.Append(' '); command.Append((args[0]=="owned-raw" || args[0]=="run-raw") && i>3 ? args[i] : Quote(args[i])); }
+   var command=new StringBuilder(Quote(args[commandAt]));
+   bool raw=args[0]=="owned-raw" || args[0]=="run-raw";
+   // Match libuv for simple arguments. cmd.exe does not recognize switches like "/c" in quotes.
+   var quoteChars=new[]{' ','\t','"'};
+   for(int i=commandAt+1;i<args.Length;i++) {
+    string arg=args[i];
+    bool simple=arg.Length>0 && arg.IndexOfAny(quoteChars)<0;
+    command.Append(' ').Append(raw || simple ? arg : Quote(arg));
+   }
    IntPtr size=IntPtr.Zero;
    InitializeProcThreadAttributeList(IntPtr.Zero,2,0,ref size);
    attributes=Marshal.AllocHGlobal(size);
@@ -398,7 +552,6 @@ public static class CodeShipJobHost {
    Check(CreateProcess(null,command,IntPtr.Zero,IntPtr.Zero,true,0x80004,IntPtr.Zero,null,ref extended,out child));
    ReleaseStreams(startup,control,reply);
    Directory.SetCurrentDirectory(Environment.SystemDirectory);
-   if(record.Length != 0) Publish(record, child.pid + " ft:" + Created(child.process));
    if(owned) SendControl(reply,"S " + child.pid + " " + Created(child.process));
    Check(ResumeThread(child.thread)!=0xffffffff);
    started=true;
@@ -413,14 +566,6 @@ public static class CodeShipJobHost {
    else if(reply==IntPtr.Zero) Console.Error.WriteLine(message);
    if(reply!=IntPtr.Zero) {
     try { SendControl(reply,"E " + (error is Win32Exception ? ((Win32Exception)error).NativeErrorCode : 0) + " " + Convert.ToBase64String(Encoding.UTF8.GetBytes(started ? message : error.Message))); } catch {}
-   }
-   if(!started && record.Length != 0) {
-    try {
-     Publish(Path.Combine(Path.GetDirectoryName(record), "exit-status"), "125");
-    } catch(Exception outputError) {
-     if(diagnostic!=null) File.AppendAllText(diagnostic,outputError.Message+Environment.NewLine);
-     else Console.Error.WriteLine(outputError.Message);
-    }
    }
    return 125;
   }

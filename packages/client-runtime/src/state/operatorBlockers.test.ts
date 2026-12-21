@@ -6,7 +6,11 @@ import type {
 } from "@t3tools/contracts";
 import { describe, expect, it } from "vite-plus/test";
 
-import type { DetectedManualStepEntry, ManualStepsView } from "./manualSteps.ts";
+import type {
+  DetectedManualStepEntry,
+  ManualStepsView,
+  MemoryStarvationEntry,
+} from "./manualSteps.ts";
 import {
   MAX_VISIBLE_OPERATOR_BLOCKERS,
   OPERATOR_BLOCKER_KINDS,
@@ -61,7 +65,11 @@ const listed = (input: {
 
 const hold = (
   instanceId: string,
-  options: { readonly apiCredit?: boolean; readonly environmentId?: EnvironmentId } = {},
+  options: {
+    readonly apiCredit?: boolean;
+    readonly chargeStopped?: boolean;
+    readonly environmentId?: EnvironmentId;
+  } = {},
 ): OperatorUsageHold => ({
   environmentId: options.environmentId ?? environmentId,
   machine: "Mac",
@@ -70,18 +78,30 @@ const hold = (
   hold: {
     instanceId: instanceId as ProviderInstanceId,
     ...(options.apiCredit === true ? { apiCredit: true } : {}),
+    ...(options.chargeStopped ? { chargeStopped: true } : {}),
   },
+});
+
+const starved = (machine: string): MemoryStarvationEntry => ({
+  environmentId: `environment-${machine}` as EnvironmentId,
+  machine,
+  since: "2026-12-07T12:45:00.000Z",
+  latestAt: "2026-12-07T16:47:00.000Z",
+  shortage: { kind: "pressure", totalBytes: 24 * 1024 ** 3, pressure: "warn" },
+  holder: { name: "fseventsd", pid: 282, bytes: 9907 * 1024 ** 2 },
 });
 
 const select = (input: {
   threads?: ReadonlyArray<string>;
   manualSteps?: ManualStepsView | null;
+  memoryStarvations?: ReadonlyArray<MemoryStarvationEntry>;
   usageHolds?: ReadonlyArray<OperatorUsageHold>;
   canRetryHold?: (hold: OperatorUsageHold) => boolean;
 }) =>
   selectOperatorBlockers({
     threads: input.threads ?? [],
     manualSteps: input.manualSteps ?? null,
+    memoryStarvations: input.memoryStarvations ?? [],
     usageHolds: input.usageHolds ?? [],
     canRetryHold: input.canRetryHold ?? (() => true),
   });
@@ -94,6 +114,7 @@ describe("selectOperatorBlockers", () => {
     expect(OPERATOR_BLOCKER_KINDS).toEqual([
       "provider-sign-in",
       "mcp-sign-in",
+      "memory-starved",
       "usage-hold",
       "manual-step",
     ]);
@@ -131,6 +152,7 @@ describe("selectOperatorBlockers", () => {
         detected: [detected("login-expired", "a"), detected("mcp-needs-auth", "b", "linear")],
         steps: [manualStep("s1")],
       }),
+      memoryStarvations: [starved("Mac")],
       usageHolds: [hold("codex")],
     });
     const kinds: ReadonlyArray<string> = OPERATOR_BLOCKER_KINDS;
@@ -140,7 +162,7 @@ describe("selectOperatorBlockers", () => {
     );
   });
 
-  it("ranks sign-ins, then MCP, then holds, then manual steps, money decisions first", () => {
+  it("ranks sign-ins, MCP, memory-starved machines, holds, then manual steps, money first", () => {
     const selection = select({
       manualSteps: listed({
         detected: [detected("mcp-needs-auth", "b", "linear"), detected("login-expired", "a")],
@@ -149,16 +171,22 @@ describe("selectOperatorBlockers", () => {
           manualStep("money", { kind: "needs-you", updatedAt: "2026-12-06T08:00:00.000Z" }),
         ],
       }),
+      memoryStarvations: [starved("VPS"), starved("Mac")],
       usageHolds: [hold("codex")],
     });
     expect(selection.blockers.map((blocker) => blocker.kind)).toEqual([
       "provider-sign-in",
       "mcp-sign-in",
+      "memory-starved",
+      "memory-starved",
       "usage-hold",
       "manual-step",
       "manual-step",
     ]);
-    expect(selection.blockers.map((blocker) => blocker.key).slice(3)).toEqual([
+    expect(selection.blockers.map((blocker) => blocker.key).slice(2)).toEqual([
+      "memory-starved:environment-Mac",
+      "memory-starved:environment-VPS",
+      "usage-hold:environment-mac:codex",
       "manual-step:money",
       "manual-step:hands",
     ]);
@@ -231,6 +259,12 @@ describe("selectOperatorBlockers", () => {
     });
     expect(batchKinds(selection)).toEqual(["provider-sign-in", "usage-hold"]);
     expect(batchKinds(select({ usageHolds: [hold("codex")] }))).toEqual([]);
+  });
+
+  it("keeps charge stops visible and excludes them from retry batches", () => {
+    const selection = select({ usageHolds: [hold("a", { chargeStopped: true }), hold("b")] });
+    expect(selection.blockers).toHaveLength(2);
+    expect(batchKinds(selection)).toEqual([]);
   });
 
   it("keeps API-credit checks out of every batch, since a check can issue a billable request", () => {

@@ -4,10 +4,7 @@ import { EnvironmentId, NodeId, ProjectId, ThreadId } from "@t3tools/contracts/b
 import type { RepositoryIdentity } from "@t3tools/contracts/environment";
 import type { ThreadPullRequestLink } from "@t3tools/contracts/threadPullRequest";
 import { SourceControlProviderKind } from "@t3tools/contracts/sourceControl";
-import type {
-  OrchestrationV2AppThread,
-  OrchestrationV2ThreadShell,
-} from "@t3tools/contracts/orchestrationV2";
+import type { OrchestrationV2AppThread } from "@t3tools/contracts/orchestrationV2";
 import {
   type OrchestratorMcpCapabilitiesResult,
   type OrchestratorMcpDelegateTaskInput,
@@ -753,6 +750,20 @@ describe("MachinePlacement.readLocalCapacity counts each slot under its checkout
     },
   };
 
+  it.effect("keeps the capacity root when the checkout has no repository identity", () =>
+    Effect.gen(function* () {
+      const [repo] = yield* MachinePlacement.makeSlotRepositoryResolver(
+        slotDeps,
+        [],
+      ).repositoriesOf({
+        id: ThreadId.make("thread:local"),
+        projectId: PARENT_PROJECT_ID,
+        worktreePath: "/checkout/no-remote",
+      });
+      assert.equal(repo?.workspaceRoot, `/workspace/${PARENT_PROJECT_ID}`);
+    }),
+  );
+
   interface FixtureThread {
     readonly name: string;
     readonly projectId?: ProjectId;
@@ -772,6 +783,7 @@ describe("MachinePlacement.readLocalCapacity counts each slot under its checkout
 
   const read = (input: {
     readonly threads: ReadonlyArray<FixtureThread>;
+    readonly onWaitRead?: (threadId: ThreadId) => void;
     readonly awaitingLanding?: ReadonlyArray<string>;
     readonly wake?: string;
     readonly wakeCheckout?: string;
@@ -853,11 +865,13 @@ describe("MachinePlacement.readLocalCapacity counts each slot under its checkout
             ? Effect.fail(new ProjectionStoreThreadNotFoundError({ threadId }))
             : Effect.succeed(found);
         },
-        getThreadShell: (threadId) =>
-          Effect.succeed({
-            blockedOnThreadWait:
-              input.threads.find((fixture) => idOf(fixture.name) === threadId)?.blocked === true,
-          } as OrchestrationV2ThreadShell),
+        isBlockedOnThreadWait: (threadId) =>
+          Effect.sync(() => {
+            input.onWaitRead?.(threadId);
+            return (
+              input.threads.find((fixture) => idOf(fixture.name) === threadId)?.blocked === true
+            );
+          }),
       }),
       ...slotDeps,
       ...(input.wake === undefined ? {} : { wakeThreadId: idOf(input.wake) }),
@@ -885,6 +899,33 @@ describe("MachinePlacement.readLocalCapacity counts each slot under its checkout
     (capacity.implementationSlotHoldersByRepo?.[key] ?? [])
       .map((holder) => holder.title)
       .toSorted();
+
+  it.effect(
+    "counts local turns without a repository and lends only to their running children",
+    () =>
+      Effect.gen(function* () {
+        const projectId = ProjectId.make("project:scratch");
+        const parent = { name: "parent", projectId, blocked: true };
+        const child = { name: "child", projectId, parent: "parent" };
+        const idle = { ...child, turning: false, wakeReason: "usage limit" } as const;
+        const unrelated = { name: "other", projectId };
+        for (const [threads, seats, reads] of [
+          [[parent], 1, []],
+          [[parent, idle], 1, []],
+          [[parent, child], 1, ["thread:parent"]],
+          [[parent, unrelated], 2, []],
+        ] as const) {
+          const inspected: ThreadId[] = [];
+          const { capacity } = yield* read({ threads, onWaitRead: (id) => inspected.push(id) });
+          assert.equal(capacity.occupiedImplementationSeats, seats);
+          assert.deepEqual(capacity.activeImplementationThreadsByRepo, {});
+          assert.deepEqual(
+            inspected,
+            reads.map((id) => ThreadId.make(id)),
+          );
+        }
+      }),
+  );
 
   it.effect(
     "counts a project-root chat landing another repository under that repository, not its project",
@@ -1052,7 +1093,7 @@ describe("MachinePlacement.readLocalCapacity counts each slot under its checkout
     it("runs each turn in a seat and a waiting member's seat in a child it delegated", () => {
       const cases: ReadonlyArray<[string, ReadonlyArray<MachinePlacement.SeatMember>, number]> = [
         ["no members", [], 0],
-        ["an idle unit", [member("a", null, "idle"), member("b", "a", "idle")], 1],
+        ["an idle unit", [member("a", null, "idle"), member("b", "a", "idle")], 0],
         [
           "a waiting parent of an idle child",
           [member("a", null, "waits"), member("b", "a", "idle")],
@@ -1091,6 +1132,29 @@ describe("MachinePlacement.readLocalCapacity counts each slot under its checkout
 
     const seatsOf = (threads: ReadonlyArray<FixtureThread>) =>
       read({ threads }).pipe(Effect.map(({ capacity }) => capacity.occupiedImplementationSeats));
+
+    it.effect("keeps repository slots for idle work and a seat for automatic command wakes", () =>
+      Effect.gen(function* () {
+        const { capacity } = yield* read({
+          threads: [
+            { name: "writing" },
+            { name: "limited", turning: false, wakeReason: "usage limit" },
+            {
+              name: "waiting",
+              turning: false,
+              commands: [
+                {
+                  command: "node tools/machine-test-gate.mjs -- node test",
+                  cwd: "/wt/codeship-a",
+                },
+              ],
+            },
+          ],
+        });
+        assert.equal(capacity.activeImplementationThreadsByRepo?.[CODESHIP_KEYS[0]!], 3);
+        assert.equal(capacity.occupiedImplementationSeats, 2);
+      }),
+    );
 
     it.effect("gives each concurrently running child its own seat", () =>
       Effect.gen(function* () {
@@ -2735,13 +2799,33 @@ describe("MachinePlacement places delegations by free seats (AB#11281)", () => {
     readonly pushesTo?: string;
     readonly pushes: Array<string>;
     readonly pushFails?: boolean;
+    readonly saved?: "private" | "on origin" | "on another remote" | "mixed";
   }): MachinePlacement.ResolveAutomaticPlacementInput["git"] => {
     let pushed = false;
     return {
-      execute: ({ args }) => {
+      execute: ({ args, stdin }) => {
         if (args[0] === "branch") return runGit(pushed ? "  origin/feature\n" : "");
         if (args[0] === "symbolic-ref")
           return runGit(input.branch === null ? "" : `${input.branch}\n`);
+        if (args.includes("refs/archive/t3-saved/")) {
+          if (!input.saved) return runGit("");
+          const heads =
+            input.saved === "mixed" ? ["a".repeat(40), "b".repeat(40)] : ["a".repeat(40)];
+          return runGit(heads.join("\n") + "\n");
+        }
+        if (args[0] === "rev-list") {
+          assert.deepEqual(args, [
+            "rev-list",
+            "--max-count=1",
+            "--not",
+            "--remotes=origin",
+            "--not",
+            "--stdin",
+          ]);
+          assert.include(stdin, "a".repeat(40));
+          if (input.saved === "mixed") assert.include(stdin, "b".repeat(40));
+          return runGit(input.saved === "on origin" ? "" : "b".repeat(40) + "\n");
+        }
         if (args[0] === "for-each-ref") return runGit(`${input.defaultBranch ?? "main"}\n`);
         if (args[0] === "rev-parse") return runGit("origin/main\n");
         return Effect.die(`unexpected git ${args.join(" ")}`);
@@ -2760,6 +2844,21 @@ describe("MachinePlacement places delegations by free seats (AB#11281)", () => {
       },
     };
   };
+
+  it.effect.each(["private", "on another remote", "mixed", "on origin"] as const)(
+    "only publishes a descendant if all saved work reached the destination (%s)",
+    (saved) =>
+      Effect.gen(function* () {
+        const pushes: Array<string> = [];
+        const placed = yield* place({
+          here: fullHere,
+          peers: [[PEER_A_ID, linuxPeer]],
+          git: unpushedGit({ branch: "cs/feature", pushes, saved }),
+        });
+        assert.equal(placed, saved === "on origin" ? PEER_A_ID : undefined);
+        assert.deepEqual(pushes, saved === "on origin" ? ["/wt/parent-feature:cs/feature"] : []);
+      }),
+  );
 
   it.effect("publishes the parent's unpushed branch once a peer wins, then places there", () =>
     Effect.gen(function* () {

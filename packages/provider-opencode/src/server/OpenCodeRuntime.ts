@@ -31,7 +31,6 @@ import * as Schedule from "effect/Schedule";
 import * as Stream from "effect/Stream";
 import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as Base64Url from "effect/encoding/Base64Url";
-import * as ChildProcess from "effect/process/ChildProcess";
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 
 import { HoldThroughFifo, signalSpawnedGroup } from "@t3tools/shared/processGroup";
@@ -52,7 +51,7 @@ import {
   getModelSelectionStringOptionValue,
 } from "@t3tools/shared/model";
 import { parseSemver } from "@t3tools/shared/semver";
-import { resolveSpawnCommand } from "@t3tools/shared/shell";
+import { makeResolvedCommand, resolveSpawnCommand } from "@t3tools/shared/shell";
 import { endingWindowsTrees } from "@t3tools/shared/windowsProcessTree";
 const encodeUnknownJsonStringExit = Schema.encodeUnknownExit(Schema.fromJsonString(Schema.Unknown));
 const OPENCODE_EMPTY_CONFIG_CONTENT = "{}";
@@ -560,9 +559,8 @@ const makeOpenCodeRuntime = Effect.gen(function* () {
         input.cwd,
       );
       const child = yield* spawner.spawn(
-        ChildProcess.make(spawnCommand.command, spawnCommand.args, {
+        makeResolvedCommand(spawnCommand, {
           detached: hostPlatform !== "win32",
-          shell: spawnCommand.shell,
           ...(input.cwd ? { cwd: input.cwd } : {}),
           ...(input.environment ? { env: input.environment } : { extendEnv: true }),
         }),
@@ -672,9 +670,8 @@ const makeOpenCodeRuntime = Effect.gen(function* () {
     // On Windows what the server left running ends with it, also after it exited.
     const child = yield* endingWindowsTrees(spawner, hostPlatform)
       .spawn(
-        ChildProcess.make(spawnCommand.command, spawnCommand.args, {
+        makeResolvedCommand(spawnCommand, {
           detached: hostPlatform !== "win32",
-          shell: spawnCommand.shell,
           env: {
             ...input.environment,
             OPENCODE_SERVER_PASSWORD: serverPassword,

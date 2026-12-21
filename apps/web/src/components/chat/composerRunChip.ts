@@ -1,4 +1,4 @@
-import type { RuntimeMode } from "@t3tools/contracts";
+import type { KeybindingCommand, RuntimeMode } from "@t3tools/contracts";
 
 import { t } from "~/i18n";
 import { runtimeModeConfig } from "./runtimeModeConfig";
@@ -8,6 +8,28 @@ import { runtimeModeConfig } from "./runtimeModeConfig";
  * caps how many there are; the one run chip holds model, effort, speed and permissions.
  */
 export const COMPOSER_RESTING_CONTROLS = ["run"] as const;
+
+/**
+ * Composer choice and action controls kept off the resting footer (inside the run chip, the
+ * thread details card, or conditional shelves). Every entry stays reachable from the command
+ * palette with its shortcut where one exists.
+ */
+export const COMPOSER_NON_RESTING_CONTROLS = [
+  { id: "model", shortcutCommand: "modelPicker.toggle" },
+  { id: "effort", shortcutCommand: "composer.effort" },
+  { id: "mode", shortcutCommand: "composer.mode" },
+  { id: "host", shortcutCommand: "composer.host" },
+  { id: "workspace", shortcutCommand: "composer.workspace" },
+  { id: "branch", shortcutCommand: "composer.branch" },
+  { id: "previousWorktree", shortcutCommand: "composer.previousWorktree" },
+  { id: "stash", shortcutCommand: "composer.stash" },
+  { id: "dictation", shortcutCommand: "composer.dictation" },
+] as const satisfies ReadonlyArray<{
+  readonly id: string;
+  readonly shortcutCommand?: KeybindingCommand;
+}>;
+
+export type ComposerNonRestingControlId = (typeof COMPOSER_NON_RESTING_CONTROLS)[number]["id"];
 
 /** Modes that run without asking; the run chip names them even when they are the default. */
 const RISKY_RUNTIME_MODES: ReadonlySet<RuntimeMode> = new Set(["full-access"]);

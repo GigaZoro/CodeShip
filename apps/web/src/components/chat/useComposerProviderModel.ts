@@ -22,37 +22,56 @@ import { resolveComposerProviderSelection } from "../ChatView.logic";
 
 const NO_PROVIDER_MODELS: ServerProvider["models"] = [];
 
+type ComposerModelInput = Omit<
+  Parameters<typeof resolveComposerProviderSelection>[0],
+  "entries"
+> & {
+  readonly providerStatuses: ReadonlyArray<ServerProvider>;
+  readonly settings: UnifiedSettings;
+  readonly activeProjectId: ProjectId | null;
+  readonly threadModelSelection: ModelSelection | null | undefined;
+  readonly projectModelSelection: ModelSelection | null | undefined;
+  readonly threadStarted: boolean;
+};
+
 /**
  * The provider instances the composer offers, which one is selected, and the model and options
  * the draft resolves to on it. The draft store is read first so every derivation follows the only
  * hook here; in the composer body they would straddle its later hooks and lose their cache.
  */
 export function useComposerProviderModel(
-  input: Omit<Parameters<typeof resolveComposerProviderSelection>[0], "entries"> & {
-    readonly providerStatuses: ReadonlyArray<ServerProvider>;
-    readonly settings: UnifiedSettings;
-    readonly activeProjectId: ProjectId | null;
+  input: ComposerModelInput & {
     readonly threadRef: ScopedThreadRef | DraftId;
-    readonly threadModelSelection: ModelSelection | null | undefined;
-    readonly projectModelSelection: ModelSelection | null | undefined;
     readonly promptInjectionState: ReturnType<typeof getComposerPromptInjectionState>;
-    readonly threadStarted: boolean;
   },
+) {
+  const draftModelState = useComposerDraftModelState(input.threadRef);
+  const model = resolveComposerProviderModel(input, draftModelState);
+  const composerProviderState = getComposerProviderState({
+    provider: model.selectedProvider,
+    model: model.selectedModel,
+    models: model.selectedProviderModels,
+    promptInjectionState: input.promptInjectionState,
+    modelOptions: model.composerModelOptions?.[model.selectedInstanceId],
+  });
+  return { ...model, composerProviderState };
+}
+
+export function resolveComposerProviderModel(
+  input: ComposerModelInput,
+  draftModelState: ReturnType<typeof useComposerDraftModelState>,
 ) {
   const {
     providerStatuses,
     settings,
     activeProjectId,
-    threadRef,
     threadModelSelection,
     projectModelSelection,
-    promptInjectionState,
     candidateInstanceIds,
     lockedProvider,
     lockedInstanceId,
     threadStarted,
   } = input;
-  const draftModelState = useComposerDraftModelState(threadRef);
   const providerInstanceEntries: ReadonlyArray<ProviderInstanceEntry> = providerInstanceEntriesFor(
     providerStatuses,
     settings,
@@ -85,13 +104,6 @@ export function useComposerProviderModel(
     settings,
   });
   const selectedProviderModels = selection.selectedProviderEntry?.models ?? NO_PROVIDER_MODELS;
-  const composerProviderState = getComposerProviderState({
-    provider: selectedProvider,
-    model: modelState.selectedModel,
-    models: selectedProviderModels,
-    promptInjectionState,
-    modelOptions: modelState.modelOptions?.[selectedInstanceId],
-  });
   return {
     providerInstanceEntries,
     ...selection,
@@ -101,6 +113,21 @@ export function useComposerProviderModel(
     composerModelOptions: modelState.modelOptions,
     selectedModel: modelState.selectedModel,
     quotaAwareAutoSelection: modelState.quotaAwareAutoSelection,
-    composerProviderState,
   };
+}
+
+export function resolveComposerProviderAvailability(input: {
+  readonly threadStarted: boolean;
+  readonly multipleModelSelections?: ReadonlyArray<ModelSelection> | null;
+  readonly quotaAwareAutoSelection: ModelSelection | null;
+  readonly supportsQuotaAwareAuto: boolean;
+  readonly selectedProviderEntry: ProviderInstanceEntry | undefined;
+}) {
+  const multiple = input.multipleModelSelections ?? null;
+  const freshAuto =
+    !input.threadStarted && multiple === null ? input.quotaAwareAutoSelection : null;
+  const noProviderAvailable = freshAuto
+    ? !input.supportsQuotaAwareAuto
+    : input.selectedProviderEntry === undefined && multiple === null;
+  return { freshAuto, noProviderAvailable };
 }

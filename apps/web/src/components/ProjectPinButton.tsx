@@ -4,21 +4,28 @@ import { PinIcon, PinOffIcon } from "lucide-react";
 import type { KeyboardEvent } from "react";
 
 import { resolveShortcutCommand } from "../keybindings";
+import { reportShortcutRun } from "../shortcuts/commandRuns";
 
 import { cn } from "~/lib/utils";
 import { Button } from "./ui/button";
 
-/** The thread pin shortcut, which pins the highlighted row in a project list. */
-export function isProjectPinShortcut(
+/**
+ * Takes the thread pin shortcut, which pins the highlighted row in a project list: when the key
+ * is that shortcut, stops it and counts the run, and the caller pins the row.
+ */
+export function takeProjectPinShortcut(
   event: KeyboardEvent,
   keybindings: ResolvedKeybindingsConfig,
 ): boolean {
-  return (
-    resolveShortcutCommand(event.nativeEvent, keybindings, {
-      platform: navigator.platform,
-      context: { modelPickerOpen: false, editableFocus: true },
-    }) === "thread.pin"
-  );
+  const command = resolveShortcutCommand(event.nativeEvent, keybindings, {
+    platform: navigator.platform,
+    context: { modelPickerOpen: false, editableFocus: true },
+  });
+  if (command !== "thread.pin") return false;
+  event.preventDefault();
+  event.stopPropagation();
+  reportShortcutRun(event, command);
+  return true;
 }
 
 /**

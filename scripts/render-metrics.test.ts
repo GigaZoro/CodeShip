@@ -58,13 +58,19 @@ describe("nondeterministic", () => {
     ).toEqual(["type"]);
   });
 
-  it("does not compare scenarios whose commits depend on frame timing", () => {
+  it("reports render drift even for scenarios whose commits are null", () => {
     expect(
       nondeterministic([
-        { switch: { commits: null, renders: 1063, components: { Tooltip: 64 } } },
-        { switch: { commits: null, renders: 1087, components: { Tooltip: 66 } } },
+        {
+          switch: { commits: null, renders: 1063, components: { Tooltip: 64 } },
+          steady: { commits: null, renders: 230, components: { Row: 30 } },
+        },
+        {
+          switch: { commits: null, renders: 1087, components: { Tooltip: 66 } },
+          steady: { commits: null, renders: 230, components: { Row: 30 } },
+        },
       ]),
-    ).toEqual([]);
+    ).toEqual(["switch"]);
   });
 
   it("ignores long tasks, which vary with the machine", () => {
@@ -79,10 +85,10 @@ describe("nondeterministic", () => {
 });
 
 describe("checkBudget", () => {
-  const report = (commits: number | null, totalMs?: number) => ({
+  const report = (commits: number | null, totalMs?: number, renders = 10) => ({
     commits,
-    renders: 10,
-    components: { Row: 10 },
+    renders,
+    components: { Row: renders },
     ...(totalMs === undefined ? {} : { longTasks: { count: 1, totalMs, maxMs: totalMs } }),
   });
 
@@ -92,11 +98,33 @@ describe("checkBudget", () => {
     ]);
   });
 
-  it("passes growth within 15% or 2 commits, fewer commits and uncounted scenarios", () => {
+  it("fails a scenario whose renders grew more than 15% even when commits stay flat or null", () => {
     expect(
       checkBudget(
-        { stream: report(100), mount: report(20), switch: report(null), open: report(7) },
-        { stream: report(115), mount: report(10), switch: report(null), open: report(9) },
+        { stream: report(null, undefined, 250), sidebar: report(1, undefined, 20) },
+        { stream: report(null, undefined, 688), sidebar: report(1, undefined, 320) },
+      ).failures,
+    ).toEqual([
+      "stream: 688 renders, over the budget of 287 (baseline 250, plus 15% or 2, whichever is more)",
+      "sidebar: 320 renders, over the budget of 23 (baseline 20, plus 15% or 2, whichever is more)",
+    ]);
+  });
+
+  it("passes growth within 15% or 2 commits/renders, fewer commits and uncounted scenarios", () => {
+    expect(
+      checkBudget(
+        {
+          stream: report(100, undefined, 100),
+          mount: report(20, undefined, 20),
+          switch: report(null, undefined, 100),
+          open: report(7, undefined, 10),
+        },
+        {
+          stream: report(115, undefined, 115),
+          mount: report(10, undefined, 10),
+          switch: report(null, undefined, 115),
+          open: report(9, undefined, 12),
+        },
       ),
     ).toEqual({ failures: [], warnings: [] });
   });

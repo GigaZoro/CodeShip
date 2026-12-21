@@ -1,19 +1,18 @@
-import { MessageId, ThreadId } from "@t3tools/contracts";
+import { MessageId } from "@t3tools/contracts";
 import { AtomRegistry } from "effect/reactivity";
 import { describe, expect, it, vi } from "vite-plus/test";
 
+import { appAtomRegistry } from "../../rpc/atomRegistry";
 import type { ChatMessage } from "../../types";
 import {
-  applyOptimisticUserMessagesAction,
-  createOptimisticBlobPreviews,
-  dropOptimisticHandoff,
-  emptyOptimisticUserMessages,
+  beginOptimisticMessage,
+  createSendInFlight,
+  finishOptimisticHandoffs,
   loadedHandoffMessageIdsAtom,
+  optimisticUserMessagesAtom,
   reconcileOptimisticUserMessages,
+  visibleOptimisticUserMessagesAtom,
 } from "./optimisticUserMessages";
-
-const threadA = ThreadId.make("thread-a");
-const threadB = ThreadId.make("thread-b");
 
 function message(id: string, previewUrl?: string): ChatMessage {
   return {
@@ -44,85 +43,86 @@ function message(id: string, previewUrl?: string): ChatMessage {
 const ids = (...values: string[]) => new Set(values.map((value) => MessageId.make(value)));
 
 describe("optimistic user messages", () => {
-  it("an acknowledged message stays gone after the server drops its row", () => {
-    let state = applyOptimisticUserMessagesAction(emptyOptimisticUserMessages(threadA), threadA, [
-      message("m1"),
-      message("m2", "blob:two"),
-    ]);
-    state = reconcileOptimisticUserMessages(state, threadA, ids("m1", "m2"));
-    expect(state.messages).toEqual([]);
-    expect(state.handoff).toEqual({ m2: ["blob:two"] });
+  it("keeps a successful send until its echo and never restores it after a rewind", () => {
+    const key = "host:echo";
+    const atom = optimisticUserMessagesAtom(key);
+    using _view = { [Symbol.dispose]: appAtomRegistry.mount(atom) };
+    const sent = message("m1");
+    beginOptimisticMessage(key, sent);
+    expect(appAtomRegistry.get(atom).messages).toEqual([sent]);
 
-    // A cancelled queued run or a rewind removes the server's copy again.
-    state = reconcileOptimisticUserMessages(state, threadA, ids());
-    expect(state.messages).toEqual([]);
-
-    state = dropOptimisticHandoff(state, threadA, MessageId.make("m2"));
-    expect(state.handoff).toEqual({});
+    const pending = beginOptimisticMessage(key, message("m2"));
+    appAtomRegistry.update(atom, (state) => reconcileOptimisticUserMessages(state, ids("m1")));
+    expect(appAtomRegistry.get(atom).messages.map((row) => row.id)).toEqual(["m2"]);
+    expect(pending.acknowledgedAfterFailure()).toBe(false);
+    expect(appAtomRegistry.getNodes().has(visibleOptimisticUserMessagesAtom(key))).toBe(false);
+    pending.discard();
+    expect(reconcileOptimisticUserMessages(appAtomRegistry.get(atom), ids()).messages).toEqual([]);
   });
 
-  it("releases the previous thread's messages when the thread changes", () => {
-    let state = applyOptimisticUserMessagesAction(emptyOptimisticUserMessages(threadA), threadA, [
-      message("a1"),
-    ]);
-    state = reconcileOptimisticUserMessages(state, threadB, ids());
-    state = reconcileOptimisticUserMessages(state, threadA, ids());
-    expect(state).toEqual(emptyOptimisticUserMessages(threadA));
+  it("isolates the same thread id on different machines even when the first send fails late", () => {
+    const a = optimisticUserMessagesAtom("first:thread");
+    const b = optimisticUserMessagesAtom("second:thread");
+    using _viewA = { [Symbol.dispose]: appAtomRegistry.mount(a) };
+    using _viewB = { [Symbol.dispose]: appAtomRegistry.mount(b) };
+    const lockA = createSendInFlight("first:thread");
+    const lockB = createSendInFlight("second:thread");
+    lockA.current = true;
+    expect(appAtomRegistry.get(a).sending).toBe(true);
+    expect(appAtomRegistry.get(b).sending).toBe(false);
+    const first = beginOptimisticMessage("first:thread", message("a"));
+    expect(appAtomRegistry.get(b).messages).toEqual([]);
+    lockB.current = true;
+    const second = beginOptimisticMessage("second:thread", message("b"));
+    first.discard();
+    lockA.current = false;
+    expect(appAtomRegistry.get(a)).toMatchObject({ sending: false, messages: [] });
+    expect(appAtomRegistry.get(b)).toMatchObject({ sending: true, messages: [message("b")] });
+    expect(second.acknowledgedAfterFailure()).toBe(false);
+    lockB.current = false;
   });
 
-  it("drops a late update for a thread the view has left", () => {
-    const state = reconcileOptimisticUserMessages(
-      applyOptimisticUserMessagesAction(emptyOptimisticUserMessages(threadA), threadA, [
-        message("a1"),
-      ]),
-      threadB,
-      ids(),
-    );
-    expect(applyOptimisticUserMessagesAction(state, threadA, [message("a2")])).toBe(state);
-  });
-
-  it("revokes a thread's blob previews once, when their use ends or the thread is left", () => {
+  it("releases a preview only once the last view and the dispatch have both left", async () => {
     using revoke = vi.spyOn(URL, "revokeObjectURL").mockImplementation(() => {});
-    const previews = createOptimisticBlobPreviews();
-    previews.track(threadA, message("a1", "blob:a1"));
-    previews.track(threadA, message("a2", "blob:a2"));
-    previews.track(threadB, message("b1", "blob:b1"));
-
-    previews.revoke(threadA, ["blob:a1"]);
-    previews.revokeThread(threadA);
-    expect(revoke.mock.calls.map(([url]) => url)).toEqual(["blob:a1", "blob:a2"]);
-  });
-
-  it("a send that fails after the server acknowledged it leaves the handed-off previews shown", () => {
-    using revoke = vi.spyOn(URL, "revokeObjectURL").mockImplementation(() => {});
-    const previews = createOptimisticBlobPreviews();
-    const sent = message("m1", "blob:m1");
-    previews.track(threadA, sent);
-    let state = applyOptimisticUserMessagesAction(emptyOptimisticUserMessages(threadA), threadA, [
-      sent,
-    ]);
-    state = reconcileOptimisticUserMessages(state, threadA, ids("m1"));
-    previews.handOff(state);
-
-    previews.release(threadA, sent);
+    const key = "host:preview";
+    const leave = appAtomRegistry.mount(optimisticUserMessagesAtom(key));
+    const lock = createSendInFlight(key);
+    lock.current = true;
+    beginOptimisticMessage(key, message("a1", "blob:a1"));
+    leave();
+    await Promise.resolve();
     expect(revoke).not.toHaveBeenCalled();
+    lock.current = false;
+    await vi.waitFor(() => expect(revoke.mock.calls).toEqual([["blob:a1"]]));
+  });
 
-    previews.revokeThread(threadA);
-    expect(revoke.mock.calls.map(([url]) => url)).toEqual(["blob:m1"]);
+  it("a failed reply after the server echo leaves the preview for its handoff", () => {
+    using revoke = vi.spyOn(URL, "revokeObjectURL").mockImplementation(() => {});
+    const key = "host:handoff";
+    const atom = optimisticUserMessagesAtom(key);
+    using _view = { [Symbol.dispose]: appAtomRegistry.mount(atom) };
+    const sent = message("m1", "blob:m1");
+    const pending = beginOptimisticMessage(key, sent);
+    appAtomRegistry.update(atom, (state) => reconcileOptimisticUserMessages(state, ids("m1")));
+    using warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    expect(pending.acknowledgedAfterFailure()).toBe(true);
+    expect(warn).toHaveBeenCalledWith(expect.stringContaining("acknowledgement"), {
+      messageId: sent.id,
+    });
+    expect(appAtomRegistry.get(atom)).toMatchObject({ messages: [], handoff: { m1: ["blob:m1"] } });
+    expect(revoke).not.toHaveBeenCalled();
+    finishOptimisticHandoffs(key, [sent.id]);
+    expect(appAtomRegistry.get(atom).handoff).toEqual({});
+    const finished = appAtomRegistry.get(atom);
+    finishOptimisticHandoffs(key, [sent.id]);
+    expect(appAtomRegistry.get(atom)).toBe(finished);
+    expect(revoke.mock.calls).toEqual([["blob:m1"]]);
   });
 
   it("a send that fails before acknowledgement revokes its previews", () => {
     using revoke = vi.spyOn(URL, "revokeObjectURL").mockImplementation(() => {});
-    const previews = createOptimisticBlobPreviews();
-    const sent = message("m1", "blob:m1");
-    previews.track(threadA, sent);
-    const state = applyOptimisticUserMessagesAction(emptyOptimisticUserMessages(threadA), threadA, [
-      sent,
-    ]);
-    previews.handOff(reconcileOptimisticUserMessages(state, threadA, ids()));
-
-    previews.release(threadA, sent);
-    expect(revoke.mock.calls.map(([url]) => url)).toEqual(["blob:m1"]);
+    beginOptimisticMessage("host:failed", message("m1", "blob:m1")).discard();
+    expect(revoke.mock.calls).toEqual([["blob:m1"]]);
   });
 });
 
@@ -142,16 +142,15 @@ class FakeImage {
 }
 
 describe("handoff preloads", () => {
-  it("reports a handoff loaded, and revokes its blobs, once every server preview loads", async () => {
+  it("reports a handoff loaded once every server preview loads", async () => {
     vi.stubGlobal("Image", FakeImage);
     try {
-      using revoke = vi.spyOn(URL, "revokeObjectURL").mockImplementation(() => undefined);
       FakeImage.created.length = 0;
       const registry = AtomRegistry.make();
       const atom = loadedHandoffMessageIdsAtom(
         JSON.stringify([
-          ["m-loaded", ["https://server/a.png", "https://server/b.png"], ["blob:a", "blob:b"]],
-          ["m-failed", ["https://server/c.png"], ["blob:c"]],
+          ["m-loaded", ["https://server/a.png", "https://server/b.png"]],
+          ["m-failed", ["https://server/c.png"]],
         ]),
       );
       const release = registry.mount(atom);
@@ -164,7 +163,6 @@ describe("handoff preloads", () => {
 
       image("https://server/b.png")?.fire("load");
       await vi.waitFor(() => expect(registry.get(atom)).toEqual(["m-loaded"]));
-      expect(revoke.mock.calls.map(([url]) => url)).toEqual(["blob:a", "blob:b"]);
       release();
     } finally {
       vi.unstubAllGlobals();

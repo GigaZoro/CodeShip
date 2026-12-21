@@ -1,35 +1,19 @@
-// @effect-diagnostics nodeBuiltinImport:off - vitest loads this sequencer from the config,
-// outside any Effect runtime, and only needs path.relative.
+// @effect-diagnostics nodeBuiltinImport:off - Vitest loads the sequencer outside any Effect runtime.
 import * as NodePath from "node:path";
 
 import { BaseSequencer, type TestSpecification } from "vite-plus/test/node";
 
-import shardWeights from "./shardWeights.json" with { type: "json" };
+import { readServerDurations, shardFiles } from "../../../../scripts/lib/server-test-durations.ts";
 
-// Use the recorded median for new files.
-const UNRECORDED_FILE_SECONDS = 0.6;
-
-const recordedSeconds: Readonly<Record<string, number>> = shardWeights;
-
-// Include import time (~1/3 of CI shards) in weights; derive identical splits so each file runs once.
 export class WeightedShardSequencer extends BaseSequencer {
   override async shard(files: TestSpecification[]) {
     const { index, count } = this.ctx.config.shard ?? { index: 1, count: 1 };
-    const weighted = files
-      .map((spec) => {
-        const key = NodePath.relative(this.ctx.config.root, spec.moduleId).replaceAll("\\", "/");
-        return { spec, key, seconds: recordedSeconds[key] ?? UNRECORDED_FILE_SECONDS };
-      })
-      .toSorted((a, b) => b.seconds - a.seconds || (a.key < b.key ? -1 : a.key > b.key ? 1 : 0));
-
-    const loads = Array.from({ length: count }, () => 0);
-    const picked: TestSpecification[] = [];
-    for (const file of weighted) {
-      const least = Math.min(...loads);
-      const lightest = loads.indexOf(least);
-      loads[lightest] = least + file.seconds;
-      if (lightest === index - 1) picked.push(file.spec);
-    }
-    return picked;
+    const root = NodePath.resolve(this.ctx.config.root, "../..");
+    // A static JSON import would make every unsharded cached group depend on the weights.
+    const table = readServerDurations(root);
+    // oxlint-disable-next-line t3code/no-global-process-runtime -- Vitest sharding runs before the Effect runtime.
+    return shardFiles(files, index, count, table, process.platform, (spec) =>
+      NodePath.relative(root, spec.moduleId),
+    );
   }
 }

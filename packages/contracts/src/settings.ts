@@ -1103,7 +1103,7 @@ export const ClaudeSettings = makeProviderSettingsSchema(
       Schema.annotateKey({
         title: "Use included API credits",
         description:
-          "Use this plan's monthly API credits when its subscription windows are limited or the credit grant expires sooner. CodeShip stops at the grant less a 10% safety margin; keep automatic reload off in Anthropic Console.",
+          "Confirm billing on this device in Usage → API credits before using this plan's monthly credits. CodeShip can use them when subscription windows are limited or credits expire sooner. It reserves 10% of the grant. Keep automatic reload off in Anthropic Console.",
         providerSettingsForm: { control: "switch", clearWhenEmpty: "omit" },
       }),
     ),
@@ -1143,7 +1143,7 @@ export const ClaudeSettings = makeProviderSettingsSchema(
       Schema.annotateKey({
         title: "API credit cycle end",
         description:
-          "Monthly grant expiry as an ISO timestamp, for example 2026-12-01T00:00:00Z. The grant renews monthly from this cycle boundary without rollover.",
+          "Monthly grant expiry as an ISO timestamp, for example 2026-12-01T00:00:00Z. Confirm each new grant on this device in Usage → API credits. Unused credit does not roll over.",
         providerSettingsForm: { control: "text", clearWhenEmpty: "omit" },
       }),
     ),
@@ -1747,6 +1747,51 @@ export function databaseReclaimMinutes(status: DatabaseStorageStatus): number {
   const liveGiB = (status.databaseBytes - status.reclaimableBytes) / 1024 ** 3;
   return Math.max(1, Math.ceil(liveGiB / 2));
 }
+
+export const WorktreeQueueEntry = Schema.Struct({
+  threadId: ThreadId,
+  projectId: ProjectId,
+  project: Schema.String,
+  title: Schema.String,
+  branch: Schema.String,
+  generation: Schema.String,
+  head: Schema.NullOr(Schema.String),
+  lastActivity: Schema.String,
+  state: Schema.Literals([
+    "local",
+    "parked",
+    "queued",
+    "saved",
+    "missing",
+    "held",
+    "released",
+    "restoring",
+  ]),
+  hold: Schema.NullOr(Schema.String),
+  hasBackup: Schema.Boolean,
+  action: Schema.NullOr(Schema.Literals(["unload", "cancel", "resume"])),
+});
+export type WorktreeQueueEntry = typeof WorktreeQueueEntry.Type;
+export const WorktreeQueuePage = Schema.Struct({
+  entries: Schema.Array(WorktreeQueueEntry),
+  next: Schema.NullOr(Schema.String),
+});
+export type WorktreeQueuePage = typeof WorktreeQueuePage.Type;
+export const WorktreeQueueQuery = Schema.Struct({
+  after: Schema.optionalKey(Schema.String),
+  search: Schema.optionalKey(Schema.String.check(Schema.isMaxLength(256))),
+});
+export type WorktreeQueueQuery = typeof WorktreeQueueQuery.Type;
+export const WorktreeQueueAction = Schema.Struct({
+  threadId: ThreadId,
+  generation: Schema.String.check(Schema.isPattern(/^[a-f0-9]{64}$/)),
+  action: Schema.Literals(["unload", "cancel", "resume"]),
+});
+export type WorktreeQueueAction = typeof WorktreeQueueAction.Type;
+export class WorktreeQueueError extends Schema.TaggedError<WorktreeQueueError>()(
+  "WorktreeQueueError",
+  { message: Schema.String },
+) {}
 
 export const StorageCleanupReportEntry = Schema.Struct({
   kind: Schema.Literals(["worktree", "browser-artifacts", "logs"]),

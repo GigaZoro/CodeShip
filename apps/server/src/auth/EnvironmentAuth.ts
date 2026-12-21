@@ -538,10 +538,12 @@ export class EnvironmentAuth extends Context.Service<
       | ServerAuthConnectApprovalPendingError
       | ServerAuthInternalError
     >;
+    /** With `subjectProofKeyThumbprint`, the session moves to `proofKeyThumbprint`. */
     readonly renewAccessToken: (
       accessToken: string,
       proofKeyThumbprint: string,
       consumeProof: Effect.Effect<void, ServerAuthInvalidCredentialError | ServerAuthInternalError>,
+      subjectProofKeyThumbprint?: string,
     ) => Effect.Effect<
       AuthAccessTokenResult,
       ServerAuthInvalidCredentialError | ServerAuthInternalError
@@ -745,7 +747,12 @@ const rejectMcpClientAudience = <S extends { readonly subject: string }>(session
 
 const toSessionVerificationError = (cause: SessionStore.SessionCredentialError) =>
   SessionStore.isSessionCredentialInvalidError(cause)
-    ? new ServerAuthInvalidCredentialError({ cause })
+    ? new ServerAuthInvalidCredentialError({
+        cause,
+        ...(cause._tag === "SessionTokenProofKeyMismatchError"
+          ? { dpopFailureReason: "key_mismatch" as const }
+          : {}),
+      })
     : new ServerAuthSessionCredentialValidationError({ cause });
 
 const mapSessionVerificationErrors = <A, R>(
@@ -1136,10 +1143,11 @@ export const make = Effect.gen(function* () {
 
   const renewAccessToken: EnvironmentAuth["Service"]["renewAccessToken"] = Effect.fn(
     "EnvironmentAuth.renewAccessToken",
-  )(function* (accessToken, proofKeyThumbprint, consumeProof) {
+  )(function* (accessToken, proofKeyThumbprint, consumeProof, subjectProofKeyThumbprint) {
     const session = yield* sessions
       .renew(accessToken, {
         proofKeyThumbprint,
+        ...(subjectProofKeyThumbprint === undefined ? {} : { subjectProofKeyThumbprint }),
         ttl: RENEWABLE_ACCESS_TOKEN_TTL,
         renewalWindow: RENEWABLE_SESSION_WINDOW,
         upgradableBearerSubject: PAIRING_LINK_SUBJECT,

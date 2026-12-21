@@ -9,6 +9,7 @@ import {
   clampedPositiveInt,
   ContextTransferId,
   EnvironmentId,
+  ForwardCompatibleOptional,
   IsoDateTime,
   MessageId,
   NodeId,
@@ -24,6 +25,7 @@ import {
   TrimmedNonEmptyString,
   TurnItemId,
 } from "./baseSchemas.ts";
+import { MemoryStarvation } from "./hostMemory.ts";
 import { ServerProviderApiCredit } from "./provider.ts";
 import { RepoCapExemption, ThreadIntent } from "./repoCap.ts";
 import {
@@ -73,13 +75,16 @@ import {
   OrchestrationV2CreationSource,
   OrchestrationV2DelegatedFrom,
   OrchestrationV2LaunchedFrom,
+  OrchestrationV2OpeningTurn,
   OrchestrationV2ReviewOutcome,
+  OrchestrationV2UnrecordedReview,
   OrchestrationV2ReviewSubject,
   DelegatedWorktreeCommit,
   OrchestrationV2ReviewVerdict,
   SpawnScopeKey,
   ThreadWork,
   ThreadSettledReason,
+  OrchestrationV2RunAbort,
   OrchestrationV2RunStatus,
   OrchestrationV2TaskCommand,
   OrchestrationV2TurnItemStatus,
@@ -466,6 +471,8 @@ export const OrchestratorMcpDelegateTaskResult = Schema.Struct({
     description:
       "starting means the child's provider has not started its turn yet, so no work has begun.",
   }),
+  /** Why a queued task has not started; it starts by itself once the reason clears. */
+  queuedReason: Schema.optional(Schema.String),
   workState: Schema.Literals(["working", "waiting_for_children", "result_available"]),
   hasPendingChildRuns: Schema.Boolean,
   latestTerminalRunId: Schema.NullOr(RunId),
@@ -497,6 +504,7 @@ export const OrchestratorMcpDelegateTaskResult = Schema.Struct({
   }),
   /** A review task's round in its parent thread, such as "Review round 2 of 3 in this chat." */
   reviewRound: Schema.optional(Schema.String),
+  reviewUnrecorded: Schema.optional(OrchestrationV2UnrecordedReview),
   /** Assignment isolation only: each run's verified session and every read the broker served. */
   reviewEvidence: Schema.optional(
     Schema.Struct({
@@ -538,6 +546,7 @@ export const OrchestratorMcpTaskCancelResult = Schema.Struct({
 });
 export type OrchestratorMcpTaskCancelResult = typeof OrchestratorMcpTaskCancelResult.Type;
 
+export const ORCHESTRATOR_MCP_COMMAND_LABEL_MAX_LENGTH = 120;
 export const ORCHESTRATOR_MCP_COMMAND_DEFAULT_TIMEOUT_MINUTES = 60;
 const ORCHESTRATOR_MCP_COMMAND_MAX_TIMEOUT_MINUTES = 720;
 
@@ -550,7 +559,13 @@ export const OrchestratorMcpRunCommandInput = Schema.Struct({
       }),
     ),
   ),
-  label: Schema.optional(TrimmedNonEmptyString.check(Schema.isMaxLength(120))),
+  label: Schema.optional(
+    TrimmedNonEmptyString.check(Schema.isMaxLength(ORCHESTRATOR_MCP_COMMAND_LABEL_MAX_LENGTH)).pipe(
+      Schema.annotateEncoded({
+        description: `${ORCHESTRATOR_MCP_COMMAND_LABEL_MAX_LENGTH} characters max. Use text.slice(0,${ORCHESTRATOR_MCP_COMMAND_LABEL_MAX_LENGTH}).`,
+      }),
+    ),
+  ),
   timeoutMinutes: Schema.optional(
     Schema.Int.check(
       Schema.isBetween({ minimum: 1, maximum: ORCHESTRATOR_MCP_COMMAND_MAX_TIMEOUT_MINUTES }),
@@ -561,6 +576,16 @@ export const OrchestratorMcpRunCommandInput = Schema.Struct({
   shell: Schema.optional(
     Schema.Literal("bash").annotate({
       description: "Runs the command, unchanged, in bash on every OS: Git Bash on Windows.",
+    }),
+  ),
+  expectedAssertion: Schema.optional(
+    Schema.Struct({
+      testName: TrimmedNonEmptyString.check(Schema.isMaxLength(512)),
+      line: PositiveInt,
+      column: PositiveInt,
+    }).annotate({
+      description:
+        "Failing-first only. For `vp test run FILE` or `vitest run FILE` alone, give the full test name (suite > test) and 1-based assertion position. Never for gates.",
     }),
   ),
   // A transport or agent retry is a new tool call, so only this key tells it from a second run.
@@ -609,8 +634,13 @@ export const OrchestratorMcpCommandReceipt = Schema.Struct({
   head: Schema.NullOr(Schema.String).annotate({
     description: "The commit checked out there when the command started.",
   }),
+  assertionOutcome: Schema.optional(Schema.Literals(["matched", "unexpected_pass", "unconfirmed"])),
   status: OrchestratorMcpCommandRunStatus,
   exitCode: Schema.NullOr(Schema.Int),
+  queuedAt: Schema.optional(IsoDateTime).annotate({
+    description:
+      "When it was queued, set only when it waited in the queue for memory or CPU and then started. startedAt is when it ran.",
+  }),
   startedAt: IsoDateTime,
   endedAt: Schema.NullOr(IsoDateTime),
   outputTailSha256: Schema.NullOr(Schema.String).annotate({
@@ -639,11 +669,13 @@ export const OrchestratorMcpCommandReceiptsResult = Schema.Struct({
 });
 export type OrchestratorMcpCommandReceiptsResult = typeof OrchestratorMcpCommandReceiptsResult.Type;
 
-/** One completed review task, as the server recorded it. */
+/** A pinned review's verdict or the reason it could not be recorded. */
 export const OrchestratorMcpReviewRecord = Schema.Struct({
   taskId: NodeId,
   threadId: ThreadId.annotate({ description: "The thread that asked for the review." }),
   reviewerThreadId: Schema.NullOr(ThreadId),
+  /** The linked environment the reviewer's thread is in; absent for this one. */
+  reviewerEnvironmentId: Schema.optional(EnvironmentId),
   head: Schema.String.annotate({
     description: "The commit the server created the reviewer's own checkout at.",
   }),
@@ -652,11 +684,12 @@ export const OrchestratorMcpReviewRecord = Schema.Struct({
   }),
   tree: Schema.NullOr(Schema.String),
   branch: Schema.NullOr(Schema.String),
-  verdict: OrchestrationV2ReviewVerdict.annotate({
+  verdict: Schema.NullOr(OrchestrationV2ReviewVerdict).annotate({
     description:
-      "What the reviewer submitted; `unstated` if it submitted nothing, which approves nothing.",
+      "A verified turn without a submission is unstated. A null verdict is unrecorded and cannot approve a change.",
   }),
-  reviewer: OrchestrationV2ReviewOutcome.fields.reviewer,
+  reviewer: Schema.NullOr(OrchestrationV2ReviewOutcome.fields.reviewer),
+  unrecorded: Schema.optional(OrchestrationV2UnrecordedReview),
   part: Schema.Int,
   round: Schema.Int,
   completedAt: IsoDateTime,
@@ -885,6 +918,14 @@ export const OrchestratorMcpThreadDetail = Schema.Struct({
   relationshipToParent: Schema.NullOr(Schema.Literals(["fork", "subagent"])),
   /** The linked environment's thread that delegated this one; absent otherwise. */
   delegatedFrom: Schema.optional(OrchestrationV2DelegatedFrom),
+  /** Receipt for the completed run only. The checkout still has to pass every local check. */
+  delegateResultDelivery: Schema.optional(
+    Schema.Struct({
+      runId: RunId,
+      confirmed: Schema.Boolean,
+      holdReason: Schema.optional(Schema.String),
+    }),
+  ),
   /** The chat whose agent launched this one, only when one did. */
   launchedFrom: Schema.optional(OrchestrationV2LaunchedFrom),
   runCount: NonNegativeInt,
@@ -909,6 +950,7 @@ export const OrchestratorMcpThreadDetail = Schema.Struct({
 export type OrchestratorMcpThreadDetail = typeof OrchestratorMcpThreadDetail.Type;
 
 export const OrchestratorMcpThreadRun = Schema.Struct({
+  abort: ForwardCompatibleOptional(OrchestrationV2RunAbort),
   autoRoute: optionalAutoRoute,
   runId: RunId,
   ordinal: PositiveInt,
@@ -923,6 +965,7 @@ export const OrchestratorMcpThreadRun = Schema.Struct({
 export type OrchestratorMcpThreadRun = typeof OrchestratorMcpThreadRun.Type;
 
 export const OrchestratorMcpThreadTimelineItem = Schema.Struct({
+  needsAttention: Schema.optional(Schema.Literal(true)),
   position: NonNegativeInt,
   visibility: Schema.Literals(["local", "inherited", "synthetic"]),
   sourceThreadId: ThreadId,
@@ -1017,6 +1060,7 @@ export const OrchestratorMcpThreadWaitInput = Schema.Struct({
 export type OrchestratorMcpThreadWaitInput = typeof OrchestratorMcpThreadWaitInput.Type;
 
 export const OrchestratorMcpThreadWaitResult = Schema.Struct({
+  abort: ForwardCompatibleOptional(OrchestrationV2RunAbort),
   threadId: ThreadId,
   runId: Schema.NullOr(RunId),
   status: OrchestratorMcpThreadStatus,
@@ -1026,6 +1070,13 @@ export const OrchestratorMcpThreadWaitResult = Schema.Struct({
   resultRun: Schema.optional(Schema.Struct({ runId: RunId, status: OrchestrationV2RunStatus })),
   /** What the run returned against the `outputSchema` it was sent with. Absent until submitted. */
   output: Schema.optional(Schema.Json),
+  /**
+   * A linked delegation's completed run asked for output that answered in the thread's one turn,
+   * with the digest of that instruction for the delegating side to check against what it sent.
+   */
+  openingTurn: Schema.optional(
+    Schema.Struct({ ...OrchestrationV2OpeningTurn.fields, instructionSha256: Schema.String }),
+  ),
 });
 export type OrchestratorMcpThreadWaitResult = typeof OrchestratorMcpThreadWaitResult.Type;
 
@@ -1697,6 +1748,8 @@ export const OrchestratorMcpListScheduledTasksResult = Schema.Struct({
   tasks: Schema.Array(OrchestratorMcpScheduledTask),
   /** The machine's `SCHEDULED_TASK_CLAIM_PROTOCOL`; absent from versions before it. */
   claimProtocol: Schema.optional(Schema.Int),
+  /** Present while memory has refused every scheduled start on the machine for an hour. */
+  memoryStarvation: ForwardCompatibleOptional(MemoryStarvation),
 });
 export type OrchestratorMcpListScheduledTasksResult =
   typeof OrchestratorMcpListScheduledTasksResult.Type;
@@ -1758,10 +1811,10 @@ export type OrchestratorMcpClaimScheduledTaskOccurrenceResult =
 const FleetPauseId = Schema.String.check(Schema.isMinLength(1), Schema.isMaxLength(80));
 
 /**
- * `t3_fleet_pause`: pauses every scheduled task on the named machines and keeps the pause until
- * each one confirms it, however long a machine is offline. `pause` lists the machines to pause
- * (this one included) and those left out on purpose; `resume` ends the pause and turns back on
- * what it turned off; `status` reads it.
+ * `t3_fleet_pause`: pauses every scheduled task on the named machines until each confirms it,
+ * however long one is offline. A paused machine starts nothing and its tasks stay as they are.
+ * `pause` names the machines to pause (this one included) and those left out; `resume` ends it,
+ * and due work then runs under the usual missed-run rules; `status` reads it.
  */
 export const OrchestratorMcpFleetPauseInput = Schema.Struct({
   action: Schema.Literals(["pause", "resume", "status"]),
@@ -1778,10 +1831,13 @@ export type OrchestratorMcpFleetPauseInput = typeof OrchestratorMcpFleetPauseInp
 export const OrchestratorMcpFleetPauseHost = Schema.Struct({
   environmentId: EnvironmentId,
   label: Schema.String,
-  /** `pending` until the machine's own scheduler was read back with no task on. */
+  /** `pending` until the machine's own scheduler answered that it holds the pause. */
   state: Schema.Literals(["pending", "verified", "exempt"]),
   verifiedAt: Schema.NullOr(IsoDateTime),
-  /** Tasks still on at the last read-back; null before one. */
+  /**
+   * Tasks that could start at the last answer, none while the machine holds the pause; null
+   * before one. Older machines counted the tasks still on, which their pause turned off.
+   */
   enabledTasks: Schema.NullOr(NonNegativeInt),
   checkedAt: Schema.NullOr(IsoDateTime),
   error: Schema.NullOr(Schema.String),
@@ -1814,7 +1870,7 @@ export type OrchestratorMcpFleetPausesResult = typeof OrchestratorMcpFleetPauses
 
 /**
  * For a linked machine: holds (or releases) one pause on this machine's own scheduler, and reads
- * the scheduler back. Repeating it changes nothing more.
+ * the scheduler back. Repeating it changes nothing more. While any pause holds, nothing starts.
  */
 export const OrchestratorMcpFleetPauseHoldInput = Schema.Struct({
   pauseId: FleetPauseId,
@@ -1825,7 +1881,7 @@ export type OrchestratorMcpFleetPauseHoldInput = typeof OrchestratorMcpFleetPaus
 export const OrchestratorMcpFleetPauseHoldResult = Schema.Struct({
   pauseId: FleetPauseId,
   held: Schema.Boolean,
-  /** Tasks on after the call: 0 for a held pause. */
+  /** Tasks that could start after the call: 0 while a pause holds. Named for older machines. */
   enabledTasks: NonNegativeInt,
 });
 export type OrchestratorMcpFleetPauseHoldResult = typeof OrchestratorMcpFleetPauseHoldResult.Type;
@@ -2190,6 +2246,7 @@ export class OrchestratorMcpFailure extends Schema.TaggedError<OrchestratorMcpFa
       "thread_credential_required",
       "target_required",
       "memory_short",
+      "disk_full",
       /** The repository already reached its per-repo concurrent implementation thread cap across linked machines. */
       "repo_capacity_full",
       /** A thread whose intent holds no repository slot asked to land or run check:changed. */
@@ -2221,6 +2278,7 @@ export class OrchestratorMcpFailure extends Schema.TaggedError<OrchestratorMcpFa
       "option_unsupported",
     ]),
     message: Schema.String,
+    freeBytes: Schema.optional(NonNegativeInt),
     /** Whether the requested tool could have executed on the linked environment. */
     executed: Schema.optional(Schema.Literals(["no", "unknown"])),
     tool: Schema.optional(Schema.String),

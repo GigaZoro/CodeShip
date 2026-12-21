@@ -71,6 +71,29 @@ export class AcpCatalogUnavailableError extends Schema.TaggedError<AcpCatalogUna
   }
 }
 
+/** Stored on `failure.detail` when Auto could not check its account because this machine was offline. */
+const AUTO_ACCOUNT_CHECK_OFFLINE_FAILURE_DETAIL = "AutoAccountCheckOfflineError";
+
+/**
+ * Raised before any prompt is sent when Auto cannot observe the account it chose and this machine
+ * cannot reach the internet. It says nothing about the account: every other account fails the
+ * same check, so it is a lost connection that network recovery retries, not a refusal.
+ */
+export class AutoAccountCheckOfflineError extends Schema.TaggedError<AutoAccountCheckOfflineError>()(
+  "AutoAccountCheckOfflineError",
+  { instanceId: Schema.String },
+) {
+  // Worded as a lost connection, so text-only readers (providerErrorClass, Chat Doctor) agree.
+  override get message(): string {
+    return "Auto could not check the provider account because the network is unreachable from this machine, so the prompt was not sent. Retry once the network is back.";
+  }
+}
+
+/** Whether the failure an error becomes is Auto's account check failing offline. */
+export function isAutoAccountCheckOffline(cause: unknown): boolean {
+  return curatedCauseMessages(cause).failure?.detail === AUTO_ACCOUNT_CHECK_OFFLINE_FAILURE_DETAIL;
+}
+
 /**
  * Raised before any prompt is sent when a provider does not expose, rejects, or fails to apply
  * a binding option selection (such as an explicitly requested effort level like `xhigh`).
@@ -320,6 +343,16 @@ function curatedCauseMessages(cause: unknown): {
           });
           return { known: failure.message, category: categoryMessage(), failure };
         }
+        case "AutoAccountCheckOfflineError": {
+          const failure = makeProviderFailure({
+            message: stringField(cause, "message"),
+            class: "transport_error",
+            code: ORCHESTRATION_V2_PROMPT_NOT_SENT_FAILURE_CODE,
+            retryable: true,
+            detail: AUTO_ACCOUNT_CHECK_OFFLINE_FAILURE_DETAIL,
+          });
+          return { known: failure.message, category: categoryMessage(), failure };
+        }
         // Setup errors carry text written for the user, never provider output.
         case "ProviderSetupError":
         case "ClaudeBackgroundWorkBlocksQueryReplacementError":
@@ -338,6 +371,7 @@ function curatedCauseMessages(cause: unknown): {
         case "CodexGoalObjectiveTooLongError":
         case "CodexAppServerUnresponsiveError":
         case "CodexAppServerRetiredError":
+        case "CodexAppServerTransportClosedError":
         case "ProviderAdapterThreadInUseError":
         case "ProviderCompactionUnsupportedError":
           return { known: stringField(cause, "message"), category: categoryMessage() };
@@ -609,13 +643,17 @@ function boundedText(value: string, maxLength: number): string {
 // clears up on its own, so these turns resume once the network is back. TLS, certificate
 // and proxy sign-in errors are left out: waiting does not fix them.
 const CONNECTION_FAILURE_TEXT =
-  /\b(?:ENOTFOUND|EAI_AGAIN|ECONNREFUSED|ECONNRESET|ENETUNREACH|EHOSTUNREACH|ENETDOWN|ETIMEDOUT)\b|getaddrinfo|fetch failed|socket hang up|(?:socket|connection|connect) timed out|connection (?:reset|refused)|network is unreachable|error sending request/i;
+  /\b(?:ENOTFOUND|EAI_AGAIN|ECONNREFUSED|ECONNRESET|ENETUNREACH|EHOSTUNREACH|ENETDOWN|ETIMEDOUT)\b|getaddrinfo|fetch failed|socket hang up|(?:socket|connection|connect) timed out|connection (?:reset|refused)|error sending request/i;
+// Go reports "i/o timeout" as a cause on its own or after a colon, unlike a "disk I/O timeout".
+const GO_NETWORK_FAILURE_TEXT =
+  /\b(?:no such host|no route to host|network is (?:unreachable|down)|temporary failure in name resolution)\b|(?:^|:)\s*i\/o timeout\b/i;
 
 /** The class of a provider-reported error: a lost connection, or the provider's own error. */
 export function providerErrorClass(
   message: string | null | undefined,
 ): "transport_error" | "provider_error" {
-  return message != null && CONNECTION_FAILURE_TEXT.test(message)
+  return message != null &&
+    (CONNECTION_FAILURE_TEXT.test(message) || GO_NETWORK_FAILURE_TEXT.test(message))
     ? "transport_error"
     : "provider_error";
 }
@@ -739,9 +777,9 @@ export function makeProviderFailureTurnItem(input: {
 }
 
 /**
- * Longest a turn may stay in provider retries before the adapter stops it as
- * failed. Codex waits for the network without limit and a hung Claude request
- * can take many minutes per attempt, so counting attempts alone never ends them.
+ * Longest a turn may stay in provider retries, in awake time (`sleepAwake`), before the adapter
+ * stops it as failed. Codex waits for the network without limit and a hung Claude request can
+ * take many minutes per attempt, so counting attempts alone never ends them.
  */
 export const PROVIDER_RETRY_BUDGET_MS = 10 * 60 * 1000;
 

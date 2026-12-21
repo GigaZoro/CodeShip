@@ -129,6 +129,28 @@ describe("third-party license generation", () => {
     },
   );
 
+  it.each([
+    [{ homepage: "http://github.com/example/demo#docs" }, "https://github.com/example/demo#docs"],
+    [{ repository: "git+http://github.com/example/demo.git" }, "https://github.com/example/demo"],
+    [{ homepage: "http://github.com.example.org/demo" }, "http://github.com.example.org/demo"],
+  ] as const)("uses HTTPS for GitHub source links in %j", async (metadata, expected) => {
+    const fixture = await createFixture();
+    await writeJson(NodePath.join(fixture.dependencyRoot, "package.json"), {
+      name: "demo-dependency",
+      version: "1.2.3",
+      license: "MIT",
+      main: "index.js",
+      ...metadata,
+    });
+    const manifest = await generateThirdPartyLicenseManifest({
+      configFile: fixture.configFile,
+      packageManifests: [{ bundle: "web", path: fixture.appManifest }],
+    });
+    expect(manifest.entries.find((entry) => entry.name === "demo-dependency")?.sourceUrl).toBe(
+      expected,
+    );
+  });
+
   it("collects production packages and custom asset notices", async () => {
     const fixture = await createFixture();
     const manifest = await generateThirdPartyLicenseManifest({

@@ -107,6 +107,7 @@ import {
   scheduledTaskDescriptionUnsupported,
   scheduledTaskPreview,
 } from "@t3tools/client-runtime/scheduled-task-description";
+import { Notice } from "../../components/ui/Notice";
 import { SegmentedControl } from "../../components/ui/SegmentedControl";
 import { ThemedSwitch } from "../../components/ui/ThemedSwitch";
 import {
@@ -196,6 +197,7 @@ import {
   SCHEDULED_TASK_WEEKDAYS as DAYS,
   describeSchedule,
   formatFailingCheck,
+  formatFleetPausedNotice,
   formatNoWorkSkip,
   formatNextScheduledTaskRun,
   formatRunAtDate,
@@ -226,7 +228,9 @@ const scheduledTaskListsAtom = Atom.family((key: string) =>
         get(serverEnvironment.scheduledTasksLive({ environmentId, input: {} })),
         () => null,
       );
-      return list === null ? [] : [{ environmentId, tasks: list.tasks }];
+      return list === null
+        ? []
+        : [{ environmentId, tasks: list.tasks, fleetPausedSince: list.fleetPausedSince ?? null }];
     }),
   ).pipe(Atom.withLabel(`mobile-scheduled-task-lists:${key}`)),
 );
@@ -838,6 +842,14 @@ function ScheduledTasksContent(props: { readonly workspace?: boolean }) {
         contentContainerClassName="gap-5 px-5 pt-4"
         contentContainerStyle={{ paddingBottom: Math.max(insets.bottom, 18) + 18 }}
       >
+        {lists.map(({ environmentId, fleetPausedSince }) =>
+          fleetPausedSince === null ? null : (
+            <Notice
+              key={environmentId}
+              message={formatFleetPausedNotice(labelOf(environmentId), fleetPausedSince)}
+            />
+          ),
+        )}
         {grouped
           ? taskGroupSections.map((section) => (
               <ScheduledTaskGroupSection

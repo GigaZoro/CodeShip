@@ -33,6 +33,7 @@ import {
   CLAUDE_PROVIDER,
   makeClaudeQueryOptions,
 } from "../orchestration-v2/Adapters/ClaudeAdapterV2.ts";
+import { BUNDLED_CLAUDE_MODEL_CATALOG } from "./ClaudeModelCatalog.ts";
 import { OrchestratorV2 } from "../orchestration-v2/Orchestrator.ts";
 import { ProviderAdapterRegistryV2 } from "../orchestration-v2/ProviderAdapterRegistry.ts";
 import { ThreadIssueService } from "../orchestration-v2/ThreadIssueService.ts";
@@ -138,6 +139,7 @@ const utf8Bytes = (text: string) => Buffer.byteLength(text, "utf8");
 
 const claudeSystemAppend = () => {
   const { systemPrompt } = makeClaudeQueryOptions({
+    modelCatalog: BUNDLED_CLAUDE_MODEL_CATALOG,
     modelSelection: {
       instanceId: ProviderInstanceId.make(CLAUDE_PROVIDER),
       model: "claude-opus-5-5",
@@ -294,14 +296,29 @@ it.effect("keeps previously published tool inputs available", () =>
     const inputContracts = yield* Effect.forEach(tools, ({ name, inputSchema }) => {
       let publishedSchema = inputSchema;
       const work = ["workKey", "kind", "round"];
-      if (name === "delegate_task") {
+      if (name === "terminal_write" || name === "run_scheduled_task_now") {
+        publishedSchema = withoutOptionalFields(inputSchema, ["clientRequestId"]);
+      } else if (name === "t3_command_run") {
+        publishedSchema = withoutOptionalFields(inputSchema, ["expectedAssertion"]);
+        // Pinned clients sent the same string before the label gained help text.
+        const { description, ...label } = publishedSchema.properties.label as Record<
+          string,
+          unknown
+        >;
+        expect(description).toContain("120 characters");
+        publishedSchema.properties.label = label;
+      } else if (name === "delegate_task") {
         publishedSchema = withoutOptionalFields(inputSchema, [
           "reviewTarget",
           "worktreeCommit",
           ...work,
         ]);
       } else if (name === "t3_thread_launch") {
-        publishedSchema = withoutOptionalFields(inputSchema, ["requiredWorktreeCommit", ...work]);
+        publishedSchema = withoutOptionalFields(inputSchema, [
+          "requiredWorktreeCommit",
+          "reviewHead",
+          ...work,
+        ]);
       } else if (name === "create_threads") {
         publishedSchema = withoutOptionalFields(inputSchema, work);
         const threads = publishedSchema.properties.threads as { items: PublishedInput };

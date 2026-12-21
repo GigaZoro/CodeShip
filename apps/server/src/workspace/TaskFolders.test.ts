@@ -17,6 +17,7 @@ import * as Path from "effect/Path";
 import * as Queue from "effect/Queue";
 import type * as Scope from "effect/Scope";
 
+import { WorkspaceStatFs } from "../resourceTelemetry/HostResources.ts";
 import * as ServerConfig from "../config.ts";
 import { makeFixtureDirectory, removeFixtureDirectory } from "../testUtils/fixtureDirectory.ts";
 import * as GitVcsDriver from "../vcs/GitVcsDriver.ts";
@@ -138,6 +139,24 @@ const withState = <A, E>(
   const state: TaskFoldersTestState = { workspaceRoot: "/unset", trackedFolders: [], thread: null };
   return test(state).pipe(Effect.provide(layerFor(state, policy)), Effect.scoped);
 };
+
+it.live("refuses a task folder before any checkout on a full volume", () =>
+  withState((state) =>
+    Effect.gen(function* () {
+      const { path, tmp, repository, worktreeCount } = yield* fixture;
+      const api = yield* repository("shop/api");
+      state.workspaceRoot = path.join(tmp, "shop");
+      state.trackedFolders = tracked(api);
+      const result = yield* create("feature", [{ path: api }]).pipe(Effect.result);
+      assert.equal(yield* worktreeCount(api), 1);
+      assert.equal(result._tag, "Failure");
+      if (result._tag === "Failure")
+        assert.deepInclude(result.failure, { reason: "disk_full", freeBytes: 0 });
+    }),
+  ).pipe(
+    Effect.provideService(WorkspaceStatFs, async () => ({ blocks: 1, bsize: 4096, bavail: 0 })),
+  ),
+);
 
 it.live("lays a plain wrapper out as links around its repositories' worktrees", () =>
   withState((state) =>
@@ -491,6 +510,48 @@ it.live("treats a project folder inside a larger repository as plain", () =>
       assert.equal(yield* worktreeCount(big), 1);
       assert.equal(yield* worktreeCount(tool), 2);
     }),
+  ),
+);
+
+it.live("refuses a layout command before it can create a branch in a full linked repository", () =>
+  withState((state) =>
+    Effect.gen(function* () {
+      const { fileSystem, path, tmp, run, repository } = yield* fixture;
+      const shop = path.join(tmp, "shop");
+      const source = yield* repository("separate");
+      const api = path.join(shop, "api");
+      yield* run(source, "worktree", "add", "-b", "api", api);
+      yield* fileSystem.writeFileString(
+        path.join(shop, "t3.json"),
+        JSON.stringify({
+          worktreeLayout: {
+            create: yield* layoutScript(
+              tmp,
+              "create",
+              `
+fs.writeFileSync(path.join(project, "started"), "");
+git("-C", path.join(project, "api"), "worktree", "add", "-q", "-b", branch, path.join(checkout, "api"), base);
+`,
+            ),
+          },
+        }),
+      );
+      state.workspaceRoot = shop;
+      state.trackedFolders = tracked(api);
+      yield* approveLayoutCommands;
+      const result = yield* create("feature", undefined, "main").pipe(Effect.result);
+      assert.isFalse(yield* fileSystem.exists(path.join(shop, "started")));
+      assert.equal(yield* run(source, "branch", "--list", "feature"), "");
+      assert.equal(result._tag, "Failure");
+      if (result._tag === "Failure")
+        assert.deepInclude(result.failure, { reason: "disk_full", freeBytes: 0 });
+    }),
+  ).pipe(
+    Effect.provideService(WorkspaceStatFs, async (target) => ({
+      blocks: 2 ** 22,
+      bsize: 1024,
+      bavail: /separate[\\/]\.git$/.test(target) ? 0 : 2 ** 21,
+    })),
   ),
 );
 
@@ -945,6 +1006,49 @@ it.live("starts each repository from the base branch where it has one", () =>
   ),
 );
 
+it.live("keeps reservations when a sibling forces a different temporary branch", () =>
+  withState((state) =>
+    Effect.gen(function* () {
+      const { path, tmp, run, repository } = yield* fixture;
+      const sibling = yield* repository("shop/web");
+      yield* run(sibling, "branch", "t3");
+      state.workspaceRoot = path.join(tmp, "shop");
+      state.trackedFolders = tracked(sibling);
+      const folders = yield* TaskFolders.TaskFolders;
+      const plan = yield* folders.plan({ projectId });
+      const { branch } = yield* folders.create({
+        plan: plan!,
+        branch: "t3/12345678",
+        temporaryBranchReservations: ["T3-12345678", "t3-12345678-2"],
+        projectStart: { refName: "main", baseRefName: "main" },
+        startFromOrigin: false,
+        projectCommands: "permitted",
+      });
+      assert.equal(branch, "t3-12345678-3");
+    }),
+  ),
+);
+
+it.live("avoids a sibling's exact name when only the case differs in the project", () =>
+  withState((state) =>
+    Effect.gen(function* () {
+      const { run, repository } = yield* fixture;
+      const project = yield* repository("shop/api");
+      const sibling = yield* repository("shop/web");
+      yield* run(project, "branch", "Topic");
+      yield* run(sibling, "branch", "topic");
+      state.workspaceRoot = project;
+      state.trackedFolders = tracked(sibling);
+
+      const { taskFolder, branch } = yield* create("topic");
+      assert.equal(branch, "topic-2");
+      for (const cwd of [taskFolder.projectPath, taskFolder.repositories[0]!.worktreePath]) {
+        assert.equal(yield* run(cwd, "symbolic-ref", "--short", "HEAD"), branch);
+      }
+    }),
+  ),
+);
+
 it.live("gives every repository one branch name when one of them already has it", () =>
   withState((state) =>
     Effect.gen(function* () {
@@ -989,6 +1093,43 @@ it.live("gives every repository one branch name when one of them already has it"
         yield* run(path.join(taskFolder.root, "web"), "symbolic-ref", "--short", "HEAD"),
         "fix-login-2",
       );
+      assert.deepEqual(
+        yield* (yield* TaskFolders.TaskFolders).renameBranch({
+          root: taskFolder.root,
+          oldBranch: "fix-login-2",
+          newBranch: "cs/autopilot-run",
+          avoidBranches: ["CS/Autopilot-Run"],
+        }),
+        { branch: "cs/autopilot-run-2" },
+      );
+      assert.equal(
+        yield* run(path.join(taskFolder.root, "web"), "symbolic-ref", "--short", "HEAD"),
+        "cs/autopilot-run-2",
+      );
+    }),
+  ),
+);
+
+it.live.each([
+  { reserved: "TOPIC", expected: "topic-child-2" },
+  { reserved: "Topic/Child/next", expected: "topic/child-2" },
+  { reserved: "topic/sibling", expected: "topic/child" },
+])("honors the reserved branch hierarchy for $reserved", ({ reserved, expected }) =>
+  withState((state) =>
+    Effect.gen(function* () {
+      const { path, tmp, run, repository } = yield* fixture;
+      state.workspaceRoot = path.join(tmp, "shop");
+      state.trackedFolders = tracked(yield* repository("shop/api"), yield* repository("shop/web"));
+      const { taskFolder, branch } = yield* create("temporary");
+      yield* (yield* TaskFolders.TaskFolders).renameBranch({
+        root: taskFolder.root,
+        oldBranch: branch,
+        newBranch: "topic/child",
+        avoidBranches: [reserved, "TOPIC-child/held"],
+      });
+      for (const repo of taskFolder.repositories) {
+        assert.equal(yield* run(repo.worktreePath, "symbolic-ref", "--short", "HEAD"), expected);
+      }
     }),
   ),
 );
@@ -1380,6 +1521,44 @@ fs.writeFileSync(${JSON.stringify(path.join(tmp, remove))}, "");
   return { fileSystem, path, tmp, run, project, ran, writeLayout, createFor, approved };
 });
 
+it.live("refuses a layout command before restoring a missing worktree on a full disk", () => {
+  let free = 2 ** 21;
+  return withState((state) =>
+    Effect.gen(function* () {
+      const { project, run, ran, writeLayout, createFor } = yield* layoutProject;
+      state.workspaceRoot = project;
+      yield* writeLayout("original", "remove");
+      yield* approveLayoutCommands;
+      const created = yield* createFor("restore");
+      const folders = yield* TaskFolders.TaskFolders;
+      const taskFolder = (yield* folders.find(created!.worktree.path))!;
+      yield* removeFixtureDirectory(created!.worktree.path);
+      yield* run(project, "worktree", "prune");
+      yield* writeLayout("rebuild", "remove");
+      yield* approveLayoutCommands;
+      free = 0;
+      const result = yield* folders
+        .restore({
+          taskFolder,
+          branch: "restore",
+          projectCommands: "permitted",
+          recreate: () => Effect.die("unexpected plain checkout"),
+        })
+        .pipe(Effect.result);
+      assert.isFalse(yield* ran("rebuild"));
+      assert.equal(result._tag, "Failure");
+      if (result._tag === "Failure")
+        assert.deepInclude(result.failure, { reason: "disk_full", freeBytes: 0 });
+    }),
+  ).pipe(
+    Effect.provideService(WorkspaceStatFs, async () => ({
+      blocks: 2 ** 22,
+      bsize: 1024,
+      bavail: free,
+    })),
+  );
+});
+
 it.live("runs a project's layout command only once its exact text is approved", () =>
   withState((state) =>
     Effect.gen(function* () {
@@ -1551,6 +1730,225 @@ const afterWaitingItsTurn = <A, E, R, E1, E2, R2>(
     assert.isNotNull(yield* Fiber.join(holding));
     return yield* Fiber.await(waiting);
   });
+
+it.live("checks disk again when a waiting restore gets its layout turn", () => {
+  let free = 2 ** 21;
+  return withState((state) =>
+    Effect.gen(function* () {
+      const { project, run, writeLayout, createFor, fileSystem } = yield* layoutProject;
+      state.workspaceRoot = project;
+      yield* writeLayout("rebuild", "remove");
+      yield* approveLayoutCommands;
+      const created = yield* createFor("restore");
+      const folders = yield* TaskFolders.TaskFolders;
+      const taskFolder = (yield* folders.find(created!.worktree.path))!;
+      yield* removeFixtureDirectory(created!.worktree.path);
+      yield* run(project, "worktree", "prune");
+      const exit = yield* afterWaitingItsTurn(
+        state,
+        createFor("other"),
+        folders.restore({
+          taskFolder,
+          branch: "restore",
+          projectCommands: "permitted",
+          recreate: () => Effect.die("unexpected plain checkout"),
+        }),
+        Effect.sync(() => {
+          free = 0;
+        }),
+      );
+      assert.isFalse(yield* fileSystem.exists(created!.worktree.path));
+      assert.deepInclude(yield* Effect.flip(exit), { reason: "disk_full", freeBytes: 0 });
+    }),
+  ).pipe(
+    Effect.provideService(WorkspaceStatFs, async () => ({
+      blocks: 2 ** 22,
+      bsize: 1024,
+      bavail: free,
+    })),
+  );
+});
+
+it.live("checks a missing project wrapper before restoring any links or directories", () => {
+  let full = "";
+  return withState((state) =>
+    Effect.gen(function* () {
+      const { path, tmp, repository, fileSystem } = yield* fixture;
+      const api = yield* repository("shop/api");
+      state.workspaceRoot = path.join(tmp, "shop");
+      state.trackedFolders = tracked(api);
+      yield* fileSystem.writeFileString(path.join(state.workspaceRoot, "notes"), "keep");
+      const { taskFolder } = yield* create("restore");
+      assert.isFalse(taskFolder.projectIsWorktree);
+      yield* removeFixtureDirectory(taskFolder.root);
+      full = taskFolder.projectPath;
+      const result = yield* (yield* TaskFolders.TaskFolders)
+        .restore({
+          taskFolder,
+          branch: "restore",
+          projectCommands: "permitted",
+          recreate: () => Effect.die("unexpected checkout"),
+        })
+        .pipe(Effect.result);
+      assert.isFalse(yield* fileSystem.exists(taskFolder.root));
+      assert.equal(result._tag, "Failure");
+      if (result._tag === "Failure")
+        assert.deepInclude(result.failure, { reason: "disk_full", freeBytes: 42 });
+    }),
+  ).pipe(
+    Effect.provideService(WorkspaceStatFs, async (target) => ({
+      blocks: 2 ** 31,
+      bsize: 1,
+      bavail: full && target.startsWith(full) ? 42 : 2 ** 31,
+    })),
+  );
+});
+
+it.live("checks space before replacing a task folder link to add a repository", () => {
+  let full = "";
+  return withState((state) =>
+    Effect.gen(function* () {
+      const { path, tmp, repository, fileSystem, isLink } = yield* fixture;
+      const api = yield* repository("shop/api");
+      const tools = path.join(tmp, "shop", "tools");
+      yield* fileSystem.makeDirectory(tools);
+      state.workspaceRoot = path.join(tmp, "shop");
+      const { taskFolder } = yield* create("feature", [{ path: api }]);
+      const linked = path.join(taskFolder.root, "tools");
+      assert.isTrue(yield* isLink(linked));
+      state.thread = { worktreePath: taskFolder.root, branch: "feature" };
+      const late = yield* repository("shop/tools/late");
+      full = taskFolder.root;
+      const error = yield* (yield* TaskFolders.TaskFolders)
+        .addRepository({
+          threadId,
+          repositoryPath: late,
+        })
+        .pipe(Effect.flip);
+      assert.isTrue(yield* isLink(linked));
+      assert.deepInclude(error, { operation: "add-repository", reason: "disk_full", freeBytes: 0 });
+    }),
+  ).pipe(
+    Effect.provideService(WorkspaceStatFs, async (target) => ({
+      blocks: 2 ** 31,
+      bsize: 1,
+      bavail: full && target.startsWith(full) ? 0 : 2 ** 31,
+    })),
+  );
+});
+
+it.live.each(["link", "missing"] as const)(
+  "checks the nested mount before adding a repository (%s)",
+  (kind) => {
+    let full = "";
+    let missing = "";
+    const probes: string[] = [];
+    return withState((state) =>
+      Effect.gen(function* () {
+        const { path, tmp, repository, fileSystem, isLink, run } = yield* fixture;
+        const api = yield* repository("shop/api");
+        state.workspaceRoot = path.join(tmp, "shop");
+        const { taskFolder } = yield* create("feature", [{ path: api }]);
+        state.thread = { worktreePath: taskFolder.root, branch: "feature" };
+        const late = yield* repository("shop/tools/late");
+        state.trackedFolders = tracked(api, late);
+        const mount = path.join(taskFolder.root, "tools");
+        const checkout = path.join(mount, "late");
+        yield* fileSystem.makeDirectory(mount);
+        if (kind === "link") yield* fileSystem.symlink(late, checkout);
+        else missing = checkout;
+        const taskFolders = yield* TaskFolders.TaskFolders;
+        const add = taskFolders.addRepository({ threadId, repositoryPath: late });
+        full = mount;
+        const result = yield* add.pipe(Effect.result);
+        assert.deepEqual(yield* fileSystem.readDirectory(mount), kind === "link" ? ["late"] : []);
+        assert.equal(yield* isLink(checkout), kind === "link");
+        assert.equal(yield* run(late, "branch", "--list", "feature"), "");
+        assert.include(probes, mount);
+        assert.equal(result._tag, "Failure");
+        if (result._tag === "Failure")
+          assert.deepInclude(result.failure, { reason: "disk_full", freeBytes: 42 });
+        full = taskFolder.root;
+        yield* add;
+        assert.equal(yield* run(checkout, "symbolic-ref", "--short", "HEAD"), "feature");
+      }),
+    ).pipe(
+      Effect.provideService(WorkspaceStatFs, async (target) => {
+        if (full) probes.push(target);
+        if (target === missing) throw Object.assign(new Error("missing"), { code: "ENOENT" });
+        return { blocks: 2 ** 31, bsize: 1, bavail: full === target ? 42 : 2 ** 31 };
+      }),
+    );
+  },
+);
+
+it.live("restores across three volumes when only the source checkout is full", () => {
+  let full = "";
+  const probes: string[] = [];
+  return withState((state) =>
+    Effect.gen(function* () {
+      const { path, tmp, repository, run, fileSystem } = yield* fixture;
+      const main = yield* repository("metadata-drive");
+      const api = path.join(tmp, "shop", "api");
+      yield* run(main, "worktree", "add", "-b", "api", api);
+      state.workspaceRoot = path.join(tmp, "shop");
+      state.trackedFolders = tracked(api);
+      const { taskFolder } = yield* create("restore");
+      const missing = path.join(taskFolder.root, "api");
+      yield* removeFixtureDirectory(missing);
+      yield* run(api, "worktree", "prune");
+      full = api;
+      yield* (yield* TaskFolders.TaskFolders).restore({
+        taskFolder,
+        branch: "restore",
+        projectCommands: "permitted",
+        recreate: ({ repositoryPath, worktreePath }) =>
+          run(repositoryPath, "worktree", "add", "-q", worktreePath, "restore"),
+      });
+      assert.isTrue(yield* fileSystem.exists(missing));
+      assert.include(probes, path.join(main, ".git"));
+      assert.include(probes, missing);
+      assert.notInclude(probes, api);
+    }),
+  ).pipe(
+    Effect.provideService(WorkspaceStatFs, async (target) => {
+      if (full) probes.push(target);
+      return { blocks: 2 ** 22, bsize: 1024, bavail: target === full ? 0 : 2 ** 21 };
+    }),
+  );
+});
+
+it.live("restores a missing checkout when an intact sibling has a full metadata volume", () => {
+  let full = "";
+  return withState((state) =>
+    Effect.gen(function* () {
+      const { path, tmp, repository, run, fileSystem } = yield* fixture;
+      const api = yield* repository("shop/api");
+      const web = yield* repository("shop/web");
+      state.workspaceRoot = path.join(tmp, "shop");
+      state.trackedFolders = tracked(api, web);
+      const { taskFolder } = yield* create("restore");
+      const missing = path.join(taskFolder.root, "api");
+      yield* removeFixtureDirectory(missing);
+      yield* run(api, "worktree", "prune");
+      full = path.join(web, ".git");
+      yield* (yield* TaskFolders.TaskFolders).restore({
+        taskFolder,
+        branch: "restore",
+        projectCommands: "permitted",
+        recreate: ({ repositoryPath, worktreePath }) =>
+          run(repositoryPath, "worktree", "add", "-q", worktreePath, "restore"),
+      });
+      assert.isTrue(yield* fileSystem.exists(missing));
+    }),
+  ).pipe(
+    Effect.provideService(WorkspaceStatFs, async (target) => ({
+      blocks: 2 ** 22,
+      bsize: 1024,
+      bavail: target === full ? 0 : 2 ** 21,
+    })),
+  );
+});
 
 it.live(
   "leaves a layout command unrun when its approval is withdrawn while it waits its turn",

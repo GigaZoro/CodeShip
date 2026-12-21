@@ -138,7 +138,8 @@ describe("native Antigravity subagent tools", () => {
       data: { rawInput: { since: 2, wake_on: "mentions" } },
     });
     expect(waitCall.title).toBe("Wait for swarm board");
-    expect(waitCall.kind).toBe("think");
+    // A wait on other agents is no internal reasoning.
+    expect(waitCall.kind).toBe("other");
   });
 });
 
@@ -608,7 +609,13 @@ describe("Antigravity tool results", () => {
   });
 
   it("classifies native schedule and daemon tool updates without matching MCP tools", () => {
-    for (const title of ["Run schedule", "Running schedule", "Run schedule?", "schedule"]) {
+    for (const title of [
+      "Run schedule",
+      "Running schedule",
+      "Run schedule?",
+      "schedule",
+      "run schedule?",
+    ]) {
       expect(
         isAntigravityScheduleToolUpdate({
           sessionUpdate: "tool_call",
@@ -626,6 +633,38 @@ describe("Antigravity tool results", () => {
         kind: "other",
         title: "Run schedule",
         status: "in_progress",
+        _meta: { is_mcp_tool_call: true },
+      }),
+    ).toBe(false);
+    // The arguments' shape names the tool when the title does not.
+    expect(
+      isAntigravityScheduleToolUpdate({
+        sessionUpdate: "tool_call",
+        toolCallId: "call_cron",
+        kind: "other",
+        title: "Wake me every 20 minutes",
+        status: "in_progress",
+        rawInput: { CronExpression: "*/20 * * * *", Prompt: "check" },
+      }),
+    ).toBe(true);
+    // A daemon command is never a schedule, whatever its title.
+    expect(
+      isAntigravityScheduleToolUpdate({
+        sessionUpdate: "tool_call",
+        toolCallId: "call_daemon_titled",
+        title: "Run schedule",
+        status: "in_progress",
+        rawInput: { CommandLine: "vp run dev", IsDaemon: true, DurationSeconds: 30 },
+      }),
+    ).toBe(false);
+    expect(
+      isAntigravityDaemonCommandUpdate({
+        sessionUpdate: "tool_call",
+        toolCallId: "call_mcp_daemon",
+        kind: "execute",
+        title: "Run dev",
+        status: "in_progress",
+        rawInput: { CommandLine: "vp run dev", IsDaemon: true },
         _meta: { is_mcp_tool_call: true },
       }),
     ).toBe(false);

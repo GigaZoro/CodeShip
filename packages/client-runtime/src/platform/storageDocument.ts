@@ -1,13 +1,22 @@
 import { EnvironmentId } from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
+import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 
 import {
+  type BearerConnectionRegistration,
   type ConnectionRegistration,
+  type ConnectionRoute,
   ConnectionCredential,
   ConnectionProfile,
+  dpopCredentialProofKeyThumbprint,
 } from "../connection/catalog.ts";
 import { type ConnectionTarget, PersistedConnectionTarget } from "../connection/model.ts";
+import {
+  connectionRouteId,
+  pairedRoutesSharingCredential,
+  pairedSiblings,
+} from "../connection/routes.ts";
 import * as TokenStore from "../authorization/tokenStore.ts";
 import { StoredPullRequestRoutingPermission } from "../connection/pullRequestRoutingPermissions.ts";
 
@@ -135,20 +144,108 @@ export function registerConnectionInCatalog(
     case "RelayConnectionRegistration":
       return next;
     case "BearerConnectionRegistration":
-    case "SshConnectionRegistration":
+    case "SshConnectionRegistration": {
+      const profiles = replaceCatalogValue(
+        next.profiles,
+        (value) => value.connectionId,
+        registration.profile,
+      );
+      const siblings =
+        registration._tag === "SshConnectionRegistration"
+          ? NO_LOST_SIBLINGS
+          : siblingsBoundToLostKey(
+              next.credentials,
+              routesWithProfiles(routes, profiles),
+              registration,
+            );
       return {
         ...next,
-        profiles: replaceCatalogValue(
-          next.profiles,
-          (value) => value.connectionId,
-          registration.profile,
+        profiles,
+        credentials: [registration.target.connectionId, ...siblings.replaced].reduce<
+          ReadonlyArray<StoredConnectionCredential>
+        >(
+          (credentials, connectionId) =>
+            replaceCatalogValue(credentials, (value) => value.connectionId, {
+              connectionId,
+              credential: registration.credential,
+            }),
+          next.credentials.filter((value) => !siblings.dropped.includes(value.connectionId)),
         ),
-        credentials: replaceCatalogValue(next.credentials, (value) => value.connectionId, {
-          connectionId: registration.target.connectionId,
-          credential: registration.credential,
-        }),
       };
+    }
   }
+}
+
+interface LostSiblings {
+  /** Addresses the new sign-in may travel to, which take it. */
+  readonly replaced: ReadonlyArray<string>;
+  /** Addresses it may not, such as plain HTTP it was not paired over, which forget the dead one. */
+  readonly dropped: ReadonlyArray<string>;
+}
+
+const NO_LOST_SIBLINGS: LostSiblings = { replaced: [], dropped: [] };
+
+/**
+ * The host's other paired addresses whose sign-in this pairing ends: once a saved sign-in to the
+ * host proves this device's key changed, every one not bound to the new key is dead, since one
+ * with no recorded key predates it. Without that proof each keeps its own, which may grant more.
+ */
+function siblingsBoundToLostKey(
+  credentials: ReadonlyArray<StoredConnectionCredential>,
+  routes: ReadonlyArray<ConnectionRoute>,
+  registration: BearerConnectionRegistration,
+): LostSiblings {
+  const newKey =
+    registration.credential._tag === "DpopConnectionCredential"
+      ? registration.credential.proofKeyThumbprint
+      : undefined;
+  if (newKey === undefined) return NO_LOST_SIBLINGS;
+  const savedDpop = (connectionId: string | null) => {
+    const saved = credentials.find((value) => value.connectionId === connectionId)?.credential;
+    return saved?._tag === "DpopConnectionCredential" ? saved : undefined;
+  };
+  const savedThumbprint = (connectionId: string | null) => {
+    const saved = savedDpop(connectionId);
+    return saved === undefined ? undefined : dpopCredentialProofKeyThumbprint(saved);
+  };
+  const lost = routes.some((route) => {
+    const key = savedThumbprint(connectionIdOf(route.target));
+    return key !== undefined && key !== newKey;
+  });
+  if (!lost) return NO_LOST_SIBLINGS;
+  const credentialId = registration.target.connectionId;
+  const dead = pairedSiblings(routes, credentialId)
+    .map((route) => connectionRouteId(route.target))
+    .filter((connectionId) => {
+      const saved = savedDpop(connectionId);
+      return saved !== undefined && dpopCredentialProofKeyThumbprint(saved) !== newKey;
+    });
+  const sharing = new Set(
+    pairedRoutesSharingCredential(routes, credentialId).map((route) =>
+      connectionRouteId(route.target),
+    ),
+  );
+  return {
+    replaced: dead.filter((connectionId) => sharing.has(connectionId)),
+    dropped: dead.filter((connectionId) => !sharing.has(connectionId)),
+  };
+}
+
+function routesWithProfiles(
+  targets: ReadonlyArray<PersistedConnectionTarget>,
+  profiles: ReadonlyArray<ConnectionProfile>,
+): ReadonlyArray<ConnectionRoute> {
+  return targets.map((target) => {
+    const connectionId = connectionIdOf(target);
+    return {
+      target,
+      profile: Option.fromUndefinedOr(
+        connectionId === null
+          ? undefined
+          : profiles.find((profile) => profile.connectionId === connectionId),
+      ),
+    };
+  });
 }
 
 export function removeConnectionFromCatalog(

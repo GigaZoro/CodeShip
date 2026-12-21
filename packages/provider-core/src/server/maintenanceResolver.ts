@@ -13,7 +13,11 @@ import type { ServerProvider, ServerProviderVersionAdvisory } from "@t3tools/con
 import { compareSemverVersions, satisfiesSemverRange } from "@t3tools/shared/semver";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import { causeErrorTag } from "@t3tools/shared/observability";
-import { resolveCommandPath, resolveSpawnCommand } from "@t3tools/shared/shell";
+import {
+  resolveCommandPath,
+  makeResolvedCommand,
+  resolveSpawnCommand,
+} from "@t3tools/shared/shell";
 import * as Cache from "effect/Cache";
 import * as Config from "effect/Config";
 import * as DateTime from "effect/DateTime";
@@ -29,7 +33,6 @@ import * as Stream from "effect/Stream";
 import * as HttpClient from "effect/http/HttpClient";
 import * as HttpClientRequest from "effect/http/HttpClientRequest";
 import * as HttpClientResponse from "effect/http/HttpClientResponse";
-import * as ChildProcess from "effect/process/ChildProcess";
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 
 import { collectUint8StreamText } from "./collectStreamText.ts";
@@ -429,10 +432,10 @@ const runProbe = Effect.fn("runProbe")(function* (
     // Windows package managers are `.cmd` shims that need the shell.
     const resolved = yield* resolveSpawnCommand(command, args, { env, extendEnv: true });
     const child = yield* spawner.spawn(
-      ChildProcess.make(resolved.command, resolved.args, {
+      makeResolvedCommand(resolved, {
         env,
         extendEnv: true,
-        shell: resolved.shell,
+        forceKillAfter: "1 second",
       }),
     );
     // stderr is drained so a chatty tool cannot block on a full pipe.

@@ -14,6 +14,7 @@ import { vi } from "vite-plus/test";
 import * as ClaudeSdk from "@anthropic-ai/claude-agent-sdk";
 import { assert, describe, it } from "@effect/vitest";
 import * as HostProcess from "@t3tools/shared/HostProcess";
+import { isWindowsHost } from "@t3tools/shared/testing/hostPlatform";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Path from "effect/Path";
@@ -161,7 +162,7 @@ it.effect("verifies Claude's funding for the actual destination and active login
             },
           });
         },
-      );
+      ).pipe(Effect.provideService(HostProcess.HomeDirectory, homePath));
     assert.equal(yield* funding(false), "included");
     assert.equal(yield* funding(false, provider.auth.email, "oauth"), "included");
     assert.equal(yield* funding(false, provider.auth.email, "CLAUDE_CODE_OAUTH_TOKEN"), "unknown");
@@ -186,13 +187,14 @@ it.effect("verifies Claude's funding for the actual destination and active login
         path.join(homePath, ".credentials.json"),
         JSON.stringify({ claudeAiOauth: { organizationUuid, accountUuid } }),
       );
+    // The saved login file, not the macOS Keychain, under the host's own path rules.
     const savedFunding = funding(
       false,
       provider.auth.email,
       "claude.ai",
       undefined,
       savedWorkspace,
-    ).pipe(Effect.provideService(HostProcess.Platform, "linux"));
+    ).pipe(Effect.provideService(HostProcess.Platform, isWindowsHost ? "win32" : "linux"));
     yield* writeCredential("org-a", "member-a");
     assert.equal(yield* savedFunding, "included");
     yield* writeCredential("org-a");
@@ -248,7 +250,7 @@ it.effect("rejects a saved Claude profile before probing with an injected setup 
           slashCommands: [],
         });
       },
-    );
+    ).pipe(Effect.provideService(HostProcess.HomeDirectory, homePath));
     assert.equal(funding, "unknown");
     assert.equal(probes, 0);
   }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
@@ -289,7 +291,7 @@ it.effect(
           return Effect.fail(
             new Error("setup tokens must not spawn probeClaudeCapabilities") as never,
           );
-        });
+        }).pipe(Effect.provideService(HostProcess.HomeDirectory, homePath));
 
       // Policy-disabled streamed overage admits setup token as included without spawning.
       const attested = makeProvider({
@@ -382,6 +384,120 @@ it.effect(
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
 );
 
+it.effect(
+  "refuses setup-token funding for an inherited backend the settings switch off, another Keychain item or another home",
+  () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const cwd = yield* fs.makeTempDirectoryScoped();
+      const homePath = yield* fs.makeTempDirectoryScoped();
+      yield* fs.makeDirectory(path.join(cwd, ".claude"));
+      yield* fs.writeFileString(
+        path.join(cwd, ".claude", "settings.local.json"),
+        JSON.stringify({ env: { CLAUDE_CODE_USE_GATEWAY: "0" } }),
+      );
+      const settings = yield* decodeClaudeSettings({ enabled: true, homePath });
+      const env = {
+        HOME: homePath,
+        CLAUDE_CODE_OAUTH_TOKEN: "sk-ant-oat01-masked-backend-fixture",
+      };
+      const observedAt = "1970-01-01T00:00:00.000Z";
+      const provider: ServerProvider = {
+        instanceId: ProviderInstanceId.make("masked_backend"),
+        driver: ProviderDriverKind.make("claudeAgent"),
+        enabled: true,
+        installed: true,
+        status: "ready",
+        version: "1",
+        checkedAt: observedAt,
+        auth: {
+          status: "authenticated",
+          profileId: claudeOAuthTokenProfileId(env)!,
+          type: "oauthToken",
+          fundingScope: "workspace",
+        },
+        usageLimits: {
+          checkedAt: observedAt,
+          windows: [],
+          overage: { status: "rejected", disabledReason: "org_level_disabled", inUse: false },
+          overageObservedAt: observedAt,
+        },
+        models: [],
+        slashCommands: [],
+        skills: [],
+      };
+      const homeKey = isWindowsHost ? "USERPROFILE" : "HOME";
+      const check = (inherited: NodeJS.ProcessEnv) =>
+        claudeWorkspaceFunding(settings, inherited, { provider, cwd }, () =>
+          Effect.fail(new Error("setup tokens must not spawn probeClaudeCapabilities") as never),
+        ).pipe(Effect.provideService(HostProcess.HomeDirectory, homePath));
+
+      assert.deepEqual(
+        [
+          yield* check(env),
+          yield* check({ ...env, CLAUDE_CODE_USE_GATEWAY: "1" }),
+          yield* check({ ...env, CLAUDE_SECURESTORAGE_CONFIG_DIR: "/claude-b" }),
+          yield* check({ ...env, [homeKey]: "/alternate-user" }),
+          yield* check({ ...env, home: homePath }),
+        ],
+        ["included", "unknown", "unknown", "unknown", "unknown"],
+      );
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+);
+
+it.effect("refuses setup-token funding under a decomposed home when no config folder is set", () =>
+  Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+    const cwd = yield* fs.makeTempDirectoryScoped();
+    const root = yield* fs.makeTempDirectoryScoped();
+    yield* fs.makeDirectory(path.join(cwd, ".claude"));
+    // No homePath, so Claude reads the folder under the home, in NFC; CodeShip reads it as given.
+    const settings = yield* decodeClaudeSettings({ enabled: true });
+    const token = "sk-ant-oat01-decomposed-home-fixture";
+    const observedAt = "1970-01-01T00:00:00.000Z";
+    const provider: ServerProvider = {
+      instanceId: ProviderInstanceId.make("decomposed_home"),
+      driver: ProviderDriverKind.make("claudeAgent"),
+      enabled: true,
+      installed: true,
+      status: "ready",
+      version: "1",
+      checkedAt: observedAt,
+      auth: {
+        status: "authenticated",
+        profileId: claudeOAuthTokenProfileId({ CLAUDE_CODE_OAUTH_TOKEN: token })!,
+        type: "oauthToken",
+        fundingScope: "workspace",
+      },
+      usageLimits: {
+        checkedAt: observedAt,
+        windows: [],
+        overage: { status: "rejected", disabledReason: "org_level_disabled", inUse: false },
+        overageObservedAt: observedAt,
+      },
+      models: [],
+      slashCommands: [],
+      skills: [],
+    };
+    const homeKey = isWindowsHost ? "USERPROFILE" : "HOME";
+    const check = (home: string) =>
+      claudeWorkspaceFunding(
+        settings,
+        { [homeKey]: home, CLAUDE_CODE_OAUTH_TOKEN: token },
+        { provider, cwd },
+        () =>
+          Effect.fail(new Error("setup tokens must not spawn probeClaudeCapabilities") as never),
+      ).pipe(Effect.provideService(HostProcess.HomeDirectory, home));
+
+    assert.deepEqual(
+      [yield* check(path.join(root, "caf\u00e9")), yield* check(path.join(root, "cafe\u0301"))],
+      ["included", "unknown"],
+    );
+  }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+);
+
 it.effect("admits a regular Claude login with a $0 monthly spend cap when spend is off", () =>
   Effect.gen(function* () {
     const fs = yield* FileSystem.FileSystem;
@@ -430,7 +546,7 @@ it.effect("admits a regular Claude login with a $0 monthly spend cap when spend 
               },
             },
           }),
-      );
+      ).pipe(Effect.provideService(HostProcess.HomeDirectory, homePath));
     assert.equal(yield* check(undefined), "included");
     assert.equal(yield* check(false), "included");
     assert.equal(yield* check(true), "metered");

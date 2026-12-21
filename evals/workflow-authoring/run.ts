@@ -4,14 +4,7 @@
 import * as NodeFS from "node:fs";
 import * as NodePath from "node:path";
 import * as NodeUtil from "node:util";
-import * as Effect from "effect/Effect";
-import * as Schedule from "effect/Schedule";
-import * as Schema from "effect/Schema";
-import { FetchHttpClient, HttpClient, HttpClientRequest } from "effect/http";
-
-import { proxyConfig } from "../shared/proxy.ts";
-import { cases } from "./cases.ts";
-import { type Case, grade } from "./grade.ts";
+import type { Case } from "./grade.ts";
 
 const { values } = NodeUtil.parseArgs({
   options: {
@@ -25,6 +18,15 @@ const { values } = NodeUtil.parseArgs({
   },
 });
 if (!values.out) throw new Error("Use --out <directory> [--model <id>] [--skill <file>].");
+
+const Effect = await import("effect/Effect");
+const Schedule = await import("effect/Schedule");
+const Schema = await import("effect/Schema");
+const { FetchHttpClient, HttpClient, HttpClientRequest } = await import("effect/http");
+const { proxyConfig } = await import("../shared/proxy.ts");
+const { cases } = await import("./cases.ts");
+const { grade } = await import("./grade.ts");
+
 const outDirectory = values.out;
 const models = values.model ?? ["gpt-6.1-terra", "gpt-6-luna"];
 const skillFile =

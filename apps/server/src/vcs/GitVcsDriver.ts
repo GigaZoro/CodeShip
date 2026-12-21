@@ -35,6 +35,7 @@ import * as Arr from "effect/Array";
 import * as Context from "effect/Context";
 import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as DateTime from "effect/DateTime";
+import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as FileSystem from "effect/FileSystem";
@@ -192,9 +193,13 @@ export interface CreateWorktreeProgress {
 }
 
 export interface CreateWorktreeOptions {
+  /** Restore a released ref only after checking the final checkout directory. */
+  readonly prepareBranch?: Effect.Effect<void, GitCommandError>;
   readonly progress?: CreateWorktreeProgress;
   /** A released family has a durable receipt for interrupted checkout recovery. */
   readonly releasedFamily?: boolean;
+  /** Populate the empty registration with the release's saved permissions before running hooks. */
+  readonly restoreWithModes?: (cwd: string) => Effect.Effect<void, GitCommandError>;
   /** Time of a user-authored follow-up that can retry a hook after a confirmed failure. */
   readonly followUpAt?: number;
   /** Null or omitted defers to the checkout's t3.json. */
@@ -262,6 +267,8 @@ export interface GitRenameBranchInput {
   cwd: string;
   oldBranch: string;
   newBranch: string;
+  /** Additional branch names to skip when choosing an automatic suffix (e.g. unsettled threads). */
+  avoidBranches?: ReadonlyArray<string>;
 }
 
 export interface GitRenameBranchResult {
@@ -439,9 +446,32 @@ export const RepositoryHooks = Context.Reference<RepositoryHooksPolicy>("t3/vcs/
   defaultValue: () => ({ _tag: "all" }),
 });
 
+/** Commands with a deadline up to this long share the driver's process lanes. */
+export const DEFAULT_COMMAND_TIMEOUT_MS = 30_000;
+
+/**
+ * The deadline of a Git command run through the driver core with none of its own, read when the
+ * driver is built (VcsProcess keeps its own). Live tests over real Git lift it to
+ * `Duration.infinity`, so a stalled runner cannot change their answer.
+ */
+export const DefaultCommandTimeout = Context.Reference<Duration.Duration>(
+  "t3/vcs/DefaultCommandTimeout",
+  { defaultValue: () => Duration.millis(DEFAULT_COMMAND_TIMEOUT_MS) },
+);
+
 /** Set by background discovery so its Git commands run in their own small lane, not the user's. */
 export const BackgroundGitWork = Context.Reference<boolean>("t3/vcs/BackgroundGitWork", {
   defaultValue: () => false,
+});
+
+/**
+ * Optional hook run before a Git command starts, outside spawn error conversion so test guards can
+ * fail with a defect instead of turning into a typed GitCommandError.
+ */
+export const BeforeGitExecute = Context.Reference<
+  ((input: ExecuteGitInput) => Effect.Effect<void>) | null
+>("t3/vcs/BeforeGitExecute", {
+  defaultValue: () => null,
 });
 
 export class GitVcsDriver extends Context.Service<
@@ -541,6 +571,14 @@ export class GitVcsDriver extends Context.Service<
       input: VcsListRefsInput,
     ) => Effect.Effect<VcsListRefsResult, GitCommandError>;
     readonly pullCurrentBranch: (cwd: string) => Effect.Effect<VcsPullResult, GitCommandError>;
+    /** Prepare a branch under the same lease and disk preflight as its checkout. */
+    readonly withManagedWorktree: <A, E, R>(
+      input: VcsCreateWorktreeInput,
+      options: CreateWorktreeOptions,
+      use: (
+        checkout: Effect.Effect<VcsCreateWorktreeResult, GitCommandError>,
+      ) => Effect.Effect<A, E, R>,
+    ) => Effect.Effect<A, E | GitCommandError, R>;
     readonly createWorktree: (
       input: VcsCreateWorktreeInput,
       options?: CreateWorktreeOptions,
@@ -583,6 +621,11 @@ export class GitVcsDriver extends Context.Service<
       readonly cwd: string;
       readonly baseRef?: string;
     }) => Effect.Effect<number, GitCommandError>;
+    /**
+     * Newest first: each HEAD move in `cwd`'s reflog. Empty when Git keeps no reflog there; fails
+     * when Git cannot read `cwd` as a repository with a commit, so no caller mistakes that for no move.
+     */
+    readonly readHeadMoves: (cwd: string) => Effect.Effect<GitHeadMove[], GitCommandError>;
     readonly refreshCheckedOutBranch: (
       input: GitRefreshCheckedOutBranchInput,
     ) => Effect.Effect<GitRefreshCheckedOutBranchResult, GitCommandError>;
@@ -628,8 +671,10 @@ export class GitVcsDriver extends Context.Service<
     readonly removeWorktree: (
       input: VcsRemoveWorktreeInput,
     ) => Effect.Effect<void, GitCommandError>;
+    /** Unregister only this missing checkout. Siblings may be temporarily offline. */
     readonly pruneWorktrees: (input: {
       readonly cwd: string;
+      readonly path: string;
     }) => Effect.Effect<void, GitCommandError>;
     readonly listWorktreePaths: (cwd: string) => Effect.Effect<string[], GitCommandError>;
     readonly deleteLocalBranch: (
@@ -795,6 +840,34 @@ const gitCommand = Effect.fn("GitVcsDriver.gitCommand")(
 );
 
 const HEAD_MOVES_SCAN_LIMIT = 512;
+
+/** One HEAD move: the commit it landed on, when in Unix seconds, and Git's reason for it. */
+export interface GitHeadMove {
+  readonly to: string;
+  readonly at: string;
+  readonly reason: string;
+}
+
+export const HEAD_MOVES_ARGS = [
+  "-c",
+  "log.showSignature=false",
+  "log",
+  "--walk-reflogs",
+  "-n",
+  String(HEAD_MOVES_SCAN_LIMIT),
+  "--date=unix",
+  "--format=%H %gd %gs",
+  "HEAD",
+  "--",
+] as const;
+
+export function parseHeadMoves(stdout: string): GitHeadMove[] {
+  return stdout.split("\n").flatMap((line) => {
+    const [, to, at, reason] = /^([0-9a-f]+) HEAD@\{(\d+)\} (.*)$/.exec(line) ?? [];
+    return to === undefined || at === undefined || reason === undefined ? [] : [{ to, at, reason }];
+  });
+}
+
 const HEAD_MARK_TRAILER = "T3-Head-Moved-At";
 const HEAD_MARK_TRAILER_PATTERN = new RegExp(`^${HEAD_MARK_TRAILER}: (\\d+) (\\d+)$`, "m");
 
@@ -1302,30 +1375,10 @@ export const makeVcsDriverShape = Effect.fn("makeGitVcsDriverShape")(function* (
     execute({
       operation: VcsProcess.CHECKPOINT_CAPTURE_OPERATION,
       cwd,
-      args: [
-        "-c",
-        "log.showSignature=false",
-        "log",
-        "--walk-reflogs",
-        "-n",
-        String(HEAD_MOVES_SCAN_LIMIT),
-        "--date=unix",
-        "--format=%H %gd %gs",
-        "HEAD",
-        "--",
-      ],
+      args: HEAD_MOVES_ARGS,
       allowNonZeroExit: true,
     }).pipe(
-      Effect.map((result) =>
-        result.exitCode !== 0
-          ? []
-          : result.stdout.split("\n").flatMap((line) => {
-              const [, to, at, reason] = /^([0-9a-f]+) HEAD@\{(\d+)\} (.*)$/.exec(line) ?? [];
-              return to === undefined || at === undefined || reason === undefined
-                ? []
-                : [{ to, at, reason }];
-            }),
-      ),
+      Effect.map((result) => (result.exitCode !== 0 ? [] : parseHeadMoves(result.stdout))),
       Effect.orElseSucceed(() => []),
     );
 

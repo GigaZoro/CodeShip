@@ -32,6 +32,7 @@ import { useNowMinuteMs } from "../../lib/clock";
 import { cn } from "../../lib/cn";
 import { t } from "../../lib/i18n";
 import { environmentPresentations } from "../../state/presentation";
+import { usePairAgain, usePairingAgain } from "../../state/proofKeyRecovery";
 import { serverEnvironment } from "../../state/server";
 import { useAtomCommand } from "../../state/use-atom-command";
 import { useWorkspaceEnvironments } from "../../state/workspace";
@@ -100,10 +101,15 @@ function MachineCard(props: {
   );
   const retry = useAtomCommand(environmentCatalog.retryNow, "environment retry");
   const setEnabled = useAtomCommand(environmentCatalog.setEnabled, "environment toggle");
+  const pairAgain = usePairAgain();
+  const pairing = usePairingAgain(environment.environmentId);
   const live = environment.isEnabled && environment.connectionState === "connected";
-  const stateLabel = environment.isEnabled
-    ? machineAvailabilityLabel(machineAvailability(environment.connectionState))
-    : t("Off");
+  const needsPairing = environment.needsPairing === true;
+  const stateLabel = !environment.isEnabled
+    ? t("Off")
+    : needsPairing
+      ? t("Needs pairing")
+      : machineAvailabilityLabel(machineAvailability(environment.connectionState));
   return (
     <View className="gap-4 rounded-[24px] border-continuous bg-grouped-card p-4">
       <View className="flex-row items-center gap-3">
@@ -127,7 +133,13 @@ function MachineCard(props: {
       {live && props.visible ? (
         <MachineResources environmentId={environment.environmentId} />
       ) : null}
-      {live ? null : (
+      {live ? null : needsPairing ? (
+        <Button
+          label={pairing ? t("Pairing…") : t("Pair again")}
+          loading={pairing}
+          onPress={() => void pairAgain(environment.environmentId)}
+        />
+      ) : (
         <Button
           label={environment.isEnabled ? t("Reconnect") : t("Switch on")}
           onPress={() => {

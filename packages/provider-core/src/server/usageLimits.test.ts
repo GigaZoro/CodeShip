@@ -89,6 +89,21 @@ describe("quota observation age", () => {
 });
 
 describe("applyUsageLimitsUpdate", () => {
+  it("tracks renewal declarations even when the measured percentage stays constant", () => {
+    const next = applyUsageLimitsUpdate({
+      previous: published,
+      checkedAt: later,
+      update: { windows: [{ ...session, refillKind: "renew" }] },
+    });
+    expect(next?.windows[0]?.refillKind).toBe("renew");
+    const ambiguous = applyUsageLimitsUpdate({
+      previous: next,
+      checkedAt: later,
+      update: { windows: [session] },
+    });
+    expect(ambiguous?.windows[0]?.refillKind).toBeUndefined();
+  });
+
   it("retains windowless overage evidence without refreshing rates or inventing a spend cap", () => {
     const overage = { enabled: true, inUse: true };
     const next = applyUsageLimitsUpdate({

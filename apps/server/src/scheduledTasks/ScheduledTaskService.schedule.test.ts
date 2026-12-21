@@ -24,6 +24,7 @@ import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
+import * as Logger from "effect/Logger";
 import * as Option from "effect/Option";
 import * as PubSub from "effect/PubSub";
 import * as Ref from "effect/Ref";
@@ -761,7 +762,10 @@ const runHistoryLayer = (
         ServerSettings.layerTest(),
         memory,
         ManagedPolicy.layerTest(),
-        Layer.mock(ThreadLaunchService.ThreadLaunchService)({ launch }),
+        Layer.mock(ThreadLaunchService.ThreadLaunchService)({
+          launch,
+          isNonGitProject: () => Effect.succeed(false),
+        }),
         Layer.mock(ManagedProjectFolders.ManagedProjectFolders)({
           namedProjectsRoot: "/projects",
           isScratchProject: () => Effect.succeed(false),
@@ -1003,15 +1007,15 @@ it.effect("keeps a run that failed before it had a thread, next to the run after
       ]);
       expect(runs[1]?.error).toContain("Claude is out of usage until Friday.");
 
-      // Each task keeps its latest 50 runs, and older ones from the last 90 days; the list shows
-      // the newest 110, room for 50 runs and the six quiet skip buckets.
+      // The list has room for 50 runs and ten skips in each of eleven quiet skip buckets.
+      const listLimit = 50 + 11 * 10;
       const sql = yield* SqlClient.SqlClient;
       const insertRun = (runId: string, startedAt: string) =>
         sql`INSERT INTO scheduled_task_runs (run_id, task_id, trigger, started_at, outcome)
           VALUES (${runId}, ${task.id}, 'scheduled', ${startedAt}, 'succeeded')`;
       yield* insertRun("expired", "2026-08-01T00:00:00.000Z");
       yield* insertRun("in-window", "2026-08-13T00:00:00.000Z");
-      for (let index = 0; index < 110; index += 1) {
+      for (let index = 0; index < listLimit; index += 1) {
         yield* insertRun(
           `recent-${index}`,
           DateTime.formatIso(
@@ -1022,14 +1026,14 @@ it.effect("keeps a run that failed before it had a thread, next to the run after
       yield* TestClock.adjust("1 minute");
       yield* service.runNow({ id: task.id });
       const kept = (yield* service.listRuns({ id: task.id })).runs;
-      expect(kept).toHaveLength(110);
+      expect(kept).toHaveLength(listLimit);
       expect(kept[0]?.threadId).toBe("thread-second");
       const stored = yield* sql<{ run_id: string }>`
         SELECT run_id FROM scheduled_task_runs WHERE run_id IN ('expired', 'in-window')`;
       expect(stored).toEqual([{ run_id: "in-window" }]);
       const counted = yield* sql<{ count: number }>`
         SELECT COUNT(*) AS count FROM scheduled_task_runs WHERE task_id = ${task.id}`;
-      expect(counted).toEqual([{ count: 114 }]);
+      expect(counted).toEqual([{ count: listLimit + 4 }]);
     }).pipe(Effect.provide(layer));
   }).pipe(Effect.provide(SqlitePersistence.layerMemory)),
 );
@@ -1767,6 +1771,90 @@ it.effect.each([
     }).pipe(Effect.provide(SqlitePersistence.layerMemory)),
 );
 
+// The check needs no model, so a task out of usage still answers it and is judged by it.
+it.effect.each([
+  {
+    answer: "found no work",
+    check: { outcome: "skip", failure: null, exitCode: 10, detail: "Nothing new" },
+    skipReason: "no_work",
+  },
+  {
+    answer: "found work",
+    check: { outcome: "run", failure: null, exitCode: 0, detail: null },
+    skipReason: "usage_limited",
+  },
+] as const)(
+  "a task out of usage still runs its check and records the check that $answer",
+  ({ check, skipReason }) =>
+    Effect.gen(function* () {
+      yield* TestClock.setTime(
+        DateTime.toEpochMillis(
+          DateTime.makeZonedUnsafe(
+            { year: 2026, month: 11, day: 10, hour: 6, minute: 59, second: 0, millisecond: 0 },
+            { timeZone: DateTime.zoneMakeLocal(), adjustForTimeZone: true },
+          ),
+        ),
+      );
+      const launched = yield* Ref.make(0);
+      const checks = yield* Ref.make(0);
+      const layer = runHistoryLayer(
+        () =>
+          Ref.update(launched, (count) => count + 1).pipe(
+            Effect.as({ threadId: ThreadId.make("thread-checked"), resumed: false } as never),
+          ),
+        Layer.mock(AccountRouting.AccountRouting)({
+          scheduledRunBlock: () =>
+            Effect.succeed({
+              driver: ProviderDriverKind.make("claude"),
+              until: null,
+              accounts: [ProviderInstanceId.make("claude_primary")],
+            }),
+          failoverLaunch: (input) => Effect.succeed({ selection: input.selection, failover: null }),
+        }),
+        MemoryAdmission.layerTest(),
+        layerSharedTaskDependencies(
+          [
+            {
+              id: "project-run-history",
+              title: "Run history",
+              workspaceRoot: "/work/run-history",
+              canonicalKey: null,
+            },
+          ],
+          undefined,
+          Layer.mock(RunConditionCheck.RunConditionCheck)({
+            run: () => Ref.update(checks, (count) => count + 1).pipe(Effect.as(check)),
+          }),
+        ),
+      );
+      yield* Effect.gen(function* () {
+        const service = yield* ScheduledTaskService.ScheduledTaskService;
+        const { task } = yield* service.upsert(
+          yield* historyTask("Checked", { runCondition: { command: "node ~/check.mjs" } }),
+          ScheduledTaskService.CHANGED_IN_APP,
+        );
+        const movedOn = yield* service.subscribeList().pipe(
+          Stream.filter(({ tasks }) =>
+            tasks.some(
+              (entry) =>
+                entry.id === task.id &&
+                entry.nextRunAt !== task.nextRunAt &&
+                entry.runCheckStartedAt == null,
+            ),
+          ),
+          Stream.runHead,
+          Effect.forkChild,
+        );
+        yield* TestClock.adjust("90 seconds");
+        yield* Fiber.join(movedOn);
+        expect((yield* service.listRuns({ id: task.id })).runs).toMatchObject([
+          { outcome: "skipped", skipReason, check },
+        ]);
+        expect([yield* Ref.get(checks), yield* Ref.get(launched)]).toEqual([1, 0]);
+      }).pipe(Effect.provide(layer));
+    }).pipe(Effect.provide(SqlitePersistence.layerMemory)),
+);
+
 it.effect.each([
   {
     from: "Europe/Kyiv",
@@ -2073,6 +2161,7 @@ it.effect.each([
                 unpricedUsage: false,
                 cycleStart: "2026-09-01T00:00:00.000Z",
                 cycleEnd: "2026-12-01T00:00:00.000Z",
+                billingConfirmedUntil: "2026-12-01T00:00:00.000Z",
                 estimatedRemainingUsd: 48,
                 balanceState,
                 checkedAt: "2026-11-10T12:00:00.000Z",
@@ -2349,6 +2438,212 @@ it.effect(
     }).pipe(Effect.provide(SqlitePersistence.layerMemory)),
 );
 
+it.effect(
+  "an hour of memory-refused runs raises a notice naming the largest holder, until a run starts",
+  () =>
+    Effect.gen(function* () {
+      yield* TestClock.setTime(Date.parse("2026-12-07T12:00:00.000Z"));
+      // EPUAVINW04C6 on 2026-12-07: pressure warn, the compressor past its limit, fseventsd at 9.9 GB.
+      const starved = {
+        kind: "compressor",
+        totalBytes: 24 * 1024 ** 3,
+        compressorBytes: Math.round(0.4 * 24 * 1024 ** 3),
+        compressorShareLimit: 0.35,
+        pressure: "warn",
+      } as const;
+      const fseventsd = { name: "fseventsd", pid: 282, bytes: 9907 * 1024 ** 2 };
+      const shortage = yield* Ref.make<MemoryShortage | null>(starved);
+      const layer = runHistoryLayer(
+        () => Effect.succeed({ threadId: ThreadId.make("thread-freed"), resumed: false } as never),
+        Layer.empty,
+        Layer.mock(MemoryAdmission.MemoryAdmission)({
+          shortage: Ref.get(shortage),
+          largestHolder: Effect.succeed(fseventsd),
+        }),
+      );
+      yield* Effect.gen(function* () {
+        const service = yield* ScheduledTaskService.ScheduledTaskService;
+        const { task } = yield* service.upsert(
+          yield* historyTask("Machine health", { schedule: { type: "interval", everyMs: 60_000 } }),
+          ScheduledTaskService.CHANGED_IN_APP,
+        );
+        const current = Effect.map(service.list(), ({ tasks }) =>
+          tasks.find((entry) => entry.id === task.id),
+        );
+        const nextFire = Effect.gen(function* () {
+          const before = (yield* current)?.nextRunAt;
+          const moved = yield* service.subscribeList().pipe(
+            Stream.filter(({ tasks }) =>
+              tasks.some((entry) => entry.id === task.id && entry.nextRunAt !== before),
+            ),
+            Stream.runHead,
+            Effect.forkChild,
+          );
+          yield* TestClock.adjust("1 minute");
+          yield* Fiber.join(moved);
+        });
+
+        yield* nextFire;
+        const [firstRefusal] = (yield* service.listRuns({ id: task.id })).runs;
+        expect(firstRefusal).toMatchObject({ outcome: "skipped", skipReason: "memory" });
+        for (let minute = 1; minute < 59; minute++) yield* nextFire;
+        expect(yield* service.memoryStarvation).toBeNull();
+
+        for (let minute = 59; minute < 61; minute++) yield* nextFire;
+        const runs = (yield* service.listRuns({ id: task.id })).runs;
+        // History keeps the newest refusals and the first of the streak, which dates the notice.
+        expect(runs.length).toBeLessThan(15);
+        expect(yield* service.memoryStarvation).toEqual({
+          since: firstRefusal!.startedAt,
+          latestAt: runs[0]!.startedAt,
+          shortage: starved,
+          holder: fseventsd,
+        });
+
+        yield* Ref.set(shortage, null);
+        yield* nextFire;
+        expect((yield* service.listRuns({ id: task.id })).runs[0]).toMatchObject({
+          outcome: "succeeded",
+          trigger: "scheduled",
+        });
+        expect(yield* service.memoryStarvation).toBeNull();
+      }).pipe(Effect.provide(layer));
+    }).pipe(Effect.provide(SqlitePersistence.layerMemory)),
+);
+
+it.effect("one refusal of a task that runs every few hours raises no memory notice", () =>
+  Effect.gen(function* () {
+    yield* TestClock.setTime(Date.parse("2026-12-07T12:00:00.000Z"));
+    const short = { kind: "pressure", totalBytes: 24 * 1024 ** 3, pressure: "warn" } as const;
+    const layer = runHistoryLayer(
+      () => Effect.succeed({ threadId: ThreadId.make("thread-sparse"), resumed: false } as never),
+      Layer.empty,
+      Layer.mock(MemoryAdmission.MemoryAdmission)({
+        shortage: Effect.succeed(short),
+        largestHolder: Effect.succeed(null),
+      }),
+    );
+    yield* Effect.gen(function* () {
+      const service = yield* ScheduledTaskService.ScheduledTaskService;
+      const { task } = yield* service.upsert(
+        yield* historyTask("Weekly digest", {
+          schedule: { type: "interval", everyMs: 3 * 60 * 60_000 },
+        }),
+        ScheduledTaskService.CHANGED_IN_APP,
+      );
+      const refusals = Effect.map(service.listRuns({ id: task.id }), ({ runs }) =>
+        runs.filter((run) => run.skipReason === "memory"),
+      );
+
+      yield* TestClock.adjust("3 hours");
+      const [only] = yield* refusals;
+      expect(only).toMatchObject({ outcome: "skipped", skipReason: "memory" });
+      yield* TestClock.adjust("2 hours");
+      expect(yield* service.memoryStarvation).toBeNull();
+
+      yield* TestClock.adjust("1 hour");
+      expect(yield* refusals).toHaveLength(2);
+      expect(yield* service.memoryStarvation).toMatchObject({ since: only!.startedAt });
+    }).pipe(Effect.provide(layer));
+  }).pipe(Effect.provide(SqlitePersistence.layerMemory)),
+);
+
+it.effect("two tasks refused on the same tick are one refusal, not a streak", () =>
+  Effect.gen(function* () {
+    yield* TestClock.setTime(Date.parse("2026-12-07T12:00:00.000Z"));
+    const short = { kind: "pressure", totalBytes: 24 * 1024 ** 3, pressure: "warn" } as const;
+    const layer = runHistoryLayer(
+      () =>
+        Effect.succeed({ threadId: ThreadId.make("thread-same-tick"), resumed: false } as never),
+      Layer.empty,
+      Layer.mock(MemoryAdmission.MemoryAdmission)({
+        shortage: Effect.succeed(short),
+        largestHolder: Effect.succeed(null),
+      }),
+    );
+    yield* Effect.gen(function* () {
+      const service = yield* ScheduledTaskService.ScheduledTaskService;
+      const everyThreeHours = { schedule: { type: "interval", everyMs: 3 * 60 * 60_000 } } as const;
+      const tasks = yield* Effect.forEach(["Morning digest", "Morning backup"], (name) =>
+        Effect.flatMap(historyTask(name, everyThreeHours), (input) =>
+          service.upsert(input, ScheduledTaskService.CHANGED_IN_APP),
+        ),
+      );
+      const refusalTimes = Effect.map(
+        Effect.forEach(tasks, ({ task }) => service.listRuns({ id: task.id })),
+        (lists) =>
+          lists.flatMap(({ runs }) =>
+            runs.filter((run) => run.skipReason === "memory").map((run) => run.startedAt),
+          ),
+      );
+
+      yield* TestClock.adjust("3 hours");
+      const [first, second] = yield* refusalTimes;
+      expect(second).toBe(first);
+      yield* TestClock.adjust("2 hours");
+      expect(yield* service.memoryStarvation).toBeNull();
+
+      yield* TestClock.adjust("1 hour");
+      expect(yield* service.memoryStarvation).toMatchObject({ since: first });
+    }).pipe(Effect.provide(layer));
+  }).pipe(Effect.provide(SqlitePersistence.layerMemory)),
+);
+
+it.effect("the server warns once per memory streak, even when memory was free at first", () =>
+  Effect.gen(function* () {
+    yield* TestClock.setTime(Date.parse("2026-12-07T12:00:00.000Z"));
+    const short = { kind: "pressure", totalBytes: 24 * 1024 ** 3, pressure: "warn" } as const;
+    const shortage = yield* Ref.make<MemoryShortage | null>(short);
+    const warnings: Array<unknown> = [];
+    const layer = runHistoryLayer(
+      () => Effect.succeed({ threadId: ThreadId.make("thread-warned"), resumed: false } as never),
+      Layer.empty,
+      Layer.mock(MemoryAdmission.MemoryAdmission)({
+        shortage: Ref.get(shortage),
+        largestHolder: Effect.succeed(null),
+      }),
+    );
+    yield* Effect.gen(function* () {
+      const service = yield* ScheduledTaskService.ScheduledTaskService;
+      yield* service.upsert(
+        yield* historyTask("Machine health", {
+          schedule: { type: "interval", everyMs: 7 * 60_000 },
+        }),
+        ScheduledTaskService.CHANGED_IN_APP,
+      );
+      const starvationWarnings = () =>
+        warnings.filter(
+          (message) =>
+            Array.isArray(message) &&
+            message[0] === "Memory has refused every scheduled run here for an hour",
+        );
+
+      // Nine refusals, the first 56 minutes ago; then memory frees before any run starts.
+      yield* TestClock.adjust("63 minutes");
+      yield* Ref.set(shortage, null);
+      yield* TestClock.adjust("5 minutes");
+      expect(yield* service.memoryStarvation).toBeNull();
+
+      yield* Ref.set(shortage, short);
+      yield* TestClock.adjust("30 minutes");
+      expect(yield* service.memoryStarvation).not.toBeNull();
+      expect(starvationWarnings()).toHaveLength(1);
+    }).pipe(
+      Effect.provide(
+        layer.pipe(
+          Layer.provideMerge(
+            Logger.layer([
+              Logger.make(({ message }) => {
+                warnings.push(message);
+              }),
+            ]),
+          ),
+        ),
+      ),
+    );
+  }).pipe(Effect.provide(SqlitePersistence.layerMemory)),
+);
+
 it.effect("a fixed-time slot missed while the server was off shows on the task", () =>
   Effect.gen(function* () {
     const at = (hour: number, minute = 0, day = 1) =>
@@ -2546,6 +2841,10 @@ it.effect("admits a run bound to a thread as a wake of that thread", () =>
         Ref.update(checked, (inputs) => [...inputs, input]).pipe(
           Effect.as({
             allowed: false,
+            ...(input.checkoutPath && { gateFailure: "main_red" as const }),
+            ...(input.createsWorktree
+              ? { diskShortage: { volume: "worktree" as const, freeBytes: 1234 } }
+              : {}),
             activeCount: 4,
             requestedCount: 1,
             limit: 4,
@@ -2564,7 +2863,10 @@ it.effect("admits a run bound to a thread as a wake of that thread", () =>
         ScheduledTaskService.CHANGED_IN_APP,
       );
       const { task: fresh } = yield* service.upsert(
-        yield* historyTask("Fresh", { schedule: runAt }),
+        yield* historyTask("Fresh", {
+          schedule: runAt,
+          workspaceStrategy: { type: "worktree", baseRef: "main" },
+        }),
         ScheduledTaskService.CHANGED_IN_APP,
       );
       const { task: inWorktree } = yield* service.upsert(
@@ -2593,6 +2895,14 @@ it.effect("admits a run bound to a thread as a wake of that thread", () =>
       );
       yield* TestClock.adjust("35 seconds");
       yield* Fiber.join(deferred);
+
+      expect((yield* service.listRuns({ id: fresh.id })).runs[0]).toMatchObject({
+        skipReason: "disk_full",
+        error: expect.stringContaining("1234 bytes"),
+        threadId: null,
+      });
+
+      expect((yield* service.listRuns({ id: inWorktree.id })).runs[0]?.skipReason).toBe("main_red");
 
       // A bound run wakes its thread where it already works, whatever worktree the task names; a
       // run that starts a new thread has none to wake, and one in an existing worktree is checked
@@ -2764,9 +3074,9 @@ it.effect(
     }).pipe(Effect.provide(SqlitePersistence.layerMemory)),
 );
 
-it.effect(
-  "gives a capacity retry the next slot before a recently run schedule can take it again",
-  () =>
+it.effect.each(["repo_capacity", "machine_full", "main_red"] as const)(
+  "gives a %s retry the next slot before a recently run schedule can take it again",
+  (skipReason) =>
     Effect.gen(function* () {
       yield* TestClock.setTime(Date.parse("2026-11-10T12:00:00.000Z"));
       const holder = yield* Ref.make<string | null>(null);
@@ -2793,7 +3103,10 @@ it.effect(
           undefined,
           Layer.mock(RunConditionCheck.RunConditionCheck)({
             run: () =>
-              Deferred.await(releaseCheck).pipe(
+              Ref.get(holder).pipe(
+                Effect.flatMap((active) =>
+                  active === null ? Deferred.await(releaseCheck) : Effect.void,
+                ),
                 Effect.as({ outcome: "run", failure: null, exitCode: 0, detail: null }),
               ),
           }),
@@ -2805,6 +3118,7 @@ it.effect(
               const full = projectId === "project-run-history" && active !== null;
               return {
                 allowed: !full,
+                ...(full && skipReason !== "repo_capacity" && { gateFailure: skipReason }),
                 activeCount: full ? 1 : 0,
                 requestedCount: 1,
                 limit: 1,
@@ -2845,9 +3159,9 @@ it.effect(
         yield* TestClock.adjust("465 seconds");
         expect(yield* Ref.get(holder)).toBe("Coordinator");
         expect((yield* service.listRuns({ id: recovery.id })).runs).toMatchObject([
-          { skipReason: "repo_capacity" },
-          { skipReason: "repo_capacity" },
-          { skipReason: "repo_capacity" },
+          { skipReason },
+          { skipReason },
+          { skipReason },
         ]);
         return { recoveryId: recovery.id, coordinatorId: coordinator.id };
       }).pipe(Effect.provide(layer));
@@ -2860,7 +3174,7 @@ it.effect(
         expect(yield* Ref.get(launched)).toEqual(["Coordinator", "Independent"]);
         // Only the 12:06 attempt hit the cap. The next two gave way to recovery.
         expect((yield* service.listRuns({ id: coordinatorId })).runs).toMatchObject([
-          { skipReason: "repo_capacity", scheduledFor: "2026-11-10T12:06:00.000Z" },
+          { skipReason, scheduledFor: "2026-11-10T12:06:00.000Z" },
           { outcome: "succeeded" },
         ]);
         expect(
@@ -2912,7 +3226,13 @@ it.effect.each(["sharing change", "project change", "pause", "no work", "success
           undefined,
           Layer.mock(RunConditionCheck.RunConditionCheck)({
             run: () =>
-              Effect.succeed({ outcome: "skip", failure: null, exitCode: 10, detail: null }),
+              Ref.get(full).pipe(
+                Effect.map((blocked) =>
+                  blocked
+                    ? { outcome: "run" as const, failure: null, exitCode: 0, detail: null }
+                    : { outcome: "skip" as const, failure: null, exitCode: 10, detail: null },
+                ),
+              ),
           }),
         ),
         Layer.mock(ThreadManagementService.ThreadManagementService)({}),
@@ -2982,6 +3302,15 @@ it.effect.each(["sharing change", "project change", "pause", "no work", "success
 
 it.effect.each([
   {
+    name: "a previously blocked drain rechecking work on the last shadow seat",
+    mode: "shadow",
+    seats: 1,
+    shortage: null,
+    reviewOutcome: "skipped",
+    reviewSkip: "no_work",
+    slowCheck: true,
+  },
+  {
     name: "changes waiting to land",
     seats: 4,
     shortage: null,
@@ -2989,11 +3318,18 @@ it.effect.each([
     reviewSkip: null,
   },
   {
+    name: "no work on a full machine",
+    seats: 0,
+    shortage: null,
+    reviewOutcome: "skipped",
+    reviewSkip: "no_work",
+  },
+  {
     name: "full machine",
     seats: 0,
     shortage: null,
     reviewOutcome: "skipped",
-    reviewSkip: "repo_capacity",
+    reviewSkip: "machine_full",
   },
   {
     name: "memory pressure",
@@ -3031,10 +3367,11 @@ it.effect.each([
   },
 ])(
   "admits scheduled review work according to its purpose with $name",
-  ({ seats, shortage, reviewOutcome, reviewSkip, mode, interactionMode }) =>
+  ({ seats, shortage, reviewOutcome, reviewSkip, mode, interactionMode, slowCheck }) =>
     Effect.gen(function* () {
       yield* TestClock.setTime(Date.parse("2026-11-10T12:00:00.000Z"));
       const projectId = ProjectId.make("project-run-history");
+      const releaseCondition = yield* Deferred.make<void>();
       const beginReservation = yield* Ref.make(mode !== "shadow");
       const admissionMemory = Layer.mock(MemoryAdmission.MemoryAdmission)({
         shortage: Ref.get(beginReservation).pipe(Effect.map((begun) => (begun ? shortage : null))),
@@ -3081,6 +3418,7 @@ it.effect.each([
           ),
         ),
       );
+      const warnings: unknown[] = [];
       const layer = runHistoryLayer(
         (input) =>
           Effect.succeed({
@@ -3100,7 +3438,17 @@ it.effect.each([
           ],
           undefined,
           Layer.mock(RunConditionCheck.RunConditionCheck)({
-            run: () => Effect.succeed({ outcome: "run", failure: null, exitCode: 0, detail: null }),
+            run: () =>
+              reviewSkip === "no_work"
+                ? (slowCheck ? Deferred.await(releaseCondition) : Effect.void).pipe(
+                    Effect.as({
+                      outcome: "skip" as const,
+                      failure: null,
+                      exitCode: 10,
+                      detail: null,
+                    }),
+                  )
+                : Effect.succeed({ outcome: "run", failure: null, exitCode: 0, detail: null }),
           }),
         ),
         Layer.mock(ThreadManagementService.ThreadManagementService)({}),
@@ -3113,7 +3461,7 @@ it.effect.each([
         const { task: reviewer } = yield* service.upsert(
           yield* historyTask("PolyBot PR Reviewer", {
             schedule,
-            ...(mode === "shadow"
+            ...(mode === "shadow" && !slowCheck
               ? {}
               : { runCondition: { command: "node review.mjs needs-run" } }),
             ...(interactionMode === undefined ? {} : { interactionMode }),
@@ -3122,25 +3470,216 @@ it.effect.each([
           ScheduledTaskService.CHANGED_IN_APP,
         );
         const implementation =
-          mode === "shadow"
+          mode === "shadow" && !slowCheck
             ? null
             : (yield* service.upsert(
                 yield* historyTask("New implementation", { schedule }),
                 ScheduledTaskService.CHANGED_IN_APP,
               )).task;
 
+        const admission = yield* RepoConcurrencyAdmission.RepoConcurrencyAdmission;
+        if (slowCheck) {
+          const busy = yield* admission.withReservation({ projectId }, () =>
+            admission.check({ projectId, scheduledPurpose: "drain", drainTaskId: reviewer.id }),
+          );
+          expect(busy).toMatchObject({ admitted: true, value: { gateFailure: "machine_full" } });
+        }
         yield* TestClock.adjust("35 seconds");
+        if (slowCheck) {
+          expect(
+            (yield* admission.withReservation({ projectId }, () => Effect.void)).admitted,
+          ).toBe(false);
+          yield* Deferred.succeed(releaseCondition, undefined);
+          yield* service.subscribeList().pipe(
+            Stream.filter(
+              ({ tasks }) =>
+                tasks.find((task) => task.id === reviewer.id)?.runCheckStartedAt === null,
+            ),
+            Stream.runHead,
+          );
+          expect((yield* admission.check({ projectId })).allowed).toBe(true);
+        }
         expect((yield* service.listRuns({ id: reviewer.id })).runs).toMatchObject([
-          { outcome: reviewOutcome, skipReason: reviewSkip },
+          {
+            outcome: reviewOutcome,
+            skipReason: reviewSkip,
+            ...(reviewSkip === "no_work"
+              ? { check: { outcome: "skip" } }
+              : reviewSkip === "machine_full"
+                ? { check: { outcome: "run" } }
+                : {}),
+          },
         ]);
-        // Changes waiting to land hold back no start; only a full machine does.
+        // Only a drain that already found work protects a seat across a recheck.
         if (implementation !== null)
           expect((yield* service.listRuns({ id: implementation.id })).runs).toMatchObject([
-            seats === 0
-              ? { outcome: "skipped", skipReason: "repo_capacity" }
+            seats === 0 || slowCheck
+              ? { outcome: "skipped", skipReason: slowCheck ? "drain_priority" : "machine_full" }
               : { outcome: "succeeded", skipReason: null },
           ]);
-      }).pipe(Effect.provide(layer));
+        if (reviewSkip === "machine_full") {
+          const drainWarnings = () =>
+            warnings.filter(
+              (message) =>
+                Array.isArray(message) &&
+                message[0] === "Scheduled drain is waiting for a machine seat",
+            );
+          // Each retry is timed from its own admission decision, on a five-second scheduler tick.
+          for (const count of [2, 3, 4]) {
+            yield* TestClock.adjust("130 seconds");
+            const reasons = (yield* service.listRuns({ id: reviewer.id })).runs.map(
+              (run) => run.skipReason,
+            );
+            expect(reasons).toEqual(Array.from({ length: count }, () => "machine_full"));
+            expect(drainWarnings()).toHaveLength(count < 3 ? 0 : 1);
+          }
+        }
+      }).pipe(
+        Effect.provide(
+          Layer.merge(layer, repoAdmission).pipe(
+            Layer.provideMerge(
+              Logger.layer([
+                Logger.make(({ message }) => {
+                  warnings.push(message);
+                }),
+              ]),
+            ),
+          ),
+        ),
+      );
+    }).pipe(Effect.provide(SqlitePersistence.layerMemory)),
+);
+
+it.effect.each(["shadow", "enforce"] as const)(
+  "starts a reviewer at repository capacity before another repository takes the freed seat (%s)",
+  (mode) =>
+    Effect.gen(function* () {
+      yield* TestClock.setTime(Date.parse("2026-11-10T12:00:00.000Z"));
+      const projectId = ProjectId.make("project-run-history");
+      const other = ProjectId.make("project-other");
+      const threadId = ThreadId.make("thread:parked");
+      const worktreePath = "/work/review";
+      const busy = yield* Ref.make(true);
+      const projects = [projectId, other].map((id) => ({
+        id,
+        title: id,
+        workspaceRoot: `/work/${id}`,
+        canonicalKey: `github.com/acme/${id}`,
+      }));
+      const repoAdmission = RepoConcurrencyAdmission.layerLive({ limit: 1 }).pipe(
+        Layer.provide(
+          Layer.mergeAll(
+            ConfigProvider.layer(
+              ConfigProvider.fromEnv({
+                env: {
+                  T3CODE_IMPLEMENTATION_ADMISSION: mode,
+                  T3CODE_MACHINE_IMPLEMENTATION_SLOTS: "1",
+                },
+              }),
+            ),
+            Layer.succeed(HostProcess.Platform, "linux"),
+            MemoryAdmission.layerTest(),
+            Layer.mock(ProjectService.ProjectService)({
+              getWithRepositoryIdentity: (id) => {
+                const project = projects.find((candidate) => candidate.id === id);
+                return Effect.succeed(
+                  project === undefined
+                    ? Option.none()
+                    : Option.some<Project>({
+                        ...project,
+                        defaultModelSelection: null,
+                        scripts: [],
+                        createdAt: "2026-11-10T12:00:00.000Z",
+                        updatedAt: "2026-11-10T12:00:00.000Z",
+                        deletedAt: null,
+                        repositoryIdentity: {
+                          canonicalKey: project.canonicalKey,
+                          locator: {
+                            source: "git-remote",
+                            remoteName: "origin",
+                            remoteUrl: `https://${project.canonicalKey}.git`,
+                          },
+                        },
+                      }),
+                );
+              },
+            }),
+            Layer.mock(ProjectionStore.ProjectionStoreV2)({
+              getActiveTurnWorkspaces: () =>
+                Ref.get(busy).pipe(
+                  Effect.map((active) => (active ? [{ threadId, projectId, worktreePath }] : [])),
+                ),
+              getOpenCommandTasks: Effect.succeed([]),
+              getRepoCapacityWorktrees: () =>
+                Effect.succeed([
+                  { threadId, projectId, revision: "r1", wakeReason: "watched pull request" },
+                ]),
+              getThreadsAwaitingLanding: Effect.succeed([]),
+              getThread: () =>
+                Effect.succeed({
+                  id: threadId,
+                  projectId,
+                  worktreePath,
+                } as OrchestrationV2AppThread),
+              isBlockedOnThreadWait: () => Effect.succeed(false),
+            }),
+          ),
+        ),
+      );
+      const launched: string[] = [];
+      const layer = runHistoryLayer(
+        (input) =>
+          Effect.sync(() => {
+            launched.push(input.title);
+            return { threadId: ThreadId.make(`thread:${input.title}`), resumed: false } as never;
+          }),
+        Layer.empty,
+        MemoryAdmission.layerTest(),
+        layerSharedTaskDependencies(
+          projects,
+          undefined,
+          Layer.mock(RunConditionCheck.RunConditionCheck)({
+            run: () => Effect.succeed({ outcome: "run", failure: null, exitCode: 0, detail: null }),
+          }),
+        ),
+        Layer.mock(ThreadManagementService.ThreadManagementService)({}),
+        repoAdmission,
+      );
+      yield* Effect.gen(function* () {
+        const service = yield* ScheduledTaskService.ScheduledTaskService;
+        const { task: reviewer } = yield* service.upsert(
+          yield* historyTask("Reviewer", {
+            schedule: { type: "interval", everyMs: 120_000 },
+            runCondition: { command: "node review.mjs needs-run" },
+            capExemption: "drain",
+          }),
+          ScheduledTaskService.CHANGED_IN_APP,
+        );
+        const { task: writer } = yield* service.upsert(
+          yield* historyTask("Writer", {
+            projectId: other,
+            schedule: { type: "once", runAt: "2026-11-10T12:03:00.000Z" },
+          }),
+          ScheduledTaskService.CHANGED_IN_APP,
+        );
+        yield* TestClock.adjust("125 seconds");
+        expect((yield* service.listRuns({ id: reviewer.id })).runs).toMatchObject([
+          { outcome: "skipped", skipReason: "machine_full", check: { outcome: "run" } },
+        ]);
+        // The checkout keeps the only repository slot after its turn frees the machine seat.
+        yield* Ref.set(busy, false);
+        const admission = yield* RepoConcurrencyAdmission.RepoConcurrencyAdmission;
+        expect((yield* admission.check({ projectId })).breakdown).toMatchObject([{ count: 1 }]);
+        yield* TestClock.adjust("60 seconds");
+        expect((yield* service.listRuns({ id: writer.id })).runs).toMatchObject([
+          { outcome: "skipped", skipReason: "drain_priority" },
+        ]);
+        expect(launched).toEqual([]);
+        yield* TestClock.adjust("65 seconds");
+        expect(launched).toEqual(["Reviewer"]);
+        yield* TestClock.adjust("65 seconds");
+        expect(launched).toEqual(["Reviewer", "Writer"]);
+      }).pipe(Effect.provide(Layer.merge(layer, repoAdmission)));
     }).pipe(Effect.provide(SqlitePersistence.layerMemory)),
 );
 

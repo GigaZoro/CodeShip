@@ -108,6 +108,7 @@ import { RightPanelTabs, type RightPanelTabsHandle } from "../RightPanelTabs";
 import { isCommandPaletteOpen } from "~/commandPaletteBus";
 import { isElectron } from "~/env";
 import { resolveShortcutCommand, shortcutLabelForCommand } from "~/keybindings";
+import { reportShortcutRun } from "~/shortcuts/commandRuns";
 import { registerCommands } from "~/shortcuts/dispatcher";
 import { isTerminalFocused } from "~/lib/terminalFocus";
 import { PanelLayoutControls, RightPanelMaximizeControl } from "../chat/PanelLayoutControls";
@@ -1659,6 +1660,7 @@ export function PullRequestsPage() {
     event.preventDefault();
     event.stopPropagation();
     if (event.repeat) return;
+    reportShortcutRun(event, "thread.copyReference");
     const url = openPanelPullRequestUrl;
     const terminology = (
       sourceControlClients.findByChangeRequestUrl(url) ?? sourceControlClients.get(undefined)
@@ -1695,20 +1697,25 @@ export function PullRequestsPage() {
     if (activePullRequestSurface === null) return;
     event.preventDefault();
     event.stopPropagation();
-    if (!event.repeat && !rightPanelTabsRef.current?.closeSelectedTabs())
-      closeSurfaces([activePullRequestSurface]);
+    if (event.repeat) return;
+    reportShortcutRun(event, "rightPanel.close");
+    if (!rightPanelTabsRef.current?.closeSelectedTabs()) closeSurfaces([activePullRequestSurface]);
   });
   const toggleRightPanelFromShortcut = useEffectEvent((event: KeyboardEvent) => {
     if (!rightPanelAvailable) return;
     event.preventDefault();
     event.stopPropagation();
-    if (!event.repeat) toggleRightPanel();
+    if (event.repeat) return;
+    reportShortcutRun(event, "rightPanel.toggle");
+    toggleRightPanel();
   });
   const toggleRightPanelMaximizedFromShortcut = useEffectEvent((event: KeyboardEvent) => {
     if (!rightPanelState.isOpen && !rightPanelAvailable) return;
     event.preventDefault();
     event.stopPropagation();
-    if (!event.repeat) toggleRightPanelMaximized();
+    if (event.repeat) return;
+    reportShortcutRun(event, "rightPanel.toggleMaximized");
+    toggleRightPanelMaximized();
   });
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- document keydown listener for the right panel and copy-reference shortcuts
   useEffect(() => {

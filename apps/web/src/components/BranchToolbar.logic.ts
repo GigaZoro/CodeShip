@@ -105,19 +105,6 @@ export function offersWorkspaceModes(input: {
   return !input.isScratchProject && (input.isGitRepo || input.tracksGitRepositories);
 }
 
-// Hysteresis prevents labels and icons from flapping at the width boundary.
-const CONTEXT_STRIP_COMPACT_EXPAND_HYSTERESIS_PX = 16;
-
-export function resolveContextStripLabelsCompact(input: {
-  compact: boolean;
-  neededWidth: number;
-  availableWidth: number;
-}): boolean {
-  return input.compact
-    ? input.neededWidth > input.availableWidth - CONTEXT_STRIP_COMPACT_EXPAND_HYSTERESIS_PX
-    : input.neededWidth > input.availableWidth;
-}
-
 export function resolveEnvModeLabel(mode: EnvMode, resolve: typeof t = t): string {
   return mode === "worktree" ? resolve(msg("New worktree")) : resolve(msg("Current checkout"));
 }

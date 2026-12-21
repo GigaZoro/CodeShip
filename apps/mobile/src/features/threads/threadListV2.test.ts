@@ -1,4 +1,4 @@
-import { resolveThreadStatus } from "@t3tools/client-runtime/state/thread-status";
+import { pickRowMarker, resolveThreadStatus } from "@t3tools/client-runtime/state/thread-status";
 import { threadSearchMatchKey } from "@t3tools/client-runtime/state/thread-search";
 import { createInboxReturnTracker } from "@t3tools/client-runtime/state/thread-inbox";
 import { presentThreadShell } from "@t3tools/client-runtime/state/models";
@@ -37,6 +37,7 @@ import { threadJumpTarget } from "../keyboard/threadKeyboardShortcuts";
 import {
   buildThreadListV2Items,
   buildThreadListV2ListItems,
+  formatThreadListV2LongPressTitle,
   getThreadListV2OrderedSection,
   layoutThreadListV2RowMenuActions,
   resolveThreadListV2SnoozeMenuSelection,
@@ -1069,7 +1070,7 @@ describe("thread list folders", () => {
     ]);
   });
 
-  it("closes a folder down to the open thread and leads with every thread that needs you, longest wait first", () => {
+  it("closes a folder down to the open thread and leads with every thread that needs you, by reason class then longest wait", () => {
     const layout = buildThreadListV2Items({
       threads: [
         makeThread({ id: ThreadId.make("open"), title: "Open", projectId: projectA }),
@@ -1077,7 +1078,7 @@ describe("thread list folders", () => {
           id: ThreadId.make("approval"),
           title: "Approval",
           projectId: projectA,
-          updatedAt: "2026-06-01T01:00:00.000Z",
+          updatedAt: "2026-06-01T02:00:00.000Z",
           hasPendingApprovals: true,
         }),
         makeThread({ id: ThreadId.make("quiet"), title: "Quiet", projectId: projectA }),
@@ -1085,7 +1086,7 @@ describe("thread list folders", () => {
           id: ThreadId.make("settled-question"),
           title: "Settled question",
           projectId: projectA,
-          updatedAt: "2026-06-01T02:00:00.000Z",
+          updatedAt: "2026-06-01T03:00:00.000Z",
           hasPendingUserInput: true,
           settledOverride: "settled",
           settledAt: NOW,
@@ -1095,7 +1096,8 @@ describe("thread list folders", () => {
           title: "Other machine",
           environmentId: EnvironmentId.make("environment-remote"),
           projectId: projectB,
-          updatedAt: "2026-06-01T03:00:00.000Z",
+          // Older than the approval and question, yet still listed after them because guest review is lower urgency.
+          updatedAt: "2026-06-01T01:00:00.000Z",
           pinnedAt: NOW,
           pendingGuestMessageCount: 1,
         }),
@@ -2610,5 +2612,76 @@ describe("queued messages keep a settled thread active", () => {
       ["settled", "slim"],
     ]);
     expect(layout.settledCount).toBe(1);
+  });
+});
+
+describe("formatThreadListV2LongPressTitle", () => {
+  it("exposes every overflow row marker in ROW_MARKER_PRIORITY order after any settled reason", () => {
+    const picked = pickRowMarker(
+      {
+        needsYou: true,
+        pr: true,
+        machineOffline: true,
+        runningChildren: true,
+        queued: true,
+        scheduled: true,
+        pinned: true,
+        machine: true,
+        project: true,
+        tags: true,
+        color: true,
+        provider: true,
+      },
+      { machine: false, project: false },
+    );
+    expect(picked.primary).toBe("needsYou");
+
+    const title = formatThreadListV2LongPressTitle({
+      settledReason: "Settled after PR merged",
+      overflow: picked.overflow,
+      labels: {
+        pr: "PR #42 · Open",
+        machineOffline: "Offline",
+        runningChildren: "2 child chats running",
+        queued: "Messages queued to send",
+        scheduled: "Scheduled",
+        pinned: "Pinned",
+        machine: "Remote box",
+        project: "CodeShip",
+        tags: "ops, urgent",
+        color: "Red",
+        provider: "Codex",
+      },
+      extra: ["Notifications muted"],
+    });
+
+    expect(title).toBe(
+      [
+        "Settled after PR merged",
+        "PR #42 · Open",
+        "Offline",
+        "2 child chats running",
+        "Messages queued to send",
+        "Scheduled",
+        "Pinned",
+        "Remote box",
+        "CodeShip",
+        "ops, urgent",
+        "Red",
+        "Codex",
+        "Notifications muted",
+      ].join(" · "),
+    );
+  });
+
+  it("returns undefined when neither a settled reason nor overflow markers exist", () => {
+    expect(
+      formatThreadListV2LongPressTitle({
+        settledReason: null,
+        overflow: [],
+        labels: {},
+        extra: [null, "   "],
+      }),
+    ).toBeUndefined();
   });
 });

@@ -21,6 +21,7 @@ import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
+import * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
 
 import * as ProjectStore from "../orchestration-v2/ProjectStore.ts";
@@ -40,6 +41,11 @@ export interface ThreadWorkspace {
   readonly folders: ReadonlyArray<ThreadFolder>;
   /** Paths of the folders outside the thread's cwd, which an agent needs granted to reach. */
   readonly extraRoots: ReadonlyArray<string>;
+  /**
+   * The project could not be read, so a repository checked out into the task folder since it was
+   * laid out may be missing from `folders`.
+   */
+  readonly laterCheckoutsUnread?: true;
 }
 
 const EMPTY_WORKSPACE: ThreadWorkspace = { folders: [], extraRoots: [] };
@@ -415,14 +421,17 @@ const make = Effect.gen(function* () {
 
   const { exists, realPath, classify } = yield* folderProbes;
 
-  const readProject = Effect.fn("WorkspaceFolders.readProject")(function* (projectId: ProjectId) {
-    const row = yield* projects
+  const findProject = (projectId: ProjectId) =>
+    projects
       .get(projectId)
       .pipe(
         Effect.mapError(
           () => new WorkspaceFoldersError({ operation: "list", detail: "Failed to read project." }),
         ),
       );
+
+  const readProject = Effect.fn("WorkspaceFolders.readProject")(function* (projectId: ProjectId) {
+    const row = yield* findProject(projectId);
     if (Option.isNone(row)) {
       return yield* new WorkspaceFoldersError({
         operation: "list",
@@ -504,8 +513,15 @@ const make = Effect.gen(function* () {
   // A tracked repository an agent checked out where the task folder would have put it, after the
   // folder was laid out. Only those inside the thread's own folder count: they need no grant.
   const checkedOutSince = Effect.fnUntraced(function* (cwd: string, taskFolder: TaskFolder) {
-    const project = yield* readProject(taskFolder.projectId).pipe(Effect.option);
-    if (Option.isNone(project)) return [];
+    const project = yield* findProject(taskFolder.projectId).pipe(Effect.result);
+    if (Result.isFailure(project)) {
+      yield* Effect.logWarning("Could not read the project for a task folder's later checkouts", {
+        projectId: taskFolder.projectId,
+        cause: project.failure,
+      });
+      return { folders: [], unread: true };
+    }
+    if (Option.isNone(project.success)) return { folders: [], unread: false };
     const recorded = new Set(
       taskFolder.repositories.flatMap((repository) => [
         repository.repositoryPath,
@@ -513,7 +529,7 @@ const make = Effect.gen(function* () {
       ]),
     );
     const found = yield* Effect.forEach(
-      yield* foldersOf(project.value),
+      yield* foldersOf(project.success.value),
       Effect.fnUntraced(function* (folder) {
         if (recorded.has(folder.path) || !isWithinRoot(path, folder.path, taskFolder.anchor))
           return [];
@@ -527,7 +543,7 @@ const make = Effect.gen(function* () {
       }),
       { concurrency: DETECTION_CONCURRENCY },
     );
-    return found.flat();
+    return { folders: found.flat(), unread: false };
   });
 
   // A task folder's worktrees stand in for the tracked folders: the thread is told about, granted
@@ -540,7 +556,8 @@ const make = Effect.gen(function* () {
       isGitRepository: true,
       repositoryPath: repository.repositoryPath,
     }));
-    const folders = [...recorded, ...(yield* checkedOutSince(cwd, taskFolder))];
+    const later = yield* checkedOutSince(cwd, taskFolder);
+    const folders = [...recorded, ...later.folders];
     const outside = yield* Effect.forEach(
       folders,
       (folder) =>
@@ -549,7 +566,11 @@ const make = Effect.gen(function* () {
         ),
       { concurrency: DETECTION_CONCURRENCY },
     );
-    return { folders, extraRoots: [...new Set(outside.flat())] };
+    return {
+      folders,
+      extraRoots: [...new Set(outside.flat())],
+      ...(later.unread ? { laterCheckoutsUnread: true as const } : {}),
+    };
   });
 
   const forThread: WorkspaceFolders["Service"]["forThread"] = Effect.fn(

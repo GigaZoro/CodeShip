@@ -39,7 +39,7 @@ import * as GitManager from "./GitManager.ts";
 import * as ProjectionStore from "../orchestration-v2/ProjectionStore.ts";
 import * as ProjectStore from "../orchestration-v2/ProjectStore.ts";
 import * as GitVcsDriver from "../vcs/GitVcsDriver.ts";
-import { gitFailureFacts } from "../vcs/GitVcsDriverCore.ts";
+import { gitFailureFacts, makeWorktreeSpaceCheck } from "../vcs/GitVcsDriverCore.ts";
 import * as VcsDriverRegistry from "../vcs/VcsDriverRegistry.ts";
 import {
   type CheckoutRecoveryOptions,
@@ -54,6 +54,25 @@ import {
   withWorkspaceLease,
   withWorkspaceProcessStart,
 } from "../workspace/workspaceLease.ts";
+
+/**
+ * The primary remote and its default branch: the remote HEAD, else its main or master. Repositories
+ * that were not cloned have no remote HEAD to name the default. Null when the remote has neither.
+ */
+export const resolveRemoteDefaultBranch = Effect.fnUntraced(function* (
+  git: GitVcsDriver.GitVcsDriver["Service"],
+  cwd: string,
+) {
+  const remoteName = yield* git.resolvePrimaryRemoteName(cwd);
+  const named = yield* git.resolveDefaultBranchName(cwd, remoteName);
+  if (named !== null) return { remoteName, branch: named };
+  for (const refName of ["main", "master"]) {
+    if (yield* git.remoteBranchExists({ cwd, remoteName, refName })) {
+      return { remoteName, branch: refName };
+    }
+  }
+  return null;
+});
 
 export interface ReleasedBranch {
   readonly previousHead: string;
@@ -189,9 +208,7 @@ export class GitWorkflowService extends Context.Service<
     readonly removeWorktree: (
       input: VcsRemoveWorktreeInput,
     ) => Effect.Effect<void, GitCommandError>;
-    readonly pruneWorktrees: (input: {
-      readonly cwd: string;
-    }) => Effect.Effect<void, GitCommandError>;
+    readonly pruneWorktrees: GitVcsDriver.GitVcsDriver["Service"]["pruneWorktrees"];
     readonly deleteLocalBranch: (
       input: GitVcsDriver.GitDeleteLocalBranchInput,
     ) => Effect.Effect<void, GitCommandError>;
@@ -206,6 +223,7 @@ export class GitWorkflowService extends Context.Service<
       readonly cwd: string;
       readonly oldBranch: string;
       readonly newBranch: string;
+      readonly avoidBranches?: ReadonlyArray<string>;
     }) => Effect.Effect<{ readonly branch: string }, GitManagerServiceError>;
   }
 >()("t3/git/GitWorkflowService") {}
@@ -260,6 +278,7 @@ export const make = Effect.gen(function* () {
   const gitManager = yield* GitManager.GitManager;
   const fileSystem = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
+  const checkWorktreeSpace = yield* makeWorktreeSpaceCheck;
   const threads = yield* ProjectionStore.ProjectionStoreV2;
   const projects = yield* ProjectStore.ProjectStoreV2;
 
@@ -573,24 +592,16 @@ export const make = Effect.gen(function* () {
       if (!(yield* detectGitRepositoryForStatus("GitWorkflowService.unmergedWork", input.cwd))) {
         return yield* notRepository();
       }
-      const remoteDefaultBranch = Effect.fnUntraced(function* (remoteName: string) {
-        const named = yield* git.resolveDefaultBranchName(input.cwd, remoteName);
-        if (named !== null) return named;
-        // Repositories that were not cloned have no remote HEAD to name the default.
-        for (const refName of ["main", "master"]) {
-          if (yield* git.remoteBranchExists({ cwd: input.cwd, remoteName, refName })) {
-            return refName;
-          }
-        }
-        return null;
-      });
       // A merge, push or rewind elsewhere reaches the local default ref only after a fetch, and a stale
       // ref that over-reports the default branch makes the count 0, so the fetch comes before it.
       const fetchDefaultBranch = Effect.fnUntraced(function* () {
-        const remoteName = yield* git.resolvePrimaryRemoteName(input.cwd);
-        const remoteBranch = yield* remoteDefaultBranch(remoteName);
-        if (remoteBranch === null) return;
-        yield* git.fetchRemoteTrackingBranch({ cwd: input.cwd, remoteName, remoteBranch });
+        const remoteDefault = yield* resolveRemoteDefaultBranch(git, input.cwd);
+        if (remoteDefault === null) return;
+        yield* git.fetchRemoteTrackingBranch({
+          cwd: input.cwd,
+          remoteName: remoteDefault.remoteName,
+          remoteBranch: remoteDefault.branch,
+        });
       });
       if (input.remoteDefault === undefined) {
         yield* fetchDefaultBranch().pipe(
@@ -607,20 +618,24 @@ export const make = Effect.gen(function* () {
       const changedFileCount = details.workingTree.files.length;
       const refName = details.branch;
       const remoteDefault = input.remoteDefault;
+      // A worktree with changed files holds its repository slot whatever its commits, so slot
+      // checks skip counting them, also where no remote default exists to count against.
       if (remoteDefault !== undefined && changedFileCount > 0) {
         return { refName, changedFileCount, unmergedCommitCount: 0 };
       }
       const resolveRemoteBase = Effect.fnUntraced(function* () {
-        const remoteName = yield* git.resolvePrimaryRemoteName(input.cwd);
-        const branch = yield* remoteDefaultBranch(remoteName);
-        if (branch === null) {
+        const resolved = yield* resolveRemoteDefaultBranch(git, input.cwd);
+        if (resolved === null) {
           return yield* new GitManagerError({
             operation: "GitWorkflowService.unmergedWork",
             cwd: input.cwd,
             detail: "No remote default branch to compare this checkout with.",
           });
         }
-        return { branch, ref: `refs/remotes/${remoteName}/${branch}` };
+        return {
+          branch: resolved.branch,
+          ref: `refs/remotes/${resolved.remoteName}/${resolved.branch}`,
+        };
       });
       const base = remoteDefault === undefined ? undefined : yield* resolveRemoteBase();
       const unmergedCommitCount =
@@ -638,8 +653,8 @@ export const make = Effect.gen(function* () {
         if (base !== undefined) return base.branch;
         const recorded = yield* git.readBranchBase(input.cwd, refName);
         if (recorded !== null) return recorded;
-        return yield* git.resolvePrimaryRemoteName(input.cwd).pipe(
-          Effect.flatMap(remoteDefaultBranch),
+        return yield* resolveRemoteDefaultBranch(git, input.cwd).pipe(
+          Effect.map((resolved) => resolved?.branch ?? null),
           Effect.orElseSucceed(() => null),
         );
       });
@@ -786,9 +801,17 @@ export const make = Effect.gen(function* () {
         ),
     ),
     createWorktree: Effect.fn("GitWorkflowService.createWorktree")(function* (input, options) {
-      yield* ensureGitCommand("GitWorkflowService.createWorktree", input.cwd);
+      const handle = yield* ensureGitCommand("GitWorkflowService.createWorktree", input.cwd);
       const released = options?.releasedBranch;
       if (!released) return yield* gitManager.createWorktree(input, options);
+      // Restoration may write the ref itself before the driver's worktree add.
+      yield* checkWorktreeSpace(
+        input.cwd,
+        handle.repository.metadataPath
+          ? path.resolve(input.cwd, handle.repository.metadataPath)
+          : null,
+        input.path == null ? undefined : path.resolve(input.cwd, input.path),
+      );
       const releasedOptions = { ...options, fastCheckout: false };
       const { cwd } = input;
       const operation = "GitWorkflowService.advanceReleasedBranch";
@@ -843,9 +866,11 @@ export const make = Effect.gen(function* () {
       );
       if (!input.newRefName) {
         const { commitSha } = yield* git.resolveCommit({ cwd, revision: branchRef });
-        yield* finishBranchConfig();
         if (commitSha !== released.previousHead)
-          return yield* gitManager.createWorktree(input, releasedOptions);
+          return yield* gitManager.createWorktree(input, {
+            ...releasedOptions,
+            prepareBranch: finishBranchConfig(),
+          });
       }
 
       const { commitSha: base } = yield* git.resolveCommit({ cwd, revision: released.baseRef });
@@ -906,25 +931,27 @@ export const make = Effect.gen(function* () {
           });
         const create = { ...input, refName: base };
         if (restoreLog) {
-          yield* git.execute({
-            cwd,
-            operation,
-            args: [
-              "update-ref",
-              "--no-deref",
-              "--create-reflog",
-              "-m",
-              restoreLog,
-              branchRef,
-              base,
-              "",
-            ],
+          const prepareBranch = Effect.gen(function* () {
+            yield* git.execute({
+              cwd,
+              operation,
+              args: [
+                "update-ref",
+                "--no-deref",
+                "--create-reflog",
+                "-m",
+                restoreLog,
+                branchRef,
+                base,
+                "",
+              ],
+            });
+            yield* finishBranchConfig();
           });
-          yield* finishBranchConfig();
           delete create.newRefName;
           delete create.baseRefName;
           create.refName = branch;
-          return yield* gitManager.createWorktree(create, releasedOptions);
+          return yield* gitManager.createWorktree(create, { ...releasedOptions, prepareBranch });
         }
         return yield* gitManager.createWorktree(create, releasedOptions);
       }
@@ -953,40 +980,43 @@ export const make = Effect.gen(function* () {
             refspec,
           ],
         });
-      if (isAncestorOfBase) {
-        if (base !== released.previousHead) {
+      const prepareBranch = Effect.gen(function* () {
+        yield* finishBranchConfig();
+        if (isAncestorOfBase) {
+          if (base !== released.previousHead) {
+            yield* fetchIntoBranch(
+              base + ":" + branchRef,
+              [],
+              "Git could not fast-forward the released branch to the project's current base.",
+            );
+          }
+        } else if (!(yield* isPreservedByDurableRef())) {
+          // Moving the branch would lose the head; keeping it costs only a stale starting point.
+          yield* Effect.logWarning("released branch head is no longer durable; keeping its tip", {
+            branch,
+            head: released.previousHead,
+          });
+        } else {
           yield* fetchIntoBranch(
-            base + ":" + branchRef,
-            [],
-            "Git could not fast-forward the released branch to the project's current base.",
+            "+" + base + ":" + branchRef,
+            ["--dry-run"],
+            "Git would not move the released branch; another worktree may be using it.",
           );
+          yield* git.execute({
+            operation,
+            cwd,
+            args: [
+              "update-ref",
+              "-m",
+              "t3: restart released branch",
+              branchRef,
+              base,
+              released.previousHead,
+            ],
+          });
         }
-      } else if (!(yield* isPreservedByDurableRef())) {
-        // Moving the branch would lose the head; keeping it costs only a stale starting point.
-        yield* Effect.logWarning("released branch head is no longer durable; keeping its tip", {
-          branch,
-          head: released.previousHead,
-        });
-      } else {
-        yield* fetchIntoBranch(
-          "+" + base + ":" + branchRef,
-          ["--dry-run"],
-          "Git would not move the released branch; another worktree may be using it.",
-        );
-        yield* git.execute({
-          operation,
-          cwd,
-          args: [
-            "update-ref",
-            "-m",
-            "t3: restart released branch",
-            branchRef,
-            base,
-            released.previousHead,
-          ],
-        });
-      }
-      return yield* gitManager.createWorktree(input, releasedOptions);
+      });
+      return yield* gitManager.createWorktree(input, { ...releasedOptions, prepareBranch });
     }),
     listLocalBranchNames: Effect.fn("GitWorkflowService.listLocalBranchNames")(function (cwd) {
       return ensureGitCommand("GitWorkflowService.listLocalBranchNames", cwd).pipe(

@@ -6,7 +6,9 @@ import {
   collectAutomationRepairs,
   createInboxReturnTracker,
   isThreadWorking,
+  NEEDS_YOU_REASON_CLASSES,
   needsYouFailureSummary,
+  needsYouReasonClass,
   nextNeedsYouThread,
   sortInboxThreadsByReturn,
   sortWorkingThreadsBySend,
@@ -639,6 +641,81 @@ describe("Needs you", () => {
     const result = collectNeedsYouThreads([failedAgain, putOff], { now });
     expect(result.threads.map((entry) => entry.id)).toEqual(["failed-again"]);
     expect(result.later.map((entry) => entry.id)).toEqual(["put-off"]);
+  });
+
+  it("orders by reason class (blocked, failed, stalled, review), oldest first within each class", () => {
+    const oldReview = {
+      ...thread("old-review", false),
+      updatedAt: "2026-06-01T07:00:00.000Z",
+      settledOverride: null,
+      snoozedAt: null,
+      snoozedUntil: null,
+      pendingGuestMessageCount: 1,
+    };
+    const oldStalled = quiet("old-stalled", "2026-06-01T08:00:00.000Z");
+    const olderLimited = failed("older-limited", "2026-06-01T08:30:00.000Z", null, "usage_limit");
+    const newerFailed = failed("newer-failed", "2026-06-01T09:00:00.000Z");
+    const olderInput = {
+      ...thread("older-input", false),
+      updatedAt: "2026-06-01T10:00:00.000Z",
+      settledOverride: null,
+      snoozedAt: null,
+      snoozedUntil: null,
+      hasPendingUserInput: true,
+    };
+    const newerApproval = {
+      ...thread("newer-approval", false),
+      updatedAt: "2026-06-01T11:00:00.000Z",
+      settledOverride: null,
+      snoozedAt: null,
+      snoozedUntil: null,
+      hasPendingApprovals: true,
+    };
+    const result = collectNeedsYouThreads(
+      [oldReview, oldStalled, newerFailed, olderLimited, newerApproval, olderInput],
+      { now },
+    );
+    expect(result.threads.map((entry) => entry.id)).toEqual([
+      "older-input",
+      "newer-approval",
+      "older-limited",
+      "newer-failed",
+      "old-stalled",
+      "old-review",
+    ]);
+    expect(result.threads.map((entry) => result.reasonOf(entry))).toEqual([
+      "input",
+      "approval",
+      "limited",
+      "failed",
+      "stalled",
+      "request",
+    ]);
+    expect(result.reasonOf({ ...thread("idle", false), ...failedRetryFields() })).toBeNull();
+    expect(NEEDS_YOU_REASON_CLASSES).toEqual(["blocked", "failed", "stalled", "review"]);
+    expect(
+      (["approval", "input", "failed", "limited", "stalled", "request"] as const).map(
+        needsYouReasonClass,
+      ),
+    ).toEqual(["blocked", "blocked", "failed", "failed", "stalled", "review"]);
+
+    // Put-off threads follow the same reason-class then age order.
+    const laterAt = "2026-06-01T11:30:00.000Z";
+    const laterResult = collectNeedsYouThreads(
+      [
+        { ...oldReview, laterAt },
+        { ...oldStalled, laterAt },
+        { ...newerFailed, laterAt },
+        { ...newerApproval, laterAt },
+      ],
+      { now },
+    );
+    expect(laterResult.later.map((entry) => entry.id)).toEqual([
+      "newer-approval",
+      "newer-failed",
+      "old-stalled",
+      "old-review",
+    ]);
   });
 });
 

@@ -50,6 +50,8 @@ export interface EnvironmentPresentation {
   readonly lastSeenAt: number | null;
   /** True when a Tailscale-only entry has an unreachable failure while this device is online. */
   readonly isTailscaleBlocked?: boolean;
+  /** True when this device lost the key its direct sign-in depends on, so only pairing again helps. */
+  readonly needsPairing?: boolean;
 }
 
 /** How a machine's threads can be trusted: live, on their way, or frozen at what was last seen. */

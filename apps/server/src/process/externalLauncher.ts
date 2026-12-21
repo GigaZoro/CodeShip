@@ -16,7 +16,12 @@ import {
 } from "@t3tools/contracts/editor";
 import { resolveEditorCommand } from "@t3tools/shared/editor";
 import * as HostProcess from "@t3tools/shared/HostProcess";
-import { isCommandAvailable, resolveSpawnCommand } from "@t3tools/shared/shell";
+import {
+  isCommandAvailable,
+  makeResolvedCommand,
+  resolveSpawnCommand,
+  type ResolvedSpawnCommand,
+} from "@t3tools/shared/shell";
 import * as Config from "effect/Config";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
@@ -52,9 +57,7 @@ interface EditorLaunch {
   readonly waitForExit?: boolean;
 }
 
-interface ProcessLaunch {
-  readonly command: string;
-  readonly args: ReadonlyArray<string>;
+interface ProcessLaunch extends ResolvedSpawnCommand {
   readonly options: ChildProcess.CommandOptions;
   readonly waitForExit?: boolean;
 }
@@ -301,6 +304,7 @@ const hasUsableLinuxDirectoryHandler = Effect.fn("externalLauncher.hasUsableLinu
         ChildProcess.make("xdg-mime", ["query", "default", "inode/directory"], {
           stdin: "ignore",
           stderr: "ignore",
+          forceKillAfter: "1 second",
         }),
       )
       .pipe(
@@ -406,7 +410,13 @@ export const resolveWslFileManagerPath = Effect.fn("externalLauncher.resolveWslF
   ): Effect.fn.Return<string, never, ChildProcessSpawner.ChildProcessSpawner> {
     const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
     return yield* spawner
-      .spawn(ChildProcess.make("wslpath", ["-w", target], { stdin: "ignore", stderr: "ignore" }))
+      .spawn(
+        ChildProcess.make("wslpath", ["-w", target], {
+          stdin: "ignore",
+          stderr: "ignore",
+          forceKillAfter: "1 second",
+        }),
+      )
       .pipe(
         Effect.flatMap((handle) =>
           Effect.all([handle.stdout.pipe(Stream.decodeText(), Stream.mkString), handle.exitCode], {
@@ -780,7 +790,7 @@ const hasStockWindowsFolderVerb = Effect.fn("externalLauncher.hasStockWindowsFol
       ChildProcess.make(
         `${resolveWindowsRoot(env)}\\System32\\reg.exe`,
         ["query", "HKCR\\Directory\\shell", "/ve"],
-        { stdin: "ignore", stderr: "ignore" },
+        { stdin: "ignore", stderr: "ignore", forceKillAfter: "1 second" },
       ),
     );
     const [stdout, exitCode] = yield* Effect.all(
@@ -872,7 +882,7 @@ const readGraphicalSessionEnv = Effect.fn("externalLauncher.readGraphicalSession
           "org.freedesktop.systemd1.Manager",
           "Environment",
         ],
-        { stdin: "ignore", stderr: "ignore" },
+        { stdin: "ignore", stderr: "ignore", forceKillAfter: "1 second" },
       ),
     );
     const { data } = yield* decodeManagerEnvironment(output);
@@ -897,7 +907,7 @@ const launchProcess = Effect.fn("externalLauncher.launchProcess")(function* (
   const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
   // Inherited ELECTRON_RUN_AS_NODE would make Electron apps opened by this launcher run as Node and exit.
   const { ELECTRON_RUN_AS_NODE: _runAsNode, ...env } = yield* HostProcess.Environment;
-  const command = ChildProcess.make(launch.command, launch.args, {
+  const command = makeResolvedCommand(launch, {
     ...launch.options,
     env: { ...env, ...launch.options.env },
     extendEnv: false,
@@ -951,17 +961,18 @@ const launchEditorProcess = Effect.fn("externalLauncher.launchEditorProcess")(fu
   }
 
   const spawnCommand = yield* resolveSpawnCommand(launch.command, launch.args, { env });
-  if (spawnCommand.shell && launch.args.some((arg) => WINDOWS_SHIM_UNSAFE_ARG_PATTERN.test(arg))) {
+  if (
+    spawnCommand.batchEnv &&
+    launch.args.some((arg) => WINDOWS_SHIM_UNSAFE_ARG_PATTERN.test(arg))
+  ) {
     return yield* new ExternalLauncherUnsupportedTargetError({ editor: launch.editor });
   }
   yield* launchProcess(
     {
-      command: spawnCommand.command,
-      args: spawnCommand.args,
+      ...spawnCommand,
       waitForExit: launch.waitForExit ?? false,
       options: {
         detached: launch.detached ?? true,
-        shell: spawnCommand.shell,
         env: yield* readGraphicalSessionEnv(),
         stdin: "ignore",
         stdout: "ignore",

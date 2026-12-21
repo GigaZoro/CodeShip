@@ -4,13 +4,8 @@ const { execFileSync, spawn } = require("node:child_process");
 const fs = require("node:fs");
 const path = require("node:path");
 
-const {
-  LEASE_REF,
-  LEASE_TTL_MS,
-  MAX_WAIT_MS,
-  TURN_MAX_MS,
-  testing: { acquire, release, tryAcquire },
-} = require("./landing-turn.cjs");
+const { LEASE_REF, LEASE_TTL_MS, MAX_WAIT_MS, TURN_MAX_MS } = require("./landing-turn.cjs");
+const { acquire, release, tryAcquire } = require("./landing-turn.api.testkit.cjs");
 const { QUEUE_STALE_MS } = require("./lease-queue.cjs");
 const { QUEUE_PREFIX, ELSEWHERE } = require("./landing-turn.env.testkit.cjs");
 const { setup } = require("./landing-turn.repo.testkit.cjs");
@@ -23,7 +18,7 @@ const LEASE_CALL_MS = 60_000;
 // With GO, its first pause lasts until that file exists.
 const LANDER_SCRIPT = `
 const fs = require("node:fs");
-const { acquire } = require(process.env.LANDING_TURN).testing;
+const { acquire } = require(process.env.LANDING_API);
 const pause = (ms) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
 const released = () => process.env.RELEASED && fs.existsSync(process.env.RELEASED);
 process.stdout.write(
@@ -45,7 +40,7 @@ function startLander({ name, cwd, origin, go = "", released = "" }) {
   const child = spawn(process.execPath, ["-e", LANDER_SCRIPT], {
     env: {
       ...process.env,
-      LANDING_TURN: require.resolve("./landing-turn.cjs"),
+      LANDING_API: require.resolve("./landing-turn.api.testkit.cjs"),
       LANDER: cwd,
       ORIGIN: origin,
       GO: go,
@@ -236,6 +231,44 @@ test("waiting landers take the turn in arrival order while both stay in the queu
     assert.equal(later.result.code, 0, later.result.stderr);
     assert.equal(git(origin, "rev-parse", LEASE_REF), later.result.stdout);
     assert.deepEqual(entries(), []);
+  } finally {
+    for (const lander of landers) if (lander.result === null) lander.stop();
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("five queued landers take the turn in the order they joined the queue", async () => {
+  const { root, origin, git, clone } = setup();
+  const landers = [];
+  try {
+    const holder = clone("holder");
+    let held = tryAcquire({ cwd: holder, remote: origin, runId: "holder" });
+    for (let index = 0; index < 5; index += 1) {
+      const lander = startLander({
+        name: `lander-${index}`,
+        cwd: clone(`lander-${index}`),
+        origin,
+      });
+      landers.push(lander);
+      // Each lander joins the queue in the poll before its first pause.
+      await reach(lander.paused(1), `${lander.name} never waited`, landers);
+    }
+    const turns = [];
+    while (turns.length < landers.length) {
+      release({ cwd: holder, remote: origin }, held);
+      const waiting = landers.filter((lander) => !turns.includes(lander));
+      const next = await Promise.race(waiting.map((lander) => lander.closed.then(() => lander)));
+      assert.equal(next.result.code, 0, next.result.stderr);
+      held = next.result.stdout;
+      assert.equal(git(origin, "rev-parse", LEASE_REF), held);
+      turns.push(next);
+    }
+    assert.deepEqual(
+      turns.map(({ name }) => name),
+      landers.map(({ name }) => name),
+    );
+    release({ cwd: holder, remote: origin }, held);
+    assert.equal(git(origin, "for-each-ref", QUEUE_PREFIX), "");
   } finally {
     for (const lander of landers) if (lander.result === null) lander.stop();
     fs.rmSync(root, { recursive: true, force: true });

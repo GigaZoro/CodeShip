@@ -11,6 +11,7 @@ import { GitCommandError } from "@t3tools/contracts/git";
 import type { OrchestrationV2ThreadShell } from "@t3tools/contracts/orchestrationV2";
 import type { Project } from "@t3tools/contracts/project";
 import { TerminalCwdNotFoundError } from "@t3tools/contracts/terminal";
+import { TaskFolderError } from "@t3tools/contracts/workspaceFolders";
 import { isWindowsHost } from "@t3tools/shared/testing/hostPlatform";
 import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
 import * as DateTime from "effect/DateTime";
@@ -24,6 +25,7 @@ import * as Path from "effect/Path";
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 
 import * as ServerConfig from "../config.ts";
+import { WorkspaceStatFs } from "../resourceTelemetry/HostResources.ts";
 import * as ProjectService from "../project/ProjectService.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import { runMigrations } from "../persistence/Migrations.ts";
@@ -42,7 +44,11 @@ import {
 import * as TaskFolders from "./TaskFolders.ts";
 import * as WorkspaceGuard from "./WorkspaceGuard.ts";
 import { MANAGED_WORKTREE_LOCK_REASON } from "./WorkspaceGuard.ts";
-import { makeWorktreeOwnershipStore, WorktreeOwnershipStore } from "./WorktreeOwnershipStore.ts";
+import {
+  makeWorktreeOwnershipStore,
+  WorktreeOwnershipError,
+  WorktreeOwnershipStore,
+} from "./WorktreeOwnershipStore.ts";
 
 const projectId = ProjectId.make("project-guard");
 const projects = new Map<ProjectId, Project>();
@@ -143,7 +149,12 @@ const brokenCheckout = (worktreePath: string) => {
 /** Sends `thread.fork` through ThreadManagementService and lists what reached the orchestrator. */
 const dispatchFork = Effect.fn("test.dispatchFork")(function* (
   source: ReturnType<typeof threadAt>,
-  options: { readonly recorded?: boolean; readonly receiptReadFails?: boolean } = {},
+  options: {
+    readonly recorded?: boolean;
+    readonly receiptReadFails?: boolean;
+    readonly createdBy?: "user" | "agent" | "system";
+    readonly creationSource?: "web" | "mobile" | "mcp" | "server";
+  } = {},
 ) {
   const guard = yield* WorkspaceGuard.WorkspaceGuard;
   const dispatched: Array<string> = [];
@@ -206,8 +217,8 @@ const dispatchFork = Effect.fn("test.dispatchFork")(function* (
         sourcePoint: { type: "latest_stable" },
         title: "Side chat",
         sideChat: true,
-        createdBy: "user",
-        creationSource: "web",
+        createdBy: options.createdBy ?? "user",
+        creationSource: options.creationSource ?? "web",
       } as never),
     );
   }).pipe(Effect.provide(layerDispatch));
@@ -334,9 +345,18 @@ it.effect.each(["HEAD", "lock", "unlock"] as const)(
       const workspaceRoot = yield* fs.makeTempDirectoryScoped();
       const worktreePath = path.join(worktreesDir, "probe", path.basename(workspaceRoot));
       const calls: string[] = [];
+      const unrelated = path.join(worktreesDir, "other-project");
+      const unrelatedLookups: string[] = [];
       const guardLayer = WorkspaceGuard.layer.pipe(
         Layer.provide(
           Layer.mergeAll(
+            Layer.succeed(FileSystem.FileSystem, {
+              ...fs,
+              realPath: (target) => {
+                if (target.startsWith(unrelated)) unrelatedLookups.push(target);
+                return fs.realPath(target);
+              },
+            }),
             layerNoTaskFolders,
             ServerSettings.layerTest(),
             Layer.mock(ProjectService.ProjectService)({
@@ -372,7 +392,7 @@ it.effect.each(["HEAD", "lock", "unlock"] as const)(
                     exitCode: ChildProcessSpawner.ExitCode(0),
                     stdout:
                       command === "list"
-                        ? `worktree ${worktreePath}\nlocked ${MANAGED_WORKTREE_LOCK_REASON}\n`
+                        ? `worktree ${unrelated}\0branch refs/heads/other\0\0worktree ${worktreePath}\0locked ${MANAGED_WORKTREE_LOCK_REASON}\0\0`
                         : "",
                     stderr: "",
                     stdoutTruncated: false,
@@ -389,6 +409,7 @@ it.effect.each(["HEAD", "lock", "unlock"] as const)(
           .ensure(threadAt(worktreePath, "probe"), { entryPoint: "turn-start" })
           .pipe(Effect.result);
       }).pipe(Effect.provide(guardLayer));
+      assert.deepEqual(unrelatedLookups, []);
       if (failingCommand === "HEAD") {
         assert.isTrue(yield* fs.exists(path.join(worktreePath, ".git")));
         assert.isTrue(
@@ -414,8 +435,167 @@ it.effect.each(["HEAD", "lock", "unlock"] as const)(
     ),
 );
 
+it.effect.each([
+  { listExit: 0, expected: ["list", "list", "unlock", "lock"] },
+  { listExit: 128, expected: ["list", "list"] },
+])(
+  "reads worktree registrations from Git without -z support (legacy list exits $listExit)",
+  ({ listExit, expected }) =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const { worktreesDir } = yield* ServerConfig.ServerConfig;
+      const workspaceRoot = yield* fs.makeTempDirectoryScoped();
+      const worktreePath = path.join(worktreesDir, "probe", path.basename(workspaceRoot));
+      const calls: string[] = [];
+      const guardLayer = WorkspaceGuard.layer.pipe(
+        Layer.provide(
+          Layer.mergeAll(
+            layerNoTaskFolders,
+            ServerSettings.layerTest(),
+            Layer.mock(ProjectService.ProjectService)({
+              getById: () => Effect.succeedSome({ workspaceRoot } as Project),
+            }),
+            Layer.mock(GitWorkflowService.GitWorkflowService)({
+              pruneWorktrees: () => Effect.void,
+              resolvePrimaryRemoteName: () => Effect.succeed("origin"),
+              listLocalBranchNames: () => Effect.succeed(["probe"]),
+              createWorktree: () =>
+                fs
+                  .makeDirectory(path.join(worktreePath, ".git"), { recursive: true })
+                  .pipe(Effect.orDie, Effect.as({} as never)),
+            }),
+            Layer.mock(GitVcsDriver.GitVcsDriver)({
+              execute: ({ cwd, args, operation, allowNonZeroExit }) =>
+                Effect.suspend(() => {
+                  const command = args[0] === "worktree" ? (args[1] ?? "worktree") : "HEAD";
+                  calls.push(command);
+                  const [exitCode, stdout] =
+                    command !== "list"
+                      ? [0, ""]
+                      : args.includes("-z")
+                        ? [129, ""]
+                        : [
+                            listExit,
+                            listExit === 0
+                              ? `worktree ${worktreePath}\r\nlocked ${MANAGED_WORKTREE_LOCK_REASON}\r\n\r\n`
+                              : "",
+                          ];
+                  if (exitCode !== 0 && allowNonZeroExit !== true) {
+                    return Effect.fail(
+                      new GitCommandError({
+                        operation,
+                        cwd,
+                        command: "git",
+                        detail: "git worktree list failed",
+                      }),
+                    );
+                  }
+                  return Effect.succeed({
+                    exitCode: ChildProcessSpawner.ExitCode(exitCode),
+                    stdout,
+                    stderr: "",
+                    stdoutTruncated: false,
+                    stderrTruncated: false,
+                  });
+                }),
+            }),
+          ),
+        ),
+      );
+      const outcome = yield* Effect.gen(function* () {
+        const guard = yield* WorkspaceGuard.WorkspaceGuard;
+        return yield* guard.ensure(threadAt(worktreePath, "probe"), { entryPoint: "turn-start" });
+      }).pipe(Effect.provide(guardLayer));
+      assert.strictEqual(outcome._tag, "recovered");
+      assert.deepEqual(
+        calls.filter((command) => command !== "HEAD"),
+        expected,
+      );
+    }).pipe(
+      Effect.provide(
+        ServerConfig.layerTest(process.cwd(), { prefix: "t3-workspace-recovery-" }).pipe(
+          Layer.provideMerge(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
+        ),
+      ),
+    ),
+);
+
 describe.skipIf(isWindowsHost)("WorkspaceGuard", () => {
   describe("entry points", () => {
+    it.effect("keeps disk guidance when turn start restores an ordinary worktree", () => {
+      let destination = "";
+      return Effect.gen(function* () {
+        const { thread, worktreePath } = yield* missingWorktree("feat/disk");
+        destination = worktreePath;
+        const guard = yield* WorkspaceGuard.WorkspaceGuard;
+        const error = yield* guard.ensure(thread, { entryPoint: "turn-start" }).pipe(Effect.flip);
+        assert.include(error.message, "worktree volume has 42 bytes free");
+        assert.deepInclude(error, { reason: "disk_full", freeBytes: 42 });
+        assert.isFalse(NodeFS.existsSync(worktreePath));
+        destination = "";
+        const next = yield* guard.ensure(thread, {
+          entryPoint: "turn-start",
+          explicitRetry: false,
+        });
+        assert.equal(next._tag, "recovered");
+        assert.isTrue(isLive(worktreePath));
+      }).pipe(
+        Effect.provide(layerGuard),
+        Effect.provideService(WorkspaceStatFs, async (path) => ({
+          blocks: 2 ** 31,
+          bsize: 1,
+          bavail: path === destination ? 42 : 2 ** 31,
+        })),
+      );
+    });
+
+    it.effect("keeps disk guidance when turn start restores a task folder", () =>
+      Effect.gen(function* () {
+        const guard = yield* WorkspaceGuard.WorkspaceGuard;
+        const error = yield* guard
+          .ensure(threadAt("/task", "feat/task"), {
+            entryPoint: "turn-start",
+          })
+          .pipe(Effect.flip);
+        assert.include(error.message, "repository volume has 42 bytes free");
+        assert.deepInclude(error, { reason: "disk_full", freeBytes: 42 });
+      }).pipe(
+        Effect.provide(
+          WorkspaceGuard.layer.pipe(
+            Layer.provide(
+              Layer.mergeAll(
+                Layer.mock(TaskFolders.TaskFolders)({
+                  find: () =>
+                    Effect.succeed({
+                      root: "/task",
+                      projectId,
+                      projectRoot: "/project",
+                      anchor: "/project",
+                      projectPath: "/task",
+                      projectIsWorktree: false,
+                      repositories: [],
+                    }),
+                  restore: () =>
+                    Effect.fail(
+                      new TaskFolderError({
+                        operation: "create",
+                        reason: "disk_full",
+                        freeBytes: 42,
+                        detail: "The repository volume has 42 bytes free. Free up space and retry.",
+                      }),
+                    ),
+                }),
+                layerProjects,
+                ServerSettings.layerTest(),
+              ),
+            ),
+            Layer.provideMerge(layerRealGit),
+          ),
+        ),
+      ),
+    );
+
     it.effect.each(["turn-start", "fork", "rollback"] as const)(
       "%s recreates a missing managed worktree on its branch",
       (entryPoint) =>
@@ -436,7 +616,7 @@ describe.skipIf(isWindowsHost)("WorkspaceGuard", () => {
         const { worktreePath, thread } = yield* missingWorktree("feat/send");
         const guard = yield* WorkspaceGuard.WorkspaceGuard;
 
-        yield* guard.restore(thread);
+        yield* guard.restore(thread, { explicitRetry: true });
 
         assert.isTrue(isLive(worktreePath));
         assert.strictEqual((yield* guard.takeRecreated(thread.id))?.worktreePath, worktreePath);
@@ -551,6 +731,43 @@ describe.skipIf(isWindowsHost)("WorkspaceGuard", () => {
           const reason = reasonOf(yield* Effect.exit(guard.ensure(thread, { entryPoint })));
 
           assert.strictEqual(reason, "release_pending");
+        }).pipe(Effect.provide(layerGuardWithStore)),
+    );
+
+    it.effect.each(["fork", "terminal", "rollback"] as const)(
+      "%s cannot enter locally saved work before setup completes",
+      (entryPoint) =>
+        Effect.gen(function* () {
+          const root = makeRepo();
+          const { worktreesDir } = yield* ServerConfig.ServerConfig;
+          const worktreePath = NodePath.join(worktreesDir, "project", "saved");
+          git(root, "worktree", "add", "-q", "-b", "feat/saved", worktreePath);
+          const store = yield* WorktreeOwnershipStore;
+          yield* store.upsertWorkspace({ worktreePath });
+          yield* store.setReleaseStage({ worktreePath, state: "active", releaseStage: "setup" });
+          const row = (yield* store.getWorkspace(worktreePath))!;
+          const guard = yield* WorkspaceGuard.WorkspaceGuard.pipe(
+            Effect.provide(
+              Layer.fresh(WorkspaceGuard.layer).pipe(
+                Layer.provide(guardDependencies),
+                Layer.provide(
+                  Layer.succeed(WorktreeOwnershipStore, {
+                    ...store,
+                    getWorkspace: () =>
+                      Effect.succeed({
+                        ...row,
+                        durableRef: "refs/archive/t3-saved/generation/head",
+                      }),
+                  }),
+                ),
+                Layer.provide(layerRealGit),
+              ),
+            ),
+          );
+          const exit = yield* Effect.exit(
+            guard.ensure(threadAt(worktreePath, "feat/saved"), { entryPoint }),
+          );
+          assert.strictEqual(reasonOf(exit), "release_pending");
         }).pipe(Effect.provide(layerGuardWithStore)),
     );
 
@@ -842,6 +1059,17 @@ describe.skipIf(isWindowsHost)("WorkspaceGuard", () => {
   });
 
   describe("worktree locks", () => {
+    it.effect("recognizes its own registration across a newline in the checkout path", () =>
+      Effect.gen(function* () {
+        const { thread, worktreePath } = yield* missingWorktree("feat/newline", "one\ntwo");
+        const guard = yield* WorkspaceGuard.WorkspaceGuard;
+        const result = yield* guard.ensure(thread, { entryPoint: "turn-start" });
+        assert.equal(result._tag, "recovered");
+        assert.equal(git(worktreePath, "branch", "--show-current"), "feat/newline");
+        assert.equal((yield* guard.ensure(thread, { entryPoint: "turn-start" }))._tag, "live");
+      }).pipe(Effect.provide(layerGuard)),
+    );
+
     it.effect("unlocks and re-locks a CodeShip-managed lock around recreation", () =>
       Effect.gen(function* () {
         const { root, worktreePath, thread } = yield* missingWorktree("feat/managed-lock");
@@ -1069,11 +1297,233 @@ describe.skipIf(isWindowsHost)("WorkspaceGuard", () => {
         yield* Effect.exit(guard.ensure(thread, { entryPoint: "turn-start" }));
         git(root, "worktree", "unlock", worktreePath);
 
-        yield* guard.ensure(thread, { entryPoint: "send", explicitRetry: true });
+        const blocked = yield* Effect.exit(guard.restore(thread, { explicitRetry: false }));
+        assert.strictEqual(reasonOf(blocked), "circuit_open");
+        yield* guard.restore(thread, { explicitRetry: true });
 
         const store = yield* WorktreeOwnershipStore;
         assert.isNull(yield* store.readRecoveryBreaker(worktreePath));
       }).pipe(Effect.provide(layerGuardWithStore)),
+    );
+
+    it.effect(
+      "MCP thread.fork respects a tripped breaker without re-running recovery, while a person's fork retries",
+      () => {
+        let worktreeListCalls = 0;
+        const countingGit = Layer.mergeAll(
+          layerRealGit,
+          Layer.effect(
+            GitVcsDriver.GitVcsDriver,
+            Effect.gen(function* () {
+              const real = yield* GitVcsDriver.GitVcsDriver;
+              return {
+                ...real,
+                execute: (input) =>
+                  Effect.suspend(() => {
+                    if (input.args[0] === "worktree" && input.args[1] === "list") {
+                      worktreeListCalls += 1;
+                    }
+                    return real.execute(input);
+                  }),
+              };
+            }),
+          ).pipe(Layer.provide(layerRealGit)),
+        );
+        const layerCountingGuard = WorkspaceGuard.layer.pipe(
+          Layer.provide(guardDependencies),
+          Layer.provideMerge(layerStore),
+          Layer.provideMerge(countingGit),
+        );
+        const forkErrorReason = (exit: Exit.Exit<unknown, unknown>) => {
+          const failure = failureOf(exit);
+          if (typeof failure !== "object" || failure === null || !("_tag" in failure)) {
+            return undefined;
+          }
+          if (failure._tag !== "OrchestratorCommandRejectedError") return failure._tag;
+          const cause = "cause" in failure ? failure.cause : undefined;
+          return typeof cause === "object" &&
+            cause !== null &&
+            "_tag" in cause &&
+            cause._tag === "ThreadForkWorkspaceError" &&
+            "reason" in cause
+            ? cause.reason
+            : undefined;
+        };
+
+        return Effect.gen(function* () {
+          const fs = yield* FileSystem.FileSystem;
+          const { root, thread } = yield* missingWorktree("feat/fork-breaker");
+          git(root, "worktree", "prune");
+          const holder = NodePath.join(yield* fs.makeTempDirectoryScoped(), "holder");
+          git(root, "worktree", "add", "-q", holder, "feat/fork-breaker");
+          const guard = yield* WorkspaceGuard.WorkspaceGuard;
+
+          const first = yield* Effect.exit(guard.ensure(thread, { entryPoint: "turn-start" }));
+          assert.strictEqual(reasonOf(first), "branch_in_use");
+          assert.strictEqual(worktreeListCalls, 1);
+
+          const second = yield* Effect.exit(guard.ensure(thread, { entryPoint: "turn-start" }));
+          assert.strictEqual(reasonOf(second), "circuit_open");
+          assert.strictEqual(worktreeListCalls, 1);
+
+          const mcpFork = yield* dispatchFork(thread, {
+            createdBy: "agent",
+            creationSource: "mcp",
+          });
+          assert.strictEqual(forkErrorReason(mcpFork.exit), "circuit_open");
+          assert.deepEqual(mcpFork.dispatched, []);
+          assert.strictEqual(worktreeListCalls, 1);
+
+          const humanFork = yield* dispatchFork(thread, {
+            createdBy: "user",
+            creationSource: "web",
+          });
+          assert.strictEqual(forkErrorReason(humanFork.exit), "branch_in_use");
+          assert.deepEqual(humanFork.dispatched, []);
+          assert.strictEqual(worktreeListCalls, 2);
+        }).pipe(Effect.provide(layerCountingGuard));
+      },
+    );
+
+    it.effect.each([true, false])(
+      "marks a WorktreeRecreateError as breakerTripped only when the write succeeds (%s)",
+      (writeSucceeds) => {
+        const failingGit = Layer.mergeAll(
+          layerRealGit,
+          Layer.effect(
+            GitWorkflowService.GitWorkflowService,
+            Effect.gen(function* () {
+              const real = yield* GitWorkflowService.GitWorkflowService;
+              return {
+                ...real,
+                createWorktree: (input) =>
+                  Effect.fail(
+                    new GitCommandError({
+                      operation: "GitVcsDriver.createWorktree",
+                      command: "git worktree add",
+                      cwd: input.cwd,
+                      detail: "fatal: generic recreate failure",
+                    }),
+                  ),
+              };
+            }),
+          ).pipe(Layer.provide(layerRealGit)),
+        );
+        const storeLayer = writeSucceeds
+          ? layerStore
+          : Layer.effect(
+              WorktreeOwnershipStore,
+              Effect.gen(function* () {
+                const store = yield* WorktreeOwnershipStore;
+                return {
+                  ...store,
+                  writeRecoveryBreaker: () =>
+                    Effect.fail(
+                      new WorktreeOwnershipError({
+                        operation: "writeRecoveryBreaker",
+                        detail: "store unavailable",
+                      }),
+                    ),
+                };
+              }),
+            ).pipe(Layer.provide(layerStore));
+        const layerFailingGuard = WorkspaceGuard.layer.pipe(
+          Layer.provide(guardDependencies),
+          Layer.provideMerge(storeLayer),
+          Layer.provideMerge(failingGit),
+        );
+        return Effect.gen(function* () {
+          const { worktreePath, thread } = yield* missingWorktree("feat/breaker-flag");
+          const guard = yield* WorkspaceGuard.WorkspaceGuard;
+          const first = failureOf(
+            yield* Effect.exit(guard.ensure(thread, { entryPoint: "turn-start" })),
+          );
+          const store = yield* WorktreeOwnershipStore;
+
+          assert.strictEqual(first?._tag, "WorktreeRecreateError");
+          assert.equal(WorkspaceGuard.isWorkspaceBreakerTripped(first), writeSucceeds);
+          assert.strictEqual(
+            yield* store.readRecoveryBreaker(worktreePath),
+            writeSucceeds ? "feat/breaker-flag@unknown" : null,
+          );
+          const retry = yield* guard.ensure(thread, { entryPoint: "turn-start" }).pipe(Effect.flip);
+          if (writeSucceeds) assert.propertyVal(retry, "reason", "circuit_open");
+          else assert.equal(retry._tag, "WorktreeRecreateError");
+        }).pipe(Effect.provide(layerFailingGuard));
+      },
+    );
+  });
+
+  describe("branch_in_use", () => {
+    it.effect(
+      "fails closed with branch_in_use without moving leftover files when another worktree holds the branch",
+      () =>
+        Effect.gen(function* () {
+          const { root, worktreePath, thread } = yield* missingWorktree("cs/run-11");
+          git(root, "worktree", "prune");
+          const { worktreesDir } = yield* ServerConfig.ServerConfig;
+          const otherWorktree = NodePath.join(worktreesDir, "project", "other-run-11");
+          git(root, "worktree", "add", "-q", otherWorktree, "cs/run-11");
+          NodeFS.mkdirSync(worktreePath, { recursive: true });
+          NodeFS.writeFileSync(NodePath.join(worktreePath, "draft.md"), "unsaved work");
+          const guard = yield* WorkspaceGuard.WorkspaceGuard;
+
+          const error = failureOf(
+            yield* Effect.exit(guard.ensure(thread, { entryPoint: "turn-start" })),
+          );
+
+          assert.strictEqual(error?._tag, "WorkspaceMissingDiagnostic");
+          assert.strictEqual(
+            error?._tag === "WorkspaceMissingDiagnostic" ? error.reason : undefined,
+            "branch_in_use",
+          );
+          assert.strictEqual(
+            error?._tag === "WorkspaceMissingDiagnostic" ? error.code : undefined,
+            "workspace_missing:branch_in_use",
+          );
+          assert.include(
+            error?.message ?? "",
+            "its branch is already checked out in another worktree",
+          );
+          assert.deepEqual(NodeFS.readdirSync(worktreePath), ["draft.md"]);
+          assert.isTrue(isLive(otherWorktree));
+
+          git(root, "worktree", "remove", "--force", otherWorktree);
+          const recovered = yield* guard.ensure(thread, {
+            entryPoint: "turn-start",
+            explicitRetry: true,
+          });
+          assert.strictEqual(recovered._tag, "recovered");
+          assert.isTrue(isLive(worktreePath));
+          const store = yield* WorktreeOwnershipStore;
+          assert.isNull(yield* store.readRecoveryBreaker(worktreePath));
+        }).pipe(Effect.provide(layerGuardWithStore)),
+    );
+
+    it.effect(
+      "still recovers a detached worktree when another worktree checks out its old branch",
+      () =>
+        Effect.gen(function* () {
+          const { root, worktreePath, thread } = yield* missingWorktree("cs/detached-run");
+          const head = git(root, "rev-parse", "cs/detached-run");
+          git(root, "worktree", "prune");
+          const { worktreesDir } = yield* ServerConfig.ServerConfig;
+          const otherWorktree = NodePath.join(worktreesDir, "project", "other-detached-run");
+          git(root, "worktree", "add", "-q", otherWorktree, "cs/detached-run");
+          const store = yield* WorktreeOwnershipStore;
+          yield* store.upsertWorkspace({
+            worktreePath,
+            lastKnownHeadSha: head,
+            headState: "detached",
+          });
+          const guard = yield* WorkspaceGuard.WorkspaceGuard;
+
+          const outcome = yield* guard.ensure(thread, { entryPoint: "turn-start" });
+
+          assert.strictEqual(outcome._tag, "recovered");
+          assert.strictEqual(git(worktreePath, "rev-parse", "HEAD"), head);
+          assert.strictEqual(git(worktreePath, "branch", "--show-current"), "");
+        }).pipe(Effect.provide(layerGuardWithStore)),
     );
   });
 

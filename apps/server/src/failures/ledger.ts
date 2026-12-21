@@ -1,6 +1,7 @@
 // SQL shared by the live projection triggers and the resumable historical reader.
 const now = "strftime('%Y-%m-%dT%H:%M:%fZ','now')";
 const turnTable = "orchestration_v2_projection_turn_items";
+const subagentTable = "orchestration_v2_projection_subagents";
 export const failedTurnSql = `i.type='error' OR i.status = 'failed'
   OR (i.type = 'dynamic_tool' AND i.status = 'completed' AND
     CASE WHEN json_valid(i.payload_json) THEN json_type(i.payload_json,'$.output.isError') END = 'true')`;
@@ -12,7 +13,26 @@ export const turnAttemptSql = `CASE WHEN (${retry}) >= 1 THEN 'turn-retry:'||jso
         ELSE 'turn:'||i.turn_item_id END`;
 export const scheduleAttemptSql = (row: "NEW" | "s") =>
   `'schedule:'||${row}.run_id||':'||${row}.started_at`;
-export const commandAttemptSql = (row: "NEW" | "c") => `'command:'||${row}.task_id`;
+
+// A subagent row is a delegate unless it is a command card, whose runner row owns the failure.
+const delegateSubagentSql = (row: string) => `CASE WHEN ${row}.origin='app_owned'
+    AND ${row}.child_thread_id IS NULL AND json_valid(${row}.payload_json)
+    THEN json_type(${row}.payload_json,'$.command')='object' AND json_extract(${row}.payload_json,'$.remoteChild') IS NULL
+  END IS NOT TRUE`;
+// subagent_id is the projection's primary key. Each failure settles the row anew, so a restart's failure stays
+// distinct, while started_at can be NULL for a queued workflow member and can still change after the failure.
+// A failed row gets its key, and its receipt, once it has a failure time.
+export const subagentAttemptSql = (row: string) =>
+  `'subagent:'||json_array(${row}.subagent_id,${row}.completed_at)`;
+// Matches the turn item i that stands for a delegate row.
+export const delegateTurnSql = (row: string) => `i.thread_id=${row}.thread_id AND i.type='subagent'
+  AND CASE WHEN json_valid(i.payload_json) THEN json_extract(i.payload_json,'$.subagentId') END=${row}.subagent_id`;
+// For turn item i: the receipt its failed delegate row recorded before the item failed, else NULL.
+export const subagentReceiptSql = `(SELECT e.attempt_id FROM ${subagentTable} s
+    JOIN failure_events e ON e.attempt_id=${subagentAttemptSql("s")}
+    WHERE i.status='failed' AND s.status='failed' AND ${delegateTurnSql("s")} AND ${delegateSubagentSql("s")})`;
+const liveEnvironment = `json_object('codeshipSha',ctx.codeship_sha,'agentConfigSha',ctx.agent_config_sha,
+    'providerCliVersions',(SELECT json_group_object(instance_id,version) FROM failure_provider_versions))`;
 
 // Command cards and genuine delegates share a type and the same allocator. The card
 // survives a deleted runner row, including a queued command that never launched.
@@ -48,7 +68,7 @@ export const commandCaptureTrigger = `CREATE TRIGGER failure_required_command AF
     WHEN ${terminal.runner}
     BEGIN
       INSERT INTO failure_events(attempt_id,producer,stage,class,code,occurred_at,evidence)
-      VALUES(${commandAttemptSql("NEW")},'codeship',${terminal.stage},${terminal.kind},
+      VALUES('command:'||NEW.task_id,'codeship',${terminal.stage},${terminal.kind},
         ${terminal.code},coalesce(NEW.ended_at,${now}),json_object('threadId',NEW.thread_id,'taskId',NEW.task_id))
       ON CONFLICT(attempt_id) DO NOTHING;
     END`;
@@ -59,10 +79,7 @@ export function captureTurnItems(
   mode: "live" | "backfill" | "legacy" = "backfill",
 ) {
   const live = mode === "live";
-  const environment = live
-    ? `json_object('codeshipSha',ctx.codeship_sha,'agentConfigSha',ctx.agent_config_sha,
-    'providerCliVersions',(SELECT json_group_object(instance_id,version) FROM failure_provider_versions))`
-    : "'{}'";
+  const environment = live ? liveEnvironment : "'{}'";
   // The projection transaction classifies messages in freezeTurnIdentities. The trigger never copies diagnostic text.
   return `INSERT INTO failure_events(attempt_id,retry_of,producer,stage,class,code,occurred_at,evidence,facets,environment)
     WITH failed AS (
@@ -88,7 +105,7 @@ export function captureTurnItems(
         'accountAlias',r.provider_instance_id,'machineAlias',${live ? "ctx.machine_alias" : "NULL"}), ${environment}
     FROM failed i LEFT JOIN orchestration_v2_projection_runs r ON r.run_id=i.run_id
     ${live ? "CROSS JOIN failure_runtime ctx" : ""}
-    WHERE i.command_id IS NULL
+    WHERE i.command_id IS NULL AND ${subagentReceiptSql} IS NULL
     UNION ALL
     SELECT 'command:'||i.command_id,NULL,'codeship',${projected.stage},${projected.kind},${projected.code},
       coalesce(c.ended_at,i.updated_at),json_object('threadId',i.thread_id,'taskId',i.command_id),'{}','{}'
@@ -103,6 +120,47 @@ export const turnCaptureTriggers = ["INSERT", "UPDATE OF status,payload_json"].m
       WHEN NEW.type='error' OR NEW.status='failed' OR (NEW.type='dynamic_tool' AND NEW.status='completed')
       BEGIN ${captureTurnItems(turnTable, "i.rowid=NEW.rowid", "live")}; END`,
 );
+
+// Some delegates never have a turn item: a Claude workflow's members exist only as subagent rows.
+// A delegate with a turn item keeps the turn's receipt, which carries the failure's class and code.
+// Its row usually fails before the item does, so an unfinished item stands for the failure, and so
+// does a finished one that recorded its receipt. A failed item without one gave way to the row's.
+const endedWithoutFailing = "('completed','cancelled','interrupted')";
+export function captureSubagents(source: string, row: string, range: string, live: boolean) {
+  return `INSERT INTO failure_events(attempt_id,producer,stage,class,code,occurred_at,evidence,facets,environment)
+    SELECT ${subagentAttemptSql(row)},'codeship','subagent','turn_failed','subagent_failed',
+      ${row}.completed_at,
+      json_object('threadId',${row}.thread_id,'subagentId',${row}.subagent_id,'runId',${row}.run_id),
+      json_object('provider',${row}.provider,'accountAlias',${row}.provider_instance_id,
+        'machineAlias',${live ? "ctx.machine_alias" : "NULL"}),${live ? liveEnvironment : "'{}'"}
+    FROM ${source}
+    WHERE (${range}) AND ${row}.status='failed' AND ${row}.completed_at IS NOT NULL AND ${delegateSubagentSql(row)}
+      AND NOT EXISTS(SELECT 1 FROM ${turnTable} i WHERE ${delegateTurnSql(row)} AND ((i.status<>'failed' AND i.status NOT IN ${endedWithoutFailing})
+        OR EXISTS(SELECT 1 FROM failure_events e WHERE e.attempt_id=${turnAttemptSql})))
+    ${live ? "" : `ORDER BY ${row}.completed_at,${row}.subagent_id`}
+    ON CONFLICT(attempt_id) DO NOTHING`;
+}
+
+export const subagentCaptureTriggers = [
+  ...["INSERT", "UPDATE OF status,completed_at"].map(
+    (operation, index) =>
+      `CREATE TRIGGER failure_subagent_${index} AFTER ${operation} ON ${subagentTable}
+      WHEN NEW.status='failed'${index ? " AND (OLD.status IS NOT 'failed' OR OLD.completed_at IS NULL)" : ""}
+      BEGIN ${captureSubagents("failure_runtime ctx", "NEW", "1", true)}; END`,
+  ),
+  ...["INSERT", "UPDATE OF status"].map(
+    (operation, index) =>
+      `CREATE TRIGGER failure_subagent_item_${index} AFTER ${operation} ON ${turnTable}
+      WHEN NEW.type='subagent' AND NEW.status IN ${endedWithoutFailing}
+      BEGIN ${captureSubagents(
+        `failure_runtime ctx JOIN ${subagentTable} s ON s.subagent_id=CASE WHEN json_valid(NEW.payload_json)
+          THEN json_extract(NEW.payload_json,'$.subagentId') END AND s.thread_id=NEW.thread_id`,
+        "s",
+        "1",
+        true,
+      )}; END`,
+  ),
+];
 
 // The cap limits detail only. Each attempt still advances the receipt cursor.
 // Pre-upgrade overflow markers have already contributed to their daily totals.
@@ -160,6 +218,20 @@ export const failureSchema = [
       ON CONFLICT(attempt_id) DO NOTHING;
     END`,
   ...turnCaptureTriggers,
+  ...subagentCaptureTriggers,
+];
+
+/** Receipt pages carry this so a consumer can prove loss instead of guessing from sparse sequence numbers. */
+export const ledgerStateSchema = [
+  `CREATE TABLE failure_ledger_state(id INTEGER PRIMARY KEY CHECK(id=1),generation TEXT NOT NULL,
+    pruned_through INTEGER NOT NULL)`,
+  // Deletions before this table existed are unknown, so everything below the oldest retained row counts.
+  `INSERT INTO failure_ledger_state VALUES(1,lower(hex(randomblob(32))),coalesce(
+    (SELECT min(seq)-1 FROM failure_events),
+    (SELECT seq FROM sqlite_sequence WHERE name='failure_events'),0))`,
+  `CREATE TRIGGER failure_event_pruned AFTER DELETE ON failure_events BEGIN
+    UPDATE failure_ledger_state SET pruned_through=max(pruned_through,OLD.seq) WHERE id=1;
+  END`,
 ];
 
 const expiringRows = [

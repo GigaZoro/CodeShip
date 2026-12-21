@@ -17,6 +17,7 @@ import { NodeHttpServer } from "@effect/platform-node";
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import * as McpProviderSession from "@t3tools/provider-core/server/mcpSession";
+import * as McpProviderSessions from "@t3tools/provider-core/server/McpProviderSessions";
 import * as Context from "effect/Context";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
@@ -25,10 +26,11 @@ import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Logger from "effect/Logger";
 import * as PubSub from "effect/PubSub";
+import * as Queue from "effect/Queue";
 import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
+import * as TestClock from "effect/testing/TestClock";
 import * as Tracer from "effect/Tracer";
-import { TestClock } from "effect/testing";
 import { McpSchema, McpServer, Tool, Toolkit } from "effect/ai";
 import { HttpBody, HttpClient, HttpClientRequest, HttpRouter, HttpServer } from "effect/http";
 import * as NetAddress from "effect/net/NetAddress";
@@ -47,6 +49,7 @@ import * as McpOAuth from "../auth/McpOAuth.ts";
 import * as ServerSecretStore from "../auth/ServerSecretStore.ts";
 import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
 import * as Sqlite from "../persistence/Sqlite.ts";
+import { layerReaderDatabase, traceSqlRouting } from "../persistence/testkit/SqliteRouting.ts";
 import * as SqlClient from "effect/sql/SqlClient";
 import * as ManagedPolicy from "../policy/ManagedPolicy.ts";
 import * as PeerLinks from "../peer/PeerLinks.ts";
@@ -60,13 +63,13 @@ import * as ServerConfig from "../config.ts";
 import * as ServerHttp from "../http.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import { advertisedJsonSchema } from "./advertisedJsonSchema.ts";
+import { EVENT_STREAM_HEARTBEAT_INTERVAL } from "../eventStreamResponse.ts";
 import * as McpHttpServer from "./McpHttpServer.ts";
 import * as McpToolAccess from "./McpToolAccess.ts";
 import * as McpToolCatalog from "./McpToolCatalog.ts";
 import * as McpToolAccessTestkit from "./McpToolAccess.testkit.ts";
 import * as McpClientInput from "./McpClientInput.ts";
 import * as McpInvocationContext from "./McpInvocationContext.ts";
-import * as McpProviderSessions from "@t3tools/provider-core/server/McpProviderSessions";
 import * as McpSessionRegistry from "./McpSessionRegistry.ts";
 import * as ReviewAssignmentRegistry from "./ReviewAssignmentRegistry.ts";
 import * as OrchestratorMcpService from "./OrchestratorMcpService.ts";
@@ -691,6 +694,36 @@ it.effect("checks each preview_act action against that action's own input", () =
   ).pipe(Effect.provide(layerTest)),
 );
 
+it.effect.each([
+  { name: "preview_act", registration: "toolkit", args: { action: "click", locator: "text=Send" } },
+  { name: "preview_snapshot", registration: "image tool", args: {} },
+])(
+  "holds the calling thread open while $name ($registration) runs, until its call is aborted",
+  ({ name, args }) =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const sessions = yield* McpProviderSessions.McpProviderSessions;
+        const broker = yield* PreviewAutomationBroker.PreviewAutomationBroker;
+        const connected = yield* Deferred.make<void>();
+        const requested = yield* Deferred.make<void>();
+        // The browser takes the request and never answers it.
+        const events = yield* broker.connect({ clientId: `mcp-lease-${name}`, environmentId });
+        yield* Stream.runForEach(events, (event) =>
+          Deferred.succeed(event.type === "connected" ? connected : requested, undefined),
+        ).pipe(Effect.forkScoped);
+        yield* Deferred.await(connected);
+        const call = yield* callTool(name, args).pipe(Effect.forkChild);
+        yield* Deferred.await(requested);
+        expect((yield* sessions.callActivity(threadId)).open).toBe(true);
+
+        // The transport interrupts the call when its HTTP request is aborted.
+        yield* Fiber.interrupt(call);
+
+        expect((yield* sessions.callActivity(threadId)).open).toBe(false);
+      }),
+    ).pipe(Effect.provide(layerTest.pipe(Layer.provideMerge(McpProviderSessions.layer)))),
+);
+
 it.effect("rejects a hand-registered tool's undeclared argument before asking the browser", () =>
   Effect.scoped(
     Effect.gen(function* () {
@@ -870,9 +903,72 @@ it.effect(
         'Accepted arguments for "workflowParticipation.rounds[0].participants[0]":',
       );
       expect(guessedParticipantModel.message).toContain("targets");
+      expect(guessedParticipantModel.message).toContain(
+        '"model" belongs inside "workflowParticipation.rounds[0].participants[0].targets[0]".',
+      );
     }).pipe(Effect.provide(layerRecordingTools(calls)));
   },
 );
+
+it.effect("rejects an unknown key inside an argument sent as JSON text", () => {
+  const calls: Array<unknown> = [];
+  return Effect.gen(function* () {
+    const error = yield* Effect.flip(
+      callTool("delegate_task", {
+        task: "Inspect",
+        target: JSON.stringify({ providerInstanceId: "codex", modl: "gpt-6.2-sol" }),
+      }),
+    );
+
+    expect(calls).toEqual([]);
+    expect(error).toBeInstanceOf(McpSchema.InvalidParams);
+    expect(error.message).toContain('Unknown argument "target.modl"');
+    expect(error.message).toContain('Did you mean "target.model" instead of "target.modl"?');
+    expect(error.message).not.toContain("gpt-6.2-sol");
+  }).pipe(Effect.provide(layerRecordingTools(calls)));
+});
+
+it.effect("says where a misplaced argument belongs", () => {
+  const calls: Array<unknown> = [];
+  return Effect.gen(function* () {
+    const tooHigh = yield* Effect.flip(
+      callTool("delegate_task", { task: "Inspect", model: "gpt-6.2-sol" }),
+    );
+    const tooDeep = yield* Effect.flip(
+      callTool("delegate_task", { target: { providerInstanceId: "codex", task: "Inspect" } }),
+    );
+    const misspelled = yield* Effect.flip(callTool("delegate_task", { tasks: "Inspect" }));
+
+    expect(calls).toEqual([]);
+    expect(tooHigh.message).toContain('Unknown argument "model". Accepted arguments: ');
+    expect(tooHigh.message).toContain('"model" belongs inside "target".');
+    expect(tooDeep.message).toContain('Unknown argument "target.task"');
+    expect(tooDeep.message).toContain('"task" belongs at the top level.');
+    expect(misspelled.message).toContain('Did you mean "task" instead of "tasks"?');
+  }).pipe(Effect.provide(layerRecordingTools(calls)));
+});
+
+it.effect("lists the accepted keys of each object that holds an unknown argument", () => {
+  const calls: Array<unknown> = [];
+  return Effect.gen(function* () {
+    const error = yield* Effect.flip(
+      callTool("delegate_task", {
+        task: "Brainstorm round 1",
+        target: { providerInstanceId: "codex", modl: "gpt-6.2-sol" },
+        workflowParticipation: { participant: "p1", declaredRounds: [] },
+      }),
+    );
+
+    expect(calls).toEqual([]);
+    expect(error.message).toContain(
+      'Unknown arguments "target.modl", "workflowParticipation.declaredRounds".',
+    );
+    expect(error.message).toMatch(/Accepted arguments for "target": [^.]*\bmodel\b/);
+    expect(error.message).toMatch(
+      /Accepted arguments for "workflowParticipation": [^.]*\brounds\b/,
+    );
+  }).pipe(Effect.provide(layerRecordingTools(calls)));
+});
 
 it.effect(
   "clamps t3_thread_read page sizes above their maximum instead of rejecting the call",
@@ -1347,6 +1443,133 @@ it.effect(
         NodeHttpServer.layerTest.pipe(Layer.provideMerge(McpToolAccessTestkit.liveThreadsLayer)),
       ),
     ),
+);
+
+it.effect("sends progress through a long tool call to a caller that asked for it", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const token = "providerTokenWithoutDots";
+      const scope: McpInvocationContext.McpInvocationScope = {
+        environmentId,
+        requestNamespace: "provider-session",
+        thread: {
+          threadId: ThreadId.make("thread-provider"),
+          providerSessionId: "provider-session",
+          providerInstanceId: ProviderInstanceId.make("claudeAgent"),
+        },
+        client: undefined,
+        capabilities: new Set(["orchestration"]),
+        issuedAt: 1,
+      };
+      const SlowToolkit = Toolkit.make(
+        Tool.make("slow", {
+          description: "Answers once released.",
+          success: Schema.Struct({ done: Schema.Boolean }),
+          failure: OrchestratorMcpFailure,
+          dependencies: [
+            McpInvocationContext.McpInvocationContext,
+            ThreadManagementService.ThreadManagementService,
+          ],
+        }),
+      );
+      const entered = yield* Deferred.make<void>();
+      const release = yield* Deferred.make<void>();
+      const layerServer = McpHttpServer.layerMcpTransport(
+        McpHttpServer.toolkitRegistration(
+          SlowToolkit,
+          McpToolAccess.toLayer(SlowToolkit, {
+            slow: McpToolAccess.reads(() =>
+              Deferred.succeed(entered, undefined).pipe(
+                Effect.andThen(Deferred.await(release)),
+                Effect.as({ done: true }),
+              ),
+            ),
+          }),
+        ),
+      ).pipe(
+        Layer.provide(ServerSettings.layerTest()),
+        Layer.provide(
+          Layer.mock(McpSessionRegistry.McpSessionRegistry)({
+            resolve: (presented) =>
+              Effect.succeed(
+                presented === token
+                  ? (scope as McpInvocationContext.McpThreadInvocationScope)
+                  : undefined,
+              ),
+          }),
+        ),
+      );
+      yield* HttpRouter.serve(layerServer, {
+        disableListenLog: true,
+        disableLogger: true,
+      }).pipe(Layer.build);
+      const httpClient = (yield* HttpClient.HttpClient).pipe(
+        HttpClient.mapRequest(HttpClientRequest.bearerToken(token)),
+      );
+      const call = (progressToken?: string) =>
+        httpClient.post("/mcp", {
+          headers: {
+            accept: "application/json, text/event-stream",
+            "mcp-method": "tools/call",
+            "mcp-name": "slow",
+            "mcp-protocol-version": "2026-07-28",
+          },
+          body: HttpBody.text(
+            JSON.stringify({
+              jsonrpc: "2.0",
+              id: 1,
+              method: "tools/call",
+              params: {
+                name: "slow",
+                arguments: {},
+                _meta: {
+                  ...(progressToken === undefined ? {} : { progressToken }),
+                  "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+                  "io.modelcontextprotocol/clientCapabilities": {},
+                  "io.modelcontextprotocol/clientInfo": { name: "mcp-test", version: "1.0.0" },
+                },
+              },
+            }),
+            "application/json",
+          ),
+        });
+
+      const pending = yield* call("call-1").pipe(Effect.forkScoped);
+      yield* Deferred.await(entered);
+      yield* TestClock.adjust(EVENT_STREAM_HEARTBEAT_INTERVAL);
+      const response = yield* Fiber.join(pending);
+      expect(response.status).toBe(200);
+      expect(response.headers["content-type"]).toContain("text/event-stream");
+      // A proxy that buffers or recompresses the stream would hold the heartbeat back.
+      expect(response.headers["cache-control"]).toContain("no-transform");
+      const events = yield* Queue.unbounded<unknown>();
+      yield* response.stream.pipe(
+        Stream.decodeText,
+        Stream.splitLines,
+        Stream.filter((line) => line.startsWith("data: ")),
+        Stream.runForEach((line) => Queue.offer(events, JSON.parse(line.slice("data: ".length)))),
+        Effect.forkScoped,
+      );
+      expect(yield* Queue.take(events)).toMatchObject({
+        method: "notifications/progress",
+        params: { progressToken: "call-1", progress: 1 },
+      });
+      yield* TestClock.adjust(EVENT_STREAM_HEARTBEAT_INTERVAL);
+      expect(yield* Queue.take(events)).toMatchObject({
+        method: "notifications/progress",
+        params: { progressToken: "call-1", progress: 2 },
+      });
+      yield* Deferred.succeed(release, undefined);
+      expect(yield* Queue.take(events)).toMatchObject({
+        id: 1,
+        result: { structuredContent: { done: true } },
+      });
+    }),
+  ).pipe(
+    Effect.provide(
+      NodeHttpServer.layerTest.pipe(Layer.provideMerge(McpToolAccessTestkit.liveThreadsLayer)),
+    ),
+  ),
 );
 
 it.effect("answers 2026-07-28 discovery and keeps 2025-06-18 as the initialize fallback", () =>
@@ -2598,13 +2821,15 @@ it.effect(
             ),
           );
           const http = yield* Layer.build(Layer.fresh(NodeHttpServer.layerTest));
+          const { queries, trace } = traceSqlRouting();
           yield* HttpRouter.serve(serverLayer, {
             disableListenLog: true,
             disableLogger: true,
-          }).pipe(Layer.build, Effect.provideContext(http));
+          }).pipe(Layer.build, Effect.provideContext(http), trace);
           return {
             client: Context.get(http, HttpClient.HttpClient),
             catalog: Context.get(catalogContext, McpToolCatalog.McpToolCatalog),
+            queries,
           };
         });
         const session = (
@@ -2713,7 +2938,11 @@ it.effect(
         const before = yield* deferring.definitions;
         const updated = yield* startVersion("Shows the updated preview.");
         const resumed = yield* session(updated.client, "resumedToken", "deferred");
+        const beforeList = updated.queries.length;
         expect(yield* resumed.definitions).toEqual(before);
+        // Check routing before holding the writer so a regression fails without deadlocking.
+        const reads = updated.queries.slice(beforeList);
+        expect(new Set(reads.map(({ connection }) => connection))).toEqual(new Set(["reader"]));
         const sql = yield* SqlClient.SqlClient;
         yield* sql`ALTER TABLE mcp_tool_catalog_revisions RENAME TO unavailable_revisions`;
         expect(
@@ -2743,10 +2972,15 @@ it.effect(
         yield* sql`ALTER TABLE unavailable_deferred_tools RENAME TO mcp_thread_deferred_tools`;
         expect(yield* resumed.listed).toEqual(["delegate_task", "preview_open", "tool_search"]);
         // A pin from a release that deferred delegate_task keeps deferring it after an update promotes it.
-        yield* sql`
-          UPDATE mcp_thread_tool_catalogs SET direct_tools = '["tool_search"]'
-          WHERE thread_id = ${scopeFor("deferringToken").thread.threadId}
-        `;
+        yield* sql.withTransaction(
+          Effect.gen(function* () {
+            yield* sql`
+              UPDATE mcp_thread_tool_catalogs SET direct_tools = '["tool_search"]'
+              WHERE thread_id = ${scopeFor("deferringToken").thread.threadId}
+            `;
+            expect(yield* resumed.definitions).toEqual(before);
+          }),
+        );
         expect(yield* resumed.listed).toEqual(["preview_open", "tool_search"]);
         const fresh = yield* session(updated.client, "newToken");
         expect(
@@ -2786,7 +3020,7 @@ it.effect(
         ]);
       }),
     ).pipe(
-      Effect.provide(Layer.mergeAll(Sqlite.layerMemory, NodeCrypto.layer, NodeServices.layer)),
+      Effect.provide(Layer.mergeAll(layerReaderDatabase, NodeCrypto.layer, NodeServices.layer)),
     ),
 );
 
@@ -2795,6 +3029,7 @@ it.effect(
   () => {
     const handle = "assignment-route";
     const pin = { handle, side: "head", path: "src/app.ts" } as const;
+    const plan = { handle, path: "plan.json" };
     const reviewThread = ThreadId.make("thread-review-route");
     const strangerThread = ThreadId.make("thread-review-route-stranger");
     const claude = ProviderInstanceId.make("claudeAgent");
@@ -2835,8 +3070,9 @@ it.effect(
         yield* assignments.register({
           handle,
           owner,
-          allowedReads: [pin],
-          read: async () => new TextEncoder().encode("const answer = 42;\n"),
+          allowedReads: [pin, plan],
+          read: async (request) =>
+            new TextEncoder().encode(request.path === plan.path ? "{}" : "const answer = 42;\n"),
           record: async () => undefined,
         });
         const openReview = (thread: ThreadId) =>
@@ -2910,10 +3146,13 @@ it.effect(
                 })
                 .pipe(Effect.flatMap((response) => response.json));
             const listed = rpc("tools/list", {}).pipe(
-              Effect.map((body) =>
-                (body as { result: { tools: ReadonlyArray<{ name: string }> } }).result.tools.map(
-                  (tool) => tool.name,
-                ),
+              Effect.map(
+                (body) =>
+                  (
+                    body as {
+                      result: { tools: ReadonlyArray<{ name: string; description: string }> };
+                    }
+                  ).result.tools,
               ),
             );
             const read = (args: object) =>
@@ -2943,7 +3182,7 @@ it.effect(
 
         const ordinaryOnMcp = yield* connect("/mcp", ordinary);
         expect(ordinaryOnMcp.status).toBe(200);
-        expect(yield* ordinaryOnMcp.listed).toEqual(["ping"]);
+        expect((yield* ordinaryOnMcp.listed).map((tool) => tool.name)).toEqual(["ping"]);
         expect((yield* connect("/mcp", review.token)).status).toBe(401);
         expect(
           (yield* connect(McpSessionRegistry.REVIEW_ASSIGNMENT_MCP_PATH, ordinary)).status,
@@ -2954,7 +3193,9 @@ it.effect(
           review.token,
         );
         expect(reviewer.status).toBe(200);
-        expect(yield* reviewer.listed).toEqual([McpProviderSession.REVIEW_ASSIGNMENT_TOOL]);
+        const tools = yield* reviewer.listed;
+        expect(tools.map((tool) => tool.name)).toEqual([McpProviderSession.REVIEW_ASSIGNMENT_TOOL]);
+        expect(tools[0]?.description).toMatch(/omit .side. unless/i);
         // Unattested, the session reads nothing.
         expect(yield* reviewer.read(pin)).toMatchObject(unavailable);
 
@@ -2973,6 +3214,15 @@ it.effect(
           promptDigest: digest,
         });
         yield* review.session.attest(evidence(review.session.cwd));
+        // An omitted side identifies a particular pin. It cannot stand for a guessed review side.
+        for (const side of ["plan", "source", "head", "task"]) {
+          expect(yield* reviewer.read({ ...plan, side })).toMatchObject(unavailable);
+        }
+        expect((yield* assignments.evidence(reviewThread))?.receipts).toEqual([]);
+        expect((yield* reviewer.read(plan)).structuredContent).toEqual({ text: "{}" });
+        const receipts = (yield* assignments.evidence(reviewThread))?.receipts;
+        expect(receipts).toMatchObject([{ ...plan, runId: "run-route", byteLength: 2 }]);
+        expect(receipts?.[0]).not.toHaveProperty("side");
         expect((yield* reviewer.read(pin)).structuredContent).toEqual({
           text: "const answer = 42;\n",
         });

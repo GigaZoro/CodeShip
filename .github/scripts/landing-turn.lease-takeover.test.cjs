@@ -9,11 +9,9 @@ const {
   LEASE_TTL_MS,
   TURN_ENV,
   TURN_MAX_MS,
-  land,
-  testing: { acquire, release, tryAcquire },
   verifyPush,
-  withTurn,
 } = require("./landing-turn.cjs");
+const { acquire, land, release, tryAcquire, withTurn } = require("./landing-turn.api.testkit.cjs");
 const { ELSEWHERE, ZERO } = require("./landing-turn.env.testkit.cjs");
 const { setup } = require("./landing-turn.repo.testkit.cjs");
 const {
@@ -57,7 +55,6 @@ test("a renewal that applies during the next lease update keeps the same holder'
       {
         cwd: holder,
         remote: origin,
-        failingMs: 0,
         now: () => wall,
         every: (_ms, tick) => ((renew = tick), () => {}),
       },
@@ -361,7 +358,6 @@ test("a push to main whose answer was lost has landed when origin applies it dur
       cwd: lander,
       remote: "origin",
       every: () => () => {},
-      failingMs: 0,
       check: () => true,
     }).catch((error) => error);
 

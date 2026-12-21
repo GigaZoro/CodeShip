@@ -91,7 +91,18 @@ export function scheduledTaskHealth(task: HealthTask, nowMs: number) {
   const skippedAt = task.lastNoWorkSkip?.at;
   const skipped =
     skippedAt != null && (!task.lastRunAt || Date.parse(skippedAt) > Date.parse(task.lastRunAt));
-  const latest = runSummary?.outcomes[0] ?? (skipped ? "skipped" : task.lastRunStatus);
+  const history = runSummary?.outcomes;
+  // An older linked server can send the dispatch as successful after the same turn failed.
+  // Only correct that occurrence. A newer skip or a recovered continuation has its own result.
+  const staleDispatch =
+    runSummary?.lastWorkedAt === undefined &&
+    history?.[0] === "succeeded" &&
+    task.lastRunAt != null &&
+    runSummary?.latestAt === task.lastRunAt &&
+    isFailingScheduledTask(task);
+  const latest = staleDispatch
+    ? "failed"
+    : (history?.[0] ?? (skipped ? "skipped" : task.lastRunStatus));
   const heartbeat =
     runSummary?.latestAt ?? (skipped ? skippedAt : task.lastRunAt) ?? task.createdAt;
   const asOf = task.snapshotAt == null ? nowMs : Date.parse(task.snapshotAt);
@@ -113,12 +124,15 @@ export function scheduledTaskHealth(task: HealthTask, nowMs: number) {
       ? "down"
       : overdue && !inProgress
         ? "late"
-        : "up";
+        : latest === "unknown" || (latest === "succeeded" && !inProgress)
+          ? "unknown"
+          : "up";
   return {
     state,
-    lastWorkedAt:
-      runSummary?.lastSucceededAt ?? (task.lastRunStatus === "succeeded" ? task.lastRunAt : null),
-    outcomes: runSummary?.outcomes ?? (latest === "never" ? [] : [latest]),
+    lastWorkedAt: runSummary?.lastWorkedAt ?? null,
+    outcomes: staleDispatch
+      ? ["failed", ...history.slice(1)]
+      : (history ?? (latest === "never" ? [] : [latest])),
   } as const;
 }
 

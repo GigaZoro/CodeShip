@@ -198,22 +198,19 @@ export function ComposerControlsBar(props: {
       modelOptionsByInstance={modelOptionsByInstance}
       size={controlSize}
       triggerClassName={cn(
-        "group/model-trigger",
+        "group/model-trigger h-auto min-h-7 max-w-full flex-wrap justify-start gap-x-3 gap-y-0 text-start sm:h-auto",
         MODEL_TRIGGER_STATES,
         composerControlsCollapsed ? "min-w-13 shrink text-xs!" : "min-w-13",
       )}
-      triggerSuffix={
-        <>
-          {autoOn ? null : effort.suffix}
-          {runChip.segments.map((segment) => (
-            <RunChipSegment key={segment.kind} segment={segment} />
-          ))}
-        </>
-      }
+      triggerSuffix={autoOn ? null : effort.suffix}
+      triggerContext={runChip.segments.map((segment) => (
+        <RunChipSegment key={segment.kind} segment={segment} />
+      ))}
       triggerDetail={[autoOn ? null : effort.detail, runChip.accessibleDetail]
         .filter(Boolean)
         .join(", ")}
       triggerShortcuts="composer.effort composer.mode"
+      composerUsageId="run"
       effortColumn={autoOn ? undefined : <ComposerEffortColumn traits={traitsInput} />}
       footer={
         <>
@@ -257,7 +254,8 @@ export function ComposerControlsBar(props: {
           }
         }}
         data-chat-provider-unavailable="true"
-        className="shrink-0"
+        data-ui-usage="provider-setup"
+        className="h-auto min-h-7 max-w-full whitespace-normal wrap-anywhere sm:h-auto"
       >
         <CircleAlertIcon className="size-4" />
         {providerUnavailableLabel}
@@ -276,7 +274,6 @@ function useNonPrimaryMachineLabel(environmentId: EnvironmentId): string | null 
   return machines.find((machine) => machine.environmentId === environmentId)?.label ?? null;
 }
 
-/** A run chip part after model and effort; risky ones carry an icon and the warning color. */
 function RunChipSegment({ segment }: { segment: ComposerRunChipSegment }) {
   const Icon = segment.kind === "mode" ? runtimeModeConfig[segment.mode].icon : ServerIcon;
   const label = segment.kind === "mode" ? t(runtimeModeConfig[segment.mode].label) : segment.label;
@@ -284,17 +281,12 @@ function RunChipSegment({ segment }: { segment: ComposerRunChipSegment }) {
     <span
       data-run-chip-segment={segment.kind}
       className={cn(
-        "flex min-w-0 shrink items-center gap-1",
+        "flex min-h-6 min-w-0 max-w-full items-center gap-1",
         segment.risky ? "font-medium text-warning-foreground" : "text-muted-foreground",
       )}
     >
-      <span aria-hidden="true" className="shrink-0 text-muted-foreground">
-        ·
-      </span>
-      {segment.risky ? (
-        <Icon aria-hidden="true" className="size-3.5 shrink-0 text-current" />
-      ) : null}
-      <span data-run-chip-label className="min-w-0 max-w-32 truncate">
+      <Icon aria-hidden="true" className="size-3.5 shrink-0 text-current" />
+      <span data-run-chip-label dir="auto" className="min-w-0 whitespace-normal wrap-anywhere">
         {label}
       </span>
     </span>

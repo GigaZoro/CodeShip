@@ -42,6 +42,40 @@ it("names every shell t3_command_run can report in its description", () => {
   }
 });
 
+it("advertises and enforces the optional command label limit before launch", () => {
+  const tool = OrchestratorToolkit.tools.t3_command_run;
+  const decode = Schema.decodeUnknownOption(tool.parametersSchema);
+  const input = { command: "echo once", clientRequestId: "once" };
+  expect(decode(input)._tag).toBe("Some");
+  expect(decode({ ...input, label: "a".repeat(120) })._tag).toBe("Some");
+  expect(decode({ ...input, label: "a".repeat(121) })._tag).toBe("None");
+  expect(Tool.getDescription(tool)).toMatch(/label.{0,16}120 characters/i);
+  expect(advertisedJsonSchema(tool)).toMatchObject({
+    properties: { label: { description: expect.stringContaining("120 characters") } },
+  });
+});
+
+it("keeps a single Vitest assertion typed and optional at command admission", () => {
+  const decode = Schema.decodeUnknownOption(
+    OrchestratorToolkit.tools.t3_command_run.parametersSchema,
+  );
+  const input = { command: "vp test run choice.test.ts", clientRequestId: "once" };
+  const expectedAssertion = { testName: "choice > uses the default", line: 4, column: 19 };
+  expect(decode({ ...input, expectedAssertion })).toMatchObject({
+    value: { ...input, expectedAssertion },
+  });
+  for (const invalid of [
+    true,
+    "fail",
+    { ...expectedAssertion, line: 0 },
+    { ...expectedAssertion, column: 1.5 },
+    { ...expectedAssertion, testName: "" },
+    { line: 1, column: 1 },
+  ]) {
+    expect(decode({ ...input, expectedAssertion: invalid })._tag).toBe("None");
+  }
+});
+
 // A retried call is a new tool call: only the caller's key tells it from a second run.
 it("requires the clientRequestId a retried t3_command_run reuses to find its command", () => {
   const tool = OrchestratorToolkit.tools.t3_command_run;

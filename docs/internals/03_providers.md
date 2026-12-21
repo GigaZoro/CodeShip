@@ -170,6 +170,19 @@ A Claude setup token has a provisional fingerprint local to this server. Never p
 a login key to linked servers. Restore neither permission to spend nor a positive balance
 from cached telemetry. Overage events describe usage and cannot authorize payment.
 
+Only declare `refillKind: "renew"` when a fixed period restores the full allowance. A rolling
+meter, an unknown bucket or a spend cap can have a reset time without that guarantee. Auto
+uses the declaration for pacing. Admission still checks current permission and actual limits.
+
+Rank eligible profiles by the pools they charge. Two models on the same instance can have
+independent limits. When per-turn costs are unknown, compare remaining percentages after
+outstanding work. These estimates cannot prove that a workflow seat is funded. Only accepted
+workflows reserve turns. A possible later review can influence a choice within a tier.
+
+Only committed Auto decisions affect recency. A manual turn can inform cost estimates when
+the same login and selection can be verified for that attempt. Leave older turns without this
+evidence unattributed. See the [offline replay report](../operations/release.md#auto-routing-report).
+
 ## Process and account isolation
 
 Accounts of one provider share MCP server configuration but never MCP sign-ins. OAuth servers

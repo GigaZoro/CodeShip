@@ -15,15 +15,18 @@ import * as HostProcess from "@t3tools/shared/HostProcess";
 import { isWindowsHost } from "@t3tools/shared/testing/hostPlatform";
 import { SpawnExecutableResolution } from "@t3tools/shared/shell";
 import { mergeUsage } from "@t3tools/shared/usageMerge";
+import { usageScanSettings } from "@t3tools/shared/usageScanSettings";
 import { EnvironmentId } from "@t3tools/contracts/baseSchemas";
 import {
   ProviderDriverKind,
   type ProviderInstanceConfig,
   ProviderInstanceId,
 } from "@t3tools/contracts/providerInstance";
+import { DEFAULT_SERVER_SETTINGS } from "@t3tools/contracts/settings";
 import {
   USAGE_CONTRACT_VERSION,
   UsageDay,
+  type UsageBucket,
   type UsageSource,
   type UsageSummary,
   type UsageSummaryInput,
@@ -60,6 +63,7 @@ import * as BackgroundPolicy from "../background/BackgroundPolicy.ts";
 import * as AntigravityUsage from "../provider/Drivers/AntigravityUsage.ts";
 import { resolveAntigravityInstanceDirectories } from "../provider/antigravityAuthSupport.ts";
 import * as ProviderHostLive from "../provider/ProviderHostLive.ts";
+import { BUILT_IN_USAGE_DRIVERS } from "../provider/builtInDrivers.ts";
 import { totalTokens, type UsageRecord } from "@t3tools/provider-core/server/usage";
 import * as ApiCreditBalance from "../provider/ApiCreditBalance.ts";
 import * as UsageService from "./UsageService.ts";
@@ -68,8 +72,9 @@ import * as MuseSdk from "../../../../packages/provider-muse/src/server/sdk.ts";
 import { MuseUsageHome } from "@t3tools/provider-muse/server";
 import {
   isLegacyScanCacheFileName,
-  LEGACY_SCAN_CACHE_DIRECTORY_NAMES,
   isScanCacheInput,
+  packedRecordDecodes,
+  PREVIOUS_SCAN_CACHE_DIRECTORY_NAME,
   SCAN_CACHE_DIRECTORY_NAME,
   SCAN_CACHE_PIECE_CHARS,
   scanCacheDocumentPieces,
@@ -77,7 +82,8 @@ import {
   USAGE_SCAN_CACHE_VERSION,
   type ScanCache,
 } from "./usageScanCache.ts";
-import { isPathCallPending, STAT_CONCURRENCY } from "./usageTranscriptReader.ts";
+import { isPathCallPending, UNKNOWN_DEVICE_STALL_LIMIT } from "./usageFileCallGate.ts";
+import { STAT_CONCURRENCY } from "./usageTranscriptReader.ts";
 
 vi.mock("node:fs/promises", { spy: true });
 vi.mock("../../../../packages/provider-muse/src/server/sdk.ts", async (importOriginal) => {
@@ -564,6 +570,82 @@ const outputTokensAfterRestart = Effect.scoped(
   }),
 );
 
+/**
+ * Holds native calls on a volume once it hangs, until `recover`: each call `hangs` picks waits,
+ * and the others answer. Records the calls that started while one was held.
+ */
+function volumeHang(isOnVolume: (target: string) => boolean, hangs: (method: string) => boolean) {
+  const release = Promise.withResolvers<void>();
+  const returned = Promise.withResolvers<void>();
+  const heldCalls: string[] = [];
+  const startedWhileHeld: string[] = [];
+  const waiters: Array<{ readonly count: number; readonly resolve: () => void }> = [];
+  let hung = false;
+  let held = 0;
+  const enter = async (method: string, target: unknown) => {
+    if (!hung || typeof target !== "string" || !isOnVolume(target)) return false;
+    const call = `${method} ${target}`;
+    if (held > 0) startedWhileHeld.push(call);
+    if (!hangs(method)) return false;
+    heldCalls.push(call);
+    held += 1;
+    for (const waiter of waiters) if (heldCalls.length >= waiter.count) waiter.resolve();
+    await release.promise;
+    return true;
+  };
+  const leave = (wasHeld: boolean) => {
+    if (wasHeld && --held === 0) returned.resolve();
+  };
+  const call = async <A>(method: string, target: unknown, run: () => Promise<A>) => {
+    const wasHeld = await enter(method, target);
+    try {
+      return await run();
+    } finally {
+      leave(wasHeld);
+    }
+  };
+  const callEffect = <A, E>(method: string, target: string, run: Effect.Effect<A, E>) =>
+    Effect.promise(() => enter(method, target)).pipe(
+      Effect.flatMap((wasHeld) => run.pipe(Effect.ensuring(Effect.sync(() => leave(wasHeld))))),
+    );
+  return {
+    heldCalls,
+    startedWhileHeld,
+    hang: () => {
+      hung = true;
+    },
+    untilHeld: (count: number) =>
+      heldCalls.length >= count
+        ? Promise.resolve()
+        : new Promise<void>((resolve) => waiters.push({ count, resolve })),
+    /** Lets held calls return, waits until they have, and stops holding calls. */
+    recover: async () => {
+      release.resolve();
+      if (held > 0) await returned.promise;
+      hung = false;
+    },
+    spyOnNodeFs: (actual: typeof NodeFSP) => {
+      const spies = [
+        vi
+          .spyOn(NodeFSP, "stat")
+          .mockImplementation((...args) => call("stat", args[0], () => actual.stat(...args))),
+        vi
+          .spyOn(NodeFSP, "readdir")
+          .mockImplementation((...args) => call("readdir", args[0], () => actual.readdir(...args))),
+        vi
+          .spyOn(NodeFSP, "open")
+          .mockImplementation((...args) => call("open", args[0], () => actual.open(...args))),
+      ];
+      return { [Symbol.dispose]: () => spies.forEach((spy) => spy.mockRestore()) };
+    },
+    fileSystem: (fs: FileSystem.FileSystem) => ({
+      ...fs,
+      realPath: (target: string) => callEffect("realPath", target, fs.realPath(target)),
+      exists: (target: string) => callEffect("exists", target, fs.exists(target)),
+    }),
+  };
+}
+
 const encodeSnapshot = (rows: ScanCache, extra: Readonly<Record<string, unknown>> = {}) =>
   [...scanCacheDocumentPieces(rows, extra)].join("");
 
@@ -578,6 +660,20 @@ const seedSnapshot = (stateDir: string, contents: string) =>
     const file = NodePath.join(dir, `00000000-0000-4000-8000-000000000000-${seededSnapshots}.json`);
     yield* fs.writeFileString(file, contents);
     return file;
+  });
+
+/** Leaves the temporary of a save whose writer died over a day ago, as a crash mid-save does. */
+const leaveAbandonedSave = (stateDir: string) =>
+  Effect.promise(async () => {
+    const temporary = NodePath.join(
+      storeDirOf(stateDir),
+      "00000000-0000-4000-8000-00000000dead-1.json.tmp",
+    );
+    const pastADay = CURSOR_NOW / 1000 - 25 * 60 * 60;
+    await NodeFSP.mkdir(NodePath.dirname(temporary), { recursive: true });
+    await NodeFSP.writeFile(temporary, "{");
+    await NodeFSP.utimes(temporary, pastADay, pastADay);
+    return temporary;
   });
 
 /** Collects log lines; `of` returns the fields logged with one message at one level. */
@@ -5103,7 +5199,7 @@ describe("UsageService", () => {
           assert.strictEqual(totalOutputTokens(yield* first.readSummary(WINDOW)), 5);
           yield* first.awaitPersisted;
           const snapshot = yield* onlySnapshot(stateDir);
-          const legacyDir = NodePath.join(stateDir, LEGACY_SCAN_CACHE_DIRECTORY_NAMES[0]);
+          const legacyDir = NodePath.join(stateDir, PREVIOUS_SCAN_CACHE_DIRECTORY_NAME);
           const legacyFile = NodePath.join(legacyDir, NodePath.basename(snapshot.path));
           yield* Effect.promise(async () => {
             await NodeFSP.mkdir(legacyDir, { recursive: true });
@@ -5615,6 +5711,80 @@ describe("UsageService", () => {
         );
       }).pipe(Effect.scoped, Effect.provide(TestClock.layer())),
   );
+  it.live(
+    "a shutdown whose save hangs on the store finishes at its limit and logs what it lost",
+    () =>
+      Effect.gen(function* () {
+        const { transcript, settings, home } = yield* setup;
+        yield* TestClock.setTime(CURSOR_NOW);
+        yield* Effect.promise(() => NodeFSP.writeFile(transcript, claudeLine(1, 5)));
+        const logs = captureLogs();
+        yield* Effect.gen(function* () {
+          const fs = yield* FileSystem.FileSystem;
+          const { stateDir } = yield* ServerConfig.ServerConfig;
+          const storeDir = storeDirOf(stateDir);
+          let storeHung = false;
+          let hangs = 0;
+          const scanSaveHung = yield* Deferred.make<void>();
+          const shutdownSaveHung = yield* Deferred.make<void>();
+          const shutdown = yield* Effect.gen(function* () {
+            const service = yield* UsageService.make.pipe(
+              Effect.provideService(FileSystem.FileSystem, {
+                ...fs,
+                readDirectory: (directory, options) =>
+                  Effect.suspend(() => {
+                    if (!storeHung || directory !== storeDir) {
+                      return fs.readDirectory(directory, options);
+                    }
+                    hangs += 1;
+                    if (hangs === 1) {
+                      return Deferred.succeed(scanSaveHung, undefined).pipe(
+                        Effect.andThen(Effect.never),
+                      );
+                    }
+                    // A dead disk ignores interruption too, so shutdown must not wait for the save to stop.
+                    return Deferred.succeed(shutdownSaveHung, undefined).pipe(
+                      Effect.andThen(Effect.uninterruptible(Effect.never)),
+                    );
+                  }),
+              }),
+            );
+            yield* service.readSummary(WINDOW);
+            yield* service.awaitPersisted;
+
+            storeHung = true;
+            yield* fs.writeFileString(transcript, claudeLine(1, 5) + claudeLine(2, 7));
+            yield* TestClock.adjust("5 seconds");
+            assert.strictEqual(totalOutputTokens(yield* service.readSummary(WINDOW)), 12);
+            // The scan's own save hangs first, so the next hung list is the shutdown's.
+            yield* Deferred.await(scanSaveHung);
+          }).pipe(Effect.scoped, Effect.forkChild);
+
+          yield* Deferred.await(shutdownSaveHung);
+          yield* TestClock.adjust("10 seconds");
+          yield* Fiber.join(shutdown);
+
+          assert.deepStrictEqual(
+            {
+              hangs,
+              timedOut: logs.of(
+                "Error",
+                "Saving transcript usage at shutdown did not finish in time",
+              ),
+              failed: logs.of("Error", "Could not finish saving transcript usage at shutdown"),
+            },
+            { hangs: 2, timedOut: [{ path: storeDir, unsavedRows: 1 }], failed: [] },
+          );
+        }).pipe(
+          Effect.provide(
+            Layer.mergeAll(
+              layerService({ prefix: "usage-cache-shutdown-hung", home, settings }),
+              logs.layer,
+            ),
+          ),
+        );
+      }).pipe(Effect.scoped, Effect.provide(TestClock.layer())),
+  );
   it.live("keeps a damaged older cache as a reported gap until it is removed", () =>
     Effect.gen(function* () {
       const { transcript, settings, home } = yield* setup;
@@ -5713,6 +5883,224 @@ describe("UsageService", () => {
         assert.strictEqual(totalOutputTokens(yield* restarted.readSummary(WINDOW)), 5);
       }).pipe(
         Effect.provide(layerService({ prefix: "usage-cache-concurrent-start", home, settings })),
+      );
+    }).pipe(Effect.scoped),
+  );
+  it.effect("removes the temporary a dead writer's save left and keeps a live peer's", () =>
+    Effect.gen(function* () {
+      yield* TestClock.setTime(CURSOR_NOW);
+      const { transcript, settings, home } = yield* setup;
+      yield* writeTranscriptAtCursorNow(transcript, 5);
+      yield* Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const { stateDir } = yield* ServerConfig.ServerConfig;
+        /** A service whose snapshot publishes wait for `release`, reporting the first to `publishing`. */
+        const pausingPublishes = Effect.fnUntraced(function* (
+          publishing: Deferred.Deferred<string>,
+          release: Deferred.Deferred<void>,
+        ) {
+          const service = yield* UsageService.make.pipe(
+            Effect.provideService(FileSystem.FileSystem, {
+              ...fs,
+              rename: (from, to) =>
+                isSnapshotPublish(stateDir, from, to)
+                  ? Deferred.succeed(publishing, from).pipe(
+                      Effect.andThen(Deferred.await(release)),
+                      Effect.andThen(fs.rename(from, to)),
+                    )
+                  : fs.rename(from, to),
+            }),
+          );
+          // After the service's own finalizer, so it runs first: its final save waits for it.
+          yield* Effect.addFinalizer(() => Deferred.succeed(release, undefined));
+          return service;
+        });
+        const publishing = yield* Deferred.make<string>();
+        const release = yield* Deferred.make<void>();
+        const writer = yield* pausingPublishes(publishing, release);
+        yield* writer.readSummary(WINDOW);
+        const live = yield* Deferred.await(publishing);
+        const deadWriter = "00000000-0000-4000-8000-00000000dead";
+        // The same save from a writer that died before publishing it, and the folders v11 saves
+        // wrote through, named before and after the shared atomic writer took its own prefix.
+        const dead = NodePath.join(
+          NodePath.dirname(live),
+          NodePath.basename(live).replace(/^[0-9a-f-]{36}/, deadWriter),
+        );
+        const deadFolders = [`${deadWriter}-1.json.Xq3fZ9`, "t3-write-Xq3fZ9"].map((name) =>
+          NodePath.join(stateDir, PREVIOUS_SCAN_CACHE_DIRECTORY_NAME, name),
+        );
+        const hourSeconds = 60 * 60;
+        const pastADay = CURSOR_NOW / 1000 - 25 * hourSeconds;
+        const underADay = CURSOR_NOW / 1000 - 23 * hourSeconds;
+        yield* Effect.promise(async () => {
+          await NodeFSP.copyFile(live, dead);
+          await NodeFSP.utimes(dead, pastADay, pastADay);
+          for (const folder of deadFolders) {
+            await NodeFSP.mkdir(folder, { recursive: true });
+            await NodeFSP.writeFile(NodePath.join(folder, "contents.tmp"), "{");
+            await NodeFSP.utimes(folder, pastADay, pastADay);
+          }
+          // A live writer paused nearly a day between pieces still owns its save.
+          await NodeFSP.utimes(live, underADay, underADay);
+        });
+
+        const peerPublishing = yield* Deferred.make<string>();
+        const peerRelease = yield* Deferred.make<void>();
+        const peer = yield* pausingPublishes(peerPublishing, peerRelease);
+        const exist = (files: readonly string[]) =>
+          Effect.forEach(files, (file) => fs.exists(file));
+        assert.strictEqual(totalOutputTokens(yield* peer.readSummary(WINDOW)), 5);
+        yield* Deferred.await(peerPublishing);
+        // Neither the load nor the save itself removes anything before the save is published.
+        assert.deepStrictEqual(yield* exist([dead, ...deadFolders]), [true, true, true]);
+        yield* Deferred.succeed(peerRelease, undefined);
+        yield* peer.awaitPersisted;
+        assert.deepStrictEqual(yield* exist([dead, ...deadFolders, live]), [
+          false,
+          false,
+          false,
+          true,
+        ]);
+
+        yield* Deferred.succeed(release, undefined);
+        yield* writer.awaitPersisted;
+        assert.isTrue(yield* fs.exists(live.slice(0, -".tmp".length)));
+      }).pipe(
+        Effect.provide(layerService({ prefix: "usage-cache-abandoned-saves", home, settings })),
+      );
+    }),
+  );
+  it.effect("leaves unfinished saves to a later persist when it saves at shutdown", () =>
+    Effect.gen(function* () {
+      yield* TestClock.setTime(CURSOR_NOW);
+      const { transcript, settings, home } = yield* setup;
+      yield* writeTranscriptAtCursorNow(transcript, 5);
+      yield* Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const { stateDir } = yield* ServerConfig.ServerConfig;
+        const dead = yield* leaveAbandonedSave(stateDir);
+        yield* Effect.scoped(UsageService.make);
+        assert.isTrue(yield* fs.exists(dead));
+      }).pipe(
+        Effect.provide(
+          layerService({ prefix: "usage-cache-shutdown-keeps-saves", home, settings }),
+        ),
+      );
+    }),
+  );
+  it.effect("warns once about an unfinished save it cannot remove", () =>
+    Effect.gen(function* () {
+      yield* TestClock.setTime(CURSOR_NOW);
+      const { transcript, settings, home } = yield* setup;
+      yield* writeTranscriptAtCursorNow(transcript, 5);
+      const logs = captureLogs();
+      yield* Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const { stateDir } = yield* ServerConfig.ServerConfig;
+        const dead = yield* leaveAbandonedSave(stateDir);
+        let removals = 0;
+        const service = yield* UsageService.make.pipe(
+          Effect.provideService(FileSystem.FileSystem, {
+            ...fs,
+            remove: (file, options) =>
+              file === dead
+                ? Effect.sync(() => (removals += 1)).pipe(
+                    Effect.andThen(Effect.fail(PERMISSION_DENIED("remove"))),
+                  )
+                : fs.remove(file, options),
+          }),
+        );
+        for (const _ of [1, 2]) {
+          yield* service.readSummary(WINDOW);
+          yield* service.awaitPersisted;
+          yield* TestClock.adjust("1 minute");
+        }
+        assert.strictEqual(removals, 2);
+        const warnings = logs.of("Warn", "Could not remove an unfinished transcript usage save");
+        assert.lengthOf(warnings, 1);
+        assert.propertyVal(warnings[0], "path", dead);
+      }).pipe(
+        Effect.provide(
+          Layer.mergeAll(
+            layerService({ prefix: "usage-cache-unremovable-save", home, settings }),
+            logs.layer,
+          ),
+        ),
+      );
+    }),
+  );
+  it.live("retires an imported legacy cache after an interrupted import without reading it", () =>
+    Effect.gen(function* () {
+      const { transcript, settings, home } = yield* setup;
+      yield* Effect.promise(() => NodeFSP.writeFile(transcript, claudeLine(1, 5)));
+      yield* Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const { stateDir } = yield* ServerConfig.ServerConfig;
+        const archive = NodePath.join(stateDir, "usage-scan-cache-v10.json");
+        const isClaim = (file: string) => NodePath.basename(file).startsWith("legacy-");
+        const seed = yield* UsageService.make;
+        yield* seed.readSummary(WINDOW);
+        yield* seed.awaitPersisted;
+        const { path: snapshot, document: saved } = yield* onlySnapshot(stateDir);
+        yield* fs.writeFileString(archive, encodeUnknownJsonString({ ...saved, version: 10 }));
+        yield* fs.remove(snapshot);
+        yield* fs.remove(transcript);
+
+        // The import's full save lands; the process stops before the claimed archive is deleted.
+        const interrupted = yield* UsageService.make.pipe(
+          Effect.provideService(FileSystem.FileSystem, {
+            ...fs,
+            remove: (file, options) =>
+              isClaim(file) ? Effect.fail(PERMISSION_DENIED("remove")) : fs.remove(file, options),
+          }),
+        );
+        assert.strictEqual(totalOutputTokens(yield* interrupted.readSummary(WINDOW)), 5);
+        yield* interrupted.awaitPersisted;
+        const [claim] = (yield* readStore(stateDir)).filter(({ name }) => isClaim(name));
+        assert.isDefined(claim);
+
+        const claimReads: string[] = [];
+        const countingClaimReads = {
+          ...fs,
+          readFileString: (file: string, encoding?: string) =>
+            Effect.suspend(() => {
+              if (isClaim(file)) claimReads.push(NodePath.basename(file));
+              return fs.readFileString(file, encoding);
+            }),
+        };
+        const restarted = yield* UsageService.make.pipe(
+          Effect.provideService(FileSystem.FileSystem, countingClaimReads),
+        );
+        assert.strictEqual(totalOutputTokens(yield* restarted.readSummary(WINDOW)), 5);
+        yield* restarted.awaitPersisted;
+        assert.deepStrictEqual(claimReads, []);
+        assert.isFalse(yield* fs.exists(claim!.path));
+
+        // An older build that writes the same name again leaves a new archive under a new claim.
+        const sibling = NodePath.join(NodePath.dirname(transcript), "old-build.jsonl");
+        const { nr: _reparse, ...entry } = saved.files[transcript]!;
+        const records = entry.r.map((record) => [...record]);
+        records[0]![6] = 7;
+        records[0]![8] = "other-event";
+        yield* fs.writeFileString(
+          archive,
+          encodeUnknownJsonString({
+            ...saved,
+            version: 10,
+            files: { [sibling]: { ...entry, r: records } },
+          }),
+        );
+        const updated = yield* UsageService.make.pipe(
+          Effect.provideService(FileSystem.FileSystem, countingClaimReads),
+        );
+        assert.strictEqual(totalOutputTokens(yield* updated.readSummary(WINDOW)), 12);
+        yield* updated.awaitPersisted;
+        assert.lengthOf(claimReads, 1);
+        assert.notStrictEqual(claimReads[0], claim!.name);
+        assert.isEmpty((yield* readStore(stateDir)).filter(({ name }) => isClaim(name)));
+      }).pipe(
+        Effect.provide(layerService({ prefix: "usage-cache-interrupted-import", home, settings })),
       );
     }).pipe(Effect.scoped),
   );
@@ -6380,7 +6768,8 @@ describe("UsageService", () => {
           yield* TestClock.adjust("93 days");
           if (scenario === "does not finish") {
             const began = yield* Deferred.make<void>();
-            let hangs = true;
+            const release = yield* Deferred.make<void>();
+            const returned = yield* Deferred.make<void>();
             let checks = 0;
             const service = yield* UsageService.make.pipe(
               Effect.provideService(FileSystem.FileSystem, {
@@ -6390,9 +6779,13 @@ describe("UsageService", () => {
                     ? fs.exists(path)
                     : Effect.suspend(() => {
                         checks += 1;
-                        return hangs
-                          ? Deferred.succeed(began, undefined).pipe(Effect.andThen(Effect.never))
-                          : fs.exists(path);
+                        return checks > 1
+                          ? fs.exists(path)
+                          : Deferred.succeed(began, undefined).pipe(
+                              Effect.andThen(Deferred.await(release)),
+                              Effect.andThen(fs.exists(path)),
+                              Effect.ensuring(Deferred.succeed(returned, undefined)),
+                            );
                       }),
               }),
             );
@@ -6402,13 +6795,19 @@ describe("UsageService", () => {
             assert.strictEqual(totalOutputTokens(yield* Fiber.join(answer)), 0);
             yield* service.awaitPersisted;
             assert.deepStrictEqual(yield* storedFileKeys(stateDir), [transcript]);
-            hangs = false;
             // The backoff runs on time awake, so a wall clock stepped back does not stretch it.
             yield* TestClock.setTime((yield* Clock.currentTimeMillis) - 6 * HOUR_MS);
             yield* TestClock.adjust("59 minutes");
             assert.strictEqual(totalOutputTokens(yield* service.readSummary(WINDOW)), 0);
             assert.strictEqual(checks, 1);
+            // Past the backoff the first check has still not returned: no second check starts on
+            // its path, and the file is not taken as gone.
             yield* TestClock.adjust("1 minute");
+            assert.strictEqual(totalOutputTokens(yield* service.readSummary(WINDOW)), 0);
+            assert.strictEqual(checks, 1);
+            yield* Deferred.succeed(release, undefined);
+            yield* Deferred.await(returned);
+            yield* TestClock.adjust("1 hour");
             assert.strictEqual(totalOutputTokens(yield* service.readSummary(WINDOW)), 5);
             assert.strictEqual(checks, 2);
             yield* service.awaitPersisted;
@@ -6427,7 +6826,7 @@ describe("UsageService", () => {
       }).pipe(Effect.scoped, Effect.provide(TestClock.layer())),
   );
   it.live(
-    "answers at the check time limit when more expired files hang than are checked at once",
+    "starts one existence check on a volume whose expired files all hang, and answers at the time limit",
     () =>
       Effect.gen(function* () {
         const { transcript, settings, home } = yield* setup;
@@ -6459,9 +6858,11 @@ describe("UsageService", () => {
           assert.strictEqual(yield* outputTokensAfterRestart, 5 * transcripts.length);
           denied = true;
           yield* TestClock.adjust("93 days");
-          const allBegan = yield* Deferred.make<void>();
+          const began = yield* Deferred.make<void>();
+          const release = yield* Deferred.make<void>();
+          const returned = yield* Deferred.make<void>();
           const checked: string[] = [];
-          let hangs = true;
+          let held = 0;
           const service = yield* UsageService.make.pipe(
             Effect.provideService(FileSystem.FileSystem, {
               ...fs,
@@ -6469,26 +6870,37 @@ describe("UsageService", () => {
                 transcripts.includes(path)
                   ? Effect.suspend(() => {
                       checked.push(path);
-                      if (!hangs) return fs.exists(path);
-                      return (
-                        checked.length === STAT_CONCURRENCY
-                          ? Deferred.succeed(allBegan, undefined)
-                          : Effect.void
-                      ).pipe(Effect.andThen(Effect.never));
+                      held += 1;
+                      return Deferred.succeed(began, undefined).pipe(
+                        Effect.andThen(Deferred.await(release)),
+                        Effect.andThen(fs.exists(path)),
+                        Effect.ensuring(
+                          Effect.suspend(() =>
+                            --held === 0 ? Deferred.succeed(returned, undefined) : Effect.void,
+                          ),
+                        ),
+                      );
                     })
                   : fs.exists(path),
             }),
           );
           const answer = yield* service.readSummary(WINDOW).pipe(Effect.forkChild);
-          yield* Deferred.await(allBegan);
+          yield* Deferred.await(began);
           yield* TestClock.adjust("5 seconds");
           assert.strictEqual(totalOutputTokens(yield* Fiber.join(answer)), 0);
-          assert.lengthOf(checked, STAT_CONCURRENCY);
-          const unreached = transcripts.filter((file) => !checked.includes(file));
-          hangs = false;
+          assert.lengthOf(checked, 1);
+          // While that check has not returned, a scan starts no call on its volume and answers.
           yield* TestClock.adjust("1 minute");
           assert.strictEqual(totalOutputTokens(yield* service.readSummary(WINDOW)), 0);
-          assert.deepStrictEqual(checked.slice(STAT_CONCURRENCY), unreached);
+          assert.lengthOf(checked, 1);
+          yield* Deferred.succeed(release, undefined);
+          yield* Deferred.await(returned);
+          yield* TestClock.adjust("1 hour");
+          assert.strictEqual(totalOutputTokens(yield* service.readSummary(WINDOW)), 0);
+          assert.deepStrictEqual(
+            { checks: checked.length, files: new Set(checked).size },
+            { checks: transcripts.length + 1, files: transcripts.length },
+          );
         }).pipe(Effect.provide(layerService({ prefix: "usage-hung-checks", home, settings })));
       }).pipe(Effect.scoped, Effect.provide(TestClock.layer())),
   );
@@ -6972,6 +7384,275 @@ describe("UsageService", () => {
         assert.strictEqual(yield* outputTokensAfterRestart, 107);
       }).pipe(Effect.provide(layerService({ prefix: "usage-cache-delta", home, settings })));
     }).pipe(Effect.scoped, Effect.provide(TestClock.layer())),
+  );
+  it.live("decodes only the idle rows a request reaches, with unchanged usage", () =>
+    Effect.gen(function* () {
+      const { transcript, settings, home } = yield* setup;
+      yield* TestClock.setTime(CURSOR_NOW);
+      const OLD = "2026-06-01T10:00:00Z";
+      const write = (file: string, lines: readonly string[], modified: string) =>
+        Effect.promise(async () => {
+          await NodeFSP.mkdir(NodePath.dirname(file), { recursive: true });
+          await NodeFSP.writeFile(file, lines.join(""));
+          await NodeFSP.utimes(file, Date.parse(modified) / 1000, Date.parse(modified) / 1000);
+        });
+      const old = (id: number, outputTokens: number) =>
+        claudeLine(id, outputTokens, "claude-fable-5", "session-1", OLD);
+      const codexLine = (input: number, total: number) =>
+        `${JSON.stringify({
+          type: "event_msg",
+          timestamp: OLD,
+          payload: {
+            type: "token_count",
+            info: {
+              last_token_usage: { input_tokens: input, output_tokens: 1 },
+              total_token_usage: { input_tokens: total, output_tokens: total / 10 },
+            },
+          },
+        })}\n`;
+      const dir = NodePath.dirname(transcript);
+      // Every row holds enough records to pack. The message both old transcripts hold is counted
+      // once, and the jump in Codex totals is malformed.
+      yield* write(
+        NodePath.join(dir, "old-a.jsonl"),
+        [old(1, 3), old(2, 5), old(4, 1), old(5, 1)],
+        OLD,
+      );
+      yield* write(
+        NodePath.join(dir, "old-b.jsonl"),
+        [old(2, 5), old(3, 7), old(6, 1), old(7, 1)],
+        OLD,
+      );
+      yield* write(
+        NodePath.join(home, "codex", "sessions", "rollout.jsonl"),
+        [
+          `${JSON.stringify({ type: "turn_context", payload: { model: "gpt-6-astra" } })}\n`,
+          codexLine(10, 10),
+          codexLine(10, 20),
+          codexLine(10, 30),
+          codexLine(10, 40),
+          codexLine(10, 70),
+        ],
+        OLD,
+      );
+      yield* write(
+        transcript,
+        [claudeLine(10, 11), claudeLine(11, 1), claudeLine(12, 1), claudeLine(13, 1)],
+        "2026-08-01T10:00:00Z",
+      );
+      const wide: UsageSummaryInput = { ...WINDOW, sinceDay: UsageDay.make("2026-05-20") };
+      yield* Effect.gen(function* () {
+        const service = yield* UsageService.make;
+        const read = (input: UsageSummaryInput) =>
+          Effect.map(service.readSummary(input), ({ buckets, sources }) => ({ buckets, sources }));
+        yield* read(wide);
+        yield* service.awaitPersisted;
+        const wideUsage = yield* read(wide);
+        const narrowUsage = yield* read(WINDOW);
+        const claudeOutput = ({ buckets }: { readonly buckets: readonly UsageBucket[] }) =>
+          totalOutputTokens({ buckets: buckets.filter((bucket) => bucket.provider === "claude") });
+        assert.strictEqual(claudeOutput(wideUsage), 33);
+        assert.strictEqual(claudeOutput(narrowUsage), 14);
+        assert.strictEqual(
+          wideUsage.sources.find((s) => s.fingerprint.provider === "codex")?.malformedRecords,
+          1,
+        );
+
+        // A pass waits for the saves these reads started. The first pass finds every row just read;
+        // the second packs them all.
+        yield* service.awaitPersisted;
+        yield* TestClock.adjust("21 minutes");
+        const decodesBefore = packedRecordDecodes();
+        assert.deepStrictEqual(yield* read(WINDOW), narrowUsage);
+        assert.strictEqual(packedRecordDecodes() - decodesBefore, 1);
+        assert.deepStrictEqual(yield* read(wide), wideUsage);
+        assert.strictEqual(packedRecordDecodes() - decodesBefore, 4);
+        yield* read(wide);
+        assert.strictEqual(packedRecordDecodes() - decodesBefore, 4);
+      }).pipe(Effect.provide(layerService({ prefix: "usage-packed-rows", home, settings })));
+    }).pipe(Effect.scoped, Effect.provide(TestClock.layer())),
+  );
+  it.live("saves only the grown row after idle rows were packed", () =>
+    Effect.gen(function* () {
+      const { transcript, settings, home } = yield* setup;
+      yield* TestClock.setTime(CURSOR_NOW);
+      const transcripts = Array.from({ length: 5 }, (_, index) =>
+        NodePath.join(NodePath.dirname(transcript), `session-${index}.jsonl`),
+      );
+      yield* Effect.forEach(
+        transcripts,
+        (file, index) =>
+          Effect.promise(() =>
+            NodeFSP.writeFile(
+              file,
+              // Four records, the fewest a pass packs.
+              [1, 2, 3, 4].map((line) => claudeLine(index * 10 + line, 5)).join(""),
+            ),
+          ),
+        { discard: true },
+      );
+      yield* Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const { stateDir } = yield* ServerConfig.ServerConfig;
+        const service = yield* UsageService.make;
+        yield* service.readSummary(WINDOW);
+        yield* service.awaitPersisted;
+        const full = yield* onlySnapshot(stateDir);
+        yield* TestClock.adjust("21 minutes");
+
+        yield* Effect.promise(() => NodeFSP.appendFile(transcripts[1]!, claudeLine(100, 7)));
+        const decodesBefore = packedRecordDecodes();
+        assert.strictEqual(totalOutputTokens(yield* service.readSummary(WINDOW)), 107);
+        // Every row was packed; the grown one extends its saved records with the appended line.
+        assert.strictEqual(packedRecordDecodes() - decodesBefore, 5);
+        yield* service.awaitPersisted;
+        const saved = yield* newestSnapshot(stateDir);
+        assert.notStrictEqual(saved.path, full.path);
+        assert.deepStrictEqual(Object.keys(saved.document.files), [transcripts[1]]);
+        yield* Effect.forEach(transcripts, (file) => fs.remove(file), { discard: true });
+        assert.strictEqual(yield* outputTokensAfterRestart, 107);
+      }).pipe(Effect.provide(layerService({ prefix: "usage-packed-delta", home, settings })));
+    }).pipe(Effect.scoped, Effect.provide(TestClock.layer())),
+  );
+  it.live("waits a whole idle interval before packing a row a summary corrected", () =>
+    Effect.gen(function* () {
+      const { settings, home } = yield* setup;
+      yield* TestClock.setTime(CURSOR_NOW);
+      const sessions = NodePath.join(home, "codex", "sessions");
+      yield* Effect.promise(async () => {
+        await NodeFSP.mkdir(sessions, { recursive: true });
+        await NodeFSP.writeFile(
+          NodePath.join(sessions, "run.jsonl"),
+          [
+            { type: "session_meta", payload: { id: "session", model_provider: "openai" } },
+            { type: "turn_context", payload: { model: "gpt-6-astra", turn_id: "turn" } },
+            ...[1, 2, 3, 4].map((outputTokens) => ({
+              type: "event_msg",
+              timestamp: `2026-08-01T10:0${outputTokens}:00Z`,
+              payload: {
+                type: "token_count",
+                info: { last_token_usage: { input_tokens: 0, output_tokens: outputTokens } },
+              },
+            })),
+          ]
+            .map((record) => encodeUnknownJsonString(record))
+            .join("\n") + "\n",
+        );
+      });
+      yield* Effect.gen(function* () {
+        let tiersKnown = false;
+        const service = yield* UsageService.make.pipe(
+          Effect.provideService(CodexUsageHistory.CodexUsageHistory, {
+            resolve: (requests) =>
+              Effect.succeed(
+                new Map(tiersKnown ? requests.map((request) => [request, "fast"] as const) : []),
+              ),
+          }),
+        );
+        const readCodex = Effect.map(service.readSummary(WINDOW), totalOutputTokens);
+        const decodesOfRead = Effect.gen(function* () {
+          const before = packedRecordDecodes();
+          assert.strictEqual(yield* readCodex, 10);
+          return packedRecordDecodes() - before;
+        });
+        yield* readCodex;
+        yield* service.awaitPersisted;
+        // The pass at 10 minutes finds the row while its tier is unresolved.
+        yield* TestClock.adjust("11 minutes");
+        tiersKnown = true;
+        yield* readCodex;
+        yield* service.awaitPersisted;
+
+        // The pass at 20 minutes finds the row the resolved tier replaced for the first time.
+        yield* TestClock.adjust("10 minutes");
+        assert.strictEqual(yield* decodesOfRead, 0);
+        yield* service.awaitPersisted;
+        // The pass at 30 minutes finds the row read since; the one at 40 packs it.
+        yield* TestClock.adjust("20 minutes");
+        assert.strictEqual(yield* decodesOfRead, 1);
+      }).pipe(Effect.provide(layerService({ prefix: "usage-packed-corrected", home, settings })));
+    }).pipe(Effect.scoped, Effect.provide(TestClock.layer())),
+  );
+  it.live.each(["cache hit", "failed read"] as const)(
+    "keeps the records a request read on a %s through a pass that runs before its summary",
+    (readKind) =>
+      Effect.gen(function* () {
+        const { transcript, settings, home } = yield* setup;
+        yield* TestClock.setTime(CURSOR_NOW);
+        const codexSessions = NodePath.join(home, "codex", "sessions");
+        yield* Effect.promise(async () => {
+          await NodeFSP.mkdir(codexSessions, { recursive: true });
+          await NodeFSP.writeFile(
+            transcript,
+            [1, 2, 3, 4].map((line) => claudeLine(line, 5)).join(""),
+          );
+        });
+        const actual = yield* Effect.promise(() =>
+          vi.importActual<typeof NodeFSP>("node:fs/promises"),
+        );
+        let deniedRead: string | undefined;
+        using _open = vi.spyOn(NodeFSP, "open").mockImplementation(async (...args) => {
+          if (args[0] === deniedRead) {
+            throw Object.assign(new Error("permission denied"), { code: "EACCES" });
+          }
+          return actual.open(...args);
+        });
+        yield* Effect.gen(function* () {
+          const fs = yield* FileSystem.FileSystem;
+          let gate:
+            | {
+                readonly entered: Deferred.Deferred<void>;
+                readonly release: Deferred.Deferred<void>;
+              }
+            | undefined;
+          // Codex transcripts are scanned after Claude's, so this holds a request between them.
+          const service = yield* UsageService.make.pipe(
+            Effect.provideService(FileSystem.FileSystem, {
+              ...fs,
+              exists: (file) => {
+                const held = gate;
+                if (held === undefined || file !== codexSessions) return fs.exists(file);
+                gate = undefined;
+                return Deferred.succeed(held.entered, undefined).pipe(
+                  Effect.andThen(Deferred.await(held.release)),
+                  Effect.andThen(fs.exists(file)),
+                );
+              },
+            }),
+          );
+          yield* service.readSummary(WINDOW);
+          yield* service.awaitPersisted;
+          // The pass at 10 minutes finds the row; the one at 20 packs it. The request starts a
+          // second before the pass at 30, so it waits inside its own deadline.
+          yield* TestClock.adjust("1799 seconds");
+          if (readKind === "failed read") {
+            // A grown transcript misses the cache, and its failed read falls back to the cached row.
+            yield* Effect.promise(() => NodeFSP.appendFile(transcript, claudeLine(5, 7)));
+            deniedRead = transcript;
+          }
+
+          const held = {
+            entered: yield* Deferred.make<void>(),
+            release: yield* Deferred.make<void>(),
+          };
+          gate = held;
+          const decodesBefore = packedRecordDecodes();
+          const request = yield* service.readSummary(WINDOW).pipe(Effect.forkChild);
+          yield* Deferred.await(held.entered);
+          assert.strictEqual(packedRecordDecodes() - decodesBefore, 1);
+          // The pass at 30 minutes runs while the request waits to sum what it read.
+          yield* TestClock.adjust("2 seconds");
+          yield* Deferred.succeed(held.release, undefined);
+          const answered = yield* Fiber.join(request);
+          assert.deepStrictEqual(
+            { tokens: totalOutputTokens(answered), partialReason: answered.partialReason },
+            { tokens: 20, partialReason: undefined },
+          );
+          assert.strictEqual(totalOutputTokens(yield* service.readSummary(WINDOW)), 20);
+          assert.strictEqual(totalOutputTokens(yield* service.readSummary(WINDOW)), 20);
+          assert.strictEqual(packedRecordDecodes() - decodesBefore, 1);
+        }).pipe(Effect.provide(layerService({ prefix: "usage-packed-in-flight", home, settings })));
+      }).pipe(Effect.scoped, Effect.provide(TestClock.layer())),
   );
   it.live("keeps two services that share a state directory to the rows each one saw change", () =>
     Effect.gen(function* () {
@@ -7722,12 +8403,19 @@ describe("UsageService", () => {
             const release = Promise.withResolvers<void>();
             const readSecond = Promise.withResolvers<void>();
             yield* Effect.addFinalizer(() => Effect.sync(() => release.resolve()));
+            // The open answers, so the volume reads the second copy while this read hangs.
             using _open = vi.spyOn(NodeFSP, "open").mockImplementation(async (...args) => {
-              if (args[0] === first) {
-                entered.resolve();
-                await release.promise;
-              }
-              return actual.open(...args);
+              const handle = await actual.open(...args);
+              if (args[0] !== first) return handle;
+              const stat = handle.stat.bind(handle);
+              Object.defineProperty(handle, "stat", {
+                value: async () => {
+                  entered.resolve();
+                  await release.promise;
+                  return stat();
+                },
+              });
+              return handle;
             });
             const original = yield* UsageService.make;
             const base = yield* Effect.tracer;
@@ -8587,6 +9275,165 @@ describe("UsageService", () => {
       );
     }).pipe(Effect.scoped, Effect.provide(TestClock.layer())),
   );
+  it.live.each(["realPath", "stat", "readdir", "open"] as const)(
+    "starts one call on a source volume whose %s hangs, and answers from saved usage and other volumes",
+    (hungMethod) =>
+      Effect.gen(function* () {
+        const { transcript, settings, home } = yield* setup;
+        yield* TestClock.setTime(CURSOR_NOW);
+        const claudeDir = NodePath.join(home, "claude", "projects");
+        yield* Effect.promise(async () => {
+          await NodeFSP.writeFile(transcript, claudeLine(1, 5));
+          const rollout = NodePath.join(home, "codex", "sessions", "rollout.jsonl");
+          await NodeFSP.mkdir(NodePath.dirname(rollout), { recursive: true });
+          await NodeFSP.writeFile(
+            rollout,
+            [
+              { type: "turn_context", payload: { model: "gpt-6-astra" } },
+              {
+                type: "event_msg",
+                timestamp: "2026-08-01T10:00:00Z",
+                payload: {
+                  type: "token_count",
+                  info: {
+                    last_token_usage: { input_tokens: 10, output_tokens: 7 },
+                    total_token_usage: { input_tokens: 10, output_tokens: 7 },
+                  },
+                },
+              },
+            ]
+              .map((line) => `${JSON.stringify(line)}\n`)
+              .join(""),
+          );
+        });
+        const actual = yield* Effect.promise(() =>
+          vi.importActual<typeof NodeFSP>("node:fs/promises"),
+        );
+        const volume = volumeHang(
+          (target) => target === claudeDir || target.startsWith(claudeDir + NodePath.sep),
+          (method) => method === hungMethod,
+        );
+        using _nodeFs = volume.spyOnNodeFs(actual);
+        yield* Effect.addFinalizer(() => Effect.promise(volume.recover));
+        yield* Effect.gen(function* () {
+          const fs = yield* FileSystem.FileSystem;
+          assert.strictEqual(yield* outputTokensAfterRestart, 12);
+          yield* Effect.promise(() =>
+            NodeFSP.writeFile(
+              NodePath.join(NodePath.dirname(transcript), "later.jsonl"),
+              claudeLine(2, 9, "claude-fable-5", "session-2"),
+            ),
+          );
+          volume.hang();
+          const service = yield* UsageService.make.pipe(
+            Effect.provideService(FileSystem.FileSystem, volume.fileSystem(fs)),
+          );
+          const stuck = yield* service.readSummary(WINDOW).pipe(Effect.result, Effect.forkChild);
+          yield* Effect.promise(() => volume.untilHeld(1));
+          yield* TestClock.adjust("299 seconds");
+          const atCutoff = yield* service
+            .readSummary({ ...WINDOW, awaitRefresh: true })
+            .pipe(Effect.result, Effect.forkChild);
+          yield* TestClock.adjust("1 second");
+          const stopped = yield* Fiber.join(atCutoff);
+          // A new service has no figures before its first scan finishes.
+          assert.strictEqual(stopped._tag === "Failure" && stopped.failure.reason, "scanPending");
+          yield* Fiber.join(stuck);
+
+          for (let scan = 0; scan < 2; scan++) {
+            yield* TestClock.adjust("5 seconds");
+            const answered = yield* service.readSummary(WINDOW);
+            assert.deepStrictEqual(
+              {
+                tokens: totalOutputTokens(answered),
+                partialReason: answered.partialReason,
+                status: claudeSource(answered)?.status,
+              },
+              { tokens: 12, partialReason: undefined, status: "failed" },
+            );
+          }
+          assert.deepStrictEqual(
+            { held: volume.heldCalls.length, startedWhileHeld: volume.startedWhileHeld },
+            { held: 1, startedWhileHeld: [] },
+          );
+
+          yield* Effect.promise(volume.recover);
+          yield* TestClock.adjust("5 seconds");
+          const healthy = yield* service.readSummary(WINDOW);
+          assert.deepStrictEqual(
+            { tokens: totalOutputTokens(healthy), status: claudeSource(healthy)?.status },
+            { tokens: 21, status: "ok" },
+          );
+        }).pipe(Effect.provide(layerService({ prefix: "usage-hung-volume", home, settings })));
+      }).pipe(Effect.scoped, Effect.provide(TestClock.layer())),
+  );
+  it.live(
+    "starts calls on at most the unknown-device limit of folders of a hung volume it never saw answer",
+    () =>
+      Effect.gen(function* () {
+        const { settings, home } = yield* setup;
+        yield* TestClock.setTime(CURSOR_NOW);
+        const roots = ["claude", "codex", "claude-b", "codex-b"].map((name) =>
+          NodePath.join(home, name),
+        );
+        const wideSettings = {
+          providerInstances: {
+            ...settings.providerInstances,
+            [ProviderInstanceId.make("claudeB")]: {
+              driver: ProviderDriverKind.make("claudeAgent"),
+              config: { homePath: NodePath.join(home, "claude-b") },
+            },
+            [ProviderInstanceId.make("codexB")]: {
+              driver: ProviderDriverKind.make("codex"),
+              config: { homePath: NodePath.join(home, "codex-b") },
+            },
+          },
+        };
+        const actual = yield* Effect.promise(() =>
+          vi.importActual<typeof NodeFSP>("node:fs/promises"),
+        );
+        const volume = volumeHang(
+          (target) =>
+            roots.some((root) => target === root || target.startsWith(root + NodePath.sep)),
+          () => true,
+        );
+        using _nodeFs = volume.spyOnNodeFs(actual);
+        yield* Effect.addFinalizer(() => Effect.promise(volume.recover));
+        yield* Effect.gen(function* () {
+          const fs = yield* FileSystem.FileSystem;
+          volume.hang();
+          const service = yield* UsageService.make.pipe(
+            Effect.provideService(FileSystem.FileSystem, volume.fileSystem(fs)),
+          );
+          for (let stalled = 1; stalled <= UNKNOWN_DEVICE_STALL_LIMIT; stalled++) {
+            const scan = yield* service.readSummary(WINDOW).pipe(Effect.result, Effect.forkChild);
+            yield* Effect.promise(() => volume.untilHeld(stalled));
+            yield* TestClock.adjust("300 seconds");
+            yield* Fiber.join(scan);
+            yield* TestClock.adjust("5 seconds");
+          }
+          const anotherHeldCall = Effect.promise(() =>
+            volume.untilHeld(UNKNOWN_DEVICE_STALL_LIMIT + 1),
+          );
+          for (let scan = 0; scan < 2; scan++) {
+            yield* Effect.raceFirst(
+              service.readSummary(WINDOW).pipe(Effect.result, Effect.asVoid),
+              anotherHeldCall,
+            );
+            yield* TestClock.adjust("5 seconds");
+          }
+          assert.strictEqual(volume.heldCalls.length, UNKNOWN_DEVICE_STALL_LIMIT);
+
+          yield* Effect.promise(volume.recover);
+          const healthy = yield* service.readSummary(WINDOW);
+          assert.strictEqual(claudeSource(healthy)?.status, "ok");
+        }).pipe(
+          Effect.provide(
+            layerService({ prefix: "usage-hung-unknown-volume", home, settings: wideSettings }),
+          ),
+        );
+      }).pipe(Effect.scoped, Effect.provide(TestClock.layer())),
+  );
   it.live("uses a completed window at the deadline only with matching pricing settings", () =>
     Effect.gen(function* () {
       const { transcript, settings, home } = yield* setup;
@@ -8914,6 +9761,136 @@ describe("UsageService", () => {
             settings: { ...settings, providerInstances: withToken("sk-first-token") },
           }),
         ),
+      );
+    }).pipe(Effect.scoped),
+  );
+
+  it.effect.each([
+    {
+      change: "a reader's folder moves",
+      sameKey: false,
+      restart: (home: string, run: number) => ({
+        environment: { CODEX_HOME: NodePath.join(home, `codex-${run}`) },
+      }),
+    },
+    {
+      change: "the home folder moves while every variable stays",
+      sameKey: false,
+      restart: (home: string, run: number) => ({
+        home: NodePath.join(home, `home-${run}`),
+        environment: {
+          HOME: home,
+          GROK_HOME: NodePath.join(home, "grok"),
+          PI_CODING_AGENT_DIR: NodePath.join(home, "pi"),
+          OPENCODE_DATA_DIR: NodePath.join(home, "opencode"),
+          ANTIGRAVITY_DATA_DIR: NodePath.join(home, "antigravity"),
+        },
+      }),
+    },
+    {
+      change: "a Windows reader's folder moves under a name in another case",
+      sameKey: false,
+      restart: (home: string, run: number) => ({
+        platform: "win32" as const,
+        environment: { Codex_Home: NodePath.join(home, `codex-${run}`) },
+      }),
+    },
+    {
+      change: "only a variable no reader reads changes",
+      sameKey: true,
+      restart: (_home: string, run: number) => ({ environment: { T3CODE_PORT: `5100${run}` } }),
+    },
+  ])("client settings key after a restart where $change: same $sameKey", ({ sameKey, restart }) =>
+    Effect.gen(function* () {
+      const { home } = yield* setup;
+
+      const keys = yield* Effect.forEach([0, 1], (run) =>
+        Effect.gen(function* () {
+          const settingsService = yield* ServerSettings.ServerSettingsService;
+          const service = yield* UsageService.make;
+          return service.clientSettingsKey(yield* settingsService.getSettings);
+        }).pipe(
+          Effect.provide(
+            layerService({
+              prefix: "usage-service-restart-key-test",
+              home,
+              settings: { providerInstances: {} },
+              ...restart(home, run),
+            }),
+          ),
+        ),
+      );
+
+      assert.strictEqual(keys[1] === keys[0], sameKey);
+    }).pipe(Effect.scoped),
+  );
+
+  it.effect("declares every environment variable a built-in usage reader reads", () =>
+    Effect.gen(function* () {
+      const { home } = yield* setup;
+      const readers = yield* Effect.forEach(
+        BUILT_IN_USAGE_DRIVERS.flatMap((driver) =>
+          driver.usage === undefined ? [] : [{ driver, reader: driver.usage }],
+        ),
+        Effect.fnUntraced(function* ({ driver, reader }) {
+          const read = new Set<string>();
+          const record = (name: string | symbol) => {
+            if (typeof name === "string") read.add(name);
+          };
+          const instance = {
+            instanceId: ProviderInstanceId.make(driver.driverKind),
+            config: driver.defaultConfig(),
+            environment: new Proxy({} as NodeJS.ProcessEnv, {
+              get: (target, name) => {
+                record(name);
+                return Reflect.get(target, name);
+              },
+              has: (target, name) => {
+                record(name);
+                return Reflect.has(target, name);
+              },
+            }),
+            configured: false,
+          };
+          if (reader.kind === "transcripts") {
+            yield* reader.directories(instance, { awaitRefresh: true });
+          } else {
+            yield* reader.scan({
+              instances: [instance],
+              settings: usageScanSettings(DEFAULT_SERVER_SETTINGS),
+              windowStartMs: 0,
+              retentionCutoffMs: 0,
+              awaitRefresh: true,
+            });
+          }
+          const declared = new Set(reader.environmentVariables);
+          return {
+            provider: reader.provider,
+            read: read.size > 0,
+            undeclared: [...read].filter((name) => !declared.has(name)),
+          };
+        }),
+      ).pipe(
+        Effect.provide(
+          layerService({
+            prefix: "usage-service-reader-environment-test",
+            home,
+            settings: { providerInstances: {} },
+          }),
+        ),
+      );
+
+      assert.deepStrictEqual(
+        readers.flatMap(({ provider, undeclared }) =>
+          undeclared.map((name) => `${provider}: ${name}`),
+        ),
+        [],
+      );
+      // Muse passes its whole environment to the Muse CLI, which a recorder cannot see into, so its
+      // list is reasoned from the CLI. Any other reader this test cannot watch fails here.
+      assert.deepStrictEqual(
+        readers.flatMap(({ provider, read }) => (read ? [] : [provider])),
+        ["muse"],
       );
     }).pipe(Effect.scoped),
   );

@@ -29,6 +29,7 @@ import noPollingLoopInTests from "./rules/no-polling-loop-in-tests.ts";
 import noLayoutCommandApprovalWrites from "./rules/no-layout-command-approval-writes.ts";
 import noRawMcpRegistration from "./rules/no-raw-mcp-registration.ts";
 import noRawProcessGroupSignal from "./rules/no-raw-process-group-signal.ts";
+import noRawPowerShellScriptWrite from "./rules/no-raw-powershell-script-write.ts";
 import noRawProcessProbe from "./rules/no-raw-process-probe.ts";
 import noRawTaskkill from "./rules/no-raw-taskkill.ts";
 import noRetiredEventTable from "./rules/no-retired-event-table.ts";
@@ -40,14 +41,18 @@ import noTestInLoop from "./rules/no-test-in-loop.ts";
 import noTestTimeoutOrUnreasonedSkip from "./rules/no-test-timeout-or-unreasoned-skip.ts";
 import noRpcPermissionBypass from "./rules/no-rpc-permission-bypass.ts";
 import noUnscopedHas from "./rules/no-unscoped-has.ts";
+import noWallClockDuration from "./rules/no-wall-clock-duration.ts";
 import noWallClockInTests from "./rules/no-wall-clock-in-tests.ts";
 import noWildcardListenInTests from "./rules/no-wildcard-listen-in-tests.ts";
 import noWow64BinaryPath from "./rules/no-wow64-binary-path.ts";
+import noNodeFlagsForExecPath from "./rules/no-node-flags-for-exec-path.ts";
 import noCheckoutTempDirInTests from "./rules/no-checkout-temp-dir-in-tests.ts";
+import noDynamicCmd from "./rules/no-dynamic-cmd.ts";
 import preferCatchTags from "./rules/prefer-catch-tags.ts";
 import preferEffectFn from "./rules/prefer-effect-fn.ts";
 import requireCenteredScrollGutter from "./rules/require-centered-scroll-gutter.ts";
 import requireDisposableRender from "./rules/require-disposable-render.ts";
+import requireForceKillUnderDeadline from "./rules/require-force-kill-under-deadline.ts";
 import requireJsonWrappedSubquery from "./rules/require-json-wrapped-subquery.ts";
 import requireSuppressionReason from "./rules/require-suppression-reason.ts";
 import noProviderDriverBranching from "./rules/no-provider-driver-branching.ts";
@@ -87,6 +92,7 @@ export default definePlugin({
     "no-layout-command-approval-writes": noLayoutCommandApprovalWrites,
     "no-raw-mcp-registration": noRawMcpRegistration,
     "no-raw-process-group-signal": noRawProcessGroupSignal,
+    "no-raw-powershell-script-write": noRawPowerShellScriptWrite,
     "no-raw-process-probe": noRawProcessProbe,
     "no-raw-taskkill": noRawTaskkill,
     "no-retired-event-table": noRetiredEventTable,
@@ -98,14 +104,18 @@ export default definePlugin({
     "no-test-timeout-or-unreasoned-skip": noTestTimeoutOrUnreasonedSkip,
     "no-rpc-permission-bypass": noRpcPermissionBypass,
     "no-unscoped-has": noUnscopedHas,
+    "no-wall-clock-duration": noWallClockDuration,
     "no-wall-clock-in-tests": noWallClockInTests,
     "no-wildcard-listen-in-tests": noWildcardListenInTests,
     "no-wow64-binary-path": noWow64BinaryPath,
+    "no-node-flags-for-exec-path": noNodeFlagsForExecPath,
     "no-checkout-temp-dir-in-tests": noCheckoutTempDirInTests,
+    "no-dynamic-cmd": noDynamicCmd,
     "prefer-catch-tags": preferCatchTags,
     "prefer-effect-fn": preferEffectFn,
     "require-centered-scroll-gutter": requireCenteredScrollGutter,
     "require-disposable-render": requireDisposableRender,
+    "require-force-kill-under-deadline": requireForceKillUnderDeadline,
     "require-json-wrapped-subquery": requireJsonWrappedSubquery,
     "require-suppression-reason": requireSuppressionReason,
     "no-provider-driver-branching": noProviderDriverBranching,

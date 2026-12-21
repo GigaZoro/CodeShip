@@ -44,7 +44,7 @@ export function AgentActionsSettings() {
     <SettingsRow
       {...searchableSetting("agent-actions")}
       description={t(
-        "Add your own requests next to Commit & open PR, Run tests and Review changes in the thread details card and the command palette. Each sends its text to the agent as your message, in the order listed here.",
+        "Your requests appear after the built-in actions in thread details and the command palette. Choosing one sends it to the agent as your message.",
       )}
     >
       {hydrated ? <AgentActionsEditor /> : null}

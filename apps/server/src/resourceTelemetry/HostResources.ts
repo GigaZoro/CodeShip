@@ -18,13 +18,18 @@ import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
+import * as Latch from "effect/Latch";
 import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
+import * as Path from "effect/Path";
 import * as Ref from "effect/Ref";
 import * as Schedule from "effect/Schedule";
+import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
 import { ChildProcess, ChildProcessSpawner } from "effect/process";
 
 import * as Config from "../config.ts";
+import { DiskSpaceCheckError } from "../persistence/DatabaseMaintenance.ts";
 import * as NativeTelemetryClient from "./NativeTelemetryClient.ts";
 
 export class HostResources extends Context.Service<
@@ -304,6 +309,291 @@ export function parseDarwinSwapUsage(output: string): HostSpaceUsage | null {
   return total === null || free === null ? null : spaceUsage(total, free);
 }
 
+interface WorkspaceVolume {
+  readonly volumeId?: string;
+  readonly floorBytes?: number;
+  readonly reservationBytes?: number;
+}
+export type StatFs = (
+  path: string,
+) => Promise<
+  WorkspaceVolume & { readonly blocks: number; readonly bsize: number; readonly bavail: number }
+>;
+
+export const WorkspaceStatFs = Context.Reference<StatFs>("t3/resourceTelemetry/WorkspaceStatFs", {
+  defaultValue: () => NodeFSP.statfs,
+});
+
+const decodeDiskLimit = Schema.decodeUnknownOption(
+  Schema.fromJsonString(
+    Schema.Struct({ after: Schema.Struct({ limit_bytes: Schema.Int, total_bytes: Schema.Int }) }),
+  ),
+);
+
+export const layerWorkspaceStatFs = Layer.effect(
+  WorkspaceStatFs,
+  Effect.gen(function* () {
+    const env = yield* HostProcess.Environment;
+    const home = yield* HostProcess.HomeDirectory;
+    const path = yield* Path.Path;
+    const fs = yield* FileSystem.FileSystem;
+    const state =
+      (yield* HostProcess.Platform) === "win32"
+        ? env.LOCALAPPDATA || path.join(home, "AppData", "Local")
+        : env.XDG_STATE_HOME || path.join(home, ".local", "state");
+    const receipt = path.join(state, "cleanup", "disk-reclaim.json");
+    // The machine publishes diskSpaceVerdict here. Only its limit applies, never its old free-space reading.
+    const policy = yield* Effect.gen(function* () {
+      const info = yield* fs.stat(receipt);
+      if (info.type !== "File" || info.size > 256 * 1024) return;
+      const decoded = decodeDiskLimit(yield* fs.readFileString(receipt));
+      if (Option.isNone(decoded)) return;
+      const { limit_bytes: limit, total_bytes: total } = decoded.value.after;
+      if (limit <= 0 || limit >= total) return;
+      return { limit, total, device: (yield* fs.stat(home)).dev };
+    }).pipe(
+      Effect.timeout("1 second"),
+      Effect.orElseSucceed(() => undefined),
+    );
+    const configured = env.T3_LANDING_MIN_FREE_BYTES ?? "";
+    const minimum = /^\d+$/.test(configured) ? Number(configured) : 10 * GiB;
+    const statfs: StatFs = async (target) => {
+      const stats = await NodeFSP.statfs(target);
+      const { dev } = await NodeFSP.stat(target, { bigint: true });
+      const floor =
+        policy?.device === dev && policy.total === stats.blocks * stats.bsize ? policy.limit : 0;
+      return {
+        blocks: stats.blocks,
+        bsize: stats.bsize,
+        bavail: stats.bavail,
+        volumeId: String(dev),
+        floorBytes: Math.max(GiB, minimum, floor),
+      };
+    };
+    return statfs;
+  }),
+);
+
+// A timeout cannot stop statfs. Keep two of libuv's default four workers available even
+// when different worktrees on a network drive all stall. Only a native completion frees a slot.
+function makeProbePool(statfs: StatFs) {
+  const inFlight = new Map<string, ReturnType<StatFs>>();
+  const available = Latch.makeUnsafe(true);
+  const probe = (path: string): Effect.Effect<Awaited<ReturnType<StatFs>>, DiskSpaceCheckError> =>
+    Effect.tryPromise({
+      try: (): Promise<Awaited<ReturnType<StatFs>> | null> => {
+        const pending = inFlight.get(path);
+        if (pending) return pending;
+        if (inFlight.size >= 2) return Promise.resolve(null);
+        const read = statfs(path).finally(() => {
+          inFlight.delete(path);
+          available.openUnsafe();
+        });
+        inFlight.set(path, read);
+        if (inFlight.size >= 2) available.closeUnsafe();
+        return read;
+      },
+      catch: (cause) => new DiskSpaceCheckError({ path, cause }),
+    }).pipe(
+      Effect.filterOrElse(
+        (stats) => stats !== null,
+        () => Effect.andThen(available.await, probe(path)),
+      ),
+    );
+  return probe;
+}
+
+const diskProbes = new WeakMap<StatFs, ReturnType<typeof makeProbePool>>();
+
+/** Free space on the nearest existing directory's drive, or null if unavailable within a second. */
+export function makeDiskSpaceReader(statfs: StatFs = NodeFSP.statfs) {
+  const probe = diskProbes.get(statfs) ?? makeProbePool(statfs);
+  diskProbes.set(statfs, probe);
+  const read = (path: string, dirname?: Path.Path["dirname"]): ReturnType<typeof probe> =>
+    probe(path).pipe(
+      Effect.catch((error) => {
+        const cause = error.cause;
+        if (dirname && cause instanceof Error && "code" in cause && cause.code === "ENOENT") {
+          const parent = dirname(path);
+          if (parent !== path) return read(parent, dirname);
+        }
+        return Effect.fail(error);
+      }),
+    );
+  return (
+    path: string,
+    dirname?: Path.Path["dirname"],
+  ): Effect.Effect<(HostSpaceUsage & WorkspaceVolume) | null> =>
+    read(path, dirname).pipe(
+      Effect.timeout("1 second"),
+      Effect.map(({ blocks, bsize, bavail, volumeId, floorBytes, reservationBytes }) => {
+        const usage = spaceUsage(blocks * bsize, bavail * bsize);
+        return usage === null || volumeId === undefined
+          ? usage
+          : {
+              ...usage,
+              volumeId,
+              ...(floorBytes === undefined ? {} : { floorBytes }),
+              ...(reservationBytes === undefined ? {} : { reservationBytes }),
+            };
+      }),
+      Effect.catch((cause) =>
+        Effect.logWarning("Could not read disk space", { cause }).pipe(Effect.as(null)),
+      ),
+    );
+}
+
+export interface DiskShortage {
+  readonly volume: "repository" | "worktree";
+  readonly freeBytes: number;
+  readonly floorBytes?: number;
+  readonly reservedBytes?: number;
+}
+
+export function describeDiskShortage({
+  volume,
+  freeBytes,
+  floorBytes = GiB,
+  reservedBytes = 0,
+}: DiskShortage) {
+  const gib = (bytes: number) => Math.ceil((bytes / GiB) * 100) / 100;
+  const installs = reservedBytes ? ` plus ${gib(reservedBytes)} GiB for workspace setup` : "";
+  return `The ${volume} volume has ${freeBytes} bytes free. Free up space until at least ${gib(floorBytes)} GiB${installs} is available and retry.`;
+}
+
+interface VolumeBudget {
+  reserved: number;
+  generation: number;
+  readonly samples: number[];
+}
+
+interface DiskReservation {
+  holders: number;
+  readonly claims: Map<
+    VolumeBudget,
+    {
+      readonly bytes: number;
+      readonly generation: number;
+      readonly before: number;
+      readonly read: Effect.Effect<(HostSpaceUsage & WorkspaceVolume) | null>;
+      readonly id: string;
+    }
+  >;
+}
+
+// Every service in one server uses the same probe. A fresh server starts from live free space.
+const budgets = new WeakMap<StatFs, Map<string, VolumeBudget>>();
+const currentReservation = Context.Reference<DiskReservation | undefined>(
+  "t3/resourceTelemetry/WorkspaceDiskReservation",
+  { defaultValue: () => undefined },
+);
+
+// A launch hands off to background preparation and then to a terminal. Keep one charge
+// through those transitions, including when the launching fiber has already returned.
+export function withWorkspaceDiskReservation<A, E, R>(effect: Effect.Effect<A, E, R>) {
+  return Effect.acquireUseRelease(
+    Effect.map(currentReservation, (current) => {
+      const reservation: DiskReservation =
+        current && current.holders > 0 ? current : { holders: 0, claims: new Map() };
+      reservation.holders++;
+      return reservation;
+    }),
+    (reservation) => Effect.provideService(effect, currentReservation, reservation),
+    (reservation) =>
+      Effect.sync(() => {
+        if (--reservation.holders > 0) return;
+        for (const [budget, claim] of reservation.claims) budget.reserved -= claim.bytes;
+        reservation.claims.clear();
+      }),
+  );
+}
+
+export function withNewWorkspaceDiskReservation<A, E, R>(effect: Effect.Effect<A, E, R>) {
+  return withWorkspaceDiskReservation(effect).pipe(
+    Effect.provideService(currentReservation, undefined),
+  );
+}
+
+export const recordWorkspaceInstall = Effect.gen(function* () {
+  const reservation = yield* currentReservation;
+  if (!reservation) return;
+  for (const [budget, claim] of reservation.claims) {
+    // Overlapping installs would charge the same blocks to multiple samples.
+    if (budget.generation !== claim.generation) continue;
+    const after = yield* claim.read;
+    if (budget.generation !== claim.generation || after?.volumeId !== claim.id) continue;
+    const used = claim.before - after.availableBytes;
+    if (used <= 0) continue;
+    budget.samples.push(used);
+    if (budget.samples.length > 32) budget.samples.shift();
+  }
+});
+
+export const makeWorkspaceDiskCheck = Effect.gen(function* () {
+  const path = yield* Path.Path;
+  const statfs = yield* WorkspaceStatFs;
+  const volumes = budgets.get(statfs) ?? new Map<string, VolumeBudget>();
+  budgets.set(statfs, volumes);
+  const readDisk = makeDiskSpaceReader(statfs);
+  return Effect.fn("HostResources.checkWorkspaceDisk")(function* (
+    repository: string | ReadonlyArray<string>,
+    worktree?: string,
+    installs: number | "existing" = 1,
+  ): Effect.fn.Return<DiskShortage | null> {
+    const roots = typeof repository === "string" ? [repository] : [...new Set(repository)];
+    const reads = [
+      ...roots.map((root) => ({
+        volume: "repository" as const,
+        read: readDisk(root, path.dirname),
+      })),
+      ...(worktree === undefined
+        ? []
+        : [{ volume: "worktree" as const, read: readDisk(worktree, path.dirname) }]),
+    ];
+    const spaces = yield* Effect.forEach(reads, ({ read }) => read, { concurrency: 2 });
+    const current = yield* currentReservation;
+    const reservation = current && current.holders > 0 ? current : undefined;
+    // Compare and book synchronously after the probes. No fiber can slip between the two.
+    const pending: DiskReservation["claims"] = new Map();
+    for (const [index, space] of spaces.entries()) {
+      if (space === null) continue;
+      const { volume, read } = reads[index]!;
+      const { availableBytes: freeBytes, volumeId: id } = space;
+      // Keep the small Git safety margin on existing checkouts, including landing work.
+      const floorBytes = installs === "existing" ? GiB : (space.floorBytes ?? GiB);
+      if (installs === "existing" || id === undefined) {
+        if (freeBytes < floorBytes) return { volume, freeBytes };
+        continue;
+      }
+      const budget = volumes.get(id) ?? { reserved: 0, generation: 0, samples: [] };
+      volumes.set(id, budget);
+      const samples = budget.samples.toSorted((a, b) => a - b);
+      const p90 = samples[Math.ceil(samples.length * 0.9) - 1] ?? GiB;
+      const held = reservation?.claims.get(budget);
+      const bytes = held ? 0 : installs * (space.reservationBytes ?? Math.max(GiB, p90));
+      const reservedBytes = budget.reserved - (held?.bytes ?? 0) + bytes;
+      if (freeBytes < floorBytes + reservedBytes)
+        return { volume, freeBytes, floorBytes, reservedBytes };
+      if (bytes > 0 && reservation && !pending.has(budget)) {
+        pending.set(budget, {
+          bytes,
+          id,
+          read,
+          before: freeBytes,
+          generation: budget.reserved > 0 || installs > 1 ? -1 : budget.generation + 1,
+        });
+      }
+    }
+    if (!reservation) return null;
+    for (const [budget, claim] of pending) {
+      budget.generation++;
+      budget.reserved += claim.bytes;
+      reservation.claims.set(budget, claim);
+    }
+    return null;
+  });
+});
+
 const make = Effect.fn("makeHostResources")(function* () {
   const fs = yield* FileSystem.FileSystem;
   const platform = yield* HostProcess.Platform;
@@ -319,10 +609,18 @@ const make = Effect.fn("makeHostResources")(function* () {
   } | null>(null);
 
   const readCommand = (command: string, args: ReadonlyArray<string>) =>
-    spawner.string(ChildProcess.make(command, args, { stdin: "ignore", stderr: "ignore" })).pipe(
-      Effect.timeout("1 second"),
-      Effect.orElseSucceed(() => ""),
-    );
+    spawner
+      .string(
+        ChildProcess.make(command, args, {
+          stdin: "ignore",
+          stderr: "ignore",
+          forceKillAfter: "1 second",
+        }),
+      )
+      .pipe(
+        Effect.timeout("1 second"),
+        Effect.orElseSucceed(() => ""),
+      );
 
   const readFile = (path: string) => fs.readFileString(path).pipe(Effect.orElseSucceed(() => ""));
 
@@ -426,7 +724,7 @@ const make = Effect.fn("makeHostResources")(function* () {
     yield* Ref.set(levels, next);
 
     // CPU use is a difference of two readings, so it is read every sample while the scopes exist.
-    const now = yield* Clock.currentTimeMillis;
+    const now = Number((yield* Clock.monotonicTimeNanos) / 1_000_000n);
     const cpuUsage = new Map(
       agents === undefined
         ? []

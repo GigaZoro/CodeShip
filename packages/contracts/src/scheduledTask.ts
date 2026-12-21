@@ -317,8 +317,18 @@ export const ScheduledTaskRunSkipReason = Schema.Literals([
   "live_run_limit",
   /** This machine's memory read short, so nothing new started on it. */
   "memory",
+  /** The repository or checkout volume lacks space. The error gives the available bytes. */
+  "disk_full",
   /** The repository already had its maximum concurrent active or landing implementation threads across linked machines. */
   "repo_capacity",
+  /** No local implementation seat was available for this start. */
+  "machine_full",
+  /** This start would have taken the last seat from a waiting scheduled drain. */
+  "drain_priority",
+  /** This machine gave up a shared occurrence for an older retry in the repository. */
+  "older_retry",
+  /** A failing default branch is holding new work. */
+  "main_red",
   /** A machine that would run this one-machine task follows another claim protocol, named in `ranOn`. */
   "other_version",
 ]);
@@ -452,7 +462,10 @@ export type ScheduledTaskRunUnresolvedFallback = typeof ScheduledTaskRunUnresolv
 export const SCHEDULED_TASK_OUTCOME_LIMIT = 10;
 export const ScheduledTaskRunSummary = Schema.Struct({
   latestAt: Schema.NullOr(IsoDateTime),
+  /** Dispatch history, retained for older clients. An accepted message can still fail. */
   lastSucceededAt: Schema.NullOr(IsoDateTime),
+  /** A completion report backed by its own completed run chain. Absent on older servers. */
+  lastWorkedAt: Schema.optional(Schema.NullOr(IsoDateTime)),
   /** Newest first, including skips. Older clients tolerate new outcomes. */
   outcomes: Schema.Array(Schema.String).check(Schema.isMaxLength(SCHEDULED_TASK_OUTCOME_LIMIT)),
 });
@@ -885,6 +898,11 @@ export const ScheduledTaskListResult = Schema.Struct({
   ),
   /** The server's IANA zone for fixed-time schedules. Absent from older servers. */
   timeZone: Schema.optional(TrimmedNonEmptyString),
+  /**
+   * Since when a fleet pause has held this machine, so no scheduled task starts here; null while
+   * none does. Absent from older servers.
+   */
+  fleetPausedSince: Schema.optional(Schema.NullOr(IsoDateTime)),
 });
 export type ScheduledTaskListResult = typeof ScheduledTaskListResult.Type;
 

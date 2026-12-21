@@ -111,9 +111,11 @@ spread and writes a floor per metric, and which are too noisy to gate on; pass i
 ## Web render budget
 
 `node scripts/render-metrics.ts check` runs the vitest `renders` project
-(`apps/web/test/*.renders.tsx`) in Chromium and counts React commits and component renders per
-scenario, including a 300-event streaming agent turn. It fails when a scenario's commits grow more
-than 15% (and more than 2 commits) over
+(`apps/web/test/*.renders.tsx`, sharing canonical fixtures from
+[`apps/web/test/uiFixtureStates.tsx`](../../apps/web/test/uiFixtureStates.tsx)) in Chromium and
+counts React commits and component renders per scenario, including a 300-event streaming agent
+turn and a 300-row sidebar single-thread update. It fails when a scenario's commits or component
+renders grow more than 15% (and more than 2) over
 [`apps/web/test/render-baseline.json`](../../apps/web/test/render-baseline.json); long tasks only
 warn. CI's Test Web job runs it once, and `vp run check:changed` runs it when web or client-runtime
 source or the harness changes. After an intended change, refresh the baseline with

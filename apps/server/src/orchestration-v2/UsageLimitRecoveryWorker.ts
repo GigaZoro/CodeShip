@@ -37,6 +37,7 @@ import {
   type McpSignIns,
   nextAutoFailoverRoomAt,
   nextScheduledFallbackFailoverRoomAt,
+  readActiveRunCounts,
   readMcpSignIns,
   runLiftsScope,
   modelWithRoom,
@@ -251,14 +252,14 @@ function waitingRunId(
   return thread.latestRunId;
 }
 
-const LIMIT_RESET_RESUME = "limit-reset-resume";
+const LIMIT_RESET_RESUME: ProjectionStore.LimitContinuationKind = "limit-reset-resume";
 
 /**
  * Continues a limited thread's run, restarting it when its provider holds it, optionally on another
  * account.
  */
 function continueLimitedRun(
-  kind: "limit-failover" | typeof LIMIT_RESET_RESUME,
+  kind: ProjectionStore.LimitContinuationKind,
   thread: ProjectionStore.ProjectionLimitRecoveryCandidate,
   runId: RunId,
   target?: ModelSelection,
@@ -307,6 +308,7 @@ function otherAccountSearch<Input extends AccountRoutingContext & McpSignIns>(
   return {
     ...input,
     background: true,
+    funding: "recovery" as const,
     driver: current.driver,
     projectId: thread.projectId,
     model: thread.modelSelection.model,
@@ -404,13 +406,13 @@ export function limitFailoverDecision(input: FailoverInput, switching = true) {
       candidateReasons.set(id, reason);
     }
   };
+  const autoThread = isAutoThread(input.thread);
   const sameProvider =
-    search === null
+    search === null || autoThread
       ? undefined
       : accountsWithRoom(search, observe).find(
           (account) => account.instanceId !== search.exceptInstanceId,
         );
-  const autoThread = isAutoThread(input.thread);
   const scheduledFallbacks = scheduledFallbacksFor(input.thread);
   const target: ModelSelection | undefined =
     search === null
@@ -426,9 +428,10 @@ export function limitFailoverDecision(input: FailoverInput, switching = true) {
                 : { runtimeMode: input.thread.runtimeMode }),
               ...(scheduledFallbacks === undefined
                 ? {}
-                : { fallbackModelSelections: scheduledFallbacks }),
+                : { fallbackModelSelections: scheduledFallbacks, scheduled: true }),
+              routingConstraints: input.thread.routingConstraints,
             },
-            sameProvider,
+            observe,
           )
         : scheduledFallbacks !== undefined
           ? scheduledFallbackFailoverTarget(
@@ -787,6 +790,11 @@ const makeSweep = Effect.gen(function* () {
         : {
             settings: preferences,
             providers,
+            activeRuns: switching
+              ? yield* readActiveRunCounts(projections.getRunsUnderwayOn, providers).pipe(
+                  NodeSqliteClient.inBackground,
+                )
+              : new Map<ProviderInstanceId, number>(),
             recordedLimits: yield* projections
               .getUsageLimitedProviderInstances(now, runLiftsScope(providers))
               .pipe(NodeSqliteClient.inBackground),
@@ -832,6 +840,7 @@ const makeSweep = Effect.gen(function* () {
           ThreadManagementProviderInstanceDisabledError: () => Effect.succeed("refused" as const),
           OrchestratorContinuationSnoozedError: () => Effect.succeed("refused" as const),
           OrchestratorRecoveryLimitReachedError: () => Effect.succeed("refused" as const),
+          OrchestratorResumeRefusedError: () => Effect.succeed("refused" as const),
           OrchestratorRecoveryDeferredError: (error) =>
             Effect.sync(() => {
               const notBeforeMs =
@@ -994,6 +1003,7 @@ const makeSweep = Effect.gen(function* () {
             projectId: thread.projectId,
             selection: thread.modelSelection,
             ...(thread.runtimeMode === undefined ? {} : { runtimeMode: thread.runtimeMode }),
+            routingConstraints: thread.routingConstraints,
           });
           if (nextAutoRoom !== null && nextAutoRoom > nowMs) {
             targetRoomAt = Math.min(targetRoomAt, nextAutoRoom);

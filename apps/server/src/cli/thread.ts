@@ -17,6 +17,7 @@ import {
   type OrchestratorMcpThreadTimelineItem,
   OrchestratorMcpThreadWaitResult,
 } from "@t3tools/contracts/orchestratorMcp";
+import { WorktreeQueueAction, WorktreeQueueQuery } from "@t3tools/contracts/settings";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as Console from "effect/Console";
 import * as Effect from "effect/Effect";
@@ -30,6 +31,11 @@ import * as Schema from "effect/Schema";
 import * as Stdio from "effect/Stdio";
 import * as Stream from "effect/Stream";
 import { Argument, Command, Flag, GlobalFlag } from "effect/cli";
+
+import {
+  octalMode,
+  TrackedMetadataRefusal,
+} from "../../../../scripts/lib/posix-worktree-metadata.ts";
 
 import * as EnvironmentAuth from "../auth/EnvironmentAuth.ts";
 import * as GitVcsDriver from "../vcs/GitVcsDriver.ts";
@@ -539,6 +545,7 @@ export const readLatestMessages = Effect.fn("cli.thread.readLatestMessages")(fun
     OrchestratorMcpThreadReadResult,
   );
   let messages: Array<OrchestratorMcpThreadTimelineItem> = [];
+  if (count === 0) return { thread, messages };
   // The newest window has no upper bound, so items added since the first
   // read are still shown.
   let before: number | undefined;
@@ -572,7 +579,17 @@ export const readLatestMessages = Effect.fn("cli.thread.readLatestMessages")(fun
       );
       afterPosition = page.nextPosition ?? Number.POSITIVE_INFINITY;
     } while (page.hasMore && afterPosition < (end ?? Number.POSITIVE_INFINITY) - 1);
-    // Only the first read carries pull request previews; later pages omit them.
+    // Keep first-page previews, but never carry a receipt over a run or checkout change.
+    if (
+      thread.delegateResultDelivery &&
+      (page.thread.latestRunId !== thread.delegateResultDelivery.runId ||
+        page.thread.status !== "completed" ||
+        page.thread.worktreePath !== thread.worktreePath ||
+        page.thread.branch !== thread.branch)
+    ) {
+      const { delegateResultDelivery: _stale, ...rest } = thread;
+      thread = rest;
+    }
     thread = Object.assign({}, thread, page.thread);
     // A window can hold the whole --messages count, too many to spread as arguments.
     messages = window.concat(messages);
@@ -1175,6 +1192,8 @@ const threadShowCommand = Command.make("show", {
           );
           if (thread.worktreePath !== null) {
             yield* Console.log(`${thread.branch ?? "(no branch)"}  ${thread.worktreePath}`);
+            if (thread.delegateResultDelivery?.holdReason)
+              yield* Console.log(thread.delegateResultDelivery.holdReason);
           }
           if (thread.pendingRequestCount > 0) {
             yield* Console.log(`Waiting for ${thread.pendingRequestCount} answer(s).`);
@@ -1191,6 +1210,18 @@ const threadShowCommand = Command.make("show", {
   ),
 );
 
+const releaseUmask = Effect.fn("cli.thread.releaseUmask")(function* (path: string) {
+  if (yield* HostProcess.isWindows) return undefined;
+  const runtime = yield* readLiveServerRuntimeState(path);
+  if (Option.isSome(runtime) && runtime.value.umask !== undefined) return runtime.value.umask;
+  const fs = yield* FileSystem.FileSystem;
+  if (Option.isNone(runtime) && !(yield* fs.exists(path))) return process.umask();
+  return yield* new ThreadUsageError({
+    detail:
+      "Cannot confirm the server's umask. Start an up-to-date server before releasing this checkout.",
+  });
+});
+
 const releaseWorktreeCommand = Command.make("release-worktree", {
   ...projectLocationFlags,
   thread: threadArgument,
@@ -1200,7 +1231,7 @@ const releaseWorktreeCommand = Command.make("release-worktree", {
   alsoDurable: Flag.String("also-durable-ref").pipe(Flag.atLeast(0)),
   saveIgnored: Flag.Boolean("save-ignored").pipe(
     Flag.withDescription(
-      "Keep every ignored file, including verified setup output, in a private hard-link backup.",
+      "Keep every ignored file, including verified setup output, in a private backup.",
     ),
     Flag.withDefault(false),
   ),
@@ -1211,8 +1242,12 @@ const releaseWorktreeCommand = Command.make("release-worktree", {
   Command.withHandler((flags) =>
     Effect.gen(function* () {
       const config = yield* resolveCliAuthConfig(flags, yield* GlobalFlag.LogLevel);
+      const serverUmask = yield* releaseUmask(config.serverRuntimeStatePath).pipe(
+        reportThreadErrors,
+      );
       const request = yield* queueWorktreeRelease({
         stateDir: config.stateDir,
+        ...(serverUmask === undefined ? {} : { serverUmask }),
         dbPath: config.dbPath,
         threadId: flags.thread,
         runId: flags.run,
@@ -1220,14 +1255,145 @@ const releaseWorktreeCommand = Command.make("release-worktree", {
         durableRef: flags.durableRef,
         alsoDurable: flags.alsoDurable,
         saveIgnored: flags.saveIgnored,
-      }).pipe(Effect.provide(GitVcsDriver.layer.pipe(Layer.provide(ServerConfig.layer(config)))));
-      if (request.savedFiles)
+      }).pipe(
+        Effect.provide(GitVcsDriver.layer.pipe(Layer.provide(ServerConfig.layer(config)))),
+        Effect.catchTags({
+          GitCommandError: (error) =>
+            Effect.fail(
+              error.operation !== "WorktreeRelease.trackedModes"
+                ? error
+                : new ThreadUsageError({
+                    detail:
+                      error.cause instanceof TrackedMetadataRefusal
+                        ? error.detail
+                        : `${error.detail} (umask ${octalMode(serverUmask ?? process.umask())}). Inspect the checkout and retry release-worktree.`,
+                  }),
+            ),
+          WorktreeBackupError: (error) =>
+            Effect.fail(new ThreadUsageError({ detail: error.message })),
+        }),
+        reportThreadErrors,
+      );
+      if (request.savedFiles) {
+        const summary = request.independentCopies
+          ? "To avoid the hard-link limit, CodeShip saved independent copies."
+          : "CodeShip preserved ignored files.";
         yield* Console.log(
-          `Preserved ignored files in ${request.savedFiles} (${request.savedAllocatedBytes} allocated bytes).`,
+          `${summary} The backup retains ${request.savedAllocatedBytes} allocated bytes. Use t3 thread backups to find it.`,
+        );
+      }
+      if (request.linkedOwner)
+        yield* Console.log(
+          "The launching peer must confirm this run's result before release. Check thread show or release-queue for holds.",
         );
       yield* Console.log(`Queued worktree release in ${request.file}`);
     }),
   ),
+);
+
+const runWorktreeQueue = Effect.fn("cli.thread.worktreeQueue")(function* (
+  flags: { readonly baseDir: Option.Option<string>; readonly json: boolean },
+  input: WorktreeQueueAction | WorktreeQueueQuery,
+) {
+  const config = yield* resolveCliAuthConfig(flags, yield* GlobalFlag.LogLevel, {
+    quietLogs: flags.json,
+  });
+  const live = yield* readLiveServerRuntimeState(config.serverRuntimeStatePath);
+  if (Option.isNone(live))
+    return yield* new ThreadServerNotRunningError({ baseDir: config.baseDir });
+  const queue = yield* Effect.promise(() => import("./worktreeQueue.ts"));
+  const minimumLogLevel = flags.json ? "Error" : config.logLevel;
+  const reply = yield* queue.request(live.value.origin, input).pipe(
+    Effect.timeout("2 minutes"),
+    Effect.scoped,
+    Effect.provide(
+      EnvironmentAuth.layerRuntime.pipe(
+        Layer.provide(ServerConfig.layer(config)),
+        Layer.provide(Layer.succeed(References.MinimumLogLevel, minimumLogLevel)),
+      ),
+    ),
+    Effect.provideService(References.MinimumLogLevel, minimumLogLevel),
+    Effect.mapError(
+      (error) =>
+        new ThreadUsageError({
+          detail:
+            error._tag === "WorktreeQueueError" || error._tag === "EnvironmentAuthorizationError"
+              ? error.message
+              : "action" in input
+                ? "The server did not confirm the change. Check the worktree queue before retrying."
+                : "Could not read the worktree queue. Check that the server is running and up to date.",
+        }),
+    ),
+  );
+  if (flags.json) return yield* printJson(reply);
+  if ("accepted" in reply) {
+    return yield* Console.log(`Server accepted ${reply.action} for thread ${reply.threadId}.`);
+  }
+  if (reply.entries.length === 0) return yield* Console.log("No matching worktrees.");
+  for (const entry of reply.entries) {
+    yield* Console.log(`${entry.project}  ${entry.branch}  [${entry.state}]  ${entry.title}`);
+    yield* Console.log(`  Thread ${entry.threadId}  Generation ${entry.generation}`);
+    yield* Console.log(
+      `  Head ${entry.head ?? "unknown"}  Last activity ${entry.lastActivity}${entry.hasBackup ? "  Backup saved" : ""}`,
+    );
+    if (entry.hold) yield* Console.log(`  Held: ${entry.hold}`);
+    if (entry.action) yield* Console.log(`  Available action: ${entry.action}`);
+  }
+  if (reply.next !== null) yield* Console.log(`Next page: --after ${reply.next}`);
+}, reportThreadErrors);
+
+const queueFlags = { ...projectLocationFlags, json: jsonFlag };
+const decodeWorktreeQueueQuery = Schema.decodeEffect(WorktreeQueueQuery);
+const listWorktreeQueue = Command.make("list", {
+  ...queueFlags,
+  search: Flag.String("search").pipe(
+    Flag.withDescription("Filter by project, branch or thread title."),
+    Flag.optional,
+  ),
+  after: Flag.String("after").pipe(
+    Flag.withDescription("Cursor from the previous page."),
+    Flag.optional,
+  ),
+}).pipe(
+  Command.withDescription(
+    "Show worktree states, available actions, and their required generations.",
+  ),
+  Command.withHandler((flags) =>
+    decodeWorktreeQueueQuery({
+      ...(Option.isSome(flags.search) ? { search: flags.search.value } : {}),
+      ...(Option.isSome(flags.after) ? { after: flags.after.value } : {}),
+    }).pipe(
+      Effect.mapError(
+        () => new ThreadUsageError({ detail: "Use at most 256 characters for --search." }),
+      ),
+      reportThreadErrors,
+      Effect.flatMap((query) => runWorktreeQueue(flags, query)),
+    ),
+  ),
+);
+const changeWorktreeQueue = (action: WorktreeQueueAction["action"], description: string) =>
+  Command.make(action, {
+    ...queueFlags,
+    thread: threadArgument.pipe(Argument.withSchema(ThreadId)),
+    generation: Flag.String("generation").pipe(
+      Flag.withSchema(WorktreeQueueAction.fields.generation),
+      Flag.withDescription("Full generation shown by t3 thread worktree-queue list."),
+    ),
+  }).pipe(
+    Command.withDescription(description),
+    Command.withHandler((flags) =>
+      runWorktreeQueue(flags, { action, threadId: flags.thread, generation: flags.generation }),
+    ),
+  );
+
+const worktreeQueueCommand = Command.make("worktree-queue").pipe(
+  Command.withDescription("Inspect and manage checkouts through the running server."),
+  Command.withSubcommands([
+    listWorktreeQueue,
+    changeWorktreeQueue("unload", "Keep the branch and queue removal of its local checkout."),
+    changeWorktreeQueue("cancel", "Cancel a pending unload."),
+    changeWorktreeQueue("resume", "Restore a saved checkout."),
+  ]),
 );
 
 const worktreeReleaseStatusCommand = Command.make("release-queue", {
@@ -1294,6 +1460,7 @@ export const threadCommand = Command.make("thread").pipe(
     threadShowCommand,
     releaseWorktreeCommand,
     worktreeReleaseStatusCommand,
+    worktreeQueueCommand,
     worktreeBackupsCommand,
   ]),
 );

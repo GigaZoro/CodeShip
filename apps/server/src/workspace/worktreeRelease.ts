@@ -1,4 +1,5 @@
 // @effect-diagnostics nodeBuiltinImport:off
+import * as NodeBuffer from "node:buffer";
 import * as NodeFS from "node:fs";
 import * as NodeFSP from "node:fs/promises";
 import * as NodeChildProcess from "node:child_process";
@@ -9,6 +10,8 @@ import { gitOutputLine } from "@t3tools/shared/git";
 import * as NodePath from "node:path";
 import { ThreadId } from "@t3tools/contracts/baseSchemas";
 import { GitCommandError } from "@t3tools/contracts/git";
+import { T3_PROJECT_FILE_NAME } from "@t3tools/contracts/t3ProjectFile";
+import { parseT3ProjectFile } from "@t3tools/shared/t3ProjectFile";
 import {
   OrchestrationV2AppThreadLineage,
   type OrchestrationV2ThreadShell,
@@ -36,6 +39,7 @@ import {
   gitObjectIdPattern as oid,
   listBackupsInDatabase,
   listPendingReleasesInDatabase,
+  modeBinding,
   queueReleaseInDatabase,
   releaseDigest,
   releaseReceiptPath,
@@ -52,9 +56,31 @@ export {
   type ReleaseRequest,
 } from "./WorktreeOwnershipStore.ts";
 import * as GitVcsDriver from "../vcs/GitVcsDriver.ts";
+import { matchesSavedCaches, savedCacheDigest } from "./setupCacheBackup.ts";
+import {
+  inspectTrackedModes,
+  modeError,
+  reproduceTrackedModes,
+  trackedFiles,
+  verifyRestoredModes,
+  type TrackedFiles,
+} from "./worktreeModes.ts";
+import {
+  BackupLinks,
+  discardCopies,
+  inodeKey,
+  preserveGroup,
+  verifyCopies,
+  verifySavedPair,
+  type BackupGroup,
+  type SavedCopy,
+} from "./worktreeBackup.ts";
 import { gitErrorLines } from "../vcs/GitVcsDriverCore.ts";
 import { matchesFilesystemIdentity } from "../../../../scripts/lib/worktree-identity.ts";
-import { inspectPosixMetadata } from "../../../../scripts/lib/posix-worktree-metadata.ts";
+import {
+  inspectPosixMetadata,
+  octalMode,
+} from "../../../../scripts/lib/posix-worktree-metadata.ts";
 import {
   hasSetupOnlyStatus,
   inspectSetupProof,
@@ -117,16 +143,9 @@ export function worktreeOwner<T extends Pick<OrchestrationV2ThreadShell, "id" | 
 
 export interface CheckoutRecoveryOptions {
   readonly followUpAt?: number;
+  readonly restore?: ReleaseRequest;
   /** A claimed removal may resume the original checkout only after a read-only verification. */
-  readonly original?: Pick<
-    ReleaseRequest,
-    | "head"
-    | "identity"
-    | "directoryIdentity"
-    | "savedFiles"
-    | "savedSetupExtras"
-    | "requiresSetupProof"
-  > & {
+  readonly original?: ReleaseRequest & {
     readonly backupDirectory: string;
   };
   /** The checkout was materialized before setup. Setup may already have edited tracked files. */
@@ -290,6 +309,12 @@ type RestoreThread = Pick<
   "id" | "lineage" | "projectId" | "worktreePath" | "branch"
 >;
 
+const umaskHold = ({ posixUmask }: ReleaseRequest) => {
+  if (posixUmask === undefined || (!windowsSetupHost && posixUmask === process.umask()))
+    return null;
+  return `Server umask changed. This release requires umask ${octalMode(posixUmask)}. Check the server's permissions before retrying.`;
+};
+
 export const releasedWorktree = Effect.fn("WorktreeRelease.readReceipt")(function* <E, E2>(
   canonical: string,
   thread: RestoreThread,
@@ -337,10 +362,21 @@ export const releasedWorktree = Effect.fn("WorktreeRelease.readReceipt")(functio
     return yield* new WorktreeReleaseReceiptError({ receipt: canonical });
   }
   const stage = row.releaseStage;
-  const result = { request, contents, stage, workspace: row };
+  const owned = Effect.gen(function* () {
+    const hold = umaskHold(request);
+    // Git can recreate a released checkout in an existing empty directory.
+    if (hold && (!checkoutExists || stage === "released" || stage === "restoring"))
+      return yield* new GitCommandError({
+        operation: "WorktreeRelease.readReceipt",
+        command: "restore",
+        cwd: canonical,
+        detail: hold,
+      });
+    return { request, contents, stage, workspace: row };
+  });
   if (request.branch === thread.branch) {
     if (!request.family) {
-      if (request.threadId === thread.id) return result;
+      if (request.threadId === thread.id) return yield* owned;
     } else {
       // Forks copy the source checkout. Roots, paths or branches alone can also belong to strangers.
       const members = new Map(request.family.map((member) => [member.threadId, member]));
@@ -348,7 +384,7 @@ export const releasedWorktree = Effect.fn("WorktreeRelease.readReceipt")(functio
       let current: RestoreThread | null = thread;
       while (current && !seen.has(current.id) && current.projectId === thread.projectId) {
         const member = members.get(current.id);
-        if (member?.projectId === thread.projectId) return result;
+        if (member?.projectId === thread.projectId) return yield* owned;
         const { parentThreadId, relationshipToParent, rootThreadId }: RestoreThread["lineage"] =
           current.lineage;
         if (
@@ -365,7 +401,7 @@ export const releasedWorktree = Effect.fn("WorktreeRelease.readReceipt")(functio
           parentMember?.projectId === thread.projectId &&
           parentMember.lineage.rootThreadId === rootThreadId
         )
-          return result;
+          return yield* owned;
         seen.add(current.id);
         current = yield* getParent(parentThreadId);
         if (current?.id !== parentThreadId) break;
@@ -423,24 +459,35 @@ export const checkoutActivityFloor = (identity: string) => {
 const readGit = Effect.fn("WorktreeRelease.readGit")(function* (
   cwd: string,
   args: string[],
-  options: { readonly maxOutputBytes?: number; readonly stdin?: string } = {},
+  options: {
+    readonly maxOutputBytes?: number;
+    readonly stdin?: string;
+    readonly indexFile?: string;
+  } = {},
 ) {
   const git = yield* GitVcsDriver.GitVcsDriver;
-  const result = yield* git.execute({
-    operation: "WorktreeRelease.inspect",
-    cwd,
-    args: [
-      "--no-optional-locks",
-      "--no-replace-objects",
-      "-c",
-      "core.fsmonitor=false",
-      "-c",
-      "core.untrackedCache=false",
-      ...args,
-    ],
-    maxOutputBytes: options.maxOutputBytes ?? 4 * 1024 * 1024,
-    ...(options.stdin !== undefined ? { stdin: options.stdin } : {}),
-  });
+  const result = yield* git
+    .execute({
+      operation: "WorktreeRelease.inspect",
+      cwd,
+      env: {
+        GIT_NO_LAZY_FETCH: "1",
+        GIT_ALLOW_PROTOCOL: "",
+        ...(options.indexFile ? { GIT_INDEX_FILE: options.indexFile } : {}),
+      },
+      args: [
+        "--no-optional-locks",
+        "--no-replace-objects",
+        "-c",
+        "core.fsmonitor=false",
+        "-c",
+        "core.untrackedCache=false",
+        ...args,
+      ],
+      maxOutputBytes: options.maxOutputBytes ?? 4 * 1024 * 1024,
+      ...(options.stdin !== undefined ? { stdin: options.stdin } : {}),
+    })
+    .pipe(Effect.provideService(GitVcsDriver.RepositoryHooks, { _tag: "none" }));
   const stderr = result.stderr.trim();
   if (result.stdoutTruncated || result.stderrTruncated || stderr !== "") {
     const gitLines = gitErrorLines(stderr);
@@ -459,8 +506,144 @@ const readGit = Effect.fn("WorktreeRelease.readGit")(function* (
 const trackedIndex = (cwd: string) =>
   readGit(cwd, ["ls-files", "-v", "--stage", "-z"], { maxOutputBytes: 64 * 1024 * 1024 });
 
+const reproduceModes = (
+  cwd: string,
+  files: TrackedFiles,
+  index: string,
+  trial: boolean,
+  serverUmask?: number,
+) =>
+  reproduceTrackedModes(
+    cwd,
+    files,
+    index,
+    (args, stdin) => readGit(cwd, args, { stdin }),
+    trial,
+    serverUmask,
+  );
+
+// Runs before the backup, so a checkout that cannot be released leaves none behind. A request
+// this one replaces keeps its backup, so its copies of pnpm aliases are counted from `backups`.
+const checkModes = Effect.fn("WorktreeRelease.checkModes")(function* (
+  request: ReleaseRequest,
+  backups: string,
+) {
+  if (windowsSetupHost) return undefined;
+  const cwd = request.worktreePath;
+  const index = yield* trackedIndex(cwd);
+  const files = yield* inspectTrackedModes(cwd, index, true, {
+    serverUmask: request.posixUmask,
+    backups,
+  });
+  if (!files.length) return undefined;
+  if (!(yield* supportsFamilyCheckoutHook((args) => readGit(cwd, args))))
+    return yield* modeError(cwd, familyHookUnavailable);
+  const registration = yield* registeredReleaseCheckout(request, cwd);
+  if (typeof registration === "string") return yield* modeError(cwd, registration);
+  yield* readGit(cwd, ["diff-index", "--cached", "--quiet", request.head, "--"]).pipe(
+    Effect.mapError((cause) =>
+      modeError(cwd, "Cannot verify the index against HEAD. Check for staged changes.", cause),
+    ),
+  );
+  if (index.split("\0").some((row) => row.endsWith("\t" + T3_PROJECT_FILE_NAME))) {
+    const config = yield* readGit(cwd, ["show", request.head + ":" + T3_PROJECT_FILE_NAME]);
+    if (parseT3ProjectFile(config)?.worktreeSparsePatternsPath !== undefined)
+      return yield* modeError(cwd, "Sparse checkout cannot guarantee the saved permissions.");
+  }
+  yield* reproduceModes(cwd, files, index, true, request.posixUmask);
+  return { registration, files };
+});
+
+// The binding covers the backup, so it is computed after it. The server inspects again at removal.
+const bindModes = Effect.fn("WorktreeRelease.bindModes")(function* (
+  request: ReleaseRequest,
+  checked: Effect.Success<ReturnType<typeof checkModes>>,
+) {
+  if (!checked) return request;
+  const { registration, files } = checked;
+  const captured = {
+    ...request,
+    directoryIdentity: yield* checkoutDirectoryIdentity(request.worktreePath),
+    trackedModesV1: {
+      ...registration,
+      registration: yield* gitFileIdentity(NodePath.join(registration.admin, "gitdir")),
+      files,
+      binding: "",
+    },
+  };
+  captured.trackedModesV1.binding = modeBinding(captured);
+  return captured;
+});
+
+const isGitCommandError = Schema.is(GitCommandError);
+const modeFailure = (cwd: string) => (error: unknown) =>
+  isGitCommandError(error) && error.operation === "WorktreeRelease.trackedModes"
+    ? error
+    : modeError(cwd, "Cannot verify the checkout or restore a trial copy.", error);
+
+const sameTrackedFiles = Schema.toEquivalence(trackedFiles);
+const withoutChangeTimes = (files: TrackedFiles) =>
+  files.map((file) => ({ ...file, source: file.source.slice(0, file.source.indexOf("/")) }));
+
+// Each pnpm alias the backup links changes the change time a captured tracked file records, so
+// the files are captured again once the backup exists. Nothing else about them may change.
+const recaptureModes = Effect.fn("WorktreeRelease.recaptureModes")(function* (
+  request: ReleaseRequest,
+  checked: NonNullable<Effect.Success<ReturnType<typeof checkModes>>>,
+  backups: string,
+) {
+  const cwd = request.worktreePath;
+  const files = yield* inspectTrackedModes(cwd, yield* trackedIndex(cwd), true, {
+    serverUmask: request.posixUmask,
+    backups,
+  });
+  if (!sameTrackedFiles(withoutChangeTimes(files), withoutChangeTimes(checked.files)))
+    return yield* modeError(cwd, "Tracked files changed while their backup was made.");
+  return { ...checked, files };
+});
+const verifyOriginalModes = Effect.fn("WorktreeRelease.verifyOriginalModes")(
+  function* (
+    request: ReleaseRequest,
+    registration: { admin: string; common: string },
+    index: string,
+    backups: string | undefined,
+  ) {
+    const saved = request.trackedModesV1;
+    const cwd = request.worktreePath;
+    const hold = umaskHold(request);
+    if (hold) return hold;
+    if (!saved) return yield* trackedPosixMetadataHold(cwd, index, { backups });
+    if (
+      windowsSetupHost ||
+      saved.binding !== modeBinding(request) ||
+      saved.common !== registration.common ||
+      saved.admin !== registration.admin ||
+      saved.registration !== (yield* gitFileIdentity(NodePath.join(registration.admin, "gitdir")))
+    )
+      return "tracked permissions belong to a different checkout or release request";
+    yield* readGit(cwd, ["diff-index", "--cached", "--quiet", request.head, "--"]);
+    const current = yield* inspectTrackedModes(cwd, index, true, { backups });
+    if (!sameTrackedFiles(current, saved.files))
+      return "tracked files or their permissions changed since release was queued";
+    return null;
+  },
+  Effect.catch((error) =>
+    Effect.succeed(
+      failedCheckHold(
+        "tracked POSIX metadata could not be preserved",
+        "verifying tracked permissions",
+        error,
+      ),
+    ),
+  ),
+);
+
 export const trackedPosixMetadataHold = Effect.fn("WorktreeRelease.trackedPosixMetadataHold")(
-  function* (cwd: string, index?: string, options?: { readonly allowFlagged?: boolean }) {
+  function* (
+    cwd: string,
+    index?: string,
+    options?: { readonly allowFlagged?: boolean; readonly backups?: string | undefined },
+  ) {
     if (windowsSetupHost) return null;
     const records = index ?? (yield* trackedIndex(cwd));
     const symlinks = options?.allowFlagged
@@ -477,6 +660,7 @@ export const trackedPosixMetadataHold = Effect.fn("WorktreeRelease.trackedPosixM
           cwd,
           {
             tracked: records,
+            backups: options?.backups,
             ...(symlinks !== undefined ? { allowFlagged: true, symlinks } : {}),
           },
           signal,
@@ -814,7 +998,7 @@ const worktreeStatus = (cwd: string) =>
 const runFile = NodeUtil.promisify(NodeChildProcess.execFile);
 type BackupCapture = {
   pending: Promise<void>;
-  inodes: Set<string>;
+  copies: SavedCopy[];
   allocatedBytes: number;
 };
 
@@ -826,20 +1010,45 @@ async function allCompleted<A>(tasks: Promise<A>[]) {
   });
 }
 
-async function verifySavedLink(source: string, target: string) {
-  const [original, copy] = await Promise.all([
-    NodeFSP.lstat(source, { bigint: true }),
-    NodeFSP.lstat(target, { bigint: true }),
-  ]);
-  if (
-    (!original.isFile() && !original.isSymbolicLink()) ||
-    original.ino === 0n ||
-    original.ino !== copy.ino ||
-    original.dev !== copy.dev ||
-    original.nlink < 2n ||
-    copy.nlink < 2n
-  )
-    throw new Error("Ignored file has no matching retained link");
+class BackupError extends Schema.TaggedError<BackupError>()("WorktreeBackupError", {
+  operation: Schema.Literals(["inventory", "capture", "verification"]),
+  cause: Schema.Defect(),
+}) {
+  override get message() {
+    if (this.operation === "inventory")
+      return "Could not safely inspect all ignored files. Move any nested repositories or special files outside the checkout, check permissions and retry release-worktree with --save-ignored.";
+    return this.operation === "capture"
+      ? "Could not preserve ignored files by hard link or independent copy. Check disk space and file permissions, stop writers and retry release-worktree with --save-ignored."
+      : "Independent backup no longer matches the original files. Stop writers and retry release-worktree with --save-ignored.";
+  }
+}
+const isBackupError = Schema.is(BackupError);
+
+async function saveGroups(
+  cwd: string,
+  saved: string,
+  groups: Map<string, BackupGroup>,
+  links: typeof BackupLinks.Service,
+  capture: BackupCapture,
+  signal: AbortSignal,
+) {
+  const capacity = { limit: await links.limit(cwd, signal), link: links.link };
+  const pending = groups.values();
+  const worker = async () => {
+    for (const group of pending) {
+      signal.throwIfAborted();
+      const bytes = await preserveGroup(cwd, saved, group, capacity, capture.copies, signal);
+      capture.allocatedBytes += bytes;
+    }
+  };
+  await allCompleted(
+    Array.from({ length: Math.min(groups.size, 16) }, () =>
+      worker().catch((error: unknown) => {
+        groups.clear();
+        throw error;
+      }),
+    ),
+  );
 }
 
 async function verifySavedDirectories(
@@ -941,26 +1150,41 @@ async function discardUnpublished(source: string, saved: string): Promise<void> 
     const target = NodePath.join(saved, entry.name);
     if (entry.isDirectory()) await discardUnpublished(original, target);
     else {
-      await verifySavedLink(original, target);
+      await verifySavedPair(original, target);
       await NodeFSP.unlink(target);
     }
   }
   await NodeFSP.rmdir(saved);
 }
 
-// A second hard link preserves the file itself, including its metadata and alternate streams.
-// Capture never opens file contents or follows directory symlinks.
+const checkSavedCaches = <A>(saved: string, read: (signal: AbortSignal) => Promise<A>) =>
+  Effect.tryPromise({
+    try: read,
+    catch: releaseIoError("check preserved setup caches", saved),
+  }).pipe(Effect.timeout("10 minutes"));
+
+type IdleBackup = {
+  proof: SetupProof;
+  caches: ReleaseRequest["savedSetupCaches"];
+};
+
+// Regular files are grouped across directory and batch boundaries before spending any links.
 const inspectIgnored = Effect.fn("WorktreeRelease.inspectIgnored")(function* (
   cwd: string,
   savedFiles: string,
   status: string,
   operation?: BackupCapture | "verify-original",
+  idle?: IdleBackup,
+  copies?: readonly SavedCopy[],
 ) {
   const capture = typeof operation === "object" ? operation : undefined;
   const platform = yield* HostProcess.Platform;
   const saved = yield* existingWorkspacePath(savedFiles);
   if (saved !== savedFiles || saved === cwd || saved.startsWith(cwd + NodePath.sep)) return false;
   const pending: string[] = [];
+  const groups = new Map<string, BackupGroup>();
+  const symlinkInodes = new Set<string>();
+  const independent = new Set(copies?.flatMap((copy) => copy.names));
   for (const record of status.split("\0").filter(Boolean)) {
     if (!record.startsWith("!! ")) continue;
     const name = record.slice(3).replace(/\/$/, "");
@@ -975,10 +1199,20 @@ const inspectIgnored = Effect.fn("WorktreeRelease.inspectIgnored")(function* (
     pending.push(name);
   }
   if (operation === "verify-original") {
+    const caches = idle?.caches;
+    if (idle && !pending.length && !caches?.roots.length) return false;
+    if (idle && caches) {
+      if (
+        !(yield* checkSavedCaches(saved, (signal) =>
+          matchesSavedCaches(saved, idle.proof, caches, signal),
+        ))
+      )
+        return false;
+    }
     // A whole captured root can disappear before Git removes its registration. Only compare
     // backup names here: a parent created to hold a nested cache also contains installed files in cwd.
     const parents = new Map<string, Set<string>>([[saved, new Set()]]);
-    for (const name of pending) {
+    for (const name of [...pending, ...(caches?.roots ?? [])]) {
       let item = NodePath.join(saved, name);
       while (item !== saved) {
         const parent = NodePath.dirname(item);
@@ -1044,12 +1278,18 @@ const inspectIgnored = Effect.fn("WorktreeRelease.inspectIgnored")(function* (
             }
             if (!original.isFile() && !original.isSymbolicLink())
               throw new Error("Special file requires its owner");
-            if (capture) {
-              const inode = `${original.dev}/${original.ino}`;
-              if (!capture.inodes.has(inode)) {
-                capture.inodes.add(inode);
-                capture.allocatedBytes += Number(original.blocks * 512n);
-              }
+            const relative = name.split(NodePath.sep).join("/");
+            if (capture && original.isFile()) {
+              const inode = inodeKey(original);
+              const group = groups.get(inode);
+              if (group) group.names.push(relative);
+              else groups.set(inode, { inode, names: [relative] });
+              return [];
+            }
+            if (independent.delete(relative)) return [];
+            if (capture && !symlinkInodes.has(inodeKey(original))) {
+              symlinkInodes.add(inodeKey(original));
+              capture.allocatedBytes += Number(original.blocks * 512n);
             }
             if (capture && platform === "darwin" && original.isSymbolicLink()) {
               const siblings = symlinks.get(targetParent) ?? [];
@@ -1057,7 +1297,7 @@ const inspectIgnored = Effect.fn("WorktreeRelease.inspectIgnored")(function* (
               symlinks.set(targetParent, siblings);
             } else {
               if (capture) await NodeFSP.link(source, target);
-              await verifySavedLink(source, target);
+              await verifySavedPair(source, target);
             }
             return [];
           }),
@@ -1090,7 +1330,7 @@ const inspectIgnored = Effect.fn("WorktreeRelease.inspectIgnored")(function* (
             await runFile("/bin/ln", ["-P", ...sources, parent], { signal, timeout: 30_000 });
             await allCompleted(
               sources.map((source) =>
-                verifySavedLink(source, NodePath.join(parent, NodePath.basename(source))),
+                verifySavedPair(source, NodePath.join(parent, NodePath.basename(source))),
               ),
             );
           }
@@ -1103,13 +1343,39 @@ const inspectIgnored = Effect.fn("WorktreeRelease.inspectIgnored")(function* (
           );
         return work;
       },
-      catch: releaseIoError("save ignored files", saved),
+      catch: (cause) =>
+        capture || copies
+          ? new BackupError({ operation: capture ? "inventory" : "verification", cause })
+          : releaseIoError("save ignored files", saved)(cause),
     }).pipe(Effect.timeout("30 seconds"));
     for (const children of results) {
       for (const child of children) pending.push(child);
     }
     count += batch.length;
     if (count + pending.length > 2_000_000) return false;
+  }
+  if (capture && groups.size) {
+    const links = yield* BackupLinks;
+    yield* Effect.tryPromise({
+      try: (signal) => {
+        const work = saveGroups(cwd, saved, groups, links, capture, signal);
+        capture.pending = work.then(
+          () => undefined,
+          () => undefined,
+        );
+        return work;
+      },
+      catch: (cause) => new BackupError({ operation: "capture", cause }),
+    });
+  }
+  const retained = capture?.copies ?? copies;
+  if (retained?.length) {
+    const live = (name: string) => !idle?.caches?.roots.some((root) => name.startsWith(root + "/"));
+    if ([...independent].some(live)) return false;
+    yield* Effect.tryPromise({
+      try: (signal) => verifyCopies(cwd, saved, retained, signal, live),
+      catch: (cause) => new BackupError({ operation: "verification", cause }),
+    });
   }
   return true;
 }, Effect.timeout("10 minutes"));
@@ -1175,6 +1441,7 @@ const observeFamily = Effect.fn("WorktreeRelease.observeFamily")(function* (
               .prepare(`
         SELECT t.thread_id AS threadId, t.project_id AS projectId,
           json_extract(t.payload_json, '$.lineage') AS lineage,
+          json_extract(t.payload_json, '$.delegatedFrom') IS NOT NULL AS linkedOwner,
           json_extract(t.payload_json, '$.branch') AS branch,
           (SELECT run_id FROM orchestration_v2_projection_runs r WHERE r.thread_id = t.thread_id
            ORDER BY ordinal DESC, run_id DESC LIMIT 1) AS runId
@@ -1210,46 +1477,57 @@ const observeFamily = Effect.fn("WorktreeRelease.observeFamily")(function* (
   );
   if (rows.length === 0)
     return yield* hold("No thread in this server owns the requested checkout.");
+  const linkedOwner = rows.some((row) => row.linkedOwner === 1);
   if (rows.length === 1) {
     const sole = rows[0]!;
     if (sole.threadId !== threadId || sole.runId !== runId || sole.branch !== branch)
       return yield* hold("Only the current owner can release its checkout and run.");
-    return undefined;
+    return { family: undefined, linkedOwner };
   }
-  const memberIds = new Set(rows.map((row) => row.threadId));
+  const membersById = new Map(rows.map((row) => [row.threadId, row]));
+  const inheritedRunIds = new Map<unknown, unknown>();
+  // A native subagent started inside a runless native subagent records no run of its own:
+  // it releases under the run its finished parent resolves to.
+  const resolveRunId = Effect.fn("WorktreeRelease.resolveMemberRun")(function* (
+    row: (typeof rows)[number],
+    ancestors: ReadonlySet<unknown>,
+  ): Effect.fn.Return<unknown, GitCommandError> {
+    if (row.runId !== null) return row.runId;
+    if (inheritedRunIds.has(row.threadId)) return inheritedRunIds.get(row.threadId);
+    const lineage = yield* decodeReleaseMemberLineage(row.lineage).pipe(
+      Effect.orElseSucceed(() => null),
+    );
+    const parent =
+      lineage?.parentThreadId == null ? undefined : membersById.get(lineage.parentThreadId);
+    const subagents =
+      typeof row.threadId === "string" ? (nativeSubagents.get(row.threadId) ?? []) : [];
+    const isFinishedNative = (entry: Record<string, unknown>) =>
+      entry.origin === "provider_native" &&
+      entry.threadId === lineage?.parentThreadId &&
+      ((typeof entry.runId === "string" && entry.runId.length > 0) ||
+        (entry.runId === null && parent?.runId === null)) &&
+      ((typeof entry.status === "string" &&
+        ["completed", "failed", "cancelled", "interrupted"].includes(entry.status)) ||
+        (entry.status === "idle" &&
+          typeof entry.completedAt === "string" &&
+          entry.completedAt.length > 0));
+    if (
+      !lineage ||
+      lineage.relationshipToParent !== "subagent" ||
+      !parent ||
+      ancestors.has(row.threadId) ||
+      subagents.length === 0 ||
+      !subagents.every(isFinishedNative)
+    ) {
+      return yield* hold("A thread sharing this checkout has no run to release.");
+    }
+    const runId =
+      subagents[0]!.runId ?? (yield* resolveRunId(parent, new Set(ancestors).add(row.threadId)));
+    inheritedRunIds.set(row.threadId, runId);
+    return runId;
+  });
   const resolvedRows = yield* Effect.forEach(rows, (row) =>
-    Effect.gen(function* () {
-      if (row.runId !== null) return row;
-      const lineage = yield* decodeReleaseMemberLineage(row.lineage).pipe(
-        Effect.orElseSucceed(() => null),
-      );
-      const subagents =
-        typeof row.threadId === "string" ? (nativeSubagents.get(row.threadId) ?? []) : [];
-      const isFinishedNative = (entry: Record<string, unknown>) =>
-        entry.origin === "provider_native" &&
-        entry.threadId === lineage?.parentThreadId &&
-        typeof entry.runId === "string" &&
-        entry.runId.length > 0 &&
-        ((typeof entry.status === "string" &&
-          ["completed", "failed", "cancelled", "interrupted"].includes(entry.status)) ||
-          (entry.status === "idle" &&
-            typeof entry.completedAt === "string" &&
-            entry.completedAt.length > 0));
-      if (
-        !lineage ||
-        lineage.relationshipToParent !== "subagent" ||
-        lineage.parentThreadId === null ||
-        !memberIds.has(lineage.parentThreadId) ||
-        subagents.length === 0 ||
-        !subagents.every(isFinishedNative)
-      ) {
-        return yield* hold("A thread sharing this checkout has no run to release.");
-      }
-      return {
-        ...row,
-        runId: subagents[0]!.runId,
-      };
-    }),
+    resolveRunId(row, new Set()).pipe(Effect.map((runId) => ({ ...row, runId }))),
   );
   const family = yield* Effect.forEach(resolvedRows, (row) => decodeReleaseMemberRow(row));
   const owner = worktreeOwner(family.map((member) => ({ ...member, id: member.threadId })));
@@ -1264,7 +1542,7 @@ const observeFamily = Effect.fn("WorktreeRelease.observeFamily")(function* (
   ) {
     return yield* hold("Only the root of the exact checkout family can release its current run.");
   }
-  return family;
+  return { family, linkedOwner };
 });
 
 type SetupProof = NonNullable<Awaited<ReturnType<typeof readSetupProof>>>;
@@ -1291,6 +1569,7 @@ const boundedLine = (line: string) =>
     : `${line.slice(0, FAILURE_LINE_HEAD)}…${line.slice(line.length - (FAILURE_LINE_LIMIT - FAILURE_LINE_HEAD - 1))}`;
 
 export const failureText = (error: unknown) => {
+  if (isBackupError(error)) return error.message;
   const parts: string[] = [];
   const add = (text: unknown) => {
     const first = (Buffer.isBuffer(text) ? text.toString() : typeof text === "string" ? text : "")
@@ -1317,25 +1596,39 @@ export const failureText = (error: unknown) => {
 const failedCheckHold = (reason: string, check: string, error: unknown) =>
   Cause.isTimeoutError(error) ? `${check} timed out` : `${reason} (${failureText(error)})`;
 
+// A later cleanup cannot turn an unverified installation into an approved one.
+const verifiedSetup = (
+  request: Pick<ReleaseRequest, "requiresSetupProof" | "savedFiles" | "savedSetupExtras">,
+) =>
+  request.savedSetupExtras
+    ? request.savedFiles !== undefined && !request.requiresSetupProof
+    : request.requiresSetupProof === true && request.savedFiles === undefined;
+
 const setupExtras = Effect.fn("WorktreeRelease.setupExtras")(function* (
   proof: SetupProof,
   cwd: string,
   status: string,
+  allowAbsent: boolean,
 ) {
   const records = status.split("\0").filter(Boolean);
   if (records.some((record) => !record.startsWith("!! "))) return null;
   const setup = records.filter((record) => hasSetupOnlyStatus(proof, record));
   const additions = yield* Effect.tryPromise({
-    try: (signal) => inspectSetupProof(proof, cwd, setup.join("\0"), signal),
+    try: (signal) =>
+      inspectSetupProof(proof, cwd, setup.join("\0"), signal, allowAbsent ? "release" : undefined),
     catch: releaseIoError("inspect setup proof", cwd),
   }).pipe(Effect.timeout("10 minutes"));
   if (additions === null) return null;
   const owned = new Set(setup);
   // Git collapses these roots into the ignored node_modules entry.
-  return [
-    ...records.filter((record) => !owned.has(record)),
-    ...additions.map((name) => `!! ${name}/`),
-  ].join("\0");
+  const caches = additions === "absent" ? [] : additions;
+  const otherIgnored = records.filter((record) => !owned.has(record));
+  return {
+    records: [...otherIgnored, ...caches.map((name) => `!! ${name}/`)].join("\0"),
+    hasOtherIgnored: otherIgnored.length > 0,
+    caches,
+    absent: additions === "absent",
+  };
 });
 
 const setupAdditionsInside = (proof: SetupProof, extras: string) =>
@@ -1353,12 +1646,176 @@ const captureSetupExtras = Effect.fn("WorktreeRelease.captureSetupExtras")(funct
   if (!main?.startsWith("worktree ")) return null;
   const proof = yield* readCheckoutSetupProof(cwd, admin, main.slice("worktree ".length));
   return proof && !proof.inPlace
-    ? yield* setupExtras(proof, cwd, yield* worktreeStatus(cwd))
+    ? yield* setupExtras(proof, cwd, yield* worktreeStatus(cwd), true)
     : null;
+});
+
+const checkSavedTree = Effect.fn("WorktreeRelease.checkSavedTree")(function* (
+  cwd: string,
+  head: string,
+  common: string,
+  operation: "verify" | "resume" | "inspect" = "inspect",
+) {
+  const fs = yield* FileSystem.FileSystem;
+  if (yield* fs.exists(NodePath.join(common, "objects", "info", "alternates")))
+    return "This repository depends on another object store.";
+  if (
+    (yield* readGit(cwd, [
+      "config",
+      "--bool",
+      "--default",
+      "false",
+      "--get",
+      "core.sparseCheckout",
+    ])).trim() !== "false"
+  )
+    return "Save a full checkout without sparse checkout rules.";
+  const objects = yield* readGit(
+    cwd,
+    ["rev-list", "--objects", "--no-object-names", "--missing=print", head + "^{tree}"],
+    { maxOutputBytes: 64 * 1024 * 1024 },
+  );
+  if (objects.includes("?")) return "The saved tree is incomplete on this machine.";
+  const tree = yield* readGit(cwd, ["ls-tree", "-rlz", head], { maxOutputBytes: 64 * 1024 * 1024 });
+  const names: string[] = [];
+  let bytes = 0;
+  for (const item of tree.split("\0")) {
+    if (!item) continue;
+    // Git writes an empty directory for a gitlink. releaseHold checks it for hidden data.
+    const entry =
+      /^(?:(?:100644|100755|120000) blob [0-9a-f]+ +(\d+)|160000 commit [0-9a-f]+ +-)\t/.exec(item);
+    if (!entry || item.includes("\uFFFD")) return "This checkout contains an unsupported path.";
+    bytes += Math.ceil(Number(entry[1] ?? 0) / 4096) * 4096 + 4096;
+    names.push(item.slice(item.indexOf("\t") + 1));
+  }
+  if (!names.length) return "The saved tree has no tracked files.";
+  // When resuming, the project's index belongs to an unrelated branch.
+  const dir =
+    operation !== "inspect"
+      ? yield* fs.makeTempDirectoryScoped({ prefix: "codeship-verify-" })
+      : null;
+  const indexFile = dir ? NodePath.join(dir, "index") : undefined;
+  if (indexFile) yield* readGit(cwd, ["read-tree", head], { indexFile });
+  const attributes = yield* readGit(
+    cwd,
+    ["check-attr", "--cached", "-z", "--stdin", "filter", "working-tree-encoding"],
+    {
+      stdin: names.join("\0") + "\0",
+      maxOutputBytes: 64 * 1024 * 1024,
+      ...(indexFile ? { indexFile } : {}),
+    },
+  );
+  const values = attributes.split("\0");
+  if (
+    values.length !== names.length * 6 + 1 ||
+    values.some((value, i) => i % 3 === 2 && value !== "unspecified" && value !== "unset")
+  )
+    return "This checkout uses a content filter or a custom encoding.";
+  if (operation !== "verify" || !dir || !indexFile) return null;
+  // A successful status is not evidence that a partial clone can materialize its tree offline.
+  const space = yield* Effect.promise(() => NodeFSP.statfs(dir).catch(() => null));
+  if (!space || !Number.isSafeInteger(bytes) || space.bavail * space.bsize < bytes + 1024 ** 3)
+    return "There is not enough temporary disk space to verify this checkout.";
+  const trial = NodePath.join(dir, "tree");
+  yield* fs.makeDirectory(trial);
+  yield* readGit(cwd, ["checkout-index", "--all", "--prefix=" + trial + NodePath.sep], {
+    indexFile,
+  });
+  yield* readGit(cwd, ["--work-tree=" + trial, "update-index", "--refresh"], { indexFile });
+  yield* readGit(
+    cwd,
+    ["--work-tree=" + trial, "diff-files", "--no-ext-diff", "--no-textconv", "--quiet", "--"],
+    { indexFile },
+  );
+  return null;
+}, Effect.scoped);
+
+export const inspectQueueCheckout = Effect.fn("WorktreeRelease.inspectQueueCheckout")(function* (
+  cwd: string,
+  branch: string,
+) {
+  const identity = yield* gitFileIdentity(NodePath.join(cwd, ".git"));
+  const binding = (yield* readGit(cwd, ["rev-parse", "HEAD", "--symbolic-full-name", "HEAD"]))
+    .trim()
+    .split(/\r?\n/);
+  const head = binding[0];
+  if (binding.length !== 2 || !head || !oid.test(head) || binding[1] !== "refs/heads/" + branch)
+    return null;
+  return { identity, head };
+});
+
+export const restoreSavedWork = Effect.fn("WorktreeRelease.restoreSavedWork")(function* (
+  request: ReleaseRequest,
+  projectRoot: string,
+  retry: boolean,
+  reserve: Effect.Effect<boolean, WorktreeOwnershipError>,
+) {
+  const refuse = (detail: string) =>
+    new GitCommandError({
+      operation: "WorktreeRelease.restoreSavedWork",
+      command: "resume",
+      cwd: projectRoot,
+      detail,
+    });
+  const fs = yield* FileSystem.FileSystem;
+  const cwd = request.worktreePath;
+  const common = yield* existingWorkspacePath(
+    gitOutputLine(
+      yield* readGit(projectRoot, ["rev-parse", "--path-format=absolute", "--git-common-dir"]),
+    ),
+  );
+  if (!request.savedWork || common !== request.savedWork.common || umaskHold(request))
+    return yield* refuse("The repository or checkout permissions changed.");
+  const anchors = yield* releaseAnchors(request, (args) => readGit(projectRoot, args));
+  if (typeof anchors === "string") return yield* refuse(anchors);
+  const branch = "refs/heads/" + request.branch;
+  yield* readGit(projectRoot, ["check-ref-format", branch]);
+  const actual = gitOutputLine(
+    yield* readGit(projectRoot, [
+      "for-each-ref",
+      "--format=%(refname)%00%(objectname)%00%(symref)",
+      branch,
+    ]),
+  );
+  if (actual !== branch + "\0" + request.head + "\0")
+    return yield* refuse(
+      "The original branch moved or is missing. Its saved commit is still pinned.",
+    );
+  const hold =
+    (yield* releaseRepositoryHold(request, projectRoot, common)) ??
+    (yield* checkSavedTree(projectRoot, request.head, common, "resume"));
+  if (hold) return yield* refuse(hold);
+  if (yield* fs.exists(cwd)) {
+    if (!retry) return yield* refuse("Another checkout occupies the saved path.");
+  } else {
+    if (!(yield* reserve)) return yield* refuse("The saved checkout changed. Refresh the queue.");
+    yield* readGit(projectRoot, [
+      "-c",
+      "submodule.recurse=false",
+      "worktree",
+      "add",
+      "--quiet",
+      "--no-guess-remote",
+      "--",
+      cwd,
+      request.branch,
+    ]);
+  }
+  const live = yield* inspectQueueCheckout(cwd, request.branch);
+  if (
+    !live ||
+    live.head !== request.head ||
+    !(yield* worktreeRegistration(cwd, projectRoot)) ||
+    (yield* worktreeStatus(cwd)) !== ""
+  )
+    return yield* refuse(
+      "The recreated checkout does not match its saved commit. The pin is intact.",
+    );
 });
 
 export const queueWorktreeRelease = Effect.fn("WorktreeRelease.queue")(function* (input: {
   stateDir: string;
+  serverUmask?: number;
   dbPath?: string;
   threadId: string;
   runId: string;
@@ -1366,6 +1823,14 @@ export const queueWorktreeRelease = Effect.fn("WorktreeRelease.queue")(function*
   durableRef: string;
   alsoDurable?: readonly string[];
   saveIgnored?: boolean;
+  save?: {
+    projectRoot: string;
+    projectId: NonNullable<ReleaseRequest["savedWork"]>["projectId"];
+    generation: string;
+    branch: string;
+    head: string;
+    identity: string;
+  };
 }) {
   const fs = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
@@ -1383,9 +1848,9 @@ export const queueWorktreeRelease = Effect.fn("WorktreeRelease.queue")(function*
   const directory = path.join(input.stateDir, WORKTREE_RELEASE_DIRECTORY);
   yield* fs.makeDirectory(directory, { recursive: true, mode: 0o700 });
   const branch = branchRef.slice("refs/heads/".length);
-  const family = input.dbPath
+  const { family, linkedOwner } = input.dbPath
     ? yield* observeFamily(input.dbPath, cwd, input.threadId, input.runId, branch)
-    : undefined;
+    : { family: undefined, linkedOwner: false };
   const branchBase = yield* readReleasedBranchBase(cwd, branch);
   for (const [property, value, reference] of [
     ["t3-merge-base", branchBase.name, branchBase.name && "refs/heads/" + branchBase.name],
@@ -1418,7 +1883,41 @@ export const queueWorktreeRelease = Effect.fn("WorktreeRelease.queue")(function*
       ),
     );
   }
+  const head = (yield* readGit(cwd, ["rev-parse", "--verify", "HEAD"])).trim();
+  const save = input.save;
+  const refuseSave = (detail: string) =>
+    new GitCommandError({
+      operation: "WorktreeRelease.save",
+      command: "save",
+      cwd,
+      detail,
+    });
+  const registration = save ? yield* worktreeRegistration(cwd, save.projectRoot) : null;
+  if (
+    save &&
+    (!registration ||
+      family ||
+      input.saveIgnored ||
+      branch !== save.branch ||
+      head !== save.head ||
+      identity !== save.identity ||
+      linkedOwner)
+  )
+    return yield* refuseSave("The checkout or its owner changed. Refresh the queue.");
+  if (save && registration) {
+    const hold = yield* checkSavedTree(cwd, head, registration.common);
+    if (hold) return yield* refuseSave(hold);
+  }
   const request = yield* validateRequest({
+    ...(save && registration
+      ? {
+          savedWork: {
+            projectId: save.projectId,
+            generation: save.generation,
+            common: registration.common,
+          },
+        }
+      : {}),
     ...(family ? { family } : {}),
     threadId: input.threadId,
     runId: input.runId,
@@ -1427,12 +1926,15 @@ export const queueWorktreeRelease = Effect.fn("WorktreeRelease.queue")(function*
     branchBase,
     durableRef: input.durableRef,
     ...(input.alsoDurable?.length ? { alsoDurable: input.alsoDurable } : {}),
-    head: (yield* readGit(cwd, ["rev-parse", "--verify", "HEAD"])).trim(),
+    head,
     identity,
-    ...((yield* HostProcess.isWindows)
+    ...(windowsSetupHost ? {} : { posixUmask: input.serverUmask ?? process.umask() }),
+    ...(save || (yield* HostProcess.isWindows)
       ? { directoryIdentity: yield* checkoutDirectoryIdentity(cwd) }
       : {}),
   });
+  const backups = yield* existingWorkspacePath(directory);
+  const modes = yield* checkModes(request, backups).pipe(Effect.mapError(modeFailure(cwd)));
   const extras = input.saveIgnored
     ? null
     : yield* captureSetupExtras(cwd).pipe(
@@ -1444,14 +1946,16 @@ export const queueWorktreeRelease = Effect.fn("WorktreeRelease.queue")(function*
           }).pipe(Effect.as(null)),
         ),
       );
+  if (save && (modes || extras?.hasOtherIgnored))
+    return yield* refuseSave("Keep this checkout. It has private files or custom permissions.");
   const capture: BackupCapture = {
     pending: Promise.resolve(),
-    inodes: new Set(),
+    copies: [],
     allocatedBytes: 0,
   };
   let unpublished = true;
   const savedFiles =
-    input.saveIgnored || extras
+    input.saveIgnored || extras?.records
       ? yield* Effect.acquireRelease(
           existingWorkspacePath(directory).pipe(
             Effect.flatMap((parent) =>
@@ -1464,82 +1968,224 @@ export const queueWorktreeRelease = Effect.fn("WorktreeRelease.queue")(function*
                   Effect.timeout("30 seconds"),
                   Effect.andThen(
                     Effect.tryPromise({
-                      try: () => discardUnpublished(cwd, saved),
+                      try: async (signal) => {
+                        await discardCopies(cwd, saved, capture.copies, signal);
+                        await discardUnpublished(cwd, saved);
+                      },
                       catch: releaseIoError("discard the unpublished backup", saved),
                     }),
                   ),
-                  Effect.catch(() =>
-                    Effect.logWarning("Retained unpublished worktree backup", { saved }),
+                  Effect.catch((cause) =>
+                    Effect.logWarning("Retained unpublished worktree backup", {
+                      threadId: input.threadId,
+                      savedFiles: saved,
+                      cause,
+                    }),
                   ),
                 )
               : Effect.void,
         )
       : undefined;
   if (savedFiles) {
-    const records = extras ?? (yield* worktreeStatus(cwd));
+    const records = extras?.records ?? (yield* worktreeStatus(cwd));
     if (!(yield* inspectIgnored(cwd, savedFiles, records, capture)))
-      return yield* new GitCommandError({
-        operation: "WorktreeRelease.queue",
-        command: "save ignored files",
-        cwd,
-        detail: `Could not preserve all ignored files in ${savedFiles}.`,
+      return yield* new BackupError({
+        operation: "inventory",
+        cause: new Error("Incomplete ignored file inventory"),
       });
   }
+  const savedSetupCaches =
+    savedFiles && extras?.caches.length
+      ? {
+          roots: extras.caches,
+          digest: yield* checkSavedCaches(savedFiles, (signal) =>
+            savedCacheDigest(savedFiles, extras.caches, signal),
+          ),
+        }
+      : undefined;
   const savedRequest = {
     ...request,
     ...(savedFiles ? { savedFiles, savedAllocatedBytes: capture.allocatedBytes } : {}),
-    ...(extras ? { savedSetupExtras: true as const } : {}),
-    ...(extras === "" ? { requiresSetupProof: true as const } : {}),
+    ...(capture.copies.length ? { savedCopiesV1: capture.copies } : {}),
+    ...(extras?.records ? { savedSetupExtras: true as const } : {}),
+    ...(savedSetupCaches ? { savedSetupCaches } : {}),
+    ...(extras?.records === "" ? { requiresSetupProof: true as const } : {}),
   };
-  const body = yield* encodeRequest(savedRequest);
+  const checked =
+    savedFiles && modes
+      ? yield* recaptureModes(request, modes, backups).pipe(Effect.mapError(modeFailure(cwd)))
+      : modes;
+  const approved = yield* bindModes(savedRequest, checked).pipe(Effect.mapError(modeFailure(cwd)));
+  if (save && registration) {
+    // Use the original branch during preflight. Only an approved snapshot gets a durable pin.
+    const hold = yield* releaseHold(approved, save.projectRoot, { preflight: true, backups });
+    if (hold) return yield* refuseSave(hold);
+    const trialHold = yield* checkSavedTree(cwd, approved.head, registration.common, "verify");
+    if (trialHold) return yield* refuseSave(trialHold);
+    const pin = yield* readGit(cwd, [
+      "for-each-ref",
+      "--format=%(refname)%00%(objectname)%00%(symref)",
+      approved.durableRef,
+    ]);
+    if (!pin)
+      yield* readGit(cwd, [
+        "update-ref",
+        "--no-deref",
+        approved.durableRef,
+        approved.head,
+        "0".repeat(approved.head.length),
+      ]);
+    const proof = yield* releaseAnchors(approved, (args) => readGit(cwd, args));
+    if (typeof proof === "string") return yield* refuseSave(proof);
+  }
+  const body = yield* encodeRequest(approved);
   const store = yield* Effect.serviceOption(WorktreeOwnershipStore);
   const dbPath = input.dbPath ?? path.join(input.stateDir, STATE_DB_FILENAME);
   yield* Effect.uninterruptible(
     Effect.gen(function* () {
       if (Option.isSome(store)) {
-        yield* store.value.queueRelease({ request: savedRequest, requestJson: body });
+        yield* store.value.queueRelease({ request: approved, requestJson: body });
       } else {
-        yield* queueReleaseInDatabase(dbPath, savedRequest, body);
+        yield* queueReleaseInDatabase(dbPath, approved, body);
       }
       unpublished = false;
     }),
   );
   return {
     file: worktreeReleaseName(cwd),
+    linkedOwner,
     savedFiles,
+    independentCopies: capture.copies.length,
     savedAllocatedBytes: capture.allocatedBytes,
   };
 }, Effect.scoped);
 
-const readAutoMergeMarker = Effect.fn("WorktreeRelease.readAutoMergeMarker")(function* (
+type RegularMetadataRead =
+  | { readonly kind: "ok"; readonly bytes: Buffer }
+  | { readonly kind: "too-large" }
+  | { readonly kind: "not-regular" }
+  | { readonly kind: "error"; readonly error: unknown };
+
+const readRegularMetadataFile = Effect.fn("WorktreeRelease.readRegularMetadataFile")(function* (
   file: string,
-) {
+  maxBytes: number,
+): Effect.fn.Return<RegularMetadataRead> {
   return yield* Effect.tryPromise({
-    try: async () => {
+    try: async (): Promise<RegularMetadataRead> => {
       const before = await NodeFSP.lstat(file, { bigint: true });
-      if (!before.isFile() || before.size > 65n || before.ino === 0n) return null;
+      if (!before.isFile() || before.ino === 0n) return { kind: "not-regular" };
+      if (before.size > BigInt(maxBytes)) return { kind: "too-large" };
+      const expected = Number(before.size);
       const handle = await NodeFSP.open(
         file,
-        NodeFS.constants.O_RDONLY | (NodeFS.constants.O_NOFOLLOW ?? 0),
+        NodeFS.constants.O_RDONLY |
+          (NodeFS.constants.O_NOFOLLOW ?? 0) |
+          (NodeFS.constants.O_NONBLOCK ?? 0),
       );
       try {
-        const buffer = Buffer.alloc(66);
-        const { bytesRead } = await handle.read(buffer, 0, buffer.length, 0);
-        if (
-          BigInt(bytesRead) !== before.size ||
-          !sameSetupFile(await handle.stat({ bigint: true }), before)
-        )
-          return null;
-        return buffer.subarray(0, bytesRead).toString("utf8");
+        const buffer = Buffer.alloc(expected + 1);
+        let offset = 0;
+        while (offset < buffer.length) {
+          const { bytesRead } = await handle.read(buffer, offset, buffer.length - offset, offset);
+          if (bytesRead === 0) break;
+          offset += bytesRead;
+        }
+        const opened = await handle.stat({ bigint: true });
+        if (!opened.isFile()) return { kind: "not-regular" };
+        if (offset > maxBytes) return { kind: "too-large" };
+        if (offset !== expected || !sameSetupFile(opened, before)) return { kind: "not-regular" };
+        return { kind: "ok", bytes: buffer.subarray(0, expected) };
       } finally {
         await handle.close();
       }
     },
-    catch: releaseIoError("read auto-merge marker", file),
+    catch: releaseIoError("read worktree metadata", file),
   }).pipe(
     Effect.timeout("5 seconds"),
-    Effect.orElseSucceed(() => null),
+    Effect.catch((error) =>
+      Effect.succeed<RegularMetadataRead>(
+        isWorktreeReleaseIoError(error) &&
+          error.cause instanceof Error &&
+          "code" in error.cause &&
+          error.cause.code === "ELOOP"
+          ? { kind: "not-regular" }
+          : { kind: "error", error },
+      ),
+    ),
   );
+});
+
+const COMMIT_SCISSORS_ADVICE =
+  "Do not modify or remove the line above. Everything below it will be ignored.";
+
+const commitTemplateSentence = (prefix: string) =>
+  `Lines starting with '${prefix}' will be ignored, and an empty message aborts the commit.`;
+
+const commitScissorsLine = (prefix: string) =>
+  `${prefix} ------------------------ >8 ------------------------`;
+
+const normalizeCommitMessage = (value: string) => value.replaceAll("\r\n", "\n").replace(/\n$/, "");
+
+const commentText = (lines: readonly string[], prefix: string) =>
+  lines
+    .filter((line) => line.startsWith(prefix))
+    .map((line) => line.slice(prefix.length).trim())
+    .filter(Boolean)
+    .join(" ");
+
+const commitMessagePreserved = Effect.fn("WorktreeRelease.verifyCommitMessage")(function* (
+  bytes: Buffer,
+  commits: ReadonlySet<string>,
+  readHistoryGit: (
+    args: string[],
+    options?: Parameters<typeof readGit>[2],
+  ) => ReturnType<typeof readGit>,
+) {
+  if (!NodeBuffer.isUtf8(bytes)) return false;
+  const draft = bytes.toString("utf8");
+  // A power cut can leave the file zero-filled; with no text it holds no message to keep.
+  if (draft.replaceAll("\0", "").trim() === "") return true;
+  if (draft.includes("\0") || draft.includes("\uFFFD")) return false;
+  const rawMessages = yield* readHistoryGit(
+    ["log", "-z", "--no-walk=unsorted", "--format=%B", ...commits, "--"],
+    { maxOutputBytes: 16 * 1024 * 1024 },
+  );
+  if (!rawMessages.endsWith("\0")) return false;
+  const committed = new Set(
+    rawMessages
+      .slice(0, -1)
+      .split("\0")
+      .filter((message) => !message.includes("\uFFFD"))
+      .map(normalizeCommitMessage),
+  );
+  if (committed.has(normalizeCommitMessage(draft))) return true;
+  // Editor commits (merge/rebase --continue, commit -e) leave Git's comment or scissors template in
+  // COMMIT_EDITMSG; -m/-F commits keep comment lines, so clean only when Git's template is present.
+  const commentString = gitOutputLine(
+    yield* readHistoryGit(["config", "--default", "", "--get", "core.commentString"]),
+  );
+  const prefix =
+    commentString !== ""
+      ? commentString
+      : gitOutputLine(
+          yield* readHistoryGit(["config", "--default", "#", "--get", "core.commentChar"]),
+        );
+  if (prefix === "" || prefix === "auto") return false;
+  const lines = draft.split(/\r?\n/);
+  const cutIndex = lines.indexOf(commitScissorsLine(prefix));
+  const hasScissorsTemplate =
+    cutIndex !== -1 &&
+    commentText(lines.slice(cutIndex + 1, cutIndex + 6), prefix).includes(COMMIT_SCISSORS_ADVICE);
+  const bodyLines = hasScissorsTemplate ? lines.slice(0, cutIndex) : lines;
+  const body = hasScissorsTemplate ? bodyLines.join("\n") : draft;
+  if (hasScissorsTemplate) {
+    // commit.cleanup=scissors drops the cut line and below without stripping comments above it.
+    const cleaned = yield* readHistoryGit(["stripspace"], { stdin: body });
+    if (!cleaned.includes("\uFFFD") && committed.has(normalizeCommitMessage(cleaned))) return true;
+  }
+  if (!commentText(bodyLines, prefix).includes(commitTemplateSentence(prefix))) return false;
+  const stripped = yield* readHistoryGit(["stripspace", "--strip-comments"], { stdin: body });
+  return !stripped.includes("\uFFFD") && committed.has(normalizeCommitMessage(stripped));
 });
 
 const windowsInspectionHold = (
@@ -1556,7 +2202,7 @@ const windowsInspectionHold = (
     Effect.catch((error) =>
       Effect.succeed(
         error.cause instanceof WindowsWorktreeInspectionError
-          ? `${reason} (${error.cause.check})`
+          ? `${reason} (${error.cause.detail})`
           : failedCheckHold(reason, "inspecting Windows worktree files", error),
       ),
     ),
@@ -1637,6 +2283,21 @@ export const recoverInterruptedWorktree = Effect.fn("WorktreeRelease.recoverChec
   )
     return yield* refuse("The restored checkout belongs to another repository or branch.");
   const { admin } = registration;
+  const restore = options.restore;
+  const modes = restore?.trackedModesV1;
+  const maskHold = restore && umaskHold(restore);
+  if (maskHold) return yield* refuse(maskHold);
+  if (
+    restore &&
+    (!modes ||
+      windowsSetupHost ||
+      restore.worktreePath !== cwd ||
+      restore.branch !== branch ||
+      modes.common !== registration.common ||
+      modes.binding !== modeBinding(restore) ||
+      matchesFilesystemIdentity(identity, restore.identity))
+  )
+    return yield* refuse("The restored checkout does not match the permission receipt.");
   if (options.original && (yield* HostProcess.isWindows)) yield* clearWindowsRemovalLock(admin);
   const head = (yield* readGit(cwd, ["rev-parse", "--verify", "HEAD"])).trim();
   // The release belongs to a different checkout. Its receipt cannot authorize changes
@@ -1708,12 +2369,14 @@ export const recoverInterruptedWorktree = Effect.fn("WorktreeRelease.recoverChec
       return yield* refuse("Interrupted checkout contains local files.");
     yield* verifyRepair();
     yield* hook("prepare");
-    yield* readGit(cwd, ["read-tree", "-m", "-u", "HEAD"]);
+    // Permission-bound files must be born private, before a hook can observe them.
+    yield* readGit(cwd, modes ? ["read-tree", "HEAD"] : ["read-tree", "-m", "-u", "HEAD"]);
   }
   if (!(yield* fs.exists(index))) return yield* refuse("The restored checkout has no index.");
   yield* readGit(cwd, ["diff-index", "--cached", "--quiet", "HEAD", "--"]);
   yield* verifyVisibleTrackedFiles;
   const finish = Effect.fnUntraced(function* () {
+    if (modes) yield* verifyRestoredModes(cwd, modes.files, yield* trackedIndex(cwd));
     if (!pendingHook) return;
     const before = (yield* readGit(cwd, ["rev-parse", "--verify", "HEAD"])).trim();
     yield* hook("finish");
@@ -1726,10 +2389,20 @@ export const recoverInterruptedWorktree = Effect.fn("WorktreeRelease.recoverChec
       (yield* trackedStatus)
     )
       return yield* refuse("The restored checkout changed during its post-checkout hook.");
+    if (modes) yield* verifyRestoredModes(cwd, modes.files, yield* trackedIndex(cwd));
   });
   const changes = yield* trackedStatus;
   if (!changes && options.original) {
     const original = options.original;
+    if (original.trackedModesV1) {
+      const hold = yield* verifyOriginalModes(
+        original,
+        registration,
+        yield* trackedIndex(cwd),
+        original.backupDirectory,
+      );
+      if (hold) return yield* refuse(hold);
+    }
     const saved = original.savedFiles;
     if (
       (original.savedSetupExtras && saved === undefined) ||
@@ -1748,6 +2421,7 @@ export const recoverInterruptedWorktree = Effect.fn("WorktreeRelease.recoverChec
         .filter((entry) => entry.startsWith("!! "))
         .join("\0");
       let records = ignored;
+      let idle: IdleBackup | undefined;
       if (verifySetup) {
         const unverified = (error: unknown) =>
           refuse(
@@ -1757,12 +2431,27 @@ export const recoverInterruptedWorktree = Effect.fn("WorktreeRelease.recoverChec
           Effect.mapError(unverified),
         );
         const extras =
-          proof && (yield* setupExtras(proof, cwd, ignored).pipe(Effect.mapError(unverified)));
+          proof &&
+          (yield* setupExtras(proof, cwd, ignored, verifiedSetup(original)).pipe(
+            Effect.mapError(unverified),
+          ));
         if (extras === null)
           return yield* refuse("The original checkout lost or changed its setup files.");
-        records = extras;
+        records = extras.records;
+        if (extras.absent && proof) idle = { proof, caches: original.savedSetupCaches };
+        if (records && !saved) return yield* refuse("The original checkout has new ignored files.");
       }
-      if (saved && !(yield* inspectIgnored(cwd, saved, records, "verify-original")))
+      if (
+        saved &&
+        !(yield* inspectIgnored(
+          cwd,
+          saved,
+          records,
+          "verify-original",
+          idle,
+          original.savedCopiesV1,
+        ))
+      )
         return yield* refuse("The original checkout no longer matches its saved files.");
     }
   }
@@ -1775,10 +2464,17 @@ export const recoverInterruptedWorktree = Effect.fn("WorktreeRelease.recoverChec
     ) {
       // A failed hook may itself have removed these files. Repair is only safe before its first run.
       yield* verifyRepair();
+      const missing = new Set(entries.map((entry) => entry.slice(3)));
+      if (modes) {
+        if (!pendingHook) return yield* refuse("The restored checkout lost tracked files.");
+        const files = modes.files.filter((file) => missing.delete(file.path));
+        if (files.length) yield* reproduceModes(cwd, files, yield* trackedIndex(cwd), false);
+      }
       // The index still matches HEAD. Write only its missing paths and never replace existing files.
-      yield* readGit(cwd, ["checkout-index", "-z", "--stdin"], {
-        stdin: entries.map((entry) => entry.slice(3) + "\0").join(""),
-      });
+      if (missing.size)
+        yield* readGit(cwd, ["checkout-index", "-z", "--stdin"], {
+          stdin: [...missing].join("\0") + "\0",
+        });
       if (!(yield* trackedStatus)) return yield* finish();
     }
   }
@@ -1821,6 +2517,7 @@ const releaseAnchors = Effect.fnUntraced(function* (
       anchor[0] !== ref ||
       !oid.test(anchor[1]!) ||
       anchor[2] !== "" ||
+      (request.savedWork && anchor[1] !== request.head) ||
       ref === "refs/heads/" + request.branch
     )
       return "durable ref is unavailable";
@@ -1854,6 +2551,7 @@ const releaseRepositoryHold = Effect.fnUntraced(function* (
 
 // An interrupted removal lasts longer than the approval that first checked these refs.
 const releaseHistory = Effect.fn("WorktreeRelease.inspectHistory")(function* (input: {
+  preflight?: boolean;
   request: ReleaseRequest;
   projectRoot: string;
   cwd: string;
@@ -1864,11 +2562,14 @@ const releaseHistory = Effect.fn("WorktreeRelease.inspectHistory")(function* (in
   const { request, projectRoot, cwd, admin, common, staged } = input;
   const fs = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
-  const readHistoryGit = (args: string[]) =>
-    readGit(cwd, staged ? ["--git-dir", admin, "--work-tree", cwd, ...args] : args);
+  const readHistoryGit = (args: string[], options?: Parameters<typeof readGit>[2]) =>
+    readGit(cwd, staged ? ["--git-dir", admin, "--work-tree", cwd, ...args] : args, options);
   const repositoryHold = yield* releaseRepositoryHold(request, staged ? projectRoot : cwd, common);
   if (repositoryHold) return repositoryHold;
-  const anchors = yield* releaseAnchors(request, readHistoryGit);
+  const anchors =
+    input.preflight && request.savedWork
+      ? [request.head]
+      : yield* releaseAnchors(request, readHistoryGit);
   if (typeof anchors === "string") return anchors;
   const holdsOnlyFolders = Effect.fnUntraced(function* (directory: string) {
     if (!(yield* lstatReleaseEntry(directory)).isDirectory()) return false;
@@ -1889,6 +2590,8 @@ const releaseHistory = Effect.fn("WorktreeRelease.inspectHistory")(function* (in
     if (hold) return hold;
   }
   const tips = new Set([request.head, currentHead]);
+  const worktreeTips = new Set([request.head, currentHead]);
+  let commitMessage: Buffer | null = null;
   let setupProof: Awaited<ReturnType<typeof readSetupProof>> = null;
   for (const name of yield* fs.readDirectory(admin)) {
     if (
@@ -1916,8 +2619,15 @@ const releaseHistory = Effect.fn("WorktreeRelease.inspectHistory")(function* (in
       continue;
     }
     if (name === "AUTO_MERGE") {
-      const marker = yield* readAutoMergeMarker(file);
-      if (marker === null) return "worktree metadata requires its owner";
+      const read = yield* readRegularMetadataFile(file, 65);
+      if (read.kind === "error")
+        return failedCheckHold(
+          "worktree metadata requires its owner",
+          "reading worktree metadata",
+          read.error,
+        );
+      if (read.kind !== "ok") return "worktree metadata requires its owner";
+      const marker = read.bytes.toString("utf8");
       const tree = (yield* readHistoryGit([
         "rev-parse",
         "--verify",
@@ -1925,6 +2635,53 @@ const releaseHistory = Effect.fn("WorktreeRelease.inspectHistory")(function* (in
       ])).trim();
       if (!oid.test(tree) || marker !== tree + "\n")
         return "worktree has an unpreserved auto-merge tree";
+      continue;
+    }
+    if (name === "MERGE_RR") {
+      // With rerere enabled, every commit rewrites MERGE_RR; an empty file tracks no conflict.
+      const read = yield* readRegularMetadataFile(file, 0);
+      if (read.kind === "error")
+        return failedCheckHold(
+          "worktree metadata MERGE_RR requires its owner",
+          "reading worktree metadata",
+          read.error,
+        );
+      if (read.kind !== "ok" || read.bytes.length !== 0)
+        return "worktree metadata MERGE_RR requires its owner";
+      continue;
+    }
+    if (name === "REBASE_HEAD") {
+      // A completed rebase can leave REBASE_HEAD behind; an active rebase still holds via rebase-merge/rebase-apply.
+      const read = yield* readRegularMetadataFile(file, 65);
+      if (read.kind === "error")
+        return failedCheckHold(
+          "worktree metadata REBASE_HEAD requires its owner",
+          "reading worktree metadata",
+          read.error,
+        );
+      if (read.kind !== "ok") return "worktree metadata REBASE_HEAD requires its owner";
+      const marker = read.bytes.toString("utf8");
+      const hash = marker.endsWith("\n") ? marker.slice(0, -1) : "";
+      if (!oid.test(hash) || /^0+$/.test(hash)) return "worktree history could not be inspected";
+      const objectType = yield* Effect.result(readHistoryGit(["cat-file", "-t", hash]));
+      if (Result.isFailure(objectType) || objectType.success.trim() !== "commit")
+        return "worktree history could not be inspected";
+      tips.add(hash);
+      worktreeTips.add(hash);
+      if (tips.size > 256) return "worktree history exceeds inspection limit";
+      continue;
+    }
+    if (name === "COMMIT_EDITMSG") {
+      const read = yield* readRegularMetadataFile(file, 4 * 1024 * 1024);
+      if (read.kind === "error")
+        return failedCheckHold(
+          "worktree metadata COMMIT_EDITMSG requires its owner",
+          "reading worktree metadata",
+          read.error,
+        );
+      if (read.kind === "too-large") return "worktree metadata exceeds inspection limit";
+      if (read.kind !== "ok") return "worktree metadata COMMIT_EDITMSG requires its owner";
+      commitMessage = read.bytes;
       continue;
     }
     if (name === "logs") {
@@ -1935,53 +2692,65 @@ const releaseHistory = Effect.fn("WorktreeRelease.inspectHistory")(function* (in
           return "worktree has private reflogs";
       if (!logs.includes("HEAD")) continue;
       file = path.join(file, "HEAD");
-    } else if (!["ORIG_HEAD", "FETCH_HEAD", "COMMIT_EDITMSG"].includes(name))
+    } else if (!["ORIG_HEAD", "FETCH_HEAD"].includes(name))
       return `worktree metadata ${name} requires its owner`;
     const stat = yield* lstatReleaseEntry(file);
     if (stat.size > 4 * 1024 * 1024 || !stat.isFile())
       return "worktree metadata exceeds inspection limit";
     const contents = yield* fs.readFileString(file);
-    if (name === "COMMIT_EDITMSG") {
-      // A power cut can leave the file zero-filled; with no text it holds no message to keep.
-      if (contents.replaceAll("\0", "").trim() === "") continue;
-      if (
-        contents.replaceAll("\r\n", "\n") !==
-        (yield* readHistoryGit(["log", "-1", "--format=format:%B", "HEAD"])).replaceAll(
-          "\r\n",
-          "\n",
-        )
-      )
-        return "worktree contains an unpreserved commit message";
-      continue;
-    }
     for (const line of contents.split(/\r?\n/).filter(Boolean)) {
       const hashes = name === "logs" ? line.split(" ", 2) : [line.split("\t")[0]!];
       if (name === "logs" && hashes.length !== 2) return "worktree history could not be inspected";
       for (const hash of hashes) {
         if (!oid.test(hash)) return "worktree history could not be inspected";
-        if (!/^0+$/.test(hash)) tips.add(hash);
+        if (!/^0+$/.test(hash)) {
+          tips.add(hash);
+          if (name !== "FETCH_HEAD") worktreeTips.add(hash);
+        }
       }
       if (tips.size > 256) return "worktree history exceeds inspection limit";
     }
   }
   if ((yield* readHistoryGit(["rev-list", "--max-count=1", ...tips, "--not", ...anchors])).trim())
     return "worktree has commits outside the durable ref";
+  if (
+    commitMessage !== null &&
+    !(yield* commitMessagePreserved(commitMessage, worktreeTips, readHistoryGit))
+  )
+    return "worktree contains an unpreserved commit message";
   return { setupProof };
 });
+
+interface ReleaseHoldOptions {
+  /** The release backups folder, whose saved copies of pnpm aliases count as known links. */
+  readonly backups?: string | undefined;
+}
 
 export const releaseHold = Effect.fn("WorktreeRelease.inspect")(function* (
   request: ReleaseRequest,
   projectRoot: string,
+  options: ReleaseHoldOptions & { readonly preflight?: boolean } = {},
 ) {
+  const preflight = options.preflight ?? false;
   const fs = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
   const cwd = request.worktreePath;
-  if (request.family && !(yield* supportsFamilyCheckoutHook((args) => readGit(cwd, args))))
+  const maskHold = umaskHold(request);
+  if (maskHold) return maskHold;
+  if (
+    (request.family || request.trackedModesV1) &&
+    !(yield* supportsFamilyCheckoutHook((args) => readGit(cwd, args)))
+  )
     return familyHookUnavailable;
   const registration = yield* registeredReleaseCheckout(request, projectRoot);
   if (typeof registration === "string") return registration;
   const { admin, common } = registration;
-  const history = yield* releaseHistory({ request, projectRoot, cwd, admin, common });
+  if (request.savedWork && !preflight) {
+    if (common !== request.savedWork.common) return "repository changed since saving work";
+    const hold = yield* checkSavedTree(cwd, request.head, common);
+    if (hold) return hold;
+  }
+  const history = yield* releaseHistory({ request, projectRoot, cwd, admin, common, preflight });
   if (typeof history === "string") return history;
   const { setupProof } = history;
   const index = yield* trackedIndex(cwd);
@@ -2025,8 +2794,15 @@ export const releaseHold = Effect.fn("WorktreeRelease.inspect")(function* (
     );
     if (hold) return hold;
   }
-  const ignoredCopyHold = (savedFiles: string, records: string) =>
-    inspectIgnored(cwd, savedFiles, records).pipe(
+  const ignoredCopyHold = (savedFiles: string, records: string, idle?: IdleBackup) =>
+    inspectIgnored(
+      cwd,
+      savedFiles,
+      records,
+      idle ? "verify-original" : undefined,
+      idle,
+      request.savedCopiesV1,
+    ).pipe(
       Effect.map((matches) => (matches ? null : IGNORED_COPY_HOLD)),
       Effect.catch((error) =>
         Effect.succeed(
@@ -2039,25 +2815,32 @@ export const releaseHold = Effect.fn("WorktreeRelease.inspect")(function* (
       ),
     );
   if (request.savedFiles && !request.savedSetupExtras) {
-    const hold = status ? yield* ignoredCopyHold(request.savedFiles, status) : null;
+    const hold =
+      status || request.savedCopiesV1 ? yield* ignoredCopyHold(request.savedFiles, status) : null;
     if (hold) return hold;
   } else if (status || setupProof || request.savedSetupExtras) {
     // An in-place receipt only authorizes a setup retry. It never vouches for the installed files.
     if (!setupProof || setupProof.inPlace)
       return "worktree contains tracked, untracked or ignored local data";
-    const checked = yield* Effect.result(setupExtras(setupProof, cwd, status));
+    const checked = yield* Effect.result(
+      setupExtras(setupProof, cwd, status, verifiedSetup(request)),
+    );
     if (Result.isFailure(checked))
       return failedCheckHold(SETUP_OUTPUT_HOLD, "verifying standard setup output", checked.failure);
     const extras = checked.success;
     if (extras === null) return SETUP_OUTPUT_HOLD;
-    if (extras) {
+    if (extras.records || request.savedCopiesV1 || (extras.absent && request.savedSetupExtras)) {
       const hold = request.savedFiles
-        ? yield* ignoredCopyHold(request.savedFiles, extras)
+        ? yield* ignoredCopyHold(
+            request.savedFiles,
+            extras.records,
+            extras.absent ? { proof: setupProof, caches: request.savedSetupCaches } : undefined,
+          )
         : IGNORED_COPY_HOLD;
       if (hold) return hold;
       if (windowsSetupHost) {
         // Setup output is vouched for by the receipt. Anything added inside it is ordinary data.
-        const additions = setupAdditionsInside(setupProof, extras);
+        const additions = setupAdditionsInside(setupProof, extras.records);
         if (additions.length) {
           const hold = yield* windowsInspectionHold(
             cwd,
@@ -2069,14 +2852,55 @@ export const releaseHold = Effect.fn("WorktreeRelease.inspect")(function* (
       }
     }
   }
-  const metadataHold = yield* trackedPosixMetadataHold(cwd, index);
-  if (metadataHold) return metadataHold;
+  if (request.trackedModesV1) {
+    if (request.trackedModesV1.binding !== modeBinding(request))
+      return "tracked permissions belong to a different release request";
+    const trial = yield* Effect.result(
+      reproduceModes(cwd, request.trackedModesV1.files, index, true),
+    );
+    if (Result.isFailure(trial))
+      return failedCheckHold(
+        "tracked permissions could not be restored",
+        "testing permission recovery",
+        trial.failure,
+      );
+  }
+  return yield* finalReleaseHold(request, projectRoot, {
+    registration,
+    index,
+    backups: options.backups,
+  });
+});
+
+export const finalReleaseHold = Effect.fn("WorktreeRelease.finalHold")(function* (
+  request: ReleaseRequest,
+  projectRoot: string,
+  options: ReleaseHoldOptions & {
+    readonly registration?: { admin: string; common: string } | undefined;
+    readonly index?: string | undefined;
+  } = {},
+) {
+  const cwd = request.worktreePath;
+  const { registration } = options;
+  if (registration) {
+    const metadataHold = yield* verifyOriginalModes(
+      request,
+      registration,
+      options.index ?? (yield* trackedIndex(cwd)),
+      options.backups,
+    );
+    if (metadataHold) return metadataHold;
+  }
 
   // Filesystem and history inspection may take minutes. Bind the resulting clearance to the
   // original linked checkout, branch and commit again immediately before returning it.
   const finalRegistration = yield* registeredReleaseCheckout(request, projectRoot);
   if (typeof finalRegistration === "string") return finalRegistration;
-  if (finalRegistration.admin !== admin || finalRegistration.common !== common)
+  if (
+    registration &&
+    (finalRegistration.admin !== registration.admin ||
+      finalRegistration.common !== registration.common)
+  )
     return "checkout registration changed";
   const branchRef = "refs/heads/" + request.branch;
   const binding = gitOutputLine(

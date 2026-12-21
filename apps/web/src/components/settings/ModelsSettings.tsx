@@ -9,7 +9,9 @@ import {
 import { useNavigate } from "@tanstack/react-router";
 import * as Equal from "effect/Equal";
 
+import { useComposerDraftStore } from "../../composerDraftStore";
 import { useClientSettings } from "../../hooks/useSettings";
+import { useUsageLimitNow } from "../../hooks/useUsageNow";
 import {
   defaultModelSelectionsAreMixed,
   getCustomModelOptionsByInstance,
@@ -30,7 +32,11 @@ import { Switch } from "../ui/switch";
 import { AdvancedSettings } from "./AdvancedSettings";
 import { DelegatedTaskModelRow, MachineModelUnit } from "./MachineModelRows";
 import { ModelSelectionControl } from "./ModelSelectionControl";
-import { resolveDefaultModelSettingsPresentation } from "./ProjectDefaultsSettings.logic";
+import {
+  newThreadModelLabel,
+  newThreadModelOverride,
+  resolveDefaultModelSettingsPresentation,
+} from "./ProjectDefaultsSettings.logic";
 import {
   reviewGuideModelInheritance,
   scheduledTaskModelInheritance,
@@ -146,8 +152,45 @@ export function DefaultModelRow() {
   );
 }
 
+function useNewThreadModelNote(state: ReturnType<typeof useDefaultModelState>) {
+  const now = useUsageLimitNow(undefined, false);
+  const active = useComposerDraftStore((store) => store.stickyActiveProvider);
+  const modelSelectionByProvider = useComposerDraftStore(
+    (store) => store.stickyModelSelectionByProvider,
+  );
+  if (state.targets.length !== 1 || !state.representative?.serverConfig) return null;
+  const override = newThreadModelOverride({
+    defaultSelection: state.settings.defaultModelSelection ?? state.inheritedSelection,
+    lastPicked: active === null ? null : (modelSelectionByProvider[active] ?? null),
+    modelSelectionByProvider,
+    settings: state.settings,
+    providers: state.providers,
+    projectId: state.projectId,
+    supportsQuotaAwareAuto:
+      state.representative.serverConfig.environment.capabilities.quotaAwareAuto === true,
+    now,
+  });
+  if (!override) return null;
+  if (override.reason === "unavailable") {
+    return t("Your last pick is unavailable here. Choose a provider before sending.");
+  }
+  const model = newThreadModelLabel(override.selection, state.entries);
+  if (override.reason === "unlisted") {
+    return t("This machine does not list {model}. Check the model before sending.", { model });
+  }
+  if (override.reason === "substitute") {
+    return t("Your last pick is unavailable here. The composer selects {model} instead.", {
+      model,
+    });
+  }
+  return override.reason === "lastPicked"
+    ? t("New threads start with your last pick, {model}.", { model })
+    : t("New threads currently use the fallback, {model}.", { model });
+}
+
 function DefaultModelUnit() {
   const state = useDefaultModelState();
+  const overrideNote = useNewThreadModelNote(state);
   const {
     settings,
     selection,
@@ -217,7 +260,7 @@ function DefaultModelUnit() {
                 "Automatic defaults differ. Select one environment or choose a shared model to edit effort.",
               )
             : t("Defaults differ. Select one environment or choose a shared model to edit effort.")
-          : (providerNote ?? effortDisabledReason)
+          : [providerNote ?? effortDisabledReason, overrideNote].filter(Boolean).join(" ")
       }
       resetAction={
         settings.defaultModelSelection !== null ? (
@@ -271,7 +314,7 @@ function LastPickedModelRow() {
       mixed={mixedLastModel}
       {...searchableSetting("last-picked-model")}
       description={t(
-        "New threads start on the model you last picked on this device, Auto included. Until you pick one, they use the model above. Scheduled tasks are not affected.",
+        "Reuse the last model you picked on this device, including Auto, when available. Until you pick one, new threads use the model above. Scheduled tasks are not affected.",
       )}
       control={
         <Switch

@@ -123,10 +123,14 @@ export const ProviderModelPicker = memo(function ProviderModelPicker(props: {
   onInstanceModelChange: (instanceId: ProviderInstanceId, model: string) => void;
   /** Shown after the model name inside the same trigger, such as the effort level. */
   triggerSuffix?: ReactNode;
+  /** Run settings can wrap independently of the model and effort. */
+  triggerContext?: ReactNode;
   /** Names the suffix for the tooltip and screen readers. */
   triggerDetail?: string | null;
   /** Composer shortcuts this trigger answers besides the picker's own. */
   triggerShortcuts?: string;
+  /** Counts the trigger under this id, and choices in its popup, in the composer's usage counters. */
+  composerUsageId?: string;
   /**
    * Docks an effort column beside the list and a footer under both. The popup then stays open
    * until Escape or an outside press, and picking a model moves focus to its levels.
@@ -334,12 +338,11 @@ export const ProviderModelPicker = memo(function ProviderModelPicker(props: {
       autoLabel
     )) ??
     triggerTitle;
+  const triggerGap = size === "xs" ? "gap-x-1" : "gap-x-1.5";
   const triggerTextProps = {
-    className: cn(
-      "min-w-0 flex-1 overflow-hidden truncate",
-      // Long names such as "Fusion (Claude Opus 5.5 Medium + SWE-2 High)" would push the composer.
-      props.isComposerOwned && "max-w-56",
-    ),
+    className: props.isComposerOwned
+      ? "min-w-0 max-w-56 whitespace-normal wrap-anywhere"
+      : "min-w-0 flex-1 truncate",
     "data-chat-provider-model-picker-label": "true",
   } as const;
 
@@ -433,6 +436,7 @@ export const ProviderModelPicker = memo(function ProviderModelPicker(props: {
             size={size}
             data-chat-provider-model-picker="true"
             data-composer-shortcut={props.triggerShortcuts}
+            data-ui-usage={props.composerUsageId}
             onClick={(event) => {
               if (!isMenuOpen || !docked) return;
               const toPermissions = focusRequestedPermission(true, triggerRef.current);
@@ -456,72 +460,83 @@ export const ProviderModelPicker = memo(function ProviderModelPicker(props: {
         }
       >
         <span
-          className={cn("flex min-w-0 flex-1 items-center", size === "xs" ? "gap-1" : "gap-1.5")}
-        >
-          {selectedEntries && props.triggerLabel === undefined ? (
-            <span
-              data-chat-provider-model-picker-icon
-              className="flex shrink-0 items-center -space-x-1"
-              aria-hidden="true"
-            >
-              {selectedEntries
-                .slice(0, 3)
-                .map((selection) =>
-                  selection.entry ? (
-                    <ProviderInstanceIcon
-                      key={`${selection.instanceId}:${selection.model}`}
-                      driverKind={selection.entry.driverKind}
-                      displayName={selection.entry.displayName}
-                      accentColor={selection.entry.accentColor}
-                      acpRegistryAgentId={selection.entry.acpRegistryAgentId}
-                      acpRegistryIconUrl={selection.entry.acpRegistryIconUrl}
-                      className="size-4 rounded-full bg-(--chat-composer-glass-surface,var(--background)) ring-2 ring-(--chat-composer-glass-surface,var(--background))"
-                      iconClassName="size-4"
-                    />
-                  ) : null,
-                )}
-              {selectedEntries.length > 3 ? (
-                <span className="relative z-30 flex size-4 items-center justify-center rounded-full bg-(--chat-composer-glass-surface,var(--background)) text-3xs ring-2 ring-(--chat-composer-glass-surface,var(--background))">
-                  +{selectedEntries.length - 3}
-                </span>
-              ) : null}
-            </span>
-          ) : autoChecked && props.triggerLabel === undefined ? (
-            <RouteIcon
-              data-chat-provider-model-picker-icon
-              aria-hidden="true"
-              className="size-4 shrink-0 text-muted-foreground"
-            />
-          ) : activeEntry && props.triggerLabel === undefined ? (
-            // Narrow compacted composers hide the provider icon before truncating the name.
-            <span data-chat-provider-model-picker-icon className="contents">
-              <ProviderInstanceIcon
-                driverKind={activeEntry.driverKind}
-                displayName={activeEntry.displayName}
-                accentColor={activeEntry.accentColor}
-                acpRegistryAgentId={activeEntry.acpRegistryAgentId}
-                acpRegistryIconUrl={activeEntry.acpRegistryIconUrl}
-                showBadge={showInstanceBadge}
-                className="size-4"
-                iconClassName={cn("size-4", props.activeProviderIconClassName)}
-                indicatorBackground={props.instanceIndicatorBackground ?? "var(--contrast-input)"}
-                badgeClassName={cn(
-                  "right-[-0.125rem] bottom-[-0.125rem] h-3 min-w-3 px-0.5 text-5xs",
-                  size === "xs" && "shadow-none",
-                )}
-              />
-            </span>
-          ) : null}
-          {props.isComposerOwned ? (
-            <span {...triggerTextProps}>{triggerText}</span>
-          ) : (
-            <SharedTooltipTrigger
-              render={<span {...triggerTextProps} />}
-              label={triggerTooltipContent}
-            >
-              {triggerText}
-            </SharedTooltipTrigger>
+          className={cn(
+            "flex min-w-0 items-center",
+            props.isComposerOwned ? "max-w-full flex-initial flex-wrap" : "flex-1",
+            triggerGap,
           )}
+        >
+          <span
+            className={
+              props.isComposerOwned
+                ? cn("flex min-w-0 max-w-full items-center", triggerGap)
+                : "contents"
+            }
+          >
+            {selectedEntries && props.triggerLabel === undefined ? (
+              <span
+                data-chat-provider-model-picker-icon
+                className="flex shrink-0 items-center -space-x-1"
+                aria-hidden="true"
+              >
+                {selectedEntries
+                  .slice(0, 3)
+                  .map((selection) =>
+                    selection.entry ? (
+                      <ProviderInstanceIcon
+                        key={`${selection.instanceId}:${selection.model}`}
+                        driverKind={selection.entry.driverKind}
+                        displayName={selection.entry.displayName}
+                        accentColor={selection.entry.accentColor}
+                        acpRegistryAgentId={selection.entry.acpRegistryAgentId}
+                        acpRegistryIconUrl={selection.entry.acpRegistryIconUrl}
+                        className="size-4 rounded-full bg-(--chat-composer-glass-surface,var(--background)) ring-2 ring-(--chat-composer-glass-surface,var(--background))"
+                        iconClassName="size-4"
+                      />
+                    ) : null,
+                  )}
+                {selectedEntries.length > 3 ? (
+                  <span className="relative z-30 flex size-4 items-center justify-center rounded-full bg-(--chat-composer-glass-surface,var(--background)) text-3xs ring-2 ring-(--chat-composer-glass-surface,var(--background))">
+                    +{selectedEntries.length - 3}
+                  </span>
+                ) : null}
+              </span>
+            ) : autoChecked && props.triggerLabel === undefined ? (
+              <RouteIcon
+                data-chat-provider-model-picker-icon
+                aria-hidden="true"
+                className="size-4 shrink-0 text-muted-foreground"
+              />
+            ) : activeEntry && props.triggerLabel === undefined ? (
+              <span data-chat-provider-model-picker-icon className="contents">
+                <ProviderInstanceIcon
+                  driverKind={activeEntry.driverKind}
+                  displayName={activeEntry.displayName}
+                  accentColor={activeEntry.accentColor}
+                  acpRegistryAgentId={activeEntry.acpRegistryAgentId}
+                  acpRegistryIconUrl={activeEntry.acpRegistryIconUrl}
+                  showBadge={showInstanceBadge}
+                  className="size-4"
+                  iconClassName={cn("size-4", props.activeProviderIconClassName)}
+                  indicatorBackground={props.instanceIndicatorBackground ?? "var(--contrast-input)"}
+                  badgeClassName={cn(
+                    "right-[-0.125rem] bottom-[-0.125rem] h-3 min-w-3 px-0.5 text-5xs",
+                    size === "xs" && "shadow-none",
+                  )}
+                />
+              </span>
+            ) : null}
+            {props.isComposerOwned ? (
+              <span {...triggerTextProps}>{triggerText}</span>
+            ) : (
+              <SharedTooltipTrigger
+                render={<span {...triggerTextProps} />}
+                label={triggerTooltipContent}
+              >
+                {triggerText}
+              </SharedTooltipTrigger>
+            )}
+          </span>
           {props.triggerSuffix}
           {selectedModel?.isUnavailable &&
           !autoChecked &&
@@ -532,9 +547,11 @@ export const ProviderModelPicker = memo(function ProviderModelPicker(props: {
             </Badge>
           ) : null}
         </span>
+        {props.triggerContext}
       </PopoverTrigger>
       <PopoverPopup
         {...(props.isComposerOwned ? composerFloatingLayerProps : {})}
+        data-ui-usage-area={props.composerUsageId ? "composer" : undefined}
         ref={(popup) => {
           popupRef.current = popup;
           const unlock = lockBackgroundScroll(popup);

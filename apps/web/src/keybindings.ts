@@ -152,23 +152,10 @@ export function effectiveShortcutsForCommand(
 ): KeybindingShortcut[] {
   const platform = resolvePlatform(options);
   const context = resolveContext(options);
-  const claimedShortcuts = new Set<string>();
   const effective: KeybindingShortcut[] = [];
-
-  for (let index = keybindings.length - 1; index >= 0; index -= 1) {
-    const binding = keybindings[index];
-    if (!binding) continue;
-    if (!matchesWhenClause(binding.whenAst, context)) continue;
-
-    const shortcut = shortcutForContext(binding, context);
-    const conflictKey = shortcutConflictKey(shortcut, platform);
-    if (claimedShortcuts.has(conflictKey)) {
-      continue;
-    }
-
-    claimedShortcuts.add(conflictKey);
+  for (const binding of winningBindingsByConflictKey(keybindings, platform, context).values()) {
     if (binding.command === command) {
-      effective.push(shortcut);
+      effective.push(shortcutForContext(binding, context));
     }
   }
 
@@ -236,6 +223,64 @@ export function resolveChatShortcutCommand(
   return activeCommand !== null && projectScriptIdFromCommand(activeCommand) !== null
     ? activeCommand
     : null;
+}
+
+function winningBindingsByConflictKey(
+  keybindings: ResolvedKeybindingsConfig,
+  platform: string,
+  context: ShortcutMatchContext,
+): ReadonlyMap<string, ResolvedKeybindingRule> {
+  const winners = new Map<string, ResolvedKeybindingRule>();
+  for (let index = keybindings.length - 1; index >= 0; index -= 1) {
+    const binding = keybindings[index];
+    if (!binding) continue;
+    if (!matchesWhenClause(binding.whenAst, context)) continue;
+    const conflictKey = shortcutConflictKey(shortcutForContext(binding, context), platform);
+    if (!winners.has(conflictKey)) {
+      winners.set(conflictKey, binding);
+    }
+  }
+  return winners;
+}
+
+/**
+ * Resolves display keybindings matching `resolveChatShortcutCommand`: each environment resolves
+ * its own chord winners first so primary scripts shadow primary apps and remote apps shadow remote scripts.
+ */
+export function effectiveChatKeybindings(
+  primaryKeybindings: ResolvedKeybindingsConfig,
+  activeKeybindings: ResolvedKeybindingsConfig | undefined,
+  options?: ShortcutMatchOptions,
+): ResolvedKeybindingsConfig {
+  if (activeKeybindings === undefined || activeKeybindings === primaryKeybindings) {
+    return primaryKeybindings;
+  }
+  const platform = resolvePlatform(options);
+  const context = resolveContext(options);
+  const primaryWinners = winningBindingsByConflictKey(primaryKeybindings, platform, context);
+  const activeWinners = winningBindingsByConflictKey(activeKeybindings, platform, context);
+
+  const activeEffective: ResolvedKeybindingRule[] = [];
+  for (const [conflictKey, binding] of activeWinners) {
+    const primaryWinner = primaryWinners.get(conflictKey);
+    const claimedByPrimaryApp =
+      primaryWinner !== undefined && projectScriptIdFromCommand(primaryWinner.command) === null;
+    if (!claimedByPrimaryApp && projectScriptIdFromCommand(binding.command) !== null) {
+      activeEffective.push(binding);
+    }
+  }
+
+  const primaryEffective: ResolvedKeybindingRule[] = [];
+  for (const binding of primaryWinners.values()) {
+    if (projectScriptIdFromCommand(binding.command) === null) {
+      primaryEffective.push(binding);
+    }
+  }
+
+  // Reverse so higher-priority winners sit at higher indices, matching `effectiveShortcutsForCommand`.
+  activeEffective.reverse();
+  primaryEffective.reverse();
+  return [...activeEffective, ...primaryEffective];
 }
 
 export function formatShortcutKeyLabel(key: string): string {

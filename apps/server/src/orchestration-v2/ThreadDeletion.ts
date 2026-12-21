@@ -1,3 +1,4 @@
+import { isDecidedDelegatedTaskDelivery } from "@t3tools/contracts/orchestrationV2";
 import type {
   OrchestrationV2Command,
   OrchestrationV2DomainEvent,
@@ -155,13 +156,7 @@ export const planThreadDeletion = Effect.fn("ThreadDeletion.planThreadDeletion")
       },
     });
     for (const task of tasks) {
-      if (
-        task.completionDelivery?.state === "acknowledged" ||
-        task.completionDelivery?.state === "delivered" ||
-        task.completionDelivery?.state === "disposed"
-      ) {
-        continue;
-      }
+      if (isDecidedDelegatedTaskDelivery(task.completionDelivery)) continue;
       yield* emitEvent({
         type: "subagent.updated",
         threadId: parentRun.threadId,
@@ -237,7 +232,15 @@ export const planThreadDeletion = Effect.fn("ThreadDeletion.planThreadDeletion")
     id: `effect:${command.commandId}:thread-content.purge`,
     commandId: command.commandId,
     threadId: command.threadId,
-    request: { type: "thread-content.purge" },
+    request: {
+      type: "thread-content.purge",
+      ...(command.onlyIfUnused === true &&
+      projection.thread.deletedAt === null &&
+      projection.thread.lineage.sideChat === true &&
+      projection.runs.length === 0
+        ? { unusedSideChat: true as const }
+        : {}),
+    },
   });
   return { events, effects };
 });

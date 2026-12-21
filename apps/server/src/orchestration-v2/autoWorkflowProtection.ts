@@ -3,7 +3,11 @@ import type { DelegatedTaskRole } from "@t3tools/contracts/delegatedTaskRole";
 import type { ModelSelection } from "@t3tools/contracts/modelSelection";
 import type { ProviderDriverKind } from "@t3tools/contracts/providerInstance";
 import {
+  type AcceptedWorkflowRoute,
+  bindWorkflowParticipant,
   type ProviderWorkflowRounds,
+  waivableWorkflowParticipants,
+  workflowDependents,
   workflowTargetRank,
 } from "@t3tools/contracts/providerWorkflow";
 
@@ -13,7 +17,14 @@ export interface QuotaWorkflow {
   readonly rounds: ProviderWorkflowRounds;
   /** Live or completed assignments have already started. Their outstanding charge is accounted for by the meter. */
   readonly assignments: ReadonlyMap<string, ProviderDriverKind>;
+  /** The routes accepted participants took, where known. */
+  readonly members?: ReadonlyMap<string, AcceptedWorkflowRoute>;
+  /** Participants whose task failed, was cancelled, or was interrupted. */
+  readonly ended?: ReadonlySet<string>;
 }
+
+const workflowWaivers = (workflow: QuotaWorkflow) =>
+  waivableWorkflowParticipants(workflow.rounds, workflow.ended);
 
 export interface WorkflowChargeRoute {
   readonly projectId: ProjectId;
@@ -78,6 +89,20 @@ function solve(
   allowUnpriced?: ReadonlySet<WorkflowChargeRoute>,
 ) {
   const remaining = new Map(original);
+  const waivers = new Map(rounds.map((work) => [work.workflow, workflowWaivers(work.workflow)]));
+  // Only a seat some target names can have a dependent.
+  const named = new Map(
+    rounds.map((work) => [
+      work.workflow,
+      new Set(
+        work.workflow.rounds.flatMap((round) =>
+          round.participants.flatMap(
+            (p) => p.targets?.flatMap((t) => t.differentDriverFrom ?? []) ?? [],
+          ),
+        ),
+      ),
+    ]),
+  );
   let best: Score | null = null;
   const minimumDebit = new Map<string, number>();
   let completed = true;
@@ -178,6 +203,24 @@ function solve(
       visit(roundIndex, seatIndex + 1, assigned, score, inRound);
       return;
     }
+    // Seats are visited in declaration order, so a reference this branch skipped is waived here.
+    const bound = bindWorkflowParticipant(seat, assigned, waivers.get(work.workflow)!);
+    // A target names only earlier participants, so a dependent is one accepted while this seat's reference was waived.
+    const independentOf = named.get(work.workflow)!.has(seat.id)
+      ? new Set(
+          workflowDependents(
+            work.workflow.rounds,
+            seat.id,
+            new Map(
+              [...assigned].map(([id, driver]) => [
+                id,
+                work.workflow.members?.get(id) ?? { driver },
+              ]),
+            ),
+            waivers.get(work.workflow)!,
+          ).map((dependent) => dependent.driver),
+        )
+      : undefined;
     const credit = (driver: ProviderDriverKind, targetRank: number) => {
       assigned.set(seat.id, driver);
       visit(roundIndex, seatIndex + 1, assigned, score, {
@@ -195,13 +238,17 @@ function solve(
     ) {
       const route = prepaid.route;
       const rank = workflowTargetRank(
-        seat,
+        bound,
         route.driver,
         route.selection,
         assigned,
         route.environmentId,
       );
-      if (route.projectId === work.workflow.projectId && rank !== null) {
+      if (
+        route.projectId === work.workflow.projectId &&
+        rank !== null &&
+        !independentOf?.has(route.driver)
+      ) {
         credit(route.driver, rank);
         return;
       }
@@ -218,13 +265,13 @@ function solve(
       )
         continue;
       const rank = workflowTargetRank(
-        seat,
+        bound,
         route.driver,
         route.selection,
         assigned,
         route.environmentId,
       );
-      if (rank === null) continue;
+      if (rank === null || independentOf?.has(route.driver)) continue;
       const meters = route.meters!;
       // Identical charges and driver have the same future consequences for this seat.
       const key = JSON.stringify([
@@ -300,6 +347,7 @@ function pendingWorkflowPools(
     const seats = workflow.rounds
       .flatMap((r) => r.participants)
       .filter((seat) => !workflow.assignments.has(seat.id));
+    const waivable = workflowWaivers(workflow);
     const prepaid =
       claim && workflow.declarationTaskId === claim.declarationTaskId
         ? seats.find(
@@ -309,7 +357,7 @@ function pendingWorkflowPools(
                 (c) =>
                   c.projectId === workflow.projectId &&
                   workflowTargetRank(
-                    seat,
+                    bindWorkflowParticipant(seat, workflow.assignments, waivable),
                     c.driver,
                     c.selection,
                     workflow.assignments,
@@ -366,7 +414,7 @@ export function autoWorkflowPressure(
   const unmeasured: WorkflowPressure = {
     acceptedContributionsLost: accepted.length ? null : 0,
     prospectiveContributionsLost: null,
-    protectedTurns: null,
+    protectedTurns: accepted.length ? null : new Map(),
   };
   const safe = { acceptedContributionsLost: 0, prospectiveContributionsLost: 0 };
   const unknown = () => new Map(candidates.map((candidate) => [candidate, unmeasured]));
@@ -402,7 +450,10 @@ export function autoWorkflowPressure(
     const pool = poolKey(route);
     const group = groups.find((g) => g.pools.has(pool));
     if (!measured(route)) {
-      output.set(route, group || claimGroup ? unmeasured : { ...safe, protectedTurns: null });
+      output.set(
+        route,
+        group || claimGroup ? unmeasured : { ...safe, protectedTurns: unmeasured.protectedTurns },
+      );
       continue;
     }
     const after = new Map(balances);
@@ -468,7 +519,8 @@ export function autoWorkflowPressure(
     output.set(route, {
       acceptedContributionsLost: accepted.length ? requiredLoss : 0,
       prospectiveContributionsLost: helpfulLoss,
-      protectedTurns: reserveUncertain ? null : protectedTurns,
+      // The synthetic exchange can express a preference, but nobody accepted its seats.
+      protectedTurns: !accepted.length ? new Map() : reserveUncertain ? null : protectedTurns,
     });
   }
   return output;

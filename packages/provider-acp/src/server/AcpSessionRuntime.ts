@@ -22,13 +22,16 @@ import * as Scope from "effect/Scope";
 import * as Semaphore from "effect/Semaphore";
 import * as Stream from "effect/Stream";
 import * as SubscriptionRef from "effect/SubscriptionRef";
-import * as ChildProcess from "effect/process/ChildProcess";
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 import * as EffectAcpClient from "effect-acp/client";
 import * as EffectAcpErrors from "effect-acp/errors";
 import type * as EffectAcpSchema from "effect-acp/compat";
 import * as EffectAcpProtocol from "effect-acp/protocol";
-import { resolveSpawnCommand, resolveSpawnExecutableWithNode } from "@t3tools/shared/shell";
+import {
+  makeResolvedCommand,
+  resolveSpawnCommand,
+  resolveSpawnExecutableWithNode,
+} from "@t3tools/shared/shell";
 import {
   AgentScope,
   AgentScopeThreadId,
@@ -67,6 +70,7 @@ import {
   type AcpToolCallState,
 } from "./runtimeModel.ts";
 import { flattenSelectChoices } from "./sessionConfig.ts";
+import { isAntigravityAgent, makeAntigravitySessionMeta } from "./antigravitySessionMeta.ts";
 
 const MAX_SHOWN_TOOL_CALL_IDS = 256;
 
@@ -163,12 +167,17 @@ export interface AcpSessionRuntimeOptions {
    * limit for as long as it keeps changing.
    */
   readonly sessionOpenProgress?: Effect.Effect<unknown>;
+  /** Check agent-generated files after setup, before prompts can target the new session. */
+  readonly sessionPreflight?: (sessionId: string) => Effect.Effect<void, EffectAcpErrors.AcpError>;
   readonly mcpServers?: ReadonlyArray<EffectAcpSchema.McpServer>;
   /** Sent on every session/new, load, resume and fork; omitting them clears an agent's stored roots. */
   readonly additionalDirectories?: ReadonlyArray<string>;
   /** The thread's other folders, sent the same way when the agent advertises the capability. */
   readonly extraRoots?: ReadonlyArray<string>;
-  /** Session `_meta`, chosen from the negotiated agent before each session setup or activation. */
+  /**
+   * Session `_meta`, chosen from the negotiated agent before each session setup or activation.
+   * Without it, an Antigravity agent gets `makeAntigravitySessionMeta()`.
+   */
   readonly sessionMeta?: (
     initializeResult: EffectAcpSchema.InitializeResponse,
   ) => EffectAcpSchema.NewSessionRequest["_meta"] | undefined;
@@ -1504,7 +1513,7 @@ export const make = Effect.fn("AcpSessionRuntime.make")(function* (
       : requestedCwd;
   const spawnCommand =
     options.spawn.shell === false
-      ? { command: options.spawn.command, args: options.spawn.args, shell: false }
+      ? { command: options.spawn.command, args: options.spawn.args }
       : yield* resolveSpawnCommand(options.spawn.command, options.spawn.args, {
           cwd: spawnCwd,
           ...(options.spawn.env ? { env: options.spawn.env } : {}),
@@ -1550,7 +1559,7 @@ export const make = Effect.fn("AcpSessionRuntime.make")(function* (
         });
   const agentScope = yield* AgentScope;
   const scopedLaunch =
-    linuxCgroupLease !== undefined || spawnCommand.shell
+    linuxCgroupLease !== undefined || spawnCommand.batchEnv !== undefined
       ? undefined
       : yield* agentScope.wrap({
           command: spawnCommand.command,
@@ -1560,8 +1569,7 @@ export const make = Effect.fn("AcpSessionRuntime.make")(function* (
           threadId: yield* AgentScopeThreadId,
           env: commandLookupEnv,
         });
-  const scopedSpawnCommand =
-    scopedLaunch === undefined ? spawnCommand : { ...scopedLaunch, shell: false };
+  const scopedSpawnCommand = scopedLaunch ?? spawnCommand;
   // Finalizers run in reverse order: reap detached work after terminating the agent.
   const scopeUnit = scopedLaunch?.unit;
   const stopScope =
@@ -1570,10 +1578,7 @@ export const make = Effect.fn("AcpSessionRuntime.make")(function* (
   const containedSpawnCommand =
     linuxCgroupLease === undefined
       ? scopedSpawnCommand
-      : {
-          ...wrapCommandForLinuxCgroup(linuxCgroupLease, containedTargetCommand, spawnCommand.args),
-          shell: false,
-        };
+      : wrapCommandForLinuxCgroup(linuxCgroupLease, containedTargetCommand, spawnCommand.args);
   const spawnEnvironment =
     linuxCgroupLease === undefined
       ? options.spawn.env
@@ -1584,7 +1589,7 @@ export const make = Effect.fn("AcpSessionRuntime.make")(function* (
         };
   const { handle: child, stopTree: stopWindowsTree } = yield* spawner
     .spawn(
-      ChildProcess.make(containedSpawnCommand.command, containedSpawnCommand.args, {
+      makeResolvedCommand(containedSpawnCommand, {
         ...(spawnCwd ? { cwd: spawnCwd } : {}),
         ...(spawnEnvironment ? { env: spawnEnvironment } : {}),
         extendEnv: spawnExtendsEnv(options.spawn),
@@ -1593,7 +1598,6 @@ export const make = Effect.fn("AcpSessionRuntime.make")(function* (
         ...(options.ownDetachedProcessGroup === undefined
           ? {}
           : { detached: options.ownDetachedProcessGroup && hostPlatform !== "win32" }),
-        shell: containedSpawnCommand.shell,
       }),
     )
     .pipe(
@@ -2054,6 +2058,7 @@ export const make = Effect.fn("AcpSessionRuntime.make")(function* (
       | EffectAcpSchema.ResumeSessionResponse,
   ): Effect.fn.Return<AcpSessionRuntimeStartResult, EffectAcpErrors.AcpError> {
     const current = yield* getStartedState;
+    if (options.sessionPreflight) yield* options.sessionPreflight(sessionId);
     const meta = sessionSetupResult._meta;
     const syntheticReplayIdle =
       meta !== null &&
@@ -2466,7 +2471,13 @@ export const make = Effect.fn("AcpSessionRuntime.make")(function* (
     initializeResult: EffectAcpSchema.InitializeResponse,
     activationOptions?: AcpSessionActivationOptions,
   ) => {
-    const meta = (activationOptions?.sessionMeta ?? options.sessionMeta)?.(initializeResult);
+    const sessionMeta = activationOptions?.sessionMeta ?? options.sessionMeta;
+    const meta =
+      sessionMeta !== undefined
+        ? sessionMeta(initializeResult)
+        : isAntigravityAgent(initializeResult)
+          ? makeAntigravitySessionMeta()
+          : undefined;
     const additionalDirectories = [
       ...(options.additionalDirectories ?? []),
       ...(initializeResult.agentCapabilities?.sessionCapabilities?.additionalDirectories == null
@@ -2612,6 +2623,7 @@ export const make = Effect.fn("AcpSessionRuntime.make")(function* (
       ),
     );
 
+    if (options.sessionPreflight) yield* options.sessionPreflight(sessionId);
     yield* Ref.set(modeStateRef, parseSessionModeState(sessionSetupResult));
     observeProfile(
       sessionId,

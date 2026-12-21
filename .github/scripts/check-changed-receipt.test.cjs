@@ -12,11 +12,8 @@ const {
   sweepStaleTempDirs,
   workingTree,
 } = require("./check-changed-receipt.cjs");
-const {
-  LEASE_REF,
-  TURN_ENV,
-  testing: { tryAcquire },
-} = require("./landing-turn.cjs");
+const { LEASE_REF, TURN_ENV } = require("./landing-turn.cjs");
+const { tryAcquire } = require("./landing-turn.api.testkit.cjs");
 
 const repoRoot = path.resolve(__dirname, "../..");
 const FIRST_NOTE = "## 2026-11-14 — First\n\n- First.\n";
@@ -59,6 +56,7 @@ const fixture = (root) => {
     ".github/scripts/git-history.cjs",
     ".github/scripts/check-changed-receipt.cjs",
     ".github/scripts/landing-turn.cjs",
+    ".github/scripts/awake-clock.cjs",
     ".github/scripts/landing-record.cjs",
     ".github/scripts/check-test-failures.cjs",
     ".github/scripts/windows-check.cjs",
@@ -108,6 +106,17 @@ const fixture = (root) => {
     );
   return { work, git, write, commit, push, pushGivingBack, base, objects, show };
 };
+
+// What a review's admission runs: the CLI, in the checkout whose clone holds the passes.
+const covers = (work, ...args) =>
+  spawnSync(
+    process.execPath,
+    [path.join(__dirname, "check-changed-receipt.cjs"), "covers", ...args],
+    {
+      cwd: work,
+      encoding: "utf8",
+    },
+  );
 
 const withRoot = (run) => {
   const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "check-changed-receipt-")));
@@ -263,6 +272,81 @@ test("a pass covers the push only when it compared against the commit main is at
     requirePass(work, head, main);
   }));
 
+test("covers refuses a commit no pass of its tree against its own base covers, naming check:changed and no push", () =>
+  withRoot((root) => {
+    const { work, git, write, commit, base } = fixture(root);
+    write("app.txt", "two\n");
+    const head = commit("app.txt");
+    const tree = git("rev-parse", "HEAD^{tree}");
+    const unchecked = covers(work, head);
+    // `vp run check:changed HEAD` on a clean tree compares the commit with itself, so it checks nothing.
+    recordPass(work, tree, head);
+    const itself = covers(work, head);
+    recordPass(work, tree, base);
+    write("app.txt", "three\n");
+    const after = covers(work, commit("app.txt"));
+
+    assert.deepEqual(
+      [unchecked, itself, after].map(({ status, stdout }) => ({ status, stdout })),
+      Array(3).fill({ status: 1, stdout: "" }),
+    );
+    assert.match(
+      unchecked.stderr,
+      /^`vp run check:changed` has not passed for [0-9a-f]{12}'s tree\. Run `vp run check:changed`/,
+    );
+    assert.match(
+      itself.stderr,
+      new RegExp(
+        `passed for [0-9a-f]{12}'s tree only against ${head.slice(0, 12)}, not against its merge-base with a remote's main \\(${base.slice(0, 12)}\\)`,
+      ),
+    );
+    assert.match(after.stderr, /has not passed for/);
+    for (const { stderr } of [unchecked, itself, after]) assert.doesNotMatch(stderr, /push/i);
+  }));
+
+test("covers accepts a pass against the commit's merge-base with a remote's main, after main moves on too", () =>
+  withRoot((root) => {
+    const { work, git, write, commit, base } = fixture(root);
+    write("app.txt", "two\n");
+    const head = commit("app.txt");
+    recordPass(work, git("rev-parse", "HEAD^{tree}"), base);
+    const checked = covers(work, head);
+    git(
+      "update-ref",
+      "refs/remotes/origin/main",
+      git("commit-tree", "-p", base, "-m", "main moved", `${base}^{tree}`),
+    );
+    const moved = covers(work, "HEAD");
+
+    assert.deepEqual(
+      [checked, moved].map(({ status, stderr }) => ({ status, stderr })),
+      Array(2).fill({ status: 0, stderr: "" }),
+    );
+    assert.equal(
+      checked.stdout,
+      `\`vp run check:changed\` passed for ${head.slice(0, 12)}'s tree against ${base.slice(0, 12)}.\n`,
+    );
+  }));
+
+test("covers cannot tell for an unknown commit, one on a remote's main already, one no main shares history with, or a malformed call", () =>
+  withRoot((root) => {
+    const { work, git, base } = fixture(root);
+    const unknown = covers(work, "1".repeat(40));
+    const landed = covers(work, base);
+    const orphan = git("commit-tree", "-m", "no shared history", `${base}^{tree}`);
+    const unrelated = covers(work, orphan);
+    const malformed = [covers(work), covers(work, "HEAD", "HEAD")];
+
+    assert.deepEqual(
+      [unknown, landed, unrelated, ...malformed].map(({ status, stdout }) => ({ status, stdout })),
+      Array(5).fill({ status: 2, stdout: "" }),
+    );
+    assert.match(unknown.stderr, /names no commit in this clone/);
+    assert.match(landed.stderr, /is on origin\/main already, so it has nothing to review/);
+    assert.match(unrelated.stderr, /no remote's main shares history with/);
+    for (const { stderr } of malformed) assert.match(stderr, /^Usage: .* \| covers <sha>$/m);
+  }));
+
 test("a pass is never recorded for a tree computed while files are marked assume-unchanged or skip-worktree", () =>
   withRoot((root) => {
     const { work, git, write, objects } = fixture(root);
@@ -318,17 +402,21 @@ test("a receipt read whose git call timed out once runs again past its lock, and
   }));
 
 // A runaway git would hold the push the pre-push hook checks until someone noticed, so each git call the receipt
-// makes, and the marked-file listing's, is killed past the landing's limit.
-test("every git call the receipt makes is killed past the landing's limit", (t) =>
+// makes, and the marked-file listing's, is killed past the landing's limit, and opens no console window on Windows.
+test("every git call the receipt makes is killed past the landing's limit and hides its window", (t) =>
   withRoot((root) => {
-    const { work, objects } = fixture(root);
+    const { work, write, commit, objects } = fixture(root);
+    write("app.txt", "two\n");
+    const head = commit("app.txt");
     const childProcess = require("node:child_process");
     const limits = [];
     for (const name of ["execFileSync", "spawnSync"]) {
       const real = childProcess[name];
       t.mock.method(childProcess, name, (file, args, options) => {
-        if (file === "git")
-          limits.push({ timeout: options.timeout, killSignal: options.killSignal });
+        if (file === "git") {
+          const { timeout, killSignal, windowsHide } = options;
+          limits.push({ timeout, killSignal, windowsHide });
+        }
         return real(file, args, options);
       });
     }
@@ -337,10 +425,17 @@ test("every git call the receipt makes is killed past the landing's limit", (t) 
       delete require.cache[require.resolve(module)];
     }
     const { GIT_CALL_TIMEOUT_MS } = require("./git-history.cjs");
-    require("./check-changed-receipt.cjs").workingTree(work, objects);
-    assert.ok(limits.length > 1);
+    const receipt = require("./check-changed-receipt.cjs");
+    receipt.workingTree(work, objects);
+    assert.throws(() => receipt.requirePass(work, head, ""), /has not passed/);
+    assert.equal(receipt.reviewCoverage(work, head).exitCode, 1);
+    assert.ok(limits.length > 5);
     for (const limit of limits) {
-      assert.deepEqual(limit, { timeout: GIT_CALL_TIMEOUT_MS, killSignal: "SIGKILL" });
+      assert.deepEqual(limit, {
+        timeout: GIT_CALL_TIMEOUT_MS,
+        killSignal: "SIGKILL",
+        windowsHide: true,
+      });
     }
   }));
 

@@ -203,6 +203,11 @@ Use a thread's Git actions to commit, push, and create a pull request. T3.CodeSh
 messages, review titles, and descriptions from your changes. Descriptions also draw on the work in
 the thread, including the checks it ran.
 
+In a GitHub fork, CodeShip opens pull requests in `origin` by default. To contribute to the
+parent repository, add it as a remote and select it with `gh repo set-default` in the checkout.
+Select your fork again to switch back. This also sets the repository for listing pull requests
+and looking them up by number.
+
 An existing fork PR can appear beside the branch even if you pushed without setting an upstream.
 If its badge is missing because several remotes hold that branch, set the branch's upstream to
 the intended remote with `git branch --set-upstream-to=<remote>/<branch>`.

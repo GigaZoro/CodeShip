@@ -8,6 +8,7 @@ import {
   addLinkedMachineRoute,
   ANOTHER_ADDRESS,
   defaultReverseLinkAccess,
+  linkBackShortfall,
   linkRequestFailureMessage,
   linkReverseRequest,
   settlementRequestDetails,
@@ -64,7 +65,7 @@ import { Input } from "../ui/input";
 import { stackedThreadToast, toastManager } from "../ui/toast";
 import { ITEM_ROW_CLASSNAME, ITEM_ROW_INNER_CLASSNAME } from "./itemRows";
 import { LinkAccessPicker } from "./LinkAccessPicker";
-import { LinkBackOption, toastLinkBackMissing } from "./LinkBackOption";
+import { LinkBackOption, toastLinkBackShortfall } from "./LinkBackOption";
 import { LinkAddressWarning, LinkMachineSelect } from "./LinkMachineSelect";
 import { LinkSeveralEnvironmentsAction } from "./LinkSeveralEnvironments";
 import { SettingsRow, SettingsSection } from "./settingsLayout";
@@ -590,8 +591,9 @@ export function LinkEnvironmentDialog({
     setBusy(false);
     if (result === null) return;
     if (result._tag === "Success") {
-      if (reversing && result.value.back?.status !== "linked") {
-        toastLinkBackMissing(result.value.label, source?.label ?? null);
+      const shortfall = linkBackShortfall(reversing, result.value);
+      if (shortfall !== undefined) {
+        toastLinkBackShortfall(shortfall, result.value.label, source?.label ?? null);
       } else {
         const names = { source: source?.label ?? "", target: result.value.label };
         toastManager.add({

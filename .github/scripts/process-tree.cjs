@@ -6,6 +6,8 @@ const { spawn, spawnSync } = require("node:child_process");
 // How long ending a tree may take, counted from the stop's start.
 const STOP_TREE_MS = 30 * 1000;
 const GONE_POLL_MS = 50;
+// How long a tree's output may stay open once the tree ended: what is left in the pipes is read well within it.
+const OUTPUT_DRAIN_MS = 2 * 1000;
 
 /** Signals every process of `group`; false when it has none left but zombies. */
 function signalGroup(group, name, deadline) {
@@ -68,10 +70,17 @@ function listProcesses(deadline) {
   return table;
 }
 
-/** The groups of the processes below the members of `groups`, other than those and the caller's own. */
-function groupsBelow(table, groups) {
+/**
+ * The groups of the processes below the members of `groups`, and below the stopped processes among `members` that
+ * left them, other than those groups and the caller's own.
+ */
+function groupsBelow(table, groups, members) {
   const children = Map.groupBy(table.keys(), (pid) => table.get(pid).ppid);
-  const tree = [...table].filter(([, { pgid }]) => groups.has(pgid)).map(([pid]) => pid);
+  const tree = [...table]
+    .filter(
+      ([pid, { pgid, stat }]) => groups.has(pgid) || (members.has(pid) && stat.startsWith("T")),
+    )
+    .map(([pid]) => pid);
   const seen = new Set(tree);
   for (const pid of tree) {
     for (const child of children.get(pid) ?? []) {
@@ -103,9 +112,14 @@ async function endGroup(group) {
   };
   let failure = null;
   try {
+    // A member inside setsid() when the stop arrives, as a daemon git detaches is, stops in a group of its own with
+    // parent 1, where neither the walk nor the group's kill reaches it, and stays stopped (AB#11346). So the walk
+    // also starts from the members listed before the stop that it finds stopped elsewhere.
+    const before = listProcesses(deadline);
+    const members = new Set([...before.keys()].filter((pid) => before.get(pid).pgid === group));
     stop(group);
     for (;;) {
-      const found = groupsBelow(listProcesses(deadline), new Set(groups));
+      const found = groupsBelow(listProcesses(deadline), new Set(groups), members);
       if (found.length === 0) break;
       if (performance.now() > deadline) {
         throw new Error(`the processes of ${group} went on starting groups past the stop's limit.`);
@@ -190,6 +204,25 @@ function spawnWindowsTree(command, args, options) {
 }
 
 /**
+ * Resolves once `child`'s output closed, after its tree ended. A process that left the tree before the stop still
+ * holds the pipes it inherited, and would keep them open forever if it stopped, so the output it has not closed
+ * within OUTPUT_DRAIN_MS is closed here.
+ */
+async function outputClosed(child, closed) {
+  let timer;
+  const drained = new Promise((resolveDrain) => {
+    timer = setTimeout(resolveDrain, OUTPUT_DRAIN_MS);
+  });
+  try {
+    if ((await Promise.race([closed.then(() => true), drained])) === true) return;
+  } finally {
+    clearTimeout(timer);
+  }
+  for (const stream of child.stdio) stream?.destroy();
+  await closed;
+}
+
+/**
  * Spawns `command` as `spawn` would. `stop()` ends it with every process it started; `done` settles once the command
  * and those processes are gone, to `{ code, signal, stopped }`, where `stopped` says a stop ended the command. A stop
  * that fails rejects `done` at once. On POSIX the tree also ends when the command exits.
@@ -226,14 +259,19 @@ function spawnTree(command, args, { stdio, shell = false, ...options } = {}) {
     if (message.error) failed = Object.assign(new Error(message.error), { code: message.code });
     void end();
   });
-  child.on("exit", () => void end());
   child.on("error", reject);
-  child.on("close", () => {
-    end().then(() => {
-      if (failed) reject(failed);
-      else
-        resolve({ ...(status ?? { code: null, signal: null }), stopped: stopRequested && !status });
-    }, reject);
+  const closed = new Promise((resolveClose) => child.once("close", resolveClose));
+  child.once("exit", () => {
+    end()
+      .then(() => outputClosed(child, closed))
+      .then(() => {
+        if (failed) reject(failed);
+        else
+          resolve({
+            ...(status ?? { code: null, signal: null }),
+            stopped: stopRequested && !status,
+          });
+      }, reject);
   });
   const stop = () => {
     stopRequested = true;

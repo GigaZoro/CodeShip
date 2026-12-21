@@ -1,6 +1,6 @@
 import { scopeThreadRef } from "@t3tools/client-runtime/environment";
 import type { EnvironmentId, ThreadId } from "@t3tools/contracts";
-import { CircleCheckIcon, CircleDotIcon, CircleIcon } from "lucide-react";
+import { CircleCheckIcon, CircleDotIcon, CircleIcon, CirclePauseIcon } from "lucide-react";
 import { useLayoutEffect, useRef } from "react";
 
 import { cn } from "../../lib/utils";
@@ -12,6 +12,11 @@ import { msg, t } from "~/i18n";
 const STEP_ICON = {
   completed: { Icon: CircleCheckIcon, className: "text-tool-success", label: msg("Done") },
   running: { Icon: CircleDotIcon, className: "text-tool-running", label: msg("In progress") },
+  unfinished: {
+    Icon: CirclePauseIcon,
+    className: "text-muted-foreground",
+    label: msg("Unfinished"),
+  },
   pending: { Icon: CircleIcon, className: "text-muted-foreground/70", label: msg("To do") },
 } as const;
 
@@ -41,7 +46,7 @@ export function ThreadTasksPanel(props: {
     <ThreadDetailsSection
       // It comes and goes with each run, so it scrolls rather than changing the card's density.
       headingId="thread-details-tasks-heading"
-      title={t("Tasks")}
+      title={tasks.historical ? t("Last plan") : t("Tasks")}
       actions={
         <span className="text-2xs tabular-nums text-muted-foreground">
           {t("{completed} of {total} done", {

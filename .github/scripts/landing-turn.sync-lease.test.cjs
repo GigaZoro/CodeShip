@@ -9,12 +9,10 @@ const {
   SYNC_LEASE_TTL_MS,
   TURN_ENV,
   claimSyncLease,
-  land,
-  pushChecked,
   releaseSyncLease,
   verifyPush,
-  withTurn,
 } = require("./landing-turn.cjs");
+const { land, pushChecked, withTurn } = require("./landing-turn.api.testkit.cjs");
 const { ZERO } = require("./landing-turn.env.testkit.cjs");
 const { setup, setupGatedRepo } = require("./landing-turn.repo.testkit.cjs");
 const { recordPass } = require("./check-changed-receipt.cjs");
@@ -307,6 +305,45 @@ test("the sync lease lasts its TTL from the last renewal, and only its own tranc
     );
     assert.equal(git(origin, "for-each-ref", "--format=%(refname)", SYNC_LEASE_REF), "");
   } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("a renewal reads the lease its clone wrote without fetching it, and fetches one another clone wrote", () => {
+  const { root, git, origin, clone } = setup();
+  const trace = path.join(root, "git-trace.jsonl");
+  try {
+    const sync = clone("sync");
+    const other = clone("other");
+    const claim = (cwd) =>
+      claimSyncLease({
+        cwd,
+        remote: origin,
+        upstream: ELSEWHERE_UPSTREAM,
+        run: RUN,
+        paths: ["contested.txt"],
+      });
+    claim(sync);
+    const own = git(origin, "rev-parse", SYNC_LEASE_REF);
+    process.env.GIT_TRACE2_EVENT = trace;
+
+    claim(sync);
+    const renewed = git(origin, "rev-parse", SYNC_LEASE_REF);
+    claim(other);
+
+    const fetches = fs
+      .readFileSync(trace, "utf8")
+      .trim()
+      .split("\n")
+      .map((line) => JSON.parse(line))
+      .filter(({ event, argv }) => event === "start" && argv.includes("fetch"))
+      .map(({ argv }) => argv.at(-1));
+    assert.deepEqual(
+      [own, renewed].map((sha) => fetches.filter((fetched) => fetched === sha).length),
+      [0, 1],
+    );
+  } finally {
+    delete process.env.GIT_TRACE2_EVENT;
     fs.rmSync(root, { recursive: true, force: true });
   }
 });

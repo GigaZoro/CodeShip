@@ -113,6 +113,7 @@ import {
   projectGroupingModeFromToggle,
   readLastEnabledProjectGroupingMode,
   rememberEnabledProjectGroupingMode,
+  PROJECT_DEFAULTS_RESTORE_PAGE,
   pageRestorePlan,
   projectScopedRestorePlan,
   syncAutoSettleDaysField,
@@ -129,6 +130,7 @@ import {
   alternateComposerDispatchAction,
 } from "@t3tools/client-runtime/state/composer-dispatch";
 import { searchableSetting } from "./settingsSearch";
+import { settingsBreadcrumbLabel } from "./SettingsBreadcrumb";
 import { LanguageSettingsRow } from "./LanguageSettingsRow";
 import {
   AutomatedStartMemoryGuardRow,
@@ -586,6 +588,14 @@ export function useSettingsRestore(page: string | null, onRestored?: () => void)
           ]
         : [];
 
+  const section =
+    page === PROJECT_DEFAULTS_RESTORE_PAGE
+      ? t("Project defaults")
+      : page === "/settings/providers"
+        ? t("Models")
+        : page === null
+          ? null
+          : t(settingsBreadcrumbLabel(page) ?? msg("Settings"));
   const restoreDefaults = async () => {
     if (changedSettingLabels.length === 0) return;
     const plans = settingsPlans();
@@ -596,9 +606,9 @@ export function useSettingsRestore(page: string | null, onRestored?: () => void)
     const api = readLocalApi();
     const confirmed = await (api ?? ensureLocalApi()).dialogs.confirm(
       [
-        page === null
+        section === null
           ? t("Restore every setting to its default?")
-          : t("Reset this page to defaults?"),
+          : t("Reset {section} to defaults?", { section }),
         t("This will reset: {settings}.", { settings: changedSettingLabels.join(", ") }),
         ...(machines.length > 0
           ? [t("Applies to: {machines}.", { machines: machines.join(", ") })]
@@ -694,6 +704,7 @@ export function useSettingsRestore(page: string | null, onRestored?: () => void)
   return {
     changedSettingLabels,
     restoreDefaults,
+    section,
   };
 }
 
@@ -991,11 +1002,11 @@ export function GeneralSettingsPanel() {
       <SettingsSection id="confirmations" title={t("Confirmations")}>
         <SettingsRow
           {...searchableSetting("terminal-close-confirmation")}
-          description={t("Ask before closing terminals and stopping their running processes.")}
+          description={t("Ending a session stops its running process and clears its history.")}
           resetAction={
             settings.confirmTerminalClose !== DEFAULT_UNIFIED_SETTINGS.confirmTerminalClose ? (
               <SettingResetButton
-                label={t("terminal close confirmation")}
+                label={t("confirmation before ending terminal sessions")}
                 onClick={() =>
                   updateSettings({
                     confirmTerminalClose: DEFAULT_UNIFIED_SETTINGS.confirmTerminalClose,
@@ -1010,7 +1021,7 @@ export function GeneralSettingsPanel() {
               onCheckedChange={(checked) =>
                 updateSettings({ confirmTerminalClose: Boolean(checked) })
               }
-              aria-label={t("Confirm terminal closing")}
+              aria-label={t("Confirm before ending terminal sessions")}
             />
           }
         />
@@ -2063,7 +2074,7 @@ function ScheduledTaskPlacementSelect() {
     >
       <SelectTrigger
         size="sm"
-        className="w-full sm:w-44"
+        className="w-full sm:w-auto sm:min-w-44 sm:max-w-full"
         aria-label={t("Show new scheduled tasks in")}
       >
         <SelectValue>
@@ -2701,7 +2712,8 @@ function ResetAllSettingsRow() {
       control={
         <Button
           size="sm"
-          variant="outline"
+          variant="destructive-outline"
+          aria-label={t("Reset all settings")}
           disabled={changedSettingLabels.length === 0}
           onClick={() => void restoreDefaults()}
         >
@@ -2845,6 +2857,9 @@ export function MaintenanceSettingsPanel() {
             </Button>
           }
         />
+      </SettingsSection>
+
+      <SettingsSection title={t("Restore defaults")}>
         <ResetAllSettingsRow />
       </SettingsSection>
 

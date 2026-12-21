@@ -90,6 +90,8 @@ vi.mock("../../components/ui/Button", () => ({
 }));
 vi.mock("../../components/ui/AppActivityIndicator", () => ({ AppActivityIndicator: () => null }));
 vi.mock("../../components/ui/AppText", () => ({ AppText: Contents }));
+vi.mock("../../components/ui/Sheet", () => ({ Sheet: Contents }));
+vi.mock("../../components/ui/ThemedSwitch", () => ({ ThemedSwitch: () => null }));
 vi.mock("../../components/ui/AppSymbol", () => ({ SymbolView: () => null }));
 vi.mock("../../components/ui/ScreenScrollView", () => ({
   ScreenScrollView: ({
@@ -697,6 +699,84 @@ it("an empty mobile Limits section displays its message without a minute subscri
   await screen.render(<UsageLimitsSection selectedEnvironmentIds={null} failedLabels={[]} />);
   expect(screen.container.textContent).toContain("No provider on the selected environments");
   expect(minute).not.toHaveBeenCalled();
+});
+
+it("keeps the original mobile report open when another machine supplies matching readings", async () => {
+  const { UsageLimitAccountScreen } =
+    await vi.importActual<typeof import("./UsageLimitsPooled")>("./UsageLimitsPooled");
+  await using screen = setup("limits");
+  const checkedAt = "2026-11-22T12:00:00Z";
+  vi.useFakeTimers({ now: Date.parse(checkedAt) });
+  using _timers = { [Symbol.dispose]: () => vi.useRealTimers() };
+  state.limitPresentations = new Map(
+    ["Server", "Desk"].map((label, machine) => [
+      EnvironmentId.make(label),
+      {
+        entry: { target: { label } },
+        serverConfig: {
+          providers: [0, 1].map((i) => {
+            const week = {
+              id: "seven_day",
+              kind: "weekly" as const,
+              label: "Weekly",
+              usedPercent: 60,
+              resetsAt: `2026-11-${23 + i}T12:00:00Z`,
+            };
+            return {
+              instanceId: ProviderInstanceId.make(`claude_${i}`),
+              displayName: `${label} ${i}`,
+              driver: ProviderDriverKind.make("claudeAgent"),
+              enabled: true,
+              installed: true,
+              status: "ready" as const,
+              version: null,
+              checkedAt,
+              models: [],
+              slashCommands: [],
+              skills: [],
+              auth: {
+                status: "authenticated" as const,
+                ...(machine ? {} : { profileId: `oauth-token:000000000000000${i}` }),
+              },
+              usageLimits: machine
+                ? {
+                    checkedAt,
+                    accountKey: `plan-${i}`,
+                    windows: [week, { ...week, id: "seven_day_fable" }],
+                  }
+                : {
+                    checkedAt,
+                    streamOnly: true as const,
+                    windows: [{ ...week, observedAt: checkedAt }],
+                  },
+            };
+          }),
+        },
+      },
+    ]),
+  );
+  const [stream, , full] = collectLimitAccounts(state.limitPresentations);
+  const open = (accountKey: string, showSeparate = false) =>
+    screen.render(
+      <UsageLimitAccountScreen
+        route={{
+          params: {
+            accountKey,
+            windowId: "seven_day",
+            windowKind: "weekly",
+            environmentIds: null,
+            showSeparate,
+          },
+        }}
+      />,
+    );
+  await open(full!.key);
+  expect(screen.container.textContent).toContain("Server 0 · Server");
+  await open(full!.key, true);
+  expect(screen.container.textContent).not.toContain("Possible match");
+  await open(stream!.key);
+  expect(screen.container.textContent).toContain("Server 0");
+  expect(screen.container.textContent).not.toContain("Desk 0");
 });
 
 it("counts a reset credit's expiry down on the mobile account screen with no reset ahead", async () => {

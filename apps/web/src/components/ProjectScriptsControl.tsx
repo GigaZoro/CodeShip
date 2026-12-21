@@ -231,6 +231,7 @@ export default function ProjectScriptsControl({
           <SharedTooltipTrigger
             render={
               <ThreadDetailsControl
+                usageId="scripts.run"
                 size="xs"
                 variant="ghost"
                 part="primary"
@@ -258,6 +259,7 @@ export default function ProjectScriptsControl({
                 <MenuTrigger
                   render={
                     <ThreadDetailsControl
+                      usageId="scripts.more"
                       size="sm"
                       variant="ghost"
                       part="secondary"
@@ -285,6 +287,7 @@ export default function ProjectScriptsControl({
           ref={anchorRef}
         >
           <ThreadDetailsControl
+            usageId="scripts.menu"
             size="sm"
             variant="ghost"
             part="primary"
@@ -301,6 +304,7 @@ export default function ProjectScriptsControl({
             <MenuTrigger
               render={
                 <ThreadDetailsControl
+                  usageId="scripts.choose"
                   size="sm"
                   variant="ghost"
                   part="secondary"
@@ -316,7 +320,13 @@ export default function ProjectScriptsControl({
           </Menu>
         </div>
       ) : (
-        <ThreadDetailsControl size="xs" variant="ghost" part="row" onClick={openAddDialog}>
+        <ThreadDetailsControl
+          usageId="scripts.add"
+          size="xs"
+          variant="ghost"
+          part="row"
+          onClick={openAddDialog}
+        >
           <PlusIcon className="size-3.5" />
           <span className={cn("ml-0.5", THREAD_DETAILS_PANEL_LABEL_CLASS)}>{t("Add action")}</span>
         </ThreadDetailsControl>

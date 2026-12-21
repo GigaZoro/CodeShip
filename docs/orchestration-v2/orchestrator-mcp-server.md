@@ -14,9 +14,12 @@ See [01 · architecture](../internals/01_architecture.md) for the shared archite
 
 `delegate_task`, `create_threads`, and `t3_thread_launch` refuse a new thread
 whose first turn would start on such an account, Auto routing included, before
-anything is created. A retry of an accepted launch still replays. Only a
-provider's usage-limit failure marks an account; a usage window at 100% does
-not, because extra usage can still run there.
+anything is created. A retry of an accepted launch still replays. CodeShip checks
+both provider refusals and exhausted windows for the selected model. Claude
+extra usage never counts as included capacity. A confirmed promotional grant
+can cover the next request only while its billing checks and limits permit it.
+When the provider gives no reset time, the account can still be limited even
+if `limitedUntil` is absent.
 
 ## `delegate_task`
 
@@ -60,7 +63,9 @@ destination fetches the commit if needed and refuses an unavailable commit with
 `worktree_commit_unavailable` before creating a worktree. The pinned delegate's
 first turn waits for setup to succeed at the requested commit. The wait ends
 after 10 minutes without setup output or 30 minutes in total. A timeout fails
-the launch even if the setup action continues and finishes later. Worktree delegates
+the launch and stops the setup action it started. CodeShip's own setup script
+writes a line at least every minute while it works, so only a setup that stopped
+making progress goes quiet that long. Worktree delegates
 without an explicit commit follow the project's action settings.
 
 Each independent delegated review round uses a new `delegate_task` call with the
@@ -68,13 +73,23 @@ original brief, prior findings, responses, and unresolved objections. Track each
 reviewer by its own `taskId` and give each reviewer call its own
 `clientRequestId`, reused only to retry that call: parallel reviewers share a
 round, and a repeated key returns the first reviewer instead of starting another.
-The parent thread counts its `role: "review"` tasks in rounds, and the result's
+The parent thread counts in rounds each task with `role: "review"`, given in the
+call or declared by its workflow participant. The result's
 `reviewRound` reports the task's round. Reviewers started while the latest round
 is unanswered join that round, so parallel reviewers of one diff share it. A
 review that would be round 4 is refused with `review_round_limit`, quoting the
 review rule that a third round still finding blocking defects means re-plan or
-split the change. A call with `newReviewPart`, one line saying how the change
-was re-planned or split, starts round 1 of a new part instead. While that round
+split the change. The one exception is a rebase review: once every round 3 review
+has finished and each verdict they recorded approves one commit, one pinned local
+review of that commit rebased onto a later base may follow. The server checks it in
+git before the orchestrator admits it: the new base descends from the approved one,
+the candidate has no merge commit and does not contain the approved commit, and it
+changes nothing beyond git's replay of the approved change onto the new base, apart
+from the paths that replay conflicts in. Further reviewers of the same commit join it
+until it is answered. Any other review, including a second rebase review, is refused,
+and remote reviewers are never admitted to that round. A call with
+`newReviewPart`, one line saying how the change was re-planned or split, starts
+round 1 of a new part instead. While that round
 is unanswered, more reviewers of the part join it by repeating the same line or
 leaving `newReviewPart` out; a different line starts another part.
 For a review of another local checkout, pass `reviewTarget: { path, head }` with an
@@ -93,34 +108,44 @@ main changed meanwhile is touched, imported or imported by the change, the call 
 refused with `review_unchanged` and starts no reviewer or round. When only part of the
 change is new, the reviewer's brief names the delta since the reviewed commit. The check
 does not prove CI is green on the commit. An implicit review run in its own worktree
-always reviews the full change and can [leave a record](#t3_review_records). A round is
-answered once a run in one of its reviewers' threads completes; a failed or
-cancelled reviewer leaves it open for a retry, and follow-up work in a
-reviewer's thread is not a round of its own.
+always reviews the full change and can [leave a record](#t3_review_records). A pinned
+review answers its round when the server records its outcome. An unpinned review
+answers when its reviewer completes. A follow-up in the same thread starts no round.
 
 ## `t3_review_records`
 
 A completed review task can leave its verdict as a server object, so an approval can be read after
 the chat moved on. No rebase or landing gate may rely on one until AB#10400 closes. A record exists
-for an explicit `role: "review"` in this environment with a verified `reviewTarget`,
-or a local review whose own worktree is pinned to `worktreeCommit` or the asking
-thread's HEAD. For a linked review with `worktreeCommit`, the parent tracks
-the requested SHA in the delegated review round. Structured verdict records
-are supported on this environment's local reviews.
-For shared isolation, the target must have the expected HEAD and no uncommitted tracked
-changes at admission, turn start, and verdict submission. For worktree isolation, turn
-start checks the named target and the reviewer's own pinned checkout. The reviewer
-reads the committed tree at the requested HEAD.
+for a `role: "review"` task in this environment with a verified `reviewTarget`,
+a local review whose own worktree is pinned to `worktreeCommit` or the asking
+thread's HEAD, or a linked-environment review pinned to `worktreeCommit`. The linked
+environment judges its reviewer's first turn, since only it sees that thread, and reports
+it when the run ends; the record here names it as `reviewerEnvironmentId`. Such a review fails
+before launch with an update hint when the linked environment runs a T3.CodeShip too old to
+report that turn. For shared isolation, the target must have the expected HEAD and no
+uncommitted tracked changes at admission, turn start, and verdict submission. For worktree
+isolation, turn start checks the named target and the reviewer's own pinned checkout, in the
+linked environment too. The reviewer reads the committed tree at the requested HEAD.
 A verdict is recorded
 only when the reviewer's first turn is all that happened in its thread: one run with one attempt,
 the task as its only instruction, unedited, and no question answered or approval commented on. So a
-wake (from the server or the provider), a resume, a restarted turn, a follow-up or steering message,
-even one cancelled before delivery, records nothing: which later turns are harmless is never judged,
-because each could carry a verdict about another request or an unverified checkout. The reviewer is
-told to finish in that turn, and a review that did not has to be asked again. Assignment-isolated
-and linked-environment reviews, and failed or cancelled runs, record nothing.
+wake, a resume, a second attempt, or a follow-up or steering message, even one cancelled
+before delivery, invalidates the turn. Each could carry a verdict about another request or
+an unverified checkout. Assignment-isolated reviews and linked ones without
+`worktreeCommit` have no pinned subject and leave no record.
+
+If a server restart interrupts a pinned review, the server ends the task. The completion
+wake explains the interruption and `task_status` returns `reviewUnrecorded`.
+Start a fresh `delegate_task` with the same commit and a new `clientRequestId`.
+It joins the round if the round is still open. The third server interruption in a
+round uses up that round. An unrecorded review never approves a change, even
+when its report says it did. Its entry in `t3_review_records` has an `unrecorded`
+reason and null verdict and reviewer. Older completed attempts with no outcome
+have the reason `legacy_unknown`.
+
 The record keeps HEAD, where it left the default branch, its tree,
-the branch and the account and model that ran, written in the event that completes the task. Only
+the branch and the account and model that ran, written in the event that completes the task. A
+linked-environment record keeps only HEAD, so a consumer that compares `base` or `tree` rejects it. Only
 the delegation tool can pin that commit: a client's command cannot.
 
 The verdict is data, never read from the report: the server asks a pinned reviewer's run for
@@ -128,7 +153,7 @@ The verdict is data, never read from the report: the server asks a pinned review
 the submission must also name the matching `head`. A mismatched commit is rejected.
 A run that completes without
 submitting is recorded as `unstated`, which approves nothing, and a submission that reaches
-the completed run does not count. Review rounds do not read the verdict yet: a `blocked` reviewer still answers its round.
+the completed run does not count. Both `blocked` and `unstated` answer their round.
 `t3_review_records` lists a project's records, newest first, by `branch` and/or `head` (`projectId`
 defaults to the caller's, `limit` 1 to 100, default 20). A consumer that must not approve more than
 was reviewed also compares `base` or `tree`.
@@ -221,9 +246,10 @@ Lists a thread's `t3_command_run` commands, newest first (`limit` 1 to 100, defa
 defaults to the caller's). Each receipt is what the server recorded, never what the agent said: the
 command, its folder, the git checkout and commit that folder had when the command started (read
 before the command runs, so a command that commits or lands still names the commit it ran at; null
-outside git), its status and exit code, and the SHA-256 of the UTF-8 "Last output" its end
-reported. A report that quotes that tail can be checked against the hash. The settle gate reads the
-same receipts through `CommandRunner.receipts`.
+outside git), its status and exit code, when it was queued if it waited for memory or CPU before it
+started, and the SHA-256 of the UTF-8 "Last output" its end reported. A report that quotes that tail
+can be checked against the hash. The settle gate reads the same receipts through
+`CommandRunner.receipts`.
 
 ## `t3_thread_launch`
 
@@ -266,6 +292,7 @@ orchestration_error
 thread_credential_required
 target_required
 memory_short
+disk_full
 auto_mode_unavailable
 no_answer
 unreachable
@@ -275,6 +302,10 @@ peer_envelope_error
 peer_schema_error
 version_mismatch
 ```
+
+`disk_full` means the receiving machine refused the start because the repository
+or worktree volume had too little space. The failure reports `freeBytes`.
+Free space on that machine before retrying.
 
 `no_answer` means the linked environment did not complete its handshake or
 return the tool reply. `executed: "no"` means the tool was never sent.

@@ -7,7 +7,10 @@ export type SettleGateUnmergedWork =
   | { readonly checkFailed: string }
   | null;
 
-type SettleGateReceipt = Pick<OrchestratorMcpCommandReceipt, "command" | "status" | "exitCode">;
+type SettleGateReceipt = Pick<
+  OrchestratorMcpCommandReceipt,
+  "command" | "status" | "exitCode" | "assertionOutcome"
+>;
 
 export interface SettleGateInput {
   /**
@@ -69,6 +72,10 @@ export function settleRefusals(input: SettleGateInput): ReadonlyArray<string> {
     if (newest === undefined) {
       reasons.push(
         `The worktree differs from its snapshot when this chat started (or has none), and no check or test ran through t3_command_run, so no receipt shows the work was verified. ${receiptsSeen(input.receipts)} Run the checks with t3_command_run.`,
+      );
+    } else if (newest.assertionOutcome !== undefined) {
+      reasons.push(
+        `A failing-first reproduction cannot verify a fix. Run a separate passing check. ${shown(newest)}.`,
       );
     } else if (newest.status !== "exited" || newest.exitCode !== 0) {
       reasons.push(

@@ -35,6 +35,7 @@ import {
   resolveClaudeSdkExecutablePath,
 } from "../../provider/Drivers/ClaudeExecutable.ts";
 import * as ClaudeAdapterV2 from "./ClaudeAdapterV2.ts";
+import { BUNDLED_CLAUDE_MODEL_CATALOG } from "../../provider/ClaudeModelCatalog.ts";
 import { claudeTaskOutputRoot } from "./ClaudeTaskOutputTail.ts";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import * as ProviderInstallationGate from "../../provider/ProviderInstallationGate.ts";
@@ -1063,9 +1064,12 @@ function layerClaudeProviderAdapterRegistryReplay(
               enabled: true,
               config: DEFAULT_CLAUDE_SETTINGS,
             },
-            options.onAuthenticationFailed === undefined
-              ? {}
-              : { onAuthenticationFailed: options.onAuthenticationFailed },
+            {
+              modelCatalog: Effect.succeed(BUNDLED_CLAUDE_MODEL_CATALOG),
+              ...(options.onAuthenticationFailed === undefined
+                ? {}
+                : { onAuthenticationFailed: options.onAuthenticationFailed }),
+            },
           ).pipe(Effect.map((adapter) => [adapter])),
         ),
       ),
@@ -1586,6 +1590,7 @@ async function recordClaudeStreamingQuery(input: {
         }
       : undefined;
   const options = ClaudeAdapterV2.makeClaudeQueryOptions({
+    modelCatalog: BUNDLED_CLAUDE_MODEL_CATALOG,
     modelSelection: input.modelSelection,
     nativeThreadId: input.sessionId,
     resume: false,
@@ -1763,6 +1768,7 @@ async function recordClaudeActiveSteeringQuery(input: {
         }
       : undefined;
   const options = ClaudeAdapterV2.makeClaudeQueryOptions({
+    modelCatalog: BUNDLED_CLAUDE_MODEL_CATALOG,
     modelSelection: input.modelSelection,
     nativeThreadId: input.sessionId,
     resume: false,
@@ -1839,6 +1845,7 @@ async function recordClaudeRestartingQueries(input: {
   for (const [index, prompt] of input.prompts.entries()) {
     const promptQueue = new RecordingPromptQueue();
     const options = ClaudeAdapterV2.makeClaudeQueryOptions({
+      modelCatalog: BUNDLED_CLAUDE_MODEL_CATALOG,
       modelSelection: input.modelSelection,
       nativeThreadId: input.sessionId,
       resume: index > 0,
@@ -1932,6 +1939,7 @@ async function recordClaudeResumeAtCursorQuery(input: {
 
   const sourcePromptQueue = new RecordingPromptQueue();
   const sourceOptions = ClaudeAdapterV2.makeClaudeQueryOptions({
+    modelCatalog: BUNDLED_CLAUDE_MODEL_CATALOG,
     modelSelection: input.modelSelection,
     nativeThreadId: input.sessionId,
     resume: false,
@@ -2002,6 +2010,7 @@ async function recordClaudeResumeAtCursorQuery(input: {
     const resumedPromptQueue = new RecordingPromptQueue();
     const resumedOptions = {
       ...ClaudeAdapterV2.makeClaudeQueryOptions({
+        modelCatalog: BUNDLED_CLAUDE_MODEL_CATALOG,
         modelSelection: input.modelSelection,
         nativeThreadId: input.sessionId,
         resume: true,
@@ -2115,6 +2124,7 @@ async function recordClaudeForkSessionQuery(input: {
 
   const sourcePromptQueue = new RecordingPromptQueue();
   const sourceOptions = ClaudeAdapterV2.makeClaudeQueryOptions({
+    modelCatalog: BUNDLED_CLAUDE_MODEL_CATALOG,
     modelSelection: input.modelSelection,
     nativeThreadId: input.sessionId,
     resume: false,
@@ -2219,6 +2229,7 @@ async function recordClaudeForkSessionQuery(input: {
 
       const targetPromptQueue = new RecordingPromptQueue();
       const targetOptions = ClaudeAdapterV2.makeClaudeQueryOptions({
+        modelCatalog: BUNDLED_CLAUDE_MODEL_CATALOG,
         modelSelection: input.modelSelection,
         nativeThreadId: forked.sessionId,
         resume: true,
@@ -2277,6 +2288,7 @@ async function recordClaudeForkSessionQuery(input: {
     if (sourceContinuationPromptCount > 0) {
       const continuationPromptQueue = new RecordingPromptQueue();
       const continuationOptions = ClaudeAdapterV2.makeClaudeQueryOptions({
+        modelCatalog: BUNDLED_CLAUDE_MODEL_CATALOG,
         modelSelection: input.modelSelection,
         nativeThreadId: input.sessionId,
         resume: true,
@@ -2367,6 +2379,7 @@ async function recordInterruptedClaudeQuery(input: {
 }): Promise<void> {
   const promptQueue = new RecordingPromptQueue();
   const options = ClaudeAdapterV2.makeClaudeQueryOptions({
+    modelCatalog: BUNDLED_CLAUDE_MODEL_CATALOG,
     modelSelection: input.modelSelection,
     nativeThreadId: input.sessionId,
     resume: input.resume,
@@ -2548,6 +2561,7 @@ async function recordClaudeInterruptRestartQuery(input: {
 
   const secondPromptQueue = new RecordingPromptQueue();
   const secondOptions = ClaudeAdapterV2.makeClaudeQueryOptions({
+    modelCatalog: BUNDLED_CLAUDE_MODEL_CATALOG,
     modelSelection: input.modelSelection,
     nativeThreadId: input.sessionId,
     resume: true,

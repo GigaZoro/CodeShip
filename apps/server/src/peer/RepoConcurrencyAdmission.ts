@@ -1,6 +1,8 @@
+import * as NodePath from "@effect/platform-node/NodePath";
 import {
   type EnvironmentId,
   type ProjectId,
+  type ScheduledTaskId,
   ForwardCompatibleOptional,
   NonNegativeInt,
   ThreadId,
@@ -40,6 +42,12 @@ import * as ProjectEnrichmentService from "../project/ProjectEnrichmentService.t
 import * as ProjectService from "../project/ProjectService.ts";
 import * as HostResources from "../resourceTelemetry/HostResources.ts";
 import * as MemoryAdmission from "../resourceTelemetry/MemoryAdmission.ts";
+import * as VcsProcess from "../vcs/VcsProcess.ts";
+import {
+  diskMetadataDirectories,
+  makeGitDiskDirectoryReader,
+  makeWorktreesDirectoryReader,
+} from "../worktreesDirectory.ts";
 import { implementationGateFailure } from "./ImplementationGates.ts";
 import { makeMainBranchHealth } from "./MainBranchHealth.ts";
 import * as MachinePlacement from "./MachinePlacement.ts";
@@ -150,7 +158,9 @@ export interface RepoConcurrencyDecision {
   readonly repoKey: string | null;
   readonly breakdown: ReadonlyArray<RepoConcurrencyMachineCount>;
   readonly gateFailure?: NonNullable<ReturnType<typeof implementationGateFailure>>;
+  readonly reservedForDrain?: 1;
   readonly memoryShortage?: MemoryShortage;
+  readonly diskShortage?: HostResources.DiskShortage;
   readonly observedAtMs?: number;
   /**
    * The landing chat whose unit this child joins in a seat a waiting member lends, so it takes
@@ -171,14 +181,20 @@ export type RepoConcurrencyReservationResult<A> =
   | { readonly admitted: true; readonly decision: RepoConcurrencyDecision; readonly value: A }
   | { readonly admitted: false; readonly decision: RepoConcurrencyDecision };
 
+export const CAPACITY_RETRY = Duration.minutes(2);
+// Leave a full retry interval for scheduler skew. An abandoned retry must not strand a seat.
+const DRAIN_RETRY_WINDOW = 2n * Duration.toNanosUnsafe(CAPACITY_RETRY);
+
 export interface RepoConcurrencyCheckInput {
   readonly projectId: ProjectId;
   /**
    * `drain` is work that lands finished changes: this machine's seats and memory judge it in
-   * either mode. `slot_move` is a chat taking the slot it holds into another checkout: judged
-   * like a drain when admission is enforced, by that repository's count in shadow mode.
+   * either mode. A `slot_move` takes an existing slot into another checkout. Shadow mode
+   * also checks the destination repository cap for that move.
    */
   readonly scheduledPurpose?: "implementation" | "drain" | "slot_move";
+  /** Matches a scheduled drain's precheck to its reservation, even across a slow run condition. */
+  readonly drainTaskId?: ScheduledTaskId;
   /** Number of new implementation threads being admitted in this request (defaults to 1). */
   readonly requestedCount?: number;
   /** An idle local thread this request wakes: it is the requested slot, so it is not also counted. */
@@ -195,6 +211,8 @@ export interface RepoConcurrencyCheckInput {
    * this checkout when the thread has none, such as a root chat landing another repository.
    */
   readonly checkoutPath?: string | null;
+  /** A fresh checkout also needs space on the configured worktree volume. */
+  readonly createsWorktree?: boolean;
   /** Who sent the messages this wake starts; only a drain sender makes it rework. */
   readonly senderThreadIds?: ReadonlyArray<ThreadId>;
   /**
@@ -212,6 +230,8 @@ export interface RepoConcurrencyCheckInput {
 export interface RepoConcurrencyAdmissionOptions {
   readonly limit?: number;
   readonly probeTimeout?: Duration.Input;
+  readonly worktreesDirectory?: Effect.Effect<string | null>;
+  readonly commonGitDir?: (root: string) => Effect.Effect<string>;
 }
 
 /** What a peer published for this repository, by its first matching key. */
@@ -296,6 +316,9 @@ function runningOnly(entry: RepoConcurrencyMachineCount): RepoConcurrencyMachine
 
 /** The cap reached, with its counts, as the start of a refusal or of a queued send's reason. */
 function describeRepoConcurrencyFull(decision: RepoConcurrencyDecision): string {
+  if (decision.reservedForDrain) {
+    return `This machine uses ${decision.activeCount} of ${decision.limit} implementation seats. One more is reserved for a scheduled drain.`;
+  }
   if (decision.gateFailure) {
     return {
       machine_full: `This machine holds ${decision.activeCount} of ${decision.limit} implementation seats. The request needs ${decision.requestedCount} more.`,
@@ -339,12 +362,19 @@ interface AdmissionTarget {
   readonly workspaceRoot: string;
 }
 
-/** What a start with no repository is checked against when drain admission still applies. */
+/** What a start with no repository is checked against for the machine gate. */
 const NO_REPOSITORY_TARGET: AdmissionTarget = { keys: [], workspaceRoot: "" };
 
 export function formatRepoConcurrencyFailure(
   decision: RepoConcurrencyDecision,
 ): OrchestratorMcpFailure {
+  if (decision.diskShortage) {
+    return new OrchestratorMcpFailure({
+      code: "disk_full",
+      freeBytes: decision.diskShortage.freeBytes,
+      message: HostResources.describeDiskShortage(decision.diskShortage),
+    });
+  }
   if (decision.memoryShortage !== undefined) {
     return new OrchestratorMcpFailure({
       code: "memory_short",
@@ -404,6 +434,9 @@ const REPO_CAP_QUEUED_ADVICE =
 
 /** Why a send to an idle implementation thread was queued instead of started. */
 export function formatRepoCapQueuedReason(decision: RepoConcurrencyDecision): string {
+  if (decision.diskShortage) {
+    return `This message is queued until disk space is available. ${HostResources.describeDiskShortage(decision.diskShortage)}`;
+  }
   return `${describeRepoConcurrencyFull(decision)} ${REPO_CAP_QUEUED_ADVICE}`;
 }
 
@@ -423,6 +456,10 @@ const fallbackOnNonInterrupt = <A, E, R>(
 export class RepoConcurrencyAdmission extends Context.Service<
   RepoConcurrencyAdmission,
   {
+    /** Transfer a retry's priority to this occurrence before checking its other gates. */
+    readonly beginDrainRetry?: (taskId: ScheduledTaskId) => Effect.Effect<void>;
+    /** Release a precheck that ended without a launch, leaving a capacity retry in place. */
+    readonly finishDrainCheck?: (taskId: ScheduledTaskId) => Effect.Effect<void>;
     readonly lastObservedFleetSeats?: Effect.Effect<number | undefined>;
     readonly parkedImplementationSlots?: Effect.Effect<
       NonNullable<OrchestratorMcpMachineCapacity["parkedImplementationSlots"]>
@@ -450,7 +487,7 @@ export class RepoConcurrencyAdmission extends Context.Service<
       input: Pick<RepoConcurrencyCheckInput, "projectId" | "wakeThreadId" | "checkoutPath">,
     ) => Effect.Effect<string>;
     /**
-     * Checks and reserves under the repository lock, then holds the slots until `use` exits.
+     * Checks and reserves under the machine lock, then holds the slots until `use` exits.
      * `shouldYield` runs under the lock before reserving. Keep it local and never nest reservations.
      */
     readonly withReservation: <A, E, R>(
@@ -510,6 +547,7 @@ export const withRepoConcurrencySlot = <A, E, R>(input: {
   readonly wakeThreadId?: ThreadId;
   readonly wakeLeavesPassiveIntent?: boolean;
   readonly checkoutPath?: string | null;
+  readonly createsWorktree?: boolean;
   readonly exempt?: boolean;
   readonly use: (decision: RepoConcurrencyDecision | undefined) => Effect.Effect<A, E, R>;
 }): Effect.Effect<A, E | OrchestratorMcpFailure, R> => {
@@ -525,6 +563,7 @@ export const withRepoConcurrencySlot = <A, E, R>(input: {
         ...(input.wakeThreadId === undefined ? {} : { wakeThreadId: input.wakeThreadId }),
         ...(input.wakeLeavesPassiveIntent === true ? { wakeLeavesPassiveIntent: true } : {}),
         ...(input.checkoutPath == null ? {} : { checkoutPath: input.checkoutPath }),
+        ...(input.createsWorktree ? { createsWorktree: true } : {}),
         ...(input.exempt === true ? { exempt: true } : {}),
       },
       (decision) => input.use(decision),
@@ -640,6 +679,7 @@ const make = Effect.fn("RepoConcurrencyAdmission.make")(function* (
   const slotRepositoryDeps = { projects, readRepositoryIdentity };
   const memoryAdmission = yield* MemoryAdmission.MemoryAdmission;
   const hostResources = yield* Effect.serviceOption(HostResources.HostResources);
+  const checkWorkspaceDisk = yield* HostResources.makeWorkspaceDiskCheck;
   const projections = yield* Effect.serviceOption(ProjectionStore.ProjectionStoreV2);
   const worktreeCapacity = Option.getOrUndefined(
     yield* Effect.serviceOption(RepoWorktreeCapacity.RepoWorktreeCapacity),
@@ -656,6 +696,25 @@ const make = Effect.fn("RepoConcurrencyAdmission.make")(function* (
     )) === "enforce";
   const mainHealthFor = yield* makeMainBranchHealth;
   const journal = yield* AdmissionJournal.AdmissionJournal;
+  // A null deadline lasts through a live scheduler check. A timed entry bridges retries.
+  // Together they protect just one seat, even if several repositories are waiting.
+  const waitingDrains = new Map<ScheduledTaskId | ProjectId, bigint | null>();
+  const finishDrainCheck = (taskId: ScheduledTaskId) =>
+    Effect.sync(() => {
+      if (waitingDrains.get(taskId) === null) waitingDrains.delete(taskId);
+    });
+  const pruneDrains = (now: bigint) => {
+    for (const [id, until] of waitingDrains) {
+      if (until !== null && until <= now) waitingDrains.delete(id);
+    }
+    return waitingDrains.size > 0;
+  };
+  const beginDrainRetry = Effect.fnUntraced(function* (taskId: ScheduledTaskId) {
+    if (!waitingDrains.has(taskId)) return;
+    // A late scheduler tick may be the first read after the retry window elapsed.
+    pruneDrains(yield* Clock.monotonicTimeNanos);
+    if (waitingDrains.has(taskId)) waitingDrains.set(taskId, null);
+  });
   let machineReservations = 0;
   let lastFleetSeats: number | undefined;
 
@@ -712,10 +771,9 @@ const make = Effect.fn("RepoConcurrencyAdmission.make")(function* (
     ? Option.some(yield* serverEnvironment.value.getEnvironmentId)
     : Option.none<EnvironmentId>();
 
-  // Per-key check locks and local in-flight slot reservations. Kept strictly local to this
-  // admission service (never surfaced in `MachinePlacement.readLocalCapacity`) so a remote peer
-  // probing this host during a delegated launch never double-counts the parent's own reservation.
-  const repoLocks = new Map<string, { readonly semaphore: Semaphore.Semaphore; users: number }>();
+  // Every repository competes for local seats. The lock ends before the launch itself,
+  // whose in-flight reservation stays local so a linked peer cannot count it twice.
+  const withMachineLock = (yield* Semaphore.make(1)).withPermits(1);
   // One entry per admitted start: the slots it takes in each repository, with every key of that
   // repository, so aliases neither split nor merge it and it counts once for any keys it overlaps.
   const inFlightReservations = new Set<InFlightReservation>();
@@ -957,35 +1015,6 @@ const make = Effect.fn("RepoConcurrencyAdmission.make")(function* (
     return count;
   };
 
-  const withRepoCheckLocks = <A, E, R>(
-    targetKeys: ReadonlyArray<string>,
-    effect: Effect.Effect<A, E, R>,
-  ): Effect.Effect<A, E, R> => {
-    // Canonical ascending key order prevents deadlocks when two repos share an alias key.
-    const sortedKeys = [...new Set(targetKeys)].toSorted();
-    const acquireAll = (index: number): Effect.Effect<A, E, R> => {
-      if (index >= sortedKeys.length) return effect;
-      const key = sortedKeys[index]!;
-      return Effect.acquireUseRelease(
-        Effect.sync(() => {
-          const entry = repoLocks.get(key) ?? { semaphore: Semaphore.makeUnsafe(1), users: 0 };
-          entry.users += 1;
-          repoLocks.set(key, entry);
-          return entry;
-        }),
-        (entry) => entry.semaphore.withPermits(1)(acquireAll(index + 1)),
-        (entry) =>
-          Effect.sync(() => {
-            entry.users -= 1;
-            if (entry.users <= 0) {
-              repoLocks.delete(key);
-            }
-          }),
-      );
-    };
-    return acquireAll(0);
-  };
-
   // Only a single start into one repository can share its landing chat's slot.
   const unitHeadOf = (
     input: RepoConcurrencyCheckInput,
@@ -998,7 +1027,7 @@ const make = Effect.fn("RepoConcurrencyAdmission.make")(function* (
 
   const resolveTarget = Effect.fn("RepoConcurrencyAdmission.resolveTarget")(function* (
     input: Pick<RepoConcurrencyCheckInput, "projectId" | "wakeThreadId" | "checkoutPath">,
-  ): Effect.fn.Return<ReadonlyArray<AdmissionTarget>> {
+  ): Effect.fn.Return<ReadonlyArray<MachinePlacement.SlotRepository>> {
     const woken =
       input.wakeThreadId === undefined || Option.isNone(projections)
         ? null
@@ -1020,16 +1049,74 @@ const make = Effect.fn("RepoConcurrencyAdmission.make")(function* (
         turnCommands,
         wake: { threadId: woken.id },
       });
-      return (yield* repositories.repositoriesOf(woken)).flatMap(({ identity, workspaceRoot }) =>
-        identity === null ? [] : [{ keys: repositoryKeysOf(identity), workspaceRoot }],
-      );
+      return yield* repositories.repositoriesOf(woken);
     }
-    const { identity, workspaceRoot } = yield* MachinePlacement.resolveSlotRepository(
+    const checkout = woken?.worktreePath ?? input.checkoutPath;
+    const repo = yield* MachinePlacement.resolveSlotRepository(
       slotRepositoryDeps,
       input.projectId,
-      woken?.worktreePath ?? input.checkoutPath,
+      checkout,
     );
-    return identity === null ? [] : [{ keys: repositoryKeysOf(identity), workspaceRoot }];
+    return [{ ...repo, checkoutPath: checkout ?? null }];
+  });
+
+  const capacityTargets = (repositories: ReadonlyArray<MachinePlacement.SlotRepository>) => {
+    const targets = new Map<string, AdmissionTarget>();
+    for (const { identity, workspaceRoot } of repositories) {
+      if (identity === null) continue;
+      const keys = repositoryKeysOf(identity);
+      const key = keys.join("\n");
+      if (key !== "" && !targets.has(key)) targets.set(key, { keys, workspaceRoot });
+    }
+    return [...targets.values()];
+  };
+
+  const checkDisks = Effect.fn("RepoConcurrencyAdmission.checkDisks")(function* (
+    input: RepoConcurrencyCheckInput,
+    requestedCount: number,
+  ) {
+    const repositories = yield* resolveTarget(input);
+    const targets = capacityTargets(repositories);
+    const startedAtNanos = yield* Clock.monotonicTimeNanos;
+    const roots = repositories
+      .map(({ workspaceRoot, checkoutPath }) => checkoutPath ?? workspaceRoot)
+      .filter(Boolean);
+    const metadata = options.commonGitDir
+      ? yield* diskMetadataDirectories(roots, options.commonGitDir)
+      : [];
+    const destination =
+      input.createsWorktree && options.worktreesDirectory
+        ? yield* options.worktreesDirectory
+        : null;
+    // A fresh checkout writes to the common Git directory and destination. Discovery
+    // already falls back to the source directory when Git cannot locate its metadata.
+    const writes =
+      input.createsWorktree && metadata.length > 0 ? metadata : [...roots, ...metadata];
+    const installs = input.createsWorktree ? Math.max(1, requestedCount) : "existing";
+    const diskShortage = yield* checkWorkspaceDisk(writes, destination ?? undefined, installs);
+    if (!diskShortage) return { targets };
+    const keys = targets[0]?.keys ?? [];
+    yield* journal.record({
+      mode: enforce ? "enforce" : "shadow",
+      repoKey: keys[0],
+      wakeThreadId: input.wakeThreadId,
+      purpose: input.scheduledPurpose,
+      gateFailure: "disk_full",
+      ...diskShortage,
+      requested: requestedCount,
+      wouldAdmit: false,
+      evaluationMs: Number((yield* Clock.monotonicTimeNanos) - startedAtNanos) / 1e6,
+    });
+    const refusal: RepoConcurrencyDecision = {
+      allowed: false,
+      activeCount: 0,
+      requestedCount,
+      limit: yield* capFor(keys),
+      repoKey: keys[0] ?? null,
+      breakdown: [],
+      diskShortage,
+    };
+    return { targets, refusal };
   });
 
   const probePeer = (
@@ -1196,8 +1283,29 @@ const make = Effect.fn("RepoConcurrencyAdmission.make")(function* (
   const enforcesDrainAdmission = (
     purpose: RepoConcurrencyCheckInput["scheduledPurpose"],
   ): boolean => purpose === "drain" || (enforce && purpose === "slot_move");
-  const judgesLocally = (purpose: RepoConcurrencyCheckInput["scheduledPurpose"]): boolean =>
-    enforce || purpose === "drain";
+
+  // A message moves a change on only when its chat has one under way, ready or sent back, and a
+  // reviewer or drain schedule sent it: an open pull request alone does not say that it does.
+  const drainsFor = Effect.fnUntraced(function* (
+    input: Pick<
+      RepoConcurrencyCheckInput,
+      "scheduledPurpose" | "senderThreadIds" | "linkedSenderDrains"
+    >,
+    wake: MachinePlacement.SlotWake | undefined,
+  ) {
+    if (input.scheduledPurpose === "drain" || input.scheduledPurpose === "slot_move") return true;
+    if (wake === undefined || Option.isNone(projections)) return false;
+    const linkedSenderDrains = input.linkedSenderDrains === true;
+    if (!linkedSenderDrains && !input.senderThreadIds?.length) return false;
+    const store = projections.value;
+    const inFlight = yield* fallbackOnNonInterrupt(
+      store.hasChangeInFlight(wake.threadId),
+      () => false,
+    );
+    if (!inFlight) return false;
+    if (linkedSenderDrains) return true;
+    return yield* fallbackOnNonInterrupt(store.hasDrainSender(input.senderThreadIds!), () => false);
+  });
 
   const evaluateForKeys = Effect.fn("RepoConcurrencyAdmission.evaluateForKeys")(function* (
     targetKeys: ReadonlyArray<string>,
@@ -1213,10 +1321,11 @@ const make = Effect.fn("RepoConcurrencyAdmission.make")(function* (
       | "wakeLeavesPassiveIntent"
       | "delegatingThreadId"
     >,
-    unitHead?: ThreadId,
+    unitHead: ThreadId | undefined,
+    isDraining: Effect.Effect<boolean>,
+    onlyCheckMainRed = false,
   ) {
-    const { scheduledPurpose, senderThreadIds } = input;
-    const linkedSenderDrains = input.linkedSenderDrains === true;
+    const { scheduledPurpose } = input;
     const startedAtNanos = yield* Clock.monotonicTimeNanos;
     const inFlight = inFlightForKeys(targetKeys);
     const pendingSeats = machineReservations;
@@ -1246,6 +1355,7 @@ const make = Effect.fn("RepoConcurrencyAdmission.make")(function* (
       projects,
       readRepositoryIdentity,
       worktreeCapacity,
+      repoCap: capFor,
       targetRepoKeys: targetKeys,
       wakeThreadId: wake?.threadId,
       wakeCheckoutPath: wake?.checkoutPath,
@@ -1341,11 +1451,9 @@ const make = Effect.fn("RepoConcurrencyAdmission.make")(function* (
             inFlight: inFlight + inFlightUnitOverflow,
           } satisfies RepoConcurrencyMachineCount,
           occupied:
-            (capacity.occupiedImplementationSeats ?? 0) -
-            (continues ? read.idleSeats : 0) +
-            pendingSeats +
-            machineUnitOverflow,
+            (capacity.occupiedImplementationSeats ?? 0) + pendingSeats + machineUnitOverflow,
           finished: read.targetFinished,
+          submittedReleased: read.submittedReleased,
           unitHasRoom,
           continues,
           needed,
@@ -1379,6 +1487,7 @@ const make = Effect.fn("RepoConcurrencyAdmission.make")(function* (
           } satisfies RepoConcurrencyMachineCount,
           occupied: budget.limit,
           finished: 0,
+          submittedReleased: 0,
           unitHasRoom: false,
           continues: false,
           needed: requested,
@@ -1483,26 +1592,11 @@ const make = Effect.fn("RepoConcurrencyAdmission.make")(function* (
         availableMemoryBytes: local.availableMemoryBytes,
         memoryShort: local.memoryShort,
         freeCheckSlots: local.freeCheckSlots,
+        submittedReleased: local.submittedReleased,
         ...(local.continues ? { continues: true } : {}),
         evaluationMs: Number((yield* Clock.monotonicTimeNanos) - startedAtNanos) / 1e6,
         ...decision,
       });
-    });
-
-    // A message moves a change on only when its chat has one under way, ready or sent back, and a
-    // reviewer or drain schedule sent it: an open pull request alone does not say that it does.
-    const drains = Effect.fnUntraced(function* () {
-      if (scheduledPurpose === "drain" || scheduledPurpose === "slot_move") return true;
-      if (wake === undefined || Option.isNone(projections)) return false;
-      if (!linkedSenderDrains && !senderThreadIds?.length) return false;
-      const store = projections.value;
-      const inFlight = yield* fallbackOnNonInterrupt(
-        store.hasChangeInFlight(wake.threadId),
-        () => false,
-      );
-      if (!inFlight) return false;
-      if (linkedSenderDrains) return true;
-      return yield* fallbackOnNonInterrupt(store.hasDrainSender(senderThreadIds!), () => false);
     });
 
     type Local = Effect.Success<typeof readLocal>;
@@ -1511,37 +1605,34 @@ const make = Effect.fn("RepoConcurrencyAdmission.make")(function* (
       ...(local.joinsUnitOf && { joinsUnitOf: local.joinsUnitOf }),
       ...(local.joinsOwnChildren && { joinsOwnChildren: true as const }),
     });
-    const evaluation = (decision: RepoConcurrencyDecision, local: Local | undefined) => ({
+    const evaluation = (decision: RepoConcurrencyDecision, local: Local) => ({
       decision,
-      seats: decision.allowed && local !== undefined ? local.needed.seats : 0,
-      slots: decision.allowed && local !== undefined ? local.needed.slots : 0,
-      viaUnit: local?.viaUnit === true,
-      seat: local?.seat,
+      seats: decision.allowed ? local.needed.seats : 0,
+      slots: decision.allowed ? local.needed.slots : 0,
+      viaUnit: local.viaUnit,
+      seat: local.seat,
     });
     const slotHolderOnly = input.slotHolderOnly === true;
-    const unitLocal =
-      judgesLocally(scheduledPurpose) || unitHead !== undefined || slotHolderOnly
-        ? yield* readLocal
-        : undefined;
-    if (slotHolderOnly && unitLocal?.continues === false) {
+    const local = yield* readLocal;
+    if (slotHolderOnly && !local.continues) {
       return evaluation(
         {
           allowed: false,
-          activeCount: unitLocal.entry.count,
-          requestedCount: unitLocal.needed.slots,
+          activeCount: local.entry.count,
+          requestedCount: local.needed.slots,
           limit: yield* capFor(targetKeys),
           repoKey: targetKeys[0] ?? null,
-          breakdown: [unitLocal.entry],
+          breakdown: [local.entry],
           takesNewSlot: true,
         },
-        unitLocal,
+        local,
       );
     }
-    if (enforcesDrainAdmission(scheduledPurpose) && unitLocal !== undefined) {
+    if (enforcesDrainAdmission(scheduledPurpose)) {
       // The scheduler checks before queued work, so sample again under the admission lock.
       const memoryShortage = yield* memoryAdmission.shortage;
       if (memoryShortage !== null) {
-        yield* journalDecision(unitLocal, {
+        yield* journalDecision(local, {
           gateFailure: "memory_short",
           memoryShort: true,
           requested: requestedCount,
@@ -1550,31 +1641,33 @@ const make = Effect.fn("RepoConcurrencyAdmission.make")(function* (
         return evaluation(
           {
             allowed: false,
-            activeCount: unitLocal.occupied,
+            activeCount: local.occupied,
             requestedCount,
             limit: budget.limit,
             repoKey: targetKeys[0] ?? null,
-            breakdown: [unitLocal.entry],
+            breakdown: [local.entry],
             memoryShortage,
           },
-          unitLocal,
+          local,
         );
       }
     }
     // The unit's slot is already counted where its landing chat runs, so peers need no probe.
-    if (unitHead !== undefined && unitLocal?.unitHasRoom === true) {
-      yield* journalDecision(unitLocal, {
-        requested: 0,
-        wouldAdmit: true,
-        sharesSlotOf: unitHead,
-      });
+    if (unitHead !== undefined && local.unitHasRoom) {
+      if (!onlyCheckMainRed) {
+        yield* journalDecision(local, {
+          requested: 0,
+          wouldAdmit: true,
+          sharesSlotOf: unitHead,
+        });
+      }
       const shared: RepoConcurrencyDecision = {
         allowed: true,
-        activeCount: unitLocal.entry.count,
+        activeCount: local.entry.count,
         requestedCount: 0,
         limit: yield* capFor(targetKeys),
         repoKey: targetKeys[0] ?? null,
-        breakdown: [unitLocal.entry],
+        breakdown: [local.entry],
         sharesSlotOf: unitHead,
       };
       return {
@@ -1582,52 +1675,94 @@ const make = Effect.fn("RepoConcurrencyAdmission.make")(function* (
         seats: 0,
         slots: 0,
         viaUnit: true,
-        seat: unitLocal.seat,
+        seat: local.seat,
       };
     }
-    // Draining passes only red checks on main, so it is read only when they would refuse the start.
+    const reserveForDrain =
+      scheduledPurpose !== "drain" &&
+      scheduledPurpose !== "slot_move" &&
+      local.needed.seats > 0 &&
+      local.occupied + local.needed.seats === budget.limit &&
+      waitingDrains.size > 0 &&
+      pruneDrains(yield* Clock.monotonicTimeNanos);
+    const occupied = local.occupied + Number(reserveForDrain);
     const gateFailureOf = Effect.fnUntraced(function* (
-      local: Local,
       mainHealth: "red" | "green" | "unknown",
+      drainsBuffer?: boolean,
     ) {
       return implementationGateFailure({
-        occupied: local.occupied,
+        occupied,
         limit: budget.limit,
         requestedSeats: local.needed.seats,
         requestedSlots: local.gatedSlots,
-        drainsBuffer: mainHealth === "red" && local.gatedSlots > 0 && (yield* drains()),
+        drainsBuffer:
+          mainHealth === "red" && local.gatedSlots > 0 && (drainsBuffer ?? (yield* isDraining)),
         mainHealth,
       });
     });
-    if (judgesLocally(scheduledPurpose) && unitLocal) {
-      const requested = unitLocal.needed.seats;
-      const gateFailure = yield* gateFailureOf(unitLocal, "unknown");
-      if (gateFailure || enforcesDrainAdmission(scheduledPurpose)) {
-        yield* journalDecision(unitLocal, {
-          gateFailure,
-          requested,
-          gatedSlots: unitLocal.gatedSlots,
-          wouldAdmit: gateFailure === null,
-        });
-        return evaluation(
-          {
-            allowed: gateFailure === null,
-            activeCount: unitLocal.occupied,
-            requestedCount: requested,
-            limit: budget.limit,
-            repoKey: targetKeys[0] ?? null,
-            breakdown: [unitLocal.continues ? runningOnly(unitLocal.entry) : unitLocal.entry],
-            ...(gateFailure && { gateFailure }),
-            ...unitFields(unitLocal),
-          },
-          unitLocal,
-        );
-      }
+    const { seats: seatsNeeded, slots: slotsNeeded } = local.needed;
+    const seatFailure = onlyCheckMainRed ? "machine_full" : yield* gateFailureOf("unknown");
+    // Freed seats do not clear enforced red checks on main, so a full machine still reports them.
+    // Shadow mode only journals them, and red main never refuses a drain or a reviewer waking an
+    // in-flight change, so check drains() before probing main under the machine lock.
+    const machineMainHealth =
+      enforce &&
+      seatFailure === "machine_full" &&
+      local.gatedSlots > 0 &&
+      targetKeys[0] !== undefined &&
+      !enforcesDrainAdmission(scheduledPurpose) &&
+      !(yield* isDraining)
+        ? yield* mainHealthFor(targetKeys[0])
+        : undefined;
+    const machineGate =
+      machineMainHealth === undefined
+        ? seatFailure
+        : yield* gateFailureOf(machineMainHealth, false);
+    // When scanning later targets after an earlier machine_full refusal, only a red main
+    // overrides that refusal; non-red targets stay quiet so they neither probe peers nor log
+    // duplicate machine_full entries.
+    if (onlyCheckMainRed && machineGate !== "main_red") {
+      return evaluation(
+        {
+          allowed: false,
+          activeCount: local.occupied,
+          requestedCount: seatsNeeded,
+          limit: budget.limit,
+          repoKey: targetKeys[0] ?? null,
+          breakdown: [local.continues ? runningOnly(local.entry) : local.entry],
+          gateFailure: "machine_full",
+          ...unitFields(local),
+        },
+        local,
+      );
     }
-    const [local, batch] = yield* Effect.all(
-      [unitLocal === undefined ? readLocal : Effect.succeed(unitLocal), readPeerCounts],
-      { concurrency: "unbounded" },
-    );
+    // Red main refuses with or without the drain's seat, so only a full machine is owed to it.
+    const reservedForDrain = !onlyCheckMainRed && reserveForDrain && machineGate === "machine_full";
+    if (machineGate || enforcesDrainAdmission(scheduledPurpose) || targetKeys.length === 0) {
+      yield* journalDecision(local, {
+        gateFailure: machineGate,
+        ...(machineMainHealth !== undefined && { mainHealth: machineMainHealth }),
+        ...(reservedForDrain && { reservedForDrain: 1 }),
+        requested: seatsNeeded,
+        gatedSlots: local.gatedSlots,
+        wouldAdmit: machineGate === null,
+      });
+      return evaluation(
+        {
+          allowed: machineGate === null,
+          activeCount: local.occupied,
+          ...(reservedForDrain && { reservedForDrain: 1 as const }),
+          requestedCount: seatsNeeded,
+          limit: budget.limit,
+          repoKey: targetKeys[0] ?? null,
+          breakdown: [local.continues ? runningOnly(local.entry) : local.entry],
+          ...(machineGate && { gateFailure: machineGate }),
+          ...unitFields(local),
+        },
+        local,
+      );
+    }
+    const batch = yield* readPeerCounts;
     const { counts: peerCounts, returnedFromParking } = resolvePeerCounts(
       batch,
       yield* Clock.monotonicTimeNanos,
@@ -1636,7 +1771,6 @@ const make = Effect.fn("RepoConcurrencyAdmission.make")(function* (
     const active = local.continues ? counted.map(runningOnly) : counted;
     const activeCount = active.reduce((sum, entry) => sum + entry.count, 0);
     const breakdown = batch?.failedAt ? active.slice(0, 1) : active;
-    const { seats: seatsNeeded, slots: slotsNeeded } = local.needed;
     let finishedChanges = local.finished;
     let fleetSeats = budget.limit;
     for (const { answer } of peerCounts) {
@@ -1645,7 +1779,7 @@ const make = Effect.fn("RepoConcurrencyAdmission.make")(function* (
     }
     lastFleetSeats = fleetSeats;
     const mainHealth = yield* mainHealthFor(targetKeys[0] ?? "");
-    const gateFailure = yield* gateFailureOf(local, mainHealth);
+    const gateFailure = yield* gateFailureOf(mainHealth);
     const limit = enforce
       ? budget.limit
       : yield* stepCap(
@@ -1718,8 +1852,9 @@ const make = Effect.fn("RepoConcurrencyAdmission.make")(function* (
   });
 
   /**
-   * Each repository against its own cap, stopping at the first that refuses. The start takes its
-   * machine seats once, and in each repository only the slots it adds there.
+   * Each repository against its own cap. In enforce mode a full-machine refusal is held
+   * provisionally while remaining gated targets are checked for red main, since freed seats do
+   * not clear failing checks there; any other refusal stops immediately.
    */
   const evaluateTargets = Effect.fn("RepoConcurrencyAdmission.evaluateTargets")(function* (
     targets: ReadonlyArray<AdmissionTarget>,
@@ -1730,17 +1865,52 @@ const make = Effect.fn("RepoConcurrencyAdmission.make")(function* (
     const evaluated: Array<
       Effect.Success<ReturnType<typeof evaluateForKeys>> & { readonly target: AdmissionTarget }
     > = [];
-    for (const target of targets.length === 0 ? [NO_REPOSITORY_TARGET] : targets) {
+    const checkTargets = targets.length === 0 ? [NO_REPOSITORY_TARGET] : targets;
+    const wake = wakeOf(input);
+    let draining: boolean | undefined;
+    const isDraining = Effect.suspend(() =>
+      draining !== undefined
+        ? Effect.succeed(draining)
+        : drainsFor(input, wake).pipe(
+            Effect.tap((value) => Effect.sync(() => void (draining = value))),
+          ),
+    );
+    let machineFullRefusal: RepoConcurrencyDecision | undefined;
+    for (const [index, target] of checkTargets.entries()) {
       const result = yield* evaluateForKeys(
         target.keys,
         target.workspaceRoot,
         requestedCount,
-        wakeOf(input),
+        wake,
         input,
         unitHead,
+        isDraining,
+        machineFullRefusal !== undefined,
       );
-      evaluated.push({ ...result, target });
-      if (!result.decision.allowed) return { decision: result.decision, evaluated: [] };
+      if (!result.decision.allowed) {
+        if (result.decision.gateFailure === "main_red") {
+          return { decision: result.decision, evaluated: [] };
+        }
+        if (
+          machineFullRefusal === undefined &&
+          index + 1 < checkTargets.length &&
+          enforce &&
+          result.decision.gateFailure === "machine_full" &&
+          !enforcesDrainAdmission(input.scheduledPurpose) &&
+          !(yield* isDraining)
+        ) {
+          machineFullRefusal = result.decision;
+          continue;
+        }
+        if (machineFullRefusal === undefined) {
+          return { decision: result.decision, evaluated: [] };
+        }
+        continue;
+      }
+      if (machineFullRefusal === undefined) evaluated.push({ ...result, target });
+    }
+    if (machineFullRefusal !== undefined) {
+      return { decision: machineFullRefusal, evaluated: [] };
     }
     return { decision: evaluated[0]!.decision, evaluated };
   });
@@ -1781,12 +1951,28 @@ const make = Effect.fn("RepoConcurrencyAdmission.make")(function* (
     );
   };
 
-  // Starts that skip the capacity evaluation still leave a record, so the journal covers every start.
-  const journalStart = (
+  // Keep the seat through the scheduler's peer claim and run condition. A reservation
+  // replaces it with real in-flight work, or renews the retry on another full reading.
+  const trackDrain = Effect.fnUntraced(function* (
     input: RepoConcurrencyCheckInput,
-    requestedCount: number,
-    admittedWithout: "exempt" | "no_repository",
-  ) =>
+    decision: RepoConcurrencyDecision,
+    precheck: boolean,
+  ) {
+    if (input.scheduledPurpose !== "drain") return;
+    const key = input.drainTaskId ?? input.projectId;
+    if (decision.gateFailure === "machine_full") {
+      const now = yield* Clock.monotonicTimeNanos;
+      pruneDrains(now);
+      waitingDrains.set(key, now + DRAIN_RETRY_WINDOW);
+    } else if (precheck && decision.allowed && input.drainTaskId && decision.requestedCount > 0) {
+      waitingDrains.set(key, null);
+    } else {
+      waitingDrains.delete(key);
+    }
+  });
+
+  // Starts that skip the capacity evaluation still leave a record, so the journal covers every start.
+  const journalStart = (input: RepoConcurrencyCheckInput, requestedCount: number) =>
     journal.record({
       mode: enforce ? "enforce" : "shadow",
       projectId: input.projectId,
@@ -1794,7 +1980,7 @@ const make = Effect.fn("RepoConcurrencyAdmission.make")(function* (
       purpose: input.scheduledPurpose,
       requested: requestedCount,
       wouldAdmit: true,
-      admittedWithout,
+      admittedWithout: "exempt",
     });
 
   const check: RepoConcurrencyAdmission["Service"]["check"] = Effect.fn(
@@ -1802,24 +1988,21 @@ const make = Effect.fn("RepoConcurrencyAdmission.make")(function* (
   )(function* (input) {
     const requestedCount = Math.max(1, Math.floor(input.requestedCount ?? 1));
     if (input.exempt === true) {
-      yield* journalStart(input, requestedCount, "exempt");
+      yield* journalStart(input, requestedCount);
       return exemptDecision(requestedCount);
     }
-    const targets = yield* resolveTarget(input);
-    if (targets.length === 0 && !enforcesDrainAdmission(input.scheduledPurpose)) {
-      yield* journalStart(input, requestedCount, "no_repository");
-      return {
-        allowed: true,
-        activeCount: 0,
-        requestedCount,
-        limit: yield* capFor([]),
-        repoKey: null,
-        breakdown: [],
-      } satisfies RepoConcurrencyDecision;
-    }
+    const { targets, refusal } = yield* checkDisks(input, requestedCount);
+    if (refusal) return refusal;
     const unitHead = yield* unitHeadOf(input, requestedCount, targets);
-    const { decision } = yield* evaluateTargets(targets, input, requestedCount, unitHead);
-    return decision;
+    const evaluate = evaluateTargets(targets, input, requestedCount, unitHead);
+    if (input.scheduledPurpose !== "drain") return (yield* evaluate).decision;
+    return yield* withMachineLock(
+      Effect.gen(function* () {
+        const { decision } = yield* evaluate;
+        yield* trackDrain(input, decision, true);
+        return decision;
+      }),
+    );
   });
 
   const withReservation: RepoConcurrencyAdmission["Service"]["withReservation"] = Effect.fn(
@@ -1831,39 +2014,25 @@ const make = Effect.fn("RepoConcurrencyAdmission.make")(function* (
   ) {
     const requestedCount = Math.max(1, Math.floor(input.requestedCount ?? 1));
     if (input.exempt === true) {
-      yield* journalStart(input, requestedCount, "exempt");
+      yield* journalStart(input, requestedCount);
       return yield* withExemptSeats(requestedCount, use);
     }
-    const targets = yield* resolveTarget(input);
-    const targetKeys = [...new Set(targets.flatMap((target) => target.keys))];
+    const { targets, refusal } = yield* checkDisks(input, requestedCount);
+    if (refusal) return { admitted: false, decision: refusal };
     const unitHead = yield* unitHeadOf(input, requestedCount, targets);
-    if (targets.length === 0 && !enforcesDrainAdmission(input.scheduledPurpose)) {
-      yield* journalStart(input, requestedCount, "no_repository");
-      const decision: RepoConcurrencyDecision = {
-        allowed: true,
-        activeCount: 0,
-        requestedCount,
-        limit: yield* capFor([]),
-        repoKey: null,
-        breakdown: [],
-      };
-      const value = yield* use(decision);
-      return { admitted: true, decision, value } satisfies RepoConcurrencyReservationResult<A>;
-    }
-
     return yield* Effect.uninterruptibleMask((restore) => {
       let reservedSeats = 0;
       let reservedUnit: InFlightUnitMember | undefined;
       let reserved: ReadonlyArray<InFlightReservation> = [];
       return Effect.gen(function* () {
         const result = yield* restore(
-          withRepoCheckLocks(
-            judgesLocally(input.scheduledPurpose) ? ["machine", ...targetKeys] : targetKeys,
+          withMachineLock(
             Effect.uninterruptibleMask((restoreInLock) =>
               Effect.gen(function* () {
                 const { decision: evaluatedDecision, evaluated } = yield* restoreInLock(
                   evaluateTargets(targets, input, requestedCount, unitHead),
                 );
+                yield* trackDrain(input, evaluatedDecision, false);
                 if (
                   !evaluatedDecision.allowed ||
                   (shouldYield && (yield* restoreInLock(shouldYield(evaluatedDecision))))
@@ -1933,7 +2102,7 @@ const make = Effect.fn("RepoConcurrencyAdmission.make")(function* (
   const repositoryOf = Effect.fn("RepoConcurrencyAdmission.repositoryOf")(function* (
     input: Pick<RepoConcurrencyCheckInput, "projectId" | "wakeThreadId" | "checkoutPath">,
   ) {
-    const keys = (yield* resolveTarget(input)).flatMap((target) => target.keys);
+    const keys = capacityTargets(yield* resolveTarget(input)).flatMap((target) => target.keys);
     return keys.length === 0 ? projectRepositoryKey(input.projectId) : keys.join("\n");
   });
 
@@ -1945,6 +2114,7 @@ const make = Effect.fn("RepoConcurrencyAdmission.make")(function* (
       projects,
       readRepositoryIdentity,
       worktreeCapacity,
+      repoCap: capFor,
       targetRepoKeys: [],
     }).pipe(
       Effect.provideService(HostProcess.Platform, platform),
@@ -1980,9 +2150,14 @@ const make = Effect.fn("RepoConcurrencyAdmission.make")(function* (
 
   return RepoConcurrencyAdmission.of({
     check,
+    beginDrainRetry,
+    finishDrainCheck,
     seatShares,
     repositoryOf,
-    withReservation,
+    withReservation: Effect.fn("RepoConcurrencyAdmission.withReservation")(
+      (input, use, shouldYield) =>
+        HostResources.withNewWorkspaceDiskReservation(withReservation(input, use, shouldYield)),
+    ),
     lastObservedFleetSeats: Effect.sync(() => lastFleetSeats),
     parkedImplementationSlots,
     recentDecisions: journal.recent,
@@ -1990,9 +2165,14 @@ const make = Effect.fn("RepoConcurrencyAdmission.make")(function* (
 });
 
 export const layerLive = (options?: RepoConcurrencyAdmissionOptions) =>
-  Layer.effect(RepoConcurrencyAdmission, make(options));
+  Layer.effect(RepoConcurrencyAdmission, make(options)).pipe(Layer.provide(NodePath.layer));
 
-export const layer = layerLive();
+export const layer = Layer.unwrap(
+  Effect.gen(function* () {
+    const commonGitDir = yield* makeGitDiskDirectoryReader;
+    return layerLive({ worktreesDirectory: yield* makeWorktreesDirectoryReader, commonGitDir });
+  }),
+).pipe(Layer.provide(VcsProcess.layer));
 
 export const layerTest = (
   impl?:

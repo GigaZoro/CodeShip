@@ -26,16 +26,20 @@ const noPullRequest: GitManager.GitManager["Service"]["branchPullRequest"] = () 
   Effect.succeed(null);
 
 const mergedPullRequest =
-  (headSha: string): GitManager.GitManager["Service"]["branchPullRequest"] =>
+  (
+    headSha: string,
+    baseRef = "main",
+    repositoryKey = "example.test/owner/repository",
+  ): GitManager.GitManager["Service"]["branchPullRequest"] =>
   () =>
     Effect.succeed({
       number: 7,
       title: "Feature",
       url: "https://example.test/owner/repository/pull/7",
-      baseRef: "main",
+      baseRef,
       headRef: "feature",
       state: "merged",
-      repositoryKey: "example.test/owner/repository",
+      repositoryKey,
       updatedAt: "2026-12-10T00:00:00.000Z",
       closedAt: null,
       mergedAt: "2026-12-10T00:00:00.000Z",
@@ -62,8 +66,17 @@ const project = Effect.gen(function* () {
   yield* git(["switch", "-c", "feature"]);
   const tip = yield* commit("feature work").pipe(Effect.andThen(git(["rev-parse", "HEAD"])));
   yield* git(["switch", "main"]);
-  const check = (branchPullRequest = noPullRequest, branch = "feature") =>
-    checkMissingWorktreeBranch({ repositoryPath: cwd, branch }, { driver, branchPullRequest });
+  const check = (branchPullRequest = noPullRequest, branch = "feature", recordedTip?: string) =>
+    checkMissingWorktreeBranch(
+      {
+        repositoryPath: cwd,
+        branch,
+        repositoryKey: "example.test/owner/repository",
+        threadId: "thread:missing",
+        recordedTip: recordedTip ?? null,
+      },
+      { driver, branchPullRequest },
+    );
   return { cwd, git, tip, check };
 });
 
@@ -93,6 +106,11 @@ it.layer(layer)("checkMissingWorktreeBranch", (it) => {
       Effect.gen(function* () {
         const { tip, check } = yield* project;
         assert.deepEqual(yield* check(mergedPullRequest(tip)), { status: "landed" });
+        assert.deepEqual(yield* check(mergedPullRequest(tip, "side")), { status: "unlanded", tip });
+        assert.deepEqual(
+          yield* check(mergedPullRequest(tip, "main", "example.test/other/repository")),
+          { status: "unlanded", tip },
+        );
         assert.deepEqual(yield* check(mergedPullRequest("older-head")), {
           status: "unlanded",
           tip,
@@ -113,12 +131,47 @@ it.layer(layer)("checkMissingWorktreeBranch", (it) => {
     ),
   );
 
-  it.effect("reports a branch that no ref holds any more as landed", () =>
+  it.effect("holds a branch that no ref holds any more", () =>
     Effect.scoped(
       Effect.gen(function* () {
         const { git, check } = yield* project;
         yield* git(["branch", "-D", "feature"]);
-        assert.deepEqual(yield* check(), { status: "landed" });
+        assert.equal((yield* check()).status, "unknown");
+      }),
+    ),
+  );
+
+  it.effect("checks a retained tip after both branch heads disappear and after name reuse", () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const { git, check, tip } = yield* project;
+        yield* git(["update-ref", `refs/t3/parked/thread-missing/${tip}`, tip]);
+        yield* git(["branch", "-D", "feature"]);
+        assert.deepEqual(yield* check(), { status: "unlanded", tip });
+        yield* git(["branch", "feature", "main"]);
+        assert.notEqual((yield* check()).status, "landed");
+      }),
+    ),
+  );
+
+  it.effect("checks the last recorded commit when the branch is gone", () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const { git, check, tip } = yield* project;
+        yield* git(["branch", "-D", "feature"]);
+        assert.deepEqual(yield* check(noPullRequest, "feature", tip), { status: "unlanded", tip });
+      }),
+    ),
+  );
+
+  it.effect("does not trust a stale default branch when refresh fails", () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const { git, check, cwd } = yield* project;
+        yield* git(["merge", "--ff-only", "feature"]);
+        yield* git(["push", "origin", "main"]);
+        yield* git(["remote", "set-url", "origin", `${cwd}/missing`]);
+        assert.equal((yield* check()).status, "unknown");
       }),
     ),
   );
@@ -158,7 +211,13 @@ it.layer(layer)("checkMissingWorktreeBranch", (it) => {
           prefix: "t3-missing-worktree-none-",
         });
         const result = yield* checkMissingWorktreeBranch(
-          { repositoryPath: notRepository, branch: "feature" },
+          {
+            repositoryPath: notRepository,
+            branch: "feature",
+            repositoryKey: null,
+            recordedTip: null,
+            threadId: "missing",
+          },
           { driver, branchPullRequest: noPullRequest },
         );
         assert.equal(result.status, "unknown");

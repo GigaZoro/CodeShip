@@ -1,5 +1,6 @@
 import {
   CheckpointScopeId,
+  EnvironmentId,
   EventId,
   NodeId,
   ProjectId,
@@ -25,6 +26,9 @@ import {
 import type { TerminalMetadataStreamEvent, TerminalSummary } from "@t3tools/contracts/terminal";
 // @effect-diagnostics-next-line nodeBuiltinImport:off -- Exercises the real setup script in a linked Git checkout.
 import * as NodeChildProcess from "node:child_process";
+// @effect-diagnostics-next-line nodeBuiltinImport:off -- Only ext4 fixtures exercise its real link ceiling.
+import * as NodeFS from "node:fs";
+import * as NodeOS from "node:os";
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 // @effect-diagnostics-next-line nodeBuiltinImport:off -- Link identity requires native lstat, including dangling links.
 import * as NodeFSP from "node:fs/promises";
@@ -51,15 +55,18 @@ import { TestClock } from "effect/testing";
 import * as SqlClient from "effect/sql/SqlClient";
 import * as Sqlite from "./persistence/Sqlite.ts";
 import { checkpointRefForScopeOrdinal } from "./orchestration-v2/CheckpointService.ts";
-import { isDarwinHost, isWindowsHost } from "@t3tools/shared/testing/hostPlatform";
+import { isDarwinHost, isLinuxHost, isWindowsHost } from "@t3tools/shared/testing/hostPlatform";
 import { linkDirectory, symlinksSupported } from "@t3tools/shared/testing/symlinks";
 import { compactLegacyIdsInJson } from "@t3tools/provider-core/server/compactId";
 import * as HostProcess from "@t3tools/shared/HostProcess";
+import { ownProcessGroup } from "@t3tools/shared/processGroup";
+import { processPipe } from "@t3tools/shared/testing/leftoverChild";
 import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
 import * as ServerConfig from "./config.ts";
 import { countSpans } from "./observability/spanCounts.testkit.ts";
 import * as SqlitePersistence from "./persistence/Sqlite.ts";
 import { observeWorkspaceStarts, withWorkspaceProcessStart } from "./workspace/workspaceLease.ts";
+import { BackupLinks, verifyCopies } from "./workspace/worktreeBackup.ts";
 import * as ParkedWork from "./orchestration-v2/ParkedWork.ts";
 import * as VcsProcess from "./vcs/VcsProcess.ts";
 import {
@@ -90,6 +97,7 @@ import {
   sealSetupMarkers,
   sealSetupTrees,
   setupFileStamp,
+  setupProofName,
   writeSetupProof,
 } from "../../../scripts/lib/worktree-setup-proof.ts";
 import * as GitManager from "./git/GitManager.ts";
@@ -101,6 +109,7 @@ import * as ProviderSessionManager from "./orchestration-v2/ProviderSessionManag
 import * as ProjectStore from "./orchestration-v2/ProjectStore.ts";
 import * as ThreadCommandExecutor from "./orchestration-v2/ThreadCommandExecutor.ts";
 import { resultFingerprint } from "./orchestration-v2/taskResultReadEvidence.ts";
+import { recordDelegateReceipt } from "./peer/DelegateResultReceipt.ts";
 import * as Orchestrator from "./orchestration-v2/Orchestrator.ts";
 import * as ThreadManagement from "./orchestration-v2/ThreadManagementService.ts";
 import * as TerminalManager from "./terminal/Manager.ts";
@@ -515,6 +524,7 @@ const cleanupFixture = (
     const sqlReads: Array<{ readonly query: string; readonly background: boolean }> = [];
     let scheduledThreadIds: string[] = [];
     let branchPullRequests: Record<string, GitManager.GitBranchPullRequest> = {};
+    let worktreeBaseRefs: Record<string, string> = {};
     let fullStatusCalls = 0;
     let statusCommands = 0;
     let gitInspections = 0;
@@ -623,6 +633,8 @@ const cleanupFixture = (
           ),
         getThreadShell: (threadId: ThreadId) =>
           Effect.sync(() => threads.find((thread) => thread.id === threadId) ?? null),
+        getThreadWorktreeBaseRef: (threadId: ThreadId) =>
+          Effect.sync(() => worktreeBaseRefs[threadId] ?? null),
       } as unknown as ProjectionStore.ProjectionStoreV2["Service"]),
       Effect.provideService(ThreadManagement.ThreadManagementService, {
         getShellSnapshot: (input?: { threadIds?: ReadonlyArray<ThreadId> }) =>
@@ -801,6 +813,9 @@ const cleanupFixture = (
       },
       setBranchPullRequests: (next: typeof branchPullRequests) => {
         branchPullRequests = next;
+      },
+      setWorktreeBaseRefs: (next: typeof worktreeBaseRefs) => {
+        worktreeBaseRefs = next;
       },
       threadBranches: () => threads.map((thread) => thread.branch),
       setOnLiveCheck: (hook: Effect.Effect<void>) => {
@@ -1289,6 +1304,950 @@ it.live.each(["repository", "uppercase", "bare"] as const)(
     ),
 );
 
+const packageRelease = Effect.fn("test.packageRelease")(function* () {
+  const fixture = yield* cleanupFixture(undefined, true);
+  fixture.disable();
+  const runId = RunId.make("delivered");
+  const owner = shell({
+    branch: "feature",
+    worktreePath: fixture.worktree,
+    status: "completed",
+    latestRunId: runId,
+    latestRunCompletedAt: at(0),
+  });
+  fixture.setThreads([owner]);
+  const modules = NodePath.join(fixture.worktree, "node_modules");
+  yield* fixture.fs.makeDirectory(modules);
+  const source = NodePath.join(modules, "package");
+  const store = NodePath.join(fixture.repo, "store");
+  yield* fixture.fs.writeFileString(store, "local edits");
+  yield* fixture.fs.link(store, source);
+  const input = {
+    stateDir: fixture.config.stateDir,
+    threadId: owner.id,
+    runId,
+    worktreePath: fixture.worktree,
+    durableRef: "refs/heads/main",
+  };
+  yield* queueWorktreeRelease(input);
+  return { ...fixture, source, store, modules, input: { ...input, saveIgnored: true } };
+});
+
+const withLinkLimit = (limit: bigint, link = NodeFSP.link) =>
+  Effect.provideService(BackupLinks, { limit: async () => limit, link });
+
+const pnpmAlias = "node_modules/.pnpm/pkg@file+modules+pkg/node_modules/pkg/src/index.ts";
+
+// A pnpm file: dependency hard-links the tracked package folder into the virtual store.
+const pnpmLinkedRelease = Effect.fn("test.pnpmLinkedRelease")(function* () {
+  const fixture = yield* packageRelease();
+  const { fs, worktree, repo, command } = fixture;
+  const tracked = NodePath.join(worktree, "modules/pkg/src/index.ts");
+  yield* fs.makeDirectory(NodePath.dirname(tracked), { recursive: true });
+  yield* fs.writeFileString(tracked, "export {};\n");
+  yield* command(worktree, ["add", "modules/pkg"]);
+  yield* command(worktree, ["commit", "-m", "local package"]);
+  yield* command(repo, ["merge", "--ff-only", "feature"]);
+  const alias = NodePath.join(worktree, pnpmAlias);
+  yield* fs.makeDirectory(NodePath.dirname(alias), { recursive: true });
+  yield* fs.link(tracked, alias);
+  return { ...fixture, tracked };
+});
+
+it.live.skipIf(isWindowsHost)(
+  "releases a checkout whose pnpm file: dependency hard-linked tracked files, requeued too",
+  () =>
+    runCleanupTest(
+      Effect.gen(function* () {
+        const { fs, worktree, tracked, input, service } = yield* pnpmLinkedRelease();
+
+        const first = yield* queueWorktreeRelease(input);
+        const requeued = yield* queueWorktreeRelease(input);
+        const links = (yield* Effect.promise(() => NodeFSP.lstat(tracked))).nlink;
+        const release = (yield* service.runNow).entries[0];
+
+        expect(links).toBe(4);
+        expect(release?.outcome, release?.reason).toBe("removed");
+        expect(yield* fs.exists(worktree)).toBe(false);
+        for (const saved of [first.savedFiles!, requeued.savedFiles!])
+          expect(yield* fs.readFileString(NodePath.join(saved, pnpmAlias))).toBe("export {};\n");
+      }),
+    ),
+);
+
+it.live.skipIf(isWindowsHost)(
+  "refuses a pnpm-linked tracked file that also has a name outside the checkout before any backup",
+  () =>
+    runCleanupTest(
+      Effect.gen(function* () {
+        const { fs, repo, tracked, input, config } = yield* pnpmLinkedRelease();
+        yield* fs.link(tracked, NodePath.join(repo, "elsewhere.ts"));
+        const releases = NodePath.join(config.stateDir, ServerConfig.WORKTREE_RELEASE_DIRECTORY);
+        const before = yield* fs.readDirectory(releases);
+        let links = 0;
+        const counted = withLinkLimit(10n, async (from, to) => {
+          links++;
+          await NodeFSP.link(from, to);
+        });
+
+        const refusal = yield* Effect.flip(queueWorktreeRelease(input).pipe(counted));
+
+        expect(refusal.message).toContain(
+          `unverified hard links at "modules/pkg/src/index.ts". Its other name is "${pnpmAlias}": pnpm linked the package folder "modules/pkg" into node_modules. Replace each tracked file in that folder with its own copy (cp -p it to a new name, then move the copy over it). That changes the setup output, so release with --save-ignored.`,
+        );
+        expect(links).toBe(0);
+        expect(yield* fs.readDirectory(releases)).toEqual(before);
+
+        yield* fs.copyFile(tracked, `${tracked}.copy`);
+        yield* fs.rename(`${tracked}.copy`, tracked);
+        const { savedFiles } = yield* queueWorktreeRelease(input).pipe(counted);
+        expect(savedFiles).toBeDefined();
+      }),
+    ),
+);
+
+it.live.skipIf(isWindowsHost)(
+  "releases a pnpm-linked tracked file with stricter permissions after its backup links the alias, requeued too",
+  () =>
+    runCleanupTest(
+      Effect.gen(function* () {
+        const { fs, worktree, tracked, input, service, ownershipStore } =
+          yield* pnpmLinkedRelease();
+        yield* fs.chmod(tracked, 0o600);
+
+        yield* queueWorktreeRelease(input);
+        yield* queueWorktreeRelease(input);
+        const queued = yield* decodeReleaseRequest(
+          (yield* ownershipStore.getWorkspace(worktree))!.requestJson!,
+        );
+        const release = (yield* service.runNow).entries[0];
+
+        expect(queued.trackedModesV1?.files.map(({ path, mode }) => [path, mode])).toEqual([
+          ["modules/pkg/src/index.ts", 0o600],
+        ]);
+        expect(release?.outcome, release?.reason).toBe("removed");
+        expect(yield* fs.exists(worktree)).toBe(false);
+      }),
+    ),
+);
+
+describe.skipIf(isWindowsHost)("a setup-sealed pnpm-linked checkout", () => {
+  it.live.each(["removal", "recovery"] as const)(
+    "passes %s when requeued without --save-ignored after a backup",
+    (step) =>
+      runCleanupTest(
+        Effect.gen(function* () {
+          const fixture = yield* cleanupFixture(undefined, true);
+          fixture.disable();
+          const { fs, repo, worktree, command, service, ownershipStore } = fixture;
+          const runId = RunId.make("sealed-pnpm");
+          const owner = shell({
+            status: "completed",
+            branch: "feature",
+            worktreePath: worktree,
+            latestRunId: runId,
+            latestRunCompletedAt: at(-DAY_MS),
+            settledAt: at(-DAY_MS),
+          });
+          fixture.setThreads([owner]);
+          yield* fs.writeFileString(NodePath.join(repo, ".gitignore"), ".t3/\nnode_modules/\n");
+          yield* command(repo, ["add", ".gitignore"]);
+          yield* command(repo, ["commit", "-m", "ignore setup"]);
+          yield* command(worktree, ["merge", "--ff-only", "main"]);
+          const tracked = NodePath.join(worktree, "modules/pkg/src/index.ts");
+          yield* fs.makeDirectory(NodePath.dirname(tracked), { recursive: true });
+          yield* fs.writeFileString(tracked, "export {};\n");
+          yield* command(worktree, ["add", "modules/pkg"]);
+          yield* command(worktree, ["commit", "-m", "local package"]);
+          yield* command(repo, ["merge", "--ff-only", "feature"]);
+          const alias = NodePath.join(worktree, pnpmAlias);
+          yield* fs.makeDirectory(NodePath.dirname(alias), { recursive: true });
+          yield* fs.link(tracked, alias);
+          yield* fs.chmod(tracked, 0o600);
+          const admin = yield* sealTestInstall(fixture);
+          const input = {
+            stateDir: fixture.config.stateDir,
+            threadId: owner.id,
+            runId,
+            worktreePath: worktree,
+            durableRef: "refs/heads/main",
+          };
+
+          const backup = yield* queueWorktreeRelease({ ...input, saveIgnored: true });
+          // Setup runs again after the backup: a fresh marker and proof, while the pnpm alias keeps its saved link.
+          yield* fs.remove(NodePath.join(worktree, ".t3"), { recursive: true });
+          yield* fs.remove(NodePath.join(worktree, "node_modules", "installed.js"));
+          yield* fs.remove(NodePath.join(admin, setupProofName));
+          yield* sealTestInstall(fixture);
+          const requeued = yield* queueWorktreeRelease(input);
+          const links = (yield* Effect.promise(() => NodeFSP.lstat(tracked))).nlink;
+          const request = yield* decodeReleaseRequest(
+            (yield* ownershipStore.getWorkspace(worktree))!.requestJson!,
+          );
+          const outcome =
+            step === "removal"
+              ? yield* service.runNow.pipe(
+                  Effect.map(({ entries: [release] }) =>
+                    release?.outcome === "removed" ? "removed" : release?.reason,
+                  ),
+                )
+              : yield* Effect.gen(function* () {
+                  yield* ownershipStore.setReleaseStage({
+                    worktreePath: worktree,
+                    state: "quarantined",
+                    releaseStage: "releasing",
+                  });
+                  return yield* recoverInterruptedWorktree(worktree, repo, "feature", {
+                    original: {
+                      ...request,
+                      backupDirectory: NodePath.join(
+                        fixture.config.stateDir,
+                        ServerConfig.WORKTREE_RELEASE_DIRECTORY,
+                      ),
+                    },
+                  }).pipe(
+                    Effect.match({
+                      onFailure: (error) => error.message,
+                      onSuccess: () => "recovered",
+                    }),
+                  );
+                });
+
+          expect([
+            backup.savedFiles !== undefined,
+            requeued.savedFiles,
+            request.trackedModesV1?.files.length,
+            links,
+          ]).toEqual([true, undefined, 1, 3]);
+          expect(outcome).toBe(step === "removal" ? "removed" : "recovered");
+          expect(yield* fs.exists(worktree)).toBe(step === "recovery");
+        }),
+      ),
+  );
+});
+
+it.live.skipIf(isWindowsHost)(
+  "refuses staged changes beside stricter tracked modes before any backup",
+  () =>
+    runCleanupTest(
+      Effect.gen(function* () {
+        const { fs, worktree, command, input } = yield* packageRelease();
+        const regular = NodePath.join(worktree, "tracked.txt");
+        yield* fs.writeFileString(regular, "staged\n");
+        yield* command(worktree, ["add", "tracked.txt"]);
+        yield* fs.chmod(regular, 0o600);
+        let links = 0;
+        const counted = withLinkLimit(10n, async (from, to) => {
+          links++;
+          await NodeFSP.link(from, to);
+        });
+
+        const refusal = yield* Effect.flip(queueWorktreeRelease(input).pipe(counted));
+
+        expect(refusal.message).toContain("Check for staged changes.");
+        expect(links).toBe(0);
+      }),
+    ),
+);
+
+const sealTestInstall = Effect.fn("test.sealInstall")(function* (
+  fixture: Effect.Success<ReturnType<typeof cleanupFixture>>,
+) {
+  const fs = fixture.fs;
+  const marker = "83c3b572-0640-4e21-bdc7-c24f84a7830c\n";
+  yield* fs.makeDirectory(NodePath.join(fixture.worktree, ".t3"));
+  yield* fs.writeFileString(NodePath.join(fixture.worktree, ".t3", "setup-done"), marker);
+  yield* fs.makeDirectory(NodePath.join(fixture.worktree, "node_modules"), { recursive: true });
+  yield* fs.writeFileString(
+    NodePath.join(fixture.worktree, "node_modules", "installed.js"),
+    "module",
+  );
+  const admin = (yield* fixture.command(fixture.worktree, [
+    "rev-parse",
+    "--absolute-git-dir",
+  ])).stdout.trim();
+  const head = (yield* fixture.command(fixture.worktree, ["rev-parse", "HEAD"])).stdout.trim();
+  yield* Effect.promise(async (signal) =>
+    writeSetupProof(admin, NodePath.join(admin, "pending-setup"), {
+      root: await NodeFSP.realpath(fixture.repo),
+      checkout: setupFileStamp(
+        await NodeFSP.lstat(NodePath.join(fixture.worktree, ".git"), { bigint: true }),
+      ),
+      head,
+      marker,
+      ...(await sealSetupTrees(fixture.worktree, ["node_modules"], signal)),
+      markerMetadataV1: await sealSetupMarkers(fixture.worktree, "setup-done", signal),
+      links: [],
+    }),
+  );
+  return admin;
+});
+
+const savedWorkFixture = Effect.fn("test.savedWorkFixture")(function* (
+  layout: "plain" | "gitlink" | "install" = "plain",
+) {
+  const fixture = yield* cleanupFixture(undefined, true);
+  fixture.disable();
+  const { worktree, command, fs, service } = fixture;
+  const owner = shell({
+    branch: "feature",
+    worktreePath: worktree,
+    status: "completed",
+    latestRunId: RunId.make("saved-run"),
+    latestRunCompletedAt: at(0),
+    settledOverride: "settled",
+    settledReason: "parked",
+    settledAt: at(0),
+  });
+  fixture.setThreads([owner]);
+  if (layout !== "gitlink") {
+    yield* command(worktree, ["rm", "--cached", "vendor/empty"]);
+    yield* fs.remove(NodePath.join(worktree, "vendor"), { recursive: true, force: true });
+  }
+  if (layout === "install") {
+    yield* fs.writeFileString(NodePath.join(worktree, ".gitignore"), ".env\n.t3/\nnode_modules/\n");
+    yield* command(worktree, ["add", ".gitignore"]);
+  }
+  yield* fs.writeFileString(NodePath.join(worktree, "tracked.txt"), "unfinished\n");
+  yield* command(worktree, ["add", "tracked.txt"]);
+  yield* command(worktree, ["commit", "-m", "work in progress"]);
+  const head = (yield* command(worktree, ["rev-parse", "HEAD"])).stdout.trim();
+  if (layout === "install") yield* sealTestInstall(fixture);
+  const list = service.worktreeQueue({}).pipe(Effect.map((page) => page.entries[0]!));
+  const initial = yield* list;
+  expect(initial).toMatchObject({ state: "parked", action: "unload", branch: "feature", head });
+  const unload = service.worktreeQueueAction({
+    threadId: owner.id,
+    generation: initial.generation,
+    action: "unload",
+  });
+  return { ...fixture, owner, head, list, unload };
+});
+
+it.live(
+  "saves a parked branch locally and resumes its exact commit without changing the project",
+  () =>
+    runCleanupTest(
+      Effect.gen(function* () {
+        const { service, worktree, fs, command, repo, head, owner, list, unload } =
+          yield* savedWorkFixture();
+        yield* unload;
+        expect(yield* list).toMatchObject({ state: "queued", action: "cancel", head });
+        const entry = (yield* service.runNow).entries[0];
+        expect(entry?.outcome, entry?.reason).toBe("removed");
+        expect(yield* fs.exists(worktree)).toBe(false);
+        const saved = yield* list;
+        expect(saved).toMatchObject({ state: "saved", head, action: "resume" });
+        expect((yield* command(repo, ["rev-parse", "feature"])).stdout.trim()).toBe(head);
+        const resume = service.worktreeQueueAction({
+          threadId: owner.id,
+          generation: saved.generation,
+          action: "resume",
+        });
+        const main = (yield* command(repo, ["rev-parse", "HEAD"])).stdout.trim();
+        yield* command(repo, ["update-ref", "refs/heads/feature", main, head]);
+        expect((yield* Effect.result(resume))._tag).toBe("Failure");
+        expect(yield* fs.exists(worktree)).toBe(false);
+        expect((yield* command(repo, ["rev-parse", "feature"])).stdout.trim()).toBe(main);
+        yield* command(repo, ["update-ref", "refs/heads/feature", head, main]);
+        const results = yield* Effect.all([Effect.result(resume), Effect.result(resume)], {
+          concurrency: 2,
+        });
+        expect(results.filter((result) => result._tag === "Success")).toHaveLength(1);
+        expect((yield* command(worktree, ["rev-parse", "HEAD"])).stdout.trim()).toBe(head);
+        expect(yield* fs.readFileString(NodePath.join(worktree, "tracked.txt"))).toBe(
+          "unfinished\n",
+        );
+        expect((yield* command(repo, ["rev-parse", "HEAD"])).stdout.trim()).toBe(main);
+      }),
+    ),
+);
+
+it.live("unloads and restores empty gitlinks but preserves files hidden inside them", () =>
+  runCleanupTest(
+    Effect.gen(function* () {
+      const { worktree, fs, service, owner, list, unload } = yield* savedWorkFixture("gitlink");
+      const dir = NodePath.join(worktree, "vendor", "empty");
+      const local = NodePath.join(dir, "notes");
+      yield* fs.writeFileString(local, "keep");
+      expect((yield* Effect.result(unload))._tag).toBe("Failure");
+      expect(yield* fs.readFileString(local)).toBe("keep");
+      yield* fs.remove(local);
+      yield* unload;
+      const entry = (yield* service.runNow).entries[0];
+      expect(entry?.outcome, entry?.reason).toBe("removed");
+      yield* service.worktreeQueueAction({
+        threadId: owner.id,
+        generation: (yield* list).generation,
+        action: "resume",
+      });
+      expect(yield* fs.readDirectory(dir)).toEqual([]);
+    }),
+  ),
+);
+
+it.live("unloads a verified install with a local cache backup and holds other ignored files", () =>
+  runCleanupTest(
+    Effect.gen(function* () {
+      const { worktree, fs, service, list, unload, ownershipStore } =
+        yield* savedWorkFixture("install");
+      const cache = "node_modules/.vitest-cache";
+      yield* fs.makeDirectory(NodePath.join(worktree, cache));
+      yield* fs.writeFileString(NodePath.join(worktree, cache, "build"), "local cache");
+      const local = NodePath.join(worktree, ".env");
+      yield* fs.writeFileString(local, "private");
+      expect((yield* Effect.result(unload))._tag).toBe("Failure");
+      expect(yield* fs.readFileString(local)).toBe("private");
+      yield* fs.remove(local);
+      yield* unload;
+      expect(yield* list).toMatchObject({ state: "queued", hasBackup: true });
+      const row = yield* ownershipStore.getWorkspace(worktree);
+      const saved = yield* decodeReleaseRequest(row!.requestJson!);
+      expect(saved.savedSetupCaches?.roots).toEqual([cache]);
+      const entry = (yield* service.runNow).entries[0];
+      expect(entry?.outcome, entry?.reason).toBe("removed");
+      expect(yield* fs.readFileString(NodePath.join(saved.savedFiles!, cache, "build"))).toBe(
+        "local cache",
+      );
+    }),
+  ),
+);
+
+it.live.each([".env", "other.txt", "tracked.txt"] as const)(
+  "refuses local data in %s when saving work",
+  (name) =>
+    runCleanupTest(
+      Effect.gen(function* () {
+        const { worktree, fs, list, unload } = yield* savedWorkFixture();
+        const target = NodePath.join(worktree, name);
+        yield* fs.writeFileString(target, "private\n");
+        expect((yield* Effect.result(unload))._tag).toBe("Failure");
+        expect((yield* list).state).toBe("parked");
+        expect(yield* fs.readFileString(target)).toBe("private\n");
+      }),
+    ),
+);
+
+it.live.each(["pin", "private file"] as const)(
+  "keeps the checkout when the %s changes during the unload claim",
+  (change) =>
+    runCleanupTest(
+      Effect.gen(function* () {
+        const store = yield* WorktreeOwnershipStore;
+        const fs = yield* FileSystem.FileSystem;
+        const git = yield* GitVcsDriver.GitVcsDriver;
+        let changed = false;
+        const fixture = yield* savedWorkFixture().pipe(
+          Effect.provideService(WorktreeOwnershipStore, {
+            ...store,
+            claimRelease: (claim) =>
+              store.claimRelease(claim).pipe(
+                Effect.tap((result) =>
+                  Effect.gen(function* () {
+                    if (!result.claimed || claim.stage !== "releasing") return;
+                    if (change === "private file") {
+                      yield* fs.writeFileString(
+                        NodePath.join(claim.worktreePath, ".env"),
+                        "private",
+                      );
+                    } else {
+                      yield* git.execute({
+                        operation: "test.removeSavedPin",
+                        cwd: claim.worktreePath,
+                        args: ["update-ref", "-d", result.workspace.durableRef!],
+                      });
+                    }
+                    changed = true;
+                  }).pipe(Effect.orDie),
+                ),
+              ),
+          }),
+        );
+        yield* fixture.unload;
+        const entry = (yield* fixture.service.runNow).entries[0];
+        expect(changed, entry?.reason).toBe(true);
+        expect(entry?.outcome).toBe("kept");
+        expect(yield* fs.exists(fixture.worktree)).toBe(true);
+        if (change === "private file")
+          expect(yield* fs.readFileString(NodePath.join(fixture.worktree, ".env"))).toBe("private");
+      }),
+    ),
+);
+
+it.live("rejects a new filter before resuming a saved commit", () =>
+  runCleanupTest(
+    Effect.gen(function* () {
+      const { service, worktree, fs, owner, repo, list, unload } = yield* savedWorkFixture();
+      yield* unload;
+      expect((yield* service.runNow).entries[0]?.outcome).toBe("removed");
+      const saved = yield* list;
+      yield* fs.writeFileString(
+        NodePath.join(repo, ".git", "info", "attributes"),
+        "tracked.txt filter=custom\n",
+      );
+      const resume = service.worktreeQueueAction({
+        threadId: owner.id,
+        generation: saved.generation,
+        action: "resume",
+      });
+      expect((yield* Effect.result(resume))._tag).toBe("Failure");
+      expect(yield* fs.exists(worktree)).toBe(false);
+      expect((yield* list).state).toBe("saved");
+    }),
+  ),
+);
+
+it.live(
+  "cancelling a saved work request preserves the checkout and rejects a stale generation",
+  () =>
+    runCleanupTest(
+      Effect.gen(function* () {
+        const { service, worktree, fs, owner, list, unload, command } = yield* savedWorkFixture();
+        yield* unload;
+        const queued = yield* list;
+        yield* service.worktreeQueueAction({
+          threadId: owner.id,
+          generation: queued.generation,
+          action: "cancel",
+        });
+        yield* command(worktree, ["commit", "--allow-empty", "-m", "later"]);
+        expect((yield* Effect.result(unload))._tag).toBe("Failure");
+        yield* service.runNow;
+        expect(yield* fs.exists(worktree)).toBe(true);
+        expect((yield* list).state).toBe("parked");
+      }),
+    ),
+);
+
+it.live("keeps a replacement checkout when the release claim had no tracked modes", () =>
+  runCleanupTest(
+    Effect.gen(function* () {
+      const store = yield* WorktreeOwnershipStore;
+      const fs = yield* FileSystem.FileSystem;
+      let replaced = false;
+      const fixture = yield* cleanupFixture(undefined, true).pipe(
+        Effect.provideService(WorktreeOwnershipStore, {
+          ...store,
+          claimRelease: (claim) =>
+            store.claimRelease(claim).pipe(
+              Effect.tap((result) =>
+                Effect.gen(function* () {
+                  if (!result.claimed || claim.stage !== "releasing") return;
+                  const pointer = NodePath.join(claim.worktreePath, ".git");
+                  yield* fs.copyFile(pointer, pointer + ".replacement");
+                  yield* fs.rename(pointer + ".replacement", pointer);
+                  replaced = true;
+                }).pipe(Effect.orDie),
+              ),
+            ),
+        }),
+      );
+      fixture.disable();
+      const runId = RunId.make("finished");
+      const owner = shell({
+        branch: "feature",
+        worktreePath: fixture.worktree,
+        status: "completed",
+        latestRunId: runId,
+        latestRunCompletedAt: at(0),
+      });
+      fixture.setThreads([owner]);
+      yield* queueWorktreeRelease({
+        stateDir: fixture.config.stateDir,
+        threadId: owner.id,
+        runId,
+        worktreePath: fixture.worktree,
+        durableRef: "refs/heads/main",
+      });
+      const receipt = (yield* store.getWorkspace(fixture.worktree))!.requestJson!;
+      expect((yield* decodeReleaseRequest(receipt)).trackedModesV1).toBeUndefined();
+      const entry = (yield* fixture.service.runNow).entries[0];
+      expect(replaced, entry?.reason).toBe(true);
+      expect(entry?.outcome).toBe("kept");
+      expect(yield* fs.exists(fixture.worktree)).toBe(true);
+      expect((yield* store.getWorkspace(fixture.worktree))?.requestJson).toBe(receipt);
+    }),
+  ),
+);
+
+it.live.skipIf(isWindowsHost)("releases stricter tracked modes only as queued", () =>
+  runCleanupTest(
+    Effect.gen(function* () {
+      const store = yield* WorktreeOwnershipStore;
+      const local = yield* FileSystem.FileSystem;
+      let changeAtClaim = true;
+      const { fs, worktree, command, repo, input, service } = yield* packageRelease().pipe(
+        Effect.provideService(WorktreeOwnershipStore, {
+          ...store,
+          claimRelease: (claim) =>
+            store.claimRelease(claim).pipe(
+              Effect.tap((result) =>
+                Effect.gen(function* () {
+                  if (!changeAtClaim || !result.claimed || claim.stage !== "releasing") return;
+                  changeAtClaim = false;
+                  yield* local
+                    .chmod(NodePath.join(claim.worktreePath, "tracked.txt"), 0o644)
+                    .pipe(Effect.orDie);
+                }),
+              ),
+            ),
+        }),
+      );
+      const regular = NodePath.join(worktree, "tracked.txt");
+      const executable = NodePath.join(worktree, "run");
+      yield* fs.writeFileString(executable, "run\n");
+      yield* fs.chmod(executable, 0o755);
+      yield* command(worktree, ["add", "--chmod=+x", "run"]);
+      yield* command(worktree, ["commit", "-m", "executable"]);
+      yield* command(repo, ["merge", "--ff-only", "feature"]);
+      yield* fs.chmod(regular, 0o600);
+      yield* queueWorktreeRelease(input);
+      expect((yield* service.runNow).entries[0]?.outcome).toBe("kept");
+      expect(changeAtClaim).toBe(false);
+      expect((yield* fs.stat(regular)).mode & 0o777).toBe(0o644);
+      expect((yield* fs.stat(executable)).mode & 0o777).toBe(0o755);
+      yield* queueWorktreeRelease(input);
+      const entry = (yield* service.runNow).entries[0];
+      expect(entry?.outcome, entry?.reason).toBe("removed");
+      expect(yield* fs.exists(worktree)).toBe(false);
+      expect((yield* store.getWorkspace(worktree))?.releaseStage).toBe("released");
+    }),
+  ),
+);
+
+it.live("releases linked and copied package aliases together during Windows removal", () =>
+  runCleanupTest(
+    Effect.gen(function* () {
+      const { fs, modules, store, input, service, worktree } = yield* packageRelease();
+      yield* fs.link(store, NodePath.join(modules, "linked"));
+      const busy = NodePath.join(modules, "busy");
+      yield* fs.writeFileString(busy, "busy package");
+      yield* fs.link(busy, NodePath.join(modules, "busy-2"));
+      yield* fs.link(busy, NodePath.join(modules, "busy-3"));
+      const capture = yield* queueWorktreeRelease(input).pipe(withLinkLimit(6n));
+      expect(capture.independentCopies).toBe(1);
+      const release = (yield* service.runNow).entries[0];
+      expect(release?.outcome, release?.reason).toBe("removed");
+      expect(yield* fs.exists(worktree)).toBe(false);
+      for (const name of ["linked", "package", "busy", "busy-2", "busy-3"]) {
+        expect(
+          yield* fs.readFileString(NodePath.join(capture.savedFiles!, "node_modules", name)),
+        ).toBe(name.startsWith("busy") ? "busy package" : "local edits");
+      }
+    }).pipe(Effect.provideService(HostProcess.Platform, "win32")),
+  ),
+);
+
+it.live("releases a large package with just one checkout name during Windows removal", () =>
+  runCleanupTest(
+    Effect.gen(function* () {
+      const { fs, source, input, service, worktree } = yield* packageRelease();
+      const size = 512 * 1024 ** 2 + 1;
+      yield* Effect.promise(() => NodeFSP.truncate(source, size));
+      const capture = yield* queueWorktreeRelease(input);
+      expect(capture.independentCopies).toBe(0);
+      const release = (yield* service.runNow).entries[0];
+      expect(release?.outcome, release?.reason).toBe("removed");
+      expect(yield* fs.exists(worktree)).toBe(false);
+      const saved = NodePath.join(capture.savedFiles!, "node_modules", "package");
+      expect((yield* Effect.promise(() => NodeFSP.lstat(saved))).size).toBe(size);
+    }).pipe(Effect.provideService(HostProcess.Platform, "win32")),
+  ),
+);
+
+it.live.each([8, 127])("keeps linking when LINK_MAX is the generic value %i", (limit) =>
+  runCleanupTest(
+    Effect.gen(function* () {
+      const { fs, repo, input, store } = yield* packageRelease();
+      for (let i = 2; i < limit; i++) yield* fs.link(store, NodePath.join(repo, String(i)));
+      const capture = yield* queueWorktreeRelease(input).pipe(withLinkLimit(BigInt(limit)));
+      expect(capture.independentCopies).toBe(0);
+      expect((yield* Effect.promise(() => NodeFSP.lstat(store))).nlink).toBe(limit + 1);
+    }),
+  ),
+);
+
+it.live.each(["unchanged", "changed"] as const)(
+  "rolls back only redundant independent package aliases after publication fails (%s)",
+  (kind) =>
+    runCleanupTest(
+      Effect.gen(function* () {
+        const { fs, input, ownershipStore, modules, store, worktree } = yield* packageRelease();
+        yield* fs.link(store, NodePath.join(modules, "alias"));
+        yield* fs.writeFileString(NodePath.join(modules, "other"), "linked");
+        const previous = yield* ownershipStore.getWorkspace(worktree);
+        let saved: string | undefined;
+        yield* queueWorktreeRelease(input).pipe(
+          withLinkLimit(4n),
+          Effect.provideService(WorktreeOwnershipStore, {
+            ...ownershipStore,
+            queueRelease: ({ request }) =>
+              Effect.gen(function* () {
+                saved = request.savedFiles;
+                if (kind === "changed")
+                  yield* fs.writeFileString(store, "later edits").pipe(Effect.orDie);
+                return yield* new WorktreeOwnershipError({
+                  operation: "queueRelease",
+                  detail: "simulated publication failure",
+                });
+              }),
+          }),
+          Effect.flip,
+        );
+        expect(saved).toBeDefined();
+        expect((yield* ownershipStore.getWorkspace(worktree))?.requestJson).toBe(
+          previous?.requestJson,
+        );
+        expect(yield* fs.exists(saved!)).toBe(kind === "changed");
+        if (kind === "changed") {
+          expect(yield* fs.readFileString(NodePath.join(saved!, "node_modules", "alias"))).toBe(
+            "local edits",
+          );
+          expect(yield* fs.readFileString(store)).toBe("later edits");
+        }
+      }),
+    ),
+);
+
+it.live.each(["last free link", "two names", "mid-capture EMLINK"] as const)(
+  "keeps independent package backups through owner release and retry (%s)",
+  (scenario) =>
+    runCleanupTest(
+      Effect.gen(function* () {
+        const fixture = yield* packageRelease();
+        const { fs, modules, source, store, input, worktree } = fixture;
+        const aliases = scenario === "last free link" ? 1 : 2;
+        if (aliases === 2) {
+          yield* fs.makeDirectory(NodePath.join(modules, "nested"));
+          yield* fs.link(store, NodePath.join(modules, "nested", "second"));
+        }
+        let attempts = 0;
+        const racing = scenario === "mid-capture EMLINK";
+        const capture = queueWorktreeRelease(input).pipe(
+          withLinkLimit(racing ? 10n : BigInt(aliases + 2), async (from, to) => {
+            if (++attempts === 2)
+              throw Object.assign(new Error("concurrent install"), { code: "EMLINK" });
+            await NodeFSP.link(from, to);
+          }),
+        );
+        const first = yield* capture;
+        expect(attempts).toBe(racing ? 2 : 0);
+        expect(first.independentCopies).toBe(1);
+        const saved = NodePath.join(first.savedFiles!, "node_modules", "package");
+        expect((yield* Effect.promise(() => NodeFSP.lstat(saved))).nlink).toBe(aliases);
+        expect((yield* Effect.promise(() => NodeFSP.lstat(store))).nlink).toBe(aliases + 1);
+        fixture.setOpenSessionCwd(worktree);
+        expect((yield* fixture.service.runNow).entries[0]?.reason).toMatch(
+          /session is still open/i,
+        );
+        fixture.setOpenSessionCwd(null);
+        yield* fs.writeFileString(store, "later edits");
+        const held = (yield* fixture.service.runNow).entries[0];
+        expect(held?.outcome).toBe("kept");
+        expect(held?.reason).not.toContain(worktree);
+        expect(held?.reason).toContain("--save-ignored");
+        expect(yield* fs.readFileString(source)).toBe("later edits");
+        expect(yield* fs.readFileString(saved)).toBe("local edits");
+        const retry = yield* queueWorktreeRelease(input).pipe(withLinkLimit(3n));
+        expect((yield* fixture.service.runNow).entries[0]?.outcome).toBe("removed");
+        expect(yield* fs.exists(worktree)).toBe(false);
+        expect(yield* fs.readFileString(saved)).toBe("local edits");
+        const recovered = NodePath.join(fixture.repo, "restored");
+        yield* fs.copy(NodePath.join(retry.savedFiles!, "node_modules"), recovered);
+        expect(yield* fs.readFileString(NodePath.join(recovered, "package"))).toBe("later edits");
+        if (aliases === 2)
+          expect(yield* fs.readFileString(NodePath.join(recovered, "nested", "second"))).toBe(
+            "later edits",
+          );
+      }),
+    ),
+);
+
+it.live.skipIf(isWindowsHost)(
+  "rechecks a retained package's provenance after its source is gone",
+  () =>
+    runCleanupTest(
+      Effect.gen(function* () {
+        const { input, ownershipStore, worktree, fs, source } = yield* packageRelease();
+        const { savedFiles } = yield* queueWorktreeRelease(input).pipe(withLinkLimit(2n));
+        const row = yield* ownershipStore.getWorkspace(worktree);
+        const request = yield* decodeReleaseRequest(row!.requestJson!);
+        const [copy] = request.savedCopiesV1!;
+        expect(copy!.provenance).toMatch(/^[a-f0-9]{64}$/);
+        yield* fs.remove(source);
+        const verify = (provenance: string) =>
+          verifyCopies(
+            worktree,
+            savedFiles!,
+            [{ ...copy!, provenance }],
+            AbortSignal.timeout(10000),
+            () => false,
+          );
+        yield* Effect.promise(() => verify(copy!.provenance!));
+        yield* Effect.promise(() => expect(verify("0".repeat(64))).rejects.toThrow(/metadata/));
+      }),
+    ),
+);
+
+it.live("rolls back a failed package capture without replacing the prior owner request", () =>
+  runCleanupTest(
+    Effect.gen(function* () {
+      const { fs, worktree, input, ownershipStore, modules, store } = yield* packageRelease();
+      yield* fs.link(store, NodePath.join(modules, "alias"));
+      const previous = yield* ownershipStore.getWorkspace(worktree);
+      let linked = false;
+      const failure = yield* queueWorktreeRelease(input).pipe(
+        withLinkLimit(10n, async (from, to) => {
+          if (linked) throw Object.assign(new Error(String(from)), { code: "ENOSPC" });
+          await NodeFSP.link(from, to);
+          linked = true;
+        }),
+        Effect.flip,
+      );
+      expect(failure.message).toMatch(/disk space.*--save-ignored/);
+      expect(failure.message).not.toContain(worktree);
+      expect((yield* ownershipStore.getWorkspace(worktree))?.requestJson).toBe(
+        previous?.requestJson,
+      );
+      expect(yield* ownershipStore.listBackups()).toEqual([]);
+      expect((yield* Effect.promise(() => NodeFSP.lstat(store))).nlink).toBe(3);
+      expect(yield* fs.readFileString(store)).toBe("local edits");
+    }),
+  ),
+);
+
+it.live("keeps the previous request when package backup is interrupted", () =>
+  runCleanupTest(
+    Effect.gen(function* () {
+      const { fs, worktree, input, ownershipStore, source } = yield* packageRelease();
+      const previous = yield* ownershipStore.getWorkspace(worktree);
+      const start = Promise.withResolvers<void>();
+      const saving = yield* queueWorktreeRelease(input).pipe(
+        Effect.provideService(BackupLinks, {
+          link: NodeFSP.link,
+          limit: async (_, signal) => {
+            start.resolve();
+            return new Promise<bigint>((_, reject) => {
+              signal.addEventListener("abort", () => reject(signal.reason), { once: true });
+            });
+          },
+        }),
+        Effect.forkChild,
+      );
+      yield* Effect.promise(() => start.promise);
+      yield* Fiber.interrupt(saving);
+      expect((yield* ownershipStore.getWorkspace(worktree))?.requestJson).toBe(
+        previous?.requestJson,
+      );
+      expect(yield* ownershipStore.listBackups()).toEqual([]);
+      expect(yield* fs.readFileString(source)).toBe("local edits");
+    }),
+  ),
+);
+
+it.live("rechecks copied bytes even when size and modification time match", () =>
+  runCleanupTest(
+    Effect.gen(function* () {
+      const fixture = yield* packageRelease();
+      const { input, store, fs, source } = fixture;
+      const time = 1700000000;
+      yield* Effect.promise(() => NodeFSP.utimes(store, time, time));
+      const result = yield* queueWorktreeRelease(input).pipe(withLinkLimit(2n));
+      const saved = NodePath.join(result.savedFiles!, "node_modules", "package");
+      yield* fs.writeFileString(saved, "other edits");
+      yield* Effect.promise(() => NodeFSP.utimes(saved, time, time));
+      expect((yield* fixture.service.runNow).entries[0]?.outcome).toBe("kept");
+      expect(yield* fs.readFileString(source)).toBe("local edits");
+    }),
+  ),
+);
+
+it.live.skipIf(!isLinuxHost && !isWindowsHost)(
+  "keeps a copied package while a writer holds an external alias",
+  () =>
+    runCleanupTest(
+      Effect.gen(function* () {
+        const fixture = yield* packageRelease();
+        yield* queueWorktreeRelease(fixture.input).pipe(withLinkLimit(2n));
+        yield* Effect.scoped(
+          Effect.gen(function* () {
+            yield* fixture.fs.open(fixture.store, { flag: "r+" });
+            expect((yield* fixture.service.runNow).entries[0]?.outcome).toBe("kept");
+            expect(yield* fixture.fs.exists(fixture.source)).toBe(true);
+          }),
+        );
+        expect((yield* fixture.service.runNow).entries[0]?.outcome).toBe("removed");
+      }),
+    ),
+);
+
+it.live.skipIf(isWindowsHost)("preserves permissions and holds a changed package mode", () =>
+  runCleanupTest(
+    Effect.gen(function* () {
+      const fixture = yield* packageRelease();
+      const { input, source, fs } = fixture;
+      yield* fs.chmod(source, 0o750);
+      const result = yield* queueWorktreeRelease(input).pipe(withLinkLimit(2n));
+      const saved = NodePath.join(result.savedFiles!, "node_modules", "package");
+      expect((yield* fs.stat(saved)).mode & 0o777).toBe(0o750);
+      yield* fs.chmod(source, 0o700);
+      expect((yield* fixture.service.runNow).entries[0]?.outcome).toBe("kept");
+      expect((yield* fs.stat(source)).mode & 0o777).toBe(0o700);
+    }),
+  ),
+);
+
+it.live.skipIf(!symlinksSupported)("refuses a symlink substituted for a package backup", () =>
+  runCleanupTest(
+    Effect.gen(function* () {
+      const fixture = yield* packageRelease();
+      const { input, store, fs, source } = fixture;
+      const result = yield* queueWorktreeRelease(input).pipe(withLinkLimit(2n));
+      const saved = NodePath.join(result.savedFiles!, "node_modules", "package");
+      yield* fs.remove(saved);
+      yield* fs.symlink(store, saved);
+      expect((yield* fixture.service.runNow).entries[0]?.outcome).toBe("kept");
+      expect(yield* fs.readFileString(source)).toBe("local edits");
+    }),
+  ),
+);
+
+it.live.skipIf(!isLinuxHost || NodeFS.statfsSync(NodeOS.tmpdir()).type !== 0xef53)(
+  "releases a package at the ext4 hard-link limit and restores independent aliases",
+  () =>
+    runCleanupTest(
+      Effect.gen(function* () {
+        const fixture = yield* packageRelease();
+        const { fs, modules, store, repo, input } = fixture;
+        yield* fs.link(store, NodePath.join(modules, "alias"));
+        const links = yield* fs.makeTempDirectoryScoped({ directory: repo });
+        const ceiling = 65_000;
+        yield* Effect.sync(() => {
+          for (let i = 3; i < ceiling; i++) NodeFS.linkSync(store, NodePath.join(links, String(i)));
+        });
+        yield* Effect.promise(() =>
+          expect(NodeFSP.link(store, NodePath.join(links, "more"))).rejects.toMatchObject({
+            code: "EMLINK",
+          }),
+        );
+        const result = yield* queueWorktreeRelease(input);
+        const backup = NodePath.join(result.savedFiles!, "node_modules");
+        const saved = NodePath.join(backup, "package");
+        const copy = yield* Effect.promise(() => NodeFSP.lstat(saved, { bigint: true }));
+        expect(copy.nlink).toBe(2n);
+        expect(result.savedAllocatedBytes).toBe(Number(copy.blocks * 512n));
+        expect((yield* Effect.promise(() => NodeFSP.lstat(store))).nlink).toBe(ceiling);
+        expect((yield* fixture.service.runNow).entries[0]?.outcome).toBe("removed");
+        expect(yield* fs.exists(fixture.worktree)).toBe(false);
+        yield* fs.writeFileString(store, "store changed");
+        const restored = NodePath.join(repo, "recovered");
+        yield* fs.copy(backup, restored);
+        for (const name of ["package", "alias"])
+          expect(yield* fs.readFileString(NodePath.join(restored, name))).toBe("local edits");
+      }),
+    ),
+);
+
 describe.skipIf(isWindowsHost)("physical links in ignored dependency trees", () => {
   it.live("preserves directory, file, dangling and external symlinks and holds a replacement", () =>
     runCleanupTest(
@@ -1365,8 +2324,10 @@ it.live("disposes partial capture after a sibling directory fails inspection", (
         worktreePath: fixture.worktree,
         durableRef: "refs/heads/main",
         saveIgnored: true,
-      }).pipe(Effect.result);
-      expect(result._tag).toBe("Failure");
+      }).pipe(Effect.flip);
+      expect(result.message).toMatch(/nested repositor.*--save-ignored/i);
+      expect(result.message).not.toContain(fixture.worktree);
+      expect(result.message).not.toContain(fixture.config.stateDir);
       expect(
         yield* fixture.fs.readDirectory(
           NodePath.join(fixture.config.stateDir, ServerConfig.WORKTREE_RELEASE_DIRECTORY),
@@ -2107,6 +3068,8 @@ it.live.skipIf(isWindowsHost)("releases a pre-reboot POSIX setup proof and queue
 describe("owned setup output", () => {
   const scenarios = [
     "standard setup only",
+    "idle dependencies removed after queueing",
+    "idle dependencies removed after saving a build cache",
     "a locked installed file during release",
     "an added dependency file",
     "an edited dependency file",
@@ -2127,6 +3090,9 @@ describe("owned setup output", () => {
     "a private file stream",
     "a private directory stream",
     "unverifiable staged setup output",
+    "a failed private install",
+    "an in-place failure after stage inspection",
+    "a completed setup with a leftover stage",
     "a custom dependency ACL",
     "an existing stage junction",
     "a tracked stream on repeat",
@@ -2140,16 +3106,23 @@ describe("owned setup output", () => {
     "an interrupted install followed by two reruns",
     "an unrelated source edit on repeat",
     "a build cache added after setup",
+    "a hangup during install",
   ] as const;
-  const checkSetups = (
+  const checkSetups = <E>(
     title: string,
-    run: (scenario: (typeof scenarios)[number]) => Effect.Effect<void, unknown, Scope.Scope>,
+    run: (
+      scenario: (typeof scenarios)[number],
+      windowsRemoval?: boolean,
+    ) => Effect.Effect<void, E, Scope.Scope>,
   ) => {
     const windowsOnly = [
       "an external junction",
       "a private file stream",
       "a private directory stream",
       "unverifiable staged setup output",
+      "a failed private install",
+      "an in-place failure after stage inspection",
+      "a completed setup with a leftover stage",
       "a custom dependency ACL",
       "an existing stage junction",
       "a tracked stream on repeat",
@@ -2165,6 +3138,8 @@ describe("owned setup output", () => {
     ];
     const windowsWithPosix = [
       "standard setup only",
+      "idle dependencies removed after queueing",
+      "idle dependencies removed after saving a build cache",
       "a locked installed file during release",
       "an edited dependency file",
       "a dirty install input",
@@ -2172,18 +3147,23 @@ describe("owned setup output", () => {
       "a reused setup owner pid",
     ];
     describe.skipIf(isWindowsHost)("POSIX", () => {
-      it.live.each(scenarios.filter((name) => !windowsOnly.includes(name)))(title, run);
+      it.live.each(scenarios.filter((name) => !windowsOnly.includes(name)))(title, (name) =>
+        run(name),
+      );
+      it.live("also exercises Windows removal after idle cleanup of a saved build cache", () =>
+        run("idle dependencies removed after saving a build cache", true),
+      );
     });
     describe.runIf(isWindowsHost)("Windows", () => {
       it.live.each(
         scenarios.filter((name) => windowsOnly.includes(name) || windowsWithPosix.includes(name)),
-      )(title, run);
+      )(title, (name) => run(name));
     });
   };
 
   checkSetups(
     "releases an ordinary completed worktree only with unchanged setup output (%s)",
-    (scenario) =>
+    (scenario, windowsRemoval) =>
       runCleanupTest(
         Effect.gen(function* () {
           const localFs = yield* FileSystem.FileSystem;
@@ -2235,6 +3215,7 @@ describe("owned setup output", () => {
             "t3.json",
             "scripts/setup-worktree.ts",
             "scripts/lib/install-worktree-dependencies.ts",
+            "scripts/lib/worktree-setup-progress.ts",
             "scripts/lib/worktree-setup-proof.ts",
             "scripts/lib/worktree-identity.ts",
             "scripts/lib/posix-worktree-metadata.ts",
@@ -2274,10 +3255,20 @@ describe("owned setup output", () => {
           yield* fs.writeFileString(
             NodePath.join(fixturePackageManager, "install.mjs"),
             String.raw`import * as fs from "node:fs";
+import * as net from "node:net";
 import * as path from "node:path";
 if (process.env.T3_TEST_REJECT_INSTALL) throw new Error("unexpected repeat install");
+if (process.env.T3_TEST_HANG_INSTALL) {
+  // Ends with its pipe, so it outlives neither the test nor a setup that exited before it connected.
+  const pipe = net.connect(process.env.T3_TEST_HANG_INSTALL, () => pipe.write(String(process.pid)));
+  pipe.on("error", () => {});
+  pipe.on("close", () => process.exit(1));
+  setInterval(() => {}, 60_000);
+  await new Promise(() => {});
+}
 const inWindowsStage = process.platform === "win32" && process.cwd().includes(path.sep + "setup-stage" + path.sep);
 fs.appendFileSync(process.env.T3_TEST_INSTALL_LOG, (inWindowsStage ? "stage" : "install") + "\n");
+if (!inWindowsStage && process.env.T3_TEST_FAIL_FALLBACK) throw new Error("failed fallback");
 if (inWindowsStage && process.env.T3_TEST_SETUP_PID) {
   fs.writeFileSync("owner-sentinel.txt", "keep");
   process.kill(Number(process.env.T3_TEST_SETUP_PID), "SIGKILL");
@@ -2310,6 +3301,8 @@ if (process.env.T3_TEST_STORE && !fs.existsSync("node_modules/shared.js")) {
 }
 if (process.env.T3_TEST_STAGE_STREAM && inWindowsStage) {
   fs.writeFileSync("node_modules/.pnpm/example/node_modules/example/index.js:private", "keep");
+  fs.symlinkSync(process.env.T3_TEST_VP, "node_modules/outside", "junction");
+  if (process.env.T3_TEST_FAIL_STAGE) throw new Error("failed private install");
 }
 fs.writeFileSync("node_modules/.modules.yaml", JSON.stringify({ storeDir: process.env.T3_TEST_VP }));
 const cwd = process.cwd();
@@ -2340,7 +3333,10 @@ fs.writeFileSync("node_modules/seen-inputs.json", JSON.stringify(Object.fromEntr
           }
           yield* fs.writeFileString(NodePath.join(fixturePackageManager, "shared.js"), "shared");
           const race = scenario === "a dependency added during setup";
-          const stageStream = scenario === "unverifiable staged setup output";
+          const failFallback = scenario === "an in-place failure after stage inspection";
+          const failStage = scenario === "a failed private install";
+          const stageStream =
+            scenario === "unverifiable staged setup output" || failFallback || failStage;
           const outsidePnpmfile = scenario === "a staged pnpmfile outside the checkout";
           const outsideConfig = NodePath.join(fixturePackageManager, "outside.cjs");
           const installLog = NodePath.join(fixturePackageManager, "install.log");
@@ -2355,6 +3351,9 @@ fs.writeFileSync("node_modules/seen-inputs.json", JSON.stringify(Object.fromEntr
             T3_TEST_INSTALL_LOG: installLog,
             T3_TEST_OUTSIDE_PNPMFILE: outsidePnpmfile ? outsideConfig : "",
             T3_TEST_STAGE_STREAM: stageStream ? "1" : "",
+            T3_TEST_FAIL_STAGE: failStage ? "1" : "",
+            T3_TEST_FAIL_FALLBACK: failFallback ? "1" : "",
+            T3_TEST_HANG_INSTALL: "",
             T3_TEST_VP: fixturePackageManager,
             T3_TEST_STORE: isWindowsHost ? fixturePackageManager : "",
             T3CODE_PROJECT_ROOT: repo,
@@ -2485,16 +3484,115 @@ fs.writeFileSync("node_modules/seen-inputs.json", JSON.stringify(Object.fromEntr
             yield* fs.makeDirectory(NodePath.join(worktree, ".t3/setup-owner-2147483647"));
             yield* Effect.promise(() => NodeFSP.writeFile(claimStream, "preserve"));
           }
+          if (scenario === "a hangup during install") {
+            // Its own process group stands for the terminal's foreground job, which closing the
+            // terminal hangs up whole, as CodeShip does to a setup it stopped waiting for. The
+            // pipe ends a surviving install itself, so cleanup does not need the setup to lead.
+            const install = yield* processPipe;
+            const running = yield* Effect.acquireRelease(
+              Effect.sync(() =>
+                NodeChildProcess.spawn(process.execPath, setupCommand.split(" ").slice(1), {
+                  cwd: worktree,
+                  detached: true,
+                  env: { ...env, T3_TEST_HANG_INSTALL: install.path },
+                  stdio: ["ignore", "pipe", "pipe"],
+                }),
+              ),
+              // Ends a setup that ignored the hangup while it still leads its group.
+              (child) => Effect.sync(() => ownProcessGroup(child, undefined).signal("SIGKILL")),
+            );
+            let output = "";
+            const read = (chunk: Buffer) => (output += chunk.toString("utf8"));
+            running.stdout.on("data", read);
+            running.stderr.on("data", read);
+            const closed = new Promise<number | null>((resolve, reject) => {
+              running.once("error", reject);
+              running.once("close", resolve);
+            });
+            yield* Effect.raceFirst(
+              install.started,
+              Effect.promise(() => closed).pipe(
+                Effect.flatMap((code) =>
+                  Effect.die(new Error(`Setup exited (${code}) before its install:\n${output}`)),
+                ),
+              ),
+            );
+            ownProcessGroup(running, undefined).signal("SIGHUP");
+            const code = yield* Effect.promise(() => closed);
+            yield* install.ended;
+            expect(code, output).not.toBe(0);
+            expect(output).toContain("Cancelled by SIGHUP.");
+            expect(yield* fs.exists(done)).toBe(false);
+          }
           const setup = yield* runSetup();
-          expect(setup.success, setup.output).toBe(!race);
+          expect(setup.success, setup.output).toBe(!race && !failFallback && !failStage);
+          // Named steps come only from the running heartbeat, which keeps quiet steps inside the idle limit.
+          if (scenario === "standard setup only")
+            for (const step of [
+              "Installing dependencies in a private copy",
+              "Sealing the installed dependencies",
+            ])
+              expect(setup.output).toContain(`${step}.\n`);
+          const setupStage = NodePath.join(worktree, ".t3/setup-stage");
+          const leavePrivateClone = (terminal: string) =>
+            Effect.gen(function* () {
+              const copy = NodePath.join(setupStage, "repo");
+              yield* command(worktree, ["clone", "--quiet", "--shared", "--", worktree, copy]);
+              yield* command(copy, ["sparse-checkout", "set", "--no-cone", "/*", "!/.repos/"]);
+              yield* command(copy, ["checkout", "--detach", "HEAD"]);
+              if (failFallback) {
+                const metadata = NodePath.join(copy, ".git");
+                for (const name of yield* fs.readDirectory(metadata)) {
+                  if (name !== "HEAD" && name !== "config")
+                    yield* fs.remove(NodePath.join(metadata, name), { recursive: true });
+                }
+              }
+              const modules = NodePath.join(copy, "node_modules");
+              yield* fs.makeDirectory(modules);
+              const dependency = NodePath.join(modules, "package.js");
+              yield* fs.writeFileString(dependency, "installed");
+              yield* fs.writeFileString(sentinel, "keep");
+              yield* Effect.promise(() =>
+                NodeFSP.symlink(repo, NodePath.join(modules, "outside"), "junction"),
+              );
+              yield* fs.writeFileString(terminal, yield* fs.readFileString(terminal));
+              return dependency;
+            });
           if (existingStage || interruptedInstall)
             expect(setup.output).toContain(
               NodePath.join(".t3", "setup-stage") + ". Attempting an in-place install.",
             );
           if (race) expect(setup.output).toContain("setup destinations changed");
           if (stageStream) {
-            expect(setup.output).toContain("Windows worktree inspection failed (private-stream)");
+            if (!failStage)
+              expect(setup.output).toContain(
+                "Windows worktree inspection failed (private-stream at repo/node_modules/.pnpm/example/node_modules/example/index.js)",
+              );
             expect(setup.output).not.toContain("-EncodedCommand");
+            expect(yield* fs.readFileString(installLog)).toBe(
+              failStage ? "stage\n" : "stage\ninstall\n",
+            );
+            expect(yield* fs.exists(setupStage), setup.output).toBe(false);
+            expect(
+              yield* fs.readFileString(NodePath.join(fixturePackageManager, "shared.js")),
+            ).toBe("shared");
+            if (failStage) {
+              expect(yield* fs.readFileString(failed)).toContain("failed private install");
+              expect(yield* fs.exists(done)).toBe(false);
+              return;
+            }
+            if (failFallback) {
+              expect(yield* fs.readFileString(failed)).toContain("failed fallback");
+              expect(yield* fs.exists(done)).toBe(false);
+              yield* leavePrivateClone(failed);
+              yield* command(worktree, ["commit", "--allow-empty", "-m", "Advance before retry"]);
+              const retry = yield* runSetup();
+              expect(retry.success).toBe(false);
+              expect(yield* fs.readFileString(installLog)).toBe("stage\ninstall\nstage\ninstall\n");
+              expect(yield* fs.exists(setupStage), retry.output).toBe(false);
+              expect(yield* fs.readFileString(sentinel)).toBe("keep");
+              return;
+            }
           }
           expect(yield* fs.exists(done)).toBe(!race);
           const inPlace =
@@ -2566,6 +3664,37 @@ fs.writeFileSync("node_modules/seen-inputs.json", JSON.stringify(Object.fromEntr
           let customAcl: string | undefined;
           let refreshedInputs = false;
           switch (scenario) {
+            case "a completed setup with a leftover stage": {
+              const locked = yield* leavePrivateClone(done);
+              const stopped = yield* withLockedWindowsFile(locked, runSetup(true));
+              expect(stopped.success, stopped.output).toBe(true);
+              expect(yield* fs.readFileString(locked)).toBe("installed");
+              const receipt = NodePath.join(worktree, ".t3/setup-stage-cleanup");
+              expect(yield* fs.exists(receipt), stopped.output).toBe(true);
+              // Enumeration order is unspecified. Simulate losing the clone metadata first.
+              yield* fs.remove(NodePath.join(setupStage, "repo/.git"), {
+                recursive: true,
+                force: true,
+              });
+              const late = NodePath.join(setupStage, "repo/new-owner-file.txt");
+              yield* fs.writeFileString(late, "keep");
+              const held = yield* runSetup(true);
+              expect(held.success, held.output).toBe(true);
+              expect(held.output).toContain("stage-entry-changed");
+              expect(yield* fs.readFileString(late)).toBe("keep");
+              yield* fs.remove(late);
+              const repeated = yield* withLockedWindowsFile(receipt, runSetup(true));
+              expect(repeated.success, repeated.output).toBe(true);
+              expect(yield* fs.exists(setupStage), repeated.output).toBe(false);
+              expect(repeated.output).toContain("Removed dependency stage at");
+              expect(repeated.output).not.toContain("Preserving dependency stage at");
+              expect(yield* fs.exists(receipt)).toBe(true);
+              const finished = yield* runSetup(true);
+              expect(finished.success, finished.output).toBe(true);
+              expect(yield* fs.exists(receipt), finished.output).toBe(false);
+              expect(yield* fs.readFileString(sentinel)).toBe("keep");
+              break;
+            }
             case "a dirty lock on repeat":
             case "a dirty manifest on repeat":
             case "an ignored override on repeat":
@@ -2596,10 +3725,11 @@ fs.writeFileSync("node_modules/seen-inputs.json", JSON.stringify(Object.fromEntr
               refreshedInputs = true;
               break;
             }
+            case "an existing stage junction":
             case "two in-place reruns":
             case "an interrupted install followed by two reruns": {
               const priorInstalls = interruptedInstall ? "stage\ninstall\n" : "install\n";
-              const reruns = interruptedInstall ? 1 : 2;
+              const reruns = interruptedInstall || existingStage ? 1 : 2;
               for (let i = 0; i < reruns; i++) {
                 const repeated = yield* runSetup();
                 expect(repeated.success, repeated.output).toBe(true);
@@ -2666,6 +3796,7 @@ fs.writeFileSync("node_modules/seen-inputs.json", JSON.stringify(Object.fromEntr
             case "a private directory stream":
               yield* Effect.promise(() => NodeFSP.writeFile(privateStream, "keep"));
               break;
+            case "idle dependencies removed after saving a build cache":
             case "a build cache added after setup": {
               const cache = NodePath.join(worktree, "node_modules/.vite-temp");
               yield* fs.makeDirectory(cache);
@@ -2673,6 +3804,7 @@ fs.writeFileSync("node_modules/seen-inputs.json", JSON.stringify(Object.fromEntr
               break;
             }
             case "standard setup only":
+            case "a hangup during install":
             case "an unpublished success marker": {
               if (isWindowsHost && scenario === "standard setup only") {
                 yield* command(repo, ["worktree", "add", "-b", "other", sibling]);
@@ -2760,7 +3892,7 @@ fs.writeFileSync("node_modules/seen-inputs.json", JSON.stringify(Object.fromEntr
             latestRunCompletedAt: at(0),
           });
           fixture.setThreads([owner]);
-          const { savedFiles } = yield* queueWorktreeRelease({
+          const queue = queueWorktreeRelease({
             stateDir: fixture.config.stateDir,
             threadId: owner.id,
             runId,
@@ -2770,6 +3902,36 @@ fs.writeFileSync("node_modules/seen-inputs.json", JSON.stringify(Object.fromEntr
               ? { saveIgnored: true }
               : {}),
           });
+          const alias = NodePath.join(worktree, "apps/server/node_modules/hardlinked.txt");
+          const linked = inPlace && !isWindowsHost;
+          if (linked) {
+            const before = yield* fixture.ownershipStore.getWorkspace(worktree);
+            const hold = yield* Effect.flip(queue);
+            expect(hold.message).toContain(
+              'unverified hard links at "apps/server/local-source.txt"',
+            );
+            expect(yield* fixture.ownershipStore.getWorkspace(worktree)).toEqual(before);
+            expect(yield* fs.readFileString(alias)).toBe("linked package source");
+            // Exercise the same setup hold when the installer creates its alias after queueing.
+            yield* fs.remove(alias);
+          }
+          const { savedFiles } = yield* queue;
+          if (linked)
+            yield* fs.link(NodePath.join(worktree, "apps/server/local-source.txt"), alias);
+          const expiredCache = scenario === "idle dependencies removed after saving a build cache";
+          if (scenario === "idle dependencies removed after queueing" || expiredCache) {
+            const receipt = (yield* fixture.ownershipStore.getWorkspace(worktree))!.requestJson!;
+            const request = yield* decodeReleaseRequest(receipt);
+            if (expiredCache) {
+              expect(request.savedSetupExtras).toBe(true);
+              expect(savedFiles).toBeDefined();
+            } else {
+              expect(request.requiresSetupProof).toBe(true);
+              expect(savedFiles).toBeUndefined();
+            }
+            for (const directory of ignoredDirectories)
+              yield* fs.remove(NodePath.join(worktree, directory), { recursive: true });
+          }
           if (scenario === "a locked installed file during release") {
             const receipt = (yield* fixture.ownershipStore.getWorkspace(worktree))!.requestJson!;
             expect((yield* decodeReleaseRequest(receipt)).requiresSetupProof).toBe(true);
@@ -2806,10 +3968,14 @@ fs.writeFileSync("node_modules/seen-inputs.json", JSON.stringify(Object.fromEntr
           }
           const released =
             scenario === "standard setup only" ||
+            scenario === "a completed setup with a leftover stage" ||
+            expiredCache ||
+            scenario === "idle dependencies removed after queueing" ||
             scenario === "a dead setup owner" ||
             scenario === "a reused setup owner pid" ||
             scenario === "a build cache added after setup" ||
             scenario === "an unpublished success marker" ||
+            scenario === "a hangup during install" ||
             scenario === "a prior proof without dependencies";
           const result = (yield* fixture.service.runNow).entries[0];
           expect(result).toMatchObject(
@@ -2818,7 +3984,7 @@ fs.writeFileSync("node_modules/seen-inputs.json", JSON.stringify(Object.fromEntr
               : {
                   outcome: "kept",
                   reason:
-                    stageStream || existingStage || interruptedInstall
+                    existingStage || interruptedInstall
                       ? "Worktree has a preserved setup stage"
                       : race ||
                           inPlace ||
@@ -2830,14 +3996,15 @@ fs.writeFileSync("node_modules/seen-inputs.json", JSON.stringify(Object.fromEntr
                             scenario === "an unknown proof directory with saved ignored files"
                           ? "Worktree setup metadata requires its owner (Unrecognized setup proof)"
                           : scenario === "a private file stream" ||
-                              scenario === "a private directory stream" ||
                               scenario === "a tracked stream on repeat"
-                            ? "Windows worktree contains data or filesystem entries that could not be verified (private-stream)"
-                            : scenario === "a custom dependency ACL"
-                              ? "Windows worktree contains data or filesystem entries that could not be verified (explicit-ace)"
-                              : scenario === "an external junction"
-                                ? "Standard setup output changed or could not be verified (Dependency links outside the worktree)"
-                                : "Standard setup output changed or could not be verified",
+                            ? "Windows worktree contains data or filesystem entries that could not be verified (private-stream at tracked.txt)"
+                            : scenario === "a private directory stream"
+                              ? "Windows worktree contains data or filesystem entries that could not be verified (private-stream at node_modules)"
+                              : scenario === "a custom dependency ACL"
+                                ? "Windows worktree contains data or filesystem entries that could not be verified (explicit-ace at node_modules/.pnpm/example/node_modules/example/index.js)"
+                                : scenario === "an external junction"
+                                  ? "Standard setup output changed or could not be verified (Dependency links outside the worktree)"
+                                  : "Standard setup output changed or could not be verified",
                 },
           );
           expect(yield* fs.exists(worktree)).toBe(!released);
@@ -2849,7 +4016,7 @@ fs.writeFileSync("node_modules/seen-inputs.json", JSON.stringify(Object.fromEntr
           if (!isWindowsHost && scenario !== "a missing dotenv source") {
             expect(yield* fs.readFileString(mainEnv)).toBe("example-main-value");
           }
-          if (scenario === "a build cache added after setup")
+          if (scenario === "a build cache added after setup" || expiredCache)
             expect(
               yield* fs.readFileString(
                 NodePath.join(savedFiles!, "node_modules/.vite-temp/bundle.txt"),
@@ -2857,6 +4024,8 @@ fs.writeFileSync("node_modules/seen-inputs.json", JSON.stringify(Object.fromEntr
             ).toBe("built after setup");
           if (
             scenario === "standard setup only" ||
+            expiredCache ||
+            scenario === "idle dependencies removed after queueing" ||
             scenario === "a build cache added after setup"
           ) {
             yield* command(repo, ["worktree", "add", worktree, "feature"]);
@@ -2887,18 +4056,6 @@ fs.writeFileSync("node_modules/seen-inputs.json", JSON.stringify(Object.fromEntr
             expect((yield* dependencyAcl()) === customAcl).toBe(true);
             expect(yield* fs.readFileString(NodePath.join(dependency, "index.js"))).toBe("module");
           }
-          if (stageStream)
-            expect(
-              yield* Effect.promise(() =>
-                NodeFSP.readFile(
-                  NodePath.join(
-                    worktree,
-                    ".t3/setup-stage/repo/node_modules/.pnpm/example/node_modules/example/index.js:private",
-                  ),
-                  "utf8",
-                ),
-              ),
-            ).toBe("keep");
           if (
             scenario === "a private file stream" ||
             scenario === "a private directory stream" ||
@@ -2936,7 +4093,7 @@ fs.writeFileSync("node_modules/seen-inputs.json", JSON.stringify(Object.fromEntr
           ),
           Effect.provideService(
             HostProcess.Platform,
-            scenario === "a locked installed file during release"
+            windowsRemoval || scenario === "a locked installed file during release"
               ? "win32"
               : HostProcess.Platform.defaultValue(),
           ),
@@ -3031,7 +4188,7 @@ const inspectsAutoMerge = (kind: (typeof AUTO_MERGE_KINDS)[number]) =>
       } else {
         expect(result?.reason).toBe(
           kind === "symlink" && isWindowsHost
-            ? "Worktree metadata requires its owner (reparse-point)"
+            ? "Worktree metadata requires its owner (reparse-point at AUTO_MERGE)"
             : kind === "symlink" || kind === "oversized"
               ? "Worktree metadata requires its owner"
               : "Worktree has an unpreserved auto-merge tree",
@@ -3387,7 +4544,14 @@ it.effect("requires the approved child's result and a completed parent run that 
       json_set(payload_json, '$.completionDelivery.observedByRunId', 'stranger')`;
     expect(yield* consumed()).toBe(false);
     yield* sql`UPDATE orchestration_v2_projection_subagents SET completion_delivery_state = 'delivered'`;
-    const fullText = `Delegated task ${taskId} [completed]:\nDone`;
+    const member = {
+      id: taskId,
+      childThreadId: child.id,
+      status: "completed",
+      title: null,
+      result: "Done",
+    };
+    const fullText = Orchestrator.delegatedCompletionWakeDetail([taskId], [member]);
     const wake = {
       createdBy: "agent",
       creationSource: "server",
@@ -3397,11 +4561,53 @@ it.effect("requires the approved child's result and a completed parent run that 
     yield* sql`INSERT INTO orchestration_v2_projection_messages
       (message_id, thread_id, run_id, role, streaming, created_at, updated_at, payload_json)
       VALUES ('wake','parent','reader','user',0,${now},${now},${JSON.stringify(wake)})`;
+    const setWake = (message: typeof wake) =>
+      sql`UPDATE orchestration_v2_projection_messages SET payload_json = ${JSON.stringify(message)} WHERE message_id = 'wake'`;
+    const review = {
+      part: 1,
+      round: 1,
+      subject: { head: "a".repeat(40) },
+      unrecorded: { reason: "woken", cause: "unknown" },
+    } as const;
+    yield* sql`UPDATE orchestration_v2_projection_subagents SET payload_json =
+      json_set(payload_json, '$.review', json(${JSON.stringify(review)})) WHERE subagent_id = ${taskId}`;
+    expect(yield* consumed()).toBe(false);
+    yield* setWake({
+      ...wake,
+      text: Orchestrator.delegatedCompletionWakeDetail([taskId], [{ ...member, review }]),
+    });
+    expect(yield* consumed()).toBe(true);
+    yield* sql`UPDATE orchestration_v2_projection_subagents SET payload_json =
+      json_remove(payload_json, '$.review.unrecorded') WHERE subagent_id = ${taskId}`;
+    yield* setWake(wake);
+    expect(yield* consumed()).toBe(true);
+    yield* sql`UPDATE orchestration_v2_projection_subagents SET payload_json =
+      json_remove(payload_json, '$.review') WHERE subagent_id = ${taskId}`;
+    for (const other of [
+      { ...member, childThreadId: ThreadId.make("different-child") },
+      { ...member, result: "A different result" },
+    ]) {
+      yield* setWake({
+        ...wake,
+        text: Orchestrator.delegatedCompletionWakeDetail([taskId], [other]),
+      });
+      expect(yield* consumed()).toBe(false);
+    }
+    // The pre-child-label formatter could also send an ID that migration 091 left unchanged.
+    const oldWake = { ...wake, text: `Delegated task ${taskId} [completed]:\nDone` };
+    yield* setWake(oldWake);
+    expect(yield* consumed()).toBe(true);
+    yield* setWake({ ...oldWake, text: oldWake.text + " later" });
+    expect(yield* consumed()).toBe(false);
+    yield* setWake(wake);
     expect(yield* consumed()).toBe(true);
     yield* sql`UPDATE orchestration_v2_projection_runs SET status = 'failed' WHERE run_id = 'reader'`;
     expect(yield* consumed()).toBe(false);
     yield* sql`UPDATE orchestration_v2_projection_runs SET status = 'completed', payload_json = '{"userMessageId":"started-earlier"}' WHERE run_id = 'reader'`;
     expect(yield* consumed()).toBe(true);
+    yield* setWake(oldWake);
+    expect(yield* consumed()).toBe(true);
+    yield* setWake(wake);
     yield* sql`UPDATE orchestration_v2_projection_context_transfers SET target_thread_id = 'elsewhere'`;
     expect(yield* consumed()).toBe(false);
     yield* sql`UPDATE orchestration_v2_projection_context_transfers SET target_thread_id = 'parent'`;
@@ -3410,8 +4616,6 @@ it.effect("requires the approved child's result and a completed parent run that 
       "Delegated task node:delegated-task:command%253Afixture (Build) [completed]:\nDone";
     yield* sql`UPDATE orchestration_v2_projection_subagents SET payload_json = json_set(payload_json, '$.title', 'Build') WHERE subagent_id = ${taskId}`;
     yield* sql`UPDATE orchestration_v2_projection_runs SET payload_json = '{"userMessageId":"wake"}' WHERE run_id = 'reader'`;
-    const setWake = (message: typeof wake) =>
-      sql`UPDATE orchestration_v2_projection_messages SET payload_json = ${JSON.stringify(message)} WHERE message_id = 'wake'`;
     for (const changed of [
       { ...wake, text: historicText.replace("command%253Afixture", "command%253Aother") },
       { ...wake, text: historicText.replace("(Build)", "(Different task)") },
@@ -3447,12 +4651,30 @@ it.effect("requires the approved child's result and a completed parent run that 
     yield* sql`INSERT INTO orchestration_v2_projection_subagents
       (subagent_id, thread_id, run_id, parent_node_id, provider, origin, status, updated_at, payload_json)
       VALUES ('s','parent','spawner','root','test','app_owned','completed',${now},${JSON.stringify({ result: sibling })})`;
-    yield* sql`UPDATE orchestration_v2_projection_messages SET payload_json = ${JSON.stringify({
-      ...wake,
-      delegatedCompletion: { parentRunId: "spawner", taskIds: ["s", taskId] },
-      text: `Delegated task s [completed]:\n${sibling}\n\nDelegated task ${taskId} [completed]. Use task_status with taskId ${taskId} to read the result.`,
-    })}`;
+    const siblingId = NodeId.make("s");
+    const members = [member, { ...member, id: siblingId, childThreadId: null, result: sibling }];
+    const batch = (taskIds: NodeId[]) =>
+      setWake({
+        ...wake,
+        delegatedCompletion: { parentRunId: "spawner", taskIds },
+        text: Orchestrator.delegatedCompletionWakeDetail(taskIds, members),
+      });
+    yield* batch([taskId, siblingId]);
+    expect(yield* consumed()).toBe(true);
+    yield* batch([siblingId, taskId]);
     expect(yield* consumed()).toBe(false);
+    const unlabelled = members.map((row) => ({ ...row, childThreadId: null }));
+    const olderBatch = (taskIds: NodeId[]) =>
+      setWake({
+        ...wake,
+        delegatedCompletion: { parentRunId: "spawner", taskIds },
+        text: Orchestrator.delegatedCompletionWakeDetail(taskIds, unlabelled),
+      });
+    yield* olderBatch([taskId, siblingId]);
+    expect(yield* consumed()).toBe(true);
+    yield* olderBatch([siblingId, taskId]);
+    expect(yield* consumed()).toBe(false);
+    yield* batch([siblingId, taskId]);
     // A Stop closes the spawning run's delivery, which ends a wake already delivered.
     yield* sql`UPDATE orchestration_v2_projection_runs SET payload_json = json_set(payload_json,
       '$.delegatedCompletion', json('{"disposition":"stopped","nextGeneration":2,"delivery":null}'))
@@ -3484,6 +4706,7 @@ it.effect("binds explicit reads and inline wakes to the saved child's published 
       forkedFrom: { type: "node", nodeId: task },
     });
     const consumed = (run: RunId) => StorageCleanup.familyDelegateResultConsumed(sql, child, run);
+    const parentConsumed = () => StorageCleanup.ownerTaskResultsConsumed(sql, parent);
     const first = DateTime.formatIso(at(-2 * DAY_MS));
     const published = DateTime.formatIso(at(-DAY_MS - 1000));
     const observed = DateTime.formatIso(at(-DAY_MS));
@@ -3521,9 +4744,26 @@ it.effect("binds explicit reads and inline wakes to the saved child's published 
       VALUES ('wake',${parent},${reader},'user',0,${first},${first},${JSON.stringify({
         createdBy: "agent",
         creationSource: "server",
-        text: `Delegated task ${task} [completed]:\n${result}`,
+        text: Orchestrator.delegatedCompletionWakeDetail(
+          [task],
+          [{ id: task, childThreadId: child.id, title: null, status: "completed", result }],
+        ),
         delegatedCompletion: { parentRunId: "spawner", taskIds: [task] },
       })})`;
+    expect(yield* consumed(continuation)).toBe(false);
+    // The parent's own release must not count a wake sent before the result was published either.
+    expect(yield* parentConsumed()).toBe(false);
+    // A result that completes while the wake run is queued is appended to that wake.
+    const readerStarted = (startedAt: string) =>
+      sql`UPDATE orchestration_v2_projection_runs SET payload_json=json_set(payload_json,'$.startedAt',${startedAt}) WHERE run_id=${reader}`;
+    yield* readerStarted(observed);
+    expect(yield* consumed(continuation)).toBe(false);
+    yield* sql`UPDATE orchestration_v2_projection_messages SET updated_at=${observed} WHERE message_id='wake'`;
+    expect(yield* consumed(continuation)).toBe(true);
+    expect(yield* parentConsumed()).toBe(true);
+    yield* readerStarted(published);
+    expect(yield* consumed(continuation)).toBe(false);
+    yield* sql`UPDATE orchestration_v2_projection_runs SET payload_json=json_remove(payload_json,'$.startedAt') WHERE run_id=${reader}`;
     expect(yield* consumed(continuation)).toBe(false);
     yield* sql`UPDATE orchestration_v2_projection_messages SET created_at=${observed}, updated_at=${observed} WHERE message_id='wake'`;
     expect(yield* consumed(original)).toBe(false);
@@ -3754,7 +4994,121 @@ it.effect("requires the native delegate response for the exact approved child ru
   ),
 );
 
-it.effect.each(["private delegate", "background command", "foreign background command"] as const)(
+it.effect(
+  "only the launching peer's exact confirmed result releases a remote delegate's checkout",
+  () =>
+    runCleanupTest(
+      Effect.gen(function* () {
+        yield* TestClock.setTime(NOW_MS);
+        const sql = yield* SqlClient.SqlClient;
+        const fixture = yield* cleanupFixture(undefined, true, sql);
+        fixture.disable();
+        const run = RunId.make("remote-run");
+        const atEnd = DateTime.formatIso(at(-DAY_MS));
+        const origin = {
+          environmentId: EnvironmentId.make("laptop"),
+          threadId: ThreadId.make("parent"),
+          title: "Parent",
+        };
+        const owner = shell({
+          branch: "feature",
+          worktreePath: fixture.worktree,
+          status: "completed",
+          latestRunId: run,
+          latestRunCompletedAt: at(-DAY_MS),
+          delegatedFrom: origin,
+          linkOrigin: { sessionId: "link", label: "Laptop", access: "full-access" },
+        });
+        fixture.setThreads([owner]);
+        const text = "Delivered the revision.";
+        const fingerprint = resultFingerprint(
+          JSON.stringify([origin.environmentId, origin.threadId, owner.id, run, text]),
+        );
+        yield* sql`INSERT INTO orchestration_v2_projection_threads
+        (thread_id,project_id,title,default_provider,runtime_mode,interaction_mode,created_at,updated_at,payload_json)
+        VALUES (${owner.id},${owner.projectId},'Delegate','codex','full-access','default',${atEnd},${atEnd},${JSON.stringify(owner)})`;
+        yield* sql`INSERT INTO orchestration_v2_projection_runs
+        (run_id,thread_id,ordinal,provider,status,requested_at,completed_at,payload_json)
+        VALUES (${run},${owner.id},1,'codex','completed',${atEnd},${atEnd},'{}')`;
+        yield* sql`INSERT INTO orchestration_v2_projection_turn_items
+        (turn_item_id,thread_id,run_id,node_id,provider_thread_id,provider_turn_id,ordinal,type,status,updated_at,payload_json)
+        VALUES ('answer',${owner.id},${run},'root','provider-thread','turn',1,'assistant_message','completed',${atEnd},${JSON.stringify({ text })})`;
+        yield* queueWorktreeRelease({
+          stateDir: fixture.config.stateDir,
+          threadId: owner.id,
+          runId: run,
+          worktreePath: fixture.worktree,
+          durableRef: "refs/heads/main",
+        });
+        const held = Effect.gen(function* () {
+          const entry = (yield* fixture.service.runNow).entries.find(
+            (row) => row.threadId === owner.id,
+          );
+          expect(entry?.outcome).toBe("kept");
+          expect(entry?.reason).toMatch(/peer/i);
+          expect(yield* fixture.ownershipStore.getWorkspace(fixture.worktree)).toMatchObject({
+            state: "active",
+            releaseStage: "queued",
+          });
+          expect(yield* fixture.fs.exists(fixture.worktree)).toBe(true);
+        });
+        yield* held;
+        yield* sql`INSERT INTO delegate_result_receipts
+        (thread_id,run_id,project_id,worktree_path,branch,session_id,parent_environment_id,parent_thread_id,fingerprint)
+        VALUES (${owner.id},${run},${owner.projectId},${fixture.worktree},'feature','link','other','parent',${fingerprint})`;
+        yield* held;
+        yield* sql`DELETE FROM delegate_result_receipts WHERE thread_id=${owner.id}`;
+        const confirm = (sessionId: string) =>
+          recordDelegateReceipt(
+            sql,
+            {
+              environmentId: EnvironmentId.make("box"),
+              requestNamespace: "client:" + sessionId,
+              thread: undefined,
+              client: {
+                sessionId,
+                label: "Laptop",
+                access: "full-access",
+                linked: true,
+                linkedFrom: origin.environmentId,
+                senderThread: origin,
+                delegateReceipt: fingerprint,
+              },
+              capabilities: new Set(["orchestration", "worktree"]),
+              issuedAt: 0,
+            },
+            owner,
+          );
+        yield* confirm("other-link");
+        yield* held;
+        yield* confirm("link");
+        yield* sql`UPDATE delegate_result_receipts SET worktree_path=worktree_path || '-other'`;
+        yield* held;
+        yield* sql`UPDATE delegate_result_receipts SET worktree_path=${fixture.worktree}`;
+        yield* sql`UPDATE orchestration_v2_projection_turn_items SET payload_json = '{"text":"Different reply"}' WHERE turn_item_id='answer'`;
+        yield* held;
+        yield* sql`UPDATE orchestration_v2_projection_turn_items SET payload_json = ${JSON.stringify({ text })} WHERE turn_item_id='answer'`;
+        const entry = (yield* fixture.service.runNow).entries.find(
+          (row) => row.threadId === owner.id,
+        );
+        expect(entry?.outcome, entry?.reason).toBe("removed");
+        expect(yield* fixture.ownershipStore.getWorkspace(fixture.worktree)).toMatchObject({
+          state: "released",
+          releaseStage: "released",
+        });
+        expect(yield* fixture.fs.exists(fixture.worktree)).toBe(false);
+      }).pipe(Effect.provide(sqliteWithOwnershipLayer)),
+    ),
+);
+
+const resultConsumerCheckouts = [
+  "private delegate",
+  "delegate via wake",
+  "parent via wake",
+  "background command",
+  "foreign background command",
+] as const;
+it.effect.each(resultConsumerCheckouts)(
   "requires a completed result consumer to release the %s checkout",
   (kind) =>
     runCleanupTest(
@@ -3772,9 +5126,14 @@ it.effect.each(["private delegate", "background command", "foreign background co
               ${DateTime.formatIso(at(0))}, ${DateTime.formatIso(at(0))})`;
         }
         fixture.disable();
-        const child = kind === "private delegate";
+        const child = kind === "private delegate" || kind === "delegate via wake";
         const foreign = kind === "foreign background command";
         const ownerId = ThreadId.make("thread-1");
+        const childThreadId = child
+          ? ownerId
+          : kind === "parent via wake"
+            ? ThreadId.make("delegate")
+            : null;
         const parentId = child
           ? ThreadId.make("parent")
           : foreign
@@ -3838,14 +5197,14 @@ it.effect.each(["private delegate", "background command", "foreign background co
             ('failed-reader', ${parentId}, 2, 'test', 'failed', ${reportedAt}, ${failedAt}, '{"userMessageId":"wake"}'),
             (${laterRun}, ${parentId}, 3, 'test', 'completed', ${failedAt}, ${laterAt}, '{"userMessageId":"unrelated"}'),
             ('foreign-reader', 'another-parent', 1, 'test', 'completed', ${failedAt}, ${laterAt}, '{}')`;
-        if (child) {
+        if (childThreadId !== null) {
           yield* sql`INSERT INTO orchestration_v2_projection_runs
             (run_id, thread_id, ordinal, provider, status, requested_at, completed_at, payload_json)
-            VALUES (${childRun}, ${ownerId}, 1, 'test', 'completed', ${reportedAt}, ${reportedAt},
+            VALUES (${childRun}, ${childThreadId}, 1, 'test', 'completed', ${reportedAt}, ${reportedAt},
               ${JSON.stringify({ delegatedTaskId: taskId })})`;
           yield* sql`INSERT INTO orchestration_v2_projection_context_transfers
             (context_transfer_id, source_thread_id, target_thread_id, target_run_id, type, status, updated_at, payload_json)
-            VALUES ('transfer', ${ownerId}, ${parentId}, 'spawner', 'subagent_result', 'consumed', ${reportedAt},
+            VALUES ('transfer', ${childThreadId}, ${parentId}, 'spawner', 'subagent_result', 'consumed', ${reportedAt},
               ${JSON.stringify({ sourcePoint: { runId: childRun } })})`;
         } else {
           if (foreign) {
@@ -3858,13 +5217,25 @@ it.effect.each(["private delegate", "background command", "foreign background co
         yield* sql`INSERT INTO orchestration_v2_projection_subagents
           (subagent_id, thread_id, run_id, parent_node_id, provider, child_thread_id, origin, status,
            completed_at, updated_at, payload_json, completion_delivery_state)
-          VALUES (${taskId}, ${parentId}, 'spawner', 'root', 'test', ${child ? ownerId : null},
+          VALUES (${taskId}, ${parentId}, 'spawner', 'root', 'test', ${childThreadId},
             'app_owned', 'completed', ${reportedAt}, ${foreign ? checkoutBorn : reportedAt},
-            ${JSON.stringify({ result, ...(child ? {} : { command }), completionDelivery: { state: "delivered", observedByRunId: null } })}, 'delivered')`;
+            ${JSON.stringify({ result, ...(childThreadId === null ? { command } : {}), completionDelivery: { state: "delivered", observedByRunId: null } })}, 'delivered')`;
         const wake = {
           createdBy: "agent",
           creationSource: "server",
-          text: `${child ? "Delegated task" : "Command"} ${taskId} [completed]:\n${result}`,
+          text: Orchestrator.delegatedCompletionWakeDetail(
+            [taskId],
+            [
+              {
+                id: taskId,
+                childThreadId,
+                title: null,
+                status: "completed",
+                result,
+                command: childThreadId === null ? command : null,
+              },
+            ],
+          ),
           delegatedCompletion: { parentRunId: "spawner", generation: 1, taskIds: [taskId] },
         };
         yield* sql`INSERT INTO orchestration_v2_projection_messages
@@ -3894,7 +5265,7 @@ it.effect.each(["private delegate", "background command", "foreign background co
             expect(yield* fixture.fs.exists(fixture.worktree)).toBe(true);
           });
         const recordDelivery = (
-          state: "acknowledged" | "disposed",
+          state: "acknowledged" | "disposed" | "delivered",
           observedByRunId: string | null,
         ) => sql`
           UPDATE orchestration_v2_projection_subagents
@@ -3933,7 +5304,7 @@ it.effect.each(["private delegate", "background command", "foreign background co
         yield* expectKept("disposed result read by a parent run that is still running");
         yield* sql`UPDATE orchestration_v2_projection_runs SET status = 'completed', completed_at = ${laterAt} WHERE run_id = ${laterRun}`;
         yield* sql`UPDATE orchestration_v2_projection_runs SET thread_id = ${parentId} WHERE run_id = 'spawner'`;
-        if (!child) {
+        if (childThreadId === null) {
           yield* sql`UPDATE command_runs SET run_id = 'wrong-spawner' WHERE task_id = ${taskId}`;
           yield* expectKept("command belongs to a different run than its projected task");
           yield* sql`UPDATE command_runs SET run_id = 'spawner' WHERE task_id = ${taskId}`;
@@ -3953,6 +5324,10 @@ it.effect.each(["private delegate", "background command", "foreign background co
             VALUES ('node:delegated-task:earlier-checkout', ${parentId}, 'earlier-spawner', 'root', 'test',
               NULL, 'app_owned', 'completed', ${reportedAt}, ${reportedAt},
               ${JSON.stringify({ result, command, completionDelivery: { state: "delivered", observedByRunId: null } })}, 'delivered')`;
+        }
+        if (kind === "delegate via wake" || kind === "parent via wake") {
+          yield* recordDelivery("delivered", null);
+          yield* sql`UPDATE orchestration_v2_projection_runs SET status = 'completed' WHERE run_id = 'failed-reader'`;
         }
         const entry = (yield* fixture.service.runNow.pipe(spans.trace)).entries.find(
           (row) => row.threadId === ownerId,
@@ -4073,6 +5448,69 @@ it.effect.each(
           (yield* fixture.ownershipStore.getWorkspace(fixture.worktree))?.releaseStage ===
             "released",
         ).toBe(outcome === "removed");
+        expect(yield* fixture.fs.exists(fixture.worktree)).toBe(outcome === "kept");
+      }).pipe(Effect.provide(sqliteWithOwnershipLayer)),
+    ),
+);
+
+it.effect.each(
+  (
+    [
+      ["failed", "removed"],
+      ["pending", "kept"],
+      ["running", "kept"],
+    ] as const
+  ).map(([status, outcome]) => ({ status, outcome })),
+)(
+  "a $status durable effect of a finished owner leaves its worktree $outcome",
+  ({ status, outcome }) =>
+    runCleanupTest(
+      Effect.gen(function* () {
+        yield* TestClock.setTime(NOW_MS);
+        const sql = yield* SqlClient.SqlClient;
+        const fixture = yield* cleanupFixture(undefined, true, sql);
+        fixture.disable();
+        const ownerId = ThreadId.make("thread-1");
+        const ownerRun = RunId.make("owner-run");
+        const finishedAt = DateTime.formatIso(at(-DAY_MS));
+        fixture.setThreads([
+          shell({
+            branch: "feature",
+            worktreePath: fixture.worktree,
+            status: "completed",
+            latestRunId: ownerRun,
+            latestRunCompletedAt: at(-DAY_MS),
+          }),
+        ]);
+        yield* sql`INSERT INTO orchestration_v2_projection_runs
+          (run_id, thread_id, ordinal, provider, status, requested_at, completed_at, payload_json)
+          VALUES (${ownerRun}, ${ownerId}, 1, 'test', 'completed', ${finishedAt}, ${finishedAt}, '{}')`;
+        // A failed effect is terminal: the outbox never retries it, so it cannot hold a release.
+        yield* sql`INSERT INTO orchestration_v2_effect_outbox ${sql.insert({
+          effect_id: "steer",
+          command_id: "steer",
+          thread_id: ownerId,
+          effect_type: "provider-turn.steer",
+          payload_json: "{}",
+          status,
+          available_at: finishedAt,
+          created_at: finishedAt,
+          updated_at: finishedAt,
+        })}`;
+        yield* queueWorktreeRelease({
+          stateDir: fixture.config.stateDir,
+          threadId: ownerId,
+          runId: ownerRun,
+          worktreePath: fixture.worktree,
+          durableRef: "refs/heads/main",
+        });
+        const entry = (yield* fixture.service.runNow).entries.find(
+          (row) => row.threadId === ownerId,
+        );
+        expect(entry?.outcome, entry?.reason).toBe(outcome);
+        if (outcome === "kept") {
+          expect(entry?.reason).toContain("durable effect is pending");
+        }
         expect(yield* fixture.fs.exists(fixture.worktree)).toBe(outcome === "kept");
       }).pipe(Effect.provide(sqliteWithOwnershipLayer)),
     ),
@@ -4228,6 +5666,29 @@ it.live("releases the bound family only after every member settles and delivers"
   ),
 );
 
+const insertNativeSubagent = (
+  sql: SqlClient.SqlClient,
+  row: {
+    id: string;
+    parentThreadId: ThreadId;
+    runId: string | null;
+    childThreadId: ThreadId;
+    status: string;
+    at: DateTime.Utc;
+  },
+) => {
+  const time = DateTime.formatIso(row.at);
+  return sql`
+    INSERT INTO orchestration_v2_projection_subagents (
+      subagent_id, thread_id, run_id, parent_node_id, provider, child_thread_id, origin,
+      status, started_at, completed_at, updated_at, payload_json
+    ) VALUES (
+      ${row.id}, ${row.parentThreadId}, ${row.runId}, 'node:parent', 'antigravity',
+      ${row.childThreadId}, 'provider_native', ${row.status}, ${time}, ${time}, ${time}, '{}'
+    )
+  `;
+};
+
 it.live(
   "removes a released family with finished provider-native subagents and holds while one runs or is superseded",
   () =>
@@ -4270,16 +5731,14 @@ it.live(
             ${DateTime.formatIso(at(-DAY_MS))}, '{}'
           )
         `;
-        yield* sql`
-          INSERT INTO orchestration_v2_projection_subagents (
-            subagent_id, thread_id, run_id, parent_node_id, provider, child_thread_id, origin,
-            status, started_at, completed_at, updated_at, payload_json
-          ) VALUES (
-            'node:native-1', ${owner.id}, ${ownerRunId}, 'node:parent', 'antigravity',
-            ${nativeChild.id}, 'provider_native', 'idle', ${DateTime.formatIso(at(-2 * DAY_MS))},
-            ${DateTime.formatIso(at(-2 * DAY_MS))}, ${DateTime.formatIso(at(-2 * DAY_MS))}, '{}'
-          )
-        `;
+        yield* insertNativeSubagent(sql, {
+          id: "node:native-1",
+          parentThreadId: owner.id,
+          runId: ownerRunId,
+          childThreadId: nativeChild.id,
+          status: "idle",
+          at: at(-2 * DAY_MS),
+        });
         yield* queueWorktreeRelease({
           stateDir: fixture.config.stateDir,
           threadId: owner.id,
@@ -4324,20 +5783,43 @@ it.live(
           SET status = 'idle', completed_at = ${DateTime.formatIso(at(-2 * DAY_MS))}
           WHERE subagent_id = 'node:native-1'
         `;
-        yield* sql`
-          INSERT INTO orchestration_v2_projection_subagents (
-            subagent_id, thread_id, run_id, parent_node_id, provider, child_thread_id, origin,
-            status, started_at, completed_at, updated_at, payload_json
-          ) VALUES (
-            'node:native-2', ${owner.id}, 'root-run-2', 'node:parent', 'antigravity',
-            ${nativeChild.id}, 'provider_native', 'completed', ${DateTime.formatIso(at(-DAY_MS))},
-            ${DateTime.formatIso(at(-DAY_MS))}, ${DateTime.formatIso(at(-DAY_MS))}, '{}'
-          )
-        `;
+        yield* insertNativeSubagent(sql, {
+          id: "node:native-2",
+          parentThreadId: owner.id,
+          runId: "root-run-2",
+          childThreadId: nativeChild.id,
+          status: "completed",
+          at: at(-DAY_MS),
+        });
         expect((yield* fixture.service.runNow).entries[0]?.outcome).toBe("kept");
 
-        // Once only the approved finished native subagent remains, cleanup removes the worktree.
         yield* sql`DELETE FROM orchestration_v2_projection_subagents WHERE subagent_id = 'node:native-2'`;
+
+        // The native child's pending or running durable effect holds the release; a failed one
+        // is terminal, so it does not.
+        const effectAt = DateTime.formatIso(at(-DAY_MS));
+        yield* sql`INSERT INTO orchestration_v2_effect_outbox ${sql.insert({
+          effect_id: "native-steer",
+          command_id: "native-steer",
+          thread_id: nativeChild.id,
+          effect_type: "provider-turn.steer",
+          payload_json: "{}",
+          status: "pending",
+          available_at: effectAt,
+          created_at: effectAt,
+          updated_at: effectAt,
+        })}`;
+        for (const status of ["pending", "running"]) {
+          yield* sql`UPDATE orchestration_v2_effect_outbox SET status = ${status} WHERE effect_id = 'native-steer'`;
+          const held = (yield* fixture.service.runNow).entries.find(
+            (item) => item.threadId === owner.id,
+          );
+          expect(held?.outcome, held?.reason).toBe("kept");
+          expect(held?.reason).toContain("durable effect is pending");
+        }
+        yield* sql`UPDATE orchestration_v2_effect_outbox SET status = 'failed' WHERE effect_id = 'native-steer'`;
+
+        // Once only the approved finished native subagent remains, cleanup removes the worktree.
         const report = yield* fixture.service.runNow;
         const entry = report.entries.find((item) => item.threadId === owner.id);
         expect(entry?.outcome, entry?.reason).toBe("removed");
@@ -4345,6 +5827,102 @@ it.live(
           state: "released",
           releaseStage: "released",
         });
+        expect(yield* fixture.fs.exists(fixture.worktree)).toBe(false);
+      }).pipe(Effect.provide(sqliteWithOwnershipLayer)),
+    ),
+);
+
+it.live(
+  "removes a released family with a finished nested provider-native subagent under its ancestor's run and holds while it runs",
+  () =>
+    runCleanupTest(
+      Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        const fixture = yield* cleanupFixture(undefined, true, sql);
+        fixture.disable();
+        const ownerRunId = RunId.make("root-run");
+        const owner = shell({
+          branch: "feature",
+          worktreePath: fixture.worktree,
+          status: "completed",
+          latestRunId: ownerRunId,
+          latestRunCompletedAt: at(-DAY_MS),
+          settledAt: at(-DAY_MS),
+          settledOverride: "settled",
+        });
+        const nativeSubagent = (id: string, parentThreadId: ThreadId) => ({
+          ...owner,
+          id: ThreadId.make(id),
+          status: "idle" as const,
+          latestRunId: null,
+          latestRunCompletedAt: null,
+          settledAt: at(-2 * DAY_MS),
+          settledOverride: "settled" as const,
+          updatedAt: at(-2 * DAY_MS),
+          lineage: {
+            ...owner.lineage,
+            parentThreadId,
+            relationshipToParent: "subagent" as const,
+          },
+        });
+        const workflow = nativeSubagent("thread:subagent:workflow", owner.id);
+        const critic = nativeSubagent("thread:subagent:critic", workflow.id);
+        fixture.setThreads([critic, workflow, owner]);
+        yield* sql`
+          INSERT INTO orchestration_v2_projection_runs (
+            run_id, thread_id, ordinal, provider, status, requested_at, completed_at, payload_json
+          ) VALUES (
+            ${ownerRunId}, ${owner.id}, 1, 'antigravity', 'completed', ${DateTime.formatIso(at(-2 * DAY_MS))},
+            ${DateTime.formatIso(at(-DAY_MS))}, '{}'
+          )
+        `;
+        yield* insertNativeSubagent(sql, {
+          id: "node:workflow",
+          parentThreadId: owner.id,
+          runId: ownerRunId,
+          childThreadId: workflow.id,
+          status: "completed",
+          at: at(-2 * DAY_MS),
+        });
+        yield* insertNativeSubagent(sql, {
+          id: "node:critic",
+          parentThreadId: workflow.id,
+          runId: null,
+          childThreadId: critic.id,
+          status: "running",
+          at: at(-2 * DAY_MS),
+        });
+        yield* queueWorktreeRelease({
+          stateDir: fixture.config.stateDir,
+          threadId: owner.id,
+          runId: ownerRunId,
+          worktreePath: fixture.worktree,
+          durableRef: "refs/heads/main",
+        });
+        const baseRequest = yield* decodeReleaseRequest(
+          (yield* fixture.ownershipStore.getWorkspace(fixture.worktree))!.requestJson!,
+        );
+        yield* fixture.ownershipStore.queueRelease({
+          request: {
+            ...baseRequest,
+            family: [owner, workflow, critic].map((member) => ({
+              threadId: member.id,
+              runId: ownerRunId,
+              projectId: member.projectId,
+              lineage: member.lineage,
+            })),
+          },
+        });
+
+        expect((yield* fixture.service.runNow).entries[0]?.outcome).toBe("kept");
+
+        yield* sql`
+          UPDATE orchestration_v2_projection_subagents SET status = 'completed'
+          WHERE subagent_id = 'node:critic'
+        `;
+        const report = yield* fixture.service.runNow;
+        const entry = report.entries.find((item) => item.threadId === owner.id);
+        expect(entry?.outcome, entry?.reason).toBe("removed");
         expect(yield* fixture.fs.exists(fixture.worktree)).toBe(false);
       }).pipe(Effect.provide(sqliteWithOwnershipLayer)),
     ),
@@ -4599,7 +6177,7 @@ it.live.skipIf(!isWindowsHost)(
         expect(report.entries.find((entry) => entry.threadId === owner.id)).toMatchObject({
           outcome: "kept",
           reason:
-            "Windows worktree contains data or filesystem entries that could not be verified (private-stream)",
+            "Windows worktree contains data or filesystem entries that could not be verified (private-stream at tracked.txt)",
         });
         expect(yield* Effect.promise(() => NodeFSP.readFile(stream, "utf8"))).toBe("owner data");
         expect(yield* fixture.ownershipStore.getWorkspace(fixture.worktree)).toMatchObject({
@@ -4721,6 +6299,23 @@ it.live("retains worktree-only history and rejects a release overtaken by a foll
       }
       expect((yield* fixture.service.runNow).entries[0]?.outcome).toBe("removed");
     }),
+  ),
+);
+
+it.live("keeps a partially removed Windows setup stage during tracked-changes cleanup", () =>
+  runCleanupTest(
+    Effect.gen(function* () {
+      const { service, fs, worktree, setPolicy } = yield* cleanupFixture();
+      setPolicy("tracked-changes");
+      const payload = NodePath.join(worktree, ".t3/setup-stage/payload");
+      yield* fs.makeDirectory(payload, { recursive: true });
+      yield* fs.writeFileString(NodePath.join(payload, "owner.txt"), "keep");
+      expect((yield* service.runNow).entries[0]).toMatchObject({
+        outcome: "kept",
+        reason: "Worktree has a preserved setup stage",
+      });
+      expect(yield* fs.readFileString(NodePath.join(payload, "owner.txt"))).toBe("keep");
+    }).pipe(Effect.provideService(HostProcess.Platform, "win32")),
   ),
 );
 
@@ -5056,21 +6651,29 @@ it.live("removes a task folder's clean worktrees and keeps the one with uncommit
             ),
           );
           expect(yield* fs.exists(NodePath.join(root, "dist", "api"))).toBe(false);
-          // The checkout is gone, so the folder goes and only the record keeps the metadata in view.
+          // The child registration is incomplete. Its path alone cannot authorize removal.
           expect(
             (yield* service.runNow).entries.filter((entry) => entry.path?.startsWith(root)),
           ).toEqual(
             [
-              { path: NodePath.join(root, "dist", "api"), outcome: "failed" },
-              { path: root, outcome: "removed" },
+              { path: NodePath.join(root, "dist", "api"), outcome: "kept" },
+              { path: root, outcome: "kept" },
             ].map((entry) => expect.objectContaining(entry)),
           );
-          expect(yield* fs.exists(root)).toBe(false);
+          expect(yield* fs.exists(root)).toBe(true);
         }),
       );
       expect((yield* service.runNow).entries).toEqual([
-        expect.objectContaining({ path: NodePath.join(root, "dist", "api"), outcome: "removed" }),
+        expect.objectContaining({ path: NodePath.join(root, "dist", "api"), outcome: "kept" }),
+        expect.objectContaining({ path: root, outcome: "kept" }),
       ]);
+      expect(yield* fs.readFileString(NodePath.join(stuck, "f"))).toBe("x\n");
+      // Simulate the owner resolving the leftover outside cleanup.
+      yield* fs.remove(adminDir, { recursive: true });
+      expect((yield* service.runNow).entries).toEqual([
+        expect.objectContaining({ path: root, outcome: "removed" }),
+      ]);
+      expect(yield* fs.exists(root)).toBe(false);
       expect(yield* fs.exists(adminDir)).toBe(false);
       expect(yield* fs.readFileString(NodePath.join(api.path, "tracked.txt"))).toBe("original\n");
     }),
@@ -5698,6 +7301,76 @@ describe("subagent worktree ownership", () => {
           outcome: "removed",
         });
         expect(yield* fs.exists(worktree)).toBe(false);
+      }).pipe(Effect.provide(cleanupTestLayer)),
+  );
+
+  // A review subagent starts at its parent's unpushed commit; a parent that amends it lands it on
+  // the default branch under another hash, so only that start commit shows the subagent added nothing.
+  it.effect.each([
+    { checkout: "untouched", outcome: "removed", reason: "It is still at the commit it was given" },
+    { checkout: "committed", outcome: "kept", reason: "Inactive for 2 of 30 days" },
+    { checkout: "dirty", outcome: "kept", reason: "Has uncommitted changes (1 file)" },
+    { checkout: "started-from-branch", outcome: "kept", reason: "Inactive for 2 of 30 days" },
+    { checkout: "unrecorded-start", outcome: "kept", reason: "Inactive for 2 of 30 days" },
+    { checkout: "parent-active", outcome: "kept", reason: "Inactive for 2 of 30 days" },
+  ] as const)(
+    "a finished subagent's worktree at the commit it was started from is removed only while untouched ($checkout)",
+    ({ checkout, outcome, reason }) =>
+      Effect.gen(function* () {
+        yield* TestClock.setTime(NOW_MS);
+        const fixture = yield* cleanupFixture({
+          ...DEFAULT_SERVER_SETTINGS.storageCleanup,
+          worktreeOnMerge: true,
+          worktreeOnDelete: true,
+          worktreeAfterDays: 30,
+        });
+        const { repo, worktree, command, fs } = fixture;
+        const remote = yield* fs.makeTempDirectoryScoped({ prefix: "cleanup-remote-" });
+        yield* command(remote, ["init", "--bare", "-b", "main"]);
+        yield* command(repo, ["remote", "add", "origin", remote]);
+        yield* command(repo, ["push", "origin", "main"]);
+        yield* fs.writeFileString(`${worktree}/tracked.txt`, "parent work before amend\n");
+        yield* command(worktree, ["commit", "-am", "parent work before amend"]);
+        const started = (yield* command(worktree, ["rev-parse", "HEAD"])).stdout.trim();
+        if (checkout === "started-from-branch") fixture.setWorktreeBaseRefs({ child: "feature" });
+        else if (checkout !== "unrecorded-start") fixture.setWorktreeBaseRefs({ child: started });
+        if (checkout === "committed") {
+          yield* fs.writeFileString(`${worktree}/tracked.txt`, "subagent fix\n");
+          yield* command(worktree, ["commit", "-am", "subagent fix"]);
+        }
+        if (checkout === "dirty") {
+          yield* fs.writeFileString(`${worktree}/tracked.txt`, "uncommitted subagent fix\n");
+        }
+        const parent = shell({
+          branch: "parent-branch",
+          status: "completed",
+          ...(checkout === "parent-active" ? {} : { settledAt: at(-DAY_MS) }),
+          createdAt: at(-3 * DAY_MS),
+          updatedAt: at(-DAY_MS),
+        });
+        const child = shell({
+          id: ThreadId.make("child"),
+          branch: "feature",
+          worktreePath: worktree,
+          status: "completed",
+          createdAt: at(-3 * DAY_MS),
+          latestRunCompletedAt: at(-2 * DAY_MS),
+          updatedAt: at(-2 * DAY_MS),
+          lineage: {
+            parentThreadId: parent.id,
+            rootThreadId: parent.id,
+            relationshipToParent: "subagent",
+          },
+        });
+        fixture.setThreads([child, parent]);
+
+        const report = yield* fixture.service.runNow;
+
+        expect(report.entries.find((entry) => entry.threadId === child.id)).toMatchObject({
+          outcome,
+          reason,
+        });
+        expect(yield* fs.exists(worktree)).toBe(outcome === "kept");
       }).pipe(Effect.provide(cleanupTestLayer)),
   );
 
@@ -8317,10 +9990,12 @@ describe("storage cleanup reports and local file policies", () => {
             expect(yield* fixture.fs.exists(stuck)).toBe(true);
           }),
         );
+        // The missing backlink no longer identifies the failed removal's registration.
         expect((yield* fixture.service.runNow).entries).toEqual([
-          expect.objectContaining({ path: fixture.worktree, outcome: "removed" }),
+          expect.objectContaining({ path: fixture.worktree, outcome: "kept" }),
         ]);
-        expect(yield* fixture.fs.exists(adminDir)).toBe(false);
+        expect(yield* fixture.fs.readFileString(NodePath.join(stuck, "f"))).toBe("x\n");
+        yield* fixture.fs.remove(adminDir, { recursive: true });
         expect((yield* fixture.service.runNow).entries).toEqual([]);
         // An unreadable record may still name leftovers, so it is reported and kept as it is.
         const record = NodePath.join(fixture.config.stateDir, "storage-cleanup-leftovers.json");
@@ -10012,6 +11687,9 @@ it.live.each([
   "backup deleted",
   "legacy plan missing saved",
   "backup intact",
+  "idle cache preserved",
+  "idle cache replaced during interruption",
+  "private backup deleted after idle cleanup",
   "legacy plan after remount",
   "legacy plan with a foreign device",
 ] as const)(
@@ -10039,40 +11717,22 @@ it.live.each([
         yield* fixture.command(fixture.repo, ["add", ".gitignore"]);
         yield* fixture.command(fixture.repo, ["commit", "-m", "ignore setup and private"]);
         yield* fixture.command(fixture.worktree, ["merge", "--ff-only", "main"]);
-        const marker = "83c3b572-0640-4e21-bdc7-c24f84a7830c\n";
-        yield* fs.makeDirectory(NodePath.join(fixture.worktree, ".t3"));
-        yield* fs.writeFileString(NodePath.join(fixture.worktree, ".t3", "setup-done"), marker);
-        yield* fs.makeDirectory(NodePath.join(fixture.worktree, "node_modules"));
-        yield* fs.writeFileString(
-          NodePath.join(fixture.worktree, "node_modules", "installed.js"),
-          "module",
-        );
-        const admin = (yield* fixture.command(fixture.worktree, [
-          "rev-parse",
-          "--absolute-git-dir",
-        ])).stdout.trim();
-        const head = (yield* fixture.command(fixture.worktree, [
-          "rev-parse",
-          "HEAD",
-        ])).stdout.trim();
-        yield* Effect.promise(async (signal) =>
-          writeSetupProof(admin, NodePath.join(admin, "pending-setup"), {
-            root: await NodeFSP.realpath(fixture.repo),
-            checkout: setupFileStamp(
-              await NodeFSP.lstat(NodePath.join(fixture.worktree, ".git"), { bigint: true }),
-            ),
-            head,
-            marker,
-            ...(await sealSetupTrees(fixture.worktree, ["node_modules"], signal)),
-            markerMetadataV1: await sealSetupMarkers(fixture.worktree, "setup-done", signal),
-            links: [],
-          }),
-        );
+        const admin = yield* sealTestInstall(fixture);
         yield* fs.writeFileString(
           NodePath.join(fixture.worktree, "private.txt"),
           "irreplaceable user data",
         );
         yield* fs.writeFileString(NodePath.join(fixture.worktree, "..env"), "SECRET=1");
+        const idle =
+          mode === "idle cache preserved" ||
+          mode === "idle cache replaced during interruption" ||
+          mode === "private backup deleted after idle cleanup";
+        const cache = "node_modules/.vite-temp";
+        const bundle = NodePath.join(cache, "bundle.txt");
+        if (idle) {
+          yield* fs.makeDirectory(NodePath.join(fixture.worktree, cache));
+          yield* fs.writeFileString(NodePath.join(fixture.worktree, bundle), "cached build");
+        }
         const { savedFiles } = yield* queueWorktreeRelease({
           stateDir: fixture.config.stateDir,
           threadId: owner.id,
@@ -10085,6 +11745,10 @@ it.live.each([
           .requestJson!;
         const request = yield* decodeReleaseRequest(contents);
         expect(request.savedSetupExtras).toBe(true);
+        if (idle) {
+          expect(request.savedSetupCaches?.roots).toEqual([cache]);
+          yield* fs.remove(NodePath.join(fixture.worktree, "node_modules"), { recursive: true });
+        }
         yield* fixture.ownershipStore.setReleaseStage({
           worktreePath: fixture.worktree,
           state: "quarantined",
@@ -10115,8 +11779,11 @@ it.live.each([
         yield* Effect.flip(prepared);
         expect(yield* fs.exists(NodePath.join(stage, "private.txt"))).toBe(true);
         let resumeStage = stage;
-        if (mode === "backup deleted") {
+        if (mode === "backup deleted" || mode === "private backup deleted after idle cleanup") {
           yield* fs.remove(NodePath.join(savedFiles!, "private.txt"));
+        } else if (mode === "idle cache replaced during interruption") {
+          yield* fs.remove(NodePath.join(savedFiles!, bundle));
+          yield* fs.writeFileString(NodePath.join(savedFiles!, bundle), "replacement");
         } else if (mode === "legacy plan missing saved") {
           const planPath = NodePath.join(admin, windowsRemovalPlanName);
           const parsed = JSON.parse(yield* fs.readFileString(planPath));
@@ -10162,8 +11829,16 @@ it.live.each([
         }
 
         const report = yield* fixture.service.runNow;
-        if (mode === "backup intact" || mode === "legacy plan after remount") {
+        if (
+          mode === "backup intact" ||
+          mode === "legacy plan after remount" ||
+          mode === "idle cache preserved"
+        ) {
           expect(report.entries).toEqual([]);
+          if (idle)
+            expect(yield* fs.readFileString(NodePath.join(savedFiles!, bundle))).toBe(
+              "cached build",
+            );
           expect(yield* fs.exists(resumeStage)).toBe(false);
           expect(yield* fixture.ownershipStore.getWorkspace(fixture.worktree)).toMatchObject({
             state: "released",
@@ -10251,35 +11926,7 @@ it.live.each(["terminal", "command", "process start"] as const)(
         yield* fixture.command(fixture.repo, ["add", ".gitignore"]);
         yield* fixture.command(fixture.repo, ["commit", "-m", "ignore setup"]);
         yield* fixture.command(fixture.worktree, ["merge", "--ff-only", "main"]);
-        const marker = "83c3b572-0640-4e21-bdc7-c24f84a7830c\n";
-        yield* fs.makeDirectory(NodePath.join(fixture.worktree, ".t3"));
-        yield* fs.writeFileString(NodePath.join(fixture.worktree, ".t3", "setup-done"), marker);
-        yield* fs.makeDirectory(NodePath.join(fixture.worktree, "node_modules"));
-        yield* fs.writeFileString(
-          NodePath.join(fixture.worktree, "node_modules", "installed.js"),
-          "module",
-        );
-        const admin = (yield* fixture.command(fixture.worktree, [
-          "rev-parse",
-          "--absolute-git-dir",
-        ])).stdout.trim();
-        const head = (yield* fixture.command(fixture.worktree, [
-          "rev-parse",
-          "HEAD",
-        ])).stdout.trim();
-        yield* Effect.promise(async (signal) =>
-          writeSetupProof(admin, NodePath.join(admin, "pending-setup"), {
-            root: await NodeFSP.realpath(fixture.repo),
-            checkout: setupFileStamp(
-              await NodeFSP.lstat(NodePath.join(fixture.worktree, ".git"), { bigint: true }),
-            ),
-            head,
-            marker,
-            ...(await sealSetupTrees(fixture.worktree, ["node_modules"], signal)),
-            markerMetadataV1: await sealSetupMarkers(fixture.worktree, "setup-done", signal),
-            links: [],
-          }),
-        );
+        yield* sealTestInstall(fixture);
         yield* queueWorktreeRelease({
           stateDir: fixture.config.stateDir,
           threadId: owner.id,

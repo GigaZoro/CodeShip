@@ -1,0 +1,142 @@
+import { afterEach, expect, it, onTestFinished, vi } from "vite-plus/test";
+import {
+  SETUP_HEARTBEAT_MS,
+  SETUP_IDLE_LIMIT_MS,
+  SETUP_STEP_LIMIT_MS,
+  setupCheck,
+  setupStep,
+  startSetupHeartbeat,
+} from "./worktree-setup-progress.ts";
+
+afterEach(() => {
+  vi.useRealTimers();
+});
+
+const startHeartbeat = () => {
+  vi.useFakeTimers();
+  const lines: Array<{ text: string; at: number }> = [];
+  const fakeNow = () => vi.getMockedSystemTime()?.getTime() ?? Number.NaN;
+  const start = fakeNow();
+  const stop = startSetupHeartbeat((text) => lines.push({ text, at: fakeNow() - start }));
+  onTestFinished(stop);
+  return { lines, stop, text: () => lines.map(({ text }) => text) };
+};
+
+it("names the quiet step every heartbeat", () => {
+  const { text } = startHeartbeat();
+
+  setupStep("Checking the dependency stage files");
+  vi.advanceTimersByTime(3 * SETUP_HEARTBEAT_MS);
+
+  expect(text()).toEqual([
+    "Checking the dependency stage files.\n",
+    "Checking the dependency stage files: still working after 1 min.\n",
+    "Checking the dependency stage files: still working after 2 min.\n",
+    "Checking the dependency stage files: still working after 3 min.\n",
+  ]);
+});
+
+it("counts a step's time from when the step starts", () => {
+  const { text } = startHeartbeat();
+  vi.advanceTimersByTime(SETUP_HEARTBEAT_MS - 1);
+
+  setupStep("Moving the dependency links");
+  vi.advanceTimersByTime(SETUP_HEARTBEAT_MS);
+
+  expect(text()).toEqual([
+    "Moving the dependency links.\n",
+    "Moving the dependency links: still working after 1 min.\n",
+  ]);
+});
+
+it("keeps every gap between the setup's lines inside the server's idle limit", () => {
+  const { lines } = startHeartbeat();
+  for (const wait of [
+    SETUP_HEARTBEAT_MS / 2,
+    (3 * SETUP_HEARTBEAT_MS) / 2,
+    SETUP_HEARTBEAT_MS - 1,
+  ]) {
+    vi.advanceTimersByTime(wait);
+    setupStep("Sealing the installed dependencies");
+  }
+
+  vi.advanceTimersByTime(5 * SETUP_HEARTBEAT_MS);
+
+  const times = [0, ...lines.map(({ at }) => at)];
+  const longest = Math.max(...times.slice(1).map((at, index) => at - times[index]!));
+  expect(longest).toBeLessThanOrEqual(SETUP_HEARTBEAT_MS);
+  expect(SETUP_HEARTBEAT_MS).toBeLessThan(SETUP_IDLE_LIMIT_MS);
+});
+
+it("reports nothing once stopped", () => {
+  const { text, stop } = startHeartbeat();
+
+  stop();
+  setupStep("Removing the dependency stage");
+  vi.advanceTimersByTime(5 * SETUP_HEARTBEAT_MS);
+
+  expect(text()).toEqual([]);
+});
+
+// A cancel lasts for the rest of the process, so each test that cancels gets its own module.
+const freshProgress = async () => {
+  vi.resetModules();
+  return import("./worktree-setup-progress.ts");
+};
+
+const untilAborted = (signal: AbortSignal) =>
+  new Promise<boolean>((_, reject) => {
+    signal.addEventListener("abort", () => reject(signal.reason));
+  });
+
+it("ends the quiet steps in progress and later ones when setup is cancelled", async () => {
+  vi.useFakeTimers();
+  const { cancelSetupSteps, setupStepSignal } = await freshProgress();
+  const running = setupStepSignal();
+
+  cancelSetupSteps("Cancelled by SIGTERM.");
+
+  expect([running.aborted, setupStepSignal().aborted]).toEqual([true, true]);
+});
+
+it("reads a check that failed on its own as changed files", async () => {
+  vi.useFakeTimers();
+
+  const passed = await setupCheck("Checking the installed dependencies", () =>
+    Promise.reject(new Error("A recorded file is missing.")),
+  );
+
+  expect(passed).toBe(false);
+});
+
+it("reports a check that ran out of time instead of reading it as changed files", async () => {
+  vi.useFakeTimers();
+  const checked = setupCheck("Checking the installed dependencies", untilAborted);
+  const outcome = expect(checked).rejects.toThrow(
+    "The setup step did not finish within 10 minutes.",
+  );
+
+  vi.advanceTimersByTime(SETUP_STEP_LIMIT_MS);
+
+  await outcome;
+});
+
+it("reports a check that hit a time limit of its own instead of reading it as changed files", async () => {
+  vi.useFakeTimers();
+
+  const checked = setupCheck("Checking the installed dependencies", () =>
+    Promise.reject(new DOMException("POSIX metadata inspection timed out", "TimeoutError")),
+  );
+
+  await expect(checked).rejects.toThrow("POSIX metadata inspection timed out");
+});
+
+it("reports a cancelled check as cancelled", async () => {
+  vi.useFakeTimers();
+  const progress = await freshProgress();
+  const checked = progress.setupCheck("Checking the installed dependencies", untilAborted);
+
+  progress.cancelSetupSteps("Cancelled by SIGHUP.");
+
+  await expect(checked).rejects.toThrow("Cancelled by SIGHUP.");
+});

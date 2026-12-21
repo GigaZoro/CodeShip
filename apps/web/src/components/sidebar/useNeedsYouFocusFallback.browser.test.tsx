@@ -1,13 +1,13 @@
 import { selectOperatorBlockers } from "@t3tools/client-runtime/state/operator-blockers";
 import type { EnvironmentId, ProviderInstanceId } from "@t3tools/contracts";
 import { useEffect, useRef, useState } from "react";
+import { createPortal } from "react-dom";
 import { expect, it, vi } from "vite-plus/test";
 import { userEvent } from "vite-plus/test/browser";
 
 import "~/index.css";
 import { render } from "../../../test/render";
 import { SidebarNeedsYouPanel } from "./SidebarNeedsYouPanel";
-import { SidebarNeedsYouSystemGroup } from "./SidebarNeedsYouSystemGroup";
 import { needsYouFocusTargetProps, useNeedsYouFocusFallback } from "./useNeedsYouFocusFallback";
 
 const environmentId = "environment-mac" as EnvironmentId;
@@ -46,6 +46,7 @@ function SidebarWithBox(props: { readonly accounts?: ReadonlyArray<string> }) {
   const selection = selectOperatorBlockers({
     threads: [],
     manualSteps: null,
+    memoryStarvations: [],
     usageHolds: held
       ? accounts.map((account) => ({
           environmentId,
@@ -59,7 +60,7 @@ function SidebarWithBox(props: { readonly accounts?: ReadonlyArray<string> }) {
   });
   const shown = selection.blockers.length > 0;
   const fallbackRef = useRef<HTMLDivElement>(null);
-  const focusProps = useNeedsYouFocusFallback(shown, fallbackRef);
+  const focusProps = useNeedsYouFocusFallback(shown ? "sidebar" : null, fallbackRef);
   return (
     <div>
       <div ref={fallbackRef} {...needsYouFocusTargetProps()} />
@@ -67,8 +68,10 @@ function SidebarWithBox(props: { readonly accounts?: ReadonlyArray<string> }) {
         <SidebarNeedsYouPanel
           rows={[]}
           laterRows={[]}
-          system={<SidebarNeedsYouSystemGroup selection={selection} onSignIn={() => {}} />}
-          systemCount={selection.blockers.length}
+          blockers={selection}
+          onSignIn={() => {}}
+          repairs={[]}
+          onOpenRepair={() => {}}
           finishedRows={[]}
           onSettleAllFinished={() => {}}
           whileAway={null}
@@ -79,6 +82,58 @@ function SidebarWithBox(props: { readonly accounts?: ReadonlyArray<string> }) {
     </div>
   );
 }
+
+const noBlockers = selectOperatorBlockers({
+  threads: [],
+  manualSteps: null,
+  memoryStarvations: [],
+  usageHolds: [],
+  canRetryHold: () => true,
+});
+
+/** The box under the chat while the Details column offers a slot, then behind the closed header button. */
+function SidebarWithMovingBox() {
+  const [slot, setSlot] = useState<HTMLElement | null>(null);
+  const [slotOffered, setSlotOffered] = useState(true);
+  const fallbackRef = useRef<HTMLDivElement>(null);
+  const focusProps = useNeedsYouFocusFallback(slot ?? "sidebar", fallbackRef);
+  const box = (
+    <SidebarNeedsYouPanel
+      rows={[
+        <li key="hide" role="none">
+          <button type="button" onClick={() => setSlotOffered(false)}>
+            Hide details
+          </button>
+        </li>,
+      ]}
+      laterRows={[]}
+      blockers={noBlockers}
+      onSignIn={() => {}}
+      repairs={[]}
+      onOpenRepair={() => {}}
+      finishedRows={[]}
+      onSettleAllFinished={() => {}}
+      whileAway={null}
+      onCaughtUp={() => {}}
+      focusProps={focusProps}
+    />
+  );
+  return (
+    <div>
+      <div ref={fallbackRef} {...needsYouFocusTargetProps()} />
+      {slot === null ? null : createPortal(box, slot)}
+      {slotOffered ? <div ref={setSlot} /> : null}
+    </div>
+  );
+}
+
+it("the box moving from under the chat to the header button hands focus to the sidebar", async () => {
+  await using screen = await render(<SidebarWithMovingBox />, { router: "/" });
+  const hide = screen.getByRole("button", { name: "Hide details" });
+  (hide.element() as HTMLElement).focus();
+  await userEvent.keyboard("{Enter}");
+  await expect.element(screen.getByRole("group", { name: "Threads" })).toHaveFocus();
+});
 
 it("resolving the only Needs you item hands focus to the sidebar, not the page body", async () => {
   await using screen = await render(<SidebarWithBox />, { router: "/" });

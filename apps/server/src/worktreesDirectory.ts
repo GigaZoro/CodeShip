@@ -1,11 +1,14 @@
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as Effect from "effect/Effect";
+import * as Exit from "effect/Exit";
+import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
 import * as Path from "effect/Path";
 
 import { expandHomePath } from "@t3tools/provider-core/server/pathExpansion";
 
 import { resolveWorkspacePath } from "./workspace/workspaceLease.ts";
+import * as VcsProcess from "./vcs/VcsProcess.ts";
 import * as ServerConfig from "./config.ts";
 import * as ServerSettings from "./serverSettings.ts";
 
@@ -27,6 +30,87 @@ export function resolveWorktreesDirectory(
 export function isFilesystemRoot(directory: string, path: Path.Path): boolean {
   return path.dirname(directory) === directory;
 }
+
+// A command's cwd can be several folders below a linked worktree's .git pointer.
+export const makeGitDiskDirectoryReader = Effect.gen(function* () {
+  const processes = yield* VcsProcess.VcsProcess;
+  const path = yield* Path.Path;
+  return (cwd: string) =>
+    processes
+      .run({
+        operation: "worktreesDirectory.gitCommonDir",
+        command: "git",
+        args: ["rev-parse", "--path-format=absolute", "--git-common-dir"],
+        cwd,
+        timeoutMs: 1000,
+        concurrency: { key: "workspace-disk-metadata", limit: 2 },
+        allowNonZeroExit: true,
+      })
+      .pipe(
+        Effect.flatMap(({ exitCode, stdout, stderr, stdoutTruncated, stdoutInvalidUtf8 }) => {
+          const directory = stdout.replace(/\r?\n$/, "");
+          if (
+            exitCode === 0 &&
+            !stdoutTruncated &&
+            !stdoutInvalidUtf8 &&
+            path.isAbsolute(directory)
+          ) {
+            return Effect.succeed(path.normalize(directory));
+          }
+          if (exitCode !== 0 && VcsProcess.isNonRepositoryGitStderr(stderr))
+            return Effect.succeed(cwd);
+          return Effect.logWarning("Could not locate Git metadata", { exitCode }).pipe(
+            Effect.as(cwd),
+          );
+        }),
+        Effect.catch((cause) =>
+          Effect.logWarning("Could not locate Git metadata", { reason: cause._tag }).pipe(
+            Effect.as(cwd),
+          ),
+        ),
+      );
+});
+
+export const diskMetadataDirectories = (
+  roots: ReadonlyArray<string>,
+  locate: (root: string) => Effect.Effect<string>,
+) =>
+  Effect.forEach(
+    new Set(roots),
+    (root) =>
+      // Process cleanup can wait on an unresponsive mount. Stop waiting for the result
+      // at the deadline, but leave the process permit with the probe through cleanup.
+      Effect.acquireUseRelease(
+        Effect.forkDetach(locate(root), { uninterruptible: false }),
+        Fiber.join,
+        (probe, exit) =>
+          Exit.isFailure(exit)
+            ? Effect.asVoid(Effect.forkDetach(Fiber.interrupt(probe)))
+            : Effect.void,
+      ).pipe(
+        Effect.timeout("1 second"),
+        Effect.catch(() =>
+          Effect.logWarning("Timed out locating Git metadata").pipe(Effect.as(root)),
+        ),
+      ),
+    { concurrency: 2 },
+  );
+
+export const makeWorktreesDirectoryReader = Effect.gen(function* () {
+  const { worktreesDir } = yield* ServerConfig.ServerConfig;
+  const settings = yield* ServerSettings.ServerSettingsService;
+  const path = yield* Path.Path;
+  const home = yield* HostProcess.HomeDirectory;
+  return settings.getSettings.pipe(
+    Effect.map(({ worktreesDirectory }) =>
+      resolveWorktreesDirectory(worktreesDirectory, worktreesDir, path, home),
+    ),
+    Effect.tapError((cause) =>
+      Effect.logWarning("Could not read the worktree location", { cause }),
+    ),
+    Effect.orElseSucceed(() => worktreesDir),
+  );
+});
 
 export function managedWorktreesDirectories(
   settings: {

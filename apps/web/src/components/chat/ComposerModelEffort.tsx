@@ -151,13 +151,13 @@ export function describeComposerEffort(
     suffix: (
       <span
         className={cn(
-          "flex shrink-0 items-center gap-1.5 text-muted-foreground group-hover/model-trigger:text-foreground group-data-pressed/model-trigger:text-foreground group-data-popup-open/model-trigger:text-foreground",
+          "flex min-w-0 max-w-full flex-wrap items-center gap-x-1.5 text-muted-foreground group-hover/model-trigger:text-foreground group-data-pressed/model-trigger:text-foreground group-data-popup-open/model-trigger:text-foreground",
           // A word space after the model name: the regular trigger's gap is wider than one.
           size === "sm" && "-ms-0.5",
         )}
       >
         {word ? (
-          <span data-composer-control-label className="max-w-24 truncate">
+          <span data-composer-control-label className="max-w-full whitespace-normal wrap-anywhere">
             {word}
           </span>
         ) : glyph ? (
@@ -169,10 +169,9 @@ export function describeComposerEffort(
         ) : null}
         {contextWindow ? (
           <span
-            // A label, so icon-only footers drop it; compacted rows drop it before the model.
             data-composer-control-label
             data-composer-secondary-trait
-            className="max-w-24 truncate text-xs"
+            className="max-w-full whitespace-normal wrap-anywhere text-xs"
           >
             {contextWindow}
           </span>
@@ -204,6 +203,7 @@ function ColumnRow(props: {
     "aria-checked": props.selected,
     disabled: props.disabled,
     "data-effort-row": true,
+    "data-ui-usage": "run.effort",
     // Focus lands on a level after a model pick, and a typed letter finds one by its label.
     "data-effort-level": props.label,
     // Up and Down move between rows.
@@ -416,6 +416,7 @@ function OptionMenuRow(props: {
           <button
             type="button"
             data-effort-row
+            data-ui-usage="run.option"
             tabIndex={props.tabStop ? 0 : -1}
             aria-label={t("{label}: {value}", { label: descriptor.label, value: current })}
             className={cn(OPTION_ROW, "data-popup-open:bg-foreground/[0.09]")}
@@ -491,7 +492,10 @@ function OptionSwitchRow(props: {
   const { descriptor, traits } = props;
   const checked = descriptor.currentValue === true;
   return (
-    <label className={cn(OPTION_ROW, "has-focus-visible:bg-foreground/[0.09]")}>
+    <label
+      className={cn(OPTION_ROW, "has-focus-visible:bg-foreground/[0.09]")}
+      data-ui-usage="run.option"
+    >
       <OptionRowText label={descriptor.label} value={checked ? t("On") : t("Off")} />
       <Switch
         size="sm"
@@ -499,6 +503,7 @@ function OptionSwitchRow(props: {
         onCheckedChange={(next) => traits.changeBoolean(descriptor.id, next)}
         aria-label={descriptor.label}
         data-effort-row
+        data-ui-usage="run.option"
         tabIndex={props.tabStop ? 0 : -1}
       />
     </label>
@@ -565,6 +570,7 @@ function SpeedSegment(props: {
     role: "radio",
     "aria-checked": props.checked,
     "data-checked": props.checked || undefined,
+    "data-ui-usage": "run.speed",
     className: FOOTER_SEGMENT,
     onClick: props.onPick,
   } as const;
@@ -633,6 +639,7 @@ function UltracodeControl(props: { traits: TraitsSelectionInput }) {
         type="button"
         aria-pressed={on}
         data-checked={on || undefined}
+        data-ui-usage="run.ultracode"
         className={FOOTER_SEGMENT}
         onClick={() => traits.changeBoolean(ultracodeToggle.id, !on)}
       >

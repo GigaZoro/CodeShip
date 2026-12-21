@@ -470,9 +470,10 @@ type Placed = {
  * The changes in one statement list's statements, each in source order, by what stands between them and the list:
  * nothing deferred (`direct`, which run in turn, a statement's `runs` together), the value of an instance field, which
  * runs later in the same function (`field`), or a function (`called`). `tested` are in a switch case's test, and
- * `byStatement` holds each statement's by the next list down they are in.
+ * `byStatement` holds each statement's by the next list down they are in. `id` tells the list from the object's others.
  */
 type ListChanges = {
+  readonly id: number;
   readonly direct: Array<Placed>;
   readonly field: Array<Placed>;
   readonly called: Array<Placed>;
@@ -483,11 +484,13 @@ type ListChanges = {
 
 /**
  * An object's changes placed in every statement list each is in, with those the source cannot read, which may be made
- * at any time, and what each reading of the object has found of them so far.
+ * at any time, the changes in other statements uses may see made at no set time, by the parts of the lists they leave
+ * out, and what each reading of the object has found of them so far.
  */
 type ChangeIndex = {
   readonly lists: Map<AstNode, ListChanges>;
   readonly unread: ReadonlyArray<ConstWrite>;
+  readonly shown: Map<string, ReadonlyArray<ConstWrite>>;
   readonly memos: WeakMap<object, unknown>;
   readonly uses: WeakMap<AstNode, NamedUse>;
 };
@@ -535,6 +538,7 @@ function changeIndex(writes: ReadonlyArray<Write>): ChangeIndex {
       let changes = lists.get(list);
       if (changes === undefined) {
         changes = {
+          id: lists.size,
           direct: [],
           field: [],
           called: [],
@@ -564,6 +568,7 @@ function changeIndex(writes: ReadonlyArray<Write>): ChangeIndex {
   const index: ChangeIndex = {
     lists,
     unread,
+    shown: new Map(),
     memos: new WeakMap<object, unknown>(),
     uses: new WeakMap<AstNode, NamedUse>(),
   };
@@ -625,43 +630,97 @@ function useLevels(use: AstNode, holder: Variable): ReadonlyArray<UseLevel> {
   return levels;
 }
 
+/** The changes of one of a list's kinds a use leaves out of those it sees made at no set time: `from` up to `to`. */
+type LeftOut = {
+  readonly placed: ReadonlyArray<Placed>;
+  readonly from: number;
+  readonly to: number;
+};
+
+/**
+ * What a use at `level` leaves out of each kind of a list's changes in statements other than its own. One in a switch
+ * case's test sees all those in the case's statements. One in a statement sees those in a switch case's test, those in
+ * an instance field ahead of it, those in a function, and those that run in turn where the list does not put them
+ * ahead of it (`ordered`) or after it (`skipsAfter`).
+ */
+function leftOut(changes: ListChanges, { statement, ordered, skipsAfter }: UseLevel) {
+  const { tested, direct, field, called } = changes;
+  const part = (placed: ReadonlyArray<Placed>, from: number, to: number): LeftOut => ({
+    placed,
+    from,
+    to,
+  });
+  if (statement < 0) {
+    return [
+      part(tested, 0, tested.length),
+      part(direct, 0, 0),
+      part(field, 0, 0),
+      part(called, 0, 0),
+    ];
+  }
+  const ahead = (placed: ReadonlyArray<Placed>) => countBefore(placed, statement);
+  const behind = (placed: ReadonlyArray<Placed>) => countBefore(placed, statement + 1);
+  return [
+    part(tested, 0, 0),
+    part(direct, ordered ? 0 : ahead(direct), skipsAfter ? direct.length : behind(direct)),
+    part(field, ahead(field), skipsAfter ? field.length : behind(field)),
+    part(called, ahead(called), behind(called)),
+  ];
+}
+
+const bySourceOrder = (first: Placed, second: Placed) => first.order - second.order;
+
 /**
  * The changes that may be made before `use` at no time the source shows, in source order: all but those that run in
  * turn before it and those that run after it. One in the use's own statement that no list below holds with it is in
- * a node the use is in too, which it is `within` from there.
+ * a node the use is in too, which it is `within` from there. The changes in other statements depend only on what each
+ * list leaves out, so uses with none in their own statement that leave out the same share one list, gathered once.
  */
 function anytimeChanges(
   index: ChangeIndex,
   use: AstNode,
   levels: ReadonlyArray<UseLevel>,
 ): ReadonlyArray<ConstWrite> {
-  const found: Array<Placed> = [];
+  const own: Array<Placed> = [];
+  const seen: Array<{ readonly id: number; readonly parts: ReadonlyArray<LeftOut> }> = [];
   let useAncestors: ReadonlySet<AstNode> | undefined;
-  for (const { list, statement, below, ordered, skipsAfter } of levels) {
-    const changes = index.lists.get(list);
+  for (const level of levels) {
+    const changes = index.lists.get(level.list);
     if (changes === undefined) continue;
-    for (const [next, placed] of changes.byStatement.get(statement) ?? []) {
-      if (below !== undefined && next === below) continue;
+    for (const [next, placed] of changes.byStatement.get(level.statement) ?? []) {
+      if (level.below !== undefined && next === level.below) continue;
       const ancestors = (useAncestors ??= new Set(enclosing(use, () => false)));
       for (const each of placed) {
         const within = enclosing(each.node, (node) => ancestors.has(node)).reverse();
-        found.push({ ...each, write: { ...each.write, within } });
+        own.push({ ...each, write: { ...each.write, within } });
       }
     }
-    if (statement < 0) {
-      found.push(...changes.direct, ...changes.field, ...changes.called);
-      continue;
-    }
-    const before = (placed: Array<Placed>) => placed.slice(0, countBefore(placed, statement));
-    const after = (placed: Array<Placed>) => placed.slice(countBefore(placed, statement + 1));
-    found.push(...changes.tested, ...before(changes.field), ...before(changes.called));
-    found.push(...after(changes.called));
-    if (!ordered) found.push(...before(changes.direct));
-    if (!skipsAfter) found.push(...after(changes.direct), ...after(changes.field));
+    seen.push({ id: changes.id, parts: leftOut(changes, level) });
   }
-  writeVisits += found.length;
-  found.sort((first, second) => first.order - second.order);
-  return [...found.map(({ write }) => write), ...index.unread];
+  const gather = () =>
+    seen.flatMap(({ parts }) =>
+      parts.flatMap(({ placed, from, to }) => [...placed.slice(0, from), ...placed.slice(to)]),
+    );
+  if (own.length > 0) {
+    // A change in the use's own statement carries `within` for this use, and the gap it leaves out is this use's own, so
+    // no other use shares the list and keeping it would only hold memory.
+    const found = [...gather(), ...own].sort(bySourceOrder);
+    writeVisits += found.length;
+    return [...found.map(({ write }) => write), ...index.unread];
+  }
+  const key = seen
+    .map(({ id, parts }) => {
+      const gaps = parts.map(({ from, to }) => (from === to ? "" : `${from}-${to}`));
+      return `${id}:${gaps.join(",")}`;
+    })
+    .join(";");
+  const known = index.shown.get(key);
+  if (known !== undefined) return known;
+  const gathered = gather().sort(bySourceOrder);
+  writeVisits += gathered.length;
+  const writes = [...gathered.map(({ write }) => write), ...index.unread];
+  index.shown.set(key, writes);
+  return writes;
 }
 
 /** The kinds of value a run may give an expression, one bit each: falsy, `FALSY`, is the falsy value that is not nullish. */
@@ -820,17 +879,24 @@ type Entered<State> = { readonly state: State; readonly remembered: boolean };
 /** The states one list's runs leave in turn from the state the list is entered with, and the reads each charged in all. */
 type Prefix<State> = { readonly states: Array<State>; readonly reads: Array<number> };
 
-/** What a reading has found of one object's changes: the state its value gives, and the states each list's runs leave. */
+/** A state a reading found, and the reads finding it charged in all. */
+type Found<State> = { readonly state: State; readonly reads: number };
+
+/**
+ * What a reading has found of one object's changes: the state its value gives, the states each list's runs leave, and
+ * what each list of changes made at no set time leaves of a state.
+ */
 type ReadingMemo<State> = {
-  initial: { readonly state: State; readonly reads: number } | undefined;
+  initial: Found<State> | undefined;
   readonly entered: Map<State, Map<AstNode, Prefix<State>>>;
+  readonly anytime: Map<State, Map<ReadonlyArray<ConstWrite>, Found<State>>>;
 };
 
 const memoOf = <State>(index: ChangeIndex, reading: ConstReading<State>): ReadingMemo<State> => {
   // A reading's memo is stored under the reading, so it holds that reading's states only.
   const known = index.memos.get(reading) as ReadingMemo<State> | undefined;
   if (known !== undefined) return known;
-  const memo: ReadingMemo<State> = { initial: undefined, entered: new Map() };
+  const memo: ReadingMemo<State> = { initial: undefined, entered: new Map(), anytime: new Map() };
   index.memos.set(reading, memo);
   return memo;
 };
@@ -842,24 +908,40 @@ const memoOf = <State>(index: ChangeIndex, reading: ConstReading<State>): Readin
 const reusable = (reads: number) =>
   reads === 0 || (readingWrites.size === 0 && writeReads + reads <= MAX_WRITE_READS);
 
-/** The state `reading` gives the value a const declares, remembered when no read was refused computing it. */
-function initialState<State>(
-  memo: ReadingMemo<State>,
-  reading: ConstReading<State>,
-  value: Option.Option<AstNode>,
+/**
+ * The state `known` remembers where it is `reusable`, otherwise the one `find` finds, which `remember` keeps when
+ * nothing was remembered and no read was refused finding it.
+ */
+function rememberedState<State>(
+  known: Found<State> | undefined,
+  find: () => State,
+  remember: (found: Found<State>) => void,
 ): Entered<State> {
-  const known = memo.initial;
   if (known !== undefined && reusable(known.reads)) {
     writeReads += known.reads;
     return { state: known.state, remembered: true };
   }
   const reads = writeReads;
   const refused = refusedReads;
-  const state = reading.initial(value);
+  const state = find();
   const remembered = known === undefined && refusedReads === refused;
-  if (remembered) memo.initial = { state, reads: writeReads - reads };
+  if (remembered) remember({ state, reads: writeReads - reads });
   return { state, remembered };
 }
+
+/** The state `reading` gives the value a const declares. */
+const initialState = <State>(
+  memo: ReadingMemo<State>,
+  reading: ConstReading<State>,
+  value: Option.Option<AstNode>,
+): Entered<State> =>
+  rememberedState(
+    memo.initial,
+    () => reading.initial(value),
+    (found) => {
+      memo.initial = found;
+    },
+  );
 
 /**
  * The state the first `count` of a list's `runs` leave of `entering`: from the furthest the reading remembers that is
@@ -1005,7 +1087,14 @@ function readNamed<State>(
       entered = runFrom(memo, run, list, runs, countBefore(runs, statement), entered);
     }
   }
-  return anytime.filter((write) => mayBeMade(sourceCode, write, 0)).reduce(maybe, entered.state);
+  const made = () =>
+    anytime.filter((write) => mayBeMade(sourceCode, write, 0)).reduce(maybe, entered.state);
+  if (!entered.remembered) return made();
+  // Uses that see the same changes made at no set time share their list, so each finds what it leaves once.
+  const lists =
+    memo.anytime.get(entered.state) ?? new Map<ReadonlyArray<ConstWrite>, Found<State>>();
+  memo.anytime.set(entered.state, lists);
+  return rememberedState(lists.get(anytime), made, (found) => lists.set(anytime, found)).state;
 }
 
 /** Whether a run may have changed an object by a use, read as `readConstValue` reads its changes. */
@@ -1041,3 +1130,11 @@ export function resolvePropertyName(sourceCode: SourceCode, node: unknown): Opti
     isBracketedKey(key) ? resolveStringValue(sourceCode, key) : getPropertyName(key),
   );
 }
+
+/** The name a call's callee ends in: `f` in `f()`, `b` in `a.b()`, or in `a[key]()` after `const key = "b"`. */
+export const calleeName = (sourceCode: SourceCode, callee: unknown) =>
+  Option.flatMap(unwrapExpression(callee), (expression) =>
+    expression.type === "MemberExpression"
+      ? resolvePropertyName(sourceCode, expression.property)
+      : getPropertyName(expression),
+  );

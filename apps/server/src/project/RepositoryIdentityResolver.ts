@@ -1,9 +1,9 @@
 import type { RepositoryIdentity } from "@t3tools/contracts/environment";
 import type { SourceControlProviderError } from "@t3tools/contracts/sourceControl";
-import { parseGitRemoteHost } from "@t3tools/source-control-core/shared/definition";
+import { selectGitHubRemotes } from "@t3tools/source-control-github/shared/definition";
 import { repositoryPathFromRemoteUrl } from "@t3tools/source-control-core/server/SourceControlProvider";
 import { withoutRemoteUrlCredentials } from "@t3tools/shared/cloneUrl";
-import { canonicalRepositoryPath, normalizeGitRemoteUrl } from "@t3tools/shared/git";
+import { canonicalRepositoryPath, parseConfiguredRemoteUrls } from "@t3tools/shared/git";
 import { isSshRemoteUrl } from "@t3tools/shared/sourceControl";
 import * as Cache from "effect/Cache";
 import * as Context from "effect/Context";
@@ -69,7 +69,7 @@ export class RepositoryIdentityResolver extends Context.Service<
     /** The folder's repository, `null` when Git says it has none with a remote. */
     readonly resolve: (
       cwd: string,
-      options?: { readonly refresh?: boolean },
+      options?: { readonly refresh?: boolean; readonly forPullRequests?: boolean },
     ) => Effect.Effect<RepositoryIdentity | null, RepositoryIdentityLookupError>;
   }
 >()("t3/project/RepositoryIdentityResolver") {}
@@ -110,18 +110,6 @@ function isLocalRemoteUrl(url: string): boolean {
   return colonIndex === -1 || (slashIndex !== -1 && slashIndex < colonIndex);
 }
 
-// `git remote -v` applies url.*.insteadOf, which can point a GitHub remote at a proxy or mirror.
-// A configured URL that names a forge wins; a shorthand like `gh:` is known only once rewritten.
-function parseConfiguredRemoteUrls(config: string): Map<string, string> {
-  const urls = new Map<string, string>();
-  for (const line of config.split("\n")) {
-    const match = /^remote\.(\S+)\.url (.+)$/u.exec(line);
-    // Git fetches from the first of several configured URLs.
-    if (match?.[1] && match[2] && !urls.has(match[1])) urls.set(match[1], match[2]);
-  }
-  return urls;
-}
-
 function parseRemoteFetchUrls(
   stdout: string,
   configuredUrls: ReadonlyMap<string, string>,
@@ -139,12 +127,7 @@ function parseRemoteFetchUrls(
       (sourceControlDefinitions.recognizeRemote(configuredUrl)?.kind ?? "unknown") !== "unknown"
         ? configuredUrl
         : fetchUrl;
-    if (
-      direction !== "fetch" ||
-      remoteName.length === 0 ||
-      remoteUrl.length === 0 ||
-      isLocalRemoteUrl(remoteUrl)
-    ) {
+    if (direction !== "fetch" || remoteName.length === 0 || remoteUrl.length === 0) {
       continue;
     }
     // The identity names the remote, not the login used to reach it.
@@ -153,43 +136,7 @@ function parseRemoteFetchUrls(
   return remotes;
 }
 
-// `gh repo set-default` marks one remote with `base`, or with OWNER/REPO when it picked a
-// parent repository. gh reads PRs from that repository, so the identity follows the mark when
-// a remote fetches it. The locator must name a real remote: review checkouts fetch through it.
-function pickMarkedRemote(
-  remotes: ReadonlyMap<string, string>,
-  resolved: string,
-): { readonly remoteName: string; readonly remoteUrl: string } | null {
-  const marks = resolved.split("\n").flatMap((line) => {
-    const match = /^remote\.(.+)\.gh-resolved\s+(\S+)$/u.exec(line.trim());
-    const remoteUrl = match?.[1] === undefined ? undefined : remotes.get(match[1]);
-    return match?.[1] && match[2] && remoteUrl
-      ? [{ remoteName: match[1], remoteUrl, value: match[2] }]
-      : [];
-  });
-  // gh's choice is ambiguous with several marks; GitHubSourceControlProvider ignores them too.
-  const [mark, ...others] = marks;
-  if (!mark || others.length > 0) return null;
-  if (mark.value === "base") return { remoteName: mark.remoteName, remoteUrl: mark.remoteUrl };
-  // Compare hosts with HTTP ports kept: one hostname can serve separate forges on two ports.
-  const host = parseGitRemoteHost(mark.remoteUrl)?.host;
-  const markedPath = mark.value.toLowerCase();
-  const [remoteName, remoteUrl] =
-    [...remotes.entries()].find(
-      ([, url]) =>
-        parseGitRemoteHost(url)?.host === host &&
-        normalizeGitRemoteUrl(url).split("/").slice(1).join("/") === markedPath,
-    ) ?? [];
-  return remoteName && remoteUrl ? { remoteName, remoteUrl } : null;
-}
-
-function pickPrimaryRemote(
-  remotes: ReadonlyMap<string, string>,
-  resolved: string,
-): { readonly remoteName: string; readonly remoteUrl: string } | null {
-  const marked = pickMarkedRemote(remotes, resolved);
-  if (marked) return marked;
-
+function pickPrimaryRemote(remotes: ReadonlyMap<string, string>) {
   for (const preferredRemoteName of ["upstream", "origin"] as const) {
     const remoteUrl = remotes.get(preferredRemoteName);
     if (remoteUrl) {
@@ -373,12 +320,17 @@ const resolveRepositoryIdentityCacheKey = Effect.fn("RepositoryIdentityResolver.
   },
 );
 
+interface RepositoryIdentities {
+  readonly project: RepositoryIdentity;
+  readonly pullRequests: RepositoryIdentity | null;
+}
+
 const resolveRepositoryIdentityFromCacheKey = Effect.fn(
   "RepositoryIdentityResolver.resolveFromCacheKey",
 )(function* (
   cacheKey: RepositoryIdentityCacheKey,
 ): Effect.fn.Return<
-  RepositoryIdentity | null,
+  RepositoryIdentities | null,
   RepositoryIdentityLookupError,
   ProcessRunner.ProcessRunner
 > {
@@ -402,23 +354,47 @@ const resolveRepositoryIdentityFromCacheKey = Effect.fn(
     "^remote\\..*\\.(url|gh-resolved)$",
   ]);
   // Exits 1 when no key matches.
-  const resolved = marks.code === 0 ? marks.stdout : "";
+  if (marks.code !== 0 && marks.code !== 1)
+    return yield* new RepositoryIdentityLookupError({
+      cwd: cacheKey.rootPath,
+      step: "list-remotes",
+      outcome: "failed",
+    });
+  const resolved = marks.stdout;
   const remotes = parseRemoteFetchUrls(remoteResult.stdout, parseConfiguredRemoteUrls(resolved));
-  const remote = pickPrimaryRemote(remotes, resolved);
+  const { marked, origin, pullRequestRemote } = selectGitHubRemotes(remotes, resolved);
+  for (const [name, url] of remotes) {
+    if (isLocalRemoteUrl(url)) remotes.delete(name);
+  }
+  const remote = marked && remotes.has(marked.remoteName) ? marked : pickPrimaryRemote(remotes);
   if (!remote) return null;
-  const originUrl = remotes.get("origin");
+  const originUrl = remotes.get(origin ?? "origin");
   const keyUrl = yield* sshResolvedRemoteUrl(remote.remoteUrl);
   const originKeyUrl =
     originUrl === undefined || originUrl === remote.remoteUrl
       ? keyUrl
       : yield* sshResolvedRemoteUrl(originUrl);
-  return buildRepositoryIdentity({
+  const project = buildRepositoryIdentity({
     ...remote,
     keyUrl,
     originUrl,
     originKeyUrl,
     rootPath: cacheKey.rootPath,
   });
+  // Keep the upstream key for cross-machine matching. PR lists and bare numbers must agree
+  // with creation, even when the checkout has both an upstream and a fork.
+  if (pullRequestRemote === remote.remoteName) return { project, pullRequests: project };
+  if (!pullRequestRemote || pullRequestRemote !== origin || !originUrl || !originKeyUrl)
+    return { project, pullRequests: null };
+  const pullRequests = buildRepositoryIdentity({
+    remoteName: pullRequestRemote,
+    remoteUrl: originUrl,
+    keyUrl: originKeyUrl,
+    originUrl,
+    originKeyUrl,
+    rootPath: cacheKey.rootPath,
+  });
+  return { project, pullRequests };
 });
 
 export const make = Effect.fn("RepositoryIdentityResolver.make")(function* (
@@ -428,7 +404,9 @@ export const make = Effect.fn("RepositoryIdentityResolver.make")(function* (
   const fileSystem = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
   const cacheCapacity = options.cacheCapacity ?? DEFAULT_REPOSITORY_IDENTITY_CACHE_CAPACITY;
-  const refine = options.refine ?? Effect.succeed;
+  const refineIdentity = (identity: RepositoryIdentity) =>
+    options.refine?.(identity).pipe(Effect.orElseSucceed(() => identity)) ??
+    Effect.succeed(identity);
   // A failed lookup is kept for no time, so the next call asks Git again.
   const timeToLive = (exit: Exit.Exit<unknown, unknown>) =>
     Exit.match(exit, {
@@ -453,15 +431,22 @@ export const make = Effect.fn("RepositoryIdentityResolver.make")(function* (
 
   const repositoryIdentityCache = yield* Cache.makeWith<
     RepositoryIdentityCacheKey,
-    RepositoryIdentity | null,
+    RepositoryIdentities | null,
     RepositoryIdentityLookupError
   >(
     (cacheKey) =>
       resolveRepositoryIdentityFromCacheKey(cacheKey).pipe(
         Effect.provideService(ProcessRunner.ProcessRunner, processRunner),
-        Effect.filterOrElse(
-          (identity): identity is null => identity === null,
-          (identity) => refine(identity).pipe(Effect.orElseSucceed(() => identity)),
+        Effect.flatMap(
+          Effect.fnUntraced(function* (identities) {
+            if (!identities) return null;
+            const project = yield* refineIdentity(identities.project);
+            const base = identities.pullRequests;
+            if (base === identities.project) return { project, pullRequests: project };
+            const fork = base && (yield* refineIdentity(base));
+            const github = project.provider === "github" || fork?.provider === "github";
+            return { project, pullRequests: github ? fork : project };
+          }),
         ),
       ),
     { capacity: cacheCapacity, timeToLive },
@@ -473,7 +458,9 @@ export const make = Effect.fn("RepositoryIdentityResolver.make")(function* (
       const cacheKey = yield* Cache.get(repositoryRootCache, cwd);
       if (cacheKey === null) return null;
       if (options?.refresh) yield* Cache.invalidate(repositoryIdentityCache, cacheKey);
-      return yield* Cache.get(repositoryIdentityCache, cacheKey);
+      const identities = yield* Cache.get(repositoryIdentityCache, cacheKey);
+      if (!identities) return null;
+      return options?.forPullRequests ? identities.pullRequests : identities.project;
     },
   );
 

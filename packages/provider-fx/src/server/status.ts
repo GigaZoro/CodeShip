@@ -3,7 +3,7 @@ import type { ServerProviderAuth, ServerProviderSubProvider } from "@t3tools/con
 import type { FxSettings } from "../settings.ts";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import { createModelCapabilities } from "@t3tools/shared/model";
-import { resolveSpawnCommand } from "@t3tools/shared/shell";
+import { makeResolvedCommand, resolveSpawnCommand } from "@t3tools/shared/shell";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
@@ -11,7 +11,6 @@ import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
-import * as ChildProcess from "effect/process/ChildProcess";
 import type * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 
 import {
@@ -162,9 +161,8 @@ export const runFxCli = Effect.fn("runFxCli")(function* (
   const spawnCommand = yield* resolveSpawnCommand(command, args, { env: environment });
   return yield* spawnAndCollect(
     command,
-    ChildProcess.make(spawnCommand.command, spawnCommand.args, {
+    makeResolvedCommand(spawnCommand, {
       env: environment,
-      shell: spawnCommand.shell,
       ...(cwd === undefined ? {} : { cwd }),
     }),
   );

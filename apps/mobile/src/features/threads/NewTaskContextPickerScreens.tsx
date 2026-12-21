@@ -43,6 +43,7 @@ import { useDebouncedValue, usePaginatedBranches } from "../../state/queries";
 import { setPendingConnectionError } from "../../state/use-remote-environment-registry";
 
 import { useEnvironmentPresentation } from "../../state/presentation";
+import { usePairAgain, usePairingAgain } from "../../state/proofKeyRecovery";
 import { useRemoteConnections } from "../../state/use-remote-environment-registry";
 import { ConnectionStatusDot } from "../connection/ConnectionStatusDot";
 import {
@@ -66,6 +67,9 @@ function EnvironmentPickerRow(props: {
   const { presentation } = useEnvironmentPresentation(props.environmentId);
   const { diagnosis, state } = useConnectionDiagnosis(props.environmentId, presentation);
   const { onReconnectEnvironment } = useRemoteConnections();
+  const pairAgain = usePairAgain();
+  const pairing = usePairingAgain(props.environmentId);
+  const needsPairing = presentation?.needsPairing === true;
   const connection = presentation?.connection;
   const status =
     diagnosis?.headline ??
@@ -122,7 +126,15 @@ function EnvironmentPickerRow(props: {
       {expanded ? (
         <View className="gap-3 px-4 pb-4">
           {diagnosis ? (
-            <ConnectionDiagnosisDetails hostLabel={props.title} diagnosis={diagnosis} />
+            <ConnectionDiagnosisDetails
+              hostLabel={props.title}
+              diagnosis={diagnosis}
+              pairAgain={
+                needsPairing
+                  ? { pairing, onPairAgain: () => void pairAgain(props.environmentId) }
+                  : null
+              }
+            />
           ) : (
             <Text className="text-sm text-foreground-muted">{status}</Text>
           )}
@@ -133,7 +145,7 @@ function EnvironmentPickerRow(props: {
               })}
             </Text>
           ) : null}
-          {connection?.phase !== "connected" ? (
+          {connection?.phase !== "connected" && !needsPairing ? (
             <Button
               label={t("Reconnect now")}
               onPress={() => onReconnectEnvironment(props.environmentId)}

@@ -960,6 +960,7 @@ export function createThreadOutboxDelivery(): {
             text: "/compact",
             attachments: [],
             idleCompaction: "onReturn",
+            compactionForMessageId: queuedMessage.messageId,
           },
           modelSelection: sendSettings.modelSelection,
           runtimeMode: sendSettings.runtimeMode,

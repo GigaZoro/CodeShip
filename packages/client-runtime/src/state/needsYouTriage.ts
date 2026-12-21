@@ -67,8 +67,6 @@ export function collectFinishedNotSeen<T extends FinishedNotSeenInput>(
 }
 
 export interface WhileAwaySummary {
-  /** What waits on the user now. */
-  readonly blocked: number;
   /** Finished, not seen, and finished while the user was away. */
   readonly finished: number;
   /** Threads the user started that hit a usage limit and continued by themselves while away. */
@@ -105,7 +103,6 @@ const within = (at: number, away: AwayWindow) => at >= away.since && at <= away.
  */
 export function summarizeWhileAway<T extends WhileAwayInput>(input: {
   readonly threads: readonly T[];
-  readonly needsYou: readonly unknown[];
   readonly finishedNotSeen: readonly T[];
   readonly away: AwayWindow;
 }): WhileAwaySummary {
@@ -133,7 +130,7 @@ export function summarizeWhileAway<T extends WhileAwayInput>(input: {
     (thread) =>
       !recovered.has(keyOf(thread)) && within(timeOf(thread.latestRun?.completedAt), input.away),
   ).length;
-  return { blocked: input.needsYou.length, finished, recovered: recovered.size };
+  return { finished, recovered: recovered.size };
 }
 
 /**

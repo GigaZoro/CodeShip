@@ -106,7 +106,11 @@ export const layer = Layer.effect(
         Effect.gen(function* () {
           if (helper === undefined) return unavailable;
           const handle = yield* spawner.spawn(
-            ChildProcess.make(helper, args, { stdin: "ignore", env: hostEnvironment }),
+            ChildProcess.make(helper, args, {
+              stdin: "ignore",
+              env: hostEnvironment,
+              forceKillAfter: "1 second",
+            }),
           );
           const [stdout, stderr, exitCode] = yield* Effect.all(
             [

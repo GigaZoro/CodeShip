@@ -20,6 +20,7 @@ const SIGNALS = [
     variableKey: "otlpTracesVariable",
     label: msg("Traces endpoint"),
     signal: "traces",
+    testLabel: msg("Test traces"),
   },
   {
     key: "otlpMetricsUrl",
@@ -27,6 +28,7 @@ const SIGNALS = [
     variableKey: "otlpMetricsVariable",
     label: msg("Metrics endpoint"),
     signal: "metrics",
+    testLabel: msg("Test metrics"),
   },
   {
     key: "otlpLogsUrl",
@@ -34,6 +36,7 @@ const SIGNALS = [
     variableKey: "otlpLogsVariable",
     label: msg("Logs endpoint"),
     signal: "logs",
+    testLabel: msg("Test logs"),
   },
 ] as const;
 
@@ -176,6 +179,13 @@ function TelemetryExportForm() {
             "Send traces, metrics, and logs to an OTLP HTTP receiver. Restart the server to apply. Environment variables override these settings.",
           )}
         </p>
+        {canCheck ? (
+          <p className="text-xs text-muted-foreground">
+            {t(
+              "Each test sends an empty export to the endpoint. No traces, metrics or logs are included.",
+            )}
+          </p>
+        ) : null}
         {!canEdit && (
           <p className="text-xs text-muted-foreground">
             {t("This connection lacks permission to change settings on {environment}.", {
@@ -234,6 +244,7 @@ function TelemetryExportForm() {
                     disabled={
                       !isHttpUrl(url) || (checks[key]?.url === url && checks[key].result === null)
                     }
+                    aria-label={t(descriptor.testLabel)}
                     onClick={() => void checkEndpoint(key, signal, url)}
                   >
                     {t("Test")}

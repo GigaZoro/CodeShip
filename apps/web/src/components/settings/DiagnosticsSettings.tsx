@@ -1,5 +1,5 @@
 import { thrownErrorMessage } from "@t3tools/client-runtime/errors";
-import { ProcessSignalActions } from "./ProcessSignalActions";
+import { ProcessSignalActions, processSignalTarget } from "./ProcessSignalActions";
 import { resolveUsageAccess } from "@t3tools/client-runtime/state/usage-access";
 import { environmentSession } from "../../state/session";
 import { AuthOrchestrationOperateScope } from "@t3tools/contracts";
@@ -40,6 +40,7 @@ import { Toggle, ToggleGroup } from "../ui/toggle-group";
 import { toastManager } from "../ui/toast";
 import {
   formatDiagnosticsDuration,
+  groupRecentFailures,
   formatProcessName,
   formatShortProcessName,
 } from "./DiagnosticsSettings.logic";
@@ -56,7 +57,9 @@ import { SettingScope } from "./SettingScope";
 import { TelemetryExportSettings } from "./TelemetryExportSettings";
 import { SharedTooltipTrigger } from "../ui/shared-tooltip";
 import { UiFeedbackSettingsSection } from "../../uiFeedback/UiFeedbackSettingsSection";
-import { getFormattingLocale, msg, t, tx } from "~/i18n";
+import { useClientSettings } from "../../hooks/useSettings";
+import { formatDayAwareTimestamp } from "../../timestampFormat";
+import { getFormattingLocale, msg, t, tn, tx } from "~/i18n";
 
 function formatCount(value: number): string {
   return new Intl.NumberFormat(getFormattingLocale()).format(value);
@@ -89,19 +92,20 @@ function StatBlock({
   tone?: "default" | "warning" | "danger";
 }) {
   return (
-    <div className="min-w-0 border-border/60 px-4 py-3 sm:px-5">
-      <div className="flex min-w-0 items-center gap-1.5 text-2xs font-medium uppercase tracking-widest text-muted-foreground/70">
-        <span className="min-w-0 truncate">{label}</span>
+    <div className="flex min-w-0 flex-wrap items-center justify-between gap-x-2 gap-y-1 bg-card px-3 py-2 @xs/stats:flex-col @xs/stats:items-start @xs/stats:px-4 @xs/stats:py-3">
+      <div className="flex min-w-0 items-center gap-1 text-2xs font-medium uppercase tracking-wide text-muted-foreground">
+        <span className="min-w-0 wrap-anywhere">{label}</span>
         {tooltip ? (
           <SharedTooltipTrigger
             render={
-              <button
+              <Button
                 type="button"
-                className="cursor-pointer inline-flex size-3.5 shrink-0 items-center justify-center rounded-sm text-muted-foreground/60 hover:text-foreground"
+                size="icon-micro"
+                variant="ghost-muted"
                 aria-label={t("{label} details", { label })}
               >
-                <InfoIcon className="size-3" />
-              </button>
+                <InfoIcon />
+              </Button>
             }
             label={tooltip}
           />
@@ -109,7 +113,7 @@ function StatBlock({
       </div>
       <div
         className={cn(
-          "mt-1 truncate font-mono text-lg font-semibold tabular-nums text-foreground",
+          "min-w-0 wrap-anywhere font-mono text-lg font-semibold tabular-nums text-foreground",
           tone === "warning" && "text-warning-foreground",
           tone === "danger" && "text-destructive-foreground",
         )}
@@ -122,24 +126,10 @@ function StatBlock({
 
 function StatsGrid({ children }: { children: ReactNode }) {
   return (
-    <div className="relative grid grid-cols-2 sm:grid-cols-4">
-      <span
-        className="pointer-events-none absolute inset-y-0 left-1/2 w-px bg-border/60"
-        aria-hidden
-      />
-      <span
-        className="pointer-events-none absolute inset-x-0 top-1/2 h-px bg-border/60 sm:hidden"
-        aria-hidden
-      />
-      <span
-        className="pointer-events-none absolute inset-y-0 left-1/4 hidden w-px bg-border/60 sm:block"
-        aria-hidden
-      />
-      <span
-        className="pointer-events-none absolute inset-y-0 left-3/4 hidden w-px bg-border/60 sm:block"
-        aria-hidden
-      />
-      {children}
+    <div className="@container/stats overflow-clip rounded-t-xl last:rounded-b-xl">
+      <div className="grid grid-cols-1 gap-px bg-border/60 @xs/stats:grid-cols-2 @2xl/stats:grid-cols-4">
+        {children}
+      </div>
     </div>
   );
 }
@@ -236,6 +226,73 @@ function TraceIdCell({ traceId }: { traceId: string }) {
   );
 }
 
+function RecentFailureRow({
+  failures,
+}: {
+  failures: ReturnType<typeof groupRecentFailures>[number];
+}) {
+  const [expanded, setExpanded] = useState(false);
+  const timestampFormat = useClientSettings((settings) => settings.timestampFormat);
+  const [latest] = failures;
+  return (
+    <>
+      <tr>
+        <td className="px-4 py-3 align-top text-xs font-medium text-foreground first:sm:pl-5">
+          {latest.name}
+          {failures.length > 1 ? (
+            <div className="mt-1">
+              <Button
+                variant="outline"
+                size="xs"
+                aria-expanded={expanded}
+                onClick={() => setExpanded(!expanded)}
+              >
+                {expanded ? <ChevronDownIcon aria-hidden /> : <ChevronRightIcon aria-hidden />}
+                {tn(failures.length, "{count} occurrence", "{count} occurrences")}
+                <span className="sr-only">{latest.name}</span>
+              </Button>
+            </div>
+          ) : null}
+        </td>
+        <td className="max-w-[360px] px-4 py-3 align-top text-muted-foreground">
+          <ExpandableText text={latest.cause} />
+        </td>
+        <td className="px-4 py-3 align-top font-mono tabular-nums">
+          {formatDiagnosticsDuration(latest.durationMs)}
+        </td>
+        <td className="whitespace-nowrap px-4 py-3 align-top font-mono tabular-nums text-muted-foreground last:sm:pr-5">
+          <RelativeTimeNoWrap value={latest.endedAt} />
+        </td>
+      </tr>
+      {expanded && failures.length > 1 ? (
+        <tr>
+          <td colSpan={4} className="bg-muted/30 px-4 py-2 sm:px-5">
+            <ol>
+              {failures.map((failure) => {
+                const time = DateTime.formatIso(failure.endedAt);
+                return (
+                  <li
+                    key={JSON.stringify([failure.traceId, failure.spanId])}
+                    className="flex items-center gap-4 py-1 font-mono tabular-nums"
+                  >
+                    <time className="whitespace-nowrap" dateTime={time}>
+                      {formatDayAwareTimestamp(time, timestampFormat)}
+                    </time>
+                    <span className="shrink-0">
+                      {formatDiagnosticsDuration(failure.durationMs)}
+                    </span>
+                    <TraceIdCell traceId={failure.traceId} />
+                  </li>
+                );
+              })}
+            </ol>
+          </td>
+        </tr>
+      ) : null}
+    </>
+  );
+}
+
 function formatProcessType(process: ServerProcessDiagnosticsEntry): string {
   if (process.depth > 0) return t("Subprocess");
   if (/\b(codex|claude|opencode|cursor)\b/i.test(process.command)) return t("Agent");
@@ -308,12 +365,14 @@ function visibleProcessTree(
 }
 
 function ProcessDiagnosticsTable({
+  environmentLabel,
   processes,
   canMaintainEnvironment,
   signalingPid,
   onSignal,
   emptyLabel,
 }: {
+  environmentLabel: string;
   processes: ReadonlyArray<ServerProcessDiagnosticsEntry>;
   canMaintainEnvironment: boolean;
   signalingPid: number | null;
@@ -362,7 +421,9 @@ function ProcessDiagnosticsTable({
               <th className="px-3 py-2 font-semibold">{t("Command")}</th>
               <th className="px-3 py-2 text-right font-semibold">{t("PID")}</th>
               <th className="px-3 py-2 font-semibold">{t("Type")}</th>
-              <th className="p-2 text-right font-semibold sm:pr-4">{t("Kill")}</th>
+              <th className="p-2 text-right font-semibold sm:pr-4">
+                <span className="sr-only">{t("Process actions")}</span>
+              </th>
             </tr>
           </thead>
           <tbody className="divide-y divide-border/50">
@@ -374,7 +435,7 @@ function ProcessDiagnosticsTable({
               </tr>
             ) : null}
             {visibleProcesses.map((process) => (
-              <tr key={process.pid} className="hover:bg-muted/20">
+              <tr key={`${process.pid}:${process.startTimeMs}`} className="hover:bg-muted/20">
                 <td className="px-4 py-2 align-middle sm:pl-5">
                   <ProcessNameCell
                     process={process}
@@ -401,8 +462,13 @@ function ProcessDiagnosticsTable({
                 <td className="truncate px-3 py-2 align-middle text-muted-foreground">
                   {formatProcessType(process)}
                 </td>
-                <td className="p-2 align-middle sm:pr-4">
+                <td className="p-2 text-right align-middle sm:pr-4">
                   <ProcessSignalActions
+                    target={processSignalTarget(
+                      formatProcessName(process.command),
+                      process.pid,
+                      environmentLabel,
+                    )}
                     disabled={!canMaintainEnvironment || signalingPid === process.pid}
                     onSignal={(signal) => onSignal(process.pid, signal)}
                   />
@@ -670,6 +736,7 @@ export function DiagnosticsSettingsPanel() {
 function DiagnosticsSettingsBody() {
   const { environment } = useSettingsScope();
   const environmentId = environment?.environmentId ?? null;
+  const environmentLabel = environment?.label ?? t("This machine");
   const canMaintainEnvironment = useEnvironmentScope(environmentId, AuthEnvironmentMaintainScope);
   const observability = environment?.serverConfig?.observability;
   const availableEditors = environment?.serverConfig?.availableEditors;
@@ -789,7 +856,9 @@ function DiagnosticsSettingsBody() {
       let confirmed = false;
       try {
         confirmed = await ensureLocalApi().dialogs.confirm(
-          t("Send SIGKILL to process {pid}? This cannot be handled by the process.", { pid }),
+          t("Force stop {target}? The process cannot save its work before it stops.", {
+            target: processSignalTarget(formatProcessName(process.command), pid, environmentLabel),
+          }),
           { variant: "destructive" },
         );
       } catch (error) {
@@ -890,7 +959,10 @@ function DiagnosticsSettingsBody() {
       {environment?.serverConfig?.environment.capabilities.crashSummary ? (
         <CrashDiagnostics environmentId={environmentId} />
       ) : null}
-      <ResourceTelemetryDiagnostics environmentId={environmentId} />
+      <ResourceTelemetryDiagnostics
+        environmentId={environmentId}
+        environmentLabel={environmentLabel}
+      />
       <RecentNoticesDiagnostics />
 
       <SettingsSection
@@ -947,6 +1019,7 @@ function DiagnosticsSettingsBody() {
           </div>
         ) : null}
         <ProcessDiagnosticsTable
+          environmentLabel={environmentLabel}
           processes={processData?.processes ?? []}
           canMaintainEnvironment={canMaintainEnvironment}
           signalingPid={signalingPid}
@@ -1130,21 +1203,11 @@ function DiagnosticsSettingsBody() {
       <SettingsSection title={t("Latest Failures")}>
         {data && data.latestFailures.length > 0 ? (
           <DiagnosticsTable headers={[t("Span"), t("Cause"), t("Duration"), t("Ended")]}>
-            {data.latestFailures.map((failure) => (
-              <tr key={`${failure.traceId}:${failure.spanId}`}>
-                <td className="px-4 py-3 align-top text-xs font-medium text-foreground first:sm:pl-5">
-                  {failure.name}
-                </td>
-                <td className="max-w-[360px] px-4 py-3 align-top text-muted-foreground">
-                  <ExpandableText text={failure.cause} />
-                </td>
-                <td className="px-4 py-3 align-top font-mono tabular-nums">
-                  {formatDiagnosticsDuration(failure.durationMs)}
-                </td>
-                <td className="whitespace-nowrap px-4 py-3 align-top font-mono tabular-nums text-muted-foreground last:sm:pr-5">
-                  <RelativeTimeNoWrap value={failure.endedAt} />
-                </td>
-              </tr>
+            {groupRecentFailures(data.latestFailures).map((failures) => (
+              <RecentFailureRow
+                key={JSON.stringify([failures[0].name, failures[0].cause])}
+                failures={failures}
+              />
             ))}
           </DiagnosticsTable>
         ) : (

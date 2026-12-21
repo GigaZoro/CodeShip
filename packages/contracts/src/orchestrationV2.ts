@@ -1,6 +1,7 @@
 import { ClientKind } from "./background.ts";
 import { ProviderWorkflowParticipation } from "./providerWorkflow.ts";
 import { DelegatedTaskRole } from "./delegatedTaskRole.ts";
+import { RunLoopRole } from "./runLoopGuard.ts";
 import { OrchestrationMessageContext } from "./composerContext.ts";
 import { withRecordIdTable } from "./orchestrationV2IdTable.ts";
 import * as DateTime from "effect/DateTime";
@@ -153,6 +154,8 @@ export type OrchestrationV2LinkOrigin = typeof OrchestrationV2LinkOrigin.Type;
 export const linkOriginIsFenced = (origin: OrchestrationV2LinkOrigin) =>
   origin.access !== "full-access";
 
+const GitCommitSha = Schema.String.check(Schema.isPattern(/^[0-9a-f]{40,64}$/));
+
 /**
  * The thread in a linked environment that delegated this one, when it did:
  * this thread is that parent's subagent, run here instead of there.
@@ -161,6 +164,8 @@ export const OrchestrationV2DelegatedFrom = Schema.Struct({
   environmentId: EnvironmentId,
   threadId: ThreadId,
   title: Schema.String,
+  /** The commit a review delegated here is pinned to: its turns start only on a checkout at it. */
+  reviewHead: Schema.optional(GitCommitSha),
 });
 export type OrchestrationV2DelegatedFrom = typeof OrchestrationV2DelegatedFrom.Type;
 
@@ -906,6 +911,17 @@ export const OrchestrationV2DelegatedCompletionTaskDelivery = Schema.Struct({
 export type OrchestrationV2DelegatedCompletionTaskDelivery =
   typeof OrchestrationV2DelegatedCompletionTaskDelivery.Type;
 
+/** A delivery the planner never offers again: the parent saw the result, or it was set aside. */
+export function isDecidedDelegatedTaskDelivery(
+  delivery: OrchestrationV2DelegatedCompletionTaskDelivery | undefined,
+): boolean {
+  return (
+    delivery?.state === "acknowledged" ||
+    delivery?.state === "delivered" ||
+    delivery?.state === "disposed"
+  );
+}
+
 export const OrchestrationV2DelegatedCompletionDelivery = Schema.Struct({
   generation: PositiveInt,
   messageId: MessageId,
@@ -1142,6 +1158,50 @@ const AutoRouteRefusals = Schema.Array(AutoRouteDecision)
   )
   .check(Schema.isMaxLength(MAX_AUTO_ROUTE_REFUSALS));
 
+export const RUN_ABORT_LIMITS = { calls: 3, tool: 80, snippet: 160, assistant: 400 } as const;
+
+export const OrchestrationV2RunAbort = Schema.Struct({
+  cause: Schema.Union([
+    Schema.Struct({
+      kind: Schema.Literal("loop_guard"),
+      code: Schema.Literals([
+        "turn_cap_exceeded",
+        "tool_call_cap_exceeded",
+        "thrash_circuit_breaker",
+      ]),
+      role: RunLoopRole,
+      observedCount: NonNegativeInt,
+      limit: PositiveInt,
+    }),
+    Schema.Struct({
+      kind: Schema.Literal("provider_fault"),
+      detail: Schema.optional(Schema.String.check(Schema.isMaxLength(RUN_ABORT_LIMITS.snippet))),
+      code: Schema.Literals([
+        "provider_error",
+        "transport_error",
+        "provider_interrupted",
+        "provider_stream_lost",
+      ]),
+    }),
+  ]),
+  inFlightAtAbort: NonNegativeInt,
+  calls: Schema.optional(
+    Schema.Array(
+      Schema.Struct({
+        tool: Schema.String.check(Schema.isMaxLength(RUN_ABORT_LIMITS.tool)),
+        input: Schema.String.check(Schema.isMaxLength(RUN_ABORT_LIMITS.snippet)),
+        /** Provider acknowledgement only. An interrupted mutation may already have taken effect. */
+        status: Schema.optional(Schema.Literals(["completed", "failed", "unknown"])),
+        error: Schema.optional(Schema.String.check(Schema.isMaxLength(RUN_ABORT_LIMITS.snippet))),
+      }),
+    ).check(Schema.isMaxLength(RUN_ABORT_LIMITS.calls)),
+  ),
+  assistant: Schema.optional(Schema.String.check(Schema.isMaxLength(RUN_ABORT_LIMITS.assistant))),
+  resumeBlocked: Schema.optional(Schema.Literal(true)),
+  needsAttention: Schema.optional(Schema.Literal(true)),
+});
+export type OrchestrationV2RunAbort = typeof OrchestrationV2RunAbort.Type;
+
 export const OrchestrationV2Run = Schema.Struct({
   /** The original demand for this work. Historical runs can omit it. */
   demandId: Schema.optional(Schema.NullOr(DemandId)),
@@ -1160,15 +1220,37 @@ export const OrchestrationV2Run = Schema.Struct({
   status: OrchestrationV2RunStatus,
   /** Keep an interactive tool-limit stop resumable ahead of unattended queue work. */
   interruptedAtToolLimit: Schema.optional(Schema.Literal(true)),
+  abort: ForwardCompatibleOptional(OrchestrationV2RunAbort),
+  /** Admitted with the continuation, under the target thread's command lock. */
+  abortRecovery: Schema.optional(
+    Schema.Struct({
+      runId: RunId,
+      owner: Schema.String,
+      expiresAtMs: NonNegativeInt,
+      priorGuardAborts: Schema.optional(NonNegativeInt),
+    }),
+  ),
   queuePosition: Schema.optional(Schema.NullOr(PositiveInt)),
   queueHeld: Schema.optional(Schema.Boolean),
   queueHeldByFailure: Schema.optional(RunId),
   /** An idle queue awaiting account capacity needs admission again after restart. */
   queueWaitingForQuota: Schema.optional(Schema.Boolean),
+  /**
+   * Who released the queue, which an ordinary Stop also needs. Only `"client"`, a person's
+   * Resume, lets a worktree recovery retry past its breaker; `"mcp"`, an agent's, never does.
+   */
+  queueReleasedBy: Schema.optional(Schema.Literals(["client", "mcp"])),
   /** A manual release survives quota retries and restarts until a new attempt or failure. */
   queueReleasedForFailure: Schema.optional(
-    Schema.Struct({ runId: RunId, completedAtMs: Schema.NullOr(NonNegativeInt) }),
+    Schema.Struct({
+      runId: RunId,
+      completedAtMs: Schema.NullOr(NonNegativeInt),
+    }),
   ),
+  /** This queued selection needs a matching Auto decision before it can start. */
+  queueNeedsAutoRoute: Schema.optional(Schema.Literal(true)),
+  /** A changed account invalidates the decision, but the task's routing requirements still apply. */
+  queueRoutingConstraints: ForwardCompatibleOptional(AutoRoutingConstraints),
   /** Held by a restart, not a person: the thread's next completed run releases it. */
   queueHeldByRestart: Schema.optional(Schema.Boolean),
   /** Held by an update drain, not a person: released when drain clears or right after restart. */
@@ -1221,7 +1303,7 @@ export const OrchestrationV2Run = Schema.Struct({
 });
 export type OrchestrationV2Run = typeof OrchestrationV2Run.Type;
 
-/** An automatic start still waiting for its turn to start; nothing has started its work yet. */
+/** A start held for memory, still waiting for its turn; nothing has started its work yet. */
 export function orchestrationV2RunAwaitsMemory(
   run: Pick<OrchestrationV2Run, "status" | "memoryAdmission">,
 ): boolean {
@@ -1275,6 +1357,8 @@ export type OrchestrationV2BackgroundWorkNote = typeof OrchestrationV2Background
 
 export const OrchestrationV2RunAttempt = Schema.Struct({
   id: RunAttemptId,
+  /** Opaque per-attempt evidence for attributing a manual charge to the same login and profile. */
+  quotaCalibrationBinding: Schema.optionalKey(Schema.String),
   // Provider-thread rows can be reused after recovery; retain the native input destination.
   nativeThreadId: Schema.optional(Schema.String),
   /**
@@ -1304,6 +1388,11 @@ export const OrchestrationV2RunAttempt = Schema.Struct({
   startedModes: Schema.optional(
     Schema.Struct({ runtimeMode: RuntimeMode, interactionMode: ProviderInteractionMode }),
   ),
+  /**
+   * Attempt-scoped worktree-recovery retry authority. Set when an attempt is reopened or replaces
+   * an earlier attempt so a prior human reopen or queue release cannot outlive its attempt.
+   */
+  explicitWorktreeRetry: Schema.optional(Schema.Boolean),
 });
 export type OrchestrationV2RunAttempt = typeof OrchestrationV2RunAttempt.Type;
 
@@ -1472,13 +1561,14 @@ export function isAppOwnedTaskWork(task: {
 /** Review rounds a thread may delegate for one part of a change; then it re-plans or splits it. */
 export const DELEGATED_REVIEW_ROUND_LIMIT = 3;
 
+/** The one round after an approved last round: a review of that commit rebased onto a later base. */
+export const DELEGATED_REBASE_REVIEW_ROUND = DELEGATED_REVIEW_ROUND_LIMIT + 1;
+
 /** One line saying how a change was re-planned or split since its last review. */
 export const DelegatedReviewNewPartReason = TrimmedNonEmptyString.check(
   Schema.isMaxLength(300),
   Schema.isPattern(/^[^\r\n\u2028\u2029]+$/),
 );
-
-const GitCommitSha = Schema.String.check(Schema.isPattern(/^[0-9a-f]{40,64}$/));
 
 /** The checkout, owned branch, tracking ref and starting tip watched for a push past HEAD. */
 export const OrchestrationV2PushWatch = Schema.Struct({
@@ -1541,6 +1631,31 @@ export const OrchestrationV2ReviewOutcome = Schema.Struct({
 });
 export type OrchestrationV2ReviewOutcome = typeof OrchestrationV2ReviewOutcome.Type;
 
+/** An attempt that could not establish a review verdict, even if the report claimed one. */
+export const OrchestrationV2UnrecordedReview = Schema.Struct({
+  reason: Schema.Literals([
+    "restart",
+    "woken",
+    "unverified_turn",
+    "failed",
+    "interrupted",
+    "cancelled",
+    "legacy_unknown",
+  ]),
+  cause: Schema.Literals(["server", "unknown"]),
+});
+export type OrchestrationV2UnrecordedReview = typeof OrchestrationV2UnrecordedReview.Type;
+
+/**
+ * A run that answered its thread's only instruction in that one turn, as judged where it ran: what
+ * it submitted against its `outputSchema` before it ended, and who answered.
+ */
+export const OrchestrationV2OpeningTurn = Schema.Struct({
+  submitted: Schema.optional(Schema.Json),
+  reviewer: OrchestrationV2ReviewOutcome.fields.reviewer,
+});
+export type OrchestrationV2OpeningTurn = typeof OrchestrationV2OpeningTurn.Type;
+
 /** A review task's place in its parent's count. Reviewers started before a round answers share it. */
 export const OrchestrationV2SubagentReview = Schema.Struct({
   part: PositiveInt,
@@ -1558,6 +1673,7 @@ export const OrchestrationV2SubagentReview = Schema.Struct({
   serverNote: Schema.optional(Schema.String),
   /** Set while the task is completed and its verdict is about `subject`. */
   outcome: Schema.optional(OrchestrationV2ReviewOutcome),
+  unrecorded: Schema.optional(OrchestrationV2UnrecordedReview),
 });
 export type OrchestrationV2SubagentReview = typeof OrchestrationV2SubagentReview.Type;
 
@@ -1786,6 +1902,41 @@ export const OrchestrationV2PendingBackgroundTask = kindUnionWithFallback(
 );
 export type OrchestrationV2PendingBackgroundTask = typeof OrchestrationV2PendingBackgroundTask.Type;
 
+export const OrchestrationV2UndeliveredResultKind = Schema.Literals(["subagent", "command"]);
+export type OrchestrationV2UndeliveredResultKind = typeof OrchestrationV2UndeliveredResultKind.Type;
+
+export const OrchestrationV2UndeliveredResultItem = Schema.Struct({
+  taskId: TrimmedNonEmptyString,
+  kind: OrchestrationV2UndeliveredResultKind,
+  label: Schema.optional(TrimmedNonEmptyString),
+  childThreadId: Schema.optional(ThreadId),
+  remoteChild: Schema.optional(
+    Schema.Struct({ environmentId: EnvironmentId, threadId: ThreadId, label: Schema.String }),
+  ),
+  completedAt: Schema.optional(Schema.DateTimeUtc),
+});
+export type OrchestrationV2UndeliveredResultItem = typeof OrchestrationV2UndeliveredResultItem.Type;
+
+/**
+ * Compact summary of finished app-owned delegated tasks and commands whose results have not yet
+ * been delivered back to this thread. Kept separate from `pendingBackgroundTasks` so finished
+ * results never inherit live execution authority.
+ */
+export const OrchestrationV2UndeliveredResultSummary = Schema.Struct({
+  count: NonNegativeInt,
+  /** Exact per-kind totals across all undelivered items, even when `items` is truncated. */
+  counts: Schema.optional(
+    Schema.Struct({
+      subagent: NonNegativeInt,
+      command: NonNegativeInt,
+    }),
+  ),
+  oldestCompletedAt: Schema.optional(Schema.DateTimeUtc),
+  items: Schema.Array(OrchestrationV2UndeliveredResultItem),
+});
+export type OrchestrationV2UndeliveredResultSummary =
+  typeof OrchestrationV2UndeliveredResultSummary.Type;
+
 export const OrchestrationV2ProviderThreadNativeMetadata = Schema.Struct({
   cursorStoreCwd: Schema.optional(TrimmedNonEmptyString),
   modelSelection: Schema.optional(ModelSelection),
@@ -1864,6 +2015,7 @@ export const OrchestrationV2ProviderThread = Schema.Struct({
   pendingBackgroundTasks: Schema.optional(Schema.Array(OrchestrationV2PendingBackgroundTask)).pipe(
     Schema.withDecodingDefault(Effect.succeed([])),
   ),
+  undeliveredResults: Schema.optional(OrchestrationV2UndeliveredResultSummary),
   contextUsage: Schema.optional(Schema.NullOr(ThreadTokenUsageSnapshot)).pipe(
     Schema.withDecodingDefault(Effect.succeed(null)),
   ),
@@ -2524,6 +2676,7 @@ const OrchestrationV2FeedbackRequestFields = {
 
 const OrchestrationV2SystemNoticeFields = {
   type: Schema.Literal("system_notice"),
+  needsAttention: Schema.optional(Schema.Literal(true)),
   message: Schema.String,
   level: Schema.optional(OrchestrationV2SystemNoticeLevel),
   mcpSignIn: Schema.optional(OrchestrationV2McpSignIn),
@@ -2609,6 +2762,8 @@ export const OrchestrationV2TurnItem = Schema.Union([
     diffStr: Schema.optional(Schema.String),
     oldStr: Schema.optional(Schema.String),
     newStr: Schema.optional(Schema.String),
+    /** Server-only retry identity for structured edits that cannot be represented as file text. */
+    editInputHash: Schema.optional(Schema.String),
     changes: Schema.optional(Schema.Array(OrchestrationV2FileChangeDetail)),
     /** Rows of diffStr's first-hunk preview, sent even when diffStr is withheld so an expanding row reserves them. */
     diffPreviewRows: Schema.optional(NonNegativeInt),
@@ -2667,7 +2822,10 @@ export const OrchestrationV2TurnItem = Schema.Union([
   Schema.Struct({
     ...OrchestrationV2TurnItemBaseFields,
     type: Schema.Literal("run_interrupt_request"),
+    guardAbort: ForwardCompatibleOptional(OrchestrationV2RunAbort),
     message: Schema.String,
+    /** Set when the server skipped a stale recovery: no person or agent asked for this Stop. */
+    staleRecoverySkip: Schema.optionalKey(Schema.Literal(true)),
     /** Set when the provider did not confirm the stop in time; clients then offer Force stop. */
     unresponsiveAt: Schema.optionalKey(Schema.DateTimeUtc),
   }),
@@ -3105,6 +3263,8 @@ export const OrchestrationV2ThreadShell = Schema.Struct({
   latestRunBackgroundWake: Schema.optional(Schema.Boolean),
   /** Queued messages are held and wait for the person to resume them. */
   queueHeld: Schema.optional(Schema.Boolean),
+  /** Any queued run still exists on this thread, regardless of whether it is held or behind a newer run. */
+  hasQueuedRuns: Schema.optional(Schema.Boolean),
   activeRunId: Schema.NullOr(RunId),
   activityRunStartedAt: Schema.optional(Schema.NullOr(Schema.DateTimeUtc)),
   activityRunStatus: Schema.optional(
@@ -3133,6 +3293,7 @@ export const OrchestrationV2ThreadShell = Schema.Struct({
   pendingBackgroundTasks: Schema.optional(Schema.Array(OrchestrationV2PendingBackgroundTask)).pipe(
     Schema.withDecodingDefault(Effect.succeed([])),
   ),
+  undeliveredResults: Schema.optional(OrchestrationV2UndeliveredResultSummary),
   providerInstanceHistory: Schema.optional(Schema.Array(ProviderInstanceId)).pipe(
     Schema.withDecodingDefault(Effect.succeed([])),
   ),
@@ -3192,14 +3353,19 @@ const LIVE_SHELL_STATUSES: ReadonlySet<OrchestrationV2ShellThreadStatus> = new S
 export function isLiveSubagentShell(
   thread: Pick<
     OrchestrationV2ThreadShell,
-    "activityRunStatus" | "status" | "pendingRuntimeRequest" | "pendingBackgroundTasks"
+    | "activityRunStatus"
+    | "status"
+    | "pendingRuntimeRequest"
+    | "pendingBackgroundTasks"
+    | "undeliveredResults"
   >,
 ): boolean {
   return (
     (thread.activityRunStatus ?? null) !== null ||
     LIVE_SHELL_STATUSES.has(thread.status) ||
     thread.pendingRuntimeRequest !== null ||
-    (thread.pendingBackgroundTasks?.length ?? 0) > 0
+    (thread.pendingBackgroundTasks?.length ?? 0) > 0 ||
+    (thread.undeliveredResults?.count ?? 0) > 0
   );
 }
 
@@ -3619,6 +3785,7 @@ export const OrchestrationV2TurnItemJson = Schema.Union([
     diffStr: Schema.optional(Schema.String),
     oldStr: Schema.optional(Schema.String),
     newStr: Schema.optional(Schema.String),
+    editInputHash: Schema.optional(Schema.String),
     changes: Schema.optional(Schema.Array(OrchestrationV2FileChangeDetail)),
     /** Rows of diffStr's first-hunk preview, sent even when diffStr is withheld so an expanding row reserves them. */
     diffPreviewRows: Schema.optional(NonNegativeInt),
@@ -3674,7 +3841,9 @@ export const OrchestrationV2TurnItemJson = Schema.Union([
   Schema.Struct({
     ...OrchestrationV2TurnItemJsonBaseFields,
     type: Schema.Literal("run_interrupt_request"),
+    guardAbort: ForwardCompatibleOptional(OrchestrationV2RunAbort),
     message: Schema.String,
+    staleRecoverySkip: Schema.optionalKey(Schema.Literal(true)),
     unresponsiveAt: Schema.optionalKey(Schema.DateTimeUtcFromString),
   }),
   Schema.Struct({
@@ -4679,6 +4848,8 @@ export const OrchestrationV2Command = Schema.Union([
     workspaceStrategy: Schema.optional(OrchestrationV2ThreadLaunchWorkspaceStrategy),
     // Defaults to settled_only; fire-and-forget wakes require always.
     completionWake: Schema.optional(Schema.Literals(["always", "settled_only"])),
+    // Memory was short when it was asked for: its run waits in the memory admission queue.
+    waitForMemory: Schema.optional(Schema.Literal(true)),
     // A review task: the parent counts its review rounds and refuses one past the limit.
     review: Schema.optional(OrchestrationV2DelegatedReviewRequest),
     tags: Schema.optional(Schema.Array(ThreadTag)),
@@ -4877,6 +5048,10 @@ const OrchestrationV2InternalCommand = Schema.Union([
     remoteChild: OrchestrationV2RemoteTaskChild,
     completionWake: Schema.optional(Schema.Literals(["always", "settled_only"])),
     review: Schema.optional(OrchestrationV2DelegatedReviewRequest),
+    /** A pinned review's commit and the note `task` ends with, as `delegated_task.request` takes them. */
+    reviewEvidence: Schema.optional(
+      Schema.Struct({ subject: OrchestrationV2ReviewSubject, serverNote: Schema.String }),
+    ),
     scopeKey: Schema.optional(SpawnScopeKey),
   }),
   /**
@@ -4893,6 +5068,8 @@ const OrchestrationV2InternalCommand = Schema.Union([
     status: Schema.Literals(["completed", "failed", "cancelled", "interrupted"]),
     result: Schema.String,
     executedModel: Schema.optional(Schema.String),
+    /** The task's run there answered in one turn, which a pinned review's verdict needs. */
+    openingTurn: Schema.optional(OrchestrationV2OpeningTurn),
     /**
      * `ran-out`: the run there ended by itself; `stopped`: a stop from here reached it. Either
      * sets `remoteChild.stoppedThere` on a task this report completes. On a task already
@@ -5137,10 +5314,16 @@ type LaunchCommand =
       readonly demandSourceRunId?: RunId;
       /** Server-only: a recovery send without a native continuation target. */
       readonly agentRecovery?: true;
+      /** Only the server can wake the chat which launched a stopped run. */
+      readonly abortWake?: true;
       readonly expectedHeldAttemptId?: RunAttemptId;
     })
   | Extract<OrchestrationV2Command, { readonly type: "delegated_task.request" }>;
 type ThreadCreateCommand = Extract<OrchestrationV2Command, { readonly type: "thread.create" }>;
+type MetadataUpdateCommand = Extract<
+  OrchestrationV2Command,
+  { readonly type: "thread.metadata.update" }
+>;
 type QueuedRunEditCommand = Extract<OrchestrationV2Command, { readonly type: "queued-run.edit" }>;
 type QueueResumeCommand = Extract<
   OrchestrationV2Command,
@@ -5150,15 +5333,30 @@ type RuntimeRequestRespondCommand = Extract<
   OrchestrationV2Command,
   { readonly type: "runtime-request.respond" }
 >;
+type StopCommand = Extract<
+  OrchestrationV2Command,
+  { readonly type: "thread.stop" | "run.interrupt" }
+>;
 export type OrchestrationV2ServerCommand =
   | Exclude<
       OrchestrationV2Command,
       | LaunchCommand
       | ThreadCreateCommand
+      | MetadataUpdateCommand
       | QueuedRunEditCommand
       | QueueResumeCommand
       | RuntimeRequestRespondCommand
+      | StopCommand
     >
+  | (MetadataUpdateCommand & {
+      /** Only server admission can supply funding evidence for a worktree handoff. */
+      readonly continuationAutoRoute?: AutoRouteDecision;
+      readonly continuationPreviousRunId?: RunId;
+    })
+  | (StopCommand & {
+      /** Server-only: the stale-recovery skip's own Stop, which no client may claim. */
+      readonly staleRecoverySkip?: true;
+    })
   | (QueuedRunEditCommand & {
       /** Server-only: who wrote the new words, which the message then records as its own. */
       readonly editedBy?: {
@@ -5169,6 +5367,15 @@ export type OrchestrationV2ServerCommand =
   | (QueueResumeCommand & {
       /** Server-only: an agent must not clear a repository-cap hold by resuming the queue. */
       readonly respectRepoCapHold?: true;
+      /** Server admission chose this route for one queued selection in this workspace. */
+      readonly queuedAutoRoute?: {
+        readonly runId: RunId;
+        readonly requested: ModelSelection;
+        readonly projectId: ProjectId;
+        readonly worktreePath: string | null;
+        readonly runtimeMode: RuntimeMode;
+        readonly decision: AutoRouteDecision;
+      };
     })
   | (RuntimeRequestRespondCommand & {
       /** Server-only: an agent, not the person, answered. */
@@ -5184,6 +5391,11 @@ export type OrchestrationV2ServerCommand =
       readonly launchAlreadyRouted?: true;
       /** Server-only: only the delegate tool pins a reviewer's checkout, so no client can claim it. */
       readonly reviewEvidence?: Pick<OrchestrationV2SubagentReview, "subject" | "serverNote">;
+      /** Server-only: the delegate tool checked in git that `head` is `approvedHead` rebased onto a later base. */
+      readonly reviewRebase?: {
+        readonly approvedHead: OrchestrationV2ReviewSubject["head"];
+        readonly head: OrchestrationV2ReviewSubject["head"];
+      };
       /** Server-only: the delegate tool validated it, so a client cannot start a restricted child. */
       readonly reviewAssignment?: OrchestrationV2ReviewAssignment;
       /** Server-only: why the delegated task's admission let it past the repository cap. */

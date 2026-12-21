@@ -1,4 +1,4 @@
-import { threadRuntimeIsActive } from "@t3tools/client-runtime/state/shell";
+import { threadShellBlocksMergeBack } from "@t3tools/client-runtime/state/shell";
 import { resolveLatestMergeBackRun } from "@t3tools/client-runtime/state/thread-workflows";
 import { t } from "~/i18n";
 import { scopedThreadKey, scopeThreadRef } from "@t3tools/client-runtime/environment";
@@ -120,7 +120,7 @@ export default function SideThreadPane(props: {
   // A pending merge-back would fail the main thread's queued message, so the server refuses it.
   const bringBackBlockedReason = !canOperate
     ? t("This connection cannot change threads.")
-    : threadRuntimeIsActive(mergeTarget?.runtime)
+    : threadShellBlocksMergeBack(mergeTarget)
       ? t("Available when the main thread is idle.")
       : mergeRun === null || mergeTargetId === null
         ? t("Available after a finished reply.")

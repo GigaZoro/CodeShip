@@ -1,3 +1,4 @@
+import { queuedLandingReports } from "../failures/gateReports.ts";
 import { snapshotFailureRuntime } from "../failures/runtimeContext.ts";
 import * as NodeChildProcessSpawner from "@effect/platform-node-shared/NodeChildProcessSpawner";
 import * as Effect from "effect/Effect";
@@ -12,6 +13,7 @@ import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
 
 import { hasPendingMigrations, runMigrations } from "./Migrations.ts";
 import { FailureQueueMigrationSettings } from "./CodeShipMigrations/083_FailureQueueHoldOwnership.ts";
+import { LandingMigrationReports } from "./CodeShipMigrations/101_LandingFailureReceipts.ts";
 import * as ManagedPolicy from "../policy/ManagedPolicy.ts";
 import { readServerSettingsFromDisk } from "../serverSettings.ts";
 import { initializeV2Database } from "./initializeV2Database.ts";
@@ -111,8 +113,9 @@ const makeLayerFromPath = <E, R>(makeSetup: (dbPath: string) => Layer.Layer<neve
     const path = yield* Path.Path;
     yield* fs.makeDirectory(path.dirname(dbPath), { recursive: true });
 
+    const queued = yield* Effect.cached(queuedLandingReports(fs, path, path.dirname(dbPath)));
     return Layer.provideMerge(
-      makeSetup(dbPath),
+      makeSetup(dbPath).pipe(Layer.provide(Layer.succeed(LandingMigrationReports, queued))),
       NodeSqliteClient.layer({
         filename: dbPath,
         readerWorker: true,

@@ -27,6 +27,7 @@ describe("compileClaudeModelSelection", () => {
           { id: "effort", value: "max" },
           { id: "fastMode", value: true },
         ]),
+        BUNDLED_CLAUDE_MODEL_CATALOG,
       ),
     ).toMatchObject({
       apiModelId: "claude-opus-4-6[1m]",
@@ -42,11 +43,13 @@ describe("compileClaudeModelSelection", () => {
           { id: "effort", value: "high" },
           { id: "ultracode", value: true },
         ]),
+        BUNDLED_CLAUDE_MODEL_CATALOG,
       ),
     ).toMatchObject({ effort: "high", settings: { ultracode: true } });
     expect(
       compileClaudeModelSelection(
         selection("claude-opus-5-5", [{ id: "effort", value: "ultracode" }]),
+        BUNDLED_CLAUDE_MODEL_CATALOG,
       ),
     ).toMatchObject({ effort: "xhigh", settings: { ultracode: true } });
     const legacyTurnedOff = compileClaudeModelSelection(
@@ -54,16 +57,21 @@ describe("compileClaudeModelSelection", () => {
         { id: "effort", value: "ultracode" },
         { id: "ultracode", value: false },
       ]),
+      BUNDLED_CLAUDE_MODEL_CATALOG,
     );
     expect(legacyTurnedOff.effort).toBe("xhigh");
     expect(legacyTurnedOff.settings.ultracode).toBe(false);
     expect(
-      compileClaudeModelSelection(selection("claude-opus-5-5", [{ id: "effort", value: "high" }]))
-        .settings,
+      compileClaudeModelSelection(
+        selection("claude-opus-5-5", [{ id: "effort", value: "high" }]),
+        BUNDLED_CLAUDE_MODEL_CATALOG,
+      ).settings,
     ).toMatchObject({ ultracode: false });
     expect(
-      compileClaudeModelSelection(selection("claude-sonnet-4-6", [{ id: "effort", value: "high" }]))
-        .settings,
+      compileClaudeModelSelection(
+        selection("claude-sonnet-4-6", [{ id: "effort", value: "high" }]),
+        BUNDLED_CLAUDE_MODEL_CATALOG,
+      ).settings,
     ).not.toHaveProperty("ultracode");
   });
 
@@ -106,14 +114,17 @@ describe("compileClaudeModelSelection", () => {
     expect(
       compileClaudeModelSelection(
         selection("claude-sonnet-4-6", [{ id: "effort", value: "ultrathink" }]),
+        BUNDLED_CLAUDE_MODEL_CATALOG,
       ),
     ).toMatchObject({ effort: "high", promptEffort: "ultrathink" });
   });
 
   it("ignores thinking for catalog models without a thinking option", () => {
     expect(
-      compileClaudeModelSelection(selection("claude-opus-5-5", [{ id: "thinking", value: false }]))
-        .settings,
+      compileClaudeModelSelection(
+        selection("claude-opus-5-5", [{ id: "thinking", value: false }]),
+        BUNDLED_CLAUDE_MODEL_CATALOG,
+      ).settings,
     ).not.toHaveProperty("alwaysThinkingEnabled");
   });
 
@@ -127,6 +138,7 @@ describe("compileClaudeModelSelection", () => {
               { id: "effort", value: "max" },
               { id: "thinking", value: thinking },
             ]),
+            BUNDLED_CLAUDE_MODEL_CATALOG,
           ),
         ).toMatchObject({
           apiModelId: model,
@@ -134,7 +146,10 @@ describe("compileClaudeModelSelection", () => {
           settings: { alwaysThinkingEnabled: thinking },
         });
       }
-      const unconfigured = compileClaudeModelSelection(selection(model, []));
+      const unconfigured = compileClaudeModelSelection(
+        selection(model, []),
+        BUNDLED_CLAUDE_MODEL_CATALOG,
+      );
       expect(unconfigured.effort).toBeUndefined();
       expect(unconfigured.settings).toEqual({});
     },

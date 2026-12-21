@@ -846,6 +846,10 @@ describe("PreviewManager", () => {
         (manager) =>
           Effect.gen(function* () {
             const preview = makeFaviconWebContents();
+            const send = vi.fn();
+            Object.assign(preview.webContents, {
+              hostWebContents: { isDestroyed: () => false, send },
+            });
             fromId.mockReturnValue(preview.webContents);
             yield* manager.createTab("tab_refresh");
             yield* manager.registerWebview("tab_refresh", 42);
@@ -856,6 +860,10 @@ describe("PreviewManager", () => {
             );
             expect(preventDefault).toHaveBeenCalledTimes(expected ? 1 : 0);
             expect(preview.reload).toHaveBeenCalledTimes(expected ? 1 : 0);
+            // The renderer only counts the reload; it never sees the key itself.
+            expect(send.mock.calls).toEqual(
+              expected ? [["desktop:menu-action", "preview.refresh", "shortcut"]] : [],
+            );
           }),
         platform,
       ),
@@ -1024,14 +1032,22 @@ describe("PreviewManager", () => {
         const preventDefault = vi.fn();
         beforeInput({ preventDefault } as never, { ...key, key: "T", shift: true } as never);
         expect(preventDefault).toHaveBeenCalledOnce();
-        expect(send).toHaveBeenCalledExactlyOnceWith("desktop:menu-action", "view.reopenClosed");
+        expect(send).toHaveBeenCalledExactlyOnceWith(
+          "desktop:menu-action",
+          "view.reopenClosed",
+          "shortcut",
+        );
 
         yield* manager.setForwardedShortcuts([
           { command: "preview.focusUrl", shortcut: parseKeybindingShortcut("mod+l")! },
         ]);
         beforeInput({ preventDefault } as never, { ...key, key: "l", shift: false } as never);
         expect(focus).toHaveBeenCalledOnce();
-        expect(send).toHaveBeenLastCalledWith("desktop:menu-action", "preview.focusUrl");
+        expect(send).toHaveBeenLastCalledWith(
+          "desktop:menu-action",
+          "preview.focusUrl",
+          "shortcut",
+        );
         expect(focus.mock.invocationCallOrder[0]).toBeLessThan(send.mock.invocationCallOrder[1]!);
         beforeInput(
           { preventDefault } as never,
@@ -1135,7 +1151,11 @@ describe("PreviewManager", () => {
                 altKey: false,
               },
             );
-            expect(send).toHaveBeenCalledExactlyOnceWith("desktop:menu-action", "preview.find");
+            expect(send).toHaveBeenCalledExactlyOnceWith(
+              "desktop:menu-action",
+              "preview.find",
+              "shortcut",
+            );
 
             Object.assign(preview.webContents, { focusedFrame: { processId: 1, routingId: 2 } });
             beforeInput(

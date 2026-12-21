@@ -22,6 +22,7 @@ import { ChildProcess, ChildProcessSpawner } from "effect/process";
 import { vi } from "vite-plus/test";
 
 import * as HostProcess from "./HostProcess.ts";
+import { resolveSpawnCommand } from "./shell.ts";
 import { isWindowsHost } from "./testing/hostPlatform.ts";
 import { processPipe } from "./testing/leftoverChild.ts";
 import { windowsJobSpawn } from "./windowsJobNode.ts";
@@ -214,7 +215,34 @@ const fixture = Effect.gen(function* () {
   const assertJobGone = Effect.fn("WindowsJobTest.assertJobGone")(function* () {
     assert.equal(yield* invoke(["count", name]), "0\r\n");
   });
-  return { fs, path, home, host, spawner, name, invoke, assertJobGone };
+  /** A command's folder with its start gate open, as the command runner hands it to the host. */
+  const commandFolder = Effect.fn("WindowsJobTest.commandFolder")(function* (label: string) {
+    const folder = path.join(home, label);
+    yield* fs.makeDirectory(path.join(folder, "launch-pending"), { recursive: true });
+    return folder;
+  });
+  /** The pid and FILETIME a command's host published for itself. */
+  const publishedIdentity = (folder: string) =>
+    fs.readFileString(path.join(folder, "pid")).pipe(
+      Effect.map((text) =>
+        text
+          .trim()
+          .split(" ")
+          .map((value) => value.replace(/^ft:/, "")),
+      ),
+    );
+  return {
+    fs,
+    path,
+    home,
+    host,
+    spawner,
+    name,
+    invoke,
+    assertJobGone,
+    commandFolder,
+    publishedIdentity,
+  };
 });
 
 const compileFixture = Effect.fn("WindowsJobTest.compile")(function* (
@@ -306,21 +334,35 @@ class Fixture {
 
   it.live("does not stop a replacement job with the same name or a child outside that job", () =>
     Effect.gen(function* () {
-      const { host, home, path, fs, name, spawner, invoke } = yield* fixture;
-      const originalFile = path.join(home, "original-pid");
+      const { host, home, name, spawner, invoke, commandFolder, publishedIdentity } =
+        yield* fixture;
+      const originalFolder = yield* commandFolder("original");
       const original = yield* spawner.spawn(
-        ChildProcess.make(host, ["run", name, originalFile, process.execPath, "-e", ""]),
+        ChildProcess.make(host, [
+          "command",
+          name,
+          originalFolder,
+          home,
+          process.execPath,
+          "-e",
+          "",
+        ]),
       );
       yield* original.exitCode;
-      const originalIdentity = (yield* fs.readFileString(originalFile))
-        .trim()
-        .split(" ")
-        .map((value) => value.replace(/^ft:/, ""));
+      const originalIdentity = yield* publishedIdentity(originalFolder);
       const member = yield* processPipe;
       const source = `const s=require('node:net').connect(${JSON.stringify(member.path)},()=>s.write(String(process.pid))); s.on('error',()=>{}); s.on('close',()=>process.exit());`;
-      const replacementFile = path.join(home, "replacement-pid");
+      const replacementFolder = yield* commandFolder("replacement");
       const replacement = yield* spawner.spawn(
-        ChildProcess.make(host, ["run", name, replacementFile, process.execPath, "-e", source]),
+        ChildProcess.make(host, [
+          "command",
+          name,
+          replacementFolder,
+          home,
+          process.execPath,
+          "-e",
+          source,
+        ]),
       );
       yield* member.started;
       assert.include(yield* invoke(["stop", name, ...originalIdentity]), "not ours");
@@ -330,10 +372,7 @@ class Fixture {
       assert.equal(Number(yield* invoke(["count", name, outsiderPid, outsiderCreated])), 0);
       assert.include(yield* invoke(["stop", name, outsiderPid, outsiderCreated]), "not ours");
       assert.isTrue(yield* replacement.isRunning);
-      const [pid, created] = (yield* fs.readFileString(replacementFile))
-        .trim()
-        .split(" ")
-        .map((value) => value.replace(/^ft:/, ""));
+      const [pid, created] = yield* publishedIdentity(replacementFolder);
       assert.include(
         yield* invoke([
           "stop",
@@ -348,6 +387,103 @@ class Fixture {
       yield* member.ended;
       yield* replacement.exitCode;
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  );
+
+  it.live("leaves a running command's job alone when a second host is given its name", () =>
+    Effect.gen(function* () {
+      const { host, home, path, fs, name, spawner, invoke, commandFolder, publishedIdentity } =
+        yield* fixture;
+      const member = yield* processPipe;
+      const source = `const s=require('node:net').connect(${JSON.stringify(member.path)},()=>s.write(String(process.pid))); s.on('error',()=>{}); s.on('close',()=>process.exit());`;
+      const runningFolder = yield* commandFolder("running");
+      const running = yield* spawner.spawn(
+        ChildProcess.make(host, [
+          "command",
+          name,
+          runningFolder,
+          home,
+          process.execPath,
+          "-e",
+          source,
+        ]),
+      );
+      yield* member.started;
+      const secondFolder = yield* commandFolder("second");
+      const second = yield* spawner.spawn(
+        ChildProcess.make(host, ["command", name, secondFolder, home, process.execPath, "-e", ""]),
+      );
+      assert.equal(yield* second.exitCode, 125);
+      assert.include(
+        yield* fs.readFileString(path.join(secondFolder, "output.log")),
+        "Job name already exists",
+      );
+      assert.isTrue(yield* running.isRunning);
+      const [pid, created] = yield* publishedIdentity(runningFolder);
+      yield* invoke(["stop", name, pid!, created!]);
+      yield* member.ended;
+      yield* running.exitCode;
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  );
+
+  it.live(
+    "stops a launch's job only when a member's command line holds that launch's host arguments",
+    () =>
+      Effect.gen(function* () {
+        const { fs, host, home, path, name, invoke, commandFolder, assertJobGone } = yield* fixture;
+        const member = yield* processPipe;
+        const script = path.join(home, "member.cjs");
+        yield* fs.writeFileString(
+          script,
+          `const s=require('node:net').connect(${JSON.stringify(member.path)},()=>s.write(String(process.pid))); s.on('error',()=>{}); s.on('close',()=>process.exit());`,
+        );
+        const folder = yield* commandFolder("command-10");
+        // The command runner's launcher creates the host through WMI with each argument quoted.
+        const quoted = (value: string) => `"${value}"`;
+        const hostArguments = (directory: string) =>
+          ["command", name, directory].map(quoted).join(" ");
+        // Passed on to the command as well, so the host and its child both carry it after their own
+        // arguments without being the host started for that folder.
+        const carried = hostArguments(path.join(home, "carried"));
+        const running = yield* Effect.acquireRelease(
+          Effect.sync(() =>
+            NodeChildProcess.spawn(
+              host,
+              [hostArguments(folder), ...[home, process.execPath, script].map(quoted), carried],
+              {
+                argv0: quoted(host),
+                windowsVerbatimArguments: true,
+                windowsHide: true,
+                stdio: "ignore",
+              },
+            ),
+          ),
+          (child) =>
+            Effect.sync(() => {
+              child.kill();
+            }),
+        );
+        const exit = exited(running);
+        yield* member.started;
+        // The closing quote keeps a folder whose name the host's folder starts with from matching it.
+        assert.include(
+          yield* invoke(["stop-launch", name, hostArguments(path.join(home, "command-1"))]),
+          "not ours",
+        );
+        assert.include(yield* invoke(["stop-launch", name, carried]), "not ours");
+        assert.isNull(running.exitCode);
+        assert.equal(
+          yield* invoke([
+            "stop-launch",
+            windowsJobName(NodeCrypto.randomUUID()),
+            hostArguments(folder),
+          ]),
+          "Job already gone.\r\n",
+        );
+        yield* invoke(["stop-launch", name, hostArguments(folder)]);
+        yield* member.ended;
+        yield* Effect.promise(() => exit);
+        yield* assertJobGone();
+      }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
   );
 
   it.live("tells whether a live process's command line names a text", () =>
@@ -485,17 +621,13 @@ class TestEntry {
               ? windowsJobSpawn(host)(executable, [], {
                   windowsVerbatimArguments: mode === "owned-raw",
                 })
-              : NodeChildProcess.spawn(
-                  mergedHost,
-                  mode === "git-path" ? [mode, name, executable] : [mode, name, "", executable],
-                  {
-                    windowsHide: true,
-                    env: {
-                      ...process.env,
-                      T3CODE_WINDOWS_JOB_DIAGNOSTIC: path.join(home, "host-error.log"),
-                    },
+              : NodeChildProcess.spawn(mergedHost, [mode, name, executable], {
+                  windowsHide: true,
+                  env: {
+                    ...process.env,
+                    T3CODE_WINDOWS_JOB_DIAGNOSTIC: path.join(home, "host-error.log"),
                   },
-                ),
+                }),
           ),
           (child) =>
             Effect.sync(() => {
@@ -513,28 +645,35 @@ class TestEntry {
       }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
   );
 
-  it.live("keeps a post-start job stop failure out of launch status", () =>
+  it.live("publishes a command's status before ending its job, which a failed end still ends", () =>
     Effect.gen(function* () {
-      const { home, path, fs, name, spawner } = yield* fixture;
+      const { home, path, fs, name, spawner, commandFolder, assertJobGone } = yield* fixture;
       const source = yield* nativeSource();
-      const stopping = "   Stop(job);\n   return unchecked((int)code);";
-      assert.include(source, stopping);
+      const ending = "Check(TerminateJobObject(job,unchecked((uint)code)));";
+      assert.include(source, ending);
       const host = yield* compileFixture(
         home,
-        source.replace(
-          stopping,
-          '   throw new TimeoutException("injected job termination timeout");',
-        ),
+        source.replace(ending, 'throw new TimeoutException("injected job termination timeout");'),
       );
+      const folder = yield* commandFolder("command");
       const child = yield* spawner.spawn(
-        ChildProcess.make(host, ["run", name, path.join(home, "pid"), process.execPath, "-e", ""]),
+        ChildProcess.make(host, [
+          "command",
+          name,
+          folder,
+          home,
+          process.execPath,
+          "-e",
+          "process.exitCode=7",
+        ]),
       );
-      assert.equal(yield* child.exitCode, 125);
-      assert.isTrue(yield* fs.exists(path.join(home, "pid")));
-      assert.isFalse(yield* fs.exists(path.join(home, "exit-status")));
-      const output = yield* fs.readFileString(path.join(home, "output.log"));
+      yield* child.exitCode;
+      assert.equal(yield* fs.readFileString(path.join(folder, "exit-status")), "7");
+      const output = yield* fs.readFileString(path.join(folder, "output.log"));
       assert.include(output, "Could not end the command's job: injected job termination timeout");
       assert.notInclude(output, "Could not start the command");
+      // Its handle was the job's last, and the job ends all it holds when that closes.
+      yield* assertJobGone();
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
   );
 
@@ -723,12 +862,7 @@ class TestEntry {
           try: async () => {
             const child = (mode === "SDK" ? windowsJobSpawn(host) : NodeChildProcess.spawn)(
               mode === "SDK" ? process.execPath : host,
-              [
-                ...(mode === "SDK" ? [] : ["run", name, "", process.execPath]),
-                "-e",
-                source,
-                ...args,
-              ],
+              [...(mode === "SDK" ? [] : ["run", name, process.execPath]), "-e", source, ...args],
               {
                 cwd: home,
                 env: {
@@ -796,9 +930,19 @@ class TestEntry {
     "retains an orphaned grandchild's membership across %s without selecting an unrelated process",
     (action) =>
       Effect.gen(function* () {
-        const { host, home, path, fs, name, spawner, invoke, assertJobGone } = yield* fixture;
+        const {
+          host,
+          home,
+          name,
+          spawner,
+          invoke,
+          assertJobGone,
+          commandFolder,
+          publishedIdentity,
+        } = yield* fixture;
         const member = yield* processPipe;
         const unrelated = yield* processPipe;
+        const ready = yield* processPipe;
         const connected = (pipe: string) =>
           `const s=require('node:net').connect(${JSON.stringify(pipe)},()=>s.write(String(process.pid))); s.on('error',()=>{}); s.on('close',()=>process.exit());`;
         const outsider = yield* spawner.spawn(
@@ -806,18 +950,15 @@ class TestEntry {
         );
         yield* unrelated.started;
         const intermediate = `require('node:child_process').spawn(process.execPath,['-e',${JSON.stringify(connected(member.path))}],{stdio:'ignore',detached:true,windowsHide:true}).unref();`;
-        const root = `const c=require('node:child_process').spawn(process.execPath,['-e',${JSON.stringify(intermediate)}],{stdio:'ignore',windowsHide:true}); c.on('exit',()=>process.stdout.write('ready')); process.stdin.resume();`;
-        const pidFile = path.join(home, "pid");
+        const root = `const c=require('node:child_process').spawn(process.execPath,['-e',${JSON.stringify(intermediate)}],{stdio:'ignore',windowsHide:true}); c.on('exit',()=>{${connected(ready.path)}});`;
+        const folder = yield* commandFolder("command");
         const leader = yield* spawner.spawn(
-          ChildProcess.make(host, ["run", name, pidFile, process.execPath, "-e", root]),
+          ChildProcess.make(host, ["command", name, folder, home, process.execPath, "-e", root]),
         );
         yield* member.started;
         // The intermediate has exited before the controller observes membership or stops the job.
-        yield* leader.stdout.pipe(Stream.take(1), Stream.runDrain);
-        const [pid, created] = (yield* fs.readFileString(pidFile))
-          .trim()
-          .split(" ")
-          .map((value) => value.replace(/^ft:/, ""));
+        yield* ready.started;
+        const [pid, created] = yield* publishedIdentity(folder);
         assert.equal((yield* invoke(["identity", String(pid)])).trim(), created);
         assert.isAtLeast(Number(yield* invoke(["count", name, pid!, created!])), 2);
         if (action === "stop") yield* invoke(["stop", name, String(pid), String(created)]);
@@ -873,6 +1014,23 @@ class TestEntry {
       }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
   );
 
+  it.live("passes the batch launcher's switches to cmd through the job host", () =>
+    Effect.gen(function* () {
+      const { fs, path, home, name, invoke } = yield* fixture;
+      const folder = path.join(home, "%USERNAME%");
+      yield* fs.makeDirectory(folder);
+      const shim = path.join(folder, "tool.cmd");
+      yield* fs.writeFileString(shim, "@echo off\r\necho %~1 [%T3CODE_BATCH%]\r\n");
+      const launch = yield* resolveSpawnCommand(shim, ["%USERNAME%"]);
+      const output = yield* invoke(["run", name, launch.command, ...launch.args], {
+        ...launch.batchEnv,
+        USERNAME: "expanded",
+        T3CODE_WINDOWS_JOB_DIAGNOSTIC: path.join(home, "host-error.log"),
+      });
+      assert.equal(output.trim(), "%USERNAME% []");
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  );
+
   it.live("runs a git shim whose path names a cmd variable at that path as written", () =>
     Effect.gen(function* () {
       const { fs, path, home, name, invoke } = yield* fixture;
@@ -889,24 +1047,24 @@ class TestEntry {
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
   );
 
-  it.live("publishes an early start failure without waiting for a pid", () =>
+  it.live("publishes a command that cannot start as status 125, after its own pid", () =>
     Effect.gen(function* () {
-      const { host, home, path, fs, name, spawner } = yield* fixture;
+      const { host, home, path, fs, name, spawner, invoke, commandFolder, publishedIdentity } =
+        yield* fixture;
+      const folder = yield* commandFolder("command");
       const child = yield* spawner.spawn(
-        ChildProcess.make(host, [
-          "run",
-          name,
-          path.join(home, "pid"),
-          path.join(home, "missing.exe"),
-        ]),
+        ChildProcess.make(host, ["command", name, folder, home, path.join(home, "missing.exe")]),
       );
       assert.equal(yield* child.exitCode, 125);
-      assert.equal((yield* fs.readFileString(path.join(home, "exit-status"))).trim(), "125");
+      assert.equal(yield* fs.readFileString(path.join(folder, "exit-status")), "125");
       assert.include(
-        yield* fs.readFileString(path.join(home, "output.log")),
+        yield* fs.readFileString(path.join(folder, "output.log")),
         "Could not start the command:",
       );
-      assert.isFalse(yield* fs.exists(path.join(home, "pid")));
+      const [pid, created] = yield* publishedIdentity(folder);
+      assert.equal(pid, String(child.pid));
+      // The host had joined its job: the ended job no longer holds its pid.
+      assert.include(yield* invoke(["stop", name, pid!, created!]), "Job already gone.");
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
   );
 });

@@ -24,6 +24,10 @@ it("opens the bundled history and returns keyboard focus when dismissed", async 
   const noteHeadings = () => dialog.element().querySelectorAll("[data-slot=dialog-panel] h2");
   expect(noteHeadings()).toHaveLength(10);
   const firstHeading = noteHeadings()[0]!.textContent;
+  const firstDate = dialog.element().querySelector("article time");
+  expect(firstDate?.getAttribute("datetime")).toBe(entries[0]!.slice(3, 13));
+  expect(firstDate?.textContent).toBe(entries[0]!.slice(3, 13));
+  expect(firstHeading).not.toContain(firstDate?.textContent);
   await dialog.getByRole("button", { name: "Next page" }).click();
   await expect.element(dialog.getByText(`Page 2 of ${pages}`)).toBeVisible();
   expect(noteHeadings()[0]!.textContent).not.toBe(firstHeading);

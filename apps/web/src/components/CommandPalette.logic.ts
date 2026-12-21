@@ -43,6 +43,9 @@ import { type Project, type SidebarThreadSummary, type Thread } from "../types";
 
 export const RECENT_THREAD_LIMIT = 12;
 export const RECENT_THREADS_GROUP = "recent-threads";
+export const PALETTE_SHORTCUT_OPTIONS = {
+  context: { modelPickerOpen: false, editableFocus: true },
+} as const;
 const NO_THREAD_KEYS: ReadonlySet<string> = new Set();
 export const ITEM_ICON_CLASS = "size-4 text-icon-muted";
 export const ADDON_ICON_CLASS = "size-4";
@@ -96,6 +99,8 @@ export type CommandPaletteOpenIntent =
       readonly kind: "search";
       readonly query: string;
       readonly linkedThreads?: CommandPaletteLinkedThreads;
+      /** The command whose key listed its choices here; the key already counted the run. */
+      readonly choicesOf?: KeybindingCommand;
     };
 
 export interface CommandPaletteUiState {
@@ -116,6 +121,7 @@ export type CommandPaletteUiAction =
       readonly _tag: "OpenSearch";
       readonly query: string;
       readonly linkedThreads?: CommandPaletteLinkedThreads;
+      readonly choicesOf?: KeybindingCommand;
     }
   | { readonly _tag: "OpenAddProject"; readonly draftId?: DraftId }
   | { readonly _tag: "OpenNewThreadIn"; readonly environmentId?: EnvironmentId }
@@ -176,6 +182,7 @@ export function reduceCommandPaletteUiState(
         kind: "search",
         query: action.query,
         ...(action.linkedThreads ? { linkedThreads: action.linkedThreads } : {}),
+        ...(action.choicesOf ? { choicesOf: action.choicesOf } : {}),
       });
     case "OpenAddProject":
       return openWithIntent({
@@ -235,6 +242,11 @@ export interface CommandPaletteItem {
   readonly titleLeadingContent?: ReactNode;
   readonly titleTrailingContent?: ReactNode;
   readonly shortcutCommand?: KeybindingCommand;
+  /**
+   * The counted id of the command this row is a choice of (a snooze time, a color, a theme):
+   * a key or row that lists the choices has counted that run already.
+   */
+  readonly choiceOf?: string;
   readonly secondary?: boolean;
 }
 
@@ -390,6 +402,41 @@ export function findHighlightedCommandPaletteItem(
     }
   }
   return null;
+}
+
+const COUNTED_ROW_PREFIXES: ReadonlySet<string> = new Set(["action", "thread-action"]);
+
+const isThreadJumpCommand = (command: string) =>
+  (THREAD_JUMP_KEYBINDING_COMMANDS as ReadonlyArray<string>).includes(command);
+
+/**
+ * The id usage counters count when `item` runs: the command it is a choice of or runs, else its
+ * kind without the ids after it, so no key names a project, machine, folder or tag. Null for rows
+ * that pick a thread, project or file.
+ */
+export function paletteItemCommandId(item: CommandPaletteItem): string | null {
+  if (item.threadRef !== undefined || item.threadSearch !== undefined) return null;
+  const command = item.choiceOf ?? item.shortcutCommand;
+  if (command !== undefined) return isThreadJumpCommand(command) ? null : command;
+  const [prefix = "", kind] = item.value.split(":");
+  return COUNTED_ROW_PREFIXES.has(prefix) && kind ? `${prefix}:${kind}` : null;
+}
+
+/**
+ * The id usage counters count for a pick, or null when the pick finishes a run already counted:
+ * a row of the open submenu (`submenuGroups`), counted by the row or key that opened it, or a
+ * choice of the command whose key listed the choices (`listedBy`).
+ */
+export function palettePickCommandId(
+  item: CommandPaletteItem,
+  submenuGroups: ReadonlyArray<CommandPaletteGroup> | null,
+  listedBy: string | null,
+): string | null {
+  if (submenuGroups?.some((group) => group.items.some((row) => row.value === item.value))) {
+    return null;
+  }
+  const commandId = paletteItemCommandId(item);
+  return commandId === listedBy ? null : commandId;
 }
 
 export function enumerateCommandPaletteItems(
@@ -766,6 +813,7 @@ export function buildNestedSearchItems(
     // A query that only names the submenu ("new thread in") wants the submenu row itself.
     if (foldSearchQuery(stem).startsWith(foldedQuery)) return [];
     const prefix = stem === parent.title ? `${stem}: ` : `${stem.trimEnd()} `;
+    const parentCommand = paletteItemCommandId(parent);
     return parent.groups.flatMap((group) =>
       group.items.flatMap((child) => {
         const name = nameOf(child);
@@ -774,7 +822,16 @@ export function buildNestedSearchItems(
         if (topLevelNames.has(title)) return [];
         const { searchTitle: _searchTitle, ...rest } = child;
         // Only the combined title: child keywords like "theme" would list every theme.
-        return [{ ...rest, title, searchTerms: [title] }];
+        const choice = { ...rest, title, searchTerms: [title] };
+        // A jump key only numbers the row, so the row still counts as its submenu's command.
+        const runsOwnCommand =
+          child.choiceOf !== undefined ||
+          (child.shortcutCommand !== undefined && !isThreadJumpCommand(child.shortcutCommand));
+        return [
+          runsOwnCommand || parentCommand === null
+            ? choice
+            : { ...choice, choiceOf: parentCommand },
+        ];
       }),
     );
   });

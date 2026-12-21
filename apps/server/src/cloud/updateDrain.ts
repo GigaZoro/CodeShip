@@ -58,8 +58,13 @@ const give = (drain: SubscriptionRef.SubscriptionRef<DrainState>, holds: DrainHo
     peopleHolders: Math.max(0, state.peopleHolders - (holds === "everything" ? 1 : 0)),
   }));
 
-const holdsStart = (state: DrainState, startedBy: StartedBy) =>
+export const drainHoldsStart = (state: DrainState, startedBy: StartedBy) =>
   (startedBy === "person" ? state.peopleHolders : state.holders) > 0;
+
+export const getDrainStateRef = (drain: SubscriptionRef.SubscriptionRef<DrainState>) =>
+  SubscriptionRef.get(drain);
+
+const holdsStart = drainHoldsStart;
 
 const awaitAdmissions = (drain: SubscriptionRef.SubscriptionRef<DrainState>) =>
   SubscriptionRef.changes(drain).pipe(

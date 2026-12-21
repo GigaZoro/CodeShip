@@ -6,9 +6,9 @@ const path = require("node:path");
 
 const {
   LEASE_REF,
-  land,
   testing: { acquireWorktreeLock },
 } = require("./landing-turn.cjs");
+const { land } = require("./landing-turn.api.testkit.cjs");
 const {
   ACTIVE_TOKEN_ENV,
   WORKTREE_LOCK_MAX_AGE_MS,

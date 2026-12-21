@@ -7,10 +7,9 @@ const {
   CANDIDATE_REF,
   LEASE_REF,
   LEASE_TTL_MS,
-  land,
-  withTurn,
-  testing: { acquireCheckoutSlot, checkoutsFolder, deleteLease, tryAcquire },
+  testing: { acquireCheckoutSlot, checkoutsFolder, deleteLease },
 } = require("./landing-turn.cjs");
+const { land, tryAcquire, withTurn } = require("./landing-turn.api.testkit.cjs");
 const { ELSEWHERE, QUEUE_PREFIX } = require("./landing-turn.env.testkit.cjs");
 const { setup } = require("./landing-turn.repo.testkit.cjs");
 const { loseNextAnswer, readLandings } = require("./landing-turn.records.testkit.cjs");
@@ -460,11 +459,12 @@ test("AB#7666: CANDIDATE_REF fallback and error recovery (deleteLease, pushMain 
       await withTurn(
         { cwd: dir, remote: "origin", every: NO_RENEWAL },
         async (_turn, signal, _pushMain, publishCandidate) => {
-          const { reconnect } = loseNextAnswer(dir, origin, git, true);
+          const { cuts, uninstall } = loseNextAnswer(dir, origin, git, true);
           const pubOut = stderrOf(() => publishCandidate(tip));
           assert.equal(pubOut.result, false);
           assert.equal(signal.aborted, false);
-          reconnect();
+          assert.equal(cuts().length, 1, "the candidate push did not lose its reply");
+          uninstall();
           // The ambiguous push actually applied CANDIDATE_REF and moved LEASE_REF to `pending` on origin.
           assert.equal(git(origin, "rev-parse", CANDIDATE_REF), tip);
           // Exit without pushing so releaseTurn() must delete both the pending lease and CANDIDATE_REF.

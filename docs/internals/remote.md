@@ -9,9 +9,9 @@ connections are local to a client profile; the server's identity and state are
 not. A repository identity can correlate clones across environments, but never
 routes work between them. A project and its threads belong to one environment;
 an agent reaches another environment's threads only through a peer link.
-The canonical key follows the `upstream` remote when one exists, so pull request
-features target the repository a fork tracks. A fork also reports its own
-`origin`, and clients group and label by that, so a fork never collapses into a
+The canonical key prefers `upstream` for matching clones. GitHub pull requests
+default to `origin` unless `gh repo set-default` selects another checkout remote.
+Clients group and label forks by `origin`, so a fork never collapses into a
 checkout of its upstream. Finding a project's copy on another machine, for a
 delegated or shared scheduled task, compares every key each side reports, origin
 first: a copy of the fork on a machine without the `upstream` remote reports only
@@ -50,17 +50,21 @@ Unlinking on the linking side only forgets the token.
   header only from a link client and only as a well-formed demand id; without
   one (an older peer, or a call made outside any thread) the receiving side
   starts a demand of its own.
-- **A call refuses arguments the peer's version does not take**, because the
-  receiving `/mcp` decodes parameters with unknown keys ignored and would run
-  the call without them. [`PeerMcpClient`](../../apps/server/src/peer/PeerMcpClient.ts)
+- **A call refuses arguments the peer's version does not take**, because an
+  older peer's `/mcp` decodes parameters with unknown keys ignored and would
+  run the call without them. [`PeerMcpClient`](../../apps/server/src/peer/PeerMcpClient.ts)
   checks the arguments against the input schemas the peer's `tools/list`
   advertises, listed once per session and version and again before a refusal.
   A session renewed after a 404 belongs to a peer that may run other code, so
   the call is checked again in it before it is sent, and a list answered in a
   session replaced meanwhile is neither cached nor grounds for a refusal.
-  `unknownArguments` walks only closed structs, so a new field is caught only
-  under a struct; records, `allOf` and untyped values are not checked. An
-  argument an older version satisfies anyway goes in `ignorableArguments`.
+  `unknownArgumentDetails` walks only closed structs, so a new field is caught
+  only under a struct; records, `allOf` and untyped values are not checked,
+  nor is an argument the peer takes only as JSON text, since `tools/list`
+  leaves those forms out: a peer on this version refuses unknown keys inside
+  it, and an older one drops them. A top-level argument an older version
+  satisfies anyway goes in `ignorableArguments`; a nested one always refuses,
+  since leaving it out would still send its object.
 - **A descriptor's environment id filters addresses; it does not prove
   identity.** The token goes only to an address that reports the linked id, so
   a LAN address that now reports another machine's never receives it. Anything can
@@ -73,6 +77,14 @@ Unlinking on the linking side only forgets the token.
 - **All callers on one side share the link's single session on the other**,
   so idempotency keys are hashed with the caller's namespace before they
   leave. Without that, two agents reusing a key would collide on the far side.
+- **A lost reply can follow a successful write.** For `terminal_write` and
+  `run_scheduled_task_now`, send a fresh `clientRequestId` on the first call.
+  Check terminal output or task status before retrying with that same ID.
+  The destination remembers the terminal cursor or the original dispatch,
+  even when the caller disconnects. A terminal retry reads recent output
+  without waiting again. The server keeps terminal write keys for 90 days and
+  manual run IDs for the lifetime of the task. A call without an ID is
+  a new action each time.
 - **Each peer MCP POST has a 75 s deadline**, including reading its response
   body. A missed deadline is recorded as a transport failure and fails as
   `no_answer`, as does an HTTP 5xx answer, which a gateway on the route can give
@@ -82,16 +94,18 @@ Unlinking on the linking side only forgets the token.
   thread pages and PR guide reads have 2 minutes, repository clones have
   270 s for SSH and HTTPS attempts, scheduled task saves and manual runs have
   3 minutes for prompt-file fetches, and PR guide batches have 5 minutes for
-  forge checks. T3 Connect still drops idle requests after about 100 s on
-  relay routes. Background settings and scheduled-task reads and claims keep
+  forge checks. The receiving `/mcp` streams progress while such a call runs, so
+  T3 Connect's edge, which drops a request idle for about 100 s, keeps it; a
+  peer on an older version sends none, and the drop still cuts its long calls
+  on relay routes. Background settings and scheduled-task reads and claims keep
   their separate 20 s budget. Provider re-checks hold `orchestrator_capabilities`,
   `delegate_task` and `create_threads` for at most one wait piece (50 s) per
   request, however many providers it checks (a role's and its fallback, or one
   per thread). A request that arrives while a provider's check runs waits for
   that check instead of starting another. A slower check finishes in the
   background, and the answer says it is still running.
-- **A forwarded wait is split into calls of at most 50 s**, because the
-  receiving `/mcp` sends nothing while a wait is open and T3 Connect's edge
+- **A forwarded wait is split into calls of at most 50 s**, because a peer on
+  an older version sends nothing while a wait is open and T3 Connect's edge
   drops idle requests after about 100 s. A link's `terminal_write` instead
   watches a command for at most 50 s, after up to 15 s for a shell it opens to
   start, and the agent reads the rest with its cursor.
@@ -155,6 +169,16 @@ project named by `target.projectId` belongs to a different repository. The task
 retains that commit and destination for retries. If the SHA is unavailable,
 the peer refuses the launch without creating a checkout.
 
+A review pinned this way is recorded on the delegating side, but only the peer can tell
+whether its reviewer's first turn was all that happened in its thread. So the peer's
+`t3_thread_wait` reports that turn and what it submitted, and the delegating side decodes the
+verdict against its own subject, taking the turn only from the run its launch started and only
+when the digest of its instruction matches the task sent, since a queued run's message can be
+edited there. The launch passes `reviewHead`, which the peer stores so each turn start checks
+the reviewer's checkout against it, as a local pinned review's does. `PeerMcpClient` sends no
+argument the peer's `t3_thread_launch` does not list, so against a peer too old to report the
+turn the task fails here with an update hint and a review that could not be recorded never starts.
+
 For a delegate pinned with `worktreeCommit`, the launch service waits for the
 configured setup action and the standard checkout installer under one 10-minute
 deadline. The installer writes its PID to `.t3/setup-running` and publishes
@@ -170,6 +194,16 @@ short-lived pairing code _here_ and sends it over the new link to the other envi
 `t3_link_back` tool, which runs `PeerLinks.link` toward this one. The code never passes through
 a client or a log, and one not redeemed, including when the call is interrupted, is revoked. The
 caller of the linking side must hold every scope the code grants, as for `/api/auth/pairing-token`.
+
+A lost answer is not a refusal. When the call may have run there (`classifyPeerFailure` in
+[`PeerFailure`](../../apps/server/src/peer/PeerFailure.ts)), the other side may have spent the
+code and linked back before its answer was lost, so the outcome is read from the code instead:
+revoking it succeeds only while it is unspent, which proves the other side never linked and now
+never can (`not_linked`). A code already spent, or one that cannot be revoked, reports
+`unconfirmed`, and the user checks that machine's Linked environments before linking again, since
+linking back never replaces a link. Only a client whose request sets `acceptsUnconfirmed` gets
+`unconfirmed`: an older client rejects the whole result on a status it does not know, so it gets
+`not_linked`.
 
 The trust anchor is the full-access grant, nothing else
 ([`assertMayLinkBack`](../../apps/server/src/mcp/linkOrigin.ts)). Only a peer link with full access
@@ -281,8 +315,9 @@ fills the witness in from one that has it, and clients prefer that copy.
 A claim is a compare-and-set. A machine takes a free copy for itself, or one
 held by the machine it names in `replaces`: a third machine's copy once the
 holder's own copy agreed, and the holder's own copy once the holder gave that
-occurrence up (recorded it skipped, `unconfirmed`, `ran_elsewhere` or `other_version`) or its
-run of it failed after reaching a chat and nobody stopped it. It hands on only
+occurrence up (recorded it skipped, `unconfirmed`, `ran_elsewhere` or `other_version`,
+or for a resource, usage or capacity refusal after it claimed) or its run of it failed after reaching a
+chat and nobody stopped it. It hands on only
 a copy it holds. Age never frees a claim: a holder still claiming or starting
 its run looks idle to the machines watching it, and only its own copy knows. A
 run cut off before its chat was recorded may have started one, so its failure
@@ -355,6 +390,14 @@ with that check, so its history says the machine found no work. A machine on an
 older version reads only `lastRun`, so it runs an occurrence a newer machine
 ahead of it skipped: an extra run, never a missed one. The skip and its run
 record are one write, since the record is the evidence other machines read.
+
+A machine checks live runs and memory before claiming. Without a run condition it
+also checks usage and capacity then. A condition needs neither a model nor a chat
+seat, so only the holder runs it, even on a full machine. Otherwise a full machine
+could keep reporting capacity refusals for an empty queue. A no-work result
+settles the occurrence. When the check calls for a chat, the holder checks
+memory again and judges usage and capacity. A refusal at that point lets the
+next machine take over.
 
 Clients otherwise read a machine only through their own connection to it. The
 exception is a linked machine's task list, which its owner wants to see while that

@@ -39,6 +39,7 @@ import {
   type ConnectionProfile,
 } from "./catalog.ts";
 import * as Connectivity from "./connectivity.ts";
+import { isProofKeyLost, proofKeyLostError } from "./errors.ts";
 import * as ConnectionCredentialStore from "./credentialStore.ts";
 import * as ConnectionDriver from "./driver.ts";
 import type { RouteCheck } from "./driver.ts";
@@ -1346,6 +1347,65 @@ describe("EnvironmentRegistry", () => {
           replacementCredential.token,
         ]);
         expect(yield* Ref.get(followedSupervisors)).toBe(2);
+      }).pipe(Effect.provide(harness.layer), Effect.scoped);
+    }),
+  );
+
+  it.effect("pairing again reconnects with no lost key left to show from before", () =>
+    Effect.gen(function* () {
+      const fresh = new BearerConnectionCredential({ token: "fresh-token" });
+      const releaseFresh = yield* Deferred.make<void>();
+      let storedCredentials: Ref.Ref<Map<string, ConnectionCredential>> | undefined;
+      const harness = yield* makeHarness(
+        [BEARER_TARGET],
+        [BEARER_PROFILE],
+        [[BEARER_TARGET.connectionId, BEARER_CREDENTIAL]],
+        {
+          beforePrepareRoute: (target) =>
+            target._tag !== "BearerConnectionTarget" || storedCredentials === undefined
+              ? Effect.undefined
+              : Ref.get(storedCredentials).pipe(
+                  Effect.flatMap((current) => {
+                    const stored = current.get(target.connectionId);
+                    return stored?._tag === "BearerConnectionCredential" &&
+                      stored.token === fresh.token
+                      ? Deferred.await(releaseFresh).pipe(Effect.as(undefined))
+                      : Effect.succeed(proofKeyLostError());
+                  }),
+                ),
+        },
+      );
+      storedCredentials = harness.storedCredentials;
+
+      yield* Effect.gen(function* () {
+        const registry = yield* EnvironmentRegistry.EnvironmentRegistry;
+        yield* registry.start;
+        yield* awaitConnectionState(
+          registry,
+          BEARER_TARGET.environmentId,
+          (state) => state.phase === "blocked" && isProofKeyLost(state.lastFailure),
+        );
+
+        yield* registry.register(
+          new BearerConnectionRegistration({
+            target: BEARER_TARGET,
+            profile: BEARER_PROFILE,
+            credential: fresh,
+          }),
+        );
+        const reconnecting = yield* awaitConnectionState(
+          registry,
+          BEARER_TARGET.environmentId,
+          (state) => state.phase === "connecting",
+        );
+        yield* Deferred.succeed(releaseFresh, undefined);
+        yield* awaitConnectionState(
+          registry,
+          BEARER_TARGET.environmentId,
+          (state) => state.phase === "connected",
+        );
+
+        expect(reconnecting.lastFailure).toBeNull();
       }).pipe(Effect.provide(harness.layer), Effect.scoped);
     }),
   );

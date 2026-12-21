@@ -6,6 +6,7 @@ import * as NodePath from "node:path";
 import * as NodeURL from "node:url";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import * as HostProcess from "@t3tools/shared/HostProcess";
+import { resolveSpawnCommand } from "@t3tools/shared/shell";
 import { it as effectIt } from "@effect/vitest";
 import * as Effect from "effect/Effect";
 import { Command } from "effect/cli";
@@ -32,26 +33,26 @@ const syntheticSystemRoot =
   Object.entries(syntheticEnvironment).find(([key]) => key.toUpperCase() === "SYSTEMROOT")?.[1] ??
   "C:\\Windows";
 
-function runPackageRecorder(
-  platform: NodeJS.Platform,
+const runPackageRecorder = Effect.fn("runPackageRecorder")(function* (
   cwd: string,
   entry: string,
   args: ReadonlyArray<string>,
   overrides: NodeJS.ProcessEnv = {},
 ) {
   const npmArgs = ["--offline", "--ignore-scripts", "run", "--silent", entry, "--", ...args];
-  const windows = platform === "win32";
-  return NodeChildProcess.spawnSync(
-    windows ? "cmd.exe" : "npm",
-    windows ? ["/d", "/c", "npm.cmd", ...npmArgs] : npmArgs,
-    {
-      cwd,
-      env: { ...syntheticEnvironment, npm_config_node_options: recorderNodeOptions, ...overrides },
-      encoding: "utf8",
-      timeout: 30_000,
-    },
-  );
-}
+  const env = {
+    ...syntheticEnvironment,
+    npm_config_node_options: recorderNodeOptions,
+    ...overrides,
+  };
+  const launch = yield* resolveSpawnCommand("npm", npmArgs, { cwd, env });
+  return NodeChildProcess.spawnSync(launch.command, launch.args, {
+    cwd,
+    env: { ...env, ...launch.batchEnv },
+    encoding: "utf8",
+    timeout: 30_000,
+  });
+});
 
 describe("replay recorder arguments", () => {
   effectIt.effect(
@@ -166,13 +167,7 @@ describe("replay recorder arguments", () => {
           }
 
           const codex = (args: ReadonlyArray<string>, overrides?: NodeJS.ProcessEnv) =>
-            runPackageRecorder(
-              platform,
-              sandbox,
-              "record:codex-replay",
-              ["--dry-run", ...args],
-              overrides,
-            );
+            runPackageRecorder(sandbox, "record:codex-replay", ["--dry-run", ...args], overrides);
           for (const [name, args, overrides] of [
             ["from-local/fixture.ndjson", [], {}],
             ["from-process.ndjson", [], { T3_CODEX_REPLAY_OUT: "from-process.ndjson" }],
@@ -182,21 +177,19 @@ describe("replay recorder arguments", () => {
               { T3_CODEX_REPLAY_OUT: "from-process.ndjson" },
             ],
           ] as const) {
-            const result = codex(args, overrides);
+            const result = yield* codex(args, overrides);
             expect(result.error).toBeUndefined();
             expect(result.status, result.stderr).toBe(0);
             expect(result.stdout.trim()).toBe(name);
           }
-          const claude = runPackageRecorder(platform, sandbox, "record:claude-replay", [
-            "--dry-run",
-          ]);
+          const claude = yield* runPackageRecorder(sandbox, "record:claude-replay", ["--dry-run"]);
           expect(claude.error).toBeUndefined();
           expect(claude.status, claude.stderr).toBe(0);
           expect(claude.stdout.trim().replaceAll("\\", "/")).toMatch(
             /\/multi_turn\/claude_transcript\.ndjson$/u,
           );
           for (const recorder of ["record:codex-replay", "record:claude-replay"]) {
-            const invalid = runPackageRecorder(platform, sandbox, recorder, [
+            const invalid = yield* runPackageRecorder(sandbox, recorder, [
               "--dry-run",
               "--no-such-argument",
             ]);
@@ -205,8 +198,7 @@ describe("replay recorder arguments", () => {
             expect(invalid.stderr).toContain("Unknown option '--no-such-argument'");
             expect(invalid.stdout).toBe("");
           }
-          const blankPrompt = runPackageRecorder(
-            platform,
+          const blankPrompt = yield* runPackageRecorder(
             sandbox,
             "record:claude-replay",
             ["--dry-run"],

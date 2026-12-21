@@ -53,6 +53,7 @@ export function ThreadDetailsSummary(props: {
     // The pull request opens from its own button, which a toggle button cannot contain.
     <div className="relative">
       <ThreadDetailsControl
+        usageId="summary.toggle"
         size="sm"
         variant="ghost"
         part="row"
@@ -110,6 +111,7 @@ export function ThreadDetailsSummary(props: {
             render={
               // An inline button keeps a small target, so it never takes taps meant for the toggle.
               <InlineButton
+                data-ui-usage="summary.pr"
                 aria-label={t("Open pull request #{number}, {state}: {title}", {
                   number: pr.number,
                   state: prState.label.toLowerCase(),

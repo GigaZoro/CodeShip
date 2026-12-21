@@ -864,7 +864,7 @@ describe("AcpRegistrySupport", () => {
           ChildProcessSpawner.make((command) => {
             if (
               command._tag === "StandardCommand" &&
-              command.command.toLowerCase().includes(toolchain.npmPath.toLowerCase())
+              command.options.env?.FAKE_NPM_LOG === toolchain.logPath
             ) {
               npmEnvironments.push({ ...command.options.env });
             }
@@ -875,6 +875,9 @@ describe("AcpRegistrySupport", () => {
 
       yield* resolver.resolve(settings(), "C:\\workspace", environment).pipe(Effect.ignore);
 
+      expect(yield* fileSystem.readFileString(toolchain.logPath)).toContain(
+        "root --global --prefix",
+      );
       expect(npmEnvironments.length).toBeGreaterThan(0);
       for (const env of npmEnvironments) {
         expect(Object.keys(env).filter((key) => key.toLowerCase() === "npm_config_prefix")).toEqual(

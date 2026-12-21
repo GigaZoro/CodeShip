@@ -6,6 +6,7 @@ import {
   cursorUsageWindowDetails,
   displayLimitWindows,
   formatDuration,
+  currentLimitWindow,
   type LimitAccount,
   type LimitPool,
   type LimitPoolWindow,
@@ -41,10 +42,18 @@ export function limitPoolLabel(pool: LimitPool): string {
 }
 
 export function limitWindowLabel(pool: LimitPool, window: LimitPoolWindow): string {
-  return (
+  const label =
     (pool.driver === "cursor" ? cursorUsageWindowDetails(window.id, pool)?.label : undefined) ??
-    window.label
-  );
+    window.label;
+  const original = pool.windows.find((w) => w.kind === window.kind && w.id === window.id);
+  if (!original || original.members.length === window.members.length) return label;
+  return [
+    label,
+    t("{done} of {total} updated", {
+      done: window.members.length,
+      total: original.members.length,
+    }),
+  ].join(" · ");
 }
 
 /** Remaining quota per provider window, pooled across accounts, for the rail popover. */
@@ -60,7 +69,11 @@ export function UsageLimitsGlance({ accounts }: { readonly accounts: readonly Li
       {pools.map((pool) => {
         const label = limitPoolLabel(pool);
         return (
-          <section key={pool.driver} className="flex min-w-0 flex-col gap-1">
+          <section
+            key={pool.driver}
+            aria-label={label}
+            className="flex min-w-0 flex-wrap items-baseline gap-x-3 gap-y-1"
+          >
             <h3 className="flex min-w-0 items-center gap-1.5 font-medium text-foreground">
               <ProviderInstanceIcon
                 driverKind={pool.driver}
@@ -76,25 +89,32 @@ export function UsageLimitsGlance({ accounts }: { readonly accounts: readonly Li
                 </span>
               ) : null}
             </h3>
-            <dl className="grid grid-cols-[minmax(0,1fr)_auto_auto] gap-x-3 gap-y-0.5 ps-5.5">
+            <dl className="grid min-w-0 flex-auto grid-cols-[minmax(0,1fr)_auto_auto] gap-x-2 gap-y-0.5">
               {displayLimitWindows(pool).map((window) => {
-                const nextReset = window.resets.find((reset) => reset.at > now);
+                const current = currentLimitWindow(window, now);
+                const nextReset = current?.resets[0];
                 return (
                   <Fragment key={`${window.kind}:${window.id}`}>
-                    <dt className="truncate text-muted-foreground">
-                      {limitWindowLabel(pool, window)}
+                    <dt className="wrap-anywhere text-muted-foreground">
+                      {limitWindowLabel(pool, current ?? window)}
                     </dt>
                     <dd
                       className={cn(
                         "text-end font-medium tabular-nums",
-                        toneTextClassName[limitTone(window.remainingPercent)],
+                        current
+                          ? toneTextClassName[limitTone(current.remainingPercent)]
+                          : "col-span-2 text-muted-foreground",
                       )}
                     >
-                      {t("{percent}% left", { percent: window.remainingPercent })}
+                      {current
+                        ? t("{percent}% left", { percent: current.remainingPercent })
+                        : t("Awaiting update")}
                     </dd>
-                    <dd className="text-end text-muted-foreground tabular-nums">
-                      {nextReset ? <LimitCountdown at={nextReset.at} /> : null}
-                    </dd>
+                    {current ? (
+                      <dd className="text-end text-muted-foreground tabular-nums">
+                        {nextReset ? <LimitCountdown at={nextReset.at} /> : null}
+                      </dd>
+                    ) : null}
                   </Fragment>
                 );
               })}
@@ -106,7 +126,7 @@ export function UsageLimitsGlance({ accounts }: { readonly accounts: readonly Li
   );
 }
 
-function LimitCountdown({ at }: { readonly at: number }) {
+export function LimitCountdown({ at }: { readonly at: number }) {
   const now = useUsageLimitNow();
   if (at <= now) return null;
   const duration = formatDuration(at - now);

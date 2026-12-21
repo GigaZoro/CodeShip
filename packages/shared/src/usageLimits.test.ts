@@ -15,6 +15,7 @@ import { describe, expect, it } from "vite-plus/test";
 import {
   type LimitAccount,
   accountFailoverStatus,
+  hasUsableApiCredit,
   displayLimitWindows,
   cursorUsageWindowDetails,
   describeAccountFailover,
@@ -25,6 +26,7 @@ import {
   collectLimitAccounts,
   limitAccountWorkspaces,
   collectExternalUsageLinks,
+  collectLimitNoticeDetails,
   collectLimitPools,
   findLimitAccountWindow,
   elapsedShare,
@@ -33,10 +35,9 @@ import {
   DEFAULT_SOFT_DRAIN_5H_PERCENT,
   DEFAULT_SOFT_DRAIN_WEEKLY_PERCENT,
   accountHeadroomPercent,
-  compareAccountsByHeadroom,
   exhaustedUsageWindow,
-  hasLiveUsageWindows,
   planCapacityExpiresBeforeApiCredit,
+  shouldUseClaudeApiCredits,
   softDrainingUsageWindow,
   paceOf,
   paceRemainingPercent,
@@ -53,7 +54,8 @@ import {
 } from "./usageLimits.ts";
 import { collectLimitNotices } from "./usageLimitsCopy.ts";
 
-const now = Date.parse("2026-09-03T12:00:00.000Z");
+const nowIso = "2026-09-03T12:00:00.000Z";
+const now = Date.parse(nowIso);
 
 const window = {
   id: "five_hour",
@@ -104,6 +106,85 @@ describe("new thread model fallback", () => {
     providers: [limited, available],
     now,
   };
+  it.each(["gemini-api-key", "agent-platform"] as const)(
+    "never chooses a %s fallback, even if the previous login had included capacity",
+    (type) => {
+      const gemini = { instanceId: ProviderInstanceId.make("antigravity"), model: "gemini-4-neon" };
+      const account = provider({
+        instanceId: gemini.instanceId,
+        driver: ProviderDriverKind.make("antigravity"),
+        models: listing(gemini.model),
+        auth: { status: "authenticated", type, funding: "included" },
+      });
+      const candidate = { ...defaults, fallbackSelection: gemini, providers: [limited, account] };
+      expect(resolveNewThreadModelSelection(candidate).selection).toEqual(selection);
+      const changedLogin = {
+        ...defaults,
+        defaultSelection: gemini,
+        fallbackSelection: selection,
+        providers: [account, { ...limited, usageLimits: undefined }],
+      };
+      expect(resolveNewThreadModelSelection(changedLogin)).toEqual({
+        selection,
+        fallback: { provider: account, resetsAt: null },
+      });
+      expect(
+        resolveNewThreadModelSelection({ ...changedLogin, explicitSelection: gemini }),
+      ).toEqual({
+        selection: gemini,
+        fallback: null,
+      });
+      const peer = { ...account, instanceId: ProviderInstanceId.make("gemini_peer") };
+      expect(
+        resolveNewThreadModelSelection({
+          ...candidate,
+          providers: [limited, { ...account, enabled: false }, peer],
+        }).selection,
+      ).toEqual(selection);
+      const included = { ...peer, auth: { ...peer.auth, type: "oauth-personal" } };
+      expect(
+        resolveNewThreadModelSelection({ ...candidate, providers: [limited, account, included] })
+          .selection,
+      ).toEqual({ ...gemini, instanceId: included.instanceId });
+    },
+  );
+  it("does not move a new thread to a Claude fallback with paid extra usage only", () => {
+    const paid = {
+      ...available,
+      usageLimits: {
+        ...limited.usageLimits!,
+        credits: { unlimited: false, balance: "50", currency: "USD" },
+      },
+    };
+    expect(
+      resolveNewThreadModelSelection({ ...defaults, providers: [limited, paid] }).selection,
+    ).toEqual(selection);
+  });
+  it("moves off a Claude default with paid extra usage and no reset window, preserving an explicit pin", () => {
+    const paid = {
+      ...available,
+      usageLimits: {
+        checkedAt: available.checkedAt,
+        usageAllowed: false,
+        windows: [],
+        credits: { unlimited: true },
+      },
+    };
+    const input = {
+      defaultSelection: fallback,
+      fallbackSelection: selection,
+      providers: [paid, { ...limited, usageLimits: undefined }],
+      now,
+    };
+    expect(resolveNewThreadModelSelection(input)).toEqual({
+      selection,
+      fallback: { provider: paid, resetsAt: null },
+    });
+    expect(resolveNewThreadModelSelection({ ...input, explicitSelection: fallback })).toEqual({
+      selection: fallback,
+      fallback: null,
+    });
+  });
   it.each(["available", "exhausted"] as const)(
     "never uses pay-per-use as failover for a limited plan default when API credit is %s, while keeping an explicit pay-per-use default until exhausted",
     (balanceState) => {
@@ -127,6 +208,7 @@ describe("new thread model fallback", () => {
           unpricedUsage: false,
           cycleStart: "2026-09-01T00:00:00.000Z",
           cycleEnd: "2026-12-01T00:00:00.000Z",
+          billingConfirmedUntil: "2026-12-01T00:00:00.000Z",
           estimatedRemainingUsd: 48,
           balanceState,
           checkedAt: "2026-09-03T11:00:00.000Z",
@@ -951,6 +1033,130 @@ describe("pools", () => {
       expect(collectLimitPools(accounts, now)[0]?.windows[0]?.remainingPercent).toBe(65);
     },
   );
+
+  describe("weekly mirrors", () => {
+    const report = (index: number, left: number, stream: boolean) => {
+      const resetsAt = `2026-09-0${4 + index}T12:00:00.000Z`;
+      const meter = { ...weekly, resetsAt, usedPercent: 100 - left };
+      return provider({
+        driver: claude,
+        instanceId: ProviderInstanceId.make(`${stream ? "stream" : "browser"}-${index}`),
+        auth: stream
+          ? { status: "authenticated", profileId: `oauth-token:000000000000000${index}` }
+          : { status: "authenticated", email: `user${index}@example.com` },
+        usageLimits: stream
+          ? { checkedAt, streamOnly: true, windows: [{ ...meter, observedAt: checkedAt }] }
+          : {
+              checkedAt: "2026-09-03T11:30:00.000Z",
+              accountKey: `member-${index}`,
+              windows: [meter, { ...meter, id: "seven_day_fable", usedPercent: 4 }],
+              resetCredits: { availableCount: 1 },
+            },
+      });
+    };
+    const streams = [0, 10, 35, 58, 32].map((left, i) => report(i, left, true));
+    const full = [0, 10, 35, 57].map((left, i) => report(i, left, false));
+    full.push(report(5, 98, false));
+    const pool = (first: ServerProvider[], second: ServerProvider[], phase = "connected") => {
+      const presentations = new Map([
+        [
+          EnvironmentId.make("a"),
+          { ...laptop, connection: { phase }, serverConfig: { providers: first } },
+        ],
+        [EnvironmentId.make("b"), { ...laptop, serverConfig: { providers: second } }],
+      ]);
+      const accounts = collectLimitAccounts(presentations);
+      expect(accounts).toHaveLength(first.length + second.length);
+      expect(collectLimitPools(accounts, now, true)[0]?.accounts).toHaveLength(accounts.length);
+      return collectLimitPools(accounts, now)[0]!;
+    };
+    it("keeps grouping after session expiry and never hides a live session", () => {
+      const withSession = (resetsAt: string) =>
+        streams.map((p) => ({
+          ...p,
+          usageLimits: {
+            ...p.usageLimits!,
+            windows: [...p.usageLimits!.windows, { ...window, resetsAt }],
+          },
+        }));
+      expect(pool(withSession("2026-09-03T11:55:00Z"), full).accounts).toHaveLength(6);
+      expect(
+        pool(withSession("2026-09-03T12:55:00Z"), full).windows.find((w) => w.kind === "session")
+          ?.members,
+      ).toHaveLength(5);
+    });
+    it("compares resets at the precision of the token reports", () => {
+      const shifted = (seconds: string) =>
+        full.map((p) => ({
+          ...p,
+          usageLimits: {
+            ...p.usageLimits!,
+            windows: p.usageLimits!.windows.map((w) => ({
+              ...w,
+              resetsAt: w.resetsAt?.replace("00.000Z", seconds),
+            })),
+          },
+        }));
+      expect(pool(streams, shifted("00.578Z")).accounts).toHaveLength(6);
+      expect(pool(streams, shifted("01.000Z")).accounts).toHaveLength(10);
+    });
+    it("counts four pairs once without linking logins or reset targets", () => {
+      for (const result of [pool(streams, full), pool(full, streams)]) {
+        expect(result.accounts).toHaveLength(6);
+        expect(result.windows.find((w) => w.id === "seven_day")?.remainingPercent).toBe(39);
+        expect(result.windows.find((w) => w.id === "seven_day_fable")?.members).toHaveLength(5);
+        expect(
+          result.accounts.filter((a) => a.limits.resetCredits).map((a) => a.redeem?.input),
+        ).toEqual(full.map(({ instanceId }) => ({ instanceId })));
+      }
+      // Neither an isolated coincidence nor an ambiguous reset establishes a mirror.
+      expect(pool(streams.slice(0, 1), full.slice(0, 1)).accounts).toHaveLength(2);
+      const collision = {
+        ...report(2, 35, false),
+        instanceId: ProviderInstanceId.make("other"),
+        usageLimits: { ...full[2]!.usageLimits!, accountKey: "different" },
+      };
+      expect(pool(streams, [...full, collision]).accounts).toHaveLength(8);
+      expect(pool([...streams, ...full], []).accounts).toHaveLength(10);
+      expect(pool(streams, [report(0, 30, false), ...full.slice(1)]).accounts).toHaveLength(7);
+      expect(pool(streams, [report(0, 1, false), ...full.slice(1)]).accounts).toHaveLength(7);
+      expect(pool([report(0, 1, true), ...streams.slice(1)], full).accounts).toHaveLength(7);
+      expect(pool(streams, full, "disconnected").accounts).toHaveLength(10);
+      const old = streams.map((stream) => ({
+        ...stream,
+        usageLimits: {
+          ...stream.usageLimits!,
+          windows: stream.usageLimits!.windows.map((meter) => ({
+            ...meter,
+            observedAt: "2026-08-25T12:00:00.000Z",
+          })),
+        },
+      }));
+      expect(pool(old, full).accounts).toHaveLength(10);
+      // The same setup logins also exist on a sleeping laptop. Its older cached
+      // readings neither count a second time nor invalidate the connected sources.
+      const withLaptop = collectLimitAccounts(
+        new Map([
+          [
+            EnvironmentId.make("laptop"),
+            {
+              ...laptop,
+              connection: { phase: "disconnected" },
+              serverConfig: {
+                providers: old.map((p) => ({
+                  ...p,
+                  usageLimits: { ...p.usageLimits!, checkedAt: "2026-08-25T12:00:00.000Z" },
+                })),
+              },
+            },
+          ],
+          [EnvironmentId.make("a"), { ...laptop, serverConfig: { providers: streams } }],
+          [EnvironmentId.make("b"), { ...laptop, serverConfig: { providers: full } }],
+        ]),
+      );
+      expect(collectLimitPools(withLaptop, now)[0]?.accounts).toHaveLength(6);
+    });
+  });
 
   it("counts one Claude setup token once when only older machines report an account ID", () => {
     const profileId = "oauth-token:0123456789abcdef";
@@ -2286,6 +2492,20 @@ describe("pooled account columns", () => {
       row.columns.map((member) => (member.window ? member.account.key : null)),
     );
 
+  it("recalculates the live allowance after each account reset without changing the last reports", () => {
+    const old = account("old", [{ ...window, usedPercent: 100, resetsAt: nowIso }]);
+    const live = account("live", [{ ...window, usedPercent: 20 }]);
+    const pools = collectLimitPools([old, live], now - 1);
+    expect(tightestLimitWindow(pools, now - 1)?.window.remainingPercent).toBe(40);
+    const current = tightestLimitWindow(pools, now)?.window;
+    expect(current?.remainingPercent).toBe(80);
+    expect(current?.resets.map((reset) => reset.member.account.key)).toEqual(["live"]);
+    expect(current?.remainingShares).toEqual([{ account: live, percent: 80 }]);
+    expect(tightestLimitWindow(pools, Date.parse(window.resetsAt))).toBeNull();
+    expect(pools[0]?.windows[0]?.members).toHaveLength(2);
+    expect(pools[0]?.windows[0]?.remainingPercent).toBe(40);
+  });
+
   it("names one account's own reset, and for several the next reset that hands quota back", () => {
     const solo = account("solo", [window]);
     const [alone] = collectLimitPools([solo], now)[0]!.windows;
@@ -3273,6 +3493,34 @@ describe("external usage settings", () => {
     expect(collectLimitNotices(hub())).toEqual(["Kimi hub: No accounts reported."]);
   });
 
+  it("keeps each signed-out limit notice tied to its exact environment and provider", () => {
+    const message = "Sign in from /example/provider";
+    const offline = provider({
+      auth: { status: "unauthenticated" },
+      usageLimits: {
+        checkedAt: "2026-09-03T11:00:00.000Z",
+        windows: [],
+        unavailable: { reason: "probeFailed", message },
+      },
+    });
+    const ids = [EnvironmentId.make("a"), EnvironmentId.make("b")];
+    const presentations = new Map(
+      ids.map((id) => [
+        id,
+        { entry: { target: { label: "Host" } }, serverConfig: { providers: [offline] } },
+      ]),
+    );
+    expect(collectLimitNoticeDetails(presentations)).toMatchObject(
+      ids.map((environmentId) => ({
+        environmentId,
+        provider: offline,
+        subject: "Host · codex",
+        diagnostic: message,
+      })),
+    );
+    expect(collectLimitNotices(presentations)).toEqual([`Host · codex: ${message}`]);
+  });
+
   it("shows the reason an account's limits are unsupported, but not a bare unsupported", () => {
     const unsupported = (message?: string) =>
       provider({
@@ -3420,6 +3668,7 @@ describe("accountFailoverStatus", () => {
         unpricedUsage: false,
         cycleStart: "2026-09-01T00:00:00.000Z",
         cycleEnd,
+        billingConfirmedUntil: cycleEnd,
         estimatedRemainingUsd: 48,
         balanceState: "available",
         checkedAt: "2026-09-03T11:00:00.000Z",
@@ -3463,6 +3712,87 @@ describe("accountFailoverStatus", () => {
             : {}),
           ...("until" in result ? { until: result.until } : {}),
         };
+
+  it("shows a final-day plan as the next switch after a limited account", () => {
+    const expiring = account("soon", {
+      usageLimits: {
+        checkedAt: "2026-09-03T11:00:00.000Z",
+        windows: [
+          { ...window, id: "week", kind: "weekly", windowDurationMins: 10080, usedPercent: 95 },
+        ],
+      },
+    });
+    const spent = account("spent", { usageLimits: limitedUntil(window.resetsAt) });
+    expect(ids(status([spent, account("later"), expiring]))).toMatchObject({
+      kind: "switched",
+      active: "soon",
+      limited: ["spent"],
+    });
+    expect(ids(status([account("later"), expiring]))).toEqual({ kind: "ready", active: "soon" });
+    expect(ids(status([account("later"), spent, expiring]))).toMatchObject({
+      kind: "switched",
+      active: "soon",
+      limited: ["spent"],
+    });
+    expect(
+      ids(status([account("unread", { usageLimits: undefined }), account("healthy")])),
+    ).toEqual({
+      kind: "ready",
+      active: "healthy",
+    });
+  });
+
+  it.each([true, false])(
+    "never displays Claude extra usage as a ready plan (reset known %s)",
+    (known) => {
+      const primary = resettingPlan("primary", window.resetsAt);
+      const backup = resettingPlan("backup", window.resetsAt);
+      const exhausted = {
+        ...primary,
+        usageLimits: {
+          checkedAt: primary.checkedAt,
+          usageAllowed: false,
+          windows: known ? [{ ...window, usedPercent: 100 }] : [],
+          credits: { unlimited: true },
+        },
+      };
+      expect(ids(status([exhausted, backup]))).toEqual({
+        kind: "switched",
+        active: "backup",
+        limited: ["primary"],
+        until: known ? window.resetsAt : null,
+      });
+    },
+  );
+
+  it("requires positive local billing evidence even if a legacy snapshot says available", () => {
+    const api = apiAccount("api", "2026-09-30T00:00:00.000Z");
+    const { billingConfirmedUntil: _old, ...unconfirmed } = api.payPerUse!;
+    const plan = resettingPlan("plan", "2026-10-01T00:00:00.000Z");
+    const provider = { ...plan, payPerUse: unconfirmed };
+    expect(hasUsableApiCredit(provider, now)).toBe(false);
+    expect(shouldUseClaudeApiCredits(provider, now, null, true)).toBe(false);
+    expect(
+      hasUsableApiCredit(
+        { ...plan, payPerUse: { ...unconfirmed, billingConfirmedUntil: unconfirmed.cycleEnd } },
+        now,
+      ),
+    ).toBe(true);
+  });
+
+  it("uses the earlier verified expiration to choose between credit and plan capacity", () => {
+    const plan = resettingPlan("plan", "2026-09-15T00:00:00.000Z");
+    const grant = apiAccount("api", "2026-09-30T00:00:00.000Z").payPerUse!;
+    expect(shouldUseClaudeApiCredits({ ...plan, payPerUse: grant }, now)).toBe(false);
+    const credit = { ...grant, billingConfirmedUntil: "2026-09-10T00:00:00.000Z" };
+    expect(shouldUseClaudeApiCredits({ ...plan, payPerUse: credit }, now)).toBe(true);
+    expect(
+      shouldUseClaudeApiCredits(
+        { ...plan, payPerUse: credit },
+        Date.parse(credit.billingConfirmedUntil),
+      ),
+    ).toBe(false);
+  });
 
   it("never reports a pay-per-use account as a switching target", () => {
     const driver = ProviderDriverKind.make("claudeAgent");
@@ -3532,10 +3862,10 @@ describe("accountFailoverStatus", () => {
       { kind: "ready", active: "b" },
     ],
     [
-      "a window past its reset no longer limits",
+      "a window past its reset no longer limits but an account with a live reading goes first",
       [account("a", { usageLimits: limitedUntil("2026-09-03T11:30:00.000Z") }), account("b")],
       {},
-      { kind: "ready", active: "a" },
+      { kind: "ready", active: "b" },
     ],
     [
       "a limited first account sends threads to the next one",
@@ -3559,12 +3889,12 @@ describe("accountFailoverStatus", () => {
       { kind: "switched", active: "b", limited: ["a"], until: "2026-09-03T16:00:00.000Z" },
     ],
     [
-      "an unknown reset past its hold no longer limits",
+      "an unknown reset past its hold no longer limits when neither account has a live reading",
       [
         account("a", {
           usageLimits: { ...limitedUntil(undefined), checkedAt: "2026-09-03T06:00:00.000Z" },
         }),
-        account("b"),
+        account("b", { usageLimits: undefined }),
       ],
       {},
       { kind: "ready", active: "a" },
@@ -3600,7 +3930,7 @@ describe("accountFailoverStatus", () => {
           driver: ProviderDriverKind.make("claudeAgent"),
           providers: [
             claude("a", limitedUntil("2026-09-05T00:00:00.000Z", "seven_day_opus")),
-            claude("b"),
+            claude("b", limitedUntil("2026-09-05T00:00:00.000Z", "seven_day_sonnet")),
           ],
           settings: { failoverLimitedThreads: true, providerInstanceFailoverOrder: [] },
           now,
@@ -3875,13 +4205,17 @@ describe("accountHeadroomPercent", () => {
     expect(remaining(11)).toBe(28);
     expect(remaining(60)).toBe(28);
     expect(remaining(120)).toBeLessThan(28);
-    expect(remaining(180)).toBeLessThan(remaining(120));
+    expect(remaining(180)).toBeLessThan(remaining(120)!);
     expect(remaining(180)).toBeGreaterThan(0);
   });
 
-  it("returns 100 when no live applicable windows are reported", () => {
-    expect(accountHeadroomPercent(undefined, now, "gpt-5.4")).toBe(100);
-    expect(accountHeadroomPercent(provider({}), now, "gpt-5.4")).toBe(100);
+  it("distinguishes unknown headroom from an observed unused allowance", () => {
+    const unused = provider({
+      usageLimits: { checkedAt, windows: [{ ...weeklyWindow, usedPercent: 0 }] },
+    });
+    expect(accountHeadroomPercent(unused, now, "gpt-5.4")).toBe(100);
+    expect(accountHeadroomPercent(undefined, now, "gpt-5.4")).toBeNull();
+    expect(accountHeadroomPercent(provider({}), now, "gpt-5.4")).toBeNull();
     expect(
       accountHeadroomPercent(
         provider({
@@ -3896,7 +4230,19 @@ describe("accountHeadroomPercent", () => {
         now,
         "gpt-5.4",
       ),
-    ).toBe(100);
+    ).toBeNull();
+  });
+
+  it("returns unknown headroom when only a different model has a reading", () => {
+    const opus = provider({
+      driver: ProviderDriverKind.make("claudeAgent"),
+      usageLimits: {
+        checkedAt,
+        windows: [{ ...weeklyWindow, id: "seven_day_opus", usedPercent: 30 }],
+      },
+    });
+    expect(accountHeadroomPercent(opus, now, "claude-sonnet-4-6")).toBeNull();
+    expect(accountHeadroomPercent(opus, now, "claude-opus-4-6")).toBe(70);
   });
 
   it("does not let a skewed Cursor pool hide the usable pool", () => {
@@ -3992,7 +4338,7 @@ describe("accountHeadroomPercent", () => {
     });
     expect(exhaustedUsageWindow(expired, now, "gpt-5.4")).toBeUndefined();
     expect(softDrainingUsageWindow(expired, now, "gpt-5.4")).toBeUndefined();
-    expect(accountHeadroomPercent(expired, now, "gpt-5.4")).toBe(100);
+    expect(accountHeadroomPercent(expired, now, "gpt-5.4")).toBeNull();
   });
 
   it("ignores stale 100% readings predating accountReadAt when usageAllowed is true", () => {
@@ -4033,155 +4379,16 @@ describe("accountHeadroomPercent", () => {
         ],
       },
     });
-    expect(accountHeadroomPercent(onlyStaleExhausted, now, "gpt-5.4")).toBe(100);
+    expect(accountHeadroomPercent(onlyStaleExhausted, now, "gpt-5.4")).toBeNull();
   });
 });
 
-describe("compareAccountsByHeadroom", () => {
-  const checkedAt = "2026-09-03T11:00:00.000Z";
-  const makeAccount = (
-    id: string,
-    opts: {
-      readonly sessionUsed: number;
-      readonly weeklyUsed?: number;
-      readonly weeklyResetsAt?: string;
-    },
-  ) =>
-    provider({
-      instanceId: ProviderInstanceId.make(id),
-      usageLimits: {
-        checkedAt,
-        windows: [
-          {
-            id: "five_hour",
-            kind: "session",
-            label: "Session",
-            usedPercent: opts.sessionUsed,
-            windowDurationMins: 300,
-            resetsAt: "2026-09-03T14:00:00.000Z",
-          },
-          ...(opts.weeklyUsed === undefined
-            ? []
-            : [
-                {
-                  id: "seven_day",
-                  kind: "weekly" as const,
-                  label: "Weekly",
-                  usedPercent: opts.weeklyUsed,
-                  windowDurationMins: 10_080,
-                  resetsAt: opts.weeklyResetsAt ?? "2026-09-08T12:00:00.000Z",
-                },
-              ]),
-        ],
-      },
-    });
-
-  it("strictly prefers non-soft-draining accounts over soft-draining accounts", () => {
-    const healthyBusy = {
-      provider: makeAccount("healthy", { sessionUsed: 85 }),
-      activeRuns: 10,
-      model: "gpt-5.4",
-    };
-    const drainingIdle = {
-      provider: makeAccount("draining", { sessionUsed: 88 }),
-      activeRuns: 0,
-      model: "gpt-5.4",
-    };
-    expect(compareAccountsByHeadroom(healthyBusy, drainingIdle, now)).toBeLessThan(0);
-    expect(compareAccountsByHeadroom(drainingIdle, healthyBusy, now)).toBeGreaterThan(0);
-  });
-
-  it("prefers higher effective headroom and penalizes active concurrent runs by 6 per run", () => {
-    // Account A: 80% headroom - 3 * 6 = 62 effective
-    // Account B: 70% headroom - 0 * 6 = 70 effective -> B wins
-    const busyA = {
-      provider: makeAccount("a", { sessionUsed: 20 }),
-      activeRuns: 3,
-      model: "gpt-5.4",
-    };
-    const idleB = {
-      provider: makeAccount("b", { sessionUsed: 30 }),
-      activeRuns: 0,
-      model: "gpt-5.4",
-    };
-    expect(compareAccountsByHeadroom(busyA, idleB, now)).toBeGreaterThan(0);
-    expect(compareAccountsByHeadroom(idleB, busyA, now)).toBeLessThan(0);
-  });
-
-  it("breaks effective-headroom ties by soonest weekly reset", () => {
-    const sooner = {
-      provider: makeAccount("sooner", {
-        sessionUsed: 40,
-        weeklyUsed: 40,
-        weeklyResetsAt: "2026-09-05T12:00:00.000Z",
-      }),
-      activeRuns: 1,
-      model: "gpt-5.4",
-    };
-    const later = {
-      provider: makeAccount("later", {
-        sessionUsed: 40,
-        weeklyUsed: 40,
-        weeklyResetsAt: "2026-09-09T12:00:00.000Z",
-      }),
-      activeRuns: 1,
-      model: "gpt-5.4",
-    };
-    const noReset = {
-      provider: makeAccount("no-reset", { sessionUsed: 40 }),
-      activeRuns: 1,
-      model: "gpt-5.4",
-    };
-    expect(compareAccountsByHeadroom(sooner, later, now)).toBeLessThan(0);
-    expect(compareAccountsByHeadroom(later, sooner, now)).toBeGreaterThan(0);
-    expect(compareAccountsByHeadroom(later, noReset, now)).toBeLessThan(0);
-    expect(compareAccountsByHeadroom(noReset, noReset, now)).toBe(0);
-  });
-
-  it("spreads accounts in expected priority order when sorting a fleet", () => {
-    const fleet = [
-      { provider: makeAccount("draining", { sessionUsed: 90 }), activeRuns: 0, model: "gpt-5.4" },
-      {
-        provider: makeAccount("busy-high", {
-          sessionUsed: 20,
-          weeklyUsed: 20,
-          weeklyResetsAt: "2026-09-09T12:00:00.000Z",
-        }),
-        activeRuns: 4, // 80 - 24 = 56
-        model: "gpt-5.4",
-      },
-      {
-        provider: makeAccount("tie-later", {
-          sessionUsed: 30,
-          weeklyUsed: 30,
-          weeklyResetsAt: "2026-09-08T12:00:00.000Z",
-        }),
-        activeRuns: 0, // 70
-        model: "gpt-5.4",
-      },
-      {
-        provider: makeAccount("tie-sooner", {
-          sessionUsed: 30,
-          weeklyUsed: 30,
-          weeklyResetsAt: "2026-09-04T12:00:00.000Z",
-        }),
-        activeRuns: 0, // 70, resets sooner
-        model: "gpt-5.4",
-      },
-    ];
-    const sorted = fleet
-      .toSorted((a, b) => compareAccountsByHeadroom(a, b, now))
-      .map((entry) => entry.provider.instanceId);
-    expect(sorted).toEqual(["tie-sooner", "tie-later", "busy-high", "draining"]);
-  });
-});
-
-describe("hasLiveUsageWindows", () => {
+describe("accountHeadroomPercent applicability", () => {
   const checkedAt = "2026-09-03T11:55:00.000Z";
 
   it("counts only usable observations when ranking an account as known healthy", () => {
     const canRank = (observedAt: string) =>
-      hasLiveUsageWindows(
+      accountHeadroomPercent(
         provider({
           usageLimits: {
             checkedAt,
@@ -4199,23 +4406,23 @@ describe("hasLiveUsageWindows", () => {
         }),
         now,
       );
-    expect(canRank("2026-09-03T12:02:00.000Z")).toBe(true);
-    expect(canRank("2026-09-03T12:02:00.001Z")).toBe(false);
-    expect(canRank("2026-09-03T11:49:59.999Z")).toBe(false);
+    expect(canRank("2026-09-03T12:02:00.000Z")).toBe(20);
+    expect(canRank("2026-09-03T12:02:00.001Z")).toBeNull();
+    expect(canRank("2026-09-03T11:49:59.999Z")).toBeNull();
   });
 
-  it("returns false for undefined, missing limits, empty, expired, or non-rate windows", () => {
-    expect(hasLiveUsageWindows(undefined, now, "claude-opus-5-5")).toBe(false);
-    expect(hasLiveUsageWindows(provider({}), now, "claude-opus-5-5")).toBe(false);
+  it("returns null for undefined, missing limits, empty, expired, or non-rate windows", () => {
+    expect(accountHeadroomPercent(undefined, now, "claude-opus-5-5")).toBeNull();
+    expect(accountHeadroomPercent(provider({}), now, "claude-opus-5-5")).toBeNull();
     expect(
-      hasLiveUsageWindows(
+      accountHeadroomPercent(
         provider({ usageLimits: { checkedAt, windows: [] } }),
         now,
         "claude-opus-5-5",
       ),
-    ).toBe(false);
+    ).toBeNull();
     expect(
-      hasLiveUsageWindows(
+      accountHeadroomPercent(
         provider({
           driver: ProviderDriverKind.make("claudeAgent"),
           usageLimits: {
@@ -4241,9 +4448,9 @@ describe("hasLiveUsageWindows", () => {
         now,
         "claude-opus-5-5",
       ),
-    ).toBe(false);
+    ).toBeNull();
     expect(
-      hasLiveUsageWindows(
+      accountHeadroomPercent(
         provider({
           driver: ProviderDriverKind.make("antigravity"),
           usageLimits: {
@@ -4262,7 +4469,7 @@ describe("hasLiveUsageWindows", () => {
         now,
         "gemini-4-neon",
       ),
-    ).toBe(false);
+    ).toBeNull();
   });
 
   it("respects model scope when model is provided and matches any live window when omitted", () => {
@@ -4281,9 +4488,9 @@ describe("hasLiveUsageWindows", () => {
         ],
       },
     });
-    expect(hasLiveUsageWindows(fableOnly, now)).toBe(true);
-    expect(hasLiveUsageWindows(fableOnly, now, "claude-fable-5-1")).toBe(true);
-    expect(hasLiveUsageWindows(fableOnly, now, "claude-opus-5-5")).toBe(false);
+    expect(accountHeadroomPercent(fableOnly, now)).toBe(70);
+    expect(accountHeadroomPercent(fableOnly, now, "claude-fable-5-1")).toBe(70);
+    expect(accountHeadroomPercent(fableOnly, now, "claude-opus-5-5")).toBeNull();
   });
 });
 

@@ -22,6 +22,7 @@ import { cn } from "../../lib/cn";
 import type { ConnectedEnvironmentSummary } from "../../state/remote-runtime-types";
 import { serverEnvironment } from "../../state/server";
 import { environmentPresentations } from "../../state/presentation";
+import { usePairAgain, usePairingAgain } from "../../state/proofKeyRecovery";
 import { ConnectionDiagnosisDetails, useConnectionDiagnosis } from "./ConnectionDiagnosisDetails";
 import { ConnectionFormField } from "./ConnectionFormField";
 import { ConnectionStatusDot } from "./ConnectionStatusDot";
@@ -68,6 +69,8 @@ export function ConnectionEnvironmentRow(props: {
     props.environment.environmentId,
     presentation,
   );
+  const pairAgain = usePairAgain();
+  const pairing = usePairingAgain(props.environment.environmentId);
   const enabled = props.environment.isEnabled && !unsupported;
   const statusLabel = connectionStatusLabel(props.environment);
   const statusTraceId = enabled ? props.environment.connectionErrorTraceId : null;
@@ -218,6 +221,14 @@ export function ConnectionEnvironmentRow(props: {
             <ConnectionDiagnosisDetails
               hostLabel={props.environment.environmentLabel}
               diagnosis={diagnosis}
+              pairAgain={
+                presentation?.needsPairing === true
+                  ? {
+                      pairing,
+                      onPairAgain: () => void pairAgain(props.environment.environmentId),
+                    }
+                  : null
+              }
             />
           ) : null}
           {props.environment.isRelayManaged ? (

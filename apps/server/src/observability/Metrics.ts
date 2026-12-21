@@ -21,6 +21,11 @@ export const orchestrationCommandsTotal = Metric.counter("t3_orchestration_comma
   incremental: true,
 });
 
+export const unrecordedReviewsTotal = Metric.counter("t3_unrecorded_reviews_total", {
+  description: "Pinned reviews that ended without a verifiable turn, by reason.",
+  incremental: true,
+});
+
 export const orchestrationCommandDuration = Metric.timer("t3_orchestration_command_duration", {
   description: "Orchestration command handling duration, excluding thread dispatch lock wait.",
 });

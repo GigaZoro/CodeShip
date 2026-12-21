@@ -18,11 +18,26 @@ const INITIAL_STATE: CommandPaletteUiState = {
 export const useCommandPaletteStore = create<CommandPaletteUiState>(() => INITIAL_STATE);
 
 let returnFocus: { element: HTMLElement | null; href: string; focusRequest: number } | null = null;
+let pendingCloseAction: (() => void) | null = null;
+
+/** Runs once at the palette's focus restoration milestone, after its focus trap closes. */
+export function queueAfterCommandPaletteClose(action: () => void): void {
+  pendingCloseAction = action;
+}
+
+export function runPendingCommandPaletteAction(): boolean {
+  if (pendingCloseAction === null) return false;
+  const action = pendingCloseAction;
+  pendingCloseAction = null;
+  window.requestAnimationFrame(action);
+  return true;
+}
 
 export function dispatchCommandPalette(action: CommandPaletteUiAction): void {
   const state = useCommandPaletteStore.getState();
   const next = reduceCommandPaletteUiState(state, action);
   if (!state.open && next.open) {
+    pendingCloseAction = null;
     // The workspace turns inert before the popup mounts, which blurs the opener.
     returnFocus = {
       element: document.activeElement instanceof HTMLElement ? document.activeElement : null,

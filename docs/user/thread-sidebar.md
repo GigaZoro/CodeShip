@@ -115,10 +115,11 @@ they started, including scheduled runs. Persistent problems appear under
 
 The longest wait comes first, and each row shows how long it has waited and what the thread asks. Approve or decline an
 approval, pick an answer to a question that offers choices, or settle a failed run, right in the
-box; select a row to open its thread. When the chat is too narrow for the Details column, on pages
-other than a thread, and on mobile, they appear at the top of the thread list, below scheduled
-task rows. On mobile, an approval's row offers allow and decline, and a question's row its
-choices, right in the list.
+box; select a row to open its thread. When the chat is too narrow for the Details column, and on
+pages other than a thread, the **Needs you** button beside the thread search opens the same box
+over the thread list, with its count on the button, so your chats keep the whole list. On mobile
+they appear at the top of the thread list, below scheduled task rows;
+an approval's row offers allow and decline, and a question's row its choices, right in the list.
 
 Agents ask you only about money: spending it, such as a paid plan, real funds, or money being
 lost now. They decide everything else themselves and say what they chose. Such a question stays
@@ -139,8 +140,8 @@ set to resume on its own is not listed.
 
 Triage the box from the keyboard: once a row has focus, `J` and `K` (or the arrow keys) move, `A`
 approves, `D` declines, `L` puts the thread off until later, `E` settles a failed run, `Enter`
-opens the thread and `Esc` returns to the chat. A hint row lists the keys while the box has focus,
-and **Settings → Keybindings** lists them too. Settling shows **Undo** for 8 seconds.
+opens the thread and `Esc` closes the box or returns to the chat. Press `?` in the box to show or
+hide these keys; **Settings → Keybindings** lists them too. Settling shows **Undo** for 8 seconds.
 
 Below the threads that need you, **Finished, not seen** lists threads you started that finished
 since you last opened them. They don't count toward the Needs you badges. Open one, settle it with
@@ -148,8 +149,9 @@ since you last opened them. They don't count toward the Needs you badges. Open o
 same section with **Settle all** at the top of the thread list.
 
 When you come back after at least 15 minutes away and threads finished, or recovered on their own
-after a usage limit reset, **While you were away** at the top of the box says how many, and how
-many need you now. **Caught up** clears it until the next time you are away.
+after a usage limit reset, **While you were away** at the top of the box says how many; the
+**Needs you** count below it says what waits on you now. **Caught up** clears it until the next
+time you are away.
 
 Press `Mod+Shift+U`, or choose **Next thread that needs you** in the command palette, to open each
 waiting thread in turn. On mobile, the **N more need you** button above the composer does the same.
@@ -171,17 +173,18 @@ On web and desktop the rail's **Threads** count also includes money decisions wa
 **Manual steps**.
 
 Things that stop agents until you act appear in a **System items** group in **Needs you**,
-below the approvals and above **Finished, not seen**: an expired provider sign-in, an MCP server that needs sign-in, an account on a
-usage hold, and Manual steps. It shows three rows; **and N more** lists the rest in place.
+below the approvals and above **Finished, not seen**: an expired provider sign-in, an MCP server that needs sign-in, a machine whose memory has refused
+every scheduled run for an hour, an account on a usage hold, and Manual steps. It shows three rows; **and N more** lists the rest in place.
 Each row resolves in place with **Sign in** or **Try again**, and two or more of one kind offer a
 single action for all of them, except API-credit accounts, whose **Check** can bill: those always
-need their own click, and say so beside the button.
+need their own click, and say so beside the button. A machine short of memory clears once a
+scheduled run starts there; its **Open** shows the scheduled tasks.
 
 ### Automation repairs
 
 On web and desktop, **Automation could not fix these problems** groups failed agent runs,
-stalled runs and unmerged work by cause. Look in **Needs you** or at the top of the thread
-list when the Details column is closed. Expand a group to open its chats.
+stalled runs and unmerged work by cause, in **Needs you**. Expand a group to open its chats, or
+choose the heading to fold the groups away.
 
 A group appears after two Chat Doctor checks or six hours. A retry or settlement clears the
 old run. Chat Doctor checks the checkout again to clear merged changes. These reports leave
@@ -221,14 +224,30 @@ disk with its uncommitted, untracked and ignored files and staged changes: stora
 and the project's settle script does not run. Un-settle a parked chat to continue where it stopped.
 Storage cleanup also keeps the worktree of an un-settled chat until the chat runs again.
 
-Chats with a running turn, queued or scheduled work, an open command, a pending result or a
-launched chat that is still active are never parked. An open command counts even in a terminal set
+Chats with an existing worktree whose latest turn is running, queued, failed, interrupted,
+cancelled, or rolled back, or with a failed rollback, queued or scheduled work, an open command, a
+pending result or a launched chat that is still active are never parked (a chat whose worktree
+folder was already removed still follows the other settlement rules). An open command counts even
+in a terminal set
 to stop when the chat settles. Neither are chats that share a worktree with another active chat, or
 with a side chat or subagent that is still working or running a command there. A chat stays active
 when the pointer cannot be saved or the handoff command fails, or when something else uses the
 worktree while parking is under way, such as terminal input, a branch switch or a turn. Parking leaves the chat's idle
 terminals open. Chats that span several repositories are not parked yet. Change the delay, or turn
 parking off, under **Settings → Threads → Auto-settle**.
+
+If you configure a tracker command with `sidebarAutoParkHandoffCommand`, use
+`T3_PARK_IDEMPOTENCY_KEY` to find or create one tracker item per handoff. CodeShip
+records the key before running the command. If the outcome is uncertain, the
+commit stays pinned and the chat stays active. CodeShip won't run that handoff
+again automatically. Check the key in your tracker before changing the command.
+A different command, a new commit, or new activity starts a separate handoff.
+
+To reconcile an interrupted handoff, first make sure the command has stopped.
+Find its key in the server's parking log and check the tracker. If it succeeded,
+write just the key into `parked-work/op-<key>.receipt` under the server's state
+directory. If the tracker confirms it never ran, remove only that receipt to
+allow another attempt. Leave the receipt alone if the outcome is still unclear.
 
 The **Scheduled tasks** page lists tasks from every environment this app is connected to, and
 each task shows its machine and project. Machines your computer links to (see
@@ -640,14 +659,15 @@ request merges into it. When Git cannot read the worktree, settling says its wor
 could not be checked, and automatic settlement leaves the thread active until a
 later check succeeds.
 
-When a thread's worktree folder was removed, automatic settlement checks the
-thread's branch in the project's repository instead, first locally and then on
-the remote. The thread settles once the branch reached the default branch, or its
-merged pull request ends at the branch's latest commit, as a squash merge does.
-Otherwise the thread is parked: a pointer to that commit is saved, so the work
-stays recoverable. When the branch cannot be checked, the thread stays active;
-after a few failed checks T3.CodeShip logs it once and stops checking until the
-thread changes.
+When a worktree folder disappears, CodeShip checks the thread's recorded commit,
+saved pointers, and local and remote branch tips. Deleting a branch does not prove
+delivery. Each tip must have reached the project's current default branch, either
+directly or through a merged pull request for that exact commit and target in
+the same repository. If CodeShip can preserve one outstanding commit, it saves a
+pointer and marks the thread **Parked**. This protects committed work only.
+When CodeShip can't identify or save the work, the thread stays active.
+After several failed checks, CodeShip logs the problem and waits for the thread
+to change. A checkout that lost its Git metadata also stays active.
 
 Automatic settlement keeps that work in view too. Before such a thread you wrote
 in settles on its own, T3.CodeShip commits its changes and opens a pull request,
@@ -669,11 +689,25 @@ automatic "continue" after a network or usage-limit stop, do not count. A
 subagent or side chat working in its parent's worktree leaves that work to the
 parent and settles without this check. A delegated task with its own worktree stays
 active while that work is unmerged, also after its parent is settled, archived or
-deleted, or when the parent is on another machine. A thread whose message is waiting
+deleted, or when the parent is on another machine. One started on a given commit, as a
+review is, settles once it hands its result back while its branch is still at that commit with
+no changed files, since that commit is its parent's work. A thread whose message is waiting
 for a repository slot or for an update to finish does not settle by itself.
 When two of your threads share a worktree, such as a thread and one it launched,
 the first to settle leaves the check to the one still active, which keeps the work
 in view.
+
+A thread can also leave work in other repositories, such as another project or a
+folder it changed with `cd` or `git -C`. Automatic settlement and parking find
+the branches a thread committed to or pushed in the commands it ran; a
+repository it only read holds nothing. Such a branch keeps the thread active
+until its commits or the same changes reach that repository's default branch,
+until a pull request ends at the branch's latest commit (open, closed, or merged
+into the default branch), or until you delete the branch. It is checked again
+every hour. When the repository cannot be read, the thread stays active until a
+later check succeeds. Repositories without a remote are not checked, and neither
+is Git run inside a script or a background command, which leaves no record of
+the branch.
 
 You can settle or snooze a thread while its environment is offline. The thread shows
 **Pending** (**Waiting to sync** on mobile), and the change is sent when the environment
@@ -835,11 +869,11 @@ With two or more accounts for one provider, choose **Switch to another account,
 else resume when the limit resets** in **Settings → Threads → When a thread hits
 a usage limit**. Arrange the tie-break account order in **Settings → Providers & models**. When
 an account stops a turn on a limit with a reset time, or Claude holds the turn
-open until that reset, the thread avoids accounts near their limit (soft-draining)
-and continues on the other signed-in account of that provider with the most
-remaining quota headroom (preferring accounts with a live usage reading over
-unread ones, and breaking ties by soonest weekly reset and then the saved account
-order). A reset less than
+open until that reset, the thread prefers another signed-in account of that provider
+with a live reading and room to run. It avoids accounts near their limit (soft-draining)
+except for weekly allowances in their last 24 hours. Those get priority in reset order
+while they still have room. Otherwise it prefers the most remaining quota, breaking
+ties by soonest weekly reset and then the saved account order. A reset less than
 five minutes away is waited out instead. An account that hit a limit is skipped
 until it resets. When the provider gives no reset, CodeShip holds the account for five
 hours from the refusal, or for its shortest reported usage window when that is shorter.
@@ -871,9 +905,8 @@ account a limited thread continues on right now. When no other account has room,
 thread waiting on an account whose banked reset was just redeemed continues there; see
 [Track subscription limits](usage.md#track-subscription-limits). When an
 account's login is rejected before the agent does any work, the thread sends its message
-again on the healthiest other signed-in account with usage left (avoiding soft-draining
-accounts and preferring the most remaining headroom, then soonest weekly reset and
-the saved order), right away or as soon as one gets usage back within a day.
+again on the healthiest other signed-in account with usage left, in the same order as
+for a usage limit, right away or as soon as one gets usage back within a day.
 
 An account that must sign in to an MCP server again (such as ThreadPage, shown as a
 manual step on the provider) would start the chat without that server's tools. With
@@ -907,7 +940,8 @@ from their own catalog. Naming a model or effort keeps that requirement.
 
 Auto reads the usage left and reset times of each account. It spends allowance that
 resets soonest first, so usage does not expire unused, and balances new work so providers
-run out together. It keeps room for required workflow participants. With too little usage
+run out together. In the last 24 hours before a weekly reset, even a partial reading
+can give that subscription priority. It keeps room for required workflow participants. With too little usage
 data to compare providers, it rotates through the eligible ones. The composer shows
 **Auto**, and **Auto · model** once Auto has chosen. The conversation shows the reason
 for the choice and, when a reset affected it, the reset time. The thread keeps its
@@ -916,6 +950,12 @@ failure or an MCP sign-in. A Claude thread with [saved
 thinking](./providers-claude.md#usage-limits) stays on its account while that account
 has plan usage left. A scheduled task on Auto starts its thread the same way. Pick a
 specific model to turn Auto off for a thread.
+
+A scheduled task or an agent can ask Auto for a capability tier: fast, standard, deep or
+frontier. Auto then runs each provider's model nearest that tier, such as Claude Haiku for
+fast, Claude Sonnet for standard and Claude Opus for deep work. The thread keeps its tier
+when a usage limit moves it to another provider. If the task also sets a minimum tier, Auto
+never picks a model below it.
 
 For work across providers, the coordinator can delegate to eligible peers. Independent
 review prefers a different provider when the workflow allows. A workflow that names

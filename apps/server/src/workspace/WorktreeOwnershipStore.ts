@@ -23,10 +23,13 @@ import {
   workspaceIdForPath,
 } from "../persistence/CodeShipMigrations/078_WorktreeOwnership.ts";
 import { foldedWorkspacePath, resolveWorkspacePath } from "./workspaceLease.ts";
+import { SavedCopy } from "./worktreeBackup.ts";
+import { trackedFiles } from "./worktreeModes.ts";
 import { missingSetupPath, sameSetupFile } from "../../../../scripts/lib/worktree-setup-proof.ts";
 
 export const CODESHIP_WORKTREE_OWNERS_V1 = "codeship_worktree_owners_v1" as const;
 
+export const SAVED_WORK_PREFIX = "refs/archive/t3-saved/";
 export const gitObjectIdPattern = /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/;
 const durableRefSchema = Schema.String.check(
   Schema.isPattern(/^refs\/(?:heads|remotes|archive)\//),
@@ -46,7 +49,7 @@ export const decodeReleaseMemberRow = Schema.decodeUnknownEffect(
 );
 
 const baseBranchName = Schema.NonEmptyString.check(Schema.isPattern(/^[^-]/));
-export const ReleaseRequest = Schema.Struct({
+const releaseData = Schema.Struct({
   threadId: ThreadId,
   runId: RunId,
   worktreePath: Schema.String,
@@ -61,16 +64,44 @@ export const ReleaseRequest = Schema.Struct({
       ),
     }),
   ),
+  savedWork: Schema.optional(
+    Schema.Struct({
+      generation: Schema.String.check(Schema.isPattern(/^[a-f0-9]{64}$/)),
+      projectId: ProjectId,
+      common: Schema.NonEmptyString,
+    }),
+  ),
   durableRef: durableRefSchema,
   alsoDurable: Schema.optional(Schema.Array(durableRefSchema)),
   savedFiles: Schema.optional(Schema.String),
+  savedCopiesV1: Schema.optional(Schema.Array(SavedCopy).check(Schema.isMinLength(1))),
   savedSetupExtras: Schema.optional(Schema.Literal(true)),
+  savedSetupCaches: Schema.optional(
+    Schema.Struct({
+      roots: Schema.Array(Schema.String),
+      digest: Schema.String.check(Schema.isPattern(/^[a-f0-9]{64}$/)),
+    }),
+  ),
   requiresSetupProof: Schema.optional(Schema.Literal(true)),
   savedAllocatedBytes: Schema.optional(Schema.Number),
   head: Schema.String.check(Schema.isPattern(gitObjectIdPattern)),
   identity: Schema.String,
   directoryIdentity: Schema.optional(Schema.String),
+  posixUmask: Schema.optional(Schema.Int.check(Schema.isBetween({ minimum: 0, maximum: 0o777 }))),
+  trackedModesV1: Schema.optional(
+    Schema.Struct({
+      common: Schema.NonEmptyString,
+      admin: Schema.NonEmptyString,
+      registration: Schema.NonEmptyString,
+      files: trackedFiles.check(Schema.isMinLength(1)),
+      binding: Schema.String,
+    }),
+  ),
 }).check(
+  Schema.makeFilter(
+    ({ savedCopiesV1, savedFiles }) =>
+      !savedCopiesV1 || !!savedFiles || "Independent copies require a backup directory.",
+  ),
   Schema.makeFilter(({ identity, directoryIdentity }) => {
     if (directoryIdentity === undefined) return true;
     const scope = /^(v2|0|[1-9]\d*)\//.exec(identity)?.[0];
@@ -80,6 +111,40 @@ export const ReleaseRequest = Schema.Struct({
     );
   }),
 );
+export const releaseDigest = (value: string) =>
+  NodeCrypto.createHash("sha256").update(value).digest("hex");
+
+const encodeReleaseData = Schema.encodeSync(Schema.fromJsonString(releaseData));
+export const modeBinding = (request: typeof releaseData.Type) =>
+  releaseDigest(
+    encodeReleaseData({
+      ...request,
+      trackedModesV1: { ...request.trackedModesV1!, binding: "" },
+    }),
+  );
+export const ReleaseRequest = releaseData.check(
+  Schema.makeFilter((request) =>
+    request.savedWork
+      ? (request.durableRef ===
+          SAVED_WORK_PREFIX + request.savedWork.generation + "/" + request.head &&
+          !request.family &&
+          (!request.savedFiles ||
+            (request.savedSetupExtras && !!request.savedSetupCaches?.roots.length)) &&
+          !request.alsoDurable &&
+          !!request.directoryIdentity) ||
+        "Invalid saved work receipt."
+      : !request.durableRef.startsWith(SAVED_WORK_PREFIX) ||
+        "Only the owning server can save work.",
+  ),
+  Schema.makeFilter(
+    (request) =>
+      !request.trackedModesV1 ||
+      (!!request.directoryIdentity &&
+        request.posixUmask !== undefined &&
+        request.trackedModesV1.binding === modeBinding(request)) ||
+      "Tracked permissions do not belong to this release.",
+  ),
+);
 export type ReleaseRequest = typeof ReleaseRequest.Type;
 const requestJsonSchema = Schema.fromJsonString(ReleaseRequest);
 export const validateRequest = Schema.decodeEffect(ReleaseRequest);
@@ -87,8 +152,6 @@ export const encodeRequest = Schema.encodeEffect(requestJsonSchema);
 export const decodeReleaseRequest = Schema.decodeUnknownEffect(requestJsonSchema, {
   onExcessProperty: "error",
 });
-export const releaseDigest = (value: string) =>
-  NodeCrypto.createHash("sha256").update(value).digest("hex");
 
 export const worktreeReleaseName = (cwd: string) => workspaceIdForPath(cwd) + ".json";
 
@@ -230,6 +293,37 @@ export interface WorkspaceRow {
   readonly createdAt: string;
   readonly updatedAt: string;
 }
+
+const readPreviousRequest = Schema.decodeUnknownOption(requestJsonSchema, {
+  onExcessProperty: "error",
+});
+const releaseInProgress = (workspace: WorkspaceRow, next: ReleaseRequest) => {
+  if (workspace.releaseStage && workspace.durableRef?.startsWith(SAVED_WORK_PREFIX)) return true;
+  if (workspace.state === "released" && workspace.releaseStage === "released") {
+    // A later run can release the same checkout again after a finished ordinary release.
+    const prior = Option.getOrUndefined(readPreviousRequest(workspace.requestJson));
+    return (
+      !prior ||
+      !!prior.savedWork ||
+      !!next.savedWork ||
+      prior.threadId !== next.threadId ||
+      prior.runId === next.runId ||
+      prior.branch !== next.branch ||
+      prior.identity !== next.identity
+    );
+  }
+  return (
+    workspace.state !== "active" ||
+    (workspace.releaseStage !== null && workspace.releaseStage !== "queued")
+  );
+};
+
+const busyRelease = (workspace: WorkspaceRow) =>
+  new WorktreeOwnershipError({
+    operation: "queueRelease",
+    worktreePath: workspace.canonicalPath,
+    detail: "This checkout already has a release or recovery in progress. Retry after it finishes.",
+  });
 
 export interface WorktreeOwnerRow {
   readonly workspaceId: string;
@@ -680,6 +774,13 @@ export const makeWorktreeOwnershipStore = Effect.fn("WorktreeOwnershipStore.make
             Effect.gen(function* () {
               const now = yield* nowIso;
               const existing = yield* selectWorkspaceByPath(canonicalPath);
+              if (existing?.durableRef?.startsWith(SAVED_WORK_PREFIX) && existing.releaseStage) {
+                return {
+                  attached: false as const,
+                  reason: "Resume or cancel saved work before attaching a checkout.",
+                  workspace: existing,
+                };
+              }
               if (
                 existing &&
                 (existing.state === "releasing" || existing.state === "quarantined")
@@ -900,6 +1001,11 @@ export const makeWorktreeOwnershipStore = Effect.fn("WorktreeOwnershipStore.make
           .withTransaction(
             Effect.gen(function* () {
               const now = yield* nowIso;
+              const existing = yield* selectWorkspaceByPath(canonicalPath);
+              if (existing && releaseInProgress(existing, input.request)) {
+                if (existing.requestJson === encoded) return existing;
+                return yield* busyRelease(existing);
+              }
               const queuedAt = input.queuedAt ?? now;
               const owners = ownersFromRequest(input.request);
               const projectId = owners.find((o) => o.projectId !== null)?.projectId ?? null;
@@ -922,24 +1028,12 @@ export const makeWorktreeOwnershipStore = Effect.fn("WorktreeOwnershipStore.make
                   branch = excluded.branch,
                   head_state = 'branch',
                   last_known_head_sha = excluded.last_known_head_sha,
-                  state = CASE
-                    WHEN workspaces.state IN ('releasing', 'quarantined') THEN workspaces.state
-                    ELSE 'active'
-                  END,
-                  release_stage = CASE
-                    WHEN workspaces.state IN ('releasing', 'quarantined') THEN workspaces.release_stage
-                    ELSE 'queued'
-                  END,
-                  release_epoch = CASE
-                    WHEN workspaces.state = 'releasing' THEN workspaces.release_epoch
-                    ELSE NULL
-                  END,
+                  state = 'active',
+                  release_stage = 'queued',
+                  release_epoch = NULL,
                   durable_ref = excluded.durable_ref,
                   request_json = excluded.request_json,
-                  hold_reason = CASE
-                    WHEN workspaces.state = 'quarantined' THEN workspaces.hold_reason
-                    ELSE NULL
-                  END,
+                  hold_reason = NULL,
                   queued_at = excluded.queued_at,
                   updated_at = excluded.updated_at
               `;
@@ -1045,14 +1139,6 @@ export const makeWorktreeOwnershipStore = Effect.fn("WorktreeOwnershipStore.make
                 input.expectedRequestJson !== undefined &&
                 existing.requestJson !== input.expectedRequestJson
               ) {
-                yield* sql`
-                  UPDATE workspaces
-                  SET state = 'active',
-                      release_stage = 'queued',
-                      release_epoch = NULL,
-                      updated_at = ${now}
-                  WHERE id = ${existing.id}
-                `;
                 return false;
               }
               yield* sql`
@@ -1091,14 +1177,6 @@ export const makeWorktreeOwnershipStore = Effect.fn("WorktreeOwnershipStore.make
                 input.expectedRequestJson !== undefined &&
                 existing.requestJson !== input.expectedRequestJson
               ) {
-                yield* sql`
-                  UPDATE workspaces
-                  SET state = 'active',
-                      release_stage = 'queued',
-                      release_epoch = NULL,
-                      updated_at = ${now}
-                  WHERE id = ${existing.id}
-                `;
                 return false;
               }
               yield* sql`
@@ -1140,16 +1218,6 @@ export const makeWorktreeOwnershipStore = Effect.fn("WorktreeOwnershipStore.make
                 input.expectedRequestJson !== undefined &&
                 existing.requestJson !== input.expectedRequestJson
               ) {
-                if (existing.state === "releasing" && existing.releaseEpoch === bootEpoch) {
-                  yield* sql`
-                    UPDATE workspaces
-                    SET state = 'active',
-                        release_stage = 'queued',
-                        release_epoch = NULL,
-                        updated_at = ${now}
-                    WHERE id = ${existing.id}
-                  `;
-                }
                 return false;
               }
               if (existing.requestJson) {
@@ -2025,6 +2093,17 @@ export const queueReleaseInDatabase = Effect.fn("WorktreeOwnershipStore.queueRel
     return yield* withStandaloneDb(dbPath, { readOnly: false }, (db) => {
       db.exec("BEGIN IMMEDIATE");
       try {
+        const previous = db
+          .prepare("SELECT * FROM workspaces WHERE canonical_path = ?")
+          .get(canonicalPath) as unknown as RawWorkspaceRow | undefined;
+        if (previous) {
+          const workspace = mapWorkspaceRow(previous);
+          if (releaseInProgress(workspace, request)) {
+            if (workspace.requestJson !== requestJson) throw busyRelease(workspace);
+            db.exec("COMMIT");
+            return workspace;
+          }
+        }
         db.prepare(`
           INSERT INTO workspaces (
             id, canonical_path, folded_path, admin_name, workspace_kind,
@@ -2038,12 +2117,12 @@ export const queueReleaseInDatabase = Effect.fn("WorktreeOwnershipStore.queueRel
             branch = excluded.branch,
             head_state = 'branch',
             last_known_head_sha = excluded.last_known_head_sha,
-            state = CASE WHEN workspaces.state IN ('releasing', 'quarantined') THEN workspaces.state ELSE 'active' END,
-            release_stage = CASE WHEN workspaces.state IN ('releasing', 'quarantined') THEN workspaces.release_stage ELSE 'queued' END,
-            release_epoch = CASE WHEN workspaces.state = 'releasing' THEN workspaces.release_epoch ELSE NULL END,
+            state = 'active',
+            release_stage = 'queued',
+            release_epoch = NULL,
             durable_ref = excluded.durable_ref,
             request_json = excluded.request_json,
-            hold_reason = CASE WHEN workspaces.state = 'quarantined' THEN workspaces.hold_reason ELSE NULL END,
+            hold_reason = NULL,
             queued_at = excluded.queued_at,
             updated_at = excluded.updated_at
         `).run(

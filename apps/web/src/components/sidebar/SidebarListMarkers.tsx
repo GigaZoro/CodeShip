@@ -1,7 +1,7 @@
 import { CollapsibleSectionHeader } from "../ui/collapsible-section-header";
 import { useSortable } from "@dnd-kit/sortable";
 import { CSS } from "@dnd-kit/utilities";
-import { BellDotIcon, ClockIcon } from "lucide-react";
+import { ShieldQuestionMarkIcon } from "lucide-react";
 import { type ReactNode, useLayoutEffect } from "react";
 import { cn } from "~/lib/utils";
 import {
@@ -125,23 +125,8 @@ export function SidebarNeedsYouHeader(props: { count: number }) {
       data-testid="sidebar-needs-you-header"
       className="mx-0.5 flex h-8 list-none items-center gap-2 px-2 text-xs font-medium text-warning-foreground"
     >
-      <BellDotIcon aria-hidden className="size-3.5 shrink-0" />
+      <ShieldQuestionMarkIcon aria-hidden className="size-3.5 shrink-0" />
       <span className="min-w-0 flex-1 truncate">{t("Needs you")}</span>
-      <span className="shrink-0 font-normal tabular-nums">{props.count}</span>
-    </li>
-  );
-}
-
-/** Heads the threads put off with "Decide later", under the ones that need the user now. */
-export function SidebarNeedsYouLaterHeader(props: { count: number }) {
-  return (
-    <li
-      role="none"
-      data-testid="sidebar-needs-you-later-header"
-      className="mx-0.5 flex h-8 list-none items-center gap-2 px-2 text-xs font-medium text-muted-foreground"
-    >
-      <ClockIcon aria-hidden className="size-3.5 shrink-0" />
-      <span className="min-w-0 flex-1 truncate">{t("Later")}</span>
       <span className="shrink-0 font-normal tabular-nums">{props.count}</span>
     </li>
   );

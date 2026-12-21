@@ -19,8 +19,11 @@ import * as Stream from "effect/Stream";
 import { HttpClient } from "effect/http";
 import { ChildProcess, ChildProcessSpawner } from "effect/process";
 import * as Option from "effect/Option";
+import { settingsSecretLiteral } from "@t3tools/contracts/settingsSecretValue";
+import { ApiCreditBalance } from "../ApiCreditBalance.ts";
 
 import { makeClaudeTextGeneration } from "../../textGeneration/ClaudeTextGeneration.ts";
+import { compileClaudeModelSelection } from "../../claudeModelOptions.ts";
 import * as ProviderLatestVersions from "@t3tools/provider-core/server/ProviderLatestVersions";
 import * as ProviderHost from "@t3tools/provider-core/server/ProviderHost";
 import * as ServerConfig from "../../config.ts";
@@ -66,6 +69,7 @@ import { makeManagedServerProvider } from "@t3tools/provider-core/server/managed
 import * as ModelCatalog from "@t3tools/provider-core/server/ModelCatalog";
 import {
   resolveClaudeModelCatalog,
+  scopeClaudeModelCatalog,
   scopeClaudeUpgradeMessageToChannel,
 } from "../ClaudeModelCatalog.ts";
 import {
@@ -166,6 +170,7 @@ export const ClaudeDriver: ProviderDriver<ClaudeSettings, ClaudeDriverEnv, Path.
     const fileSystem = yield* FileSystem.FileSystem;
     const path = yield* Path.Path;
     const serverSettings = yield* ServerSettingsService;
+    const credit = yield* Effect.serviceOption(ApiCreditBalance);
 
     const host = yield* ProviderHost.ProviderHost;
     // The server cwd is $HOME in packaged desktop builds, and `claude`
@@ -240,11 +245,11 @@ export const ClaudeDriver: ProviderDriver<ClaudeSettings, ClaudeDriverEnv, Path.
           : Effect.scoped(
               spawner
                 .exitCode(
-                  ChildProcess.make("security", [
-                    "delete-generic-password",
-                    "-s",
-                    claudeKeychainService(home),
-                  ]),
+                  ChildProcess.make(
+                    "security",
+                    ["delete-generic-password", "-s", claudeKeychainService(home)],
+                    { forceKillAfter: "1 second" },
+                  ),
                 )
                 .pipe(
                   Effect.flatMap((code) =>
@@ -794,6 +799,9 @@ export const ClaudeDriver: ProviderDriver<ClaudeSettings, ClaudeDriverEnv, Path.
       displayName,
       accentColor,
       enabled,
+      apiCreditBillingConfirmed: Option.isSome(credit)
+        ? credit.value.billingConfirmed(instanceId, settingsSecretLiteral(config.apiKey))
+        : Effect.succeed(false),
       auth: auth.controller,
       plugins,
       configFolder,
@@ -825,20 +833,27 @@ export const ClaudeDriver: ProviderDriver<ClaudeSettings, ClaudeDriverEnv, Path.
       shellEnvironment: (cwd, inherited, modelSelection) =>
         readClaudeLaunchArgSettings({ settings: effectiveConfig, cwd, fileSystem, path }).pipe(
           Effect.flatMap((launchArgSettings) =>
-            readClaudeSettingsEnvironment({
-              homePath: configDir,
-              environment: processEnv,
-              cwd,
-              settingSources: claudeSettingSources(effectiveConfig),
-              projectConfigRoot: claudeProjectConfigRoot(effectiveConfig),
-              flagSettings: claudeFlagSettings({
-                launchArgSettings,
-                modelSelection,
-                settings: effectiveConfig,
-              }),
-              fileSystem,
-              path,
-            }),
+            modelCatalog.pipe(
+              Effect.flatMap((catalog) =>
+                readClaudeSettingsEnvironment({
+                  homePath: configDir,
+                  environment: processEnv,
+                  cwd,
+                  settingSources: claudeSettingSources(effectiveConfig),
+                  projectConfigRoot: claudeProjectConfigRoot(effectiveConfig),
+                  flagSettings: claudeFlagSettings({
+                    launchArgSettings,
+                    selection: compileClaudeModelSelection(
+                      modelSelection,
+                      scopeClaudeModelCatalog(catalog, effectiveConfig.customModels),
+                    ),
+                    settings: effectiveConfig,
+                  }),
+                  fileSystem,
+                  path,
+                }),
+              ),
+            ),
           ),
           Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
           Effect.mapError(

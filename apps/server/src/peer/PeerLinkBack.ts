@@ -15,6 +15,7 @@ import {
   OrchestratorMcpLinkBackResult,
 } from "@t3tools/contracts/orchestratorMcp";
 import {
+  LINKED_ENVIRONMENTS_SETTINGS_PATH,
   type PeerLink,
   peerLinkAccessAllowsLinkBack,
   type PeerLinkBackOutcome,
@@ -35,6 +36,7 @@ import { rpcAuthorizationError } from "../auth/RpcAuthorization.ts";
 import { CloudManagedEndpointRuntime } from "../cloud/ManagedEndpointRuntime.ts";
 import * as DirectEndpoints from "../environment/DirectEndpoints.ts";
 import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
+import { classifyPeerFailure } from "./PeerFailure.ts";
 import * as PeerLinks from "./PeerLinks.ts";
 import * as PeerMcpClient from "./PeerMcpClient.ts";
 
@@ -67,6 +69,16 @@ export class PeerLinkBack extends Context.Service<
 >()("t3/peer/PeerLinkBack") {}
 
 const notLinked = (message: string): PeerLinkBackOutcome => ({ status: "not_linked", message });
+
+/** A result as the client that asked can decode it: `unconfirmed` only when it opted in. */
+export const backForClient = <R extends { readonly back?: PeerLinkBackOutcome }>(
+  result: R,
+  reverse: PeerLinkReverseRequest | undefined,
+): R => {
+  const back = result.back;
+  if (back?.status !== "unconfirmed" || reverse?.acceptsUnconfirmed === true) return result;
+  return { ...result, back: notLinked(back.message) };
+};
 
 /** A refusal to link back, as the machine that asked hears it. */
 const toFailure = (error: PeerLinkError) =>
@@ -112,6 +124,31 @@ const make = Effect.fn("PeerLinkBack.make")(function* (
     );
     const https = (origin: string) => origin.startsWith("https:");
     return [...origins].sort((a, b) => Number(https(b)) - Number(https(a)));
+  });
+
+  /**
+   * What a failed call to link back means. A lost answer is not a refusal: the other side may have
+   * spent the code and linked back before it was lost. Revoking succeeds only while the code is
+   * unspent, so it proves the other side never linked, and now never can.
+   */
+  const settleFailedCall = Effect.fn("PeerLinkBack.settleFailedCall")(function* (
+    forward: PeerLink,
+    codeId: string,
+    failure: OrchestratorMcpFailure,
+  ) {
+    const unspent = yield* environmentAuth.revokePairingLink(codeId).pipe(
+      Effect.tapError((cause) =>
+        Effect.logWarning("Could not revoke the pairing code to link back", cause),
+      ),
+      Effect.orElseSucceed(() => false),
+    );
+    if (!classifyPeerFailure(failure).postDispatchOutcomeUnknown || unspent) {
+      return notLinked(`${forward.label} did not link back: ${failure.message}`);
+    }
+    return {
+      status: "unconfirmed",
+      message: `${forward.label} may have linked back, but its answer was lost. Look for this machine in ${LINKED_ENVIRONMENTS_SETTINGS_PATH} on ${forward.label} before linking again.`,
+    } satisfies PeerLinkBackOutcome;
   });
 
   const askToLinkBack = Effect.fn("PeerLinkBack.askToLinkBack")(function* (
@@ -161,14 +198,12 @@ const make = Effect.fn("PeerLinkBack.make")(function* (
       })
       .pipe(
         Effect.map((): PeerLinkBackOutcome => ({ status: "linked", access: reverse.access })),
+        Effect.catch((failure) => settleFailedCall(forward, code.value.id, failure)),
         // A code nobody redeemed must not stay valid, also when the call is interrupted.
         Effect.onExit((exit) =>
           Exit.isSuccess(exit)
             ? Effect.void
             : environmentAuth.revokePairingLink(code.value.id).pipe(Effect.ignore),
-        ),
-        Effect.catch((error) =>
-          Effect.succeed(notLinked(`${forward.label} did not link back: ${error.message}`)),
         ),
       );
   });

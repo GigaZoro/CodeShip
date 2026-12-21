@@ -1,7 +1,10 @@
 import * as ApiCreditBalance from "../provider/ApiCreditBalance.ts";
-import { layerNoSpend } from "../provider/ApiCreditBalance.testkit.ts";
+import {
+  confirmTestBilling,
+  layerNoSpend,
+  layerWithSpend,
+} from "../provider/ApiCreditBalance.testkit.ts";
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
-import { TokenPricing } from "../usage/TokenPricing.ts";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { it } from "@effect/vitest";
 import { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts/providerInstance";
@@ -15,6 +18,7 @@ import * as Exit from "effect/Exit";
 import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as Schema from "effect/Schema";
 import * as TestClock from "effect/testing/TestClock";
@@ -36,7 +40,7 @@ import { layerChildProcessSpawner } from "../process/childProcessSpawner.ts";
 import { makeClaudeTextGeneration } from "./ClaudeTextGeneration.ts";
 import {
   type TextGenerationCallUsage,
-  TextGenerationPlanRefused,
+  TextGenerationRequiresApiCredit,
   TextGenerationUsageSink,
 } from "./TextGenerationUsage.ts";
 import { writeFakeCli } from "@t3tools/provider-testing/fakeCli";
@@ -253,30 +257,31 @@ it.layer(layerClaudeTextGenerationTest)("ClaudeTextGeneration", (it) => {
     }),
   );
 
-  it.effect("meters auxiliary tokens using configured rates rather than CLI reported dollars", () =>
+  it.effect("re-prices a cold-rate title request once and never guesses an unknown cost", () =>
     Effect.gen(function* () {
-      const balance = yield* ApiCreditBalance.make.pipe(Effect.provide(layerNoSpend()));
+      let price: number | null = null;
+      const pricing = { priceTokens: () => Effect.sync(() => [price]) };
+      const balance = yield* ApiCreditBalance.make.pipe(
+        Effect.provide(layerWithSpend(Effect.succeed(0), undefined, pricing.priceTokens)),
+      );
       const instanceId = ProviderInstanceId.make("claudeAgent");
       yield* balance.configure(instanceId, {
         linkedPlanInstanceId: ProviderInstanceId.make("plan"),
         grantUsd: 100,
         cycleEnd: "2026-12-01T00:00:00.000Z",
       });
+      yield* confirmTestBilling(balance, instanceId, "test-only-key", "2099-01-01T00:00:00Z");
       yield* withFakeClaudeEnv(
         {
           claudeConfig: { billingKind: "payPerUse", apiKey: "test-only-key" },
-          baseEnv: { CLAUDE_CODE_ENTRYPOINT: "t3-code" },
-          entrypointMustBe: "sdk-ts",
-          // The first run is refused before any model call and must not count as unpriced spend.
-          unsupportedOptions: ["--safe-mode"],
           output: JSON.stringify({
+            type: "result",
             is_error: false,
-            total_cost_usd: 999,
             modelUsage: {
-              "priced-model": {
-                inputTokens: 10,
+              "cold-model": {
+                inputTokens: 21,
                 outputTokens: 3,
-                cacheReadInputTokens: 2,
+                cacheReadInputTokens: 8,
                 cacheCreationInputTokens: 1,
               },
             },
@@ -289,30 +294,134 @@ it.layer(layerClaudeTextGenerationTest)("ClaudeTextGeneration", (it) => {
             message: "Meter tokens",
             modelSelection: { instanceId, model: SYNTHETIC_CLAUDE_STANDARD_MODEL },
           }),
-      ).pipe(
-        Effect.provideService(ApiCreditBalance.ApiCreditBalance, balance),
-        Effect.provideService(TokenPricing, {
-          priceTokens: (items) => {
-            expect(items).toEqual([
-              {
-                model: "priced-model",
-                totals: {
-                  uncachedInputTokens: 10,
-                  outputTokens: 3,
-                  cachedInputTokens: 2,
-                  cacheCreationTokens: 1,
-                  reasoningTokens: 0,
-                },
-              },
-            ]);
-            return Effect.succeed([0.25]);
-          },
-        }),
-      );
-      const metered = yield* balance.snapshot(instanceId);
+      ).pipe(Effect.provideService(ApiCreditBalance.ApiCreditBalance, balance));
+      yield* balance.assertAvailable(instanceId).pipe(Effect.flip);
+      expect((yield* balance.meter).get(instanceId)?.stopKind).toBe("pricing_unavailable");
+      price = 0.25;
+      yield* balance.assertAvailable(instanceId);
+      const metered = (yield* balance.meter).get(instanceId);
       expect(metered?.spendUsd).toBe(0.25);
       expect(metered?.unpricedUsage).toBe(false);
+      yield* balance.beginCheck(instanceId, "text_generation", "test-only-key").pipe(Effect.scoped);
+      yield* balance.assertAvailable(instanceId).pipe(Effect.flip);
+      expect((yield* balance.meter).get(instanceId)?.stopKind).toBe("missing_usage");
     }).pipe(Effect.scoped, Effect.provide(SqlitePersistence.layerMemory)),
+  );
+
+  it.effect("keeps an interrupted paid branch request stopped when no tokens were reported", () =>
+    Effect.gen(function* () {
+      const probe = yield* makeProcessProbe;
+      const balance = yield* ApiCreditBalance.make.pipe(Effect.provide(layerNoSpend()));
+      const instanceId = ProviderInstanceId.make("claudeAgent");
+      yield* balance.configure(instanceId, {
+        linkedPlanInstanceId: ProviderInstanceId.make("plan"),
+        grantUsd: 100,
+        cycleEnd: "2026-12-01T00:00:00.000Z",
+      });
+      yield* confirmTestBilling(balance, instanceId, "test-only-key", "2099-01-01T00:00:00Z");
+      yield* withFakeClaudeEnv(
+        {
+          claudeConfig: { billingKind: "payPerUse", apiKey: "test-only-key" },
+          output: "",
+          lifecyclePort: probe.port,
+        },
+        (service) =>
+          Effect.gen(function* () {
+            const fiber = yield* service
+              .generateBranchName({
+                cwd: process.cwd(),
+                message: "Name the branch",
+                modelSelection: { instanceId, model: SYNTHETIC_CLAUDE_STANDARD_MODEL },
+              })
+              .pipe(Effect.forkScoped);
+            yield* probe.started;
+            expect((yield* balance.meter).get(instanceId)?.stopKind).toBeUndefined();
+            const waiting = yield* balance
+              .assertAvailable(instanceId)
+              .pipe(Effect.exit, Effect.forkScoped({ startImmediately: true }));
+            const interrupted = yield* Fiber.interrupt(fiber).pipe(Effect.forkScoped);
+            yield* probe.exited;
+            yield* Fiber.join(interrupted);
+            expect((yield* Fiber.join(waiting))._tag).toBe("Failure");
+          }),
+      ).pipe(Effect.provideService(ApiCreditBalance.ApiCreditBalance, balance));
+      yield* balance.assertAvailable(instanceId).pipe(Effect.flip);
+      const restarted = yield* ApiCreditBalance.make.pipe(Effect.provide(layerNoSpend()));
+      const stopped = (yield* restarted.meter).get(instanceId);
+      expect(stopped?.balanceState).toBe("exhausted");
+      expect(stopped?.stopKind).toBe("missing_usage");
+    }).pipe(Effect.scoped, Effect.provide(SqlitePersistence.layerMemory)),
+  );
+
+  it.effect.each([false, true])(
+    "settles reported tokens at configured rates before the next snapshot (is_error=%s)",
+    (failed) =>
+      Effect.gen(function* () {
+        const balance = yield* ApiCreditBalance.make.pipe(
+          Effect.provide(
+            layerWithSpend(Effect.succeed(0), undefined, (items) => {
+              expect(items).toEqual([
+                {
+                  model: "priced-model",
+                  totals: {
+                    uncachedInputTokens: 10,
+                    outputTokens: 3,
+                    cachedInputTokens: 2,
+                    cacheCreationTokens: 1,
+                    reasoningTokens: 0,
+                  },
+                },
+              ]);
+              return Effect.succeed([0.25]);
+            }),
+          ),
+        );
+        const instanceId = ProviderInstanceId.make("claudeAgent");
+        yield* balance.configure(instanceId, {
+          linkedPlanInstanceId: ProviderInstanceId.make("plan"),
+          grantUsd: 100,
+          cycleEnd: "2026-12-01T00:00:00.000Z",
+        });
+        yield* confirmTestBilling(balance, instanceId, "test-only-key", "2099-01-01T00:00:00Z");
+        const exit = yield* withFakeClaudeEnv(
+          {
+            claudeConfig: { billingKind: "payPerUse", apiKey: "test-only-key" },
+            baseEnv: { CLAUDE_CODE_ENTRYPOINT: "t3-code" },
+            entrypointMustBe: "sdk-ts",
+            // The first run is refused before any model call and must not count as unpriced spend.
+            unsupportedOptions: ["--safe-mode"],
+            output: JSON.stringify({
+              is_error: failed,
+              total_cost_usd: 999,
+              modelUsage: {
+                "priced-model": {
+                  inputTokens: 10,
+                  outputTokens: 3,
+                  cacheReadInputTokens: 2,
+                  cacheCreationInputTokens: 1,
+                },
+              },
+              ...(failed
+                ? {
+                    subtype: "error_max_structured_output_retries",
+                    errors: ["Could not generate the title"],
+                  }
+                : { structured_output: { title: "Meter tokens" } }),
+            }),
+          },
+          (service) =>
+            service.generateThreadTitle({
+              cwd: process.cwd(),
+              message: "Meter tokens",
+              modelSelection: { instanceId, model: SYNTHETIC_CLAUDE_STANDARD_MODEL },
+            }),
+        ).pipe(Effect.provideService(ApiCreditBalance.ApiCreditBalance, balance), Effect.exit);
+        expect(Exit.isFailure(exit)).toBe(failed);
+        const metered = yield* balance.snapshot(instanceId);
+        expect(metered?.balanceState).toBe("available");
+        expect(metered?.spendUsd).toBe(0.25);
+        expect(metered?.unpricedUsage).toBe(false);
+      }).pipe(Effect.scoped, Effect.provide(SqlitePersistence.layerMemory)),
   );
 
   it.effect(
@@ -320,7 +429,11 @@ it.layer(layerClaudeTextGenerationTest)("ClaudeTextGeneration", (it) => {
     () =>
       Effect.gen(function* () {
         yield* TestClock.setTime(Date.parse("2026-12-08T12:00:00.000Z"));
-        const balance = yield* ApiCreditBalance.make.pipe(Effect.provide(layerNoSpend()));
+        const balance = yield* ApiCreditBalance.make.pipe(
+          Effect.provide(
+            layerWithSpend(Effect.succeed(0), undefined, () => Effect.succeed([0.25])),
+          ),
+        );
         const snapshot = (
           instanceId: ProviderInstanceId,
           usageAllowed: boolean,
@@ -360,20 +473,71 @@ it.layer(layerClaudeTextGenerationTest)("ClaudeTextGeneration", (it) => {
           [false, false, true, "sdk-ts"],
           [true, false, true, "t3-code"],
           [true, true, true, "sdk-ts"],
-          [true, true, false, "t3-code"],
+          [true, false, false, "t3-code"],
+          [true, true, false, null],
+          [false, false, false, null],
         ] as const) {
           const instanceId = ProviderInstanceId.make(
             `claude-${usageAllowed}-${planRefused}-${creditsEnabled}`,
           );
-          yield* withFakeClaudeEnv(
+          yield* balance.configure(instanceId, {
+            linkedPlanInstanceId: instanceId,
+            grantUsd: claudeConfig.apiCreditGrantUsd,
+            cycleEnd: claudeConfig.apiCreditCycleEnd,
+          });
+          yield* confirmTestBilling(
+            balance,
+            instanceId,
+            claudeConfig.apiKey,
+            claudeConfig.apiCreditCycleEnd,
+          );
+          if (planRefused && creditsEnabled) {
+            const finish = yield* balance.beginCheck(
+              instanceId,
+              "text_generation",
+              claudeConfig.apiKey,
+            );
+            const useCredit = ApiCreditBalance.resolveClaudeUseApiCredits({
+              instanceId,
+              settings: decodeClaudeSettings(claudeConfig),
+              model: SYNTHETIC_CLAUDE_STANDARD_MODEL,
+              planRefused,
+              apiCreditBalance: Option.some(balance),
+              getProviderSnapshot: Effect.succeed(snapshot(instanceId, usageAllowed)),
+            });
+            expect(
+              yield* useCredit,
+              "A live request cannot move another turn onto a refused plan",
+            ).toBe(true);
+            yield* finish(
+              [
+                {
+                  model: "example",
+                  totals: {
+                    uncachedInputTokens: 3,
+                    cachedInputTokens: 0,
+                    cacheCreationTokens: 0,
+                    outputTokens: 1,
+                    reasoningTokens: 0,
+                  },
+                },
+              ],
+              "failure",
+            );
+            expect(
+              yield* useCredit,
+              "A failed request with priced tokens must keep the grant usable",
+            ).toBe(true);
+          }
+          const attempt = withFakeClaudeEnv(
             {
               claudeConfig: { ...claudeConfig, apiCreditsEnabled: creditsEnabled },
               baseEnv: {
                 CLAUDE_CODE_ENTRYPOINT: "t3-code",
                 CLAUDE_CODE_OAUTH_TOKEN: "fixture-plan-token",
-                T3_FAKE_CLAUDE_CHECK_CREDENTIALS: expectedEntrypoint,
+                T3_FAKE_CLAUDE_CHECK_CREDENTIALS: expectedEntrypoint ?? "t3-code",
               },
-              entrypointMustBe: expectedEntrypoint,
+              entrypointMustBe: expectedEntrypoint ?? "t3-code",
               getProviderSnapshot: Effect.succeed(snapshot(instanceId, usageAllowed)),
               output: JSON.stringify({
                 is_error: false,
@@ -388,9 +552,44 @@ it.layer(layerClaudeTextGenerationTest)("ClaudeTextGeneration", (it) => {
               }),
           ).pipe(
             Effect.provideService(ApiCreditBalance.ApiCreditBalance, balance),
-            Effect.provideService(TextGenerationPlanRefused, planRefused),
+            Effect.provideService(TextGenerationRequiresApiCredit, planRefused),
           );
+          if (expectedEntrypoint !== null) {
+            yield* attempt;
+          } else {
+            const calls: TextGenerationCallUsage[] = [];
+            const result = yield* attempt.pipe(
+              Effect.provideService(TextGenerationUsageSink, (batch) => calls.push(...batch)),
+              Effect.result,
+            );
+            expect(calls, "No CLI call after a refused plan loses its approved grant").toEqual([]);
+            expect(result).toMatchObject({
+              _tag: "Failure",
+              failure: { retryable: false, detail: expect.stringContaining("included usage") },
+            });
+          }
         }
+        const retryId = ProviderInstanceId.make("claude-flag-retry");
+        let reads = 0;
+        const retry = yield* withFakeClaudeEnv(
+          {
+            claudeConfig: { apiCreditsEnabled: false },
+            getProviderSnapshot: Effect.sync(() => snapshot(retryId, ++reads === 1)),
+            unsupportedOptions: ["--safe-mode"],
+            output: JSON.stringify({ structured_output: { title: "Unsafe retry" } }),
+          },
+          (service) =>
+            service.generateThreadTitle({
+              cwd: process.cwd(),
+              message: "Recheck plan before retry",
+              modelSelection: { instanceId: retryId, model: SYNTHETIC_CLAUDE_STANDARD_MODEL },
+            }),
+        ).pipe(Effect.result);
+        expect(retry, "A flag retry must recheck the plan before sending").toMatchObject({
+          _tag: "Failure",
+          failure: { retryable: false, detail: expect.stringContaining("included usage") },
+        });
+        expect(reads).toBe(2);
       }).pipe(Effect.scoped, Effect.provide(SqlitePersistence.layerMemory)),
   );
 
@@ -407,6 +606,7 @@ it.layer(layerClaudeTextGenerationTest)("ClaudeTextGeneration", (it) => {
         grantUsd: 100,
         cycleEnd: "2026-12-31T00:00:00.000Z",
       });
+      yield* confirmTestBilling(balance, instanceId, "test-only-key", "2099-01-01T00:00:00Z");
       const error = yield* withFakeClaudeEnv(
         {
           claudeConfig: { billingKind: "payPerUse", apiKey: "test-only-key", homePath },

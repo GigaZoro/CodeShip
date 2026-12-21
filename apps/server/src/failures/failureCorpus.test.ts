@@ -165,6 +165,10 @@ describe("failure export boundary", () => {
     expect(exportFailure({ ...input, catalogAdvertised: false })?.code).toBe(
       "effort_catalog_bypass",
     );
+    expect(
+      exportFailure({ ...input, variant: { ...input.variant, effort: "persistent" } })?.variant
+        .effort,
+    ).toBe("persistent");
   });
 
   it("keeps local strings and their reversible encodings out of the outbound payload", () => {

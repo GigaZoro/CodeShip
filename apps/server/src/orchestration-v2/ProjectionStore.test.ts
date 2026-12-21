@@ -22,7 +22,7 @@ import {
   TurnItemId,
 } from "@t3tools/contracts/baseSchemas";
 import { ChatAttachmentId } from "@t3tools/contracts/chatAttachment";
-import type { ModelSelection } from "@t3tools/contracts/modelSelection";
+import type { AutoRoutingConstraints, ModelSelection } from "@t3tools/contracts/modelSelection";
 import {
   AUTH_REFRESH_FAILED_FAILURE_CODE,
   isListedThreadLineage,
@@ -34,6 +34,7 @@ import {
   type OrchestrationV2DomainEvent,
   type OrchestrationV2ProviderFailure,
   type OrchestrationV2ProviderThread,
+  type OrchestrationV2Run,
   type OrchestrationV2RunStatus,
   type OrchestrationV2RuntimeRequest,
   type OrchestrationV2ThreadHistoryPage,
@@ -70,6 +71,7 @@ import * as SqlitePersistence from "../persistence/Sqlite.ts";
 import { identifyFailureCause } from "../failures/causeKey.ts";
 import { CodexProviderCapabilitiesV2 } from "./Adapters/CodexAdapterV2.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
+import { isLiveCallerShell } from "../mcp/threadAccess.ts";
 import * as ContextHandoffService from "./ContextHandoffService.ts";
 import {
   buildBoundedThreadProjection,
@@ -576,6 +578,109 @@ it.effect("calls freezeTurnIdentities for each uncoded error on a reused turn it
       ),
     );
     assert.notInclude(encodeUnknownJsonString(rows), "private fixture");
+  }).pipe(Effect.provide(layerTest)),
+);
+
+const sendSubagentFailureUpdate = (
+  origin: "provider_native" | "app_owned",
+  index: number,
+  status: "running" | "failed",
+  completedAt: string | null,
+  startedAt: string | null = "2026-12-02T09:50:00.000Z",
+) =>
+  Effect.gen(function* () {
+    const store = yield* ProjectionStore.ProjectionStoreV2;
+    const id = NodeId.make(`node:frozen-failure:${origin}`);
+    const threadId = ThreadId.make("thread:frozen-failure");
+    yield* store.apply({
+      id: EventId.make(`event:frozen-failure:${origin}:${index}`),
+      type: "subagent.updated",
+      threadId,
+      nodeId: id,
+      driver,
+      providerInstanceId,
+      occurredAt: DateTime.makeUnsafe("2026-12-02T10:30:00.000Z"),
+      payload: {
+        id,
+        threadId,
+        runId: null,
+        parentNodeId: NodeId.make("node:frozen-failure:coordinator"),
+        origin,
+        createdBy: "agent",
+        driver,
+        providerInstanceId,
+        providerThreadId: null,
+        childThreadId: ThreadId.make(`thread:frozen-failure:${origin}:child`),
+        nativeTaskRef: null,
+        prompt: "Do the work",
+        title: "member",
+        model: null,
+        status,
+        result: null,
+        startedAt: startedAt === null ? null : DateTime.makeUnsafe(startedAt),
+        completedAt: completedAt === null ? null : DateTime.makeUnsafe(completedAt),
+        updatedAt: DateTime.makeUnsafe("2026-12-02T10:30:00.000Z"),
+      },
+    });
+    return id;
+  });
+const subagentCompletedAt = (id: string) =>
+  Effect.gen(function* () {
+    const sql = yield* SqlClient.SqlClient;
+    const rows = yield* sql<{
+      readonly completed_at: string;
+    }>`SELECT completed_at FROM orchestration_v2_projection_subagents WHERE subagent_id=${id}`;
+    return rows.map((row) => row.completed_at);
+  });
+
+it.effect(
+  "keeps a failed subagent's failure time and receipt when the same failure is re-sent",
+  () =>
+    Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      const send = (
+        index: number,
+        status: "running" | "failed",
+        completedAt: string | null,
+        startedAt?: string | null,
+      ) => sendSubagentFailureUpdate("provider_native", index, status, completedAt, startedAt);
+      const id = yield* send(0, "running", null);
+      yield* send(1, "failed", "2026-12-02T10:00:00.000Z", null);
+      yield* send(2, "failed", "2026-12-02T10:05:00.000Z");
+      const frozen = yield* subagentCompletedAt(id);
+      yield* send(3, "running", null);
+      yield* send(4, "failed", "2026-12-02T10:20:00.000Z");
+      const receipts = yield* sql<{
+        readonly attempt_id: string;
+      }>`SELECT attempt_id FROM failure_events WHERE json_extract(evidence,'$.subagentId')=${id} ORDER BY seq`;
+
+      assert.deepEqual(
+        {
+          frozen,
+          receipts: receipts.map((row) => row.attempt_id),
+        },
+        {
+          frozen: ["2026-12-02T10:00:00.000Z"],
+          receipts: [
+            `subagent:["${id}","2026-12-02T10:00:00.000Z"]`,
+            `subagent:["${id}","2026-12-02T10:20:00.000Z"]`,
+          ],
+        },
+      );
+    }).pipe(Effect.provide(layerTest)),
+);
+
+it.effect("keeps an app-owned task's latest failure time, which its read evidence compares", () =>
+  Effect.gen(function* () {
+    yield* sendSubagentFailureUpdate("app_owned", 0, "failed", "2026-12-02T10:00:00.000Z");
+    const id = yield* sendSubagentFailureUpdate(
+      "app_owned",
+      1,
+      "failed",
+      "2026-12-02T10:05:00.000Z",
+    );
+
+    assert.deepEqual(yield* subagentCompletedAt(id), ["2026-12-02T10:05:00.000Z"]);
   }).pipe(Effect.provide(layerTest)),
 );
 
@@ -2247,7 +2352,7 @@ it.effect(
         minutesAgo: number,
         status: "running" | "completed" | "failed" | "cancelled",
         updatedMinutesAgo = minutesAgo,
-        verdict: "approved" | "changes_required" | "blocked" | null = "approved",
+        verdict: "approved" | "changes_required" | "blocked" | "unrecorded" | null = "approved",
         round = 1,
         replacedByMinutesAgo?: number,
       ) => {
@@ -2288,20 +2393,29 @@ it.effect(
               : {
                   replacedByTaskId: NodeId.make(`node:${thread.id}:review:${replacedByMinutesAgo}`),
                 }),
-            ...(status !== "completed"
-              ? { review: { part: 1, round } }
-              : verdict === null
-                ? {}
-                : {
-                    review: {
-                      part: 1,
-                      round,
-                      outcome: {
-                        verdict,
-                        reviewer: { driver, providerInstanceId, model: null },
+            ...(verdict === "unrecorded"
+              ? {
+                  review: {
+                    part: 1,
+                    round,
+                    subject: { head: "a".repeat(40) },
+                    unrecorded: { reason: "restart" as const, cause: "server" as const },
+                  },
+                }
+              : status !== "completed"
+                ? { review: { part: 1, round } }
+                : verdict === null
+                  ? {}
+                  : {
+                      review: {
+                        part: 1,
+                        round,
+                        outcome: {
+                          verdict,
+                          reviewer: { driver, providerInstanceId, model: null },
+                        },
                       },
-                    },
-                  }),
+                    }),
           },
         });
       };
@@ -2625,6 +2739,12 @@ it.effect(
       const retried = yield* create("ready:retry-after-failed-reviewer");
       yield* addReview(retried, 40, "failed", 40, null);
       yield* addReview(retried, 30, "completed");
+      const cutReview = yield* create("not-ready:restart-after-approval");
+      yield* addReview(cutReview, 60, "completed");
+      yield* addReview(cutReview, 40, "cancelled", 40, "unrecorded", 2);
+      const retriedReview = yield* create("ready:retry-after-unrecorded");
+      yield* addReview(retriedReview, 40, "completed", 40, "unrecorded");
+      yield* addReview(retriedReview, 30, "completed");
       // One retry replaces one failed reviewer, never two.
       const twoFailedOneRetry = yield* create("not-ready:two-failed-one-retry");
       yield* addReview(twoFailedOneRetry, 42, "failed", 42, null);
@@ -3167,6 +3287,7 @@ it.effect(
         ThreadId.make("ready:parent-shell"),
         ThreadId.make("ready:recorded-retries"),
         ThreadId.make("ready:retry-after-failed-reviewer"),
+        ThreadId.make("ready:retry-after-unrecorded"),
         ThreadId.make("ready:retry-chain-through-cancelled"),
         ThreadId.make("ready:review-30m"),
         ThreadId.make("ready:sibling-repo-child"),
@@ -3363,6 +3484,19 @@ it.effect("SQL shells flag only an active turn blocked solely on T3 thread waits
         payload,
       });
     const assertBlocked = Effect.fnUntraced(function* (expected: boolean) {
+      const { statements, tracer } = traceSqlStatements();
+      assert.equal(
+        yield* store.isBlockedOnThreadWait(threadId).pipe(Effect.withTracer(tracer)),
+        expected,
+      );
+      // Admission probes live work without loading the chat shell or retained history.
+      const reads = statements
+        .join("\n")
+        .matchAll(/\b(?:FROM|JOIN)\s+orchestration_v2_projection_(\w+)/gi);
+      assert.deepEqual(
+        new Set(Array.from(reads, (match) => match[1])),
+        new Set(["runs", "turn_items"]),
+      );
       const listed = (yield* store.getShellSnapshot()).threads.find((row) => row.id === threadId);
       for (const shell of [yield* store.getThreadShell(threadId), listed]) {
         assert.equal(shell?.activeRunId, run.id);
@@ -3499,6 +3633,23 @@ it.effect("SQL shells flag only an active turn blocked solely on T3 thread waits
     yield* assertBlocked(true);
     yield* updateItem({ ...blockingDelegation, status: "completed", completedAt: at });
     yield* assertBlocked(false);
+
+    // Never lend on the strength of one waiting run while another turn is starting.
+    yield* updateItem(wait);
+    yield* assertBlocked(true);
+    yield* store.apply({
+      id: EventId.make("event:thread-wait:overlap"),
+      type: "run.created",
+      threadId,
+      occurredAt: at,
+      payload: {
+        ...run,
+        id: RunId.make("run:thread-wait:overlap"),
+        ordinal: 3,
+        status: "starting",
+      },
+    });
+    assert.equal(yield* store.isBlockedOnThreadWait(threadId), false);
   }).pipe(Effect.provide(layerTest)),
 );
 
@@ -4694,6 +4845,30 @@ const commandReadsSkipSettledLeafNodes = Effect.gen(function* () {
       },
     });
   }
+  // The shared session also runs another thread's provider thread that no task here names.
+  yield* store.apply({
+    id: EventId.make("event:settled-subagents:provider-thread:other-thread"),
+    type: "provider-thread.updated",
+    threadId,
+    occurredAt: now,
+    payload: {
+      id: ProviderThreadId.make("provider-thread:settled-subagents:other-thread"),
+      appThreadId: ThreadId.make("thread:settled-subagents:other"),
+      driver,
+      providerInstanceId,
+      providerSessionId: sharedSessionId,
+      ownerNodeId: null,
+      nativeThreadRef: null,
+      nativeConversationHeadRef: null,
+      lastRunOrdinal: null,
+      handoffIds: [],
+      forkedFrom: null,
+      status: "idle",
+      firstRunOrdinal: null,
+      createdAt: now,
+      updatedAt: now,
+    },
+  });
   yield* sql`INSERT INTO orchestration_v2_projection_provider_session_bindings
     (provider_session_id, thread_id) VALUES (${sharedSessionId}, ${threadId})`;
   // A command drops the node and the provider thread of each task it drops. The provider thread
@@ -4734,7 +4909,7 @@ const commandReadsSkipSettledLeafNodes = Effect.gen(function* () {
     yield* sql`INSERT INTO sqlite_stat1 VALUES ('orchestration_v2_projection_provider_threads', ${index}, ${stat})`;
   }
   yield* sql`ANALYZE sqlite_schema`;
-  for (const [table, seeks] of [
+  for (const [table, seeks, avoided] of [
     [
       "nodes",
       [
@@ -4744,14 +4919,18 @@ const commandReadsSkipSettledLeafNodes = Effect.gen(function* () {
         "subagents_settled_idx (thread_id=?)",
         "SEARCH run USING COVERING INDEX orchestration_v2_projection_runs_run_status_idx",
       ],
+      [],
     ],
     [
       "provider_threads",
       [
         "SEARCH orchestration_v2_projection_provider_threads USING INTEGER PRIMARY KEY",
-        "provider_threads_session_idx (provider_session_id=?)",
+        "SEARCH shared USING INDEX sqlite_autoindex_orchestration_v2_projection_provider_threads_1 (provider_thread_id=?)",
         "SEARCH run USING COVERING INDEX orchestration_v2_projection_runs_run_status_idx",
       ],
+      // A walk of the shared session reads every task of the thread once per session row: 15 s
+      // per read on a long thread, past the 60 s a client waits for a send (AB#13500).
+      ["provider_threads_session_idx"],
     ],
   ] as const) {
     const query = commandTrace.statements.find((statement) =>
@@ -4762,6 +4941,7 @@ const commandReadsSkipSettledLeafNodes = Effect.gen(function* () {
       .map((row) => row.detail)
       .join("\n");
     for (const seek of seeks) assert.include(plan, seek);
+    for (const walk of avoided) assert.notInclude(plan, walk);
     assert.notInclude(plan, `SCAN orchestration_v2_projection_${table}`);
   }
   const subagentNames = (records: {
@@ -5506,6 +5686,131 @@ const assertProjectScopedShells = Effect.fn("assertProjectScopedShells")(functio
   }
   return { projectId, activeThreadId, forkThreadId, otherThreadId };
 });
+
+it.effect("lists unsettled active thread branches for one project without fork ancestors", () =>
+  Effect.gen(function* () {
+    const store = yield* ProjectionStore.ProjectionStoreV2;
+    const now = yield* DateTime.now;
+    const projectId = ProjectId.make("project:reserved-branches");
+    const otherProjectId = ProjectId.make("project:reserved-branches-other");
+    const id = (name: string) => ThreadId.make(`thread:reserved-branches:${name}`);
+    const create = (input: {
+      readonly name: string;
+      readonly projectId?: ProjectId;
+      readonly branch: string | null;
+      readonly worktreePath: string | null;
+      readonly archivedAt?: DateTime.Utc | null;
+      readonly deletedAt?: DateTime.Utc | null;
+      readonly settledAt?: DateTime.Utc | null;
+      readonly settledOverride?: "active" | "settled" | null;
+      readonly forkedFromThreadId?: ThreadId;
+    }) =>
+      store.apply({
+        id: EventId.make(`event:reserved-branches:${input.name}`),
+        type: "thread.created",
+        threadId: id(input.name),
+        occurredAt: now,
+        payload: {
+          createdBy: "user",
+          creationSource: "web",
+          id: id(input.name),
+          projectId: input.projectId ?? projectId,
+          title: input.name,
+          providerInstanceId,
+          modelSelection,
+          runtimeMode: "full-access",
+          interactionMode: "default",
+          branch: input.branch,
+          worktreePath: input.worktreePath,
+          activeProviderThreadId: null,
+          lineage: {
+            parentThreadId: null,
+            relationshipToParent: null,
+            rootThreadId: id(input.name),
+          },
+          forkedFrom:
+            input.forkedFromThreadId === undefined
+              ? null
+              : {
+                  type: "run",
+                  threadId: input.forkedFromThreadId,
+                  runId: RunId.make("run:reserved-branches:ancestor"),
+                },
+          createdAt: now,
+          updatedAt: now,
+          archivedAt: input.archivedAt ?? null,
+          settledOverride: input.settledOverride ?? null,
+          settledAt: input.settledAt ?? null,
+          lastVisitedAt: null,
+          deletedAt: input.deletedAt ?? null,
+        },
+      });
+
+    yield* create({
+      name: "archived-ancestor",
+      branch: "feat/archived-ancestor",
+      worktreePath: "/repo-wt/archived-ancestor",
+      archivedAt: now,
+    });
+    yield* create({
+      name: "active-unsettled",
+      branch: "feat/active-unsettled",
+      worktreePath: "/repo-wt/active-unsettled",
+    });
+    yield* create({
+      name: "active-fork",
+      branch: "feat/active-fork",
+      worktreePath: "/repo-wt/active-fork",
+      forkedFromThreadId: id("archived-ancestor"),
+    });
+    yield* create({
+      name: "branchless",
+      branch: null,
+      worktreePath: "/repo-wt/branchless",
+    });
+    yield* create({
+      name: "settled-at",
+      branch: "feat/settled-at",
+      worktreePath: "/repo-wt/settled-at",
+      settledAt: now,
+    });
+    yield* create({
+      name: "settled-override",
+      branch: "feat/settled-override",
+      worktreePath: "/repo-wt/settled-override",
+      settledOverride: "settled",
+    });
+    yield* create({
+      name: "deleted",
+      branch: "feat/deleted",
+      worktreePath: "/repo-wt/deleted",
+      deletedAt: now,
+    });
+    yield* create({
+      name: "other-project",
+      projectId: otherProjectId,
+      branch: "feat/other-project",
+      worktreePath: "/repo-wt/other-project",
+    });
+
+    const rows = yield* store.listUnsettledActiveThreadBranches(projectId);
+    assert.sameDeepMembers(
+      [...rows],
+      [
+        {
+          id: id("active-unsettled"),
+          branch: "feat/active-unsettled",
+          worktreePath: "/repo-wt/active-unsettled",
+        },
+        {
+          id: id("active-fork"),
+          branch: "feat/active-fork",
+          worktreePath: "/repo-wt/active-fork",
+        },
+      ],
+    );
+  }).pipe(Effect.provide(layerTest)),
+);
 
 it.effect("SQL shells read a subagent family and a worktree's threads", () =>
   Effect.gen(function* () {
@@ -6410,6 +6715,142 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
           },
         ]);
       }),
+  );
+
+  it.effect("reads a thread's git writes and its command tasks' folders", () =>
+    Effect.gen(function* () {
+      const store = yield* ProjectionStore.ProjectionStoreV2;
+      const sql = yield* SqlClient.SqlClient;
+      const threadId = ThreadId.make("thread:git-writes");
+      const otherThreadId = ThreadId.make("thread:git-writes-other");
+      const longOutput = `${"a".repeat(20_000)}${"b".repeat(20_000)}`;
+      const command = (
+        id: string,
+        thread: ThreadId,
+        ordinal: number,
+        payload: string,
+      ) => sql`INSERT INTO orchestration_v2_projection_turn_items
+        (turn_item_id, thread_id, run_id, ordinal, type, status, updated_at, payload_json)
+        VALUES (${id}, ${thread}, 'run:git-writes', ${ordinal}, 'command_execution', 'completed',
+          '2026-12-14T00:00:00.000Z', ${payload})`;
+      const commandTask = (id: string, origin: string, payload: unknown) =>
+        sql`INSERT INTO orchestration_v2_projection_subagents
+        (subagent_id, thread_id, run_id, parent_node_id, provider, driver, origin, status, updated_at,
+          completion_delivery_state, payload_json)
+        VALUES (${id}, ${threadId}, 'run:git-writes', 'node:git-writes', 'custom', 'custom',
+          ${origin}, 'completed', 'today', 'pending', ${JSON.stringify(payload)})`;
+      yield* command(
+        "item:git-writes:commit",
+        threadId,
+        1,
+        JSON.stringify({ input: "git commit -m fix", output: "[fix/x 1234567] fix" }),
+      );
+      yield* command(
+        "item:git-writes:status",
+        threadId,
+        2,
+        JSON.stringify({ input: "git status" }),
+      );
+      yield* command("item:git-writes:broken", threadId, 3, "{broken git commit");
+      yield* command(
+        "item:git-writes:push",
+        threadId,
+        4,
+        JSON.stringify({ input: "git push -u origin fix/x", output: longOutput }),
+      );
+      yield* command(
+        "item:git-writes:other-thread",
+        otherThreadId,
+        5,
+        JSON.stringify({ input: "git commit -m other", output: "" }),
+      );
+      yield* commandTask("subagent:git-writes:task", "app_owned", { command: { cwd: "/repos/b" } });
+      yield* commandTask("subagent:git-writes:task-2", "app_owned", {
+        command: { cwd: "/repos/b" },
+      });
+      yield* commandTask("subagent:git-writes:native", "provider_native", {
+        command: { cwd: "/repos/native" },
+      });
+
+      const writes = yield* store
+        .getThreadGitWrites(threadId)
+        .pipe(
+          Effect.ensuring(
+            Effect.orDie(
+              Effect.all([
+                sql`DELETE FROM orchestration_v2_projection_turn_items WHERE turn_item_id LIKE 'item:git-writes:%'`,
+                sql`DELETE FROM orchestration_v2_projection_subagents WHERE subagent_id LIKE 'subagent:git-writes:%'`,
+              ]),
+            ),
+          ),
+        );
+
+      assert.deepStrictEqual(writes, {
+        commands: [
+          {
+            input: "git push -u origin fix/x",
+            output: `${"a".repeat(16 * 1024)}\n${"b".repeat(16 * 1024)}`,
+          },
+          { input: "git commit -m fix", output: "[fix/x 1234567] fix" },
+        ],
+        commandTaskFolders: ["/repos/b"],
+      });
+    }),
+  );
+
+  it.effect("reads the revision a thread's latest worktree run started from", () =>
+    Effect.gen(function* () {
+      const store = yield* ProjectionStore.ProjectionStoreV2;
+      const sql = yield* SqlClient.SqlClient;
+      const pinned = "a".repeat(40);
+      const reviewed = "b".repeat(40);
+      const run = (thread: string, ordinal: number, payload: string) =>
+        sql`INSERT INTO orchestration_v2_projection_runs
+          (run_id, thread_id, ordinal, provider, status, requested_at, payload_json)
+          VALUES (${`run:worktree-base:${thread}:${ordinal}`}, ${`thread:worktree-base:${thread}`},
+            ${ordinal}, 'codex', 'completed', '2026-12-18T00:00:00.000Z', ${payload})`;
+      const worktree = (baseRef: unknown, exactCommit?: boolean) =>
+        JSON.stringify({
+          workspacePreparation: {
+            type: "worktree",
+            baseRef,
+            ...(exactCommit === undefined ? {} : { exactCommit }),
+          },
+        });
+      yield* run("pinned", 1, worktree(pinned, true));
+      yield* run("pinned", 2, JSON.stringify({}));
+      yield* run("review-head", 1, worktree(reviewed));
+      yield* run("restarted-on-branch", 1, worktree(pinned, true));
+      yield* run("restarted-on-branch", 2, worktree("main"));
+      yield* run("not-text", 1, worktree(40));
+      yield* run("malformed", 1, "{broken");
+      const read = (thread: string) =>
+        store.getThreadWorktreeBaseRef(ThreadId.make(`thread:worktree-base:${thread}`));
+
+      const baseRefs = yield* Effect.all({
+        pinned: read("pinned"),
+        reviewHead: read("review-head"),
+        restartedOnBranch: read("restarted-on-branch"),
+        notText: read("not-text"),
+        malformed: read("malformed"),
+        noRuns: read("no-runs"),
+      }).pipe(
+        Effect.ensuring(
+          Effect.orDie(
+            sql`DELETE FROM orchestration_v2_projection_runs WHERE run_id LIKE 'run:worktree-base:%'`,
+          ),
+        ),
+      );
+
+      assert.deepStrictEqual(baseRefs, {
+        pinned,
+        reviewHead: reviewed,
+        restartedOnBranch: "main",
+        notText: null,
+        malformed: null,
+        noRuns: null,
+      });
+    }),
   );
 
   it.effect("skips a malformed thread payload when resuming organize-after-run requests", () =>
@@ -11509,6 +11950,8 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
       ]) {
         assert.equal(heldShell.latestRunId, runId);
         assert.equal(heldShell.status, "completed");
+        assert.equal(heldShell.queueHeld, true);
+        assert.equal(heldShell.hasQueuedRuns, true);
       }
 
       yield* projectionStore.apply({
@@ -11531,6 +11974,7 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
       ]) {
         assert.isNull(onlyHeldShell.latestRunId);
         assert.equal(onlyHeldShell.status, "idle");
+        assert.equal(onlyHeldShell.hasQueuedRuns, true);
       }
 
       yield* projectionStore.apply({
@@ -11958,6 +12402,70 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
         occurredAt: now,
         payload: awake,
       });
+    }),
+  );
+
+  it.effect("lists a dropped run through a snooze set while it worked, but not an overload", () =>
+    Effect.gen(function* () {
+      const store = yield* ProjectionStore.ProjectionStoreV2;
+      const now = yield* DateTime.now;
+      const snoozed = Effect.fnUntraced(function* (
+        suffix: string,
+        failureClass: "transport_error" | "provider_error",
+        snoozedAt: DateTime.Utc | null,
+      ) {
+        const failed = yield* failCandidateRun(
+          `snoozed-${suffix}`,
+          failureClass,
+          failureClass === "provider_error" ? "api_error_529" : undefined,
+        );
+        const { thread } = yield* store.getThreadProjection(failed.threadId);
+        yield* store.apply({
+          id: EventId.make(`event:snoozed-${suffix}:snooze`),
+          type: "thread.metadata-updated",
+          threadId: failed.threadId,
+          occurredAt: now,
+          payload: { ...thread, snoozedUntil: DateTime.add(now, { hours: 1 }), snoozedAt },
+        });
+        return { ...failed, thread };
+      });
+      const whileWorking = yield* snoozed(
+        "network-working",
+        "transport_error",
+        DateTime.add(now, { minutes: -5 }),
+      );
+      const unstamped = yield* snoozed("network-unstamped", "transport_error", null);
+      const atStop = yield* snoozed("network-at-stop", "transport_error", now);
+      const afterStop = yield* snoozed(
+        "network-after-stop",
+        "transport_error",
+        DateTime.add(now, { minutes: 5 }),
+      );
+      const overload = yield* snoozed(
+        "overload-working",
+        "provider_error",
+        DateTime.add(now, { minutes: -5 }),
+      );
+
+      const listed = yield* store.getNetworkRecoveryCandidates({
+        now,
+        since: DateTime.add(now, { hours: -24 }),
+      });
+      assert.deepEqual(
+        listed
+          .filter((row) => row.threadId.startsWith("thread:snoozed-"))
+          .map((row) => row.threadId),
+        [unstamped.threadId, whileWorking.threadId],
+      );
+      // The tests share one store, and others read its earliest snooze end.
+      for (const { threadId, thread } of [whileWorking, unstamped, atStop, afterStop, overload])
+        yield* store.apply({
+          id: EventId.make(`event:${threadId}:awake`),
+          type: "thread.metadata-updated",
+          threadId,
+          occurredAt: now,
+          payload: thread,
+        });
     }),
   );
 
@@ -12485,6 +12993,110 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
     }),
   );
 
+  it.effect("a limited Auto chat keeps the tier its own run, else its first run, asked for", () =>
+    Effect.gen(function* () {
+      const store = yield* ProjectionStore.ProjectionStoreV2;
+      const sql = yield* SqlClient.SqlClient;
+      const now = yield* DateTime.now;
+      const suffix = "limit-routing-constraints";
+      const threadId = yield* addRolledBackRecoveryCandidate(suffix);
+      yield* applyFailedRunChain(threadId, [
+        {
+          key: "later-turn",
+          providerInstanceId,
+          failure: {
+            class: "usage_limit",
+            message: "Plan limit reached.",
+            code: "usage_limit_reached",
+            retryable: true,
+            resetAt: "2099-01-01T00:00:00.000Z",
+          },
+        },
+      ]);
+      const { thread, runs } = yield* store.getThreadProjection(threadId);
+      const [first, later] = [runs[0]!, runs[1]!];
+      const routeRun = (
+        run: OrchestrationV2Run,
+        routingConstraints: AutoRoutingConstraints | undefined,
+      ) =>
+        store.apply({
+          id: EventId.make(`event:${suffix}:${run.id}:${routingConstraints?.capabilityTier}`),
+          type: "run.updated",
+          threadId,
+          occurredAt: now,
+          payload: {
+            ...run,
+            autoRoute: {
+              version: 1,
+              selection: modelSelection,
+              driver,
+              entitlement: "codex-plan",
+              decidedAt: DateTime.formatIso(now),
+              workClass: "scheduled",
+              reason: "upcoming_reset",
+              alternative: null,
+              observedAt: DateTime.formatIso(now),
+              resetsAt: null,
+              inventory: "measured",
+              ...(routingConstraints && { routingConstraints }),
+            },
+          },
+        });
+      const limited = store
+        .getLimitRecoveryCandidates({
+          now: DateTime.add(now, { seconds: 10 }),
+          autoResume: true,
+          snooze: false,
+        })
+        .pipe(
+          Effect.map((rows) => rows.find((row) => row.id === threadId)),
+          Effect.tap((row) => Effect.sync(() => assert.equal(row?.latestRunId, later.id))),
+        );
+      const asked = { capabilityTier: "standard", minTier: "fast" } as const;
+
+      yield* routeRun(first, undefined);
+      assert.isUndefined(yield* store.getAutoRoutingConstraints(threadId, later.id));
+      yield* routeRun(first, asked);
+      yield* routeRun(later, undefined);
+      assert.deepEqual(yield* store.getAutoRoutingConstraints(threadId, later.id), asked);
+      assert.deepEqual(yield* store.getAutoRoutingConstraints(threadId), asked);
+
+      assert.isUndefined((yield* limited)?.routingConstraints);
+      yield* store.apply({
+        id: EventId.make(`event:${suffix}:auto`),
+        type: "thread.metadata-updated",
+        threadId,
+        occurredAt: now,
+        payload: { ...thread, modelSelection: { ...thread.modelSelection, quotaAwareAuto: true } },
+      });
+      assert.deepEqual((yield* limited)?.routingConstraints, asked);
+
+      yield* routeRun(later, { capabilityTier: "deep" });
+      assert.deepEqual((yield* limited)?.routingConstraints, { capabilityTier: "deep" });
+      assert.deepEqual(yield* store.getAutoRoutingConstraints(threadId), asked);
+
+      // A newer build can save a tier this one does not know; the sweep must still see the chat.
+      yield* sql`UPDATE orchestration_v2_projection_runs
+        SET payload_json = json_set(
+          payload_json, '$.autoRoute.routingConstraints.capabilityTier', 'a-newer-tier')
+        WHERE run_id = ${later.id}`;
+      // Admission cannot treat undecodable task requirements as an unconstrained route.
+      assert.equal(
+        (yield* store.getAutoRoutingConstraints(threadId, later.id).pipe(Effect.exit))._tag,
+        "Failure",
+      );
+      assert.isUndefined((yield* limited)?.routingConstraints);
+      yield* sql`UPDATE orchestration_v2_projection_runs
+        SET payload_json = json_set(json_remove(payload_json, '$.autoRoute'),
+          '$.queueRoutingConstraints', json('{"minTier":"deep"}'))
+        WHERE run_id = ${later.id}`;
+      assert.deepEqual(yield* store.getAutoRoutingConstraints(threadId, later.id), {
+        minTier: "deep",
+      });
+      yield* sql`DELETE FROM orchestration_v2_projection_turn_items WHERE thread_id = ${threadId}`;
+    }),
+  );
+
   it.effect(
     "leaves latestRunWorkDone false for Antigravity/Claude refusal notices and zero-progress restarted held attempts",
     () =>
@@ -12998,6 +13610,30 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
         DateTime.add(limitItem.updatedAt, { seconds: 1 }),
       );
       assert.deepEqual([...(yield* store.getUsageLimitedProviderInstances(now, coversScope))], []);
+      for (const code of ["api_credit_exhausted", "api_credit_rate_limited"]) {
+        yield* store.apply({
+          id: EventId.make(`event:limit-shell:${code}`),
+          type: "turn-item.updated",
+          threadId,
+          runId: original.id,
+          nodeId: original.rootNodeId!,
+          driver,
+          providerInstanceId,
+          occurredAt: now,
+          payload: { ...limitItem, failure: { ...limitItem.failure, code } },
+        });
+        assert.deepEqual(
+          (yield* store.getUsageLimitedProviderInstances(now, coversScope)).get(providerInstanceId),
+          [
+            {
+              resetAt: limitItem.failure.resetAt,
+              refusedAt: DateTime.formatIso(limitItem.updatedAt),
+              apiCredit: true,
+            },
+          ],
+          "A plan retry never releases an API-credit refusal",
+        );
+      }
       yield* liftSql`DELETE FROM orchestration_v2_usage_limit_lifts`;
       yield* store.apply({
         id: EventId.make("event:limit-shell:app-cap"),
@@ -17688,6 +18324,348 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
           waiting: true,
         })).find((row) => row.id === threadId);
         assert.isUndefined(afterPriorWork?.scheduledTaskFallbackModelSelections);
+      }),
+  );
+
+  it.effect(
+    "keeps finished delegated tasks awaiting delivery in shells and settlement until delivered",
+    () =>
+      Effect.gen(function* () {
+        const store = yield* ProjectionStore.ProjectionStoreV2;
+        const threadId = ThreadId.make("thread:undelivered-delegates");
+        const run1Id = RunId.make("run:undelivered-delegates:1");
+        const run2Id = RunId.make("run:undelivered-delegates:2");
+        const queuedRunId = RunId.make("run:undelivered-delegates:3");
+        const subagentId = NodeId.make("node:undelivered-delegates:subagent");
+        const childThreadId = ThreadId.make("thread:undelivered-delegates:child");
+        const at = DateTime.makeUnsafe("2026-12-20T12:25:00.000Z");
+        const later = DateTime.makeUnsafe("2026-12-20T12:30:00.000Z");
+
+        yield* store.apply({
+          id: EventId.make("event:undelivered-delegates:thread"),
+          type: "thread.created",
+          threadId,
+          occurredAt: at,
+          payload: {
+            createdBy: "user",
+            creationSource: "web",
+            id: threadId,
+            projectId: ProjectId.make("project:undelivered-delegates"),
+            title: "Undelivered delegates",
+            providerInstanceId,
+            modelSelection,
+            runtimeMode: "full-access",
+            interactionMode: "default",
+            branch: null,
+            worktreePath: null,
+            activeProviderThreadId: null,
+            lineage: { parentThreadId: null, relationshipToParent: null, rootThreadId: threadId },
+            forkedFrom: null,
+            createdAt: at,
+            updatedAt: at,
+            archivedAt: null,
+            settledOverride: null,
+            settledAt: null,
+            lastVisitedAt: null,
+            deletedAt: null,
+          },
+        });
+        yield* store.apply({
+          id: EventId.make("event:undelivered-delegates:run1"),
+          type: "run.updated",
+          threadId,
+          runId: run1Id,
+          providerInstanceId,
+          occurredAt: at,
+          payload: {
+            id: run1Id,
+            threadId,
+            ordinal: 1,
+            userMessageId: MessageId.make("message:undelivered-delegates:1"),
+            providerInstanceId,
+            modelSelection,
+            providerThreadId: null,
+            status: "completed",
+            activeAttemptId: null,
+            rootNodeId: null,
+            requestedAt: at,
+            startedAt: at,
+            completedAt: at,
+            checkpointId: null,
+            contextHandoffId: null,
+            delegatedCompletion: {
+              disposition: "open",
+              nextGeneration: 2,
+              delivery: {
+                generation: 1,
+                messageId: MessageId.make("message:undelivered-delegates:wake"),
+                taskIds: [subagentId],
+              },
+            },
+          },
+        });
+        yield* store.apply({
+          id: EventId.make("event:undelivered-delegates:run2"),
+          type: "run.updated",
+          threadId,
+          runId: run2Id,
+          providerInstanceId,
+          occurredAt: at,
+          payload: {
+            id: run2Id,
+            threadId,
+            ordinal: 2,
+            userMessageId: MessageId.make("message:undelivered-delegates:2"),
+            providerInstanceId,
+            modelSelection,
+            providerThreadId: null,
+            status: "completed",
+            activeAttemptId: null,
+            rootNodeId: null,
+            requestedAt: at,
+            startedAt: at,
+            completedAt: at,
+            checkpointId: null,
+            contextHandoffId: null,
+          },
+        });
+        const subagentPayload = {
+          id: subagentId,
+          threadId,
+          runId: run1Id,
+          parentNodeId: NodeId.make("node:undelivered-delegates:root"),
+          origin: "app_owned" as const,
+          createdBy: "agent" as const,
+          driver,
+          providerInstanceId,
+          providerThreadId: null,
+          childThreadId,
+          nativeTaskRef: null,
+          prompt: "Inspect prior art",
+          title: "Worktree queue · prior art",
+          model: null,
+          status: "completed" as const,
+          result: "Done",
+          completionDelivery: { state: "claimed" as const, observedByRunId: null },
+          startedAt: at,
+          completedAt: later,
+          updatedAt: later,
+        };
+        yield* store.apply({
+          id: EventId.make("event:undelivered-delegates:subagent-claimed"),
+          type: "subagent.updated",
+          threadId,
+          runId: run1Id,
+          nodeId: subagentId,
+          driver,
+          providerInstanceId,
+          occurredAt: later,
+          payload: subagentPayload,
+        });
+
+        const expectedUndelivered = {
+          count: 1,
+          counts: { subagent: 1, command: 0 },
+          oldestCompletedAt: later,
+          items: [
+            {
+              taskId: String(subagentId),
+              kind: "subagent" as const,
+              label: "Worktree queue · prior art",
+              childThreadId,
+              completedAt: later,
+            },
+          ],
+        };
+        const shellIdle = yield* store.getThreadShell(threadId);
+        const [candidateIdle] = yield* store.getSettlementCandidates(threadId);
+        // Finished results stay separate from pendingBackgroundTasks so they never grant live MCP authority.
+        assert.deepEqual(shellIdle?.pendingBackgroundTasks, []);
+        assert.deepEqual(shellIdle?.undeliveredResults, expectedUndelivered);
+        assert.isFalse(isLiveCallerShell(shellIdle, providerInstanceId));
+        assert.equal(shellIdle?.status, "completed");
+        assert.deepEqual(candidateIdle?.pendingBackgroundTasks, shellIdle?.pendingBackgroundTasks);
+        yield* assertShellIndexCoversShells();
+
+        // SQL and TS must agree on claimed cohort membership and cap oversized remote labels.
+        const straySubagentId = NodeId.make("node:undelivered-delegates:stray");
+        const strayAt = DateTime.add(later, { seconds: 1 });
+        yield* store.apply({
+          id: EventId.make("event:undelivered-delegates:subagent-stray"),
+          type: "subagent.updated",
+          threadId,
+          runId: run1Id,
+          nodeId: straySubagentId,
+          driver,
+          providerInstanceId,
+          occurredAt: strayAt,
+          payload: {
+            ...subagentPayload,
+            id: straySubagentId,
+            childThreadId: null,
+            remoteChild: {
+              environmentId: EnvironmentId.make("env:remote"),
+              threadId: ThreadId.make("thread:remote-child"),
+              label: "m".repeat(500),
+            },
+            title: "Stray claimed sibling",
+            completedAt: strayAt,
+            updatedAt: strayAt,
+          },
+        });
+        const wakeRunId = RunId.make("run:undelivered-delegates:wake");
+        yield* store.apply({
+          id: EventId.make("event:undelivered-delegates:wake-running"),
+          type: "run.updated",
+          threadId,
+          runId: wakeRunId,
+          providerInstanceId,
+          occurredAt: strayAt,
+          payload: {
+            id: wakeRunId,
+            threadId,
+            ordinal: 4,
+            userMessageId: MessageId.make("message:undelivered-delegates:wake"),
+            providerInstanceId,
+            modelSelection,
+            providerThreadId: null,
+            status: "running",
+            activeAttemptId: null,
+            rootNodeId: null,
+            requestedAt: strayAt,
+            startedAt: strayAt,
+            completedAt: null,
+            checkpointId: null,
+            contextHandoffId: null,
+          },
+        });
+        const shellDuringWake = yield* store.getThreadShell(threadId);
+        // Only `subagentId` is in `delivery.taskIds`; `straySubagentId` remains owed and its remote label is capped.
+        assert.equal(shellDuringWake?.undeliveredResults?.count, 1);
+        assert.equal(
+          shellDuringWake?.undeliveredResults?.items[0]?.taskId,
+          String(straySubagentId),
+        );
+        assert.equal(shellDuringWake?.undeliveredResults?.items[0]?.remoteChild?.label.length, 200);
+        yield* assertShellIndexCoversShells();
+
+        // Finish the wake run and clear the stray task so the rest of the lifecycle checks stay isolated.
+        yield* store.apply({
+          id: EventId.make("event:undelivered-delegates:wake-completed"),
+          type: "run.updated",
+          threadId,
+          runId: wakeRunId,
+          providerInstanceId,
+          occurredAt: strayAt,
+          payload: {
+            id: wakeRunId,
+            threadId,
+            ordinal: 4,
+            userMessageId: MessageId.make("message:undelivered-delegates:wake"),
+            providerInstanceId,
+            modelSelection,
+            providerThreadId: null,
+            status: "completed",
+            activeAttemptId: null,
+            rootNodeId: null,
+            requestedAt: strayAt,
+            startedAt: strayAt,
+            completedAt: strayAt,
+            checkpointId: null,
+            contextHandoffId: null,
+          },
+        });
+        yield* store.apply({
+          id: EventId.make("event:undelivered-delegates:stray-delivered"),
+          type: "subagent.updated",
+          threadId,
+          runId: run1Id,
+          nodeId: straySubagentId,
+          driver,
+          providerInstanceId,
+          occurredAt: strayAt,
+          payload: {
+            ...subagentPayload,
+            id: straySubagentId,
+            childThreadId: null,
+            title: "Stray claimed sibling",
+            completionDelivery: { state: "delivered" as const, observedByRunId: null },
+            completedAt: strayAt,
+            updatedAt: strayAt,
+          },
+        });
+
+        // Both the shell read and `may_be_live` hit the sparse partial index instead of scanning settled rows.
+        const sql = yield* SqlClient.SqlClient;
+        const plan = yield* sql<{ readonly detail: string }>`
+          EXPLAIN QUERY PLAN
+          SELECT subagent.thread_id
+          FROM orchestration_v2_projection_subagents subagent
+          WHERE subagent.status IN ('completed', 'failed', 'cancelled', 'interrupted')
+            AND subagent.completion_delivery_state IN ('pending', 'claimed')
+            AND subagent.origin = 'app_owned'
+        `;
+        assert.isTrue(
+          plan.some((row) =>
+            row.detail.includes("orchestration_v2_projection_subagents_undelivered_idx"),
+          ),
+          `Expected partial undelivered index in query plan, got: ${plan.map((r) => r.detail).join(" | ")}`,
+        );
+
+        // Sending a follow-up queued during update drain keeps the finished task visible.
+        const queuedAt = DateTime.add(later, { seconds: 5 });
+        yield* store.apply({
+          id: EventId.make("event:undelivered-delegates:run3-queued"),
+          type: "run.updated",
+          threadId,
+          runId: queuedRunId,
+          providerInstanceId,
+          occurredAt: queuedAt,
+          payload: {
+            id: queuedRunId,
+            threadId,
+            ordinal: 5,
+            userMessageId: MessageId.make("message:undelivered-delegates:3"),
+            providerInstanceId,
+            modelSelection,
+            providerThreadId: null,
+            status: "queued",
+            queueHeldByUpdateDrain: true,
+            activeAttemptId: null,
+            rootNodeId: null,
+            requestedAt: queuedAt,
+            startedAt: null,
+            completedAt: null,
+            checkpointId: null,
+            contextHandoffId: null,
+          },
+        });
+        const shellQueued = yield* store.getThreadShell(threadId);
+        assert.deepEqual(shellQueued?.pendingBackgroundTasks, []);
+        assert.deepEqual(shellQueued?.undeliveredResults, expectedUndelivered);
+        assert.equal(shellQueued?.status, "queued");
+        yield* assertShellIndexCoversShells();
+
+        // Once delivered, the finished task clears undeliveredResults everywhere.
+        yield* store.apply({
+          id: EventId.make("event:undelivered-delegates:subagent-delivered"),
+          type: "subagent.updated",
+          threadId,
+          runId: run1Id,
+          nodeId: subagentId,
+          driver,
+          providerInstanceId,
+          occurredAt: DateTime.add(later, { seconds: 10 }),
+          payload: {
+            ...subagentPayload,
+            completionDelivery: { state: "delivered", observedByRunId: null },
+            updatedAt: DateTime.add(later, { seconds: 10 }),
+          },
+        });
+        const shellDelivered = yield* store.getThreadShell(threadId);
+        assert.deepEqual(shellDelivered?.pendingBackgroundTasks, []);
+        assert.isUndefined(shellDelivered?.undeliveredResults);
+        yield* assertShellIndexCoversShells();
       }),
   );
 });

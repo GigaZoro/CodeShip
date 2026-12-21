@@ -313,6 +313,7 @@ import * as AnalyticsService from "./telemetry/AnalyticsService.ts";
 import { commandFeatureUsage, featureUsage } from "./telemetry/FeatureUsage.ts";
 import type { TelemetryOwner } from "./telemetry/Identify.ts";
 import * as ApiCreditUsage from "./provider/ApiCreditUsage.ts";
+import * as ApiCreditRecovery from "./provider/ApiCreditRecovery.ts";
 import * as UsageService from "./usage/UsageService.ts";
 import * as TraceDiagnostics from "./diagnostics/TraceDiagnostics.ts";
 import * as TriageService from "./triage/TriageService.ts";
@@ -1621,6 +1622,10 @@ export const layerWsRpc = (
       const apiCreditUsage = yield* ApiCreditUsage.ApiCreditUsage;
       const usageLimitSources = yield* UsageLimitSources.UsageLimitSources;
       const accountRouting = yield* AccountRouting.AccountRouting;
+      const apiCreditRecovery = yield* ApiCreditRecovery.ApiCreditRecovery;
+      const creditFailure =
+        (operation: string) => (error: ApiCreditRecovery.ApiCreditRecoveryError) =>
+          new ProviderSetupError({ instanceId: error.instanceId, operation, detail: error.detail });
       const resetCreditRedemption = yield* ResetCreditRedemption.ResetCreditRedemption;
       const manualSteps = yield* ThreadPageManualSteps.ThreadPageManualSteps;
       const detectedManualSteps = yield* DetectedManualSteps.DetectedManualSteps;
@@ -2966,14 +2971,30 @@ export const layerWsRpc = (
                 new ProviderSetupError({
                   instanceId: error.instanceId,
                   operation: "retry-usage-limit",
-                  detail:
-                    error._tag === "ApiCreditRecoveryError"
-                      ? error.detail
-                      : "Provider instance not found.",
+                  detail: "Provider instance not found.",
                   cause: error,
                 }),
             ),
           ),
+        [WS_METHODS.providerCheckApiCredit]: (input) =>
+          apiCreditRecovery
+            .check(input.instanceId)
+            .pipe(
+              Effect.as({ apiCreditChecked: true as const }),
+              Effect.mapError(creditFailure("check-api-credit")),
+            ),
+        [WS_METHODS.providerPrepareApiCreditBilling]: (input) =>
+          apiCreditRecovery
+            .prepareBilling(input)
+            .pipe(Effect.mapError(creditFailure("prepare-api-credit-billing"))),
+        [WS_METHODS.providerConfirmApiCreditBilling]: (input) =>
+          apiCreditRecovery
+            .confirmBilling(input)
+            .pipe(Effect.mapError(creditFailure("confirm-api-credit-billing"))),
+        [WS_METHODS.providerLiftApiCreditChargeStop]: (input) =>
+          apiCreditRecovery
+            .confirmBilling(input, input.chargeStoppedAt)
+            .pipe(Effect.mapError(creditFailure("lift-api-credit-charge-stop"))),
         [WS_METHODS.providerUsageHolds]: () =>
           accountRouting.holds.pipe(Effect.map((holds) => ({ holds }))),
         [WS_METHODS.providerThreadLimitStand]: (input) =>
@@ -3040,6 +3061,9 @@ export const layerWsRpc = (
           Effect.fnUntraced(function* (rule) {
             return yield* keybindings.removeKeybindingRule(rule);
           }),
+        [WS_METHODS.serverWorktreeQueue]: (input) => storageCleanup.worktreeQueue(input),
+        [WS_METHODS.serverWorktreeQueueAction]: (input) =>
+          storageCleanup.worktreeQueueAction(input),
         [WS_METHODS.serverRunStorageCleanup]: () => storageCleanup.runNow,
         [WS_METHODS.serverGetStorageCleanupReport]: () => storageCleanup.reports,
         [WS_METHODS.serverGetDatabaseStorage]: () => databaseStorage.status,
@@ -3047,7 +3071,21 @@ export const layerWsRpc = (
         [WS_METHODS.manualStepsDetected]: Effect.fn("manualSteps.detected")(function* () {
           const result = yield* detectedManualSteps.list;
           const repairs = yield* repairStatus;
-          return repairs.length ? { ...result, repairs } : result;
+          // A notice that cannot be read must never hide the sign-ins beside it.
+          const starvation = yield* scheduledTasks.memoryStarvation.pipe(
+            Effect.catch((cause) =>
+              Effect.logWarning("Could not read memory refusals", { cause }).pipe(Effect.as(null)),
+            ),
+          );
+          const memoryStarvation =
+            starvation === null
+              ? null
+              : { ...starvation, machine: (yield* serverEnvironment.getDescriptor).label };
+          return {
+            ...result,
+            ...(repairs.length ? { repairs } : {}),
+            ...(memoryStarvation === null ? {} : { memoryStarvation }),
+          };
         }),
         [WS_METHODS.manualStepsReview]: (input) => manualStepReviews.review(input),
         [WS_METHODS.manualStepsReviewAgain]: (input) => manualStepReviews.reviewAgain(input),
@@ -3101,7 +3139,9 @@ export const layerWsRpc = (
         [WS_METHODS.listSettlementRequests]: () => settlements.list(currentSession),
         [WS_METHODS.decideSettlementRequest]: (input) => settlements.decide(currentSession, input),
         [WS_METHODS.peerLinksLink]: (input) =>
-          peerLinkBack.link(input, { scopes: currentSession.scopes }),
+          peerLinkBack
+            .link(input, { scopes: currentSession.scopes })
+            .pipe(Effect.map((linked) => PeerLinkBack.backForClient(linked, input.reverse))),
         [WS_METHODS.peerLinksUnlink]: ({ environmentId }) => peerLinks.unlink(environmentId),
         [WS_METHODS.peerLinksSubscribeThread]: (input) => peerThreadRelay.subscribe(input),
         [WS_METHODS.peerLinksThreadHistoryPage]: (input) =>
@@ -3119,6 +3159,14 @@ export const layerWsRpc = (
         [WS_METHODS.peerLinksAnswerRequest]: (input) =>
           Effect.annotateCurrentSpan({ "orchestration_v2.thread_id": input.threadId }).pipe(
             Effect.andThen(peerLinkRequests.answer(input, { scopes: currentSession.scopes })),
+            Effect.map(
+              (answered) =>
+                answered &&
+                PeerLinkBack.backForClient(
+                  answered,
+                  input.answer.type === "link" ? input.answer.reverse : undefined,
+                ),
+            ),
           ),
         [WS_METHODS.serverGetSettings]: (_input) =>
           Effect.map(serverSettings.getSettings, (settings) =>

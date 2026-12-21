@@ -6,7 +6,7 @@ import {
   AuthAccessTokenType,
 } from "@t3tools/contracts/auth";
 import { EnvironmentHttpApi } from "@t3tools/contracts/environmentHttp";
-import { expect, it } from "@effect/vitest";
+import { describe, expect, it } from "@effect/vitest";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
 import * as SecureRandom from "effect/crypto/SecureRandom";
@@ -265,3 +265,176 @@ it.live("checks token-endpoint DPoP proofs without writing replay state", () =>
     );
   }).pipe(Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))),
 );
+
+describe("moving a renewable session to a new DPoP key over /oauth/token", () => {
+  const url = "http://127.0.0.1/oauth/token";
+  const tokenRequest = (input: {
+    readonly subjectToken: string;
+    readonly subjectTokenType: string;
+    readonly proof: string;
+    readonly subjectTokenProof?: string;
+  }) =>
+    new Request(url, {
+      method: "POST",
+      headers: { host: "127.0.0.1", dpop: input.proof },
+      body: new URLSearchParams({
+        grant_type: AuthTokenExchangeGrantType,
+        subject_token: input.subjectToken,
+        subject_token_type: input.subjectTokenType,
+        requested_token_type: AuthAccessTokenType,
+        ...(input.subjectTokenProof ? { subject_token_dpop_proof: input.subjectTokenProof } : {}),
+      }),
+    });
+  // The web handler runs on its own runtime, so proofs need wall-clock time.
+  const withPairedDevice = <A>(
+    use: (input: {
+      readonly send: (request: Request) => Promise<Response>;
+      readonly written: ReadonlyArray<string>;
+      readonly current: ReturnType<typeof makeDpopKey>;
+      readonly pairedToken: string;
+      readonly iat: number;
+    }) => Promise<A>,
+  ) =>
+    Effect.gen(function* () {
+      const random = yield* SecureRandom.SecureRandom;
+      const written: Array<string> = [];
+      const recordingSecretStore = ServerSecretStore.ServerSecretStore.of({
+        get: () => Effect.succeedNone,
+        set: () => Effect.void,
+        create: (name) => Effect.sync(() => void written.push(name)),
+        getOrCreateRandom: () => Effect.die("Not used by these routes."),
+        remove: () => Effect.void,
+      });
+      const requestContext = Context.make(SecureRandom.SecureRandom, random).pipe(
+        Context.add(ServerSecretStore.ServerSecretStore, recordingSecretStore),
+      );
+      const iat = Math.floor((yield* DateTime.now).epochMilliseconds / 1_000);
+      return yield* Effect.acquireUseRelease(
+        Effect.sync(() => HttpRouter.toWebHandler(layerRoutes, { disableLogger: true })),
+        (environment) =>
+          Effect.promise(async () => {
+            const send = (request: Request) => environment.handler(request, requestContext);
+            const dev = await send(
+              postJson("/api/auth/browser-session", { credential: DEV_TOKEN }),
+            );
+            const devCookie = dev.headers
+              .getSetCookie()
+              .find((cookie) => cookie.startsWith("t3_dev_session_"))
+              ?.split(";", 1)[0];
+            const pairing = (await (
+              await send(
+                postJson(
+                  "/api/auth/pairing-token",
+                  { scopes: ["orchestration:read"] },
+                  { cookie: devCookie ?? "" },
+                ),
+              )
+            ).json()) as { credential: string };
+            const current = makeDpopKey();
+            const paired = (await (
+              await send(
+                tokenRequest({
+                  subjectToken: pairing.credential,
+                  subjectTokenType: AuthEnvironmentBootstrapTokenType,
+                  proof: current.sign({ method: "POST", url, token: "", iat }),
+                }),
+              )
+            ).json()) as { access_token: string };
+            written.length = 0;
+            return use({ send, written, current, pairedToken: paired.access_token, iat });
+          }),
+        (environment) => Effect.promise(() => environment.dispose()),
+      );
+    }).pipe(Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)));
+
+  it.live("moves the session to the DPoP header's key, and records both proofs", () =>
+    withPairedDevice(async ({ send, written, current, pairedToken, iat }) => {
+      const next = makeDpopKey();
+      const proof = next.sign({ method: "POST", url, token: "", iat });
+      const renewWith = (token: string, key: ReturnType<typeof makeDpopKey>) =>
+        send(
+          tokenRequest({
+            subjectToken: token,
+            subjectTokenType: AuthAccessTokenType,
+            proof: key.sign({ method: "POST", url, token: "", iat }),
+          }),
+        );
+
+      const moved = await send(
+        tokenRequest({
+          subjectToken: pairedToken,
+          subjectTokenType: AuthAccessTokenType,
+          proof,
+          subjectTokenProof: current.sign({ method: "POST", url, token: proof, iat }),
+        }),
+      );
+      const movedBody = (await moved.json()) as { access_token: string; token_type: string };
+      const recorded = written.length;
+      const oldRenewal = await renewWith(pairedToken, current);
+      const newRenewal = await renewWith(movedBody.access_token, next);
+
+      expect(moved.status).toBe(200);
+      expect(movedBody.token_type).toBe("DPoP");
+      expect(recorded).toBe(2);
+      expect(oldRenewal.status).toBe(401);
+      expect(newRenewal.status).toBe(200);
+    }),
+  );
+
+  it.live("refuses a current-key proof that does not sign the DPoP header's proof", () =>
+    withPairedDevice(async ({ send, written, current, pairedToken, iat }) => {
+      const next = makeDpopKey();
+
+      const refused = await send(
+        tokenRequest({
+          subjectToken: pairedToken,
+          subjectTokenType: AuthAccessTokenType,
+          proof: next.sign({ method: "POST", url, token: "", iat }),
+          subjectTokenProof: current.sign({ method: "POST", url, token: "another-proof", iat }),
+        }),
+      );
+
+      expect(refused.status).toBe(401);
+      expect(refused.headers.get("www-authenticate")).toBe("DPoP");
+      expect(await refused.json()).toMatchObject({ dpopFailureReason: "token_mismatch" });
+      expect(written).toEqual([]);
+    }),
+  );
+
+  it.live("refuses a move that proves only the new key as key_mismatch", () =>
+    withPairedDevice(async ({ send, written, pairedToken, iat }) => {
+      const refused = await send(
+        tokenRequest({
+          subjectToken: pairedToken,
+          subjectTokenType: AuthAccessTokenType,
+          proof: makeDpopKey().sign({ method: "POST", url, token: "", iat }),
+        }),
+      );
+
+      expect(refused.status).toBe(401);
+      expect(await refused.json()).toMatchObject({ dpopFailureReason: "key_mismatch" });
+      expect(written).toEqual([]);
+    }),
+  );
+
+  it.live("refuses a current-key proof beside a pairing credential", () =>
+    withPairedDevice(async ({ send, current, iat }) => {
+      const next = makeDpopKey();
+      const proof = next.sign({ method: "POST", url, token: "", iat });
+
+      const refused = await send(
+        tokenRequest({
+          subjectToken: DEV_TOKEN,
+          subjectTokenType: AuthEnvironmentBootstrapTokenType,
+          proof,
+          subjectTokenProof: current.sign({ method: "POST", url, token: proof, iat }),
+        }),
+      );
+      const body = await refused.json();
+
+      expect(refused.status).toBe(401);
+      expect(body).toMatchObject({ reason: "invalid_credential" });
+      expect(body).not.toHaveProperty("dpopFailureReason");
+    }),
+  );
+});

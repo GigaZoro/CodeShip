@@ -471,6 +471,8 @@ import {
   ProviderConsumeResetCreditInput,
   ProviderConsumeResetCreditResult,
   ProviderCreditGrantsResult,
+  ProviderApiCreditBillingConfirmation,
+  ProviderApiCreditBillingReview,
   ProviderRetryUsageLimitResult,
   ProviderThreadLimitStandResult,
   ProviderUsageHoldsResult,
@@ -507,6 +509,10 @@ import {
   ManualStepStartChatResult,
 } from "./manualSteps.ts";
 import {
+  WorktreeQueueQuery,
+  WorktreeQueueAction,
+  WorktreeQueuePage,
+  WorktreeQueueError,
   StorageCleanupReport,
   DatabaseReclaimError,
   DatabaseStorageStatus,
@@ -708,6 +714,34 @@ const WsProviderRetryUsageLimitRpc = Rpc.make(WS_METHODS.providerRetryUsageLimit
   }),
   success: ProviderRetryUsageLimitResult,
   error: Schema.Union([ProviderSetupError, EnvironmentAuthorizationError]),
+});
+
+const WsProviderCheckApiCreditRpc = Rpc.make(WS_METHODS.providerCheckApiCredit, {
+  payload: ProviderSetupInput,
+  success: ProviderRetryUsageLimitResult,
+  error: ProviderSetupRpcError,
+});
+
+const WsProviderPrepareApiCreditBillingRpc = Rpc.make(WS_METHODS.providerPrepareApiCreditBilling, {
+  payload: ProviderApiCreditBillingReview,
+  success: Schema.String,
+  error: ProviderSetupRpcError,
+});
+
+const WsProviderConfirmApiCreditBillingRpc = Rpc.make(WS_METHODS.providerConfirmApiCreditBilling, {
+  payload: ProviderApiCreditBillingConfirmation,
+  success: Schema.Void,
+  error: ProviderSetupRpcError,
+});
+
+const WsProviderLiftApiCreditChargeStopRpc = Rpc.make(WS_METHODS.providerLiftApiCreditChargeStop, {
+  payload: Schema.Struct({
+    ...ProviderApiCreditBillingConfirmation.fields,
+    /** An open dialog must never acknowledge a later charge. */
+    chargeStoppedAt: IsoDateTime,
+  }),
+  success: Schema.Void,
+  error: ProviderSetupRpcError,
 });
 
 const WsProviderUsageHoldsRpc = Rpc.make(WS_METHODS.providerUsageHolds, {
@@ -954,6 +988,16 @@ const WsServerDrainForUpdateRpc = Rpc.make(WS_METHODS.serverDrainForUpdate, {
   error: Schema.Union([OrchestrationV2RestartHoldError, EnvironmentAuthorizationError]),
 });
 
+const WsServerWorktreeQueueRpc = Rpc.make(WS_METHODS.serverWorktreeQueue, {
+  payload: WorktreeQueueQuery,
+  success: WorktreeQueuePage,
+  error: Schema.Union([WorktreeQueueError, EnvironmentAuthorizationError]),
+});
+const WsServerWorktreeQueueActionRpc = Rpc.make(WS_METHODS.serverWorktreeQueueAction, {
+  payload: WorktreeQueueAction,
+  success: Schema.Void,
+  error: Schema.Union([WorktreeQueueError, EnvironmentAuthorizationError]),
+});
 const WsServerRunStorageCleanupRpc = Rpc.make(WS_METHODS.serverRunStorageCleanup, {
   payload: Schema.Struct({}),
   success: StorageCleanupReport,
@@ -2766,6 +2810,10 @@ export const WsRpcGroup = RpcGroup.make(
   WsServerUpdateProviderRpc,
   WsProviderConsumeResetCreditRpc,
   WsProviderRetryUsageLimitRpc,
+  WsProviderCheckApiCreditRpc,
+  WsProviderPrepareApiCreditBillingRpc,
+  WsProviderConfirmApiCreditBillingRpc,
+  WsProviderLiftApiCreditChargeStopRpc,
   WsProviderUsageHoldsRpc,
   WsProviderThreadLimitStandRpc,
   WsProviderCreditGrantsRpc,
@@ -2806,6 +2854,8 @@ export const WsRpcGroup = RpcGroup.make(
   WsServerCommitDesktopUpdateRpc,
   WsServerUpsertKeybindingRpc,
   WsServerRemoveKeybindingRpc,
+  WsServerWorktreeQueueRpc,
+  WsServerWorktreeQueueActionRpc,
   WsServerRunStorageCleanupRpc,
   WsServerGetStorageCleanupReportRpc,
   WsServerGetDatabaseStorageRpc,

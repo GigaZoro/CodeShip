@@ -24,6 +24,7 @@ import { formatRelativeTimeLabel } from "~/timestampFormat";
 import { buildThreadRouteParams } from "~/threadRoutes";
 import { useUiStateStore } from "~/uiStateStore";
 import { hasUnseenCompletion, resolveThreadLastVisitedAt } from "../Sidebar.logic";
+import { visibleNeedsYouAtom } from "../sidebar/needsYouColumn";
 import { resolveThreadRowStatus, ThreadRowStatusContent } from "../sidebar/threadRowStatus";
 import { selectDraftRecentThreads } from "./DraftRecentThreads.logic";
 
@@ -126,11 +127,13 @@ export function DraftRecentThreads(props: { readonly draftTarget: ComposerThread
 function DraftRecentThreadLists() {
   const threads = useQuietThreadShells();
   const { threads: waiting, later } = useAtomValue(environmentThreadShells.needsYouThreadsAtom);
+  const visibleNeedsYou = useAtomValue(visibleNeedsYouAtom);
   const hiddenTaskThreadKeys = useAtomValue(draftHiddenTaskThreadKeysAtom);
   const delegatedUnderParent = useDelegatedUnderParent();
   const scopedProjectKeys = useSidebarScopedProjectKeys();
   const projects = useProjects();
   const lists = selectDraftRecentThreads(threads, {
+    visibleNeedsYou,
     waiting,
     later,
     delegatedUnderParent,

@@ -27,6 +27,7 @@ import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, it } from "@effect/vitest";
 import { AgentScope } from "@t3tools/shared/AgentScope";
+import { makeSleepingHost } from "@t3tools/shared/testing/hostSleep";
 import * as Cause from "effect/Cause";
 import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
@@ -35,6 +36,7 @@ import * as Exit from "effect/Exit";
 import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
+import * as Logger from "effect/Logger";
 import * as Option from "effect/Option";
 import * as Queue from "effect/Queue";
 import * as Ref from "effect/Ref";
@@ -503,6 +505,7 @@ const makeProviderAdapter = Effect.fnUntraced(function* (
     readonly loadedThreadNeedsResume?: Effect.Effect<boolean>;
     readonly backgroundTasksEndWithProcess?: boolean;
     readonly hangSessionScopeClose?: boolean;
+    readonly beforeResume?: Effect.Effect<void>;
     readonly startTurn?: Effect.Effect<void, ProviderAdapter.ProviderAdapterProtocolError>;
     readonly interruptTurn?: Effect.Effect<void>;
     readonly beforeUnload?: Effect.Effect<void>;
@@ -641,10 +644,15 @@ const makeProviderAdapter = Effect.fnUntraced(function* (
             : { loadedThreadNeedsResume: () => options.loadedThreadNeedsResume! }),
           ensureThread: () => unimplemented("ensureThread unused in test"),
           resumeThread: (threadInput) =>
-            Ref.update(state, (current) => ({
-              ...current,
-              resumeCount: current.resumeCount + 1,
-            })).pipe(Effect.as(threadInput.providerThread)),
+            (options.beforeResume ?? Effect.void).pipe(
+              Effect.andThen(
+                Ref.update(state, (current) => ({
+                  ...current,
+                  resumeCount: current.resumeCount + 1,
+                })),
+              ),
+              Effect.as(threadInput.providerThread),
+            ),
           startTurn: () => options.startTurn ?? Effect.void,
           resumeTurn: () => options.startTurn ?? Effect.void,
           compactThread: () => options.startTurn ?? Effect.void,
@@ -730,6 +738,7 @@ function layerTest(input: {
   readonly loadedThreadNeedsResume?: Effect.Effect<boolean>;
   readonly backgroundTasksEndWithProcess?: boolean;
   readonly hangSessionScopeClose?: boolean;
+  readonly beforeResume?: Effect.Effect<void>;
   readonly startTurn?: Effect.Effect<void, ProviderAdapter.ProviderAdapterProtocolError>;
   readonly interruptTurn?: Effect.Effect<void>;
   readonly beforeUnload?: Effect.Effect<void>;
@@ -791,6 +800,7 @@ function layerTest(input: {
       ...(input.hangSessionScopeClose === undefined
         ? {}
         : { hangSessionScopeClose: input.hangSessionScopeClose }),
+      ...(input.beforeResume === undefined ? {} : { beforeResume: input.beforeResume }),
       ...(input.startTurn === undefined ? {} : { startTurn: input.startTurn }),
       ...(input.interruptTurn === undefined ? {} : { interruptTurn: input.interruptTurn }),
       ...(input.beforeUnload === undefined ? {} : { beforeUnload: input.beforeUnload }),
@@ -2046,9 +2056,12 @@ it.effect(
             }),
           );
         });
-        assert.include(yield* startOnReleasedRuntime, {
-          _tag: "ProviderAdapterTurnStartError",
-          beforePrompt: true,
+        const refused = yield* startOnReleasedRuntime;
+        assert.include(refused, { _tag: "ProviderAdapterTurnStartError", beforePrompt: true });
+        // Typed, so the turn start retries it on a new session instead of losing the run.
+        assert.include("cause" in refused ? refused.cause : undefined, {
+          _tag: "ProviderSessionReleasedBeforeTurnError",
+          signInChanging: false,
         });
 
         // Nor may it leave its turn busy on a replacement opened under the same id.
@@ -2782,6 +2795,187 @@ it.effect.each([
 ] as const)(
   "ProviderSessionManagerV2 keeps a session through a $run that outlasts the idle timeout",
   ({ start }) => idleReleaseAroundRun(start),
+);
+
+it.effect(
+  "ProviderSessionManagerV2 keeps a session through a resume that outlasts the idle timeout",
+  () =>
+    Effect.gen(function* () {
+      const state = yield* Ref.make(emptyState);
+      const resumeStarted = yield* Deferred.make<void>();
+      const resumeMayEnd = yield* Deferred.make<void>();
+      yield* Effect.gen(function* () {
+        const eventSink = yield* EventSink.EventSinkV2;
+        const idAllocator = yield* IdAllocator.IdAllocatorV2;
+        const manager = yield* ProviderSessionManager.ProviderSessionManagerV2;
+        const projectionStore = yield* ProjectionStore.ProjectionStoreV2;
+        const now = yield* DateTime.now;
+        const threadId = ThreadId.make("thread-resume-outlasts-idle-timeout");
+        const providerSessionId = yield* idAllocator.allocate.providerSession({
+          providerInstanceId: modelSelection.instanceId,
+          threadId,
+        });
+        yield* eventSink.write({
+          events: [yield* makeThreadCreatedEvent({ idAllocator, threadId, now })],
+        });
+        const runtime = yield* manager.open({
+          threadId,
+          providerSessionId,
+          modelSelection,
+          runtimePolicy,
+        });
+        const providerThread = makeProviderThread({
+          idAllocator,
+          threadId,
+          providerSessionId,
+          now,
+          nativeThreadId: `native-${threadId}`,
+        });
+        const resume = yield* runtime
+          .resumeThread({ providerThread, threadId, modelSelection, runtimePolicy })
+          .pipe(Effect.forkScoped);
+        yield* Deferred.await(resumeStarted);
+
+        // A large transcript on a loaded host replays for minutes; the turn start still needs this session.
+        yield* TestClock.adjust("2 seconds");
+        assert.isTrue(yield* manager.isLive(providerSessionId));
+
+        yield* Deferred.succeed(resumeMayEnd, undefined);
+        yield* Fiber.join(resume);
+        const runId = idAllocator.derive.run({ threadId, ordinal: 1 });
+        yield* runtime.startTurn({
+          appThread: (yield* projectionStore.getThreadProjection(threadId)).thread,
+          threadId,
+          runId,
+          runOrdinal: 1,
+          providerTurnOrdinal: 1,
+          attemptId: idAllocator.derive.runAttempt({ runId, attemptOrdinal: 1 }),
+          rootNodeId: idAllocator.derive.rootNode({ runId }),
+          providerThread,
+          message: {
+            createdBy: "user",
+            creationSource: "web",
+            messageId: yield* idAllocator.allocate.message({ threadId, ordinal: 1 }),
+            text: "turn",
+            attachments: [],
+          },
+          modelSelection,
+          runtimePolicy,
+        });
+        assert.isTrue(yield* manager.isLive(providerSessionId));
+      }).pipe(
+        Effect.provide(
+          layerTest({
+            state,
+            idleTimeoutMs: 1_000,
+            beforeResume: Deferred.succeed(resumeStarted, undefined).pipe(
+              Effect.andThen(Deferred.await(resumeMayEnd)),
+            ),
+          }),
+        ),
+      );
+    }),
+);
+
+it.effect("ProviderSessionManagerV2 idles out a session after a resume no turn follows", () =>
+  Effect.gen(function* () {
+    const state = yield* Ref.make(emptyState);
+    yield* Effect.gen(function* () {
+      const eventSink = yield* EventSink.EventSinkV2;
+      const idAllocator = yield* IdAllocator.IdAllocatorV2;
+      const manager = yield* ProviderSessionManager.ProviderSessionManagerV2;
+      const now = yield* DateTime.now;
+      const threadId = ThreadId.make("thread-resume-then-idle");
+      const providerSessionId = yield* idAllocator.allocate.providerSession({
+        providerInstanceId: modelSelection.instanceId,
+        threadId,
+      });
+      yield* eventSink.write({
+        events: [yield* makeThreadCreatedEvent({ idAllocator, threadId, now })],
+      });
+      const runtime = yield* manager.open({
+        threadId,
+        providerSessionId,
+        modelSelection,
+        runtimePolicy,
+      });
+      yield* TestClock.adjust("900 millis");
+      yield* runtime.resumeThread({
+        providerThread: makeProviderThread({
+          idAllocator,
+          threadId,
+          providerSessionId,
+          now,
+          nativeThreadId: `native-${threadId}`,
+        }),
+        threadId,
+        modelSelection,
+        runtimePolicy,
+      });
+      // The idle timeout restarts when the resume ends.
+      yield* TestClock.adjust("900 millis");
+      assert.isTrue(yield* manager.isLive(providerSessionId));
+      yield* TestClock.adjust("200 millis");
+      assert.isFalse(yield* manager.isLive(providerSessionId));
+    }).pipe(Effect.provide(layerTest({ state, idleTimeoutMs: 1_000 })));
+  }),
+);
+
+it.effect("ProviderSessionManagerV2 releases a session on a force stop during its resume", () =>
+  Effect.gen(function* () {
+    const state = yield* Ref.make(emptyState);
+    const resumeStarted = yield* Deferred.make<void>();
+    yield* Effect.gen(function* () {
+      const eventSink = yield* EventSink.EventSinkV2;
+      const idAllocator = yield* IdAllocator.IdAllocatorV2;
+      const manager = yield* ProviderSessionManager.ProviderSessionManagerV2;
+      const now = yield* DateTime.now;
+      const threadId = ThreadId.make("thread-force-stop-during-resume");
+      const providerSessionId = yield* idAllocator.allocate.providerSession({
+        providerInstanceId: modelSelection.instanceId,
+        threadId,
+      });
+      yield* eventSink.write({
+        events: [yield* makeThreadCreatedEvent({ idAllocator, threadId, now })],
+      });
+      const runtime = yield* manager.open({
+        threadId,
+        providerSessionId,
+        modelSelection,
+        runtimePolicy,
+      });
+      const providerThread = makeProviderThread({
+        idAllocator,
+        threadId,
+        providerSessionId,
+        now,
+        nativeThreadId: `native-${threadId}`,
+      });
+      yield* runtime
+        .resumeThread({ providerThread, threadId, modelSelection, runtimePolicy })
+        .pipe(Effect.forkScoped);
+      yield* Deferred.await(resumeStarted);
+
+      assert.isTrue(
+        yield* manager.releaseUnlessBusy({
+          providerSessionId,
+          ownProviderThreadIds: [providerThread.id],
+          throughRunOrdinal: 1,
+          reason: "manual_shutdown",
+        }),
+      );
+      assert.isFalse(yield* manager.isLive(providerSessionId));
+    }).pipe(
+      Effect.provide(
+        layerTest({
+          state,
+          beforeResume: Deferred.succeed(resumeStarted, undefined).pipe(
+            Effect.andThen(Effect.never),
+          ),
+        }),
+      ),
+    );
+  }),
 );
 
 it.effect(
@@ -4658,10 +4852,22 @@ it.effect(
     }),
 );
 
+const captureLogs = (logs: Array<Logger.Options<unknown>>) =>
+  Logger.layer([Logger.make((entry) => logs.push(entry))], { mergeWithExisting: false });
+
+const scopeCloseLogMessages = (logs: ReadonlyArray<Logger.Options<unknown>>) =>
+  logs
+    .map((entry) => entry.message)
+    .flat()
+    .filter(
+      (message) => typeof message === "string" && message.includes("provider-session-scope-close"),
+    );
+
 it.effect(
   "ProviderSessionManagerV2 shutdown waits for a session close its release stopped waiting for",
   () =>
     Effect.gen(function* () {
+      const logs: Array<Logger.Options<unknown>> = [];
       const state = yield* Ref.make(emptyState);
       const scopeCloseReached = yield* Deferred.make<void>();
       const scopeCloseMayEnd = yield* Deferred.make<void>();
@@ -4702,6 +4908,63 @@ it.effect(
             hangSessionScopeClose: true,
             scopeCloseReached,
             scopeCloseMayEnd,
+          }).pipe(Layer.provideMerge(captureLogs(logs))),
+        ),
+        Effect.andThen(Ref.get(state)),
+        Effect.map((current) => current.closeCount),
+      );
+
+      assert.equal(closeCount, 1);
+      assert.deepStrictEqual(scopeCloseLogMessages(logs), [
+        "orchestration-v2.provider-session-scope-close-timeout",
+        "orchestration-v2.provider-session-scope-close-completed-late",
+      ]);
+    }),
+);
+
+it.effect(
+  "ProviderSessionManagerV2 shutdown waits for a session close whose release was interrupted",
+  () =>
+    Effect.gen(function* () {
+      const state = yield* Ref.make(emptyState);
+      const scopeCloseReached = yield* Deferred.make<void>();
+      const scopeCloseMayEnd = yield* Deferred.make<void>();
+      // The close ends half a second of real time after it starts, long after an unwaited shutdown
+      // would have finished.
+      yield* Deferred.await(scopeCloseReached).pipe(
+        Effect.andThen(TestClock.withLive(Effect.sleep("500 millis"))),
+        Effect.andThen(Deferred.succeed(scopeCloseMayEnd, undefined)),
+        Effect.forkChild,
+      );
+      const closeCount = yield* Effect.gen(function* () {
+        const eventSink = yield* EventSink.EventSinkV2;
+        const idAllocator = yield* IdAllocator.IdAllocatorV2;
+        const manager = yield* ProviderSessionManager.ProviderSessionManagerV2;
+        const now = yield* DateTime.now;
+        const threadId = ThreadId.make("thread-provider-session-manager-interrupted-release");
+        const providerSessionId = yield* idAllocator.allocate.providerSession({
+          providerInstanceId: modelSelection.instanceId,
+          threadId,
+        });
+        yield* eventSink.write({
+          events: [yield* makeThreadCreatedEvent({ idAllocator, threadId, now })],
+        });
+        yield* manager.open({ threadId, providerSessionId, modelSelection, runtimePolicy });
+        const release = yield* manager
+          .release({ providerSessionId, reason: "idle_timeout" })
+          .pipe(Effect.forkChild);
+        yield* Deferred.await(scopeCloseReached);
+        // The release stops waiting before its deadline; the close goes on.
+        yield* Fiber.interrupt(release);
+        assert.equal((yield* Ref.get(state)).closeCount, 0);
+      }).pipe(
+        Effect.provide(
+          layerTest({
+            state,
+            idleTimeoutMs: 60_000,
+            hangSessionScopeClose: true,
+            scopeCloseReached,
+            scopeCloseMayEnd,
           }),
         ),
         Effect.andThen(Ref.get(state)),
@@ -4710,6 +4973,114 @@ it.effect(
 
       assert.equal(closeCount, 1);
     }),
+);
+
+it.effect(
+  "ProviderSessionManagerV2 logs how a session close ends after its release was interrupted",
+  () =>
+    Effect.gen(function* () {
+      const logs: Array<Logger.Options<unknown>> = [];
+      const state = yield* Ref.make(emptyState);
+      const scopeCloseReached = yield* Deferred.make<void>();
+      const scopeCloseMayEnd = yield* Deferred.make<void>();
+      yield* Effect.gen(function* () {
+        const eventSink = yield* EventSink.EventSinkV2;
+        const idAllocator = yield* IdAllocator.IdAllocatorV2;
+        const manager = yield* ProviderSessionManager.ProviderSessionManagerV2;
+        const now = yield* DateTime.now;
+        const threadId = ThreadId.make("thread-provider-session-manager-interrupted-close-fails");
+        const providerSessionId = yield* idAllocator.allocate.providerSession({
+          providerInstanceId: modelSelection.instanceId,
+          threadId,
+        });
+        yield* eventSink.write({
+          events: [yield* makeThreadCreatedEvent({ idAllocator, threadId, now })],
+        });
+        yield* manager.open({ threadId, providerSessionId, modelSelection, runtimePolicy });
+        const release = yield* manager
+          .release({ providerSessionId, reason: "idle_timeout" })
+          .pipe(Effect.forkChild);
+        yield* Deferred.await(scopeCloseReached);
+        yield* Fiber.interrupt(release);
+        // The provider process fails to stop after nothing waits for its close any more.
+        yield* Deferred.die(scopeCloseMayEnd, new Error("provider process did not stop"));
+      }).pipe(
+        Effect.provide(
+          layerTest({
+            state,
+            idleTimeoutMs: 60_000,
+            hangSessionScopeClose: true,
+            scopeCloseReached,
+            scopeCloseMayEnd,
+          }).pipe(Layer.provideMerge(captureLogs(logs))),
+        ),
+      );
+
+      assert.deepStrictEqual(scopeCloseLogMessages(logs), [
+        "orchestration-v2.provider-session-scope-close-failed",
+      ]);
+    }),
+);
+
+// regression: AB#7339 a close the machine slept through has not wedged, so neither its release nor
+// shutdown gives up on it at wake.
+it.effect("ProviderSessionManagerV2 counts only awake time toward a session close's deadline", () =>
+  Effect.gen(function* () {
+    const host = yield* makeSleepingHost;
+    const state = yield* Ref.make(emptyState);
+    const scopeCloseReached = yield* Deferred.make<void>();
+    const scopeCloseMayEnd = yield* Deferred.make<void>();
+    yield* Effect.gen(function* () {
+      const eventSink = yield* EventSink.EventSinkV2;
+      const idAllocator = yield* IdAllocator.IdAllocatorV2;
+      const manager = yield* ProviderSessionManager.ProviderSessionManagerV2;
+      const now = yield* DateTime.now;
+      const threadId = ThreadId.make("thread-provider-session-manager-close-host-sleep");
+      const providerSessionId = yield* idAllocator.allocate.providerSession({
+        providerInstanceId: modelSelection.instanceId,
+        threadId,
+      });
+      yield* eventSink.write({
+        events: [yield* makeThreadCreatedEvent({ idAllocator, threadId, now })],
+      });
+      yield* manager.open({ threadId, providerSessionId, modelSelection, runtimePolicy });
+      const release = yield* manager
+        .release({ providerSessionId, reason: "idle_timeout" })
+        .pipe(Effect.forkChild);
+      yield* Deferred.await(scopeCloseReached);
+
+      yield* TestClock.adjust("10 seconds");
+      yield* host.sleep("10 minutes");
+      yield* TestClock.adjust("15 seconds");
+      assert.isUndefined(release.pollUnsafe(), "the release counted the host's sleep");
+      // At 30 awake seconds the release stops waiting for the close, which goes on.
+      yield* TestClock.adjust("20 seconds");
+      yield* Fiber.join(release);
+      assert.equal((yield* Ref.get(state)).closeCount, 0);
+
+      const shutdown = yield* manager.shutdown.pipe(Effect.forkChild);
+      yield* TestClock.adjust("10 seconds");
+      yield* host.sleep("10 minutes");
+      yield* TestClock.adjust("15 seconds");
+      assert.isUndefined(shutdown.pollUnsafe(), "shutdown counted the host's sleep");
+      yield* Deferred.succeed(scopeCloseMayEnd, undefined);
+      yield* Fiber.join(shutdown);
+      assert.equal((yield* Ref.get(state)).closeCount, 1);
+    }).pipe(
+      // A failed assertion must not leave the held close waiting at teardown.
+      Effect.ensuring(Deferred.succeed(scopeCloseMayEnd, undefined)),
+      Effect.provide(
+        layerTest({
+          state,
+          idleTimeoutMs: 60_000,
+          hangSessionScopeClose: true,
+          scopeCloseReached,
+          scopeCloseMayEnd,
+        }),
+      ),
+      host.provide,
+    );
+  }),
 );
 
 it.effect(

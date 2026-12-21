@@ -9,7 +9,11 @@ import type {
   ServerProviderUpdatedPayload,
   ServerProviderUpdateState,
 } from "@t3tools/contracts/server";
-import { invalidateCommandResolutions, resolveSpawnCommand } from "@t3tools/shared/shell";
+import {
+  invalidateCommandResolutions,
+  makeResolvedCommand,
+  resolveSpawnCommand,
+} from "@t3tools/shared/shell";
 import * as Cause from "effect/Cause";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
@@ -22,7 +26,7 @@ import * as Schedule from "effect/Schedule";
 import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
 import { HttpClient } from "effect/http";
-import { ChildProcess, ChildProcessSpawner } from "effect/process";
+import { ChildProcessSpawner } from "effect/process";
 import * as NodeUtil from "node:util";
 
 import * as ModelManifest from "./ModelManifest.ts";
@@ -117,8 +121,7 @@ const runProviderMaintenanceCommandWithSpawner = Effect.fn("ProviderMaintenanceR
         const resolved = yield* resolveSpawnCommand(input.command, input.args, env);
         const child = yield* input.spawner
           .spawn(
-            ChildProcess.make(resolved.command, resolved.args, {
-              shell: resolved.shell,
+            makeResolvedCommand(resolved, {
               // Nothing answers an update command, so one that reads stdin must see EOF, not wait.
               stdin: "ignore",
               ...env,

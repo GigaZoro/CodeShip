@@ -15,6 +15,10 @@ export const WORKTREE_BRANCH_PREFIX = "t3";
 /** Remove the line ending Git emits without changing whitespace in a ref or path. */
 export const gitOutputLine = (stdout: string): string => stdout.replace(/\r?\n$/, "");
 
+/** Give Git before 2.36 the same record separators as worktree list --porcelain -z. */
+export const normalizeLegacyWorktreeList = (stdout: string): string =>
+  stdout.replace(/\r?\n/g, "\0");
+
 const TEMP_WORKTREE_HEX_TOKEN = "[0-9a-f]{8}";
 const TEMP_WORKTREE_UUID_V4_TOKEN =
   "[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}";
@@ -130,6 +134,36 @@ export function flattenTemporaryWorktreeBranchName(refName: string): string {
 
 export function isTemporaryWorktreeBranch(refName: string): boolean {
   return TEMP_WORKTREE_BRANCH_PATTERN.test(refName.trim().toLowerCase());
+}
+
+/** A loose Git ref occupies a file, so neither its parents nor its descendants can be refs. */
+export function availableWorktreeBranch(
+  requested: string,
+  occupied: ReadonlyArray<string>,
+  suffixes?: { first: number; last: number; flattenParent: boolean },
+): string | null {
+  const target = requested.toLowerCase();
+  const blocked = new Set<string>();
+  let base = requested;
+  for (const ref of occupied) {
+    const name = ref.toLowerCase();
+    if (!name) continue;
+    if (target.startsWith(`${name}/`)) {
+      if (!suffixes?.flattenParent) return null;
+      base = requested.replaceAll("/", "-");
+    }
+    blocked.add(name);
+    for (let slash = name.indexOf("/"); slash !== -1; slash = name.indexOf("/", slash + 1)) {
+      blocked.add(name.slice(0, slash));
+    }
+  }
+  if (!blocked.has(base.toLowerCase())) return base;
+  if (!suffixes) return null;
+  for (let suffix = suffixes.first; suffix <= suffixes.last; suffix++) {
+    const candidate = `${base}-${suffix}`;
+    if (!blocked.has(candidate.toLowerCase())) return candidate;
+  }
+  return null;
 }
 
 const stripGitSuffix = (path: string) => path.replace(/\.git$/i, "");
@@ -309,6 +343,18 @@ export function isBareGitConfig(configText: string): boolean {
     bare = isTrueGitConfigValue(value);
   }
   return bare;
+}
+
+// `git remote -v` applies url.*.insteadOf, which can point a GitHub remote at a proxy or mirror.
+// A configured URL that names a forge wins; a shorthand like `gh:` is known only once rewritten.
+export function parseConfiguredRemoteUrls(config: string): Map<string, string> {
+  const urls = new Map<string, string>();
+  for (const line of config.split("\n")) {
+    const match = /^remote\.(\S+)\.url (.+)$/u.exec(line);
+    // Git fetches from the first of several configured URLs.
+    if (match?.[1] && match[2] && !urls.has(match[1])) urls.set(match[1], match[2]);
+  }
+  return urls;
 }
 
 export function parseOriginUrlFromGitConfig(configText: string): string | null {

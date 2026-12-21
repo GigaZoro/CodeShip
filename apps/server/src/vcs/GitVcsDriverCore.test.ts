@@ -22,6 +22,7 @@ import * as Exit from "effect/Exit";
 import * as FileSystem from "effect/FileSystem";
 import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
+import * as Logger from "effect/Logger";
 import * as Path from "effect/Path";
 import * as Queue from "effect/Queue";
 import * as Ref from "effect/Ref";
@@ -343,6 +344,56 @@ it.effect("reports a typed timeout when a local Git command does not exit", () =
   ),
 );
 
+it.effect.each([
+  { name: "times out at the default", lift: false },
+  { name: "outlasts the default once a live test lifts it", lift: true },
+])("a command with no deadline of its own $name", ({ lift }) =>
+  Effect.gen(function* () {
+    const started = yield* Deferred.make<void>();
+    const exited = yield* Deferred.make<ChildProcessSpawner.ExitCode>();
+    const spawner = ChildProcessSpawner.make(() =>
+      Effect.succeed(
+        ChildProcessSpawner.makeHandle({
+          ...makeSuccessfulHandle(".git\n"),
+          exitCode: Deferred.await(exited),
+          isRunning: Effect.succeed(true),
+        }),
+      ),
+    );
+    const driver = yield* makeGitVcsDriverCore().pipe(
+      Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
+      lift
+        ? Effect.provideService(GitVcsDriver.DefaultCommandTimeout, Duration.infinity)
+        : (make) => make,
+    );
+    const cwd = yield* makeTmpDir();
+    const command = yield* driver
+      .execute({
+        operation: "GitVcsDriver.test.revParse",
+        cwd,
+        args: ["rev-parse", "--git-common-dir"],
+        progress: {
+          onProcessStarted: () => Deferred.succeed(started, undefined).pipe(Effect.asVoid),
+        },
+      })
+      .pipe(Effect.result, Effect.forkChild);
+    yield* Deferred.await(started);
+    yield* TestClock.adjust("1 hour");
+    yield* Deferred.succeed(exited, ChildProcessSpawner.ExitCode(0));
+    const result = yield* Fiber.join(command);
+
+    if (lift) assert.deepInclude(result, { _tag: "Success" });
+    else
+      assert.deepInclude(Result.isFailure(result) ? result.failure : {}, { reason: "timed_out" });
+  }).pipe(
+    Effect.provide(
+      layerServerConfig.pipe(
+        Layer.provideMerge(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
+      ),
+    ),
+  ),
+);
+
 it.effect("names the credential helper that never answered when a fetch times out", () =>
   Effect.gen(function* () {
     const helperStarted = yield* Deferred.make<void>();
@@ -397,18 +448,54 @@ it.effect("names the credential helper that never answered when a fetch times ou
   ),
 );
 
+// Hangs every remote command, so a remote call added to this path without a local fallback fails here.
 it.effect.each([
-  { name: "starts from the local tracking ref", localRef: true },
-  { name: "still fails the timeout when no tracking ref exists", localRef: false },
-] as const)("a worktree base fetch that times out $name", ({ localRef }) =>
+  {
+    name: "an origin/HEAD base starts from the local origin/HEAD and tracking ref",
+    refName: "origin/HEAD",
+    branchName: "HEAD",
+    localHead: true,
+    trackingRef: true,
+    localRefs: ["refs/remotes/origin/HEAD", "refs/remotes/origin/main"],
+  },
+  {
+    name: "an origin/HEAD base still fails the timeout when no local origin/HEAD exists",
+    refName: "origin/HEAD",
+    branchName: "HEAD",
+    localHead: false,
+    trackingRef: true,
+    failsIn: "GitVcsDriver.readRemoteDefaultBranch",
+  },
+  {
+    name: "a branch base starts from the local tracking ref",
+    refName: "main",
+    branchName: "main",
+    localHead: false,
+    trackingRef: true,
+    localRefs: ["refs/remotes/origin/main"],
+  },
+  {
+    name: "a branch base still fails the timeout when no tracking ref exists",
+    refName: "main",
+    branchName: "main",
+    localHead: false,
+    trackingRef: false,
+    failsIn: "GitVcsDriver.fetchRemote",
+  },
+] as const)("when every remote call times out, $name", (testCase) =>
   Effect.gen(function* () {
-    const fetchStarted = yield* Deferred.make<void>();
+    const remoteStarts = yield* Queue.unbounded<void>();
     const spawner = ChildProcessSpawner.make((command) =>
       Effect.gen(function* () {
         if (!ChildProcess.isStandardCommand(command))
           return yield* Effect.die("expected Git command");
-        if (command.args[0] === "fetch") {
-          yield* Deferred.succeed(fetchStarted, undefined);
+        // runRemote watches for credential helpers through a trace2 file; the subcommand also
+        // catches a remote command run without it.
+        const isRemote =
+          command.options.env?.GIT_TRACE2_EVENT !== undefined ||
+          command.args.some((arg) => arg === "fetch" || arg === "ls-remote");
+        if (isRemote) {
+          yield* Queue.offer(remoteStarts, undefined);
           return ChildProcessSpawner.makeHandle({
             ...makeNonRepositoryHandle(),
             exitCode: Effect.never,
@@ -416,7 +503,12 @@ it.effect.each([
             stderr: Stream.empty,
           });
         }
-        if (command.args[0] === "rev-parse" && localRef) return makeSuccessfulHandle("abc123\n");
+        if (command.args.includes("refs/remotes/origin/HEAD"))
+          return testCase.localHead
+            ? makeSuccessfulHandle("refs/remotes/origin/main\n")
+            : makeFailedHandle("");
+        if (command.args.includes("refs/remotes/origin/main^{commit}"))
+          return testCase.trackingRef ? makeSuccessfulHandle("abc123\n") : makeFailedHandle("");
         return makeNonRepositoryHandle();
       }),
     );
@@ -424,28 +516,45 @@ it.effect.each([
       Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
     );
     const cwd = yield* makeTmpDir();
+    const warnings: Array<unknown> = [];
+    const logger = Logger.make<unknown, void>(({ logLevel, message }) => {
+      if (logLevel === "Warn") warnings.push(message);
+    });
 
-    const result = yield* driver
+    const lookup = yield* driver
       .fetchWorktreeBaseCommit({
         cwd,
-        refName: "main",
-        remote: { remoteName: "origin", branchName: "main" },
+        refName: testCase.refName,
+        remote: { remoteName: "origin", branchName: testCase.branchName },
       })
-      .pipe(Effect.result, Effect.forkChild);
-    yield* Deferred.await(fetchStarted);
-    yield* TestClock.adjust("5 minutes");
-    const outcome = yield* Fiber.join(result);
+      .pipe(Effect.result, Effect.provide(Logger.layer([logger])), Effect.forkChild);
+    let remoteCalls = 0;
+    for (;;) {
+      const started = yield* Effect.raceFirst(
+        Queue.take(remoteStarts).pipe(Effect.as(true)),
+        Fiber.await(lookup).pipe(Effect.as(false)),
+      );
+      if (!started) break;
+      remoteCalls += 1;
+      yield* TestClock.adjust("5 minutes");
+    }
+    const outcome = yield* Fiber.join(lookup);
 
-    if (localRef) {
+    if ("localRefs" in testCase) {
       assert.deepEqual(
         outcome,
         Result.succeed({ commitSha: "abc123", remoteRefName: "origin/main" }),
       );
-    } else {
-      assert.equal(
-        Result.isFailure(outcome) && outcome.failure.detail,
-        GIT_REMOTE_TIMED_OUT_DETAIL,
+      assert.deepEqual(
+        warnings.map((message) => JSON.stringify(message).match(/"localRef":"([^"]+)"/)?.[1]),
+        [...testCase.localRefs],
       );
+      assert.lengthOf(warnings, remoteCalls);
+    } else {
+      assert.deepInclude(Result.isFailure(outcome) ? outcome.failure : {}, {
+        operation: testCase.failsIn,
+        detail: GIT_REMOTE_TIMED_OUT_DETAIL,
+      });
     }
   }).pipe(
     Effect.provide(
@@ -1448,48 +1557,31 @@ it.effect("invalidates cached metadata after interrupted worktree creation", () 
     Effect.gen(function* () {
       const cwd = yield* makeTmpDir();
       yield* initRepoWithCommit(cwd);
-      const delegate = yield* ChildProcessSpawner.ChildProcessSpawner;
-      const discoveryComplete = yield* Deferred.make<void>();
-      const releaseDiscovery = yield* Deferred.make<void>();
-      let holdDiscovery = false;
-      const spawner = ChildProcessSpawner.make((command) =>
-        Effect.gen(function* () {
-          const handle = yield* delegate.spawn(command);
-          if (
-            !holdDiscovery ||
-            !ChildProcess.isStandardCommand(command) ||
-            !command.args.includes("--git-common-dir")
-          )
-            return handle;
-          holdDiscovery = false;
-          const output = yield* Stream.runCollect(handle.stdout);
-          yield* handle.exitCode;
-          yield* Deferred.succeed(discoveryComplete, undefined);
-          yield* Deferred.await(releaseDiscovery);
-          return ChildProcessSpawner.makeHandle({ ...handle, stdout: Stream.fromIterable(output) });
-        }),
-      );
-      const driver = yield* makeGitVcsDriverCore().pipe(
-        Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
-      );
+      const driver = yield* GitVcsDriver.GitVcsDriver;
+      const claimed = yield* Deferred.make<void>();
+      const finishClaim = yield* Deferred.make<void>();
       yield* driver.listRefs({ cwd, refresh: true });
       yield* driver.statusDetailsLocal(cwd);
       yield* git(cwd, ["checkout", "-b", "creator-current"]);
       const path = yield* Path.Path;
       const worktreePath = path.join(yield* makeTmpDir("git-worktrees-"), "interrupted");
-      holdDiscovery = true;
       const creation = yield* driver
-        .createWorktree({
-          cwd,
-          path: worktreePath,
-          refName: "HEAD",
-          newRefName: "feature/interrupted",
-        })
+        .createWorktree(
+          { cwd, path: worktreePath, refName: "HEAD", newRefName: "feature/interrupted" },
+          {
+            progress: {
+              onWorktreeClaimed: () =>
+                Deferred.succeed(claimed, undefined).pipe(
+                  Effect.andThen(Deferred.await(finishClaim)),
+                ),
+            },
+          },
+        )
         .pipe(Effect.forkChild({ startImmediately: true }));
       const cancellation = yield* Effect.gen(function* () {
-        yield* Deferred.await(discoveryComplete);
+        yield* Deferred.await(claimed);
         return yield* Fiber.interrupt(creation).pipe(Effect.forkChild({ startImmediately: true }));
-      }).pipe(Effect.ensuring(Deferred.succeed(releaseDiscovery, undefined)));
+      }).pipe(Effect.ensuring(Deferred.succeed(finishClaim, undefined)));
       yield* Fiber.join(cancellation);
       const exit = yield* Fiber.await(creation);
       assert.isTrue(Exit.isFailure(exit) && Cause.hasInterruptsOnly(exit.cause));
@@ -2641,7 +2733,9 @@ it.effect("keeps a branch's base cached while only other refs' commits move", ()
       // Another worktree's commits and a fetch moving a packed base ref add or remove no name.
       yield* git(other, ["commit", "--allow-empty", "-m", "other"]);
       yield* driver.statusDetailsLocal(cwd);
-      assert.equal(spawnedArgs.length, 6);
+      // A clean checkout needs no line counts, so status runs no diff-index.
+      assert.isFalse(spawnedArgs.some((args) => args.includes("diff-index")));
+      assert.equal(spawnedArgs.length, 5);
       assert.equal(lookups(), 0);
       yield* git(other, ["commit", "--allow-empty", "-m", "other again"]);
       yield* git(cwd, ["update-ref", `refs/remotes/origin/${initialBranch}`, "other"]);
@@ -3282,54 +3376,98 @@ it.effect("keeps cached branch occupancy when Git cannot rescan worktrees", () =
   ),
 );
 
+const makeRefScanCountingDriver = (listRefsSnapshotCapacity: number) =>
+  Effect.gen(function* () {
+    const delegate = yield* ChildProcessSpawner.ChildProcessSpawner;
+    const scansByGitDir = new Map<string, number>();
+    let processStarts = 0;
+    const countingSpawner = ChildProcessSpawner.make((command) => {
+      if (ChildProcess.isStandardCommand(command)) {
+        processStarts++;
+        const args = command.args.map(String);
+        const gitDirIndex = args.indexOf("--git-dir");
+        if (gitDirIndex >= 0 && args.includes("for-each-ref") && args.includes("refs/remotes")) {
+          const key = NodeFS.realpathSync.native(args[gitDirIndex + 1] ?? "");
+          scansByGitDir.set(key, (scansByGitDir.get(key) ?? 0) + 1);
+        }
+      }
+      return delegate.spawn(command);
+    });
+    const driver = yield* makeGitVcsDriverCore({ listRefsSnapshotCapacity }).pipe(
+      Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, countingSpawner),
+    );
+    const makeRepo = Effect.gen(function* () {
+      const cwd = yield* makeTmpDir();
+      yield* initRepoWithCommit(cwd).pipe(Effect.provideService(GitVcsDriver.GitVcsDriver, driver));
+      return cwd;
+    });
+    return {
+      driver,
+      makeRepo,
+      refScans: (cwd: string) =>
+        scansByGitDir.get(NodeFS.realpathSync.native(NodePath.join(cwd, ".git"))) ?? 0,
+      processStarts: () => processStarts,
+    };
+  });
+
+const layerWithoutDriver = layerServerConfig.pipe(
+  Layer.provideMerge(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
+);
+
 it.effect("superseded ref snapshots of one repository do not evict another's", () =>
   Effect.scoped(
     Effect.gen(function* () {
-      const delegate = yield* ChildProcessSpawner.ChildProcessSpawner;
-      const quietRepo = yield* makeTmpDir();
-      const quietRepoRealPath = NodeFS.realpathSync.native(quietRepo);
-      const quietRepoScans = yield* Ref.make(0);
-      const countingSpawner = ChildProcessSpawner.make((command) =>
-        Effect.gen(function* () {
-          if (
-            ChildProcess.isStandardCommand(command) &&
-            command.args.includes("for-each-ref") &&
-            command.args.includes("refs/remotes") &&
-            NodeFS.realpathSync.native(String(command.options.cwd)).startsWith(quietRepoRealPath)
-          ) {
-            yield* Ref.update(quietRepoScans, (count) => count + 1);
-          }
-          return yield* delegate.spawn(command);
-        }),
-      );
-      const driver = yield* makeGitVcsDriverCore().pipe(
-        Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, countingSpawner),
-      );
-      const busyRepo = yield* makeTmpDir();
-      yield* initRepoWithCommit(quietRepo).pipe(
-        Effect.provideService(GitVcsDriver.GitVcsDriver, driver),
-      );
-      yield* initRepoWithCommit(busyRepo).pipe(
-        Effect.provideService(GitVcsDriver.GitVcsDriver, driver),
+      // Room for two snapshots: a superseded one left behind would evict the quiet repository's.
+      const { driver, makeRepo, refScans, processStarts } = yield* makeRefScanCountingDriver(2);
+      const quietRepo = yield* makeRepo;
+      const busyRepo = yield* makeRepo;
+      const listsAddedBranch = Effect.map(driver.listRefs({ cwd: busyRepo }), ({ refs }) =>
+        refs.some((ref) => ref.name === "added-outside-the-driver"),
       );
 
       yield* driver.listRefs({ cwd: quietRepo });
-      // More epochs than the snapshot cache holds.
-      for (let index = 0; index < 70; index++) {
-        yield* driver.invalidateRefs(busyRepo);
-        yield* driver.listRefs({ cwd: busyRepo });
-      }
+      yield* driver.listRefs({ cwd: busyRepo });
+      yield* git(busyRepo, ["branch", "added-outside-the-driver"]).pipe(
+        Effect.provideService(GitVcsDriver.GitVcsDriver, driver),
+      );
+      const listedBeforeInvalidation = yield* listsAddedBranch;
+      yield* driver.invalidateRefs(busyRepo);
+      const listedAfterInvalidation = yield* listsAddedBranch;
       yield* driver.listRefs({ cwd: quietRepo });
 
-      assert.equal(yield* Ref.get(quietRepoScans), 1);
+      assert.deepEqual(
+        {
+          listedBeforeInvalidation,
+          listedAfterInvalidation,
+          quietScans: refScans(quietRepo),
+          busyScans: refScans(busyRepo),
+        },
+        {
+          listedBeforeInvalidation: false,
+          listedAfterInvalidation: true,
+          quietScans: 1,
+          busyScans: 2,
+        },
+      );
+      // Each Git start costs many times more on a loaded machine, so reaching eviction stays cheap.
+      assert.isAtMost(processStarts(), 30);
     }),
-  ).pipe(
-    Effect.provide(
-      layerServerConfig.pipe(
-        Layer.provideMerge(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
-      ),
-    ),
-  ),
+  ).pipe(Effect.provide(layerWithoutDriver)),
+);
+
+it.effect("a smaller ref snapshot capacity evicts the least recently listed repository", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const { driver, makeRepo, refScans } = yield* makeRefScanCountingDriver(2);
+      const [first, second, third] = yield* Effect.all([makeRepo, makeRepo, makeRepo]);
+
+      for (const cwd of [first, second, third, first]) {
+        yield* driver.listRefs({ cwd });
+      }
+
+      assert.deepEqual([refScans(first), refScans(second), refScans(third)], [2, 1, 1]);
+    }),
+  ).pipe(Effect.provide(layerWithoutDriver)),
 );
 
 it.effect("lists external worktree paths even within the ref snapshot refresh window", () =>
@@ -4735,14 +4873,89 @@ it.layer(layerTest)("GitVcsDriver core integration", (it) => {
             { cwd, path: worktreePath, refName: initialBranch, newRefName: "feature/rewind" },
             { refreshIndexInBackground: false },
           );
-          const gitDir = yield* git(worktreePath, ["rev-parse", "--absolute-git-dir"]);
           yield* TestClock.adjust("2 seconds");
-          const hadRefresh = yield* Effect.raceFirst(
-            held.driver.awaitWorktreeIndexRefresh(gitDir),
-            Deferred.await(held.atCopy).pipe(Effect.as(true)),
-          );
-          assert.isFalse(hadRefresh);
+          const missed = yield* Effect.flip(held.atCopy);
+          assert.match(missed.message, /^No background index refresh was pending/);
         }),
+    );
+
+    it.effect(
+      "leaves the held index refresh to the background however long the first one takes",
+      () =>
+        Effect.gen(function* () {
+          const cwd = yield* makeTmpDir();
+          const { initialBranch } = yield* initRepoWithCommit(cwd);
+          const path = yield* Path.Path;
+          const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
+          const refreshing = yield* Deferred.make<void>();
+          const resume = yield* Deferred.make<void>();
+          const isRefresh = (command: ChildProcess.Command) =>
+            ChildProcess.isStandardCommand(command) &&
+            command.args.includes("update-index") &&
+            command.args.includes("--refresh");
+          const held = yield* makeDriverHoldingIndexRefresh.pipe(
+            Effect.provideService(
+              ChildProcessSpawner.ChildProcessSpawner,
+              ChildProcessSpawner.make((command) =>
+                isRefresh(command)
+                  ? Deferred.succeed(refreshing, undefined).pipe(
+                      Effect.andThen(Deferred.await(resume)),
+                      Effect.andThen(spawner.spawn(command)),
+                    )
+                  : spawner.spawn(command),
+              ),
+            ),
+          );
+          const worktreePath = path.join(yield* makeTmpDir("git-worktrees-"), "slow");
+          const creating = yield* held.driver
+            .createWorktree({
+              cwd,
+              path: worktreePath,
+              refName: initialBranch,
+              newRefName: "feature/slow",
+            })
+            .pipe(Effect.forkChild({ startImmediately: true }));
+          const refreshed = yield* Effect.raceFirst(
+            Deferred.await(refreshing).pipe(Effect.as(true)),
+            Fiber.await(creating).pipe(Effect.as(false)),
+          );
+          assert.isTrue(refreshed, "createWorktree ended without refreshing the new index");
+          // The first refresh ends past the second its checkout was stamped in.
+          yield* TestClock.adjust("3 seconds");
+          yield* Deferred.succeed(resume, undefined);
+          yield* Fiber.join(creating);
+          yield* TestClock.adjust("2 seconds");
+
+          yield* held.atCopy;
+        }),
+    );
+
+    it.effect("names the point a held index refresh ended before instead of waiting on it", () =>
+      Effect.gen(function* () {
+        const cwd = yield* makeTmpDir();
+        const { initialBranch } = yield* initRepoWithCommit(cwd);
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const held = yield* makeDriverHoldingIndexRefresh;
+        const worktreePath = path.join(yield* makeTmpDir("git-worktrees-"), "broken");
+        yield* held.driver.createWorktree({
+          cwd,
+          path: worktreePath,
+          refName: initialBranch,
+          newRefName: "feature/broken",
+        });
+        const gitDir = yield* git(worktreePath, ["rev-parse", "--absolute-git-dir"]);
+        // The background refresh reads the index before copying it, so it fails without one.
+        yield* fs.remove(path.join(gitDir, "index"));
+        yield* TestClock.adjust("2 seconds");
+
+        const missed = yield* Effect.flip(held.atCopy);
+
+        assert.match(
+          missed.message,
+          /^(The background index refresh ended|No background index refresh was pending) before its copy\b/,
+        );
+      }),
     );
     // regression: #27749 hooks inherited the driver's forced LC_ALL=C
 
@@ -4765,7 +4978,7 @@ it.layer(layerTest)("GitVcsDriver core integration", (it) => {
         const gitDir = yield* git(worktreePath, ["rev-parse", "--absolute-git-dir"]);
         yield* TestClock.adjust("2 seconds");
         yield* Deferred.succeed(held.copyAllowed, undefined);
-        yield* Deferred.await(held.copied);
+        yield* held.copied;
         const indexPath = path.join(gitDir, "index");
         const originalIndex = Option.getOrThrow((yield* fs.stat(indexPath)).ino);
 

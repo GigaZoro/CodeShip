@@ -147,6 +147,18 @@ export class SessionTokenNotRenewableError extends Schema.TaggedError<SessionTok
   }
 }
 
+/** A renewable token presented with a proof from a key other than the one it is bound to. */
+export class SessionTokenProofKeyMismatchError extends Schema.TaggedError<SessionTokenProofKeyMismatchError>()(
+  "SessionTokenProofKeyMismatchError",
+  {
+    sessionId: AuthSessionId,
+  },
+) {
+  override get message(): string {
+    return "Session token is bound to a different proof key.";
+  }
+}
+
 export class SessionTokenRevokedError extends Schema.TaggedError<SessionTokenRevokedError>()(
   "SessionTokenRevokedError",
   {
@@ -257,6 +269,7 @@ export const SessionCredentialInvalidError = Schema.Union([
   UnknownSessionTokenError,
   SessionTokenRevokedError,
   SessionTokenNotRenewableError,
+  SessionTokenProofKeyMismatchError,
   InvalidSessionExpirationClaimError,
   MalformedWebSocketTokenError,
   InvalidWebSocketTokenSignatureError,
@@ -422,14 +435,16 @@ export class SessionStore extends Context.Service<
     }) => Effect.Effect<IssuedSession, SessionCredentialInternalError>;
     /**
      * Trades a renewable token, even an expired one, for a fresh token on the same session.
-     * A bearer of `upgradableBearerSubject` moves to a renewable session bound to the proof key,
-     * which ends the bearer's own. The same bearer and key keep answering for that session, so a
-     * client that lost the response or could not save it asks again.
+     * A bearer of `upgradableBearerSubject`, or a token whose key `subjectProofKeyThumbprint`
+     * proves, moves to a successor session bound to `proofKeyThumbprint` that ends its own. Asking
+     * again with the same token and keys reaches it, so a client that lost the response retries.
      */
     readonly renew: (
       token: string,
       input: {
+        /** The key the returned token is bound to. */
         readonly proofKeyThumbprint: string;
+        readonly subjectProofKeyThumbprint?: string;
         readonly ttl: Duration.Duration;
         readonly renewalWindow: Duration.Duration;
         readonly upgradableBearerSubject?: string;
@@ -1019,18 +1034,30 @@ const make = Effect.gen(function* () {
   /** The renewable claims this token may be traded for with that key, if any. */
   const renewableClaims = (
     claims: SessionClaims,
-    input: { readonly proofKeyThumbprint: string; readonly upgradableBearerSubject?: string },
+    input: {
+      readonly proofKeyThumbprint: string;
+      readonly subjectProofKeyThumbprint?: string;
+      readonly upgradableBearerSubject?: string;
+    },
   ): SessionClaims | undefined => {
-    if (claims.rnw === 1) return claims.jkt === input.proofKeyThumbprint ? claims : undefined;
+    // One successor per key: a retry finds it, and another key cannot reach it.
+    const successorId = AuthSessionId.make(`${claims.sid}:${input.proofKeyThumbprint}`);
+    if (claims.rnw === 1) {
+      const proven = input.subjectProofKeyThumbprint ?? input.proofKeyThumbprint;
+      if (claims.jkt !== proven) return undefined;
+      return claims.jkt === input.proofKeyThumbprint
+        ? claims
+        : { ...claims, sid: successorId, jkt: input.proofKeyThumbprint };
+    }
     return claims.method === "bearer-access-token" &&
       claims.jkt === undefined &&
       claims.plk === undefined &&
       claims.rtc === undefined &&
-      claims.sub === input.upgradableBearerSubject
+      claims.sub === input.upgradableBearerSubject &&
+      input.subjectProofKeyThumbprint === undefined
       ? {
           ...claims,
-          // One successor per key: a retry finds it, and another key cannot reach it.
-          sid: AuthSessionId.make(`${claims.sid}:${input.proofKeyThumbprint}`),
+          sid: successorId,
           method: "dpop-access-token",
           jkt: input.proofKeyThumbprint,
           rnw: 1,
@@ -1052,6 +1079,12 @@ const make = Effect.gen(function* () {
       );
       // The token's own expiry is ignored here: the session row's expiry is the renewal window.
       const claims = renewableClaims(presented, input);
+      // Told apart so the client knows its key is gone and only pairing again helps. The key a
+      // token is bound to is readable in its payload, so this tells a token holder nothing new.
+      if (claims === undefined && presented.rnw === 1) {
+        yield* Effect.annotateCurrentSpan({ "auth.session.renewal_refusal": "key_mismatch" });
+        return yield* new SessionTokenProofKeyMismatchError({ sessionId: presented.sid });
+      }
       if (claims === undefined) {
         return yield* new SessionTokenNotRenewableError({ sessionId: presented.sid });
       }
@@ -1064,8 +1097,8 @@ const make = Effect.gen(function* () {
             ),
           );
       const renewing = yield* readRow(claims.sid);
-      const upgrades = Option.isNone(renewing) && claims.sid !== presented.sid;
-      const row = upgrades ? yield* readRow(presented.sid) : renewing;
+      const succeeds = Option.isNone(renewing) && claims.sid !== presented.sid;
+      const row = succeeds ? yield* readRow(presented.sid) : renewing;
       if (Option.isNone(row)) {
         return yield* new UnknownSessionTokenError({ sessionId: claims.sid });
       }
@@ -1088,7 +1121,7 @@ const make = Effect.gen(function* () {
       const sessionExpiresAt = DateTime.add(now, {
         milliseconds: Duration.toMillis(input.renewalWindow),
       });
-      if (upgrades) {
+      if (succeeds) {
         yield* authSessions
           .createSuccessor({
             predecessorId: presented.sid,
@@ -1108,14 +1141,14 @@ const make = Effect.gen(function* () {
             Effect.mapError(
               (cause) => new SessionCredentialIssueError({ sessionId: claims.sid, cause }),
             ),
-            // Not created: revoked meanwhile, or upgraded by a request beside this one. The
+            // Not created: revoked meanwhile, or succeeded by a request beside this one. The
             // extend below tells them apart.
             Effect.tap((created) => {
               if (!created) return Effect.void;
               latestSessionByProofKey.set(input.proofKeyThumbprint, claims.sid);
               return forgetRevoked(presented.sid);
             }),
-            // A client that hangs up must not leave the bearer's sockets open.
+            // A client that hangs up must not leave the predecessor's sockets open.
             Effect.uninterruptible,
           );
       }

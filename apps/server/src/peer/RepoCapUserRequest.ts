@@ -89,6 +89,7 @@ export const withRepoSlotOrUserRequest = <A, E, R>(input: {
   readonly wakeLeavesPassiveIntent?: boolean;
   /** The checkout the new work runs in, when it is not its project's root. */
   readonly checkoutPath?: string | null;
+  readonly createsWorktree?: boolean;
   readonly caller: ShellOrigin | undefined;
   readonly runId: RunId | null;
   readonly use: (
@@ -109,6 +110,7 @@ export const withRepoSlotOrUserRequest = <A, E, R>(input: {
       ...(input.wakeThreadId === undefined ? {} : { wakeThreadId: input.wakeThreadId }),
       ...(input.wakeLeavesPassiveIntent === true ? { wakeLeavesPassiveIntent: true } : {}),
       ...(input.checkoutPath == null ? {} : { checkoutPath: input.checkoutPath }),
+      ...(input.createsWorktree ? { createsWorktree: true } : {}),
       use: (decision) => {
         admitted = true;
         return input.use(undefined, decision);

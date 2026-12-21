@@ -47,6 +47,7 @@ async function signalServer(root, onSignal) {
   const { port } = server.address();
   return {
     port,
+    args: (name) => [script, String(port), name],
     /** Resolves once the server has closed every connection it accepted. */
     idle: () =>
       sockets.size === 0 ? Promise.resolve() : new Promise((resolve) => idleWaiters.push(resolve)),

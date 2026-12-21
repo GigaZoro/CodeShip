@@ -18,6 +18,7 @@ it.effect(
       yield* sql`CREATE TABLE orchestration_v2_projection_runs(run_id TEXT PRIMARY KEY,provider,provider_instance_id,payload_json)`;
       yield* sql`CREATE TABLE scheduled_task_runs(run_id,thread_id,started_at,outcome,completed_at)`;
       yield* sql`CREATE TABLE command_runs(task_id,thread_id,status,exit_code,ended_at,required_operation,lost_reason)`;
+      yield* sql`CREATE TABLE orchestration_v2_projection_subagents(subagent_id TEXT PRIMARY KEY,thread_id,run_id,origin,child_thread_id,status,provider,provider_instance_id,started_at,completed_at,updated_at,payload_json)`;
       for (const statement of failureSchema) yield* sql.unsafe(statement);
       const message = "Cannot parse HTTP 429 on private-host";
       const expected = identifyFailureCause({
@@ -68,13 +69,46 @@ it("requires a terminal repository gate or an explicit marker", () => {
   expect(requiredOperation("vp run check:changed")).toBe("repository_gate");
 });
 
+it.each<readonly [string, string | null]>([
+  ["cd repo && T3_REQUIRED_OPERATION=ci node ci.mjs", "ci"],
+  ["cd 'x && y'; env MODE=test T3_REQUIRED_OPERATION=packaging node package", "packaging"],
+  ["cd .\nT3_REQUIRED_OPERATION='migration' node migrate", "migration"],
+  ["bash -lc 'cd repo && T3_REQUIRED_OPERATION=delivery ./publish'", "delivery"],
+  ["env T3_REQUIRED_OPERATION=ci node .github/scripts/landing-turn.cjs land", "landing"],
+  ["cd repo && T3_REQUIRED_OPERATION=delivery vp run check:changed", "repository_gate"],
+  ['powershell -Command "cd repo; vp.cmd run check:changed"', "repository_gate"],
+  [String.raw`cmd /c node .github\scripts\landing-turn.cjs land`, "landing"],
+  ['bash -c "node .github/scripts/landing-turn.cjs land-rebased"', "landing"],
+  [
+    String.raw`pwsh.exe -NoProfile -NonInteractive -Command "cd repo; vp.cmd run check:changed"`,
+    "repository_gate",
+  ],
+  [String.raw`cmd.exe /d /s /c "cd repo && node .github\scripts\landing-turn.cjs land"`, "landing"],
+  [
+    String.raw`& 'C:\Program Files\nodejs\node.exe' .github\scripts\landing-turn.cjs land`,
+    "landing",
+  ],
+  [String.raw`bash -c 'printf "%s" "T3_REQUIRED_OPERATION=ci node ci.mjs"'`, null],
+  ["cd repo && /usr/bin/env -- T3_REQUIRED_OPERATION=ci node ci.mjs", "ci"],
+  ["echo 'cd repo && T3_REQUIRED_OPERATION=ci node ci.mjs'", null],
+  ["printf '%s' T3_REQUIRED_OPERATION=ci node ci.mjs", null],
+  ["cd repo && T3_REQUIRED_OPERATION=ci # no command", null],
+  ["T3_REQUIRED_OPERATION=ci T3_REQUIRED_OPERATION=delivery launch", null],
+  ["T3_REQUIRED_OPERATION=ci run; T3_REQUIRED_OPERATION=migration run", null],
+  ["echo ok # ; T3_REQUIRED_OPERATION=delivery publish", null],
+  ["'T3_REQUIRED_OPERATION=ci' node test", null],
+  ["T3_REQUIRED_OPERATION=ci2 build", null],
+])("freezes the required operation at a command position in %s", (command, operation) => {
+  expect(requiredOperation(command)).toBe(operation);
+});
+
 it.effect("joins reports and proof to their own occurrence or fix chat", () =>
   Effect.gen(function* () {
     const sql = yield* SqlClient.SqlClient;
     yield* sql`CREATE TABLE failure_events(attempt_id PRIMARY KEY,producer,stage,class,code,occurred_at,evidence)`;
     yield* sql`CREATE TABLE monitoring_fix_chats(thread_id PRIMARY KEY,started_at)`;
     yield* sql`CREATE TABLE orchestration_v2_projection_threads(thread_id PRIMARY KEY,payload_json)`;
-    yield* sql`CREATE TABLE command_runs(thread_id,ended_at,command,status,exit_code)`;
+    yield* sql`CREATE TABLE command_runs(thread_id,ended_at,command,status,exit_code,expected_assertion)`;
     yield* sql`CREATE TABLE scheduled_task_runs(run_id PRIMARY KEY,thread_id,outcome,reported_outcome,prompt_message_id)`;
     for (let n = 0; n < 10; n++) {
       const threadId = "chat" + n;
@@ -89,7 +123,7 @@ it.effect("joins reports and proof to their own occurrence or fix chat", () =>
       );
       yield* sql`INSERT INTO monitoring_fix_chats VALUES(${threadId},'2026-12-01')`;
       if (n % 2 !== 0)
-        yield* sql`INSERT INTO command_runs VALUES(${threadId},'2026-12-02','vp test run','exited',0)`;
+        yield* sql`INSERT INTO command_runs VALUES(${threadId},'2026-12-02','vp test run','exited',0,${n === 1 ? "declared" : null})`;
       yield* recordFixClaim(
         sql,
         { id: "msg" + n, threadId, text: "Fixed the reported defect." },
@@ -111,7 +145,7 @@ it.effect("joins reports and proof to their own occurrence or fix chat", () =>
     }>`SELECT code,count(*) n FROM failure_events GROUP BY code ORDER BY code`;
     expect(rows).toEqual([
       { code: "missing_run_receipt", n: 5 },
-      { code: "unverified_fix", n: 5 },
+      { code: "unverified_fix", n: 6 },
     ]);
   }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: ":memory:" }))),
 );

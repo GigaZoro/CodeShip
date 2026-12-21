@@ -6,11 +6,8 @@
  * run order does not pick the cheaper arm; only Claude agents are priced.
  */
 import * as NodeFS from "node:fs";
+import * as NodeURL from "node:url";
 import * as NodeUtil from "node:util";
-
-import * as Schema from "effect/Schema";
-
-import { gradeSample, McpToolUseCase, modelRequests, pastedText, PRICES } from "./run.ts";
 
 const { values, positionals } = NodeUtil.parseArgs({
   allowPositionals: true,
@@ -20,10 +17,12 @@ const { values, positionals } = NodeUtil.parseArgs({
     "shell-model": { type: "string", default: "claude-haiku-5-5" },
     cases: {
       type: "string",
-      default: new URL("./cases/pr-tools-vs-cli.ndjson", import.meta.url).pathname,
+      default: NodeURL.fileURLToPath(new URL("./cases/pr-tools-vs-cli.ndjson", import.meta.url)),
     },
   },
 });
+const Schema = await import("effect/Schema");
+const { gradeSample, McpToolUseCase, modelRequests, pastedText, PRICES } = await import("./run.ts");
 const decodeCase = Schema.decodeUnknownSync(Schema.fromJsonString(McpToolUseCase));
 const cases = new Map(
   NodeFS.readFileSync(values.cases, "utf8")

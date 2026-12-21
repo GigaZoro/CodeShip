@@ -719,6 +719,10 @@ function normalizeRepositoryUrl(value: unknown): string | null {
   return normalized;
 }
 
+function sourceLink(url: string | null): string | null {
+  return url?.replace(/^http:\/\/github\.com(?=\/|$)/i, "https://github.com") ?? null;
+}
+
 function packageSourceUrl(packageJson: PackageJson): string | null {
   if (typeof packageJson.homepage === "string" && packageJson.homepage.trim().length > 0) {
     return packageJson.homepage.trim();
@@ -885,7 +889,7 @@ async function packageEntry(
     license,
     name,
     noticeText,
-    sourceUrl: override?.sourceUrl ?? packageSourceUrl(collected.packageJson),
+    sourceUrl: sourceLink(override?.sourceUrl ?? packageSourceUrl(collected.packageJson)),
     version,
   };
 }
@@ -938,7 +942,7 @@ async function customEntries(
           license: notice.license,
           name: notice.name,
           noticeText,
-          sourceUrl: notice.sourceUrl ?? null,
+          sourceUrl: sourceLink(notice.sourceUrl ?? null),
           version:
             readOptionalString(deviceToolVersions, notice.name, "Device tool versions") ??
             notice.version ??

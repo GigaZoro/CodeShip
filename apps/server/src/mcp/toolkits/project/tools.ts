@@ -243,9 +243,16 @@ const ThreadLaunchTool = Tool.make("t3_thread_launch", {
         "Names the work, such as a work item id. While an open thread in the project carries this key, you get that thread back instead of a new one. A launch with a key runs in this environment.",
     }),
     /** Set by a linked environment launching its agent's delegated task here; ignored otherwise. */
-    delegatedFrom: Schema.optional(OrchestrationV2DelegatedFrom),
+    delegatedFrom: Schema.optional(
+      OrchestrationV2DelegatedFrom.mapFields(Struct.omit(["reviewHead"])),
+    ),
     /** A linked delegate requires this exact worktree base. */
     requiredWorktreeCommit: Schema.optional(DelegatedWorktreeCommit),
+    /**
+     * Set by a linked environment whose delegated review records the verdict its first turn submits
+     * for this head, which `t3_thread_wait` reports; a peer that cannot report it refuses the launch.
+     */
+    reviewHead: Schema.optional(DelegatedWorktreeCommit),
     /** Set by a linked environment that recorded its delegated task before launching it here; ignored otherwise. */
     launchId: Schema.optional(Schema.String.check(Schema.isPattern(REMOTE_DELEGATE_THREAD_ID))),
     /** Set by a linked environment for the `modelSelection` options its delegated task inherited rather than named; ignored otherwise. */

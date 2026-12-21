@@ -146,7 +146,7 @@ import { ManagedNotice } from "../ManagedPolicy";
 import { readEnvironmentScope } from "~/state/session";
 import { useSettingsScope } from "./SettingsScopeContext";
 import { EnvironmentRow } from "./EnvironmentRow";
-import { settingsScopeEnvironmentLabels } from "./settingsScopeAxis";
+import { settingsScopeEnvironmentLabel, settingsScopeEnvironmentLabels } from "./settingsScopeAxis";
 import {
   changeDraftProject,
   copyTaskDraft,
@@ -195,6 +195,7 @@ import {
 } from "../ui/autocomplete";
 import { Label } from "../ui/label";
 import { Menu, MenuTrigger, MenuPopup, MenuItem } from "../ui/menu";
+import { MiddleTruncate } from "../ui/middle-truncate";
 import { ToggleGroup, Toggle } from "../ui/toggle-group";
 import { Empty, EmptyHeader, EmptyTitle, EmptyDescription, EmptyMedia } from "../ui/empty";
 import { ProviderModelPicker } from "../chat/ProviderModelPicker";
@@ -1538,9 +1539,14 @@ function ScheduledTaskEditorForm({
       ? machineOrder
       : [...machineOrder, machineWitness];
   const editorNowMs = useNowMinuteMs();
+  const selectedMachines = effectiveOneMachineOrder(
+    machineOrder,
+    draft.sharedExcludedEnvironmentIds,
+    sharedMachineIds,
+  );
   const editorLinkWarnings = oneMachineLinkWarnings(
     sharedSnapshots,
-    effectiveOneMachineOrder(machineOrder, draft.sharedExcludedEnvironmentIds, sharedMachineIds),
+    selectedMachines,
     editorNowMs,
     machineWitness,
   ).map((warning) =>
@@ -2003,6 +2009,26 @@ function ScheduledTaskEditorForm({
     onReload(latest);
   };
 
+  const targetMachine = environment
+    ? settingsScopeEnvironmentLabel(environment, connectedEnvironments)
+    : t("Unavailable environment");
+  const schedulePreview = draft.scheduleMode === "webhook" ? null : scheduleFromDraft(draft);
+  const runSummary = !draft.enabled
+    ? t("Task paused")
+    : draft.scheduleMode === "webhook"
+      ? t("On webhook")
+      : !schedulePreview ||
+          schedulePreview.type === "webhook" ||
+          (schedulePreview.type === "interval" &&
+            (!Number.isSafeInteger(schedulePreview.everyMs) ||
+              schedulePreview.everyMs < MIN_SCHEDULED_TASK_INTERVAL_MS))
+        ? null
+        : scheduleLabel(
+            schedulePreview,
+            undefined,
+            sharing ? undefined : tasksQuery.data?.timeZone,
+          );
+
   return (
     <>
       <SheetHeader>
@@ -2065,7 +2091,7 @@ function ScheduledTaskEditorForm({
                       kind={resolveEnvironmentMachineKind(environment?.serverConfig ?? null)}
                       className="size-4"
                     />
-                    {environment?.label ?? t("Unavailable environment")}
+                    <MiddleTruncate value={targetMachine} />
                   </span>
                 </SelectValue>
               </SelectTrigger>
@@ -2103,9 +2129,13 @@ function ScheduledTaskEditorForm({
           </Field>
           {offersShared ? (
             <div className="space-y-3">
-              <Field label={t("Runs")}>
+              <Field
+                label={t("Runs")}
+                hint={draft.shared ? t("{count} selected", { count: selectedMachines.length }) : ""}
+              >
                 <ToggleGroup
                   aria-label={t("Which machines run this task")}
+                  className="max-w-full flex-wrap pointer-coarse:*:min-h-11"
                   value={[draft.shared ? draft.sharedRunOn : "this"]}
                   disabled={saving || !connected}
                   onValueChange={(values) => {
@@ -2152,10 +2182,11 @@ function ScheduledTaskEditorForm({
                     (machineId, index, ids) => {
                       const entry = sharedMachines.find((item) => item.environmentId === machineId);
                       if (!entry) return [];
+                      const machine = settingsScopeEnvironmentLabel(entry, sharedMachines);
                       return [
                         <li key={machineId} className="flex items-center gap-2 text-sm">
                           <Checkbox
-                            aria-label={t("Run on {machine}", { machine: entry.label })}
+                            aria-label={t("Run on {machine}", { machine })}
                             checked={!draft.sharedExcludedEnvironmentIds.includes(machineId)}
                             disabled={saving}
                             onCheckedChange={(checked) =>
@@ -2173,13 +2204,13 @@ function ScheduledTaskEditorForm({
                             kind={resolveEnvironmentMachineKind(entry.serverConfig)}
                             className="size-4"
                           />
-                          <span className="min-w-0 flex-1 truncate">{entry.label}</span>
+                          <span className="min-w-0 flex-1 wrap-anywhere">{machine}</span>
                           {draft.sharedRunOn === "one" ? (
                             <>
                               <Button
                                 size="icon-xs"
                                 variant="ghost"
-                                aria-label={t("Move {machine} up", { machine: entry.label })}
+                                aria-label={t("Move {machine} up", { machine })}
                                 disabled={saving || index === 0}
                                 onClick={() =>
                                   setDraft((current) => ({
@@ -2193,7 +2224,7 @@ function ScheduledTaskEditorForm({
                               <Button
                                 size="icon-xs"
                                 variant="ghost"
-                                aria-label={t("Move {machine} down", { machine: entry.label })}
+                                aria-label={t("Move {machine} down", { machine })}
                                 disabled={saving || index === ids.length - 1}
                                 onClick={() =>
                                   setDraft((current) => ({
@@ -3237,6 +3268,19 @@ function ScheduledTaskEditorForm({
       </SheetPanel>
 
       <SheetFooter>
+        {connected && (sharing || targetEnvironments.length > 1) ? (
+          <div className="min-w-0 self-center text-xs text-muted-foreground sm:me-auto">
+            <p className="truncate font-medium text-foreground">
+              {sharing
+                ? draft.sharedRunOn === "one"
+                  ? t("One machine")
+                  : tn(selectedMachines.length, "{count} machine", "{count} machines")
+                : targetMachine}
+              {selectedProject ? ` · ${selectedProject.title}` : null}
+            </p>
+            {runSummary ? <p>{runSummary}</p> : null}
+          </div>
+        ) : null}
         <SheetClose render={<Button variant="outline" size="sm" disabled={saving} />}>
           {t("Cancel")}
         </SheetClose>

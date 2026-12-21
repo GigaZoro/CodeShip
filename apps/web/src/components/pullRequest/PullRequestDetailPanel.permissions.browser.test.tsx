@@ -241,6 +241,36 @@ it("keeps a merge and a review on the head the reader was shown until they load 
   );
 });
 
+it("identifies the passive diff when switching between same-titled changes and back", async () => {
+  setup();
+  await using screen = await render(panel());
+  const second = { ...detail, number: 2, url: "https://github.com/owner/repo/pull/2" };
+  for (const change of [detail, second, detail]) {
+    reads.diff = [];
+    shown.detail = change;
+    await screen.rerender(panel(false, change));
+    const code = screen.getByRole("button", { name: "Code", exact: true });
+    expect(code.element().getAttribute("aria-description")).toBe(
+      `View changes in owner/repo#${change.number}`,
+    );
+    await code.click();
+    await expect.element(code).toHaveAttribute("aria-pressed", "true");
+    // Focus can prefetch the first diff before the lazy Code tab mounts for the next selection.
+    await vi.waitFor(() => expect(reads.diff.length).toBeGreaterThan(0));
+    for (const read of reads.diff) {
+      expect(read).toMatchObject({
+        environmentId,
+        input: {
+          projectId: change.projectId,
+          repository: change.repository,
+          number: change.number,
+        },
+      });
+    }
+  }
+  expect(command).not.toHaveBeenCalled();
+});
+
 it("reads the first diff page once the pointer rests on the Code tab", async () => {
   setup();
   await using screen = await render(panel());

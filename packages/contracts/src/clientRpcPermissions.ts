@@ -26,6 +26,8 @@ export const CLIENT_GUARDED_RPC_SCOPES = {
   [WS_METHODS.previewClose]: AuthPreviewOperateScope,
   // Stopping a server signals its processes, as closing a terminal does.
   [WS_METHODS.previewStopLocalServer]: AuthTerminalOperateScope,
+  [WS_METHODS.serverWorktreeQueue]: AuthOrchestrationReadScope,
+  [WS_METHODS.serverWorktreeQueueAction]: AuthSourceControlWriteScope,
   [WS_METHODS.serverRunStorageCleanup]: AuthSettingsWriteScope,
   [WS_METHODS.serverUpdateProjectScripts]: AuthSettingsWriteScope,
   // Restarts the server, as an update does.
@@ -50,6 +52,10 @@ export const CLIENT_GUARDED_RPC_SCOPES = {
   [WS_METHODS.providerMcpSetEnabled]: AuthProvidersManageScope,
   // Releasing a held account sends the next turns of every thread on it back to that account.
   [WS_METHODS.providerRetryUsageLimit]: AuthProvidersManageScope,
+  [WS_METHODS.providerCheckApiCredit]: AuthProvidersManageScope,
+  [WS_METHODS.providerPrepareApiCreditBilling]: AuthProvidersManageScope,
+  [WS_METHODS.providerConfirmApiCreditBilling]: AuthProvidersManageScope,
+  [WS_METHODS.providerLiftApiCreditChargeStop]: AuthProvidersManageScope,
   [WS_METHODS.serverCheckSecretSource]: AuthSettingsWriteScope,
   // Listing models spends the stored API key, so only those who can choose a model may.
   [WS_METHODS.serverListTextGeneratorModels]: AuthSettingsWriteScope,
@@ -158,6 +164,12 @@ export function clientRpcRequiredScopes(
   input: unknown,
 ): readonly AuthEnvironmentScope[] {
   if (
+    method === WS_METHODS.providerPrepareApiCreditBilling ||
+    method === WS_METHODS.providerConfirmApiCreditBilling ||
+    method === WS_METHODS.providerLiftApiCreditChargeStop
+  )
+    return [AuthProvidersManageScope, AuthSettingsWriteScope];
+  if (
     method === ORCHESTRATION_V2_WS_METHODS.dispatchCommand &&
     typeof input === "object" &&
     input !== null &&
@@ -165,6 +177,14 @@ export function clientRpcRequiredScopes(
     (input.type === "thread.message.star" || input.type === "thread.tag.set")
   ) {
     return [CLIENT_GUARDED_COMMAND_SCOPES[input.type]];
+  }
+  if (method === WS_METHODS.serverWorktreeQueueAction) {
+    return [
+      AuthSourceControlWriteScope,
+      AuthOrchestrationReadScope,
+      AuthOrchestrationOperateScope,
+      AuthSettingsWriteScope,
+    ];
   }
   if (method === WS_METHODS.gitPreparePullRequestThread && input !== undefined) {
     const payload = decodePrepareThread(input);

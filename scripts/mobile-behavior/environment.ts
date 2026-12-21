@@ -13,6 +13,7 @@ import {
   ThreadId,
 } from "@t3tools/contracts/baseSchemas";
 import {
+  ENVIRONMENT_DESCRIPTOR_PATH,
   ExecutionEnvironmentDescriptor,
   ORCHESTRATION_PROTOCOL_HEADER,
   ORCHESTRATION_PROTOCOL_VERSION,
@@ -32,6 +33,7 @@ import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
+import * as Schedule from "effect/Schedule";
 import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
 import { FetchHttpClient, HttpClient, HttpClientRequest, HttpClientResponse } from "effect/http";
@@ -63,18 +65,25 @@ export const freePort = () =>
     });
   });
 
-const waitForPort = Effect.fn("environment.waitForPort")(function* (port: number) {
-  for (let attempt = 0; attempt < 120; attempt++) {
-    const open = yield* Effect.callback<boolean>((resume) => {
-      const socket = NodeNet.connect(port, "127.0.0.1");
-      socket.once("connect", () => (socket.destroy(), resume(Effect.succeed(true))));
-      socket.once("error", () => resume(Effect.succeed(false)));
-    });
-    if (open) return;
-    yield* Effect.sleep("500 millis");
-  }
-  return yield* new EnvironmentError({ message: `The server never listened on ${port}.` });
-});
+// The server listens before migrations finish. Its public descriptor replies 503 until ready.
+export const waitForEnvironment = (origin: string) =>
+  HttpClient.get(origin + ENVIRONMENT_DESCRIPTOR_PATH).pipe(
+    Effect.flatMap(HttpClientResponse.filterStatusOk),
+    Effect.retry({
+      schedule: Schedule.spaced("1 second"),
+      while: ({ reason }) =>
+        reason._tag === "TransportError" ||
+        (reason._tag === "StatusCodeError" && reason.response.status === 503),
+    }),
+    Effect.flatMap(HttpClientResponse.schemaBodyJson(ExecutionEnvironmentDescriptor)),
+    Effect.timeoutOrElse({
+      duration: "1 minute",
+      orElse: () =>
+        new EnvironmentError({
+          message: `The server at ${origin} was not ready after one minute.`,
+        }),
+    }),
+  );
 
 /** Runs a server CLI command and returns both output streams. */
 const runCli = (args: ReadonlyArray<string>) =>
@@ -232,8 +241,8 @@ export const startEnvironment = Effect.fn("environment.start")(function* (
         );
       }),
   );
-  yield* waitForPort(port);
   const origin = `http://127.0.0.1:${port}`;
+  const descriptor = yield* waitForEnvironment(origin);
   const issued = yield* runCli([
     "auth",
     "session",
@@ -261,10 +270,11 @@ export const startEnvironment = Effect.fn("environment.start")(function* (
       ),
     ),
     HttpClient.filterStatusOk,
+    // Node prints the full request, including the fixture token, for uncaught client errors.
+    HttpClient.transformResponse((response) =>
+      response.pipe(Effect.mapError((error) => new EnvironmentError({ message: error.message }))),
+    ),
   );
-  const descriptor = yield* http
-    .get(`${origin}/.well-known/t3/environment`)
-    .pipe(Effect.flatMap(HttpClientResponse.schemaBodyJson(ExecutionEnvironmentDescriptor)));
   const shell = () =>
     http
       .get(`${origin}/api/orchestration/shell`)

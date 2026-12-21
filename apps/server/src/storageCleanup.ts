@@ -4,6 +4,7 @@ import { GitCommandError } from "@t3tools/contracts/git";
 import {
   OrchestrationV2AppThreadJson,
   OrchestrationV2ProviderSessionJson,
+  OrchestrationV2SubagentReview,
   type OrchestrationV2ThreadShell,
 } from "@t3tools/contracts/orchestrationV2";
 import {
@@ -12,6 +13,11 @@ import {
   type StorageCleanupReport,
   StorageCleanupReportEntry,
   type WorktreeCleanupRules,
+  type WorktreeQueueEntry,
+  type WorktreeQueuePage,
+  type WorktreeQueueQuery,
+  type WorktreeQueueAction,
+  WorktreeQueueError,
 } from "@t3tools/contracts/settings";
 import type { TerminalSummary } from "@t3tools/contracts/terminal";
 import * as NodeFSP from "node:fs/promises";
@@ -43,6 +49,7 @@ import * as Stream from "effect/Stream";
 import * as SubscriptionRef from "effect/SubscriptionRef";
 import { parse as parseYaml } from "yaml";
 
+import * as HostResources from "./resourceTelemetry/HostResources.ts";
 import * as ServerConfig from "./config.ts";
 import * as GitManager from "./git/GitManager.ts";
 import * as GitWorkflowService from "./git/GitWorkflowService.ts";
@@ -64,6 +71,7 @@ import * as PendingSettleScripts from "./orchestration-v2/PendingSettleScripts.t
 import { threadHasQueuedTurnStart } from "./orchestration-v2/ThreadSettlementService.ts";
 import { MAX_OVERDUE_ARM_MS } from "./orchestration-v2/UsageLimitRecoveryWorker.ts";
 import * as WorktreeBranchSync from "./orchestration-v2/WorktreeBranchSync.ts";
+import { failNamingFolderHolders } from "./process/windowsFolderHolders.ts";
 import { forkParked } from "./serverActivation.ts";
 import * as Settings from "./serverSettings.ts";
 import * as TerminalManager from "./terminal/Manager.ts";
@@ -96,12 +104,18 @@ import {
   worktreeOwner,
   releasePath,
   releaseReceiptPath,
+  queueWorktreeRelease,
+  inspectQueueCheckout,
+  restoreSavedWork,
   releaseHold,
+  finalReleaseHold,
   trackedPosixMetadataHold,
   type ReleaseRequest,
 } from "./workspace/worktreeRelease.ts";
 import * as TaskFolders from "./workspace/TaskFolders.ts";
+import { peerReceivedResult, peerResultHold } from "./peer/DelegateResultReceipt.ts";
 import {
+  SAVED_WORK_PREFIX,
   WorktreeOwnershipStore,
   directoryEntryExists,
   makeWorktreeOwnershipStore,
@@ -299,10 +313,20 @@ export function storageCleanupActivityAt(thread: OrchestrationV2ThreadShell): nu
 function unlandedWorkHold(
   group: ReadonlyArray<OrchestrationV2ThreadShell>,
   ancestors: ReadonlyArray<OrchestrationV2ThreadShell>,
+  saved?: ReleaseRequest,
 ) {
   if (
     [...group, ...ancestors].some(
-      (member) => member.settledOverride === "settled" && member.settledReason === "parked",
+      (member) =>
+        member.settledOverride === "settled" &&
+        member.settledReason === "parked" &&
+        !(
+          saved?.savedWork &&
+          group.length === 1 &&
+          saved.threadId === member.id &&
+          saved.savedWork.projectId === member.projectId &&
+          saved.runId === member.latestRunId
+        ),
     )
   )
     return "work is parked";
@@ -418,6 +442,12 @@ export function storageCleanupPullRequestMerged(
 export class StorageCleanup extends Context.Service<
   StorageCleanup,
   {
+    readonly worktreeQueue: (
+      query: WorktreeQueueQuery,
+    ) => Effect.Effect<WorktreeQueuePage, WorktreeQueueError>;
+    readonly worktreeQueueAction: (
+      action: WorktreeQueueAction,
+    ) => Effect.Effect<void, WorktreeQueueError>;
     readonly runNow: Effect.Effect<StorageCleanupReport, ServerSettingsError>;
     readonly latestReport: Effect.Effect<StorageCleanupReport | null>;
     readonly reports: Stream.Stream<StorageCleanupReport | null>;
@@ -427,6 +457,24 @@ export class StorageCleanup extends Context.Service<
 
 const RESULT_CHECK_PAGE_SIZE = 128;
 const decodeStoredTaskResult = Schema.decodeUnknownEffect(Schema.fromJsonString(Schema.String));
+const decodeWakeReview = Schema.decodeUnknownEffect(
+  Schema.fromJsonString(OrchestrationV2SubagentReview),
+);
+
+// Even optional label fields affect the byte budget for every later result in the same wake.
+type WakeMember = Parameters<typeof Orchestrator.delegatedCompletionWakeDetail>[1][number];
+type StoredWakeMember = Omit<WakeMember, "review"> & { readonly review: string | null };
+const wakeMemberColumns = Object.entries({
+  id: "t.subagent_id",
+  status: "t.status",
+  childThreadId: "t.child_thread_id",
+  title: "json_extract(t.payload_json, '$.title')",
+  result: "json_extract(t.payload_json, '$.result')",
+  command: "json_extract(t.payload_json, '$.command')",
+  review: "json_extract(t.payload_json, '$.review')",
+} satisfies Record<keyof WakeMember, string>)
+  .map(([name, expression]) => `${expression} AS ${name}`)
+  .join(", ");
 
 interface TaskResultCandidate {
   readonly id: string;
@@ -555,7 +603,10 @@ const taskWakeConsumed = Effect.fn("StorageCleanup.taskWakeConsumed")(function* 
           json_extract(m.payload_json, '$.delegatedCompletion.taskIds') AS taskIds,
           json_array_length(m.payload_json, '$.delegatedCompletion.taskIds') AS taskCount,
           consumer.status, (json_extract(consumer.payload_json, '$.userMessageId') = m.message_id) AS primaryInput,
-          (${childRunId} IS NULL OR m.created_at >= ${task.completedAt}) AS afterPublication
+          (m.created_at >= ${task.completedAt}
+            -- A result that completes while the wake run is queued is appended to its wake.
+            OR (m.updated_at >= ${task.completedAt}
+              AND json_extract(consumer.payload_json, '$.startedAt') >= m.updated_at)) AS afterPublication
         FROM orchestration_v2_projection_messages m
         JOIN orchestration_v2_projection_runs consumer ON consumer.run_id = m.run_id
         WHERE m.thread_id = ${task.threadId} AND m.role = 'user'
@@ -578,30 +629,48 @@ const taskWakeConsumed = Effect.fn("StorageCleanup.taskWakeConsumed")(function* 
       )
         continue;
       // A batched wake can contain the whole result for one task and only a read instruction for another.
-      const members = yield* sql<{
-        id: string;
-        status: string;
-        title: string | null;
-        result: string | null;
-        command: string | null;
-      }>`
-          SELECT t.subagent_id AS id, t.status, json_extract(t.payload_json, '$.title') AS title,
-            json_extract(t.payload_json, '$.result') AS result, json_extract(t.payload_json, '$.command') AS command
+      const stored = yield* sql<StoredWakeMember>`
+          SELECT ${sql.literal(wakeMemberColumns)}
           FROM json_each(${wake.taskIds}) member
           JOIN orchestration_v2_projection_subagents t ON t.subagent_id = member.value
           WHERE t.thread_id = ${task.threadId} AND t.run_id = ${task.spawningRun}
           ORDER BY member.key
         `.pipe(NodeSqliteClient.readOnly);
-      if (members.length !== wake.taskCount) continue;
+      if (stored.length !== wake.taskCount) continue;
+      const members: WakeMember[] = [];
+      for (const { review, ...member } of stored) {
+        members.push(
+          review === null ? member : { ...member, review: yield* decodeWakeReview(review) },
+        );
+      }
       const inline = new Set<string>();
-      const text = Orchestrator.delegatedCompletionWakeDetail(
-        members.map((member) => member.id),
-        members,
-        inline,
-      );
-      if (text === wake.text && inline.has(task.id)) return true;
+      const replays = (rows: ReadonlyArray<WakeMember>) => {
+        inline.clear();
+        const text = Orchestrator.delegatedCompletionWakeDetail(
+          rows.map((row) => row.id),
+          rows,
+          inline,
+        );
+        return text === wake.text && inline.has(task.id);
+      };
+      if (replays(members)) return true;
+      // Before interruption reasons were stored, an unrecorded review had no hint in its wake.
+      const historical = members.some(
+        (member) => member.review?.subject && !member.review.outcome && !member.review.unrecorded,
+      )
+        ? members.map((member) =>
+            member.review?.unrecorded ? member : { ...member, review: undefined },
+          )
+        : members;
+      if (historical !== members && replays(historical)) return true;
+      // Servers before child thread labels sent the same batch without them.
+      if (
+        members.some((member) => member.childThreadId !== null) &&
+        replays(historical.map((member) => ({ ...member, childThreadId: null })))
+      )
+        return true;
       // Migration 091 compacted structured IDs but left the original notification text intact.
-      const member = members[0];
+      const member = historical[0];
       if (
         !wake.primaryInput ||
         task.delivery !== "delivered" ||
@@ -614,9 +683,10 @@ const taskWakeConsumed = Effect.fn("StorageCleanup.taskWakeConsumed")(function* 
       const displayedId = /^(?:Delegated task|Command) (node:\S+) /.exec(wake.text)?.[1];
       if (!displayedId || displayedId === task.id || compactLegacyId(displayedId) !== task.id)
         continue;
+      inline.clear();
       const originalText = Orchestrator.delegatedCompletionWakeDetail(
         [displayedId],
-        [{ ...member, id: displayedId }],
+        [{ ...member, id: displayedId, childThreadId: null }],
         inline,
       );
       if (originalText === wake.text && inline.has(displayedId)) return true;
@@ -627,26 +697,25 @@ const taskWakeConsumed = Effect.fn("StorageCleanup.taskWakeConsumed")(function* 
 });
 
 /** Every app-owned result belongs to its parent, including commands with no child thread. */
-const ownerTaskResultsConsumed = Effect.fn("StorageCleanup.ownerTaskResultsConsumed")(function* (
-  sql: SqlClient.SqlClient,
-  parentId: OrchestrationV2ThreadShell["id"],
-) {
-  let after = "";
-  for (;;) {
-    const tasks = yield* sql<TaskResultCandidate>`
+export const ownerTaskResultsConsumed = Effect.fn("StorageCleanup.ownerTaskResultsConsumed")(
+  function* (sql: SqlClient.SqlClient, parentId: OrchestrationV2ThreadShell["id"]) {
+    let after = "";
+    for (;;) {
+      const tasks = yield* sql<TaskResultCandidate>`
       SELECT ${taskResultCandidate(sql)}
       FROM orchestration_v2_projection_subagents t
       WHERE t.thread_id = ${parentId} AND t.subagent_id > ${after}
         AND t.origin = 'app_owned' AND ${taskRequiresResultCheck(sql)}
       ORDER BY t.subagent_id LIMIT ${RESULT_CHECK_PAGE_SIZE}
     `.pipe(NodeSqliteClient.readOnly, NodeSqliteClient.inBackground);
-    for (const task of tasks) {
-      if (!(yield* taskWakeConsumed(sql, task))) return false;
+      for (const task of tasks) {
+        if (!(yield* taskWakeConsumed(sql, task))) return false;
+      }
+      if (tasks.length < RESULT_CHECK_PAGE_SIZE) return true;
+      after = tasks.at(-1)!.id;
     }
-    if (tasks.length < RESULT_CHECK_PAGE_SIZE) return true;
-    after = tasks.at(-1)!.id;
-  }
-});
+  },
+);
 
 const make = Effect.gen(function* () {
   const config = yield* ServerConfig.ServerConfig;
@@ -854,7 +923,6 @@ const make = Effect.gen(function* () {
           if (
             isWindows &&
             inspectRepositories &&
-            !measureBytes &&
             pathKey(result.target) === pathKey(path.join(root, ".t3")) &&
             result.names.some((name) => name.toLowerCase() === setupStageName)
           )
@@ -1547,6 +1615,278 @@ const make = Effect.gen(function* () {
   const ownershipStore = Option.isSome(maybeOwnershipStore)
     ? maybeOwnershipStore.value
     : yield* makeWorktreeOwnershipStore();
+  const checkoutContext = yield* Effect.context<
+    GitVcsDriver.GitVcsDriver | FileSystem.FileSystem | Path.Path
+  >();
+  const diskCheck = yield* HostResources.makeWorkspaceDiskCheck;
+  const queueError = (message: string) => new WorktreeQueueError({ message });
+  const isQueueError = Schema.is(WorktreeQueueError);
+  const encodeGeneration = Schema.encodeEffect(
+    Schema.fromJsonString(Schema.Array(Schema.NullOr(Schema.String))),
+  );
+  const queueFailure = (error: unknown) =>
+    isQueueError(error)
+      ? error
+      : queueError(
+          isGitCommandError(error)
+            ? error.detail
+            : "Could not verify this checkout. Refresh the queue and try again.",
+        );
+  const candidates = Effect.fn("WorktreeQueue.candidates")(function* () {
+    const { projects, threads } = yield* readThreads();
+    const now = yield* Clock.currentTimeMillis;
+    const settings = yield* settingsService.getSettings;
+    const byId = new Map(projects.map((project) => [project.id, project]));
+    const counts = new Map<string, number>();
+    for (const thread of threads) {
+      if (!thread.worktreePath) continue;
+      const key = pathKey(thread.worktreePath);
+      counts.set(key, (counts.get(key) ?? 0) + 1);
+    }
+    return threads.flatMap((thread) => {
+      const { worktreePath, branch } = thread;
+      if (!worktreePath || !branch || thread.deletedAt) return [];
+      const project = byId.get(thread.projectId);
+      return [
+        {
+          thread,
+          worktreePath,
+          branch,
+          project,
+          shared: counts.get(pathKey(worktreePath)) !== 1,
+          idle: storageCleanupThreadIdle(thread, now, settings),
+        },
+      ];
+    });
+  });
+  type Candidate = Effect.Success<ReturnType<typeof candidates>>[number];
+  const describe = Effect.fnUntraced(function* ({
+    thread,
+    worktreePath,
+    branch,
+    project,
+    shared,
+    idle,
+  }: Candidate) {
+    const row = yield* ownershipStore.getWorkspace(worktreePath);
+    const request = row?.requestJson
+      ? yield* decodeReleaseRequest(row.requestJson).pipe(Effect.orElseSucceed(() => null))
+      : null;
+    const owned =
+      request &&
+      request.threadId === thread.id &&
+      request.branch === branch &&
+      (!request.savedWork || request.savedWork.projectId === thread.projectId)
+        ? request
+        : null;
+    const saved = owned?.savedWork;
+    const managed = yield* isManagedWorktreePath(worktreePath);
+    const exists = managed && (yield* fs.exists(worktreePath));
+    const live =
+      exists && !row?.releaseStage
+        ? yield* inspectQueueCheckout(worktreePath, branch).pipe(
+            Effect.provide(checkoutContext),
+            Effect.orElseSucceed(() => null),
+          )
+        : null;
+    const head =
+      owned?.head ?? live?.head ?? (row?.branch === branch ? row.lastKnownHeadSha : null);
+    const state: WorktreeQueueEntry["state"] =
+      !managed || row?.state === "quarantined" || (row?.releaseStage && !owned)
+        ? "held"
+        : row?.releaseStage === "setup" || row?.releaseStage === "restoring"
+          ? "restoring"
+          : row?.releaseStage === "released"
+            ? saved
+              ? "saved"
+              : "released"
+            : row?.releaseStage
+              ? "queued"
+              : !exists
+                ? "missing"
+                : thread.settledReason === "parked"
+                  ? "parked"
+                  : "local";
+    const generation = releaseDigest(
+      yield* encodeGeneration([
+        thread.id,
+        thread.projectId,
+        project?.workspaceRoot ?? null,
+        worktreePath,
+        branch,
+        thread.latestRunId,
+        head,
+        live?.identity ?? null,
+        state,
+        row?.releaseStage ?? null,
+        row?.requestJson ?? null,
+      ]),
+    );
+    const hold = !managed
+      ? "This folder is outside the managed worktree directory."
+      : !project
+        ? "The project is unavailable."
+        : shared ||
+            thread.delegatedFrom ||
+            thread.lineage.parentThreadId ||
+            project.trackedFolders?.length
+          ? "This checkout is shared or belongs to a task."
+          : state === "held"
+            ? (row?.holdReason ?? "The checkout has a different owner or requires recovery.")
+            : state === "missing"
+              ? "The checkout is missing and has no verified saved commit."
+              : state === "restoring" && row?.releaseStage === "setup"
+                ? "Setup will run on the next message."
+                : !idle
+                  ? "This thread has work in progress."
+                  : state === "local" || state === "parked"
+                    ? !live
+                      ? "The checkout or its branch could not be verified."
+                      : !thread.latestRunId ||
+                          thread.status !== "completed" ||
+                          thread.latestRunCompletedAt == null
+                        ? "The most recent run has not completed."
+                        : null
+                    : (row?.holdReason ?? null);
+    const action: WorktreeQueueEntry["action"] =
+      saved && row?.releaseStage === "queued" && row.state === "active"
+        ? "cancel"
+        : hold
+          ? null
+          : saved && (state === "saved" || row?.releaseStage === "restoring")
+            ? "resume"
+            : (state === "local" || state === "parked") && live
+              ? "unload"
+              : null;
+    const entry: WorktreeQueueEntry = {
+      threadId: thread.id,
+      projectId: thread.projectId,
+      title: thread.title,
+      branch,
+      project: project?.title ?? path.basename(project?.workspaceRoot ?? worktreePath),
+      lastActivity: DateTime.formatIso(DateTime.makeUnsafe(storageCleanupActivityAt(thread))),
+      state,
+      generation,
+      head,
+      action,
+      hold,
+      hasBackup: !!owned?.savedFiles,
+    };
+    return { entry, live, owned, row };
+  });
+  const worktreeQueue = Effect.fn("WorktreeQueue.list")(function* (query: WorktreeQueueQuery) {
+    const search = query.search?.trim().toLowerCase();
+    const sorted = (yield* candidates())
+      .filter(
+        (c) =>
+          !search ||
+          [c.thread.title, c.branch, c.project?.title].some((label) =>
+            label?.toLowerCase().includes(search),
+          ),
+      )
+      .sort(
+        (a, b) =>
+          storageCleanupActivityAt(b.thread) - storageCleanupActivityAt(a.thread) ||
+          a.thread.id.localeCompare(b.thread.id),
+      );
+    const offset = query.after ? sorted.findIndex((c) => c.thread.id === query.after) + 1 : 0;
+    if (query.after && !offset)
+      return yield* queueError("The queue changed. Refresh the first page.");
+    const page = sorted.slice(offset, offset + 25);
+    const entries = yield* Effect.forEach(
+      page,
+      (c) => describe(c).pipe(Effect.map((result) => result.entry)),
+      { concurrency: 3 },
+    );
+    return { entries, next: offset + page.length < sorted.length ? page.at(-1)!.thread.id : null };
+  }, Effect.mapError(queueFailure));
+  const worktreeQueueAction = Effect.fn("WorktreeQueue.change")(function* (
+    input: WorktreeQueueAction,
+  ) {
+    const previous = yield* projections.getThreadShell(input.threadId);
+    const target = previous?.worktreePath;
+    if (!target) return yield* queueError("The thread no longer has a checkout.");
+    yield* withWorkspaceLease(
+      target,
+      threadCommands.withLock(
+        input.threadId,
+        Effect.gen(function* () {
+          const candidate = (yield* candidates()).find((c) => c.thread.id === input.threadId);
+          const stale = queueError("The checkout changed. Refresh the queue.");
+          if (!candidate || candidate.worktreePath !== target || !candidate.project)
+            return yield* stale;
+          const { thread, project, branch } = candidate;
+          const { entry, live, owned, row } = yield* describe(candidate);
+          if (entry.generation !== input.generation || entry.action !== input.action)
+            return yield* stale;
+          const expectedRequestJson = row?.requestJson ?? undefined;
+          const worktreePath = yield* releaseReceiptPath(target);
+          if (input.action === "cancel") {
+            if (
+              !expectedRequestJson ||
+              !(yield* ownershipStore.withdrawRelease({ worktreePath, expectedRequestJson }))
+            )
+              return yield* stale;
+            return;
+          }
+          const projectRoot = project.workspaceRoot;
+          if (input.action === "resume") {
+            if (!owned?.savedWork || !expectedRequestJson || owned.worktreePath !== worktreePath)
+              return yield* stale;
+            const shortage = yield* diskCheck(owned.savedWork.common, worktreePath);
+            if (shortage) return yield* queueError(HostResources.describeDiskShortage(shortage));
+            const retry = row?.releaseStage === "restoring";
+            yield* restoreSavedWork(
+              owned,
+              projectRoot,
+              retry,
+              ownershipStore.setReleaseStage({
+                worktreePath,
+                expectedRequestJson,
+                state: "released",
+                releaseStage: "restoring",
+              }),
+            );
+            if (
+              !(yield* ownershipStore.setReleaseStage({
+                worktreePath,
+                expectedRequestJson,
+                state: "active",
+                releaseStage: "setup",
+                holdReason: null,
+              }))
+            )
+              return yield* stale;
+            return;
+          }
+          if (
+            !live ||
+            !thread.latestRunId ||
+            row?.releaseStage ||
+            (yield* taskFolders.find(worktreePath))
+          )
+            return yield* stale;
+          const { head, identity } = live;
+          yield* queueWorktreeRelease({
+            stateDir: config.stateDir,
+            threadId: thread.id,
+            runId: thread.latestRunId,
+            worktreePath,
+            durableRef: SAVED_WORK_PREFIX + entry.generation + "/" + head,
+            save: {
+              projectRoot,
+              projectId: thread.projectId,
+              generation: entry.generation,
+              branch,
+              head,
+              identity,
+            },
+          }).pipe(Effect.provideService(WorktreeOwnershipStore, ownershipStore));
+        }).pipe(Effect.provide(checkoutContext), HostResources.withWorkspaceDiskReservation),
+      ),
+    );
+  }, Effect.mapError(queueFailure));
+
   const withdrawn = "owner withdrew or replaced the release request";
   type PendingReleaseRecord = {
     readonly key: string;
@@ -1616,13 +1956,14 @@ const make = Effect.gen(function* () {
       `.pipe(NodeSqliteClient.readOnly);
       if (changed.length) return "latest family run changed or did not complete";
     }
-    if (shell.delegatedFrom) return "remote delegate ownership requires its peer";
+    if (shell.delegatedFrom && !(yield* peerReceivedResult(sql, shell, request.runId)))
+      return peerResultHold;
     if (yield* engine.delegatedTaskResultPending(shell.id))
       return "run result or restart continuation is pending";
     const pending = yield* sql`
       SELECT 1 WHERE EXISTS (
         SELECT 1 FROM orchestration_v2_effect_outbox WHERE thread_id = ${shell.id}
-          AND status NOT IN ('succeeded','cancelled')
+          AND status IN ('pending','running')
       ) OR EXISTS (
         SELECT 1 FROM orchestration_v2_projection_runs WHERE thread_id = ${shell.id}
           AND status IN ('preparing','queued','starting','running','waiting')
@@ -1647,7 +1988,11 @@ const make = Effect.gen(function* () {
   });
 
   const nativeSubagentDeliveryHold = Effect.fn("StorageCleanup.nativeSubagentDeliveryHold")(
-    function* (shell: OrchestrationV2ThreadShell, approvedRunId: ReleaseRequest["runId"]) {
+    function* (
+      shell: OrchestrationV2ThreadShell,
+      approvedRunId: ReleaseRequest["runId"],
+      parentApprovedRunId: ReleaseRequest["runId"] | null,
+    ) {
       if (
         shell.latestRunId !== null ||
         shell.latestRunCompletedAt != null ||
@@ -1669,7 +2014,7 @@ const make = Effect.gen(function* () {
           SELECT 1 FROM orchestration_v2_projection_runs WHERE thread_id = ${shell.id}
         ) OR EXISTS (
           SELECT 1 FROM orchestration_v2_effect_outbox WHERE thread_id = ${shell.id}
-            AND status NOT IN ('succeeded','cancelled')
+            AND status IN ('pending','running')
         ) OR EXISTS (
           SELECT 1 FROM orchestration_v2_projection_subagents
           WHERE thread_id = ${shell.id}
@@ -1692,14 +2037,17 @@ const make = Effect.gen(function* () {
         WHERE child_thread_id = ${shell.id}
         ORDER BY updated_at DESC, subagent_id DESC
       `.pipe(NodeSqliteClient.readOnly);
+      // A native subagent started inside a runless native subagent records no run: it
+      // counts under the run its parent was approved with.
+      const recordedRunId = (row: { runId: string | null }) => row.runId ?? parentApprovedRunId;
       if (
         records.length === 0 ||
-        records[0]!.runId !== approvedRunId ||
+        recordedRunId(records[0]!) !== approvedRunId ||
         records.some(
           (row) =>
             row.origin !== "provider_native" ||
             row.threadId !== shell.lineage.parentThreadId ||
-            row.runId === null ||
+            recordedRunId(row) === null ||
             !(
               ["completed", "failed", "cancelled", "interrupted"].includes(row.status) ||
               (row.status === "idle" && row.completedAt !== null)
@@ -1802,8 +2150,10 @@ const make = Effect.gen(function* () {
 
   // Git deletes a checkout before its metadata under `<repository>/.git/worktrees`. When the
   // metadata then cannot be deleted, no checkout is left for a sweep to find and Git may no longer
-  // list the worktree, so the leftover is written down here and retried until it is gone.
+  // list the worktree. The saved path lets us report that leftover, but cannot prove ownership
+  // of a later registration with the same name.
   const leftoversPath = path.join(config.stateDir, "storage-cleanup-leftovers.json");
+  const releaseBackups = path.join(config.stateDir, ServerConfig.WORKTREE_RELEASE_DIRECTORY);
   // Only a missing file is empty: an unreadable one may hold records a write would replace.
   const readLeftovers = fs.readFileString(leftoversPath).pipe(
     Effect.catchReason("PlatformError", "NotFound", () => Effect.succeed("[]")),
@@ -1845,20 +2195,7 @@ const make = Effect.gen(function* () {
       Effect.logWarning("storage cleanup could not record leftover git metadata", { error }),
     ),
   );
-  const removeLeftover = Effect.fn("StorageCleanup.removeLeftover")(function* (adminDir: string) {
-    // Pruning by hand frees the name, and a worktree recreated since may have taken it.
-    const gitFile = yield* fs.readFileString(path.join(adminDir, "gitdir")).pipe(
-      Effect.map((gitdir) => path.resolve(adminDir, gitdir.trim())),
-      Effect.option,
-    );
-    if (Option.isSome(gitFile) && (yield* fs.exists(gitFile.value))) {
-      const current = yield* worktreeAdminDir(path.dirname(gitFile.value));
-      if ((yield* fs.realPath(current)) === (yield* fs.realPath(adminDir))) return false;
-    }
-    yield* fs.remove(adminDir, { recursive: true });
-    return true;
-  });
-  const retryLeftovers = Effect.fn("StorageCleanup.retryLeftovers")(function* (
+  const reportLeftovers = Effect.fn("StorageCleanup.reportLeftovers")(function* (
     entries: StorageCleanupReportEntry[],
   ) {
     const leftovers = yield* readLeftovers;
@@ -1866,28 +2203,18 @@ const make = Effect.gen(function* () {
     for (const leftover of leftovers) {
       const { adminDir, entry } = leftover;
       if (!(yield* fs.exists(adminDir).pipe(Effect.orElseSucceed(() => true)))) continue;
-      const failure = yield* removeLeftover(adminDir).pipe(
-        Effect.map((removed) => {
-          if (removed)
-            entries.push({
-              ...entry,
-              outcome: "removed",
-              reason: "Deleted git metadata an earlier cleanup left behind",
-            });
-          return null;
-        }),
-        Effect.catch((error) => Effect.succeed(error)),
-      );
-      if (failure === null) continue;
+      // A recreated checkout goes through the usual ownership and activity checks.
+      const live = yield* Effect.gen(function* () {
+        if (entry.path === null || !(yield* fs.exists(path.join(entry.path, ".git")))) return false;
+        const current = yield* worktreeAdminDir(entry.path);
+        return (yield* fs.realPath(current)) === (yield* fs.realPath(adminDir));
+      }).pipe(Effect.orElseSucceed(() => false));
+      if (live) continue;
       remaining.push(leftover);
       entries.push({
         ...entry,
-        outcome: "failed",
-        reason: `Git metadata at ${adminDir} could not be deleted: ${cleanupFailureReason(failure)}`,
-      });
-      yield* Effect.logWarning("storage cleanup failed for leftover git metadata", {
-        threadId: entry.threadId,
-        error: failure,
+        outcome: "kept",
+        reason: `Git metadata at ${adminDir} may still contain work from a missing checkout`,
       });
     }
     if (remaining.length !== leftovers.length)
@@ -1905,6 +2232,11 @@ const make = Effect.gen(function* () {
     requestsOnly: boolean,
     trigger: StorageCleanupReport["trigger"],
   ) {
+    const leftoverPaths = new Set(
+      entries.flatMap((entry) =>
+        entry.outcome === "kept" && entry.path ? [pathKey(entry.path)] : [],
+      ),
+    );
     const releases = new Map<string, PendingReleaseRecord>();
     const invalidRequests = new Set<string>();
     const releaseHolds = new Map<string, string>();
@@ -2500,7 +2832,9 @@ const make = Effect.gen(function* () {
           }
           return lineage.slice(members.length);
         });
-        const unlanded = deleted ? null : unlandedWorkHold(group, yield* subagentAncestors(group));
+        const unlanded = deleted
+          ? null
+          : unlandedWorkHold(group, yield* subagentAncestors(group), release?.request);
         if (unlanded !== null) return keep(unlanded);
         if (members.length > 1 && worktreeOwner(members) === undefined)
           return keep(`shared by ${members.length} threads`);
@@ -2664,7 +2998,11 @@ const make = Effect.gen(function* () {
           // parent can park whether or not it was part of the first settlement chain.
           const latestUnlanded = deleted
             ? null
-            : unlandedWorkHold(latestGroup, yield* subagentAncestors(latestGroup));
+            : unlandedWorkHold(
+                latestGroup,
+                yield* subagentAncestors(latestGroup),
+                release?.request,
+              );
           if (latestUnlanded !== null) return latestUnlanded;
           if (release) {
             for (const shell of latestGroup)
@@ -2706,9 +3044,13 @@ const make = Effect.gen(function* () {
                   AND NOT EXISTS (SELECT 1 FROM command_runs c WHERE c.thread_id = t.thread_id)
                   AND NOT EXISTS (SELECT 1 FROM orchestration_v2_effect_outbox e
                     WHERE e.thread_id = t.thread_id AND e.status != 'succeeded')
-                  AND EXISTS (SELECT 1 FROM orchestration_v2_effect_outbox e WHERE e.thread_id = t.thread_id
-                    AND e.status = 'succeeded' AND e.effect_type IN ('scheduled-tasks.cleanup','terminal.cleanup','preview.cleanup')
-                    GROUP BY e.command_id HAVING count(DISTINCT e.effect_type) = 3)
+                  AND EXISTS (SELECT 1 FROM worktree_unused_side_chats s
+                    WHERE s.thread_id = t.thread_id AND s.state = 'completed'
+                      AND s.deleted_at = t.deleted_at AND s.project_id = t.project_id
+                      AND s.worktree_path = json_extract(t.payload_json, '$.worktreePath')
+                      AND s.branch = json_extract(t.payload_json, '$.branch')
+                      AND s.root_thread_id = json_extract(t.payload_json, '$.lineage.rootThreadId')
+                      AND s.parent_thread_id = json_extract(t.payload_json, '$.lineage.parentThreadId'))
                   THEN t.payload_json END AS unused
               FROM orchestration_v2_projection_threads t WHERE t.deleted_at IS NOT NULL
                 AND substr(json_extract(t.payload_json, '$.worktreePath'), -length(${leafSuffix})) = ${leafSuffix} COLLATE NOCASE
@@ -2758,8 +3100,17 @@ const make = Effect.gen(function* () {
                   (current.id === thread.id && approved.runId !== release.request.runId))
               )
                 return "approved worktree family changed or is unsettled";
+              const parent = latestGroup.find(
+                (member) => member.id === current.lineage.parentThreadId,
+              );
               const hold = isNativeSubagent
-                ? yield* nativeSubagentDeliveryHold(current, approved.runId)
+                ? yield* nativeSubagentDeliveryHold(
+                    current,
+                    approved.runId,
+                    parent?.latestRunId === null
+                      ? (family?.find((member) => member.threadId === parent.id)?.runId ?? null)
+                      : null,
+                  )
                 : yield* deliveryHold(current, {
                     ...release.request,
                     runId: approved?.runId ?? release.request.runId,
@@ -2921,7 +3272,9 @@ const make = Effect.gen(function* () {
               if (yield* settingsChangedSinceCheck) return keep("settings changed since check");
               const admissionHold = yield* beginRemoval;
               if (admissionHold !== null) return keep(admissionHold);
-              yield* fs.remove(worktreePath, { recursive: true });
+              yield* fs
+                .remove(worktreePath, { recursive: true })
+                .pipe(Effect.catch(failNamingFolderHolders(worktreePath)));
               entries.push({
                 ...entry,
                 outcome: "removed",
@@ -2939,6 +3292,10 @@ const make = Effect.gen(function* () {
           // Merged and unchanged compare one branch with one default branch; a task folder has
           // a repository per folder, so only age, settling and deletion remove it.
           if (!eligible) return keep(notDueReason);
+          if (
+            taskFolder.repositories.some((child) => leftoverPaths.has(pathKey(child.worktreePath)))
+          )
+            return keep("a repository has unverified Git metadata");
           const blockedTaskFolder = yield* blockedSinceCheck();
           if (blockedTaskFolder !== null) return keep(blockedTaskFolder);
           return yield* withWorkspaceLease(
@@ -3122,6 +3479,16 @@ const make = Effect.gen(function* () {
             settings.worktreeOnMerge &&
             thread.lineage.relationshipToParent === "subagent" &&
             settledThread !== undefined;
+          // The commit it was started from is its parent's work, which a parent that amended it
+          // lands under another hash, so a subagent still at that commit made none of its own.
+          if (
+            !eligible &&
+            subagentFinished &&
+            head.commitSha === (yield* projections.getThreadWorktreeBaseRef(thread.id))
+          ) {
+            eligible = true;
+            removalReason = "it is still at the commit it was given";
+          }
           if (!eligible && integrated && remote !== null && subagentFinished) {
             eligible = true;
             removalReason = "work is on the default branch";
@@ -3182,7 +3549,9 @@ const make = Effect.gen(function* () {
         const blocked = yield* blockedSinceCheck();
         if (blocked !== null) return keep(blocked);
         if (release && !isWindowsHost) {
-          const hold = yield* releaseHold(release.request, project.workspaceRoot);
+          const hold = yield* releaseHold(release.request, project.workspaceRoot, {
+            backups: releaseBackups,
+          });
           if (hold !== null) return keep(hold);
         }
         // Inspect before the lease; provider startup must not wait for directory traversal.
@@ -3265,7 +3634,9 @@ const make = Effect.gen(function* () {
                 if (lastHold !== null) return lastHold;
                 // The Windows preflight can walk the index and wait for Git status. Verify the
                 // receipt's checkout and local data after that wait, while the family locks are held.
-                const changed = yield* releaseHold(release.request, project.workspaceRoot);
+                const changed = yield* releaseHold(release.request, project.workspaceRoot, {
+                  backups: releaseBackups,
+                });
                 if (changed !== null) return changed;
                 // Report a receipt hold before a lower-level removal refusal (for example, dirty files).
                 if (Result.isFailure(prepared)) return yield* prepared.failure;
@@ -3285,6 +3656,35 @@ const make = Effect.gen(function* () {
                   allowedOwnerThreadIds: group.map((member) => member.id),
                 });
                 if (!claimed.claimed) return claimed.reason;
+                // A different writer may have replaced the checkout while this claim waited.
+                const hold = yield* (
+                  release.request.savedWork
+                    ? releaseHold(release.request, project.workspaceRoot, {
+                        backups: releaseBackups,
+                      })
+                    : finalReleaseHold(release.request, project.workspaceRoot, {
+                        registration: release.request.trackedModesV1,
+                        backups: releaseBackups,
+                      })
+                ).pipe(Effect.catch((error) => Effect.succeed(cleanupFailureReason(error))));
+                const current = yield* ownershipStore.getWorkspace(release.canonicalPath);
+                if (
+                  current?.state !== "releasing" ||
+                  current.releaseStage !== "releasing" ||
+                  current.releaseEpoch !== claimed.workspace.releaseEpoch ||
+                  current.requestJson !== release.contents
+                )
+                  return withdrawn;
+                if (hold) {
+                  yield* ownershipStore.setReleaseStage({
+                    worktreePath: release.canonicalPath,
+                    state: "active",
+                    releaseStage: "queued",
+                    expectedRequestJson: release.contents,
+                    holdReason: hold,
+                  });
+                  return hold;
+                }
                 yield* prepared.success.pipe(
                   Effect.onError((cause) =>
                     ownershipStore
@@ -3658,7 +4058,7 @@ const make = Effect.gen(function* () {
       yield* cleanCheckpointRefs().pipe(
         Effect.catch((cause) => Effect.logWarning("checkpoint ref cleanup failed", { cause })),
       );
-      yield* retryLeftovers(entries).pipe(
+      yield* reportLeftovers(entries).pipe(
         Effect.catch((error) =>
           Effect.gen(function* () {
             entries.push({
@@ -3923,6 +4323,8 @@ const make = Effect.gen(function* () {
   });
   yield* start();
   return StorageCleanup.of({
+    worktreeQueue,
+    worktreeQueueAction,
     runNow,
     latestReport: SubscriptionRef.get(reportRef),
     reports: SubscriptionRef.changes(reportRef),

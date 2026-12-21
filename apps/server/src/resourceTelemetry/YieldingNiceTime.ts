@@ -8,7 +8,7 @@ export class YieldingNiceTimeUnreadable extends Schema.TaggedError<YieldingNiceT
   { cause: Schema.Defect() },
 ) {
   override get message(): string {
-    return "The scheduling priorities of this host could not be read from /proc.";
+    return "The scheduling priorities of this host's processes could not be read.";
   }
 }
 

@@ -12,9 +12,9 @@ import { resolveShortcutCommand } from "../../keybindings";
 
 import {
   buildKeybindingRows,
+  commandLabel,
   describeWhenCondition,
   buildWhenVariableOptions,
-  commandLabel,
   filterKeybindingRows,
   groupKeybindingRows,
   keybindingConflictLabels,
@@ -54,6 +54,11 @@ describe("KeybindingsSettings.logic", () => {
       ),
     );
     expect(groups.map((group) => group.id)).toEqual(["navigation"]);
+  });
+
+  it("distinguishes ending a session from toggling the terminal drawer", () => {
+    expect(commandLabel("terminal.close")).toBe("Terminal: End Session");
+    expect(commandLabel("terminal.toggle")).not.toBe(commandLabel("terminal.close"));
   });
 
   it("keeps sibling row identities when a saved binding moves to the end", () => {

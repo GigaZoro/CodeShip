@@ -42,7 +42,17 @@ const PROVIDERS = [
   "fx",
   "acp-registry",
 ] as const;
-const EFFORTS = ["none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"] as const;
+const EFFORTS = [
+  "none",
+  "minimal",
+  "low",
+  "medium",
+  "high",
+  "xhigh",
+  "max",
+  "ultra",
+  "persistent",
+] as const;
 
 const SUMMARIES = {
   effort_catalog_mismatch: "Codex refused a reasoning effort advertised by the model catalog.",

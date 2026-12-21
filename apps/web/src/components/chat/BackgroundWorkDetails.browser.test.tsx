@@ -16,7 +16,7 @@ vi.mock(import("./CommandOutputPanel"), () => ({
 }));
 
 import { render } from "../../../test/render";
-import { backgroundWorkNowItem } from "./ThreadActivityBanners";
+import { backgroundWorkNowItem, undeliveredResultsNowItem } from "./ThreadActivityBanners";
 import { ThreadNow } from "./ThreadNow";
 
 it("opens full command details for short labels and keeps pending tasks current", async () => {
@@ -203,5 +203,46 @@ it("offers to open a subagent running in a linked environment", async () => {
   await screen.getByRole("button", { name: "Details", exact: true }).click();
   await expect
     .element(page.getByRole("dialog").getByRole("button", { name: "Open subagent" }))
+    .toBeVisible();
+});
+
+it("shows finished delegated tasks awaiting delivery as waiting to continue without destructive Stop", async () => {
+  await using _screen = await render(
+    <ThreadNow
+      attention={null}
+      syncPhase={null}
+      goal={null}
+      work={null}
+      undeliveredWork={undeliveredResultsNowItem({
+        threadId: ThreadId.make("thread"),
+        summary: {
+          count: 2,
+          items: [
+            {
+              taskId: "node:rethink",
+              kind: "subagent",
+              label: "Worktree queue · first principles",
+              childThreadId: ThreadId.make("thread:rethink"),
+            },
+            {
+              taskId: "node:prior",
+              kind: "subagent",
+              label: "Worktree queue · prior art",
+              childThreadId: ThreadId.make("thread:prior"),
+            },
+          ],
+        },
+        onOpenThread: () => undefined,
+      })}
+    />,
+  );
+
+  await expect.element(page.getByText("Waiting to continue · 2 subagents")).toBeVisible();
+  expect(page.getByText("Finished · waiting to continue", { exact: true }).elements()).toHaveLength(
+    2,
+  );
+  expect(page.getByRole("button", { name: /^Stop/i }).elements()).toHaveLength(0);
+  await expect
+    .element(page.getByRole("button", { name: "Open Worktree queue · first principles" }))
     .toBeVisible();
 });

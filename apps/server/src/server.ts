@@ -1073,7 +1073,7 @@ const layerRuntimeCoreDependencies = layerRuntimeCoreDependenciesBase.pipe(
           ApiCreditBalance.ApiCreditSpend,
           Effect.gen(function* () {
             const usage = yield* UsageService.UsageService;
-            return { readAccountSpend: usage.readAccountSpend };
+            return { readAccountSpend: usage.readAccountSpend, priceTokens: usage.priceTokens };
           }),
         ),
       ),
@@ -1635,6 +1635,7 @@ const layerMakeServer = Layer.unwrap(
       Layer.provide(VcsProcess.layer),
       Layer.provideMerge(AgentScopeLive.layer),
       Layer.provide(UpdateDrain.layer),
+      Layer.provide(HostResources.layerWorkspaceStatFs),
       Layer.provideMerge(layerPlatformServices),
       Layer.provideMerge(FeatureFlags.layer),
       Layer.provide(Layer.succeed(HostProcess.InvokedAs, invokedAs)),

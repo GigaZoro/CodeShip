@@ -6,7 +6,7 @@ import { MachineRows, machineStateLabel } from "../machines/MachineRows";
 import { Popover, PopoverPopup, PopoverTitle, PopoverTrigger } from "../ui/popover";
 import type { SidebarNavDestination } from "@t3tools/shared/navigationDestinations";
 import { sidebarMachineLocalTailscaleReason, type SidebarMachine } from "./SidebarFolderHeader";
-import { SidebarMachinesLink } from "./SidebarMachinesLink";
+import { SidebarMachinesLink, useLeaveSidebar } from "./SidebarMachinesLink";
 import { useSidebarMachines } from "./useSidebarMachines";
 import { t, tn } from "~/i18n";
 
@@ -26,6 +26,7 @@ export const SidebarMachineStrip = memo(function SidebarMachineStrip() {
 // must not reopen the popover (and restart its polling) without the user asking.
 function MachineStripPopover({ machines }: { machines: readonly SidebarMachine[] }) {
   const [open, setOpen] = useState(false);
+  const leave = useLeaveSidebar(() => setOpen(false));
   const triggerRef = useRef<HTMLButtonElement>(null);
   const popupRef = useRef<HTMLDivElement>(null);
   // When a machine leaves and the strip goes with it, focus would fall to the page body;
@@ -93,7 +94,7 @@ function MachineStripPopover({ machines }: { machines: readonly SidebarMachine[]
       <PopoverPopup ref={popupRef} side="top" align="start" width="lg" padding="compact">
         <div className="flex flex-col gap-2 py-1">
           <PopoverTitle>{t("Machines")}</PopoverTitle>
-          <MachineRows machines={machines} />
+          <MachineRows machines={machines} onLeave={leave} />
           <div className="flex justify-end border-t border-border/60 pt-2">
             <SidebarMachinesLink onFollow={() => setOpen(false)} />
           </div>

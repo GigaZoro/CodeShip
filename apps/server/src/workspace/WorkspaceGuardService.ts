@@ -2,6 +2,7 @@ import type { ProjectId, ThreadId } from "@t3tools/contracts/baseSchemas";
 import { GitCommandError } from "@t3tools/contracts/git";
 import type { OrchestrationV2LinkOrigin } from "@t3tools/contracts/orchestrationV2";
 import type { Project } from "@t3tools/contracts/project";
+import { TaskFolderError } from "@t3tools/contracts/workspaceFolders";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
@@ -14,8 +15,12 @@ import {
   getWorkspaceInDatabase,
   gitObjectIdPattern,
   isWorktreeReservedInDatabase,
+  SAVED_WORK_PREFIX,
   WorktreeOwnershipStore,
 } from "./WorktreeOwnershipStore.ts";
+
+const isGitCommandError = Schema.is(GitCommandError);
+const isTaskFolderError = Schema.is(TaskFolderError);
 
 export class WorktreeRecreateError extends Schema.TaggedError<WorktreeRecreateError>()(
   "WorktreeRecreateError",
@@ -23,14 +28,40 @@ export class WorktreeRecreateError extends Schema.TaggedError<WorktreeRecreateEr
     worktreePath: Schema.String,
     branch: Schema.NullOr(Schema.String),
     cause: Schema.Defect(),
+    breakerTripped: Schema.optional(Schema.Boolean),
   },
 ) {
+  private get diskFailure() {
+    const cause = this.cause;
+    return (isGitCommandError(cause) || isTaskFolderError(cause)) && cause.reason === "disk_full"
+      ? cause
+      : undefined;
+  }
+
+  get reason() {
+    return this.diskFailure ? ("disk_full" as const) : undefined;
+  }
+
+  get freeBytes() {
+    return this.diskFailure?.freeBytes;
+  }
+
   override get message(): string {
+    const disk = this.diskFailure;
+    if (disk) return disk.detail;
     return this.branch === null
       ? `Could not recreate the worktree at ${this.worktreePath}.`
       : `Could not recreate the worktree for branch '${this.branch}' at ${this.worktreePath}.`;
   }
 }
+
+export const isWorktreeRecreateError = Schema.is(WorktreeRecreateError);
+export const isWorkspaceDiskFull = (cause: unknown) =>
+  isWorktreeRecreateError(cause) && cause.reason === "disk_full";
+export const isWorkspaceBreakerTripped = (cause: unknown) =>
+  isWorktreeRecreateError(cause) && cause.breakerTripped === true;
+export const isWorkspaceBranchCheckedOut = (cause: unknown) =>
+  isGitCommandError(cause) && cause.reason === "branch_checked_out_in_worktree";
 
 export class WorktreeRecreateNoBaseError extends Schema.TaggedError<WorktreeRecreateNoBaseError>()(
   "WorktreeRecreateNoBaseError",
@@ -50,6 +81,7 @@ export const WorkspaceMissingReason = Schema.Literals([
   "foreign_checkout",
   "corrupted_zombie_nonempty",
   "human_locked",
+  "branch_in_use",
   "diverged",
   "detached_head_missing",
   "read_only",
@@ -67,6 +99,7 @@ export const workspaceMissingReasonText: Record<WorkspaceMissingReason, string> 
   corrupted_zombie_nonempty:
     "it lost its Git checkout but still holds files, which could not be moved aside",
   human_locked: "its Git worktree entry is locked by someone else",
+  branch_in_use: "its branch is already checked out in another worktree",
   diverged: "the last known commit and the pushed branch have diverged",
   detached_head_missing: "its detached commit no longer exists",
   read_only: "a read-only run cannot recreate it",
@@ -86,6 +119,10 @@ export class WorkspaceMissingDiagnostic extends Schema.TaggedError<WorkspaceMiss
     foundSha: Schema.optional(Schema.String),
   },
 ) {
+  get code(): string {
+    return `workspace_missing:${this.reason}`;
+  }
+
   override get message(): string {
     const shas =
       this.expectedSha !== undefined && this.foundSha !== undefined
@@ -97,7 +134,6 @@ export class WorkspaceMissingDiagnostic extends Schema.TaggedError<WorkspaceMiss
 
 export const isWorkspaceMissingDiagnostic = Schema.is(WorkspaceMissingDiagnostic);
 
-const isGitCommandError = Schema.is(GitCommandError);
 export type WorkspaceGitTimeout = GitCommandError & { readonly reason: "timed_out" };
 export const isWorkspaceGitTimeout = (cause: unknown): cause is WorkspaceGitTimeout =>
   isGitCommandError(cause) && cause.reason === "timed_out";
@@ -200,7 +236,13 @@ export const makeOwnershipReads = Effect.gen(function* () {
             : dbPath !== undefined
               ? yield* getWorkspaceInDatabase(dbPath, worktreePath)
               : null;
-        if (row === null || row.state === "quarantined" || row.state === "releasing") return false;
+        if (
+          row === null ||
+          (row.releaseStage && row.durableRef?.startsWith(SAVED_WORK_PREFIX)) ||
+          row.state === "quarantined" ||
+          row.state === "releasing"
+        )
+          return false;
         const variant =
           ownershipStore !== undefined
             ? yield* ownershipStore.findCaseVariantWorkspace(worktreePath)
@@ -242,7 +284,10 @@ export class WorkspaceGuard extends Context.Service<
       expectedRepoRoot: string,
     ) => Effect.Effect<LiveWorktreeHead | null, WorkspaceGitTimeout>;
     /** Send path: takes the lease itself and keeps a recreated checkout for turn start's setup. */
-    readonly restore: (thread: WorktreeThread) => Effect.Effect<void, WorktreeRecoveryError>;
+    readonly restore: (
+      thread: WorktreeThread,
+      options: { readonly explicitRetry: boolean },
+    ) => Effect.Effect<void, WorktreeRecoveryError>;
     /** A checkout this guard recreated for the thread whose setup has not run yet. */
     readonly takeRecreated: (threadId: ThreadId) => Effect.Effect<RecoveredWorktree | undefined>;
   }

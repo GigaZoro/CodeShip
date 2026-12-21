@@ -39,13 +39,58 @@ export function credentialMissingError(connectionId: string): ConnectionBlockedE
   });
 }
 
-/** The host itself answered and refused this device's credential, which pairing again fixes. */
-export function isHostCredentialRefusal(error: ConnectionAttemptError): boolean {
+/**
+ * This device no longer holds the key its direct sign-in to the host is bound to, so only pairing
+ * again restores it. A revoked or expired sign-in is a host refusal instead.
+ */
+export function proofKeyLostError(traceId?: string): ConnectionBlockedError {
+  return new ConnectionBlockedError({
+    reason: "authentication",
+    ...translatableDetail(
+      msg("This device lost the key its sign-in to this environment depends on. Pair it again."),
+    ),
+    ...(traceId === undefined ? {} : { traceId }),
+    hop: "device",
+    via: "direct",
+    failureCause: "key_lost",
+  });
+}
+
+/**
+ * `lost` while another saved route failed in a way that retries: the retries go on, since that
+ * route may still connect, and the loss shows meanwhile.
+ */
+export function proofKeyLostWhileRetrying(
+  lost: ConnectionAttemptError,
+  retrying: ConnectionTransientError,
+): ConnectionTransientError {
+  return new ConnectionTransientError({
+    reason: retrying.reason,
+    detail: lost.detail,
+    ...(lost.i18nMessage === undefined ? {} : { i18nMessage: lost.i18nMessage }),
+    ...(lost.traceId === undefined ? {} : { traceId: lost.traceId }),
+    hop: "device",
+    via: "direct",
+    failureCause: "key_lost",
+  });
+}
+
+/** The failure `proofKeyLostError` reports: only pairing again restores the sign-in. */
+export function isProofKeyLost(failure: ConnectionAttemptError | null): boolean {
+  return failure?.failureCause === "key_lost";
+}
+
+/**
+ * The route's credential can no longer sign in, which pairing again fixes: the host refused it, or
+ * it is bound to a key this device lost.
+ */
+export function isCredentialRefusal(error: ConnectionAttemptError): boolean {
   return (
-    error._tag === "ConnectionBlockedError" &&
-    error.hop === "server" &&
-    (error.reason === "authentication" || error.reason === "permission") &&
-    error.failureCause !== "clock_skew"
+    isProofKeyLost(error) ||
+    (error._tag === "ConnectionBlockedError" &&
+      error.hop === "server" &&
+      (error.reason === "authentication" || error.reason === "permission") &&
+      error.failureCause !== "clock_skew")
   );
 }
 
@@ -328,6 +373,11 @@ export function mapRemoteDpopEnvironmentError(
   connectionMethod: "relay" | "direct" = "relay",
 ): ConnectionAttemptError {
   if (error._tag === "EnvironmentAuthInvalidError" && error.reason === "invalid_credential") {
+    // A T3 Connect token is issued for the current key on every bootstrap, so only a direct
+    // sign-in outlives the key it is bound to.
+    if (connectionMethod === "direct" && error.dpopFailureReason === "key_mismatch") {
+      return proofKeyLostError(error.traceId);
+    }
     return new ConnectionBlockedError({
       reason: "authentication",
       ...translatableDetail(

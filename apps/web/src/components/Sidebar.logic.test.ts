@@ -508,6 +508,24 @@ describe("resolveThreadStatusPill", () => {
     }
   });
 
+  it("shows waiting (not pulsing Starting) for an idle thread with a queued run", () => {
+    expect(
+      resolveThreadStatusPill({
+        thread: {
+          ...baseThread,
+          runtime: {
+            ...baseThread.runtime,
+            status: "queued",
+            activeRunId: null,
+          },
+        },
+      }),
+    ).toMatchObject({
+      label: "Waiting",
+      pulse: false,
+    });
+  });
+
   it("shows waiting for an idle thread with pending background tasks", () => {
     expect(
       resolveThreadStatusPill({
@@ -2226,13 +2244,13 @@ describe("resolveSidebarSelectableThreads", () => {
     expect([...useThreadSelectionStore.getState().selectedThreadKeys]).toEqual(["env:active"]);
     expect(["env:later", "env:pinned", "env:gone"].map(boxed.has)).toEqual([false, true, false]);
 
-    const inline = resolveSidebarSelectableThreads({
+    const empty = resolveSidebarSelectableThreads({
       orderedThreadKeys: ordered,
       listedThreadKeys: listed,
-      boxedThreadKeys: null,
+      boxedThreadKeys: [],
     });
-    expect(inline.orderedKeys).toBe(ordered);
-    expect(inline.has("env:later")).toBe(true);
+    expect(empty.orderedKeys).toBe(ordered);
+    expect(empty.has("env:later")).toBe(true);
   });
 });
 

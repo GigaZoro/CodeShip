@@ -76,7 +76,7 @@ import {
   type ApprovalResponder,
   type ThreadUserInputQuestion,
 } from "@t3tools/client-runtime/state/thread-requests";
-import { useDeadlinePassed } from "../../lib/clock";
+import { useDeadlinePassed, useNowMinuteMs } from "../../lib/clock";
 import {
   BACKGROUND_WORK_STOP_RETRY_AFTER_MS,
   type BackgroundWorkStopRequest,
@@ -84,6 +84,7 @@ import {
   limitRecoveryOwnsSnooze,
   presentPendingBackgroundWork,
   presentProviderGoal,
+  presentUndeliveredResults,
 } from "@t3tools/client-runtime/state/thread-execution";
 import { resolveSubagentPillSegment } from "@t3tools/client-runtime/state/thread-subagents";
 import {
@@ -152,7 +153,7 @@ import {
 } from "../../state/use-composer-drafts";
 import { assistantCitationDraftWithinLimit } from "../../lib/composerContext";
 import { serializeAssistantCitation } from "@t3tools/shared/assistantCitations";
-import type { AssistantCitation } from "@t3tools/contracts";
+import type { AssistantCitation, AutoRouteDecision, ServerProvider } from "@t3tools/contracts";
 import { RenderErrorBoundary, RenderFailureView } from "../../components/RenderErrorBoundary";
 import {
   ANDROID_READING_MAX_WIDTH,
@@ -372,6 +373,19 @@ function ThreadStreamHaptics(props: { readonly threadRef: ScopedThreadRef | null
   const appIsActive = useAppActive();
   useAtomMount(threadStreamHaptics(screenIsFocused && appIsActive ? props.threadRef : null));
   return null;
+}
+
+/** Ticks on its own each minute, so the decision's age and its account's limit stay current. */
+function AutoRouteReceipt(props: {
+  readonly decision: AutoRouteDecision;
+  readonly providers: readonly ServerProvider[];
+}) {
+  const nowMs = useNowMinuteMs();
+  return (
+    <Text className="px-3 pb-1 text-xs text-foreground-muted">
+      {describeAutoRoute(props.decision, props.providers, nowMs)}
+    </Text>
+  );
 }
 
 /**
@@ -783,6 +797,14 @@ function ThreadDetailBody(
     props.selectedThread.pendingBackgroundTasks,
     t,
   );
+  const undeliveredResults = presentUndeliveredResults(props.selectedThread.undeliveredResults, t);
+  const openBackgroundWork = () => {
+    Keyboard.dismiss();
+    navigation.navigate("ThreadBackgroundWork", {
+      environmentId: props.environmentId,
+      threadId: props.selectedThread.id,
+    });
+  };
   const extensionStatus = props.extensionStatuses?.length
     ? {
         label: t("Pi · {statuses}", {
@@ -802,18 +824,30 @@ function ThreadDetailBody(
       accessibilityLabel: `${pendingBackgroundWork.title}: ${pendingBackgroundWork.items
         .map((item) => item.label)
         .join(", ")}`,
-      onOpen: () => {
-        Keyboard.dismiss();
-        navigation.navigate("ThreadBackgroundWork", {
-          environmentId: props.environmentId,
-          threadId: props.selectedThread.id,
-        });
-      },
+      onOpen: openBackgroundWork,
       action: {
         label: statusPending ? t("Stopping...") : t("Stop"),
         accessibilityLabel: t("Stop background work"),
         disabled: !props.canOperateThread || statusPending,
         onPress: () => void runStatusAction("stop"),
+      },
+    };
+  })();
+  const undeliveredLine = ((): ThreadStatusLineModel | null => {
+    if (undeliveredResults === null || contentPresentationKind !== "ready") return null;
+    const summaryCounts = props.selectedThread.undeliveredResults?.counts;
+    const allCommands =
+      summaryCounts !== undefined
+        ? summaryCounts.subagent === 0 && summaryCounts.command > 0
+        : undeliveredResults.items.every((item) => item.kind === "command");
+    return {
+      key: "undelivered",
+      icon: allCommands ? "terminal" : "person.2",
+      label: undeliveredResults.title,
+      action: {
+        detailsLabel: t("Details"),
+        accessibilityHint: t("Open background work"),
+        onPress: openBackgroundWork,
       },
     };
   })();
@@ -854,7 +888,9 @@ function ThreadDetailBody(
       },
     };
   })();
-  const statusLines = [backgroundLine, lifecycleLine].filter((line) => line !== null);
+  const statusLines = [backgroundLine, undeliveredLine, lifecycleLine].filter(
+    (line) => line !== null,
+  );
   const floatingStatus = ((): FloatingWorkingStatus | null => {
     const connectionStatus = connectionFloatingStatus(
       {
@@ -1863,6 +1899,7 @@ function ThreadDetailBody(
                       key={props.selectedThread.latestRun?.runId}
                       thread={props.selectedThread}
                       environmentId={props.environmentId}
+                      credit={conversationProvider?.payPerUse}
                     />
                     {props.onContinueOnProvider ? (
                       <ProviderLimitStandCard
@@ -2018,9 +2055,10 @@ function ThreadDetailBody(
 
                 <View style={composerSlotHidden ? { display: "none" } : undefined}>
                   {props.serverConfig && autoRoute && props.selectedThread.latestRun ? (
-                    <Text className="px-3 pb-1 text-xs text-foreground-muted">
-                      {describeAutoRoute(autoRoute, props.serverConfig.providers)}
-                    </Text>
+                    <AutoRouteReceipt
+                      decision={autoRoute}
+                      providers={props.serverConfig.providers}
+                    />
                   ) : null}
                   {archivedAt !== null || isProviderSubagent ? (
                     <View

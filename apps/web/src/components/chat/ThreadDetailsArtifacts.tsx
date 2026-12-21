@@ -26,7 +26,7 @@ export function ThreadDetailsArtifacts({ environmentId, threadId }: ScopedThread
         <Alert variant="error" role="status">
           <AlertDescription>{t("Couldn't load artifacts.")}</AlertDescription>
           <AlertAction>
-            <Button size="xs" variant="outline" onClick={refresh}>
+            <Button size="xs" variant="outline" onClick={refresh} data-ui-usage="artifacts.retry">
               {t("Retry")}
             </Button>
           </AlertAction>
@@ -42,6 +42,7 @@ export function ThreadDetailsArtifacts({ environmentId, threadId }: ScopedThread
             <li key={artifactKey(artifact)}>
               <Link
                 {...artifactRouteOptions(artifact)}
+                data-ui-usage="artifacts.open"
                 className="flex min-h-8 items-center rounded-md px-2.5 py-1 text-sm underline decoration-muted-foreground underline-offset-2 [overflow-wrap:anywhere] hover:bg-accent focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-inset"
               >
                 {artifact.title.trim() || t("Untitled artifact")}

@@ -6,14 +6,17 @@ import type { RuntimeMode } from "@t3tools/contracts/providerPolicy";
 import { type AgentTerminalAccess, DEFAULT_SERVER_SETTINGS } from "@t3tools/contracts/settings";
 import type { TerminalEvent } from "@t3tools/contracts/terminal";
 import * as DateTime from "effect/DateTime";
+import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
+import * as SqlClient from "effect/sql/SqlClient";
 import * as Stream from "effect/Stream";
 import { TestClock } from "effect/testing";
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 
 import * as ThreadManagement from "../../../orchestration-v2/ThreadManagementService.ts";
+import * as SqlitePersistence from "../../../persistence/Sqlite.ts";
 import * as ProjectService from "../../../project/ProjectService.ts";
 import * as Settings from "../../../serverSettings.ts";
 import * as TerminalManager from "../../../terminal/Manager.ts";
@@ -121,6 +124,8 @@ const callTool = (
     readonly access: AgentTerminalAccess;
     readonly runtimeMode?: RuntimeMode;
     readonly terminal?: ReturnType<typeof fakeTerminal>;
+    readonly sql?: SqlClient.SqlClient;
+    readonly namespace?: string;
     /** An MCP client calling instead of an agent in this thread, such as another machine's link. */
     readonly client?: McpInvocationContext.McpClientCaller;
     /** Threads other than this one are archived. */
@@ -141,7 +146,7 @@ const callTool = (
           Layer.mergeAll(
             Layer.succeed(McpInvocationContext.McpInvocationContext, {
               environmentId: EnvironmentId.make("environment:terminal"),
-              requestNamespace: "provider:terminal",
+              requestNamespace: world.namespace ?? "provider:terminal",
               ...(world.client === undefined
                 ? {
                     thread: {
@@ -175,6 +180,9 @@ const callTool = (
               }),
             }),
             Layer.mock(TerminalManager.TerminalManager)(terminal.service),
+            world.sql
+              ? Layer.succeed(SqlClient.SqlClient, world.sql)
+              : SqlitePersistence.layerMemory,
             Layer.mock(ProjectService.ProjectService)({
               getById: () => Effect.succeedSome({ workspaceRoot: "/home/user/app" } as Project),
             }),
@@ -292,6 +300,64 @@ it.effect("types into a thread's terminal for an agent on a full-access linked m
     expect(writes).toEqual(["git status --short\r"]);
     expect(result).toMatchObject({ terminalId: "term-1", waitEnded: "command_finished" });
   }),
+);
+
+it.effect("a linked terminal retry after a disconnect never types the input twice", () =>
+  Effect.gen(function* () {
+    const terminal = fakeTerminal("building...");
+    const world = {
+      access: "read-write" as const,
+      terminal,
+      client: link("full-access"),
+      sql: yield* SqlClient.SqlClient,
+    };
+    const params = { threadId, input: "build", clientRequestId: "start" };
+    const call = yield* callTool({ tool: "terminal_write", params }, world).pipe(Effect.forkChild);
+    yield* TestClock.adjust("500 millis");
+    expect(terminal.writes).toEqual(["build\r"]);
+    yield* Fiber.interrupt(call);
+    const retry = { tool: "terminal_write" as const, params: { ...params, waitSeconds: 0 } };
+    const { result } = yield* callTool(retry, world);
+    expect(terminal.writes).toEqual(["build\r"]);
+    expect(result).toMatchObject({ terminalId: "term-1", output: "$ build\nbuilding..." });
+    const denied = yield* callTool(retry, { ...world, access: "read" });
+    expect(denied.result).toMatchObject({ code: "capability_denied" });
+    const conflict = yield* callTool(
+      { ...retry, params: { ...retry.params, enter: false } },
+      world,
+    );
+    expect(conflict.result).toMatchObject({ code: "invalid_request" });
+    yield* callTool(retry, { ...world, namespace: "another-link" });
+    expect(terminal.writes).toEqual(["build\r", "build\r"]);
+  }).pipe(Effect.provide(SqlitePersistence.layerMemory)),
+);
+
+it.effect("an interrupted terminal write with an unknown outcome stays reserved", () =>
+  Effect.gen(function* () {
+    const terminal = fakeTerminal();
+    const written = yield* Deferred.make<void>();
+    const write = terminal.service.write;
+    terminal.service.write = (input) =>
+      write(input).pipe(
+        Effect.andThen(Deferred.succeed(written, undefined)),
+        Effect.andThen(Effect.never),
+      );
+    const world = { access: "read-write" as const, terminal, sql: yield* SqlClient.SqlClient };
+    const retry = {
+      tool: "terminal_write" as const,
+      params: { input: "build", clientRequestId: "pending" },
+    };
+    const call = yield* callTool(retry, world).pipe(Effect.forkChild);
+    yield* Deferred.await(written);
+    yield* Fiber.interrupt(call);
+    terminal.service.write = write;
+    const { result } = yield* callTool(retry, world);
+    expect(result).toMatchObject({
+      code: "invalid_request",
+      message: expect.stringMatching(/terminal_read.*new clientRequestId only if/),
+    });
+    expect(terminal.writes).toEqual(["build\r"]);
+  }).pipe(Effect.provide(SqlitePersistence.layerMemory)),
 );
 
 it.effect("returns once a shell that never announces its prompt runs no command", () =>

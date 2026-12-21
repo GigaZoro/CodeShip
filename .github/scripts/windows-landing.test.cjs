@@ -1,13 +1,18 @@
 const assert = require("node:assert/strict");
 const test = require("node:test");
-const { shardFiles } = require("../../scripts/lib/windows-landing.ts");
+const { shardFiles } = require("../../scripts/lib/server-test-durations.ts");
 
 test("shards cover the whole selection exactly once regardless of discovery order", () => {
   const files = Array.from({ length: 281 }, (_, index) => `apps/server/test-${index}.ts`);
-  const shards = Array.from({ length: 8 }, (_, index) => shardFiles(files, index + 1, 8));
+  const shards = Array.from({ length: 8 }, (_, index) =>
+    shardFiles(files, index + 1, 8, {}, "win32", (file) => file),
+  );
   assert.deepEqual(shards.flat().sort(), [...files].sort());
   assert.equal(Math.max(...shards.map((files) => files.length)), 36);
-  assert.deepEqual(shardFiles(files.reverse(), 1, 8), shards[0]);
+  assert.deepEqual(
+    shardFiles(files.reverse(), 1, 8, {}, "win32", (file) => file),
+    shards[0],
+  );
 });
 
 test("the quarantine covers only the owned Cursor cleanup operation", () => {
@@ -33,14 +38,32 @@ test("the quarantine covers only the owned Cursor cleanup operation", () => {
   }
 });
 
-test("keeps the longest measured Windows suites on separate runners", () => {
-  const heavy = [
-    "apps/server/src/git/GitManager.test.ts",
-    "apps/server/src/storageCleanup.test.ts",
-  ];
-  const files = [...heavy, ...Array.from({ length: 10 }, (_, i) => `test-${i}.ts`)];
-  const first = shardFiles(files, 1, 2);
-  assert.deepEqual(first, [heavy[0]]);
-  assert.deepEqual(shardFiles([...files].reverse(), 1, 2), first);
-  assert.deepEqual([...first, ...shardFiles(files, 2, 2)].sort(), files.sort());
+test("split files use their platform's durations and ties survive reordering and mixed separators", () => {
+  const files = ["commit", "pull", "status", "push", "renamed", "unmeasured"].map(
+    (part) => `apps/server/src/vcs/GitVcsDriverCore.${part}.test.ts`,
+  );
+  const table = {
+    [files[0]]: { linux: 90, win32: 10 },
+    [files[1]]: { linux: 10, win32: 90 },
+    [files[2]]: { linux: 10, win32: 10 },
+    [files[3]]: { linux: 10, win32: 10 },
+  };
+  for (const [platform, heavy] of [
+    ["linux", files[0]],
+    ["win32", files[1]],
+  ]) {
+    const split = (input) =>
+      [1, 2].map((index) =>
+        shardFiles(input, index, 2, table, platform, (file) => file).map((file) =>
+          file.replaceAll("\\", "/"),
+        ),
+      );
+    const shards = split(files);
+    assert.deepEqual(shards[0], [heavy]);
+    assert.deepEqual(shards.flat().sort(), [...files].sort());
+    assert.deepEqual(
+      split([...files].reverse().map((file, i) => (i % 2 ? file : file.replaceAll("/", "\\")))),
+      shards,
+    );
+  }
 });

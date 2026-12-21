@@ -269,6 +269,7 @@ const makeTestRelay = Effect.fnUntraced(function* (
     forceStopThread: () => Effect.die("unused forceStopThread"),
     stopDelegatedTasks: unused,
     getThreadEventSequence: unused,
+    deliverRunAbort: unused,
     recoverDelegatedTask: unused,
     cancelDelegatedTask: unused,
     delegatedTaskResultPending: unused,

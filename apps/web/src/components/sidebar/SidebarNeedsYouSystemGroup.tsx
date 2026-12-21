@@ -10,6 +10,7 @@ import type {
 } from "@t3tools/client-runtime/state/operator-blockers";
 import { signInWalkEntries } from "@t3tools/client-runtime/state/manualStepsSignIn.logic";
 import type { DetectedManualStepEntry } from "@t3tools/client-runtime/state/manualSteps";
+import { memoryStarvationText } from "@t3tools/client-runtime/scheduled-task-run-condition";
 import { describeUsageHold } from "@t3tools/client-runtime/usage-holds";
 import { Link } from "@tanstack/react-router";
 import {
@@ -17,6 +18,7 @@ import {
   CircleDollarSignIcon,
   HandIcon,
   KeyRoundIcon,
+  MemoryStickIcon,
   PauseCircleIcon,
 } from "lucide-react";
 import { useEffect, useId, useRef, useState, type ReactNode } from "react";
@@ -25,7 +27,7 @@ import { usePrimarySettings } from "../../hooks/useSettings";
 import { cn } from "~/lib/utils";
 import { serverEnvironment } from "../../state/server";
 import { useAtomCommand } from "../../state/use-atom-command";
-import { formatUpcomingTimestamp } from "../../timestampFormat";
+import { formatDayAwareTimestamp, formatUpcomingTimestamp } from "../../timestampFormat";
 import { RetryAccountButton } from "../chat/RetryAccountButton";
 import { detectedStepText } from "../manualSteps/detectedManualStep";
 import { Button, InlineButton } from "../ui/button";
@@ -33,15 +35,32 @@ import { MiddleTruncate } from "../ui/middle-truncate";
 import { toastManager } from "../ui/toast";
 import { t, tn } from "~/i18n";
 
+/** The heading of a collapsible group in the box, so System items and repairs read alike. */
+const GROUP_TOGGLE_CLASS =
+  "flex h-7 w-full cursor-pointer items-center gap-1.5 rounded-md px-2 text-xs text-muted-foreground outline-none select-none hover:bg-sidebar-row-hover hover:text-foreground focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring";
+
 type UsageHoldBlocker = Extract<OperatorBlocker, { kind: "usage-hold" }>;
+
+export type SystemBlockerSelection = Pick<
+  OperatorBlockerSelection<unknown>,
+  "blockers" | "visible" | "hidden" | "batches"
+>;
+
+export type AutomationRepairGroup = {
+  readonly key: string;
+  readonly reason: AutomationRepair["reason"];
+  readonly detail: string | undefined;
+  readonly threads: ReadonlyArray<Pick<EnvironmentThreadShell, "id" | "environmentId" | "title">>;
+};
 
 /** Releases an account's hold, so its next turn tries it again. */
 function useRetryUsageHold() {
   const retryUsageLimit = useAtomCommand(serverEnvironment.retryUsageLimit, {
     reportFailure: false,
   });
+  const checkApiCredit = useAtomCommand(serverEnvironment.checkApiCredit, { reportFailure: false });
   return async ({ hold }: UsageHoldBlocker) => {
-    const result = await retryUsageLimit({
+    const result = await (hold.hold.apiCredit ? checkApiCredit : retryUsageLimit)({
       environmentId: hold.environmentId,
       input: { instanceId: hold.instanceId },
     });
@@ -57,9 +76,10 @@ function HoldRetryButton(props: {
 }) {
   const { hold } = props.blocker;
   const retry = useRetryUsageHold();
-  const canRetry = useAtomValue(
-    serverEnvironment.retryUsageLimit.permissionAtom(hold.environmentId),
-  );
+  const action = hold.hold.apiCredit
+    ? serverEnvironment.checkApiCredit
+    : serverEnvironment.retryUsageLimit;
+  const canRetry = useAtomValue(action.permissionAtom(hold.environmentId));
   const timestampFormat = usePrimarySettings((settings) => settings.timestampFormat);
   if (!canRetry) return null;
   return (
@@ -79,6 +99,8 @@ function BlockerRow(props: {
   readonly blocker: OperatorBlocker;
   readonly onSignIn: (entries: ReadonlyArray<DetectedManualStepEntry>) => void;
   readonly index: number;
+  /** The group's first action, which a short box keeps whole in view. */
+  readonly lead: boolean;
 }) {
   const { blocker } = props;
   const timestampFormat = usePrimarySettings((settings) => settings.timestampFormat);
@@ -124,8 +146,26 @@ function BlockerRow(props: {
           formatUpcomingTimestamp(isoDate, timestampFormat),
         );
       }
-      action = (
+      action = hold.chargeStopped ? null : (
         <HoldRetryButton blocker={blocker} {...(note === null ? {} : { describedBy: noteId })} />
+      );
+      break;
+    }
+    case "memory-starved": {
+      const { starvation } = blocker;
+      icon = <MemoryStickIcon aria-hidden className="size-3.5 shrink-0 text-warning-foreground" />;
+      title = t("Scheduled runs skipped for memory");
+      machineName = starvation.machine;
+      detail = memoryStarvationText(starvation, (isoDate) =>
+        formatDayAwareTimestamp(isoDate, timestampFormat),
+      );
+      action = (
+        <InlineButton
+          render={<Link to="/scheduled-tasks" />}
+          aria-label={t("Open scheduled tasks on {machine}", { machine: starvation.machine })}
+        >
+          {t("Open")}
+        </InlineButton>
       );
       break;
     }
@@ -155,10 +195,9 @@ function BlockerRow(props: {
   return (
     <li
       data-system-row={props.index}
+      data-needs-you-lead={props.lead ? "" : undefined}
       data-ui-usage={`system-blocker:${blocker.kind}`}
-      // The list scrolls its rows rather than squeezing them. A row can wrap past the list's
-      // one-row floor, so its icon and button sit by the title, in view in a short list.
-      className="flex min-h-11 shrink-0 list-none items-start gap-1.5 rounded-md px-2 py-1"
+      className="flex min-h-11 list-none items-start gap-1.5 rounded-md px-2 py-1"
     >
       {/* Centres the icon on the 20px title line. */}
       <span className="mt-[3px] flex shrink-0">{icon}</span>
@@ -183,13 +222,14 @@ function BlockerRow(props: {
         )}
         <span className="line-clamp-3 text-xs wrap-anywhere text-muted-foreground">{detail}</span>
       </span>
-      <span className="shrink-0">{action}</span>
+      {/* The size of the Sign in and Retry buttons that share this column. */}
+      <span className="shrink-0 text-xs">{action}</span>
     </li>
   );
 }
 
 const BATCH_LABELS: Record<
-  Exclude<OperatorBlockerKind, "manual-step">,
+  Exclude<OperatorBlockerKind, "manual-step" | "memory-starved">,
   (count: number) => { readonly text: string; readonly name: string }
 > = {
   "provider-sign-in": (count) => ({
@@ -215,15 +255,13 @@ const BATCH_LABELS: Record<
 };
 
 /**
- * Things that stop agents until the user acts: expired sign-ins, MCP sign-ins, held accounts and
- * manual steps. It sits under the threads that wait on an answer and collapses to three rows;
- * "and N more" lists the rest in place, each with its own action.
+ * Things that stop agents until the user acts: expired sign-ins, MCP sign-ins, machines whose
+ * memory refuses every scheduled run, held accounts and manual steps. It sits under the threads
+ * that wait on an answer and collapses to three rows; "and N more" lists the rest in place, each
+ * with its own action.
  */
 export function SidebarNeedsYouSystemGroup(props: {
-  readonly selection: Pick<
-    OperatorBlockerSelection<unknown>,
-    "blockers" | "visible" | "hidden" | "batches"
-  >;
+  readonly selection: SystemBlockerSelection;
   /** Starts the guided sign-in walk, which the sidebar owns so it outlives this group. */
   readonly onSignIn: (entries: ReadonlyArray<DetectedManualStepEntry>) => void;
 }) {
@@ -251,10 +289,13 @@ export function SidebarNeedsYouSystemGroup(props: {
     const rows = root.querySelectorAll<HTMLElement>("[data-system-row]");
     const target = rows[Math.min(index, rows.length - 1)]?.querySelector<HTMLElement>("button, a");
     // The last blocker took the whole group with it, so the box's own first row is next.
+    const box = root.closest("section");
     const next =
       target ??
       root.querySelector<HTMLElement>("[data-system-toggle]") ??
-      root.closest("section")?.querySelector<HTMLElement>("[data-sidebar-row]");
+      box?.querySelector<HTMLElement>("[data-sidebar-row]") ??
+      // Only the while-away strip is left.
+      box?.querySelector<HTMLElement>("button:not(:disabled), a[href]");
     // Focusing a row of this group records it again.
     focusedRow.current = null;
     // The rows scroll in a short box, so the next one may sit out of view.
@@ -302,7 +343,7 @@ export function SidebarNeedsYouSystemGroup(props: {
       data: { source: "user-action" },
     });
   };
-  const batchAction = (batch: (typeof batches)[number]) => {
+  const batchAction = (batch: (typeof batches)[number], index: number) => {
     const label = BATCH_LABELS[batch.kind](batch.members.length);
     const run =
       batch.kind === "usage-hold"
@@ -311,6 +352,7 @@ export function SidebarNeedsYouSystemGroup(props: {
     return (
       <Button
         key={batch.kind}
+        data-needs-you-lead={index === 0 ? "" : undefined}
         size="xs"
         variant="outline"
         aria-label={label.name}
@@ -329,8 +371,6 @@ export function SidebarNeedsYouSystemGroup(props: {
       aria-label={t("System items")}
       data-testid="sidebar-needs-you-system"
       data-sidebar-tree-exempt=""
-      // Its parts size as the box's own rows: the heading and batch actions keep their height and
-      // only the blocker list gives way, down to one whole row, when the box runs short.
       className="contents"
       onFocus={(event) => {
         const row = (event.target as HTMLElement).closest<HTMLElement>("[data-system-row]");
@@ -352,14 +392,13 @@ export function SidebarNeedsYouSystemGroup(props: {
         });
       }}
     >
-      <div aria-hidden className="mt-1 shrink-0 border-t border-border/60 pt-1" />
       <button
         type="button"
         data-system-toggle=""
         aria-expanded={open}
         aria-controls={listId}
         onClick={() => setOpen((current) => !current)}
-        className="flex h-7 w-full shrink-0 cursor-pointer items-center gap-1.5 rounded-md px-2 text-xs text-muted-foreground outline-none select-none hover:bg-sidebar-row-hover hover:text-foreground focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
+        className={GROUP_TOGGLE_CLASS}
       >
         <ChevronRightIcon aria-hidden className={cn("size-3.5 shrink-0", open && "rotate-90")} />
         <span className="min-w-0 flex-1 truncate text-left">{t("System items")}</span>
@@ -367,25 +406,20 @@ export function SidebarNeedsYouSystemGroup(props: {
       </button>
       <div id={listId} hidden={!open} className="contents">
         {batches.length > 0 ? (
-          <div className="flex shrink-0 flex-wrap gap-1.5 px-2 pb-1">
-            {batches.map(batchAction)}
-          </div>
+          <div className="flex flex-wrap gap-1.5 px-2 pb-1">{batches.map(batchAction)}</div>
         ) : null}
-        <ul
-          aria-label={t("Blocked by the system")}
-          className="flex max-h-72 min-h-11 shrink-[10000] flex-col gap-px overflow-y-auto overscroll-contain"
-        >
+        <ul aria-label={t("Blocked by the system")} className="flex flex-col gap-px">
           {shown.map((blocker, index) => (
             <BlockerRow
               key={blocker.key}
               blocker={blocker}
               index={index}
+              lead={index === 0 && batches.length === 0}
               onSignIn={props.onSignIn}
             />
           ))}
-          {/* Scrolls with the rows, so a short box spends its height on the thread above. */}
           {hidden > 0 ? (
-            <li className="shrink-0 list-none px-2 pt-0.5">
+            <li className="list-none px-2 pt-0.5 text-xs">
               <InlineButton
                 tone="muted"
                 aria-expanded={showAll}
@@ -403,51 +437,66 @@ export function SidebarNeedsYouSystemGroup(props: {
 
 /** Repairs are informational. Keep these out of the system count and the retry-all actions. */
 export function AutomationRepairRows(props: {
-  groups: ReadonlyArray<{
-    key: string;
-    reason: AutomationRepair["reason"];
-    detail: string | undefined;
-    threads: ReadonlyArray<Pick<EnvironmentThreadShell, "id" | "environmentId" | "title">>;
-  }>;
+  groups: ReadonlyArray<AutomationRepairGroup>;
   onOpen: (ref: ScopedThreadRef) => void;
 }) {
+  const [open, setOpen] = useState(true);
+  const listId = useId();
   if (props.groups.length === 0) return null;
+  const label = t("Automation could not fix these problems");
+  const chatCount = props.groups.reduce((sum, group) => sum + group.threads.length, 0);
   return (
-    <section
-      aria-label={t("Automation could not fix these problems")}
-      className="min-h-12 shrink-[10000] overflow-y-auto overscroll-contain px-2 py-1"
-    >
-      <h3 className="text-xs font-medium text-muted-foreground">
-        {t("Automation could not fix these problems")}
-      </h3>
-      {props.groups.map((group) => {
-        const cause =
-          group.reason === "unlanded"
-            ? t("Unmerged changes")
-            : group.reason === "stalled"
-              ? t("Run stalled")
-              : (group.detail ?? t("Run failed"));
-        return (
-          <details key={group.key}>
-            <summary className="cursor-pointer rounded-sm py-1 text-sm wrap-anywhere hover:bg-accent focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring">
-              {cause} · {tn(group.threads.length, "{count} chat", "{count} chats")}
-            </summary>
-            {group.threads.map((thread) => {
-              const ref = scopeThreadRef(thread.environmentId, thread.id);
-              return (
-                <button
-                  type="button"
-                  className="block min-h-7 w-full rounded-sm px-2 py-1 text-start text-sm wrap-anywhere hover:bg-accent focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
-                  key={scopedThreadKey(ref)}
-                  onClick={() => props.onOpen(ref)}
-                >
-                  {thread.title}
-                </button>
-              );
-            })}
-          </details>
-        );
-      })}
+    <section aria-label={label} className="contents">
+      <button
+        type="button"
+        aria-expanded={open}
+        aria-controls={listId}
+        onClick={() => setOpen((current) => !current)}
+        className={GROUP_TOGGLE_CLASS}
+      >
+        <ChevronRightIcon aria-hidden className={cn("size-3.5 shrink-0", open && "rotate-90")} />
+        <span className="min-w-0 flex-1 truncate text-left">{label}</span>
+        <span className="tabular-nums">{chatCount}</span>
+      </button>
+      <ul id={listId} hidden={!open} aria-label={label} className="px-2 pb-1">
+        {props.groups.map((group) => {
+          const cause =
+            group.reason === "unlanded"
+              ? t("Unmerged changes")
+              : group.reason === "stalled"
+                ? t("Run stalled")
+                : (group.detail ?? t("Run failed"));
+          return (
+            <li key={group.key} className="list-none">
+              <details className="group/repair">
+                <summary className="flex cursor-pointer list-none items-start gap-1 rounded-sm py-1 text-sm hover:bg-accent focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring [&::-webkit-details-marker]:hidden">
+                  <ChevronRightIcon
+                    aria-hidden
+                    className="mt-[3px] size-3.5 shrink-0 text-muted-foreground group-open/repair:rotate-90"
+                  />
+                  {/* A raw error can run for lines; the whole text shows once its cause opens. */}
+                  <span className="line-clamp-2 min-w-0 wrap-anywhere group-open/repair:line-clamp-none">
+                    {cause} · {tn(group.threads.length, "{count} chat", "{count} chats")}
+                  </span>
+                </summary>
+                {group.threads.map((thread) => {
+                  const ref = scopeThreadRef(thread.environmentId, thread.id);
+                  return (
+                    <button
+                      type="button"
+                      className="block min-h-7 w-full rounded-sm py-1 ps-4.5 pe-2 text-start text-sm wrap-anywhere hover:bg-accent focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
+                      key={scopedThreadKey(ref)}
+                      onClick={() => props.onOpen(ref)}
+                    >
+                      {thread.title}
+                    </button>
+                  );
+                })}
+              </details>
+            </li>
+          );
+        })}
+      </ul>
     </section>
   );
 }

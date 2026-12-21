@@ -408,7 +408,9 @@ const RESTORABLE_SETTINGS: ReadonlyArray<RestorableSettings> = [
   restorable("/settings/general", msg("Archive confirmation"), ["confirmThreadArchive"]),
   restorable("/settings/general", msg("Delete confirmation"), ["confirmThreadDelete"]),
   restorable("/settings/keybindings", msg("Send shortcut"), ["sendShortcut"]),
-  restorable("/settings/general", msg("Terminal close confirmation"), ["confirmTerminalClose"]),
+  restorable("/settings/general", msg("Confirm before ending terminal sessions"), [
+    "confirmTerminalClose",
+  ]),
   restorable("/settings/maintenance", msg("Workflows"), ["workflowsEnabled"]),
   restorable("/settings/maintenance", msg("Skipped runs kept"), ["workflowSkippedRunsKept"]),
   restorable("/settings/maintenance", msg("Agent feedback"), ["agentFeedback"]),

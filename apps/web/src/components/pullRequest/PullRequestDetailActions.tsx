@@ -16,6 +16,8 @@ import { Badge } from "../ui/badge";
 import { Button } from "../ui/button";
 import {
   Menu,
+  MenuGroup,
+  MenuGroupLabel,
   MenuItem,
   MenuPopup,
   MenuRadioGroup,
@@ -77,6 +79,8 @@ export function ActOnEnvironmentPicker({
 }
 
 export function PullRequestCheckoutMenu({
+  branch,
+  machine,
   handoff,
   checkoutRoot,
   canPrepareWorktree,
@@ -87,6 +91,8 @@ export function PullRequestCheckoutMenu({
   onActingEnvironmentChange,
   term,
 }: {
+  branch: string | undefined;
+  machine: string | undefined;
   handoff: string | null;
   checkoutRoot: string | null;
   canPrepareWorktree: boolean;
@@ -129,24 +135,36 @@ export function PullRequestCheckoutMenu({
         }
       />
       <MenuPopup align="end" side="bottom">
-        <MenuItem disabled={!canPrepareWorktree} onClick={() => onCheckout("worktree")}>
-          <GitBranchIcon className="mt-1 size-3.5 shrink-0 self-start" />
-          <span className="flex min-w-0 flex-col">
-            <span>{t("In a separate worktree")}</span>
-            <span className="text-xs text-muted-foreground">
-              {t("Its own folder and thread. Nothing you have open moves.")}
+        <MenuGroup>
+          {branch || machine ? (
+            <MenuGroupLabel className="max-w-72">
+              <span className="flex flex-wrap items-baseline gap-x-2">
+                {branch ? (
+                  <bdi className="wrap-anywhere font-mono text-foreground">{branch}</bdi>
+                ) : null}
+                {machine ? <bdi className="wrap-anywhere">{machine}</bdi> : null}
+              </span>
+            </MenuGroupLabel>
+          ) : null}
+          <MenuItem disabled={!canPrepareWorktree} onClick={() => onCheckout("worktree")}>
+            <GitBranchIcon className="mt-1 size-3.5 shrink-0 self-start" />
+            <span className="flex min-w-0 flex-col">
+              <span>{t("In a separate worktree")}</span>
+              <span className="text-xs text-muted-foreground">
+                {t("Its own folder and thread. Nothing you have open moves.")}
+              </span>
             </span>
-          </span>
-        </MenuItem>
-        <MenuItem disabled={!canCheckoutHere} onClick={() => onCheckout("local")}>
-          <FolderGit2Icon className="mt-1 size-3.5 shrink-0 self-start" />
-          <span className="flex min-w-0 flex-col">
-            <span>{t("In this repository")}</span>
-            <span className="text-xs text-muted-foreground">
-              {t("Switches the branch you are working in.")}
+          </MenuItem>
+          <MenuItem disabled={!canCheckoutHere} onClick={() => onCheckout("local")}>
+            <FolderGit2Icon className="mt-1 size-3.5 shrink-0 self-start" />
+            <span className="flex min-w-0 flex-col">
+              <span>{t("In this repository")}</span>
+              <span className="text-xs text-muted-foreground">
+                {t("Switches the branch you are working in.")}
+              </span>
             </span>
-          </span>
-        </MenuItem>
+          </MenuItem>
+        </MenuGroup>
         {pickableEnvironments.length > 0 ? (
           <ActOnEnvironmentPicker
             environments={pickableEnvironments}

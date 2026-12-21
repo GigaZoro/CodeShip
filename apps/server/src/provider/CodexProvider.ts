@@ -3,6 +3,7 @@ import { pipe } from "effect/Function";
 import * as DateTime from "effect/DateTime";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
+import { recoverAutoProbe } from "./autoProbe.ts";
 import * as Equal from "effect/Equal";
 import * as Exit from "effect/Exit";
 import * as FileSystem from "effect/FileSystem";
@@ -44,7 +45,7 @@ import {
   createModelCapabilities,
   formatCodexModelName,
 } from "@t3tools/shared/model";
-import { resolveSpawnCommand } from "@t3tools/shared/shell";
+import { makeResolvedCommand, resolveSpawnCommand } from "@t3tools/shared/shell";
 import {
   codexAppServerArgs,
   codexUsesStrictConfig,
@@ -259,9 +260,13 @@ const REASONING_EFFORT_LABELS: Readonly<Record<string, string>> = {
   xhigh: "Extra High",
   max: "Max",
   ultra: "Ultra",
+  persistent: "Persistent",
 };
 
-/** Fallback effort allowlist when a model is not yet in the live Codex catalog snapshot. */
+/**
+ * Fallback effort allowlist when a model is not yet in the live Codex catalog snapshot, or a failed
+ * probe published models without capabilities. Every effort Codex advertises must be listed (AB#12351).
+ */
 export const CODEX_KNOWN_REASONING_EFFORTS: ReadonlySet<string> = new Set(
   Object.keys(REASONING_EFFORT_LABELS),
 );
@@ -797,12 +802,11 @@ export const withCodexAppServerClient = Effect.fn("withCodexAppServerClient")(fu
   );
   const child = yield* spawner
     .spawn(
-      ChildProcess.make(spawnCommand.command, spawnCommand.args, {
+      makeResolvedCommand(spawnCommand, {
         cwd: input.cwd,
         env: environment,
         extendEnv: true,
         forceKillAfter: CODEX_APP_SERVER_PROBE_FORCE_KILL_AFTER,
-        shell: spawnCommand.shell,
       }),
     )
     .pipe(
@@ -996,12 +1000,11 @@ export const runCodexCli = Effect.fn("runCodexCli")(function* (
   });
   return yield* spawnAndCollect(
     input.binaryPath,
-    ChildProcess.make(spawnCommand.command, spawnCommand.args, {
+    makeResolvedCommand(spawnCommand, {
       cwd: input.cwd,
       env: environment,
       extendEnv: true,
       forceKillAfter: CODEX_APP_SERVER_PROBE_FORCE_KILL_AFTER,
-      shell: spawnCommand.shell,
     }),
   );
 });
@@ -1377,7 +1380,7 @@ export const codexWorkspaceFunding = Effect.fn("CodexProvider.workspaceFunding")
       return "unknown" as const;
     return codexPlanFunding(limits.plan);
   },
-  Effect.catchCause(() => Effect.succeed("unknown" as const)),
+  Effect.catchCause(recoverAutoProbe("codex_workspace", "unknown")),
 );
 
 function accountProbeStatus(

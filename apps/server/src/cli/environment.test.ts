@@ -311,6 +311,27 @@ describe("environment link output", () => {
     expect(out).toContain(PEER_LINK_AGENTS_ONLY_NOTE);
   });
 
+  it.each([
+    [{ status: "not_linked", message: "Linked environments are off there." }, "Run `t3"],
+    [
+      { status: "unconfirmed", message: "Box may have linked back, but its answer was lost." },
+      "If it has no link to this machine, run `t3",
+    ],
+  ] as const)("tells the user how to link back from there when Box did not: %j", (back, next) => {
+    const out = formatLinked({
+      environmentId: EnvironmentId.make("env-box"),
+      label: "Box",
+      urls: ["https://box.example.ts.net"],
+      access: "full-access",
+      linkedAt: expiresAt,
+      expiresAt,
+      lastReachedAt: null,
+      lastError: null,
+      back,
+    });
+    expect(out).toContain(`${back.message}\n${next} environment link\` on Box`);
+  });
+
   it("says the same under a list of links, and not under an empty one", () => {
     const listed = formatLinks([
       {

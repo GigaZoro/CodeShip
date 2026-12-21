@@ -394,6 +394,7 @@ export const GitCommandFailureReason = Schema.Literals([
   "branch_checked_out_in_worktree",
   "config_locked",
   "config_unreadable",
+  "disk_full",
   "host_key_unverified",
   "not_a_repository",
   "path_already_exists",
@@ -418,6 +419,7 @@ export class GitCommandError extends Schema.TaggedError<GitCommandError>()("GitC
   stderrLength: Schema.optional(Schema.Number),
   outputLength: Schema.optional(Schema.Number),
   reason: ForwardCompatibleOptional(GitCommandFailureReason),
+  freeBytes: Schema.optional(NonNegativeInt),
   detail: Schema.String,
   // Phase timings and the shapes of Git's own error lines, with every value removed.
   diagnostics: Schema.optional(Schema.String),

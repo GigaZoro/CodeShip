@@ -306,6 +306,14 @@ const scanSetupTrees = (
     });
   });
 
+const reservedCaches = (mask: number) =>
+  cacheNames.filter((_, index) => (mask & (1 << index)) !== 0);
+
+export const setupCacheRoots = (slots: CacheSlots) =>
+  Object.entries(slots).flatMap(([name, mask]) =>
+    reservedCaches(mask).map((cache) => name + "/" + cache),
+  );
+
 const inspectModuleMetadata = (
   root: string,
   slots: CacheSlots,
@@ -316,10 +324,7 @@ const inspectModuleMetadata = (
     root,
     {
       modules: Object.fromEntries(
-        Object.entries(slots).map(([name, mask]) => [
-          name,
-          cacheNames.filter((_, index) => (mask & (1 << index)) !== 0),
-        ]),
+        Object.entries(slots).map(([name, mask]) => [name, reservedCaches(mask)]),
       ),
     },
     signal,
@@ -339,11 +344,21 @@ export const sealSetupTrees = async (
   stagingPath?: string,
 ) => {
   const sealed = await scanSetupTrees(root, modules, signal, stagingPath, "seal");
+  // Missing module metadata only withholds release evidence, so a slow inspection keeps the seal.
+  const withoutTimedOutMetadata = (error: unknown) => {
+    if (!signal.aborted && error instanceof Error && error.name === "TimeoutError")
+      return undefined;
+    throw error;
+  };
   return {
     modules: sealed.modules,
     cacheSlots: sealed.cacheSlots,
     ...(!windowsSetupHost
-      ? { posixMetadataV1: await inspectModuleMetadata(root, sealed.cacheSlots, signal) }
+      ? {
+          posixMetadataV1: await inspectModuleMetadata(root, sealed.cacheSlots, signal).catch(
+            withoutTimedOutMetadata,
+          ),
+        }
       : {}),
   };
 };
@@ -501,7 +516,12 @@ export const hasSetupOnlyStatus = (proof: SetupProof, status: string) => {
     );
 };
 
-const inspectSetupFiles = async (proof: SetupProof, cwd: string, signal: AbortSignal) => {
+const inspectSetupFiles = async (
+  proof: SetupProof,
+  cwd: string,
+  signal: AbortSignal,
+  expectAbsentModules = false,
+) => {
   const rootDevice = (await NodeFSP.lstat(cwd, { bigint: true })).dev;
   const legacyDevice = legacyProofDevice(proof.checkout);
   for (const { name, stamp } of proof.links) {
@@ -518,6 +538,19 @@ const inspectSetupFiles = async (proof: SetupProof, cwd: string, signal: AbortSi
       return null;
   }
   const modules = Object.keys(proof.modules);
+  if (expectAbsentModules) {
+    // Idle cleanup removes entire dependency roots. Git can hide a recreated root, so
+    // verify every parent and the leaf itself, including dangling links.
+    for (const name of modules) {
+      signal.throwIfAborted();
+      if (
+        !(await setupLinkParent(cwd, name, rootDevice)) ||
+        (await NodeFSP.lstat(NodePath.join(cwd, name)).catch(missingSetupPath))
+      )
+        return null;
+    }
+    return [];
+  }
   const current = await scanSetupTrees(
     cwd,
     modules,
@@ -557,7 +590,8 @@ export const inspectSetupProof = async (
   cwd: string,
   status: string,
   signal: AbortSignal,
-): Promise<readonly string[] | null> => {
+  purpose?: "release",
+): Promise<readonly string[] | "absent" | null> => {
   if (proof.inPlace || !hasSetupOnlyStatus(proof, status)) return null;
   const markerDir = NodePath.join(cwd, ".t3");
   const rootDevice = (await NodeFSP.lstat(cwd, { bigint: true })).dev;
@@ -583,7 +617,19 @@ export const inspectSetupProof = async (
       )) !== proof.markerMetadataV1)
   )
     return null;
-  return inspectSetupFiles(proof, cwd, signal);
+  // Only release may accept a verified marker without an installation. Setup
+  // retries must reinstall the dependencies, and a partial installation stays held.
+  const entries = status.split("\0").filter(Boolean);
+  const isMarker = (entry: string) => entry === "!! .t3/" || entry === "!! .t3/setup-done";
+  const markerOnly =
+    purpose === "release" &&
+    proof.cacheSlots !== undefined &&
+    entries.some(isMarker) &&
+    entries.every(
+      (entry) => isMarker(entry) || proof.links.some((link) => entry === "!! " + link.name),
+    );
+  const additions = await inspectSetupFiles(proof, cwd, signal, markerOnly);
+  return additions && markerOnly ? "absent" : additions;
 };
 
 export const matchesSetupProof = async (

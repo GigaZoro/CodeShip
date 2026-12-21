@@ -48,7 +48,7 @@ export function RetryAccountButton({
         setPending(true);
         onRetry()
           .then((result) => {
-            const outcome = describeRetryOutcome(result, resumes, formatTime);
+            const outcome = describeRetryOutcome(result, resumes, formatTime, apiCredit);
             toastManager.add({
               type: outcome.limited ? "warning" : "success",
               title: outcome.title,

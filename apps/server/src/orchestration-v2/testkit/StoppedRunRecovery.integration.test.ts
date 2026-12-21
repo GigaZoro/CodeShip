@@ -18,6 +18,7 @@ import {
 } from "../Adapters/ClaudeAdapterV2.testkit.ts";
 import * as CommandReceiptStore from "../CommandReceiptStore.ts";
 import * as NetworkRecoveryWorker from "../NetworkRecoveryWorker.ts";
+import { NetworkProbe } from "../NetworkProbe.ts";
 import * as Orchestrator from "../Orchestrator.ts";
 import * as ThreadLaunch from "../ThreadLaunchService.ts";
 import * as ThreadManagement from "../ThreadManagementService.ts";
@@ -161,7 +162,7 @@ describe("recovery of a run its provider's API stopped", () => {
                     sweep = work.pipe(Effect.provideContext(context), Effect.orDie);
                   }),
               }),
-              Layer.succeed(NetworkRecoveryWorker.NetworkProbe, Effect.succeed(true)),
+              Layer.succeed(NetworkProbe, Effect.succeed(true)),
               Layer.mock(ThreadLaunch.ThreadLaunchService)({}),
               ServerSettings.layerTest({ retryThreadsAfterNetworkErrors: true }),
               ThreadManagement.layer.pipe(

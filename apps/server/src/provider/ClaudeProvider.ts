@@ -12,19 +12,20 @@ import { resolveProviderProbeTimeoutMs } from "@t3tools/provider-core/server/sna
 import * as Cause from "effect/Cause";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
+import { recoverAutoProbe } from "./autoProbe.ts";
 import * as FileSystem from "effect/FileSystem";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as Ref from "effect/Ref";
 import * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
-import { ChildProcess, ChildProcessSpawner } from "effect/process";
+import { ChildProcessSpawner } from "effect/process";
 import { parseCliArgs } from "@t3tools/shared/cliArgs";
 import { createModelCapabilities } from "@t3tools/shared/model";
 import { envTrampoline, supportsEnvChdir } from "@t3tools/shared/envTrampoline";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as SpawnWorker from "../process/SpawnWorker.ts";
-import { resolveSpawnCommand } from "@t3tools/shared/shell";
+import { makeResolvedCommand, resolveSpawnCommand } from "@t3tools/shared/shell";
 import {
   query as claudeQuery,
   type ModelInfo as ClaudeModelInfo,
@@ -748,9 +749,8 @@ const runClaudeCommand = Effect.fn("runClaudeCommand")(function* (
     cwd,
     env: claudeEnvironment,
   });
-  const command = ChildProcess.make(spawnCommand.command, spawnCommand.args, {
+  const command = makeResolvedCommand(spawnCommand, {
     env: claudeEnvironment,
-    shell: spawnCommand.shell,
     ...(cwd ? { cwd } : {}),
   });
   return yield* spawnAndCollect(claudeSettings.binaryPath, command);
@@ -1252,6 +1252,10 @@ export const claudeWorkspaceFunding = Effect.fn("ClaudeProvider.workspaceFunding
     )
       return "unknown" as const;
     const homePath = yield* resolveClaudeConfigDirPath(settings, environment, cwd);
+    const host = {
+      home: yield* HostProcess.HomeDirectory,
+      platform: yield* HostProcess.Platform,
+    };
     const tiers = yield* readConfirmedClaudeSettings({
       settings,
       cwd,
@@ -1264,7 +1268,9 @@ export const claudeWorkspaceFunding = Effect.fn("ClaudeProvider.workspaceFunding
     const settingsEnv = claudeSettingsEnvironment(tiers.value);
     const effective = { ...environment, ...settingsEnv };
     if (
-      hasUnsafeClaudeEnvironment(effective) ||
+      // Settings that switch an inherited selector off do not clear it, as on the live payer paths.
+      hasUnsafeClaudeEnvironment(environment, { host }) ||
+      hasUnsafeClaudeEnvironment(effective, { host }) ||
       hasConflictingClaudeEnvOverride(environment, settingsEnv) ||
       tiers.value.some(({ settings: tier }) => hasUnsafeClaudeSettingsTier(tier, workspaceId))
     )
@@ -1356,7 +1362,7 @@ export const claudeWorkspaceFunding = Effect.fn("ClaudeProvider.workspaceFunding
       DateTime.toEpochMillis(yield* DateTime.now),
     );
   },
-  Effect.catchCause(() => Effect.succeed("unknown" as const)),
+  Effect.catchCause(recoverAutoProbe("claude_workspace", "unknown")),
 );
 
 export { probeClaudeCapabilities };

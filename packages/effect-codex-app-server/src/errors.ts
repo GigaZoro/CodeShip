@@ -247,6 +247,15 @@ export class CodexAppServerInputStreamEndedError extends Schema.TaggedError<Code
   }
 }
 
+export class CodexAppServerTransportClosedError extends Schema.TaggedError<CodexAppServerTransportClosedError>()(
+  "CodexAppServerTransportClosedError",
+  {},
+) {
+  override get message() {
+    return "The Codex App Server connection was closed.";
+  }
+}
+
 export class CodexAppServerRequestError extends Schema.TaggedError<CodexAppServerRequestError>()(
   "CodexAppServerRequestError",
   {
@@ -375,6 +384,7 @@ export const CodexAppServerError = Schema.Union([
   CodexAppServerProtocolParseError,
   CodexAppServerTransportError,
   CodexAppServerInputStreamEndedError,
+  CodexAppServerTransportClosedError,
 ]);
 
 export type CodexAppServerError = typeof CodexAppServerError.Type;

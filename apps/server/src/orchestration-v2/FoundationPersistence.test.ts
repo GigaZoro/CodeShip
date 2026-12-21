@@ -2970,6 +2970,35 @@ it.layer(layerTest)("orchestration V2 foundation persistence", (it) => {
     }).pipe(Effect.provide(Layer.fresh(layerEffectOutboxProvided))),
   );
 
+  it.effect("cancels the unsettled effects of a type but the kept ones", () =>
+    Effect.gen(function* () {
+      const outbox = yield* EffectOutbox.EffectOutboxV2;
+      const threadId = ThreadId.make("thread:foundation-cancel-kept");
+      const commandId = CommandId.make("command:foundation-cancel-kept");
+      const [obsolete, spared] = ["run:foundation-cancel-obsolete", "run:foundation-cancel-spared"]
+        .map((id) => RunId.make(id))
+        .map((sourceRunId) =>
+          EffectOutbox.restartContinuationEffect({ commandId, threadId, sourceRunId }),
+        );
+      yield* outbox.enqueue([obsolete!, spared!]);
+
+      const cancelledEffectIds = yield* outbox.cancelUnsettled({
+        threadId,
+        effectTypes: ["provider-runtime.continue"],
+        reason: "Test kept effects.",
+        keptEffectIds: [spared!.id],
+      });
+
+      assert.deepEqual(
+        {
+          cancelled: [...cancelledEffectIds],
+          spared: Option.map(yield* outbox.get(spared!.id), (effect) => effect.status),
+        },
+        { cancelled: [obsolete!.id], spared: Option.some("pending") },
+      );
+    }).pipe(Effect.provide(Layer.fresh(layerEffectOutboxProvided))),
+  );
+
   it.effect("does not start an effect that was cancelled during claim registration", () =>
     Effect.gen(function* () {
       const effectId = "effect:foundation-cancelled-during-claim";

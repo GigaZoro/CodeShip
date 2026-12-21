@@ -210,6 +210,7 @@ const smokeCliArchive = Effect.fn("smokeCliArchive")(function* (input: {
           T3CODE_TELEMETRY_ENABLED: "false",
         },
         extendEnv: false,
+        forceKillAfter: "1 second",
       },
     ),
   );
@@ -233,7 +234,7 @@ const smokeCliArchive = Effect.fn("smokeCliArchive")(function* (input: {
     Effect.timeout(Duration.seconds(30)),
     Effect.orElseSucceed(() => false),
   );
-  yield* server.kill({ killSignal: "SIGTERM" }).pipe(Effect.ignore);
+  yield* server.kill({ killSignal: "SIGTERM", forceKillAfter: "10 seconds" }).pipe(Effect.ignore);
   yield* server.exitCode.pipe(Effect.timeout(Duration.seconds(10)), Effect.ignore);
   const [stdout, stderr] = yield* Fiber.join(output).pipe(
     Effect.timeout(Duration.seconds(5)),

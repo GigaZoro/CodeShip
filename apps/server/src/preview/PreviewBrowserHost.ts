@@ -100,7 +100,9 @@ export const missingLibraries = Effect.fn("PreviewBrowserHost.missingLibraries")
   const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
   const run = (command: string, args: ReadonlyArray<string>) =>
     spawner
-      .string(ChildProcess.make(command, args, { stdin: "ignore" }), { includeStderr: true })
+      .string(ChildProcess.make(command, args, { stdin: "ignore", forceKillAfter: "1 second" }), {
+        includeStderr: true,
+      })
       .pipe(
         Effect.timeout("5 seconds"),
         Effect.orElseSucceed(() => ""),

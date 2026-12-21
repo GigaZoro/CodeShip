@@ -218,6 +218,22 @@ const classifyNonZeroExit = (
   return commandKind ?? "command-failed";
 };
 
+// Git 2.56+ and Git for Windows report a `.git` file pointing nowhere as "... does not point to a
+// valid repository"; older releases said "not a git repository". Both mean the cwd is not a repository.
+const NON_REPOSITORY_STDERR_PHRASES = [
+  "not a git repository",
+  "does not point to a valid repository",
+] as const;
+
+export function isNonRepositoryGitStderr(stderr: string): boolean {
+  const normalized = stderr.toLowerCase();
+  return (
+    NON_REPOSITORY_STDERR_PHRASES.some((phrase) => normalized.includes(phrase)) ||
+    // `git -C <dir>` on a folder that is gone, such as a removed worktree a turn still names.
+    (normalized.includes("cannot change to") && normalized.includes("no such file or directory"))
+  );
+}
+
 // Classify before discarding stderr; keep paths and process output out of errors.
 const isTransientGitExit = (stderr: string) =>
   /unable to create [^\n]*\.lock['"]?: file exists/i.test(stderr) ||

@@ -12,12 +12,15 @@ const selectedIssue = {
   scope: "owner/repo",
   key: "7",
 } as const;
-const state = vi.hoisted(() => ({ navigate: vi.fn() }));
+const state = vi.hoisted(() => ({
+  navigate: vi.fn(),
+  search: undefined as Record<string, unknown> | undefined,
+}));
 
 vi.mock(import("@tanstack/react-router"), async (original) => ({
   ...(await original()),
   useNavigate: (() => state.navigate) as never,
-  useSearch: (() => selectedIssue) as never,
+  useSearch: (() => state.search ?? selectedIssue) as never,
 }));
 vi.mock(import("~/state/server"), async (original) => {
   const { Atom } = await import("effect/reactivity");
@@ -64,13 +67,27 @@ import { IssuesPage } from "./IssuesPage";
 
 function setup() {
   state.navigate.mockReset();
+  state.search = undefined;
   useRightPanelStore.setState({ byThreadKey: {}, userActionRevisionByThreadKey: {} });
 }
 
 const panelSurfaces = () =>
   selectThreadRightPanelState(useRightPanelStore.getState().byThreadKey, ISSUES_PANEL_REF).surfaces;
 
-describe("IssuesPage shortcuts", () => {
+describe("IssuesPage", () => {
+  it("removes one issue label without losing the open issue or the search", async () => {
+    setup();
+    state.search = { ...selectedIssue, label: ["bug", "ui"], q: "map tiles" };
+    await using screen = await render(<IssuesPage />);
+    const remove = screen.getByRole("button", { name: "Remove filter Label: bug" });
+    expect(remove.query()).toBeTruthy();
+    await remove.click();
+    expect(state.navigate).toHaveBeenCalledWith({
+      search: { ...selectedIssue, label: ["ui"], q: "map tiles" },
+    });
+    expect(panelSurfaces()).toHaveLength(1);
+  });
+
   it("closes the active issue tab on the right panel close shortcut", async () => {
     setup();
     using _platform = vi.spyOn(navigator, "platform", "get").mockReturnValue("Linux x86_64");

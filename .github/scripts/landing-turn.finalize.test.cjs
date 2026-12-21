@@ -4,7 +4,8 @@ const { spawn } = require("node:child_process");
 const fs = require("node:fs");
 const path = require("node:path");
 
-const { CHECK_METRICS_FILE_ENV, land, main } = require("./landing-turn.cjs");
+const { CHECK_METRICS_FILE_ENV } = require("./landing-turn.cjs");
+const { land, main } = require("./landing-turn.api.testkit.cjs");
 const { QUEUE_PREFIX } = require("./landing-turn.env.testkit.cjs");
 const { setupGatedRepo } = require("./landing-turn.repo.testkit.cjs");
 
@@ -24,7 +25,7 @@ test("AB#7486: queued second candidate establishes final SHA after integrating m
     const firstScript = `
 const { execFileSync } = require("node:child_process");
 const fs = require("node:fs");
-const { land } = require(process.env.LANDING_TURN);
+const { land } = require(process.env.LANDING_API);
 const { recordPass } = require(process.env.RECEIPT_MOD);
 const git = (cwd, ...args) => execFileSync("git", ["-C", cwd, ...args], { encoding: "utf8" }).trim();
 (async () => {
@@ -56,7 +57,7 @@ const git = (cwd, ...args) => execFileSync("git", ["-C", cwd, ...args], { encodi
     firstChild = spawn(process.execPath, ["-e", firstScript], {
       env: {
         ...process.env,
-        LANDING_TURN: require.resolve("./landing-turn.cjs"),
+        LANDING_API: require.resolve("./landing-turn.api.testkit.cjs"),
         RECEIPT_MOD: require.resolve("./check-changed-receipt.cjs"),
         FIRST_CWD: first,
       },

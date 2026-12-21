@@ -32,6 +32,7 @@ import {
   isAntigravitySnippetPatch,
   readAntigravityPreEditFile,
 } from "./AntigravityEditLocation.ts";
+import { identifyAntigravityScheduleCall } from "./AntigravitySchedule.ts";
 
 const TOOL_TEXT_LIMIT = 8_000;
 const TOOL_TEXT_TRUNCATED = "[Earlier output truncated]\n\n";
@@ -60,56 +61,41 @@ const decodeSingleAnswer = Schema.decodeUnknownOption(
 );
 const decodeToolCallContent = Schema.decodeUnknownOption(AcpWireSchema.ToolCallContent);
 
-// agy keeps its own `schedule` call in progress until the wake fires, then replies by itself.
-const ANTIGRAVITY_SCHEDULE_TITLES = new Set([
-  "Run schedule",
-  "Running schedule",
-  "Run schedule?",
-  "schedule",
-]);
+type AntigravityToolUpdate = Extract<
+  EffectAcpSchema.SessionNotification["update"],
+  { readonly sessionUpdate: "tool_call" | "tool_call_update" }
+>;
 
-function isAntigravityScheduleTitle(title: string | null | undefined): boolean {
-  return typeof title === "string" && ANTIGRAVITY_SCHEDULE_TITLES.has(title.trim());
-}
+const identifyScheduleUpdate = (update: AntigravityToolUpdate) =>
+  identifyAntigravityScheduleCall({
+    kind: update.kind,
+    title: update.title,
+    meta: update._meta,
+    rawInput: update.rawInput,
+  });
 
-/** True when an ACP tool update names Antigravity's native `schedule` tool (not an MCP tool). */
-export function isAntigravityScheduleToolUpdate(
-  update: Extract<
-    EffectAcpSchema.SessionNotification["update"],
-    { readonly sessionUpdate: "tool_call" | "tool_call_update" }
-  >,
-): boolean {
-  if (update.kind !== undefined && update.kind !== null && update.kind !== "other") {
-    return false;
-  }
-  if (Predicate.isObject(update._meta) && update._meta.is_mcp_tool_call === true) {
-    return false;
-  }
-  return isAntigravityScheduleTitle(update.title);
+/**
+ * True when an ACP tool update names Antigravity's native `schedule` tool (not an MCP tool). agy
+ * keeps the call in progress until the wake fires, then replies by itself.
+ */
+export function isAntigravityScheduleToolUpdate(update: AntigravityToolUpdate): boolean {
+  return identifyScheduleUpdate(update) === "schedule";
 }
 
 /** True when an ACP tool update names a background daemon command (`IsDaemon: true`). */
-export function isAntigravityDaemonCommandUpdate(
-  update: Extract<
-    EffectAcpSchema.SessionNotification["update"],
-    { readonly sessionUpdate: "tool_call" | "tool_call_update" }
-  >,
-): boolean {
-  if (update.kind !== undefined && update.kind !== null && update.kind !== "execute") {
-    return false;
-  }
-  return Predicate.isObject(update.rawInput) && update.rawInput.IsDaemon === true;
+export function isAntigravityDaemonCommandUpdate(update: AntigravityToolUpdate): boolean {
+  return identifyScheduleUpdate(update) === "daemon";
 }
 
 function isAntigravityScheduleToolCall(toolCall: AcpToolCallState): boolean {
-  if (toolCall.kind !== undefined && toolCall.kind !== "other") {
-    return false;
-  }
-  const meta = readToolMeta(toolCall);
-  if (Predicate.isObject(meta) && meta.is_mcp_tool_call === true) {
-    return false;
-  }
-  return isAntigravityScheduleTitle(toolCall.title);
+  return (
+    identifyAntigravityScheduleCall({
+      kind: toolCall.kind,
+      title: toolCall.title,
+      meta: readToolMeta(toolCall),
+      rawInput: toolCall.data.rawInput,
+    }) === "schedule"
+  );
 }
 
 /**
@@ -120,6 +106,12 @@ export function antigravityToolOutlivesPrompt(toolCall: AcpToolCallState): boole
   if (isAntigravityScheduleToolCall(toolCall)) return true;
   return antigravityCommandOutlivesPrompt(toolCall);
 }
+
+/**
+ * How long a running command that writes nothing holds a turn, the root's or a subagent's: agy
+ * sometimes loses a background command's end, and this still leaves long commands room.
+ */
+export const ANTIGRAVITY_SILENT_COMMAND_HOLD_MS = 30 * 60 * 1_000;
 
 /** A non-daemon command the agent awaits; unlike a schedule, it reports progress while it runs. */
 export function antigravityCommandOutlivesPrompt(toolCall: AcpToolCallState): boolean {
@@ -1021,7 +1013,7 @@ function formatSwarmToolPresentation(
       };
     }
     case "swarm_wait":
-      return { kind: "think", title: "Wait for swarm board" };
+      return { kind: "other", title: "Wait for swarm board" };
   }
 }
 

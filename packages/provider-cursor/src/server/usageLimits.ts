@@ -53,7 +53,7 @@ export function cursorUsageResponseToLimits(
         label,
         usedPercent: clampPercent(usedPercent),
         ...(resetsAt ? { resetsAt } : {}),
-        ...(windowDurationMins > 0 ? { windowDurationMins } : {}),
+        ...(windowDurationMins > 0 ? { windowDurationMins, refillKind: "renew" } : {}),
       });
     }
   }

@@ -80,6 +80,19 @@ vi.mock("../sidebar/useSidebarMachines", async () => {
 vi.mock("../../hooks/useReconnectEnvironment", () => ({
   useReconnectEnvironment: () => state.reconnect,
 }));
+// Pair again reads the saved machine to fill in the add-environment dialog it opens.
+vi.mock("../../state/environments", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../../state/environments")>();
+  return {
+    ...actual,
+    readEnvironment: (environmentId: string) => {
+      const entry = state.machines.find((candidate) => candidate.environmentId === environmentId);
+      return entry
+        ? { environmentId, label: entry.label, displayUrl: "http://server.test/" }
+        : null;
+    },
+  };
+});
 
 function machine(label: string, overrides: Partial<SidebarMachine> = {}): SidebarMachine {
   return {
@@ -556,3 +569,60 @@ it("surfaces stopped local Tailscale in MachineRows and SidebarMachineStrip inst
     )
     .toBeVisible();
 });
+
+it.each([
+  { name: "footer strip", ui: footerStrip, trigger: /^Machines:/ },
+  { name: "rail Machines popover", ui: railFleetItem, trigger: "Fleet" },
+])(
+  "closes the $name when Pair again sends the user to pair in Settings",
+  async ({ ui, trigger }) => {
+    seed([machine("Desk"), machine("Server", { ...offline, needsPairing: true })]);
+    using store = atoms();
+    await using screen = await render(store.wrap(ui));
+    await screen.getByRole("button", { name: trigger }).click();
+    const popover = page.getByRole("dialog", { name: "Machines" });
+
+    await popover.getByRole("button", { name: "Pair again" }).click();
+
+    await expect.poll(() => screen.router?.state.location.pathname).toBe("/settings/connections");
+    await expect.element(popover).not.toBeInTheDocument();
+  },
+);
+
+it.each([
+  { name: "footer strip", ui: <SidebarMachineStrip />, trigger: /^Machines:/ },
+  {
+    name: "rail Machines popover",
+    ui: (
+      <SidebarMenu>
+        <SidebarNavRailFleetItem isActive={false} onOpenMonitoring={() => {}} />
+      </SidebarMenu>
+    ),
+    trigger: "Fleet",
+  },
+])(
+  "closes the mobile sidebar when Pair again in the $name opens Settings",
+  async ({ ui, trigger }) => {
+    await page.viewport(390, 844);
+    seed([machine("Desk"), machine("Server", { ...offline, needsPairing: true })]);
+    using store = atoms();
+    await using screen = await render(
+      store.wrap(
+        <SidebarProvider>
+          <MobileSheetProbe />
+          {ui}
+        </SidebarProvider>,
+      ),
+    );
+    await screen.getByRole("button", { name: "Sheet closed" }).click();
+    await screen.getByRole("button", { name: trigger }).click();
+
+    await page
+      .getByRole("dialog", { name: "Machines" })
+      .getByRole("button", { name: "Pair again" })
+      .click();
+
+    await expect.poll(() => screen.router?.state.location.pathname).toBe("/settings/connections");
+    await expect.element(screen.getByRole("button", { name: "Sheet closed" })).toBeVisible();
+  },
+);

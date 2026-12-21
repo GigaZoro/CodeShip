@@ -85,9 +85,11 @@ otherwise T3.CodeShip automatically uses an available provider. Reset the web or
 setting, or select **Automatic** on mobile, to restore that behavior. A saved choice stays selected
 if its provider becomes unavailable; set up that provider again or choose another model.
 
-Turn on **Use the last picked model** under the default model to start each new thread on the model you
-last picked on that device, Auto included. Until you pick one there, new threads use the default
-model. Scheduled tasks and threads that agents start are not affected.
+Turn on **Use the last picked model** to reuse the model you last picked on this device, including
+Auto. Until you pick one, new threads use the default model. If the last provider or Auto is
+unavailable on another machine, check the model in the composer before sending. On web and desktop,
+select a single machine in Settings to preview that choice. Scheduled tasks and threads that agents
+start are unaffected.
 
 Scheduled tasks have their own default in **Settings → Providers & models → Models → Scheduled tasks** on web or
 desktop, or **Scheduled tasks** on mobile: Auto, a model, or **Same as default**, which
@@ -397,6 +399,9 @@ when the limit resets** on, every account of that provider. **Run history** list
 the time as skipped and says until when the accounts are limited; the task's run
 count and last run do not change. A **Once** task moves to that time instead.
 
+- A task with [Check before running](#check-before-running) still runs its
+  check, which needs no model, and is skipped only when the check finds work.
+
 - A task that hands work to other providers, such as a Claude task that
   delegates to Codex, names them under **Hands work to** in its editor. Its runs
   are also skipped while every account of one of those providers is out of
@@ -405,6 +410,10 @@ count and last run do not change. A **Once** task moves to that time instead.
   limit that ends early frees the next run.
 - A shared task set to **One machine** leaves a time it skips this way to the
   next machine in its order.
+- When memory has refused every scheduled run on a machine for an hour,
+  **Needs you** says so under **System items**, with the process that holds the
+  most memory, until a scheduled run starts there. Agents see it in
+  `list_scheduled_tasks`.
 - **Run now** and webhook runs always start.
 - Agents set it with `schedule_task` (`delegateProviders`).
 
@@ -430,20 +439,23 @@ memory. A scheduled run is skipped, and **Run history** names the reading. A
 **Once** task tries again 5 minutes later; a repeating task waits for its next
 time. Memory is read again after a run condition answers, and a run that waited
 for the network to read its prompt file fails if memory went short meanwhile.
-A task an agent delegates is refused, so the agent does the work in its own
-chat, and an emulator or simulator an agent asks to start stays off. A command
-an agent runs with `t3_command_run` is never refused: it waits its turn and
-starts once memory frees up, in the order the commands were asked for, and
-`task_status` reports it as queued with the reason. Its time limit counts from
-when it starts, and it keeps its place through a restart. Chats you start,
-**Run now** and webhook runs always start.
+An emulator or simulator an agent asks to start stays off. A command an agent
+runs with `t3_command_run` is never refused: it waits its turn and starts once
+memory frees up, in the order the commands were asked for, and `task_status`
+reports it as queued with the reason. Its time limit counts from when it
+starts, and it keeps its place through a restart. Chats you start, **Run now**
+and webhook runs always start.
 
 Chats that continue by themselves after a restart, a network outage or a usage
 limit resume one at a time, each once the one before it has reached its agent,
 the chat that stopped first first, and none resumes while memory is short. A
+task an agent delegates while memory is short waits in the same line from when
+it was asked for, and `task_status` reports it as queued with the reason. A
 waiting chat says **Waiting for memory** and keeps its place through another
 restart. A message you send in a waiting chat starts it at once; one an agent
-sends waits behind it.
+sends waits behind it. **Stop**, or `task_cancel` for a delegated task, takes a
+waiting chat out of the line. A task another machine delegates here is refused
+instead, so that machine can run it elsewhere.
 
 - On macOS, memory is short once compressed memory takes 35% of it, or when
   macOS reports memory pressure. On Linux and Windows, memory is short once
@@ -718,6 +730,42 @@ or newer. Git's normal checkout is also used for worktrees on a different drive 
 directory, sparse checkouts, repositories whose attributes use filters such as Git LFS, and
 repositories whose checkout settings changed.
 
+## Worktree queue
+
+On web and desktop, open **Settings → Maintenance & about → Storage & cleanup → Worktree queue**.
+On mobile, open **Settings → Worktrees**. Select the machine that owns the project and choose
+**Show queue**. Search for a branch, project or chat. Reading the list leaves checkouts alone.
+
+**Unload** keeps the local branch and pins the exact commit in the same Git repository.
+It queues just the selected working folder for removal. Nothing is uploaded. A local save
+cannot protect against losing the repository or the machine. Keep a separate backup for that.
+The saved commit stays pinned locally after you resume or cancel. You can list these recovery
+points with `git for-each-ref refs/archive/t3-saved/`. Once a commit reaches the destination
+remote, its local pin no longer keeps new branches on this machine.
+
+Only a completed, idle chat with its own managed checkout can unload. CodeShip checks that
+Git can recreate the files offline. It keeps the folder if it finds uncommitted changes,
+private files such as an ignored `.env`, modified dependencies, or an unsupported checkout.
+A verified project setup can be regenerated. CodeShip backs up recognized build and test caches
+locally before removal. Use `t3 thread backups` to find those files. Empty submodule folders
+can be recreated. Files inside them block removal. Other cleanup preferences cannot weaken these checks.
+
+Use **Cancel unload** until cleanup starts. Refresh after a minute to see the outcome.
+**Resume** restores the saved checkout and opens its original chat. The next message runs
+project setup before the agent starts. If the branch moved, its name was reused or the folder
+is occupied, CodeShip leaves the other work alone and keeps the saved commit.
+If the machine is short of space, you can keep unloading eligible folders. Resume waits
+until the machine has enough free space for a checkout and project setup.
+Starting a chat in the existing project only needs the smaller Git safety margin of 1 GiB.
+
+If a worktree folder disappears outside CodeShip, recovery also protects commits left behind
+by an amend, rebase or reset. You can find them with `git for-each-ref refs/archive/t3-orphaned/`.
+
+From the CLI, use `t3 thread worktree-queue list` with an optional `--search` or `--after`.
+Use the thread ID and full generation from that list with
+`t3 thread worktree-queue unload <thread> --generation <key>`. Replace `unload` with
+`cancel` or `resume` after refreshing the list. These commands need the owning server online.
+
 ## Storage cleanup
 
 Open **Settings → Maintenance & about → Storage & cleanup** to enable automatic cleanup on one machine or all connected
@@ -745,7 +793,9 @@ that Git cannot restore, such as a resource fork, a custom extended attribute or
 control list. This also applies to tracked files inside populated submodules.
 Merge cleanup requires a merged pull request whose commits are included in the remote default
 branch. A squash or rebase merge on GitHub also counts when the pull request targeted the default
-branch and the worktree is still at the pull request's last commit.
+branch and the worktree is still at the pull request's last commit. A subagent's worktree is
+removed once its parent is settled and its work reached the default branch, directly or through the
+parent's merged pull request, or when it is still at the commit it was started on, as a review's is.
 
 Enable **Delete worktrees with deleted threads** to remove safe worktrees after their last
 thread is deleted, including archived threads and worktrees left by earlier deletions. The
@@ -766,6 +816,19 @@ Run `t3 thread release-queue` on the server machine to see pending requests and 
 known hold reasons. Requests pending for at least 24 hours are marked stale. Use `--json`
 for scripting.
 
+For a delegate on another machine, queue the request there with the delegate's own
+thread and run IDs. The launching machine confirms the result over the original link
+after it saves the full reply. If delivery is interrupted, the launching machine
+retries confirmation after a restart and periodically while running. Leave the
+request queued until the confirmation arrives.
+Use `t3 thread show --json --messages 0 "$thread_id"` there or read the delegate from
+the parent with `t3_thread_read`. For a completed linked run,
+`thread.delegateResultDelivery` shows the run ID, confirmation and any delivery hold.
+An older server may omit it. Confirmation covers only delivery. The server still checks
+the owners, sessions, Git history and local files. Check removal with `t3_worktree_list`
+on the delegate's machine. Sending another message starts a new run and can supersede
+the queued request.
+
 When a root chat shares the exact checkout and branch with its subagents or side chats, pass
 the root chat's IDs. The command records each member and its current run. The root must
 settle after the work finishes. A parent must receive each delegate's result in a
@@ -781,15 +844,41 @@ For a local no-change handoff, use the primary checkout's branch, such as `refs/
 If earlier commits are preserved elsewhere, repeat `--also-durable-ref <full-ref>` for each
 additional local branch, remote-tracking branch or archive ref that covers them.
 
+On Linux and macOS, the release command checks tracked file permissions against the
+running server's umask before queueing. With the server offline, the command records the
+shell's umask. If the server's umask changes, CodeShip pauses removal and recovery.
+If a regular file has stricter permissions than Git would create, CodeShip saves its mode
+in the release receipt and tests a fresh copy. The server checks again before removal.
+On a follow-up, CodeShip restores those permissions only for the same path and Git blob.
+If a check fails, the command refuses before it saves anything. For a file's owner,
+permissions, hard links or provenance, the refusal names the path and the step that clears it.
+A tracked file that a pnpm `file:` dependency hard-links into the checkout's own
+`node_modules` does not stop a release, because setup links it again.
+You do not need to grant group write access to release the checkout.
+
 For a checkout with verified CodeShip setup, the release command can recreate the verified
 dependencies and environment links. It keeps additional ignored files in a private backup
-and prints the location and retained file allocation. A checkout whose installed files
+and reports the retained file allocation. A checkout whose installed files
 cannot be verified is kept. On macOS and Linux this includes installed files with
 custom extended attributes or access control lists, and checkouts set up before
 CodeShip recorded that metadata. Add `--save-ignored` to preserve every ignored file.
 
-Backups require hard-link support and a T3 home on the checkout's filesystem. Run
-`t3 thread backups <thread-id>` on the server machine to find the original paths and
+You can release a finished checkout even if idle cleanup removed all dependency
+folders after you committed your work. Keep the setup marker, environment links
+and saved backups intact. CodeShip keeps partial installations and any checkout
+whose original setup or backups it cannot verify. A fresh setup reinstalls missing dependencies.
+
+Backups require hard-link support and a T3 home on the checkout's filesystem.
+When preserving a regular file would exhaust its hard links, CodeShip saves an
+independent copy and keeps its other names linked together inside the backup.
+If the file changes or the copy cannot be verified, CodeShip keeps the checkout.
+Linux and Windows also check for open writers. On macOS an open file can be
+copied before a writer makes its first change. CodeShip checks for changes
+again before removal, so finish any writes before requesting release.
+Stop any writers, check free space and rerun the release command with `--save-ignored`
+to capture the current files. Leave earlier backups intact.
+
+Run `t3 thread backups <thread-id>` on the server machine to find the original paths and
 retained file allocation for each release. For a shared checkout, use the root thread ID that
 queued the release. Use `--json` for scripting or omit the thread ID to list all backups,
 including older folders whose release receipt is missing.
@@ -803,7 +892,8 @@ or replaced files without a matching saved file keep the checkout. Tracked chang
 ordinary untracked files also keep it.
 
 The server checks the request at startup and every minute and waits for delivery and
-process teardown. To withdraw a pending request, remove the printed request file.
+process teardown. Queuing the release again replaces a pending request. A run that finishes
+in the owning thread after the request withdraws it.
 Once it has moved to `.releasing`, wait for the result before reusing the checkout.
 **Storage & cleanup** shows the reason a checkout was kept. After an interrupted family
 removal, a follow-up can resume the original checkout once CodeShip verifies its identity,

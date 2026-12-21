@@ -19,6 +19,7 @@ import {
   countServerTestGroups,
   darwinNativeProcessTests,
   gitEnvironment,
+  gitEnvironmentChanges,
   gitPaths,
   installFingerprint,
   knipReadsUntrackedIgnores,
@@ -43,6 +44,16 @@ const tracedTempDir = (): string => {
   }
   return resolved === "/dev" || resolved.startsWith("/dev/") ? "/tmp" : dir;
 };
+
+function writeLinuxDurations(serverDir: string, weights: Record<string, number>) {
+  const table = Object.fromEntries(
+    Object.entries(weights).map(([file, linux]) => [`apps/server/${file}`, { linux }]),
+  );
+  return NodeFSP.writeFile(
+    NodePath.join(serverDir, "src", "testUtils", "shardWeights.json"),
+    JSON.stringify(table),
+  );
+}
 
 describe("cachedTestTasks", () => {
   it.each(["darwin", "linux", "win32"] as const)(
@@ -347,12 +358,17 @@ describe("cachedTestTasks", () => {
     () => {
       using getuid = vi.spyOn(process, "getuid").mockReturnValue(0);
       using umask = vi.spyOn(process, "umask").mockReturnValue(0o022);
-      const keys = new Set([changedTestRuntime("linux", "x64", {}, "no git")]);
+      const keys = new Set([changedTestRuntime("linux", "x64", {}, null)]);
       getuid.mockReturnValue(1000);
-      keys.add(changedTestRuntime("linux", "x64", {}, "no git"));
+      keys.add(changedTestRuntime("linux", "x64", {}, null));
       umask.mockReturnValue(0o077);
-      keys.add(changedTestRuntime("linux", "x64", {}, "no git"));
-      keys.add(changedTestRuntime("linux", "x64", {}, "{}"));
+      keys.add(changedTestRuntime("linux", "x64", {}, null));
+      const git = {
+        version: "git version 2.43.0",
+        config: "",
+        defaults: { ignore: null, attributes: null },
+      };
+      keys.add(changedTestRuntime("linux", "x64", {}, git));
       expect(keys.size).toBe(4);
     },
   );
@@ -376,15 +392,17 @@ describe("cachedTestTasks", () => {
       await NodeFSP.mkdir(NodePath.join(home, "git"));
       await NodeFSP.writeFile(NodePath.join(home, "git", "config"), "[user]\n\tname = Other\n");
       await NodeFSP.writeFile(NodePath.join(home, "git", "ignore"), "*.log\n");
-      expect(gitEnvironment(env)).toBe(before);
+      expect(gitEnvironmentChanges(before, gitEnvironment(env))).toEqual([]);
       // Git reads these by default even without a global config.
       const defaults = NodePath.join(home, ".config", "git");
       await NodeFSP.mkdir(defaults, { recursive: true });
       await NodeFSP.writeFile(NodePath.join(defaults, "ignore"), "*.log\n");
       const ignored = gitEnvironment(env);
-      expect(ignored).not.toBe(before);
+      expect(gitEnvironmentChanges(before, ignored)).toEqual(["~/.config/git/ignore"]);
       await NodeFSP.writeFile(NodePath.join(defaults, "attributes"), "* text=auto\n");
-      expect(gitEnvironment(env)).not.toBe(ignored);
+      expect(gitEnvironmentChanges(ignored, gitEnvironment(env))).toEqual([
+        "~/.config/git/attributes",
+      ]);
     } finally {
       await NodeFSP.rm(home, { recursive: true, force: true });
     }
@@ -417,12 +435,59 @@ describe("cachedTestTasks", () => {
           const PATH = NodePath.relative(NodeOS.tmpdir(), bin);
           return gitEnvironment({ ...process.env, HOME: root, PATH });
         };
-        expect(await key(0x80)).not.toBe(await key(0x81));
+        expect(gitEnvironmentChanges(await key(0x80), await key(0x81))).toEqual([
+          "Git's system config",
+        ]);
       } finally {
         await NodeFSP.rm(root, { recursive: true, force: true });
       }
     },
   );
+
+  it("detects a changed Git probe even when the version labels match", () => {
+    const before = {
+      version: "git version 2.50.1",
+      config: "first",
+      defaults: { ignore: null, attributes: null },
+    };
+    const after = { ...before, version: "2.50.1" };
+    expect(changedTestRuntime("darwin", "arm64", {}, before)).not.toBe(
+      changedTestRuntime("darwin", "arm64", {}, after),
+    );
+    expect(gitEnvironmentChanges(before, after)).toEqual(["Git's version output"]);
+    expect(gitEnvironmentChanges(before, { ...after, config: "second" })).toEqual([
+      "Git's version output",
+      "Git's system config",
+    ]);
+    expect(gitEnvironmentChanges(null, null)).toEqual([]);
+  });
+
+  it.skipIf(isWindowsHost)("names the git that an update replaced", async () => {
+    const root = await NodeFSP.mkdtemp(NodePath.join(NodeOS.tmpdir(), "cached-test-git-version-"));
+    try {
+      const probe = async (version: string) => {
+        const bin = NodePath.join(root, version);
+        await NodeFSP.mkdir(bin, { recursive: true });
+        await NodeFSP.writeFile(
+          NodePath.join(bin, "git"),
+          `#!/bin/sh\n[ "$1" = version ] && echo "git version ${version}" || printf 'system\\0init.defaultbranch\\nmain\\0'\n`,
+          { mode: 0o755 },
+        );
+        const PATH = NodePath.relative(NodeOS.tmpdir(), bin);
+        return gitEnvironment({ ...process.env, HOME: root, PATH });
+      };
+      const old = await probe("2.39.5");
+      expect(gitEnvironmentChanges(old, await probe("2.39.5"))).toEqual([]);
+      expect(gitEnvironmentChanges(old, await probe("2.50.1"))).toEqual([
+        "git, which changed from 2.39.5 to 2.50.1",
+      ]);
+      expect(gitEnvironmentChanges(old, null)).toEqual([
+        "git, which changed from 2.39.5 to no git",
+      ]);
+    } finally {
+      await NodeFSP.rm(root, { recursive: true, force: true });
+    }
+  });
 
   it("uses the requested workers, passes excluded files and chains only pending server tasks", async () => {
     const directory = await NodeFSP.mkdtemp(NodePath.join(NodeOS.tmpdir(), "cached-test-request-"));
@@ -795,10 +860,7 @@ describe("cachedTestTasks", () => {
       // Baseline without shardWeights.json: commands, keys, and cache configs must stay identical.
       const unweighted = cachedTestTasks(undefined, directory, "linux");
 
-      await NodeFSP.writeFile(
-        NodePath.join(serverDir, "src", "testUtils", "shardWeights.json"),
-        JSON.stringify(weights),
-      );
+      await writeLinuxDurations(serverDir, weights);
       const weighted = cachedTestTasks(undefined, directory, "linux");
 
       const keys = weighted["test-cache"]!.dependsOn!;
@@ -815,7 +877,7 @@ describe("cachedTestTasks", () => {
         }
         return match[1];
       };
-      const weightOf = (file: string) => weights[file] ?? 0.6;
+      const weightOf = (file: string) => weights[file] ?? 2;
 
       // Both heavy suites must start as roots on separate chains (file-count scheduling would put
       // indices 0 and 2 — both heavy suites — on the same chain).
@@ -839,17 +901,16 @@ describe("cachedTestTasks", () => {
         chainWeights.push(total);
       }
       expect(visited.size).toBe(keys.length);
-      // Optimal 2-way LPT split of [25, 20, 2, 2, 2, 2, 2, 0.6]: 27.6s vs 28.0s (spread 0.4s vs 21s naive).
+      // The unmeasured file uses the platform median of 2 ms.
       expect(Math.max(...chainWeights)).toBeLessThanOrEqual(29);
       expect(Math.max(...chainWeights) - Math.min(...chainWeights)).toBeLessThanOrEqual(2);
 
-      // Corrupt weights file degrades safely to default weights without throwing.
+      // A broken table must not silently change the schedule.
       await NodeFSP.writeFile(
         NodePath.join(serverDir, "src", "testUtils", "shardWeights.json"),
         "{not-json",
       );
-      const fallback = cachedTestTasks(undefined, directory, "linux");
-      expect(fallback["test-cache"]!.dependsOn!).toEqual(keys);
+      expect(() => cachedTestTasks(undefined, directory, "linux")).toThrow(SyntaxError);
     } finally {
       vi.unstubAllEnvs();
       await NodeFSP.rm(directory, { recursive: true, force: true });
@@ -874,11 +935,8 @@ describe("cachedTestTasks", () => {
         "src/f-small.test.ts": 2,
         "src/g-small.test.ts": 2,
       };
-      await NodeFSP.writeFile(
-        NodePath.join(serverDir, "src", "testUtils", "shardWeights.json"),
-        JSON.stringify(weights),
-      );
-      // AgentContextBudget.test.ts is unrecorded (0.6s fallback), so heaviest-first puts it last.
+      await writeLinuxDurations(serverDir, weights);
+      // The unmeasured test receives the median of 8 ms.
       const agentContextBudget = "apps/server/src/provider/AgentContextBudget.test.ts";
       const files = [
         ...Object.keys(weights).map((file) => `apps/server/${file}`),
@@ -915,7 +973,7 @@ describe("cachedTestTasks", () => {
         }
         return match[1];
       };
-      const weightOf = (file: string) => weights[file] ?? 0.6;
+      const weightOf = (file: string) => weights[file] ?? 8;
       const chainsOf = (tasks: ReturnType<typeof cachedTestTasks>) => {
         const taskKeys = tasks["test-cache"]!.dependsOn!;
         const roots = taskKeys.filter((key) => tasks[key]!.dependsOn === undefined);
@@ -933,11 +991,13 @@ describe("cachedTestTasks", () => {
       const baselineChains = chainsOf(baseline);
       const prioritizedChains = chainsOf(prioritized);
 
-      // Baseline places unrecorded AgentContextBudget.test.ts last in its chain.
+      // Baseline places the unmeasured file after heavier groups.
       const baselineAcbChain = baselineChains.find((chain) =>
         chain.includes("src/provider/AgentContextBudget.test.ts"),
       );
-      expect(baselineAcbChain?.at(-1)).toBe("src/provider/AgentContextBudget.test.ts");
+      expect(baselineAcbChain?.indexOf("src/provider/AgentContextBudget.test.ts")).toBeGreaterThan(
+        0,
+      );
 
       // Prioritized moves AgentContextBudget.test.ts to first in its chain while keeping all other
       // groups heaviest-first and preserving exact chain membership and loads (0% delta <= 1%).
@@ -1119,6 +1179,7 @@ describe("cachedTestTasks", () => {
         "windows-stall.ts",
         "cached-vitest-options.ts",
         "cached-tests.ts",
+        "server-test-durations.ts",
         "sharded-tests.ts",
         "command-line.ts",
       ]) {

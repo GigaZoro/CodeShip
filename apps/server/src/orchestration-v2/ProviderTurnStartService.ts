@@ -23,6 +23,7 @@ import {
   type OrchestrationV2ExecutionNode,
   OrchestrationV2ProviderFailure,
   type OrchestrationV2ProviderThread,
+  type OrchestrationV2ReviewSubject,
   type OrchestrationV2Run,
   type OrchestrationV2RunAttempt,
   type OrchestrationV2ThreadProjection,
@@ -31,10 +32,13 @@ import {
   withMessageSenderNote,
 } from "@t3tools/contracts/orchestrationV2";
 import type { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
+import { usageLoginAccountKey } from "@t3tools/contracts/providerUsageLimits";
 import { isProviderInstanceBackgroundAllowed } from "@t3tools/contracts/settings";
 import * as ProviderAdapterRegistry from "./ProviderAdapterRegistry.ts";
 import { AccountRouting, creditRefusalMessage } from "./AccountRouting.ts";
-import { ownedQuotaRoute, readQuotaCoordinatorBrief } from "./autoCoordinatorAccount.ts";
+import { readQuotaCoordinatorBrief } from "./autoCoordinatorAccount.ts";
+import { manualQuotaBinding } from "./autoQuotaCapacity.ts";
+import { matchingAutoRoute } from "./autoRouteProof.ts";
 import {
   AutoQuotaFundingUnverified,
   verifyInitializedAutoRoute,
@@ -45,7 +49,10 @@ import { McpProviderSessions } from "@t3tools/provider-core/server/McpProviderSe
 
 import { classifyCodexManagedError } from "../provider/CodexManagedErrors.ts";
 import { modelSelectionsEqual } from "@t3tools/shared/model";
-import { AUTH_REFRESH_FAILURE_COOLDOWN_MS } from "@t3tools/shared/usageLimits";
+import {
+  AUTH_REFRESH_FAILURE_COOLDOWN_MS,
+  usageObservationFresh,
+} from "@t3tools/shared/usageLimits";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import { resolveProjectSettings } from "@t3tools/shared/projectSettings";
 import { projectComposerContextForProvider } from "@t3tools/shared/composerContextReferences";
@@ -106,6 +113,7 @@ import * as ProjectSetupScriptRunner from "../project/ProjectSetupScriptRunner.t
 import * as ProjectService from "../project/ProjectService.ts";
 import * as WorktreeSetupTracker from "../project/WorktreeSetupTracker.ts";
 import * as ProviderAuthService from "../provider/ProviderAuthService.ts";
+import { ProviderInstanceRegistry } from "../provider/ProviderInstanceRegistry.ts";
 import * as ProviderRegistry from "../provider/ProviderRegistry.ts";
 import * as ProviderSkills from "../provider/ProviderSkills.ts";
 import * as ServerSettings from "../serverSettings.ts";
@@ -142,6 +150,7 @@ import { isProviderCommand, outputInstructions } from "./runOutput.ts";
 import * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import * as ProjectionStore from "./ProjectionStore.ts";
+import { loadAbortToolNodes } from "./RunAbort.ts";
 import { unsentManualContinuationSource } from "@t3tools/shared/orchestrationV2ManualContinuation";
 import * as ProviderSessionManager from "./ProviderSessionManager.ts";
 import {
@@ -540,16 +549,24 @@ const isClaudeSettingsTimeout = (cause: object) =>
   Predicate.hasProperty(cause, "kind") &&
   cause.kind === "timeout";
 
-/** A sign-in, an account the provider turns away (HTTP 401 or 403), or a setup refusal: no retry fixes it. */
+// A setup step that failed on the way to its service, such as a lost connection, says so.
+const isRetryableSetupError = (cause: object) =>
+  Predicate.isTagged(cause, "ProviderSetupError") &&
+  Predicate.hasProperty(cause, "retryable") &&
+  cause.retryable === true;
+
+/** A full drive, an account refusal or a setup refusal needs a change before retrying. */
 const refusedUntilChanged = (error: unknown): boolean =>
   causedBy(
     error,
     (cause) =>
+      WorkspaceGuard.isWorkspaceDiskFull(cause) ||
       (isProviderAdapterOpenSessionError(cause) &&
         (cause.requiresSignIn === true ||
           cause.failure?.code === AUTH_REFRESH_FAILED_FAILURE_CODE)) ||
       (SETUP_REFUSAL_TAGS.some((tag) => Predicate.isTagged(cause, tag)) &&
-        !isClaudeSettingsTimeout(cause)) ||
+        !isClaudeSettingsTimeout(cause) &&
+        !isRetryableSetupError(cause)) ||
       (Predicate.hasProperty(cause, "status") && (cause.status === 401 || cause.status === 403)),
   );
 
@@ -568,16 +585,24 @@ const isAfterWakeTimeout = (cause: object) =>
 const isAcpCatalogUnavailableError = (cause: object) =>
   Predicate.isTagged(cause, "AcpCatalogUnavailableError");
 
+const isAutoStartAccountUnanswered = (cause: object) =>
+  Predicate.isTagged(cause, "AutoStartAccountUnanswered");
+
+const isSessionReleasedBeforeTurn = (cause: object) =>
+  Predicate.isTagged(cause, "ProviderSessionReleasedBeforeTurnError");
+
 /**
- * The agent never got the message, so a sleep, stall, lost connection or timeout (provider
- * deadlines expire meanwhile) retries it, and so does an unexplained failure right after a wake,
- * unless the provider refused it for a reason only the user can change.
+ * The agent never got the message, so a transient failure (or any right after a wake) retries it
+ * unless only the user can fix it; provider deadlines expire meanwhile. A usage limit settles as
+ * one, so the run waits for a reset or another account instead of a resend that meets it again.
  */
 function unstartedTurnFailure(
   error: unknown,
   wait: StartWait | undefined,
   shown?: { readonly message: string; readonly explained: boolean },
 ): OrchestrationV2ProviderFailure {
+  const usageLimit = usageLimitFailureFromError(error);
+  if (usageLimit !== undefined) return usageLimit;
   const explained = shown?.explained === true || providerFailureExplained(error);
   const waitingFixes =
     !refusedUntilChanged(error) &&
@@ -587,6 +612,8 @@ function unstartedTurnFailure(
       isProviderStartStepTimeoutError(error) ||
       causedBy(error, isClaudeSettingsTimeout) ||
       causedBy(error, isAcpCatalogUnavailableError) ||
+      causedBy(error, isAutoStartAccountUnanswered) ||
+      causedBy(error, isSessionReleasedBeforeTurn) ||
       [shown?.message, providerFailureDiagnostic(error)].some(
         (text) => providerErrorClass(text) === "transport_error",
       ));
@@ -614,12 +641,15 @@ interface UnstartedRunContext {
   readonly rootNode: OrchestrationV2ExecutionNode | undefined;
 }
 
-// The provider may have acted on a request it never answered, so a retry could duplicate it.
-const OUTCOME_UNKNOWN_TAGS = ["CodexAppServerUnresponsiveError"] as const;
-
+// An app server that stopped answering may still act on the request and report it later, so a
+// retry could duplicate it.
 const outcomeUnknown = (error: unknown): boolean =>
-  OUTCOME_UNKNOWN_TAGS.some((tag) => Predicate.isTagged(error, tag)) ||
-  (Predicate.hasProperty(error, "cause") && outcomeUnknown(error.cause));
+  causedBy(error, (cause) => Predicate.isTagged(cause, "CodexAppServerUnresponsiveError"));
+
+// A closed connection reports nothing more. A thread/start the old app server ran leaves only a
+// native thread nothing refers to, so the whole start is retried on a new app server.
+const connectionClosed = (error: unknown): boolean =>
+  causedBy(error, (cause) => Predicate.isTagged(cause, "CodexAppServerTransportClosedError"));
 
 // An ACP agent that restarted under a loaded thread reloads its session when the turn starts, before
 // any prompt. A failed reload is a failed resume that surfaced after the run began.
@@ -919,6 +949,31 @@ export const layer: Layer.Layer<
     const runtimePolicy = yield* RuntimePolicy.RuntimePolicyV2;
     const mcpSessions = yield* Effect.serviceOption(McpProviderSessions);
     const providerRegistry = yield* Effect.serviceOption(ProviderRegistry.ProviderRegistry);
+    const instances = yield* Effect.serviceOption(ProviderInstanceRegistry);
+    const manualProof = Effect.fn("ProviderTurnStartService.manualProof")(function* (
+      run: OrchestrationV2Run,
+      attempt: OrchestrationV2RunAttempt,
+    ) {
+      if (
+        Option.isNone(instances) ||
+        run.autoRoute !== undefined ||
+        run.providerInstanceId !== attempt.providerInstanceId
+      )
+        return null;
+      const instance = yield* instances.value.getInstance(run.providerInstanceId);
+      if (!instance?.enabled) return null;
+      const snapshot = yield* instance.snapshot.getSnapshot;
+      if (
+        snapshot.driver !== instance.driverKind ||
+        !usageLoginAccountKey(snapshot.driver, snapshot.usageLimits) ||
+        !usageObservationFresh(snapshot.checkedAt, DateTime.toEpochMillis(yield* DateTime.now))
+      )
+        return null;
+      const settings = yield* serverSettings.getSettings.pipe(Effect.option);
+      if (Option.isNone(settings)) return null;
+      const binding = manualQuotaBinding(snapshot, settings.value, run.modelSelection, attempt.id);
+      return binding === null ? null : { instance, binding };
+    });
     const providerAdapters = yield* Effect.serviceOption(
       ProviderAdapterRegistry.ProviderAdapterRegistryV2,
     );
@@ -1157,6 +1212,7 @@ export const layer: Layer.Layer<
         readonly canonical: string;
         readonly branch: string;
         readonly contents: string;
+        readonly saved?: { readonly head: string; readonly ref: string };
       }) {
         const { threadId, worktreePath, canonical, contents } = input;
         const retrySetup = `Checkout ${worktreePath}, branch ${input.branch}. Fix the setup action or turn off its worktree trigger in Settings → Projects → Actions, then send a follow-up.`;
@@ -1202,7 +1258,7 @@ export const layer: Layer.Layer<
                 Effect.uninterruptible,
               );
               if (script) {
-                if (script.async) {
+                if (script.async && !input.saved) {
                   yield* setupTracker.stageStatus(threadId, "agent", "done");
                   yield* Deferred.succeed(ready, undefined);
                 }
@@ -1217,17 +1273,38 @@ export const layer: Layer.Layer<
                 worktreePath,
                 Effect.gen(function* () {
                   yield* setupTracker.markUncancellable(threadId);
-                  if (yield* currentSetupMatches) {
-                    yield* updateReleaseStage({
+                  if (
+                    input.saved &&
+                    ((yield* gitWorkflow.currentBranch(canonical)) !== input.branch ||
+                      (yield* gitWorkflow.resolveCommit({ cwd: canonical, revision: "HEAD" }))
+                        .commitSha !== input.saved.head ||
+                      (yield* gitWorkflow.resolveCommit({
+                        cwd: canonical,
+                        revision: input.saved.ref,
+                      })).commitSha !== input.saved.head)
+                  ) {
+                    return yield* new RecoveredWorktreeSetupError({
+                      detail: "Setup changed the saved branch or commit.",
+                    });
+                  }
+                  const completed =
+                    (yield* currentSetupMatches) &&
+                    (yield* updateReleaseStage({
                       worktreePath: canonical,
                       state: "active",
                       releaseStage: null,
                       requestJson: null,
                       holdReason: null,
                       expectedRequestJson: contents,
+                    }));
+                  if (input.saved && !completed) {
+                    return yield* new RecoveredWorktreeSetupError({
+                      detail:
+                        "The saved checkout changed during setup. Refresh the worktree queue.",
                     });
                   }
-                  if (!script?.async) yield* setupTracker.stageStatus(threadId, "agent", "done");
+                  if (!script?.async || input.saved)
+                    yield* setupTracker.stageStatus(threadId, "agent", "done");
                   yield* setupTracker.finish(threadId, "done");
                   yield* Deferred.succeed(ready, undefined);
                 }).pipe(Effect.uninterruptible),
@@ -1333,7 +1410,30 @@ export const layer: Layer.Layer<
         );
         // WorkspaceGuard owns every checkout without a release record.
         if (!released) return "unreserved" as const;
-        const worktreePath = released.request.family ? canonical : input.worktreePath;
+        if (released.request.savedWork) {
+          if (
+            released.stage !== "setup" ||
+            !exists ||
+            released.request.savedWork.projectId !== input.thread.projectId
+          )
+            return yield* new RecoveredWorktreeSetupError({
+              detail: "Resume this checkout in the worktree queue before sending a message.",
+            });
+          const current = yield* gitWorkflow.resolveCommit({ cwd: canonical, revision: "HEAD" });
+          const pin = yield* gitWorkflow.resolveCommit({
+            cwd: canonical,
+            revision: released.request.durableRef,
+          });
+          if (
+            current.commitSha !== released.request.head ||
+            pin.commitSha !== released.request.head
+          )
+            return yield* new RecoveredWorktreeSetupError({
+              detail: "The restored checkout no longer matches the saved commit.",
+            });
+        }
+        const verifiedRestore = !!(released.request.family || released.request.trackedModesV1);
+        const worktreePath = verifiedRestore ? canonical : input.worktreePath;
         if (input.readOnly) return yield* new ReadOnlyWorktreeRecoveryError();
         // Recover a verified setup plan or finish a stage Git has already unregistered.
         if (!exists && released?.stage === "releasing" && (yield* HostProcess.isWindows)) {
@@ -1420,7 +1520,7 @@ export const layer: Layer.Layer<
             worktreePath,
             branch,
           });
-          yield* gitWorkflow.pruneWorktrees({ cwd });
+          yield* gitWorkflow.pruneWorktrees({ cwd, path: worktreePath });
           const primaryRemoteName = yield* gitWorkflow
             .resolvePrimaryRemoteName(cwd)
             .pipe(Effect.orElseSucceed(() => null));
@@ -1433,10 +1533,13 @@ export const layer: Layer.Layer<
           yield* gitWorkflow.createWorktree({ cwd, refName: commitSha, path: worktreePath });
           return { plainRecreated: { project, worktreePath } } as const;
         }
-        const retryHook = input.followUpAt === undefined ? {} : { followUpAt: input.followUpAt };
+        const retryHook = {
+          ...(input.followUpAt === undefined ? {} : { followUpAt: input.followUpAt }),
+          ...(released.request.trackedModesV1 ? { restore: released.request } : {}),
+        };
         const prepareSetup = Effect.fnUntraced(function* (current: NonNullable<typeof released>) {
           if (current.stage !== "setup") {
-            yield* updateReleaseStage({
+            const prepared = yield* updateReleaseStage({
               worktreePath: canonical,
               state: "active",
               releaseStage: "setup",
@@ -1444,6 +1547,8 @@ export const layer: Layer.Layer<
               holdReason: null,
               expectedRequestJson: current.contents,
             });
+            if (!prepared)
+              return yield* new WorktreeRecreateBlockedError({ worktreePath, reason: "occupied" });
           }
           yield* rememberWorktreeBackup(current.request, config.dbPath);
           return {
@@ -1454,6 +1559,9 @@ export const layer: Layer.Layer<
             canonical,
             branch,
             contents: current.contents,
+            ...(current.request.savedWork
+              ? { saved: { head: current.request.head, ref: current.request.durableRef } }
+              : {}),
           };
         });
         if (exists && released?.stage === "setup") {
@@ -1502,26 +1610,25 @@ export const layer: Layer.Layer<
           if ((yield* fileSystem.readDirectory(worktreePath)).length)
             return yield* new WorktreeRecreateBlockedError({ worktreePath, reason: "occupied" });
         }
-        yield* gitWorkflow.pruneWorktrees({ cwd });
+        yield* gitWorkflow.pruneWorktrees({ cwd, path: worktreePath });
         const localBranchNames = yield* gitWorkflow.listLocalBranchNames(cwd);
         const primaryRemoteName = gitWorkflow
           .resolvePrimaryRemoteName(cwd)
           .pipe(Effect.orElseSucceed(() => null));
         const base = yield* resolveRecreateBase(cwd, yield* primaryRemoteName);
         if (!base) return yield* new WorktreeRecreateNoBaseError({ worktreePath, branch });
-        // The family stage verifies Git registration and files before its setup stage is published.
-        // A singleton may already owe setup if Git added its checkout just before interruption.
-        if (released.request.family) {
-          if (released.stage !== "restoring") {
-            yield* updateReleaseStage({
-              worktreePath: canonical,
-              state: "released",
-              releaseStage: "restoring",
-              expectedRequestJson: released.contents,
-            });
-          }
+        // A receipt with permissions must survive interruption until the new files are verified.
+        if (verifiedRestore && released.stage !== "restoring") {
+          const reserved = yield* updateReleaseStage({
+            worktreePath: canonical,
+            state: "released",
+            releaseStage: "restoring",
+            expectedRequestJson: released.contents,
+          });
+          if (!reserved)
+            return yield* new WorktreeRecreateBlockedError({ worktreePath, reason: "occupied" });
         }
-        const singletonSetup = released.request.family ? undefined : yield* prepareSetup(released);
+        const singletonSetup = verifiedRestore ? undefined : yield* prepareSetup(released);
         const restoreOptions = {
           releasedBranch: {
             previousHead: released.request.head,
@@ -1536,7 +1643,14 @@ export const layer: Layer.Layer<
             baseRef: base.refName,
             durableRefs: [released.request.durableRef, ...(released.request.alsoDurable ?? [])],
           },
-          ...(released.request.family ? { releasedFamily: true, ...retryHook } : {}),
+          ...(verifiedRestore ? { releasedFamily: true } : {}),
+          ...(input.followUpAt === undefined ? {} : { followUpAt: input.followUpAt }),
+          ...(retryHook.restore
+            ? {
+                restoreWithModes: (target: string) =>
+                  gitWorkflow.recoverInterruptedWorktree(target, cwd, branch, retryHook),
+              }
+            : {}),
         };
         if (localBranchNames.includes(branch)) {
           yield* gitWorkflow.createWorktree(
@@ -1555,7 +1669,7 @@ export const layer: Layer.Layer<
             restoreOptions,
           );
         }
-        if (released.request.family) {
+        if (verifiedRestore) {
           yield* gitWorkflow.recoverInterruptedWorktree(worktreePath, cwd, branch, retryHook);
           return yield* prepareSetup(released);
         }
@@ -1884,8 +1998,11 @@ export const layer: Layer.Layer<
         });
         if (!retired.committed) return;
       }
+      // An abort retry names the run for stale-send protection and carries fresh guidance.
       const manualResume =
-        run.manualContinuationOfRunId !== undefined && attempt.reason !== "steering_restart";
+        run.manualContinuationOfRunId !== undefined &&
+        run.abortRecovery === undefined &&
+        attempt.reason !== "steering_restart";
       const resumeSource = manualResume
         ? unsentManualContinuationSource(run, projection)
         : undefined;
@@ -2222,31 +2339,57 @@ export const layer: Layer.Layer<
       });
       let plainRecreated: WorkspaceGuard.RecoveredWorktree | undefined;
       if (worktreePath !== null) {
-        const { thread, runs } = yield* projectionStore.getThreadRecords(
+        const { thread, runs, attempts } = yield* projectionStore.getThreadRecords(
           projection.thread.id,
-          ["runs"],
-          { runIds: [run.id] },
+          ["runs", "attempts"],
+          { runIds: [run.id], attemptIds: [attempt.id] },
         );
         const current = runs.find((candidate) => candidate.id === run.id);
         if (current?.activeAttemptId !== attempt.id || current.status !== "starting") return;
+        const currentAttempt = attempts.find((candidate) => candidate.id === attempt.id) ?? attempt;
         const { sandboxPolicy } = resolvedRuntimePolicy;
         const readOnly =
           RuntimePolicy.isReadOnlyGuestRun(thread, current) ||
           (Predicate.hasProperty(sandboxPolicy, "type") && sandboxPolicy.type === "readOnly");
-        const followUpAt =
+        // Client on-return compaction is sent directly by the user's own submit; its demand belongs
+        // to the following user message, so it still counts as an explicit human retry.
+        const isPersonOnReturnCompaction =
+          message.idleCompaction === "onReturn" && isCompactionCommandMessage(message);
+        const isPersonMessage =
           typedByPersonInClient(message) &&
           message.role === "user" &&
           message.context?.guest === undefined &&
           !message.delegatedCompletion &&
-          !message.idleCompaction &&
+          (message.idleCompaction === undefined || isPersonOnReturnCompaction) &&
           !message.notification &&
           !message.senderThreadId &&
           !current.automaticContinuationOfRunId &&
           !current.restartContinuationOfRunId &&
-          (current.demandId === undefined ||
-            current.demandId === originalDemandId("message", thread.id, message.id))
-            ? DateTime.toEpochMillis(message.createdAt)
-            : undefined;
+          (isPersonOnReturnCompaction ||
+            current.demandId === undefined ||
+            current.demandId === originalDemandId("message", thread.id, message.id));
+        // Retry authority belongs to this attempt alone. Legacy memory-admitted retries and
+        // non-initial replacement attempts without explicit attempt provenance fail closed so
+        // automatic retries cannot fall back to historical human attribution.
+        const unattendedWithoutAttemptProvenance =
+          currentAttempt.explicitWorktreeRetry === undefined &&
+          (current.memoryAdmission !== undefined || currentAttempt.reason !== "initial");
+        const followUpAt =
+          currentAttempt.explicitWorktreeRetry === false || unattendedWithoutAttemptProvenance
+            ? undefined
+            : isPersonMessage
+              ? DateTime.toEpochMillis(message.createdAt)
+              : undefined;
+        // Otherwise, the person who wrote a queued message may not have resumed it; older failure
+        // acknowledgements don't say who resumed the queue, so they can't authorize a retry.
+        const explicitRetry = unattendedWithoutAttemptProvenance
+          ? false
+          : currentAttempt.explicitWorktreeRetry !== undefined
+            ? currentAttempt.explicitWorktreeRetry
+            : current.queueReleasedBy === "client" ||
+              (current.queueReleasedBy === undefined &&
+                current.queueReleasedForFailure === undefined &&
+                isPersonMessage);
         const failRecovery = Effect.fn("ProviderTurnStartService.failRecovery")(function* (
           error:
             | WorktreeRecreateNoBaseError
@@ -2279,7 +2422,15 @@ export const layer: Layer.Layer<
             return;
           }
           const setupFailed = error._tag === "RecoveredWorktreeSetupError";
-          if (retriesLater(error) && (!setupFailed || error.disposition === "retryable"))
+          // An automatic run whose recovery tripped the breaker would immediately hit circuit_open
+          // on retry, hiding this failure behind the breaker error.
+          const breakerBlocksRetry =
+            !explicitRetry && WorkspaceGuard.isWorkspaceBreakerTripped(error);
+          if (
+            retriesLater(error) &&
+            !breakerBlocksRetry &&
+            (!setupFailed || error.disposition === "retryable")
+          )
             return yield* error;
           if (setupFailed && error.disposition === "cancelled") {
             yield* settleRunBeforeStart({
@@ -2313,7 +2464,7 @@ export const layer: Layer.Layer<
           workspaceGuard.ensure(projection.thread, {
             entryPoint: "turn-start",
             readOnly,
-            explicitRetry: followUpAt !== undefined,
+            explicitRetry,
           }),
         );
         if (guarded._tag === "Failure") {
@@ -2334,6 +2485,12 @@ export const layer: Layer.Layer<
               Effect.mapError((cause) => {
                 if (cause._tag === "GitCommandError" && cause.operation === familyHookOperation)
                   return new RecoveredWorktreeSetupError({ detail: cause.detail });
+                if (WorkspaceGuard.isWorkspaceBranchCheckedOut(cause))
+                  return new WorkspaceGuard.WorkspaceMissingDiagnostic({
+                    reason: "branch_in_use",
+                    worktreePath,
+                    branch,
+                  });
                 return cause._tag === "WorktreeRecreateNoBaseError" ||
                   cause._tag === "RecoveredWorktreeSetupError" ||
                   cause._tag === "WorktreeReleaseReceiptError" ||
@@ -2374,7 +2531,7 @@ export const layer: Layer.Layer<
               workspaceGuard.ensure(projection.thread, {
                 entryPoint: "turn-start",
                 readOnly,
-                explicitRetry: followUpAt !== undefined,
+                explicitRetry,
                 overrideUnheldRelease: true,
               }),
             );
@@ -2401,22 +2558,29 @@ export const layer: Layer.Layer<
         return runPlainWorktreeSetup(recreated);
       }
       // Every start passes here, whatever prepared, released or recreated the checkout.
-      const { lineage, forkedFrom } = projection.thread;
-      if (
-        run.outputSchema !== undefined &&
+      const { lineage, forkedFrom, delegatedFrom } = projection.thread;
+      const parentTask =
         lineage.relationshipToParent === "subagent" &&
         lineage.parentThreadId !== null &&
         forkedFrom?.type === "node"
+          ? { threadId: lineage.parentThreadId, id: run.delegatedTaskId ?? forkedFrom.nodeId }
+          : undefined;
+      // A review delegated here from a linked environment names its pinned commit itself.
+      const linkedReviewHead = delegatedFrom?.reviewHead;
+      if (
+        run.outputSchema !== undefined &&
+        (linkedReviewHead !== undefined || parentTask !== undefined)
       ) {
         const verified = yield* Effect.result(
           Effect.gen(function* () {
-            const taskId = run.delegatedTaskId ?? forkedFrom.nodeId;
-            const parent = yield* projectionStore.getThreadRecords(
-              lineage.parentThreadId!,
-              ["subagents"],
-              { subagentIds: [taskId] },
-            );
-            const subject = parent.subagents.find((task) => task.id === taskId)?.review?.subject;
+            const subject: OrchestrationV2ReviewSubject | undefined =
+              linkedReviewHead !== undefined
+                ? { head: linkedReviewHead }
+                : parentTask === undefined
+                  ? undefined
+                  : (yield* projectionStore.getThreadRecords(parentTask.threadId, ["subagents"], {
+                      subagentIds: [parentTask.id],
+                    })).subagents.find((task) => task.id === parentTask.id)?.review?.subject;
             if (subject === undefined) return;
             const required = subject.head;
             if (subject.path !== undefined) {
@@ -3077,16 +3241,49 @@ export const layer: Layer.Layer<
             );
 
       const startAttempt = Effect.fn("ProviderTurnStartService.startAttempt")(function* () {
-        const quotaOwnerRoute = ownedQuotaRoute(
+        const expectedRoute = matchingAutoRoute(
           projection.thread.autoRouteOwnerRunId,
           activeRun,
           projection.runs,
         );
-        const expectedRoute =
-          activeRun.autoRoute !== undefined &&
-          modelSelectionsEqual(activeRun.autoRoute.selection, activeRun.modelSelection)
-            ? activeRun.autoRoute
-            : quotaOwnerRoute;
+        const automatic =
+          activeRun.autoRoute !== undefined ||
+          run.autoRoute !== undefined ||
+          projection.thread.autoRouteOwnerRunId !== undefined ||
+          projection.thread.modelSelection.quotaAwareAuto === true;
+        if (
+          automatic &&
+          (expectedRoute === null ||
+            expectedRoute.selection.instanceId !== activeRun.providerInstanceId)
+        ) {
+          const refusal = new AutoQuotaFundingUnverified({
+            message:
+              "Auto could not verify funding for this account and model. Retry to select a funded account.",
+          });
+          yield* Effect.logWarning("orchestration-v2.auto-route-proof-missing", {
+            runId,
+            reason: refusal._tag,
+          });
+          yield* settleRunBeforeStart({
+            signal: "auto-quota-funding-unverified",
+            status: "failed",
+            now: yield* DateTime.now,
+            providerInstanceId: run.providerInstanceId,
+            itemProviderThreadId: providerThread.id,
+            item: {
+              type: "error",
+              title: "Auto funding could not be verified",
+              failure: makeProviderFailure({
+                class: "validation_error",
+                code: "auto_quota_funding_unverified",
+                message: refusal.message,
+              }),
+            },
+          });
+          return { _tag: "stop" as const };
+        }
+        const beforeOpen =
+          expectedRoute === null ? yield* manualProof(activeRun, activeAttempt) : null;
         const expectedExecutionProfile =
           expectedRoute === null
             ? {}
@@ -3195,20 +3392,28 @@ export const layer: Layer.Layer<
           }
           const refusal = yield* recoverSetupRefusal(failure);
           if (refusal === "replaced") return { _tag: "stop" as const };
-          if (refusal === "unproven" && failure._tag !== "ProviderStartStepTimeoutError") {
-            if (
-              yield* tryFailoverOnUsageLimit({
-                signal: "provider-session-open-failure",
-                title: "Provider session failed to open",
-                error: failure,
-                detachPreviousSession: false,
-              })
-            ) {
-              return { _tag: "retry_failover" as const };
-            }
-            if (failoverState.initialUsageLimitFailure === undefined && retriesLater(failure)) {
-              return yield* failure;
-            }
+          const unproven =
+            refusal === "unproven" && failure._tag !== "ProviderStartStepTimeoutError";
+          if (
+            unproven &&
+            (yield* tryFailoverOnUsageLimit({
+              signal: "provider-session-open-failure",
+              title: "Provider session failed to open",
+              error: failure,
+              detachPreviousSession: false,
+            }))
+          ) {
+            return { _tag: "retry_failover" as const };
+          }
+          // Auto had no other route, but a setup step that passes can still open this one.
+          const passes =
+            unproven || (refusal === "refused" && causedBy(failure, isRetryableSetupError));
+          if (
+            passes &&
+            failoverState.initialUsageLimitFailure === undefined &&
+            retriesLater(failure)
+          ) {
+            return yield* failure;
           }
           yield* settleWithInitialUsageLimitOr(
             {
@@ -3562,7 +3767,7 @@ export const layer: Layer.Layer<
           .join("\n\n");
         // Every top-level Auto turn carries the brief; adapters also restore it after native compaction.
         const autoBriefed =
-          quotaOwnerRoute !== null &&
+          expectedRoute !== null &&
           !goalCommand &&
           !userText.trimStart().startsWith("/") &&
           isListedThreadLineage(projection.thread.lineage) &&
@@ -4430,12 +4635,14 @@ export const layer: Layer.Layer<
             runFailoverStates.delete(runId);
             return { _tag: "stop" as const };
           }
-          // Another client is still writing to the native thread, or the provider may have
-          // resumed it without answering. A fresh session would split the conversation.
+          // Another client is still writing to the native thread, the provider may have resumed
+          // it without answering, or the connection closed under the resume. A fresh session
+          // would split the conversation; a closed connection resumes again on retry.
           if (
             resumed._tag === "Failure" &&
             (resumed.failure._tag === "ProviderAdapterThreadInUseError" ||
-              outcomeUnknown(resumed.failure))
+              outcomeUnknown(resumed.failure) ||
+              connectionClosed(resumed.failure))
           ) {
             return yield* loadFromProvider(Effect.fail(resumed.failure));
           }
@@ -4792,6 +4999,7 @@ export const layer: Layer.Layer<
         });
         return {
           _tag: "ready" as const,
+          beforeOpen,
           session,
           loadedProviderThread,
           userText,
@@ -4828,6 +5036,7 @@ export const layer: Layer.Layer<
 
         const {
           session,
+          beforeOpen,
           loadedProviderThread,
           userText,
           slashCommand,
@@ -4916,8 +5125,19 @@ export const layer: Layer.Layer<
           status: "running",
           startedAt: activeRun.startedAt ?? now,
         };
+        // A login can change while the native session opens. Only matching cached
+        // observations can attribute this attempt. Never inherit proof from a retry.
+        const afterOpen = beforeOpen ? yield* manualProof(runningRun, activeAttempt) : null;
+        const { quotaCalibrationBinding: _oldProof, ...pendingAttempt } = activeAttempt;
         const runningAttempt: OrchestrationV2RunAttempt = {
-          ...activeAttempt,
+          ...pendingAttempt,
+          ...(afterOpen &&
+          beforeOpen?.instance === afterOpen.instance &&
+          beforeOpen.binding === afterOpen.binding &&
+          session.driver === afterOpen.instance.driverKind &&
+          session.providerSession.providerInstanceId === runningRun.providerInstanceId
+            ? { quotaCalibrationBinding: afterOpen.binding }
+            : {}),
           providerThreadId: runningProviderThread.id,
           ...(runningProviderThread.nativeThreadRef?.nativeId == null
             ? {}
@@ -5566,6 +5786,10 @@ export const layer: Layer.Layer<
         if (providerTurn?.nativeTurnRef == null) {
           return yield* notAdoptable(`Run ${run.id} has no running provider turn to take over.`);
         }
+        const turnItems = projection.turnItems.filter(
+          (item) => item.providerTurnId === providerTurn.id,
+        );
+        const toolNodes = yield* loadAbortToolNodes(projectionStore, run, providerTurn, turnItems);
         const providerSessionId = providerThread.providerSessionId;
         const runtimePolicyResolved = yield* runtimePolicy
           .resolve({ thread: projection.thread, modelSelection: run.modelSelection, run })
@@ -5677,9 +5901,8 @@ export const layer: Layer.Layer<
               Effect.succeed(makeProviderFailure({ cause: error, class: "provider_error" })),
             adoptRunningTurn: {
               providerTurn,
-              turnItems: projection.turnItems.filter(
-                (item) => item.providerTurnId === providerTurn.id,
-              ),
+              toolNodes,
+              turnItems,
               runtimeRequests: pendingRequests,
               runProviderTurns: projection.providerTurns.filter(
                 (turn) =>

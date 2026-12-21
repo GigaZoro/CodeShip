@@ -144,6 +144,7 @@ describe("ProviderSettingsForm helpers", () => {
     expect(keys).not.toContain("linkedPlanInstanceId");
     const toggle = fields.find((field) => field.key === "apiCreditsEnabled");
     expect(toggle?.control).toBe("switch");
+    expect(toggle?.description).toContain("Usage → API credits");
     expect(toggle?.defaultBooleanValue).toBe(true);
     expect(nextProviderConfigWithFieldValue({}, toggle!, true)).toBeUndefined();
     expect(nextProviderConfigWithFieldValue({}, toggle!, false)).toEqual({

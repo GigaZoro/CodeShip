@@ -10,8 +10,10 @@ import { pendingTaskSubagent } from "@t3tools/client-runtime/state/subagentRunti
 import {
   backgroundWorkKindLabel,
   presentPendingBackgroundWork,
+  presentUndeliveredResults,
   previewHeldBackgroundWork,
   type PendingBackgroundWorkItem,
+  type UndeliveredResultPresentationItem,
 } from "@t3tools/client-runtime/state/thread-execution";
 import {
   heldWorkItemState,
@@ -51,7 +53,8 @@ export function ThreadBackgroundWorkSheet({ route }: StaticScreenProps<Backgroun
     environmentThreadShells.threadShellAtom(scopeThreadRef(target.environmentId, target.threadId)),
   );
   const pendingTasks = thread?.pendingBackgroundTasks ?? [];
-  const presentation = presentPendingBackgroundWork(pendingTasks);
+  const presentation = presentPendingBackgroundWork(pendingTasks, t);
+  const undelivered = presentUndeliveredResults(thread?.undeliveredResults, t);
   const subagents = useThreadTurnSubagents(target)?.subagents ?? [];
   const rows = (presentation?.items ?? []).map((item) => {
     const subagent = pendingTaskSubagent(item, subagents);
@@ -99,28 +102,38 @@ export function ThreadBackgroundWorkSheet({ route }: StaticScreenProps<Backgroun
       contentContainerClassName="px-5 pb-6"
       contentContainerStyle={{ paddingBottom: Math.max(insets.bottom, 16) + 8 }}
     >
-      {presentation === null ? (
+      {presentation === null && undelivered === null ? (
         <Text className="pt-6 text-center text-sm text-foreground-muted">
           {t("Nothing running in the background.")}
         </Text>
       ) : (
-        rows.map((row) => {
-          const { item } = row;
-          const openTarget =
-            item.kind === "subagent"
-              ? subagentThreadTarget(row, target.environmentId, reach.ownConnection, reach.isLinked)
-              : null;
-          return (
-            <BackgroundWorkRow
-              key={item.taskId}
-              item={item}
-              environmentId={target.environmentId}
-              subagent={row.subagent}
-              openTarget={openTarget}
-              onOpen={openThread}
-            />
-          );
-        })
+        <>
+          {rows.map((row) => {
+            const { item } = row;
+            const openTarget =
+              item.kind === "subagent"
+                ? subagentThreadTarget(
+                    row,
+                    target.environmentId,
+                    reach.ownConnection,
+                    reach.isLinked,
+                  )
+                : null;
+            return (
+              <BackgroundWorkRow
+                key={item.taskId}
+                item={item}
+                environmentId={target.environmentId}
+                subagent={row.subagent}
+                openTarget={openTarget}
+                onOpen={openThread}
+              />
+            );
+          })}
+          {undelivered?.items.map((item) => (
+            <UndeliveredResultRow key={item.taskId} item={item} onOpen={openThread} />
+          ))}
+        </>
       )}
     </ScrollView>
   );
@@ -235,6 +248,51 @@ function BackgroundWorkRow(props: {
       )}
       {props.subagent === undefined ? null : (
         <SubagentStopButton environmentId={props.environmentId} subagent={props.subagent} />
+      )}
+    </View>
+  );
+}
+
+function UndeliveredResultRow(props: {
+  readonly item: UndeliveredResultPresentationItem;
+  readonly onOpen: (threadId: ThreadId) => void;
+}) {
+  const { item } = props;
+  const childThreadId = item.childThreadId;
+  const summary = (
+    <View className="min-w-0 flex-1 flex-row items-center gap-3 py-3.5">
+      <SymbolView
+        name={item.kind === "subagent" ? "person.2" : "terminal"}
+        size={15}
+        tintColorClassName="accent-foreground-muted"
+        type="monochrome"
+      />
+      <View className="min-w-0 flex-1">
+        <Text className="font-t3-medium text-sm text-foreground">{item.label}</Text>
+        <Text className="text-xs text-foreground-muted">
+          {`${backgroundWorkKindLabel(item.kind)} · ${t("Finished · waiting to continue")}`}
+        </Text>
+      </View>
+      {childThreadId === undefined ? null : (
+        <SymbolView name="chevron.right" size={12} tintColorClassName="accent-icon-subtle" />
+      )}
+    </View>
+  );
+  return (
+    <View className="flex-row items-center gap-2 border-b border-border">
+      {childThreadId === undefined ? (
+        <View accessible className="min-w-0 flex-1">
+          {summary}
+        </View>
+      ) : (
+        <Pressable
+          accessibilityRole="link"
+          accessibilityLabel={t("Open subagent {label}", { label: item.label })}
+          onPress={() => props.onOpen(childThreadId)}
+          className="min-w-0 flex-1 active:opacity-70"
+        >
+          {summary}
+        </Pressable>
       )}
     </View>
   );

@@ -660,7 +660,7 @@ it.layer(
               execute: ({ operation, cwd, args }) =>
                 Effect.suspend(() => {
                   if (args[0] === "worktree") {
-                    assert.deepEqual(args, ["worktree", "list", "--porcelain"]);
+                    assert.deepEqual(args, ["worktree", "list", "--porcelain", "-z"]);
                     worktreeLists++;
                     if (
                       gitFailure === "persistent" ||

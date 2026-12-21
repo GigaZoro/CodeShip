@@ -1,4 +1,5 @@
 import { assert, describe, it } from "@effect/vitest";
+import { SLOW_TEST_TIMEOUT_RATIO } from "./windows-stall.ts";
 
 import {
   classifySlowPassingTest,
@@ -6,7 +7,6 @@ import {
   effectiveTestTimeoutMs,
   formatSlowTestMarker,
   SLOW_TEST_MARKER,
-  SLOW_TEST_TIMEOUT_RATIO,
 } from "./run-cached-test-group.ts";
 
 describe("run-cached-test-group slow passing test reporting", () => {

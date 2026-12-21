@@ -5,17 +5,72 @@ import {
   offersLinkedEnvironments,
   ownLinkUrls,
 } from "@t3tools/client-runtime/link-request";
-import { createPeerLinkEnvironmentAtoms } from "@t3tools/client-runtime/state/peerLinks";
-import type { EnvironmentId } from "@t3tools/contracts";
+import {
+  createPeerLinkEnvironmentAtoms,
+  type LinkHost,
+} from "@t3tools/client-runtime/state/peerLinks";
+import { AuthAccessWriteScope, type EnvironmentId } from "@t3tools/contracts";
+import { Atom } from "effect/reactivity";
 import { useContext, useEffect, useEffectEvent, useMemo } from "react";
 
 import { connectionAtomRuntime } from "../connection/runtime";
+import { appAtomRegistry } from "./atom-registry";
 import { useEnvironments } from "./environments";
+import { environmentPresentations } from "./presentation";
 import { relayEnvironmentDiscovery } from "./relay";
 import { useEnvironmentQuery } from "./query";
+import { environmentSession, sessionHasScope } from "./session";
 import { useAtomCommand } from "./use-atom-command";
 
 export const peerLinkEnvironment = createPeerLinkEnvironmentAtoms(connectionAtomRuntime);
+
+/** Each environment's link list, in the order of the newline-joined ids, so equal lists share one atom. */
+const peerLinkListsAtom = Atom.family((key: string) =>
+  Atom.make((get) =>
+    key === ""
+      ? []
+      : (key.split("\n") as EnvironmentId[]).map((environmentId) =>
+          get(peerLinkEnvironment.list({ environmentId, input: {} })),
+        ),
+  ).pipe(Atom.withLabel(`peer-links:lists:${key}`)),
+);
+
+/**
+ * The environments this app may ask for a pairing with another machine, with the links each
+ * holds: connected, offering links, and managed by this app.
+ */
+const linkHostsAtom = Atom.make((get): ReadonlyArray<LinkHost> => {
+  const hosts = [...get(environmentPresentations.presentationsAtom)]
+    .filter(
+      ([environmentId, presentation]) =>
+        presentation.connection.phase === "connected" &&
+        offersLinkedEnvironments(presentation.serverConfig) &&
+        sessionHasScope(
+          get(environmentSession.sessionStateAtom(environmentId)),
+          AuthAccessWriteScope,
+        ),
+    )
+    .map(([environmentId]) => environmentId);
+  const lists = get(peerLinkListsAtom(hosts.join("\n")));
+  return hosts.map((environmentId, index) => {
+    const list = lists[index];
+    return { environmentId, links: list?._tag === "Success" ? list.value.links : [] };
+  });
+}).pipe(Atom.withLabel("peer-links:hosts"));
+
+const noLinkHostsAtom = Atom.make<ReadonlyArray<LinkHost>>([]).pipe(
+  Atom.withLabel("peer-links:hosts:none"),
+);
+
+/** The link hosts, read only while `enabled`: listing links asks every linked machine whether it answers. */
+export function useLinkHosts(enabled: boolean): ReadonlyArray<LinkHost> {
+  return useAtomValue(enabled ? linkHostsAtom : noLinkHostsAtom);
+}
+
+/** The link hosts now, for handlers; their links are loaded while `useLinkHosts` reads them. */
+export function readLinkHosts(): ReadonlyArray<LinkHost> {
+  return appAtomRegistry.get(linkHostsAtom);
+}
 
 /**
  * The machines `environmentId` links to, by name, while it offers links, and none otherwise.

@@ -1166,12 +1166,7 @@ export function findRevertCheckpoint(
 
 export function derivePhase(runtime: ThreadStructureRuntime | null): SessionPhase {
   if (runtime === null) return "disconnected";
-  if (
-    runtime.status === "preparing" ||
-    runtime.status === "starting" ||
-    runtime.status === "queued"
-  )
-    return "connecting";
+  if (runtime.status === "preparing" || runtime.status === "starting") return "connecting";
   if (runtime.status === "running" || runtime.status === "waiting") return "running";
   return "ready";
 }

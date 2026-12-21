@@ -1679,6 +1679,106 @@ describe("AcpRegistryAdapterV2", () => {
     }).pipe(Effect.provide(layerTest)),
   );
 
+  it.effect("starts Antigravity sessions with run_workflow off, other agents unchanged", () =>
+    Effect.gen(function* () {
+      const selfInvocation = yield* resolveSelfInvocation();
+      const mockAgentPath = yield* (yield* Path.Path).fromFileUrl(
+        new URL("../../../scripts/acp-mock-agent.ts", import.meta.url),
+      );
+      const sessionMeta = Effect.fn("sessionMeta")(function* (
+        config: Record<string, unknown>,
+        agentName?: string,
+      ) {
+        const requests: Array<AcpSessionRuntime.AcpSessionRequestLogEvent> = [];
+        const instanceId = ProviderInstanceId.make("acp-registry-antigravity-meta");
+        const threadId = ThreadId.make("thread-acp-registry-antigravity-meta");
+        const adapter = yield* makeAcpRegistryAdapterV2({
+          selfInvocation,
+          instanceId,
+          settings: yield* decodeAcpRegistryAdapterSettings(config),
+          environment: {},
+          nativeLogging: () => ({
+            requestLogger: (event) =>
+              Effect.sync(() => {
+                if (event.status === "started") requests.push(event);
+              }),
+          }),
+        }).pipe(
+          Effect.provide(
+            Layer.mock(AcpRegistrySupport.AcpRegistryCatalog)({
+              resolve: () =>
+                Effect.succeed({
+                  distribution: "local" as const,
+                  spawn: {
+                    command: process.execPath,
+                    args: [mockAgentPath],
+                    env: {
+                      T3_ACP_SESSION_LIFECYCLE: "1",
+                      ...(agentName === undefined ? {} : { T3_ACP_AGENT_NAME: agentName }),
+                    },
+                  },
+                }),
+            }),
+          ),
+        );
+        const modelSelection = { instanceId, model: "default" } as const;
+        const runtimePolicy = ProviderAdapter.ProviderAdapterV2RuntimePolicy.make({
+          runtimeMode: "full-access",
+          interactionMode: "default",
+          cwd: process.cwd(),
+        });
+        const runtime = yield* adapter.openSession({
+          threadId,
+          providerSessionId: ProviderSessionId.make("provider-session-acp-registry-antigravity"),
+          modelSelection,
+          runtimePolicy,
+        });
+        const providerThread = yield* runtime.ensureThread({
+          threadId,
+          modelSelection,
+          runtimePolicy,
+        });
+        yield* runtime.resumeThread({
+          providerThread: {
+            ...providerThread,
+            nativeThreadRef: {
+              driver: ACP_REGISTRY_PROVIDER,
+              nativeId: "mock-session-2",
+              strength: "strong",
+            },
+          },
+        });
+        const sent = (method: string) => {
+          const payload = requests.find((event) => event.method === method)?.payload;
+          if (typeof payload !== "object" || payload === null) {
+            throw new Error(`${method} was not sent`);
+          }
+          return Reflect.get(payload, "_meta");
+        };
+        return { new: sent("session/new"), load: sent("session/load") };
+      });
+      // agy writes skills/system/run-workflow/SKILL.md into the project unless the tool is off.
+      const filter = { antigravity: { disabledTools: ["run_workflow"] } };
+
+      // A wrapper script is known by the agent's initialize reply, not its command name.
+      assert.deepEqual(
+        yield* sessionMeta(
+          { source: "local", commandPath: "/opt/bin/agy-wrapper.sh" },
+          "Antigravity ACP Server",
+        ),
+        { new: filter, load: filter },
+      );
+      assert.deepEqual(yield* sessionMeta({ agentId: "antigravity-acp" }, "antigravity-acp"), {
+        new: filter,
+        load: filter,
+      });
+      assert.deepEqual(yield* sessionMeta({ agentId: "gemini" }), {
+        new: undefined,
+        load: undefined,
+      });
+    }).pipe(Effect.provide(layerTest)),
+  );
+
   it.effect("the agent process env names the thread it serves", () =>
     Effect.gen(function* () {
       const selfInvocation = yield* resolveSelfInvocation();
@@ -3300,7 +3400,8 @@ describe("AcpRegistryAdapterV2", () => {
               ...update("grandchild", {
                 sessionUpdate: "terminal_update",
                 terminalId: "nested-terminal",
-                command: "/usr/bin/node /srv/t3/bin.ts acp-mcp-call orchestrator_capabilities {}",
+                command:
+                  "/usr/bin/node /srv/t3/bin.ts acp-mcp-call orchestrator_capabilities - <<'T3_ARGS'\n{}\nT3_ARGS",
               }),
               label: "nested-output",
             },

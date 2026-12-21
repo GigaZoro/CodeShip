@@ -96,6 +96,7 @@ import {
   PROVIDER_STATUS_STYLES,
   deriveProviderStatus,
   getProviderVersionLabel,
+  isProviderSignedOut,
 } from "./providerStatus";
 import { SharedTooltipTrigger } from "../ui/shared-tooltip";
 
@@ -1138,14 +1139,18 @@ export function ProviderInstanceCard({
       <span className={cn("size-1.5 shrink-0 rounded-full", statusStyle.dot)} aria-hidden />
     ) : null;
   const needsAttention = statusKey === "warning" || statusKey === "error";
-  const statusDiagnostic = hasCompatibilityWarning && needsAttention ? summary.detail : null;
+  const signedOut = effectiveProvider !== undefined && isProviderSignedOut(effectiveProvider);
+  const statusDiagnostic =
+    !signedOut && hasCompatibilityWarning && needsAttention ? summary.detail : null;
   const inlineStatusDetail = hasCompatibilityWarning
     ? compatibility?.status === "broken"
       ? t("Incompatible")
       : compatibility?.status === "unsupported"
         ? t("Unsupported")
         : t("Limited support")
-    : summary.detail;
+    : signedOut
+      ? null
+      : summary.detail;
   const editorStatusNode =
     isAuthenticated && authEmail ? (
       <>
@@ -1363,11 +1368,16 @@ export function ProviderInstanceCard({
           ) : null}
           {/* The policy refuses switching it on; switching it off stays the user's call. */}
           <ManagedControl reason={enabled ? undefined : managedDriverReason}>
-            <Switch
-              checked={enabled}
-              disabled={readOnly || (projectOverride !== undefined && !canWriteSettings)}
-              onCheckedChange={(checked) => updateEnabled(Boolean(checked))}
-              aria-label={t("Enable {name}", { name: displayName })}
+            <SharedTooltipTrigger
+              label={t("Enable provider")}
+              render={
+                <Switch
+                  checked={enabled}
+                  disabled={readOnly || (projectOverride !== undefined && !canWriteSettings)}
+                  onCheckedChange={(checked) => updateEnabled(Boolean(checked))}
+                  aria-label={t("Enable provider {name}", { name: displayName })}
+                />
+              }
             />
           </ManagedControl>
         </span>
@@ -1418,6 +1428,14 @@ export function ProviderInstanceCard({
           {editorStatusNode}
         </div>
       </ProviderStatusDiagnostic>
+      {signedOut && summary.detail ? (
+        <details className="mt-1 wrap-anywhere">
+          <summary className="min-h-6 w-fit cursor-pointer pointer-coarse:min-h-11 rounded-sm text-foreground focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring">
+            {t("Sign-in details")}
+          </summary>
+          <p className="mt-1">{summary.detail}</p>
+        </details>
+      ) : null}
       {restartNotice ? (
         <p aria-live="polite" className="text-xs leading-snug [overflow-wrap:anywhere]">
           {restartNotice}
@@ -1490,6 +1508,7 @@ export function ProviderInstanceCard({
     <>
       <SettingsSection title={displayName} icon={titleIconNode} headerAction={editorHeaderAction}>
         <SettingsRow title={t("Status")} status={statusContent} />
+        {setup}
         {apiCreditSummary ? (
           <SettingsRow
             title={t("API credits")}
@@ -1624,36 +1643,32 @@ export function ProviderInstanceCard({
         ) : null}
       </SettingsSection>
 
-      {setup || environmentFields.length > 0 ? (
+      {environmentFields.length > 0 ? (
         <SettingsSection title={t("Setup")}>
-          {setup}
-          {environmentFields.length > 0 ? (
-            <div
-              inert={readOnly}
-              aria-disabled={readOnly || undefined}
-              className={readOnly ? "opacity-50 select-none" : undefined}
-            >
-              {environmentFields.map((field) => (
-                <ProviderEnvironmentFieldRow
-                  key={field.name}
-                  field={field}
-                  variable={readProviderEnvironmentVariable(instance.environment, field.name)}
-                  idPrefix={`provider-instance-${instanceId}`}
-                  onCommit={updateEnvironmentField}
-                  onSecretChange={updateEnvironmentFieldSecret}
-                  onRemove={removeEnvironmentField}
-                  managedReason={
-                    instanceLocks?.wholeEnvironment ||
-                    instanceLocks?.environmentNames.has(field.name)
-                      ? instanceLocks.reason
-                      : undefined
-                  }
-                  secretSources={secretSources}
-                  environmentId={environmentId}
-                />
-              ))}
-            </div>
-          ) : null}
+          <div
+            inert={readOnly}
+            aria-disabled={readOnly || undefined}
+            className={readOnly ? "opacity-50 select-none" : undefined}
+          >
+            {environmentFields.map((field) => (
+              <ProviderEnvironmentFieldRow
+                key={field.name}
+                field={field}
+                variable={readProviderEnvironmentVariable(instance.environment, field.name)}
+                idPrefix={`provider-instance-${instanceId}`}
+                onCommit={updateEnvironmentField}
+                onSecretChange={updateEnvironmentFieldSecret}
+                onRemove={removeEnvironmentField}
+                managedReason={
+                  instanceLocks?.wholeEnvironment || instanceLocks?.environmentNames.has(field.name)
+                    ? instanceLocks.reason
+                    : undefined
+                }
+                secretSources={secretSources}
+                environmentId={environmentId}
+              />
+            ))}
+          </div>
         </SettingsSection>
       ) : null}
 

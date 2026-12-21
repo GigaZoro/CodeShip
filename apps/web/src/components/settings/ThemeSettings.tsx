@@ -49,7 +49,7 @@ import {
   STANDARD_THEME_CARDS,
   getThemeCardDefinition,
   previewColorsOf,
-  ThemePreviewCircles,
+  ThemeModePreviews,
   ThemePreviewCircle,
   type ThemeCardDefinition,
   type ThemeMode,
@@ -101,7 +101,6 @@ function ThemeVariantTooltip({ label, children }: { label: string; children: Rea
 
 function ThemeLibraryCard({
   theme,
-  isActive,
   onUse,
   onUseMode,
   activeModes,
@@ -112,7 +111,6 @@ function ThemeLibraryCard({
   variantNavigation,
 }: {
   theme: ThemeCardDefinition;
-  isActive: boolean;
   onUse: () => void;
   onUseMode: (mode: ThemeMode) => void;
   activeModes: ReadonlyArray<ThemeMode>;
@@ -132,6 +130,7 @@ function ThemeLibraryCard({
   };
 }) {
   const cardModes = theme.previews.map((preview) => preview.mode);
+  const isActive = cardModes.length > 0 && cardModes.every((mode) => activeModes.includes(mode));
   const [radialModeOpen, setRadialModeOpen] = useState<ThemeAppearance | null>(null);
   const radialModeGroups = (["light", "dark"] as const).map((mode) => {
     const options =
@@ -154,11 +153,10 @@ function ThemeLibraryCard({
         <div
           className={cn(
             "cursor-pointer overflow-hidden rounded-xl border border-border/70 bg-card/60 transition-colors hover:bg-accent/10",
-            isActive && "bg-accent/30",
+            isActive && "border-ring bg-accent/30",
           )}
           data-theme-library-card={theme.id}
           onClick={onUse}
-          style={isActive ? { boxShadow: "inset 0 0 0 1px var(--ring)" } : undefined}
         >
           <div className="relative">
             {variantNavigation ? (
@@ -220,7 +218,7 @@ function ThemeLibraryCard({
                                   })
                           }
                           aria-pressed={isActive}
-                          className="absolute left-1/2 top-2 z-20 flex size-14 items-center justify-center rounded-full outline-none focus-visible:outline-2 focus-visible:outline-solid focus-visible:-outline-offset-5 focus-visible:outline-foreground/60"
+                          className="absolute left-1/2 top-2 z-20 flex h-14 w-24 items-center justify-center rounded-lg outline-none focus-visible:outline-2 focus-visible:outline-solid focus-visible:-outline-offset-5 focus-visible:outline-foreground/60"
                           data-radial-trigger={mode}
                           style={{
                             transform: `translateX(calc(-50% + ${rootOffsetX}px))`,
@@ -233,23 +231,13 @@ function ThemeLibraryCard({
                           onFocus={() => setRadialModeOpen(mode)}
                           onMouseEnter={() => setRadialModeOpen(mode)}
                         >
-                          <ThemePreviewCircle
-                            colors={selected.preview.colors}
-                            mode={selected.preview.mode}
-                          />
+                          <ThemeWireframe panes={[{ colors: selected.preview.colors }]} />
                           {isActive ? (
                             <span
                               aria-hidden
-                              className="pointer-events-none absolute inset-0 rounded-full ring-2 ring-inset ring-ring"
-                            />
-                          ) : null}
-                          {isActive ? (
-                            <span className="pointer-events-none absolute -bottom-0.5 -right-0.5 flex size-4 items-center justify-center rounded-full border border-border/70 bg-background text-foreground shadow-sm">
-                              {mode === "light" ? (
-                                <SunIcon className="size-2.5" />
-                              ) : (
-                                <MoonIcon className="size-2.5" />
-                              )}
+                              className="pointer-events-none absolute inset-0 flex items-end justify-end rounded-lg p-1 ring-2 ring-inset ring-ring"
+                            >
+                              <CheckIcon className="size-4 rounded-full bg-background text-foreground" />
                             </span>
                           ) : null}
                         </button>
@@ -331,7 +319,7 @@ function ThemeLibraryCard({
                 })}
               </div>
             ) : (
-              <ThemePreviewCircles
+              <ThemeModePreviews
                 label={theme.label}
                 activeModes={activeModes}
                 onSelectMode={onUseMode}
@@ -342,6 +330,7 @@ function ThemeLibraryCard({
           <div className="flex items-center gap-2 px-3 pb-3 pt-2">
             <div className="min-w-0 flex-1">
               <div className="flex items-center gap-1.5">
+                {isActive ? <CheckIcon aria-hidden className="size-4 shrink-0" /> : null}
                 <button
                   aria-label={themeUseLabel(
                     theme.label,
@@ -503,7 +492,6 @@ function CustomThemeCollectionCard({
   return (
     <ThemeLibraryCard
       activeModes={activeModesFor(theme.id)}
-      isActive={false}
       onDownload={() => onDownload(theme)}
       onDuplicate={() => onDuplicate(theme)}
       onEdit={() => onEdit(theme)}
@@ -741,7 +729,7 @@ export function ThemeLibrary({
 
   const renderWireframe = (mode: ThemePreferenceMode) => (
     <ThemeWireframe
-      className="h-[8.75rem]"
+      className="max-w-56"
       panes={
         mode === "system" || mode === "scheduled"
           ? [
@@ -775,7 +763,7 @@ export function ThemeLibrary({
             aria-pressed={isActive}
             className={cn(
               // The accent ring marks the picked tile; focus is a neutral ring set inside it with a gap.
-              "flex cursor-pointer flex-col items-stretch gap-1.5 rounded-xl border p-2 outline-none transition-colors focus-visible:outline-2 focus-visible:outline-solid focus-visible:-outline-offset-7 focus-visible:outline-foreground/60",
+              "flex min-w-0 cursor-pointer flex-col items-stretch gap-1.5 rounded-xl border p-2 outline-none transition-colors focus-visible:outline-2 focus-visible:outline-solid focus-visible:-outline-offset-7 focus-visible:outline-foreground/60",
               isActive
                 ? "border-transparent bg-accent/30 ring-2 ring-inset ring-ring"
                 : "border-border/70 bg-card/60 hover:bg-accent/10",
@@ -787,10 +775,11 @@ export function ThemeLibrary({
             {renderWireframe(mode)}
             <span
               className={cn(
-                "flex items-center justify-center text-xs font-medium",
+                "flex min-w-0 items-center justify-center gap-1 text-balance text-xs font-medium",
                 isActive ? "text-foreground" : "text-muted-foreground",
               )}
             >
+              {isActive ? <CheckIcon aria-hidden className="size-3.5 shrink-0" /> : null}
               {mode === "system"
                 ? t("System")
                 : mode === "light"
@@ -827,7 +816,6 @@ export function ThemeLibrary({
       {STANDARD_THEME_CARDS.map((standardTheme) => (
         <ThemeLibraryCard
           activeModes={pickedModesFor(null)}
-          isActive={false}
           key={standardTheme.id}
           onDuplicate={() =>
             openThemeEditor({
@@ -847,7 +835,6 @@ export function ThemeLibrary({
         return (
           <ThemeLibraryCard
             activeModes={pickedModesFor(maintainerTheme.id)}
-            isActive={false}
             key={maintainerTheme.id}
             onDuplicate={() =>
               openThemeEditor({
@@ -871,7 +858,6 @@ export function ThemeLibrary({
         .map((environmentTheme) => (
           <ThemeLibraryCard
             activeModes={pickedModesFor(environmentTheme.id)}
-            isActive={false}
             key={environmentTheme.id}
             onDuplicate={() =>
               openThemeEditor({

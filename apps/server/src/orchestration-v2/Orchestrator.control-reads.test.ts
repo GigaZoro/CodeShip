@@ -17,6 +17,7 @@ import {
   TurnItemId,
 } from "@t3tools/contracts/baseSchemas";
 import type {
+  OrchestrationV2AppThread,
   OrchestrationV2DomainEvent,
   OrchestrationV2ProviderTurn,
   OrchestrationV2Run,
@@ -56,6 +57,7 @@ import * as EventSink from "./EventSink.ts";
 import * as Orchestrator from "./Orchestrator.ts";
 import { observeWorkspaceStarts } from "../workspace/workspaceLease.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
+import * as ThreadSettlementService from "./ThreadSettlementService.ts";
 import * as ProviderAdapterRegistry from "./ProviderAdapterRegistry.ts";
 import * as ProviderReplayHarness from "./testkit/ProviderReplayHarness.ts";
 import type * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
@@ -3607,6 +3609,323 @@ it.effect("a parked settlement rejects once another chat in its worktree has a t
     assert.instanceOf(rejected, Orchestrator.OrchestratorDispatchError);
     assert.isNull((yield* projections.getThread(idle)).settledOverride);
   }).pipe(Effect.provide(layerTest)),
+);
+
+it.effect(
+  "a parked or inactivity auto-settle rejects unfinished, failed-rollback, and limit-recovery chats at commit",
+  () =>
+    Effect.gen(function* () {
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const projections = yield* ProjectionStore.ProjectionStoreV2;
+      const eventSink = yield* EventSink.EventSinkV2;
+      const now = yield* DateTime.now;
+      const setupWithRunStatus = (
+        name: string,
+        status: OrchestrationV2Run["status"],
+        metadataPatch?: Partial<
+          Pick<OrchestrationV2AppThread, "rollbackFailure" | "limitRecovery">
+        >,
+      ) =>
+        Effect.gen(function* () {
+          const threadId = ThreadId.make(`thread:parked-status-guard:${name}`);
+          yield* orchestrator.dispatch({
+            type: "thread.create",
+            commandId: CommandId.make(`create:${threadId}`),
+            threadId,
+            projectId: ProjectId.make("project:parked-status-guard"),
+            title: name,
+            modelSelection,
+            runtimeMode: "full-access",
+            interactionMode: "default",
+            branch: `feature/${name}`,
+            worktreePath: `/worktrees/parked-status-guard-${name}`,
+            createdBy: "user",
+            creationSource: "web",
+          });
+          yield* orchestrator.dispatch({
+            type: "message.dispatch",
+            commandId: CommandId.make(`msg:${threadId}`),
+            threadId,
+            messageId: MessageId.make(`msg:${threadId}`),
+            text: "Run once",
+            attachments: [],
+            dispatchMode: { type: "defer_start" },
+            createdBy: "user",
+            creationSource: "web",
+          });
+          const { runs } = yield* projections.getThreadRecords(threadId, ["runs"]);
+          const run = runs[0]!;
+          const thread = yield* projections.getThread(threadId);
+          yield* eventSink.write({
+            events: [
+              {
+                id: EventId.make(`event:parked-status:${name}`),
+                type: "run.updated",
+                threadId,
+                runId: run.id,
+                occurredAt: now,
+                payload: { ...run, status, completedAt: now },
+              },
+              ...(metadataPatch
+                ? [
+                    {
+                      id: EventId.make(`event:parked-meta:${name}`),
+                      type: "thread.metadata-updated" as const,
+                      threadId,
+                      occurredAt: now,
+                      payload: { ...thread, ...metadataPatch, updatedAt: now },
+                    },
+                  ]
+                : []),
+            ],
+          });
+          const latest = yield* projections.getThread(threadId);
+          return { threadId, runId: run.id, snapshotAt: latest.updatedAt };
+        });
+
+      for (const status of ["failed", "interrupted", "cancelled", "rolled_back"] as const) {
+        const { threadId, snapshotAt } = yield* setupWithRunStatus(status, status);
+        const rejected = yield* orchestrator
+          .dispatch({
+            type: "thread.auto-settle",
+            commandId: CommandId.make(`park-reject:${status}`),
+            threadId,
+            snapshotAt,
+            settledReason: "parked",
+          })
+          .pipe(Effect.flip);
+        assert.instanceOf(rejected, Orchestrator.OrchestratorDispatchError);
+        assert.isNull((yield* projections.getThread(threadId)).settledOverride);
+      }
+
+      const failedRollback = yield* setupWithRunStatus("rollback-failed", "completed", {
+        rollbackFailure: { requestId: CommandId.make("rb-fail"), message: "Restore failed" },
+      });
+      const rejectedRollback = yield* orchestrator
+        .dispatch({
+          type: "thread.auto-settle",
+          commandId: CommandId.make("park-reject:rollback-failed"),
+          threadId: failedRollback.threadId,
+          snapshotAt: failedRollback.snapshotAt,
+          settledReason: "parked",
+        })
+        .pipe(Effect.flip);
+      assert.instanceOf(rejectedRollback, Orchestrator.OrchestratorDispatchError);
+      assert.isNull((yield* projections.getThread(failedRollback.threadId)).settledOverride);
+
+      const limited = yield* setupWithRunStatus("limit-recovery", "failed");
+      const limitedThread = yield* projections.getThread(limited.threadId);
+      yield* eventSink.write({
+        events: [
+          {
+            id: EventId.make("event:parked-meta:limit-recovery"),
+            type: "thread.metadata-updated",
+            threadId: limited.threadId,
+            occurredAt: now,
+            payload: {
+              ...limitedThread,
+              limitRecovery: {
+                runId: limited.runId,
+                resetAt: DateTime.formatIso(DateTime.add(now, { hours: 24 })),
+                autoResume: true,
+                snooze: false,
+              },
+              updatedAt: now,
+            },
+          },
+        ],
+      });
+      const rejectedLimit = yield* orchestrator
+        .dispatch({
+          type: "thread.auto-settle",
+          commandId: CommandId.make("inactivity-reject:limit-recovery"),
+          threadId: limited.threadId,
+          snapshotAt: (yield* projections.getThread(limited.threadId)).updatedAt,
+          settledReason: "inactivity",
+        })
+        .pipe(Effect.flip);
+      assert.instanceOf(rejectedLimit, Orchestrator.OrchestratorDispatchError);
+      assert.isNull((yield* projections.getThread(limited.threadId)).settledOverride);
+
+      const clean = yield* setupWithRunStatus("completed", "completed");
+      yield* orchestrator.dispatch({
+        type: "thread.auto-settle",
+        commandId: CommandId.make("park-accept:completed"),
+        threadId: clean.threadId,
+        snapshotAt: clean.snapshotAt,
+        settledReason: "parked",
+      });
+      assert.equal((yield* projections.getThread(clean.threadId)).settledOverride, "settled");
+    }).pipe(Effect.provide(layerTest)),
+);
+
+it.effect(
+  "armed usage-limit recovery survives a cancelled-before-start follow-up in sweep and commit guard until a later run executes",
+  () =>
+    Effect.gen(function* () {
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const projections = yield* ProjectionStore.ProjectionStoreV2;
+      const eventSink = yield* EventSink.EventSinkV2;
+      const now = yield* DateTime.now;
+      const threadId = ThreadId.make("thread:limit-recovery-multi-run");
+      yield* orchestrator.dispatch({
+        type: "thread.create",
+        commandId: CommandId.make("create:limit-recovery-multi-run"),
+        threadId,
+        projectId: ProjectId.make("project:limit-recovery-multi-run"),
+        title: "Limit recovery multi-run",
+        modelSelection,
+        runtimeMode: "full-access",
+        interactionMode: "default",
+        branch: null,
+        worktreePath: null,
+        createdBy: "user",
+        creationSource: "web",
+      });
+      // Run A: executed run that failed on a usage limit with a 48h armed auto-resume.
+      yield* orchestrator.dispatch({
+        type: "message.dispatch",
+        commandId: CommandId.make("msg:limit-recovery-multi-run:1"),
+        threadId,
+        messageId: MessageId.make("msg:limit-recovery-multi-run:1"),
+        text: "First prompt",
+        attachments: [],
+        dispatchMode: { type: "defer_start" },
+        createdBy: "user",
+        creationSource: "web",
+      });
+      const runA = (yield* projections.getThreadRecords(threadId, ["runs"])).runs[0]!;
+      const runBId = RunId.make("run:limit-recovery-multi-run:2");
+      const runBNodeId = NodeId.make("node:limit-recovery-multi-run:2");
+      const threadBefore = yield* projections.getThread(threadId);
+      yield* eventSink.write({
+        events: [
+          {
+            id: EventId.make("event:limit-multi:runA-failed"),
+            type: "run.updated",
+            threadId,
+            runId: runA.id,
+            occurredAt: now,
+            payload: { ...runA, status: "failed", startedAt: now, completedAt: now },
+          },
+          // Run B: queued follow-up cancelled before starting (highest ordinal, never executed).
+          {
+            id: EventId.make("event:limit-multi:runB-cancelled"),
+            type: "run.created",
+            threadId,
+            runId: runBId,
+            occurredAt: now,
+            payload: {
+              ...runA,
+              id: runBId,
+              rootNodeId: runBNodeId,
+              ordinal: runA.ordinal + 1,
+              status: "cancelled",
+              startedAt: null,
+              completedAt: now,
+            },
+          },
+          {
+            id: EventId.make("event:limit-multi:arm"),
+            type: "thread.metadata-updated",
+            threadId,
+            occurredAt: now,
+            payload: {
+              ...threadBefore,
+              limitRecovery: {
+                runId: runA.id,
+                resetAt: DateTime.formatIso(DateTime.add(now, { hours: 48 })),
+                autoResume: true,
+                snooze: false,
+              },
+              updatedAt: now,
+            },
+          },
+        ],
+      });
+
+      const [candidateBefore] = yield* projections.getSettlementCandidates(threadId);
+      assert.isDefined(candidateBefore);
+      assert.equal(candidateBefore.latestRunId, runBId);
+      assert.equal(candidateBefore.status, "cancelled");
+      assert.equal(candidateBefore.latestExecutedRunId, runA.id);
+      assert.equal(candidateBefore.latestExecutedRunStatus, "failed");
+
+      const after25HoursMs = DateTime.toEpochMillis(DateTime.add(now, { hours: 25 }));
+      assert.isNull(
+        ThreadSettlementService.resolveAutoSettlement({
+          thread: candidateBefore,
+          pullRequest: null,
+          nowMs: after25HoursMs,
+          autoSettleAfterDays: 1,
+          autoSettleOnMerge: false,
+        }),
+      );
+
+      const snapshotBefore = (yield* projections.getThread(threadId)).updatedAt;
+      const rejected = yield* orchestrator
+        .dispatch({
+          type: "thread.auto-settle",
+          commandId: CommandId.make("inactivity-reject:limit-multi"),
+          threadId,
+          snapshotAt: snapshotBefore,
+          settledReason: "inactivity",
+        })
+        .pipe(Effect.flip);
+      assert.instanceOf(rejected, Orchestrator.OrchestratorDispatchError);
+      const stillOpen = yield* projections.getThread(threadId);
+      assert.isNull(stillOpen.settledOverride);
+      assert.equal(stillOpen.limitRecovery?.autoResume, true);
+
+      // Control: a later executed run C that completes supersedes run A so inactivity can settle.
+      const runCId = RunId.make("run:limit-recovery-multi-run:3");
+      const runCNodeId = NodeId.make("node:limit-recovery-multi-run:3");
+      const later = DateTime.add(now, { hours: 1 });
+      yield* eventSink.write({
+        events: [
+          {
+            id: EventId.make("event:limit-multi:runC-completed"),
+            type: "run.created",
+            threadId,
+            runId: runCId,
+            occurredAt: later,
+            payload: {
+              ...runA,
+              id: runCId,
+              rootNodeId: runCNodeId,
+              ordinal: runA.ordinal + 2,
+              status: "completed",
+              startedAt: later,
+              completedAt: later,
+            },
+          },
+        ],
+      });
+      const [candidateAfter] = yield* projections.getSettlementCandidates(threadId);
+      assert.isDefined(candidateAfter);
+      assert.equal(candidateAfter.latestExecutedRunId, runCId);
+      assert.equal(candidateAfter.latestExecutedRunStatus, "completed");
+      assert.equal(
+        ThreadSettlementService.resolveAutoSettlement({
+          thread: candidateAfter,
+          pullRequest: null,
+          nowMs: DateTime.toEpochMillis(DateTime.add(later, { hours: 25 })),
+          autoSettleAfterDays: 1,
+          autoSettleOnMerge: false,
+        })?.reason,
+        "inactivity",
+      );
+      yield* orchestrator.dispatch({
+        type: "thread.auto-settle",
+        commandId: CommandId.make("inactivity-accept:limit-multi"),
+        threadId,
+        snapshotAt: (yield* projections.getThread(threadId)).updatedAt,
+        settledReason: "inactivity",
+      });
+      const settled = yield* projections.getThread(threadId);
+      assert.equal(settled.settledOverride, "settled");
+      assert.equal(settled.limitRecovery?.autoResume, false);
+    }).pipe(Effect.provide(layerTest)),
 );
 
 it.effect("a removed checkout's parked settlement ignores another live chat that shared it", () =>

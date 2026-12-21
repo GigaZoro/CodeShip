@@ -18,6 +18,7 @@ import {
 } from "@t3tools/client-runtime/state/thread-status";
 import {
   backgroundWorkKindLabel,
+  presentUndeliveredResults,
   previewHeldBackgroundWork,
 } from "@t3tools/client-runtime/state/thread-execution";
 import { ThreadHoverCard } from "../ThreadHoverCard";
@@ -328,13 +329,16 @@ function SidebarThreadHeldWork({ thread }: { thread: SidebarThreadSummary }) {
   const count = threadWaitingOnCount(thread);
   if (count === 0) return null;
   const preview = previewHeldBackgroundWork(thread.pendingBackgroundTasks ?? []);
+  const undelivered = presentUndeliveredResults(thread.undeliveredResults, t);
+  const overflow =
+    preview.overflow + Math.max(0, (undelivered?.count ?? 0) - (undelivered?.items.length ?? 0));
   return (
     <div className="flex min-w-0 items-start gap-2">
       <CircleDashedIcon aria-hidden className="mt-0.5 size-3 shrink-0 text-muted-foreground" />
       <div className="min-w-0 flex-1 space-y-1">
         <div className="text-foreground/75">
           {isFailedThreadHoldingWork(thread) ? (
-            failedHoldingWorkLabel(count)
+            failedHoldingWorkLabel(preview.held.length)
           ) : (
             <HeldWorkHeadline items={preview.held} fallback={threadWaitingLabel(count)} />
           )}
@@ -354,10 +358,18 @@ function SidebarThreadHeldWork({ thread }: { thread: SidebarThreadSummary }) {
               />
             </li>
           ))}
+          {undelivered?.items.map((item) => (
+            <li key={item.taskId} className="flex min-w-0 items-baseline gap-1.5">
+              <span className="min-w-0 truncate text-foreground/85">{item.label}</span>
+              <span className="shrink-0 text-muted-foreground">
+                {t("Finished · waiting to continue")}
+              </span>
+            </li>
+          ))}
         </ul>
-        {preview.overflow > 0 ? (
+        {overflow > 0 ? (
           <div className="text-muted-foreground">
-            {tn(preview.overflow, "+{count} more", "+{count} more")}
+            {tn(overflow, "+{count} more", "+{count} more")}
           </div>
         ) : null}
       </div>
@@ -599,6 +611,13 @@ function SidebarThreadTooltip({
         );
       case "failed":
         return renderErrorRow(kind);
+      case "doneUnread":
+        return (
+          <div key={kind} data-hover-marker={kind} className="flex min-w-0 items-center gap-2">
+            <CircleCheckIcon aria-hidden className="size-3 shrink-0 text-success-foreground" />
+            <div className="min-w-0 truncate text-foreground/75">{t("Finished")}</div>
+          </div>
+        );
       case "runningChildren":
         return (
           <SidebarThreadRunningChildren
@@ -702,6 +721,10 @@ function SidebarThreadTooltip({
         ) : null;
       case "provider":
         return renderProviderRow(kind);
+      default: {
+        const exhaustive: never = kind;
+        return exhaustive;
+      }
     }
   };
 
@@ -855,7 +878,7 @@ type ListThreadRowProps = Omit<SidebarThreadRowProps, "sortable" | "copy">;
 // Takes the row's props rather than a render function: a closure from the
 // sidebar body is new on every sidebar render, which rebuilt the bag and
 // re-rendered every memoized row with it.
-/** A null `sortableId` makes a row that does not drag: a copy, or a Needs you row. */
+/** A null `sortableId` makes a row that does not drag: a Working shelf copy. */
 export function SortableThreadRow(
   props: ListThreadRowProps & {
     sortableId: string | null;
@@ -1011,8 +1034,6 @@ type SidebarThreadRowProps = {
   sweepAction: SidebarSweepAction | null;
   snoozeWakeLabelText: string | null;
   wokeAt: string | null;
-  /** Set on Needs you rows: when the thread started waiting on the user, in epoch ms. */
-  waitingSince?: number | null | undefined;
   currentEnvironmentId?: EnvironmentId | null | undefined;
   scratchMachineLabel?: string | null | undefined;
   isActive: boolean;
@@ -1233,6 +1254,10 @@ const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThreadRowP
       isActive: props.isActive,
       isSelected,
     });
+  // Background work rests quieter than rows that need a human, in a color solved for AA:
+  // opacity would take the row's status and meta text below it. A dragged row sits on the
+  // active surface, which that color is not solved for.
+  const titleRestsReceded = shouldRecede && status === "working" && !props.sortable?.isDragging;
   const stall = useThreadStall(thread);
   const machineNamedByIncident = useThreadMachineNamedByIncident(threadRef);
   const topStatus = resolveThreadRowStatus({
@@ -1584,9 +1609,10 @@ const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThreadRowP
 
   const rowSurfaceClassName = cn(
     "group/sidebar-row relative w-full cursor-pointer overflow-hidden rounded-md text-left outline-none select-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring",
+    // The receded color is solved for AA on every surface a resting row takes, the draft tint too.
     variantAction === "unsettle" &&
       !props.isActive &&
-      "[&:not(:hover):not(:focus-within)_*:not(.live-activity-focus_*)]:text-secondary-label",
+      "[&:not(:hover):not(:focus-within)_*:not(.live-activity-focus_*)]:text-sidebar-receded-foreground",
     props.isActive
       ? "bg-sidebar-row-active text-sidebar-foreground light:ring-1 light:ring-inset light:ring-sidebar-border/70"
       : isSelected || props.sweepAction !== null
@@ -1596,13 +1622,10 @@ const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThreadRowP
           : shouldRecede
             ? "text-sidebar-muted-foreground/75 hover:bg-sidebar-row-hover hover:text-sidebar-foreground"
             : "bg-transparent text-sidebar-foreground hover:bg-sidebar-row-hover",
-    shouldRecede &&
-      status === "working" &&
-      "opacity-70 transition-opacity hover:opacity-100 focus-within:opacity-100 motion-reduce:transition-none",
     isFileDragOver && "ring-1 ring-inset ring-primary/70",
     isFileDragOver && !props.isActive && !isSelected && "bg-sidebar-row-hover",
     props.sortable?.isDragging &&
-      "bg-sidebar bg-linear-to-b from-sidebar-row-active to-sidebar-row-active text-sidebar-foreground opacity-100 shadow-lg",
+      "bg-sidebar bg-linear-to-b from-sidebar-row-active to-sidebar-row-active text-sidebar-foreground shadow-lg",
   );
   const sortableRootProps = sortable
     ? {
@@ -1657,26 +1680,32 @@ const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThreadRowP
       className={cn(
         "min-w-0 flex-1 text-start text-sm transition-opacity motion-reduce:transition-none",
         shouldRecede ? "font-normal" : "font-medium",
-        isRegeneratingTitle
-          ? "relative truncate text-muted-foreground"
+        isRegeneratingTitle && "relative",
+        isRegeneratingTitle && !titleRestsReceded
+          ? "truncate text-muted-foreground"
           : variant !== "slim"
             ? cn(
                 "truncate",
                 shouldRecede
-                  ? "text-foreground/75 group-hover/sidebar-row:text-foreground group-focus-visible/sidebar-row:text-foreground"
+                  ? cn(
+                      titleRestsReceded ? "text-sidebar-receded-foreground" : "text-foreground/75",
+                      "group-hover/sidebar-row:text-foreground group-focus-visible/sidebar-row:text-foreground",
+                    )
                   : status === "failed" && !isUnread && !isWoke
                     ? "text-foreground/95"
                     : "text-foreground",
               )
             : cn(
                 "truncate group-focus-within/sidebar-row:text-foreground group-hover/sidebar-row:text-foreground",
-                shouldRecede
-                  ? "text-secondary-label"
-                  : props.isActive || isWoke || status === "input" || status === "request"
-                    ? "text-foreground"
-                    : isUnread
-                      ? "text-muted-foreground"
-                      : "text-secondary-label/70",
+                titleRestsReceded
+                  ? "text-sidebar-receded-foreground"
+                  : shouldRecede
+                    ? "text-secondary-label"
+                    : props.isActive || isWoke || status === "input" || status === "request"
+                      ? "text-foreground"
+                      : isUnread
+                        ? "text-muted-foreground"
+                        : "text-secondary-label/70",
               ),
       )}
       dir={textDirection(thread.title)}
@@ -2460,10 +2489,6 @@ const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThreadRowP
                         {!statusIsLive ? null : stall !== null ? (
                           <span className="font-normal">
                             <QuietSinceLabel since={stall.lastEventAt} />
-                          </span>
-                        ) : props.waitingSince != null ? (
-                          <span className="font-normal">
-                            <WaitingSinceLabel since={props.waitingSince} />
                           </span>
                         ) : status === "working" ? (
                           <span aria-hidden>

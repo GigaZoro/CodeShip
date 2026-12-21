@@ -10,6 +10,7 @@ import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import * as FileSystem from "effect/FileSystem";
 
+import { WorkspaceStatFs } from "../resourceTelemetry/HostResources.ts";
 import * as ServerConfig from "../config.ts";
 import * as ProjectionStore from "../orchestration-v2/ProjectionStore.ts";
 import * as ProjectStore from "../orchestration-v2/ProjectStore.ts";
@@ -88,6 +89,71 @@ const unmergedWorkRepo = Effect.gen(function* () {
 });
 
 it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("GitWorkflowService", (it) => {
+  it.effect.each([0, 1])(
+    "refuses a released worktree before restoring its branch after %i healthy disk checks",
+    (healthyReads) => {
+      let destinationReads = 0;
+      return Effect.gen(function* () {
+        const { cwd, root, git, driver, workflow } = yield* unmergedWorkRepo;
+        const { commitSha } = yield* driver.resolveCommit({ cwd, revision: "HEAD" });
+        const result = yield* workflow
+          .createWorktree(
+            { cwd, path: root + "/resumed", refName: "main", newRefName: "task" },
+            {
+              releasedBranch: {
+                previousHead: commitSha,
+                baseRef: "main",
+                durableRefs: ["refs/heads/main"],
+                recordedBase: { name: "main", ref: "refs/heads/main", receiptHash: "a".repeat(64) },
+              },
+            },
+          )
+          .pipe(Effect.result);
+        assert.equal((yield* git(cwd, ["branch", "--list", "task"])).stdout, "");
+        assert.equal(result._tag, "Failure");
+        if (result._tag === "Failure")
+          assert.deepInclude(result.failure, { reason: "disk_full", freeBytes: 0 });
+      }).pipe(
+        Effect.provide(layerUnmergedWork()),
+        Effect.provideService(WorkspaceStatFs, async (target) => ({
+          blocks: 2 ** 22,
+          bsize: 1024,
+          bavail: target.endsWith("resumed") && ++destinationReads > healthyReads ? 0 : 2 ** 21,
+        })),
+        Effect.scoped,
+      );
+    },
+  );
+
+  it.effect("keeps an existing released tip when disk space drops before checkout", () => {
+    let reads = 0;
+    return Effect.gen(function* () {
+      const { cwd, root, git, driver, workflow, change } = yield* unmergedWorkRepo;
+      const { commitSha: previousHead } = yield* driver.resolveCommit({ cwd, revision: "HEAD" });
+      yield* git(cwd, ["branch", "task"]);
+      yield* change("new-base");
+      const error = yield* workflow
+        .createWorktree(
+          { cwd, path: root + "/resumed", refName: "task" },
+          { releasedBranch: { previousHead, baseRef: "main", durableRefs: ["refs/heads/main"] } },
+        )
+        .pipe(Effect.flip);
+      assert.equal(error.reason, "disk_full");
+      assert.equal(
+        (yield* driver.resolveCommit({ cwd, revision: "refs/heads/task" })).commitSha,
+        previousHead,
+      );
+    }).pipe(
+      Effect.provide(layerUnmergedWork()),
+      Effect.provideService(WorkspaceStatFs, async (target) => ({
+        blocks: 2 ** 22,
+        bsize: 1024,
+        bavail: target.endsWith("resumed") && ++reads > 1 ? 0 : 2 ** 21,
+      })),
+      Effect.scoped,
+    );
+  });
+
   it.effect(
     "finishes a released branch configuration after an interruption without replacing a live base",
     () =>
@@ -462,6 +528,20 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("GitWorkflowServi
     }).pipe(Effect.provide(layerUnmergedWork()), Effect.scoped),
   );
 
+  it.effect("reads a checkout with changed files for a slot check without a remote", () =>
+    Effect.gen(function* () {
+      const fileSystem = yield* FileSystem.FileSystem;
+      const { cwd, git, change, workflow } = yield* unmergedWorkRepo;
+      yield* git(cwd, ["switch", "-c", "t3/feature"]);
+      yield* change("one");
+      yield* fileSystem.writeFileString(`${cwd}/notes.txt`, "draft");
+
+      const work = yield* workflow.unmergedWork({ cwd, remoteDefault: {} });
+
+      assert.deepInclude(work, { refName: "t3/feature", changedFileCount: 1 });
+    }).pipe(Effect.provide(layerUnmergedWork()), Effect.scoped),
+  );
+
   it.effect("counts a commit the remote default branch no longer holds after it was rewound", () =>
     Effect.gen(function* () {
       const { root, cwd, git, change, workflow } = yield* unmergedWorkRepo;
@@ -612,6 +692,7 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("GitWorkflowServi
         );
         assert.deepEqual(created, ["rebased", "archived", "forgotten", "moved"]);
         assert.include(refused.message, "another worktree");
+        assert.propertyVal(refused, "reason", "branch_checked_out_in_worktree");
       }).pipe(
         Effect.provide(
           GitWorkflowService.layer.pipe(
@@ -619,8 +700,9 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("GitWorkflowServi
             Layer.provide(VcsDriverRegistry.layer),
             Layer.provide(
               Layer.mock(GitManager.GitManager)({
-                createWorktree: (input) =>
-                  Effect.sync(() => {
+                createWorktree: (input, options) =>
+                  Effect.gen(function* () {
+                    if (options?.prepareBranch) yield* options.prepareBranch;
                     created.push(input.refName);
                     return { worktree: { path: input.path ?? "", refName: input.refName } };
                   }),

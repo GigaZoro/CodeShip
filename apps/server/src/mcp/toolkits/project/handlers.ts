@@ -24,10 +24,8 @@ import {
 import type { ServerProvider } from "@t3tools/contracts/server";
 import { T3_PROJECT_FILE_NAME } from "@t3tools/contracts/t3ProjectFile";
 import type { TaskFolderError } from "@t3tools/contracts/workspaceFolders";
-import * as Digest from "effect/crypto/Digest";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
-import * as Hex from "effect/encoding/Hex";
 import * as FileSystem from "effect/FileSystem";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
@@ -95,6 +93,7 @@ import {
   newCommandId,
   readCaller,
   resolveProjectId,
+  scopedRequestKey,
   unavailable,
 } from "../../threadAccess.ts";
 import { type LaunchWorkspaceStrategy, ProjectToolkit } from "./tools.ts";
@@ -272,18 +271,6 @@ const withWorktreeBase = Effect.fn("mcp.withWorktreeBase")(function* <R>(
   };
 });
 
-/** A fixed-length id, so a long key fits in the scratch folder name derived from it. */
-const launchCommandId = Effect.fn("mcp.launchCommandId")(function* (
-  namespace: string,
-  key: string,
-) {
-  const crypto = yield* Digest.Digest;
-  // @effect-diagnostics-next-line globalJsonInEffect:off - a JSON pair keeps the caller apart from the key.
-  const bytes = new TextEncoder().encode(JSON.stringify([namespace, key]));
-  const digest = yield* crypto.digest(Digest.sha256, bytes).pipe(Effect.mapError(unavailable));
-  return CommandId.make(`mcp:launch:${Hex.encode(digest)}`);
-});
-
 const checkKeyedLaunchTarget = Effect.fn("mcp.checkKeyedLaunchTarget")(function* (
   caller: Caller,
   limits: CallerLimits,
@@ -398,6 +385,7 @@ const placeLaunch = Effect.fn("mcp.placeLaunch")(function* (input: {
         projects,
         readRepositoryIdentity,
         repoCapTuner,
+        repoCap: Option.getOrUndefined(repoCapTuner)?.capFor,
         worktreeCapacity,
       }),
     peerLinks: peerLinks.value,
@@ -905,6 +893,16 @@ export const layer = McpToolAccess.toLayer(ProjectToolkit, {
             message: "A required worktree commit must be the worktree base of a linked delegation.",
           });
         }
+        if (
+          input.reviewHead !== undefined &&
+          (requiredCommit !== input.reviewHead || input.outputSchema === undefined)
+        ) {
+          return yield* new OrchestratorMcpFailure({
+            code: "invalid_request",
+            message:
+              "A review head must be the required worktree commit of a launch that asks for output.",
+          });
+        }
         const strategy =
           delegatedFrom !== undefined && base?.type === "worktree"
             ? {
@@ -1155,7 +1153,14 @@ export const layer = McpToolAccess.toLayer(ProjectToolkit, {
                 createdBy: "agent",
                 creationSource: "mcp",
                 ...(linkOrigin === undefined ? {} : { linkOrigin }),
-                ...(delegatedFrom === undefined ? {} : { delegatedFrom }),
+                ...(delegatedFrom === undefined
+                  ? {}
+                  : {
+                      delegatedFrom:
+                        input.reviewHead === undefined
+                          ? delegatedFrom
+                          : { ...delegatedFrom, reviewHead: input.reviewHead },
+                    }),
                 ...(caller === undefined || delegatedFrom !== undefined
                   ? {}
                   : { launchedFrom: { threadId: caller.id } }),
@@ -1217,6 +1222,7 @@ export const layer = McpToolAccess.toLayer(ProjectToolkit, {
                 ),
                 projections: yield* Effect.serviceOption(ProjectionStore.ProjectionStoreV2),
                 projectId,
+                ...(strategy?.type === "worktree" ? { createsWorktree: true } : {}),
                 ...(workspaceStrategy?.type === "existing_worktree"
                   ? { checkoutPath: workspaceStrategy.worktreePath }
                   : {}),
@@ -1250,7 +1256,7 @@ export const layer = McpToolAccess.toLayer(ProjectToolkit, {
         const commandId =
           input.clientRequestId === undefined
             ? yield* newCommandId()
-            : yield* launchCommandId(scope.requestNamespace, input.clientRequestId);
+            : CommandId.make(`mcp:launch:${yield* scopedRequestKey(scope, input.clientRequestId)}`);
         // Only the link's own session can preassign the thread, never a thread it launched.
         const delegatedFrom =
           scope.thread === undefined && linkOrigin !== undefined ? input.delegatedFrom : undefined;

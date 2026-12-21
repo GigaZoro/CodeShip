@@ -57,7 +57,8 @@ revocation and ceilings hold, not what a full-scope session can do once issued.
 6. **Credential exposure.** Tokens or secrets reaching logs, traces, telemetry,
    the relay, socket URLs (outside short-lived tickets), the access read model,
    or error messages. A token sent to an address that has not answered as the
-   expected environment, or a token paired over HTTPS sent over plain HTTP.
+   expected environment, or a token paired over HTTPS sent over plain HTTP
+   outside the tailnet.
 7. **Impersonation and egress.** Another process or the relay impersonating an
    environment; endpoint discovery, previews, or webhooks used to reach
    arbitrary hosts (SSRF).

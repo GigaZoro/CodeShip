@@ -11,11 +11,13 @@ import * as Exit from "effect/Exit";
 import * as FileSystem from "effect/FileSystem";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
+import * as ChildProcess from "effect/process/ChildProcess";
 
 import type { ShellEnvironmentPatch } from "@t3tools/contracts/resourceTelemetry";
 import * as HostProcess from "./HostProcess.ts";
 import * as Context from "effect/Context";
 import { routineSpan } from "./observability.ts";
+import { windowsSystem32Path } from "./windowsSystem.ts";
 const SHELL_ENV_NAME_PATTERN = /^[A-Z0-9_]+$/;
 const WINDOWS_PATH_DELIMITER = ";";
 const POSIX_PATH_DELIMITER = ":";
@@ -57,7 +59,7 @@ export type CommandAvailabilityChecker = (
   options?: CommandAvailabilityOptions,
 ) => Effect.Effect<boolean, never, FileSystem.FileSystem | Path.Path>;
 
-const WINDOWS_SHELL_META_CHARS = /([()\][%!^"`<>&|;, *?])/g;
+const WINDOWS_SHELL_META_CHARS = /([()\][!^"`<>&|;, *?])/g;
 
 // Escape dynamic arguments for both cmd.exe and the target's CommandLineToArgvW parsing.
 function escapeWindowsShellArg(arg: string): string {
@@ -71,7 +73,22 @@ function escapeWindowsShellArg(arg: string): string {
 export interface ResolvedSpawnCommand {
   readonly command: string;
   readonly args: ReadonlyArray<string>;
-  readonly shell: boolean;
+  readonly batchEnv?: { readonly T3CODE_BATCH: string };
+}
+
+/** Preserve each caller's choice of inherited or isolated environment when adding a batch launcher. */
+export function makeResolvedCommand(
+  launch: ResolvedSpawnCommand,
+  options: ChildProcess.CommandOptions = {},
+) {
+  return ChildProcess.make(launch.command, launch.args, {
+    shell: false,
+    ...options,
+    ...(launch.batchEnv && {
+      env: { ...options.env, ...launch.batchEnv },
+      extendEnv: options.env === undefined || options.extendEnv === true,
+    }),
+  });
 }
 
 export type SpawnExecutableResolver = (
@@ -1202,7 +1219,7 @@ const resolveMacosGit = Effect.fnUntraced(function* (
 ) {
   const locateXcodeGit = yield* XcodeGitLocation;
   const cache = yield* CommandResolutionCache;
-  const nowNanos = yield* Clock.currentTimeNanos;
+  const nowNanos = yield* Clock.monotonicTimeNanos;
   const services = yield* Effect.context();
   const explicitWorkingDirectory = services.mapUnsafe.has(HostProcess.WorkingDirectory.key)
     ? (services.mapUnsafe.get(HostProcess.WorkingDirectory.key) as string)
@@ -1322,7 +1339,7 @@ export const resolveSpawnCommand = Effect.fnUntraced(function* (
   const platform = yield* HostProcess.Platform;
   const isMacosGit = platform === "darwin" && command === "git";
   if (platform !== "win32" && !isMacosGit) {
-    return { command, args: [...args], shell: false };
+    return { command, args: [...args] };
   }
 
   const hostEnvironment = yield* HostProcess.Environment;
@@ -1337,7 +1354,6 @@ export const resolveSpawnCommand = Effect.fnUntraced(function* (
     return {
       command: yield* resolveMacosGit(env, resolveExecutable, options.cwd),
       args: [...args],
-      shell: false,
     };
   }
   // Cache successful PATH lookups. Explicit paths and misses stay uncached so
@@ -1354,7 +1370,7 @@ export const resolveSpawnCommand = Effect.fnUntraced(function* (
     options.cwd ?? "",
     command,
   ].join(COMMAND_RESOLUTION_CACHE_KEY_SEPARATOR);
-  const nowNanos = yield* Clock.currentTimeNanos;
+  const nowNanos = yield* Clock.monotonicTimeNanos;
   const cached = explicitPath ? undefined : cache.get(cacheKey);
   let resolvedExecutable: string | null;
   if (cached !== undefined && cached.expiresAtNanos > nowNanos) {
@@ -1371,18 +1387,20 @@ export const resolveSpawnCommand = Effect.fnUntraced(function* (
   const resolvedCommand = resolvedExecutable ?? command;
   const extension = NodePath.win32.extname(resolvedCommand).toLowerCase();
   if (extension !== ".cmd" && extension !== ".bat") {
-    return { command: resolvedCommand, args: [...args], shell: false };
+    return { command: resolvedCommand, args: [...args] };
   }
   const shimExecutable = options.bypassNpmShim ? npmShimExecutable(resolvedCommand) : undefined;
   if (shimExecutable !== undefined) {
-    return { command: shimExecutable, args: [...args], shell: false };
+    return { command: shimExecutable, args: [...args] };
   }
 
-  // Build the escaped command line without separate args to avoid Node DEP0190 with shell:true.
+  // cmd expands %NAME% even in quotes, but only once. Clear the variable after expansion
+  // so the batch file and its descendants do not inherit a copy of the arguments.
+  const comSpec = Object.keys(env).find((key) => key.toUpperCase() === "COMSPEC");
   return {
-    command: [resolvedCommand, ...args].map(escapeWindowsShellArg).join(" "),
-    args: [],
-    shell: true,
+    command: (comSpec && env[comSpec]) || windowsSystem32Path(env, "cmd.exe"),
+    args: ["/d", "/v:off", "/c", "set", "T3CODE_BATCH=&", "%T3CODE_BATCH%"],
+    batchEnv: { T3CODE_BATCH: [resolvedCommand, ...args].map(escapeWindowsShellArg).join(" ") },
   };
 });
 

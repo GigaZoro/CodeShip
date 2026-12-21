@@ -5,14 +5,13 @@ const fs = require("node:fs");
 const path = require("node:path");
 const { pathToFileURL } = require("node:url");
 const {
-  land,
   overlappingWorktrees,
-  main,
-  pushChecked,
   testing: { rebaseOnto, withPrivateCheckout },
 } = require("./landing-turn.cjs");
+const { land, main, pushChecked } = require("./landing-turn.api.testkit.cjs");
 const { setup } = require("./landing-turn.repo.testkit.cjs");
 const { watchPushRecord } = require("./landing-turn.records.testkit.cjs");
+const { GIT_OUTPUT_MAX_BYTES } = require("./git-history.cjs");
 
 test("a push of a commit checked elsewhere lands that commit while its record shows the push, and stops when its checkout left it", async (t) => {
   const { root, origin, git, clone, commit } = setup();
@@ -325,15 +324,23 @@ test("a partial clone fetches the file versions its rebase merges before the reb
     git(seed, "push", "-q", "origin", "HEAD:main");
     git(lander, "fetch", "-q", "origin", "main");
     const base = git(lander, "rev-parse", "origin/main");
+    const tip = git(lander, "rev-parse", "HEAD");
+    const steps = [];
+    const progress = (step) => {
+      const present = spawnSync("git", ["-C", lander, "cat-file", "-e", `${base}:shared.txt`]);
+      steps.push({ step, head: git(lander, "rev-parse", "HEAD"), fetched: present.status === 0 });
+    };
 
     // A fetch from inside the rebase fails outright, as origin's refusal of a just-merged blob did.
     process.env.GIT_NO_LAZY_FETCH = "1";
     try {
-      await rebaseOnto(lander, base, { remote: pathToFileURL(origin).href });
+      await rebaseOnto(lander, base, { remote: pathToFileURL(origin).href, progress });
     } finally {
       delete process.env.GIT_NO_LAZY_FETCH;
     }
 
+    // AB#13452: a turn's 30-minute step limit times a slow prefetch apart from the rebase after it.
+    assert.deepEqual(steps, [{ step: "rebase", head: tip, fetched: true }]);
     assert.equal(git(lander, "rev-parse", "HEAD~5"), base);
     const lines = (file) => {
       const text = fs.readFileSync(path.join(lander, file), "utf8").split("\n");
@@ -343,6 +350,91 @@ test("a partial clone fetches the file versions its rebase merges before the reb
     assert.deepEqual(lines("reverted.txt"), ["reverted.txt line 0", "reverted.txt line 5", "main"]);
     assert.deepEqual(lines("renamed.txt"), ["topic", "moved.txt line 5", "main"]);
     assert.equal(fs.existsSync(path.join(lander, "moved.txt")), false);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("a partial clone's rebase that merges main's changes into every pick lands without a refused fetch", async () => {
+  const { root, origin, git } = setup();
+  try {
+    git(origin, "config", "uploadpack.allowFilter", "true");
+    const seed = path.join(root, "seed");
+    // Enough merged blobs per pick that one shares an object folder whose listing git before 2.98 cached before the
+    // pick wrote it. Git 2.98 and later pass without the prefetch, whose completeness the test above guards.
+    const files = Array.from({ length: 40 }, (_, index) => `notes-${index}.md`);
+    const commit = (dir, line, message) => {
+      for (const file of files) {
+        const target = path.join(dir, file);
+        const lines = fs.existsSync(target)
+          ? fs.readFileSync(target, "utf8").split("\n")
+          : Array.from({ length: 12 }, (_, at) => `${file} line ${at}`);
+        if (line !== null) lines[line] = message;
+        fs.writeFileSync(target, lines.join("\n"));
+      }
+      // A file of its own, so the rebase finds no commit of main with the same files to diff against before it picks.
+      fs.writeFileSync(path.join(dir, `${message}.txt`), message);
+      git(dir, "add", ".");
+      git(dir, "commit", "-qm", message);
+    };
+    commit(seed, null, "notes");
+    git(seed, "push", "-q", "origin", "HEAD:main");
+    for (let pick = 0; pick < 6; pick++) commit(seed, pick, `topic ${pick}`);
+    git(seed, "push", "-q", "origin", "HEAD:topic");
+    const lander = path.join(root, "lander");
+    const url = pathToFileURL(origin).href;
+    git(root, "clone", "-q", "--filter=blob:none", "--branch", "topic", url, lander);
+    git(seed, "reset", "-q", "--hard", "origin/main");
+    commit(seed, 10, "main 10");
+    commit(seed, 11, "main 11");
+    git(seed, "push", "-q", "origin", "HEAD:main");
+    git(lander, "fetch", "-q", "origin", "main");
+    const base = git(lander, "rev-parse", "origin/main");
+
+    // Lazy fetches stay on: origin refuses one that names a merged version, and git then fails for the others it names.
+    await rebaseOnto(lander, base, { remote: url });
+
+    assert.equal(git(lander, "rev-parse", "HEAD~6"), base);
+    const merged = fs.readFileSync(path.join(lander, "notes-0.md"), "utf8").split("\n");
+    assert.deepEqual(
+      [merged[0], merged[5], merged[10], merged[11]],
+      ["topic 0", "topic 5", "main 10", "main 11"],
+    );
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("landing lists a saved commit once with or without its checkout", () => {
+  const { root, git, clone, commit } = setup();
+  try {
+    const mine = clone("mine");
+    const base = git(mine, "rev-parse", "origin/main");
+    const dir = path.join(root, "saved");
+    git(mine, "worktree", "add", "-q", "-b", "saved", dir, base);
+    commit(dir, "saved-only.txt");
+    commit(dir, "shared.txt");
+    commit(mine, "shared.txt");
+    const head = git(dir, "rev-parse", "HEAD");
+    const ref = `refs/archive/t3-saved/${"a".repeat(64)}/${head}`;
+    git(mine, "update-ref", ref, head);
+    execFileSync("git", ["-C", mine, "update-ref", "--stdin"], {
+      input: Array.from(
+        { length: 257 },
+        (_, index) =>
+          `create refs/archive/t3-saved/${String(index).padStart(64, "0")}/${base} ${base}\n`,
+      ).join(""),
+      maxBuffer: GIT_OUTPUT_MAX_BYTES,
+    });
+    const read = () => overlappingWorktrees({ cwd: mine, base });
+    assert.equal(read().length, 1);
+    git(mine, "worktree", "remove", dir);
+    assert.deepEqual(
+      read().map(({ files }) => files),
+      [["shared.txt"]],
+    );
+    git(mine, "update-ref", "-d", ref);
+    assert.deepEqual(read(), []);
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }
@@ -432,4 +524,75 @@ test("a watched landing links its receipt to the command without promoting a reb
       ["landing:" + command, "required_operation_failed"],
     ],
   );
+});
+
+function isolatedGateQueue(t) {
+  const home = fs.mkdtempSync(process.env.T3CODE_HOME + "-outbox-");
+  const old = process.env.T3CODE_HOME;
+  process.env.T3CODE_HOME = home;
+  t.after(() => {
+    process.env.T3CODE_HOME = old;
+    fs.rmSync(home, { recursive: true, force: true });
+  });
+  const errors = [];
+  t.mock.method(process.stderr, "write", (text) => errors.push(text) > 0);
+  return { folder: path.join(home, "userdata", "gate-reports"), errors };
+}
+
+test("a missing CLI leaves the original gate report for the server without rerunning the gate", (t) => {
+  const { reportRequiredOutcome } = require("./required-operation.cjs");
+  const { folder, errors } = isolatedGateQueue(t);
+  let sent;
+  reportRequiredOutcome("pre_push", 7, (_cmd, _args, options) => {
+    sent = options.input;
+    return {
+      status: null,
+      error: Object.assign(new Error("private diagnostic"), { code: "ENOENT" }),
+    };
+  });
+  assert.equal(fs.existsSync(folder), true);
+  const reports = fs.readdirSync(folder);
+  assert.equal(reports.length, 1);
+  assert.equal(fs.readFileSync(path.join(folder, reports[0]), "utf8"), sent);
+  assert.equal(JSON.parse(sent).code, "exit_7");
+  assert.doesNotMatch(errors.join(""), /private diagnostic/);
+});
+
+test("a full gate queue preserves all pending reports and emits one local health marker", (t) => {
+  const { reportRequiredOutcome } = require("./required-operation.cjs");
+  const { folder, errors } = isolatedGateQueue(t);
+  fs.mkdirSync(folder, { recursive: true });
+  for (let index = 0; index < 256; index++)
+    fs.writeFileSync(path.join(folder, index + ".json"), String(index));
+  const attempts = [];
+  const send = (_cmd, _args, options) => {
+    attempts.push(JSON.parse(options.input).code);
+    throw new Error("private diagnostic");
+  };
+  reportRequiredOutcome("pre_push", 7, send);
+  reportRequiredOutcome("landing", 143, send);
+  assert.deepEqual(attempts, ["exit_7", "exit_143"]);
+  assert.equal(fs.readdirSync(folder).length, 257);
+  assert.equal(fs.statSync(path.join(folder, "overflow")).size, 0);
+  for (let index = 0; index < 256; index++)
+    assert.equal(fs.readFileSync(path.join(folder, index + ".json"), "utf8"), String(index));
+  assert.doesNotMatch(errors.join(""), /private diagnostic/);
+});
+
+test("gate delivery can use an installed shim outside PATH and keeps the report until acknowledged", (t) => {
+  const { reportRequiredOutcome } = require("./required-operation.cjs");
+  const { folder } = isolatedGateQueue(t);
+  const shim = path.join(process.env.T3CODE_HOME, "with spaces", "t3.cmd");
+  process.env.T3CODE_CLI_PATH = shim;
+  t.after(() => {
+    delete process.env.T3CODE_CLI_PATH;
+  });
+  let attempted;
+  reportRequiredOutcome("pre_push", 1, (file, args, options) => {
+    attempted = { file, args, options };
+    return { status: 0 };
+  });
+  assert.equal(attempted.options.env?.T3_GATE_CLI ?? attempted.file, shim);
+  assert.equal(attempted.args.join(" ").includes(shim), false);
+  assert.equal(fs.readFileSync(path.join(folder, "0.json"), "utf8"), attempted.options.input);
 });

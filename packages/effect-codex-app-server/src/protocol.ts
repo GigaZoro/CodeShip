@@ -256,6 +256,27 @@ export const makeCodexAppServerPatchedProtocol = Effect.fn("makeCodexAppServerPa
         Effect.andThen(Ref.set(pending, new Map())),
       );
 
+    const closeTransport = Effect.fnUntraced(function* (error: CodexError.CodexAppServerError) {
+      yield* Ref.set(terminationFailure, Option.some(error));
+      yield* failAllPending(error);
+      yield* Queue.end(outgoing);
+      yield* Deferred.succeed(terminationSignal, undefined);
+    });
+
+    // Closing the scope interrupts the reader before it can see the process end, so callers
+    // still waiting on a reply would otherwise hang. The reader may also be cut off while it
+    // classifies a termination, so this keys off the recorded failure, not the handled flag.
+    yield* Scope.addFinalizer(
+      protocolScope,
+      Effect.gen(function* () {
+        yield* Ref.set(terminationHandled, true);
+        const failure = yield* Ref.get(terminationFailure);
+        yield* closeTransport(
+          Option.getOrElse(failure, () => new CodexError.CodexAppServerTransportClosedError()),
+        );
+      }),
+    );
+
     const handleTermination = (classify: () => Effect.Effect<CodexError.CodexAppServerError>) =>
       Ref.modify(terminationHandled, (handled) => {
         if (handled) {
@@ -264,10 +285,7 @@ export const makeCodexAppServerPatchedProtocol = Effect.fn("makeCodexAppServerPa
         return [
           Effect.gen(function* () {
             const error = yield* classify();
-            yield* Ref.set(terminationFailure, Option.some(error));
-            yield* failAllPending(error);
-            yield* Queue.end(outgoing);
-            yield* Deferred.succeed(terminationSignal, undefined);
+            yield* closeTransport(error);
             yield* Scope.close(requestHandlerScope, Exit.void).pipe(
               Effect.forkIn(protocolScope, { startImmediately: true }),
               Effect.asVoid,
@@ -337,6 +355,8 @@ export const makeCodexAppServerPatchedProtocol = Effect.fn("makeCodexAppServerPa
         return next;
       });
 
+    // Closing the scope between taking a request out of the map and answering it would leave
+    // its caller waiting forever, since the close finalizer only fails requests still mapped.
     const resolvePending = (
       requestId: string,
       handler: (pendingRequest: CodexAppServerPendingRequest) => Effect.Effect<void>,
@@ -349,7 +369,7 @@ export const makeCodexAppServerPatchedProtocol = Effect.fn("makeCodexAppServerPa
         const next = new Map(current);
         next.delete(requestId);
         return [handler(pendingRequest), next] as const;
-      }).pipe(Effect.flatten);
+      }).pipe(Effect.flatten, Effect.uninterruptible);
 
     const respond = (requestId: string | number, result: unknown) =>
       offerOutgoing(toProtocolMessage(requestId, { result }));

@@ -1,6 +1,7 @@
 import { OrchestratorMcpEnvironmentTarget } from "@t3tools/contracts/baseSchemas";
 import { OrchestrationV2StopWorkflowInput } from "@t3tools/contracts/orchestrationV2";
 import {
+  ORCHESTRATOR_MCP_COMMAND_LABEL_MAX_LENGTH,
   OrchestratorMcpAskUserInput,
   OrchestratorMcpAskUserResult,
   OrchestratorMcpCapabilitiesInput,
@@ -185,7 +186,8 @@ const WorkflowStopTool = Tool.make("t3_workflow_stop", {
 
 const CommandRunTool = Tool.make("t3_command_run", {
   description:
-    "Run a shell command that ends (tests, build, install, deploy) apart from you. The shell is bash or zsh on macOS and Linux (/bin/sh when the user's shell is neither), so `&&` and `||` work. On Windows it is Windows PowerShell 5.1, which has no `&&` or `||` and loses every `\"` inside an argument it passes to a program, `bash -c` included. For POSIX syntax pass `shell: \"bash\"`: the command runs unchanged in bash on any OS, on Windows in Git Bash, which reads `C:/` paths and finds node. In PowerShell, chain steps with `; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }` between them. There a `bash` or `sh` runs Git Bash and WSL's bash runs through `wsl`, but a program the command starts that runs `bash` itself can still get WSL's, so give it Git Bash's full path. Only in Full access and the default mode; otherwise use your shell. It keeps running through a restart. Its end wakes you with the exit code and the last output. Not for dev servers or watchers. `task_cancel` stops it.",
+    `Label limit ${ORCHESTRATOR_MCP_COMMAND_LABEL_MAX_LENGTH} characters. ` +
+    'Run finite commands in Full access and default mode. Survives restarts, sends exit code and tail. Stop via task_cancel. Never run dev servers or watchers here. Runs bash or zsh on macOS and Linux, else /bin/sh. Windows PowerShell 5.1 on Windows (no `&&` or `||`, strips inner quotes). For POSIX (grep, status=$?) set `shell: "bash"` (Git Bash, C:/ paths). Chain PowerShell with `; if ($LASTEXITCODE) { exit $LASTEXITCODE }`. There a `bash` or `sh` runs Git Bash, WSL through `wsl`. Child apps need Git Bash’s full path.',
   parameters: OrchestratorMcpRunCommandInput,
   success: OrchestratorMcpRunCommandResult,
   failure: OrchestratorMcpFailure,
@@ -213,7 +215,7 @@ const CommandReceiptsTool = Tool.make("t3_command_receipts", {
 
 const ReviewRecordsTool = Tool.make("t3_review_records", {
   description:
-    "List verdicts T3.CodeShip recorded for `delegate_task` reviews with an explicit `reviewTarget` or a pinned reviewer worktree. Filter newest first by `branch` and/or `head`: commit, base, tree, reviewer model and verdict.",
+    "List pinned reviews by `branch` and/or `head`, newest first. Each includes the commit, base, tree and either a reviewer and verdict or an `unrecorded` reason. A null verdict needs a fresh review.",
   parameters: OrchestratorMcpReviewRecordsInput,
   success: OrchestratorMcpReviewRecordsResult,
   failure: OrchestratorMcpFailure,
@@ -308,7 +310,7 @@ const ClaimScheduledTaskOccurrenceTool = Tool.make("t3_claim_scheduled_task_occu
 
 const FleetPauseTool = Tool.make("t3_fleet_pause", {
   description:
-    "Pause every scheduled task on the named linked machines (this one too) and keep the pause until each machine confirms it, even if one is offline: it applies the pause when it returns, before it starts due tasks. `pause` takes `environmentIds` and the machines left running in `exemptEnvironmentIds`; `resume` ends it; `status` reports each machine as pending, verified or exempt. A machine is verified only when its own scheduler, read back, has no task on.",
+    "Pause every scheduled task on the named linked machines (this one too) and keep the pause until each machine confirms it, even if one is offline: it applies the pause when it returns, before it starts due tasks. `pause` takes `environmentIds` and the machines left running in `exemptEnvironmentIds`; `resume` ends it; `status` reports each machine as pending, verified or exempt. A machine is verified only when its own scheduler reports it holds the pause.",
   parameters: OrchestratorMcpFleetPauseInput,
   success: OrchestratorMcpFleetPauseResult,
   failure: OrchestratorMcpFailure,
@@ -337,7 +339,7 @@ const FleetPausesTool = Tool.make("t3_fleet_pauses", {
 
 const FleetPauseHoldTool = Tool.make("t3_fleet_pause_hold", {
   description:
-    "For a linked machine: hold or release one fleet pause on this machine's scheduler, and report how many tasks are still on.",
+    "For a linked machine: hold or release one fleet pause on this machine's scheduler, and report how many tasks can still start.",
   parameters: OrchestratorMcpFleetPauseHoldInput,
   success: OrchestratorMcpFleetPauseHoldResult,
   failure: OrchestratorMcpFailure,
@@ -531,7 +533,7 @@ const ThreadInterruptTool = Tool.make("t3_thread_interrupt", {
 
 const EnvironmentLinksTool = Tool.make("t3_environment_links", {
   description:
-    "List linked environments (the user's other machines) and whether each answers now. Pass one's `environmentId` to a tool to act there; `delegate_task` takes `target.environmentId`. Expired: link it again with `t3_environment_link`.",
+    "List linked machines and reachability. Pass `environmentId` (`target.environmentId` for delegate_task). For remote commands, find the checkout's `threadId` with t3_thread_list, then call terminal_write with both IDs. Renew expired links with t3_environment_link.",
   success: OrchestratorMcpEnvironmentLinksResult,
   failure: OrchestratorMcpFailure,
   failureMode: "return",

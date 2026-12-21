@@ -19,8 +19,10 @@ links pointing back at that release, so Macs stay on the build they have instead
 update check. Only one macOS build runs at a time; a newer release's waiting build replaces an
 older one's. On starting, the waiting build uses recent runner assignments to choose a
 standard hosted ARM64 image for `Build`/`Verify` and an Intel-first macOS image for `Sign`.
-If the preceding build got no runner, it rotates that role to the next image
-even when a newer release supersedes the preceding tag before recovery can retry it.
+If an ARM64 job got no runner, automatic selection prefers another image that recently served a
+job, then one with no recorded miss, then the one that missed longest ago. Each image's latest
+result counts, so a failed assignment for `Verify` overrides an earlier assignment for `Build`
+on the same image. This history carries across release tags.
 
 The release is marked latest in the fork's own repository, with the updater manifests, so
 desktop apps built by that workflow offer each new release through the update button. The server,
@@ -50,11 +52,22 @@ or dispatches a replacement from the published tag. This works even when GitHub 
 standard hosted ARM64 images (`macos-26`, `macos-15`, or `xcode-27`), while `Sign` runs no
 packaged code and uses standard hosted Intel macOS images first (`macos-26-intel` or
 `macos-15-intel`, falling back to the ARM64 pools if both Intel pools miss), keeping signing off
-the congested ARM64 pool. When GitHub gives a job no runner, recovery records the failed label and
-rotates that role to the ARM64 image whose newest outcome in recent runs is a served job, else to one not seen missing, else to the one that missed longest ago. A replacement run checks earlier runs of the same release
+the congested ARM64 pool. On a fresh build with an Intel signer, the ARM64 job keeps its runner
+for the launch check. A Linux job watches the current attempt for the successful stage upload
+and lets the isolated signer start. The ARM64 job waits for signing to succeed, downloads the
+signed DMG and launches it. Attachment requires a successful launch check. Resumed builds and
+ARM64 signing use a separate verification job.
+
+When GitHub gives a job no runner, recovery records the failed label. If no Mac work started
+and the run still holds the verified publisher's JS bundle, the retry workflow restarts the
+Linux runner selection job and its dependents after the failed run ends. This keeps the original
+preflight and bundle. Selection considers the run's previous attempts before older releases.
+An explicit build image applies to the first attempt. Recovery can switch images after a miss.
+
+A replacement run checks earlier runs of the same release
 tag and commit and resumes from the furthest verified completed stage (`Sign` from
-`desktop-stage-mac-arm64`, or `Verify` from `desktop-mac-arm64`) while keeping `Build`, `Sign`, and
-`Verify` as separate jobs so signing secrets stay isolated from build scripts and packaged code. For
+`desktop-stage-mac-arm64`, or `Verify` from `desktop-mac-arm64`). A failed launch rules out
+reusing that signed app. Signing secrets stay isolated from build scripts and packaged code. For
 older tags without stage resume, recovery hands off to the retry workflow to retry a blocked `Sign`
 or `Verify` job once before switching images. Scheduled catch-up covers missed handoffs. The
 recovery job stays red for that attempt even when it queues a replacement. Recovery continues up to
@@ -170,7 +183,7 @@ The text report ranks the ten files involved in the most failed rebases for the 
 - `installs`: `ran` and `skipped` dependency installs in the landing's checks, and `skipRate` (null when none). A reused checkout skips an install whose inputs are unchanged.
 - `testCache`: `hits` (test groups `check:changed` replayed from its cache) and `misses` (groups it ran), and `hitRate` (null when it reported none).
 - `remote`: `ran` (runs offloaded to the landing host), `refused` (runs refused because its probe failed), `share` (`ran / (ran + refused)`, null when neither), and `byReason`, the refusals counted by `remoteFallback`.
-- `phases`: for `waitForTurn`, `preWaitCheck`, `underTurnCheck`, `windowsCheck`, `leaseHold`, `localSlotWait`, `checkSlotWait`, `rebase`, `preWaitWindowsCheck`, `remoteProbe` and `remoteLand`, the `count` of runs that had the phase and its nearest-rank `p50Ms` and `p90Ms` (null when none had it). `leaseHold` is the time a lander holds main's turn. `localSlotWait` and `checkSlotWait` count schema-2 records only, since schema 1 wrote them only when a lander waited. The phases overlap: `checkSlotWait` is inside `preWaitCheck` and `underTurnCheck`, `preWaitWindowsCheck` is the wait left after the local check, and `leaseHold` holds `underTurnCheck`, `windowsCheck` and `push`.
+- `phases`: for `waitForTurn`, `preWaitCheck`, `underTurnCheck`, `windowsCheck`, `leaseHold`, `localSlotWait`, `checkSlotWait`, `testCachePublish`, `rebase`, `preWaitWindowsCheck`, `remoteProbe` and `remoteLand`, the `count` of runs that had the phase and its nearest-rank `p50Ms` and `p90Ms` (null when none had it). `leaseHold` is the time a lander holds main's turn. `testCachePublish` is the time `check:changed` spent publishing passed test groups to its shared cache, while its tests ran and after them, including the input checks before each publish. `localSlotWait` and `checkSlotWait` count schema-2 records only, since schema 1 wrote them only when a lander waited. The phases overlap: `checkSlotWait` and `testCachePublish` are inside `preWaitCheck` and `underTurnCheck`, `preWaitWindowsCheck` is the wait left after the local check, and `leaseHold` holds `underTurnCheck`, `windowsCheck` and `push`.
 
 ### Landing CPU priority
 
@@ -192,13 +205,41 @@ Check `orchestrator_capabilities` under `capacity.parkedImplementationSlots` for
 
 The next successful capacity probe replaces the cached counts. If returning work puts the repository over its limit, the server logs `repo-capacity.peer-return-overshoot` with the active count, limit and excess. Existing work continues and ordinary new starts wait for space.
 
-Servers start in shadow mode. Each admission compares the legacy repository cap with two gates and records both decisions as one dated line in `repo-admission-decisions.ndjson` in the server's logs directory, with the memory and check slots the machine had then. Copy it and its numbered rotations to read the comparison; keep the storage cleanup of rotated logs off, or at least 14 days, while collecting it. The machine gate counts occupied implementation seats across local repositories, including starts in progress. Its default limit is the smaller of one seat per two available CPU cores and one seat per 4 GiB of total RAM after reserving 4 GiB. Both counts round down to whole seats. Set `T3CODE_MACHINE_IMPLEMENTATION_SLOTS` to a nonnegative integer on the server to override it, including zero to stop autonomous starts. Restart the server to apply the setting. MemoryAdmission continues checking live pressure.
+Servers start in shadow mode. Both modes enforce the local machine budget across repositories, including starts in progress.
+Shadow mode also applies the fleet repository cap to ordinary writers. Enforce mode uses the health of main instead.
+The server records the gate it reached, memory and free check slots in `repo-admission-decisions.ndjson`. A full machine needs no peer probe.
+Copy the journal and its numbered rotations to compare the decisions. Keep rotated logs for at least 14 days while collecting them.
+
+The machine gate counts occupied implementation seats. Its default limit is the smaller of one seat per two available CPU cores and one seat per 4 GiB of total RAM after reserving 4 GiB. Both counts round down to whole seats. Set `T3CODE_MACHINE_IMPLEMENTATION_SLOTS` to a nonnegative integer on the server to override it, including zero to stop autonomous starts. Restart the server to apply the setting. MemoryAdmission continues checking live pressure.
 
 Seats count implementation threads only. Plan, review, research, design and brainstorm threads hold none and live memory is their gate, so a parent waiting on its own reviewer keeps its one seat and the reviewer runs beside it. Starts exempt as `broken_main`, `incident` or a person's request are never refused, because the seat holders may be waiting on that fix; they hold their seats while starting, so ordinary starts cannot take them.
 
-An idle chat with unlanded work keeps its slot, so new work waits until it lands. A queued message to a chat that already holds a slot is judged only against the slots with something running, under both the legacy cap and the machine gate. Otherwise enough idle chats would fill the cap and keep each other from landing. A chat waiting on a usage limit or a watched pull request counts as idle for this. A chat waiting on a delegate counts as running, because the delegate's result starts it without asking for a slot. The journal marks these decisions `continues: true`.
+Idle chats with unlanded work, a usage hold or a watched pull request keep their repository slots without occupying machine seats.
+Active turns and chats waiting for a command or delegate still count. A result can resume its parent without asking for a seat.
+The seat stays with that chat through command completion, even after the process has released the checkout.
+A queued message to a chat that already holds a slot competes only with running work. The journal marks these decisions `continues: true`.
 
-The repository gate holds new implementation starts while main is red. Changes waiting to land never hold a start: they are counted, oldest ready first, to order the drain. A schedule dedicated to review, landing, or rework can pass that gate with `capExemption: "drain"`. A message to a chat with a change under way, ready to land or sent back for rework (an open, non-draft pull request not merged yet, or a review since its last landing), passes it only when the sender is a review thread, or the latest prompt from a person or schedule that reached a turn there came from such a schedule: an open pull request alone does not show that the message continues it. A sender in a linked environment counts when that environment judges it so from its own records, so upgrade the sending machine for its reviewers to count. A held send that a repository gate or the seat limit refuses holds back only itself, and review feedback queued behind it on the same chat can start first. Every drain still needs a machine seat, and a schedule's start also live memory. The admission journal records a schedule's purpose. Use `schedule_task` with the existing `scheduledTaskId` to mark PolyBot PR Reviewer before enabling enforcement. Upgrade every machine that syncs the task before setting `drain`. Shared copies omit the setting for older recipients, preserving their local value. An edit on an older machine can publish a newer revision with `capExemption: null` and clear `drain`. Set `drain` again after such an edit. The capabilities report includes the machine limit and its derivation. The reported fleet sum includes recently observed machines and is informational.
+An idle chat releases its repository slot when its checkout is clean and HEAD matches a watched, open, non-draft pull request into the default branch.
+The pull request must have no request for changes, failing check, conflict or required rebase.
+A checkout whose remote names no default branch stays counted.
+A new turn, uncommitted changes, a different HEAD or a pull request that needs rework restores the repository slot.
+An idle checkout alone never occupies a machine seat. A command result awaiting delivery keeps its seat even if the checkout was released.
+
+The oldest submitted chats release their slots first, up to the repository's cap.
+Set `T3CODE_SUBMITTED_RELEASE_LIMIT` to a nonnegative integer to change that limit, or to zero to release none.
+The rest keep their slots as idle chats. Each journal line records `submittedReleased`, the number of chats released in that repository.
+A submitted chat that wakes takes back its slot as an idle chat would, so its wake competes only with running work.
+
+A run condition that finds no work records `no_work` even on a full machine. Live-run and memory checks still protect the check itself.
+A scheduled drain that passes a preliminary capacity check has priority for one local seat until it reserves the seat or abandons the start.
+If the machine is full, the drain gets priority across repositories until it retries, including while it rechecks the queue.
+This stops another writer from taking the last seat between attempts. Other free seats remain available.
+A retry that finds no work releases priority. An abandoned retry loses it after two retry intervals or a server restart.
+Look for `reservedForDrain` on a writer's refusal in the admission journal.
+Scheduled receipts distinguish `machine_full`, `drain_priority`, `main_red` and `repo_capacity`. A shared task records `older_retry` when it gives another task its place. Memory and disk refusals retain their own reasons.
+Three consecutive `machine_full` skips for a scheduled drain produce one warning in the server log. Check which turns and automatic wakes still hold seats.
+
+In enforce mode the repository gate holds new implementation starts while main is red. Changes waiting to land never hold a start: they are counted, oldest ready first, to order the drain. A schedule dedicated to review, landing, or rework can pass that gate with `capExemption: "drain"`. A message to a chat with a change under way, ready to land or sent back for rework (an open, non-draft pull request not merged yet, or a review since its last landing), passes it only when the sender is a review thread, or the latest prompt from a person or schedule that reached a turn there came from such a schedule: an open pull request alone does not show that the message continues it. A sender in a linked environment counts when that environment judges it so from its own records, so upgrade the sending machine for its reviewers to count. A held send that a repository gate or the seat limit refuses holds back only itself, and review feedback queued behind it on the same chat can start first. Every drain still needs a machine seat, and a schedule's start also live memory. The admission journal records a schedule's purpose. Use `schedule_task` with the existing `scheduledTaskId` to mark PolyBot PR Reviewer before enabling enforcement. Upgrade every machine that syncs the task before setting `drain`. Shared copies omit the setting for older recipients, preserving their local value. An edit on an older machine can publish a newer revision with `capExemption: null` and clear `drain`. Set `drain` again after such an edit. The capabilities report includes the machine limit and its derivation. The reported fleet sum includes recently observed machines and is informational.
 
 The server tunes the per-repository implementation cap from yesterday's `waitForTurn` counts and the day's fewest free check slots. Linked machines publish their counts in `orchestrator_capabilities`. The server keeps the result in `repo-cap-tuning.json` in its state directory. Each machine first adopts the newest decision a linked machine published (the lower cap for the same day), so machines that skipped days do not drift apart.
 
@@ -207,7 +248,14 @@ If a machine cannot read its landing history, the tuner leaves the day open and 
 It makes one decision per completed UTC day and keeps the automatic cap between 3 and 8.
 It pools the machines' landing wait counts at each threshold. A median wait under 2 minutes, with at least 4 free check slots at every sample that day, raises the cap by two. A wait under 10 minutes with at least 2 free slots at every sample raises it by one when the two-slot criteria are unmet. A median wait over 60 minutes lowers the cap by two, and a wait over 30 minutes through 60 minutes lowers it by one.
 
-After installing a release with implementation admission, confirm that it writes shadow decisions and record the first-entry timestamp. Run a 24-hour shadow smoke check. Replay the preceding seven days of history using [Repository capacity replay](#repository-capacity-replay) and the landing journal. Compare legacy refusals with the new gates, review the historical memory pressure, and verify that gate reviews and continuations can drain a full buffer before enforcing. Set `T3CODE_IMPLEMENTATION_ADMISSION=enforce` on the server first. Observe it for 48 hours for OOMs, gate p95 within 15% of baseline, and any increase in conflict retries before enabling workstations. Unset the switch and restart to resume shadow mode.
+Both modes apply the machine seat limit, including to projects without a Git repository.
+The staged rollout changes which repository gate applies to ordinary writers.
+Before switching from the fleet cap to the health of main, confirm the server writes shadow decisions and record the first timestamp.
+Run a 24-hour shadow smoke check. Replay the preceding seven days using [Repository capacity replay](#repository-capacity-replay) and the landing journal.
+Compare refusals under both repository gates, review memory pressure, and verify that reviews and continuations can drain a full buffer.
+Set `T3CODE_IMPLEMENTATION_ADMISSION=enforce` on the server first. Observe the change for 48 hours before enabling it on workstations.
+Check for out-of-memory errors, a gate p95 within 15% of baseline, and any increase in conflict retries.
+To restore the fleet cap, unset the switch and restart the server. The machine seat limit still applies.
 
 ## Repository capacity replay
 
@@ -234,20 +282,21 @@ When several positive causes apply, quota comes first, then a zombie holder, spi
 
 Every push to `main` on the fork publishes a signed desktop release (`.github/workflows/release-fork.yml`) so installed apps offer it through the update button. Add no path filters, approval steps or other conditions that let a push skip it; a manual `workflow_dispatch` run is only an extra way to set a version.
 
-A release run can stay `queued` for an hour while later commits release first, so do not watch a commit's own run. Fetch tags and test `git merge-base --is-ancestor <commit> <tag>` against `gh release list -R GigaZoro/CodeShip`. `t3_environment_read` shows the `serverVersion` a machine runs; the desktop app installs an update only from its update button unless `installUpdatesAutomatically` is on.
+A release run can stay `queued` for an hour while later commits release first, so do not watch a commit's own run. Fetch tags and test `git merge-base --is-ancestor <commit> <tag>` against `gh release list -R GigaZoro/CodeShip`. `t3_environment_read` shows the `serverVersion` a machine runs and the `serverCommitSha` on `main` it was built from, so `git merge-base --is-ancestor <fix> <serverCommitSha>` tells whether it has a fix; `buildDirty` marks a build with commits or edits beyond that commit, and `null` means its source is unknown. The desktop app installs an update only from its update button unless `installUpdatesAutomatically` is on.
 
 ## Auto routing report
 
-Auto always routes by remaining provider quota. To review how it routed, run the local read-only
-report against a server's database. An optional ISO timestamp limits it to decisions made since then.
+Run the local read-only report on a consistent copy of the server database. The optional ISO
+timestamp limits the report to decisions made since then.
 
 ```sh
-node apps/server/scripts/auto-quota-report.ts /path/to/userdata/statev2.sqlite 2026-11-26T00:00:00Z
+node apps/server/scripts/auto-quota-report.ts /path/to/copy/statev2.sqlite 2026-11-26T00:00:00Z
+node apps/server/scripts/auto-quota-report.ts --replay-only /path/to/copy/statev2.sqlite
 ```
 
 The report links the first recorded choice for each request to the actual run. It counts requested
-workflows, required rounds, quota stops and completed ordinary work, and how often the chosen
-route differs from simple account rotation. It counts each declared workflow once, including
+workflows, required rounds, quota stops and completed ordinary work. Older records may also
+contain a comparison with simple account rotation. It counts each declared workflow once, including
 requests refused before a participant could start when the caller recorded that refusal. Only
 declared panels enter the panel metrics. An undeclared brainstorm can appear as ordinary work.
 Open workflows remain pending. Latency measures elapsed time from dispatch entry to an attributable
@@ -256,6 +305,13 @@ start is timed and whose dispatched profile matches the proposed route. Idle exp
 consumption cannot be attributed to that turn. Unlinked requests and decisions outside the latest
 16,384 records cannot establish outcomes. Decisions with missing workspace funding evidence are
 counted separately. Missing billing, quality, ownership and avoidability evidence stays unknown.
+
+The replay runs today's ranking policy on anonymous candidate facts captured before dispatch.
+Use `--replay-only` to skip loading the run history. A floor violation means choosing a draining
+pool over a healthier eligible option. A money violation means choosing credits over an included
+option. These are simulated choices. Actual charges and outcomes require separate evidence.
+The shared 16,384-event journal keeps at most one snapshot per request. Snapshots over 64
+routes or 64 KiB are omitted in full. Older, malformed and unfamiliar snapshots are skipped.
 
 Auto has no switch. When its routing misbehaves, record the affected request and release a fix, or
 roll the release back. Existing bound runs keep their route.

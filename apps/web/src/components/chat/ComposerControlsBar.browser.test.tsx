@@ -18,6 +18,7 @@ import { render } from "../../../test/render";
 import { deriveProviderInstanceEntries } from "../../providerInstances";
 import { serverEnvironment } from "../../state/server";
 import { ComposerControlsBar } from "./ComposerControlsBar";
+import { findUnlabeledUsageControls, resolveUsageTarget } from "~/uiFeedback/usageTarget";
 import { markOpenToPermissions } from "./composerEventScope";
 import { resolveRuntimeModeOption, runtimeModeOptions } from "./runtimeModeConfig";
 
@@ -324,13 +325,46 @@ it("names only a non-default mode in the run chip and changes it from the same p
   await expect.element(chip.getByText("Auto-accept edits")).toBeVisible();
 });
 
-it("always shows full access in the run chip, even when it is the default", async () => {
-  await using screen = await render(
-    <RunChip initialMode="full-access" defaultRuntimeMode="full-access" />,
-  );
-  const chip = screen.getByRole("button", { name: /Claude sonnet/ });
-  await expect.element(chip.getByText("Full access")).toBeVisible();
-});
+it.each([
+  { collapsed: false, width: 154 },
+  { collapsed: true, width: 154 },
+  { collapsed: false, width: 124 },
+])(
+  "keeps the model, effort and full access readable at $width px (collapsed: $collapsed)",
+  async ({ collapsed, width }) => {
+    await using screen = await render(
+      <div className="flex" style={{ width }} data-slot="composer-shell">
+        <Controls
+          compatibleRuntimeMode="full-access"
+          defaultRuntimeMode="full-access"
+          composerControlsCollapsed={collapsed}
+          compatibleRuntimeModeOptions={permissionOptions}
+        />
+      </div>,
+    );
+    const chip = screen.getByRole("button", { name: /Claude sonnet/ });
+    for (const text of ["Full access", "sonnet", "Medium"]) {
+      const label = chip.getByText(text, { exact: true });
+      await expect.element(label).toBeVisible();
+      const element = label.element();
+      expect(element.scrollWidth, text).toBeLessThanOrEqual(element.clientWidth);
+      if (text === "sonnet" || text === "Medium") {
+        const word = document.createRange();
+        word.selectNodeContents(element);
+        expect(word.getClientRects(), text).toHaveLength(1);
+      }
+      const bounds = element.getBoundingClientRect();
+      const trigger = chip.element().getBoundingClientRect();
+      expect(bounds.top).toBeGreaterThanOrEqual(trigger.top);
+      expect(bounds.bottom).toBeLessThanOrEqual(trigger.bottom);
+      expect(bounds.left).toBeGreaterThanOrEqual(trigger.left);
+      expect(bounds.right).toBeLessThanOrEqual(trigger.right);
+      expect(trigger.width).toBeLessThanOrEqual(width);
+    }
+    await chip.click();
+    await expect.element(page.getByRole("radio", { name: "Full access" })).toBeVisible();
+  },
+);
 
 it("opens on the checked permission when composer.mode marked the run chip", async () => {
   await using screen = await render(
@@ -371,4 +405,25 @@ it("keeps a mode blocked by policy reachable to read why, and arrows past it", a
   await expect
     .element(screen.getByRole("status", { name: "Current mode" }))
     .toHaveTextContent("auto");
+});
+
+it("counts the run chip and each choice in its picker under their own usage ids", async () => {
+  await using screen = await render(
+    <RunChip initialMode="approval-required" defaultRuntimeMode="approval-required" />,
+  );
+  const chip = screen.getByRole("button", { name: /Claude sonnet/ });
+  expect(resolveUsageTarget(chip.element())).toBe("composer:run");
+
+  await chip.click();
+  await expect.element(page.getByRole("radio", { name: "Auto-accept edits" })).toBeVisible();
+  expect(findUnlabeledUsageControls()).toEqual([]);
+  expect(resolveUsageTarget(page.getByRole("option", { name: /Claude opus/ }).element())).toBe(
+    "composer:run.model",
+  );
+  expect(resolveUsageTarget(page.getByRole("radio", { name: /^High/ }).element())).toBe(
+    "composer:run.effort",
+  );
+  expect(resolveUsageTarget(page.getByRole("radio", { name: "Auto-accept edits" }).element())).toBe(
+    "composer:run.mode",
+  );
 });

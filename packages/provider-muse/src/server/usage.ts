@@ -122,6 +122,9 @@ export const museUsageReader: ProviderUsageReader<
   kind: "transcripts",
   provider: "muse",
   format: museUsageFormat,
+  // Muse reports its home itself, from these. PATH, which picks the Muse that runs, stays out: some
+  // shells give every launch its own PATH entry, which would drop clients' answers on each restart.
+  environmentVariables: ["HOME", "USERPROFILE", "XDG_DATA_HOME"],
   directories: Effect.fn("museUsageReader.directories")(function* (
     { config, environment },
     { awaitRefresh },

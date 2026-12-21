@@ -1,8 +1,16 @@
 import { describe, expect, it } from "@effect/vitest";
 import type { ProviderOptionDescriptor } from "@t3tools/contracts/model";
+import type { OrchestratorMcpDelegateTaskInput } from "@t3tools/contracts/orchestratorMcp";
 import * as Effect from "effect/Effect";
 
-import { requireOfferedOptions, reviewRecordNote, withRoleEffort } from "./delegatedTaskModes.ts";
+import {
+  delegateTaskInputProblem,
+  requireOfferedOptions,
+  reviewRecordNote,
+  reviewRoundLimitFailure,
+  reviewRoundText,
+  withRoleEffort,
+} from "./delegatedTaskModes.ts";
 
 const effort = (...ids: ReadonlyArray<string>): ProviderOptionDescriptor => ({
   id: "reasoningEffort",
@@ -178,5 +186,139 @@ describe("reviewRecordNote", () => {
     const note = reviewRecordNote({ head, path, pinnedWorktree: true });
     expect(note).toContain(`requested HEAD of \`${path}\``);
     expect(note).not.toContain("C:\\\\work");
+  });
+});
+
+describe("reviewRoundText", () => {
+  // A next round starts a new child thread, and briefs that only said "the findings are fixed"
+  // left the new reviewer unable to check them.
+  it("tells the parent to restate the findings in the next round's delegate_task", () => {
+    const text = reviewRoundText({ part: 1, round: 2 });
+    expect(text).toMatch(
+      /^Review round 2 of 3 in this chat\. A next round is a new `delegate_task`/,
+    );
+    expect(text).toContain("restate the findings in its task");
+  });
+
+  it("leaves no next round after the last one", () => {
+    const text = reviewRoundText({ part: 2, round: 3 });
+    expect(text).toMatch(/^Review round 3 of 3 in this chat \(part 2\)\. The last one:/);
+    expect(text).not.toContain("next round");
+  });
+
+  it("calls the review after an approved last round the one rebase review, with no round after it", () => {
+    const text = reviewRoundText({ part: 1, round: 4 });
+    expect(text).toMatch(/^Rebase review in this chat: the one review after round 3 approved/);
+    expect(text).not.toContain("of 3");
+    expect(text).not.toContain("next round");
+  });
+});
+
+describe("reviewRoundLimitFailure", () => {
+  // Quoting rule 8's "stop ... and report why" first made agents whose change was already split
+  // announce a retry and end the turn instead of retrying.
+  it("tells an already split change to retry in this turn before quoting the stop rule", () => {
+    const { message } = reviewRoundLimitFailure({
+      part: 1,
+      rounds: 3,
+      rebaseRefusal: "not_approved",
+    });
+    const retry = message.indexOf(
+      "retry in this turn, before you reply: call `delegate_task` again with `newReviewPart`",
+    );
+    expect(retry).toBeGreaterThan(0);
+    expect(retry).toBeLessThan(message.indexOf("review rule 8"));
+  });
+
+  const approvedHead = "3".repeat(40);
+
+  it("says why a fourth review is not the approved commit rebased, and how to pin one", () => {
+    const { code, message } = reviewRoundLimitFailure(
+      { part: 2, rounds: 3, rebaseRefusal: "unverified", approvedHead },
+      "it still contains the approved commit.",
+    );
+    expect(code).toBe("review_round_limit");
+    expect(message).toMatch(
+      new RegExp(
+        `^Review round 4 refused: round 3 of part 2 of this change approved ${approvedHead}, .* this review is not one: it still contains the approved commit\\.`,
+      ),
+    );
+    expect(message).toContain("`worktreeCommit`");
+    expect(message).toContain("`newReviewPart`");
+  });
+
+  it("refuses a second rebase review with the rule that allows one", () => {
+    const { message } = reviewRoundLimitFailure({
+      part: 1,
+      rounds: 4,
+      rebaseRefusal: "used",
+      approvedHead,
+    });
+    expect(message).toMatch(/^Review refused: this chat already started the one rebase review/);
+    expect(message).toContain(approvedHead);
+    expect(message).toContain("A second rebase review in that slot");
+  });
+});
+
+describe("delegateTaskInputProblem", () => {
+  const head = "b71e9d0b71e9d0b71e9d0b71e9d0b71e9d0b71e9";
+  const reviewTarget = { path: "/repo", head };
+  const task = (extra: Partial<OrchestratorMcpDelegateTaskInput>) =>
+    ({ task: "Review.", role: "review", ...extra }) as OrchestratorMcpDelegateTaskInput;
+
+  it.each([
+    [
+      "worktreeCommit without a worktree",
+      task({ worktreeCommit: head }),
+      false,
+      'worktreeCommit requires isolation "worktree".',
+    ],
+    [
+      "both pins",
+      task({ isolation: "worktree", worktreeCommit: head, reviewTarget }),
+      false,
+      "Pass either worktreeCommit or reviewTarget.",
+    ],
+    [
+      "a relative reviewTarget path",
+      task({ reviewTarget: { path: "repo", head } }),
+      false,
+      "reviewTarget.path must be an absolute checkout path.",
+    ],
+    [
+      "a reviewTarget on a linked environment",
+      task({ reviewTarget }),
+      true,
+      "reviewTarget requires a review on this machine with shared or worktree isolation.",
+    ],
+    [
+      "a reviewTarget under assignment isolation",
+      task({ reviewTarget, isolation: { type: "assignment", handle: "assignment-1" } }),
+      false,
+      "reviewTarget requires a review on this machine with shared or worktree isolation.",
+    ],
+    [
+      "a reviewTarget on a command",
+      task({ task: "/compact", reviewTarget }),
+      false,
+      "A command cannot be asked for a result. Ask for it in a message.",
+    ],
+    [
+      "auto with a model",
+      task({ auto: true, target: { model: "gpt-6.1-sol" } }),
+      false,
+      "Pass auto:true or a target provider or model, not both.",
+    ],
+  ] as const)("refuses %s", (_, input, remote, problem) => {
+    expect(delegateTaskInputProblem(input, remote)).toBe(problem);
+  });
+
+  it.each([
+    ["a worktree at a commit", task({ isolation: "worktree", worktreeCommit: head }), false],
+    ["a pinned review on this machine", task({ reviewTarget }), false],
+    ["a task on a linked environment", task({}), true],
+    ["auto with options only", task({ auto: true, target: { options: [] } }), false],
+  ] as const)("accepts %s", (_, input, remote) => {
+    expect(delegateTaskInputProblem(input, remote)).toBeNull();
   });
 });

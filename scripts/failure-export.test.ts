@@ -29,6 +29,7 @@ it("rejects direct tracker, similarity and transport calls before they can send 
     "client.similarity(row.evidence);",
     "const { post } = await import(target); post(row);",
     'export { send } from "node:http";',
+    'import * as HttpClient from "effect/unstable/http/HttpClient";',
   ]) {
     expect(directSenders("receipts.ts", code), code).not.toEqual([]);
   }
@@ -48,6 +49,9 @@ const allowed = new Set([
   "effect/Config",
   "effect/DateTime",
   "effect/Effect",
+  "effect/FileSystem",
+  "effect/Option",
+  "effect/Path",
   "effect/Schema",
   "effect/cli",
   "effect/sql/SqlClient",
@@ -55,6 +59,7 @@ const allowed = new Set([
   "../../../../.github/scripts/git-history.cjs",
   "../cli/config.ts",
   "../cli/thread.ts",
+  "../environment/ServerBuildProvenance.ts",
   "../peer/ThreadIntent.ts",
   "../persistence/ResumableMigration.ts",
   "../provider/CodexEffortRefusal.ts",

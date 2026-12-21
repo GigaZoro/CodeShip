@@ -32,6 +32,7 @@ const peerTask = {
   runSummary: {
     latestAt: "2026-11-07T15:30:00.000Z",
     lastSucceededAt: "2026-11-07T15:00:00.000Z",
+    lastWorkedAt: "2026-11-07T14:30:00.000Z",
     outcomes: ["skipped", "succeeded"],
   },
   lastRun: { at: "2026-11-07T15:00:00.000Z", outcome: "completed" },

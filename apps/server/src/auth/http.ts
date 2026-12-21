@@ -393,24 +393,33 @@ export const layer = HttpApiBuilder.group(
             if (requestedScopes === null || requestedScopes?.length === 0) {
               return yield* failEnvironmentInvalidRequest("invalid_scope");
             }
-            // Bootstrap exchanges leave the proof unrecorded because its key is not always trusted.
-            const proof = args.headers.dpop
-              ? yield* checkRequestDpopProof({ request }).pipe(
-                  Effect.catchIf(EnvironmentAuth.isServerAuthCredentialError, (error) =>
-                    appendDpopChallengeHeader.pipe(
-                      Effect.andThen(
-                        failEnvironmentAuthInvalid(
-                          "invalid_credential",
-                          EnvironmentAuth.serverAuthDpopFailureReason(error),
-                        ),
+            const checkProof = (proof: string, expectedAccessToken?: string) =>
+              checkRequestDpopProof({
+                request,
+                proof,
+                ...(expectedAccessToken === undefined ? {} : { expectedAccessToken }),
+              }).pipe(
+                Effect.catchIf(EnvironmentAuth.isServerAuthCredentialError, (error) =>
+                  appendDpopChallengeHeader.pipe(
+                    Effect.andThen(
+                      failEnvironmentAuthInvalid(
+                        "invalid_credential",
+                        EnvironmentAuth.serverAuthDpopFailureReason(error),
                       ),
                     ),
                   ),
-                  Effect.catchIf(EnvironmentAuth.isServerAuthInternalError, (error) =>
-                    failEnvironmentInternal("access_token_issuance_failed", error),
-                  ),
-                )
-              : undefined;
+                ),
+                Effect.catchIf(EnvironmentAuth.isServerAuthInternalError, (error) =>
+                  failEnvironmentInternal("access_token_issuance_failed", error),
+                ),
+              );
+            // Bootstrap exchanges leave the proof unrecorded because its key is not always trusted.
+            const headerProof = args.headers.dpop;
+            const proof = headerProof ? yield* checkProof(headerProof) : undefined;
+            const subjectProof =
+              headerProof && args.payload.subject_token_dpop_proof
+                ? yield* checkProof(args.payload.subject_token_dpop_proof, headerProof)
+                : undefined;
             yield* appendCredentialResponseHeaders;
             if (args.payload.subject_token_type === AuthAccessTokenType) {
               if (requestedScopes !== undefined) {
@@ -423,8 +432,13 @@ export const layer = HttpApiBuilder.group(
               return yield* serverAuth.renewAccessToken(
                 args.payload.subject_token,
                 proof.thumbprint,
-                proof.consume,
+                subjectProof ? Effect.andThen(proof.consume, subjectProof.consume) : proof.consume,
+                subjectProof?.thumbprint,
               );
+            }
+            // Only a session already bound to a key can move to another.
+            if (args.payload.subject_token_dpop_proof !== undefined) {
+              return yield* failEnvironmentAuthInvalid("invalid_credential");
             }
             return yield* serverAuth.exchangeBootstrapCredentialForAccessToken(
               args.payload.subject_token,

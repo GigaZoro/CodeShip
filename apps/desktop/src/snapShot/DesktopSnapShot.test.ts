@@ -2025,6 +2025,64 @@ it.effect("verifies only native shortcut delivery and captures normally", () => 
   );
 });
 
+it.effect("ends the shortcut cooldown on time even after the wall clock steps back", () => {
+  vi.stubEnv("XDG_SESSION_TYPE", "wayland");
+  vi.stubEnv("XDG_CURRENT_DESKTOP", "test-desktop");
+  linuxCaptureMock.mockClear().mockResolvedValue({
+    png: Buffer.from([1, 2, 3]),
+    window: {
+      title: "Shortcut capture",
+      appName: "Text Editor",
+      appIdentifier: "org.kde.kwrite",
+      processId: 123,
+      bounds: { x: 0, y: 0, width: 700, height: 520 },
+    },
+  });
+  const epochMs = Date.parse("2026-12-01T12:00:00Z");
+  const hourMs = 60 * 60 * 1000;
+  return Effect.scoped(
+    Effect.gen(function* () {
+      const service = yield* DesktopSnapShot.make;
+      yield* service.configure({
+        ...DEFAULT_CLIENT_SETTINGS,
+        snapShotEnabled: true,
+        snapShotIncludeAccessibility: false,
+        snapShotShortcut: {
+          key: "2",
+          ctrlKey: true,
+          shiftKey: true,
+          altKey: false,
+          metaKey: false,
+          modKey: false,
+        },
+      });
+      const trigger = portalShortcutInstances.at(-1)!.onCapture;
+      yield* TestClock.setTime(epochMs);
+      yield* Effect.promise(trigger);
+      assert.lengthOf(linuxCaptureMock.mock.calls, 1);
+
+      yield* TestClock.setTime(epochMs - hourMs);
+      yield* TestClock.adjust("199 millis");
+      yield* Effect.promise(trigger);
+      assert.lengthOf(linuxCaptureMock.mock.calls, 1);
+
+      yield* TestClock.adjust("1 millis");
+      yield* Effect.promise(trigger);
+      assert.lengthOf(linuxCaptureMock.mock.calls, 2);
+    }),
+  ).pipe(
+    Effect.provide(
+      layerTest("linux", {
+        makeDirectory: () => Effect.void,
+        rename: () => Effect.void,
+        writeFile: () => Effect.void,
+        writeFileString: () => Effect.void,
+      }),
+    ),
+    Effect.ensuring(Effect.sync(() => vi.unstubAllEnvs())),
+  );
+});
+
 it.effect(
   "preserves an approved portal session for cosmetic changes and retires it when keys change",
   () => {

@@ -37,6 +37,7 @@ import {
   matchesThreadListStatus,
   resolveThreadStatus,
   threadListDeadlines,
+  type RowMarkerKind,
   type ThreadListDeadlineInput,
   type ThreadListStatusFilter,
   type ThreadStatus,
@@ -145,6 +146,34 @@ export function resolveThreadListV2SwipeActions(input: {
     primary,
     secondary: input.snoozeSupported && input.snoozable ? "snooze" : null,
   };
+}
+
+/**
+ * Formats the long-press menu header from a settled reason and every overflow row marker in
+ * `ROW_MARKER_PRIORITY` order so markers hidden from the row stay reachable on touch devices.
+ */
+export function formatThreadListV2LongPressTitle(input: {
+  readonly settledReason: string | null;
+  readonly overflow: ReadonlyArray<RowMarkerKind>;
+  readonly labels: Partial<Record<RowMarkerKind, string | null | undefined>>;
+  readonly extra?: ReadonlyArray<string | null | undefined>;
+}): string | undefined {
+  const parts: string[] = [];
+  const seen = new Set<string>();
+  const push = (value: string | null | undefined) => {
+    const trimmed = value?.trim();
+    if (!trimmed || seen.has(trimmed)) return;
+    seen.add(trimmed);
+    parts.push(trimmed);
+  };
+  push(input.settledReason);
+  for (const kind of input.overflow) {
+    push(input.labels[kind]);
+  }
+  for (const value of input.extra ?? []) {
+    push(value);
+  }
+  return parts.length > 0 ? parts.join(" · ") : undefined;
 }
 
 // Nested keeps iOS menus short: UIKit scrolls a taller menu, and that scroll

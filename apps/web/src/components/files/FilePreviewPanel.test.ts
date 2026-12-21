@@ -553,6 +553,127 @@ Third}`;
     expect(read).toHaveBeenCalledTimes(5);
   });
 
+  it("isolates output budgets between overlapping document previews", async () => {
+    const pixels = new Uint8Array(4 * 1024 * 1024);
+    pixels.set(
+      Buffer.from(
+        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVQIHWP4z8DwHwAFgAI/ScLbtAAAAABJRU5ErkJggg==",
+        "base64",
+      ),
+    );
+    const makeSlideArchive = (slideCount: number) =>
+      new JSZip()
+        .file(
+          "content.xml",
+          '<o:document-content xmlns:o="urn:oasis:names:tc:opendocument:xmlns:office:1.0" xmlns:d="urn:oasis:names:tc:opendocument:xmlns:drawing:1.0" xmlns:l="http://www.w3.org/1999/xlink"><o:body>' +
+            '<d:page><d:image l:href="picture.png"/></d:page>'.repeat(slideCount) +
+            "</o:body></o:document-content>",
+        )
+        .file("picture.png", pixels);
+
+    const pauseOnBase64Read = (archive: JSZip, targetCall: number) => {
+      const image = archive.file("picture.png")!;
+      const realAsync = image.async.bind(image);
+      let base64Calls = 0;
+      let release = () => {};
+      let markPaused = () => {};
+      const paused = new Promise<void>((resolve) => {
+        markPaused = resolve;
+      });
+      vi.spyOn(image, "async").mockImplementation(((type: unknown, onUpdate?: unknown) => {
+        if (type === "base64" && ++base64Calls === targetCall) {
+          markPaused();
+          return new Promise<string>((resolve, reject) => {
+            release = () => {
+              void realAsync("base64").then(resolve, reject);
+            };
+          });
+        }
+        return realAsync(type as never, onUpdate as never);
+      }) as typeof image.async);
+      return { paused, release: () => release() };
+    };
+
+    // Two 2-slide decks (~11 MiB each) overlap: neither exceeds 16 MiB on its own, though together they would.
+    const first = makeSlideArchive(2);
+    const second = makeSlideArchive(2);
+    const firstGate = pauseOnBase64Read(first, 1);
+
+    const firstPreview = openDocument(first, "odp");
+    await firstGate.paused;
+    const secondResult = await openDocument(second, "odp");
+    firstGate.release();
+    const firstResult = await firstPreview;
+
+    expect(firstResult.type).toBe("document");
+    expect(secondResult.type).toBe("document");
+
+    // A 3-slide deck (~16.0 MiB > 16 MiB) pauses after reserving two slides (~11.2 MiB).
+    // Completing a tiny text-only deck meanwhile must not reset the 3-slide deck's budget.
+    const oversized = makeSlideArchive(3);
+    const textOnly = new JSZip().file(
+      "content.xml",
+      '<o:document-content xmlns:o="urn:oasis:names:tc:opendocument:xmlns:office:1.0" xmlns:d="urn:oasis:names:tc:opendocument:xmlns:drawing:1.0" xmlns:t="urn:oasis:names:tc:opendocument:xmlns:text:1.0"><o:body><d:page><t:p>Small</t:p></d:page></o:body></o:document-content>',
+    );
+    const oversizedGate = pauseOnBase64Read(oversized, 2);
+
+    const oversizedPreview = openDocument(oversized, "odp");
+    await oversizedGate.paused;
+    expect((await openDocument(textOnly, "odp")).type).toBe("document");
+    oversizedGate.release();
+    await expect(oversizedPreview).rejects.toMatchObject({ code: "rendered-too-large" });
+  });
+
+  it("enforces the XML depth limit identically for empty and populated leaf elements", async () => {
+    const wrapOdt = (innerLevels: number, leaf: string) =>
+      new JSZip().file(
+        "content.xml",
+        '<o:document-content xmlns:o="urn:oasis:names:tc:opendocument:xmlns:office:1.0" xmlns:t="urn:oasis:names:tc:opendocument:xmlns:text:1.0"><o:body><o:text>' +
+          "<t:span>".repeat(innerLevels) +
+          leaf +
+          "</t:span>".repeat(innerLevels) +
+          "</o:text></o:body></o:document-content>",
+      );
+
+    // Total element depth = 3 (document-content -> body -> text) + innerLevels + 1 (leaf).
+    for (const leaf of ["<t:line-break/>", "<t:p>ok</t:p>"]) {
+      const atLimit = await openDocument(wrapOdt(96, leaf), "odt");
+      expect(atLimit.type).toBe("document");
+      await expect(openDocument(wrapOdt(97, leaf), "odt")).rejects.toMatchObject({
+        code: "xml-too-deep",
+      });
+    }
+  });
+
+  it("reuses rendered EPUB chapters for repeated spine refs while accounting for their budget", async () => {
+    const archive = new JSZip()
+      .file(
+        "META-INF/container.xml",
+        '<container><rootfiles><rootfile full-path="book.opf"/></rootfiles></container>',
+      )
+      .file(
+        "book.opf",
+        '<package><manifest><item id="a" href="shared.xhtml" media-type="application/xhtml+xml"/><item id="b" href="once.xhtml" media-type="application/xhtml+xml"/></manifest><spine><itemref idref="a"/><itemref idref="b"/><itemref idref="a"/></spine></package>',
+      )
+      .file(
+        "shared.xhtml",
+        "<html><head><title>Shared</title></head><body><p>Repeated</p></body></html>",
+      )
+      .file(
+        "once.xhtml",
+        `<html><head><title>Once</title></head><body>${"<wbr/>".repeat(1_000)}<p>Unique</p></body></html>`,
+      );
+    const sharedRead = vi.spyOn(archive.file("shared.xhtml")!, "async");
+    const result = await openEpub(archive);
+    if (result.type !== "document") throw new Error("Expected document");
+    expect(result.pages).toEqual([
+      { title: "Shared", html: "<p>Repeated</p>" },
+      { title: "Once", html: "<p>Unique</p>" },
+      { title: "Shared", html: "<p>Repeated</p>" },
+    ]);
+    expect(sharedRead).toHaveBeenCalledTimes(1);
+  });
+
   it("reads saved notebook cells and preferred outputs without executing code", () => {
     const result = openNotebook(
       bytes(

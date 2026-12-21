@@ -1,7 +1,7 @@
 import { ActiveNewTaskContext } from "../../state/active-new-task";
 import { resolveNewThreadModelSelection } from "@t3tools/shared/usageLimits";
 import { resolveInheritedDefaultModelSelection } from "@t3tools/shared/serverSettings";
-import { useNowMinuteMs } from "../../lib/clock";
+import { readUsageNow, useUsageNow } from "../../lib/clock";
 import * as Dialog from "../../components/ui/Dialog";
 import React, { useRef, useState } from "react";
 
@@ -179,6 +179,8 @@ type NewTaskFlowContextValue = {
   readonly isScratchDraft: boolean;
   readonly modelOptions: ReadonlyArray<ModelOption>;
   readonly selectedModel: ModelSelection | null;
+  /** The model a send uses: the draft's own choice, else the implied one on the clock the composer shows. */
+  readonly readSendModelSelection: () => ModelSelection | null;
   readonly selectedModelOption: ModelOption | null;
   readonly selectedProviderStatus: ServerProvider | null;
   readonly providerGroups: ReadonlyArray<ProviderGroup>;
@@ -206,8 +208,10 @@ type NewTaskFlowContextValue = {
   readonly setStartFromOrigin: (value: boolean) => void;
   readonly buildPendingTaskMessage: (
     metadata: TurnCommandMetadata,
-    options?: {
+    options: {
       readonly currentCheckoutBranch?: string | null;
+      /** The selection the send validated, so a reset in between cannot swap it. */
+      readonly modelSelection: ModelSelection;
     },
   ) => QueuedThreadMessage | null;
   readonly setPrompt: (value: string) => void;
@@ -352,7 +356,8 @@ export function NewTaskFlowProvider(
 
   const linkedEnvironments = useLinkedEnvironments(selectedProject?.environmentId ?? null);
   const storedStickyModelSelection = useStickyComposerModelSelection();
-  const modelSelectionNow = useNowMinuteMs();
+  // The root mounts this flow on every page; only an open draft needs a live clock.
+  const modelSelectionNow = useUsageNow(props.active !== false);
   const projectDefaults = useNewTaskProjectDefaults(selectedProject);
   const isScratchDraft = projectDefaults.isScratch;
   const serverConfigs = useServerConfigs();
@@ -486,18 +491,20 @@ export function NewTaskFlowProvider(
     stickySelection: stickyModelSelection,
     modelOptions,
   });
-  const selectedModel = resolveNewThreadModelSelection({
-    defaultSelection: selectedDefaultModel,
-    explicitSelection:
-      draftModelSelection ?? (newTaskDefaultModelSelection ? null : stickyModelSelection),
-    fallbackSelection: selectedEnvironmentServerConfig?.settings.fallbackModelSelection ?? null,
-    providers: selectedEnvironmentServerConfig?.providers ?? [],
-    ...(selectedEnvironmentServerConfig
-      ? { settings: selectedEnvironmentServerConfig.settings }
-      : {}),
-    projectId: selectedProject?.id ?? null,
-    now: modelSelectionNow,
-  }).selection;
+  const resolveSelectedModel = (now: number) =>
+    resolveNewThreadModelSelection({
+      defaultSelection: selectedDefaultModel,
+      explicitSelection:
+        draftModelSelection ?? (newTaskDefaultModelSelection ? null : stickyModelSelection),
+      fallbackSelection: selectedEnvironmentServerConfig?.settings.fallbackModelSelection ?? null,
+      providers: selectedEnvironmentServerConfig?.providers ?? [],
+      ...(selectedEnvironmentServerConfig
+        ? { settings: selectedEnvironmentServerConfig.settings }
+        : {}),
+      projectId: selectedProject?.id ?? null,
+      now,
+    }).selection;
+  const selectedModel = resolveSelectedModel(modelSelectionNow);
   const selectedModelKey = selectedModel
     ? `${selectedModel.instanceId}:${selectedModel.model}`
     : null;
@@ -788,22 +795,32 @@ export function NewTaskFlowProvider(
     };
   };
 
+  const readSendModelSelection = () => {
+    const draftSelection = selectedProjectDraftKey
+      ? (getComposerDraftSnapshot(selectedProjectDraftKey).modelSelection ?? null)
+      : null;
+    return (
+      resolveSelectableModelSelection(
+        selectedEnvironmentServerConfig,
+        draftSelection,
+        selectedProject?.id ?? null,
+      ) ?? resolveSelectedModel(readUsageNow())
+    );
+  };
+
   const buildPendingTaskMessage = (
     metadata: TurnCommandMetadata,
-    options?: { readonly currentCheckoutBranch?: string | null },
+    options: {
+      readonly currentCheckoutBranch?: string | null;
+      readonly modelSelection: ModelSelection;
+    },
   ): QueuedThreadMessage | null => {
     if (!selectedProject || !selectedProjectDraftKey) {
       return null;
     }
     const draft = getComposerDraftSnapshot(selectedProjectDraftKey);
     const text = draft.text.trim();
-    const draftModelSelection =
-      resolveSelectableModelSelection(
-        selectedEnvironmentServerConfig,
-        draft.modelSelection ?? null,
-        selectedProject.id,
-      ) ?? selectedModel;
-    if ((text.length === 0 && draft.attachments.length === 0) || !draftModelSelection) {
+    if (text.length === 0 && draft.attachments.length === 0) {
       return null;
     }
     if (
@@ -826,7 +843,7 @@ export function NewTaskFlowProvider(
       text,
       attachments: draft.attachments,
       context: draft.context,
-      modelSelection: draftModelSelection,
+      modelSelection: options.modelSelection,
       runtimeMode: resolveNewThreadRuntimeMode(
         draft.runtimeMode,
         defaultRuntimeMode,
@@ -844,7 +861,7 @@ export function NewTaskFlowProvider(
         branch: resolveProjectThreadCreationBranch({
           workspaceMode: mode,
           selectedBranch: workspaceSelection?.branch ?? null,
-          currentCheckoutBranch: options?.currentCheckoutBranch ?? null,
+          currentCheckoutBranch: options.currentCheckoutBranch ?? null,
         }),
         worktreePath: mode === "worktree" ? null : (workspaceSelection?.worktreePath ?? null),
         ...((workspaceSelection?.startFromOrigin ?? startFromOrigin)
@@ -954,6 +971,7 @@ export function NewTaskFlowProvider(
     isScratchDraft,
     modelOptions,
     selectedModel,
+    readSendModelSelection,
     selectedModelOption,
     selectedProviderStatus,
     providerGroups,

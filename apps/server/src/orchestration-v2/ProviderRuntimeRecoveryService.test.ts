@@ -625,145 +625,279 @@ it.effect("takes a shutdown group's locks while a command holds one and waits fo
     yield* Fiber.join(shutdown);
   }),
 );
-it.effect("tells the thread a running run stopped when the server went down", () => {
-  const threadId = ThreadId.make("thread_restart_notice");
-  const runId = RunId.make("run_restart_notice");
-  const rootNodeId = NodeId.make("node_restart_notice");
-  const heldRunId = RunId.make("run_restart_waits_for_memory");
-  const heldNodeId = NodeId.make("node_restart_waits_for_memory");
-  let committedInput: Parameters<EventSink.EventSinkV2["Service"]["commitCommand"]>[0] | null =
-    null;
-  const projection = {
-    thread: { id: threadId },
-    runtimeRequests: [],
-    providerSessions: [],
-    providerThreads: [
-      {
-        id: ProviderThreadId.make("provider_thread_restart_notice"),
-        ownerNodeId: null,
-        driver: ProviderDriverKind.make("codex"),
-        providerInstanceId: ProviderInstanceId.make("codex"),
-        status: "active",
-        pendingBackgroundTasks: [{ taskId: "task-cut", description: "Watch CI" }],
+it.effect.each(["none", "same turn", "next turn", "missing turn"] as const)(
+  "tells the thread a running run stopped when the server went down (guard %s)",
+  (scenario) => {
+    const guard = scenario !== "none";
+    const threadId = ThreadId.make("thread_restart_notice");
+    const runId = RunId.make("run_restart_notice");
+    const rootNodeId = NodeId.make("node_restart_notice");
+    const toolNodeId = NodeId.make("node_restart_edit");
+    const providerThreadId = ProviderThreadId.make("provider_thread_restart_notice");
+    const providerTurnId = ProviderTurnId.make("turn_restart_notice");
+    const heldRunId = RunId.make("run_restart_waits_for_memory");
+    const heldNodeId = NodeId.make("node_restart_waits_for_memory");
+    let committedInput: Parameters<EventSink.EventSinkV2["Service"]["commitCommand"]>[0] | null =
+      null;
+    const projection = {
+      thread: {
+        id: threadId,
+        lineage: { relationshipToParent: null },
+        launchedFrom: { threadId: ThreadId.make("launcher") },
       },
-    ],
-    providerTurns: [
-      { runAttemptId: RunAttemptId.make("attempt_restart_notice"), status: "running" },
-    ],
-    runs: [
-      {
-        id: runId,
-        status: "running",
-        activeAttemptId: RunAttemptId.make("attempt_restart_notice"),
-        providerInstanceId: ProviderInstanceId.make("codex"),
-        providerThreadId: ProviderThreadId.make("provider_thread_restart_notice"),
-      },
-      // An automatic start still waiting for memory started nothing, so it keeps its place.
-      {
-        id: heldRunId,
-        status: "preparing",
-        rootNodeId: heldNodeId,
-        providerInstanceId: ProviderInstanceId.make("codex"),
-        providerThreadId: ProviderThreadId.make("provider_thread_restart_notice"),
-        memoryAdmission: { waitingSince: DateTime.makeUnsafe(0) },
-      },
-    ],
-    attempts: [
-      {
-        id: RunAttemptId.make("attempt_restart_notice"),
-        runId,
-        rootNodeId,
-        status: "running",
-      },
-    ],
-    nodes: [
-      { id: rootNodeId, runId, status: "running" },
-      { id: heldNodeId, runId: heldRunId, status: "pending" },
-    ],
-    subagents: [],
-    messages: [],
-    // Its workspace setup, which an automatic retry reopened, runs once its turn comes.
-    turnItems: [
-      {
-        id: "turn-item:held-workspace-setup",
-        type: "command_execution",
-        status: "running",
-        threadId,
-        runId: heldRunId,
-        nodeId: heldNodeId,
-      },
-    ],
-  } as unknown as OrchestrationV2ThreadProjection;
-  const layer = ProviderRuntimeRecovery.layer.pipe(
-    Layer.provide(ServerSettings.layerTest()),
-    Layer.provide(
-      Layer.mergeAll(
-        Layer.mock(ProjectionStore.ProjectionStoreV2)({
-          getRecoveryThreadIds: () => Effect.succeed([threadId]),
-          getRuntimeRecoveryProjection: () => Effect.succeed(projection),
-        }),
-        Layer.mock(EventSink.EventSinkV2)({
-          // The crashed server's last commit, an hour before this restart.
-          lastCommittedAt: Effect.succeed(DateTime.makeUnsafe(0)),
-          commitCommand: (input) => {
-            committedInput = input;
-            return Effect.succeed({ committed: true, cancelledEffectCount: 0 } as never);
-          },
-        }),
-        IdAllocator.layer,
-        Layer.mock(EffectWorker.OrchestrationEffectWorkerV2)({
-          runRecoveryOnce: Effect.succeed(false),
-        }),
-        Layer.mock(EffectOutbox.EffectOutboxV2)({
-          reconcileAfterProcessLoss: Effect.succeed({ requeued: 0, cancelled: 0 }),
-        }),
+      runtimeRequests: [],
+      providerSessions: [],
+      providerThreads: [
+        {
+          id: ProviderThreadId.make("provider_thread_restart_notice"),
+          ownerNodeId: null,
+          driver: ProviderDriverKind.make("codex"),
+          providerInstanceId: ProviderInstanceId.make("codex"),
+          status: "active",
+          pendingBackgroundTasks: [{ taskId: "task-cut", description: "Watch CI" }],
+        },
+      ],
+      providerTurns:
+        scenario === "missing turn"
+          ? []
+          : [
+              {
+                id: providerTurnId,
+                providerThreadId,
+                nodeId: rootNodeId,
+                runAttemptId: RunAttemptId.make("attempt_restart_notice"),
+                ordinal: 1,
+                status: scenario === "next turn" ? "completed" : "running",
+              },
+              ...(scenario === "next turn"
+                ? [
+                    {
+                      id: ProviderTurnId.make("continued-turn"),
+                      providerThreadId,
+                      nodeId: rootNodeId,
+                      runAttemptId: RunAttemptId.make("attempt_restart_notice"),
+                      ordinal: 2,
+                      status: "running",
+                    },
+                  ]
+                : []),
+            ],
+      runs: [
+        {
+          id: runId,
+          threadId,
+          rootNodeId,
+          status: "running",
+          activeAttemptId: RunAttemptId.make("attempt_restart_notice"),
+          providerInstanceId: ProviderInstanceId.make("codex"),
+          providerThreadId: ProviderThreadId.make("provider_thread_restart_notice"),
+        },
+        // An automatic start still waiting for memory started nothing, so it keeps its place.
+        {
+          id: heldRunId,
+          status: "preparing",
+          rootNodeId: heldNodeId,
+          providerInstanceId: ProviderInstanceId.make("codex"),
+          providerThreadId: ProviderThreadId.make("provider_thread_restart_notice"),
+          memoryAdmission: { waitingSince: DateTime.makeUnsafe(0) },
+        },
+      ],
+      attempts: [
+        {
+          id: RunAttemptId.make("attempt_restart_notice"),
+          runId,
+          rootNodeId,
+          status: "running",
+        },
+      ],
+      nodes: [
+        { id: rootNodeId, runId, status: "running" },
+        { id: heldNodeId, runId: heldRunId, status: "pending" },
+      ],
+      subagents: [],
+      messages: [],
+      // Its workspace setup, which an automatic retry reopened, runs once its turn comes.
+      turnItems: [
+        ...(guard
+          ? [
+              {
+                id: "guard-request",
+                threadId,
+                runId,
+                nodeId: rootNodeId,
+                providerThreadId,
+                providerTurnId,
+                type: "run_interrupt_request",
+                status: "completed",
+                message: "Guard stopped",
+                guardAbort: {
+                  cause: {
+                    kind: "loop_guard",
+                    code: "thrash_circuit_breaker",
+                    role: "interactive",
+                    observedCount: 3,
+                    limit: 3,
+                  },
+                  inFlightAtAbort: 1,
+                  calls: [{ tool: "file_change", input: "edit", status: "unknown" }],
+                },
+              },
+            ]
+          : []),
+        {
+          id: "turn-item:held-workspace-setup",
+          type: "command_execution",
+          status: "running",
+          threadId,
+          runId: heldRunId,
+          nodeId: heldNodeId,
+        },
+      ],
+    } as unknown as OrchestrationV2ThreadProjection;
+    const drained = {
+      ...projection,
+      providerTurns:
+        scenario === "missing turn"
+          ? []
+          : [
+              ...projection.providerTurns,
+              {
+                ...projection.providerTurns[0],
+                id: ProviderTurnId.make("stale-turn"),
+                runAttemptId: RunAttemptId.make("earlier-attempt"),
+                ordinal: 2,
+              },
+            ],
+      nodes: [
+        {
+          id: toolNodeId,
+          threadId,
+          runId,
+          rootNodeId,
+          parentNodeId: rootNodeId,
+          providerThreadId,
+          providerTurnId,
+          kind: "tool_call",
+          status: "completed",
+        },
+      ],
+      turnItems: [
+        {
+          id: "drained",
+          type: "file_change",
+          fileName: "file.ts",
+          diffStr: "SENTINEL",
+          threadId,
+          runId,
+          providerThreadId,
+          providerTurnId,
+          nodeId: toolNodeId,
+          parentItemId: null,
+          ordinal: 4,
+          status: "completed",
+        },
+      ],
+    } as unknown as OrchestrationV2ThreadProjection;
+    const layer = ProviderRuntimeRecovery.layer.pipe(
+      Layer.provide(ServerSettings.layerTest()),
+      Layer.provide(
+        Layer.mergeAll(
+          Layer.mock(ProjectionStore.ProjectionStoreV2)({
+            getRecoveryThreadIds: () => Effect.succeed([threadId]),
+            getRuntimeRecoveryProjection: () => Effect.succeed(projection),
+            getThreadRecords: () => Effect.succeed(drained),
+          }),
+          Layer.mock(EventSink.EventSinkV2)({
+            // The crashed server's last commit, an hour before this restart.
+            lastCommittedAt: Effect.succeed(DateTime.makeUnsafe(0)),
+            commitCommand: (input) => {
+              committedInput = input;
+              return Effect.succeed({ committed: true, cancelledEffectCount: 0 } as never);
+            },
+          }),
+          IdAllocator.layer,
+          Layer.mock(EffectWorker.OrchestrationEffectWorkerV2)({
+            runRecoveryOnce: Effect.succeed(false),
+          }),
+          Layer.mock(EffectOutbox.EffectOutboxV2)({
+            reconcileAfterProcessLoss: Effect.succeed({ requeued: 0, cancelled: 0 }),
+          }),
+        ),
       ),
-    ),
-  );
+    );
 
-  return Effect.gen(function* () {
-    yield* TestClock.adjust("1 hour");
-    const summary =
-      yield* (yield* ProviderRuntimeRecovery.ProviderRuntimeRecoveryService).reconcile("startup");
-    assert.equal(summary.terminalizedRuns, 1);
-    assert.deepEqual(
-      committedInput?.events.flatMap((event) =>
-        event.type === "run.updated" ? [event.payload.id] : [],
-      ),
-      [runId],
-    );
-    assert.deepEqual(
-      (committedInput?.events ?? []).filter(
-        (event) => "runId" in event && event.runId === heldRunId,
-      ),
-      [],
-      "a run waiting for memory keeps its records, its workspace setup included",
-    );
-    const run = committedInput?.events.find((event) => event.type === "run.updated");
-    assert.equal(
-      run?.type === "run.updated" && run.payload.completedAt !== null
-        ? DateTime.toEpochMillis(run.payload.completedAt)
-        : null,
-      0,
-      "a crash-cut run stops at the old server's last commit, not at this restart",
-    );
-    const notices = (committedInput?.events ?? []).flatMap((event) =>
-      event.type === "turn-item.updated" &&
-      event.payload.type === "system_notice" &&
-      event.payload.runId === runId
-        ? [event.payload]
-        : [],
-    );
-    assert.isTrue(
-      (committedInput?.events ?? []).some(
-        (event) => event.type === "run.background-work-cancelled" && event.runId === runId,
-      ),
-    );
-    assert.equal(notices.length, 1, "a cut run gets one notice, which also covers its lost work");
-    assert.equal(notices[0]?.status, "completed");
-    assert.include(notices[0]?.message ?? "", "restarted");
-  }).pipe(Effect.provide(layer));
-});
+    return Effect.gen(function* () {
+      yield* TestClock.adjust("1 hour");
+      const summary =
+        yield* (yield* ProviderRuntimeRecovery.ProviderRuntimeRecoveryService).reconcile("startup");
+      assert.equal(summary.terminalizedRuns, 1);
+      assert.deepEqual(
+        committedInput?.events.flatMap((event) =>
+          event.type === "run.updated" ? [event.payload.id] : [],
+        ),
+        [runId],
+      );
+      assert.deepEqual(
+        (committedInput?.events ?? []).filter(
+          (event) => "runId" in event && event.runId === heldRunId,
+        ),
+        [],
+        "a run waiting for memory keeps its records, its workspace setup included",
+      );
+      const run = committedInput?.events.find((event) => event.type === "run.updated");
+      assert.equal(run?.payload.status, guard ? "interrupted" : "cancelled");
+      assert.lengthOf(
+        (committedInput?.events ?? []).filter(
+          (event) =>
+            event.type === "turn-item.updated" && event.payload.type === "run_interrupt_result",
+        ),
+        guard ? 1 : 0,
+      );
+      assert.equal(run?.payload.abort?.cause.code, guard ? "thrash_circuit_breaker" : undefined);
+      if (guard) {
+        assert.deepEqual(
+          run?.payload.abort?.calls,
+          scenario === "same turn"
+            ? [{ tool: "file_change", input: "edit", status: "completed" }]
+            : [],
+        );
+        assert.equal(run?.payload.abort?.inFlightAtAbort, scenario === "missing turn" ? 1 : 0);
+        assert.deepEqual(
+          committedInput?.effects.map((effect) => effect.request.type),
+          ["run.abort-notify"],
+        );
+      }
+      assert.lengthOf(
+        (committedInput?.effects ?? []).filter(
+          (effect) => effect.request.type === "run.abort-notify",
+        ),
+        guard ? 1 : 0,
+      );
+      assert.equal(
+        run?.type === "run.updated" && run.payload.completedAt !== null
+          ? DateTime.toEpochMillis(run.payload.completedAt)
+          : null,
+        0,
+        "a crash-cut run stops at the old server's last commit, not at this restart",
+      );
+      const notices = (committedInput?.events ?? []).flatMap((event) =>
+        event.type === "turn-item.updated" &&
+        event.payload.type === "system_notice" &&
+        event.payload.runId === runId
+          ? [event.payload]
+          : [],
+      );
+      assert.isTrue(
+        (committedInput?.events ?? []).some(
+          (event) => event.type === "run.background-work-cancelled" && event.runId === runId,
+        ),
+      );
+      assert.equal(notices.length, 1, "a cut run gets one notice, which also covers its lost work");
+      assert.equal(notices[0]?.status, "completed");
+      assert.include(notices[0]?.message ?? "", "restarted");
+    }).pipe(Effect.provide(layer));
+  },
+);
 it.effect(
   "recovery closes a secret card but leaves link and feedback cards and an unread steer open",
   () => {

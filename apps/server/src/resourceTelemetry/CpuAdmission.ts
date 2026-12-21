@@ -8,7 +8,8 @@ import * as Semaphore from "effect/Semaphore";
 import { AGENT_NICE_INCREMENT } from "@t3tools/shared/AgentScope";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 
-import { startYieldingNiceSample } from "./YieldingNiceTime.ts";
+import { startYieldingNiceSample, type YieldingNiceTimeUnreadable } from "./YieldingNiceTime.ts";
+import { readDarwinProcesses, startYieldingNiceSampleDarwin } from "./YieldingNiceTimeDarwin.ts";
 
 /**
  * The busy share per core at and above which a new `t3_command_run` command waits. It is the
@@ -25,9 +26,28 @@ const CPU_READING_TTL = Duration.seconds(2);
 /** The cumulative CPU times `os.cpus()` reports for each core, summed over its states. */
 export interface CpuTimes {
   readonly idle: number;
-  /** Time of processes running niced (nice above 0). */
+  /** Time of processes running niced (nice above 0); always 0 on macOS, which counts it as user. */
   readonly nice: number;
+  readonly user: number;
   readonly total: number;
+}
+
+/** The host counter that lower-priority work's user time lands in. */
+export type YieldingCounter = "nice" | "user";
+
+/** CPU time a lower-priority work sample saw, and the host counter that time must fit in. */
+export interface YieldingTime {
+  readonly ms: number;
+  readonly within: YieldingCounter;
+}
+
+/** Starts a sample of lower-priority work; its `elapsed` is that work's CPU milliseconds since. */
+export interface YieldingSample {
+  readonly start: Effect.Effect<
+    { readonly elapsed: Effect.Effect<number, YieldingNiceTimeUnreadable> },
+    YieldingNiceTimeUnreadable
+  >;
+  readonly within: YieldingCounter;
 }
 
 export interface CpuSaturation {
@@ -48,31 +68,39 @@ export const cpuTimesOf = (cpus: ReadonlyArray<NodeOS.CpuInfo>): ReadonlyArray<C
   cpus.map(({ times }) => ({
     idle: times.idle,
     nice: times.nice,
+    user: times.user,
     total: times.user + times.nice + times.sys + times.idle + times.irq,
   }));
 
-/** Shares of total CPU time in the sample window. Unattributed niced time stays busy. */
+/**
+ * Shares of total CPU time in the sample window. Time no sample attributed to lower-priority work
+ * stays busy, and so does attributed time beyond the host counter that work's time lands in.
+ */
 export function cpuShares(
   before: ReadonlyArray<CpuTimes>,
   after: ReadonlyArray<CpuTimes>,
-  yieldingNiceMs = 0,
+  yielding: YieldingTime = { ms: 0, within: "nice" },
 ) {
   if (before.length === 0 || before.length !== after.length) return null;
   let idle = 0;
   let nice = 0;
+  let user = 0;
   let total = 0;
   for (const [index, start] of before.entries()) {
     idle += after[index]!.idle - start.idle;
     nice += after[index]!.nice - start.nice;
+    user += after[index]!.user - start.user;
     total += after[index]!.total - start.total;
   }
-  if (!(total > 0) || idle < 0 || nice < 0) return null;
-  const excluded = Math.min(nice, Math.max(0, yieldingNiceMs));
+  if (!(total > 0) || idle < 0 || nice < 0 || user < 0) return null;
+  const yieldable = yielding.within === "nice" ? nice : user;
+  const excluded = Math.min(yieldable, Math.max(0, yielding.ms));
   const clamp = (share: number) => Math.min(1, Math.max(0, share));
   return {
     busyShare: clamp((total - idle - excluded) / total),
     nicedShare: clamp(nice / total),
     excludedShare: clamp(excluded / total),
+    yieldableShare: clamp(yieldable / total),
   };
 }
 
@@ -96,7 +124,7 @@ export const make = Effect.fn("CpuAdmission.make")(function* (
     readonly limit?: number;
     readonly window?: Duration.Duration;
     readonly ttl?: Duration.Duration;
-    readonly startYieldingNiceSample?: ReturnType<typeof startYieldingNiceSample>;
+    readonly yielding?: YieldingSample;
   } = {},
 ) {
   const limit = options.limit ?? CPU_BUSY_SHARE_LIMIT;
@@ -104,15 +132,16 @@ export const make = Effect.fn("CpuAdmission.make")(function* (
   const ttlMs = Duration.toMillis(options.ttl ?? CPU_READING_TTL);
   const reading = yield* Semaphore.make(1);
   let last: { readonly atMs: number; readonly saturation: CpuSaturation | null } | null = null;
-  let procReadFailing = false;
-  const yieldingNiceMs = options.startYieldingNiceSample?.pipe(
+  let yieldingReadFailing = false;
+  const yielding = options.yielding;
+  const yieldingMs = yielding?.start.pipe(
     Effect.flatMap(({ elapsed }) => Effect.sleep(window).pipe(Effect.andThen(elapsed))),
-    Effect.tap(() => Effect.sync(() => void (procReadFailing = false))),
+    Effect.tap(() => Effect.sync(() => void (yieldingReadFailing = false))),
     Effect.catch((cause) => {
       // One warning per outage while queued commands repeat the reading.
-      const log = procReadFailing ? Effect.logDebug : Effect.logWarning;
-      procReadFailing = true;
-      return log("CPU admission cannot read niced threads, so niced time counts as busy", {
+      const log = yieldingReadFailing ? Effect.logDebug : Effect.logWarning;
+      yieldingReadFailing = true;
+      return log("CPU admission cannot read lower-priority work, so its time counts as busy", {
         cause,
       }).pipe(Effect.as(null));
     }),
@@ -123,22 +152,29 @@ export const make = Effect.fn("CpuAdmission.make")(function* (
     const before = yield* sample;
     yield* Effect.sleep(window);
     const after = yield* sample;
-    let shares = cpuShares(before, after);
-    // Idle hosts and fully normal-priority loads need only the cheap per-core samples.
+    const within = yielding?.within ?? "nice";
+    let shares = cpuShares(before, after, { ms: 0, within });
+    // Idle hosts and loads with no time in the yielding counter need only the per-core samples.
     if (
-      yieldingNiceMs !== undefined &&
+      yieldingMs !== undefined &&
       shares !== null &&
       shares.busyShare >= limit &&
-      shares.nicedShare > 0
+      shares.yieldableShare > 0
     ) {
-      const elapsed = yield* yieldingNiceMs;
+      const elapsed = yield* yieldingMs;
       if (elapsed !== null) {
-        shares = cpuShares(after, yield* sample, elapsed) ?? shares;
+        shares = cpuShares(after, yield* sample, { ms: elapsed, within }) ?? shares;
       }
     }
     const saturation: CpuSaturation | null =
       shares !== null && shares.busyShare >= limit
-        ? { ...shares, limit, cores: after.length }
+        ? {
+            busyShare: shares.busyShare,
+            nicedShare: shares.nicedShare,
+            excludedShare: shares.excludedShare,
+            limit,
+            cores: after.length,
+          }
         : null;
     last = { atMs: yield* Clock.currentTimeMillis, saturation };
     return saturation;
@@ -150,21 +186,34 @@ export const make = Effect.fn("CpuAdmission.make")(function* (
 });
 
 /**
- * AgentScope launches commands at the server's nice level plus its increment. Only threads
- * with a higher nice value can provide room. Other platforms keep the aggregate busy reading.
+ * AgentScope launches commands at the server's nice level plus its increment. Only work with a
+ * higher nice value can provide room: Linux threads read from /proc, macOS processes from ps.
+ * Other platforms keep the aggregate busy reading.
  */
 export const layer = Layer.effect(
   CpuAdmission,
   Effect.gen(function* () {
-    const linux = (yield* HostProcess.Platform) === "linux";
+    const platform = yield* HostProcess.Platform;
     const sample = Effect.sync(() => cpuTimesOf(NodeOS.cpus()));
-    return yield* linux
-      ? make(sample, {
-          startYieldingNiceSample: Effect.suspend(() =>
-            startYieldingNiceSample(NodeOS.getPriority() + AGENT_NICE_INCREMENT),
-          ),
-        })
-      : make(sample);
+    const commandNice = () => NodeOS.getPriority() + AGENT_NICE_INCREMENT;
+    if (platform === "linux") {
+      return yield* make(sample, {
+        yielding: {
+          within: "nice",
+          start: Effect.suspend(() => startYieldingNiceSample(commandNice())),
+        },
+      });
+    }
+    if (platform === "darwin") {
+      const readProcesses = yield* readDarwinProcesses;
+      return yield* make(sample, {
+        yielding: {
+          within: "user",
+          start: Effect.suspend(() => startYieldingNiceSampleDarwin(commandNice(), readProcesses)),
+        },
+      });
+    }
+    return yield* make(sample);
   }),
 );
 
@@ -179,8 +228,16 @@ export const describeCpuSaturation = ({
   excludedShare,
   limit,
   cores,
-}: CpuSaturation) =>
-  `the CPUs are ${busyShare.toFixed(2)} busy across ${cores} ${cores === 1 ? "core" : "cores"}, at or over the ${limit} limit` +
-  (nicedShare >= NICED_SHARE_WORTH_NAMING
-    ? ` (${nicedShare.toFixed(2)} niced, ${excludedShare.toFixed(2)} excluded from the busy share as lower-priority work)`
-    : "");
+}: CpuSaturation) => {
+  const niced = nicedShare >= NICED_SHARE_WORTH_NAMING;
+  const lowerPriority = [
+    ...(niced ? [`${nicedShare.toFixed(2)} niced`] : []),
+    ...(niced || excludedShare > 0
+      ? [`${excludedShare.toFixed(2)} excluded from the busy share as lower-priority work`]
+      : []),
+  ];
+  return (
+    `the CPUs are ${busyShare.toFixed(2)} busy across ${cores} ${cores === 1 ? "core" : "cores"}, at or over the ${limit} limit` +
+    (lowerPriority.length === 0 ? "" : ` (${lowerPriority.join(", ")})`)
+  );
+};

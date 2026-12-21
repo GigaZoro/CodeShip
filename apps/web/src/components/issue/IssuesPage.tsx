@@ -59,6 +59,7 @@ import {
 } from "~/components/pullRequest/PullRequestListFilters";
 
 import { resolveFilterOptions } from "../pullRequest/pullRequestListOptions";
+import { PullRequestFilterChips } from "../pullRequest/PullRequestViewTabs";
 import { IssueFiltersMenu } from "./IssueListFilterPickers";
 import { issueFilterProjects, issueListTargets, issueProjectKeys } from "./issuesSearch.logic";
 import { ISSUE_SAVED_VIEWS } from "./issueSavedViews";
@@ -85,6 +86,7 @@ import { isCommandPaletteOpen } from "~/commandPaletteBus";
 import { isElectron } from "~/env";
 import { useLiveRefresh } from "~/hooks/useLiveRefresh";
 import { resolveShortcutCommand, shortcutLabelForCommand } from "~/keybindings";
+import { reportShortcutRun } from "~/shortcuts/commandRuns";
 import { isTerminalFocused } from "~/lib/terminalFocus";
 import { usePanelAnimationSettings, usePanelPresence } from "~/panelAnimations";
 import {
@@ -192,6 +194,45 @@ function hostOptionsFor(
   ];
 }
 
+function issueFilterChips(search: IssueListPreferences, hiddenCount: number) {
+  const chips: Array<{ key: string; label: string; remove: Partial<IssueListPreferences> }> = [];
+  if (search.status !== "open") {
+    const option = STATE_TABS.find((item) => item.value === search.status);
+    if (option)
+      chips.push({
+        key: "state",
+        label: t("State: {value}", { value: t(option.label) }),
+        remove: { status: "open" },
+      });
+  }
+  if (search.who !== "all") {
+    const option = INVOLVEMENT_TABS.find((item) => item.value === search.who);
+    if (option) chips.push({ key: "who", label: t(option.label), remove: { who: "all" } });
+  }
+  if (hiddenCount > 0) {
+    chips.push({
+      key: "projects",
+      label: t("Projects: {hidden} hidden", { hidden: hiddenCount }),
+      remove: { hideProjects: undefined },
+    });
+  }
+  if (search.assignee) {
+    chips.push({
+      key: "assignee",
+      label: t("Assignee: {name}", { name: search.assignee }),
+      remove: { assignee: undefined },
+    });
+  }
+  for (const name of search.label ?? []) {
+    chips.push({
+      key: `label:${name}`,
+      label: t("Label: {name}", { name }),
+      remove: { label: search.label?.filter((item) => item !== name) },
+    });
+  }
+  return chips;
+}
+
 export function IssuesPage() {
   const navigate = useNavigate({ from: "/issues" });
   const search = useSearch({ from: "/_chat/issues" });
@@ -211,6 +252,7 @@ export function IssuesPage() {
     environmentLabels,
   );
   const hiddenProjects = issueProjectKeys(search.hideProjects);
+  const selectedLabels = [...new Set(search.label)];
 
   const debouncedQuery = useDebouncedValue(search.q ?? "", 300);
   const listInput: IssueListInput = {
@@ -498,6 +540,7 @@ export function IssuesPage() {
     event.preventDefault();
     event.stopPropagation();
     if (event.repeat) return;
+    reportShortcutRun(event, command);
     if (command === "rightPanel.close") {
       if (!rightPanelTabsRef.current?.closeSelectedTabs()) closeSurfaces([panelSurface]);
     } else toggleRightPanel();
@@ -725,7 +768,7 @@ export function IssuesPage() {
                   involvementOptions={resolveFilterOptions(INVOLVEMENT_TABS, t)}
                   onInvolvement={(who) => updateSearch({ who })}
                   scopes={filterScopes}
-                  labels={search.label ?? []}
+                  labels={selectedLabels}
                   onLabels={(label) => updateSearch({ label })}
                   assignee={search.assignee}
                   onAssignee={(assignee) => updateSearch({ assignee })}
@@ -768,6 +811,10 @@ export function IssuesPage() {
                   <RefreshIcon size="md" refreshing={list.isPending} />
                 </Button>
               </div>
+              <PullRequestFilterChips
+                chips={issueFilterChips({ ...search, label: selectedLabels }, hiddenProjects.size)}
+                onRemove={(chip) => updateSearch(chip.remove)}
+              />
               {listBody}
             </WorkspacePageContainer>
           </div>

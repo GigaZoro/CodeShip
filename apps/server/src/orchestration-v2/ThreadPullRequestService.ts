@@ -94,6 +94,7 @@ const resolveProjectForPullRequestDiscovery = Effect.fn(
   // Post-turn discovery refreshes 15-minute identity caches because agents may add remotes.
   const repositoryIdentity = yield* repositoryIdentities.resolve(project.workspaceRoot, {
     refresh: options?.refresh ?? false,
+    forPullRequests: true,
   });
   return {
     project: { ...project, repositoryIdentity },
@@ -442,19 +443,18 @@ export const make = Effect.gen(function* () {
               { cwd, branch: first.branch },
               { freshGitState: true },
             );
-            const currentIdentity = yield* repositoryIdentities.resolve(project.workspaceRoot, {
-              refresh: true,
-            });
+            const { project: currentProject } = yield* resolveProjectForPullRequestDiscovery(
+              project,
+              repositoryIdentities,
+              { refresh: true },
+            );
             if (
               current === null ||
               current.number !== detected.number ||
               current.url !== detected.url ||
               current.state !== detected.state ||
               current.repositoryKey !== detected.repositoryKey ||
-              !pullRequestMatchesProject(current, {
-                ...project,
-                repositoryIdentity: currentIdentity,
-              })
+              !pullRequestMatchesProject(current, currentProject)
             ) {
               return failBackfill(updates.map((update) => update.thread));
             }

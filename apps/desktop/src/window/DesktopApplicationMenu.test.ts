@@ -114,7 +114,8 @@ const layerDesktopWindow = (selectedAction: Deferred.Deferred<string>) =>
     handleBackendNotReady: Effect.void,
     flushMainWindowBounds: Effect.void,
     prepareCaptureReveal: Effect.void,
-    dispatchMenuAction: (action) => Deferred.succeed(selectedAction, action).pipe(Effect.asVoid),
+    dispatchMenuAction: (action, options) =>
+      Deferred.succeed(selectedAction, `${action} (${options?.origin})`).pipe(Effect.asVoid),
     dispatchSnapShotEvent: () => Effect.void,
     zoomMain: (direction) =>
       Deferred.succeed(selectedAction, `zoom-${direction}`).pipe(Effect.asVoid),
@@ -274,7 +275,10 @@ describe("DesktopApplicationMenu", () => {
         undefined,
         {} as KeyboardEvent,
       );
-      assert.equal(yield* Deferred.await(selectedAction), navigationMenuAction("usage"));
+      assert.equal(
+        yield* Deferred.await(selectedAction),
+        `${navigationMenuAction("usage")} (menu)`,
+      );
     }),
   );
 
@@ -346,6 +350,26 @@ describe("DesktopApplicationMenu", () => {
           assert.isTrue(goMenuItems(templates[2]!).every((item) => item.visible === true));
         }).pipe(Effect.provide(layer));
       }),
+  );
+
+  it.effect("tells the renderer a Settings accelerator press is a keybinding run", () =>
+    Effect.gen(function* () {
+      const selectedAction = yield* Deferred.make<string>();
+      const applicationMenuTemplate =
+        yield* Deferred.make<readonly Electron.MenuItemConstructorOptions[]>();
+      yield* configureMenu(selectedAction, applicationMenuTemplate, { platform: "linux" });
+
+      const file = (yield* Deferred.await(applicationMenuTemplate)).find(
+        (item) => item.label === "File",
+      );
+      const settings = Array.isArray(file?.submenu)
+        ? file.submenu.find((item) => item.label === "Settings...")
+        : undefined;
+      settings?.click?.({} as Electron.MenuItem, undefined, {
+        triggeredByAccelerator: true,
+      } as unknown as KeyboardEvent);
+      assert.equal(yield* Deferred.await(selectedAction), "open-settings (shortcut)");
+    }),
   );
 
   it.effect("applies an identical hidden set again when the rebuild before it failed", () =>

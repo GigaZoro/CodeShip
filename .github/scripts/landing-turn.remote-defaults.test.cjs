@@ -9,8 +9,6 @@ const {
   REMOTE_HOST_ENV,
   REMOTE_HOST_GIT_CONFIG,
   STAGING_REF_PREFIX,
-  landRemote,
-  main,
   testing: {
     RemoteConfigError,
     buildRemoteLandCommand,
@@ -19,6 +17,7 @@ const {
     resolveRemoteConfig,
   },
 } = require("./landing-turn.cjs");
+const { landRemote, main } = require("./landing-turn.api.testkit.cjs");
 const { copyLanderScripts, setup } = require("./landing-turn.repo.testkit.cjs");
 const { runShell } = require("./landing-turn.signals.testkit.cjs");
 const { POSIX_ONLY } = require("./landing-turn.env.testkit.cjs");

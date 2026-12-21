@@ -50,6 +50,7 @@ export function useSidebarMachines(): readonly SidebarMachine[] {
         availability: machineAvailability(environment.connectionState),
         enabled: environment.isEnabled,
         lastSeenAt: environment.lastSeenAt,
+        needsPairing: environment.needsPairing === true,
         ...(localTailscaleReason !== null
           ? { localTailscaleUnavailableReason: localTailscaleReason }
           : {}),

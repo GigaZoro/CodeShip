@@ -6,6 +6,7 @@ import { expect, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Path from "effect/Path";
+import { TestClock } from "effect/testing";
 import { linkDirectory, symlinksSupported } from "@t3tools/shared/testing/symlinks";
 
 import {
@@ -22,11 +23,13 @@ import { sanitizeAntigravityToolPayload } from "./AntigravityProtocol.ts";
 import {
   autoApproved,
   CHILD,
+  detachedProfile,
   invokeStep,
   LAUNCH,
   makeProfile,
   plannerStep,
   ROOT,
+  T0,
   transcriptLines,
 } from "./AntigravityChildWork.testkit.ts";
 
@@ -1219,5 +1222,323 @@ it.layer(NodeServices.layer)("readAntigravityChildWork", (it) => {
           "assistant_message",
         ]);
       }),
+  );
+});
+
+const SECOND = 1_000;
+
+const FINISHED = { step_index: 3, type: "PLANNER_RESPONSE", status: "DONE", content: "done" };
+const RUNNING_TOOL = { step_index: 4, type: "RUN_COMMAND", status: "RUNNING" };
+const FINISHED_TOOL = { step_index: 4, type: "RUN_COMMAND", status: "DONE" };
+const callingTools = (...names: ReadonlyArray<string>) => ({
+  step_index: 2,
+  type: "PLANNER_RESPONSE",
+  status: "DONE",
+  tool_calls: names.map((name) => ({ name })),
+});
+const CALLING_TOOL = callingTools("run_command");
+
+it.layer(NodeServices.layer)("listActiveDetachedAntigravityChildren", (it) => {
+  it.effect("puts a reported child back at work for each later root message", () =>
+    Effect.gen(function* () {
+      const profile = yield* detachedProfile();
+      yield* profile.child(CHILD, "call_child");
+      yield* profile.transcript(CHILD, [FINISHED], T0 + 30 * SECOND);
+      yield* profile.report(CHILD, "report-1", T0 + 60 * SECOND);
+      yield* TestClock.setTime(T0 + 120 * SECOND);
+      expect(yield* profile.list).toEqual({ _tag: "none", recorded: true });
+
+      // A second turn: `send_message` after the report.
+      yield* profile.ask(CHILD, "followup", T0 + 90 * SECOND);
+      expect(yield* profile.list).toEqual({
+        _tag: "active",
+        children: [{ conversationId: CHILD, launchCallIds: ["call_child"] }],
+      });
+      expect(yield* profile.atWork(["call_child", "call_other"])).toEqual(["call_child"]);
+
+      yield* profile.report(CHILD, "report-2", T0 + 100 * SECOND);
+      expect(yield* profile.list).toEqual({ _tag: "none", recorded: true });
+    }),
+  );
+
+  it.effect("keeps a reported child at work while its transcript grows past the report", () =>
+    Effect.gen(function* () {
+      const profile = yield* detachedProfile();
+      yield* profile.child(CHILD, "call_child");
+      yield* profile.report(CHILD, "report", T0 + 60 * SECOND);
+      yield* profile.transcript(CHILD, [FINISHED, RUNNING_TOOL], T0 + 90 * SECOND);
+      yield* TestClock.setTime(T0 + 120 * SECOND);
+      expect((yield* profile.list)._tag).toBe("active");
+      // Quiet past the activity window while its own tool runs.
+      yield* TestClock.setTime(T0 + 90 * SECOND + 11 * 60 * SECOND);
+      expect((yield* profile.list)._tag).toBe("active");
+
+      yield* TestClock.setTime(T0 + 120 * SECOND);
+      yield* profile.transcript(CHILD, [FINISHED_TOOL, FINISHED], T0 + 90 * SECOND);
+      expect(yield* profile.list).toEqual({ _tag: "none", recorded: true });
+
+      // A command it moved to the background still runs after its closing reply.
+      yield* profile.transcript(CHILD, [RUNNING_TOOL, FINISHED], T0 + 90 * SECOND);
+      expect((yield* profile.list)._tag).toBe("active");
+
+      // Its tool finished and its model went quiet for longer than the activity window.
+      yield* profile.transcript(CHILD, [FINISHED, FINISHED_TOOL], T0 + 90 * SECOND);
+      yield* TestClock.setTime(T0 + 90 * SECOND + 11 * 60 * SECOND);
+      expect(yield* profile.list).toEqual({ _tag: "none", recorded: true });
+    }),
+  );
+
+  it.effect("holds a quiet child while a tool of its turn runs, as long as a silent command", () =>
+    Effect.gen(function* () {
+      const profile = yield* detachedProfile();
+      yield* profile.child(CHILD, "call_child");
+      const quietTurn = (lines: ReadonlyArray<Record<string, unknown>>) =>
+        profile.transcript(CHILD, lines, T0 + 60 * SECOND);
+      yield* TestClock.setTime(T0 + 60 * SECOND + 20 * 60 * SECOND);
+      const active = {
+        _tag: "active",
+        children: [{ conversationId: CHILD, launchCallIds: ["call_child"] }],
+      };
+      const none = { _tag: "none", recorded: true };
+
+      yield* quietTurn([CALLING_TOOL, RUNNING_TOOL]);
+      expect(yield* profile.list).toEqual(active);
+      yield* quietTurn([CALLING_TOOL]);
+      expect(yield* profile.list).toEqual(active);
+
+      // A reply's tools run one after another, and each writes its result when it returns.
+      const batch = callingTools("view_file", "run_command");
+      const viewed = { step_index: 3, type: "VIEW_FILE", status: "DONE" };
+      yield* quietTurn([batch, viewed]);
+      expect(yield* profile.list).toEqual(active);
+      yield* quietTurn([batch, viewed, { step_index: 4, type: "CHECKPOINT", status: "DONE" }]);
+      expect(yield* profile.list).toEqual(active);
+      yield* quietTurn([batch, viewed, { ...FINISHED_TOOL, step_index: 5 }]);
+      expect(yield* profile.list).toEqual(none);
+
+      // A call a hook denied ends in an error message, and the reply's next call still runs.
+      const denied = { step_index: 3, type: "ERROR_MESSAGE", status: "ERROR" };
+      yield* quietTurn([batch, denied]);
+      expect(yield* profile.list).toEqual(active);
+      yield* quietTurn([batch, denied, FINISHED_TOOL]);
+      expect(yield* profile.list).toEqual(none);
+
+      // A `schedule` timer returns at once, still running, and the child closes its turn.
+      const timer = { step_index: 3, type: "GENERIC", status: "RUNNING" };
+      const scheduled = [callingTools("schedule"), timer, FINISHED];
+      yield* quietTurn(scheduled);
+      expect(yield* profile.list).toEqual(active);
+      const fired = { step_index: 5, type: "SYSTEM_MESSAGE", status: "DONE" };
+      yield* quietTurn([...scheduled, fired, { ...FINISHED, step_index: 6 }]);
+      expect(yield* profile.list).toEqual(none);
+
+      yield* quietTurn([{ ...CALLING_TOOL, status: "CANCELED" }]);
+      expect(yield* profile.list).toEqual(none);
+      yield* quietTurn([CALLING_TOOL, { ...timer, status: "INVALID" }]);
+      expect(yield* profile.list).toEqual(none);
+      yield* quietTurn([CALLING_TOOL, { ...timer, status: "WAITING" }]);
+      expect(yield* profile.list).toEqual(active);
+      yield* profile.write(
+        [CHILD, ".system_generated", "logs", "transcript.jsonl"],
+        `${JSON.stringify(FINISHED_TOOL)}\n{"step_index":5,"ty`,
+        T0 + 60 * SECOND,
+      );
+      expect(yield* profile.list).toEqual(active);
+
+      yield* quietTurn([CALLING_TOOL, RUNNING_TOOL]);
+      yield* TestClock.setTime(T0 + 60 * SECOND + 31 * 60 * SECOND);
+      expect(yield* profile.list).toEqual(none);
+    }),
+  );
+
+  it.effect("treats more quiet children than it reads for a running tool as possibly at work", () =>
+    Effect.gen(function* () {
+      const profile = yield* detachedProfile();
+      yield* Effect.forEach(
+        Array.from({ length: 65 }, (_, index) => `child-${index}`),
+        (id) =>
+          Effect.andThen(
+            profile.child(id, `call_${id}`),
+            profile.transcript(id, [CALLING_TOOL, FINISHED_TOOL], T0 + 60 * SECOND),
+          ),
+        { concurrency: 16, discard: true },
+      );
+      yield* TestClock.setTime(T0 + 60 * SECOND + 15 * 60 * SECOND);
+      expect(yield* profile.list).toEqual({ _tag: "bounded_unknown" });
+
+      yield* TestClock.setTime(T0 + 60 * SECOND + 31 * 60 * SECOND);
+      expect(yield* profile.list).toEqual({ _tag: "none", recorded: true });
+    }),
+  );
+
+  it.effect("keeps a child at work while a reply's line lands after its own results", () =>
+    Effect.gen(function* () {
+      const profile = yield* detachedProfile();
+      yield* profile.child(CHILD, "call_child");
+      yield* profile.report(CHILD, "report", T0 + 60 * SECOND);
+      // Reply 4 still streams, so only the result of the call it started is written; the
+      // longest stream seen in real transcripts ran 6.5 minutes.
+      const streaming = [
+        CALLING_TOOL,
+        { ...FINISHED_TOOL, step_index: 3 },
+        { ...FINISHED_TOOL, step_index: 5 },
+      ];
+      yield* profile.transcript(CHILD, streaming, T0 + 90 * SECOND);
+      yield* TestClock.setTime(T0 + 90 * SECOND + 7 * 60 * SECOND);
+      expect((yield* profile.list)._tag).toBe("active");
+    }),
+  );
+
+  it.effect("reads a quiet child's turn as far back as the transcript's bounded tail", () =>
+    Effect.gen(function* () {
+      const profile = yield* detachedProfile();
+      yield* profile.child(CHILD, "call_child");
+      const quietTurn = (lines: ReadonlyArray<Record<string, unknown>>) =>
+        profile.transcript(CHILD, lines, T0 + 60 * SECOND);
+      yield* TestClock.setTime(T0 + 60 * SECOND + 20 * 60 * SECOND);
+      const views = (count: number, from: number) =>
+        Array.from({ length: count }, (_, index) => ({
+          step_index: from + index,
+          type: "VIEW_FILE",
+          status: "DONE",
+          content: "x".repeat(30 * 1024),
+        }));
+      const viewing = (count: number) => Array.from({ length: count }, () => "view_file");
+      const background = { step_index: 3, type: "RUN_COMMAND", status: "RUNNING" };
+
+      // Past the first 64 KiB, in a transcript the 256 KiB tail holds whole.
+      yield* quietTurn([callingTools("run_command", ...viewing(4)), background, ...views(4, 4)]);
+      expect((yield* profile.list)._tag).toBe("active");
+
+      // Without a turn start in the tail, the steps it holds decide, and no older one counts.
+      yield* quietTurn([
+        callingTools(...viewing(9), "run_command"),
+        ...views(9, 3),
+        { ...background, step_index: 12 },
+      ]);
+      expect((yield* profile.list)._tag).toBe("active");
+      yield* quietTurn([callingTools("run_command", ...viewing(9)), background, ...views(9, 4)]);
+      expect(yield* profile.list).toEqual({ _tag: "none", recorded: true });
+    }),
+  );
+
+  it.effect("treats more active children or messages than it reads as possibly at work", () =>
+    Effect.gen(function* () {
+      const crowded = yield* detachedProfile();
+      yield* Effect.forEach(
+        Array.from({ length: 65 }, (_, index) => `child-${index}`),
+        (id) => crowded.child(id, `call_${id}`),
+        { concurrency: 16, discard: true },
+      );
+      yield* TestClock.setTime(T0 + 60 * SECOND);
+      expect(yield* crowded.list).toEqual({ _tag: "bounded_unknown" });
+      expect(yield* crowded.atWork(["call_a", "call_b"])).toEqual(["call_a", "call_b"]);
+
+      const busyChild = yield* detachedProfile();
+      yield* busyChild.child(CHILD, "call_child");
+      yield* busyChild.report(CHILD, "report", T0 + 60 * SECOND);
+      yield* Effect.forEach(
+        Array.from({ length: 256 }, (_, index) => `ask-${index}`),
+        (name) => busyChild.ask(CHILD, name, T0 + 30 * SECOND),
+        { concurrency: 16, discard: true },
+      );
+      expect(yield* busyChild.list).toEqual({ _tag: "bounded_unknown" });
+
+      // The root keeps its newest 1024 messages, and reads no inbox of more than 4096 entries.
+      const busyRoot = yield* detachedProfile();
+      yield* busyRoot.child(CHILD, "call_child");
+      yield* busyRoot.report(CHILD, "report", T0 + 60 * SECOND);
+      yield* Effect.forEach(
+        Array.from({ length: 4095 }, (_, index) => `other-${index}`),
+        (name) => busyRoot.report("other", name, T0 + 30 * SECOND),
+        { concurrency: 64, discard: true },
+      );
+      expect(yield* busyRoot.list).toEqual({ _tag: "none", recorded: true });
+      yield* busyRoot.report("other", "one-more", T0 + 30 * SECOND);
+      expect(yield* busyRoot.list).toEqual({ _tag: "bounded_unknown" });
+    }),
+  );
+
+  it.effect("lets children quiet past the activity window end the turn", () =>
+    Effect.gen(function* () {
+      const profile = yield* detachedProfile();
+      // Never reported: crashed, or a record left from an older turn.
+      yield* Effect.forEach(
+        Array.from({ length: 70 }, (_, index) => `child-${index}`),
+        (id) => profile.child(id, `call_${id}`),
+        { concurrency: 16, discard: true },
+      );
+      yield* TestClock.setTime(T0 + 5 * 60 * SECOND);
+      expect(yield* profile.list).toEqual({ _tag: "bounded_unknown" });
+
+      yield* TestClock.setTime(T0 + 30 * 60 * SECOND);
+      expect(yield* profile.list).toEqual({ _tag: "none", recorded: true });
+    }),
+  );
+
+  it.effect("counts a message into a quiet child's inbox as activity", () =>
+    Effect.gen(function* () {
+      const profile = yield* detachedProfile();
+      yield* profile.child(CHILD, "call_child");
+      yield* TestClock.setTime(T0 + 30 * 60 * SECOND);
+      expect(yield* profile.list).toEqual({ _tag: "none", recorded: true });
+
+      yield* profile.ask(CHILD, "followup", T0 + 29 * 60 * SECOND);
+      expect(yield* profile.list).toEqual({
+        _tag: "active",
+        children: [{ conversationId: CHILD, launchCallIds: ["call_child"] }],
+      });
+    }),
+  );
+
+  it.effect("skips killed children before counting them against the bound", () =>
+    Effect.gen(function* () {
+      const profile = yield* detachedProfile();
+      yield* Effect.forEach(
+        Array.from({ length: 65 }, (_, index) => `child-${index}`),
+        (id) => profile.child(id, `call_${id}`, "SUBAGENT_STATE_KILLED"),
+        { concurrency: 16, discard: true },
+      );
+      yield* profile.child(CHILD, "call_child");
+      yield* profile.transcript(CHILD, [FINISHED], T0 + 30 * SECOND);
+      yield* profile.report(CHILD, "report", T0 + 60 * SECOND);
+      yield* TestClock.setTime(T0 + 120 * SECOND);
+      expect(yield* profile.list).toEqual({ _tag: "none", recorded: true });
+    }),
+  );
+
+  it.effect("reads the root's newest reports past its file bound", () =>
+    Effect.gen(function* () {
+      const profile = yield* detachedProfile();
+      yield* profile.child(CHILD, "call_child");
+      yield* Effect.forEach(
+        Array.from({ length: 1024 }, (_, index) => `other-${index}`),
+        (name) => profile.report("other-child", name, T0 + 10 * SECOND),
+        { concurrency: 16, discard: true },
+      );
+      yield* profile.report(CHILD, "report", T0 + 60 * SECOND);
+      yield* TestClock.setTime(T0 + 120 * SECOND);
+      expect(yield* profile.list).toEqual({ _tag: "none", recorded: true });
+    }),
+  );
+
+  it.effect("skips messages it cannot decode instead of holding the turn", () =>
+    Effect.gen(function* () {
+      const profile = yield* detachedProfile();
+      yield* profile.child(CHILD, "call_child");
+      yield* profile.report(CHILD, "report", T0 + 60 * SECOND);
+      yield* profile.write(
+        [ROOT, ".system_generated", "messages", "torn.json"],
+        "{",
+        T0 + 61 * SECOND,
+      );
+      yield* profile.write(
+        [CHILD, ".system_generated", "messages", "unsent.json"],
+        JSON.stringify({ content: "no sender" }),
+        T0 + 61 * SECOND,
+      );
+      yield* TestClock.setTime(T0 + 120 * SECOND);
+      expect(yield* profile.list).toEqual({ _tag: "none", recorded: true });
+    }),
   );
 });

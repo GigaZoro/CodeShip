@@ -1379,6 +1379,40 @@ it.effect("a link back the box does not make still links it, and the agent hears
   ),
 );
 
+it.effect("a link back whose answer was lost tells the agent it is unknown, not refused", () =>
+  withBoth((a, b) =>
+    Effect.gen(function* () {
+      yield* seedThread(a);
+      yield* a.call({ url: b.url });
+      const card = yield* pendingCard(a);
+      const back = { status: "unconfirmed", message: "Box may have linked back." } as const;
+      yield* Ref.set(a.backOutcome, back);
+      const pairing = yield* b.auth.issuePairingCredential();
+
+      const result = yield* a.requests.answer(
+        {
+          threadId,
+          turnItemId: card.id,
+          answer: {
+            type: "link",
+            urls: [b.url],
+            access: "full-access",
+            pairingCode: pairing.credential,
+            reverse: { access: "auto" },
+          },
+        },
+        OWNER,
+      );
+
+      expect(result).toEqual({ linked: true, back });
+      const { messages } = yield* outcomeMessages(a);
+      expect(messages[0]!.text).toContain(
+        "Whether Box was also linked back to this machine is unknown: its answer was lost.",
+      );
+    }),
+  ),
+);
+
 it.effect("a refused link tells a client that asked to link back it was not linked at all", () =>
   withBoth((a, b) =>
     Effect.gen(function* () {

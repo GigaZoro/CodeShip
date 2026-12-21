@@ -3,14 +3,12 @@ import type {
   OrchestrationV2DomainEvent,
   OrchestrationV2Run,
 } from "@t3tools/contracts/orchestrationV2";
-import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Result from "effect/Result";
 import * as Stream from "effect/Stream";
-import { canOpenTcp } from "../cloud/ConnectReachability.ts";
 import * as UpdateDrain from "../cloud/updateDrain.ts";
 import * as DueHint from "../scheduling/DueHint.ts";
 import * as Scheduler from "../scheduling/Scheduler.ts";
@@ -27,47 +25,9 @@ import {
   recordNetworkRecoveryRetry,
   RESUME_DELAYS_MS,
 } from "./NetworkRecoveryPlan.ts";
+import { DriverNetworkProbe, NetworkProbe } from "./NetworkProbe.ts";
 
 const OFFLINE_RECHECK_MS = 30_000;
-
-// Any of these answering means the internet is back. The providers' own hosts, so a captive
-// portal or a LAN-only link does not count.
-const PROBE_HOSTS = ["api.anthropic.com", "chatgpt.com"];
-
-/** Where a probe connects: the HTTPS proxy when one is set, since providers go through it. */
-export function probeTargets(
-  env: Readonly<Record<string, string | undefined>>,
-  hosts: ReadonlyArray<string> = PROBE_HOSTS,
-): ReadonlyArray<{ readonly host: string; readonly port: number }> {
-  const proxy = env.HTTPS_PROXY ?? env.https_proxy ?? env.ALL_PROXY ?? env.all_proxy;
-  if (proxy !== undefined && URL.canParse(proxy)) {
-    const url = new URL(proxy);
-    if (url.hostname !== "") {
-      return [
-        { host: url.hostname, port: Number(url.port) || (url.protocol === "https:" ? 443 : 80) },
-      ];
-    }
-  }
-  return (hosts.length > 0 ? hosts : PROBE_HOSTS).map((host) => ({ host, port: 443 }));
-}
-
-const canReachTargets = (hosts?: ReadonlyArray<string>) =>
-  Effect.forEach(probeTargets(process.env, hosts), ({ host, port }) => canOpenTcp(host, port), {
-    concurrency: "unbounded",
-  }).pipe(Effect.map((reached) => reached.some(Boolean)));
-
-/** Whether the internet answers now. Tests replace it. */
-export class NetworkProbe extends Context.Reference<Effect.Effect<boolean>>(
-  "t3/orchestration-v2/NetworkProbe",
-  { defaultValue: () => canReachTargets() },
-) {}
-
-/** Whether a driver's declared control-plane hosts answer now. Tests replace it. */
-export class DriverNetworkProbe extends Context.Reference<
-  (hosts: ReadonlyArray<string>) => Effect.Effect<boolean>
->("t3/orchestration-v2/DriverNetworkProbe", {
-  defaultValue: () => (hosts) => canReachTargets(hosts),
-}) {}
 
 // Counted in probes, not wall time: a wait that spans a sleep still gets this many probes awake.
 const MAX_OFFLINE_RECHECKS = 10;
@@ -220,6 +180,7 @@ const makeSweep = Effect.gen(function* () {
             OrchestratorCommandPreviouslyRejectedError: refuse,
             OrchestratorDispatchError: refuse,
             OrchestratorRecoveryLimitReachedError: refuse,
+            OrchestratorResumeRefusedError: refuse,
             // Not refused for good: the thread is a candidate again once its snooze or deferral ends.
             OrchestratorContinuationSnoozedError: () =>
               Effect.sync(() => {

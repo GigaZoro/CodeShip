@@ -10,6 +10,7 @@ import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
+import * as Logger from "effect/Logger";
 import * as Option from "effect/Option";
 import * as Queue from "effect/Queue";
 import * as Ref from "effect/Ref";
@@ -89,13 +90,14 @@ const accessToken = (token: string, scope = AuthStandardClientScopes.join(" ")) 
     scope,
   });
 
-const authInvalid = () =>
+const authInvalid = (dpopFailureReason?: string) =>
   Response.json(
     {
       _tag: "EnvironmentAuthInvalidError",
       code: "auth_invalid",
       reason: "invalid_credential",
       traceId: "trace-auth-invalid",
+      ...(dpopFailureReason === undefined ? {} : { dpopFailureReason }),
     },
     { status: 401 },
   );
@@ -144,7 +146,8 @@ const makeHarness = Effect.fn("TestRemoteAuthorization.makeHarness")(function* (
   const session = yield* Ref.make<Option.Option<ClientCapabilities.CloudSessionIdentity>>(
     Option.some({ accountId: "account-1" }),
   );
-  const thumbprint = yield* Ref.make("thumbprint-1");
+  /** Null stands for a key this device could not load. */
+  const thumbprint = yield* Ref.make<string | null>("thumbprint-1");
   const tokenReads = yield* Queue.unbounded<EnvironmentId>();
   const proofInputs = yield* Ref.make<
     ReadonlyArray<{
@@ -179,7 +182,16 @@ const makeHarness = Effect.fn("TestRemoteAuthorization.makeHarness")(function* (
       }),
   });
   const signer = ManagedRelay.ManagedRelayDpopSigner.of({
-    thumbprint: Ref.get(thumbprint),
+    thumbprint: Ref.get(thumbprint).pipe(
+      Effect.filterOrFail(
+        (current): current is string => current !== null,
+        () =>
+          new ManagedRelay.ManagedRelayDpopKeyLoadError({
+            keyStore: "indexed-db",
+            cause: new Error("key store unavailable"),
+          }),
+      ),
+    ),
     createProof: (proofInput) =>
       Ref.update(proofInputs, (current) => [...current, proofInput]).pipe(
         Effect.as(`proof:${proofInput.url}`),
@@ -513,6 +525,272 @@ describe("RemoteEnvironmentAuthorization", () => {
         });
         yield* connect.pipe(Effect.provide(harness.layer));
         expect(requestsTo(harness, "/oauth/token")).toBe(0);
+      }),
+    );
+  });
+
+  describe("a direct DPoP sign-in bound to this device's proof key", () => {
+    const connection = { connectionId: "direct-1", httpBaseUrl: ENDPOINT.httpBaseUrl };
+    const signedIn = (proofKeyThumbprint?: string) =>
+      new DpopConnectionCredential({
+        accessToken: "expired-direct-token",
+        expiresAtEpochMs: 0,
+        ...(proofKeyThumbprint === undefined ? {} : { proofKeyThumbprint }),
+      });
+    const authorize = RemoteEnvironmentAuthorization.RemoteEnvironmentAuthorization.pipe(
+      Effect.flatMap((remote) => remote.authorizeDirectDpopHttp(connection)),
+    );
+    const stored = ConnectionCredentialStore.ConnectionCredentialStore.pipe(
+      Effect.flatMap((credentials) => credentials.get("direct-1")),
+      Effect.map(Option.getOrThrow),
+    );
+    const keyLost = {
+      _tag: "ConnectionBlockedError",
+      reason: "authentication",
+      hop: "device",
+      failureCause: "key_lost",
+    };
+
+    it.effect("asks to pair again, without a request, once the key it was bound to is gone", () =>
+      Effect.gen(function* () {
+        const harness = yield* makeHarness({
+          responses: [],
+          credentials: [["direct-1", signedIn("thumbprint-1")]],
+        });
+        yield* Ref.set(harness.thumbprint, "thumbprint-2");
+
+        const failures = yield* Effect.forEach([authorize, authorize], Effect.flip).pipe(
+          Effect.provide(harness.layer),
+        );
+
+        expect(failures).toMatchObject([keyLost, keyLost]);
+        expect(harness.fetch.calls).toEqual([]);
+        expect(yield* Ref.get(harness.proofInputs)).toEqual([]);
+      }),
+    );
+
+    it.effect("detects a lost key without a request from a pre-thumbprint token's jkt claim", () =>
+      Effect.gen(function* () {
+        const oldThumbprint = "a".repeat(43);
+        const newThumbprint = "b".repeat(43);
+        const payload = Buffer.from(
+          JSON.stringify({
+            v: 1,
+            kind: "session",
+            sid: "session-1",
+            sub: "one-time-token",
+            method: "dpop-access-token",
+            jkt: oldThumbprint,
+            rnw: 1,
+            iat: 0,
+            exp: 1,
+          }),
+        ).toString("base64url");
+        const legacyCredential = new DpopConnectionCredential({
+          accessToken: `${payload}.signature`,
+          expiresAtEpochMs: 0,
+        });
+        const harness = yield* makeHarness({
+          responses: [],
+          credentials: [["direct-1", legacyCredential]],
+        });
+        yield* Ref.set(harness.thumbprint, newThumbprint);
+
+        const failure = yield* authorize.pipe(Effect.flip, Effect.provide(harness.layer));
+
+        expect(failure).toMatchObject(keyLost);
+        expect(harness.fetch.calls).toEqual([]);
+        expect(yield* Ref.get(harness.proofInputs)).toEqual([]);
+      }),
+    );
+
+    it.effect(
+      "renews a pre-thumbprint token whose jkt claim matches this device's current key",
+      () =>
+        Effect.gen(function* () {
+          const currentThumbprint = "a".repeat(43);
+          const payload = Buffer.from(
+            JSON.stringify({
+              v: 1,
+              kind: "session",
+              sid: "session-1",
+              sub: "one-time-token",
+              method: "dpop-access-token",
+              jkt: currentThumbprint,
+              rnw: 1,
+              iat: 0,
+              exp: 1,
+            }),
+          ).toString("base64url");
+          const legacyCredential = new DpopConnectionCredential({
+            accessToken: `${payload}.signature`,
+            expiresAtEpochMs: 0,
+          });
+          const harness = yield* makeHarness({
+            responses: [accessToken("renewed-direct-token")],
+            credentials: [["direct-1", legacyCredential]],
+          });
+          yield* Ref.set(harness.thumbprint, currentThumbprint);
+
+          const [authorized, saved] = yield* Effect.all([authorize, stored]).pipe(
+            Effect.provide(harness.layer),
+          );
+
+          expect(authorized.accessToken).toBe("renewed-direct-token");
+          expect(saved).toMatchObject({
+            accessToken: "renewed-direct-token",
+            proofKeyThumbprint: currentThumbprint,
+          });
+        }),
+    );
+
+    it.effect("leaves a malformed legacy jkt claim to host-side renewal", () =>
+      Effect.gen(function* () {
+        for (const malformed of ["   ", "short", `${"a".repeat(42)}!`, `${"a".repeat(42)}=`]) {
+          const payload = Buffer.from(
+            JSON.stringify({
+              v: 1,
+              kind: "session",
+              sid: "session-1",
+              sub: "one-time-token",
+              method: "dpop-access-token",
+              jkt: malformed,
+              rnw: 1,
+              iat: 0,
+              exp: 1,
+            }),
+          ).toString("base64url");
+          const legacyCredential = new DpopConnectionCredential({
+            accessToken: `${payload}.signature`,
+            expiresAtEpochMs: 0,
+          });
+          const harness = yield* makeHarness({
+            responses: [authInvalid()],
+            credentials: [["direct-1", legacyCredential]],
+          });
+
+          const failure = yield* authorize.pipe(Effect.flip, Effect.provide(harness.layer));
+
+          expect(failure).toMatchObject({
+            _tag: "ConnectionBlockedError",
+            reason: "authentication",
+            hop: "server",
+          });
+          expect(failure.failureCause).toBeUndefined();
+          expect(requestsTo(harness, "/oauth/token")).toBe(1);
+        }
+      }),
+    );
+
+    it.effect("renews as before while the key is unchanged", () =>
+      Effect.gen(function* () {
+        const harness = yield* makeHarness({
+          responses: [accessToken("renewed-direct-token")],
+          credentials: [["direct-1", signedIn("thumbprint-1")]],
+        });
+
+        const [authorized, saved] = yield* Effect.all([authorize, stored]).pipe(
+          Effect.provide(harness.layer),
+        );
+
+        expect(authorized.accessToken).toBe("renewed-direct-token");
+        expect(saved).toMatchObject({
+          accessToken: "renewed-direct-token",
+          proofKeyThumbprint: "thumbprint-1",
+        });
+      }),
+    );
+
+    it.effect("binds a sign-in saved before keys were recorded to the key that renews it", () =>
+      Effect.gen(function* () {
+        const harness = yield* makeHarness({
+          responses: [accessToken("renewed-direct-token")],
+          credentials: [["direct-1", signedIn()]],
+        });
+
+        const saved = yield* authorize.pipe(Effect.andThen(stored), Effect.provide(harness.layer));
+
+        expect(saved).toMatchObject({ proofKeyThumbprint: "thumbprint-1" });
+      }),
+    );
+
+    it.effect("asks to pair again when the host says the sign-in belongs to another key", () =>
+      Effect.gen(function* () {
+        const harness = yield* makeHarness({
+          responses: [authInvalid("key_mismatch")],
+          credentials: [["direct-1", signedIn()]],
+        });
+
+        const failure = yield* authorize.pipe(Effect.flip, Effect.provide(harness.layer));
+
+        expect(failure).toMatchObject({ ...keyLost, traceId: "trace-auth-invalid" });
+      }),
+    );
+
+    it.effect("keeps a revoked sign-in apart from a lost key", () =>
+      Effect.gen(function* () {
+        const harness = yield* makeHarness({
+          responses: [authInvalid()],
+          credentials: [["direct-1", signedIn("thumbprint-1")]],
+        });
+
+        const failure = yield* authorize.pipe(Effect.flip, Effect.provide(harness.layer));
+
+        expect(failure).toMatchObject({ reason: "authentication", hop: "server" });
+        expect(failure.failureCause).toBeUndefined();
+      }),
+    );
+
+    it.effect(
+      "warns once per lost sign-in, again for a new sign-in lost later, and never logs keys",
+      () =>
+        Effect.gen(function* () {
+          const logs: Array<unknown> = [];
+          const harness = yield* makeHarness({
+            responses: [accessToken("renewed-direct-token")],
+            credentials: [["direct-1", signedIn("thumbprint-1")]],
+          });
+          const pairAgain = ConnectionCredentialStore.ConnectionCredentialStore.pipe(
+            Effect.flatMap((credentials) => credentials.put("direct-1", signedIn("thumbprint-2"))),
+          );
+
+          yield* Effect.gen(function* () {
+            yield* Ref.set(harness.thumbprint, "thumbprint-2");
+            yield* Effect.forEach([authorize, authorize], Effect.flip);
+            yield* pairAgain;
+            yield* authorize;
+            yield* Ref.set(harness.thumbprint, "thumbprint-3");
+            yield* Effect.forEach([authorize, authorize], Effect.flip);
+          }).pipe(
+            Effect.provide(
+              Layer.merge(
+                harness.layer,
+                Logger.layer([Logger.make(({ message }) => logs.push(message))], {
+                  mergeWithExisting: false,
+                }),
+              ),
+            ),
+          );
+
+          const warnings = logs.filter((message) => JSON.stringify(message).includes("proof key"));
+          expect(warnings).toHaveLength(2);
+          expect(JSON.stringify(logs)).not.toContain("thumbprint-");
+        }),
+    );
+
+    it.effect("reports a key this device cannot load as a device fault, not a lost sign-in", () =>
+      Effect.gen(function* () {
+        const harness = yield* makeHarness({
+          responses: [],
+          credentials: [["direct-1", signedIn("thumbprint-1")]],
+        });
+        yield* Ref.set(harness.thumbprint, null);
+
+        const failure = yield* authorize.pipe(Effect.flip, Effect.provide(harness.layer));
+
+        expect(failure).toMatchObject({ reason: "configuration", hop: "device" });
+        expect(failure.failureCause).toBeUndefined();
+        expect(harness.fetch.calls).toEqual([]);
       }),
     );
   });

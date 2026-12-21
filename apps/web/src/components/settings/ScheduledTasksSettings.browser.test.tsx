@@ -88,6 +88,7 @@ const state = vi.hoisted(() => ({
   tasksLoaded: true,
   remove: vi.fn(),
   checked: false,
+  sharing: false,
   describes: false,
   tasks: [] as ScheduledTask[],
   linked: [] as LinkedScheduledTaskMachine[],
@@ -141,8 +142,9 @@ function setup() {
   state.linked = [];
   state.secondary = false;
   state.third = false;
-  state.runs.mockClear();
+  state.runs.mockReset();
   state.checked = false;
+  state.sharing = false;
   state.describes = false;
   state.providers = Atom.make<ReadonlyArray<ServerProvider>>([]);
   state.settings = DEFAULT_UNIFIED_SETTINGS;
@@ -180,6 +182,8 @@ function environment() {
             capabilities: {
               oneTimeSchedules: true,
               scheduledTaskGroups: true,
+              sharedScheduledTasks: state.sharing,
+              scheduledTaskRunHistory: true,
               linkedScheduledTasks: state.linked.length > 0,
               threadFolders: true,
               ...(state.describes ? { scheduledTaskDescriptions: true } : {}),
@@ -632,6 +636,36 @@ describe("ScheduledTasksSettings", () => {
     await userEvent.keyboard(" ");
     await expect.element(screen.getByText("Review issues")).toBeVisible();
     expect(state.runs).not.toHaveBeenCalled();
+
+    const runs = ["machine_full", "main_red", "drain_priority", "older_retry"].map(
+      (skipReason, index) => {
+        const at = `2026-09-17T00:0${index}:00.000Z`;
+        return {
+          id: skipReason,
+          trigger: "scheduled",
+          scheduledFor: at,
+          startedAt: at,
+          completedAt: at,
+          outcome: "skipped",
+          threadId: null,
+          error: null,
+          skipReason,
+          ranOn: null,
+          failover: null,
+        };
+      },
+    );
+    state.runs.mockReturnValue(Atom.make(AsyncResult.success({ runs })));
+    await screen.getByRole("button", { name: "Run history for Repair backups" }).click();
+    const history = page.getByRole("dialog");
+    for (const reason of [
+      "No implementation slots were available on this machine.",
+      "Checks on main failed, so new work is paused.",
+      "The next slot was reserved for scheduled work to finish an existing change.",
+      "Another task in this repository was waiting longer for a slot.",
+    ]) {
+      await expect.element(history.getByText(reason, { exact: true })).toBeVisible();
+    }
   });
 
   it("judges an offline linked task at the last successful read, even after a later failed check", async () => {
@@ -876,6 +910,24 @@ describe("ScheduledTasksSettings", () => {
     await using screen = await renderSettings();
     await screen.getByRole("button", { name: "New task" }).click();
     await expect.element(page.getByLabelText("Runs on")).toHaveTextContent("Laptop");
+  });
+
+  it("counts the selected machines and keeps unsaved changes when discarding is cancelled", async () => {
+    setup();
+    state.secondary = true;
+    state.sharing = true;
+    await using screen = await renderSettings({ extra: <ConfirmDialogHost /> });
+    await screen.getByRole("button", { name: "New task" }).click();
+    const sheet = page.getByRole("dialog");
+    await sheet.getByRole("button", { name: "Every machine" }).click();
+    expect(sheet.getByText("2 selected").query()).toBeTruthy();
+    const secondary = sheet.getByRole("checkbox", { name: "Run on Secondary" });
+    await secondary.click();
+    await expect.element(sheet.getByText("1 selected")).toBeVisible();
+    await sheet.getByRole("button", { name: "Cancel" }).click();
+    await page.getByRole("alertdialog").getByRole("button", { name: "Cancel" }).click();
+    await expect.element(secondary).not.toBeChecked();
+    expect(state.upsert).not.toHaveBeenCalled();
   });
 
   it("disables creation without a connected target", async () => {

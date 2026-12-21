@@ -1,5 +1,7 @@
 import { DesktopSshEnvironmentTargetSchema, EnvironmentId } from "@t3tools/contracts";
+import * as Base64Url from "effect/encoding/Base64Url";
 import * as Option from "effect/Option";
+import * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
 
 import {
@@ -70,8 +72,43 @@ export class DpopConnectionCredential extends Schema.TaggedClass<DpopConnectionC
   {
     accessToken: Schema.String,
     expiresAtEpochMs: Schema.Number,
+    /**
+     * The RFC 7638 thumbprint of the key the host bound this token to. Absent on credentials
+     * saved before it was recorded; `dpopCredentialProofKeyThumbprint` falls back to the token's
+     * signed `jkt` claim and the next renewal persists this field.
+     */
+    proofKeyThumbprint: Schema.optionalKey(Schema.String),
   },
 ) {}
+
+// RFC 7638 SHA-256 JWK thumbprints are 32 bytes encoded as 43 unpadded base64url characters.
+const DPOP_THUMBPRINT_PATTERN = /^[A-Za-z0-9_-]{43}$/;
+
+const DpopSessionTokenPayload = Schema.fromJsonString(
+  Schema.Struct({
+    kind: Schema.Literal("session"),
+    method: Schema.Literal("dpop-access-token"),
+    jkt: Schema.String.check(Schema.isPattern(DPOP_THUMBPRINT_PATTERN)),
+  }),
+);
+const decodeDpopSessionTokenPayload = Schema.decodeUnknownOption(DpopSessionTokenPayload);
+
+/**
+ * The RFC 7638 thumbprint of the key `credential` is bound to: the saved field when present,
+ * else the `jkt` claim inside a T3.CodeShip `dpop-access-token` saved before the field existed.
+ */
+export function dpopCredentialProofKeyThumbprint(
+  credential: DpopConnectionCredential,
+): string | undefined {
+  if (credential.proofKeyThumbprint !== undefined) return credential.proofKeyThumbprint;
+  const parts = credential.accessToken.split(".");
+  if (parts.length !== 2 || !parts[0] || !parts[1]) return undefined;
+  const decoded = Base64Url.decodeString(parts[0]);
+  if (Result.isFailure(decoded)) return undefined;
+  return Option.getOrUndefined(
+    Option.map(decodeDpopSessionTokenPayload(decoded.success), (payload) => payload.jkt),
+  );
+}
 
 export const ConnectionCredential = Schema.Union([
   BearerConnectionCredential,

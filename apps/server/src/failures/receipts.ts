@@ -41,7 +41,12 @@ function category(row: LocalRow) {
   if (row.class === "required_operation_failed")
     return row.stage === "scheduled_final" ? "schedule" : "gate";
   if (row.class === "contract_violation") return "contract";
-  if (row.class === "usage_limit" || row.class === "cancelled" || row.class === "command_duplicate")
+  if (
+    row.class === "usage_limit" ||
+    row.class === "cancelled" ||
+    row.class === "command_duplicate" ||
+    row.class === "expected_red"
+  )
     return "metric";
   switch (row.class) {
     case "heal":
@@ -177,7 +182,26 @@ function readReceiptPage(db: NodeSqlite.DatabaseSync, after: number) {
       "SELECT coalesce((SELECT seq FROM sqlite_sequence WHERE name='failure_events'),0) AS head",
     )
     .get();
-  return { source, receipts, deadLetters: Number(dead?.depth), head: Number(head?.head) };
+  const state = db
+    .prepare("SELECT generation,pruned_through FROM failure_ledger_state WHERE id=1")
+    .get();
+  if (typeof state?.generation !== "string") throw new Error("Missing ledger generation");
+  const cursorAttempt = db
+    .prepare("SELECT attempt_id FROM failure_events WHERE seq=?")
+    .get(after)?.attempt_id;
+  return {
+    source,
+    generation: state.generation,
+    // The highest sequence retention deleted, estimated from the oldest retained row for deletions
+    // before this table existed. A cursor below it has lost coverage.
+    prunedThrough: Number(state.pruned_through),
+    // Proves the cursor still names the record the consumer acknowledged. It is null when no record holds
+    // the cursor: a zero cursor, a pruned record or a rolled-back insert, or a cursor past a restored backup's head.
+    anchor: typeof cursorAttempt === "string" ? local("attempt", cursorAttempt) : null,
+    receipts,
+    deadLetters: Number(dead?.depth),
+    head: Number(head?.head),
+  };
 }
 
 class ReceiptReadError extends Schema.TaggedError<ReceiptReadError>()("ReceiptReadError", {}) {

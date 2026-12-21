@@ -203,6 +203,7 @@ const ComposerPendingUserInputCard = memo(function ComposerPendingUserInputCard(
     >
       <CollapsibleTrigger
         render={<ComposerBanner.Row render={<button type="button" />} />}
+        data-ui-usage="question.toggle"
         title={
           isCollapsed
             ? t("Show the question and its options")
@@ -322,6 +323,7 @@ const ComposerPendingUserInputCard = memo(function ComposerPendingUserInputCard(
                 return (
                   <div key={`${activeQuestion.id}:${optionValue}`}>
                     <button
+                      data-ui-usage="question.option"
                       type="button"
                       aria-pressed={isSelected}
                       disabled={disabled || isResponding}

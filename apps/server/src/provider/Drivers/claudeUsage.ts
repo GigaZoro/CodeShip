@@ -136,6 +136,7 @@ export const claudeUsageReader = {
   kind: "transcripts",
   provider: "claude",
   format: claudeUsageFormat,
+  environmentVariables: ["CLAUDE_CONFIG_DIR"],
   directories: Effect.fn("claudeUsageReader.directories")(function* ({ config, environment }) {
     if (config === undefined) return [];
     const path = yield* Path.Path;

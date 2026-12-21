@@ -1,3 +1,5 @@
+// The newest-fork-migration guard reads every persistence file, which the changed-test selector cannot see.
+// @test-input ./**/*.ts
 import { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import { ProjectId } from "@t3tools/contracts/baseSchemas";
 import { FailureQueueMigrationSettings } from "./CodeShipMigrations/083_FailureQueueHoldOwnership.ts";
@@ -71,6 +73,25 @@ const v2TableCount = Effect.gen(function* () {
 });
 
 describe("runMigrations", () => {
+  it.effect("counts failure records retention removed before the ledger kept evidence", () =>
+    Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      yield* runMigrations({ toCodeShipMigrationInclusive: 95 });
+      for (const attempt of ["one", "two", "three"])
+        yield* sql`INSERT INTO failure_events (attempt_id, producer, stage, class, code, occurred_at)
+          VALUES (${attempt}, 'codeship_gate', 'landing', 'required_operation_failed', 'exit_1', '2026-12-02T10:00:00.000Z')`;
+      yield* sql`DELETE FROM failure_events WHERE seq = 1`;
+      yield* runMigrations();
+      const state = sql<{ readonly pruned: number }>`
+        SELECT pruned_through AS pruned FROM failure_ledger_state WHERE id = 1
+      `;
+      assert.deepEqual(yield* state, [{ pruned: 1 }]);
+      yield* sql`DELETE FROM failure_events WHERE seq = 3`;
+      assert.deepEqual(yield* state, [{ pruned: 3 }]);
+      assert.deepEqual(yield* runMigrations(), []);
+    }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: ":memory:" }))),
+  );
+
   it.effect("keeps exact Windows identity separate from legacy millisecond evidence", () =>
     Effect.gen(function* () {
       const sql = yield* SqlClient.SqlClient;
@@ -241,39 +262,10 @@ describe("runMigrations", () => {
         assert.deepEqual(yield* sql`SELECT request_key, requested_ms FROM auto_quota_shadow`, [
           { request_key: "existing", requested_ms: null },
         ]);
-        assert.deepEqual(yield* runMigrations(), [
-          [60, "WorkflowParticipantIndexJsonValid"],
-          [61, "CommandRunReceipts"],
-          [62, "ApiCreditGrantStop"],
-          [63, "LiveWorktreeIndex"],
-          [64, "LiveWorktreeIndexJsonValid"],
-          [65, "ServerUpdateReceipts"],
-          [66, "CommandRunCpuSeconds"],
-          [67, "PeerLinkRejected"],
-          [68, "ReviewRecordIndexes"],
-          [69, "McpToolCatalog"],
-          [70, "AutoDecisionEvents"],
-          [71, "DemandBudget"],
-          [72, "ClaudeLaunches"],
-          [73, "SupersededHeadWatch"],
-          [74, "MonitoringFixChats"],
-          [75, "MonitoringThreadsCreatedAtIndex"],
-          [76, "ResetFalseApiCreditEntrypointExhaustion"],
-          [77, "SubagentRunIndex"],
-          [78, "WorktreeOwnership"],
-          [79, "AutoQuotaExclusions"],
-          [80, "ScheduledTaskIntervalBackoff"],
-          [81, "ThreadPullRequestLinksIndex"],
-          [83, "FailureQueueHoldOwnership"],
-          [84, "FailureLedger"],
-          [85, "FailureLedgerBackfill"],
-          [86, "FailureTurnIdentity"],
-          [87, "ScheduledTaskCapacityWait"],
-          [88, "ThreadWorkIdentity"],
-          [89, "OverflowReceipts"],
-          [90, "CommandFailureOwnership"],
-          [91, "NativeCommandFailures"],
-        ]);
+        assert.deepEqual(
+          yield* runMigrations(),
+          codeShipMigrationManifest.filter(([id]) => id > 59),
+        );
         assert.deepEqual(yield* sql`SELECT request_key, exclusions_json FROM auto_quota_shadow`, [
           { request_key: "existing", exclusions_json: null },
         ]);
@@ -525,6 +517,27 @@ it.effect("registers every migration file", () =>
   }).pipe(Effect.provide(NodeServices.layer)),
 );
 
+// A landing renumbers a branch's fork migration only when Migrations.ts is its sole conflict, and it rewrites stop
+// points but not [id, "Name"] literals: a list naming every new migration conflicts on each concurrent one (AB#14228).
+it.effect("names the newest fork migration by number only in Migrations.ts", () =>
+  Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+    const newest = codeShipMigrationManifest.at(-1);
+    assert.ok(newest);
+    const [id, name] = newest;
+    const entry = new RegExp(`\\[\\s*${id}\\s*,\\s*"${name}"\\s*\\]`);
+    const naming: Array<string> = [];
+    for (const file of yield* fs.readDirectory(import.meta.dirname, { recursive: true })) {
+      if (!file.endsWith(".ts") || file === "Migrations.ts") continue;
+      if (entry.test(yield* fs.readFileString(path.join(import.meta.dirname, file)))) {
+        naming.push(file);
+      }
+    }
+    assert.deepStrictEqual(naming, []);
+  }).pipe(Effect.provide(NodeServices.layer)),
+);
+
 it.effect.each([85, 92, 94, 95, 96, 97, 99, 101, 103, 105, 112, 113, 114, 115])(
   "upgrades released fork history through %s without replaying fork migrations",
   (throughId) =>
@@ -756,6 +769,20 @@ it.effect("runs the sync's own fork migrations that main's released history neve
     }
     assert.isFalse(yield* hasPendingMigrations());
     assert.deepEqual(yield* runMigrations(), []);
+  }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: ":memory:" }))),
+);
+
+it.effect("keeps the side chat purge trigger through upstream migrations that run after it", () =>
+  Effect.gen(function* () {
+    const sql = yield* SqlClient.SqlClient;
+    // Upstream ended at 119 when fork 93 put this trigger on its outbox. An upgraded
+    // install runs later upstream migrations after it, and a table rebuild drops the trigger.
+    yield* runMigrations({ toMigrationInclusive: 119, toCodeShipMigrationInclusive: 93 });
+    yield* runMigrations();
+    const triggers = yield* sql<{ readonly tbl_name: string }>`
+      SELECT tbl_name FROM sqlite_master
+      WHERE type = 'trigger' AND name = 'worktree_unused_side_chat_purged'`;
+    assert.deepEqual(triggers, [{ tbl_name: "orchestration_v2_effect_outbox" }]);
   }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: ":memory:" }))),
 );
 

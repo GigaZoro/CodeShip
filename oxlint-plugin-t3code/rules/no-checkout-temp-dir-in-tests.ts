@@ -1,7 +1,7 @@
 import { defineRule, type ESTree, type SourceCode } from "@oxlint/plugins";
 import * as Option from "effect/Option";
 
-import { getPropertyName, isIdentifier, resolvePropertyName, unwrapExpression } from "../utils.ts";
+import { calleeName, isIdentifier, resolvePropertyName, unwrapExpression } from "../utils.ts";
 
 const TEST_FILE_PATTERN = /\.(?:test|spec|testkit)\.[cm]?[jt]sx?$/u;
 
@@ -12,13 +12,6 @@ const MESSAGE =
 const MAX_ALIAS_DEPTH = 4;
 
 const ABSOLUTE_PATH = /^(?:[/\\]|[A-Za-z]:[/\\])/u;
-
-const calleeName = (sourceCode: SourceCode, callee: unknown) =>
-  Option.flatMap(unwrapExpression(callee), (expression) =>
-    expression.type === "MemberExpression"
-      ? resolvePropertyName(sourceCode, expression.property)
-      : getPropertyName(expression),
-  );
 
 const isImportMetaDirname = (sourceCode: SourceCode, node: ESTree.Node) =>
   node.type === "MemberExpression" &&

@@ -1,10 +1,11 @@
 import { threadKey } from "@t3tools/client-runtime/state/entities";
 import { EnvironmentId, ProjectId, ThreadId } from "@t3tools/contracts";
 import { DEFAULT_CLIENT_SETTINGS } from "@t3tools/contracts/settings";
+import { flushSync } from "react-dom";
 import { describe, expect, it, vi } from "vite-plus/test";
 import { page, userEvent } from "vite-plus/test/browser";
 
-import { act, render } from "../../test/render";
+import { act, fakeTimers, render } from "../../test/render";
 import { openCommandPalette } from "../commandPaletteBus";
 import { dispatchCommandPalette, useCommandPaletteStore } from "../commandPaletteStore";
 import { LAST_USED_PROJECT_STORAGE_KEY } from "../hooks/useHandleNewThread";
@@ -14,6 +15,7 @@ import {
   __setClientSettingsForTests,
   getClientSettings,
 } from "../hooks/useSettings";
+import { subscribeCommandRuns } from "../shortcuts/commandRuns";
 import { makeThreadFixture } from "../test-fixtures";
 import type { Project, Thread } from "../types";
 import { CommandPalette } from "./CommandPalette";
@@ -32,14 +34,16 @@ vi.mock("../state/server", async (original) => {
   const { Atom } = await import("effect/reactivity");
   const { compileResolvedKeybindingsConfig } = await import("@t3tools/shared/keybindings");
   const { THREAD_JUMP_KEYBINDING_COMMANDS } = await import("@t3tools/contracts");
-  // The default jump bindings are desktop-only; these hold in the browser too.
-  const jumpBindings = compileResolvedKeybindingsConfig(
-    THREAD_JUMP_KEYBINDING_COMMANDS.map((command, index) => ({
+  // The default jump bindings are desktop-only; these hold in the browser too. The theme key
+  // runs a row's displayed shortcut without closing the palette.
+  const bindings = compileResolvedKeybindingsConfig([
+    ...THREAD_JUMP_KEYBINDING_COMMANDS.map((command, index) => ({
       key: `mod+${index + 1}`,
       command,
     })),
-  );
-  return { ...actual, primaryServerKeybindingsAtom: Atom.make(jumpBindings) };
+    { key: "mod+alt+a", command: "theme.select" },
+  ]);
+  return { ...actual, primaryServerKeybindingsAtom: Atom.make(bindings) };
 });
 vi.mock("../hooks/useHandleNewThread", async (original) => {
   const actual = await original<typeof import("../hooks/useHandleNewThread")>();
@@ -414,6 +418,42 @@ describe("CommandPalette open intents", () => {
     await expect.element(palette).not.toBeInTheDocument();
   });
 
+  it("keeps focus in the search input when Escape leaves an empty file search within a frame", async () => {
+    using _cleanup = setup();
+    await using _screen = await render(<CommandPalette>{null}</CommandPalette>);
+    openCommandPalette({});
+    const palette = page.getByTestId("command-palette");
+    await expect.element(palette).toHaveAttribute("data-palette-mode", "command");
+    // Base UI refocuses the dialog on a frame it requests; fake frames run only when advanced, so
+    // both swaps happen before that frame, as with a quick press.
+    using _timers = fakeTimers();
+
+    await act(async () => {
+      // With no project open the file search input is disabled, so nothing in it can take focus.
+      flushSync(() => {
+        dispatchCommandPalette({
+          _tag: "OpenChildSearch",
+          mode: "files",
+          context: { query: "", linkedThreadSearch: null },
+        });
+      });
+      await Promise.resolve();
+      expect(palette.element().getAttribute("data-palette-mode")).toBe("files");
+      flushSync(() => {
+        document.activeElement?.dispatchEvent(
+          new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }),
+        );
+      });
+    });
+    expect(palette.element().getAttribute("data-palette-mode")).toBe("command");
+    vi.advanceTimersToNextFrame();
+    vi.advanceTimersToNextFrame();
+
+    expect(document.activeElement).toBe(
+      page.getByPlaceholder("Search commands, projects, and threads...").element(),
+    );
+  });
+
   it("applies the Calm preset from the command palette and offers undo with what changed", async () => {
     using _cleanup = setup();
     __setClientSettingsForTests({
@@ -472,5 +512,97 @@ describe("CommandPalette open intents", () => {
     openCommandPalette({ query: "> fleet status strip" });
     await userEvent.click(page.getByText("Hide fleet status strip"));
     expect(getClientSettings().sidebarFleetStripEnabled).toBe(false);
+  });
+});
+
+describe("CommandPalette usage counts", () => {
+  it("counts a picked command once, and not again when that command's key listed it", async () => {
+    using _cleanup = setup();
+    await using _screen = await render(<CommandPalette>{null}</CommandPalette>);
+    const runs: Array<[string, string]> = [];
+    const unsubscribe = subscribeCommandRuns((command, source) => runs.push([command, source]));
+    try {
+      openCommandPalette({ query: "> go to file" });
+      await userEvent.click(page.getByText("Go to file", { exact: true }));
+      // As the snooze key does: the key counted the run, then listed its choices.
+      openCommandPalette({ query: "> go to file", choicesOf: "filePicker.toggle" });
+      await userEvent.click(page.getByText("Go to file", { exact: true }));
+
+      expect(runs).toEqual([["filePicker.toggle", "palette"]]);
+    } finally {
+      unsubscribe();
+    }
+  });
+
+  it("counts a listed command's pick once a key ran another row in the same palette", async () => {
+    using _platform = vi.spyOn(navigator, "platform", "get").mockReturnValue("Linux x86_64");
+    using _cleanup = setup();
+    await using _screen = await render(<CommandPalette>{null}</CommandPalette>);
+    const runs: Array<[string, string]> = [];
+    const unsubscribe = subscribeCommandRuns((command, source) => runs.push([command, source]));
+    try {
+      openCommandPalette({ query: "> change theme", choicesOf: "filePicker.toggle" });
+      await expect
+        .element(page.getByRole("option", { name: /^Change theme/ }))
+        .toMatchTextContent("Ctrl+Alt+A");
+      await userEvent.keyboard("{Control>}{Alt>}a{/Alt}{/Control}");
+      await expect.element(page.getByPlaceholder("Search...")).toHaveFocus();
+      await userEvent.keyboard("{Backspace}");
+      const search = page.getByPlaceholder("Search commands, projects, and threads...");
+      await expect.element(search).toHaveFocus();
+      await userEvent.fill(search, "> go to file");
+      await userEvent.click(page.getByText("Go to file", { exact: true }));
+
+      expect(runs).toEqual([
+        ["theme.select", "keybinding"],
+        ["filePicker.toggle", "palette"],
+      ]);
+    } finally {
+      unsubscribe();
+    }
+  });
+
+  it("counts a jump key in New thread in... as the pick it makes, not as a jump", async () => {
+    using _platform = vi.spyOn(navigator, "platform", "get").mockReturnValue("Linux x86_64");
+    using _cleanup = setup({ projects: [makeProject("Beta")] });
+    await using _screen = await render(<CommandPalette>{null}</CommandPalette>);
+    const runs: Array<[string, string]> = [];
+    const unsubscribe = subscribeCommandRuns((command, source) => runs.push([command, source]));
+    try {
+      openCommandPalette({ open: "new-thread-in" });
+      await expect.element(page.getByRole("option", { name: /Beta/ })).toMatchTextContent("Ctrl+1");
+      await userEvent.keyboard("{Control>}1{/Control}");
+      await vi.waitFor(() => expect(entities.handleNewThread).toHaveBeenCalled());
+
+      expect(runs).toEqual([]);
+    } finally {
+      unsubscribe();
+    }
+  });
+
+  it("counts a jump key on a found New thread in <project> row as New thread in...", async () => {
+    using _platform = vi.spyOn(navigator, "platform", "get").mockReturnValue("Linux x86_64");
+    // The first project is the default one, whose own "New thread in Acme" row hides its copy.
+    using _cleanup = setup({ projects: [makeProject("Acme"), makeProject("Beta")] });
+    await using _screen = await render(<CommandPalette>{null}</CommandPalette>);
+    const runs: Array<[string, string]> = [];
+    const unsubscribe = subscribeCommandRuns((command, source) => runs.push([command, source]));
+    try {
+      openCommandPalette({ query: "new thread in beta" });
+      await expect
+        .element(page.getByRole("option", { name: /^New thread in Beta/ }))
+        .toMatchTextContent("Ctrl+2");
+      await userEvent.keyboard("{Control>}2{/Control}");
+      await vi.waitFor(() =>
+        expect(entities.handleNewThread).toHaveBeenCalledWith({
+          environmentId: EnvironmentId.make("local"),
+          projectId: ProjectId.make("Beta"),
+        }),
+      );
+
+      expect(runs).toEqual([["action:new-thread-in", "palette"]]);
+    } finally {
+      unsubscribe();
+    }
   });
 });

@@ -28,7 +28,11 @@ import {
   type WorktreeLayoutCommandKind,
 } from "@t3tools/contracts/workspaceFolders";
 import { resolveProjectSettings } from "@t3tools/shared/projectSettings";
-import { flattenTemporaryWorktreeBranchName, isTemporaryWorktreeBranch } from "@t3tools/shared/git";
+import {
+  availableWorktreeBranch,
+  flattenTemporaryWorktreeBranchName,
+  isTemporaryWorktreeBranch,
+} from "@t3tools/shared/git";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import { windowsSystem32Path } from "@t3tools/shared/windowsSystem";
 import * as KeyedLock from "@t3tools/shared/KeyedLock";
@@ -46,7 +50,7 @@ import * as Path from "effect/Path";
 import type * as PlatformError from "effect/PlatformError";
 import * as Schema from "effect/Schema";
 
-import * as ServerConfig from "../config.ts";
+import * as HostResources from "../resourceTelemetry/HostResources.ts";
 import * as GitWorkflowService from "../git/GitWorkflowService.ts";
 import * as ProjectionStore from "../orchestration-v2/ProjectionStore.ts";
 import * as ProjectStore from "../orchestration-v2/ProjectStore.ts";
@@ -58,7 +62,11 @@ import {
   removeEmptyDirectory,
   type RemoveEmptyDirectoryError,
 } from "../vcs/removeEmptyDirectory.ts";
-import { resolveWorktreesDirectory } from "../worktreesDirectory.ts";
+import {
+  diskMetadataDirectories,
+  makeGitDiskDirectoryReader,
+  makeWorktreesDirectoryReader,
+} from "../worktreesDirectory.ts";
 import { isWithinRoot } from "./KnownWorkspaces.ts";
 import * as LayoutCommandApprovals from "./LayoutCommandApprovals.ts";
 import * as TaskFolderStore from "./TaskFolderStore.ts";
@@ -114,6 +122,11 @@ export class TaskFolders extends Context.Service<
     readonly create: (input: {
       readonly plan: TaskFolderPlan;
       readonly branch: string;
+      /**
+       * Present only for a generated branch, even when empty: a taken or reserved name then gets
+       * a suffix and a taken parent is flattened, where a name the person chose fails instead.
+       */
+      readonly temporaryBranchReservations?: ReadonlyArray<string>;
       /** Where the project folder's branch starts; unused when it is not a repository. */
       readonly projectStart: { readonly refName: string; readonly baseRefName: string };
       /**
@@ -198,6 +211,7 @@ export class TaskFolders extends Context.Service<
       readonly oldBranch: string;
       readonly newBranch: string;
       readonly exactName?: boolean;
+      readonly avoidBranches?: ReadonlyArray<string>;
     }) => Effect.Effect<{ readonly branch: string }, TaskFolderError>;
     /**
      * Puts back whatever is missing; `recreate` checks a branch out again at a path. When the
@@ -326,7 +340,9 @@ const make = Effect.gen(function* () {
   const fileSystem = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
   const digest = yield* Digest.Digest;
-  const config = yield* ServerConfig.ServerConfig;
+  const readWorktreesDirectory = yield* makeWorktreesDirectoryReader;
+  const checkWorkspaceDisk = yield* HostResources.makeWorkspaceDiskCheck;
+  const locateMetadata = yield* makeGitDiskDirectoryReader;
   const settings = yield* ServerSettings.ServerSettingsService;
   const projects = yield* ProjectStore.ProjectStoreV2;
   const git = yield* GitWorkflowService.GitWorkflowService;
@@ -385,7 +401,14 @@ const make = Effect.gen(function* () {
   const fail =
     (operation: TaskFolderError["operation"], prefix: string) =>
     (cause: unknown): TaskFolderError =>
-      new TaskFolderError({ operation, detail: `${prefix}: ${failureDetail(cause)}`, cause });
+      new TaskFolderError({
+        operation,
+        detail: `${prefix}: ${failureDetail(cause)}`,
+        ...(isGitCommandError(cause) && cause.reason === "disk_full"
+          ? { reason: cause.reason, freeBytes: cause.freeBytes }
+          : {}),
+        cause,
+      });
 
   // A project that lays its own thread folder out says so in its `t3.json`.
   const projectFile = (projectRoot: string) =>
@@ -674,25 +697,24 @@ const make = Effect.gen(function* () {
     Effect.forEach(cwds, (cwd) => git.listLocalBranchNames(cwd), {
       concurrency: REPOSITORY_CONCURRENCY,
     });
-  // Git stores branches as files, so a name also collides with one it nests under or contains.
-  const collides = (existing: string, candidate: string) =>
-    existing === candidate ||
-    existing.startsWith(`${candidate}/`) ||
-    candidate.startsWith(`${existing}/`);
-
   const freeBranchName = (
-    operation: TaskFolderError["operation"],
     branch: string,
     names: ReadonlyArray<ReadonlyArray<string>>,
+    options: { readonly flattenParent: boolean; readonly avoidBranches?: ReadonlyArray<string> },
   ) => {
-    for (let attempt = 1; attempt <= BRANCH_NAME_ATTEMPTS; attempt++) {
-      const candidate = attempt === 1 ? branch : `${branch}-${attempt}`;
-      if (!names.some((list) => list.some((existing) => collides(existing, candidate))))
-        return Effect.succeed(candidate);
-    }
+    const candidate = availableWorktreeBranch(
+      branch,
+      names.flat().concat(options.avoidBranches ?? []),
+      {
+        first: 2,
+        last: BRANCH_NAME_ATTEMPTS,
+        flattenParent: options.flattenParent,
+      },
+    );
+    if (candidate !== null) return Effect.succeed(candidate);
     return Effect.fail(
       new TaskFolderError({
-        operation,
+        operation: "create",
         detail: `No branch name based on "${branch}" is free in every repository.`,
       }),
     );
@@ -761,11 +783,9 @@ const make = Effect.gen(function* () {
     },
   );
 
-  /**
-   * Makes room for a worktree at `relative` inside a linked folder: a link on the way becomes a
-   * real folder linking its other entries. Anything there that this service did not link stays.
-   */
-  const openLinkedPath = Effect.fnUntraced(function* (
+  // Stop at the first link. Its parent holds the entry we will replace, whereas
+  // following the link would measure the original project's drive.
+  const firstLinkedEntry = Effect.fnUntraced(function* (
     source: string,
     target: string,
     relative: string,
@@ -774,17 +794,10 @@ const make = Effect.gen(function* () {
     for (const [index, segment] of segments.entries()) {
       source = path.join(source, segment);
       target = path.join(target, segment);
-      const last = index === segments.length - 1;
       const link = yield* fileSystem.readLink(target).pipe(Effect.option);
-      if (Option.isSome(link)) {
-        if (path.resolve(path.dirname(target), link.value) !== source) return false;
-        yield* fileSystem.remove(target);
-        if (!last) yield* linkFolder(source, target, [], segments[index + 1]);
-      } else if (!last) {
-        yield* fileSystem.makeDirectory(target, { recursive: true });
-      }
+      if (Option.isSome(link)) return { source, target, next: segments[index + 1] };
     }
-    return true;
+    return null;
   });
 
   /** Unlinks links and removes the folders that leaves empty; files and checkouts stay. */
@@ -819,17 +832,31 @@ const make = Effect.gen(function* () {
       return true;
     });
 
+  const checkFolderSpace = Effect.fnUntraced(function* (
+    destination: string,
+    repositories: ReadonlyArray<string>,
+    options?: { readonly layoutRoot?: string; readonly operation?: "create" | "add-repository" },
+  ) {
+    const metadata = yield* diskMetadataDirectories(repositories, locateMetadata);
+    const shortage = yield* checkWorkspaceDisk(
+      options?.layoutRoot ? [options.layoutRoot, ...metadata] : metadata,
+      destination,
+    );
+    if (shortage) {
+      return yield* new TaskFolderError({
+        operation: options?.operation ?? "create",
+        reason: "disk_full",
+        freeBytes: shortage.freeBytes,
+        detail: HostResources.describeDiskShortage(shortage),
+      });
+    }
+  });
+
   const allocateRoot = Effect.fn("TaskFolders.allocateRoot")(function* (
     taskPlan: TaskFolderPlan,
     branch: string,
   ) {
-    const parent = resolveWorktreesDirectory(
-      (yield* settings.getSettings.pipe(Effect.orElseSucceed(() => ({ worktreesDirectory: "" }))))
-        .worktreesDirectory,
-      config.worktreesDir,
-      path,
-      yield* HostProcess.HomeDirectory,
-    );
+    const parent = yield* readWorktreesDirectory;
     if (parent === null) {
       return yield* new TaskFolderError({
         operation: "create",
@@ -853,6 +880,10 @@ const make = Effect.gen(function* () {
       `${prefix}-${Hex.encode(hash).slice(0, 16)}`,
     );
     const allocateFailed = fail("create", "Could not create the worktree folder");
+    yield* checkFolderSpace(base, [
+      ...(taskPlan.projectIsRepository ? [taskPlan.projectRoot] : []),
+      ...taskPlan.repositories.map((repo) => repo.path),
+    ]);
     yield* fileSystem
       .makeDirectory(path.dirname(base), { recursive: true })
       .pipe(Effect.mapError(allocateFailed));
@@ -959,10 +990,17 @@ const make = Effect.gen(function* () {
     }
     const removeOne = Effect.fnUntraced(function* (checkout: TaskFolderCheckout) {
       if (!(yield* exists(checkout.worktreePath))) {
-        yield* git
-          .pruneWorktrees({ cwd: checkout.repositoryPath })
-          .pipe(Effect.ignoreCause({ log: true }));
-        return true;
+        return yield* git
+          .pruneWorktrees({ cwd: checkout.repositoryPath, path: checkout.worktreePath })
+          .pipe(
+            Effect.as(true),
+            Effect.catch((cause) =>
+              Effect.sync(() => {
+                kept.push({ path: checkout.worktreePath, reason: failureDetail(cause) });
+                return false;
+              }),
+            ),
+          );
       }
       const { keep, force } = yield* verdict(checkout);
       if (keep !== null) {
@@ -1117,284 +1155,301 @@ const make = Effect.gen(function* () {
     };
   });
 
-  const create: TaskFolders["Service"]["create"] = Effect.fn("TaskFolders.create")(
-    function* (input) {
-      const taskPlan = input.plan;
-      const listFailed = fail("create", "Could not list branches");
-      const names = yield* branchNames(
-        taskPlan.repositories.map((repository) => repository.path),
-      ).pipe(Effect.mapError(listFailed));
-      const projectNames = taskPlan.projectIsRepository
-        ? yield* git.listLocalBranchNames(taskPlan.projectRoot).pipe(Effect.mapError(listFailed))
-        : [];
-      // A temporary name nests under its prefix, which a repository may hold as a branch.
-      const requested =
-        isTemporaryWorktreeBranch(input.branch) &&
-        [...names, projectNames].some((list) =>
-          list.some((existing) => input.branch.startsWith(`${existing}/`)),
-        )
-          ? flattenTemporaryWorktreeBranchName(input.branch)
-          : input.branch;
-      // A name the project folder already has is Git's to refuse, as for a single worktree.
-      const branch = projectNames.some((existing) => collides(existing, requested))
-        ? requested
-        : yield* freeBranchName("create", requested, [...names, projectNames]);
-      const root = yield* allocateRoot(taskPlan, branch);
-      const empty: TaskFolder = {
-        root,
-        projectId: taskPlan.projectId,
-        projectRoot: taskPlan.projectRoot,
-        anchor: taskPlan.anchor,
-        projectPath: path.join(root, path.relative(taskPlan.anchor, taskPlan.projectRoot)),
-        projectIsWorktree: taskPlan.projectIsRepository,
-        repositories: [],
-      };
-      const created: TaskFolderRepository[] = [];
-      let repositoriesStartedFromOrigin = false;
-      const current = (): TaskFolder => ({ ...empty, repositories: [...created] });
-      const checkedOutFrom = [
-        ...(taskPlan.projectIsRepository ? [taskPlan.projectRoot] : []),
-        ...taskPlan.trackedRepositories,
-      ];
-      // A layout command may check out a branch that was already there; a rollback leaves it.
-      const hadBranch = new Set<string>();
-      let layoutStarted = false;
-      // Where this attempt may make the branch: none of them had it when listed.
-      const branchMissingIn = new Set([
-        ...taskPlan.repositories
-          .filter((_, index) => !names[index]!.includes(branch))
-          .map((repository) => repository.path),
-        ...(taskPlan.projectIsRepository && !projectNames.includes(branch)
-          ? [taskPlan.projectRoot]
-          : []),
-      ]);
-      // Where this attempt made the branch: a checkout that fails halfway leaves it behind. Only
-      // a checkout it ran counts, and not one Git refused because another creation made it first.
-      let branchMadeIn: string[] = [];
-      const recordBranch =
-        (cwd: string) =>
-        <A, E>(exit: Exit.Exit<A, E>) =>
-          Effect.sync(() => {
-            const refused =
-              Exit.isFailure(exit) &&
-              exit.cause.reasons.some(
-                (reason) =>
-                  Cause.isFailReason(reason) &&
-                  isGitCommandError(reason.error) &&
-                  reason.error.operation === "GitVcsDriver.createWorktree.createBranch",
-              );
-            if (branchMissingIn.has(cwd) && !refused) branchMadeIn.push(cwd);
-          });
-      return yield* Effect.gen(function* () {
-        yield* fileSystem.makeDirectory(root, { recursive: true });
-        // Recorded before any checkout, so an interrupted creation is still found and removed.
-        yield* store.put(empty);
-        if (input.onClaimed !== undefined) yield* input.onClaimed(empty, branch);
-        const layout = yield* layoutCommand(taskPlan, "create", input.projectCommands);
-        if (layout !== null && "refusal" in layout) {
+  const create: TaskFolders["Service"]["create"] = Effect.fn("TaskFolders.create")(function* (
+    input,
+  ) {
+    const taskPlan = input.plan;
+    const listFailed = fail("create", "Could not list branches");
+    const names = yield* branchNames(
+      taskPlan.repositories.map((repository) => repository.path),
+    ).pipe(Effect.mapError(listFailed));
+    const projectNames = taskPlan.projectIsRepository
+      ? yield* git.listLocalBranchNames(taskPlan.projectRoot).pipe(Effect.mapError(listFailed))
+      : [];
+    const occupied = [...names, projectNames, input.temporaryBranchReservations ?? []];
+    // Legacy temporary names also switch to the current prefix when their parent is taken.
+    const requested =
+      isTemporaryWorktreeBranch(input.branch) &&
+      occupied.some((list) =>
+        list.some((existing) =>
+          input.branch.toLowerCase().startsWith(`${existing.toLowerCase()}/`),
+        ),
+      )
+        ? flattenTemporaryWorktreeBranchName(input.branch)
+        : input.branch;
+    // Only a literal project ref conflict is Git's to refuse. A case-only match can succeed
+    // in this project and still fail in a sibling, so it needs the combined allocator.
+    const projectConflict =
+      input.temporaryBranchReservations === undefined &&
+      projectNames.some(
+        (name) =>
+          name === requested ||
+          name.startsWith(`${requested}/`) ||
+          requested.startsWith(`${name}/`),
+      );
+    const branch = projectConflict
+      ? requested
+      : yield* freeBranchName(requested, occupied, {
+          flattenParent: input.temporaryBranchReservations !== undefined,
+        });
+    const root = yield* allocateRoot(taskPlan, branch);
+    const empty: TaskFolder = {
+      root,
+      projectId: taskPlan.projectId,
+      projectRoot: taskPlan.projectRoot,
+      anchor: taskPlan.anchor,
+      projectPath: path.join(root, path.relative(taskPlan.anchor, taskPlan.projectRoot)),
+      projectIsWorktree: taskPlan.projectIsRepository,
+      repositories: [],
+    };
+    const created: TaskFolderRepository[] = [];
+    let repositoriesStartedFromOrigin = false;
+    const current = (): TaskFolder => ({ ...empty, repositories: [...created] });
+    const checkedOutFrom = [
+      ...(taskPlan.projectIsRepository ? [taskPlan.projectRoot] : []),
+      ...taskPlan.trackedRepositories,
+    ];
+    // A layout command may check out a branch that was already there; a rollback leaves it.
+    const hadBranch = new Set<string>();
+    let layoutStarted = false;
+    // Where this attempt may make the branch: none of them had it when listed.
+    const branchMissingIn = new Set([
+      ...taskPlan.repositories
+        .filter((_, index) => !names[index]!.includes(branch))
+        .map((repository) => repository.path),
+      ...(taskPlan.projectIsRepository && !projectNames.includes(branch)
+        ? [taskPlan.projectRoot]
+        : []),
+    ]);
+    // Where this attempt made the branch: a checkout that fails halfway leaves it behind. Only
+    // a checkout it ran counts, and not one Git refused because another creation made it first.
+    let branchMadeIn: string[] = [];
+    const recordBranch =
+      (cwd: string) =>
+      <A, E>(exit: Exit.Exit<A, E>) =>
+        Effect.sync(() => {
+          const refused =
+            Exit.isFailure(exit) &&
+            exit.cause.reasons.some(
+              (reason) =>
+                Cause.isFailReason(reason) &&
+                isGitCommandError(reason.error) &&
+                (reason.error.operation === "GitVcsDriver.createWorktree.createBranch" ||
+                  reason.error.operation === "GitVcsDriver.createWorktree.preflight"),
+            );
+          if (branchMissingIn.has(cwd) && !refused) branchMadeIn.push(cwd);
+        });
+    return yield* Effect.gen(function* () {
+      yield* fileSystem.makeDirectory(root, { recursive: true });
+      // Recorded before any checkout, so an interrupted creation is still found and removed.
+      yield* store.put(empty);
+      if (input.onClaimed !== undefined) yield* input.onClaimed(empty, branch);
+      const layout = yield* layoutCommand(taskPlan, "create", input.projectCommands);
+      if (layout !== null && "refusal" in layout) {
+        return yield* new TaskFolderError({
+          operation: "create",
+          detail: layoutRefusedDetail(layout.refusal),
+        });
+      }
+      if (layout !== null) {
+        const ran = yield* Effect.exit(
+          runLayoutCommand(
+            "create",
+            layout.command,
+            empty,
+            branch,
+            input.baseBranch,
+            taskPlan.repositories.map((repository) => repository.path),
+            // Listed only now: a branch that appeared during the wait is not this attempt's to
+            // delete. Noted only once the command is cleared: one refused after its wait made
+            // nothing to roll back.
+            // A custom layout may create branches in any tracked repository.
+            checkFolderSpace(root, checkedOutFrom, { layoutRoot: taskPlan.projectRoot }).pipe(
+              Effect.andThen(branchNames(checkedOutFrom).pipe(Effect.mapError(listFailed))),
+              Effect.map((before) => () => {
+                for (const [index, repositoryPath] of checkedOutFrom.entries()) {
+                  if (before[index]!.includes(branch)) hadBranch.add(repositoryPath);
+                }
+                branchMadeIn = checkedOutFrom.filter(
+                  (repositoryPath) => !hadBranch.has(repositoryPath),
+                );
+                layoutStarted = true;
+              }),
+            ),
+          ),
+        );
+        // Whatever the command checked out where a repository belongs is the thread's. Adopted
+        // even when the command failed, so the rollback removes it instead of leaking it.
+        const refused: string[] = [];
+        for (const repositoryPath of taskPlan.trackedRepositories) {
+          const checkout = { repositoryPath, worktreePath: mapped(empty, repositoryPath) };
+          if (!(yield* isRepository(checkout.worktreePath))) continue;
+          const reason = yield* unadoptable(checkout, branch);
+          if (reason === null) created.push({ ...checkout, name: path.basename(repositoryPath) });
+          else refused.push(reason);
+        }
+        if (Exit.isFailure(ran)) return yield* Effect.failCause(ran.cause);
+        if (!(yield* exists(empty.projectPath))) {
           return yield* new TaskFolderError({
             operation: "create",
-            detail: layoutRefusedDetail(layout.refusal),
+            detail: `The project's worktree layout command left no folder at ${empty.projectPath}.`,
           });
         }
-        if (layout !== null) {
-          const ran = yield* Effect.exit(
-            runLayoutCommand(
-              "create",
-              layout.command,
-              empty,
-              branch,
-              input.baseBranch,
-              taskPlan.repositories.map((repository) => repository.path),
-              // Listed only now: a branch that appeared during the wait is not this attempt's to
-              // delete. Noted only once the command is cleared: one refused after its wait made
-              // nothing to roll back.
-              branchNames(checkedOutFrom).pipe(
-                Effect.mapError(listFailed),
-                Effect.map((before) => () => {
-                  for (const [index, repositoryPath] of checkedOutFrom.entries()) {
-                    if (before[index]!.includes(branch)) hadBranch.add(repositoryPath);
+        if (taskPlan.projectIsRepository && (yield* isRepository(empty.projectPath))) {
+          const reason = yield* unadoptable(
+            { repositoryPath: taskPlan.projectRoot, worktreePath: empty.projectPath },
+            branch,
+          );
+          if (reason !== null) refused.push(reason);
+        }
+        if (refused.length > 0) {
+          return yield* new TaskFolderError({
+            operation: "create",
+            detail: `The project's worktree layout command must make each checkout with git worktree add on the thread's branch: ${refused.join("; ")}.`,
+          });
+        }
+        const taskFolder: TaskFolder = {
+          ...current(),
+          projectIsWorktree:
+            taskPlan.projectIsRepository && (yield* isRepository(empty.projectPath)),
+        };
+        yield* store.put(taskFolder);
+        return {
+          taskFolder,
+          branch,
+          laidOutByProject: true,
+          repositoriesStartedFromOrigin: false,
+        };
+      }
+      if (taskPlan.projectIsRepository) {
+        yield* fileSystem.makeDirectory(path.dirname(empty.projectPath), { recursive: true });
+        yield* git
+          .createWorktree(
+            {
+              cwd: taskPlan.projectRoot,
+              refName: input.projectStart.refName,
+              newRefName: branch,
+              baseRefName: input.projectStart.baseRefName,
+              path: empty.projectPath,
+            },
+            input.projectProgress === undefined ? {} : { progress: input.projectProgress },
+          )
+          .pipe(Effect.onExit(recordBranch(taskPlan.projectRoot)));
+      } else {
+        yield* linkFolder(taskPlan.projectRoot, empty.projectPath, taskPlan.trackedRepositories);
+      }
+      let finished = 0;
+      // Whatever the project put at a skipped path also stands for the repositories inside it.
+      const skipped: string[] = [];
+      // A repository inside another waits for the one that holds it.
+      const levels = Map.groupBy(
+        taskPlan.repositories,
+        (repository) =>
+          taskPlan.repositories.filter(
+            (other) =>
+              other.path !== repository.path && isWithinRoot(path, repository.path, other.path),
+          ).length,
+      );
+      for (const level of [...levels.keys()].toSorted((left, right) => left - right)) {
+        // Every checkout runs to its end: one stopped halfway is registered in its repository
+        // without being known here, so nothing would remove it.
+        const exits = yield* Effect.forEach(
+          levels.get(level)!,
+          (repository) =>
+            (skipped.some((outer) => isWithinRoot(path, repository.path, outer))
+              ? Effect.succeed(null)
+              : createRepositoryWorktree(
+                  empty,
+                  repository,
+                  branch,
+                  input.startFromOrigin,
+                  input.baseBranch,
+                  recordBranch(repository.path),
+                )
+            ).pipe(
+              Effect.tap((worktree) =>
+                Effect.suspend(() => {
+                  finished += 1;
+                  if (worktree === null) skipped.push(repository.path);
+                  else {
+                    created.push(worktree.repository);
+                    repositoriesStartedFromOrigin ||= worktree.fromOrigin;
                   }
-                  branchMadeIn = checkedOutFrom.filter(
-                    (repositoryPath) => !hadBranch.has(repositoryPath),
+                  return (
+                    input.onRepository?.({
+                      name: repository.name,
+                      done: finished,
+                      total: taskPlan.repositories.length,
+                    }) ?? Effect.void
                   );
-                  layoutStarted = true;
                 }),
               ),
+              Effect.mapError(fail("create", `Could not create the ${repository.name} worktree`)),
+              Effect.exit,
             ),
-          );
-          // Whatever the command checked out where a repository belongs is the thread's. Adopted
-          // even when the command failed, so the rollback removes it instead of leaking it.
-          const refused: string[] = [];
-          for (const repositoryPath of taskPlan.trackedRepositories) {
-            const checkout = { repositoryPath, worktreePath: mapped(empty, repositoryPath) };
-            if (!(yield* isRepository(checkout.worktreePath))) continue;
-            const reason = yield* unadoptable(checkout, branch);
-            if (reason === null) created.push({ ...checkout, name: path.basename(repositoryPath) });
-            else refused.push(reason);
-          }
-          if (Exit.isFailure(ran)) return yield* Effect.failCause(ran.cause);
-          if (!(yield* exists(empty.projectPath))) {
-            return yield* new TaskFolderError({
-              operation: "create",
-              detail: `The project's worktree layout command left no folder at ${empty.projectPath}.`,
-            });
-          }
-          if (taskPlan.projectIsRepository && (yield* isRepository(empty.projectPath))) {
-            const reason = yield* unadoptable(
-              { repositoryPath: taskPlan.projectRoot, worktreePath: empty.projectPath },
-              branch,
-            );
-            if (reason !== null) refused.push(reason);
-          }
-          if (refused.length > 0) {
-            return yield* new TaskFolderError({
-              operation: "create",
-              detail: `The project's worktree layout command must make each checkout with git worktree add on the thread's branch: ${refused.join("; ")}.`,
-            });
-          }
-          const taskFolder: TaskFolder = {
-            ...current(),
-            projectIsWorktree:
-              taskPlan.projectIsRepository && (yield* isRepository(empty.projectPath)),
-          };
-          yield* store.put(taskFolder);
-          return {
-            taskFolder,
-            branch,
-            laidOutByProject: true,
-            repositoriesStartedFromOrigin: false,
-          };
-        }
-        if (taskPlan.projectIsRepository) {
-          yield* fileSystem.makeDirectory(path.dirname(empty.projectPath), { recursive: true });
-          yield* git
-            .createWorktree(
+          { concurrency: REPOSITORY_CONCURRENCY },
+        ).pipe(Effect.uninterruptible);
+        const failed = exits.find(Exit.isFailure);
+        if (failed !== undefined) return yield* Effect.failCause(failed.cause);
+      }
+      const taskFolder = current();
+      yield* store.put(taskFolder);
+      return { taskFolder, branch, laidOutByProject: false, repositoriesStartedFromOrigin };
+    }).pipe(
+      Effect.onError(() =>
+        // Recorded first: a checkout the rollback cannot remove must still be known afterwards.
+        Effect.sync(() => {
+          // So is whether the layout command started, for whoever removes what stays recorded.
+          if (!layoutStarted) neverLaidOut.add(root);
+        }).pipe(
+          Effect.andThen(store.put(current())),
+          Effect.ignoreCause({ log: true }),
+          Effect.andThen(
+            removeLocked(
+              current(),
               {
-                cwd: taskPlan.projectRoot,
-                refName: input.projectStart.refName,
-                newRefName: branch,
-                baseRefName: input.projectStart.baseRefName,
-                path: empty.projectPath,
+                force: true,
+                forget: true,
+                deleteBranch: branch,
+                projectCommands: input.projectCommands,
               },
-              input.projectProgress === undefined ? {} : { progress: input.projectProgress },
-            )
-            .pipe(Effect.onExit(recordBranch(taskPlan.projectRoot)));
-        } else {
-          yield* linkFolder(taskPlan.projectRoot, empty.projectPath, taskPlan.trackedRepositories);
-        }
-        let finished = 0;
-        // Whatever the project put at a skipped path also stands for the repositories inside it.
-        const skipped: string[] = [];
-        // A repository inside another waits for the one that holds it.
-        const levels = Map.groupBy(
-          taskPlan.repositories,
-          (repository) =>
-            taskPlan.repositories.filter(
-              (other) =>
-                other.path !== repository.path && isWithinRoot(path, repository.path, other.path),
-            ).length,
-        );
-        for (const level of [...levels.keys()].toSorted((left, right) => left - right)) {
-          // Every checkout runs to its end: one stopped halfway is registered in its repository
-          // without being known here, so nothing would remove it.
-          const exits = yield* Effect.forEach(
-            levels.get(level)!,
-            (repository) =>
-              (skipped.some((outer) => isWithinRoot(path, repository.path, outer))
-                ? Effect.succeed(null)
-                : createRepositoryWorktree(
-                    empty,
-                    repository,
-                    branch,
-                    input.startFromOrigin,
-                    input.baseBranch,
-                    recordBranch(repository.path),
-                  )
-              ).pipe(
-                Effect.tap((worktree) =>
-                  Effect.suspend(() => {
-                    finished += 1;
-                    if (worktree === null) skipped.push(repository.path);
-                    else {
-                      created.push(worktree.repository);
-                      repositoriesStartedFromOrigin ||= worktree.fromOrigin;
-                    }
-                    return (
-                      input.onRepository?.({
-                        name: repository.name,
-                        done: finished,
-                        total: taskPlan.repositories.length,
-                      }) ?? Effect.void
-                    );
-                  }),
-                ),
-                Effect.mapError(fail("create", `Could not create the ${repository.name} worktree`)),
-                Effect.exit,
-              ),
-            { concurrency: REPOSITORY_CONCURRENCY },
-          ).pipe(Effect.uninterruptible);
-          const failed = exits.find(Exit.isFailure);
-          if (failed !== undefined) return yield* Effect.failCause(failed.cause);
-        }
-        const taskFolder = current();
-        yield* store.put(taskFolder);
-        return { taskFolder, branch, laidOutByProject: false, repositoriesStartedFromOrigin };
-      }).pipe(
-        Effect.onError(() =>
-          // Recorded first: a checkout the rollback cannot remove must still be known afterwards.
-          Effect.sync(() => {
-            // So is whether the layout command started, for whoever removes what stays recorded.
-            if (!layoutStarted) neverLaidOut.add(root);
-          }).pipe(
-            Effect.andThen(store.put(current())),
-            Effect.ignoreCause({ log: true }),
-            Effect.andThen(
-              removeLocked(
-                current(),
-                {
-                  force: true,
-                  forget: true,
-                  deleteBranch: branch,
-                  projectCommands: input.projectCommands,
-                },
-                hadBranch,
-                layoutStarted,
-              ),
+              hadBranch,
+              layoutStarted,
             ),
-            Effect.tap(({ kept }) =>
-              kept.length === 0
-                ? Effect.void
-                : Effect.logWarning("A failed task folder was not fully removed", { root, kept }),
+          ),
+          Effect.tap(({ kept }) =>
+            kept.length === 0
+              ? Effect.void
+              : Effect.logWarning("A failed task folder was not fully removed", { root, kept }),
+          ),
+          Effect.ignoreCause({ log: true }),
+          // A checkout the layout command made and this service refused was deleted as files.
+          Effect.andThen(
+            Effect.forEach(
+              layoutStarted ? checkedOutFrom : [],
+              (cwd) =>
+                git
+                  .pruneWorktrees({ cwd, path: mapped(empty, cwd) })
+                  .pipe(Effect.ignoreCause({ log: true })),
+              { concurrency: REPOSITORY_CONCURRENCY, discard: true },
             ),
-            Effect.ignoreCause({ log: true }),
-            // A checkout the layout command made and this service refused was deleted as files.
-            Effect.andThen(
-              Effect.forEach(
-                checkedOutFrom,
-                (cwd) => git.pruneWorktrees({ cwd }).pipe(Effect.ignoreCause({ log: true })),
-                { concurrency: REPOSITORY_CONCURRENCY, discard: true },
-              ),
-            ),
-            // Only now that no checkout is registered on it; most went with their checkout.
-            Effect.andThen(
-              Effect.forEach(
-                branchMadeIn,
-                (cwd) =>
-                  git.deleteLocalBranch({ cwd, refName: branch, force: true }).pipe(Effect.ignore),
-                { concurrency: REPOSITORY_CONCURRENCY, discard: true },
-              ),
+          ),
+          // Only now that no checkout is registered on it; most went with their checkout.
+          Effect.andThen(
+            Effect.forEach(
+              branchMadeIn,
+              (cwd) =>
+                git.deleteLocalBranch({ cwd, refName: branch, force: true }).pipe(Effect.ignore),
+              { concurrency: REPOSITORY_CONCURRENCY, discard: true },
             ),
           ),
         ),
-        Effect.mapError((cause) =>
-          isTaskFolderError(cause)
-            ? cause
-            : fail("create", "Could not create the worktrees")(cause),
-        ),
-      );
-    },
-  );
+      ),
+      Effect.mapError((cause) =>
+        isTaskFolderError(cause) ? cause : fail("create", "Could not create the worktrees")(cause),
+      ),
+    );
+  }, HostResources.withWorkspaceDiskReservation);
 
   /** The project's setting for where new worktrees start. */
   const startsFromOrigin = (operation: TaskFolderError["operation"], projectId: ProjectId) =>
@@ -1478,27 +1533,44 @@ const make = Effect.gen(function* () {
           !taskFolder.projectIsWorktree &&
           isWithinRoot(path, repositoryPath, taskFolder.projectRoot) &&
           repositoryPath !== taskFolder.projectRoot;
-        const wasLinked =
-          insideLinkedProject &&
-          Option.isSome(yield* fileSystem.readLink(worktreePath).pipe(Effect.option));
-        const opened = insideLinkedProject
-          ? yield* openLinkedPath(
+        const link = insideLinkedProject
+          ? yield* firstLinkedEntry(
               taskFolder.projectRoot,
               taskFolder.projectPath,
               path.relative(taskFolder.projectRoot, repositoryPath),
-            ).pipe(Effect.mapError(fail("add-repository", "Could not prepare the folder")))
-          : true;
-        if (!opened || (yield* occupied(worktreePath)))
-          return yield* refuse(`${worktreePath} already holds files, so no worktree can go there.`);
-        // The link the worktree took the place of comes back when the worktree does not stay.
-        const relink = wasLinked
-          ? // Git may or may not have left an empty folder where the link was.
-            removeEmptyDirectory(worktreePath).pipe(
-              Effect.ignore,
-              Effect.andThen(fileSystem.symlink(repositoryPath, worktreePath)),
-              Effect.ignoreCause({ log: true }),
             )
-          : Effect.void;
+          : null;
+        yield* checkFolderSpace(link ? path.dirname(link.target) : worktreePath, [repositoryPath], {
+          operation: "add-repository",
+        });
+        const occupiedError = () =>
+          refuse(`${worktreePath} already holds files, so no worktree can go there.`);
+        if (link) {
+          // Check ownership after the disk probe, immediately before removing anything.
+          const current = yield* fileSystem.readLink(link.target).pipe(Effect.option);
+          if (
+            Option.isNone(current) ||
+            path.resolve(path.dirname(link.target), current.value) !== link.source
+          )
+            return yield* occupiedError();
+          const prepareFailed = fail("add-repository", "Could not prepare the folder");
+          yield* fileSystem.remove(link.target).pipe(Effect.mapError(prepareFailed));
+          if (link.next !== undefined)
+            yield* linkFolder(link.source, link.target, [], link.next).pipe(
+              Effect.mapError(prepareFailed),
+            );
+        }
+        if (yield* occupied(worktreePath)) return yield* occupiedError();
+        // The link the worktree took the place of comes back when the worktree does not stay.
+        const relink =
+          link?.target === worktreePath
+            ? // Git may or may not have left an empty folder where the link was.
+              removeEmptyDirectory(worktreePath).pipe(
+                Effect.ignore,
+                Effect.andThen(fileSystem.symlink(repositoryPath, worktreePath)),
+                Effect.ignoreCause({ log: true }),
+              )
+            : Effect.void;
         const existing = (yield* git
           .listLocalBranchNames(repositoryPath)
           .pipe(Effect.mapError(fail("add-repository", "Could not list branches")))).includes(
@@ -1548,7 +1620,7 @@ const make = Effect.gen(function* () {
         return updated;
       }),
     );
-    return yield* usingFolder(found, adding);
+    return yield* HostResources.withWorkspaceDiskReservation(usingFolder(found, adding));
   });
 
   const remove: TaskFolders["Service"]["remove"] = Effect.fnUntraced(function* (input) {
@@ -1596,11 +1668,11 @@ const make = Effect.gen(function* () {
       input.exactName === true
         ? input.newBranch
         : yield* freeBranchName(
-            "create",
             input.newBranch,
             (yield* branchNames(cwds).pipe(Effect.mapError(renameFailed))).map((list) =>
               list.filter((existing) => existing !== input.oldBranch),
             ),
+            { flattenParent: true, avoidBranches: input.avoidBranches ?? [] },
           );
     const renamed: string[] = [];
     yield* Effect.forEach(
@@ -1680,17 +1752,32 @@ const make = Effect.gen(function* () {
           },
         );
       } else if (layout !== null) {
-        yield* fileSystem
-          .makeDirectory(taskFolder.root, { recursive: true })
-          .pipe(Effect.mapError(restoreFailed));
+        const paths = repositories.map((repository) => repository.repositoryPath);
         yield* runLayoutCommand(
           "create",
           layout.command,
           taskFolder,
           branch,
           undefined,
-          repositories.map((repository) => repository.repositoryPath),
-        ).pipe(Effect.ignoreCause({ log: true }));
+          paths,
+          checkFolderSpace(
+            taskFolder.root,
+            [...(taskFolder.projectIsWorktree ? [taskFolder.projectRoot] : []), ...paths],
+            { layoutRoot: taskFolder.projectRoot },
+          ).pipe(
+            Effect.andThen(
+              fileSystem
+                .makeDirectory(taskFolder.root, { recursive: true })
+                .pipe(Effect.mapError(restoreFailed)),
+            ),
+            Effect.as(() => {}),
+          ),
+        ).pipe(
+          Effect.catchIf(
+            (error) => error.reason !== "disk_full",
+            (cause) => Effect.logWarning("Could not restore the project layout", { cause }),
+          ),
+        );
       }
       const recreateMissing = Effect.fnUntraced(function* (checkout: TaskFolderCheckout) {
         if (yield* isRepository(checkout.worktreePath)) {
@@ -1701,6 +1788,7 @@ const make = Effect.gen(function* () {
             detail: `${checkout.worktreePath} holds a checkout that is not a worktree of ${checkout.repositoryPath}. Move it away to restore the thread's worktree.`,
           });
         }
+        yield* checkFolderSpace(checkout.worktreePath, [checkout.repositoryPath]);
         yield* fileSystem
           .makeDirectory(path.dirname(checkout.worktreePath), { recursive: true })
           .pipe(Effect.mapError(restoreFailed));
@@ -1717,6 +1805,7 @@ const make = Effect.gen(function* () {
           (yield* trackedFolders(project)).map((folder) => path.resolve(folder.path)),
           isRepository,
         );
+        yield* checkFolderSpace(taskFolder.projectPath, []);
         // A recorded repository the project no longer tracks still gets its worktree, never a link.
         yield* linkFolder(taskFolder.projectRoot, taskFolder.projectPath, [
           ...tracked,
@@ -1729,7 +1818,8 @@ const make = Effect.gen(function* () {
         yield* recreateMissing(repository);
       }
     },
-    (effect, input) => usingFolder(input.taskFolder, effect),
+    (effect, input) =>
+      HostResources.withWorkspaceDiskReservation(usingFolder(input.taskFolder, effect)),
   );
 
   const layoutCommands: TaskFolders["Service"]["layoutCommands"] = Effect.fn(

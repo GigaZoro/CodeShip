@@ -1,6 +1,7 @@
-import type { ProjectId } from "@t3tools/contracts/baseSchemas";
+import type { ProjectId, RunAttemptId } from "@t3tools/contracts/baseSchemas";
 import type { ModelSelection } from "@t3tools/contracts/modelSelection";
 import type { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
+import { usageLoginAccountKey } from "@t3tools/contracts/providerUsageLimits";
 import type { ServerProvider } from "@t3tools/contracts/server";
 import {
   applyUsageLimitsUpdate,
@@ -11,13 +12,17 @@ import {
 } from "@t3tools/provider-core/server/usageLimits";
 import * as Schema from "effect/Schema";
 import {
+  expiringPlanReset,
+  apiCreditExpiresAt,
   refusalScopeCoversModel,
   remainingUsagePercent,
   shouldUseClaudeApiCredits,
+  softDrainingUsageWindow,
   usageWindowAppliesToModel,
   usageWindowScope,
 } from "@t3tools/shared/usageLimits";
 import { automaticAccountEligibility, type AccountRoutingContext } from "./AccountRouting.ts";
+import { quotaEvidenceKey, quotaRouteKey } from "./AutoQuotaShadow.ts";
 
 export type AutoQuotaRecovery =
   | { readonly kind: "ready" }
@@ -27,6 +32,8 @@ export type AutoQuotaRecovery =
 export interface AutoQuotaRoute {
   readonly selection: ModelSelection;
   readonly onCredits: boolean;
+  readonly expiringPlanResetMs?: number;
+  readonly softDraining?: boolean;
   readonly recovery: AutoQuotaRecovery;
   readonly inventory: "measured" | "partial" | "unknown";
   readonly windows: ReadonlyArray<
@@ -75,6 +82,37 @@ export function autoQuotaAccountBinding(
   return fields.some(Boolean)
     ? usageAccountKey(JSON.stringify([provider.driver, provider.instanceId, ...fields]))!
     : null;
+}
+
+/** A workspace, a provisional credential or an instance name alone cannot identify the payer. */
+export function manualQuotaBinding(
+  provider: ServerProvider,
+  settings: AccountRoutingContext["settings"],
+  selection: ModelSelection,
+  attemptId: RunAttemptId,
+): string | null {
+  const login = usageLoginAccountKey(provider.driver, provider.usageLimits);
+  const entry = settings.providerInstances[provider.instanceId];
+  if (
+    !login ||
+    provider.instanceId !== selection.instanceId ||
+    !provider.enabled ||
+    provider.status !== "ready" ||
+    provider.auth.status !== "authenticated" ||
+    provider.usageLimits?.unavailable ||
+    (entry && (entry.enabled === false || entry.driver !== provider.driver))
+  )
+    return null;
+  return quotaEvidenceKey(
+    "route",
+    JSON.stringify([
+      "manual",
+      attemptId,
+      login,
+      autoQuotaAccountBinding(provider, settings),
+      quotaRouteKey(selection),
+    ]),
+  );
 }
 
 const entitlementFields = [
@@ -257,7 +295,8 @@ export function autoQuotaCapacities(
             credit.estimatedRemainingUsd !== null && credit.grantUsd > 0
               ? Math.max(0, Math.min(100, (credit.estimatedRemainingUsd / credit.grantUsd) * 100))
               : null;
-          const cycleEndMs = Date.parse(credit.cycleEnd);
+          const expiresAt = apiCreditExpiresAt(credit);
+          const cycleEndMs = Date.parse(expiresAt);
           const cycleStartMs = Date.parse(credit.cycleStart);
           const windowDurationMins =
             Number.isFinite(cycleEndMs) &&
@@ -268,9 +307,7 @@ export function autoQuotaCapacities(
           const definitionKey =
             key === null
               ? null
-              : usageAccountKey(
-                  JSON.stringify([provider.driver, key, "api_credit", credit.cycleEnd]),
-                )!;
+              : usageAccountKey(JSON.stringify([provider.driver, key, "api_credit", expiresAt]))!;
           windows = [
             {
               id: "api_credit",
@@ -279,7 +316,7 @@ export function autoQuotaCapacities(
               timeToResetMs: Number.isFinite(cycleEndMs)
                 ? Math.max(0, cycleEndMs - input.nowMs)
                 : null,
-              resetsAt: credit.cycleEnd,
+              resetsAt: expiresAt,
               observedAt: credit.checkedAt,
               ...(windowDurationMins === undefined ? {} : { windowDurationMins }),
               scope: "account",
@@ -329,9 +366,18 @@ export function autoQuotaCapacities(
               ? "measured"
               : "partial";
         }
+        const expiring =
+          admission.onCredits || usingIncludedApiCredits
+            ? null
+            : expiringPlanReset(observed, input.nowMs, admission.model);
         routes.push({
           selection: { ...selection, model: admission.model },
           onCredits: admission.onCredits,
+          ...(expiring !== null ? { expiringPlanResetMs: expiring } : {}),
+          ...(!usingIncludedApiCredits &&
+          softDrainingUsageWindow(observed, input.nowMs, admission.model)
+            ? { softDraining: true }
+            : {}),
           recovery: recoveryOf(admission, input.nowMs),
           inventory,
           windows,

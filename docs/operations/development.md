@@ -39,7 +39,7 @@ Keep every line of this page within 240 characters, a new sentence on a new line
 A commit that stages this page and `check:changed` both fail a longer line ([doc-lines.cjs](../../.github/scripts/doc-lines.cjs)).
 
 `vp run check:changed` runs CI's fast checks for your branch's changes: format and lint of the
-changed files, `knip:check` when code or a manifest changes, the third-party license notices, the generated GraphQL checks, typecheck
+changed files (lint of every file when the lint config, `oxlint-plugin-t3code` or `pnpm-lock.yaml` changes), `knip:check` when code or a manifest changes, the third-party license notices, the generated GraphQL checks, typecheck
 of the affected packages and their dependents, the test files beside the changed files, and the
 test files that import a changed file directly or through test-support code (a `*.testkit.ts`, a
 `testkit/`, `testing/`, `test/` or `fixtures/` folder), and the test files beside each production
@@ -65,8 +65,8 @@ On a large machine a run takes about as long as its slowest step, usually
 knip's exports pass at about 10 s. Pass `--concurrency <n>` or set `CHECK_CHANGED_CONCURRENCY` to
 change the limit (`1` runs the steps one by one). A step that runs past `--timeout <seconds>` or
 `CHECK_CHANGED_TIMEOUT` (default 900), counted in time the machine is awake, is killed with every process it started and reported as
-`TIMEOUT`, not as a failing check. On macOS, if the machine slept during a failed test attempt, failed and unfinished groups run once
-more. A run whose checkout changed while it ran fails and lists the
+`TIMEOUT`, not as a failing check. On macOS and Windows, whose test timers count sleep, if the machine slept during a failed
+test attempt, failed and unfinished groups run once more. A run whose checkout changed while it ran fails and lists the
 changed paths. One nobody edited was written inside the checkout by a check or a tool, which should
 write under the system temp folder or a gitignored folder instead. Test groups run concurrently within the test step's worker
 budget. Server groups run in up to four independent serial chains alongside other packages, with each
@@ -75,6 +75,11 @@ executable, and with at least 2 GiB free, under `/tmp` on POSIX when the system 
 otherwise the system temp folder) that is removed when the group ends.
 Within each balanced server chain, groups holding a test the change edits, a test beside an edited file, or a test naming an edited file by non-module relative path or `@test-input` run first.
 All other groups stay heaviest first without changing group membership or cache keys.
+The [duration table](../../apps/server/src/testUtils/shardWeights.json) holds milliseconds by
+platform for both server shards and these chains. When deleting or renaming a measured test,
+remove or rename its key in the same change. A new file uses the platform median until the
+[weekly refresh](../../automations/server-test-durations.md) measures it. A platform without
+any samples uses Linux timings.
 Selected `node --test` suites run ahead of the Vitest step.
 If Vite+ interrupts an in-flight
 group after another group fails, the test step runs it again and reports failures across the full
@@ -83,10 +88,13 @@ Set `CHECK_CHANGED_FAIL_FAST=1` (as every landing check does, including pre-wait
 Slot priority stays with the turn holder, and `CHECK_CHANGED_FAIL_FAST` is stripped from spawned step and test environments.
 A run under the landing turn stops every remaining step at its first failure instead, since it can no longer pass: the first step to end
 `FAIL` or `TIMEOUT` stops the others, which report `STOPPED`, and the first failing test group ends the test step. Each run uses a private copy of a cache that every commit with the same install shares;
-once that cache reaches 256 MiB, runs start a new one, and a cache is removed after three days
-without a run. When the test step ends, even after a timeout or interruption, it publishes passed
-groups if HEAD and runtime inputs still match. A change to either fails the test step. A
-force-killed run leaves its unpublished results in the private copy. Retries and rebases across
+once that cache reaches 1 GiB, runs start a new one, and a cache is removed after three days
+without a run. While the tests run, the step publishes the groups that passed every 15 seconds,
+and again when it ends, even after a timeout or interruption, each time only if HEAD and runtime
+inputs still match. A change to either fails the test step and stops its publishing. A force-killed
+run loses the groups no publish has reached yet: those that passed after its last publish, or whose
+publish failed or found the inputs could not be compared. The summary names a publish that failed,
+and later runs rerun its groups. Retries and rebases across
 worktrees and chats, each with its own install, reuse a group when the tree's file modes, link
 targets and gitlinks, execute access, the group's inputs, install state, tracked environment, user,
 umask, and host capabilities match, at any commit. A group's inputs are the checkout files its tests
@@ -141,6 +149,13 @@ hooks itself because `core.hooksPath` is `.vite-hooks`: `machine-config.json` de
 install still runs the push gate. Nothing runs `vp config`: it would point `core.hooksPath` at its
 generated `.vite-hooks/_` shims, which exist only after an install.
 
+Run `vp run check:changed` on the committed head before any review round, so a review starts on a
+commit that can land. `node .github/scripts/check-changed-receipt.cjs covers <sha>` answers whether
+a pass covers a commit for review: it exits 0 when one does, 1 when none does, and 2 when it cannot
+tell or the commit is on a remote's `main` already. A review does not wait for `main`, so the pass
+it accepts compared the commit's tree with its merge-base with a remote's `main`, the base a run with
+no ref picks.
+
 Use `*.browser.test.{ts,tsx}` for tests in `apps/web` and `apps/server` that need bundled Chromium.
 Web tests run inside Chromium with the React Compiler on. Server browser tests run in Node and
 launch Chromium through Playwright Core. `vp run check:changed` installs the Chromium build for
@@ -159,6 +174,8 @@ on Windows for every push to `main`, because the push gate runs it only on the m
 `check:changed` runs only the tests a change selects, so
 [windows-suite-fork.yml](../../.github/workflows/windows-suite-fork.yml) also runs every package's
 tests on Windows after each push to `main`, which catches a test that a landing left red there.
+Its Other packages job also checks that related chats can release and resume a shared checkout.
+Run `vp run prove:family-release` from `scripts` to repeat the check with a disposable server and repository.
 For a change to desktop packaging, the same run also calls
 [desktop-package-fork.yml](../../.github/workflows/desktop-package-fork.yml), which stages, packages
 and verifies the unsigned Linux (AppImage and deb) and Windows (nsis) apps as a release builds them,
@@ -233,7 +250,7 @@ Thus an edit to the lander's worktree meanwhile cannot reach the checks, and a t
 A landing notes each `check:changed` it passes by tree and base in `t3-landing/passed/` in the clone's common Git folder,
 and for a day no landing of that clone checks the same pair again, before the wait, in speculation or under the turn:
 a rerun after a Windows rejection, a lost turn or a refused push goes straight on, and its record names the skipped stages (`reusedChecks`).
-Only a landing's own passes count, since they read a private checkout; a `vp run check:changed` in a worktree is not reused, so don't run one just before `land`.
+Only a landing's own passes count, since they read a private checkout; a `vp run check:changed` in a worktree is not reused, so a ship with no review skips one just before `land`.
 When a holder must run `finalize`, an under-turn re-check, or await an in-flight speculative pre-check,
 it atomically publishes its candidate commit to `refs/heads/landing-lease/candidate` (and records `candidate` on the lease commit) and removes it on push, release, or lapsed-lease takeover;
 the first waiter in the queue speculatively rebases and pre-checks a private checkout against that candidate without touching its worktree or claiming under-turn priority,
@@ -259,8 +276,13 @@ Any other conflict still stops the landing too.
 ### Lease lifetime
 
 The lander renews the lease every few minutes, so a lander that dies or sleeps frees main within ten minutes, and a turn ends three hours after its take.
+A lander that makes no progress for 30 minutes awake outside its checks loses the turn, and gives it back at most five minutes later even if its landing still waits on something.
+The lease names the step its lander is in and when that step began.
 Before its push the lander renews the lease once more, and it stops a push that would outlast that lease.
 A push whose answer was lost counts as landed when main is at its commit or descends from it.
+A landing run again after its lander died, or after its answer was lost, reads main before it checks anything, and again whenever it waits or rebases:
+when main holds its change, as this commit, as a rebased copy with the same author, date and message, or as the same content in another commit,
+it pushes nothing, moves the worktree to main's copy and answers `landed` with `alreadyOnMain: true`.
 A waiting lander treats a lease as given up once it has watched it unchanged for ten minutes awake, or, for a holder on another machine, once its clock says the lease was last renewed more than twenty minutes ago,
 so a waiter whose clock runs less than about 15 minutes ahead never takes a lease its holder still renews (10 minutes while the holder pushes).
 A holder on the waiter's own machine slept whenever the waiter did, so a sleep they share hands over no lease.
@@ -285,7 +307,12 @@ The sync releases the lease when it lands or holds, and one it stops renewing bl
 
 A call to origin that runs past its limit, and the checks of a lost turn, end with every process they started:
 on macOS and Linux each runs in a process group of its own, which also ends when the lander dies, and on Windows the shared tree walk ends it.
-The queue drops entries that stop refreshing, and a waiting lander gives up only once neither the queue nor the lease has moved for longer than a whole turn.
+The queue drops entries that stop refreshing, and a waiting lander gives up only once neither the queue nor the lease has moved for longer than a whole turn awake, so a night asleep does not end its wait.
+On macOS and Linux a lander also gives up within seconds, as `orphaned`, once the process that started it has ended, since nobody reads its result and the landers behind it wait for it.
+It does so whether it waits for a check slot, runs its checks before the wait or waits in the queue; a lander that holds the turn goes on to its push.
+When a landing that rebased loses its starter, its first process ends, and the relaunched landing, an orphan in turn, gives up the same way.
+Windows does not show that a parent ended, so a lander there keeps its place.
+A remote landing keeps its place too: its run on the landing host outlives its lander by design, and landing again follows that run.
 Origin is public, so a lease and a queue entry name their machine by the first 12 hex digits of the SHA-256 of its host name;
 `node -e 'console.log(require("node:crypto").createHash("sha256").update(require("node:os").hostname()).digest("hex").slice(0,12))'` prints this machine's.
 `.vite-hooks/pre-push` refuses a push to `main` from anyone else, one that does not delete the lease in the same push, or one for a tree no pass covers (the hook cannot tell whether a push is atomic,
@@ -344,8 +371,10 @@ The remote landing runs detached under `nohup`, with its output and exit code in
 the lander reconnects with backoff and resumes the output from the bytes it already has, and a stopped lander stops the remote run.
 Later launches on the host sweep run folders older than two days, in case a lander never came back for one.
 Once remote execution has started, a remote check failure, conflict, or lost connection never falls back to local landing so two landers cannot race on the same change.
-When the lander cannot reach the run again for about a quarter of an hour, or the run died without an exit code, it reports `remote-disconnected`: the outcome is unknown.
-The remote run rebases before it pushes, so land again only if `git cherry origin/main HEAD` still lists a commit with `+`.
+The worktree's Git folder remembers the run until the lander knows how it ended,
+so a landing run again after its lander died, or was stopped while the run outlived the stop, follows that run again (`reattached: true`) instead of starting another.
+It starts afresh only once the host says the run ended without landing and main lacks the change.
+When the lander cannot reach the run again for about a quarter of an hour, or the run died without an exit code, and main does not hold the change, it reports `remote-disconnected`: land again later to follow the same run.
 
 ## Desktop artifacts
 
@@ -372,7 +401,9 @@ not download.
 ## Working notes
 
 - **Home.**
-  The fork lives on GitHub (`GigaZoro/CodeShip`, remote `origin`); there is no Azure DevOps repository or `ado` remote.
+  The fork lives on GitHub (`GigaZoro/CodeShip`). Check `git remote get-url origin` before publishing.
+  Azure Boards tracks follow-ups separately. An Azure Repos project or repository does not
+  configure a Git remote or authorize uploading unfinished work.
   `gh` in a checkout defaults to upstream `pingdotgg/t3code`, so pass `-R GigaZoro/CodeShip` for the fork's runs and releases, and check `gh api repos/GigaZoro/CodeShip/actions/workflows` before relying on CI:
   `release-fork.yml` runs no tests, so `check:changed` is the only test gate.
 - **Follow-ups.** The fork's GitHub Issues are off. Implement a suggested fix; what cannot be finished goes in the private Azure DevOps project `CodeShip` through agent-config's `long-term-fix.mjs`, and is started at once.
@@ -380,7 +411,11 @@ not download.
   With no `node_modules` and no `.t3/setup-*` marker, run `T3CODE_PROJECT_ROOT=<main checkout> node scripts/setup-worktree.ts` from the worktree.
   Setup needs the main checkout path before it can write its markers.
 - **Interrupted worktree setup.**
-  If a retry reports a preserved `.t3/setup-stage`, it attempts to install dependencies in place and keeps the stage for inspection.
+  On Windows, if setup can't verify its private dependency copy, it tries an in-place install and removes the copy when setup finishes, even if the install fails.
+  A retry also cleans up a recognized `.t3/setup-stage` from a completed or failed run.
+  Keep `.t3/setup-stage-cleanup` with the stage. It identifies the directory and tells setup whether to resume removal or leave it alone.
+  Storage cleanup holds the worktree while a stage remains.
+  Setup reports why it keeps a stage when it can't confirm ownership or an installer may still be writing.
   Before moving a stage or a `setup-owner-<pid>` directory aside, verify the setup process and its child installers have stopped and preserve any files you need.
   If `.t3/setup-install-in-place` blocks a retry, verify the same processes have stopped, move the named marker aside, and rerun setup.
 - **A stale worktree.** A work order can name a commit newer than the worktree's base. Run `git fetch origin` and `git log --oneline HEAD..origin/main -- <files>` first, and rebase before designing.

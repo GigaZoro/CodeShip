@@ -321,6 +321,7 @@ export function SettingsRow({
   onResetOverride,
   control,
   serverScoped = false,
+  accessSetting = false,
   devicePreference = false,
   settingKeys = EMPTY_SETTING_KEYS,
   managedPaths = EMPTY_MANAGED_PATHS,
@@ -337,6 +338,7 @@ export function SettingsRow({
   onResetOverride?: () => void;
   control?: ReactNode;
   serverScoped?: boolean;
+  accessSetting?: boolean;
   /** Saved on this device, so a project cannot override it and the row is read-only there. */
   devicePreference?: boolean;
   settingKeys?: readonly (keyof ServerSettings)[];
@@ -439,31 +441,30 @@ export function SettingsRow({
       </div>
     </SharedTooltipTrigger>
   );
+  const disabledReason =
+    managed ??
+    (managedBy !== undefined
+      ? t("Managed by {owner}.", { owner: managedBy })
+      : unavailable
+        ? context && context.connectedEnvironments.length === 0
+          ? t("Reconnect the selected environment to change this setting.")
+          : !canWriteSettings
+            ? t("This connection lacks permission to change settings on {environment}.", {
+                environment: context
+                  ? context.connectedEnvironments
+                      .filter((target) => !writableIds.has(target.environmentId))
+                      .map((target) => target.label)
+                      .join(", ") || t("the selected environment")
+                  : (primaryEnvironment?.label ?? t("the primary environment")),
+              })
+            : t(PRIMARY_SETTINGS_UNAVAILABLE_MESSAGE)
+        : environmentWide
+          ? t("Environment-wide setting. Select an environment to change it.")
+          : deviceReadOnly
+            ? t("Saved on this device. Select All projects to change it.")
+            : undefined);
   const renderedControl =
-    managed !== undefined && control
-      ? inertControl(managed)
-      : managedBy !== undefined && control
-        ? inertControl(t("Managed by {owner}.", { owner: managedBy }))
-        : unavailable && control
-          ? inertControl(
-              !canWriteSettings
-                ? t("This connection lacks permission to change settings on {environment}.", {
-                    environment: context
-                      ? context.connectedEnvironments
-                          .filter((target) => !writableIds.has(target.environmentId))
-                          .map((target) => target.label)
-                          .join(", ") || t("the selected environment")
-                      : (primaryEnvironment?.label ?? t("the primary environment")),
-                  })
-                : context
-                  ? t("Reconnect the selected environment to change this setting.")
-                  : t(PRIMARY_SETTINGS_UNAVAILABLE_MESSAGE),
-            )
-          : environmentWide && control
-            ? inertControl(t("Environment-wide setting. Select an environment to change it."))
-            : deviceReadOnly && control
-              ? inertControl(t("Saved on this device. Select All projects to change it."))
-              : control;
+    disabledReason !== undefined && control ? inertControl(disabledReason) : control;
   const customized =
     context !== null &&
     settingKeys.some((key) =>
@@ -514,7 +515,7 @@ export function SettingsRow({
           : {})}
       />
     ) : null;
-  const renderedStatus = status;
+  const renderedStatus = accessSetting && disabledReason !== undefined ? disabledReason : status;
 
   return (
     <div
@@ -532,7 +533,7 @@ export function SettingsRow({
         <div className="min-w-0 flex-1 space-y-1">
           <div className="flex min-h-5 flex-wrap items-center gap-1.5">
             <h3 className="text-sm font-medium text-foreground">{title}</h3>
-            <SettingScopePill anchorId={rowProps.id} />
+            {accessSetting ? null : <SettingScopePill anchorId={rowProps.id} />}
             {renderedInheritance ? (
               <span className="inline-flex h-5 w-5 shrink-0 items-center justify-center">
                 {renderedInheritance}
@@ -542,6 +543,7 @@ export function SettingsRow({
               {renderedReset}
             </span>
           </div>
+          {accessSetting ? <SettingScopePill anchorId={rowProps.id} /> : null}
           {description ? (
             <p className="max-w-2xl text-pretty text-xs leading-normal text-muted-foreground">
               {description}

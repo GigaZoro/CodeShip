@@ -7,9 +7,8 @@ import * as PlatformError from "effect/PlatformError";
 import * as Schema from "effect/Schema";
 import * as Scope from "effect/Scope";
 import * as Stream from "effect/Stream";
-import * as ChildProcess from "effect/process/ChildProcess";
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
-import { resolveSpawnCommand } from "@t3tools/shared/shell";
+import { makeResolvedCommand, resolveSpawnCommand } from "@t3tools/shared/shell";
 import { timeoutProcessOption } from "./process/processDeadline.ts";
 import * as WorkerProcessSpawner from "./process/WorkerProcessSpawner.ts";
 import {
@@ -276,7 +275,7 @@ const runProcessCore = Effect.fn("processRunner.runProcessCore")(function* (
             cwd,
             ...(input.env === undefined ? {} : { env: input.env, extendEnv }),
           })
-        : { command: input.shellCommand, args: [], shell: input.command };
+        : { command: input.shellCommand, args: [] };
 
     const toSpawnError = (cause: unknown) =>
       new ProcessSpawnError({
@@ -286,13 +285,13 @@ const runProcessCore = Effect.fn("processRunner.runProcessCore")(function* (
         spawnCwd: input.spawnCwd,
         resolvedCommand: input.shellCommand === undefined ? spawnCommand.command : input.command,
         resolvedArgumentCount: spawnCommand.args.length,
-        shell: spawnCommand.shell !== false,
+        shell: input.shellCommand !== undefined || spawnCommand.batchEnv !== undefined,
         cause,
       });
 
     const spawn = spawner
       .spawn(
-        ChildProcess.make(spawnCommand.command, spawnCommand.args, {
+        makeResolvedCommand(spawnCommand, {
           ...(cwd ? { cwd } : {}),
           ...(input.env !== undefined
             ? {
@@ -300,7 +299,7 @@ const runProcessCore = Effect.fn("processRunner.runProcessCore")(function* (
                 extendEnv,
               }
             : {}),
-          shell: spawnCommand.shell,
+          shell: input.shellCommand === undefined ? false : input.command,
           forceKillAfter: FORCE_KILL_AFTER,
           ...(input.detached === undefined ? {} : { detached: input.detached }),
         }),

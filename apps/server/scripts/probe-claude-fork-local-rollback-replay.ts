@@ -16,6 +16,7 @@ import {
   makeClaudeUserMessage,
   type ClaudeAgentSdkQueryOptions,
 } from "../src/orchestration-v2/Adapters/ClaudeAdapterV2.ts";
+import { BUNDLED_CLAUDE_MODEL_CATALOG } from "../src/provider/ClaudeModelCatalog.ts";
 import { randomUuidV4 } from "@t3tools/provider-core/server/randomUuid";
 import { makeCheckpointWorkspace } from "@t3tools/provider-testing/replayWorkspace";
 import { parseRecorderArguments, recorderEnvironmentValue } from "./replayRecorderArguments.ts";
@@ -137,6 +138,7 @@ function queryOptions(input: {
 }): ClaudeAgentSdkQueryOptions {
   return {
     ...makeClaudeQueryOptions({
+      modelCatalog: BUNDLED_CLAUDE_MODEL_CATALOG,
       modelSelection: input.modelSelection,
       cwd: input.cwd,
       nativeThreadId: input.nativeThreadId,

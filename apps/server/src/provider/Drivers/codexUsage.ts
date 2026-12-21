@@ -557,6 +557,7 @@ export const codexUsageReader: ProviderUsageReader<
     }
     return speeds;
   }),
+  environmentVariables: ["CODEX_HOME"],
   directories: Effect.fn("codexUsageReader.directories")(function* ({ config, environment }) {
     if (config === undefined) return [];
     const path = yield* Path.Path;

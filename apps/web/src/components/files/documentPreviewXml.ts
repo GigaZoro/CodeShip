@@ -14,6 +14,8 @@ export type XmlNode = {
   text: string;
 };
 type OrderedXml = { [key: string]: OrderedXml[] | Record<string, string> | string };
+const EMPTY_ATTRS: Record<string, string> = Object.freeze({});
+const EMPTY_CHILDREN: XmlNode[] = [];
 export const escape = (value: string) =>
   value
     .replaceAll("&", "&amp;")
@@ -42,6 +44,25 @@ const namespacePrefixes: Record<string, string> = {
   "http://www.w3.org/XML/1998/namespace": "xml",
   "urn:oasis:names:tc:opendocument:xmlns:container": "",
 };
+function decodeXmlText(value: string): string {
+  return value.includes("&") ? decodeEntities(value) : value;
+}
+
+function expandXmlName(
+  name: string,
+  namespaces: Record<string, string>,
+  attribute = false,
+): string {
+  if (name.startsWith("#")) return name;
+  const colon = name.indexOf(":");
+  if (colon < 0 && attribute) return name;
+  const uri = namespaces[colon < 0 ? "" : name.slice(0, colon)];
+  if (!uri) return name;
+  const prefix = Object.hasOwn(namespacePrefixes, uri) ? namespacePrefixes[uri] : undefined;
+  const local = name.slice(colon + 1);
+  return prefix === undefined ? "{" + uri + "}" + local : prefix ? prefix + ":" + local : local;
+}
+
 export function parseXml(source: string): XmlNode {
   // EPUB XHTML commonly declares an external DTD: discard it without resolving it. Any other
   // declaration is rejected; CDATA, comments and processing instructions pass through untouched.
@@ -79,57 +100,74 @@ export function parseXml(source: string): XmlNode {
     inherited: Record<string, string>,
   ): XmlNode[] {
     if (depth > 100) throw new PreviewError({ code: "xml-too-deep" });
-    return items.map((item) => {
+    const result: XmlNode[] = new Array(items.length);
+    for (let index = 0; index < items.length; index++) {
       if (++count > 100_000) throw new PreviewError({ code: "xml-too-much-content" });
-      const name = Object.keys(item).find((key) => key !== ":@") ?? "#text";
+      const item = items[index]!;
+      let name = "#text";
+      for (const key in item) {
+        if (key !== ":@") {
+          name = key;
+          break;
+        }
+      }
       const value = item[name];
       if (name === "#cdata") {
         const literal = Array.isArray(value)
           ? value.map((part) => part["#text"] ?? "").join("")
           : "";
-        return { name: "#text", attrs: {}, children: [], text: literal };
+        result[index] = {
+          name: "#text",
+          attrs: EMPTY_ATTRS,
+          children: EMPTY_CHILDREN,
+          text: literal,
+        };
+        continue;
       }
-      const attrs = Object.fromEntries(
-        Object.entries((item[":@"] ?? {}) as Record<string, string>).map(([key, value]) => {
+      const rawAttrs = item[":@"] as Record<string, string> | undefined;
+      let namespaces = inherited;
+      let attrs = EMPTY_ATTRS;
+      if (rawAttrs !== undefined) {
+        const isPi = name.startsWith("?");
+        const decodedEntries: Array<[string, string]> = [];
+        for (const key in rawAttrs) {
+          const rawValue = rawAttrs[key]!;
           // fast-xml-parser accepts raw '<' in element attributes, which can mask declarations
           // above. Processing instructions end at their first '?>', so their data may hold '<'.
-          if (!name.startsWith("?") && value.includes("<"))
-            throw new PreviewError({ code: "xml-invalid" });
-          return [key, decodeEntities(value)];
-        }),
-      );
-      const namespaces = Object.create(inherited) as Record<string, string>;
-      for (const [key, value] of Object.entries(attrs)) {
-        if (key === "xmlns") namespaces[""] = value;
-        else if (key.startsWith("xmlns:")) namespaces[key.slice(6)] = value;
+          if (!isPi && rawValue.includes("<")) throw new PreviewError({ code: "xml-invalid" });
+          const decoded = decodeXmlText(rawValue);
+          decodedEntries.push([key, decoded]);
+          if (key === "xmlns" || key.startsWith("xmlns:")) {
+            if (namespaces === inherited) {
+              namespaces = Object.create(inherited) as Record<string, string>;
+            }
+            namespaces[key === "xmlns" ? "" : key.slice(6)] = decoded;
+          }
+        }
+        if (decodedEntries.length > 0) {
+          attrs = {};
+          for (const [key, decoded] of decodedEntries) {
+            attrs[expandXmlName(key, namespaces, true)] = decoded;
+          }
+        }
       }
-      const expanded = (name: string, attribute = false) => {
-        if (name.startsWith("#")) return name;
-        const colon = name.indexOf(":");
-        if (colon < 0 && attribute) return name;
-        const uri = namespaces[colon < 0 ? "" : name.slice(0, colon)];
-        if (!uri) return name;
-        const prefix = Object.hasOwn(namespacePrefixes, uri) ? namespacePrefixes[uri] : undefined;
-        const local = name.slice(colon + 1);
-        return prefix === undefined
-          ? "{" + uri + "}" + local
-          : prefix
-            ? prefix + ":" + local
-            : local;
+      let children = EMPTY_CHILDREN;
+      if (Array.isArray(value)) {
+        if (depth >= 100) throw new PreviewError({ code: "xml-too-deep" });
+        if (value.length > 0) children = convert(value, depth + 1, namespaces);
+      }
+      result[index] = {
+        name: expandXmlName(name, namespaces),
+        attrs,
+        children,
+        text: typeof value === "string" ? decodeXmlText(value) : "",
       };
-      return {
-        name: expanded(name),
-        attrs: Object.fromEntries(
-          Object.entries(attrs).map(([key, value]) => [expanded(key, true), value]),
-        ),
-        children: Array.isArray(value) ? convert(value, depth + 1, namespaces) : [],
-        text: typeof value === "string" ? decodeEntities(value) : "",
-      };
-    });
+    }
+    return result;
   }
   return {
     name: "root",
-    attrs: {},
+    attrs: EMPTY_ATTRS,
     children: convert(ordered, 0, Object.create(null) as Record<string, string>),
     text: "",
   };

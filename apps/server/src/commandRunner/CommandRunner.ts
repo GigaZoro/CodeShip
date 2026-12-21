@@ -1,3 +1,12 @@
+import {
+  assertionFile,
+  assertionOutcome,
+  assertionRef,
+  assertionReporter,
+  recordAssertion,
+  reporterName,
+} from "./expectedAssertion.ts";
+import { drainGateReports, readLandingReport, recordLandingEnd } from "../failures/gateReports.ts";
 import { landingAttemptRef, requiredOperation } from "../failures/requiredOperation.ts";
 // @effect-diagnostics nodeBuiltinImport:off - A command outlives the server, so it starts detached and unreferenced, outside every Effect scope.
 import * as NodeChildProcess from "node:child_process";
@@ -88,6 +97,8 @@ import {
 } from "@t3tools/shared/machineCheckPolicy";
 import * as PortScanner from "../preview/PortScanner.ts";
 import { escapePowerShellStringLiteral } from "../process/externalLauncher.ts";
+import { writePowerShellScript } from "../process/powerShellScript.ts";
+import { failNamingFolderHolders } from "../process/windowsFolderHolders.ts";
 import * as ProcessRunner from "../processRunner.ts";
 import { explicitBareRepositoryEnv } from "../vcs/VcsProcess.ts";
 import * as ProjectService from "../project/ProjectService.ts";
@@ -134,7 +145,12 @@ export const ShortageRecheck = Context.Reference<Duration.Duration>(
 const LOG_FILE = "output.log";
 const STATUS_FILE = "exit-status";
 const PID_FILE = "pid";
-const WRAPPER_FILE = "run.ps1";
+// The wrapper older servers started on Windows, which a row without a job names.
+const LEGACY_WRAPPER_FILE = "run.ps1";
+const WINDOWS_SCRIPT = "command.ps1";
+// The launcher moves its script from here to WINDOWS_SCRIPT just before it asks WMI for the host,
+// so a launch whose launcher never ran leaves cleanup no host to look for.
+const WINDOWS_STAGED_SCRIPT = "command.staged.ps1";
 const LAUNCH_PENDING = "launch-pending";
 const LAUNCH_STARTED = "launch-started";
 const LAUNCH_CANCELLED = "launch-cancelled";
@@ -173,57 +189,16 @@ const GIT_OBJECT_ID = /^[0-9a-f]{40}(?:[0-9a-f]{24})?$/;
 const sha256Hex = (text: string) =>
   NodeCrypto.createHash("sha256").update(text, "utf8").digest("hex");
 const COMMAND_DRIVER = ProviderDriverKind.make("command");
-// Win32_ProcessStartup's Create_Unicode_Environment (without it the block is ANSI).
-const CREATE_UNICODE_ENVIRONMENT = 0x400;
-// Win32_ProcessStartup's ShowWindow as SW_HIDE: the wrapper's console, which only it uses, opens
-// no window. Windows PowerShell started with no console at all (Detached_Process) exits at once.
-const SW_HIDE = 0;
-// Without it, Windows PowerShell reads a script in the ANSI code page, which changes what the script
-// holds outside that page, such as a command's text or folder.
-const UTF8_BOM = "﻿";
+// Win32_ProcessStartup's Create_Unicode_Environment (without it the block is ANSI) and
+// Detached_Process: the job host has no console, so no window opens on the user's desktop and no
+// console event of the command's reaches it. The host gives the command a console of its own.
+const WINDOWS_HOST_CREATE_FLAGS = 0x400 | 0x8;
+// Windows PowerShell 5.1 reads a program's output and writes its own in the console's code page, and
+// pipes text to a program as ASCII, so text outside them reached a variable, a program or the log changed.
+const UTF8_OUTPUT = `try { [Console]::OutputEncoding = $OutputEncoding = [Text.UTF8Encoding]::new($false) } catch { [Console]::Error.WriteLine("CodeShip could not set UTF-8 for the command's output: $_") }`;
 
-// Runs command.ps1 in a new console with no window, shared by the command and what it starts, so no
-// console event they get (Ctrl+C, Ctrl+Break, its closing) reaches the wrapper, which outlives them to
-// write the exit status; each rename makes its file appear whole. The wrapper works in its own folder,
-// since Windows will not remove a folder a process works in: the command's is free once it ends.
-const windowsWrapper = (cwd: string) =>
-  [
-    `${UTF8_BOM}$ErrorActionPreference = 'Stop'`,
-    "$code = 1",
-    "function Write-T3File($name, $value) {",
-    "  $file = Join-Path $PSScriptRoot $name",
-    `  Set-Content -LiteralPath "$file.tmp" -Value $value`,
-    `  Move-Item -Force -LiteralPath "$file.tmp" -Destination $file`,
-    "}",
-    "try {",
-    `  try { [IO.Directory]::Move((Join-Path $PSScriptRoot '${LAUNCH_PENDING}'), (Join-Path $PSScriptRoot '${LAUNCH_STARTED}')) } catch {`,
-    `    $why = if ([IO.Directory]::Exists((Join-Path $PSScriptRoot '${LAUNCH_CANCELLED}'))) { 'Command launch was cancelled before it started.' } else { "Could not take the command start gate: $_" }`,
-    `    Add-Content -LiteralPath (Join-Path $PSScriptRoot '${LOG_FILE}') -Value $why`,
-    "    exit 1",
-    "  }",
-    "  $system = [Environment]::SystemDirectory",
-    "  $start = [Diagnostics.ProcessStartInfo]::new((Join-Path $system 'cmd.exe'))",
-    // cmd only appends the output of PowerShell and everything it starts to the log. Input is NUL,
-    // as /dev/null elsewhere: a command that reads it ends instead of waiting on the hidden console.
-    // The paths reach cmd as variables, which it expands once, so a % or ! in them stays as written;
-    // cmd clears them before it starts PowerShell, so the command never sees them.
-    "  $start.EnvironmentVariables['T3CODE_COMMAND_POWERSHELL'] = Join-Path $system 'WindowsPowerShell\\v1.0\\powershell.exe'",
-    "  $start.EnvironmentVariables['T3CODE_COMMAND_SCRIPT'] = Join-Path $PSScriptRoot 'command.ps1'",
-    `  $start.EnvironmentVariables['T3CODE_COMMAND_LOG'] = Join-Path $PSScriptRoot '${LOG_FILE}'`,
-    `  $start.Arguments = '/d /v:off /s /c "set "T3CODE_COMMAND_POWERSHELL=" & set "T3CODE_COMMAND_SCRIPT=" & set "T3CODE_COMMAND_LOG=" & "%T3CODE_COMMAND_POWERSHELL%" -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "%T3CODE_COMMAND_SCRIPT%" < NUL >> "%T3CODE_COMMAND_LOG%" 2>&1"'`,
-    `  $start.WorkingDirectory = ${escapePowerShellStringLiteral(cwd)}`,
-    "  $start.UseShellExecute = $false",
-    "  $start.CreateNoWindow = $true",
-    "  $command = [Diagnostics.Process]::Start($start)",
-    "  $command.WaitForExit()",
-    "  $code = $command.ExitCode",
-    "} catch {",
-    `  Add-Content -LiteralPath (Join-Path $PSScriptRoot '${LOG_FILE}') -Value "CodeShip could not run the command: $_"`,
-    "} finally {",
-    `  Write-T3File '${STATUS_FILE}' $code`,
-    "}",
-    "",
-  ].join("\r\n");
+/** One argument of a Windows command line; a path holds no `"`, only trailing backslashes to double. */
+const windowsPathArgument = (value: string) => `"${value.replace(/(\\+)$/, "$1$1")}"`;
 
 // The wrapper outlives the command to write its status; the command appends to the log itself,
 // so no reader outlives what it starts. On Linux `>/dev/stderr` reopens and truncates that log.
@@ -267,6 +242,9 @@ interface CommandRunRow {
   readonly run_id: string;
   readonly label: string | null;
   readonly command: string;
+  readonly required_operation: ReturnType<typeof requiredOperation>;
+  readonly expected_assertion: string | null;
+  readonly assertion_outcome: NonNullable<OrchestratorMcpCommandReceipt["assertionOutcome"]> | null;
   /** The shell it asked for; null is the platform's own. */
   readonly shell: "bash" | null;
   readonly cwd: string;
@@ -284,6 +262,8 @@ interface CommandRunRow {
   readonly exit_code: number | null;
   /** When it started, so its time limit counts from there; while queued, when it was queued. */
   readonly started_at: string;
+  /** When a command that waited for memory or CPU was queued; null for one that started at once. */
+  readonly queued_at: string | null;
   readonly deadline_at: string;
   readonly ended_at: string | null;
   readonly delivered_at: string | null;
@@ -316,11 +296,14 @@ interface CommandRunRow {
   readonly cpu_seconds: number | null;
 }
 
-/** Why a queued command could not start, for its task. */
+/** Why a command could not start, for its task. */
 interface UnstartedEnd {
-  readonly row: CommandRunRow;
+  /** Only names the task: one whose command was never recorded has no other part of a row. */
+  readonly row: Pick<CommandRunRow, "task_id" | "thread_id">;
   readonly status: "failed" | "interrupted";
   readonly result: string;
+  /** Its request already failed with this result, so the task's end has no thread to wake. */
+  readonly quiet?: true;
 }
 
 /** A process a stop without a job could not end, and why. */
@@ -750,7 +733,7 @@ const make = Effect.gen(function* () {
   const fs = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
   const random = yield* SecureRandom.SecureRandom;
-  const { logsDir } = yield* ServerConfig.ServerConfig;
+  const { logsDir, stateDir } = yield* ServerConfig.ServerConfig;
   const platform = yield* HostProcess.Platform;
   const home = yield* HostProcess.HomeDirectory;
   const hostname = yield* HostProcess.Hostname;
@@ -772,6 +755,9 @@ const make = Effect.gen(function* () {
 
   const commandsDir = path.join(logsDir, "commands");
   const jobFor = (directory: string) => windowsJobName(path.basename(directory));
+  // Only the host launched for this folder has these arguments in its command line.
+  const hostArguments = (directory: string) =>
+    ["command", jobFor(directory), directory].map(windowsPathArgument).join(" ");
   const jobUnitPrefix = "windows-job:";
   // A systemd scope or Windows job outlives its command while any descendant runs, so an exited
   // command still stops it; otherwise a daemon it left behind keeps the scope for days.
@@ -799,6 +785,14 @@ const make = Effect.gen(function* () {
   >();
   /** Why a cancelled command was cancelled, for its report; a restart before it loses only this. */
   const cancelReasons = new Map<string, string>();
+  /** Running commands stopped because their chat closed, for their end; adoption reads it again. */
+  const closedChats = new Map<string, "archived" | "deleted">();
+  const chatClosed = (why: "archived" | "deleted") => ({
+    status: "interrupted" as const,
+    result: `Stopped: the chat was ${why}.`,
+  });
+  const closedChatOf = (row: CommandRunRow) =>
+    row.status === "stopped" ? closedChats.get(row.task_id) : undefined;
   /**
    * Read once a failed exit is settled, before its report, while the holder still keeps the
    * command's scope and its counters; null when the exit was not a memory kill.
@@ -921,7 +915,7 @@ const make = Effect.gen(function* () {
   const holderPathOf = (row: Pick<CommandRunRow, "directory">) =>
     path.join(row.directory, HOLDER_FILE);
 
-  /** A file the wrapper wrote, with when it wrote it. */
+  /** A file the wrapper, or on Windows the job host, wrote, with when it wrote it. */
   const readWrapperFile = (file: string) =>
     Effect.all([fs.readFileString(file), fs.stat(file)]).pipe(
       Effect.map(([text, info]) => {
@@ -1110,7 +1104,10 @@ const make = Effect.gen(function* () {
         // passed on by then. A job stop checks membership; otherwise only a process whose command
         // line runs this command's wrapper is it.
         if (!row.unit?.startsWith(jobUnitPrefix)) {
-          const wrapper = yield* windowsNamingOf(row.pid, path.join(row.directory, WRAPPER_FILE));
+          const wrapper = yield* windowsNamingOf(
+            row.pid,
+            path.join(row.directory, LEGACY_WRAPPER_FILE),
+          );
           if (wrapper?.createdAt !== observed) return "unknown";
           if (!wrapper.named) return { lost_reason: "unproven", probe_error };
         }
@@ -1333,16 +1330,21 @@ const make = Effect.gen(function* () {
     if (forbidsSignals(verdict)) return !hasScope;
     if (isUnproven(verdict)) return true;
     if (windows && row.unit?.startsWith(jobUnitPrefix)) {
-      if (row.pid === null) return false;
-      // The host checks the job's recorded child against this identity before it stops anything.
-      const createdAt = row.windows_created_at ?? (yield* windowsStopIdentity(row));
-      if (typeof createdAt === "boolean") return createdAt;
+      const job = row.unit.slice(jobUnitPrefix.length);
+      // Without a pid the host stops the job only once a member is the host launched for this folder.
+      let args = ["stop-launch", job, hostArguments(row.directory)];
+      if (row.pid !== null) {
+        // The host checks the job's recorded child against this identity before it stops anything.
+        const createdAt = row.windows_created_at ?? (yield* windowsStopIdentity(row));
+        if (typeof createdAt === "boolean") return createdAt;
+        args = ["stop", job, String(row.pid), createdAt];
+      }
       const host = yield* windowsJobHost;
       const stopped = yield* stopSlots
         .withPermits(1)(
           processRunner.run({
             command: host,
-            args: ["stop", row.unit.slice(jobUnitPrefix.length), String(row.pid), createdAt],
+            args,
             timeout: Duration.seconds(30),
             maxOutputBytes: 16_384,
           }),
@@ -1396,8 +1398,10 @@ const make = Effect.gen(function* () {
     return !hasScope;
   });
 
-  const writeRow = (row: CommandRunRow) =>
-    sql`
+  const landingReportPath = (row: CommandRunRow) => path.join(row.directory, "landing-report.json");
+
+  const writeRow = (row: CommandRunRow) => {
+    const update = sql`
       UPDATE command_runs
       SET pid = ${row.pid}, process_identity = ${row.process_identity}, unit = ${row.unit},
         status = ${row.status}, exit_code = ${row.exit_code}, ended_at = ${row.ended_at},
@@ -1409,9 +1413,25 @@ const make = Effect.gen(function* () {
         head_commit = ${row.head_commit}, head_branch = ${row.head_branch},
         push_tracking_ref = ${row.push_tracking_ref}, push_baseline_tip = ${row.push_baseline_tip},
         output_tail_sha256 = ${row.output_tail_sha256},
-        cpu_seconds = ${row.cpu_seconds}
+        cpu_seconds = ${row.cpu_seconds}, assertion_outcome = ${row.assertion_outcome}
       WHERE task_id = ${row.task_id}
     `;
+    if (row.assertion_outcome === "matched" || row.assertion_outcome === "unexpected_pass")
+      return sql.withTransaction(recordAssertion(sql, row).pipe(Effect.andThen(update)));
+    if (
+      row.required_operation !== "landing" ||
+      !(
+        (row.status === "exited" && row.exit_code !== null) ||
+        (row.status === "lost" && row.lost_reason === "no-pid")
+      )
+    )
+      return update;
+    return readLandingReport(fs, path, stateDir, landingReportPath(row), row.task_id).pipe(
+      Effect.flatMap((report) =>
+        sql.withTransaction(update.pipe(Effect.tap(() => recordLandingEnd(sql, row, report)))),
+      ),
+    );
+  };
 
   /** A command is watched until its end is delivered. */
   const remember = (row: CommandRunRow) => {
@@ -1423,6 +1443,7 @@ const make = Effect.gen(function* () {
       identityDue.delete(row.task_id);
       checkFailures.delete(row.task_id);
       cancelReasons.delete(row.task_id);
+      closedChats.delete(row.task_id);
       memoryKills.delete(row.task_id);
     }
   };
@@ -1432,6 +1453,22 @@ const make = Effect.gen(function* () {
     yield* writeRow(row);
     remember(row);
     if (row.delivered_at !== null) yield* releaseHolder(row.directory);
+  });
+
+  const recordExit = Effect.fn("CommandRunner.recordExit")(function* (
+    row: CommandRunRow,
+    exit: { readonly code: number | null; readonly endedAt: string | undefined },
+  ) {
+    const ended: CommandRunRow = {
+      ...row,
+      status: "exited",
+      exit_code: exit.code,
+      ended_at: exit.endedAt ?? (yield* nowIso),
+      assertion_outcome:
+        row.expected_assertion === null ? null : yield* assertionOutcome(fs, path, row, exit.code),
+    };
+    yield* settle(ended);
+    return ended;
   });
 
   // The checkout of the folder, not one the server inherited, and no config from a planted bare repo.
@@ -1503,6 +1540,7 @@ const make = Effect.gen(function* () {
     );
     const unproven = `CodeShip could not prove that process ${row.pid} was this command's, so it did not stop it; the command may still be running.`;
     const reason = row.status === "stopped" ? cancelReasons.get(row.task_id) : undefined;
+    const closed = closedChatOf(row);
     const ending =
       row.status === "unstarted"
         ? `Could not start the command: ${row.launch_error ?? "the server stopped before launch completed."}`
@@ -1514,21 +1552,30 @@ const make = Effect.gen(function* () {
               : cleanup === "pending"
                 ? `Timed out after ${elapsed}; cleanup is still pending. CodeShip keeps trying to stop the command.`
                 : `Timed out and was stopped after ${elapsed}.`
-          : row.status === "stopped"
-            ? isUnproven(row)
-              ? `Cancelled after ${elapsed}. ${unproven}`
-              : cleanup === "never-started"
-                ? "Cancelled before the command started."
-                : cleanup === "pending"
-                  ? `Cancelled after ${elapsed}; cleanup is still pending. CodeShip keeps trying to stop the command.`
-                  : `Cancelled and stopped after ${elapsed}.`
-            : row.status === "lost"
-              ? row.lost_reason === "no-pid"
-                ? "The command's deadline passed, but its ownership could not be established. Monitoring ended without stopping any process; the command may still be running."
-                : `Ended after at most ${elapsed} without an exit status: it was killed, or this machine restarted.`
-              : row.exit_code === null
-                ? `Ended after ${elapsed} with an unreadable exit status.`
-                : `Exited with code ${row.exit_code} after ${elapsed}.`;
+          : closed !== undefined
+            ? [
+                chatClosed(closed).result,
+                ...(isUnproven(row)
+                  ? [unproven]
+                  : cleanup === "pending"
+                    ? ["Cleanup is still pending; CodeShip keeps trying to stop the command."]
+                    : []),
+              ].join(" ")
+            : row.status === "stopped"
+              ? isUnproven(row)
+                ? `Cancelled after ${elapsed}. ${unproven}`
+                : cleanup === "never-started"
+                  ? "Cancelled before the command started."
+                  : cleanup === "pending"
+                    ? `Cancelled after ${elapsed}; cleanup is still pending. CodeShip keeps trying to stop the command.`
+                    : `Cancelled and stopped after ${elapsed}.`
+              : row.status === "lost"
+                ? row.lost_reason === "no-pid"
+                  ? "The command's deadline passed, but its ownership could not be established. Monitoring ended without stopping any process; the command may still be running."
+                  : `Ended after at most ${elapsed} without an exit status: it was killed, or this machine restarted.`
+                : row.exit_code === null
+                  ? `Ended after ${elapsed} with an unreadable exit status.`
+                  : `Exited with code ${row.exit_code} after ${elapsed}.`;
     const logPath = logPathOf(row);
     const maxChars = isCleanExit(row) ? RESULT_SUCCESS_TAIL_CHARS : RESULT_FAILURE_TAIL_CHARS;
     const output = yield* readTail(row, maxChars);
@@ -1541,6 +1588,20 @@ const make = Effect.gen(function* () {
     const memoryFailure = memoryKill ? memoryKillFailure(memoryKill) : undefined;
     const text = [
       ending,
+      ...(row.assertion_outcome === "matched"
+        ? [
+            "The declared assertion failed as expected. Run a separate passing check to verify a fix.",
+          ]
+        : row.assertion_outcome === "unexpected_pass"
+          ? ["Unexpected pass. The declared failing assertion was not reproduced."]
+          : row.assertion_outcome === "unconfirmed"
+            ? ["The test runner did not confirm the declared assertion."]
+            : []),
+      ...(row.queued_at === null
+        ? []
+        : [
+            `Waited ${formatDuration(Date.parse(row.started_at) - Date.parse(row.queued_at))} in the queue for memory or CPU.`,
+          ]),
       ...(memoryFailure === undefined ? [] : [`[${memoryFailure.code}] ${memoryFailure.message}`]),
       ...(row.exit_status_error === null
         ? []
@@ -1586,7 +1647,7 @@ const make = Effect.gen(function* () {
    * task has this result, or one that landed first (a cancel or Stop), or its chat or it is gone.
    */
   const completeTask = Effect.fn("CommandRunner.completeTask")(function* (
-    row: CommandRunRow,
+    row: Pick<CommandRunRow, "task_id" | "thread_id">,
     status: "completed" | "failed" | "interrupted" | "cancelled",
     result: string,
   ) {
@@ -1636,11 +1697,16 @@ const make = Effect.gen(function* () {
       if (!cleanupPending) yield* settle({ ...row, delivered_at: yield* nowIso });
       return;
     }
-    const status = isCleanExit(row)
-      ? "completed"
-      : row.status === "stopped"
-        ? "cancelled"
-        : "failed";
+    const closed = closedChatOf(row);
+    const status =
+      closed !== undefined
+        ? chatClosed(closed).status
+        : row.assertion_outcome === "matched" ||
+            (row.expected_assertion === null && isCleanExit(row))
+          ? "completed"
+          : row.status === "stopped"
+            ? "cancelled"
+            : "failed";
     const report = yield* resultText(row, cleanup);
     // Recorded before the task wakes its agent, so a receipt read on that wake carries the hash.
     const hashed = { ...row, output_tail_sha256: report.outputTailSha256 };
@@ -1913,13 +1979,24 @@ const make = Effect.gen(function* () {
   });
 
   /**
-   * Whether a launch may have left a process: one still launching, or one its record or pid file
-   * names. A closed gate keeps that process from running the command, not from running: a wrapper
-   * whose startup stalls stays alive with its job host until cleanup stops them.
+   * Whether a launch may have left a process: one still launching, one its record or pid file
+   * names, or a Windows job host its launcher may have created. A closed gate keeps that process
+   * from running the command, not from running: a wrapper or Windows job host whose startup stalls
+   * stays alive until cleanup stops it.
    */
   const launcherMayRun = Effect.fn("CommandRunner.launcherMayRun")(function* (row: CommandRunRow) {
-    // A Windows record names its job before it launches; a POSIX one names its scope as it starts.
+    // A POSIX record names its scope as it starts.
     if (launching.has(row.task_id) || row.pid !== null || (!windows && row.unit !== null))
+      return true;
+    // A Windows record names its job before it launches; its host can publish after this read,
+    // once its launcher moved into place the script it creates the host with.
+    if (
+      windows &&
+      row.unit?.startsWith(jobUnitPrefix) &&
+      (yield* fs
+        .exists(path.join(row.directory, WINDOWS_SCRIPT))
+        .pipe(Effect.orElseSucceed(() => true)))
+    )
       return true;
     const named = yield* readWrapperFile(path.join(row.directory, PID_FILE)).pipe(Effect.result);
     if (named._tag === "Success") return publishedPid(named.success) !== undefined;
@@ -2097,14 +2174,7 @@ const make = Effect.gen(function* () {
             return claimStopping(row);
           }
           if (exit !== undefined) {
-            const ended: CommandRunRow = {
-              ...row,
-              status: "exited",
-              exit_code: exit.code,
-              ended_at: exit.endedAt ?? (yield* nowIso),
-            };
-            yield* settle(ended);
-            return claimStopping(ended);
+            return claimStopping(yield* recordExit(row, exit));
           }
           if (overdue && !awaitsIdentity(row, now)) {
             const ended: CommandRunRow = { ...row, status: "timed_out", ended_at: yield* nowIso };
@@ -2115,14 +2185,7 @@ const make = Effect.gen(function* () {
             // The wrapper may publish its status between the first read and its process exiting.
             const late = yield* readExitStatus(row);
             if (late !== undefined) {
-              const ended: CommandRunRow = {
-                ...row,
-                status: "exited",
-                exit_code: late.code,
-                ended_at: late.endedAt ?? (yield* nowIso),
-              };
-              yield* settle(ended);
-              return claimStopping(ended);
+              return claimStopping(yield* recordExit(row, late));
             }
             return claimStopping(yield* recordLoss(row, loss));
           }
@@ -2294,13 +2357,7 @@ const make = Effect.gen(function* () {
     const exit =
       row.status === "running" ? yield* readExitStatus(row).pipe(Effect.result) : undefined;
     if (exit?._tag === "Success" && exit.success !== undefined) {
-      const exited: CommandRunRow = {
-        ...row,
-        status: "exited",
-        exit_code: exit.success.code,
-        ended_at: exit.success.endedAt ?? (yield* nowIso),
-      };
-      yield* settle(exited);
+      yield* recordExit(row, exit.success);
       return;
     }
     const stopped: CommandRunRow = {
@@ -2338,8 +2395,8 @@ const make = Effect.gen(function* () {
   });
 
   /**
-   * The task got its result elsewhere: a cancel, Stop, or the thread archived. A queued command has
-   * nothing to stop, so its record goes.
+   * The task got its result elsewhere: a cancel or Stop. A queued command has nothing to stop, so
+   * its record goes.
    */
   const stopForTask = (taskId: string) =>
     lock.withPermits(1)(
@@ -2352,38 +2409,32 @@ const make = Effect.gen(function* () {
   /**
    * A thread that is archived or deleted keeps nothing running. It looks under the lock, so a
    * command still starting is watched by then, and run() starts none for a closed thread after.
-   * A queued command has nothing to stop: its task is told, again each pass until it records it.
+   * Each task is told why as every end is, again each pass until it records it.
    */
   const stopForThread = Effect.fn("CommandRunner.stopForThread")(function* (
     threadId: ThreadId,
     why: "archived" | "deleted",
   ) {
-    const running = yield* lock.withPermits(1)(
+    yield* lock.withPermits(1)(
       Effect.gen(function* () {
         const waiting = queue.filter((row) => row.thread_id === threadId);
         for (const row of waiting) queue.splice(queue.indexOf(row), 1);
         yield* Effect.forEach(waiting, (row) =>
           endUnstarted({ row, ...chatClosed(why) }).pipe(Effect.ignore({ log: true })),
         );
-        return [...watched.values()].filter(
+        const running = [...watched.values()].filter(
           (row) => row.thread_id === threadId && row.status === "running",
         );
+        // A stop that fails here stays pending, and the watch tries it again.
+        yield* Effect.forEach(running, (row) => {
+          closedChats.set(row.task_id, why);
+          return requestStopLocked(row.task_id, "stopped").pipe(
+            Effect.catchCause((cause) =>
+              Effect.logWarning("command-runner.stop-failed", { taskId: row.task_id, cause }),
+            ),
+          );
+        });
       }),
-    );
-    yield* Effect.forEach(running, (row) =>
-      threads
-        .dispatch({
-          type: "delegated_task.command.complete",
-          commandId: CommandId.make(`command:command-task-${why}:${row.task_id}`),
-          parentThreadId: threadId,
-          taskId: NodeId.make(row.task_id),
-          ...chatClosed(why),
-        })
-        .pipe(
-          Effect.ignore,
-          // A deleted thread records nothing, so its command is stopped here.
-          Effect.andThen(stopForTask(row.task_id)),
-        ),
     );
   });
 
@@ -2497,12 +2548,22 @@ const make = Effect.gen(function* () {
    * On Linux under systemd it also leaves the server's cgroup, in the agents slice.
    */
   const launch = Effect.fn("CommandRunner.launch")(function* (
-    { directory, task_id, command, shell, cwd }: CommandRunRow,
+    { directory, task_id, command: requested, shell, cwd, expected_assertion }: CommandRunRow,
     /** The command's whole environment, as the calling agent's own shell commands get it. */
     commandEnv: Readonly<Record<string, string>>,
   ) {
     const logPath = path.join(directory, LOG_FILE);
     const statusPath = path.join(directory, STATUS_FILE);
+    let command = requested;
+    if (expected_assertion !== null) {
+      const file = path.join(directory, reporterName);
+      yield* fs.writeFileString(file, assertionReporter(task_id), { flag: "wx", mode: 0o600 });
+      const argument =
+        windows && shell !== "bash"
+          ? escapePowerShellStringLiteral(file)
+          : "'" + (windows ? file.replaceAll("\\", "/") : file).replaceAll("'", "'\\''") + "'";
+      command += " --reporter=default --reporter=" + argument;
+    }
     if (Object.entries(commandEnv).some((entry) => entry.join("=").includes("\0"))) {
       return yield* new CommandLaunchError({
         detail: "An environment variable for the command contains a NUL character.",
@@ -2577,19 +2638,21 @@ const make = Effect.gen(function* () {
         unit: scoped.unit ?? null,
       };
     }
-    // Win32_Process.Create parents the wrapper under WMI, outside this server's job and tree; its
-    // environment comes from stdin so no value reaches disk. Create returns only the host's PID,
-    // which an ended host can pass on before the launcher opens it, so the launcher waits on that
-    // process only while it holds it and its command line is the host's, naming this job.
+    // Win32_Process.Create parents the job host under WMI, outside this server's job and tree, with
+    // the environment from stdin so no value reaches disk; the host runs command.ps1 as the one
+    // PowerShell. An ended host's PID can pass on before the launcher opens it, so the launcher
+    // trusts it only while it holds the process and its command line names this job.
     const host = yield* windowsJobHost;
-    const scriptPath = path.join(directory, "command.ps1");
-    const wrapperPath = path.join(directory, WRAPPER_FILE);
+    const scriptPath = path.join(directory, WINDOWS_SCRIPT);
+    const stagedScriptPath = path.join(directory, WINDOWS_STAGED_SCRIPT);
     const bashScriptPath = path.join(directory, "command.sh");
     if (shell === "bash") yield* fs.writeFileString(bashScriptPath, command);
-    yield* fs.writeFileString(
-      scriptPath,
+    yield* writePowerShellScript(
+      fs,
+      stagedScriptPath,
       [
-        `${UTF8_BOM}$ErrorActionPreference = 'Continue'`,
+        "$ErrorActionPreference = 'Continue'",
+        UTF8_OUTPUT,
         `$t3JobHost = ${escapePowerShellStringLiteral(host)}`,
         ...(shell === "bash"
           ? runInGitBash(bashScriptPath)
@@ -2605,8 +2668,8 @@ const make = Effect.gen(function* () {
         "",
       ].join("\r\n"),
     );
-    yield* fs.writeFileString(wrapperPath, windowsWrapper(cwd));
     yield* fs.writeFileString(logPath, "");
+    const hostCommand = `${windowsPathArgument(host)} ${hostArguments(directory)} ${windowsPathArgument(cwd)}`;
     const created = yield* processRunner.run({
       command: "powershell.exe",
       args: [
@@ -2616,7 +2679,7 @@ const make = Effect.gen(function* () {
         // Windows folds names by a case table only it has, so the launcher keeps the last of the
         // spellings Windows reads as one name. It keeps them in a list: a dictionary key named
         // like a member (Values) hides that member in PowerShell.
-        `$entries = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String([Console]::In.ReadToEnd().Trim())).Split([char]0); $names = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase); $environment = [Collections.Generic.List[string]]::new(); for ($i = $entries.Length - 1; $i -ge 0; $i--) { if ($names.Add($entries[$i].Substring(0, [Math]::Max(0, $entries[$i].IndexOf('=', 1))))) { $environment.Insert(0, $entries[$i]) } }; $powershell = Join-Path ([Environment]::SystemDirectory) 'WindowsPowerShell\\v1.0\\powershell.exe'; $startup = New-CimInstance -ClassName Win32_ProcessStartup -ClientOnly -Property @{ EnvironmentVariables = $environment.ToArray(); CreateFlags = [uint32]${CREATE_UNICODE_ENVIRONMENT}; ShowWindow = [uint16]${SW_HIDE} }; $commandLine = ${escapePowerShellStringLiteral(`"${host}" run "${jobFor(directory)}" "${path.join(directory, PID_FILE)}" "`)} + $powershell + ${escapePowerShellStringLiteral(`" -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "${wrapperPath}"`)}; $r = Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments @{ CommandLine = $commandLine; CurrentDirectory = ${escapePowerShellStringLiteral(directory)}; ProcessStartupInformation = $startup }; if ($r.ReturnValue -ne 0) { [Console]::Error.WriteLine("Win32_Process.Create returned $($r.ReturnValue)"); exit 1 }; $pidFile = ${escapePowerShellStringLiteral(path.join(directory, PID_FILE))}; $hostProcess = $null; try { $hostProcess = [Diagnostics.Process]::GetProcessById([int]$r.ProcessId) } catch [ArgumentException] {}; if ($null -ne $hostProcess) { try { $null = $hostProcess.Handle; if ((Get-CimInstance -ClassName Win32_Process -Filter "ProcessId = $($hostProcess.Id)").CommandLine -cne $commandLine) { $hostProcess = $null } } catch { [Console]::Error.WriteLine("Could not watch the command host: $($_.Exception.Message)"); exit 1 } }; while (-not [IO.File]::Exists($pidFile)) { if (($null -eq $hostProcess -or $hostProcess.WaitForExit(50) -or [IO.File]::Exists(${escapePowerShellStringLiteral(statusPath)})) -and -not [IO.File]::Exists($pidFile)) { [Console]::Error.WriteLine('The command host ended before publishing its pid.'); exit 1 } }; Get-Content -LiteralPath $pidFile`,
+        `$entries = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String([Console]::In.ReadToEnd().Trim())).Split([char]0); $names = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase); $environment = [Collections.Generic.List[string]]::new(); for ($i = $entries.Length - 1; $i -ge 0; $i--) { if ($names.Add($entries[$i].Substring(0, [Math]::Max(0, $entries[$i].IndexOf('=', 1))))) { $environment.Insert(0, $entries[$i]) } }; $powershell = Join-Path ([Environment]::SystemDirectory) 'WindowsPowerShell\\v1.0\\powershell.exe'; $startup = New-CimInstance -ClassName Win32_ProcessStartup -ClientOnly -Property @{ EnvironmentVariables = $environment.ToArray(); CreateFlags = [uint32]${WINDOWS_HOST_CREATE_FLAGS} }; $commandLine = ${escapePowerShellStringLiteral(`${hostCommand} "`)} + $powershell + ${escapePowerShellStringLiteral(`" -NoProfile -NonInteractive -ExecutionPolicy Bypass -File ${windowsPathArgument(scriptPath)}`)}; try { [IO.File]::Move(${escapePowerShellStringLiteral(stagedScriptPath)}, ${escapePowerShellStringLiteral(scriptPath)}) } catch { [Console]::Error.WriteLine("Could not place the command script: $($_.Exception.Message)"); exit 1 }; $r = Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments @{ CommandLine = $commandLine; CurrentDirectory = ${escapePowerShellStringLiteral(directory)}; ProcessStartupInformation = $startup }; if ($r.ReturnValue -ne 0) { [Console]::Error.WriteLine("Win32_Process.Create returned $($r.ReturnValue)"); exit 1 }; $pidFile = ${escapePowerShellStringLiteral(path.join(directory, PID_FILE))}; $hostProcess = $null; try { $hostProcess = [Diagnostics.Process]::GetProcessById([int]$r.ProcessId) } catch [ArgumentException] {}; if ($null -ne $hostProcess) { try { $null = $hostProcess.Handle; if ((Get-CimInstance -ClassName Win32_Process -Filter "ProcessId = $($hostProcess.Id)").CommandLine -cne $commandLine) { $hostProcess = $null } } catch { [Console]::Error.WriteLine("Could not watch the command host: $($_.Exception.Message)"); exit 1 } }; while (-not [IO.File]::Exists($pidFile)) { if (($null -eq $hostProcess -or $hostProcess.WaitForExit(50) -or [IO.File]::Exists(${escapePowerShellStringLiteral(statusPath)})) -and -not [IO.File]::Exists($pidFile)) { [Console]::Error.WriteLine('The command host ended before publishing its pid.'); exit 1 } }; Get-Content -LiteralPath $pidFile`,
       ],
       // Base64, since PowerShell decodes stdin with the console code page.
       stdin: Buffer.from(
@@ -2647,7 +2710,7 @@ const make = Effect.gen(function* () {
       windowsIdentity === undefined
     ) {
       return yield* new CommandLaunchError({
-        detail: "The wrapper did not record its process creation time.",
+        detail: "The command host did not record its process creation time.",
       });
     }
     return {
@@ -2762,17 +2825,27 @@ const make = Effect.gen(function* () {
     );
   });
 
-  /** Queued commands that could not start, until their task records why. */
+  /** Commands that could not start, queued or never recorded, until their task records why. */
   const unstartedEnds = new Map<string, UnstartedEnd>();
 
   /**
-   * Hands why a queued command could not start to its task, which wakes its agent, and forgets the
-   * command once nothing waits on it. Until then each pass tries again.
+   * Hands why a command could not start to its task, which wakes its agent, and forgets the command
+   * once nothing waits on it. Until then each pass tries again.
    */
   const endUnstarted = Effect.fn("CommandRunner.endUnstarted")(function* (end: UnstartedEnd) {
     unstartedEnds.set(end.row.task_id, end);
     if (!(yield* completeTask(end.row, end.status, end.result))) return;
     unstartedEnds.delete(end.row.task_id);
+    if (end.quiet === true) {
+      yield* threads
+        .dispatch({
+          type: "delegated_task.completion-delivery.dispose",
+          commandId: CommandId.make(`command:command-task-unstarted-dispose:${end.row.task_id}`),
+          parentThreadId: ThreadId.make(end.row.thread_id),
+          taskId: NodeId.make(end.row.task_id),
+        })
+        .pipe(Effect.ignore({ log: true }));
+    }
     yield* sql`DELETE FROM command_runs WHERE task_id = ${end.row.task_id}`;
   });
 
@@ -2789,11 +2862,6 @@ const make = Effect.gen(function* () {
   const couldNotStart = (message: string) => ({
     status: "failed" as const,
     result: `Could not start the command: ${message}`,
-  });
-
-  const chatClosed = (why: "archived" | "deleted") => ({
-    status: "interrupted" as const,
-    result: `Stopped: the chat was ${why}.`,
   });
 
   /**
@@ -3030,11 +3098,15 @@ const make = Effect.gen(function* () {
         );
       const launched = yield* launch(
         row,
-        requiredOperation(row.command) === "landing"
-          ? {
-              ...commandEnv,
-              T3CODE_COMMAND_ATTEMPT: landingAttemptRef(taskId),
-            }
+        row.required_operation === "landing"
+          ? overrideEnvironment(
+              commandEnv,
+              {
+                T3CODE_COMMAND_ATTEMPT: landingAttemptRef(taskId),
+                T3CODE_GATE_REPORT: landingReportPath(row),
+              },
+              platform,
+            )
           : commandEnv,
       ).pipe(
         Effect.catchCause((cause) => {
@@ -3123,6 +3195,7 @@ const make = Effect.gen(function* () {
             status: "running",
             unit: windows ? `${jobUnitPrefix}${jobFor(next.directory)}` : null,
             started_at: DateTime.formatIso(now),
+            queued_at: next.started_at,
             deadline_at: DateTime.formatIso(DateTime.add(now, { milliseconds: limitMs })),
           };
           // Before its task runs: a server that stops between the two leaves the next one a
@@ -3130,7 +3203,7 @@ const make = Effect.gen(function* () {
           yield* sql`
               UPDATE command_runs
               SET status = ${row.status}, unit = ${row.unit}, started_at = ${row.started_at},
-                deadline_at = ${row.deadline_at}
+                queued_at = ${row.queued_at}, deadline_at = ${row.deadline_at}
               WHERE task_id = ${row.task_id}
             `;
           // Its task runs before its command does. The start is refused once its task has a
@@ -3171,6 +3244,18 @@ const make = Effect.gen(function* () {
     ) {
       if (input.command.includes("\0"))
         return yield* failure("invalid_request", "A command cannot contain a NUL character.");
+      const operation = requiredOperation(input.command);
+      const testFile =
+        input.expectedAssertion === undefined ? undefined : assertionFile(input.command);
+      if (
+        input.expectedAssertion !== undefined &&
+        (!testFile || operation !== null || isLandingOrCheckCommand(input.command))
+      ) {
+        return yield* failure(
+          "invalid_request",
+          "Declare an assertion only for a single relative test file with `vp test run FILE` or `vitest run FILE`. Run required checks without expectedAssertion.",
+        );
+      }
       yield* adopted;
       const parent = yield* threads
         .getThreadRecords(scope.thread.threadId, ["runs", "subagents"])
@@ -3343,37 +3428,40 @@ const make = Effect.gen(function* () {
                 return yield* failure("orchestration_error", "The command was not recorded.");
               }
               /** Ends a task whose command never started, with nothing left to wake its thread for. */
-              const unstarted = ({ status, result: message }: Omit<UnstartedEnd, "row">) =>
-                threads
-                  .dispatch({
-                    type: "delegated_task.command.complete",
-                    commandId: CommandId.make(`command:command-task-unstarted:${taskId}`),
-                    parentThreadId: scope.thread.threadId,
-                    taskId,
-                    status,
-                    result: message,
-                  })
-                  .pipe(
-                    Effect.andThen(
-                      threads.dispatch({
-                        type: "delegated_task.completion-delivery.dispose",
-                        commandId: CommandId.make(
-                          `command:command-task-unstarted-dispose:${taskId}`,
-                        ),
-                        parentThreadId: scope.thread.threadId,
-                        taskId,
-                      }),
-                    ),
-                    Effect.ignore({ log: true }),
-                    Effect.andThen(Effect.fail(failure("orchestration_error", message))),
-                  );
+              const unstarted = ({ status, result }: Pick<UnstartedEnd, "status" | "result">) =>
+                endUnstarted({
+                  row: { task_id: taskId, thread_id: scope.thread.threadId },
+                  status,
+                  result,
+                  quiet: true,
+                }).pipe(
+                  Effect.ignore({ log: true }),
+                  Effect.andThen(Effect.fail(failure("orchestration_error", result))),
+                );
               const prepared = yield* lock
                 .withPermits(1)(
                   Effect.gen(function* () {
-                    const existing = yield* sql<{ readonly task_id: string }>`
-                    SELECT task_id FROM command_runs WHERE task_id = ${taskId}
+                    const expected =
+                      testFile !== undefined && input.expectedAssertion !== undefined
+                        ? assertionRef(taskId, path.resolve(cwd, testFile), input.expectedAssertion)
+                        : null;
+                    const [existing] = yield* sql<{ readonly expected_assertion: string | null }>`
+                    SELECT expected_assertion FROM command_runs WHERE task_id = ${taskId}
                   `;
-                    if (existing.length > 0) return undefined;
+                    if (existing) {
+                      if (existing.expected_assertion !== expected)
+                        return yield* failure(
+                          "invalid_request",
+                          clientRequestIdReusedMessage(input.clientRequestId, {
+                            what: "command",
+                            text: "a different assertion declaration",
+                          }),
+                        );
+                      return undefined;
+                    }
+                    // Its first request could not start it, and its task has yet to record why.
+                    const ending = unstartedEnds.get(taskId);
+                    if (ending !== undefined) return yield* unstarted(ending);
                     // Read again here: stopForTask or stopForThread may already have looked for a
                     // task cancelled, or a thread closed, since the request began.
                     const records = yield* threads
@@ -3397,6 +3485,9 @@ const make = Effect.gen(function* () {
                       run_id: parentRun.id,
                       label: input.label ?? null,
                       command: input.command,
+                      required_operation: operation,
+                      expected_assertion: expected,
+                      assertion_outcome: null,
                       shell: input.shell ?? null,
                       cwd,
                       directory,
@@ -3412,6 +3503,7 @@ const make = Effect.gen(function* () {
                       exit_code: null,
                       // While queued, when it was queued: its time limit is counted from its start.
                       started_at: DateTime.formatIso(now),
+                      queued_at: null,
                       deadline_at: DateTime.formatIso(
                         DateTime.add(now, { minutes: timeoutMinutes }),
                       ),
@@ -3447,13 +3539,13 @@ const make = Effect.gen(function* () {
                         INSERT INTO command_runs (
                           task_id, thread_id, run_id, label, command, shell, cwd, directory, pid,
                           process_identity, unit, status, exit_code, started_at, deadline_at,
-                          ended_at, delivered_at, required_operation
+                          ended_at, delivered_at, required_operation, expected_assertion
                         ) VALUES (
                           ${row.task_id}, ${row.thread_id}, ${row.run_id}, ${row.label},
                           ${row.command}, ${row.shell}, ${row.cwd}, ${row.directory}, ${row.pid},
                           ${row.process_identity}, ${row.unit}, ${row.status}, ${row.exit_code},
                           ${row.started_at}, ${row.deadline_at}, ${row.ended_at}, ${row.delivered_at},
-                          ${requiredOperation(row.command)}
+                          ${row.required_operation}, ${row.expected_assertion}
                         )
                       `,
                         ),
@@ -3679,18 +3771,17 @@ const make = Effect.gen(function* () {
       return yield* endUnstarted({ row, ...chatClosed(task.threadClosed) });
     }
     watched.set(row.task_id, row);
-    if (row.status !== "running" || (task !== undefined && task.threadClosed === null)) return;
-    if (task?.threadClosed != null) {
-      yield* threads
-        .dispatch({
-          type: "delegated_task.command.complete",
-          commandId: CommandId.make(`command:command-task-${task.threadClosed}:${row.task_id}`),
-          parentThreadId: task.parentThreadId,
-          taskId: task.taskId,
-          ...chatClosed(task.threadClosed),
-        })
-        .pipe(Effect.ignore({ log: true }));
-    }
+    const closed = task?.threadClosed ?? null;
+    // One stopped once its chat closed stopped for it, and the server stopped before its end
+    // reached its task. One stopped earlier was cancelled.
+    const stoppedForClose =
+      row.status === "stopped" &&
+      (task?.threadClosedAt === undefined ||
+        row.ended_at === null ||
+        Date.parse(row.ended_at) >= Date.parse(task.threadClosedAt));
+    if (closed !== null && (row.status === "running" || stoppedForClose))
+      closedChats.set(row.task_id, closed);
+    if (row.status !== "running" || (task !== undefined && closed === null)) return;
     yield* requestStopLocked(row.task_id, "stopped");
   });
 
@@ -3723,16 +3814,11 @@ const make = Effect.gen(function* () {
     yield* Effect.forEach(
       (yield* projections.getOpenCommandTasks).filter((task) => !known.has(task.taskId)),
       ({ parentThreadId, taskId }) =>
-        threads
-          .dispatch({
-            type: "delegated_task.command.complete",
-            commandId: CommandId.make(`command:command-task-unrecorded:${taskId}`),
-            parentThreadId,
-            taskId,
-            status: "failed",
-            result: "CodeShip stopped before this command started. Run it again.",
-          })
-          .pipe(Effect.ignore({ log: true })),
+        endUnstarted({
+          row: { task_id: taskId, thread_id: parentThreadId },
+          status: "failed",
+          result: "CodeShip stopped before this command started. Run it again.",
+        }).pipe(Effect.ignore({ log: true })),
     );
   });
 
@@ -3774,7 +3860,11 @@ const make = Effect.gen(function* () {
     const removeFolder = (folder: string) =>
       fs
         .truncate(path.join(folder, LOG_FILE), 0)
-        .pipe(Effect.ignore, Effect.andThen(fs.remove(folder, { recursive: true, force: true })));
+        .pipe(
+          Effect.ignore,
+          Effect.andThen(fs.remove(folder, { recursive: true, force: true })),
+          Effect.catch(failNamingFolderHolders(folder)),
+        );
     yield* Effect.forEach(old, (row) =>
       releaseHolder(row.directory).pipe(
         Effect.andThen(removeFolder(row.directory)),
@@ -3881,6 +3971,10 @@ const make = Effect.gen(function* () {
             ),
           ),
         );
+        const pendingReports = drainGateReports(fs, path, sql, stateDir).pipe(
+          Effect.catch(() => Effect.logError("gate-report.drain-failed")),
+        );
+        yield* Effect.forkScoped(pendingReports.pipe(Effect.repeat(Schedule.spaced("1 minute"))));
         const watchedOnce = watchOnce.pipe(Effect.ignoreCause({ log: true }));
         yield* watchedOnce;
         const pruned = prune.pipe(Effect.ignoreCause({ log: true }));
@@ -3919,13 +4013,15 @@ const make = Effect.gen(function* () {
           | "status"
           | "exit_code"
           | "started_at"
+          | "queued_at"
           | "ended_at"
           | "output_tail_sha256"
+          | "assertion_outcome"
           | "cpu_seconds"
         >
       >`
         SELECT task_id, label, command, cwd, directory, worktree, head_commit, status, exit_code,
-          started_at, ended_at, output_tail_sha256, cpu_seconds
+          started_at, queued_at, ended_at, output_tail_sha256, assertion_outcome, cpu_seconds
         FROM command_runs WHERE thread_id = ${threadId} ORDER BY rowid DESC LIMIT ${limit}
       `.pipe(
         Effect.tapError((cause) => Effect.logWarning("command-runner.receipts-failed", { cause })),
@@ -3940,6 +4036,8 @@ const make = Effect.gen(function* () {
         head: row.head_commit,
         status: row.status,
         exitCode: row.exit_code,
+        ...(row.assertion_outcome === null ? {} : { assertionOutcome: row.assertion_outcome }),
+        ...(row.queued_at === null ? {} : { queuedAt: row.queued_at }),
         startedAt: row.started_at,
         endedAt: row.ended_at,
         outputTailSha256: row.output_tail_sha256,

@@ -496,6 +496,10 @@
       "types": "./src/testing/hostCapabilityProbe.ts",
       "import": "./src/testing/hostCapabilityProbe.ts"
     },
+    "./testing/hostSleep": {
+      "types": "./src/testing/hostSleep.ts",
+      "import": "./src/testing/hostSleep.ts"
+    },
     "./testing/freedProcessGroups": {
       "types": "./src/testing/freedProcessGroups.ts",
       "import": "./src/testing/freedProcessGroups.ts"

@@ -1,6 +1,10 @@
 // @effect-diagnostics nodeBuiltinImport:off - the setup marker needs a bounded read with O_NOFOLLOW and O_NONBLOCK.
 import * as NodeFS from "node:fs";
 import * as NodeFSP from "node:fs/promises";
+import {
+  SETUP_IDLE_LIMIT_MS,
+  SETUP_TOTAL_LIMIT_MS,
+} from "../../../../scripts/lib/worktree-setup-progress.ts";
 import { setupMarkers } from "../../../../scripts/lib/worktree-setup-proof.ts";
 import { isProcessAlive } from "@t3tools/shared/processProbe";
 import {
@@ -12,11 +16,7 @@ import {
   ThreadId,
 } from "@t3tools/contracts/baseSchemas";
 import type { ChatAttachment } from "@t3tools/contracts/chatAttachment";
-import {
-  GitCommandError,
-  type GitManagerServiceError,
-  TextGenerationError,
-} from "@t3tools/contracts/git";
+import { GitCommandError, TextGenerationError } from "@t3tools/contracts/git";
 import type { AutoRoutingConstraints, ModelSelection } from "@t3tools/contracts/modelSelection";
 import {
   type OrchestrationV2Actor,
@@ -62,6 +62,7 @@ import * as Schema from "effect/Schema";
 import * as Scope from "effect/Scope";
 import * as Stream from "effect/Stream";
 import {
+  availableWorktreeBranch,
   buildTemporaryWorktreeBranchName,
   flattenTemporaryWorktreeBranchName,
   formatGeneratedBranchName,
@@ -76,6 +77,7 @@ import { parseGitCloneProgressLine } from "../project/gitCloneProgress.ts";
 import * as ProjectService from "../project/ProjectService.ts";
 import * as ProjectSetupScriptRunner from "../project/ProjectSetupScriptRunner.ts";
 import * as ManagedProjectFolders from "../project/ManagedProjectFolders.ts";
+import * as HostResources from "../resourceTelemetry/HostResources.ts";
 import * as ProviderRegistry from "../provider/ProviderRegistry.ts";
 import { LaunchJournal } from "../scheduledTasks/LaunchJournal.ts";
 import * as ServerSettings from "../serverSettings.ts";
@@ -320,26 +322,25 @@ export const resolveExactWorktreeCommit = Effect.fn(
   return yield* resolves;
 });
 
-const SETUP_IDLE_LIMIT = "10 minutes";
-const SETUP_TOTAL_LIMIT = "30 minutes";
+const minutes = (ms: number) => `${ms / 60_000} minutes`;
 
 // Only this attempt's output extends the wait. A live PID or a noisy script cannot hold it forever.
 const setupDeadline = Effect.fn("ThreadLaunchService.setupDeadline")(function* (
   lastOutputNanos: Effect.Effect<bigint | null>,
 ) {
   const start = yield* Clock.monotonicTimeNanos;
-  const limit = start + Duration.toNanosUnsafe(SETUP_TOTAL_LIMIT);
-  const idle = Duration.toNanosUnsafe(SETUP_IDLE_LIMIT);
+  const limit = start + Duration.toNanosUnsafe(Duration.millis(SETUP_TOTAL_LIMIT_MS));
+  const idle = Duration.toNanosUnsafe(Duration.millis(SETUP_IDLE_LIMIT_MS));
   let remaining = idle;
   while (remaining > 0n) {
     yield* Effect.sleep(Duration.nanos(remaining));
     const now = yield* Clock.monotonicTimeNanos;
-    if (now >= limit) return `${SETUP_TOTAL_LIMIT} total`;
+    if (now >= limit) return `${minutes(SETUP_TOTAL_LIMIT_MS)} total`;
     const last = (yield* lastOutputNanos) ?? start;
     const deadline = last + idle;
     remaining = (deadline < limit ? deadline : limit) - now;
   }
-  return `${SETUP_IDLE_LIMIT} without setup output`;
+  return `${minutes(SETUP_IDLE_LIMIT_MS)} without setup output`;
 });
 
 // The marker is worktree content. A nonblocking, bounded read keeps a replaced marker from holding startup.
@@ -945,6 +946,17 @@ const make = Effect.gen(function* () {
         },
       );
 
+      // An active thread may need to recreate its branch even after the local ref was deleted.
+      const reservedBranches = Effect.fn("ThreadLaunchService.reservedBranches")(function* (
+        sharedWorktree?: string,
+      ) {
+        const reserved = yield* projections.listUnsettledActiveThreadBranches(input.projectId);
+        return reserved.flatMap((candidate) =>
+          candidate.id !== threadId && candidate.worktreePath !== sharedWorktree
+            ? [candidate.branch]
+            : [],
+        );
+      });
       const requestedBranch = input.workspaceStrategy.branch;
       const generatedTemporaryBranch =
         input.workspaceStrategy.type === "worktree" && requestedBranch === undefined;
@@ -966,17 +978,19 @@ const make = Effect.gen(function* () {
       } else {
         branch = yield* launchBranch(input.workspaceStrategy, project.workspaceRoot);
       }
+      const temporaryBranch =
+        generatedTemporaryBranch || (branch !== null && isTemporaryWorktreeBranch(branch));
       let worktreePath =
         input.workspaceStrategy.type === "existing_worktree"
           ? input.workspaceStrategy.worktreePath
           : null;
-      // The agent waits for this LLM call; start it now so it overlaps fetch, checkout and setup.
+      // Setup and the agent wait for this LLM call; start it now so it overlaps fetch and checkout.
       const branchName =
         reused === undefined &&
         initialMessage !== undefined &&
         (input.workspaceStrategy.type === "worktree" || worktreePath !== null) &&
         branch !== null &&
-        (generatedTemporaryBranch || isTemporaryWorktreeBranch(branch))
+        temporaryBranch
           ? yield* generateBranchNameFor(
               worktreePath ?? project.workspaceRoot,
               initialMessage,
@@ -1101,11 +1115,7 @@ const make = Effect.gen(function* () {
             }));
           }
         }
-        if (
-          branch !== null &&
-          projectIsRepository &&
-          (generatedTemporaryBranch || isTemporaryWorktreeBranch(branch))
-        ) {
+        if (branch !== null && projectIsRepository && temporaryBranch) {
           const parts = branch.split("/");
           for (let depth = 1; depth < parts.length; depth++) {
             if (
@@ -1121,6 +1131,25 @@ const make = Effect.gen(function* () {
                 : flattenTemporaryWorktreeBranchName(branch);
               break;
             }
+          }
+        }
+        const avoidBranches = temporaryBranch
+          ? yield* reservedBranches().pipe(
+              Effect.mapError(mapError(input, "provision-worktree", threadId)),
+            )
+          : undefined;
+        if (taskPlan === null && branch !== null && avoidBranches !== undefined) {
+          branch = availableWorktreeBranch(branch, avoidBranches, {
+            first: 1,
+            last: 100,
+            flattenParent: true,
+          });
+          if (branch === null) {
+            return yield* mapError(
+              input,
+              "provision-worktree",
+              threadId,
+            )("No temporary branch name is available for this worktree.");
           }
         }
         yield* setupTracker.stageStatus(threadId, "checkout", "running");
@@ -1199,6 +1228,9 @@ const make = Effect.gen(function* () {
                 .create({
                   plan: taskPlan,
                   branch: branch!,
+                  ...(avoidBranches === undefined
+                    ? {}
+                    : { temporaryBranchReservations: avoidBranches }),
                   projectStart: { refName: startRef, baseRefName },
                   baseBranch:
                     input.workspaceStrategy.siblingBaseRef ?? input.workspaceStrategy.baseRef,
@@ -1296,7 +1328,7 @@ const make = Effect.gen(function* () {
         worktreePath !== null &&
         branch !== null &&
         initialMessage !== undefined &&
-        (generatedTemporaryBranch || isTemporaryWorktreeBranch(branch))
+        temporaryBranch
       ) {
         const oldBranch = branch;
         const worktreeCwd = worktreePath;
@@ -1306,33 +1338,35 @@ const make = Effect.gen(function* () {
             : Fiber.join(branchName);
         branchRename = yield* generatedName.pipe(
           Effect.flatMap(({ branch: newBranch, exactName }) =>
-            Effect.suspend(
-              (): Effect.Effect<
-                { readonly branch: string },
-                GitManagerServiceError | TaskFolderError
-              > =>
-                createdTaskFolder === null
-                  ? git.renameBranch({
-                      cwd: worktreeCwd,
-                      oldBranch,
-                      newBranch,
-                      ...(exactName ? { exactName: true } : {}),
-                    })
-                  : taskFolders.renameBranch({
-                      root: createdTaskFolder,
-                      oldBranch,
-                      newBranch,
-                      ...(exactName ? { exactName: true } : {}),
-                    }),
-            ).pipe(
+            Effect.gen(function* () {
+              const avoidBranches = yield* reservedBranches(worktreeCwd);
+              if (exactName && availableWorktreeBranch(newBranch, avoidBranches) === null) {
+                return yield* new TextGenerationError({
+                  operation: "generateBranchName",
+                  detail: "The custom branch name conflicts with another active thread's branch.",
+                });
+              }
+              const renameInput = {
+                oldBranch,
+                newBranch,
+                ...(exactName ? { exactName: true } : {}),
+                ...(!exactName && avoidBranches.length > 0 ? { avoidBranches } : {}),
+              };
               // A cancel must see the renamed branch, or its cleanup deletes the old name.
-              Effect.tap((renamed) =>
-                Effect.sync(() => {
+              return yield* Effect.uninterruptible(
+                Effect.gen(function* () {
+                  const renamed =
+                    createdTaskFolder === null
+                      ? yield* git.renameBranch({ cwd: worktreeCwd, ...renameInput })
+                      : yield* taskFolders.renameBranch({
+                          root: createdTaskFolder,
+                          ...renameInput,
+                        });
                   createdBranch = renamed.branch;
+                  return renamed;
                 }),
-              ),
-              Effect.uninterruptible,
-            ),
+              );
+            }),
           ),
           Effect.flatMap((renamed) =>
             Effect.gen(function* () {
@@ -1416,6 +1450,9 @@ const make = Effect.gen(function* () {
           })
           .pipe(Effect.mapError(mapError(input, "update-thread", threadId)));
       }
+      // `git branch -m` deletes the old ref before it repoints HEAD, so Git in the checkout fails
+      // meanwhile. The setup script and the agent start on the name the thread will show.
+      if (branchRename !== null) yield* Fiber.join(branchRename);
       // The saved setup script is the project's code too.
       const skipSetupScript =
         worktreePath === null || (yield* projectCommandsNow) === "agent-below-full-access";
@@ -1492,9 +1529,11 @@ const make = Effect.gen(function* () {
           }
         }).pipe(Effect.raceFirst(setupDeadline(setup?.lastOutputNanos ?? Effect.succeed(null))));
         if (expired !== undefined) {
-          stopSetupObserver = Effect.void;
+          // Nothing uses the setup once the launch fails. A retry closes its terminal anyway, so the
+          // failure path stops it now instead of leaving it to load the machine unobserved.
+          const stopping = recording !== null && recording.pollUnsafe() === undefined;
           return yield* setupError(
-            `Worktree setup timed out after ${expired}. The wait stopped. Check Worktree setup before retrying.`,
+            `Worktree setup timed out after ${expired}${stopping ? ", so CodeShip is stopping it" : ". The wait stopped"}. Check Worktree setup before retrying.`,
           );
         }
       } else if (completion !== undefined) {
@@ -1520,8 +1559,6 @@ const make = Effect.gen(function* () {
           yield* requireSuccessfulSetup(exitCode);
         }
       }
-      // The agent must start on the branch name the thread will show.
-      if (branchRename !== null) yield* Fiber.join(branchRename);
       yield* verifyPinnedCheckout;
       yield* setupTracker.markUncancellable(threadId);
       yield* setupTracker.stageStatus(threadId, "agent", "running");
@@ -1759,6 +1796,8 @@ const make = Effect.gen(function* () {
         ? yield* setupTracker.holdWorkspace(threadId)
         : Effect.void;
     const preparation = Effect.gen(function* () {
+      // Take the disk reservation immediately, then let launch return its original projection.
+      yield* Effect.yieldNow;
       const prepare = prepareInBackground(input, threadId, runId, releaseWorkspace);
       if (
         runId === null ||
@@ -1795,7 +1834,8 @@ const make = Effect.gen(function* () {
       ),
       Effect.ignoreCause,
       Effect.ensuring(Effect.andThen(releaseWorkspace, releasePreparation(input.commandId, runId))),
-      Effect.forkIn(preparationScope),
+      HostResources.withWorkspaceDiskReservation,
+      Effect.forkIn(preparationScope, { startImmediately: true }),
     );
   });
 

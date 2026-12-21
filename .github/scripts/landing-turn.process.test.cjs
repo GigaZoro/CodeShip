@@ -13,11 +13,11 @@ const {
   LEASE_TTL_MS,
   TURN_ENV,
   TURN_MAX_MS,
-  land,
-  testing: { runCheck },
+  TURN_STEP_MAX_MS,
   verifyPush,
-  withTurn,
+  testing: { runCheck },
 } = require("./landing-turn.cjs");
+const { land, withTurn } = require("./landing-turn.api.testkit.cjs");
 const { probeProcess } = require("../../packages/shared/src/processProbe.ts");
 const { isWindowsHost } = require("../../packages/shared/src/testing/hostPlatform.ts");
 const { setup, copyLanderScripts } = require("./landing-turn.repo.testkit.cjs");
@@ -428,6 +428,68 @@ test("a fetch of main that stops answering ends the landing at its limit, with e
   }
 });
 
+// AB#13452: a landing awaited something that never settled and ignored the turn's loss, and held main for 2h20m.
+test(
+  "a landing stuck under its turn gives the turn back and ends without it",
+  POSIX_ONLY,
+  async () => {
+    const { root, origin, git, clone, commit } = setup();
+    let awake = 0;
+    let renew;
+    const signals = await signalServer(root, (name) => {
+      if (name !== "fetching") return;
+      // Nothing answers the fetch and its limit never runs out, so the landing waits on it past TURN_STEP_MAX_MS.
+      awake += TURN_STEP_MAX_MS;
+      renew();
+    });
+    try {
+      const dir = clone("lander");
+      commit(dir, "mine.txt");
+      const main = git(origin, "rev-parse", "main");
+      const marker = path.join(origin, "hang-fetch");
+      git(
+        dir,
+        "config",
+        "remote.origin.uploadpack",
+        [
+          "upload() {",
+          '  if [ -f "$1/hang-fetch" ]; then',
+          '    rm "$1/hang-fetch" || return 1',
+          `    ${signals.command("fetching")}`,
+          "    return 1",
+          "  fi",
+          '  git-upload-pack "$1"',
+          "}; upload",
+        ].join("\n"),
+      );
+
+      await assert.rejects(
+        land({
+          cwd: dir,
+          remote: "origin",
+          every: (_ms, tick) => {
+            renew = tick;
+            fs.writeFileSync(marker, "");
+            return () => {};
+          },
+          after: () => () => {},
+          awakeClock: () => awake,
+          lostTurnGraceMs: 0,
+          check: () => true,
+        }),
+        /lost main's landing turn: the landing made no progress for 30 minutes in its "fetch" step/,
+      );
+
+      assert.equal(git(origin, "for-each-ref", LEASE_REF), "");
+      assert.equal(git(origin, "rev-parse", "main"), main);
+    } finally {
+      // The abandoned landing goes on once its fetch ends, and then finds nothing left to change.
+      fs.rmSync(root, { recursive: true, force: true });
+      await signals.close();
+    }
+  },
+);
+
 test("a renewal origin does not answer keeps the turn, is reported once and is tried again at the next one", async () => {
   const { root, origin, git, clone } = setup();
   try {
@@ -481,7 +543,7 @@ test("a renewal origin does not answer keeps the turn, is reported once and is t
 });
 
 test("a signal whose waiting process is ended mid-wait resets its connection, as Windows does, and the signals go on", async () => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), "landing-turn-signals-"));
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "landing-turn-signals-%USERNAME%-"));
   const heard = [];
   const { promise: stalled, resolve: onStalled } = Promise.withResolvers();
   const signals = await signalServer(root, (name, answer) => {
@@ -494,7 +556,7 @@ test("a signal whose waiting process is ended mid-wait resets its connection, as
     await stalled;
     waiter.resetAndDestroy();
     await signals.idle();
-    const next = spawn(signals.command("next"), { shell: true, stdio: "ignore" });
+    const next = spawn(process.execPath, signals.args("next"), { stdio: "ignore" });
     const [code] = await new Promise((resolve) => next.once("exit", (...exit) => resolve(exit)));
     assert.equal(code, 0, "the next signal was not answered");
     assert.deepEqual(heard, ["stalled", "next"]);
@@ -519,7 +581,7 @@ test("a lander gives up on a fetch of main that stops answering, and stops its t
       `const fs = require("node:fs");
 const { spawn } = require("node:child_process");
 fs.writeFileSync(${JSON.stringify(pidFile)}, String(process.pid));
-spawn(${JSON.stringify(signals.command("stalled"))}, { shell: true, stdio: "ignore" });
+spawn(process.execPath, ${JSON.stringify(signals.args("stalled"))}, { stdio: "ignore" });
 setTimeout(() => {}, 60_000);
 `,
     );

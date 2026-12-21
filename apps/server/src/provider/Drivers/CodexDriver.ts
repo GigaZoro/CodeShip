@@ -7,6 +7,7 @@ import * as SecureRandom from "effect/crypto/SecureRandom";
 import type * as Signature from "effect/crypto/Signature";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
+import { recoverAutoProbe } from "../autoProbe.ts";
 import * as FileSystem from "effect/FileSystem";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
@@ -199,19 +200,15 @@ export const CodexDriver: ProviderDriver<
     enabled,
     config,
   }) {
-    // A fresh snapshot includes a 20s auth probe and can queue behind another refresh.
-    const autoStartAccountTimeoutMs = 60_000;
-    if (config.setupMode === "managed") {
-      const managed = yield* makeManagedCodexProvider({
+    if (config.setupMode === "managed")
+      return (yield* makeManagedCodexProvider({
         instanceId,
         displayName,
         accentColor,
         environment,
         enabled,
         config,
-      });
-      return { ...managed, autoStartAccountTimeoutMs } satisfies CodexProviderInstance;
-    }
+      })) satisfies CodexProviderInstance;
     const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
     const resetCreditCoordinator = yield* ResetCreditCoordinator.ResetCreditCoordinator;
     const fileSystem = yield* FileSystem.FileSystem;
@@ -617,12 +614,11 @@ export const CodexDriver: ProviderDriver<
       accentColor,
       enabled,
       snapshot,
-      autoStartAccountTimeoutMs,
       fundingForWorkspace: (input) =>
         openClientIn(effectiveConfig.homePath, input.cwd).pipe(
           Effect.flatMap((client) => codexWorkspaceFunding(client, input, processEnv)),
           Effect.scoped,
-          Effect.catchCause(() => Effect.succeed("unknown" as const)),
+          Effect.catchCause(recoverAutoProbe("codex_client", "unknown")),
         ),
       snapshotForCwd,
       consumeResetCredit,

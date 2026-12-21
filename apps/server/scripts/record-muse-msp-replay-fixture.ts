@@ -138,10 +138,10 @@ function makeRecordingCreateHost(
     record("expect_outbound", { type: "host_start", args });
     const environment = options.environment ?? makeMuseEnvironment();
     // Match production's Windows launcher resolution in the recording workspace.
-    const launch = Effect.runSync(museLaunch(museBinary, environment, options.cwd));
-    const child = NodeChildProcess.spawn(launch.command, [...launch.args, ...args], {
+    const launch = await Effect.runPromise(museLaunch(museBinary, args, environment, options.cwd));
+    const child = NodeChildProcess.spawn(launch.command, launch.args, {
       cwd: options.cwd,
-      env: environment,
+      env: launch.env,
       stdio: ["pipe", "pipe", "inherit"],
     });
     const exited = new Promise<{ code: number | null; signal: null }>((resolve) =>
@@ -202,10 +202,10 @@ const readMuseVersion = Effect.fn("readMuseVersion")(function* (
   cwd: string,
   environment: NodeJS.ProcessEnv,
 ) {
-  const launch = yield* museLaunch(museBinary, environment, cwd);
-  const output = NodeChildProcess.execFileSync(launch.command, [...launch.args, "--version"], {
+  const launch = yield* museLaunch(museBinary, ["--version"], environment, cwd);
+  const output = NodeChildProcess.execFileSync(launch.command, launch.args, {
     cwd,
-    env: environment,
+    env: launch.env,
     encoding: "utf8",
   });
   return parseMuseVersion(output) ?? output.trim();

@@ -396,16 +396,24 @@ export async function runAcpMcpCliFastPath(
     );
     return;
   }
-  const [tool, argumentsArg] = args;
-  if (tool === undefined || argumentsArg === undefined) {
+  // The arguments come only from stdin: endpoint agents kill a node process whose last argument is long,
+  // and Windows PowerShell 5.1 strips the quotes from JSON passed as an argument.
+  // A terminal on stdin would wait for input no agent sends.
+  const [tool, stdinMarker, ...extra] = args;
+  if (
+    !tool ||
+    tool.startsWith("-") ||
+    stdinMarker !== "-" ||
+    extra.length > 0 ||
+    process.stdin.isTTY
+  ) {
     process.stderr.write(
-      "acp-mcp-call requires <tool> and <arguments-json>, or - to read it from stdin.\n",
+      "Usage: acp-mcp-call <tool> - with the tool's JSON arguments on stdin, as in: printf '%s' '{}' | acp-mcp-call orchestrator_capabilities -\n",
     );
     process.exitCode = 2;
     return;
   }
-  // Windows PowerShell 5.1 strips the quotes from JSON passed as an argument; stdin keeps them.
-  const argumentsJson = argumentsArg === "-" ? await readStdin() : argumentsArg;
+  const argumentsJson = await readStdin();
   let parsed: unknown;
   try {
     parsed = JSON.parse(argumentsJson);

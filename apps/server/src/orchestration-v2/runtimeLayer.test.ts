@@ -29,11 +29,13 @@ import {
   ORCHESTRATION_V2_WORKSPACE_PREPARATION_FAILURE_CODE,
   type OrchestrationV2Command,
   type OrchestrationV2DomainEvent,
+  type OrchestrationV2ProviderCapabilities,
   type OrchestrationV2Run,
   type OrchestrationV2ServerCommand,
   orchestrationV2RunAwaitsMemory,
   type OrchestrationV2RuntimeRequest,
   type OrchestrationV2ShellSnapshot,
+  SpawnScopeKey,
 } from "@t3tools/contracts/orchestrationV2";
 import { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import {
@@ -57,12 +59,14 @@ import { AccountRouting, layer as accountRoutingLayer, runLiftsScope } from "./A
 import { limitFailoverCommand, limitRecoveryCommand } from "./UsageLimitRecoveryWorker.ts";
 import { PullRequestProviderError } from "@t3tools/source-control-core/server/PullRequestProvider";
 import { createOrchestrationV2TurnItemVisibility } from "@t3tools/shared/orchestrationV2Timeline";
+import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as McpProviderSessions from "@t3tools/provider-core/server/McpProviderSessions";
 import * as SourceControlProviderRegistry from "../sourceControl/SourceControlProviderRegistry.ts";
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, it } from "@effect/vitest";
 import { vi } from "vite-plus/test";
+import * as Cause from "effect/Cause";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
@@ -115,6 +119,7 @@ import type { ProviderInstance } from "@t3tools/provider-core/server/driver";
 import * as VcsDriverRegistry from "../vcs/VcsDriverRegistry.ts";
 import * as GitVcsDriver from "../vcs/GitVcsDriver.ts";
 import * as VcsProcess from "../vcs/VcsProcess.ts";
+import { isWithinRoot } from "../workspace/KnownWorkspaces.ts";
 import * as WorkspacePaths from "../workspace/WorkspacePaths.ts";
 import * as LegacyV1ThreadImporter from "./legacy/LegacyV1ThreadImporter.ts";
 import { toSafeThreadAttachmentSegment } from "../attachmentStore.ts";
@@ -125,6 +130,7 @@ import * as EffectWorker from "./EffectWorker.ts";
 import * as EffectOutbox from "./EffectOutbox.ts";
 import * as EventSink from "./EventSink.ts";
 import * as NetworkRecoveryWorker from "./NetworkRecoveryWorker.ts";
+import { NetworkProbe } from "./NetworkProbe.ts";
 import * as ProviderRuntimeRecoveryService from "./ProviderRuntimeRecoveryService.ts";
 import * as EventStore from "./EventStore.ts";
 import * as ProjectionReplay from "./testkit/ProjectionReplay.ts";
@@ -143,6 +149,7 @@ import {
   restartRetryNoticeId,
 } from "./RestartBackgroundNote.ts";
 import { CONTINUE_PROMPT, continueRestartedRun } from "./RestartContinuation.ts";
+import { ClaudeProviderCapabilitiesV2 } from "./Adapters/ClaudeAdapterV2.ts";
 import { CodexProviderCapabilitiesV2 } from "./Adapters/CodexAdapterV2.ts";
 import * as ThreadManagementService from "./ThreadManagementService.ts";
 import * as ManagedProjectFolders from "../project/ManagedProjectFolders.ts";
@@ -195,10 +202,130 @@ const modelSelection = {
   instanceId: ProviderInstanceId.make("codex"),
   model: "gpt-5.4",
 } satisfies ModelSelection;
+const autoDecision = {
+  version: 1,
+  driver: ProviderDriverKind.make("codex"),
+  selection: modelSelection,
+  entitlement: null,
+  decidedAt: "2026-12-10T00:22:18.000Z",
+  workClass: "interactive",
+  reason: "only_available",
+  alternative: null,
+  resetsAt: null,
+  observedAt: null,
+  inventory: "measured",
+} as const;
 const alternateInstanceId = ProviderInstanceId.make("codex_alternate");
+const OWED_SCOPE_KEY = SpawnScopeKey.make("ado:10774:owed");
+
+// Keep runtimeLayer tests independent of the host checkout's dirty or ahead Git state: real Git
+// tests create temporary repositories under os.tmpdir().
+const makeLiveCheckoutGitGuard = Effect.gen(function* () {
+  const fileSystem = yield* FileSystem.FileSystem;
+  const path = yield* Path.Path;
+  const platform = yield* HostProcess.Platform;
+  const canonicalPath = (value: string) => {
+    const resolved = path.resolve(value);
+    return fileSystem.realPath(resolved).pipe(
+      Effect.orElseSucceed(() => resolved),
+      Effect.map((candidate) => (platform === "win32" ? candidate.toLowerCase() : candidate)),
+    );
+  };
+  const liveCheckoutRoot = yield* canonicalPath(path.resolve(import.meta.dirname, "../../../.."));
+  const targetPathsOf = (input: {
+    readonly command: string;
+    readonly cwd: string;
+    readonly args: ReadonlyArray<string>;
+    readonly env?: NodeJS.ProcessEnv;
+  }): ReadonlyArray<string> => {
+    const targets = [input.cwd];
+    if (input.command === "git") {
+      let effectiveCwd = input.cwd;
+      for (let i = 0; i < input.args.length; i += 1) {
+        const arg = input.args[i]!;
+        if (arg === "--") break;
+        if (arg === "-C") {
+          const value = input.args[i + 1];
+          if (value !== undefined) {
+            effectiveCwd = path.resolve(effectiveCwd, value);
+            targets.push(effectiveCwd);
+            i += 1;
+          }
+        } else if (arg.startsWith("-C") && arg.length > 2) {
+          effectiveCwd = path.resolve(effectiveCwd, arg.slice(2));
+          targets.push(effectiveCwd);
+        } else if (arg === "--git-dir" || arg === "--work-tree") {
+          const value = input.args[i + 1];
+          if (value !== undefined) {
+            targets.push(path.resolve(effectiveCwd, value));
+            i += 1;
+          }
+        } else if (arg.startsWith("--git-dir=") || arg.startsWith("--work-tree=")) {
+          targets.push(path.resolve(effectiveCwd, arg.slice(arg.indexOf("=") + 1)));
+        }
+      }
+      for (const [key, value] of Object.entries(input.env ?? {})) {
+        const upper = key.toUpperCase();
+        if (
+          value &&
+          (upper === "GIT_DIR" || upper === "GIT_COMMON_DIR" || upper === "GIT_WORK_TREE")
+        ) {
+          targets.push(path.resolve(effectiveCwd, value));
+        }
+      }
+    }
+    return targets;
+  };
+  return (input: {
+    readonly operation: string;
+    readonly command: string;
+    readonly cwd: string;
+    readonly args: ReadonlyArray<string>;
+    readonly env?: NodeJS.ProcessEnv;
+  }) =>
+    Effect.gen(function* () {
+      for (const candidate of targetPathsOf(input)) {
+        const resolved = yield* canonicalPath(candidate);
+        if (isWithinRoot(path, resolved, liveCheckoutRoot)) {
+          return yield* Effect.die(
+            new Error(
+              `runtimeLayer.test.ts must not run Git (${input.operation}) inside the live repository checkout (${candidate}); use a synthetic path or a temp repo under os.tmpdir().`,
+            ),
+          );
+        }
+      }
+    });
+});
+
+const layerVcsProcessTest = Layer.mergeAll(
+  Layer.effect(
+    VcsProcess.VcsProcess,
+    Effect.gen(function* () {
+      const inner = yield* VcsProcess.VcsProcess;
+      const assertNotLiveCheckout = yield* makeLiveCheckoutGitGuard;
+      return {
+        run: (input) => Effect.andThen(assertNotLiveCheckout(input), inner.run(input)),
+      };
+    }),
+  ).pipe(Layer.provide(VcsProcess.layer)),
+  Layer.effect(
+    GitVcsDriver.BeforeGitExecute,
+    Effect.map(
+      makeLiveCheckoutGitGuard,
+      (assertNotLiveCheckout) => (input) =>
+        assertNotLiveCheckout({
+          operation: input.operation,
+          command: "git",
+          cwd: input.cwd,
+          args: input.args,
+          ...(input.env !== undefined ? { env: input.env } : {}),
+        }),
+    ),
+  ),
+);
 
 const layerVcsDriverRegistryTest = VcsDriverRegistry.layer.pipe(
-  Layer.provide(VcsProcess.layer),
+  Layer.provide(layerVcsProcessTest),
   Layer.provide(layerServerConfig),
   Layer.provide(layerPlatformTest),
 );
@@ -439,6 +566,7 @@ const makeRuntimeTestLayer = (database = SqlitePersistence.layerMemory) =>
     Layer.provide(layerServerConfig),
     Layer.provideMerge(ServerSettings.layerTest()),
     Layer.provide(layerTestProviderInstanceRegistry),
+    Layer.provideMerge(layerVcsProcessTest),
     Layer.provide(layerGitWorkflowTest),
     Layer.provide(layerProjectServiceTest),
     Layer.provide(layerPlatformTest),
@@ -475,6 +603,7 @@ const layerLegacyImportTest = Layer.merge(RuntimeLayer.layer, layerProjectionRep
   Layer.provide(layerServerConfig),
   Layer.provide(Layer.merge(ServerSettings.layerTest(), MemoryAdmission.layerTest())),
   Layer.provide(layerTestProviderInstanceRegistry),
+  Layer.provide(layerVcsProcessTest),
   Layer.provide(layerGitWorkflowTest),
   Layer.provide(layerProjectServiceTest),
   Layer.provide(layerPlatformTest),
@@ -607,6 +736,7 @@ const layerProjectDeletionTest = Layer.mergeAll(
   Layer.provideMerge(layerServerConfig),
   Layer.provide(Layer.merge(ServerSettings.layerTest(), MemoryAdmission.layerTest())),
   Layer.provide(layerTestProviderInstanceRegistry),
+  Layer.provide(layerVcsProcessTest),
   Layer.provide(layerGitWorkflowTest),
   Layer.provideMerge(layerPlatformTest),
 );
@@ -1688,7 +1818,11 @@ const layerSharedApplicationDataPlaneTest = Layer.mergeAll(
   Layer.provide(layerPlatformTest),
 );
 
-const attachRunningTurn = (threadId: ThreadId, run: OrchestrationV2Run) =>
+const attachRunningTurn = (
+  threadId: ThreadId,
+  run: OrchestrationV2Run,
+  capabilities: OrchestrationV2ProviderCapabilities = CodexProviderCapabilitiesV2,
+) =>
   Effect.gen(function* () {
     const orchestrator = yield* Orchestrator.OrchestratorV2;
     const projection = yield* orchestrator.getThreadProjection(threadId);
@@ -1705,7 +1839,7 @@ const attachRunningTurn = (threadId: ThreadId, run: OrchestrationV2Run) =>
       status: "running" as const,
       cwd: process.cwd(),
       model: modelSelection.model,
-      capabilities: CodexProviderCapabilitiesV2,
+      capabilities,
       createdAt: now,
       updatedAt: now,
       lastError: null,
@@ -1766,7 +1900,7 @@ const attachRunningTurn = (threadId: ThreadId, run: OrchestrationV2Run) =>
     return { now, providerSession, providerThread, providerTurn, steerTurn };
   });
 
-const recoveryProviders = (now: DateTime.Utc) =>
+const recoveryProviders = (now: DateTime.Utc, verifyAlternate = true) =>
   [modelSelection.instanceId, alternateInstanceId].map((instanceId): ServerProvider => ({
     instanceId,
     driver,
@@ -1774,7 +1908,10 @@ const recoveryProviders = (now: DateTime.Utc) =>
     installed: true,
     version: null,
     status: "ready",
-    auth: { status: "authenticated" },
+    auth: {
+      status: "authenticated",
+      ...(verifyAlternate || instanceId !== alternateInstanceId ? { funding: "included" } : {}),
+    },
     checkedAt: DateTime.formatIso(now),
     models: [{ slug: modelSelection.model, name: "GPT", isCustom: false, capabilities: null }],
     slashCommands: [],
@@ -1789,9 +1926,16 @@ for (const scenario of [
   "provider-failure",
   "provider-failure-no-room",
   "reordered",
+  "restart-reordered",
+  "restart-cut-off",
+  "restart-cut-on",
   "switch-off",
   "near-reset",
   "repo-cap-no-room",
+  "repo-cap-no-funding",
+  "repo-cap-auto-move",
+  "repo-cap-auto-unreadable",
+  "repo-cap-auto-unreadable-limits",
   "repo-cap-disabled",
   "after-reset",
   "cancel-before-reset",
@@ -1813,6 +1957,9 @@ for (const scenario of [
   "null-reset-after-work-six-hours",
   "released-run-fails-again",
 ] as const) {
+  const auto = scenario.startsWith("repo-cap-auto-");
+  const threadId = ThreadId.make(`queue-recovery-${scenario}`);
+  const unavailable = Effect.fail(new ProjectionStore.ProjectionStoreReadError({ threadId }));
   const recordedLimits = new Map<ProviderInstanceId, ProjectionStore.RecordedUsageLimit[]>();
   const queueRouting = accountRoutingLayer.pipe(
     Layer.provide(
@@ -1823,10 +1970,17 @@ for (const scenario of [
           providerInstances: { [alternateInstanceId]: { driver, enabled: true } },
         }).pipe(Layer.orDie),
         Layer.mock(ProviderRegistry.ProviderRegistry)({
-          getProviders: Effect.map(DateTime.now, recoveryProviders),
+          getProviders: Effect.map(DateTime.now, (now) =>
+            recoveryProviders(now, scenario !== "repo-cap-no-funding"),
+          ),
         }),
         Layer.mock(ProjectionStore.ProjectionStoreV2)({
-          getUsageLimitedProviderInstances: () => Effect.succeed(recordedLimits),
+          getUsageLimitedProviderInstances: () =>
+            scenario === "repo-cap-auto-unreadable-limits"
+              ? unavailable
+              : Effect.succeed(recordedLimits),
+          getAutoRoutingConstraints: () =>
+            scenario === "repo-cap-auto-unreadable" ? unavailable : Effect.undefined,
         }),
         Layer.mock(ProviderMcp.ProviderMcp)({
           listLoaded: () => Effect.succeedNone,
@@ -1847,7 +2001,6 @@ for (const scenario of [
             scenario !== "repo-cap-disabled" && scenario !== "restart-disabled",
           providerInstances: { [alternateInstanceId]: { driver, enabled: true } },
         });
-        const threadId = ThreadId.make(`queue-recovery-${scenario}`);
         yield* seedProject({
           projectId: ProjectId.make(`${threadId}:project`),
           title: "Checkout",
@@ -1863,7 +2016,7 @@ for (const scenario of [
           creationSource: "web",
           projectId: ProjectId.make(`${threadId}:project`),
           title: "Limited queue",
-          modelSelection,
+          modelSelection: auto ? { ...modelSelection, quotaAwareAuto: true } : modelSelection,
           runtimeMode: "full-access",
           interactionMode: "default",
           branch: null,
@@ -1871,7 +2024,8 @@ for (const scenario of [
         });
 
         const staleDestination = scenario === "stale-destination";
-        for (const index of scenario === "reordered" || staleDestination ? [0, 1, 2] : [0, 1]) {
+        const reordered = scenario === "reordered" || scenario === "restart-reordered";
+        for (const index of reordered || staleDestination ? [0, 1, 2] : [0, 1]) {
           yield* orchestrator.dispatch({
             type: "message.dispatch",
             commandId: CommandId.make(`${threadId}:${index}`),
@@ -1882,6 +2036,12 @@ for (const scenario of [
             createdBy: "user",
             creationSource: "web",
             modelSelection,
+            ...(auto
+              ? {
+                  requestedModelSelection: { ...modelSelection, quotaAwareAuto: true },
+                  autoRoute: autoDecision,
+                }
+              : {}),
             dispatchMode: { type: index === 0 ? "start_immediately" : "queue_after_active" },
           });
         }
@@ -1890,6 +2050,51 @@ for (const scenario of [
         assert.isDefined(active);
         assert.isDefined(queued);
         const now = yield* DateTime.now;
+        if (scenario === "restart-cut-off" || scenario === "restart-cut-on") {
+          const continues = scenario === "restart-cut-on";
+          yield* settings.updateSettings({ continueThreadsAfterServerUpdate: continues });
+          const recovery = yield* ProviderRuntimeRecoveryService.ProviderRuntimeRecoveryService;
+          const outbox = yield* EffectOutbox.EffectOutboxV2;
+          yield* eventSink.write({
+            events: [
+              {
+                id: EventId.make(`${threadId}:running`),
+                type: "run.updated",
+                threadId,
+                runId: active.id,
+                occurredAt: now,
+                payload: { ...active, status: "running", startedAt: now },
+              },
+              {
+                id: EventId.make(`${threadId}:waiting`),
+                type: "run.updated",
+                threadId,
+                runId: queued.id,
+                occurredAt: now,
+                payload: { ...queued, queueWaitingForQuota: true },
+              },
+            ],
+          });
+          yield* recovery.reconcile("startup");
+          const resume = yield* outbox.get(`effect:restart-continuation:${active.id}`);
+          assert.equal(Option.isSome(resume), continues);
+          yield* orchestrator.resumeQueuedRuns;
+          const cut = yield* orchestrator.getThreadProjection(threadId);
+          assert.equal(cut.runs.find((run) => run.id === active.id)?.status, "cancelled");
+          const held = cut.runs.find((run) => run.id === queued.id);
+          assert.equal(held?.status, "queued");
+          assert.isTrue(held?.queueHeld);
+          assert.equal(held?.queueHeldByRestart === true, continues);
+          if (continues) {
+            yield* continueRestartedRun({ threadId, sourceRunId: active.id }).pipe(
+              Effect.provide(ServerSettings.layerTest()),
+            );
+            const resumed = yield* orchestrator.getThreadProjection(threadId);
+            assert.equal(resumed.runs.find((run) => run.id === active.id)?.status, "starting");
+            assert.equal(resumed.runs.find((run) => run.id === queued.id)?.status, "queued");
+          }
+          return;
+        }
         // Exhaustion happens after enqueue. The thread-local case precedes its global record.
         const manualRelease =
           scenario.endsWith("-after-failure") ||
@@ -1925,7 +2130,7 @@ for (const scenario of [
         if (
           scenario === "after-reset" ||
           scenario === "cancel-before-reset" ||
-          scenario === "reordered" ||
+          reordered ||
           scenario === "switch-off" ||
           scenario === "near-reset"
         ) {
@@ -1956,7 +2161,7 @@ for (const scenario of [
               commandId: CommandId.make(`${threadId}:cancel`),
             });
           }
-          if (scenario === "reordered") {
+          if (reordered) {
             assert.isDefined(second);
             yield* orchestrator.dispatch({
               type: "queued-run.reorder",
@@ -1966,9 +2171,21 @@ for (const scenario of [
               commandId: CommandId.make(`${threadId}:reorder`),
             });
           }
+          if (scenario === "restart-reordered") {
+            yield* settings.updateSettings({ continueThreadsAfterServerUpdate: false });
+            const before = yield* orchestrator.getThreadProjection(threadId);
+            assert.isTrue(before.runs.find((run) => run.id === queued.id)?.queueWaitingForQuota);
+            assert.isNotTrue(
+              before.runs.find((run) => run.id === second?.id)?.queueWaitingForQuota,
+            );
+            const recovery = yield* ProviderRuntimeRecoveryService.ProviderRuntimeRecoveryService;
+            yield* recovery.reconcile("startup");
+            recordedLimits.clear();
+            yield* orchestrator.resumeQueuedRuns;
+          }
           if (scenario === "switch-off")
             yield* settings.updateSettings({ failoverLimitedThreads: false });
-          yield* TestClock.adjust("5 minutes");
+          if (scenario !== "restart-reordered") yield* TestClock.adjust("5 minutes");
         } else if (scenario === "worktree-failure") {
           yield* eventSink.write({
             events: [
@@ -2316,7 +2533,7 @@ for (const scenario of [
           if (scenario !== "worktree-failure") assert.equal(started?.queueHeldByFailure, active.id);
           return;
         }
-        if (scenario === "reordered") {
+        if (reordered) {
           assert.equal(started?.status, "queued");
           assert.equal(after.runs.find((run) => run.id === second?.id)?.status, "starting");
           return;
@@ -2326,8 +2543,23 @@ for (const scenario of [
           assert.deepEqual(after.thread.modelSelection, modelSelection);
           return;
         }
-        if (scenario === "repo-cap-no-room") {
+        if (scenario === "repo-cap-auto-move") {
+          // The account changed after enqueue. Its predecessor's decision cannot fund it.
+          assert.equal(initial.thread.autoRouteOwnerRunId, active.id);
+          assert.isUndefined(queued.autoRoute);
           assert.equal(started?.status, "queued");
+          assert.isTrue(started?.queueNeedsAutoRoute);
+          assert.isUndefined(started?.autoRoute);
+          assert.equal(started?.providerInstanceId, alternateInstanceId);
+          return;
+        }
+        if (
+          scenario === "repo-cap-no-room" ||
+          scenario === "repo-cap-no-funding" ||
+          scenario.startsWith("repo-cap-auto-unreadable")
+        ) {
+          assert.equal(started?.status, "queued");
+          assert.equal(started?.providerInstanceId, modelSelection.instanceId);
           assert.isTrue(started?.queueHeldByRepoCap);
           return;
         }
@@ -2883,6 +3115,165 @@ it.layer(layerTest)("OrchestrationV2LayerLive", (it) => {
     }).pipe(Effect.provide(Layer.fresh(layerTest))),
   );
 
+  it.effect.each([
+    "unverified-steer",
+    "unverified-restart",
+    "mismatched-restart",
+    "verified-restart",
+    "manual-restart",
+    "verified-promotion",
+    "unverified-promotion",
+    "stale-restart",
+    "stale-queued-restart",
+    "verified-queued-restart",
+    "stale-goal",
+    "stale-parked-steer",
+    "next-turn-steer",
+  ] as const)("checks Auto funding before changing a live turn (%s)", (mode) =>
+    Effect.gen(function* () {
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const outbox = yield* EffectOutbox.EffectOutboxV2;
+      const threadId = ThreadId.make(`auto-live-${mode}`);
+      const author = { threadId, createdBy: "user", creationSource: "web" } as const;
+      yield* orchestrator.dispatch({
+        ...author,
+        type: "thread.create",
+        commandId: CommandId.make(`${threadId}:create`),
+        projectId: ProjectId.make(`${threadId}:project`),
+        title: "Auto restart",
+        modelSelection,
+        runtimeMode: "full-access",
+        interactionMode: "default",
+        branch: null,
+        worktreePath: process.cwd(),
+      });
+      const message = (name: string) =>
+        ({
+          ...author,
+          type: "message.dispatch",
+          commandId: CommandId.make(`${threadId}:${name}`),
+          messageId: MessageId.make(`${threadId}:${name}`),
+          text: name,
+          attachments: [],
+        }) as const;
+      yield* orchestrator.dispatch({
+        ...message("original"),
+        modelSelection,
+        autoRoute: autoDecision,
+        requestedModelSelection: { ...modelSelection, quotaAwareAuto: true },
+        dispatchMode: { type: "start_immediately" },
+      });
+      const [active] = (yield* orchestrator.getThreadProjection(threadId)).runs;
+      assert.isDefined(active);
+      if (mode === "stale-parked-steer") {
+        assert.equal(active.status, "starting");
+      } else {
+        yield* attachRunningTurn(
+          threadId,
+          active,
+          mode.endsWith("queued-restart")
+            ? ClaudeProviderCapabilitiesV2
+            : CodexProviderCapabilitiesV2,
+        );
+      }
+      const steer = mode.endsWith("-steer");
+      const destination = steer
+        ? { ...modelSelection, model: "gpt-5.5" }
+        : { ...modelSelection, instanceId: alternateInstanceId };
+      const decision = { ...autoDecision, selection: destination };
+      const approved = { autoRoute: decision, autoRoutePreviousRunId: active.id };
+      const requestedModelSelection = { ...destination, quotaAwareAuto: true };
+      const commandId = CommandId.make(`${threadId}:change`);
+      const manual = mode === "manual-restart";
+      const command = yield* Effect.gen(function* () {
+        if (mode === "verified-promotion" || mode === "unverified-promotion") {
+          yield* orchestrator.dispatch({
+            ...message("queued"),
+            ...(mode === "verified-promotion"
+              ? { ...approved, modelSelection: destination, requestedModelSelection }
+              : {}),
+            dispatchMode: { type: "queue_after_active" },
+          });
+          const queued = (yield* orchestrator.getThreadProjection(threadId)).runs[1]!;
+          if (mode === "unverified-promotion") {
+            yield* orchestrator.dispatch({
+              type: "queued-run.edit",
+              commandId: CommandId.make(`${threadId}:edit`),
+              threadId,
+              runId: queued.id,
+              modelSelection: requestedModelSelection,
+              text: "changed",
+            });
+            assert.isTrue(
+              (yield* orchestrator.getThreadProjection(threadId)).runs[1]?.queueNeedsAutoRoute,
+            );
+          }
+          return {
+            type: "queued-message.promote-to-steer",
+            commandId,
+            threadId,
+            queuedRunId: queued.id,
+            targetRunId: active.id,
+          } as const;
+        }
+        return {
+          ...message("change"),
+          ...(mode === "stale-goal" ? { text: "/goal finish the task" } : {}),
+          modelSelection: destination,
+          ...(manual ? {} : { requestedModelSelection }),
+          ...(mode.startsWith("verified-") || mode === "next-turn-steer"
+            ? approved
+            : mode === "mismatched-restart"
+              ? { ...approved, autoRoute: autoDecision }
+              : mode.startsWith("stale-")
+                ? { ...approved, autoRoutePreviousRunId: RunId.make("earlier") }
+                : {}),
+          dispatchMode: { type: steer ? "steer_active" : "restart_active", targetRunId: active.id },
+        } as const;
+      });
+      const before = yield* orchestrator.getThreadProjection(threadId);
+      if (
+        mode.startsWith("unverified") ||
+        mode === "mismatched-restart" ||
+        mode.startsWith("stale-")
+      ) {
+        const denied = yield* orchestrator.dispatch(command).pipe(Effect.flip);
+        assert.equal(denied._tag, "OrchestratorAutoRouteUnavailableError");
+        const after = yield* orchestrator.getThreadProjection(threadId);
+        assert.deepEqual(after.runs, before.runs);
+        assert.deepEqual(after.messages, before.messages);
+        assert.deepEqual(after.thread.modelSelection, before.thread.modelSelection);
+        assert.isEmpty(yield* outbox.listByCommandId(commandId));
+        return;
+      }
+      yield* orchestrator.dispatch(command);
+      const after = yield* orchestrator.getThreadProjection(threadId);
+      const replacement = after.runs.find((run) => run.id === active.id)!;
+      if (mode === "verified-queued-restart") {
+        const queued = after.runs[1]!;
+        assert.equal(queued.status, "queued");
+        assert.equal(queued.queuePosition, 1);
+        assert.deepEqual(queued.autoRoute, decision);
+        assert.deepEqual(queued.modelSelection, destination);
+        return;
+      }
+      if (mode === "next-turn-steer") {
+        // The adapter applies this model on the next turn. The running turn keeps its own proof.
+        assert.equal(replacement.status, "running");
+        assert.deepEqual(replacement.autoRoute, autoDecision);
+        assert.deepEqual(replacement.modelSelection, modelSelection);
+        assert.deepEqual(after.thread.modelSelection, requestedModelSelection);
+        assert.isUndefined(after.thread.autoRouteOwnerRunId);
+        return;
+      }
+      assert.equal(replacement.status, "starting");
+      assert.deepEqual(replacement.modelSelection, destination);
+      assert.deepEqual(replacement.autoRoute, manual ? undefined : decision);
+      assert.equal(after.thread.autoRouteOwnerRunId, manual ? undefined : active.id);
+      assert.equal(after.thread.modelSelection.quotaAwareAuto === true, !manual);
+    }),
+  );
+
   it.effect("resolves delivery intent against the active run and starts after it completes", () =>
     Effect.gen(function* () {
       const orchestrator = yield* Orchestrator.OrchestratorV2;
@@ -2912,8 +3303,9 @@ it.layer(layerTest)("OrchestrationV2LayerLive", (it) => {
         messageId: MessageId.make("runtime-delivery-intent-first"),
         text: "Start work.",
         attachments: [],
-        // Only the account choice changes; the thread still keeps it.
-        modelSelection: { ...modelSelection, quotaAwareAuto: true },
+        modelSelection,
+        autoRoute: autoDecision,
+        requestedModelSelection: { ...modelSelection, quotaAwareAuto: true },
         dispatchMode: { type: "start_immediately" },
       });
       const initial = yield* orchestrator.getThreadProjection(threadId);
@@ -6411,7 +6803,7 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
                 Layer.succeed(Orchestrator.OrchestratorV2, orchestrator),
                 Layer.succeed(ProjectionStore.ProjectionStoreV2, projections),
                 Layer.succeed(
-                  NetworkRecoveryWorker.NetworkProbe,
+                  NetworkProbe,
                   Effect.sync(() => online),
                 ),
                 Layer.mock(ThreadLaunchService.ThreadLaunchService)({
@@ -12795,6 +13187,53 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
       }),
   );
 
+  it.effect("rejects unresolved Auto synchronously and leaves no runnable receipt", () =>
+    Effect.gen(function* () {
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const threadId = ThreadId.make("runtime-unresolved-auto");
+      yield* orchestrator.dispatch({
+        type: "thread.create",
+        commandId: CommandId.make("unresolved-auto-create"),
+        threadId,
+        projectId: ProjectId.make("unresolved-auto-project"),
+        createdBy: "user",
+        creationSource: "web",
+        title: "Funding unavailable",
+        modelSelection: { ...modelSelection, quotaAwareAuto: true },
+        runtimeMode: "full-access",
+        interactionMode: "default",
+        branch: null,
+        worktreePath: process.cwd(),
+      });
+      const command = {
+        type: "message.dispatch",
+        commandId: CommandId.make("unresolved-auto-dispatch"),
+        threadId,
+        messageId: MessageId.make("unresolved-auto-message"),
+        text: "Do not bill the placeholder",
+        attachments: [],
+        dispatchMode: { type: "start_immediately" },
+        createdBy: "user",
+        creationSource: "web",
+      } as const;
+      for (const request of [
+        command,
+        {
+          ...command,
+          commandId: CommandId.make("unresolved-auto-requested"),
+          modelSelection,
+          requestedModelSelection: { ...modelSelection, quotaAwareAuto: true },
+        },
+      ]) {
+        const error = yield* orchestrator.dispatch(request).pipe(Effect.flip);
+        assert.equal(error._tag, "OrchestratorAutoRouteUnavailableError");
+        const replay = yield* orchestrator.dispatch(request).pipe(Effect.flip);
+        assert.equal(replay._tag, "OrchestratorCommandPreviouslyRejectedError");
+        assert.isEmpty((yield* orchestrator.getThreadProjection(threadId)).runs);
+      }
+    }),
+  );
+
   it.effect(
     "starts a queued message that names no model on a started Auto thread without leaking quotaAwareAuto onto the run",
     () =>
@@ -12825,6 +13264,7 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
           attachments: [],
           modelSelection,
           requestedModelSelection: { ...modelSelection, quotaAwareAuto: true },
+          autoRoute: autoDecision,
           dispatchMode: { type: "start_immediately" },
           createdBy: "user",
           creationSource: "web",
@@ -12875,7 +13315,7 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
   );
 
   it.effect(
-    "starts an idle server wake without modelSelection on a started Auto thread without leaking quotaAwareAuto, while keeping unstarted Auto unresolved",
+    "allows a verified idle Auto wake and refuses unstarted, switched or unowned selections before creating a run",
     () =>
       Effect.gen(function* () {
         const orchestrator = yield* Orchestrator.OrchestratorV2;
@@ -12904,6 +13344,7 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
           attachments: [],
           modelSelection,
           requestedModelSelection: { ...modelSelection, quotaAwareAuto: true },
+          autoRoute: autoDecision,
           dispatchMode: { type: "start_immediately" },
           createdBy: "user",
           creationSource: "web",
@@ -12950,8 +13391,7 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
           quotaAwareAuto: true,
         });
 
-        // Negative control: an unstarted Auto thread without a resolved run must keep quotaAwareAuto: true
-        // so ProviderTurnStartService still fails closed with auto_route_unresolved.
+        // An unstarted thread has no decision to inherit.
         const unstartedThreadId = ThreadId.make("runtime-layer-unstarted-auto-fails-closed");
         yield* orchestrator.dispatch({
           type: "thread.create",
@@ -12967,22 +13407,24 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
           branch: null,
           worktreePath: process.cwd(),
         });
-        yield* orchestrator.dispatch({
-          type: "message.dispatch",
-          commandId: CommandId.make(`${unstartedThreadId}:first`),
-          threadId: unstartedThreadId,
-          messageId: MessageId.make(`${unstartedThreadId}:first`),
-          text: "unrouted",
-          attachments: [],
-          dispatchMode: { type: "start_immediately" },
-          createdBy: "user",
-          creationSource: "web",
-        });
+        const refusedUnstarted = yield* orchestrator
+          .dispatch({
+            type: "message.dispatch",
+            commandId: CommandId.make(`${unstartedThreadId}:first`),
+            threadId: unstartedThreadId,
+            messageId: MessageId.make(`${unstartedThreadId}:first`),
+            text: "unrouted",
+            attachments: [],
+            dispatchMode: { type: "start_immediately" },
+            createdBy: "user",
+            creationSource: "web",
+          })
+          .pipe(Effect.flip);
+        assert.equal(refusedUnstarted._tag, "OrchestratorAutoRouteUnavailableError");
         const unstartedProjection = yield* orchestrator.getThreadProjection(unstartedThreadId);
-        assert.isTrue(unstartedProjection.runs[0]?.modelSelection.quotaAwareAuto);
+        assert.isEmpty(unstartedProjection.runs);
 
-        // Started thread whose user switched models and toggled Auto on (no run on the new model yet)
-        // still resolves the selection cleanly instead of failing with auto-route-unresolved.
+        // A previous run on another model cannot fund a newly selected model.
         const switchedSelection = { ...modelSelection, model: "gpt-5.5" } satisfies ModelSelection;
         const switchedThreadId = ThreadId.make("runtime-layer-idle-wake-started-auto-model-switch");
         yield* orchestrator.dispatch({
@@ -13030,36 +13472,36 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
           threadId: switchedThreadId,
           modelSelection: { ...switchedSelection, quotaAwareAuto: true },
         });
-        yield* orchestrator.dispatch({
-          type: "message.dispatch",
-          commandId: CommandId.make(`${switchedThreadId}:wake`),
-          threadId: switchedThreadId,
-          messageId: MessageId.make(`${switchedThreadId}:wake`),
-          text: "Pull request updated",
-          attachments: [],
-          dispatchMode: { type: "queue_after_active" },
-          createdBy: "agent",
-          creationSource: "server",
-          notification: {
-            source: { kind: "monitor" },
-            outcome: "updated",
-            summary: "Pull request updated",
-          },
-        });
+        const refusedSwitched = yield* orchestrator
+          .dispatch({
+            type: "message.dispatch",
+            commandId: CommandId.make(`${switchedThreadId}:wake`),
+            threadId: switchedThreadId,
+            messageId: MessageId.make(`${switchedThreadId}:wake`),
+            text: "Pull request updated",
+            attachments: [],
+            dispatchMode: { type: "queue_after_active" },
+            createdBy: "agent",
+            creationSource: "server",
+            notification: {
+              source: { kind: "monitor" },
+              outcome: "updated",
+              summary: "Pull request updated",
+            },
+          })
+          .pipe(Effect.flip);
+        assert.equal(refusedSwitched._tag, "OrchestratorAutoRouteUnavailableError");
         const switchedProjection = yield* orchestrator.getThreadProjection(switchedThreadId);
         const switchedWake = switchedProjection.runs.find(
           (run) => run.userMessageId === MessageId.make(`${switchedThreadId}:wake`),
         )!;
-        assert.equal(switchedWake.status, "starting");
-        assert.deepEqual(switchedWake.modelSelection, switchedSelection);
-        assert.isUndefined(switchedWake.modelSelection.quotaAwareAuto);
+        assert.isUndefined(switchedWake);
         assert.deepEqual(switchedProjection.thread.modelSelection, {
           ...switchedSelection,
           quotaAwareAuto: true,
         });
 
-        // Negative control: an unstarted Auto thread with only a never-started cancelled or
-        // rolled_back concrete run must still keep quotaAwareAuto: true so turn start fails closed.
+        // Cancelled and rolled-back runs do not establish funding.
         for (const unstartedStatus of ["cancelled", "rolled_back"] as const) {
           const gatedThreadId = ThreadId.make(
             `runtime-layer-unstarted-auto-${unstartedStatus}-fails-closed`,
@@ -13108,22 +13550,25 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
               },
             ],
           });
-          yield* orchestrator.dispatch({
-            type: "message.dispatch",
-            commandId: CommandId.make(`${gatedThreadId}:next`),
-            threadId: gatedThreadId,
-            messageId: MessageId.make(`${gatedThreadId}:next`),
-            text: "unrouted after cancelled run",
-            attachments: [],
-            dispatchMode: { type: "start_immediately" },
-            createdBy: "user",
-            creationSource: "web",
-          });
+          const refusedGated = yield* orchestrator
+            .dispatch({
+              type: "message.dispatch",
+              commandId: CommandId.make(`${gatedThreadId}:next`),
+              threadId: gatedThreadId,
+              messageId: MessageId.make(`${gatedThreadId}:next`),
+              text: "unrouted after cancelled run",
+              attachments: [],
+              dispatchMode: { type: "start_immediately" },
+              createdBy: "user",
+              creationSource: "web",
+            })
+            .pipe(Effect.flip);
+          assert.equal(refusedGated._tag, "OrchestratorAutoRouteUnavailableError");
           const gatedProjection = yield* orchestrator.getThreadProjection(gatedThreadId);
           const nextRun = gatedProjection.runs.find(
             (run) => run.userMessageId === MessageId.make(`${gatedThreadId}:next`),
           );
-          assert.isTrue(nextRun?.modelSelection.quotaAwareAuto);
+          assert.isUndefined(nextRun);
         }
       }),
   );
@@ -13150,8 +13595,17 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
           inventory: "measured" as const,
         };
 
-        for (const mode of ["edit-with-auto", "edit-manual-pin-same-model"] as const) {
+        for (const mode of [
+          "edit-with-auto",
+          "edit-unverified-auto",
+          "resume-unverified-auto",
+          "send-unverified-auto",
+          "edit-manual-pin-same-model",
+        ] as const) {
           const threadId = ThreadId.make(`runtime-layer-queued-edit-${mode}`);
+          const retryWithLimits =
+            mode === "resume-unverified-auto" || mode === "send-unverified-auto";
+          const constrained = { ...autoDecision, routingConstraints: { minTier: "deep" as const } };
           yield* orchestrator.dispatch({
             type: "thread.create",
             commandId: CommandId.make(`${threadId}:create`),
@@ -13175,6 +13629,7 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
             attachments: [],
             modelSelection,
             requestedModelSelection: { ...modelSelection, quotaAwareAuto: true },
+            autoRoute: autoDecision,
             dispatchMode: { type: "start_immediately" },
             createdBy: "user",
             creationSource: "web",
@@ -13192,7 +13647,9 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
             requestedModelSelection: { ...modelSelection, quotaAwareAuto: true },
             ...(mode === "edit-manual-pin-same-model"
               ? { autoRoute, autoRoutePreviousRunId: active.id }
-              : {}),
+              : retryWithLimits
+                ? { autoRoute: constrained, autoRoutePreviousRunId: active.id }
+                : {}),
             dispatchMode: { type: "queue_after_active" },
             createdBy: "user",
             creationSource: "web",
@@ -13207,7 +13664,11 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
             modelSelection:
               mode === "edit-with-auto"
                 ? { ...modelSelection, quotaAwareAuto: true }
-                : reroutedSelection,
+                : mode === "edit-unverified-auto" ||
+                    mode === "resume-unverified-auto" ||
+                    mode === "send-unverified-auto"
+                  ? { ...reroutedSelection, quotaAwareAuto: true }
+                  : reroutedSelection,
           });
           const edited = (yield* orchestrator.getThreadProjection(threadId)).runs.find(
             (run) => run.id === queued.id,
@@ -13235,6 +13696,95 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
           yield* orchestrator.resumeQueuedRuns;
           const after = yield* orchestrator.getThreadProjection(threadId);
           const started = after.runs.find((run) => run.id === queued.id)!;
+          if (retryWithLimits) {
+            assert.isTrue(started.queueNeedsAutoRoute);
+            assert.deepEqual(started.queueRoutingConstraints, constrained.routingConstraints);
+            const retry = {
+              ...(mode === "resume-unverified-auto"
+                ? { type: "queue.resume" as const }
+                : { type: "queued-run.start" as const, runId: queued.id }),
+              commandId: CommandId.make(`${threadId}:resume`),
+              threadId,
+              queuedAutoRoute: {
+                runId: queued.id,
+                requested: reroutedSelection,
+                projectId: after.thread.projectId,
+                runtimeMode: after.thread.runtimeMode,
+                worktreePath: process.cwd(),
+                decision: constrained,
+              },
+            };
+            for (const [index, change] of [
+              {
+                requested: {
+                  ...reroutedSelection,
+                  quotaAwareAuto: true,
+                  quotaBinding: { driver: autoRoute.driver, proof: "0123456789abcdef" },
+                },
+              },
+              { requested: modelSelection },
+              { runId: active.id },
+              { decision: autoDecision },
+              { worktreePath: "/another/workspace" },
+            ].entries()) {
+              const stale = yield* orchestrator
+                .dispatch({
+                  ...retry,
+                  commandId: CommandId.make(`${threadId}:stale:${index}`),
+                  queuedAutoRoute: { ...retry.queuedAutoRoute, ...change },
+                })
+                .pipe(Effect.result);
+              assert.equal(
+                stale._tag === "Failure" ? stale.failure._tag : stale._tag,
+                "OrchestratorAutoRouteUnavailableError",
+                "A stale Auto approval must leave the queued message held",
+              );
+            }
+            assert.isTrue(
+              (yield* orchestrator.getThreadProjection(threadId)).runs.find(
+                (run) => run.id === queued.id,
+              )?.queueHeld,
+            );
+            yield* orchestrator.dispatch(retry);
+            const resumed = (yield* orchestrator.getThreadProjection(threadId)).runs.find(
+              (run) => run.id === queued.id,
+            )!;
+            assert.equal(resumed.status, "starting");
+            assert.deepEqual(resumed.autoRoute, constrained);
+            assert.isUndefined(resumed.queueRoutingConstraints);
+            assert.deepEqual(resumed.modelSelection, modelSelection);
+            assert.isUndefined(resumed.queueNeedsAutoRoute);
+            continue;
+          }
+          if (mode === "edit-unverified-auto") {
+            assert.equal(started.status, "queued");
+            assert.isTrue(started.queueHeld);
+            assert.isTrue(started.queueNeedsAutoRoute);
+            assert.deepEqual(after.thread.modelSelection, {
+              ...modelSelection,
+              quotaAwareAuto: true,
+            });
+            yield* orchestrator.dispatch({
+              type: "queued-run.edit",
+              commandId: CommandId.make(`${threadId}:repin`),
+              threadId,
+              runId: queued.id,
+              text: "edited queued follow-up",
+              modelSelection: reroutedSelection,
+            });
+            yield* orchestrator.dispatch({
+              type: "queue.resume",
+              commandId: CommandId.make(`${threadId}:resume`),
+              threadId,
+            });
+            const resumed = (yield* orchestrator.getThreadProjection(threadId)).runs.find(
+              (run) => run.id === queued.id,
+            )!;
+            assert.equal(resumed.status, "starting");
+            assert.isUndefined(resumed.queueNeedsAutoRoute);
+            assert.deepEqual(resumed.modelSelection, reroutedSelection);
+            continue;
+          }
           assert.equal(started.status, "starting");
           assert.isUndefined(started.modelSelection.quotaAwareAuto);
           if (mode === "edit-with-auto") {
@@ -13511,6 +14061,8 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
         const after = yield* orchestrator.getThreadProjection(threadId);
         const delivered = after.runs.find((run) => run.userMessageId === scheduledMessageId)!;
         assert.equal(delivered.status, "starting");
+        assert.equal(delivered.queueReleasedBy, "client");
+        assert.isUndefined(delivered.queueReleasedForFailure);
         assert.deepEqual(delivered.modelSelection, newerSelection);
         assert.equal(
           after.attempts.find((attempt) => attempt.id === delivered.activeAttemptId)
@@ -13519,6 +14071,500 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
         );
         assert.deepEqual(after.thread.modelSelection, newerSelection);
         assert.equal(after.thread.providerInstanceId, newerSelection.instanceId);
+      }),
+  );
+
+  it.effect.each(["automatic-restart", "mcp-resume", "client-resume"] as const)(
+    "records explicitWorktreeRetry on the reopened attempt separately from historical client queueReleasedBy on %s revival",
+    (revivalMode) =>
+      Effect.gen(function* () {
+        const orchestrator = yield* Orchestrator.OrchestratorV2;
+        const recovery = yield* ProviderRuntimeRecoveryService.ProviderRuntimeRecoveryService;
+        const threadId = ThreadId.make(`runtime-layer-reopen-retry-${revivalMode}`);
+        const queuedMessageId = MessageId.make(`${threadId}:queued`);
+        yield* orchestrator.dispatch({
+          type: "thread.create",
+          commandId: CommandId.make(`${threadId}:create`),
+          threadId,
+          projectId: ProjectId.make(`${threadId}:project`),
+          createdBy: "user",
+          creationSource: "web",
+          title: "Restart revival retry authority",
+          modelSelection,
+          runtimeMode: "full-access",
+          interactionMode: "default",
+          branch: null,
+          worktreePath: `/workspace/${threadId}`,
+        });
+        yield* orchestrator.dispatch({
+          type: "message.dispatch",
+          commandId: CommandId.make(`${threadId}:active`),
+          threadId,
+          messageId: MessageId.make(`${threadId}:active`),
+          text: "Busy",
+          attachments: [],
+          modelSelection,
+          dispatchMode: { type: "start_immediately" },
+          createdBy: "user",
+          creationSource: "web",
+        });
+        const active = (yield* orchestrator.getThreadProjection(threadId)).runs[0]!;
+        yield* orchestrator.dispatch({
+          type: "message.dispatch",
+          commandId: CommandId.make(`${threadId}:queued`),
+          threadId,
+          messageId: queuedMessageId,
+          text: "Queued unattended work",
+          attachments: [],
+          dispatchMode: { type: "queue_after_active" },
+          createdBy: "agent",
+          creationSource: "mcp",
+        });
+        yield* orchestrator.dispatch({
+          type: "run.interrupt",
+          commandId: CommandId.make(`${threadId}:stop`),
+          threadId,
+          runId: active.id,
+          holdQueue: true,
+        });
+        yield* orchestrator.dispatch({
+          type: "queue.resume",
+          commandId: CommandId.make(`${threadId}:person-resume`),
+          threadId,
+        });
+        yield* orchestrator.resumeQueuedRuns;
+        const started = (yield* orchestrator.getThreadProjection(threadId)).runs.find(
+          (run) => run.userMessageId === queuedMessageId,
+        )!;
+        assert.equal(started.status, "starting");
+        assert.equal(started.queueReleasedBy, "client");
+
+        yield* recovery.reconcile("startup");
+        const cut = (yield* orchestrator.getThreadProjection(threadId)).runs.find(
+          (run) => run.id === started.id,
+        )!;
+        assert.equal(cut.status, "cancelled");
+        assert.equal(cut.queueReleasedBy, "client");
+
+        if (revivalMode === "automatic-restart") {
+          yield* continueRestartedRun({ threadId, sourceRunId: started.id }).pipe(
+            Effect.provide(ServerSettings.layerTest()),
+          );
+        } else {
+          yield* orchestrator.dispatch({
+            type: "queue.resume",
+            commandId: CommandId.make(`${threadId}:revive-${revivalMode}`),
+            threadId,
+            ...(revivalMode === "mcp-resume" ? { respectRepoCapHold: true as const } : {}),
+          });
+        }
+
+        const afterRevive = yield* orchestrator.getThreadProjection(threadId);
+        const reopened = afterRevive.runs.find((run) => run.id === started.id)!;
+        const reopenedAttempt = afterRevive.attempts.find(
+          (candidate) => candidate.id === reopened.activeAttemptId,
+        )!;
+        assert.equal(reopened.status, "starting");
+        assert.equal(reopened.queueReleasedBy, "client");
+        assert.equal(reopenedAttempt.explicitWorktreeRetry, revivalMode === "client-resume");
+      }),
+  );
+
+  it.effect(
+    "refuses live-checkout Git commands across VcsProcess and automatic restart recovery",
+    () =>
+      Effect.gen(function* () {
+        const orchestrator = yield* Orchestrator.OrchestratorV2;
+        const recovery = yield* ProviderRuntimeRecoveryService.ProviderRuntimeRecoveryService;
+        const vcsProcess = yield* VcsProcess.VcsProcess;
+        const fileSystem = yield* FileSystem.FileSystem;
+
+        // Consumer-level regression for AB#14436: stale scheduled recovery calling GitVcsDriver
+        // against process.cwd() must die instead of passing or failing based on branch state.
+        const threadId = ThreadId.make("runtime-layer-live-checkout-recovery-guard");
+        const scheduledMessageId = MessageId.make(`${threadId}:scheduled`);
+        yield* orchestrator.dispatch({
+          type: "thread.create",
+          commandId: CommandId.make(`${threadId}:create`),
+          threadId,
+          projectId: ProjectId.make(`${threadId}:project`),
+          createdBy: "user",
+          creationSource: "web",
+          title: "Live checkout recovery guard",
+          modelSelection,
+          runtimeMode: "full-access",
+          interactionMode: "default",
+          branch: null,
+          worktreePath: process.cwd(),
+        });
+        yield* orchestrator.dispatch({
+          type: "message.dispatch",
+          commandId: CommandId.make(`${threadId}:scheduled`),
+          threadId,
+          messageId: scheduledMessageId,
+          scheduledTaskId: ScheduledTaskId.make(`${threadId}:missing-task`),
+          text: "Stale scheduled task",
+          attachments: [],
+          modelSelection,
+          dispatchMode: { type: "start_immediately" },
+          createdBy: "user",
+          creationSource: "web",
+        });
+        const started = (yield* orchestrator.getThreadProjection(threadId)).runs.find(
+          (run) => run.userMessageId === scheduledMessageId,
+        )!;
+        yield* recovery.reconcile("startup");
+        const blockedRecovery = yield* Effect.exit(
+          continueRestartedRun({ threadId, sourceRunId: started.id }).pipe(
+            Effect.provide(ServerSettings.layerTest()),
+          ),
+        );
+        assert.isTrue(Exit.isFailure(blockedRecovery));
+        if (Exit.isFailure(blockedRecovery)) {
+          assert.include(Cause.pretty(blockedRecovery.cause), "must not run Git");
+        }
+
+        const blocked = yield* Effect.exit(
+          vcsProcess.run({
+            operation: "test.liveCheckoutGuard",
+            command: "git",
+            args: ["status"],
+            cwd: process.cwd(),
+          }),
+        );
+        assert.isTrue(Exit.isFailure(blocked));
+        if (Exit.isFailure(blocked)) {
+          assert.include(Cause.pretty(blocked.cause), "must not run Git");
+        }
+
+        const tempDir = yield* fileSystem.makeTempDirectoryScoped({ prefix: "t3-vcs-guard-" });
+        const blockedByDashC = yield* Effect.exit(
+          vcsProcess.run({
+            operation: "test.liveCheckoutGuard.dashC",
+            command: "git",
+            args: ["-C", process.cwd(), "status"],
+            cwd: tempDir,
+          }),
+        );
+        assert.isTrue(Exit.isFailure(blockedByDashC));
+        if (Exit.isFailure(blockedByDashC)) {
+          assert.include(Cause.pretty(blockedByDashC.cause), "must not run Git");
+        }
+
+        const allowed = yield* vcsProcess.run({
+          operation: "test.liveCheckoutGuard.tempDir",
+          command: "git",
+          args: ["--version"],
+          cwd: tempDir,
+        });
+        assert.equal(allowed.exitCode, 0);
+      }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect.each(["usage-limit-failover", "mcp-steer", "promote-steer", "person-steer"] as const)(
+    "scopes explicitWorktreeRetry to the reopened attempt across replacement attempt %s",
+    (replacement) =>
+      Effect.gen(function* () {
+        const orchestrator = yield* Orchestrator.OrchestratorV2;
+        const projections = yield* ProjectionStore.ProjectionStoreV2;
+        const recovery = yield* ProviderRuntimeRecoveryService.ProviderRuntimeRecoveryService;
+        const events = yield* EventSink.EventSinkV2;
+        const threadId = ThreadId.make(`runtime-layer-attempt-scope-${replacement}`);
+        yield* orchestrator.dispatch({
+          type: "thread.create",
+          commandId: CommandId.make(`${threadId}:create`),
+          threadId,
+          projectId: ProjectId.make(`${threadId}:project`),
+          createdBy: "user",
+          creationSource: "web",
+          title: "Attempt-scoped retry authority",
+          modelSelection,
+          runtimeMode: "full-access",
+          interactionMode: "default",
+          branch: null,
+          worktreePath: `/workspace/${threadId}`,
+        });
+        yield* orchestrator.dispatch({
+          type: "message.dispatch",
+          commandId: CommandId.make(`${threadId}:start`),
+          threadId,
+          messageId: MessageId.make(`${threadId}:start`),
+          text: "Initial work",
+          attachments: [],
+          modelSelection,
+          dispatchMode: { type: "start_immediately" },
+          createdBy: "user",
+          creationSource: "web",
+        });
+        const initial = (yield* orchestrator.getThreadProjection(threadId)).runs[0]!;
+        yield* recovery.reconcile("startup");
+        // Person explicitly reopens the restart-cut run, granting explicitWorktreeRetry on attempt 1.
+        yield* orchestrator.dispatch({
+          type: "prepared-run.retry",
+          commandId: CommandId.make(`${threadId}:person-reopen`),
+          threadId,
+          runId: initial.id,
+        });
+        const afterReopen = yield* orchestrator.getThreadProjection(threadId);
+        const reopenedRun = afterReopen.runs.find((run) => run.id === initial.id)!;
+        const firstAttempt = afterReopen.attempts.find(
+          (candidate) => candidate.id === reopenedRun.activeAttemptId,
+        )!;
+        assert.equal(firstAttempt.explicitWorktreeRetry, true);
+
+        // The reopened attempt reaches running with a live provider turn.
+        const { now } = yield* attachRunningTurn(threadId, reopenedRun, {
+          ...CodexProviderCapabilitiesV2,
+          turns: { ...CodexProviderCapabilitiesV2.turns, supportsActiveSteering: false },
+        });
+        const stoppedAt = DateTime.add(now, { minutes: 1 });
+
+        if (replacement === "usage-limit-failover") {
+          yield* events.write({
+            events: [
+              {
+                id: EventId.make(`${threadId}:limit-error`),
+                type: "turn-item.updated",
+                threadId,
+                occurredAt: now,
+                payload: {
+                  id: TurnItemId.make(`${threadId}:limit-error`),
+                  type: "error",
+                  threadId,
+                  runId: reopenedRun.id,
+                  nodeId: reopenedRun.rootNodeId,
+                  providerThreadId: null,
+                  providerTurnId: null,
+                  nativeItemRef: null,
+                  parentItemId: null,
+                  ordinal: 10,
+                  status: "running",
+                  title: "Usage limit reached",
+                  startedAt: now,
+                  completedAt: null,
+                  updatedAt: now,
+                  failure: {
+                    class: "usage_limit",
+                    message: "Plan limit reached.",
+                    code: "usageLimitExceeded",
+                    retryable: null,
+                    resetAt: DateTime.formatIso(DateTime.add(now, { days: 2 })),
+                  },
+                },
+              },
+            ],
+          });
+          const candidate = (yield* projections.getLimitRecoveryCandidates({
+            now: stoppedAt,
+            autoResume: false,
+            snooze: false,
+            waiting: true,
+          })).find((row) => row.id === threadId)!;
+          const providers = recoveryProviders(now);
+          const failover = limitFailoverCommand({
+            mcpSignInsNeeded: new Map(),
+            thread: candidate,
+            settings: {
+              ...DEFAULT_SERVER_SETTINGS,
+              providerInstances: { [alternateInstanceId]: { driver } },
+            },
+            providers,
+            recordedLimits: yield* projections.getUsageLimitedProviderInstances(
+              now,
+              runLiftsScope(providers),
+            ),
+            nowMs: DateTime.toEpochMillis(stoppedAt),
+          });
+          assert.isNotNull(failover);
+          yield* orchestrator.dispatch(failover!);
+        } else if (replacement === "promote-steer") {
+          yield* orchestrator.dispatch({
+            type: "message.dispatch",
+            commandId: CommandId.make(`${threadId}:queued`),
+            threadId,
+            messageId: MessageId.make(`${threadId}:queued`),
+            text: "Queued follow-up",
+            attachments: [],
+            dispatchMode: { type: "queue_after_active" },
+            createdBy: "user",
+            creationSource: "web",
+          });
+          const queuedRun = (yield* orchestrator.getThreadProjection(threadId)).runs.find(
+            (run) => run.status === "queued",
+          )!;
+          yield* orchestrator.dispatch({
+            type: "queued-message.promote-to-steer",
+            commandId: CommandId.make(`${threadId}:promote`),
+            threadId,
+            queuedRunId: queuedRun.id,
+            targetRunId: reopenedRun.id,
+          });
+        } else {
+          yield* orchestrator.dispatch({
+            type: "message.dispatch",
+            commandId: CommandId.make(`${threadId}:steer`),
+            threadId,
+            messageId: MessageId.make(`${threadId}:steer`),
+            ...(replacement === "mcp-steer" && reopenedRun.demandId !== undefined
+              ? { demandId: reopenedRun.demandId }
+              : {}),
+            text: "Steer running turn",
+            attachments: [],
+            modelSelection,
+            dispatchMode: { type: "steer_active", targetRunId: reopenedRun.id },
+            createdBy: replacement === "person-steer" ? "user" : "agent",
+            creationSource: replacement === "person-steer" ? "web" : "mcp",
+          });
+        }
+
+        const afterReplacement = yield* orchestrator.getThreadProjection(threadId);
+        const updatedRun = afterReplacement.runs.find((run) => run.id === reopenedRun.id)!;
+        const replacementAttempt = afterReplacement.attempts.find(
+          (candidate) => candidate.id === updatedRun.activeAttemptId,
+        )!;
+        assert.notEqual(replacementAttempt.id, firstAttempt.id);
+        assert.equal(
+          replacementAttempt.reason,
+          replacement === "usage-limit-failover" ? "provider_recovery" : "steering_restart",
+        );
+        assert.equal(replacementAttempt.explicitWorktreeRetry, replacement === "person-steer");
+      }),
+  );
+
+  it.effect(
+    "preserves a legacy memory-waiting run across startup reconcile and admits it without attempt retry authority while keeping proven human drain-held retries",
+    () =>
+      Effect.gen(function* () {
+        const orchestrator = yield* Orchestrator.OrchestratorV2;
+        const recovery = yield* ProviderRuntimeRecoveryService.ProviderRuntimeRecoveryService;
+        const events = yield* EventSink.EventSinkV2;
+        const now = yield* DateTime.now;
+        const threadId = ThreadId.make("runtime-layer-legacy-memory-admit");
+        yield* orchestrator.dispatch({
+          type: "thread.create",
+          commandId: CommandId.make(`${threadId}:create`),
+          threadId,
+          projectId: ProjectId.make(`${threadId}:project`),
+          createdBy: "user",
+          creationSource: "web",
+          title: "Legacy memory admission provenance",
+          modelSelection,
+          runtimeMode: "full-access",
+          interactionMode: "default",
+          branch: null,
+          worktreePath: process.cwd(),
+        });
+        yield* orchestrator.dispatch({
+          type: "message.dispatch",
+          commandId: CommandId.make(`${threadId}:start`),
+          threadId,
+          messageId: MessageId.make(`${threadId}:start`),
+          text: "Person message waiting for memory",
+          attachments: [],
+          modelSelection,
+          dispatchMode: { type: "start_immediately" },
+          createdBy: "user",
+          creationSource: "web",
+        });
+        const initial = (yield* orchestrator.getThreadProjection(threadId)).runs[0]!;
+        // Simulate a legacy persisted automatic retry already waiting for memory during upgrade
+        // (memoryAdmission present, queueReleasedBy: "client", no attempt explicitWorktreeRetry).
+        yield* events.write({
+          events: [
+            {
+              id: EventId.make(`${threadId}:legacy-memory-wait`),
+              type: "run.updated",
+              threadId,
+              runId: initial.id,
+              occurredAt: now,
+              payload: {
+                ...initial,
+                queueReleasedBy: "client",
+                memoryAdmission: { waitingSince: now },
+              },
+            },
+          ],
+        });
+
+        yield* recovery.reconcile("startup");
+        const preserved = (yield* orchestrator.getThreadProjection(threadId)).runs[0]!;
+        assert.equal(preserved.status, "starting");
+        assert.isTrue(orchestrationV2RunAwaitsMemory(preserved));
+
+        yield* orchestrator.dispatch({
+          type: "run.memory-admit",
+          commandId: CommandId.make(`${threadId}:admit`),
+          threadId,
+          runId: initial.id,
+        });
+        const afterAdmit = yield* orchestrator.getThreadProjection(threadId);
+        const admittedRun = afterAdmit.runs[0]!;
+        const admittedAttempt = afterAdmit.attempts.find(
+          (candidate) => candidate.id === admittedRun.activeAttemptId,
+        )!;
+        assert.isDefined(admittedRun.memoryAdmission?.admittedAt);
+        assert.isUndefined(admittedAttempt.explicitWorktreeRetry);
+
+        // Contrast: a post-upgrade person Retry during an update drain waits for memory too,
+        // and preserves explicitWorktreeRetry: true on its attempt when later admitted.
+        const drain = yield* UpdateDrain;
+        const drainThreadId = ThreadId.make("runtime-layer-human-drain-memory-admit");
+        yield* orchestrator.dispatch({
+          type: "thread.create",
+          commandId: CommandId.make(`${drainThreadId}:create`),
+          threadId: drainThreadId,
+          projectId: ProjectId.make(`${drainThreadId}:project`),
+          createdBy: "user",
+          creationSource: "web",
+          title: "Human drain-held retry provenance",
+          modelSelection,
+          runtimeMode: "full-access",
+          interactionMode: "default",
+          branch: null,
+          worktreePath: process.cwd(),
+        });
+        yield* orchestrator.dispatch({
+          type: "message.dispatch",
+          commandId: CommandId.make(`${drainThreadId}:start`),
+          threadId: drainThreadId,
+          messageId: MessageId.make(`${drainThreadId}:start`),
+          text: "Retry during drain",
+          attachments: [],
+          modelSelection,
+          dispatchMode: { type: "start_immediately" },
+          createdBy: "user",
+          creationSource: "web",
+        });
+        const drainRun = (yield* orchestrator.getThreadProjection(drainThreadId)).runs[0]!;
+        yield* recovery.reconcile("startup");
+        yield* Effect.gen(function* () {
+          yield* SubscriptionRef.set(drain, { holders: 1, peopleHolders: 1, admitting: 0 });
+          yield* orchestrator.dispatch({
+            type: "prepared-run.retry",
+            commandId: CommandId.make(`${drainThreadId}:person-retry`),
+            threadId: drainThreadId,
+            runId: drainRun.id,
+          });
+        }).pipe(
+          Effect.ensuring(
+            SubscriptionRef.set(drain, { holders: 0, peopleHolders: 0, admitting: 0 }),
+          ),
+        );
+        const heldHuman = (yield* orchestrator.getThreadProjection(drainThreadId)).runs[0]!;
+        assert.isTrue(orchestrationV2RunAwaitsMemory(heldHuman));
+        yield* orchestrator.dispatch({
+          type: "run.memory-admit",
+          commandId: CommandId.make(`${drainThreadId}:admit`),
+          threadId: drainThreadId,
+          runId: drainRun.id,
+        });
+        const afterHumanAdmit = yield* orchestrator.getThreadProjection(drainThreadId);
+        const admittedHumanRun = afterHumanAdmit.runs[0]!;
+        const admittedHumanAttempt = afterHumanAdmit.attempts.find(
+          (candidate) => candidate.id === admittedHumanRun.activeAttemptId,
+        )!;
+        assert.isDefined(admittedHumanRun.memoryAdmission?.admittedAt);
+        assert.equal(admittedHumanAttempt.explicitWorktreeRetry, true);
       }),
   );
 
@@ -13596,11 +14642,14 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
           type: "queue.resume",
           commandId: CommandId.make(`${threadId}:resume`),
           threadId,
+          respectRepoCapHold: true,
         });
         yield* orchestrator.resumeQueuedRuns;
         const after = yield* orchestrator.getThreadProjection(threadId);
         const delivered = after.runs.find((run) => run.userMessageId === scheduledMessageId)!;
         assert.equal(delivered.status, "starting");
+        assert.equal(delivered.queueReleasedBy, "mcp");
+        assert.isUndefined(delivered.queueReleasedForFailure);
         // The pin wins: the run starts on the selection the delivery named, not the thread's later pick.
         assert.deepEqual(delivered.modelSelection, pinnedSelection);
         assert.equal(
@@ -13611,6 +14660,66 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
         // Pinned tasks keep today's behaviour: the thread follows the run's selection back.
         assert.deepEqual(after.thread.modelSelection, pinnedSelection);
       }),
+  );
+
+  it.effect("keeps no release actor on a queued person message that was never held", () =>
+    Effect.gen(function* () {
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const threadId = ThreadId.make("runtime-layer-unheld-queue-release-actor");
+      const queuedMessageId = MessageId.make(`${threadId}:queued`);
+      yield* orchestrator.dispatch({
+        type: "thread.create",
+        commandId: CommandId.make(`${threadId}:create`),
+        threadId,
+        projectId: ProjectId.make(`${threadId}:project`),
+        createdBy: "user",
+        creationSource: "web",
+        title: "Unheld queue release",
+        modelSelection,
+        runtimeMode: "full-access",
+        interactionMode: "default",
+        branch: null,
+        worktreePath: process.cwd(),
+      });
+      yield* orchestrator.dispatch({
+        type: "message.dispatch",
+        commandId: CommandId.make(`${threadId}:active`),
+        threadId,
+        messageId: MessageId.make(`${threadId}:active`),
+        text: "Busy",
+        attachments: [],
+        modelSelection,
+        dispatchMode: { type: "start_immediately" },
+        createdBy: "user",
+        creationSource: "web",
+      });
+      yield* orchestrator.dispatch({
+        type: "message.dispatch",
+        commandId: CommandId.make(`${threadId}:queued`),
+        threadId,
+        messageId: queuedMessageId,
+        text: "Typed while the agent works",
+        attachments: [],
+        dispatchMode: { type: "queue_after_active" },
+        createdBy: "user",
+        creationSource: "web",
+      });
+
+      // An agent's Resume releases nothing on this run, so the person's own intent still decides.
+      yield* orchestrator.dispatch({
+        type: "queue.resume",
+        commandId: CommandId.make(`${threadId}:mcp-resume`),
+        threadId,
+        respectRepoCapHold: true,
+      });
+
+      const queued = (yield* orchestrator.getThreadProjection(threadId)).runs.find(
+        (run) => run.userMessageId === queuedMessageId,
+      )!;
+      assert.equal(queued.status, "queued");
+      assert.isFalse(queued.queueHeld ?? false);
+      assert.isUndefined(queued.queueReleasedBy);
+    }),
   );
 
   it.effect(
@@ -14599,7 +15708,15 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
       }),
   );
 
-  it.effect.each(["stopped", "skipped", "server", "removed", "send-now", "snoozed"] as const)(
+  it.effect.each([
+    "stopped",
+    "skipped",
+    "server",
+    "removed",
+    "send-now",
+    "snoozed",
+    "scope-taken",
+  ] as const)(
     "brings back a message a restart kept from the agent only while it is still owed: %s",
     (scenario) =>
       Effect.gen(function* () {
@@ -14621,6 +15738,7 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
           interactionMode: "default",
           branch: null,
           worktreePath: process.cwd(),
+          ...(scenario === "scope-taken" ? { scopeKey: OWED_SCOPE_KEY } : {}),
         });
         const send = (
           key: string,
@@ -14695,12 +15813,31 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
               },
             ],
           });
-        } else if (scenario === "removed") {
+        } else if (scenario === "removed" || scenario === "scope-taken") {
           yield* orchestrator.dispatch({
             type: "queued-run.cancel",
             commandId: CommandId.make(`${threadId}:remove`),
             threadId,
             runId: (yield* runFor("second")).id,
+          });
+        }
+        if (scenario === "scope-taken") {
+          // A later thread took the scope's claim while the restart held this one's message.
+          yield* TestClock.adjust("1 minute");
+          yield* orchestrator.dispatch({
+            type: "thread.create",
+            createdBy: "agent",
+            creationSource: "mcp",
+            commandId: CommandId.make(`${threadId}:holder:create`),
+            threadId: ThreadId.make(`${threadId}:holder`),
+            projectId: ProjectId.make(`${threadId}:project`),
+            title: "Holds the scope now",
+            modelSelection,
+            runtimeMode: "full-access",
+            interactionMode: "default",
+            branch: null,
+            worktreePath: process.cwd(),
+            scopeKey: OWED_SCOPE_KEY,
           });
         }
 
@@ -14728,16 +15865,14 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
             threadId,
             snoozedUntil: DateTime.formatIso(DateTime.add(yield* DateTime.now, { hours: 1 })),
           });
-          const refused = yield* orchestrator
-            .dispatch({
-              type: "prepared-run.retry",
-              automatic: true,
-              commandId: CommandId.make(`command:restart-retry:${work.id}:1`),
-              threadId,
-              runId: work.id,
-            })
-            .pipe(Effect.flip);
-          assert.equal(refused._tag, "OrchestratorDispatchError");
+          // The resume gate holds it, and the restart's delivery ends without a retry or a failure.
+          yield* orchestrator.dispatch({
+            type: "prepared-run.retry",
+            automatic: true,
+            commandId: CommandId.make(`command:restart-retry:${work.id}:1`),
+            threadId,
+            runId: work.id,
+          });
         } else {
           yield* send(
             "later",
@@ -14750,7 +15885,7 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
         assert.equal(
           (yield* runFor("work")).status,
           revived ? "starting" : "cancelled",
-          "a message is owed after a Stop, a skip, or a server's own message only if revived",
+          "a message is owed after a Stop, a skip, a taken scope, or a server's own message only if revived",
         );
         if (scenario === "send-now") {
           // The message Send now picked still goes right after the revived one.
@@ -14760,6 +15895,94 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
           );
         }
       }),
+  );
+
+  it.effect(
+    "an agent's message leaves a snoozed restart-cut run cut once its branch moved after the cut",
+    () =>
+      Effect.gen(function* () {
+        // The repository's first commit predates the cut, so its reflog shows where HEAD was then.
+        yield* TestClock.adjust("2 hours");
+        const cutAtSeconds = Math.floor(DateTime.toEpochMillis(yield* DateTime.now) / 1000);
+        const orchestrator = yield* Orchestrator.OrchestratorV2;
+        const recovery = yield* ProviderRuntimeRecoveryService.ProviderRuntimeRecoveryService;
+        const fileSystem = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const driver = yield* GitVcsDriver.GitVcsDriver.pipe(
+          Effect.provide(
+            GitVcsDriver.layer.pipe(
+              Layer.provide(layerServerConfig),
+              Layer.provide(NodeCrypto.layer),
+            ),
+          ),
+        );
+        const repository = yield* fileSystem.realPath(
+          yield* fileSystem.makeTempDirectoryScoped({ prefix: "t3-restart-cut-branch-" }),
+        );
+        const commit = Effect.fnUntraced(function* (file: string, at: number) {
+          const env = {
+            ...process.env,
+            GIT_AUTHOR_DATE: `@${at} +0000`,
+            GIT_COMMITTER_DATE: `@${at} +0000`,
+          };
+          yield* fileSystem.writeFileString(path.join(repository, file), `${file}\n`);
+          for (const args of [
+            ["add", "."],
+            ["-c", "user.name=Test", "-c", "user.email=test@example.test", "commit", "-qm", file],
+          ])
+            yield* driver.execute({ operation: "test.restartCut", cwd: repository, args, env });
+        });
+        yield* driver.execute({
+          operation: "test.restartCut",
+          cwd: repository,
+          args: ["init", "-q", "-b", "feature/cut"],
+        });
+        yield* commit("README.md", cutAtSeconds - 3600);
+        const threadId = ThreadId.make("restart-cut-snoozed-branch-moved");
+        yield* orchestrator.dispatch({
+          type: "thread.create",
+          createdBy: "agent",
+          creationSource: "mcp",
+          commandId: CommandId.make(`${threadId}:create`),
+          threadId,
+          projectId: ProjectId.make(`${threadId}:project`),
+          title: "Cut, snoozed, then moved",
+          modelSelection,
+          runtimeMode: "full-access",
+          interactionMode: "default",
+          branch: "feature/cut",
+          worktreePath: repository,
+        });
+        const send = (key: string) =>
+          orchestrator.dispatch({
+            type: "message.dispatch",
+            createdBy: "agent",
+            creationSource: "mcp",
+            commandId: CommandId.make(`${threadId}:message:${key}`),
+            threadId,
+            messageId: MessageId.make(`${threadId}:${key}`),
+            text: key,
+            attachments: [],
+            modelSelection,
+            dispatchMode: { type: "start_immediately" },
+          });
+        const work = () =>
+          Effect.map(orchestrator.getThreadProjection(threadId), ({ runs }) =>
+            runs.find((run) => run.userMessageId === MessageId.make(`${threadId}:work`)),
+          );
+        yield* send("work");
+        yield* recovery.reconcile("startup");
+        assert.equal((yield* work())?.status, "cancelled");
+        yield* orchestrator.dispatch({
+          type: "thread.snooze",
+          commandId: CommandId.make(`${threadId}:snooze`),
+          threadId,
+          snoozedUntil: DateTime.formatIso(DateTime.add(yield* DateTime.now, { hours: 1 })),
+        });
+        yield* commit("someone-else.txt", cutAtSeconds + 60);
+        yield* send("later");
+        assert.equal((yield* work())?.status, "cancelled");
+      }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
   );
 
   it.effect("a Stop after a restart turns its hold into the user's own", () =>
@@ -18304,6 +19527,15 @@ it.layer(layerTest)("usage-limit recovery", (it) => {
           yield* SubscriptionRef.set(drain, { holders: 1, peopleHolders: 1, admitting: 0 });
           yield* orchestrator.dispatch({
             type: "queue.resume",
+            commandId: CommandId.make("tool-limit-release:mcp-release"),
+            threadId,
+            respectRepoCapHold: true,
+          });
+          const agentRelease = (yield* orchestrator.getThreadProjection(threadId)).runs[1];
+          assert.equal(agentRelease?.queueReleasedForFailure?.runId, source.id);
+          assert.equal(agentRelease?.queueReleasedBy, "mcp");
+          yield* orchestrator.dispatch({
+            type: "queue.resume",
             commandId: CommandId.make("tool-limit-release:user-release"),
             threadId,
           });
@@ -18313,6 +19545,17 @@ it.layer(layerTest)("usage-limit recovery", (it) => {
           assert.isFalse(released?.queueHeld);
           assert.isTrue(released?.queueHeldByUpdateDrain);
           assert.equal(released?.queueReleasedForFailure?.runId, source.id);
+          assert.equal(released?.queueReleasedBy, "client");
+
+          // An agent's later Resume acknowledges nothing new, so the person's release stands.
+          yield* orchestrator.dispatch({
+            type: "queue.resume",
+            commandId: CommandId.make("tool-limit-release:mcp-after-user"),
+            threadId,
+            respectRepoCapHold: true,
+          });
+          const kept = (yield* orchestrator.getThreadProjection(threadId)).runs[1];
+          assert.equal(kept?.queueReleasedBy, "client");
 
           yield* orchestrator.dispatch({
             type: "message.dispatch",
@@ -18340,6 +19583,103 @@ it.layer(layerTest)("usage-limit recovery", (it) => {
         assert.equal(afterDrain.runs[1]?.status, "starting");
         assert.notEqual(afterDrain.runs.at(-1)?.queueHeld, true);
       }),
+  );
+
+  it.effect("lets an agent's Resume release a queued run not yet held behind a tool limit", () =>
+    Effect.gen(function* () {
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const events = yield* EventSink.EventSinkV2;
+      const threadId = ThreadId.make("tool-limit-unheld-release");
+      const projectId = ProjectId.make("tool-limit-unheld-release:project");
+      const now = yield* DateTime.now;
+      yield* seedProject({
+        projectId,
+        title: "Tool limit unheld release project",
+        workspaceRoot: process.cwd(),
+        defaultModelSelection: modelSelection,
+        createdAt: DateTime.formatIso(now),
+      });
+      yield* orchestrator.dispatch({
+        type: "thread.create",
+        commandId: CommandId.make("tool-limit-unheld-release:create"),
+        threadId,
+        projectId,
+        title: "Tool limit unheld release thread",
+        modelSelection,
+        runtimeMode: "full-access",
+        interactionMode: "default",
+        branch: null,
+        worktreePath: null,
+        createdBy: "user",
+        creationSource: "web",
+      });
+      yield* orchestrator.dispatch({
+        type: "message.dispatch",
+        commandId: CommandId.make("tool-limit-unheld-release:first"),
+        threadId,
+        messageId: MessageId.make("tool-limit-unheld-release:first"),
+        text: "Do a long task.",
+        attachments: [],
+        dispatchMode: { type: "defer_start" },
+        createdBy: "user",
+        creationSource: "web",
+      });
+      yield* orchestrator.dispatch({
+        type: "message.dispatch",
+        commandId: CommandId.make("tool-limit-unheld-release:queued"),
+        threadId,
+        messageId: MessageId.make("tool-limit-unheld-release:queued"),
+        text: "Queued follow-up.",
+        attachments: [],
+        dispatchMode: { type: "queue_after_active" },
+        createdBy: "agent",
+        creationSource: "server",
+      });
+      const [source] = (yield* orchestrator.getThreadProjection(threadId)).runs as [
+        OrchestrationV2Run,
+        OrchestrationV2Run,
+      ];
+      const drain = yield* UpdateDrain;
+
+      // An update drain stops the queue before it reaches the tool-limit hold, so only the drain
+      // holds the follow-up when the agent resumes it.
+      yield* Effect.gen(function* () {
+        yield* SubscriptionRef.set(drain, { holders: 1, peopleHolders: 1, admitting: 0 });
+        yield* events.write({
+          events: [
+            {
+              id: EventId.make("tool-limit-unheld-release:stop"),
+              type: "run.updated",
+              threadId,
+              occurredAt: now,
+              payload: {
+                ...source,
+                status: "interrupted",
+                interruptedAtToolLimit: true as const,
+                completedAt: now,
+              },
+            },
+          ],
+        });
+        const waiting = (yield* orchestrator.getThreadProjection(threadId)).runs[1];
+        assert.equal(waiting?.queueHeldByUpdateDrain, true);
+        assert.notEqual(waiting?.queueHeld, true);
+        yield* orchestrator.dispatch({
+          type: "queue.resume",
+          commandId: CommandId.make("tool-limit-unheld-release:mcp-release"),
+          threadId,
+          respectRepoCapHold: true,
+        });
+        const released = (yield* orchestrator.getThreadProjection(threadId)).runs[1];
+        assert.equal(released?.queueReleasedForFailure?.runId, source.id);
+        assert.equal(released?.queueReleasedBy, "mcp");
+      }).pipe(
+        Effect.ensuring(SubscriptionRef.set(drain, { holders: 0, peopleHolders: 0, admitting: 0 })),
+      );
+
+      yield* orchestrator.resumeQueuedRuns;
+      assert.equal((yield* orchestrator.getThreadProjection(threadId)).runs[1]?.status, "starting");
+    }),
   );
 
   it.effect("does not continue a run whose workspace setup lost its connection", () =>
@@ -19783,10 +21123,8 @@ it.layer(layerTest)("usage-limit recovery", (it) => {
           snooze: false,
           requestId: CommandId.make(`recovery:stop-after-wake:${scenario}`),
         });
-        assert.equal(
-          (yield* continueAutomatically("after-stop").pipe(Effect.exit))._tag,
-          "Failure",
-        );
+        // The gate refuses it, and a refused continuation of the recovery's own run ends unchanged.
+        yield* continueAutomatically("after-stop");
         assert.lengthOf((yield* orchestrator.getThreadProjection(threadId)).runs, 1);
       }
       assert.isNull(limitRecoveryCommand(armedShell, true, DateTime.toEpochMillis(now)));

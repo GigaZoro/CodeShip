@@ -26,6 +26,7 @@ import { MAX_WAIT_TIMEOUT_MS as FORWARDED_MAX_WAIT_MS } from "../../../peer/Peer
 import * as Project from "../../../project/ProjectService.ts";
 import * as ServerSettings from "../../../serverSettings.ts";
 import * as TerminalManager from "../../../terminal/Manager.ts";
+import { claimAgentWrite } from "../../../terminal/agentWrites.ts";
 import { BRACKETED_PASTE_ON, lineEditorReading } from "../../../terminal/lineEditor.ts";
 import * as McpToolAccess from "../../McpToolAccess.ts";
 import {
@@ -35,6 +36,7 @@ import {
   readCaller,
   resolveThreadId,
   threadNotFound,
+  scopedRequestKey,
   unavailable,
 } from "../../threadAccess.ts";
 import { TerminalToolkit } from "./tools.ts";
@@ -196,7 +198,7 @@ const invalid = (message: string) =>
 const describeTerminals = (sessions: ReadonlyArray<TerminalManager.TerminalThreadRead>) =>
   sessions.map((session) => `${session.terminalId} (${session.label})`).join(", ");
 
-/** A link's request goes idle while the terminal is watched, and T3 Connect drops idle ones. */
+/** A caller on an older version gets no progress while the terminal is watched, and T3 Connect drops idle requests. */
 const LINKED_MAX_WAIT_SECONDS = FORWARDED_MAX_WAIT_MS / 1000;
 
 const watchTerminal = (
@@ -364,7 +366,35 @@ export const layer = McpToolAccess.toLayer(TerminalToolkit, {
         if ((yield* accessLevel(thread.projectId)) !== "read-write")
           return yield* writeOff(context);
         const terminals = yield* TerminalManager.TerminalManager;
+        const request =
+          input.clientRequestId === undefined
+            ? undefined
+            : yield* claimAgentWrite(
+                yield* scopedRequestKey(context.scope, input.clientRequestId),
+                thread.id,
+                input,
+              ).pipe(Effect.mapError(unavailable));
+        if (request?.kind === "conflict") {
+          return yield* invalid(
+            "This clientRequestId already names different terminal input or a different target.",
+          );
+        }
+        if (request?.kind === "pending") {
+          return yield* invalid(
+            "This clientRequestId is reserved. Check terminal_read. Use a new clientRequestId only if you confirm the write failed before any input reached the terminal.",
+          );
+        }
         const sessions = yield* terminals.readThread(thread.id);
+        if (request?.kind === "replay") {
+          const prior = sessions.find((candidate) => candidate.terminalId === request.terminalId);
+          return {
+            terminalId: request.terminalId,
+            waitEnded: "not_waited",
+            ...(prior === undefined
+              ? { output: "", truncated: true, cursor: request.cursor }
+              : outputSince(prior, request.cursor, TERMINAL_TOOL_DEFAULT_LINES)),
+          } satisfies TerminalToolWriteResult;
+        }
         const running = sessions.filter((candidate) => candidate.status === "running");
         const session =
           input.terminalId !== undefined
@@ -404,13 +434,14 @@ export const layer = McpToolAccess.toLayer(TerminalToolkit, {
         const events = yield* Queue.unbounded<TerminalEvent>();
         // Subscribe before typing so no output is missed.
         yield* watchTerminal(terminals, target, events);
-        yield* terminals
-          .write(
-            { ...target, data: input.enter === false ? input.input : `${input.input}\r` },
-            undefined,
-            "agent",
-          )
-          .pipe(Effect.mapError(unavailable));
+        const send = terminals.write(
+          { ...target, data: input.enter === false ? input.input : `${input.input}\r` },
+          undefined,
+          "agent",
+        );
+        yield* (
+          request === undefined ? send : request.write(target.terminalId, session.cursor, send)
+        ).pipe(Effect.mapError(unavailable));
         const waitSeconds = input.waitSeconds ?? TERMINAL_TOOL_DEFAULT_WAIT_SECONDS;
         const waitEnded = yield* waitForTerminal(
           terminals,

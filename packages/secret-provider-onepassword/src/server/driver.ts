@@ -1,7 +1,7 @@
 import { spawnAndCollect, type CommandResult } from "@t3tools/provider-core/server/snapshotProbe";
 import { defineSecretProviderDriver } from "@t3tools/secret-provider-core/server/driver";
 import * as HostProcess from "@t3tools/shared/HostProcess";
-import { resolveSpawnCommand } from "@t3tools/shared/shell";
+import { makeResolvedCommand, resolveSpawnCommand } from "@t3tools/shared/shell";
 import { windowsPowerShellPath, windowsSystem32Path } from "@t3tools/shared/windowsSystem";
 import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as Duration from "effect/Duration";
@@ -120,10 +120,7 @@ const runOnePassword = Effect.fn("OnePasswordDriver.runOnePassword")(function* (
     `--account=${auth}`,
     ...args,
   ]);
-  return yield* spawnAndCollect(
-    ONE_PASSWORD_BINARY,
-    ChildProcess.make(spawnCommand.command, spawnCommand.args, { shell: spawnCommand.shell }),
-  );
+  return yield* spawnAndCollect(ONE_PASSWORD_BINARY, makeResolvedCommand(spawnCommand));
 });
 
 // A secret is passed on verbatim; surrounding whitespace can be part of it.

@@ -21,8 +21,10 @@ import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
+import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
+import * as Path from "effect/Path";
 import * as Queue from "effect/Queue";
 import * as Ref from "effect/Ref";
 import * as TestClock from "effect/testing/TestClock";
@@ -30,7 +32,10 @@ import * as TestClock from "effect/testing/TestClock";
 import * as CheckpointStore from "../checkpointing/CheckpointStore.ts";
 import * as CheckpointService from "./CheckpointService.ts";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
+import * as SqlitePersistence from "../persistence/Sqlite.ts";
+import * as TaskFolderStore from "../workspace/TaskFolderStore.ts";
 import * as WorkspaceFolders from "../workspace/WorkspaceFolders.ts";
+import * as ProjectStore from "./ProjectStore.ts";
 
 const layerNoTrackedFolders = Layer.merge(
   NodeServices.layer,
@@ -829,3 +834,74 @@ it.effect("keeps the pre-rewind snapshot of a folder a failed rewind could not p
     assert.deepEqual(captured, ["/repo/first", "/repo/second", "/repo/second"]);
   }).pipe(Effect.provide(layerTest));
 });
+
+it.effect("keeps a task folder's recorded repositories when its project cannot be read", () =>
+  Effect.gen(function* () {
+    const fileSystem = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+    const tmp = yield* fileSystem.realPath(
+      yield* fileSystem.makeTempDirectoryScoped({ prefix: "t3code-checkpoint-task-folder-" }),
+    );
+    const projectId = ProjectId.make("project:task-folder-unreadable");
+    const taskRoot = path.join(tmp, "worktrees", "feature");
+    const recorded = path.join(taskRoot, "web");
+    yield* fileSystem.makeDirectory(recorded, { recursive: true });
+    const scope: OrchestrationV2CheckpointScope = {
+      id: CheckpointScopeId.make("checkpoint-scope:task-folder-unreadable"),
+      threadId: ThreadId.make("thread:task-folder-unreadable"),
+      runId: RunId.make("run:task-folder-unreadable:1"),
+      nodeId: NodeId.make("node:task-folder-unreadable:1"),
+      parentScopeId: null,
+      providerThreadId: ProviderThreadId.make("provider-thread:task-folder-unreadable"),
+      kind: "root_run",
+      ordinalWithinParent: 0,
+      advancesAppRunCount: true,
+      cwd: taskRoot,
+      createdAt: DateTime.makeUnsafe("2026-07-28T00:00:00.000Z"),
+    };
+    const layerTest = CheckpointService.layer.pipe(
+      Layer.provide(
+        Layer.mergeAll(
+          IdAllocator.layer,
+          WorkspaceFolders.layer.pipe(
+            Layer.provide(
+              Layer.mock(ProjectStore.ProjectStoreV2)({
+                get: () =>
+                  Effect.fail(
+                    new ProjectStore.ProjectStoreV2Error({ operation: "get", cause: "locked" }),
+                  ),
+              }),
+            ),
+          ),
+          Layer.mock(CheckpointStore.CheckpointStore)({}),
+        ),
+      ),
+      Layer.provideMerge(TaskFolderStore.layer.pipe(Layer.provide(SqlitePersistence.layerMemory))),
+      Layer.provideMerge(NodeCrypto.layer),
+    );
+    yield* Effect.gen(function* () {
+      const taskFolders = yield* TaskFolderStore.TaskFolderStore;
+      yield* taskFolders.put({
+        root: taskRoot,
+        projectId,
+        projectRoot: path.join(tmp, "project"),
+        anchor: path.join(tmp, "project"),
+        projectPath: taskRoot,
+        projectIsWorktree: true,
+        repositories: [
+          { repositoryPath: path.join(tmp, "project", "web"), worktreePath: recorded, name: "web" },
+        ],
+      });
+      const checkpoints = yield* CheckpointService.CheckpointServiceV2;
+      const scopes = yield* checkpoints.repositoryScopes({
+        rootScope: scope,
+        projectId,
+        worktreePath: taskRoot,
+      });
+      assert.deepEqual(
+        scopes.map((repository) => repository.cwd),
+        [recorded],
+      );
+    }).pipe(Effect.provide(layerTest));
+  }).pipe(Effect.provide(NodeServices.layer), Effect.scoped),
+);

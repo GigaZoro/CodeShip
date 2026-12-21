@@ -6,12 +6,15 @@ import {
   EventId,
   MessageId,
   NodeId,
+  ProviderDriverKind,
+  ProviderInstanceId,
   ProviderSessionId,
   ProviderThreadId,
   ProviderTurnId,
   RunId,
   RuntimeRequestId,
   TurnItemId,
+  type AutoRouteDecision,
   type OrchestrationV2RuntimeRequest,
   type OrchestrationV2Checkpoint,
   type OrchestrationV2ConversationMessage,
@@ -25,6 +28,7 @@ import * as DateTime from "effect/DateTime";
 import * as Option from "effect/Option";
 import { AsyncResult, Atom, AtomRegistry } from "effect/reactivity";
 
+import { threadAutoRouteDecision } from "../modelTraits.ts";
 import { v2Now, v2Projection, v2ThreadId } from "./orchestrationV2TestFixtures.ts";
 import { applyOrchestrationV2ProjectionEvent } from "./orchestrationV2Projection.ts";
 import type { ThreadStructureVisibleTurnItem } from "./models.ts";
@@ -296,6 +300,68 @@ describe("quietThreadAtom", () => {
       messageId: assistant.messageId,
       streaming: true,
     });
+  });
+
+  it("drops the Auto route as soon as a provider switch clears its owner", () => {
+    const autoRoute: AutoRouteDecision = {
+      version: 1,
+      driver: ProviderDriverKind.make("codex"),
+      selection: v2Projection.thread.modelSelection,
+      entitlement: null,
+      decidedAt: "2026-06-20T00:00:00.000Z",
+      workClass: "interactive",
+      reason: "only_available",
+      alternative: null,
+      resetsAt: null,
+      observedAt: null,
+      inventory: "unknown",
+    };
+    const ownerId = RunId.make("run-auto");
+    const owned: OrchestrationV2ThreadProjection = {
+      ...v2Projection,
+      thread: { ...v2Projection.thread, autoRouteOwnerRunId: ownerId },
+      runs: [
+        {
+          id: ownerId,
+          threadId: v2ThreadId,
+          ordinal: 1,
+          providerInstanceId: v2Projection.thread.providerInstanceId,
+          modelSelection: v2Projection.thread.modelSelection,
+          providerThreadId: null,
+          userMessageId: MessageId.make("message-auto"),
+          rootNodeId: null,
+          activeAttemptId: null,
+          status: "completed",
+          requestedAt: v2Now,
+          startedAt: v2Now,
+          completedAt: v2Now,
+          checkpointId: null,
+          contextHandoffId: null,
+          autoRoute,
+        },
+      ],
+    };
+    using thread = setup(owned);
+    expect(threadAutoRouteDecision(thread.read()?.projection)).toEqual(autoRoute);
+    const claude = ProviderInstanceId.make("claude");
+    const { autoRouteOwnerRunId: _cleared, ...pinned } = owned.thread;
+    const switched: OrchestrationV2DomainEvent = {
+      id: EventId.make("event-switch"),
+      type: "thread.provider-switched",
+      threadId: v2ThreadId,
+      providerInstanceId: claude,
+      occurredAt: later,
+      payload: {
+        ...pinned,
+        providerInstanceId: claude,
+        modelSelection: { instanceId: claude, model: "claude-opus-5-5" },
+        updatedAt: later,
+      },
+    };
+
+    thread.push(applyOrchestrationV2ProjectionEvent(owned, switched));
+
+    expect(threadAutoRouteDecision(thread.read()?.projection)).toBeUndefined();
   });
 });
 
@@ -650,6 +716,126 @@ describe("queue detail atoms", () => {
     expect(detail.read().workflow?.canStopAndSend).toBe(false);
     detail.push(withSession(true));
     expect(detail.read().workflow?.canStopAndSend).toBe(true);
+  });
+
+  it("invalidates queued steering when a run_interrupt_request lands while keeping identity through streamed text", () => {
+    const activeRun = {
+      id: RunId.make("active"),
+      threadId: v2ThreadId,
+      ordinal: 1,
+      providerInstanceId: v2Projection.thread.providerInstanceId,
+      modelSelection: v2Projection.thread.modelSelection,
+      providerThreadId: "provider-thread",
+      userMessageId: MessageId.make("active-msg"),
+      rootNodeId: null,
+      activeAttemptId: "attempt",
+      status: "running" as const,
+      requestedAt: v2Now,
+      startedAt: v2Now,
+      completedAt: null,
+      checkpointId: null,
+      contextHandoffId: null,
+    };
+    const queuedRun = {
+      ...activeRun,
+      id: RunId.make("queued"),
+      ordinal: 2,
+      userMessageId: MessageId.make("queued-msg"),
+      activeAttemptId: null,
+      status: "queued" as const,
+      startedAt: null,
+    };
+    const initial = {
+      ...withItem(assistant),
+      thread: { ...v2Projection.thread, activeProviderThreadId: "provider-thread" },
+      runs: [activeRun, queuedRun],
+      messages: [
+        {
+          id: MessageId.make("active-msg"),
+          threadId: v2ThreadId,
+          runId: activeRun.id,
+          nodeId: null,
+          role: "user" as const,
+          text: "Do work",
+          attachments: [],
+          streaming: false,
+          createdAt: v2Now,
+          updatedAt: v2Now,
+          createdBy: "user" as const,
+          creationSource: "web" as const,
+        },
+        {
+          id: MessageId.make("queued-msg"),
+          threadId: v2ThreadId,
+          runId: queuedRun.id,
+          nodeId: null,
+          role: "user" as const,
+          text: "Steer me",
+          attachments: [],
+          streaming: false,
+          createdAt: v2Now,
+          updatedAt: v2Now,
+          createdBy: "user" as const,
+          creationSource: "web" as const,
+        },
+      ],
+      providerTurns: [{ id: "turn", runAttemptId: "attempt", status: "running" }],
+      providerThreads: [
+        {
+          id: "provider-thread",
+          appThreadId: v2ThreadId,
+          providerSessionId: "session",
+        },
+      ],
+      providerSessions: [
+        {
+          id: "session",
+          status: "running",
+          capabilities: {
+            turns: { supportsActiveSteering: true, supportsInterrupt: true },
+          },
+        },
+      ],
+    } as never;
+
+    using detail = setup(initial);
+    const before = detail.read().workflow;
+    expect(before?.canPromoteToSteer).toBe(true);
+    expect(before?.queuedRuns[0]?.canPromoteToSteer).toBe(true);
+
+    // Streaming text replacement on an assistant turn item keeps the cached workflow identity.
+    detail.apply({
+      id: EventId.make("event-stream-chunk"),
+      type: "turn-item.updated",
+      threadId: v2ThreadId,
+      occurredAt: later,
+      payload: { ...assistant, text: "Still streaming...", updatedAt: later },
+    });
+    expect(detail.read().workflow).toBe(before);
+
+    // Appending a run_interrupt_request invalidates the cache and disables ordinary steering.
+    detail.apply({
+      id: EventId.make("event-stop-request"),
+      type: "turn-item.updated",
+      threadId: v2ThreadId,
+      occurredAt: later,
+      payload: {
+        id: TurnItemId.make("item-stop-request"),
+        threadId: v2ThreadId,
+        runId: activeRun.id,
+        runAttemptId: null,
+        nodeId: null,
+        type: "run_interrupt_request",
+        status: "running",
+        message: "User stopped the run",
+        createdAt: later,
+        updatedAt: later,
+      },
+    } as never);
+    const afterStop = detail.read().workflow;
+    expect(afterStop).not.toBe(before);
+    expect(afterStop?.canPromoteToSteer).toBe(false);
+    expect(afterStop?.queuedRuns[0]?.canPromoteToSteer).toBeUndefined();
   });
 });
 

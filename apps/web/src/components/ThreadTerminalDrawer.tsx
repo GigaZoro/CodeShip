@@ -1531,11 +1531,11 @@ function TerminalSidebarGroup({
           const terminalLabel = terminalLabelById.get(terminalId) ?? t("Terminal");
           const closeTerminalLabel =
             isActive && closeShortcutLabel
-              ? t("Close {terminal} ({shortcut})", {
+              ? t("End session in {terminal} ({shortcut})", {
                   terminal: terminalLabel,
                   shortcut: closeShortcutLabel,
                 })
-              : t("Close {terminal}", { terminal: terminalLabel });
+              : t("End session in {terminal}", { terminal: terminalLabel });
           return (
             <div
               key={terminalId}
@@ -1768,8 +1768,8 @@ export default function ThreadTerminalDrawer({
     ? t("New Terminal ({shortcut})", { shortcut: newShortcutLabel })
     : t("New Terminal");
   const closeTerminalActionLabel = closeShortcutLabel
-    ? t("Close Terminal ({shortcut})", { shortcut: closeShortcutLabel })
-    : t("Close Terminal");
+    ? t("End terminal session ({shortcut})", { shortcut: closeShortcutLabel })
+    : t("End terminal session");
   const onSplitTerminalAction = () => {
     if (!canOperateTerminal || hasReachedSplitLimit) return;
     onSplitTerminal();

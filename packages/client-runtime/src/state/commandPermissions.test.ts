@@ -74,6 +74,40 @@ const setup = Effect.gen(function* () {
 });
 
 describe("command permissions", () => {
+  it.effect("separates viewing the worktree queue from changing a checkout", () =>
+    Effect.gen(function* () {
+      const registry = yield* setup;
+      const inspect = createCommandPermissions(runtime, WS_METHODS.serverWorktreeQueue);
+      const change = createCommandPermissions(runtime, WS_METHODS.serverWorktreeQueueAction);
+      const scopes = [
+        AuthOrchestrationReadScope,
+        AuthSourceControlWriteScope,
+        AuthOrchestrationOperateScope,
+        AuthSettingsWriteScope,
+      ];
+      for (const missing of scopes) {
+        const granted = scopes.filter((scope) => scope !== missing);
+        registry.set(
+          sessions(env),
+          AsyncResult.success({ ...grant(false), scopes: granted, permissions: granted }),
+        );
+        expect(registry.get(inspect.permissionAtom(env))).toBe(
+          missing !== AuthOrchestrationReadScope,
+        );
+        expect(registry.get(change.permissionAtom(env))).toBe(false);
+        expect((yield* change.authorize(registry, env).pipe(Effect.flip)).requiredPermission).toBe(
+          missing,
+        );
+      }
+      registry.set(
+        sessions(env),
+        AsyncResult.success({ ...grant(false), scopes, permissions: scopes }),
+      );
+      expect(registry.get(change.permissionAtom(env))).toBe(true);
+      yield* change.authorize(registry, env);
+    }),
+  );
+
   it.effect("requires the destination read grant to refresh providers", () =>
     Effect.gen(function* () {
       const registry = yield* setup;

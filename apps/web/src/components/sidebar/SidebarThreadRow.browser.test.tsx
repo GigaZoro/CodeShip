@@ -4,6 +4,7 @@ import { scopeThreadRef, scopedThreadKey } from "@t3tools/client-runtime/environ
 import { presentThreadShell } from "@t3tools/client-runtime/state/models";
 import type { EnvironmentProject } from "@t3tools/client-runtime/state/shell";
 import {
+  CommandId,
   EnvironmentId,
   ProjectId,
   ProviderDriverKind,
@@ -21,17 +22,23 @@ import { AsyncResult, Atom, AtomRegistry } from "effect/reactivity";
 import { describe, expect, it, onTestFinished, vi } from "vite-plus/test";
 import { userEvent } from "vite-plus/test/browser";
 
+import stylesheet from "~/index.css?inline";
+
 import { render } from "../../../test/render";
+import { applyThemePalette, themeColorContrast } from "../../themePalette";
 import {
   __resetClientSettingsPersistenceForTests,
   __setClientSettingsForTests,
 } from "../../hooks/useSettings";
 import { useComposerDraftStore } from "../../composerDraftStore";
+import { snoozeWakeLabel } from "../Sidebar.snooze";
 import { makeThreadFixture } from "../../test-fixtures";
 import { useThreadOutboxStore } from "../../threadOutboxStore";
+import { SharedTooltipProvider } from "../ui/shared-tooltip";
 import { TooltipProvider } from "../ui/tooltip";
 import { SortableThreadRow, type SidebarProviderEntry } from "./SidebarThreadRow";
 import { publishStatusMoment } from "./statusMomentStore";
+import { threadRowToneClass } from "./threadRowStatus";
 
 const localEnvId = EnvironmentId.make("local-env");
 const remoteEnvId = EnvironmentId.make("remote-env");
@@ -354,6 +361,98 @@ describe("SidebarThreadRow marker priority", () => {
     });
   });
 
+  it("opens ThreadHoverCard with all overflow markers on keyboard focus and dismisses on Escape", async () => {
+    using env = setup();
+    const threadId = ThreadId.make("thread-focus-markers");
+    const thread = makeShell(remoteEnvId, {
+      id: threadId,
+      title: "Keyboard focus row",
+      pinnedAt: DateTime.makeUnsafe("2026-11-27T01:00:00.000Z"),
+      tags: ["ops", "urgent"],
+      color: "red",
+      notificationLevel: "muted",
+      pullRequests: [makePrLink(42, "Keyboard focus row")],
+      pendingRuntimeRequest: {
+        requestId: RuntimeRequestId.make("req-focus"),
+        kind: "command",
+        title: "Run deploy",
+        detail: null,
+        createdAt: DateTime.makeUnsafe("2026-11-27T00:00:00.000Z"),
+      } as never,
+      status: "running",
+      latestRunId: RunId.make("run-focus-markers"),
+      activeRunId: RunId.make("run-focus-markers"),
+    });
+    mockConnectionByEnvironmentId.set(remoteEnvId, {
+      environmentId: remoteEnvId,
+      environmentLabel: "Remote box",
+      connectionState: "offline",
+      lastSeenAt: Date.parse("2026-11-27T00:00:00.000Z"),
+    });
+    useComposerDraftStore
+      .getState()
+      .setPrompt(scopeThreadRef(remoteEnvId, threadId), "Unsent follow-up");
+    useThreadOutboxStore.setState({
+      messages: [
+        {
+          id: "queued-focus",
+          environmentId: remoteEnvId,
+          threadId,
+          prompt: "Next step",
+          attachments: [],
+          createdAt: "2026-11-27T00:00:00.000Z",
+        },
+      ] as never,
+    });
+    env.registry.set(
+      scheduledTasksAtom,
+      AsyncResult.success<ScheduledTaskListResult>({ tasks: [makeScheduledTask(threadId)] }),
+    );
+
+    await using screen = await render(
+      <RegistryContext.Provider value={env.registry}>
+        <SharedTooltipProvider>
+          <ul>
+            <SortableThreadRow {...makeRowProps({ thread, isPinned: true })} />
+          </ul>
+        </SharedTooltipProvider>
+      </RegistryContext.Provider>,
+    );
+
+    const row = screen.getByTestId("sidebar-row-card");
+    await userEvent.keyboard("{Tab}");
+    await expect.element(row).toHaveFocus();
+
+    await vi.waitFor(() => {
+      const hoverCard = document.querySelector('[data-slot="tooltip-popup"]');
+      expect(hoverCard).not.toBeNull();
+      expect(row.element().getAttribute("aria-describedby")).toContain(hoverCard!.id);
+      const hoverMarkers = Array.from(hoverCard!.querySelectorAll("[data-hover-marker]")).map(
+        (node) => node.getAttribute("data-hover-marker"),
+      );
+      expect(hoverMarkers).toEqual([
+        "pr",
+        "machineOffline",
+        "draft",
+        "queued",
+        "scheduled",
+        "pinned",
+        "machine",
+        "project",
+        "tags",
+        "color",
+        "notifications",
+        "provider",
+      ]);
+    });
+
+    await userEvent.keyboard("{Escape}");
+    await vi.waitFor(() => {
+      expect(document.querySelector('[data-slot="tooltip-popup"]')).toBeNull();
+    });
+    await expect.element(row).toHaveFocus();
+  });
+
   it("enforces PR over offline machine, and offline machine over draft", async () => {
     using env = setup();
     const prThreadId = ThreadId.make("thread-pr-offline");
@@ -612,5 +711,237 @@ describe("SidebarThreadRow marker priority", () => {
     await expect
       .element(screen.getByRole("img", { name: "Finished, not yet opened" }))
       .toBeInTheDocument();
+  });
+});
+
+describe("SidebarThreadRow receded working rows", () => {
+  // Paints the row's resting surface, then the text at the opacity it inherits, as Chromium would.
+  function paintedContrast(text: HTMLElement, sidebar: HTMLElement): number {
+    const canvas = document.createElement("canvas");
+    canvas.width = 1;
+    canvas.height = 1;
+    const context = canvas.getContext("2d", { willReadFrequently: true });
+    if (context === null) throw new Error("No 2D canvas context");
+    const pixel = () => {
+      const [r = 0, g = 0, b = 0] = context.getImageData(0, 0, 1, 1).data;
+      return `rgb(${r} ${g} ${b})`;
+    };
+    const chain: HTMLElement[] = [];
+    for (let node: HTMLElement | null = text; node && node !== sidebar; node = node.parentElement) {
+      chain.unshift(node);
+    }
+    context.fillStyle = getComputedStyle(sidebar).backgroundColor;
+    context.fillRect(0, 0, 1, 1);
+    let opacity = 1;
+    for (const node of chain) {
+      const style = getComputedStyle(node);
+      opacity *= Number(style.opacity);
+      context.globalAlpha = opacity;
+      context.fillStyle = style.backgroundColor;
+      context.fillRect(0, 0, 1, 1);
+    }
+    const surface = pixel();
+    context.globalAlpha = opacity;
+    context.fillStyle = getComputedStyle(text).color;
+    context.fillRect(0, 0, 1, 1);
+    return themeColorContrast(pixel(), surface);
+  }
+
+  // A status span also holds its elapsed time, so text is matched on an element's own text nodes.
+  function ownText(node: HTMLElement): string {
+    return Array.from(node.childNodes)
+      .filter((child) => child.nodeType === Node.TEXT_NODE)
+      .map((child) => child.textContent ?? "")
+      .join("")
+      .trim();
+  }
+
+  function visibleTextElements(row: HTMLElement): HTMLElement[] {
+    return Array.from(row.querySelectorAll<HTMLElement>("*")).filter((node) => {
+      // A project's monogram stands in for its logo, which WCAG exempts as a logotype.
+      if (!ownText(node) || node.closest('[data-slot="project-monogram"]')) return false;
+      const box = node.getBoundingClientRect();
+      return box.width > 1 && box.height > 1 && node.checkVisibility({ opacityProperty: true });
+    });
+  }
+
+  function textElement(row: HTMLElement, text: string): HTMLElement {
+    const element = visibleTextElements(row).find((node) => ownText(node) === text);
+    if (element === undefined) throw new Error(`No visible "${text}" in ${row.dataset.testid}`);
+    return element;
+  }
+
+  it("keeps every resting text of a working row at AA in Calm and Vivid, light and dark", async () => {
+    using env = setup();
+    const root = document.documentElement;
+    const style = document.createElement("style");
+    style.textContent = stylesheet;
+    document.head.append(style);
+    using _style = {
+      [Symbol.dispose]: () => {
+        style.remove();
+        delete root.dataset.statusColors;
+        root.classList.remove("dark");
+        applyThemePalette("system", "light");
+      },
+    };
+    const thread = makeShell(localEnvId, {
+      id: ThreadId.make("thread-receded-working"),
+      title: "Refactor the settings panel",
+      status: "running",
+      latestRunId: RunId.make("run-receded-working"),
+      activeRunId: RunId.make("run-receded-working"),
+    });
+    // A draft row rests on its warning tint instead of the sidebar.
+    const draftThread = makeShell(localEnvId, {
+      id: ThreadId.make("thread-receded-draft"),
+      title: "Write the release notes",
+      status: "running",
+      latestRunId: RunId.make("run-receded-draft"),
+      activeRunId: RunId.make("run-receded-draft"),
+    });
+    useComposerDraftStore
+      .getState()
+      .setPrompt(scopeThreadRef(localEnvId, draftThread.id), "Unsent follow-up");
+    // Naming can run while the thread works.
+    const regeneratingThread = makeShell(localEnvId, {
+      id: ThreadId.make("thread-receded-regenerating"),
+      title: "Rename the upload queue",
+      status: "running",
+      latestRunId: RunId.make("run-receded-regenerating"),
+      activeRunId: RunId.make("run-receded-regenerating"),
+      titleRegeneration: {
+        requestId: CommandId.make("command-receded-regenerating"),
+        startedAt: DateTime.makeUnsafe("2026-11-27T00:00:00.000Z"),
+      },
+    });
+    const wakeLabel = snoozeWakeLabel("2026-11-27T03:00:00.000Z", {
+      now: "2026-11-27T00:00:00.000Z",
+    });
+    // Quiet past its stall limit, so it still works but reads as Stalled.
+    const stalledThread = {
+      ...makeShell(localEnvId, {
+        id: ThreadId.make("thread-receded-stalled"),
+        title: "Investigate the flaky upload",
+        status: "running",
+        latestRunId: RunId.make("run-receded-stalled"),
+        activeRunId: RunId.make("run-receded-stalled"),
+        updatedAt: DateTime.makeUnsafe("2026-11-27T00:00:00.000Z"),
+      }),
+      stalledAfterMs: 60_000,
+    };
+
+    await using screen = await render(
+      <RegistryContext.Provider value={env.registry}>
+        <TooltipProvider delay={0}>
+          <div data-testid="sidebar" className="bg-sidebar">
+            <span data-testid="receded-probe" className="text-sidebar-receded-foreground" />
+            <span data-testid="attention-probe" className={threadRowToneClass("attention")} />
+            <ul>
+              <SortableThreadRow {...makeRowProps({ thread })} />
+              <SortableThreadRow {...makeRowProps({ thread, variant: "folder" })} />
+              <SortableThreadRow {...makeRowProps({ thread: draftThread, variant: "folder" })} />
+              <SortableThreadRow {...makeRowProps({ thread: draftThread })} />
+              <SortableThreadRow {...makeRowProps({ thread: stalledThread })} />
+              <SortableThreadRow {...makeRowProps({ thread: regeneratingThread })} />
+              {/* Slim rows live on the Settled and Snoozed shelves. */}
+              <SortableThreadRow
+                {...makeRowProps({ thread, variant: "slim", variantAction: "unsettle" })}
+              />
+              <SortableThreadRow
+                {...makeRowProps({
+                  thread: draftThread,
+                  variant: "slim",
+                  variantAction: "unsettle",
+                })}
+              />
+              <SortableThreadRow
+                {...makeRowProps({
+                  thread,
+                  variant: "slim",
+                  variantAction: "unsnooze",
+                  snoozeWakeLabelText: wakeLabel,
+                })}
+              />
+              <SortableThreadRow {...makeRowProps({ thread, variant: "line" })} />
+            </ul>
+          </div>
+        </TooltipProvider>
+      </RegistryContext.Provider>,
+    );
+    await expect
+      .element(
+        screen.getByRole("button", { name: "Investigate the flaky upload, Stalled, CodeShip" }),
+      )
+      .toBeVisible();
+    await expect
+      .element(screen.getByTestId("sidebar-draft-indicator-thread-receded-draft").first())
+      .toBeInTheDocument();
+    const sidebar = screen.getByTestId("sidebar").element() as HTMLElement;
+    const recededProbe = screen.getByTestId("receded-probe").element() as HTMLElement;
+    const attentionProbe = screen.getByTestId("attention-probe").element() as HTMLElement;
+    const rows = Array.from(
+      sidebar.querySelectorAll<HTMLElement>(
+        [
+          '[data-testid="sidebar-row-card"]',
+          '[data-testid="sidebar-row-folder"]',
+          '[data-testid="sidebar-row-slim"]',
+          '[data-testid="sidebar-row-line"]',
+        ].join(", "),
+      ),
+    );
+    const [workingCard, , , , stalledCard, regeneratingCard, settledSlim, , snoozedSlim] = rows;
+    if (
+      workingCard === undefined ||
+      stalledCard === undefined ||
+      regeneratingCard === undefined ||
+      settledSlim === undefined ||
+      snoozedSlim === undefined
+    ) {
+      throw new Error("Rows missing");
+    }
+    const titledRows = [
+      ["card", workingCard, thread.title],
+      ["regenerating", regeneratingCard, regeneratingThread.title],
+      ["settled", settledSlim, thread.title],
+      ["snoozed", snoozedSlim, thread.title],
+    ] as const;
+
+    const checked: string[] = [];
+    const failures: string[] = [];
+    for (const statusColors of ["calm", "vivid"] as const) {
+      for (const appearance of ["light", "dark"] as const) {
+        root.dataset.statusColors = statusColors;
+        root.classList.toggle("dark", appearance === "dark");
+        applyThemePalette("system", appearance);
+        const mode = `${statusColors} ${appearance}`;
+        const recededColor = getComputedStyle(recededProbe).color;
+        for (const [name, row, title] of titledRows) {
+          if (getComputedStyle(textElement(row, title)).color !== recededColor) {
+            failures.push(`${mode} ${name}: the resting title is not in the receded color`);
+          }
+        }
+        const attentionColor = getComputedStyle(attentionProbe).color;
+        if (getComputedStyle(textElement(stalledCard, "Stalled")).color !== attentionColor) {
+          failures.push(`${mode}: Stalled lost its attention color`);
+        }
+        for (const row of rows) {
+          for (const text of visibleTextElements(row)) {
+            const label = `${mode} ${row.dataset.testid}: "${ownText(text)}"`;
+            checked.push(label);
+            const ratio = paintedContrast(text, sidebar);
+            if (ratio < 4.5) failures.push(`${label} ${ratio.toFixed(2)}`);
+          }
+        }
+      }
+    }
+    expect(checked.some((label) => label.includes('"Working"'))).toBe(true);
+    expect(checked.some((label) => label.includes('"Stalled"'))).toBe(true);
+    expect(checked.some((label) => label.includes('card: "Write the release notes"'))).toBe(true);
+    expect(checked.some((label) => label.includes('slim: "Write the release notes"'))).toBe(true);
+    expect(checked.some((label) => label.includes(`"${wakeLabel}"`))).toBe(true);
+    expect(checked.some((label) => label.includes("sidebar-row-slim"))).toBe(true);
+    expect(checked.some((label) => label.includes("sidebar-row-line"))).toBe(true);
+    expect(failures).toEqual([]);
   });
 });

@@ -27,7 +27,12 @@ type WorkingThreadInput = Pick<
 export function isThreadWorking(thread: WorkingThreadInput): boolean {
   if (thread.hasPendingApprovals || thread.hasPendingUserInput) return false;
   if (thread.pendingSubagentRequest != null) return false;
-  if (!threadRuntimeIsActive(thread.runtime) && thread.runtime?.status !== "idle") return false;
+  if (
+    !threadRuntimeIsActive(thread.runtime) &&
+    thread.runtime?.status !== "idle" &&
+    thread.runtime?.status !== "queued"
+  )
+    return false;
   const run = thread.latestRun;
   const runSettled =
     run !== null &&
@@ -60,6 +65,26 @@ export function threadAwaitsUser(
 
 /** Why a thread cannot go on without the user. */
 export type NeedsYouReason = "approval" | "input" | "request" | "failed" | "limited" | "stalled";
+
+/**
+ * Urgency classes for Needs you, highest first: threads actively blocked on an approval or answer,
+ * then failed or usage-limited runs, then stalled runs, then guest requests awaiting review.
+ */
+export const NEEDS_YOU_REASON_CLASSES = ["blocked", "failed", "stalled", "review"] as const;
+export type NeedsYouReasonClass = (typeof NEEDS_YOU_REASON_CLASSES)[number];
+
+const NEEDS_YOU_REASON_CLASS = {
+  approval: "blocked",
+  input: "blocked",
+  failed: "failed",
+  limited: "failed",
+  stalled: "stalled",
+  request: "review",
+} as const satisfies Record<NeedsYouReason, NeedsYouReasonClass>;
+
+export function needsYouReasonClass(reason: NeedsYouReason): NeedsYouReasonClass {
+  return NEEDS_YOU_REASON_CLASS[reason];
+}
 
 export type NeedsYouInput = ThreadStatusInput &
   ThreadSnoozeShell &
@@ -226,12 +251,14 @@ function threadNeedsYouSince(thread: NeedsYouInput, reason: NeedsYouReason): num
 }
 
 export interface NeedsYouThreads<T> {
-  /** What needs the user now, longest wait first. Badges count these. */
+  /** What needs the user now, by reason class then longest wait first. Badges count these. */
   readonly threads: readonly T[];
-  /** Put off with "Decide later" before their wait began; they still wait, longest first. */
+  /** Put off with "Decide later" before their wait began; they still wait, in the same order. */
   readonly later: readonly T[];
   /** When the thread started waiting on the user, in epoch milliseconds. */
   readonly sinceOf: (thread: T) => number;
+  /** Why the thread needs the user, or null when it is not in this collection. */
+  readonly reasonOf: (thread: T) => NeedsYouReason | null;
   /** When a snoozed failure or question wakes or a working thread stalls, so a caller can recompute then. */
   readonly nextChangeAt: number | null;
 }
@@ -239,11 +266,13 @@ export interface NeedsYouThreads<T> {
 export function collectNeedsYouThreads<
   T extends NeedsYouInput & Pick<EnvironmentThreadShell, "id" | "environmentId">,
 >(threads: readonly T[], options: { readonly now: string }): NeedsYouThreads<T> {
+  const reasonByThread = new Map<T, NeedsYouReason>();
   const sinceByThread = new Map<T, number>();
   let nextChangeAt: number | null = null;
   for (const thread of threads) {
     const reason = threadNeedsYouReason(thread, options);
     if (reason !== null) {
+      reasonByThread.set(thread, reason);
       sinceByThread.set(thread, threadNeedsYouSince(thread, reason));
       continue;
     }
@@ -267,8 +296,11 @@ export function collectNeedsYouThreads<
       nextChangeAt = changeAt;
     }
   }
+  const rankOf = (thread: T) =>
+    NEEDS_YOU_REASON_CLASSES.indexOf(NEEDS_YOU_REASON_CLASS[reasonByThread.get(thread)!]);
   const sorted = [...sinceByThread.keys()].sort(
     (left, right) =>
+      rankOf(left) - rankOf(right) ||
       sinceByThread.get(left)! - sinceByThread.get(right)! ||
       left.id.localeCompare(right.id) ||
       left.environmentId.localeCompare(right.environmentId),
@@ -279,13 +311,14 @@ export function collectNeedsYouThreads<
     threads: sorted.filter((thread) => !putOff(thread)),
     later: sorted.filter(putOff),
     sinceOf: (thread) => sinceByThread.get(thread) ?? 0,
+    reasonOf: (thread) => reasonByThread.get(thread) ?? null,
     nextChangeAt,
   };
 }
 
 /**
  * Where "next thread that needs you" goes: the one after `current` in Needs you order,
- * wrapping around, or the longest wait when the open thread is not listed.
+ * wrapping around, or the first thread when the open thread is not listed.
  */
 export function nextNeedsYouThread<T extends Pick<EnvironmentThreadShell, "environmentId" | "id">>(
   threads: readonly T[],

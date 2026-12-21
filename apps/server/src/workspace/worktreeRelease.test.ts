@@ -10,6 +10,7 @@ import { linkDirectory } from "@t3tools/shared/testing/symlinks";
 import { isWindowsHost } from "@t3tools/shared/testing/hostPlatform";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as Deferred from "effect/Deferred";
+import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
@@ -29,6 +30,7 @@ import { makeDriverHoldingIndexRefresh } from "../vcs/GitVcsDriverCore.testkit.t
 import { workspacePathOverlaps } from "./workspaceLease.ts";
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
 import { WORKTREE_RELEASE_DIRECTORY } from "../config.ts";
+import { BackupLinks } from "./worktreeBackup.ts";
 import {
   WorktreeOwnershipStore,
   layer as WorktreeOwnershipStoreLayer,
@@ -38,6 +40,7 @@ import {
   failureText,
   listWorktreeBackups,
   queueWorktreeRelease,
+  readWorktreeReleaseQueueHealth,
   recoverInterruptedWorktree,
   releaseHold,
   releasedWorktree,
@@ -98,6 +101,12 @@ const releaseReceipt = (worktreePath: string) => ({
     },
   ],
 });
+
+it.effect("the shared real-Git test layer lifts Git's default deadline", () =>
+  Effect.gen(function* () {
+    expect(Duration.isFinite(yield* GitVcsDriver.DefaultCommandTimeout)).toBe(false);
+  }).pipe(Effect.provide(layerWorktreeReleaseTest)),
+);
 
 it.effect("holds a valid case-variant release record without spreading damage to other paths", () =>
   Effect.gen(function* () {
@@ -181,6 +190,56 @@ it.effect("tests case folding only with names whose case change converts back", 
     expect(yield* store.isReserved(path.join(checkouts, "checkout"))).toBe(
       yield* volumeFolds(root),
     );
+  }).pipe(Effect.provide(layerWorktreeReleaseTest), Effect.scoped),
+);
+
+it.live.skipIf(isWindowsHost)("holds a released checkout after the server umask changes", () =>
+  Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+    const store = yield* WorktreeOwnershipStore;
+    const root = yield* fs.realPath(
+      yield* fs.makeTempDirectoryScoped({ prefix: "t3-released-mask-" }),
+    );
+    const checkout = path.join(root, "checkout");
+    const request = {
+      threadId: receiptOwner,
+      runId: RunId.make("finished"),
+      branch: "feature",
+      worktreePath: checkout,
+      identity: "original",
+      head: "1".repeat(40),
+      durableRef: "refs/heads/main",
+      posixUmask: process.umask() ^ 0o020,
+    };
+    yield* store.queueRelease({ request });
+    yield* store.setReleaseStage({
+      worktreePath: checkout,
+      state: "released",
+      releaseStage: "released",
+    });
+    const thread = {
+      id: receiptOwner,
+      projectId: receiptProject,
+      branch: request.branch,
+      lineage: receiptLineage,
+      worktreePath: checkout,
+    };
+    for (const exists of [false, true]) {
+      if (exists) yield* fs.makeDirectory(checkout);
+      const error = yield* Effect.flip(
+        releasedWorktree(
+          checkout,
+          thread,
+          () => Effect.die("unexpected lineage lookup"),
+          exists,
+          () => Effect.die("unexpected replacement"),
+        ),
+      );
+      expect(error.message).toContain("umask changed");
+      expect(yield* fs.exists(checkout)).toBe(exists);
+    }
+    expect(yield* fs.readDirectory(checkout)).toEqual([]);
   }).pipe(Effect.provide(layerWorktreeReleaseTest), Effect.scoped),
 );
 
@@ -345,7 +404,11 @@ const sealedCheckout = (
     return { fs, path, root, project, checkout, modules, admin, head, git };
   });
 
-const queueRelease = (fixture: { root: string; checkout: string }, runId = "finished") =>
+const queueRelease = (
+  fixture: { root: string; checkout: string },
+  runId = "finished",
+  options?: { readonly alsoDurable?: readonly string[] },
+) =>
   Effect.gen(function* () {
     const path = yield* Path.Path;
     return yield* queueWorktreeRelease({
@@ -354,6 +417,7 @@ const queueRelease = (fixture: { root: string; checkout: string }, runId = "fini
       runId,
       worktreePath: fixture.checkout,
       durableRef: "refs/heads/main",
+      ...(options?.alsoDurable ? { alsoDurable: options.alsoDurable } : {}),
     });
   });
 
@@ -366,6 +430,8 @@ it.live.skipIf(isWindowsHost)(
       const tracked = path.join(checkout, ".gitignore");
       const darwin = (yield* HostProcess.Platform) === "darwin";
       const fork = tracked + "/..namedfork/rsrc";
+      yield* queueRelease(fixture);
+      const request = yield* readQueuedRequest(checkout);
       if (darwin) yield* fs.writeFileString(fork, "owner data");
       else
         yield* Effect.promise(() =>
@@ -376,8 +442,11 @@ it.live.skipIf(isWindowsHost)(
             tracked,
           ]),
         );
-      yield* queueRelease(fixture);
-      const request = yield* readQueuedRequest(checkout);
+      const failure = yield* Effect.flip(queueRelease(fixture));
+      expect(failure.message).toContain(
+        darwin ? 'resource fork at ".gitignore"' : 'extended attributes or ACL at ".gitignore"',
+      );
+      expect(yield* readQueuedRequest(checkout)).toEqual(request);
       expect(yield* releaseHold(request, project)).toContain(
         darwin ? 'resource fork at ".gitignore"' : 'extended attributes or ACL at ".gitignore"',
       );
@@ -396,6 +465,57 @@ it.live.skipIf(isWindowsHost)(
           ]),
         );
       expect(yield* releaseHold(request, project)).toBeNull();
+    }).pipe(Effect.provide(layerWorktreeReleaseTest), Effect.scoped),
+);
+
+it.live.skipIf(isWindowsHost)(
+  "binds stricter permissions to the exact release and tracked blob",
+  () =>
+    Effect.gen(function* () {
+      const fixture = yield* sealedCheckout();
+      const { checkout, fs, project, path } = fixture;
+      const file = path.join(checkout, ".gitignore");
+      const original = yield* fs.readFileString(file);
+      yield* fs.chmod(file, 0o600);
+      yield* queueRelease(fixture);
+      const request = yield* readQueuedRequest(checkout);
+      expect(yield* releaseHold(request, project)).toBeNull();
+      expect(
+        yield* releaseHold({ ...request, runId: RunId.make("other") }, project),
+      ).not.toBeNull();
+      const saved = request.trackedModesV1!;
+      for (const change of [{ path: "other" }, { uid: saved.files[0]!.uid + 1 }, { mode: 0o644 }]) {
+        const altered = {
+          ...request,
+          trackedModesV1: { ...saved, files: [{ ...saved.files[0]!, ...change }] },
+        };
+        expect(yield* Effect.isFailure(decodeReleaseRequest(JSON.stringify(altered)))).toBe(true);
+      }
+      const pointer = path.join(fixture.admin, "gitdir");
+      yield* fs.rename(pointer, path.join(fixture.root, "old-pointer"));
+      yield* fs.writeFileString(
+        pointer,
+        yield* fs.readFileString(path.join(fixture.root, "old-pointer")),
+      );
+      expect(yield* releaseHold(request, project)).toContain("different checkout");
+      expect((yield* fs.stat(file)).mode & 0o777).toBe(0o600);
+      yield* queueRelease(fixture);
+      const refreshed = yield* readQueuedRequest(checkout);
+      expect(yield* releaseHold(refreshed, project)).toBeNull();
+      const alias = path.join(fixture.root, "alias");
+      yield* fs.link(file, alias);
+      expect(yield* releaseHold(refreshed, project)).toContain("hard links");
+      yield* fs.remove(alias);
+      yield* fs.remove(file);
+      yield* fs.writeFileString(file, original);
+      yield* fs.chmod(file, 0o600);
+      expect(yield* releaseHold(refreshed, project)).not.toBeNull();
+      yield* fs.writeFileString(file, original + "local\n");
+      const error = yield* Effect.flip(queueRelease(fixture));
+      expect(error.message).toContain("blob");
+      expect((yield* fs.stat(file)).mode & 0o777).toBe(0o600);
+      expect(yield* fs.readFileString(file)).toBe(original + "local\n");
+      expect(yield* readQueuedRequest(checkout)).toEqual(refreshed);
     }).pipe(Effect.provide(layerWorktreeReleaseTest), Effect.scoped),
 );
 
@@ -492,6 +612,36 @@ it.live.each(["refs/heads/main", "refs/remotes/origin/main"] as const)(
       expect(yield* releaseHold(request, fixture.project)).toBeNull();
     }).pipe(Effect.provide(layerWorktreeReleaseTest), Effect.scoped),
 );
+
+it.live("release-queue lists a queued release by the name the queue prints, not as a file", () =>
+  Effect.gen(function* () {
+    const fixture = yield* sealedCheckout();
+    const stateDir = fixture.path.join(fixture.root, "state");
+    const { file } = yield* queueRelease(fixture);
+    const pending = yield* readWorktreeReleaseQueueHealth(stateDir);
+    expect({
+      listed: pending.map((entry) => entry.file),
+      requestFile: yield* fixture.fs.exists(
+        fixture.path.join(stateDir, WORKTREE_RELEASE_DIRECTORY, file),
+      ),
+    }).toEqual({ listed: [file], requestFile: false });
+  }).pipe(Effect.provide(layerWorktreeReleaseTest), Effect.scoped),
+);
+
+it("the ship skill confirms a queued release through release-queue, not a request file", async () => {
+  const shipSkill = await NodeFSP.readFile(
+    new URL("../../../../.agents/skills/ship/SKILL.md", import.meta.url),
+    "utf8",
+  );
+  const releaseStep = shipSkill.slice(
+    shipSkill.indexOf("## 7. Release the topic checkout"),
+    shipSkill.indexOf("## 8. Report and settle"),
+  );
+  expect({
+    namesQueueCheck: releaseStep.includes("`t3 thread release-queue --json`"),
+    namesRequestDirectory: releaseStep.includes(WORKTREE_RELEASE_DIRECTORY),
+  }).toEqual({ namesQueueCheck: true, namesRequestDirectory: false });
+});
 
 const withGitStderr = (stderr: string) =>
   Effect.updateService(GitVcsDriver.GitVcsDriver, (driver) => ({
@@ -642,13 +792,15 @@ it.live.each(["no other lock", "index.lock"] as const)(
         releaseStage: "releasing",
       });
       const backupDirectory = path.join(fixture.root, "state", WORKTREE_RELEASE_DIRECTORY);
-      yield* Deferred.await(held.atCopy);
+      yield* held.atCopy;
       yield* Deferred.succeed(held.copyAllowed, undefined);
-      yield* Deferred.await(held.copied);
+      yield* held.copied;
       if (lock === "index.lock") yield* fs.writeFileString(path.join(admin, lock), "");
       const check = <A, E, R>(effect: Effect.Effect<A, E, R>) =>
         Effect.gen(function* () {
           const waiting = yield* Deferred.make<void>();
+          // Whether the held refresh's copy was still in the admin folder when each wait returned.
+          const copyLeft: Array<boolean> = [];
           const fiber = yield* Effect.forkChild(
             effect.pipe(
               Effect.provideService(GitVcsDriver.GitVcsDriver, {
@@ -656,6 +808,12 @@ it.live.each(["no other lock", "index.lock"] as const)(
                 awaitWorktreeIndexRefresh: (gitDir) =>
                   Deferred.succeed(waiting, undefined).pipe(
                     Effect.andThen(held.driver.awaitWorktreeIndexRefresh(gitDir)),
+                    Effect.tap(() =>
+                      fs.exists(path.join(admin, "index.t3-refresh")).pipe(
+                        Effect.map((left) => copyLeft.push(left)),
+                        Effect.orDie,
+                      ),
+                    ),
                   ),
               }),
             ),
@@ -664,7 +822,7 @@ it.live.each(["no other lock", "index.lock"] as const)(
             Deferred.await(waiting).pipe(Effect.as(true)),
             Fiber.await(fiber).pipe(Effect.as(false)),
           );
-          return { fiber, waited };
+          return { fiber, waited, copyLeft };
         });
       const recovery = yield* check(
         Effect.result(
@@ -678,6 +836,8 @@ it.live.each(["no other lock", "index.lock"] as const)(
       yield* Deferred.succeed(held.finish, undefined);
       const recovered = yield* Fiber.join(recovery.fiber);
       const hold = yield* Fiber.join(holding.fiber);
+      // Neither check went on to read the admin folder before the refresh ended.
+      expect([recovery.copyLeft[0], holding.copyLeft[0]]).toEqual([false, false]);
       if (lock === "index.lock") {
         expect(recovered).toMatchObject({
           failure: { detail: "The restored checkout is locked." },
@@ -837,6 +997,203 @@ it.live("retains unknown ignored build files without relinking installed depende
   }).pipe(Effect.provide(layerWorktreeReleaseTest), Effect.scoped),
 );
 
+it.live.each(["before", "after"] as const)(
+  "verifies a setup marker when all idle dependencies expired %s queueing",
+  (when) =>
+    Effect.gen(function* () {
+      const fixture = yield* sealedCheckout();
+      const { fs, path, project, checkout, modules } = fixture;
+      if (when === "after") yield* queueRelease(fixture);
+      yield* fs.remove(modules, { recursive: true });
+      if (when === "before") yield* queueRelease(fixture);
+      const request = yield* readQueuedRequest(checkout);
+      expect(request.requiresSetupProof).toBe(true);
+      expect(request.savedFiles).toBeUndefined();
+      expect(yield* releaseHold(request, project)).toBeNull();
+
+      yield* fs.makeDirectory(modules);
+      const draft = path.join(modules, "draft");
+      yield* fs.writeFileString(draft, "preserve");
+      expect(yield* releaseHold(request, project)).not.toBeNull();
+      expect(yield* fs.readFileString(draft)).toBe("preserve");
+      yield* fs.remove(modules, { recursive: true });
+      yield* fs.writeFileString(path.join(checkout, ".t3/setup-done"), "changed");
+      expect(yield* releaseHold(request, project)).not.toBeNull();
+    }).pipe(Effect.provide(layerWorktreeReleaseTest), Effect.scoped),
+);
+
+it.live("releases a delivered commit made after setup when idle dependencies expire", () =>
+  Effect.gen(function* () {
+    const fixture = yield* sealedCheckout();
+    const { fs, path, project, checkout, modules, git, head } = fixture;
+    yield* fs.writeFileString(path.join(checkout, "work.txt"), "delivered");
+    yield* git(checkout, "add", "work.txt");
+    const commit = (subject: string) =>
+      git(
+        checkout,
+        "-c",
+        "user.name=Test",
+        "-c",
+        "user.email=test@example.invalid",
+        "commit",
+        "--allow-empty",
+        "-m",
+        subject,
+      );
+    yield* commit("delivered work");
+    yield* git(project, "merge", "--ff-only", "feature");
+    yield* queueRelease(fixture);
+    const request = yield* readQueuedRequest(checkout);
+    expect(request.head).not.toBe(head);
+    expect(request.requiresSetupProof).toBe(true);
+    yield* fs.remove(modules, { recursive: true });
+    expect(yield* releaseHold(request, project)).toBeNull();
+    yield* fs.makeDirectory(modules);
+    expect(yield* releaseHold(request, project)).not.toBeNull();
+    yield* fs.remove(modules, { recursive: true });
+    yield* commit("later work");
+    expect(yield* releaseHold(request, project)).not.toBeNull();
+  }).pipe(Effect.provide(layerWorktreeReleaseTest), Effect.scoped),
+);
+
+it.live.each(["cache", "cache and dist", "copied cache and dist", "dist"] as const)(
+  "verifies saved %s on release and recovery after idle packages disappear",
+  (kind) =>
+    Effect.gen(function* () {
+      const fixture = yield* sealedCheckout();
+      const { fs, path, project, checkout, modules } = fixture;
+      const cache = "node_modules/.vite/private.txt";
+      const output = "dist/out.js";
+      const files = kind === "cache" ? [cache] : kind === "dist" ? [output] : [cache, output];
+      for (const name of files) {
+        yield* fs.makeDirectory(path.dirname(path.join(checkout, name)), { recursive: true });
+        yield* fs.writeFileString(path.join(checkout, name), "preserve");
+      }
+      if (kind === "copied cache and dist") {
+        yield* fs.remove(path.join(checkout, output));
+        yield* fs.link(path.join(checkout, cache), path.join(checkout, output));
+        yield* queueRelease(fixture).pipe(
+          Effect.provideService(BackupLinks, { limit: async () => 2n, link: NodeFSP.link }),
+        );
+      } else yield* queueRelease(fixture);
+      const request = yield* readQueuedRequest(checkout);
+      if (kind === "copied cache and dist")
+        expect(
+          request.savedCopiesV1?.some(
+            (copy) => copy.names.includes(cache) && copy.names.includes(output),
+          ),
+        ).toBe(true);
+      expect(request.savedSetupExtras).toBe(true);
+      expect(request.savedFiles).toBeDefined();
+      yield* fs.remove(modules, { recursive: true });
+      expect(yield* releaseHold(request, project)).toBeNull();
+      if (kind !== "dist") {
+        expect(request.savedSetupCaches?.roots).toEqual(["node_modules/.vite"]);
+        const { savedSetupCaches, ...legacy } = request;
+        expect(yield* releaseHold(legacy, project)).not.toBeNull();
+        for (const roots of [["../outside"], ["node_modules/.vite", "node_modules/.vite"]]) {
+          expect(
+            yield* releaseHold(
+              {
+                ...request,
+                savedSetupCaches: { roots, digest: savedSetupCaches!.digest },
+              },
+              project,
+            ),
+          ).not.toBeNull();
+        }
+      }
+      const store = yield* WorktreeOwnershipStore;
+      yield* store.setReleaseStage({
+        worktreePath: checkout,
+        state: "quarantined",
+        releaseStage: "releasing",
+      });
+      const backupDirectory = path.join(fixture.root, "state", WORKTREE_RELEASE_DIRECTORY);
+      const verify = recoverInterruptedWorktree(checkout, project, "feature", {
+        original: { ...request, backupDirectory },
+      });
+      yield* verify;
+      for (const name of files)
+        expect(yield* fs.readFileString(path.join(request.savedFiles!, name))).toBe("preserve");
+      const late = path.join(checkout, "dist/late.txt");
+      yield* fs.makeDirectory(path.dirname(late), { recursive: true });
+      yield* fs.writeFileString(late, "new work");
+      expect(yield* releaseHold(request, project)).not.toBeNull();
+      expect(yield* Effect.isFailure(verify)).toBe(true);
+      expect(yield* fs.readFileString(late)).toBe("new work");
+      yield* fs.remove(late);
+      if (kind === "cache") yield* fs.remove(path.dirname(late), { recursive: true });
+      yield* verify;
+      const saved = path.join(request.savedFiles!, files[0]!);
+      yield* fs.remove(saved);
+      expect(yield* releaseHold(request, project)).not.toBeNull();
+      expect(yield* Effect.isFailure(verify)).toBe(true);
+      yield* fs.writeFileString(saved, "replaced");
+      expect(yield* releaseHold(request, project)).not.toBeNull();
+      expect(yield* Effect.isFailure(verify)).toBe(true);
+    }).pipe(Effect.provide(layerWorktreeReleaseTest), Effect.scoped),
+);
+
+it.live("retains a checkout if the release never verified the setup before idle cleanup", () =>
+  Effect.gen(function* () {
+    const fixture = yield* sealedCheckout();
+    const { fs, path, project, checkout, modules } = fixture;
+    const draft = path.join(modules, "installed.js");
+    yield* fs.writeFileString(draft, "unknown contents");
+    yield* queueRelease(fixture);
+    const request = yield* readQueuedRequest(checkout);
+    expect(request.requiresSetupProof).toBeUndefined();
+    yield* fs.remove(modules, { recursive: true });
+    expect(yield* releaseHold(request, project)).not.toBeNull();
+  }).pipe(Effect.provide(layerWorktreeReleaseTest), Effect.scoped),
+);
+
+it.live.each([true, false])(
+  "rechecks the original setup on interrupted release after idle cleanup (verified %s)",
+  (verified) =>
+    Effect.gen(function* () {
+      const fixture = yield* sealedCheckout();
+      const { fs, path, project, checkout, modules } = fixture;
+      if (!verified) yield* fs.writeFileString(path.join(modules, "installed.js"), "unknown");
+      yield* queueRelease(fixture);
+      const request = yield* readQueuedRequest(checkout);
+      const store = yield* WorktreeOwnershipStore;
+      yield* store.setReleaseStage({
+        worktreePath: checkout,
+        state: "quarantined",
+        releaseStage: "releasing",
+      });
+      yield* fs.remove(modules, { recursive: true });
+      const backupDirectory = path.join(fixture.root, "state", WORKTREE_RELEASE_DIRECTORY);
+      const verify = recoverInterruptedWorktree(checkout, project, "feature", {
+        original: { ...request, backupDirectory },
+      });
+      expect(yield* Effect.isSuccess(verify)).toBe(verified);
+      yield* fs.makeDirectory(modules);
+      yield* fs.writeFileString(path.join(modules, "draft"), "keep");
+      expect(yield* Effect.isFailure(verify)).toBe(true);
+      expect(yield* fs.readFileString(path.join(modules, "draft"))).toBe("keep");
+    }).pipe(Effect.provide(layerWorktreeReleaseTest), Effect.scoped),
+);
+
+it.live.skipIf(isWindowsHost)(
+  "keeps a local file replacing a setup link after idle dependencies expired",
+  () =>
+    Effect.gen(function* () {
+      const fixture = yield* sealedCheckout();
+      const { fs, path, project, checkout, modules } = fixture;
+      yield* queueRelease(fixture);
+      const request = yield* readQueuedRequest(checkout);
+      yield* fs.remove(modules, { recursive: true });
+      const link = path.join(checkout, ".env");
+      yield* fs.remove(link);
+      yield* fs.writeFileString(link, "local");
+      expect(yield* releaseHold(request, project)).not.toBeNull();
+      expect(yield* fs.readFileString(link)).toBe("local");
+    }).pipe(Effect.provide(layerWorktreeReleaseTest), Effect.scoped),
+);
+
 it.live("holds an original installed file that the owner changed after setup", () =>
   Effect.gen(function* () {
     const fixture = yield* sealedCheckout();
@@ -901,168 +1258,612 @@ it.live(
     }).pipe(Effect.provide(layerWorktreeReleaseTest), Effect.scoped),
 );
 
+const familyOwnerId = ThreadId.make("owner");
+const familyOwnerRunId = "run:owner:1";
+
+// The projection rows observeFamily reads for threads sharing one checkout; the owner has a run.
+const checkoutFamilyDatabase = (fixture: { root: string; checkout: string }) =>
+  Effect.acquireRelease(
+    Effect.sync(() => {
+      const dbPath = NodePath.join(fixture.root, "statev2.sqlite");
+      const db = new NodeSqlite.DatabaseSync(dbPath);
+      db.exec(`
+        CREATE TABLE orchestration_v2_projection_threads (
+          thread_id TEXT PRIMARY KEY,
+          project_id TEXT NOT NULL,
+          deleted_at TEXT,
+          payload_json TEXT NOT NULL
+        );
+        CREATE TABLE orchestration_v2_projection_runs (
+          run_id TEXT PRIMARY KEY,
+          thread_id TEXT NOT NULL,
+          ordinal INTEGER NOT NULL,
+          status TEXT NOT NULL
+        );
+        CREATE TABLE orchestration_v2_projection_subagents (
+          subagent_id TEXT PRIMARY KEY,
+          thread_id TEXT NOT NULL,
+          run_id TEXT,
+          child_thread_id TEXT,
+          origin TEXT NOT NULL,
+          status TEXT NOT NULL,
+          completed_at TEXT,
+          updated_at TEXT NOT NULL
+        );
+      `);
+      const insertThread = db.prepare(
+        `INSERT INTO orchestration_v2_projection_threads (thread_id, project_id, deleted_at, payload_json) VALUES (?, ?, NULL, ?)`,
+      );
+      const insertRun = db.prepare(
+        `INSERT INTO orchestration_v2_projection_runs (run_id, thread_id, ordinal, status) VALUES (?, ?, 1, 'completed')`,
+      );
+      const insertSubagent = db.prepare(
+        `INSERT INTO orchestration_v2_projection_subagents (subagent_id, thread_id, run_id, child_thread_id, origin, status, completed_at, updated_at) VALUES (?, ?, ?, ?, 'provider_native', ?, ?, ?)`,
+      );
+      const depths = new Map<string, number>();
+      const addThread = (threadId: string, parentThreadId: string | null) => {
+        const depth = parentThreadId === null ? 0 : (depths.get(parentThreadId) ?? 0) + 1;
+        depths.set(threadId, depth);
+        insertThread.run(
+          threadId,
+          ProjectId.make("project-1"),
+          JSON.stringify({
+            worktreePath: fixture.checkout,
+            branch: "feature",
+            lineage: {
+              rootThreadId: familyOwnerId,
+              parentThreadId,
+              relationshipToParent: parentThreadId === null ? null : "subagent",
+              depth,
+              sideChat: false,
+            },
+          }),
+        );
+      };
+      const addRun = (runId: string, threadId: string) => insertRun.run(runId, threadId);
+      const addNativeSubagent = (input: {
+        subagentId: string;
+        parentThreadId: string;
+        parentRunId: string | null;
+        childThreadId: string;
+        status: string;
+      }) =>
+        insertSubagent.run(
+          input.subagentId,
+          input.parentThreadId,
+          input.parentRunId,
+          input.childThreadId,
+          input.status,
+          "2026-12-08T19:00:00.000Z",
+          "2026-12-08T19:00:00.000Z",
+        );
+      const setStatus = (subagentId: string, status: string, completedAt: string | null) =>
+        db
+          .prepare(
+            `UPDATE orchestration_v2_projection_subagents SET status = ?, completed_at = ? WHERE subagent_id = ?`,
+          )
+          .run(status, completedAt, subagentId);
+      const queue = () =>
+        queueWorktreeRelease({
+          stateDir: NodePath.join(fixture.root, "state"),
+          dbPath,
+          threadId: familyOwnerId,
+          runId: familyOwnerRunId,
+          worktreePath: fixture.checkout,
+          durableRef: "refs/heads/main",
+        });
+      addThread(familyOwnerId, null);
+      addRun(familyOwnerRunId, familyOwnerId);
+      return { db, addThread, addRun, addNativeSubagent, setStatus, queue };
+    }),
+    ({ db }) => Effect.sync(() => db.close()),
+  );
+
 it.live(
   "queues a checkout shared with finished provider-native subagents and holds running or unrecorded ones",
   () =>
     Effect.gen(function* () {
       const fixture = yield* sealedCheckout();
-      const { path, checkout, root } = fixture;
-      const dbPath = path.join(root, "statev2.sqlite");
-      const branch = "feature";
-      const projectId = ProjectId.make("project-1");
-      const ownerId = ThreadId.make("owner");
-      const ownerRunId = "run:owner:1";
-      const delegateId = ThreadId.make("delegate");
+      const family = yield* checkoutFamilyDatabase(fixture);
+      const delegateId = "delegate";
       const delegateRunId = "run:delegate:1";
-      const completedNativeId = ThreadId.make("thread:subagent:completed");
-      const idleNativeId = ThreadId.make("thread:subagent:idle");
-      const db = new NodeSqlite.DatabaseSync(dbPath);
-      try {
-        db.exec(`
-          CREATE TABLE orchestration_v2_projection_threads (
-            thread_id TEXT PRIMARY KEY,
-            project_id TEXT NOT NULL,
-            deleted_at TEXT,
-            payload_json TEXT NOT NULL
-          );
-          CREATE TABLE orchestration_v2_projection_runs (
-            run_id TEXT PRIMARY KEY,
-            thread_id TEXT NOT NULL,
-            ordinal INTEGER NOT NULL,
-            status TEXT NOT NULL
-          );
-          CREATE TABLE orchestration_v2_projection_subagents (
-            subagent_id TEXT PRIMARY KEY,
-            thread_id TEXT NOT NULL,
-            run_id TEXT,
-            child_thread_id TEXT,
-            origin TEXT NOT NULL,
-            status TEXT NOT NULL,
-            completed_at TEXT,
-            updated_at TEXT NOT NULL
-          );
-        `);
-        const insertThread = db.prepare(
-          `INSERT INTO orchestration_v2_projection_threads (thread_id, project_id, deleted_at, payload_json) VALUES (?, ?, NULL, ?)`,
-        );
-        const insertRun = db.prepare(
-          `INSERT INTO orchestration_v2_projection_runs (run_id, thread_id, ordinal, status) VALUES (?, ?, ?, ?)`,
-        );
-        const insertSubagent = db.prepare(
-          `INSERT INTO orchestration_v2_projection_subagents (subagent_id, thread_id, run_id, child_thread_id, origin, status, completed_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
-        );
-        const lineage = (
-          parentThreadId: string | null,
-          relationshipToParent: "subagent" | null,
-        ) => ({
-          rootThreadId: ownerId,
-          parentThreadId,
-          relationshipToParent,
-          depth: parentThreadId === null ? 0 : parentThreadId === ownerId ? 1 : 2,
-          sideChat: false,
-        });
-        insertThread.run(
-          ownerId,
-          projectId,
-          JSON.stringify({
-            worktreePath: checkout,
-            branch,
-            lineage: lineage(null, null),
-          }),
-        );
-        insertRun.run(ownerRunId, ownerId, 1, "completed");
-        insertThread.run(
-          delegateId,
-          projectId,
-          JSON.stringify({
-            worktreePath: checkout,
-            branch,
-            lineage: lineage(ownerId, "subagent"),
-          }),
-        );
-        insertRun.run(delegateRunId, delegateId, 1, "completed");
-        insertThread.run(
-          completedNativeId,
-          projectId,
-          JSON.stringify({
-            worktreePath: checkout,
-            branch,
-            lineage: lineage(ownerId, "subagent"),
-          }),
-        );
-        insertSubagent.run(
-          "subagent:completed",
-          ownerId,
-          ownerRunId,
-          completedNativeId,
-          "provider_native",
-          "completed",
-          "2026-12-08T19:00:00.000Z",
-          "2026-12-08T19:00:00.000Z",
-        );
-        insertThread.run(
-          idleNativeId,
-          projectId,
-          JSON.stringify({
-            worktreePath: checkout,
-            branch,
-            lineage: lineage(delegateId, "subagent"),
-          }),
-        );
-        insertSubagent.run(
-          "subagent:idle",
-          delegateId,
-          delegateRunId,
-          idleNativeId,
-          "provider_native",
-          "idle",
-          "2026-12-08T19:05:00.000Z",
-          "2026-12-08T19:05:00.000Z",
-        );
+      const completedNativeId = "thread:subagent:completed";
+      const idleNativeId = "thread:subagent:idle";
+      family.addThread(delegateId, familyOwnerId);
+      family.addRun(delegateRunId, delegateId);
+      family.addThread(completedNativeId, familyOwnerId);
+      family.addNativeSubagent({
+        subagentId: "subagent:completed",
+        parentThreadId: familyOwnerId,
+        parentRunId: familyOwnerRunId,
+        childThreadId: completedNativeId,
+        status: "completed",
+      });
+      family.addThread(idleNativeId, delegateId);
+      family.addNativeSubagent({
+        subagentId: "subagent:idle",
+        parentThreadId: delegateId,
+        parentRunId: delegateRunId,
+        childThreadId: idleNativeId,
+        status: "idle",
+      });
 
-        const queue = () =>
-          queueWorktreeRelease({
-            stateDir: path.join(root, "state"),
-            dbPath,
-            threadId: ownerId,
-            runId: ownerRunId,
-            worktreePath: checkout,
-            durableRef: "refs/heads/main",
-          });
+      const store = yield* WorktreeOwnershipStore;
+      yield* family.queue();
+      const request = yield* readQueuedRequest(fixture.checkout);
+      expect(request.family).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({ threadId: completedNativeId, runId: familyOwnerRunId }),
+          expect.objectContaining({ threadId: idleNativeId, runId: delegateRunId }),
+        ]),
+      );
 
-        const store = yield* WorktreeOwnershipStore;
-        yield* queue();
-        const request = yield* readQueuedRequest(checkout);
-        expect(request.family).toEqual(
-          expect.arrayContaining([
-            expect.objectContaining({
-              threadId: completedNativeId,
-              runId: ownerRunId,
-            }),
-            expect.objectContaining({
-              threadId: idleNativeId,
-              runId: delegateRunId,
-            }),
-          ]),
-        );
+      yield* store.withdrawRelease({ worktreePath: fixture.checkout });
+      family.setStatus("subagent:completed", "running", null);
+      expect(failureText(yield* Effect.flip(family.queue()))).toContain("no run to release");
 
-        yield* store.withdrawRelease({ worktreePath: checkout });
-        db.prepare(
-          `UPDATE orchestration_v2_projection_subagents SET status = 'running', completed_at = NULL WHERE subagent_id = ?`,
-        ).run("subagent:completed");
-        expect(failureText(yield* Effect.flip(queue()))).toContain("no run to release");
+      family.setStatus("subagent:completed", "idle", null);
+      expect(failureText(yield* Effect.flip(family.queue()))).toContain("no run to release");
 
-        db.prepare(
-          `UPDATE orchestration_v2_projection_subagents SET status = 'idle', completed_at = NULL WHERE subagent_id = ?`,
-        ).run("subagent:completed");
-        expect(failureText(yield* Effect.flip(queue()))).toContain("no run to release");
+      family.db
+        .prepare(`DELETE FROM orchestration_v2_projection_subagents WHERE subagent_id = ?`)
+        .run("subagent:completed");
+      expect(failureText(yield* Effect.flip(family.queue()))).toContain("no run to release");
+    }).pipe(Effect.provide(layerWorktreeReleaseTest), Effect.scoped),
+);
 
-        db.prepare(`DELETE FROM orchestration_v2_projection_subagents WHERE subagent_id = ?`).run(
-          "subagent:completed",
-        );
-        expect(failureText(yield* Effect.flip(queue()))).toContain("no run to release");
-      } finally {
-        db.close();
+it.live(
+  "queues a checkout shared with finished nested provider-native subagents under their ancestor's run and holds unfinished or unrecorded ones",
+  () =>
+    Effect.gen(function* () {
+      const fixture = yield* sealedCheckout();
+      const family = yield* checkoutFamilyDatabase(fixture);
+      const workflowId = "thread:subagent:workflow";
+      const criticId = "thread:subagent:critic";
+      family.addThread(workflowId, familyOwnerId);
+      family.addNativeSubagent({
+        subagentId: "subagent:workflow",
+        parentThreadId: familyOwnerId,
+        parentRunId: familyOwnerRunId,
+        childThreadId: workflowId,
+        status: "completed",
+      });
+      family.addThread(criticId, workflowId);
+      family.addNativeSubagent({
+        subagentId: "subagent:critic",
+        parentThreadId: workflowId,
+        parentRunId: null,
+        childThreadId: criticId,
+        status: "completed",
+      });
+
+      const store = yield* WorktreeOwnershipStore;
+      yield* family.queue();
+      const request = yield* readQueuedRequest(fixture.checkout);
+      expect(request.family).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({ threadId: workflowId, runId: familyOwnerRunId }),
+          expect.objectContaining({ threadId: criticId, runId: familyOwnerRunId }),
+        ]),
+      );
+
+      yield* store.withdrawRelease({ worktreePath: fixture.checkout });
+      family.setStatus("subagent:critic", "running", null);
+      expect(failureText(yield* Effect.flip(family.queue()))).toContain("no run to release");
+
+      family.setStatus("subagent:critic", "completed", "2026-12-08T19:00:00.000Z");
+      family.setStatus("subagent:workflow", "running", null);
+      expect(failureText(yield* Effect.flip(family.queue()))).toContain("no run to release");
+
+      family.setStatus("subagent:workflow", "completed", "2026-12-08T19:00:00.000Z");
+      family.addRun("run:workflow:1", workflowId);
+      expect(failureText(yield* Effect.flip(family.queue()))).toContain("no run to release");
+    }).pipe(Effect.provide(layerWorktreeReleaseTest), Effect.scoped),
+);
+
+it.live("holds a checkout whose runless provider-native subagents name each other as parents", () =>
+  Effect.gen(function* () {
+    const fixture = yield* sealedCheckout();
+    const family = yield* checkoutFamilyDatabase(fixture);
+    family.addThread("thread:subagent:a", "thread:subagent:b");
+    family.addThread("thread:subagent:b", "thread:subagent:a");
+    family.addNativeSubagent({
+      subagentId: "subagent:a",
+      parentThreadId: "thread:subagent:b",
+      parentRunId: null,
+      childThreadId: "thread:subagent:a",
+      status: "completed",
+    });
+    family.addNativeSubagent({
+      subagentId: "subagent:b",
+      parentThreadId: "thread:subagent:a",
+      parentRunId: null,
+      childThreadId: "thread:subagent:b",
+      status: "completed",
+    });
+
+    expect(failureText(yield* Effect.flip(family.queue()))).toContain("no run to release");
+  }).pipe(Effect.provide(layerWorktreeReleaseTest), Effect.scoped),
+);
+
+it.live.each([
+  "commit with rerere enabled",
+  "clean merge",
+  "conflicted merge with rerere enabled",
+  "conflicted merge with commit.verbose=true",
+  "clean rebase with rerere enabled",
+  "conflicted rebase resolved with rebase --continue",
+  "conflicted rebase with commit.verbose=true",
+  "conflicted rebase with commit.cleanup=scissors",
+  "multi-commit conflicted rebase ending with a clean pick",
+] as const)("releases a worktree after Git leaves admin metadata from %s", (scenario) =>
+  Effect.gen(function* () {
+    const fixture = yield* sealedCheckout();
+    const { fs, path, project, checkout, admin } = fixture;
+    const driver = yield* GitVcsDriver.GitVcsDriver;
+    const runGit = (
+      cwd: string,
+      args: readonly string[],
+      options?: { readonly allowNonZeroExit?: boolean },
+    ) =>
+      driver.execute({
+        operation: "test.worktreeRelease.gitMetadata",
+        cwd,
+        args: [
+          "-c",
+          "user.name=Test",
+          "-c",
+          "user.email=test@example.invalid",
+          "-c",
+          "core.editor=true",
+          "-c",
+          "commit.verbose=false",
+          "-c",
+          "commit.cleanup=default",
+          ...args,
+        ],
+        env: { GIT_EDITOR: "true", LC_ALL: "C", LANGUAGE: "C" },
+        ...(options?.allowNonZeroExit ? { allowNonZeroExit: true } : {}),
+      });
+    const commitFile = (
+      cwd: string,
+      fileName: string,
+      contents: string,
+      message: string,
+      extraConfig: readonly string[] = [],
+    ) =>
+      Effect.gen(function* () {
+        yield* fs.writeFileString(path.join(cwd, fileName), contents);
+        yield* runGit(cwd, ["add", fileName]);
+        yield* runGit(cwd, [...extraConfig, "commit", "-m", message]);
+      });
+
+    let alsoDurable: readonly string[] | undefined;
+
+    if (scenario === "commit with rerere enabled") {
+      yield* commitFile(checkout, "work.txt", "rerere work\n", "rerere commit", [
+        "-c",
+        "rerere.enabled=true",
+      ]);
+      const mergeRr = path.join(admin, "MERGE_RR");
+      expect(yield* fs.exists(mergeRr)).toBe(true);
+      expect((yield* fs.stat(mergeRr)).size).toBe(0n);
+    } else if (scenario === "clean merge") {
+      yield* commitFile(project, "main.txt", "main change\n", "main change");
+      yield* commitFile(checkout, "feature.txt", "feature change\n", "feature change");
+      yield* runGit(checkout, ["merge", "--no-edit", "main"]);
+      expect(yield* fs.readFileString(path.join(admin, "COMMIT_EDITMSG"))).toBe("feature change\n");
+    } else if (
+      scenario === "conflicted merge with rerere enabled" ||
+      scenario === "conflicted merge with commit.verbose=true"
+    ) {
+      const verbose = scenario === "conflicted merge with commit.verbose=true";
+      yield* commitFile(project, "shared.txt", "main version\n", "main shared");
+      yield* commitFile(checkout, "shared.txt", "feature version\n", "feature shared");
+      const conflict = yield* runGit(checkout, ["-c", "rerere.enabled=true", "merge", "main"], {
+        allowNonZeroExit: true,
+      });
+      expect(conflict.exitCode).not.toBe(0);
+      expect(yield* fs.exists(path.join(admin, "MERGE_HEAD"))).toBe(true);
+      expect((yield* fs.stat(path.join(admin, "MERGE_RR"))).size).toBeGreaterThan(0n);
+      yield* fs.writeFileString(path.join(checkout, "shared.txt"), "resolved merge\n");
+      yield* runGit(checkout, ["add", "shared.txt"]);
+      yield* runGit(checkout, [
+        "-c",
+        "rerere.enabled=true",
+        ...(verbose ? ["-c", "commit.verbose=true"] : []),
+        "merge",
+        "--continue",
+      ]);
+      const mergeRr = path.join(admin, "MERGE_RR");
+      expect(yield* fs.exists(mergeRr)).toBe(true);
+      expect((yield* fs.stat(mergeRr)).size).toBe(0n);
+      const editMsg = yield* fs.readFileString(path.join(admin, "COMMIT_EDITMSG"));
+      expect(editMsg).toContain("will be ignored, and an empty message aborts the commit.");
+      if (verbose) {
+        expect(editMsg).toContain("------------------------ >8 ------------------------");
+        expect(editMsg).toContain("diff --git ");
       }
+    } else if (scenario === "clean rebase with rerere enabled") {
+      yield* commitFile(project, "main.txt", "main change\n", "main change");
+      yield* commitFile(checkout, "feature.txt", "feature change\n", "feature change", [
+        "-c",
+        "rerere.enabled=true",
+      ]);
+      const preRebase = (yield* runGit(checkout, ["rev-parse", "HEAD"])).stdout.trim();
+      yield* runGit(checkout, ["-c", "rerere.enabled=true", "rebase", "main"]);
+      expect(yield* fs.exists(path.join(admin, "AUTO_MERGE"))).toBe(true);
+      const mergeRr = path.join(admin, "MERGE_RR");
+      expect(yield* fs.exists(mergeRr)).toBe(true);
+      expect((yield* fs.stat(mergeRr)).size).toBe(0n);
+      const archive = "refs/archive/worktree-drafts/clean-rebase";
+      yield* runGit(project, ["update-ref", archive, preRebase]);
+      alsoDurable = [archive];
+    } else if (
+      scenario === "conflicted rebase resolved with rebase --continue" ||
+      scenario === "conflicted rebase with commit.verbose=true" ||
+      scenario === "conflicted rebase with commit.cleanup=scissors"
+    ) {
+      const verbose = scenario === "conflicted rebase with commit.verbose=true";
+      const scissors = scenario === "conflicted rebase with commit.cleanup=scissors";
+      yield* commitFile(project, "shared.txt", "main version\n", "main shared");
+      yield* commitFile(
+        checkout,
+        "shared.txt",
+        "feature version\n",
+        scissors ? "feature shared\n\n#keep-in-scissors" : "feature shared",
+        ["-c", "rerere.enabled=true"],
+      );
+      const preRebase = (yield* runGit(checkout, ["rev-parse", "HEAD"])).stdout.trim();
+      const conflict = yield* runGit(checkout, ["-c", "rerere.enabled=true", "rebase", "main"], {
+        allowNonZeroExit: true,
+      });
+      expect(conflict.exitCode).not.toBe(0);
+      expect(yield* fs.exists(path.join(admin, "rebase-merge"))).toBe(true);
+      expect((yield* fs.stat(path.join(admin, "MERGE_RR"))).size).toBeGreaterThan(0n);
+      yield* fs.writeFileString(path.join(checkout, "shared.txt"), "resolved rebase\n");
+      yield* runGit(checkout, ["add", "shared.txt"]);
+      yield* runGit(checkout, [
+        "-c",
+        "rerere.enabled=true",
+        ...(verbose ? ["-c", "commit.verbose=true"] : []),
+        ...(scissors ? ["-c", "commit.cleanup=scissors"] : []),
+        "rebase",
+        "--continue",
+      ]);
+      const mergeRr = path.join(admin, "MERGE_RR");
+      expect(yield* fs.exists(mergeRr)).toBe(true);
+      expect((yield* fs.stat(mergeRr)).size).toBe(0n);
+      expect(yield* fs.exists(path.join(admin, "REBASE_HEAD"))).toBe(true);
+      const editMsg = yield* fs.readFileString(path.join(admin, "COMMIT_EDITMSG"));
+      if (scissors) {
+        expect(editMsg).toContain("------------------------ >8 ------------------------");
+        expect(editMsg).not.toContain("will be ignored, and an empty message aborts the commit.");
+      } else {
+        expect(editMsg).toContain("will be ignored, and an empty message aborts the commit.");
+      }
+      if (verbose) {
+        expect(editMsg).toContain("------------------------ >8 ------------------------");
+        expect(editMsg).toContain("diff --git ");
+      }
+      const archive = "refs/archive/worktree-drafts/conflicted-rebase";
+      yield* runGit(project, ["update-ref", archive, preRebase]);
+      alsoDurable = [archive];
+    } else {
+      yield* commitFile(project, "shared.txt", "main version\n", "main shared");
+      yield* commitFile(checkout, "shared.txt", "feature version\n", "first conflicted commit", [
+        "-c",
+        "rerere.enabled=true",
+      ]);
+      yield* commitFile(checkout, "second.txt", "second file\n", "second clean commit", [
+        "-c",
+        "rerere.enabled=true",
+      ]);
+      const preRebase = (yield* runGit(checkout, ["rev-parse", "HEAD"])).stdout.trim();
+      const conflict = yield* runGit(checkout, ["-c", "rerere.enabled=true", "rebase", "main"], {
+        allowNonZeroExit: true,
+      });
+      expect(conflict.exitCode).not.toBe(0);
+      yield* fs.writeFileString(path.join(checkout, "shared.txt"), "resolved multi rebase\n");
+      yield* runGit(checkout, ["add", "shared.txt"]);
+      yield* runGit(checkout, ["-c", "rerere.enabled=true", "rebase", "--continue"]);
+      expect(yield* fs.exists(path.join(admin, "AUTO_MERGE"))).toBe(true);
+      const mergeRr = path.join(admin, "MERGE_RR");
+      expect(yield* fs.exists(mergeRr)).toBe(true);
+      expect((yield* fs.stat(mergeRr)).size).toBe(0n);
+      expect(yield* fs.readFileString(path.join(admin, "COMMIT_EDITMSG"))).toContain(
+        "first conflicted commit",
+      );
+      const archive = "refs/archive/worktree-drafts/multi-rebase";
+      yield* runGit(project, ["update-ref", archive, preRebase]);
+      alsoDurable = [archive];
+    }
+
+    yield* runGit(project, ["merge", "--ff-only", "feature"]);
+    yield* queueRelease(fixture, "finished", alsoDurable ? { alsoDurable } : undefined);
+    const request = yield* readQueuedRequest(checkout);
+    expect(yield* releaseHold(request, project)).toBeNull();
+  }).pipe(Effect.provide(layerWorktreeReleaseTest), Effect.scoped),
+);
+
+it.live(
+  "holds active merge/rebase metadata, non-empty MERGE_RR, invalid REBASE_HEAD, and unpreserved comment drafts",
+  () =>
+    Effect.gen(function* () {
+      const fixture = yield* sealedCheckout();
+      const { fs, path, project, checkout, admin, head, git } = fixture;
+      yield* queueRelease(fixture);
+      const request = yield* readQueuedRequest(checkout);
+      expect(yield* releaseHold(request, project)).toBeNull();
+
+      const mergeRr = path.join(admin, "MERGE_RR");
+      yield* fs.writeFileString(mergeRr, `${"a".repeat(40)}\tshared.txt\0`);
+      expect(yield* releaseHold(request, project)).toBe(
+        "worktree metadata MERGE_RR requires its owner",
+      );
+      yield* fs.remove(mergeRr);
+
+      yield* fs.makeDirectory(mergeRr);
+      expect(yield* releaseHold(request, project)).toBe(
+        "worktree metadata MERGE_RR requires its owner",
+      );
+      yield* fs.remove(mergeRr, { recursive: true });
+
+      for (const fileName of ["MERGE_HEAD", "MERGE_MSG", "MERGE_MODE"] as const) {
+        const marker = path.join(admin, fileName);
+        yield* fs.writeFileString(marker, fileName === "MERGE_HEAD" ? `${head}\n` : "");
+        expect(yield* releaseHold(request, project)).toBe(
+          `worktree metadata ${fileName} requires its owner`,
+        );
+        yield* fs.remove(marker);
+      }
+
+      for (const dirName of ["rebase-merge", "rebase-apply"] as const) {
+        const dir = path.join(admin, dirName);
+        yield* fs.makeDirectory(dir);
+        expect(yield* releaseHold(request, project)).toBe(
+          `worktree metadata ${dirName} requires its owner`,
+        );
+        yield* fs.remove(dir, { recursive: true });
+      }
+
+      const rebaseHead = path.join(admin, "REBASE_HEAD");
+      const tree = yield* git(checkout, "rev-parse", "HEAD^{tree}");
+      for (const badContent of [
+        `${tree}\n`,
+        head,
+        "ref: refs/heads/main\n",
+        `${"0".repeat(40)}\n`,
+      ]) {
+        yield* fs.writeFileString(rebaseHead, badContent);
+        expect(yield* releaseHold(request, project)).toBe(
+          "worktree history could not be inspected",
+        );
+      }
+      yield* fs.writeFileString(rebaseHead, `${head}\n`);
+      expect(yield* releaseHold(request, project)).toBeNull();
+      yield* fs.remove(rebaseHead);
+
+      // An unpreserved commit named only by REBASE_HEAD still holds release.
+      const unpreserved = yield* git(
+        checkout,
+        "-c",
+        "user.name=Test",
+        "-c",
+        "user.email=test@example.invalid",
+        "commit-tree",
+        tree,
+        "-m",
+        "unpreserved rebase tip",
+      );
+      yield* fs.writeFileString(rebaseHead, `${unpreserved}\n`);
+      expect(yield* releaseHold(request, project)).toBe(
+        "worktree has commits outside the durable ref",
+      );
+      yield* fs.remove(rebaseHead);
+
+      // A comment-line or bare scissors-line draft without Git's template advice must stay held.
+      const editMessage = path.join(admin, "COMMIT_EDITMSG");
+      yield* fs.writeFileString(editMessage, "base\n\n#1234 unpreserved note\n");
+      expect(yield* releaseHold(request, project)).toBe(
+        "worktree contains an unpreserved commit message",
+      );
+      yield* fs.writeFileString(
+        editMessage,
+        "base\n\n# ------------------------ >8 ------------------------\nunpreserved note\n",
+      );
+      expect(yield* releaseHold(request, project)).toBe(
+        "worktree contains an unpreserved commit message",
+      );
+
+      // Invalid UTF-8 bytes in COMMIT_EDITMSG stay held.
+      yield* fs.writeFile(editMessage, new Uint8Array([0x62, 0x61, 0x73, 0x65, 0xff, 0x0a]));
+      expect(yield* releaseHold(request, project)).toBe(
+        "worktree contains an unpreserved commit message",
+      );
+
+      // Oversized COMMIT_EDITMSG holds with the inspection limit reason.
+      yield* fs.writeFile(editMessage, new Uint8Array(4 * 1024 * 1024 + 1));
+      expect(yield* releaseHold(request, project)).toBe(
+        "worktree metadata exceeds inspection limit",
+      );
+
+      // core.commentChar/commentString=auto makes the commit-time comment prefix unknowable.
+      yield* git(project, "config", "--local", "core.commentString", "#");
+      yield* git(project, "config", "--local", "core.commentChar", "#");
+      yield* fs.writeFileString(
+        editMessage,
+        "base\n\n# Please enter the commit message for your changes. Lines starting\n# with '#' will be ignored, and an empty message aborts the commit.\n",
+      );
+      expect(yield* releaseHold(request, project)).toBeNull();
+      yield* git(project, "config", "--local", "core.commentString", "auto");
+      yield* git(project, "config", "--local", "core.commentChar", "auto");
+      expect(yield* releaseHold(request, project)).toBe(
+        "worktree contains an unpreserved commit message",
+      );
+      yield* git(project, "config", "--local", "--unset", "core.commentChar");
+      yield* git(project, "config", "--local", "--unset", "core.commentString");
+      yield* fs.remove(editMessage);
+      expect(yield* releaseHold(request, project)).toBeNull();
+    }).pipe(Effect.provide(layerWorktreeReleaseTest), Effect.scoped),
+);
+
+it.live.skipIf(isWindowsHost)(
+  "holds symlinked MERGE_RR, REBASE_HEAD, and COMMIT_EDITMSG metadata files",
+  () =>
+    Effect.gen(function* () {
+      const fixture = yield* sealedCheckout();
+      const { fs, path, root, project, checkout, admin, head } = fixture;
+      yield* queueRelease(fixture);
+      const request = yield* readQueuedRequest(checkout);
+
+      const emptyTarget = path.join(root, "empty-target");
+      yield* fs.writeFileString(emptyTarget, "");
+      const mergeRr = path.join(admin, "MERGE_RR");
+      yield* fs.symlink(emptyTarget, mergeRr);
+      expect(yield* releaseHold(request, project)).toBe(
+        "worktree metadata MERGE_RR requires its owner",
+      );
+      yield* fs.remove(mergeRr);
+
+      const oidTarget = path.join(root, "oid-target");
+      yield* fs.writeFileString(oidTarget, `${head}\n`);
+      const rebaseHead = path.join(admin, "REBASE_HEAD");
+      yield* fs.symlink(oidTarget, rebaseHead);
+      expect(yield* releaseHold(request, project)).toBe(
+        "worktree metadata REBASE_HEAD requires its owner",
+      );
+      yield* fs.remove(rebaseHead);
+
+      const msgTarget = path.join(root, "msg-target");
+      yield* fs.writeFileString(msgTarget, "base\n");
+      const editMessage = path.join(admin, "COMMIT_EDITMSG");
+      yield* fs.symlink(msgTarget, editMessage);
+      expect(yield* releaseHold(request, project)).toBe(
+        "worktree metadata COMMIT_EDITMSG requires its owner",
+      );
+      yield* fs.remove(editMessage);
+      expect(yield* releaseHold(request, project)).toBeNull();
+    }).pipe(Effect.provide(layerWorktreeReleaseTest), Effect.scoped),
+);
+
+it.live.skipIf(isWindowsHost || process.geteuid?.() === 0)(
+  "surfaces the I/O error cause when a worktree metadata file cannot be read",
+  () =>
+    Effect.gen(function* () {
+      const fixture = yield* sealedCheckout();
+      const { fs, path, project, checkout, admin } = fixture;
+      yield* queueRelease(fixture);
+      const request = yield* readQueuedRequest(checkout);
+      const editMessage = path.join(admin, "COMMIT_EDITMSG");
+      yield* fs.writeFileString(editMessage, "base\n");
+      yield* fs.chmod(editMessage, 0o000);
+      yield* Effect.ensuring(
+        Effect.gen(function* () {
+          const hold = yield* releaseHold(request, project);
+          expect(hold).toMatch(/^worktree metadata COMMIT_EDITMSG requires its owner \(.*EACCES/);
+        }),
+        fs.chmod(editMessage, 0o600).pipe(Effect.ignore),
+      );
     }).pipe(Effect.provide(layerWorktreeReleaseTest), Effect.scoped),
 );

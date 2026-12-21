@@ -18,6 +18,7 @@ import { McpServer, Tool, Toolkit } from "effect/ai";
 import { HttpClient, HttpClientError, HttpClientResponse } from "effect/http";
 import * as TestClock from "effect/testing/TestClock";
 import packageJson from "../../package.json" with { type: "json" };
+import { EVENT_STREAM_HEARTBEAT_INTERVAL } from "../eventStreamResponse.ts";
 import * as McpHttpServer from "../mcp/McpHttpServer.ts";
 import * as McpInvocationContext from "../mcp/McpInvocationContext.ts";
 import * as McpToolAccess from "../mcp/McpToolAccess.ts";
@@ -287,10 +288,14 @@ const refusal = new OrchestratorMcpFailure({
   gateFailure: "machine_full",
 });
 
+const senderResult = Schema.Struct({
+  senderThread: Schema.NullOr(OrchestrationV2LinkedSender),
+  receipt: Schema.NullOr(Schema.String),
+});
 const senderToolkit = Toolkit.make(
   Tool.make("sender", {
     description: "Returns the thread this request is made for.",
-    success: Schema.Struct({ senderThread: Schema.NullOr(OrchestrationV2LinkedSender) }),
+    success: senderResult,
     failure: OrchestratorMcpFailure,
     dependencies: [
       McpInvocationContext.McpInvocationContext,
@@ -305,7 +310,10 @@ it.effect("tells the peer which thread a call is made for", () =>
       const handlers = McpToolAccess.toLayer(senderToolkit, {
         sender: McpToolAccess.reads(() =>
           McpInvocationContext.McpInvocationContext.pipe(
-            Effect.map((scope) => ({ senderThread: scope.client?.senderThread ?? null })),
+            Effect.map((scope) => ({
+              senderThread: scope.client?.senderThread ?? null,
+              receipt: scope.client?.delegateReceipt ?? null,
+            })),
           ),
         ),
       });
@@ -323,17 +331,25 @@ it.effect("tells the peer which thread a call is made for", () =>
         threadId: ThreadId.make("import:claude/orc lead"),
         title: "orc lead / opus → fable",
       };
-      const call = (input: { readonly sender?: typeof sender }) =>
+      const call = (input: {
+        readonly sender?: typeof sender;
+        readonly delegateReceipt?: string;
+      }) =>
         client.call({
           environmentId: box.environmentId,
           tool: "sender",
           arguments: {},
           limits: { runtimeMode: "full-access", interactionMode: "default" },
           ...input,
-          success: Schema.Struct({ senderThread: Schema.NullOr(OrchestrationV2LinkedSender) }),
+          success: senderResult,
         });
-      expect(yield* call({ sender })).toEqual({ senderThread: sender });
-      expect(yield* call({})).toEqual({ senderThread: null });
+      expect(yield* call({ sender })).toEqual({ senderThread: sender, receipt: null });
+      expect(yield* call({})).toEqual({ senderThread: null, receipt: null });
+      const receipt = "a".repeat(64);
+      expect((yield* call({ sender, delegateReceipt: receipt })).receipt).toBe(receipt);
+      expect((yield* call({ delegateReceipt: receipt })).receipt).toBeNull();
+      expect((yield* call({ sender, delegateReceipt: "malformed" })).receipt).toBeNull();
+      expect((yield* call({ sender })).receipt).toBeNull();
       // A long title is cut to whole characters rather than breaking the call.
       const long = yield* call({ sender: { ...sender, title: "🧵".repeat(5000) } });
       expect(long.senderThread?.title).toBe("🧵".repeat(200));
@@ -387,6 +403,51 @@ it.effect("times out a peer that accepts a request and records the transport fai
       expect(Option.getOrThrow(yield* links.get(box.environmentId)).lastError).toBe(
         "The linked environment stopped answering.",
       );
+    }),
+  ).pipe(Effect.provide(NodeHttpServer.layerTest)),
+);
+
+it.effect("finishes a call that runs past the relay's idle limit", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const entered = yield* Deferred.make<void>();
+      const release = yield* Deferred.make<void>();
+      const handlers = McpToolAccess.toLayer(toolkit, {
+        refuse: McpToolAccess.reads(() => Effect.fail(refusal)),
+        probe: McpToolAccess.reads(() => Effect.succeed({ modes: "probe" })),
+        hold: McpToolAccess.reads(() =>
+          Deferred.succeed(entered, undefined).pipe(
+            Effect.andThen(Deferred.await(release)),
+            Effect.as({ modes: "held" }),
+          ),
+        ),
+      });
+      const box = descriptorOf("environment-box", "Box");
+      const b = yield* servePeer(box, McpHttpServer.toolkitRegistration(toolkit, handlers));
+      const context = yield* Layer.build(
+        layerLinkingEnvironment(descriptorOf("environment-a", "A")),
+      );
+      const links = Context.get(context, PeerLinks.PeerLinks);
+      const client = Context.get(context, PeerMcpClient.PeerMcpClient);
+      yield* linkTo(links, b);
+      yield* Ref.set(b.relayIdleLimit, Duration.seconds(100));
+      const held = yield* client
+        .call({
+          environmentId: box.environmentId,
+          tool: "hold",
+          arguments: {},
+          limits: PeerMcpClient.READ_ONLY_PEER_LIMITS,
+          success: Result,
+          deadline: Duration.minutes(5),
+        })
+        .pipe(Effect.forkScoped);
+      yield* Deferred.await(entered);
+      // Three minutes of work: past the relay's idle limit, inside the call's own budget.
+      for (let beat = 0; beat < 9; beat++) {
+        yield* TestClock.adjust(EVENT_STREAM_HEARTBEAT_INTERVAL);
+      }
+      yield* Deferred.succeed(release, undefined);
+      expect(yield* Fiber.join(held)).toEqual({ modes: "held" });
     }),
   ).pipe(Effect.provide(NodeHttpServer.layerTest)),
 );
@@ -650,6 +711,17 @@ it.effect("refuses arguments the peer's version does not take, listing its tools
       });
       expect(yield* configure({ snooze: true, includePrompt: true }, ["includePrompt"])).toEqual({
         modes: '{"snooze":true}',
+      });
+      // Only a whole top-level argument can be left out, so a nested one still refuses.
+      const nestedIgnorable = yield* Effect.flip(
+        configure({ workspace: { type: "root", startFromOrigin: true } }, [
+          "workspace.startFromOrigin",
+        ]),
+      );
+      expect(nestedIgnorable).toMatchObject({
+        code: "invalid_request",
+        message:
+          "Box runs T3.CodeShip 0.0.0-test, whose configure does not take workspace.startFromOrigin. Update T3.CodeShip on Box to use it, or leave it out.",
       });
     }),
   ).pipe(Effect.provide(NodeHttpServer.layerTest)),

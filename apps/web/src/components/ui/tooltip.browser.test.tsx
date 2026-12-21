@@ -342,3 +342,49 @@ it("closes a nested tooltip when exiting both nested and enclosing triggers dire
   await userEvent.hover(screen.getByRole("button", { name: "Outside" }));
   await expect.element(page.getByText("Settle thread")).not.toBeInTheDocument();
 });
+
+it("keeps a nested focusable trigger's own tooltip instead of overwriting it with the parent row's", async () => {
+  await using screen = await render(
+    <SharedTooltipProvider>
+      <SharedTooltipTrigger
+        label="Thread details"
+        side="right"
+        render={
+          <div role="button" tabIndex={0} className="flex w-60 items-center justify-between p-2" />
+        }
+      >
+        <span>Thread title</span>
+        <SharedTooltipTrigger label="Settle thread" render={<button type="button" />}>
+          Settle
+        </SharedTooltipTrigger>
+      </SharedTooltipTrigger>
+    </SharedTooltipProvider>,
+  );
+
+  await userEvent.keyboard("{Tab}");
+  await expect.element(page.getByText("Thread details")).toBeVisible();
+
+  await userEvent.keyboard("{Tab}");
+  await expect.element(screen.getByRole("button", { name: "Settle" })).toHaveFocus();
+  await expect.element(page.getByText("Settle thread")).toBeVisible();
+  expect(page.getByText("Thread details").query()).toBeNull();
+});
+
+it("dismisses a keyboard-focused shared tooltip on Escape while keeping focus on the trigger", async () => {
+  await using screen = await render(
+    <SharedTooltipProvider>
+      <SharedTooltipTrigger label="Overflow markers" render={<div role="button" tabIndex={0} />}>
+        Thread row
+      </SharedTooltipTrigger>
+    </SharedTooltipProvider>,
+  );
+
+  await userEvent.keyboard("{Tab}");
+  const row = screen.getByRole("button", { name: "Thread row" });
+  await expect.element(row).toHaveFocus();
+  await expect.element(page.getByText("Overflow markers")).toBeVisible();
+
+  await userEvent.keyboard("{Escape}");
+  await expect.element(page.getByText("Overflow markers")).not.toBeInTheDocument();
+  await expect.element(row).toHaveFocus();
+});

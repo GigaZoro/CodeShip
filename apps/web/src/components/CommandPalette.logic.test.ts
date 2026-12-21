@@ -16,6 +16,11 @@ import {
   resolveAddProjectEntry,
   createCommandPaletteSearchState,
   reduceCommandPaletteSearchState,
+  paletteItemCommandId,
+  palettePickCommandId,
+  type CommandPaletteActionItem,
+  type CommandPaletteItem,
+  type CommandPaletteSubmenuItem,
   type CommandPaletteUiState,
 } from "./CommandPalette.logic";
 
@@ -1030,5 +1035,198 @@ describe("newThreadNoProjectIndex", () => {
   it("keeps a pinned or current scratch project in its own place", () => {
     expect(newThreadNoProjectIndex([entry(false, true, true), entry()])).toBe(0);
     expect(newThreadNoProjectIndex([entry(true), entry(true, false, true), entry()])).toBe(1);
+  });
+});
+
+describe("paletteItemCommandId", () => {
+  const row = (fields: Partial<CommandPaletteItem>): CommandPaletteItem => ({
+    kind: "action",
+    value: "",
+    searchTerms: [],
+    title: "",
+    icon: null,
+    ...fields,
+  });
+
+  it("counts a row by its command, or by its action's kind without the ids after it", () => {
+    expect([
+      paletteItemCommandId(row({ value: "action:x", shortcutCommand: "sidebar.toggle" })),
+      paletteItemCommandId(row({ value: "action:new-thread" })),
+      paletteItemCommandId(row({ value: "action:ask-agent:review-my-diff" })),
+    ]).toEqual(["sidebar.toggle", "action:new-thread", "action:ask-agent"]);
+  });
+
+  it("counts nothing for a row that picks a thread, a project or a file", () => {
+    const thread = { environmentId: EnvironmentId.make("env"), threadId: ThreadId.make("t") };
+    expect([
+      paletteItemCommandId(row({ value: "thread:t", threadRef: thread })),
+      paletteItemCommandId(row({ value: "action:jump", shortcutCommand: "thread.jump.1" })),
+      paletteItemCommandId(row({ value: "project:secret-project" })),
+    ]).toEqual([null, null, null]);
+  });
+
+  it("counts every choice a command lists as that command, and other choices as their kind", () => {
+    expect([
+      paletteItemCommandId(
+        row({
+          value: "action:thread-snooze:1h",
+          shortcutCommand: "thread.snooze",
+          choiceOf: "thread.snooze",
+        }),
+      ),
+      paletteItemCommandId(
+        row({ value: "action:thread-snooze:custom", choiceOf: "thread.snooze" }),
+      ),
+      paletteItemCommandId(
+        row({ value: "action:thread-preference:color:red", choiceOf: "thread.color" }),
+      ),
+      paletteItemCommandId(
+        row({ value: "action:workspace-focus:-1", shortcutCommand: "workspace.focusPrevious" }),
+      ),
+      paletteItemCommandId(row({ value: "thread-action:tag:add:client-secret" })),
+      paletteItemCommandId(row({ value: "thread-action:pin", shortcutCommand: "thread.pin" })),
+    ]).toEqual([
+      "thread.snooze",
+      "thread.snooze",
+      "thread.color",
+      "workspace.focusPrevious",
+      "thread-action:tag",
+      "thread.pin",
+    ]);
+  });
+});
+
+describe("palettePickCommandId", () => {
+  const action = (value: string, fields: Partial<CommandPaletteActionItem> = {}) =>
+    ({
+      kind: "action",
+      value,
+      searchTerms: [],
+      title: value,
+      icon: null,
+      run: async () => undefined,
+      ...fields,
+    }) satisfies CommandPaletteActionItem;
+  const snoozeChoices = [
+    action("thread-action:snooze:1h", { choiceOf: "thread.snooze" }),
+    action("thread-action:snooze:tomorrow", { choiceOf: "thread.snooze" }),
+  ];
+  const snoozeMenu = {
+    kind: "submenu" as const,
+    value: "thread-action:snooze",
+    searchTerms: [],
+    title: "Snooze",
+    icon: null,
+    addonIcon: null,
+    choiceOf: "thread.snooze",
+    groups: [{ value: "thread-action:snooze", label: "Snooze", items: snoozeChoices }],
+  } satisfies CommandPaletteSubmenuItem;
+
+  it("counts a first-view pick as the command it runs or is a choice of", () => {
+    expect([
+      palettePickCommandId(snoozeMenu, null, null),
+      palettePickCommandId(
+        action("action:sidebar", { shortcutCommand: "sidebar.toggle" }),
+        null,
+        null,
+      ),
+    ]).toEqual(["thread.snooze", "sidebar.toggle"]);
+  });
+
+  it("does not count a row of the open submenu: the row or key that opened it did", () => {
+    expect(palettePickCommandId(snoozeChoices[0]!, snoozeMenu.groups, null)).toBeNull();
+  });
+
+  it("counts a first-view row listed in a submenu because the submenu matched nothing", () => {
+    expect(
+      palettePickCommandId(
+        action("action:sidebar", { shortcutCommand: "sidebar.toggle" }),
+        snoozeMenu.groups,
+        null,
+      ),
+    ).toBe("sidebar.toggle");
+  });
+
+  it("does not count a choice of the command whose key listed the choices", () => {
+    expect([
+      palettePickCommandId(snoozeMenu, null, "thread.snooze"),
+      palettePickCommandId(snoozeChoices[1]!, null, "thread.snooze"),
+      palettePickCommandId(
+        action("action:sidebar", { shortcutCommand: "sidebar.toggle" }),
+        null,
+        "thread.snooze",
+      ),
+    ]).toEqual([null, null, "sidebar.toggle"]);
+  });
+
+  it("counts a submenu choice found from the first view as its submenu's command", () => {
+    const themes = {
+      kind: "submenu" as const,
+      value: "action:change-theme",
+      searchTerms: [],
+      title: "Change theme",
+      icon: null,
+      addonIcon: null,
+      shortcutCommand: "theme.select",
+      groups: [
+        {
+          value: "themes",
+          label: "Themes",
+          items: [action("theme:palette:dawn", { title: "Dawn" })],
+        },
+      ],
+    } satisfies CommandPaletteSubmenuItem;
+    const forwards = {
+      kind: "submenu" as const,
+      value: "action:port-forwards",
+      searchTerms: [],
+      title: "Port forwards",
+      icon: null,
+      addonIcon: null,
+      groups: [
+        {
+          value: "port-forward:1",
+          label: "Ports",
+          items: [action("port-forward:3000", { title: "3000" })],
+        },
+      ],
+    } satisfies CommandPaletteSubmenuItem;
+    // Project rows carry jump keys, which are not runs of a command.
+    const newThreadIn = {
+      kind: "submenu" as const,
+      value: "action:new-thread-in",
+      searchTerms: [],
+      title: "New thread in...",
+      icon: null,
+      addonIcon: null,
+      groups: [
+        {
+          value: "projects",
+          label: "Projects",
+          items: [
+            action("new-thread-in:local:beta", { title: "Beta", shortcutCommand: "thread.jump.1" }),
+            action("new-thread-in:no-project", {
+              title: "No project",
+              shortcutCommand: "chat.newWithoutProject",
+            }),
+          ],
+        },
+      ],
+    } satisfies CommandPaletteSubmenuItem;
+    const nested = [
+      ...buildNestedSearchItems([themes], "change theme dawn"),
+      ...buildNestedSearchItems([forwards], "port forwards 3000"),
+      ...buildNestedSearchItems([snoozeMenu], "snooze 1h"),
+      ...buildNestedSearchItems([newThreadIn], "new thread in beta"),
+    ];
+
+    expect(nested.map((item) => palettePickCommandId(item, null, null))).toEqual([
+      "theme.select",
+      "action:port-forwards",
+      "thread.snooze",
+      "thread.snooze",
+      "action:new-thread-in",
+      "chat.newWithoutProject",
+    ]);
   });
 });

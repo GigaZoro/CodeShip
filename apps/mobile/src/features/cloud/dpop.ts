@@ -173,6 +173,9 @@ export const loadOrCreateDpopProofKeyPair = Effect.fn("dpop.loadOrCreateDpopProo
       try: () => SecureStore.setItemAsync(DPOP_PROOF_KEY_STORAGE_KEY, encodedPrivateJwk),
       catch: cloudDpopError("Could not store the DPoP proof key."),
     });
+    // A lost key store shows only as a new key, so the moment one is made is recorded. Never the key.
+    yield* Effect.annotateCurrentSpan("dpop.proof_key.created", true);
+    yield* Effect.logInfo("Made a new DPoP proof key for this device.");
     return generated;
   },
 );

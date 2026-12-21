@@ -35,6 +35,7 @@ import { parseBearerToken } from "../auth/EnvironmentAuth.ts";
 import * as SessionStore from "../auth/SessionStore.ts";
 import * as ServerConfig from "../config.ts";
 import * as ServerSettings from "../serverSettings.ts";
+import { EVENT_STREAM_HEADERS, EVENT_STREAM_HEARTBEAT_INTERVAL } from "../eventStreamResponse.ts";
 import * as DeviceService from "../device/DeviceService.ts";
 import * as HtmlRender from "../htmlRender/HtmlRender.ts";
 import * as MilestoneEvents from "../milestones/MilestoneEvents.ts";
@@ -52,7 +53,14 @@ import {
   MAX_REPORTED_DEPTH,
   toolOutcome,
 } from "../telemetry/ProviderDimensions.ts";
-import { advertisedJsonSchema, unknownArgumentDetails } from "./advertisedJsonSchema.ts";
+import {
+  advertisedJsonSchema,
+  argumentLocation,
+  formatArgumentPath,
+  inputCheckSchema,
+  type UnknownArgument,
+  unknownArgumentDetails,
+} from "./advertisedJsonSchema.ts";
 import * as McpClientInput from "./McpClientInput.ts";
 import * as McpInvocationContext from "./McpInvocationContext.ts";
 import * as McpToolAccess from "./McpToolAccess.ts";
@@ -195,6 +203,9 @@ type McpAuthMiddleware = (
 const normalizeMcpHttpResponse = (
   response: HttpServerResponse.HttpServerResponse,
 ): HttpServerResponse.HttpServerResponse => {
+  if (response.body._tag === "Stream") {
+    return HttpServerResponse.setHeaders(response, EVENT_STREAM_HEADERS);
+  }
   const bodyIsEmpty =
     response.body._tag === "Empty" ||
     (response.body._tag === "Uint8Array" && response.body.contentLength === 0) ||
@@ -294,9 +305,18 @@ const withSenderThread = (
   } catch {
     return invocation;
   }
-  return Option.isNone(decoded)
-    ? invocation
-    : { ...invocation, client: { ...invocation.client, senderThread: decoded.value } };
+  if (Option.isNone(decoded)) return invocation;
+  const receipt = request.headers[McpInvocationContext.DELEGATE_RECEIPT_HEADER];
+  return {
+    ...invocation,
+    client: {
+      ...invocation.client,
+      senderThread: decoded.value,
+      ...(receipt !== undefined && /^[a-f0-9]{64}$/.test(receipt)
+        ? { delegateReceipt: receipt }
+        : {}),
+    },
+  };
 };
 
 // The Linked environments beta is off here: links wait until it is on again.
@@ -739,38 +759,96 @@ const explicitNullModelTargetMessage = (
   return `Invalid argument "${rule.field}": must be an object or omitted, not null. ${rule.hint}`;
 };
 
+const quotedArgument = (path: string) => JSON.stringify(cutText(path, MAX_ARGUMENT_NAME_CHARS));
+
+const normalizedKey = (key: string) =>
+  key
+    .slice(0, MAX_ARGUMENT_NAME_CHARS)
+    .toLowerCase()
+    .replace(/[^a-z0-9]/g, "");
+
+const editDistance = (left: string, right: string) => {
+  let previous = Array.from({ length: right.length + 1 }, (_, index) => index);
+  for (let row = 1; row <= left.length; row++) {
+    const current = [row];
+    for (let column = 1; column <= right.length; column++) {
+      current[column] = Math.min(
+        previous[column]! + 1,
+        current[column - 1]! + 1,
+        previous[column - 1]! + (left[row - 1] === right[column - 1] ? 0 : 1),
+      );
+    }
+    previous = current;
+  }
+  return previous[right.length]!;
+};
+
+/** The accepted key a few edits from `key`, ignoring case and separators, such as `model` for `modl`. */
+const closestKey = (key: string, accepted: ReadonlyArray<string>) => {
+  const wanted = normalizedKey(key);
+  const allowed = wanted.length <= 4 ? 1 : wanted.length <= 8 ? 2 : 3;
+  let closest: { readonly name: string; readonly distance: number } | undefined;
+  for (const name of accepted) {
+    const distance = editDistance(wanted, normalizedKey(name));
+    if (distance <= allowed && (closest === undefined || distance < closest.distance)) {
+      closest = { name, distance };
+    }
+  }
+  return closest?.name;
+};
+
 /**
- * Rejects top-level and nested arguments the advertised schema does not list, naming them.
- * Checking the advertised schema preserves keys from merged tagged unions and open records.
+ * Where a refused argument likely belongs: the object nearest to it that the advertised schema
+ * says takes its key, or else a close name its own object takes. Built from the schema's names and
+ * the argument's path only, never from a value.
+ */
+const unknownArgumentHint = (advertised: unknown, entry: UnknownArgument) => {
+  const location = argumentLocation(advertised, entry.key, entry.parent);
+  if (location !== undefined) {
+    return location.length === 0
+      ? `${quotedArgument(entry.key)} belongs at the top level.`
+      : `${quotedArgument(entry.key)} belongs inside ${quotedArgument(formatArgumentPath(location))}.`;
+  }
+  const closest = closestKey(entry.key, entry.accepted);
+  return closest === undefined
+    ? undefined
+    : `Did you mean ${quotedArgument(formatArgumentPath([...entry.parent, closest]))} instead of ${quotedArgument(entry.path)}?`;
+};
+
+/**
+ * Names the unknown arguments, top-level ones first, with the keys each one's object accepts and
+ * where each likely belongs. PeerForwarding.refusesBeforePosition reads the top-level form.
+ */
+const unknownArgumentsMessage = (advertised: unknown, unknown: ReadonlyArray<UnknownArgument>) => {
+  const topLevel = unknown.filter((entry) => entry.parentPath === "");
+  const reported = topLevel.length > 0 ? topLevel : unknown;
+  const named = reported.slice(0, MAX_NAMED_ARGUMENTS);
+  const more = reported.length > named.length ? ` and ${reported.length - named.length} more` : "";
+  const parents = [...new Map(named.map((entry) => [entry.parentPath, entry])).values()];
+  return [
+    `Unknown argument${reported.length === 1 ? "" : "s"} ${named.map((entry) => quotedArgument(entry.path)).join(", ")}${more}.`,
+    ...parents.map(
+      (entry) =>
+        `Accepted arguments${entry.parentPath === "" ? "" : ` for ${quotedArgument(entry.parentPath)}`}: ${entry.accepted.join(", ") || "none"}.`,
+    ),
+    ...new Set(named.flatMap((entry) => unknownArgumentHint(advertised, entry) ?? [])),
+  ].join(" ");
+};
+
+/**
+ * Rejects top-level and nested arguments the input schema does not list, naming them, including
+ * keys inside an argument sent as JSON text. The checked schema keeps merged tagged unions' keys
+ * and open records, as advertised.
  */
 const advertisedArgumentsOnly = (tool: Tool.Any) => {
-  const schema = advertisedJsonSchema(tool);
-  const topAcceptedText =
-    Predicate.isObject(schema.properties) && Object.keys(schema.properties).length > 0
-      ? Object.keys(schema.properties).join(", ")
-      : "none";
+  const schema = inputCheckSchema(tool);
   return Schema.Record(Schema.String, Schema.Unknown).check(
     Schema.makeFilter((input) => {
       const unknown = unknownArgumentDetails(schema, input);
-      if (unknown.length === 0) return explicitNullModelTargetMessage(tool.name, input);
-      const topLevel = unknown.filter((entry) => entry.parentPath === "");
-      if (topLevel.length > 0) {
-        const named = topLevel
-          .slice(0, MAX_NAMED_ARGUMENTS)
-          .map((entry) => JSON.stringify(cutText(entry.path, MAX_ARGUMENT_NAME_CHARS)));
-        const more =
-          topLevel.length > named.length ? ` and ${topLevel.length - named.length} more` : "";
-        return `Unknown argument${topLevel.length === 1 ? "" : "s"} ${named.join(", ")}${more}. Accepted arguments: ${topAcceptedText}.`;
-      }
-      const named = unknown
-        .slice(0, MAX_NAMED_ARGUMENTS)
-        .map((entry) => JSON.stringify(cutText(entry.path, MAX_ARGUMENT_NAME_CHARS)));
-      const more =
-        unknown.length > named.length ? ` and ${unknown.length - named.length} more` : "";
-      const first = unknown[0]!;
-      const acceptedText = first.accepted.join(", ") || "none";
-      const parentName = JSON.stringify(cutText(first.parentPath, MAX_ARGUMENT_NAME_CHARS));
-      return `Unknown argument${unknown.length === 1 ? "" : "s"} ${named.join(", ")}${more}. Accepted arguments for ${parentName}: ${acceptedText}.`;
+      return unknown.length === 0
+        ? explicitNullModelTargetMessage(tool.name, input)
+        : // Hints point only at forms the agent sees, never into a linked peer's JSON-only form.
+          unknownArgumentsMessage(advertisedJsonSchema(tool), unknown);
     }),
   );
 };
@@ -1279,13 +1357,14 @@ const withToolAnalytics =
           tool: string,
           args: unknown,
           result: McpSchema.CallToolResult | undefined,
+          failure: unknown,
           durationMs: number,
         ) {
           const handoff =
             HANDOFF_TOOLS.has(tool) ||
             isInputTargetHandoff(tool, args) ||
             hasAction(RESULT_TARGET_ACTIONS, tool, args);
-          const outcome = toolOutcome(result);
+          const outcome = toolOutcome(result, failure);
           // Agents call status, read, and preview tools in tight loops, so an
           // event per successful call floods analytics. Only failures count there.
           if (!handoff && outcome.outcome === "ok") return;
@@ -1332,7 +1411,7 @@ const withToolAnalytics =
             yield* analytics.value.record("mcp.tool.invoked", properties);
           }
         },
-        (effect, _tool, _args, _result, _durationMs) => effect.pipe(Effect.ignoreCause),
+        (effect, _tool, _args, _result, _failure, _durationMs) => effect.pipe(Effect.ignoreCause),
       );
     const recordingServer = McpServer.McpServer.of({
       ...server,
@@ -1351,7 +1430,15 @@ const withToolAnalytics =
                   // Handoff tools look up threads to record; the response must not wait on them.
                   return Clock.currentTimeMillis.pipe(
                     Effect.flatMap((endedAt) =>
-                      record(options.tool.name, payload, result, endedAt - startedAt),
+                      record(
+                        options.tool.name,
+                        payload,
+                        result,
+                        exit._tag === "Failure"
+                          ? Option.getOrUndefined(Cause.findErrorOption(exit.cause))
+                          : undefined,
+                        endedAt - startedAt,
+                      ),
                     ),
                     Effect.forkDetach,
                     Effect.asVoid,
@@ -1462,6 +1549,102 @@ const withToolResultCapture = Effect.fn("McpHttpServer.withToolResultCapture")(f
     }),
   });
   return yield* registration.pipe(Effect.provideService(McpServer.McpServer, capturingServer));
+});
+
+const ACTIVE_CALL_GRACE = Duration.minutes(1);
+// A ceiling ends a hung call's hold on its turn; each is the longest the tool waits, plus grace.
+const DEFAULT_ACTIVE_CALL_CEILING = Duration.sum(
+  Duration.millis(PreviewAutomationBroker.PREVIEW_FIRST_OPEN_TIMEOUT_MS),
+  ACTIVE_CALL_GRACE,
+);
+const ACTIVE_CALL_CEILINGS: ReadonlyMap<string, Duration.Duration> = new Map([
+  [
+    OrchestratorToolkit.tools.request_secret.name,
+    Duration.sum(
+      Duration.millis(OrchestratorMcpService.MAX_SECRET_REQUEST_TIMEOUT_MS),
+      ACTIVE_CALL_GRACE,
+    ),
+  ],
+  // A clone has no timeout of its own: it runs until git ends or the call is aborted.
+  [ProjectToolkit.tools.t3_project_clone.name, Duration.hours(1)],
+]);
+
+/**
+ * Agents that reach T3's tools over HTTP MCP may report no tool call of their own while one runs,
+ * so their turn watchdogs would read a long call as silence. Each thread-scoped call holds its
+ * thread open in McpProviderSessions until it ends, its HTTP request aborts, or its ceiling passes.
+ */
+const withActiveCallLeases = Effect.fn("McpHttpServer.withActiveCallLeases")(function* <A, E, R>(
+  registration: Effect.Effect<A, E, R>,
+) {
+  const server = yield* McpServer.McpServer;
+  const mcpSessions = yield* Effect.serviceOption(McpProviderSessions.McpProviderSessions);
+  if (Option.isNone(mcpSessions)) {
+    return yield* registration;
+  }
+  const leasingServer = McpServer.McpServer.of({
+    ...server,
+    addTool: Effect.fn("McpServer.addTool", { attributes: routineSpan })(function (options) {
+      const ceiling = ACTIVE_CALL_CEILINGS.get(options.tool.name) ?? DEFAULT_ACTIVE_CALL_CEILING;
+      return server.addTool({
+        ...options,
+        // Untraced: withToolSpans already opens a span per tool call.
+        handle: Effect.fnUntraced(function* (payload) {
+          const thread = Option.getOrUndefined(
+            yield* Effect.serviceOption(McpInvocationContext.McpInvocationContext),
+          )?.thread;
+          return yield* thread === undefined
+            ? options.handle(payload)
+            : mcpSessions.value.trackActiveCall(thread.threadId, ceiling, options.handle(payload));
+        }),
+      });
+    }),
+  });
+  return yield* registration.pipe(Effect.provideService(McpServer.McpServer, leasingServer));
+});
+
+/**
+ * T3 Connect's edge drops a request that sends nothing for about 100 s. A caller that sends a
+ * progress token gets a progress notification at each heartbeat while its call runs, which turns
+ * the answer into an event stream and keeps it sending.
+ */
+const withProgressHeartbeat = Effect.fn("McpHttpServer.withProgressHeartbeat")(function* <A, E, R>(
+  registration: Effect.Effect<A, E, R>,
+) {
+  const server = yield* McpServer.McpServer;
+  const heartbeatServer = McpServer.McpServer.of({
+    ...server,
+    addTool: Effect.fn("McpServer.addTool", { attributes: routineSpan })(function (options) {
+      return server.addTool({
+        ...options,
+        handle: Effect.fnUntraced(function* (payload) {
+          const { requestMetadata } = yield* McpSchema.McpRequestContext;
+          const progressToken = Predicate.hasProperty(requestMetadata, "progressToken")
+            ? requestMetadata.progressToken
+            : undefined;
+          if (typeof progressToken !== "string" && typeof progressToken !== "number") {
+            return yield* options.handle(payload);
+          }
+          let progress = 0;
+          const heartbeat = Effect.sleep(EVENT_STREAM_HEARTBEAT_INTERVAL).pipe(
+            Effect.andThen(
+              Effect.suspend(() =>
+                server.notifications["notifications/progress"]({
+                  progressToken,
+                  progress: ++progress,
+                }),
+              ),
+            ),
+            Effect.forever,
+          );
+          // A child fiber rather than a scope, so the handler still sees the request's own scope.
+          const beating = yield* Effect.forkChild(heartbeat, { startImmediately: true });
+          return yield* options.handle(payload).pipe(Effect.ensuring(Fiber.interrupt(beating)));
+        }),
+      });
+    }),
+  });
+  return yield* registration.pipe(Effect.provideService(McpServer.McpServer, heartbeatServer));
 });
 
 /** Each tool call gets a span named for its tool; arguments stay out, as they carry prompts and IDs. */
@@ -1598,11 +1781,18 @@ export const toolkitRegistration = <Tools extends Record<string, Tool.Any>, EX, 
   handlers: McpToolAccess.HandlersLayer<Tools, EX, RX>,
 ) =>
   Layer.effectDiscard(
-    withToolAnalytics(
-      withToolResultCapture(
-        withToolSpans(
-          withClientInput(
-            withAdvertisedSchemas(toolkit, McpServer.registerToolkit(decodeAsAdvertised(toolkit))),
+    withProgressHeartbeat(
+      withActiveCallLeases(
+        withToolAnalytics(
+          withToolResultCapture(
+            withToolSpans(
+              withClientInput(
+                withAdvertisedSchemas(
+                  toolkit,
+                  McpServer.registerToolkit(decodeAsAdvertised(toolkit)),
+                ),
+              ),
+            ),
           ),
         ),
       ),
@@ -1621,9 +1811,11 @@ const imageToolRegistration = <Tools extends Record<string, Tool.Any>, A, E, R, 
   register: Effect.Effect<A, E, R>,
   handlers: McpToolAccess.HandlersLayer<Tools, EX, RX>,
 ) =>
-  Layer.effectDiscard(withToolAnalytics(withToolResultCapture(withToolSpans(register)))).pipe(
-    Layer.provide(McpToolAccess.HandlersLayer.layer(handlers)),
-  );
+  Layer.effectDiscard(
+    withProgressHeartbeat(
+      withActiveCallLeases(withToolAnalytics(withToolResultCapture(withToolSpans(register)))),
+    ),
+  ).pipe(Layer.provide(McpToolAccess.HandlersLayer.layer(handlers)));
 
 export const layerHtmlToolkit = Layer.mergeAll(
   toolkitRegistration(HtmlRenderToolkit, HtmlHandlers.layerRender),

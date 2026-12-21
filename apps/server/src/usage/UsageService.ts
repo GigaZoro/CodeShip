@@ -52,7 +52,10 @@ import { BUILT_IN_USAGE_DRIVERS, type BuiltInUsageReadersEnv } from "../provider
 import { ClaudeDriver } from "../provider/Drivers/ClaudeDriver.ts";
 import { claudeUsageReader } from "../provider/Drivers/claudeUsage.ts";
 import type { ProviderDriver } from "@t3tools/provider-core/server/driver";
-import { mergeProviderInstanceEnvironment } from "@t3tools/provider-core/server/instanceEnvironment";
+import {
+  mergedProviderInstanceEnvironmentName,
+  mergeProviderInstanceEnvironment,
+} from "@t3tools/provider-core/server/instanceEnvironment";
 import type {
   ProviderUsageInstance,
   TranscriptUsageFormat,
@@ -78,10 +81,15 @@ import {
   type RateTable,
 } from "./usagePricing.ts";
 import {
+  isPathCallPending,
+  makeFileCallGate,
+  PathCallPendingError,
+  type FileCallLane,
+} from "./usageFileCallGate.ts";
+import {
   DESKTOP_HOST_SCOPE_ENV,
   isGone,
   listTranscriptFiles,
-  isPathCallPending,
   readDirectoryVolumeId,
   readPhysicalSourceId,
   readTranscriptRecords,
@@ -96,15 +104,22 @@ import {
   decodeScanCache,
   dedupeWithinFile,
   hasRetainedSuperseded,
+  isClaimedLegacyScanCacheName,
   isLegacyScanCacheFileName,
   isRetained,
   isFullSaveDue,
   isScanCacheInput,
+  isScanCacheTemporaryName,
   markMissing,
   markPresent,
+  MAX_PACKED_RECORDS,
   mergeCachedSource,
   mergeScanEntry,
+  packedRecordDecodes,
+  packedRecordStats,
+  packRecords,
   pruneSuperseded,
+  releaseRecords,
   retainedSuperseded,
   settleTailGroups,
   PREVIOUS_SCAN_CACHE_DIRECTORY_NAME,
@@ -151,8 +166,15 @@ const CACHE_GAP_RETRY_MS = 60_000;
 // Past this a sync is taken as stuck on disk, and the scan goes on with what memory holds
 // in the rest of the caller's deadline.
 const SAVED_USAGE_LOAD_WAIT_MS = 20_000;
+// A store disk that hangs must not hang server shutdown: past this the final save is abandoned,
+// and the rows it had not saved are lost.
+const SHUTDOWN_SAVE_LIMIT_MS = 10_000;
+// A row no summary used for one pass's interval keeps its records packed until a summary needs them.
+const IDLE_ROW_PACK_INTERVAL_MS = 10 * 60 * 1000;
 const MAX_STORE_RELISTS = 3;
-const STALE_TEMP_DIRECTORY_MS = 60 * 60 * 1000;
+// Each piece a save writes renews its temporary's time, so one this old outlived its writer. A
+// writer paused longer, such as on a sleeping laptop, only fails that save and writes it again.
+const ABANDONED_SAVE_MS = 24 * 60 * 60 * 1000;
 
 const TRANSCRIPT_READ_CONCURRENCY = 4;
 const LISTING_TTL_MS = 5_000;
@@ -169,6 +191,10 @@ const transcriptReaders = BUILT_IN_USAGE_DRIVERS.flatMap((driver) =>
 
 const scanReaders = BUILT_IN_USAGE_DRIVERS.flatMap((driver) =>
   driver.usage?.kind === "scan" ? [{ driver, reader: driver.usage }] : [],
+);
+
+const readerEnvironmentVariables = new Set(
+  BUILT_IN_USAGE_DRIVERS.flatMap(({ usage }) => usage?.environmentVariables ?? []),
 );
 
 const providerRateModels = new Map(
@@ -247,6 +273,7 @@ const decodeCacheShape = Schema.decodeUnknownOption(
     models: Schema.Array(Schema.String),
     sessions: Schema.Array(Schema.String),
     importedV11: Schema.optionalKey(Schema.Array(Schema.String)),
+    importedClaims: Schema.optionalKey(Schema.Array(Schema.String)),
     evictedReads: Schema.optionalKey(Schema.Record(Schema.String, EvictedRead)),
   }),
 );
@@ -318,20 +345,28 @@ export const make = Effect.gen(function* () {
   const hostEnvironment = yield* HostProcess.Environment;
   const hostPlatform = yield* HostProcess.Platform;
   const hostScope = hostEnvironment[DESKTOP_HOST_SCOPE_ENV]?.trim();
+  const fileCalls = makeFileCallGate();
+  const runFileCall = Effect.runPromiseExitWith(yield* Effect.context<never>());
+  // Runs apart from the caller's fiber: interrupting it would not take back a started native call.
+  const callOnLane = <A, E>(lane: FileCallLane, filePath: string, call: Effect.Effect<A, E>) =>
+    Effect.tryPromise({
+      try: (signal) => lane.call(filePath, signal, () => runFileCall(call)),
+      // The lane rejects only to refuse the call, or once its caller is interrupted.
+      catch: () => new PathCallPendingError(),
+    }).pipe(Effect.flatten);
   // A mount or a directory's on-disk name does not change under a running server.
-  // A miss is not cached: the directory may not exist yet.
-  const physicalSourceIds = new Map<string, Promise<string | undefined>>();
+  // A miss is not cached: the directory may not exist yet, or the scan that asked stopped.
+  // A read in flight is not shared either: it would end for every caller with its first one's.
+  const physicalSourceIds = new Map<string, string>();
   const physicalSourceId = (dir: string) =>
-    Effect.promise(() => {
+    Effect.promise(async (signal) => {
       const cached = physicalSourceIds.get(dir);
       if (cached !== undefined) return cached;
-      const id = readPhysicalSourceId(dir, hostScope, hostPlatform);
-      physicalSourceIds.set(dir, id);
-      void id.then((resolved) => {
-        if (resolved === undefined && physicalSourceIds.get(dir) === id) {
-          physicalSourceIds.delete(dir);
-        }
+      const id = await readPhysicalSourceId(dir, hostScope, hostPlatform, {
+        lane: fileCalls.lane(dir),
+        signal,
       });
+      if (id !== undefined) physicalSourceIds.set(dir, id);
       return id;
     });
   const hostname = yield* HostProcess.Hostname;
@@ -343,12 +378,32 @@ export const make = Effect.gen(function* () {
   const settingsKeySecret = yield* (yield* ServerSecretStore.ServerSecretStore)
     .getOrCreateRandom("usage-settings-key", 32)
     .pipe(Effect.orDie);
+  // Host values place readers' folders too. They change only with a restart, so the scan key
+  // within this process leaves them out. Windows reads variable names without regard to case.
+  // No path or environment entry can hold NUL, so it separates them without ambiguity.
+  const readerEnvironment = yield* mergeProviderInstanceEnvironment(undefined, hostEnvironment);
+  const hostReadKey = [
+    yield* HostProcess.HomeDirectory,
+    ...Object.entries(readerEnvironment)
+      .filter(
+        ([name, value]) =>
+          value !== undefined &&
+          readerEnvironmentVariables.has(mergedProviderInstanceEnvironmentName(name, hostPlatform)),
+      )
+      .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
+      .map(([name, value]) => `${name}=${value}`),
+  ].join("\0");
   const clientSettingsKey = (settings: ServerSettingsValue) =>
     NodeCrypto.createHmac("sha256", settingsKeySecret)
       .update(usageScanSettingsKey(settings))
+      .update("\0")
+      .update(hostReadKey)
       .digest("base64url");
 
   const fileCache: ScanCache = new Map();
+  // A row the last idle pass found that no summary has read since stayed idle a whole interval.
+  let passedRows = new WeakSet<CachedFile>();
+  let usedRows = new WeakSet<CachedFile>();
   // A peer can publish an arbitrarily old read under a new name, even after compaction.
   // Keep its per-path cutoff after the records themselves have been evicted.
   const evictedReads = new Map<string, EvictedRead>();
@@ -384,7 +439,10 @@ export const make = Effect.gen(function* () {
     return latest;
   };
   const latestFileUsage = (entry: CachedFile) =>
-    Math.max(latestRecordTime(entry.records), latestRecordTime(entry.tailRecords));
+    Math.max(
+      packedRecordStats(entry)?.latestMs ?? latestRecordTime(entry.records),
+      latestRecordTime(entry.tailRecords),
+    );
   const reachesWindow = (entry: CachedFile, windowStartMs: number) =>
     entry.mtimeMs >= windowStartMs || latestFileUsage(entry) >= windowStartMs;
   const resolvedRecords = new WeakMap<UsageRecord, UsageRecord>();
@@ -667,11 +725,15 @@ export const make = Effect.gen(function* () {
         }
         const sourceKey = provider + "\0" + directory;
         const previous = sourceCache.get(sourceKey);
-        const dir = yield* fileSystem
-          .realPath(directory)
-          .pipe(Effect.orElseSucceed(() => previous?.dir ?? directory));
+        const dir = yield* callOnLane(
+          fileCalls.lane(previous?.dir ?? directory),
+          directory,
+          fileSystem.realPath(directory),
+        ).pipe(Effect.orElseSucceed(() => previous?.dir ?? directory));
         onProgress();
-        const currentVolumeId = yield* Effect.promise(() => readDirectoryVolumeId(dir));
+        const currentVolumeId = yield* Effect.promise((signal) =>
+          readDirectoryVolumeId(dir, fileCalls, signal),
+        );
         onProgress();
         const hasRetainedHistory = fileCache
           .entries()
@@ -679,7 +741,9 @@ export const make = Effect.gen(function* () {
             ([filePath, entry]) =>
               entry.provider === provider &&
               ((isRetained(entry, retentionCutoffMs) &&
-                (entry.records.length + entry.tailRecords.length > 0 ||
+                ((packedRecordStats(entry)?.count ?? entry.records.length) +
+                  entry.tailRecords.length >
+                  0 ||
                   entry.malformedRecords.length > 0)) ||
                 hasRetainedSuperseded(entry, retentionCutoffMs)) &&
               isWithinDirectory(filePath, dir),
@@ -730,6 +794,12 @@ export const make = Effect.gen(function* () {
   // snapshot covers so a restart cannot reimport rows after their missing time expires.
   const importedV11 = new Set<string>();
   const unsavedImports = new Set<string>();
+  /**
+   * Claimed older caches merged complete. Every full save names them, so after a stop between
+   * that save and the claim's delete, a restart deletes the claim unread. A new claim of the same
+   * older name has a new id and is imported in full.
+   */
+  const importedClaims = new Set<string>();
   const failedDeletes = new Set<string>();
   /** Characters in each name this process wrote or merged complete, to bound the store. */
   const storedChars = new Map<string, number>();
@@ -927,6 +997,11 @@ export const make = Effect.gen(function* () {
           for (const name of decoded.metadata?.importedV11 ?? []) {
             if (isScanCacheInput(name)) importedV11.add(name);
           }
+          for (const name of decoded.metadata?.importedClaims ?? []) {
+            if (isClaimedLegacyScanCacheName(name)) importedClaims.add(name);
+          }
+        } else if (isClaimedLegacyScanCacheName(path.basename(file))) {
+          importedClaims.add(path.basename(file));
         }
       } else {
         const name = path.basename(file);
@@ -1033,17 +1108,35 @@ export const make = Effect.gen(function* () {
     }
     if (unchecked.length === 0) return;
     const nowMs = yield* Clock.currentTimeMillis;
-    const running = new Set<string>();
+    const lanes = new Map<string, FileCallLane>();
+    const laneOf = (filePath: string) => {
+      const parent = path.dirname(filePath);
+      let lane = lanes.get(parent);
+      if (lane === undefined) {
+        let sourceDir: string | undefined;
+        for (const { dir } of sourceCache.values()) {
+          if (
+            (sourceDir === undefined || dir.length > sourceDir.length) &&
+            isWithinDirectory(filePath, dir)
+          ) {
+            sourceDir = dir;
+          }
+        }
+        lane = fileCalls.lane(sourceDir ?? parent);
+        lanes.set(parent, lane);
+      }
+      return lane;
+    };
+    const unsettled = new Set<string>();
     yield* Effect.forEach(
       unchecked,
       ([filePath, entry]) =>
         Effect.suspend(() => {
-          running.add(filePath);
-          return fileSystem.exists(filePath);
+          unsettled.add(filePath);
+          return callOnLane(laneOf(filePath), filePath, fileSystem.exists(filePath));
         }).pipe(
-          Effect.orElseSucceed(() => false),
           Effect.map((exists) => {
-            running.delete(filePath);
+            unsettled.delete(filePath);
             // A scan may have stored a newer row while the check ran.
             if (fileCache.get(filePath) !== entry) return;
             if (exists) {
@@ -1054,11 +1147,13 @@ export const make = Effect.gen(function* () {
             }
             generation += 1;
           }),
+          // A failed or refused check says nothing of the file: it stays unsettled and backs off.
+          Effect.ignore,
         ),
       { concurrency: STAT_CONCURRENCY, discard: true },
     ).pipe(Effect.timeoutOption(EXPIRED_FILE_CHECKS_TIMEOUT_MS));
     const retryAtMs = (yield* monotonicMillis) + EXPIRED_FILE_CHECK_BACKOFF_MS;
-    for (const filePath of running) expiredCheckRetryAt.set(filePath, retryAtMs);
+    for (const filePath of unsettled) expiredCheckRetryAt.set(filePath, retryAtMs);
   });
 
   /**
@@ -1222,6 +1317,7 @@ export const make = Effect.gen(function* () {
         sources: Object.fromEntries(full ? sources : changedSources),
         coveredSince: Object.fromEntries(coveredSince),
         ...(imports.length === 0 ? {} : { importedV11: imports }),
+        ...(full && importedClaims.size > 0 ? { importedClaims: [...importedClaims] } : {}),
         ...(evictions.size === 0 ? {} : { evictedReads: Object.fromEntries(evictions) }),
       }),
     ).pipe(Effect.result);
@@ -1274,6 +1370,42 @@ export const make = Effect.gen(function* () {
     return true;
   });
 
+  // The save temporaries the latest sync listed. Only a persist removes them, after its save, so
+  // they never spend the time shutdown gives the final save.
+  let unfinishedSaves = new Map<string, FileSystem.File.Type | undefined>();
+  const unremovableSaves = new Set<string>();
+  /** Removes a save's temporary its writer left behind; a peer may publish or remove it first. */
+  const removeAbandonedSave = Effect.fnUntraced(
+    function* (temporary: string, staleBefore: number, kind?: FileSystem.File.Type) {
+      const info = yield* fileSystem.stat(temporary);
+      const modified = Option.getOrUndefined(info.mtime)?.getTime();
+      if (modified === undefined || modified > staleBefore) return;
+      if (kind !== undefined && info.type !== kind) return;
+      yield* fileSystem.remove(temporary, { recursive: true });
+      yield* Effect.logInfo("Removed an unfinished transcript usage save", { path: temporary });
+    },
+    Effect.catchIf(
+      (error) => error.reason._tag === "NotFound",
+      () => Effect.void,
+    ),
+    // Every persist retries it, so a temporary that cannot be removed warns once.
+    (effect, temporary) =>
+      Effect.catch(effect, (cause) => {
+        if (unremovableSaves.has(temporary)) return Effect.void;
+        unremovableSaves.add(temporary);
+        return Effect.logWarning("Could not remove an unfinished transcript usage save", {
+          path: temporary,
+          cause,
+        });
+      }),
+  );
+  const removeUnfinishedSaves = Effect.gen(function* () {
+    const abandonedBefore = (yield* Clock.currentTimeMillis) - ABANDONED_SAVE_MS;
+    for (const [file, kind] of unfinishedSaves) {
+      yield* removeAbandonedSave(file, abandonedBefore, kind);
+    }
+  });
+
   /**
    * Lists the store, claims older single-file caches into it and merges every name not merged
    * before. With `write`, it then saves what memory holds that no snapshot does, or compacts the
@@ -1284,6 +1416,7 @@ export const make = Effect.gen(function* () {
     const recoveredLists: string[] = [];
     const present = new Set<string>();
     const listedStores = new Set<string>();
+    const unfinished = new Map<string, FileSystem.File.Type | undefined>();
     let mergedAllComplete = true;
 
     const list = Effect.fnUntraced(function* (dir: string) {
@@ -1302,19 +1435,23 @@ export const make = Effect.gen(function* () {
       if (savedUsageGaps.delete(gapKey("list", dir))) recoveredLists.push(dir);
       return listed.success;
     });
+    // Claims come last: a snapshot merged before them can show one is already imported.
     const listStores = Effect.gen(function* () {
       const inputs: string[] = [];
+      const claims: string[] = [];
       for (const dir of [storeDir, previousStoreDir]) {
         const names = yield* list(dir);
         if (names === undefined) continue;
         listedStores.add(dir);
-        for (const name of names.filter(isScanCacheInput)) {
+        for (const name of names) {
           const file = path.join(dir, name);
+          if (isScanCacheTemporaryName(name)) unfinished.set(file, undefined);
+          if (!isScanCacheInput(name)) continue;
           present.add(file);
-          inputs.push(file);
+          (isClaimedLegacyScanCacheName(name) ? claims : inputs).push(file);
         }
       }
-      return inputs;
+      return [...inputs, ...claims];
     });
 
     const listedAtMs = yield* Clock.currentTimeMillis;
@@ -1322,20 +1459,10 @@ export const make = Effect.gen(function* () {
     let missing = false;
     const stateNames = yield* list(config.stateDir);
     if (stateNames !== undefined) {
-      const staleBefore = (yield* Clock.currentTimeMillis) - STALE_TEMP_DIRECTORY_MS;
       for (const name of stateNames) {
         const suffix = name.lastIndexOf(".");
         if (suffix < 0 || !isLegacyScanCacheFileName(name.slice(0, suffix))) continue;
-        const temporary = path.join(config.stateDir, name);
-        yield* fileSystem.stat(temporary).pipe(
-          Effect.flatMap((info) => {
-            const modified = Option.getOrUndefined(info.mtime)?.getTime();
-            return info.type === "Directory" && modified !== undefined && modified <= staleBefore
-              ? fileSystem.remove(temporary, { recursive: true })
-              : Effect.void;
-          }),
-          Effect.ignore,
-        );
+        unfinished.set(path.join(config.stateDir, name), "Directory");
       }
       for (const gap of savedUsageGaps.values()) {
         if (gap.kind === "claim" && !stateNames.includes(path.basename(gap.path))) {
@@ -1372,6 +1499,10 @@ export const make = Effect.gen(function* () {
           if (importedV11.has(path.basename(name))) continue;
         }
         if (ownSnapshots.has(name) || mergedInputs.has(name)) continue;
+        if (path.dirname(name) === storeDir && importedClaims.has(path.basename(name))) {
+          if (yield* deleteSavedUsage(name)) present.delete(name);
+          continue;
+        }
         if (unreadInputs.has(name) && !retryDue) continue;
         const outcome = yield* mergeSavedUsage(name);
         if (outcome === "missing") missing = true;
@@ -1418,6 +1549,11 @@ export const make = Effect.gen(function* () {
         if (!present.has(path.join(previousStoreDir, name))) importedV11.delete(name);
       }
     }
+    if (listedStores.has(storeDir)) {
+      for (const name of importedClaims) {
+        if (!present.has(path.join(storeDir, name))) importedClaims.delete(name);
+      }
+    }
     // A full save after this sync retires every saved input, so nothing but its own rows remains.
     const retiresEveryInput =
       listedStores.size === 2 &&
@@ -1437,6 +1573,7 @@ export const make = Effect.gen(function* () {
     const needsWrite =
       write && (generation !== savedGeneration || fullSaveDue(0, retiringListedAtMs, retentionMs));
     const saved = needsWrite ? yield* writeSnapshot(retiringListedAtMs, retentionMs) : true;
+    unfinishedSaves = unfinished;
 
     for (const dir of recoveredLists) {
       if (mergedAllComplete && !savedUsageGaps.has(gapKey("list", dir))) {
@@ -1512,22 +1649,87 @@ export const make = Effect.gen(function* () {
     persistWaiting = true;
     const persist = Effect.suspend(() => {
       persistWaiting = false;
-      return syncScanCache(true);
+      return syncScanCache(true).pipe(Effect.tap(() => removeUnfinishedSaves));
     });
     return forkSync(persist).pipe(Effect.asVoid);
   });
   const awaitPersisted = Effect.suspend(() => Fiber.awaitAll([...syncFibers])).pipe(Effect.asVoid);
-  // An interrupted sync loses nothing: the final sync writes whatever it left unsaved.
+  // An interrupted sync loses nothing: the final sync writes whatever it left unsaved. It runs
+  // detached so its limit holds even while an interrupted sync's cleanup waits on a hung disk.
   yield* Effect.addFinalizer(() =>
     Effect.gen(function* () {
-      yield* Fiber.interruptAll([...syncFibers]);
-      if (yield* syncLock.withPermit(syncScanCache(true))) return;
-      yield* Effect.logError("Could not finish saving transcript usage at shutdown", {
-        path: storeDir,
-        unsavedRows: [...fileCache].filter(([file, entry]) => durableFiles.get(file) !== entry)
-          .length,
-      });
+      const finalSync = yield* Effect.forkDetach(
+        Effect.suspend(() => Fiber.interruptAll([...syncFibers])).pipe(
+          Effect.andThen(syncLock.withPermit(syncScanCache(true))),
+        ),
+      );
+      const saved = yield* Fiber.join(finalSync).pipe(Effect.timeoutOption(SHUTDOWN_SAVE_LIMIT_MS));
+      if (Option.isSome(saved) && saved.value) return;
+      if (Option.isNone(saved)) yield* Effect.forkDetach(Fiber.interrupt(finalSync));
+      yield* Effect.logError(
+        Option.isSome(saved)
+          ? "Could not finish saving transcript usage at shutdown"
+          : "Saving transcript usage at shutdown did not finish in time",
+        {
+          path: storeDir,
+          unsavedRows: [...fileCache].filter(([file, entry]) => durableFiles.get(file) !== entry)
+            .length,
+        },
+      );
     }),
+  );
+  /**
+   * Packs the records of rows that stayed idle since the last pass, and drops what summaries
+   * decoded from packed rows they no longer use. A row stored since then, such as one a summary
+   * corrected after reading it, waits for the next pass. It holds the sync lock so that a save's
+   * record of which rows are durable follows each row it replaces.
+   */
+  const packIdleRows = Effect.gen(function* () {
+    const passed = passedRows;
+    const used = usedRows;
+    passedRows = new WeakSet();
+    usedRows = new WeakSet();
+    let packed = 0;
+    let released = 0;
+    let work = 0;
+    for (const [filePath, entry] of fileCache) {
+      let row = entry;
+      work += 1;
+      if (passed.has(entry) && !used.has(entry) && !usedRows.has(entry)) {
+        if (packedRecordStats(entry) !== undefined) {
+          if (releaseRecords(entry)) released += 1;
+        } else {
+          work += entry.records.length;
+          row = packRecords(entry) ?? entry;
+          if (row !== entry) {
+            fileCache.set(filePath, row);
+            if (durableFiles.get(filePath) === entry) durableFiles.set(filePath, row);
+            packed += 1;
+          }
+        }
+      }
+      passedRows.add(row);
+      // One row packs at most MAX_PACKED_RECORDS, so less than twice that runs between yields.
+      if (work >= MAX_PACKED_RECORDS) {
+        work = 0;
+        yield* Effect.yieldNow;
+      }
+    }
+    if (packed + released === 0) return;
+    yield* Effect.logDebug("Packed idle transcript usage", {
+      packed,
+      released,
+      decodes: packedRecordDecodes(),
+    });
+  });
+  // Forked after the finalizer so a shutdown stops it before the final sync.
+  yield* Effect.sleep(IDLE_ROW_PACK_INTERVAL_MS).pipe(
+    Effect.andThen(syncLock.withPermit(packIdleRows)),
+    Effect.catchDefect((defect) =>
+      Effect.logError("Could not pack idle transcript usage", { cause: defect }),
+    ),
+    Effect.forever,
+    Effect.forkIn(scope),
   );
   // Claim older caches promptly, before an older build sharing this directory rewrites them.
   // Forked after the finalizer so a shutdown stops this fiber before the final sync.
@@ -1548,6 +1750,7 @@ export const make = Effect.gen(function* () {
     mtimeMs: number,
     provider: UsageProviderKind,
     format: TranscriptUsageFormat<unknown>,
+    lane: FileCallLane,
     onProgress: () => void,
   ): Effect.fn.Return<{
     readonly records: readonly UsageRecord[];
@@ -1565,6 +1768,8 @@ export const make = Effect.gen(function* () {
       cached.mtimeMs === mtimeMs &&
       cached.provider === provider
     ) {
+      // The request sums these records later, so a pass in between must not drop them.
+      usedRows.add(cached);
       return {
         records:
           cached.tailRecords.length === 0
@@ -1586,15 +1791,18 @@ export const make = Effect.gen(function* () {
         : undefined;
 
     const read = yield* Effect.tryPromise({
-      try: (signal) => readTranscriptRecords(filePath, format, resumeFrom, { signal, onProgress }),
+      try: (signal) =>
+        readTranscriptRecords(filePath, format, resumeFrom, { signal, onProgress, lane }),
       catch: (cause): TranscriptPathFailure => ({ path: filePath, cause }),
     }).pipe(Effect.result);
     // A read failure is not an empty transcript: caching it under this
     // (size, mtime) would silently drop the file's usage until it changes.
     if (read._tag === "Failure") {
+      const reused = cached?.provider === provider ? cached : undefined;
+      if (reused !== undefined) usedRows.add(reused);
       const kept = {
-        records: cached?.provider === provider ? [...cached.records, ...cached.tailRecords] : [],
-        malformedRecords: cached?.provider === provider ? cached.malformedRecords : [],
+        records: reused === undefined ? [] : [...reused.records, ...reused.tailRecords],
+        malformedRecords: reused?.malformedRecords ?? [],
         parsed: false,
       };
       // A file removed since the listing is gone, not unreadable; the next listing marks it missing.
@@ -1718,13 +1926,14 @@ export const make = Effect.gen(function* () {
     key: string,
     dir: string,
     fileName: string | undefined,
+    lane: FileCallLane,
     onProgress: () => void,
   ) {
     const now = yield* monotonicMillis;
     const cached = listings.get(key);
     if (cached === undefined || cached.expiresAt <= now) {
       const result = yield* Effect.promise((signal) =>
-        listTranscriptFiles(dir, -Infinity, { fileName, signal, onProgress }),
+        listTranscriptFiles(dir, -Infinity, { fileName, signal, onProgress, lane }),
       );
       const completedAt = yield* monotonicMillis;
       for (const [key, entry] of listings) {
@@ -1739,7 +1948,7 @@ export const make = Effect.gen(function* () {
       .filter((file) => file.mtimeMs >= hotSince)
       .map((file) => file.path);
     const updated = yield* Effect.promise((signal) =>
-      statTranscriptFiles(hotPaths, -Infinity, { signal, onProgress }),
+      statTranscriptFiles(hotPaths, -Infinity, { signal, onProgress, lane }),
     );
     const byPath = new Map(updated.files.map((file) => [file.path, file]));
     const files = cached.files.flatMap((file) => {
@@ -1838,7 +2047,10 @@ export const make = Effect.gen(function* () {
       ...(physicalSourceId === undefined ? {} : { physicalSourceId }),
     };
     const key = `${dir}\0${fileName ?? ""}`;
-    const exists = yield* fileSystem.exists(dir).pipe(Effect.catchCause(() => Effect.void));
+    const lane = fileCalls.lane(dir);
+    const exists = yield* callOnLane(lane, dir, fileSystem.exists(dir)).pipe(
+      Effect.catchCause(() => Effect.void),
+    );
     if (exists !== true) {
       listings.delete(key);
       // A failed check says nothing about the files, so only a directory known gone marks them.
@@ -1856,7 +2068,7 @@ export const make = Effect.gen(function* () {
       } satisfies ScannedDir;
     }
     const listing =
-      scanListings.get(key) ?? (yield* transcriptListing(key, dir, fileName, onProgress));
+      scanListings.get(key) ?? (yield* transcriptListing(key, dir, fileName, lane, onProgress));
     scanListings.set(key, listing);
     const listedAtMs = yield* Clock.currentTimeMillis;
     recordPresent(provider, listing.files, listedAtMs);
@@ -1880,7 +2092,15 @@ export const make = Effect.gen(function* () {
     const read = yield* Effect.forEach(
       candidates,
       (file) =>
-        readFileRecords(file.path, file.size, file.mtimeMs, provider, format, onProgress).pipe(
+        readFileRecords(
+          file.path,
+          file.size,
+          file.mtimeMs,
+          provider,
+          format,
+          lane,
+          onProgress,
+        ).pipe(
           Effect.map((result) => {
             onProgress();
             return { path: file.path, ...result };
@@ -1940,7 +2160,9 @@ export const make = Effect.gen(function* () {
                 // A reader's own volumeId names a remote account, not a local directory.
                 volumeId === undefined
                   ? Effect.all([
-                      Effect.promise(() => readDirectoryVolumeId(source.dir)),
+                      Effect.promise((signal) =>
+                        readDirectoryVolumeId(source.dir, fileCalls, signal),
+                      ),
                       physicalSourceId(source.dir),
                     ])
                   : Effect.succeed<[string, string | undefined]>([volumeId, undefined]),
@@ -2211,6 +2433,7 @@ export const make = Effect.gen(function* () {
       for (const [filePath, entry] of fileCache) {
         if (entry.provider !== provider) continue;
         const index = liveIndex.get(filePath);
+        if (index !== undefined) usedRows.add(entry);
         const includeCached =
           index === undefined &&
           reachesWindow(entry, windowStartMs) &&
@@ -2223,6 +2446,7 @@ export const make = Effect.gen(function* () {
           const file = retainedFiles[index]!;
           retainedFiles[index] = { ...file, records: [...file.records, ...superseded] };
         } else if (includeCached) {
+          usedRows.add(entry);
           retainedFiles.push({
             path: filePath,
             records: [...entry.records, ...entry.tailRecords, ...superseded],
@@ -2459,6 +2683,8 @@ export const make = Effect.gen(function* () {
       // A resolved tier derives from the same read, so the row keeps its read time and a
       // peer's later read of the file still wins the merge.
       for (const [filePath, entry] of fileCache) {
+        // A packed row holds no unresolved tier, and reading it would decode it.
+        if (packedRecordStats(entry) !== undefined) continue;
         const records = correctedBatch(entry.records);
         const tailRecords = correctedBatch(entry.tailRecords);
         if (records === entry.records && tailRecords === entry.tailRecords) continue;

@@ -941,7 +941,7 @@ export function BranchToolbarBranchSelector({
       >
         {displayMode !== "panel" ? (
           <ThreadPullRequestBadgeControl
-            render={<ComposerControl size="xs" />}
+            render={<ComposerControl size="xs" data-ui-usage="pr" />}
             badge={prBadge}
             pullRequests={serverThread?.pullRequests ?? []}
             number={prNumber}
@@ -965,9 +965,9 @@ export function BranchToolbarBranchSelector({
           <ComboboxTrigger
             render={
               displayMode === "panel" ? (
-                <ThreadDetailsControl part="select" />
+                <ThreadDetailsControl usageId="git.branch" part="select" />
               ) : (
-                <ComposerControl size="xs" />
+                <ComposerControl size="xs" data-ui-usage="git.branch" />
               )
             }
             className="min-w-0 max-w-full active:scale-100"

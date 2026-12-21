@@ -150,6 +150,7 @@ export const antigravityUsageReader: ProviderUsageReader<AntigravitySettings, An
   kind: "scan",
   provider: "antigravity",
   rateModel: antigravityRateModel,
+  environmentVariables: ["ANTIGRAVITY_DATA_DIR"],
   scan: ({ instances, settings, windowStartMs }) => {
     const read = new Set(instances.map(({ instanceId }) => instanceId));
     const unreadInstanceIds = Object.entries(settings.providerInstances)

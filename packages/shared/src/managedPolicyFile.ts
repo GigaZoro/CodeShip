@@ -336,7 +336,11 @@ const run = Effect.fnUntraced(
   function* (command: string, args: ReadonlyArray<string>) {
     const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
     const handle = yield* spawner.spawn(
-      ChildProcess.make(command, args, { stdin: "ignore", stderr: "ignore" }),
+      ChildProcess.make(command, args, {
+        stdin: "ignore",
+        stderr: "ignore",
+        forceKillAfter: "1 second",
+      }),
     );
     const [stdout, exitCode] = yield* Effect.all(
       [handle.stdout.pipe(Stream.decodeText(), Stream.mkString), handle.exitCode],

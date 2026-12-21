@@ -314,14 +314,16 @@ import {
   ComposerCommandMenuLayer,
   DeferredComposerCommandMenuLayer,
 } from "./ComposerCommandMenuLayer";
-import { useRestingComposerControlsLayout } from "./useRestingComposerControlsLayout";
 import { useProviderWorkspaceSnapshotRefresh } from "./useProviderWorkspaceSnapshotRefresh";
 import {
   RuntimeModeLimitsTargetContext,
   runtimeModeLimitsTarget,
   useProviderRuntimeModeLimits,
 } from "../../state/runtimeModeLimits";
-import { useComposerProviderModel } from "./useComposerProviderModel";
+import {
+  resolveComposerProviderAvailability,
+  useComposerProviderModel,
+} from "./useComposerProviderModel";
 import { useComposerImageGroups } from "./useComposerImageGroups";
 import { useComposerStash } from "./useComposerStash";
 import { useComposerContextImport } from "./useComposerContextImport";
@@ -379,6 +381,12 @@ export interface ChatComposerHandle {
   /** Moves a non-empty draft to the stash. The draft clears at once when the stash accepts it. */
   stashDraft: () => void;
   openStash: () => void;
+  /** Stashes a non-empty draft, or opens the stash menu when stashed prompts exist. */
+  triggerStash: () => void;
+  canStash: () => boolean;
+  hasDraftToStash: () => boolean;
+  toggleDictation: () => void;
+  canDictate: () => boolean;
   readSnapshot: () => {
     value: string;
     cursor: number;
@@ -1062,11 +1070,13 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
     lockedInstanceId:
       activeThread?.runtime?.providerInstanceId ?? activeThreadModelSelection?.instanceId,
   });
-  const freshAuto =
-    !threadStarted && multipleModelSelections === null ? quotaAwareAutoSelection : null;
-  const noProviderAvailable = freshAuto
-    ? !supportsQuotaAwareAuto
-    : selectedProviderEntry === undefined && multipleModelSelections === null;
+  const { freshAuto, noProviderAvailable } = resolveComposerProviderAvailability({
+    threadStarted,
+    multipleModelSelections,
+    quotaAwareAutoSelection,
+    supportsQuotaAwareAuto,
+    selectedProviderEntry,
+  });
   const providerCatalogPending = noProviderAvailable && !providerCatalogKnown;
   const showProviderUnavailable = noProviderAvailable && !providerCatalogPending;
   const providerSetupInstanceId = noProviderAvailable
@@ -1431,14 +1441,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
   const editPromptFromTraitsStable = useStableCallback(editPromptFromTraits);
   const promptUltrathink = readPromptUltrathink(prompt);
 
-  const [inlineRestingControlsHost, setInlineRestingControlsHost] = useState<HTMLDivElement | null>(
-    null,
-  );
-  const {
-    controlsRef: restingComposerControlsRef,
-    attachControls: attachRestingComposerControls,
-    controlsVisible: restingControlsVisible,
-  } = useRestingComposerControlsLayout(inlineRestingControlsHost);
+  const restingComposerControlsRef = useRef<HTMLDivElement>(null);
   const pendingPrimaryAction = activePendingProgress
     ? {
         questionIndex: activePendingProgress.questionIndex,
@@ -2800,12 +2803,8 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
   });
   const hasBlockingComposerTopDrawer = pendingUserInputs.length > 0;
   const composerControlsCollapsed = isComposerCollapsedMobile;
-  // The collapsed mobile web composer keeps a second controls row inside the card.
-  const showInlineRestingControls = isComposerCollapsedMobile;
-  const composerControlsHidden = showInlineRestingControls && !restingControlsVisible;
   // Popovers and menus stack above app modals, so one left open would cover Settings or Usage.
-  const composerMenusClosed = composerControlsHidden || hiddenThread;
-  if (composerMenusClosed && isComposerModelPickerOpen) {
+  if (hiddenThread && isComposerModelPickerOpen) {
     setIsComposerModelPickerOpen(false);
   }
   const collapsedComposerImagePreviews =
@@ -2921,6 +2920,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
             : t("Replying to"),
           description: (
             <button
+              data-ui-usage="reply.source"
               type="button"
               className="cursor-pointer hover:text-foreground"
               onClick={() => {
@@ -2956,6 +2956,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
               : {
                   actions: (
                     <Button
+                      data-ui-usage="mode.fallback"
                       size="xs"
                       variant="ghost"
                       onClick={() => handleRuntimeModeChange(runtimeModeCeilingFallback)}
@@ -3512,17 +3513,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
     };
   }, []);
 
-  const openModelPicker = () => {
-    if (composerControlsHidden) {
-      if (composerBlurFrameRef.current !== null) {
-        window.cancelAnimationFrame(composerBlurFrameRef.current);
-        composerBlurFrameRef.current = null;
-      }
-      setIsComposerFocused(true);
-    }
-    setIsComposerModelPickerOpen(true);
-  };
-  const openModelPickerStable = useStableCallback(openModelPicker);
+  const openModelPickerStable = useStableCallback(() => setIsComposerModelPickerOpen(true));
 
   const foldTextAtEndStable = useStableCallback((text: string, bypassAutoAttachment: boolean) => {
     const promptLength = promptRef.current.length;
@@ -3666,6 +3657,38 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
         }
       },
       openStash: () => setIsStashMenuOpen(true),
+      triggerStash: () => {
+        const hasDraft =
+          promptRef.current.trim().length > 0 ||
+          composerImagesRef.current.length > 0 ||
+          composerFilesRef.current.length > 0;
+        if (hasDraft) {
+          void stashCurrentPromptStable();
+        } else if (stashQueue.length > 0) {
+          setIsStashMenuOpen(true);
+        }
+      },
+      canStash: () =>
+        promptRef.current.trim().length > 0 ||
+        composerImagesRef.current.length > 0 ||
+        composerFilesRef.current.length > 0 ||
+        stashQueue.length > 0,
+      hasDraftToStash: () =>
+        promptRef.current.trim().length > 0 ||
+        composerImagesRef.current.length > 0 ||
+        composerFilesRef.current.length > 0,
+      toggleDictation: () => {
+        if (speechInput.state.phase === "recording") {
+          void speechInput.stop();
+          return;
+        }
+        const canStart = speechInput.state.phase === "idle" || speechInput.state.phase === "error";
+        if (canStart && speechInput.available && !dictationDisabled) {
+          void speechInput.start();
+        }
+      },
+      canDictate: () =>
+        speechInput.state.phase === "recording" || (speechInput.available && !dictationDisabled),
       readSnapshot: () => {
         return readComposerSnapshotStable();
       },
@@ -3830,6 +3853,12 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
       compactThreadContextStable,
       stashCurrentPromptStable,
       setIsStashMenuOpen,
+      stashQueue.length,
+      speechInput.available,
+      speechInput.state.phase,
+      speechInput.start,
+      speechInput.stop,
+      dictationDisabled,
     ],
   );
 
@@ -3878,12 +3907,19 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
         onRemoveFile={removeComposerFileFromDraft}
       />
     ) : null;
-  const composerAttachButton = showComposerAttachAction ? (
-    <ComposerAttachButton
-      onOpenPicker={() => composerAttachInputRef.current?.click()}
-      onPickFolder={canPickLocalFolder ? pickComposerFolderStable : undefined}
-    />
-  ) : null;
+  const footerTools = (
+    <div className="flex items-center gap-2 pe-2 empty:pe-0">
+      {showComposerAttachAction && !dictationTakesFooter ? (
+        <ComposerAttachButton
+          onOpenPicker={() => composerAttachInputRef.current?.click()}
+          onPickFolder={canPickLocalFolder ? pickComposerFolderStable : undefined}
+        />
+      ) : null}
+      {interactionMode === "plan" && !dictationTakesFooter ? (
+        <ComposerPlanModeChip onLeave={onLeavePlanMode} />
+      ) : null}
+    </div>
+  );
   return (
     <form
       ref={composerFormRef}
@@ -4015,6 +4051,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
             {showCollapsedMobilePromptRow ? (
               <div className="flex items-center justify-between gap-2 px-3 py-2">
                 <button
+                  data-ui-usage="expand"
                   type="button"
                   data-chat-composer-transition-prompt="true"
                   className={cn(
@@ -4053,6 +4090,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
                   onInterrupt={handleInterruptPrimaryActionStable}
                 >
                   <button
+                    data-ui-usage="send.collapsed"
                     type="button"
                     data-chat-composer-transition-actions="true"
                     className="flex size-8 shrink-0 items-center justify-center rounded-full bg-message-action text-message-action-foreground hover:bg-message-action-hover disabled:opacity-64"
@@ -4245,6 +4283,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
                       offeredPromptSuggestion !== null ? (
                         // The placeholder ignores pointer events so clicks reach the editor; only this hint opts back in.
                         <button
+                          data-ui-usage="suggestion"
                           type="button"
                           tabIndex={-1}
                           aria-label={t("Use suggested prompt")}
@@ -4316,39 +4355,34 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
               <div
                 data-chat-composer-footer="true"
                 className={cn(
-                  "flex min-w-0 flex-nowrap items-center overflow-visible px-2 pb-2",
+                  "grid min-w-0 grid-cols-[auto_minmax(0,1fr)_auto] items-center gap-y-2 px-2 pb-2",
                   pendingUserInputs.length > 0 && "pt-2",
                   showMobilePendingAnswerActions &&
                     speechInput.state.phase === "idle" &&
-                    "hidden sm:flex",
+                    "hidden sm:grid",
                 )}
               >
-                {composerAttachButton && !dictationTakesFooter ? (
-                  <div className="me-2">{composerAttachButton}</div>
-                ) : null}
-                {interactionMode === "plan" && !dictationTakesFooter ? (
-                  <div className="me-2">
-                    <ComposerPlanModeChip onLeave={onLeavePlanMode} />
-                  </div>
-                ) : null}
+                {!isComposerFooterCompact && footerTools}
+                <div
+                  data-chat-composer-controls="footer"
+                  data-chat-composer-footer-controls="true"
+                  className={cn(
+                    "relative flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1",
+                    isComposerFooterCompact ? "col-span-full" : "justify-end",
+                    dictationTakesFooter && "hidden",
+                  )}
+                >
+                  {composerControls}
+                </div>
+                {isComposerFooterCompact && footerTools}
                 <div
                   data-chat-composer-actions="right"
                   data-chat-composer-transition-actions="true"
                   data-chat-composer-primary-actions-compact={
                     isComposerPrimaryActionsCompact ? "true" : "false"
                   }
-                  className="flex min-w-0 flex-1 flex-nowrap items-center justify-end gap-2"
+                  className="col-start-3 ms-2 flex min-w-0 items-center justify-end gap-2"
                 >
-                  <div
-                    data-chat-composer-controls="footer"
-                    data-chat-composer-footer-controls="true"
-                    className={cn(
-                      "relative flex min-w-0 flex-1 items-center justify-end gap-0.5",
-                      dictationTakesFooter && "hidden",
-                    )}
-                  >
-                    {composerControls}
-                  </div>
                   <ComposerFooterPrimaryActions
                     // Stop state belongs to one thread; the composer stays mounted across threads.
                     key={`${environmentId}:${activeThreadId ?? "new"}`}
@@ -4440,25 +4474,13 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
                 </div>
               </div>
             )}
-            {showInlineRestingControls ? (
-              <div className="h-8">
-                <div
-                  ref={setInlineRestingControlsHost}
-                  className="absolute bottom-2 inset-x-4 min-w-0"
-                >
-                  <div
-                    ref={attachRestingComposerControls}
-                    data-chat-composer-resting-controls="true"
-                    aria-hidden={restingControlsVisible ? undefined : true}
-                    inert={restingControlsVisible ? undefined : true}
-                    className={cn(
-                      "relative flex w-max min-w-0 max-w-full items-center gap-1 text-muted-foreground/70 [&_button]:text-xs!",
-                      !restingControlsVisible && "invisible",
-                    )}
-                  >
-                    {composerControls}
-                  </div>
-                </div>
+            {isComposerCollapsedMobile ? (
+              <div
+                ref={restingComposerControlsRef}
+                data-chat-composer-resting-controls="true"
+                className="relative flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1 px-3 pb-2 text-muted-foreground/70 [&_button]:text-xs!"
+              >
+                {composerControls}
               </div>
             ) : null}
           </div>

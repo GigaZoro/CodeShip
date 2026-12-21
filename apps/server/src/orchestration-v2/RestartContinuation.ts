@@ -522,6 +522,14 @@ export const continueRestartedRun = Effect.fn("RestartContinuation.continueResta
                 sourceRunId: input.sourceRunId,
                 cause: error.cause,
               }),
+            // A run no longer cancelled passes the resume gate as an automatic retry instead.
+            OrchestratorResumeRefusedError: (error) =>
+              Effect.logInfo("orchestration-v2.restart-retry.refused", {
+                threadId: input.threadId,
+                sourceRunId: input.sourceRunId,
+                cause: error.detail,
+              }),
+            OrchestratorContinuationSnoozedError: () => Effect.void,
             OrchestratorRuntimeModeAboveCeilingError: () =>
               Effect.logInfo("orchestration-v2.restart-retry.above-ceiling", {
                 threadId: input.threadId,

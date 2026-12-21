@@ -16,6 +16,7 @@ import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
 import * as SqlClient from "effect/sql/SqlClient";
 import * as AccountRouting from "./AccountRouting.ts";
+import { evaluateRecoveryScarcity } from "./RecoveryResumeGuard.ts";
 import { verifyInitializedAutoRoute } from "./autoQuotaRetry.ts";
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
 import * as ApiCreditRecovery from "../provider/ApiCreditRecovery.ts";
@@ -27,7 +28,7 @@ import * as ProjectionStore from "./ProjectionStore.ts";
 import { assert, describe, it } from "@effect/vitest";
 import { MessageId, NodeId, ProjectId, RunId, ThreadId } from "@t3tools/contracts/baseSchemas";
 import { DEFAULT_MODEL } from "@t3tools/contracts/model";
-import type { ModelSelection } from "@t3tools/contracts/modelSelection";
+import type { AutoRoutingConstraints, ModelSelection } from "@t3tools/contracts/modelSelection";
 import {
   AUTH_REFRESH_FAILED_FAILURE_CODE,
   type OrchestrationV2Run,
@@ -52,6 +53,7 @@ import {
   autoLimitFailoverTarget,
   automaticAccountEligibility,
   failoverLimitedLaunch,
+  nextAutoFailoverRoomAt,
   routeAccount,
   startedAutoRoute,
   threadLimitStand,
@@ -118,6 +120,28 @@ const settings = (order: ReadonlyArray<ProviderInstanceId>) => ({
 
 const opus: ModelSelection = { instanceId: third, model: "claude-opus-5-5" };
 
+const runUnderway = (
+  threadId: ThreadId,
+  instanceId: ProviderInstanceId,
+  model: string,
+): OrchestrationV2Run => ({
+  id: RunId.make(`run:${threadId}`),
+  threadId,
+  ordinal: 1,
+  providerInstanceId: instanceId,
+  modelSelection: { instanceId, model },
+  providerThreadId: null,
+  userMessageId: MessageId.make(`message:${threadId}`),
+  rootNodeId: NodeId.make(`node:${threadId}`),
+  activeAttemptId: null,
+  status: "running",
+  requestedAt: DateTime.makeUnsafe(nowMs),
+  startedAt: DateTime.makeUnsafe(nowMs),
+  completedAt: null,
+  checkpointId: null,
+  contextHandoffId: null,
+});
+
 describe("pay-per-use account priority", () => {
   const full = {
     checkedAt: "2026-11-03T11:59:00.000Z",
@@ -143,6 +167,7 @@ describe("pay-per-use account priority", () => {
         unpricedUsage: false,
         cycleStart: "2026-11-01T00:00:00.000Z",
         cycleEnd,
+        billingConfirmedUntil: cycleEnd,
         estimatedRemainingUsd: 46.5,
         checkedAt: "2026-11-03T11:59:00.000Z",
         spendUsd: 3.5,
@@ -160,6 +185,48 @@ describe("pay-per-use account priority", () => {
     mcpSignInsNeeded: new Map(),
   });
 
+  const recovery = (account: ServerProvider) =>
+    evaluateRecoveryScarcity({
+      ...input([account]),
+      targetInstanceId: account.instanceId,
+      targetModel: opus.model,
+      sourceDriver: claude,
+      startedByUser: false,
+    });
+
+  it("defers credit-funded recovery even when a grant expires before a healthy plan", () => {
+    const credit = api("available", "2026-11-03T18:00:00.000Z");
+    const plan = provider(second, {
+      payPerUse: credit.payPerUse!,
+      usageLimits: { ...full, windows: [{ ...full.windows[0]!, usedPercent: 20 }] },
+    });
+    for (const account of [credit, plan]) {
+      assert.deepEqual(recovery(account), { kind: "defer", reason: "target_would_spend_credits" });
+    }
+  });
+
+  it("preserves recovery deferral when no sibling can take the turn", () => {
+    const owner = provider(second, {
+      auth: { status: "authenticated", funding: "included" },
+      usageLimits: full,
+      payPerUse: api("available").payPerUse!,
+    });
+    const selection = { instanceId: second, model: opus.model };
+    assert.deepEqual(recovery(owner), {
+      kind: "defer",
+      reason: "low_remaining_headroom",
+      remainingPercent: 0,
+    });
+    assert.deepEqual(
+      startedAutoRoute({
+        ...input([owner]),
+        selection,
+        acceptsRecovery: () => recovery(owner).kind === "allow",
+      }),
+      { kind: "stay", selection },
+    );
+  });
+
   it.each([
     [
       "excludes pay-per-use accounts even beside an eligible plan",
@@ -174,10 +241,10 @@ describe("pay-per-use account priority", () => {
       [],
     ],
     [
-      "excludes pay-per-use even ahead of extra plan credits",
+      "excludes both pay-per-use accounts and paid Claude extra usage",
       provider(second, { usageLimits: { ...full, credits: { unlimited: false, balance: "50" } } }),
       "available",
-      [second],
+      [],
     ],
     [
       "spent API credits stay unavailable with no reset clock",
@@ -443,11 +510,11 @@ describe("pay-per-use account priority", () => {
       },
     ],
   ])("ranks plan accounts as usual when the API account %s", (_, account, overrides) => {
-    // Expiry order would pick the third account. Without it, the second has more headroom.
+    // Outside the final day, only API billing order would pick the third account.
     const search = input([
       { ...api("available"), ...account },
       plan(second, "2026-11-06T12:00:00.000Z"),
-      plan(third, "2026-11-04T12:00:00.000Z", 60),
+      plan(third, "2026-11-04T13:00:00.000Z", 60),
     ]);
     const context = {
       ...search,
@@ -613,13 +680,13 @@ describe("pay-per-use account priority", () => {
     });
     assert.deepEqual(
       accountsWithRoom(input([api("available"), plan, early])).map((account) => account.instanceId),
-      [second],
+      [],
     );
     assert.deepEqual(
       accountsWithRoom(input([api("exhausted"), plan, provider(third)])).map(
         (account) => account.instanceId,
       ),
-      [third, second],
+      [third],
     );
   });
 });
@@ -982,7 +1049,7 @@ describe("limits from usage meters without a prior runtime refusal (AB#10467)", 
       expectedLimitedModels: [] as ReadonlyArray<string>,
     },
     {
-      name: "claude extra usage with usageAllowed=false and missing meters stays runnable",
+      name: "claude extra usage with usageAllowed=false and missing meters has no plan allowance",
       account: provider(primary, {
         usageLimits: {
           checkedAt,
@@ -991,7 +1058,9 @@ describe("limits from usage meters without a prior runtime refusal (AB#10467)", 
           windows: [],
         },
       }),
-      expectedAccounts: [] as ReadonlyArray<readonly [ProviderInstanceId, string | null]>,
+      expectedAccounts: [[primary, null]] as ReadonlyArray<
+        readonly [ProviderInstanceId, string | null]
+      >,
       expectedLimitedModels: [] as ReadonlyArray<string>,
     },
     {
@@ -1289,6 +1358,7 @@ describe("usageHolds and retryAccount for disabled and consolidated API-credit a
     grantUsd: 200,
     cycleStart: "2026-11-26T00:00:00.000Z",
     cycleEnd: "2026-12-26T00:00:00.000Z",
+    billingConfirmedUntil: "2026-12-26T00:00:00.000Z",
     balanceState: "exhausted",
     checkedAt: "2026-12-09T12:55:00.000Z",
     exhaustedAt: "2026-12-09T12:55:00.000Z",
@@ -1345,6 +1415,78 @@ describe("usageHolds and retryAccount for disabled and consolidated API-credit a
         ),
       ),
     );
+
+  it.effect("requires positive local billing evidence before offering a credit check", () =>
+    Effect.gen(function* () {
+      const { billingConfirmedUntil: _old, ...legacy } = exhaustedCredit(primary);
+      const holds = yield* holdsFor([
+        provider(primary, {
+          usageLimits: weeklyLimits(100, "2026-12-12T14:00:00.000Z"),
+          payPerUse: legacy,
+        }),
+      ]);
+      assert.isFalse(holds.some((hold) => hold.apiCredit === true));
+      const confirmed = yield* holdsFor([
+        provider(primary, {
+          usageLimits: weeklyLimits(100, "2026-12-12T14:00:00.000Z"),
+          payPerUse: { ...legacy, billingConfirmedUntil: legacy.cycleEnd },
+        }),
+      ]);
+      assert.isTrue(confirmed.some((hold) => hold.apiCredit === true));
+    }),
+  );
+
+  it.effect(
+    "surfaces a disabled charge stop as a billing warning without offering a credit check",
+    () =>
+      Effect.gen(function* () {
+        const holds = yield* holdsFor([
+          provider(primary, {
+            enabled: false,
+            payPerUse: exhaustedCredit(primary, {
+              enabled: false,
+              chargeStopped: true,
+              unattested: true,
+            }),
+          }),
+          provider(second, {
+            payPerUse: exhaustedCredit(second, { enabled: false, unattested: true }),
+          }),
+        ]);
+        assert.deepEqual(holds, [{ instanceId: primary, chargeStopped: true }]);
+      }),
+  );
+
+  it.effect(
+    "clears an API refusal only after a newer credit success, never a later plan reading",
+    () =>
+      Effect.gen(function* () {
+        const refusal = {
+          refusedAt: "2026-12-09T15:00:00.000Z",
+          resetAt: "2026-12-10T10:00:00.000Z",
+          apiCredit: true as const,
+        };
+        const holds = yield* holdsFor(
+          [primary, second].map((id) =>
+            provider(id, {
+              usageLimits: weeklyLimits(100, "2026-12-12T14:00:00.000Z"),
+              payPerUse: exhaustedCredit(id, {
+                balanceState: "available",
+                checkedAt: id === primary ? creditAt : refusal.refusedAt,
+              }),
+            }),
+          ),
+          new Map([
+            [primary, [refusal]],
+            [second, [refusal]],
+          ]),
+        );
+        assert.deepEqual(
+          holds.map(({ instanceId }) => instanceId),
+          [second],
+        );
+      }),
+  );
 
   it.effect("omits disabled, unavailable, and signed-out accounts even when refusals exist", () =>
     Effect.gen(function* () {
@@ -1481,10 +1623,10 @@ describe("usageHolds and retryAccount for disabled and consolidated API-credit a
           assert.isUndefined(secondRetry.apiCreditChecked);
           assert.deepEqual(yield* Ref.get(checks), []);
           assert.deepEqual(yield* Ref.get(lifts), [primary, second]);
-          // Retrying a plan-exhausted consolidated account with enabled exhausted API credits runs the credit check.
+          // A routine retry, including one requested by MCP, only releases the plan hold.
           const thirdRetry = yield* routing.retryAccount(third);
-          assert.strictEqual(thirdRetry.apiCreditChecked, true);
-          assert.deepEqual(yield* Ref.get(checks), [third]);
+          assert.isUndefined(thirdRetry.apiCreditChecked);
+          assert.deepEqual(yield* Ref.get(checks), []);
           assert.deepEqual(yield* Ref.get(lifts), [primary, second, third]);
         }).pipe(Effect.provide(layer));
       }),
@@ -1572,7 +1714,8 @@ describe("usageHolds and retryAccount for disabled and consolidated API-credit a
             expectedHolds: [],
           },
           {
-            label: "consolidated with exhausted plan and extra usage balance has no hold",
+            label:
+              "paid extra usage on an exhausted plan does not remove a refused API credit hold",
             providers: [
               provider(primary, {
                 usageLimits: {
@@ -1582,11 +1725,10 @@ describe("usageHolds and retryAccount for disabled and consolidated API-credit a
                 payPerUse: exhaustedCredit(primary, { cycleEnd: "2026-12-26T00:00:00.000Z" }),
               }),
             ],
-            expectedHolds: [],
+            expectedHolds: [{ instanceId: primary, apiCredit: true }],
           },
           {
-            label:
-              "checkable apiCredit hold with stale model-scoped refusal still runs Check API credit on first retry",
+            label: "a stale model refusal never turns a plan retry into an API credit check",
             providers: [
               provider(primary, {
                 usageLimits: weeklyLimits(100, "2026-12-12T14:00:00.000Z"),
@@ -1595,7 +1737,7 @@ describe("usageHolds and retryAccount for disabled and consolidated API-credit a
             ],
             refusals: new Map([[primary, [modelRefusal]]]),
             expectedHolds: [{ instanceId: primary, apiCredit: true }],
-            retryChecks: [primary],
+            retryChecks: [],
           },
           {
             label: "legacy pay-per-use blocked by earlier-expiring peer plan has no hold",
@@ -2267,6 +2409,7 @@ describe("releasing a held account", () => {
               grantUsd: 200,
               cycleStart: "2026-11-26T00:00:00.000Z",
               cycleEnd: "2026-12-26T00:00:00.000Z",
+              billingConfirmedUntil: "2026-12-26T00:00:00.000Z",
               balanceState: "exhausted",
               checkedAt: "2026-12-09T11:00:00.000Z",
               spendUsd: null,
@@ -4101,11 +4244,23 @@ describe("verified funding for automatic admission", () => {
   );
 
   it.effect.each([
-    { driver: "codex", model: "gpt-6.2-astra", optionId: "reasoningEffort", retrying: false },
-    { driver: "antigravity", model: "gemini-4-neon", optionId: "thought_level", retrying: true },
+    {
+      driver: "codex",
+      model: "gpt-6.2-astra",
+      optionId: "reasoningEffort",
+      retrying: false,
+      primaryCheck: "stalls",
+    },
+    {
+      driver: "antigravity",
+      model: "gemini-4-neon",
+      optionId: "thought_level",
+      retrying: true,
+      primaryCheck: "fails",
+    },
   ] as const)(
-    "rechecks unavailable $driver accounts before choosing an Auto route (retry=$retrying)",
-    ({ driver, model, optionId, retrying }) =>
+    "rechecks unavailable $driver accounts before choosing an Auto route (retry=$retrying, the other check $primaryCheck)",
+    ({ driver, model, optionId, retrying, primaryCheck }) =>
       Effect.gen(function* () {
         yield* TestClock.setTime(nowMs);
         const instanceId = ProviderInstanceId.make(driver);
@@ -4206,7 +4361,9 @@ describe("verified funding for automatic admission", () => {
                         Effect.andThen(
                           id === instanceId
                             ? Ref.set(snapshots, [ready, signedOut]).pipe(Effect.as(ready))
-                            : Effect.never,
+                            : primaryCheck === "fails"
+                              ? Effect.fail(new ProviderRegistry.AutoStartAccountUnanswered())
+                              : Effect.never,
                         ),
                       ),
                   }),
@@ -4777,6 +4934,20 @@ describe("prepaid Codex credits", () => {
     );
   });
 
+  it("never treats a beyond-plan balance as prepaid even with an account grant", () => {
+    const account = codexAccount(paid);
+    const row = {
+      ...account,
+      usageLimits: {
+        ...account.usageLimits!,
+        credits: { billing: "beyond-plan" as const, balance: "45.00", unlimited: false },
+      },
+    };
+    const input = context([row], [paid]);
+    assert.isNull(AccountRouting.creditUse(row, input));
+    assert.isEmpty(accountsWithRoom({ ...input, driver: codexDriver, model }));
+  });
+
   it("leaves Claude's extra usage out", () => {
     const extraUsage = provider(primary, {
       usageLimits: {
@@ -5275,24 +5446,6 @@ describe("prepaid Codex credits", () => {
     }),
   );
 
-  const runUnderway = (threadId: ThreadId, instanceId: ProviderInstanceId): OrchestrationV2Run => ({
-    id: RunId.make(`run:${threadId}`),
-    threadId,
-    ordinal: 1,
-    providerInstanceId: instanceId,
-    modelSelection: { instanceId, model },
-    providerThreadId: null,
-    userMessageId: MessageId.make(`message:${threadId}`),
-    rootNodeId: NodeId.make(`node:${threadId}`),
-    activeAttemptId: null,
-    status: "running",
-    requestedAt: DateTime.makeUnsafe(nowMs),
-    startedAt: DateTime.makeUnsafe(nowMs),
-    completedAt: null,
-    checkpointId: null,
-    contextHandoffId: null,
-  });
-
   it.effect.each([
     {
       name: "stops a turn once its spending reaches the cap",
@@ -5339,8 +5492,8 @@ describe("prepaid Codex credits", () => {
         ...("allowance" in input ? { allowance: input.allowance } : {}),
         underway: {
           runs: [
-            runUnderway("threadId" in input ? input.threadId : allowed, paid),
-            runUnderway(delegate, spare),
+            runUnderway("threadId" in input ? input.threadId : allowed, paid, model),
+            runUnderway(delegate, spare, model),
           ],
           reads,
         },
@@ -5409,6 +5562,7 @@ describe("MCP sign-ins in the layer", () => {
                           unpricedUsage: false,
                           cycleStart: "2026-09-01T00:00:00.000Z",
                           cycleEnd: "2026-12-01T00:00:00.000Z",
+                          billingConfirmedUntil: "2026-12-01T00:00:00.000Z",
                           estimatedRemainingUsd: 48,
                           balanceState: "available",
                           checkedAt: "2026-11-03T11:59:00.000Z",
@@ -5734,6 +5888,150 @@ describe("soft-drain avoidance and headroom spreading", () => {
     resetsAt,
   });
 
+  it.effect(
+    "counts runs underway for account ranking and failover while keeping pinned choices",
+    () =>
+      Effect.gen(function* () {
+        yield* TestClock.setTime(nowMs);
+        const busy = runUnderway(ThreadId.make("thread:busy"), primary, opus.model);
+        const active = yield* Ref.make<ReadonlyArray<OrchestrationV2Run>>([busy]);
+        const reads = yield* Ref.make(0);
+        const layer = AccountRouting.layer.pipe(
+          Layer.provide(
+            Layer.mergeAll(
+              ServerSettings.layerTest(settings([primary, second, third])),
+              Layer.mock(ProviderMcp.ProviderMcp)({
+                discover: () => Effect.succeedSome([]),
+                listLoaded: () => Effect.succeedSome([]),
+              }),
+              Layer.mock(ProjectionStore.ProjectionStoreV2)({
+                getUsageLimitedProviderInstances: () => Effect.succeed(new Map()),
+                getRunsUnderwayOn: (ids) =>
+                  Ref.get(active).pipe(
+                    Effect.tap(() => Ref.update(reads, (count) => count + 1)),
+                    Effect.map((runs) =>
+                      runs.filter((run) => ids.includes(run.providerInstanceId)),
+                    ),
+                  ),
+              }),
+              Layer.mock(ProviderRegistry.ProviderRegistry)({
+                // Started Auto routes move only to accounts with verified plan funding.
+                getProviders: Effect.succeed(
+                  [
+                    withUsage(primary, [session(20)]),
+                    withUsage(second, [session(24)]),
+                    withUsage(third, [session(100)]),
+                  ].map((p) => ({ ...p, auth: { ...p.auth, funding: "included" as const } })),
+                ),
+              }),
+            ),
+          ),
+        );
+        yield* Effect.gen(function* () {
+          const routing = yield* AccountRouting.AccountRouting;
+          const selection = { ...opus, instanceId: primary };
+          const request = { projectId, selection };
+          assert.deepEqual(
+            yield* routing.route({ ...request, currentInstanceId: null }),
+            selection,
+          );
+          assert.deepEqual(yield* routing.failoverLaunch(request), { selection, failover: null });
+          assert.equal(yield* Ref.get(reads), 0);
+          const ranked = routing.accountsWithRoom({ driver: claude, projectId, model: opus.model });
+          // One active run costs six points, more than the four-point difference in room.
+          assert.deepEqual(
+            (yield* ranked).map((account) => account.instanceId),
+            [second, primary],
+          );
+          const moved = yield* routing.failoverLaunch({ projectId, selection: opus });
+          assert.equal(moved.selection.instanceId, second);
+          assert.equal(yield* Ref.get(reads), 2);
+          const started = yield* routing.routeStartedAuto!({ projectId, selection: opus });
+          assert.equal(started.kind === "same_provider" && started.selection.instanceId, second);
+          assert.equal(yield* Ref.get(reads), 3);
+          yield* Ref.set(active, []);
+          assert.deepEqual(
+            (yield* ranked).map((account) => account.instanceId),
+            [primary, second],
+          );
+        }).pipe(Effect.provide(layer));
+      }),
+  );
+
+  const rank = (
+    providers: ReadonlyArray<ServerProvider>,
+    activeRuns: ReadonlyMap<ProviderInstanceId, number>,
+    preferEarliestReset = false,
+  ) =>
+    accountsWithRoom({
+      projectId,
+      model: opus.model,
+      driver: claude,
+      providers,
+      settings: settings(providers.map((entry) => entry.instanceId)),
+      activeRuns,
+      recordedLimits: new Map(),
+      mcpSignInsNeeded: signIns(),
+      nowMs,
+      preferEarliestReset,
+    }).map(({ instanceId }) => instanceId);
+
+  it("ranks unread accounts between healthy and soft-draining accounts and preserves ties", () => {
+    const fourth = ProviderInstanceId.make("fourth");
+    const fleet = [
+      withUsage(third, [session(93)]),
+      provider(fourth),
+      provider(second),
+      withUsage(primary, [session(80)]),
+    ];
+    for (const scheduled of [false, true]) {
+      assert.deepEqual(rank(fleet, new Map([[primary, 5]]), scheduled), [
+        primary,
+        fourth,
+        second,
+        third,
+      ]);
+      const draining = withUsage(third, [session(88)]);
+      const busy = withUsage(primary, [session(85)]);
+      for (const order of [
+        [draining, busy],
+        [busy, draining],
+      ]) {
+        assert.deepEqual(rank(order, new Map([[primary, 10]]), scheduled), [primary, third]);
+      }
+    }
+  });
+
+  it("deducts six points per run before comparing headroom and weekly resets", () => {
+    const busy = withUsage(primary, [session(20)]);
+    const idle = withUsage(second, [session(30)]);
+    for (const order of [
+      [busy, idle],
+      [idle, busy],
+    ]) {
+      assert.deepEqual(rank(order, new Map([[primary, 3]])), [second, primary]);
+      assert.deepEqual(rank(order, new Map([[primary, 1]])), [primary, second]);
+    }
+    const earlier = withUsage(third, [session(40), weekly(40, "2026-11-05T00:00:00.000Z")]);
+    const later = withUsage(second, [session(40), weekly(40)]);
+    const noReset = withUsage(primary, [session(40)]);
+    const allBusy = new Map([
+      [primary, 1],
+      [second, 1],
+      [third, 1],
+    ]);
+    assert.deepEqual(rank([noReset, later, earlier], allBusy), [third, second, primary]);
+    assert.deepEqual(rank([earlier, later, noReset], allBusy), [third, second, primary]);
+    const fourth = ProviderInstanceId.make("fourth");
+    const fleet = [
+      withUsage(fourth, [session(90)]),
+      withUsage(primary, [session(20), weekly(20)]),
+      withUsage(second, [session(30), weekly(30)]),
+      withUsage(third, [session(30), weekly(30, "2026-11-05T00:00:00.000Z")]),
+    ];
+    assert.deepEqual(rank(fleet, new Map([[primary, 4]])), [third, second, primary, fourth]);
+  });
+
   it("avoids soft-draining accounts on new threads even when earlier in saved failover order", () => {
     const providers = [
       withUsage(primary, [session(90), weekly(30)]),
@@ -5900,7 +6198,31 @@ describe("soft-drain avoidance and headroom spreading", () => {
     );
   });
 
-  it("avoids soft-draining accounts on scheduled runs, then prefers earliest weekly reset, headroom, and saved order", () => {
+  it("uses the last weekly allowance on its final day for new and scheduled work", () => {
+    const lastDay = "2026-11-04T12:00:00.000Z";
+    for (const preferEarliestReset of [false, true]) {
+      const pick = (first: ServerProvider) =>
+        accountsWithRoom({
+          projectId,
+          settings: settings([primary, second]),
+          providers: [first, withUsage(second, [weekly(20)])],
+          recordedLimits: new Map(),
+          mcpSignInsNeeded: signIns(),
+          driver: claude,
+          model: "claude-opus-5-5",
+          nowMs,
+          preferEarliestReset,
+        })[0]?.instanceId;
+      assert.equal(pick(withUsage(primary, [weekly(95, lastDay)])), primary);
+      assert.equal(pick(withUsage(primary, [weekly(90, "2026-11-04T00:00:00.000Z")])), primary);
+      assert.equal(pick(withUsage(primary, [weekly(95, "2026-11-04T12:00:00.001Z")])), second);
+      assert.equal(pick(withUsage(primary, [weekly(100, lastDay)])), second);
+      assert.equal(pick(withUsage(primary, [session(95), weekly(95, lastDay)])), second);
+      assert.equal(pick(withUsage(primary, [weekly(95, lastDay, "seven_day_sonnet")])), second);
+    }
+  });
+
+  it("avoids soft-draining accounts before their final day on scheduled runs, then prefers earliest weekly reset, headroom, and saved order", () => {
     const base = {
       projectId,
       settings: settings([primary, second, third]),
@@ -5917,7 +6239,7 @@ describe("soft-drain avoidance and headroom spreading", () => {
       accountsWithRoom({
         ...base,
         providers: [
-          withUsage(primary, [weekly(93, "2026-11-04T00:00:00.000Z")]),
+          withUsage(primary, [weekly(93, "2026-11-04T13:00:00.000Z")]),
           withUsage(second, [weekly(20, "2026-11-08T00:00:00.000Z")]),
           withUsage(third, [weekly(50, "2026-11-06T00:00:00.000Z")]),
         ],
@@ -5953,7 +6275,7 @@ describe("soft-drain avoidance and headroom spreading", () => {
   });
 
   it("preserves plan-usage precedence over prepaid credits and metered/API-key accounts, and MCP sign-in precedence", () => {
-    // 1. Subscription plan account (40% used or even 95% soft-draining) beats metered/API-key accounts (no windows / 100% headroom).
+    // 1. Subscription plan usage takes precedence over metered/API-key accounts with unread room.
     const apiKeyAccount = provider(primary, {
       auth: { status: "authenticated", type: "apiKey" },
     });
@@ -6275,7 +6597,7 @@ describe("soft-drain avoidance and headroom spreading", () => {
         preferEarliestReset: true,
         providers: [
           provider(primary),
-          withUsage(second, [weekly(93, "2026-11-04T00:00:00.000Z")]),
+          withUsage(second, [weekly(93, "2026-11-04T13:00:00.000Z")]),
           withUsage(third, [weekly(30, "2026-11-08T00:00:00.000Z")]),
         ],
       }).map((account) => account.instanceId),
@@ -6480,8 +6802,14 @@ describe("startedAutoRoute and autoLimitFailoverTarget", () => {
       startedAutoRoute({
         ...base,
         providers: [
-          provider(primary, { usageLimits: healthyReading }),
-          provider(second, { usageLimits: healthyReading }),
+          provider(primary, {
+            auth: { status: "authenticated", funding: "included" },
+            usageLimits: healthyReading,
+          }),
+          provider(second, {
+            auth: { status: "authenticated", funding: "included" },
+            usageLimits: healthyReading,
+          }),
         ],
       }),
       { kind: "stay", selection: { instanceId: primary, model: "claude-opus-5-5" } },
@@ -6491,8 +6819,14 @@ describe("startedAutoRoute and autoLimitFailoverTarget", () => {
       startedAutoRoute({
         ...base,
         providers: [
-          provider(primary, { usageLimits: limitedReading }),
-          provider(second, { usageLimits: healthyReading }),
+          provider(primary, {
+            auth: { status: "authenticated", funding: "included" },
+            usageLimits: limitedReading,
+          }),
+          provider(second, {
+            auth: { status: "authenticated", funding: "included" },
+            usageLimits: healthyReading,
+          }),
         ],
       }),
       { kind: "same_provider", selection: { instanceId: second, model: "claude-opus-5-5" } },
@@ -6502,18 +6836,147 @@ describe("startedAutoRoute and autoLimitFailoverTarget", () => {
       startedAutoRoute({
         ...base,
         providers: [
-          provider(primary, { usageLimits: limitedReading }),
-          provider(second, { usageLimits: limitedReading }),
+          provider(primary, {
+            auth: { status: "authenticated", funding: "included" },
+            usageLimits: limitedReading,
+          }),
+          provider(second, {
+            auth: { status: "authenticated", funding: "included" },
+            usageLimits: limitedReading,
+          }),
         ],
       }),
       { kind: "reroute" },
     );
   });
 
+  it.each([
+    { authType: "gemini-api-key", allowed: false },
+    { authType: "agent-platform", allowed: false },
+    { authType: "oauth-personal", allowed: true },
+  ] as const)(
+    "rechecks $authType when an Auto fallback carries stale included funding",
+    ({ authType, allowed }) => {
+      const driver = ProviderDriverKind.make("antigravity");
+      const model = "gemini-3.1-pro";
+      const current = ProviderInstanceId.make("ag_current");
+      const target = ProviderInstanceId.make("ag_candidate");
+      const models = [
+        {
+          slug: model,
+          name: "Gemini",
+          isCustom: false,
+          capabilities: null,
+          funding: "included" as const,
+        },
+      ];
+      const candidate = provider(target, {
+        driver,
+        models,
+        auth: {
+          status: "authenticated",
+          type: authType,
+          funding: allowed ? "included" : "metered",
+        },
+        usageLimits: healthyReading,
+      });
+      const context = {
+        settings: {
+          ...settings([current, target]),
+          providerInstances: {
+            [current]: { driver, enabled: true },
+            [target]: { driver, enabled: true },
+          },
+        },
+        providers: [
+          provider(current, {
+            driver,
+            models,
+            auth: { status: "authenticated", type: "oauth-personal", funding: "included" },
+            usageLimits: limitedReading,
+          }),
+          candidate,
+        ],
+        recordedLimits: new Map(),
+        mcpSignInsNeeded: new Map(),
+        nowMs,
+        projectId,
+        driver,
+        model,
+        background: true,
+        selection: { instanceId: current, model, quotaAwareAuto: true },
+      };
+      const retry = autoLimitFailoverTarget(context);
+      assert.equal(retry?.instanceId, allowed ? target : undefined);
+      assert.equal(
+        automaticAccountEligibility(candidate, context).kind,
+        allowed ? "eligible" : "metered",
+      );
+      for (const scheduled of [true, false]) {
+        const accounts = accountsWithRoom({
+          ...context,
+          preferEarliestReset: scheduled,
+          funding: "verified",
+        });
+        assert.equal(
+          accounts.some((entry) => entry.instanceId === target),
+          allowed,
+        );
+      }
+    },
+  );
+
+  it("does not count Claude extra usage as spare plan capacity", () => {
+    const extra = provider(primary, {
+      auth: { status: "authenticated", funding: "included" },
+      usageLimits: {
+        ...limitedReading,
+        credits: { balance: "3", currency: "USD", unlimited: false },
+      },
+    });
+    const context = {
+      settings: settings([primary]),
+      providers: [extra],
+      recordedLimits: new Map(),
+      mcpSignInsNeeded: new Map(),
+      projectId,
+      nowMs,
+      driver: claude,
+      model: opus.model,
+    };
+    assert.deepEqual(accountsWithRoom(context), []);
+    assert.equal(automaticAccountEligibility(extra, context).kind, "usage_limited");
+    assert.deepEqual(accountsWithRoom({ ...context, funding: "verified" }), []);
+  });
+
+  it("does not keep an Auto owner after losing workspace proof or choose a metered replacement", () => {
+    const context = {
+      settings: settings([primary, second]),
+      providers: [
+        provider(primary, {
+          usageLimits: healthyReading,
+          auth: { status: "authenticated", fundingScope: "workspace", funding: "included" },
+        }),
+        provider(second, {
+          usageLimits: healthyReading,
+          auth: { status: "authenticated", funding: "metered" },
+        }),
+      ],
+      recordedLimits: new Map(),
+      mcpSignInsNeeded: new Map(),
+      nowMs,
+      projectId,
+      selection: { instanceId: primary, model: opus.model, quotaAwareAuto: true },
+    };
+    assert.deepEqual(startedAutoRoute(context), { kind: "reroute" });
+    assert.equal(autoLimitFailoverTarget(context), undefined);
+  });
+
   it("skips pay-per-use accounts and respects runtimeMode during cross-provider Auto limit failover", () => {
     const codexId = ProviderInstanceId.make("codex_plan");
     const apiId = ProviderInstanceId.make("claude_api");
     const codexAccount = provider(codexId, {
+      auth: { status: "authenticated", funding: "included" },
       driver: ProviderDriverKind.make("codex"),
       models: [
         {
@@ -6557,16 +7020,336 @@ describe("startedAutoRoute and autoLimitFailoverTarget", () => {
     };
 
     // Full-access thread does not fail over onto a provider that only supports approval-required.
-    assert.isUndefined(autoLimitFailoverTarget({ ...ctx, runtimeMode: "full-access" }, undefined));
+    assert.isUndefined(autoLimitFailoverTarget({ ...ctx, runtimeMode: "full-access" }));
     // Compatible runtimeMode moves onto Codex plan allowance and never onto the pay-per-use Claude account.
-    assert.deepEqual(
-      autoLimitFailoverTarget({ ...ctx, runtimeMode: "approval-required" }, undefined),
-      {
-        instanceId: codexId,
-        model: "gpt-6.2-astra",
-        options: [{ id: "reasoningEffort", value: "xhigh" }],
-        quotaAwareAuto: true,
+    assert.deepEqual(autoLimitFailoverTarget({ ...ctx, runtimeMode: "approval-required" }), {
+      instanceId: codexId,
+      model: "gpt-6.2-astra",
+      options: [{ id: "reasoningEffort", value: "xhigh" }],
+      quotaAwareAuto: true,
+    });
+  });
+
+  describe("a limited Auto chat whose task asked for a tier", () => {
+    const codex = ProviderDriverKind.make("codex");
+    const antigravity = ProviderDriverKind.make("antigravity");
+    const codexId = ProviderInstanceId.make("codex_plan");
+    const antigravityId = ProviderInstanceId.make("antigravity_plan");
+    const listed = (...slugs: ReadonlyArray<string>) =>
+      slugs.map((slug) => ({ slug, name: slug, isCustom: false, capabilities: null }));
+    const claudeModels = [
+      ...autoOpusModels,
+      ...listed("claude-sonnet-5-5", "claude-fable-5-2", "claude-haiku-5-5"),
+    ];
+    const planAccount = (id: ProviderInstanceId, overrides: Partial<ServerProvider>) =>
+      provider(id, { auth: { status: "authenticated", funding: "included" }, ...overrides });
+    const limitedCodex = planAccount(codexId, {
+      driver: codex,
+      models: listed("gpt-6.2-astra", "gpt-6.2-sol"),
+      usageLimits: limitedReading,
+    });
+    const claudeAccount = planAccount(primary, {
+      models: claudeModels,
+      usageLimits: healthyReading,
+    });
+    const chat = (providers: ReadonlyArray<ServerProvider>, model: string) => ({
+      settings: {
+        ...settings(providers.map((account) => account.instanceId)),
+        providerInstances: Object.fromEntries(
+          providers.map(({ instanceId, driver }) => [instanceId, { driver, enabled: true }]),
+        ),
       },
+      providers,
+      recordedLimits: new Map(),
+      mcpSignInsNeeded: new Map(),
+      nowMs,
+      projectId,
+      selection: { instanceId: providers[0]!.instanceId, model, quotaAwareAuto: true },
+    });
+    const moved = (
+      input: ReturnType<typeof chat>,
+      routingConstraints: AutoRoutingConstraints | undefined,
+    ) => {
+      const target = autoLimitFailoverTarget({ ...input, routingConstraints }, undefined);
+      return target && [target.instanceId, target.model];
+    };
+
+    it("rejects the requested tier without included funding, even with a healthy quota reading", () => {
+      const unverified = provider(primary, { models: claudeModels, usageLimits: healthyReading });
+      const input = chat([limitedCodex, unverified], "gpt-6.2-astra");
+      assert.isUndefined(moved(input, { capabilityTier: "standard" }));
+    });
+
+    it.each<[AutoRoutingConstraints | undefined, string]>([
+      [undefined, "claude-opus-5-5"],
+      [{ excludeVendorFamily: "openai" }, "claude-opus-5-5"],
+      [{ capabilityTier: "fast" }, "claude-haiku-5-5"],
+      [{ capabilityTier: "standard" }, "claude-sonnet-5-5"],
+      [{ capabilityTier: "standard", minTier: "standard" }, "claude-sonnet-5-5"],
+      [{ capabilityTier: "standard", minTier: "deep" }, "claude-opus-5-5"],
+      [{ capabilityTier: "deep" }, "claude-opus-5-5"],
+      [{ capabilityTier: "deep", minTier: "deep" }, "claude-opus-5-5"],
+      [{ capabilityTier: "frontier", minTier: "deep" }, "claude-opus-5-5"],
+      [{ minTier: "fast" }, "claude-opus-5-5"],
+    ])("moves %o from Codex to %s on the Claude account", (constraints, model) => {
+      const input = chat([limitedCodex, claudeAccount], "gpt-6.2-astra");
+      assert.deepEqual(moved(input, constraints), [primary, model]);
+    });
+
+    it("picks the provider with the nearest tier, and its own provider when both are as near", () => {
+      const carbon = planAccount(antigravityId, {
+        driver: antigravity,
+        models: listed("gemini-4-carbon"),
+        usageLimits: healthyReading,
+      });
+      const opusOnly = planAccount(primary, {
+        models: autoOpusModels,
+        usageLimits: healthyReading,
+      });
+      const standard = { capabilityTier: "standard" } as const;
+      assert.deepEqual(moved(chat([limitedCodex, opusOnly, carbon], "gpt-6.2-astra"), standard), [
+        antigravityId,
+        "gemini-4-carbon",
+      ]);
+
+      // Only Sonnet is out of usage, so the same account still has Haiku and Opus.
+      const sonnetLimited = planAccount(primary, {
+        models: claudeModels,
+        usageLimits: {
+          ...healthyReading,
+          windows: [
+            ...healthyReading.windows,
+            {
+              ...limitedReading.windows[0]!,
+              id: "sonnet",
+              scope: { models: ["claude-sonnet-5-5"] },
+            },
+          ],
+        },
+      });
+      const started = (...others: ReadonlyArray<ServerProvider>) =>
+        chat([sonnetLimited, ...others], "claude-sonnet-5-5");
+      const sol = planAccount(codexId, {
+        driver: codex,
+        models: listed("gpt-6.2-sol"),
+        usageLimits: healthyReading,
+      });
+      assert.deepEqual(moved(started(carbon), standard), [antigravityId, "gemini-4-carbon"]);
+      assert.deepEqual(moved(started(sol), standard), [primary, "claude-haiku-5-5"]);
+    });
+
+    it("waits instead of moving, or waking, for a model below the floor", () => {
+      const deep = { capabilityTier: "deep", minTier: "deep" } as const;
+      const below = { models: listed("claude-sonnet-5-5", "claude-haiku-5-5") };
+      const healthy = planAccount(primary, { ...below, usageLimits: healthyReading });
+      assert.isUndefined(moved(chat([limitedCodex, healthy], "gpt-6.2-astra"), deep));
+
+      const limited = planAccount(primary, { ...below, usageLimits: limitedReading });
+      const waiting = chat([limitedCodex, limited], "gpt-6.2-astra");
+      const wakeAt = (routingConstraints: AutoRoutingConstraints) =>
+        nextAutoFailoverRoomAt({ ...waiting, routingConstraints });
+      assert.equal(wakeAt({ capabilityTier: "deep" }), Date.parse(limitedUntil));
+      assert.isNull(wakeAt(deep));
+    });
+
+    describe("an Antigravity account whose default is an orchestrator model", () => {
+      const spareId = ProviderInstanceId.make("antigravity_spare");
+      const byDefault = (slug: string, name = slug) => ({
+        slug,
+        name,
+        aliases: ["antigravity-default"],
+        isDefault: true,
+        isCustom: false,
+        capabilities: null,
+      });
+      const account = (
+        instanceId: ProviderInstanceId,
+        usageLimits: typeof healthyReading,
+        models: ReadonlyArray<ServerProvider["models"][number]>,
+      ) =>
+        planAccount(instanceId, {
+          driver: antigravity,
+          models: [...models],
+          // Antigravity reads an untagged window as no meter of its models.
+          usageLimits: {
+            ...usageLimits,
+            windows: usageLimits.windows.map((window) => ({
+              ...window,
+              scope: "account" as const,
+            })),
+          },
+        });
+      const orchestratorDefault = (
+        instanceId: ProviderInstanceId,
+        usageLimits: typeof healthyReading,
+        defaultModel = "gemini-pro-orchestrator",
+      ) =>
+        account(instanceId, usageLimits, [
+          byDefault(defaultModel),
+          // Without thinking levels, Neon is no Auto profile, so failover falls back to the default.
+          ...listed("gemini-4-neon"),
+        ]);
+      const astraOnly = planAccount(codexId, {
+        driver: codex,
+        models: listed("gpt-6.2-astra"),
+        usageLimits: limitedReading,
+      });
+      const asked: ReadonlyArray<AutoRoutingConstraints | undefined> = [
+        undefined,
+        { capabilityTier: "deep" },
+      ];
+
+      it.each(asked)("never moves a chat there from another provider (%o)", (constraints) => {
+        const healthy = orchestratorDefault(antigravityId, healthyReading);
+        assert.isUndefined(moved(chat([astraOnly, healthy], "gpt-6.2-astra"), constraints));
+      });
+
+      it("still moves a chat to a single-agent default", () => {
+        const carbon = orchestratorDefault(antigravityId, healthyReading, "gemini-4-carbon");
+        assert.deepEqual(moved(chat([astraOnly, carbon], "gpt-6.2-astra"), undefined), [
+          antigravityId,
+          "gemini-4-carbon",
+        ]);
+      });
+
+      it.each(asked)("never moves a chat there from its own provider (%o)", (constraints) => {
+        const limited = orchestratorDefault(antigravityId, limitedReading);
+        // No same-model sibling: the only alternative would be a meta-orchestrator.
+        const spare = account(spareId, healthyReading, [byDefault("gemini-pro-orchestrator")]);
+        assert.isUndefined(moved(chat([limited, spare], "gemini-4-neon"), constraints));
+      });
+
+      it.each(asked)(
+        "keeps the requested single-agent model on a verified sibling (%o)",
+        (constraints) => {
+          const limited = orchestratorDefault(antigravityId, limitedReading);
+          const spare = orchestratorDefault(spareId, healthyReading);
+          assert.deepEqual(moved(chat([limited, spare], "gemini-4-neon"), constraints), [
+            spareId,
+            "gemini-4-neon",
+          ]);
+        },
+      );
+
+      it.each(asked)("never wakes a waiting chat for it (%o)", (constraints) => {
+        const limited = orchestratorDefault(antigravityId, limitedReading);
+        const waiting = chat([astraOnly, limited], "gpt-6.2-astra");
+        assert.isNull(nextAutoFailoverRoomAt({ ...waiting, routingConstraints: constraints }));
+      });
+
+      describe("named like another account's default", () => {
+        // The limited account offers its default, Neon; the healthy one names its orchestrator Neon.
+        const neonAccount = (usageLimits: typeof healthyReading) =>
+          account(antigravityId, usageLimits, [
+            byDefault("gemini-4-neon"),
+            ...listed("gemini-exp"),
+          ]);
+        const orchestrator = "google/gemini-pro-orchestrator-neon";
+        const namedNeon = (usageLimits: typeof healthyReading) =>
+          account(spareId, usageLimits, [byDefault(orchestrator, "gemini-4-neon")]);
+        const earlierReset = {
+          ...limitedReading,
+          windows: limitedReading.windows.map((window) => ({
+            ...window,
+            resetsAt: "2026-11-03T14:00:00.000Z",
+          })),
+        };
+
+        it.each(asked)("never moves a chat to it from another provider (%o)", (constraints) => {
+          const providers = [astraOnly, neonAccount(limitedReading), namedNeon(healthyReading)];
+          assert.isUndefined(moved(chat(providers, "gpt-6.2-astra"), constraints));
+        });
+
+        it.each(asked)("never moves a chat to it from its own provider (%o)", (constraints) => {
+          const providers = [neonAccount(limitedReading), namedNeon(healthyReading)];
+          assert.isUndefined(moved(chat(providers, "gemini-exp"), constraints));
+          assert.isUndefined(moved(chat(providers, "gemini-4-neon"), constraints));
+        });
+
+        it.each(asked)("never wakes a waiting chat for its reset (%o)", (constraints) => {
+          const providers = [astraOnly, neonAccount(limitedReading), namedNeon(earlierReset)];
+          const waiting = { ...chat(providers, "gpt-6.2-astra"), routingConstraints: constraints };
+          assert.equal(nextAutoFailoverRoomAt(waiting), Date.parse(limitedUntil));
+        });
+
+        it("still runs it as a fallback the user configured", () => {
+          const providers = [astraOnly, namedNeon(healthyReading)];
+          const configured = {
+            ...chat(providers, "gpt-6.2-astra"),
+            fallbackModelSelections: [{ instanceId: spareId, model: orchestrator }],
+          };
+          assert.deepEqual(moved(configured, undefined), [spareId, orchestrator]);
+        });
+      });
+    });
+
+    it.effect("reads the tier its task asked for before a queued or later turn moves", () =>
+      Effect.gen(function* () {
+        yield* TestClock.setTime(nowMs);
+        const asked = { capabilityTier: "standard" } as const;
+        const threadId = ThreadId.make("thread:asked-for-a-tier");
+        let unreadable = false;
+        const runId = RunId.make("run:queued");
+        const reads: Array<ReadonlyArray<string | undefined>> = [];
+        const input = chat([limitedCodex, claudeAccount], "gpt-6.2-astra");
+        const layer = AccountRouting.layer.pipe(
+          Layer.provide(
+            Layer.mergeAll(
+              ServerSettings.layerTest({
+                providerInstances: input.settings.providerInstances,
+                failoverLimitedThreads: true,
+              }).pipe(Layer.orDie),
+              Layer.mock(ProviderRegistry.ProviderRegistry)({
+                getProviders: Effect.succeed(input.providers),
+              }),
+              Layer.mock(ProjectionStore.ProjectionStoreV2)({
+                getUsageLimitedProviderInstances: () => Effect.succeed(new Map()),
+                getAutoRoutingConstraints: (...read) =>
+                  unreadable
+                    ? Effect.fail(new ProjectionStore.ProjectionStoreReadError({ threadId }))
+                    : Effect.sync(() => {
+                        reads.push(read);
+                        return asked;
+                      }),
+              }),
+              Layer.mock(ProviderMcp.ProviderMcp)({
+                listLoaded: () => Effect.succeedNone,
+                discover: () => Effect.succeedNone,
+              }),
+            ),
+          ),
+        );
+        yield* Effect.gen(function* () {
+          const routing = yield* AccountRouting.AccountRouting;
+          const launch = {
+            selection: { instanceId: codexId, model: "gpt-6.2-astra" },
+            projectId,
+            requesterThreadId: threadId,
+          };
+          const queue = {
+            threadLimited: false,
+            runtimeMode: "full-access",
+            sameDriverOnly: false,
+            runId,
+          } as const;
+          const queued = yield* routing.failoverLaunch({
+            ...launch,
+            queue: { ...queue, auto: true },
+          });
+          assert.equal(queued.selection.model, "claude-sonnet-5-5");
+          assert.deepEqual(yield* routing.routeStartedAuto!(launch), {
+            kind: "reroute",
+            routingConstraints: asked,
+          });
+          assert.deepEqual(reads, [[threadId, runId], [threadId]]);
+
+          // A pinned chat's queued turn asked Auto for nothing.
+          yield* routing.failoverLaunch({ ...launch, queue: { ...queue, auto: false } });
+          assert.lengthOf(reads, 2);
+          unreadable = true;
+          assert.equal((yield* routing.routeStartedAuto!(launch)).kind, "unavailable");
+        }).pipe(Effect.provide(layer));
+      }),
     );
   });
 

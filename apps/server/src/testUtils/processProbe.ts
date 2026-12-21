@@ -46,6 +46,9 @@ export const makeProcessProbe = Effect.gen(function* () {
   }
   return {
     port: address.port,
+    release: Effect.sync(() => {
+      for (const socket of sockets) socket.end();
+    }),
     started: Deferred.await(started).pipe(
       Effect.timeout("4 seconds"),
       TestClock.withLive,

@@ -308,6 +308,13 @@ export function layerWithRegistry<Error>(
     readonly wrapProjectionStore?: (
       store: ProjectionStore.ProjectionStoreV2Shape,
     ) => ProjectionStore.ProjectionStoreV2Shape;
+    readonly wrapEffectOutbox?: (
+      outbox: EffectOutbox.EffectOutboxV2Shape,
+    ) => EffectOutbox.EffectOutboxV2Shape;
+    /** Lets a test fail the project reads of the workspace folders alone, not the orchestrator's. */
+    readonly wrapWorkspaceFoldersProjectStore?: (
+      store: ProjectStore.ProjectStoreV2["Service"],
+    ) => ProjectStore.ProjectStoreV2["Service"];
     readonly managedPolicy?: ManagedPolicyDocument;
     /** The instances the ingestor reads snapshots from, such as an endpoint behind a hub. */
     readonly providerInstances?: Partial<
@@ -391,7 +398,15 @@ export function layerWithRegistry<Error>(
       ),
     ),
   ).pipe(Layer.orDie);
-  const layerEffectOutboxProvided = EffectOutbox.layer.pipe(Layer.provide(layerDatabase));
+  const wrapEffectOutbox = options.wrapEffectOutbox;
+  const layerEffectOutboxProvided = (
+    wrapEffectOutbox === undefined
+      ? EffectOutbox.layer
+      : Layer.effect(
+          EffectOutbox.EffectOutboxV2,
+          Effect.map(EffectOutbox.EffectOutboxV2, wrapEffectOutbox),
+        ).pipe(Layer.provide(EffectOutbox.layer))
+  ).pipe(Layer.provide(layerDatabase));
   const wrapProjectionStore = options.wrapProjectionStore;
   const layerProjectionStore =
     wrapProjectionStore === undefined
@@ -419,6 +434,10 @@ export function layerWithRegistry<Error>(
   const layerCommandReceiptStoreProvided = CommandReceiptStore.layer.pipe(
     Layer.provide(layerDatabase),
   );
+  const layerGitVcsDriver = GitVcsDriver.layer.pipe(
+    Layer.provide(layerServerConfig),
+    Layer.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
+  );
   const layerProviderEventIngestorProvided = ProviderEventIngestor.layer.pipe(
     Layer.provide(
       Layer.mergeAll(
@@ -429,10 +448,7 @@ export function layerWithRegistry<Error>(
         layerEventSinkProvided,
         IdAllocator.layer,
         ThreadCommandExecutor.layer,
-        GitVcsDriver.layer.pipe(
-          Layer.provide(layerServerConfig),
-          Layer.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
-        ),
+        layerGitVcsDriver,
       ),
     ),
   );
@@ -448,17 +464,21 @@ export function layerWithRegistry<Error>(
           Layer.provide(layerVcsDriverRegistry),
           Layer.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
         );
-  const layerCheckpointServiceProvided = CheckpointService.layer.pipe(
+  const wrapWorkspaceFoldersProjectStore = options.wrapWorkspaceFoldersProjectStore;
+  const layerWorkspaceFolders = WorkspaceFolders.layer.pipe(
     Layer.provide(
-      Layer.mergeAll(
-        layerCheckpointStore,
-        IdAllocator.layer,
-        WorkspaceFolders.layer.pipe(
-          Layer.provide(layerStores),
-          Layer.provide(TaskFolderStore.layer.pipe(Layer.provide(layerDatabase))),
-        ),
-      ),
+      wrapWorkspaceFoldersProjectStore === undefined
+        ? Layer.empty
+        : Layer.effect(
+            ProjectStore.ProjectStoreV2,
+            Effect.map(ProjectStore.ProjectStoreV2, wrapWorkspaceFoldersProjectStore),
+          ).pipe(Layer.provide(layerStores)),
     ),
+    Layer.provide(layerStores),
+    Layer.provide(TaskFolderStore.layer.pipe(Layer.provide(layerDatabase))),
+  );
+  const layerCheckpointServiceProvided = CheckpointService.layer.pipe(
+    Layer.provide(Layer.mergeAll(layerCheckpointStore, IdAllocator.layer, layerWorkspaceFolders)),
   );
   const layerContextHandoffServiceProvided = ContextHandoffService.layer.pipe(
     Layer.provide(IdAllocator.layer),
@@ -606,7 +626,9 @@ export function layerWithRegistry<Error>(
         layerRunExecutionServiceProvided,
         layerServerSettings,
         TaskFolderStore.layer.pipe(Layer.provide(layerDatabase)),
+        layerWorkspaceFolders,
         ThreadForkService.layer,
+        layerGitVcsDriver,
       ),
     ),
   );
@@ -617,6 +639,7 @@ export function layerWithRegistry<Error>(
         dispatch: orchestrator.dispatch,
         getThreadRecords: orchestrator.getThreadRecords,
         getThreadProjection: orchestrator.getThreadProjection,
+        deliverRunAbort: orchestrator.deliverRunAbort,
         recoverDelegatedTask: orchestrator.recoverDelegatedTask,
         cancelDelegatedTask: orchestrator.cancelDelegatedTask,
         delegatedTaskResultPending: orchestrator.delegatedTaskResultPending,

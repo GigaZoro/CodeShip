@@ -967,20 +967,18 @@ export const make = Effect.gen(function* () {
         Effect.forEach(
           projects,
           (project) =>
-            project.repositoryIdentity != null
-              ? Effect.succeed(project)
-              : repositoryIdentities.resolve(project.workspaceRoot).pipe(
-                  Effect.map((repositoryIdentity) => ({ ...project, repositoryIdentity })),
-                  // Taken for no repository, the project would drop out of the list unseen.
-                  Effect.mapError(
-                    (cause) =>
-                      new PullRequestOperationError({
-                        operation: "listProjects",
-                        detail: "A project's repository could not be read from Git.",
-                        cause,
-                      }),
-                  ),
-                ),
+            repositoryIdentities.resolve(project.workspaceRoot, { forPullRequests: true }).pipe(
+              Effect.map((repositoryIdentity) => ({ ...project, repositoryIdentity })),
+              // Taken for no repository, the project would drop out of the list unseen.
+              Effect.mapError(
+                (cause) =>
+                  new PullRequestOperationError({
+                    operation: "listProjects",
+                    detail: "A project's repository could not be read from Git.",
+                    cause,
+                  }),
+              ),
+            ),
           { concurrency: REPOSITORY_CONCURRENCY },
         ),
       ),

@@ -60,6 +60,7 @@ import {
   type DesktopWslState,
   type EnvironmentId,
   type FilesystemBrowseResult,
+  type KeybindingCommand,
   SourceControlProviderKind,
   PRIMARY_LOCAL_ENVIRONMENT_ID,
   resolveEnvironmentMachineKind,
@@ -72,7 +73,7 @@ import {
   ChevronsUpDownIcon,
   ActivityIcon,
   ArrowLeftIcon,
-  BellDotIcon,
+  ShieldQuestionMarkIcon,
   BlocksIcon,
   BugIcon,
   NotebookTextIcon,
@@ -150,6 +151,7 @@ import {
 } from "./promptLinks/copyPromptLink";
 import { updateClientSettings, useClientSettings } from "../hooks/useSettings";
 import { useStableCallback } from "../hooks/useStableCallback";
+import { reportCommandRun, reportShortcutRun } from "../shortcuts/commandRuns";
 import { readLocalApi } from "../localApi";
 import { configuredHostedAppUrl } from "../hostedPairing";
 import { desktopLocalBackendId } from "../connection/desktopLocal";
@@ -215,6 +217,7 @@ import { resolvePastedPath } from "@t3tools/shared/path";
 import {
   dispatchCommandPalette,
   getCommandPaletteReturnFocus,
+  runPendingCommandPaletteAction,
   useCommandPaletteMount,
   useCommandPaletteStore,
 } from "../commandPaletteStore";
@@ -262,6 +265,7 @@ import {
   getCommandPaletteInputPlaceholder,
   getCommandPaletteMode,
   ITEM_ICON_CLASS,
+  PALETTE_SHORTCUT_OPTIONS,
   RECENT_THREAD_LIMIT,
   RECENT_THREADS_GROUP,
   createCommandPaletteSearchState,
@@ -273,6 +277,7 @@ import {
   errorMessage,
   getEnvironmentBrowsePlatform,
   remoteProjectInputPlaceholder,
+  palettePickCommandId,
   reduceCommandPaletteSearchState,
   type SearchOverlayMode,
 } from "./CommandPalette.logic";
@@ -308,6 +313,13 @@ import {
   useCommandPalettePortForwardItem,
 } from "./CommandPalettePortForwardItems";
 import {
+  GIT_ACTIONS_REPO_GROUP_PREFIX,
+  resolveLiveGitActionsGroups,
+  resolveLiveThreadServersGroups,
+  useCommandPaletteThreadDetailsAndComposerItems,
+} from "./CommandPaletteThreadDetailsItems";
+import { setRequestedPaletteGitRepository } from "./chat/chatPaletteTarget";
+import {
   CommandPaletteVirtualizedResults,
   scrollCommandPaletteRowIntoView,
 } from "./CommandPaletteResults";
@@ -325,6 +337,7 @@ import { openUseInAnotherApp } from "./mcp/UseInAnotherAppDialog";
 import { ProjectContentSearchDialog } from "./search/ProjectContentSearchDialog";
 import { primaryServerKeybindingsAtom } from "../state/server";
 import {
+  effectiveChatKeybindings,
   formatShortcutLabel,
   resolveShortcutCommand,
   threadJumpIndexFromCommand,
@@ -342,6 +355,7 @@ import {
 } from "@t3tools/client-runtime/state/project-grouping";
 import { buildSidebarProjectPickerEntries } from "../sidebarProjectGrouping";
 import { navigationActionItems } from "./CommandPaletteNavigationItems";
+import { useNavigateToMainApp } from "./sidebar/mainAppLocation";
 import { useNavigationCapabilities } from "./sidebar/useNavigationAvailability";
 import { PullRequestGlyph } from "~/components/pullRequest/pullRequestIcons";
 import { readIssueListPreferences } from "~/components/issue/issueListPreferences";
@@ -482,6 +496,7 @@ function CommandPaletteDialog(props: {
       data-palette-mode={props.mode}
       data-testid="command-palette"
       finalFocus={() => {
+        if (runPendingCommandPaletteAction()) return false;
         if (restoreWorkspaceFocusFromPalette()) return false;
         const returnFocus = getCommandPaletteReturnFocus();
         if (returnFocus === false) return false;
@@ -525,6 +540,7 @@ function OpenCommandPaletteDialog(props: {
   const router = useRouter();
   const navigate = useNavigate();
   const navigationCapabilities = useNavigationCapabilities();
+  const navigateToMainApp = useNavigateToMainApp();
   const reopenLastArchivedThread = useReopenLastArchivedThread();
   const openSetupWizard = useOpenSetupWizard();
   const pathname = useLocation({ select: (location) => location.pathname });
@@ -540,6 +556,9 @@ function OpenCommandPaletteDialog(props: {
   );
   const linkedThreadSearch = initialSearch.linkedThreadSearch;
   const [opensOnRecentThreads] = useState(() => props.openIntent?.kind === "recent-threads");
+  const [countedChoicesOf, setCountedChoicesOf] = useState<KeybindingCommand | null>(() =>
+    props.openIntent?.kind === "search" ? (props.openIntent.choicesOf ?? null) : null,
+  );
   const [newThreadMachineId] = useState(() =>
     props.openIntent?.kind === "new-thread-in" ? (props.openIntent.environmentId ?? null) : null,
   );
@@ -619,9 +638,12 @@ function OpenCommandPaletteDialog(props: {
   const sidebarFolderControls = useSidebarFolderControls();
   const folderActions = useThreadFolderActions();
   const serverConfigs = useServerConfigs();
-  const activeThreadServerConfig = serverConfigs.get(
-    activeThread?.environmentId ?? ("" as EnvironmentId),
-  );
+  const currentProjectEnvironmentId =
+    activeThread?.environmentId ?? activeDraftThread?.environmentId ?? null;
+  const activeThreadServerConfig =
+    currentProjectEnvironmentId === null
+      ? undefined
+      : serverConfigs.get(currentProjectEnvironmentId);
   // Same offer as ChatView: side chats do not nest or start from subagents.
   const sideChatParent =
     activeThread &&
@@ -686,7 +708,14 @@ function OpenCommandPaletteDialog(props: {
         delegatedUnderParent,
       ),
   );
-  const keybindings = useAtomValue(primaryServerKeybindingsAtom);
+  const primaryKeybindings = useAtomValue(primaryServerKeybindingsAtom);
+  const keybindings = effectiveChatKeybindings(
+    primaryKeybindings,
+    currentProjectEnvironmentId !== null && currentProjectEnvironmentId !== primaryEnvironmentId
+      ? (activeThreadServerConfig?.keybindings ?? [])
+      : primaryKeybindings,
+    PALETTE_SHORTCUT_OPTIONS,
+  );
   const nextNeedsYou = nextNeedsYouThread(
     useAtomValue(environmentThreadShells.needsYouThreadsAtom).threads,
     activeThread ? { environmentId: activeThread.environmentId, threadId: activeThread.id } : null,
@@ -950,8 +979,6 @@ function OpenCommandPaletteDialog(props: {
   const supportsThreadFind =
     environments.find((environment) => environment.environmentId === activeThread?.environmentId)
       ?.serverConfig?.threadFind === true;
-  const currentProjectEnvironmentId =
-    activeThread?.environmentId ?? activeDraftThread?.environmentId ?? null;
   const currentProjectId = activeThread?.projectId ?? activeDraftThread?.projectId ?? null;
   const scratchTargetEnvironmentId = scratchEnvironmentId(currentProjectEnvironmentId);
   const supportsTriage = (environmentId: EnvironmentId | null) =>
@@ -977,6 +1004,30 @@ function OpenCommandPaletteDialog(props: {
   const currentThreadActionItems = useCommandPaletteThreadActions({
     threadRef: activeThread ? scopeThreadRef(activeThread.environmentId, activeThread.id) : null,
     projectCwd: currentProjectCwd,
+  });
+  const activeRouteThreadKey = previewPanelThreadRef
+    ? scopedThreadKey(previewPanelThreadRef)
+    : null;
+  const activeProjectGroupForDetails =
+    (contextualProjectRef
+      ? projectGroups.find((group) =>
+          group.memberProjectRefs.some(
+            (ref) =>
+              ref.environmentId === contextualProjectRef.environmentId &&
+              ref.projectId === contextualProjectRef.projectId,
+          ),
+        )
+      : null) ?? null;
+  const {
+    items: threadDetailsAndComposerItems,
+    gitActionsItem,
+    threadServersItem,
+  } = useCommandPaletteThreadDetailsAndComposerItems({
+    routeThreadKey: activeRouteThreadKey,
+    activeThread: activeThread ?? null,
+    activeProjectKey: activeProjectGroupForDetails?.projectKey ?? null,
+    composerHandleRef,
+    navigate,
   });
   const currentProjectCwdForBrowse =
     browseEnvironmentId && currentProjectEnvironmentId === browseEnvironmentId
@@ -1763,7 +1814,7 @@ function OpenCommandPaletteDialog(props: {
       searchTerms: ["needs you", "approval", "question", "failed", "inbox", "next", "attention"],
       title: t("Next thread that needs you"),
       description: nextNeedsYou.title,
-      icon: <BellDotIcon className={ITEM_ICON_CLASS} />,
+      icon: <ShieldQuestionMarkIcon className={ITEM_ICON_CLASS} />,
       shortcutCommand: "thread.nextNeedsYou",
       run: async () => {
         await navigate({
@@ -1803,6 +1854,7 @@ function OpenCommandPaletteDialog(props: {
   }
 
   if (portForwardItem) actionItems.push(portForwardItem);
+  actionItems.push(...threadDetailsAndComposerItems);
 
   const promptLinkTarget = paletteRouteTarget
     ? paletteRouteTarget.kind === "server"
@@ -2098,7 +2150,7 @@ function OpenCommandPaletteDialog(props: {
 
   actionItems.push(themeEditorItem);
 
-  actionItems.push(...navigationActionItems(navigationCapabilities, navigate));
+  actionItems.push(...navigationActionItems(navigationCapabilities, navigate, navigateToMainApp));
 
   if (
     environments.some(
@@ -2360,6 +2412,18 @@ function OpenCommandPaletteDialog(props: {
     });
   }
 
+  const requestedGitRepoKey =
+    currentView?.groups[0]?.value.startsWith(GIT_ACTIONS_REPO_GROUP_PREFIX) === true
+      ? currentView.groups[0].value.slice(GIT_ACTIONS_REPO_GROUP_PREFIX.length)
+      : null;
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- notifies the thread's Git palette bridge which tracked repository submenu is open so it mounts on demand
+  useEffect(() => {
+    setRequestedPaletteGitRepository(requestedGitRepoKey);
+    return () => setRequestedPaletteGitRepository(null);
+  }, [requestedGitRepoKey]);
+
+  const liveGitActionsGroups = resolveLiveGitActionsGroups(currentView, gitActionsItem);
+  const liveThreadServersGroups = resolveLiveThreadServersGroups(currentView, threadServersItem);
   const rootGroups = buildRootGroups({ actionItems, recentThreadItems }, t);
   const sourceSelectionViewValue =
     addProjectEnvironmentId === null ? null : `sources:${addProjectEnvironmentId}`;
@@ -2384,17 +2448,23 @@ function OpenCommandPaletteDialog(props: {
             ]
           : currentView?.groups[0]?.value.startsWith(PORT_FORWARD_GROUP_PREFIX) && portForwardItem
             ? portForwardItem.groups
-            : machineThreadGroup !== null &&
-                currentView?.groups[0]?.value === machineThreadGroup.value
-              ? [machineThreadGroup]
-              : currentView?.groups[0]?.value === "themes"
-                ? changeThemeItem.groups
-                : currentView?.groups[0]?.value === "appearance"
-                  ? changeAppearanceItem.groups
-                  : (currentView?.groups ??
-                    (opensOnRecentThreads && deferredQuery === "" && recentThreadItems.length > 0
-                      ? rootGroups.filter((group) => group.value === RECENT_THREADS_GROUP)
-                      : rootGroups));
+            : liveGitActionsGroups !== null
+              ? liveGitActionsGroups
+              : liveThreadServersGroups !== null
+                ? liveThreadServersGroups
+                : machineThreadGroup !== null &&
+                    currentView?.groups[0]?.value === machineThreadGroup.value
+                  ? [machineThreadGroup]
+                  : currentView?.groups[0]?.value === "themes"
+                    ? changeThemeItem.groups
+                    : currentView?.groups[0]?.value === "appearance"
+                      ? changeAppearanceItem.groups
+                      : (currentView?.groups ??
+                        (opensOnRecentThreads &&
+                        deferredQuery === "" &&
+                        recentThreadItems.length > 0
+                          ? rootGroups.filter((group) => group.value === RECENT_THREADS_GROUP)
+                          : rootGroups));
 
   const isLinkedThreadSearch =
     linkedThreadSearch?.linkedThreads !== undefined && deferredQuery === linkedThreadSearch.query;
@@ -3269,10 +3339,7 @@ function OpenCommandPaletteDialog(props: {
       return;
     }
 
-    const command = resolveShortcutCommand(event, keybindings, {
-      platform: navigator.platform,
-      context: { modelPickerOpen: false, editableFocus: true },
-    });
+    const command = resolveShortcutCommand(event, keybindings, PALETTE_SHORTCUT_OPTIONS);
     if (
       command === null &&
       event.key === "Enter" &&
@@ -3296,6 +3363,8 @@ function OpenCommandPaletteDialog(props: {
     ) {
       event.preventDefault();
       event.stopPropagation();
+      reportShortcutRun(event, command);
+      setCountedChoicesOf(command);
       setHighlightedItemValue(null);
       setQuery(">Snooze");
       return;
@@ -3307,6 +3376,8 @@ function OpenCommandPaletteDialog(props: {
     ) {
       event.preventDefault();
       event.stopPropagation();
+      reportShortcutRun(event, command);
+      setCountedChoicesOf(command);
       setHighlightedItemValue(null);
       setQuery(command === "thread.notifications" ? ">notifications" : ">color");
       return;
@@ -3320,6 +3391,8 @@ function OpenCommandPaletteDialog(props: {
       if (highlightedItem?.kind === "action" && highlightedItem.pin) {
         event.preventDefault();
         event.stopPropagation();
+        reportShortcutRun(event, command);
+        setCountedChoicesOf(null);
         highlightedItem.pin.toggle();
         return;
       }
@@ -3349,8 +3422,14 @@ function OpenCommandPaletteDialog(props: {
       (event as typeof event & { preventBaseUIHandler?: () => void }).preventBaseUIHandler?.();
       event.preventDefault();
       event.stopPropagation();
-      if (matchingItem) {
-        executeItem(matchingItem);
+      if (matchingItem && !matchingItem.disabled) {
+        if (!isJump) {
+          if (command !== null) reportShortcutRun(event, command);
+          runItem(matchingItem);
+        } else if (!event.nativeEvent.repeat) {
+          // A jump key only picks the row it numbers, so it counts as that pick.
+          executeItem(matchingItem);
+        }
       }
       return;
     }
@@ -3358,6 +3437,7 @@ function OpenCommandPaletteDialog(props: {
       event.preventDefault();
       event.stopPropagation();
       if (activeThreadReferenceCopyTarget === null) return;
+      reportShortcutRun(event, command);
       setOpen(false);
       void copyActiveThreadReference();
       return;
@@ -3366,6 +3446,7 @@ function OpenCommandPaletteDialog(props: {
     if (command === "chat.find" && activeThreadKey !== null && !event.nativeEvent.isComposing) {
       event.preventDefault();
       event.stopPropagation();
+      reportShortcutRun(event, command);
       setOpen(false);
       if (supportsThreadFind) openThreadFind(activeThreadKey);
       else
@@ -3497,7 +3578,18 @@ function OpenCommandPaletteDialog(props: {
     if (item.disabled) {
       return;
     }
+    const commandId = palettePickCommandId(
+      item,
+      currentView === null ? null : activeGroups,
+      countedChoicesOf,
+    );
+    if (commandId !== null) reportCommandRun(commandId, "palette");
+    runItem(item);
+  }
 
+  function runItem(item: CommandPaletteActionItem | CommandPaletteSubmenuItem): void {
+    // A key lists its choices for one pick; any later run in the palette is a run of its own.
+    setCountedChoicesOf(null);
     if (item.kind === "submenu") {
       pushPaletteView(item);
       return;

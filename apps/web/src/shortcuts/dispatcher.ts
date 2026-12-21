@@ -1,4 +1,8 @@
-import type { KeybindingCommand, ResolvedKeybindingsConfig } from "@t3tools/contracts";
+import type {
+  KeybindingCommand,
+  MenuActionOrigin,
+  ResolvedKeybindingsConfig,
+} from "@t3tools/contracts";
 
 import { resolveShortcutCommand, type ShortcutMatchContext } from "../keybindings";
 import { isEditableFocused } from "../lib/editableFocus";
@@ -7,6 +11,7 @@ import { isTerminalFocused } from "../lib/terminalFocus";
 import { isModelPickerOpen } from "../modelPickerVisibility";
 import { appAtomRegistry } from "../rpc/atomRegistry";
 import { primaryServerKeybindingsAtom } from "../state/server";
+import { reportCommandRun, reportShortcutRun } from "./commandRuns";
 
 /** Return `false` to let the next scope handle the event. */
 export type CommandHandler = (event: KeyboardEvent) => boolean | void;
@@ -61,27 +66,30 @@ function isInsideKeybindingCapture(target: EventTarget | null): boolean {
   return target instanceof Element && target.closest("[data-keybinding-capture]") !== null;
 }
 
-function scopeCommandHandler(scope: CommandScope, event: KeyboardEvent) {
+function scopeCommand(scope: CommandScope, event: KeyboardEvent) {
   const { commands, options } = scope;
   const command = resolveShortcutCommand(
     event,
     options.keybindings?.() ?? appAtomRegistry.get(primaryServerKeybindingsAtom),
     { context: { ...readFocusContext(event), ...options.context?.() } },
   );
-  return command === null ? undefined : commands[command];
+  const handler = command === null ? undefined : commands[command];
+  return command === null || handler === undefined ? null : { command, handler };
 }
 
 function runScope(scope: CommandScope, event: KeyboardEvent): boolean {
   const { options } = scope;
   if (options.when && !options.when(event)) return false;
   if (options.onKeyDown && options.onKeyDown(event) !== false) return true;
-  const handler = scopeCommandHandler(scope, event);
-  if (handler === undefined) return false;
+  const resolved = scopeCommand(scope, event);
+  if (resolved === null) return false;
   if (isInsideConfirmation(event.target)) {
     event.preventDefault();
     return true;
   }
-  return handler(event) !== false;
+  if (resolved.handler(event) === false) return false;
+  reportShortcutRun(event, resolved.command);
+  return true;
 }
 
 /**
@@ -91,8 +99,7 @@ function runScope(scope: CommandScope, event: KeyboardEvent): boolean {
 export function hasCommandForKeyDown(event: KeyboardEvent): boolean {
   return globalScopes.some(
     (scope) =>
-      (!scope.options.when || scope.options.when(event)) &&
-      scopeCommandHandler(scope, event) !== undefined,
+      (!scope.options.when || scope.options.when(event)) && scopeCommand(scope, event) !== null,
   );
 }
 
@@ -145,9 +152,10 @@ type MenuActionHandler = () => void;
 const menuActionHandlers = new Map<string, MenuActionHandler[]>();
 let menuActionInstalled = false;
 
-export function dispatchMenuAction(action: string): void {
-  const handlers = menuActionHandlers.get(action);
-  handlers?.at(-1)?.();
+/** Counts every action, including those components hear on `onMenuAction` themselves. */
+export function dispatchMenuAction(action: string, origin: MenuActionOrigin = "menu"): void {
+  reportCommandRun(action, origin === "shortcut" ? "keybinding" : "menu");
+  menuActionHandlers.get(action)?.at(-1)?.();
 }
 
 function ensureMenuActionListener() {

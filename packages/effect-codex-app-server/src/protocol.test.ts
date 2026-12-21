@@ -1,5 +1,6 @@
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
+import * as Exit from "effect/Exit";
 import * as Fiber from "effect/Fiber";
 import * as Logger from "effect/Logger";
 import * as Option from "effect/Option";
@@ -7,6 +8,7 @@ import * as PlatformError from "effect/PlatformError";
 import * as Queue from "effect/Queue";
 import * as References from "effect/References";
 import * as Schema from "effect/Schema";
+import * as Scope from "effect/Scope";
 import * as Sink from "effect/Sink";
 import * as Stdio from "effect/Stdio";
 import * as Stream from "effect/Stream";
@@ -1140,6 +1142,99 @@ it.layer(NodeServices.layer)("effect-codex-app-server protocol", (it) => {
         yield* Queue.take(output);
       }).pipe(Effect.scoped);
       assert.equal(terminations, 0);
+    }),
+  );
+
+  it.effect("rejects pending and later requests at once when its scope closes", () =>
+    Effect.gen(function* () {
+      let terminations = 0;
+      const protocolScope = yield* Scope.make();
+      const { stdio, output } = yield* makeInMemoryStdio();
+      const transport = yield* CodexProtocol.makeCodexAppServerPatchedProtocol({
+        stdio,
+        onTermination: () =>
+          Effect.sync(() => {
+            terminations++;
+          }),
+      }).pipe(Scope.provide(protocolScope));
+      const pending = yield* transport.request("config/read", {}).pipe(Effect.forkScoped);
+      yield* Queue.take(output);
+
+      yield* Scope.close(protocolScope, Exit.void);
+
+      for (const request of [Fiber.join(pending), transport.request("config/read", {})]) {
+        const failure = yield* request.pipe(
+          Effect.match({
+            onFailure: (error) => error,
+            onSuccess: () => assert.fail("Expected the closed transport to reject the request"),
+          }),
+        );
+        assert.instanceOf(failure, CodexError.CodexAppServerTransportClosedError);
+      }
+      assert.equal(terminations, 0);
+    }),
+  );
+
+  it.effect(
+    "rejects pending requests when its scope closes while it waits for the exit status",
+    () =>
+      Effect.gen(function* () {
+        const protocolScope = yield* Scope.make();
+        const classifying = yield* Deferred.make<void>();
+        const { stdio, input, output } = yield* makeInMemoryStdio();
+        const transport = yield* CodexProtocol.makeCodexAppServerPatchedProtocol({
+          stdio,
+          terminationError: Deferred.succeed(classifying, undefined).pipe(
+            Effect.andThen(Effect.never),
+          ),
+        }).pipe(Scope.provide(protocolScope));
+        const pending = yield* transport.request("config/read", {}).pipe(Effect.forkScoped);
+        yield* Queue.take(output);
+        yield* Queue.end(input);
+        yield* Deferred.await(classifying);
+
+        yield* Scope.close(protocolScope, Exit.void);
+
+        const failure = yield* Fiber.join(pending).pipe(
+          Effect.match({
+            onFailure: (error) => error,
+            onSuccess: () => assert.fail("Expected the closed transport to reject the request"),
+          }),
+        );
+        assert.instanceOf(failure, CodexError.CodexAppServerTransportClosedError);
+      }),
+  );
+
+  // Each budget makes the reader yield at a different step, so one of them lands between
+  // taking a request out of the pending map and answering it.
+  it.effect("settles a request whose reply arrives as its scope closes", () =>
+    Effect.gen(function* () {
+      const unsettled: Array<number> = [];
+      for (let opsBeforeYield = 1; opsBeforeYield <= 96; opsBeforeYield++) {
+        const settled = yield* Effect.gen(function* () {
+          const protocolScope = yield* Scope.make();
+          const { stdio, input, output } = yield* makeInMemoryStdio();
+          const transport = yield* CodexProtocol.makeCodexAppServerPatchedProtocol({
+            stdio,
+          }).pipe(Scope.provide(protocolScope));
+          const pending = yield* transport.request("config/read", {}).pipe(Effect.forkScoped);
+          yield* Queue.take(output);
+          yield* Queue.offer(input, encodeJsonl({ id: 1, result: {} }));
+          yield* Effect.yieldNow;
+
+          yield* Scope.close(protocolScope, Exit.void);
+
+          const joined = yield* Fiber.join(pending).pipe(
+            Effect.exit,
+            Effect.timeoutOption("1 second"),
+            Effect.forkScoped,
+          );
+          yield* TestClock.adjust("1 second");
+          return Option.isSome(yield* Fiber.join(joined));
+        }).pipe(Effect.scoped, Effect.provideService(References.MaxOpsBeforeYield, opsBeforeYield));
+        if (!settled) unsettled.push(opsBeforeYield);
+      }
+      assert.deepEqual(unsettled, []);
     }),
   );
 

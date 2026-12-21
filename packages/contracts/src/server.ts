@@ -804,8 +804,10 @@ export const ServerConfig = Schema.Struct({
   observability: ServerObservability,
   settings: ServerSettings,
   /**
-   * Opaque key of the settings this environment reads usage with. It changes when a secret
-   * environment value does, which the redacted settings cannot show. Older servers omit it.
+   * Opaque key of what this environment reads usage with: its usage settings and the host
+   * variables that place providers' history. It changes when a secret environment value does,
+   * which the redacted settings cannot show, and when a restart moves that history. Older
+   * servers omit it.
    */
   usageSettingsKey: Schema.optionalKey(Schema.String),
   /** Present when an administrator's policy file manages this environment. */

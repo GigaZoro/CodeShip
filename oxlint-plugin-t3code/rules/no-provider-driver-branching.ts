@@ -1,8 +1,7 @@
-// @effect-diagnostics nodeBuiltinImport:off - oxlint rules run synchronously and read their baseline file once.
 import { defineRule, type ESTree } from "@oxlint/plugins";
-import * as NodeFS from "node:fs";
 import * as Option from "effect/Option";
 
+import { makeRatchet } from "../ratchet.ts";
 import { getPropertyName, resolveStringValue, unwrapExpression } from "../utils.ts";
 
 /** Driver kinds no other code word collides with: any comparison against one is a provider check. */
@@ -40,33 +39,10 @@ const PROVIDER_CODE_PATH = new RegExp(
   "iu",
 );
 
-type Grandfathered = Readonly<Record<string, number>>;
-
-let baseline: Grandfathered | undefined;
-const loadBaseline = (): Grandfathered =>
-  (baseline ??= JSON.parse(
-    NodeFS.readFileSync(
-      new URL("./no-provider-driver-branching.baseline.json", import.meta.url),
-      "utf8",
-    ),
-  ) as Grandfathered);
-
-const readGrandfathered = (options: ReadonlyArray<unknown>): Grandfathered => {
-  const [first] = options;
-  if (typeof first === "object" && first !== null && "grandfathered" in first) {
-    return first.grandfathered as Grandfathered;
-  }
-  return loadBaseline();
-};
-
-/** Files are keyed by their repository path, matched as a suffix so the rule works from any cwd. */
-const allowanceFor = (grandfathered: Grandfathered, filename: string): number => {
-  const normalized = filename.replaceAll("\\", "/");
-  for (const [path, count] of Object.entries(grandfathered)) {
-    if (normalized === path || normalized.endsWith(`/${path}`)) return count;
-  }
-  return 0;
-};
+const ratchet = makeRatchet(
+  "no-provider-driver-branching",
+  "Driver-kind branches allowed per repository path",
+);
 
 type SourceCode = Parameters<typeof resolveStringValue>[0];
 
@@ -119,20 +95,7 @@ export default defineRule({
       description:
         "Disallow branching on a provider's driver kind outside provider code; read a capability or descriptor instead.",
     },
-    schema: [
-      {
-        type: "object",
-        properties: {
-          grandfathered: {
-            type: "object",
-            description:
-              "Driver-kind branches allowed per repository path; defaults to no-provider-driver-branching.baseline.json.",
-            additionalProperties: { type: "number" },
-          },
-        },
-        additionalProperties: false,
-      },
-    ],
+    schema: ratchet.schema,
   },
   create(context) {
     const { sourceCode } = context;
@@ -182,7 +145,7 @@ export default defineRule({
         }
       },
       "Program:exit"() {
-        const allowed = allowanceFor(readGrandfathered(context.options), context.filename);
+        const allowed = ratchet.allowance(context.options, context.filename);
         if (found.length > allowed) {
           for (const node of found) {
             context.report({

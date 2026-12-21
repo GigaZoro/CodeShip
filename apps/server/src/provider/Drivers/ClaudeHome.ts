@@ -132,18 +132,27 @@ export const makeClaudeEnvironment = Effect.fn("makeClaudeEnvironment")(function
   options?: { readonly useApiCredits?: boolean },
 ): Effect.fn.Return<NodeJS.ProcessEnv, never, Path.Path> {
   const resolvedBaseEnv = { ...(baseEnv ?? process.env) };
+  for (const key of Object.keys(resolvedBaseEnv)) {
+    const upper = key.toUpperCase();
+    if (upper === "ANTHROPIC_API_KEY" || upper === "ANTHROPIC_AUTH_TOKEN") {
+      delete resolvedBaseEnv[key];
+    }
+  }
   resolvedBaseEnv.ANTHROPIC_API_KEY = "";
   resolvedBaseEnv.ANTHROPIC_AUTH_TOKEN = "";
   const usesApiKey = options?.useApiCredits ?? config.billingKind === "payPerUse";
   if (usesApiKey) {
-    resolvedBaseEnv.CLAUDE_CODE_OAUTH_TOKEN = "";
-    const apiKey = settingsSecretLiteral(config.apiKey);
-    if (apiKey) resolvedBaseEnv.ANTHROPIC_API_KEY = apiKey;
     // Anthropic's included API credits cover Agent SDK (`sdk-ts`) and `claude -p`,
     // and reject non-SDK entrypoints like `t3-code` with "Credit balance is too low".
     for (const key of Object.keys(resolvedBaseEnv)) {
-      if (key.toUpperCase() === "CLAUDE_CODE_ENTRYPOINT") delete resolvedBaseEnv[key];
+      const upper = key.toUpperCase();
+      if (upper === "CLAUDE_CODE_OAUTH_TOKEN" || upper === "CLAUDE_CODE_ENTRYPOINT") {
+        delete resolvedBaseEnv[key];
+      }
     }
+    resolvedBaseEnv.CLAUDE_CODE_OAUTH_TOKEN = "";
+    const apiKey = settingsSecretLiteral(config.apiKey);
+    if (apiKey) resolvedBaseEnv.ANTHROPIC_API_KEY = apiKey;
     resolvedBaseEnv.CLAUDE_CODE_ENTRYPOINT = "sdk-ts";
   }
   const homePath = config.homePath.trim();

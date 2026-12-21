@@ -16,11 +16,14 @@ import { isProcessAlive } from "@t3tools/shared/processProbe";
 import { formatHostForUrl, isWildcardHost } from "@t3tools/shared/hostClassification";
 import packageJson from "../package.json" with { type: "json" };
 import type * as ServerConfig from "./config.ts";
+import { ServerBuildProvenance } from "./environment/ServerBuildProvenance.ts";
 import * as ProcessRunner from "./processRunner.ts";
 
 export const PersistedServerRuntimeState = Schema.Struct({
   version: Schema.Literal(1),
   pid: Schema.Int,
+  // The release CLI may run in a login shell with a different mask from the checkout worker.
+  umask: Schema.optional(Schema.Int.check(Schema.isBetween({ minimum: 0, maximum: 0o777 }))),
   ownerId: Schema.optional(Schema.String),
   host: Schema.optional(Schema.String),
   privateNetworkOnly: Schema.optional(Schema.Boolean),
@@ -31,6 +34,11 @@ export const PersistedServerRuntimeState = Schema.Struct({
   startedAt: Schema.String,
   serviceManaged: Schema.optional(Schema.Boolean),
   serverVersion: Schema.optional(Schema.String),
+  // Which source the server was built from, null when unknown; absent from older servers. Agents compare
+  // serverCommitSha with a fix's commit to tell whether this machine runs the fix.
+  serverCommitSha: Schema.optional(Schema.NullOr(Schema.String)),
+  buildDirty: Schema.optional(Schema.NullOr(Schema.Boolean)),
+  gitVersion: Schema.optional(Schema.NullOr(Schema.String)),
   // The managed policy this server loaded at startup, null for none; absent from older servers.
   managedPolicy: Schema.optional(
     Schema.NullOr(
@@ -73,7 +81,9 @@ const runtimeOriginForConfig = (
   return `http://${hostname}:${port}`;
 };
 
-export const makePersistedServerRuntimeState = (input: {
+export const makePersistedServerRuntimeState = Effect.fn(
+  "serverRuntimeState.makePersistedServerRuntimeState",
+)(function* (input: {
   readonly config: Pick<
     ServerConfig.ServerConfig["Service"],
     "host" | "privateNetworkOnly" | "devUrl"
@@ -82,10 +92,13 @@ export const makePersistedServerRuntimeState = (input: {
   readonly serviceManaged?: boolean;
   readonly managedPolicy?: PersistedServerRuntimeState["managedPolicy"];
   readonly automaticUpdates?: boolean;
-}): Effect.Effect<PersistedServerRuntimeState> =>
-  Effect.map(DateTime.now, (now) => ({
+}) {
+  const now = yield* DateTime.now;
+  const build = yield* yield* ServerBuildProvenance;
+  const state: PersistedServerRuntimeState = {
     version: 1,
     pid: process.pid,
+    ...((yield* HostProcess.isWindows) ? {} : { umask: process.umask() }),
     ...(input.config.host ? { host: input.config.host } : {}),
     ...(input.config.privateNetworkOnly ? { privateNetworkOnly: true } : {}),
     port: input.port,
@@ -94,9 +107,14 @@ export const makePersistedServerRuntimeState = (input: {
     startedAt: DateTime.formatIso(now),
     ...(input.serviceManaged ? { serviceManaged: true } : {}),
     serverVersion: packageJson.version,
+    serverCommitSha: build.commitSha,
+    buildDirty: build.dirty,
+    gitVersion: build.gitVersion,
     ...(input.managedPolicy === undefined ? {} : { managedPolicy: input.managedPolicy }),
     ...(input.automaticUpdates === undefined ? {} : { automaticUpdates: input.automaticUpdates }),
-  }));
+  };
+  return state;
+});
 
 export const persistServerRuntimeState = (input: {
   readonly path: string;

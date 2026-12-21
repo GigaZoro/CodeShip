@@ -398,16 +398,65 @@ export function sendsTokenInClear(
   route: ConnectionRoute,
   tailscale?: boolean,
 ): boolean {
+  return carriesTokenInClear(
+    routes,
+    route,
+    credentialConnectionId(connectionRouteId(route.target)),
+    tailscale,
+  );
+}
+
+function carriesTokenInClear(
+  routes: ReadonlyArray<ConnectionRoute>,
+  route: ConnectionRoute,
+  credentialId: string,
+  tailscale?: boolean,
+): boolean {
   const profile = Option.getOrNull(route.profile);
   if (profile?._tag !== "BearerConnectionProfile" || profile.authorization === "t3-connect") {
     return false;
   }
-  if ((tailscale ?? profile.network === "tailscale") || !profile.httpBaseUrl.startsWith("http:")) {
+  if (
+    (tailscale ?? connectionRouteKind(route) === "tailnet") ||
+    !profile.httpBaseUrl.startsWith("http:")
+  ) {
     return false;
   }
-  const credentialId = credentialConnectionId(connectionRouteId(route.target));
   return (
     credentialId !== connectionRouteId(route.target) && !tokenAllowsPlainHttp(routes, credentialId)
+  );
+}
+
+/**
+ * The host's other addresses that hold a paired credential of their own: none learned, which
+ * borrow one, or behind T3 Connect, which signs in through it.
+ */
+export function pairedSiblings(
+  routes: ReadonlyArray<ConnectionRoute>,
+  credentialId: string,
+): ReadonlyArray<ConnectionRoute> {
+  return routes.filter((route) => {
+    const profile = Option.getOrNull(route.profile);
+    return (
+      route.target._tag === "BearerConnectionTarget" &&
+      route.target.connectionId !== credentialId &&
+      profile?._tag === "BearerConnectionProfile" &&
+      profile.learned !== true &&
+      profile.authorization !== "t3-connect"
+    );
+  });
+}
+
+/**
+ * The paired siblings the credential just paired over `credentialId` may travel to: no plain HTTP
+ * it was not paired over.
+ */
+export function pairedRoutesSharingCredential(
+  routes: ReadonlyArray<ConnectionRoute>,
+  credentialId: string,
+): ReadonlyArray<ConnectionRoute> {
+  return pairedSiblings(routes, credentialId).filter(
+    (route) => !carriesTokenInClear(routes, route, credentialId),
   );
 }
 

@@ -1,16 +1,6 @@
 #!/usr/bin/env node
 import { parseCommandLine } from "../../scripts/lib/command-line.ts";
-import * as NodeServices from "@effect/platform-node/NodeServices";
-import { CodexSettings, ProviderInstanceId } from "@t3tools/contracts";
-import * as Effect from "effect/Effect";
-import * as FileSystem from "effect/FileSystem";
-import * as Layer from "effect/Layer";
-import * as Path from "effect/Path";
-import * as Schema from "effect/Schema";
-import * as CodexTextGeneration from "../../apps/server/src/textGeneration/CodexTextGeneration.ts";
 import { conventionalCommitsTextGenerationPolicy } from "../../apps/server/src/textGeneration/TextGenerationPresets.ts";
-import * as ServerConfig from "../../apps/server/src/config.ts";
-import { gradePrContent, hasConventionalCommitPrefix } from "./grade.ts";
 
 const { values } = parseCommandLine({
   options: {
@@ -23,21 +13,6 @@ const { values } = parseCommandLine({
 if (!values.model || !values.out) throw new Error("Use --model <model> --out <directory>.");
 const model = values.model;
 const outputDirectory = values.out;
-const decodeSettings = Schema.decodeUnknownSync(CodexSettings);
-const encodeReport = Schema.encodeEffect(Schema.fromJsonString(Schema.Unknown));
-const decodeResults = Schema.decodeEffect(
-  Schema.fromJsonString(
-    Schema.Array(
-      Schema.Struct({
-        id: Schema.String,
-        sample: Schema.Number,
-        title: Schema.String,
-        body: Schema.String,
-        passed: Schema.Boolean,
-      }),
-    ),
-  ),
-);
 const fixtures = [
   {
     id: "babysit-followup",
@@ -122,6 +97,33 @@ if (selectedFixtures.length === 0) {
     `Unknown --case ${values.case}. Available cases: ${fixtures.map((fixture) => fixture.id).join(", ")}`,
   );
 }
+
+const NodeServices = await import("@effect/platform-node/NodeServices");
+const { CodexSettings, ProviderInstanceId } = await import("@t3tools/contracts");
+const Effect = await import("effect/Effect");
+const FileSystem = await import("effect/FileSystem");
+const Layer = await import("effect/Layer");
+const Path = await import("effect/Path");
+const Schema = await import("effect/Schema");
+const CodexTextGeneration =
+  await import("../../apps/server/src/textGeneration/CodexTextGeneration.ts");
+const ServerConfig = await import("../../apps/server/src/config.ts");
+const { gradePrContent, hasConventionalCommitPrefix } = await import("./grade.ts");
+const decodeSettings = Schema.decodeUnknownSync(CodexSettings);
+const encodeReport = Schema.encodeEffect(Schema.fromJsonString(Schema.Unknown));
+const decodeResults = Schema.decodeEffect(
+  Schema.fromJsonString(
+    Schema.Array(
+      Schema.Struct({
+        id: Schema.String,
+        sample: Schema.Number,
+        title: Schema.String,
+        body: Schema.String,
+        passed: Schema.Boolean,
+      }),
+    ),
+  ),
+);
 
 await Effect.runPromise(
   Effect.gen(function* () {

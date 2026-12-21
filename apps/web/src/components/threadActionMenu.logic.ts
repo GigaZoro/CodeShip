@@ -1,7 +1,7 @@
 import { t, msg } from "~/i18n";
 import type { ThreadPreferenceMenuId } from "@t3tools/client-runtime/thread-preferences";
 
-import type { ContextMenuItem } from "@t3tools/contracts";
+import type { ContextMenuItem, KeybindingCommand } from "@t3tools/contracts";
 import type { SnoozePreset } from "@t3tools/client-runtime/state/thread-settled";
 import type { ThreadFolderEntry } from "@t3tools/client-runtime/thread-folders";
 
@@ -81,6 +81,25 @@ export type ThreadActionMenuId =
   | "export-markdown"
   | "archive"
   | "delete";
+
+const COMMAND_BY_MENU_ROW: Partial<Record<string, KeybindingCommand>> = {
+  settle: "thread.settle",
+  unsettle: "thread.settle",
+  pin: "thread.pin",
+  unpin: "thread.pin",
+  "regenerate-title": "thread.regenerateTitle",
+  snooze: "thread.snooze",
+  notifications: "thread.notifications",
+  color: "thread.color",
+  archive: "thread.archive",
+  "go-to-parent": "thread.goToParent",
+  find: "chat.find",
+};
+
+/** The command whose key runs this row, or lists it as a choice (`snooze:hour` is a snooze time). */
+export function threadActionMenuCommand(id: ThreadActionMenuId): KeybindingCommand | undefined {
+  return COMMAND_BY_MENU_ROW[id.split(":")[0] ?? id];
+}
 
 export type DraftActionMenuId =
   | "copy"

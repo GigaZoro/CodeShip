@@ -58,6 +58,7 @@ import {
   mcpToolResultOutput,
   omitToolOutputImageData,
   toolOutputImages,
+  toolResultErrorText,
 } from "@t3tools/shared/toolOutput";
 import { FILE_HEADERS_ONLY, formatPatch, structuredPatch } from "diff";
 import * as Cause from "effect/Cause";
@@ -303,6 +304,8 @@ export interface AcpAdapterV2RuntimeInput {
   readonly onOutgoingResponse?: AcpSessionRuntime.AcpSessionRuntimeOptions["onOutgoingResponse"];
   readonly onIncomingRequest?: AcpSessionRuntime.AcpSessionRuntimeOptions["onIncomingRequest"];
   readonly onUndecodableNotification?: AcpSessionRuntime.AcpSessionRuntimeOptions["onUndecodableNotification"];
+  /** The thread's T3 MCP calls, which the agent may not report as tool calls of its own. */
+  readonly mcpCallActivity: Effect.Effect<McpProviderSessions.McpCallActivity>;
 }
 
 export type AcpAdapterV2NativeLogging = Pick<
@@ -729,6 +732,10 @@ export interface AcpAdapterV2Flavor {
   ) => AcpAdapterV2SubagentUpdate | undefined;
   readonly isProvisionalSubagentTool?: (toolCall: AcpToolCallState) => boolean;
   readonly normalizeToolCall?: (toolCall: AcpToolCallState) => AcpToolCallState;
+  readonly extractEditChunks?: (
+    rawInput: unknown,
+    locations: unknown,
+  ) => ReadonlyArray<unknown> | undefined;
   readonly isCancelledToolCall?: (payload: unknown) => boolean;
   readonly extractProposedPlanMarkdown?: (toolCall: AcpToolCallState) => string | undefined;
   readonly extractBackgroundTaskId?: (toolCall: AcpToolCallState) => string | undefined;
@@ -1573,6 +1580,34 @@ export function acpToolCallSnippetEdit(content: unknown) {
     : undefined;
 }
 
+// A batch or range is an operation, not the contents of the file before an edit.
+function failedEditInput(
+  input: Record<string, unknown> | undefined,
+  chunks: ReadonlyArray<unknown> | undefined,
+) {
+  if (!input) return undefined;
+  const edits = chunks ?? input.Edits ?? input.edits;
+  if ((Array.isArray(edits) || typeof edits === "string") && edits.length > 0) {
+    return { editInputHash: McpProviderSessions.hashToolInput({ edits }) };
+  }
+  if (typeof input.Target === "object" && input.Target !== null) {
+    return {
+      editInputHash: McpProviderSessions.hashToolInput({
+        target: input.Target,
+        replacement: input.Replacement,
+      }),
+    };
+  }
+  const text = (...values: unknown[]) => values.find((value) => typeof value === "string");
+  const oldStr = text(input.Target, input.old_string, input.oldText, input.old_str);
+  const newStr = text(input.Replacement, input.new_string, input.newText, input.new_str);
+  if (oldStr === undefined && newStr === undefined) return undefined;
+  return {
+    ...(oldStr === undefined ? {} : { oldStr }),
+    ...(newStr === undefined ? {} : { newStr }),
+  };
+}
+
 /**
  * No preview when a flavor marked a diff `omitted` (too large) or `snippet` (line unknown);
  * the checkpoint diff shows it.
@@ -2036,7 +2071,7 @@ interface ActiveAcpTurn {
   /** Clock millis of the prompt's last progress, for `promptInactivityTimeout`. */
   lastProgressAt: number;
   inactivityWatchdog: Fiber.Fiber<void> | undefined;
-  // Set only on a native wake turn: whether the provider produced output for it.
+  // Set only on a native wake turn: whether the agent opened a native turn for it.
   nativeWakeStarted: boolean | undefined;
 }
 
@@ -2077,6 +2112,37 @@ function acpRootSessionUpdateIngestsOutput(
       return parseSessionUpdateEvent(notification).events.some(
         (event) => event._tag === "ToolCallUpdated" || event._tag === "PlanUpdated",
       );
+    default:
+      return false;
+  }
+}
+
+/**
+ * A root frame proving the agent opened a native turn: ACP has no single start frame, so this
+ * takes the agent's own start reports, else text or a tool call only the model writes. A tool
+ * update can trail a turn that already ended, so it proves nothing.
+ */
+export function acpNativeWakeStartSignal(
+  notification: EffectAcpSchema.SessionNotification,
+  session: {
+    readonly isProviderWakeNotification: AcpAdapterV2Flavor["isProviderWakeNotification"];
+    readonly reportsWorkState: boolean;
+  },
+): boolean {
+  if (session.isProviderWakeNotification?.(notification) === true) return true;
+  const update = notification.update;
+  switch (update.sessionUpdate) {
+    case "user_message":
+    case "user_message_chunk":
+      return session.reportsWorkState;
+    case "state_update":
+      return session.reportsWorkState && update.state === "running";
+    case "agent_message_chunk":
+    case "agent_thought_chunk":
+    case "agent_message":
+    case "agent_thought":
+    case "tool_call":
+      return acpRootSessionUpdateIngestsOutput(notification);
     default:
       return false;
   }
@@ -2380,6 +2446,7 @@ const ACP_SUBAGENT_TRAILING_DRAIN_POLL_MS = [
 ] as const;
 
 function buildAcpStandardToolTurnItem(input: {
+  readonly extractEditChunks: AcpAdapterV2Flavor["extractEditChunks"];
   readonly base: {
     readonly id: OrchestrationV2TurnItem["id"];
     readonly threadId: ThreadId;
@@ -2402,9 +2469,6 @@ function buildAcpStandardToolTurnItem(input: {
   readonly rawInput: unknown;
   readonly rawInputRecord: Record<string, unknown> | undefined;
   readonly rawOutput: unknown;
-  readonly changes: ReturnType<typeof structuredFileChanges>;
-  readonly path: string | undefined;
-  readonly diffText: string | undefined;
   readonly monitorCommand: string | undefined;
   readonly projectAsCommandExecution: boolean;
   readonly inputVariant: string;
@@ -2417,21 +2481,51 @@ function buildAcpStandardToolTurnItem(input: {
     rawInput,
     rawInputRecord,
     rawOutput,
-    changes,
-    path,
-    diffText,
     monitorCommand,
     projectAsCommandExecution,
     inputVariant,
   } = input;
-  if (changes.length > 0) {
-    return {
+  const changes = structuredFileChanges(toolCall);
+  const path = changes[0]?.path ?? pathFromToolCall(toolCall);
+  if (
+    changes.length > 0 ||
+    toolCall.kind === "edit" ||
+    toolCall.kind === "delete" ||
+    toolCall.kind === "move"
+  ) {
+    const fileChange = {
       ...base,
-      type: "file_change",
-      fileName: changes[0]!.path,
-      changes,
-      ...(diffText === undefined ? {} : { diffStr: diffText }),
+      type: "file_change" as const,
+      fileName: path ?? nonEmptyText(rawInputRecord?.Path, toolCall.title ?? "File change"),
+      ...(changes.length > 0 ? { changes } : {}),
     };
+    const content = toolCall.data.content;
+    if (status === "failed") {
+      const edit = failedEditInput(
+        rawInputRecord,
+        input.extractEditChunks?.(rawInput, toolCall.data.locations),
+      );
+      const snippet = acpToolCallSnippetEdit(content);
+      const error =
+        toolResultErrorText(rawOutput) ?? textFromUnknown(rawOutput) ?? textFromUnknown(content);
+      const patch =
+        !snippet && (!edit || !error?.trim()) ? acpToolCallDiffPatch(content) : undefined;
+      const diffStr = error?.trim() ? error : patch;
+      return {
+        ...fileChange,
+        ...(edit ??
+          (patch === undefined
+            ? {}
+            : { editInputHash: McpProviderSessions.hashToolInput({ patch }) })),
+        ...snippet,
+        ...(diffStr === undefined ? {} : { diffStr }),
+      };
+    }
+    if (changes.length === 0 && acpToolCallDiffUnpreviewable(content)) {
+      return { ...fileChange, ...acpToolCallSnippetEdit(content) };
+    }
+    const diffStr = acpToolCallDiffPatch(content) ?? textFromUnknown(rawOutput);
+    return { ...fileChange, ...(diffStr === undefined ? {} : { diffStr }) };
   }
   switch (toolCall.kind) {
     case "read":
@@ -2511,18 +2605,6 @@ function buildAcpStandardToolTurnItem(input: {
         input: toolCall.command ?? monitorCommand ?? "",
         ...(textFromUnknown(rawOutput) === undefined ? {} : { output: textFromUnknown(rawOutput) }),
         ...(exitCode === undefined ? {} : { exitCode }),
-      };
-    }
-    case "edit":
-    case "delete":
-    case "move": {
-      const snippet = acpToolCallSnippetEdit(toolCall.data.content);
-      const unpreviewable = acpToolCallDiffUnpreviewable(toolCall.data.content);
-      return {
-        ...base,
-        type: "file_change",
-        fileName: path ?? toolCall.title ?? "File change",
-        ...(snippet ?? (unpreviewable || diffText === undefined ? {} : { diffStr: diffText })),
       };
     }
     case "fetch": {
@@ -2669,6 +2751,7 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
   options: AcpAdapterV2Options,
 ) {
   const random = yield* SecureRandom.SecureRandom;
+  const clock = yield* Clock.Clock;
   const fileSystem = yield* FileSystem.FileSystem;
   const childProcessSpawner = yield* ChildProcessSpawner.ChildProcessSpawner;
   const agentScope = yield* AgentScope;
@@ -3247,6 +3330,8 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
         const quarantineNativeTransportAtGeneration = Effect.fnUntraced(function* (
           generation: number,
         ) {
+          // The replaced process's MCP calls no longer hold the thread's turn open.
+          yield* mcpSessions.clearActiveCalls(input.threadId);
           const quarantined = yield* Ref.modify(nativeResponseAcknowledgements, (current) => {
             const updated = new Map(current);
             const acknowledgements: Array<Deferred.Deferred<void, EffectAcpErrors.AcpError>> = [];
@@ -3774,6 +3859,7 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                     }),
                 }),
             onUndecodableNotification: noteUndecodableNotification,
+            mcpCallActivity: mcpSessions.callActivity(input.threadId),
             onOutgoingResponseFailure: (requestId, error) =>
               Ref.modify(nativeResponseAcknowledgements, (current) => {
                 const entry = current.get(requestId);
@@ -4282,7 +4368,10 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                   dirty: false,
                 }
               : { ...closed, emitted: false, dirty: false };
-          if (closed === undefined) stream.nextSegment += 1;
+          if (closed === undefined) {
+            stream.nextSegment += 1;
+            context.toolSteps.noteOutput();
+          }
           stream.current = segment;
           return segment;
         });
@@ -4716,10 +4805,6 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
               } as const;
               const rawInput = toolCall.data.rawInput;
               const rawOutput = toolCall.data.rawOutput ?? toolCall.data.content;
-              const changes = structuredFileChanges(toolCall);
-              const path = changes[0]?.path ?? pathFromToolCall(toolCall);
-              const diffText =
-                acpToolCallDiffPatch(toolCall.data.content) ?? textFromUnknown(rawOutput);
               const rawInputRecord = unknownRecord(rawInput);
               const inputVariant =
                 typeof rawInputRecord?.variant === "string"
@@ -4765,6 +4850,7 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                         : { output: acpMcpToolCallOutput(rawOutput) }),
                     }
                   : buildAcpStandardToolTurnItem({
+                      extractEditChunks: flavor.extractEditChunks,
                       base,
                       toolCall,
                       status,
@@ -4772,9 +4858,6 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                       rawInput,
                       rawInputRecord,
                       rawOutput,
-                      changes,
-                      path,
-                      diffText,
                       monitorCommand,
                       projectAsCommandExecution,
                       inputVariant,
@@ -6078,10 +6161,6 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
           } as const;
           const rawInput = toolCall.data.rawInput;
           const rawOutput = toolCall.data.rawOutput ?? toolCall.data.content;
-          const changes = structuredFileChanges(toolCall);
-          const path = changes[0]?.path ?? pathFromToolCall(toolCall);
-          const diffText =
-            acpToolCallDiffPatch(toolCall.data.content) ?? textFromUnknown(rawOutput);
           const rawInputRecord = unknownRecord(rawInput);
           const inputVariant =
             typeof rawInputRecord?.variant === "string"
@@ -6298,6 +6377,7 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
             return;
           } else {
             turnItem = buildAcpStandardToolTurnItem({
+              extractEditChunks: flavor.extractEditChunks,
               base,
               toolCall,
               status,
@@ -6305,9 +6385,6 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
               rawInput,
               rawInputRecord,
               rawOutput,
-              changes,
-              path,
-              diffText,
               monitorCommand,
               projectAsCommandExecution,
               inputVariant,
@@ -7238,7 +7315,10 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
             context?.nativeWakeStarted === false &&
             !context.finalized &&
             notification.sessionId === context.nativeThreadId &&
-            acpRootSessionUpdateIngestsOutput(notification)
+            acpNativeWakeStartSignal(notification, {
+              isProviderWakeNotification: flavor.isProviderWakeNotification,
+              reportsWorkState: followsAgentWorkState,
+            })
           ) {
             context.nativeWakeStarted = true;
             const runningTurn = providerTurnPayload(context, "running", null);
@@ -10373,6 +10453,7 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
             });
           }
           yield* mcpSessions.clearToolResults(context.input.threadId);
+          yield* mcpSessions.clearActiveCalls(context.input.threadId);
           yield* closeTextStreams(context);
           // Ingestion may stop at turn.terminal, before a delayed flush would run.
           yield* textEmissionPermit.withPermit(
@@ -10653,8 +10734,16 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
               if ((yield* Ref.get(activeTurn)) !== context) return "done" as const;
               if (yield* Deferred.isDone(context.promptWireSettled)) return "done" as const;
               const now = yield* Clock.currentTimeMillis;
+              // A T3 MCP call's start and end are progress the agent may not report.
+              const mcpCalls = yield* mcpSessions.callActivity(input.threadId);
+              if (mcpCalls.quietForMs !== undefined) {
+                context.lastProgressAt = Math.max(
+                  context.lastProgressAt,
+                  now - mcpCalls.quietForMs,
+                );
+              }
               if (context.lastProgressAt + timeoutMillis > now) return "rearm" as const;
-              if (yield* promptInactivityPaused(context)) {
+              if (mcpCalls.open || (yield* promptInactivityPaused(context))) {
                 context.lastProgressAt = now;
                 return "rearm" as const;
               }
@@ -11520,7 +11609,7 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
               stoppedToolCallIds: new Set(),
               toolUpdatesSkipped: new Map(),
               toolStartedAt: new Map(),
-              toolSteps: makeToolStepTracker(),
+              toolSteps: makeToolStepTracker(clock),
               subagents: new Map(),
               subagentsBySessionId: new Map(),
               pendingSubagentNotifications: new Map(),

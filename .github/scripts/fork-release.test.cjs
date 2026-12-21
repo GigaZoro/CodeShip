@@ -726,6 +726,43 @@ test("macosStagePlan resumes the furthest verified macOS stage across runner swi
     steps: [ok("Download staged macOS build for publisher 42"), ok("Upload staged macOS build")],
   };
   const signed503 = macJob(302, "Sign macOS arm64", "success", "Upload build artifacts");
+  const combinedBuild = macJob(201, "Build and verify macOS arm64", "failure", null, {
+    steps: [ok("Upload staged build output"), { name: "Wait for signing", conclusion: "failure" }],
+  });
+  const combinedPlan = (jobs) =>
+    planFor({
+      runs: [firstMac],
+      responses: {
+        [jobsPath(502) + "1"]: page("jobs", [preflight(publisherDownload), ...jobs]),
+        ...ready(502, "desktop-stage-mac-arm64"),
+        ...ready(502, "desktop-mac-arm64"),
+        ...ready(42, "js-bundle"),
+      },
+    });
+  assert.deepEqual(
+    combinedPlan([combinedBuild]),
+    stagePlan("sign", 502, "desktop-stage-mac-arm64"),
+  );
+  assert.deepEqual(
+    combinedPlan([{ ...combinedBuild, steps: [] }]),
+    stagePlan("build", 42, "js-bundle"),
+  );
+  assert.deepEqual(
+    combinedPlan([signed503, combinedBuild]),
+    stagePlan("verify", 502, "desktop-mac-arm64"),
+  );
+  const failedLaunch = {
+    ...combinedBuild,
+    steps: [
+      ok("Upload staged build output"),
+      ok("Wait for signing"),
+      { name: "Launch check", conclusion: "failure" },
+    ],
+  };
+  assert.deepEqual(
+    combinedPlan([signed503, failedLaunch]),
+    stagePlan("sign", 502, "desktop-stage-mac-arm64"),
+  );
   const run503Jobs = [
     resumedSignPreflight,
     { id: 301, name: "Desktop macOS arm64 / Build macOS arm64", conclusion: "skipped", steps: [] },

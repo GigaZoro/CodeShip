@@ -2,6 +2,7 @@ import { ProviderInstanceId } from "@t3tools/contracts";
 import { describe, expect, it } from "vite-plus/test";
 
 import { isThreadWorking } from "./threadInbox.ts";
+import { threadRuntimeIsActive } from "./models.ts";
 import {
   failedHoldingWorkLabel,
   heldWorkItemState,
@@ -140,6 +141,34 @@ describe("resolveThreadStatus", () => {
         runtime: { ...runtime, status: "idle" as const, lastError: "persisted" },
       }),
     ).toBe("waiting");
+    expect(
+      resolveThreadStatus({
+        ...idle,
+        runtime: { ...runtime, status: "queued" as const, activeRunId: null, lastError: null },
+      }),
+    ).toBe("waiting");
+    const queuedRuntime = {
+      ...runtime,
+      status: "queued" as const,
+      activeRunId: null,
+      lastError: null,
+    };
+    expect(threadRuntimeIsActive(queuedRuntime)).toBe(false);
+    expect(
+      isThreadWorking({
+        ...idle,
+        interactionMode: "default",
+        hasActionableProposedPlan: false,
+        runtime: queuedRuntime,
+      }),
+    ).toBe(true);
+    expect(
+      isThreadWaitingOnWork({
+        runtime: { status: "idle" },
+        undeliveredResults: { count: 2 },
+      }),
+    ).toBe(true);
+    expect(threadWaitingOnCount({ undeliveredResults: { count: 2 } })).toBe(2);
   });
 });
 
@@ -174,6 +203,25 @@ describe("isThreadWaitingOnWork", () => {
       }),
     ).toBe(false);
     expect(isThreadWaitingOnWork({ runtime: null })).toBe(false);
+  });
+
+  it("does not report waitingOnWork for undelivered results while a parent run is actively executing", () => {
+    for (const status of ["preparing", "starting", "running", "waiting"] as const) {
+      expect(
+        isThreadWaitingOnWork({
+          runtime: { status },
+          undeliveredResults: { count: 1 },
+        }),
+      ).toBe(false);
+    }
+    for (const status of ["idle", "queued", "completed"] as const) {
+      expect(
+        isThreadWaitingOnWork({
+          runtime: { status },
+          undeliveredResults: { count: 1 },
+        }),
+      ).toBe(true);
+    }
   });
 });
 

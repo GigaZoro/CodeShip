@@ -1,5 +1,5 @@
 export const MINUTE_MS = 60_000;
-const OUTLIER_EXCESS_MS = 15_000;
+export const SLOW_TEST_TIMEOUT_RATIO = 0.25;
 const WINDOW_PADDING_MS = 10_000;
 export const FAILED_OUTLIERS_TITLE = "Windows failed test outliers";
 
@@ -15,21 +15,21 @@ export function testDurationOutlier(
     durationMs: number | undefined;
     state: string;
   },
-  recordedMs: number | undefined,
+  timeoutMs: number | undefined,
   started: number,
 ) {
   const { file, name, startTime, durationMs, state } = test;
   if (
     (state !== "passed" && state !== "failed") ||
-    recordedMs === undefined ||
-    !Number.isFinite(recordedMs) ||
-    recordedMs <= 0 ||
+    timeoutMs === undefined ||
+    !Number.isFinite(timeoutMs) ||
+    timeoutMs <= 0 ||
     startTime === undefined ||
     !Number.isFinite(startTime) ||
     !Number.isFinite(started) ||
     durationMs === undefined ||
     !Number.isFinite(durationMs) ||
-    durationMs - recordedMs <= OUTLIER_EXCESS_MS
+    durationMs <= timeoutMs * SLOW_TEST_TIMEOUT_RATIO
   ) {
     return null;
   }
@@ -39,7 +39,7 @@ export function testDurationOutlier(
     failed: state === "failed",
     startTime,
     durationMs,
-    recordedMs,
+    timeoutMs,
     minute: jobMinute(started, startTime),
   };
 }

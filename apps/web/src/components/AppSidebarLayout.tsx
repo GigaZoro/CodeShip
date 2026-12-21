@@ -73,6 +73,7 @@ import {
 } from "./ui/sidebar";
 import { appAtomRegistry } from "../rpc/atomRegistry";
 import { registerCommands, registerMenuAction } from "../shortcuts/dispatcher";
+import { reportShortcutRun } from "../shortcuts/commandRuns";
 import { resolveThreadRouteRef } from "../threadRoutes";
 import { SharedTooltipTrigger } from "./ui/shared-tooltip";
 
@@ -277,6 +278,7 @@ function registerThreadUndoCommands(
         }
         if (isCommandPaletteOpen() || isModelPickerOpen()) return false;
         if (!undoLatestThreadAction()) return false;
+        reportShortcutRun(event, command);
         heldUndoKey = event.code;
         event.preventDefault();
         event.stopPropagation();
@@ -366,6 +368,7 @@ function SidebarControl({ showSidebar }: { readonly showSidebar: boolean }) {
 
       event.preventDefault();
       event.stopPropagation();
+      reportShortcutRun(event, "sidebar.toggle");
       toggleSidebar();
     };
 

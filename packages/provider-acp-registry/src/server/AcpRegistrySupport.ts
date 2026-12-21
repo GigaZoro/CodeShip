@@ -17,6 +17,7 @@ import { cliArchiveTarCommand } from "@t3tools/shared/cliRelease";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import {
   mergePathEntries,
+  makeResolvedCommand,
   resolveSpawnCommand,
   SpawnExecutableResolution,
 } from "@t3tools/shared/shell";
@@ -43,7 +44,6 @@ import { sha256 } from "@noble/hashes/sha2";
 import * as HttpClient from "effect/http/HttpClient";
 import * as HttpClientRequest from "effect/http/HttpClientRequest";
 import * as HttpClientResponse from "effect/http/HttpClientResponse";
-import * as ChildProcess from "effect/process/ChildProcess";
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 
 import { collectUint8StreamText } from "@t3tools/provider-core/server/collectStreamText";
@@ -1217,10 +1217,10 @@ export const makeAcpRegistryCatalog = Effect.fn("AcpRegistryCatalog.make")(funct
         ...(options.env === undefined ? {} : { env: options.env }),
       });
       const child = yield* spawner.spawn(
-        ChildProcess.make(resolved.command, resolved.args, {
+        makeResolvedCommand(resolved, {
           ...(options.cwd ? { cwd: options.cwd } : {}),
           ...(options.env === undefined ? {} : { env: options.env }),
-          shell: resolved.shell,
+          forceKillAfter: "1 second",
         }),
       );
       const [stdout, stderr, exitCode] = yield* Effect.all(

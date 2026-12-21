@@ -16,6 +16,7 @@ import { useClosedViewStore } from "../closedViewStore";
 import { useComposerDraftStore } from "../composerDraftStore";
 import { environmentCatalog } from "../connection/catalog";
 import { effectiveShortcutsForCommand, resolveShortcutCommand } from "../keybindings";
+import { reportShortcutRun } from "../shortcuts/commandRuns";
 import { isEditableFocused } from "../lib/editableFocus";
 import { isPreviewFocused } from "../lib/previewFocus";
 import { isTerminalFocused } from "../lib/terminalFocus";
@@ -240,7 +241,9 @@ export function ReopenClosedViewShortcut() {
       if (command !== "view.reopenClosed") return;
       event.preventDefault();
       event.stopPropagation();
-      if (!event.repeat) enqueueReopen();
+      if (event.repeat) return;
+      reportShortcutRun(event, command);
+      enqueueReopen();
     };
     window.addEventListener("keydown", onKeyDown, true);
     const unsubscribe = window.desktopBridge?.onMenuAction((action) => {

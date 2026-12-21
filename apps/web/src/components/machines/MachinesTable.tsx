@@ -10,16 +10,21 @@ import { Link } from "@tanstack/react-router";
 import { ArrowDownIcon, ArrowUpIcon, ChevronRightIcon } from "lucide-react";
 import { useId, useState, type ReactNode } from "react";
 
-import { useReconnectEnvironment } from "../../hooks/useReconnectEnvironment";
 import { cn } from "../../lib/utils";
 import { useManualSteps } from "../../state/manualSteps";
 import { MachineBadge, MachineLastSeen } from "../MachineBadge";
 import { Button } from "../ui/button";
 import { MeterCell } from "../ui/meter-cell";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "../ui/table";
-import { limitPoolLabel, limitTone, limitWindowLabel } from "../usage/UsageLimitsGlance";
+import {
+  LimitCountdown,
+  limitPoolLabel,
+  limitTone,
+  limitWindowLabel,
+} from "../usage/UsageLimitsGlance";
 import {
   healthSummary,
+  MachineConnectButton,
   machineStateLabel,
   useMachineRowData,
   type MachineHealth,
@@ -197,7 +202,6 @@ function StateCell(props: { readonly data: MachineRowData }) {
 function MachineTableRow(props: { readonly row: TableRowData; readonly columns: number }) {
   const { data } = props.row;
   const { machine, load, tightest } = data;
-  const reconnect = useReconnectEnvironment();
   const nameId = useId();
   const panelId = useId();
   const [open, setOpen] = useState(false);
@@ -266,12 +270,15 @@ function MachineTableRow(props: { readonly row: TableRowData; readonly columns: 
                 valueText={t("{percent}% left", { percent: tightest.window.remainingPercent })}
                 tone={limitTone(tightest.window.remainingPercent)}
               />
-              <span className="text-2xs text-muted-foreground">
-                {limitPoolLabel(tightest.pool)} {limitWindowLabel(tightest.pool, tightest.window)}
+              <span className="flex items-baseline justify-between gap-2 text-xs text-muted-foreground tabular-nums">
+                <span>
+                  {limitPoolLabel(tightest.pool)} {limitWindowLabel(tightest.pool, tightest.window)}
+                </span>
+                {data.nextResetAt !== null ? <LimitCountdown at={data.nextResetAt} /> : null}
               </span>
             </span>
           ) : (
-            <Unreported loading={false} />
+            <span className="text-xs text-muted-foreground">{t("Not reported")}</span>
           )}
         </TableCell>
         <TableCell>
@@ -288,14 +295,7 @@ function MachineTableRow(props: { readonly row: TableRowData; readonly columns: 
               {t("Details")}
             </Button>
             {machine.disconnected ? (
-              <Button
-                size="xs"
-                variant="outline"
-                aria-describedby={nameId}
-                onClick={() => void reconnect(machine.environmentId)}
-              >
-                {machine.enabled ? t("Reconnect") : t("Switch on")}
-              </Button>
+              <MachineConnectButton machine={machine} describedBy={nameId} />
             ) : null}
           </span>
         </TableCell>

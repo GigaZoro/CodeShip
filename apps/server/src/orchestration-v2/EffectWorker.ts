@@ -695,6 +695,17 @@ export const layerExecutor: Layer.Layer<
                     }),
                 ),
               );
+          case "run.abort-notify":
+            return threads.deliverRunAbort(effect.threadId, effect.request.runId).pipe(
+              Effect.mapError(
+                (cause) =>
+                  new OrchestrationEffectExecutionError({
+                    effectId: effect.id,
+                    effectType: effect.request.type,
+                    cause,
+                  }),
+              ),
+            );
           case "checkpoint.capture":
             return runFinalization
               .finalize({

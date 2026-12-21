@@ -23,6 +23,7 @@ async function playAccessToken(key) {
     scope: "https://www.googleapis.com/auth/androidpublisher",
     aud: key.token_uri,
     iat: now,
+    // oxlint-disable-next-line t3code/no-wall-clock-duration -- A JWT's exp is a timestamp Google's token server checks against its own clock.
     exp: now + 600,
   })}`;
   const signature = crypto.sign("RSA-SHA256", Buffer.from(unsigned), key.private_key);

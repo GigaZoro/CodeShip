@@ -88,6 +88,29 @@ describe("countNeedsYouBadge", () => {
       "finished-unseen",
     ]);
   });
+
+  it("stays consistent with reason-class ordering and excludes later threads", () => {
+    const review = {
+      ...shell("old-review", { completedAt: "2026-06-01T07:00:00.000Z" }),
+      pendingGuestMessageCount: 1,
+    };
+    const failed = shell("failed", { run: "failed", completedAt: "2026-06-01T09:00:00.000Z" });
+    const approval = {
+      ...shell("approval", { completedAt: "2026-06-01T11:00:00.000Z" }),
+      hasPendingApprovals: true,
+    };
+    const putOff = {
+      ...shell("put-off", { run: "failed", completedAt: "2026-06-01T08:00:00.000Z" }),
+      laterAt: "2026-06-01T08:30:00.000Z",
+    };
+    const needsYou = collectNeedsYouThreads([review, failed, approval, putOff], { now });
+    expect(needsYou.threads.map((thread) => thread.id)).toEqual([
+      "approval",
+      "failed",
+      "old-review",
+    ]);
+    expect(countNeedsYouBadge(needsYou.threads)).toBe(3);
+  });
 });
 
 describe("collectFinishedNotSeen", () => {
@@ -119,7 +142,7 @@ describe("collectFinishedNotSeen", () => {
 });
 
 describe("summarizeWhileAway", () => {
-  it("counts what is blocked, and what finished or recovered by itself while the user was away", () => {
+  it("counts what finished or recovered by itself while the user was away, not what waits on the user", () => {
     const away = {
       since: Date.parse("2026-06-01T09:30:00.000Z"),
       until: Date.parse("2026-06-01T11:45:00.000Z"),
@@ -192,15 +215,13 @@ describe("summarizeWhileAway", () => {
       oldLimit,
       manual,
     ];
-    const needsYou = collectNeedsYouThreads(threads, { now });
     expect(
       summarizeWhileAway({
         threads,
-        needsYou: needsYou.threads,
         finishedNotSeen: collectFinishedNotSeen(threads, { now }),
         away,
       }),
-    ).toEqual({ blocked: 1, finished: 2, recovered: 1 });
+    ).toEqual({ finished: 2, recovered: 1 });
   });
 });
 

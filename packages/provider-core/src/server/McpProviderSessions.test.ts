@@ -1,9 +1,23 @@
 import { assert, describe, it } from "@effect/vitest";
 import { EnvironmentId, ThreadId } from "@t3tools/contracts/baseSchemas";
 import { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
+import * as Deferred from "effect/Deferred";
+import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
+import * as Fiber from "effect/Fiber";
+import * as TestClock from "effect/testing/TestClock";
 
 import * as McpProviderSessions from "./McpProviderSessions.ts";
+
+const sessionConfig = (threadId: ThreadId, providerSessionId: string) => ({
+  environmentId: EnvironmentId.make("env-mcp-provider-sessions"),
+  threadId,
+  providerSessionId,
+  providerInstanceId: ProviderInstanceId.make("codex"),
+  endpoint: "http://127.0.0.1/mcp",
+  authorizationHeader: "Bearer token",
+  browserToolsAvailable: false,
+});
 
 describe("McpProviderSessions tool results", () => {
   const threadId = ThreadId.make("thread-tool-results");
@@ -137,15 +151,7 @@ describe("McpProviderSessions tool results", () => {
   it.effect("drops stale-session writes and clears unconsumed results on clearToolResults", () =>
     Effect.gen(function* () {
       const sessions = yield* McpProviderSessions.McpProviderSessions;
-      yield* sessions.set({
-        environmentId: EnvironmentId.make("env-tool-results"),
-        threadId,
-        providerSessionId: "session-2",
-        providerInstanceId: ProviderInstanceId.make("codex"),
-        endpoint: "http://127.0.0.1/mcp",
-        authorizationHeader: "Bearer token",
-        browserToolsAvailable: false,
-      });
+      yield* sessions.set(sessionConfig(threadId, "session-2"));
       // A handler finishing for replaced session-1 must not populate session-2.
       yield* sessions.recordToolResult(
         threadId,
@@ -193,15 +199,6 @@ describe("McpProviderSessions tool results", () => {
 describe("McpProviderSessions approval requests", () => {
   const threadId = ThreadId.make("thread-approval-requests");
   const pushHooks = { branch: "tools", files: [".husky/pre-push"], commands: [] };
-  const makeSession = (providerSessionId: string) => ({
-    environmentId: EnvironmentId.make("env-approval-requests"),
-    threadId,
-    providerSessionId,
-    providerInstanceId: ProviderInstanceId.make("codex"),
-    endpoint: "http://127.0.0.1/mcp",
-    authorizationHeader: "Bearer token",
-    browserToolsAvailable: false,
-  });
 
   it.effect("keeps what a thread was asked until it is answered, per thread and message", () =>
     Effect.gen(function* () {
@@ -253,12 +250,12 @@ describe("McpProviderSessions approval requests", () => {
   it.effect("a request that ends after its session was replaced leaves the new session's", () =>
     Effect.gen(function* () {
       const sessions = yield* McpProviderSessions.McpProviderSessions;
-      yield* sessions.set(makeSession("provider-session-1"));
+      yield* sessions.set(sessionConfig(threadId, "provider-session-1"));
       const earlier = yield* sessions.recordApprovalRequest(threadId, {
         message: "Push tools?",
         pushHooks,
       });
-      yield* sessions.set(makeSession("provider-session-2"));
+      yield* sessions.set(sessionConfig(threadId, "provider-session-2"));
       yield* sessions.recordApprovalRequest(threadId, { message: "Push tools?", pushHooks });
 
       yield* sessions.forgetApprovalRequest(threadId, earlier);
@@ -307,10 +304,10 @@ describe("McpProviderSessions approval requests", () => {
   it.effect("an answer does not outlive the thread's session", () =>
     Effect.gen(function* () {
       const sessions = yield* McpProviderSessions.McpProviderSessions;
-      yield* sessions.set(makeSession("provider-session-1"));
+      yield* sessions.set(sessionConfig(threadId, "provider-session-1"));
       const asked = yield* sessions.recordApprovalRequest(threadId, { message: "Push tools?" });
       yield* sessions.answerApprovalRequests(threadId, "Push tools?", true);
-      yield* sessions.set(makeSession("provider-session-2"));
+      yield* sessions.set(sessionConfig(threadId, "provider-session-2"));
       assert.isUndefined(yield* sessions.takeApprovalRequest(threadId, asked));
     }).pipe(Effect.provide(McpProviderSessions.layer)),
   );
@@ -332,6 +329,171 @@ describe("McpProviderSessions approval requests", () => {
       yield* sessions.recordApprovalRequest(threadId, { message: "Push tools?", pushHooks });
       yield* sessions.clear(threadId);
       assert.isUndefined(yield* sessions.findApprovalRequest(threadId, "Push tools?"));
+    }).pipe(Effect.provide(McpProviderSessions.layer)),
+  );
+});
+
+describe("McpProviderSessions active calls", () => {
+  const threadId = ThreadId.make("thread-active-calls");
+  const otherThreadId = ThreadId.make("thread-active-calls-other");
+  const ceiling = Duration.minutes(12);
+  /** Starts a call that runs until `finish` is completed, and waits until it is running. */
+  const startCall = (thread: ThreadId, callCeiling: Duration.Duration = ceiling) =>
+    Effect.gen(function* () {
+      const sessions = yield* McpProviderSessions.McpProviderSessions;
+      const started = yield* Deferred.make<void>();
+      const finish = yield* Deferred.make<void>();
+      const fiber = yield* sessions
+        .trackActiveCall(
+          thread,
+          callCeiling,
+          Deferred.succeed(started, undefined).pipe(Effect.andThen(Deferred.await(finish))),
+        )
+        .pipe(Effect.forkChild);
+      yield* Deferred.await(started);
+      return { fiber, finish };
+    });
+
+  it.effect("holds a thread open while a call runs and counts quiet time from its end", () =>
+    Effect.gen(function* () {
+      const sessions = yield* McpProviderSessions.McpProviderSessions;
+      assert.deepEqual(yield* sessions.callActivity(threadId), {
+        open: false,
+        quietForMs: undefined,
+      });
+
+      const call = yield* startCall(threadId);
+      yield* TestClock.adjust(Duration.minutes(5));
+      assert.deepEqual(yield* sessions.callActivity(threadId), {
+        open: true,
+        quietForMs: Duration.toMillis(Duration.minutes(5)),
+      });
+      // Another thread's call is its own.
+      assert.deepEqual(yield* sessions.callActivity(otherThreadId), {
+        open: false,
+        quietForMs: undefined,
+      });
+
+      yield* Deferred.succeed(call.finish, undefined);
+      yield* Fiber.join(call.fiber);
+      yield* TestClock.adjust(Duration.minutes(2));
+      assert.deepEqual(yield* sessions.callActivity(threadId), {
+        open: false,
+        quietForMs: Duration.toMillis(Duration.minutes(2)),
+      });
+    }).pipe(Effect.provide(McpProviderSessions.layer)),
+  );
+
+  it.effect("stops holding a thread as soon as its call is interrupted, as by an HTTP abort", () =>
+    Effect.gen(function* () {
+      const sessions = yield* McpProviderSessions.McpProviderSessions;
+      const call = yield* startCall(threadId);
+
+      yield* Fiber.interrupt(call.fiber);
+
+      assert.isFalse((yield* sessions.callActivity(threadId)).open);
+    }).pipe(Effect.provide(McpProviderSessions.layer)),
+  );
+
+  it.effect("stops holding a thread when its call fails", () =>
+    Effect.gen(function* () {
+      const sessions = yield* McpProviderSessions.McpProviderSessions;
+
+      yield* sessions
+        .trackActiveCall(threadId, ceiling, Effect.fail("tool failed"))
+        .pipe(Effect.flip);
+
+      assert.isFalse((yield* sessions.callActivity(threadId)).open);
+    }).pipe(Effect.provide(McpProviderSessions.layer)),
+  );
+
+  it.effect("stops holding a thread once a call outlives its ceiling", () =>
+    Effect.gen(function* () {
+      const sessions = yield* McpProviderSessions.McpProviderSessions;
+      yield* startCall(threadId);
+
+      yield* TestClock.adjust(ceiling);
+
+      assert.deepEqual(yield* sessions.callActivity(threadId), {
+        open: false,
+        quietForMs: Duration.toMillis(ceiling),
+      });
+    }).pipe(Effect.provide(McpProviderSessions.layer)),
+  );
+
+  it.effect("holds a thread open while a question waits on the person, until it is answered", () =>
+    Effect.gen(function* () {
+      const sessions = yield* McpProviderSessions.McpProviderSessions;
+      yield* sessions.recordApprovalRequest(threadId, { message: "Push tools?" });
+      yield* TestClock.adjust(Duration.minutes(30));
+      assert.isTrue((yield* sessions.callActivity(threadId)).open);
+
+      yield* sessions.answerApprovalRequests(threadId, "Push tools?", true);
+
+      assert.deepEqual(yield* sessions.callActivity(threadId), { open: false, quietForMs: 0 });
+    }).pipe(Effect.provide(McpProviderSessions.layer)),
+  );
+
+  it.effect("stops holding a thread for a question once it is taken or forgotten", () =>
+    Effect.gen(function* () {
+      const sessions = yield* McpProviderSessions.McpProviderSessions;
+      const taken = yield* sessions.recordApprovalRequest(threadId, { message: "Push tools?" });
+      const forgotten = yield* sessions.recordApprovalRequest(threadId, { message: "Push docs?" });
+
+      yield* sessions.takeApprovalRequest(threadId, taken);
+      assert.isTrue((yield* sessions.callActivity(threadId)).open);
+      yield* sessions.forgetApprovalRequest(threadId, forgotten);
+
+      assert.isFalse((yield* sessions.callActivity(threadId)).open);
+    }).pipe(Effect.provide(McpProviderSessions.layer)),
+  );
+
+  it.effect("stops holding a thread for a question nobody answers within its ceiling", () =>
+    Effect.gen(function* () {
+      const sessions = yield* McpProviderSessions.McpProviderSessions;
+      yield* sessions.recordApprovalRequest(threadId, { message: "Push tools?" });
+
+      yield* TestClock.adjust(McpProviderSessions.APPROVAL_WAIT_CEILING);
+
+      assert.isFalse((yield* sessions.callActivity(threadId)).open);
+    }).pipe(Effect.provide(McpProviderSessions.layer)),
+  );
+
+  it.effect(
+    "forgets a thread's calls and questions when they are cleared, late ends included",
+    () =>
+      Effect.gen(function* () {
+        const sessions = yield* McpProviderSessions.McpProviderSessions;
+        const call = yield* startCall(threadId);
+        const other = yield* startCall(otherThreadId);
+        yield* sessions.recordApprovalRequest(threadId, { message: "Push tools?" });
+
+        yield* sessions.clearActiveCalls(threadId);
+        // A call of the replaced runtime that ends later is no news for the thread.
+        yield* Deferred.succeed(call.finish, undefined);
+        yield* Fiber.join(call.fiber);
+
+        assert.deepEqual(yield* sessions.callActivity(threadId), {
+          open: false,
+          quietForMs: undefined,
+        });
+        assert.isTrue((yield* sessions.callActivity(otherThreadId)).open);
+        yield* Fiber.interrupt(other.fiber);
+      }).pipe(Effect.provide(McpProviderSessions.layer)),
+  );
+
+  it.effect("forgets a thread's calls when its session is replaced or ends", () =>
+    Effect.gen(function* () {
+      const sessions = yield* McpProviderSessions.McpProviderSessions;
+      yield* sessions.set(sessionConfig(threadId, "provider-session-1"));
+      yield* startCall(threadId);
+      yield* sessions.set(sessionConfig(threadId, "provider-session-2"));
+      assert.isFalse((yield* sessions.callActivity(threadId)).open);
+
+      yield* startCall(threadId);
+      yield* sessions.clear(threadId);
+
+      assert.isFalse((yield* sessions.callActivity(threadId)).open);
     }).pipe(Effect.provide(McpProviderSessions.layer)),
   );
 });

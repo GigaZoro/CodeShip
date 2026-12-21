@@ -5,6 +5,11 @@ import * as NodeFS from "node:fs";
 import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
 
+import {
+  balanceByDuration,
+  readServerDurations,
+  serverDurationMs,
+} from "./server-test-durations.ts";
 import { GIT_OUTPUT_MAX_BYTES, rerunAfterTimeout } from "../../.github/scripts/git-history.cjs";
 
 // vp test supplies these defaults before Node loads Vitest, preserving even empty overrides.
@@ -278,7 +283,7 @@ export function changedTestRuntime(
   platform: string,
   architecture: string,
   capabilities: Record<string, boolean>,
-  git: string,
+  git: GitEnvironment | null,
 ) {
   // Tests skip cases as root that another user runs, some name paths after the user, and some
   // check the modes of files they create, which the umask narrows.
@@ -294,6 +299,13 @@ export function changedTestRuntime(
 const GIT_PROBE_TIMEOUT_MS = 30_000;
 const sha256 = (data: string | Buffer) =>
   NodeCrypto.createHash("sha256").update(data).digest("hex");
+const GIT_DEFAULT_FILES = ["ignore", "attributes"] as const;
+
+export interface GitEnvironment {
+  readonly version: string;
+  readonly config: string;
+  readonly defaults: Readonly<Record<(typeof GIT_DEFAULT_FILES)[number], string | null>>;
+}
 
 /**
  * What git reads in a test beyond the repositories it makes: its version, the system config, and
@@ -301,7 +313,7 @@ const sha256 = (data: string | Buffer) =>
  * and no XDG_CONFIG_HOME. Files and programs the system config names belong to the machine, as
  * git itself does.
  */
-export function gitEnvironment(env: NodeJS.ProcessEnv = process.env) {
+export function gitEnvironment(env: NodeJS.ProcessEnv = process.env): GitEnvironment | null {
   const gitEnv = {
     ...Object.fromEntries(
       Object.entries(env).filter(([key]) => !key.startsWith("GIT_") && key !== "XDG_CONFIG_HOME"),
@@ -331,16 +343,41 @@ export function gitEnvironment(env: NodeJS.ProcessEnv = process.env) {
     return result.stdout;
   };
   const version = git(["version"]);
-  if (version === undefined) return "no git";
+  if (version === undefined) return null;
   const config = git(["config", "-z", "--list", "--show-scope", "--show-origin"]) ?? "";
   const home = env.HOME || NodeOS.homedir();
-  const defaults = ["ignore", "attributes"].map((name) => {
+  const defaultFile = (name: (typeof GIT_DEFAULT_FILES)[number]) => {
     const content = unlessAbsent(() =>
       NodeFS.readFileSync(NodePath.join(home, ".config/git", name)),
     );
     return content === undefined ? null : sha256(content);
-  });
-  return JSON.stringify({ version: version.toString().trim(), config: sha256(config), defaults });
+  };
+  return {
+    version: version.toString().trim(),
+    config: sha256(config),
+    defaults: { ignore: defaultFile("ignore"), attributes: defaultFile("attributes") },
+  };
+}
+
+/**
+ * Names what differs between two probes, so a discarded test step says whether an update replaced
+ * git or a tool wrote a file git reads.
+ */
+export function gitEnvironmentChanges(before: GitEnvironment | null, after: GitEnvironment | null) {
+  const changes: string[] = [];
+  if (before?.version !== after?.version) {
+    const version = (probe: GitEnvironment | null) =>
+      probe === null ? "no git" : probe.version.replace(/^git version /, "");
+    const from = version(before);
+    const to = version(after);
+    changes.push(from === to ? "Git's version output" : `git, which changed from ${from} to ${to}`);
+  }
+  if (before === null || after === null) return changes;
+  if (before.config !== after.config) changes.push("Git's system config");
+  for (const name of GIT_DEFAULT_FILES) {
+    if (before.defaults[name] !== after.defaults[name]) changes.push(`~/.config/git/${name}`);
+  }
+  return changes;
 }
 
 const readInstallFile = (file: string) => unlessAbsent(() => NodeFS.readFileSync(file));
@@ -645,36 +682,6 @@ export function countServerTestGroups(
   ).length;
 }
 
-// Median duration (ms) of an unrecorded apps/server test file, matching WeightedShardSequencer.
-const UNRECORDED_SERVER_FILE_WEIGHT_MS = 600;
-const SERVER_SHARD_WEIGHTS_RELATIVE = NodePath.join(
-  "apps",
-  "server",
-  "src",
-  "testUtils",
-  "shardWeights.json",
-);
-
-export function loadServerTestWeightsMs(root: string): ReadonlyMap<string, number> {
-  const raw = unlessAbsent(() =>
-    NodeFS.readFileSync(NodePath.join(root, SERVER_SHARD_WEIGHTS_RELATIVE), "utf8"),
-  );
-  const weights = new Map<string, number>();
-  if (raw === undefined) return weights;
-  try {
-    const parsed: unknown = JSON.parse(raw);
-    if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) return weights;
-    for (const [file, seconds] of Object.entries(parsed)) {
-      if (typeof seconds === "number" && Number.isFinite(seconds) && seconds > 0) {
-        weights.set(file, Math.max(1, Math.round(seconds * 1_000)));
-      }
-    }
-  } catch {
-    return weights;
-  }
-  return weights;
-}
-
 // Workspaces whose unused exports `knip:check` reports.
 const KNIP_EXPORT_WORKSPACES = [
   "apps/server",
@@ -900,31 +907,15 @@ export function cachedTestTasks(
       // Balance server groups across K serial chains by duration-weighted LPT, then move each
       // chain's directly affected groups to its front without changing group membership,
       // chain loads, commands, or cache keys.
-      const weightsMs = loadServerTestWeightsMs(normalizedRoot);
-      const weightedGroups = activeGroups
-        .map(({ group, task }, index) => ({
+      const duration = serverDurationMs(readServerDurations(normalizedRoot), platform);
+      const serverChainGroups = balanceByDuration(
+        activeGroups.map(({ group, task }) => ({
           task,
-          index,
           priority: group.some((file) => priorityFiles.has(file)),
-          weight: group.reduce((total, file) => {
-            const key = relativeTestPath(directory, NodePath.join(normalizedRoot, file));
-            return total + (weightsMs.get(key) ?? UNRECORDED_SERVER_FILE_WEIGHT_MS);
-          }, 0),
-        }))
-        .toSorted((left, right) => right.weight - left.weight || left.index - right.index);
-      const serverChainGroups: Array<Array<(typeof weightedGroups)[number]>> = Array.from(
-        { length: serverChains },
-        () => [],
+          weight: group.reduce((total, file) => total + duration(file), 0),
+        })),
+        serverChains,
       );
-      const serverChainLoad: Array<number> = Array.from({ length: serverChains }, () => 0);
-      for (const entry of weightedGroups) {
-        let chain = 0;
-        for (let index = 1; index < serverChains; index += 1) {
-          if (serverChainLoad[index]! < serverChainLoad[chain]!) chain = index;
-        }
-        serverChainGroups[chain]!.push(entry);
-        serverChainLoad[chain]! += entry.weight;
-      }
       for (const chainGroups of serverChainGroups) {
         const ordered = [
           ...chainGroups.filter((entry) => entry.priority),

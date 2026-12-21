@@ -295,7 +295,7 @@ describe("GitHubSourceControlProvider repository resolution", () => {
     }),
   );
 
-  it.effect("reads the repository gh would pick from the remotes", () => {
+  it.effect("reads the fork's default branch when upstream is only a fetch remote", () => {
     const paths: string[] = [];
     const { layer } = harness({
       remotes: remotesOutput(
@@ -307,9 +307,9 @@ describe("GitHubSourceControlProvider repository resolution", () => {
           Effect.sync(() => {
             paths.push(`${input.host} ${input.path}`);
             return restResponse({
-              full_name: "acme/web",
-              html_url: "https://github.com/acme/web",
-              ssh_url: "git@github.com:acme/web.git",
+              full_name: "me/web",
+              html_url: "https://github.com/me/web",
+              ssh_url: "git@github.com:me/web.git",
               default_branch: "trunk",
             });
           }),
@@ -318,7 +318,7 @@ describe("GitHubSourceControlProvider repository resolution", () => {
     return Effect.gen(function* () {
       const gh = yield* GitHubSourceControlProvider.make;
       assert.strictEqual(yield* gh.getDefaultBranch({ cwd: "/repo" }), "trunk");
-      assert.deepStrictEqual(paths, ["github.com repos/acme/web"]);
+      assert.deepStrictEqual(paths, ["github.com repos/me/web"]);
     }).pipe(Effect.provide(layer));
   });
 
@@ -583,6 +583,45 @@ describe("GitHubSourceControlProvider.getChangeRequest", () => {
 });
 
 describe("GitHubSourceControlProvider writes", () => {
+  it.effect.each([
+    { origin: "https://github.com/not-a-repo", resolved: "" },
+    { origin: "git@github.com:me/web.git", resolved: "remote.origin.gh-resolved unknown/web" },
+    {
+      origin: "git@github.com:me/web.git",
+      resolved: "remote.origin.gh-resolved base\nremote.upstream.gh-resolved base",
+    },
+  ])("refuses an unverifiable PR destination ($origin, $resolved)", ({ origin, resolved }) => {
+    const requests: string[] = [];
+    const { layer } = harness({
+      remotes: remotesOutput(["origin", origin], ["upstream", "git@github.com:acme/web.git"]),
+      resolved,
+      api: {
+        rest: ({ path }) =>
+          Effect.sync(() => {
+            requests.push(path);
+            return restResponse({ number: 1 }, 201);
+          }),
+      },
+    });
+    return Effect.gen(function* () {
+      const provider = yield* GitHubSourceControlProvider.make;
+      const fs = yield* FileSystem.FileSystem;
+      const bodyFile = yield* fs.makeTempFileScoped();
+      const result = yield* provider
+        .createChangeRequest({
+          cwd: "/repo",
+          context: githubContext("github.com"),
+          baseRefName: "main",
+          headSelector: "feature",
+          title: "Title",
+          bodyFile,
+        })
+        .pipe(Effect.result);
+      assert.deepStrictEqual(requests, []);
+      assert.strictEqual(result._tag, "Failure");
+    }).pipe(Effect.provide(layer), Effect.provideService(HostProcess.Environment, {}));
+  });
+
   it.effect("creates a cross-repository pull request with an owner:branch head", () => {
     const requests: Array<GitHubRest.GitHubRestInput> = [];
     const { layer } = harness({
@@ -590,6 +629,7 @@ describe("GitHubSourceControlProvider writes", () => {
         ["origin", "git@github.com:me/web.git"],
         ["upstream", "git@github.com:acme/web.git"],
       ),
+      resolved: "remote.upstream.gh-resolved base",
       api: {
         rest: (input) =>
           Effect.sync(() => {
@@ -1300,7 +1340,7 @@ it.live.each([
 });
 
 it.effect.each([
-  { host: "github.com", resolved: "", envRepository: "", expected: "acme/web" },
+  { host: "github.com", resolved: "", envRepository: "", expected: "me/web" },
   {
     host: "code.example.test",
     resolved: "remote.origin.gh-resolved base",
@@ -1309,18 +1349,18 @@ it.effect.each([
   },
   {
     host: "github.com",
-    resolved: "remote.upstream.gh-resolved acme/other",
+    resolved: "remote.origin.gh-resolved acme/web",
     envRepository: "",
-    expected: "acme/other",
+    expected: "acme/web",
   },
   {
     host: "code.example.test",
     resolved: "",
     envRepository: "chosen/repo",
-    expected: "chosen/repo",
+    expected: "me/web",
   },
 ])(
-  "preserves repository precedence on $host: $resolved $envRepository",
+  "targets the fork unless the checkout selects upstream on $host: $resolved $envRepository",
   ({ host, resolved, envRepository, expected }) => {
     const targets: string[] = [];
     const { layer } = harness({
@@ -1363,7 +1403,7 @@ it.effect.each([
       yield* provider.createChangeRequest({
         ...input,
         baseRefName: "main",
-        headSelector: "me:feature",
+        headSelector: expected === "me/web" ? "feature" : "me:feature",
         title: "PR",
         bodyFile,
       });

@@ -1,6 +1,8 @@
 import {
   EnvironmentId,
+  ProviderDriverKind,
   ProviderInstanceId,
+  ProviderPluginError,
   type ProviderMcpServer,
   type ProviderPlugin,
   type ProviderPluginsListResult,
@@ -18,6 +20,7 @@ import { axeViolations } from "../../../test/axe";
 import { outOfView } from "../../../test/inView";
 import { render } from "../../../test/render";
 import type { ProviderInstanceEntry } from "../../providerInstances";
+import { serverEnvironment } from "../../state/server";
 import { McpServersPanel } from "../mcp/McpServersPage";
 import { PluginsPanel } from "../plugins/PluginsPage";
 import type { SidebarMachine } from "../sidebar/SidebarFolderHeader";
@@ -41,6 +44,7 @@ const state = vi.hoisted(() => ({
   /** What each machine answers, by environment id; a missing machine never answers. */
   mcp: new Map<string, Inventory>(),
   plugins: new Map<string, Inventory>(),
+  available: [] as ProviderPlugin[],
   /** One entry per read that reached a machine, as `kind:machine:query`. */
   requested: [] as string[],
   atoms: new Map<string, unknown>(),
@@ -131,8 +135,8 @@ vi.mock(import("../../state/server"), async (original) => {
           installed: ((inventory ?? []) as ReadonlyArray<ProviderPlugin>).filter((plugin) =>
             matches(plugin, query),
           ),
-          available: [],
-          availableTotal: 0,
+          available: isPeer ? [] : state.available,
+          availableTotal: isPeer ? 0 : state.available.length,
           marketplaces: [],
           warnings: [],
         } satisfies ProviderPluginsListResult;
@@ -208,6 +212,7 @@ async function freshProfile(input: {
   await page.viewport(1024, 768);
   localStorage.clear();
   state.requested = [];
+  state.available = [];
   state.atoms = new Map();
   state.gated = input.gated ?? false;
   state.localInventory = input.localInventory ?? "answers";
@@ -302,6 +307,57 @@ it("MCP leads with a server only a peer has, on first load, counted and with the
   await toggle.click();
   await expect.element(toggle).toHaveAttribute("aria-pressed", "false");
   expect(screen.container.querySelectorAll("li")).toHaveLength(30);
+});
+
+it("retries the third plugin on the selected provider after an install failure", async () => {
+  const installed: ProviderPlugin[] = [];
+  await freshProfile({ kind: "plugins", machines: { Mac: installed } });
+  const codex = {
+    ...entry,
+    instanceId: ProviderInstanceId.make("codex"),
+    driverKind: ProviderDriverKind.make("codex"),
+    displayName: "Codex",
+  };
+  state.entries = [{ environmentId: EnvironmentId.make(LOCAL), entries: [entry, codex] }];
+  state.available = ["first", "second", "third"].map((name) => ({
+    ...plugin(name),
+    installed: false,
+    enabled: false,
+  }));
+  const command = serverEnvironment.installProviderPlugin;
+  using _permission = vi.spyOn(command, "permissionAtom").mockReturnValue(Atom.make(true));
+  using install = vi
+    .spyOn(command, "run")
+    .mockReturnValueOnce(
+      Effect.fail(
+        new ProviderPluginError({
+          operation: "install",
+          instanceId: codex.instanceId,
+          reason: "providerFailed",
+        }),
+      ),
+    )
+    .mockImplementationOnce((_, { input }) => {
+      installed.push(...state.available.filter((item) => item.id === input.pluginId));
+      state.available = state.available.filter((item) => item.id !== input.pluginId);
+      return Effect.succeed({ appsNeedingAuth: [] });
+    });
+  await using screen = await render(<Harness tab="plugins" />);
+  const target = screen.getByRole("button", { name: "Codex" });
+  await target.click();
+  const third = screen.getByRole("button", { name: "Install third" });
+  await third.click();
+  await expect.element(target).toHaveAttribute("aria-pressed", "true");
+  await expect.element(third).toBeEnabled();
+  await third.click();
+  await expect.element(screen.getByRole("switch", { name: "Enable third" })).toBeVisible();
+  await expect.element(screen.getByRole("button", { name: "Install first" })).toBeEnabled();
+  await expect.element(screen.getByRole("button", { name: "Install second" })).toBeEnabled();
+  const request = {
+    environmentId: LOCAL,
+    input: { instanceId: codex.instanceId, pluginId: "third@market" },
+  };
+  expect(install.mock.calls.map(([, input]) => input)).toEqual([request, request]);
 });
 
 it("Plugins lists a plugin only a peer has, on first load, and keeps the person's opt-out", async () => {

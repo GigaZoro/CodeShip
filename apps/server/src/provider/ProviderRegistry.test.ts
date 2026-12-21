@@ -16,7 +16,7 @@ import {
   ServerSettingsError,
 } from "@t3tools/contracts/settings";
 import * as ApiCreditBalance from "./ApiCreditBalance.ts";
-import { layerNoSpend } from "./ApiCreditBalance.testkit.ts";
+import { confirmTestBilling, layerNoSpend, legacyCheckSpend } from "./ApiCreditBalance.testkit.ts";
 import * as CodexErrors from "effect-codex-app-server/errors";
 import { vi } from "vite-plus/test";
 import * as ServerSecretStore from "../auth/ServerSecretStore.ts";
@@ -35,6 +35,7 @@ import * as Exit from "effect/Exit";
 import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
+import * as Logger from "effect/Logger";
 import * as Path from "effect/Path";
 import * as PlatformError from "effect/PlatformError";
 import * as PubSub from "effect/PubSub";
@@ -1586,7 +1587,7 @@ it.layer(
             (yield* registry.getProviders).find((p) => p.instanceId === apiId)?.payPerUse,
             undefined,
           );
-          // Consolidated Claude subscription account: attaches API credits enabled by default,
+          // The plan remains ready while local billing confirmation is missing,
           // and keeps the subscription available even when API credit settings are incomplete.
           yield* settings.updateSettings({
             providerInstances: {
@@ -1617,7 +1618,30 @@ it.layer(
           assert.equal(validPlan?.status, "ready");
           // Migrates the previously exhausted balance row from `apiId` onto `planId`.
           assert.equal(validPlan?.payPerUse?.balanceState, "exhausted");
-          assert.equal(validPlan?.payPerUse?.enabled, true);
+          assert.isFalse(validPlan?.payPerUse?.enabled);
+          assert.isTrue(validPlan?.payPerUse?.unattested);
+          yield* confirmTestBilling(balance, planId, "plan-only-key", "2099-01-01T00:00:00Z");
+          const readCredit = () =>
+            registry.getProviders.pipe(
+              Effect.map((rows) => rows.find((p) => p.instanceId === planId)?.payPerUse),
+            );
+          assert.isTrue((yield* readCredit())?.enabled);
+          yield* settings.updateSettings({
+            providerInstances: {
+              [planId]: {
+                driver,
+                enabled: true,
+                config: {
+                  ...defaultClaudeSettings,
+                  apiKey: "replacement-key",
+                  apiCreditGrantUsd: 200,
+                  apiCreditCycleEnd: "2026-12-11T00:00:00Z",
+                },
+              },
+            },
+          });
+          assert.isTrue((yield* readCredit())?.unattested);
+          assert.isFalse((yield* readCredit())?.enabled);
           assert.equal(validPlan?.payPerUse?.linkedPlanInstanceId, planId);
           const partialPlan = consolidated.find((p) => p.instanceId === secondPlanId);
           assert.equal(partialPlan?.status, "ready");
@@ -1732,7 +1756,7 @@ it.layer(
             grantUsd: 200,
             cycleEnd: "2026-12-26T00:00:00Z",
           });
-          yield* balance.recordCheckSpend(livePlanId, 12.5);
+          yield* legacyCheckSpend(livePlanId, 12.5);
           yield* Effect.gen(function* () {
             const registry = yield* ProviderRegistry.ProviderRegistry;
             const providers = yield* registry.getProviders;
@@ -3707,9 +3731,14 @@ it.layer(
               bindUsageLimits: Effect.succeed(() => Effect.void),
               refreshAfterRedemption: Effect.die("unused"),
             },
-            fundingForWorkspace: () => Effect.succeed("included"),
+            fundingForWorkspace: ({ cwd }) =>
+              cwd === "/fault"
+                ? Effect.die(new Error("sensitive-provider-error"))
+                : Effect.succeed("included"),
             autoCatalogForCwd: (cwd) =>
               Effect.gen(function* () {
+                if (cwd === "/timeout")
+                  return yield* Effect.die(new Cause.TimeoutError("sensitive-provider-error"));
                 yield* Ref.update(catalogReads, (count) => count + 1);
                 yield* Deferred.succeed(catalogStarted, undefined);
                 yield* Deferred.await(releaseCatalog);
@@ -3802,6 +3831,23 @@ it.layer(
             assert.isNull(yield* lookup("/different-login", true));
             assert.equal((yield* registry.getProviders)[0]?.models[0]?.slug, "workspace-model");
             const input = { provider: current, cwd: "/workspace", model: "workspace-model" };
+            const logs: unknown[] = [];
+            const logger = Logger.make<unknown, void>(({ message }) => {
+              logs.push(message);
+            });
+            yield* Effect.gen(function* () {
+              assert.isNull(yield* lookup("/timeout", false));
+              assert.equal(
+                yield* registry.fundingForWorkspace!({ ...input, cwd: "/fault" }),
+                "unknown",
+              );
+            }).pipe(Effect.provide(Logger.layer([logger], { mergeWithExisting: false })));
+            const output = JSON.stringify(logs);
+            assert.include(output, "auto_catalog");
+            assert.include(output, "timeout");
+            assert.include(output, "workspace_funding");
+            assert.include(output, "defect");
+            assert.notInclude(output, "sensitive-provider-error");
             assert.strictEqual(yield* registry.observedWorkspaceFunding!(input), "unknown");
             assert.strictEqual(yield* registry.fundingForWorkspace!(input), "included");
             assert.strictEqual(yield* registry.observedWorkspaceFunding!(input), "included");
@@ -5552,110 +5598,176 @@ it.layer(
         }),
     );
 
-    it.effect("allows a fresh Codex account check but never a cached login", () =>
-      Effect.gen(function* () {
-        const codexDriver = ProviderDriverKind.make("codex");
-        const codexInstanceId = ProviderInstanceId.make("codex");
-        const cachedProvider = {
-          instanceId: codexInstanceId,
-          driver: codexDriver,
-          status: "ready",
-          enabled: true,
-          installed: true,
-          auth: { status: "authenticated" },
-          checkedAt: "2026-04-29T10:00:00.000Z",
-          version: "1.0.0",
-          models: [],
-          slashCommands: [],
-          skills: [],
-        } as const satisfies ServerProvider;
-        let refresh: Effect.Effect<ServerProvider> = Effect.die(
-          new Error("simulated refresh failure"),
-        );
-        const instance = {
-          autoStartAccountTimeoutMs: 60_000,
-          instanceId: codexInstanceId,
-          driverKind: codexDriver,
-          continuationIdentity: {
-            driverKind: codexDriver,
-            continuationKey: "codex:instance:codex",
-          },
-          displayName: undefined,
-          enabled: true,
-          snapshot: {
-            resolveMaintenance: () =>
-              Effect.succeed(
-                makeManualOnlyProviderMaintenanceCapabilities({
-                  provider: codexDriver,
-                  packageName: null,
+    // regression: AB#12873 a check that never answered read as no account and lost the run
+    it.effect.each(["codex", "claudeAgent"] as const)(
+      "gives the selected %s account a full fresh check but never a cached login",
+      (driverKind) =>
+        Effect.gen(function* () {
+          const driver = ProviderDriverKind.make(driverKind);
+          const selectedInstanceId = ProviderInstanceId.make(driverKind);
+          const cachedProvider = {
+            instanceId: selectedInstanceId,
+            driver,
+            status: "ready",
+            enabled: true,
+            installed: true,
+            auth: { status: "authenticated" },
+            checkedAt: "2026-04-29T10:00:00.000Z",
+            version: "1.0.0",
+            models: [],
+            slashCommands: [],
+            skills: [],
+          } as const satisfies ServerProvider;
+          let refresh: Effect.Effect<ServerProvider> = Effect.die(
+            new Error("simulated refresh failure"),
+          );
+          const unobserved: Array<unknown> = [];
+          const unobservedLogger = Logger.make(({ logLevel, message }) => {
+            // The text comes first, then the details logged with it.
+            if (
+              logLevel === "Warn" &&
+              Array.isArray(message) &&
+              typeof message[0] === "string" &&
+              message[0].startsWith("provider auto-start account ")
+            )
+              unobserved.push(message[1]);
+          });
+          const instance = {
+            instanceId: selectedInstanceId,
+            driverKind: driver,
+            continuationIdentity: {
+              driverKind: driver,
+              continuationKey: `${driverKind}:instance:${driverKind}`,
+            },
+            displayName: undefined,
+            enabled: true,
+            snapshot: {
+              resolveMaintenance: () =>
+                Effect.succeed(
+                  makeManualOnlyProviderMaintenanceCapabilities({
+                    provider: driver,
+                    packageName: null,
+                  }),
+                ),
+              getSnapshot: Effect.succeed(cachedProvider),
+              refresh: Effect.suspend(() => refresh),
+              streamChanges: Stream.empty,
+              bindUsageLimits: Effect.succeed(() => Effect.void),
+              refreshAfterRedemption: Effect.die("unused"),
+            },
+            orchestrationAdapter: {} as ProviderInstance["orchestrationAdapter"],
+            textGeneration: {} as ProviderInstance["textGeneration"],
+          } satisfies ProviderInstance;
+          const layerInstanceRegistry = Layer.succeed(
+            ProviderInstanceRegistry.ProviderInstanceRegistry,
+            {
+              getInstance: (instanceId) =>
+                Effect.succeed(instanceId === selectedInstanceId ? instance : undefined),
+              listInstances: Effect.succeed([instance]),
+              listUnavailable: Effect.succeed([]),
+              streamChanges: Stream.empty,
+              subscribeChanges: Effect.flatMap(PubSub.unbounded<void>(), (pubsub) =>
+                PubSub.subscribe(pubsub),
+              ),
+            },
+          );
+          const scope = yield* Scope.make();
+          yield* Effect.addFinalizer(() => Scope.close(scope, Exit.void));
+          const runtimeServices = yield* Layer.build(
+            ProviderRegistry.layer.pipe(
+              Layer.provide(layerUnusedMutator),
+              Layer.provideMerge(layerInstanceRegistry),
+              Layer.provideMerge(
+                ServerConfig.layerTest(process.cwd(), {
+                  prefix: "t3-provider-registry-refresh-failure-",
                 }),
               ),
-            getSnapshot: Effect.succeed(cachedProvider),
-            refresh: Effect.suspend(() => refresh),
-            streamChanges: Stream.empty,
-            bindUsageLimits: Effect.succeed(() => Effect.void),
-            refreshAfterRedemption: Effect.die("unused"),
-          },
-          orchestrationAdapter: {} as ProviderInstance["orchestrationAdapter"],
-          textGeneration: {} as ProviderInstance["textGeneration"],
-        } satisfies ProviderInstance;
-        const layerInstanceRegistry = Layer.succeed(
-          ProviderInstanceRegistry.ProviderInstanceRegistry,
-          {
-            getInstance: (instanceId) =>
-              Effect.succeed(instanceId === codexInstanceId ? instance : undefined),
-            listInstances: Effect.succeed([instance]),
-            listUnavailable: Effect.succeed([]),
-            streamChanges: Stream.empty,
-            subscribeChanges: Effect.flatMap(PubSub.unbounded<void>(), (pubsub) =>
-              PubSub.subscribe(pubsub),
+              Layer.provideMerge(layerBackgroundPolicyAlwaysRun),
+              Layer.provideMerge(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
             ),
-          },
-        );
-        const scope = yield* Scope.make();
-        yield* Effect.addFinalizer(() => Scope.close(scope, Exit.void));
-        const runtimeServices = yield* Layer.build(
-          ProviderRegistry.layer.pipe(
-            Layer.provide(layerUnusedMutator),
-            Layer.provideMerge(layerInstanceRegistry),
-            Layer.provideMerge(
-              ServerConfig.layerTest(process.cwd(), {
-                prefix: "t3-provider-registry-refresh-failure-",
-              }),
-            ),
-            Layer.provideMerge(layerBackgroundPolicyAlwaysRun),
-            Layer.provideMerge(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
-          ),
-        ).pipe(Scope.provide(scope));
+          ).pipe(Scope.provide(scope));
 
-        yield* Effect.gen(function* () {
-          const registry = yield* ProviderRegistry.ProviderRegistry;
+          yield* Effect.gen(function* () {
+            const registry = yield* ProviderRegistry.ProviderRegistry;
 
-          assert.deepStrictEqual(yield* registry.getProviders, [
-            withBundledCompatibility(cachedProvider),
-          ]);
-          assert.deepStrictEqual(yield* registry.refresh(codexDriver), [
-            withBundledCompatibility(cachedProvider),
-          ]);
-          assert.deepStrictEqual(yield* registry.refreshInstance(codexInstanceId), [
-            withBundledCompatibility(cachedProvider),
-          ]);
-          assert.isNull(yield* registry.observeAutoStartAccount!(codexInstanceId));
-          const observe = registry.observeAutoStartAccount!(codexInstanceId);
-          refresh = Effect.never;
-          const stalled = yield* observe.pipe(Effect.forkChild);
-          yield* TestClock.adjust("60 seconds");
-          assert.isDefined(stalled.pollUnsafe());
-          assert.isNull(yield* Fiber.join(stalled));
+            assert.deepStrictEqual(yield* registry.getProviders, [
+              withBundledCompatibility(cachedProvider),
+            ]);
+            assert.deepStrictEqual(yield* registry.refresh(driver), [
+              withBundledCompatibility(cachedProvider),
+            ]);
+            assert.deepStrictEqual(yield* registry.refreshInstance(selectedInstanceId), [
+              withBundledCompatibility(cachedProvider),
+            ]);
+            const observe = registry.observeAutoStartAccount!(selectedInstanceId);
+            assert.include(yield* Effect.flip(observe), { _tag: "AutoStartAccountUnanswered" });
+            refresh = Effect.never;
+            const stalled = yield* observe.pipe(Effect.flip, Effect.forkChild);
+            yield* TestClock.adjust("60 seconds");
+            assert.isDefined(stalled.pollUnsafe());
+            assert.include(yield* Fiber.join(stalled), { _tag: "AutoStartAccountUnanswered" });
+            // Each account Auto could not observe says why (AB#13127).
+            expect(unobserved).toMatchObject([
+              {
+                instanceId: selectedInstanceId,
+                reason: "refresh failed",
+                cause: "defect",
+              },
+              {
+                instanceId: selectedInstanceId,
+                reason: "refresh timed out",
+                cause: "timeout",
+              },
+            ]);
 
-          refresh = Effect.succeed({ ...cachedProvider, version: "2.0.0" }).pipe(
-            Effect.delay("12 seconds"),
+            refresh = Effect.succeed({ ...cachedProvider, version: "2.0.0" }).pipe(
+              Effect.delay("20 seconds"),
+            );
+            const observation = yield* observe.pipe(Effect.forkChild);
+            yield* TestClock.adjust("20 seconds");
+            assert.equal((yield* Fiber.join(observation))?.version, "2.0.0");
+            assert.lengthOf(unobserved, 2);
+
+            // A check that answers without a ready account is final.
+            for (const answer of [
+              { status: "error", auth: { status: "unauthenticated" } },
+              { status: "warning", auth: { status: "authenticated" } },
+              { installed: false, status: "error", auth: { status: "unknown" } },
+              { enabled: false, status: "warning", auth: { status: "unknown" } },
+              { status: "disabled", auth: { status: "unknown" } },
+            ] as const) {
+              refresh = Effect.succeed({ ...cachedProvider, ...answer });
+              assert.isNull(yield* observe);
+            }
+
+            // A probe that failed or ran out of its own time says nothing about the account.
+            const probeTimeout = "Claude Agent CLI did not answer `claude --version` within 20s.";
+            const healthCheck = "Antigravity could not complete its local health check.";
+            for (const answer of [
+              { status: "error", auth: { status: "unknown" }, message: probeTimeout },
+              { status: "warning", auth: { status: "unknown" }, message: probeTimeout },
+              { status: "error", auth: { status: "authenticated" }, message: healthCheck },
+            ] as const) {
+              refresh = Effect.succeed({ ...cachedProvider, ...answer });
+              assert.include(yield* Effect.flip(observe), {
+                _tag: "AutoStartAccountUnanswered",
+                message: `Auto could not verify the active provider account: ${answer.message}`,
+              });
+            }
+            refresh = Effect.succeed({
+              ...cachedProvider,
+              status: "warning",
+              auth: { status: "unknown" },
+            });
+            assert.equal(
+              (yield* Effect.flip(observe)).message,
+              "Auto could not verify the active provider account: its account check did not finish.",
+            );
+          }).pipe(
+            Effect.provide(runtimeServices),
+            Effect.provide(Logger.layer([unobservedLogger], { mergeWithExisting: false })),
           );
-          const observation = yield* observe.pipe(Effect.forkChild);
-          yield* TestClock.adjust("12 seconds");
-          assert.equal((yield* Fiber.join(observation))?.version, "2.0.0");
-        }).pipe(Effect.provide(runtimeServices));
-      }),
+        }),
     );
 
     describe("update results across refreshes", () => {

@@ -18,19 +18,29 @@ dialog asks for an optional note of up to 120 characters. The capture also recor
 In the desktop app you can also attach a screenshot of the window. The dialog shows it, so check
 it for secrets before you save: it is kept with the capture.
 
-## Click counters
+## Usage counters
 
 The app counts clicks on each nav rail destination, each thread details control and each composer
-control. It stores only the counts, keyed by the ids the app gives its controls. It never stores
-what you typed, what a control showed or its label.
+control, including the choices in the composer's model picker. It also counts each command you
+run, and how you ran it: with its keybinding, from the command palette, or from the desktop app's
+menu bar. A shortcut you press while a page in the Browser panel has focus, and a shortcut shown in
+the menu bar, counts as a keybinding. Each choice a command offers, such as a snooze time, adds to
+that one command; when the command's key opened those choices in the palette, your pick there
+does not count it again. A command you reach through steps in the palette counts once.
+
+Counts are kept per day for the last 60 days; older days are dropped. The app stores only the
+counts, keyed by the ids the app gives its controls and commands. It never stores what you typed,
+what a control showed or its label, and every project action counts as one command.
 
 ## Reviewing and exporting
 
 Open **Settings** > **Diagnostics** > **UI feedback**. The page lists your captures and the counters
 and has these actions:
 
-- **Export as Markdown** downloads a summary.
-- **Clear** deletes every capture and resets the counters.
+- **Export as Markdown** downloads a summary. It names this device with a random id, so exports
+  from several devices can be added up, and includes daily Needs you blocked agent-minutes split by
+  reason class with a 7-day trend.
+- **Clear** deletes every capture and resets the counters and blocked-minutes history.
 
 The desktop app also keeps an up-to-date copy of the summary at
 `~/.t3/userdata/ui-feedback/ui-feedback.md`. A weekly task can read that file and turn repeated

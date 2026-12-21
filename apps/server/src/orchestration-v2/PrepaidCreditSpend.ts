@@ -125,7 +125,13 @@ export const requesterThreads = Effect.fn("PrepaidCreditSpend.requesters")(funct
  */
 function countableBalance(provider: ServerProvider): number | null {
   const credits = provider.usageLimits?.credits;
-  if (credits === undefined || credits.unlimited || credits.balance === undefined) return null;
+  if (
+    credits === undefined ||
+    credits.billing === "beyond-plan" ||
+    credits.unlimited ||
+    credits.balance === undefined
+  )
+    return null;
   const balance = Number(credits.balance);
   return Number.isFinite(balance) ? balance : null;
 }

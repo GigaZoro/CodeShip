@@ -26,14 +26,21 @@ import { useReconnectEnvironment } from "../../hooks/useReconnectEnvironment";
 import { useUsageLimitNow } from "../../hooks/useUsageNow";
 import { cn } from "../../lib/utils";
 import { environmentPresentations } from "../../state/presentation";
+import { usePairAgain, usePairingAgain } from "../../state/proofKeyRecovery";
 import { MachineBadge, MachineLastSeen } from "../MachineBadge";
 import {
   sidebarMachineLocalTailscaleReason,
+  sidebarMachineNeedsPairing,
   type SidebarMachine,
 } from "../sidebar/SidebarFolderHeader";
 import { Button } from "../ui/button";
 import { MeterCell } from "../ui/meter-cell";
-import { limitPoolLabel, limitTone, limitWindowLabel } from "../usage/UsageLimitsGlance";
+import {
+  LimitCountdown,
+  limitPoolLabel,
+  limitTone,
+  limitWindowLabel,
+} from "../usage/UsageLimitsGlance";
 import { type MachineLoad, useMachineLoads } from "./MachineResources";
 import type { MachineThreadCounts } from "./machineTable";
 import { machineThreadCountsAtom } from "./machineThreadCounts";
@@ -41,11 +48,50 @@ import { t, tn } from "~/i18n";
 
 export function machineStateLabel(machine: SidebarMachine): string {
   if (!machine.enabled) return t("Switched off");
+  if (sidebarMachineNeedsPairing(machine)) return t("Needs pairing");
   const localTailscaleReason = sidebarMachineLocalTailscaleReason(machine);
   if (localTailscaleReason !== null) {
     return localTailscaleStatusLabel(localTailscaleReason);
   }
   return machineAvailabilityLabel(machine.availability);
+}
+
+/**
+ * The action for a machine this client is not connected to: Pair again when this device lost the
+ * key its sign-in depends on, since reconnecting cannot help then; otherwise Reconnect or Switch on.
+ */
+export function MachineConnectButton(props: {
+  readonly machine: SidebarMachine;
+  readonly describedBy: string;
+  readonly onLeave?: (() => void) | undefined;
+}) {
+  const { machine } = props;
+  const reconnect = useReconnectEnvironment();
+  const pairAgain = usePairAgain({ onLeave: props.onLeave });
+  const pairing = usePairingAgain(machine.environmentId);
+  if (sidebarMachineNeedsPairing(machine)) {
+    return (
+      <Button
+        size="xs"
+        variant="outline"
+        aria-describedby={props.describedBy}
+        disabled={pairing}
+        onClick={() => void pairAgain(machine.environmentId)}
+      >
+        {pairing ? t("Pairing…") : t("Pair again")}
+      </Button>
+    );
+  }
+  return (
+    <Button
+      size="xs"
+      variant="outline"
+      aria-describedby={props.describedBy}
+      onClick={() => void reconnect(machine.environmentId)}
+    >
+      {machine.enabled ? t("Reconnect") : t("Switch on")}
+    </Button>
+  );
 }
 
 type TightestLimit = ReturnType<typeof tightestLimitWindow>;
@@ -138,11 +184,12 @@ function MachineRow(props: {
   readonly load: MachineLoad | undefined;
   readonly exceptions: ReadonlyArray<MachineException>;
   readonly nearLimit: TightestLimit;
+  readonly nextResetAt: number | null;
   /** Null while this client has no thread snapshot for the machine. */
   readonly counts: MachineThreadCounts | null;
+  readonly onLeave: (() => void) | undefined;
 }) {
   const { machine, load, nearLimit } = props;
-  const reconnect = useReconnectEnvironment();
   const nameId = useId();
   const view = load?.view ?? null;
   const live = machine.availability === "live";
@@ -153,7 +200,9 @@ function MachineRow(props: {
       ? []
       : [machine.disconnected ? t("{counts} (last known)", { counts: countText }) : countText]),
   ].join(" · ");
-  const localTailscaleReason = sidebarMachineLocalTailscaleReason(machine);
+  const localTailscaleReason = sidebarMachineNeedsPairing(machine)
+    ? null
+    : sidebarMachineLocalTailscaleReason(machine);
   const state = live ? null : (
     <>
       {localTailscaleReason !== null
@@ -215,18 +264,16 @@ function MachineRow(props: {
                 layout="subgrid"
               />
             ) : null}
+            {nearLimit && props.nextResetAt !== null ? (
+              <span className="col-span-full text-end text-muted-foreground tabular-nums">
+                <LimitCountdown at={props.nextResetAt} />
+              </span>
+            ) : null}
           </div>
         ) : null}
       </div>
       {machine.disconnected ? (
-        <Button
-          size="xs"
-          variant="outline"
-          aria-describedby={nameId}
-          onClick={() => void reconnect(machine.environmentId)}
-        >
-          {machine.enabled ? t("Reconnect") : t("Switch on")}
-        </Button>
+        <MachineConnectButton machine={machine} describedBy={nameId} onLeave={props.onLeave} />
       ) : null}
     </li>
   );
@@ -238,6 +285,7 @@ export interface MachineRowData {
   readonly exceptions: ReadonlyArray<MachineException>;
   /** The window closest to running out, however much room it has left. */
   readonly tightest: TightestLimit;
+  readonly nextResetAt: number | null;
   /** The tightest window, only once it is near its limit. */
   readonly nearLimit: TightestLimit;
   /** Null while this client has no thread snapshot for the machine. */
@@ -274,6 +322,7 @@ export function useMachineRowData(machines: readonly SidebarMachine[]): MachineR
       load,
       exceptions,
       tightest,
+      nextResetAt: tightest?.window.resets.find((reset) => reset.at > now)?.at ?? null,
       nearLimit,
       counts: threadCounts.get(machine.environmentId) ?? null,
       health: machineHealth(machine, load, exceptions, nearLimit),
@@ -283,9 +332,13 @@ export function useMachineRowData(machines: readonly SidebarMachine[]): MachineR
 
 /**
  * Every machine at a glance: a healthy one is a quiet line and only an exception draws a bar.
- * Machines are polled only while this is mounted.
+ * Machines are polled only while this is mounted. `onLeave` runs when a row's action opens
+ * another page, so the popover holding the rows can close.
  */
-export function MachineRows(props: { readonly machines: readonly SidebarMachine[] }) {
+export function MachineRows(props: {
+  readonly machines: readonly SidebarMachine[];
+  readonly onLeave?: () => void;
+}) {
   const rows = useMachineRowData(props.machines);
   return (
     <div className="flex min-w-0 flex-col gap-2">
@@ -302,7 +355,7 @@ export function MachineRows(props: { readonly machines: readonly SidebarMachine[
       </p>
       <ul className="flex flex-col divide-y divide-border/60">
         {rows.map(({ health: _health, tightest: _tightest, ...row }) => (
-          <MachineRow key={row.machine.environmentId} {...row} />
+          <MachineRow key={row.machine.environmentId} {...row} onLeave={props.onLeave} />
         ))}
       </ul>
     </div>

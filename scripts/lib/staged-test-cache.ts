@@ -2,9 +2,13 @@
 import * as NodeFS from "node:fs";
 import * as NodePath from "node:path";
 import * as NodeSqlite from "node:sqlite";
+import * as NodeURL from "node:url";
 import * as Clock from "effect/Clock";
 import * as Console from "effect/Console";
+import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
+import * as Fiber from "effect/Fiber";
+import * as Option from "effect/Option";
 
 const databaseName = "cache.db";
 
@@ -39,26 +43,29 @@ function cacheVersions(cache: string) {
     .map((entry) => entry.name);
 }
 
-function seedVersion(source: string, destination: string, seed: string) {
-  NodeFS.mkdirSync(seed, { recursive: true });
-  const snapshot = NodePath.join(seed, databaseName);
-  NodeFS.mkdirSync(destination, { recursive: true });
-  const file = NodePath.join(destination, databaseName);
-  try {
-    using database = new NodeSqlite.DatabaseSync(NodePath.join(source, databaseName), {
-      readOnly: true,
-    });
-    database.exec("PRAGMA busy_timeout = 10000");
-    database.prepare("VACUUM INTO ?").run(snapshot);
-    NodeFS.copyFileSync(snapshot, file, NodeFS.constants.COPYFILE_FICLONE);
-  } catch (error) {
-    NodeFS.rmSync(snapshot, { force: true });
-    NodeFS.rmSync(file, { force: true });
-    throw error;
-  }
-}
-
 const quoteIdentifier = (name: string) => `"${name.replaceAll('"', '""')}"`;
+const quoteLiteral = (text: string) => `'${text.replaceAll("'", "''")}'`;
+const isWithoutRowId = (sql: string) => /\bWITHOUT\s+ROWID\b/i.test(sql);
+
+// Triggers in a run's private copy log each row Vite+ writes, so a publish sends only the run's own
+// rows. Vite+ ignores the extra table, and the shared cache never receives it.
+const changeLog = "t3_changed_rows";
+const changeTrigger = (table: string, event: "INSERT" | "UPDATE") =>
+  `${changeLog}_${event.toLowerCase()}:${table}`;
+
+function cacheTables(database: NodeSqlite.DatabaseSync, schema: "main" | "p" | "src") {
+  return database
+    .prepare(
+      `SELECT name, sql FROM ${schema}.sqlite_schema WHERE type = 'table' AND name NOT GLOB 'sqlite_*' AND name <> '${changeLog}'`,
+    )
+    .all()
+    .map(({ name, sql }) => {
+      if (typeof name !== "string" || typeof sql !== "string") {
+        throw new Error("Invalid test cache table schema");
+      }
+      return { name, sql };
+    });
+}
 
 function tableColumns(
   database: NodeSqlite.DatabaseSync,
@@ -78,64 +85,121 @@ function tableColumns(
   return { names, primaryKeys: pks.map((entry) => entry.name) };
 }
 
-function publishVersion(source: string, destination: string, seed: string) {
+/**
+ * Starts logging the rows Vite+ inserts or updates in each table not yet tracked. The rows such a
+ * table already holds are the shared cache's in a copy just seeded, and this run's otherwise.
+ */
+function trackChanges(database: NodeSqlite.DatabaseSync, existing: "seeded" | "this run's") {
+  const trigger = database.prepare(
+    "SELECT 1 FROM sqlite_schema WHERE type = 'trigger' AND name = ?",
+  );
+  const untracked = () =>
+    cacheTables(database, "main").filter(
+      ({ name }) => trigger.get(changeTrigger(name, "INSERT")) === undefined,
+    );
+  // Vite+ creates its tables before it writes, so a database without them is still its to set up.
+  if (untracked().length === 0) return;
+  database.exec("BEGIN IMMEDIATE");
+  database.exec(
+    `CREATE TABLE IF NOT EXISTS ${changeLog} (seq INTEGER PRIMARY KEY, tbl TEXT NOT NULL, id INTEGER NOT NULL)`,
+  );
+  for (const { name, sql } of untracked()) {
+    if (isWithoutRowId(sql)) throw new Error(`Table ${name} has no rowid to track its changes by`);
+    const table = quoteIdentifier(name);
+    for (const event of ["INSERT", "UPDATE"] as const) {
+      database.exec(
+        `CREATE TRIGGER ${quoteIdentifier(changeTrigger(name, event))} AFTER ${event} ON ${table} BEGIN INSERT INTO ${changeLog} (tbl, id) VALUES (${quoteLiteral(name)}, NEW.rowid); END`,
+      );
+    }
+    if (existing === "this run's") {
+      database.exec(
+        `INSERT INTO ${changeLog} (tbl, id) SELECT ${quoteLiteral(name)}, rowid FROM ${table}`,
+      );
+    }
+  }
+  database.exec("COMMIT");
+}
+
+function seedVersion(source: string, destination: string) {
+  NodeFS.mkdirSync(destination, { recursive: true });
+  const file = NodePath.join(destination, databaseName);
+  try {
+    {
+      using database = new NodeSqlite.DatabaseSync(NodePath.join(source, databaseName), {
+        readOnly: true,
+      });
+      database.exec("PRAGMA busy_timeout = 10000");
+      database.prepare("VACUUM INTO ?").run(file);
+    }
+    using database = new NodeSqlite.DatabaseSync(file);
+    trackChanges(database, "seeded");
+  } catch (error) {
+    NodeFS.rmSync(file, { force: true });
+    throw error;
+  }
+}
+
+/** Tracks the private version's new tables and answers the last change its log holds. */
+function lastChange(source: string, busyMillis: number) {
+  using database = new NodeSqlite.DatabaseSync(NodePath.join(source, databaseName));
+  database.exec(`PRAGMA busy_timeout = ${busyMillis}`);
+  trackChanges(database, "this run's");
+  const logged = database
+    .prepare("SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = ?")
+    .get(changeLog);
+  return logged === undefined
+    ? 0
+    : Number(database.prepare(`SELECT max(seq) AS seq FROM ${changeLog}`).get()?.seq ?? 0);
+}
+
+/**
+ * Copies the private rows whose last logged change falls in (`after`, `through`] into the shared
+ * version, skipping rows it already holds as they are. A row changed again since `through` waits
+ * for the next publish, so what is sent is what the input check before it covered.
+ */
+function publishChanges(
+  source: string,
+  destination: string,
+  after: number,
+  through: number,
+  busyMillis: number,
+) {
   NodeFS.mkdirSync(destination, { recursive: true });
   using database = new NodeSqlite.DatabaseSync(NodePath.join(destination, databaseName));
-  database.exec("PRAGMA busy_timeout = 60000");
-  database.prepare("ATTACH DATABASE ? AS p").run(NodePath.join(source, databaseName));
-  const snapshot = NodePath.join(seed, databaseName);
-  const seeded = NodeFS.existsSync(snapshot);
-  if (seeded) database.prepare("ATTACH DATABASE ? AS seed").run(snapshot);
+  database.exec(`PRAGMA busy_timeout = ${busyMillis}`);
+  // Read-only, so the immediate transaction only reads the private copy Vite+ is still writing. It
+  // must be immediate: SQLite does not wait for a lock a transaction that has already read asks for.
+  database
+    .prepare("ATTACH DATABASE ? AS p")
+    .run(`${NodeURL.pathToFileURL(NodePath.join(source, databaseName)).href}?mode=ro`);
   database.exec("BEGIN IMMEDIATE");
   const sharedTable = database.prepare(
     "SELECT sql FROM main.sqlite_schema WHERE type = 'table' AND name = ?",
   );
-  const tables = database.prepare(
-    "SELECT name, sql FROM p.sqlite_schema WHERE type = 'table' AND name NOT GLOB 'sqlite_*'",
-  );
-  for (const { name, sql } of tables.all()) {
-    if (typeof name !== "string" || typeof sql !== "string") {
-      throw new Error("Invalid test cache table schema");
-    }
+  for (const { name, sql } of cacheTables(database, "p")) {
     const existing = sharedTable.get(name);
     if (existing === undefined) database.exec(sql);
     else if (existing.sql !== sql) throw new Error(`Schema differs for table ${name}`);
 
     const table = quoteIdentifier(name);
-    const seededSchema = seeded
-      ? database
-          .prepare("SELECT sql FROM seed.sqlite_schema WHERE type = 'table' AND name = ?")
-          .get(name)
-      : undefined;
-    const useSeedDiff = seededSchema !== undefined && seededSchema.sql === sql;
-
-    if (existing !== undefined) {
-      const { names, primaryKeys } = tableColumns(database, "main", name);
-      if (primaryKeys.length > 0) {
-        const cols = names.map(quoteIdentifier).join(", ");
-        const diffCols = names.map((col) => `diff.${quoteIdentifier(col)}`).join(", ");
-        const pkSet = new Set(primaryKeys);
-        const predicates = [
-          ...primaryKeys.map((col) => `m.${quoteIdentifier(col)} = diff.${quoteIdentifier(col)}`),
-          ...names
-            .filter((col) => !pkSet.has(col))
-            .map((col) => `m.${quoteIdentifier(col)} IS diff.${quoteIdentifier(col)}`),
-        ].join(" AND ");
-        const difference = useSeedDiff ? ` EXCEPT SELECT ${cols} FROM seed.${table}` : "";
-        database.exec(
-          `INSERT OR REPLACE INTO main.${table} (${cols}) SELECT ${diffCols} FROM (SELECT ${cols} FROM p.${table}${difference}) AS diff WHERE NOT EXISTS (SELECT 1 FROM main.${table} AS m WHERE ${predicates})`,
-        );
-        continue;
-      }
-    }
-
-    const difference = useSeedDiff ? ` EXCEPT SELECT * FROM seed.${table}` : "";
-    database.exec(`INSERT OR REPLACE INTO main.${table} SELECT * FROM p.${table}${difference}`);
+    const { names, primaryKeys } = tableColumns(database, "main", name);
+    const cols = names.map(quoteIdentifier).join(", ");
+    const pkSet = new Set(primaryKeys);
+    const same = names
+      .map((col) =>
+        pkSet.has(col)
+          ? `m.${quoteIdentifier(col)} = changed.${quoteIdentifier(col)}`
+          : `m.${quoteIdentifier(col)} IS changed.${quoteIdentifier(col)}`,
+      )
+      .join(" AND ");
+    database
+      .prepare(
+        `INSERT OR REPLACE INTO main.${table} (${cols}) SELECT ${names.map((col) => `changed.${quoteIdentifier(col)}`).join(", ")} FROM p.${table} AS changed WHERE changed.rowid IN (SELECT id FROM p.${changeLog} WHERE tbl = ? GROUP BY id HAVING max(seq) > ? AND max(seq) <= ?) AND NOT EXISTS (SELECT 1 FROM main.${table} AS m WHERE ${same})`,
+      )
+      .run(name, after, through);
   }
   database.exec("COMMIT");
 }
-
-const isWithoutRowId = (sql: string) => /\bWITHOUT\s+ROWID\b/i.test(sql);
 
 function hasKeyValueColumns(database: NodeSqlite.DatabaseSync, table: string): boolean {
   const { names } = tableColumns(database, "src", table);
@@ -170,18 +234,7 @@ function compactVersion(
       if (Number.isSafeInteger(userVersion) && userVersion > 0) {
         out.exec(`PRAGMA main.user_version = ${userVersion}`);
       }
-      const rawTables = out
-        .prepare(
-          "SELECT name, sql FROM src.sqlite_schema WHERE type = 'table' AND name NOT GLOB 'sqlite_*'",
-        )
-        .all();
-      const tables: Array<{ readonly name: string; readonly sql: string }> = [];
-      for (const row of rawTables) {
-        if (typeof row.name !== "string" || typeof row.sql !== "string") {
-          throw new Error("Invalid test cache table schema");
-        }
-        tables.push({ name: row.name, sql: row.sql });
-      }
+      const tables = cacheTables(out, "src");
       if (tables.length > 0) {
         for (const { sql } of tables) out.exec(sql);
         let remaining = targetBytes;
@@ -330,33 +383,20 @@ function compactVersion(
   }
 }
 
-const transferCache = Effect.fn("checkChanged.transferTestCache")(
-  function* (
-    from: string,
-    to: string,
-    seed: string,
-    transfer: (source: string, destination: string, seed: string) => void,
-    action: "seed" | "publish",
-  ) {
-    const versions = yield* Effect.try({ try: () => cacheVersions(from), catch: String });
+const seedCache = Effect.fn("checkChanged.seedTestCache")(
+  function* (shared: string, cache: string) {
+    const versions = yield* Effect.try({ try: () => cacheVersions(shared), catch: String });
     for (const version of versions) {
       yield* Effect.try({
-        try: () =>
-          transfer(
-            NodePath.join(from, version),
-            NodePath.join(to, version),
-            NodePath.join(seed, version),
-          ),
+        try: () => seedVersion(NodePath.join(shared, version), NodePath.join(cache, version)),
         catch: String,
       }).pipe(
-        Effect.catch((error) =>
-          Console.warn(`Could not ${action} test cache ${version}: ${error}`),
-        ),
+        Effect.catch((error) => Console.warn(`Could not seed test cache ${version}: ${error}`)),
       );
     }
   },
-  (effect, _from, _to, _seed, _transfer, action) =>
-    effect.pipe(Effect.catch((error) => Console.warn(`Could not ${action} test cache: ${error}`))),
+  (effect) =>
+    effect.pipe(Effect.catch((error) => Console.warn(`Could not seed test cache: ${error}`))),
 );
 
 // Longer than any run lasts, so no running test step loses the partition it seeded from.
@@ -546,34 +586,172 @@ export const testCachePartition = Effect.fn("checkChanged.testCachePartition")(
     ),
 );
 
+// How often a running test step publishes the groups that passed since its last publish. Each
+// publish first fingerprints the test inputs again, which takes a second or two.
+export const PUBLISH_INTERVAL = "15 seconds";
+// A publish while the tests run blocks Node's event loop for as long as SQLite waits on a lock, so
+// it waits briefly and leaves a busy database to the next one. The last publish has no next.
+const PUBLISH_BUSY_MILLIS = 1000;
+const LAST_PUBLISH_BUSY_MILLIS = 60_000;
+
+export interface TestCacheOutcome {
+  /** What changed among the test inputs while the tests ran; any change discards their results. */
+  readonly changed: ReadonlyArray<string>;
+  /** Why a version's results could not reach the shared cache, so later runs rerun them. */
+  readonly publishFailures: ReadonlyArray<string>;
+  readonly publishMillis: number;
+}
+
+const errorText = (error: unknown) => (error instanceof Error ? error.message : String(error));
+
+/**
+ * Seeds `cache` from `shared`, then every `PUBLISH_INTERVAL` sends the rows Vite+ committed since
+ * the last publish once `changes` finds none. Answers the effect that publishes the rest and the
+ * outcome.
+ */
+const publishWhileTestsRun = Effect.fnUntraced(function* <E, R>(
+  shared: string,
+  cache: string,
+  changes: Effect.Effect<ReadonlyArray<string>, E, R>,
+  compared: Effect.Effect<ReadonlyArray<string>, never, R>,
+) {
+  yield* seedCache(shared, cache);
+  // Per version, the last logged change already in the shared cache.
+  const published = new Map<string, number>();
+  let changed: ReadonlyArray<string> | undefined;
+  let publishMillis = 0;
+  type Failed = (where: string, error: unknown) => void;
+
+  // Each version with changes logged since its last publish, through the last one logged now.
+  const dueVersions = (busyMillis: number, failed: Failed) => {
+    let versions: Array<string>;
+    try {
+      versions = cacheVersions(cache);
+    } catch (error) {
+      failed("test cache", error);
+      return [];
+    }
+    return versions.flatMap((version) => {
+      try {
+        const through = lastChange(NodePath.join(cache, version), busyMillis);
+        return through > (published.get(version) ?? 0) ? [{ version, through }] : [];
+      } catch (error) {
+        failed(version, error);
+        return [];
+      }
+    });
+  };
+  const publishDue = (
+    due: ReadonlyArray<{ readonly version: string; readonly through: number }>,
+    busyMillis: number,
+    failed: Failed,
+  ) => {
+    for (const { version, through } of due) {
+      try {
+        publishChanges(
+          NodePath.join(cache, version),
+          NodePath.join(shared, version),
+          published.get(version) ?? 0,
+          through,
+          busyMillis,
+        );
+        published.set(version, through);
+      } catch (error) {
+        failed(version, error);
+      }
+    }
+  };
+
+  // Answers what it could not publish. Only the last publish's failures count: whatever an earlier
+  // one left is due again in the next. The last waits longer on a busy database, and compares the
+  // inputs even with nothing to publish, since its answer is the outcome. Its time counts the input
+  // check, which runs while the tests do only so that the publish may.
+  const publish = Effect.fnUntraced(
+    function* (last: boolean) {
+      const busyMillis = last ? LAST_PUBLISH_BUSY_MILLIS : PUBLISH_BUSY_MILLIS;
+      const failures: Array<string> = [];
+      const failed: Failed = (where, error) => failures.push(`${where}: ${errorText(error)}`);
+      const due = dueVersions(busyMillis, failed);
+      if (changed === undefined && (last || due.length > 0)) {
+        // A check that fails partway leaves the rows for the next publish, which checks again.
+        const found = last ? Option.some(yield* compared) : yield* Effect.option(changes);
+        if (Option.isNone(found)) return failures;
+        if (found.value.length > 0) changed = found.value;
+      }
+      if (changed !== undefined) return [];
+      publishDue(due, busyMillis, failed);
+      return failures;
+    },
+    Effect.timed,
+    Effect.map(([took, failures]) => {
+      publishMillis += Duration.toMillis(took);
+      return failures;
+    }),
+  );
+
+  const publisher = yield* Effect.forkScoped(
+    Effect.sleep(PUBLISH_INTERVAL).pipe(
+      Effect.andThen(() => publish(false)),
+      Effect.repeat({ until: () => changed !== undefined }),
+    ),
+  );
+  return Fiber.interrupt(publisher).pipe(
+    Effect.andThen(publish(true)),
+    Effect.map((publishFailures): TestCacheOutcome => ({
+      changed: changed ?? [],
+      publishFailures,
+      publishMillis,
+    })),
+  );
+});
+
 /**
  * `changes` names what changed among the test step's inputs since it started; any change keeps the
- * run's results out of the shared cache. `finish` answers with those names, none when it published.
+ * run's results out of the shared cache from then on. While the tests run, the groups that passed
+ * go to the shared cache, so a run killed partway keeps them. `finish` publishes the rest and
+ * answers with the outcome.
  */
 export const stageTestCache = Effect.fn("checkChanged.stageTestCache")(function* <E, R>(
   shared: string | undefined,
   cache: string,
   changes: Effect.Effect<ReadonlyArray<string>, E, R>,
 ) {
-  const seed = `${cache}.seed`;
-  if (shared !== undefined) yield* transferCache(shared, cache, seed, seedVersion, "seed");
-  const finish = yield* Effect.cached(
-    (shared === undefined
-      ? changes
-      : changes.pipe(
-          Effect.tap((changed) =>
-            changed.length === 0
-              ? transferCache(cache, shared, seed, publishVersion, "publish")
-              : Effect.void,
-          ),
-        )
-    ).pipe(
-      Effect.catch((error) =>
-        Effect.succeed([`the test inputs, which could not be compared: ${String(error)}`]),
-      ),
-      Effect.uninterruptible,
+  const compared = changes.pipe(
+    Effect.catch((error) =>
+      Effect.succeed([`the test inputs, which could not be compared: ${String(error)}`]),
     ),
   );
-  yield* Effect.addFinalizer(() => finish);
-  return { finish };
+  const outcome =
+    shared === undefined
+      ? compared.pipe(
+          Effect.map((changed): TestCacheOutcome => ({
+            changed,
+            publishFailures: [],
+            publishMillis: 0,
+          })),
+        )
+      : yield* publishWhileTestsRun(shared, cache, changes, compared);
+  const finished = yield* Effect.cached(Effect.uninterruptible(outcome));
+  let answered = false;
+  // A step that timed out or failed never reads the outcome, so its failed publishes go to stderr.
+  yield* Effect.addFinalizer(() =>
+    finished.pipe(
+      Effect.flatMap(({ publishFailures }) =>
+        answered || publishFailures.length === 0
+          ? Effect.void
+          : Console.warn(
+              `Could not share test results with later runs, which rerun these groups: ${publishFailures.join("; ")}`,
+            ),
+      ),
+    ),
+  );
+  return {
+    finish: finished.pipe(
+      Effect.tap(() =>
+        Effect.sync(() => {
+          answered = true;
+        }),
+      ),
+    ),
+  };
 });

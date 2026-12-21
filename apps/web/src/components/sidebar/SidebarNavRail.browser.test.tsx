@@ -14,7 +14,7 @@ import { expect, it, vi } from "vite-plus/test";
 import { page, userEvent } from "vite-plus/test/browser";
 
 import "~/index.css";
-import { resolveUsageTarget } from "~/uiFeedback/usageTarget";
+import { findUnlabeledUsageControls, resolveUsageTarget } from "~/uiFeedback/usageTarget";
 import { axeViolations } from "../../../test/axe";
 import { codexLimitPresentations } from "../../../test/limitPresentations";
 import { act, fakeTimers, render } from "../../../test/render";
@@ -269,4 +269,21 @@ it("the rail keeps its six places and has no Problems or Manual steps item of it
     "Settings",
   ]);
   expect(rail.element().querySelector('[data-ui-usage="problems"]')).toBeNull();
+});
+
+it("names every rail control and its Usage glance for the usage counters", async () => {
+  state.presentations = readings("2026-11-21T12:00:00.000Z");
+  await using screen = await render(
+    <SidebarProvider>
+      <SidebarNavRail />
+    </SidebarProvider>,
+    { router: "/manual-steps" },
+  );
+  const rail = screen.getByRole("navigation", { name: "Sections" });
+  await expect.element(rail.getByRole("button", { name: "Settings" })).toBeVisible();
+  expect(findUnlabeledUsageControls()).toEqual([]);
+
+  await rail.getByRole("button", { name: /^Usage:/ }).click();
+  await expect.element(page.getByRole("dialog", { name: "Usage limits" })).toBeVisible();
+  expect(findUnlabeledUsageControls()).toEqual([]);
 });

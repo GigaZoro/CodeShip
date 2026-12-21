@@ -8,6 +8,7 @@ import {
 } from "@t3tools/contracts/baseSchemas";
 import { ModelSelection } from "@t3tools/contracts/modelSelection";
 import {
+  isDecidedDelegatedTaskDelivery,
   isOrchestrationV2WorkActive,
   type OrchestrationV2AppThread,
   OrchestrationV2DomainEvent,
@@ -25,6 +26,7 @@ import {
 import { type ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import { withWorkspaceProcessStart } from "../workspace/workspaceLease.ts";
 import { AgentScope } from "@t3tools/shared/AgentScope";
+import { timeoutAwakeOrElse } from "@t3tools/shared/AwakeTime";
 import * as KeyedLock from "@t3tools/shared/KeyedLock";
 import { resolveProjectSettings } from "@t3tools/shared/projectSettings";
 import * as Cause from "effect/Cause";
@@ -97,12 +99,22 @@ const DEFAULT_IDLE_TIMEOUT_MS = 2 * 60 * 1000;
 const NO_NATIVE_RESUME_IDLE_TIMEOUT_MS = 30 * 60 * 1000;
 const DEFAULT_MAX_IDLE_PIN_MS = 4 * 60 * 60 * 1000;
 const RELEASE_SCOPE_CLOSE_TIMEOUT_MS = 30 * 1000;
+// Awake time only: a close the machine slept through has not wedged.
+const withinScopeCloseDeadline = <A, E, R>(effect: Effect.Effect<A, E, R>) =>
+  effect.pipe(
+    Effect.asSome,
+    timeoutAwakeOrElse({
+      duration: RELEASE_SCOPE_CLOSE_TIMEOUT_MS,
+      orElse: () => Effect.succeedNone,
+    }),
+  );
 /** Past adapters' own 10 s stop fallbacks, so they settle first when the provider answers at all. */
 export const PROVIDER_INTERRUPT_TIMEOUT_MS = 15 * 1000;
 
 const busyTurnPrefix = (providerThreadId: ProviderThreadId) => `${providerThreadId}#`;
 const busyTurnKey = (providerThreadId: ProviderThreadId, runOrdinal: number) =>
   `${busyTurnPrefix(providerThreadId)}${runOrdinal}`;
+const BUSY_LOAD_PREFIX = "#load:";
 interface OwnBusyTurns {
   readonly providerThreadIds: ReadonlyArray<ProviderThreadId>;
   readonly throughRunOrdinal: number;
@@ -144,15 +156,12 @@ export const delegatedTaskWillWake = (records: {
   records.thread.deletedAt === null &&
   records.subagents.some((task) => {
     const run = records.runs.find((candidate) => candidate.id === task.runId);
-    const delivery = task.completionDelivery?.state;
     return (
       task.origin === "app_owned" &&
       isOrchestrationV2WorkActive(task.status) &&
       run !== undefined &&
       (run.delegatedCompletion?.disposition ?? "open") === "open" &&
-      delivery !== "acknowledged" &&
-      delivery !== "delivered" &&
-      delivery !== "disposed"
+      !isDecidedDelegatedTaskDelivery(task.completionDelivery)
     );
   });
 
@@ -253,6 +262,21 @@ export class ProviderSessionActivityError extends Schema.TaggedError<ProviderSes
 ) {
   override get message(): string {
     return `Failed to update provider session activity for ${this.providerSessionId}.`;
+  }
+}
+
+/** The session left before the turn could hold it, so the prompt was never sent and a new session can take it. */
+export class ProviderSessionReleasedBeforeTurnError extends Schema.TaggedError<ProviderSessionReleasedBeforeTurnError>()(
+  "ProviderSessionReleasedBeforeTurnError",
+  {
+    providerSessionId: ProviderSessionId,
+    signInChanging: Schema.Boolean,
+  },
+) {
+  override get message(): string {
+    return this.signInChanging
+      ? "Provider sign-in is changing. Try again after it finishes."
+      : "The provider session was released while the turn started.";
   }
 }
 
@@ -2226,7 +2250,12 @@ export const layerWithOptions = (
                 if (
                   keepRequested ||
                   (own !== undefined &&
-                    [...existing.busyTurns].some((turnKey) => !isOwnBusyTurn(turnKey, own)))
+                    [...existing.busyTurns].some(
+                      // A load only holds off idle release: a stop does not wait for one, and a
+                      // working sibling keeps the session through otherWorkingThreads or keepIf.
+                      (turnKey) =>
+                        !turnKey.startsWith(BUSY_LOAD_PREFIX) && !isOwnBusyTurn(turnKey, own),
+                    ))
                 ) {
                   if (own === undefined) return ["kept", current] as const;
                   // The caller settled its own turns; one whose end never arrives must not keep
@@ -2264,10 +2293,10 @@ export const layerWithOptions = (
         },
       );
 
-      // A close that outlives its deadline goes on, and shutdown waits for it: Effect detaches a
-      // closing scope from its parent, so closing sessionScopes alone would let a session's processes
-      // outlive the server's teardown.
-      const lateScopeCloses = new Set<Fiber.Fiber<Exit.Exit<void>>>();
+      // A close goes on when its caller stops waiting for it, at the deadline or by interruption, and
+      // shutdown waits for it: Effect detaches a closing scope from its parent, so closing
+      // sessionScopes alone would let a session's processes outlive the server's teardown.
+      const pendingScopeCloses = new Set<Fiber.Fiber<Exit.Exit<void>>>();
 
       // Scope close can wedge on a misbehaving adapter finalizer (e.g. a
       // provider process that never yields its message stream).
@@ -2275,38 +2304,61 @@ export const layerWithOptions = (
         scope: Scope.Closeable,
         annotations: { readonly providerSessionId?: ProviderSessionId; readonly reason: string },
       ) {
-        // scope-close-awaited: joined below, and a late close is tracked in lateScopeCloses.
-        const closeFiber = yield* Scope.close(scope, Exit.void).pipe(
-          Effect.tap(() => Effect.sync(() => scopeWorkspaces.delete(scope))),
-          Effect.exit,
-          Effect.forkDetach({ startImmediately: true }),
-        );
-        const closeExit = yield* Fiber.join(closeFiber).pipe(
-          Effect.timeoutOption(RELEASE_SCOPE_CLOSE_TIMEOUT_MS),
-        );
-        if (Option.isNone(closeExit)) {
-          yield* Effect.logWarning("orchestration-v2.provider-session-scope-close-timeout", {
-            ...annotations,
-            timeoutMs: RELEASE_SCOPE_CLOSE_TIMEOUT_MS,
-          });
-          lateScopeCloses.add(closeFiber);
-          yield* Fiber.join(closeFiber).pipe(
-            Effect.flatMap((exit) =>
-              Exit.isFailure(exit)
-                ? Effect.logWarning("orchestration-v2.provider-session-scope-close-failed", {
-                    ...annotations,
-                    cause: exit.cause,
-                  })
-                : Effect.logInfo(
-                    "orchestration-v2.provider-session-scope-close-completed-late",
-                    annotations,
-                  ),
+        // Once the caller stops waiting, at the deadline or by interruption, whichever of it and the
+        // close ends last logs how the close ended; both checks are synchronous, so exactly one does.
+        let endedClose: Exit.Exit<void> | undefined;
+        let callerStoppedWaiting = false;
+        const logCloseOutcome = (exit: Exit.Exit<void>) =>
+          Exit.isFailure(exit)
+            ? Effect.logWarning("orchestration-v2.provider-session-scope-close-failed", {
+                ...annotations,
+                cause: exit.cause,
+              })
+            : Effect.logInfo(
+                "orchestration-v2.provider-session-scope-close-completed-late",
+                annotations,
+              );
+        const stopWaiting = Effect.suspend(() => {
+          if (endedClose !== undefined) return logCloseOutcome(endedClose);
+          callerStoppedWaiting = true;
+          return Effect.void;
+        });
+        // Only the wait is interruptible: an interruption that arrives while the close starts still
+        // reaches the caller's stopWaiting.
+        return yield* Effect.uninterruptibleMask((restore) =>
+          // scope-close-awaited: joined below, and tracked in pendingScopeCloses until it ends.
+          Scope.close(scope, Exit.void).pipe(
+            Effect.tap(() => Effect.sync(() => scopeWorkspaces.delete(scope))),
+            Effect.exit,
+            Effect.tap((exit) =>
+              Effect.suspend(() => {
+                if (callerStoppedWaiting) return logCloseOutcome(exit);
+                endedClose = exit;
+                return Effect.void;
+              }),
             ),
-            Effect.ensuring(Effect.sync(() => lateScopeCloses.delete(closeFiber))),
-            Effect.forkDetach,
-          );
-        }
-        return closeExit;
+            Effect.forkDetach({ startImmediately: true }),
+            Effect.tap((fiber) =>
+              Effect.sync(() => {
+                pendingScopeCloses.add(fiber);
+                fiber.addObserver(() => pendingScopeCloses.delete(fiber));
+              }),
+            ),
+            Effect.flatMap((closeFiber) =>
+              restore(withinScopeCloseDeadline(Fiber.join(closeFiber))).pipe(
+                Effect.onInterrupt(() => stopWaiting),
+              ),
+            ),
+            Effect.tap((closeExit) =>
+              Option.isNone(closeExit)
+                ? Effect.logWarning("orchestration-v2.provider-session-scope-close-timeout", {
+                    ...annotations,
+                    timeoutMs: RELEASE_SCOPE_CLOSE_TIMEOUT_MS,
+                  }).pipe(Effect.andThen(stopWaiting))
+                : Effect.void,
+            ),
+          ),
+        );
       });
 
       const releaseEntry = (input: {
@@ -2329,6 +2381,15 @@ export const layerWithOptions = (
               onNone: () => Effect.void,
               onSome: (entry) =>
                 Effect.gen(function* () {
+                  // Leaves out `input.detail`, which can carry a client-supplied reason.
+                  yield* Effect.logInfo("orchestration-v2.provider-session-released", {
+                    providerSessionId: input.providerSessionId,
+                    driver: entry.runtime.driver,
+                    reason: input.reason,
+                    loadsInFlight: [...entry.busyTurns].filter((key) =>
+                      key.startsWith(BUSY_LOAD_PREFIX),
+                    ).length,
+                  });
                   const detachedForUpdate =
                     input.reason === "server_shutdown" && (yield* isEntryDetachedForUpdate(entry));
                   if (detachedForUpdate) {
@@ -2792,13 +2853,6 @@ export const layerWithOptions = (
           return updated;
         });
 
-      const loadNatively = <A, E>(load: Effect.Effect<A, E>) =>
-        readLinkedEnvironments.pipe(
-          Effect.flatMap((linkedEnvironments) =>
-            load.pipe(Effect.map((loaded) => ({ loaded, linkedEnvironments }))),
-          ),
-        );
-
       const ensureThreadAttached = <E = never>(input: {
         readonly providerSessionId: ProviderSessionId;
         readonly threadId: ThreadId;
@@ -2937,6 +2991,28 @@ export const layerWithOptions = (
           }),
         );
 
+      const clearBusy = Effect.fnUntraced(function* (
+        providerSessionId: ProviderSessionId,
+        turnKey: string,
+      ) {
+        const key = sessionKey(providerSessionId);
+        yield* Ref.update(sessions, (current) => {
+          const entry = current.get(key);
+          if (entry === undefined) {
+            return current;
+          }
+          const busyTurns = new Set(entry.busyTurns);
+          busyTurns.delete(turnKey);
+          const updated = new Map(current);
+          updated.set(key, {
+            ...entry,
+            busyTurns,
+          });
+          return updated;
+        });
+        yield* scheduleIdleReleaseInternal(providerSessionId);
+      });
+
       const markIdle = (
         providerSessionId: ProviderSessionId,
         providerThreadId: ProviderThreadId,
@@ -2944,25 +3020,9 @@ export const layerWithOptions = (
       ) =>
         withActivityError(
           providerSessionId,
-          Effect.gen(function* () {
-            const key = sessionKey(providerSessionId);
-            yield* Ref.update(sessions, (current) => {
-              const entry = current.get(key);
-              if (entry === undefined) {
-                return current;
-              }
-              const busyTurns = new Set(entry.busyTurns);
-              busyTurns.delete(busyTurnKey(providerThreadId, runOrdinal));
-              const updated = new Map(current);
-              updated.set(key, {
-                ...entry,
-                busyTurns,
-              });
-              return updated;
-            });
-            yield* scheduleIdleReleaseInternal(providerSessionId);
-            yield* scheduleThreadUnload(providerSessionId, providerThreadId);
-          }),
+          clearBusy(providerSessionId, busyTurnKey(providerThreadId, runOrdinal)).pipe(
+            Effect.andThen(scheduleThreadUnload(providerSessionId, providerThreadId)),
+          ),
         );
 
       const hasBusyTurn = (entry: LiveSessionEntry, providerThreadId: ProviderThreadId) => {
@@ -3357,9 +3417,9 @@ export const layerWithOptions = (
         }).pipe(logReleaseFailure(providerSessionId));
       });
 
-      const observeActivity = (
+      const observeActivity = <A>(
         providerSessionId: ProviderSessionId,
-        activity: Effect.Effect<void, ProviderSessionActivityError>,
+        activity: Effect.Effect<A, ProviderSessionActivityError>,
       ) =>
         activity.pipe(
           Effect.catchCause((cause) =>
@@ -3369,6 +3429,34 @@ export const layerWithOptions = (
             }),
           ),
         );
+
+      let nextLoadId = 0;
+      // A load keeps the session busy like a turn: a resume replays the whole transcript, which can
+      // outlast the idle timeout on a loaded host, and the turn start waiting on it needs this session.
+      const loadNatively = <A, E>(
+        runtime: ProviderAdapter.ProviderAdapterV2SessionRuntime,
+        load: Effect.Effect<A, E>,
+      ) =>
+        Effect.suspend(() => {
+          const providerSessionId = runtime.providerSessionId;
+          const loadKey = `${BUSY_LOAD_PREFIX}${nextLoadId++}`;
+          return Effect.acquireUseRelease(
+            observeActivity(providerSessionId, markBusy(providerSessionId, loadKey, runtime)),
+            () =>
+              readLinkedEnvironments.pipe(
+                Effect.flatMap((linkedEnvironments) =>
+                  load.pipe(Effect.map((loaded) => ({ loaded, linkedEnvironments }))),
+                ),
+              ),
+            (marked) =>
+              marked === true
+                ? observeActivity(
+                    providerSessionId,
+                    withActivityError(providerSessionId, clearBusy(providerSessionId, loadKey)),
+                  )
+                : Effect.void,
+          );
+        });
 
       const makeEventSubscription = Effect.fn("ProviderSessionManager.makeEventSubscription")(
         function* (
@@ -3568,9 +3656,10 @@ export const layerWithOptions = (
                             providerThreadId: input.providerThread.id,
                             runId: input.runId,
                             beforePrompt: true,
-                            cause: changingCredentials.has(runtime.instanceId)
-                              ? "Provider sign-in is changing. Try again after it finishes."
-                              : "The provider session was released while the turn started.",
+                            cause: new ProviderSessionReleasedBeforeTurnError({
+                              providerSessionId,
+                              signInChanging: changingCredentials.has(runtime.instanceId),
+                            }),
                           }),
                         ),
                   ),
@@ -3616,7 +3705,7 @@ export const layerWithOptions = (
                 providerInstanceId: runtime.instanceId,
               }),
             ).pipe(
-              Effect.andThen(loadNatively(runtime.ensureThread(input))),
+              Effect.andThen(loadNatively(runtime, runtime.ensureThread(input))),
               Effect.tap(({ loaded: providerThread, linkedEnvironments }) =>
                 markProviderThreadLoaded({
                   providerSessionId,
@@ -3678,14 +3767,14 @@ export const layerWithOptions = (
                     ).pipe(
                       Effect.flatMap((needsResume) =>
                         needsResume
-                          ? loadNatively(runtime.resumeThread(input))
+                          ? loadNatively(runtime, runtime.resumeThread(input))
                           : Effect.succeed({
                               loaded: input.providerThread,
                               linkedEnvironments: undefined,
                             }),
                       ),
                     )
-                  : loadNatively(runtime.resumeThread(input)),
+                  : loadNatively(runtime, runtime.resumeThread(input)),
               ),
               Effect.tap(({ loaded: providerThread, linkedEnvironments }) =>
                 markProviderThreadLoaded({
@@ -3716,7 +3805,7 @@ export const layerWithOptions = (
                 providerInstanceId: runtime.instanceId,
               }),
             ).pipe(
-              Effect.andThen(loadNatively(runtime.forkThread(input))),
+              Effect.andThen(loadNatively(runtime, runtime.forkThread(input))),
               Effect.tap(({ loaded: providerThread, linkedEnvironments }) =>
                 markProviderThreadLoaded({
                   providerSessionId,
@@ -4326,9 +4415,9 @@ export const layerWithOptions = (
       const sessionScopes = yield* Scope.make("parallel");
       const shutdown = Effect.gen(function* () {
         const activeSessions = [...(yield* Ref.get(sessions)).values()];
-        // A close that ran late before shutdown shares the releases' deadline; one a shutdown release
+        // A close that started before shutdown shares the releases' deadline; one a shutdown release
         // gives up on has had its deadline already.
-        const earlierLateCloses = [...lateScopeCloses];
+        const earlierCloses = [...pendingScopeCloses];
         const releaseActiveSessions = Effect.forEach(
           activeSessions,
           (entry) =>
@@ -4345,18 +4434,20 @@ export const layerWithOptions = (
             ),
           { concurrency: "unbounded", discard: true },
         );
-        const awaitEarlierLateCloses = Fiber.awaitAll(earlierLateCloses).pipe(
-          Effect.timeoutOption(RELEASE_SCOPE_CLOSE_TIMEOUT_MS),
+        const awaitEarlierCloses = withinScopeCloseDeadline(Fiber.awaitAll(earlierCloses)).pipe(
           Effect.flatMap((done) =>
             Option.isNone(done)
-              ? Effect.logWarning("orchestration-v2.provider-session-late-scope-closes-timeout", {
-                  count: earlierLateCloses.length,
-                  timeoutMs: RELEASE_SCOPE_CLOSE_TIMEOUT_MS,
-                })
+              ? Effect.logWarning(
+                  "orchestration-v2.provider-session-earlier-scope-closes-timeout",
+                  {
+                    count: earlierCloses.length,
+                    timeoutMs: RELEASE_SCOPE_CLOSE_TIMEOUT_MS,
+                  },
+                )
               : Effect.void,
           ),
         );
-        yield* Effect.all([releaseActiveSessions, awaitEarlierLateCloses], {
+        yield* Effect.all([releaseActiveSessions, awaitEarlierCloses], {
           concurrency: "unbounded",
           discard: true,
         }).pipe(Effect.withSpan("ProviderSessionManager.shutdown"));

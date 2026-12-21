@@ -1,7 +1,7 @@
 import { useAtomValue } from "@effect/atom-react";
 import * as Schema from "effect/Schema";
 import { DownloadIcon, Trash2Icon } from "lucide-react";
-import { useEffect, useState, useSyncExternalStore } from "react";
+import { useEffect, useState, useSyncExternalStore, type ReactNode } from "react";
 
 import { Button } from "../components/ui/button";
 import {
@@ -15,6 +15,7 @@ import { toastManager } from "../components/ui/toast";
 import { searchableSetting } from "../components/settings/settingsSearch";
 import { SettingsRow, SettingsSection } from "../components/settings/settingsLayout";
 import { requestConfirmDialog } from "../confirmDialog";
+import type { CommandSource } from "../shortcuts/commandRuns";
 import { shortcutLabelForCommand } from "../keybindings";
 import { downloadMarkdownFile } from "../proposedPlan";
 import { primaryServerKeybindingsAtom } from "../state/server";
@@ -29,6 +30,12 @@ import {
   subscribeUiCaptures,
   type UiCapture,
 } from "./captureStore";
+import {
+  clearBlockedMinutes,
+  hasBlockedMinutesData,
+  readBlockedMinutesLog,
+  subscribeBlockedMinutes,
+} from "./needsYouBlockedStore";
 import { readReminderState, UiFeedbackReminderMode, writeReminderState } from "./reminder";
 import {
   buildUiFeedbackMarkdown,
@@ -36,8 +43,14 @@ import {
   uiFeedbackExportFilename,
   writeDesktopUiFeedbackExport,
 } from "./uiFeedbackExport";
-import { clearUsageCounters, readUsageCounters, subscribeUsageCounters } from "./usageCounters";
-import { USAGE_AREAS, type UsageArea } from "./usageTarget";
+import {
+  clearUsageCounters,
+  readUsageCounters,
+  subscribeUsageCounters,
+  totalUsage,
+  usageStart,
+} from "./usageCounters";
+import { parseCommandUsageKey, USAGE_AREAS, type UsageArea } from "./usageTarget";
 
 const REMINDER_LABELS: Readonly<Record<UiFeedbackReminderMode, Message>> = {
   auto: msg("After two days without a capture"),
@@ -49,6 +62,12 @@ const AREA_TITLES: Readonly<Record<UsageArea, Message>> = {
   nav: msg("Nav rail"),
   details: msg("Thread details"),
   composer: msg("Composer"),
+};
+
+const SOURCE_LABELS: Readonly<Record<CommandSource, Message>> = {
+  keybinding: msg("Keybinding"),
+  palette: msg("Palette"),
+  menu: msg("Menu"),
 };
 
 const isReminderMode = Schema.is(UiFeedbackReminderMode);
@@ -104,10 +123,13 @@ function CaptureItem({ capture }: { capture: UiCapture }) {
         size="icon-sm"
         aria-label={t("Delete capture from {time}", { time })}
         onClick={() => {
-          deleteUiCapture(capture.id).then(refreshDesktopUiFeedbackExport, (cause: unknown) => {
-            console.error("Could not delete a UI feedback capture.", cause);
-            toastManager.add({ type: "error", title: t("Could not delete the capture") });
-          });
+          deleteUiCapture(capture.id).then(
+            () => refreshDesktopUiFeedbackExport(),
+            (cause: unknown) => {
+              console.error("Could not delete a UI feedback capture.", cause);
+              toastManager.add({ type: "error", title: t("Could not delete the capture") });
+            },
+          );
         }}
       >
         <Trash2Icon aria-hidden="true" />
@@ -116,52 +138,80 @@ function CaptureItem({ capture }: { capture: UiCapture }) {
   );
 }
 
+function CounterTable(props: {
+  title: string;
+  /** What a row names, for screen readers: a control or a command. */
+  itemHeader: string;
+  emptyLabel: string;
+  rows: ReadonlyArray<{ key: string; label: ReactNode; count: number }>;
+}) {
+  return (
+    <table className="w-full self-start text-xs">
+      <caption className="pb-1 text-left font-medium text-foreground">{props.title}</caption>
+      <thead className="sr-only">
+        <tr>
+          <th scope="col">{props.itemHeader}</th>
+          <th scope="col">{t("Count")}</th>
+        </tr>
+      </thead>
+      <tbody>
+        {props.rows.length === 0 ? (
+          <tr>
+            <td className="text-muted-foreground">{props.emptyLabel}</td>
+          </tr>
+        ) : (
+          props.rows.map((row) => (
+            <tr key={row.key}>
+              <td className="py-0.5 pr-2 font-mono break-all text-muted-foreground">{row.label}</td>
+              <td className="py-0.5 text-right tabular-nums">{row.count}</td>
+            </tr>
+          ))
+        )}
+      </tbody>
+    </table>
+  );
+}
+
 function UsageCounterTables() {
   const counters = useSyncExternalStore(subscribeUsageCounters, readUsageCounters);
-  const entries = Object.entries(counters.counts);
+  const entries = Object.entries(totalUsage(counters)).toSorted(
+    ([, left], [, right]) => right - left,
+  );
   if (entries.length === 0) {
     return (
-      <p className="px-4 py-3 text-sm text-muted-foreground sm:px-5">
-        {t("No clicks counted yet.")}
-      </p>
+      <p className="px-4 py-3 text-sm text-muted-foreground sm:px-5">{t("Nothing counted yet.")}</p>
     );
   }
+  const commandRows = entries.flatMap(([key, count]) => {
+    const parsed = parseCommandUsageKey(key);
+    if (parsed === null) return [];
+    const label = (
+      <>
+        {parsed.command}
+        <span className="font-sans"> · {t(SOURCE_LABELS[parsed.source])}</span>
+      </>
+    );
+    return [{ key, label, count }];
+  });
   return (
-    <div className="grid gap-4 px-4 py-3 sm:grid-cols-3 sm:px-5">
-      {USAGE_AREAS.map((prefix) => {
-        const rows = entries
-          .filter(([key]) => key.startsWith(`${prefix}:`))
-          .toSorted(([, left], [, right]) => right - left);
-        return (
-          <table key={prefix} className="w-full self-start text-xs">
-            <caption className="pb-1 text-left font-medium text-foreground">
-              {t(AREA_TITLES[prefix])}
-            </caption>
-            <thead className="sr-only">
-              <tr>
-                <th scope="col">{t("Control")}</th>
-                <th scope="col">{t("Clicks")}</th>
-              </tr>
-            </thead>
-            <tbody>
-              {rows.length === 0 ? (
-                <tr>
-                  <td className="text-muted-foreground">{t("No clicks yet")}</td>
-                </tr>
-              ) : (
-                rows.map(([key, count]) => (
-                  <tr key={key}>
-                    <td className="py-0.5 pr-2 font-mono break-all text-muted-foreground">
-                      {key.slice(prefix.length + 1)}
-                    </td>
-                    <td className="py-0.5 text-right tabular-nums">{count}</td>
-                  </tr>
-                ))
-              )}
-            </tbody>
-          </table>
-        );
-      })}
+    <div className="grid gap-4 px-4 py-3 sm:grid-cols-2 sm:px-5">
+      {USAGE_AREAS.map((area) => (
+        <CounterTable
+          key={area}
+          title={t(AREA_TITLES[area])}
+          itemHeader={t("Control")}
+          emptyLabel={t("No clicks yet")}
+          rows={entries
+            .filter(([key]) => key.startsWith(`${area}:`))
+            .map(([key, count]) => ({ key, label: key.slice(area.length + 1), count }))}
+        />
+      ))}
+      <CounterTable
+        title={t("Commands")}
+        itemHeader={t("Command")}
+        emptyLabel={t("No commands run yet")}
+        rows={commandRows}
+      />
     </div>
   );
 }
@@ -171,6 +221,7 @@ export function UiFeedbackSettingsSection() {
   const shortcut = shortcutLabelForCommand(keybindings, "uiFeedback.capture");
   const captures = useSyncExternalStore(subscribeUiCaptures, readUiCapturesSnapshot);
   const counters = useSyncExternalStore(subscribeUsageCounters, readUsageCounters);
+  const blockedMinutes = useSyncExternalStore(subscribeBlockedMinutes, readBlockedMinutesLog);
   const [reminder, setReminder] = useState(() => readReminderState());
   const [loadError, setLoadError] = useState(false);
 
@@ -205,38 +256,42 @@ export function UiFeedbackSettingsSection() {
 
   const clearAll = async () => {
     const confirmed = await requestConfirmDialog(
-      t("Delete every UI feedback capture and reset the click counters?"),
+      t("Delete every UI feedback capture and reset the usage counters?"),
       { variant: "destructive" },
     );
     if (confirmed !== true) return;
     try {
+      const now = new Date();
       await clearUiCaptures();
       clearUsageCounters();
-      refreshDesktopUiFeedbackExport();
+      clearBlockedMinutes(now);
+      refreshDesktopUiFeedbackExport(now);
     } catch (cause) {
       console.error("Could not clear UI feedback.", cause);
       toastManager.add({ type: "error", title: t("Could not clear UI feedback") });
     }
   };
 
-  const isEmpty = (captures?.length ?? 0) === 0 && Object.keys(counters.counts).length === 0;
+  const countedSince = usageStart(counters);
+  const isEmpty =
+    (captures?.length ?? 0) === 0 &&
+    countedSince === null &&
+    !hasBlockedMinutesData(blockedMinutes);
 
   return (
-    <SettingsSection
-      id="ui-feedback"
-      title={t("UI feedback")}
-      headerAction={
-        <div className="flex items-center gap-1.5">
+    <SettingsSection id="ui-feedback" title={t("UI feedback")}>
+      <SettingsRow
+        title={t("Export UI feedback")}
+        description={t(
+          "Includes capture notes, routes, notices, usage counters and blocked time. Screenshots stay in the app.",
+        )}
+        control={
           <Button size="xs" variant="outline" onClick={() => void exportMarkdown()}>
             <DownloadIcon aria-hidden="true" />
             {t("Export as Markdown")}
           </Button>
-          <Button size="xs" variant="outline" disabled={isEmpty} onClick={() => void clearAll()}>
-            {t("Clear")}
-          </Button>
-        </div>
-      }
-    >
+        }
+      />
       <SettingsRow
         title={t("Capture key")}
         description={
@@ -300,12 +355,28 @@ export function UiFeedbackSettingsSection() {
       </div>
       <div>
         <h3 className="px-4 pt-3 text-xs font-medium text-muted-foreground sm:px-5">
-          {t("Clicks since {date}", {
-            date: new Date(counters.since).toLocaleDateString(getFormattingLocale()),
-          })}
+          {countedSince === null
+            ? t("Usage counters")
+            : t("Counts since {date}", {
+                date: countedSince.toLocaleDateString(getFormattingLocale()),
+              })}
         </h3>
         <UsageCounterTables />
       </div>
+      <SettingsRow
+        title={t("Feedback on this device")}
+        description={t("Deletes captures, usage counters and blocked time on this device.")}
+        control={
+          <Button
+            size="xs"
+            variant="destructive-outline"
+            disabled={isEmpty}
+            onClick={() => void clearAll()}
+          >
+            {t("Clear UI feedback")}
+          </Button>
+        }
+      />
     </SettingsSection>
   );
 }

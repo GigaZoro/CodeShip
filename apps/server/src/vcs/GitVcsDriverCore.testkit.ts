@@ -14,6 +14,7 @@ import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as PlatformError from "effect/PlatformError";
 import * as Ref from "effect/Ref";
+import * as Schema from "effect/Schema";
 import * as Scope from "effect/Scope";
 import * as Sink from "effect/Sink";
 import * as Stream from "effect/Stream";
@@ -47,31 +48,52 @@ export const makeFailedGitHandle = (stderr: string) =>
     getOutputFd: () => Stream.empty,
   });
 
-// A driver whose new checkouts always leave their index refresh to the background: it reports
-// each checkout index stamped in a second the first refresh cannot outlast. That refresh stops
-// before its copy until `copyAllowed`, then holds the copy in the admin folder until `finish`.
+class HeldIndexRefreshMissedError extends Schema.TaggedError<HeldIndexRefreshMissedError>()(
+  "HeldIndexRefreshMissedError",
+  { message: Schema.String },
+) {}
+
+// The wall clock stands still at the call's start, as under a TestClock; timers keep the caller's.
+const standingClock = (clock: Clock.Clock): Clock.Clock => {
+  const millis = clock.currentTimeMillisUnsafe();
+  const nanos = clock.currentTimeNanosUnsafe();
+  return {
+    currentTimeMillisUnsafe: () => millis,
+    currentTimeMillis: Effect.succeed(millis),
+    currentTimeNanosUnsafe: () => nanos,
+    currentTimeNanos: Effect.succeed(nanos),
+    monotonicTimeNanosUnsafe: () => clock.monotonicTimeNanosUnsafe(),
+    monotonicTimeNanos: Effect.sync(() => clock.monotonicTimeNanosUnsafe()),
+    sleep: (duration) => clock.sleep(duration),
+  };
+};
+
+// New checkouts always refresh their index in the background: each index is stamped in the second
+// createWorktree starts in, and its wall clock stops there. The refresh stops before its copy until
+// `copyAllowed`, then holds the copy in the admin folder until `finish`. `atCopy` and `copied` wait
+// for those points, and fail naming the point if the first checkout's refresh ends before it.
 export const makeDriverHoldingIndexRefresh = Effect.gen(function* () {
   const fileSystem = yield* FileSystem.FileSystem;
   const pathService = yield* Path.Path;
-  const atCopy = yield* Deferred.make<void>();
+  const reachedCopy = yield* Deferred.make<void>();
   const copyAllowed = yield* Deferred.make<void>();
-  const copied = yield* Deferred.make<void>();
+  const reachedCopied = yield* Deferred.make<void>();
   const finish = yield* Deferred.make<void>();
   const stamps = new Map<string, Date>();
+  let admin: string | undefined;
   const isCheckoutIndex = (file: string) =>
     pathService.basename(file) === "index" &&
     pathService.basename(pathService.dirname(pathService.dirname(file))) === "worktrees";
-  // The driver refreshes in the background only when its wait for the next second is under two.
   const stamp = (file: string) =>
     Effect.map(Clock.currentTimeMillis, (now) => {
       let mtime = stamps.get(file);
-      if (!mtime)
+      if (!mtime) {
+        admin ??= pathService.dirname(file);
         stamps.set(
           file,
-          (mtime = DateTime.toDateUtc(
-            DateTime.makeUnsafe((Math.floor((now + 1_900) / 1_000) - 1) * 1_000),
-          )),
+          (mtime = DateTime.toDateUtc(DateTime.makeUnsafe(Math.floor(now / 1_000) * 1_000))),
         );
+      }
       return mtime;
     });
   const held: FileSystem.FileSystem = {
@@ -85,18 +107,56 @@ export const makeDriverHoldingIndexRefresh = Effect.gen(function* () {
         : fileSystem.stat(file),
     copyFile: (from, to) =>
       to.endsWith(".t3-refresh")
-        ? Deferred.succeed(atCopy, undefined).pipe(
+        ? Deferred.succeed(reachedCopy, undefined).pipe(
             Effect.andThen(Deferred.await(copyAllowed)),
             Effect.andThen(fileSystem.copyFile(from, to)),
-            Effect.andThen(Deferred.succeed(copied, undefined)),
+            Effect.andThen(Deferred.succeed(reachedCopied, undefined)),
             Effect.andThen(Deferred.await(finish)),
           )
         : fileSystem.copyFile(from, to),
   };
-  const driver = yield* makeGitVcsDriverCore().pipe(
+  const core = yield* makeGitVcsDriverCore().pipe(
     Effect.provideService(FileSystem.FileSystem, held),
   );
-  return { driver: GitVcsDriver.GitVcsDriver.of(driver), atCopy, copyAllowed, copied, finish };
+  const driver = GitVcsDriver.GitVcsDriver.of({
+    ...core,
+    createWorktree: (input, options) =>
+      Effect.clockWith((clock) =>
+        core
+          .createWorktree(input, options)
+          .pipe(Effect.provideService(Clock.Clock, standingClock(clock))),
+      ),
+  });
+  const reach = (milestone: Deferred.Deferred<void>, point: string) =>
+    Effect.suspend(() =>
+      admin === undefined
+        ? Effect.fail(
+            new HeldIndexRefreshMissedError({
+              message: `No new checkout's index was refreshed before ${point}.`,
+            }),
+          )
+        : Effect.raceFirst(
+            Deferred.await(milestone).pipe(Effect.as(undefined)),
+            Effect.map(driver.awaitWorktreeIndexRefresh(admin), (waited) =>
+              waited
+                ? `The background index refresh ended before ${point}.`
+                : `No background index refresh was pending before ${point}: the checkout's index was refreshed in the foreground, or its refresh had already ended.`,
+            ),
+          ).pipe(
+            Effect.flatMap((missed) =>
+              missed === undefined
+                ? Effect.void
+                : Effect.fail(new HeldIndexRefreshMissedError({ message: missed })),
+            ),
+          ),
+    );
+  return {
+    driver,
+    atCopy: reach(reachedCopy, "its copy"),
+    copyAllowed,
+    copied: reach(reachedCopied, "the end of its copy"),
+    finish,
+  };
 });
 
 export const makeNonRepositoryHandle = () => makeFailedGitHandle("fatal: not a git repository");
@@ -258,6 +318,8 @@ const [, gitMajor, gitMinor] =
   [];
 export const gitHasReftable =
   Number(gitMajor) > 2 || (Number(gitMajor) === 2 && Number(gitMinor) >= 45);
+export const gitHasAttrSource =
+  Number(gitMajor) > 2 || (Number(gitMajor) === 2 && Number(gitMinor) >= 40);
 
 export const gitWithStdin = (
   cwd: string,

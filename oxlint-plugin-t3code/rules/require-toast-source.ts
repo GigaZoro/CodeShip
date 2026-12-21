@@ -1,36 +1,12 @@
-// @effect-diagnostics nodeBuiltinImport:off - oxlint rules run synchronously and read their baseline file once.
 import { defineRule, type ESTree } from "@oxlint/plugins";
-import * as NodeFS from "node:fs";
 import * as Option from "effect/Option";
 
+import { makeRatchet } from "../ratchet.ts";
 import { getPropertyName, resolveConstValue, unwrapExpression } from "../utils.ts";
 
 const TOAST_MANAGERS = new Set(["toastManager", "anchoredToastManager"]);
 
-type Grandfathered = Readonly<Record<string, number>>;
-
-let baseline: Grandfathered | undefined;
-const loadBaseline = (): Grandfathered =>
-  (baseline ??= JSON.parse(
-    NodeFS.readFileSync(new URL("./require-toast-source.baseline.json", import.meta.url), "utf8"),
-  ) as Grandfathered);
-
-const readGrandfathered = (options: ReadonlyArray<unknown>): Grandfathered => {
-  const [first] = options;
-  if (typeof first === "object" && first !== null && "grandfathered" in first) {
-    return first.grandfathered as Grandfathered;
-  }
-  return loadBaseline();
-};
-
-/** Files are keyed by their repository path, matched as a suffix so the rule works from any cwd. */
-const allowanceFor = (grandfathered: Grandfathered, filename: string): number => {
-  const normalized = filename.replaceAll("\\", "/");
-  for (const [path, count] of Object.entries(grandfathered)) {
-    if (normalized === path || normalized.endsWith(`/${path}`)) return count;
-  }
-  return 0;
-};
+const ratchet = makeRatchet("require-toast-source", "Untagged calls allowed per repository path");
 
 type SourceCode = Parameters<typeof resolveConstValue>[0];
 
@@ -78,20 +54,7 @@ export default defineRule({
       description:
         "Require a data.source tag on toastManager.add so Settings > Diagnostics can name the emitters.",
     },
-    schema: [
-      {
-        type: "object",
-        properties: {
-          grandfathered: {
-            type: "object",
-            description:
-              "Untagged calls allowed per repository path; defaults to require-toast-source.baseline.json.",
-            additionalProperties: { type: "number" },
-          },
-        },
-        additionalProperties: false,
-      },
-    ],
+    schema: ratchet.schema,
   },
   create(context) {
     const { sourceCode } = context;
@@ -105,7 +68,7 @@ export default defineRule({
         if (!hasDataSource(sourceCode, node.arguments[0])) untagged.push(node);
       },
       "Program:exit"() {
-        const allowed = allowanceFor(readGrandfathered(context.options), context.filename);
+        const allowed = ratchet.allowance(context.options, context.filename);
         if (untagged.length <= allowed) return;
         for (const node of untagged) {
           context.report({

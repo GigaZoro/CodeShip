@@ -25,6 +25,7 @@ const {
   machineBudgetSlots,
   readMachineCheckPolicy,
 } = require("../../packages/shared/src/machineCheckPolicy.ts");
+const { awakeNow } = require("./awake-clock.cjs");
 const { TIMED_OUT_STATUS } = require("./bounded-git.cjs");
 const { GIT_OUTPUT_MAX_BYTES, REAL_HISTORY_ENV, markedFiles } = require("./git-history.cjs");
 const {
@@ -78,9 +79,10 @@ const STAGING_REF_PREFIX = "refs/heads/landing-staging/";
 // Temporary branch pushed for pre-push Windows check:changed runs; deleted as soon as the check settles.
 const WIN_CHECK_REF_PREFIX = "refs/heads/landing-win-check/";
 // .gitattributes names this driver. Only a landing's own rebase configures it; a manual one merges the file as text.
+const BUDGET_MERGE_DRIVER = "agent-context-budget";
 const BUDGET_MERGE_CONFIG = [
   [
-    "merge.agent-context-budget.driver",
+    `merge.${BUDGET_MERGE_DRIVER}.driver`,
     "node .github/scripts/landing-turn.cjs merge-budget %O %A %B",
   ],
 ];
@@ -113,18 +115,27 @@ const LEASE_RENEW_MS = LEASE_TTL_MS / 3;
 // What a landing keeps back from its turn for the checks that are not the test step, and for the push.
 const LEASE_RESERVE_MS = 20 * 60 * 1000;
 const POLL_MS = 5000;
+// How often a landing that runs its checks, or follows its relaunch, asks whether the process that started it ended: a
+// landing nobody waits for still holds a check slot and keeps the landers queued behind it waiting.
+const STARTER_POLL_MS = 5000;
 // A wait polls origin thousands of times, and one poll can meet a passing DNS or credential failure. Failures that go
 // on this long while the machine is awake end the wait, so a remote that cannot be reached is not tried for hours.
 const FAILING_MS = 10 * 60 * 1000;
 // One lease or queue call; a remote that stops answering must not hold a wait past its limits.
 const LEASE_CALL_MS = 60 * 1000;
-// A wait ends once nothing moved for this long: neither the first entry of its queue nor, for the first waiter, the
-// lease's holder. A working queue moves within a whole turn, a dead holder's lease running out and a dead first
+// A wait ends once nothing moved for this long awake: neither the first entry of its queue nor, for the first waiter,
+// the lease's holder. A working queue moves within a whole turn, a dead holder's lease running out and a dead first
 // waiter's entry going stale.
 const MAX_WAIT_MS = TURN_MAX_MS + LEASE_TTL_MS + QUEUE_STALE_MS + LEASE_CALL_MS;
 // One fetch or push of main. Renewals go on through it, so a call that hangs would otherwise hold main until the
 // turn's end.
 const MAIN_CALL_MS = 10 * 60 * 1000;
+// A step under the turn other than a check, such as a fetch, rebase with its install, or push, ends well within this.
+// A landing that reports no progress for this long while it holds the turn has stalled, and gives the turn back: an
+// await nothing settles held main for 2h20m (AB#13452).
+const TURN_STEP_MAX_MS = 30 * 60 * 1000;
+// How long a landing may go on once it lost its turn before the turn is given back without it.
+const LOST_TURN_GRACE_MS = 5 * 60 * 1000;
 // A check slot is the scarcest thing landers share, and a third run of code that failed check:changed twice almost
 // always fails again: the lander fixes it first.
 const CHECK_FAILURES_MAX = 2;
@@ -138,6 +149,9 @@ const BOUNDED_GIT = path.join(__dirname, "bounded-git.cjs");
 const STOP_GRACE_MS = STOP_TREE_MS + 5 * 1000;
 // A fetch of named objects that leaves tags and FETCH_HEAD, which the checkout's other fetches use, alone.
 const FETCH_OBJECTS = ["fetch", "--quiet", "--no-tags", "--no-write-fetch-head"];
+// Deleting any ref, a worktree's own included, locks the packed-refs file all worktrees share. Git waits one second
+// for it by default, and a fetch, gc or branch deletion in another worktree can hold it longer.
+const PACKED_REFS_WAIT_MS = 30 * 1000;
 
 // Active worktree landing tokens owned by this process, keyed by normalized worktree path.
 const activeWorktreeTokens = new Map();
@@ -175,7 +189,12 @@ function withoutEnvKeys(source, names) {
 }
 
 function gitCommand(cwd, args, { env, config = [] }) {
-  const flags = config.flatMap(([key, value]) => ["-c", `${key}=${value}`]);
+  // git detaches its automatic maintenance from the call, still holding the call's output; a stop that freezes it
+  // mid-detach left it stopped for good, holding the output and its lock (AB#11346). Other git use maintains the repo.
+  const flags = [["maintenance.auto", "false"], ...config].flatMap(([key, value]) => [
+    "-c",
+    `${key}=${value}`,
+  ]);
   const activeToken = activeTokenForCwd(cwd);
   const hasCallerToken = hasEnvKeyCaseInsensitive(env, ACTIVE_TOKEN_ENV);
   const baseEnv =
@@ -313,13 +332,13 @@ async function gitAsync(
 }
 
 /**
- * A fetch from origin's main, given `timeoutMs` of `awakeClock`. A call's limit counts a Mac's sleep, so a fetch that
- * ran out of it with less time awake runs again.
+ * A fetch from origin's main, given `timeoutMs` of `awakeClock`. A call's limit counts the machine's sleep, so a fetch
+ * that ran out of it with less time awake runs again.
  */
-async function fetchAwake(cwd, args, { timeoutMs, awakeClock, after }) {
+async function fetchAwake(cwd, args, { timeoutMs, awakeClock, after, signal }) {
   const started = awakeClock();
   for (;;) {
-    const result = await gitAsync(cwd, args, { timeoutMs, after, allowFailure: true });
+    const result = await gitAsync(cwd, args, { timeoutMs, after, signal, allowFailure: true });
     if (result.ok) return result;
     if (!result.timedOut || awakeClock() - started >= timeoutMs) {
       throw new Error(`git ${args[0]} failed: ${result.stderr}`);
@@ -363,6 +382,8 @@ function leaseLine(cwd, sha) {
 }
 
 function readHolder({ cwd, remote, callMs = LEASE_CALL_MS }, sha) {
+  const written = writtenLines.get(`${cwd}\0${sha}`);
+  if (written !== undefined) return JSON.parse(written);
   // A lease commit this lander could not fetch is unknown, not unreadable: it may be another lander's live turn.
   remoteGit(cwd, [...FETCH_OBJECTS, remote, sha], callMs);
   try {
@@ -563,14 +584,14 @@ function leaseLive(holder, { now, runId, machine, watched }) {
   ) {
     return Date.parse(holder.expires_at) > now();
   }
-  if (watched(ttl) >= ttl) return false;
+  if (watched() >= ttl) return false;
   return holder.host === machine || renewedAt + 2 * ttl > now();
 }
 
 /**
  * Origin's lease commit (null: none), its turn, the run id and payload of a live one; a lease that lapsed, or whose
- * lander `localHolder` finds gone, has no live holder. `watched(sha, ttl)` answers how long the wait has been awake
- * since it first read the lease commit `sha`, and needs to be exact only from `ttl` on.
+ * lander `localHolder` finds gone, has no live holder. `watched(sha)` answers how long the wait has been awake
+ * since it first read the lease commit `sha`.
  */
 function readLease(
   { readLeaseHolder = readHolder, ...lease },
@@ -583,7 +604,7 @@ function readLease(
   // A lease nobody can read is one nobody can release, so it lapses like any other.
   const live =
     holder !== null &&
-    leaseLive(holder, { now, runId, machine, watched: (ttl) => watched(held, ttl) }) &&
+    leaseLive(holder, { now, runId, machine, watched: () => watched(held) }) &&
     localHolder(lease.cwd, turn)?.gone !== true;
   return { held, turn, liveRunId: live ? holder.run_id : null, holder: live ? holder : null };
 }
@@ -640,12 +661,20 @@ function tryAcquire({
   return expiresAt > now() ? sha : null;
 }
 
+/**
+ * First lines of the lease commits this process wrote, by clone and commit: a run that renews its own lease reads it
+ * back without fetching what its clone already holds. Each run renews from its latest commit, so a few suffice.
+ */
+const writtenLines = new Map();
+const WRITTEN_LINES_KEPT = 16;
+
 /** A commit of `data` on the empty tree, a child of `parent` when one is given. */
 function landingCommit(cwd, data, parent) {
   const parents = parent ? ["-p", parent] : [];
-  return git(cwd, ["commit-tree", EMPTY_TREE, ...parents, "-F", "-"], {
+  const line = JSON.stringify(data);
+  const sha = git(cwd, ["commit-tree", EMPTY_TREE, ...parents, "-F", "-"], {
     // On stdin: a sync lease's paths outgrow a Windows command line.
-    input: `${JSON.stringify(data)}\n[skip ci]\n`,
+    input: `${line}\n[skip ci]\n`,
     env: {
       GIT_AUTHOR_NAME: "landing-turn",
       GIT_AUTHOR_EMAIL: "landing-turn@localhost",
@@ -653,6 +682,9 @@ function landingCommit(cwd, data, parent) {
       GIT_COMMITTER_EMAIL: "landing-turn@localhost",
     },
   }).stdout;
+  writtenLines.set(`${cwd}\0${sha}`, line);
+  if (writtenLines.size > WRITTEN_LINES_KEPT) writtenLines.delete(writtenLines.keys().next().value);
+  return sha;
 }
 
 /**
@@ -704,40 +736,6 @@ function sleepSync(ms) {
   Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
 }
 
-const UPTIME_SCRIPT = `ObjC.import("Foundation"); String(Math.floor($.NSProcessInfo.processInfo.systemUptime * 1000))`;
-
-/**
- * NSProcessInfo.systemUptime in milliseconds: the time a Mac has been awake since boot. The read's timeout counts sleep,
- * so a read the Mac slept through times out when it wakes. One such read is read again; a second timeout ends the wait.
- */
-function macAwakeMs(spawn = spawnSync) {
-  const read = () =>
-    spawn("/usr/bin/osascript", ["-l", "JavaScript", "-e", UPTIME_SCRIPT], {
-      encoding: "utf8",
-      timeout: 5000,
-      windowsHide: true,
-    });
-  let result = read();
-  if (result.error?.code === "ETIMEDOUT") result = read();
-  const match = /^(\d+)\s*$/.exec(result.stdout ?? "");
-  if (result.error || result.status !== 0 || !match) {
-    const exit = result.signal ? `signal ${result.signal}` : `exit status ${result.status}`;
-    const detail = result.error?.message ?? (result.stderr.trim() || result.stdout.trim() || exit);
-    throw new Error(`osascript NSProcessInfo.systemUptime failed: ${detail}`);
-  }
-  return Number(match[1]);
-}
-
-/**
- * Milliseconds the machine has been awake, for a span inside one process. On macOS performance.now() counts sleep, and a
- * Mac asleep with its lid closed wakes for seconds without a network. Linux's monotonic clock stops while it sleeps;
- * Windows' performance counter does not, so a Windows host that sleeps still counts its sleep.
- */
-function awakeNow() {
-  // oxlint-disable-next-line t3code/no-global-process-runtime -- Standalone Node tooling has no Effect runtime; tests pass awakeClock.
-  return process.platform === "darwin" ? macAwakeMs() : performance.now();
-}
-
 class WaitAbortedError extends Error {
   constructor(result) {
     super(`landing turn: wait aborted (${result?.status ?? "unknown"})`);
@@ -745,10 +743,21 @@ class WaitAbortedError extends Error {
   }
 }
 
+/** The turn ended without its landing, which still waits on something that ignored the turn's loss. */
+class TurnAbandonedError extends Error {}
+
+/** Main took this landing's commit during a wait; `result` is the landing's answer. */
+class AlreadyLanded extends Error {
+  constructor(result) {
+    super(`landing turn: ${result.commit} is already on main`);
+    this.result = result;
+  }
+}
+
 /**
- * Shared state machine for `acquire` (sync) and `acquireAsync` (event-loop-friendly). Waits for the turn on the
- * monotonic clock, counts origin failures on `awakeClock`, and notifies `onWaitState({ firstInQueue, holder })` after
- * each clean poll observation while waiting.
+ * Shared state machine for `acquire` (sync) and `acquireAsync` (event-loop-friendly). Ages the wait and origin
+ * failures on `awakeClock`, and the queue on the monotonic `clock`: other landers' entries go stale while this
+ * machine sleeps. Notifies `onWaitState({ firstInQueue, holder })` after each clean poll observation while waiting.
  */
 function createAcquireSession({
   maxWaitMs = MAX_WAIT_MS,
@@ -789,21 +798,21 @@ function createAcquireSession({
   });
   let waiting = false;
   let failingSince = null;
-  let movedAt = clock();
+  // A sleep is no time the wait watched the queue stand still, so a night asleep does not end it on waking.
+  let movedAt = awakeClock();
   const last = { head: null, holder: null };
   const moved = (what, value) => {
     if (value === undefined || value === last[what]) return;
     last[what] = value;
-    movedAt = clock();
+    movedAt = awakeClock();
   };
   // The lease commit the wait read last, and when it first did: each renewal is a new commit. A sleep is no time the
-  // wait watched. Less than `ttl` on the monotonic clock is less awake, so the awake clock, which on a Mac costs an
-  // osascript call, is read again only past that.
-  let watch = { sha: null, since: 0, awakeSince: 0 };
-  const watched = (sha, ttl) => {
-    if (sha !== watch.sha) watch = { sha, since: clock(), awakeSince: awakeClock() };
-    const span = clock() - watch.since;
-    return span < ttl ? span : awakeClock() - watch.awakeSince;
+  // wait watched.
+  let watch = { sha: null, since: 0 };
+  const watched = (sha) => {
+    const checkedAt = awakeClock();
+    if (sha !== watch.sha) watch = { sha, since: checkedAt };
+    return checkedAt - watch.since;
   };
   // A take that failed partway may have reached origin, and the queue can put another entry first meanwhile.
   let tookMaybe = false;
@@ -873,7 +882,7 @@ function createAcquireSession({
         if (!(error instanceof RemoteFailure)) throw error;
         failure ??= error;
       }
-      if (clock() - movedAt >= maxWaitMs) {
+      if (awakeClock() - movedAt >= maxWaitMs) {
         throw (
           failure ??
           new Error(
@@ -919,9 +928,9 @@ function createAcquireSession({
 }
 
 /**
- * Waits for the turn on the monotonic clock, so a stepped wall clock cannot cut or stretch the wait. Failures of origin
- * count on `awakeClock`: a sleep is no time the lander tried. The wait makes its own run id, so no other wait can carry it.
- * It ends after `maxWaitMs` in which nothing moved.
+ * Waits for the turn on `awakeClock`, so neither a stepped wall clock nor a sleep cuts the wait: a sleep is no time
+ * the lander watched or tried. The wait makes its own run id, so no other wait can carry it. It ends after
+ * `maxWaitMs` awake in which nothing moved, or `failingMs` awake in which origin kept failing.
  */
 function acquire({ sleep = sleepSync, ...options }) {
   const session = createAcquireSession(options);
@@ -958,24 +967,73 @@ function repeatEvery(ms, tick) {
   return () => clearInterval(timer);
 }
 
+/**
+ * Returns whether the process that started this one has ended since. macOS and Linux give an orphan another parent;
+ * Windows keeps the parent id it started with, so there it never reports an end.
+ */
+function watchStarter(parentPid = () => process.ppid) {
+  const starter = parentPid();
+  return () => parentPid() !== starter;
+}
+
 /** When the turn whose lease data is `data` ends; a take recovered after its answer was lost started before its turn. */
 function turnEnd(data) {
   return Date.parse(data.acquired_at) + TURN_MAX_MS;
 }
 
 /**
- * Holds main's landing turn while `run(turn, signal, pushMain, publishCandidate)` runs, renewing every LEASE_RENEW_MS
- * up to the turn's end. `signal` aborts on turn loss; `pushMain` moves main atomically with the lease; `publishCandidate`
- * atomically publishes the candidate commit ref on the lease for the first waiter.
+ * Settles as `running` does, unless it goes on `graceMs` after `lost` aborted: then it awaits something that ignores
+ * the loss, and is left behind so that the turn ends without it.
+ */
+function endsWithTurn(running, lost, graceMs) {
+  const { promise, resolve, reject } = Promise.withResolvers();
+  let timer = null;
+  const giveUp = () => {
+    timer = setTimeout(() => {
+      process.stderr.write(
+        `landing turn: the landing went on ${graceMs / 1000} seconds after it lost main's landing turn; the turn ends without it.\n`,
+      );
+      reject(
+        new TurnAbandonedError(`landing turn: lost main's landing turn: ${lost.reason.message}`),
+      );
+    }, graceMs);
+  };
+  if (lost.aborted) giveUp();
+  else lost.addEventListener("abort", giveUp, { once: true });
+  Promise.resolve(running)
+    .then(resolve, reject)
+    .finally(() => {
+      clearTimeout(timer);
+      lost.removeEventListener("abort", giveUp);
+    });
+  return promise;
+}
+
+/**
+ * Holds main's landing turn while `run(turn, signal, pushMain, publishCandidate, progress)` runs, renewing up to the
+ * turn's end. `signal` aborts on turn loss; `pushMain` moves main with the lease; `publishCandidate` publishes the
+ * candidate on it. `progress(step, limitMs)` names the step the lease shows; one that outlasts its limit loses the turn.
  */
 async function runWithTurn(
-  { every = repeatEvery, after = runAfter, mainCallMs = MAIN_CALL_MS, ...options },
+  {
+    every = repeatEvery,
+    after = runAfter,
+    mainCallMs = MAIN_CALL_MS,
+    lostTurnGraceMs = LOST_TURN_GRACE_MS,
+    ...options
+  },
   run,
 ) {
   const now = options.now ?? Date.now;
   const awakeClock = options.awakeClock ?? awakeNow;
   const turn = await acquireAsync(options);
   const lost = new AbortController();
+  let step;
+  const progress = (name, limitMs = TURN_STEP_MAX_MS) => {
+    step = { name, at: now(), since: awakeClock(), limitMs };
+  };
+  progress("taken");
+  const stepFields = () => ({ step: step.name, step_at: new Date(step.at).toISOString() });
   // The last confirmed lease. Null once the push or the release has finished handling it.
   let current = turn;
   // Parsed payload of the last confirmed lease (updated with `candidate` once publication confirms).
@@ -1061,6 +1119,13 @@ async function runWithTurn(
         lose("the turn reached its end.");
         return true;
       }
+      const stalledMs = awakeClock() - step.since;
+      if (stalledMs >= step.limitMs) {
+        lose(
+          `the landing made no progress for ${Math.floor(stalledMs / 60_000)} minutes in its "${step.name}" step.`,
+        );
+        return true;
+      }
       try {
         if (!settle()) return false;
         const expiresAt = Math.min(at + LEASE_TTL_MS, turnEnd(data));
@@ -1070,6 +1135,7 @@ async function runWithTurn(
             ...data,
             // The take's commit, under which a worktree of this clone records its lander.
             turn,
+            ...stepFields(),
             renewed_at: new Date(at).toISOString(),
             expires_at: new Date(expiresAt).toISOString(),
           },
@@ -1120,6 +1186,7 @@ async function runWithTurn(
             ...data,
             candidate: candidateSha,
             turn,
+            ...stepFields(),
             renewed_at: new Date(at).toISOString(),
             expires_at: new Date(expiresAt).toISOString(),
           },
@@ -1148,8 +1215,9 @@ async function runWithTurn(
     // Main moves only in the push that gives back the exact lease commit the turn holds, so origin refuses the push of a
     // holder whose lease another lander took, however late the holder would learn of it. No renewal may move the lease
     // under the push, so the push starts on a fresh lease and is stopped before that lease runs out. A call's limit counts
-    // a Mac's sleep, so a push that ran out of it with less time awake runs again, on a renewed lease.
+    // the machine's sleep, so a push that ran out of it with less time awake runs again, on a renewed lease.
     const pushMain = async (branch, commit) => {
+      progress("push");
       cancel();
       let sent = false;
       let pushMessage = "";
@@ -1232,7 +1300,11 @@ async function runWithTurn(
     // A take confirmed late, after a lost answer, has already spent part of its lease.
     if (Date.parse(data.expires_at) - now() < LEASE_TTL_MS - LEASE_RENEW_MS) renewHeld();
     cancel = every(LEASE_RENEW_MS, renewHeld);
-    result = await run(turn, lost.signal, pushMain, publishCandidate);
+    result = await endsWithTurn(
+      run(turn, lost.signal, pushMain, publishCandidate, progress),
+      lost.signal,
+      lostTurnGraceMs,
+    );
   } finally {
     cancel();
     releaseTurn();
@@ -1442,10 +1514,49 @@ function stoppedRebase(cwd) {
 async function fetchMain(cwd, remote, branch, name, call) {
   const fetched = `refs/worktree/landing-turn/${name}`;
   const args = [...FETCH_OBJECTS, "--atomic", remote, `+refs/heads/${branch}:${fetched}`];
-  await fetchAwake(cwd, args, call);
-  const base = git(cwd, ["rev-parse", fetched]).stdout;
-  git(cwd, ["update-ref", "-d", fetched]);
-  return base;
+  try {
+    await fetchAwake(cwd, args, call);
+    return git(cwd, ["rev-parse", fetched]).stdout;
+  } finally {
+    // A fetch stopped once its ref update began may have written it.
+    await dropTransientRef(cwd, fetched);
+  }
+}
+
+/**
+ * Deletes a ref this landing's own git wrote, once nothing needs it. A lock held past the wait costs a warning, and the
+ * ref that worktree handoff then refuses, never the landing.
+ */
+async function dropTransientRef(cwd, ref, { lockWaitMs = PACKED_REFS_WAIT_MS } = {}) {
+  // Deleting a ref that a stopped or failed fetch never wrote still waits for the lock.
+  if (!git(cwd, ["rev-parse", "--verify", "--quiet", ref], { allowFailure: true }).ok) return;
+  const dropped = await gitAsync(cwd, ["update-ref", "-d", ref], {
+    allowFailure: true,
+    config: [["core.packedRefsTimeout", lockWaitMs]],
+    timeoutMs: lockWaitMs + CLEANUP_GIT_TIMEOUT_MS,
+  });
+  if (!dropped.ok) {
+    const command = `git -C ${shellQuote(cwd)} update-ref -d ${ref}`;
+    warnLanding(`delete ${ref} (\`${command}\` removes it)`, dropped.stderr);
+  }
+}
+
+/**
+ * Finishes the deletions a rebase, its abort or `reset --keep` gave up on: git waits one second for another worktree's
+ * packed-refs lock, then exits 0 and leaves the refs that worktree handoff refuses. The AUTO_MERGE even a clean
+ * rebase leaves goes too, as handoff refuses it once HEAD moves, and so does the CHERRY_PICK_HEAD of a cherry-pick
+ * left pending before the landing: in the clean worktree a landing requires, that pick was empty.
+ */
+async function dropRebaseRefs(cwd) {
+  // Runs in a `finally`: a throw here would replace the rebase's own error, a conflict's files included.
+  try {
+    if (stoppedRebase(cwd)) return;
+    await Promise.all(
+      ["REBASE_HEAD", "CHERRY_PICK_HEAD", "AUTO_MERGE"].map((ref) => dropTransientRef(cwd, ref)),
+    );
+  } catch (error) {
+    warnLanding("clear rebase refs", error);
+  }
 }
 
 /** Remote commit of `refs/heads/${branch}`, keeping the event loop free for lease renewals. */
@@ -1459,6 +1570,95 @@ async function remoteBranchSha(cwd, remote, branch, call) {
 
 function holds(cwd, base) {
   return git(cwd, ["merge-base", "--is-ancestor", base, "HEAD"], { allowFailure: true }).ok;
+}
+
+/**
+ * The commit of `base` that already carries `tip`, or null while `base` lacks its change (AB#12200). Content decides, as
+ * a rebase onto a main that changed nearby lines changes the patch; author, date and message, kept by a rebase, name the
+ * copy, which replaying `tip` onto its parent must make where a merge driver added a file up. `base` stands in when no
+ * commit has them, the content matches and the topic changes something.
+ */
+function landedOnMain(cwd, base, tip) {
+  const isAncestor = (older, newer) =>
+    git(cwd, ["merge-base", "--is-ancestor", older, newer], { allowFailure: true }).ok;
+  if (isAncestor(tip, base)) return tip;
+  if (isAncestor(base, tip)) return null;
+  // Exit 1 is a conflict, which still writes the merged tree.
+  const merged = git(cwd, ["merge-tree", "--write-tree", "--no-messages", base, tip], {
+    allowFailure: true,
+  });
+  const tree = merged.stdout.split("\n")[0];
+  if (!(merged.ok || merged.status === 1) || !OBJECT_ID.test(tree)) return null;
+  const differing = git(cwd, ["diff", "--name-only", "-z", "--no-renames", base, tree], {
+    trimOutput: false,
+  })
+    .stdout.split("\0")
+    .filter(Boolean);
+  if (differing.length > 0) {
+    const attributes = git(cwd, ["check-attr", "-z", "--stdin", "merge"], {
+      input: differing.join("\0"),
+      trimOutput: false,
+    }).stdout.split("\0");
+    const byDriver = differing.every(
+      (_, index) => attributes[index * 3 + 2] === BUDGET_MERGE_DRIVER,
+    );
+    if (!byDriver) return null;
+  }
+  const identity = (commit) =>
+    git(cwd, ["show", "-s", "--format=%an%x00%ae%x00%ad%x00%B", commit]).stdout;
+  const wanted = identity(tip);
+  const { stdout: authored } = git(cwd, ["show", "-s", "--format=%at", tip]);
+  const fork = git(cwd, ["merge-base", base, tip]).stdout;
+  const copies = git(cwd, ["log", "--format=%H %at", `${fork}..${base}`])
+    .stdout.split("\n")
+    .filter((line) => line.endsWith(` ${authored}`))
+    .map((line) => line.split(" ")[0])
+    .filter((commit) => identity(commit) === wanted);
+  const treeOf = (commit) => git(cwd, ["rev-parse", `${commit}^{tree}`]).stdout;
+  if (differing.length === 0) {
+    // A topic that changes nothing fits any tree: only its own copy says it landed.
+    return copies[0] ?? (treeOf(fork) === treeOf(tip) ? null : base);
+  }
+  // A lander and the mover it raced can commit under one name in the same second.
+  const replays = (copy) => {
+    const merge = (args) =>
+      git(cwd, ["merge-tree", "--write-tree", "--no-messages", ...args, `${copy}^`, tip], {
+        allowFailure: true,
+        config: BUDGET_MERGE_CONFIG,
+      });
+    let replayed = merge([`--merge-base=${tip}^`]);
+    // Older Git can replay this merge only when its unique merge base is exactly the requested parent.
+    if (replayed.status === 129) {
+      const bases = git(cwd, ["merge-base", "--all", `${copy}^`, tip], { allowFailure: true });
+      const parent = git(cwd, ["rev-parse", "--verify", `${tip}^`], { allowFailure: true });
+      if (!bases.ok || !parent.ok || bases.stdout !== parent.stdout) return false;
+      replayed = merge([]);
+    }
+    return replayed.ok && replayed.stdout.split("\n")[0] === treeOf(copy);
+  };
+  return copies.find(replays) ?? null;
+}
+
+/** Moves this worktree's branch to `commit`, main's copy of what it holds, as a landing would have. */
+async function moveToLanded(cwd, commit) {
+  const reset = git(cwd, ["reset", "--keep", "--quiet", commit], { allowFailure: true });
+  if (!reset.ok) {
+    warnLanding(`move this worktree to the landed ${commit}`, new Error(reset.stderr));
+    return false;
+  }
+  await dropRebaseRefs(cwd);
+  return true;
+}
+
+/** Main's copy of `tip` as `remote` has it now: null while main lacks it, undefined when main cannot be read. */
+async function mainCopyOf({ cwd, remote, branch, tip, mainCallMs, after }, purpose) {
+  try {
+    const mainCall = { timeoutMs: mainCallMs, awakeClock: awakeNow, after };
+    return landedOnMain(cwd, await fetchMain(cwd, remote, branch, randomUUID(), mainCall), tip);
+  } catch (error) {
+    warnLanding(`read ${remote}/${branch} ${purpose}`, error);
+    return undefined;
+  }
 }
 
 /**
@@ -1572,15 +1772,15 @@ async function missingObjects(cwd, wanted, bounded) {
 }
 
 /**
- * A partial clone fetches the file versions a rebase needs while it runs, and one such fetch once asked origin for a
- * blob the rebase had just merged and was refused (AB#7170). Fetching them first leaves the rebase none to fetch:
- * main's version of each file the two tips differ in, both sides of every change the rebase replays, and both sides of
- * each main change whose paths match one, which the rebase reads to drop changes main already has.
+ * Git before 2.98 has a stale loose-object cache that can miss a blob an earlier pick merged, so a partial clone asks
+ * origin for it beside blobs it really lacks, and origin refuses that whole fetch. With main's side of each file the
+ * tips differ in, both sides of every replayed change and of each main change whose paths match one (read to drop
+ * changes main has) fetched first, every fetch git makes mid-rebase finds all it names locally and skips origin.
  */
-async function prefetchRebaseBlobs(cwd, base, { remote, signal, trackChild }) {
+async function prefetchRebaseBlobs(cwd, base, { remote, signal, trackChild, mainCallMs }) {
   const promisor = promisorRemote(cwd, remote);
   if (!promisor) return;
-  const bounded = { signal, trackChild, timeoutMs: MAIN_CALL_MS };
+  const bounded = { signal, trackChild, timeoutMs: mainCallMs };
   const raw = ["--raw", "--no-abbrev", "--no-renames", "--no-relative", "-z"];
   try {
     const [tips, commits] = await Promise.all([
@@ -2024,16 +2224,25 @@ function conflictsWith(cwd, base) {
 /**
  * Rebases HEAD onto `base` unless HEAD holds it already. A conflict must not leave the worktree in the middle of the
  * rebase: the next landing would refuse it. Two branches that each appended a migration conflict in Migrations.ts
- * alone; the later one's migrations are renumbered after main's and the rebase goes on.
+ * alone; the later one's migrations are renumbered after main's and the rebase goes on. `progress` hears the
+ * rebase start once its prefetch has ended, so a turn's step limit times the two apart.
  */
 async function rebaseOnto(
   cwd,
   base,
-  { remote = "origin", signal, trackChild, report = () => {} } = {},
+  {
+    remote = "origin",
+    signal,
+    trackChild,
+    report = () => {},
+    progress = () => {},
+    mainCallMs = MAIN_CALL_MS,
+  } = {},
 ) {
   throwIfAborted(signal);
   if (holds(cwd, base)) return;
-  await prefetchRebaseBlobs(cwd, base, { remote, signal, trackChild });
+  await prefetchRebaseBlobs(cwd, base, { remote, signal, trackChild, mainCallMs });
+  progress("rebase");
   const tip = git(cwd, ["rev-parse", "HEAD"]).stdout;
   const state = new Map(
     MIGRATION_REGISTRIES.map((registry) => [
@@ -2049,68 +2258,74 @@ async function rebaseOnto(
   const abort = () =>
     gitAsync(cwd, ["rebase", "--abort"], { config: [noHooks], allowFailure: true, trackChild });
   let args = ["rebase", base];
-  for (;;) {
-    try {
-      // Main gains tool text while a lander waits; the driver merges it, whatever git config says.
-      await gitAsync(cwd, args, {
-        // Without autostash the rebase refuses a dirty worktree, so undoing it below cannot lose an edit.
-        config: [...BUDGET_MERGE_CONFIG, ["rebase.autoStash", "false"], noHooks],
-        env: { GIT_EDITOR: "true" },
-        signal,
-        trackChild,
-      });
-      break;
-    } catch (error) {
-      if (!stoppedRebase(cwd)) throw error;
-      let moved = null;
+  // Cleared once at the end, not by giving git a longer wait: it deletes them three times a commit, and a lock held for
+  // minutes would hold main's turn that long each time.
+  try {
+    for (;;) {
       try {
-        if (!signal?.aborted) moved = renumberMigrations(cwd, state, since);
-        if (moved) since = git(cwd, ["write-tree"]).stdout;
-      } catch (renumberError) {
-        await abort();
-        throw renumberError;
-      }
-      if (moved) {
-        moves.push(...moved);
-        args = ["rebase", "--continue"];
-        continue;
-      }
-      if (!signal?.aborted) {
-        error.landingStatus = "conflict";
-        // Git prints the CONFLICT lines to stdout, which the error drops, and the abort below erases the index that
-        // names them. Without them the agent cannot tell what to resolve and lands the same branch again.
-        error.conflictFiles = unmergedFiles(cwd);
-        if (error.conflictFiles.length > 0) {
-          const names = error.conflictFiles.map((file) => JSON.stringify(file).slice(1, -1));
-          error.message += `\nconflicting files: ${names.join(", ")}`;
+        // Main gains tool text while a lander waits; the driver merges it, whatever git config says.
+        await gitAsync(cwd, args, {
+          // Without autostash the rebase refuses a dirty worktree, so undoing it below cannot lose an edit.
+          config: [...BUDGET_MERGE_CONFIG, ["rebase.autoStash", "false"], noHooks],
+          env: { GIT_EDITOR: "true" },
+          signal,
+          trackChild,
+        });
+        break;
+      } catch (error) {
+        if (!stoppedRebase(cwd)) throw error;
+        let moved = null;
+        try {
+          if (!signal?.aborted) moved = renumberMigrations(cwd, state, since);
+          if (moved) since = git(cwd, ["write-tree"]).stdout;
+        } catch (renumberError) {
+          await abort();
+          throw renumberError;
         }
+        if (moved) {
+          moves.push(...moved);
+          args = ["rebase", "--continue"];
+          continue;
+        }
+        if (!signal?.aborted) {
+          error.landingStatus = "conflict";
+          // Git prints the CONFLICT lines to stdout, which the error drops, and the abort below erases the index that
+          // names them. Without them the agent cannot tell what to resolve and lands the same branch again.
+          error.conflictFiles = unmergedFiles(cwd);
+          if (error.conflictFiles.length > 0) {
+            const names = error.conflictFiles.map((file) => JSON.stringify(file).slice(1, -1));
+            error.message += `\nconflicting files: ${names.join(", ")}`;
+          }
+        }
+        await abort();
+        throw error;
       }
-      await abort();
+    }
+    if (moves.length === 0) return;
+    // Kept rebased, the branch would hold main, and the next landing would not check it again.
+    const undo = () => git(cwd, ["reset", "-q", "--keep", tip]);
+    let stale;
+    try {
+      const forkPoint = git(cwd, ["merge-base", tip, base]).stdout;
+      stale = staleMigrations(cwd, state, { forkPoint, tip, base });
+    } catch (error) {
+      undo();
       throw error;
     }
+    if (stale.length > 0) {
+      undo();
+      const error = new Error(
+        `git rebase stopped: renumbering migrations would leave old numbers in ${stale.join(", ")}`,
+      );
+      error.landingStatus = "conflict";
+      error.conflictFiles = stale.slice(0, CONFLICT_FILES_MAX);
+      throw error;
+    }
+    for (const { registry, from, id } of moves)
+      report(`renumbered ${registry.label} ${from} -> ${id}`);
+  } finally {
+    await dropRebaseRefs(cwd);
   }
-  if (moves.length === 0) return;
-  // Kept rebased, the branch would hold main, and the next landing would not check it again.
-  const undo = () => git(cwd, ["reset", "-q", "--keep", tip]);
-  let stale;
-  try {
-    const forkPoint = git(cwd, ["merge-base", tip, base]).stdout;
-    stale = staleMigrations(cwd, state, { forkPoint, tip, base });
-  } catch (error) {
-    undo();
-    throw error;
-  }
-  if (stale.length > 0) {
-    undo();
-    const error = new Error(
-      `git rebase stopped: renumbering migrations would leave old numbers in ${stale.join(", ")}`,
-    );
-    error.landingStatus = "conflict";
-    error.conflictFiles = stale.slice(0, CONFLICT_FILES_MAX);
-    throw error;
-  }
-  for (const { registry, from, id } of moves)
-    report(`renumbered ${registry.label} ${from} -> ${id}`);
 }
 
 /**
@@ -2118,11 +2333,21 @@ async function rebaseOnto(
  * Agents search main before building something, so work parked on another worktree's branch stays invisible until
  * two designs collide at landing.
  */
-function overlappingWorktrees({ cwd, base }) {
-  const changed = (ref) =>
-    git(cwd, ["diff", "--name-only", `${base}...${ref}`], { allowFailure: true })
-      .stdout.split("\n")
-      .filter(Boolean);
+function overlappingWorktrees({ cwd, base, report = () => {} }) {
+  const local = { allowFailure: true, env: { GIT_NO_LAZY_FETCH: "1", GIT_ALLOW_PROTOCOL: "" } };
+  const changed = (ref) => {
+    const result = git(
+      cwd,
+      ["diff", "--no-ext-diff", "--no-textconv", "--no-renames", "--name-only", `${base}...${ref}`],
+      local,
+    );
+    if (!result.ok) {
+      report("Could not compare all local changes for overlap.");
+      return [];
+    }
+    return result.stdout.split("\n").filter(Boolean);
+  };
+  const seen = new Set();
   const mine = new Set(changed("HEAD"));
   if (mine.size === 0) return [];
   const self = path.resolve(git(cwd, ["rev-parse", "--show-toplevel"]).stdout);
@@ -2137,6 +2362,7 @@ function overlappingWorktrees({ cwd, base }) {
     if (!fields.worktree || fields.bare !== undefined || fields.prunable !== undefined) continue;
     // Git for Windows lists `C:/…`: the lander reads the path as this system writes it.
     const worktree = path.resolve(fields.worktree);
+    if (!landingCheckout(worktree) && fields.HEAD) seen.add(fields.HEAD);
     if (worktree === self || landingCheckout(worktree)) continue;
     if (!fields.HEAD) continue;
     const shared = changed(fields.HEAD).filter((file) => mine.has(file));
@@ -2148,6 +2374,34 @@ function overlappingWorktrees({ cwd, base }) {
         files: shared,
       });
     }
+  }
+  const saved = git(
+    cwd,
+    [
+      "for-each-ref",
+      `--no-merged=${base}`,
+      "--count=257",
+      "--format=%(refname) %(objectname) %(symref)",
+      "refs/archive/t3-saved/",
+    ],
+    local,
+  );
+  const pins = saved.stdout.split("\n");
+  if (!saved.ok || pins.length > 256) report("Could not inspect every saved branch for overlap.");
+  for (const pin of pins.slice(0, 256)) {
+    const [ref, head, symbolic] = pin.split(" ");
+    if (
+      symbolic ||
+      !/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(head) ||
+      seen.has(head) ||
+      !/^refs\/archive\/t3-saved\/[a-f0-9]{64}\//.test(ref) ||
+      !ref.endsWith("/" + head)
+    )
+      continue;
+    seen.add(head);
+    const files = changed(head).filter((file) => mine.has(file));
+    if (files.length > 0)
+      overlaps.push({ branch: `saved ${head.slice(0, 10)}`, worktree: "local queue", files });
   }
   return overlaps;
 }
@@ -3716,11 +3970,21 @@ async function runLanding(
     onSpeculativeSettled = () => {},
     conflictWatchMs = SLOT_WAIT_REBASE_MS,
     onConflictLook = () => {},
+    orphaned = () => false,
+    starterPollMs = STARTER_POLL_MS,
     ...rest
   },
   record,
 ) {
   const mainCall = { timeoutMs: mainCallMs, awakeClock, after };
+  // Asked only before the turn: a landing that holds it goes on to its push, which its lease keeps safe.
+  const endedStarter = () => {
+    if (!orphaned()) return null;
+    report(
+      "landing: the process that started this landing ended, so it gives up before main's turn and lands nothing",
+    );
+    return { status: "orphaned" };
+  };
   // Read first, so the checks below, these on the working tree included, are for this commit.
   let tip = git(cwd, ["rev-parse", "HEAD"]).stdout;
   const { stdout: topic } = git(cwd, ["branch", "--show-current"], { allowFailure: true });
@@ -3779,6 +4043,21 @@ async function runLanding(
   // Always uses real wall-clock Date.now() for `startedAt` so hook processes agree on lock age even when tests
   // inject a simulated `now` clock for lease expiry.
   const worktreeLock = acquireWorktreeLock({ cwd, branch: topic || null, head: tip });
+  // An earlier landing of this commit can have pushed it and died before it answered: nothing is left to land.
+  const landedAlready = async (base) => {
+    const commit = landedOnMain(cwd, base, tip);
+    if (!commit) return null;
+    record.note({ stage: "already-on-main", base });
+    report(
+      `landing: ${branch} already holds ${tip.slice(0, 12)} as ${commit.slice(0, 12)}, so nothing lands again`,
+    );
+    if (commit !== tip && (await moveToLanded(cwd, commit))) {
+      worktreeLock.updateHead(commit);
+      tip = commit;
+      noteHead();
+    }
+    return { status: "landed", commit, alreadyOnMain: true };
+  };
   try {
     // Before the wait, so a conflict stops the landing with no turn held. The CLI then lands the rebased commit again
     // from its tree, so the wait runs that tree's copy of this script, checking against the base it rebased onto.
@@ -3786,14 +4065,16 @@ async function runLanding(
     record.note({ base: checked });
     // Before the rebase, so a conflict still shows it; the relaunch after a rebase listed it already.
     if (!rebased) {
-      const overlap = formatOverlaps(overlappingWorktrees({ cwd, base: checked }));
+      const overlap = formatOverlaps(overlappingWorktrees({ cwd, base: checked, report }));
       if (overlap) report(overlap);
     }
     // Another process can move the checkout at any moment; each check below covers what it is now.
     if (movedFrom(tip)) return { status: "head-moved" };
+    if (rebased && !holds(cwd, checked)) return { status: "head-moved" };
+    const landedBefore = await landedAlready(checked);
+    if (landedBefore) return landedBefore;
     if (!holds(cwd, checked)) {
-      if (rebased) return { status: "head-moved" };
-      await record.time("rebase", () => rebaseOnto(cwd, checked, { remote, report }));
+      await record.time("rebase", () => rebaseOnto(cwd, checked, { remote, report, mainCallMs }));
       const rebasedHead = git(cwd, ["rev-parse", "HEAD"]).stdout;
       worktreeLock.updateHead(rebasedHead);
       return { status: "rebased", base: checked, head: rebasedHead };
@@ -3827,9 +4108,13 @@ async function runLanding(
       if (latestBase === checked || movedFrom(tip) || stoppedRebase(cwd)) return;
       if (git(cwd, ["status", "--porcelain"]).stdout) return;
       record.note({ base: latestBase });
+      const landedWhileWaiting = await landedAlready(latestBase);
+      if (landedWhileWaiting) throw new AlreadyLanded(landedWhileWaiting);
       if (!holds(cwd, latestBase)) {
         const previous = checked;
-        await record.time("rebase", () => rebaseOnto(cwd, latestBase, { remote, report }));
+        await record.time("rebase", () =>
+          rebaseOnto(cwd, latestBase, { remote, report, mainCallMs }),
+        );
         tip = git(cwd, ["rev-parse", "HEAD"]).stdout;
         worktreeLock.updateHead(tip);
         noteHead();
@@ -3853,10 +4138,15 @@ async function runLanding(
         onWaitStart: () => {
           endSlotWait = record.begin("localSlotWait");
         },
-        onWaitPoll: rebaseWhileWaiting,
+        onWaitPoll: async () => {
+          const ended = endedStarter();
+          if (ended) throw new WaitAbortedError(ended);
+          await rebaseWhileWaiting();
+        },
       });
       if (!endSlotWait) record.measure("localSlotWait", 0);
     } catch (error) {
+      if (error instanceof AlreadyLanded || error instanceof WaitAbortedError) return error.result;
       record.attribute(error, "localSlotWait");
       throw error;
     } finally {
@@ -3867,9 +4157,10 @@ async function runLanding(
     const recordFailedSteps = (failedSteps) => record.note({ failedSteps });
     const recordCheckFailure = (failure) => record.note({ failedGroupHash: null, ...failure });
     const recordInstall = (outcome) => record.tally("installs", outcome);
-    const recordTestCache = ({ hits, misses }) => {
+    const recordTestCache = ({ hits, misses, publishMs }) => {
       record.tally("testCache", "hits", hits);
       record.tally("testCache", "misses", misses);
+      record.measure("testCachePublish", publishMs);
     };
     const recordCheckMode = (checkMode) => record.note({ checkMode });
     const recordCheckLoad = (kind, load) => record.noteCheckLoad(kind, load);
@@ -3897,8 +4188,12 @@ async function runLanding(
         if (movedFrom(tip)) return { status: "head-moved" };
         if (latestBase !== checked) {
           record.note({ base: latestBase });
+          const landedAfterWait = await landedAlready(latestBase);
+          if (landedAfterWait) return landedAfterWait;
           if (!holds(cwd, latestBase)) {
-            await record.time("rebase", () => rebaseOnto(cwd, latestBase, { remote, report }));
+            await record.time("rebase", () =>
+              rebaseOnto(cwd, latestBase, { remote, report, mainCallMs }),
+            );
             tip = git(cwd, ["rev-parse", "HEAD"]).stdout;
             worktreeLock.updateHead(tip);
             noteHead();
@@ -3926,6 +4221,11 @@ async function runLanding(
       });
       const preWinController = preWinPlan.run ? new AbortController() : null;
       const localController = new AbortController();
+      const stopWatchingStarter = repeatEvery(starterPollMs, () => {
+        if (!orphaned()) return;
+        localController.abort();
+        preWinController?.abort();
+      });
       let preWinPromise = null;
       let preWinResult = preWinPlan.run ? null : preWinPlan.result;
       try {
@@ -3979,9 +4279,12 @@ async function runLanding(
           preWinPromise = null;
         }
       } finally {
+        stopWatchingStarter();
         if (preWinController) preWinController.abort();
         if (preWinPromise) await preWinPromise.catch(() => {});
       }
+      const endedDuringChecks = endedStarter();
+      if (endedDuringChecks) return endedDuringChecks;
       if (preWinResult?.observations) record.note({ windowsResults: preWinResult.observations });
       if (!windowsCheckPassed(preWinResult)) {
         reportWindowsCheckFailure(report, preWinResult);
@@ -4085,7 +4388,7 @@ async function runLanding(
             });
             if (parsed.ok) fetchedSha = parsed.stdout;
           } finally {
-            git(cwd, ["update-ref", "-d", specRef], { allowFailure: true });
+            await dropTransientRef(cwd, specRef);
           }
           if (specSignal.aborted || fetchedSha !== candidate || checkHeadDrift()) return;
           if (
@@ -4121,6 +4424,7 @@ async function runLanding(
                     remote,
                     signal: specSignal,
                     trackChild: checkoutContext.trackChild,
+                    mainCallMs,
                   });
                   if (specSignal.aborted || checkHeadDrift()) return false;
                   const specTip = git(directory, ["rev-parse", "HEAD"]).stdout;
@@ -4218,7 +4522,11 @@ async function runLanding(
           });
           if (controller.signal.aborted) return;
           try {
-            const latestBase = await fetchMain(cwd, remote, branch, randomUUID(), mainCall);
+            // The turn stops the watch at once, so a look in flight is stopped with it rather than awaited.
+            const latestBase = await fetchMain(cwd, remote, branch, randomUUID(), {
+              ...mainCall,
+              signal: controller.signal,
+            });
             if (controller.signal.aborted || holds(cwd, latestBase)) continue;
             const files = conflictsWith(cwd, latestBase);
             if (files.length > 0 && !controller.signal.aborted) {
@@ -4241,6 +4549,7 @@ async function runLanding(
     const waited = record.begin("waitForTurn");
     let result;
     let releaseConfirmed;
+    let abandoned = false;
     try {
       ({ result, releaseConfirmed } = await runWithTurn(
         {
@@ -4251,10 +4560,10 @@ async function runLanding(
           after,
           awakeClock,
           onWaitState,
-          checkAbort: () => checkHeadDrift() ?? conflictFound,
+          checkAbort: () => endedStarter() ?? checkHeadDrift() ?? conflictFound,
           ...rest,
         },
-        async (turn, signal, pushMain, publishCandidate) => {
+        async (turn, signal, pushMain, publishCandidate, progress) => {
           waited();
           await stopConflictWatch();
           const held = record.begin("leaseHold");
@@ -4263,6 +4572,7 @@ async function runLanding(
             const turnStarted = turnClock();
             const leftMs = turnEnd(JSON.parse(leaseLine(cwd, turn))) - now();
             const lostTurn = () => ({ status: "lost-turn", reason: signal.reason.message });
+            progress("fetch");
             const base = await fetchMain(cwd, remote, branch, turn, mainCall);
             record.note({ base });
             // The checks passed for this commit, not for one checked out during the wait or this fetch.
@@ -4276,7 +4586,13 @@ async function runLanding(
               await stopSpeculative("base does not match speculative candidate");
             }
             if (rebasedUnderTurn) {
-              await record.time("rebase", () => rebaseOnto(cwd, base, { remote, report }));
+              // A landing of this commit whose push was still on its way when its lander died.
+              const landedUnderTurn = await landedAlready(base);
+              if (landedUnderTurn) return landedUnderTurn;
+              progress("prefetch");
+              await record.time("rebase", () =>
+                rebaseOnto(cwd, base, { remote, report, progress, mainCallMs }),
+              );
               tip = git(cwd, ["rev-parse", "HEAD"]).stdout;
               worktreeLock.updateHead(tip);
               noteHead();
@@ -4327,6 +4643,7 @@ async function runLanding(
                   };
                   signal.addEventListener("abort", onTurnLost, { once: true });
                   if (signal.aborted) onTurnLost();
+                  progress("check", Infinity);
                   try {
                     await activeSpec.promise;
                   } finally {
@@ -4410,6 +4727,7 @@ async function runLanding(
                 if (signal.aborted) return lostTurn();
               }
               const verifyUnchanged = async (expectedTip, expectedBase) => {
+                progress("verify");
                 const moved = movedFrom(expectedTip);
                 if (moved) return moved;
                 const currentBase = await remoteBranchSha(cwd, remote, branch, mainCall);
@@ -4423,6 +4741,7 @@ async function runLanding(
                 const finalizedTip = tip;
                 const finalizedBase = base;
                 const budget = checkBudgetSeconds(leftMs, turnClock() - turnStarted);
+                progress("finalize", Infinity);
                 const approved = await record.time("finalize", () =>
                   withPrivateCheckout(
                     {
@@ -4458,6 +4777,7 @@ async function runLanding(
               }
               if (rebasedUnderTurn && !speculativeReused && !turnLocalSignal.aborted) {
                 const budget = checkBudgetSeconds(leftMs, turnClock() - turnStarted);
+                progress("check", Infinity);
                 const passed = await checkOnce("underTurn", tipTree, base, () =>
                   record.time("underTurnCheck", () =>
                     checkUnderTurn(turn, base, budget, turnLocalSignal),
@@ -4477,6 +4797,7 @@ async function runLanding(
                 if (drift) return drift;
               }
               if (turnWinPromise) {
+                progress("windows-check", Infinity);
                 turnWinResult = await record.time("windowsCheck", () => turnWinPromise);
                 turnWinPromise = null;
               }
@@ -4498,6 +4819,7 @@ async function runLanding(
               if (!(await record.time("push", () => pushMain(branch, tip)))) return lostTurn();
               return { status: "landed", commit: tip };
             } finally {
+              progress("ending");
               if (onTurnAbortForWin) signal.removeEventListener("abort", onTurnAbortForWin);
               if (turnWinController) turnWinController.abort();
               if (turnWinPromise) await turnWinPromise.catch(() => {});
@@ -4516,10 +4838,18 @@ async function runLanding(
         waited();
         return error.result;
       }
+      abandoned = error instanceof TurnAbandonedError;
       throw error;
     } finally {
-      await stopConflictWatch();
-      await stopSpeculative("landing finished");
+      if (abandoned) {
+        // What the abandoned landing waits on may be one of these stops, so they are started rather than awaited.
+        for (const stopping of [stopConflictWatch(), stopSpeculative("landing abandoned")]) {
+          stopping.catch((error) => process.stderr.write(`landing turn: ${error.message}\n`));
+        }
+      } else {
+        await stopConflictWatch();
+        await stopSpeculative("landing finished");
+      }
     }
     record.note({ releaseConfirmed });
     return releaseConfirmed ? result : { ...result, releaseConfirmed };
@@ -4998,15 +5328,19 @@ async function executeCheck(
   }
 }
 
-/** check:changed's count of test groups it replayed from its cache (`hits`) and ran (`misses`), when it has one. */
+/**
+ * check:changed's count of test groups it replayed from its cache (`hits`) and ran (`misses`), and the milliseconds
+ * it spent publishing passed groups to that cache (`publishMs`), when it has them.
+ */
 function parseTestCache(value) {
   const count = (n) => Number.isSafeInteger(n) && n >= 0;
   return value !== null &&
     typeof value === "object" &&
     !Array.isArray(value) &&
     count(value.hits) &&
-    count(value.misses)
-    ? { hits: value.hits, misses: value.misses }
+    count(value.misses) &&
+    count(value.publishMs)
+    ? { hits: value.hits, misses: value.misses, publishMs: value.publishMs }
     : undefined;
 }
 
@@ -5389,7 +5723,7 @@ const REMOTE_RUN_SHELL = [
   'CHILD_PID=""',
   "RC=1",
   "CLEANED=0",
-  'cleanup() { [ "$CLEANED" -eq 1 ] && return; CLEANED=1; if [ -n "$CHILD_PID" ]; then kill -TERM "$CHILD_PID" >/dev/null 2>&1 || true; wait "$CHILD_PID" >/dev/null 2>&1 || true; fi; cd / >/dev/null 2>&1 || true; git -C "$REMOTE_DIR" worktree remove --force "$TMP_WT" >/dev/null 2>&1 || true; rm -rf "$TMP_WT" >/dev/null 2>&1 || true; git -C "$REMOTE_DIR" worktree prune >/dev/null 2>&1 || true; git -C "$REMOTE_DIR" branch -D "$TMP_BRANCH" >/dev/null 2>&1 || true; git -C "$REMOTE_DIR" update-ref -d "$TMP_REF" >/dev/null 2>&1 || true; }',
+  `cleanup() { [ "$CLEANED" -eq 1 ] && return; CLEANED=1; if [ -n "$CHILD_PID" ]; then kill -TERM "$CHILD_PID" >/dev/null 2>&1 || true; wait "$CHILD_PID" >/dev/null 2>&1 || true; fi; cd / >/dev/null 2>&1 || true; git -C "$REMOTE_DIR" worktree remove --force "$TMP_WT" >/dev/null 2>&1 || true; rm -rf "$TMP_WT" >/dev/null 2>&1 || true; git -C "$REMOTE_DIR" -c core.packedRefsTimeout=${PACKED_REFS_WAIT_MS} branch -D "$TMP_BRANCH" >/dev/null 2>&1 || true; git -C "$REMOTE_DIR" -c core.packedRefsTimeout=${PACKED_REFS_WAIT_MS} update-ref -d "$TMP_REF" >/dev/null 2>&1 || true; }`,
   // A second stop signal during cleanup must not skip writing `exit`.
   'finish() { trap "" INT TERM; cleanup; printf "%s\\n" "$RC" > "$RUN_DIR/exit.tmp" && mv -f "$RUN_DIR/exit.tmp" "$RUN_DIR/exit"; }',
   "trap finish EXIT",
@@ -5487,8 +5821,8 @@ const REMOTE_ATTACH_SHELL = [
   'exec node -e "$2" -- "$RUN_DIR" "$3" "$4"',
 ].join("; ");
 
-// Stops a run whose lander was stopped, waits for it to clean up, and prints its exit code. When the run folder does
-// not exist yet, it creates one that says the run ended, so a launch still on its way starts nothing.
+// Stops a run whose lander was stopped, waits for it to clean up, and prints its exit code; exits 1 while it still runs.
+// When the run folder does not exist yet, it creates one that says the run ended, so a launch on its way starts nothing.
 const REMOTE_STOP_SHELL = [
   ...REMOTE_ENV_SETUP,
   'RUN_DIR="$TMP_BASE/$1"',
@@ -5497,7 +5831,7 @@ const REMOTE_STOP_SHELL = [
   "N=0",
   'PID=""',
   'while [ ! -f "$RUN_DIR/exit" ] && [ "$N" -lt 30 ]; do PID=$(cat "$RUN_DIR/pid" 2>/dev/null); if [ -n "$PID" ]; then if [ "$SENT" -eq 0 ]; then kill -TERM "$PID" >/dev/null 2>&1 || true; SENT=1; elif ! kill -0 "$PID" >/dev/null 2>&1; then break; fi; fi; sleep 1; N=$((N + 1)); done',
-  'if [ -f "$RUN_DIR/exit" ]; then cat "$RUN_DIR/exit"; rm -rf "$RUN_DIR"; elif [ -z "$PID" ] || ! kill -0 "$PID" >/dev/null 2>&1; then rm -rf "$RUN_DIR"; fi',
+  'if [ -f "$RUN_DIR/exit" ]; then cat "$RUN_DIR/exit"; rm -rf "$RUN_DIR"; elif [ -z "$PID" ] || ! kill -0 "$PID" >/dev/null 2>&1; then rm -rf "$RUN_DIR"; else printf "%s\\n" "landing turn: remote landing $1 still runs after its stop" >&2; exit 1; fi',
 ].join("; ");
 
 const REMOTE_CLEANUP_SHELL = [...REMOTE_ENV_SETUP, 'rm -rf "$TMP_BASE/$1"'].join("; ");
@@ -5574,6 +5908,7 @@ const REMOTE_TERMINAL_STATUSES = new Set([
   "sync-lease",
   "format-failed",
   "release-notes-failed",
+  "orphaned",
 ]);
 
 function isValidRemoteLandingResult(parsed) {
@@ -5796,8 +6131,9 @@ function pauseTracked(ms, { after, trackChild }) {
 
 /**
  * Starts the remote landing detached on `host` and follows its output until it ends, reattaching after each dropped
- * session. Returns its exit code and JSON result, or `lost: true` when the lander could not reach the run again or
- * the run died without an exit code: its outcome is then unknown.
+ * session; with no `launchCommand` it follows a run started earlier. Returns its exit code and JSON result, or
+ * `lost: true` when the lander could not reach the run again or the run ended without an exit code, `over: true`
+ * then too: its outcome is unknown.
  */
 async function followRemoteLanding({
   host,
@@ -5824,6 +6160,7 @@ async function followRemoteLanding({
   };
 
   for (;;) {
+    if (!launchCommand) break;
     const launched = await execSsh({
       host,
       remoteCommand: launchCommand,
@@ -5858,7 +6195,7 @@ async function followRemoteLanding({
     if (reader.ended()) {
       const result = reader.finish();
       const code = reader.exitCode();
-      if (code === null) return { code, result: null, lost: true };
+      if (code === null) return { code, result: null, lost: true, over: true };
       const cleaned = await execSsh({
         host,
         remoteCommand: buildRemoteCleanupCommand(runName),
@@ -5876,7 +6213,7 @@ async function followRemoteLanding({
     }
     if (session.code === 254) {
       reader.finish();
-      return { code: session.code, result: null, lost: true };
+      return { code: session.code, result: null, lost: true, over: true };
     }
     const now = reader.offsets();
     if (now.out !== before.out || now.err !== before.err) failures = 0;
@@ -6129,17 +6466,160 @@ async function syncLocalAfterRemoteLand({
       );
       return;
     }
-    if (tip !== landedCommit) {
-      const reset = git(cwd, ["reset", "--keep", "--quiet", landedCommit], { allowFailure: true });
-      if (!reset.ok) {
-        warnLanding("sync local branch to remotely landed commit", new Error(reset.stderr));
-      }
-    }
+    if (tip !== landedCommit) await moveToLanded(cwd, landedCommit);
   } catch (error) {
     warnLanding("sync local worktree after remote landing", error);
   } finally {
-    git(cwd, ["update-ref", "-d", syncRef], { allowFailure: true });
+    await dropTransientRef(cwd, syncRef);
   }
+}
+
+/** What a followed remote run answered: its JSON result only when that is whole and its exit code agrees. */
+function remoteOutcome(remoteExec) {
+  const exitCode = remoteExec?.code ?? null;
+  const lost = remoteExec?.lost ?? (exitCode === 255 || exitCode === null);
+  const rawParsed =
+    remoteExec?.result ??
+    (typeof remoteExec?.stdout === "string" ? parseLastLandingResult(remoteExec.stdout) : null);
+  let parsed = !lost && isValidRemoteLandingResult(rawParsed) ? rawParsed : null;
+  if (parsed?.status === "landed" && parsed.releaseConfirmed !== false && exitCode !== 0) {
+    parsed = null;
+  }
+  return { exitCode, lost, parsed };
+}
+
+const REMOTE_ATTEMPT_FILE = "t3-landing-remote-attempt.json";
+
+/** Where a worktree keeps the remote landing it started until it knows how that ended (AB#12200). */
+function remoteAttemptFile(cwd) {
+  const gitDir = git(cwd, ["rev-parse", "--path-format=absolute", "--git-dir"]).stdout;
+  return path.join(gitDir, REMOTE_ATTEMPT_FILE);
+}
+
+function readRemoteAttempt(file) {
+  let raw;
+  try {
+    raw = fs.readFileSync(file, "utf8");
+  } catch (error) {
+    if (error?.code === "ENOENT") return null;
+    throw error;
+  }
+  try {
+    const { host, runName, stagingRef, head } = JSON.parse(raw);
+    validateRemoteHost(host);
+    validateRemoteRunName(runName);
+    validateStagingRef(stagingRef);
+    if (!OBJECT_ID.test(head ?? "")) throw new Error(`invalid commit ${JSON.stringify(head)}`);
+    return { host, runName, stagingRef, head };
+  } catch (error) {
+    warnLanding(`read the earlier remote landing in ${file}; it is set aside`, error);
+    fs.rmSync(file, { force: true });
+    return null;
+  }
+}
+
+/**
+ * Settles the remote landing this worktree started earlier and never heard the end of, as its lander stopped or lost
+ * the host (AB#12200). That run is never started again: main answers first, then the run, followed again. Returns
+ * the run's answer when it landed this commit, null when this landing goes on afresh, and `remote-disconnected` while
+ * neither can tell and the run may still push.
+ */
+async function settleRemoteAttempt({
+  cwd,
+  remote,
+  branch,
+  tip,
+  topic,
+  attemptFile,
+  mainCallMs,
+  after,
+  execSsh,
+  // Nothing of it is stopped on a stop signal: the run keeps landing, and the next landing settles it.
+  trackChild = () => () => {},
+}) {
+  const earlier = readRemoteAttempt(attemptFile);
+  if (!earlier) return null;
+  const { host, runName, stagingRef, head } = earlier;
+  const landedAs = () =>
+    mainCopyOf(
+      { cwd, remote, branch, tip: head, mainCallMs, after },
+      `for the earlier landing ${runName}`,
+    );
+  const forget = async () => {
+    fs.rmSync(attemptFile, { force: true });
+    await cleanupStagingRef({ cwd, remote, stagingRef, after });
+  };
+  const settled = async (result) => {
+    await forget();
+    if (head !== tip) {
+      process.stderr.write(
+        `landing turn: the earlier landing of ${head.slice(0, 12)} (${runName} on ${host}) ended ${result.status}; this landing of ${tip.slice(0, 12)} goes on.\n`,
+      );
+      return null;
+    }
+    if (result.status === "landed" && result.releaseConfirmed !== false) {
+      await syncLocalAfterRemoteLand({
+        cwd,
+        remote,
+        branch,
+        tip,
+        topic,
+        landedCommit: result.commit,
+        mainCallMs,
+        after,
+        trackChild,
+      });
+    }
+    return { ...result, remote: host, reattached: true };
+  };
+  const onMain = await landedAs();
+  if (onMain) return settled({ status: "landed", commit: onMain, alreadyOnMain: true });
+  process.stderr.write(
+    `landing turn: following ${runName} on ${host} again, the landing of ${head.slice(0, 12)} this worktree started earlier.\n`,
+  );
+  const followed = await followRemoteLanding({
+    host,
+    runName,
+    launchCommand: null,
+    execSsh,
+    after,
+    trackChild,
+    waitIfStopping: () => Promise.resolve(),
+  });
+  const { lost, parsed } = remoteOutcome(followed);
+  if (parsed) return settled(parsed);
+  let over = !lost || followed.over;
+  let outlivedStop = false;
+  if (followed.code === 254) {
+    // No run folder yet: the stop claims it, so a launch still on its way starts nothing.
+    const claimed = await execSsh({
+      host,
+      remoteCommand: buildRemoteStopCommand(runName),
+      timeoutMs: REMOTE_CONTROL_TIMEOUT_MS,
+      after,
+    }).catch((error) => ({ code: null, error }));
+    over = claimed.code === 0;
+    outlivedStop = claimed.code === 1;
+  }
+  const landedLater = await landedAs();
+  if (landedLater) return settled({ status: "landed", commit: landedLater, alreadyOnMain: true });
+  if (landedLater === null && over) {
+    await forget();
+    process.stderr.write(
+      `landing turn: the earlier landing ${runName} on ${host} ended without landing ${head.slice(0, 12)}; this one starts afresh.\n`,
+    );
+    return null;
+  }
+  const unknown =
+    landedLater === undefined
+      ? `${remote}/${branch} could not be read`
+      : outlivedStop
+        ? "it still runs after a stop"
+        : `${host} could not be reached`;
+  process.stderr.write(
+    `landing turn: the earlier landing ${runName} on ${host} may still push ${head.slice(0, 12)}, and ${unknown}. Land again later: land --remote follows that run before it starts another.\n`,
+  );
+  return { status: "remote-disconnected", remote: host, run: runName, head };
 }
 
 /**
@@ -6199,6 +6679,36 @@ async function landRemote({
     }
     const worktreeLock = acquireWorktreeLock({ cwd, branch: topic || null, head: tip });
     try {
+      const attemptFile = remoteAttemptFile(cwd);
+      const earlier = await settleRemoteAttempt({
+        cwd,
+        remote,
+        branch,
+        tip,
+        topic,
+        attemptFile,
+        mainCallMs,
+        after,
+        execSsh,
+      });
+      if (earlier) {
+        record.note({ remote: true, stage: earlier.alreadyOnMain ? "already-on-main" : "remote" });
+        if (earlier.status === "landed") record.note({ head: earlier.commit });
+        status = earlier.status;
+        return earlier;
+      }
+      // A commit main holds is landed: no host lands it again. When main cannot be read here, the host's own
+      // landing finds it there.
+      const known = await mainCopyOf(
+        { cwd, remote, branch, tip, mainCallMs, after },
+        "before landing remotely",
+      );
+      if (known) {
+        if (known !== tip) await moveToLanded(cwd, known);
+        record.note({ stage: "already-on-main", head: known });
+        status = "landed";
+        return { status, commit: known, alreadyOnMain: true };
+      }
       const rawOriginUrl = git(cwd, ["remote", "get-url", remote], {
         allowFailure: true,
       }).stdout;
@@ -6262,7 +6772,13 @@ async function landRemote({
           { allowFailure: true },
         );
         if (localBase) {
-          const overlap = formatOverlaps(overlappingWorktrees({ cwd, base: localBase }));
+          const overlap = formatOverlaps(
+            overlappingWorktrees({
+              cwd,
+              base: localBase,
+              report: (text) => process.stderr.write(`${text}\n`),
+            }),
+          );
           if (overlap) process.stderr.write(`${overlap}\n`);
         }
       } catch (error) {
@@ -6350,7 +6866,10 @@ async function landRemote({
             timeoutMs: REMOTE_CONTROL_TIMEOUT_MS,
             after,
           });
-          if (stopped.code !== 0) throw new Error(`ssh exit ${stopped.code ?? stopped.signal}`);
+          if (stopped.code !== 0) {
+            throw new Error(stopped.stderr?.trim() || `ssh exit ${stopped.code ?? stopped.signal}`);
+          }
+          fs.rmSync(attemptFile, { force: true });
         } catch (error) {
           warnLanding(`stop the remote landing on ${selected.host}`, error);
         }
@@ -6389,6 +6908,14 @@ async function landRemote({
             });
           }
           remoteRunStarted = true;
+          // Before the launch, so a lander that stops after it follows this run again instead of starting another.
+          writeJsonAtomic(attemptFile, {
+            host: selected.host,
+            runName,
+            stagingRef,
+            head: tip,
+            startedAt: new Date(now()).toISOString(),
+          });
           return followRemoteLanding({
             host: selected.host,
             runName,
@@ -6400,25 +6927,18 @@ async function landRemote({
           });
         });
         await waitIfStopping();
-        const exitCode = remoteExec?.code ?? null;
-        const lost = remoteExec?.lost ?? (exitCode === 255 || exitCode === null);
-        const rawParsed =
-          remoteExec?.result ??
-          (typeof remoteExec?.stdout === "string"
-            ? parseLastLandingResult(remoteExec.stdout)
-            : null);
-        let parsed = isValidRemoteLandingResult(rawParsed) ? rawParsed : null;
+        const { exitCode, lost, parsed: answered } = remoteOutcome(remoteExec);
+        let parsed = answered;
+        let onMain = null;
         if (lost) {
-          parsed = null;
+          // The run may have pushed before its answer was lost; main says whether it did.
+          onMain = await mainCopyOf(
+            { cwd, remote, branch, tip, mainCallMs, after },
+            "after losing the remote landing",
+          );
+          if (onMain) parsed = { status: "landed", commit: onMain };
         }
-        if (
-          parsed &&
-          parsed.status === "landed" &&
-          parsed.releaseConfirmed !== false &&
-          exitCode !== 0
-        ) {
-          parsed = null;
-        }
+        if (parsed || !lost) fs.rmSync(attemptFile, { force: true });
         if (parsed) {
           const finalResult = { ...parsed, remote: selected.host };
           status = finalResult.status;
@@ -6458,11 +6978,12 @@ async function landRemote({
         }
         if (lost) {
           process.stderr.write(
-            `landing turn: SSH session to ${selected.host} disconnected after remote landing started and the lander could not follow it again, so its outcome is unknown; not falling back to local landing. Inspect ${remote}/${branch} before retrying.\n`,
+            `landing turn: SSH session to ${selected.host} disconnected after remote landing started and the lander could not follow it again, and ${remote}/${branch} ${onMain === undefined ? "could not be read" : `does not hold ${tip.slice(0, 12)} yet`}; not falling back to local landing. Land again: it follows ${runName} again rather than starting another.\n`,
           );
           const disconnected = {
             status: "remote-disconnected",
             remote: selected.host,
+            run: runName,
             exitCode,
           };
           status = disconnected.status;
@@ -6571,9 +7092,11 @@ function parseLandArgs(command, rest) {
 
 /**
  * Runs the landing again from its rebased copy of this script, as a child that a stop of this process reaches too:
- * the stop would otherwise end only this process and leave the relaunched landing and its check running.
+ * the stop would otherwise end only this process and leave the relaunched landing and its check running. Once the
+ * process that started this one ended, this one ends too, and the relaunched landing, then an orphan itself, gives up
+ * before its turn or goes on to its push.
  */
-function relaunchLanding(cwd, args, env) {
+function relaunchLanding(cwd, args, env, { orphaned, starterPollMs }) {
   return new Promise((resolve, reject) => {
     const child = spawn(process.execPath, [__filename, ...args], { cwd, stdio: "inherit", env });
     let forwardedSignal;
@@ -6581,7 +7104,14 @@ function relaunchLanding(cwd, args, env) {
       forwardedSignal ??= stopSignal;
       child.kill(stopSignal);
     };
+    const stopFollowing = repeatEvery(starterPollMs, () => {
+      if (!orphaned()) return;
+      stopForwarding();
+      child.unref();
+      resolve({ orphaned: true });
+    });
     const stopForwarding = () => {
+      stopFollowing();
       for (const stopSignal of STOP_SIGNALS) process.removeListener(stopSignal, forward);
     };
     for (const stopSignal of STOP_SIGNALS) process.on(stopSignal, forward);
@@ -6605,6 +7135,8 @@ async function main(
     env = process.env,
     localHostname,
     failingMs,
+    callMs,
+    mainCallMs,
     check,
     finalize,
     execSsh,
@@ -6614,9 +7146,14 @@ async function main(
     probeRetryMs,
     statfs,
     terminalOutcome,
+    orphaned = watchStarter(),
+    starterPollMs = STARTER_POLL_MS,
+    refreshDependencies = refreshRebasedDependencies,
   } = {},
 ) {
   const [command, ...rest] = argv;
+  // Left out, each takes its production default where the landing reads it.
+  const limits = { failingMs, callMs, mainCallMs };
   if (command === "land" || command === "land-rebased") {
     const parsed = parseLandArgs(command, rest);
     if (!parsed) {
@@ -6644,6 +7181,7 @@ async function main(
         hosts: remoteConfig.hosts,
         remoteDir: remoteConfig.remoteDir,
         finalizeCommand,
+        mainCallMs,
         ...(localHostname === undefined ? {} : { localHostname }),
         ...(probeTimeoutMs === undefined ? {} : { probeTimeoutMs }),
         ...(probeRetryMs === undefined ? {} : { probeRetryMs }),
@@ -6680,16 +7218,19 @@ async function main(
     delete process.env[RECORD_ENV];
     let carry;
     let checkFailure = {};
-    // A landed worktree is retired, and a relaunch stopped by a signal is being cancelled; any other stays for the
-    // next fix to be formatted and committed in, a landing that threw included.
+    // A landed worktree is retired, a relaunch stopped by a signal is being cancelled, and one this process left when its
+    // starter ended still runs there; any other stays for the next fix to be formatted and committed in, a landing that
+    // threw included.
     let staysForWork = true;
     try {
       const result = await land({
         cwd,
         remote: "origin",
-        ...(failingMs === undefined ? {} : { failingMs }),
+        ...limits,
         rebased,
         carried,
+        orphaned,
+        starterPollMs,
         onRebased: (state) => (carry = state),
         onCheckFailed: (failure) => (checkFailure = failure),
         finalize:
@@ -6731,7 +7272,16 @@ async function main(
             ...(finalizeCommand ? ["--finalize", finalizeCommand] : []),
           ],
           { ...process.env, [RECORD_ENV]: carry },
+          { orphaned, starterPollMs },
         );
+        if (relaunch.orphaned) {
+          console.error(
+            "landing: the process that started this landing ended, so this one stops following the relaunched landing, which gives up before its turn or goes on to its push",
+          );
+          terminalOutcome?.("orphaned");
+          staysForWork = false;
+          return 1;
+        }
         if (relaunch.status !== null && relaunch.status !== undefined) terminalOutcome?.("rebased");
         if (relaunch.status === 0 || relaunch.signal) staysForWork = false;
         return relaunch.status ?? 1;
@@ -6745,7 +7295,7 @@ async function main(
     } finally {
       if (firstProcess && staysForWork) {
         try {
-          await refreshRebasedDependencies(cwd, lockBefore, {
+          await refreshDependencies(cwd, lockBefore, {
             report: (line) => console.error(line),
           });
         } catch (error) {
@@ -6789,7 +7339,7 @@ async function main(
       cwd,
       remote: "origin",
       head,
-      ...(failingMs === undefined ? {} : { failingMs }),
+      ...limits,
     });
     const result = { status: "landed", commit: head };
     console.log(JSON.stringify(releaseConfirmed ? result : { ...result, releaseConfirmed }));
@@ -6829,6 +7379,8 @@ if (require.main === module) {
   }).then(finish, (error) => {
     console.error(error.message);
     finish(1);
+    // The landing it gave up on would keep this process alive, and its caller waiting, for as long as it waits.
+    if (error instanceof TurnAbandonedError) process.stderr.write("", () => process.exit(1));
   });
 }
 
@@ -6856,6 +7408,8 @@ module.exports = {
   FINAL_BASE_ENV,
   FINAL_REBASED_ENV,
   TURN_MAX_MS,
+  TURN_STEP_MAX_MS,
+  FAILING_MS,
   LEASE_TTL_MS,
   LEASE_RENEW_MS,
   LEASE_RESERVE_MS,
@@ -6863,7 +7417,6 @@ module.exports = {
   checkBudgetSeconds,
   resolveTestStepMaxSeconds,
   keepAwake,
-  macAwakeMs,
   withTurn,
   pushChecked,
   verifyPush,
@@ -6873,6 +7426,9 @@ module.exports = {
   main,
   // For tests alone: a turn taken outside withTurn is never renewed, and outlives a process that leaves it held.
   testing: {
+    dropTransientRef,
+    watchStarter,
+    fetchMain,
     rebaseOnto,
     refreshRebasedDependencies,
     tryAcquire,
@@ -6927,5 +7483,7 @@ module.exports = {
     cleanupStagingRef,
     syncLocalAfterRemoteLand,
     runSshCommand,
+    landedOnMain,
+    remoteAttemptFile,
   },
 };

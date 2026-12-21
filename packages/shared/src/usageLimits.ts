@@ -7,7 +7,7 @@ import {
   type ProviderOptionDescriptor,
 } from "@t3tools/contracts/model";
 import type { ModelSelection } from "@t3tools/contracts/modelSelection";
-import { isProviderAvailable } from "@t3tools/contracts/provider";
+import { isProviderAvailable, type ServerProviderApiCredit } from "@t3tools/contracts/provider";
 import type { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import { usageLoginIdentity } from "@t3tools/contracts/providerUsageLimits";
 import type {
@@ -338,10 +338,10 @@ export function usageWindowAppliesToModel(
  * When the first weekly window that limits `model` on this account resets, after `now`; null
  * when no reading gives one. What is left of an allowance that resets sooner is lost sooner.
  */
-export function nextWeeklyResetMs(
+function nextWeeklyResetMs(
   provider: ServerProvider,
   now: number,
-  model: string,
+  model: string | null,
 ): number | null {
   const resets = (provider.usageLimits?.windows ?? []).flatMap((window) => {
     const reset = resetMillis(window);
@@ -437,8 +437,20 @@ export const DEFAULT_SOFT_DRAIN_5H_PERCENT = 88;
 /** Default soft-drain threshold (%) for weekly quota windows. */
 export const DEFAULT_SOFT_DRAIN_WEEKLY_PERCENT = 92;
 
+/** Only an explicit weekly reset can release the reserve. A fallback hold end is not a refill. */
+export function finalDayWeeklyReset(
+  provider: ServerProvider,
+  window: ServerProviderUsageWindow,
+  now: number,
+): number | null {
+  if (window.kind !== "weekly" || window.usedPercent >= 100 || !isSubscriptionAccount(provider))
+    return null;
+  const reset = resetMillis(window);
+  return reset !== null && reset > now && reset - now <= DAY ? reset : null;
+}
+
 /** Headroom penalty applied per active concurrent run on an account to avoid dogpiling. */
-const ACTIVE_RUN_HEADROOM_PENALTY = 6;
+export const ACTIVE_RUN_HEADROOM_PENALTY = 6;
 
 function liveRateWindows(provider: ServerProvider, now: number) {
   const limits = provider.usageLimits;
@@ -461,24 +473,8 @@ function liveRateWindows(provider: ServerProvider, now: number) {
   return { limits, live, end, room };
 }
 
-/** A future reset alone does not make a reading usable for ranking. */
-export function hasLiveUsageWindows(
-  provider: ServerProvider | undefined,
-  now: number,
-  model?: string | null,
-): boolean {
-  if (provider === undefined) return false;
-  const rated = liveRateWindows(provider, now);
-  if (rated === null) return false;
-  return rated.live.some(
-    (window) =>
-      (model === undefined || usageWindowAppliesToModel(provider, window, model)) &&
-      rated.room(window) !== null,
-  );
-}
-
 /**
- * First live, applicable usage window at or above the soft-drain threshold (88% session / 92% weekly).
+ * First applicable window at the soft-drain threshold, except usable final-day weekly quota.
  * Returns `undefined` while `usageAllowed === true` with no newer reading.
  */
 export function softDrainingUsageWindow(
@@ -497,7 +493,8 @@ export function softDrainingUsageWindow(
   const sessionPercent = thresholds?.sessionPercent ?? DEFAULT_SOFT_DRAIN_5H_PERCENT;
   const weeklyPercent = thresholds?.weeklyPercent ?? DEFAULT_SOFT_DRAIN_WEEKLY_PERCENT;
   const exceedsThreshold = (window: ServerProviderUsageWindow) =>
-    window.usedPercent >= (window.kind === "weekly" ? weeklyPercent : sessionPercent);
+    window.usedPercent >= (window.kind === "weekly" ? weeklyPercent : sessionPercent) &&
+    finalDayWeeklyReset(provider, window, now) === null;
   const accountWide = (window: ServerProviderUsageWindow) =>
     usageWindowAppliesToModel(provider, window, null);
   const overThreshold = live.filter(exceedsThreshold);
@@ -537,25 +534,43 @@ export function softDrainingUsageWindow(
   );
 }
 
+/** Rank only known, usable weekly allowance. Admission and funding checks still apply. */
+export function expiringPlanReset(provider: ServerProvider, now: number, model: string | null) {
+  const rated = liveRateWindows(provider, now);
+  if (!rated || rated.limits.usageAllowed === false || rated.limits.unavailable) return null;
+  let earliest: number | null = null;
+  for (const window of rated.live) {
+    if (!usageWindowAppliesToModel(provider, window, model)) continue;
+    const remaining = rated.room(window);
+    if (remaining === null) continue;
+    const reset = finalDayWeeklyReset(provider, window, now);
+    // A turn is the only way to refresh a stream. Its age discount alone can reach
+    // zero before the final day, even with unused allowance in this same week.
+    if (remaining === 0 && !(rated.limits.streamOnly && reset !== null)) return null;
+    if (reset !== null) earliest = Math.min(earliest ?? reset, reset);
+  }
+  return earliest !== null && !softDrainingUsageWindow(provider, now, model) ? earliest : null;
+}
+
 /**
  * Remaining quota headroom (`0..100`) across all live applicable usage windows for `model`.
- * Returns `100` without applicable observations. A provider denial or a live exhausted window
+ * Returns `null` without applicable observations. A provider denial or a live exhausted window
  * gives zero unless a later allowance superseded that bar.
  */
 export function accountHeadroomPercent(
   provider: ServerProvider | undefined,
   now: number,
   model?: string | null,
-): number {
-  if (provider === undefined) return 100;
+): number | null {
+  if (provider === undefined) return null;
   const rated = liveRateWindows(provider, now);
-  if (rated === null) return 100;
+  if (rated === null) return null;
   const { limits, live } = rated;
   const applicable =
     model === undefined
       ? live
       : live.filter((window) => usageWindowAppliesToModel(provider, window, model));
-  if (applicable.length === 0) return 100;
+  if (applicable.length === 0) return null;
   const accountWide = (window: ServerProviderUsageWindow) =>
     usageWindowAppliesToModel(provider, window, null);
   if (limits.usageAllowed === false && live.some(accountWide)) return 0;
@@ -563,41 +578,70 @@ export function accountHeadroomPercent(
     provider.driver === "cursor" &&
     model !== undefined &&
     (model === null || usesCursorAutoPool(model));
-  let minimum = 100;
+  let minimum: number | undefined;
   let poolRoom: number | undefined;
   for (const window of applicable) {
     const room = rated.room(window);
     if (room === null) continue;
     if (pooled && (window.id === "autoPercentUsed" || window.id === "apiPercentUsed"))
       poolRoom = Math.max(poolRoom ?? 0, room);
-    else minimum = Math.min(minimum, room);
+    else minimum = Math.min(minimum ?? 100, room);
   }
-  return Math.min(minimum, poolRoom ?? 100);
+  return minimum === undefined ? (poolRoom ?? null) : Math.min(minimum, poolRoom ?? 100);
 }
 
-/**
- * Ranks non-soft-draining accounts first, then highest effective headroom
- * (`accountHeadroomPercent - activeRuns * 6`), breaking ties by soonest weekly reset.
- */
-export function compareAccountsByHeadroom(
-  a: { readonly provider: ServerProvider; readonly activeRuns?: number; readonly model: string },
-  b: { readonly provider: ServerProvider; readonly activeRuns?: number; readonly model: string },
+export interface QuotaRoom {
+  readonly draining: boolean;
+  /** Effective percentage points left, or null without a usable reading. */
+  readonly room: number | null;
+}
+
+export function quotaTier(row: QuotaRoom) {
+  return row.draining ? 2 : row.room === null ? 1 : 0;
+}
+
+/** One ordering for account routing, switch notices and Auto. A missing reading never means a full allowance. */
+export function compareQuotaRoom(a: QuotaRoom, b: QuotaRoom) {
+  return quotaTier(a) - quotaTier(b) || (b.room ?? 0) - (a.room ?? 0);
+}
+
+/** Health, final-day allowance, effective headroom and the next weekly reset of one account. */
+export function accountReadiness(
+  provider: ServerProvider,
   now: number,
-): number {
-  const aDraining = softDrainingUsageWindow(a.provider, now, a.model) !== undefined;
-  const bDraining = softDrainingUsageWindow(b.provider, now, b.model) !== undefined;
-  if (aDraining !== bDraining) return aDraining ? 1 : -1;
-  const aEffectiveHeadroom =
-    accountHeadroomPercent(a.provider, now, a.model) -
-    Math.max(0, a.activeRuns ?? 0) * ACTIVE_RUN_HEADROOM_PENALTY;
-  const bEffectiveHeadroom =
-    accountHeadroomPercent(b.provider, now, b.model) -
-    Math.max(0, b.activeRuns ?? 0) * ACTIVE_RUN_HEADROOM_PENALTY;
-  if (aEffectiveHeadroom !== bEffectiveHeadroom) return bEffectiveHeadroom - aEffectiveHeadroom;
-  const aReset = nextWeeklyResetMs(a.provider, now, a.model) ?? Infinity;
-  const bReset = nextWeeklyResetMs(b.provider, now, b.model) ?? Infinity;
-  if (aReset === bReset) return 0;
-  return aReset - bReset;
+  model: string | null,
+  onCredits = false,
+  activeRuns = 0,
+) {
+  const draining = softDrainingUsageWindow(provider, now, model) !== undefined;
+  const remaining = accountHeadroomPercent(provider, now, model);
+  return {
+    draining,
+    room:
+      remaining === null
+        ? null
+        : Math.max(0, remaining - Math.max(0, activeRuns) * ACTIVE_RUN_HEADROOM_PENALTY),
+    reset: nextWeeklyResetMs(provider, now, model),
+    expiringReset: onCredits || draining ? null : expiringPlanReset(provider, now, model),
+  };
+}
+
+type AccountReadiness = ReturnType<typeof accountReadiness>;
+
+/** Rank live, unread and draining accounts, then final-day allowance, before a scheduled run's score. */
+export function compareAccountReadiness(a: AccountReadiness, b: AccountReadiness) {
+  const tier = quotaTier(a) - quotaTier(b);
+  if (tier !== 0) return tier;
+  return a.expiringReset === b.expiringReset
+    ? 0
+    : (a.expiringReset ?? Infinity) - (b.expiringReset ?? Infinity);
+}
+
+/** Break ties by effective headroom, then soonest weekly reset. */
+export function compareAccountsByHeadroom(a: AccountReadiness, b: AccountReadiness): number {
+  const headroom = compareQuotaRoom(a, b);
+  if (headroom !== 0 || a.room === null || b.room === null || a.reset === b.reset) return headroom;
+  return (a.reset ?? Infinity) - (b.reset ?? Infinity);
 }
 
 /** Codex's spend control: the most of its prepaid credits a workspace member may spend each month. */
@@ -613,7 +657,12 @@ export function codexCreditStanding(
   now: number,
 ): "usable" | "used_up" | null {
   const limits = provider.usageLimits;
-  if (provider.driver !== "codex" || limits?.credits === undefined) return null;
+  if (
+    provider.driver !== "codex" ||
+    limits?.credits === undefined ||
+    limits.credits.billing === "beyond-plan"
+  )
+    return null;
   const creditLimit = limits.windows.find((window) => window.id === CODEX_CREDIT_LIMIT_WINDOW_ID);
   if (
     creditLimit !== undefined &&
@@ -624,6 +673,24 @@ export function codexCreditStanding(
   if (limits.credits.unlimited || limits.credits.balance === undefined) return "usable";
   const balance = Number(limits.credits.balance);
   return Number.isFinite(balance) && balance <= 0 ? "used_up" : "usable";
+}
+
+/**
+ * Check usage after funding and account eligibility. Claude can deny included usage
+ * without reporting a reset window. Paid extra usage cannot satisfy that refusal.
+ */
+export function hasAutomaticUsageRoom(
+  provider: ServerProvider,
+  now: number,
+  model: string,
+): boolean {
+  if (isMeteredAntigravity(provider)) return false;
+  if (isPayPerUseAccount(provider)) return hasUsableApiCredit(provider, now);
+  if (hasUsableApiCredit(provider, now)) return true;
+  return (
+    !hasUnresolvedPlanRefusal(provider, model) &&
+    exhaustedUsageWindow(provider, now, model) === undefined
+  );
 }
 
 export function resolveNewThreadModelSelection(input: {
@@ -641,46 +708,41 @@ export function resolveNewThreadModelSelection(input: {
   if (input.explicitSelection || !selection || selection.quotaAwareAuto || !input.fallbackSelection)
     return unchanged;
   const provider = input.providers.find((entry) => entry.instanceId === selection.instanceId);
-  const window =
-    provider && hasUsableApiCredit(provider, input.now)
-      ? undefined
-      : exhaustedUsageWindow(provider, input.now, selection.model);
   const disallowedForBackground =
     input.background === true &&
     input.settings !== undefined &&
     !isProviderInstanceBackgroundAllowed(input.settings, selection.instanceId);
-  const apiSpent =
-    provider !== undefined &&
-    isPayPerUseAccount(provider) &&
-    accountUsageTier(provider, input.now, selection.model) === null;
   const usable = (entry: ServerProvider | undefined, model: string): entry is ServerProvider =>
     entry !== undefined &&
+    isSubscriptionAccount(entry) &&
     (input.settings
       ? canAccountRun(entry, input.settings, input.projectId ?? null, {
           background: input.background,
         })
       : isAccountReady(entry)) &&
-    (entry.driver === "claudeAgent"
-      ? accountUsageTier(entry, input.now, model) !== null
-      : !exhaustedUsageWindow(entry, input.now, model));
-  // As account switching does, an account takes the thread only when it lists the model and is not pay-per-use.
+    hasAutomaticUsageRoom(entry, input.now, model);
+  // A fallback can only take the thread on an included account that lists the model.
   const anyAccountUsable = (driver: ServerProvider["driver"], model: string) =>
     input.providers.some((entry) => {
-      if (isPayPerUseAccount(entry)) return false;
       const listed =
         entry.driver === driver ? resolveSelectableModel(driver, model, entry.models) : null;
       return listed !== null && usable(entry, listed);
     });
   if (
     !provider ||
-    (!window && !apiSpent && !disallowedForBackground) ||
+    (!disallowedForBackground && hasAutomaticUsageRoom(provider, input.now, selection.model)) ||
     (!disallowedForBackground &&
       // A named API account moves to plan capacity even with account switching off.
       (input.settings?.failoverLimitedThreads === true || isPayPerUseAccount(provider)) &&
       anyAccountUsable(provider.driver, selection.model))
   )
     return unchanged;
-  const fallbackReason = { provider, resetsAt: window?.resetsAt ?? null };
+  const fallbackReason = {
+    provider,
+    resetsAt: hasUsableApiCredit(provider, input.now)
+      ? null
+      : (exhaustedUsageWindow(provider, input.now, selection.model)?.resetsAt ?? null),
+  };
   if (input.fallbackSelection.quotaAwareAuto) {
     return { selection: input.fallbackSelection, fallback: fallbackReason };
   }
@@ -720,8 +782,7 @@ export function resolveNewThreadModelSelection(input: {
     (entry) =>
       entry.driver === fallbackDriver &&
       entry.instanceId !== fallbackSelection.instanceId &&
-      entry.instanceId !== provider.instanceId &&
-      !isPayPerUseAccount(entry),
+      entry.instanceId !== provider.instanceId,
   );
   const orderedPeers = input.settings
     ? orderProviderInstancesForFailover(input.settings.providerInstanceFailoverOrder, peers)
@@ -1173,6 +1234,14 @@ function hubIdentity(environmentId: EnvironmentId, source: UsageLimitSourceSnaps
 export interface LimitAccount {
   readonly key: string;
   readonly identity?: string | undefined;
+  readonly weeklySource?:
+    | {
+        readonly kind: "setup" | "signed-in";
+        readonly environmentId: EnvironmentId;
+        readonly label: string;
+      }
+    | undefined;
+  readonly possibleMatch?: string;
   readonly driver: ServerProvider["driver"];
   readonly displayName: string | null;
   readonly email: string | undefined;
@@ -1267,6 +1336,7 @@ export function collectLimitAccounts(
     const displayName = previous.displayName ?? next.displayName;
     accounts.set(key, {
       ...previous,
+      weeklySource: winner.weeklySource,
       email: previous.email ?? next.email,
       displayName:
         hubEmail &&
@@ -1294,11 +1364,33 @@ export function collectLimitAccounts(
     const label = presentation.entry.target.label;
     for (const provider of providersWithLimits(presentation.serverConfig?.providers ?? [])) {
       if (!provider.usageLimits || limitsNotice(provider.usageLimits) !== null) continue;
-      const identity = resolveKey(nativeReport(provider)) ?? undefined;
+      const report = nativeReport(provider);
+      const identity = resolveKey(report) ?? undefined;
+      const { profile, subscription, login, workspace } =
+        workspaces.byNative.get(JSON.stringify([environmentId, provider.instanceId])) ??
+        accountIdentity(report);
+      const readable =
+        isConnected(presentation) &&
+        provider.auth.status === "authenticated" &&
+        !provider.usageLimits.unavailable;
+      const kind =
+        profile && identity === profile && !login && !subscription && !workspace
+          ? "setup"
+          : !profile && subscription && identity && !provider.usageLimits.streamOnly
+            ? "signed-in"
+            : undefined;
       const key = identity ?? `${environmentId}:${provider.instanceId}`;
       merge(key, {
         key,
         identity,
+        weeklySource:
+          readable && kind
+            ? {
+                kind,
+                environmentId,
+                label: [provider.displayName, label].filter(Boolean).join(" · "),
+              }
+            : undefined,
         driver: provider.driver,
         displayName: provider.displayName?.trim() || null,
         email: provider.auth.email,
@@ -1424,18 +1516,26 @@ function unshownFailedHubAccounts(
   return failed;
 }
 
-export function collectLimitNotices(
+interface LimitNotice {
+  readonly subject: string;
+  readonly text: string;
+  readonly diagnostic?: string | undefined;
+  readonly environmentId: EnvironmentId;
+  readonly provider?: ServerProvider;
+}
+
+export function collectLimitNoticeDetails(
   presentations: LimitPresentations,
   resolve: typeof t = t,
-): readonly string[] {
+): readonly LimitNotice[] {
   const label = (environmentLabel: string, subject: string) =>
     presentations.size > 1 ? `${environmentLabel} · ${subject}` : subject;
   const noticeLine = (subject: string, notice: string) =>
     resolve(msg("{subject}: {notice}"), { subject, notice });
-  const notices = new Set<string>();
+  const notices: LimitNotice[] = [];
   // A failed hub read needs no notice when another report already shows the account's row.
   const failedAccounts = unshownFailedHubAccounts(presentations);
-  for (const presentation of presentations.values()) {
+  for (const [environmentId, presentation] of presentations) {
     const environmentLabel = presentation.entry.target.label;
     for (const provider of providersWithLimits(presentation.serverConfig?.providers ?? [])) {
       const limits = provider.usageLimits;
@@ -1448,31 +1548,62 @@ export function collectLimitNotices(
       }
       const notice = limits ? limitsNotice(limits, resolve) : null;
       const name = provider.displayName?.trim() || String(provider.driver);
-      if (notice) notices.add(noticeLine(label(environmentLabel, name), notice));
+      if (notice) {
+        const subject = label(environmentLabel, name);
+        notices.push({
+          environmentId,
+          provider,
+          subject,
+          text: noticeLine(subject, notice),
+          diagnostic: limits?.unavailable?.message,
+        });
+      }
     }
     for (const source of presentation.serverConfig?.usageLimitSources ?? []) {
+      const subject = label(environmentLabel, source.label);
       if (source.error) {
-        notices.add(noticeLine(label(environmentLabel, source.label), source.error));
+        notices.push({
+          environmentId,
+          subject,
+          text: noticeLine(subject, source.error),
+          diagnostic: source.error,
+        });
       } else if (
         (source.kind === "http" ? (source.quotaAccounts?.length ?? 0) : source.accounts.length) ===
         0
       ) {
-        notices.add(
-          resolve(msg("{source}: No accounts reported."), {
-            source: label(environmentLabel, source.label),
-          }),
-        );
+        notices.push({
+          environmentId,
+          subject,
+          text: resolve(msg("{source}: No accounts reported."), { source: subject }),
+        });
       }
       for (const account of source.accounts) {
         const name = failedAccounts.get(account);
         if (name === undefined) continue;
         const notice = limitsNotice(account.usageLimits, resolve);
-        if (notice !== null)
-          notices.add(noticeLine(`${label(environmentLabel, source.label)} · ${name}`, notice));
+        if (notice !== null) {
+          const accountLabel = `${subject} · ${name}`;
+          notices.push({
+            environmentId,
+            subject: accountLabel,
+            text: noticeLine(accountLabel, notice),
+            diagnostic: account.usageLimits.unavailable?.message,
+          });
+        }
       }
     }
   }
-  return [...notices];
+  return notices;
+}
+
+export function collectLimitNotices(
+  presentations: LimitPresentations,
+  resolve: typeof t = t,
+): readonly string[] {
+  return [
+    ...new Set(collectLimitNoticeDetails(presentations, resolve).map((notice) => notice.text)),
+  ];
 }
 
 export interface LimitPoolMember {
@@ -1506,6 +1637,7 @@ export interface LimitPool {
   readonly driver: ServerProvider["driver"];
   readonly accounts: readonly LimitAccount[];
   readonly windows: readonly LimitPoolWindow[];
+  readonly hasLikelyDuplicates?: boolean;
 }
 
 function hasDuplicateCursorTotal(pool: LimitPool): boolean {
@@ -1538,6 +1670,19 @@ export function displayLimitWindows(pool: LimitPool) {
     .sort((left, right) => cursorUsageWindowRank(left.id) - cursorUsageWindowRank(right.id));
 }
 
+/** Quick summaries use only current observations. Account details retain the last reports. */
+export function currentLimitWindow(window: LimitPoolWindow, now: number): LimitPoolWindow | null {
+  if (!window.resets.length || window.resets[0]!.at > now) return window;
+  const live = window.members.filter((member) => (resetMillis(member.window) ?? Infinity) > now);
+  if (!live.length) return null;
+  return summarizeLimitWindow(
+    window.id,
+    live,
+    window.columns.map((column) => column.account),
+    now,
+  );
+}
+
 /**
  * The window closest to running out across providers. Session and weekly allowances gate work, so a
  * provider's monthly spend cap or one-off quota counts only when it reports neither.
@@ -1545,9 +1690,9 @@ export function displayLimitWindows(pool: LimitPool) {
 export function tightestLimitWindow(pools: readonly LimitPool[], now = -Infinity) {
   let tightest: { readonly pool: LimitPool; readonly window: LimitPoolWindow } | null = null;
   for (const pool of pools) {
-    const windows = displayLimitWindows(pool).filter(({ members }) =>
-      members.some(({ window }) => (resetMillis(window) ?? Infinity) > now),
-    );
+    const windows = displayLimitWindows(pool)
+      .map((window) => currentLimitWindow(window, now))
+      .filter((window) => window !== null);
     const gating = windows.filter(
       (window) => window.kind === "session" || window.kind === "weekly",
     );
@@ -1567,9 +1712,98 @@ const WINDOW_KIND_ORDER: Record<ServerProviderUsageWindow["kind"], number> = {
   other: 3,
 };
 
+// A setup token may have no shared login identifier with a full reader. Infer only
+// for display, never for account identity, recovery or a reset-credit target.
+function weeklyMirrors(accounts: readonly LimitAccount[], now: number) {
+  const mirrors = new Map<LimitAccount, LimitAccount | null>();
+  if (!accounts.some((a) => a.weeklySource?.kind === "setup")) return mirrors;
+  const weeks = new Map<
+    number,
+    Array<{ account: LimitAccount; meter: ServerProviderUsageWindow }>
+  >();
+  for (const account of accounts) {
+    for (const meter of account.limits.windows) {
+      if (meter.kind !== "weekly" || usageWindowScope(account.driver, meter) !== "account")
+        continue;
+      const reset = resetMillis(meter);
+      if (reset === null || reset <= now) continue;
+      // The stream reports whole epoch seconds. The API can include milliseconds.
+      const second = Math.floor(reset / 1000) * 1000;
+      const entries = weeks.get(second) ?? [];
+      entries.push({ account, meter });
+      weeks.set(second, entries);
+    }
+  }
+  const pairs = [];
+  const corroborated = new Map<string, number>();
+  for (const [reset, entries] of weeks) {
+    if (entries.length !== 2) continue;
+    const stream = entries.find(({ account }) => account.weeklySource?.kind === "setup");
+    const full = entries.find(({ account }) => account.weeklySource?.kind === "signed-in");
+    if (
+      !stream ||
+      !full ||
+      !stream.account.limits.streamOnly ||
+      stream.account.limits.resetCredits ||
+      stream.account.limits.windows.some(
+        (w) => w !== stream.meter && (resetMillis(w) ?? Infinity) > now,
+      ) ||
+      stream.meter.id !== full.meter.id ||
+      !full.account.limits.windows.some(
+        (w) => w.kind === "weekly" && usageWindowScope(full.account.driver, w) === "model",
+      ) ||
+      (stream.meter.usedPercent === 100) !== (full.meter.usedPercent === 100) ||
+      Math.abs(stream.meter.usedPercent - full.meter.usedPercent) > 1
+    )
+      continue;
+    const streamAge = usageObservationAge(stream.meter.observedAt, now);
+    const fullAge = usageObservationAge(
+      full.meter.observedAt ?? full.account.limits.accountReadAt ?? full.account.limits.checkedAt,
+      now,
+    );
+    if (
+      streamAge === null ||
+      fullAge === null ||
+      Math.max(streamAge, fullAge) > DAY ||
+      reset - now + Math.max(streamAge, fullAge) > defaultDurationMs.weekly ||
+      (streamAge === fullAge && stream.meter.usedPercent !== full.meter.usedPercent) ||
+      entries.some(
+        ({ meter }) =>
+          meter.windowDurationMins !== undefined &&
+          meter.windowDurationMins * MINUTE !== defaultDurationMs.weekly,
+      )
+    )
+      continue;
+    const sources = stream.account.environments.map((e) => e.environmentId);
+    if (full.account.environments.some((e) => sources.includes(e.environmentId))) continue;
+    // One coincidentally similar reset is not enough. Require a second distinct
+    // weekly reset matching between the same two machines.
+    const link = JSON.stringify([
+      stream.account.weeklySource!.environmentId,
+      full.account.weeklySource!.environmentId,
+    ]);
+    corroborated.set(link, (corroborated.get(link) ?? 0) + 1);
+    pairs.push({ stream, full, link, latest: streamAge < fullAge ? stream.meter : full.meter });
+  }
+  for (const { stream, full, link, latest } of pairs) {
+    if ((corroborated.get(link) ?? 0) < 2) continue;
+    mirrors.set(full.account, {
+      ...full.account,
+      possibleMatch: stream.account.weeklySource!.label,
+      limits: {
+        ...full.account.limits,
+        windows: full.account.limits.windows.map((w) => (w === full.meter ? latest : w)),
+      },
+    });
+    mirrors.set(stream.account, null);
+  }
+  return mirrors;
+}
+
 export function collectLimitPools(
   accounts: readonly LimitAccount[],
   now: number,
+  showSeparate = false,
 ): readonly LimitPool[] {
   const byDriver = new Map<ServerProvider["driver"], LimitAccount[]>();
   for (const account of accounts) {
@@ -1578,12 +1812,25 @@ export function collectLimitPools(
     else byDriver.set(account.driver, [account]);
   }
   return [...byDriver].map(([driver, members]) => {
-    const sorted = [...members].sort(
+    const mirrors = weeklyMirrors(members, now);
+    const visible =
+      showSeparate || !mirrors.size
+        ? members
+        : members.flatMap((account) => {
+            const match = mirrors.get(account);
+            return match === null ? [] : [match ?? account];
+          });
+    const sorted = [...visible].sort(
       (left, right) =>
         accountSortName(left).localeCompare(accountSortName(right)) ||
         left.key.localeCompare(right.key),
     );
-    return { driver, accounts: sorted, windows: poolWindows(sorted, now) };
+    return {
+      driver,
+      accounts: sorted,
+      windows: poolWindows(sorted, now),
+      ...(mirrors.size > 0 ? { hasLikelyDuplicates: true } : {}),
+    };
   });
 }
 
@@ -1715,71 +1962,78 @@ function poolWindows(accounts: readonly LimitAccount[], now: number): readonly L
       else byKey.set(key, [member]);
     }
   }
-  const pools = [...byKey].map(([key, members]): LimitPoolWindow => {
-    const memberByAccount = new Map(members.map((member) => [member.account.key, member]));
-    const first = members[0]!.window;
-    const id = members[0]!.account.driver === "codex" ? key : first.id;
-    // One unknown plan makes the pool incomparable by plan, so every member then counts once.
-    const capacities = members.map((m) => planCapacity(m.account, first.kind));
-    const weights = capacities.every((capacity) => capacity !== undefined)
-      ? capacities
-      : members.map(() => 1);
-    const weightOf = new Map(members.map((m, index) => [m, weights[index]!]));
-    const totalWeight = weights.reduce((sum, weight) => sum + weight, 0);
-    // Sum in value order so reset order cannot change the rounded result.
-    const usedPercent =
-      compensatedSum(
-        members.map((m) => m.window.usedPercent * weightOf.get(m)!).sort((a, b) => a - b),
-      ) / totalWeight;
-    // Judge pace only for windows with reset clocks; others add spend without elapsed time.
-    const timed = members.flatMap((m) => {
-      const share = elapsedShare(m.window, now);
-      return share === null
-        ? []
-        : [{ used: m.window.usedPercent, elapsed: share, weight: weightOf.get(m)! }];
-    });
-    const timedWeight = timed.reduce((sum, t) => sum + t.weight, 0);
-    const timedUsed = timed.reduce((sum, t) => sum + t.used * t.weight, 0) / timedWeight;
-    const meanElapsed =
-      timed.length > 0
-        ? timed.reduce((sum, t) => sum + t.elapsed * t.weight, 0) / timedWeight
-        : null;
-    const resets = members
-      .flatMap((member) => {
-        const at = resetMillis(member.window);
-        return at === null
-          ? []
-          : [
-              {
-                member,
-                at,
-                restoresPercent: Math.round(
-                  (member.refillPercent * weightOf.get(member)!) / totalWeight,
-                ),
-              },
-            ];
-      })
-      .sort((left, right) => left.at - right.at);
-    return {
-      id,
-      kind: first.kind,
-      label: first.label,
-      members,
-      columns: accounts.map(
-        (account) => memberByAccount.get(account.key) ?? { account, window: null },
-      ),
-      usedPercent: Math.round(usedPercent),
-      remainingShares: members.map(({ account, window }, index) => ({
-        account,
-        percent: ((100 - window.usedPercent) * weights[index]!) / totalWeight,
-      })),
-      remainingPercent: Math.round(100 - usedPercent),
-      pace: meanElapsed === null ? null : paceOfShares(timedUsed, meanElapsed),
-      paceRemainingPercent: meanElapsed === null ? null : Math.round((1 - meanElapsed) * 100),
-      resets,
-    };
-  });
+  const pools = [...byKey].map(([key, members]) =>
+    summarizeLimitWindow(key, members, accounts, now),
+  );
   return pools.sort((left, right) => WINDOW_KIND_ORDER[left.kind] - WINDOW_KIND_ORDER[right.kind]);
+}
+
+function summarizeLimitWindow(
+  key: string,
+  members: readonly LimitPoolMember[],
+  accounts: readonly LimitAccount[],
+  now: number,
+): LimitPoolWindow {
+  const memberByAccount = new Map(members.map((member) => [member.account.key, member]));
+  const first = members[0]!.window;
+  const id = members[0]!.account.driver === "codex" ? key : first.id;
+  // One unknown plan makes the pool incomparable by plan, so every member then counts once.
+  const capacities = members.map((m) => planCapacity(m.account, first.kind));
+  const weights = capacities.every((capacity) => capacity !== undefined)
+    ? capacities
+    : members.map(() => 1);
+  const weightOf = new Map(members.map((m, index) => [m, weights[index]!]));
+  const totalWeight = weights.reduce((sum, weight) => sum + weight, 0);
+  // Sum in value order so reset order cannot change the rounded result.
+  const usedPercent =
+    compensatedSum(
+      members.map((m) => m.window.usedPercent * weightOf.get(m)!).sort((a, b) => a - b),
+    ) / totalWeight;
+  // Judge pace only for windows with reset clocks; others add spend without elapsed time.
+  const timed = members.flatMap((m) => {
+    const share = elapsedShare(m.window, now);
+    return share === null
+      ? []
+      : [{ used: m.window.usedPercent, elapsed: share, weight: weightOf.get(m)! }];
+  });
+  const timedWeight = timed.reduce((sum, t) => sum + t.weight, 0);
+  const timedUsed = timed.reduce((sum, t) => sum + t.used * t.weight, 0) / timedWeight;
+  const meanElapsed =
+    timed.length > 0 ? timed.reduce((sum, t) => sum + t.elapsed * t.weight, 0) / timedWeight : null;
+  const resets = members
+    .flatMap((member) => {
+      const at = resetMillis(member.window);
+      return at === null
+        ? []
+        : [
+            {
+              member,
+              at,
+              restoresPercent: Math.round(
+                (member.refillPercent * weightOf.get(member)!) / totalWeight,
+              ),
+            },
+          ];
+    })
+    .sort((left, right) => left.at - right.at);
+  return {
+    id,
+    kind: first.kind,
+    label: first.label,
+    members,
+    columns: accounts.map(
+      (account) => memberByAccount.get(account.key) ?? { account, window: null },
+    ),
+    usedPercent: Math.round(usedPercent),
+    remainingShares: members.map(({ account, window }, index) => ({
+      account,
+      percent: ((100 - window.usedPercent) * weights[index]!) / totalWeight,
+    })),
+    remainingPercent: Math.round(100 - usedPercent),
+    pace: meanElapsed === null ? null : paceOfShares(timedUsed, meanElapsed),
+    paceRemainingPercent: meanElapsed === null ? null : Math.round((1 - meanElapsed) * 100),
+    resets,
+  };
 }
 
 export function limitsNotice(
@@ -2294,23 +2548,51 @@ export const isCodexCloudAccount = (provider: Pick<ServerProvider, "driver" | "a
   provider.driver === "codex" &&
   (provider.auth.type === "amazonBedrock" || provider.auth.type === "gcp");
 
+/** Neither Google API authentication mode offers a promo-only boundary. A model catalog
+ * cached under OAuth is not evidence that calls made with the current credentials are free. */
+export const isMeteredAntigravity = (provider: Pick<ServerProvider, "auth">): boolean =>
+  provider.auth.type === "gemini-api-key" || provider.auth.type === "agent-platform";
+
 export const isPayPerUseAccount = (provider: ServerProvider): boolean =>
   provider.billingKind === "payPerUse";
+
+/** The billing confirmation may end before the configured monthly cycle. */
+export const apiCreditExpiresAt = (credit: ServerProviderApiCredit): string =>
+  credit.billingConfirmedUntil !== undefined &&
+  Date.parse(credit.billingConfirmedUntil) < Date.parse(credit.cycleEnd)
+    ? credit.billingConfirmedUntil
+    : credit.cycleEnd;
+
+/** Older snapshots can report an available balance without ever having checked billing. */
+export const hasCurrentApiCreditConfirmation = (
+  credit: ServerProviderApiCredit,
+  now: number,
+): boolean =>
+  credit.unattested !== true &&
+  credit.billingConfirmedUntil !== undefined &&
+  Date.parse(credit.billingConfirmedUntil) > now;
 
 export const hasUsableApiCredit = (provider: ServerProvider, now: number): boolean =>
   provider.payPerUse !== undefined &&
   provider.payPerUse.enabled !== false &&
   provider.payPerUse.configurationError === undefined &&
+  provider.payPerUse.grantStopped !== true &&
+  provider.payPerUse.chargeStopped !== true &&
+  hasCurrentApiCreditConfirmation(provider.payPerUse, now) &&
+  provider.payPerUse.grantUsd > 0 &&
+  !provider.payPerUse.unpricedUsage &&
+  provider.payPerUse.stopKind === undefined &&
   provider.payPerUse.balanceState === "available" &&
   Date.parse(provider.payPerUse.cycleEnd) > now;
 
 export const isSubscriptionAccount = (provider: ServerProvider): boolean =>
   !isPayPerUseAccount(provider) &&
+  !isMeteredAntigravity(provider) &&
   provider.auth.funding !== "metered" &&
   !isCodexCloudAccount(provider) &&
   (provider.auth.type === undefined || !METERED_AUTH_TYPES.has(provider.auth.type));
 
-const hasUsablePlanCapacity = (
+export const hasUsablePlanCapacity = (
   provider: ServerProvider,
   now: number,
   model?: string | null,
@@ -2346,24 +2628,37 @@ export function shouldUseClaudeApiCredits(
   if (isPayPerUseAccount(provider)) return true;
   if (!hasUsableApiCredit(provider, now)) return false;
   if (planRefused || !hasUsablePlanCapacity(provider, now, model)) return true;
-  const creditEnd = Date.parse(provider.payPerUse!.cycleEnd);
+  const creditEnd = Date.parse(apiCreditExpiresAt(provider.payPerUse!));
   return creditEnd < planCapacityExpiresAt(provider, now, model);
 }
 
-/** Expiring plan windows and API grants precede extra usage; null means no usable allowance. */
-export function accountUsageTier(
+/** Plan capacity or confirmed API credit. Extra usage is a separate spending decision. */
+export function hasIncludedUsage(
   provider: ServerProvider,
   now: number,
   model?: string | null,
-): 0 | 2 | null {
-  if (isPayPerUseAccount(provider)) {
-    return hasUsableApiCredit(provider, now) ? 0 : null;
-  }
-  if (!isSubscriptionAccount(provider)) return null;
-  if (hasUsablePlanCapacity(provider, now, model) || hasUsableApiCredit(provider, now)) return 0;
-  if (provider.driver !== "claudeAgent") return null;
-  const credits = provider.usageLimits?.credits;
-  return credits?.unlimited === true || Number(credits?.balance) > 0 ? 2 : null;
+): boolean {
+  return (
+    hasUsablePlanCapacity(provider, now, model) ||
+    ((isPayPerUseAccount(provider) || isSubscriptionAccount(provider)) &&
+      hasUsableApiCredit(provider, now))
+  );
+}
+
+/** With no applicable reset, a provider's explicit refusal remains in force.
+ * An overage budget never changes that answer, even on older snapshots. */
+export function hasUnresolvedPlanRefusal(provider: ServerProvider, model: string | null): boolean {
+  const limits = provider.usageLimits;
+  if (limits?.usageAllowed !== false) return false;
+  if (limits.credits?.billing === "beyond-plan" || provider.driver === "claudeAgent") return true;
+  return !limits.windows.some((window) => {
+    const scope = usageWindowScope(provider.driver, window);
+    return (
+      scope !== "spending-cap" &&
+      scope !== "unknown" &&
+      usageWindowAppliesToModel(provider, window, model)
+    );
+  });
 }
 
 /** Unknown plan reset times stay ahead of API credit rather than guessing its expiry priority. */
@@ -2372,13 +2667,12 @@ function accountCapacityExpiresAt(
   now: number,
   model?: string | null,
 ): number {
-  if (isPayPerUseAccount(provider))
-    return Date.parse(provider.payPerUse?.cycleEnd ?? "") || Infinity;
-  const planAvailable = hasUsablePlanCapacity(provider, now, model);
   const creditAvailable = hasUsableApiCredit(provider, now);
   const creditEnd = creditAvailable
-    ? Date.parse(provider.payPerUse!.cycleEnd) || Infinity
+    ? Date.parse(apiCreditExpiresAt(provider.payPerUse!))
     : Infinity;
+  if (isPayPerUseAccount(provider)) return creditEnd;
+  const planAvailable = hasUsablePlanCapacity(provider, now, model);
   if (!planAvailable && creditAvailable) return creditEnd;
   const planEnd = planCapacityExpiresAt(provider, now, model);
   return creditAvailable ? Math.min(planEnd, creditEnd) : planEnd;
@@ -2405,7 +2699,7 @@ export function planCapacityExpiresBeforeApiCredit(
         isProviderAvailable(entry) &&
         !isPayPerUseAccount(entry) &&
         hasUsablePlanCapacity(entry, now) &&
-        accountCapacityExpiresAt(entry, now) <= cycleEndMs,
+        planCapacityExpiresAt(entry, now) <= cycleEndMs,
     )
   );
 }
@@ -2416,8 +2710,9 @@ export function compareAccountUsagePriority(
   now: number,
   model?: string | null,
 ): number {
-  const tier = (accountUsageTier(a, now, model) ?? 3) - (accountUsageTier(b, now, model) ?? 3);
-  if (tier !== 0) return tier;
+  const included =
+    Number(hasIncludedUsage(b, now, model)) - Number(hasIncludedUsage(a, now, model));
+  if (included !== 0) return included;
   const aEnd = accountCapacityExpiresAt(a, now, model);
   const bEnd = accountCapacityExpiresAt(b, now, model);
   return (
@@ -2445,12 +2740,8 @@ export type AccountFailoverStatus =
 /** When a limited account has room again: its last exhausted window's end, as routing counts it. */
 function limitedUntil(provider: ServerProvider, now: number): string | null | undefined {
   if (isPayPerUseAccount(provider))
-    return accountUsageTier(provider, now) !== null
-      ? undefined
-      : (provider.payPerUse?.cycleEnd ?? null);
+    return hasUsableApiCredit(provider, now) ? undefined : (provider.payPerUse?.cycleEnd ?? null);
   if (hasUsableApiCredit(provider, now)) return undefined;
-  if (provider.driver === "claudeAgent" && accountUsageTier(provider, now, null) === 2)
-    return undefined;
   const limits = provider.usageLimits;
   let latest: number | undefined;
   let earliestPoolEnd: number | undefined;
@@ -2476,7 +2767,8 @@ function limitedUntil(provider: ServerProvider, now: number): string | null | un
   }
   const until =
     latest ?? (hasLivePoolWindow && allPoolWindowsExhausted ? earliestPoolEnd : undefined);
-  return until === undefined ? undefined : DateTime.formatIso(DateTime.makeUnsafe(until));
+  if (until !== undefined) return DateTime.formatIso(DateTime.makeUnsafe(until));
+  return hasUnresolvedPlanRefusal(provider, null) ? null : undefined;
 }
 
 function earliest(times: ReadonlyArray<string | null>): string | null {
@@ -2524,16 +2816,40 @@ export function accountFailoverStatus(input: {
   if (expiryOrder) planAccounts.sort((a, b) => compareAccountUsagePriority(a, b, input.now));
   const limited: ServerProvider[] = [];
   const returns: Array<string | null> = [];
+  let best:
+    | (AccountReadiness & { readonly provider: ServerProvider; readonly limitedCount: number })
+    | undefined;
   for (const account of planAccounts) {
     if (!isAccountReady(account)) continue;
     const until = limitedUntil(account, input.now);
-    if (until === undefined) {
-      return limited.length === 0
-        ? { kind: "ready", active: account }
-        : { kind: "switched", active: account, limited, until: earliest(returns) };
+    if (until !== undefined) {
+      limited.push(account);
+      returns.push(until);
+      continue;
     }
-    limited.push(account);
-    returns.push(until);
+    const candidate = {
+      provider: account,
+      limitedCount: limited.length,
+      ...accountReadiness(account, input.now, null),
+    };
+    if (
+      !best ||
+      ((expiryOrder ? compareAccountUsagePriority(account, best.provider, input.now) : 0) ||
+        compareAccountReadiness(candidate, best) ||
+        compareAccountsByHeadroom(candidate, best)) < 0
+    )
+      best = candidate;
+  }
+  if (best) {
+    const { provider: active, limitedCount } = best;
+    return limitedCount === 0
+      ? { kind: "ready", active }
+      : {
+          kind: "switched",
+          active,
+          limited: limited.slice(0, limitedCount),
+          until: earliest(returns.slice(0, limitedCount)),
+        };
   }
   return limited.length === 0 ? null : { kind: "exhausted", until: earliest(returns) };
 }

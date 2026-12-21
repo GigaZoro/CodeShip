@@ -17,6 +17,7 @@ interface BaseFreshness {
 }
 
 function PullRequestBaseFreshnessWarning({
+  headBranch,
   baseBranch,
   freshness,
   pending,
@@ -25,6 +26,7 @@ function PullRequestBaseFreshnessWarning({
   className,
   children,
 }: {
+  readonly headBranch: string;
   readonly baseBranch: string;
   readonly freshness: BaseFreshness;
   readonly pending: boolean;
@@ -35,12 +37,16 @@ function PullRequestBaseFreshnessWarning({
 }) {
   const summary =
     freshness.behindBy === null
-      ? t("This branch is out-of-date with {baseBranch}.", { baseBranch })
+      ? t("{headBranch} is behind {baseBranch}.", { headBranch, baseBranch })
       : tn(
           freshness.behindBy,
-          "This branch is out-of-date with {baseBranch} by {formatted} commit.",
-          "This branch is out-of-date with {baseBranch} by {formatted} commits.",
-          { baseBranch, formatted: freshness.behindBy.toLocaleString(getFormattingLocale()) },
+          "{headBranch} is behind {baseBranch} by {formatted} commit.",
+          "{headBranch} is behind {baseBranch} by {formatted} commits.",
+          {
+            headBranch,
+            baseBranch,
+            formatted: freshness.behindBy.toLocaleString(getFormattingLocale()),
+          },
         );
   return (
     <Popover>
@@ -63,7 +69,7 @@ function PullRequestBaseFreshnessWarning({
         <TriangleAlertIcon aria-hidden className={cn("size-3.5 shrink-0", iconClassName)} />
       </PopoverTrigger>
       <PopoverPopup align="start" side="bottom" className="max-w-80" padding="compact">
-        <p className="text-xs text-foreground">{summary}</p>
+        <p className="wrap-anywhere text-xs text-foreground">{summary}</p>
         <p className="mt-0.5 text-xs text-muted-foreground">
           {t("Changes can be cleanly merged.")}
         </p>
@@ -90,6 +96,7 @@ function PullRequestBaseFreshnessWarning({
 
 /** The base branch, warning when the pull request has fallen behind it. */
 export function PullRequestBaseBranch({
+  headBranch,
   baseBranch,
   freshness,
   stacked,
@@ -97,6 +104,7 @@ export function PullRequestBaseBranch({
   onUpdate,
   iconClassName,
 }: {
+  readonly headBranch: string;
   readonly baseBranch: string;
   readonly freshness: BaseFreshness | null;
   readonly stacked: boolean;
@@ -120,6 +128,7 @@ export function PullRequestBaseBranch({
   if (freshness) {
     return (
       <PullRequestBaseFreshnessWarning
+        headBranch={headBranch}
         baseBranch={baseBranch}
         freshness={freshness}
         pending={pending}

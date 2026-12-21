@@ -1,10 +1,12 @@
 import {
   presentPendingBackgroundWork,
+  presentUndeliveredResults,
   type ProviderSubagentStatus,
 } from "@t3tools/client-runtime/state/thread-execution";
 import type {
   OrchestrationV2PendingBackgroundTask,
   OrchestrationV2RunStatus,
+  OrchestrationV2UndeliveredResultSummary,
 } from "@t3tools/contracts";
 import { backgroundTaskHoldsCompletion } from "@t3tools/shared/orchestrationV2PendingBackgroundWork";
 
@@ -134,11 +136,14 @@ export function deriveThreadAgentStatus(input: ThreadAgentStatusInput): ThreadAg
  */
 export function waitingOnWorkLabel(
   tasks: ReadonlyArray<OrchestrationV2PendingBackgroundTask>,
+  undeliveredResults?: OrchestrationV2UndeliveredResultSummary | null,
 ): string | null {
   const presentation = presentPendingBackgroundWork(
     tasks.filter((task) => backgroundTaskHoldsCompletion(task)),
   );
-  if (presentation === null) return null;
-  const [only] = presentation.items;
-  return presentation.items.length === 1 && only !== undefined ? only.label : presentation.title;
+  if (presentation !== null) {
+    const [only] = presentation.items;
+    return presentation.items.length === 1 && only !== undefined ? only.label : presentation.title;
+  }
+  return presentUndeliveredResults(undeliveredResults)?.title ?? null;
 }

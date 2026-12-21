@@ -623,6 +623,112 @@ it.effect("the maintenance pass purges threads deleted before purging existed", 
   }).pipe(Effect.provide(layerTest)),
 );
 
+// A purge can commit content deletion before it has removed the last cleanup effects.
+const failAfterEvents: Statement.Transformer = (statement) =>
+  statement.compile()[0].includes("DELETE FROM orchestration_v2_effect_outbox")
+    ? Effect.die("interrupted")
+    : Effect.succeed(statement);
+
+it.effect("only the checked empty side chat keeps release evidence across purges", () =>
+  Effect.gen(function* () {
+    const sql = yield* SqlClient.SqlClient;
+    const maintenance = yield* ProjectionMaintenance.ProjectionMaintenanceV2;
+    const sink = yield* EventSink.EventSinkV2;
+    const now = yield* DateTime.now;
+    const at = DateTime.formatIso(now);
+    const parent = ThreadId.make("parent");
+    for (const id of [
+      "empty",
+      "used",
+      "mixed",
+      "failed",
+      "cancelled",
+      "legacy",
+      "interrupted",
+      "changed",
+    ]) {
+      const thread = {
+        ...makeThread(ThreadId.make(id), now),
+        lineage: {
+          rootThreadId: parent,
+          parentThreadId: parent,
+          relationshipToParent: "fork" as const,
+          sideChat: true,
+        },
+        worktreePath: "/checkout",
+        branch: "review",
+      };
+      yield* sink.write({
+        events: [{ ...threadCreated(thread, now), id: EventId.make(`event:create:${id}`) }],
+      });
+      if (id === "used") yield* sink.write({ events: [messageUpdated(thread.id, now, "private")] });
+      yield* deleteThread(thread, now);
+      for (const type of [
+        "scheduled-tasks.cleanup",
+        "terminal.cleanup",
+        "preview.cleanup",
+        "thread-content.purge",
+      ]) {
+        const purge = type === "thread-content.purge";
+        const preview = type === "preview.cleanup";
+        yield* sql`INSERT INTO orchestration_v2_effect_outbox ${sql.insert({
+          effect_id: `${id}:${type}`,
+          thread_id: id,
+          command_id: preview && id === "mixed" ? "another" : `delete:${id}`,
+          effect_type: type,
+          payload_json: JSON.stringify(
+            purge && id !== "legacy" ? { type, unusedSideChat: true } : { type },
+          ),
+          status: purge
+            ? "running"
+            : preview && (id === "failed" || id === "cancelled")
+              ? id
+              : "succeeded",
+          available_at: at,
+          created_at: at,
+          updated_at: at,
+        })}`;
+      }
+      if (id === "used") {
+        const exit = yield* maintenance
+          .purgeDeletedThread(thread.id)
+          .pipe(Effect.provideService(Statement.CurrentTransformer, failAfterEvents), Effect.exit);
+        assert.equal(exit._tag, "Failure");
+        assert.equal(yield* contentRowCount(thread.id), 0);
+      }
+      yield* maintenance.purgeDeletedThread(thread.id);
+      assert.equal(yield* contentRowCount(thread.id), 0);
+      if (id === "changed") {
+        yield* sink.write({ events: [messageUpdated(thread.id, now, "late update")] });
+        assert.isAbove(yield* contentRowCount(thread.id), 0);
+        yield* maintenance.purgeDeletedThread(thread.id);
+      }
+    }
+    const completed = sql`SELECT thread_id FROM worktree_unused_side_chats WHERE state = 'completed'`;
+    assert.deepEqual(yield* completed, []);
+    yield* sql`UPDATE orchestration_v2_effect_outbox SET status = 'succeeded'
+      WHERE effect_type = 'thread-content.purge' AND thread_id <> 'interrupted'`;
+    yield* maintenance.pruneEventStore();
+    assert.deepEqual(yield* completed, [{ thread_id: "empty" }]);
+    // Crash after removing the cleanup effects and before the worker records purge success.
+    yield* maintenance.purgeDeletedThread(ThreadId.make("interrupted"));
+    yield* sql`UPDATE orchestration_v2_effect_outbox SET status = 'succeeded'
+      WHERE thread_id = 'interrupted' AND effect_type = 'thread-content.purge'`;
+    yield* sql`DELETE FROM orchestration_v2_effect_outbox WHERE status='succeeded'`;
+    yield* maintenance.pruneEventStore();
+    const completedInOrder = sql`SELECT thread_id FROM worktree_unused_side_chats WHERE state = 'completed' ORDER BY thread_id`;
+    assert.deepEqual(yield* completedInOrder, [
+      { thread_id: "empty" },
+      { thread_id: "interrupted" },
+    ]);
+    // Usage that reaches the chat after its purge finished still revokes the release evidence.
+    yield* sink.write({ events: [messageUpdated(ThreadId.make("empty"), now, "late send")] });
+    yield* maintenance.pruneEventStore();
+    assert.equal(yield* contentRowCount(ThreadId.make("empty")), 0);
+    assert.deepEqual(yield* completedInOrder, [{ thread_id: "interrupted" }]);
+  }).pipe(Effect.provide(layerTest)),
+);
+
 it.effect("a deleted thread's leftover settled request is purged", () =>
   Effect.gen(function* () {
     const maintenance = yield* ProjectionMaintenance.ProjectionMaintenanceV2;
@@ -683,10 +789,6 @@ it.effect("an interrupted purge leaves a stream that still decodes", () =>
     // A late update borrows the anchor's prompt and becomes the stream head.
     yield* sink.write({ events: subagentEvents(thread.id, now, 0, "borrower") });
 
-    const failAfterEvents: Statement.Transformer = (statement) =>
-      statement.compile()[0].includes("DELETE FROM orchestration_v2_effect_outbox")
-        ? Effect.die("interrupted")
-        : Effect.succeed(statement);
     const exit = yield* maintenance
       .purgeDeletedThread(thread.id)
       .pipe(Effect.provideService(Statement.CurrentTransformer, failAfterEvents), Effect.exit);

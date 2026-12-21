@@ -8,6 +8,7 @@ import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
 import type { QuotaWorkflow } from "./autoWorkflowProtection.ts";
+import { releasesWorkflowParticipant } from "./workflowRefusal.ts";
 
 export interface WorkflowAssignmentRetry {
   readonly taskId: NodeId;
@@ -34,7 +35,7 @@ export const readAcceptedQuotaWorkflows = Effect.fn("AutoWorkflowDemand.readAcce
     parent_thread_id: string;
     child_thread_id: string | null;
     child_project_id: string | null;
-    details: string | null;
+    details: string;
     project_id: string;
     rounds: string | null;
     participant: string;
@@ -61,10 +62,10 @@ export const readAcceptedQuotaWorkflows = Effect.fn("AutoWorkflowDemand.readAcce
     )
     SELECT active.owner, t.project_id, s.subagent_id AS task_id, s.thread_id AS parent_thread_id,
       s.child_thread_id, child.project_id AS child_project_id,
-      CASE WHEN active.owner = ${declarationTaskId ?? null} THEN json_object(
+      json_object(
         'modelSelection', json_extract(s.payload_json, '$.modelSelection'),
         'workflowRole', json_extract(s.payload_json, '$.workflowRole'),
-        'remoteChild', json_extract(s.payload_json, '$.remoteChild')) END AS details,
+        'remoteChild', json_extract(s.payload_json, '$.remoteChild')) AS details,
       CASE WHEN s.subagent_id = active.owner THEN json_extract(s.payload_json, '$.workflowParticipation.rounds') END AS rounds,
       json_extract(s.payload_json, '$.workflowParticipation.participant') AS participant, s.driver, s.status
     FROM active
@@ -90,7 +91,7 @@ export const readAcceptedQuotaWorkflows = Effect.fn("AutoWorkflowDemand.readAcce
     role?: DelegatedTaskRole | undefined;
     environmentId?: EnvironmentId | undefined;
   };
-  const plans: (QuotaWorkflow & {
+  const plans: (Omit<QuotaWorkflow, "members"> & {
     parentThreadId: ThreadId;
     members: ReadonlyMap<string, Member>;
   })[] = [];
@@ -99,29 +100,24 @@ export const readAcceptedQuotaWorkflows = Effect.fn("AutoWorkflowDemand.readAcce
     if (!declaration?.rounds) continue;
     const assignments = new Map<string, ProviderDriverKind>();
     const accepted = new Map<string, Member>();
+    const ended = new Set<string>();
     for (const member of members) {
-      if (
-        member.status !== "cancelled" &&
-        member.status !== "interrupted" &&
-        member.status !== "failed"
-      ) {
+      if (releasesWorkflowParticipant(member.status)) {
+        ended.add(member.participant);
+      } else {
         const driver = ProviderDriverKind.make(member.driver);
         assignments.set(member.participant, driver);
-        if (member.details) {
-          const details = yield* decodeAssignment(member.details);
-          accepted.set(member.participant, {
-            taskId: NodeId.make(member.task_id),
-            driver,
-            status: member.status,
-            childThreadId: member.child_thread_id ? ThreadId.make(member.child_thread_id) : null,
-            childProjectId: member.child_project_id
-              ? ProjectId.make(member.child_project_id)
-              : null,
-            role: details.workflowRole ?? undefined,
-            selection: details.modelSelection ?? undefined,
-            environmentId: details.remoteChild?.environmentId,
-          });
-        }
+        const details = yield* decodeAssignment(member.details);
+        accepted.set(member.participant, {
+          taskId: NodeId.make(member.task_id),
+          driver,
+          status: member.status,
+          childThreadId: member.child_thread_id ? ThreadId.make(member.child_thread_id) : null,
+          childProjectId: member.child_project_id ? ProjectId.make(member.child_project_id) : null,
+          role: details.workflowRole ?? undefined,
+          selection: details.modelSelection ?? undefined,
+          environmentId: details.remoteChild?.environmentId,
+        });
       }
     }
     plans.push({
@@ -131,6 +127,7 @@ export const readAcceptedQuotaWorkflows = Effect.fn("AutoWorkflowDemand.readAcce
       projectId: ProjectId.make(declaration.project_id),
       rounds: yield* decodeRounds(declaration.rounds),
       assignments,
+      ...(ended.size > 0 ? { ended } : {}),
     });
   }
   return plans;

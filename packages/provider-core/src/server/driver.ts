@@ -97,12 +97,12 @@ export interface ProviderInstance {
   readonly accentColor?: string | undefined;
   readonly enabled: boolean;
   readonly snapshot: ManagedServerProvider;
-  /** Budget for a fresh account observation after Auto has selected this instance. */
-  readonly autoStartAccountTimeoutMs?: number;
   /** Set by the registry from its driver's `privateAccountHomes`; clients read it on the snapshot. */
   readonly sharesAddedAccounts?: boolean;
   /** Optional config secret fields currently reading or unreadable from their secret provider. */
   readonly optionalSecretIssues?: Readonly<Record<string, ProviderOptionalSecretIssue>> | undefined;
+  /** Checks the key held by the driver without exposing it to status consumers. */
+  readonly apiCreditBillingConfirmed?: Effect.Effect<boolean>;
   /** Workspace-funded Auto turns also verify the payer on their active native session. */
   readonly fundingForWorkspace?: (input: {
     readonly cwd: string;

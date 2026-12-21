@@ -41,6 +41,7 @@ import { McpSchema, McpServer } from "effect/ai";
 import { HttpRouter } from "effect/http";
 
 import * as ClaudeAdapterV2 from "../orchestration-v2/Adapters/ClaudeAdapterV2.ts";
+import { BUNDLED_CLAUDE_MODEL_CATALOG } from "../provider/ClaudeModelCatalog.ts";
 import { CodexOrchestratorReplayHarness } from "../orchestration-v2/Adapters/CodexAdapterV2.testkit.ts";
 import * as ProviderAdapterRegistry from "../orchestration-v2/ProviderAdapterRegistry.ts";
 import * as CommandReceiptStore from "../orchestration-v2/CommandReceiptStore.ts";
@@ -256,12 +257,12 @@ const layerUnusedScheduledTaskStub = Layer.succeed(
     liveRuns: () => Effect.die("unused in this test"),
     listRuns: () => Effect.die("unused in this test"),
     recentRunCounts: () => Effect.die("unused in this test"),
+    memoryStarvation: Effect.die("unused in this test"),
     rotateWebhookToken: () => Effect.die("unused in this test"),
     listWebhookDeliveries: () => Effect.die("unused in this test"),
     getWebhookDelivery: () => Effect.die("unused in this test"),
     triggerWebhook: () => Effect.die("unused in this test"),
     holdFleetPause: () => Effect.die("unused in this test"),
-    heldFleetPauses: Effect.succeed([]),
     holdLaunches: Effect.void,
     releaseLaunches: Effect.void,
   }),
@@ -372,6 +373,7 @@ const openRestrictedClaudeReview = Effect.fn("openRestrictedClaudeReview")(funct
   const adapterOptions = {
     instanceId,
     settings: claudeSettings,
+    modelCatalog: Effect.succeed(BUNDLED_CLAUDE_MODEL_CATALOG),
     environment: options.environment,
     attachmentsDir: cwd,
     fileSystem,
@@ -914,6 +916,34 @@ describe("orchestrator MCP toolkit", () => {
           clientRequestId: "review-on-same-driver",
         });
         expect(wrongReviewer.isError).toBe(true);
+        expect(wrongReviewer.content).toEqual([
+          expect.objectContaining({
+            text: expect.stringMatching(
+              new RegExp(
+                `Workflow refusal \\[target_mismatch\\][\\s\\S]*fails differentDriverFrom[\\s\\S]*Active roster: investigator=${delegatedStart.taskId}`,
+              ),
+            ),
+          }),
+        ]);
+        const sequenceBeforeTaken = yield* orchestrator.getThreadEventSequence(parentThreadId);
+        const takenParticipant = yield* invoke("delegate_task", {
+          task: "Investigate again",
+          target: { providerInstanceId: codexInstanceId, model: codexModel },
+          workflowParticipation: { declaredBy: delegatedStart.taskId, participant: "investigator" },
+          clientRequestId: "rejoin-taken-participant",
+        });
+        expect(takenParticipant.content).toEqual([
+          expect.objectContaining({
+            text: expect.stringMatching(
+              new RegExp(
+                `invalid_request[\\s\\S]*Workflow refusal \\[participant_taken\\][\\s\\S]*accepted as task ${delegatedStart.taskId}`,
+              ),
+            ),
+          }),
+        ]);
+        expect(yield* orchestrator.getThreadEventSequence(parentThreadId)).toBe(
+          sequenceBeforeTaken,
+        );
         const missingDeclaration = yield* invoke("delegate_task", {
           task: "Join nonexistent workflow",
           role: "review",

@@ -131,6 +131,56 @@ describe("scheduledTaskHealth", () => {
     lastRunAt: old,
   } as const;
 
+  it("does not label a failed turn as worked when a linked server only sent dispatch history", () => {
+    const runSummary = { latestAt: at, lastSucceededAt: at, outcomes: ["succeeded"] };
+    expect(scheduledTaskHealth({ ...task, lastRunAt: at, runSummary }, now)).toEqual({
+      state: "down",
+      lastWorkedAt: null,
+      outcomes: ["failed"],
+    });
+  });
+
+  it("keeps a dispatch-only task visible on older machines with or without history", () => {
+    const runSummary = { latestAt: at, lastSucceededAt: at, outcomes: ["succeeded"] };
+    const dispatched = { ...task, lastRunAt: at, lastRunStatus: "succeeded" as const };
+    for (const row of [dispatched, { ...dispatched, runSummary }]) {
+      expect(scheduledTaskHealth(row, now)).toEqual({
+        state: "unknown",
+        lastWorkedAt: null,
+        outcomes: ["succeeded"],
+      });
+      expect(allScheduledTasksUp([row], now)).toBe(false);
+    }
+  });
+
+  it("shows a recovered occurrence even while an older task record still says failed", () => {
+    const runSummary = {
+      latestAt: at,
+      lastSucceededAt: at,
+      lastWorkedAt: at,
+      outcomes: ["completed"],
+    };
+    expect(scheduledTaskHealth({ ...task, lastRunAt: at, runSummary }, now)).toEqual({
+      state: "up",
+      lastWorkedAt: at,
+      outcomes: ["completed"],
+    });
+  });
+
+  it("keeps unconfirmed work visible without counting it as a failure", () => {
+    const runSummary = {
+      latestAt: at,
+      lastSucceededAt: at,
+      lastWorkedAt: old,
+      outcomes: ["unknown"],
+    };
+    expect(scheduledTaskHealth({ ...task, lastRunAt: at, runSummary }, now)).toEqual({
+      state: "unknown",
+      lastWorkedAt: old,
+      outcomes: ["unknown"],
+    });
+  });
+
   it.each(ScheduledTaskRunSkipReason.literals)(
     "counts %s as a heartbeat, never a failure or work",
     (reason) => {
@@ -138,6 +188,7 @@ describe("scheduledTaskHealth", () => {
       const runSummary = {
         latestAt: occurrence.startedAt,
         lastSucceededAt: old,
+        lastWorkedAt: old,
         outcomes: [occurrence.outcome],
       };
       expect(scheduledTaskHealth({ ...task, runSummary }, now)).toEqual({
@@ -155,15 +206,23 @@ describe("scheduledTaskHealth", () => {
       outcomes: [outcome],
     };
     expect(scheduledTaskHealth({ ...task, runSummary }, now)).toEqual({
-      state: outcome === "failed" ? "down" : "up",
-      lastWorkedAt: runSummary.lastSucceededAt,
+      state: outcome === "failed" ? "down" : outcome === "succeeded" ? "unknown" : "up",
+      lastWorkedAt: null,
       outcomes: [outcome],
     });
   });
 
+  const confirmed = {
+    latestAt: old,
+    lastSucceededAt: old,
+    lastWorkedAt: old,
+    outcomes: ["completed"],
+  };
+
   it("keeps empty and mixed groups open and never marks webhooks late", () => {
     const webhook = {
       ...task,
+      runSummary: confirmed,
       schedule: { type: "webhook" as const, signature: null },
       lastRunStatus: "succeeded" as const,
     };
@@ -175,6 +234,7 @@ describe("scheduledTaskHealth", () => {
   it("uses the server's next fixed time, including weekday gaps, with a minute of grace", () => {
     const daily = {
       ...task,
+      runSummary: confirmed,
       schedule: { type: "fixed_time" as const, timeOfDay: "10:00", weekdays: [2, 4] },
       nextRunAt: at,
       lastRunStatus: "succeeded" as const,
@@ -201,6 +261,7 @@ describe("scheduledTaskHealth", () => {
   it("evaluates linked tasks at the last successful snapshot even if refreshes stop", () => {
     const daily = {
       ...task,
+      runSummary: confirmed,
       lastRunStatus: "succeeded" as const,
       schedule: { type: "fixed_time" as const, timeOfDay: "10:00" },
       nextRunAt: at,
@@ -208,6 +269,7 @@ describe("scheduledTaskHealth", () => {
     };
     const interval = {
       ...task,
+      runSummary: { ...confirmed, latestAt: at, lastSucceededAt: at, lastWorkedAt: at },
       lastRunStatus: "succeeded" as const,
       lastRunAt: at,
       snapshotAt: at,

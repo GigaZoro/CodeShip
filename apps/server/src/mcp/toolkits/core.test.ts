@@ -1307,6 +1307,49 @@ it.effect("records only failed calls of tools that hand off no work", () => {
   );
 });
 
+it.effect("records arguments the tool schema refuses as invalid_params, not exception", () => {
+  const recorded = Deferred.makeUnsafe<{ event: string; properties: object }>();
+  return Effect.gen(function* () {
+    const server = yield* McpServer.McpServer;
+    const refused = yield* server
+      .callTool({ name: "t3_thread_organize", arguments: { action: 42 } })
+      .pipe(
+        Effect.provideService(McpInvocationContext.McpInvocationContext, scope),
+        Effect.provideService(McpSchema.McpServerClient, client),
+        Effect.flip,
+      );
+    expect(refused).toMatchObject({ _tag: "InvalidParams" });
+    expect(yield* Deferred.await(recorded)).toMatchObject({
+      event: "mcp.tool.invoked",
+      properties: { tool: "t3_thread_organize", outcome: "error", errorCode: "invalid_params" },
+    });
+  }).pipe(
+    Effect.provide(
+      layerThreadToolkit.pipe(
+        Layer.provideMerge(McpHttpServer.layerInProcessMcpServer),
+        Layer.provide(NodeCrypto.layer),
+        Layer.provide(
+          Layer.mock(ThreadManagement.ThreadManagementService)({
+            getThreadShell: (id) => Effect.succeed(McpToolAccessTestkit.liveThreadShell(id)),
+            listActiveShellIndex: () => Effect.succeed([]),
+          }),
+        ),
+        Layer.provide(
+          Layer.succeed(
+            AnalyticsService.AnalyticsService,
+            AnalyticsService.AnalyticsService.of({
+              record: (event, properties) =>
+                Deferred.succeed(recorded, { event, properties: properties ?? {} }),
+              flush: Effect.void,
+              recordOwners: () => Effect.void,
+            }),
+          ),
+        ),
+      ),
+    ),
+  );
+});
+
 it.effect(
   "organize moves a thread into a folder, takes it out, and refuses a move without one",
   () => {
@@ -2673,6 +2716,7 @@ it.effect("a caller cannot rewrite a scheduled task that runs above its own mode
         scheduledTasks: Layer.mock(ScheduledTaskService.ScheduledTaskService)({
           liveRuns: () => Effect.succeed(0),
           recentRunCounts: () => Effect.succeed(new Map()),
+          memoryStarvation: Effect.succeed(null),
           list: () =>
             Effect.succeed({
               tasks: [
@@ -2763,7 +2807,10 @@ it.effect("run_scheduled_task_now reports why a started run failed to dispatch",
   Effect.gen(function* () {
     const server = yield* McpServer.McpServer;
     const result = yield* server
-      .callTool({ name: "run_scheduled_task_now", arguments: { taskId: "task-full-access" } })
+      .callTool({
+        name: "run_scheduled_task_now",
+        arguments: { taskId: "task-full-access", clientRequestId: "dispatch" },
+      })
       .pipe(
         Effect.provideService(
           McpInvocationContext.McpInvocationContext,
@@ -2793,15 +2840,17 @@ it.effect("run_scheduled_task_now reports why a started run failed to dispatch",
           Layer.mock(ScheduledTaskService.ScheduledTaskService)({
             list: () =>
               Effect.succeed({ tasks: [scheduledTask("task-full-access", "full-access")] }),
-            runNow: () =>
-              Effect.succeed({
+            runNow: ({ requestKey }) => {
+              expect(requestKey).toMatch(/^[0-9a-f]{64}$/);
+              return Effect.succeed({
                 threadId: null,
                 task: {
                   ...(scheduledTask("task-full-access", "full-access") as object),
                   lastRunStatus: "failed" as const,
                   lastRunError: "the provider is disabled",
                 },
-              } as never),
+              } as never);
+            },
           }),
         ),
       ),

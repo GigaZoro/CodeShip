@@ -1,11 +1,13 @@
 import { RegistryContext, useAtomValue } from "@effect/atom-react";
 import type { EnvironmentProject } from "@t3tools/client-runtime/state/shell";
+import { minuteTick } from "@t3tools/client-runtime/clock";
 import { EnvironmentRegistry } from "@t3tools/client-runtime/connection";
 import { createEnvironmentSubscriptionAtomFamily } from "@t3tools/client-runtime/state/runtime";
 import {
   AuthFilesystemReadScope,
   DEFAULT_SERVER_SETTINGS,
   EnvironmentId,
+  type ModelSelection,
   ProjectId,
   type VcsListRefsResult,
 } from "@t3tools/contracts";
@@ -36,6 +38,9 @@ const mocks = vi.hoisted(() => ({
   serverConfig: vi.fn(),
   openScratch: vi.fn(),
   prepareTriage: vi.fn(),
+  selectionNow: vi.fn(),
+  // Stands in for the usage math at a given time; undefined keeps the real resolution.
+  selectionAt: vi.fn<(now: number) => ModelSelection | undefined>(),
 }));
 vi.mock("../../state/atom-registry", () => ({
   appAtomRegistry: {
@@ -110,7 +115,21 @@ vi.mock("../../state/workspace", () => ({
   useWorkspaceEnvironments: () => [],
 }));
 vi.mock("../../state/shell", () => ({ useEnvironmentShellReadiness: () => ({}) }));
-vi.mock("../../lib/clock", () => ({ useNowMinuteMs: () => 0 }));
+vi.mock("@t3tools/shared/usageLimits", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("@t3tools/shared/usageLimits")>();
+  return {
+    ...actual,
+    resolveNewThreadModelSelection: (
+      input: Parameters<typeof actual.resolveNewThreadModelSelection>[0],
+    ) => {
+      mocks.selectionNow(input.now);
+      const selection = mocks.selectionAt(input.now);
+      return selection
+        ? { selection, fallback: null }
+        : actual.resolveNewThreadModelSelection(input);
+    },
+  };
+});
 
 import { NewTaskFlowProvider, useNewTaskFlow } from "./new-task-flow-provider";
 
@@ -133,6 +152,7 @@ function setup() {
   (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
   vi.useFakeTimers();
   vi.clearAllMocks();
+  mocks.selectionAt.mockReset();
   const registry = AtomRegistry.make();
   mocks.registry.mockReturnValue(registry);
   const projects = [project("one", "a"), project("one", "b"), project("two", "b")];
@@ -287,6 +307,88 @@ it("keeps the draft on a project the screen picks as it mounts", async () => {
     environmentId: "two",
     projectId: "b",
   });
+});
+
+it("runs the minute clock only while a draft is open", async () => {
+  using screen = setup();
+  let minuteSubscribers = 0;
+  const subscribe = minuteTick.subscribe;
+  using _minuteTick = vi.spyOn(minuteTick, "subscribe").mockImplementation((listener) => {
+    minuteSubscribers += 1;
+    const release = subscribe(listener);
+    return () => {
+      minuteSubscribers -= 1;
+      release();
+    };
+  });
+  vi.setSystemTime(Date.UTC(2026, 11, 16, 9, 0, 30));
+  await screen.render(false);
+  expect(minuteSubscribers).toBe(0);
+  const closedRenders = mocks.selectionNow.mock.calls.length;
+  await act(async () => vi.advanceTimersByTime(5 * 60_000));
+  expect(mocks.selectionNow).toHaveBeenCalledTimes(closedRenders);
+
+  await screen.render(true);
+  expect(minuteSubscribers).toBe(1);
+  expect(mocks.selectionNow).toHaveBeenLastCalledWith(Date.UTC(2026, 11, 16, 9, 5));
+  await act(async () => vi.advanceTimersByTime(60_000));
+  expect(mocks.selectionNow).toHaveBeenLastCalledWith(Date.UTC(2026, 11, 16, 9, 6));
+
+  await screen.render(false);
+  expect(minuteSubscribers).toBe(0);
+  const reclosedRenders = mocks.selectionNow.mock.calls.length;
+  await act(async () => vi.advanceTimersByTime(5 * 60_000));
+  expect(mocks.selectionNow).toHaveBeenCalledTimes(reclosedRenders);
+});
+
+it("resolves a send's model on the current minute after the draft's clock stopped", async () => {
+  using screen = setup();
+  vi.setSystemTime(Date.UTC(2026, 11, 16, 9, 0, 30));
+  await screen.render(true);
+  await screen.render(false);
+  await act(async () => vi.advanceTimersByTime(10 * 60_000));
+
+  screen.current.readSendModelSelection();
+  expect(mocks.selectionNow).toHaveBeenLastCalledWith(Date.UTC(2026, 11, 16, 9, 10));
+});
+
+it("sends the model the composer shows when a usage reset falls mid-minute", async () => {
+  using screen = setup();
+  const fallback = { instanceId: "claude", model: "fallback-model" } as ModelSelection;
+  const renewed = { instanceId: "codex", model: "default-model" } as ModelSelection;
+  const resetAt = Date.UTC(2026, 11, 16, 9, 0, 30);
+  mocks.selectionAt.mockImplementation((now) => (now < resetAt ? fallback : renewed));
+  vi.setSystemTime(Date.UTC(2026, 11, 16, 9, 0, 10));
+  await screen.render(true);
+  expect(screen.current.selectedModel).toBe(fallback);
+
+  await act(async () => vi.advanceTimersByTime(21_000));
+  expect(screen.current.readSendModelSelection()).toBe(screen.current.selectedModel);
+
+  await act(async () => vi.advanceTimersByTime(29_000));
+  expect(screen.current.selectedModel).toBe(renewed);
+  expect(screen.current.readSendModelSelection()).toBe(renewed);
+});
+
+it("queues the model the send validated, even when a reset falls in between", async () => {
+  using screen = setup();
+  await screen.render(true);
+  await act(async () => screen.current.setPrompt("Ship it"));
+  const validated = { instanceId: "claude", model: "validated-model" } as ModelSelection;
+  const resolutions = mocks.selectionNow.mock.calls.length;
+
+  const message = screen.current.buildPendingTaskMessage(
+    {
+      commandId: "command-1",
+      messageId: "message-1",
+      threadId: "thread-1",
+      createdAt: "2026-12-16T09:00:00.000Z",
+    },
+    { modelSelection: validated },
+  );
+
+  expect(message?.modelSelection).toBe(validated);
+  expect(mocks.selectionNow).toHaveBeenCalledTimes(resolutions);
 });
 
 it("owns a status stream only while the draft is active, retaining draft choices on reopen", async () => {

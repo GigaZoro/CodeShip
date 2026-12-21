@@ -7,9 +7,11 @@ import type { DelegatedTaskRole } from "@t3tools/contracts/delegatedTaskRole";
 import type { ReviewCarryDecision } from "./reviewCarryForward.ts";
 import type { ModelSelection } from "@t3tools/contracts/modelSelection";
 import {
+  DELEGATED_REBASE_REVIEW_ROUND,
   DELEGATED_REVIEW_ROUND_LIMIT,
   type OrchestrationV2DelegatedReviewRequest,
   type OrchestrationV2SubagentReview,
+  type OrchestrationV2UnrecordedReview,
 } from "@t3tools/contracts/orchestrationV2";
 import {
   OrchestratorMcpFailure,
@@ -27,6 +29,15 @@ import {
 } from "@t3tools/shared/model";
 import { ACP_SESSION_MODE_OPTION_ID } from "@t3tools/provider-acp/server/sessionConfig";
 import * as Effect from "effect/Effect";
+// @effect-diagnostics-next-line nodeBuiltinImport:off -- delegateTaskInputProblem stays pure so the mcp-tool-use eval runs T3's own check; the server's Path service is node:path.
+import * as NodePath from "node:path";
+
+import {
+  type RebaseReviewRefusal,
+  reviewRetryHint,
+  reviewVerdictSchema,
+} from "../orchestration-v2/reviewRecord.ts";
+import { outputRequestProblem } from "../orchestration-v2/runOutput.ts";
 
 /** How much a runtime mode allows, narrowest first. */
 export function runtimeModeRank(mode: RuntimeMode): number {
@@ -298,6 +309,59 @@ export function taskPrompt(input: OrchestratorMcpDelegateTaskInput): string {
     : `Act as the ${input.role} sub-agent for this task.\n\n${input.task}`;
 }
 
+/**
+ * Why T3 refuses a delegate_task from its input alone, before it reads any task, or null when it
+ * does not. `remote` says the task targets a linked environment.
+ */
+export function delegateTaskInputProblem(
+  input: OrchestratorMcpDelegateTaskInput,
+  remote: boolean,
+): string | null {
+  const { reviewTarget, worktreeCommit } = input;
+  if (worktreeCommit !== undefined && input.isolation !== "worktree")
+    return 'worktreeCommit requires isolation "worktree".';
+  if (worktreeCommit !== undefined && reviewTarget !== undefined)
+    return "Pass either worktreeCommit or reviewTarget.";
+  if (reviewTarget !== undefined) {
+    if (!NodePath.isAbsolute(reviewTarget.path))
+      return "reviewTarget.path must be an absolute checkout path.";
+    if (remote || typeof input.isolation === "object")
+      return "reviewTarget requires a review on this machine with shared or worktree isolation.";
+    const outputProblem = outputRequestProblem(reviewVerdictSchema(reviewTarget), {
+      text: input.task,
+    });
+    if (outputProblem !== null) return outputProblem;
+  }
+  return input.auto === true && namesProvider(input.target)
+    ? "Pass auto:true or a target provider or model, not both."
+    : null;
+}
+
+/** The refusal of a retry whose worktree commit or destination differs from its accepted task's. */
+export const WORKTREE_TARGET_REUSED_MESSAGE =
+  "This clientRequestId was accepted with a different worktree commit or destination. Use a new clientRequestId.";
+
+/** The refusal of a retry that asks for assignment isolation on a task accepted in another environment. */
+export const REMOTE_ASSIGNMENT_ISOLATION_REUSED_MESSAGE =
+  "This clientRequestId was accepted as a task in another environment, where assignment isolation does not run. Use a new clientRequestId.";
+
+/** The refusal of a retry whose assignment isolation differs from its accepted local task's. */
+export const ASSIGNMENT_ISOLATION_REUSED_MESSAGE =
+  "This clientRequestId was accepted with different isolation. Use a new clientRequestId for a different task.";
+
+/** The refusal of a target whose driverKind is not the driver of the instance it names. */
+export const driverMismatchMessage = (instanceId: string, driver: string, requested: string) =>
+  `Provider instance ${instanceId} uses driver ${driver}, not ${requested}.`;
+
+/** Whether a delegate_task target picks its provider or model rather than leaving that to Auto. */
+export function namesProvider(target: OrchestratorMcpDelegateTaskInput["target"]): boolean {
+  return (
+    target?.model !== undefined ||
+    target?.driverKind !== undefined ||
+    target?.providerInstanceId !== undefined
+  );
+}
+
 /** What a task asks of its parent's review count: a review task counts, others must not ask. */
 export function reviewRequest(
   input: OrchestratorMcpDelegateTaskInput,
@@ -318,20 +382,41 @@ export function reviewRequest(
       );
 }
 
-/** The refusal of a review round past the limit, quoting the review rule it enforces. */
-export function reviewRoundLimitFailure(refused: {
-  readonly part: number;
-  readonly rounds: number;
-}): OrchestratorMcpFailure {
+const NEW_REVIEW_PART_RETRY =
+  "If the change was re-planned or split since its last review, retry in this turn, before you reply: call `delegate_task` again with `newReviewPart`, one line saying how. That review starts round 1 of a new part.";
+
+/** The refusal of a review past its part's regular rounds, quoting the review rule it enforces. */
+export function reviewRoundLimitFailure(
+  refused: {
+    readonly part: number;
+    readonly rounds: number;
+    readonly rebaseRefusal: RebaseReviewRefusal;
+    readonly approvedHead?: string | undefined;
+  },
+  /** What the delegate tool's git check found wrong with the review as a rebase review. */
+  rebaseProblem?: string,
+): OrchestratorMcpFailure {
   const part = refused.part === 1 ? "this change" : `part ${refused.part} of this change`;
-  return new OrchestratorMcpFailure({
-    code: "review_round_limit",
-    message: [
-      `Review round ${refused.rounds + 1} refused: this chat already ran ${refused.rounds} review rounds of ${part}.`,
-      `Review rule 8 (~/.agents/rules/review.md): "When round 3 still finds a Critical or Major finding, the approach is wrong: stop, start no round 4, re-plan or split the change, and report why."`,
-      "Once the change is re-planned or split, call again with `newReviewPart`: one line saying how. That review starts round 1 of a new part.",
-    ].join("\n"),
-  });
+  const approved = refused.approvedHead ?? "a commit";
+  const message =
+    refused.rebaseRefusal === "unverified"
+      ? [
+          `Review round ${DELEGATED_REBASE_REVIEW_ROUND} refused: round ${DELEGATED_REVIEW_ROUND_LIMIT} of ${part} approved ${approved}, so the one review left is of that change rebased onto a later base, and this review is not one${rebaseProblem === undefined ? "." : `: ${rebaseProblem}`}`,
+          'Start it in this environment on the rebased commit, pinned with `worktreeCommit`, `reviewTarget` or isolation "worktree", so the server can check the rebase in git.',
+          NEW_REVIEW_PART_RETRY,
+        ]
+      : refused.rebaseRefusal === "used"
+        ? [
+            `Review refused: this chat already started the one rebase review of ${part} after round ${DELEGATED_REVIEW_ROUND_LIMIT} approved ${approved}.`,
+            NEW_REVIEW_PART_RETRY,
+            'If not, review rule 8 (~/.agents/rules/review.md) applies: "A second rebase review in that slot and a fourth fix round are refused."',
+          ]
+        : [
+            `Review round ${refused.rounds + 1} refused: this chat already ran ${refused.rounds} review rounds of ${part}. Only one rebase review may follow, after round ${DELEGATED_REVIEW_ROUND_LIMIT} approved one commit: every review of that round finished, and each verdict a pinned reviewer recorded approves that commit.`,
+            NEW_REVIEW_PART_RETRY,
+            'If not, review rule 8 (~/.agents/rules/review.md) applies: "When round 3 still finds a Critical or Major finding, stop the fix loop, re-plan or split the change, and report why."',
+          ];
+  return new OrchestratorMcpFailure({ code: "review_round_limit", message: message.join("\n") });
 }
 
 /** How a result reports a review task's round in its parent thread. */
@@ -340,11 +425,27 @@ export function reviewRoundText(
 ): string | undefined {
   if (review === undefined) return undefined;
   const part = review.part === 1 ? "" : ` (part ${review.part})`;
-  const last =
+  if (review.round === DELEGATED_REBASE_REVIEW_ROUND) {
+    return `Rebase review in this chat${part}: the one review after round ${DELEGATED_REVIEW_ROUND_LIMIT} approved the change. If it finds a blocking defect, re-plan or split the change instead of starting another.`;
+  }
+  const next =
     review.round < DELEGATED_REVIEW_ROUND_LIMIT
-      ? ""
+      ? " A next round is a new `delegate_task`; its reviewer does not see this round, so restate the findings in its task."
       : " The last one: if it still finds a blocking defect, re-plan or split the change instead of starting another.";
-  return `Review round ${review.round} of ${DELEGATED_REVIEW_ROUND_LIMIT} in this chat${part}.${last}`;
+  return `Review round ${review.round} of ${DELEGATED_REVIEW_ROUND_LIMIT} in this chat${part}.${next}`;
+}
+
+/** What a review task's results say about its round: an unrecorded verdict says how to retry. */
+export function reviewRoundFields(
+  review: OrchestrationV2SubagentReview | undefined,
+  unrecorded: OrchestrationV2UnrecordedReview | undefined,
+  head: string | undefined,
+) {
+  const round = reviewRoundText(review);
+  if (!round) return {};
+  return unrecorded && head
+    ? { reviewUnrecorded: unrecorded, reviewRound: `${round} ${reviewRetryHint(unrecorded, head)}` }
+    : { reviewRound: round };
 }
 
 /** Efforts a role may run at, best first; the first one the model offers wins. */
@@ -431,7 +532,7 @@ export function reviewRecordNote(subject: {
           ? `${pinned} This is the requested HEAD of ${markdownCodeSpan(subject.path)}. Review the committed tree in your own checkout.`
           : `Review the full committed change at ${subject.head}${branch} in checkout ${markdownCodeSpan(subject.path)}. Use that checkout explicitly and read the commit by ID.`) +
         ' Verify the commit you reviewed and include its full ID as "head" in your submission.';
-  return `\n\n[T3 review record] ${checkout} Report your findings in your final message and submit the verdict with \`t3_submit_output\`: one written only in the report records nothing. Only a review finished in this first turn is recorded, so wait for your commands and subagents inside it: nothing is recorded once you are woken or resumed, get another message or have a question answered. Submit \`blocked\` if you were asked to review a different commit or could not review all of this change.`;
+  return `\n\n[T3 review record] ${checkout} Submit the verdict with \`t3_submit_output\` before your first turn ends. Report your findings in your final message. Only the first uninterrupted turn counts. Avoid commands or subagents that need a later wake. A restart, extra message or answered question requires a fresh review. Submit \`blocked\` if you were asked to review a different commit or could not review all of this change.`;
 }
 
 /** Whether a stored task prompt is this request's: a review's may also hold the server's notes. */

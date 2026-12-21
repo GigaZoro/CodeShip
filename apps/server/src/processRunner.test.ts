@@ -30,6 +30,8 @@ type ChildProcessCommand = {
   readonly args: ReadonlyArray<string>;
   readonly options: {
     readonly shell?: boolean | string;
+    readonly env?: NodeJS.ProcessEnv;
+    readonly extendEnv?: boolean;
   };
 };
 
@@ -110,7 +112,8 @@ describe("runProcess", () => {
   it.effect("resolves and escapes Windows command shims before spawning", () => {
     const spawner = makeSpawner((command) =>
       Effect.sync(() => {
-        expect(command.command).toBe(
+        expect(command.command).toBe(String.raw`C:\Windows\System32\cmd.exe`);
+        expect(command.options.env?.T3CODE_BATCH).toBe(
           [
             '^"C:\\Users\\tester\\AppData\\Roaming\\npm\\az.cmd^"',
             '^"repos^"',
@@ -120,8 +123,10 @@ describe("runProcess", () => {
             '^"feature^ ^&^ release^"',
           ].join(" "),
         );
-        expect(command.args).toEqual([]);
-        expect(command.options.shell).toBe(true);
+        expect(command.args).toContain("%T3CODE_BATCH%");
+        expect(command.options.shell).toBe(false);
+        expect(command.options.extendEnv).toBe(true);
+        expect(command.options.env?.AZURE_CONFIG_DIR).toBe("C:\\Users\\tester\\.azure");
         return makeHandle({ stdout: "[]" });
       }),
     );

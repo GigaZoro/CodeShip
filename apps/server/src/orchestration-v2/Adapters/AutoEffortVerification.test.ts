@@ -37,6 +37,7 @@ import type * as EffectAcpSchema from "effect-acp/compat";
 import * as EffectAcpErrors from "effect-acp/errors";
 
 import { verifyClaudeModelSelection } from "../../claudeModelOptions.ts";
+import { BUNDLED_CLAUDE_MODEL_CATALOG } from "../../provider/ClaudeModelCatalog.ts";
 import {
   CODEX_KNOWN_REASONING_EFFORTS,
   mapCodexModelCapabilities,
@@ -830,27 +831,36 @@ describe("AB#7416 pre-send model and effort verification", () => {
   it.effect("Claude Opus verifies exact effort and rejects unsupported named effort pre-send", () =>
     Effect.gen(function* () {
       const claudeId = ProviderInstanceId.make("claude_1");
-      const ok = yield* verifyClaudeModelSelection({
-        instanceId: claudeId,
-        model: "claude-opus-5-5",
-        options: [{ id: "effort", value: "max" }],
-      });
+      const ok = yield* verifyClaudeModelSelection(
+        {
+          instanceId: claudeId,
+          model: "claude-opus-5-5",
+          options: [{ id: "effort", value: "max" }],
+        },
+        BUNDLED_CLAUDE_MODEL_CATALOG,
+      );
       assert.equal(ok.effort, "max");
 
       // Effort-free selection remains eligible
-      const noEffort = yield* verifyClaudeModelSelection({
-        instanceId: claudeId,
-        model: "claude-opus-5-5",
-      });
+      const noEffort = yield* verifyClaudeModelSelection(
+        {
+          instanceId: claudeId,
+          model: "claude-opus-5-5",
+        },
+        BUNDLED_CLAUDE_MODEL_CATALOG,
+      );
       assert.isDefined(noEffort.apiModelId);
 
       // Unsupported named effort fails pre-send instead of silently downgrading to default
       const unsupportedExit = yield* Effect.exit(
-        verifyClaudeModelSelection({
-          instanceId: claudeId,
-          model: "claude-opus-5-5",
-          options: [{ id: "effort", value: "unsupported-level" }],
-        }),
+        verifyClaudeModelSelection(
+          {
+            instanceId: claudeId,
+            model: "claude-opus-5-5",
+            options: [{ id: "effort", value: "unsupported-level" }],
+          },
+          BUNDLED_CLAUDE_MODEL_CATALOG,
+        ),
       );
       if (!Exit.isFailure(unsupportedExit)) {
         throw new Error("expected unsupportedExit failure");
@@ -865,11 +875,14 @@ describe("AB#7416 pre-send model and effort verification", () => {
         false,
       );
       const unknown = yield* Effect.exit(
-        verifyClaudeModelSelection({
-          instanceId: claudeId,
-          model: "unlisted-test-model",
-          options: [{ id: "effort", value: "unsupported-level" }],
-        }),
+        verifyClaudeModelSelection(
+          {
+            instanceId: claudeId,
+            model: "unlisted-test-model",
+            options: [{ id: "effort", value: "unsupported-level" }],
+          },
+          BUNDLED_CLAUDE_MODEL_CATALOG,
+        ),
       );
       if (!Exit.isFailure(unknown))
         throw new Error("expected invalid effort on an uncatalogued model to fail");
@@ -1040,6 +1053,31 @@ describe("AB#7416 pre-send model and effort verification", () => {
             discoveredModels,
           ),
         );
+      }),
+  );
+
+  it.effect(
+    "Codex Astra keeps its catalog-advertised persistent effort while the live catalog is unavailable",
+    () =>
+      Effect.gen(function* () {
+        // A failed Codex probe leaves only settings models without capabilities, so verification
+        // falls back to the static effort set. Saved persistent selections must not fail there.
+        const selection = {
+          instanceId: ProviderInstanceId.make("codex_1"),
+          model: "gpt-6.3-astra",
+          options: [{ id: "reasoningEffort", value: "persistent" }],
+        } as const;
+        const probeFailureModels: ReadonlyArray<ServerProviderModel> = [
+          { slug: "gpt-6.3-astra", name: "gpt-6.3-astra", isCustom: true, capabilities: null },
+        ];
+        assert.equal(yield* verifyCodexModelSelection(selection), "persistent");
+        assert.equal(yield* verifyCodexModelSelection(selection, probeFailureModels), "persistent");
+        const bogus = yield* verifyCodexModelSelection(
+          { ...selection, options: [{ id: "reasoningEffort", value: "turbo-bogus" }] },
+          probeFailureModels,
+        ).pipe(Effect.flip);
+        assert.instanceOf(bogus, ProviderOptionSelectionError);
+        assert.isUndefined(bogus.catalogAdvertised);
       }),
   );
 

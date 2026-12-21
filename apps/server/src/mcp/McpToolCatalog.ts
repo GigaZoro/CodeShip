@@ -1,4 +1,5 @@
 import type { ThreadId } from "@t3tools/contracts/baseSchemas";
+import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
 import * as Context from "effect/Context";
 import * as Digest from "effect/crypto/Digest";
 import * as Effect from "effect/Effect";
@@ -89,7 +90,7 @@ const make = Effect.gen(function* () {
       FROM mcp_thread_tool_catalogs AS pin
       JOIN mcp_tool_catalog_revisions AS revision ON revision.id = pin.revision_id
       WHERE pin.thread_id = ${scope.thread.threadId} AND pin.profile = ${listingProfile(scope)}
-    `;
+    `.pipe(NodeSqliteClient.readOnly);
     if (pin === undefined) return undefined;
     const pinned: PinnedCatalog = {
       tools: yield* decodeCatalog(pin.catalog),
@@ -128,7 +129,7 @@ const make = Effect.gen(function* () {
   const loaded = Effect.fn("McpToolCatalog.loaded")(function* (threadId: ThreadId) {
     const rows = yield* sql<{ readonly name: string }>`
       SELECT name FROM mcp_thread_deferred_tools WHERE thread_id = ${threadId}
-    `;
+    `.pipe(NodeSqliteClient.readOnly);
     return new Set(rows.map((row) => row.name));
   });
   const load = Effect.fn("McpToolCatalog.load")(function* (

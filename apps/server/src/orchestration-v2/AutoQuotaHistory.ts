@@ -1,6 +1,8 @@
+import type { RunAttemptId } from "@t3tools/contracts/baseSchemas";
 import type { DelegatedTaskRole } from "@t3tools/contracts/delegatedTaskRole";
 import type { ModelSelection } from "@t3tools/contracts/modelSelection";
 import type { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
+import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
 import * as Arr from "effect/Array";
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
@@ -70,10 +72,17 @@ export const readQuotaSamples = Effect.fn("AutoQuotaHistory.readQuotaSamples")(f
   const sql = yield* SqlClient.SqlClient;
   return yield* sql<StoredMeter>`SELECT entitlement, meter, observed_ms, reset_ms, percent_used
     FROM auto_quota_samples WHERE ${sql.in("entitlement", keys)} AND observed_ms >= ${sinceMs}
-    ORDER BY entitlement, meter, observed_ms`;
+    ORDER BY entitlement, meter, observed_ms`.pipe(
+    NodeSqliteClient.readOnly,
+    NodeSqliteClient.inBackground,
+  );
 });
 
 interface QuotaRunRow {
+  readonly attempt_id: RunAttemptId | null;
+  readonly manual_binding: string | null;
+  readonly binding: string | null;
+  readonly deleted_at: string | null;
   readonly run_id: string;
   readonly account: ProviderInstanceId;
   readonly requested: string;
@@ -98,6 +107,13 @@ export const readQuotaRuns = Effect.fn("AutoQuotaHistory.readQuotaRuns")(functio
   const sql = yield* SqlClient.SqlClient;
   return yield* sql<QuotaRunRow>`SELECT r.run_id, r.provider_instance_id AS account,
     r.requested_at AS requested, r.completed_at AS completed, r.status,
+    t.deleted_at, a.attempt_id,
+    CASE WHEN a.provider_instance_id = r.provider_instance_id AND a.thread_id = r.thread_id
+      AND json_extract(a.payload_json, '$.quotaCalibrationBinding') IS NOT NULL
+      THEN CASE WHEN ${attributableNativeTurn(sql, "calibration")}
+        THEN json_extract(a.payload_json, '$.quotaCalibrationBinding') END
+    END AS manual_binding,
+    json_extract(r.payload_json, '$.autoRoute.accountBinding') AS binding,
     json_extract(r.payload_json, '$.modelSelection') AS selection,
     json_extract(r.payload_json, '$.autoRoute.entitlement') AS owner,
     json_extract(r.payload_json, '$.autoRoute.driver') AS driver,
@@ -118,11 +134,18 @@ export const readQuotaRuns = Effect.fn("AutoQuotaHistory.readQuotaRuns")(functio
     LEFT JOIN orchestration_v2_projection_provider_turns p ON p.run_attempt_id = a.attempt_id
     WHERE r.provider_instance_id IN ${sql.in(aliases)} AND
       (r.completed_at IS NULL OR r.completed_at >= ${since})
-    ORDER BY r.requested_at, r.run_id, p.provider_turn_id`;
+    ORDER BY r.requested_at, r.run_id, p.provider_turn_id`.pipe(
+    NodeSqliteClient.readOnly,
+    NodeSqliteClient.inBackground,
+  );
 });
 
 // Weak turn IDs can be allocated before sending a prompt. Require native output or metering.
-export const attributableNativeTurn = (sql: SqlClient.SqlClient) => sql`
+// Only the offline report can afford to look for assistant output on unmetered weak turns.
+export const attributableNativeTurn = (
+  sql: SqlClient.SqlClient,
+  purpose: "calibration" | "report" = "report",
+) => sql`
   p.thread_id = a.thread_id AND p.provider_thread_id = a.provider_thread_id
   AND p.node_id = a.root_node_id AND p.started_at IS NOT NULL
   AND p.status <> 'pending' AND json_extract(p.payload_json, '$.nativeWakeStarted') IS NOT 0
@@ -132,58 +155,16 @@ export const attributableNativeTurn = (sql: SqlClient.SqlClient) => sql`
     json_extract(p.payload_json, '$.nativeTurnRef.strength') = 'strong'
     OR json_extract(p.payload_json, '$.turnTokenUsage.inputTokens') > 0
     OR json_extract(p.payload_json, '$.turnTokenUsage.outputTokens') > 0
-    OR EXISTS (
+    OR ${
+      purpose === "report"
+        ? sql`EXISTS (
       SELECT 1 FROM orchestration_v2_projection_turn_items i
       WHERE i.provider_turn_id = p.provider_turn_id AND i.thread_id = p.thread_id
         AND i.run_id = a.run_id AND i.provider_thread_id = p.provider_thread_id
         AND i.type = 'assistant_message'
         AND json_extract(i.payload_json, '$.nativeItemRef.driver') =
           json_extract(p.payload_json, '$.nativeTurnRef.driver')
-    )
+    )`
+        : sql`0`
+    }
   )`;
-
-export const readQuotaRotationStarts = Effect.fn("AutoQuotaHistory.readQuotaRotationStarts")(
-  function* (aliases: readonly ProviderInstanceId[], since: string, through: string) {
-    if (!aliases.length) return [];
-    const sql = yield* SqlClient.SqlClient;
-    const starts = yield* sql<{
-      readonly demand: string;
-      readonly account: ProviderInstanceId;
-      readonly driver: string;
-      readonly owner: string | null;
-      readonly started: string;
-    }>`
-      SELECT COALESCE(json_extract(r.payload_json, '$.demandId'),
-          json_array(r.thread_id, json_extract(r.payload_json, '$.userMessageId'), CASE
-            WHEN json_extract(r.payload_json, '$.userMessageId') IS NULL THEN r.run_id END)) AS demand,
-        a.provider_instance_id AS account,
-        json_extract(p.payload_json, '$.nativeTurnRef.driver') AS driver,
-        CASE WHEN a.attempt_id = json_extract(r.payload_json, '$.activeAttemptId')
-          AND a.provider_instance_id = json_extract(r.payload_json, '$.autoRoute.selection.instanceId')
-          THEN json_extract(r.payload_json, '$.autoRoute.entitlement') END AS owner,
-        p.started_at AS started
-      FROM orchestration_v2_projection_runs r
-      JOIN orchestration_v2_projection_run_attempts a ON a.run_id = r.run_id AND a.thread_id = r.thread_id
-      JOIN orchestration_v2_projection_provider_turns p ON p.run_attempt_id = a.attempt_id
-      WHERE r.provider_instance_id IN ${sql.in(aliases)}
-        AND (r.completed_at IS NULL OR r.completed_at >= ${since})
-        AND p.started_at >= ${since} AND p.started_at <= ${through}
-        AND (json_extract(r.payload_json, '$.demandId') IS NOT NULL OR (
-          json_extract(r.payload_json, '$.automaticContinuationOfRunId') IS NULL
-          AND json_extract(r.payload_json, '$.restartContinuationOfRunId') IS NULL))
-        AND ${attributableNativeTurn(sql)}
-      ORDER BY julianday(p.started_at), a.attempt_ordinal, r.run_id, p.provider_turn_id`;
-    return [...Map.groupBy(starts, (start) => start.demand).values()].flatMap(
-      ([first, ...later]) => {
-        if (!first) return [];
-        const at = Date.parse(first.started);
-        const ambiguous = later.some(
-          (start) =>
-            Date.parse(start.started) === at &&
-            (start.account !== first.account || start.driver !== first.driver),
-        );
-        return Number.isFinite(at) && !ambiguous ? [first] : [];
-      },
-    );
-  },
-);

@@ -147,6 +147,59 @@ describe("decideReviewCarry", () => {
       assert.equal(decision.kind, "full");
     }),
   );
+
+  it.effect("requires a full review when a dependency read fails or is truncated", () =>
+    Effect.gen(function* () {
+      const repo = reviewedThenRebased("src/a.ts", "export const a = 'renamed';\n");
+      const truncatedGit: ReviewGit = (args) =>
+        args[0] === "show" ? Effect.succeed(null) : repo.git(args);
+      const decision = yield* decideReviewCarry({
+        git: truncatedGit,
+        reviewed: repo.reviewed,
+        head: repo.head,
+        baseRef: "main",
+      });
+      assert.equal(decision.kind, "full");
+    }),
+  );
+
+  it.effect("requires a full review when a code file exceeds the comparison byte limit", () =>
+    Effect.gen(function* () {
+      const padding = `// ${"x".repeat(260 * 1024)}\n`;
+
+      const largeFeature = makeRepo();
+      largeFeature.run("checkout", "-q", "-b", "feature");
+      largeFeature.write(
+        "src/feature.ts",
+        `${padding}import { a } from "./a.ts";\nexport const f = a;\n`,
+      );
+      const reviewed = largeFeature.commit("large feature");
+      largeFeature.run("checkout", "-q", "main");
+      largeFeature.write("src/a.ts", "export const a = 'renamed';\n");
+      largeFeature.commit("main moves");
+      largeFeature.run("checkout", "-q", "feature");
+      largeFeature.run("rebase", "-q", "main");
+      const featureDecision = yield* decideReviewCarry({
+        git: largeFeature.git,
+        reviewed,
+        head: largeFeature.run("rev-parse", "HEAD"),
+        baseRef: "main",
+      });
+      assert.equal(featureDecision.kind, "full");
+
+      const largeMoved = reviewedThenRebased(
+        "src/user.ts",
+        `${padding}import { f } from "./feature.ts";\nexport const u = f;\n`,
+      );
+      const movedDecision = yield* decideReviewCarry({
+        git: largeMoved.git,
+        reviewed: largeMoved.reviewed,
+        head: largeMoved.head,
+        baseRef: "main",
+      });
+      assert.equal(movedDecision.kind, "full");
+    }),
+  );
 });
 
 describe("supersededReviews", () => {

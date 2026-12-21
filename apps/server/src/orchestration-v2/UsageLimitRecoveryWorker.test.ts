@@ -312,6 +312,7 @@ describe("limitFailoverCommand", () => {
 
   it("moves a started Auto thread to another provider when all accounts of its provider are limited, while keeping pinned threads on their provider", () => {
     const codexAccount = provider("codex", {
+      auth: { status: "authenticated", funding: "included" },
       driver: ProviderDriverKind.make("codex"),
       models: [
         {
@@ -368,9 +369,24 @@ describe("limitFailoverCommand", () => {
       options: [{ id: "reasoningEffort", value: "xhigh" }],
       quotaAwareAuto: true,
     });
-    // Same-provider plan account still comes before crossing providers.
+    // An unverified or metered sibling must never outrank an included destination.
+    for (const funding of [undefined, "metered"] as const) {
+      const unverified = provider("claude_first", {
+        auth: { status: "authenticated", ...(funding ? { funding } : {}) },
+      });
+      const moved = failover({
+        providers: [provider("claudeAgent"), unverified, codexAccount],
+        thread: { ...thread, modelSelection: { ...thread.modelSelection, quotaAwareAuto: true } },
+      });
+      assert.equal(moved?.modelSelection?.instanceId, codexAccount.instanceId);
+    }
+    // A verified same-provider plan still comes before crossing providers.
     const sameProviderPlan = failover({
-      providers: [provider("claudeAgent"), provider("claude_first"), codexAccount],
+      providers: [
+        provider("claudeAgent"),
+        provider("claude_first", { auth: { status: "authenticated", funding: "included" } }),
+        codexAccount,
+      ],
       thread: {
         ...thread,
         modelSelection: { ...thread.modelSelection, quotaAwareAuto: true },
@@ -381,6 +397,62 @@ describe("limitFailoverCommand", () => {
       ProviderInstanceId.make("claude_first"),
     );
     assert.isTrue(sameProviderPlan?.modelSelection?.quotaAwareAuto);
+  });
+
+  it.each([
+    [undefined, "claude-opus-5-5"],
+    [{ capabilityTier: "standard" }, "claude-sonnet-5-5"],
+    [{ capabilityTier: "standard", minTier: "deep" }, "claude-opus-5-5"],
+  ] as const)("moves a limited Auto thread that asked for %o to %s", (routingConstraints, slug) => {
+    const codexId = ProviderInstanceId.make("codex");
+    const move = failover({
+      providers: [
+        provider("codex", {
+          driver: ProviderDriverKind.make("codex"),
+          models: [model("gpt-6.3-astra", "GPT-6.3 Astra")],
+        }),
+        provider("claudeAgent", {
+          auth: { status: "authenticated", funding: "included" },
+          models: [
+            model("claude-opus-5-5", "Claude Opus 5.5"),
+            model("claude-sonnet-5-5", "Claude Sonnet 5.5"),
+          ],
+          usageLimits: {
+            checkedAt: "2026-10-29T11:59:00.000Z",
+            windows: [
+              { id: "weekly", kind: "weekly", label: "Weekly", usedPercent: 20, resetsAt: resetAt },
+            ],
+          },
+        }),
+      ],
+      thread: {
+        ...thread,
+        providerInstanceId: codexId,
+        latestRunProviderInstanceId: codexId,
+        modelSelection: { instanceId: codexId, model: "gpt-6.3-astra", quotaAwareAuto: true },
+        ...(routingConstraints && { routingConstraints }),
+      },
+    });
+    assert.equal(move?.modelSelection?.model, slug);
+  });
+
+  it("checks the next included sibling when the first cannot prove workspace funding", () => {
+    const candidates = [
+      provider("claudeAgent"),
+      provider("claude_first", {
+        auth: { status: "authenticated", fundingScope: "workspace", funding: "included" },
+      }),
+      provider("claude_second", { auth: { status: "authenticated", funding: "included" } }),
+    ];
+    const auto = failover({
+      providers: candidates,
+      thread: { ...thread, modelSelection: { ...thread.modelSelection, quotaAwareAuto: true } },
+    });
+    assert.equal(auto?.modelSelection?.instanceId, ProviderInstanceId.make("claude_second"));
+    assert.isTrue(auto?.modelSelection?.quotaAwareAuto);
+    const pinned = failover({ providers: candidates });
+    assert.equal(pinned?.modelSelection?.instanceId, ProviderInstanceId.make("claude_second"));
+    assert.isUndefined(pinned?.modelSelection?.quotaAwareAuto);
   });
 
   it("restarts a held turn on the first account that can still run", () => {
@@ -551,6 +623,7 @@ describe("limitRecoveryTarget", () => {
         unpricedUsage: false,
         cycleStart: "2026-10-01T00:00:00.000Z",
         cycleEnd: "2026-11-30T00:00:00.000Z",
+        billingConfirmedUntil: "2026-11-30T00:00:00.000Z",
         estimatedRemainingUsd: 46.5,
         checkedAt: "2026-10-29T11:59:00.000Z",
         spendUsd: 3.5,
@@ -645,7 +718,7 @@ describe("limitRecoveryTarget", () => {
                   return yield* new Orchestrator.OrchestratorDispatchError({
                     commandId: command.commandId,
                     commandType: command.type,
-                    cause: "The thread was stopped, or its automatic continuation was turned off.",
+                    cause: "The provider session could not start.",
                   });
                 }
                 return {} as never;
@@ -2064,6 +2137,7 @@ describe("pay-per-use recovery isolation", () => {
       unpricedUsage: false,
       cycleStart: "2026-10-01T00:00:00.000Z",
       cycleEnd: "2026-11-01T00:00:00.000Z",
+      billingConfirmedUntil: "2026-11-01T00:00:00.000Z",
       estimatedRemainingUsd: 195,
       checkedAt: "2026-10-29T11:59:00.000Z",
       spendUsd: 5,

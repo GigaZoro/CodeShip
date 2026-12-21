@@ -6,10 +6,9 @@ const os = require("node:os");
 const path = require("node:path");
 const {
   LEASE_REF,
-  land,
-  landRemote,
-  testing: { acquireWorktreeLock, gitCommand, release, tryAcquire, writeJsonAtomic },
+  testing: { acquireWorktreeLock, gitCommand, writeJsonAtomic },
 } = require("./landing-turn.cjs");
+const { land, landRemote, release, tryAcquire } = require("./landing-turn.api.testkit.cjs");
 const {
   ACTIVE_TOKEN_ENV,
   WORKTREE_LOCK_FILE,

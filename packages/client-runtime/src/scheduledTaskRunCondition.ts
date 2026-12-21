@@ -5,6 +5,7 @@ import {
   MAX_RUN_CONDITION_TIMEOUT_SECONDS,
   MAX_SCHEDULED_TASK_MAX_LIVE_RUNS,
   type MemoryShortage,
+  type MemoryStarvation,
   RUN_CONDITION_FAILING_STREAK,
   type ScheduledTask,
   type ScheduledTaskFailingCheck,
@@ -177,6 +178,25 @@ const GIB = 1024 ** 3;
 const gib = (bytes: number) => t("{size} GiB", { size: String(Number((bytes / GIB).toFixed(1))) });
 const percent = (share: number) => `${Math.round(share * 100)}%`;
 
+export function capacitySkipText(
+  reason: "repo_capacity" | "machine_full" | "main_red" | "drain_priority" | "older_retry",
+): string {
+  switch (reason) {
+    case "repo_capacity":
+      return t(
+        "The repository already reached its limit of concurrent active or landing implementation threads.",
+      );
+    case "machine_full":
+      return t("No implementation slots were available on this machine.");
+    case "main_red":
+      return t("Checks on main failed, so new work is paused.");
+    case "drain_priority":
+      return t("The next slot was reserved for scheduled work to finish an existing change.");
+    case "older_retry":
+      return t("Another task in this repository was waiting longer for a slot.");
+  }
+}
+
 /** Run history's line for a run that did not start because its machine's memory read short. */
 export function memorySkipText(memory: MemoryShortage | null | undefined): string {
   if (memory == null) return t("Memory was short on this machine, so it didn't start.");
@@ -217,6 +237,21 @@ export function memorySkipText(memory: MemoryShortage | null | undefined): strin
         values,
       );
   }
+}
+
+/** Needs you's line for a machine whose memory has refused every scheduled run for an hour. */
+export function memoryStarvationText(
+  starvation: Pick<MemoryStarvation, "since" | "holder">,
+  formatTime: (iso: string) => string,
+): string {
+  const time = formatTime(starvation.since);
+  if (starvation.holder === null) {
+    return t("Memory has refused every scheduled run since {time}.", { time });
+  }
+  return t(
+    "Memory has refused every scheduled run since {time}. Largest process: {name}, {size}.",
+    { time, name: starvation.holder.name, size: gib(starvation.holder.bytes) },
+  );
 }
 
 /** Run history's line for a run that started on another account than its task named, and why. */

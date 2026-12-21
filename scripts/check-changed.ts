@@ -30,7 +30,7 @@
 // Each pass records the tree it checked, and the pre-push hook refuses a push
 // to main without one.
 import * as NodeCrypto from "node:crypto";
-import { shardFiles } from "./lib/windows-landing.ts";
+import { readServerDurations, shardFiles } from "./lib/server-test-durations.ts";
 import * as NodeFS from "node:fs";
 import * as NodeFSP from "node:fs/promises";
 import * as NodeOS from "node:os";
@@ -73,7 +73,7 @@ import { GIT_CALL_TIMEOUT_MS, REAL_HISTORY_ENV } from "../.github/scripts/git-hi
 import { decide, readWorkspace } from "../.github/scripts/ci-changes.cjs";
 import { checkNodeRuntime } from "../.github/scripts/check-node-runtime.cjs";
 import { FAILURE_MARKER, parseTestFailures } from "../.github/scripts/check-test-failures.cjs";
-import { macAwakeMs } from "../.github/scripts/landing-turn.cjs";
+import { awakeNow } from "../.github/scripts/awake-clock.cjs";
 import { vitePlusCommand } from "./check-changed-command.ts";
 import {
   isRepositoryCommandManifest,
@@ -87,6 +87,8 @@ import {
   changedTestRuntime,
   countServerTestGroups,
   gitEnvironment,
+  gitEnvironmentChanges,
+  type GitEnvironment,
   gitPaths,
   hostUncachedTests,
   installFingerprint,
@@ -95,6 +97,7 @@ import {
   MAX_SERVER_CHAINS,
   nameKey,
   serverTestChainCount,
+  TEST_FILE,
   unlessAbsent,
 } from "./lib/cached-tests.ts";
 import {
@@ -156,6 +159,19 @@ export const argumentBatches = (
   }
   return batches;
 };
+
+// An endpoint security agent on some Macs kills a process whose working directory and last
+// argument together pass 1 KiB, so the test-name pattern, which grows with each changed file,
+// goes before the test files.
+export const compilerCoverageArgs = (tests: ReadonlyArray<string>, pattern: string) => [
+  "test",
+  "run",
+  "--maxWorkers",
+  "1",
+  "-t",
+  pattern,
+  ...tests,
+];
 
 const batched = <S>(
   items: ReadonlyArray<string>,
@@ -531,7 +547,7 @@ const sharedBudget = (
 
 export type Outcome = "pass" | "FAIL" | "TIMEOUT" | "STOPPED";
 
-// Not traced: it only waits. On macOS a timer counts the time asleep, so one long timer would end on
+// Not traced: it only waits. On macOS and Windows a timer counts the time asleep, so one long timer would end on
 // the first wake past it. Each tick counts as a second however late it fires: a sleep costs one.
 const awakeSeconds = Effect.fnUntraced(function* (seconds: number) {
   for (let second = 0; second < seconds; second++) yield* Effect.sleep("1 second");
@@ -550,13 +566,15 @@ export const noticingSleep = Effect.fn("checkChanged.noticingSleep")(function* <
 >(effect: Effect.Effect<A, E, R>, readAwakeMs: () => number) {
   const awake = Effect.try({ try: readAwakeMs, catch: String }).pipe(Effect.option);
   const startAwake = yield* awake;
-  const startWall = yield* Clock.currentTimeMillis;
+  // On macOS and Windows the monotonic clock counts sleep where the awake clock does not, and no time sync steps it as
+  // it does the wall clock. On Linux both stop in a suspend, as the tests' timers do, so a suspend times out no test.
+  const startMonotonic = yield* Clock.monotonicTimeNanos;
   const result = yield* effect;
   if (result.ok || Option.isNone(startAwake)) return { ...result, slept: false };
   const endAwake = yield* awake;
-  const wallElapsed = (yield* Clock.currentTimeMillis) - startWall;
+  const elapsedMs = Number((yield* Clock.monotonicTimeNanos) - startMonotonic) / 1e6;
   // Allow for the cost and resolution of sampling two independent clocks.
-  const slept = Option.isSome(endAwake) && wallElapsed - (endAwake.value - startAwake.value) > 1000;
+  const slept = Option.isSome(endAwake) && elapsedMs - (endAwake.value - startAwake.value) > 1000;
   return { ...result, slept };
 });
 
@@ -881,6 +899,14 @@ const FailedStep = Schema.Struct({
 type FailedStep = typeof FailedStep.Type;
 const CheckMode = Schema.Literals(["fail-fast", "full"]);
 type CheckMode = typeof CheckMode.Type;
+// The test groups replayed from the cache (`hits`) and run (`misses`), and the time spent
+// publishing the passes to the shared cache.
+const TestCacheMetrics = Schema.Struct({
+  hits: Schema.Number,
+  misses: Schema.Number,
+  publishMs: Schema.Number,
+});
+type TestCacheMetrics = typeof TestCacheMetrics.Type;
 const encodeCheckMetrics = Schema.encodeEffect(
   Schema.fromJsonString(
     Schema.Struct({
@@ -888,6 +914,7 @@ const encodeCheckMetrics = Schema.encodeEffect(
       slotWaitMs: Schema.Number,
       failedSteps: Schema.Array(FailedStep),
       checkMode: CheckMode,
+      testCache: Schema.optional(TestCacheMetrics),
     }),
   ),
 );
@@ -920,6 +947,7 @@ const decodeTestSummary = Schema.decodeEffect(
         Schema.Struct({
           task_name: Schema.String,
           result: Schema.Struct({
+            CacheHit: Schema.optional(Schema.Struct({})),
             Spawned: Schema.optional(
               Schema.Struct({
                 outcome: Schema.Struct({
@@ -1244,6 +1272,10 @@ const TEST = /\.test(?:-d)?\.[cm]?[jt]sx?$/;
 const TYPE_TEST = /\.test-d\.[cm]?tsx?$/;
 export const movesRenderBudget = (file: string) =>
   RENDER_BUDGET_INPUT.test(file) && !TEST.test(file);
+// The lint config, the repo's own rules and the linter's version decide what every file reports, so a
+// change to one of them lints the whole repository: a new rule can flag a file this branch never touched.
+const LINT_RULES_INPUT = /^(vite\.config\.ts$|pnpm-lock\.yaml$|oxlint-plugin-t3code\/(?!test\/))/;
+export const changesLintRules = (file: string) => LINT_RULES_INPUT.test(file) && !TEST.test(file);
 const TYPE_ASSERTION = /\b(?:expectTypeOf|assertType)\b/;
 
 // Git can spell a file, its directory and the tests beside it in different cases or Unicode forms.
@@ -1976,11 +2008,14 @@ export const runTestGroups = Effect.fn("checkChanged.runTestGroups")(function* (
   const fs = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
   const failFast = (options.landing ?? false) || (options.failFast ?? false);
-  const remaining = new Set(
+  const groups: ReadonlySet<string> = new Set(
     cachedTestTasks(yield* encodeTestRequest(request), undefined, platform)["test-cache"]
       ?.dependsOn,
   );
+  const remaining = new Set(groups);
   const completed: Array<string> = [];
+  // Each group's latest result: replayed from the cache or run.
+  const replayed = new Map<string, boolean>();
   let output = "";
   let ok = true;
   let sleepRetried = false;
@@ -1999,12 +2034,29 @@ export const runTestGroups = Effect.fn("checkChanged.runTestGroups")(function* (
     yield* fs.writeFileString(requestFile, yield* encodeTestRequest({ ...request, completed }));
     const result = yield* run(limit);
     output += result.output;
+    const summary = yield* summaries.pipe(
+      Effect.flatMap(([summaryFile]) =>
+        summaryFile === undefined
+          ? Effect.undefined
+          : fs.readFileString(summaryFile).pipe(Effect.flatMap(decodeTestSummary)),
+      ),
+      // A pass needs its summary only for the cache counts, which never fail a check.
+      Effect.catchIf(
+        () => result.ok,
+        () => Effect.undefined,
+      ),
+    );
+    for (const task of summary?.tasks ?? []) {
+      if (groups.has(task.task_name)) {
+        replayed.set(task.task_name, task.result.CacheHit !== undefined);
+      }
+    }
     if (result.ok) break;
     const retryAfterSleep = result.slept === true && !sleepRetried;
     if (retryAfterSleep) {
       sleepRetried = true;
       output +=
-        "\ncheck:changed: the Mac slept during the tests; retrying unfinished or failed groups.\n";
+        "\ncheck:changed: the machine slept during the tests; retrying unfinished or failed groups.\n";
     } else {
       ok = false;
       if (failFast) {
@@ -2018,12 +2070,10 @@ export const runTestGroups = Effect.fn("checkChanged.runTestGroups")(function* (
     // Vite+ 1.4 kills in-flight siblings after a failure. Leave those groups pending so they get a
     // complete run and report their own failures. Unix reports a killed task as exit 137; Windows
     // gives it a status a failed task can have, so there only a serial attempt settles one.
-    const [summaryFile] = yield* summaries;
-    if (!summaryFile) {
+    if (summary === undefined) {
       if (retryAfterSleep) continue;
       break;
     }
-    const summary = yield* decodeTestSummary(yield* fs.readFileString(summaryFile));
     const settled = summary.tasks
       .filter((task) => {
         const failure = task.result.Spawned?.outcome.Failed;
@@ -2049,7 +2099,8 @@ export const runTestGroups = Effect.fn("checkChanged.runTestGroups")(function* (
     completed.push(...settled);
     if (killedExit === undefined) limit = 1;
   }
-  return { ok, output };
+  const hits = [...replayed.values()].filter(Boolean).length;
+  return { ok, output, cache: { hits, misses: replayed.size - hits } };
 });
 
 /** Each install has its own module cache, and one from an earlier install is never read again. */
@@ -2214,7 +2265,7 @@ interface TestInputs {
   readonly ignored: ReadonlyMap<string, string>;
   readonly install: string;
   readonly state: string;
-  readonly git: string;
+  readonly git: GitEnvironment | null;
 }
 
 const differingFiles = (before: ReadonlyMap<string, string>, after: ReadonlyMap<string, string>) =>
@@ -2230,10 +2281,17 @@ const testInputChanges = (before: TestInputs, after: TestInputs) => {
     ...differingFiles(before.ignored, after.ignored).map((file) => `${file} (ignored input)`),
     ...(before.install !== after.install ? ["the installed dependencies"] : []),
     ...(before.state !== after.state ? ["the checkout's file modes or untracked names"] : []),
-    ...(before.git !== after.git ? ["the Git environment"] : []),
+    ...gitEnvironmentChanges(before.git, after.git),
   ];
 };
 
+const unpublishedTestsNote = (failures: ReadonlyArray<string>) =>
+  failures.length === 0
+    ? []
+    : [
+        "test results not shared with later runs, which rerun these groups:",
+        ...failures.map((failure) => `  ${failure}`),
+      ];
 const discardedTestsNote = (changes: ReadonlyArray<string>) => [
   "test results discarded, whatever the tests reported: these inputs changed while they ran or could",
   "not be compared.",
@@ -2311,6 +2369,7 @@ const checkChangedRun = Effect.fn("checkChanged.run")(function* (
     readonly slotWaitMs: () => number;
     readonly onFailedSteps: (steps: ReadonlyArray<FailedStep>) => void;
     readonly onCheckMode: (mode: CheckMode) => void;
+    readonly onTestCache: (testCache: TestCacheMetrics) => void;
   },
 ) {
   const fs = yield* FileSystem.FileSystem;
@@ -2505,6 +2564,19 @@ const checkChangedRun = Effect.fn("checkChanged.run")(function* (
     );
   });
   yield* requireOnDisk(files);
+  const durations = yield* Effect.try({
+    try: () => readServerDurations(root),
+    catch: (cause) => `check:changed cannot read server test durations: ${String(cause)}`,
+  });
+  const stale = Object.keys(durations).filter(
+    (file) =>
+      !file.startsWith("apps/server/") || !TEST_FILE.test(file) || !regularWorkspaceFiles.has(file),
+  );
+  if (stale.length) {
+    return yield* Effect.fail(
+      `Stale server test durations: ${stale.join(", ")}. Remove or rename these keys in shardWeights.json.`,
+    );
+  }
   const invalidUncached = yield* Effect.try({
     try: () =>
       invalidUncachedTests(
@@ -2594,7 +2666,10 @@ const checkChangedRun = Effect.fn("checkChanged.run")(function* (
     return { hash, tree: current, bytes };
   });
   const installed = () => Effect.try({ try: () => installFingerprint(root), catch: String });
-  const testInputs = Effect.fn("checkChanged.testInputs")(function* (head: string, git: string) {
+  const testInputs = Effect.fn("checkChanged.testInputs")(function* (
+    head: string,
+    git: GitEnvironment | null,
+  ) {
     const install = yield* installed();
     const state = yield* checkoutState({ root, objects, tree: yield* checkedTree });
     const { hash, bytes: sources } = yield* sourceFingerprint(head);
@@ -2754,7 +2829,7 @@ const checkChangedRun = Effect.fn("checkChanged.run")(function* (
     tests.add(test);
   }
   for (const test of docReaderTests(files)) tests.add(test);
-  // It reads files other than the ones beside it, so no changed file selects it.
+  // It measures tool text built across the server, which import tracing does not fully reach.
   if (affected.includes("t3")) tests.add("apps/server/src/provider/AgentContextBudget.test.ts");
   // The released phone build keeps speaking the old wire format, and its fixtures sit beside no
   // production file the change touches, so these paths select its replay tests by name.
@@ -2772,7 +2847,14 @@ const checkChangedRun = Effect.fn("checkChanged.run")(function* (
       ? selectedTests
       : shard === "checks"
         ? []
-        : shardFiles(selectedTests, Number(shard.split("/")[0]), Number(shard.split("/")[1]));
+        : shardFiles(
+            selectedTests,
+            Number(shard.split("/")[0]),
+            Number(shard.split("/")[1]),
+            durations,
+            "win32",
+            (file) => file,
+          );
   const vitestSet = new Set(vitestTests);
   const priorityTests = directTests({
     changed: files,
@@ -3016,31 +3098,39 @@ const checkChangedRun = Effect.fn("checkChanged.run")(function* (
             },
             concurrencyLimit,
             platform,
-            (limit) => {
-              const run = spawnVp(
-                spawner,
-                platform,
-                [
-                  "run",
-                  "--remote-cache",
-                  "off",
-                  "--concurrency-limit",
-                  String(limit),
-                  "test-cache",
-                ],
-                root,
-                env,
-                collect,
-              );
-              return platform === "darwin" ? noticingSleep(run, macAwakeMs) : run;
-            },
+            (limit) =>
+              noticingSleep(
+                spawnVp(
+                  spawner,
+                  platform,
+                  [
+                    "run",
+                    "--remote-cache",
+                    "off",
+                    "--concurrency-limit",
+                    String(limit),
+                    "test-cache",
+                  ],
+                  root,
+                  env,
+                  collect,
+                ),
+                awakeNow,
+              ),
             { landing, failFast },
           );
-          const changed = yield* finish;
+          const { changed, publishFailures, publishMillis } = yield* finish;
+          metrics.onTestCache({ ...result.cache, publishMs: Math.round(publishMillis) });
           const { tests: slowTests, cleanedOutput } = extractSlowPassingTests(result.output);
+          const unpublished = unpublishedTestsNote(publishFailures);
           return changed.length === 0
-            ? { ...result, output: cleanedOutput, slowTests }
-            : { ...result, output: cleanedOutput, ok: false, note: discardedTestsNote(changed) };
+            ? { ...result, output: cleanedOutput, slowTests, note: unpublished }
+            : {
+                ...result,
+                output: cleanedOutput,
+                ok: false,
+                note: [...discardedTestsNote(changed), ...unpublished],
+              };
         }),
       ).pipe(
         Effect.provideService(FileSystem.FileSystem, fs),
@@ -3064,9 +3154,11 @@ const checkChangedRun = Effect.fn("checkChanged.run")(function* (
     ...batched(present, (batch, part) =>
       command(`format${part}`, ["fmt", "--check", "--no-error-on-unmatched-pattern", ...batch]),
     ),
-    ...batched(code, (batch, part) =>
-      command(`lint${part}`, ["lint", "--no-error-on-unmatched-pattern", ...batch]),
-    ),
+    ...(files.some(changesLintRules)
+      ? [command("lint", ["lint"])]
+      : batched(code, (batch, part) =>
+          command(`lint${part}`, ["lint", "--no-error-on-unmatched-pattern", ...batch]),
+        )),
     ...(present.includes("docs/operations/development.md")
       ? [command("doc lines", ["exec", "node", ".github/scripts/doc-lines.cjs"])]
       : []),
@@ -3127,15 +3219,13 @@ const checkChangedRun = Effect.fn("checkChanged.run")(function* (
     ...batched(
       compilerApps.flatMap((app) => app.pattern),
       (batch, part) => ({
-        ...isolatedCommand(`react compiler (${compilerFiles} files)${part}`, [
-          "test",
-          "run",
-          "--maxWorkers",
-          "1",
-          ...compilerApps.map((app) => app.test),
-          "-t",
-          batch.join("|"),
-        ]),
+        ...isolatedCommand(
+          `react compiler (${compilerFiles} files)${part}`,
+          compilerCoverageArgs(
+            compilerApps.map((app) => app.test),
+            batch.join("|"),
+          ),
+        ),
         serial: true,
         slowTest: true,
         // One Vitest process for every compiler file: no per-file growth, the landing's budget when it gives one.
@@ -3278,6 +3368,7 @@ const checkChanged = Effect.fn("checkChanged")(function* (input: {
   let totalSlotWaitMs = 0;
   let failedSteps: ReadonlyArray<FailedStep> = [];
   let checkMode: CheckMode = "full";
+  let testCache: TestCacheMetrics | undefined;
   const recordSlotWaitMs = (ms: number) => {
     if (Number.isFinite(ms) && ms > 0) totalSlotWaitMs += ms;
   };
@@ -3292,6 +3383,7 @@ const checkChanged = Effect.fn("checkChanged")(function* (input: {
           slotWaitMs: Math.round(totalSlotWaitMs),
           failedSteps,
           checkMode,
+          ...(testCache === undefined ? {} : { testCache }),
         });
         yield* fs.writeFileString(temp, payload);
         yield* fs.rename(temp, file);
@@ -3311,6 +3403,9 @@ const checkChanged = Effect.fn("checkChanged")(function* (input: {
     },
     onCheckMode: (mode) => {
       checkMode = mode;
+    },
+    onTestCache: (counts) => {
+      testCache = counts;
     },
   }).pipe(Effect.ensuring(writeMetrics));
 });

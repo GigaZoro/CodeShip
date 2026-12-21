@@ -8,6 +8,7 @@ import {
 import { linkBackOffer, type LinkBackOffer } from "@t3tools/client-runtime/link-batch";
 import {
   createPeerLinkEnvironmentAtoms,
+  type LinkHost,
   linkThroughRoutes,
 } from "@t3tools/client-runtime/state/peerLinks";
 import { AuthAccessReadScope, AuthAccessWriteScope, type EnvironmentId } from "@t3tools/contracts";
@@ -17,12 +18,13 @@ import { useContext, useEffect, useEffectEvent } from "react";
 
 import { useNowMinute } from "../hooks/useNowMinute";
 import { connectionAtomRuntime } from "../connection/runtime";
+import { appAtomRegistry } from "../rpc/atomRegistry";
 import { environmentAtomList, environmentIdsKey } from "./environmentAtomList";
 import { useEnvironmentIdentities, useEnvironments } from "./environments";
 import { environmentPresentations } from "./presentation";
 import { relayEnvironmentDiscovery } from "./relay";
 import { useEnvironmentQuery } from "./query";
-import { useEnvironmentsWithScope } from "./session";
+import { environmentSession, sessionHasScope, useEnvironmentsWithScope } from "./session";
 import { useAtomCommand } from "./use-atom-command";
 
 export const peerLinkEnvironment = createPeerLinkEnvironmentAtoms(connectionAtomRuntime);
@@ -128,31 +130,56 @@ export function useOwnLinkUrls(environmentId: EnvironmentId) {
 }
 
 /**
+ * The environments this client may ask for a pairing with another machine, with the links each
+ * holds: connected, offering links, and managed by this client.
+ */
+const linkHostsAtom = Atom.make((get): ReadonlyArray<LinkHost> => {
+  const hosts = [...get(environmentPresentations.presentationsAtom)]
+    .filter(
+      ([environmentId, presentation]) =>
+        presentation.connection.phase === "connected" &&
+        offersLinkedEnvironments(presentation.serverConfig) &&
+        sessionHasScope(
+          get(environmentSession.sessionStateAtom(environmentId)),
+          AuthAccessWriteScope,
+        ),
+    )
+    .map(([environmentId]) => environmentId);
+  const lists = get(peerLinkListsAtom(environmentIdsKey(hosts)));
+  return hosts.map((environmentId, index) => {
+    const list = lists[index];
+    return { environmentId, links: list?._tag === "Success" ? list.value.links : [] };
+  });
+}).pipe(Atom.withLabel("peer-links:hosts"));
+
+const noLinkHostsAtom = Atom.make<ReadonlyArray<LinkHost>>([]).pipe(
+  Atom.withLabel("peer-links:hosts:none"),
+);
+
+/**
+ * The link hosts other than `excluded`. Reads the links only while `enabled`: listing them asks
+ * every linked machine whether it answers.
+ */
+export function useLinkHosts(enabled: boolean, excluded?: EnvironmentId): ReadonlyArray<LinkHost> {
+  const hosts = useAtomValue(enabled ? linkHostsAtom : noLinkHostsAtom);
+  return excluded === undefined ? hosts : hosts.filter((host) => host.environmentId !== excluded);
+}
+
+/** The link hosts now, for handlers; their links are loaded while `useLinkHosts` reads them. */
+export function readLinkHosts(): ReadonlyArray<LinkHost> {
+  return appAtomRegistry.get(linkHostsAtom);
+}
+
+/**
  * The machines `sourceId` can link to through another environment's full-access link, by
- * environment id. Reads those environments' links only while `enabled`: listing them asks every
- * linked machine whether it answers.
+ * environment id. Reads those environments' links only while `enabled`.
  */
 export function useLinkThroughRoutes(sourceId: EnvironmentId, enabled: boolean) {
-  const { environments } = useEnvironments();
-  const writable = useEnvironmentsWithScope(environments, AuthAccessWriteScope);
+  const hosts = useLinkHosts(enabled, sourceId);
   const nowMinute = useNowMinute();
-  const hosts = environments
-    .filter(
-      (environment) =>
-        enabled &&
-        environment.environmentId !== sourceId &&
-        environment.connection.phase === "connected" &&
-        offersLinkedEnvironments(environment.serverConfig) &&
-        writable.has(environment.environmentId),
-    )
-    .map((environment) => environment.environmentId);
-  const lists = useAtomValue(peerLinkListsAtom(environmentIdsKey(hosts)));
   return linkThroughRoutes({
     sourceEnvironmentId: sourceId,
-    hosts: hosts.map((environmentId, index) => {
-      const list = lists[index];
-      return { environmentId, links: list?._tag === "Success" ? list.value.links : [] };
-    }),
+    hosts,
     now: DateTime.makeUnsafe(nowMinute),
   });
 }

@@ -1,10 +1,16 @@
 import { act, fakeTimers, render, type Screen } from "../../../test/render";
 import { RegistryProvider } from "@effect/atom-react";
-import { DEFAULT_SERVER_SETTINGS, type StorageCleanupReport } from "@t3tools/contracts";
+import {
+  DEFAULT_SERVER_SETTINGS,
+  ProjectId,
+  ThreadId,
+  type StorageCleanupReport,
+  type WorktreeQueueEntry,
+} from "@t3tools/contracts";
 import { activateLanguage } from "@t3tools/shared/i18n";
 import { type ReactNode } from "react";
 import { expect, it, vi } from "vite-plus/test";
-import { userEvent } from "vite-plus/test/browser";
+import { page, userEvent } from "vite-plus/test/browser";
 
 import "~/index.css";
 
@@ -16,6 +22,9 @@ const state = vi.hoisted(() => ({
     sources: { worktreeCleanup: "environment" };
   }>,
   run: vi.fn(),
+  queue: false,
+  canList: true,
+  canChange: true,
   update: vi.fn(),
   /** Machines whose server can't run cleanup. */
   unsupported: new Set<string>(),
@@ -30,6 +39,7 @@ const state = vi.hoisted(() => ({
           storageCleanup: true,
           storageCleanupRun: !state.unsupported.has(environmentId),
           settledWorktreeCleanup: true,
+          worktreeQueue: state.queue,
         },
       },
     },
@@ -44,11 +54,20 @@ vi.mock(import("../../state/server"), async (original) => {
   const { Atom } = await import("effect/reactivity");
   const report = Atom.make(() => ({ _tag: "Success", value: state.report, waiting: false }));
   const allowed = Atom.make(true);
+  const denied = Atom.make(false);
   return {
     ...actual,
     serverEnvironment: {
       ...actual.serverEnvironment,
       storageCleanupReport: (() => report) as never,
+      worktreeQueue: {
+        ...actual.serverEnvironment.worktreeQueue,
+        permissionAtom: () => (state.canList ? allowed : denied),
+      },
+      worktreeQueueAction: {
+        ...actual.serverEnvironment.worktreeQueueAction,
+        permissionAtom: () => (state.canChange ? allowed : denied),
+      },
       runStorageCleanup: {
         ...actual.serverEnvironment.runStorageCleanup,
         permissionAtom: () => allowed,
@@ -146,6 +165,9 @@ function setup() {
     sources: { worktreeCleanup: "environment" },
   }));
   state.report = null;
+  state.queue = false;
+  state.canList = true;
+  state.canChange = true;
   state.unsupported.clear();
   state.run.mockReset();
   state.update.mockReset();
@@ -184,6 +206,130 @@ const deleteButton = (container: HTMLElement) =>
   Array.from(container.querySelectorAll("button")).find(
     (button) => button.textContent === "Delete now",
   )!;
+
+const checkout: WorktreeQueueEntry = {
+  threadId: ThreadId.make("saved-chat"),
+  projectId: ProjectId.make("codeship"),
+  title: "Tighten the disk check",
+  project: "CodeShip",
+  branch: "feature/disk",
+  generation: "a".repeat(64),
+  head: "ab123456" + "c".repeat(32),
+  lastActivity: "2026-12-12T10:00:00Z",
+  state: "local",
+  action: "unload",
+  hold: null,
+  hasBackup: false,
+};
+
+function showQueue(entry = checkout, next: string | null = null) {
+  setup();
+  state.queue = true;
+  state.targets = state.targets.slice(0, 1);
+  state.run.mockResolvedValueOnce({ _tag: "Success", value: { entries: [entry], next } });
+}
+
+it("keeps both worktree queues available when two machines are selected", async () => {
+  setup();
+  state.queue = true;
+  state.run.mockResolvedValueOnce({ _tag: "Success", value: { entries: [checkout], next: null } });
+  await using screen = await render(panel());
+  const buttons = screen.getByRole("button", { name: "Show queue" });
+  expect(buttons.all()).toHaveLength(2);
+  await buttons.nth(1).click();
+  expect(state.run.mock.calls[0]?.[0]).toMatchObject({ environmentId: "env-b" });
+  await expect.element(screen.getByText("feature/disk")).toBeVisible();
+});
+
+it("loads the worktree queue on demand, confirms the pinned branch and allows cancellation", async () => {
+  showQueue();
+  state.run
+    .mockResolvedValueOnce({ _tag: "Success" })
+    .mockResolvedValueOnce({
+      _tag: "Success",
+      value: { entries: [{ ...checkout, state: "queued", action: "cancel" }], next: null },
+    })
+    .mockResolvedValueOnce({ _tag: "Success" })
+    .mockResolvedValueOnce({ _tag: "Success", value: { entries: [checkout], next: null } });
+  await using screen = await render(panel());
+  expect(state.run).not.toHaveBeenCalled();
+  await screen.getByRole("button", { name: "Show queue" }).click();
+  await expect.element(screen.getByText("feature/disk")).toBeVisible();
+  await expect.element(screen.getByText("ab123456")).toBeVisible();
+  await screen.getByRole("button", { name: "Unload feature/disk" }).click();
+  const dialog = page.getByRole("alertdialog");
+  await expect.element(dialog).toBeVisible();
+  expect(state.run).toHaveBeenCalledTimes(1);
+  await dialog.getByRole("button", { name: "Cancel" }).click();
+  expect(state.run).toHaveBeenCalledTimes(1);
+  await screen.getByRole("button", { name: "Unload feature/disk" }).click();
+  await dialog.getByRole("button", { name: "Unload worktree" }).click();
+  expect(state.run.mock.calls[1]?.[0]).toEqual({
+    environmentId: "env-a",
+    input: { action: "unload", generation: checkout.generation, threadId: checkout.threadId },
+  });
+  await screen.getByRole("button", { name: "Cancel unload for feature/disk" }).click();
+  expect(state.run.mock.calls[3]?.[0].input.action).toBe("cancel");
+  await expect.element(screen.getByRole("button", { name: "Unload feature/disk" })).toBeVisible();
+});
+
+it("keeps one queue page, shows the hold and starts searches from the beginning", async () => {
+  showQueue({ ...checkout, state: "held", hold: "Local edits", action: null }, "cursor");
+  state.run.mockResolvedValue({ _tag: "Success", value: { entries: [], next: null } });
+  await using screen = await render(panel());
+  await screen.getByRole("button", { name: "Show queue" }).click();
+  await expect.element(screen.getByText("Local edits")).toBeVisible();
+  await screen.getByRole("button", { name: "Next page" }).click();
+  expect(state.run.mock.calls[1]?.[0].input).toEqual({ after: "cursor" });
+  await expect.element(screen.getByText("Local edits")).not.toBeInTheDocument();
+  await screen.getByLabelText("Search worktrees").fill("  disk  ");
+  await screen.getByRole("button", { name: "Search" }).click();
+  expect(state.run.mock.calls[2]?.[0].input).toEqual({ search: "disk" });
+});
+
+it("opens the original chat on its machine after a successful resume", async () => {
+  showQueue({ ...checkout, state: "saved", action: "resume" });
+  state.run.mockResolvedValueOnce({ _tag: "Success" });
+  await using screen = await render(panel());
+  await screen.getByRole("button", { name: "Show queue" }).click();
+  await screen.getByRole("button", { name: "Resume feature/disk" }).click();
+  expect(state.run.mock.calls[1]?.[0].input.action).toBe("resume");
+  expect(screen.router?.state.location.pathname).toBe("/env-a/saved-chat");
+});
+
+it("ignores a late resume response after switching machines", async () => {
+  showQueue({ ...checkout, state: "saved", action: "resume" });
+  const resume = Promise.withResolvers<{ _tag: "Success" }>();
+  state.run.mockReturnValueOnce(resume.promise);
+  await using screen = await render(panel());
+  await screen.getByRole("button", { name: "Show queue" }).click();
+  await screen.getByRole("button", { name: "Resume feature/disk" }).click();
+  await act(() => {
+    state.targets = state.targets.map((target) => ({ ...target, environmentId: "env-b" }));
+    publish();
+  });
+  await expect.element(screen.getByRole("button", { name: "Show queue" })).toBeVisible();
+  await act(() => resume.resolve({ _tag: "Success" }));
+  expect(screen.router?.state.location.pathname).toBe("/");
+});
+
+it.each([false, true])("respects separate read and action grants (read %s)", async (canList) => {
+  showQueue();
+  state.canList = canList;
+  state.canChange = false;
+  await using screen = await render(panel());
+  const open = screen.getByRole("button", { name: "Show queue" });
+  if (canList) {
+    await open.click();
+    await expect.element(screen.getByText("feature/disk")).toBeVisible();
+    await expect
+      .element(screen.getByRole("button", { name: "Unload feature/disk" }))
+      .not.toBeInTheDocument();
+  } else {
+    await expect.element(open).not.toBeInTheDocument();
+    expect(state.run).not.toHaveBeenCalled();
+  }
+});
 
 it("keeps cleanup disabled when settled retention and all other rules are off", async () => {
   setup();

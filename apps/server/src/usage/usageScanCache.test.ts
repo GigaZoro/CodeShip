@@ -5,12 +5,19 @@ import {
   decodeScanCache,
   hasRetainedSuperseded,
   isFullSaveDue,
+  isScanCacheInput,
+  isScanCacheTemporaryName,
+  MAX_PACKED_RECORDS,
   markMissing,
   markPresent,
   pruneSuperseded,
   retainedSuperseded,
   mergeCachedSource,
   mergeScanEntry,
+  packedRecordDecodes,
+  packedRecordStats,
+  packRecords,
+  releaseRecords,
   SCAN_CACHE_PIECE_CHARS,
   scanCacheDocumentPieces,
   settleTailGroups,
@@ -82,6 +89,27 @@ const encode = (cache: ScanCache, extra: Readonly<Record<string, unknown>> = {})
   [...scanCacheDocumentPieces(cache, extra)].join("");
 const reload = (entry: CachedFile) =>
   decodeScanCache(JSON.parse(encode(new Map([["/a", entry]]))), TEST_FORMAT_MAP).get("/a")!;
+
+describe("scan cache store names", () => {
+  const writer = "0f8a1c2e-5b7d-4e9f-a3c6-1d2b4e6f8a0c";
+  it.each([
+    [`${writer}-1.json`, "input"],
+    [`legacy-${writer}-usage-scan-cache-v9.json`, "input"],
+    [`${writer}-12.json.tmp`, "temporary"],
+    [`${writer}-1.json.Xq3fZ9`, "temporary"],
+    ["t3-write-Xq3fZ9", "temporary"],
+    [`${writer}-1.json.`, "other"],
+    ["t3-write-", "other"],
+    [`legacy-${writer}-usage-scan-cache-v9.json.tmp`, "other"],
+    ["usage-scan-cache-v9.json.tmp", "other"],
+    ["notes.txt", "other"],
+  ] as const)("reads %s as %s", (name, kind) => {
+    expect([isScanCacheInput(name), isScanCacheTemporaryName(name)]).toEqual([
+      kind === "input",
+      kind === "temporary",
+    ]);
+  });
+});
 
 describe("scan cache round trip", () => {
   it("restores cached history unchanged except for Claude local placeholders", () => {
@@ -1151,5 +1179,144 @@ describe("scan cache retention", () => {
     };
     for (const key of Object.keys(bounds) as (keyof typeof bounds)[])
       expect(largest[key], key).toBeLessThanOrEqual(bounds[key]);
+  });
+});
+
+describe("packed usage records", () => {
+  const RECORDS: readonly UsageRecord[] = [
+    record(),
+    record({
+      timestampMs: 1_786_000_360_000,
+      model: "claude-opus-5-5",
+      rateModel: "claude-opus-5",
+      sessionId: "session-b",
+      speed: "fast",
+      cacheCreation1hTokens: 8,
+      reportedCostUsd: 0.25,
+      dedupeKey: null,
+    }),
+    record({ timestampMs: 1_785_999_000_000, dedupeKey: "msg_3:" }),
+    record({ timestampMs: 1_786_000_200_000, dedupeKey: "msg_5:" }),
+  ];
+  const KEYED = { ...record(), dedupeKey: "msg_9:" };
+
+  const packableRow = (overrides: Partial<CachedFile> = {}): CachedFile => ({
+    size: 300,
+    mtimeMs: 1_786_000_400_000,
+    observedAtMs: 1_786_000_500_000,
+    provider: "claude",
+    records: RECORDS,
+    tailRecords: [record({ timestampMs: 1_786_000_420_000, dedupeKey: "msg_4:" })],
+    malformedRecords: [1_786_000_100_000],
+    position: position({ resumeOffset: 280 }),
+    priorReads: [1_786_000_000_000],
+    ...overrides,
+  });
+
+  const saved = (entry: CachedFile) =>
+    [...scanCacheDocumentPieces([["/a.jsonl", entry]], {})].join("");
+  const manyRecords = (count: number) =>
+    Array.from({ length: count }, (_, index) =>
+      record({ timestampMs: 1_785_000_000_000 + index, dedupeKey: `msg_${index}:` }),
+    );
+  const peerCopy = (entry: CachedFile): CachedFile => ({
+    ...entry,
+    records: entry.records.map((item) => ({ ...item })),
+  });
+
+  it("decodes a packed row's records unchanged on first read and keeps them until released", () => {
+    const packed = packRecords(packableRow())!;
+    const before = packedRecordDecodes();
+
+    expect(packedRecordStats(packed)).toEqual({ count: 4, latestMs: 1_786_000_360_000 });
+    expect(packedRecordDecodes()).toBe(before);
+    expect(packed.records).toEqual(RECORDS);
+    expect(packed.records).toBe(packed.records);
+    expect(packedRecordDecodes()).toBe(before + 1);
+    expect(releaseRecords(packed)).toBe(true);
+    expect(releaseRecords(packed)).toBe(false);
+    expect(packed.records).toEqual(RECORDS);
+    expect(packedRecordDecodes()).toBe(before + 2);
+  });
+
+  it("saves a packed row exactly as the row it packed", () => {
+    const entry = packableRow();
+
+    expect(saved(packRecords(entry)!)).toBe(saved(entry));
+  });
+
+  it("decodes a packed row for a save without keeping its records", () => {
+    const packed = packRecords(packableRow())!;
+    const before = packedRecordDecodes();
+
+    saved(packed);
+
+    expect(packedRecordDecodes()).toBe(before + 1);
+    expect(releaseRecords(packed)).toBe(false);
+  });
+
+  it("keeps an idle packed row idle through a merge with an identical peer copy", () => {
+    const entry = packableRow();
+    const packed = packRecords(entry)!;
+
+    expect(mergeScanEntry(packed, peerCopy(entry))).toBe(packed);
+    expect(releaseRecords(packed)).toBe(false);
+  });
+
+  it("keeps the records a request decoded through a merge with an identical peer copy", () => {
+    const entry = packableRow();
+    const packed = packRecords(entry)!;
+    expect(packed.records).toEqual(RECORDS);
+
+    expect(mergeScanEntry(packed, peerCopy(entry))).toBe(packed);
+    expect(releaseRecords(packed)).toBe(true);
+  });
+
+  it("packs a row of as many records as one step packs", () => {
+    expect(packRecords(packableRow({ records: manyRecords(MAX_PACKED_RECORDS) }))).toBeDefined();
+  });
+
+  it("keeps every other field and turns a spread copy back into a plain row", () => {
+    const entry = packableRow();
+    const packed = packRecords(entry)!;
+    const copy = { ...packed, missingSinceMs: 1_786_000_600_000 };
+
+    expect({ ...packed }).toEqual(entry);
+    expect(packedRecordStats(copy)).toBeUndefined();
+    expect(packRecords(packed)).toBeUndefined();
+    expect(packRecords(copy)).toBeDefined();
+  });
+
+  it.each([
+    ["no records", packableRow({ records: [] })],
+    ["three records", packableRow({ records: RECORDS.slice(0, 3) })],
+    [
+      "more records than one step packs",
+      packableRow({ records: manyRecords(MAX_PACKED_RECORDS + 1) }),
+    ],
+    [
+      "an unresolved service tier",
+      packableRow({ records: [...RECORDS, record({ unresolvedServiceTierTurnId: "t" })] }),
+    ],
+    [
+      "an unresolved service tier in its tail",
+      packableRow({ tailRecords: [record({ unresolvedServiceTierTurnId: "t" })] }),
+    ],
+    [
+      "another provider's record",
+      packableRow({ records: [...RECORDS, record({ provider: "codex" })] }),
+    ],
+    [
+      "a record the saved format cannot carry",
+      packableRow({ records: [...RECORDS, record({ timestampMs: NaN })] }),
+    ],
+    ["superseded records", packableRow({ superseded: [{ record: KEYED, seenMs: 1, sinceMs: 2 }] })],
+    ["peer tails", packableRow({ peerTails: [{ record: KEYED, seenMs: 1, size: 10 }] })],
+    [
+      "peer tail groups",
+      packableRow({ peerTailGroups: [{ group: "g", seenMs: 1, size: 10, next: 2 }] }),
+    ],
+  ])("leaves a row with %s plain", (_case, entry) => {
+    expect(packRecords(entry)).toBeUndefined();
   });
 });

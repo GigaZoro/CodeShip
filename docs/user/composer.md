@@ -315,10 +315,16 @@ images. **Send now** sends a message right away, into the running turn if there 
 also edit or remove it. On web and desktop, **Undo** in the notice after removing a message
 queues it again, at the end of the queue.
 
-If you stop the agent, queued messages keep their order and are held. After a server
-restart they are held until the interrupted turn resumes and finishes, then they run in
-order. With **Continue threads after restarts** off, they stay held. After Stop, a new message
+If you stop the agent, queued messages keep their order and stay on hold. A new message
 runs after the held messages, so edit or remove those messages if you want to skip them.
+
+If a server restart interrupts a turn, queued messages wait for that turn to resume and
+finish. With **Continue threads after restarts** off, they stay on hold until you resume
+or send a new message. If the thread was idle and the queue was waiting only for an
+account’s usage limit to reset, T3.CodeShip checks the first message in the current queue
+order again after restart, even with that setting off. The queue runs when capacity is
+available. Messages you put on hold stay on hold.
+
 After a lost connection or provider overload, pull request updates, delegated completions, and
 other automatic sends join the held queue when automatic recovery can retry the failed turn.
 The retry runs first, then the queue runs in order. On an idle thread, a new automatic send can

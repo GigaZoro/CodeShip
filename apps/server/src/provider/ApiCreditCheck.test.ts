@@ -3,6 +3,24 @@ import * as Effect from "effect/Effect";
 import { HttpClient, HttpClientResponse } from "effect/http";
 import { checkApiCredit } from "./ApiCreditCheck.ts";
 
+it.effect("retains a payment-required stop even when the response is not JSON", () =>
+  Effect.gen(function* () {
+    const error = yield* checkApiCredit({ apiKey: "test-key" }).pipe(Effect.flip);
+    assert.deepInclude(error, {
+      _tag: "ApiCreditCheckError",
+      status: 402,
+      code: "payment_required",
+    });
+  }).pipe(
+    Effect.provideService(
+      HttpClient.HttpClient,
+      HttpClient.make((request) =>
+        Effect.succeed(HttpClientResponse.fromWeb(request, new Response(null, { status: 402 }))),
+      ),
+    ),
+  ),
+);
+
 it.effect("returns token usage for pricing a successful Claude credit check", () =>
   Effect.gen(function* () {
     const result = yield* checkApiCredit({ apiKey: "test-key" });

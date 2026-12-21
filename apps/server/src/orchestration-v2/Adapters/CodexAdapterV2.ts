@@ -107,6 +107,7 @@ import {
 import { imageMimeTypeFromBytes } from "@t3tools/shared/image";
 import { SKILL_MENTION_PATTERN } from "@t3tools/shared/composerInlineTokens";
 import { AgentScope } from "@t3tools/shared/AgentScope";
+import { sleepAwake } from "@t3tools/shared/AwakeTime";
 import { makeToolStepTracker, type ToolStepTracker } from "@t3tools/shared/ToolStepTracker";
 import { CHATGPT_APP_CAP_CODE } from "@t3tools/shared/usageLimits";
 import * as HostProcess from "@t3tools/shared/HostProcess";
@@ -124,7 +125,7 @@ import {
 } from "@t3tools/shared/model";
 import { appendGeneratedImageEmbeds } from "@t3tools/shared/generatedImageMarkdown";
 import { parseSemver } from "@t3tools/shared/semver";
-import { resolveSpawnCommand } from "@t3tools/shared/shell";
+import { makeResolvedCommand, resolveSpawnCommand } from "@t3tools/shared/shell";
 import { mcpToolResultOutput } from "@t3tools/shared/toolOutput";
 import { oauthCallbackUrl } from "@t3tools/shared/oauthCallback";
 import * as CodexClient from "effect-codex-app-server/client";
@@ -154,7 +155,7 @@ import * as Scope from "effect/Scope";
 import * as Semaphore from "effect/Semaphore";
 import * as Stream from "effect/Stream";
 import { FetchHttpClient, HttpClient } from "effect/http";
-import { ChildProcess, ChildProcessSpawner } from "effect/process";
+import { ChildProcessSpawner } from "effect/process";
 
 import { resolveAttachmentPath, resolveAttachmentPathById } from "../../attachmentStore.ts";
 import * as PortScanner from "../../preview/PortScanner.ts";
@@ -1085,10 +1086,9 @@ function advertisedCodexReasoningEfforts(
 }
 
 /**
- * Verifies an explicitly requested Codex reasoning effort before opening a session or sending a turn.
- * Validates against the live discovered model capabilities when available and falls back to the
- * known Codex effort set when the catalog has not loaded the model yet. Selections without an
- * explicit effort option remain eligible without restriction.
+ * Verifies an explicit Codex reasoning effort before opening a session or sending a turn, against the
+ * live model capabilities, or the known Codex effort set when the catalog has not loaded the model or
+ * a failed probe published it without capabilities. Selections without an explicit effort pass.
  */
 export const verifyCodexModelSelection = Effect.fn("CodexAdapterV2.verifyCodexModelSelection")(
   function* (
@@ -1687,6 +1687,22 @@ function codexErrorHttpStatus(errorInfo: CodexErrorInfo | null | undefined): num
     : null;
 }
 
+// A retry that outlasted its budget fails for good. One that ends on 429 is the same exhaustion
+// responseTooManyFailedAttempts reports.
+function stalledProviderRetryFailure(
+  retry: ActiveCodexProviderRetry,
+): NonNullable<ActiveCodexTurnContext["latestProviderFailure"]> {
+  return {
+    nativeMessage: retry.nativeMessage,
+    nativeCode: retry.nativeCode,
+    failure: {
+      ...retry.failure,
+      retryable: false,
+      ...(codexErrorHttpStatus(retry.errorInfo) === 429 ? { class: "usage_limit" as const } : {}),
+    },
+  };
+}
+
 function codexUsageLimitError(
   code: string | null,
   errorInfo: CodexErrorInfo | null | undefined,
@@ -2236,11 +2252,10 @@ export const makeCodexAppServerSpawnCommand = Effect.fn(
     ...(input.env === undefined ? {} : { env: input.env }),
     ...(input.extendEnv === undefined ? {} : { extendEnv: input.extendEnv }),
   });
-  return ChildProcess.make(spawnCommand.command, spawnCommand.args, {
+  return makeResolvedCommand(spawnCommand, {
     ...(input.cwd === undefined ? {} : { cwd: input.cwd }),
     ...(input.env === undefined ? {} : { env: input.env }),
     ...(input.extendEnv === undefined ? {} : { extendEnv: input.extendEnv }),
-    shell: spawnCommand.shell,
     forceKillAfter: CODEX_APP_SERVER_FORCE_KILL_AFTER,
   });
 });
@@ -2494,9 +2509,8 @@ export const layerAppServerClientFactory: Layer.Layer<
               driver: "codex",
               command: launch.command,
               args: launch.args,
-              shell: launch.shell,
               cwd: workingDirectory,
-              env: environment,
+              env: { ...environment, ...launch.batchEnv },
             })
             .pipe(
               Effect.mapError(
@@ -2674,6 +2688,7 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
     threadId === null ? Effect.undefined : mcpSessions.read(threadId);
   const { clientFactory, digest, fileSystem, idAllocator, serverConfig } = adapterOptions;
   const continuationRequests = adapterOptions.continuationRequests;
+  const clock = yield* Clock.Clock;
 
   /** Fills a usage-limit failure's reset, and names ChatGPT's connected-app cap when that was the stop. */
   const limitedFailure = Effect.fn("CodexAdapterV2.limitedFailure")(function* (
@@ -3599,7 +3614,7 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
             subagent: null,
             startedAt: input.startedAt,
             itemPositions: new Map(),
-            toolSteps: makeToolStepTracker(),
+            toolSteps: makeToolStepTracker(clock),
             nextItemOrdinal: firstCodexItemOrdinal(input.turnInput.providerTurnOrdinal),
             fileChangeKindsByItem: new Map(),
             messagePhases: new Map(),
@@ -4304,7 +4319,7 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
               subagent,
               startedAt: turn.startedAt,
               itemPositions: new Map(),
-              toolSteps: makeToolStepTracker(),
+              toolSteps: makeToolStepTracker(clock),
               nextItemOrdinal: firstCodexItemOrdinal(providerTurnOrdinal),
               fileChangeKindsByItem: new Map(),
               messagePhases: new Map(),
@@ -6537,17 +6552,7 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
               updated.set(context.providerTurnId, state);
               return updated;
             });
-            yield* failStalledProviderRetry(context, state, payload.error.codexErrorInfo).pipe(
-              // Every notice aims at the same deadline, so repeated notices cannot extend it.
-              Effect.delay(
-                Math.max(
-                  0,
-                  PROVIDER_RETRY_BUDGET_MS -
-                    (DateTime.toEpochMillis(updatedAt) - DateTime.toEpochMillis(state.startedAt)),
-                ),
-              ),
-              Effect.forkIn(scope, { startImmediately: true }),
-            );
+            yield* watchProviderRetryDeadline(context, state.startedAt);
             yield* emitProviderEvent({
               type: "turn_item.updated",
               driver: CODEX_PROVIDER,
@@ -6660,6 +6665,13 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
             const context = yield* findActiveTurn(payload.turnId);
             if (context === undefined) {
               return;
+            }
+            if (
+              payload.item.type === "agentMessage" ||
+              payload.item.type === "reasoning" ||
+              payload.item.type === "userMessage"
+            ) {
+              context.toolSteps.noteOutput();
             }
 
             if (payload.item.type === "contextCompaction") {
@@ -8206,10 +8218,8 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
           readonly failureDetails?: string;
           readonly failureErrorInfo?: CodexErrorInfo;
           readonly continueRun?: boolean;
-          readonly stalledRetry?: {
-            readonly state: ActiveCodexProviderRetry;
-            readonly failure: NonNullable<ActiveCodexTurnContext["latestProviderFailure"]>;
-          };
+          /** The start of the retry episode that outlasted its budget. */
+          readonly stalledRetryStartedAt?: DateTime.Utc;
         }) =>
           // Capacity continuation already holds the permit across finalization and restart.
           (input.continueRun ? Function.identity : turnTerminalizationPermit.withPermits(1))(
@@ -8218,15 +8228,16 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
               if (current !== input.context) {
                 return false;
               }
-              if (input.stalledRetry !== undefined) {
-                // Checked under the permit so item/started cannot clear the retry mid-finalize.
-                const retries = yield* Ref.get(providerRetries);
+              if (input.stalledRetryStartedAt !== undefined) {
+                // Read under the permit, so item/started cannot clear the retry mid-finalize and a
+                // notice that came meanwhile decides the failure.
+                const retry = (yield* Ref.get(providerRetries)).get(input.context.providerTurnId);
                 if (
-                  retries.get(input.context.providerTurnId) !== input.stalledRetry.state ||
+                  retry?.startedAt !== input.stalledRetryStartedAt ||
                   (yield* Ref.get(interruptingNativeTurns)).has(input.nativeTurnId)
                 )
                   return false;
-                input.context.latestProviderFailure ??= input.stalledRetry.failure;
+                input.context.latestProviderFailure ??= stalledProviderRetryFailure(retry);
               }
               input.context.fileChangeKindsByItem.clear();
               const providerRetry = yield* Ref.modify(providerRetries, (current) => {
@@ -8578,30 +8589,14 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
             }),
           );
 
-        // A retry that ends on 429 is the same exhaustion responseTooManyFailedAttempts reports.
         const failStalledProviderRetry = Effect.fn("CodexAdapterV2.failStalledProviderRetry")(
-          function* (
-            context: ActiveCodexTurnContext,
-            state: ActiveCodexProviderRetry,
-            errorInfo: CodexErrorInfo | null | undefined,
-          ) {
+          function* (context: ActiveCodexTurnContext, startedAt: DateTime.Utc) {
             const finalized = yield* finalizeCodexTurn({
               context,
               nativeTurnId: context.nativeTurnId,
               status: "failed",
               completedAt: yield* DateTime.now,
-              stalledRetry: {
-                state,
-                failure: {
-                  nativeMessage: state.nativeMessage,
-                  nativeCode: state.nativeCode,
-                  failure: {
-                    ...state.failure,
-                    retryable: false,
-                    ...(codexErrorHttpStatus(errorInfo) === 429 ? { class: "usage_limit" } : {}),
-                  },
-                },
-              },
+              stalledRetryStartedAt: startedAt,
             });
             if (!finalized) return;
             const nativeThreadId = yield* getNativeThreadId(context.providerThread);
@@ -8619,6 +8614,43 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
               );
           },
         );
+
+        // Every state of a retry episode keeps its start, so the deadline follows the episode
+        // across notices and onto a turn continued after a capacity failure.
+        const providerRetryDeadlines = new WeakMap<
+          DateTime.Utc,
+          { context: ActiveCodexTurnContext; expired: boolean }
+        >();
+
+        // Repeated notices cannot extend the deadline. It counts awake time: a Mac that slept
+        // through the retries has not seen the provider stall.
+        const watchProviderRetryDeadline = Effect.fnUntraced(function* (
+          context: ActiveCodexTurnContext,
+          startedAt: DateTime.Utc,
+        ) {
+          const deadline = providerRetryDeadlines.get(startedAt);
+          if (deadline !== undefined) {
+            deadline.context = context;
+            // The budget ran out while no turn of the episode could be stopped, as between attempts.
+            if (deadline.expired) {
+              yield* failStalledProviderRetry(context, startedAt).pipe(
+                Effect.forkIn(scope, { startImmediately: true }),
+              );
+            }
+            return;
+          }
+          const watched = { context, expired: false };
+          providerRetryDeadlines.set(startedAt, watched);
+          yield* sleepAwake(PROVIDER_RETRY_BUDGET_MS).pipe(
+            Effect.andThen(
+              Effect.suspend(() => {
+                watched.expired = true;
+                return failStalledProviderRetry(watched.context, startedAt);
+              }),
+            ),
+            Effect.forkIn(scope, { startImmediately: true }),
+          );
+        });
 
         // Continue the persisted history of a rejected model request without resending the prompt.
         const retryTerminalFailure = Effect.fn("CodexAdapterV2.retryTerminalFailure")(function* (
@@ -8886,7 +8918,7 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
             subagent: null,
             startedAt: now,
             itemPositions: new Map(),
-            toolSteps: makeToolStepTracker(),
+            toolSteps: makeToolStepTracker(clock),
             nextItemOrdinal: firstCodexItemOrdinal(turnInput.providerTurnOrdinal),
             fileChangeKindsByItem: new Map(),
             messagePhases: new Map(),

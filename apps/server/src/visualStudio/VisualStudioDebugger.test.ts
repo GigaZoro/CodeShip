@@ -2,6 +2,7 @@ import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, describe, expect, it } from "@effect/vitest";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
+import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Sink from "effect/Sink";
 import * as Stream from "effect/Stream";
@@ -12,6 +13,7 @@ import * as ProcessRunner from "../processRunner.ts";
 import * as VisualStudioDebugger from "./VisualStudioDebugger.ts";
 
 interface Call {
+  readonly script: string;
   readonly command: string;
   readonly args: ReadonlyArray<string>;
   readonly stdin: Array<string>;
@@ -34,6 +36,7 @@ const fakePowerShell = (reply: (call: Call) => Reply) => {
     Effect.sync(() => {
       const { args } = command as unknown as { readonly args: ReadonlyArray<string> };
       const call: Call = {
+        script: args[SCRIPT_COMMAND_INDEX - 1]!,
         command: args[SCRIPT_COMMAND_INDEX]!,
         args: args.slice(SCRIPT_COMMAND_INDEX + 1),
         stdin: [],
@@ -94,6 +97,19 @@ describe("VisualStudioDebugger", () => {
       expect(status.windows[0]?.exception?.type).toBe("System.InvalidOperationException");
     }).pipe(Effect.provide(powerShell.layer));
   });
+
+  it.effect(
+    "writes its script with the UTF-8 BOM, which Windows PowerShell needs to read it as UTF-8",
+    () => {
+      const powerShell = fakePowerShell(() => ({ stdout: line(pausedWindow) }));
+      return Effect.gen(function* () {
+        const visualStudio = yield* VisualStudioDebugger.VisualStudioDebugger;
+        yield* visualStudio.status({});
+        const script = yield* (yield* FileSystem.FileSystem).readFile(powerShell.calls[0]!.script);
+        expect([...script.subarray(0, 3)]).toEqual([0xef, 0xbb, 0xbf]);
+      }).pipe(Effect.provide([powerShell.layer, NodeServices.layer]));
+    },
+  );
 
   it.effect("fails with the helper's reason when Visual Studio cannot be reached", () => {
     const powerShell = fakePowerShell(() => ({

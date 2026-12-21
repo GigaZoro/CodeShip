@@ -97,6 +97,7 @@ type AntigravityTextRuntime = Pick<
 >;
 
 export interface AntigravityTextGenerationOptions {
+  readonly browserAuth: boolean;
   readonly profileDirectory: string;
   readonly defaultModel?: Effect.Effect<string | undefined>;
   readonly makeRuntime: (
@@ -184,6 +185,15 @@ export const makeAntigravityTextGeneration = Effect.fn("makeAntigravityTextGener
   const runAntigravityJson = Effect.fn("AntigravityTextGeneration.runJson")(
     function* <S extends Schema.Top>(input: TextGenerationOperations.Request<S>) {
       const { operation } = input;
+      // The registry may still describe the previous login when this driver starts.
+      if (!options.browserAuth) {
+        return yield* new TextGenerationError({
+          operation,
+          detail:
+            "Automatic writing requires a Google subscription. Check the active sign-in in Settings.",
+          retryable: false,
+        });
+      }
       const scope = yield* Scope.make();
       yield* Effect.addFinalizer((exit) => Scope.close(scope, exit));
       const helper = Effect.gen(function* () {

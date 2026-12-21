@@ -6,6 +6,7 @@ import {
   type OrchestrationV2ProviderCapabilities,
 } from "@t3tools/contracts";
 import { copySorted } from "@t3tools/shared/Array";
+import { hashTelemetryId } from "@t3tools/shared/telemetryId";
 
 import { compactionBlocksSteering } from "./composerDispatch.ts";
 import type { ThreadStructure } from "./models.ts";
@@ -23,6 +24,51 @@ const MERGE_BACK_BLOCKING_RUN_STATUSES = new Set<Run["status"]>([
   "running",
 ]);
 
+export type QueuedRunWaitReason =
+  | "update_drain"
+  | "quota"
+  | "repo_cap"
+  | "failure"
+  | "restart"
+  | "held";
+
+/** Why a queued run has not started yet on an idle thread, or null when it waits only behind live work. */
+export function deriveQueuedRunWaitReason(
+  run: Pick<
+    Run,
+    | "queueHeldByUpdateDrain"
+    | "queueWaitingForQuota"
+    | "queueHeldByRepoCap"
+    | "queueHeldByFailure"
+    | "queueHeldByRestart"
+    | "queueHeld"
+  >,
+): QueuedRunWaitReason | null {
+  if (run.queueHeldByUpdateDrain === true) return "update_drain";
+  if (run.queueWaitingForQuota === true) return "quota";
+  if (run.queueHeldByRepoCap === true) return "repo_cap";
+  if (run.queueHeldByFailure !== undefined) return "failure";
+  if (run.queueHeldByRestart === true) return "restart";
+  if (run.queueHeld === true) return "held";
+  return null;
+}
+
+const QUEUED_RUN_WAIT_REASON_MESSAGES = {
+  update_drain: msg("Waiting for update"),
+  quota: msg("Waiting for usage limit"),
+  repo_cap: msg("Waiting for repository slot"),
+  failure: msg("Paused after error"),
+  restart: msg("Paused after restart"),
+  held: msg("Paused"),
+} as const satisfies Record<QueuedRunWaitReason, ReturnType<typeof msg>>;
+
+export function queuedRunWaitReasonLabel(
+  reason: QueuedRunWaitReason,
+  resolve: typeof t = t,
+): string {
+  return resolve(QUEUED_RUN_WAIT_REASON_MESSAGES[reason]);
+}
+
 export interface QueuedThreadRun {
   readonly run: Run;
   readonly text: string;
@@ -31,6 +77,9 @@ export interface QueuedThreadRun {
   readonly context?: Message["context"];
   /** Carries the attribution a sent message shows: automation, agent sender, or guest. */
   readonly message?: Message;
+  readonly waitReason?: QueuedRunWaitReason;
+  /** Whether this specific row can be steered into the active turn (accounting owner + fresh context). */
+  readonly canPromoteToSteer?: boolean;
 }
 
 export interface ThreadQueueWorkflowState {
@@ -117,8 +166,10 @@ export function runStopRequested(
   runId: Run["id"] | null | undefined,
 ): boolean {
   if (projection == null || runId == null) return false;
-  return projection.turnItems.some(
-    (item) => item.runId === runId && item.type === "run_interrupt_request",
+  return (
+    projection.turnItems?.some(
+      (item) => item.runId === runId && item.type === "run_interrupt_request",
+    ) ?? false
   );
 }
 
@@ -181,6 +232,83 @@ export function getUserQueuedThreadRuns(
   );
 }
 
+function queuedRunDrainAuthor(message: Message | undefined): "person" | "automatic" {
+  return message !== undefined &&
+    message.createdBy === "user" &&
+    (message.creationSource === "web" || message.creationSource === "mobile") &&
+    message.scheduledTaskId === undefined
+    ? "person"
+    : "automatic";
+}
+
+function originalMessageDemandId(threadId: string, messageId: string): string {
+  return `demand:${hashTelemetryId(JSON.stringify(["message", threadId, messageId]))}`;
+}
+
+function queuedRunCanPromoteToSteer(input: {
+  readonly threadId: Projection["thread"]["id"];
+  readonly hasMessages: boolean;
+  readonly activeRun: Run | null;
+  readonly run: Run;
+  readonly message: Message | undefined;
+  readonly threadCanPromoteToSteer: boolean;
+  readonly promoteSkipsCompaction: boolean;
+}): boolean {
+  if (!input.threadCanPromoteToSteer || input.activeRun === null) return false;
+  if (
+    !input.promoteSkipsCompaction &&
+    (input.run.freshContext === true || input.run.outputSchema !== undefined)
+  ) {
+    return false;
+  }
+  if (input.run.readOnlyGuestShare === true && input.activeRun.readOnlyGuestShare !== true) {
+    return false;
+  }
+  const ownerMessage =
+    input.message === undefined
+      ? !input.hasMessages &&
+        input.run.demandId === undefined &&
+        input.activeRun.demandId === undefined
+      : input.message.context?.guest === undefined &&
+        (input.message.createdBy === undefined && input.message.creationSource === undefined
+          ? input.message.scheduledTaskId === undefined
+          : queuedRunDrainAuthor(input.message) === "person") &&
+        (input.run.demandId === undefined ||
+          input.run.demandId === originalMessageDemandId(input.threadId, input.message.id));
+  if (
+    !ownerMessage &&
+    !(input.run.demandId != null && input.run.demandId === input.activeRun.demandId)
+  ) {
+    return false;
+  }
+  return true;
+}
+
+/** Whether a queued row can start immediately on an idle thread. */
+export function canSendQueuedRunNow(
+  workflow: Pick<ThreadQueueWorkflowState, "canSendNow"> | null | undefined,
+  entry: Pick<QueuedThreadRun, "run" | "waitReason">,
+): boolean {
+  const waitReason = entry.waitReason ?? deriveQueuedRunWaitReason(entry.run);
+  return workflow?.canSendNow === true && waitReason !== "update_drain";
+}
+
+/** Whether a queued row can steer into the active turn (respecting per-row ownership and freshContext). */
+export function canPromoteQueuedRun(
+  workflow:
+    | Pick<ThreadQueueWorkflowState, "canPromoteToSteer" | "promoteSkipsCompaction">
+    | null
+    | undefined,
+  entry: Pick<QueuedThreadRun, "run" | "canPromoteToSteer">,
+): boolean {
+  if (entry.canPromoteToSteer !== undefined) return entry.canPromoteToSteer;
+  return (
+    workflow?.canPromoteToSteer === true &&
+    (workflow.promoteSkipsCompaction === true ||
+      (entry.run.freshContext !== true && entry.run.outputSchema === undefined))
+  );
+}
+
 export function deriveThreadQueueWorkflowState(
   projection: Projection,
   resolve: typeof t = t,
@@ -200,13 +328,49 @@ export function deriveThreadQueueWorkflowState(
     projection.providerTurns.some(
       (turn) => turn.runAttemptId === activeRun.activeAttemptId && turn.status === "running",
     );
-  const queuedRuns = copySorted(
+  const activeRunStopRequested = runStopRequested(projection, activeRun?.id);
+  const threadCanPromoteToSteer =
+    promoteSkipsCompaction ||
+    (!activeRunStopRequested &&
+      (((activeRun?.status === "preparing" || activeRun?.status === "starting") &&
+        (capabilities === undefined || canSteer)) ||
+        (hasSteerableProviderTurn && canSteer)));
+  const sortedQueuedRuns = copySorted(
     getUserQueuedThreadRuns(projection),
     (left, right) =>
       (left.queuePosition ?? left.ordinal) - (right.queuePosition ?? right.ordinal) ||
       left.ordinal - right.ordinal,
   ).map((run) => {
     const message = projection.messages.find((candidate) => candidate.id === run.userMessageId);
+    return { run, message, drainAuthor: queuedRunDrainAuthor(message) };
+  });
+  // Automatic drains only hold automatic/agent messages, never a person's client message.
+  // Full drains hold both, so a held person run implies every queued author waits on the drain.
+  const personHeldByUpdateDrain =
+    activeRun === null &&
+    sortedQueuedRuns.some(
+      ({ run, drainAuthor }) => drainAuthor === "person" && run.queueHeldByUpdateDrain === true,
+    );
+  const automaticHeldByUpdateDrain =
+    activeRun === null &&
+    (personHeldByUpdateDrain ||
+      sortedQueuedRuns.some(
+        ({ run, drainAuthor }) =>
+          drainAuthor === "automatic" && run.queueHeldByUpdateDrain === true,
+      ));
+  const queuedRuns = sortedQueuedRuns.map(({ run, message, drainAuthor }) => {
+    const inheritedDrain =
+      drainAuthor === "person" ? personHeldByUpdateDrain : automaticHeldByUpdateDrain;
+    const waitReason = inheritedDrain ? "update_drain" : deriveQueuedRunWaitReason(run);
+    const canPromote = queuedRunCanPromoteToSteer({
+      threadId: projection.thread.id,
+      hasMessages: projection.messages.length > 0,
+      activeRun,
+      run,
+      message,
+      threadCanPromoteToSteer,
+      promoteSkipsCompaction,
+    });
     return {
       run,
       // A queued guest message shows the guest's words; the agent still gets the attributed text.
@@ -215,8 +379,12 @@ export function deriveThreadQueueWorkflowState(
       messageId: run.userMessageId,
       ...(message?.context ? { context: message.context } : {}),
       ...(message ? { message } : {}),
+      ...(waitReason === null ? {} : { waitReason }),
+      ...(threadCanPromoteToSteer ? { canPromoteToSteer: canPromote } : {}),
     };
   });
+  const allQueuedHeldByUpdateDrain =
+    queuedRuns.length > 0 && queuedRuns.every((entry) => entry.waitReason === "update_drain");
 
   return {
     activeRun,
@@ -224,13 +392,10 @@ export function deriveThreadQueueWorkflowState(
     isHeld: projection.runs.some((run) => run.status === "queued" && run.queueHeld === true),
     canSendNow:
       activeRun === null &&
+      !allQueuedHeldByUpdateDrain &&
       projection.thread.archivedAt == null &&
       projection.thread.deletedAt == null,
-    canPromoteToSteer:
-      promoteSkipsCompaction ||
-      ((activeRun?.status === "preparing" || activeRun?.status === "starting") &&
-        (capabilities === undefined || canSteer)) ||
-      (hasSteerableProviderTurn && canSteer),
+    canPromoteToSteer: threadCanPromoteToSteer,
     promoteSkipsCompaction,
     canStopAndSend:
       hasSteerableProviderTurn &&

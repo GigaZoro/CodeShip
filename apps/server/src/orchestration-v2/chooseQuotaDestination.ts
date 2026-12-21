@@ -2,16 +2,18 @@ import type { NodeId, ProjectId, ThreadId } from "@t3tools/contracts/baseSchemas
 import type { DelegatedTaskRole } from "@t3tools/contracts/delegatedTaskRole";
 import { isReasoningEffortOption } from "@t3tools/contracts/model";
 import {
-  AutoCapabilityTier,
   type AutoRouteExclusion,
   ModelSelection,
   type AutoRoutingConstraints,
 } from "@t3tools/contracts/modelSelection";
 import type { AutoRouteDecision } from "@t3tools/contracts/orchestrationV2";
 import {
+  bindWorkflowParticipant,
   type ProviderWorkflowParticipation,
   type LinkedWorkflowSeat,
   type ProviderWorkflowParticipant,
+  waivableWorkflowParticipants,
+  workflowDependents,
   workflowParticipant,
   workflowTargetRank,
 } from "@t3tools/contracts/providerWorkflow";
@@ -22,7 +24,7 @@ import {
   withLegacyThinkingLevelOption,
 } from "@t3tools/shared/model";
 import {
-  quotaAwareAutoModelTier,
+  quotaAwareAutoTierDistance,
   resolveQuotaAwareAutoProfiles,
   supportsNativeAutoOptions,
 } from "@t3tools/shared/serverSettings";
@@ -39,6 +41,7 @@ import {
 } from "./AccountRouting.ts";
 import {
   autoQuotaAccountBinding,
+  manualQuotaBinding,
   autoQuotaCapacities,
   earliestAutoQuotaRecovery,
   type AutoQuotaEntitlement,
@@ -53,19 +56,25 @@ import {
 import {
   chooseAutoQuotaRoute,
   prepareAutoQuotaCandidates,
-  rotatedAutoQuotaRoute,
+  quotaPoolSignature,
   type AutoQuotaCandidate,
   type AutoQuotaPoolFacts,
 } from "./autoQuotaPolicy.ts";
 import {
   captureQuotaSamples,
-  readQuotaRotationStarts,
   readQuotaRuns,
   readQuotaSamples,
   usageHistoryForRoutingMs,
 } from "./AutoQuotaHistory.ts";
 
 import { readAcceptedQuotaWorkflows, type WorkflowAssignmentRetry } from "./AutoWorkflowDemand.ts";
+import {
+  dependentsText,
+  workflowDeclarationMissing,
+  workflowParticipantRefusal,
+  workflowRefusal,
+  workflowTargetsText,
+} from "./workflowRefusal.ts";
 import {
   autoWorkflowPressure,
   prospectiveProviderExchange,
@@ -75,6 +84,7 @@ import {
 } from "./autoWorkflowProtection.ts";
 
 interface DestinationOptions {
+  readonly requestId?: string;
   readonly retryWorkflowAssignment?: WorkflowAssignmentRetry;
   readonly requesterThreadId?: ThreadId;
   readonly linkedSeat?: LinkedWorkflowSeat;
@@ -119,11 +129,27 @@ const acceptedDemand = Effect.fn("AutoQuota.acceptedDemand")(function* (
       return null;
   } else if (
     source &&
-    (member ||
-      (options.requesterThreadId && source.parentThreadId !== options.requesterThreadId) ||
+    ((options.requesterThreadId && source.parentThreadId !== options.requesterThreadId) ||
       (source.projectId !== projectId && !options.requesterThreadId))
-  )
-    return null;
+  ) {
+    return { refusal: workflowDeclarationMissing(id) };
+  } else {
+    const rounds = source?.rounds ?? (workflow.declaredBy ? undefined : workflow.rounds);
+    const roster = [...(source?.members ?? [])].map(([participant, accepted]) => ({
+      participant,
+      taskId: accepted.taskId,
+      status: accepted.status,
+      driver: accepted.driver,
+    }));
+    // Auto reads only active workflows, so here a finished declaration looks the same as a missing one.
+    const refusal = rounds
+      ? workflowParticipantRefusal({ membership: workflow, rounds, roster, role: options.role })
+      : workflowRefusal(
+          "declaration_inactive",
+          `Workflow declaration "${id}" is not active in this parent thread: none of its tasks is running or awaiting delivery, its declaring run was stopped, or it does not exist. Auto routes only participants of active workflows, so name a target for this participant, or declare a new workflow with rounds.`,
+        );
+    if (refusal) return { refusal };
+  }
   const rounds = source?.rounds ?? (!workflow.declaredBy && !retry ? workflow.rounds : undefined);
   const round = rounds?.find((r) => r.participants.some((p) => p.id === workflow.participant));
   const seat = round?.participants.find((p) => p.id === workflow.participant);
@@ -136,50 +162,34 @@ const acceptedDemand = Effect.fn("AutoQuota.acceptedDemand")(function* (
     projectId: source?.projectId ?? projectId,
     rounds,
     assignments,
+    ...(source ? { members: source.members } : {}),
+    ...(source?.ended ? { ended: source.ended } : {}),
   };
   if (plan.projectId === projectId) {
     const index = plans.findIndex((p) => p.declarationTaskId === id);
     if (index === -1) plans.push(plan);
     else plans[index] = plan;
   }
-  // A reassignment must preserve the original target accepted by a later participant.
-  const dependent =
-    retry && source
-      ? rounds.flatMap((r) =>
-          r.participants.flatMap((p) => {
-            const accepted = source.members.get(p.id);
-            if (
-              !accepted ||
-              !p.targets?.some((target) => target.differentDriverFrom?.includes(seat.id))
-            )
-              return [];
-            if (!accepted.selection) return [{ driver: accepted.driver, unknown: true }];
-            const rank = workflowTargetRank(
-              p,
-              accepted.driver,
-              accepted.selection,
-              source.assignments,
-              accepted.environmentId,
-            );
-            return rank === null || p.targets[rank]?.differentDriverFrom?.includes(seat.id)
-              ? [{ driver: accepted.driver, unknown: rank === null }]
-              : [];
-          }),
-        )
-      : [];
+  const waivable = waivableWorkflowParticipants(rounds, source?.ended);
+  // A later participant keeps the target it was accepted with: a reassignment, and a seat that
+  // joins after one accepted while its reference here was waived, must take another driver.
+  const dependent = source ? workflowDependents(rounds, seat.id, source.members, waivable) : [];
   const used = new Set(
     round.participants.flatMap((p) => (assignments.has(p.id) ? [assignments.get(p.id)!] : [])),
   );
   const remaining = round.participants.filter((p) => !assignments.has(p.id)).length;
   const needsNewDriver = used.size + remaining - 1 < (round.minimumDistinctDrivers ?? 0);
+  // An unknown route may need any driver other than the original, so a reassignment keeps it.
   const allowedDriver = (driver: ServerProvider["driver"]) =>
     (!needsNewDriver || !used.has(driver)) &&
     (driver === retry?.expectedDriver ||
-      !dependent.some((peer) => peer.unknown || peer.driver === driver));
+      !dependent.some((peer) => (retry !== undefined && peer.unknown) || peer.driver === driver));
   return {
     plans,
     plan,
     seat,
+    waivable,
+    dependent,
     allowedDriver,
     claim: { declarationTaskId: id, participant: seat.id },
   };
@@ -190,7 +200,7 @@ export const quotaWorkflowSeats = Effect.fn("AutoQuota.workflowSeats")(function*
   options: DestinationOptions,
 ) {
   const demand = yield* acceptedDemand(projectId, options);
-  if (!demand) return [];
+  if (!demand || "refusal" in demand) return [];
   const local = demand.plans.flatMap((plan) =>
     plan.rounds.flatMap((round) =>
       round.participants.filter((member) => !plan.assignments.has(member.id)),
@@ -309,15 +319,9 @@ function preferredInstanceRoutes(
   return [...preferred.values()].flat();
 }
 
-const spendsLastTurn = (c: AutoQuotaCandidate) => c.budgets?.some((w) => w.remaining < 1) ?? false;
-const sameProtectedChoice = (a: AutoQuotaCandidate, b: AutoQuotaCandidate) =>
-  a.route.onCredits === b.route.onCredits &&
-  a.facts.acceptedContributionsLost === b.facts.acceptedContributionsLost &&
-  a.facts.prospectiveContributionsLost === b.facts.prospectiveContributionsLost &&
-  spendsLastTurn(a) === spendsLastTurn(b);
 const sameFuturePools = (a: AutoQuotaCandidate, b: AutoQuotaCandidate) =>
   a.route.onCredits === b.route.onCredits &&
-  a.route.windows.length === b.route.windows.length &&
+  quotaPoolSignature(a) === quotaPoolSignature(b) &&
   a.route.windows.every((window, i) => {
     const other = b.route.windows[i];
     if (!other || window.id !== other.id) return false;
@@ -354,6 +358,15 @@ function protectQuotaCandidates(
   plans: readonly QuotaWorkflow[],
   claim?: WorkflowQuotaClaim,
 ) {
+  // The hypothetical provider exchange cannot reserve a turn when no route
+  // has a price. Always evaluate real workflows, even with no cost history.
+  if (
+    !plans.length &&
+    !claim &&
+    candidates.every((c) => !c.budgets) &&
+    future.every((r) => !r.meters)
+  )
+    return candidates;
   const charges = candidates.map((c) => chargeRoute(projectId, c));
   const pressure = autoWorkflowPressure(
     charges,
@@ -602,12 +615,13 @@ const chooseRoute = Effect.fn("AutoQuota.chooseRoute")(function* (
   options: DestinationOptions,
 ) {
   const demand = yield* acceptedDemand(context.projectId, options);
-  if (!demand)
+  if (!demand || "refusal" in demand)
     return {
       kind: "unavailable" as const,
       recovery: { kind: "unknown" as const, selection: null },
       limited: undefined,
       exclusions: routeExclusions(context, undefined, options.requiredOptions, undefined),
+      workflowRefusal: demand?.refusal,
     };
   const { plans, plan, claim } = demand;
   const role =
@@ -633,24 +647,29 @@ const chooseRoute = Effect.fn("AutoQuota.chooseRoute")(function* (
   }));
   const effectivePlan =
     claim && futurePlans.find((p) => p.declarationTaskId === claim.declarationTaskId);
-  const seat =
-    (options.linkedSeat ? applyRolePin(options.linkedSeat.participant) : undefined) ??
+  const declaredSeat =
     (claim && effectivePlan
       ? workflowParticipant(effectivePlan.rounds, claim.participant)
-      : undefined) ??
-    (demand.seat ? applyRolePin(demand.seat) : undefined);
+      : undefined) ?? (demand.seat ? applyRolePin(demand.seat) : undefined);
+  // The sending environment binds a linked seat; it alone knows the workflow's other tasks.
+  const seat = options.linkedSeat
+    ? applyRolePin(options.linkedSeat.participant)
+    : declaredSeat && plan && demand.waivable
+      ? bindWorkflowParticipant(declaredSeat, plan.assignments, demand.waivable)
+      : declaredSeat;
   const futureSeats = futurePlans
     .flatMap((p) => p.rounds.flatMap((r) => r.participants.filter((s) => !p.assignments.has(s.id))))
     .slice(0, 128);
   const { capabilityTier, minTier } = options.routingConstraints ?? {};
-  const tierOf = (selection: ModelSelection) => {
-    const model = context.providers
-      .find((p) => p.instanceId === selection.instanceId)
-      ?.models.find((m) => m.slug === selection.model);
-    return model ? quotaAwareAutoModelTier(model) : null;
-  };
-  const preferredTier = (candidate: AutoQuotaCandidate) =>
-    tierOf(candidate.route.selection) === capabilityTier;
+  const tierDistance = (selection: ModelSelection) =>
+    quotaAwareAutoTierDistance(
+      context.providers
+        .find((p) => p.instanceId === selection.instanceId)
+        ?.models.find((m) => m.slug === selection.model) ?? { slug: selection.model },
+      options.routingConstraints,
+    );
+  const candidateTierDistance = (candidate: AutoQuotaCandidate) =>
+    tierDistance(candidate.route.selection) ?? Infinity;
   const currentSelections = selectionsForSeat(
     context,
     seat,
@@ -659,12 +678,7 @@ const chooseRoute = Effect.fn("AutoQuota.chooseRoute")(function* (
   ).filter((selection) => {
     const provider = context.providers.find((p) => p.instanceId === selection.instanceId)!;
     if (options.accepts && !options.accepts(provider, selection)) return false;
-    if (minTier === undefined) return true;
-    const tier = tierOf(selection);
-    return (
-      tier !== null &&
-      AutoCapabilityTier.literals.indexOf(tier) >= AutoCapabilityTier.literals.indexOf(minTier)
-    );
+    return tierDistance(selection) !== null;
   });
   const future: readonly ProviderWorkflowParticipant[] = futureSeats.length
     ? futureSeats
@@ -682,7 +696,9 @@ const chooseRoute = Effect.fn("AutoQuota.chooseRoute")(function* (
   const accounts = autoQuotaCapacities({ ...context, selections });
   const now = context.nowMs;
   const since = now - usageHistoryForRoutingMs;
-  const epochStartMs = Math.floor(now / hourMs) * hourMs;
+  // Use a sliding hour of committed starts. Crossing a wall-clock boundary
+  // must not suddenly erase the previous request in a burst.
+  const epochStartMs = Math.max(0, now - hourMs);
   yield* captureQuotaSamples(accounts, now);
   const rows = yield* readQuotaRuns(
     [...context.executableInstanceIds],
@@ -698,53 +714,48 @@ const chooseRoute = Effect.fn("AutoQuota.chooseRoute")(function* (
     })),
     (row) => row.definitionKey,
   );
-  const runs = rows.map((row) => ({
-    ...row,
-    modelSelection: Option.getOrNull(decodeSelection(row.selection)),
-  }));
   const current = new Map(context.providers.map((provider) => [provider.instanceId, provider]));
-  const byRun = [...new Map(runs.map((run) => [run.run_id, run])).values()];
-  const decisions = byRun
-    .filter((run) => run.auto_decided !== null)
-    .map((run) => ({
-      ...run,
-      at: Date.parse(run.auto_decided!),
-    }));
-  const observedStarts = decisions.filter((run) => run.at >= now - 24 * hourMs);
-  const arrivals = observedStarts.length >= 3 ? observedStarts.length / 24 : null;
-  const nativeStarts = yield* readQuotaRotationStarts(
-    [...context.executableInstanceIds],
-    DateTime.formatIso(DateTime.makeUnsafe(since)),
-    DateTime.formatIso(DateTime.makeUnsafe(now)),
+  const bindings = new Map(
+    context.providers.map((p) => [p.instanceId, autoQuotaAccountBinding(p, context.settings)]),
   );
-  const providerRotation = new Map<string, number>();
-  const entitlementRotation = new Map<string, number>();
-  const instanceRotation = new Map<ModelSelection["instanceId"], number>();
-  const latest = <K>(rotation: Map<K, number>, key: K, at: number) =>
-    rotation.set(key, Math.max(rotation.get(key) ?? -Infinity, at));
-  // A decision commits inside the admission permit, before its native turn starts, so the next
-  // request in a burst already rotates past it.
-  const rotationEvents = [
-    ...decisions.flatMap((run) => (run.driver === null ? [] : [{ ...run, driver: run.driver }])),
-    ...nativeStarts.map((start) => ({ ...start, at: Date.parse(start.started) })),
-  ];
-  for (const event of rotationEvents) {
-    if (current.get(event.account)?.driver !== event.driver || !Number.isFinite(event.at)) continue;
-    latest(providerRotation, event.driver, event.at);
-    latest(instanceRotation, event.account, event.at);
-    const entitlement = accounts.find(
-      (account) =>
-        account.driver === event.driver &&
-        (event.owner === null || event.owner === account.key) &&
-        account.routes.some((route) => route.selection.instanceId === event.account),
-    );
-    if (entitlement?.key != null) latest(entitlementRotation, entitlement.key, event.at);
-  }
+  const runs = rows.map((row) => {
+    const modelSelection = Option.getOrNull(decodeSelection(row.selection));
+    const provider = current.get(row.account);
+    const manual =
+      row.auto_decided === null &&
+      row.manual_binding !== null &&
+      row.attempt_id !== null &&
+      modelSelection !== null &&
+      provider !== undefined &&
+      manualQuotaBinding(provider, context.settings, modelSelection, row.attempt_id) ===
+        row.manual_binding;
+    return { ...row, modelSelection, manual };
+  });
+  // A decision commits under the admission permit before native work starts.
+  // Native starts provide cost evidence only, never recency or demand.
+  const decisions = [...new Map(runs.map((run) => [run.run_id, run])).values()].flatMap((run) => {
+    if (
+      run.auto_decided === null ||
+      !run.owner ||
+      current.get(run.account)?.driver !== run.driver ||
+      (run.binding !== null && run.binding !== bindings.get(run.account))
+    )
+      return [];
+    const at = Date.parse(run.auto_decided);
+    return at >= since && at <= now ? [{ ...run, at }] : [];
+  });
+  const arrivals = decisions.filter((run) => run.at >= now - 24 * hourMs).length / 24;
+  const latest = (events: typeof decisions) =>
+    events.reduce<number | null>((last, event) => Math.max(last ?? 0, event.at), null);
   const facts = (account: AutoQuotaEntitlement, route: AutoQuotaRoute, seriesClass: string) => {
     const sameAccount = accounts.find((a) => a.driver === account.driver && a.key === account.key)!;
     const aliases = new Set(sameAccount.routes.map((member) => member.selection.instanceId));
     const matching = runs.filter((run) =>
-      run.owner !== null ? run.owner === account.key : aliases.has(run.account),
+      run.owner !== null
+        ? run.owner === account.key &&
+          run.driver === account.driver &&
+          (run.binding === null || run.binding === bindings.get(run.account))
+        : aliases.has(run.account),
     );
     const entitlementStarts = decisions.filter(
       (run) => run.driver === account.driver && run.owner === account.key,
@@ -770,7 +781,8 @@ const chooseRoute = Effect.fn("AutoQuota.chooseRoute")(function* (
           {
             id: run.native_id,
             series:
-              run.modelSelection && run.owner === account.key
+              run.modelSelection &&
+              (run.manual || (run.owner !== null && run.owner === account.key))
                 ? autoQuotaSeriesKey(
                     definition,
                     run.modelSelection,
@@ -793,24 +805,53 @@ const chooseRoute = Effect.fn("AutoQuota.chooseRoute")(function* (
         nowMs: now,
       });
       const calibration = estimateAutoQuotaConsumption(series, intervals, since, now);
-      const refill = observedAutoQuotaRefill(series, intervals, since, now);
+      const refill =
+        declaredWindow?.refillKind === "renew" && declaredWindow.resetsAt === window.resetsAt
+          ? { kind: "renew" as const }
+          : observedAutoQuotaRefill(series, intervals, since, now);
       const measuredAt = Date.parse(window.observedAt ?? "");
-      const outstanding = new Set(
-        relevant.flatMap((run) => {
-          if (run.native_id !== null) {
-            return run.native_end === null ||
-              Date.parse(run.native_end) + (calibration?.chargeDelayMs ?? 0) > measuredAt
-              ? [run.native_id]
-              : [];
-          }
-          return run.completed === null ? [run.run_id] : [];
-        }),
-      );
+      // Streams update inside turns. Neither an expired meter nor a completed
+      // turn that saw a reading keeps an unpriced weekly balance pending.
+      const streamed = provider.usageLimits?.streamOnly && route.expiringPlanResetMs !== undefined;
+      const outstanding = new Set<string>();
+      const active = new Set<string>();
+      const started = new Set<string>();
+      for (const run of relevant) {
+        if (
+          run.completed === null &&
+          run.deleted_at === null &&
+          (run.status === "running" || run.status === "waiting")
+        )
+          active.add(run.run_id);
+        if (run.native_id === null) continue;
+        if (
+          streamed &&
+          run.native_end &&
+          (window.timeToResetMs === 0 ||
+            (!calibration && run.native_start && Date.parse(run.native_start) < measuredAt))
+        ) {
+          started.add(run.run_id);
+          continue;
+        }
+        if (
+          run.native_end === null ||
+          Date.parse(run.native_end) + (calibration?.chargeDelayMs ?? 0) > measuredAt
+        ) {
+          outstanding.add(run.native_id);
+          started.add(run.run_id);
+        }
+      }
+      // A queued request and the native turn it spawned represent the same debit.
+      for (const run of relevant) {
+        if (run.completed === null && run.deleted_at === null && !started.has(run.run_id))
+          outstanding.add(run.run_id);
+      }
       pools.set(definition, {
         calibration,
+        activeRuns: active.size,
         outstandingTurns: outstanding.size,
         protectedTurns: 0,
-        refill: refill === null ? null : { kind: "add", percent: refill },
+        refill: typeof refill === "number" ? { kind: "add", percent: refill } : refill,
       });
     }
     return {
@@ -820,10 +861,10 @@ const chooseRoute = Effect.fn("AutoQuota.chooseRoute")(function* (
       acceptedContributionsLost: 0,
       prospectiveContributionsLost: 0,
       flexibleStartsInEpoch: entitlementStarts.filter((run) => run.at >= epochStartMs).length,
-      lastProviderStart: providerRotation.get(account.driver) ?? null,
-      lastEntitlementStart:
-        account.key === null ? null : (entitlementRotation.get(account.key) ?? null),
-      lastInstanceStart: instanceRotation.get(route.selection.instanceId) ?? null,
+      // Provider and instance recency only exist in the offline rotation baseline.
+      lastProviderStart: null,
+      lastEntitlementStart: account.key === null ? null : latest(entitlementStarts),
+      lastInstanceStart: null,
     };
   };
   const prepare = (selections: readonly ModelSelection[], seriesClass: string) => {
@@ -866,23 +907,20 @@ const chooseRoute = Effect.fn("AutoQuota.chooseRoute")(function* (
     futurePlans,
     claim,
   );
-  const candidates = preferredInstanceRoutes(
-    protectedRoutes,
-    currentSelections,
-    (a, b) =>
-      sameProtectedChoice(a, b) &&
-      (capabilityTier === undefined || preferredTier(a) === preferredTier(b)),
-  );
+  // Keep catalog order for equivalent profiles. The ranker groups aliases
+  // only after funding, workflow and tier constraints and pool scoring.
+  const candidates = protectedRoutes;
   const result = chooseAutoQuotaRoute(
     candidates,
     {
       nowMs: now,
       epochStartMs,
       expiryHorizonMs: 24 * hourMs,
-      flexibleArrivalsPerHour: arrivals,
+      flexibleArrivalsPerHour: arrivals || null,
     },
     context.providers.find((p) => p.instanceId === options.reviewOfInstanceId)?.driver,
-    capabilityTier === undefined ? undefined : preferredTier,
+    candidateTierDistance,
+    options.requestId,
   );
   const eligibleAccounts = accounts.map((a) => ({
     ...a,
@@ -908,6 +946,13 @@ const chooseRoute = Effect.fn("AutoQuota.chooseRoute")(function* (
       kind: "unavailable" as const,
       recovery,
       exclusions,
+      workflowRefusal:
+        claim && seat && eligibleAccounts.every((account) => account.routes.length === 0)
+          ? workflowRefusal(
+              "no_route",
+              `Auto found no eligible route for workflow participant "${seat.id}", which permits: ${workflowTargetsText(seat, assigned ?? new Map())}.${dependentsText(seat.id, demand.dependent ?? [], options.retryWorkflowAssignment?.expectedDriver)}`,
+            )
+          : undefined,
       ...(limitedDriver !== null && limitedAccounts.length > 0
         ? { limited: { driver: limitedDriver, accounts: limitedAccounts } }
         : {}),
@@ -987,6 +1032,6 @@ const chooseRoute = Effect.fn("AutoQuota.chooseRoute")(function* (
         ? ("known" as const)
         : ("unknown" as const),
     comparisonFailure: result.comparisonFailure,
-    rotation: rotatedAutoQuotaRoute(candidates).route.selection,
+    replay: result.replay,
   };
 });

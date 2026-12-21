@@ -12,10 +12,13 @@ import * as GitVcsDriver from "../vcs/GitVcsDriver.ts";
 import { reviewCheckoutProblem } from "../vcs/projectWorktree.ts";
 import { isWithinRoot } from "./KnownWorkspaces.ts";
 import { makeWorktreeRecovery } from "./restoreMissingWorktree.ts";
+import { SAVED_WORK_PREFIX } from "./WorktreeOwnershipStore.ts";
 import { canonicalize, foldedWorkspacePath, withWorkspaceLease } from "./workspaceLease.ts";
 import {
   formatWorkspaceRecoveryNotice,
+  isWorkspaceDiskFull,
   isWorkspaceGitTimeout,
+  isWorktreeRecreateError,
   makeOwnershipReads,
   WorkspaceGuard,
   WorkspaceMissingDiagnostic,
@@ -31,6 +34,7 @@ import {
 
 export {
   formatWorkspaceRecoveryNotice,
+  isWorkspaceBreakerTripped,
   layerNoop,
   MANAGED_WORKTREE_LOCK_REASON,
   WorkspaceGuard,
@@ -98,15 +102,17 @@ const makeWorkspaceGuard = Effect.gen(function* () {
           Effect.map((key) => {
             if (value === null) memoryBreakers.delete(key);
             else memoryBreakers.set(key, value);
+            return true;
           }),
         )
-      : ownershipStore
-          .writeRecoveryBreaker(worktreePath, value)
-          .pipe(
-            Effect.catch((cause) =>
-              Effect.logWarning("failed to persist the workspace recovery breaker", { cause }),
+      : ownershipStore.writeRecoveryBreaker(worktreePath, value).pipe(
+          Effect.as(true),
+          Effect.catch((cause) =>
+            Effect.logWarning("failed to persist the workspace recovery breaker", { cause }).pipe(
+              Effect.as(false),
             ),
-          );
+          ),
+        );
   const recordHead = Effect.fn("WorkspaceGuard.recordHead")(function* (
     thread: WorktreeThread,
     worktreePath: string,
@@ -144,6 +150,16 @@ const makeWorkspaceGuard = Effect.gen(function* () {
       Effect.mapError((cause) => new WorktreeRecreateError({ worktreePath, branch, cause })),
     );
     if (yield* isReserved(worktreePath)) {
+      const reservation = yield* workspaceRow(worktreePath);
+      if (reservation?.releaseStage && reservation.durableRef?.startsWith(SAVED_WORK_PREFIX)) {
+        if (
+          reservation.releaseStage !== "setup" ||
+          reservation.state !== "active" ||
+          (options.entryPoint !== "turn-start" && options.entryPoint !== "send")
+        )
+          return yield* fail("release_pending");
+        return { _tag: "reserved" } as const;
+      }
       if (options.overrideUnheldRelease) {
         if (!(yield* releaseYields(worktreePath))) return yield* fail("release_held");
       } else if (options.entryPoint === "turn-start" || options.entryPoint === "send") {
@@ -187,8 +203,23 @@ const makeWorkspaceGuard = Effect.gen(function* () {
         refreshIndexInBackground: options.refreshIndexInBackground ?? true,
       })
       .pipe(
-        Effect.tapError((cause) =>
-          isWorkspaceGitTimeout(cause) ? Effect.void : writeBreaker(worktreePath, epoch),
+        Effect.catchIf(
+          (cause) => !isWorkspaceGitTimeout(cause) && !isWorkspaceDiskFull(cause),
+          (cause) =>
+            writeBreaker(worktreePath, epoch).pipe(
+              Effect.flatMap((written) =>
+                Effect.fail(
+                  written && isWorktreeRecreateError(cause) && !cause.breakerTripped
+                    ? new WorktreeRecreateError({
+                        worktreePath: cause.worktreePath,
+                        branch: cause.branch,
+                        cause: cause.cause,
+                        breakerTripped: true,
+                      })
+                    : cause,
+                ),
+              ),
+            ),
         ),
       );
     yield* writeBreaker(worktreePath, null);
@@ -329,12 +360,15 @@ export const layer = Layer.effect(
       reviewCheckoutProblem: Effect.fn("WorkspaceGuard.reviewCheckoutProblem")(
         (target: Parameters<typeof reviewCheckoutProblem>[1]) => reviewCheckoutProblem(git, target),
       ),
-      restore: Effect.fn("WorkspaceGuard.restore")(function* (thread: WorktreeThread) {
+      restore: Effect.fn("WorkspaceGuard.restore")(function* (
+        thread: WorktreeThread,
+        { explicitRetry }: { readonly explicitRetry: boolean },
+      ) {
         const worktreePath = thread.worktreePath;
         if (worktreePath === null) return;
         const outcome = yield* withWorkspaceLease(
           path.resolve(worktreePath),
-          guard.ensure(thread, { entryPoint: "send", explicitRetry: true }),
+          guard.ensure(thread, { entryPoint: "send", explicitRetry }),
         ).pipe(
           Effect.catchTags({
             WorkspaceLeasePathError: (cause) =>

@@ -7,7 +7,11 @@ import {
 } from "@t3tools/contracts";
 import { Atom } from "effect/reactivity";
 import { useUsageLimitNow } from "../../hooks/useUsageNow";
-import { CHATGPT_USAGE_URL, limitAccountWorkspaces } from "@t3tools/shared/usageLimits";
+import {
+  CHATGPT_USAGE_URL,
+  collectLimitAccounts,
+  limitAccountWorkspaces,
+} from "@t3tools/shared/usageLimits";
 import { describe, expect, it, vi } from "vite-plus/test";
 import { page, userEvent } from "vite-plus/test/browser";
 
@@ -18,6 +22,7 @@ import { act, fakeTimers, render } from "../../../test/render";
 import { resetCreditChoices } from "@t3tools/shared/usageLimitsCopy";
 import { ResetCredits, useResetCredit } from "./UsageLimits";
 import { UsageLimitsPooled } from "./UsageLimitsPooled";
+import { UsageLimitsGlance } from "./UsageLimitsGlance";
 import { AccountFailoverNotice } from "./UsageLimitsStatus";
 
 vi.mock("../../state/session", async (importOriginal) => ({
@@ -156,6 +161,61 @@ function accountReadings(...accounts: readonly (readonly [string, string])[]) {
     ],
   ]);
 }
+
+it("keeps live allowances distinct from expired readings and signed-out diagnostics", async () => {
+  const provider = managedChatGpt("work", "Work");
+  const diagnostic = "Run the command from /example/provider";
+  const reading = (name: string, usedPercent: number, resetsAt?: string): ServerProvider => ({
+    ...provider,
+    instanceId: ProviderInstanceId.make(name),
+    driver: ProviderDriverKind.make(name),
+    usageLimits: {
+      checkedAt,
+      windows: [{ id: "session", kind: "session", label: "Session", usedPercent, resetsAt }],
+    },
+  });
+  const providers: ServerProvider[] = [
+    reading("codex", 20),
+    {
+      ...reading("codex", 100, "2024-01-01T00:00:00Z"),
+      instanceId: ProviderInstanceId.make("expired-codex"),
+    },
+    reading("claudeAgent", 100),
+    reading("grok", 66, "2024-01-01T00:00:00Z"),
+    {
+      ...provider,
+      auth: { status: "unauthenticated" },
+      usageLimits: {
+        checkedAt,
+        windows: [],
+        unavailable: { reason: "probeFailed", message: diagnostic },
+      },
+    },
+  ];
+  const presentations = new Map([
+    [
+      EnvironmentId.make("desk"),
+      { entry: { target: { label: "Desk" } }, serverConfig: { providers } },
+    ],
+  ]);
+  await using screen = await render(
+    <UsageLimitsGlance accounts={collectLimitAccounts(presentations)} />,
+  );
+  await expect.element(screen.getByText("80% left", { exact: true })).toBeVisible();
+  await expect.element(screen.getByText(/1 of 2 updated/)).toBeVisible();
+  await expect.element(screen.getByText("0% left", { exact: true })).toBeVisible();
+  expect(screen.container.textContent).not.toContain("34% left");
+  await expect.element(screen.getByText("Awaiting update")).toBeVisible();
+  await screen.rerender(
+    <UsageLimitsPooled presentations={presentations} now={Date.parse(checkedAt)} />,
+  );
+  await expect.element(screen.getByText(diagnostic)).not.toBeVisible();
+  await expect
+    .element(screen.getByRole("link", { name: "Open provider setup for Work" }))
+    .toHaveAttribute("href", "/settings/providers?environmentId=desk&instanceId=work");
+  await screen.getByText("Sign-in details").click();
+  await expect.element(screen.getByText(diagnostic)).toBeVisible();
+});
 
 it("updates the limit countdown at the minute and reset boundaries", async () => {
   await page.viewport(1280, 800);
@@ -412,6 +472,78 @@ function MatrixLimits({ presentations = matrixReadings() } = {}) {
 }
 
 describe("UsageLimitsPooled table", () => {
+  it("can show and regroup weekly reports without losing the source of a possible match", async () => {
+    await page.viewport(1280, 900);
+    const reading = (stream: boolean, index: number, left: number): ServerProvider => {
+      const name = `${stream ? "Token" : "Plan"} ${index}`;
+      const weekly = {
+        ...MATRIX_WINDOWS[1],
+        id: "seven_day",
+        usedPercent: 100 - left,
+        resetsAt: `2026-10-${26 + index}T16:00:00.000Z`,
+      };
+      return {
+        ...managedChatGpt(`claude_${stream}_${index}`, name),
+        driver: ProviderDriverKind.make("claudeAgent"),
+        auth: stream
+          ? { status: "authenticated", profileId: `oauth-token:000000000000000${index}` }
+          : { status: "authenticated", email: `plan${index}@example.com` },
+        usageLimits: stream
+          ? {
+              checkedAt,
+              streamOnly: true,
+              windows: [{ ...weekly, observedAt: "2026-10-25T15:50:00.000Z" }],
+            }
+          : {
+              checkedAt,
+              accountKey: `plan-${index}`,
+              windows: [
+                weekly,
+                { ...weekly, id: "seven_day_fable", label: "Weekly · Fable", usedPercent: 4 },
+              ],
+            },
+      };
+    };
+    const sources = (label: string, providers: ServerProvider[]) => ({
+      entry: { target: { label } },
+      serverConfig: { providers },
+    });
+    const presentations = new Map([
+      [
+        EnvironmentId.make("desk"),
+        sources(
+          "Desk",
+          [0, 10, 35, 57].map((left, i) => reading(false, i, left)).concat(reading(false, 5, 98)),
+        ),
+      ],
+      [
+        EnvironmentId.make("server"),
+        sources(
+          "Server",
+          [0, 10, 35, 58, 32].map((left, i) => reading(true, i, left)),
+        ),
+      ],
+    ]);
+    await using screen = await render(
+      <div className="bg-background text-foreground">
+        <UsageLimitsPooled presentations={presentations} now={Date.parse(checkedAt)} />
+      </div>,
+    );
+    const expand = screen.getByRole("button", { name: "Show all reports" });
+    await expect.element(expand).toBeVisible();
+    const rows = screen.getByRole("rowheader");
+    expect(rows.elements()).toHaveLength(7);
+    expect(screen.container.textContent).toContain("39% left");
+    expect(await axeViolations(screen.container)).toEqual([]);
+    await expand.click();
+    expect(rows.elements()).toHaveLength(11);
+    expect(screen.container.textContent).toContain("34% left");
+    await screen.getByRole("button", { name: "Group likely duplicates" }).click();
+    expect(rows.elements()).toHaveLength(7);
+    await screen.getByRole("button", { name: /^Plan 1: 10% left/ }).click();
+    await expect.element(page.getByRole("dialog").getByText("Token 1 · Server")).toBeVisible();
+  });
+
   it("shows one table per provider and each account's reset credits only once", async () => {
     await page.viewport(1280, 900);
     await using screen = await render(<MatrixLimits />);

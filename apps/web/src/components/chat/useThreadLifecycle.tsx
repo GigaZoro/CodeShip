@@ -3,7 +3,7 @@ import { errorDisplayMessage, thrownErrorMessage } from "@t3tools/client-runtime
 
 import type { EnvironmentServerConfig } from "@t3tools/client-runtime/connection";
 import type { EnvironmentThreadShell } from "@t3tools/client-runtime/state/shell";
-import type { Dispatch } from "react";
+import { beginOptimisticMessage } from "./optimisticUserMessages";
 import type { ComposerThreadTarget } from "../../composerDraftStore";
 import type { ComposerHandleRef } from "../../composerHandleContext";
 import {
@@ -45,7 +45,7 @@ import { settleAndAdvance } from "../../settleAndAdvance";
 import type { ChatShortcutCommands } from "./useChatShortcuts";
 import { resolveThreadLastVisitedAt } from "../Sidebar.logic";
 import { scopedThreadKey, scopeThreadRef } from "@t3tools/client-runtime/environment";
-import { type SetStateAction, useRef, useState } from "react";
+import { useRef, useState } from "react";
 import { useNavigate, useRouter } from "@tanstack/react-router";
 import {
   isAtomCommandInterrupted,
@@ -58,7 +58,7 @@ import { openCommandPalette } from "../../commandPaletteBus";
 import { archiveThreadWithConfirm } from "../../lib/archiveThreadWithConfirm";
 import { isInsideModalDialog } from "../../lib/modalDialog";
 import { threadRuntimeCanArchive } from "@t3tools/client-runtime/state/models";
-import { type ChatMessage, DEFAULT_INTERACTION_MODE } from "../../types";
+import { DEFAULT_INTERACTION_MODE } from "../../types";
 import { AlarmClockIcon, CheckCircle2Icon } from "lucide-react";
 import { stackedThreadToast, toastManager } from "../ui/toast";
 import { titleRegenerationToast } from "../threadTitleRegenerationToast";
@@ -88,6 +88,7 @@ import {
   childInputNowItem,
   goalNowItem,
   runStopNowItem,
+  undeliveredResultsNowItem,
 } from "./ThreadActivityBanners";
 import { useForceStopThread } from "./useForceStopThread";
 import { useAtomValue } from "@effect/atom-react";
@@ -133,6 +134,7 @@ interface ThreadLifecycleInput {
   /** Also true while the server prepares, starts, or queues a run this client did not send. */
   readonly runIsLive: boolean;
   readonly pendingBackgroundTasks: Parameters<typeof backgroundWorkNowItem>[0]["tasks"];
+  readonly undeliveredResults?: Parameters<typeof undeliveredResultsNowItem>[0]["summary"];
   readonly turnItems: Parameters<typeof backgroundWorkNowItem>[0]["turnItems"];
   readonly subagents: Parameters<typeof backgroundWorkNowItem>[0]["subagents"];
   readonly activePendingApproval: PendingThreadRequests["activePendingApproval"];
@@ -146,7 +148,6 @@ interface ThreadLifecycleInput {
   readonly composerRef: ComposerHandleRef;
   readonly composerDraftTarget: ComposerThreadTarget;
   readonly sendInFlightRef: { current: boolean };
-  readonly setOptimisticUserMessages: Dispatch<SetStateAction<ChatMessage[]>>;
   readonly setThreadError: ReturnType<typeof makeThreadErrorSetter>;
   readonly clearUsageLimitsFor: (threadKey: string) => void;
   readonly beginLocalDispatch: LocalDispatchState["beginLocalDispatch"];
@@ -197,7 +198,6 @@ export function useThreadLifecycle(input: ThreadLifecycleInput) {
     composerRef,
     composerDraftTarget,
     sendInFlightRef,
-    setOptimisticUserMessages,
     setThreadError,
     clearUsageLimitsFor,
     beginLocalDispatch,
@@ -601,18 +601,15 @@ export function useThreadLifecycle(input: ThreadLifecycleInput) {
     sendInFlightRef.current = true;
     beginLocalDispatch();
     setThreadError(threadId, null);
-    setOptimisticUserMessages((t) => [
-      ...t,
-      {
-        id: messageId,
-        role: "user",
-        text,
-        runId: null,
-        createdAt,
-        updatedAt: createdAt,
-        streaming: false,
-      },
-    ]);
+    const pendingMessage = beginOptimisticMessage(routeThreadKey, {
+      id: messageId,
+      role: "user",
+      text,
+      runId: null,
+      createdAt,
+      updatedAt: createdAt,
+      streaming: false,
+    });
     scrollToEnd();
     // Commands settle into a result, so this always runs.
     const settingsResult = await persistThreadSettingsForNextTurn({
@@ -636,9 +633,9 @@ export function useThreadLifecycle(input: ThreadLifecycleInput) {
               createdAt,
             },
           });
-    if (result._tag === "Failure") {
-      setOptimisticUserMessages((t) => t.filter((message) => message.id !== messageId));
-      resetLocalDispatch();
+    if (result._tag === "Failure" && !pendingMessage.acknowledgedAfterFailure()) {
+      pendingMessage.discard();
+      if (currentRouteThreadKeyRef.current === routeThreadKey) resetLocalDispatch();
       if (!isAtomCommandInterrupted(result)) {
         const error = squashAtomCommandFailure(result);
         setThreadError(threadId, thrownErrorMessage(error, t) ?? failureMessage);
@@ -693,6 +690,16 @@ export function useThreadLifecycle(input: ThreadLifecycleInput) {
           onStop: handleStopBackgroundWorkStable,
           stoppingTaskId,
           onStopTask: handleStopBackgroundTaskStable,
+          onOpenThread: onOpenRelatedThreadStable,
+        },
+        t,
+      )
+    : null;
+  const undeliveredWorkNow = activeThread
+    ? undeliveredResultsNowItem(
+        {
+          threadId: activeThread.id,
+          summary: input.undeliveredResults,
           onOpenThread: onOpenRelatedThreadStable,
         },
         t,
@@ -791,7 +798,10 @@ export function useThreadLifecycle(input: ThreadLifecycleInput) {
       return false;
     if (!appAtomRegistry.get(threadEnvironment.setPreferences.permissionAtom(environmentId)))
       return false;
-    openCommandPalette({ query: `>${preference}` });
+    openCommandPalette({
+      query: `>${preference}`,
+      choicesOf: preference === "notifications" ? "thread.notifications" : "thread.color",
+    });
   }
 
   const shortcuts = {
@@ -825,7 +835,7 @@ export function useThreadLifecycle(input: ThreadLifecycleInput) {
       if (!readEnvironmentScope(environmentId, AuthOrchestrationOperateScope)) return false;
       if (!activeThreadShell || !serverConfigLoaded || activeThreadSnoozed) return false;
       if (!canSnooze(activeThreadShell, { now: new Date().toISOString() })) return false;
-      openCommandPalette({ query: ">Snooze" });
+      openCommandPalette({ query: ">Snooze", choicesOf: "thread.snooze" });
     },
     "thread.notifications": ({ event }) => openThreadPreferenceChoices(event, "notifications"),
     "thread.color": ({ event }) => openThreadPreferenceChoices(event, "color"),
@@ -866,6 +876,7 @@ export function useThreadLifecycle(input: ThreadLifecycleInput) {
     // A Stop that went unanswered needs the user; one in progress is the thread's work.
     attentionNow: runStop?.state === "unresponsive" ? runStopNow : childInputNow,
     workNow: runStop?.state === "stopping" ? runStopNow : (backgroundWorkNow ?? stalledNow),
+    undeliveredWorkNow,
     childInputNow,
     goalNow,
     handleSwitchCheckoutToThread,

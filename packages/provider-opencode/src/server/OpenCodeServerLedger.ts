@@ -171,6 +171,7 @@ export const make = Effect.fn("OpenCodeServerLedger.make")(function* (input: {
             extendEnv: true,
             stdin: "ignore",
             stderr: "ignore",
+            forceKillAfter: "1 second",
           },
         ),
       )

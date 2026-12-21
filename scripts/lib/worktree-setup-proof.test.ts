@@ -5,9 +5,45 @@ import * as NodeFSP from "node:fs/promises";
 import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
 import { isDarwinHost, isWindowsHost } from "@t3tools/shared/testing/hostPlatform";
-import { expect, it } from "vite-plus/test";
+import { expect, it, onTestFinished } from "vite-plus/test";
 import * as setup from "./worktree-setup-proof.ts";
-import { inspectPosixMetadata } from "./posix-worktree-metadata.ts";
+import { inspectPosixMetadata, TrackedMetadataRefusal } from "./posix-worktree-metadata.ts";
+
+it.skipIf(isWindowsHost)(
+  "binds independent file backups to their original provenance",
+  async () => {
+    const root = await NodeFSP.mkdtemp(NodePath.join(NodeOS.tmpdir(), "backup-provenance-"));
+    try {
+      const saved = NodePath.join(root, "saved");
+      await NodeFSP.mkdir(saved);
+      const name = "package";
+      await NodeFSP.writeFile(NodePath.join(root, name), "data");
+      const signal = AbortSignal.timeout(10_000);
+      const stamp = await inspectPosixMetadata(root, { files: [name], copyTo: saved }, signal);
+      expect(stamp).toBeDefined();
+      const inspect = (cwd: string, expected: string) =>
+        inspectPosixMetadata(
+          cwd,
+          { files: [name], provenance: new Map([[name, expected]]) },
+          signal,
+        );
+      expect(await inspect(root, stamp!)).toBeDefined();
+      expect(await inspect(saved, stamp!)).toBeDefined();
+      expect(await inspect(saved, "0".repeat(64))).toBeUndefined();
+      if (isDarwinHost) {
+        await NodeUtil.promisify(NodeChildProcess.execFile)("/usr/bin/xattr", [
+          "-w",
+          "user.codeship",
+          "different",
+          NodePath.join(saved, name),
+        ]);
+        expect(await inspect(saved, stamp!)).toBeUndefined();
+      }
+    } finally {
+      await NodeFSP.rm(root, { force: true, recursive: true });
+    }
+  },
+);
 
 it.skipIf(isWindowsHost)(
   "inspects tracked parent directories and symlinks without following their targets",
@@ -70,6 +106,243 @@ it.skipIf(isWindowsHost)(
     }
   },
 );
+
+// A checkout under umask 0022 whose tracked files are `names`, all regular and plain.
+async function trackedCheckout(names: readonly string[], folder = "checkout") {
+  const temp = await NodeFSP.realpath(
+    await NodeFSP.mkdtemp(NodePath.join(NodeOS.tmpdir(), "tracked-refusal-")),
+  );
+  onTestFinished(() => NodeFSP.rm(temp, { recursive: true, force: true }));
+  const root = NodePath.join(temp, folder);
+  await NodeFSP.mkdir(root);
+  await NodeFSP.chmod(root, 0o755);
+  await NodeFSP.writeFile(NodePath.join(root, ".git"), "pointer");
+  for (const name of names) {
+    const file = NodePath.join(root, name);
+    for (let dir = NodePath.dirname(name); dir !== "."; dir = NodePath.dirname(dir)) {
+      await NodeFSP.mkdir(NodePath.join(root, dir), { recursive: true });
+      await NodeFSP.chmod(NodePath.join(root, dir), 0o755);
+    }
+    await NodeFSP.writeFile(file, "data");
+    await NodeFSP.chmod(file, 0o644);
+  }
+  const tracked = [...names]
+    .sort()
+    .map((name) => `H 100644 ${"1".repeat(40)} 0\t${name}\0`)
+    .join("");
+  return {
+    root,
+    temp,
+    inspect: (backups?: string) =>
+      inspectPosixMetadata(
+        root,
+        { tracked, serverUmask: 0o022, backups },
+        AbortSignal.timeout(30_000),
+      ),
+  };
+}
+
+const camSource = "modules/cam/src/index.ts";
+const camAlias =
+  "node_modules/.pnpm/@acme+cam@file+modules+cam/node_modules/@acme/cam/src/index.ts";
+
+// Hard-links the checkout's tracked `source` to `name` below `directory`.
+async function linkSource(
+  checkout: Awaited<ReturnType<typeof trackedCheckout>>,
+  directory: string,
+  name = camAlias,
+  source = camSource,
+) {
+  const alias = NodePath.join(directory, name);
+  await NodeFSP.mkdir(NodePath.dirname(alias), { recursive: true });
+  await NodeFSP.link(NodePath.join(checkout.root, source), alias);
+}
+
+it.skipIf(isWindowsHost)(
+  "accepts a tracked file whose only other name is its pnpm file: alias in the checkout",
+  async () => {
+    const checkout = await trackedCheckout([camSource]);
+    await linkSource(checkout, checkout.root);
+
+    const evidence = checkout.inspect();
+
+    await expect(evidence).resolves.toMatch(/^[a-f0-9]{64}$/);
+  },
+);
+
+it.skipIf(isWindowsHost)(
+  "accepts the pnpm file: alias copies that release backups and a requeued release's backup hard-linked",
+  async () => {
+    const checkout = await trackedCheckout([camSource]);
+    await linkSource(checkout, checkout.root);
+    const backups = NodePath.join(checkout.temp, "worktree-releases");
+    for (const saved of ["saved-first", "saved-requeued"])
+      await linkSource(checkout, NodePath.join(backups, saved));
+
+    const evidence = checkout.inspect(backups);
+
+    await expect(evidence).resolves.toMatch(/^[a-f0-9]{64}$/);
+  },
+);
+
+const camLinkFix =
+  'unverified hard links at "modules/cam/src/index.ts". Its other name is "node_modules/.pnpm/@acme+cam@file+modules+cam/node_modules/@acme/cam/src/index.ts": pnpm linked the package folder "modules/cam" into node_modules. Replace each tracked file in that folder with its own copy (cp -p it to a new name, then move the copy over it). That changes the setup output, so release with --save-ignored.';
+
+it.skipIf(isWindowsHost)(
+  "names the pnpm package folder when a tracked file it linked also has a name outside the checkout",
+  async () => {
+    const checkout = await trackedCheckout([camSource]);
+    await linkSource(checkout, checkout.root);
+    await linkSource(checkout, checkout.temp, "elsewhere.ts");
+
+    const refusal = checkout.inspect();
+
+    await expect(refusal).rejects.toStrictEqual(new TrackedMetadataRefusal(camLinkFix));
+  },
+);
+
+it.skipIf(isWindowsHost)(
+  "counts the pnpm file: alias once when the backups folder holds the checkout itself",
+  async () => {
+    const checkout = await trackedCheckout([camSource], "saved-checkout");
+    await linkSource(checkout, checkout.root);
+    await linkSource(checkout, checkout.temp, "elsewhere.ts");
+
+    const refusal = checkout.inspect(checkout.temp);
+
+    await expect(refusal).rejects.toStrictEqual(new TrackedMetadataRefusal(camLinkFix));
+  },
+);
+
+it.skipIf(isWindowsHost)(
+  "holds a backup name that is not a saved copy of the pnpm file: alias",
+  async () => {
+    const checkout = await trackedCheckout([camSource]);
+    await linkSource(checkout, checkout.root);
+    const backups = NodePath.join(checkout.temp, "worktree-releases");
+    await linkSource(checkout, NodePath.join(backups, "saved-first"), "renamed.ts");
+
+    const refusal = checkout.inspect(backups);
+
+    await expect(refusal).rejects.toStrictEqual(new TrackedMetadataRefusal(camLinkFix));
+  },
+);
+
+it.skipIf(isWindowsHost)(
+  "holds a backup copy that a release backup reaches only through a symlink",
+  async () => {
+    const checkout = await trackedCheckout([camSource]);
+    await linkSource(checkout, checkout.root);
+    const backups = NodePath.join(checkout.temp, "worktree-releases");
+    const elsewhere = NodePath.join(checkout.temp, "elsewhere");
+    await linkSource(checkout, elsewhere);
+    await NodeFSP.mkdir(backups);
+    await NodeFSP.symlink(elsewhere, NodePath.join(backups, "saved-first"));
+
+    const refusal = checkout.inspect(backups);
+
+    await expect(refusal).rejects.toStrictEqual(new TrackedMetadataRefusal(camLinkFix));
+  },
+);
+
+const genericLinkFix =
+  "Another name links to the same data: replace it with its own copy (cp -p it to a new name, then move the copy over it). If find -samefile shows that name is an ignored file in the checkout, release with --save-ignored.";
+
+it.skipIf(isWindowsHost)(
+  "holds a pnpm file: alias that the checkout reaches only through a symlinked node_modules",
+  async () => {
+    const checkout = await trackedCheckout([camSource]);
+    const outside = NodePath.join(checkout.temp, "outside-modules");
+    await linkSource(checkout, outside, camAlias.slice("node_modules/".length));
+    await NodeFSP.symlink(outside, NodePath.join(checkout.root, "node_modules"));
+
+    const refusal = checkout.inspect();
+
+    await expect(refusal).rejects.toStrictEqual(
+      new TrackedMetadataRefusal(`unverified hard links at "${camSource}". ${genericLinkFix}`),
+    );
+  },
+);
+
+it.skipIf(isWindowsHost)(
+  "does not count a tracked file inside a pnpm file: package folder as its own alias",
+  async () => {
+    const checkout = await trackedCheckout([camAlias]);
+    await linkSource(checkout, checkout.temp, "elsewhere.ts", camAlias);
+
+    const refusal = checkout.inspect();
+
+    await expect(refusal).rejects.toStrictEqual(
+      new TrackedMetadataRefusal(`unverified hard links at "${camAlias}". ${genericLinkFix}`),
+    );
+  },
+);
+
+it.skipIf(isWindowsHost)(
+  "gives the generic fix for a hard link that no pnpm file: dependency made",
+  async () => {
+    const checkout = await trackedCheckout([camSource]);
+    await linkSource(
+      checkout,
+      checkout.root,
+      "node_modules/.pnpm/cam@1.0.0/node_modules/cam/src/index.ts",
+    );
+
+    const refusal = checkout.inspect();
+
+    await expect(refusal).rejects.toStrictEqual(
+      new TrackedMetadataRefusal(`unverified hard links at "${camSource}". ${genericLinkFix}`),
+    );
+  },
+);
+
+it.skipIf(isWindowsHost)(
+  "gives the generic fix when a linked package folder is too long to name in full",
+  async () => {
+    const folder = Array.from({ length: 4 }, (_, i) => String(i).repeat(100)).join("/");
+    const source = `${folder}/index.ts`;
+    const checkout = await trackedCheckout([source]);
+    await linkSource(
+      checkout,
+      checkout.root,
+      "node_modules/.pnpm/cam@file+long/node_modules/cam/index.ts",
+      source,
+    );
+    await linkSource(checkout, checkout.temp, "elsewhere.ts", source);
+
+    const display = JSON.stringify(source);
+    const shortened = `${display.slice(0, 140)}...${display.slice(-217)}`;
+
+    const refusal = checkout.inspect();
+
+    await expect(refusal).rejects.toStrictEqual(
+      new TrackedMetadataRefusal(`unverified hard links at ${shortened}. ${genericLinkFix}`),
+    );
+  },
+);
+
+it.skipIf(isWindowsHost)("names the modes Git creates under the server's umask", async () => {
+  const checkout = await trackedCheckout(["a.txt"]);
+  await NodeFSP.chmod(NodePath.join(checkout.root, "a.txt"), 0o666);
+
+  const refusal = checkout.inspect();
+
+  await expect(refusal).rejects.toStrictEqual(
+    new TrackedMetadataRefusal(
+      'nonstandard permissions at "a.txt". Under umask 0022, Git creates tracked files as 0644 (0755 when executable) and folders as 0755: set those permissions with chmod.',
+    ),
+  );
+});
+
+it.skipIf(isWindowsHost)("keeps a refusal without a known fix a plain error", async () => {
+  const checkout = await trackedCheckout(["a.txt"]);
+  await NodeFSP.unlink(NodePath.join(checkout.root, "a.txt"));
+
+  const refusal = await checkout.inspect().catch((error: unknown) => error);
+
+  expect(refusal).not.toBeInstanceOf(TrackedMetadataRefusal);
+  expect(refusal).toEqual(new Error('ENOENT: No such file or directory at "a.txt"'));
+});
 
 it("reports a whole added cache subtree and rejects simultaneous edits to installed files", async () => {
   const cwd = await NodeFSP.mkdtemp(NodePath.join(NodeOS.tmpdir(), "setup-proof-"));
@@ -141,6 +414,56 @@ it("reports a whole added cache subtree and rejects simultaneous edits to instal
     expect(await inspect()).toBeNull();
   } finally {
     await NodeFSP.rm(cwd, { recursive: true, force: true });
+  }
+});
+
+it("accepts absent module roots only for release and keeps setup reuse strict", async () => {
+  const temp = await NodeFSP.mkdtemp(NodePath.join(NodeOS.tmpdir(), "idle-setup-"));
+  try {
+    const root = await NodeFSP.realpath(temp);
+    const signal = AbortSignal.timeout(30_000);
+    const names = ["node_modules", "nested/node_modules"] as const;
+    const top = NodePath.join(root, names[0]);
+    const nested = NodePath.join(root, names[1]);
+    const marker = "3fde450a-8182-405c-aab1-551634a00012\n";
+    await NodeFSP.mkdir(NodePath.join(root, ".t3"));
+    await NodeFSP.writeFile(NodePath.join(root, ".t3/setup-done"), marker);
+    for (const dir of [top, nested]) {
+      await NodeFSP.mkdir(dir, { recursive: true });
+      await NodeFSP.writeFile(NodePath.join(dir, "installed"), "package");
+    }
+    const proof = {
+      root,
+      checkout: "v2/2/3/4/5/6",
+      head: "a".repeat(40),
+      links: [],
+      marker,
+      ...(await setup.sealSetupTrees(root, names, signal)),
+      markerMetadataV1: await setup.sealSetupMarkers(root, "setup-done", signal),
+    };
+    const status = "!! .t3/\0";
+    const inspect = (purpose?: "release") =>
+      setup.inspectSetupProof(proof, root, status, signal, purpose).catch(setup.missingSetupPath);
+    await NodeFSP.rm(top, { recursive: true });
+    expect(await inspect("release")).toBeNull();
+    await NodeFSP.rm(nested, { recursive: true });
+    expect(await inspect("release")).toBe("absent");
+    expect(await inspect()).toBeUndefined();
+    expect(
+      await setup.matchesSetupFiles(proof, root, signal).catch(setup.missingSetupPath),
+    ).toBeUndefined();
+    await NodeFSP.symlink(NodePath.join(root, "missing"), top, "junction");
+    expect(await inspect("release")).toBeNull();
+    await NodeFSP.unlink(top);
+    await NodeFSP.rename(NodePath.join(root, "nested"), NodePath.join(root, "outside"));
+    await NodeFSP.symlink(
+      NodePath.join(root, "outside"),
+      NodePath.join(root, "nested"),
+      "junction",
+    );
+    expect(await inspect("release")).toBeNull();
+  } finally {
+    await NodeFSP.rm(temp, { recursive: true, force: true });
   }
 });
 

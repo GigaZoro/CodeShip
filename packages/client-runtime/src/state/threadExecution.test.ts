@@ -45,6 +45,7 @@ import {
   previewHeldBackgroundWork,
   presentProviderGoal,
   presentRunStop,
+  presentUndeliveredResults,
   readSelectedEffortValue,
   threadRuntimeHasInterruptibleRun,
 } from "./threadExecution.ts";
@@ -1201,5 +1202,172 @@ describe("presentPendingBackgroundWork", () => {
       overflow: preview.overflow,
       kind: backgroundWorkKindLabel(preview.items[0]!.kind),
     }).toEqual({ taskIds: ["a", "b"], held: 3, overflow: 1, kind: "Subagent" });
+  });
+
+  it("frames undelivered delegated results as waiting to continue", () => {
+    const single = presentUndeliveredResults({
+      count: 1,
+      oldestCompletedAt: now,
+      items: [
+        {
+          taskId: "node:rethink",
+          kind: "subagent",
+          label: "Worktree queue · first principles",
+          childThreadId: ThreadId.make("thread:rethink"),
+          completedAt: now,
+        },
+      ],
+    });
+    expect(single).toEqual({
+      title: "Waiting to continue · Worktree queue · first principles",
+      count: 1,
+      items: [
+        {
+          taskId: "node:rethink",
+          kind: "subagent",
+          label: "Worktree queue · first principles",
+          childThreadId: ThreadId.make("thread:rethink"),
+          remote: undefined,
+        },
+      ],
+    });
+
+    const multiple = presentUndeliveredResults({
+      count: 2,
+      oldestCompletedAt: now,
+      items: [
+        {
+          taskId: "node:rethink",
+          kind: "subagent",
+          label: "Worktree queue · first principles",
+          completedAt: now,
+        },
+        {
+          taskId: "node:prior",
+          kind: "subagent",
+          label: "Worktree queue · prior art",
+          completedAt: now,
+        },
+      ],
+    });
+    expect(multiple).toMatchObject({
+      title: "Waiting to continue · 2 subagents",
+      count: 2,
+    });
+
+    const mixedTruncated = presentUndeliveredResults({
+      count: 6,
+      counts: { subagent: 5, command: 1 },
+      oldestCompletedAt: now,
+      items: Array.from({ length: 5 }, (_, index) => ({
+        taskId: `node:sub-${index}`,
+        kind: "subagent" as const,
+        label: `Subagent ${index}`,
+        completedAt: now,
+      })),
+    });
+    expect(mixedTruncated?.title).toBe("Waiting to continue · 5 subagents and 1 command");
+
+    // Older servers without `counts` fall back to a neutral task count instead of fabricating kind counts.
+    const legacyTruncated = presentUndeliveredResults({
+      count: 6,
+      oldestCompletedAt: now,
+      items: Array.from({ length: 5 }, (_, index) => ({
+        taskId: `node:sub-${index}`,
+        kind: "subagent" as const,
+        label: `Subagent ${index}`,
+        completedAt: now,
+      })),
+    });
+    expect(legacyTruncated?.title).toBe("Waiting to continue · 6 tasks");
+  });
+
+  it("keeps runtime idle while finished delegated tasks await delivery, without hiding an active run", () => {
+    const runId = RunId.make("run:1");
+    const completedRun = {
+      id: runId,
+      threadId: v2Projection.thread.id,
+      ordinal: 1,
+      userMessageId: MessageId.make("message:1"),
+      providerInstanceId: v2Projection.thread.providerInstanceId,
+      modelSelection: v2Projection.thread.modelSelection,
+      providerThreadId: null,
+      status: "completed" as const,
+      activeAttemptId: null,
+      rootNodeId: null,
+      requestedAt: now,
+      startedAt: now,
+      completedAt: now,
+      checkpointId: null,
+      contextHandoffId: null,
+    };
+    const sibling = {
+      id: NodeId.make("node:rethink"),
+      threadId: v2Projection.thread.id,
+      runId,
+      parentNodeId: NodeId.make("node:root"),
+      origin: "app_owned" as const,
+      createdBy: "agent" as const,
+      driver: ProviderDriverKind.make("antigravity"),
+      providerInstanceId: ProviderInstanceId.make("antigravity_asd"),
+      providerThreadId: null,
+      childThreadId: ThreadId.make("thread:rethink"),
+      nativeTaskRef: null,
+      prompt: "First principles",
+      title: "Worktree queue · first principles",
+      model: null,
+      status: "completed" as const,
+      result: "Done",
+      completionDelivery: { state: "claimed" as const, observedByRunId: null },
+      startedAt: now,
+      completedAt: now,
+      updatedAt: now,
+    };
+
+    const idleRuntime = deriveThreadRuntime({
+      ...v2Projection,
+      runs: [completedRun],
+      subagents: [sibling],
+    });
+    expect(idleRuntime?.status).toBe("idle");
+
+    const runningRunId = RunId.make("run:2");
+    const liveRuntime = deriveThreadRuntime({
+      ...v2Projection,
+      runs: [
+        completedRun,
+        {
+          ...completedRun,
+          id: runningRunId,
+          ordinal: 2,
+          userMessageId: MessageId.make("message:2"),
+          status: "running",
+          completedAt: null,
+        },
+      ],
+      subagents: [sibling],
+    });
+    expect(liveRuntime).toMatchObject({ status: "running", activeRunId: runningRunId });
+    expect(threadRuntimeHasInterruptibleRun(liveRuntime)).toBe(true);
+
+    const queuedRunId = RunId.make("run:3");
+    const queuedRuntime = deriveThreadRuntime({
+      ...v2Projection,
+      runs: [
+        completedRun,
+        {
+          ...completedRun,
+          id: queuedRunId,
+          ordinal: 2,
+          userMessageId: MessageId.make("message:3"),
+          status: "queued",
+          startedAt: null,
+          completedAt: null,
+        },
+      ],
+      subagents: [sibling],
+    });
+    expect(queuedRuntime).toMatchObject({ status: "queued", activeRunId: null });
+    expect(threadRuntimeHasInterruptibleRun(queuedRuntime)).toBe(false);
   });
 });

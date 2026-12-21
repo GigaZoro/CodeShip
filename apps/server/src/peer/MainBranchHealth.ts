@@ -41,7 +41,7 @@ export const makeMainBranchHealth = Effect.gen(function* () {
             "--jq",
             ".data.repository.ref.target.statusCheckRollup.state",
           ],
-          { stdin: "ignore", stderr: "ignore" },
+          { stdin: "ignore", stderr: "ignore", forceKillAfter: "1 second" },
         );
       } else if (azure) {
         command = ChildProcess.make(
@@ -67,7 +67,7 @@ export const makeMainBranchHealth = Effect.gen(function* () {
             "-o",
             "tsv",
           ],
-          { stdin: "ignore", stderr: "ignore" },
+          { stdin: "ignore", stderr: "ignore", forceKillAfter: "1 second" },
         );
       } else {
         return Effect.succeed("unknown");

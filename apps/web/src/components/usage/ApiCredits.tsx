@@ -1,4 +1,5 @@
 import { useAtomValue } from "@effect/atom-react";
+import { ApiCreditBilling } from "./ApiCreditBilling";
 import type { ApiCreditUsageRow, EnvironmentId } from "@t3tools/contracts";
 import {
   type ApiCreditAccountView,
@@ -64,6 +65,7 @@ export function ApiCredits({
   };
   return (
     <ApiCreditRows
+      environmentId={environmentId}
       label={label}
       rows={rows}
       loading={result.waiting || reloadingSecrets}
@@ -75,6 +77,7 @@ export function ApiCredits({
 }
 
 export function ApiCreditRows({
+  environmentId,
   label,
   rows,
   loading,
@@ -83,6 +86,7 @@ export function ApiCreditRows({
   onRefresh,
 }: {
   readonly label: string;
+  readonly environmentId?: EnvironmentId;
   readonly rows: ReadonlyArray<ApiCreditUsageRow> | null;
   readonly loading: boolean;
   readonly error: boolean;
@@ -137,7 +141,12 @@ export function ApiCreditRows({
       {summary && summary.accounts.length > 0 ? (
         <ul className="divide-y rounded-lg border">
           {summary.accounts.map((account) => (
-            <ApiCreditAccountRow key={account.instanceId} account={account} now={now} />
+            <ApiCreditAccountRow
+              key={account.instanceId}
+              environmentId={environmentId}
+              account={account}
+              now={now}
+            />
           ))}
         </ul>
       ) : null}
@@ -165,7 +174,9 @@ export function ApiCreditRows({
 function ApiCreditAccountRow({
   account,
   now,
+  environmentId,
 }: {
+  readonly environmentId: EnvironmentId | undefined;
   readonly account: ApiCreditAccountView;
   readonly now: number;
 }) {
@@ -210,9 +221,13 @@ function ApiCreditAccountRow({
       </div>
       <div className="min-w-0 sm:text-right">
         <p className="tabular-nums">
-          {account.state === "spent" || account.state === "expired" ? (
+          {account.state === "spent" ||
+          account.state === "expired" ||
+          account.state === "charge_stopped" ? (
             <Badge variant="error">{amount}</Badge>
-          ) : account.state === "error" ? (
+          ) : account.state === "error" ||
+            account.state === "unattested" ||
+            account.state === "unpriced" ? (
             <Badge variant="warning">{amount}</Badge>
           ) : account.state === "disabled" ? (
             <Badge variant="outline">{amount}</Badge>
@@ -244,6 +259,11 @@ function ApiCreditAccountRow({
       </div>
       {account.note ? (
         <p className="text-xs text-muted-foreground sm:col-span-3">{account.note}</p>
+      ) : null}
+      {environmentId && (account.state === "charge_stopped" || account.state === "unattested") ? (
+        <div className="sm:col-span-3">
+          <ApiCreditBilling account={account} now={now} environmentId={environmentId} />
+        </div>
       ) : null}
     </li>
   );

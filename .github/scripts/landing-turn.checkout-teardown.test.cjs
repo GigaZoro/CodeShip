@@ -10,18 +10,17 @@ const {
   testing: {
     KEPT_CHECKOUTS,
     acquireCheckoutSlot,
-    release,
     removeCheckout,
     runInCheckoutSlot,
     stopDirtyGroup,
-    tryAcquire,
     withPrivateCheckout,
   },
 } = require("./landing-turn.cjs");
+const { release, tryAcquire } = require("./landing-turn.api.testkit.cjs");
 const { dirtyMarkerHost, readProcessStarted } = require("./worktree-lock.cjs");
 const { endGroup } = require("./process-tree.cjs");
 const { checkoutFixture, EXTRA_BASENAME } = require("./landing-turn.repo.testkit.cjs");
-const { running, holdInChild } = require("./landing-turn.signals.testkit.cjs");
+const { running, holdInChild, signalServer } = require("./landing-turn.signals.testkit.cjs");
 const { recordsOf } = require("./landing-turn.records.testkit.cjs");
 const { POSIX_ONLY } = require("./landing-turn.env.testkit.cjs");
 
@@ -59,7 +58,8 @@ async function withKeptHeld(cwd, commit, run, count = KEPT_CHECKOUTS) {
 // Runs land() in a child process where origin advances before the turn so underTurnCheck uses an extra slot,
 // then waits inside a tracked child until SIGTERM arrives.
 const LAND_EXTRA_SIGTERM = `
-const { land, testing: { runCheck } } = require(process.env.LANDING_TURN);
+const { land } = require(process.env.LANDING_API);
+const { runCheck } = require(process.env.LANDING_TURN).testing;
 const { spawnSync } = require("node:child_process");
 const fs = require("node:fs");
 const path = require("node:path");
@@ -373,6 +373,7 @@ test(
         env: {
           ...process.env,
           LANDING_TURN: require.resolve("./landing-turn.cjs"),
+          LANDING_API: require.resolve("./landing-turn.api.testkit.cjs"),
           LANDER: dir,
           ORIGIN: origin,
           MOVER: mover,
@@ -539,11 +540,9 @@ test(
       git(dir, "worktree", "add", "-q", "--detach", human, first);
       git(dir, "worktree", "add", "-q", "--detach", plain, first);
       git(dir, "worktree", "lock", "--reason", "initializing", human);
-      const signals = fs.mkdtempSync(path.join(root, "signals-"));
-      const started = path.join(signals, "smudging");
       const controller = new AbortController();
-      const watcher = fs.watch(signals, () => {
-        if (fs.existsSync(started)) controller.abort();
+      const signals = await signalServer(root, (name) => {
+        if (name === "smudging") controller.abort();
       });
       try {
         await withKeptHeld(
@@ -553,7 +552,12 @@ test(
             // A smudge filter that never ends holds `git worktree add` in initialization, its admin entry locked.
             fs.mkdirSync(path.join(common, "info"), { recursive: true });
             fs.writeFileSync(path.join(common, "info", "attributes"), "base.txt filter=hang\n");
-            git(dir, "config", "filter.hang.smudge", `touch '${started}'; exec sleep 600`);
+            git(
+              dir,
+              "config",
+              "filter.hang.smudge",
+              `${signals.notifyCommand("smudging")}; exec sleep 600`,
+            );
             const ran = await withPrivateCheckout(
               {
                 cwd: dir,
@@ -569,7 +573,7 @@ test(
           1,
         );
       } finally {
-        watcher.close();
+        await signals.close();
         git(dir, "config", "--unset", "filter.hang.smudge");
       }
       assert.equal(controller.signal.aborted, true);
@@ -877,23 +881,26 @@ test(
     const { root, dir, first, git, poolFolder } = checkoutFixture();
     t.after(() => fs.rmSync(root, { recursive: true, force: true }));
     const common = git(dir, "rev-parse", "--path-format=absolute", "--git-common-dir");
-    const signals = fs.mkdtempSync(path.join(root, "signals-"));
-    const started = path.join(signals, "smudging");
     const controller = new AbortController();
-    const watcher = fs.watch(signals, () => {
-      if (fs.existsSync(started)) controller.abort();
+    const signals = await signalServer(root, (name) => {
+      if (name === "smudging") controller.abort();
     });
     const attributes = path.join(common, "info", "attributes");
     try {
       fs.mkdirSync(path.dirname(attributes), { recursive: true });
       fs.writeFileSync(attributes, "base.txt filter=hang\n");
-      git(dir, "config", "filter.hang.smudge", `touch '${started}'; exec sleep 600`);
+      git(
+        dir,
+        "config",
+        "filter.hang.smudge",
+        `${signals.notifyCommand("smudging")}; exec sleep 600`,
+      );
       await withPrivateCheckout(
         { cwd: dir, commit: first, warmLimit: 1, signal: controller.signal },
         () => assert.fail("cancelled checkout ran"),
       );
     } finally {
-      watcher.close();
+      await signals.close();
       fs.rmSync(attributes, { force: true });
     }
     assert.ok(controller.signal.aborted);

@@ -947,13 +947,14 @@ describe("ThreadPullRequestServiceV2 reads", () => {
   );
 
   it.effect.each([
-    { state: "open", checkedOut: false },
-    { state: "merged", checkedOut: false },
-    { state: "closed", checkedOut: false },
-    { state: "merged", checkedOut: true },
+    { state: "open", checkedOut: false, fork: false },
+    { state: "open", checkedOut: false, fork: true },
+    { state: "merged", checkedOut: false, fork: false },
+    { state: "closed", checkedOut: false, fork: false },
+    { state: "merged", checkedOut: true, fork: false },
   ] as const)(
-    "associates a $state branch PR (checkedOut=$checkedOut) only with threads that predate its completion or saved it",
-    ({ state, checkedOut }) =>
+    "associates a $state branch PR (checkedOut=$checkedOut, fork=$fork) only with threads that predate its completion or saved it",
+    ({ state, checkedOut, fork }) =>
       Effect.gen(function* () {
         const reference = {
           projectId: ProjectId.make("project-1"),
@@ -1025,18 +1026,21 @@ describe("ThreadPullRequestServiceV2 reads", () => {
               }),
           }),
           Layer.mock(RepositoryIdentityResolver.RepositoryIdentityResolver)({
-            resolve: () =>
-              Effect.succeed({
-                canonicalKey: "github.com/acme/project",
+            resolve: (_, options) => {
+              const upstream = fork && !options?.forPullRequests;
+              const owner = upstream ? "parent" : "acme";
+              return Effect.succeed({
+                canonicalKey: `github.com/${owner}/project`,
                 locator: {
                   source: "git-remote" as const,
-                  remoteName: "origin",
-                  remoteUrl: "git@github.com:acme/project.git",
+                  remoteName: upstream ? "upstream" : "origin",
+                  remoteUrl: `git@github.com:${owner}/project.git`,
                 },
                 provider: SourceControlProviderKind.make("github"),
-                owner: "acme",
+                owner,
                 name: "project",
-              }),
+              });
+            },
           }),
           Layer.mock(BackgroundPolicy.BackgroundPolicy)({}),
           Layer.succeed(ServerActivation.ServerActivation, Deferred.await(activation)),

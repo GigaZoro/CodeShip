@@ -9,7 +9,11 @@ import {
 } from "@t3tools/contracts/baseSchemas";
 import { PROVIDER_SEND_TURN_MAX_INPUT_CHARS } from "@t3tools/contracts/chatAttachment";
 import { repositoryGroupingKeyOf, repositoryMatchRank } from "@t3tools/contracts/environment";
-import { MemoryShortage } from "@t3tools/contracts/hostMemory";
+import {
+  type MemoryHolder,
+  MemoryShortage,
+  type MemoryStarvation,
+} from "@t3tools/contracts/hostMemory";
 import {
   managedPolicyDeniedMessage,
   managedRuntimeModeDenial,
@@ -50,8 +54,6 @@ import {
   ScheduledTaskDescription,
   ScheduledTaskError,
   ScheduledTaskFailingCheck,
-  ScheduledTaskRunSummary,
-  SCHEDULED_TASK_OUTCOME_LIMIT,
   type ScheduledTaskGetWebhookDeliveryInput,
   type ScheduledTaskGetWebhookDeliveryResult,
   type ScheduledTaskListResult,
@@ -114,6 +116,7 @@ import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import { splitsSurrogatePair } from "@t3tools/shared/assistantCitations";
+import * as KeyedLock from "@t3tools/shared/KeyedLock";
 import { pinnedModelSelection } from "@t3tools/shared/model";
 import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
@@ -164,6 +167,8 @@ import * as DueHint from "../scheduling/DueHint.ts";
 import { isDraining as isUpdateDraining, tryAdmitStart } from "../cloud/updateDrain.ts";
 import * as Scheduler from "../scheduling/Scheduler.ts";
 import * as ServerSettings from "../serverSettings.ts";
+import { readScheduledRunHealth } from "./ScheduledRunHealth.ts";
+import { launchKey, readScheduledRunChains, type ScheduledRunRow } from "./ScheduledRunChains.ts";
 import * as LaunchJournal from "./LaunchJournal.ts";
 import { scheduledTaskWorkKey } from "./scheduledTaskWorkKey.ts";
 import * as ProviderRegistry from "../provider/ProviderRegistry.ts";
@@ -207,6 +212,21 @@ export const WEBHOOK_ROUTE_PREFIX = "/api/hooks";
 /** The task a create carrying this idempotency key writes, and rewrites when the key is replayed. */
 export const scheduledTaskIdForCommand = (commandId: CommandId) =>
   ScheduledTaskId.make(`scheduled-task:${commandId}`);
+
+type RunNowInput = ScheduledTaskRunNowInput & { readonly requestKey?: string };
+const ManualResultJson = Schema.fromJsonString(
+  Schema.Struct({
+    threadId: ScheduledTask.fields.threadId,
+    lastRunThreadId: ScheduledTask.fields.lastRunThreadId,
+    lastRunAt: ScheduledTask.fields.lastRunAt,
+    lastRunStatus: ScheduledTask.fields.lastRunStatus,
+    lastRunError: ScheduledTask.fields.lastRunError,
+    runCount: ScheduledTask.fields.runCount,
+    nextRunAt: ScheduledTask.fields.nextRunAt,
+  }),
+);
+const encodeManualResult = Schema.encodeEffect(ManualResultJson);
+const decodeManualResult = Schema.decodeUnknownEffect(ManualResultJson);
 const isScheduledTaskError = Schema.is(ScheduledTaskError);
 const isLostPromptFileRead = (
   error: PromptFileReader.PromptFileReadError | ScheduledTaskError,
@@ -243,6 +263,15 @@ const revisionConflict = (taskId: ScheduledTaskId) =>
   });
 // Recorded in scheduled_task_upgrades once shares stored before origin keys have moved there.
 const ORIGIN_KEYED_SHARES_UPGRADE = "origin-keyed-shares";
+// The changer older releases recorded on the tasks a fleet pause turned off; the upgrade finds
+// them by it and restores them under it.
+const FLEET_PAUSE_CHANGER: ScheduledTaskChanger = {
+  kind: "mcp",
+  threadId: null,
+  client: "fleet pause",
+};
+const FLEET_PAUSE_RUN_NOW_REFUSAL =
+  "A fleet pause holds this machine's scheduled tasks. Resume the pause to run one.";
 const INTERRUPTED_BY_RESTART = "Run was interrupted by a server restart.";
 const MINUTE_MS = 60_000;
 const MAX_INTERVAL_BACKOFF_MS = 2 * 60 * MINUTE_MS;
@@ -261,6 +290,12 @@ interface RunConditionRow {
   readonly command: string;
   readonly timeout_seconds: number;
 }
+/** The task's check that ran first; its answer goes into the record of a gate that then skips. */
+interface CheckedOccurrence {
+  readonly condition: RunConditionRow;
+  readonly check: ScheduledTaskRunCheck;
+  readonly startedAt: DateTime.DateTime;
+}
 
 const RUN_HISTORY_RETENTION = 50;
 // Each kept apart, so a frequent check that finds no work, or a long usage limit, cannot push
@@ -271,9 +306,15 @@ const QUIET_SKIP_REASONS = [
   "auto_route_unavailable",
   "live_run_limit",
   "memory",
+  "disk_full",
   "repo_capacity",
+  "machine_full",
+  "drain_priority",
+  "older_retry",
+  "main_red",
 ] as const satisfies ReadonlyArray<ScheduledTaskRunSkipReason>;
 const QUIET_SKIP_RETENTION = 10;
+const DRAIN_WAIT_WARNING = 3;
 // The newest run chats a live-run count reads: room for a full limit plus as many Run now runs.
 // An older chat that works again does not hold runs back.
 const LIVE_RUN_CHECK_LIMIT = 2 * MAX_SCHEDULED_TASK_MAX_LIVE_RUNS;
@@ -458,7 +499,6 @@ const decodeRunConditionJson = Schema.decodeUnknownEffect(
 const decodeNoWorkSkipJson = Schema.decodeUnknownEffect(
   Schema.fromJsonString(ScheduledTaskNoWorkSkip),
 );
-const decodeRunSummary = Schema.decodeUnknownEffect(Schema.fromJsonString(ScheduledTaskRunSummary));
 const decodeFailingCheckJson = Schema.decodeUnknownEffect(
   Schema.fromJsonString(ScheduledTaskFailingCheck),
 );
@@ -482,8 +522,12 @@ const decodeRunUnresolvedFallbacksJson = Schema.decodeUnknownOption(RunUnresolve
 const encodeRunUnresolvedFallbacksJson = Schema.encodeSync(RunUnresolvedFallbacksJson);
 // A one-time task keeps its only occurrence and tries again this much later.
 const ONCE_MEMORY_RETRY = Duration.minutes(5);
-// An automated scheduled occurrence deferred by the per-repo cap retries once a slot can open.
-const REPO_CAPACITY_RETRY = Duration.minutes(2);
+// Long enough that a brief spike, which the next occurrence outlasts, raises no notice.
+const MEMORY_STARVATION_AFTER_MS = 60 * MINUTE_MS;
+const MEMORY_STARVATION_REREAD_NANOS = BigInt(5 * MINUTE_MS) * 1_000_000n;
+// One moment of refusals (a sparse task, or tasks due on the same tick) is not a streak, however
+// long ago it was.
+const MEMORY_STARVATION_MIN_REFUSALS = 2;
 const decodeCapExemption = Schema.decodeUnknownOption(ScheduledTaskCapExemption);
 const RoutingConstraintsJson = Schema.fromJsonString(AutoRoutingConstraints);
 const decodeRoutingConstraintsJson = Schema.decodeUnknownOption(RoutingConstraintsJson);
@@ -619,7 +663,6 @@ interface ScheduledTaskRow {
   readonly run_condition_json?: string | null;
   /** The newest no-work skip from scheduled_task_runs; it outlives the condition that made it. */
   readonly no_work_skip_json?: string | null;
-  readonly run_summary_json?: string;
   /** The newest check from scheduled_task_runs while the task's condition keeps failing, else null. */
   readonly failing_check_json?: string | null;
   /** From scheduled_task_prompt_files: null when the task runs its own prompt. */
@@ -749,22 +792,22 @@ export class ScheduledTaskService extends Context.Service<
       input: ScheduledTaskSetPlacementInput,
     ) => Effect.Effect<ScheduledTaskSetPlacementResult, ScheduledTaskError>;
     /**
-     * Pausing turns off the listed tasks that are on and in a group, and marks them; resuming
-     * turns back on only marked ones, leaving any that can no longer run off and saying why.
-     */
-    /**
-     * Holds or releases a fleet pause on this machine's own scheduler, for every task here, local-only
-     * ones included. Repeating a call changes nothing more. Returns the tasks still on afterwards.
+     * Holds or releases a fleet pause on this machine. While any pause holds it, nothing starts
+     * here, Run now included; the tasks themselves are left as they are, so a release only lets
+     * due work run again. Repeating a call changes nothing more. Returns how many tasks could start
+     * afterwards: none while a pause holds.
      */
     readonly holdFleetPause: (input: {
       readonly pauseId: string;
       readonly held: boolean;
-    }) => Effect.Effect<{ readonly enabledTasks: number }, ScheduledTaskError>;
-    /** The fleet pauses this machine holds, so a returning machine reports what it already applied. */
-    readonly heldFleetPauses: Effect.Effect<ReadonlyArray<string>, ScheduledTaskError>;
+    }) => Effect.Effect<{ readonly startableTasks: number }, ScheduledTaskError>;
     /** Stops starting due tasks until `releaseLaunches`, while a returning machine learns of pauses. */
     readonly holdLaunches: Effect.Effect<void>;
     readonly releaseLaunches: Effect.Effect<void>;
+    /**
+     * Pausing turns off the listed tasks that are on and in a group, and marks them; resuming
+     * turns back on only marked ones, leaving any that can no longer run off and saying why.
+     */
     readonly setGroupPaused: (
       input: ScheduledTaskSetGroupPausedInput,
       by: ScheduledTaskChanger,
@@ -828,12 +871,12 @@ export class ScheduledTaskService extends Context.Service<
       input: ScheduledTaskApplySharedInput,
     ) => Effect.Effect<ScheduledTaskApplySharedResult, ScheduledTaskError>;
     /**
-     * The agent of a scheduled run reports how that occurrence ended. The occurrence is the thread's
-     * latest run; its report is final, so a later turn or chat cannot change it. `incomplete` makes
+     * A scheduled run reports on its own occurrence. The report is final. `incomplete` makes
      * the occurrence failed, and the task's last run too while it is still the latest.
      */
     readonly reportRunResult: (input: {
       readonly threadId: ThreadId;
+      readonly runId?: string;
       readonly outcome: "completed" | "incomplete" | "no_work";
       readonly summary: string;
     }) => Effect.Effect<ScheduledTaskId, ScheduledTaskError>;
@@ -846,7 +889,7 @@ export class ScheduledTaskService extends Context.Service<
     }) => Effect.Effect<void, ScheduledTaskError>;
     /** The dispatched thread, or null if dispatch failed; leaves the task's binding unchanged. */
     readonly runNow: (
-      input: ScheduledTaskRunNowInput,
+      input: RunNowInput,
     ) => Effect.Effect<
       ScheduledTaskRunNowResult & { readonly threadId: ThreadId | null },
       ScheduledTaskError
@@ -860,6 +903,11 @@ export class ScheduledTaskService extends Context.Service<
     readonly listRuns: (
       input: ScheduledTaskListRunsInput,
     ) => Effect.Effect<ScheduledTaskListRunsResult, ScheduledTaskError>;
+    /**
+     * Set once memory has refused every scheduled start here for an hour and still reads short,
+     * so a person learns of it even while the runs that would report it are refused too.
+     */
+    readonly memoryStarvation: Effect.Effect<MemoryStarvation | null, ScheduledTaskError>;
     /** Each task's occurrences here by outcome and skip reason; a task with none in 30 days is left out. */
     readonly recentRunCounts: () => Effect.Effect<
       ReadonlyMap<ScheduledTaskId, ScheduledTaskRecentRunCounts>,
@@ -906,8 +954,6 @@ const UNSUCCESSFUL_RUN_ERRORS = {
   rolled_back: "The run was rolled back.",
 } as const;
 
-/** A catch-up run launches under the key of the scheduled fire it makes up. */
-const launchKey = (runRecordId: string) => runRecordId.replace(/:catch_up$/, ":scheduled");
 const promptMessageId = (fireKey: string) => MessageId.make(`scheduled-task-message:${fireKey}`);
 
 const localNow = DateTime.withCurrentZoneLocal(DateTime.nowInCurrentZone);
@@ -1123,9 +1169,6 @@ const decodeRow = Effect.fnUntraced(
       updatedAt: row.updated_at,
       nextRunAt: row.next_run_at,
       lastRunAt: row.last_run_at,
-      ...(row.run_summary_json === undefined
-        ? {}
-        : { runSummary: yield* decodeRunSummary(row.run_summary_json) }),
       lastRunStatus: row.last_run_status,
       lastRunError: row.last_run_error,
       runCount: row.run_count,
@@ -1246,10 +1289,11 @@ export const listDueTasks = Effect.fn("ScheduledTaskService.listDueTasks")(funct
 ) {
   const sql = yield* SqlClient.SqlClient;
   const rows = yield* sql<ScheduledTaskRow>`
-    SELECT * FROM scheduled_tasks
+    SELECT scheduled_tasks.*, ce.exemption AS cap_exemption FROM scheduled_tasks
+    LEFT JOIN scheduled_task_cap_exemption ce ON ce.task_id = scheduled_tasks.task_id
     WHERE enabled = 1 AND next_run_at IS NOT NULL
       AND next_run_at <= ${iso(now)} AND last_run_status <> 'running'
-    ORDER BY COALESCE(repo_wait_since, next_run_at), task_id
+    ORDER BY (ce.exemption IS 'drain') DESC, COALESCE(repo_wait_since, next_run_at), scheduled_tasks.task_id
   `.pipe(NodeSqliteClient.readOnly);
   const tasks: DueTask[] = [];
   for (const row of rows) {
@@ -1367,12 +1411,15 @@ export const layer = Layer.effect(
     const changesPubSub = yield* PubSub.sliding<void>(1);
     const dueTasks = DueHint.make();
     const launchesHeld = yield* Ref.make(false);
+    // When the oldest fleet pause holding this machine began; null while none does. It mirrors
+    // scheduled_task_fleet_holds, which only holdFleetPause writes, under fleetHoldLock.
+    const fleetHeldSince = yield* Ref.make<string | null>(null);
+    const fleetHoldLock = yield* Semaphore.make(1);
+    const isFleetHeld = Ref.get(fleetHeldSince).pipe(Effect.map((since) => since !== null));
     const pendingWebhooks = DueHint.make();
-    // Every scheduled_tasks write that can change next_run_at, enabled or run state notifies.
-    const notifyChanged = dueTasks.invalidate.pipe(
-      Effect.andThen(PubSub.publish(changesPubSub, undefined)),
-      Effect.asVoid,
-    );
+    // A terminal turn can change the displayed history without changing the next due time.
+    const publishList = PubSub.publish(changesPubSub, undefined).pipe(Effect.asVoid);
+    const notifyChanged = dueTasks.invalidate.pipe(Effect.andThen(publishList));
 
     // Not a numbered migration: this fork's ids would collide with upstream's, and an
     // upstream rebuild of scheduled_tasks would drop fork-only columns.
@@ -1495,21 +1542,12 @@ export const layer = Layer.effect(
         paused_with_group INTEGER NOT NULL DEFAULT 0
       )
     `;
-    // A fleet pause turns off every task on the machine. A hold row says it was applied, so a repeat
-    // never turns off what someone switched on since; a mark row says which tasks it turned off, at
-    // which update, so releasing it turns back on only those still untouched.
+    // One row per fleet pause holding this machine. While any is held nothing starts here. The
+    // tasks are not touched: their rows and shared revisions are what other machines run by.
     yield* sql`
       CREATE TABLE IF NOT EXISTS scheduled_task_fleet_holds (
         pause_id TEXT PRIMARY KEY,
         held_at TEXT NOT NULL
-      )
-    `;
-    yield* sql`
-      CREATE TABLE IF NOT EXISTS scheduled_task_fleet_marks (
-        task_id TEXT NOT NULL,
-        pause_id TEXT NOT NULL,
-        paused_updated_at TEXT NOT NULL,
-        PRIMARY KEY (task_id, pause_id)
       )
     `;
     // Stats read every task's runs in a time window, and history keeps 90 days of them.
@@ -1740,6 +1778,18 @@ export const layer = Layer.effect(
       ORDER BY started_at DESC, run_id DESC
       LIMIT ${RUN_CONDITION_FAILING_STREAK}
     `;
+    // Memory refuses only scheduled occurrences, so any of those that did not skip got past it.
+    const lastScheduledStart = sql`
+      SELECT COALESCE(MAX(runs.started_at), '') FROM scheduled_task_runs runs
+      WHERE runs.outcome <> 'skipped' AND runs.trigger IN ('scheduled', 'catch_up')
+    `;
+    // History keeps only a task's newest refusals, and the memory notice dates a streak from its first.
+    const firstMemoryRefusalSinceStart = (taskId: ScheduledTaskId) => sql`
+      SELECT run_id FROM scheduled_task_runs
+      WHERE task_id = ${taskId} AND skip_reason = 'memory' AND started_at > (${lastScheduledStart})
+      ORDER BY started_at, run_id
+      LIMIT 1
+    `;
     const failingCheckColumn = sql`(
       SELECT CASE WHEN COUNT(*) = ${RUN_CONDITION_FAILING_STREAK}
           AND SUM(json_extract(latest.check_json, '$.outcome') = 'failed') = COUNT(*)
@@ -1752,25 +1802,9 @@ export const layer = Layer.effect(
         WHERE rc.task_id = scheduled_tasks.task_id)
     )`;
 
-    // oxlint-disable-next-line t3code/require-json-wrapped-subquery -- lastSucceededAt is a timestamp string, not nested JSON.
-    const runSummaryColumn = sql`(
-      SELECT json_object(
-        'latestAt', max(recent.started_at),
-        'lastSucceededAt', (SELECT r.started_at FROM scheduled_task_runs r
-          WHERE r.task_id = scheduled_tasks.task_id AND r.outcome = 'succeeded'
-          ORDER BY r.started_at DESC LIMIT 1),
-        'outcomes', json_group_array(recent.outcome ORDER BY recent.started_at DESC, recent.run_id DESC)
-      ) FROM (
-        SELECT started_at, run_id, outcome FROM scheduled_task_runs
-        WHERE task_id = scheduled_tasks.task_id
-        ORDER BY started_at DESC, run_id DESC LIMIT ${SCHEDULED_TASK_OUTCOME_LIMIT}
-      ) recent
-    ) AS run_summary_json,`;
-
-    const selectAllRows = (includeSummary = false) =>
+    const selectAllRows = () =>
       sql<ScheduledTaskRow>`
       SELECT
-        ${includeSummary ? runSummaryColumn : sql``}
         task_id,
         last_run_id,
         title,
@@ -1873,7 +1907,16 @@ export const layer = Layer.effect(
     `.pipe(NodeSqliteClient.readOnly);
 
     const listRows = Effect.fn("ScheduledTaskService.listRows")(function* (resolveModels = true) {
-      const rows = yield* selectAllRows(true);
+      // Read task state and its run evidence at the same point in time.
+      const { rows, health } = yield* sql
+        .withTransaction(
+          Effect.gen(function* () {
+            const rows = yield* selectAllRows();
+            const health = yield* readScheduledRunHealth(sql, rows, HELD_OCCURRENCE_ERROR);
+            return { rows, health };
+          }),
+        )
+        .pipe(NodeSqliteClient.readOnly);
       const origin = yield* readWebhookOrigin;
       const resolveModel = withDefaultModel(yield* readSettings);
       const withCheck = withRunCheck(yield* Ref.get(runChecks));
@@ -1882,7 +1925,10 @@ export const layer = Layer.effect(
         (row) =>
           decodeRow(row, origin).pipe(
             Effect.map((task) =>
-              withCheck(resolveModels ? resolveModel(withPolicy(task)) : withPolicy(task)),
+              withCheck({
+                ...(resolveModels ? resolveModel(withPolicy(task)) : withPolicy(task)),
+                ...health.get(row.task_id),
+              }),
             ),
           ),
         { concurrency: 1 },
@@ -2460,6 +2506,80 @@ export const layer = Layer.effect(
     );
     yield* moveSharesToOriginKeys;
 
+    const readFleetHeldSince = sql<{ readonly held_at: string | null }>`
+      SELECT MIN(held_at) AS held_at FROM scheduled_task_fleet_holds`.pipe(
+      Effect.map(([row]) => row?.held_at ?? null),
+    );
+
+    // Why a task may not be turned on. A one-time task is refused once its time passed before `now`.
+    const enableRefusal = (task: ScheduledTask, now: DateTime.DateTime): string | undefined => {
+      if (task.schedule.type === "webhook" && webhookPolicyBlock !== undefined) {
+        return webhookPolicyBlock;
+      }
+      const modeDenial =
+        task.threadId === null
+          ? managedRuntimeModeDenial(managedPolicy.summary, task.runtimeMode)
+          : undefined;
+      return modeDenial ?? passedOnceMessage({ enabled: true, schedule: task.schedule }, now);
+    };
+
+    // Older releases held a fleet pause by turning tasks off and marking them. Once nothing holds
+    // this machine, turn back on each marked task nobody has changed since, scheduled from when the
+    // pause began. Sooner, a shared task's new revision would start it on older machines still held.
+    const restoreFleetPausedTasks = Effect.gen(function* () {
+      const [marksTable] = yield* sql`
+        SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'scheduled_task_fleet_marks'`;
+      if (marksTable === undefined) return;
+      const marks = yield* sql<{ readonly task_id: string; readonly paused_at: string }>`
+        SELECT task_id, MIN(paused_updated_at) AS paused_at FROM scheduled_task_fleet_marks
+        GROUP BY task_id`;
+      const restore: Array<{ readonly task: ScheduledTask; readonly pausedAt: DateTime.Utc }> = [];
+      for (const mark of marks) {
+        const task = yield* findTask(ScheduledTaskId.make(mark.task_id));
+        const changedBy = task?.changedBy;
+        if (
+          task == null ||
+          task.enabled ||
+          changedBy?.kind !== FLEET_PAUSE_CHANGER.kind ||
+          changedBy.client !== FLEET_PAUSE_CHANGER.client
+        ) {
+          continue;
+        }
+        const pausedAt = DateTime.make(mark.paused_at);
+        // Judged as at the pause start, so a one-time task that came due during the pause runs.
+        if (Option.isNone(pausedAt) || enableRefusal(task, pausedAt.value) !== undefined) continue;
+        restore.push({ task, pausedAt: pausedAt.value });
+      }
+      const now = yield* localNow;
+      yield* sql.withTransaction(
+        Effect.gen(function* () {
+          for (const { task, pausedAt } of restore) {
+            const restored = yield* sql`
+              UPDATE scheduled_tasks
+              SET enabled = 1, next_run_at = ${nextRunAt({ ...task, enabled: true }, pausedAt)},
+                  updated_at = ${iso(now)}
+              WHERE task_id = ${task.id} AND enabled = 0 AND updated_at = ${task.updatedAt}
+              RETURNING task_id`;
+            // A new shared revision carries the task back on to the machines the pause exempted.
+            if (restored.length > 0) yield* recordChange(task.id, FLEET_PAUSE_CHANGER);
+          }
+          yield* sql`DROP TABLE scheduled_task_fleet_marks`;
+        }),
+      );
+    }).pipe(
+      Effect.withSpan("ScheduledTaskService.restoreFleetPausedTasks"),
+      // Not done is tried again at the next start or release; it never keeps a release from
+      // letting the machine go.
+      Effect.catchCause((cause) =>
+        Effect.logError("Could not restore the tasks an earlier fleet pause turned off", {
+          cause,
+        }),
+      ),
+    );
+    const heldAtStart = yield* readFleetHeldSince;
+    if (heldAtStart === null) yield* restoreFleetPausedTasks;
+    yield* Ref.set(fleetHeldSince, heldAtStart);
+
     const deleteLocalRows = (id: ScheduledTaskId) =>
       sql`DELETE FROM scheduled_task_webhook_deliveries WHERE task_id = ${id}`.pipe(
         Effect.andThen(sql`DELETE FROM scheduled_task_sidebar WHERE task_id = ${id}`),
@@ -2667,6 +2787,7 @@ export const layer = Layer.effect(
           )
           -- The failing-check mark reads these; pruning one would bring back older answers.
           AND run_id NOT IN (SELECT run_id FROM (${latestLocalChecks(record.taskId)}))
+          AND run_id NOT IN (${firstMemoryRefusalSinceStart(record.taskId)})
         `),
         // Every task's, so a task that stopped running does not keep its counts.
         Effect.andThen(sql`
@@ -3047,7 +3168,7 @@ export const layer = Layer.effect(
     // thread stays. A paused task always has a NULL next_run_at, so that alone proves nothing.
     const recordRunOutcome = Effect.fn("ScheduledTaskService.recordRunOutcome")(function* (
       taskId: ScheduledTaskId,
-      startedAtIso: string,
+      runRecordId: string,
       threadId: ThreadId,
       messageId: MessageId,
     ) {
@@ -3079,13 +3200,13 @@ export const layer = Layer.effect(
         );
         const removed = yield* sql`
           DELETE FROM scheduled_tasks
-          WHERE task_id = ${taskId} AND last_run_at = ${startedAtIso}
+          WHERE task_id = ${taskId} AND last_run_id = ${runRecordId}
             AND last_run_status = 'succeeded' AND next_run_at IS NULL
             AND json_extract(schedule_json, '$.type') = 'once'
             AND julianday(last_run_at) >= julianday(json_extract(schedule_json, '$.runAt'))
           RETURNING task_id
         `;
-        if (removed.length > 0) yield* notifyChanged;
+        yield* removed.length > 0 ? notifyChanged : publishList;
         return;
       }
       // Only the run's failed errors feed latestRootProviderFailure; a long-lived task
@@ -3106,14 +3227,16 @@ export const layer = Layer.effect(
         messages.find((message) => message.id === messageId)?.runId !== run.id
       )
         return;
-      const error =
-        latestRootProviderFailure(run, turnItems)?.message ?? UNSUCCESSFUL_RUN_ERRORS[run.status];
+      const error = run.abort
+        ? `Run aborted (${run.abort.cause.kind}, ${run.abort.cause.code})`
+        : (latestRootProviderFailure(run, turnItems)?.message ??
+          UNSUCCESSFUL_RUN_ERRORS[run.status]);
       const updated = yield* sql.withTransaction(
         Effect.gen(function* () {
           const rows = yield* sql`
             UPDATE scheduled_tasks
             SET last_run_status = 'failed', last_run_error = ${error}
-            WHERE task_id = ${taskId} AND last_run_at = ${startedAtIso}
+            WHERE task_id = ${taskId} AND last_run_id = ${runRecordId}
               AND (last_run_status = 'succeeded'
                 OR (last_run_status = 'failed' AND last_run_error = ${HELD_OCCURRENCE_ERROR}))
             RETURNING task_id
@@ -3123,7 +3246,7 @@ export const layer = Layer.effect(
           return true;
         }),
       );
-      if (updated) yield* notifyChanged;
+      yield* updated ? notifyChanged : publishList;
     });
 
     const holdForUpdate = Effect.fn("ScheduledTaskService.holdForUpdate")(function* (
@@ -3164,9 +3287,28 @@ export const layer = Layer.effect(
       );
     });
 
+    const saveManualResult = Effect.fn("ScheduledTaskService.saveManualResult")(function* (
+      runId: string,
+      task: ScheduledTask,
+      threadId: ThreadId | null,
+    ) {
+      const { lastRunAt, lastRunThreadId, lastRunStatus, lastRunError, runCount, nextRunAt } = task;
+      const snapshot = yield* encodeManualResult({
+        threadId,
+        lastRunAt,
+        lastRunThreadId,
+        lastRunStatus,
+        lastRunError,
+        runCount,
+        nextRunAt,
+      });
+      yield* sql`UPDATE scheduled_task_manual_requests SET result_json = ${snapshot}
+        WHERE run_id = ${runId}`;
+    });
+
     const runTask = Effect.fn("ScheduledTaskService.runTask")(function* (
       task: ScheduledTask,
-      trigger: "scheduled" | "manual" | "webhook",
+      source: "scheduled" | "manual" | "webhook" | { readonly manualRunId: string },
       webhook?: {
         readonly deliveryId: string;
         readonly prompt: string;
@@ -3174,12 +3316,16 @@ export const layer = Layer.effect(
       },
       fire?: ScheduledFire,
     ) {
+      const trigger = typeof source === "string" ? source : "manual";
       // Read before reserving: nothing between the reservation and its release may fail.
       const startedAt = yield* localNow;
       const startedAtIso = iso(startedAt);
       const recordTrigger: ScheduledTaskRunTrigger =
         trigger === "scheduled" && fire?.catchUp === true ? "catch_up" : trigger;
-      let runRecordId = `${task.id}:${DateTime.toEpochMillis(startedAt)}:${recordTrigger}`;
+      let runRecordId =
+        typeof source === "string"
+          ? `${task.id}:${DateTime.toEpochMillis(startedAt)}:${recordTrigger}`
+          : source.manualRunId;
       const run = Effect.gen(function* () {
         // Re-read stale poll snapshots so deleted, paused or postponed tasks cannot fire.
         const previous = yield* findTaskState(task.id);
@@ -3195,6 +3341,17 @@ export const layer = Layer.effect(
           return { task, threadId: null, dispatchFailed: false };
         }
         const active = previous.task;
+        // Every start waits out a fleet pause, so "verified" means nothing can start here. An
+        // automatic one stays due, and runs under the usual missed-run rules after the release.
+        const heldByFleetPause = Effect.gen(function* () {
+          if (!(yield* isFleetHeld)) return undefined;
+          if (trigger === "manual") {
+            return yield* taskError(FLEET_PAUSE_RUN_NOW_REFUSAL, { taskId: task.id });
+          }
+          return { task: active, threadId: null, dispatchFailed: false, held: true } as const;
+        });
+        const fleetHeld = yield* heldByFleetPause;
+        if (fleetHeld !== undefined) return fleetHeld;
         if (
           webhook !== undefined &&
           (yield* sql`SELECT 1 FROM scheduled_task_webhook_pending WHERE delivery_id = ${webhook.deliveryId} AND state = 'completed'`.pipe(
@@ -3302,6 +3459,9 @@ export const layer = Layer.effect(
         const automaticTarget = trigger === "manual" ? undefined : yield* selectTarget;
         if (automaticTarget !== undefined && !(yield* tryAdmitStart))
           return yield* holdAutomaticStart;
+        // A pause can land while a prompt file or account is fetched.
+        const heldSinceCheck = yield* heldByFleetPause;
+        if (heldSinceCheck !== undefined) return heldSinceCheck;
         const scheduledFor =
           trigger === "scheduled" ? (fire?.scheduledFor ?? active.nextRunAt) : null;
         const started = {
@@ -3313,6 +3473,16 @@ export const layer = Layer.effect(
           runId: runRecordId,
         };
         const fixedTime = fire?.localFixedTime;
+        // Unlike run history, recording a retry key must succeed before a prompt can go out.
+        const start =
+          typeof source === "string"
+            ? markRunning(started)
+            : sql.withTransaction(
+                sql`INSERT INTO scheduled_task_manual_requests (run_id, task_id)
+                  VALUES (${source.manualRunId}, ${active.id})`.pipe(
+                  Effect.andThen(markRunning(started)),
+                ),
+              );
         const begun =
           webhook !== undefined
             ? yield* sql
@@ -3330,7 +3500,7 @@ export const layer = Layer.effect(
                   ),
                 )
             : fixedTime === undefined
-              ? yield* markRunning(started).pipe(Effect.as({ demand: {}, runId: runRecordId }))
+              ? yield* start.pipe(Effect.as({ demand: {}, runId: runRecordId }))
               : yield* sql
                   .withTransaction(
                     Effect.gen(function* () {
@@ -3688,6 +3858,9 @@ export const layer = Layer.effect(
               if (counted.length > 0) written = yield* completion;
             }
           }
+          if (written && typeof source !== "string") {
+            yield* saveManualResult(runRecordId, completed, threadId);
+          }
           // A row recreated mid-run is not this run's, so report what is stored.
           return { recorded: written ? completed : current, written };
         });
@@ -3707,7 +3880,7 @@ export const layer = Layer.effect(
           );
         if (written) yield* notifyChanged;
         if (written && threadId !== null) {
-          yield* recordRunOutcome(active.id, startedAtIso, threadId, messageId).pipe(
+          yield* recordRunOutcome(active.id, runRecordId, threadId, messageId).pipe(
             Effect.catchCause((cause) =>
               Effect.logWarning("Could not record scheduled run outcome", {
                 taskId: active.id,
@@ -3870,6 +4043,14 @@ export const layer = Layer.effect(
             AND timeout_seconds = ${condition.timeout_seconds}
         )
     `;
+    // After the task's check, a gate's skip guards on the row the check left and records its answer.
+    const gateSkip = (task: ScheduledTask, checked: CheckedOccurrence | undefined) =>
+      checked === undefined
+        ? { unmoved: occurrenceUnmoved(task), details: {} }
+        : {
+            unmoved: occurrenceAsChecked(task, checked.condition),
+            details: { startedAt: checked.startedAt, check: checked.check },
+          };
 
     // Nothing ran, so the run columns stay. Other machines learn of the skip from its record,
     // so the schedule moves on only together with it, and only while `unmoved` still holds.
@@ -3878,7 +4059,7 @@ export const layer = Layer.effect(
       fire: ScheduledFire,
       unmoved: ReturnType<typeof occurrenceUnmoved>,
       skip: {
-        readonly reason: (typeof QUIET_SKIP_REASONS)[number] | "older_retry";
+        readonly reason: (typeof QUIET_SKIP_REASONS)[number];
         readonly repoWaitKey?: string | null;
         readonly usageHold?: string;
         readonly next: string | null;
@@ -3903,6 +4084,9 @@ export const layer = Layer.effect(
         ...details
       } = skip;
       const scheduledFor = fire.scheduledFor ?? task.nextRunAt;
+      // Local yields only move the timer. A shared holder needs durable evidence that it
+      // gave up the occurrence before another machine can safely take over.
+      const silentYield = reason === "older_retry" && fire.oneMachineSlot === undefined;
       const skipped = yield* sql.withTransaction(
         Effect.gen(function* () {
           const moved = yield* sql`
@@ -3918,8 +4102,7 @@ export const layer = Layer.effect(
             RETURNING task_id
           `;
           if (moved.length === 0) return false;
-          // Leaving room for an older retry moves the timer without claiming the cap was hit.
-          if (reason === "older_retry") return true;
+          if (silentYield) return true;
           yield* writeRunRecord({
             id: `${task.id}:${scheduledFor}:${reason}`,
             taskId: task.id,
@@ -3935,7 +4118,7 @@ export const layer = Layer.effect(
           return true;
         }),
       );
-      if (skipped && reason === "older_retry") {
+      if (skipped && silentYield) {
         yield* journal.record({ taskId: task.id, milestone: "deferred", detail: reason });
       } else if (skipped) {
         yield* journal.record({
@@ -3986,21 +4169,13 @@ export const layer = Layer.effect(
     const skippedForMemory = Effect.fn("ScheduledTaskService.skippedForMemory")(function* (
       task: ScheduledTask,
       fire: ScheduledFire,
-      /** The task's check that ran first; its answer goes into the record. */
-      checked?: {
-        readonly condition: RunConditionRow;
-        readonly check: ScheduledTaskRunCheck;
-        readonly startedAt: DateTime.DateTime;
-      },
+      checked?: CheckedOccurrence,
       liveShortage?: MemoryShortage,
     ) {
       const shortage = liveShortage ?? (yield* memoryAdmission.shortage);
       if (shortage === null) return false;
       const now = yield* localNow;
-      const unmoved =
-        checked === undefined
-          ? occurrenceUnmoved(task)
-          : occurrenceAsChecked(task, checked.condition);
+      const { unmoved, details } = gateSkip(task, checked);
       const skipped = yield* recordQuietSkip(task, fire, unmoved, {
         reason: "memory",
         next:
@@ -4009,7 +4184,7 @@ export const layer = Layer.effect(
             : nextRunAt(task, now),
         now,
         memory: shortage,
-        ...(checked === undefined ? {} : { startedAt: checked.startedAt, check: checked.check }),
+        ...details,
       });
       if (skipped) {
         yield* Effect.logWarning("Skipping a schedule task run: this machine's memory is short", {
@@ -4017,6 +4192,13 @@ export const layer = Layer.effect(
           scheduledFor: fire.scheduledFor ?? task.nextRunAt,
           memory: MemoryAdmission.describeMemoryShortage(shortage),
         });
+        // No client may be watching, so the server dates the streak and warns once itself.
+        yield* memoryStarvation.pipe(
+          Effect.catchCause((cause) =>
+            Effect.logWarning("Could not read the memory refusal streak", { cause }),
+          ),
+          Effect.forkIn(serviceScope),
+        );
         yield* notifyChanged;
       }
       // A moved occurrence is someone else's now; the next poll judges it afresh.
@@ -4051,15 +4233,21 @@ export const layer = Layer.effect(
       return {
         projectId: task.projectId,
         scheduledPurpose: exemption === "drain" ? "drain" : "implementation",
+        ...(exemption === "drain" && { drainTaskId: task.id }),
         // A bound run wakes its thread in the checkout it already works in; a new thread starts
         // in the worktree the task names.
         ...(task.threadId === null || scheduledTaskThreadMode(task) === "new_thread"
           ? task.workspaceStrategy.type === "existing_worktree"
             ? { checkoutPath: task.workspaceStrategy.worktreePath }
-            : {}
+            : task.workspaceStrategy.type === "worktree"
+              ? { createsWorktree: true }
+              : {}
           : { wakeThreadId: task.threadId }),
       } satisfies RepoConcurrencyAdmission.RepoConcurrencyCheckInput;
     });
+
+    const finishDrainCheck = (id: ScheduledTaskId) =>
+      Option.getOrUndefined(repoConcurrencyAdmission)?.finishDrainCheck?.(id) ?? Effect.void;
 
     // A retry may still be on its timer or running its check when a newer schedule sees room.
     // Leave one slot for each older waiter, but never hold a spare slot or a wake that needs none.
@@ -4102,17 +4290,13 @@ export const layer = Layer.effect(
         task: ScheduledTask,
         fire: ScheduledFire,
         decision: RepoConcurrencyAdmission.RepoConcurrencyDecision,
-        checked?: {
-          readonly condition: RunConditionRow;
-          readonly check: ScheduledTaskRunCheck;
-          readonly startedAt: DateTime.DateTime;
-        },
+        checked?: CheckedOccurrence,
       ) {
         if (decision.memoryShortage !== undefined) {
           return yield* skippedForMemory(task, fire, checked, decision.memoryShortage);
         }
         const now = yield* localNow;
-        const retryAt = iso(DateTime.addDuration(now, REPO_CAPACITY_RETRY));
+        const retryAt = iso(DateTime.addDuration(now, RepoConcurrencyAdmission.CAPACITY_RETRY));
         const following = nextRunAt(task, now);
         const next =
           task.schedule.type === "once" ||
@@ -4120,27 +4304,63 @@ export const layer = Layer.effect(
           Date.parse(retryAt) < Date.parse(following)
             ? retryAt
             : following;
-        const unmoved =
-          checked === undefined
-            ? occurrenceUnmoved(task)
-            : occurrenceAsChecked(task, checked.condition);
+        const { unmoved, details } = gateSkip(task, checked);
+        const disk = decision.diskShortage;
+        const reason = disk
+          ? "disk_full"
+          : decision.allowed
+            ? "older_retry"
+            : decision.reservedForDrain
+              ? "drain_priority"
+              : (decision.gateFailure ?? "repo_capacity");
         const skipped = yield* recordQuietSkip(task, fire, unmoved, {
-          reason: decision.allowed ? "older_retry" : "repo_capacity",
-          repoWaitKey: decision.repoKey,
+          reason,
+          ...(disk
+            ? { error: RepoConcurrencyAdmission.formatRepoConcurrencyFailure(decision).message }
+            : { repoWaitKey: task.capExemption === "drain" ? null : decision.repoKey }),
           next,
           now,
-          ...(checked === undefined ? {} : { startedAt: checked.startedAt, check: checked.check }),
+          ...details,
         });
         if (skipped) {
+          if (reason === "machine_full" && task.capExemption === "drain") {
+            // The fourth row distinguishes crossing the threshold from every later retry.
+            const recent = yield* sql<{ skip_reason: string | null }>`
+              SELECT skip_reason FROM scheduled_task_runs WHERE task_id = ${task.id}
+              ORDER BY started_at DESC, rowid DESC LIMIT ${DRAIN_WAIT_WARNING + 1}
+            `.pipe(NodeSqliteClient.readOnly, Effect.result);
+            if (Result.isFailure(recent)) {
+              yield* Effect.logWarning("Could not read the scheduled drain's recent runs", {
+                taskId: task.id,
+                cause: recent.failure,
+              });
+            } else if (
+              recent.success.length >= DRAIN_WAIT_WARNING &&
+              recent.success
+                .slice(0, DRAIN_WAIT_WARNING)
+                .every((row) => row.skip_reason === "machine_full") &&
+              recent.success[DRAIN_WAIT_WARNING]?.skip_reason !== "machine_full"
+            ) {
+              yield* Effect.logWarning("Scheduled drain is waiting for a machine seat", {
+                taskId: task.id,
+                consecutiveSkips: DRAIN_WAIT_WARNING,
+                activeCount: decision.activeCount,
+                limit: decision.limit,
+              });
+            }
+          }
           yield* Effect.logInfo(
-            decision.allowed
-              ? "Deferring a schedule task run for an older retry"
-              : "Deferring a schedule task run: repository concurrency cap reached",
+            disk
+              ? "Deferring a scheduled task until disk space is available"
+              : decision.allowed
+                ? "Deferring a schedule task run for an older retry"
+                : "Deferring a scheduled task at its admission gate",
             {
               taskId: task.id,
               projectId: task.projectId,
               scheduledFor: fire.scheduledFor ?? task.nextRunAt,
-              gate: decision.allowed ? "older_retry" : (decision.gateFailure ?? "repo_capacity"),
+              gate: reason,
+              ...disk,
               activeCount: decision.activeCount,
               limit: decision.limit,
               repoKey: decision.repoKey,
@@ -4154,21 +4374,10 @@ export const layer = Layer.effect(
     );
 
     /**
-     * Defers an automated scheduled occurrence while the task's repository is at or above its
-     * concurrent implementation thread cap across linked machines. Nothing ran, so the run columns
-     * stay and the occurrence retries shortly once a slot frees.
+     * Only unconditional launches need a seat before claiming shared work or fetching a prompt.
      */
     const skippedForRepoCapacity = Effect.fn("ScheduledTaskService.skippedForRepoCapacity")(
-      function* (
-        task: ScheduledTask,
-        fire: ScheduledFire,
-        /** The task's check that ran first; its answer goes into the record. */
-        checked?: {
-          readonly condition: RunConditionRow;
-          readonly check: ScheduledTaskRunCheck;
-          readonly startedAt: DateTime.DateTime;
-        },
-      ) {
+      function* (task: ScheduledTask, fire: ScheduledFire, checked?: CheckedOccurrence) {
         if (Option.isNone(repoConcurrencyAdmission)) return false;
         const input = yield* repoAdmissionInput(task);
         if (input === null) return false;
@@ -4196,8 +4405,8 @@ export const layer = Layer.effect(
 
     /**
      * Serializes an automated scheduled launch against concurrent admissions on the same
-     * repository via `withReservation`. When capacity is full, records a quiet `repo_capacity`
-     * deferral without running `run`. Non-interrupt admission failures fail open so the task
+     * machine via `withReservation`. A refusal records the gate without running `run`.
+     * Non-interrupt admission failures fail open so the task
      * still runs; failures from `run` propagate unchanged.
      */
     const runWithRepoCapacitySlot = Effect.fn("ScheduledTaskService.runWithRepoCapacitySlot")(
@@ -4205,11 +4414,7 @@ export const layer = Layer.effect(
         task: ScheduledTask,
         fire: ScheduledFire,
         run: () => Effect.Effect<A, E, R>,
-        checked?: {
-          readonly condition: RunConditionRow;
-          readonly check: ScheduledTaskRunCheck;
-          readonly startedAt: DateTime.DateTime;
-        },
+        checked?: CheckedOccurrence,
       ) {
         const input = Option.isNone(repoConcurrencyAdmission)
           ? null
@@ -4388,31 +4593,34 @@ export const layer = Layer.effect(
     });
 
     /**
-     * Skips an occurrence while every account it could start on, or every account of a delegate
-     * provider it needs, is out of usage. Like a no-work skip, nothing ran, so the run columns
-     * stay. A one-time task waits for the room instead, since its only occurrence would be lost.
-     * A failed check never holds a run back.
+     * Skips an occurrence while every account it could start on, or of a delegate provider it
+     * needs, is out of usage; nothing ran, so the run columns stay. A one-time task waits for room,
+     * since its only occurrence would be lost. A check needs no model and never holds a run back,
+     * so a task with one is judged only once its check found work (`checked`).
      */
     const skippedForUsage = Effect.fn("ScheduledTaskService.skippedForUsage")(
-      function* (task: ScheduledTask, fire: ScheduledFire) {
+      function* (task: ScheduledTask, fire: ScheduledFire, checked?: CheckedOccurrence) {
         // Due rows come without the default model or delegate providers, so read the task afresh.
         const current = yield* findTask(task.id);
         if (current === null) return false;
+        if (checked === undefined && current.runCondition != null) return false;
         const block = yield* usageBlockFor(current, { cachedOnly: false });
         if (block === null) return false;
         const now = yield* localNow;
         const following = nextRunAt(current, now);
+        const gate = gateSkip(task, checked);
         const unmoved = fire.localFixedTime
-          ? sql`${occurrenceUnmoved(task)}
+          ? sql`${gate.unmoved}
           AND COALESCE(incarnation_id, created_at) = ${fire.localFixedTime.incarnation}
           AND updated_at = ${current.updatedAt}`
-          : occurrenceUnmoved(task);
+          : gate.unmoved;
         if ("autoRouteUnavailable" in block) {
           const skipped = yield* recordQuietSkip(task, fire, unmoved, {
             reason: "auto_route_unavailable",
             error: block.autoRouteUnavailable,
             next: following,
             now,
+            ...gate.details,
           });
           if (skipped) yield* notifyChanged;
           return true;
@@ -4446,6 +4654,7 @@ export const layer = Layer.effect(
             : {}),
           next: waitsForRoom ? block.until : following,
           now,
+          ...gate.details,
           usageLimit: {
             driver: block.driver,
             until: block.until,
@@ -4525,7 +4734,13 @@ export const layer = Layer.effect(
             }).pipe(Effect.as(undefined)),
           ),
         );
-        return [{ threadId, stalled }];
+        const runId = stalled?.stoppable
+          ? (
+              ThreadManagementService.latestActiveRun(records) ??
+              ThreadManagementService.latestRun(records)
+            )?.id
+          : undefined;
+        return [{ threadId, stalled, runId }];
       });
       const live = yield* Effect.forEach(
         rows,
@@ -4546,12 +4761,37 @@ export const layer = Layer.effect(
       return live.flat();
     });
 
+    const occurrenceForRun = Effect.fnUntraced(function* (threadId: ThreadId, runId?: string) {
+      const rows = yield* sql<
+        ScheduledRunRow & {
+          readonly task_id: ScheduledTaskId;
+          readonly completed_at: string | null;
+          readonly trigger: string;
+          readonly reported_outcome: string | null;
+        }
+      >`
+        SELECT run_id, task_id, outcome, completed_at, trigger, reported_outcome,
+          started_at, thread_id, prompt_message_id
+        FROM scheduled_task_runs WHERE thread_id = ${threadId} AND outcome <> 'skipped'
+      `;
+      if (runId === undefined) return rows.length === 1 ? rows[0] : undefined;
+      const chains = yield* readScheduledRunChains(sql, rows, "", "exact");
+      const matches = rows.filter((row) =>
+        chains.get(row.run_id)?.some((run) => run.runId === runId),
+      );
+      return matches.length === 1 ? matches[0] : undefined;
+    });
+
     // Nobody may be watching the chat, and waiting for it would hold back every later run.
     const stopStalledRun = Effect.fnUntraced(function* (
       taskId: ScheduledTaskId,
       threadId: ThreadId,
       stalled: StalledWork,
+      runId: string | undefined,
     ) {
+      if (runId === undefined) return false;
+      const occurrence = yield* occurrenceForRun(threadId, runId);
+      if (occurrence?.task_id !== taskId) return false;
       const hours = Math.floor(stalled.quietMs / (60 * MINUTE_MS));
       const reason = `Stopped: nothing happened in this chat for ${hours} hours, so it no longer holds back the runs of this scheduled task.`;
       yield* threadManagement.dispatch({
@@ -4565,7 +4805,8 @@ export const layer = Layer.effect(
       yield* keepRunHistory(
         sql`
           UPDATE scheduled_task_runs SET outcome = 'failed', error = ${reason}
-          WHERE task_id = ${taskId} AND thread_id = ${threadId} AND outcome = 'succeeded'
+          WHERE run_id = ${occurrence.run_id} AND task_id = ${taskId}
+            AND thread_id = ${threadId} AND outcome = 'succeeded'
         `,
         taskId,
       );
@@ -4575,18 +4816,24 @@ export const layer = Layer.effect(
         quietMs: stalled.quietMs,
       });
       yield* notifyChanged;
+      return true;
     });
 
     /**
-     * The chats of the task's runs here that still work. A stalled one no longer counts and is
-     * stopped; one with nothing left to stop, such as a held queue, is left as it is.
+     * Count a stalled chat as busy if we cannot prove the task owns its current run.
+     * A held queue has nothing to stop and does not count as a working run.
      */
     const workingRunsHere = Effect.fnUntraced(function* (taskId: ScheduledTaskId) {
       const live = yield* liveRunThreads(taskId);
-      for (const { threadId, stalled } of live) {
-        if (stalled?.stoppable === true) yield* stopStalledRun(taskId, threadId, stalled);
+      const working: ThreadId[] = [];
+      for (const { threadId, stalled, runId } of live) {
+        if (
+          stalled === undefined ||
+          (stalled.stoppable && !(yield* stopStalledRun(taskId, threadId, stalled, runId)))
+        )
+          working.push(threadId);
       }
-      return live.flatMap(({ threadId, stalled }) => (stalled === undefined ? [threadId] : []));
+      return working;
     });
 
     const liveRunLimitOf = Effect.fnUntraced(function* (taskId: ScheduledTaskId) {
@@ -4702,6 +4949,8 @@ export const layer = Layer.effect(
               timeoutSeconds: condition.timeout_seconds,
               cwd: project.workspaceRoot,
             });
+      // A pause that landed during the check leaves the occurrence due, judged afresh after it.
+      if (yield* isFleetHeld) return "stale" as const;
       if (check.outcome === "skip") {
         if (yield* recordNoWorkSkip(task, fire, condition, check, checkStartedAt)) {
           return "skipped" as const;
@@ -4716,17 +4965,16 @@ export const layer = Layer.effect(
           ),
         );
         if (unchanged.length > 0) {
-          // A check can take minutes, so memory and repo capacity are judged again right before the chat starts.
-          if (
-            yield* skippedForMemory(task, fire, { condition, check, startedAt: checkStartedAt })
-          ) {
-            return "skipped" as const;
-          }
+          const checked = { condition, check, startedAt: checkStartedAt };
+          // A check can take minutes. Recheck memory, then judge usage and capacity for the
+          // first time. A check that found no work needed neither a model nor a chat seat.
+          if (yield* skippedForMemory(task, fire, checked)) return "skipped" as const;
+          if (yield* skippedForUsage(task, fire, checked)) return "skipped" as const;
           return yield* runWithRepoCapacitySlot(
             task,
             fire,
             () => runTask(task, "scheduled", undefined, { ...fire, check }),
-            { condition, check, startedAt: checkStartedAt },
+            checked,
           );
         }
       }
@@ -4749,7 +4997,7 @@ export const layer = Layer.effect(
       fire: ScheduledFire,
       options?: { readonly repoCapacityPrechecked?: boolean },
     ) {
-      // Due rows come without either, so look both up.
+      // Due rows omit both the command and prompt file.
       const [condition] = yield* sql<RunConditionRow>`
         SELECT command, timeout_seconds FROM scheduled_task_run_conditions WHERE task_id = ${task.id}
       `.pipe(
@@ -4772,6 +5020,13 @@ export const layer = Layer.effect(
           ),
         );
         if (!readsFile) return yield* run;
+        // A background launch can lose the last seat to the next task on this same poll.
+        if (
+          task.capExemption === "drain" &&
+          !options?.repoCapacityPrechecked &&
+          (yield* skippedForRepoCapacity(task, fire))
+        )
+          return;
         const claimed = yield* Ref.modify(backgroundRuns, (runs) =>
           runs.has(task.id)
             ? ([false, runs] as const)
@@ -4783,17 +5038,20 @@ export const layer = Layer.effect(
             Effect.logWarning("Scheduled task run failed", { taskId: task.id, cause }),
           ),
           Effect.ensuring(
-            Ref.update(backgroundRuns, (runs) => {
-              const next = new Set(runs);
-              next.delete(task.id);
-              return next;
-            }),
+            finishDrainCheck(task.id).pipe(
+              Effect.andThen(
+                Ref.update(backgroundRuns, (runs) => {
+                  const next = new Set(runs);
+                  next.delete(task.id);
+                  return next;
+                }),
+              ),
+            ),
           ),
           Effect.forkIn(serviceScope),
         );
         return;
       }
-      if (!options?.repoCapacityPrechecked && (yield* skippedForRepoCapacity(task, fire))) return;
       const checkStartedAt = yield* localNow;
       const claimed = yield* Ref.modify(runChecks, (checks) =>
         checks.has(task.id)
@@ -4814,11 +5072,15 @@ export const layer = Layer.effect(
           ),
         ),
         Effect.ensuring(
-          Ref.update(runChecks, (checks) => {
-            const next = new Map(checks);
-            next.delete(task.id);
-            return next;
-          }),
+          finishDrainCheck(task.id).pipe(
+            Effect.andThen(
+              Ref.update(runChecks, (checks) => {
+                const next = new Map(checks);
+                next.delete(task.id);
+                return next;
+              }),
+            ),
+          ),
         ),
         // A started chat has told lists; anything else tells them once the check is off the list.
         Effect.flatMap((ended) => (ended === "ran" ? Effect.void : notifyChanged)),
@@ -5058,10 +5320,10 @@ export const layer = Layer.effect(
           other_version = excluded.other_version
       `;
 
-    // A takeover changes the holder's own copy first, so every other copy may trust it; the
-    // holder's copy agrees only once this machine gave the occurrence up, or its run of it failed
-    // after reaching a chat. Age never counts: a run still being claimed or started looks idle to
-    // the machines watching it, and a run cut off while starting may have started its chat.
+    // A takeover changes the holder's own copy first, so every other copy may trust it; that copy
+    // agrees only once this machine gave the occurrence up, skipped it after claiming, or its run
+    // failed after reaching a chat. Age never counts: a run being claimed or started looks idle to
+    // watchers, and one cut off while starting may have started its chat.
     const claimOccurrence: ScheduledTaskService["Service"]["claimOccurrence"] = Effect.fn(
       "ScheduledTaskService.claimOccurrence",
     )(function* (input) {
@@ -5084,10 +5346,22 @@ export const layer = Layer.effect(
         : sql<{ readonly gave_up: number; readonly failed_in_chat: number }>`
             SELECT
               EXISTS (
-                SELECT 1 FROM scheduled_task_runs
-                WHERE task_id = ${input.taskId} AND scheduled_for = ${occurrence}
-                  AND outcome = 'skipped'
-                  AND skip_reason IN ('unconfirmed', 'ran_elsewhere', 'other_version')
+                SELECT 1 FROM scheduled_task_runs r
+                WHERE r.task_id = ${input.taskId} AND r.scheduled_for = ${occurrence}
+                  AND r.outcome = 'skipped'
+                  AND (
+                    r.skip_reason IN ('unconfirmed', 'ran_elsewhere', 'other_version')
+                    -- A check that found work runs before these gates, so they can skip a held occurrence.
+                    OR (
+                      r.skip_reason IN ('memory', 'disk_full', 'usage_limited', 'auto_route_unavailable',
+                                        'repo_capacity', 'machine_full', 'drain_priority', 'older_retry', 'main_red')
+                      AND r.started_at >= (
+                        SELECT c.claimed_at FROM scheduled_task_occurrence_claims c
+                        WHERE c.task_id = r.task_id AND c.occurrence_at = ${occurrence}
+                          AND c.holder_environment_id = ${hereEnvironmentId}
+                      )
+                    )
+                  )
               ) AS gave_up,
               COALESCE((
                 SELECT scheduled_for = ${occurrence} AND thread_id IS NOT NULL
@@ -5416,14 +5690,15 @@ export const layer = Layer.effect(
           liveRunsElsewhere: SharedTaskPeerCheck.PeerCheckResult["liveRunsElsewhere"],
         ) {
           const fire = { scheduledFor: occurrence, catchUp: catchingUp, oneMachineSlot: slot };
+          // A held machine neither claims nor skips it, so a machine the pause left running may.
+          if (yield* isFleetHeld) return;
           // The limit counts the task's runs that still work on every machine.
           // With its sharing, so the skip lands on the slot every copy runs.
           if (yield* skippedAtLiveRunLimit(shared, fire, liveRunsElsewhere)) return;
-          // A machine that could not start it claims nothing, so the next machine may run it.
+          // Only the holder runs the check. It needs memory but no model or implementation seat.
           if (yield* skippedForMemory(task, fire)) return;
           if (yield* skippedForUsage(task, fire)) return;
-          // With its sharing, so a deferral lands on the aligned slot every copy runs.
-          if (yield* skippedForRepoCapacity(shared, fire)) return;
+          if (shared.runCondition == null && (yield* skippedForRepoCapacity(shared, fire))) return;
           const claim = yield* claimOneMachineOccurrence(task.id, slot, plan, replaces);
           yield* logUnchecked(claim.unchecked);
           if (claim.holder !== null && claim.holder !== hereEnvironmentId) {
@@ -5509,31 +5784,58 @@ export const layer = Layer.effect(
     );
 
     // Due rows come without sharing, so look it up only for tasks that are shared to run on one machine.
-    const runDueOccurrence = Effect.fn("ScheduledTaskService.runDueOccurrence")(function* (
-      task: DueTask & { readonly oneMachine: boolean },
-      now: DateTime.DateTime,
-      catchUp = false,
-    ) {
-      const sharing = task.oneMachine ? (yield* findTask(task.id))?.shared : null;
-      if (sharing != null) return yield* settleOneMachineOccurrence(task, sharing, now, catchUp);
-      const fire = {
-        scheduledFor: task.nextRunAt,
-        catchUp,
-        ...(task.schedule.type === "fixed_time" && task.nextRunAt !== null
-          ? {
-              localFixedTime: {
-                incarnation: task.incarnation,
-                origin: fixedTimeOrigin(task),
-                dispatchAt: currentUsageHold(task)?.dispatchAt ?? task.nextRunAt,
-              },
-            }
-          : {}),
-      };
-      if (yield* skippedAtLiveRunLimit(task, fire, [])) return;
-      if (yield* skippedForMemory(task, fire)) return;
-      if (yield* skippedForUsage(task, fire)) return;
-      return yield* startScheduledRun(task, fire);
-    });
+    const runDueOccurrence = Effect.fn("ScheduledTaskService.runDueOccurrence")(
+      function* (
+        task: DueTask & { readonly oneMachine: boolean },
+        now: DateTime.DateTime,
+        catchUp = false,
+      ) {
+        if (Option.isSome(repoConcurrencyAdmission)) {
+          yield* repoConcurrencyAdmission.value.beginDrainRetry?.(task.id) ?? Effect.void;
+        }
+        const current = task.oneMachine ? yield* findTask(task.id) : null;
+        if (current?.shared != null) {
+          return yield* settleOneMachineOccurrence(
+            { ...task, runCondition: current.runCondition ?? null },
+            current.shared,
+            now,
+            catchUp,
+          );
+        }
+        const fire = {
+          scheduledFor: task.nextRunAt,
+          catchUp,
+          ...(task.schedule.type === "fixed_time" && task.nextRunAt !== null
+            ? {
+                localFixedTime: {
+                  incarnation: task.incarnation,
+                  origin: fixedTimeOrigin(task),
+                  dispatchAt: currentUsageHold(task)?.dispatchAt ?? task.nextRunAt,
+                },
+              }
+            : {}),
+        };
+        if (yield* skippedAtLiveRunLimit(task, fire, [])) return;
+        if (yield* skippedForMemory(task, fire)) return;
+        if (yield* skippedForUsage(task, fire)) return;
+        return yield* startScheduledRun(task, fire);
+      },
+      (effect, task) =>
+        effect.pipe(
+          Effect.ensuring(
+            Effect.gen(function* () {
+              // A lost peer claim or a stale occurrence can end here. A background check or launch
+              // takes the precheck with it and releases it in its own finalizer.
+              if (
+                (yield* Ref.get(runChecks)).has(task.id) ||
+                (yield* Ref.get(backgroundRuns)).has(task.id)
+              )
+                return;
+              yield* finishDrainCheck(task.id);
+            }),
+          ),
+        ),
+    );
 
     // A fixed-time run the server reached too late, because the app was off or the machine asleep.
     const settleMissedRun = Effect.fn("ScheduledTaskService.settleMissedRun")(function* (
@@ -5675,7 +5977,7 @@ export const layer = Layer.effect(
 
     const runDueTasks = Effect.fn("ScheduledTaskService.runDueTasks", { attributes: routineSpan })(
       function* () {
-        if (yield* Ref.get(launchesHeld)) return;
+        if ((yield* Ref.get(launchesHeld)) || (yield* isFleetHeld)) return;
         const now = yield* localNow;
         const nowMs = DateTime.toEpochMillis(now);
         if (yield* dueTasks.isIdle(nowMs)) return;
@@ -5924,6 +6226,41 @@ export const layer = Layer.effect(
       ),
     );
 
+    // A shutdown can cut dispatch before its reply is saved. Snapshot the reconciled
+    // run before another run changes the task's count, thread or next scheduled time.
+    const recoveredRequests = yield* sql<{
+      run_id: string;
+      task_id: ScheduledTaskId;
+      thread_id: ThreadId | null;
+    }>`
+      SELECT q.run_id, q.task_id, r.thread_id
+      FROM scheduled_tasks t
+      JOIN scheduled_task_manual_requests q ON q.run_id = t.last_run_id AND q.task_id = t.task_id
+      JOIN scheduled_task_runs r ON r.run_id = q.run_id AND r.task_id = q.task_id
+      WHERE q.result_json IS NULL AND t.last_run_status IN ('succeeded', 'failed')
+        AND r.outcome IN ('succeeded', 'failed')
+    `.pipe(
+      Effect.catch((cause) =>
+        Effect.logWarning("Could not load interrupted manual requests", { cause }).pipe(
+          Effect.as([]),
+        ),
+      ),
+    );
+    yield* Effect.forEach(
+      recoveredRequests,
+      (request) =>
+        loadTask(request.task_id).pipe(
+          Effect.flatMap((task) => saveManualResult(request.run_id, task, request.thread_id)),
+          Effect.catch((cause) =>
+            Effect.logWarning("Could not save recovered manual dispatch", {
+              taskId: request.task_id,
+              cause,
+            }),
+          ),
+        ),
+      { discard: true },
+    );
+
     yield* scheduler.register("scheduled-tasks", runDueTasks());
 
     // Older builds recorded the last folder assigned by the scheduler. Only that evidence
@@ -6023,6 +6360,7 @@ export const layer = Layer.effect(
         peerLinks: peerCheck.linkStatus,
         projectMachineOrders: readMachineOrders,
         timeZone: Effect.sync(() => DateTime.zoneToString(DateTime.zoneMakeLocal())),
+        fleetPausedSince: Ref.get(fleetHeldSince),
       }).pipe(Effect.mapError((cause) => taskError("Could not list schedule tasks.", { cause })));
 
     // A one-minute check should read neither prompts nor run counts for unrelated tasks.
@@ -7137,18 +7475,6 @@ export const layer = Layer.effect(
       }
     });
 
-    // Why a task may not be turned on, whether by hand or by resuming its group.
-    const enableRefusal = (task: ScheduledTask, now: DateTime.DateTime): string | undefined => {
-      if (task.schedule.type === "webhook" && webhookPolicyBlock !== undefined) {
-        return webhookPolicyBlock;
-      }
-      const modeDenial =
-        task.threadId === null
-          ? managedRuntimeModeDenial(managedPolicy.summary, task.runtimeMode)
-          : undefined;
-      return modeDenial ?? passedOnceMessage({ enabled: true, schedule: task.schedule }, now);
-    };
-
     const setEnabled: ScheduledTaskService["Service"]["setEnabled"] = Effect.fn(
       "ScheduledTaskService.setEnabled",
     )(function* (input, by) {
@@ -7216,12 +7542,6 @@ export const layer = Layer.effect(
       };
     });
 
-    const FLEET_PAUSE_CHANGER: ScheduledTaskChanger = {
-      kind: "mcp",
-      threadId: null,
-      client: "fleet pause",
-    };
-
     const countEnabled = sql<{
       n: number;
     }>`SELECT COUNT(*) AS n FROM scheduled_tasks WHERE enabled = 1`.pipe(
@@ -7232,77 +7552,30 @@ export const layer = Layer.effect(
       "ScheduledTaskService.holdFleetPause",
     )(
       function* ({ pauseId, held }) {
-        const now = yield* localNow;
-        const [hold] = yield* sql<{ pause_id: string }>`
-        SELECT pause_id FROM scheduled_task_fleet_holds WHERE pause_id = ${pauseId}`;
-        const marked = held
-          ? []
-          : yield* sql<{ task_id: ScheduledTaskId; paused_updated_at: string }>`
-            SELECT task_id, paused_updated_at FROM scheduled_task_fleet_marks
-            WHERE pause_id = ${pauseId}`;
-        // Read before the write, which checks each task is still off and unedited.
-        const toResume: Array<{ readonly task: ScheduledTask; readonly updatedAt: string }> = [];
-        for (const mark of marked) {
-          const [row] = yield* getRows(mark.task_id);
-          if (row === undefined || row.enabled === 1 || row.updated_at !== mark.paused_updated_at) {
-            continue;
-          }
-          toResume.push({ task: yield* decodeRow(row), updatedAt: row.updated_at });
-        }
-        yield* sql
-          .withTransaction(
-            Effect.gen(function* () {
-              if (held) {
-                if (hold !== undefined) return;
-                yield* sql`INSERT INTO scheduled_task_fleet_holds (pause_id, held_at)
-                VALUES (${pauseId}, ${iso(now)})`;
-                const turnedOff = yield* sql<{ task_id: ScheduledTaskId }>`
-                UPDATE scheduled_tasks
-                SET enabled = 0, next_run_at = NULL, backoff_interval_ms = NULL, updated_at = ${iso(now)}
-                WHERE enabled = 1
-                RETURNING task_id`;
-                for (const { task_id } of turnedOff) {
-                  yield* sql`INSERT OR REPLACE INTO scheduled_task_fleet_marks
-                  (task_id, pause_id, paused_updated_at) VALUES (${task_id}, ${pauseId}, ${iso(now)})`;
-                  yield* recordChange(task_id, FLEET_PAUSE_CHANGER);
-                }
-                return;
-              }
-              for (const { task, updatedAt } of toResume) {
-                if (enableRefusal(task, now) !== undefined) continue;
-                yield* sql`
-                UPDATE scheduled_tasks
-                SET enabled = 1, next_run_at = ${nextRunAt({ ...task, enabled: true }, now)},
-                    updated_at = ${iso(now)}
-                WHERE task_id = ${task.id} AND enabled = 0 AND updated_at = ${updatedAt}`;
-                yield* recordChange(task.id, FLEET_PAUSE_CHANGER);
-              }
-              yield* sql`DELETE FROM scheduled_task_fleet_marks WHERE pause_id = ${pauseId}`;
-              yield* sql`DELETE FROM scheduled_task_fleet_holds WHERE pause_id = ${pauseId}`;
-            }),
-          )
-          .pipe(
-            Effect.mapError((cause) =>
-              isScheduledTaskError(cause)
-                ? cause
-                : taskError("Could not update the fleet pause.", { cause }),
-            ),
-          );
+        const heldSince = yield* fleetHoldLock.withPermits(1)(
+          Effect.gen(function* () {
+            const since = yield* sql.withTransaction(
+              Effect.gen(function* () {
+                yield* held
+                  ? sql`INSERT INTO scheduled_task_fleet_holds (pause_id, held_at)
+                      VALUES (${pauseId}, ${iso(yield* localNow)}) ON CONFLICT (pause_id) DO NOTHING`
+                  : sql`DELETE FROM scheduled_task_fleet_holds WHERE pause_id = ${pauseId}`;
+                const since = yield* readFleetHeldSince;
+                if (since === null) yield* restoreFleetPausedTasks;
+                return since;
+              }),
+            );
+            yield* Ref.set(fleetHeldSince, since);
+            return since;
+          }),
+        );
+        // Wakes the scheduler and webhook dispatch, which skip their reads while nothing is due,
+        // and shows the pause in the task list.
+        yield* pendingWebhooks.invalidate;
         yield* notifyChanged;
-        return { enabledTasks: yield* countEnabled };
+        return { startableTasks: heldSince === null ? yield* countEnabled : 0 };
       },
-      Effect.mapError((cause) =>
-        isScheduledTaskError(cause)
-          ? cause
-          : taskError("Could not update the fleet pause.", { cause }),
-      ),
-    );
-
-    const heldFleetPauses: ScheduledTaskService["Service"]["heldFleetPauses"] = sql<{
-      pause_id: string;
-    }>`SELECT pause_id FROM scheduled_task_fleet_holds`.pipe(
-      Effect.map((rows) => rows.map((row) => row.pause_id)),
-      Effect.mapError((cause) => taskError("Could not read the fleet pauses.", { cause })),
+      Effect.mapError((cause) => taskError("Could not update the fleet pause.", { cause })),
     );
 
     const setGroupPaused: ScheduledTaskService["Service"]["setGroupPaused"] = Effect.fn(
@@ -7542,20 +7815,7 @@ export const layer = Layer.effect(
       const taskId = yield* sql
         .withTransaction(
           Effect.gen(function* () {
-            const [run] = yield* sql<{
-              readonly run_id: string;
-              readonly task_id: ScheduledTaskId;
-              readonly outcome: string;
-              readonly completed_at: string | null;
-              readonly trigger: string;
-              readonly reported_outcome: string | null;
-            }>`
-              SELECT run_id, task_id, outcome, completed_at, trigger, reported_outcome
-              FROM scheduled_task_runs
-              WHERE thread_id = ${input.threadId} AND outcome <> 'skipped'
-              ORDER BY started_at DESC
-              LIMIT 1
-            `;
+            const run = yield* occurrenceForRun(input.threadId, input.runId);
             if (run === undefined) {
               return yield* taskError("This chat is not a scheduled task run.", {});
             }
@@ -7661,9 +7921,38 @@ export const layer = Layer.effect(
       if (moved.length > 0) yield* notifyChanged;
     });
 
+    const manualRequests = yield* KeyedLock.make<string>();
+    const runRequested = Effect.fn("ScheduledTaskService.runRequested")(function* (
+      task: ScheduledTask,
+      runId: string,
+    ) {
+      const [prior] = yield* sql<{
+        task_id: string;
+        result_json: string | null;
+      }>`
+        SELECT task_id, result_json FROM scheduled_task_manual_requests WHERE run_id = ${runId}
+      `;
+      if (prior === undefined) {
+        return yield* runTask(task, { manualRunId: runId });
+      }
+      if (prior.task_id !== task.id) {
+        return yield* taskError("This clientRequestId already names a different scheduled task.", {
+          taskId: task.id,
+        });
+      }
+      if (prior.result_json === null) {
+        return yield* taskError(
+          "This request was accepted but the result is unknown. Check list_scheduled_tasks. Use a new clientRequestId only if you confirm the task never started and is no longer pending.",
+          { taskId: task.id },
+        );
+      }
+      const { threadId, ...snapshot } = yield* decodeManualResult(prior.result_json);
+      return { task: { ...task, ...snapshot }, threadId };
+    });
+
     const runNow: ScheduledTaskService["Service"]["runNow"] = Effect.fn(
       "ScheduledTaskService.runNow",
-    )(function* (input: ScheduledTaskRunNowInput) {
+    )(function* (input: RunNowInput) {
       const task = yield* loadTask(input.id);
       if (task.schedule.type === "webhook") {
         return yield* taskError("Webhook tasks run when their URL receives a request.", {
@@ -7672,7 +7961,14 @@ export const layer = Layer.effect(
       }
       // Other runs start in fibers the service owns and stop with them at shutdown. This one
       // would run in the request's fiber, which a client that disconnects interrupts.
-      return yield* runTask(task, "manual").pipe(
+      const run =
+        input.requestKey === undefined
+          ? runTask(task, "manual")
+          : manualRequests.withLock(
+              input.requestKey,
+              runRequested(task, `manual:${input.requestKey}`),
+            );
+      return yield* run.pipe(
         Effect.forkIn(serviceScope),
         Effect.flatMap(Fiber.join),
         Effect.mapError((cause) =>
@@ -7726,6 +8022,77 @@ export const layer = Layer.effect(
       missingFields: Option.getOrElse(decodeMissingFieldsJson(row.missing_fields_json), () => []),
       error: row.error,
     });
+
+    const starvationReading = yield* Ref.make<{
+      readonly since: string;
+      readonly readAtNanos: bigint;
+      readonly shortage: MemoryShortage | null;
+      readonly holder: MemoryHolder | null;
+    } | null>(null);
+    const starvationWarnedSince = yield* Ref.make<string | null>(null);
+    const starvationReadPermit = yield* Semaphore.make(1);
+    // Listing processes takes a second or more on macOS, and clients ask every minute.
+    const readStarvedMemory = Effect.fn("ScheduledTaskService.readStarvedMemory")(function* (
+      since: string,
+    ) {
+      const nowNanos = yield* Clock.monotonicTimeNanos;
+      const held = yield* Ref.get(starvationReading);
+      if (held?.since === since && nowNanos - held.readAtNanos < MEMORY_STARVATION_REREAD_NANOS) {
+        return held;
+      }
+      const [shortage, holder] = yield* Effect.all(
+        [memoryAdmission.shortage, memoryAdmission.largestHolder],
+        { concurrency: 2 },
+      );
+      const reading = { since, readAtNanos: nowNanos, shortage, holder };
+      yield* Ref.set(starvationReading, reading);
+      if (shortage !== null && (yield* Ref.getAndSet(starvationWarnedSince, since)) !== since) {
+        yield* Effect.logWarning("Memory has refused every scheduled run here for an hour", {
+          since,
+          memory: MemoryAdmission.describeMemoryShortage(shortage),
+          largestHolder: holder,
+        });
+      }
+      return reading;
+    }, starvationReadPermit.withPermits(1));
+
+    const memoryStarvation: ScheduledTaskService["Service"]["memoryStarvation"] = Effect.gen(
+      function* () {
+        const [streak] = yield* sql<{
+          readonly since: string | null;
+          readonly latest_at: string | null;
+          readonly refusals: number;
+        }>`
+          SELECT MIN(started_at) AS since, MAX(started_at) AS latest_at,
+            COUNT(DISTINCT started_at) AS refusals
+          FROM scheduled_task_runs
+          WHERE skip_reason = 'memory' AND started_at > (${lastScheduledStart})
+        `.pipe(
+          NodeSqliteClient.readOnly,
+          Effect.mapError((cause) => taskError("Could not read scheduled task runs.", { cause })),
+        );
+        if (
+          streak?.since == null ||
+          streak.latest_at == null ||
+          streak.refusals < MEMORY_STARVATION_MIN_REFUSALS
+        ) {
+          return null;
+        }
+        const now = yield* DateTime.now;
+        if (Date.parse(streak.since) > DateTime.toEpochMillis(now) - MEMORY_STARVATION_AFTER_MS) {
+          return null;
+        }
+        const reading = yield* readStarvedMemory(streak.since);
+        // Memory that frees lets the next occurrence start, which ends the streak.
+        if (reading.shortage === null) return null;
+        return {
+          since: streak.since,
+          latestAt: streak.latest_at,
+          shortage: reading.shortage,
+          holder: reading.holder,
+        };
+      },
+    ).pipe(Effect.withSpan("ScheduledTaskService.memoryStarvation"));
 
     const recentRunCounts: ScheduledTaskService["Service"]["recentRunCounts"] = Effect.fn(
       "ScheduledTaskService.recentRunCounts",
@@ -7799,10 +8166,6 @@ export const layer = Layer.effect(
         tasks: result.tasks.map((task) => ({
           ...task,
           ...(skippedWithError.has(task.id) ? { lastOccurrenceSkippedWithError: true } : {}),
-          // Only a held-occurrence skip writes this error onto the row, and never over a run that
-          // failed; a run that fails afterwards replaces it. Later quiet skips leave the row alone.
-          lastActualRunFailed:
-            task.lastRunStatus === "failed" && task.lastRunError !== HELD_OCCURRENCE_ERROR,
           recentRunCounts: counts.get(task.id)?.last7Days ?? { outcomes: {}, skipReasons: {} },
         })),
       };
@@ -8611,7 +8974,7 @@ export const layer = Layer.effect(
           claimAcquired = false;
           const permit = yield* webhookPermit(task.id);
           yield* Effect.gen(function* () {
-            if (yield* isUpdateDraining()) return;
+            if ((yield* isUpdateDraining()) || (yield* isFleetHeld)) return;
             const pending = yield* sql`SELECT 1 FROM scheduled_task_webhook_pending
               WHERE delivery_id = ${deliveryId} AND state IN ('pending', 'dispatching')`.pipe(
               NodeSqliteClient.readOnly,
@@ -8646,7 +9009,12 @@ export const layer = Layer.effect(
       attributes: routineSpan,
     })(function* () {
       const now = DateTime.toEpochMillis(yield* localNow);
-      if ((yield* isUpdateDraining()) || (yield* pendingWebhooks.isIdle(now))) return;
+      if (
+        (yield* isUpdateDraining()) ||
+        (yield* isFleetHeld) ||
+        (yield* pendingWebhooks.isIdle(now))
+      )
+        return;
       const readVersion = yield* pendingWebhooks.version;
       yield* sql`UPDATE scheduled_task_webhook_pending SET state = 'dispatching' WHERE state = 'pending' AND due_at <= ${now}`;
       const tasks = yield* sql<{ task_id: ScheduledTaskId }>`
@@ -8867,7 +9235,6 @@ export const layer = Layer.effect(
       setPlacement,
       setGroupPaused,
       holdFleetPause,
-      heldFleetPauses,
       holdLaunches: Ref.set(launchesHeld, true),
       releaseLaunches: Ref.set(launchesHeld, false).pipe(Effect.andThen(notifyChanged)),
       setGroup,
@@ -8886,6 +9253,7 @@ export const layer = Layer.effect(
       liveRuns,
       listRuns,
       recentRunCounts,
+      memoryStarvation,
       rotateWebhookToken,
       listWebhookDeliveries,
       getWebhookDelivery,

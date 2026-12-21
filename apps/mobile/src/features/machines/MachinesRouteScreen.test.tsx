@@ -53,6 +53,10 @@ vi.mock("../../state/server", () => ({
   serverEnvironment: { liveHostResources: () => AsyncResult.success(snapshot) },
 }));
 vi.mock("../../state/use-atom-command", () => ({ useAtomCommand: () => vi.fn() }));
+vi.mock("../../state/proofKeyRecovery", () => ({
+  usePairAgain: () => vi.fn(),
+  usePairingAgain: () => false,
+}));
 vi.mock("../../state/workspace", () => ({
   useWorkspaceEnvironments: () => [
     {

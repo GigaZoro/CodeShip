@@ -1,4 +1,3 @@
-import { threadNeedsYouReason } from "@t3tools/client-runtime/state/thread-inbox";
 import { Atom } from "effect/reactivity";
 import * as Option from "effect/Option";
 
@@ -18,10 +17,8 @@ function derivedSummary<T>(label: string, compute: (get: Atom.AtomContext) => T)
 }
 
 export const needsYouBreakdownAtom = derivedSummary<NeedsYouBreakdown>("needs-you", (get) => {
-  const now = new Date().toISOString();
+  const needsYou = get(environmentThreadShells.needsYouThreadsAtom);
   return countNeedsYouReasons(
-    get(environmentThreadShells.needsYouThreadsAtom).threads.flatMap(
-      (thread) => threadNeedsYouReason(thread, { now }) ?? [],
-    ),
+    needsYou.threads.flatMap((thread) => needsYou.reasonOf(thread) ?? []),
   );
 });

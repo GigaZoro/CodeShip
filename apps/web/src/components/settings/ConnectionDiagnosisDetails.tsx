@@ -85,19 +85,30 @@ function RetryCountdownTicker({ retryAt }: { readonly retryAt: number }) {
   return <>{seconds > 0 ? t("retrying in {seconds}s", { seconds }) : t("retrying")}</>;
 }
 
-/** The collapsed failure: the full headline, then the retry state and a Details toggle. */
+/** What pairing again with an environment does from here, and whether it is under way. */
+export interface PairAgainAction {
+  readonly pairing: boolean;
+  readonly onPairAgain: () => void;
+}
+
+/**
+ * The collapsed failure: the full headline, then the retry state and a Details toggle. `pairAgain`
+ * is set only when this device lost the key its sign-in depends on, where retrying cannot help.
+ */
 export function ConnectionDiagnosisSummary({
   diagnosis,
   retryAt,
   attempt,
   expanded,
   onToggle,
+  pairAgain = null,
 }: {
   readonly diagnosis: ConnectionDiagnosis;
   readonly retryAt: number | null;
   readonly attempt: number;
   readonly expanded: boolean;
   readonly onToggle: () => void;
+  readonly pairAgain?: PairAgainAction | null;
 }) {
   return (
     <div className="text-xs">
@@ -123,6 +134,18 @@ export function ConnectionDiagnosisSummary({
           />
         </button>
       </p>
+      {pairAgain ? (
+        <div className="mt-1.5">
+          <Button
+            type="button"
+            size="xs"
+            disabled={pairAgain.pairing}
+            onClick={pairAgain.onPairAgain}
+          >
+            {pairAgain.pairing ? t("Pairing…") : t("Pair again")}
+          </Button>
+        </div>
+      ) : null}
     </div>
   );
 }

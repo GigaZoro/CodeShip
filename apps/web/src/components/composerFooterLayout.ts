@@ -41,24 +41,6 @@ export function shouldUseCompactComposerPrimaryActions(
   return width !== null && width < COMPOSER_FOOTER_WIDE_ACTIONS_COMPACT_BREAKPOINT_PX;
 }
 
-export interface RestingComposerControlsMeasurement {
-  /** The narrowest the run chip and any warning beside it can get. */
-  minimumWidth: number;
-}
-
-const RESTING_CONTROLS_SLACK_PX = 1;
-
-/** Whether the resting controls fit; reappearing needs 1px slack so sub-pixel jitter cannot flap. */
-export function resolveRestingComposerControlsLayout(
-  input: RestingComposerControlsMeasurement & {
-    hostWidth: number;
-    previous?: { visible: boolean };
-  },
-): { visible: boolean } {
-  const slack = input.previous && !input.previous.visible ? RESTING_CONTROLS_SLACK_PX : 0;
-  return { visible: input.minimumWidth <= input.hostWidth - slack };
-}
-
 export function resolveScrollToEndClearance(input: {
   overlayHeight: number;
   mainSurfaceTop: number;

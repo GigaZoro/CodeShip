@@ -163,6 +163,12 @@ export function PullRequestComposer({
             </PopoverClose>
           </div>
         </div>
+        <p className="mb-2 wrap-anywhere font-mono text-xs text-muted-foreground">
+          <bdi>
+            {reference.repository}#{reference.number}
+          </bdi>
+          {mode === "review" && shownHeadSha ? ` · ${shownHeadSha.slice(0, 7)}` : null}
+        </p>
         {/* Keep forms mounted to preserve drafts and submit guards across dismissal. */}
         {verdicts.length > 0 ? (
           <div hidden={mode !== "review"}>

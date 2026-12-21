@@ -43,10 +43,22 @@ describe("cpuShares", () => {
   it("caps observed lower-priority CPU time at the host's niced user time", () => {
     const before = cpuTimesOf([core({})]);
     const after = cpuTimesOf([core({ sys: 50, nice: 50 })]);
-    assert.deepStrictEqual(cpuShares(before, after, 70), {
+    assert.deepStrictEqual(cpuShares(before, after, { ms: 70, within: "nice" }), {
       busyShare: 0.5,
       nicedShare: 0.5,
       excludedShare: 0.5,
+      yieldableShare: 0.5,
+    });
+  });
+
+  it("caps it at the host's user time where niced time counts as user", () => {
+    const before = cpuTimesOf([core({})]);
+    const after = cpuTimesOf([core({ user: 30, sys: 50, idle: 20 })]);
+    assert.deepStrictEqual(cpuShares(before, after, { ms: 70, within: "user" }), {
+      busyShare: 0.5,
+      nicedShare: 0,
+      excludedShare: 0.3,
+      yieldableShare: 0.3,
     });
   });
 
@@ -66,9 +78,9 @@ const sampler = (samples: ReadonlyArray<ReadonlyArray<CpuTimes>>) => {
   };
 };
 
-const BUSY = [{ idle: 0, nice: 0, total: 100 }];
-const AFTER_BUSY = [{ idle: 2, nice: 0, total: 200 }];
-const AFTER_IDLE = [{ idle: 60, nice: 0, total: 200 }];
+const BUSY = [{ idle: 0, nice: 0, user: 100, total: 100 }];
+const AFTER_BUSY = [{ idle: 2, nice: 0, user: 198, total: 200 }];
+const AFTER_IDLE = [{ idle: 60, nice: 0, user: 140, total: 200 }];
 
 describe("CpuAdmission", () => {
   it.effect("reports a saturation at the limit over its sample window, and none below it", () =>
@@ -130,11 +142,12 @@ describe("CpuAdmission", () => {
           return Array.from({ length: 4 }, () => ({
             idle: cpu.idle * i,
             nice: cpu.nice * i,
+            user: cpu.user * i,
             total: cpu.total * i,
           }));
         });
         const admission = yield* make(sample, {
-          startYieldingNiceSample: Effect.succeed({ elapsed }),
+          yielding: { within: "nice", start: Effect.succeed({ elapsed }) },
         });
         const read = yield* admission.saturation.pipe(Effect.forkChild({ startImmediately: true }));
         yield* TestClock.adjust("1 second");

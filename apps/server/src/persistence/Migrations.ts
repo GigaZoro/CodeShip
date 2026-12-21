@@ -219,6 +219,7 @@ import CodeShipMigration0078 from "./CodeShipMigrations/078_WorktreeOwnership.ts
 import CodeShipMigration0079 from "./CodeShipMigrations/079_AutoQuotaExclusions.ts";
 import CodeShipMigration0080 from "./CodeShipMigrations/080_ScheduledTaskIntervalBackoff.ts";
 import CodeShipMigration0081 from "./CodeShipMigrations/081_ThreadPullRequestLinksIndex.ts";
+import CodeShipMigration0082 from "./CodeShipMigrations/082_ApiCreditCheckUsage.ts";
 import CodeShipMigration0083 from "./CodeShipMigrations/083_FailureQueueHoldOwnership.ts";
 import CodeShipMigration0084 from "./CodeShipMigrations/084_FailureLedger.ts";
 import CodeShipMigration0085 from "./CodeShipMigrations/085_FailureLedgerBackfill.ts";
@@ -228,6 +229,18 @@ import CodeShipMigration0088 from "./CodeShipMigrations/088_ThreadWorkIdentity.t
 import CodeShipMigration0089 from "./CodeShipMigrations/089_OverflowReceipts.ts";
 import CodeShipMigration0090 from "./CodeShipMigrations/090_CommandFailureOwnership.ts";
 import CodeShipMigration0091 from "./CodeShipMigrations/091_NativeCommandFailures.ts";
+import CodeShipMigration0092 from "./CodeShipMigrations/092_LinkedToolRequests.ts";
+import CodeShipMigration0093 from "./CodeShipMigrations/093_UnusedSideChatReceipts.ts";
+import CodeShipMigration0094 from "./CodeShipMigrations/094_DelegateResultReceipts.ts";
+import CodeShipMigration0095 from "./CodeShipMigrations/095_PinnedReviewIndexes.ts";
+import CodeShipMigration0096 from "./CodeShipMigrations/096_FailureLedgerState.ts";
+import CodeShipMigration0097 from "./CodeShipMigrations/097_SubagentFailureReceipts.ts";
+import CodeShipMigration0098 from "./CodeShipMigrations/098_PendingRemoteLaunches.ts";
+import CodeShipMigration0099 from "./CodeShipMigrations/099_CommandQueuedAt.ts";
+import CodeShipMigration0100 from "./CodeShipMigrations/100_ApiCreditBillingProtection.ts";
+import CodeShipMigration0101 from "./CodeShipMigrations/101_LandingFailureReceipts.ts";
+import CodeShipMigration0102 from "./CodeShipMigrations/102_CommandAssertions.ts";
+import CodeShipMigration0103 from "./CodeShipMigrations/103_UndeliveredSubagentsIndex.ts";
 
 const migrationEntries = [
   [1, "OrchestrationEvents", Migration0001],
@@ -434,6 +447,7 @@ const codeShipMigrationEntries = [
   [79, "AutoQuotaExclusions", CodeShipMigration0079],
   [80, "ScheduledTaskIntervalBackoff", CodeShipMigration0080],
   [81, "ThreadPullRequestLinksIndex", CodeShipMigration0081],
+  [82, "ApiCreditCheckUsage", CodeShipMigration0082],
   [83, "FailureQueueHoldOwnership", CodeShipMigration0083],
   [84, "FailureLedger", CodeShipMigration0084],
   [85, "FailureLedgerBackfill", CodeShipMigration0085],
@@ -443,6 +457,18 @@ const codeShipMigrationEntries = [
   [89, "OverflowReceipts", CodeShipMigration0089],
   [90, "CommandFailureOwnership", CodeShipMigration0090],
   [91, "NativeCommandFailures", CodeShipMigration0091],
+  [92, "LinkedToolRequests", CodeShipMigration0092],
+  [93, "UnusedSideChatReceipts", CodeShipMigration0093],
+  [94, "DelegateResultReceipts", CodeShipMigration0094],
+  [95, "PinnedReviewIndexes", CodeShipMigration0095],
+  [96, "FailureLedgerState", CodeShipMigration0096],
+  [97, "SubagentFailureReceipts", CodeShipMigration0097],
+  [98, "PendingRemoteLaunches", CodeShipMigration0098],
+  [99, "CommandQueuedAt", CodeShipMigration0099],
+  [100, "ApiCreditBillingProtection", CodeShipMigration0100],
+  [101, "LandingFailureReceipts", CodeShipMigration0101],
+  [102, "CommandAssertions", CodeShipMigration0102],
+  [103, "UndeliveredSubagentsIndex", CodeShipMigration0103],
 ] as const;
 
 export const codeShipMigrationManifest = codeShipMigrationEntries.map(

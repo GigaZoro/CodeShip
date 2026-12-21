@@ -7,12 +7,23 @@ import * as NodeCrypto from "node:crypto";
 import * as NodeFS from "node:fs";
 import * as NodeFSP from "node:fs/promises";
 import * as NodePath from "node:path";
+import * as NodeSea from "node:sea";
+import * as NodeURL from "node:url";
 import * as NodeUtil from "node:util";
 import { isProcessAlive } from "@t3tools/shared/processProbe";
 import { acquireServiceSelectionLock } from "./cloud/serviceSelectionLock.ts";
 import { RESTORE_OOMD_WATCH_SCRIPT } from "./cloud/userManagerOom.ts";
 import { windowsSystem32Path } from "@t3tools/shared/windowsSystem";
 import { isNoCopyOnWrite, markNoCopyOnWrite } from "./noCopyOnWrite.ts";
+import {
+  WAL_PIN_PINNED,
+  WAL_PIN_REFUSALS,
+  WAL_PIN_RELEASE,
+  WAL_PIN_SUBCOMMAND,
+  WAL_PIN_UNPINNABLE,
+  type WalPinRecord,
+  type WalPinRefusal,
+} from "./walPin.ts";
 
 import type {
   PendingServiceUpdate,
@@ -548,31 +559,23 @@ export async function databaseBackupBlocker(
 }
 
 const WAL_PIN_RECORD = "wal-pin.json";
-const WAL_PIN_START_TIMEOUT_MS = 60_000;
+// How long the pin waits for other readers and writers to let its checkpoint finish.
+const WAL_PIN_WAIT_MS = 30_000;
+// Backfilling a large WAL into the main file is part of taking the pin, so this only catches a hang.
+const WAL_PIN_START_TIMEOUT_MS = 5 * 60_000;
 const WAL_PIN_RELEASE_TIMEOUT_MS = 5_000;
+// The launcher's own stderr may go nowhere, so a helper crash reaches its log through the error.
+const WAL_PIN_STDERR_TAIL_CHARS = 2_000;
 
-// A checkpoint cannot copy WAL frames past an open reader's snapshot into the main file, so this
-// read transaction keeps the trial's writes in the WAL. It is a separate process because closing a
-// SQLite connection checkpoints: rolling back kills it, and a killed process writes nothing.
-const WAL_PIN_SOURCE = `
-import { DatabaseSync } from "node:sqlite";
-import { statSync } from "node:fs";
-const dbPath = process.argv[1];
-const say = (line) => process.stdout.write(line + "\\n");
-const db = new DatabaseSync(dbPath);
-if (db.prepare("PRAGMA journal_mode").get().journal_mode !== "wal") { say("unpinnable:not-wal"); process.exit(0); }
-if (db.prepare("PRAGMA wal_checkpoint(TRUNCATE)").get().busy !== 0) { say("unpinnable:busy"); process.exit(0); }
-db.exec("BEGIN");
-db.prepare("SELECT count(*) FROM sqlite_master").get();
-const { size, mtimeMs } = statSync(dbPath);
-say("pinned:" + JSON.stringify({ size, mtimeMs }));
-process.stdin.on("data", (chunk) => { if (String(chunk).includes("release")) { db.close(); process.exit(0); } });
-process.stdin.on("end", () => process.exit(0));
-`;
+/** Names why the snapshot failed in the update's outcome, so its receipt shows the cause. */
+// @effect-diagnostics-next-line extendsNativeError:off - the launcher loads no Effect runtime; #startTrial matches it with instanceof.
+class DatabaseSnapshotError extends Error {
+  readonly reason: string;
 
-interface WalPinRecord {
-  readonly size: number;
-  readonly mtimeMs: number;
+  constructor(reason: string, message: string) {
+    super(message);
+    this.reason = reason;
+  }
 }
 
 const dbPins = new Map<string, NodeChildProcess.ChildProcess>();
@@ -592,39 +595,103 @@ async function isWalDatabase(dbPath: string): Promise<boolean> {
   }
 }
 
-function startDatabasePin(updateId: string, dbPath: string): Promise<WalPinRecord | undefined> {
-  return new Promise((resolve) => {
-    const helper = NodeChildProcess.spawn(
-      process.execPath,
-      ["--no-warnings", "--input-type=module", "-e", WAL_PIN_SOURCE, dbPath],
-      { stdio: ["pipe", "pipe", "inherit"] },
-    );
+// The pin is a separate process because closing a SQLite connection checkpoints: rolling back
+// kills it, and a killed process writes nothing. Its entry is the executable's own subcommand.
+function walPinArguments(dbPath: string, waitMs: number): ReadonlyArray<string> {
+  const command = [WAL_PIN_SUBCOMMAND, dbPath, String(waitMs)];
+  if (NodeSea.isSea()) return command;
+  const fromSource = import.meta.url.endsWith(".ts");
+  const entry = NodeURL.fileURLToPath(
+    new URL(fromSource ? "./bin.ts" : "./bin.mjs", import.meta.url),
+  );
+  return [...(fromSource ? ["--experimental-strip-types"] : []), entry, ...command];
+}
+
+const isWalPinRefusal = (value: string): value is WalPinRefusal =>
+  (WAL_PIN_REFUSALS as ReadonlyArray<string>).includes(value);
+
+function startDatabasePin(
+  updateId: string,
+  dbPath: string,
+  waitMs: number,
+  signal: AbortSignal,
+): Promise<WalPinRecord> {
+  return new Promise((resolve, reject) => {
+    if (signal.aborted) return reject(signal.reason);
+    const helper = NodeChildProcess.spawn(process.execPath, walPinArguments(dbPath, waitMs), {
+      stdio: ["pipe", "pipe", "pipe"],
+    });
     let settled = false;
     let output = "";
-    const settle = (record: WalPinRecord | undefined) => {
-      if (settled) return;
+    let stderrTail = "";
+    helper.stderr.on("data", (chunk: Buffer) => {
+      stderrTail = (stderrTail + chunk.toString("utf8")).slice(-WAL_PIN_STDERR_TAIL_CHARS);
+    });
+    const finish = () => {
+      if (settled) return false;
       settled = true;
       clearTimeout(timer);
-      if (record === undefined) helper.kill("SIGKILL");
-      else dbPins.set(updateId, helper);
-      resolve(record);
+      signal.removeEventListener("abort", onAbort);
+      return true;
     };
-    const timer = setTimeout(() => settle(undefined), WAL_PIN_START_TIMEOUT_MS);
+    const fail = (cause: unknown) => {
+      if (!finish()) return;
+      helper.kill("SIGKILL");
+      reject(cause);
+    };
+    const refuse = (reason: string, message: string) =>
+      fail(new DatabaseSnapshotError(`db-pin-${reason}`, message));
+    const onAbort = () => fail(signal.reason);
+    const timer = setTimeout(
+      () => refuse("timeout", `The WAL pin did not answer within ${WAL_PIN_START_TIMEOUT_MS} ms.`),
+      WAL_PIN_START_TIMEOUT_MS,
+    );
+    signal.addEventListener("abort", onAbort, { once: true });
     helper.stdout.on("data", (chunk: Buffer) => {
       output += chunk.toString("utf8");
       const lineEnd = output.indexOf("\n");
       if (lineEnd === -1) return;
       const line = output.slice(0, lineEnd);
-      if (!line.startsWith("pinned:")) return settle(undefined);
-      try {
-        settle(JSON.parse(line.slice("pinned:".length)) as WalPinRecord);
-      } catch {
-        settle(undefined);
+      if (line.startsWith(WAL_PIN_UNPINNABLE)) {
+        const refusal = line.slice(WAL_PIN_UNPINNABLE.length);
+        return refuse(
+          isWalPinRefusal(refusal) ? refusal : "failed",
+          `The WAL pin refused: ${line}`,
+        );
       }
+      const record = line.startsWith(WAL_PIN_PINNED)
+        ? parseWalPinRecord(line.slice(WAL_PIN_PINNED.length))
+        : undefined;
+      if (record === undefined) {
+        return refuse("failed", `The WAL pin printed ${JSON.stringify(line.slice(0, 200))}.`);
+      }
+      if (!finish()) return;
+      dbPins.set(updateId, helper);
+      resolve(record);
     });
-    helper.once("error", () => settle(undefined));
-    helper.once("exit", () => settle(undefined));
+    helper.once("error", (cause) =>
+      refuse("failed", `The WAL pin could not start: ${cause.message}`),
+    );
+    // close, not exit: a refusal printed just before exiting is still unread at exit.
+    helper.once("close", (code, exitSignal) => {
+      const stderr = stderrTail.trim();
+      refuse(
+        "failed",
+        `The WAL pin exited (${String(code ?? exitSignal)}) before pinning${stderr === "" ? "." : `: ${stderr}`}`,
+      );
+    });
   });
+}
+
+function parseWalPinRecord(text: string): WalPinRecord | undefined {
+  try {
+    const record: unknown = JSON.parse(text);
+    if (typeof record !== "object" || record === null) return undefined;
+    const { size, mtimeMs } = record as Partial<WalPinRecord>;
+    return typeof size === "number" && typeof mtimeMs === "number" ? { size, mtimeMs } : undefined;
+  } catch {
+    return undefined;
+  }
 }
 
 const pinHasExited = (helper: NodeChildProcess.ChildProcess) =>
@@ -645,7 +712,7 @@ async function releaseDatabasePin(updateId: string): Promise<void> {
       clearTimeout(timer);
       resolve();
     });
-    helper.stdin?.end("release\n");
+    helper.stdin?.end(`${WAL_PIN_RELEASE}\n`);
   });
 }
 
@@ -691,18 +758,19 @@ async function undoPinnedTrial(dbPath: string, record: WalPinRecord): Promise<vo
 
 // Preserve completed backups; restarted trials may already have changed the live database.
 // A target that applies no migration leaves the schema as it was, so there is nothing to undo.
-// A WAL database is pinned, not copied: the trial's writes stay in the WAL, which rolling back
-// deletes, so the snapshot costs the WAL's size and not the database's.
+// A WAL database is pinned, never copied, since the space check sized only the WAL's growth: one
+// that cannot be pinned fails the update rather than taking a full copy the disk may not hold.
 async function backupDatabaseOnce(
   baseDir: string,
   pending: PendingServiceUpdate,
-  signal: AbortSignal,
-): Promise<void> {
-  if (pending.migratesDatabase === false) return;
+  options: { readonly signal: AbortSignal; readonly pinWaitMs: number },
+): Promise<"not-needed" | "kept" | "pinned" | "copied"> {
+  const { signal } = options;
+  if (pending.migratesDatabase === false) return "not-needed";
   const backupDir = databaseBackupDir(baseDir, pending.id);
   if (await pathExists(backupDir)) {
     const record = await readWalPinRecord(backupDir);
-    if (record === undefined || dbPins.has(pending.id)) return;
+    if (record === undefined || dbPins.has(pending.id)) return "kept";
     // The launcher restarted mid-trial and lost its pin: undo that trial, then pin again.
     await undoPinnedTrial(pending.dbPath, record);
     await NodeFSP.rm(backupDir, { recursive: true, force: true });
@@ -712,10 +780,13 @@ async function backupDatabaseOnce(
   await NodeFSP.rm(stagingDir, { recursive: true, force: true });
   await NodeFSP.mkdir(stagingDir, { recursive: true, mode: 0o700 });
   try {
-    const pin = (await isWalDatabase(pending.dbPath))
-      ? await startDatabasePin(pending.id, pending.dbPath)
-      : undefined;
-    if (pin === undefined) {
+    const pinned = await isWalDatabase(pending.dbPath);
+    if (pinned) {
+      const pin = await startDatabasePin(pending.id, pending.dbPath, options.pinWaitMs, signal);
+      const recordPath = NodePath.join(stagingDir, WAL_PIN_RECORD);
+      await NodeFSP.writeFile(recordPath, JSON.stringify(pin), { mode: 0o600 });
+      await syncFile(recordPath);
+    } else {
       for (const suffix of DB_FILE_SUFFIXES) {
         signal.throwIfAborted();
         const source = `${pending.dbPath}${suffix}`;
@@ -724,13 +795,10 @@ async function backupDatabaseOnce(
         await copyDatabaseFile(source, destination, signal);
         await syncFile(destination);
       }
-    } else {
-      const recordPath = NodePath.join(stagingDir, WAL_PIN_RECORD);
-      await NodeFSP.writeFile(recordPath, JSON.stringify(pin), { mode: 0o600 });
-      await syncFile(recordPath);
     }
     await NodeFSP.rename(stagingDir, backupDir);
     await syncDirectory(NodePath.dirname(backupDir));
+    return pinned ? "pinned" : "copied";
   } catch (cause) {
     await releaseDatabasePin(pending.id).catch(() => undefined);
     await NodeFSP.rm(stagingDir, { recursive: true, force: true }).catch(() => undefined);
@@ -1143,6 +1211,7 @@ export class Launcher {
   readonly #lockPath: string | undefined;
   #servingLock: { readonly close: () => void } | undefined;
   readonly #stopChildOverIpc: boolean;
+  readonly #walPinWaitMs: number;
 
   constructor(
     baseDir: string,
@@ -1159,6 +1228,7 @@ export class Launcher {
       readonly lockPath?: string;
       /** Windows `kill()` is TerminateProcess, which skips the server's shutdown finalizers. */
       readonly stopChildOverIpc?: boolean;
+      readonly walPinWaitMs?: number;
     } = {},
   ) {
     this.#launcherVersion =
@@ -1177,6 +1247,7 @@ export class Launcher {
     this.#lockPath = options.lockPath;
     // oxlint-disable-next-line t3code/no-global-process-runtime -- Standalone launcher has no Effect runtime.
     this.#stopChildOverIpc = options.stopChildOverIpc ?? process.platform === "win32";
+    this.#walPinWaitMs = options.walPinWaitMs ?? WAL_PIN_WAIT_MS;
     this.#statePath = NodePath.join(baseDir, "runtime", SERVICE_STATE_FILE);
     this.#state = state;
   }
@@ -1439,12 +1510,25 @@ export class Launcher {
 
   async #startTrial(pending: PendingServiceUpdate): Promise<void> {
     if (await this.#deferForDiskSpace(() => this.#startTrial(pending))) return;
+    const started = performance.now();
+    const seconds = () => ((performance.now() - started) / 1_000).toFixed(1);
     try {
-      await backupDatabaseOnce(this.#baseDir, pending, this.#stopSignal.signal);
-    } catch {
-      // A stop aborts the copy and leaves the update pending for the next start.
+      const snapshot = await backupDatabaseOnce(this.#baseDir, pending, {
+        signal: this.#stopSignal.signal,
+        pinWaitMs: this.#walPinWaitMs,
+      });
+      this.#log(
+        `[service-launcher] Database snapshot for update ${pending.id}: ${snapshot} in ${seconds()} s.\n`,
+      );
+    } catch (cause) {
+      // A stop aborts the snapshot and leaves the update pending for the next start.
       if (this.#stopRequested) return;
-      await this.#returnToPrevious(pending, "failed", "db-backup-failed");
+      const reason = cause instanceof DatabaseSnapshotError ? cause.reason : "db-backup-failed";
+      const detail = cause instanceof Error ? cause.message : String(cause);
+      this.#log(
+        `[service-launcher] Database snapshot for update ${pending.id} failed after ${seconds()} s (${reason}): ${detail} Restarting the current version.\n`,
+      );
+      await this.#returnToPrevious(pending, "failed", reason);
       return;
     }
     if (this.#stopRequested) return;

@@ -38,6 +38,7 @@ import * as Logger from "effect/Logger";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as SqlClient from "effect/sql/SqlClient";
+import * as Statement from "effect/sql/Statement";
 import * as Tracer from "effect/Tracer";
 
 import * as Fiber from "effect/Fiber";
@@ -109,11 +110,14 @@ const insertRow = (
 it.effect("loads only due tasks and skips corrupt due rows without decoding settled tasks", () =>
   Effect.gen(function* () {
     const sql = yield* SqlClient.SqlClient;
+    yield* sql`CREATE TABLE scheduled_task_cap_exemption (task_id TEXT PRIMARY KEY, exemption TEXT NOT NULL)`;
+    yield* sql`INSERT INTO scheduled_task_cap_exemption VALUES ('due-drain', 'drain')`;
     const now = "2026-09-09T12:00:00.000Z";
     const secret = "PROMPT-SECRET-DO-NOT-LOG";
     const credential = "CREDENTIAL-SECRET-DO-NOT-LOG";
     for (const row of [
       { id: "due-now", next: now, enabled: 1, status: "never" },
+      { id: "due-drain", next: now, enabled: 1, status: "never" },
       { id: "", next: now, enabled: 1, status: "never" },
       { id: "   ", next: now, enabled: 1, status: "never" },
       { id: null, next: now, enabled: 1, status: "never" },
@@ -169,7 +173,7 @@ it.effect("loads only due tasks and skips corrupt due rows without decoding sett
     );
     assert.deepEqual(
       tasks.map((task) => task.id),
-      ["due-earlier", "due-now"],
+      ["due-drain", "due-earlier", "due-now"],
     );
     assert.equal(warnings.length, 6);
     const annotations = warnings.map(
@@ -807,8 +811,17 @@ it.effect.each([
       );
       yield* Deferred.succeed(ended, undefined);
       const recorded = Option.getOrUndefined(yield* Fiber.join(failed));
-      assert.equal(recorded?.lastRunError, outcome.error);
-      assert.equal(recorded?.runCount, 1);
+      assert.isDefined(recorded);
+      assert.equal(recorded.lastRunError, outcome.error);
+      assert.equal(recorded.runCount, 1);
+      assert.deepEqual(recorded.runSummary, {
+        latestAt: recorded.lastRunAt,
+        lastSucceededAt: recorded.lastRunAt,
+        lastWorkedAt: null,
+        outcomes: ["failed"],
+      });
+      const dispatch = yield* service.listRuns({ id: task.id });
+      assert.equal(dispatch.runs[0]?.outcome, "succeeded");
     }).pipe(Effect.provide(layer));
   }).pipe(Effect.provide(SqlitePersistence.layerMemory)),
 );
@@ -959,9 +972,39 @@ it.effect("a paused one-time task run by hand before its time is kept", () =>
         ScheduledTaskService.CHANGED_IN_APP,
       );
       yield* service.runNow({ id: task.id });
+      const sql = yield* SqlClient.SqlClient;
+      const messageId = yield* Ref.get(sent);
+      yield* sql`
+        INSERT INTO orchestration_v2_projection_runs
+          (run_id, thread_id, ordinal, provider, status, requested_at, payload_json)
+        VALUES ('run:1', 'thread:once', 1, 'codex', 'running', '2026-11-01T07:00:00.000Z',
+          json_object('userMessageId', ${messageId}))
+      `;
+      yield* service.reportRunResult({
+        threadId: ThreadId.make("thread:once"),
+        runId: "run:1",
+        outcome: "completed",
+        summary: "Release notes drafted",
+      });
+      const initial = yield* Deferred.make<void>();
+      const refreshed = yield* service.subscribeList().pipe(
+        Stream.map(({ tasks }) => tasks[0]?.runSummary),
+        Stream.tap(() => Deferred.succeed(initial, undefined)),
+        Stream.take(2),
+        Stream.runCollect,
+        Effect.timeoutOption("1 second"),
+        Effect.forkChild,
+      );
+      yield* Deferred.await(initial);
+      yield* sql`UPDATE orchestration_v2_projection_runs SET status = 'completed' WHERE run_id = 'run:1'`;
       yield* Deferred.succeed(ended, undefined);
       yield* Deferred.await(outcomeRead);
       yield* TestClock.adjust("1 second");
+      const snapshots = Option.getOrElse(yield* Fiber.join(refreshed), () => []);
+      assert.deepEqual(
+        snapshots.map((summary) => summary?.outcomes[0]),
+        ["running", "completed"],
+      );
       const [kept] = (yield* service.list()).tasks;
       assert.equal(kept?.id, task.id);
       assert.equal(kept?.runCount, 1);
@@ -2663,6 +2706,63 @@ it.effect("a slow check holds up no other task, and the next poll starts no seco
   }),
 );
 
+it.effect("a manual retry replays its first dispatch even after another run", () =>
+  withRunConditions(
+    () => Effect.succeed(NO_WORK),
+    ({ service, launches }) =>
+      Effect.gen(function* () {
+        const { task } = yield* service.upsert(
+          conditionTask(),
+          ScheduledTaskService.CHANGED_IN_APP,
+        );
+        const request = { id: task.id, requestKey: "first" };
+        const [first, concurrent] = yield* Effect.all(
+          [service.runNow(request), service.runNow(request)],
+          { concurrency: 2 },
+        );
+        assert.equal(concurrent.threadId, first.threadId);
+        yield* TestClock.adjust("1 second");
+        const another = yield* service.runNow({ ...request, requestKey: "second" });
+        assert.notEqual(another.threadId, first.threadId);
+        yield* TestClock.adjust("1 second");
+        const retry = yield* service.runNow(request);
+        assert.equal(yield* Queue.size(launches), 2);
+        assert.equal(retry.threadId, first.threadId);
+        assert.equal(retry.task.lastRunThreadId, first.threadId);
+        assert.equal(retry.task.runCount, first.task.runCount);
+        assert.equal(retry.task.nextRunAt, first.task.nextRunAt);
+        assert.equal((yield* service.list()).tasks[0]?.runCount, 2);
+        const { task: other } = yield* service.upsert(
+          conditionTask({ id: ScheduledTaskId.make("task:other") }),
+          ScheduledTaskService.CHANGED_IN_APP,
+        );
+        const conflict = yield* service.runNow({ ...request, id: other.id }).pipe(Effect.flip);
+        assert.include(conflict.message, "different scheduled task");
+        assert.equal(yield* Queue.size(launches), 2);
+      }),
+  ),
+);
+
+it.effect("an accepted manual request without a result stays reserved", () =>
+  withRunConditions(
+    () => Effect.succeed(NO_WORK),
+    ({ service, launches, sql }) =>
+      Effect.gen(function* () {
+        const { task } = yield* service.upsert(
+          conditionTask(),
+          ScheduledTaskService.CHANGED_IN_APP,
+        );
+        yield* sql`INSERT INTO scheduled_task_manual_requests (run_id, task_id)
+          VALUES ('manual:pending', ${task.id})`;
+        const refusal = yield* service
+          .runNow({ id: task.id, requestKey: "pending" })
+          .pipe(Effect.flip);
+        assert.match(refusal.message, /list_scheduled_tasks.*new clientRequestId only if/);
+        assert.equal(yield* Queue.size(launches), 0);
+      }),
+  ),
+);
+
 it.effect("run now starts the chat without running the check", () =>
   withRunConditions(
     () => Effect.succeed(NO_WORK),
@@ -2752,6 +2852,13 @@ it.effect.each([
     stopped: true,
   },
   {
+    name: "has a quiet manual follow-up after the scheduled prompt finished",
+    statuses: ["completed", "running"],
+    continuationPending: false,
+    quiet: { driver: "claudeAgent", hours: 2 },
+    skips: true,
+  },
+  {
     name: "holds only a queued message, quiet for 6 hours, so it is left as it is, and",
     statuses: ["interrupted", "queued"],
     continuationPending: false,
@@ -2802,7 +2909,7 @@ it.effect.each([
     const logged: Array<unknown> = [];
     return withRunConditions(
       () => Effect.succeed(FOUND_WORK),
-      ({ service, poll, launches, chatRuns, threadCommands, whenTask }) =>
+      ({ service, sql, poll, launches, chatRuns, threadCommands, whenTask }) =>
         Effect.gen(function* () {
           const { task } = yield* service.upsert(
             conditionTask({ runCondition: null }),
@@ -2811,9 +2918,21 @@ it.effect.each([
           yield* TestClock.setTime(Date.parse(task.nextRunAt!) + 1_000);
           const recorded = yield* whenTask((t) => t.lastRunThreadId === "thread:launched");
           yield* poll;
-          yield* Queue.take(launches);
+          const launch = yield* Queue.take(launches);
           yield* recorded;
 
+          // Mirror the same runs in the projection the scheduler uses to verify ownership.
+          for (const [index, status] of runs.statuses.entries()) {
+            const messageId = index === 0 ? launch.initialMessage?.messageId : "manual-follow-up";
+            assert.isDefined(messageId);
+            yield* sql`
+              INSERT INTO orchestration_v2_projection_runs
+                (run_id, thread_id, ordinal, provider, status, requested_at, payload_json)
+              VALUES (${`run:chat:${index}`}, 'thread:launched', ${index + 1},
+                ${runs.quiet?.driver ?? "codex"}, ${status}, ${task.nextRunAt},
+                json_object('userMessageId', ${messageId}))
+            `;
+          }
           yield* Ref.set(chatRuns, runs);
           const due = (yield* service.list()).tasks[0]!.nextRunAt!;
           yield* TestClock.setTime(Date.parse(due) + 1_000);
@@ -2827,7 +2946,7 @@ it.effect.each([
             "Could not check whether a scheduled task run is working",
           );
           if (!skips) {
-            yield* Queue.take(launches);
+            assert.equal(yield* Queue.size(launches), 1);
             const hours = Math.min(
               runs.quiet?.hours ?? Infinity,
               ...(runs.delegated ?? []).map((task) => task.hours),
@@ -2855,6 +2974,9 @@ it.effect.each([
             }
             return;
           }
+          assert.isFalse(
+            (yield* Ref.get(threadCommands)).some((command) => command.type === "thread.stop"),
+          );
           assert.equal(yield* Queue.size(launches), 0);
           const [run] = yield* runsOf(service);
           assert.deepInclude(run, {
@@ -3219,6 +3341,198 @@ it.effect("a check that skips a caught-up missed run records it as a catch-up", 
           scheduledFor: isoAt(13, 7),
         });
         assert.equal((yield* service.list()).tasks[0]!.nextRunAt, isoAt(14, 7));
+      }),
+  ),
+);
+
+it.effect("reconciles only the scheduled prompt and its continuations in a reused chat", () =>
+  withRunConditions(
+    () => Effect.succeed(NO_WORK),
+    ({ service, sql }) =>
+      Effect.gen(function* () {
+        const { task } = yield* service.upsert(
+          conditionTask(),
+          ScheduledTaskService.CHANGED_IN_APP,
+        );
+        const at = (ordinal: number) => DateTime.formatIso(DateTime.makeUnsafe(ordinal * 60_000));
+        const dispatch = (ordinal: number, prompt: string | null, report: string | null) => sql`
+          INSERT INTO scheduled_task_runs
+            (run_id, task_id, trigger, started_at, outcome, thread_id, prompt_message_id, reported_outcome)
+          VALUES (${"dispatch-" + ordinal}, ${task.id}, 'manual', ${at(ordinal)}, 'succeeded',
+            'reused', ${prompt}, ${report})
+        `;
+        const turn = (ordinal: number, message: string, status: string, parent?: string) => sql`
+          INSERT INTO orchestration_v2_projection_runs
+            (run_id, thread_id, ordinal, provider, status, requested_at, payload_json)
+          VALUES (${"run-" + ordinal}, 'reused', ${ordinal}, 'codex', ${status}, ${at(ordinal)},
+            ${JSON.stringify({ userMessageId: message, restartContinuationOfRunId: parent })})
+        `;
+        yield* dispatch(1, "prompt-first", "completed");
+        yield* turn(1, "prompt-first", "failed");
+        yield* turn(2, "restart", "completed", "run-1");
+        yield* dispatch(3, null, "no_work");
+        yield* turn(3, "scheduled-task-message:dispatch-3", "completed");
+        yield* dispatch(4, null, "completed");
+        yield* turn(4, `scheduled-task-message:${task.id}:some-other-delivery`, "completed");
+        yield* dispatch(5, "unreported", null);
+        yield* turn(5, "unreported", "completed");
+        yield* dispatch(6, "failed", "completed");
+        yield* turn(6, "failed", "failed");
+        yield* turn(7, "unrelated-manual-turn", "completed");
+        yield* dispatch(8, "pending", "completed");
+        yield* turn(8, "pending", "running");
+        assert.deepEqual((yield* service.list()).tasks[0]?.runSummary, {
+          latestAt: at(8),
+          lastSucceededAt: at(8),
+          lastWorkedAt: at(1),
+          outcomes: ["running", "failed", "unknown", "unknown", "no_work", "completed"],
+        });
+        yield* service.reportRunResult({
+          threadId: ThreadId.make("reused"),
+          runId: "run-5",
+          outcome: "completed",
+          summary: "Finished the fifth dispatch",
+        });
+        assert.equal((yield* service.list()).tasks[0]?.runSummary?.lastWorkedAt, at(5));
+        const unrelated = yield* Effect.flip(
+          service.reportRunResult({
+            threadId: ThreadId.make("reused"),
+            runId: "run-7",
+            outcome: "completed",
+            summary: "A manual turn cannot settle a schedule",
+          }),
+        );
+        assert.include(unrelated.message, "not a scheduled task run");
+      }),
+  ),
+);
+
+it.effect.each(["delegated completion", "async answer"])(
+  "keeps a scheduled report attached after an intervening turn and a server wake (%s)",
+  (kind) =>
+    withRunConditions(
+      () => Effect.succeed(NO_WORK),
+      ({ service, sql }) =>
+        Effect.gen(function* () {
+          const { task } = yield* service.upsert(
+            conditionTask(),
+            ScheduledTaskService.CHANGED_IN_APP,
+          );
+          const at = "2026-11-01T08:00:00.000Z";
+          const later = "2026-11-01T09:00:00.000Z";
+          const wake = kind === "async answer" ? "async-answer:question" : "delegated-result";
+          yield* sql`
+        INSERT INTO scheduled_task_runs
+          (run_id, task_id, trigger, started_at, outcome, thread_id, prompt_message_id)
+        VALUES ('first', ${task.id}, 'scheduled', ${at}, 'succeeded', 'reused', 'original'),
+               ('second', ${task.id}, 'scheduled', ${later}, 'succeeded', 'reused', 'next')
+      `;
+          yield* sql`
+        INSERT INTO orchestration_v2_projection_runs
+          (run_id, thread_id, ordinal, provider, status, requested_at, payload_json)
+        VALUES ('source', 'reused', 1, 'codex', 'completed', ${at}, '{"userMessageId":"original"}'),
+          ('other', 'reused', 2, 'codex', 'completed', ${later}, '{"userMessageId":"next"}'),
+          ('wake', 'reused', 3, 'codex', 'completed', ${later}, json_object('userMessageId',${wake}))
+      `;
+          const payload = {
+            creationSource: "server",
+            ...(kind === "delegated completion" && {
+              delegatedCompletion: { parentRunId: "source" },
+            }),
+          };
+          yield* sql`
+        INSERT INTO orchestration_v2_projection_messages
+          (message_id, thread_id, run_id, role, streaming, created_at, updated_at, payload_json)
+        VALUES (${wake}, 'reused', 'wake', 'user', 0, ${later}, ${later}, ${JSON.stringify(payload)})
+      `;
+          if (kind === "async answer") {
+            yield* sql`
+          INSERT INTO orchestration_v2_projection_nodes
+            (node_id, thread_id, run_id, root_node_id, kind, status, payload_json)
+          VALUES ('node', 'reused', 'source', 'node', 'turn', 'completed', '{}')
+        `;
+            yield* sql`
+          INSERT INTO orchestration_v2_projection_runtime_requests
+            (runtime_request_id, thread_id, node_id, kind, status, created_at, payload_json)
+          VALUES ('question', 'reused', 'node', 'user_input', 'resolved', ${at}, '{}')
+        `;
+          }
+          const report = {
+            threadId: ThreadId.make("reused"),
+            runId: "wake",
+            outcome: "completed" as const,
+            summary: "The original job finished",
+          };
+          // An unrelated message with the same ID pattern cannot claim another run's work.
+          yield* sql`UPDATE orchestration_v2_projection_messages SET thread_id = 'different' WHERE message_id = ${wake}`;
+          const wrongThread = yield* Effect.flip(service.reportRunResult(report));
+          assert.include(wrongThread.message, "not a scheduled task run");
+          yield* sql`UPDATE orchestration_v2_projection_messages SET thread_id = 'reused' WHERE message_id = ${wake}`;
+          yield* service.reportRunResult(report);
+          const summary = (yield* service.list()).tasks[0]?.runSummary;
+          assert.deepEqual(summary?.outcomes, ["unknown", "completed"]);
+          assert.equal(summary?.lastWorkedAt, at);
+          yield* sql`UPDATE orchestration_v2_projection_runs SET status = 'failed' WHERE run_id = 'wake'`;
+          assert.deepEqual((yield* service.list()).tasks[0]?.runSummary?.outcomes, [
+            "unknown",
+            "failed",
+          ]);
+        }),
+    ),
+);
+
+it.effect("bounds scheduled health reads even with a long history of completed reports", () =>
+  withRunConditions(
+    () => Effect.succeed(NO_WORK),
+    ({ service, sql }) =>
+      Effect.gen(function* () {
+        const { task } = yield* service.upsert(
+          conditionTask(),
+          ScheduledTaskService.CHANGED_IN_APP,
+        );
+        const at = (n: number) => DateTime.formatIso(DateTime.makeUnsafe(n * 60_000));
+        for (let n = 1; n <= 30; ++n) {
+          yield* sql`
+          INSERT INTO scheduled_task_runs
+            (run_id, task_id, trigger, started_at, outcome, thread_id, prompt_message_id, reported_outcome)
+          VALUES (${"delivery-" + n}, ${task.id}, 'scheduled', ${at(n)}, 'succeeded',
+            ${"history-" + n}, ${"prompt-" + n}, 'completed')
+        `;
+          yield* sql`
+          INSERT INTO orchestration_v2_projection_runs
+            (run_id, thread_id, ordinal, provider, status, requested_at, payload_json)
+          VALUES (${"turn-" + n}, ${"history-" + n}, 1, 'codex', 'completed', ${at(n)},
+            json_object('userMessageId', ${"prompt-" + n}))
+        `;
+        }
+        const reads = new Set<string>();
+        const { tasks } = yield* service.list().pipe(
+          Effect.provideService(Statement.CurrentTransformer, (statement) => {
+            const [query, params] = statement.compile();
+            if (query.includes("FROM orchestration_v2_projection_runs")) {
+              for (const p of params)
+                if (typeof p === "string" && p.startsWith("history-")) reads.add(p);
+            }
+            return Effect.succeed(statement);
+          }),
+        );
+        assert.equal(tasks[0]?.runSummary?.lastWorkedAt, at(30));
+        assert.isTrue(reads.has("history-30"));
+        assert.equal(reads.size, 10);
+        // Skips fill the strip. A failed wake supersedes the newest report but leaves the
+        // previous confirmed result visible.
+        yield* sql`UPDATE orchestration_v2_projection_runs SET status = 'failed' WHERE run_id = 'turn-30'`;
+        for (let n = 31; n <= 45; ++n) {
+          yield* sql`
+          INSERT INTO scheduled_task_runs
+            (run_id, task_id, trigger, started_at, outcome, skip_reason)
+          VALUES (${"skip-" + n}, ${task.id}, 'scheduled', ${at(n)}, 'skipped', 'no_work')
+        `;
+        }
+        const summary = (yield* service.list()).tasks[0]?.runSummary;
+        assert.deepEqual(summary?.outcomes, Array(10).fill("skipped"));
+        assert.equal(summary?.lastWorkedAt, at(29));
+        assert.equal(summary?.lastSucceededAt, at(30));
       }),
   ),
 );
@@ -3930,7 +4244,11 @@ it.effect(
                       : [...ids, input.initialMessage.messageId],
                   ).pipe(
                     Effect.andThen(Deferred.succeed(launched, input.threadId)),
-                    Effect.andThen(Effect.never),
+                    Effect.flatMap((first) =>
+                      first
+                        ? Effect.never
+                        : Effect.succeed({ threadId: input.threadId, resumed: false } as never),
+                    ),
                   ),
               }),
               Layer.mock(ThreadManagementService.ThreadManagementService)({
@@ -3976,14 +4294,28 @@ it.effect(
           conditionTask({ group: "Autopilot", runCondition: null }),
           ScheduledTaskService.CHANGED_IN_APP,
         );
-        const request = yield* service.runNow({ id: task.id }).pipe(Effect.forkChild);
+        const input = { id: task.id, requestKey: "disconnected" };
+        const request = yield* service.runNow(input).pipe(Effect.forkChild);
         const threadId = yield* Deferred.await(launched);
         // A client that disconnects drops its request.
         yield* Fiber.interrupt(request);
-        return { threadId, rows: yield* stored };
+        return { threadId, input, rows: yield* stored };
       }).pipe(Effect.provide(makeLayer()));
       // Leaving the layer stopped the server mid-launch; providing it again starts it.
-      const afterRestart = yield* stored.pipe(Effect.provide(makeLayer()));
+      const afterRestart = yield* Effect.gen(function* () {
+        const service = yield* ScheduledTaskService.ScheduledTaskService;
+        const recovered = yield* stored;
+        const original = (yield* service.list()).tasks[0]!;
+        yield* TestClock.adjust("1 second");
+        const later = yield* service.runNow({ id: beforeShutdown.input.id, requestKey: "later" });
+        assert.equal(later.task.runCount, 2);
+        const retry = yield* service.runNow(beforeShutdown.input);
+        assert.equal(retry.threadId, beforeShutdown.threadId);
+        assert.lengthOf(yield* Ref.get(prompts), 2);
+        assert.equal(retry.task.runCount, 1);
+        assert.equal(retry.task.nextRunAt, original.nextRunAt);
+        return recovered;
+      }).pipe(Effect.provide(makeLayer()));
       const { threadId } = beforeShutdown;
       assert.deepEqual(
         { beforeShutdown: beforeShutdown.rows, afterRestart },

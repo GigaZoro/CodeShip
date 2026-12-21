@@ -13,6 +13,8 @@ import { resolveSelectableModel } from "@t3tools/shared/model";
 import { latestExecutedRun } from "@t3tools/shared/orchestrationV2ThreadError";
 import {
   exhaustedUsageWindow,
+  finalDayWeeklyReset,
+  shouldUseClaudeApiCredits,
   usageObservationFresh,
   usageWindowAppliesToModel,
   usageWindowLimitEnd,
@@ -20,6 +22,7 @@ import {
 import { recordedUsageLimitEnd, refusalEnds, refusalHolds } from "./AccountRouting.ts";
 import { typedByPersonInClient } from "./CommandPolicy.ts";
 import type { RecordedUsageLimit } from "./ProjectionStore.ts";
+import { ABORT_RECOVERY_WINDOW_MS, abortRecoveryBudget } from "./RunAbort.ts";
 import { continuationSource } from "./RestartBackgroundNote.ts";
 
 export const MAX_AUTOMATIC_RESUMES_PER_DEMAND = 1;
@@ -38,7 +41,70 @@ export interface ClassifiedRecoverySend {
   readonly explicitContinuation: boolean;
 }
 
-function isSentByThreadDelegator(
+/** The run created under the thread lock is also the durable receipt for this abort. */
+export function abortRecoveryAdmission(
+  command: Extract<OrchestrationV2ServerCommand, { type: "message.dispatch" }>,
+  runs: ReadonlyArray<OrchestrationV2Run>,
+  nowMs: number,
+) {
+  if (
+    command.createdBy === "user" ||
+    command.scheduledTaskId !== undefined ||
+    command.notification !== undefined ||
+    command.delegatedCompletion !== undefined ||
+    command.steerFollowUpOfRunId !== undefined ||
+    command.restartContinuationOfRunId !== undefined ||
+    (command.creationSource !== "mcp" &&
+      command.automaticContinuationOfRunId === undefined &&
+      command.usageLimitContinuationOfRunId === undefined &&
+      command.manualContinuationOfRunId === undefined)
+  )
+    return;
+  const named =
+    command.manualContinuationOfRunId ??
+    command.automaticContinuationOfRunId ??
+    command.usageLimitContinuationOfRunId;
+  const latest = latestExecutedRun(runs);
+  const target = named === undefined ? latest : runs.find((run) => run.id === named);
+  if (!target) return;
+  const lease = target.abortRecovery;
+  if (!target.abort) {
+    // An immediate start admitted against the stopped snapshot can lose the race. A steer
+    // or an ordinary queue send already targeted the live continuation and may join it.
+    if (
+      lease &&
+      lease.expiresAtMs > nowMs &&
+      target.completedAt === null &&
+      (command.agentRecovery ||
+        named !== undefined ||
+        command.dispatchMode.type === "start_immediately")
+    )
+      return { kind: "handled", owner: lease.owner } as const;
+    return;
+  }
+  const { priorGuardAborts, blocked } = abortRecoveryBudget(target, target.abort.cause, nowMs);
+  if (target.abort.resumeBlocked || blocked) return { kind: "limit", runId: target.id } as const;
+  const taken = runs.find(
+    (run) => run.abortRecovery?.runId === target.id && run.abortRecovery.expiresAtMs > nowMs,
+  );
+  if (taken?.abortRecovery) return { kind: "handled", owner: taken.abortRecovery.owner } as const;
+  if (latest?.id !== target.id) return;
+  const owner = command.linkedSender
+    ? `${command.linkedSender.environmentId}/${command.linkedSender.threadId}`
+    : (command.senderThreadId ?? "recovery automation");
+  return {
+    kind: "admit",
+    lease: {
+      runId: target.id,
+      owner,
+      priorGuardAborts,
+      expiresAtMs: nowMs + ABORT_RECOVERY_WINDOW_MS,
+    },
+  } as const;
+}
+
+/** The chat's delegator: its subagent parent, or the machine that delegated it. A fork's source is not. */
+export function isSentByThreadDelegator(
   thread: Pick<OrchestrationV2ThreadProjection["thread"], "lineage" | "delegatedFrom">,
   sender: {
     readonly senderThreadId?: string | undefined;
@@ -48,7 +114,8 @@ function isSentByThreadDelegator(
   },
 ): boolean {
   return (
-    (thread.lineage.parentThreadId !== null &&
+    (thread.lineage.relationshipToParent === "subagent" &&
+      thread.lineage.parentThreadId !== null &&
       sender.senderThreadId === thread.lineage.parentThreadId) ||
     (thread.delegatedFrom != null &&
       sender.linkedSender?.environmentId === thread.delegatedFrom.environmentId &&
@@ -161,7 +228,9 @@ export function countRecoveryResumesForDemand(
     if (run.status === "rolled_back") continue;
     // A resume cancelled before reaching a provider (e.g., cut by server restart) never ran.
     if (run.status === "cancelled" && run.startedAt === null) continue;
-    if (!isRecoveryRun(run, projection)) continue;
+    // A restart also records automaticContinuationOfRunId for context. Like classifyRecoverySend,
+    // exclude server restarts and workspace routing attempts from the demand's recovery budget.
+    if (run.restartContinuationOfRunId !== undefined || !isRecoveryRun(run, projection)) continue;
     if (demandKeyForRun(run, projection) === demandKey) count += 1;
   }
   return count;
@@ -243,7 +312,11 @@ export function evaluateRecoveryResumeGuard(input: {
 }): RecoveryResumeGuardDecision {
   const maxResumes = input.maxResumes ?? MAX_AUTOMATIC_RESUMES_PER_DEMAND;
   const demandKey = demandKeyForRun(input.targetRun, input.projection);
-  const priorResumes = countRecoveryResumesForDemand(input.projection, demandKey);
+  // Guard retries carry a consecutive count even across demand changes. Provider faults keep the demand cap.
+  const priorResumes =
+    input.targetRun.abort?.cause.kind === "loop_guard"
+      ? 0
+      : countRecoveryResumesForDemand(input.projection, demandKey);
   if (priorResumes >= maxResumes) {
     return { kind: "cap_reached", demandKey, priorResumes, maxResumes };
   }
@@ -270,6 +343,7 @@ export type RecoveryScarcityDecision =
       readonly kind: "defer";
       readonly reason:
         | "target_allowance_exhausted"
+        | "target_would_spend_credits"
         | "target_usage_limited"
         | "low_remaining_headroom"
         | "lockout_spillover_headroom";
@@ -322,13 +396,20 @@ export function evaluateRecoveryScarcity(input: {
   if (refusalEnds(target, targetRefusals, input.nowMs, canonicalTargetModel).length > 0) {
     return { kind: "defer", reason: "target_usage_limited" };
   }
-  if (!limits || limits.unavailable?.reason === "unsupported" || limits.windows.length === 0) {
-    return { kind: "allow", reason: "sufficient_headroom" };
-  }
   // A routing estimate can reach zero without any usage. For a stream-only login,
   // deferring on that estimate would prevent the turn that refreshes the reading.
-  if (exhaustedUsageWindow(target, input.nowMs, canonicalTargetModel)) {
+  if (
+    limits?.unavailable?.reason !== "unsupported" &&
+    exhaustedUsageWindow(target, input.nowMs, canonicalTargetModel)
+  ) {
     return { kind: "defer", reason: "low_remaining_headroom", remainingPercent: 0 };
+  }
+  // This includes API-only accounts and grants that expire before the plan resets.
+  if (shouldUseClaudeApiCredits(target, input.nowMs, canonicalTargetModel)) {
+    return { kind: "defer", reason: "target_would_spend_credits" };
+  }
+  if (!limits || limits.unavailable?.reason === "unsupported" || limits.windows.length === 0) {
+    return { kind: "allow", reason: "sufficient_headroom" };
   }
   const readAt = fullReadAt(limits);
   let minRemaining = 100;
@@ -336,6 +417,7 @@ export function evaluateRecoveryScarcity(input: {
     // The exhaustion check above already accounts for banked resets and pooled limits.
     if (
       window.usedPercent >= 100 ||
+      finalDayWeeklyReset(target, window, input.nowMs) !== null ||
       !usageWindowAppliesToModel(target, window, canonicalTargetModel) ||
       !usageObservationFresh(window.observedAt ?? readAt, input.nowMs) ||
       usageWindowLimitEnd(limits, window) <= input.nowMs

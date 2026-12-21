@@ -49,6 +49,7 @@ it("keeps distinct provider targets and their required options in a short coordi
 it("sends a command the agent waits on to t3_command_run, which outlives a restart", () => {
   const section = T3_CODE_ORCHESTRATION_INSTRUCTIONS.split("### Background work you wait on")[1];
   expect(section).toContain("`t3_command_run`");
+  expect(section).toMatch(/`label`.{0,30}120 characters/);
   expect(section).toContain("dev servers and watchers");
   expect(T3_CODE_ORCHESTRATION_INSTRUCTIONS).not.toContain("t3_background_wait");
 });
@@ -163,6 +164,17 @@ describe("T3 device instructions", () => {
     assert.include(withProxy, "tool_call({ name, arguments })");
     assert.notInclude(t3AcpPromptWithInstructions({ prompt: "Hi.", state }), "tool_call(");
   });
+});
+
+it("teaches ACP agents the terminal fallback with the JSON on stdin only", () => {
+  const prompt = t3AcpPromptWithInstructions({
+    prompt: "Hi.",
+    state: { interactionMode: "default", hasT3Mcp: true, hasDeviceTools: false },
+  });
+
+  assert.include(prompt, `acp-mcp-call delegate_task - <<'T3_ARGS'\n{"task":`);
+  assert.include(prompt, "'{}' | & $env:T3_ACP_MCP_CALL orchestrator_capabilities -");
+  assert.notMatch(prompt, /(?:acp-mcp-call|T3_ACP_MCP_CALL)[ \t]+\w+[ \t]+(?!-(?:[\s`]|$))\S/u);
 });
 
 it("keeps the brief prefix byte-identical when only peer roster changes", () => {

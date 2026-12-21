@@ -1,7 +1,7 @@
 import { t, msg } from "~/i18n";
 import { thrownErrorMessage } from "@t3tools/client-runtime/errors";
 
-import type { EnvironmentThreadShell, ThreadStructure } from "@t3tools/client-runtime/state/shell";
+import type { EnvironmentThreadShell } from "@t3tools/client-runtime/state/shell";
 import type { ComposerThreadTarget } from "../../composerDraftStore";
 import type { ComposerHandleRef } from "../../composerHandleContext";
 import type { SessionPhase } from "../../types";
@@ -27,7 +27,8 @@ import { type ChatMessage } from "../../types";
 import { newThreadId } from "~/lib/utils";
 import { buildThreadRouteParams } from "../../threadRoutes";
 import { composerDraftHasUserContent, useComposerDraftStore } from "../../composerDraftStore";
-import { threadEnvironment } from "../../state/threads";
+import { appAtomRegistry } from "../../rpc/atomRegistry";
+import { environmentThreadDetails, threadEnvironment } from "../../state/threads";
 import { waitForThreadShell } from "../../state/entities";
 import { openRevertConfirm } from "./ChatOverlayHosts";
 import { assetEnvironment } from "../../state/assets";
@@ -46,7 +47,6 @@ interface TimelineRewindInput {
   readonly routeThreadRef: ScopedThreadRef;
   readonly routeThreadKey: string;
   readonly currentRouteThreadKeyRef: { readonly current: string | null };
-  readonly serverProjection: ThreadStructure | null;
   readonly activeThread: EnvironmentThreadShell | undefined;
   readonly timelineMessages: ReadonlyArray<ChatMessage>;
   readonly phase: SessionPhase;
@@ -71,7 +71,6 @@ export function useTimelineRewind(input: TimelineRewindInput) {
     routeThreadRef,
     routeThreadKey,
     currentRouteThreadKeyRef,
-    serverProjection,
     activeThread,
     timelineMessages,
     phase,
@@ -140,6 +139,11 @@ export function useTimelineRewind(input: TimelineRewindInput) {
       );
       return;
     }
+    // Read on demand instead of closing over serverProjection in the hook's V8 context.
+    const serverProjection =
+      appAtomRegistry.get(
+        environmentThreadDetails.quietThreadAtom({ environmentId, threadId: activeThread.id }),
+      )?.projection ?? null;
     // A retry that changed no files has nothing to restore, so it skips the dialog.
     const restoreFiles =
       requestedRestoreFiles ??

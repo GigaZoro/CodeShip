@@ -1,0 +1,85 @@
+// @effect-diagnostics nodeBuiltinImport:off -- The service launcher's helper runs without the CLI runtime.
+import * as NodeFS from "node:fs";
+import * as NodeSqlite from "node:sqlite";
+
+/** A hidden subcommand: the installed single executable passes Node flags to the app, not Node. */
+export const WAL_PIN_SUBCOMMAND = "__wal-pin";
+export const WAL_PIN_PINNED = "pinned:";
+export const WAL_PIN_UNPINNABLE = "unpinnable:";
+export const WAL_PIN_RELEASE = "release";
+export const WAL_PIN_REFUSALS = ["not-wal", "busy"] as const;
+export type WalPinRefusal = (typeof WAL_PIN_REFUSALS)[number];
+
+export interface WalPinRecord {
+  readonly size: number;
+  readonly mtimeMs: number;
+}
+
+// How long one attempt waits for a reader or writer to move on before the pin starts over.
+const ATTEMPT_WAIT_MS = 1_000;
+
+interface CheckpointResult {
+  readonly busy: number;
+  readonly log: number;
+  readonly checkpointed: number;
+}
+
+/** `t3 __wal-pin <database> <wait-ms>`, which the service launcher starts for a migrating update. */
+export function runWalPinCommand(args: ReadonlyArray<string>): void {
+  const [dbPath, waitText] = args;
+  const waitMs = Number(waitText);
+  if (dbPath === undefined || dbPath === "" || !Number.isFinite(waitMs) || waitMs < 0) {
+    process.stderr.write(`Usage: t3 ${WAL_PIN_SUBCOMMAND} <database> <wait-ms>\n`);
+    process.exit(2);
+  }
+  runWalPin(dbPath, waitMs);
+}
+
+/**
+ * Holds a read transaction on a fully checkpointed WAL, so checkpoints leave the trial's writes in
+ * it. The snapshot precedes the checkpoint: a commit between them leaves the checkpoint short and
+ * the attempt starts over. Closing checkpoints, so the helper exits without closing unless released.
+ */
+function runWalPin(dbPath: string, waitMs: number): void {
+  const say = (line: string) => process.stdout.write(`${line}\n`);
+  const pin = new NodeSqlite.DatabaseSync(dbPath);
+  pin.exec(`PRAGMA busy_timeout = ${ATTEMPT_WAIT_MS}`);
+  const { journal_mode } = pin.prepare("PRAGMA journal_mode").get() as unknown as {
+    journal_mode: string;
+  };
+  if (journal_mode !== "wal") {
+    say(`${WAL_PIN_UNPINNABLE}not-wal`);
+    process.exit(0);
+  }
+  const checkpointer = new NodeSqlite.DatabaseSync(dbPath);
+  const deadline = performance.now() + waitMs;
+  for (;;) {
+    pin.exec("BEGIN");
+    pin.prepare("SELECT count(*) FROM sqlite_master").get();
+    const remainingMs = Math.ceil(deadline - performance.now());
+    checkpointer.exec(
+      `PRAGMA busy_timeout = ${Math.max(0, Math.min(ATTEMPT_WAIT_MS, remainingMs))}`,
+    );
+    const result = checkpointer
+      .prepare("PRAGMA wal_checkpoint(FULL)")
+      .get() as unknown as CheckpointResult;
+    if (result.busy === 0 && result.log === result.checkpointed) break;
+    pin.exec("ROLLBACK");
+    if (performance.now() >= deadline) {
+      say(`${WAL_PIN_UNPINNABLE}busy`);
+      process.exit(0);
+    }
+  }
+  // The pin's open read transaction keeps this close from checkpointing or deleting the WAL.
+  checkpointer.close();
+  const { size, mtimeMs } = NodeFS.statSync(dbPath);
+  const record: WalPinRecord = { size, mtimeMs };
+  say(`${WAL_PIN_PINNED}${JSON.stringify(record)}`);
+  process.stdin.on("data", (chunk) => {
+    if (!String(chunk).includes(WAL_PIN_RELEASE)) return;
+    pin.close();
+    process.exit(0);
+  });
+  // The launcher died: exit without closing, so the trial's writes stay undoable.
+  process.stdin.on("end", () => process.exit(0));
+}

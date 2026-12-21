@@ -1,0 +1,3 @@
+## 2026-12-20 — A skipped scheduled run no longer strands unlanded work
+
+- When a newer occurrence of a scheduled task overtakes a failed run, or its task or run window has ended, recovery no longer settles the chat while a repository of the chat or of a delegate under it, in any project or task folder, still holds changed files or commits that are not on the remote default branch. Recovery then offers the run its resume instead, which goes ahead only if the usual resume checks allow it, so it can land that work and release its claim. An agent cannot start the chat's next queued occurrence over that work.

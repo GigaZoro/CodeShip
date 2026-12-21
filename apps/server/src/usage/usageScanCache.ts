@@ -1,3 +1,5 @@
+import * as NodeZlib from "node:zlib";
+
 import type { UsageProviderKind } from "@t3tools/contracts/usage";
 import type {
   TranscriptUsageFormat,
@@ -26,8 +28,6 @@ const SPEED_COMPATIBLE_SINCE_VERSION = 4;
  */
 export const PREVIOUS_SCAN_CACHE_DIRECTORY_NAME = "usage-scan-cache-v11";
 export const SCAN_CACHE_DIRECTORY_NAME = `usage-scan-cache-v${USAGE_SCAN_CACHE_VERSION}`;
-/** Single-file caches of older builds, which a sync moves into the store as legacy inputs. */
-export const LEGACY_SCAN_CACHE_DIRECTORY_NAMES = ["usage-scan-cache-v11"] as const;
 const LEGACY_SCAN_CACHE_FILE_NAMES = [
   "usage-scan-cache-v17.json",
   "usage-scan-cache-v16.json",
@@ -47,6 +47,7 @@ const LEGACY_SCAN_CACHE_FILE_NAMES = [
 
 const UUID_PATTERN = "[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}";
 const SNAPSHOT_NAME = new RegExp(`^${UUID_PATTERN}-\\d+\\.json$`);
+const SNAPSHOT_TEMPORARY_NAME = new RegExp(`^(?:${UUID_PATTERN}-\\d+\\.json\\.|t3-write-).+$`);
 const CLAIMED_LEGACY_NAME = new RegExp(`^legacy-${UUID_PATTERN}-(.+)$`);
 
 export const isLegacyScanCacheFileName = (name: string): boolean =>
@@ -54,12 +55,19 @@ export const isLegacyScanCacheFileName = (name: string): boolean =>
 export const scanCacheSnapshotName = (writerId: string, seq: number) => `${writerId}-${seq}.json`;
 export const claimedLegacyScanCacheName = (claimId: string, legacyName: string) =>
   `legacy-${claimId}-${legacyName}`;
-/** Temporary files of an atomic write never match, so a sync cannot read a half-written file. */
-export function isScanCacheInput(name: string): boolean {
-  if (SNAPSHOT_NAME.test(name)) return true;
+export function isClaimedLegacyScanCacheName(name: string): boolean {
   const legacyName = CLAIMED_LEGACY_NAME.exec(name)?.[1];
   return legacyName !== undefined && isLegacyScanCacheFileName(legacyName);
 }
+/** Temporary files of an atomic write never match, so a sync cannot read a half-written file. */
+export const isScanCacheInput = (name: string): boolean =>
+  SNAPSHOT_NAME.test(name) || isClaimedLegacyScanCacheName(name);
+/**
+ * A save's `<snapshot>.tmp` file, or the folder a v11 save wrote through: `<snapshot>.<random>`,
+ * or `t3-write-<random>` once the shared atomic writer named its folders so.
+ */
+export const isScanCacheTemporaryName = (name: string): boolean =>
+  SNAPSHOT_TEMPORARY_NAME.test(name);
 
 const SPEEDS: readonly UsageSpeed[] = ["standard", "fast", "ultrafast"];
 
@@ -740,6 +748,14 @@ export function carrySuperseded(
  */
 export function mergeScanEntry(held: CachedFile, incoming: CachedFile): CachedFile {
   if (held === incoming) return held;
+  const idle = [held, incoming].filter(isIdlePacked);
+  const merged = mergeRows(held, incoming);
+  // Comparing rows decodes packed records; a row no request had decoded stays that way.
+  for (const row of idle) releaseRecords(row);
+  return merged;
+}
+
+function mergeRows(held: CachedFile, incoming: CachedFile): CachedFile {
   const picked = pickScanEntry(held, incoming);
   const winner =
     picked === undefined
@@ -859,36 +875,166 @@ function intern(table: string[], index: Map<string, number>, value: string): num
   return next;
 }
 
+const serializeRecord = (record: UsageRecord, tables: InternTables): SerializedRecord => [
+  record.timestampMs,
+  intern(tables.models, tables.modelIndex, record.model),
+  intern(tables.sessions, tables.sessionIndex, record.sessionId),
+  record.totals.uncachedInputTokens,
+  record.totals.cachedInputTokens,
+  record.totals.cacheCreationTokens,
+  record.totals.outputTokens,
+  record.totals.reasoningTokens,
+  record.dedupeKey,
+  record.reportedCostUsd,
+  SPEEDS.indexOf(record.speed),
+  record.rateModel === undefined
+    ? null
+    : intern(tables.models, tables.modelIndex, record.rateModel),
+  ...(record.modelCalls !== undefined && record.modelCalls > 1
+    ? ([
+        record.unresolvedServiceTierTurnId ?? null,
+        record.cacheCreation1hTokens ?? 0,
+        record.modelCalls,
+      ] as const)
+    : record.cacheCreation1hTokens !== undefined
+      ? ([record.unresolvedServiceTierTurnId ?? null, record.cacheCreation1hTokens] as const)
+      : record.unresolvedServiceTierTurnId !== undefined
+        ? ([record.unresolvedServiceTierTurnId] as const)
+        : ([] as const)),
+];
+
+/** One row's records in the saved record format, with model and session tables of their own. */
+function encodeRecordBatch(records: readonly UsageRecord[]): string {
+  const tables = makeInternTables();
+  const rows = records.map((record) => serializeRecord(record, tables));
+  return JSON.stringify([tables.models, tables.sessions, rows]);
+}
+
+/** Reverses encodeRecordBatch; null when the batch is not one it wrote. */
+function decodeRecordBatch(
+  batch: string,
+  provider: UsageProviderKind,
+): readonly UsageRecord[] | null {
+  const decoded: unknown = JSON.parse(batch);
+  if (!isRecordArray(decoded) || decoded.length !== 3) return null;
+  const [models, sessions, rows] = decoded;
+  if (!isStringArray(models) || !isStringArray(sessions) || !isRecordArray(rows)) return null;
+  const records: UsageRecord[] = [];
+  for (const row of rows) {
+    const record = decodeRecord(row, provider, models, sessions, USAGE_SCAN_CACHE_VERSION);
+    if (record === null) return null;
+    records.push(record);
+  }
+  return records;
+}
+
+/** Measured on a real history: a row of fewer records takes more memory packed than plain. */
+const MIN_PACKED_RECORDS = 4;
+
+/**
+ * Packing or decoding a row is one synchronous step of about 2 microseconds a record, so a longer
+ * transcript's row stays plain and no step takes much more than 2 ms.
+ */
+export const MAX_PACKED_RECORDS = 1_000;
+
+export interface PackedRecordStats {
+  readonly count: number;
+  readonly latestMs: number;
+}
+
+interface PackedRecords {
+  readonly provider: UsageProviderKind;
+  readonly stats: PackedRecordStats;
+  readonly bytes: Uint8Array;
+  decoded: readonly UsageRecord[] | undefined;
+}
+
+const packedRows = new WeakMap<CachedFile, PackedRecords>();
+let packedDecodes = 0;
+
+/** Times this process decoded packed records; a request that reads only plain rows adds none. */
+export const packedRecordDecodes = (): number => packedDecodes;
+
+/** The count and latest time of a packed row's records, read without decoding them. */
+export const packedRecordStats = (entry: CachedFile): PackedRecordStats | undefined =>
+  packedRows.get(entry)?.stats;
+
+function unpackRecords(packed: PackedRecords): readonly UsageRecord[] {
+  if (packed.decoded !== undefined) return packed.decoded;
+  packedDecodes += 1;
+  const records = decodeRecordBatch(
+    NodeZlib.inflateRawSync(packed.bytes).toString("utf8"),
+    packed.provider,
+  );
+  if (records === null) throw new Error("Packed transcript usage records did not decode.");
+  return records;
+}
+
+/**
+ * A copy of the row whose records stay deflated in the saved record format until something reads
+ * them. A spread of the copy is a plain row again. Rows whose history makes every summary read
+ * their records stay plain, as do rows holding a tier a later summary resolves in place.
+ */
+export function packRecords(entry: CachedFile): CachedFile | undefined {
+  if (
+    packedRows.has(entry) ||
+    entry.superseded !== undefined ||
+    entry.peerTails !== undefined ||
+    entry.peerTailGroups !== undefined
+  )
+    return undefined;
+  const { records, provider, ...rest } = entry;
+  if (
+    records.length < MIN_PACKED_RECORDS ||
+    records.length > MAX_PACKED_RECORDS ||
+    records.some((record) => record.provider !== provider) ||
+    unresolvedTurns(entry).length > 0
+  )
+    return undefined;
+  const batch = encodeRecordBatch(records);
+  // A record the saved format cannot carry keeps its row plain, so reading a packed row never fails.
+  if (decodeRecordBatch(batch, provider) === null) return undefined;
+  const packed: PackedRecords = {
+    provider,
+    stats: {
+      count: records.length,
+      latestMs: records.reduce((latest, record) => Math.max(latest, record.timestampMs), -Infinity),
+    },
+    // zlib returns a view into a larger output chunk; the copy keeps only the packed bytes.
+    bytes: new Uint8Array(NodeZlib.deflateRawSync(batch)),
+    decoded: undefined,
+  };
+  const row: CachedFile = {
+    ...rest,
+    provider,
+    get records() {
+      packed.decoded = unpackRecords(packed);
+      return packed.decoded;
+    },
+  };
+  packedRows.set(row, packed);
+  return row;
+}
+
+function isIdlePacked(entry: CachedFile): boolean {
+  const packed = packedRows.get(entry);
+  return packed !== undefined && packed.decoded === undefined;
+}
+
+/** Drops a packed row's decoded records until something reads them again. */
+export function releaseRecords(entry: CachedFile): boolean {
+  const packed = packedRows.get(entry);
+  if (packed?.decoded === undefined) return false;
+  packed.decoded = undefined;
+  return true;
+}
+
 function serializeFile(entry: CachedFile, tables: InternTables): SerializedFile {
+  const packed = packedRows.get(entry);
+  // A save decodes packed records without keeping them, so a full save leaves every row packed.
+  const records = packed === undefined ? entry.records : unpackRecords(packed);
   const groups: string[] = [];
   let groupIndex: Map<string, number> | undefined;
-  const serializeRecord = (record: UsageRecord): SerializedRecord => [
-    record.timestampMs,
-    intern(tables.models, tables.modelIndex, record.model),
-    intern(tables.sessions, tables.sessionIndex, record.sessionId),
-    record.totals.uncachedInputTokens,
-    record.totals.cachedInputTokens,
-    record.totals.cacheCreationTokens,
-    record.totals.outputTokens,
-    record.totals.reasoningTokens,
-    record.dedupeKey,
-    record.reportedCostUsd,
-    SPEEDS.indexOf(record.speed),
-    record.rateModel === undefined
-      ? null
-      : intern(tables.models, tables.modelIndex, record.rateModel),
-    ...(record.modelCalls !== undefined && record.modelCalls > 1
-      ? ([
-          record.unresolvedServiceTierTurnId ?? null,
-          record.cacheCreation1hTokens ?? 0,
-          record.modelCalls,
-        ] as const)
-      : record.cacheCreation1hTokens !== undefined
-        ? ([record.unresolvedServiceTierTurnId ?? null, record.cacheCreation1hTokens] as const)
-        : record.unresolvedServiceTierTurnId !== undefined
-          ? ([record.unresolvedServiceTierTurnId] as const)
-          : ([] as const)),
-  ];
   return {
     s: entry.size,
     ...(entry.needsReparse ? { nr: true } : {}),
@@ -898,8 +1044,8 @@ function serializeFile(entry: CachedFile, tables: InternTables): SerializedFile 
     ...(entry.missingSinceMs === undefined ? {} : { ms: entry.missingSinceMs }),
     ...(entry.presentSinceMs === undefined ? {} : { ps: entry.presentSinceMs }),
     p: entry.provider,
-    r: entry.records.map(serializeRecord),
-    t: entry.tailRecords.map(serializeRecord),
+    r: records.map((record) => serializeRecord(record, tables)),
+    t: entry.tailRecords.map((record) => serializeRecord(record, tables)),
     ...(entry.priorReads === undefined ? {} : { pr: entry.priorReads }),
     ...(entry.peerTails === undefined
       ? {}
@@ -909,7 +1055,7 @@ function serializeFile(entry: CachedFile, tables: InternTables): SerializedFile 
               [
                 seenMs,
                 size,
-                serializeRecord(record),
+                serializeRecord(record, tables),
                 ...(readGroups === undefined
                   ? ([] as const)
                   : ([
@@ -936,7 +1082,7 @@ function serializeFile(entry: CachedFile, tables: InternTables): SerializedFile 
               [
                 seenMs,
                 sinceMs,
-                serializeRecord(record),
+                serializeRecord(record, tables),
                 ...(readGroups === undefined
                   ? ([] as const)
                   : ([
@@ -1018,6 +1164,90 @@ function isRecordArray(value: unknown): value is readonly unknown[] {
   return Array.isArray(value);
 }
 
+function isStringArray(value: unknown): value is readonly string[] {
+  return Array.isArray(value) && value.every((item) => typeof item === "string");
+}
+
+function decodeRecord(
+  row: unknown,
+  provider: UsageProviderKind,
+  models: readonly string[],
+  sessions: readonly string[],
+  version: number,
+): UsageRecord | null {
+  if (!isRecordArray(row) || row.length < 11) return null;
+  const [
+    timestampMs,
+    modelIndex,
+    sessionIndex,
+    uncached,
+    cached,
+    cacheCreation,
+    output,
+    reasoning,
+    dedupeKey,
+    reportedCostUsd,
+    speedIndex,
+    rateModelIndex,
+    unresolvedServiceTierTurnId,
+    cacheCreation1h = 0,
+    modelCalls = 1,
+  ] = row as SerializedRecord;
+  const speed = typeof speedIndex === "number" ? SPEEDS[speedIndex] : undefined;
+
+  const model = typeof modelIndex === "number" ? models[modelIndex] : undefined;
+  const rateModel = typeof rateModelIndex === "number" ? models[rateModelIndex] : undefined;
+  if (
+    typeof timestampMs !== "number" ||
+    !Number.isFinite(timestampMs) ||
+    model === undefined ||
+    (unresolvedServiceTierTurnId != null && typeof unresolvedServiceTierTurnId !== "string") ||
+    !Number.isFinite(cacheCreation1h) ||
+    typeof modelCalls !== "number" ||
+    !Number.isFinite(modelCalls) ||
+    modelCalls < 0 ||
+    (rateModelIndex != null && rateModel === undefined) ||
+    !Number.isFinite(uncached) ||
+    !Number.isFinite(cached) ||
+    !Number.isFinite(cacheCreation) ||
+    !Number.isFinite(output) ||
+    !Number.isFinite(reasoning) ||
+    speed === undefined
+  ) {
+    return null;
+  }
+  const calls = Math.trunc(modelCalls);
+  return {
+    provider,
+    timestampMs,
+    model,
+    ...(rateModel === undefined ? {} : { rateModel }),
+    sessionId: (typeof sessionIndex === "number" ? sessions[sessionIndex] : undefined) ?? "",
+    totals: {
+      uncachedInputTokens: uncached,
+      cachedInputTokens: cached,
+      cacheCreationTokens: cacheCreation,
+      outputTokens: output,
+      reasoningTokens: reasoning,
+    },
+    ...(cacheCreation1h > 0 ? { cacheCreation1hTokens: cacheCreation1h } : {}),
+    reportedCostUsd: typeof reportedCostUsd === "number" ? reportedCostUsd : null,
+    speed,
+    ...(calls > 1 ? { modelCalls: calls } : {}),
+    ...(version >= 7 && unresolvedServiceTierTurnId != null ? { unresolvedServiceTierTurnId } : {}),
+    dedupeKey:
+      typeof dedupeKey !== "string"
+        ? null
+        : // Saved copies of moved transcripts must still match the re-parsed v17 key.
+          provider === "grok" &&
+            version < 17 &&
+            dedupeKey.endsWith(`:${model}`) &&
+            !dedupeKey.endsWith(`:${timestampMs}:${model}`)
+          ? `${dedupeKey.slice(0, -model.length)}${timestampMs}:${model}`
+          : dedupeKey,
+  };
+}
+
 export function decodeScanCache(
   document: unknown,
   formats: ReadonlyMap<UsageProviderKind, TranscriptUsageFormat<unknown>>,
@@ -1035,13 +1265,10 @@ export function decodeScanCache(
   ) {
     return cache;
   }
-  if (!isRecordArray(root.models) || !isRecordArray(root.sessions)) return cache;
+  if (!isStringArray(root.models) || !isStringArray(root.sessions)) return cache;
   if (typeof root.files !== "object" || root.files === null) return cache;
-
-  if (!root.models.every((value) => typeof value === "string")) return cache;
-  if (!root.sessions.every((value) => typeof value === "string")) return cache;
-  const models = root.models as readonly string[];
-  const sessions = root.sessions as readonly string[];
+  const models = root.models;
+  const sessions = root.sessions;
 
   // Reject entire corrupt entries; partial survivors would appear warm and hide usage until the file changes.
   const decodeRecords = (
@@ -1050,84 +1277,12 @@ export function decodeScanCache(
   ): UsageRecord[] | null => {
     const records: UsageRecord[] = [];
     for (const row of rows) {
-      if (!isRecordArray(row) || row.length < 11) return null;
-      const [
-        timestampMs,
-        modelIndex,
-        sessionIndex,
-        uncached,
-        cached,
-        cacheCreation,
-        output,
-        reasoning,
-        dedupeKey,
-        reportedCostUsd,
-        speedIndex,
-        rateModelIndex,
-        unresolvedServiceTierTurnId,
-        cacheCreation1h = 0,
-        modelCalls = 1,
-      ] = row as SerializedRecord;
-      const speed = typeof speedIndex === "number" ? SPEEDS[speedIndex] : undefined;
-
-      const model = typeof modelIndex === "number" ? models[modelIndex] : undefined;
-      const rateModel = typeof rateModelIndex === "number" ? models[rateModelIndex] : undefined;
-      if (
-        typeof timestampMs !== "number" ||
-        !Number.isFinite(timestampMs) ||
-        model === undefined ||
-        (unresolvedServiceTierTurnId != null && typeof unresolvedServiceTierTurnId !== "string") ||
-        !Number.isFinite(cacheCreation1h) ||
-        typeof modelCalls !== "number" ||
-        !Number.isFinite(modelCalls) ||
-        modelCalls < 0 ||
-        (rateModelIndex != null && rateModel === undefined) ||
-        !Number.isFinite(uncached) ||
-        !Number.isFinite(cached) ||
-        !Number.isFinite(cacheCreation) ||
-        !Number.isFinite(output) ||
-        !Number.isFinite(reasoning) ||
-        speed === undefined
-      ) {
-        return null;
-      }
-
+      const record = decodeRecord(row, provider, models, sessions, version);
+      if (record === null) return null;
       // Unchanged and deleted transcripts may only exist in the cache, so the
       // parser cannot remove their previously saved local placeholders.
-      if (provider === "claude" && model === CLAUDE_SYNTHETIC_MODEL) continue;
-
-      const calls = Math.trunc(modelCalls);
-      records.push({
-        provider,
-        timestampMs,
-        model,
-        ...(rateModel === undefined ? {} : { rateModel }),
-        sessionId: (typeof sessionIndex === "number" ? sessions[sessionIndex] : undefined) ?? "",
-        totals: {
-          uncachedInputTokens: uncached,
-          cachedInputTokens: cached,
-          cacheCreationTokens: cacheCreation,
-          outputTokens: output,
-          reasoningTokens: reasoning,
-        },
-        ...(cacheCreation1h > 0 ? { cacheCreation1hTokens: cacheCreation1h } : {}),
-        reportedCostUsd: typeof reportedCostUsd === "number" ? reportedCostUsd : null,
-        speed,
-        ...(calls > 1 ? { modelCalls: calls } : {}),
-        ...(version >= 7 && unresolvedServiceTierTurnId != null
-          ? { unresolvedServiceTierTurnId }
-          : {}),
-        dedupeKey:
-          typeof dedupeKey !== "string"
-            ? null
-            : // Saved copies of moved transcripts must still match the re-parsed v17 key.
-              provider === "grok" &&
-                version < 17 &&
-                dedupeKey.endsWith(`:${model}`) &&
-                !dedupeKey.endsWith(`:${timestampMs}:${model}`)
-              ? `${dedupeKey.slice(0, -model.length)}${timestampMs}:${model}`
-              : dedupeKey,
-      });
+      if (provider === "claude" && record.model === CLAUDE_SYNTHETIC_MODEL) continue;
+      records.push(record);
     }
     return records;
   };

@@ -939,16 +939,25 @@ const STATUS_SURFACE_VARIABLES = {
   doneUnreadSurface: "--status-done-unread-surface",
 } as const satisfies Partial<Record<ThemeStatusRole, string>>;
 
+/** A receded working row's resting title, in Calm and Vivid; index.css maps it to a color token. */
+export const SIDEBAR_RECEDED_FOREGROUND_VARIABLE = "--sidebar-receded-foreground";
+
+/** The warning tint a draft row rests on (`draftSurfaceClassName`); hover reveals a receded title. */
+export const DRAFT_ROW_TINT = 0.04;
+
 /**
- * Each calm color is solved for every surface status text sits on (rows, lists, palette), keeping
- * its hue. A theme's status roles replace the base hue; its surface for a role joins that role's.
+ * Each color is solved for every surface its text sits on, keeping its hue: the calm colors on
+ * rows, lists and the palette, a receded row's title on the sidebar row surfaces. A theme's status
+ * roles replace a calm color's base hue; its surface for a role joins that role's.
  */
-export function calmStatusVariables(
+export function statusTextVariables(
   colors: ThemeColors,
   roles: ThemeStatusRoles = {},
 ): Readonly<
   Record<
-    (typeof CALM_STATUS_VARIABLES)[ThreadStatusSalience] | typeof CALM_DONE_UNREAD_VARIABLE,
+    | (typeof CALM_STATUS_VARIABLES)[ThreadStatusSalience]
+    | typeof CALM_DONE_UNREAD_VARIABLE
+    | typeof SIDEBAR_RECEDED_FOREGROUND_VARIABLE,
     string
   >
 > {
@@ -961,12 +970,14 @@ export function calmStatusVariables(
   const canvas = opaque(colors.canvas, THEME_WHITE_FOREGROUND);
   const sidebar = opaque(colors.sidebar, canvas);
   const popover = opaque(colors.surfaceOverlay, canvas);
+  const sidebarRowHover = opaque(colors.sidebarRowHover, sidebar);
+  const sidebarRowSelected = opaque(colors.sidebarRowSelected, sidebar);
   const surfaces = [
     canvas,
     sidebar,
-    opaque(colors.sidebarRowHover, sidebar),
+    sidebarRowHover,
     opaque(colors.sidebarRowActive, sidebar),
-    opaque(colors.sidebarRowSelected, sidebar),
+    sidebarRowSelected,
     opaque(colors.accentSurface, canvas),
     popover,
     opaque(colors.text, popover, 0.06),
@@ -975,12 +986,13 @@ export function calmStatusVariables(
   ];
   const contrastOnSurfaces = (color: ThemeRgbColor, on: ReadonlyArray<ThemeRgbColor>) =>
     Math.min(...on.map((surface) => themeContrastRatio(color, surface)));
-  const solve = (value: string, surfaceRole?: keyof typeof STATUS_SURFACE_VARIABLES) => {
-    const roleSurface = surfaceRole ? roles[surfaceRole] : undefined;
-    const on =
-      roleSurface !== undefined && isThemeColor(roleSurface)
-        ? [...surfaces, opaque(roleSurface, canvas), opaque(roleSurface, sidebar)]
-        : surfaces;
+  const withRoleSurface = (surfaceRole: keyof typeof STATUS_SURFACE_VARIABLES) => {
+    const roleSurface = roles[surfaceRole];
+    return roleSurface !== undefined && isThemeColor(roleSurface)
+      ? [...surfaces, opaque(roleSurface, canvas), opaque(roleSurface, sidebar)]
+      : surfaces;
+  };
+  const solve = (value: string, on: ReadonlyArray<ThemeRgbColor> = surfaces) => {
     const blackContrast = contrastOnSurfaces(THEME_BLACK_FOREGROUND, on);
     const whiteContrast = contrastOnSurfaces(THEME_WHITE_FOREGROUND, on);
     const direction = blackContrast >= whiteContrast ? "darker" : "lighter";
@@ -996,16 +1008,22 @@ export function calmStatusVariables(
     [CALM_STATUS_VARIABLES.calm]: solve(role(roles.calmForeground, colors.mutedForeground)),
     [CALM_STATUS_VARIABLES.attention]: solve(
       role(roles.attentionForeground, colors.warningForeground),
-      "attentionSurface",
+      withRoleSurface("attentionSurface"),
     ),
     [CALM_STATUS_VARIABLES.alarm]: solve(
       role(roles.alarmForeground, colors.errorForeground),
-      "alarmSurface",
+      withRoleSurface("alarmSurface"),
     ),
     [CALM_DONE_UNREAD_VARIABLE]: solve(
       role(roles.doneUnreadForeground, role(roles.calmForeground, colors.mutedForeground)),
-      "doneUnreadSurface",
+      withRoleSurface("doneUnreadSurface"),
     ),
+    [SIDEBAR_RECEDED_FOREGROUND_VARIABLE]: solve(colors.sidebarMutedForeground, [
+      sidebar,
+      sidebarRowHover,
+      sidebarRowSelected,
+      opaque(colors.warning, sidebar, DRAFT_ROW_TINT),
+    ]),
   };
 }
 
@@ -1015,7 +1033,7 @@ function applyStatusVariables(
   roles: ThemeStatusRoles | undefined,
 ): void {
   applyContextChipVariables(root, colors);
-  for (const [variable, value] of Object.entries(calmStatusVariables(colors, roles))) {
+  for (const [variable, value] of Object.entries(statusTextVariables(colors, roles))) {
     root.style.setProperty(variable, value);
   }
   for (const [role, variable] of Object.entries(STATUS_SURFACE_VARIABLES)) {

@@ -296,7 +296,13 @@ function ToggleIcon({ expanded }: { expanded: boolean }) {
 
 function Dismiss({ className, children, ...props }: ComponentProps<typeof Button>) {
   return (
-    <Button size="icon-xs" variant="ghost" className={className} {...props}>
+    <Button
+      size="icon-xs"
+      variant="ghost"
+      className={className}
+      data-ui-usage="banner.dismiss"
+      {...props}
+    >
       {children ?? <XIcon className="size-3.5" />}
     </Button>
   );

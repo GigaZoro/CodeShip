@@ -67,7 +67,10 @@ function PopoverPopup({
       {touchBackdrop ? (
         // On touch, the backdrop consumes outside taps so closing cannot also activate the control beneath.
         <PopoverPrimitive.Backdrop
-          className="fixed inset-0 z-[130] hidden pointer-coarse:block"
+          className={cn(
+            "fixed inset-0 hidden pointer-coarse:block",
+            variant === "panel" ? "z-(--z-sheet)" : "z-[130]",
+          )}
           data-slot="popover-backdrop"
         />
       ) : null}

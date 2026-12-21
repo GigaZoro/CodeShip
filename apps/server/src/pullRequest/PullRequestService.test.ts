@@ -362,7 +362,13 @@ function makeService(input: {
             }),
         }),
         Layer.mock(RepositoryIdentityResolver.RepositoryIdentityResolver)({
-          resolve: input.resolveRepositoryIdentity ?? (() => Effect.succeed(null)),
+          resolve:
+            input.resolveRepositoryIdentity ??
+            ((cwd) =>
+              Effect.succeed(
+                input.projects.find((project) => project.workspaceRoot === cwd)
+                  ?.repositoryIdentity ?? null,
+              )),
         }),
         SourceControlRateLimit.layer,
         PullRequestFilesViewed.layer.pipe(Layer.provide(SqlitePersistence.layerMemory)),
@@ -2429,6 +2435,64 @@ it.effect("rejects a different Forgejo HTTP port for an HTTP checkout", () =>
       )
       .pipe(Effect.flip);
     assert.strictEqual(failure._tag, "PullRequestUnavailableError");
+  }),
+);
+
+it.effect("lists and addresses PRs in a fork even when the project is grouped by upstream", () =>
+  Effect.gen(function* () {
+    const checkout = { id: "web", title: "web", workspaceRoot: "/web" };
+    const upstream = project({ ...checkout, repository: "acme/web" });
+    const fork = project({ ...checkout, repository: "me/web-fork" }).repositoryIdentity!;
+    const service = yield* makeService({
+      projects: [
+        {
+          ...upstream,
+          repositoryIdentity: {
+            ...upstream.repositoryIdentity!,
+            locator: { ...upstream.repositoryIdentity!.locator, remoteName: "upstream" },
+            origin: { canonicalKey: fork.canonicalKey, remoteUrl: fork.locator.remoteUrl },
+          },
+        },
+      ],
+      providers: [
+        fakePullRequestProvider(SourceControlProviderKind.make("github"), {
+          listChangeRequests: () =>
+            Effect.succeed({
+              items: [changeRequest(7, "2026-07-02T00:00:00Z")],
+              truncated: false,
+              continues: false,
+            }),
+        }),
+      ],
+      resolveRepositoryIdentity: (_, options) =>
+        Effect.succeed(options?.forPullRequests ? fork : upstream.repositoryIdentity!),
+    });
+
+    const listed = yield* service.list({ projectId: upstream.id, state: "open" });
+    assert.strictEqual(listed.entries[0]?.repository, "me/web-fork");
+    const addressed = yield* service.addressedProject(upstream.id);
+    assert.strictEqual(addressed?.repositoryIdentity?.canonicalKey, fork.canonicalKey);
+  }),
+);
+
+it.effect("does not address a cached GitHub project with an ambiguous PR destination", () =>
+  Effect.gen(function* () {
+    const cached = project({
+      id: "web",
+      title: "web",
+      workspaceRoot: "/web",
+      repository: "acme/web",
+    });
+    const service = yield* makeService({
+      projects: [cached],
+      providers: [fakePullRequestProvider(SourceControlProviderKind.make("github"), {})],
+      resolveRepositoryIdentity: (_, options) =>
+        Effect.succeed(options?.forPullRequests ? null : cached.repositoryIdentity!),
+    });
+
+    const addressed = yield* service.addressedProject(cached.id);
+    assert.isNull(addressed?.repositoryIdentity);
+    assert.isFalse(yield* service.servesProject(cached.id));
   }),
 );
 

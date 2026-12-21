@@ -1,0 +1,4 @@
+## 2026-12-18 — A landing cut off mid-way is settled against main when it runs again
+
+- A landing run again after its lander died, or after its answer was lost, now checks main first, and again while it waits or rebases. When main already holds the change, as the same commit or as a rebased copy, the landing pushes nothing, moves the worktree to main's copy and reports that commit as landed. Before, it ran every check again and pushed nothing new. If main had moved on, it reported someone else's commit as the landed one.
+- A remote landing whose lander stopped is followed again on its host, not started a second time. A new landing starts only once the host reports that the run ended without landing and main lacks the change. If neither the host nor main can say, the landing stays `remote-disconnected`, and running it again follows the same run.

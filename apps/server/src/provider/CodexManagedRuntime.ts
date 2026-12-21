@@ -16,7 +16,11 @@ import { CHATGPT_TOKEN_RENEWAL_MARGIN_MS, makeCodexChatGptAuth } from "./CodexCh
 import { COMMAND_TIMEOUT_MS } from "./CodexManagedTokenProtocol.ts";
 import { materializeCodexShadowHome } from "./Drivers/CodexHomeLayout.ts";
 import { withPrivateMcpSignIns } from "./codexLaunchArgs.ts";
-import { chatGptCodexCatalog, withChatGptToken } from "./CodexChatGptModels.ts";
+import {
+  chatGptCatalogSetupError,
+  chatGptCodexCatalog,
+  withChatGptToken,
+} from "./CodexChatGptModels.ts";
 import { writeFileStringAtomically } from "@t3tools/shared/atomicWrite";
 import { HttpClient } from "effect/http";
 
@@ -121,13 +125,7 @@ export const makeCodexManagedRuntime = Effect.fn("makeCodexManagedRuntime")(func
         ),
     ).pipe(
       Effect.mapError((error) =>
-        isSetupError(error)
-          ? error
-          : new ProviderSetupError({
-              instanceId: options.instanceId,
-              operation: "models",
-              detail: "Could not load your ChatGPT models. Check your connection and retry.",
-            }),
+        isSetupError(error) ? error : chatGptCatalogSetupError(options.instanceId, error),
       ),
     );
     // The catalog's multi_agent_version enables Codex subagents whatever `features.*` says,
@@ -141,11 +139,12 @@ export const makeCodexManagedRuntime = Effect.fn("makeCodexManagedRuntime")(func
       Effect.provideService(FileSystem.FileSystem, fs),
       Effect.provideService(Path.Path, path),
       Effect.mapError(
-        () =>
+        (cause) =>
           new ProviderSetupError({
             instanceId: options.instanceId,
             operation: "runtime",
             detail: "Could not prepare the managed Codex runtime.",
+            cause,
           }),
       ),
     );
@@ -167,16 +166,18 @@ export const makeCodexManagedRuntime = Effect.fn("makeCodexManagedRuntime")(func
             instanceId: options.instanceId,
             operation: "runtime",
             detail: cause.message,
+            cause,
           }),
       ),
     );
     yield* fs.makeDirectory(homePath, { recursive: true }).pipe(
       Effect.mapError(
-        () =>
+        (cause) =>
           new ProviderSetupError({
             instanceId: options.instanceId,
             operation: "runtime",
             detail: "Could not prepare the managed Codex runtime.",
+            cause,
           }),
       ),
     );

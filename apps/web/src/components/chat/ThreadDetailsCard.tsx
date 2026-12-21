@@ -159,7 +159,7 @@ export function ThreadDetailsCard({
             {/* Focus stays inside while it floats, so keyboard and touch screen reader users need a
                 way out. It shows on the card's own surface only while focused. */}
             <span className="pointer-events-none absolute end-2 bottom-2 rounded-md bg-popover opacity-0 shadow-md focus-within:pointer-events-auto focus-within:opacity-100">
-              <PopoverClose render={<Button variant="outline" size="sm" />}>
+              <PopoverClose data-ui-usage="close" render={<Button variant="outline" size="sm" />}>
                 {t("Close thread details")}
               </PopoverClose>
             </span>

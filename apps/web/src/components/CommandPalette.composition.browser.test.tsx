@@ -239,6 +239,16 @@ vi.mock("../state/query", async (original) => ({
 vi.mock("./settings/useAvailableSettingsSearchItems", () => ({
   useAvailableSettingsSearchItems: () => [],
 }));
+vi.mock("./CommandPaletteThreadDetailsItems", () => ({
+  GIT_ACTIONS_REPO_GROUP_PREFIX: "git-actions:repo:",
+  resolveLiveGitActionsGroups: () => null,
+  resolveLiveThreadServersGroups: () => null,
+  useCommandPaletteThreadDetailsAndComposerItems: () => ({
+    items: [],
+    gitActionsItem: null,
+    threadServersItem: null,
+  }),
+}));
 
 // The real palette and Base UI input must agree that confirming composition is typing.
 describe.each(["repository", "folder", "destination"] as const)("add-project %s", (step) => {

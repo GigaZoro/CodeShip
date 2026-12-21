@@ -286,6 +286,7 @@ export const make = Effect.fn("cloud.service_launcher_client.make")(function* (o
               stdin: "ignore",
               stdout: "ignore",
               stderr: "ignore",
+              forceKillAfter: "1 second",
             }),
           )
           .pipe(Effect.timeout("30 seconds"), Effect.ignore)

@@ -126,6 +126,22 @@ describe("workflow allowance", () => {
     ).toBe(1);
   });
 
+  it("treats a prospective exchange as a preference without reserving real turns", () => {
+    const author = route("alpha", 5);
+    const reviewer = route("beta", 50);
+    const pair = [author, reviewer];
+    const forecast = prospectiveProviderExchange(project, pair);
+    const priced = autoWorkflowPressure(pair, pair, [], forecast);
+    expect(priced.get(author)?.prospectiveContributionsLost).toBe(1);
+    expect(priced.get(author)?.protectedTurns).toEqual(new Map());
+    const uncertain = [author, { ...reviewer, meters: null }];
+    const partial = autoWorkflowPressure(uncertain, uncertain, [], forecast);
+    for (const candidate of uncertain) {
+      expect(partial.get(candidate)?.acceptedContributionsLost).toBe(0);
+      expect(partial.get(candidate)?.protectedTurns).toEqual(new Map());
+    }
+  });
+
   it("uses at most one prospective workflow and never promises an unknown pool", () => {
     const a = route("alpha", 5),
       b = route("beta", 50);
@@ -141,8 +157,8 @@ describe("workflow allowance", () => {
     expect(prospectiveProviderExchange(project, [a])).toBeUndefined();
     const unmeasured = { ...a, meters: null };
     const ambiguous = autoWorkflowPressure([unmeasured, b], [a, b], [], forecast);
-    expect(ambiguous.get(b)?.protectedTurns?.get("weekly")).toBe(1);
-    expect(ambiguous.get(unmeasured)?.protectedTurns).toBeNull();
+    expect(ambiguous.get(b)?.protectedTurns).toEqual(new Map());
+    expect(ambiguous.get(unmeasured)?.protectedTurns).toEqual(new Map());
     expect(ambiguous.get(unmeasured)?.prospectiveContributionsLost).toBeNull();
     const spare = { ...unmeasured, selection: { ...a.selection, model: "new" } };
     const review = makeWorkflow([
@@ -203,5 +219,51 @@ describe("workflow allowance", () => {
       autoWorkflowPressure([unrelated], [unrelated], [], forecast).get(unrelated)
         ?.prospectiveContributionsLost,
     ).toBe(0);
+  });
+
+  it("seats a participant whose differentDriverFrom names a participant that was skipped", () => {
+    const a = route("alpha", 5);
+    const workflow = makeWorkflow([
+      {
+        id: "check",
+        participants: [
+          {
+            id: "scout",
+            maySkip: true,
+            targets: [{ driverKind: ProviderDriverKind.make("beta") }],
+          },
+          { id: "critic", targets: [{ driverKind: a.driver, differentDriverFrom: ["scout"] }] },
+        ],
+      },
+    ]);
+
+    const pressure = autoWorkflowPressure([a], [a], [workflow]);
+
+    expect(pressure.get(a)?.acceptedContributionsLost).toBe(1);
+  });
+
+  it("keeps a late joiner off the driver of an accepted participant that must stay independent of it", () => {
+    const a = route("alpha", 5);
+    const workflow: QuotaWorkflow = {
+      ...makeWorkflow([
+        {
+          id: "check",
+          participants: [
+            { id: "scout", maySkip: true, targets: [{ driverKind: a.driver }] },
+            { id: "critic", targets: [{ differentDriverFrom: ["scout"] }] },
+          ],
+        },
+      ]),
+      assignments: new Map([["critic", a.driver]]),
+      members: new Map([["critic", { driver: a.driver, selection: a.selection }]]),
+    };
+
+    const pressure = autoWorkflowPressure([a], [a], [workflow]);
+
+    expect(pressure.get(a)).toMatchObject({
+      acceptedContributionsLost: 0,
+      prospectiveContributionsLost: 0,
+    });
+    expect(pressure.get(a)?.protectedTurns?.get("weekly")).toBe(0);
   });
 });

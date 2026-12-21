@@ -8,14 +8,13 @@
 import * as NodeFS from "node:fs";
 import * as NodeURL from "node:url";
 import { parseCommandLine } from "../../scripts/lib/command-line.ts";
-import * as Schema from "effect/Schema";
-
-import { gradeSample, McpToolUseCase, pastedText } from "./run.ts";
 
 const { values, positionals } = parseCommandLine({
   allowPositionals: true,
   options: { cases: { type: "string", multiple: true } },
 });
+const Schema = await import("effect/Schema");
+const { gradeSample, McpToolUseCase, pastedText } = await import("./run.ts");
 const caseFiles =
   values.cases ??
   NodeFS.readdirSync(new URL("./cases", import.meta.url))

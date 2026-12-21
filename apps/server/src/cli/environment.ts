@@ -162,12 +162,18 @@ const DEFAULT_REVERSE_ACCESS: AuthMcpClientAccess = "auto";
 export const formatLinked = (linked: PeerLinkResult) =>
   `Linked ${linked.label} (${linked.environmentId}) with ${linked.access} access, until ${DateTime.formatIso(linked.expiresAt)}.\n${formatBackOutcome(linked)}${PEER_LINK_AGENTS_ONLY_NOTE}\n`;
 
-const formatBackOutcome = (linked: PeerLinkResult) =>
-  linked.back === undefined
-    ? ""
-    : linked.back.status === "linked"
-      ? `${linked.label} linked back with ${linked.back.access} access.\n`
-      : `${linked.label} did not link back: ${linked.back.message}\nRun \`t3 environment link\` on ${linked.label} to let it reach this machine.\n`;
+const formatBackOutcome = ({ back, label }: PeerLinkResult) => {
+  if (back === undefined) return "";
+  const linkCommand = `\`t3 environment link\` on ${label} to let it reach this machine`;
+  switch (back.status) {
+    case "linked":
+      return `${label} linked back with ${back.access} access.\n`;
+    case "unconfirmed":
+      return `${back.message}\nIf it has no link to this machine, run ${linkCommand}.\n`;
+    case "not_linked":
+      return `${label} did not link back: ${back.message}\nRun ${linkCommand}.\n`;
+  }
+};
 
 export class EnvironmentLinkUsageError extends Schema.TaggedError<EnvironmentLinkUsageError>()(
   "EnvironmentLinkUsageError",

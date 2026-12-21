@@ -360,14 +360,17 @@ export default defineConfig({
       "t3code/no-test-timeout-or-unreasoned-skip": "error",
       "t3code/no-rpc-permission-bypass": ["error", { allowRawClientAccess: true }],
       "t3code/no-unscoped-has": "error",
+      "t3code/no-wall-clock-duration": "error",
       "t3code/no-wall-clock-in-tests": "error",
       "t3code/no-wildcard-listen-in-tests": "error",
       "t3code/no-wow64-binary-path": "error",
       "t3code/no-checkout-temp-dir-in-tests": "error",
+      "t3code/no-dynamic-cmd": "error",
       "t3code/namespace-node-imports": "error",
       "t3code/prefer-catch-tags": "error",
       "t3code/prefer-effect-fn": "error",
       "t3code/require-centered-scroll-gutter": "error",
+      "t3code/require-force-kill-under-deadline": "error",
       "t3code/require-json-wrapped-subquery": "error",
       "t3code/require-suppression-reason": "error",
     },
@@ -405,6 +408,19 @@ export default defineConfig({
       {
         files: ["apps/**/src/**", "packages/**/src/**"],
         rules: { "t3code/no-dom-test-environment": "error" },
+      },
+      {
+        files: ["apps/server/src/**"],
+        rules: { "t3code/no-raw-powershell-script-write": "error" },
+      },
+      {
+        // This code ships in the installed single executable, where process.execPath is `t3`.
+        files: ["apps/server/src/**", "packages/**/src/**"],
+        excludeFiles: [
+          "**/*.{test,spec,testkit}.{ts,tsx}",
+          "**/{test,tests,testkit,testing,testUtils,fixtures}/**",
+        ],
+        rules: { "t3code/no-node-flags-for-exec-path": "error" },
       },
       {
         // The rule skips provider code and tests itself; see its PROVIDER_CODE_PATH.

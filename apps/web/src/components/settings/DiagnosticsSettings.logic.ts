@@ -1,3 +1,4 @@
+import type { ServerTraceDiagnosticsRecentFailure } from "@t3tools/contracts";
 import { t } from "~/i18n";
 
 import { splitsSurrogatePair } from "@t3tools/shared/assistantCitations";
@@ -23,4 +24,18 @@ export function formatShortProcessName(command: string): string {
   if (name.length <= 42) return name;
   // Never end on the first half of an emoji.
   return `${name.slice(0, splitsSurrogatePair(name, 39) ? 38 : 39)}...`;
+}
+
+export function groupRecentFailures(failures: readonly ServerTraceDiagnosticsRecentFailure[]) {
+  const groups = new Map<
+    string,
+    [ServerTraceDiagnosticsRecentFailure, ...ServerTraceDiagnosticsRecentFailure[]]
+  >();
+  for (const failure of failures) {
+    const key = JSON.stringify([failure.name, failure.cause]);
+    const group = groups.get(key);
+    if (group) group.push(failure);
+    else groups.set(key, [failure]);
+  }
+  return [...groups.values()];
 }

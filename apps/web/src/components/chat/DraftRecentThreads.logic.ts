@@ -5,6 +5,7 @@ import {
   threadRuntimeIsActive,
 } from "@t3tools/client-runtime/state/models";
 import { threadLastSendAt } from "@t3tools/client-runtime/state/thread-inbox";
+import type { RuntimeRequestId } from "@t3tools/contracts";
 
 import { filterSidebarV2VisibleThreads } from "../Sidebar.logic";
 
@@ -22,11 +23,12 @@ type DraftRecentThread = Pick<
   | "latestUserAuthoredMessageAt"
   | "runtime"
   | "latestRun"
+  | "source"
 >;
 
 export interface DraftRecentThreads<T> {
   readonly needsYou: readonly T[];
-  /** Every thread waiting on the user, so the list can say how many it leaves out. */
+  /** Includes waiting threads below the fold, excluding those already visible in the queue. */
   readonly needsYouCount: number;
   readonly recent: readonly T[];
 }
@@ -52,8 +54,9 @@ const byRecentActivity = (left: DraftRecentThread, right: DraftRecentThread) =>
 export function selectDraftRecentThreads<T extends DraftRecentThread>(
   threads: readonly T[],
   options: {
-    /** What needs the user now, longest wait first, as the sidebar collects it. */
+    /** What needs the user now, by reason class then longest wait first, as the sidebar collects it. */
     readonly waiting: readonly T[];
+    readonly visibleNeedsYou?: ReadonlyMap<string, RuntimeRequestId | null>;
     readonly later: readonly T[];
     readonly hiddenTaskThreadKeys: ReadonlySet<string>;
     readonly delegatedUnderParent: ReadonlySet<string>;
@@ -61,8 +64,13 @@ export function selectDraftRecentThreads<T extends DraftRecentThread>(
     readonly scopedProjectKeys: ReadonlySet<string> | null;
   },
 ): DraftRecentThreads<T> {
-  const needsYou = options.waiting.slice(0, DRAFT_RECENT_THREAD_LIMIT);
-  const needsYouCount = options.waiting.length;
+  const waiting = options.waiting.filter(
+    (thread) =>
+      options.visibleNeedsYou?.get(threadKey(thread)) !==
+      (thread.source.pendingRuntimeRequest?.id ?? null),
+  );
+  const needsYou = waiting.slice(0, DRAFT_RECENT_THREAD_LIMIT);
+  const needsYouCount = waiting.length;
   if (needsYou.length === DRAFT_RECENT_THREAD_LIMIT) return { needsYou, needsYouCount, recent: [] };
   const waitingKeys = new Set(options.waiting.map(threadKey));
   const recent = filterSidebarV2VisibleThreads(

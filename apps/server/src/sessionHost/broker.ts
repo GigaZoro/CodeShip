@@ -228,7 +228,6 @@ function readAndUnlinkConfig(configPath: string): SessionHostConfig {
           : DEFAULT_MAX_BUFFER_FRAMES,
       readyFilePath: parsed.readyFilePath,
       jsonRpc: parsed.jsonRpc === true,
-      shell: parsed.shell === true,
     };
   } finally {
     safeUnlink(configPath);
@@ -749,7 +748,6 @@ export async function runSessionHostBroker(args: ReadonlyArray<string>): Promise
           args: config.args,
           cwd: config.cwd,
           env: config.env,
-          shell: config.shell,
         },
         { fd: 3 },
       )
@@ -763,7 +761,6 @@ export async function runSessionHostBroker(args: ReadonlyArray<string>): Promise
       stdio: held === undefined ? ["pipe", "pipe", "pipe"] : ["pipe", "pipe", "pipe", "pipe"],
       detached: isPosix,
       windowsHide: true,
-      shell: held === undefined ? config.shell : false,
     },
   ) as NodeChildProcess.ChildProcessWithoutNullStreams;
   childGroup = isPosix ? ownProcessGroup(child, held === undefined ? undefined : 3) : undefined;

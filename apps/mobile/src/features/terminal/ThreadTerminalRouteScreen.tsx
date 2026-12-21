@@ -124,7 +124,7 @@ function TerminalHeader(props: {
         Platform.OS === "android" && props.isEnvironmentReady
           ? [
               {
-                accessibilityLabel: t("Close terminal"),
+                accessibilityLabel: t("End terminal session"),
                 icon: "trash",
                 // Tabler's trash is 18 units tall; the terminal glyph beside it is 16.
                 iconScale: 16 / 18,
@@ -781,11 +781,11 @@ function ThreadTerminal(props: {
 
   const handleCloseTerminal = () => {
     Dialog.confirm({
-      title: t('Close terminal "{label}"?', {
+      title: t('End session in "{label}"?', {
         label: resolveTerminalSessionLabel(terminalId, terminal.summary),
       }),
       message: t("This stops the running process and clears its history."),
-      confirmText: t("Confirm"),
+      confirmText: t("End session"),
       destructive: true,
       onConfirm: async () => {
         if (!readEnvironmentScope(selectedThread.environmentId, AuthTerminalOperateScope)) return;
@@ -794,7 +794,11 @@ function ThreadTerminal(props: {
           input: { threadId: selectedThread.id, terminalId, deleteHistory: true },
         });
         if (AsyncResult.isSuccess(result)) exitNavigation.exited();
-        else Dialog.alert(t("Couldn't close terminal"), t("Check the connection and try again."));
+        else
+          Dialog.alert(
+            t("Couldn't end the terminal session"),
+            t("Check the connection and try again."),
+          );
       },
     });
   };

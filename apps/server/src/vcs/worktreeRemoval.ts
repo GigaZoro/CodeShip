@@ -22,12 +22,16 @@ import {
 } from "../../../../scripts/lib/worktree-identity.ts";
 import {
   missingSetupPath,
+  readSetupProof,
   sameSetupFile,
   setupProofName,
 } from "../../../../scripts/lib/worktree-setup-proof.ts";
 
+import { folderHoldersOf, formatFolderHolders } from "../process/windowsFolderHolders.ts";
+import { matchesSavedCaches } from "../workspace/setupCacheBackup.ts";
+import { verifyCopies, verifySavedPair, type SavedCopy } from "../workspace/worktreeBackup.ts";
 import { existingWorkspacePath } from "../workspace/workspaceLease.ts";
-import type { ReleaseRequest } from "../workspace/WorktreeOwnershipStore.ts";
+import { gitObjectIdPattern, type ReleaseRequest } from "../workspace/WorktreeOwnershipStore.ts";
 import type * as GitVcsDriver from "./GitVcsDriver.ts";
 import { removeEmptyDirectory } from "./removeEmptyDirectory.ts";
 
@@ -93,6 +97,93 @@ export const listWindowsRemovalStages = Effect.fn("WorktreeRemoval.listStages")(
   }
   return matches;
 });
+
+// Git omits the registration id from worktree list and skips its normal clean-index
+// check if the checkout is gone. A basename alone never identifies the right index.
+export const missingWorktreeRegistration = (common: string, target: string) =>
+  Effect.tryPromise({
+    try: async () => {
+      const registrations = NodePath.join(common, "worktrees");
+      const pointer = NodePath.join(target, ".git");
+      for (const entry of await NodeFSP.readdir(registrations, { withFileTypes: true })) {
+        if (!entry.isDirectory()) continue;
+        const admin = NodePath.join(registrations, entry.name);
+        const file = NodePath.join(admin, "gitdir");
+        const stat = await NodeFSP.lstat(file).catch(missingSetupPath);
+        if (!stat?.isFile() || stat.size > 64 * 1024) continue;
+        const back = gitOutputLine(await NodeFSP.readFile(file, "utf8"));
+        if (NodePath.relative(NodePath.resolve(admin, back), pointer) !== "") continue;
+        const names = await NodeFSP.readdir(admin, { withFileTypes: true });
+        const regular = new Set(names.filter((item) => item.isFile()).map((item) => item.name));
+        if (!["HEAD", "gitdir", "commondir", "index"].every((name) => regular.has(name)))
+          return null;
+        const dir = gitOutputLine(
+          await NodeFSP.readFile(NodePath.join(admin, "commondir"), "utf8"),
+        );
+        if (NodePath.relative(NodePath.resolve(admin, dir), common) !== "") return null;
+        const tips = new Set<string>();
+        let commitMessage: Buffer | undefined;
+        let autoMergeTree: string | undefined;
+        for (const item of names) {
+          const { name } = item;
+          let path = NodePath.join(admin, name);
+          if (item.isDirectory() && name === "refs" && !(await NodeFSP.readdir(path)).length)
+            continue;
+          if (item.isDirectory() && name === "logs") {
+            if ((await NodeFSP.readdir(path)).some((log) => log !== "HEAD")) return null;
+            path = NodePath.join(path, "HEAD");
+          } else if (!item.isFile()) return null;
+          else if (["HEAD", "gitdir", "commondir", "index", setupProofName].includes(name))
+            continue;
+          else if (
+            ![
+              "ORIG_HEAD",
+              "FETCH_HEAD",
+              "COMMIT_EDITMSG",
+              "AUTO_MERGE",
+              "REBASE_HEAD",
+              "MERGE_RR",
+            ].includes(name)
+          )
+            return null;
+          const info = await NodeFSP.lstat(path);
+          if (!info.isFile() || info.size > 4 * 1024 * 1024) return null;
+          if (name === "MERGE_RR") {
+            if (info.size !== 0) return null;
+            continue;
+          }
+          if (name === "AUTO_MERGE" || name === "REBASE_HEAD") {
+            const marker = await NodeFSP.readFile(path, "utf8");
+            const hash = marker.slice(0, -1);
+            if (!marker.endsWith("\n") || !gitObjectIdPattern.test(hash) || /^0+$/.test(hash))
+              return null;
+            if (name === "AUTO_MERGE") autoMergeTree = hash;
+            else tips.add(hash);
+            if (tips.size > 256) return null;
+            continue;
+          }
+          if (name === "COMMIT_EDITMSG") {
+            commitMessage = await NodeFSP.readFile(path);
+            continue;
+          }
+          for (const line of (await NodeFSP.readFile(path, "utf8"))
+            .split(/\r?\n/)
+            .filter(Boolean)) {
+            const hashes = name === "logs" ? line.split(" ", 2) : line.split("\t", 1);
+            if (name === "logs" && hashes.length !== 2) return null;
+            for (const hash of hashes) {
+              if (!gitObjectIdPattern.test(hash)) return null;
+              if (!/^0+$/.test(hash)) tips.add(hash);
+              if (tips.size > 256) return null;
+            }
+          }
+        }
+        return { admin, tips, commitMessage, autoMergeTree };
+      }
+      return null;
+    },
+    catch: removalIoError("inspect registration", target),
+  });
 
 export const gitFileIdentity = (file: string) =>
   Effect.tryPromise({
@@ -216,6 +307,7 @@ const verifyBackupPair = async (
   savedRoot: string,
   checkoutRelative: string,
   savedRelative: string,
+  copy: SavedCopy | undefined,
 ) => {
   if (NodePath.relative(await NodeFSP.realpath(savedRoot), savedRoot) !== "")
     throw new Error("Saved backup root changed during removal");
@@ -236,22 +328,7 @@ const verifyBackupPair = async (
   const backupParent = NodePath.dirname(backup);
   if (NodePath.relative(backupParent, await NodeFSP.realpath(backupParent)) !== "")
     throw new Error("Saved backup directory changed during removal");
-  const [original, copy] = await Promise.all([
-    NodeFSP.lstat(source, { bigint: true }),
-    NodeFSP.lstat(backup, { bigint: true }),
-  ]);
-  if (
-    !(
-      (original.isFile() && copy.isFile()) ||
-      (original.isSymbolicLink() && copy.isSymbolicLink())
-    ) ||
-    original.ino === 0n ||
-    original.ino !== copy.ino ||
-    original.dev !== copy.dev ||
-    original.nlink < 2n ||
-    copy.nlink < 2n
-  )
-    throw new Error(`Saved file backup link is missing or changed: ${checkoutRelative}`);
+  await verifySavedPair(source, backup, copy);
 };
 
 const collectSavedFiles = async (
@@ -259,6 +336,8 @@ const collectSavedFiles = async (
   checkoutRoot: string,
   stageRoot: string,
   signal: AbortSignal,
+  savedOnly: ReadonlySet<string>,
+  copies: ReadonlyMap<string, SavedCopy>,
 ): Promise<string[]> => {
   if (NodePath.relative(await NodeFSP.realpath(savedRoot), savedRoot) !== "")
     throw new Error("Saved backup root is not a canonical directory");
@@ -278,9 +357,11 @@ const collectSavedFiles = async (
       const relative = parent ? parent + "/" + name : name;
       const stat = await NodeFSP.lstat(target, { bigint: true });
       if (stat.isDirectory()) {
+        // A verified, expired cache has no source left to unlink.
+        if (savedOnly.has(relative)) continue;
         await visit(target, relative, depth + 1);
       } else if (stat.isFile() || stat.isSymbolicLink()) {
-        await verifyBackupPair(checkoutRoot, savedRoot, relative, relative);
+        await verifyBackupPair(checkoutRoot, savedRoot, relative, relative, copies.get(relative));
         saved.push(relative);
       } else {
         throw new Error(`Unsupported entry in saved backup: ${relative}`);
@@ -306,11 +387,12 @@ const entryIdentity = async (
   // Unlinking a child changes its parent's timestamps, but not its directory identity.
   const fileId = filesystemIdentity(stat.ino, stat.birthtimeNs, stat.mode);
   if (directory) return { directory, identity: fileId };
+  const identity = [fileId, stat.ctimeNs, stat.mtimeNs, stat.size].join("/");
   if (
     retainHardlinkIdentity === false ||
     (retainHardlinkIdentity === "capture" && stat.nlink === 1n)
   ) {
-    return { directory, identity: [fileId, stat.ctimeNs, stat.mtimeNs, stat.size].join("/") };
+    return { directory, identity, sharedInode: stat.nlink > 1n ? stat.ino : undefined };
   }
 
   // Other entries in the plan can alias this inode. Their removal changes its ctime and link count.
@@ -356,7 +438,11 @@ const entryIdentity = async (
   } else throw new Error("Unsupported hardlink in removal plan");
   if (stamp(await NodeFSP.lstat(target, { bigint: true })) !== stamp(stat))
     throw new Error("File changed during removal inspection");
-  return { directory, identity: `linked/${stable.join("/")}/${hash.digest("hex")}` };
+  return {
+    directory,
+    identity: `linked/${stable.join("/")}/${hash.digest("hex")}`,
+    original: identity,
+  };
 };
 
 const listRemovalEntries = async (
@@ -364,10 +450,11 @@ const listRemovalEntries = async (
   device: bigint,
   signal: AbortSignal,
   ignored: ReadonlySet<string>,
-  captureHardlinks: boolean,
+  captureHardlinks: "setup" | "checkout" | false,
   approved?: RemovalPlan,
 ): Promise<RemovalEntry[]> => {
   const entries: RemovalEntry[] = [];
+  const aliases = new Map<bigint, { index: number; identity: string }>();
   if ((await NodeFSP.lstat(root, { bigint: true })).dev !== device)
     throw new Error("Removal root is on a different filesystem");
   let count = 0;
@@ -382,12 +469,31 @@ const listRemovalEntries = async (
       const expected = approved && Object.getOwnPropertyDescriptor(approved, relative)?.value;
       const hardlink = approved
         ? typeof expected === "string" && expected.startsWith("linked/")
-        : captureHardlinks && "capture";
+        : captureHardlinks === "setup" && "capture";
       const info = await entryIdentity(target, device, hardlink, signal);
       if (approved && !matchesFilesystemIdentity(info.identity, expected))
         throw new Error(`Checkout entry changed during removal: ${relative}`);
       if (info.directory) await visit(target, relative, depth + 1);
-      entries.push({ relative, ...info });
+      let identity = info.identity;
+      // Only siblings removed by this walk can change each other's ctime. A single
+      // checkout name can have thousands of external links, including the backup.
+      if (!approved && captureHardlinks === "checkout" && info.sharedInode !== undefined) {
+        const first = aliases.get(info.sharedInode);
+        if (!first) aliases.set(info.sharedInode, { index: entries.length, identity });
+        else {
+          if (first.identity !== identity)
+            throw new Error("Alias changed during removal inspection");
+          const sibling = entries[first.index]!;
+          if (sibling.identity.startsWith("linked/")) identity = sibling.identity;
+          else {
+            const linked = await entryIdentity(target, device, true, signal);
+            if (linked.original !== identity) throw new Error("Alias changed before hashing");
+            identity = linked.identity;
+            entries[first.index] = { ...sibling, identity };
+          }
+        }
+      }
+      entries.push({ relative, directory: info.directory, identity });
     }
   };
   await visit(root, "", 1);
@@ -512,7 +618,14 @@ interface PrepareLinkedWorktreeRemovalInput<A, E, R, VE = never> {
   readonly force: boolean;
   readonly release?: Pick<
     ReleaseRequest,
-    "identity" | "head" | "branch" | "directoryIdentity" | "savedFiles" | "savedSetupExtras"
+    | "identity"
+    | "head"
+    | "branch"
+    | "directoryIdentity"
+    | "savedFiles"
+    | "savedCopiesV1"
+    | "savedSetupExtras"
+    | "savedSetupCaches"
   > & {
     readonly setupReceiptHash?: string;
   };
@@ -547,6 +660,17 @@ const prepareStandardLinkedWorktreeRemoval = Effect.fn(
       ...(cause === undefined ? {} : { cause }),
     });
   const notAWorktree = refuse(`'${worktreePath}' is not a working tree`);
+  const failedToDelete = (folders: ReadonlyArray<string>) => (cause: unknown) =>
+    folderHoldersOf(folders, cause).pipe(
+      Effect.flatMap((holders) =>
+        Effect.fail(
+          refuse(
+            `failed to delete '${worktreePath}'${holders.length > 0 ? `: ${formatFolderHolders(holders)}` : ""}`,
+            cause,
+          ),
+        ),
+      ),
+    );
   const windows = yield* HostProcess.isWindows;
   const legacyStage = windowsRemovalStage(worktreePath);
   let stage = legacyStage;
@@ -768,20 +892,18 @@ const prepareStandardLinkedWorktreeRemoval = Effect.fn(
   const inspectError = (cause: unknown) => refuse(`cannot inspect '${worktreePath}'`, cause);
   if (!windows || !input.release || input.force) {
     const contents = yield* fileSystem.readFileString(gitFile).pipe(Effect.mapError(inspectError));
-    const failedToDelete = (cause: unknown) => refuse(`failed to delete '${worktreePath}'`, cause);
+    const failedHere = Effect.catch(failedToDelete([worktreePath]));
     return Effect.gen(function* () {
       // A file held open can stop the delete partway, so `.git` goes last and a retry still
       // finds the worktree. Node's recursive `rm` reports the first error while sibling
       // deletes still run, so `.git` must not be among them.
-      for (const name of yield* fileSystem
-        .readDirectory(worktreePath)
-        .pipe(Effect.mapError(failedToDelete))) {
+      for (const name of yield* fileSystem.readDirectory(worktreePath).pipe(failedHere)) {
         if (name === ".git") continue;
         yield* fileSystem
           .remove(path.join(worktreePath, name), { recursive: true })
-          .pipe(Effect.mapError(failedToDelete));
+          .pipe(failedHere);
       }
-      yield* fileSystem.remove(gitFile).pipe(Effect.mapError(failedToDelete));
+      yield* fileSystem.remove(gitFile).pipe(failedHere);
       yield* fileSystem.remove(worktreePath, { recursive: true }).pipe(
         Effect.tapError(() =>
           Effect.gen(function* () {
@@ -795,7 +917,7 @@ const prepareStandardLinkedWorktreeRemoval = Effect.fn(
             ),
           ),
         ),
-        Effect.mapError(failedToDelete),
+        failedHere,
       );
       // The folder is gone, so Git only drops the worktree's metadata. The caller's `cwd` may
       // have been inside it; the common Git directory survives, and is named explicitly
@@ -839,19 +961,14 @@ const prepareStandardLinkedWorktreeRemoval = Effect.fn(
       Effect.mapError((error) => (error._tag === "GitCommandError" ? error : inspectError(error))),
     );
   const savedRoot = approved.savedFiles;
+  const copies = new Map<string, SavedCopy>();
+  for (const copy of approved.savedCopiesV1 ?? [])
+    for (const name of copy.names) copies.set(name, copy);
   const plan = resuming
     ? yield* inspect(() =>
         readRemovalPlan(planFile, approved.identity, setupReceiptHash, savedRoot !== undefined),
       )
     : undefined;
-  const savedList = resuming
-    ? plan?.saved
-    : savedRoot !== undefined
-      ? yield* inspect((signal) => collectSavedFiles(savedRoot, worktreePath, stage, signal))
-      : undefined;
-  const savedMap = new Map<string, string>(
-    (savedList ?? []).map((relative) => [windows ? relative.toLowerCase() : relative, relative]),
-  );
   const root = yield* checkoutDirectoryIdentity(checkout).pipe(Effect.mapError(inspectError));
   const device = yield* inspect(async () => (await NodeFSP.lstat(checkout, { bigint: true })).dev);
   if (
@@ -866,9 +983,45 @@ const prepareStandardLinkedWorktreeRemoval = Effect.fn(
       device,
       signal,
       checkoutIgnored,
-      setupReceiptHash !== undefined,
+      setupReceiptHash !== undefined ? "setup" : savedRoot !== undefined && "checkout",
       plan?.checkout,
     ),
+  );
+  // Use the original inventory on resume. A partially removed install is not
+  // evidence that idle cleanup had removed it before the release started.
+  const caches = approved.savedSetupCaches;
+  const savedOnly = new Set<string>();
+  if (setupReceiptHash && savedRoot && approved.savedSetupExtras && caches) {
+    const installed = plan
+      ? Object.hasOwn(plan.checkout, "node_modules")
+      : entries.some((entry) => entry.relative === "node_modules");
+    if (!installed) {
+      const verified = yield* inspect(async (signal) => {
+        const proof = await readSetupProof(adminDir, await NodeFSP.realpath(input.cwd), checkout);
+        if (!proof || proof.inPlace) return false;
+        const modules = new Set(Object.keys(proof.modules).map((name) => name.toLowerCase()));
+        const isModule = (name: string) => modules.has(name.toLowerCase());
+        if (
+          plan
+            ? Object.keys(plan.checkout).some(isModule)
+            : entries.some(({ relative }) => isModule(relative))
+        )
+          return false;
+        return matchesSavedCaches(savedRoot, proof, caches, signal);
+      });
+      if (!verified) return yield* changed;
+      for (const name of caches.roots) savedOnly.add(name);
+    }
+  }
+  const savedList = resuming
+    ? plan?.saved
+    : savedRoot !== undefined
+      ? yield* inspect((signal) =>
+          collectSavedFiles(savedRoot, worktreePath, stage, signal, savedOnly, copies),
+        )
+      : undefined;
+  const savedMap = new Map<string, string>(
+    (savedList ?? []).map((relative) => [windows ? relative.toLowerCase() : relative, relative]),
   );
   const admin = setupReceiptHash
     ? (plan?.admin ??
@@ -930,6 +1083,20 @@ const prepareStandardLinkedWorktreeRemoval = Effect.fn(
       return yield* changed;
     if (input.verifyReleaseHistory) yield* input.verifyReleaseHistory;
     yield* verifyAdmin;
+    if (savedRoot && approved.savedCopiesV1) {
+      const live = new Set(entries.map((entry) => entry.relative));
+      yield* inspect((signal) =>
+        verifyCopies(
+          stage,
+          savedRoot,
+          approved.savedCopiesV1!,
+          signal,
+          (name) =>
+            live.has(name) ||
+            (!plan && ![...savedOnly].some((root) => name.startsWith(root + "/"))),
+        ),
+      );
+    }
     if (setupReceiptHash && admin) {
       // Recheck metadata whose contents are outside Node's timestamps and primary data stream.
       if (windowsSetupHost)
@@ -993,7 +1160,14 @@ const prepareStandardLinkedWorktreeRemoval = Effect.fn(
             : undefined;
         if (savedRoot !== undefined && savedRelative !== undefined) {
           yield* Effect.tryPromise({
-            try: () => verifyBackupPair(stage, savedRoot, entry.relative, savedRelative),
+            try: () =>
+              verifyBackupPair(
+                stage,
+                savedRoot,
+                entry.relative,
+                savedRelative,
+                copies.get(savedRelative),
+              ),
             catch: () => changed,
           });
         }
@@ -1087,7 +1261,7 @@ const prepareStandardLinkedWorktreeRemoval = Effect.fn(
     )
       return yield* changed;
     return result;
-  }).pipe(Effect.mapError((cause) => refuse(`failed to delete '${worktreePath}'`, cause)));
+  }).pipe(Effect.catch(failedToDelete([worktreePath, stage])));
 });
 
 /**

@@ -8,6 +8,7 @@ import { assert, it } from "@effect/vitest";
 import { AuthSessionId, ProjectId, RunId, ThreadId } from "@t3tools/contracts/baseSchemas";
 import { GitCommandError } from "@t3tools/contracts/git";
 import * as HostProcess from "@t3tools/shared/HostProcess";
+import { isWindowsHost } from "@t3tools/shared/testing/hostPlatform";
 import * as NetService from "@t3tools/shared/Net";
 import * as ConfigProvider from "effect/ConfigProvider";
 import * as DateTime from "effect/DateTime";
@@ -431,6 +432,22 @@ it.live("release-worktree queues an ordinary request when --save-ignored is omit
   }).pipe(Effect.provide(releaseCliLayer), Effect.scoped),
 );
 
+it.live("release-worktree explains the linked result check and keeps the receipt last", () =>
+  Effect.gen(function* () {
+    const { checkout, db, bind, release, request } = yield* releaseCliFixture;
+    bind("owner", checkout);
+    db.prepare(`UPDATE orchestration_v2_projection_threads
+      SET payload_json=json_set(payload_json,'$.delegatedFrom',json(?)) WHERE thread_id='owner'`).run(
+      JSON.stringify({ environmentId: "laptop", threadId: "parent" }),
+    );
+    yield* release("owner", checkout);
+    const lines = yield* TestConsole.logLines;
+    assert.match(String(lines.at(-2)), /peer.*confirm.*result/);
+    assert.match(String(lines.at(-1)), /^Queued worktree release in /);
+    assert.strictEqual((yield* request).runId, "owner-run");
+  }).pipe(Effect.provide(Layer.mergeAll(releaseCliLayer, TestConsole.layer)), Effect.scoped),
+);
+
 it.live("release-worktree binds every owner across aliased checkout parents", () =>
   Effect.gen(function* () {
     const fs = yield* FileSystem.FileSystem;
@@ -475,6 +492,55 @@ it.live("release-worktree binds every owner across aliased checkout parents", ()
     yield* issue("root", ownerCheckout);
     assert.isUndefined((yield* request).family);
   }).pipe(Effect.provide(releaseCliLayer), Effect.scoped),
+);
+
+it.live.skipIf(isWindowsHost)(
+  "release-worktree prints a metadata refusal that names its fix without the umask hint",
+  () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const { temp, checkout, bind, release } = yield* releaseCliFixture;
+      bind("owner", checkout);
+      yield* fs.link(path.join(checkout, "README.md"), path.join(temp, "other name"));
+
+      const refusal = yield* Effect.flip(release("owner", checkout));
+
+      assert.deepStrictEqual(
+        { tag: refusal._tag, message: refusal.message },
+        {
+          tag: "ThreadUsageError",
+          message:
+            'Cannot preserve tracked POSIX metadata. unverified hard links at "README.md". Another name links to the same data: replace it with its own copy (cp -p it to a new name, then move the copy over it). If find -samefile shows that name is an ignored file in the checkout, release with --save-ignored.',
+        },
+      );
+    }).pipe(Effect.provide(releaseCliLayer), Effect.scoped),
+);
+
+it.live.skipIf(isWindowsHost)(
+  "release-worktree adds the umask and an inspection hint to a refusal without a named fix",
+  () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const { checkout, bind, release } = yield* releaseCliFixture;
+      bind("owner", checkout);
+      const readme = path.join(checkout, "README.md");
+      yield* fs.writeFileString(readme, "# staged\n");
+      yield* git(checkout, ["add", "README.md"]);
+      yield* fs.chmod(readme, 0o600);
+      const umask = process.umask().toString(8).padStart(4, "0");
+
+      const refusal = yield* Effect.flip(release("owner", checkout));
+
+      assert.deepStrictEqual(
+        { tag: refusal._tag, message: refusal.message },
+        {
+          tag: "ThreadUsageError",
+          message: `Cannot preserve tracked POSIX metadata. Cannot verify the index against HEAD. Check for staged changes. (umask ${umask}). Inspect the checkout and retry release-worktree.`,
+        },
+      );
+    }).pipe(Effect.provide(releaseCliLayer), Effect.scoped),
 );
 
 /** Answers each tool call with the next scripted response for that tool. */
@@ -785,6 +851,25 @@ const timelineTools = (types: ReadonlyArray<string>) => {
 
 const tail = (tools: number) => [...Array<string>(tools).fill("tool_call"), "assistant_message"];
 
+it.effect("a status-only read keeps the exact peer receipt without loading history", () =>
+  Effect.gen(function* () {
+    let calls = 0;
+    const delivery = { runId: "first", confirmed: true };
+    const call = (() => {
+      calls++;
+      return Effect.succeed({
+        thread: { itemCount: 500, latestRunId: "first", delegateResultDelivery: delivery },
+        items: [],
+        hasMore: false,
+      });
+    }) as ThreadTools["call"];
+    const { thread, messages } = yield* readLatestMessages({ call }, threadId, 0);
+    assert.deepEqual(thread.delegateResultDelivery, delivery);
+    assert.deepEqual(messages, []);
+    assert.equal(calls, 1);
+  }),
+);
+
 it.effect("show retains pull request metadata when reading a later message window", () =>
   Effect.gen(function* () {
     const link = {
@@ -803,7 +888,9 @@ it.effect("show retains pull request metadata when reading a later message windo
       return Effect.succeed({
         thread: {
           itemCount: 200,
-          status: first ? "running" : "completed",
+          latestRunId: first ? "prior" : "later",
+          ...(first ? { delegateResultDelivery: { runId: "prior", confirmed: true } } : {}),
+          status: first ? "completed" : "running",
           pullRequestCount: 1,
           ...(first ? { pullRequests: [link], openPullRequestCount: 1 } : {}),
         },
@@ -813,7 +900,8 @@ it.effect("show retains pull request metadata when reading a later message windo
       });
     }) as ThreadTools["call"];
     const { thread } = yield* readLatestMessages({ call }, threadId, 1);
-    assert.strictEqual(thread.status, "completed");
+    assert.strictEqual(thread.status, "running");
+    assert.isUndefined(thread.delegateResultDelivery);
     assert.deepStrictEqual(thread.pullRequests, [link]);
     assert.strictEqual(thread.openPullRequestCount, 1);
   }),

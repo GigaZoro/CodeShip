@@ -3,53 +3,13 @@ const { test } = require("node:test");
 const fs = require("node:fs");
 const path = require("node:path");
 
-const {
-  LEASE_REF,
-  LEASE_TTL_MS,
-  macAwakeMs,
-  land,
-  main,
-  testing: { acquire, release, tryAcquire },
-} = require("./landing-turn.cjs");
+const { FAILING_MS, LEASE_REF, LEASE_TTL_MS } = require("./landing-turn.cjs");
+const { acquire, land, main, release, tryAcquire } = require("./landing-turn.api.testkit.cjs");
 const { QUEUE_STALE_MS } = require("./lease-queue.cjs");
 const { QUEUE_PREFIX, ZERO } = require("./landing-turn.env.testkit.cjs");
 const { setup } = require("./landing-turn.repo.testkit.cjs");
 const { loseNextAnswer } = require("./landing-turn.records.testkit.cjs");
 const { running } = require("./landing-turn.signals.testkit.cjs");
-
-test("a Mac's awake clock is read again when the Mac slept through a read, and a reader that fails again throws", () => {
-  const timedOut = {
-    status: null,
-    stdout: "",
-    stderr: "",
-    error: Object.assign(new Error("spawnSync /usr/bin/osascript ETIMEDOUT"), {
-      code: "ETIMEDOUT",
-    }),
-  };
-  const reads =
-    (...results) =>
-    () =>
-      results.shift() ?? assert.fail("read the clock once more than expected");
-  assert.equal(
-    macAwakeMs(reads(timedOut, { status: 0, stdout: "153885715\n", stderr: "" })),
-    153885715,
-  );
-  // A child can still print and exit 0 when the timeout kills it: the timeout decides.
-  const killedLate = { ...timedOut, status: 0, stdout: "153885715\n" };
-  assert.throws(() => macAwakeMs(reads(timedOut, killedLate)), /systemUptime failed: .*ETIMEDOUT/);
-  assert.throws(
-    () => macAwakeMs(reads({ status: 1, stdout: "", stderr: "execution error: -2700" })),
-    /systemUptime failed: execution error: -2700/,
-  );
-  assert.throws(
-    () => macAwakeMs(reads({ status: 1, signal: null, stdout: "", stderr: "" })),
-    /systemUptime failed: exit status 1$/,
-  );
-  assert.throws(
-    () => macAwakeMs(reads({ status: null, signal: "SIGKILL", stdout: "", stderr: "" })),
-    /systemUptime failed: signal SIGKILL$/,
-  );
-});
 
 test("a waiting lander that cannot fetch the holder's lease leaves it in place", () => {
   const { root, origin, git, clone } = setup();
@@ -142,7 +102,6 @@ test("a landing reports an unconfirmed lease release without throwing from final
     const failedCheck = await land({
       cwd: lander,
       remote: origin,
-      failingMs: 0,
       every: () => () => {},
       check: () => {
         checks += 1;
@@ -165,15 +124,27 @@ test("a landing reports an unconfirmed lease release without throwing from final
     // Clear the lease directly on the bare remote before exercising the CLI land and push paths.
     git(origin, "update-ref", "-d", LEASE_REF);
 
-    // When main already holds the commit while fallback release fails, CLI land prints the landed commit and exits 1.
+    // When main takes the commit while the landing runs, as an earlier lander's late push does, and the fallback
+    // release fails, CLI land prints the landed commit and exits 1.
     const cliLander = clone("cli-lander");
+    commit(cliLander, "cli.txt");
     const head = git(cliLander, "rev-parse", "HEAD");
+    const latePush = clone("late-push");
+    git(latePush, "fetch", "-q", cliLander, head);
     const reports = [];
     t.mock.method(console, "log", (line) => reports.push(line));
-    const landExitCode = await main(["land"], { cwd: cliLander, failingMs: 0, check: () => true });
+    const landExitCode = await main(["land"], {
+      cwd: cliLander,
+      check: () => (git(latePush, "push", "-q", "origin", `${head}:main`), true),
+    });
     assert.equal(landExitCode, 1);
     assert.deepEqual(reports, [
-      JSON.stringify({ status: "landed", commit: head, releaseConfirmed: false }),
+      JSON.stringify({
+        status: "landed",
+        commit: head,
+        alreadyOnMain: true,
+        releaseConfirmed: false,
+      }),
     ]);
     assert.ok(git(origin, "rev-parse", LEASE_REF));
 
@@ -183,7 +154,7 @@ test("a landing reports an unconfirmed lease release without throwing from final
 
     // When main already holds the commit while fallback release fails, CLI push prints the landed commit and exits 1.
     const pusher = clone("pusher");
-    const pushExitCode = await main(["push", head], { cwd: pusher, failingMs: 0 });
+    const pushExitCode = await main(["push", head], { cwd: pusher });
     assert.equal(pushExitCode, 1);
     assert.deepEqual(reports, [
       JSON.stringify({ status: "landed", commit: head, releaseConfirmed: false }),
@@ -198,13 +169,15 @@ test("a take whose push fails or times out is the lander's when origin took it, 
   const { root, origin, git, clone } = setup();
   try {
     const lander = clone("lander");
-    const { marker } = loseNextAnswer(lander, origin, git);
+    const { marker, cuts, uninstall } = loseNextAnswer(lander, origin, git);
 
     const turn = acquire({ cwd: lander, remote: "origin", maxWaitMs: 0 });
     assert.deepEqual(
       [fs.existsSync(marker), git(origin, "rev-parse", "landing-lease/main")],
       [false, turn],
     );
+    assert.equal(cuts().length, 1);
+    uninstall();
     // The lease is its wait's by the run id that wait made: another wait that names the same id does not get it.
     const { run_id: runId } = JSON.parse(
       git(origin, "show", "-s", "--format=%B", turn).split("\n")[0],
@@ -225,6 +198,7 @@ test("a take whose push fails or times out is the lander's when origin took it, 
           cwd: lander,
           remote: "origin",
           awakeClock: () => 0,
+          failingMs: FAILING_MS,
           sleep: () => {
             assert.ok(++retries <= 2, "continued retrying after the push URL was restored");
             if (retries === 2) git(lander, "config", "--unset", "remote.origin.pushurl");
@@ -281,11 +255,12 @@ test("a take that reached origin but lost its answer is the lander's although an
   try {
     const lander = clone("lander");
     const other = clone("other");
-    const { reconnect } = loseNextAnswer(lander, origin, git, true);
+    const { cuts, uninstall } = loseNextAnswer(lander, origin, git, true);
     const epoch = Date.parse("2026-01-01T00:00:00Z");
     const pauses = [
       () => {
-        reconnect();
+        assert.equal(cuts().length, 1);
+        uninstall();
         // An entry older than the lander's own joins while the lander cannot tell whether its take applied.
         const sha = entryCommit(other, "other", epoch - 1000);
         git(other, "push", "-q", "origin", `${sha}:${QUEUE_PREFIX}other.1`);
@@ -299,6 +274,7 @@ test("a take that reached origin but lost its answer is the lander's although an
       awakeClock: () => time,
       now: () => epoch,
       maxWaitMs: 2,
+      failingMs: FAILING_MS,
       sleep: () => {
         time += 1;
         const pause = pauses.shift();
@@ -322,14 +298,15 @@ test("a take whose answer was lost goes back through the queue when its lease ex
   try {
     const lander = clone("lander");
     const other = clone("other");
-    const { reconnect } = loseNextAnswer(lander, origin, git, true);
+    const { cuts, uninstall } = loseNextAnswer(lander, origin, git, true);
     const epoch = Date.parse("2026-01-01T00:00:00Z");
     let wall = epoch;
     let time = 0;
     let lost;
     const pauses = [
       () => {
-        reconnect();
+        assert.equal(cuts().length, 1);
+        uninstall();
         lost = git(origin, "rev-parse", LEASE_REF);
         // The lease runs out before the lander can tell its take applied, and an older entry joins meanwhile.
         wall = epoch + LEASE_TTL_MS;
@@ -349,6 +326,7 @@ test("a take whose answer was lost goes back through the queue when its lease ex
       clock: () => time,
       awakeClock: () => time,
       now: () => wall,
+      failingMs: FAILING_MS,
       sleep: () => {
         const pause = pauses.shift();
         assert.ok(pause, "waited after the older entry went stale");
@@ -371,7 +349,7 @@ test("a take whose lost answer is confirmed only after its lease expired goes ba
   try {
     const lander = clone("lander");
     const other = clone("other");
-    const { marker } = loseNextAnswer(lander, origin, git);
+    const { marker, cuts, uninstall } = loseNextAnswer(lander, origin, git);
     const epoch = Date.parse("2026-01-01T00:00:00Z");
     const expired = epoch + LEASE_TTL_MS + 1000;
     let time = 0;
@@ -409,6 +387,8 @@ test("a take whose lost answer is confirmed only after its lease expired goes ba
     assert.equal(git(origin, "rev-parse", LEASE_REF), turn);
     const holder = JSON.parse(git(origin, "show", "-s", "--format=%B", turn).split("\n")[0]);
     assert.equal(Date.parse(holder.expires_at), expired + LEASE_TTL_MS);
+    assert.equal(cuts().length, 1);
+    uninstall();
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }

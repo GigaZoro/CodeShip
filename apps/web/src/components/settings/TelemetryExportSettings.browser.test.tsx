@@ -131,7 +131,9 @@ describe("TelemetryExportSettings", () => {
     });
     expect(screen.container.querySelector<HTMLInputElement>("#otlpTracesUrl")!.value).toBe("");
 
-    await userEvent.click(screen.getByRole("button", { name: "Test" }).first());
+    await expect.element(screen.getByRole("button", { name: "Test metrics" })).toBeVisible();
+    await expect.element(screen.getByRole("button", { name: "Test logs" })).toBeVisible();
+    await userEvent.click(screen.getByRole("button", { name: "Test traces" }));
 
     expect(checkOtlpEndpoint).toHaveBeenCalledTimes(2);
     expect(checkOtlpEndpoint).toHaveBeenLastCalledWith({
@@ -154,7 +156,7 @@ describe("TelemetryExportSettings", () => {
     await using screen = await render(<TelemetryExportSettings />);
 
     const traces = screen.getByLabelText("Traces endpoint");
-    const testTraces = screen.getByRole("button", { name: "Test" }).first();
+    const testTraces = screen.getByRole("button", { name: "Test traces" });
     await userEvent.fill(traces, "http://first/v1/traces");
     await userEvent.click(testTraces);
     await expect.element(testTraces).toBeDisabled();

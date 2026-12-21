@@ -22,7 +22,7 @@ import * as HttpClientError from "effect/http/HttpClientError";
 import * as HttpClientRequest from "effect/http/HttpClientRequest";
 import type * as HttpClientResponse from "effect/http/HttpClientResponse";
 
-import { unknownArguments } from "../mcp/advertisedJsonSchema.ts";
+import { unknownArgumentDetails } from "../mcp/advertisedJsonSchema.ts";
 import * as McpInvocationContext from "../mcp/McpInvocationContext.ts";
 import {
   classifyPeerFailure,
@@ -56,9 +56,9 @@ export const READ_ONLY_PEER_LIMITS: PeerCallLimits = {
 export const PEER_READ_TIMEOUT = Duration.seconds(20);
 
 /**
- * A peer's `/mcp` holds a wait open for its whole timeout without sending
- * anything, and T3 Connect's edge drops a request idle for about 100 s, so a
- * forwarded wait goes out in pieces no longer than this.
+ * A peer whose version sends no progress holds a wait open for its whole
+ * timeout without sending anything, and T3 Connect's edge drops a request idle
+ * for about 100 s, so a forwarded wait goes out in pieces no longer than this.
  */
 export const FORWARDED_WAIT_CHUNK_MS = 50_000;
 /**
@@ -71,6 +71,8 @@ const PEER_REQUEST_DEADLINE = Duration.millis(FORWARDED_WAIT_CHUNK_MS + PEER_REQ
 const CLOSE_SESSIONS_TIMEOUT = Duration.seconds(2);
 
 interface PeerRequestOptions {
+  /** Digest of a delegate's reply, sent on the launching parent's authenticated status read. */
+  readonly delegateReceipt?: string;
   /** Tool-specific budget when the receiving handler can legitimately outlast the default. */
   readonly deadline?: Duration.Duration | undefined;
   /** The most the tool's result may take as JSON; a larger answer is refused, never read whole. */
@@ -93,8 +95,8 @@ interface PeerCallInput<S extends Schema.Decoder<unknown>> extends PeerRequestOp
   readonly sender?: OrchestrationV2LinkedSender;
   /**
    * Top-level arguments a peer may lack because its version already does what they ask; a peer
-   * that lacks one is called without it. Any other argument its tool's schema lacks refuses the
-   * call here, naming the peer's version.
+   * that lacks one is called without it. Any other argument its tool's schema lacks, and any
+   * nested one, refuses the call here, naming the peer's version.
    */
   readonly ignorableArguments?: ReadonlyArray<string>;
 }
@@ -387,6 +389,8 @@ const make = Effect.gen(function* () {
   // One MCP session per peer and address, reused across calls. The peer keeps
   // sessions in memory, so a restart there answers 404 and we start a new one.
   const sessions = yield* Ref.make<ReadonlyMap<string, string>>(new Map());
+  // The peer sends progress while a call runs, so a long one keeps T3 Connect's edge from dropping it.
+  let lastProgressToken = 0;
   // Each peer's tool input schemas, as listed in one session of one version.
   const inputSchemas = yield* Ref.make<
     ReadonlyMap<
@@ -629,6 +633,9 @@ const make = Effect.gen(function* () {
         body,
         {
           ...peer.callHeaders,
+          ...(options?.delegateReceipt === undefined
+            ? {}
+            : { [McpInvocationContext.DELEGATE_RECEIPT_HEADER]: options.delegateReceipt }),
           "mcp-session-id": sessionId,
           "mcp-protocol-version": PROTOCOL_VERSION,
         },
@@ -749,12 +756,20 @@ const make = Effect.gen(function* () {
     const ignorable = new Set(input.ignorableArguments);
     const fitTo = (schemas: ReadonlyMap<string, unknown>) => {
       const lacked = schemas.has(input.tool)
-        ? unknownArguments(schemas.get(input.tool), input.arguments)
+        ? unknownArgumentDetails(schemas.get(input.tool), input.arguments)
         : [];
+      // Only a whole top-level argument can be left out: a nested one would reach the peer.
+      const leftOut = new Set(
+        lacked.flatMap((entry) =>
+          entry.parentPath === "" && ignorable.has(entry.key) ? [entry.key] : [],
+        ),
+      );
       return {
-        unknown: lacked.filter((key) => !ignorable.has(key)),
+        unknown: lacked.flatMap((entry) =>
+          entry.parentPath === "" && leftOut.has(entry.key) ? [] : [entry.path],
+        ),
         toolArguments: Object.fromEntries(
-          Object.entries(input.arguments).filter(([key]) => !lacked.includes(key)),
+          Object.entries(input.arguments).filter(([key]) => !leftOut.has(key)),
         ),
       };
     };
@@ -831,7 +846,11 @@ const make = Effect.gen(function* () {
           jsonrpc: "2.0",
           id: JSON_RPC_REQUEST_ID,
           method: "tools/call",
-          params: { name: input.tool, arguments: toolArguments },
+          params: {
+            name: input.tool,
+            arguments: toolArguments,
+            _meta: { progressToken: ++lastProgressToken },
+          },
         },
       })),
       "unknown",

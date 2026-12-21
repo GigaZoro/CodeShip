@@ -1,5 +1,6 @@
 import type { EnvironmentThreadShell } from "@t3tools/client-runtime/state/shell";
-import type { EnvironmentId } from "@t3tools/contracts";
+import { type EnvironmentId, ProviderInstanceId } from "@t3tools/contracts";
+import type { ServerProviderApiCredit } from "@t3tools/contracts/provider";
 import {
   CHATGPT_USAGE_LIMIT_CODE,
   CHATGPT_WORKSPACE_USAGE_LIMIT_CODE,
@@ -8,7 +9,7 @@ import * as Clipboard from "expo-clipboard";
 import type { ReactNode } from "react";
 import { act } from "react";
 import { createRoot } from "react-dom/client";
-import { describe, expect, it, vi } from "vite-plus/test";
+import { beforeEach, describe, expect, it, vi } from "vite-plus/test";
 
 type ButtonProps = { label: string; disabled?: boolean; onPress: () => void };
 
@@ -36,9 +37,15 @@ vi.mock("../../components/ui/Button", () => ({
 vi.mock("../../state/threads", () => ({ threadEnvironment: { updateMetadata: {} } }));
 vi.mock("../../state/use-atom-command", () => ({ useAtomCommand: () => vi.fn() }));
 vi.mock("@react-navigation/native", () => ({ useNavigation: () => ({}) }));
-vi.mock("../usage/RetryAccountButton", () => ({
-  RetryAccountButton: () => <button type="button">Try again</button>,
-}));
+vi.mock("../../state/server", async () => {
+  const { Atom } = await import("effect/reactivity");
+  return {
+    serverEnvironment: {
+      retryUsageLimit: { permissionAtom: () => Atom.make(true) },
+      checkApiCredit: { permissionAtom: (id: EnvironmentId) => Atom.make(id === "credit-enabled") },
+    },
+  };
+});
 const openSettings = vi.hoisted(() => vi.fn());
 vi.mock("../settings/settings-navigation", () => ({ openSettings }));
 
@@ -62,6 +69,62 @@ function failedThread(
 }
 
 describe("UsageLimitRecoveryCard", () => {
+  beforeEach(() => {
+    vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+    return () => {
+      vi.unstubAllGlobals();
+    };
+  });
+
+  it.each([
+    ["credit-enabled", true, null],
+    ["plan-only", false, null],
+    ["credit-enabled", false, "Check API credit"],
+  ] as const)(
+    "gates the Claude credit action on %s with charge stop %s",
+    (environmentId, charged, label) => {
+      using _timers = { [Symbol.dispose]: () => vi.useRealTimers() };
+      vi.useFakeTimers({ now: Date.parse("2026-11-15T00:00:00Z") });
+      const container = document.createElement("div");
+      const root = createRoot(container);
+      using _root = { [Symbol.dispose]: () => act(() => root.unmount()) };
+      const thread = failedThread(null, "api_credit_exhausted");
+      const instanceId = ProviderInstanceId.make("claude_test");
+      const stopped = {
+        ...thread,
+        runtime: { ...thread.runtime!, providerInstanceId: instanceId },
+      };
+      const credit: ServerProviderApiCredit = {
+        linkedPlanInstanceId: instanceId,
+        grantUsd: 10,
+        cycleStart: "2026-11-01T00:00:00Z",
+        cycleEnd: "2026-12-01T00:00:00Z",
+        checkedAt: "2026-11-15T00:00:00Z",
+        meteringStartedAt: "2026-11-01T00:00:00Z",
+        balanceState: "exhausted",
+        spendUsd: 0,
+        estimatedRemainingUsd: null,
+        spendSource: "metered",
+        unpricedUsage: false,
+        billingConfirmedUntil: "2026-12-01T00:00:00Z",
+        ...(charged ? { chargeStopped: true } : {}),
+      };
+      act(() =>
+        root.render(
+          <UsageLimitRecoveryCard
+            thread={stopped}
+            environmentId={environmentId as EnvironmentId}
+            credit={credit}
+          />,
+        ),
+      );
+      if (charged) expect(container.textContent).toContain("Usage → API credits");
+      expect([...container.querySelectorAll("button")].map((button) => button.textContent)).toEqual(
+        label === null ? [] : [label],
+      );
+    },
+  );
+
   // Older servers report ChatGPT sharing limits as provider errors and may store a reset.
   it.each([
     [CHATGPT_USAGE_LIMIT_CODE, "usage_limit", null, ["Manage usage"]],

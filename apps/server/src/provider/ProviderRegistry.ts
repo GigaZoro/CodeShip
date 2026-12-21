@@ -21,6 +21,7 @@ import * as DateTime from "effect/DateTime";
 import * as Duration from "effect/Duration";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
+import { autoProbeFailureReason, recoverAutoProbe } from "./autoProbe.ts";
 import * as Equal from "effect/Equal";
 import * as Exit from "effect/Exit";
 import * as Fiber from "effect/Fiber";
@@ -72,13 +73,24 @@ import type { ProviderSnapshotSource } from "./builtInProviderCatalog.ts";
 
 export type ProviderMaintenanceActionKind = "update";
 
+/** A fresh account check that did not finish says nothing about the account, so a retry can pass. */
+export class AutoStartAccountUnanswered extends Schema.TaggedError<AutoStartAccountUnanswered>()(
+  "AutoStartAccountUnanswered",
+  { detail: Schema.optional(Schema.String) },
+) {
+  override get message(): string {
+    return `Auto could not verify the active provider account: ${this.detail ?? "its account check did not finish."}`;
+  }
+}
+
 export class ProviderRegistry extends Context.Service<
   ProviderRegistry,
   {
     readonly getProviders: Effect.Effect<ReadonlyArray<ServerProvider>>;
+    /** Null when the check found no ready account. */
     readonly observeAutoStartAccount?: (
       id: ProviderInstanceId,
-    ) => Effect.Effect<ServerProvider | null>;
+    ) => Effect.Effect<ServerProvider | null, AutoStartAccountUnanswered>;
     /** Undefined keeps the machine catalog; null means no current observation of this workspace. */
     readonly autoWorkspaceModels?: (input: {
       readonly provider: ServerProvider;
@@ -213,6 +225,9 @@ const hasModelCapabilities = (model: ServerProvider["models"][number]): boolean 
   (model.capabilities?.optionDescriptors?.length ?? 0) > 0;
 
 const MAX_WORKSPACE_SNAPSHOTS_PER_PROVIDER = 16;
+// The selected account's check is a full snapshot refresh, which can queue behind another refresh
+// and run well past 10 seconds on a loaded machine; a timeout fails the turn instead of waiting.
+const AUTO_START_ACCOUNT_TIMEOUT = "60 seconds";
 
 function dropProviderWorkspaceSnapshot(provider: ServerProvider, cwd: string): ServerProvider {
   return provider.workspaceSnapshots?.some((snapshot) => snapshot.cwd === cwd)
@@ -600,6 +615,30 @@ export const layer = Layer.effect(
     const path = yield* Path.Path;
     const apiCredit = yield* Effect.serviceOption(ApiCreditBalance.ApiCreditBalance);
     const settingsService = yield* ServerSettings.ServerSettingsService;
+    const withCredit = Effect.fn("ProviderRegistry.withCredit")(function* (
+      provider: ServerProvider,
+      config: ClaudeSettings,
+      enabled: boolean,
+      meter: ApiCreditBalance.ApiCreditBalance["Service"],
+    ) {
+      const credit = yield* meter.snapshot(provider.instanceId);
+      if (!credit) return provider;
+      const confirmed =
+        !credit.unattested &&
+        !credit.chargeStopped &&
+        (typeof config.apiKey === "string"
+          ? yield* meter.billingConfirmed(provider.instanceId, config.apiKey)
+          : yield* (
+              (yield* instanceRegistry.getInstance(provider.instanceId))
+                ?.apiCreditBillingConfirmed ?? Effect.succeed(false)
+            ));
+      if (confirmed) return { ...provider, payPerUse: { ...credit, enabled } };
+      const { billingConfirmedUntil: _expired, ...unconfirmed } = credit;
+      return {
+        ...provider,
+        payPerUse: { ...unconfirmed, enabled: false, unattested: true as const },
+      };
+    });
     const withBilling = Effect.fn("ProviderRegistry.withBilling")(function* (
       providers: ReadonlyArray<ServerProvider>,
     ) {
@@ -609,10 +648,16 @@ export const layer = Layer.effect(
       return yield* Effect.forEach(providers, (provider) =>
         Effect.gen(function* () {
           if (provider.driver !== "claudeAgent") return provider;
-          if (provider.availability === "unavailable") {
+          const fallback = Effect.gen(function* () {
             const { payPerUse: _payPerUse, ...withoutCredit } = provider;
-            return withoutCredit;
-          }
+            const prior = Option.isSome(apiCredit)
+              ? yield* apiCredit.value.snapshot(provider.instanceId)
+              : undefined;
+            return prior?.chargeStopped
+              ? { ...withoutCredit, payPerUse: { ...prior, enabled: false } }
+              : withoutCredit;
+          });
+          if (provider.availability === "unavailable") return yield* fallback;
           const config = Option.isSome(settings)
             ? decodeClaudeSettings(
                 settings.value.providerInstances[provider.instanceId]?.config ?? {},
@@ -620,18 +665,12 @@ export const layer = Layer.effect(
             : Option.none();
           const isLegacyPayPerUse = provider.billingKind === "payPerUse";
           if (!isLegacyPayPerUse) {
-            if (Option.isNone(config)) {
-              const { payPerUse: _payPerUse, ...withoutCredit } = provider;
-              return withoutCredit;
-            }
+            if (Option.isNone(config)) return yield* fallback;
             const value = config.value;
             const hasKey = hasConfiguredKey(value.apiKey);
             const hasGrant = value.apiCreditGrantUsd > 0;
             const hasCycleEnd = value.apiCreditCycleEnd.trim().length > 0;
-            if (!hasKey && !hasGrant && !hasCycleEnd) {
-              const { payPerUse: _payPerUse, ...withoutCredit } = provider;
-              return withoutCredit;
-            }
+            if (!hasKey && !hasGrant && !hasCycleEnd) return yield* fallback;
             const hasValidCycleEnd =
               /^\d{4}-\d{2}-\d{2}T/.test(value.apiCreditCycleEnd) &&
               Number.isFinite(Date.parse(value.apiCreditCycleEnd));
@@ -679,10 +718,11 @@ export const layer = Layer.effect(
               const errorMessage =
                 configurationError ?? "API credit balance tracking is unavailable.";
               const fallbackIso = provider.checkedAt;
-              const rawExisting =
-                Option.isSome(apiCredit) && hasGrant && expectedCycle !== undefined
-                  ? yield* apiCredit.value.snapshot(provider.instanceId)
-                  : undefined;
+              const rawExisting = Option.isSome(apiCredit)
+                ? yield* apiCredit.value.snapshot(provider.instanceId)
+                : undefined;
+              if (rawExisting?.chargeStopped)
+                return { ...provider, payPerUse: { ...rawExisting, enabled: false } };
               // Reuse persisted cycle/spend only when settings still match that grant and cycle.
               const existingCredit =
                 rawExisting !== undefined &&
@@ -719,13 +759,12 @@ export const layer = Layer.effect(
               grantUsd: value.apiCreditGrantUsd,
               cycleEnd: value.apiCreditCycleEnd,
             });
-            const payPerUse = yield* apiCredit.value.snapshot(provider.instanceId);
-            return {
-              ...provider,
-              ...(payPerUse
-                ? { payPerUse: { ...payPerUse, enabled: value.apiCreditsEnabled } }
-                : {}),
-            };
+            return yield* withCredit(
+              provider,
+              value,
+              provider.enabled && value.apiCreditsEnabled,
+              apiCredit.value,
+            );
           }
           let reason: string | undefined;
           if (Option.isNone(config))
@@ -784,13 +823,11 @@ export const layer = Layer.effect(
                 grantUsd: value.apiCreditGrantUsd,
                 cycleEnd: value.apiCreditCycleEnd,
               });
-              const payPerUse = yield* apiCredit.value.snapshot(provider.instanceId);
-              return { ...provider, ...(payPerUse ? { payPerUse } : {}) };
+              return yield* withCredit(provider, value, provider.enabled, apiCredit.value);
             }
           }
-          const { payPerUse: _payPerUse, ...withoutCredit } = provider;
           return {
-            ...withoutCredit,
+            ...(yield* fallback),
             status: "error" as const,
             availability: "unavailable" as const,
             auth: { ...provider.auth, status: "unauthenticated" as const },
@@ -816,12 +853,12 @@ export const layer = Layer.effect(
       fingerprint: string,
     ) {
       if (!instance.enabled || !instance.confirmCredentialOwner) return false;
-      const confirmed = yield* instance.confirmCredentialOwner(fingerprint).pipe(
-        Effect.timeout("8 seconds"),
-        Effect.catchCause((cause) =>
-          Cause.hasInterruptsOnly(cause) ? Effect.interrupt : Effect.succeed(false),
-        ),
-      );
+      const confirmed = yield* instance
+        .confirmCredentialOwner(fingerprint)
+        .pipe(
+          Effect.timeout("8 seconds"),
+          Effect.catchCause(recoverAutoProbe("credential_owner", false)),
+        );
       return confirmed && (yield* isCurrentInstance(instance));
     });
 
@@ -2134,12 +2171,12 @@ export const layer = Layer.effect(
           autoCatalogs.set(instance, readings);
           // A caller can leave while another admission still depends on the native result.
           yield* Effect.gen(function* () {
-            const scoped = yield* readCatalog.call(instance, cwd).pipe(
-              Effect.timeout("8 seconds"),
-              Effect.catchCause((cause) =>
-                Cause.hasInterruptsOnly(cause) ? Effect.interrupt : Effect.succeed(null),
-              ),
-            );
+            const scoped = yield* readCatalog
+              .call(instance, cwd)
+              .pipe(
+                Effect.timeout("8 seconds"),
+                Effect.catchCause(recoverAutoProbe("auto_catalog", null)),
+              );
             const active = yield* instanceRegistry.getInstance(provider.instanceId);
             const at = DateTime.toEpochMillis(yield* DateTime.now);
             const owner = yield* live();
@@ -2213,18 +2250,55 @@ export const layer = Layer.effect(
       }),
       observeAutoStartAccount: Effect.fn("ProviderRegistry.observeAutoStartAccount")(
         function* (id) {
+          const unobserved = (reason: string, details: Record<string, unknown> = {}) =>
+            Effect.logWarning("provider auto-start account not observed", {
+              instanceId: id,
+              reason,
+              ...details,
+            }).pipe(Effect.as(null));
+          const unanswered = (
+            reason: string,
+            details: Record<string, unknown> = {},
+            detail?: string,
+          ) =>
+            Effect.logWarning("provider auto-start account check unanswered", {
+              instanceId: id,
+              reason,
+              ...details,
+            }).pipe(
+              Effect.andThen(
+                Effect.fail(new AutoStartAccountUnanswered(detail === undefined ? {} : { detail })),
+              ),
+            );
           const instance = yield* instanceRegistry.getInstance(id);
-          if (!instance?.enabled) return null;
+          if (!instance?.enabled) return yield* unobserved("instance not enabled");
           const source = buildSnapshotSource(instance);
           const fresh = yield* source.refresh.pipe(
             Effect.flatMap((row) => correlateSnapshotWithSource(source, row)),
-            Effect.timeout(instance.autoStartAccountTimeoutMs ?? 8_000),
-            Effect.catchCause((cause) =>
-              Cause.hasInterruptsOnly(cause) ? Effect.interrupt : Effect.succeed(null),
-            ),
+            Effect.timeout(AUTO_START_ACCOUNT_TIMEOUT),
+            Effect.catchCause((cause) => {
+              if (Cause.hasInterruptsOnly(cause)) return Effect.interrupt;
+              const reason = autoProbeFailureReason(cause);
+              return unanswered(reason === "timeout" ? "refresh timed out" : "refresh failed", {
+                cause: reason,
+              });
+            }),
           );
-          if (fresh === null || !(yield* isCurrentInstance(instance))) return null;
-          if (!fresh.enabled || fresh.status !== "ready") return null;
+          if (!(yield* isCurrentInstance(instance)))
+            return yield* unanswered("instance replaced during refresh");
+          if (!fresh.enabled || fresh.status !== "ready") {
+            const details = { enabled: fresh.enabled, status: fresh.status };
+            // A probe that timed out or failed says nothing about the account, even with a kept login.
+            const probeFailed =
+              fresh.enabled &&
+              fresh.installed &&
+              fresh.status !== "disabled" &&
+              (fresh.auth.status === "unknown" ||
+                (fresh.status === "error" && fresh.auth.status !== "unauthenticated"));
+            return yield* probeFailed
+              ? unanswered("account check unanswered", details, fresh.message)
+              : unobserved("account not ready", details);
+          }
           const providers = yield* syncProvider(fresh);
           const current = providers.find((row) => row.instanceId === id);
           return current?.usageLimits ? { ...fresh, usageLimits: current.usageLimits } : fresh;
@@ -2250,10 +2324,12 @@ export const layer = Layer.effect(
       fundingForWorkspace: Effect.fn("ProviderRegistry.fundingForWorkspace")(function* (input) {
         const instance = yield* instanceRegistry.getInstance(input.provider.instanceId);
         if (!instance?.enabled || !instance.fundingForWorkspace) return "unknown";
-        const funding = yield* instance.fundingForWorkspace(input).pipe(
-          Effect.timeout("8 seconds"),
-          Effect.catchCause(() => Effect.succeed("unknown" as const)),
-        );
+        const funding = yield* instance
+          .fundingForWorkspace(input)
+          .pipe(
+            Effect.timeout("8 seconds"),
+            Effect.catchCause(recoverAutoProbe("workspace_funding", "unknown")),
+          );
         const current = (yield* Ref.get(providersRef)).find(
           (row) => row.instanceId === input.provider.instanceId,
         );

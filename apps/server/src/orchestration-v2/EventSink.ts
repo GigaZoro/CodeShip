@@ -31,7 +31,8 @@ import * as ThreadViewers from "./ThreadViewers.ts";
 import { DelegatedTaskRole } from "@t3tools/contracts/delegatedTaskRole";
 import { ModelSelection } from "@t3tools/contracts/modelSelection";
 import { ProviderDriverKind } from "@t3tools/contracts/providerInstance";
-import { ProviderWorkflowRounds, workflowTargetRank } from "@t3tools/contracts/providerWorkflow";
+import { ProviderWorkflowRounds } from "@t3tools/contracts/providerWorkflow";
+import * as WorkflowRefusal from "./workflowRefusal.ts";
 import { readAcceptedQuotaWorkflows } from "./AutoWorkflowDemand.ts";
 import { modelSelectionsEqual } from "@t3tools/shared/model";
 import * as Context from "effect/Context";
@@ -59,7 +60,9 @@ import * as EffectOutbox from "./EffectOutbox.ts";
 import * as EventStore from "./EventStore.ts";
 import {
   agentStartedSettlementBlockers,
+  hasArmedLimitRecovery,
   isCancelledBeforeStart,
+  isParkableThreadState,
 } from "./agentStartedSettlement.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
 import * as ProjectStore from "./ProjectStore.ts";
@@ -421,10 +424,7 @@ export interface EventSinkV2Shape {
     readonly acceptedAt: DateTime.Utc;
     readonly events: ReadonlyArray<OrchestrationV2DomainEvent>;
     readonly effects: ReadonlyArray<EffectOutbox.PendingOrchestrationEffectV2>;
-    readonly cancelUnsettledEffects?: {
-      readonly effectTypes: ReadonlyArray<EffectOutbox.OrchestrationEffectRequestV2["type"]>;
-      readonly reason: string;
-    };
+    readonly cancelUnsettledEffects?: EffectOutbox.UnsettledEffectsCancellation;
     /** Rechecked inside the commit transaction so concurrent writes cannot invalidate an auto-settle. */
     readonly autoSettleGuard?: ProjectionStore.AutoSettleParentExpectation & {
       readonly snapshotAt: DateTime.Utc;
@@ -1175,6 +1175,12 @@ const layerBase: Layer.Layer<
           return `Thread ${threadId} no longer qualifies as cancelled before start.`;
         }
       }
+      if (thread.limitRecovery?.autoResume === true) {
+        const [candidate] = yield* projectionStore.getSettlementCandidates(threadId);
+        if (candidate === undefined || hasArmedLimitRecovery(candidate)) {
+          return `Thread ${threadId} is awaiting usage-limit recovery before automatic settlement.`;
+        }
+      }
       if (guard.parked === true) {
         const [candidate] = yield* projectionStore.getSettlementCandidates(threadId);
         // A removed folder has no checkout left for another chat to be using; owed work still counts.
@@ -1183,6 +1189,7 @@ const layerBase: Layer.Layer<
           worktreePath === null ? [] : yield* projectionStore.getCheckoutThreads(worktreePath);
         if (
           candidate === undefined ||
+          (guard.checkoutRemoved !== true && !isParkableThreadState(candidate)) ||
           candidate.hasPendingScheduledWork ||
           candidate.hasScheduledFollowUp ||
           candidate.hasActiveLaunchedChat ||
@@ -1213,58 +1220,22 @@ const layerBase: Layer.Layer<
           : (yield* projectionStore.getThreadRecords(task.threadId, ["subagents"], {
               workflowDeclarationId: membership.declaredBy,
             })).subagents;
-      const rounds =
-        membership.declaredBy === undefined
-          ? membership.rounds
-          : members.find((member) => member.id === membership.declaredBy)?.workflowParticipation
-              ?.rounds;
-      if (membership.declaredBy !== undefined && !rounds)
-        return `Workflow declaration "${membership.declaredBy}" does not exist in this parent thread. Create the declaring task with rounds first and pass its returned taskId as declaredBy.`;
-      const round = rounds?.find((candidate) =>
-        candidate.participants.some((p) => p.id === membership.participant),
-      );
-      const slot = round?.participants.find((p) => p.id === membership.participant);
-      if (!round || !slot) {
-        const declaredParticipants = (rounds ?? [])
-          .flatMap((candidate) => candidate.participants.map((p) => p.id))
-          .slice(0, 16);
-        const known =
-          declaredParticipants.length > 0
-            ? ` Declared participants: ${declaredParticipants.join(", ")}.`
-            : "";
-        return `Workflow participant "${membership.participant}" does not exist in the declared rounds.${known}`;
-      }
-      if (slot.role !== undefined && slot.role !== (task.workflowRole ?? "general"))
-        return "The delegated role does not match the workflow participant.";
-      const drivers = new Map<string, ProviderDriverKind>();
-      for (const member of members) {
-        if (
-          member.workflowParticipation &&
-          !["cancelled", "failed", "interrupted"].includes(member.status)
-        )
-          drivers.set(member.workflowParticipation.participant, member.driver);
-      }
-      if (drivers.has(slot.id)) return "This workflow participant has already been accepted.";
-      if (
-        !task.modelSelection ||
-        workflowTargetRank(
-          slot,
-          task.driver,
-          task.modelSelection,
-          drivers,
-          task.remoteChild?.environmentId,
-        ) === null
-      )
-        return "The selected provider, model, or options are outside the participant's permitted choices.";
-      drivers.set(slot.id, task.driver);
-      if (round.minimumDistinctDrivers !== undefined) {
-        const assigned = round.participants.flatMap((participant) =>
-          drivers.has(participant.id) ? [drivers.get(participant.id)!] : [],
-        );
-        const remaining = round.participants.length - assigned.length;
-        if (new Set(assigned).size + remaining < round.minimumDistinctDrivers)
-          return "This choice prevents the workflow round from reaching its required provider diversity.";
-      }
+      return WorkflowRefusal.workflowParticipantRefusal({
+        membership,
+        rounds:
+          membership.declaredBy === undefined
+            ? membership.rounds
+            : members.find((member) => member.id === membership.declaredBy)?.workflowParticipation
+                ?.rounds,
+        roster: WorkflowRefusal.acceptedWorkflowRoster(members),
+        ended: WorkflowRefusal.endedWorkflowParticipants(members),
+        role: task.workflowRole ?? "general",
+        choice: {
+          driver: task.driver,
+          selection: task.modelSelection,
+          environmentId: task.remoteChild?.environmentId,
+        },
+      })?.message;
     });
 
     const commitCommandEffect = Effect.fn("orchestrationV2.EventSink.commitCommand")(function* (

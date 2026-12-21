@@ -18,7 +18,7 @@ import type {
   PreparedConnection,
 } from "./model.ts";
 import { ConnectionTransientError } from "./model.ts";
-import { isHostCredentialRefusal } from "./errors.ts";
+import { isCredentialRefusal, isProofKeyLost, proofKeyLostWhileRetrying } from "./errors.ts";
 import * as ConnectionResolver from "./resolver.ts";
 import {
   connectionRouteId,
@@ -48,14 +48,14 @@ export interface RouteConnection {
 }
 
 export interface EnvironmentConnectionLease extends RouteConnection {
-  /** Saved routes whose host refused this device's credential before another route connected. */
+  /** Saved routes whose credential could not sign in before another route connected. */
   readonly refusedRouteIds: ReadonlyArray<string>;
 }
 
 export type RouteCheck = "answered" | "silent" | "unchecked";
 /**
  * "unprepared" means the route answered its check but could not be prepared;
- * "refused" means its host refused this device's credential.
+ * "refused" means its credential cannot sign in: the host refused it, or this device lost its key.
  */
 export type RoutePreflight = "ready" | "refused" | "unprepared" | "silent" | "unchecked";
 
@@ -95,11 +95,12 @@ export const connectOverRoutes = Effect.fn("ConnectionDriver.connectOverRoutes")
       : yield* Effect.forEach(routes, (route) => Effect.forkChild(checkRoute(route)));
   const headStart = yield* Effect.forkChild(Effect.sleep(ROUTE_CHECK_HEAD_START_MS));
   const attemptScope = yield* Scope.Scope;
-  let transient: ConnectionAttemptError | undefined;
+  let transient: ConnectionTransientError | undefined;
   // Kept when `transient` is set aside below, so a relay refusal never ends retries.
-  let firstTransient: ConnectionAttemptError | undefined;
+  let firstTransient: ConnectionTransientError | undefined;
   let blocked: ConnectionAttemptError | undefined;
   let relayRefused: ConnectionAttemptError | undefined;
+  let keyLost: ConnectionAttemptError | undefined;
   const refusedRouteIds: Array<string> = [];
   // Each route gets its own scope so a half-open session closes before the next try.
   const attempt = Effect.fnUntraced(function* (route: ConnectionRoute) {
@@ -111,14 +112,25 @@ export const connectOverRoutes = Effect.fn("ConnectionDriver.connectOverRoutes")
     );
     if (result._tag === "Failure") {
       if (result.failure._tag === "ConnectionTransientError") {
-        transient ??= result.failure;
         firstTransient ??= result.failure;
+        // Pending approval keeps its verification code ahead of ordinary transient failures.
+        if (
+          transient === undefined ||
+          (result.failure.reason === "approval-pending" && transient.reason !== "approval-pending")
+        )
+          transient = result.failure;
       }
       // A T3 Connect refusal cannot explain why a direct route failed.
       else if (result.failure.hop === "relay" || result.failure.hop === "tunnel")
         relayRefused ??= result.failure;
-      else blocked ??= result.failure;
-      if (isHostCredentialRefusal(result.failure))
+      // Pairing again restores a refused sign-in, so a refusal outranks a route with no sign-in.
+      else if (
+        blocked === undefined ||
+        (isCredentialRefusal(result.failure) && !isCredentialRefusal(blocked))
+      )
+        blocked = result.failure;
+      if (isProofKeyLost(result.failure)) keyLost ??= result.failure;
+      if (isCredentialRefusal(result.failure))
         refusedRouteIds.push(connectionRouteId(route.target));
     }
     return result;
@@ -159,7 +171,12 @@ export const connectOverRoutes = Effect.fn("ConnectionDriver.connectOverRoutes")
     if (neverAnswered && (blocked ?? relayRefused) !== undefined) transient = undefined;
   }
   return yield* (
-    transient ??
+    // Approving this device connects the host, so its code stays on show.
+    (transient !== undefined && keyLost !== undefined && transient.reason !== "approval-pending"
+      ? proofKeyLostWhileRetrying(keyLost, transient)
+      : transient) ??
+    // A proven lost key outranks another route's blocked refusal so recovery and Pair again run.
+    keyLost ??
     blocked ??
     firstTransient ??
     relayRefused ??
@@ -183,9 +200,7 @@ export const preflightRoute = (
         prepare.pipe(
           Effect.as<RoutePreflight>("ready"),
           Effect.catch((error) =>
-            Effect.succeed<RoutePreflight>(
-              isHostCredentialRefusal(error) ? "refused" : "unprepared",
-            ),
+            Effect.succeed<RoutePreflight>(isCredentialRefusal(error) ? "refused" : "unprepared"),
           ),
         ),
     ),

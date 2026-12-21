@@ -133,6 +133,7 @@ import { canTurnThreadIntoProject, turnThreadIntoProject } from "./turnThreadInt
 import { threadCanArchive } from "../home/threadArchive";
 import { useCanShareWithGuest } from "./useCanShareWithGuest";
 import {
+  formatThreadListV2LongPressTitle,
   threadListV2ShowMoreAccessibilityLabel,
   resolveThreadListV2SnoozeGateExpiryMs,
   resolveThreadListV2SnoozeMenuSelection,
@@ -1767,6 +1768,10 @@ export const ThreadListV2Row = memo(function ThreadListV2Row(props: {
         const parentShell = parent === null ? null : readThreadShell(parent);
         if (parentShell !== null) onSelectThread(parentShell);
       }
+      if (nativeEvent.event === "open-pull-requests") {
+        handleOpenPullRequests();
+        return;
+      }
       if (nativeEvent.event === "show-running-work") {
         navigation.navigate("ThreadBackgroundWork", {
           environmentId: thread.environmentId,
@@ -1816,6 +1821,7 @@ export const ThreadListV2Row = memo(function ThreadListV2Row(props: {
       handleRename,
       handleMoveDown,
       handleMoveUp,
+      handleOpenPullRequests,
       handlePin,
       handleSettle,
       handleSnooze,
@@ -2582,7 +2588,42 @@ export const ThreadListV2Row = memo(function ThreadListV2Row(props: {
       </RowPressable>
     );
 
-  const availableMenuActions = canOperateThread
+  const longPressTitle = formatThreadListV2LongPressTitle({
+    settledReason,
+    overflow: pickedMarkers.overflow,
+    labels: {
+      needsYou: statusText ?? t("Needs you"),
+      failed: errorText ?? statusText ?? t("Failed"),
+      doneUnread: t("Finished"),
+      pr: prBadgeLabel,
+      machineOffline:
+        lastKnownMachineLabel ??
+        (props.machineAvailability ? machineAvailabilityLabel(props.machineAvailability) : null),
+      runningChildren:
+        runningChildThreads.length > 0 ? runningChildrenSummary(runningChildThreads.length) : null,
+      queued: t("Messages queued to send"),
+      scheduled: t("Scheduled"),
+      pinned: t("Pinned"),
+      machine: props.environmentLabel,
+      project: props.project?.title ?? null,
+      tags: tags?.length ? tags.join(", ") : null,
+      color: labels.color,
+      notifications: labels.notifications,
+      provider: providerNameLabel,
+    },
+    extra: [labels.notifications],
+  });
+  const overflowPullRequestActions: MenuAction[] =
+    pr !== null && pickedMarkers.overflow.includes("pr")
+      ? [
+          {
+            id: "open-pull-requests",
+            title: prBadgeLabel ?? t("Pull requests"),
+            image: PullRequestGlyph.pullRequest,
+          },
+        ]
+      : [];
+  const baseMenuActions = canOperateThread
     ? menuActions
     : triageOnly
       ? [
@@ -2590,6 +2631,10 @@ export const ThreadListV2Row = memo(function ThreadListV2Row(props: {
           ...menuActions.filter((action) => TRIAGE_MENU_ACTION_IDS.has(action.id ?? "")),
         ]
       : readOnlyMenuActions;
+  const availableMenuActions =
+    overflowPullRequestActions.length > 0
+      ? [...overflowPullRequestActions, ...baseMenuActions]
+      : baseMenuActions;
   if (!canSwipe)
     return (
       <View style={nestingIndentStyle}>
@@ -2598,7 +2643,7 @@ export const ThreadListV2Row = memo(function ThreadListV2Row(props: {
             actions={availableMenuActions}
             onPressAction={handleMenuAction}
             shouldOpenOnLongPress
-            {...(settledReason === null ? {} : { title: settledReason })}
+            {...(longPressTitle === undefined ? {} : { title: longPressTitle })}
           >
             {rowContent(() => {})}
           </Menu>
@@ -2636,7 +2681,7 @@ export const ThreadListV2Row = memo(function ThreadListV2Row(props: {
             actions={availableMenuActions}
             onPressAction={handleMenuAction}
             shouldOpenOnLongPress
-            {...(settledReason === null ? {} : { title: settledReason })}
+            {...(longPressTitle === undefined ? {} : { title: longPressTitle })}
           >
             {rowContent(close)}
           </Menu>

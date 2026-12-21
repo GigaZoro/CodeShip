@@ -10,10 +10,10 @@ const {
   LEASE_TTL_MS,
   TURN_ENV,
   TURN_MAX_MS,
-  testing: { acquire, tryAcquire },
+  TURN_STEP_MAX_MS,
   verifyPush,
-  withTurn,
 } = require("./landing-turn.cjs");
+const { acquire, tryAcquire, withTurn } = require("./landing-turn.api.testkit.cjs");
 const { setup } = require("./landing-turn.repo.testkit.cjs");
 const { LANDING_UPDATES, loseNextAnswer } = require("./landing-turn.records.testkit.cjs");
 const { stderrOf } = require("./landing-turn.signals.testkit.cjs");
@@ -120,10 +120,9 @@ test("a waiter on its holder's machine leaves the lease alone through a sleep th
       },
       async (_turn, signal) => {
         const [renew] = renewals;
-        // On a Mac the monotonic clock counts sleep, as the wall clock does; the awake clock does not.
+        // On a Mac or a Windows PC the monotonic clock counts sleep, as the wall clock does; the awake clock does not.
         let time = 0;
         let awake = 0;
-        let awakeReads = 0;
         let renewedAt = null;
         const pass = (ms, asleepMs = 0) => {
           time += asleepMs + ms;
@@ -144,10 +143,7 @@ test("a waiter on its holder's machine leaves the lease alone through a sleep th
           cwd: waiter,
           remote: origin,
           clock: () => time,
-          awakeClock: () => {
-            awakeReads += 1;
-            return awake;
-          },
+          awakeClock: () => awake,
           now: () => wall,
           pollMs: LEASE_RENEW_MS,
           random: () => 0.5,
@@ -161,9 +157,6 @@ test("a waiter on its holder's machine leaves the lease alone through a sleep th
         });
         assert.equal(steps.length, 0, "took the lease of a holder that slept with it");
         assert.equal(awake - renewedAt, LEASE_TTL_MS, "took the lease before it ran out awake");
-        // A Mac reads its awake clock through osascript: as each lease commit first shows, and once a lease of the
-        // monotonic clock passed since, not at every poll.
-        assert.equal(awakeReads, 4);
         const { written } = stderrOf(renew);
         comeBack = { aborted: signal.aborted, written: written.join("") };
       },
@@ -306,6 +299,102 @@ test("renewals end with the turn: the last lasts only until the turn ends, and t
   }
 });
 
+// AB#13452: a landing awaited output nothing would close, and its renewals held main's turn for 2h20m.
+test("a landing that makes no progress loses its turn, which the lease showed, and gives it back without it", async () => {
+  const { root, origin, git, clone } = setup();
+  try {
+    const holder = clone("holder");
+    const epoch = Date.parse("2026-01-01T00:00:00Z");
+    let wall = epoch;
+    let awake = 0;
+    let renew;
+    let lease;
+    let written;
+    const pass = (ms) => {
+      wall += ms;
+      awake += ms;
+    };
+    await assert.rejects(
+      withTurn(
+        {
+          cwd: holder,
+          remote: origin,
+          now: () => wall,
+          awakeClock: () => awake,
+          every: (_ms, tick) => ((renew = tick), () => {}),
+          lostTurnGraceMs: 0,
+        },
+        async (_turn, signal, _pushMain, _publishCandidate, progress) => {
+          progress("fetch");
+          pass(LEASE_RENEW_MS);
+          renew();
+          lease = JSON.parse(git(origin, "show", "-s", "--format=%B", LEASE_REF).split("\n")[0]);
+          pass(TURN_STEP_MAX_MS);
+          written = stderrOf(renew).written.join("");
+          assert.equal(signal.aborted, true, "a landing that made no progress kept its turn");
+          // Stands in for the output of a stopped process: an await that nothing settles and the loss does not end.
+          await new Promise(() => {});
+        },
+      ),
+      /lost main's landing turn: the landing made no progress for 33 minutes in its "fetch" step/,
+    );
+
+    assert.deepEqual(
+      { step: lease.step, step_at: lease.step_at },
+      { step: "fetch", step_at: new Date(epoch).toISOString() },
+    );
+    assert.match(written, /lost main's landing turn: the landing made no progress for 33 minutes/);
+    assert.equal(git(origin, "for-each-ref", LEASE_REF), "");
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("a landing that reports each step in time, or runs a check, keeps its turn", async () => {
+  const { root, origin, git, clone } = setup();
+  try {
+    const holder = clone("holder");
+    const epoch = Date.parse("2026-01-01T00:00:00Z");
+    let wall = epoch;
+    let awake = 0;
+    let renew;
+    const steps = [];
+    const pass = (ms) => {
+      wall += ms;
+      awake += ms;
+    };
+    await withTurn(
+      {
+        cwd: holder,
+        remote: origin,
+        now: () => wall,
+        awakeClock: () => awake,
+        every: (_ms, tick) => ((renew = tick), () => {}),
+      },
+      async (_turn, signal, _pushMain, _publishCandidate, progress) => {
+        const lease = () =>
+          JSON.parse(git(origin, "show", "-s", "--format=%B", LEASE_REF).split("\n")[0]).step;
+        for (const [step, limitMs, ms] of [
+          ["fetch", undefined, TURN_STEP_MAX_MS - 1],
+          ["rebase", undefined, TURN_STEP_MAX_MS - 1],
+          ["check", Infinity, TURN_MAX_MS - 3 * TURN_STEP_MAX_MS],
+        ]) {
+          progress(step, limitMs);
+          pass(ms);
+          renew();
+          steps.push(lease());
+        }
+        assert.equal(signal.aborted, false, signal.reason?.message);
+      },
+    );
+
+    assert.deepEqual(steps, ["fetch", "rebase", "check"]);
+    assert.equal(git(origin, "for-each-ref", LEASE_REF), "");
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
 test("a renewal whose answer was lost keeps the turn, and the turn gives back the lease origin took", async () => {
   const { root, origin, git, clone } = setup();
   try {
@@ -315,11 +404,12 @@ test("a renewal whose answer was lost keeps the turn, and the turn gives back th
     let renew;
     // Origin takes a renewal, but neither its answer nor the next read of the lease gets back.
     const renewUnheard = () => {
-      const { reconnect } = loseNextAnswer(holder, origin, git, true);
+      const { cuts, uninstall } = loseNextAnswer(holder, origin, git, true);
       const before = git(origin, "rev-parse", LEASE_REF);
       wall += LEASE_RENEW_MS;
       stderrOf(renew);
-      reconnect();
+      assert.equal(cuts().length, 1, "the renewal did not lose its reply");
+      uninstall();
       assert.notEqual(git(origin, "rev-parse", LEASE_REF), before, "origin did not take it");
     };
     await withTurn(

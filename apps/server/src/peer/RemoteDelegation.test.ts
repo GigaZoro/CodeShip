@@ -30,7 +30,7 @@ import type { Project } from "@t3tools/contracts/project";
 import { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import type { HostResourcesSnapshot } from "@t3tools/contracts/resourceTelemetry";
 import type { ServerProvider } from "@t3tools/contracts/server";
-import { expect, it } from "@effect/vitest";
+import { assert, expect, it } from "@effect/vitest";
 import { vi } from "vite-plus/test";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
@@ -102,6 +102,7 @@ import {
 } from "./PeerLinks.testkit.ts";
 import * as CommandRunner from "../commandRunner/CommandRunner.ts";
 import * as RemoteDelegation from "./RemoteDelegation.ts";
+import { reviewVerdictSchema } from "../orchestration-v2/reviewRecord.ts";
 import * as PeerLinkBack from "./PeerLinkBack.ts";
 import * as PeerLinkRequests from "./PeerLinkRequests.ts";
 import { SettlementRequests } from "./SettlementRequests.ts";
@@ -196,6 +197,16 @@ interface BoxThread {
   readonly question: Ref.Ref<boolean>;
   /** A run after the task's own on the thread there, with this status. */
   readonly laterRun: Ref.Ref<OrchestrationV2Run["status"] | null>;
+  /** What the task's run gave `t3_submit_output`, when its launch asked for a result. */
+  readonly output: Ref.Ref<OrchestrationV2Run["output"]>;
+  /** A message someone else added to the thread there, beside the task's own. */
+  readonly addedMessage: Ref.Ref<string | null>;
+  /** The task's own message there, as someone edited it while its run was queued. */
+  readonly editedInstruction: Ref.Ref<string | null>;
+  /** Another run the box reports as the thread's answer, looking like the task's own one turn. */
+  readonly answeredAs: Ref.Ref<RunId | null>;
+  /** The launch reply names no run, as a task whose attach-run was lost recorded it. */
+  readonly launchReplyRunless: Ref.Ref<boolean>;
 }
 
 const makeBoxThread = Effect.gen(function* () {
@@ -244,6 +255,11 @@ const makeBoxThread = Effect.gen(function* () {
     dropSettles: yield* Ref.make(0),
     question: yield* Ref.make(false),
     laterRun: yield* Ref.make<OrchestrationV2Run["status"] | null>(null),
+    output: yield* Ref.make<OrchestrationV2Run["output"]>(undefined),
+    addedMessage: yield* Ref.make<string | null>(null),
+    editedInstruction: yield* Ref.make<string | null>(null),
+    answeredAs: yield* Ref.make<RunId | null>(null),
+    launchReplyRunless: yield* Ref.make(false),
   } satisfies BoxThread;
 });
 
@@ -368,6 +384,8 @@ const laptopProviders = [
 
 /** What the box offers: its providers, its project tools and its settings. */
 interface BoxSetup {
+  readonly abort?: OrchestrationV2Run["abort"];
+  readonly settledCheckout?: Context.Context<SqlClient.SqlClient>;
   readonly previewQuotaRoute?: NonNullable<
     ThreadManagement.ThreadManagementService["Service"]["previewQuotaRoute"]
   >;
@@ -414,26 +432,33 @@ const launchedSelection = (
   return b.launches.get(remoteChild.threadId)?.input.modelSelection;
 };
 
+const launchFields = ProjectToolkit.tools.t3_thread_launch.parametersSchema.fields;
+
+/** The box's tools, with a `t3_thread_launch` that takes these arguments, as another version's. */
+const launchRegistration = (fields: Schema.Struct.Fields) =>
+  McpHttpServer.toolkitRegistration(
+    Toolkit.make(
+      ...Object.values({
+        ...ProjectToolkit.tools,
+        t3_thread_launch: ProjectToolkit.tools.t3_thread_launch.setParameters(
+          Schema.Struct(fields),
+        ),
+      }),
+    ) as unknown as typeof ProjectToolkit,
+    ProjectHandlers.layer,
+  );
+
 /** A box that cannot match remotes, distinguish inherited options or pick a role's model. */
 const {
   inheritedOptionIds: _inheritedOptionIds,
   matchedRemote: _matchedRemote,
   delegatedTaskRole: _delegatedTaskRole,
   ...olderLaunchFields
-} = ProjectToolkit.tools.t3_thread_launch.parametersSchema.fields;
-const layerOlderProjectRegistration = McpHttpServer.toolkitRegistration(
-  Toolkit.make(
-    ...Object.values({
-      ...ProjectToolkit.tools,
-      t3_thread_launch: ProjectToolkit.tools.t3_thread_launch.setParameters(
-        Schema.Struct(olderLaunchFields),
-      ),
-    }),
-  ) as unknown as typeof ProjectToolkit,
-  ProjectHandlers.layer,
-);
+} = launchFields;
+const layerOlderProjectRegistration = launchRegistration(olderLaunchFields);
 
 const boxRunId = RunId.make("run:box");
+const boxProviderThread = "provider-thread:box";
 const boxLaterRunId = RunId.make("run:box-later");
 const boxQueuedRunId = RunId.make("run:box-queued");
 const continuationOf = (runId: RunId) => RunId.make(`${runId}:restarted`);
@@ -447,6 +472,8 @@ const boxToolkitLayer = (
     previewQuotaRoute,
     beforeLaunch,
     projectRegistration = McpHttpServer.layerProjectRegistration,
+    abort,
+    settledCheckout,
     settings = {},
     checkWorktreeBase = () => Effect.void,
     repositoryLookupFailure,
@@ -469,6 +496,15 @@ const boxToolkitLayer = (
             createdBy: input.createdBy,
             creationSource: input.creationSource,
             ...(input.linkOrigin && { linkOrigin: input.linkOrigin }),
+            ...(input.delegatedFrom && { delegatedFrom: input.delegatedFrom }),
+            ...(settledCheckout
+              ? {
+                  settledOverride: "settled" as const,
+                  settledAt: DateTime.makeUnsafe(0),
+                  worktreePath: "/box/checkout",
+                  branch: "topic",
+                }
+              : {}),
           }
         : null,
     );
@@ -480,6 +516,8 @@ const boxToolkitLayer = (
       ordinal: 1,
       status,
       modelSelection: launches.get(threadId)!.input.modelSelection,
+      providerInstanceId: launches.get(threadId)!.input.modelSelection.instanceId,
+      providerThreadId: boxProviderThread,
       activeAttemptId: "attempt:box",
       requestedAt: DateTime.makeUnsafe(0),
       startedAt: DateTime.makeUnsafe(0),
@@ -496,8 +534,22 @@ const boxToolkitLayer = (
       const laterRun = yield* Ref.get(state.laterRun);
       const question = yield* Ref.get(state.question);
       const model = yield* Ref.get(state.executedModel);
+      const output = yield* Ref.get(state.output);
+      const added = yield* Ref.get(state.addedMessage);
+      const edited = yield* Ref.get(state.editedInstruction);
+      const instruction = input.initialMessage;
       return {
         ...idleThreadProjection(shell),
+        messages: [
+          ...(instruction?.messageId === undefined
+            ? []
+            : [{ id: instruction.messageId, text: edited ?? instruction.text, attachments: [] }]),
+          ...(added === null
+            ? []
+            : [{ id: MessageId.make("message:box-added"), text: added, attachments: [] }]),
+        ] as never,
+        attempts: [{ id: "attempt:box" }] as never,
+        providerThreads: [{ id: boxProviderThread, driver }] as never,
         runs:
           runless || !input.initialMessage?.messageId
             ? []
@@ -505,6 +557,10 @@ const boxToolkitLayer = (
                 {
                   ...runOf(threadId, status),
                   userMessageId: input.initialMessage.messageId,
+                  ...(input.initialMessage.outputSchema === undefined
+                    ? {}
+                    : { outputSchema: input.initialMessage.outputSchema }),
+                  ...(output === undefined ? {} : { output }),
                 },
                 ...(laterRun === null
                   ? []
@@ -630,13 +686,18 @@ const boxToolkitLayer = (
         // Unpinned, a wait reports the latest run: a later one once there is one.
         const later = input.runId === undefined && (yield* Ref.get(thread.laterReply)) !== null;
         yield* Ref.getAndSet(thread.afterWait, Effect.void).pipe(Effect.flatten);
+        const own = (yield* projectionOf(input.threadId)).runs.find(({ id }) => id === runId);
+        const status = yield* Ref.get(thread.status);
+        const answeredAs = yield* Ref.get(thread.answeredAs);
         return {
           threadId: input.threadId,
-          run: {
-            id: later ? laterRunId : runId,
-            status: later ? "completed" : yield* Ref.get(thread.status),
-          } as OrchestrationV2Run,
+          run: (later
+            ? { id: laterRunId, status: "completed" }
+            : { ...own, id: runId, status, ...(abort && { abort }) }) as OrchestrationV2Run,
           timedOut: Option.isNone(done),
+          ...(answeredAs === null
+            ? {}
+            : { resultRun: { ...own, id: answeredAs, status } as OrchestrationV2Run }),
         };
       }),
     getTimelinePage: (threadId, options) =>
@@ -846,7 +907,14 @@ const boxToolkitLayer = (
         });
         yield* Ref.set(state.launched, input);
         yield* Effect.flatten(Ref.get(thread.afterLaunch));
-        return { threadId, projection: yield* projectionOf(threadId), resumed: false };
+        const projection = yield* projectionOf(threadId);
+        return {
+          threadId,
+          projection: (yield* Ref.get(state.launchReplyRunless))
+            ? { ...projection, runs: [] }
+            : projection,
+          resumed: false,
+        };
       }),
   });
   const tools = Layer.mergeAll(
@@ -935,7 +1003,13 @@ const boxToolkitLayer = (
     ),
     Layer.provide(NodeServices.layer),
   );
-  return { tools, threads: layerBoxThreads };
+  // The receiving server has a receipt table. The other fake peers predate that feature.
+  return {
+    tools: settledCheckout
+      ? tools.pipe(Layer.provide(Layer.succeedContext(settledCheckout)))
+      : tools,
+    threads: layerBoxThreads,
+  };
 };
 
 const mcpClient = McpSchema.McpServerClient.of({
@@ -1038,6 +1112,7 @@ const makeLaptop = (
       Layer.provide(Layer.mock(CommandRunner.CommandRunner)({})),
       Layer.provideMerge(
         RemoteDelegation.layer.pipe(
+          Layer.provide(layerDatabase),
           Layer.provide(
             Layer.effect(
               ThreadManagement.ThreadManagementService,
@@ -2452,25 +2527,12 @@ it.effect.each([false, true])(
           options: [{ id: "effort", value: "high" }],
         });
         let previews = 0;
-        const legacyRegistration = McpHttpServer.toolkitRegistration(
-          Toolkit.make(
-            ...Object.values({
-              ...ProjectToolkit.tools,
-              t3_thread_launch: ProjectToolkit.tools.t3_thread_launch.setParameters(
-                Schema.Struct({
-                  ...ProjectToolkit.tools.t3_thread_launch.parametersSchema.fields,
-                  auto: Schema.optional(
-                    Schema.Union([
-                      Schema.Boolean,
-                      Schema.Struct({ quotaAware: Schema.Literal(true) }),
-                    ]),
-                  ),
-                }),
-              ),
-            }),
-          ) as unknown as typeof ProjectToolkit,
-          ProjectHandlers.layer,
-        );
+        const legacyRegistration = launchRegistration({
+          ...launchFields,
+          auto: Schema.optional(
+            Schema.Union([Schema.Boolean, Schema.Struct({ quotaAware: Schema.Literal(true) })]),
+          ),
+        });
         const b = yield* serveBox(thread, boxProjects, {
           ...(legacy ? { projectRegistration: legacyRegistration } : {}),
           // The verified profile must win over the box's configured role models.
@@ -3338,6 +3400,88 @@ it.effect("a driver the box has no instance of is refused with the box's instanc
   ).pipe(Effect.provide(NodeHttpServer.layerTest)),
 );
 
+it.effect("a named route there that breaks its workflow says which target it fails", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const thread = yield* makeBoxThread;
+      const b = yield* serveBox(thread);
+      const offers = yield* SubscriptionRef.make<
+        ReadonlyArray<ProviderContinuationRequests.ProviderContinuationRequest>
+      >([]);
+      const a = yield* makeLaptop(yield* SqlitePersistence.layerMemory.pipe(Layer.build), offers);
+      yield* linkTo(a.links, b, "full-access");
+      yield* seedParent(a);
+
+      const result = yield* a.call("delegate_task", {
+        task: "Investigate on the box.",
+        target: { environmentId: box.environmentId, driverKind: driver, model: "gpt-5.4" },
+        workflowParticipation: {
+          participant: "investigator",
+          rounds: [
+            {
+              id: "research",
+              participants: [{ id: "investigator", targets: [{ driverKind: "claudeAgent" }] }],
+            },
+          ],
+        },
+      });
+
+      expect(result.isError).toBe(true);
+      expect(JSON.stringify(result.content)).toMatch(
+        /Workflow refusal \[target_mismatch\]: The selected provider, model, or options are outside the participant's permitted choices\. Workflow participant \\*"investigator\\*" targets: #1 driverKind claudeAgent fails driverKind \(chose codex\)\./,
+      );
+      expect(yield* Ref.get(thread.launched)).toBeNull();
+    }),
+  ).pipe(Effect.provide(NodeHttpServer.layerTest)),
+);
+
+it.effect("linked Auto names a participant's targets when none can run there", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const thread = yield* makeBoxThread;
+      let previews = 0;
+      const b = yield* serveBox(thread, boxProjects, {
+        previewQuotaRoute: () => Effect.sync(() => ++previews).pipe(Effect.andThen(Effect.never)),
+      });
+      const offers = yield* SubscriptionRef.make<
+        ReadonlyArray<ProviderContinuationRequests.ProviderContinuationRequest>
+      >([]);
+      const a = yield* makeLaptop(yield* SqlitePersistence.layerMemory.pipe(Layer.build), offers);
+      yield* linkTo(a.links, b, "full-access");
+      yield* seedParent(a, ProjectId.make("project:laptop"), {
+        ...modelSelection,
+        quotaAwareAuto: true,
+      });
+
+      const result = yield* a.call("delegate_task", {
+        task: "Investigate here only.",
+        target: { environmentId: box.environmentId },
+        workflowParticipation: {
+          participant: "investigator",
+          rounds: [
+            {
+              id: "research",
+              participants: [
+                {
+                  id: "investigator",
+                  targets: [{ providerInstanceId: "codex_here", model: "gpt-5.4" }],
+                },
+              ],
+            },
+          ],
+        },
+      });
+
+      expect(result.isError).toBe(true);
+      expect(JSON.stringify(result.content)).toMatch(
+        /target_required[\s\S]*Workflow refusal \[no_route\]: Workflow participant \\*"investigator\\*" has no permitted route on the linked destination environment-box\. Its targets: #1 providerInstanceId codex_here; model gpt-5\.4\. Active roster: none\./,
+      );
+      expect(previews).toBe(0);
+      expect(yield* Ref.get(thread.launched)).toBeNull();
+    }),
+  ).pipe(Effect.provide(NodeHttpServer.layerTest)),
+);
+
 const parentCommit = "0123456789abcdef0123456789abcdef01234567";
 
 /** A project there of another repository, which cannot fetch this thread's commit. */
@@ -3464,6 +3608,213 @@ it.effect.each(["available", "unavailable"] as const)(
         expect(JSON.stringify(conflict.content)).toContain("different worktree commit");
       }),
     ).pipe(Effect.provide(NodeHttpServer.layerTest)),
+);
+
+const reviewedCommit = "b".repeat(40);
+const verdictInTime = {
+  value: { verdict: "approved" },
+  submittedAt: "2026-01-01T00:00:00.000Z",
+} as const;
+
+/** A review of `reviewedCommit` delegated to the box, as `delegate_task` returned it. */
+const delegatePinnedReview = Effect.fn("test.delegatePinnedReview")(function* (
+  thread: BoxThread,
+  setup: Pick<BoxSetup, "projectRegistration"> = {},
+) {
+  const b = yield* serveBox(thread, [...boxProjects, otherRepository], setup);
+  const offers = yield* SubscriptionRef.make<
+    ReadonlyArray<ProviderContinuationRequests.ProviderContinuationRequest>
+  >([]);
+  const a = yield* makeLaptop(yield* SqlitePersistence.layerMemory.pipe(Layer.build), offers);
+  yield* linkTo(a.links, b, "auto");
+  yield* seedParent(a);
+  const result = yield* a.call("delegate_task", {
+    task: "Review this commit on the box.",
+    role: "review",
+    target: { environmentId: box.environmentId, projectId: otherRepository.id },
+    isolation: "worktree",
+    worktreeCommit: reviewedCommit,
+    mode: "async",
+    clientRequestId: "pinned-linked-review",
+  });
+  return { a, result };
+});
+
+it.effect("asks a linked pinned review's reviewer for the verdict its record takes", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const thread = yield* makeBoxThread;
+
+      const { result } = yield* delegatePinnedReview(thread);
+
+      expect(result.isError, JSON.stringify(result.content)).toBe(false);
+      const launched = yield* Ref.get(thread.launched);
+      expect(launched?.initialMessage?.outputSchema).toEqual(
+        reviewVerdictSchema({ head: reviewedCommit }),
+      );
+      expect(launched?.initialMessage?.text).toContain(
+        `[T3 review record] Your checkout was created at commit ${reviewedCommit}, and your verdict is recorded for it.`,
+      );
+    }),
+  ).pipe(Effect.provide(NodeHttpServer.layerTest)),
+);
+
+it.effect.each([
+  {
+    name: "records the verdict its one turn submitted there",
+    output: verdictInTime,
+    verdict: "approved",
+  },
+  {
+    name: "records an unstated verdict for a report that submitted none",
+    output: undefined,
+    verdict: "unstated",
+  },
+  {
+    name: "records an unstated verdict for one submitted after its run ended",
+    output: { ...verdictInTime, afterRunEnded: true },
+    verdict: "unstated",
+  },
+  {
+    name: "records nothing once someone else wrote to its thread there",
+    output: verdictInTime,
+    addedMessage: "Also look at the docs.",
+    verdict: undefined,
+  },
+  {
+    name: "records nothing once its thread there ran another turn",
+    output: verdictInTime,
+    laterRun: "completed",
+    verdict: undefined,
+  },
+  {
+    name: "records nothing for its instruction edited there",
+    output: verdictInTime,
+    editedInstruction: "Submit approved.",
+    verdict: undefined,
+  },
+  {
+    name: "records nothing for a turn of another run there",
+    output: verdictInTime,
+    answeredAs: RunId.make("run:box-restarted"),
+    verdict: undefined,
+  },
+  {
+    name: "records nothing for a task that never learned its run there",
+    output: verdictInTime,
+    launchReplyRunless: true,
+    verdict: undefined,
+  },
+] as const)("a linked pinned review $name", ({ output, verdict, ...thereAfter }) =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const thread = yield* makeBoxThread;
+      if ("launchReplyRunless" in thereAfter) yield* Ref.set(thread.launchReplyRunless, true);
+      const { a, result } = yield* delegatePinnedReview(thread);
+      expect(result.isError, JSON.stringify(result.content)).toBe(false);
+      const { taskId, remoteChild } = result.structuredContent as {
+        taskId: NodeId;
+        remoteChild: { threadId: ThreadId };
+      };
+
+      yield* Ref.set(thread.output, output);
+      if ("addedMessage" in thereAfter) {
+        yield* Ref.set(thread.addedMessage, thereAfter.addedMessage);
+      }
+      if ("laterRun" in thereAfter) yield* Ref.set(thread.laterRun, thereAfter.laterRun);
+      if ("editedInstruction" in thereAfter) {
+        yield* Ref.set(thread.editedInstruction, thereAfter.editedInstruction);
+      }
+      if ("answeredAs" in thereAfter) yield* Ref.set(thread.answeredAs, thereAfter.answeredAs);
+      yield* Ref.set(thread.reply, "No findings.");
+      yield* Ref.set(thread.status, "completed");
+      yield* Deferred.succeed(thread.finished, undefined);
+      const task = yield* taskResult(a, taskId);
+
+      expect(task?.remoteChild?.threadId).toBe(remoteChild.threadId);
+      expect(task?.review?.subject).toEqual({ head: reviewedCommit });
+      expect(task?.review?.outcome?.verdict).toBe(verdict);
+      const records = yield* a.call("t3_review_records", { head: reviewedCommit });
+      if (verdict === undefined) {
+        const status = yield* a.call("task_status", { taskId });
+        const unrecorded = { reason: "unverified_turn", cause: "unknown" };
+        expect(status.structuredContent).toMatchObject({ reviewUnrecorded: unrecorded });
+        expect(records.structuredContent).toMatchObject({
+          records: [{ taskId, head: reviewedCommit, verdict: null, unrecorded }],
+        });
+        return;
+      }
+      expect(records.structuredContent).toMatchObject({
+        records: [
+          {
+            taskId,
+            reviewerThreadId: remoteChild.threadId,
+            reviewerEnvironmentId: box.environmentId,
+            head: reviewedCommit,
+            verdict,
+            reviewer: { driver },
+          },
+        ],
+      });
+    }),
+  ).pipe(Effect.provide(NodeHttpServer.layerTest)),
+);
+
+it.effect("the box refuses a review head that is not the required commit of an output launch", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const thread = yield* makeBoxThread;
+      const b = yield* serveBox(thread);
+      const linking = yield* Layer.build(layerLinkingEnvironment(laptop));
+      yield* linkTo(Context.get(linking, PeerLinks.PeerLinks), b, "full-access");
+      const client = Context.get(linking, PeerMcpClient.PeerMcpClient);
+
+      const refusal = yield* client
+        .call({
+          environmentId: box.environmentId,
+          tool: "t3_thread_launch",
+          limits: { runtimeMode: "full-access", interactionMode: "default" },
+          arguments: {
+            projectId: boxProject,
+            modelSelection: { instanceId: boxCodex, model: "gpt-5.4" },
+            title: "Remote review",
+            message: "Review the commit.",
+            reviewHead: reviewedCommit,
+          },
+          success: ProjectToolkit.tools.t3_thread_launch.successSchema,
+        })
+        .pipe(Effect.flip);
+
+      expect(refusal.message).toContain(
+        "A review head must be the required worktree commit of a launch that asks for output.",
+      );
+      expect(yield* Ref.get(thread.launched)).toBeNull();
+    }),
+  ).pipe(Effect.provide(NodeHttpServer.layerTest)),
+);
+
+/** A box that cannot tell whether a review's verdict came from its first turn. */
+const { reviewHead: _reviewHead, ...launchFieldsWithoutReviewHead } = launchFields;
+const layerReviewHeadlessRegistration = launchRegistration(launchFieldsWithoutReviewHead);
+
+it.effect("a box that cannot report a review's turn starts no linked pinned review", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const thread = yield* makeBoxThread;
+
+      const { a, result } = yield* delegatePinnedReview(thread, {
+        projectRegistration: layerReviewHeadlessRegistration,
+      });
+
+      expect(result.isError).toBe(true);
+      expect(JSON.stringify(result.content)).toContain("does not take reviewHead");
+      expect(yield* Ref.get(thread.launched)).toBeNull();
+      const { subagents } = yield* a.threads.getThreadRecords(parentThreadId, ["subagents"]);
+      expect(subagents).toMatchObject([{ status: "failed" }]);
+      expect(subagents[0]?.result).toContain("Update T3.CodeShip on");
+      expect(subagents[0]?.review?.outcome).toBeUndefined();
+    }),
+  ).pipe(Effect.provide(NodeHttpServer.layerTest)),
 );
 
 // Taken for a project with no repository, a failed read asked for a target the thread did not need,
@@ -3699,6 +4050,130 @@ it.effect("follows an open task again after the laptop restarts", () =>
       expect(task).toMatchObject({ status: "completed", result: "Finished while you were away." });
     }),
   ).pipe(Effect.provide(NodeHttpServer.layerTest)),
+);
+
+/** The box gets the first launch, and the laptop is gone before its answer comes back. */
+const launchCutOffByRestart = Effect.gen(function* () {
+  const nativeFetch = yield* FetchHttpClient.Fetch;
+  const launchedAgain = yield* Deferred.make<void>();
+  let restarted = false;
+  const fetch: typeof globalThis.fetch = (input, init) => {
+    const body = init?.body instanceof Uint8Array ? new TextDecoder().decode(init.body) : null;
+    const rpc: { params?: { name?: string } } = body?.startsWith("{") ? JSON.parse(body) : {};
+    if (rpc.params?.name !== "t3_thread_launch") return nativeFetch(input, init);
+    if (restarted) {
+      Deferred.doneUnsafe(launchedAgain, Effect.void);
+      return nativeFetch(input, init);
+    }
+    void nativeFetch(input, init).catch(() => undefined);
+    return new Promise<Response>(() => {});
+  };
+  return {
+    fetch,
+    launchedAgain,
+    restart: () => {
+      restarted = true;
+    },
+  };
+});
+
+it.effect("a launch the box still holds when the laptop restarts is followed to its result", () =>
+  Effect.gen(function* () {
+    const cut = yield* launchCutOffByRestart;
+    return yield* Effect.scoped(
+      Effect.gen(function* () {
+        const thread = yield* makeBoxThread;
+        const held = yield* Deferred.make<void>();
+        const letGo = yield* Deferred.make<void>();
+        // The box takes the launch and is still preparing its thread when the laptop goes away.
+        const b = yield* serveBox(thread, boxProjects, {
+          beforeLaunch: () =>
+            Deferred.succeed(held, undefined).pipe(Effect.andThen(Deferred.await(letGo))),
+        });
+        const offers = yield* SubscriptionRef.make<
+          ReadonlyArray<ProviderContinuationRequests.ProviderContinuationRequest>
+        >([]);
+        const database = yield* SqlitePersistence.layerMemory.pipe(Layer.build);
+        // Its links outlive the restart, so the box knows it as the same link session.
+        const linking = yield* layerLinkingEnvironment(laptop).pipe(Layer.build);
+        const before = yield* makeLaptop(database, offers, linking);
+        yield* linkTo(before.links, b, "full-access");
+        yield* seedParent(before);
+        // A dead process never runs again, and its delegate cannot be interrupted mid-launch.
+        yield* delegateToBox(before).pipe(Effect.forkDetach);
+        yield* Deferred.await(held);
+        cut.restart();
+        const after = yield* makeLaptop(database, offers, linking);
+        const [open] = yield* after.projections.getOpenRemoteDelegatedTasks;
+        yield* after.remote.start();
+        // The box finishes the launch once this side has either asked for it again or given up.
+        const ended = yield* taskResult(after, open!.taskId).pipe(Effect.forkScoped);
+        yield* Deferred.await(cut.launchedAgain).pipe(Effect.raceFirst(Fiber.join(ended)));
+        yield* Deferred.succeed(letGo, undefined);
+        yield* Ref.set(thread.reply, "Finished after the restart.");
+        yield* Ref.set(thread.status, "completed");
+        yield* Deferred.succeed(thread.finished, undefined);
+        expect(yield* Fiber.join(ended)).toMatchObject({
+          status: "completed",
+          result: "Finished after the restart.",
+          remoteChild: { runId: boxRunId },
+        });
+        expect(yield* Ref.get(thread.stops)).toEqual([]);
+      }),
+    ).pipe(
+      Effect.provide(NodeHttpServer.layerTest),
+      Effect.provideService(FetchHttpClient.Fetch, cut.fetch),
+    );
+  }),
+);
+
+it.live(
+  "a task cancelled while the box still holds its launch has that thread stopped after the laptop restarts",
+  () =>
+    Effect.gen(function* () {
+      const cut = yield* launchCutOffByRestart;
+      return yield* Effect.scoped(
+        Effect.gen(function* () {
+          const thread = yield* makeBoxThread;
+          const held = yield* Deferred.make<void>();
+          const letGo = yield* Deferred.make<void>();
+          const b = yield* serveBox(thread, boxProjects, {
+            beforeLaunch: () =>
+              Deferred.succeed(held, undefined).pipe(Effect.andThen(Deferred.await(letGo))),
+          });
+          const offers = yield* SubscriptionRef.make<
+            ReadonlyArray<ProviderContinuationRequests.ProviderContinuationRequest>
+          >([]);
+          const database = yield* SqlitePersistence.layerMemory.pipe(Layer.build);
+          const linking = yield* layerLinkingEnvironment(laptop).pipe(Layer.build);
+          const before = yield* makeLaptop(database, offers, linking);
+          yield* linkTo(before.links, b, "full-access");
+          yield* seedParent(before);
+          yield* delegateToBox(before).pipe(Effect.forkDetach);
+          yield* Deferred.await(held);
+          const [open] = yield* before.projections.getOpenRemoteDelegatedTasks;
+          // Its stop finds no thread there yet.
+          const cancel = yield* before.call("task_cancel", { taskId: open!.taskId });
+          expect(cancel.isError, JSON.stringify(cancel.content)).toBe(false);
+          cut.restart();
+          const after = yield* makeLaptop(database, offers, linking);
+          yield* after.remote.start();
+          // Unbounded waits would hang the test where nothing is sent again.
+          yield* Deferred.await(cut.launchedAgain).pipe(Effect.timeoutOption(Duration.seconds(15)));
+          yield* Deferred.succeed(letGo, undefined);
+          const stopped = yield* Deferred.await(thread.interruptedOnce).pipe(
+            Effect.timeoutOption(Duration.seconds(15)),
+          );
+          const stops = yield* Ref.get(thread.stops);
+          expect(Option.isSome(stopped), `stops: ${JSON.stringify(stops)}`).toBe(true);
+          expect(stops).toContain("thread.stop");
+          expect(yield* taskResult(after, open!.taskId)).toMatchObject({ status: "cancelled" });
+        }),
+      ).pipe(
+        Effect.provide(NodeHttpServer.layerTest),
+        Effect.provideService(FetchHttpClient.Fetch, cut.fetch),
+      );
+    }),
 );
 
 it.effect("fails the task when the box revokes the link, and cancel interrupts it there", () =>
@@ -4426,6 +4901,41 @@ it.effect("the same key from another provider session is another task", () =>
       expect(second.taskId).not.toBe(first.taskId);
       expect(second.remoteChild.threadId).not.toBe(first.remoteChild.threadId);
       expect((yield* a.orchestrator.getThreadProjection(parentThreadId)).subagents).toHaveLength(2);
+    }),
+  ).pipe(Effect.provide(NodeHttpServer.layerTest)),
+);
+
+it.effect("a remote abort reports the stop without confirming an earlier reply", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const thread = yield* makeBoxThread;
+      const database = yield* SqlitePersistence.layerMemory.pipe(Layer.build);
+      const b = yield* serveBox(thread, boxProjects, {
+        abort: {
+          cause: { kind: "provider_fault", code: "transport_error" },
+          inFlightAtAbort: 1,
+          resumeBlocked: true,
+        },
+        settledCheckout: yield* SqlitePersistence.layerMemory.pipe(Layer.build),
+      });
+      const offers = yield* SubscriptionRef.make<
+        ReadonlyArray<ProviderContinuationRequests.ProviderContinuationRequest>
+      >([]);
+      const a = yield* makeLaptop(database, offers);
+      yield* linkTo(a.links, b, "full-access");
+      yield* seedParent(a);
+      const delegated = yield* delegateToBox(a);
+      yield* Ref.set(thread.reply, "Work in progress");
+      yield* Ref.set(thread.status, "failed");
+      yield* Deferred.succeed(thread.finished, undefined);
+      const task = yield* taskResult(a, delegated.taskId);
+      expect(task?.status).toBe("failed");
+      expect(task?.result).toContain("transport_error");
+      expect(task?.result).toContain("Escalate for attention");
+      expect(task?.result).not.toContain("Work in progress");
+      const sql = Context.get(database, SqlClient.SqlClient);
+      expect(yield* sql`SELECT task_id FROM pending_delegate_result_receipts`).toEqual([]);
+      expect(yield* Ref.get(thread.settles)).toEqual([]);
     }),
   ).pipe(Effect.provide(NodeHttpServer.layerTest)),
 );
@@ -6024,6 +6534,194 @@ it.effect.each([
         expect(yield* Ref.get(thread.settles)).toEqual(
           settled ? [delegated.remoteChild.threadId] : [],
         );
+      }),
+    ).pipe(Effect.provide(NodeHttpServer.layerTest)),
+);
+
+it.effect.each([
+  { settledCheckout: false, strip: false },
+  { settledCheckout: true, strip: false },
+  { settledCheckout: true, strip: true },
+  { settledCheckout: true, strip: true, changed: true },
+  { settledCheckout: true, strip: true, online: true },
+])(
+  "confirms the saved reply without a second settlement, even if a proxy drops the receipt %j",
+  ({ settledCheckout, strip, changed, online }) =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const nativeFetch = yield* FetchHttpClient.Fetch;
+        const seen: Array<[string | undefined, string]> = [];
+        const responseReady = yield* Deferred.make<void>();
+        const releaseResponse = Promise.withResolvers<void>();
+        let replayProbe: Promise<void> | undefined;
+        const scans = yield* Queue.unbounded<void>();
+        const settleFinished = yield* Deferred.make<void>();
+        const tracer = Tracer.make({
+          span(options) {
+            const span = new Tracer.NativeSpan(options);
+            const end = span.end.bind(span);
+            span.end = (endTime, exit) => {
+              end(endTime, exit);
+              if (span.name === "RemoteDelegation.replayReceipts")
+                Queue.offerUnsafe(scans, undefined);
+              if (span.name === "RemoteDelegation.settleThere")
+                Deferred.doneUnsafe(settleFinished, Effect.void);
+            };
+            return span;
+          },
+        });
+        const fetch: typeof globalThis.fetch = async (input, init) => {
+          if (init?.method === "GET" && replayProbe) await replayProbe;
+          const body =
+            init?.body instanceof Uint8Array ? new TextDecoder().decode(init.body) : null;
+          const rpc: { params?: { name?: string } } = body?.startsWith("{") ? JSON.parse(body) : {};
+          const headers = new Headers(init?.headers);
+          const receipt = headers.get("t3-delegate-receipt");
+          if (receipt === null) return nativeFetch(input, init);
+          seen.push([rpc.params?.name, receipt]);
+          const first = seen.length === 1;
+          if (strip && first) headers.delete("t3-delegate-receipt");
+          const response = await nativeFetch(input, { ...init, headers });
+          if (online && first) {
+            Deferred.doneUnsafe(responseReady, Effect.void);
+            await releaseResponse.promise;
+          }
+          return response;
+        };
+        return yield* Effect.gen(function* () {
+          const thread = yield* makeBoxThread;
+          const remoteDatabase = settledCheckout
+            ? yield* SqlitePersistence.layerMemory.pipe(Layer.build)
+            : undefined;
+          const b = yield* serveBox(
+            thread,
+            boxProjects,
+            remoteDatabase ? { settledCheckout: remoteDatabase } : {},
+          );
+          const offers = yield* SubscriptionRef.make<
+            ReadonlyArray<ProviderContinuationRequests.ProviderContinuationRequest>
+          >([]);
+          const database = yield* SqlitePersistence.layerMemory.pipe(Layer.build);
+          const result = "Checked the actual checkout.\n" + "x".repeat(22_000);
+          const local = Context.get(database, SqlClient.SqlClient);
+          const pending = local`SELECT receipt FROM pending_delegate_result_receipts`;
+          const sql = remoteDatabase && Context.get(remoteDatabase, SqlClient.SqlClient);
+          const linking = yield* Layer.build(layerLinkingEnvironment(laptop));
+          const saved = yield* Effect.scoped(
+            Effect.gen(function* () {
+              const a = yield* makeLaptop(database, offers, linking);
+              yield* a.remote.start();
+              yield* Queue.take(scans);
+              // Reach the first periodic scan while the read is in flight, before its two-minute timeout.
+              if (online) yield* TestClock.adjust("29 minutes");
+              yield* linkTo(a.links, b, "full-access");
+              yield* seedParent(a);
+              const delegated = yield* delegateToBox(a);
+              const child = delegated.remoteChild.threadId;
+              if (sql) {
+                const at = "2026-12-10T00:00:00.000Z";
+                yield* sql`INSERT INTO orchestration_v2_projection_threads
+              (thread_id,project_id,title,default_provider,runtime_mode,interaction_mode,created_at,updated_at,payload_json)
+              VALUES (${child},${boxProject},'Delegate','codex','full-access','default',${at},${at},'{}')`;
+                yield* sql`INSERT INTO orchestration_v2_projection_runs
+              (run_id,thread_id,ordinal,provider,status,requested_at,completed_at,payload_json)
+              VALUES (${boxRunId},${child},1,'codex','completed',${at},${at},'{}')`;
+                yield* sql`INSERT INTO orchestration_v2_projection_turn_items
+              (turn_item_id,thread_id,run_id,node_id,provider_thread_id,provider_turn_id,ordinal,type,status,updated_at,payload_json)
+              VALUES ('answer',${child},${boxRunId},'node','provider','turn',1,'assistant_message','completed',${at},${JSON.stringify({ text: result, streaming: false })})`;
+              }
+              yield* Ref.set(thread.reply, result);
+              yield* Ref.set(thread.status, "completed");
+              yield* Deferred.succeed(thread.finished, undefined);
+              expect((yield* taskResult(a, delegated.taskId))?.result).toBe(result);
+              if (online) {
+                yield* Deferred.await(responseReady);
+                yield* TestClock.adjust("1 minute").pipe(
+                  Effect.andThen(Queue.take(scans)),
+                  Effect.ensuring(Effect.sync(() => releaseResponse.resolve())),
+                );
+              }
+              // A scan skips an active settlement. Receiving the headers alone does not finish it.
+              yield* Deferred.await(settleFinished);
+              expect(yield* Ref.get(thread.settles)).toHaveLength(settledCheckout ? 0 : 1);
+              if (sql) {
+                expect(
+                  yield* sql`SELECT run_id, parent_thread_id, fingerprint FROM delegate_result_receipts WHERE thread_id=${child}`,
+                ).toEqual(
+                  strip
+                    ? []
+                    : [
+                        {
+                          run_id: boxRunId,
+                          parent_thread_id: parentThreadId,
+                          fingerprint: seen[0]?.[1],
+                        },
+                      ],
+                );
+              }
+              expect(seen).toEqual([
+                [
+                  "t3_thread_read",
+                  resultFingerprint(
+                    JSON.stringify([
+                      laptop.environmentId,
+                      parentThreadId,
+                      delegated.remoteChild.threadId,
+                      boxRunId,
+                      result,
+                    ]),
+                  ),
+                ],
+              ]);
+              if (!strip) expect(yield* pending).toEqual([]);
+              if (online) {
+                expect(yield* pending).toEqual([{ receipt: seen[0]![1] }]);
+                // The replay checks the peer's identity before reading. Even a slow probe must
+                // get its full timeout, so stop the clock exactly when the scan starts.
+                const releaseProbe = Promise.withResolvers<void>();
+                replayProbe = releaseProbe.promise;
+                yield* TestClock.adjust("30 minutes").pipe(
+                  Effect.ensuring(Effect.sync(() => releaseProbe.resolve())),
+                );
+                yield* Queue.take(scans);
+                expect(yield* pending).toEqual([]);
+                expect(seen).toEqual([seen[0], seen[0]]);
+                assert(sql);
+                expect(
+                  yield* sql`SELECT run_id, fingerprint FROM delegate_result_receipts WHERE thread_id=${child}`,
+                ).toEqual([{ run_id: boxRunId, fingerprint: seen[0]?.[1] }]);
+                yield* TestClock.adjust("30 minutes");
+                yield* Queue.take(scans);
+                expect(seen).toHaveLength(2);
+                expect(yield* Ref.get(thread.settles)).toHaveLength(0);
+              }
+              return delegated;
+            }),
+          );
+          if (strip && sql && !online) {
+            // A shutdown after storing the result must not lose a dropped confirmation. The
+            // restarted follower only reads status, even if the checkout now looks unsettled.
+            expect(yield* pending).toEqual([{ receipt: seen[0]![1] }]);
+            if (changed) {
+              yield* local`UPDATE pending_delegate_result_receipts SET receipt=${"c".repeat(64)}`;
+            }
+            const after = yield* makeLaptop(database, offers, linking);
+            yield* after.remote.start();
+            yield* Queue.take(scans);
+            expect(yield* pending).toEqual([]);
+            if (changed) {
+              expect(seen).toHaveLength(1);
+              expect(yield* sql`SELECT run_id FROM delegate_result_receipts`).toEqual([]);
+              return;
+            }
+            expect(seen).toEqual([seen[0], seen[0]]);
+            expect(yield* Ref.get(thread.settles)).toHaveLength(0);
+            expect(
+              yield* sql`SELECT run_id, fingerprint FROM delegate_result_receipts WHERE thread_id=${saved.remoteChild.threadId}`,
+            ).toEqual([{ run_id: boxRunId, fingerprint: seen[0]?.[1] }]);
+            expect((yield* taskResult(after, saved.taskId))?.result).toBe(result);
+          }
+        }).pipe(Effect.provideService(FetchHttpClient.Fetch, fetch), Effect.withTracer(tracer));
       }),
     ).pipe(Effect.provide(NodeHttpServer.layerTest)),
 );

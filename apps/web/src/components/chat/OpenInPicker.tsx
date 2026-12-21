@@ -247,6 +247,7 @@ export const OpenInPicker = memo(function OpenInPicker({
   const primaryControlLabel = compact ? t("Open file in preferred editor") : primaryLabel;
   const primaryControl = (
     <ThreadDetailsControl
+      usageId="open-in.editor"
       aria-label={primaryControlLabel}
       // Tooltip replaces the button data-slot, so toolbar theming needs a separate hook.
       data-toolbar-control=""
@@ -311,6 +312,7 @@ export const OpenInPicker = memo(function OpenInPicker({
               disabled={isHostEditorDenied}
               render={
                 <ThreadDetailsControl
+                  usageId="open-in.choose"
                   aria-label={t("Choose editor")}
                   data-toolbar-control=""
                   size={isPanel ? "sm" : "icon-xs"}

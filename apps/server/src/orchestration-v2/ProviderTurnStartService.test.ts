@@ -1,13 +1,19 @@
 // @effect-diagnostics nodeBuiltinImport:off -- The release CLI reads its thread bindings from SQLite.
 import * as NodeChildProcess from "node:child_process";
+import * as NodeUtil from "node:util";
 import * as NodeSqlite from "node:sqlite";
 import * as NodeFSP from "node:fs/promises";
 import * as ProviderRegistry from "../provider/ProviderRegistry.ts";
+import { ProviderInstanceRegistry } from "../provider/ProviderInstanceRegistry.ts";
 import {
   OPTION_NOT_SUPPORTED_FAILURE_CODE,
   ProviderOptionSelectionError,
 } from "@t3tools/provider-core/server/failure";
 import * as AccountRouting from "./AccountRouting.ts";
+import {
+  AUTO_ACCOUNT_USAGE_LIMITED_FAILURE_CODE,
+  AutoQuotaFundingUnverified,
+} from "./autoQuotaRetry.ts";
 import { linkDirectory } from "@t3tools/shared/testing/symlinks";
 import * as ProviderAdapterRegistry from "./ProviderAdapterRegistry.ts";
 import * as ProviderSkillsTestkit from "../provider/ProviderSkills.testkit.ts";
@@ -61,6 +67,7 @@ import { ProviderSetupError } from "@t3tools/contracts/providerSetup";
 import { AwakeSinceWake } from "@t3tools/shared/AwakeTime";
 import { gitOutputLine } from "@t3tools/shared/git";
 import * as HostProcess from "@t3tools/shared/HostProcess";
+import { isWindowsHost } from "@t3tools/shared/testing/hostPlatform";
 import * as NetService from "@t3tools/shared/Net";
 import * as Cause from "effect/Cause";
 import * as ConfigProvider from "effect/ConfigProvider";
@@ -79,9 +86,11 @@ import * as TestClock from "effect/testing/TestClock";
 import { Command } from "effect/cli";
 
 import { threadCommand } from "../cli/thread.ts";
+import { publishServer } from "../cli/service.testkit.ts";
 import * as ServerConfig from "../config.ts";
 import * as McpAppModelContext from "../mcpApps/McpAppModelContext.ts";
 import * as PreviewAgentActivity from "../preview/PreviewAgentActivity.ts";
+import { WorkspaceStatFs } from "../resourceTelemetry/HostResources.ts";
 import * as CheckpointService from "./CheckpointService.ts";
 import * as ProviderEventIngestor from "./ProviderEventIngestor.ts";
 import {
@@ -124,12 +133,16 @@ import {
 } from "../vcs/familyWorktreeCheckout.ts";
 import * as TerminalManager from "../terminal/Manager.ts";
 import { prepareLinkedWorktreeRemoval, windowsRemovalStage } from "../vcs/worktreeRemoval.ts";
+import { originalDemandId } from "./demandId.ts";
 import { layerNoTaskFolders, layerRealGit } from "./ProviderTurnStartService.testkit.ts";
 import * as WorktreeSetupTracker from "../project/WorktreeSetupTracker.ts";
 import * as ProjectService from "../project/ProjectService.ts";
 import * as ProjectSetupScriptRunner from "../project/ProjectSetupScriptRunner.ts";
 import * as ProviderAuthService from "../provider/ProviderAuthService.ts";
-import { CodexAppServerRequestError } from "effect-codex-app-server/errors";
+import {
+  CodexAppServerRequestError,
+  CodexAppServerTransportClosedError,
+} from "effect-codex-app-server/errors";
 import * as ServerSettings from "../serverSettings.ts";
 import { AutoQuotaRouting, QuotaRouteUnavailable } from "./AutoQuotaRouting.ts";
 import * as ContextHandoffService from "./ContextHandoffService.ts";
@@ -287,6 +300,7 @@ const addLiveWorktree = (workspaceRoot: string, worktreePath: string) =>
 
 function makeLocalCommandHarness(input: {
   readonly text: string;
+  readonly manualInstanceId?: ProviderInstanceId;
   readonly manualContinuation?: boolean;
   readonly automaticContinuation?: boolean;
   readonly nativeResumeUnsupported?: boolean;
@@ -311,6 +325,14 @@ function makeLocalCommandHarness(input: {
   readonly previousNativeSession?: boolean;
   readonly previousMessages?: ReadonlyArray<string>;
   readonly createdBy?: "agent" | "system";
+  readonly creationSource?: "web" | "mobile" | "mcp" | "server";
+  readonly idleCompaction?: "beforeCacheExpires" | "onReturn";
+  readonly demandId?: string;
+  readonly queueReleasedBy?: "client" | "mcp";
+  readonly queueReleasedForFailure?: boolean;
+  readonly explicitWorktreeRetry?: boolean;
+  readonly attemptReason?: OrchestrationV2ThreadProjection["attempts"][number]["reason"];
+  readonly memoryAdmission?: OrchestrationV2ThreadProjection["runs"][number]["memoryAdmission"];
   readonly scheduledTaskId?: ScheduledTaskId;
   readonly logoutFailure?: string;
   readonly openFailure?: unknown;
@@ -369,6 +391,8 @@ function makeLocalCommandHarness(input: {
   readonly pinnedReviewHead?: string;
   readonly pinnedReviewPath?: string;
   readonly pinnedReviewWorktree?: true;
+  /** The thread runs a review a linked environment delegated here, pinned to this commit. */
+  readonly linkedReviewHead?: string;
   readonly reviewCheckoutProblem?: WorkspaceGuard.WorkspaceGuard["Service"]["reviewCheckoutProblem"];
   /** The thread is an assignment-isolated review. */
   readonly reviewAssignment?: boolean;
@@ -378,6 +402,8 @@ function makeLocalCommandHarness(input: {
   readonly sessionLive?: boolean;
   /** Account routing says this turn would spend prepaid credits the user did not allow it. */
   readonly creditRefusal?: AccountRouting.CreditRefusal;
+  /** The fresh account check an Auto turn runs before its prompt is sent. */
+  readonly autoStartAccount?: ProviderRegistry.ProviderRegistry["Service"]["observeAutoStartAccount"];
   readonly activeTerminalWorkspaces?: ReadonlyArray<string>;
   readonly activeCommandCwds?: ReadonlyArray<string>;
   readonly occupiedWorkspaces?: ReadonlyArray<string>;
@@ -395,7 +421,7 @@ function makeLocalCommandHarness(input: {
   const providerSessionId = ProviderSessionId.make("new-provider-session");
   const oldProviderThreadId = ProviderThreadId.make("existing-native-provider-thread");
   const oldInstanceId = ProviderInstanceId.make("antigravity-personal");
-  const newInstanceId = ProviderInstanceId.make("codex-personal");
+  const newInstanceId = input.manualInstanceId ?? ProviderInstanceId.make("codex-personal");
   const checkpointScopeId = CheckpointScopeId.make("scope-native-account-command");
   const messageId = MessageId.make("message-native-account-command");
   const reviewTaskId = NodeId.make("review-task");
@@ -404,7 +430,20 @@ function makeLocalCommandHarness(input: {
       ? { automaticContinuationOfRunId: RunId.make("stopped-run") }
       : {}),
     ...(input.manualContinuation ? { manualContinuationOfRunId: RunId.make("stopped-run") } : {}),
-    ...(input.pinnedReviewHead === undefined ? {} : { outputSchema: { type: "object" } }),
+    ...(input.demandId === undefined ? {} : { demandId: input.demandId }),
+    ...(input.queueReleasedBy && { queueReleasedBy: input.queueReleasedBy }),
+    ...(input.memoryAdmission === undefined ? {} : { memoryAdmission: input.memoryAdmission }),
+    ...(input.queueReleasedForFailure
+      ? {
+          queueReleasedForFailure: {
+            runId: RunId.make("failed-run"),
+            completedAtMs: DateTime.toEpochMillis(now),
+          },
+        }
+      : {}),
+    ...(input.pinnedReviewHead === undefined && input.linkedReviewHead === undefined
+      ? {}
+      : { outputSchema: { type: "object" } }),
     id: runId,
     threadId,
     ordinal: 2,
@@ -454,7 +493,8 @@ function makeLocalCommandHarness(input: {
     attachments: [],
     streaming: false,
     createdBy: input.createdBy ?? "user",
-    creationSource: input.createdBy === undefined ? "web" : "mcp",
+    creationSource: input.creationSource ?? (input.createdBy === undefined ? "web" : "mcp"),
+    ...(input.idleCompaction === undefined ? {} : { idleCompaction: input.idleCompaction }),
     ...(input.scheduledTaskId === undefined ? {} : { scheduledTaskId: input.scheduledTaskId }),
     createdAt: now,
     updatedAt: now,
@@ -464,6 +504,7 @@ function makeLocalCommandHarness(input: {
       id: threadId,
       activeProviderThreadId: providerThreadId,
       projectId: ProjectId.make("project-native-account-command"),
+      modelSelection: run.modelSelection,
       runtimeMode: "full-access",
       interactionMode: "default",
       branch:
@@ -484,6 +525,16 @@ function makeLocalCommandHarness(input: {
       ...(input.pinnedReviewHead === undefined
         ? {}
         : { forkedFrom: { type: "node", nodeId: reviewTaskId } }),
+      ...(input.linkedReviewHead === undefined
+        ? {}
+        : {
+            delegatedFrom: {
+              environmentId: EnvironmentId.make("environment-laptop"),
+              threadId: ThreadId.make("thread-laptop-parent"),
+              title: "Laptop parent",
+              reviewHead: input.linkedReviewHead,
+            },
+          }),
     } as OrchestrationV2ThreadProjection["thread"],
     runs: [
       ...(input.previousNativeSession
@@ -509,10 +560,13 @@ function makeLocalCommandHarness(input: {
         providerInstanceId: newInstanceId,
         providerThreadId,
         providerTurnId: null,
-        reason: input.steeringRestart ? "steering_restart" : "initial",
+        reason: input.attemptReason ?? (input.steeringRestart ? "steering_restart" : "initial"),
         status: "pending",
         startedAt: null,
         completedAt: null,
+        ...(input.explicitWorktreeRetry === undefined
+          ? {}
+          : { explicitWorktreeRetry: input.explicitWorktreeRetry }),
       },
     ],
     nodes: [
@@ -1466,6 +1520,9 @@ function makeLocalCommandHarness(input: {
         ),
         Layer.mock(ProviderRegistry.ProviderRegistry)({
           getProviders: Effect.succeed([]),
+          ...(input.autoStartAccount === undefined
+            ? {}
+            : { observeAutoStartAccount: input.autoStartAccount }),
         }),
         Layer.mock(ProviderAdapterRegistry.ProviderAdapterRegistryV2)({
           list: () => Effect.succeed([ProviderInstanceId.make("claude_work")]),
@@ -1476,7 +1533,7 @@ function makeLocalCommandHarness(input: {
               select: input.retryAuto,
               withAdmission: (effect) => effect,
             }),
-        input.creditRefusal === undefined
+        input.creditRefusal === undefined && input.autoStartAccount === undefined
           ? Layer.empty
           : Layer.mock(AccountRouting.AccountRouting)({
               creditRefusal: () => Effect.succeed(input.creditRefusal ?? null),
@@ -1646,6 +1703,57 @@ const enqueueStart = (
     ]);
     return { storedEffect: outbox.get("effect:failed-start").pipe(Effect.map(Option.getOrThrow)) };
   });
+
+effectIt.effect.each(["stable", "changed", "stale"] as const)(
+  "only attributes a manual native turn with consistent cached login evidence (%s)",
+  (scenario) =>
+    Effect.gen(function* () {
+      const manualInstanceId = ProviderInstanceId.make("personal");
+      const harness = makeLocalCommandHarness({
+        text: "Continue",
+        nativeTurn: true,
+        goalDriver: "antigravity",
+        nativeGoals: false,
+        manualInstanceId,
+      });
+      let reads = 0;
+      const driverKind = ProviderDriverKind.make("antigravity");
+      const instance = {
+        instanceId: manualInstanceId,
+        enabled: true,
+        driverKind,
+        snapshot: {
+          getSnapshot: Effect.gen(function* () {
+            const now = yield* DateTime.now;
+            const checkedAt = DateTime.formatIso(
+              scenario === "stale" ? DateTime.subtract(now, { hours: 1 }) : now,
+            );
+            const accountKey = scenario === "changed" && ++reads > 1 ? "other" : "first";
+            return {
+              driver: driverKind,
+              instanceId: manualInstanceId,
+              enabled: true,
+              status: "ready",
+              auth: { status: "authenticated" },
+              checkedAt,
+              usageLimits: { accountKey, checkedAt, windows: [] },
+            };
+          }),
+        },
+      };
+      yield* harness.start.pipe(
+        Effect.provide(
+          Layer.mock(ProviderInstanceRegistry)({
+            getInstance: () => Effect.succeed(instance as never),
+          }),
+        ),
+      );
+      expect(harness.startRootRun).toHaveBeenCalledTimes(1);
+      const binding = harness.startRootRun.mock.calls[0]![0].attempt.quotaCalibrationBinding;
+      if (scenario === "stable") expect(binding).toMatch(/^[a-f0-9]{64}$/);
+      else expect(binding).toBeUndefined();
+    }),
+);
 
 effectIt.effect(
   "settles an exhausted start effect without claiming an external turn stopped",
@@ -2560,6 +2668,7 @@ effectIt.live.each([
   "local base ref",
   "significant Unicode branch suffix",
   "significant Unicode base suffix",
+  ...(!isWindowsHost ? (["singleton stricter modes", "family stricter modes"] as const) : []),
 ] as const)(
   "preserves the recorded pull request base from CLI release through provider start: %s",
   (scenario) =>
@@ -2612,6 +2721,15 @@ effectIt.live.each([
       yield* git(workspaceRoot, ["config", "user.email", "test@example.com"]);
       yield* fs.writeFileString(path.join(workspaceRoot, "README"), "shared history\n");
       yield* git(workspaceRoot, ["add", "README"]);
+      const modes = scenario.endsWith("stricter modes");
+      if (modes) {
+        yield* fs.makeDirectory(path.join(workspaceRoot, "tools"));
+        yield* fs.writeFileString(path.join(workspaceRoot, "tools/README"), "shared history\n");
+        yield* fs.writeFileString(path.join(workspaceRoot, "tools/run"), "executable\n");
+        yield* fs.writeFileString(path.join(workspaceRoot, "run"), "executable\n");
+        yield* git(workspaceRoot, ["add", "tools/README"]);
+        yield* git(workspaceRoot, ["add", "--chmod=+x", "tools/run", "run"]);
+      }
       yield* git(workspaceRoot, ["commit", "-m", "common root"]);
       const common = yield* git(workspaceRoot, ["rev-parse", "HEAD"]);
       yield* git(root, ["init", "--bare", path.join(root, "upstream.git")]);
@@ -2695,7 +2813,7 @@ effectIt.live.each([
           id + "-finished",
         );
       }
-      const queueRelease = Command.runWith(threadCommand, { version: "0.0.0" })([
+      const releaseArgs = [
         "release-worktree",
         thread.id,
         "--run",
@@ -2706,7 +2824,8 @@ effectIt.live.each([
         archive,
         "--base-dir",
         baseDir,
-      ]).pipe(
+      ];
+      const queueRelease = Command.runWith(threadCommand, { version: "0.0.0" })(releaseArgs).pipe(
         Effect.provide(
           Layer.merge(NetService.layer, ConfigProvider.layer(ConfigProvider.fromEnv({ env: {} }))),
         ),
@@ -2737,11 +2856,49 @@ effectIt.live.each([
           },
         });
       }
-      yield* queueRelease;
+      const permissions = (file: string) =>
+        fs.stat(path.join(worktreePath, file)).pipe(Effect.map((stat) => stat.mode & 0o777));
+      const ordinary = yield* permissions("README");
+      const executable = modes ? yield* permissions("run") : undefined;
+      if (modes) {
+        yield* publishServer(fs, baseDir);
+        yield* fs.chmod(path.join(worktreePath, "README"), 0o666);
+        const hold = yield* Effect.flip(queueRelease);
+        expect(hold.message).toMatch(/nonstandard permissions.*README/);
+        expect(hold.message).toContain(`umask ${process.umask().toString(8).padStart(4, "0")}`);
+        expect(yield* getWorkspaceInDatabase(dbPath, worktreePath)).toBeNull();
+        expect(yield* permissions("README")).toBe(0o666);
+        yield* fs.chmod(path.join(worktreePath, "README"), 0o644);
+        yield* fs.chmod(path.join(worktreePath, "tools/run"), 0o755);
+        // Change only the CLI child's umask. The test process owns the sweep and the follow-up.
+        const shellMask = process.umask() === 0o002 ? "0022" : "0002";
+        yield* Effect.promise((signal) =>
+          NodeUtil.promisify(NodeChildProcess.execFile)(
+            "/bin/sh",
+            [
+              "-c",
+              'umask "$1" && shift && exec "$@"',
+              "release",
+              shellMask,
+              process.execPath,
+              path.join(import.meta.dirname, "../bin.ts"),
+              "thread",
+              ...releaseArgs,
+            ],
+            { signal },
+          ),
+        );
+      } else yield* queueRelease;
       const queuedRow = yield* getWorkspaceInDatabase(dbPath, worktreePath);
       expect(queuedRow?.releaseStage).toBe("queued");
       const request = yield* decodeReleaseRequest(queuedRow!.requestJson!);
       expect(request.branch).toBe(branch);
+      if (modes) {
+        expect(request.posixUmask).toBe(process.umask());
+        const afterRestart = { ...request, posixUmask: process.umask() ^ 0o020 };
+        expect(yield* releaseHold(afterRestart, workspaceRoot)).toContain("umask changed");
+        expect(yield* permissions("README")).toBe(0o644);
+      }
       if (singleton) expect(request.family).toBeUndefined();
       else expect(request.family).toHaveLength(2);
       expect(yield* releaseHold(request, workspaceRoot)).toBeNull();
@@ -2786,6 +2943,13 @@ effectIt.live.each([
       expect(harness.startTurn).toHaveBeenCalledOnce();
       expect(yield* git(worktreePath, ["rev-parse", "HEAD"])).toBe(main);
       expect(yield* git(worktreePath, ["symbolic-ref", "HEAD"])).toBe("refs/heads/" + branch);
+      if (modes) {
+        expect(yield* permissions("README")).toBe(0o644);
+        expect(yield* permissions("tools/run")).toBe(0o755);
+        expect(yield* permissions("tools/README")).toBe(ordinary);
+        expect(yield* permissions("run")).toBe(executable);
+        expect(yield* fs.readFileString(path.join(worktreePath, "tools/run"))).toBe("executable\n");
+      }
       if (unicode) {
         expect(yield* gitWorkflow.currentBranch(worktreePath)).toBe(branch);
         expect(yield* git(workspaceRoot, ["rev-parse", "refs/heads/" + plainBranch])).toBe(main);
@@ -2918,6 +3082,7 @@ for (const scenario of [
   "interrupted with local files",
   "unrelated repository",
   "released with a foreign checkout",
+  "released with a full disk",
   "released with a local file",
   "project read failed before restore",
   "released with an empty directory",
@@ -3108,7 +3273,7 @@ for (const scenario of [
         yield* fileSystem.makeDirectory(worktreePath);
         if (scenario === "released with a local file")
           yield* fileSystem.writeFileString(path.join(worktreePath, "tracked"), "local copy");
-      } else if (setupPending || (!isNewThread && !removalInterrupted)) {
+      } else if (setupPending || (!newlyReleased && !removalInterrupted)) {
         yield* git(workspaceRoot, [
           "worktree",
           "add",
@@ -3155,7 +3320,18 @@ for (const scenario of [
         expect(harness.open).not.toHaveBeenCalled();
         expect((yield* getWorkspaceInDatabase(dbPath, worktreePath))?.releaseStage).toBe(stage);
       }
-      yield* scenario === "released with a local file" ? harness.startWithRetry : harness.start;
+      yield* scenario === "released with a local file" || scenario === "released with a full disk"
+        ? harness.startWithRetry
+        : harness.start;
+      if (scenario === "released with a full disk") {
+        expect(harness.open).not.toHaveBeenCalled();
+        expect(runSetup).not.toHaveBeenCalled();
+        expect(harness.projection().turnItems.at(-1)).toMatchObject({
+          failure: { message: expect.stringContaining("repository volume has 42 bytes free") },
+        });
+        expect(yield* fileSystem.exists(worktreePath)).toBe(false);
+        return;
+      }
       if (
         (removalInterrupted && !intactRemoval) ||
         scenario === "partially restored with an edited file" ||
@@ -3218,7 +3394,17 @@ for (const scenario of [
         }
         expect(harness.open).toHaveBeenCalledOnce();
       }
-    }).pipe(Effect.provide(layerRealGit), Effect.scoped),
+    }).pipe(
+      Effect.provide(layerRealGit),
+      scenario === "released with a full disk"
+        ? Effect.provideService(WorkspaceStatFs, async () => ({
+            blocks: 2 ** 31,
+            bsize: 1,
+            bavail: 42,
+          }))
+        : (effect) => effect,
+      Effect.scoped,
+    ),
   );
 }
 
@@ -4104,6 +4290,90 @@ effectIt.effect(
     }).pipe(Effect.provide(NodeServices.layer), Effect.scoped),
 );
 
+effectIt.effect.each(["ready", "branch moved", "pin lost"] as const)(
+  "waits for saved work setup before opening a provider (%s)",
+  (scenario) =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const gitWorkflow = yield* GitWorkflow.GitWorkflowService;
+      const root = yield* fs.realPath(
+        yield* fs.makeTempDirectoryScoped({ prefix: "t3-saved-setup-" }),
+      );
+      const project = path.join(root, "project");
+      const worktreesDir = path.join(root, "worktrees");
+      const worktreePath = path.join(worktreesDir, "project", "checkout");
+      const dbPath = yield* initOwnershipDb(path.join(root, "state"));
+      yield* fs.makeDirectory(project);
+      makeGitProject(project);
+      const branch = "feature/restore";
+      gitSync(project, ["worktree", "add", "-q", "-b", branch, worktreePath]);
+      const head = gitSync(project, ["rev-parse", "HEAD"]).trim();
+      const generation = "a".repeat(64);
+      const durableRef = `refs/archive/t3-saved/${generation}/${head}`;
+      gitSync(project, ["update-ref", durableRef, head]);
+      yield* seedReleaseStageInDatabase(dbPath, {
+        worktreePath,
+        state: "active",
+        releaseStage: "setup",
+        request: {
+          worktreePath,
+          branch,
+          durableRef,
+          head,
+          identity: "v2/original",
+          directoryIdentity: "v2/checkout",
+          threadId: ThreadId.make("thread-native-account-command"),
+          runId: RunId.make("finished"),
+          savedWork: {
+            generation,
+            projectId: ProjectId.make("project-native-account-command"),
+            common: path.join(project, ".git"),
+          },
+        },
+      });
+      const started = yield* Deferred.make<void>();
+      const done = yield* Deferred.make<ProjectSetupScriptRunner.ProjectSetupScriptCompletion>();
+      const harness = makeLocalCommandHarness({
+        text: "Continue",
+        fileSystem: fs,
+        worktreesDir,
+        worktreePath,
+        workspaceRoot: project,
+        gitWorkflow,
+        failReadsAfterRunning: true,
+        runSetup: () =>
+          Deferred.succeed(started, undefined).pipe(
+            Effect.as({
+              status: "started",
+              scriptId: "install",
+              scriptName: "Install",
+              scriptCommand: "install",
+              terminalId: "setup-install",
+              cwd: worktreePath,
+              async: true,
+              completion: Deferred.await(done),
+            } as const),
+          ),
+      });
+      const start = yield* harness.start.pipe(Effect.forkScoped);
+      yield* Effect.raceFirst(Deferred.await(started), Fiber.join(start));
+      expect(
+        yield* Deferred.isDone(started),
+        JSON.stringify(harness.projection().turnItems.at(-1)),
+      ).toBe(true);
+      expect(harness.open).not.toHaveBeenCalled();
+      if (scenario === "branch moved") gitSync(worktreePath, ["switch", "-c", "moved"]);
+      if (scenario === "pin lost") gitSync(project, ["update-ref", "-d", durableRef]);
+      yield* Deferred.succeed(done, { exitCode: 0, durationMs: 0 });
+      yield* Fiber.join(start);
+      expect(harness.open).toHaveBeenCalledTimes(scenario === "ready" ? 1 : 0);
+      expect((yield* getWorkspaceInDatabase(dbPath, worktreePath))?.releaseStage).toBe(
+        scenario === "ready" ? null : "setup",
+      );
+    }).pipe(Effect.provide(layerRealGit), Effect.scoped),
+);
+
 effectIt.effect("cancels recovered synchronous setup and unblocks the awaiting run", () =>
   Effect.gen(function* () {
     const fs = yield* FileSystem.FileSystem;
@@ -4190,6 +4460,49 @@ effectIt.effect("cancels recovered synchronous setup and unblocks the awaiting r
 );
 
 effectIt.effect(
+  "settles an automatic start on its first disk refusal even with retries enabled",
+  () =>
+    Effect.gen(function* () {
+      const fileSystem = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const worktreesDir = yield* fileSystem.makeTempDirectoryScoped({
+        prefix: "t3-recovery-disk-",
+      });
+      const worktreePath = path.join(worktreesDir, "project", "restore");
+      const workspaceRoot = path.join(worktreesDir, "repo");
+      yield* fileSystem.makeDirectory(workspaceRoot);
+      const harness = makeLocalCommandHarness({
+        text: "Continue",
+        automaticContinuation: true,
+        worktreesDir,
+        worktreePath,
+        workspaceRoot,
+        fileSystem,
+        realGuard: true,
+      });
+      harness.createWorktree.mockImplementation(() =>
+        Effect.fail(
+          new GitCommandError({
+            operation: "GitVcsDriver.createWorktree.preflight",
+            command: "git worktree add",
+            cwd: workspaceRoot,
+            reason: "disk_full",
+            freeBytes: 42,
+            detail: "The worktree volume has 42 bytes free. Free up space and retry.",
+          }),
+        ),
+      );
+      yield* harness.startWithRetry;
+      expect(harness.createWorktree).toHaveBeenCalledOnce();
+      expect(harness.open).not.toHaveBeenCalled();
+      expect(harness.projection().runs.at(-1)?.status).toBe("failed");
+      expect(harness.projection().turnItems.at(-1)).toMatchObject({
+        failure: { message: expect.stringContaining("worktree volume has 42 bytes free") },
+      });
+    }).pipe(Effect.provide(NodeServices.layer), Effect.scoped),
+);
+
+effectIt.effect(
   "preserves recreation interrupts and retries, then fails the final attempt before provider start",
   () =>
     Effect.gen(function* () {
@@ -4252,6 +4565,247 @@ effectIt.effect(
         },
       ]);
       expect(JSON.stringify(harness.events)).not.toContain("private git diagnostic");
+    }).pipe(Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)), Effect.scoped),
+);
+
+effectIt.effect(
+  "settles an automatic turn's breaker-tripping WorktreeRecreateError on attempt 1 instead of retrying into circuit_open",
+  () =>
+    Effect.gen(function* () {
+      const fileSystem = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const worktreesDir = yield* fileSystem.makeTempDirectoryScoped({
+        prefix: "t3-recreate-auto-breaker-",
+      });
+      const worktreePath = path.join(worktreesDir, "project", "restore");
+      const workspaceRoot = path.join(worktreesDir, "repo");
+      yield* fileSystem.makeDirectory(workspaceRoot);
+      const harness = makeLocalCommandHarness({
+        text: "Continue",
+        createdBy: "agent",
+        worktreesDir,
+        worktreePath,
+        workspaceRoot,
+        fileSystem,
+        realGuard: true,
+      });
+      harness.createWorktree.mockImplementation(() =>
+        Effect.fail(
+          new GitCommandError({
+            operation: "GitVcsDriver.createWorktree",
+            command: "git worktree add",
+            cwd: workspaceRoot,
+            detail: "fatal: generic recreate failure",
+          }),
+        ),
+      );
+
+      yield* harness.startWithRetry;
+
+      expect(harness.createWorktree).toHaveBeenCalledTimes(1);
+      expect(harness.projection().runs.at(-1)).toMatchObject({ status: "failed", startedAt: null });
+      expect(harness.projection().turnItems).toMatchObject([
+        {
+          type: "error",
+          failure: {
+            message: `Could not recreate the worktree for branch 'feature/restore' at ${worktreePath}.`,
+          },
+        },
+      ]);
+    }).pipe(Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)), Effect.scoped),
+);
+
+effectIt.effect(
+  "diagnoses branch_checked_out_in_worktree on attempt 1 and lets human onReturn compaction retry past a tripped breaker",
+  () =>
+    Effect.gen(function* () {
+      const fileSystem = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const worktreesDir = yield* fileSystem.makeTempDirectoryScoped({
+        prefix: "t3-recreate-branch-in-use-",
+      });
+      const worktreePath = path.join(worktreesDir, "project", "restore");
+      const workspaceRoot = path.join(worktreesDir, "repo");
+      yield* fileSystem.makeDirectory(workspaceRoot);
+
+      const initial = makeLocalCommandHarness({
+        text: "/compact",
+        previousMessages: ["Earlier prompt"],
+        idleCompaction: "onReturn",
+        demandId: originalDemandId("message", "thread-native-account-command", "owner-follow-up"),
+        worktreesDir,
+        worktreePath,
+        workspaceRoot,
+        fileSystem,
+        realGuard: true,
+      });
+      initial.tryHandlePromptCommand.mockReturnValue(Effect.succeed(false));
+      const branchInUse = Effect.fail(
+        new GitCommandError({
+          operation: "GitVcsDriver.createWorktree",
+          command: "git worktree add",
+          cwd: workspaceRoot,
+          detail: "git worktree add failed (branch_checked_out_in_worktree) Exit code 128.",
+          reason: "branch_checked_out_in_worktree",
+        }),
+      );
+      initial.createWorktree.mockReturnValue(branchInUse);
+
+      yield* initial.startWithRetry;
+
+      expect(initial.createWorktree).toHaveBeenCalledTimes(1);
+      expect(initial.projection().turnItems).toMatchObject([
+        {
+          type: "error",
+          failure: {
+            code: "workspace_missing:branch_in_use",
+            message: expect.stringContaining(
+              "its branch is already checked out in another worktree",
+            ),
+          },
+        },
+      ]);
+
+      // Background beforeCacheExpires compaction still respects the tripped breaker.
+      const backgroundCompact = makeLocalCommandHarness({
+        text: "/compact",
+        previousMessages: ["Earlier prompt"],
+        createdBy: "agent",
+        creationSource: "server",
+        idleCompaction: "beforeCacheExpires",
+        worktreesDir,
+        worktreePath,
+        workspaceRoot,
+        fileSystem,
+        realGuard: true,
+      });
+      backgroundCompact.tryHandlePromptCommand.mockReturnValue(Effect.succeed(false));
+      backgroundCompact.createWorktree.mockReturnValue(branchInUse);
+      yield* backgroundCompact.startWithRetry;
+      expect(backgroundCompact.createWorktree).not.toHaveBeenCalled();
+      expect(backgroundCompact.projection().turnItems).toMatchObject([
+        {
+          type: "error",
+          failure: {
+            code: "workspace_missing:circuit_open",
+            message: expect.stringContaining("the last automatic recovery failed"),
+          },
+        },
+      ]);
+
+      const legacyMemoryAdmission = {
+        waitingSince: DateTime.makeUnsafe("2026-09-04T11:55:00Z"),
+        admittedAt: DateTime.makeUnsafe("2026-09-04T12:00:00Z"),
+      };
+      for (const release of [
+        { queueReleasedBy: "mcp" as const },
+        { queueReleasedBy: "mcp" as const, queueReleasedForFailure: true },
+        { queueReleasedForFailure: true },
+        { queueReleasedBy: "client" as const, explicitWorktreeRetry: false },
+        { explicitWorktreeRetry: false },
+        {
+          attemptReason: "provider_recovery" as const,
+          explicitWorktreeRetry: false,
+          queueReleasedBy: "client" as const,
+        },
+        { attemptReason: "provider_recovery" as const, queueReleasedBy: "client" as const },
+        {
+          attemptReason: "retry" as const,
+          explicitWorktreeRetry: false,
+          queueReleasedBy: "client" as const,
+        },
+        { attemptReason: "retry" as const },
+        { memoryAdmission: legacyMemoryAdmission },
+        { queueReleasedBy: "client" as const, memoryAdmission: legacyMemoryAdmission },
+      ]) {
+        const unattended = makeLocalCommandHarness({
+          text: "Continue",
+          creationSource: "web",
+          ...release,
+          worktreesDir,
+          worktreePath,
+          workspaceRoot,
+          fileSystem,
+          realGuard: true,
+        });
+        unattended.createWorktree.mockReturnValue(branchInUse);
+        yield* unattended.startWithRetry;
+        expect(unattended.createWorktree).not.toHaveBeenCalled();
+        expect(unattended.projection().turnItems).toMatchObject([
+          { type: "error", failure: { code: "workspace_missing:circuit_open" } },
+        ]);
+      }
+
+      for (const explicit of [
+        { queueReleasedBy: "client" as const },
+        { queueReleasedBy: "mcp" as const, explicitWorktreeRetry: true },
+        { memoryAdmission: legacyMemoryAdmission, explicitWorktreeRetry: true },
+        { attemptReason: "steering_restart" as const, explicitWorktreeRetry: true },
+      ]) {
+        const resumedQueued = makeLocalCommandHarness({
+          text: "Continue",
+          createdBy: "agent",
+          ...explicit,
+          worktreesDir,
+          worktreePath,
+          workspaceRoot,
+          fileSystem,
+          realGuard: true,
+        });
+        resumedQueued.createWorktree.mockReturnValue(branchInUse);
+        yield* resumedQueued.startWithRetry;
+        expect(resumedQueued.createWorktree).toHaveBeenCalledTimes(1);
+        expect(resumedQueued.projection().turnItems).toMatchObject([
+          {
+            type: "error",
+            failure: {
+              code: "workspace_missing:branch_in_use",
+              message: expect.stringContaining(
+                "its branch is already checked out in another worktree",
+              ),
+            },
+          },
+        ]);
+      }
+
+      // A human return compaction in web or mobile bypasses circuit_open and retries recovery.
+      for (const creationSource of ["web", "mobile"] as const) {
+        const humanOnReturn = makeLocalCommandHarness({
+          text: "/compact",
+          previousMessages: ["Earlier prompt"],
+          creationSource,
+          idleCompaction: "onReturn",
+          ...(creationSource === "web"
+            ? {
+                demandId: originalDemandId(
+                  "message",
+                  "thread-native-account-command",
+                  "owner-follow-up-2",
+                ),
+              }
+            : {}),
+          worktreesDir,
+          worktreePath,
+          workspaceRoot,
+          fileSystem,
+          realGuard: true,
+        });
+        humanOnReturn.tryHandlePromptCommand.mockReturnValue(Effect.succeed(false));
+        humanOnReturn.createWorktree.mockReturnValue(branchInUse);
+        yield* humanOnReturn.startWithRetry;
+        expect(humanOnReturn.createWorktree).toHaveBeenCalledTimes(1);
+        expect(humanOnReturn.projection().turnItems).toMatchObject([
+          {
+            type: "error",
+            failure: {
+              code: "workspace_missing:branch_in_use",
+              message: expect.stringContaining(
+                "its branch is already checked out in another worktree",
+              ),
+            },
+          },
+        ]);
+      }
     }).pipe(Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)), Effect.scoped),
 );
 
@@ -5729,6 +6283,62 @@ effectIt.effect.each([
     }),
 );
 
+effectIt.effect.each(["decision", "owner", "thread"] as const)(
+  "refuses an Auto account switch with no matching proof from the %s before starting a turn",
+  (kind) =>
+    Effect.gen(function* () {
+      const harness = makeLocalCommandHarness({
+        text: "Use the recovery account",
+        nativeTurn: true,
+      });
+      const projection = harness.projection();
+      const current = projection.runs.at(-1)!;
+      const previous = {
+        ...current.modelSelection,
+        instanceId: ProviderInstanceId.make("prior-owner"),
+      };
+      const decision = {
+        version: 1 as const,
+        selection: previous,
+        driver: ProviderDriverKind.make("codex"),
+        entitlement: null,
+        workClass: "interactive" as const,
+        decidedAt: "2026-11-01T00:00:00Z",
+        reason: "only_available" as const,
+        alternative: null,
+        observedAt: null,
+        resetsAt: null,
+        inventory: "unknown" as const,
+      };
+      const owner = {
+        ...current,
+        id: RunId.make("auto-owner"),
+        ordinal: current.ordinal - 1,
+        modelSelection: previous,
+        autoRoute: decision,
+        status: "completed" as const,
+      };
+      harness.setProjection({
+        ...projection,
+        thread: {
+          ...projection.thread,
+          ...(kind === "owner" ? { autoRouteOwnerRunId: owner.id } : {}),
+          ...(kind === "thread" ? { modelSelection: { ...previous, quotaAwareAuto: true } } : {}),
+        },
+        runs: [owner, { ...current, ...(kind === "decision" ? { autoRoute: decision } : {}) }],
+      });
+      yield* harness.start;
+      expect(harness.startTurn).not.toHaveBeenCalled();
+      expect(harness.projection().runs.at(-1)?.status).toBe("failed");
+      expect(harness.projection().turnItems).toContainEqual(
+        expect.objectContaining({
+          type: "error",
+          failure: expect.objectContaining({ code: "auto_quota_funding_unverified" }),
+        }),
+      );
+    }),
+);
+
 effectIt.effect.each(["owned", "restored", "pinned"] as const)(
   "prepares a subsequent %s turn from the durable thread owner",
   (kind) =>
@@ -5791,6 +6401,101 @@ effectIt.effect.each(["owned", "restored", "pinned"] as const)(
     }),
 );
 
+const routeThroughAuto = (
+  harness: ReturnType<typeof makeLocalCommandHarness>,
+  driver: ProviderDriverKind,
+  workClass: "interactive" | "scheduled",
+) => {
+  const projection = harness.projection();
+  const run = projection.runs.at(-1)!;
+  const decision = {
+    version: 1 as const,
+    driver,
+    selection: run.modelSelection,
+    entitlement: null,
+    workClass,
+    decidedAt: "2026-11-01T00:00:00Z",
+    reason: "only_available" as const,
+    alternative: null,
+    observedAt: null,
+    resetsAt: null,
+    inventory: "unknown" as const,
+  };
+  harness.setProjection({
+    ...projection,
+    runs: projection.runs.map((current) =>
+      current.id === run.id ? { ...current, autoRoute: decision } : current,
+    ),
+  });
+  return decision;
+};
+
+// regression: AB#12873 an Auto account check a busy machine held past its deadline failed a wake turn for good
+effectIt.effect.each([
+  {
+    case: "did not finish",
+    check: () => Effect.fail(new ProviderRegistry.AutoStartAccountUnanswered()),
+    class: "transport_error",
+    code: ORCHESTRATION_V2_PROMPT_NOT_SENT_FAILURE_CODE,
+  },
+  {
+    case: "found no ready account",
+    check: () => Effect.succeed(null),
+    class: "provider_error",
+    code: "turn_start_failed",
+  },
+] as const)("settles a wake turn whose Auto account check $case as $class", (row) =>
+  Effect.gen(function* () {
+    const harness = makeLocalCommandHarness({
+      text: "Delegated task finished.",
+      createdBy: "agent",
+      nativeTurn: true,
+      autoStartAccount: row.check,
+    });
+    const projection = harness.projection();
+    const current = projection.runs.at(-1)!;
+    const owner = {
+      ...current,
+      id: RunId.make("original-auto-owner"),
+      ordinal: current.ordinal - 1,
+      status: "completed" as const,
+      autoRoute: {
+        version: 1 as const,
+        selection: current.modelSelection,
+        driver: ProviderDriverKind.make("codex"),
+        entitlement: null,
+        workClass: "interactive" as const,
+        decidedAt: "2026-11-01T00:00:00Z",
+        reason: "only_available" as const,
+        alternative: null,
+        observedAt: null,
+        resetsAt: null,
+        inventory: "unknown" as const,
+      },
+    };
+    harness.setProjection({
+      ...projection,
+      thread: { ...projection.thread, autoRouteOwnerRunId: owner.id },
+      runs: [owner, current],
+    });
+    const failures: Array<OrchestrationV2ProviderFailure> = [];
+    harness.startRootRun.mockImplementation((runInput) =>
+      Effect.gen(function* () {
+        const turn = yield* runInput.prepareTurn!(
+          { ...runInput, threadId: runInput.run.threadId, runId: runInput.run.id } as never,
+          false,
+        );
+        const refused = yield* Effect.flip(turn.turnInput.verifyAutoFunding!);
+        failures.push(yield* runInput.startFailure(refused));
+      }).pipe(Effect.orDie),
+    );
+
+    yield* harness.start;
+
+    expect(failures).toEqual([expect.objectContaining({ class: row.class, code: row.code })]);
+  }),
+);
+
 effectIt.effect.each([
   { step: "open", known: true, tag: "CursorModelUnavailableError" },
   { step: "load", known: true, tag: "CursorModelUnavailableError" },
@@ -5811,27 +6516,7 @@ effectIt.effect.each([
         retryAuto,
         ...(row.step === "open" ? { openFailure: local } : { ensureThreadFailure: local }),
       });
-      const projection = harness.projection();
-      const run = projection.runs.at(-1)!;
-      const decision = {
-        version: 1 as const,
-        driver: ProviderDriverKind.make("codex"),
-        selection: run.modelSelection,
-        entitlement: null,
-        workClass: "interactive" as const,
-        decidedAt: "2026-11-01T00:00:00Z",
-        reason: "only_available" as const,
-        alternative: null,
-        observedAt: null,
-        resetsAt: null,
-        inventory: "unknown" as const,
-      };
-      harness.setProjection({
-        ...projection,
-        runs: projection.runs.map((current) =>
-          current.id === run.id ? { ...current, autoRoute: decision } : current,
-        ),
-      });
+      const decision = routeThroughAuto(harness, ProviderDriverKind.make("codex"), "interactive");
       yield* harness.start;
       expect(retryAuto).toHaveBeenCalledTimes(row.known ? 1 : 0);
       expect(harness.projection().runs.at(-1)?.autoRouteRefusals).toEqual(
@@ -5882,27 +6567,8 @@ effectIt.effect.each([
           },
         }),
       });
-      const projection = harness.projection();
-      const run = projection.runs.at(-1)!;
-      const decision = {
-        version: 1 as const,
-        driver,
-        selection: run.modelSelection,
-        entitlement: null,
-        workClass: "scheduled" as const,
-        decidedAt: "2026-11-01T00:00:00Z",
-        reason: "only_available" as const,
-        alternative: null,
-        observedAt: null,
-        resetsAt: null,
-        inventory: "unknown" as const,
-      };
-      harness.setProjection({
-        ...projection,
-        runs: projection.runs.map((current) =>
-          current.id === run.id ? { ...current, autoRoute: decision } : current,
-        ),
-      });
+      routeThroughAuto(harness, driver, "scheduled");
+      const run = harness.projection().runs.at(-1)!;
       yield* harness.start;
       expect(retryAuto).toHaveBeenCalledTimes(1);
       expect(harness.recordedSilentRefusals).toMatchObject([
@@ -5916,19 +6582,34 @@ effectIt.effect.each([
     }),
 );
 
-effectIt.effect("leaves the run starting when a session-open failure will be retried", () =>
-  Effect.gen(function* () {
-    const harness = makeLocalCommandHarness({
-      text: "Continue",
-      openFailure: new Error("provider session rejected"),
-    });
+const catalogNotLoaded = new ProviderSetupError({
+  instanceId: ProviderInstanceId.make("codex-personal"),
+  operation: "models",
+  detail: "Could not load your ChatGPT models. Check your connection and retry.",
+  retryable: true,
+});
 
-    const error = yield* harness.startWithRetry.pipe(Effect.flip);
+effectIt.effect.each([
+  { name: "an unknown failure", openFailure: new Error("provider session rejected"), auto: false },
+  { name: "a ChatGPT model list that did not load", openFailure: catalogNotLoaded, auto: false },
+  { name: "a ChatGPT model list that did not load", openFailure: catalogNotLoaded, auto: true },
+])(
+  "leaves the run starting when $name at session open will be retried (Auto with no other route: $auto)",
+  ({ openFailure, auto }) =>
+    Effect.gen(function* () {
+      const retryAuto = vi.fn(() =>
+        Effect.fail(new QuotaRouteUnavailable({ message: "No alternative" })),
+      );
+      const harness = makeLocalCommandHarness({ text: "Continue", openFailure, retryAuto });
+      if (auto) routeThroughAuto(harness, ProviderDriverKind.make("codex"), "interactive");
 
-    expect(error._tag).toBe("ProviderTurnStartError");
-    expect(harness.writeIfRunCurrent).not.toHaveBeenCalled();
-    expect(harness.projection().runs.at(-1)?.status).toBe("starting");
-  }),
+      const error = yield* harness.startWithRetry.pipe(Effect.flip);
+
+      expect(error._tag).toBe("ProviderTurnStartError");
+      expect(retryAuto).toHaveBeenCalledTimes(auto ? 1 : 0);
+      expect(harness.writeIfRunCurrent).not.toHaveBeenCalled();
+      expect(harness.projection().runs.at(-1)?.status).toBe("starting");
+    }),
 );
 
 effectIt.effect(
@@ -6130,6 +6811,8 @@ effectIt.effect(
 
 const START_FAILURE_MESSAGE =
   "The provider could not start this turn. Retry the turn; if it keeps failing, check the provider setup and server logs.";
+const AUTO_LIMITED_MESSAGE = "The account Auto chose for this chat has reached its usage limit.";
+const AUTO_LIMIT_RESET_AT = "2026-12-15T04:00:00.000Z";
 
 effectIt.effect.each([
   {
@@ -6216,6 +6899,75 @@ effectIt.effect.each([
     class: "transport_error",
     code: ORCHESTRATION_V2_PROMPT_NOT_SENT_FAILURE_CODE,
   },
+  // regression: AB#12873 a wake turn on a busy machine was lost to an account check it outwaited
+  {
+    case: "for an Auto account check that did not finish",
+    cause: "account check did not finish",
+    beforePrompt: true,
+    pause: undefined,
+    sinceWakeMs: undefined,
+    class: "transport_error",
+    code: ORCHESTRATION_V2_PROMPT_NOT_SENT_FAILURE_CODE,
+  },
+  {
+    case: "on Antigravity, for an Auto account check that did not finish",
+    driver: "antigravity",
+    cause: "account check did not finish",
+    beforePrompt: true,
+    pause: undefined,
+    sinceWakeMs: undefined,
+    class: "transport_error",
+    code: ORCHESTRATION_V2_PROMPT_NOT_SENT_FAILURE_CODE,
+  },
+  // regression: AB#12873 a wake turn whose session was released before it began was lost
+  {
+    case: "for a session released before the turn held it",
+    cause: "session released before the turn",
+    beforePrompt: true,
+    pause: undefined,
+    sinceWakeMs: undefined,
+    class: "transport_error",
+    code: ORCHESTRATION_V2_PROMPT_NOT_SENT_FAILURE_CODE,
+  },
+  {
+    case: "on Antigravity, for a session released before the turn held it",
+    driver: "antigravity",
+    cause: "session released before the turn",
+    beforePrompt: true,
+    pause: undefined,
+    sinceWakeMs: undefined,
+    class: "transport_error",
+    code: ORCHESTRATION_V2_PROMPT_NOT_SENT_FAILURE_CODE,
+  },
+  {
+    case: "for a sign-in that changed before the turn held its session",
+    cause: "sign-in changed before the turn",
+    beforePrompt: true,
+    pause: undefined,
+    sinceWakeMs: undefined,
+    class: "transport_error",
+    code: ORCHESTRATION_V2_PROMPT_NOT_SENT_FAILURE_CODE,
+  },
+  // A wait does not lift a usage limit: the run waits for its reset instead of a resend.
+  {
+    case: "30 seconds after a wake, for an Auto account its usage limit holds",
+    cause: "Auto account at its usage limit",
+    beforePrompt: true,
+    pause: undefined,
+    sinceWakeMs: 30_000,
+    class: "usage_limit",
+    code: AUTO_ACCOUNT_USAGE_LIMITED_FAILURE_CODE,
+  },
+  {
+    case: "on Antigravity, for an Auto account its usage limit holds",
+    driver: "antigravity",
+    cause: "Auto account at its usage limit",
+    beforePrompt: true,
+    pause: undefined,
+    sinceWakeMs: undefined,
+    class: "usage_limit",
+    code: AUTO_ACCOUNT_USAGE_LIMITED_FAILURE_CODE,
+  },
   {
     case: "for Claude settings the account worker failed to read",
     cause: "settings read failed",
@@ -6250,7 +7002,7 @@ effectIt.effect.each([
     const { pause } = row;
     const harness = makeLocalCommandHarness({ text: "Continue", nativeTurn: true });
     const failures: Array<OrchestrationV2ProviderFailure> = [];
-    const driver = ProviderDriverKind.make("claudeAgent");
+    const driver = ProviderDriverKind.make("driver" in row ? row.driver : "claudeAgent");
     const registrationTimeout = new ClaudeMcpRegistrationTimeoutError({
       slept: false,
       stalled: false,
@@ -6276,6 +7028,27 @@ effectIt.effect.each([
       "settings read failed": new ClaudeSettingsResolveError({
         phase: "account-worker",
         kind: "nonzero-exit",
+      }),
+      "account check did not finish": new ProviderRegistry.AutoStartAccountUnanswered(),
+      "session released before the turn":
+        new ProviderSessionManager.ProviderSessionReleasedBeforeTurnError({
+          providerSessionId: ProviderSessionId.make("provider-session:start-failure"),
+          signInChanging: false,
+        }),
+      "sign-in changed before the turn":
+        new ProviderSessionManager.ProviderSessionReleasedBeforeTurnError({
+          providerSessionId: ProviderSessionId.make("provider-session:start-failure"),
+          signInChanging: true,
+        }),
+      "Auto account at its usage limit": new AutoQuotaFundingUnverified({
+        message: AUTO_LIMITED_MESSAGE,
+        failure: {
+          class: "usage_limit",
+          message: AUTO_LIMITED_MESSAGE,
+          code: AUTO_ACCOUNT_USAGE_LIMITED_FAILURE_CODE,
+          retryable: true,
+          resetAt: AUTO_LIMIT_RESET_AT,
+        },
       }),
     } as const;
     const cause = Object.hasOwn(causes, row.cause)
@@ -6316,6 +7089,14 @@ effectIt.effect.each([
       "missing --append-system-prompt text": { message: cause.message },
       "settings read timed out": { message: cause.message },
       "settings read failed": { message: cause.message },
+      "account check did not finish": { message: START_FAILURE_MESSAGE },
+      "session released before the turn": { message: START_FAILURE_MESSAGE },
+      "sign-in changed before the turn": { message: START_FAILURE_MESSAGE },
+      "Auto account at its usage limit": {
+        message: AUTO_LIMITED_MESSAGE,
+        retryable: true,
+        resetAt: AUTO_LIMIT_RESET_AT,
+      },
     } as const;
     expect(failures).toEqual([
       expect.objectContaining({
@@ -6472,6 +7253,23 @@ effectIt.effect("fails rather than retries a provider thread request with an unk
   }),
 );
 
+effectIt.effect(
+  "leaves the run starting for a retry when the Codex connection closed (AB#12148)",
+  () =>
+    Effect.gen(function* () {
+      const harness = makeLocalCommandHarness({
+        text: "Continue",
+        ensureThreadFailure: new CodexAppServerTransportClosedError(),
+      });
+
+      const error = yield* harness.startWithRetry.pipe(Effect.flip);
+
+      expect(error._tag).toBe("ProviderTurnStartError");
+      expect(harness.startRootRun).not.toHaveBeenCalled();
+      expect(harness.projection().runs.at(-1)?.status).toBe("starting");
+    }),
+);
+
 effectIt.effect("fails rather than starts a fresh thread when a resume outcome is unknown", () =>
   Effect.gen(function* () {
     const harness = makeLocalCommandHarness({
@@ -6492,30 +7290,58 @@ effectIt.effect("fails rather than starts a fresh thread when a resume outcome i
   }),
 );
 
-effectIt.effect("fails the run without a retry when the provider needs sign-in", () =>
+effectIt.effect(
+  "retries rather than starts a fresh thread when a resume loses its connection",
+  () =>
+    Effect.gen(function* () {
+      const harness = makeLocalCommandHarness({
+        text: "Continue",
+        resumeFailure: new ProviderAdapter.ProviderAdapterEventStreamError({
+          driver: ProviderDriverKind.make("codex"),
+          providerSessionId: ProviderSessionId.make("resume-provider-session"),
+          cause: new CodexAppServerTransportClosedError(),
+        }),
+      });
+
+      const error = yield* harness.startWithRetry.pipe(Effect.flip);
+
+      expect(error._tag).toBe("ProviderTurnStartError");
+      expect(harness.freshThread).not.toHaveBeenCalled();
+      expect(harness.startRootRun).not.toHaveBeenCalled();
+      expect(harness.projection().runs.at(-1)?.status).toBe("starting");
+    }),
+);
+
+effectIt.effect.each([
+  {
+    name: "the provider needs sign-in",
+    openFailure: new ProviderAdapter.ProviderAdapterOpenSessionError({
+      driver: ProviderDriverKind.make("antigravity"),
+      providerSessionId: ProviderSessionId.make("new-provider-session"),
+      requiresSignIn: true,
+    }),
+    message: "Failed to open antigravity provider session new-provider-session.",
+  },
+  {
+    name: "provider setup refuses the session",
+    openFailure: new ProviderSetupError({
+      instanceId: ProviderInstanceId.make("codex"),
+      operation: "models",
+      detail: "Could not load your ChatGPT models. Check your connection and retry.",
+      retryable: false,
+    }),
+    message: "Could not load your ChatGPT models. Check your connection and retry.",
+  },
+])("fails the run without a retry when $name", ({ openFailure, message }) =>
   Effect.gen(function* () {
-    const harness = makeLocalCommandHarness({
-      text: "Continue",
-      openFailure: new ProviderAdapter.ProviderAdapterOpenSessionError({
-        driver: ProviderDriverKind.make("antigravity"),
-        providerSessionId: ProviderSessionId.make("new-provider-session"),
-        requiresSignIn: true,
-      }),
-    });
+    const harness = makeLocalCommandHarness({ text: "Continue", openFailure });
 
     yield* harness.startWithRetry;
 
     expect(harness.open).toHaveBeenCalledOnce();
     expect(harness.projection().runs.at(-1)?.status).toBe("failed");
     expect(harness.projection().turnItems).toMatchObject([
-      {
-        type: "error",
-        status: "failed",
-        failure: {
-          class: "provider_error",
-          message: "Failed to open antigravity provider session new-provider-session.",
-        },
-      },
+      { type: "error", status: "failed", failure: { class: "provider_error", message } },
     ]);
   }),
 );
@@ -8764,6 +9590,31 @@ effectIt.effect.each([
     expect(harness.startRootRun).not.toHaveBeenCalled();
     expect(harness.settledRuns).toEqual(["failed"]);
   }),
+);
+
+effectIt.effect.each([
+  { head: pinnedHead, starts: 1 },
+  { head: "b".repeat(40), starts: 0 },
+] as const)(
+  "starts a linked environment's pinned reviewer only on a checkout at $head",
+  ({ head, starts }) =>
+    Effect.gen(function* () {
+      const harness = makeLocalCommandHarness({
+        text: "Review the commit",
+        nativeTurn: true,
+        linkedReviewHead: pinnedHead,
+        worktreePath: "/tmp/review",
+        gitWorkflowMock: {
+          currentBranch: () => Effect.succeed("feature/restore"),
+          resolveCommit: () => Effect.succeed({ commitSha: head }),
+        },
+      });
+
+      yield* harness.start;
+
+      expect(harness.startRootRun).toHaveBeenCalledTimes(starts);
+      expect(harness.settledRuns).toEqual(starts === 1 ? [] : ["failed"]);
+    }),
 );
 
 effectIt.effect("starts a pinned reviewer whose checkout is at the commit", () =>

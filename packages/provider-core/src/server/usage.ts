@@ -107,16 +107,22 @@ export interface ProviderUsageScanInput<Config> {
   readonly awaitRefresh: boolean;
 }
 
-interface ProviderUsageRateModel {
+interface ProviderUsageReaderCommon {
   /**
    * The rate-table name for a model ID this provider records with a separate `rateModel`, so
    * usage mapped onto that ID prices like the provider's own records of it.
    */
   readonly rateModel?: (model: string) => string;
+  /**
+   * The environment variables whose values decide what this reader reads: its folders or its
+   * accounts. The usage key clients keep answers under covers their host values, so a restart
+   * that changes one drops answers read from the old places.
+   */
+  readonly environmentVariables: ReadonlyArray<string>;
 }
 
 export type ProviderUsageReader<Config, R> =
-  | (ProviderUsageRateModel & {
+  | (ProviderUsageReaderCommon & {
       readonly kind: "transcripts";
       readonly provider: UsageProviderKind;
       readonly format: TranscriptUsageFormat<unknown>;
@@ -137,7 +143,7 @@ export type ProviderUsageReader<Config, R> =
         R
       >;
     })
-  | (ProviderUsageRateModel & {
+  | (ProviderUsageReaderCommon & {
       readonly kind: "scan";
       readonly provider: UsageProviderKind;
       /** Fails only when the whole usage read cannot go on; an unreadable source is a status. */

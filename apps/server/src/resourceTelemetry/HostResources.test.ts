@@ -7,6 +7,7 @@ import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
+import * as Path from "effect/Path";
 import * as PlatformError from "effect/PlatformError";
 import * as Stream from "effect/Stream";
 import { ChildProcessSpawner } from "effect/process";
@@ -663,5 +664,129 @@ describe("HostResources memory pressure on macOS", () => {
         ),
       ),
     ),
+  );
+});
+
+describe("workspace space policy", () => {
+  it.effect("uses p90 of completed installs and charges a nested restore only once", () =>
+    Effect.gen(function* () {
+      let free = 100;
+      const check = yield* HostResources.makeWorkspaceDiskCheck.pipe(
+        Effect.provideService(HostResources.WorkspaceStatFs, async () => ({
+          blocks: 100,
+          bsize: GiB,
+          bavail: free,
+          floorBytes: 10 * GiB,
+          volumeId: "disk",
+        })),
+      );
+      for (const used of [1, 1, 1, 1, 1, 1, 1, 1, 4, 7]) {
+        yield* HostResources.withWorkspaceDiskReservation(
+          Effect.gen(function* () {
+            assert.isNull(yield* check("/common", "/worktrees"));
+            free -= used;
+            yield* HostResources.recordWorkspaceInstall;
+          }),
+        );
+      }
+      free = 13;
+      assert.equal((yield* check("/common", "/worktrees"))?.reservedBytes, 4 * GiB);
+      free = 14;
+      yield* HostResources.withWorkspaceDiskReservation(
+        Effect.gen(function* () {
+          assert.isNull(yield* check("/common", "/worktrees"));
+          assert.isNull(
+            yield* HostResources.withWorkspaceDiskReservation(check("/common", "/restore")),
+          );
+          const other = yield* HostResources.withNewWorkspaceDiskReservation(
+            check("/common", "/other"),
+          );
+          assert.equal(other?.reservedBytes, 8 * GiB);
+        }),
+      );
+      assert.isNull(yield* check("/common", "/other"));
+    }).pipe(Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect(
+    "reads the published machine limit only for a matching volume and probes free space live",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const home = yield* fs.makeTempDirectoryScoped();
+        const folder = path.join(home, "cleanup");
+        yield* fs.makeDirectory(folder);
+        const read = Effect.gen(function* () {
+          const probe = yield* HostResources.WorkspaceStatFs;
+          return yield* Effect.promise(() => probe(home));
+        }).pipe(
+          Effect.provide(HostResources.layerWorkspaceStatFs),
+          Effect.provideService(HostProcess.Platform, "linux"),
+          Effect.provideService(HostProcess.HomeDirectory, home),
+          Effect.provideService(HostProcess.Environment, { XDG_STATE_HOME: home }),
+        );
+        const before = yield* read;
+        assert.equal(before.floorBytes, 10 * GiB);
+        const publish = (total: number) =>
+          fs.writeFileString(
+            path.join(folder, "disk-reclaim.json"),
+            JSON.stringify({
+              after: { limit_bytes: 12 * GiB, total_bytes: total, free_bytes: -1 },
+            }),
+          );
+        yield* publish(before.blocks * before.bsize);
+        const matching = yield* read;
+        assert.equal(matching.floorBytes, 12 * GiB);
+        assert.isAtLeast(matching.bavail, 0);
+        yield* publish(before.blocks * before.bsize + 1);
+        assert.equal((yield* read).floorBytes, 10 * GiB);
+      }).pipe(Effect.provide(NodeServices.layer)),
+  );
+});
+
+describe("makeDiskSpaceReader", () => {
+  it.effect("bounds stalled native probes across paths and readers until they really finish", () =>
+    Effect.gen(function* () {
+      const stalled = Promise.withResolvers<{ blocks: number; bsize: number; bavail: number }>();
+      const calls: string[] = [];
+      const statfs = (path: string) => {
+        calls.push(path);
+        return stalled.promise;
+      };
+      const first = HostResources.makeDiskSpaceReader(statfs);
+      const other = HostResources.makeDiskSpaceReader(statfs);
+      const attempts = yield* Effect.all([first("/one"), other("/two"), first("/three")], {
+        concurrency: "unbounded",
+      }).pipe(Effect.forkChild({ startImmediately: true }));
+      yield* TestClock.adjust("1 second");
+      assert.deepEqual(yield* Fiber.join(attempts), [null, null, null]);
+      const later = yield* other("/four").pipe(Effect.forkChild({ startImmediately: true }));
+      yield* TestClock.adjust("1 second");
+      assert.isNull(yield* Fiber.join(later));
+      assert.lengthOf(calls, 2);
+      stalled.resolve({ blocks: 2, bsize: 1024, bavail: 1 });
+      assert.equal((yield* first("/healthy"))?.availableBytes, 1024);
+      assert.lengthOf(calls, 3);
+    }),
+  );
+
+  it.effect("gives up on a stalled drive and reuses the stuck probe", () =>
+    Effect.gen(function* () {
+      let calls = 0;
+      const readDisk = HostResources.makeDiskSpaceReader(() => {
+        calls += 1;
+        return new Promise(() => {});
+      })("/t3");
+
+      const first = yield* readDisk.pipe(Effect.forkChild({ startImmediately: true }));
+      yield* TestClock.adjust("1 second");
+      assert.strictEqual(yield* Fiber.join(first), null);
+
+      const second = yield* readDisk.pipe(Effect.forkChild({ startImmediately: true }));
+      yield* TestClock.adjust("1 second");
+      assert.strictEqual(yield* Fiber.join(second), null);
+      assert.strictEqual(calls, 1);
+    }),
   );
 });

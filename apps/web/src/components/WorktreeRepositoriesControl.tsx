@@ -83,7 +83,7 @@ export const WorktreeRepositoriesControl = memo(function WorktreeRepositoriesCon
   return (
     <Menu onOpenChange={(open) => (open ? undefined : setFilter(""))}>
       <MenuTrigger
-        render={<ComposerControl size="xs" />}
+        render={<ComposerControl size="xs" data-ui-usage="worktree.repositories" />}
         className={cn(
           "min-w-0 flex-initial justify-start",
           selection.needsChoice && "text-warning-foreground dark:text-warning-foreground",

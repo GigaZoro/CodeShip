@@ -3,6 +3,7 @@ import {
   EnvironmentId,
   MessageId,
   ProviderSessionId,
+  RunAttemptId,
   RunId,
   ThreadId,
 } from "@t3tools/contracts/baseSchemas";
@@ -38,6 +39,8 @@ import * as NodePath from "node:path";
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import * as DocumentText from "../../provider/DocumentText.ts";
+import { normalizeAntigravityToolCall } from "../../provider/acp/AntigravityProtocol.ts";
+import { antigravityEditChunks } from "../../provider/acp/AntigravityEditLocation.ts";
 import { assert, beforeAll, describe, it } from "@effect/vitest";
 import { GrokSettings } from "@t3tools/provider-grok/settings";
 import * as HostProcess from "@t3tools/shared/HostProcess";
@@ -68,6 +71,7 @@ import * as ChildProcess from "effect/process/ChildProcess";
 import * as EffectAcpErrors from "effect-acp/errors";
 import type * as EffectAcpProtocol from "effect-acp/protocol";
 import type * as EffectAcpSchema from "effect-acp/compat";
+import { receiveSessionUpdates } from "effect-acp/testing";
 
 import { writeFakeCli } from "@t3tools/provider-testing/fakeCli";
 import * as TestProviderHost from "@t3tools/provider-testing/TestProviderHost";
@@ -93,6 +97,7 @@ import type * as ProviderContinuationRequests from "@t3tools/provider-core/serve
 import {
   AcpProviderCapabilitiesV2,
   AcpWakeEvidence,
+  acpNativeWakeStartSignal,
   acpPerTurnPromptUsage,
   acpScopedNativeId,
   acpPostSettleContinuationOfferEvidence,
@@ -107,6 +112,11 @@ import {
 } from "@t3tools/provider-acp/server/adapter";
 
 import { appendUserInputAttachmentPaths } from "../../provider/userInputAttachments.ts";
+import {
+  extractToolItemErrorSignature,
+  makeRunLoopGuardState,
+  stepRunLoopGuard,
+} from "../RunLoopGuard.ts";
 
 import { makeGrokAcpAdapterFlavor } from "@t3tools/provider-grok/testing";
 import {
@@ -4168,107 +4178,6 @@ describe("AcpAdapterV2", () => {
       }).pipe(Effect.provide(layerTest)),
   );
 
-  it.effect(
-    "groups parallel ACP tool calls into one model step and starts another after they settle",
-    () =>
-      Effect.gen(function* () {
-        type RuntimeService = AcpSessionRuntime.AcpSessionRuntime["Service"];
-        let handler: Parameters<RuntimeService["handleSessionUpdate"]>[0] | undefined;
-        const instanceId = ProviderInstanceId.make("acp-tool-steps");
-        const adapter = yield* makeAcpAdapterV2({
-          instanceId,
-          selfInvocation: yield* resolveSelfInvocation(),
-          flavor: {
-            driver: ACP_TEST_DRIVER,
-            capabilities: AcpProviderCapabilitiesV2,
-            makeRuntime: makeMockRuntime({
-              childProcessSpawner: yield* ChildProcessSpawner.ChildProcessSpawner,
-              mockAgentPath: yield* bundledMockAgentPath,
-              wrapRuntime: (runtime) => ({
-                ...runtime,
-                handleSessionUpdate: (next) =>
-                  Effect.sync(() => {
-                    handler = next;
-                  }).pipe(Effect.andThen(runtime.handleSessionUpdate(next))),
-                prompt: () =>
-                  Effect.gen(function* () {
-                    assert.isDefined(handler);
-                    const start = (id: string) =>
-                      ({
-                        sessionUpdate: "tool_call",
-                        toolCallId: id,
-                        kind: "execute",
-                        title: "Run command",
-                        status: "in_progress",
-                        rawInput: { command: id },
-                      }) satisfies EffectAcpSchema.SessionUpdate;
-                    const fail = (id: string) =>
-                      ({
-                        sessionUpdate: "tool_call_update",
-                        toolCallId: id,
-                        status: "failed",
-                      }) satisfies EffectAcpSchema.SessionUpdate;
-                    for (const update of [
-                      start("a"),
-                      start("b"),
-                      start("c"),
-                      fail("a"),
-                      fail("b"),
-                      fail("c"),
-                      start("d"),
-                      fail("d"),
-                    ]) {
-                      yield* handler!({ sessionId: "mock-session-1", update });
-                    }
-                    return { stopReason: "end_turn" as const };
-                  }),
-              }),
-            }),
-          },
-        });
-        const threadId = ThreadId.make("thread-acp-tool-steps");
-        const modelSelection = { instanceId, model: "default" };
-        const runtimePolicy = ProviderAdapter.ProviderAdapterV2RuntimePolicy.make({
-          runtimeMode: "full-access",
-          interactionMode: "default",
-          cwd: process.cwd(),
-        });
-        const runtime = yield* adapter.openSession({
-          threadId,
-          providerSessionId: ProviderSessionId.make("session-acp-tool-steps"),
-          modelSelection,
-          runtimePolicy,
-        });
-        const providerThread = yield* runtime.ensureThread({
-          threadId,
-          modelSelection,
-          runtimePolicy,
-        });
-        yield* runtime.startTurn(
-          makeTurnInput({
-            threadId,
-            providerThread,
-            instanceId,
-            runtimePolicy,
-            now: yield* DateTime.now,
-          }),
-        );
-        const events = yield* runtime.events.pipe(
-          Stream.takeUntil((event) => event.type === "turn.terminal"),
-          Stream.runCollect,
-        );
-        const steps = new Map<string, string | undefined>();
-        for (const event of events) {
-          if (event.type === "turn_item.updated" && event.turnItem.type === "command_execution") {
-            steps.set(event.turnItem.input, event.turnItem.providerStepId);
-          }
-        }
-        assert.isString(steps.get("a"));
-        assert.deepEqual([steps.get("b"), steps.get("c")], [steps.get("a"), steps.get("a")]);
-        assert.notStrictEqual(steps.get("d"), steps.get("a"));
-      }).pipe(Effect.provide(layerTest)),
-  );
-
   const textChunk = (
     sessionUpdate: "agent_message_chunk" | "agent_thought_chunk",
     messageId: string | undefined,
@@ -4289,7 +4198,10 @@ describe("AcpAdapterV2", () => {
   });
   type ScriptedTextStep = EffectAcpSchema.SessionUpdate | { readonly advance: Duration.Input };
 
-  const runScriptedTextTurn = Effect.fnUntraced(function* (steps: ReadonlyArray<ScriptedTextStep>) {
+  const runScriptedTextTurn = Effect.fnUntraced(function* (
+    steps: ReadonlyArray<ScriptedTextStep>,
+    flavor: Pick<AcpAdapterV2Flavor, "normalizeToolCall" | "extractEditChunks"> = {},
+  ) {
     type RuntimeService = AcpSessionRuntime.AcpSessionRuntime["Service"];
     let handler: Parameters<RuntimeService["handleSessionUpdate"]>[0] | undefined;
     const instanceId = ProviderInstanceId.make("acp-named-text-resume");
@@ -4297,6 +4209,7 @@ describe("AcpAdapterV2", () => {
       instanceId,
       selfInvocation: yield* resolveSelfInvocation(),
       flavor: {
+        ...flavor,
         driver: ACP_TEST_DRIVER,
         capabilities: AcpProviderCapabilitiesV2,
         makeRuntime: makeMockRuntime({
@@ -4424,6 +4337,357 @@ describe("AcpAdapterV2", () => {
         assert.equal(new Set(snapshots.map((item) => DateTime.formatIso(item.startedAt!))).size, 1);
         assert.equal(snapshots.at(-1)?.status, "completed");
       }
+    }).pipe(Effect.provide(layerTest)),
+  );
+
+  it.effect.each([
+    {
+      label: "single edits",
+      inputs: [
+        { Target: "first", Replacement: "fixed" },
+        { Target: "second", Replacement: "fixed" },
+        { Target: "second", Replacement: "" },
+      ],
+    },
+    {
+      label: "batches with the same first edit",
+      inputs: ["first", "second", "third"].map((Target) => ({
+        Edits: [
+          { Target: "common", Replacement: "fixed" },
+          { Target, Replacement: "" },
+        ],
+      })),
+    },
+    {
+      label: "serialized batches from transcripts",
+      inputs: ["first", "second", "third"].map((Target) => ({
+        Edits: JSON.stringify([{ Target, Replacement: "fixed" }]),
+      })),
+    },
+    {
+      label: "range targets with the same replacement",
+      inputs: [1, 2, 3].map((line) => ({
+        Target: { start: line, end: line + 1 },
+        Replacement: "fixed",
+      })),
+    },
+    {
+      label: "multi_replace_file_content with a different last chunk",
+      inputs: ["first", "second", "third"].map((TargetContent) => ({
+        ReplacementChunks: [
+          { TargetContent: "shared", ReplacementContent: "fixed" },
+          { TargetContent, ReplacementContent: "" },
+        ],
+      })),
+    },
+    {
+      label: "snake case edits with different search ranges",
+      inputs: [1, 2, 3].map((start_line) => ({
+        start_line,
+        end_line: start_line + 1,
+        target_content: "same",
+        replacement_content: "fixed",
+      })),
+    },
+    {
+      label: "snake case replacement chunks",
+      inputs: ["first", "second", "third"].map((replacement_content) => ({
+        replacement_chunks: [{ target_content: "same", replacement_content }],
+      })),
+    },
+  ])("counts failed ACP $label on one file by the attempted edit", ({ inputs }) =>
+    Effect.gen(function* () {
+      const path = "/repo/README.md";
+      const attempts = [...inputs, inputs[2], inputs[2]];
+      const errors = [
+        "Target not found",
+        "Target not found",
+        "Target not found",
+        "Retry failed",
+        undefined,
+      ];
+      const events = yield* runScriptedTextTurn(
+        attempts.flatMap((input, index): ScriptedTextStep[] => [
+          thought(`thought-${index}`, "Retry"),
+          {
+            sessionUpdate: "tool_call",
+            toolCallId: `edit-${index}`,
+            kind: "edit",
+            title: "Running edit_file",
+            status: "in_progress",
+            rawInput: { Path: path, ...input },
+          },
+          {
+            sessionUpdate: "tool_call_update",
+            toolCallId: `edit-${index}`,
+            status: "failed",
+            ...(errors[index] ? { rawOutput: { error: { message: errors[index] } } } : {}),
+          },
+        ]),
+        {
+          normalizeToolCall: normalizeAntigravityToolCall,
+          extractEditChunks: antigravityEditChunks,
+        },
+      );
+      const guard = makeRunLoopGuardState({ role: "delegated" });
+      let attempt = 0;
+      const decisions = events.flatMap((event) => {
+        if (event.type !== "turn_item.updated") return [];
+        const item = event.turnItem;
+        if (item.type !== "file_change" || item.status !== "failed") return [];
+        assert.equal(item.fileName, path);
+        assert.equal(item.diffStr, errors[attempt++]);
+        if (item.editInputHash !== undefined) assert.notProperty(item, "oldStr");
+        assert(item.runId !== null && item.providerThreadId !== null);
+        const decision = stepRunLoopGuard(guard, {
+          event,
+          attemptId: RunAttemptId.make("attempt:acp-edits"),
+          rootThreadId: item.threadId,
+          rootRunId: item.runId,
+          rootProviderThreadId: item.providerThreadId,
+        });
+        return [decision?.code ?? null];
+      });
+      assert.deepEqual(decisions, [null, null, null, null, "thrash_circuit_breaker"]);
+      assert.equal(guard.failuresBySignature.size, 3);
+    }).pipe(Effect.provide(layerTest)),
+  );
+
+  it.effect("keeps a failed patch distinct from file contents and from its diagnostic", () =>
+    Effect.gen(function* () {
+      const patch = "@@ -1 +1 @@\n-old\n+new\n";
+      const events = yield* runScriptedTextTurn(
+        [undefined, "Edit failed"].map((error, index): ScriptedTextStep => ({
+          sessionUpdate: "tool_call",
+          toolCallId: `patch-${index}`,
+          kind: "edit",
+          title: "Running edit_file",
+          status: "failed",
+          content: [{ type: "diff", changes: [], patch: { format: "git_patch", text: patch } }],
+          rawInput: { path: "/repo/README.md" },
+          ...(error ? { rawOutput: { error } } : {}),
+        })),
+      );
+      const edits = events.flatMap((event) =>
+        event.type === "turn_item.updated" && event.turnItem.type === "file_change"
+          ? [event.turnItem]
+          : [],
+      );
+      assert.deepEqual(
+        edits.map((edit) => edit.diffStr),
+        [patch, "Edit failed"],
+      );
+      for (const edit of edits) assert.notProperty(edit, "oldStr");
+      assert.equal(new Set(edits.map(extractToolItemErrorSignature)).size, 1);
+    }).pipe(Effect.provide(layerTest)),
+  );
+
+  it.effect.each([1, 2] as const)(
+    "projects failed edits after null ACP v%s tool updates",
+    (version) =>
+      Effect.gen(function* () {
+        const initial = {
+          name: "edit_file",
+          rawInput: { Target: "old", Replacement: "new" },
+          rawOutput: { error: "Target not found" },
+        };
+        const start = (toolCallId: string): EffectAcpSchema.SessionUpdate => ({
+          sessionUpdate: version === 1 ? "tool_call" : "tool_call_update",
+          toolCallId,
+          title: "Edit",
+          kind: "edit",
+          status: "in_progress",
+          ...initial,
+        });
+        const patch = { sessionUpdate: "tool_call_update" } as const;
+        const failed = { ...patch, status: "failed" } as const;
+        const nullFields = { name: null, rawInput: null, rawOutput: null };
+        const replacement = {
+          name: "replace",
+          rawInput: { Target: "other" },
+          rawOutput: { error: "Other error" },
+        };
+        const steps = yield* receiveSessionUpdates(version, [
+          start("omitted"),
+          { ...failed, toolCallId: "omitted" },
+          start("null"),
+          { ...failed, toolCallId: "null", ...nullFields },
+          start("later"),
+          { ...patch, toolCallId: "later", ...nullFields },
+          { ...failed, toolCallId: "later" },
+          start("replaced"),
+          { ...failed, toolCallId: "replaced", ...replacement },
+        ]);
+        const merged = new Map<string, Record<string, unknown>>();
+        const events = yield* runScriptedTextTurn(steps, {
+          normalizeToolCall: (call) => {
+            if (call.status === "failed") merged.set(call.toolCallId, call.data);
+            return call;
+          },
+        });
+        assert.deepInclude(merged.get("omitted")!, initial);
+        assert.deepInclude(merged.get("replaced")!, replacement);
+        for (const id of ["null", "later"]) {
+          const data = merged.get(id);
+          assert.isDefined(data);
+          if (version === 1) assert.deepInclude(data, initial);
+          else assert.doesNotHaveAnyKeys(data, Object.keys(nullFields));
+        }
+        const edits = events.flatMap((event) => {
+          if (event.type !== "turn_item.updated") return [];
+          const item = event.turnItem;
+          return item.type === "file_change" && item.status === "failed"
+            ? [[item.oldStr, item.newStr, item.diffStr]]
+            : [];
+        });
+        const original = ["old", "new", "Target not found"];
+        const afterNull = version === 1 ? original : [undefined, undefined, undefined];
+        assert.deepEqual(edits, [
+          original,
+          afterNull,
+          afterNull,
+          ["other", undefined, "Other error"],
+        ]);
+      }).pipe(Effect.provide(layerTest)),
+  );
+
+  it.effect("keeps the failed edit and error alongside structured ACP changes", () =>
+    Effect.gen(function* () {
+      const path = "/repo/README.md";
+      const changes = [{ operation: "modify" as const, path }];
+      const events = yield* runScriptedTextTurn([
+        {
+          sessionUpdate: "tool_call",
+          toolCallId: "edit",
+          kind: "edit",
+          title: "Running edit_file",
+          status: "failed",
+          content: [
+            {
+              type: "diff",
+              changes,
+              patch: { format: "git_patch", text: "@@ -1 +0,0 @@\n-old\n" },
+            },
+          ],
+          rawInput: { old_string: "old\n", new_string: "" },
+          rawOutput: { error: { message: "Target not found" } },
+        },
+      ]);
+      const edits = events.flatMap((event) =>
+        event.type === "turn_item.updated" && event.turnItem.type === "file_change"
+          ? [event.turnItem]
+          : [],
+      );
+      assert.deepInclude(edits.at(-1)!, {
+        fileName: path,
+        changes,
+        oldStr: "old\n",
+        newStr: "",
+        diffStr: "Target not found",
+      });
+    }).pipe(Effect.provide(layerTest)),
+  );
+
+  const failingCall = (id: string): ReadonlyArray<ScriptedTextStep> => [
+    {
+      sessionUpdate: "tool_call",
+      toolCallId: id,
+      kind: "execute",
+      title: "Run command",
+      status: "in_progress",
+      rawInput: { command: "list-mcp-servers" },
+    },
+    { advance: "9 millis" },
+    {
+      sessionUpdate: "tool_call_update",
+      toolCallId: id,
+      status: "failed",
+      rawOutput: "this provider does not manage mcp servers.",
+    },
+  ];
+
+  it.effect.each([
+    {
+      label: "parallel calls that overlap share a step",
+      steps: [
+        ...["a", "b", "c"].map((id) => failingCall(id)[0]!),
+        ...["a", "b", "c"].map((id) => failingCall(id)[2]!),
+      ],
+      expected: { steps: [["a", "b", "c"]], breaker: null },
+    },
+    {
+      label: "fast siblings the provider runs one after another share a step",
+      steps: [
+        thought("thought-1", "Listing servers"),
+        ...failingCall("a"),
+        { advance: "5 millis" },
+        ...failingCall("b"),
+        { advance: "2 millis" },
+        ...failingCall("c"),
+      ],
+      expected: { steps: [["a", "b", "c"]], breaker: null },
+    },
+    {
+      label: "steps the model starts with a thought stay apart",
+      steps: [
+        ...failingCall("a"),
+        thought("thought-1", "Retry"),
+        ...failingCall("b"),
+        thought("thought-2", "Retry"),
+        ...failingCall("c"),
+      ],
+      expected: { steps: [["a"], ["b"], ["c"]], breaker: "thrash_circuit_breaker" },
+    },
+    {
+      label: "tool-only steps a model reply apart stay apart",
+      steps: [
+        ...failingCall("a"),
+        { advance: "1 second" },
+        ...failingCall("b"),
+        { advance: "1 second" },
+        ...failingCall("c"),
+      ],
+      expected: { steps: [["a"], ["b"], ["c"]], breaker: "thrash_circuit_breaker" },
+    },
+  ] satisfies ReadonlyArray<{
+    readonly label: string;
+    readonly steps: ReadonlyArray<ScriptedTextStep>;
+    readonly expected: {
+      readonly steps: ReadonlyArray<ReadonlyArray<string>>;
+      readonly breaker: string | null;
+    };
+  }>)("groups ACP tool calls into model steps when $label", ({ steps, expected }) =>
+    Effect.gen(function* () {
+      const events = yield* runScriptedTextTurn(steps);
+      const calls = events.flatMap((event) =>
+        event.type === "turn_item.updated" && event.turnItem.type === "command_execution"
+          ? [event.turnItem]
+          : [],
+      );
+      const callsByStep = new Map<string | null | undefined, Set<string | null | undefined>>();
+      for (const call of calls) {
+        const step = callsByStep.get(call.providerStepId) ?? new Set();
+        step.add(call.nativeItemRef?.nativeId);
+        callsByStep.set(call.providerStepId, step);
+      }
+      const { threadId, runId, providerThreadId } = calls[0]!;
+      assert(runId !== null && providerThreadId !== null);
+      const guard = makeRunLoopGuardState({ role: "scheduled" });
+      let breaker: string | null = null;
+      for (const event of events) {
+        breaker ??=
+          stepRunLoopGuard(guard, {
+            event,
+            attemptId: RunAttemptId.make("attempt:acp-tool-steps"),
+            rootThreadId: threadId,
+            rootRunId: runId,
+            rootProviderThreadId: providerThreadId,
+          })?.code ?? null;
+      }
+      assert.deepEqual(
+        { steps: [...callsByStep.values()].map((ids) => [...ids]), breaker },
+        expected,
+      );
     }).pipe(Effect.provide(layerTest)),
   );
 
@@ -5245,7 +5509,13 @@ describe("AcpAdapterV2", () => {
                   assert.isDefined(handler);
                   assert.isDefined(createTerminal);
                   const fallbackTerminal = yield* createTerminal(
-                    { sessionId: "mock-session-1", command: "true acp-mcp-call task_status {}" },
+                    {
+                      sessionId: "mock-session-1",
+                      // The instructions' form with "$T3_ACP_MCP_NODE" expanded; `true` stands in
+                      // for the Electron binary, so the terminal never reaches a live T3 server.
+                      command:
+                        "ELECTRON_RUN_AS_NODE=1 true acp-mcp-call task_status - <<'T3_ARGS'\n{}\nT3_ARGS",
+                    },
                     { requestId: "child-mcp-terminal", method: "terminal/create" },
                   );
                   const updates = [
@@ -7245,6 +7515,41 @@ describe("AcpAdapterV2", () => {
             status: "completed",
           },
         });
+        yield* TestClock.adjust(Duration.millis(15 * 60_000 - 1));
+        assert.isTrue(yield* harness.nextTurnRejected(2));
+        yield* TestClock.adjust("1 millis");
+        yield* harness.startTurn(2);
+        const [silent, next] = yield* harness.terminals(2);
+        assert.equal(silent?.status, "failed");
+        assert.equal(next?.status, "completed");
+      }).pipe(Effect.provide(layerTest)),
+  );
+
+  it.effect(
+    "holds the inactivity timeout while a T3 MCP call the agent does not report runs, and restarts it when the call ends",
+    () =>
+      Effect.gen(function* () {
+        const harness = yield* makePromptInactivityHarness({
+          environment: (runtimeOrdinal) =>
+            runtimeOrdinal === 1 ? { T3_ACP_HANG_PROMPT_FOREVER: "1" } : {},
+        });
+        const mcpSessions = yield* McpProviderSessions.McpProviderSessions;
+        yield* harness.startTurn(1);
+        const started = yield* Deferred.make<void>();
+        const answered = yield* Deferred.make<void>();
+        const call = yield* mcpSessions
+          .trackActiveCall(
+            ThreadId.make("thread-acp-prompt-inactivity"),
+            Duration.hours(2),
+            Deferred.succeed(started, undefined).pipe(Effect.andThen(Deferred.await(answered))),
+          )
+          .pipe(Effect.forkChild);
+        yield* Deferred.await(started);
+        yield* TestClock.adjust("1 hour");
+        assert.isTrue(yield* harness.nextTurnRejected(2));
+
+        yield* Deferred.succeed(answered, undefined);
+        yield* Fiber.join(call);
         yield* TestClock.adjust(Duration.millis(15 * 60_000 - 1));
         assert.isTrue(yield* harness.nextTurnRejected(2));
         yield* TestClock.adjust("1 millis");
@@ -15823,6 +16128,181 @@ describe("AcpAdapterV2", () => {
         assert.notInclude(prompts.at(-1) ?? "", "external_mcp_app_item-1");
       }).pipe(Effect.provide(layerTest)),
   );
+
+  describe("nativeWakeStarted on an agent that reports its work state", () => {
+    type RuntimeService = AcpSessionRuntime.AcpSessionRuntime["Service"];
+    const sessionId = "mock-session-1";
+
+    // The agent answers the first prompt and goes idle; the test then sends frames as the agent.
+    const openWorkStateSession = Effect.fnUntraced(function* (name: string) {
+      const instanceId = ProviderInstanceId.make(`acp-test-wake-start-${name}`);
+      const threadId = ThreadId.make(`thread-acp-wake-start-${name}`);
+      const offers: Array<ProviderContinuationRequests.ProviderContinuationRequest> = [];
+      let notify: Parameters<RuntimeService["handleSessionUpdate"]>[0] | undefined;
+      const send = (update: EffectAcpSchema.SessionUpdate) =>
+        notify === undefined
+          ? Effect.die("the session update handler must be wired")
+          : notify({ sessionId, update });
+      const adapter = yield* makeAcpAdapterV2({
+        instanceId,
+        selfInvocation: yield* resolveSelfInvocation(),
+        continuationRequests: {
+          offer: (request) =>
+            Effect.sync(() => {
+              offers.push(request);
+            }),
+        },
+        flavor: {
+          driver: ACP_TEST_DRIVER,
+          capabilities: AcpProviderCapabilitiesV2,
+          followAgentWorkState: true,
+          makeRuntime: makeMockRuntime({
+            childProcessSpawner: yield* ChildProcessSpawner.ChildProcessSpawner,
+            mockAgentPath: yield* bundledMockAgentPath,
+            wrapRuntime: (runtime) => ({
+              ...runtime,
+              handleSessionUpdate: (handler) =>
+                Effect.sync(() => {
+                  notify = handler;
+                }).pipe(Effect.andThen(runtime.handleSessionUpdate(handler))),
+              prompt: () =>
+                Effect.gen(function* () {
+                  yield* send({
+                    sessionUpdate: "user_message_chunk",
+                    content: { type: "text", text: "test prompt" },
+                  });
+                  yield* send({
+                    sessionUpdate: "agent_message_chunk",
+                    content: { type: "text", text: "Started it in the background." },
+                  });
+                  yield* send({
+                    sessionUpdate: "state_update",
+                    state: "idle",
+                    stopReason: "end_turn",
+                  });
+                  return { stopReason: "end_turn" as const };
+                }),
+            }),
+          }),
+        },
+      });
+      const runtimePolicy = ProviderAdapter.ProviderAdapterV2RuntimePolicy.make({
+        runtimeMode: "full-access",
+        interactionMode: "default",
+        cwd: process.cwd(),
+      });
+      const modelSelection = { instanceId, model: "default" } as const;
+      const runtime = yield* adapter.openSession({
+        threadId,
+        providerSessionId: ProviderSessionId.make(`provider-session-acp-wake-start-${name}`),
+        modelSelection,
+        runtimePolicy,
+      });
+      const events = yield* Queue.unbounded<ProviderAdapter.ProviderAdapterV2Event>();
+      yield* runtime.events.pipe(
+        Stream.runForEach((event) => Queue.offer(events, event)),
+        Effect.forkScoped,
+      );
+      const providerThread = yield* runtime.ensureThread({
+        threadId,
+        modelSelection,
+        runtimePolicy,
+      });
+      // The provider turn as the turn's terminal left it.
+      const settledProviderTurn = Effect.gen(function* () {
+        let last: ProviderAdapter.ProviderAdapterV2Event | undefined;
+        while (true) {
+          const event = yield* Queue.take(events);
+          if (event.type === "provider_turn.updated") last = event;
+          if (event.type === "turn.terminal") {
+            if (last?.type !== "provider_turn.updated") {
+              return yield* Effect.die("a terminal turn must report its provider turn first");
+            }
+            return last.providerTurn;
+          }
+        }
+      });
+      const startTurn = (
+        input: Omit<
+          Parameters<typeof makeTurnInput>[0],
+          "threadId" | "providerThread" | "instanceId" | "runtimePolicy" | "now"
+        >,
+      ) =>
+        DateTime.now.pipe(
+          Effect.flatMap((now) =>
+            runtime.startTurn(
+              makeTurnInput({ threadId, providerThread, instanceId, runtimePolicy, now, ...input }),
+            ),
+          ),
+        );
+      yield* startTurn({ ordinal: 1 });
+      const promptedTurn = yield* settledProviderTurn;
+      // Sends frames the agent writes after its idle report, then runs the wake they offer.
+      const wake = Effect.fnUntraced(function* (
+        frames: ReadonlyArray<EffectAcpSchema.SessionUpdate>,
+      ) {
+        yield* Effect.forEach(frames, send, { discard: true });
+        const offer = offers.at(0);
+        if (offer?.messageId === undefined || offer.dispatchIfCurrent === undefined) {
+          return yield* Effect.die("the agent's own frames must offer a wake");
+        }
+        yield* offer.dispatchIfCurrent(Effect.void);
+        yield* startTurn({
+          ordinal: 2,
+          messageId: offer.messageId,
+          messageCreatedBy: "agent",
+          messageCreationSource: "provider",
+          messageText: "Background activity updated",
+        });
+        return yield* settledProviderTurn;
+      });
+      return { promptedTurn, wake };
+    });
+
+    it.effect("omits the field from a prompted turn", () =>
+      Effect.gen(function* () {
+        const session = yield* openWorkStateSession("prompted");
+
+        assert.notProperty(session.promptedTurn, "nativeWakeStarted");
+      }).pipe(Effect.provide(layerTest)),
+    );
+
+    it.effect("records true on a wake the agent starts that errors before any output", () =>
+      Effect.gen(function* () {
+        const session = yield* openWorkStateSession("errors-before-output");
+
+        const wakeTurn = yield* session.wake([
+          {
+            sessionUpdate: "user_message",
+            messageId: "wake-prompt",
+            content: [{ type: "text", text: "A background task finished." }],
+          },
+          { sessionUpdate: "state_update", state: "running" },
+          { sessionUpdate: "state_update", state: "idle", stopReason: "error" },
+        ]);
+
+        assert.deepInclude(wakeTurn, { status: "failed", nativeWakeStarted: true });
+      }).pipe(Effect.provide(layerTest)),
+    );
+
+    it.effect("records false when a late tool update after idle offers the wake", () =>
+      Effect.gen(function* () {
+        const session = yield* openWorkStateSession("late-tool-update");
+
+        const wakeTurn = yield* session.wake([
+          {
+            sessionUpdate: "tool_call_update",
+            toolCallId: "late-tool",
+            title: "Terminal",
+            kind: "execute",
+            status: "completed",
+          },
+        ]);
+
+        assert.deepInclude(wakeTurn, { status: "completed", nativeWakeStarted: false });
+      }).pipe(Effect.provide(layerTest)),
+    );
+  });
 });
 
 describe("acpPostSettleContinuationOfferEvidence", () => {
@@ -15867,4 +16347,122 @@ describe("acpPostSettleContinuationOfferEvidence", () => {
       ),
     );
   });
+});
+
+describe("acpNativeWakeStartSignal", () => {
+  const sessionId = "session-wake-start";
+  const signals = (
+    frames: Readonly<Record<string, EffectAcpSchema.SessionUpdate>>,
+    session: Parameters<typeof acpNativeWakeStartSignal>[1],
+  ) =>
+    Object.fromEntries(
+      Object.entries(frames).map(([label, update]) => [
+        label,
+        acpNativeWakeStartSignal({ sessionId, update }, session),
+      ]),
+    );
+  const workState = { isProviderWakeNotification: undefined, reportsWorkState: true };
+  const noWorkState = { isProviderWakeNotification: undefined, reportsWorkState: false };
+
+  it("counts the agent's start reports only when it reports its work state", () => {
+    const starts = {
+      userMessage: {
+        sessionUpdate: "user_message",
+        messageId: "wake",
+        content: [{ type: "text", text: "wake" }],
+      },
+      userChunk: { sessionUpdate: "user_message_chunk", content: { type: "text", text: "wake" } },
+      running: { sessionUpdate: "state_update", state: "running" },
+    } satisfies Record<string, EffectAcpSchema.SessionUpdate>;
+
+    assert.deepEqual(
+      { workState: signals(starts, workState), noWorkState: signals(starts, noWorkState) },
+      {
+        workState: { userMessage: true, userChunk: true, running: true },
+        noWorkState: { userMessage: false, userChunk: false, running: false },
+      },
+    );
+  });
+
+  it("counts text and tool calls only the model writes", () => {
+    const output = {
+      text: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "Done" } },
+      thought: { sessionUpdate: "agent_thought_chunk", content: { type: "text", text: "Hm" } },
+      message: {
+        sessionUpdate: "agent_message",
+        messageId: "reply",
+        content: [{ type: "text", text: "Done" }],
+      },
+      toolCall: { sessionUpdate: "tool_call", toolCallId: "read-1", title: "Read", kind: "read" },
+      emptyText: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "" } },
+    } satisfies Record<string, EffectAcpSchema.SessionUpdate>;
+
+    assert.deepEqual(signals(output, noWorkState), {
+      text: true,
+      thought: true,
+      message: true,
+      toolCall: true,
+      emptyText: false,
+    });
+  });
+
+  it("never counts a tool update, an idle or action report, a plan or usage", () => {
+    const trailing = {
+      toolUpdate: {
+        sessionUpdate: "tool_call_update",
+        toolCallId: "late-tool",
+        title: "Terminal",
+        kind: "execute",
+        status: "completed",
+      },
+      idle: { sessionUpdate: "state_update", state: "idle", stopReason: "error" },
+      requiresAction: { sessionUpdate: "state_update", state: "requires_action" },
+      plan: {
+        sessionUpdate: "plan",
+        entries: [{ content: "Check", priority: "high", status: "pending" }],
+      },
+      usage: { sessionUpdate: "usage_update", used: 10, size: 100 },
+    } satisfies Record<string, EffectAcpSchema.SessionUpdate>;
+
+    assert.deepEqual(signals(trailing, workState), {
+      toolUpdate: false,
+      idle: false,
+      requiresAction: false,
+      plan: false,
+      usage: false,
+    });
+  });
+
+  it.effect("counts Grok's task-completed prompt frames, not its other prompts", () =>
+    Effect.gen(function* () {
+      const grok = makeGrokAcpAdapterFlavor(
+        {
+          instanceId: ProviderInstanceId.make("grok-wake-start"),
+          settings: DEFAULT_GROK_SETTINGS,
+          environment: {},
+          hostPlatform: yield* HostProcess.Platform,
+          selfInvocation: yield* resolveSelfInvocation(),
+        },
+        yield* HostProcess.HomeDirectory,
+      );
+      const session = {
+        isProviderWakeNotification: grok.isProviderWakeNotification,
+        reportsWorkState: false,
+      };
+      const echo = (promptId: string) =>
+        acpNativeWakeStartSignal(
+          {
+            sessionId,
+            _meta: { promptId },
+            update: { sessionUpdate: "user_message_chunk", content: { type: "text", text: "x" } },
+          },
+          session,
+        );
+
+      assert.deepEqual(
+        { wake: echo("task-completed-7"), userPrompt: echo("prompt-7") },
+        { wake: true, userPrompt: false },
+      );
+    }).pipe(Effect.provide(layerTest)),
+  );
 });

@@ -42,7 +42,10 @@ import * as NodePath from "node:path";
 
 import * as NodeStream from "node:stream";
 
+import * as SqlitePersistence from "../../persistence/Sqlite.ts";
+import { confirmTestBilling, layerWithSpend } from "../../provider/ApiCreditBalance.testkit.ts";
 import * as ApiCreditBalance from "../../provider/ApiCreditBalance.ts";
+import type { ClaudeHost } from "../../provider/claudeFunding.ts";
 import { claudeOAuthTokenProfileId } from "../../provider/claudeOAuthToken.ts";
 import { ClaudeBillingConfigurationError } from "../../provider/Drivers/ClaudeHome.ts";
 import * as ClaudeSdk from "@anthropic-ai/claude-agent-sdk";
@@ -88,8 +91,6 @@ import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
 
 import * as SecureRandom from "effect/crypto/SecureRandom";
-import * as Clock from "effect/Clock";
-import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 
 import * as Exit from "effect/Exit";
@@ -119,6 +120,7 @@ import * as Stream from "effect/Stream";
 import * as SqlError from "effect/sql/SqlError";
 
 import * as TestClock from "effect/testing/TestClock";
+import * as Tracer from "effect/Tracer";
 
 import { McpSchema, Tool } from "effect/ai";
 
@@ -128,6 +130,7 @@ import { backgroundWorkHoldsCompletion } from "@t3tools/shared/orchestrationV2Pe
 
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import { isWindowsHost } from "@t3tools/shared/testing/hostPlatform";
+import { makeSleepingHost } from "@t3tools/shared/testing/hostSleep";
 import { linkDirectory, symlinksSupported } from "@t3tools/shared/testing/symlinks";
 
 import { getModelSelectionStringOptionValue } from "@t3tools/shared/model";
@@ -192,10 +195,7 @@ import { AGENT_FEEDBACK_INSTRUCTIONS } from "@t3tools/provider-core/server/runti
 import * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
 
 import type * as ProviderContinuationRequests from "@t3tools/provider-core/server/ProviderContinuationRequests";
-import {
-  makeProviderFailure,
-  PROVIDER_RETRY_BUDGET_MS,
-} from "@t3tools/provider-core/server/failure";
+import { makeProviderFailure } from "@t3tools/provider-core/server/failure";
 import * as ClaudeAdapterV2 from "./ClaudeAdapterV2.ts";
 import * as ProjectionStore from "../ProjectionStore.ts";
 import { compactionDelegatedTasksNote } from "../RestartBackgroundNote.ts";
@@ -489,6 +489,9 @@ function makeClaudeTestTurnInput(input: {
   };
 }
 
+// The home Claude payer checks read the login under; a launch env naming another one is refused.
+const fundingHost = { home: "/home/claude-payer", platform: "linux" } as const;
+
 describe("ClaudeAdapterV2 native resume history", () => {
   const entry = (uuid: string, type: string, content: unknown) => ({
     uuid,
@@ -579,6 +582,7 @@ describe("ClaudeAdapterV2 runtime query policy", () => {
     "--thinking-display summarized -- --thinking-display omitted",
   ])("does not treat operands after -- as SDK flags: %s", (launchArgs) => {
     const options = ClaudeAdapterV2.makeClaudeQueryOptions({
+      modelCatalog: BUNDLED_CLAUDE_MODEL_CATALOG,
       modelSelection: CLAUDE_TEST_MODEL_SELECTION,
       nativeThreadId: "thinking-thread",
       resume: false,
@@ -596,6 +600,7 @@ describe("ClaudeAdapterV2 runtime query policy", () => {
   ])("folds %s into the SDK permission mode", (launchArgs, expected) => {
     const optionsWith = (permissionMode: "default" | "dontAsk") =>
       ClaudeAdapterV2.makeClaudeQueryOptions({
+        modelCatalog: BUNDLED_CLAUDE_MODEL_CATALOG,
         modelSelection: CLAUDE_TEST_MODEL_SELECTION,
         nativeThreadId: "native-permission-override",
         resume: false,
@@ -612,6 +617,7 @@ describe("ClaudeAdapterV2 runtime query policy", () => {
 
   it.each([false, true])("isolates a read-only guest's SDK query (resume %s)", (resume) => {
     const options = ClaudeAdapterV2.makeClaudeQueryOptions({
+      modelCatalog: BUNDLED_CLAUDE_MODEL_CATALOG,
       modelSelection: CLAUDE_TEST_MODEL_SELECTION,
       nativeThreadId: "guest-analysis",
       resume,
@@ -670,6 +676,7 @@ describe("ClaudeAdapterV2 runtime query policy", () => {
     ],
   ] as const)("passes %s", (_, model, selectedEffort, effort, launchEffort) => {
     const options = ClaudeAdapterV2.makeClaudeQueryOptions({
+      modelCatalog: BUNDLED_CLAUDE_MODEL_CATALOG,
       modelSelection: {
         instanceId: ClaudeAdapterV2.CLAUDE_DEFAULT_INSTANCE_ID,
         model,
@@ -685,6 +692,7 @@ describe("ClaudeAdapterV2 runtime query policy", () => {
   });
   it("passes the thread's other folders and every --add-dir and --plugin-dir launch directory to Claude", () => {
     const options = ClaudeAdapterV2.makeClaudeQueryOptions({
+      modelCatalog: BUNDLED_CLAUDE_MODEL_CATALOG,
       modelSelection: CLAUDE_TEST_MODEL_SELECTION,
       nativeThreadId: "native-add-dir",
       resume: false,
@@ -723,6 +731,7 @@ describe("ClaudeAdapterV2 runtime query policy", () => {
     ]);
     assert.isUndefined(options.extraArgs?.["plugin-dir"]);
     const bare = ClaudeAdapterV2.makeClaudeQueryOptions({
+      modelCatalog: BUNDLED_CLAUDE_MODEL_CATALOG,
       modelSelection: CLAUDE_TEST_MODEL_SELECTION,
       nativeThreadId: "native-bare-plugin-dir",
       resume: false,
@@ -792,6 +801,7 @@ describe("ClaudeAdapterV2 runtime query policy", () => {
     }
 
     const options = ClaudeAdapterV2.makeClaudeQueryOptions({
+      modelCatalog: BUNDLED_CLAUDE_MODEL_CATALOG,
       modelSelection: CLAUDE_TEST_MODEL_SELECTION,
       nativeThreadId: "native-tool-search",
       resume: false,
@@ -807,6 +817,7 @@ describe("ClaudeAdapterV2 runtime query policy", () => {
 
   it("sends the auto-compact window as the env var Claude Code prefers", () => {
     const options = ClaudeAdapterV2.makeClaudeQueryOptions({
+      modelCatalog: BUNDLED_CLAUDE_MODEL_CATALOG,
       modelSelection: CLAUDE_TEST_MODEL_SELECTION,
       nativeThreadId: "native-auto-compact",
       resume: false,
@@ -1040,6 +1051,7 @@ describe("ClaudeAdapterV2 runtime query policy", () => {
     }
 
     const options = ClaudeAdapterV2.makeClaudeQueryOptions({
+      modelCatalog: BUNDLED_CLAUDE_MODEL_CATALOG,
       modelSelection: CLAUDE_TEST_MODEL_SELECTION,
       nativeThreadId: "native-tool-search",
       resume: false,
@@ -1238,6 +1250,7 @@ describe("ClaudeAdapterV2 native protocol logging", () => {
     });
 
     const options = ClaudeAdapterV2.makeClaudeQueryOptions({
+      modelCatalog: BUNDLED_CLAUDE_MODEL_CATALOG,
       modelSelection: {
         instanceId: ProviderInstanceId.make("claudeAgent"),
         model: "claude-sonnet-4-6",
@@ -1267,6 +1280,7 @@ describe("ClaudeAdapterV2 native protocol logging", () => {
 
   it("logs --settings key names without their values", () => {
     const options = ClaudeAdapterV2.makeClaudeQueryOptions({
+      modelCatalog: BUNDLED_CLAUDE_MODEL_CATALOG,
       modelSelection: CLAUDE_TEST_MODEL_SELECTION,
       nativeThreadId: "native-thread-claude-settings-log",
       resume: false,
@@ -1310,6 +1324,7 @@ describe("ClaudeAdapterV2 native protocol logging", () => {
     });
 
     const options = ClaudeAdapterV2.makeClaudeQueryOptions({
+      modelCatalog: BUNDLED_CLAUDE_MODEL_CATALOG,
       modelSelection: {
         instanceId: ProviderInstanceId.make("claudeAgent"),
         model: "claude-sonnet-4-6",
@@ -1338,6 +1353,7 @@ describe("ClaudeAdapterV2 native protocol logging", () => {
 
   it("logs --settings key names without their values (fork regression)", () => {
     const options = ClaudeAdapterV2.makeClaudeQueryOptions({
+      modelCatalog: BUNDLED_CLAUDE_MODEL_CATALOG,
       modelSelection: CLAUDE_TEST_MODEL_SELECTION,
       nativeThreadId: "native-thread-claude-settings-log",
       resume: false,
@@ -1357,6 +1373,7 @@ describe("ClaudeAdapterV2 T3 tool instructions", () => {
     readonly agentFeedback?: "off" | "on-request" | "auto";
   }) =>
     ClaudeAdapterV2.makeClaudeQueryOptions({
+      modelCatalog: BUNDLED_CLAUDE_MODEL_CATALOG,
       modelSelection: {
         instanceId: ProviderInstanceId.make("claudeAgent"),
         model: "claude-opus-5-5",
@@ -1648,6 +1665,7 @@ describe("ClaudeAdapterV2 Auto-accept edits", () => {
       });
       let openedOptions: ClaudeAdapterV2.ClaudeAgentSdkQueryOptions | undefined;
       const adapter = yield* ClaudeAdapterV2.makeClaudeAdapterV2({
+        modelCatalog: Effect.succeed(BUNDLED_CLAUDE_MODEL_CATALOG),
         instanceId: ClaudeAdapterV2.CLAUDE_DEFAULT_INSTANCE_ID,
         settings: DEFAULT_CLAUDE_SETTINGS,
         environment: {},
@@ -1777,6 +1795,7 @@ describe("ClaudeAdapterV2 Auto-accept edits", () => {
       });
       let openedOptions: ClaudeAdapterV2.ClaudeAgentSdkQueryOptions | undefined;
       const adapter = yield* ClaudeAdapterV2.makeClaudeAdapterV2({
+        modelCatalog: Effect.succeed(BUNDLED_CLAUDE_MODEL_CATALOG),
         instanceId: ClaudeAdapterV2.CLAUDE_DEFAULT_INSTANCE_ID,
         settings: DEFAULT_CLAUDE_SETTINGS,
         environment: {},
@@ -1907,6 +1926,7 @@ describe("ClaudeAdapterV2 append-system-prompt-file launch argument", () => {
     const fileSystem = yield* FileSystem.FileSystem;
     const opened: Array<ClaudeAdapterV2.ClaudeAgentSdkQueryOptions> = [];
     const adapter = yield* ClaudeAdapterV2.makeClaudeAdapterV2({
+      modelCatalog: Effect.succeed(BUNDLED_CLAUDE_MODEL_CATALOG),
       instanceId: ClaudeAdapterV2.CLAUDE_DEFAULT_INSTANCE_ID,
       settings: {
         ...DEFAULT_CLAUDE_SETTINGS,
@@ -2222,6 +2242,7 @@ describe("ClaudeAdapterV2 provider installation gate", () => {
       const log: Array<string> = [];
       const instanceId = ClaudeAdapterV2.CLAUDE_DEFAULT_INSTANCE_ID;
       const adapter = yield* ClaudeAdapterV2.makeClaudeAdapterV2({
+        modelCatalog: Effect.succeed(BUNDLED_CLAUDE_MODEL_CATALOG),
         instanceId,
         settings: DEFAULT_CLAUDE_SETTINGS,
         environment: {},
@@ -2407,6 +2428,7 @@ describe("ClaudeAdapterV2 pinned system instructions", () => {
           // A new adapter stands in for a restarted server: it has no in-memory pins.
           const makeAdapter = Effect.gen(function* () {
             return yield* ClaudeAdapterV2.makeClaudeAdapterV2({
+              modelCatalog: Effect.succeed(BUNDLED_CLAUDE_MODEL_CATALOG),
               instanceId: ClaudeAdapterV2.CLAUDE_DEFAULT_INSTANCE_ID,
               settings: { ...DEFAULT_CLAUDE_SETTINGS, homePath },
               environment: {},
@@ -2582,6 +2604,7 @@ describe("ClaudeAdapterV2 pinned system instructions", () => {
 
   it("uses the resolved instructions verbatim and keeps dynamic options live", () => {
     const resumed = ClaudeAdapterV2.makeClaudeQueryOptions({
+      modelCatalog: BUNDLED_CLAUDE_MODEL_CATALOG,
       modelSelection: CLAUDE_TEST_MODEL_SELECTION,
       nativeThreadId: "native-thread-claude-pinned",
       resume: true,
@@ -2711,7 +2734,7 @@ const captureSdkExecutablePaths = Effect.fn("captureSdkExecutablePaths")(functio
       enabled: true,
       config: { ...DEFAULT_CLAUDE_SETTINGS, binaryPath },
     },
-    {},
+    { modelCatalog: Effect.succeed(BUNDLED_CLAUDE_MODEL_CATALOG) },
   ).pipe(
     Effect.provide(
       ServerConfig.layerTest(process.cwd(), {
@@ -2865,6 +2888,7 @@ describe("ClaudeAdapterV2 resumeThread", () => {
           `{"type":"user","message":{"role":"user","content":"hello"},"sessionId":"native-thread-saved"}\n`,
         );
         const adapter = yield* ClaudeAdapterV2.makeClaudeAdapterV2({
+          modelCatalog: Effect.succeed(BUNDLED_CLAUDE_MODEL_CATALOG),
           instanceId: ClaudeAdapterV2.CLAUDE_DEFAULT_INSTANCE_ID,
           settings: DEFAULT_CLAUDE_SETTINGS,
           environment: { CLAUDE_CONFIG_DIR: configDir },
@@ -3015,6 +3039,7 @@ describe("ClaudeAdapterV2 saved thinking", () => {
     );
     const forkedSessions: Array<string> = [];
     const adapter = yield* ClaudeAdapterV2.makeClaudeAdapterV2({
+      modelCatalog: Effect.succeed(BUNDLED_CLAUDE_MODEL_CATALOG),
       instanceId: ClaudeAdapterV2.CLAUDE_DEFAULT_INSTANCE_ID,
       settings: input.settings ?? DEFAULT_CLAUDE_SETTINGS,
       environment: { ...input.environment, CLAUDE_CONFIG_DIR: configDir },
@@ -3065,8 +3090,10 @@ describe("ClaudeAdapterV2 saved thinking", () => {
     assertAvailable: () => Effect.void,
     recordFailure: () => Effect.die("unused"),
     recordSuccess: () => Effect.die("unused"),
-    liftChargeStop: () => Effect.die("unused"),
-    recordCheckSpend: () => Effect.die("unused"),
+    beginCheck: () => Effect.die("unused"),
+    billingConfirmed: () => Effect.succeed(true),
+    prepareBilling: () => Effect.die("unused"),
+    confirmBilling: () => Effect.die("unused"),
     meter: Effect.die("unused"),
     launches: NO_LAUNCH_JOURNAL,
     changes: Stream.empty,
@@ -3232,6 +3259,7 @@ describe("ClaudeAdapterV2 resume compaction", () => {
       });
       let openedOptions: ClaudeAdapterV2.ClaudeAgentSdkQueryOptions | undefined;
       const adapter = yield* ClaudeAdapterV2.makeClaudeAdapterV2({
+        modelCatalog: Effect.succeed(BUNDLED_CLAUDE_MODEL_CATALOG),
         instanceId: ClaudeAdapterV2.CLAUDE_DEFAULT_INSTANCE_ID,
         settings: DEFAULT_CLAUDE_SETTINGS,
         environment: {},
@@ -3597,6 +3625,7 @@ describe("ClaudeAdapterV2 attachments", () => {
         let cancelAfterQueue = false;
         const queued = yield* Deferred.make<void>();
         const adapter = yield* ClaudeAdapterV2.makeClaudeAdapterV2({
+          modelCatalog: Effect.succeed(BUNDLED_CLAUDE_MODEL_CATALOG),
           instanceId: ClaudeAdapterV2.CLAUDE_DEFAULT_INSTANCE_ID,
           settings: { ...DEFAULT_CLAUDE_SETTINGS, homePath: claudeHome },
           environment: {},
@@ -4170,6 +4199,7 @@ describe("ClaudeAdapterV2 native fork", () => {
       const openedQueries: Array<ClaudeAdapterV2.ClaudeAgentSdkQueryOpenInput> = [];
       const forkCalls: Array<ClaudeAdapterV2.ClaudeAgentSdkSessionForkInput> = [];
       const adapter = yield* ClaudeAdapterV2.makeClaudeAdapterV2({
+        modelCatalog: Effect.succeed(BUNDLED_CLAUDE_MODEL_CATALOG),
         instanceId: ClaudeAdapterV2.CLAUDE_DEFAULT_INSTANCE_ID,
         settings: DEFAULT_CLAUDE_SETTINGS,
         environment: { CLAUDE_CONFIG_DIR: configDir },
@@ -4432,6 +4462,7 @@ describe("ClaudeAdapterV2 MCP credential channel", () => {
         providerSessionId: ProviderSessionId.make("provider-session-claude-mcp-channel"),
         options: {
           ...ClaudeAdapterV2.makeClaudeQueryOptions({
+            modelCatalog: BUNDLED_CLAUDE_MODEL_CATALOG,
             modelSelection: CLAUDE_TEST_MODEL_SELECTION,
             readOnlyGuestShare: guest,
             nativeThreadId: "native-thread-claude-mcp-channel",
@@ -4605,6 +4636,7 @@ describe("ClaudeAdapterV2 native session identity", () => {
         }
         const openedQueries: Array<ClaudeAdapterV2.ClaudeAgentSdkQueryOpenInput> = [];
         const adapter = yield* ClaudeAdapterV2.makeClaudeAdapterV2({
+          modelCatalog: Effect.succeed(BUNDLED_CLAUDE_MODEL_CATALOG),
           instanceId: ClaudeAdapterV2.CLAUDE_DEFAULT_INSTANCE_ID,
           settings: DEFAULT_CLAUDE_SETTINGS,
           environment: { CLAUDE_CONFIG_DIR: attachmentsDir },
@@ -4984,7 +5016,9 @@ describe("ClaudeAdapterV2 background wake turns", () => {
     readonly onAuthenticated?: ClaudeAdapterV2.ClaudeAdapterV2Options["onAuthenticated"];
     readonly scopedLimitNames?: ClaudeAdapterV2.ClaudeAdapterV2Options["scopedLimitNames"];
     readonly prepareMcp?: ClaudeAdapterV2.ClaudeAdapterV2Options["prepareMcp"];
-    readonly close?: (sdkMessages: Queue.Queue<SDKMessage>) => Effect.Effect<void>;
+    readonly close?: (
+      sdkMessages: Queue.Queue<SDKMessage>,
+    ) => Effect.Effect<void, ClaudeAdapterV2.ClaudeAgentSdkQueryRunnerError>;
     readonly interrupt?: Effect.Effect<void, ClaudeAdapterV2.ClaudeAgentSdkQueryRunnerError>;
     readonly setPermissionMode?: ClaudeAdapterV2.ClaudeAgentSdkQuerySession["setPermissionMode"];
     readonly setModel?: (
@@ -5077,10 +5111,13 @@ describe("ClaudeAdapterV2 background wake turns", () => {
           Extract<ProviderAdapter.ProviderAdapterV2Event, { type: "provider_thread.updated" }>
         >();
       let openedOptions: ClaudeAdapterV2.ClaudeAgentSdkQueryOptions | undefined;
+      let openedInput:
+        | Parameters<ClaudeAdapterV2.ClaudeAgentSdkQueryRunnerShape["open"]>[0]
+        | undefined;
       const adapter = yield* ClaudeAdapterV2.makeClaudeAdapterV2({
         instanceId: ClaudeAdapterV2.CLAUDE_DEFAULT_INSTANCE_ID,
         settings: options?.settings ?? DEFAULT_CLAUDE_SETTINGS,
-        ...(options?.modelCatalog === undefined ? {} : { modelCatalog: options.modelCatalog }),
+        modelCatalog: options?.modelCatalog ?? Effect.succeed(BUNDLED_CLAUDE_MODEL_CATALOG),
         ...(options?.onUsageLimits
           ? { bindUsageLimits: Effect.succeed(options.onUsageLimits) }
           : {}),
@@ -5116,6 +5153,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
             Effect.succeed(options?.nativeSessionId ?? WAKE_NATIVE_SESSION),
           open: (input) =>
             Effect.gen(function* () {
+              openedInput = input;
               openedOptions = input.options;
               if (options?.startupError !== undefined)
                 return yield* new ClaudeAdapterV2.ClaudeAgentSdkQueryRunnerError({
@@ -5156,6 +5194,9 @@ describe("ClaudeAdapterV2 background wake turns", () => {
                 processQueues.push(processMessages);
                 return {
                   messages,
+                  ...(options?.readWorkspaceFunding === undefined
+                    ? {}
+                    : { readWorkspaceFunding: options.readWorkspaceFunding }),
                   offer: (message: SDKUserMessage) =>
                     Effect.sync(() => {
                       offeredMessages.push(message);
@@ -5333,6 +5374,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
         runtimeRequestReceipts,
         planReceipts,
         providerThreadReceipts,
+        getOpenedInput: () => openedInput,
         getOpenedOptions: () => openedOptions,
         terminalEvents,
         hasPendingBackgroundWork,
@@ -5406,11 +5448,13 @@ describe("ClaudeAdapterV2 background wake turns", () => {
     attest: (
       evidence: McpProviderSession.ReviewAssignmentSessionEvidence,
     ) => Effect.Effect<void, McpProviderSession.ReviewAssignmentRefusedError> = () => Effect.void,
+    settings?: ClaudeSettings,
   ) =>
     Effect.gen(function* () {
       const closes = yield* Ref.make(0);
       const harness = yield* makeWakeHarnessWithOptions({
         ...(inspect === undefined ? {} : { inspect }),
+        ...(settings === undefined ? {} : { settings }),
         close: () => Ref.update(closes, (count) => count + 1),
       });
       const cwd = yield* (yield* FileSystem.FileSystem).makeTempDirectoryScoped({
@@ -5721,6 +5765,78 @@ describe("ClaudeAdapterV2 background wake turns", () => {
       ),
   );
 
+  it.effect(
+    "refuses a restricted review turn with Ultracode on a custom model before Claude starts",
+    () =>
+      Effect.gen(function* () {
+        const review = yield* makeReviewHarness(
+          Effect.succeed(reviewInspection),
+          undefined,
+          ULTRACODE_CUSTOM_MODEL_CLAUDE_SETTINGS,
+        );
+
+        const refused = yield* review.harness.runtime
+          .startTurn({
+            ...review.turnInput,
+            modelSelection: {
+              instanceId: ClaudeAdapterV2.CLAUDE_DEFAULT_INSTANCE_ID,
+              model: "claude-custom-tuned",
+              options: [{ id: "ultracode", value: true }],
+            },
+          })
+          .pipe(Effect.flip);
+
+        assert.equal(reviewRefusalIn(refused)?.reason, "ultracode is not supported");
+        assert.isUndefined(review.harness.getOpenedOptions());
+      }).pipe(
+        Effect.provide(
+          Layer.mergeAll(
+            IdAllocator.layer,
+            McpProviderSessions.layer,
+            NodeServices.layer,
+            NodeCrypto.layer,
+          ),
+        ),
+      ),
+  );
+
+  it.effect(
+    "leaves a selection for a restricted review's next turn to check instead of switching its process live",
+    () =>
+      Effect.gen(function* () {
+        const review = yield* makeReviewHarness(Effect.succeed(reviewInspection));
+        const selection = (options: NonNullable<ModelSelection["options"]>): ModelSelection => ({
+          instanceId: ClaudeAdapterV2.CLAUDE_DEFAULT_INSTANCE_ID,
+          model: "claude-opus-5-5",
+          options,
+        });
+        yield* review.harness.runtime.startTurn({
+          ...review.turnInput,
+          modelSelection: selection([{ id: "effort", value: "high" }]),
+        });
+        assert.lengthOf(review.harness.offeredMessages, 1);
+
+        yield* review.harness.runtime.applyModelSelection!({
+          providerThread: review.harness.providerThread,
+          modelSelection: selection([
+            { id: "effort", value: "high" },
+            { id: "ultracode", value: true },
+          ]),
+        });
+
+        assert.deepEqual(review.harness.liveSelectionChanges, []);
+      }).pipe(
+        Effect.provide(
+          Layer.mergeAll(
+            IdAllocator.layer,
+            McpProviderSessions.layer,
+            NodeServices.layer,
+            NodeCrypto.layer,
+          ),
+        ),
+      ),
+  );
+
   // A continuation this session never asked for arrives as a fresh prompt, so only a requested one
   // could reach the process; a review requests none, and the check refuses one anyway.
   it.effect("refuses to continue a restricted review's interrupted turn", () =>
@@ -5736,6 +5852,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
           message: { ...review.turnInput.message, createdBy: "agent", creationSource: "provider" },
         },
         mcpSession,
+        modelCatalog: BUNDLED_CLAUDE_MODEL_CATALOG,
       }).pipe(Effect.flip);
 
       assert.equal(refused.reason, "a restricted review does not continue an interrupted turn");
@@ -5888,6 +6005,59 @@ describe("ClaudeAdapterV2 background wake turns", () => {
     }),
   );
 
+  it.effect("keeps the turn that reached the grant cap completed and blocks its successor", () =>
+    Effect.gen(function* () {
+      const instanceId = ClaudeAdapterV2.CLAUDE_DEFAULT_INSTANCE_ID;
+      let spend = 0;
+      const balance = yield* ApiCreditBalance.make.pipe(
+        Effect.provide(layerWithSpend(Effect.sync(() => spend))),
+      );
+      yield* balance.configure(instanceId, {
+        linkedPlanInstanceId: ProviderInstanceId.make("claude_plan"),
+        grantUsd: 10,
+        cycleEnd: "2026-12-01T00:00:00.000Z",
+      });
+      yield* confirmTestBilling(balance, instanceId, "synthetic-key", "2099-01-01T00:00:00Z");
+      const harness = yield* makeWakeHarnessWithOptions({
+        settings: { ...DEFAULT_CLAUDE_SETTINGS, billingKind: "payPerUse", apiKey: "synthetic-key" },
+      }).pipe(Effect.provideService(ApiCreditBalance.ApiCreditBalance, balance));
+      const input = makeClaudeTestTurnInput({
+        threadId: harness.threadId,
+        providerThread: harness.providerThread,
+        now: yield* DateTime.now,
+        attemptId: RunAttemptId.make("last-funded"),
+        text: "Finish the work",
+        attachments: [],
+        nativeThreadHasTurns: false,
+      });
+      yield* harness.runtime.startTurn(input);
+      yield* harness.offerAndWait(makeAssistantTextFrame({ uuid: "funded", text: "Done" }));
+      spend = 9;
+      yield* harness.offerAndWait(makeResultFrame({ uuid: "funded-result", result: "Done" }));
+      assert.equal((yield* Queue.take(harness.terminalReceipts)).status, "completed");
+      assert.isTrue((yield* balance.snapshot(instanceId))?.grantStopped);
+      const sent = harness.offeredMessages.length;
+      yield* harness.runtime
+        .startTurn({
+          ...input,
+          attemptId: RunAttemptId.make("over-the-cap"),
+        })
+        .pipe(Effect.flip);
+      assert.equal(harness.offeredMessages.length, sent);
+    }).pipe(
+      Effect.scoped,
+      Effect.provide(
+        Layer.mergeAll(
+          SqlitePersistence.layerMemory,
+          IdAllocator.layer,
+          McpProviderSessions.layer,
+          NodeServices.layer,
+          NodeCrypto.layer,
+        ),
+      ),
+    ),
+  );
+
   it.effect(
     "records live API credit failure before terminalizing and blocks the next prompt",
     () => {
@@ -5918,15 +6088,17 @@ describe("ClaudeAdapterV2 background wake turns", () => {
           ),
         recordFailure: (_instanceId, driver, error) =>
           Effect.sync(() => {
-            reason = ApiCreditBalance.apiCreditExhaustion(driver, error) ?? reason;
+            reason = ApiCreditBalance.apiCreditFailure(driver, error)?.reason ?? reason;
           }),
         recordSuccess: () =>
           Effect.sync(() => {
             successes++;
             reason = null;
           }),
-        liftChargeStop: () => Effect.void,
-        recordCheckSpend: () => Effect.void,
+        beginCheck: () => Effect.die("unused"),
+        billingConfirmed: () => Effect.succeed(true),
+        prepareBilling: () => Effect.die("unused"),
+        confirmBilling: () => Effect.die("unused"),
         meter: Effect.succeed(new Map()),
         launches: NO_LAUNCH_JOURNAL,
         changes: Stream.empty,
@@ -6023,8 +6195,10 @@ describe("ClaudeAdapterV2 background wake turns", () => {
         assertAvailable: () => Effect.void,
         recordFailure: () => Effect.void,
         recordSuccess: () => Effect.void,
-        liftChargeStop: () => Effect.void,
-        recordCheckSpend: () => Effect.void,
+        beginCheck: () => Effect.die("unused"),
+        billingConfirmed: () => Effect.succeed(true),
+        prepareBilling: () => Effect.die("unused"),
+        confirmBilling: () => Effect.die("unused"),
         meter: Effect.succeed(new Map()),
         changes: Stream.empty,
         launches: {
@@ -6133,6 +6307,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
             grantUsd: 200,
             cycleStart: "2026-11-30T00:00:00.000Z",
             cycleEnd: "2026-12-31T00:00:00.000Z",
+            billingConfirmedUntil: "2026-12-31T00:00:00.000Z",
             balanceState: "available" as const,
             checkedAt: "2026-12-08T00:00:00.000Z",
             spendUsd: 0,
@@ -6213,6 +6388,592 @@ describe("ClaudeAdapterV2 background wake turns", () => {
           Effect.provide(layers),
         );
       },
+    );
+
+    const includedCreditNowIso = "2026-12-08T12:00:00.000Z";
+    const includedCreditSetupEnv = {
+      CLAUDE_CODE_ENTRYPOINT: "t3-code",
+      CLAUDE_CODE_OAUTH_TOKEN: "sk-ant-oat01-consolidated-plan",
+    };
+    const includedCreditFundingAccount: ProviderAdapter.ProviderWorkspaceFundingAccount = {
+      auth: {
+        status: "authenticated",
+        profileId: claudeOAuthTokenProfileId(includedCreditSetupEnv)!,
+        type: "oauthToken",
+        fundingScope: "workspace",
+      },
+      checkedAt: includedCreditNowIso,
+      usageLimits: {
+        checkedAt: includedCreditNowIso,
+        windows: [],
+        overage: { status: "rejected", disabledReason: "org_level_disabled", inUse: false },
+        overageObservedAt: includedCreditNowIso,
+      },
+    };
+
+    // Checks the payer with the real reader over a live first-party API-key query.
+    const openIncludedCreditHarness = Effect.fnUntraced(function* (options?: {
+      readonly account?: Record<string, unknown>;
+      readonly effective?: Record<string, unknown>;
+      readonly environment?: NodeJS.ProcessEnv;
+      readonly billingKind?: ClaudeSettings["billingKind"];
+    }) {
+      const fixtures = consolidatedCreditFixtures([]);
+      let closes = 0;
+      let harness!: Effect.Success<ReturnType<typeof makeWakeHarnessWithOptions>>;
+      harness = yield* makeWakeHarnessWithOptions({
+        settings:
+          options?.billingKind === undefined
+            ? fixtures.settings
+            : { ...fixtures.settings, billingKind: options.billingKind },
+        environment: options?.environment ?? includedCreditSetupEnv,
+        getProviderSnapshot: fixtures.getProviderSnapshot,
+        close: () =>
+          Effect.sync(() => {
+            closes += 1;
+          }),
+        readWorkspaceFunding: (expected, fundingOptions) =>
+          Effect.all([DateTime.now, HostProcess.HomeDirectory, HostProcess.Platform]).pipe(
+            Effect.flatMap(([now, home, platform]) =>
+              Effect.promise(() =>
+                ClaudeAdapterV2.readClaudeSessionFunding(
+                  {
+                    initializationResult: async () => ({
+                      account: {
+                        tokenSource: "none",
+                        apiKeySource: "ANTHROPIC_API_KEY",
+                        apiProvider: "firstParty",
+                        ...options?.account,
+                      },
+                    }),
+                    getSettings: async () => ({
+                      effective: options?.effective ?? {},
+                      applied: { apiProvider: "firstParty" },
+                      sources: [],
+                    }),
+                    usage_EXPERIMENTAL_MAY_CHANGE_DO_NOT_RELY_ON_THIS_API_YET: async () => {
+                      throw new Error(
+                        "usage endpoint must not be queried for included API-credit turns",
+                      );
+                    },
+                  },
+                  harness.getOpenedOptions()?.env ?? {},
+                  expected,
+                  undefined,
+                  DateTime.toEpochMillis(now),
+                  { ...fundingOptions, host: { home, platform } },
+                ),
+              ),
+            ),
+          ),
+      });
+      const now = yield* DateTime.now;
+      const startTurn = (
+        attempt: string,
+        turn?: {
+          readonly resumed?: boolean;
+          readonly account?: ProviderAdapter.ProviderWorkspaceFundingAccount;
+        },
+      ) =>
+        harness.runtime.startTurn({
+          ...makeClaudeTestTurnInput({
+            threadId: harness.threadId,
+            providerThread: harness.providerThread,
+            now,
+            attemptId: RunAttemptId.make(attempt),
+            text: `Included API credits: ${attempt}`,
+            attachments: [],
+            nativeThreadHasTurns: turn?.resumed ?? false,
+          }),
+          workspaceFundingAccount: turn?.account ?? includedCreditFundingAccount,
+        });
+      const refuseTurn = (attempt: string, turn?: Parameters<typeof startTurn>[1]) =>
+        Effect.flip(startTurn(attempt, turn)).pipe(
+          Effect.map((error) => ({
+            error: error._tag,
+            beforePrompt: "beforePrompt" in error && error.beforePrompt,
+            prompts: harness.offeredMessages.length,
+            closes,
+          })),
+        );
+      return { harness, startTurn, refuseTurn, closes: () => closes };
+    });
+
+    const withIncludedCredit = <A, E, R>(
+      body: Effect.Effect<A, E, R>,
+      balance: ApiCreditBalance.ApiCreditBalance["Service"] = consolidatedCreditFixtures([])
+        .balanceService,
+    ) =>
+      TestClock.setTime(Date.parse(includedCreditNowIso)).pipe(
+        Effect.andThen(Effect.scoped(body)),
+        Effect.provideService(ApiCreditBalance.ApiCreditBalance, balance),
+        Effect.provide(layers),
+      );
+
+    const runTwoIncludedCreditTurns = Effect.fnUntraced(function* (prefix: string) {
+      const opened = yield* openIncludedCreditHarness();
+      yield* opened.startTurn(`${prefix}-1`);
+      yield* opened.harness.offerAndWait(
+        makeResultFrame({ uuid: "11111111-1111-4111-8111-111111111111", result: "Done" }),
+      );
+      yield* opened.harness.awaitTerminal(1);
+      yield* opened.startTurn(`${prefix}-2`, { resumed: true });
+      yield* opened.harness.offerAndWait(
+        makeResultFrame({ uuid: "22222222-2222-4222-8222-222222222222", result: "Done 2" }),
+      );
+      yield* opened.harness.awaitTerminal(2);
+      return opened;
+    });
+
+    it.effect(
+      "opens an Auto plan turn on included API credits with the first-party key and sdk-ts entrypoint",
+      () =>
+        withIncludedCredit(
+          Effect.gen(function* () {
+            const { harness, startTurn } = yield* openIncludedCreditHarness();
+            yield* startTurn("consolidated-credit-auto-turn");
+            const env = harness.getOpenedOptions()?.env;
+            assert.deepEqual(
+              {
+                prompts: harness.offeredMessages.length,
+                apiKey: env?.ANTHROPIC_API_KEY,
+                oauthToken: env?.CLAUDE_CODE_OAUTH_TOKEN,
+                entrypoint: env?.CLAUDE_CODE_ENTRYPOINT,
+              },
+              { prompts: 1, apiKey: "consolidated-api-key", oauthToken: "", entrypoint: "sdk-ts" },
+            );
+          }),
+        ),
+    );
+
+    it.effect(
+      "refuses an included API-credit turn and closes its unprompted process when settings override the API key",
+      () =>
+        withIncludedCredit(
+          Effect.gen(function* () {
+            const { refuseTurn } = yield* openIncludedCreditHarness({
+              effective: { env: { ANTHROPIC_API_KEY: "other" } },
+            });
+            assert.deepEqual(yield* refuseTurn("consolidated-credit-auto-tampered"), {
+              error: "ProviderAdapterTurnStartError",
+              beforePrompt: true,
+              prompts: 0,
+              closes: 1,
+            });
+          }),
+        ),
+    );
+
+    it.effect(
+      "lets a Keychain plan login use included API credits without guarding the workspace payer",
+      () =>
+        withIncludedCredit(
+          Effect.gen(function* () {
+            const { harness, startTurn } = yield* openIncludedCreditHarness({
+              account: { tokenSource: "claude.ai" },
+              environment: { CLAUDE_CODE_ENTRYPOINT: "t3-code" },
+            });
+            yield* startTurn("consolidated-credit-auto-keychain", {
+              account: {
+                auth: {
+                  status: "authenticated",
+                  email: "plan@example.test",
+                  workspaceId: "org-123",
+                  fundingScope: "workspace",
+                },
+                checkedAt: includedCreditNowIso,
+                usageLimits: {
+                  checkedAt: includedCreditNowIso,
+                  accountKey: "acct-123",
+                  windows: [],
+                },
+              },
+            });
+            assert.deepEqual(
+              {
+                prompts: harness.offeredMessages.length,
+                guardedWorkspacePayer: harness.getOpenedInput()?.guardedWorkspacePayer,
+              },
+              { prompts: 1, guardedWorkspacePayer: undefined },
+            );
+          }),
+        ),
+    );
+
+    it.effect("refuses workspace funding on included API credits for a pay-per-use account", () =>
+      withIncludedCredit(
+        Effect.gen(function* () {
+          const { refuseTurn } = yield* openIncludedCreditHarness({
+            billingKind: "payPerUse",
+          });
+          assert.deepEqual(yield* refuseTurn("pay-per-use-workspace-funding-refused"), {
+            error: "ProviderAdapterTurnStartError",
+            beforePrompt: true,
+            prompts: 0,
+            closes: 1,
+          });
+        }),
+      ),
+    );
+
+    it.effect("reuses the included API-credit process for a second Auto turn", () =>
+      withIncludedCredit(
+        Effect.gen(function* () {
+          const { harness, closes } = yield* runTwoIncludedCreditTurns("consolidated-credit-reuse");
+          assert.deepEqual(
+            { prompts: harness.offeredMessages.length, closes: closes() },
+            { prompts: 2, closes: 0 },
+          );
+        }),
+      ),
+    );
+
+    it.effect(
+      "refuses the next turn on a reused included API-credit process once the grant runs out",
+      () => {
+        let exhaustedReason: string | null = null;
+        const balance: ApiCreditBalance.ApiCreditBalance["Service"] = {
+          ...consolidatedCreditFixtures([]).balanceService,
+          assertAvailable: (instanceId) =>
+            Effect.suspend(() =>
+              exhaustedReason === null
+                ? Effect.void
+                : Effect.fail(
+                    new ApiCreditBalance.ApiCreditExhausted({
+                      instanceId,
+                      reason: exhaustedReason,
+                    }),
+                  ),
+            ),
+        };
+        return withIncludedCredit(
+          Effect.gen(function* () {
+            const { refuseTurn } = yield* runTwoIncludedCreditTurns(
+              "consolidated-credit-exhausted",
+            );
+            exhaustedReason = "Included API credit grant exhausted.";
+            assert.deepEqual(
+              yield* refuseTurn("consolidated-credit-exhausted-3", { resumed: true }),
+              {
+                error: "ProviderAdapterTurnStartError",
+                beforePrompt: true,
+                prompts: 2,
+                closes: 0,
+              },
+            );
+          }),
+          balance,
+        );
+      },
+    );
+
+    const autoFundingAccount: ProviderAdapter.ProviderWorkspaceFundingAccount = {
+      auth: {
+        status: "authenticated",
+        email: "plan@example.test",
+        fundingScope: "workspace",
+      },
+      checkedAt: "2026-12-08T12:00:00.000Z",
+    };
+
+    // A grant the payer check spends; its snapshot then reads exhausted, as the real balance would.
+    const creditSpentByPayerCheck = () => {
+      const fixtures = consolidatedCreditFixtures([]);
+      let exhausted = false;
+      const balance: ApiCreditBalance.ApiCreditBalance["Service"] = {
+        ...fixtures.balanceService,
+        snapshot: (instanceId) =>
+          fixtures.balanceService
+            .snapshot(instanceId)
+            .pipe(
+              Effect.map((credit) =>
+                credit === undefined || !exhausted
+                  ? credit
+                  : { ...credit, balanceState: "exhausted" as const },
+              ),
+            ),
+        assertAvailable: (instanceId) =>
+          Effect.suspend(() =>
+            exhausted
+              ? Effect.fail(
+                  new ApiCreditBalance.ApiCreditExhausted({
+                    instanceId,
+                    reason: "Included API credit grant exhausted.",
+                  }),
+                )
+              : Effect.void,
+          ),
+      };
+      const readWorkspaceFunding = () =>
+        Effect.sync(() => {
+          exhausted = true;
+          return true;
+        });
+      return { fixtures, balance, readWorkspaceFunding };
+    };
+
+    it.effect.each([
+      { name: "a new prompt", resume: false },
+      { name: "a resumed prompt", resume: true },
+    ])(
+      "refuses $name when the included API credit runs out while Claude verifies the payer",
+      ({ resume }) => {
+        const { fixtures, balance, readWorkspaceFunding } = creditSpentByPayerCheck();
+        return Effect.gen(function* () {
+          yield* TestClock.setTime(Date.parse("2026-12-08T12:00:00.000Z"));
+          const offered = yield* Effect.scoped(
+            Effect.gen(function* () {
+              const harness = yield* makeWakeHarnessWithOptions({
+                settings: fixtures.settings,
+                environment: fixtures.environment,
+                getProviderSnapshot: fixtures.getProviderSnapshot,
+                readWorkspaceFunding,
+              });
+              yield* harness.runtime
+                .startTurn({
+                  ...makeClaudeTestTurnInput({
+                    threadId: harness.threadId,
+                    providerThread: harness.providerThread,
+                    now: yield* DateTime.now,
+                    attemptId: RunAttemptId.make(`credit-exhausted-during-payer-check:${resume}`),
+                    text: "Spend the grant",
+                    attachments: [],
+                    nativeThreadHasTurns: resume,
+                  }),
+                  ...(resume ? { resume: true as const } : {}),
+                  workspaceFundingAccount: autoFundingAccount,
+                })
+                .pipe(Effect.ignore);
+              return harness.offeredMessages.length;
+            }),
+          );
+          assert.equal(offered, 0);
+        }).pipe(
+          Effect.provideService(ApiCreditBalance.ApiCreditBalance, balance),
+          Effect.provide(layers),
+        );
+      },
+    );
+
+    it.effect(
+      "starts a new session when a first prompt refused for spent API credit is retried",
+      () => {
+        // The spent grant sends the retry to the plan, which needs a process of its own.
+        const { fixtures, balance, readWorkspaceFunding } = creditSpentByPayerCheck();
+        return Effect.gen(function* () {
+          yield* TestClock.setTime(Date.parse("2026-12-08T12:00:00.000Z"));
+          const retried = yield* Effect.scoped(
+            Effect.gen(function* () {
+              const harness = yield* makeWakeHarnessWithOptions({
+                settings: fixtures.settings,
+                environment: fixtures.environment,
+                getProviderSnapshot: fixtures.getProviderSnapshot,
+                freshQueueOnReopen: true,
+                readWorkspaceFunding,
+              });
+              const now = yield* DateTime.now;
+              const turn = (attempt: string) => ({
+                ...makeClaudeTestTurnInput({
+                  threadId: harness.threadId,
+                  providerThread: harness.providerThread,
+                  now,
+                  attemptId: RunAttemptId.make(attempt),
+                  text: "Spend the grant",
+                  attachments: [],
+                }),
+                workspaceFundingAccount: autoFundingAccount,
+              });
+              yield* harness.runtime
+                .startTurn(turn("spent-credit-first-prompt"))
+                .pipe(Effect.ignore);
+              yield* harness.runtime.startTurn(turn("spent-credit-first-prompt-retry"));
+              return {
+                processes: harness.processQueues.length,
+                prompts: harness.offeredMessages.length,
+                resume: harness.getOpenedOptions()?.resume,
+              };
+            }),
+          );
+          assert.deepEqual(retried, { processes: 2, prompts: 1, resume: undefined });
+        }).pipe(
+          Effect.provideService(ApiCreditBalance.ApiCreditBalance, balance),
+          Effect.provide(layers),
+        );
+      },
+    );
+
+    it.effect.each([
+      { name: "fails", hangs: false },
+      { name: "never returns", hangs: true },
+    ])(
+      "refuses the turn, logs it and retries on a fresh process when the refused process's close $name",
+      ({ hangs }) => {
+        const { fixtures, balance, readWorkspaceFunding } = creditSpentByPayerCheck();
+        const warnings: Array<{ readonly name: string; readonly fields: Record<string, unknown> }> =
+          [];
+        return Effect.gen(function* () {
+          yield* TestClock.setTime(Date.parse("2026-12-08T12:00:00.000Z"));
+          const outcome = yield* Effect.scoped(
+            Effect.gen(function* () {
+              const closing = yield* Deferred.make<void>();
+              let closes = 0;
+              const harness = yield* makeWakeHarnessWithOptions({
+                settings: fixtures.settings,
+                environment: fixtures.environment,
+                getProviderSnapshot: fixtures.getProviderSnapshot,
+                freshQueueOnReopen: true,
+                readWorkspaceFunding,
+                // Only the refused process's close misbehaves; the retry's closes with the scope.
+                close: () =>
+                  ++closes > 1
+                    ? Effect.void
+                    : Deferred.succeed(closing, undefined).pipe(
+                        Effect.andThen(
+                          hangs
+                            ? Effect.never
+                            : Effect.fail(
+                                new ClaudeAdapterV2.ClaudeAgentSdkQueryRunnerError({
+                                  method: "close",
+                                  cause: "close failed",
+                                }),
+                              ),
+                        ),
+                      ),
+              });
+              const now = yield* DateTime.now;
+              const turn = (attempt: string) => ({
+                ...makeClaudeTestTurnInput({
+                  threadId: harness.threadId,
+                  providerThread: harness.providerThread,
+                  now,
+                  attemptId: RunAttemptId.make(attempt),
+                  text: "Spend the grant",
+                  attachments: [],
+                }),
+                workspaceFundingAccount: autoFundingAccount,
+              });
+              const refused = yield* Effect.forkScoped(
+                Effect.flip(harness.runtime.startTurn(turn(`refused-close-${hangs}`))),
+              );
+              yield* Deferred.await(closing);
+              yield* TestClock.adjust("10 seconds");
+              const refusal = yield* Fiber.join(refused);
+              yield* harness.runtime.startTurn(turn(`refused-close-${hangs}-retry`));
+              return {
+                refusal: refusal._tag,
+                processes: harness.processQueues.length,
+                prompts: harness.offeredMessages.length,
+                // The SDK error carries whatever the SDK threw, so only its tag is logged.
+                closeWarnings: warnings
+                  .filter(
+                    ({ name }) => name === "orchestration-v2.claude-refused-query-close-failed",
+                  )
+                  .map(({ fields }) => ({
+                    keys: Object.keys(fields).sort(),
+                    causeTag: fields.causeTag,
+                  })),
+              };
+            }),
+          );
+          assert.deepEqual(outcome, {
+            refusal: "ProviderAdapterTurnStartError",
+            processes: 2,
+            prompts: 1,
+            closeWarnings: [
+              {
+                keys: ["causeTag", "providerSessionId"],
+                causeTag: hangs ? "TimeoutError" : "ClaudeAgentSdkQueryRunnerError",
+              },
+            ],
+          });
+        }).pipe(
+          Effect.provideService(ApiCreditBalance.ApiCreditBalance, balance),
+          Effect.provide(
+            Layer.merge(
+              layers,
+              Logger.layer([
+                Logger.make(({ message, logLevel }) => {
+                  if (logLevel === "Warn" && Array.isArray(message)) {
+                    const [name, fields] = message;
+                    warnings.push({
+                      name: String(name),
+                      fields: Object.fromEntries(Object.entries(fields ?? {})),
+                    });
+                  }
+                }),
+              ]),
+            ),
+          ),
+        );
+      },
+    );
+
+    // Turn 1 leaves a background task running; turn 2 reuses its process and fails the payer check.
+    const refusePayerOnProcessWithBackgroundWork = Effect.fnUntraced(function* (prefix: string) {
+      let closes = 0;
+      let payerVerified = true;
+      const harness = yield* makeWakeHarnessWithOptions({
+        close: () =>
+          Effect.sync(() => {
+            closes += 1;
+          }),
+        freshQueueOnReopen: true,
+        readWorkspaceFunding: () => Effect.sync(() => payerVerified),
+      }).pipe(Effect.provideService(ApiCreditBalance.ApiCreditBalance, journaled([])));
+      const now = yield* DateTime.now;
+      const turn = (ordinal: number) => ({
+        ...makeClaudeTestTurnInput({
+          threadId: harness.threadId,
+          providerThread: harness.providerThread,
+          now,
+          attemptId: RunAttemptId.make(`${prefix}:${ordinal}`),
+          text: `Request ${ordinal}`,
+          attachments: [],
+          providerTurnOrdinal: ordinal,
+        }),
+        workspaceFundingAccount: autoFundingAccount,
+      });
+      yield* harness.runtime.startTurn(turn(1));
+      yield* harness.offerAndWait(wakeTaskStarted);
+      yield* harness.offerAndWait(turnOneResult);
+      yield* Queue.take(harness.terminalReceipts);
+      payerVerified = false;
+      yield* harness.runtime.startTurn(turn(2)).pipe(Effect.ignore);
+      payerVerified = true;
+      return { harness, turn, closes: () => closes };
+    });
+
+    it.effect(
+      "keeps a reused process and its background work when its payer check refuses a turn",
+      () =>
+        Effect.gen(function* () {
+          const kept = yield* Effect.scoped(
+            Effect.gen(function* () {
+              const { harness, closes } = yield* refusePayerOnProcessWithBackgroundWork(
+                "refused-payer-reused-process",
+              );
+              return { closes: closes(), pending: yield* harness.hasPendingBackgroundWork };
+            }),
+          );
+          assert.deepEqual(kept, { closes: 0, pending: true });
+        }).pipe(Effect.provide(layers)),
+    );
+
+    it.effect("prompts the kept process on the turn after a refused payer check", () =>
+      Effect.gen(function* () {
+        const next = yield* Effect.scoped(
+          Effect.gen(function* () {
+            const { harness, turn } =
+              yield* refusePayerOnProcessWithBackgroundWork("refused-payer-next-turn");
+            yield* harness.runtime.startTurn(turn(3));
+            return {
+              processes: harness.processQueues.length,
+              prompts: harness.offeredMessages.length,
+            };
+          }),
+        );
+        assert.deepEqual(next, { processes: 1, prompts: 2 });
+      }).pipe(Effect.provide(layers)),
     );
 
     it.effect(
@@ -8825,7 +9586,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
                 fileSystem,
                 path,
               }),
-              modelSelection,
+              selection: compileClaudeModelSelection(modelSelection, BUNDLED_CLAUDE_MODEL_CATALOG),
               settings: DEFAULT_CLAUDE_SETTINGS,
             }),
             fileSystem,
@@ -8844,29 +9605,40 @@ describe("ClaudeAdapterV2 background wake turns", () => {
         }).pipe(Effect.provide(NodeServices.layer)),
     );
 
-    it.each([
+    const ultracodeSelections = [
       ["omitted", [], false],
       ["off", [{ id: "ultracode", value: false }], false],
       ["on", [{ id: "ultracode", value: true }], true],
-    ] as const)(
-      "launches a selection with Ultracode %s with each setting a live switch to it sends, over launch --settings",
-      (_, options, ultracode) => {
+    ] as const;
+    it.each(
+      ["claude-opus-5-5", "claude-custom-tuned"].flatMap((model) =>
+        ultracodeSelections.map(
+          ([state, options, ultracode]) => [state, model, options, ultracode] as const,
+        ),
+      ),
+    )(
+      "launches a selection with Ultracode %s on %s with each setting a live switch to it sends, over launch --settings",
+      (_, model, options, ultracode) => {
         const modelSelection: ModelSelection = {
           instanceId: ClaudeAdapterV2.CLAUDE_DEFAULT_INSTANCE_ID,
-          model: "claude-opus-5-5",
+          model,
           options,
         };
+        const modelCatalog = scopeClaudeModelCatalog(
+          BUNDLED_CLAUDE_MODEL_CATALOG,
+          ULTRACODE_CUSTOM_MODEL_CLAUDE_SETTINGS.customModels,
+        );
         // Effort reaches a launch as --effort, not as a setting.
         const { effortLevel: _effortLevel, ...switched } =
           ClaudeAdapterV2.claudeLiveSelectionFlagSettings(
-            compileClaudeModelSelection(modelSelection),
+            compileClaudeModelSelection(modelSelection, modelCatalog),
           );
         const launched = ClaudeAdapterV2.claudeFlagSettings({
           launchArgSettings: Object.fromEntries(
             Object.entries(switched).map(([key, value]) => [key, value !== true]),
           ),
-          modelSelection,
-          settings: DEFAULT_CLAUDE_SETTINGS,
+          selection: compileClaudeModelSelection(modelSelection, modelCatalog),
+          settings: ULTRACODE_CUSTOM_MODEL_CLAUDE_SETTINGS,
         }) as Readonly<Record<string, unknown>>;
         // A live switch clears with null what a launch leaves out.
         const launchedFields: Readonly<Record<string, unknown>> = Object.fromEntries(
@@ -9080,7 +9852,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
             sent,
             ClaudeAdapterV2.claudeFlagSettings({
               launchArgSettings: undefined,
-              modelSelection,
+              selection: compileClaudeModelSelection(modelSelection, BUNDLED_CLAUDE_MODEL_CATALOG),
               settings: claudeSettings,
             })!,
           );
@@ -11028,6 +11800,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
                               }
                             : undefined,
                           DateTime.toEpochMillis(now),
+                          { host: fundingHost },
                         ),
                       ),
                     ),
@@ -11138,6 +11911,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
         attested,
         undefined,
         nowMs,
+        { host: fundingHost },
       ),
     ).toBe(true);
     expect(
@@ -11147,6 +11921,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
         attested,
         undefined,
         nowMs,
+        { host: fundingHost },
       ),
     ).toBe(true);
 
@@ -11158,6 +11933,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
         attested,
         undefined,
         nowMs,
+        { host: fundingHost },
       ),
     ).toBe(false);
     expect(
@@ -11167,6 +11943,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
         attested,
         undefined,
         nowMs,
+        { host: fundingHost },
       ),
     ).toBe(false);
     expect(
@@ -11176,6 +11953,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
         makeExpected(undefined),
         undefined,
         nowMs,
+        { host: fundingHost },
       ),
     ).toBe(false);
     expect(
@@ -11185,6 +11963,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
         makeExpected({ status: "rejected", disabledReason: "out_of_credits", inUse: false }),
         undefined,
         nowMs,
+        { host: fundingHost },
       ),
     ).toBe(false);
     expect(
@@ -11194,6 +11973,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
         makeExpected({ status: "allowed", inUse: false }),
         undefined,
         nowMs,
+        { host: fundingHost },
       ),
     ).toBe(false);
     expect(
@@ -11206,6 +11986,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
         ),
         undefined,
         nowMs,
+        { host: fundingHost },
       ),
     ).toBe(false);
     expect(
@@ -11215,6 +11996,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
         attested,
         undefined,
         nowMs,
+        { host: fundingHost },
       ),
     ).toBe(false);
     expect(
@@ -11224,6 +12006,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
         attested,
         undefined,
         nowMs,
+        { host: fundingHost },
       ),
     ).toBe(false);
 
@@ -11256,6 +12039,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
         regularExpected,
         undefined,
         nowMs,
+        { host: fundingHost },
       ),
     ).toBe(true);
     expect(
@@ -11265,6 +12049,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
         regularExpected,
         undefined,
         nowMs,
+        { host: fundingHost },
       ),
     ).toBe(true);
     expect(
@@ -11274,6 +12059,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
         regularExpected,
         undefined,
         nowMs,
+        { host: fundingHost },
       ),
     ).toBe(false);
     expect(
@@ -11291,8 +12077,569 @@ describe("ClaudeAdapterV2 background wake turns", () => {
         },
         undefined,
         nowMs,
+        { host: fundingHost },
       ),
     ).toBe(false);
+  });
+
+  describe("Claude included API-credit session funding", () => {
+    const apiCreditKey = "sk-ant-included-api-credit-fixture";
+    const nowIso = "2026-12-19T22:00:00.000Z";
+    const nowMs = Date.parse(nowIso);
+    const launchEnv: NodeJS.ProcessEnv = {
+      ANTHROPIC_API_KEY: apiCreditKey,
+      CLAUDE_CODE_OAUTH_TOKEN: "",
+      CLAUDE_CODE_ENTRYPOINT: "sdk-ts",
+      CLAUDE_CONFIG_DIR: "/Users/test/.claude-plan",
+    };
+    const setupTokenExpected: ProviderAdapter.ProviderWorkspaceFundingAccount = {
+      auth: {
+        status: "authenticated",
+        profileId: claudeOAuthTokenProfileId({
+          CLAUDE_CODE_OAUTH_TOKEN: "sk-ant-oat01-included-credit-fixture",
+        })!,
+        type: "oauthToken",
+        fundingScope: "workspace",
+      },
+      checkedAt: nowIso,
+      usageLimits: {
+        checkedAt: nowIso,
+        windows: [],
+        overage: { status: "rejected", disabledReason: "org_level_disabled", inUse: false },
+        overageObservedAt: nowIso,
+      },
+    };
+    const regularExpected: ProviderAdapter.ProviderWorkspaceFundingAccount = {
+      auth: {
+        status: "authenticated",
+        email: "plan@example.test",
+        workspaceId: "org-123",
+        fundingScope: "workspace",
+      },
+      checkedAt: nowIso,
+    };
+    const makeApiCreditQuery = (
+      overrides: {
+        readonly account?: Record<string, unknown>;
+        readonly effective?: Record<string, unknown>;
+        readonly applied?: unknown;
+        readonly errors?: ReadonlyArray<unknown>;
+      } = {},
+    ) => ({
+      initializationResult: async () => ({
+        account: {
+          tokenSource: "none",
+          apiKeySource: "ANTHROPIC_API_KEY",
+          apiProvider: "firstParty",
+          ...overrides.account,
+        },
+      }),
+      getSettings: async () => ({
+        effective: overrides.effective ?? {},
+        applied: "applied" in overrides ? overrides.applied : { apiProvider: "firstParty" },
+        ...(overrides.errors ? { errors: overrides.errors } : {}),
+        sources: [],
+      }),
+      usage_EXPERIMENTAL_MAY_CHANGE_DO_NOT_RELY_ON_THIS_API_YET: async () => {
+        throw new Error("usage endpoint must not be called for API-credit sessions");
+      },
+    });
+
+    const read = (
+      query: ReturnType<typeof makeApiCreditQuery>,
+      env: NodeJS.ProcessEnv,
+      expected: ProviderAdapter.ProviderWorkspaceFundingAccount,
+      key = apiCreditKey,
+    ) =>
+      ClaudeAdapterV2.readClaudeSessionFunding(query, env, expected, undefined, nowMs, {
+        host: fundingHost,
+        apiCreditKey: key,
+      });
+
+    // settings.env.CLAUDE_CODE_ENTRYPOINT is ignored by Claude CLI (process launchEnv governs it).
+    it.each([
+      {
+        name: "a setup token whose settings name another entrypoint",
+        query: makeApiCreditQuery({ effective: { env: { CLAUDE_CODE_ENTRYPOINT: "t3-code" } } }),
+        expected: setupTokenExpected,
+      },
+      {
+        name: "a Keychain login",
+        query: makeApiCreditQuery({ account: { tokenSource: "claude.ai" } }),
+        expected: regularExpected,
+      },
+      {
+        name: "an OAuth login",
+        query: makeApiCreditQuery({ account: { tokenSource: "oauth" } }),
+        expected: regularExpected,
+      },
+    ])(
+      "verifies $name that Claude reports on the first-party API key",
+      async ({ query, expected }) => {
+        expect(await read(query, launchEnv, expected)).toBe(true);
+      },
+    );
+
+    it.each<{
+      readonly name: string;
+      readonly query?: ReturnType<typeof makeApiCreditQuery>;
+      readonly env?: NodeJS.ProcessEnv;
+      readonly expected?: ProviderAdapter.ProviderWorkspaceFundingAccount;
+      readonly key?: string;
+    }>([
+      { name: "a blank configured key", key: "" },
+      { name: "a whitespace configured key", key: "   " },
+      { name: "another launch API key", env: { ...launchEnv, ANTHROPIC_API_KEY: "sk-ant-wrong" } },
+      {
+        name: "a lower-case launch API key",
+        env: { ...launchEnv, anthropic_api_key: "sk-ant-wrong" },
+      },
+      {
+        name: "a launch env without the API key",
+        env: { CLAUDE_CODE_OAUTH_TOKEN: "", CLAUDE_CODE_ENTRYPOINT: "sdk-ts" },
+      },
+      {
+        name: "another launch entrypoint",
+        env: { ...launchEnv, CLAUDE_CODE_ENTRYPOINT: "t3-code" },
+      },
+      {
+        name: "a lower-case launch entrypoint",
+        env: { ...launchEnv, claude_code_entrypoint: "t3-code" },
+      },
+      {
+        name: "a launch env without the entrypoint",
+        env: { ANTHROPIC_API_KEY: apiCreditKey, CLAUDE_CODE_OAUTH_TOKEN: "" },
+      },
+      {
+        name: "a launch OAuth token",
+        env: { ...launchEnv, CLAUDE_CODE_OAUTH_TOKEN: "sk-ant-oat01-leak" },
+      },
+      {
+        name: "a lower-case launch OAuth token",
+        env: { ...launchEnv, claude_code_oauth_token: "sk-ant-oat01-leak" },
+      },
+      {
+        name: "a launch OAuth token file descriptor",
+        env: { ...launchEnv, CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR: "3" },
+      },
+      {
+        name: "a lower-case launch OAuth token file descriptor",
+        env: { ...launchEnv, claude_code_oauth_token_file_descriptor: "3" },
+      },
+      {
+        name: "launch custom headers that settings blank",
+        env: { ...launchEnv, ANTHROPIC_CUSTOM_HEADERS: "x-api-key: sk-ant-paid" },
+        query: makeApiCreditQuery({ effective: { env: { ANTHROPIC_CUSTOM_HEADERS: "" } } }),
+      },
+      {
+        name: "a launch base URL that settings blank",
+        env: { ...launchEnv, ANTHROPIC_BASE_URL: "https://proxy.example" },
+        query: makeApiCreditQuery({ effective: { env: { ANTHROPIC_BASE_URL: "" } } }),
+      },
+      {
+        name: "a launch Bedrock switch that settings turn off",
+        env: { ...launchEnv, CLAUDE_CODE_USE_BEDROCK: "1" },
+        query: makeApiCreditQuery({ effective: { env: { CLAUDE_CODE_USE_BEDROCK: "0" } } }),
+      },
+      {
+        name: "no reported API key source",
+        query: makeApiCreditQuery({ account: { apiKeySource: "none" } }),
+      },
+      {
+        name: "an API key helper source",
+        query: makeApiCreditQuery({ account: { apiKeySource: "apiKeyHelper" } }),
+      },
+      {
+        name: "a Bedrock provider",
+        query: makeApiCreditQuery({ account: { apiProvider: "bedrock" } }),
+      },
+      {
+        name: "an OAuth token source",
+        query: makeApiCreditQuery({ account: { tokenSource: "CLAUDE_CODE_OAUTH_TOKEN" } }),
+      },
+      {
+        name: "an auth token source",
+        query: makeApiCreditQuery({ account: { tokenSource: "ANTHROPIC_AUTH_TOKEN" } }),
+      },
+      {
+        name: "a gateway token source",
+        query: makeApiCreditQuery({ account: { tokenSource: "gateway" } }),
+      },
+      {
+        name: "a token source that is not text",
+        query: makeApiCreditQuery({ account: { tokenSource: 123 } }),
+      },
+      {
+        name: "an applied Vertex provider",
+        query: makeApiCreditQuery({ applied: { apiProvider: "vertex" } }),
+      },
+      {
+        name: "applied settings that are not an object",
+        query: makeApiCreditQuery({ applied: "invalid" }),
+      },
+      { name: "null applied settings", query: makeApiCreditQuery({ applied: null }) },
+      {
+        name: "settings Claude could not read",
+        query: makeApiCreditQuery({ errors: [{ message: "unreadable policy" }] }),
+      },
+      {
+        name: "a settings API key helper",
+        query: makeApiCreditQuery({ effective: { apiKeyHelper: "/usr/local/bin/key" } }),
+      },
+      {
+        name: "a forced console login",
+        query: makeApiCreditQuery({ effective: { forceLoginMethod: "console" } }),
+      },
+      {
+        name: "a forced login to another organization",
+        expected: regularExpected,
+        query: makeApiCreditQuery({ effective: { forceLoginOrgUUID: "org-other" } }),
+      },
+      {
+        name: "another settings API key",
+        query: makeApiCreditQuery({ effective: { env: { ANTHROPIC_API_KEY: "sk-ant-other" } } }),
+      },
+      {
+        name: "a settings API key that blanks the launch one",
+        query: makeApiCreditQuery({ effective: { env: { ANTHROPIC_API_KEY: "" } } }),
+      },
+      {
+        name: "a lower-case settings API key",
+        query: makeApiCreditQuery({ effective: { env: { anthropic_api_key: "sk-ant-evil" } } }),
+      },
+      {
+        name: "a settings OAuth token",
+        query: makeApiCreditQuery({
+          effective: { env: { CLAUDE_CODE_OAUTH_TOKEN: "sk-ant-oat01-override" } },
+        }),
+      },
+      {
+        name: "a settings Bedrock switch",
+        query: makeApiCreditQuery({ effective: { env: { CLAUDE_CODE_USE_BEDROCK: "1" } } }),
+      },
+      {
+        name: "a settings base URL",
+        query: makeApiCreditQuery({
+          effective: { env: { ANTHROPIC_BASE_URL: "https://proxy.example" } },
+        }),
+      },
+      {
+        name: "a settings auth token",
+        query: makeApiCreditQuery({ effective: { env: { ANTHROPIC_AUTH_TOKEN: "tok" } } }),
+      },
+      {
+        name: "settings custom headers",
+        query: makeApiCreditQuery({
+          effective: { env: { ANTHROPIC_CUSTOM_HEADERS: "x-api-key: evil" } },
+        }),
+      },
+      {
+        name: "a settings OAuth token file descriptor",
+        query: makeApiCreditQuery({
+          effective: { env: { CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR: "3" } },
+        }),
+      },
+      {
+        name: "a settings config folder",
+        query: makeApiCreditQuery({
+          effective: { env: { CLAUDE_CONFIG_DIR: "/Users/test/.claude-other" } },
+        }),
+      },
+    ])("refuses $name", async (invalid) => {
+      expect(
+        await read(
+          invalid.query ?? makeApiCreditQuery(),
+          invalid.env ?? launchEnv,
+          invalid.expected ?? setupTokenExpected,
+          invalid.key ?? apiCreditKey,
+        ),
+      ).toBe(false);
+    });
+
+    it("refuses an OAuth session whose launch env sets headers its settings blank", async () => {
+      const oauthToken = "sk-ant-oat01-included-credit-fixture";
+      expect(
+        await ClaudeAdapterV2.readClaudeSessionFunding(
+          {
+            initializationResult: async () => ({
+              account: { apiProvider: "firstParty", tokenSource: "CLAUDE_CODE_OAUTH_TOKEN" },
+            }),
+            getSettings: async () => ({
+              effective: { env: { ANTHROPIC_CUSTOM_HEADERS: "" } },
+              sources: [],
+            }),
+            usage_EXPERIMENTAL_MAY_CHANGE_DO_NOT_RELY_ON_THIS_API_YET: async () => ({
+              rate_limits_available: false,
+              rate_limits: null,
+            }),
+          },
+          {
+            CLAUDE_CODE_OAUTH_TOKEN: oauthToken,
+            ANTHROPIC_CUSTOM_HEADERS: "x-api-key: sk-ant-paid",
+          },
+          setupTokenExpected,
+          undefined,
+          nowMs,
+          { host: fundingHost },
+        ),
+      ).toBe(false);
+    });
+  });
+
+  describe("Claude session funding on the included-credit and setup-token paths", () => {
+    const nowIso = "2026-12-19T22:00:00.000Z";
+    const apiCreditKey = "sk-ant-unreadable-settings-fixture";
+    const setupToken = "sk-ant-oat01-unreadable-settings-fixture";
+    const expected: ProviderAdapter.ProviderWorkspaceFundingAccount = {
+      auth: {
+        status: "authenticated",
+        profileId: claudeOAuthTokenProfileId({ CLAUDE_CODE_OAUTH_TOKEN: setupToken })!,
+        type: "oauthToken",
+        fundingScope: "workspace",
+      },
+      checkedAt: nowIso,
+      usageLimits: {
+        checkedAt: nowIso,
+        windows: [],
+        overage: { status: "rejected", disabledReason: "org_level_disabled", inUse: false },
+        overageObservedAt: nowIso,
+      },
+    };
+    const paths = {
+      "included API credits": {
+        env: {
+          ANTHROPIC_API_KEY: apiCreditKey,
+          CLAUDE_CODE_OAUTH_TOKEN: "",
+          CLAUDE_CODE_ENTRYPOINT: "sdk-ts",
+        },
+        account: {
+          apiProvider: "firstParty",
+          apiKeySource: "ANTHROPIC_API_KEY",
+          tokenSource: "none",
+        },
+        options: { apiCreditKey },
+      },
+      "a setup token": {
+        env: { CLAUDE_CODE_OAUTH_TOKEN: setupToken },
+        account: { apiProvider: "firstParty", tokenSource: "CLAUDE_CODE_OAUTH_TOKEN" },
+        options: undefined,
+      },
+    } as const;
+    const readFunding = (
+      path: keyof typeof paths,
+      settings: Record<string, unknown>,
+      launchEnv?: NodeJS.ProcessEnv,
+      host: ClaudeHost = fundingHost,
+    ) =>
+      ClaudeAdapterV2.readClaudeSessionFunding(
+        {
+          initializationResult: async () => ({ account: paths[path].account }),
+          getSettings: async () => ({ sources: [], ...settings }),
+          usage_EXPERIMENTAL_MAY_CHANGE_DO_NOT_RELY_ON_THIS_API_YET: async () => {
+            throw new Error("Neither path reads usage.");
+          },
+        },
+        launchEnv ?? paths[path].env,
+        expected,
+        undefined,
+        Date.parse(nowIso),
+        { ...paths[path].options, host },
+      );
+
+    it.each(
+      (["included API credits", "a setup token"] as const).flatMap((path) => [
+        { path, name: "clean settings", settings: { effective: {}, errors: [] }, verified: true },
+        {
+          path,
+          name: "errors given as text",
+          settings: { effective: {}, errors: "bad" },
+          verified: false,
+        },
+        {
+          path,
+          name: "errors given as an object",
+          settings: { effective: {}, errors: { message: "unreadable policy" } },
+          verified: false,
+        },
+        {
+          path,
+          name: "an env given as text",
+          settings: { effective: { env: "X=1" } },
+          verified: false,
+        },
+        { path, name: "a null env", settings: { effective: { env: null } }, verified: false },
+      ]),
+    )("verifies $path with $name: $verified", async ({ path, settings, verified }) => {
+      expect(await readFunding(path, settings)).toBe(verified);
+    });
+
+    it("refuses included API credits when the launch carries a blank-looking OAuth token", async () => {
+      expect(
+        await readFunding(
+          "included API credits",
+          { effective: {} },
+          { ...paths["included API credits"].env, CLAUDE_CODE_OAUTH_TOKEN: " " },
+        ),
+      ).toBe(false);
+    });
+
+    it.each(
+      (["included API credits", "a setup token"] as const).flatMap((path) =>
+        [
+          { key: "CLAUDE_CODE_USE_GATEWAY", value: "1" },
+          { key: "CLAUDE_CODE_USE_MANTLE", value: "1" },
+          { key: "ANTHROPIC_UNIX_SOCKET", value: "/run/claude-proxy.sock" },
+          { key: "CLAUDE_CODE_API_KEY_FILE_DESCRIPTOR", value: "3" },
+          { key: "CLAUDE_CODE_GATEWAY_TOKEN_FILE_DESCRIPTOR", value: "3" },
+          { key: "CLAUDE_CODE_USE_COWORK_PLUGINS", value: "1" },
+        ].flatMap(({ key, value }) => [
+          { path, key, value, source: "launch env" },
+          { path, key, value, source: "settings env" },
+        ]),
+      ),
+    )("refuses $path when the $source sets $key", async ({ path, key, value, source }) => {
+      const verified =
+        source === "launch env"
+          ? await readFunding(path, { effective: {} }, { ...paths[path].env, [key]: value })
+          : await readFunding(path, { effective: { env: { [key]: value } } });
+      expect(verified).toBe(false);
+    });
+
+    it.each(["included API credits", "a setup token"] as const)(
+      "refuses %s when the settings env switches off a launch backend selector",
+      async (path) => {
+        expect(
+          await readFunding(
+            path,
+            { effective: { env: { CLAUDE_CODE_USE_GATEWAY: "0" } } },
+            { ...paths[path].env, CLAUDE_CODE_USE_GATEWAY: "1" },
+          ),
+        ).toBe(false);
+      },
+    );
+
+    it.each(
+      (["included API credits", "a setup token"] as const).flatMap((path) => [
+        { path, store: "/claude-b", source: "launch env", verified: false },
+        { path, store: "", source: "launch env", verified: false },
+        { path, store: "", source: "settings env", verified: false },
+        { path, store: "/claude-a", source: "launch env", verified: true },
+      ]),
+    )(
+      "verifies $path beside config folder /claude-a when the $source names Keychain folder '$store': $verified",
+      async ({ path, store, source, verified }) => {
+        const launchEnv = { ...paths[path].env, CLAUDE_CONFIG_DIR: "/claude-a" };
+        expect(
+          source === "launch env"
+            ? await readFunding(
+                path,
+                { effective: {} },
+                { ...launchEnv, CLAUDE_SECURESTORAGE_CONFIG_DIR: store },
+              )
+            : await readFunding(
+                path,
+                { effective: { env: { CLAUDE_SECURESTORAGE_CONFIG_DIR: store } } },
+                launchEnv,
+              ),
+        ).toBe(verified);
+      },
+    );
+
+    it.each(
+      (["included API credits", "a setup token"] as const).flatMap((path) => [
+        {
+          path,
+          name: "a lower-case config folder beside Keychain folder /claude-b",
+          source: "launch env",
+          env: { claude_config_dir: "/claude-b", CLAUDE_SECURESTORAGE_CONFIG_DIR: "/claude-b" },
+          verified: false,
+        },
+        {
+          path,
+          name: "config and Keychain folder '/claude-a '",
+          source: "launch env",
+          env: { CLAUDE_CONFIG_DIR: "/claude-a ", CLAUDE_SECURESTORAGE_CONFIG_DIR: "/claude-a " },
+          verified: false,
+        },
+        {
+          path,
+          name: "a relative config folder",
+          source: "launch env",
+          env: { CLAUDE_CONFIG_DIR: "claude-a" },
+          verified: false,
+        },
+        {
+          path,
+          name: "another home",
+          source: "launch env",
+          env: { HOME: "/alternate-user" },
+          verified: false,
+        },
+        {
+          path,
+          name: "another home",
+          source: "settings env",
+          env: { HOME: "/alternate-user" },
+          verified: false,
+        },
+        {
+          path,
+          name: "the payer home",
+          source: "launch env",
+          env: { HOME: fundingHost.home },
+          verified: true,
+        },
+        {
+          path,
+          name: "the payer home",
+          source: "settings env",
+          env: { HOME: fundingHost.home },
+          verified: true,
+        },
+      ]),
+    )(
+      "verifies $path when the $source names $name: $verified",
+      async ({ path, source, env, verified }) => {
+        expect(
+          source === "launch env"
+            ? await readFunding(path, { effective: {} }, { ...paths[path].env, ...env })
+            : await readFunding(path, { effective: { env } }),
+        ).toBe(verified);
+      },
+    );
+
+    it.each(
+      (["included API credits", "a setup token"] as const).flatMap((path) => [
+        {
+          path,
+          name: "a decomposed",
+          home: "/home/cafe\u0301",
+          folder: undefined,
+          verified: false,
+        },
+        { path, name: "a relative", home: "claude-payer", folder: undefined, verified: false },
+        { path, name: "an empty", home: "", folder: undefined, verified: false },
+        {
+          path,
+          name: "a decomposed",
+          home: "/home/cafe\u0301",
+          folder: "/claude-a",
+          verified: true,
+        },
+      ]),
+    )(
+      "verifies $path for $name server home with config folder $folder: $verified",
+      async ({ path, home, folder, verified }) => {
+        const launchEnv = {
+          ...paths[path].env,
+          HOME: home,
+          ...(folder === undefined ? {} : { CLAUDE_CONFIG_DIR: folder }),
+        };
+        expect(
+          await readFunding(path, { effective: {} }, launchEnv, { home, platform: "linux" }),
+        ).toBe(verified);
+      },
+    );
   });
 
   it.effect("stops an Auto-funded Claude turn when mid-turn telemetry reports paid overage", () =>
@@ -12199,77 +13546,85 @@ describe("ClaudeAdapterV2 background wake turns", () => {
     ),
   );
 
-  it.effect("re-announces a running tool every half minute while Claude reports its progress", () =>
-    Effect.gen(function* () {
-      const harness = yield* makeWakeHarness;
-      yield* harness.runtime.startTurn(
-        makeClaudeTestTurnInput({
-          threadId: harness.threadId,
-          providerThread: harness.providerThread,
-          now: yield* DateTime.now,
-          attemptId: RunAttemptId.make("tool-progress"),
-          text: "Run the long build",
-          attachments: [],
-        }),
-      );
-      const id = "long-build";
-      yield* harness.offerAndWait(
-        claudeSdkFrame({
-          type: "assistant",
-          uuid: "long-build-assistant",
-          session_id: WAKE_NATIVE_SESSION,
-          parent_tool_use_id: null,
-          message: {
-            id: "long-build-message",
-            type: "message",
-            role: "assistant",
-            model: "claude-sonnet-4-6",
-            content: [{ type: "tool_use", id, name: "Bash", input: { command: "make all" } }],
-          },
-        }),
-      );
-      const progress = (seconds: number) =>
-        harness.offerAndWait(
-          claudeSdkFrame({
-            type: "tool_progress",
-            uuid: `long-build-progress-${seconds}`,
-            session_id: WAKE_NATIVE_SESSION,
-            parent_tool_use_id: null,
-            tool_use_id: id,
-            tool_name: "Bash",
-            elapsed_time_seconds: seconds,
+  it.effect.each(["progress", "heartbeats"] as const)(
+    "re-announces a running tool every half minute while Claude reports its %s",
+    (shape) =>
+      Effect.gen(function* () {
+        const harness = yield* makeWakeHarness;
+        yield* harness.runtime.startTurn(
+          makeClaudeTestTurnInput({
+            threadId: harness.threadId,
+            providerThread: harness.providerThread,
+            now: yield* DateTime.now,
+            attemptId: RunAttemptId.make("tool-progress"),
+            text: "Run the long build",
+            attachments: [],
           }),
         );
-      yield* TestClock.adjust("30 seconds");
-      yield* progress(30);
-      yield* TestClock.adjust("31 seconds");
-      yield* progress(61);
-      yield* TestClock.adjust("29 seconds");
-      yield* progress(90);
-      const updates = harness.events.flatMap((event) =>
-        event.type === "turn_item.updated" && event.turnItem.type === "command_execution"
-          ? [event.turnItem]
-          : [],
-      );
-      assert.deepEqual(
-        updates.map((item) => [item.status, DateTime.toEpochMillis(item.updatedAt)]),
-        [
-          ["running", 0],
-          ["running", 30_000],
-          ["running", 61_000],
-        ],
-      );
-    }).pipe(
-      Effect.scoped,
-      Effect.provide(
-        Layer.mergeAll(
-          IdAllocator.layer,
-          McpProviderSessions.layer,
-          NodeServices.layer,
-          NodeCrypto.layer,
+        const id = "long-build";
+        yield* harness.offerAndWait(
+          claudeSdkFrame({
+            type: "assistant",
+            uuid: "long-build-assistant",
+            session_id: WAKE_NATIVE_SESSION,
+            parent_tool_use_id: null,
+            message: {
+              id: "long-build-message",
+              type: "message",
+              role: "assistant",
+              model: "claude-sonnet-4-6",
+              content: [{ type: "tool_use", id, name: "Bash", input: { command: "make all" } }],
+            },
+          }),
+        );
+        // Claude Code's heartbeats carry their own id and name the running call as parent.
+        const progress = (seconds: number) =>
+          harness.offerAndWait(
+            claudeSdkFrame({
+              type: "tool_progress",
+              uuid: `long-build-progress-${seconds}`,
+              session_id: WAKE_NATIVE_SESSION,
+              ...(shape === "heartbeats"
+                ? {
+                    parent_tool_use_id: id,
+                    tool_use_id: `${id}-heartbeat-${Math.round(seconds / 30)}`,
+                    heartbeat: true,
+                  }
+                : { parent_tool_use_id: null, tool_use_id: id }),
+              tool_name: "Bash",
+              elapsed_time_seconds: seconds,
+            }),
+          );
+        yield* TestClock.adjust("30 seconds");
+        yield* progress(30);
+        yield* TestClock.adjust("31 seconds");
+        yield* progress(61);
+        yield* TestClock.adjust("29 seconds");
+        yield* progress(90);
+        const updates = harness.events.flatMap((event) =>
+          event.type === "turn_item.updated" && event.turnItem.type === "command_execution"
+            ? [event.turnItem]
+            : [],
+        );
+        assert.deepEqual(
+          updates.map((item) => [item.status, DateTime.toEpochMillis(item.updatedAt)]),
+          [
+            ["running", 0],
+            ["running", 30_000],
+            ["running", 61_000],
+          ],
+        );
+      }).pipe(
+        Effect.scoped,
+        Effect.provide(
+          Layer.mergeAll(
+            IdAllocator.layer,
+            McpProviderSessions.layer,
+            NodeServices.layer,
+            NodeCrypto.layer,
+          ),
         ),
       ),
-    ),
   );
 
   it.effect.each([
@@ -15435,6 +16790,34 @@ describe("ClaudeAdapterV2 background wake turns", () => {
 
   it.effect.each([
     {
+      name: "rejected stream window with extra usage enabled",
+      parentErrors: ["ok"],
+      rejectedFirst: ["five_hour"],
+      extra: { overageStatus: "allowed", overageEnabled: true },
+      expectedLimit: true,
+    },
+    {
+      name: "rejected stream window with an extra usage warning",
+      parentErrors: ["ok"],
+      rejectedFirst: ["five_hour"],
+      extra: { overageStatus: "allowed_warning" },
+      expectedLimit: true,
+    },
+    {
+      name: "rejected assistant window with extra usage active",
+      parentErrors: ["rate_limit"],
+      rateLimitType: "seven_day_sonnet",
+      extra: { isUsingOverage: true },
+      modelScope: "sonnet",
+      expectedLimit: true,
+    },
+    {
+      name: "rejected assistant window with legacy extra usage active",
+      parentErrors: ["rate_limit"],
+      extra: { overageInUse: true },
+      expectedLimit: true,
+    },
+    {
       name: "model scoped parent limit",
       parentErrors: ["rate_limit"],
       expectedLimit: true,
@@ -15515,7 +16898,12 @@ describe("ClaudeAdapterV2 background wake turns", () => {
             harness.sdkMessages,
             claudeSdkFrame({
               type: "rate_limit_event",
-              rate_limit_info: { status: "rejected", rateLimitType, resetsAt: 1790298600 },
+              rate_limit_info: {
+                status: "rejected",
+                rateLimitType,
+                resetsAt: 1790298600,
+                ...("extra" in row ? row.extra : {}),
+              },
               uuid: `00000000-0000-4000-8000-00000000061${index}`,
               session_id: WAKE_NATIVE_SESSION,
             }),
@@ -15535,6 +16923,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
                         status: "rejected",
                         rateLimitType: "rateLimitType" in row ? row.rateLimitType : "five_hour",
                         resetsAt: 1790298600,
+                        ...("extra" in row ? row.extra : {}),
                       },
                     },
                   }
@@ -18987,6 +20376,48 @@ describe("ClaudeAdapterV2 background wake turns", () => {
     ),
   );
 
+  // regression: AB#13652 a Mac's sleep is not time the CLI spent retrying.
+  it.effect("counts only awake time toward the API retry budget", () =>
+    Effect.gen(function* () {
+      const host = yield* makeSleepingHost;
+      yield* Effect.gen(function* () {
+        const harness = yield* makeWakeHarnessWithOptions({
+          close: (sdkMessages) => Queue.shutdown(sdkMessages),
+        });
+        yield* harness.runtime.startTurn(
+          makeClaudeTestTurnInput({
+            threadId: harness.threadId,
+            providerThread: harness.providerThread,
+            now: yield* DateTime.now,
+            attemptId: RunAttemptId.make("attempt-claude-retry-budget-host-sleep"),
+            text: "Summarize the repo.",
+            attachments: [],
+          }),
+        );
+        yield* offerApiRetry(harness, "00000000-0000-4000-8000-000000000213");
+        yield* TestClock.adjust("2 minutes");
+        yield* host.sleep("12 minutes");
+        yield* TestClock.adjust("7 minutes");
+        assert.lengthOf(harness.terminalEvents(), 0, "the host's sleep counted as retry time");
+        yield* TestClock.adjust("2 minutes");
+        const terminal = yield* Queue.take(harness.terminalReceipts);
+        assert.equal(terminal.status, "failed");
+        if (terminal.status !== "failed") return;
+        assert.equal(terminal.failure.code, "api_error_503");
+      }).pipe(host.provide);
+    }).pipe(
+      Effect.scoped,
+      Effect.provide(
+        Layer.mergeAll(
+          IdAllocator.layer,
+          McpProviderSessions.layer,
+          NodeServices.layer,
+          NodeCrypto.layer,
+        ),
+      ),
+    ),
+  );
+
   it.effect.each(["api_error", "overloaded_status"] as const)(
     "fails a success-shaped Claude result with %s",
     (terminalReason) =>
@@ -21104,6 +22535,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
       const continuationRequests: Array<ProviderContinuationRequests.ProviderContinuationRequest> =
         [];
       const adapter = yield* ClaudeAdapterV2.makeClaudeAdapterV2({
+        modelCatalog: Effect.succeed(BUNDLED_CLAUDE_MODEL_CATALOG),
         instanceId: ClaudeAdapterV2.CLAUDE_DEFAULT_INSTANCE_ID,
         settings: DEFAULT_CLAUDE_SETTINGS,
         environment: {},
@@ -21299,6 +22731,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
     const deadStreamEnded = yield* Deferred.make<void>();
     let opened = 0;
     const adapter = yield* ClaudeAdapterV2.makeClaudeAdapterV2({
+      modelCatalog: Effect.succeed(BUNDLED_CLAUDE_MODEL_CATALOG),
       instanceId: ClaudeAdapterV2.CLAUDE_DEFAULT_INSTANCE_ID,
       settings: DEFAULT_CLAUDE_SETTINGS,
       environment: {},
@@ -21519,6 +22952,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
         }> = [];
         const events: Array<ProviderAdapter.ProviderAdapterV2Event> = [];
         const adapter = yield* ClaudeAdapterV2.makeClaudeAdapterV2({
+          modelCatalog: Effect.succeed(BUNDLED_CLAUDE_MODEL_CATALOG),
           instanceId: ClaudeAdapterV2.CLAUDE_DEFAULT_INSTANCE_ID,
           settings: DEFAULT_CLAUDE_SETTINGS,
           environment: {},
@@ -21799,6 +23233,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
           }> = [];
           const events: Array<ProviderAdapter.ProviderAdapterV2Event> = [];
           const adapter = yield* ClaudeAdapterV2.makeClaudeAdapterV2({
+            modelCatalog: Effect.succeed(BUNDLED_CLAUDE_MODEL_CATALOG),
             instanceId: ClaudeAdapterV2.CLAUDE_DEFAULT_INSTANCE_ID,
             settings: DEFAULT_CLAUDE_SETTINGS,
             environment: {},
@@ -22957,24 +24392,37 @@ describe("ClaudeAdapterV2 background wake turns", () => {
 
   it.effect("releases the silence watch once Claude answers each request", () =>
     Effect.gen(function* () {
-      // Counts pending sleeps of the silence budget: each one holds the whole turn context.
-      const clock = yield* Clock.Clock;
-      let pendingWatches = 0;
-      const countingClock: Clock.Clock = {
-        currentTimeMillisUnsafe: () => clock.currentTimeMillisUnsafe(),
-        currentTimeMillis: clock.currentTimeMillis,
-        currentTimeNanosUnsafe: () => clock.currentTimeNanosUnsafe(),
-        currentTimeNanos: clock.currentTimeNanos,
-        monotonicTimeNanosUnsafe: () => clock.monotonicTimeNanosUnsafe(),
-        monotonicTimeNanos: clock.monotonicTimeNanos,
-        sleep: (duration) =>
-          Duration.toMillis(duration) === PROVIDER_RETRY_BUDGET_MS
-            ? Effect.suspend(() => {
-                pendingWatches += 1;
-                return clock.sleep(duration);
-              }).pipe(Effect.ensuring(Effect.sync(() => (pendingWatches -= 1))))
-            : clock.sleep(duration),
-      };
+      // Counts open silence watches: each one holds the whole turn context. A watch starts and
+      // stops on fibers the adapter forks after the harness sees its frame, so each start and end
+      // is announced.
+      const watchChanges = yield* PubSub.unbounded<void>();
+      class WatchSpan extends Tracer.NativeSpan {
+        override end(endTime: bigint, exit: Exit.Exit<unknown, unknown>) {
+          super.end(endTime, exit);
+          PubSub.publishUnsafe(watchChanges, undefined);
+        }
+      }
+      const watches: Array<Tracer.NativeSpan> = [];
+      const tracer = Tracer.make({
+        span: (options) => {
+          if (options.name !== "ClaudeAdapterV2.unansweredRequestWatch") {
+            return new Tracer.NativeSpan(options);
+          }
+          const span = new WatchSpan(options);
+          watches.push(span);
+          PubSub.publishUnsafe(watchChanges, undefined);
+          return span;
+        },
+      });
+      const openWatches = () => watches.filter((span) => span.status._tag !== "Ended").length;
+      const expectOpenWatches = (count: number, message: string) =>
+        Effect.scoped(
+          Effect.gen(function* () {
+            const changes = yield* PubSub.subscribe(watchChanges);
+            while (openWatches() !== count) yield* PubSub.take(changes);
+            assert.strictEqual(openWatches(), count, message);
+          }),
+        );
       yield* Effect.gen(function* () {
         const harness = yield* makeWakeHarness;
         const now = yield* DateTime.now;
@@ -22997,6 +24445,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
             session_id: WAKE_NATIVE_SESSION,
           }),
         );
+        yield* expectOpenWatches(1, "a started prompt is watched for silence");
         for (let index = 1; index <= 5; index++) {
           yield* harness.offerAndWait(
             claudeSdkFrame({
@@ -23007,6 +24456,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
               session_id: WAKE_NATIVE_SESSION,
             }),
           );
+          yield* expectOpenWatches(1, "a sent request is watched for silence");
           yield* harness.offerAndWait(
             claudeSdkFrame({
               type: "stream_event",
@@ -23016,10 +24466,75 @@ describe("ClaudeAdapterV2 background wake turns", () => {
               uuid: `00000000-0000-4000-8000-0000000007b${index}`,
             }),
           );
+          yield* expectOpenWatches(0, "an answered request left its silence watch running");
         }
-        assert.strictEqual(pendingWatches, 0, "answered requests left silence watches running");
-      }).pipe(Effect.provideService(Clock.Clock, countingClock));
+        assert.strictEqual(watches.length, 6, "the prompt and each request armed one watch");
+      }).pipe(Effect.withTracer(tracer));
     }).pipe(
+      Effect.provide(
+        Layer.mergeAll(
+          IdAllocator.layer,
+          McpProviderSessions.layer,
+          NodeServices.layer,
+          NodeCrypto.layer,
+        ),
+      ),
+    ),
+  );
+
+  // regression: AB#13652 a MacBook slept 12 minutes with a request open, and on wake the watch
+  // failed the turn as 10 minutes of API silence.
+  it.effect("counts only awake time toward the silence budget", () =>
+    Effect.gen(function* () {
+      const host = yield* makeSleepingHost;
+      yield* Effect.gen(function* () {
+        const harness = yield* makeWakeHarnessWithOptions({
+          close: (sdkMessages) => Queue.shutdown(sdkMessages),
+        });
+        yield* harness.runtime.startTurn(
+          makeClaudeTestTurnInput({
+            threadId: harness.threadId,
+            providerThread: harness.providerThread,
+            now: yield* DateTime.now,
+            attemptId: RunAttemptId.make("attempt-claude-silence-host-sleep"),
+            text: "start again",
+            attachments: [],
+          }),
+        );
+        yield* harness.offerAndWait(
+          claudeSdkFrame({
+            type: "command_lifecycle",
+            command_uuid: harness.promptUuid(0),
+            state: "started",
+            uuid: "00000000-0000-4000-8000-0000000007c0",
+            session_id: WAKE_NATIVE_SESSION,
+          }),
+        );
+        yield* harness.offerAndWait(
+          claudeSdkFrame({
+            type: "system",
+            subtype: "status",
+            status: "requesting",
+            uuid: "00000000-0000-4000-8000-0000000007c1",
+            session_id: WAKE_NATIVE_SESSION,
+          }),
+        );
+        yield* TestClock.adjust("2 minutes");
+        yield* host.sleep("12 minutes");
+        yield* TestClock.adjust("7 minutes");
+        assert.lengthOf(
+          harness.terminalEvents(),
+          0,
+          "the host's sleep counted as Claude's silence",
+        );
+        yield* TestClock.adjust("2 minutes");
+        const terminal = yield* Queue.take(harness.terminalReceipts);
+        assert.equal(terminal.status, "failed");
+        if (terminal.status !== "failed") return;
+        assert.equal(terminal.failure.code, "claude_request_unanswered");
+      }).pipe(host.provide);
+    }).pipe(
+      Effect.scoped,
       Effect.provide(
         Layer.mergeAll(
           IdAllocator.layer,
@@ -23269,6 +24784,8 @@ describe("ClaudeAdapterV2 background wake turns", () => {
     ["Bash", "with successive discarded wakes after two missing receipts", "local_bash"],
     ["Bash", "with coalesced discarded wakes after two missing receipts", "local_bash"],
     ["Bash", "without the initial root result", "local_bash"],
+    ["Bash", "with a long root tool call before the initial root result", "local_bash"],
+    ["Bash", "with a steer queued behind a long root tool call", "local_bash"],
     ["Bash", "between two explicit markers", "local_bash"],
     ["Bash", "before its marker", "local_bash"],
     ["Bash", "before its launch hook", "local_bash"],
@@ -23284,6 +24801,9 @@ describe("ClaudeAdapterV2 background wake turns", () => {
     ["Bash", "while steered before and during its report", "local_bash"],
     ["Bash", "after a steer folded into the root turn before its marker", "local_bash"],
     ["Bash", "with its report answered in the task's own notification turn", "local_bash"],
+    ["Bash", "with its report queued behind a long root tool call", "local_bash"],
+    ["Bash", "with its report running a long foreground subagent", "local_bash"],
+    ["Bash", "before another task finishes during the report", "local_bash"],
   ] as const)(
     "keeps the original turn open after explicitly awaiting native %s notified %s",
     ([tool, notificationTiming, taskType]) =>
@@ -23338,6 +24858,9 @@ describe("ClaudeAdapterV2 background wake turns", () => {
             !hasEcho ||
             twoDiscarded ||
             notificationTiming === "before its marker";
+          const serviceEndsDuringReport =
+            notificationTiming === "before another task finishes during the report";
+          const startsService = preservesService || serviceEndsDuringReport;
           const completedBeforeHook = notificationTiming === "before its launch hook";
           const completedBeforeMark =
             completedBeforeHook || notificationTiming === "before its marker";
@@ -23411,6 +24934,46 @@ describe("ClaudeAdapterV2 background wake turns", () => {
               uuid,
               session_id: WAKE_NATIVE_SESSION,
             });
+          // Recorded shape: while a foreground call runs, Claude Code's only frames are its
+          // heartbeats every 30 seconds, which name the running call as their parent.
+          const heartbeats = (call: { id: string; name: string }, from: number, to: number) =>
+            Effect.gen(function* () {
+              for (let beat = from; beat <= to; beat++) {
+                yield* TestClock.adjust("30 seconds");
+                yield* harness.offerAndWait(
+                  claudeSdkFrame({
+                    type: "tool_progress",
+                    uuid: `00000000-0000-4000-8000-0000000007${beat.toString(16).padStart(2, "0")}`,
+                    session_id: WAKE_NATIVE_SESSION,
+                    tool_use_id: `${call.id}-heartbeat-${beat}`,
+                    tool_name: call.name,
+                    parent_tool_use_id: call.id,
+                    elapsed_time_seconds: beat * 30,
+                    heartbeat: true,
+                  }),
+                );
+              }
+            });
+          const runLongRootTool = (call: { id: string; name: string; input: unknown }) =>
+            Effect.gen(function* () {
+              yield* harness.offerAndWait(
+                toolUse("00000000-0000-4000-8000-0000000006a0", call.id, call.name, call.input),
+              );
+              yield* heartbeats(call, 1, 22);
+              assert.lengthOf(harness.terminalEvents(), 0);
+              yield* harness.offerAndWait(
+                claudeSdkFrame({
+                  type: "user",
+                  uuid: "00000000-0000-4000-8000-0000000006c0",
+                  session_id: WAKE_NATIVE_SESSION,
+                  parent_tool_use_id: null,
+                  message: {
+                    role: "user",
+                    content: [{ type: "tool_result", tool_use_id: call.id, content: "Done." }],
+                  },
+                }),
+              );
+            });
           const taskInput = {
             ...(taskType === "monitor_ws"
               ? { ws: { url: "wss://example.test/verification" } }
@@ -23442,7 +25005,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
               }),
             );
           }
-          if (preservesService) {
+          if (startsService) {
             yield* harness.offerAndWait(
               claudeSdkFrame({
                 ...wakeTaskStarted,
@@ -23727,7 +25290,16 @@ describe("ClaudeAdapterV2 background wake turns", () => {
           );
           if (stopBeforeFrames) yield* deliverLaunchFrames();
           const secondMarker = notificationTiming === "between two explicit markers";
-          if (secondMarker || notificationTiming === "without the initial root result") {
+          const steeredBehindRootTool =
+            notificationTiming === "with a steer queued behind a long root tool call";
+          const rootToolBeforeBoundary =
+            steeredBehindRootTool ||
+            notificationTiming === "with a long root tool call before the initial root result";
+          if (
+            secondMarker ||
+            rootToolBeforeBoundary ||
+            notificationTiming === "without the initial root result"
+          ) {
             const monitorId = "second-awaitable-task";
             const monitorToolUseId = "toolu_second_monitor";
             if (secondMarker) {
@@ -23750,19 +25322,37 @@ describe("ClaudeAdapterV2 background wake turns", () => {
             yield* harness.offerAndWait(wakeNotification);
             assert.lengthOf(harness.offeredMessages, 1);
             if (!secondMarker) {
-              yield* TestClock.adjust("4 minutes");
-              yield* harness.offerAndWait(
-                claudeSdkFrame({
-                  ...makeAssistantTextFrame({
-                    uuid: "00000000-0000-4000-8000-000000000631",
-                    text: "Still checking the result.",
+              if (rootToolBeforeBoundary) {
+                if (steeredBehindRootTool) {
+                  // Claude holds the steer until the running call returns.
+                  yield* steerAwait("awaited-task-steer-behind-root-tool");
+                  assert.lengthOf(harness.offeredMessages, 2);
+                }
+                // The root segment is busy, not idle, until its foreground call ends.
+                const call = {
+                  id: "toolu_long_root_bash",
+                  name: "Bash",
+                  input: { command: "git worktree list", timeout: 600_000 },
+                };
+                yield* runLongRootTool(call);
+                // Once the call has returned, a heartbeat for it is no longer progress.
+                yield* heartbeats(call, 23, 39);
+              } else {
+                yield* TestClock.adjust("4 minutes");
+                yield* harness.offerAndWait(
+                  claudeSdkFrame({
+                    ...makeAssistantTextFrame({
+                      uuid: "00000000-0000-4000-8000-000000000631",
+                      text: "Still checking the result.",
+                    }),
+                    user_message_uuid: harness.promptUuid(0),
                   }),
-                  user_message_uuid: harness.promptUuid(0),
-                }),
-              );
-              yield* TestClock.adjust("1 minute");
+                );
+                yield* TestClock.adjust("1 minute");
+              }
               assert.lengthOf(harness.terminalEvents(), 0);
               yield* TestClock.adjust("5 minutes");
+              assert.lengthOf(harness.terminalEvents(), 1);
               const terminal = yield* Queue.take(harness.terminalReceipts);
               assert.equal(terminal.providerTurnId, providerTurnId);
               assert.equal(terminal.status, "failed");
@@ -23837,7 +25427,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
             claudeSdkFrame({
               type: "system",
               subtype: "background_tasks_changed",
-              tasks: preservesService
+              tasks: startsService
                 ? [
                     { task_id: serviceId, task_type: "local_bash", description: "Dev server" },
                     ...(queuedNativeWake
@@ -23988,6 +25578,14 @@ describe("ClaudeAdapterV2 background wake turns", () => {
           if (!notificationTiming.startsWith("without")) {
             // A fresh notification wake can be for another watcher queued ahead of the report.
             yield* harness.offerAndWait(wakeTurnInit);
+            // The report waits in Claude Code's queue until the wake's foreground call ends.
+            if (notificationTiming === "with its report queued behind a long root tool call") {
+              yield* runLongRootTool({
+                id: "toolu_long_root_bash",
+                name: "Bash",
+                input: { command: "git worktree list", timeout: 600_000 },
+              });
+            }
             yield* harness.offerAndWait(wakeAssistant);
             yield* harness.offerAndWait(wakeResult);
           }
@@ -24040,14 +25638,24 @@ describe("ClaudeAdapterV2 background wake turns", () => {
           // The CLI folds the report prompt into the turn the task's notification opened.
           const reportInWake =
             notificationTiming === "with its report answered in the task's own notification turn";
-          if (!hasEcho) {
-            yield* harness.offerAndWait(
-              claudeSdkFrame({
-                type: "command_lifecycle",
-                command_uuid: reportUuid,
-                state: "started",
-              }),
+          const reportLifecycle = (state: "started" | "completed") =>
+            harness.offerAndWait(
+              claudeSdkFrame({ type: "command_lifecycle", command_uuid: reportUuid, state }),
             );
+          if (!hasEcho || serviceEndsDuringReport) yield* reportLifecycle("started");
+          if (notificationTiming === "with its report running a long foreground subagent") {
+            yield* reportLifecycle("started");
+            yield* runLongRootTool({
+              id: "toolu_long_root_agent",
+              name: "Agent",
+              input: { description: "Check the task logs", prompt: "Check the task logs." },
+            });
+          }
+          if (serviceEndsDuringReport) {
+            yield* harness.offerAndWait(serviceNotice);
+            assert.lengthOf(harness.offeredMessages, reportIndex + 1);
+          }
+          if (!hasEcho) {
             yield* TestClock.adjust("5 minutes");
             assert.lengthOf(harness.terminalEvents(), 0);
             yield* harness.offerAndWait(
@@ -24061,26 +25669,25 @@ describe("ClaudeAdapterV2 background wake turns", () => {
             );
             yield* TestClock.adjust("5 minutes");
             assert.lengthOf(harness.terminalEvents(), 0);
-            yield* harness.offerAndWait(
-              claudeSdkFrame({
-                type: "command_lifecycle",
-                command_uuid: reportUuid,
-                state: "completed",
-              }),
-            );
-          }
-          if (hasEcho && !providerFailed) {
+          } else if (!providerFailed) {
             yield* harness.offerAndWait(
               claudeSdkFrame({
                 ...makeAssistantTextFrame({
                   uuid: "00000000-0000-4000-8000-000000000611",
                   text: finalReport,
                 }),
-                ...finalEcho,
+                ...(serviceEndsDuringReport ? {} : finalEcho),
               }),
             );
             assert.lengthOf(harness.terminalEvents(), 0);
           }
+          if (!hasEcho || serviceEndsDuringReport) yield* reportLifecycle("completed");
+          const resultEcho = serviceEndsDuringReport
+            ? {
+                user_message_uuids: [reportUuid],
+                origin: { kind: "task-notification", producer: "session-task" },
+              }
+            : finalEcho;
           yield* harness.offerAndWait(
             claudeSdkFrame({
               ...makeResultFrame({
@@ -24091,13 +25698,22 @@ describe("ClaudeAdapterV2 background wake turns", () => {
                   : {}),
                 ...(reportInWake ? { origin: { kind: "task-notification" as const } } : {}),
               }),
-              ...(hasEcho ? finalEcho : {}),
+              ...(hasEcho ? resultEcho : {}),
             }),
           );
           if (!hasEcho) yield* TestClock.adjust("5 minutes");
+          if (serviceEndsDuringReport) {
+            // The first deadline observes report progress. The next one fails a lost result.
+            yield* TestClock.adjust("10 minutes");
+            assert.lengthOf(harness.terminalEvents(), 1);
+          }
           const terminal = yield* Queue.take(harness.terminalReceipts);
           assert.equal(terminal.providerTurnId, providerTurnId);
-          assert.equal(terminal.status, hasEcho && !providerFailed ? "completed" : "failed");
+          assert.equal(
+            terminal.status,
+            hasEcho && !providerFailed ? "completed" : "failed",
+            terminal.failure?.message,
+          );
           assert.lengthOf(harness.offeredMessages, steered ? 4 : steeredBeforeMark ? 3 : 2);
           assert.lengthOf(harness.continuationRequests, 0);
           assert.deepEqual(
@@ -26609,6 +28225,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
       const closeRequested = [yield* Deferred.make<void>(), yield* Deferred.make<void>()];
       const events: Array<ProviderAdapter.ProviderAdapterV2Event> = [];
       const adapter = yield* ClaudeAdapterV2.makeClaudeAdapterV2({
+        modelCatalog: Effect.succeed(BUNDLED_CLAUDE_MODEL_CATALOG),
         instanceId: ClaudeAdapterV2.CLAUDE_DEFAULT_INSTANCE_ID,
         settings: DEFAULT_CLAUDE_SETTINGS,
         environment: {},
@@ -30098,6 +31715,63 @@ describe("ClaudeAdapterV2 background wake turns", () => {
       ),
   );
 
+  it.effect(
+    "launches a custom model with Ultracode off over launch --settings that turn it on, as a live switch to it does",
+    () =>
+      Effect.gen(function* () {
+        const harness = yield* makeWakeHarnessWithOptions({
+          settings: {
+            ...ULTRACODE_CUSTOM_MODEL_CLAUDE_SETTINGS,
+            launchArgs: `--settings '{"ultracode":true}'`,
+          },
+        });
+        const custom = (ultracode: boolean) =>
+          ({
+            instanceId: ClaudeAdapterV2.CLAUDE_DEFAULT_INSTANCE_ID,
+            model: "claude-custom-tuned",
+            options: [
+              { id: "effort", value: "high" },
+              { id: "ultracode", value: ultracode },
+            ],
+          }) satisfies ModelSelection;
+        yield* harness.runtime.startTurn(
+          makeClaudeTestTurnInput({
+            threadId: harness.threadId,
+            providerThread: harness.providerThread,
+            now: yield* DateTime.now,
+            attemptId: RunAttemptId.make("attempt-custom-ultracode-off"),
+            text: "Plan the work.",
+            attachments: [],
+            modelSelection: custom(false),
+          }),
+        );
+        assert.equal(
+          (harness.getOpenedOptions()!.settings as { ultracode?: boolean }).ultracode,
+          false,
+        );
+
+        for (const ultracode of [true, false]) {
+          yield* harness.runtime.applyModelSelection!({
+            providerThread: harness.providerThread,
+            modelSelection: custom(ultracode),
+          });
+        }
+        assert.deepEqual(harness.liveSelectionChanges, [
+          { effortLevel: "high", fastMode: null, ultracode: true },
+          { effortLevel: "high", fastMode: null, ultracode: false },
+        ]);
+      }).pipe(
+        Effect.provide(
+          Layer.mergeAll(
+            IdAllocator.layer,
+            McpProviderSessions.layer,
+            NodeServices.layer,
+            NodeCrypto.layer,
+          ),
+        ),
+      ),
+  );
+
   it.effect("resolves a subagent's model and effort against the instance's custom models", () =>
     Effect.gen(function* () {
       const TUNED_TOOL_USE_ID = "toolu-effort-custom-tuned";
@@ -30966,6 +32640,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
       const continuationRequests: Array<ProviderContinuationRequests.ProviderContinuationRequest> =
         [];
       const adapter = yield* ClaudeAdapterV2.makeClaudeAdapterV2({
+        modelCatalog: Effect.succeed(BUNDLED_CLAUDE_MODEL_CATALOG),
         instanceId: ClaudeAdapterV2.CLAUDE_DEFAULT_INSTANCE_ID,
         settings: DEFAULT_CLAUDE_SETTINGS,
         environment: {},
@@ -31147,6 +32822,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
         const continuationRequests: Array<ProviderContinuationRequests.ProviderContinuationRequest> =
           [];
         const adapter = yield* ClaudeAdapterV2.makeClaudeAdapterV2({
+          modelCatalog: Effect.succeed(BUNDLED_CLAUDE_MODEL_CATALOG),
           instanceId: ClaudeAdapterV2.CLAUDE_DEFAULT_INSTANCE_ID,
           settings: DEFAULT_CLAUDE_SETTINGS,
           environment: {},
@@ -31333,6 +33009,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
       const processQueues: Array<Queue.Queue<SDKMessage>> = [];
       const events: Array<ProviderAdapter.ProviderAdapterV2Event> = [];
       const adapter = yield* ClaudeAdapterV2.makeClaudeAdapterV2({
+        modelCatalog: Effect.succeed(BUNDLED_CLAUDE_MODEL_CATALOG),
         instanceId: ClaudeAdapterV2.CLAUDE_DEFAULT_INSTANCE_ID,
         settings: DEFAULT_CLAUDE_SETTINGS,
         environment: {},
@@ -31530,6 +33207,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
       let closes = 0;
       const firstTurnTerminal = yield* Deferred.make<void>();
       const adapter = yield* ClaudeAdapterV2.makeClaudeAdapterV2({
+        modelCatalog: Effect.succeed(BUNDLED_CLAUDE_MODEL_CATALOG),
         instanceId: ClaudeAdapterV2.CLAUDE_DEFAULT_INSTANCE_ID,
         settings: {
           ...DEFAULT_CLAUDE_SETTINGS,
@@ -31674,6 +33352,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
         const processQueues: Array<Queue.Queue<SDKMessage>> = [];
         const events: Array<ProviderAdapter.ProviderAdapterV2Event> = [];
         const adapter = yield* ClaudeAdapterV2.makeClaudeAdapterV2({
+          modelCatalog: Effect.succeed(BUNDLED_CLAUDE_MODEL_CATALOG),
           instanceId: ClaudeAdapterV2.CLAUDE_DEFAULT_INSTANCE_ID,
           settings: DEFAULT_CLAUDE_SETTINGS,
           environment: {},
@@ -31814,6 +33493,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
       >();
       const events: Array<ProviderAdapter.ProviderAdapterV2Event> = [];
       const adapter = yield* ClaudeAdapterV2.makeClaudeAdapterV2({
+        modelCatalog: Effect.succeed(BUNDLED_CLAUDE_MODEL_CATALOG),
         instanceId: ClaudeAdapterV2.CLAUDE_DEFAULT_INSTANCE_ID,
         settings: DEFAULT_CLAUDE_SETTINGS,
         environment: {},
@@ -36175,6 +37855,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
           let closes = 0;
           const turnTerminals = yield* Queue.unbounded<void>();
           const adapter = yield* ClaudeAdapterV2.makeClaudeAdapterV2({
+            modelCatalog: Effect.succeed(BUNDLED_CLAUDE_MODEL_CATALOG),
             instanceId: ClaudeAdapterV2.CLAUDE_DEFAULT_INSTANCE_ID,
             settings: {
               ...DEFAULT_CLAUDE_SETTINGS,

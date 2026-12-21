@@ -1,11 +1,17 @@
-import { OrchestratorMcpFailure } from "@t3tools/contracts/orchestratorMcp";
+import {
+  OrchestratorMcpClientRequestId,
+  OrchestratorMcpFailure,
+} from "@t3tools/contracts/orchestratorMcp";
 import {
   TerminalToolReadInput,
   TerminalToolReadResult,
   TerminalToolWriteInput,
   TerminalToolWriteResult,
 } from "@t3tools/contracts/terminal";
+import * as Digest from "effect/crypto/Digest";
 import * as SecureRandom from "effect/crypto/SecureRandom";
+import * as Schema from "effect/Schema";
+import * as SqlClient from "effect/sql/SqlClient";
 import { Tool, Toolkit } from "effect/ai";
 
 import * as McpInvocationContext from "../../McpInvocationContext.ts";
@@ -28,6 +34,8 @@ const shared = {
 const writeDependencies = [
   ...shared.dependencies,
   Project.ProjectService,
+  Digest.Digest,
+  SqlClient.SqlClient,
   SecureRandom.SecureRandom,
 ];
 
@@ -46,8 +54,11 @@ const TerminalReadTool = Tool.make("terminal_read", {
 
 const TerminalWriteTool = Tool.make("terminal_write", {
   description:
-    "Type into a thread's terminal in the terminal panel, where the user watches, such as to restart their dev server. Omit `threadId` for this thread. To run commands on a linked machine, pass its `environmentId` and a thread there. Opens a terminal in the thread's folder when none is running. Input goes to whatever runs there; send \\u0003 first to stop it. Returns what it printed once the command finishes, output pauses for 3s, or `waitSeconds` pass; pass the `cursor` as `after` to `terminal_read` for later output. For ordinary commands on this machine, use your own shell.",
-  parameters: TerminalToolWriteInput,
+    "Type in the terminal panel. Use your shell locally. Linked commands need `environmentId` and `threadId`. Opens a shell if needed. Input goes to the running program. Returns at prompt, 3s quiet or `waitSeconds`. Use a fresh `clientRequestId`. If no reply, check terminal_read before retrying with the same ID.",
+  parameters: Schema.Struct({
+    ...TerminalToolWriteInput.fields,
+    clientRequestId: Schema.optional(OrchestratorMcpClientRequestId),
+  }),
   success: TerminalToolWriteResult,
   ...shared,
   dependencies: writeDependencies,

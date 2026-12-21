@@ -37,8 +37,8 @@ const label = (text) => text.replace(/\s+/g, " ").slice(0, 300);
 function publishOutliers(outliers, summary) {
   if (!outliers.length) return;
   const lines = ["", "### Windows test duration warnings", ""];
-  for (const { file, name, minute, durationMs, recordedMs } of outliers.slice(0, MAX_ROWS)) {
-    const line = `Job minute ${minute} · ${label(file)} :: ${label(name)} · ${(durationMs / 1000).toFixed(1)} s (recorded file duration ${(recordedMs / 1000).toFixed(1)} s)`;
+  for (const { file, name, minute, durationMs, timeoutMs } of outliers.slice(0, MAX_ROWS)) {
+    const line = `Job minute ${minute} · ${label(file)} :: ${label(name)} · ${(durationMs / 1000).toFixed(1)} s (timeout ${(timeoutMs / 1000).toFixed(1)} s)`;
     if (lines.length < 3 + MAX_NOTICES) {
       console.log(`::warning title=Windows test duration outlier::${escapeCommand(line)}`);
     }

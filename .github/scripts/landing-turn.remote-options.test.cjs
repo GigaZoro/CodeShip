@@ -6,8 +6,6 @@ const {
   REMOTE_DIR_ENV,
   REMOTE_HOST_ENV,
   STAGING_REF_PREFIX,
-  landRemote,
-  main,
   testing: {
     RemoteConfigError,
     buildRemoteLandCommand,
@@ -23,6 +21,7 @@ const {
     validateRemoteHost,
   },
 } = require("./landing-turn.cjs");
+const { landRemote, main } = require("./landing-turn.api.testkit.cjs");
 const { setup } = require("./landing-turn.repo.testkit.cjs");
 const { runShell } = require("./landing-turn.signals.testkit.cjs");
 const { POSIX_ONLY } = require("./landing-turn.env.testkit.cjs");
@@ -219,6 +218,9 @@ test("AB#7668: T3_LANDING_REMOTE_HOST/DIR env defaults, --local override, and in
     assert.ok(cmd.includes("exec node .github/scripts/landing-turn.cjs"));
     assert.ok(cmd.includes("CHILD_PID=$!"));
     assert.ok(cmd.includes(shellQuote("echo 'safe $VAR'")));
+    // AB#11766: its cleanup waits out another worktree's packed-refs lock before it gives up a temporary ref.
+    assert.match(cmd, /-c core\.packedRefsTimeout=[1-9]\d* branch -D /);
+    assert.match(cmd, /-c core\.packedRefsTimeout=[1-9]\d* update-ref -d /);
 
     // buildRemoteLandCommand rejects missing/empty remoteDir and malformed stagingRef values.
     for (const badDir of [undefined, null, "", "   "]) {

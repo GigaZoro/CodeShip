@@ -255,6 +255,13 @@ const SOURCE_CONTROL_HOST_TERMS = sourceControlClients.definitions
 
 export const SETTINGS_SEARCH_ITEMS = [
   {
+    id: "storage-worktree-queue",
+    title: msg("Worktree queue"),
+    to: "/settings/maintenance",
+    scope: "environment",
+    searchTerms: ["disk storage branch checkout unload resume saved local parked release restore"],
+  },
+  {
     id: "storage-worktree-keep-when",
     targetId: "storage-worktrees",
     title: msg("Keep worktrees with local changes"),
@@ -1132,9 +1139,11 @@ export const SETTINGS_SEARCH_ITEMS = [
   },
   {
     id: "terminal-close-confirmation",
-    title: msg("Terminal close confirmation"),
+    title: msg("Confirm before ending terminal sessions"),
     to: "/settings/general",
-    searchTerms: ["ask before delete stop process shell console history"],
+    searchTerms: [
+      "terminal close confirmation ask before delete stop process shell console history",
+    ],
   },
   {
     id: "quit-confirmation",

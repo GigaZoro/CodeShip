@@ -105,6 +105,71 @@ it.layer(layer)("ParkedWork", (it) => {
       ),
   );
 
+  it.effect.skipIf(isWindowsHost)(
+    "holds an uncertain handoff without replaying the external effect",
+    () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const { parked, input, stateDir, fileSystem, git } = yield* repo;
+          const marker = `${stateDir}/uncertain-ran`;
+          const request = input(
+            "thread:uncertain",
+            `echo "$T3_PARK_IDEMPOTENCY_KEY" >> "${marker}"; exit 3`,
+          );
+          assert.equal((yield* parked.park(request)).status, "held");
+          assert.equal((yield* parked.park(request)).status, "held");
+          assert.match(yield* fileSystem.readFileString(marker), /^[a-f0-9]{64}\n$/);
+          const tip = yield* git(["rev-parse", "HEAD"]);
+          assert.equal(yield* git(["rev-parse", `refs/t3/parked/thread-uncertain/${tip}`]), tip);
+        }),
+      ),
+  );
+
+  it.effect.skipIf(isWindowsHost)(
+    "shares one dispatch per episode while preserving the full owner identity",
+    () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const { parked, input, stateDir, fileSystem } = yield* repo;
+          const marker = `${stateDir}/distinct-ran`;
+          const command = `echo "$T3_PARK_IDEMPOTENCY_KEY" >> "${marker}"`;
+          const request = input("thread:collides", command);
+          yield* Effect.all([parked.park(request), parked.park(request)], {
+            concurrency: "unbounded",
+          });
+          yield* parked.park(input("thread-collides", command));
+          const keys = (yield* fileSystem.readFileString(marker)).trim().split("\n");
+          assert.equal(new Set(keys).size, 2);
+          assert.lengthOf(keys, 2);
+        }),
+      ),
+  );
+
+  it.effect.skipIf(isWindowsHost)(
+    "holds the same operation after interruption before a successful receipt",
+    () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const { parked, input, stateDir, fileSystem } = yield* repo;
+          const marker = `${stateDir}/interrupted-ran`;
+          const request = input(
+            "thread:interrupted",
+            `echo "$T3_PARK_IDEMPOTENCY_KEY" >> "${marker}"`,
+          );
+          assert.equal((yield* parked.park(request)).status, "parked");
+          const id = (yield* fileSystem.readFileString(marker)).trim();
+          assert.match(id, /^[a-f0-9]{64}$/);
+          const receipt = `${stateDir}/parked-work/op-${id}.receipt`;
+          yield* fileSystem.writeFileString(receipt, "");
+          assert.equal((yield* parked.park(request)).status, "held");
+          // Reconcile against the tracker's successful operation without rerunning the command.
+          yield* fileSystem.writeFileString(receipt, id);
+          assert.equal((yield* parked.park(request)).status, "parked");
+          assert.equal(yield* fileSystem.readFileString(marker), `${id}\n`);
+        }),
+      ),
+  );
+
   // POSIX shell fixtures; the command language is the host's on Windows.
   it.effect.skipIf(isWindowsHost)("runs the handoff without the server's other variables", () =>
     Effect.scoped(

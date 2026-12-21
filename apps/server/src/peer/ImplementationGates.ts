@@ -35,15 +35,16 @@ export function implementationGateFailure(input: {
   readonly drainsBuffer: boolean;
   readonly mainHealth: "red" | "green" | "unknown";
 }) {
+  // Red main goes first: freed seats do not clear it, so a start it refuses is never held for a
+  // seat. A draining start passes it, though the machine still has to run it. Changes waiting to
+  // land never refuse a start: a stale pull request would stop every start in the repository.
+  if (input.requestedSlots > 0 && !input.drainsBuffer && input.mainHealth === "red")
+    return "main_red";
   if (
     input.requestedSeats > 0 &&
     !machineHasSeats(input.limit, input.occupied, input.requestedSeats)
   ) {
     return "machine_full";
   }
-  // Draining passes only the repository gates: the machine still has to run it.
-  if (input.requestedSlots === 0 || input.drainsBuffer) return null;
-  // Changes waiting to land never refuse a start: a stale pull request would stop every start in
-  // the repository. Their count and age order the work instead.
-  return input.mainHealth === "red" ? "main_red" : null;
+  return null;
 }

@@ -2,19 +2,35 @@
 import * as NodeChildProcess from "node:child_process";
 import * as NodeFSP from "node:fs/promises";
 import * as NodePath from "node:path";
+import * as NodeUtil from "node:util";
 import {
   checkWindowsWorktreeFiles,
+  removeWindowsDependencyStage,
   WindowsWorktreeInspectionError,
   windowsSetupHost,
 } from "./windows-worktree-files.ts";
+import { SETUP_STEP_LIMIT_MS, setupStep, setupStepSignal } from "./worktree-setup-progress.ts";
 import { missingSetupPath, sealSetupTrees } from "./worktree-setup-proof.ts";
 
+const GIT_OUTPUT_LIMIT = 8 * 1024 * 1024;
 const git = (cwd: string, ...args: string[]) =>
   NodeChildProcess.execFileSync("git", args, {
     cwd,
     encoding: "utf8",
-    maxBuffer: 8 * 1024 * 1024,
+    maxBuffer: GIT_OUTPUT_LIMIT,
   }).trimEnd();
+
+const execFile = NodeUtil.promisify(NodeChildProcess.execFile);
+// Writing the private copy's tree can take minutes; a synchronous call would hold the heartbeat
+// and the cancel handler until it returned.
+const gitStep = async (cwd: string, ...args: string[]) => {
+  const signal = setupStepSignal();
+  await execFile("git", args, { cwd, maxBuffer: GIT_OUTPUT_LIMIT, signal }).catch(
+    (error: unknown) => {
+      throw signal.aborted ? signal.reason : error;
+    },
+  );
+};
 
 export const setupStatus = (cwd: string, ...paths: string[]) =>
   git(
@@ -227,7 +243,10 @@ export const inspectWindowsInPlaceModules = async (cwd: string) => {
     modules.push(name);
   }
   if (!modules.includes("node_modules")) return null;
-  const signal = AbortSignal.timeout(600_000);
+  setupStep("Checking the installed dependencies");
+  // The in-place install already published these files and only their proof makes them releasable,
+  // so a cancelled setup still finishes this check.
+  const signal = AbortSignal.timeout(SETUP_STEP_LIMIT_MS);
   await checkWindowsWorktreeFiles(cwd, { modules, targets: modules, signal });
   return sealSetupTrees(cwd, modules, signal);
 };
@@ -360,6 +379,7 @@ export const installWorktreeDependencies = async (
   staging: string,
   owner: string,
   install: (cwd: string) => Promise<void>,
+  deferCleanup?: (stage: { ino: bigint; birthtimeNs: bigint }) => void,
 ) => {
   if (
     !cleanSetupInputs(setupStatus(worktree)) ||
@@ -378,26 +398,34 @@ export const installWorktreeDependencies = async (
 
   // A dead setup leaves at most one private copy, inside its worktree. It may still have an installer.
   await NodeFSP.mkdir(staging, { mode: 0o700 });
-  const inspectWindowsStage = () =>
-    checkWindowsWorktreeFiles(staging, { privateStage: true }).then(
-      () => true,
-      (error) => {
-        if (!(error instanceof WindowsWorktreeInspectionError)) throw error;
-        process.stderr.write(`${error.message} for the dependency stage. Preserving the stage.\n`);
-        return false;
-      },
-    );
-  let stageInspected = windowsSetupHost ? undefined : true;
+  const stage = windowsSetupHost ? await NodeFSP.lstat(staging, { bigint: true }) : undefined;
   try {
     const cwd = NodePath.join(staging, "repo");
-    git(staging, "clone", "--quiet", "--shared", "--no-checkout", "--", worktree, cwd);
+    setupStep("Copying the checkout for a private install");
+    await gitStep(staging, "clone", "--quiet", "--shared", "--no-checkout", "--", worktree, cwd);
     // Vendored references are for readers in the real checkout, never inputs to the private install.
-    git(cwd, "-c", "core.hooksPath=", "sparse-checkout", "set", "--no-cone", "/*", "!/.repos/");
-    git(cwd, "-c", "core.hooksPath=", "checkout", "--quiet", "--detach", head);
+    await gitStep(
+      cwd,
+      "-c",
+      "core.hooksPath=",
+      "sparse-checkout",
+      "set",
+      "--no-cone",
+      "/*",
+      "!/.repos/",
+    );
+    await gitStep(cwd, "-c", "core.hooksPath=", "checkout", "--quiet", "--detach", head);
+    setupStep("Installing dependencies in a private copy");
     await install(cwd);
-    if (windowsSetupHost) {
-      stageInspected = await inspectWindowsStage();
-      if (!stageInspected) return null;
+    if (stage) {
+      try {
+        setupStep("Checking the dependency stage files");
+        await checkWindowsWorktreeFiles(staging, { privateStage: true, signal: setupStepSignal() });
+      } catch (error) {
+        if (!(error instanceof WindowsWorktreeInspectionError)) throw error;
+        process.stderr.write(`${error.message} for the dependency stage.\n`);
+        return null;
+      }
     }
     const modules: string[] = [];
     for (const name of expectedRoots) {
@@ -416,8 +444,10 @@ export const installWorktreeDependencies = async (
     )
       return null;
     if (!(await relocatePnpmState(cwd, worktree))) return null;
-    if (windowsSetupHost && !(await relocateWindowsDependencyLinks(cwd, worktree, modules)))
-      return null;
+    if (windowsSetupHost) {
+      setupStep("Moving the dependency links");
+      if (!(await relocateWindowsDependencyLinks(cwd, worktree, modules))) return null;
+    }
     // pnpm hardlinks local file dependencies to their sources. Retire the private source checkout
     // before sealing so unlinking those aliases cannot change the published files' ctimes.
     const payload = NodePath.join(staging, "payload");
@@ -433,17 +463,15 @@ export const installWorktreeDependencies = async (
       await NodeFSP.rename(source, target);
     }
     await NodeFSP.rm(cwd, { recursive: true });
-    const digests = await sealSetupTrees(
-      payload,
-      modules,
-      AbortSignal.timeout(600_000),
-      staging,
-    ).catch((error) => {
-      process.stderr.write(
-        `Dependencies could not be sealed (${error instanceof Error ? error.message : String(error)}).\n`,
-      );
-      return null;
-    });
+    setupStep("Sealing the installed dependencies");
+    const digests = await sealSetupTrees(payload, modules, setupStepSignal(), staging).catch(
+      (error) => {
+        process.stderr.write(
+          `Dependencies could not be sealed (${error instanceof Error ? error.message : String(error)}).\n`,
+        );
+        return null;
+      },
+    );
     if (!digests) return null;
 
     if (
@@ -459,7 +487,9 @@ export const installWorktreeDependencies = async (
     }
     return digests;
   } finally {
-    if (stageInspected ?? (await inspectWindowsStage()))
-      await NodeFSP.rm(staging, { recursive: true, force: true });
+    // The setup owner defers Windows cleanup so a lock cannot mask the install result.
+    if (stage && deferCleanup) deferCleanup(stage);
+    else if (stage) await removeWindowsDependencyStage(staging, stage.ino);
+    else await NodeFSP.rm(staging, { recursive: true, force: true });
   }
 };

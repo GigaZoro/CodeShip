@@ -8,6 +8,7 @@ import {
 } from "@t3tools/contracts/baseSchemas";
 import {
   isAppOwnedTaskWork,
+  isDelegatedAppThread,
   isOrchestrationV2WorkActive,
   type OrchestrationV2DomainEvent,
   type OrchestrationV2RestartCancelledBackgroundWork,
@@ -17,6 +18,7 @@ import {
   orchestrationV2RunAwaitsMemory,
   type OrchestrationV2ThreadProjection,
 } from "@t3tools/contracts/orchestrationV2";
+import { executionTurnItemTypes } from "@t3tools/shared/orchestrationV2PendingBackgroundWork";
 import * as Cause from "effect/Cause";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
@@ -29,6 +31,15 @@ import * as Schema from "effect/Schema";
 import * as Semaphore from "effect/Semaphore";
 import * as Stream from "effect/Stream";
 
+import { makeInterruptResultTurnItem } from "./runInterruptResult.ts";
+import {
+  abortDisposition,
+  abortNotification,
+  isAbortRootTurn,
+  loadAbortToolNodes,
+  makeAbortContext,
+  storedGuardRequest,
+} from "./RunAbort.ts";
 import * as EffectOutbox from "./EffectOutbox.ts";
 import * as EventSink from "./EventSink.ts";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
@@ -699,7 +710,8 @@ export const make = Effect.gen(function* () {
       const runIdByAttempt = new Map(
         projection.runs.flatMap((run) =>
           (run.status === "running" || (run.status === "starting" && run.startedAt !== null)) &&
-          run.activeAttemptId !== null
+          run.activeAttemptId !== null &&
+          !storedGuardRequest(projection.turnItems ?? [], run)
             ? [[run.activeAttemptId, run.id] as const]
             : [],
         ),
@@ -746,6 +758,39 @@ export const make = Effect.gen(function* () {
     },
   );
 
+  // The provider may have committed results between the interrupt request and a crash.
+  const recoverGuard = Effect.fn("ProviderRuntimeRecoveryService.recoverGuard")(function* (
+    run: RecoveryRun,
+    request: NonNullable<ReturnType<typeof storedGuardRequest>>,
+  ) {
+    const guard = request.guardAbort;
+    if (!guard) return;
+    if (!run.activeAttemptId || !request.providerTurnId) return { ...guard, calls: [] };
+    const { providerTurns, turnItems } = yield* projections.getThreadRecords(
+      run.threadId,
+      ["providerTurns", "turnItems"],
+      {
+        providerTurnAttemptIds: [run.activeAttemptId],
+        turnItemRunId: run.id,
+        turnItemTypes: executionTurnItemTypes,
+      },
+    );
+    const rootTurns = providerTurns.filter((turn) => isAbortRootTurn(run, turn));
+    const turn = rootTurns.toSorted((left, right) => right.ordinal - left.ordinal)[0];
+    if (!turn || !rootTurns.some((candidate) => candidate.id === request.providerTurnId))
+      return { ...guard, calls: [] };
+    const context = makeAbortContext(run, guard);
+    context.turn(turn);
+    for (const node of yield* loadAbortToolNodes(projections, run, turn, turnItems))
+      context.node(node);
+    for (const item of turnItems) context.observe(item);
+    return {
+      ...guard,
+      ...context.snapshot(),
+      inFlightAtAbort: context.countInFlight(turnItems),
+    };
+  });
+
   const reconcileProjection = Effect.fn("ProviderRuntimeRecoveryService.reconcileProjection")(
     function* (
       stored: ProjectionStore.ProjectionRuntimeRecoveryState,
@@ -781,13 +826,21 @@ export const make = Effect.gen(function* () {
       // Cut work stopped with the server, not when this pass noticed; scheduled recovery reads it.
       const stoppedAt = lastCommittedAt === null ? now : DateTime.min(lastCommittedAt, now);
       let runs = yield* cutRuns(projection);
-      const continuationRun =
+      const pendingGuards = new Map(
+        runs.flatMap((run) => {
+          const guard = storedGuardRequest(projection.turnItems ?? [], run);
+          return guard ? [[run.id, guard] as const] : [];
+        }),
+      );
+      const restartCandidate =
         continueAfterRestart && trigger === "startup"
           ? restartResumeRun(
               { ...rewound, providerSessions: sessionsLiveAtStart(rewound, stoppedThisPass) },
               now,
             )
           : undefined;
+      const continuationRun =
+        restartCandidate && pendingGuards.has(restartCandidate.id) ? undefined : restartCandidate;
       const { questions, messageRequestNodeIds, requests } = pendingRequestRecovery(projection);
       const cancelledBackgroundWork = restartCancelledBackgroundWork(
         projection,
@@ -828,6 +881,7 @@ export const make = Effect.gen(function* () {
       const unstartedRuns = runs.filter(
         (run) =>
           run.id !== rerunRun?.id &&
+          !pendingGuards.has(run.id) &&
           run.status === "starting" &&
           neverStarted(run) &&
           !projection.providerTurns.some((turn) => turn.runAttemptId === run.activeAttemptId) &&
@@ -1033,8 +1087,22 @@ export const make = Effect.gen(function* () {
           continue;
         }
         if (!requeued) {
-          // Existing holds keep their owner across a restart.
-          if (run.queueHeld === true || idleQuotaWait) continue;
+          // Existing holds keep their owner across a restart, minus any obsolete update-drain flag.
+          if (run.queueHeld === true || idleQuotaWait) {
+            if (run.queueHeldByUpdateDrain === true) {
+              const { queueHeldByUpdateDrain: _staleDrain, ...withoutDrain } = run;
+              events.push({
+                id: yield* allocateEventId(),
+                type: "run.updated",
+                threadId: projection.thread.id,
+                runId: run.id,
+                providerInstanceId: run.providerInstanceId,
+                occurredAt: now,
+                payload: withoutDrain,
+              });
+            }
+            continue;
+          }
           // A run queued solely for update drain when no active run was cut starts right after restart.
           if (run.queueHeldByUpdateDrain === true && runs.every((cut) => cut.status === "queued"))
             continue;
@@ -1059,7 +1127,12 @@ export const make = Effect.gen(function* () {
           )
             continue;
         }
-        const { queueHeldByRestart: _byRestart, queueHeldByFailure: _byFailure, ...unmarked } = run;
+        const { queueHeldByUpdateDrain: _staleDrain, ...withoutDrain } = run;
+        const {
+          queueHeldByRestart: _byRestart,
+          queueHeldByFailure: _byFailure,
+          ...unmarked
+        } = withoutDrain;
         events.push({
           id: yield* allocateEventId(),
           type: "run.updated",
@@ -1071,7 +1144,7 @@ export const make = Effect.gen(function* () {
           payload: requeued
             ? { ...unmarked, status: "queued", queueHeld: true, queuePosition: index + 1 }
             : {
-                ...run,
+                ...withoutDrain,
                 status: "queued",
                 queueHeld: true,
                 ...(continueAfterRestart ? { queueHeldByRestart: true } : {}),
@@ -1164,7 +1237,61 @@ export const make = Effect.gen(function* () {
           },
         });
       }
+      const guardWakes: Array<EffectOutbox.PendingOrchestrationEffectV2> = [];
       for (const run of runs) {
+        const request = pendingGuards.get(run.id);
+        const guard =
+          request &&
+          (yield* recoverGuard(run, request).pipe(
+            Effect.mapError(
+              (cause) =>
+                new ProviderRuntimeRecoveryError({
+                  operation: "read-projections",
+                  threadId: run.threadId,
+                  cause,
+                }),
+            ),
+          ));
+        const status = guard ? ("interrupted" as const) : ("cancelled" as const);
+        const scheduled = guard?.cause.kind === "loop_guard" && guard.cause.role === "scheduled";
+        const owned = guard && (scheduled || isDelegatedAppThread(projection.thread));
+        const wake = guard && !owned && projection.thread.launchedFrom !== undefined;
+        if (wake) guardWakes.push(abortNotification(run));
+        if (request && guard) {
+          const rootNode = projection.nodes.find((node) => node.id === run.rootNodeId);
+          const providerThread = projection.providerThreads.find(
+            (thread) => thread.id === run.providerThreadId,
+          );
+          if (rootNode && providerThread)
+            events.push({
+              id: yield* allocateEventId(),
+              type: "turn-item.updated",
+              threadId: projection.thread.id,
+              runId: run.id,
+              nodeId: rootNode.id,
+              providerInstanceId: run.providerInstanceId,
+              occurredAt: now,
+              payload: makeInterruptResultTurnItem({
+                idAllocator: ids,
+                run,
+                rootNode,
+                providerThread,
+                reason: request.message,
+                completedAt: stoppedAt,
+              }),
+            });
+        }
+        const abort = guard
+          ? {
+              ...guard,
+              ...abortDisposition(
+                run,
+                guard.cause,
+                DateTime.toEpochMillis(stoppedAt),
+                !wake && !owned,
+              ),
+            }
+          : undefined;
         events.push({
           id: yield* allocateEventId(),
           type: "run.updated",
@@ -1172,7 +1299,13 @@ export const make = Effect.gen(function* () {
           runId: run.id,
           providerInstanceId: run.providerInstanceId,
           occurredAt: now,
-          payload: { ...run, status: "cancelled", queuePosition: null, completedAt: stoppedAt },
+          payload: {
+            ...run,
+            status,
+            ...(abort ? { abort } : {}),
+            queuePosition: null,
+            completedAt: stoppedAt,
+          },
         });
         for (const attempt of projection.attempts.filter(
           (candidate) =>
@@ -1187,7 +1320,7 @@ export const make = Effect.gen(function* () {
             nodeId: attempt.rootNodeId,
             providerInstanceId: run.providerInstanceId,
             occurredAt: now,
-            payload: { ...attempt, status: "cancelled", completedAt: stoppedAt },
+            payload: { ...attempt, status, completedAt: stoppedAt },
           });
         }
         for (const node of projection.nodes.filter(
@@ -1207,7 +1340,7 @@ export const make = Effect.gen(function* () {
             nodeId: node.id,
             providerInstanceId: run.providerInstanceId,
             occurredAt: now,
-            payload: { ...node, status: "cancelled", completedAt: stoppedAt },
+            payload: { ...node, status, completedAt: stoppedAt },
           });
         }
         for (const providerTurn of projection.providerTurns.filter(
@@ -1226,7 +1359,7 @@ export const make = Effect.gen(function* () {
             nodeId: providerTurn.nodeId,
             providerInstanceId: run.providerInstanceId,
             occurredAt: now,
-            payload: { ...providerTurn, status: "cancelled", completedAt: stoppedAt },
+            payload: { ...providerTurn, status, completedAt: stoppedAt },
           });
         }
         for (const message of projection.messages.filter(
@@ -1511,6 +1644,7 @@ export const make = Effect.gen(function* () {
             }),
           ]
         : [];
+      effects.unshift(...guardWakes);
       const stoppedSessions = stoppableSessions.length;
       let retiredEffects: number;
       let cancelledEffectIds: ReadonlyArray<string> = [];

@@ -21,7 +21,7 @@ const SHELL_TOKEN =
 const SHELL_QUOTING = /\\(\r?\n|[\s\S])|'([^']*)'|"((?:\\[\s\S]|[^"\\])*)"/g;
 const SHELL_SEPARATOR = /^[;&|()\r\n]$/;
 
-function unquoteWord(token: string): string {
+export function unquoteWord(token: string): string {
   return token.replace(SHELL_QUOTING, (_, escape?: string, single?: string, double?: string) =>
     escape === "\n" || escape === "\r\n"
       ? ""
@@ -29,7 +29,7 @@ function unquoteWord(token: string): string {
   );
 }
 
-function someShellStep(
+export function someShellStep(
   command: string,
   matches: (tokens: ReadonlyArray<string>) => boolean,
 ): boolean {
@@ -205,7 +205,7 @@ export function isLandCommand(command: string): boolean {
   );
 }
 
-function isLandingOrCheckStep(words: ReadonlyArray<string>, landingOnly = false): boolean {
+export function isLandingOrCheckStep(words: ReadonlyArray<string>, landingOnly = false): boolean {
   let index = 0;
   while (/^\w+=/.test(words[index] ?? "")) index += 1;
   if (words[index] === "timeout" && /^\d+[smh]?$/.test(words[index + 1] ?? "")) index += 2;
@@ -256,11 +256,6 @@ function isLandingOrCheckStep(words: ReadonlyArray<string>, landingOnly = false)
 
 export function isLandingOrCheckRun(command: string): boolean {
   return someShellStep(command, (tokens) => isLandingOrCheckStep(tokens.map(unquoteWord)));
-}
-
-/** Only these two CLI commands write their own terminal landing receipt. */
-export function isLandingRun(command: string): boolean {
-  return someShellStep(command, (tokens) => isLandingOrCheckStep(tokens.map(unquoteWord), true));
 }
 
 /** A thread that holds no repository slot, so it may not land or run check:changed either. */

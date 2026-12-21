@@ -134,6 +134,7 @@ import { DiffFileLoadingBoundary } from "./diffs/DiffFileLoadingBoundary";
 import { DiffFileStatus } from "./diffs/DiffFileStatus";
 import { useThreadRouteRef } from "../hooks/useThreadRouteTarget";
 import { shortcutLabelForCommand } from "../keybindings";
+import { reportShortcutRun } from "../shortcuts/commandRuns";
 import { projectCommitUrl } from "@t3tools/client-runtime/change-request-links";
 import {
   isRelativePathInsideFolder,
@@ -1062,6 +1063,7 @@ export default function DiffPanel({
     // Stop here, so window-level shortcut listeners never see a key the panel used.
     event.preventDefault();
     event.stopPropagation();
+    reportShortcutRun(event, command);
     revealAdjacentFile(command === "diff.nextFile" ? "next" : "previous");
   };
 

@@ -31,16 +31,23 @@ treated as migrating.
 
 For a migrating update, the launcher refuses before stopping the old child when
 the snapshot will not fit on disk, so a full disk does not cause an outage. After
-the old child exits, a WAL database is pinned rather than copied: the launcher
-checkpoints it empty and a helper process holds a read transaction, so SQLite
-cannot checkpoint the trial's frames into the main file and every trial write
-stays in the WAL. Rollback kills the helper (a clean close would checkpoint),
-deletes the WAL and its index, and checks that the main file's size and mtime are
-unchanged. The snapshot costs the WAL's growth, not the database's size, which a
-filesystem without reflink would otherwise copy in full. A database that is not
-in WAL mode, or whose checkpoint is busy, falls back to copying SQLite's main
-file, WAL, and shared-memory file. Either way trial migrations are reversible
-without down migrations. The snapshot is
+the old child exits, a WAL database is pinned, never copied: a helper process
+opens a read transaction, then checkpoints the WAL into the main file from a
+second connection. A checkpoint cannot copy frames past an open reader's
+snapshot, so every trial write stays in the WAL. The helper pins only once that
+checkpoint is complete; a commit that lands between the snapshot and the
+checkpoint leaves it short, and the helper starts over. Rollback kills the helper
+(a clean close would checkpoint), deletes the WAL and its index, and checks that
+the main file's size and mtime are unchanged. The snapshot costs the WAL's
+growth, not the database's size, and the space check sizes it that way, so a WAL
+database the helper cannot pin (another process keeps the checkpoint busy, or the
+helper dies or times out) fails the update with a `db-pin-*` reason and restarts
+the old version instead of copying it. The installed `t3` is a single executable
+that hands Node flags to the app, so the helper runs as its hidden `__wal-pin`
+subcommand (`t3code/no-node-flags-for-exec-path` refuses the flags form). A
+database that is not in WAL mode is copied: SQLite's main file, WAL, and
+shared-memory file. Either way trial migrations are reversible without down
+migrations. The snapshot is
 made once per update and survives launcher restarts; replacing it during a retry
 could capture changes from the failed trial. A pin dies with the launcher, so a
 launcher that restarts mid-trial undoes the trial's WAL first and pins again. An update that skips the snapshot
@@ -236,6 +243,42 @@ without `updateDrain` fall back to `server.watchRestartHold` and `untilListedRes
 
 ## Recovering interrupted threads
 
+Every automatic resumer (network and overload recovery, usage-limit recovery, restart
+continuation, including bringing back a run a restart cut, and another agent's resume such as Chat
+Doctor's) passes one gate,
+[`resumeVerdict`](../../apps/server/src/orchestration-v2/ResumeEligibility.ts), which the
+orchestrator applies when the continuation is dispatched. A new resumer marks its command as a
+continuation of the run instead of checking eligibility itself; only a send from the person
+bypasses it. The chat's own delegator, its subagent parent or the machine that delegated it, passes
+it too, but may reopen a chat that was settled, since it owns the chat's work; a fork's source chat
+is no delegator. The gate refuses a closed chat, a run that a person's or an agent's Stop reached
+(neither a run guard's own abort nor the Stop of a stale-occurrence skip counts, and a skip leaves a
+person's earlier Stop as it was), a scope key that a later chat took over, and a run whose worktree
+branch, or a branch of a repository in its task folder, even one checked out there later, moved
+after it stopped, snoozed or not. It reads the move from the reflog, so `main` moving
+does not count, and neither does a move that left HEAD where it was or one made while a chat that
+settled later still shared the worktree. A run held for its usage limit stopped when the hold
+began. A snooze holds an automatic resume until it wakes; a network resume waits only for a snooze
+set at or after the run stopped, since one set while the run worked only hid the busy chat, and
+network recovery picks the runs it retries by the same rule. A refusal is recorded on the run and
+is final, so a usage-limit recovery, its failover included, stops re-arming, even when the chat
+still holds an earlier run's recovery record; a newer run's record is left alone. A check that
+cannot run, such as a worktree Git cannot read, a task folder whose project cannot be read for its
+later checkouts, or a stale check's unreadable state, defers the resume instead of admitting it,
+and so does a failed store read anywhere in an automatic continuation's command, however deeply
+the dispatch wrapped it: a rejection would end its retries under the same command id.
+
+Recovery of a scheduled occurrence that a newer occurrence overtook, or whose task or run window
+ended, is skipped, unless a repository of the chat or of a delegate under it, in any project, holds
+changed files or commits the remote default branch lacks. A multi-repository task folder counts
+each repository; a project checkout and a fork's worktree do not count. A repository Git cannot
+read, or one with no remote default branch to compare with, counts as holding work. Held work sends
+the run to the gate instead, because only that run can land the work and release the claim it took
+for it, and an agent's queue resume is refused until it does. A clean skip settles the chat, or,
+when a newer occurrence is already queued in it or a restart still owes a newer message its start,
+cancels only the obsolete run and its pending restart delivery and leaves the chat open for that
+newer one, whose own restart delivery still runs.
+
 Restart continuation is an environment-owned preference, on by default. A
 `settings.json` that fails to decode keeps the default unless its raw text still shows
 `"continueThreadsAfterServerUpdate": false`: settings writes are atomic, so only a hand
@@ -423,8 +466,13 @@ PID to another process. The host
 creates the command inside a named Job Object before any command code executes, and
 holds the job until the command ends. A restarted server opens the job, pins the recorded
 child process, and verifies its full 100 ns FILETIME creation identity and membership before stopping it.
-That identity stays a decimal string through IPC and persistence, and only it authorizes a stop.
-A reused job name never authorizes termination. Windows retains descendant membership even when an intermediate process
+That identity stays a decimal string through IPC and persistence, and authorizes the stop. A launch
+whose gate closed before its host published a PID has no identity yet: once its launcher moved
+`command.ps1` into place, just before it asks WMI for the host, recovery keeps it watched, and its
+job is stopped only when a member is a process whose command line is the quoted host path followed
+by the host arguments naming that command's folder, as only the host launched for that folder
+starts. A launcher that never started, as when policy blocks the host it runs through, leaves no
+`command.ps1`, so cleanup has nothing to stop. A reused job name never authorizes termination. Windows retains descendant membership even when an intermediate process
 exits; PID ancestry snapshots cannot establish that ownership. The host closes admission
 and terminates the job before reporting completion. A host crash also terminates the job.
 
@@ -445,9 +493,10 @@ Launch and identity work run outside the shared state lock. Startup registers ev
 before accepting new requests, without waiting for probes. Separate bounded probe and stop
 queues keep cancellation and deadlines independent of a held launcher or identity check.
 Healthy commands use cheap liveness checks with periodic identity verification. Before a
-command takes its start gate, its wrapper records its PID and identity: Linux uses boot ID and
-kernel start ticks so wall-clock corrections cannot change ownership, macOS uses the wrapper's
-creation time, and Windows uses full FILETIME. A Linux boot ID or a Windows FILETIME also decides
+command takes its start gate, the process that outlives it to record its end publishes its own PID
+and identity: the wrapper on POSIX, and on Windows the job host, once it has joined the command's
+job. Linux uses boot ID and kernel start ticks so wall-clock corrections cannot change ownership,
+macOS uses the wrapper's creation time, and Windows uses full FILETIME. A Linux boot ID or a Windows FILETIME also decides
 whether the machine rebooted since the command started; only a row with neither compares its start
 with the clock and uptime. POSIX and Windows cancellation and recovery atomically close the same gate.
 A closed gate proves the command
@@ -504,8 +553,10 @@ running holder also proves the machine did not restart since launch, whatever st
 took. Neither platform treats an I/O failure as a missing status file or a delay as proof that a
 launch cannot execute.
 
-Output goes to a capped log and exit status is published by atomic rename. The Windows
-command has a separate console so its Ctrl+C or console close cannot end the wrapper first.
+Output goes to a capped log and exit status is published by atomic rename. On Windows the job
+host starts the command's PowerShell itself, with the log as its output, in a console of its own;
+the host has none, so the command's Ctrl+C or console close cannot end it before it records the
+exit status. No other PowerShell or cmd runs between them, since the command waits for each start.
 Completion uses the durable delegated-task delivery and refuses a second result. Cancellation,
 Stop, archiving and deletion also end the task. The restart hold excludes app-owned commands;
 continuation tells the agent that surviving commands still run and will wake it.

@@ -31,7 +31,7 @@ import { useProjects } from "~/state/entities";
 import { useEnvironments, usePrimaryEnvironmentId } from "~/state/environments";
 import { ProjectEnvironmentBadge } from "../ProjectEnvironmentBadge";
 import { ProjectFavicon } from "../ProjectFavicon";
-import { isProjectPinShortcut, ProjectPinButton } from "../ProjectPinButton";
+import { ProjectPinButton, takeProjectPinShortcut } from "../ProjectPinButton";
 import { useSortedProjectGroups } from "../CommandPaletteLookups";
 import {
   Combobox,
@@ -256,11 +256,13 @@ export function DraftHeroHeadline({
           onKeyDown={(event) => {
             const highlighted = highlightedPickerValueRef.current;
             const group = highlighted ? projectEntryByKey.get(highlighted)?.group : undefined;
-            if (!group || !canPinProjectGroup(group) || !isProjectPinShortcut(event, keybindings)) {
+            if (
+              !group ||
+              !canPinProjectGroup(group) ||
+              !takeProjectPinShortcut(event, keybindings)
+            ) {
               return;
             }
-            event.preventDefault();
-            event.stopPropagation();
             toggleProjectGroupPin(group);
           }}
         />

@@ -28,8 +28,11 @@ import {
   resolveModelPreferences,
   isModelSelectionProviderEnabled,
   parsePersistedServerObservabilitySettings,
+  quotaAwareAutoModelTier,
   quotaAwareAutoProfiles,
+  quotaAwareAutoTierDistance,
   resolveInheritedDefaultModelSelection,
+  resolveQuotaAwareAutoProfiles,
   resolveReviewGuideModelSelection,
   resolveSourceControlWriterModelSelection,
   supportsAccountFailover,
@@ -1264,6 +1267,84 @@ describe("Auto mode", () => {
   });
 });
 
+describe("quotaAwareAutoTierDistance", () => {
+  const [haiku, sonnet, sol, argon, astra, custom] = [
+    "claude-haiku-5-5",
+    "claude-sonnet-5-5",
+    "gpt-6.2-sol",
+    "gemini-4-argon",
+    "gpt-6.2-astra",
+    "custom-model",
+  ].map((slug) => ({ slug }));
+
+  it.each<
+    [
+      Parameters<typeof quotaAwareAutoTierDistance>[1],
+      ReadonlyArray<Parameters<typeof quotaAwareAutoTierDistance>[0] | undefined>,
+    ]
+  >([
+    [{ capabilityTier: "fast" }, [haiku, sonnet, argon, astra, custom]],
+    // Equally near tiers: the stronger one is first.
+    [{ capabilityTier: "standard" }, [sonnet, argon, haiku, astra, custom]],
+    [{ capabilityTier: "deep" }, [argon, astra, sonnet, haiku, custom]],
+    [{ capabilityTier: "frontier" }, [astra, argon, sonnet, haiku, custom]],
+    [{ capabilityTier: "fast", minTier: "deep" }, [argon, astra]],
+    [{ capabilityTier: "frontier", minTier: "fast" }, [astra, argon, sonnet, haiku]],
+  ])("orders models by how near they are to %o", (constraints, expected) => {
+    const near = [custom, astra, haiku, argon, sonnet].flatMap((model) => {
+      const distance = quotaAwareAutoTierDistance(model!, constraints);
+      return distance === null ? [] : [{ model, distance }];
+    });
+    near.sort((a, b) => a.distance - b.distance);
+    expect(near.map(({ model }) => model)).toEqual(expected);
+    expect(new Set(near.map(({ distance }) => distance)).size).toBe(near.length);
+  });
+
+  it("gives Antigravity's single-agent models a tier and its orchestrator models none", () => {
+    const tiers = Object.fromEntries(
+      [
+        "gemini-4-neon",
+        "gemini-4-carbon",
+        "gemini-4-hydrogen",
+        "gemini-pro-orchestrator",
+        "gemini-pro-orchestrator-neon",
+        "gemini-pro-orchestrator-argon",
+        "gemini-4-hydrogen-orchestrator",
+      ].map((slug) => [slug, quotaAwareAutoModelTier({ slug })]),
+    );
+
+    expect(tiers).toEqual({
+      "gemini-4-neon": "frontier",
+      "gemini-4-carbon": "standard",
+      "gemini-4-hydrogen": "fast",
+      "gemini-pro-orchestrator": null,
+      "gemini-pro-orchestrator-neon": null,
+      "gemini-pro-orchestrator-argon": null,
+      "gemini-4-hydrogen-orchestrator": null,
+    });
+    expect(
+      quotaAwareAutoModelTier({ slug: "model-c", nativeModelFamily: "gemini-pro-orchestrator" }),
+    ).toBeNull();
+  });
+
+  it.each([
+    { slug: "google/gemini-pro-orchestrator-argon", nativeModelFamily: "gemini-4-argon" },
+    { slug: "Gemini Pro Orchestrator" },
+    { slug: "gemini-pro orchestrator" },
+  ])("gives no tier to an orchestrator named by either identity: $slug", (model) => {
+    expect(quotaAwareAutoModelTier(model)).toBeNull();
+  });
+
+  it("ranks no model without a requested tier, and still applies the floor", () => {
+    for (const constraints of [undefined, {}]) {
+      expect(quotaAwareAutoTierDistance(custom!, constraints)).toBe(0);
+    }
+    expect(quotaAwareAutoTierDistance(astra!, { minTier: "standard" })).toBe(0);
+    expect(quotaAwareAutoTierDistance(sol!, { minTier: "standard" })).toBeNull();
+    expect(quotaAwareAutoTierDistance(custom!, { minTier: "fast" })).toBeNull();
+  });
+});
+
 describe("quotaAwareAutoProfiles", () => {
   const resolveQuotaAwareAutoProfile = (...args: Parameters<typeof quotaAwareAutoProfiles>) =>
     firstByRank([quotaAwareAutoProfiles(...args)]);
@@ -1406,6 +1487,43 @@ describe("quotaAwareAutoProfiles", () => {
     expect(
       resolveQuotaAwareAutoProfile(destination, (slug) => noNeon(slug) && slug !== "agy-opus"),
     ).toEqual({ instanceId: destination.instanceId, model: "claude-opus-5-10" });
+  });
+
+  it("never offers an orchestrator model as an Antigravity profile or tier alternative", () => {
+    const thinking = [select("thinking_level", ["xhigh"])];
+    const listed = account(
+      "antigravity",
+      [
+        "gemini-4.1-neon-orchestrator",
+        "gemini-pro-orchestrator",
+        "gemini-pro-orchestrator-argon",
+        "gemini-4-neon",
+        "gemini-4-carbon",
+      ].map((slug) => model(slug, thinking)),
+    );
+    const destination = {
+      ...listed,
+      models: [
+        ...listed.models,
+        {
+          ...model("google/gemini-pro-orchestrator-argon", thinking),
+          nativeModelFamily: "gemini-4-argon",
+        },
+      ],
+    };
+
+    expect(
+      resolveQuotaAwareAutoProfiles(destination, () => true, [], true).map((p) => p.model),
+    ).toEqual(["gemini-4-neon", "gemini-4-carbon"]);
+  });
+
+  it("never falls back to an orchestrator model on a driver without a native profile", () => {
+    const destination = {
+      ...account("acpRegistry", []),
+      models: [{ ...model("gemini-pro-orchestrator"), isDefault: true }, model("custom-acp-model")],
+    };
+
+    expect(resolveQuotaAwareAutoProfile(destination)?.model).toBe("custom-acp-model");
   });
 
   it("prefers a better profile on a later account over a fallback on an earlier one", () => {

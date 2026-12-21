@@ -1,4 +1,4 @@
-import { useAtomValue } from "@effect/atom-react";
+import { useAtomSet, useAtomValue } from "@effect/atom-react";
 import {
   AuthOrchestrationOperateScope,
   type ProviderApprovalDecision,
@@ -23,6 +23,7 @@ import {
 import { ClockIcon, Undo2Icon } from "lucide-react";
 import {
   memo,
+  use,
   useImperativeHandle,
   useRef,
   useState,
@@ -34,6 +35,8 @@ import {
 
 import { t } from "~/i18n";
 import { announce } from "~/lib/announce";
+import { observeIntersection } from "~/lib/observeIntersection";
+import { NeedsYouFloatingContext, visibleNeedsYouAtom } from "./needsYouColumn";
 import { latinLetterOf } from "~/lib/sidebarTree";
 import { cn } from "~/lib/utils";
 import { requestWorkspaceContentFocus } from "~/lib/workspaceFocus";
@@ -68,6 +71,9 @@ export function handleTriageKeyDown(
     readonly [action in "open" | (typeof TRIAGE_KEYS)[keyof typeof TRIAGE_KEYS]]?:
       | (() => unknown)
       | undefined;
+  } & {
+    /** Defaults to true; false in the header popover so Base UI handles Escape to close it. */
+    readonly leaveOnEscape?: boolean;
   },
 ) {
   if (
@@ -80,8 +86,10 @@ export function handleTriageKeyDown(
     return;
   const letter = latinLetterOf(event);
   if (event.key === "Enter") actions.open?.();
-  else if (event.key === "Escape") requestWorkspaceContentFocus();
-  else if (letter in TRIAGE_KEYS) {
+  else if (event.key === "Escape") {
+    if (actions.leaveOnEscape === false) return;
+    requestWorkspaceContentFocus();
+  } else if (letter in TRIAGE_KEYS) {
     // A held key would act again on the row that takes focus next.
     if (!event.repeat) actions[TRIAGE_KEYS[letter as keyof typeof TRIAGE_KEYS]]?.();
   } else return;
@@ -106,6 +114,13 @@ function needsYouReasonOf(thread: EnvironmentThreadShell): NeedsYouReason {
     ? status
     : "failed";
 }
+
+/**
+ * A request's buttons wrap inside the box, long labels included, each a target of at least 24px
+ * with room between wrapped lines.
+ */
+const REQUEST_ACTIONS_CLASS =
+  "flex min-w-0 flex-wrap items-center gap-x-3 gap-y-1 ps-5 pt-1 wrap-anywhere [--inline-button-text-align:start] [--inline-button-white-space:normal] [&_[data-slot=inline-button]]:min-h-6 [&_[data-slot=inline-button]]:min-w-6 [&_[data-slot=inline-button]]:max-w-full";
 
 function firstLine(text: string): string {
   return text.trimStart().split("\n", 1)[0] ?? "";
@@ -173,7 +188,7 @@ function ApprovalRequest(props: {
       </RequestLine>
       {live ? (
         // Buttons answer the request; the row's own click opens the thread.
-        <div className="flex items-center gap-3 ps-5 pt-1" onClick={stopRowActivation}>
+        <div className={REQUEST_ACTIONS_CLASS} onClick={stopRowActivation}>
           <ComposerPendingApprovalActions
             presentation="inline"
             requestId={approval.requestId}
@@ -236,7 +251,7 @@ function QuestionRequest(props: {
       </RequestLine>
       {answers !== null && userInput !== null ? (
         // Buttons answer the question; the row's own click opens the thread.
-        <div className="flex flex-wrap items-center gap-x-3 ps-5 pt-1" onClick={stopRowActivation}>
+        <div className={REQUEST_ACTIONS_CLASS} onClick={stopRowActivation}>
           {answers.map((answer, index) => (
             <InlineButton
               key={answer.value}
@@ -336,6 +351,37 @@ export const NeedsYouBoxRow = memo(function NeedsYouBoxRow(props: {
     toggleLater();
   };
   const later = props.placement === "later";
+  const key = scopedThreadKey(threadRef);
+  const requestId = thread.source.pendingRuntimeRequest?.id ?? null;
+  const setVisibleRows = useAtomSet(visibleNeedsYouAtom);
+  const observeRow = (element: HTMLDivElement | null) => {
+    if (!element) return;
+    const setVisible = (visible: boolean) =>
+      setVisibleRows((rows) => {
+        if (visible === (rows.get(key) === requestId)) return rows;
+        const next = new Map(rows);
+        if (visible) next.set(key, requestId);
+        else next.delete(key);
+        return next;
+      });
+    const stop = observeIntersection(
+      element,
+      (entry) => {
+        setVisible(
+          entry.isIntersecting &&
+            entry.intersectionRatio >= 0.98 &&
+            entry.intersectionRect.height > 0 &&
+            entry.intersectionRect.width > 0,
+        );
+      },
+      { threshold: 0.98 },
+    );
+    return () => {
+      stop();
+      setVisible(false);
+    };
+  };
+  const floating = use(NeedsYouFloatingContext);
   const laterLabel = later ? t("Move back to Needs you") : t("Decide later");
   const failure = reason === "failed" || reason === "limited";
   const handleKeyDown = (event: KeyboardEvent) =>
@@ -345,13 +391,15 @@ export const NeedsYouBoxRow = memo(function NeedsYouBoxRow(props: {
       decline: () => approvalRef.current?.decide("decline"),
       later: props.laterSupported ? toggleLater : undefined,
       settle: failure && props.settlementSupported ? () => props.onSettle(threadRef) : undefined,
+      leaveOnEscape: !floating,
     });
   return (
     <li role="none" className="list-none">
       <div
         role="button"
         tabIndex={0}
-        data-sidebar-row={`needs-you:${scopedThreadKey(threadRef)}`}
+        ref={later ? undefined : observeRow}
+        data-sidebar-row={`needs-you:${key}`}
         data-sidebar-parent={later ? NEEDS_YOU_LATER_ROW_ID : undefined}
         aria-label={accessibility.label}
         aria-current={accessibility.current}
@@ -463,6 +511,7 @@ export const FinishedNotSeenRow = memo(function FinishedNotSeenRow(props: {
   onSettle: (threadRef: ScopedThreadRef) => void;
 }) {
   const { thread } = props;
+  const floating = use(NeedsYouFloatingContext);
   const threadRef = scopeThreadRef(thread.environmentId, thread.id);
   const accessibility = resolveSidebarRowAccessibility({
     title: thread.title,
@@ -485,6 +534,7 @@ export const FinishedNotSeenRow = memo(function FinishedNotSeenRow(props: {
           handleTriageKeyDown(event, {
             open: () => props.onOpen(threadRef),
             settle: props.settlementSupported ? () => props.onSettle(threadRef) : undefined,
+            leaveOnEscape: !floating,
           })
         }
         className={cn(

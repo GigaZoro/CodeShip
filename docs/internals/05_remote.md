@@ -6,16 +6,17 @@ execution model.
 
 ## Identity is independent of the route
 
-- An environment keeps its ID across restarts and endpoint changes. Repository identity can
-  correlate clones across environments (preferring `upstream` for PR features, grouping forks by
-  `origin`), but work never silently crosses environments.
+- An environment keeps its ID across restarts and endpoint changes. The canonical repository
+  key prefers `upstream` for matching clones across environments. Clients group forks by
+  `origin`. GitHub pull requests use `origin` unless `gh repo set-default` selects another
+  checkout remote. Work never silently crosses environments.
 - [Environment ID initialization](../../apps/server/src/environment/ServerEnvironment.ts) publishes
   atomically and retains repair state so concurrent initializers choose the same winner; do not
   sweep that recovery state as temp cleanup.
 - **Routes are untrusted hints.** Only the connecting client can prove reachability. Never fall back
   to loopback when a shareable endpoint is unavailable (loopback names the client's own machine).
   Verify a direct or learned route answers as the expected environment before sending credentials,
-  and never let a token paired over HTTPS downgrade to plain HTTP.
+  and never let a token paired over HTTPS downgrade to plain HTTP outside the tailnet.
 - Pull request routing trust covers the saved route set: adding or changing a route revokes trust;
   reordering does not.
 
@@ -41,6 +42,23 @@ side lists and revokes it in Machines & access like any other session, and owns 
   [`TaskFolders`](../../apps/server/src/workspace/TaskFolders.ts) at every run.
 - **Namespace idempotency keys.** All callers on the linking side share one session on the receiving
   side, so idempotency keys must be hashed with the caller's namespace before forwarding.
+- **Long calls send progress so the relay keeps them.** T3 Connect's edge drops a request that sends
+  nothing for about 100 seconds. The linking side asks for progress on every forwarded call, and the
+  receiving `/mcp` streams progress notifications well inside that limit while the tool runs
+  ([`McpHttpServer.ts`](../../apps/server/src/mcp/McpHttpServer.ts)), so a call is bounded only by
+  its own deadline. A peer on an older version sends none, so forwarded waits still go out in
+  pieces shorter than the drop.
+- **A linked checkout needs a receipt for its own run.** The parent saves the last
+  non-blank reply as rendered by the peer. It sends a digest on the authenticated
+  status read after saving the result. The original link session, sender and launch
+  must agree. The peer matches the rendered reply and records a digest of its original
+  text so later edits, even to hidden tokens, keep the checkout held.
+  The parent records a pending receipt before completing the task. On startup and
+  every 30 minutes it checks up to 64 pending receipts against completed tasks and
+  retries the status read for matching results. A retry never messages or settles
+  the delegate. Neither receipt table stores reply text. At release the server checks
+  the original reply, run and checkout again. See
+  [DelegateResultReceipt](../../apps/server/src/peer/DelegateResultReceipt.ts).
 - **Clients read linked threads as standard thread streams.**
   [`PeerThreadRelay`](../../apps/server/src/peer/PeerThreadRelay.ts) proxies the same stream format
   read-only so there is no second transcript schema to maintain.

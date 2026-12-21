@@ -72,6 +72,7 @@ import type {
 } from "@t3tools/source-control-core/server/SourceControlProvider";
 import * as SourceControlProviderRegistry from "../sourceControl/SourceControlProviderRegistry.ts";
 import * as ServerConfig from "../config.ts";
+import { WorkspaceStatFs } from "../resourceTelemetry/HostResources.ts";
 import * as ProjectionStore from "../orchestration-v2/ProjectionStore.ts";
 import * as ProjectStore from "../orchestration-v2/ProjectStore.ts";
 import * as PullRequestService from "../pullRequest/PullRequestService.ts";
@@ -3538,6 +3539,89 @@ it.layer(layerGitManagerTest)("GitManager", (it) => {
           { refresh: true, includeHeadRepository: true },
         ),
       ).toBeNull();
+    }),
+  );
+
+  // A fork contributor's `checkout --track -b feature/from-upstream upstream/main`, with a pull
+  // request from the fork's copy of that branch into upstream.
+  const forkBranchFromUpstream = Effect.gen(function* () {
+    const repoDir = yield* makeTempDir("t3code-git-manager-");
+    yield* initRepo(repoDir);
+    const forkDir = yield* createBareRemote();
+    const upstreamDir = yield* createBareRemote();
+    yield* runGit(repoDir, ["remote", "add", "origin", forkDir]);
+    yield* runGit(repoDir, ["remote", "add", "upstream", upstreamDir]);
+    yield* runGit(repoDir, ["push", "origin", "main"]);
+    yield* runGit(repoDir, ["push", "upstream", "main"]);
+    yield* runGit(repoDir, ["remote", "set-head", "origin", "main"]);
+    yield* configureVisibleRemoteUrlWithLocalRewrite(
+      repoDir,
+      "origin",
+      "git@github.com:contributor/codething-mvp.git",
+      forkDir,
+    );
+    yield* configureVisibleRemoteUrlWithLocalRewrite(
+      repoDir,
+      "upstream",
+      "git@github.com:pingdotgg/codething-mvp.git",
+      upstreamDir,
+    );
+    yield* runGit(repoDir, ["checkout", "--track", "-b", "feature/from-upstream", "upstream/main"]);
+    yield* runGit(repoDir, ["commit", "--allow-empty", "-m", "Contribution"]);
+
+    const { service, calls } = createFakeSourceControlProvider({
+      prListByHeadSelector: {
+        "feature/from-upstream": [
+          {
+            number: 226,
+            title: "Contribution",
+            url: "https://github.com/pingdotgg/codething-mvp/pull/226",
+            baseRefName: "main",
+            headRefName: "feature/from-upstream",
+            state: "open",
+            isCrossRepository: true,
+            headRepositoryNameWithOwner: "contributor/codething-mvp",
+            headRepositoryOwnerLogin: "contributor",
+          },
+        ],
+      },
+    });
+    const { manager } = yield* makeManager({
+      sourceControlProvider: {
+        ...service,
+        createsChangeRequestsIn: ({ repository }) =>
+          Effect.succeed(repository === "pingdotgg/codething-mvp"),
+      },
+    });
+    const lookup = manager.branchPullRequest(
+      { cwd: repoDir, branch: "feature/from-upstream" },
+      { freshGitState: true },
+    );
+    return { repoDir, calls, lookup };
+  });
+
+  it.effect(
+    "branch PR lookup finds a fork branch started from upstream's default branch once pushed",
+    () =>
+      Effect.gen(function* () {
+        const { repoDir, calls, lookup } = yield* forkBranchFromUpstream;
+
+        expect(yield* lookup).toBeNull();
+        // `git push origin <branch>` publishes it without changing the upstream/main it tracks.
+        yield* runGit(repoDir, ["push", "origin", "feature/from-upstream"]);
+        expect((yield* lookup)?.number).toBe(226);
+        expect(listedSelectors(calls)).toContain("feature/from-upstream");
+      }),
+  );
+
+  it.effect("branch PR lookup in a fork takes the fork's copy of a name upstream also has", () =>
+    Effect.gen(function* () {
+      const { repoDir, lookup } = yield* forkBranchFromUpstream;
+      // A maintainer's branch of the same name, fetched from upstream.
+      yield* runGit(repoDir, ["push", "upstream", "feature/from-upstream"]);
+      yield* runGit(repoDir, ["push", "origin", "feature/from-upstream"]);
+
+      expect((yield* lookup)?.number).toBe(226);
     }),
   );
 
@@ -7587,7 +7671,7 @@ it.layer(layerGitManagerTest)("GitManager", (it) => {
       const localBranches = (yield* runGit(repoDir, ["branch", "--list"])).stdout;
       expect(localBranches).not.toContain("feature/no-pull-ref");
 
-      const { manager } = yield* makeManager({
+      const scenario = {
         providerScenario: {
           pullRequest: {
             number: 78,
@@ -7599,8 +7683,32 @@ it.layer(layerGitManagerTest)("GitManager", (it) => {
             isCrossRepository: false,
           },
         },
-      });
-
+      } as const;
+      const destination = yield* makeTempDir("pr-destination-");
+      for (const healthyReads of [0, 1]) {
+        let destinationReads = 0;
+        const { manager: full } = yield* makeManager({
+          ...scenario,
+          serverSettings: { worktreesDirectory: destination },
+        }).pipe(
+          Effect.provideService(WorkspaceStatFs, async (target) => ({
+            blocks: 2 ** 22,
+            bsize: 1024,
+            bavail:
+              target.startsWith(destination) && ++destinationReads > healthyReads ? 0 : 2 ** 21,
+          })),
+        );
+        const refused = yield* preparePullRequestThread(full, {
+          cwd: repoDir,
+          reference: "78",
+          mode: "worktree",
+        }).pipe(Effect.flip);
+        expect((yield* runGit(repoDir, ["branch", "--list", "feature/no-pull-ref"])).stdout).toBe(
+          "",
+        );
+        expect(refused).toMatchObject({ reason: "disk_full", freeBytes: 0 });
+      }
+      const { manager } = yield* makeManager(scenario);
       const result = yield* preparePullRequestThread(manager, {
         cwd: repoDir,
         reference: "78",

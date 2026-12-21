@@ -65,7 +65,7 @@ const IN_PROGRESS_ITEM_STATUSES: ReadonlySet<string> = new Set(["pending", "runn
 type AgentStatusShell = ThreadStatusInput &
   Pick<
     EnvironmentThreadShell,
-    "latestRun" | "pendingBackgroundTasks" | "updatedAt" | "stalledAfterMs"
+    "latestRun" | "pendingBackgroundTasks" | "undeliveredResults" | "updatedAt" | "stalledAfterMs"
   >;
 
 /** What the agent is doing, from the same work entries the timeline labels. */
@@ -102,7 +102,9 @@ export function ThreadAgentStatusPanel(props: {
 
   let activity: { readonly text: string; readonly command: boolean } | null = null;
   const waitedOn =
-    status.kind === "waitingOnWork" ? waitingOnWorkLabel(shell.pendingBackgroundTasks) : null;
+    status.kind === "waitingOnWork"
+      ? waitingOnWorkLabel(shell.pendingBackgroundTasks, shell.undeliveredResults)
+      : null;
   if (waitedOn !== null) {
     activity = { text: waitedOn, command: false };
   } else if ((status.kind === "working" || status.kind === "waitingOnWork") && structure !== null) {
@@ -122,9 +124,12 @@ export function ThreadAgentStatusPanel(props: {
           ? { text: commandDisplayText(command), command: true }
           : { text: liveWorkEntryLabel(entry, props.workspaceRoot, true), command: false };
     }
-  } else if (status.kind === "waiting") {
-    activity = {
-      text: shell.hasPendingApprovals
+  }
+
+  const decision =
+    status.kind !== "waiting"
+      ? null
+      : shell.hasPendingApprovals
         ? t("Approval needed")
         : shell.hasPendingUserInput
           ? t("Input needed")
@@ -132,11 +137,9 @@ export function ThreadAgentStatusPanel(props: {
             ? childThreadInputsTitle(childInputs)
             : shell.pendingSubagentRequest === "approval"
               ? t("Subagent needs approval")
-              : t("Subagent needs input"),
-      command: false,
-    };
-  }
-
+              : shell.pendingSubagentRequest === "user_input"
+                ? t("Subagent needs input")
+                : t(STATUS_PRESENTATION.waiting.label);
   // The run is still active but has gone quiet; the time beside it is still the run's length.
   const stalled = status.kind === "working" && stall !== null;
   const label =
@@ -166,7 +169,9 @@ export function ThreadAgentStatusPanel(props: {
               stalled ? "bg-warning-foreground" : STATUS_PRESENTATION[status.kind].dotClassName,
             )}
           />
-          <span className="min-w-0 truncate font-medium text-foreground">{label}</span>
+          <span className="min-w-0 font-medium wrap-anywhere text-foreground">
+            {decision ?? label}
+          </span>
           {activeSince === null ? null : (
             <span className="shrink-0 text-muted-foreground">
               <AgentElapsed
@@ -174,12 +179,15 @@ export function ThreadAgentStatusPanel(props: {
               />
             </span>
           )}
-          {modelText === "" ? null : (
+          {modelText === "" || decision !== null ? null : (
             <span className="ms-auto min-w-0 truncate ps-2 text-xs text-muted-foreground">
               {modelText}
             </span>
           )}
         </div>
+        {decision !== null && modelText !== "" ? (
+          <p className="ps-4 text-xs wrap-anywhere text-muted-foreground">{modelText}</p>
+        ) : null}
         {activity === null ? null : activity.command ? (
           <Tooltip>
             {/* The row fits a few words of the command; the tooltip shows all of it. */}

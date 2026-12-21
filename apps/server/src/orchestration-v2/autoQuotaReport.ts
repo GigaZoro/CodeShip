@@ -6,7 +6,12 @@ import {
   type OrchestrationV2RunStatus,
 } from "@t3tools/contracts/orchestrationV2";
 import type { ProviderDriverKind } from "@t3tools/contracts/providerInstance";
-import { ProviderWorkflowRounds, workflowTargetRank } from "@t3tools/contracts/providerWorkflow";
+import {
+  bindWorkflowParticipant,
+  ProviderWorkflowRounds,
+  waivableWorkflowParticipants,
+  workflowTargetRank,
+} from "@t3tools/contracts/providerWorkflow";
 import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
@@ -14,6 +19,9 @@ import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
 import { attributableNativeTurn } from "./AutoQuotaHistory.ts";
 import { quotaEvidenceKey, quotaRouteKey } from "./AutoQuotaShadow.ts";
+import { releasesWorkflowParticipant } from "./workflowRefusal.ts";
+import { MAX_QUOTA_REPLAY_BYTES, replayQuotaSnapshot } from "./autoQuotaReplay.ts";
+import * as DateTime from "effect/DateTime";
 
 interface Sample {
   readonly request_key: string;
@@ -81,7 +89,7 @@ function dispatchEvidence(sample: Sample, attempts: readonly Attempt[]) {
   return { kind: "unknown" as const };
 }
 
-interface Participant {
+export interface Participant {
   readonly owner: string;
   readonly task: string;
   readonly run: string;
@@ -99,7 +107,7 @@ const decodeSelection = Schema.decodeUnknownOption(Schema.fromJsonString(ModelSe
 const encodeIds = Schema.encodeSync(Schema.fromJsonString(Schema.Array(Schema.String)));
 const decodeRounds = Schema.decodeUnknownOption(Schema.fromJsonString(ProviderWorkflowRounds));
 
-function completedRounds(rounds: ProviderWorkflowRounds, tasks: readonly Participant[]) {
+export function completedRounds(rounds: ProviderWorkflowRounds, tasks: readonly Participant[]) {
   const completed = Map.groupBy(
     tasks
       .filter((t) => t.status === "completed")
@@ -114,6 +122,10 @@ function completedRounds(rounds: ProviderWorkflowRounds, tasks: readonly Partici
       r.participants.flatMap((p) => p.targets?.flatMap((t) => t.differentDriverFrom ?? []) ?? []),
     ),
   );
+  const waivable = waivableWorkflowParticipants(
+    rounds,
+    tasks.filter((t) => releasesWorkflowParticipant(t.status)).map((t) => t.participant),
+  );
   let states = [{ assigned: new Map<string, ProviderDriverKind>(), count: 0 }];
   let uncertain = false;
   for (const round of rounds) {
@@ -127,6 +139,7 @@ function completedRounds(rounds: ProviderWorkflowRounds, tasks: readonly Partici
       const results = completed.get(seat.id) ?? [];
       for (const state of progress) {
         const choices = new Set<ProviderDriverKind>();
+        const bound = bindWorkflowParticipant(seat, state.assigned, waivable);
         for (const result of results) {
           if (seat.role && seat.role !== result.role) continue;
           if (!result.pick) {
@@ -135,7 +148,7 @@ function completedRounds(rounds: ProviderWorkflowRounds, tasks: readonly Partici
           }
           if (
             workflowTargetRank(
-              seat,
+              bound,
               result.driver,
               result.pick,
               state.assigned,
@@ -177,6 +190,42 @@ function compareWithRotation(samples: readonly Sample[]) {
     different: comparable.filter((s) => s.rotation_route !== s.proposed_route).length,
   };
 }
+
+const readReplays = Effect.fn("AutoQuotaShadow.replay")(function* (sinceMs: number) {
+  const sql = yield* SqlClient.SqlClient;
+  const totals = { requests: 0, rotations: 0, floorViolations: 0, moneyViolations: 0 };
+  const [table] =
+    yield* sql`SELECT 1 FROM sqlite_master WHERE type='table' AND name='auto_decision_events'`;
+  if (!table) return totals;
+  const since = DateTime.formatIso(DateTime.makeUnsafe(sinceMs));
+  // The journal can hold 16,384 snapshots. Page through it without loading all their JSON.
+  let cursor = 0;
+  const seen = new Set<string>();
+  for (;;) {
+    const rows = yield* sql<{ id: number; thread_id: string; detail_json: string }>`
+      SELECT id, thread_id, detail_json FROM auto_decision_events
+      WHERE id > ${cursor} AND kind='quota_replay' AND observed_at >= ${since}
+        AND length(CAST(detail_json AS BLOB)) <= ${MAX_QUOTA_REPLAY_BYTES}
+      ORDER BY id LIMIT 64`;
+    for (const row of rows) {
+      cursor = row.id;
+      if (seen.has(row.thread_id)) continue;
+      const choice = replayQuotaSnapshot(row.detail_json);
+      if (!choice) continue;
+      seen.add(row.thread_id);
+      totals.requests++;
+      totals.rotations += Number(choice.rotation);
+      totals.floorViolations += Number(choice.floorViolation);
+      totals.moneyViolations += Number(choice.moneyViolation);
+    }
+    if (rows.length < 64) return totals;
+  }
+});
+
+export const readQuotaReplayReport = (sinceMs: number) =>
+  Effect.flatMap(SqlClient.SqlClient, (sql) => sql.withTransaction(readReplays(sinceMs))).pipe(
+    NodeSqliteClient.readOnly,
+  );
 
 const readReport = Effect.fn("AutoQuotaShadow.report")(function* (sinceMs: number) {
   const sql = yield* SqlClient.SqlClient;
@@ -466,6 +515,7 @@ const readReport = Effect.fn("AutoQuotaShadow.report")(function* (sinceMs: numbe
     schemaVersion: 3,
     migrationPresent: !!table,
     sinceMs,
+    replay: yield* readReplays(sinceMs),
     auto: cohort(samples),
   };
 });

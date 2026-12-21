@@ -127,6 +127,7 @@ const STATUS_STEPS = Object.freeze({
   "rebase-in-progress": "guard",
   "check-backoff": "guard",
   "low-disk": "guard",
+  orphaned: "guard",
   "remote-refused": "remote",
   "remote-failed": "remote",
   "remote-disconnected": "remote",
@@ -331,10 +332,10 @@ function startLandingRecord({ now, clock, carried }) {
       }
     },
     /**
-     * Fields `write` records; unset ones are null. `stage` is "before-wait", "waiting", "under-turn" or "remote",
-     * `reusedChecks` the stages an earlier pass covered, `remote` never a host name or path, `remoteFallback` one of REMOTE_FALLBACKS, `failedSteps` and
-     * `windowsFailures` what failed, `conflictFiles` repository-relative paths. `failedStep` and `failedGroupHash` are
-     * what the latest failed check:changed run reported (`checkFailureOf`).
+     * Fields `write` records; unset ones are null. `stage` is "before-wait", "waiting", "under-turn", "remote" or
+     * "already-on-main" (found on main, nothing pushed), `reusedChecks` the stages an earlier pass covered, `remote` never a
+     * host name or path, `remoteFallback` one of REMOTE_FALLBACKS, `failedSteps` and `windowsFailures` what failed,
+     * `conflictFiles` repository-relative paths, `failedStep` and `failedGroupHash` the latest failed check (`checkFailureOf`).
      */
     note: (values) => Object.assign(fields, values),
     /** Adds `count` to the `key` of tally `name` (TALLIES); anything else is dropped. */

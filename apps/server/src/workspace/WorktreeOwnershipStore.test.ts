@@ -471,6 +471,42 @@ it.effect(
       assert.strictEqual(pending.length, 1);
       assert.strictEqual(pending[0]?.canonicalPath, wt);
 
+      const other = makeRequest({
+        worktreePath: wt,
+        runId: RunId.make("other"),
+        head: "2".repeat(40),
+      });
+      for (const state of ["releasing", "quarantined"] as const) {
+        yield* setReleaseStageInDatabase(dbPath, {
+          worktreePath: wt,
+          state,
+          releaseStage: "releasing",
+        });
+        const replacement = yield* queueReleaseInDatabase(
+          dbPath,
+          other,
+          yield* encodeRequest(other),
+        ).pipe(Effect.result);
+        assert.strictEqual(replacement._tag, "Failure");
+        assert.strictEqual((yield* getWorkspaceInDatabase(dbPath, wt))?.requestJson, encoded);
+      }
+
+      yield* setReleaseStageInDatabase(dbPath, {
+        worktreePath: wt,
+        state: "released",
+        releaseStage: "released",
+      });
+      const replaced = { ...other, identity: "different-checkout" };
+      const refused = yield* queueReleaseInDatabase(
+        dbPath,
+        replaced,
+        yield* encodeRequest(replaced),
+      ).pipe(Effect.result);
+      assert.strictEqual(refused._tag, "Failure");
+      const later = yield* queueReleaseInDatabase(dbPath, other, yield* encodeRequest(other));
+      assert.strictEqual(later.state, "active");
+      assert.strictEqual(later.releaseStage, "queued");
+
       const backups = yield* listBackupsInDatabase(dbPath);
       assert.strictEqual(backups.length, 1);
       assert.strictEqual(backups[0]?.savedFiles, savedDir);
@@ -573,8 +609,7 @@ it.effect(
       );
       assert.deepStrictEqual(yield* store1.listOwners(wtGone), []);
 
-      // F1: Re-queueing during a live claim releases the superseded claim on mismatch
-      // so the newer request becomes claimable and is not quarantined by the next boot.
+      // Publication can replace a queued request, but cannot change the evidence under a worker.
       const wtSupersede = NodePath.join(realParent, "wt-supersede");
       const firstReq = yield* store1.queueRelease({
         request: makeRequest({ worktreePath: wtSupersede, runId: RunId.make("run-1") }),
@@ -586,39 +621,48 @@ it.effect(
           expectedRequestJson: firstReq.requestJson ?? undefined,
         })).claimed,
       );
-      const secondReq = yield* store1.queueRelease({
-        request: makeRequest({ worktreePath: wtSupersede, runId: RunId.make("run-2") }),
-      });
-      assert.strictEqual(secondReq.state, "releasing");
-      assert.strictEqual(secondReq.releaseStage, "releasing");
-      assert.isFalse(
-        yield* store1.completeRelease({
-          worktreePath: wtSupersede,
-          expectedRequestJson: firstReq.requestJson ?? undefined,
-        }),
+      const replace = store2
+        .queueRelease({
+          request: makeRequest({
+            worktreePath: wtSupersede,
+            runId: RunId.make("run-2"),
+            head: "2".repeat(40),
+          }),
+        })
+        .pipe(Effect.result);
+      assert.strictEqual((yield* replace)._tag, "Failure");
+      assert.strictEqual(
+        (yield* store1.getWorkspace(wtSupersede))?.requestJson,
+        firstReq.requestJson,
       );
-      const afterRelease = yield* store1.getWorkspace(wtSupersede);
-      assert.strictEqual(afterRelease?.state, "active");
-      assert.strictEqual(afterRelease?.releaseStage, "queued");
-      assert.isNull(afterRelease?.releaseEpoch);
-      const nextBootReconcile = yield* store2.reconcileStaleReleasing();
-      assert.isFalse(nextBootReconcile.workspaces.some((w) => w.canonicalPath === wtSupersede));
-      const secondClaim = yield* store2.claimRelease({
-        worktreePath: wtSupersede,
-        stage: "releasing",
-        expectedRequestJson: secondReq.requestJson ?? undefined,
-      });
-      assert.isTrue(secondClaim.claimed);
+      assert.strictEqual((yield* store1.listOwners(wtSupersede))[0]?.runId, "run-1");
+      yield* store2.reconcileStaleReleasing();
+      assert.strictEqual((yield* replace)._tag, "Failure");
+      assert.strictEqual(
+        (yield* store2.getWorkspace(wtSupersede))?.requestJson,
+        firstReq.requestJson,
+      );
+      assert.isTrue(
+        (yield* store2.claimRelease({
+          worktreePath: wtSupersede,
+          stage: "reconciling",
+          expectedRequestJson: firstReq.requestJson ?? undefined,
+        })).claimed,
+      );
 
       // F3: withdrawRelease refuses already-released workspaces.
       assert.isTrue(
         yield* store2.completeRelease({
           worktreePath: wtSupersede,
-          expectedRequestJson: secondReq.requestJson ?? undefined,
+          expectedRequestJson: firstReq.requestJson ?? undefined,
         }),
       );
       assert.isFalse(yield* store2.withdrawRelease({ worktreePath: wtSupersede }));
       assert.strictEqual((yield* store2.getWorkspace(wtSupersede))?.state, "released");
+      const later = yield* replace;
+      assert.strictEqual(later._tag, "Success");
+      assert.strictEqual((yield* store2.getWorkspace(wtSupersede))?.state, "active");
+      assert.strictEqual((yield* store2.getWorkspace(wtSupersede))?.releaseStage, "queued");
 
       // F2: queueRelease preserves live projection sharers (run_id IS NULL) so claimRelease blocks.
       const wtShared = NodePath.join(realParent, "wt-shared");

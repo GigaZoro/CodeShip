@@ -11,6 +11,7 @@ import {
 import { modelSelectionsEqual, pinnedModelSelection } from "@t3tools/shared/model";
 import { latestExecutedRun } from "@t3tools/shared/orchestrationV2ThreadError";
 import {
+  isDecidedDelegatedTaskDelivery,
   isDelegatedAppThread,
   isListedThreadLineage,
   isOrchestrationV2TerminalRunStatus,
@@ -92,9 +93,18 @@ import * as Stream from "effect/Stream";
 import { boundedCandidates, type DispatchRecorder, evidenceKey } from "./StopDecisionEvidence.ts";
 import * as AccountRouting from "./AccountRouting.ts";
 import * as AutoQuotaRouting from "./AutoQuotaRouting.ts";
+import {
+  abortRecoveryAdmission,
+  classifyRecoverySend,
+  evaluateRecoveryScarcity,
+  threadStartedByUser,
+} from "./RecoveryResumeGuard.ts";
+import { queuedRunsInDeliveryOrder } from "./QueuedRunOrder.ts";
 import { excludesQuotaVendor } from "./chooseQuotaDestination.ts";
 import { derive } from "@t3tools/provider-core/server/IdAllocator";
+import { typedByPersonInClient } from "./CommandPolicy.ts";
 import * as CommandReceiptStore from "./CommandReceiptStore.ts";
+import { originalDemandId } from "./demandId.ts";
 import * as Orchestrator from "./Orchestrator.ts";
 import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
 import { projectedRowEncodedBytes } from "./threadHistoryPaging.ts";
@@ -112,9 +122,31 @@ import * as WorkspaceGuard from "../workspace/WorkspaceGuardService.ts";
 import { admitForkWorkspace } from "./ThreadForkService.ts";
 import { checkOutput, outputRequestProblem } from "./runOutput.ts";
 import { routineSpan } from "@t3tools/shared/observability";
+import { forkParked } from "../serverActivation.ts";
 
 const isQuotaRouteUnavailable = Schema.is(AutoQuotaRouting.QuotaRouteUnavailable);
-import { forkParked } from "../serverActivation.ts";
+
+function autoProfileRequirements(
+  requested: ModelSelection,
+  runtimeMode: OrchestrationV2ThreadShell["runtimeMode"],
+  restrictedReview = false,
+): Pick<AutoQuotaRouting.QuotaDestinationRequest, "accepts" | "linkedSeat" | "role"> {
+  const binding = requested.quotaBinding;
+  return {
+    ...(binding
+      ? {
+          linkedSeat: AutoQuotaRouting.acceptedLinkedSeat(binding, requested),
+          ...(binding.role ? { role: binding.role } : {}),
+        }
+      : {}),
+    accepts: (provider, profile) =>
+      (!binding ||
+        (provider.driver === binding.driver && modelSelectionsEqual(requested, profile))) &&
+      (!restrictedReview || RESTRICTED_REVIEW_DRIVERS.has(provider.driver)) &&
+      (!provider.supportedRuntimeModes?.length ||
+        provider.supportedRuntimeModes.includes(runtimeMode)),
+  };
+}
 
 export type ThreadManagementSendMode = "auto" | "queue" | "steer" | "restart";
 
@@ -485,10 +517,12 @@ export class ThreadManagementRunNotResumedError extends Schema.TaggedError<Threa
   {
     threadId: ThreadId,
     runId: RunId,
+    /** Why the resume gate refused it, when it was the gate. */
+    detail: Schema.optional(Schema.String),
   },
 ) {
   override get message(): string {
-    return `Thread ${this.threadId} was not resumed from run ${this.runId}: it is settled, or the chat that delegated it already has its result or cancelled it.`;
+    return `Thread ${this.threadId} was not resumed from run ${this.runId}: ${this.detail ?? "it is settled, or the chat that delegated it already has its result or cancelled it."}`;
   }
 }
 
@@ -633,12 +667,15 @@ export interface ThreadManagementServiceShape {
   readonly listReviewRecords: Orchestrator.OrchestratorV2["Service"]["listReviewRecords"];
   readonly getThreadLinkMetadata: Orchestrator.OrchestratorV2["Service"]["getThreadLinkMetadata"];
   readonly getThreadTitles: Orchestrator.OrchestratorV2["Service"]["getThreadTitles"];
-  /** Omit `projectId` to list every project's threads. Side chats are never listed. */
+  /** The archive already returns full shells. Active listings use the lightweight index. */
   readonly listProjectThreads: (input: {
     readonly projectId?: ProjectId | undefined;
     readonly includeSubagents: boolean;
     readonly location?: "active" | "archive" | undefined;
-  }) => Effect.Effect<ReadonlyArray<ActiveThreadListEntry>, ThreadManagementError>;
+  }) => Effect.Effect<
+    ReadonlyArray<ActiveThreadListEntry | OrchestrationV2ThreadShell>,
+    ThreadManagementError
+  >;
   readonly sendToThread: (
     input: ThreadManagementSendInput,
   ) => Effect.Effect<ThreadManagementSendResult, ThreadManagementFailure>;
@@ -716,6 +753,7 @@ export interface ThreadManagementServiceShape {
     Orchestrator.OrchestratorV2Error | ThreadManagementProviderInstanceDisabledError
   >;
   readonly getThreadEventSequence: Orchestrator.OrchestratorV2["Service"]["getThreadEventSequence"];
+  readonly deliverRunAbort: Orchestrator.OrchestratorV2["Service"]["deliverRunAbort"];
   readonly recoverDelegatedTask: Orchestrator.OrchestratorV2["Service"]["recoverDelegatedTask"];
   readonly cancelDelegatedTask: Orchestrator.OrchestratorV2["Service"]["cancelDelegatedTask"];
   readonly delegatedTaskResultPending: Orchestrator.OrchestratorV2["Service"]["delegatedTaskResultPending"];
@@ -1091,6 +1129,17 @@ const make = Effect.gen(function* () {
     command.demandSourceRunId !== undefined ||
     (command.createdBy === "agent" && command.creationSource !== "provider");
 
+  const isBackgroundRun = (
+    thread: Pick<OrchestrationV2AppThread, "delegatedFrom" | "lineage">,
+    run: OrchestrationV2Run,
+    message: OrchestrationV2ConversationMessage | undefined,
+  ) =>
+    thread.delegatedFrom !== undefined ||
+    thread.lineage?.relationshipToParent === "subagent" ||
+    run.delegatedTaskId !== undefined ||
+    message?.scheduledTaskId !== undefined ||
+    (message?.createdBy === "agent" && message.creationSource !== "provider");
+
   const assertDispatchTargetEnabled = (command: OrchestrationV2ServerCommand) => {
     switch (command.type) {
       case "thread.metadata.update":
@@ -1101,7 +1150,10 @@ const make = Effect.gen(function* () {
                 assertProviderInstanceEnabled({
                   projectId: projection.thread.projectId,
                   commandId: command.commandId,
-                  instanceId: projection.thread.modelSelection.instanceId,
+                  instanceId:
+                    command.continuationAutoRoute?.selection.instanceId ??
+                    projection.thread.modelSelection.instanceId,
+                  background: true,
                 }),
               ),
             );
@@ -1139,12 +1191,7 @@ const make = Effect.gen(function* () {
               const message = projection.messages.find(
                 (candidate) => candidate.id === run.userMessageId,
               );
-              const background =
-                projection.thread.delegatedFrom !== undefined ||
-                projection.thread.lineage?.relationshipToParent === "subagent" ||
-                run.delegatedTaskId !== undefined ||
-                message?.scheduledTaskId !== undefined ||
-                (message?.createdBy === "agent" && message.creationSource !== "provider");
+              const background = isBackgroundRun(projection.thread, run, message);
               return assertProviderInstanceEnabled({
                 projectId: projection.thread.projectId,
                 commandId: command.commandId,
@@ -1158,6 +1205,72 @@ const make = Effect.gen(function* () {
     }
   };
 
+  const routingUnavailable = (commandId: CommandId) =>
+    new Orchestrator.OrchestratorAutoRouteUnavailableError({
+      commandId,
+      detail: "Auto could not verify this task's routing requirements. Try again.",
+    });
+
+  // Only a subagent can have a review assignment. Its private handle never travels in the shell.
+  const isRestrictedReview = Effect.fn("ThreadManagementService.isRestrictedReview")(function* (
+    thread: OrchestrationV2ThreadShell,
+  ) {
+    if (thread.lineage?.relationshipToParent !== "subagent") return false;
+    const records = yield* orchestrator.getThreadRecords(thread.id, []);
+    return records.thread.reviewAssignment !== undefined;
+  });
+
+  const readRoutingConstraints = Effect.fn("ThreadManagementService.readRoutingConstraints")(
+    function* (commandId: CommandId, threadId: ThreadId, runId?: RunId) {
+      if (Option.isNone(accountRouting)) return yield* routingUnavailable(commandId);
+      return yield* accountRouting.value
+        .getAutoRoutingConstraints(threadId, runId)
+        .pipe(Effect.mapError(() => routingUnavailable(commandId)));
+    },
+  );
+
+  const selectAutoRoute = Effect.fn("ThreadManagementService.selectAutoRoute")(function* (
+    destination: AutoQuotaRouting.QuotaDestinationRequest,
+    threadId: ThreadId,
+    selection: ModelSelection,
+  ) {
+    const binding = selection.quotaBinding;
+    if (!quotaRouting)
+      return yield* new Orchestrator.OrchestratorAutoRouteUnavailableError({
+        commandId: destination.requestId,
+        detail: "Auto cannot verify funding without the quota router.",
+      });
+    const autoRoute = yield* quotaRouting.select(destination).pipe(
+      Effect.tapError((cause) =>
+        isQuotaRouteUnavailable(cause)
+          ? Effect.void
+          : Effect.logWarning("Auto routing could not read the destination state", cause),
+      ),
+      Effect.mapError(
+        (cause) =>
+          new Orchestrator.OrchestratorAutoRouteUnavailableError({
+            commandId: destination.requestId,
+            detail: isQuotaRouteUnavailable(cause)
+              ? cause.message
+              : "Auto could not verify the destination state. Try again.",
+          }),
+      ),
+    );
+    if (
+      binding &&
+      (autoRoute.entitlement === null ||
+        binding.driver !== autoRoute.driver ||
+        !modelSelectionsEqual(selection, autoRoute.selection) ||
+        AutoQuotaRouting.linkedQuotaProof(destination.projectId, threadId, autoRoute) !==
+          binding.proof)
+    )
+      return yield* new Orchestrator.OrchestratorAutoRouteUnavailableError({
+        commandId: destination.requestId,
+        detail: "The accepted linked Auto profile no longer has the same verified allowance.",
+      });
+    return binding ? { ...autoRoute, linkedBinding: binding } : autoRoute;
+  });
+
   /** A thread created with its first message starts that turn as a fresh thread's own would. */
   const routeCreatedThread = Effect.fn("ThreadManagementService.routeCreatedThread")(function* (
     routing: AccountRouting.AccountRouting["Service"],
@@ -1168,7 +1281,6 @@ const make = Effect.gen(function* () {
     if (message === undefined || command.importedNativeThread !== undefined) return command;
     if (command.modelSelection.quotaAwareAuto === true) {
       if (yield* hasReceipt(command.commandId)) return command;
-      if (!quotaRouting) return command;
       const selection = command.modelSelection;
       const binding = selection.quotaBinding;
       const scheduled = message.scheduledTaskId !== undefined;
@@ -1188,51 +1300,14 @@ const make = Effect.gen(function* () {
           ? {}
           : { routingConstraints: message.routingConstraints }),
         ...(command.worktreePath === null ? {} : { cwd: command.worktreePath }),
-        ...(binding
-          ? {
-              linkedSeat: AutoQuotaRouting.acceptedLinkedSeat(binding, selection),
-              ...(binding.role ? { role: binding.role } : {}),
-            }
-          : {}),
         workClass: scheduled
           ? "scheduled"
           : binding || command.delegatedFrom !== undefined
             ? "delegated"
             : "interactive",
-        accepts: (provider, profile) =>
-          (!binding ||
-            (provider.driver === binding.driver && modelSelectionsEqual(selection, profile))) &&
-          (!provider.supportedRuntimeModes?.length ||
-            provider.supportedRuntimeModes.includes(command.runtimeMode)),
+        ...autoProfileRequirements(selection, command.runtimeMode),
       };
-      const autoRoute = yield* quotaRouting.select(destination).pipe(
-        Effect.tapError((cause) =>
-          isQuotaRouteUnavailable(cause)
-            ? Effect.void
-            : Effect.logWarning("Auto routing could not read the destination state", cause),
-        ),
-        Effect.mapError(
-          (cause) =>
-            new Orchestrator.OrchestratorAutoRouteUnavailableError({
-              commandId: command.commandId,
-              detail: isQuotaRouteUnavailable(cause)
-                ? cause.message
-                : "Auto could not verify the destination state. Try again.",
-            }),
-        ),
-      );
-      if (
-        binding &&
-        (autoRoute.entitlement === null ||
-          binding.driver !== autoRoute.driver ||
-          !modelSelectionsEqual(selection, autoRoute.selection) ||
-          AutoQuotaRouting.linkedQuotaProof(command.projectId, command.threadId, autoRoute) !==
-            binding.proof)
-      )
-        return yield* new Orchestrator.OrchestratorAutoRouteUnavailableError({
-          commandId: command.commandId,
-          detail: "The accepted linked Auto profile no longer has the same verified allowance.",
-        });
+      const autoRoute = yield* selectAutoRoute(destination, command.threadId, selection);
       return {
         ...command,
         modelSelection: { ...autoRoute.selection, quotaAwareAuto: true },
@@ -1245,7 +1320,7 @@ const make = Effect.gen(function* () {
           )
             ? { degradedReason: "no-dissimilar-provider-available" as const }
             : {}),
-          autoRoute: binding ? { ...autoRoute, linkedBinding: binding } : autoRoute,
+          autoRoute,
         },
       };
     }
@@ -1288,6 +1363,58 @@ const make = Effect.gen(function* () {
     return routed === command.modelSelection ? command : { ...command, modelSelection: routed };
   });
 
+  const recoveryAccountFilter = Effect.fn("ThreadManagementService.recoveryAccountFilter")(
+    function* (command: Extract<OrchestrationV2ServerCommand, { type: "message.dispatch" }>) {
+      if (
+        command.automaticContinuationOfRunId === undefined &&
+        command.usageLimitContinuationOfRunId === undefined &&
+        (command.createdBy === "user" ||
+          (command.creationSource !== "mcp" && command.manualContinuationOfRunId === undefined))
+      )
+        return;
+      const projection = yield* orchestrator.getThreadRecords(command.threadId, ["runs"]);
+      const origin = classifyRecoverySend({
+        command,
+        projection,
+        hasDelegatedCompletion: command.delegatedCompletion !== undefined,
+      });
+      const abort =
+        origin === null
+          ? abortRecoveryAdmission(
+              command,
+              projection.runs,
+              DateTime.toEpochMillis(yield* DateTime.now),
+            )
+          : undefined;
+      const targetId =
+        origin?.targetRunId ?? (abort?.kind === "admit" ? abort.lease.runId : undefined);
+      if (targetId === undefined) return;
+      const { messages, providerThreads } = yield* orchestrator.getThreadRecords(
+        command.threadId,
+        ["messages", "providerThreads"],
+        { messageRoles: ["user"] },
+      );
+      if (threadStartedByUser({ ...projection, messages })) return;
+      const source = providerThreads.find((p) => p.id === projection.thread.activeProviderThreadId);
+      const previous = projection.runs.find((run) => run.id === targetId);
+      return (
+        context: AccountRouting.AccountRoutingContext,
+        targetInstanceId: ProviderInstanceId,
+        targetModel: string,
+      ) =>
+        evaluateRecoveryScarcity({
+          ...context,
+          targetInstanceId,
+          targetModel,
+          sourceDriver:
+            source?.driver ??
+            context.providers.find((p) => p.instanceId === previous?.providerInstanceId)?.driver ??
+            null,
+          startedByUser: false,
+        }).kind === "allow";
+    },
+  );
+
   /** Routes the first turn or an Auto turn before anything checks its target. */
   const routeDispatchAccount = (
     command: OrchestrationV2ServerCommand,
@@ -1298,6 +1425,49 @@ const make = Effect.gen(function* () {
     const routing = accountRouting.value;
     if (command.type === "thread.create")
       return routeCreatedThread(routing, command, requestedAtMs);
+    if (command.type === "thread.metadata.update" && command.continuation !== undefined) {
+      return Effect.gen(function* () {
+        if (yield* hasReceipt(command.commandId)) return command;
+        const thread = yield* orchestrator.getThreadShell(command.threadId);
+        if (
+          !thread ||
+          (!thread.modelSelection.quotaAwareAuto && thread.autoRouteOwnerRunId === undefined)
+        )
+          return command;
+        const cwd = command.worktreePath === undefined ? thread.worktreePath : command.worktreePath;
+        const selection = thread.modelSelection;
+        const binding = selection.quotaBinding;
+        const route = yield* selectAutoRoute(
+          {
+            requestId: command.commandId,
+            requestedAtMs,
+            projectId: thread.projectId,
+            requesterThreadId: thread.id,
+            runtimeMode: thread.runtimeMode,
+            background: true,
+            routingConstraints: yield* readRoutingConstraints(
+              command.commandId,
+              thread.id,
+              thread.latestRunId ?? undefined,
+            ),
+            workClass: binding || thread.delegatedFrom ? "delegated" : "interactive",
+            ...(cwd ? { cwd } : {}),
+            ...autoProfileRequirements(
+              selection,
+              thread.runtimeMode,
+              yield* isRestrictedReview(thread),
+            ),
+          },
+          thread.id,
+          selection,
+        );
+        return {
+          ...command,
+          continuationAutoRoute: route,
+          ...(thread.latestRunId ? { continuationPreviousRunId: thread.latestRunId } : {}),
+        };
+      });
+    }
     if (
       (command.type !== "message.dispatch" && command.type !== "delegated_task.request") ||
       command.crossProviderFailoverFrom !== undefined
@@ -1379,57 +1549,53 @@ const make = Effect.gen(function* () {
                       derive.delegatedTaskNode({ commandId: command.commandId }),
                   }),
             }),
-        ...(binding
-          ? {
-              linkedSeat: AutoQuotaRouting.acceptedLinkedSeat(binding, selection),
-              ...(binding.role ? { role: binding.role } : {}),
-            }
-          : {}),
         workClass: input.scheduled
           ? "scheduled"
           : binding || input.newThread
             ? "delegated"
             : "interactive",
-        accepts: (provider, profile) =>
-          (!binding ||
-            (provider.driver === binding.driver && modelSelectionsEqual(selection, profile))) &&
-          (command.type !== "delegated_task.request" ||
-            command.reviewAssignment === undefined ||
-            RESTRICTED_REVIEW_DRIVERS.has(provider.driver)) &&
-          (!provider.supportedRuntimeModes?.length ||
-            provider.supportedRuntimeModes.includes(runtimeMode)),
+        ...autoProfileRequirements(
+          selection,
+          runtimeMode,
+          command.type === "delegated_task.request"
+            ? command.reviewAssignment !== undefined
+            : selection.quotaAwareAuto === true && (yield* isRestrictedReview(thread)),
+        ),
       };
       if (selection.quotaAwareAuto === true) {
         if (yield* hasReceipt(command.commandId)) return command;
         if (started && !restricted) {
           const owner = pinnedModelSelection(
-            thread.modelSelection.quotaAwareAuto
+            thread.modelSelection.quotaAwareAuto && thread.autoRouteOwnerRunId !== undefined
               ? (thread.latestRunModelSelection ?? thread.modelSelection)
               : thread.modelSelection,
           );
           const autoRequest: ModelSelection = { ...selection, quotaAwareAuto: true };
-          const movedByLimitRecovery =
+          const recoveryTarget =
             command.type === "message.dispatch" &&
             command.automaticContinuationOfRunId !== undefined &&
-            !modelSelectionsEqual(selection, owner);
-          if (movedByLimitRecovery) {
-            return {
-              ...command,
-              modelSelection: pinnedModelSelection(selection),
-              requestedModelSelection: autoRequest,
-            };
-          }
+            !modelSelectionsEqual(selection, owner)
+              ? pinnedModelSelection(selection)
+              : undefined;
+          const acceptsRecovery =
+            command.type === "message.dispatch" && !recoveryTarget
+              ? yield* recoveryAccountFilter(command)
+              : undefined;
           const checked =
-            Object.hasOwn(routing, "routeStartedAuto") && routing.routeStartedAuto !== undefined
+            !recoveryTarget &&
+            Object.hasOwn(routing, "routeStartedAuto") &&
+            routing.routeStartedAuto !== undefined
               ? yield* routing.routeStartedAuto({
                   selection: owner,
                   projectId,
                   scheduled: input.scheduled,
                   background,
                   requesterThreadId: input.threadId,
+                  ...(acceptsRecovery && { acceptsRecovery }),
                 })
-              : ({ kind: "stay", selection: owner } as const);
-          if (checked.kind !== "reroute") {
+              : ({ kind: "reroute" } as const);
+          if (checked.kind === "unavailable") return yield* routingUnavailable(command.commandId);
+          if (checked.kind === "stay" && thread.autoRouteOwnerRunId !== undefined) {
             return {
               ...command,
               modelSelection: pinnedModelSelection(checked.selection),
@@ -1441,6 +1607,20 @@ const make = Effect.gen(function* () {
             // (such as Claude `effort`) as cross-provider requirements, unless the caller asked
             // for a different selection explicitly.
             const { requiredOptions: _priorOptions, ...baseDestination } = destination;
+            // A later turn of the same work names no constraints of its own.
+            const routingConstraints =
+              input.routingConstraints ??
+              (checked.kind === "reroute" && !recoveryTarget
+                ? checked.routingConstraints
+                : yield* readRoutingConstraints(
+                    command.commandId,
+                    input.threadId,
+                    (command.type === "message.dispatch"
+                      ? command.automaticContinuationOfRunId
+                      : undefined) ??
+                      thread.latestRunId ??
+                      undefined,
+                  ));
             const rerouteOptions =
               command.requestedModelSelection !== undefined
                 ? command.requestedModelSelection.options
@@ -1448,9 +1628,20 @@ const make = Effect.gen(function* () {
                     !modelSelectionsEqual(pinnedModelSelection(input.selection), owner)
                   ? input.selection.options
                   : undefined;
+            const proposed =
+              recoveryTarget ?? (checked.kind === "reroute" ? undefined : checked.selection);
             const rerouted = yield* quotaRouting
               .select({
                 ...baseDestination,
+                ...(routingConstraints === undefined ? {} : { routingConstraints }),
+                ...(proposed
+                  ? {
+                      accepts: (provider, profile) =>
+                        baseDestination.accepts(provider, profile) &&
+                        profile.instanceId === proposed.instanceId &&
+                        profile.model === proposed.model,
+                    }
+                  : {}),
                 ...(rerouteOptions === undefined ? {} : { requiredOptions: rerouteOptions }),
               })
               .pipe(
@@ -1468,7 +1659,7 @@ const make = Effect.gen(function* () {
                 modelSelection: autoRoute.selection,
                 requestedModelSelection: autoRequest,
                 ...(excludesQuotaVendor(
-                  input.routingConstraints,
+                  routingConstraints,
                   autoRoute.driver,
                   autoRoute.selection.model,
                 )
@@ -1481,41 +1672,13 @@ const make = Effect.gen(function* () {
               };
             }
           }
-          return {
-            ...command,
-            modelSelection: owner,
-            requestedModelSelection: autoRequest,
-          };
-        }
-        if (!quotaRouting) return command;
-        const autoRoute = yield* quotaRouting.select(destination).pipe(
-          Effect.tapError((cause) =>
-            isQuotaRouteUnavailable(cause)
-              ? Effect.void
-              : Effect.logWarning("Auto routing could not read the destination state", cause),
-          ),
-          Effect.mapError(
-            (cause) =>
-              new Orchestrator.OrchestratorAutoRouteUnavailableError({
-                commandId: command.commandId,
-                detail: isQuotaRouteUnavailable(cause)
-                  ? cause.message
-                  : "Auto could not verify the destination state. Try again.",
-              }),
-          ),
-        );
-        if (
-          binding &&
-          (autoRoute.entitlement === null ||
-            binding.driver !== autoRoute.driver ||
-            !modelSelectionsEqual(selection, autoRoute.selection) ||
-            AutoQuotaRouting.linkedQuotaProof(projectId, input.threadId, autoRoute) !==
-              binding.proof)
-        )
           return yield* new Orchestrator.OrchestratorAutoRouteUnavailableError({
             commandId: command.commandId,
-            detail: "The accepted linked Auto profile no longer has the same verified allowance.",
+            detail:
+              "Auto could not verify funding for this conversation. Retry to select a funded account.",
           });
+        }
+        const autoRoute = yield* selectAutoRoute(destination, input.threadId, selection);
         return {
           ...command,
           modelSelection: autoRoute.selection,
@@ -1529,7 +1692,7 @@ const make = Effect.gen(function* () {
           )
             ? { degradedReason: "no-dissimilar-provider-available" as const }
             : {}),
-          autoRoute: binding ? { ...autoRoute, linkedBinding: binding } : autoRoute,
+          autoRoute,
         };
       }
       const fresh =
@@ -1708,7 +1871,13 @@ const make = Effect.gen(function* () {
         ? null
         : yield* orchestrator.getThreadShell(sent.sourceThreadId);
       if (source !== null) {
-        yield* admitForkWorkspace(source).pipe(
+        yield* admitForkWorkspace(source, {
+          explicitRetry: typedByPersonInClient({
+            createdBy: sent.createdBy,
+            creationSource: sent.creationSource,
+            scheduledTaskId: undefined,
+          }),
+        }).pipe(
           Effect.provideService(WorkspaceGuard.WorkspaceGuard, workspaceGuard),
           Effect.mapError(
             (cause) =>
@@ -1723,6 +1892,90 @@ const make = Effect.gen(function* () {
     }
     const run = dispatchRouted(sent, recorder, requestedAtMs);
     if (!quotaRouting) return yield* run;
+    if (sent.type === "queue.resume" || sent.type === "queued-run.start") {
+      if (yield* hasReceipt(sent.commandId)) return yield* run;
+      const { runs } = yield* orchestrator.getThreadRecords(sent.threadId, ["runs"], {
+        runStatuses: ["queued"],
+        ...(sent.type === "queued-run.start" ? { runIds: [sent.runId] } : {}),
+      });
+      if (!runs.some((queued) => queued.queueNeedsAutoRoute)) return yield* run;
+      const { thread, messages } = yield* orchestrator.getThreadRecords(
+        sent.threadId,
+        ["messages"],
+        {
+          messageRoles: ["user"],
+          messageIds: runs.map((queued) => queued.userMessageId),
+        },
+      );
+      const queued =
+        sent.type === "queued-run.start"
+          ? runs.find((candidate) => candidate.id === sent.runId)
+          : queuedRunsInDeliveryOrder({ runs, messages })[0];
+      if (!queued?.queueNeedsAutoRoute) return yield* run;
+      const message = messages.find((entry) => entry.id === queued.userMessageId);
+      const background = isBackgroundRun(thread, queued, message);
+      const requested = queued.modelSelection;
+      const binding = requested.quotaBinding;
+      return yield* quotaRouting.withAdmission(
+        Effect.gen(function* () {
+          const routingConstraints = yield* readRoutingConstraints(
+            sent.commandId,
+            thread.id,
+            queued.id,
+          );
+          const decision = yield* selectAutoRoute(
+            {
+              requestId: sent.commandId,
+              requestedAtMs,
+              projectId: thread.projectId,
+              requesterThreadId: thread.id,
+              runtimeMode: thread.runtimeMode,
+              background,
+              routingConstraints,
+              ...(thread.worktreePath ? { cwd: thread.worktreePath } : {}),
+              // Only a bound seat requires the old provider's concrete profile on retry.
+              ...(binding && requested.options ? { requiredOptions: requested.options } : {}),
+              workClass:
+                binding || thread.delegatedFrom || queued.delegatedTaskId
+                  ? "delegated"
+                  : message?.scheduledTaskId
+                    ? "scheduled"
+                    : "interactive",
+              ...autoProfileRequirements(
+                requested,
+                thread.runtimeMode,
+                thread.reviewAssignment !== undefined,
+              ),
+            },
+            thread.id,
+            requested,
+          );
+          yield* assertProviderInstanceEnabled({
+            commandId: sent.commandId,
+            projectId: thread.projectId,
+            instanceId: decision.selection.instanceId,
+            background,
+          });
+          return yield* dispatchRouted(
+            {
+              ...sent,
+              queuedAutoRoute: {
+                runId: queued.id,
+                requested,
+                projectId: thread.projectId,
+                worktreePath: thread.worktreePath,
+                runtimeMode: thread.runtimeMode,
+                decision,
+              },
+            },
+            recorder,
+            requestedAtMs,
+          );
+        }),
+      );
+    }
+    if (sent.type === "thread.metadata.update" && sent.continuation !== undefined)
+      return yield* quotaRouting.withAdmission(run);
     if (
       sent.type !== "message.dispatch" &&
       sent.type !== "delegated_task.request" &&
@@ -1745,7 +1998,14 @@ const make = Effect.gen(function* () {
         sent.modelSelection === undefined &&
         (threadShell?.modelSelection.quotaAwareAuto === true ||
           threadShell?.autoRouteOwnerRunId !== undefined));
-    return yield* isAuto ? quotaRouting.withAdmission(run) : run;
+    if (!isAuto) return yield* run;
+    // A refused command only replays its refusal, which needs no route and no Auto permit. A
+    // recovery retrying one every sweep held each Auto send behind it past its 60 s (AB#13500).
+    const receipt = yield* readReceipt(sent.commandId);
+    if (Option.isSome(receipt) && receipt.value.status === "rejected") {
+      return yield* orchestrator.dispatch(sent);
+    }
+    return yield* quotaRouting.withAdmission(run);
   });
 
   const getProjectThreadRecords: ThreadManagementServiceShape["getProjectThreadRecords"] = (
@@ -1903,7 +2163,16 @@ const make = Effect.gen(function* () {
       // replays its answer. A live steer and a receipt replay without a target turn need no workspace.
       if (dispatchMode.type !== "steer_active") {
         yield* workspaceGuard
-          .restore(target.thread)
+          .restore(target.thread, {
+            explicitRetry:
+              typedByPersonInClient(input) &&
+              input.senderThreadId === undefined &&
+              input.linkedSender === undefined &&
+              !input.agentRecovery &&
+              input.demandSourceRunId === undefined &&
+              (input.demandId === undefined ||
+                input.demandId === originalDemandId("message", input.threadId, input.messageId)),
+          })
           .pipe(
             Effect.catch((cause) =>
               receipt === undefined
@@ -1957,6 +2226,12 @@ const make = Effect.gen(function* () {
         requestedAtMs,
       ).pipe(
         Effect.mapError((error) => {
+          if (error._tag === "OrchestratorResumeRefusedError")
+            return new ThreadManagementRunNotResumedError({
+              threadId: input.threadId,
+              runId: error.runId,
+              detail: error.detail,
+            });
           if (error._tag !== "OrchestratorSendTargetUnavailableError") return error;
           return error.reason === "archived"
             ? new ThreadManagementThreadArchivedError({ threadId: input.threadId })
@@ -2983,10 +3258,7 @@ const make = Effect.gen(function* () {
           isOrchestrationV2WorkActive(task.status)) ||
         (task.origin === "app_owned" &&
           (isOrchestrationV2WorkActive(task.status) ||
-            (task.runId !== null &&
-              task.completionDelivery?.state !== "acknowledged" &&
-              task.completionDelivery?.state !== "delivered" &&
-              task.completionDelivery?.state !== "disposed"))),
+            (task.runId !== null && !isDecidedDelegatedTaskDelivery(task.completionDelivery)))),
     );
     return (
       hasStoppableRun ||
@@ -3237,6 +3509,7 @@ const make = Effect.gen(function* () {
     stopWorkflow,
     forceStopThread,
     getThreadEventSequence: orchestrator.getThreadEventSequence,
+    deliverRunAbort: orchestrator.deliverRunAbort,
     recoverDelegatedTask: orchestrator.recoverDelegatedTask,
     cancelDelegatedTask: orchestrator.cancelDelegatedTask,
     delegatedTaskResultPending: orchestrator.delegatedTaskResultPending,

@@ -25,6 +25,7 @@ import {
   threadLinkRefs,
 } from "@t3tools/shared/threadLinks";
 import { hasPendingBackgroundSubagent } from "@t3tools/shared/orchestrationV2PendingBackgroundWork";
+import * as Digest from "effect/crypto/Digest";
 import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
@@ -119,7 +120,8 @@ export const dispatchFailure = (
   error._tag === "ThreadManagementProviderInstanceDisabledError" ||
   error._tag === "OrchestratorRuntimeModeAboveCeilingError" ||
   error._tag === "OrchestratorProviderSelectionBusyError" ||
-  error._tag === "OrchestratorRepoCapQueueHeldError"
+  error._tag === "OrchestratorRepoCapQueueHeldError" ||
+  error._tag === "OrchestratorResumeRefusedError"
     ? new OrchestratorMcpFailure({ code: "invalid_request", message: error.message })
     : (error._tag === "OrchestratorDispatchError" ||
           error._tag === "OrchestratorCommandRejectedError") &&
@@ -347,6 +349,17 @@ export const readThread = Effect.fn("mcp.readThread")(function* <
       ),
     );
   return { ...context, projection };
+});
+
+/** Keep the same digest as existing keyed launches, including their scratch folder names. */
+export const scopedRequestKey = Effect.fn("mcp.scopedRequestKey")(function* (
+  scope: McpInvocationContext.McpInvocationScope,
+  clientRequestId: string,
+) {
+  const digest = yield* Digest.Digest;
+  // @effect-diagnostics-next-line globalJsonInEffect:off - a JSON pair keeps the caller apart from the key.
+  const bytes = new TextEncoder().encode(JSON.stringify([scope.requestNamespace, clientRequestId]));
+  return yield* digest.digestHex(Digest.sha256, bytes).pipe(Effect.mapError(unavailable));
 });
 
 export const newCommandId = Effect.fn("mcp.newCommandId")(function* () {

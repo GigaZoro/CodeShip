@@ -5,8 +5,8 @@ import {
   type EnvironmentId,
   type EnvironmentMachineKind,
   type OrchestrationV2TurnItem,
+  type PeerLinkBackOutcome,
   type PeerLinkRequestAnswerInput,
-  type PeerLinkRequestAnswerResult,
   peerLinkAccessAllowsLinkBack,
   type PeerLinkReverseRequest,
   type PeerLinkName,
@@ -215,7 +215,11 @@ export const linkReverseRequest = (input: {
   readonly urls: ReadonlyArray<string>;
 }): PeerLinkReverseRequest | undefined =>
   input.wanted && peerLinkAccessAllowsLinkBack(input.forward)
-    ? { access: input.access, ...(input.urls.length > 0 ? { urls: input.urls } : {}) }
+    ? {
+        access: input.access,
+        ...(input.urls.length > 0 ? { urls: input.urls } : {}),
+        acceptsUnconfirmed: true,
+      }
     : undefined;
 
 /** Saved machines in catalog order, followed by those only T3 Connect knows. */
@@ -486,15 +490,53 @@ export function linkRequestAnswerInput(
   };
 }
 
+/** How a link back the user asked for fell short; `unconfirmed` means its answer was lost. */
+export type LinkBackShortfall = "not_linked" | "unconfirmed";
+
 /**
- * Whether the user asked to link back and the other machine still cannot reach this one, after
- * the answer returned. The link itself stands: it is not made at all only when the card records
- * it failed, which the card shows by itself.
+ * How the link back fell short after the user asked for one, or `undefined` when it was made or
+ * not asked for. An older server ignores the request and says nothing, which counts as not
+ * linked. The link itself stands: it is not made at all only when the card records it failed,
+ * which the card shows by itself.
  */
-export const linkedWithoutLinkBack = (
+export const linkBackShortfall = (
   asked: boolean,
-  result: PeerLinkRequestAnswerResult,
-): boolean => asked && result?.linked !== false && result?.back?.status !== "linked";
+  result:
+    | { readonly linked?: boolean; readonly back?: PeerLinkBackOutcome | undefined }
+    | undefined,
+): LinkBackShortfall | undefined => {
+  if (!asked || result?.linked === false) return undefined;
+  const status = result?.back?.status;
+  if (status === "linked") return undefined;
+  return status === "unconfirmed" ? "unconfirmed" : "not_linked";
+};
+
+/** What to tell the user about a link back that fell short, on every client. */
+export function linkBackShortfallNotice(
+  shortfall: LinkBackShortfall,
+  machines: { readonly name: string; readonly here: string | null },
+  resolve: typeof t = t,
+): { readonly title: string; readonly description: string } {
+  const { name } = machines;
+  const here = machines.here ?? resolve(msg("this machine"));
+  return shortfall === "unconfirmed"
+    ? {
+        title: resolve(msg("Linked {name}, but could not confirm it linked back"), { name }),
+        description: resolve(
+          msg(
+            "Its answer was lost. If {here} is missing from Linked environments on {name}, link {here} from {name}.",
+          ),
+          { here, name },
+        ),
+      }
+    : {
+        title: resolve(msg("Linked {name}, but it cannot reach this machine yet"), { name }),
+        description: resolve(msg("Link {here} from {name} to let it reach this machine."), {
+          here,
+          name,
+        }),
+      };
+}
 
 /** Failures whose message is written for the user and never echoes the request payload. */
 const USER_FACING_FAILURE_TAGS = new Set([

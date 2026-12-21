@@ -1,6 +1,8 @@
 import type { ProjectId } from "@t3tools/contracts/baseSchemas";
 import type { TaskFolder } from "@t3tools/contracts/workspaceFolders";
+import { gitOutputLine, normalizeLegacyWorktreeList } from "@t3tools/shared/git";
 import * as Effect from "effect/Effect";
+import * as Exit from "effect/Exit";
 import * as FileSystem from "effect/FileSystem";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
@@ -15,6 +17,7 @@ import { makeIsManagedWorktreePath } from "../worktreesDirectory.ts";
 import * as TaskFolders from "./TaskFolders.ts";
 import { gitObjectIdPattern } from "./WorktreeOwnershipStore.ts";
 import {
+  isWorkspaceBranchCheckedOut,
   isWorkspaceGitTimeout,
   isWorkspaceMissingDiagnostic,
   MANAGED_WORKTREE_LOCK_REASON,
@@ -58,11 +61,10 @@ export const makeWorktreeRecovery = Effect.gen(function* () {
     );
   const gitOrFail = (cwd: string, args: ReadonlyArray<string>) => runGit(cwd, args, false);
   // A missing worktree under a symlinked parent still matches Git's resolved entry.
-  const canonical = (target: string) => canonicalize(fileSystem, path, path.resolve(target));
-  const samePath = Effect.fn("WorkspaceGuard.samePath")(function* (left: string, right: string) {
-    const [a, b] = [yield* canonical(left), yield* canonical(right)];
-    return path.sep === "\\" ? a.toLowerCase() === b.toLowerCase() : a === b;
-  });
+  const canonical = (target: string) =>
+    canonicalize(fileSystem, path, path.resolve(target)).pipe(
+      Effect.map((resolved) => (path.sep === "\\" ? resolved.toLowerCase() : resolved)),
+    );
 
   const probeGit = (cwd: string, args: ReadonlyArray<string>, allowNonZeroExit: boolean) =>
     readGit(cwd, args, allowNonZeroExit).pipe(
@@ -71,7 +73,9 @@ export const makeWorktreeRecovery = Effect.gen(function* () {
       ),
     );
   const readLayout = (cwd: string, args: ReadonlyArray<string>) =>
-    probeGit(cwd, args, false).pipe(Effect.map((result) => result?.stdout.trim() ?? null));
+    probeGit(cwd, args, false).pipe(
+      Effect.map((result) => (result === null ? null : gitOutputLine(result.stdout))),
+    );
   const commonDirOf = (cwd: string) =>
     readLayout(cwd, ["rev-parse", "--path-format=absolute", "--git-common-dir"]);
 
@@ -106,7 +110,7 @@ export const makeWorktreeRecovery = Effect.gen(function* () {
     // An unborn HEAD fails the HEAD lookups; the layout lines still decide liveness.
     const layout =
       result.exitCode === 0
-        ? result.stdout
+        ? gitOutputLine(result.stdout)
         : yield* readLayout(worktreePath, [
             "rev-parse",
             "--path-format=absolute",
@@ -115,11 +119,28 @@ export const makeWorktreeRecovery = Effect.gen(function* () {
           ]);
     if (layout === null) return null;
     const lines = layout.split(/\r?\n/);
-    const [topLevel, commonDir, headLine, symbolic] = lines.map((line) => line.trim());
+    const symbolic = result.exitCode === 0 && lines.length >= 4 ? lines.pop() : undefined;
+    const headLine = result.exitCode === 0 && lines.length >= 3 ? lines.pop() : undefined;
+    // rev-parse has no NUL mode. Ask separately only when a path spans multiple lines.
+    const [topLevel, commonDir] =
+      lines.length > 2
+        ? [
+            yield* readLayout(worktreePath, [
+              "rev-parse",
+              "--path-format=absolute",
+              "--show-toplevel",
+            ]),
+            yield* commonDirOf(worktreePath),
+          ]
+        : lines;
     if (!topLevel || !commonDir) return null;
-    if (!(yield* samePath(topLevel, worktreePath))) return null;
+    if ((yield* canonical(topLevel)) !== (yield* canonical(worktreePath))) return null;
     const expectedCommonDir = yield* commonDirOf(expectedRepoRoot);
-    if (expectedCommonDir === null || !(yield* samePath(commonDir, expectedCommonDir))) return null;
+    if (
+      expectedCommonDir === null ||
+      (yield* canonical(commonDir)) !== (yield* canonical(expectedCommonDir))
+    )
+      return null;
     const headSha = headLine && gitObjectIdPattern.test(headLine) ? headLine : null;
     return {
       headSha,
@@ -184,21 +205,34 @@ export const makeWorktreeRecovery = Effect.gen(function* () {
     ),
   );
 
-  const worktreeLock = Effect.fn("WorkspaceGuard.worktreeLock")(function* (
-    cwd: string,
-    worktreePath: string,
-  ) {
-    const listed = yield* readGit(cwd, ["worktree", "list", "--porcelain"]);
-    if (listed.exitCode !== 0) return null;
-    for (const block of listed.stdout.split(/\r?\n\r?\n/)) {
-      const lines = block.split(/\r?\n/);
-      const entry = lines.find((line) => line.startsWith("worktree "))?.slice("worktree ".length);
-      if (entry === undefined || !(yield* samePath(entry, worktreePath))) continue;
-      const locked = lines.find((line) => line === "locked" || line.startsWith("locked "));
-      return locked === undefined ? null : { entry, reason: locked.slice("locked".length).trim() };
-    }
-    return null;
-  });
+  const inspectRegisteredWorktrees = Effect.fn("WorkspaceGuard.inspectRegisteredWorktrees")(
+    function* (cwd: string, worktreePath: string, branch: string | null) {
+      const args = ["worktree", "list", "--porcelain"];
+      const withNul = yield* readGit(cwd, [...args, "-z"]);
+      // Git before 2.36 rejects -z with a usage error.
+      const legacy = withNul.exitCode === 129 ? yield* readGit(cwd, args) : null;
+      if ((legacy ?? withNul).exitCode !== 0)
+        return { lock: null, branchCheckedOutElsewhere: false };
+      const records = legacy === null ? withNul.stdout : normalizeLegacyWorktreeList(legacy.stdout);
+      let lock: { readonly entry: string; readonly reason: string } | null = null;
+      let branchCheckedOutElsewhere = false;
+      const target = yield* canonical(worktreePath);
+      for (const block of records.split("\0\0")) {
+        const [name, ...fields] = block.split("\0");
+        if (!name?.startsWith("worktree ")) continue;
+        const locked = fields.find((field) => field === "locked" || field.startsWith("locked "));
+        const holdsBranch = branch !== null && fields.includes(`branch refs/heads/${branch}`);
+        if (!holdsBranch && locked === undefined) continue;
+        const entry = name.slice("worktree ".length);
+        if ((yield* canonical(entry)) !== target) {
+          if (holdsBranch) branchCheckedOutElsewhere = true;
+        } else if (locked !== undefined) {
+          lock = { entry, reason: locked.slice("locked".length).trim() };
+        }
+      }
+      return { lock, branchCheckedOutElsewhere };
+    },
+  );
 
   const commitOf = (cwd: string, revision: string) =>
     readGit(cwd, ["rev-parse", "--verify", "--quiet", `${revision}^{commit}`]).pipe(
@@ -376,10 +410,21 @@ export const makeWorktreeRecovery = Effect.gen(function* () {
         branch,
       });
     }
-    const lock = yield* worktreeLock(cwd, worktreePath);
+    const { lock, branchCheckedOutElsewhere } = yield* inspectRegisteredWorktrees(
+      cwd,
+      worktreePath,
+      input.detached ? null : branch,
+    );
     if (lock !== null && lock.reason !== MANAGED_WORKTREE_LOCK_REASON) {
       return yield* new WorkspaceMissingDiagnostic({
         reason: "human_locked",
+        worktreePath,
+        branch,
+      });
+    }
+    if (branchCheckedOutElsewhere) {
+      return yield* new WorkspaceMissingDiagnostic({
+        reason: "branch_in_use",
         worktreePath,
         branch,
       });
@@ -390,9 +435,19 @@ export const makeWorktreeRecovery = Effect.gen(function* () {
         ? yield* setAsideZombie(worktreePath, branch)
         : undefined;
     yield* Effect.gen(function* () {
-      // Prune skips locked entries, so a stale managed lock would block its own recreation.
-      if (lock !== null) yield* gitOrFail(cwd, ["worktree", "unlock", lock.entry]);
-      yield* gitWorkflow.pruneWorktrees({ cwd });
+      const unregister = gitWorkflow.pruneWorktrees({ cwd, path: worktreePath });
+      if (lock === null) yield* unregister;
+      else
+        yield* Effect.acquireUseRelease(
+          gitOrFail(cwd, ["worktree", "unlock", lock.entry]),
+          () => unregister,
+          (_, exit) =>
+            Exit.isSuccess(exit)
+              ? Effect.void
+              : gitOrFail(cwd, ["worktree", "lock", "--reason", lock.reason, lock.entry]).pipe(
+                  Effect.ignoreCause({ log: true }),
+                ),
+        );
       yield* recreateCheckout(input);
       if (lock === null) return;
       yield* gitOrFail(cwd, [
@@ -426,6 +481,9 @@ export const makeWorktreeRecovery = Effect.gen(function* () {
     (cause: unknown): WorktreeRecoveryError => {
       if (isWorkspaceGitTimeout(cause) || isWorkspaceMissingDiagnostic(cause)) return cause;
       if (isWorktreeRecreateNoBaseError(cause)) return cause;
+      if (isWorkspaceBranchCheckedOut(cause)) {
+        return new WorkspaceMissingDiagnostic({ reason: "branch_in_use", worktreePath, branch });
+      }
       return new WorktreeRecreateError({ worktreePath, branch, cause });
     };
 

@@ -14,7 +14,6 @@ import {
   squashAtomCommandFailure,
   type AtomCommandResult,
 } from "@t3tools/client-runtime/state/runtime";
-import { useState } from "react";
 import { newMessageId } from "~/lib/utils";
 import type { ComposerHandleRef } from "../../composerHandleContext";
 import { threadEnvironment } from "../../state/threads";
@@ -82,10 +81,6 @@ export function useComposerResume(input: ComposerResumeInput) {
   const resumeThreadQueue = useOrchestrationCommand(threadEnvironment.resumeThreadQueue, {
     reportFailure: false,
   });
-  const [resumingThreadKeys, setResumingThreadKeys] = useState<ReadonlySet<string>>(
-    () => new Set(),
-  );
-  const isResuming = resumingThreadKeys.has(routeThreadKey);
   const { sendInFlight: sendInFlightRef } = draftSendState(routeThreadKey);
 
   /** `modelSelection` replaces the composer's, for a switch the composer has not rendered yet. */
@@ -94,7 +89,6 @@ export function useComposerResume(input: ComposerResumeInput) {
       !activeThread ||
       !canResume ||
       isSendBusy ||
-      isResuming ||
       isRevertingCheckpoint ||
       threadDetailLoading ||
       activeEnvironmentUnavailable ||
@@ -104,7 +98,6 @@ export function useComposerResume(input: ComposerResumeInput) {
     }
     const threadId = activeThread.id;
     sendInFlightRef.current = true;
-    setResumingThreadKeys((current) => new Set(current).add(routeThreadKey));
     setThreadError(threadId, null);
     // Commands settle into a result, so this always runs.
     const resume = async () => {
@@ -161,14 +154,9 @@ export function useComposerResume(input: ComposerResumeInput) {
       if (currentRouteThreadKeyRef.current === routeThreadKey) scrollToEnd();
     }
     sendInFlightRef.current = false;
-    setResumingThreadKeys((current) => {
-      const next = new Set(current);
-      next.delete(routeThreadKey);
-      return next;
-    });
   };
 
   const onResume = () => resumeOn();
 
-  return { onResume, resumeOn, isResuming };
+  return { onResume, resumeOn };
 }

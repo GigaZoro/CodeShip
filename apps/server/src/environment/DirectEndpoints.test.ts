@@ -365,7 +365,11 @@ const layerServeProbe = (status: number) =>
     HttpClient.make((request) => Effect.succeed(serveProbeResponse(request, status))),
   );
 
-const layerServeConfig = ({ host = "127.0.0.1", tailscaleServeEnabled = true } = {}) =>
+const layerServeConfig = ({
+  host = "127.0.0.1",
+  tailscaleServeEnabled = true,
+  tailscaleServePort = 443,
+} = {}) =>
   Layer.effect(
     ServerConfig.ServerConfig,
     Effect.map(ServerConfig.ServerConfig, (config) => ({
@@ -373,7 +377,7 @@ const layerServeConfig = ({ host = "127.0.0.1", tailscaleServeEnabled = true } =
       host,
       port: 3773,
       tailscaleServeEnabled,
-      tailscaleServePort: 443,
+      tailscaleServePort,
     })),
   ).pipe(
     Layer.provide(ServerConfig.layerTest(process.cwd(), { prefix: "t3-direct-" })),
@@ -390,6 +394,7 @@ const makeEndpoints = (
   options: {
     readonly host?: string;
     readonly tailscaleServeEnabled?: boolean;
+    readonly tailscaleServePort?: number;
     readonly status?: typeof TAILSCALE_STATUS;
     readonly probeStatus?: number;
   } = {},
@@ -460,6 +465,31 @@ describe("DirectEndpoints Tailscale", () => {
       expect(yield* service.resolve()).toEqual(endpoints);
       expect(yield* service.resolveAvailable()).toEqual(endpoints);
     }),
+  );
+
+  effectIt.effect(
+    "omits plain HTTP tailnet IP endpoints when verified Serve uses the server's own port",
+    () =>
+      Effect.gen(function* () {
+        const tailnet = yield* makeEndpoints({
+          host: "0.0.0.0",
+          tailscaleServePort: 3773,
+          probeStatus: 200,
+        });
+        const endpoints = [{ kind: "tailnet", httpBaseUrl: "https://bb-1.tail1234.ts.net:3773/" }];
+        expect(yield* tailnet.resolve()).toEqual(endpoints);
+        expect(yield* tailnet.resolveAvailable()).toEqual(endpoints);
+
+        const lan = yield* makeEndpoints({
+          host: "192.168.1.10",
+          tailscaleServePort: 3773,
+          probeStatus: 200,
+        });
+        expect(yield* lan.resolve()).toEqual([
+          { kind: "lan", httpBaseUrl: "http://192.168.1.10:3773/" },
+          { kind: "tailnet", httpBaseUrl: "https://bb-1.tail1234.ts.net:3773/" },
+        ]);
+      }),
   );
 
   effectIt.effect(

@@ -495,9 +495,14 @@ const linkTarget = (card: Pick<LinkRequestItem, "url" | "environmentId">) =>
 /** One clause on whether the machine now reaches this one too, when the user asked for that. */
 const backNotice = (label: string, back: PeerLinkBackOutcome | undefined) => {
   if (back === undefined) return "";
-  return back.status === "linked"
-    ? ` ${label} was also linked back to this machine with ${back.access} access.`
-    : ` ${label} could not be linked back to this machine.`;
+  switch (back.status) {
+    case "linked":
+      return ` ${label} was also linked back to this machine with ${back.access} access.`;
+    case "unconfirmed":
+      return ` Whether ${label} was also linked back to this machine is unknown: its answer was lost.`;
+    case "not_linked":
+      return ` ${label} could not be linked back to this machine.`;
+  }
 };
 
 /**

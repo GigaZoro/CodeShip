@@ -2,10 +2,7 @@ const assert = require("node:assert/strict");
 const { test } = require("node:test");
 const fs = require("node:fs");
 const path = require("node:path");
-const {
-  land,
-  testing: { release, tryAcquire },
-} = require("./landing-turn.cjs");
+const { land, release, tryAcquire } = require("./landing-turn.api.testkit.cjs");
 const { ELSEWHERE } = require("./landing-turn.env.testkit.cjs");
 const { setup } = require("./landing-turn.repo.testkit.cjs");
 

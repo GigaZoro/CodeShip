@@ -187,7 +187,7 @@ export function projectTurnItemForWire(item: OrchestrationV2TurnItem): Orchestra
       };
     }
     case "file_change": {
-      const { diffStr, oldStr: _old, newStr: _new, ...projected } = item;
+      const { diffStr, oldStr: _old, newStr: _new, editInputHash: _hash, ...projected } = item;
       if (item.status === "failed" && diffStr?.trim()) {
         return { ...projected, diffStr: truncateDetail(diffStr) };
       }

@@ -1,6 +1,10 @@
-import type { ProjectId, ThreadId } from "@t3tools/contracts/baseSchemas";
+import type { ProjectId, RunId, ThreadId } from "@t3tools/contracts/baseSchemas";
 import { DEFAULT_MODEL_BY_PROVIDER, type ServerProviderFunding } from "@t3tools/contracts/model";
-import type { AutoRouteExclusion, ModelSelection } from "@t3tools/contracts/modelSelection";
+import type {
+  AutoRouteExclusion,
+  AutoRoutingConstraints,
+  ModelSelection,
+} from "@t3tools/contracts/modelSelection";
 import type { OrchestrationV2Run } from "@t3tools/contracts/orchestrationV2";
 import { isProviderAvailable } from "@t3tools/contracts/provider";
 import type { RuntimeMode } from "@t3tools/contracts/providerPolicy";
@@ -50,9 +54,11 @@ import {
 import {
   canAccountRun,
   isAccountReady,
+  isMetaOrchestratorModel,
   orderProviderInstancesForFailover,
   quotaAwareAutoProfiles,
   quotaAwareAutoModelTier,
+  quotaAwareAutoTierDistance,
   resolveFallbackProviderDriver,
   resolveQuotaAwareAutoProfiles,
   supportsAccountFailover,
@@ -61,19 +67,21 @@ import {
   AUTH_REFRESH_FAILURE_COOLDOWN_MS,
   codexCreditStanding,
   compareAccountsByHeadroom,
-  accountUsageTier,
+  hasIncludedUsage,
+  hasUnresolvedPlanRefusal,
   compareAccountUsagePriority,
+  apiCreditExpiresAt,
+  hasCurrentApiCreditConfirmation,
   hasUsableApiCredit,
   isPayPerUseAccount,
   exhaustedUsageWindow,
-  hasLiveUsageWindows,
+  accountReadiness,
+  compareAccountReadiness,
   isCodexCloudAccount,
+  isMeteredAntigravity,
   isSubscriptionAccount,
   meterReadingShowsRoom,
-  accountHeadroomPercent,
-  nextWeeklyResetMs,
   planCapacityExpiresBeforeApiCredit,
-  softDrainingUsageWindow,
   refusalScopeCoversModel,
   usageHoldMs,
   usageObservationFresh,
@@ -81,6 +89,7 @@ import {
   usageWindowAppliesToModel,
   usageWindowScope,
 } from "@t3tools/shared/usageLimits";
+import * as Cause from "effect/Cause";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
@@ -91,9 +100,9 @@ import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
 import * as Stream from "effect/Stream";
 
+import { autoProbeFailureReason } from "../provider/autoProbe.ts";
 import * as ProviderMcp from "../provider/ProviderMcp.ts";
 import * as ProviderRegistry from "../provider/ProviderRegistry.ts";
-import * as ApiCreditRecovery from "../provider/ApiCreditRecovery.ts";
 import { forkParked } from "../serverActivation.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import * as PrepaidCreditSpend from "./PrepaidCreditSpend.ts";
@@ -109,6 +118,7 @@ export interface AccountRoutingContext {
     | "fallbackModelSelection"
   >;
   readonly providers: ReadonlyArray<ServerProvider>;
+  readonly activeRuns?: ReadonlyMap<ProviderInstanceId, number>;
   /** Accounts with an uncleared usage refusal, including unknown resets. */
   readonly recordedLimits: ReadonlyMap<
     ProviderInstanceId,
@@ -203,13 +213,23 @@ export function recordedUsageLimitEnd(
     : { end: refusedAt + usageHoldMs(provider.usageLimits), estimated: true };
 }
 
-/** Whether a refusal still holds: one scoped to a quota meter ends once a later reading shows room. */
-export const refusalHolds = (
+/** Only a later reading of the same funding source can release a refusal. */
+export function refusalHolds(
   provider: ServerProvider,
   refusal: ProjectionStore.RecordedUsageLimit,
-) =>
-  refusal.modelScope === undefined ||
-  !meterReadingShowsRoom(provider, refusal.modelScope, refusal.refusedAt);
+) {
+  if (refusal.apiCredit) {
+    const credit = provider.payPerUse;
+    return (
+      credit?.balanceState !== "available" ||
+      !(Date.parse(credit.checkedAt) > Date.parse(refusal.refusedAt))
+    );
+  }
+  return (
+    refusal.modelScope === undefined ||
+    !meterReadingShowsRoom(provider, refusal.modelScope, refusal.refusedAt)
+  );
+}
 
 /** Future ends of the refusals that hold `model`; a null model counts only account-wide ones. */
 export function refusalEnds(
@@ -281,12 +301,10 @@ function usedUpWindowEnd(provider: ServerProvider, input: LimitInput, model: str
 
 /**
  * `usedUpWindowEnd`, or null while the account can run on prepaid credits the user allowed and
- * has left, on included Claude API credits, or on Claude extra usage.
+ * has left, or on included Claude API credits. Paid Claude extra usage is not plan room.
  */
 function windowLimitEnd(provider: ServerProvider, input: LimitInput, model: string | null) {
-  return runsOnCredits(provider, input, model) ||
-    hasUsableApiCredit(provider, input.nowMs) ||
-    (provider.driver === "claudeAgent" && accountUsageTier(provider, input.nowMs, model) === 2)
+  return runsOnCredits(provider, input, model) || hasUsableApiCredit(provider, input.nowMs)
     ? null
     : usedUpWindowEnd(provider, input, model);
 }
@@ -361,7 +379,7 @@ function accountLimitDetail(
 ): LimitEnd | null {
   const refreshCooldown = authRefreshCooldownDetail(provider, input);
   if (isPayPerUseAccount(provider)) {
-    if (accountUsageTier(provider, input.nowMs, model) !== null) return refreshCooldown;
+    if (hasUsableApiCredit(provider, input.nowMs)) return refreshCooldown;
     const cycleEnd = Date.parse(provider.payPerUse?.cycleEnd ?? "");
     const payEnd: LimitEnd = {
       end: cycleEnd > input.nowMs ? cycleEnd : Infinity,
@@ -411,25 +429,12 @@ function usageLimitDetail(
       ? null
       : apiEnds.reduce((last, end) => (end.end > last.end ? end : last));
   }
-  if (planEnds.length === 0) {
-    if (provider.driver === "claudeAgent") {
-      if (accountUsageTier(provider, input.nowMs, canonical) === null)
-        return { end: Infinity, estimated: false };
-    } else if (
-      provider.usageLimits?.usageAllowed === false &&
-      !runsOnCredits(provider, input, canonical) &&
-      !provider.usageLimits.windows.some((window) => {
-        const scope = usageWindowScope(provider.driver, window);
-        return (
-          scope !== "spending-cap" &&
-          scope !== "unknown" &&
-          usageWindowAppliesToModel(provider, window, canonical)
-        );
-      })
-    ) {
-      return { end: Infinity, estimated: false };
-    }
-  }
+  if (
+    planEnds.length === 0 &&
+    hasUnresolvedPlanRefusal(provider, canonical) &&
+    !runsOnCredits(provider, input, canonical)
+  )
+    return { end: Infinity, estimated: false };
   return planEnds.length === 0
     ? null
     : planEnds.reduce((last, end) => (end.end > last.end ? end : last));
@@ -491,6 +496,10 @@ function apiCreditCheckableHold(
     credit.configurationError !== undefined ||
     credit.balanceState !== "exhausted" ||
     credit.grantStopped === true ||
+    credit.chargeStopped === true ||
+    !hasCurrentApiCreditConfirmation(credit, nowMs) ||
+    credit.unpricedUsage ||
+    (credit.stopKind !== undefined && credit.stopKind !== "provider_refused") ||
     !(credit.grantUsd > 0)
   )
     return false;
@@ -502,7 +511,7 @@ function apiCreditCheckableHold(
     (isPayPerUseAccount(provider) && linkedPlan.instanceId === provider.instanceId)
   )
     return false;
-  const cycleEndMs = Date.parse(credit.cycleEnd);
+  const cycleEndMs = Date.parse(apiCreditExpiresAt(credit));
   return (
     cycleEndMs > nowMs &&
     !planCapacityExpiresBeforeApiCredit(providers, provider.driver, cycleEndMs, nowMs)
@@ -514,6 +523,9 @@ function accountUsageHold(
   providers: ReadonlyArray<ServerProvider>,
   input: LimitInput,
 ): ProviderUsageHold | null {
+  // A charge remains actionable even after the meter has disabled this account.
+  if (provider.payPerUse?.chargeStopped)
+    return { instanceId: provider.instanceId, chargeStopped: true };
   if (
     !provider.enabled ||
     !isProviderAvailable(provider) ||
@@ -569,7 +581,7 @@ function accountUsageHold(
         ...(appCap ? { appCap: true as const } : {}),
       };
     }
-    if (accountUsageTier(provider, input.nowMs, null) !== null) return null;
+    if (hasIncludedUsage(provider, input.nowMs, null)) return null;
   }
   return apiCreditCheckableHold(providers, provider, input.nowMs)
     ? { instanceId: provider.instanceId, apiCredit: true }
@@ -577,7 +589,7 @@ function accountUsageHold(
 }
 
 /**
- * Accounts that `retryAccount` can actually act on, or that ChatGPT's app cap stopped with no
+ * Billing warnings, accounts a retry or explicit credit check can release, or ChatGPT app caps with no
  * turn run since. Disabled/unavailable/signed-out accounts and used-up plan windows with no
  * checkable API-credit hold are omitted.
  */
@@ -618,14 +630,22 @@ type ModelAdmissionInput = Pick<AccountRoutingContext, "settings"> & {
   readonly model: string;
   readonly background?: boolean | undefined;
   readonly scheduled?: boolean | undefined;
+  /** A model Auto proposed, which never runs as one Auto never picks, such as an orchestrator. */
+  readonly automatic?: boolean | undefined;
 };
 
 function runnableModel(provider: ServerProvider, input: ModelAdmissionInput): string | null {
-  return canAccountRun(provider, input.settings, input.projectId, {
-    background: isBackgroundContext(input),
-  })
-    ? resolveSelectableModel(provider.driver, input.model, provider.models)
-    : null;
+  if (
+    !canAccountRun(provider, input.settings, input.projectId, {
+      background: isBackgroundContext(input),
+    })
+  )
+    return null;
+  const model = resolveSelectableModel(provider.driver, input.model, provider.models);
+  if (model === null || input.automatic !== true) return model;
+  // Another account's slug can be this account's name for an orchestrator.
+  const entry = provider.models.find((candidate) => candidate.slug === model) ?? { slug: model };
+  return isMetaOrchestratorModel(entry) ? null : model;
 }
 
 /** The model this subscription account would run for `model`, usage limits aside, or null when it cannot. */
@@ -642,6 +662,7 @@ export function autoFundingEvidence(
   model: string | null,
   context: Pick<AccountRoutingContext, "workspaceFunding" | "workspaceFundingByModel">,
 ): { funding: ServerProviderFunding | undefined; source: AutoRouteExclusion["fundingSource"] } {
+  if (isMeteredAntigravity(provider)) return { funding: "metered", source: "snapshot" };
   const modelFunding = provider.models.find((entry) => entry.slug === model)?.funding;
   if (provider.auth.fundingScope === "workspace") {
     if (modelFunding === "metered" || modelFunding === "unknown")
@@ -748,14 +769,14 @@ export function recoveryRoomAt(
   return accountLimitEnd(provider, input, model) ?? input.nowMs;
 }
 
-interface AccountSearch extends AccountRoutingContext {
+interface AccountSearch extends AccountRoutingContext, Pick<ModelAdmissionInput, "automatic"> {
   readonly driver: ProviderDriverKind;
   readonly projectId: ProjectId;
   readonly model: string;
   /** Order each health tier by soonest weekly reset on `model` first, then headroom and saved order. */
   readonly preferEarliestReset?: boolean;
-  /** Automatic picks require a payer declaration. Explicit account routing retains its policy. */
-  readonly funding?: "verified";
+  /** Auto requires verified funding. Pinned recovery also respects model and workspace restrictions. */
+  readonly funding?: "verified" | "recovery";
   readonly background?: boolean | undefined;
 }
 
@@ -800,11 +821,6 @@ export type AccountEligibility =
   | "funding_unverified"
   | "usage_limited";
 
-/**
- * Accounts of `driver` that can run `model` now: plan usage before prepaid credits, signed-in MCP
- * before pending sign-in, then healthy with live usage, unread, and soft-draining. Within each
- * tier: headroom (or earliest weekly reset with `preferEarliestReset`), weekly reset, saved order.
- */
 /**
  * Whether T3 can tell an account's room for `model`: either the driver reports usage resets and
  * rejected logins directly, or this account already carries live usage windows or active usage
@@ -879,13 +895,12 @@ const SCHEDULED_MIN_RESET_HOURS = 6;
 const SCHEDULED_UNKNOWN_RESET_HOURS = 168;
 
 /** Allowance left per hour until it is lost: spends the plan that would otherwise expire unused. */
-function scheduledAccountScore(provider: ServerProvider, nowMs: number, model: string): number {
-  const reset = nextWeeklyResetMs(provider, nowMs, model);
+function scheduledAccountScore(room: number, reset: number | null, nowMs: number): number {
   const hours = reset === null ? SCHEDULED_UNKNOWN_RESET_HOURS : (reset - nowMs) / 3_600_000;
-  return (
-    accountHeadroomPercent(provider, nowMs, model) / Math.max(hours, SCHEDULED_MIN_RESET_HOURS)
-  );
+  return room / Math.max(hours, SCHEDULED_MIN_RESET_HOURS);
 }
+
+/** Eligible accounts by funding, tool access and health, then final-day allowance and headroom. */
 export function accountsWithRoom(
   input: AccountSearch & McpSignIns,
   observe?: ObserveAccount,
@@ -904,22 +919,24 @@ export function accountsWithRoom(
     const admission = accountSearchEligibility(provider, input);
     observe?.(provider.instanceId, admission.kind);
     if (admission.kind !== "eligible") return [];
-    const softDraining =
-      softDrainingUsageWindow(provider, input.nowMs, admission.model) !== undefined;
+    const readiness = accountReadiness(
+      provider,
+      input.nowMs,
+      admission.model,
+      admission.onCredits,
+      input.activeRuns?.get(provider.instanceId),
+    );
     return [
       {
         provider,
         instanceId: provider.instanceId,
         model: admission.model,
         onCredits: admission.onCredits,
-        healthTier: softDraining
-          ? 2
-          : hasLiveUsageWindows(provider, input.nowMs, admission.model)
-            ? 0
-            : 1,
-        score: input.preferEarliestReset
-          ? scheduledAccountScore(provider, input.nowMs, admission.model)
-          : 0,
+        ...readiness,
+        score:
+          input.preferEarliestReset && readiness.room !== null
+            ? scheduledAccountScore(readiness.room, readiness.reset, input.nowMs)
+            : 0,
       },
     ];
   });
@@ -935,10 +952,10 @@ export function accountsWithRoom(
         : 0;
       if (billing !== 0) return billing;
       if (needsSignIn(a) !== needsSignIn(b)) return Number(needsSignIn(a)) - Number(needsSignIn(b));
-      // Keep known-healthy > unread > soft-draining ahead of preferEarliestReset so scheduled runs avoid soft-draining accounts.
-      if (a.healthTier !== b.healthTier) return a.healthTier - b.healthTier;
+      const readiness = compareAccountReadiness(a, b);
+      if (readiness) return readiness;
       if (input.preferEarliestReset && a.score !== b.score) return b.score - a.score;
-      return compareAccountsByHeadroom(a, b, input.nowMs);
+      return compareAccountsByHeadroom(a, b);
     })
     .map(({ instanceId, model, onCredits }) => ({ instanceId, model, onCredits }));
 }
@@ -950,6 +967,12 @@ function accountSearchEligibility(provider: ServerProvider, input: AccountSearch
     return { kind: "unsupported_driver" } as const;
   const model = usableModel(provider, input);
   if (model === null) return { kind: "account_unavailable" } as const;
+  if (input.funding === "recovery") {
+    const evidence = autoFundingEvidence(provider, model, input);
+    if (evidence.source !== "none" && evidence.funding !== "included") {
+      return { kind: evidence.funding === "metered" ? "metered" : "funding_unverified" } as const;
+    }
+  }
   const limitedUntilMs = accountLimitEnd(provider, input, model);
   return {
     kind: limitedUntilMs === null ? "eligible" : "usage_limited",
@@ -985,34 +1008,57 @@ export function nextAccountRoomAt(
 
 /**
  * The models a cross-provider failover tries on `driver`: its built-in Auto profiles ranked across
- * its accounts in the saved order, else the provider's default model.
+ * its accounts in the saved order, else what each account runs for the provider's default model,
+ * never an orchestrator. A task that asked for a tier or a floor also tries the catalog's other
+ * models, nearest tier first and none below the floor.
  */
 function driverFailoverModels(
   settings: AccountRoutingContext["settings"],
   providers: ReadonlyArray<ServerProvider>,
   driver: ProviderDriverKind,
-): ReadonlyArray<Pick<ModelSelection, "model" | "options">> {
+  constraints: AutoRoutingConstraints | undefined,
+): ReadonlyArray<Pick<ModelSelection, "model" | "options"> & { readonly tierDistance: number }> {
+  const tiered = constraints?.capabilityTier !== undefined || constraints?.minTier !== undefined;
   const profileLists = orderProviderInstancesForFailover(
     settings.providerInstanceFailoverOrder,
     providers.filter((provider) => provider.driver === driver),
-  ).map((account) => quotaAwareAutoProfiles(account));
-  const maxRank = Math.max(0, ...profileLists.map((profiles) => profiles.length));
-  const candidates: Array<Pick<ModelSelection, "model" | "options">> = [];
+  ).map((account) => ({
+    account,
+    profiles: tiered
+      ? resolveQuotaAwareAutoProfiles(account, () => true, [], true).map((choice) => () => choice)
+      : quotaAwareAutoProfiles(account),
+  }));
+  const maxRank = Math.max(0, ...profileLists.map(({ profiles }) => profiles.length));
+  const candidates: Array<ReturnType<typeof driverFailoverModels>[number]> = [];
   const seen = new Set<string>();
   for (let rank = 0; rank < maxRank; rank += 1) {
-    for (const profiles of profileLists) {
+    for (const { account, profiles } of profileLists) {
       const choice = profiles[rank]?.() ?? null;
       if (choice === null || seen.has(choice.model)) continue;
       seen.add(choice.model);
+      const model = account.models.find((entry) => entry.slug === choice.model);
+      const tierDistance = quotaAwareAutoTierDistance(model ?? { slug: choice.model }, constraints);
+      if (tierDistance === null) continue;
       candidates.push({
         model: choice.model,
         ...(choice.options?.length ? { options: choice.options } : {}),
+        tierDistance,
       });
     }
   }
-  if (candidates.length > 0) return candidates;
+  if (candidates.length > 0) return candidates.sort((a, b) => a.tierDistance - b.tierDistance);
   const fallback = DEFAULT_MODEL_BY_PROVIDER[driver];
-  return fallback === undefined ? [] : [{ model: fallback }];
+  if (fallback === undefined) return [];
+  // The default can be an alias (`antigravity-default`): rank the model each account runs for it.
+  for (const { account } of profileLists) {
+    const slug = resolveSelectableModel(driver, fallback, account.models);
+    const model = account.models.find((entry) => entry.slug === slug);
+    if (model === undefined || seen.has(model.slug) || isMetaOrchestratorModel(model)) continue;
+    seen.add(model.slug);
+    const tierDistance = quotaAwareAutoTierDistance(model, constraints);
+    if (tierDistance !== null) candidates.push({ model: model.slug, tierDistance });
+  }
+  return candidates.sort((a, b) => a.tierDistance - b.tierDistance);
 }
 
 export interface AccountRouteInput extends AccountRoutingContext, McpSignIns {
@@ -1067,8 +1113,7 @@ export function routeAccount(input: AccountRouteInput): ModelSelection {
         const keep = { instanceId: current.instanceId, model };
         // Moving a thread with saved thinking starts it fresh, so plan room outweighs rank.
         const pinned =
-          input.currentHoldsThinking === true &&
-          accountUsageTier(current, input.nowMs, model) === 0;
+          input.currentHoldsThinking === true && hasIncludedUsage(current, input.nowMs, model);
         if (pinned) return keep;
         // Plan usage comes first, then no sign-in, so the top one is the move or there is none.
         const top = withRoom[0];
@@ -1137,9 +1182,12 @@ interface LaunchInput {
     readonly runtimeMode: RuntimeMode;
     readonly sameDriverOnly: boolean;
     readonly auto: boolean;
+    readonly runId: RunId;
   };
   readonly selection: ModelSelection;
   readonly projectId: ProjectId;
+  /** What the task asked Auto for; a move to another model keeps it. */
+  readonly routingConstraints?: AutoRoutingConstraints | undefined;
   readonly scheduled?: boolean | undefined;
   readonly background?: boolean | undefined;
   readonly fallbackModelSelections?: ReadonlyArray<ModelSelection>;
@@ -1330,7 +1378,9 @@ function crossProviderSearches(
   const searches = (input.fallbackModelSelections ?? []).flatMap((selection) => {
     const named = eligible.find((provider) => provider.instanceId === selection.instanceId);
     if (named !== undefined) {
-      return [{ selection, driver: named.driver, preferNamed: true }];
+      return [
+        { selection, driver: named.driver, preferNamed: true, automatic: false, tierDistance: 0 },
+      ];
     }
     const driver = resolveFallbackProviderDriver({
       instanceId: selection.instanceId,
@@ -1349,25 +1399,35 @@ function crossProviderSearches(
             selection: { ...selection, instanceId: fallbackAccount.instanceId },
             driver,
             preferNamed: false,
+            automatic: false,
+            tierDistance: 0,
           },
         ];
   });
   const drivers = new Set<ProviderDriverKind>();
+  const autoSearches: typeof searches = [];
   for (const provider of orderProviderInstancesForFailover(
     input.settings.providerInstanceFailoverOrder,
     eligible,
   )) {
     if (!providerKnowsModelRoom(provider, input) || drivers.has(provider.driver)) continue;
     drivers.add(provider.driver);
-    for (const model of driverFailoverModels(input.settings, eligible, provider.driver)) {
-      searches.push({
+    for (const { tierDistance, ...model } of driverFailoverModels(
+      input.settings,
+      eligible,
+      provider.driver,
+      input.routingConstraints,
+    )) {
+      autoSearches.push({
         selection: { instanceId: provider.instanceId, ...model },
         driver: provider.driver,
         preferNamed: false,
+        automatic: true,
+        tierDistance,
       });
     }
   }
-  return searches;
+  return [...searches, ...autoSearches.sort((a, b) => a.tierDistance - b.tierDistance)];
 }
 
 /**
@@ -1384,23 +1444,25 @@ function crossProviderRoutes(
   readonly selection: ModelSelection;
   readonly driver: ProviderDriverKind;
   readonly onCredits: boolean;
+  readonly tierDistance: number;
 }> {
   const searches = alternateLaunches(input, primaryDriver, options).map(
-    ({ selection, driver, preferNamed }) => ({
+    ({ selection, driver, ...search }) => ({
+      ...search,
       selection,
       driver,
-      preferNamed,
       accounts: accountsWithRoom({
         ...input,
         background: true,
         driver,
         model: selection.model,
+        automatic: search.automatic,
         preferEarliestReset: input.scheduled === true,
       }),
     }),
   );
   return [false, true].flatMap((onCredits) =>
-    searches.flatMap(({ selection, driver, preferNamed, accounts }) => {
+    searches.flatMap(({ selection, driver, preferNamed, tierDistance, accounts }) => {
       const tier = accounts.filter((account) => account.onCredits === onCredits);
       const named = preferNamed
         ? tier.find(
@@ -1432,6 +1494,7 @@ function crossProviderRoutes(
           selection: routedSelection,
           driver,
           onCredits,
+          tierDistance,
         },
       ];
     }),
@@ -1477,29 +1540,9 @@ function routeQueuedLaunch(
   if (!queue.threadLimited && end === null) return { selection, failover: null };
   const blocked = { selection, failover: null, queueBlocked: true } as const;
   if (end !== null && end <= input.nowMs + MIN_FAILOVER_WAIT_MS) return blocked;
-  // A refusal on this thread can precede the account-wide projection. Never select it again.
-  const candidates = {
-    ...input,
-    background: true,
-    providers: input.providers.filter((provider) =>
-      supportsRuntimeMode(provider, queue.runtimeMode),
-    ),
-  };
-  const other = accountsWithRoom({
-    ...candidates,
-    driver: current.driver,
-    model: selection.model,
-    preferEarliestReset: input.scheduled === true,
-  }).find((account) => account.instanceId !== current.instanceId);
-  const target = autoLimitFailoverTarget(
-    { ...candidates, runtimeMode: queue.runtimeMode },
-    other,
-    queue,
-  );
+  const target = autoLimitFailoverTarget({ ...input, queue, runtimeMode: queue.runtimeMode });
   if (!target || target.instanceId === current.instanceId) return blocked;
-  const destination = candidates.providers.find(
-    (provider) => provider.instanceId === target.instanceId,
-  );
+  const destination = input.providers.find((provider) => provider.instanceId === target.instanceId);
   return {
     selection: pinnedModelSelection(target),
     failover:
@@ -1557,115 +1600,103 @@ function supportsRuntimeMode(
   );
 }
 
+function selectionForAccount(
+  providers: ReadonlyArray<ServerProvider>,
+  account: Pick<ModelSelection, "instanceId" | "model">,
+  options: ModelSelection["options"],
+): ModelSelection {
+  const descriptors = providers
+    .find((provider) => provider.instanceId === account.instanceId)
+    ?.models.find((model) => model.slug === account.model)?.capabilities?.optionDescriptors;
+  return withModelSelectionOptions(
+    { instanceId: account.instanceId, model: account.model },
+    acceptedOptionSelections(descriptors, options),
+  );
+}
+
 /**
  * Failover target for a started Auto thread whose current account/model hit a usage limit.
- * Prefers subscription plan allowance (same-provider account, same-provider Auto model, then
- * another provider's Auto model) over prepaid credits, and never selects a pay-per-use account.
+ * Prefers subscription plan allowance (same-provider account, then the Auto model nearest the
+ * task's tier, its own provider's first when equally near) over prepaid credits, and never selects
+ * a pay-per-use account.
  */
 export function autoLimitFailoverTarget(
-  input: AccountRoutingContext &
-    McpSignIns & {
-      readonly projectId: ProjectId;
-      readonly selection: ModelSelection;
+  context: AccountRoutingContext &
+    McpSignIns &
+    LaunchInput & {
       readonly runtimeMode?: RuntimeMode | undefined;
-      readonly fallbackModelSelections?: ReadonlyArray<ModelSelection>;
     },
-  sameProvider:
-    | {
-        readonly instanceId: ProviderInstanceId;
-        readonly model: string;
-        readonly onCredits: boolean;
-      }
-    | undefined,
-  queue?: LaunchInput["queue"],
+  observe?: ObserveAccount,
 ): ModelSelection | undefined {
-  if (sameProvider !== undefined && !sameProvider.onCredits) {
-    return {
-      ...input.selection,
-      instanceId: sameProvider.instanceId,
-      model: sameProvider.model,
-      quotaAwareAuto: true,
-    };
-  }
-  const current = input.providers.find(
-    (provider) => provider.instanceId === input.selection.instanceId,
+  const current = context.providers.find(
+    (provider) => provider.instanceId === context.selection.instanceId,
   );
-  let sameProviderAlternateCredit: ModelSelection | undefined;
-  if (current !== undefined && (queue === undefined || queue.auto)) {
-    const currentCanonical = canonicalModel(current, input.selection.model);
-    for (const candidate of driverFailoverModels(input.settings, input.providers, current.driver)) {
-      if (canonicalModel(current, candidate.model) === currentCanonical) continue;
-      const accounts = accountsWithRoom({
-        ...input,
-        background: true,
-        driver: current.driver,
-        model: candidate.model,
-      }).filter(
-        (account) =>
-          (!queue || account.instanceId !== current.instanceId) &&
-          supportsRuntimeMode(
-            input.providers.find((provider) => provider.instanceId === account.instanceId),
-            input.runtimeMode,
-          ),
-      );
-      const plan = accounts.find((account) => !account.onCredits);
-      if (plan !== undefined) {
-        const provider = input.providers.find((entry) => entry.instanceId === plan.instanceId);
-        const descriptors = provider?.models.find((entry) => entry.slug === plan.model)
-          ?.capabilities?.optionDescriptors;
-        const base = withModelSelectionOptions(
-          { instanceId: plan.instanceId, model: plan.model },
-          acceptedOptionSelections(descriptors, candidate.options),
-        );
-        return { ...base, quotaAwareAuto: true };
-      }
-      if (sameProviderAlternateCredit === undefined && accounts[0] !== undefined) {
-        const provider = input.providers.find(
-          (entry) => entry.instanceId === accounts[0]!.instanceId,
-        );
-        const descriptors = provider?.models.find((entry) => entry.slug === accounts[0]!.model)
-          ?.capabilities?.optionDescriptors;
-        const base = withModelSelectionOptions(
-          { instanceId: accounts[0]!.instanceId, model: accounts[0]!.model },
-          acceptedOptionSelections(descriptors, candidate.options),
-        );
-        sameProviderAlternateCredit = { ...base, quotaAwareAuto: true };
-      }
-    }
-  }
-  const cross =
-    current === undefined || queue?.sameDriverOnly
+  if (!current) return undefined;
+  // Restrict the search before ranking. A sibling that cannot resume the turn must not
+  // hide a verified one, including when the next choice belongs to another driver.
+  const input = {
+    ...context,
+    background: true,
+    funding: "verified" as const,
+    preferEarliestReset: context.scheduled === true,
+    providers: context.providers.filter(
+      (provider) =>
+        pendingSignIns(context, provider.instanceId).length === 0 &&
+        supportsRuntimeMode(provider, context.runtimeMode),
+    ),
+  };
+  const original = canonicalModel(current, input.selection.model);
+  const alternatives =
+    input.queue && !input.queue.auto
       ? []
-      : crossProviderRoutes(
-          {
-            ...input,
-            selection: pinnedModelSelection(input.selection),
-            background: true,
-          },
+      : driverFailoverModels(
+          input.settings,
+          input.providers,
           current.driver,
-          { allowWhenFailoverOff: true },
-        ).filter((route) =>
-          supportsRuntimeMode(
-            input.providers.find((provider) => provider.instanceId === route.selection.instanceId),
-            input.runtimeMode,
-          ),
-        );
-  const crossPlan = cross.find((route) => !route.onCredits);
-  if (crossPlan !== undefined) {
-    return { ...crossPlan.selection, quotaAwareAuto: true };
-  }
-  if (sameProvider !== undefined) {
-    return {
-      ...input.selection,
-      instanceId: sameProvider.instanceId,
-      model: sameProvider.model,
-      quotaAwareAuto: true,
+          input.routingConstraints,
+        ).filter((profile) => canonicalModel(current, profile.model) !== original);
+  let plan: { readonly selection: ModelSelection; readonly tierDistance: number } | undefined;
+  let credit: ModelSelection | undefined;
+  for (const profile of [input.selection, ...alternatives]) {
+    const sameModel = !("tierDistance" in profile);
+    const accounts = accountsWithRoom(
+      {
+        ...input,
+        driver: current.driver,
+        model: profile.model,
+        automatic: input.queue?.auto !== false,
+      },
+      sameModel ? observe : undefined,
+    );
+    // A queue refusal can precede its account projection. Never retry it on that account.
+    const target = accounts.find(
+      (account) => (!sameModel && !input.queue) || account.instanceId !== current.instanceId,
+    );
+    if (!target) continue;
+    const selection = {
+      ...selectionForAccount(input.providers, target, profile.options),
+      quotaAwareAuto: true as const,
     };
+    if (target.onCredits) {
+      credit ??= selection;
+      continue;
+    }
+    if (sameModel) return selection;
+    plan = { selection, tierDistance: profile.tierDistance };
+    break;
   }
-  if (sameProviderAlternateCredit !== undefined) {
-    return sameProviderAlternateCredit;
+  const cross = input.queue?.sameDriverOnly
+    ? undefined
+    : crossProviderRoutes(
+        { ...input, selection: pinnedModelSelection(input.selection) },
+        current.driver,
+        { allowWhenFailoverOff: true },
+      )[0];
+  if (plan && (!cross || cross.onCredits || plan.tierDistance <= cross.tierDistance)) {
+    return plan.selection;
   }
-  return cross[0] === undefined ? undefined : { ...cross[0].selection, quotaAwareAuto: true };
+  if (!cross || (cross.onCredits && credit)) return credit;
+  return { ...cross.selection, quotaAwareAuto: true };
 }
 
 /**
@@ -1678,6 +1709,7 @@ export function nextAutoFailoverRoomAt(
     readonly selection: ModelSelection;
     readonly runtimeMode?: RuntimeMode | undefined;
     readonly fallbackModelSelections?: ReadonlyArray<ModelSelection>;
+    readonly routingConstraints?: AutoRoutingConstraints | undefined;
   },
 ): number | null {
   const current = input.providers.find(
@@ -1685,12 +1717,13 @@ export function nextAutoFailoverRoomAt(
   );
   if (current === undefined) return null;
   let earliest = Infinity;
-  const recordEnds = (driver: ProviderDriverKind, model: string) => {
+  const recordEnds = (driver: ProviderDriverKind, model: string, automatic: boolean) => {
     for (const account of accountsByLimitEnd({
       ...input,
       background: true,
       driver,
       model,
+      automatic,
     })) {
       if (account.end === null || !Number.isFinite(account.end)) continue;
       const provider = input.providers.find((entry) => entry.instanceId === account.instanceId);
@@ -1699,16 +1732,21 @@ export function nextAutoFailoverRoomAt(
     }
   };
   const currentCanonical = canonicalModel(current, input.selection.model);
-  for (const candidate of driverFailoverModels(input.settings, input.providers, current.driver)) {
+  for (const candidate of driverFailoverModels(
+    input.settings,
+    input.providers,
+    current.driver,
+    input.routingConstraints,
+  )) {
     if (canonicalModel(current, candidate.model) === currentCanonical) continue;
-    recordEnds(current.driver, candidate.model);
+    recordEnds(current.driver, candidate.model, true);
   }
-  for (const { selection: alternate, driver } of alternateLaunches(
+  for (const { selection: alternate, driver, automatic } of alternateLaunches(
     { ...input, selection: pinnedModelSelection(input.selection), background: true },
     current.driver,
     { allowWhenFailoverOff: true },
   )) {
-    recordEnds(driver, alternate.model);
+    recordEnds(driver, alternate.model, automatic);
   }
   return Number.isFinite(earliest) ? earliest : null;
 }
@@ -1887,10 +1925,23 @@ export function nextScheduledFallbackFailoverRoomAt(
   return Number.isFinite(earliest) ? earliest : null;
 }
 
+interface StartedAutoInput extends LaunchInput {
+  readonly acceptsRecovery?: (
+    context: AccountRoutingContext,
+    instanceId: ProviderInstanceId,
+    model: string,
+  ) => boolean;
+}
+
 export type StartedAutoRoute =
+  | { readonly kind: "unavailable" }
   | { readonly kind: "stay"; readonly selection: ModelSelection }
   | { readonly kind: "same_provider"; readonly selection: ModelSelection }
-  | { readonly kind: "reroute" };
+  | {
+      readonly kind: "reroute";
+      /** What the chat's own task asked Auto for. */
+      readonly routingConstraints?: AutoRoutingConstraints;
+    };
 
 /**
  * Decides whether a started Auto thread's next message can stay on its current account/model,
@@ -1898,37 +1949,43 @@ export type StartedAutoRoute =
  * re-routing across models/providers.
  */
 export function startedAutoRoute(
-  input: AccountRoutingContext & McpSignIns & LaunchInput,
+  input: AccountRoutingContext & McpSignIns & StartedAutoInput,
 ): StartedAutoRoute {
   const owner = pinnedModelSelection(input.selection);
   const current = input.providers.find((provider) => provider.instanceId === owner.instanceId);
   if (current === undefined) return { kind: "reroute" };
-  const model = runnableModel(current, { ...input, model: owner.model });
-  const limited = model === null || accountLimitEnd(current, input, model) !== null;
-  const onCredits = !limited && runsOnCredits(current, input, canonicalModel(current, model));
-  const payPerUse = isPayPerUseAccount(current);
-  const mcpPending = pendingSignIns(input, current.instanceId).length > 0;
-  if (!limited && !onCredits && !payPerUse && !mcpPending) {
+  const admission = automaticAccountEligibility(current, { ...input, model: owner.model });
+  const acceptsRecovery = (instanceId: ProviderInstanceId, model: string) =>
+    input.acceptsRecovery?.(input, instanceId, model) ?? true;
+  const canStay =
+    admission.kind === "eligible" &&
+    !admission.onCredits &&
+    pendingSignIns(input, current.instanceId).length === 0;
+  if (canStay && acceptsRecovery(current.instanceId, admission.model)) {
     return { kind: "stay", selection: owner };
   }
-  const others = accountsWithRoom({
+  const target = accountsWithRoom({
     ...input,
+    funding: "verified",
     background: true,
     driver: current.driver,
     model: owner.model,
     preferEarliestReset: input.scheduled === true,
-  }).filter((account) => account.instanceId !== current.instanceId && !account.onCredits);
-  const signedInOther = others.find(
-    (account) => pendingSignIns(input, account.instanceId).length === 0,
+  }).find(
+    (account) =>
+      account.instanceId !== current.instanceId &&
+      !account.onCredits &&
+      pendingSignIns(input, account.instanceId).length === 0 &&
+      acceptsRecovery(account.instanceId, account.model),
   );
-  const target = signedInOther ?? (limited || payPerUse ? others[0] : undefined);
   if (target !== undefined) {
     return {
       kind: "same_provider",
-      selection: { ...owner, instanceId: target.instanceId, model: target.model },
+      selection: selectionForAccount(input.providers, target, owner.options),
     };
   }
-  return { kind: "reroute" };
+  // If only scarcity ruled the owner out, preserve the guard's deferral so workers retry.
+  return canStay ? { kind: "stay", selection: owner } : { kind: "reroute" };
 }
 
 /** The fallback model selection, when it or another account of its provider can take the launch now. */
@@ -2053,14 +2110,17 @@ function selectionWait(
     isBackgroundContext(input) &&
     !isProviderInstanceBackgroundAllowed(input.settings, selection.instanceId);
   const waits = [blocked];
-  for (const { selection: alternate, driver } of alternateLaunches(input, blocked.driver, {
-    allowWhenFailoverOff: backgroundDisallowed,
-  })) {
+  for (const { selection: alternate, driver, automatic } of alternateLaunches(
+    input,
+    blocked.driver,
+    { allowWhenFailoverOff: backgroundDisallowed },
+  )) {
     const accounts = accountsByLimitEnd({
       ...input,
       background: true,
       driver,
       model: alternate.model,
+      automatic,
     });
     if (accounts.length === 0) continue;
     const wait = waitForRoom(driver, accounts);
@@ -2138,17 +2198,19 @@ export function threadLimitStand(
   const until = limitEndIso(wait.end);
   if (until === null) return null;
   const seenAlternatives = new Set<ProviderInstanceId>();
-  const alternatives = crossProviderSearches(input, wait.driver).flatMap(({ selection, driver }) =>
-    accountsWithRoom({
-      ...input,
-      mcpSignInsNeeded: new Map(),
-      driver,
-      model: selection.model,
-    }).flatMap((account) => {
-      if (account.onCredits || seenAlternatives.has(account.instanceId)) return [];
-      seenAlternatives.add(account.instanceId);
-      return [{ instanceId: account.instanceId, driver, model: account.model }];
-    }),
+  const alternatives = crossProviderSearches(input, wait.driver).flatMap(
+    ({ selection, driver, automatic }) =>
+      accountsWithRoom({
+        ...input,
+        mcpSignInsNeeded: new Map(),
+        driver,
+        model: selection.model,
+        automatic,
+      }).flatMap((account) => {
+        if (account.onCredits || seenAlternatives.has(account.instanceId)) return [];
+        seenAlternatives.add(account.instanceId);
+        return [{ instanceId: account.instanceId, driver, model: account.model }];
+      }),
   );
   return {
     driver: wait.driver,
@@ -2342,6 +2404,8 @@ export class AccountRouting extends Context.Service<
         readonly scheduledContinuation?: ScheduledContinuation;
       } & CreditRequest,
     ) => Effect.Effect<ModelSelection>;
+    /** A held task keeps the routing requirements it was created with. */
+    readonly getAutoRoutingConstraints: ProjectionStore.ProjectionStoreV2Shape["getAutoRoutingConstraints"];
     /** Accounts and observations available for a fresh quota-aware selection at its destination. */
     readonly quotaCandidateContext: (
       input: AutoQuotaCandidateRequest,
@@ -2352,7 +2416,7 @@ export class AccountRouting extends Context.Service<
     /**
      * Subscription accounts that can run this model: plan usage before prepaid credits, signed-in
      * MCP before pending sign-in, then healthy with live usage, unread, and soft-draining; within
-     * each tier, remaining headroom, soonest weekly reset, and saved failover order. Lists MCP first.
+     * each tier, final-day weekly reset, headroom, next weekly reset, then saved failover order.
      */
     readonly accountsWithRoom: (
       input: {
@@ -2392,10 +2456,7 @@ export class AccountRouting extends Context.Service<
     readonly retryAccount: (
       instanceId: ProviderInstanceId,
       request?: CreditRequest,
-    ) => Effect.Effect<
-      ProviderRetryUsageLimitResult,
-      UnknownAccountError | ApiCreditRecovery.ApiCreditRecoveryError
-    >;
+    ) => Effect.Effect<ProviderRetryUsageLimitResult, UnknownAccountError>;
     /**
      * Why a turn of this thread may not start on the account: its plan usage for `model` is used
      * up, so it would spend prepaid credits the user did not allow it; null when it may start.
@@ -2445,7 +2506,7 @@ export class AccountRouting extends Context.Service<
      * can move to another account of the same provider, or needs Auto to re-route it elsewhere.
      */
     readonly routeStartedAuto?: (
-      input: LaunchInput & CreditRequest,
+      input: StartedAutoInput & CreditRequest,
     ) => Effect.Effect<StartedAutoRoute>;
     /**
      * `usageBlock` for a scheduled occurrence. The usage of each account in the way is read again
@@ -2530,6 +2591,39 @@ function creditReadingIsStale(provider: ServerProvider | undefined, model: strin
     (at) => !creditObservationFresh(at, nowMs),
   );
 }
+
+export const readActiveRunCounts = Effect.fn("AccountRouting.readActiveRunCounts")(
+  function* (
+    read: ProjectionStore.ProjectionStoreV2["Service"]["getRunsUnderwayOn"],
+    providers: ReadonlyArray<ServerProvider>,
+    driver?: ProviderDriverKind,
+  ) {
+    const groups = Map.groupBy(
+      providers.filter(
+        (provider) => provider.enabled && (driver === undefined || provider.driver === driver),
+      ),
+      (provider) => provider.driver,
+    );
+    const ids = [...groups.values()].flatMap((group) =>
+      group.length > 1 ? group.map((provider) => provider.instanceId) : [],
+    );
+    const counts = new Map<ProviderInstanceId, number>();
+    if (ids.length === 0) return counts;
+    const runs = yield* read(ids);
+    for (const { providerInstanceId } of runs)
+      counts.set(providerInstanceId, (counts.get(providerInstanceId) ?? 0) + 1);
+    return counts;
+  },
+  (effect) =>
+    effect.pipe(
+      Effect.catchCause((cause) =>
+        Effect.logWarning("orchestration-v2.account-routing.runs-underway-unavailable", {
+          cause,
+        }).pipe(Effect.as(new Map<ProviderInstanceId, number>())),
+      ),
+    ),
+);
+
 const MCP_LIST_CONCURRENCY = 4;
 
 /**
@@ -2602,7 +2696,6 @@ export const layer = Layer.effect(
     const projections = yield* ProjectionStore.ProjectionStoreV2;
     const settingsChanges = yield* serverSettings.subscribeChanges;
     const platform = yield* HostProcess.Platform;
-    const apiRecovery = yield* Effect.serviceOption(ApiCreditRecovery.ApiCreditRecovery);
     // Without a database nothing is counted against a cap, so no account spends prepaid credits.
     const ledger = Option.getOrUndefined(yield* Effect.serviceOption(SqlClient.SqlClient));
     const logCreditSpendFailure = Effect.catchCause((cause) =>
@@ -2700,7 +2793,7 @@ export const layer = Layer.effect(
           ),
         ),
     );
-    // Limits only steer and warn; a failed read leaves every account usable.
+    // Advisory reads may omit the limits. Automatic admission reads the projection directly.
     const readLimits = (now: DateTime.Utc, providers: ReadonlyArray<ServerProvider>) =>
       projections.getUsageLimitedProviderInstances(now, runLiftsScope(providers)).pipe(
         Effect.catchCause((cause) =>
@@ -2974,6 +3067,7 @@ export const layer = Layer.effect(
             ),
           ),
       ),
+      getAutoRoutingConstraints: projections.getAutoRoutingConstraints,
       quotaCandidateContext: Effect.fn("AccountRouting.quotaCandidateContext")(function* (input) {
         const settings = yield* serverSettings.getSettings;
         const targets = input.seats.flatMap((seat) => {
@@ -3105,7 +3199,12 @@ export const layer = Layer.effect(
             // A candidate must not hold up ready accounts for the full turn-start probe budget.
             yield* Effect.forEach(
               recheck,
-              (provider) => observe(provider.instanceId).pipe(Effect.timeoutOption("8 seconds")),
+              (provider) =>
+                observe(provider.instanceId).pipe(
+                  Effect.timeoutOption("8 seconds"),
+                  // Its span records the failure; the reads below keep the last snapshot.
+                  Effect.ignore,
+                ),
               { concurrency: 4, discard: true },
             );
             snapshots = yield* providerRegistry.getProviders;
@@ -3342,7 +3441,7 @@ export const layer = Layer.effect(
             mode: "discover",
             driver: input.driver,
           });
-          return accountsWithRoom({
+          const context = {
             ...input,
             workspaceFunding,
             settings,
@@ -3351,7 +3450,14 @@ export const layer = Layer.effect(
             mcpSignInsNeeded,
             nowMs: DateTime.toEpochMillis(now),
             creditAccess: yield* readCreditAccess(settings, providers, input.requesterThreadId),
-          }).map((account) => ({
+          };
+          const choices = accountsWithRoom(context);
+          const activeRuns =
+            choices.length > 1
+              ? yield* readActiveRunCounts(projections.getRunsUnderwayOn, providers, input.driver)
+              : null;
+          const ranked = activeRuns?.size ? accountsWithRoom({ ...context, activeRuns }) : choices;
+          return ranked.map((account) => ({
             ...account,
             mcpSignInsNeeded: pendingSignIns({ mcpSignInsNeeded }, account.instanceId),
           }));
@@ -3410,43 +3516,10 @@ export const layer = Layer.effect(
         return { accounts: limited, estimated, models, credits, grants };
       }),
       retryAccount: Effect.fn("AccountRouting.retryAccount")(function* (instanceId, request) {
-        let providers = yield* providerRegistry.getProviders;
-        let provider = providers.find((entry) => entry.instanceId === instanceId);
+        const providers = yield* providerRegistry.getProviders;
+        const provider = providers.find((entry) => entry.instanceId === instanceId);
         if (provider === undefined) return yield* new UnknownAccountError({ instanceId });
-        const before = yield* DateTime.now;
-        const beforeMs = DateTime.toEpochMillis(before);
-        const beforeSettings = yield* serverSettings.getSettings.pipe(Effect.orDie);
-        const beforeInput: LimitInput = {
-          settings: beforeSettings,
-          recordedLimits: yield* readLimits(before, providers),
-          nowMs: beforeMs,
-          creditAccess: yield* readCreditAccess(
-            beforeSettings,
-            providers,
-            request?.requesterThreadId,
-          ),
-        };
-        const hold = accountUsageHold(provider, providers, beforeInput);
-        const shouldCheckApiCredit =
-          isPayPerUseAccount(provider) ||
-          hold?.apiCredit === true ||
-          (hold === null &&
-            accountUsageTier(provider, beforeMs, null) === null &&
-            provider.payPerUse !== undefined &&
-            provider.payPerUse.enabled !== false &&
-            provider.payPerUse.configurationError === undefined &&
-            provider.payPerUse.balanceState === "exhausted");
-        if (shouldCheckApiCredit) {
-          if (Option.isNone(apiRecovery))
-            return yield* new ApiCreditRecovery.ApiCreditRecoveryError({
-              instanceId,
-              detail: "API credit checks are unavailable on this server.",
-            });
-          yield* apiRecovery.value.check(instanceId);
-          providers = yield* providerRegistry.getProviders;
-          provider = providers.find((entry) => entry.instanceId === instanceId);
-          if (provider === undefined) return yield* new UnknownAccountError({ instanceId });
-        }
+        // Also reachable from MCP. A plan retry must never make a billable credit check.
         yield* projections.liftUsageLimitHolds(instanceId, yield* DateTime.now).pipe(Effect.orDie);
         // Judged from the same reads as every launch, so the report cannot promise what they refuse.
         const now = yield* DateTime.now;
@@ -3457,7 +3530,7 @@ export const layer = Layer.effect(
           nowMs: DateTime.toEpochMillis(now),
           creditAccess: yield* readCreditAccess(settings, providers, request?.requesterThreadId),
         });
-        return shouldCheckApiCredit ? { ...admission, apiCreditChecked: true as const } : admission;
+        return admission;
       }),
       creditRefusal: Effect.fn("AccountRouting.creditRefusal")(function* (input) {
         const providers = yield* readCreditsFresh(input.instanceId, input.model);
@@ -3609,17 +3682,43 @@ export const layer = Layer.effect(
           if (!settings.failoverLimitedThreads && !backgroundDisallowed && !billingPriority) {
             return stay;
           }
+          const routingConstraints =
+            input.queue?.auto && input.requesterThreadId !== undefined
+              ? yield* projections
+                  .getAutoRoutingConstraints(input.requesterThreadId, input.queue.runId)
+                  .pipe(Effect.mapError(() => "routing_constraints" as const))
+              : input.routingConstraints;
           const context = {
             ...input,
+            routingConstraints,
             settings,
             providers,
-            recordedLimits: yield* readLimits(now, providers),
+            recordedLimits: input.queue
+              ? yield* projections
+                  .getUsageLimitedProviderInstances(now, runLiftsScope(providers))
+                  .pipe(Effect.mapError(() => "usage_history" as const))
+              : yield* readLimits(now, providers),
             nowMs: DateTime.toEpochMillis(now),
             creditAccess: yield* readCreditAccess(settings, providers, input.requesterThreadId),
           };
+          const finish = Effect.fnUntraced(function* (mcpSignInsNeeded: McpSignInsNeeded) {
+            const launch = { ...context, mcpSignInsNeeded };
+            const initial = failoverLimitedLaunch(launch);
+            if (initial.selection.instanceId === named.instanceId) return initial;
+            const destination = providers.find(
+              (p) => p.instanceId === initial.selection.instanceId,
+            );
+            if (!destination) return initial;
+            const activeRuns = yield* readActiveRunCounts(
+              projections.getRunsUnderwayOn,
+              providers,
+              destination.driver,
+            );
+            return activeRuns.size ? failoverLimitedLaunch({ ...launch, activeRuns }) : initial;
+          });
           if (input.discoverMcpSignIns === false) {
             const mcpSignInsNeeded = yield* readMcpSignIns(mcp, { ...context, mode: "loaded" });
-            return failoverLimitedLaunch({ ...context, mcpSignInsNeeded });
+            return yield* finish(mcpSignInsNeeded);
           }
           const route = failoverLimitedLaunch({ ...context, mcpSignInsNeeded: new Map() });
           const crossProvider =
@@ -3634,16 +3733,27 @@ export const layer = Layer.effect(
             mode: "discover",
             driver: destinationDriver,
           });
-          return failoverLimitedLaunch({ ...context, mcpSignInsNeeded });
+          return yield* finish(mcpSignInsNeeded);
         },
-        // Without routing the launch still runs on its own account.
+        // A queue admission may be retried. A failed read is not evidence that its account recovered.
         (effect, input) =>
           effect.pipe(
-            Effect.catchCause((cause) =>
-              Effect.logWarning("orchestration-v2.account-routing.launch-failed", { cause }).pipe(
-                Effect.as({ selection: input.selection, failover: null } satisfies LaunchRoute),
-              ),
-            ),
+            Effect.catchCause((cause) => {
+              if (Cause.hasInterruptsOnly(cause)) return Effect.interrupt;
+              const failure = Cause.squash(cause);
+              return Effect.logWarning("orchestration-v2.account-routing.launch-failed", {
+                reason:
+                  failure === "routing_constraints" || failure === "usage_history"
+                    ? failure
+                    : autoProbeFailureReason(cause),
+              }).pipe(
+                Effect.as({
+                  selection: input.selection,
+                  failover: null,
+                  ...(input.queue ? { queueBlocked: true as const } : {}),
+                } satisfies LaunchRoute),
+              );
+            }),
           ),
       ),
       routeStartedAuto: Effect.fn("AccountRouting.routeStartedAuto")(
@@ -3660,20 +3770,33 @@ export const layer = Layer.effect(
             nowMs,
             creditAccess: yield* readCreditAccess(settings, providers, input.requesterThreadId),
           };
-          const mcpSignInsNeeded = yield* readMcpSignIns(mcp, { ...context, mode: "loaded" });
-          return startedAutoRoute({ ...context, mcpSignInsNeeded });
+          const mcpSignInsNeeded = yield* readMcpSignIns(mcp, {
+            ...context,
+            mode: "loaded",
+            automatic: true,
+          });
+          const launch = { ...context, mcpSignInsNeeded };
+          const initial = startedAutoRoute(launch);
+          const owner = providers.find((p) => p.instanceId === input.selection.instanceId);
+          const activeRuns =
+            initial.kind === "same_provider" && owner
+              ? yield* readActiveRunCounts(projections.getRunsUnderwayOn, providers, owner.driver)
+              : null;
+          const route = activeRuns?.size ? startedAutoRoute({ ...launch, activeRuns }) : initial;
+          if (route.kind !== "reroute" || input.requesterThreadId === undefined) return route;
+          const routingConstraints = yield* projections.getAutoRoutingConstraints(
+            input.requesterThreadId,
+          );
+          return { ...route, ...(routingConstraints && { routingConstraints }) };
         },
-        (effect, input) =>
+        (effect) =>
           effect.pipe(
             Effect.catchCause((cause) =>
-              Effect.logWarning("orchestration-v2.account-routing.started-auto-failed", {
-                cause,
-              }).pipe(
-                Effect.as({
-                  kind: "stay",
-                  selection: pinnedModelSelection(input.selection),
-                } satisfies StartedAutoRoute),
-              ),
+              Cause.hasInterruptsOnly(cause)
+                ? Effect.interrupt
+                : Effect.logWarning("orchestration-v2.account-routing.started-auto-failed", {
+                    reason: "account_read_failed",
+                  }).pipe(Effect.as({ kind: "unavailable" } satisfies StartedAutoRoute)),
             ),
           ),
       ),
@@ -3696,6 +3819,11 @@ export const layer = Layer.effect(
             ...input,
             settings,
             providers,
+            activeRuns: yield* readActiveRunCounts(
+              projections.getRunsUnderwayOn,
+              providers,
+              input.scheduledContinuation ? undefined : named.driver,
+            ),
             recordedLimits: yield* readLimits(now, providers),
             mcpSignInsNeeded: yield* readMcpSignIns(mcp, {
               settings,

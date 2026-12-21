@@ -42,6 +42,8 @@ export interface ContextMenuItem<T extends string = string> {
   children?: readonly ContextMenuItem<T>[];
 }
 
+export type MenuActionOrigin = "menu" | "shortcut";
+
 export type QuitShortcutHintEvent =
   | { readonly state: "down"; readonly mode: Exclude<QuitConfirmationMode, "direct"> }
   | { readonly state: "up" };
@@ -1250,7 +1252,11 @@ export interface DesktopBridge {
   checkSystemPermission: (pane: SystemSettingsPane) => Promise<boolean>;
   probeRemoteEditors: () => Promise<readonly EditorId[]>;
   pasteAsText: () => Promise<void>;
-  onMenuAction: (listener: (action: string) => void) => () => void;
+  /**
+   * `shortcut`: a key pressed (a menu accelerator, or a chord forwarded from a preview page);
+   * `menu`: a menu click.
+   */
+  onMenuAction: (listener: (action: string, origin: MenuActionOrigin) => void) => () => void;
   onSnapShotEvent: (listener: (event: DesktopSnapShotEvent) => void) => () => void;
   onQuitShortcut: (listener: (event: QuitShortcutHintEvent) => void) => () => void;
   getWindowFullscreenState: () => boolean;

@@ -17,6 +17,7 @@ import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 
 import { createTranscriptJsonReader } from "../project/AgentSessionJson.ts";
+import type { FileCallGate, FileCallLane } from "./usageFileCallGate.ts";
 
 export interface TranscriptFile {
   readonly path: string;
@@ -53,6 +54,8 @@ const CARRIAGE_RETURN = 0x0d;
 interface TranscriptIoOptions {
   readonly signal?: AbortSignal;
   readonly onProgress?: () => void;
+  /** Native calls go through the volume's lane; without one they run unguarded. */
+  readonly lane?: FileCallLane;
 }
 
 export interface TranscriptPathFailure {
@@ -60,34 +63,15 @@ export interface TranscriptPathFailure {
   readonly cause: unknown;
 }
 
-/** Thrown instead of a new call on a path whose earlier call has not returned. */
-export class PathCallPendingError extends Schema.TaggedError<PathCallPendingError>()(
-  "PathCallPendingError",
-  {},
-) {
-  override get message() {
-    return "An earlier file system call on this path has not returned.";
-  }
-}
-
-export const isPathCallPending = Schema.is(PathCallPendingError);
-
 export const isGone = (cause: unknown) =>
   cause instanceof Error && "code" in cause && cause.code === "ENOENT";
 
-// A call on a hung mount holds its descriptor and a libuv thread until the kernel returns,
-// so a path stays here until its own call settles, and no new call starts on it before then.
-const pendingPaths = new Set<string>();
-
-async function callUnlessPending<A>(path: string, call: () => Promise<A>): Promise<A> {
-  if (pendingPaths.has(path)) throw new PathCallPendingError();
-  pendingPaths.add(path);
-  try {
-    return await call();
-  } finally {
-    pendingPaths.delete(path);
-  }
-}
+const onLane = <A>(
+  options: TranscriptIoOptions | undefined,
+  path: string,
+  run: (returned: () => void) => Promise<A>,
+): Promise<A> =>
+  options?.lane === undefined ? run(() => {}) : options.lane.call(path, options.signal, run);
 
 /** A cancelled scan must not look alive to its stall watchdog. */
 const progressUntilAborted = (options: TranscriptIoOptions | undefined) => () => {
@@ -145,7 +129,7 @@ export async function listTranscriptFiles(
     let entries;
     try {
       options?.signal?.throwIfAborted();
-      entries = await callUnlessPending(dir, () => NodeFSP.readdir(dir, { withFileTypes: true }));
+      entries = await onLane(options, dir, () => NodeFSP.readdir(dir, { withFileTypes: true }));
     } catch (cause) {
       if (!isGone(cause)) failures.push({ path: dir, cause });
       return [];
@@ -189,7 +173,7 @@ export async function statTranscriptFiles(
     for (const [index, path] of queue) {
       options?.signal?.throwIfAborted();
       try {
-        const stats = await callUnlessPending(path, () => NodeFSP.stat(path));
+        const stats = await onLane(options, path, () => NodeFSP.stat(path));
         if (stats.isFile() && stats.mtimeMs >= sinceMs) {
           found[index] = { path, size: stats.size, mtimeMs: stats.mtimeMs };
         }
@@ -206,9 +190,14 @@ export async function statTranscriptFiles(
   return { files: found.filter((file) => file !== undefined), failures };
 }
 
-export async function readDirectoryVolumeId(path: string): Promise<string> {
+export async function readDirectoryVolumeId(
+  path: string,
+  gate: FileCallGate,
+  signal?: AbortSignal,
+): Promise<string> {
   try {
-    const stats = await NodeFSP.stat(path);
+    const stats = await gate.lane(path).call(path, signal, () => NodeFSP.stat(path));
+    gate.noteDevice(path, stats.dev);
     return `${stats.dev}:${stats.ino}`;
   } catch {
     return "";
@@ -286,13 +275,15 @@ function windowsMountFor(
 async function onDiskNames(
   mountPoint: string,
   parts: readonly string[],
+  options: TranscriptIoOptions | undefined,
 ): Promise<string[] | undefined> {
   const names: string[] = [];
   let current = mountPoint;
   for (const part of parts) {
     let entries: string[];
+    const dir = current;
     try {
-      entries = await NodeFSP.readdir(current);
+      entries = await onLane(options, dir, () => NodeFSP.readdir(dir));
     } catch {
       return undefined;
     }
@@ -323,20 +314,27 @@ export async function readPhysicalSourceId(
   dir: string,
   scope: string | undefined,
   platform: NodeJS.Platform,
-  mountInfoPath = "/proc/self/mountinfo",
+  options?: TranscriptIoOptions & { readonly mountInfoPath?: string },
 ): Promise<string | undefined> {
   if (scope === undefined || scope.length === 0) return undefined;
   try {
     if (platform === "win32") {
       // The native realpath reports on-disk casing; the JS one keeps the input's.
-      return physicalSourceIdOf(scope, normalizeWindowsPath(await NodeFSP.realpath(dir)));
+      const real = await onLane(options, dir, () => NodeFSP.realpath(dir));
+      return physicalSourceIdOf(scope, normalizeWindowsPath(real));
     }
     if (platform !== "linux") return undefined;
-    const mount = windowsMountFor(await NodeFSP.readFile(mountInfoPath, "utf8"), dir);
+    // procfs answers from the kernel's mount table, never from the mounts it lists.
+    const mountInfo = await NodeFSP.readFile(
+      options?.mountInfoPath ?? "/proc/self/mountinfo",
+      "utf8",
+    );
+    const mount = windowsMountFor(mountInfo, dir);
     if (mount === undefined) return undefined;
     const names = await onDiskNames(
       mount.mountPoint,
       dir.slice(mount.mountPoint.length).split("/").filter(Boolean),
+      options,
     );
     return names === undefined
       ? undefined
@@ -373,7 +371,7 @@ export function transcriptLineGate(markers: readonly [string, ...string[]]) {
 
 /**
  * Rejects with the failure's cause; caching it as empty would hide usage until size/mtime changes.
- * Rejects at once, with no file system call, while an earlier call on the path is still pending.
+ * With a lane, rejects at once, with no file system call, while its gate refuses the path.
  * Rejects with the signal's reason once aborted, and does no further work or progress after it.
  */
 export async function readTranscriptRecords<State>(
@@ -383,7 +381,9 @@ export async function readTranscriptRecords<State>(
   options?: TranscriptReadOptions,
 ): Promise<TranscriptParseResult> {
   options?.signal?.throwIfAborted();
-  return callUnlessPending(filePath, () => readRecords(filePath, format, resumeFrom, options));
+  return onLane(options, filePath, (returned) =>
+    readRecords(filePath, format, resumeFrom, options, returned),
+  );
 }
 
 type TranscriptReadOptions = TranscriptIoOptions & { readonly streamingThresholdBytes?: number };
@@ -393,6 +393,7 @@ async function readRecords<State>(
   format: TranscriptUsageFormat<State>,
   resumeFrom: TranscriptParsePosition | undefined,
   options: TranscriptReadOptions | undefined,
+  returned: () => void,
 ): Promise<TranscriptParseResult> {
   const signal = options?.signal;
   const progress = progressUntilAborted(options);
@@ -404,7 +405,11 @@ async function readRecords<State>(
     // Assigned before the abort check, so the finally block closes a descriptor that opens late.
     const opened = await settle(
       NodeFSP.open(filePath, NodeFS.constants.O_RDONLY | NodeFS.constants.O_NONBLOCK).then(
-        (file) => (handle = file),
+        (file) => {
+          // An open that returns shows the volume answers; a later step may still hang this file.
+          returned();
+          return (handle = file);
+        },
       ),
     );
     progress();

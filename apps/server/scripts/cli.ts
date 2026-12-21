@@ -14,7 +14,7 @@ import { findEsmImportsOfExternalPackages } from "../../../scripts/lib/cli-execu
 import { injectLinuxArm64Sea } from "../../../scripts/lib/linux-arm64-sea.ts";
 import rootPackageJson from "../../../package.json" with { type: "json" };
 import * as HostProcess from "@t3tools/shared/HostProcess";
-import { resolveSpawnCommand } from "@t3tools/shared/shell";
+import { makeResolvedCommand, resolveSpawnCommand } from "@t3tools/shared/shell";
 import {
   ServerCliBootstrapTooLargeError,
   ServerCliBuildAssetMissingError,
@@ -131,7 +131,7 @@ const buildExeCmd = Command.make(
       const cliAssetDir = yield* fs.makeTempDirectoryScoped({ prefix: "t3-cli-asset-" });
       const pack = (packMode: "bundle" | "bootstrap" | "1") =>
         runCommand(
-          ChildProcess.make(spawnCommand.command, spawnCommand.args, {
+          makeResolvedCommand(spawnCommand, {
             cwd: serverDir,
             env: {
               ...process.env,
@@ -141,7 +141,6 @@ const buildExeCmd = Command.make(
             },
             stdout: config.verbose ? "inherit" : "ignore",
             stderr: "inherit",
-            shell: spawnCommand.shell,
           }),
         );
 
@@ -214,11 +213,10 @@ const publishCmd = Command.make(
       const spawnCommand = yield* resolveSpawnCommand("npm", [...args, launcherTarball]);
       yield* Effect.log(`[cli] npm ${args.join(" ")} t3.tgz`);
       yield* runCommand(
-        ChildProcess.make(spawnCommand.command, spawnCommand.args, {
+        makeResolvedCommand(spawnCommand, {
           cwd: packagesDir,
           stdout: config.verbose ? "inherit" : "ignore",
           stderr: "inherit",
-          shell: spawnCommand.shell,
         }),
       );
     }),

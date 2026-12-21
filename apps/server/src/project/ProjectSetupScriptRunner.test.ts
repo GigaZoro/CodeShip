@@ -1,4 +1,5 @@
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
+import * as NodePath from "@effect/platform-node/NodePath";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, describe, expect, it } from "@effect/vitest";
 import { ProjectId } from "@t3tools/contracts/baseSchemas";
@@ -24,6 +25,7 @@ import { TestClock } from "effect/testing";
 import * as ServerSettings from "../serverSettings.ts";
 import * as TerminalManager from "../terminal/Manager.ts";
 import * as ProjectionStore from "../orchestration-v2/ProjectionStore.ts";
+import * as HostResources from "../resourceTelemetry/HostResources.ts";
 import * as ProjectService from "./ProjectService.ts";
 import * as ProjectSetupScriptRunner from "./ProjectSetupScriptRunner.ts";
 import * as T3ProjectFileLoader from "./T3ProjectFileLoader.ts";
@@ -126,6 +128,7 @@ const makeHarness = Effect.fn(function* (options: {
               },
         ),
         NodeCrypto.layer,
+        NodePath.layer,
       ),
     ),
   );
@@ -151,7 +154,17 @@ const makeHarness = Effect.fn(function* (options: {
   });
   const emit = (terminalEvent: TerminalEvent) =>
     Effect.forEach([...listeners], (listener) => listener(terminalEvent), { discard: true });
-  return { start, listeners, writes, outputLines, emit, openedSessions, opens, closed };
+  return {
+    start,
+    listeners,
+    writes,
+    outputLines,
+    emit,
+    openedSessions,
+    opens,
+    closed,
+    closes: () => closed.length,
+  };
 });
 
 const setup = Effect.fn(function* (
@@ -181,6 +194,38 @@ const repoSetupFile: T3ProjectFile = {
 };
 
 describe("ProjectSetupScriptRunner", () => {
+  it.effect.each(["closed", "cancelled"] as const)(
+    "holds disk space after returning until the setup terminal is %s",
+    (end) =>
+      Effect.gen(function* () {
+        const first = yield* setup();
+        const next = yield* makeHarness({});
+        const error = yield* Effect.flip(next.start);
+        assert.include(error.message, "10 GiB");
+        assert.isEmpty(next.opens);
+        if (end === "closed") {
+          yield* first.emit({ ...event, type: "closed" });
+          yield* first.completion;
+        } else {
+          const waiting = yield* first.completion.pipe(
+            Effect.forkChild({ startImmediately: true }),
+          );
+          yield* Fiber.interrupt(waiting);
+        }
+        assert.equal((yield* next.start).status, "started");
+      }).pipe(
+        Effect.provideService(HostResources.WorkspaceStatFs, async () => ({
+          blocks: 100,
+          bsize: 1024 ** 3,
+          bavail: 15,
+          volumeId: "disk",
+          floorBytes: 10 * 1024 ** 3,
+          reservationBytes: 4 * 1024 ** 3,
+        })),
+        Effect.provide(NodeServices.layer),
+      ),
+  );
+
   it.effect("runs the repository's t3.json setup action when the project has no action list", () =>
     Effect.gen(function* () {
       const { start } = yield* makeHarness({ projectScripts: [], projectFile: repoSetupFile });
@@ -350,7 +395,7 @@ describe("ProjectSetupScriptRunner", () => {
     (phase) =>
       Effect.gen(function* () {
         const opening = yield* Deferred.make<void>();
-        const { start, listeners, writes, emit } = yield* makeHarness(
+        const { start, listeners, writes, emit, closes } = yield* makeHarness(
           phase === "opening" ? { opening } : {},
         );
         const pending =
@@ -366,8 +411,11 @@ describe("ProjectSetupScriptRunner", () => {
         const fiber = yield* pending.pipe(Effect.forkChild({ startImmediately: true }));
         if (phase === "opening") yield* Deferred.await(opening);
         expect(listeners.size).toBe(2);
+        const closedBefore = closes();
         yield* Fiber.interrupt(fiber);
         expect(listeners.size).toBe(0);
+        // A delegate whose setup wait expires stops the setup by interrupting this observer.
+        if (phase === "completion") expect(closes()).toBe(closedBefore + 1);
         yield* emit({ ...event, type: "output", data: "\r\n% \x1b[?2004h" });
         expect(yield* Queue.size(writes)).toBe(0);
       }),

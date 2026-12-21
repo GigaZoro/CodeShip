@@ -46,7 +46,23 @@ function htmlImagesFit(html: string) {
     if (!base64ImageFits(match[2]?.replaceAll(/[\t\n\f\r ]/g, "") ?? match[3]!)) return false;
   return true;
 }
-async function imageData(archive: JSZip, path: string | null): Promise<string> {
+// Each preview counts its own output, so previews that overlap cannot reset or spend another's.
+interface MarkupBudget {
+  bytes: number;
+}
+function reserveMarkup(budget: MarkupBudget, size: number) {
+  budget.bytes += size;
+  if (budget.bytes > 16 * 1024 * 1024) throw new PreviewError({ code: "rendered-too-large" });
+}
+function boundedMarkup(budget: MarkupBudget, value: string): string {
+  reserveMarkup(budget, value.length);
+  return value;
+}
+async function imageData(
+  archive: JSZip,
+  path: string | null,
+  budget: MarkupBudget,
+): Promise<string> {
   if (!path) return "";
   const mime = (
     { png: "png", jpg: "jpeg", jpeg: "jpeg", gif: "gif", webp: "webp" } as Record<string, string>
@@ -55,18 +71,70 @@ async function imageData(archive: JSZip, path: string | null): Promise<string> {
   if (!mime || !entry) return "";
   const bytes = await entry.async("uint8array");
   if (bytes.length > 4 * 1024 * 1024 || !imageFits(bytes)) return "";
-  reserveMarkup(4 * Math.ceil(bytes.length / 3) + 100);
+  reserveMarkup(budget, 4 * Math.ceil(bytes.length / 3) + 100);
   return `data:image/${mime};base64,${await entry.async("base64")}`;
 }
-let markupBytes = 0;
-const odfNotes: string[] = [];
-function reserveMarkup(size: number) {
-  markupBytes += size;
-  if (markupBytes > 16 * 1024 * 1024) throw new PreviewError({ code: "rendered-too-large" });
+interface OdfOutput extends MarkupBudget {
+  readonly archive: JSZip;
+  readonly notes: string[];
 }
-function boundedMarkup(value: string): string {
-  reserveMarkup(value.length);
-  return value;
+const ODF_HIDEABLE_TAGS = new Set([
+  "#text",
+  "text:s",
+  "text:tab",
+  "text:line-break",
+  "text:note",
+  "draw:image",
+]);
+const ODF_SKIP_TAGS = new Set([
+  "office:annotation",
+  "presentation:notes",
+  "svg:title",
+  "svg:desc",
+  "text:tracked-changes",
+  "office:scripts",
+  "draw:object",
+  "draw:object-ole",
+  "text:table-of-content-source",
+  "text:illustration-index-source",
+  "text:table-index-source",
+  "text:object-index-source",
+  "text:user-index-source",
+  "text:alphabetical-index-source",
+  "text:bibliography-source",
+  "table:covered-table-cell",
+]);
+const ODF_HTML_TAGS: Record<string, string> = {
+  "text:p": "p",
+  "text:h": "h2",
+  "text:span": "span",
+  "text:list": "ul",
+  "text:list-item": "li",
+  "table:table": "table",
+  "table:table-row": "tr",
+  "table:table-cell": "td",
+  "text:ruby": "ruby",
+  "text:ruby-text": "rt",
+};
+// Only images need to wait, so text renders without a promise for every node.
+function renderChildren(
+  children: readonly XmlNode[],
+  render: (child: XmlNode) => string | Promise<string>,
+  finish: (markup: string) => string,
+): string | Promise<string> {
+  let markup = "";
+  for (let index = 0; index < children.length; index++) {
+    const rendered = render(children[index]!);
+    if (typeof rendered !== "string")
+      return (async () => {
+        markup += await rendered;
+        for (let next = index + 1; next < children.length; next++)
+          markup += await render(children[next]!);
+        return finish(markup);
+      })();
+    markup += rendered;
+  }
+  return finish(markup);
 }
 function odfListStart(node: XmlNode | undefined): number | undefined {
   const start = node?.attrs["text:start-value"]?.trim();
@@ -103,9 +171,9 @@ function odfFieldHidden(field: XmlNode): boolean | undefined {
   if (/^true$/i.test(condition)) return true;
   return /^[+-]?(?:\d+\.?\d*|\.\d+)$/.test(condition) ? Number(condition) !== 0 : undefined;
 }
-async function odfHtml(
+function odfHtml(
   node: XmlNode,
-  archive: JSZip,
+  output: OdfOutput,
   listStyles: Map<string, XmlNode>,
   imageAlt = "",
   inRepeatedRow = false,
@@ -113,26 +181,21 @@ async function odfHtml(
   inOrderedList = false,
   listEnds = new Map<string, number>(),
   hidden = false,
-): Promise<string> {
-  if (
-    hidden &&
-    ["#text", "text:s", "text:tab", "text:line-break", "text:note", "draw:image"].includes(
-      node.name,
-    )
-  )
-    return "";
-  if (node.name === "#text") return pipe(text(node), escape, boundedMarkup);
+): string | Promise<string> {
+  if (hidden && ODF_HIDEABLE_TAGS.has(node.name)) return "";
+  if (node.name === "#text") return boundedMarkup(output, pipe(text(node), escape));
   if (node.name === "text:s" || node.name === "text:tab")
     return boundedMarkup(
+      output,
       `<span data-odf-whitespace>${node.name === "text:tab" ? "&#9;" : " ".repeat(repeat(node.attrs["text:c"], 100))}</span>`,
     );
-  if (node.name === "text:line-break") return boundedMarkup("<br>");
+  if (node.name === "text:line-break") return boundedMarkup(output, "<br>");
   if (node.name === "text:hidden-text") {
     const value = node.attrs["text:string-value"];
     const fieldHidden = odfFieldHidden(node);
     if (fieldHidden) return "";
     if (fieldHidden === false && value !== undefined)
-      return hidden ? "" : pipe(value, escape, boundedMarkup);
+      return hidden ? "" : boundedMarkup(output, escape(value));
   }
   if (node.name === "text:p" || node.name === "text:h") {
     // A frame or note anchored here holds its own paragraphs, whose fields do not hide this one.
@@ -149,41 +212,31 @@ async function odfHtml(
   }
   if (node.name === "text:note") {
     const mark = `<sup>${escape(find(node, "text:note-citation", "text:note-body").map(text).join(""))}</sup>`;
-    const [body] = find(node, "text:note-body");
-    const html = body ? (await odfHtml(body, archive, listStyles)).trimStart() : "";
-    odfNotes.push(
-      html.startsWith("<p>")
-        ? `<p>${boundedMarkup(mark)}${html.slice(3)}`
-        : `${boundedMarkup(`<p>${mark}</p>`)}${html}`,
+    return renderChildren(
+      find(node, "text:note-body").slice(0, 1),
+      (body) => odfHtml(body, output, listStyles),
+      (body) => {
+        const html = body.trimStart();
+        output.notes.push(
+          html.startsWith("<p>")
+            ? `<p>${boundedMarkup(output, mark)}${html.slice(3)}`
+            : `${boundedMarkup(output, `<p>${mark}</p>`)}${html}`,
+        );
+        return boundedMarkup(output, mark);
+      },
     );
-    return boundedMarkup(mark);
   }
   if (node.name === "draw:image") {
-    const src = await imageData(
-      archive,
+    return imageData(
+      output.archive,
       archivePath("content.xml", node.attrs["xlink:href"] ?? ""),
+      output,
+    ).then((src) =>
+      src ? `<img src="${src}" alt="${boundedMarkup(output, escape(imageAlt))}">` : "",
     );
-    return src ? `<img src="${src}" alt="${boundedMarkup(escape(imageAlt))}">` : "";
   }
   if (
-    [
-      "office:annotation",
-      "presentation:notes",
-      "svg:title",
-      "svg:desc",
-      "text:tracked-changes",
-      "office:scripts",
-      "draw:object",
-      "draw:object-ole",
-      "text:table-of-content-source",
-      "text:illustration-index-source",
-      "text:table-index-source",
-      "text:object-index-source",
-      "text:user-index-source",
-      "text:alphabetical-index-source",
-      "text:bibliography-source",
-      "table:covered-table-cell",
-    ].includes(node.name) ||
+    ODF_SKIP_TAGS.has(node.name) ||
     (node.name === "text:section" && node.attrs["text:display"]?.trim() === "none")
   )
     return "";
@@ -195,7 +248,6 @@ async function odfHtml(
           .filter(Boolean)
           .join(" ")
       : "";
-  let children = "";
   const paragraph = node.name === "text:p" || node.name === "text:h";
   const childHidden =
     node.name === "text:span" || paragraph
@@ -227,74 +279,72 @@ async function odfHtml(
               !!level.attrs["style:num-format"],
           )
       : undefined;
-  for (const child of node.children)
-    children += await odfHtml(
-      child,
-      archive,
-      listStyles,
-      childImageAlt,
-      repeatedRow,
-      nextList,
-      numberingLevel !== undefined,
-      listEnds,
-      childHidden,
-    );
-  if (paragraph && childHidden && !children) return "";
-  const tags: Record<string, string> = {
-    "text:p": "p",
-    "text:h": "h2",
-    "text:span": "span",
-    "text:list": numberingLevel ? "ol" : "ul",
-    "text:list-item": "li",
-    "table:table": "table",
-    "table:table-row": "tr",
-    "table:table-cell": "td",
-    "text:ruby": "ruby",
-    "text:ruby-text": "rt",
-  };
-  const level = node.name === "text:h" ? Number(node.attrs["text:outline-level"]) : NaN;
-  const tag =
-    Number.isSafeInteger(level) && level >= 1 ? `h${Math.min(level, 6)}` : tags[node.name];
-  if (!tag || (tag === "span" && childHidden)) return children;
-  const count =
-    tag === "tr"
-      ? repeat(node.attrs["table:number-rows-repeated"], TABLE_PREVIEW_MAX_ROWS)
-      : tag === "td"
-        ? repeat(node.attrs["table:number-columns-repeated"], TABLE_PREVIEW_MAX_COLUMNS)
-        : 1;
-  // A list split by a paragraph continues the one it names, or the last one in its style and level.
-  const styleKey = `${nextList[0]}\n${nextList[1]}`;
-  const continueKey =
-    node.attrs["text:continue-list"] ??
-    (node.attrs["text:continue-numbering"] === "true" ? styleKey : undefined);
-  const continuedFrom = numberingLevel && continueKey ? listEnds.get(continueKey) : undefined;
-  const start =
-    continuedFrom === undefined
-      ? odfListStart(tag === "li" && inOrderedList ? node : numberingLevel)
-      : continuedFrom + 1;
-  if (numberingLevel) {
-    let last = (start ?? 1) - 1;
-    for (const item of node.children)
-      if (item.name === "text:list-item") last = odfListStart(item) ?? last + 1;
-    listEnds.set(styleKey, last);
-    if (node.attrs["xml:id"]) listEnds.set(node.attrs["xml:id"], last);
-  }
-  let attributes = start === undefined ? "" : ` ${tag === "ol" ? "start" : "value"}="${start}"`;
-  const format = numberingLevel?.attrs["style:num-format"] ?? "";
-  if (/^[aAiI]$/.test(format)) attributes += ` type="${format}"`;
-  // Spans on repeated cells or rows would multiply past the preview's table limits.
-  if (tag === "td" && count === 1)
-    for (const [name, attr, max] of [
-      ["colspan", "table:number-columns-spanned", TABLE_PREVIEW_MAX_COLUMNS],
-      ["rowspan", "table:number-rows-spanned", repeatedRow ? 1 : TABLE_PREVIEW_MAX_ROWS],
-    ] as const) {
-      const span = Number(node.attrs[attr]);
-      if (max > 1 && Number.isSafeInteger(span) && span > 1)
-        attributes += ` ${name}="${Math.min(span, max)}"`;
+  const finish = (children: string): string => {
+    if (paragraph && childHidden && !children) return "";
+    const level = node.name === "text:h" ? Number(node.attrs["text:outline-level"]) : NaN;
+    const tag =
+      Number.isSafeInteger(level) && level >= 1
+        ? `h${Math.min(level, 6)}`
+        : numberingLevel
+          ? "ol"
+          : ODF_HTML_TAGS[node.name];
+    if (!tag || (tag === "span" && childHidden)) return children;
+    const count =
+      tag === "tr"
+        ? repeat(node.attrs["table:number-rows-repeated"], TABLE_PREVIEW_MAX_ROWS)
+        : tag === "td"
+          ? repeat(node.attrs["table:number-columns-repeated"], TABLE_PREVIEW_MAX_COLUMNS)
+          : 1;
+    // A list split by a paragraph continues the one it names, or the last one in its style and level.
+    const styleKey = `${nextList[0]}\n${nextList[1]}`;
+    const continueKey =
+      node.attrs["text:continue-list"] ??
+      (node.attrs["text:continue-numbering"] === "true" ? styleKey : undefined);
+    const continuedFrom = numberingLevel && continueKey ? listEnds.get(continueKey) : undefined;
+    const start =
+      continuedFrom === undefined
+        ? odfListStart(tag === "li" && inOrderedList ? node : numberingLevel)
+        : continuedFrom + 1;
+    if (numberingLevel) {
+      let last = (start ?? 1) - 1;
+      for (const item of node.children)
+        if (item.name === "text:list-item") last = odfListStart(item) ?? last + 1;
+      listEnds.set(styleKey, last);
+      if (node.attrs["xml:id"]) listEnds.set(node.attrs["xml:id"], last);
     }
-  const markup = `<${tag}${attributes}>${children}</${tag}>`;
-  reserveMarkup(count * markup.length - children.length);
-  return markup.repeat(count);
+    let attributes = start === undefined ? "" : ` ${tag === "ol" ? "start" : "value"}="${start}"`;
+    const format = numberingLevel?.attrs["style:num-format"] ?? "";
+    if (/^[aAiI]$/.test(format)) attributes += ` type="${format}"`;
+    // Spans on repeated cells or rows would multiply past the preview's table limits.
+    if (tag === "td" && count === 1)
+      for (const [name, attr, max] of [
+        ["colspan", "table:number-columns-spanned", TABLE_PREVIEW_MAX_COLUMNS],
+        ["rowspan", "table:number-rows-spanned", repeatedRow ? 1 : TABLE_PREVIEW_MAX_ROWS],
+      ] as const) {
+        const span = Number(node.attrs[attr]);
+        if (max > 1 && Number.isSafeInteger(span) && span > 1)
+          attributes += ` ${name}="${Math.min(span, max)}"`;
+      }
+    const markup = `<${tag}${attributes}>${children}</${tag}>`;
+    reserveMarkup(output, count * markup.length - children.length);
+    return markup.repeat(count);
+  };
+  return renderChildren(
+    node.children,
+    (child) =>
+      odfHtml(
+        child,
+        output,
+        listStyles,
+        childImageAlt,
+        repeatedRow,
+        nextList,
+        numberingLevel !== undefined,
+        listEnds,
+        childHidden,
+      ),
+    finish,
+  );
 }
 // A drawing can contain paragraphs of its own, even when anchored inside cell text.
 function withoutOdsDrawings(node: XmlNode): XmlNode | undefined {
@@ -319,8 +369,6 @@ export async function openDocument(
   archive: JSZip,
   kind: "odt" | "ods" | "odp",
 ): Promise<OfficeWorkerResult> {
-  markupBytes = 0;
-  odfNotes.length = 0;
   const content = await archive.file("content.xml")?.async("uint8array");
   if (!content?.length) throw new PreviewError({ code: "odf-no-content" });
   const root = parseXml(officeXmlDecoder(content).decode(content));
@@ -449,13 +497,14 @@ export async function openDocument(
             listStyles.set(`${prefix}\n${family}\n${style.attrs["style:name"]}`, style);
         }
   }
+  const output: OdfOutput = { bytes: 0, archive, notes: [] };
   const rendered = [];
   for (const page of pages) {
-    const html = await odfHtml(page, archive, listStyles);
+    const html = await odfHtml(page, output, listStyles);
     rendered.push({
       title: page.attrs["draw:name"] || undefined,
-      html: odfNotes.length
-        ? `${html}${boundedMarkup("<hr>")}${odfNotes.splice(0).join("")}`
+      html: output.notes.length
+        ? `${html}${boundedMarkup(output, "<hr>")}${output.notes.splice(0).join("")}`
         : html,
     });
   }

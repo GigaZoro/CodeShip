@@ -105,7 +105,13 @@ function LinkedIssueRow({
   return compact ? (
     <div className="pb-1.5">
       <SharedTooltipTrigger
-        render={<ThreadDetailsControl part="title" render={<a {...anchorProps} />} />}
+        render={
+          <ThreadDetailsControl
+            usageId="issues.open"
+            part="title"
+            render={<a {...anchorProps} />}
+          />
+        }
         label={
           <>
             <div className="flex min-w-0 items-center gap-2">{lines}</div>
@@ -176,6 +182,7 @@ export function ThreadDetailsIssueRows({
         </div>
       ) : null}
       <ThreadDetailsMoreButton
+        usageId="issues.more"
         expanded={expanded}
         remaining={rest.length}
         onToggle={() => setExpandedThread(expanded ? null : threadKey)}

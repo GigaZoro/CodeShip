@@ -6,10 +6,9 @@ const path = require("node:path");
 const {
   REMOTE_HOST_ENV,
   STAGING_REF_PREFIX,
-  landRemote,
-  main,
   testing: { probeRemoteHost, selectRemoteHost },
 } = require("./landing-turn.cjs");
+const { landRemote, main } = require("./landing-turn.api.testkit.cjs");
 const { REMOTE_FALLBACKS } = require("./landing-record.cjs");
 const { setup } = require("./landing-turn.repo.testkit.cjs");
 const { recordsOf } = require("./landing-turn.records.testkit.cjs");
@@ -194,15 +193,21 @@ test("AB#8737: only a transient probe failure is probed again before the landing
     });
     assert.deepEqual(seen.sort(), ["box-a", "box-a", "box-b", "box-b"]);
 
-    // By default the second probe waits PROBE_RETRY_MS on the injected timer, not a real sleep.
+    // By default the second probe waits PROBE_RETRY_MS on the injected timer, not a real sleep. The read of main
+    // before the probes arms its fetch's time limit on that timer too: those are limits, not waits.
     const delays = [];
+    const mainCallMs = 5000;
     await landRemote({
       cwd: local,
       hosts: "box",
+      mainCallMs,
       after: (ms, run) => (delays.push(ms), setImmediate(run), () => {}),
       probeHost: async ({ host }) => ({ host, ok: false, reason: "x", fallback: "timeout" }),
     });
-    assert.deepEqual(delays, [2000]);
+    assert.deepEqual(
+      delays.filter((ms) => ms !== mainCallMs),
+      [2000],
+    );
 
     // A blip that clears on the second probe goes on to the remote landing.
     let probes = 0;

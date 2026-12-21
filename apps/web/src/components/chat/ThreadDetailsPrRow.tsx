@@ -470,6 +470,7 @@ export function ThreadDetailsPrRow({
       <SharedTooltipTrigger
         render={
           <ThreadDetailsControl
+            usageId="prs.stop-watching"
             type="button"
             variant="ghost"
             size="sm"
@@ -504,6 +505,7 @@ export function ThreadDetailsPrRow({
       <TooltipTrigger
         render={
           <ThreadDetailsControl
+            usageId="prs.open"
             type="button"
             variant="ghost"
             size="sm"
@@ -546,7 +548,13 @@ export function ThreadDetailsPrRow({
                 checksState={checksRollup}
                 checks={detail.checks}
                 variant="count"
-                render={<ThreadDetailsControl part="meta" className="min-w-0 shrink" />}
+                render={
+                  <ThreadDetailsControl
+                    usageId="prs.checks"
+                    part="meta"
+                    className="min-w-0 shrink"
+                  />
+                }
               />
             ) : null}
             {watchControl("icon")}
@@ -555,6 +563,7 @@ export function ThreadDetailsPrRow({
               <SharedTooltipTrigger
                 render={
                   <ThreadDetailsControl
+                    usageId="prs.action"
                     type="button"
                     variant="ghost"
                     size="sm"

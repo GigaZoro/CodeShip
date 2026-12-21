@@ -53,6 +53,7 @@
         // Run by hand to rewrite a ratchet rule's baseline; the lint messages name it.
         "lint-baseline.ts",
         "upstream-drift-radar.mjs",
+        "refresh-server-test-durations.ts",
         "upstream-sync.ts",
         "smoke-cli-archive.ts",
         "verify-windows-desktop-artifact.ts",
@@ -75,7 +76,6 @@
         // run-replay-recorder.ts selects the recorder by filename.
         "scripts/record-claude-agent-sdk-replay-fixture.ts",
         "scripts/record-codex-app-server-replay-fixture.ts",
-        "scripts/update-test-shard-weights.ts",
         "scripts/verify-background-live.ts",
         "src/provider/testFixtures/*.mjs",
         // The upgrade chaos harness starts these as processes and preloads.
