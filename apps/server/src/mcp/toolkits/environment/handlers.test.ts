@@ -665,6 +665,7 @@ it.effect("reports the build it runs, which an older linked machine leaves out",
     const fixCommit = "a".repeat(40);
     const dependencies = Layer.mergeAll(
       ThreadCommandExecutor.layer,
+      layerHostResources,
       Layer.succeed(McpInvocationContext.McpInvocationContext, {
         environmentId,
         requestNamespace: "client:build",

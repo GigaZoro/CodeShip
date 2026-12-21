@@ -578,7 +578,10 @@ describe("sidebar thread menu on a phone", () => {
     await using screen = await render(
       <SidebarProvider>
         <MobileSheetProbe />
-        <Sidebar routeReveal={{ observedKey: null, pendingKey: null, widenedKey: null }} />
+        <Sidebar
+          routeReveal={{ observedKey: null, pendingKey: null, widenedKey: null }}
+          needsYouPanelTarget={null}
+        />
       </SidebarProvider>,
     );
     await userEvent.click(screen.getByRole("button", { name: "Sheet closed" }));
@@ -607,7 +610,10 @@ describe("sidebar thread menu on a phone", () => {
     await using screen = await render(
       <SidebarProvider>
         <MobileSheetProbe />
-        <Sidebar routeReveal={{ observedKey: null, pendingKey: null, widenedKey: null }} />
+        <Sidebar
+          routeReveal={{ observedKey: null, pendingKey: null, widenedKey: null }}
+          needsYouPanelTarget={null}
+        />
       </SidebarProvider>,
     );
     await userEvent.click(screen.getByRole("button", { name: "Sheet closed" }));
@@ -649,7 +655,10 @@ describe("sidebar selection menu", () => {
     });
     await using screen = await render(
       <SidebarProvider>
-        <Sidebar routeReveal={{ observedKey: null, pendingKey: null, widenedKey: null }} />
+        <Sidebar
+          routeReveal={{ observedKey: null, pendingKey: null, widenedKey: null }}
+          needsYouPanelTarget={null}
+        />
       </SidebarProvider>,
     );
     await expect.element(screen.getByText("Thread 1").first()).toBeInTheDocument();

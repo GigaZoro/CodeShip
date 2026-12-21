@@ -532,7 +532,10 @@ describe("TextGeneration usage limits", () => {
         expect(result._tag).toBe(scenario.expected.length ? "Success" : "Failure");
       }).pipe(
         Effect.provide(
-          ProjectionStore.layer.pipe(Layer.provideMerge(SqlitePersistence.layerMemory)),
+          ProjectionStore.layer.pipe(
+            Layer.provide(NodeCrypto.layerDigest),
+            Layer.provideMerge(SqlitePersistence.layerMemory),
+          ),
         ),
       ),
   );
@@ -549,7 +552,12 @@ describe("TextGeneration usage limits", () => {
         expect(harness.calls).toEqual([]);
       }
     }).pipe(
-      Effect.provide(ProjectionStore.layer.pipe(Layer.provideMerge(SqlitePersistence.layerMemory))),
+      Effect.provide(
+        ProjectionStore.layer.pipe(
+          Layer.provide(NodeCrypto.layerDigest),
+          Layer.provideMerge(SqlitePersistence.layerMemory),
+        ),
+      ),
     ),
   );
   it.effect(

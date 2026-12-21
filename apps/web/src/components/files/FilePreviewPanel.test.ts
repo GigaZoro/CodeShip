@@ -645,7 +645,7 @@ Third}`;
     }
   });
 
-  it("reuses rendered EPUB chapters for repeated spine refs while accounting for their budget", async () => {
+  it("renders repeated EPUB spine refs on demand", async () => {
     const archive = new JSZip()
       .file(
         "META-INF/container.xml",
@@ -663,15 +663,13 @@ Third}`;
         "once.xhtml",
         `<html><head><title>Once</title></head><body>${"<wbr/>".repeat(1_000)}<p>Unique</p></body></html>`,
       );
-    const sharedRead = vi.spyOn(archive.file("shared.xhtml")!, "async");
-    const result = await openEpub(archive);
-    if (result.type !== "document") throw new Error("Expected document");
-    expect(result.pages).toEqual([
+    const book = await openEpub(archive);
+    const pages = await Promise.all([book.page(0), book.page(1), book.page(2)]);
+    expect(pages.map(({ title, html }) => ({ title, html }))).toEqual([
       { title: "Shared", html: "<p>Repeated</p>" },
       { title: "Once", html: "<p>Unique</p>" },
       { title: "Shared", html: "<p>Repeated</p>" },
     ]);
-    expect(sharedRead).toHaveBeenCalledTimes(1);
   });
 
   it("reads saved notebook cells and preferred outputs without executing code", () => {

@@ -131,7 +131,13 @@ export function ThreadBackgroundWorkSheet({ route }: StaticScreenProps<Backgroun
             );
           })}
           {undelivered?.items.map((item) => (
-            <UndeliveredResultRow key={item.taskId} item={item} onOpen={openThread} />
+            <UndeliveredResultRow
+              key={item.taskId}
+              item={item}
+              onOpen={(threadId) =>
+                openThread({ environmentId: target.environmentId, threadId }, item.label)
+              }
+            />
           ))}
         </>
       )}

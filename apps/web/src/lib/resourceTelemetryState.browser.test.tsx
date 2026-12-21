@@ -362,7 +362,7 @@ it.each([
 
     await using screen = await render(
       <RegistryContext.Provider value={fixture.registry}>
-        <ResourceTelemetryDiagnostics environmentId={environmentId} />
+        <ResourceTelemetryDiagnostics environmentLabel="Desk" environmentId={environmentId} />
       </RegistryContext.Provider>,
     );
     const processDetail = screen.getByText(/^\d+ starts? · \d+ exits?$/);

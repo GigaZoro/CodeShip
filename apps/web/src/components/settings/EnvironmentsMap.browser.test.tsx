@@ -36,6 +36,7 @@ vi.mock(import("../../state/environments"), async (original) => ({
           enabled: true,
         },
         connection: { phase: "connected", error: null, traceId: null },
+        lastSeenAt: null,
         refusedRouteIds: [],
         serverConfig: null,
       },

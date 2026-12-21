@@ -354,6 +354,7 @@ it("keeps the mobile compatibility explanation in coverage and the short status 
     isConnected: true,
     canReadDiagnostics: true,
     usageSettingsKey: "settings",
+    accessRequests: [],
     error: null,
     summary: null,
   };
@@ -435,6 +436,7 @@ function liveEnvironment(id: string, label: string): EnvironmentUsageStatus {
     isConnected: true,
     canReadDiagnostics: true,
     usageSettingsKey: "settings",
+    accessRequests: [],
     error: null,
     summary: null,
   };

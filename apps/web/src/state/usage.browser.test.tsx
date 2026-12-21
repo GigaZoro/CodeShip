@@ -142,6 +142,7 @@ function setup() {
     error: null,
     summary,
     usageSettingsKey: "prices-a",
+    accessRequests: [],
   };
   state.environments = [answered];
   return { window, answered, summary };

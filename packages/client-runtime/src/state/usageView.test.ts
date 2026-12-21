@@ -137,6 +137,7 @@ function status(
     summary: summary({ host: label }),
     canReadDiagnostics: true,
     usageSettingsKey: "settings",
+    accessRequests: [],
     ...overrides,
   };
 }

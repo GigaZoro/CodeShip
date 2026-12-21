@@ -111,6 +111,7 @@ function failedScan(error: string): EnvironmentUsageStatus {
     canReadDiagnostics: true,
     error,
     usageSettingsKey: "settings",
+    accessRequests: [],
   };
 }
 

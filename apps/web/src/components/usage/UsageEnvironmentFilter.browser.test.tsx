@@ -39,6 +39,7 @@ it.each([
       canReadDiagnostics: true,
       error: null,
       usageSettingsKey: "settings",
+      accessRequests: [],
       summary: {
         contractVersion: USAGE_CONTRACT_VERSION,
         readAt: "2026-11-21T12:00:00.000Z",

@@ -322,6 +322,7 @@ function reading(window: UsageSummaryInput, response = state.response): Environm
     isConnected: true,
     canReadDiagnostics: response !== "revoked",
     usageSettingsKey: "settings",
+    accessRequests: [],
     error:
       response === "revoked"
         ? "Diagnostics access was revoked."
