@@ -55,6 +55,29 @@ describe("resolveSubagentRowPresentation", () => {
     expect(row.tone).toBe("failed");
   });
 
+  it("identifies a failed background command even when a delegate reports the same exit", () => {
+    const failed = {
+      ...base,
+      origin: "app_owned" as const,
+      title: "Reproducing release receipt replacement",
+      status: "failed" as const,
+      result: "Exited with code 1 after 55s.",
+    };
+    const command = {
+      ...failed,
+      childThreadId: null,
+      command: { command: "vp test run", cwd: "/repo", logPath: "/logs/test", timeoutMinutes: 5 },
+    };
+
+    expect(resolveSubagentRowPresentation(command)).toMatchObject({
+      statusLabel: "Command failed",
+      detail: failed.result,
+      tone: "failed",
+      canOpenThread: false,
+    });
+    expect(resolveSubagentRowPresentation(failed).statusLabel).toBe("Failed");
+  });
+
   it("falls back to a trimmed prompt when the agent has no title", () => {
     const long = resolveSubagentRowPresentation({ ...base, prompt: "x".repeat(200) });
     const emoji = resolveSubagentRowPresentation({

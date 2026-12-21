@@ -1,6 +1,7 @@
 import { msg, t, tn } from "@t3tools/shared/i18n";
 import type {
   ModelSelection,
+  OrchestrationV2Subagent,
   OrchestrationV2TurnItemStatus,
   OrchestrationV2ThreadShell,
   OrchestrationProjectShell,
@@ -9,19 +10,36 @@ import type {
 import { formatModelSlugName, resolveSelectableModel } from "@t3tools/shared/model";
 import { fileDisplayName } from "@t3tools/shared/path";
 import { resolveModelShortName } from "../providerClients.ts";
-import { isTerminalSubagentStatus } from "./subagentRuntime.ts";
+import { isActiveSubagentStatus, isTerminalSubagentStatus } from "./subagentRuntime.ts";
+
+type TaskIdentity = Pick<OrchestrationV2Subagent, "childThreadId" | "remoteChild" | "command"> & {
+  readonly origin?: OrchestrationV2Subagent["origin"];
+};
+
+export function isBackgroundCommand(task: TaskIdentity) {
+  return (
+    task.origin === "app_owned" &&
+    task.command !== undefined &&
+    task.childThreadId === null &&
+    task.remoteChild === undefined
+  );
+}
 
 export function subagentGroupSummary(
-  members: ReadonlyArray<{ readonly status: OrchestrationV2TurnItemStatus }>,
+  members: ReadonlyArray<TaskIdentity & { readonly status: OrchestrationV2TurnItemStatus }>,
 ) {
-  const active = members.some(
-    ({ status }) => status === "pending" || status === "running" || status === "waiting",
-  );
+  let commands = 0;
+  for (const member of members) {
+    if (isBackgroundCommand(member)) commands += 1;
+  }
   return {
-    label: active
-      ? tn(members.length, "Kicked off {count} subagent", "Kicked off {count} subagents")
-      : tn(members.length, "Ran {count} subagent", "Ran {count} subagents"),
-    active,
+    label:
+      commands === 0
+        ? tn(members.length, "{count} subagent", "{count} subagents")
+        : commands === members.length
+          ? tn(commands, "{count} command", "{count} commands")
+          : tn(members.length, "{count} task", "{count} tasks"),
+    active: members.some(({ status }) => isActiveSubagentStatus(status)),
     failed: members.some(({ status }) => status === "failed"),
   };
 }

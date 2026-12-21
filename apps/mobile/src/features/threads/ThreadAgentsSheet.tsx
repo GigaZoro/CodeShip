@@ -1,5 +1,6 @@
 import { t } from "../../lib/i18n";
 import { useAtomValue } from "@effect/atom-react";
+import { isBackgroundCommand } from "@t3tools/client-runtime/state/subagent-display";
 import {
   deriveWorkflowGroups,
   projectedSubagentsToRuntime,
@@ -173,11 +174,13 @@ function AgentRow(props: {
         accessible
         className="min-w-0 flex-1"
         accessibilityHint={
-          subagent.remoteChild === undefined
-            ? t("Provider-managed agent. Its work appears in the transcript.")
-            : t("Runs on {machine}. Connect to it to open its thread.", {
-                machine: subagent.remoteChild.label,
-              })
+          isBackgroundCommand(subagent)
+            ? t("Background command")
+            : subagent.remoteChild === undefined
+              ? t("Provider-managed agent. Its work appears in the transcript.")
+              : t("Runs on {machine}. Connect to it to open its thread.", {
+                  machine: subagent.remoteChild.label,
+                })
         }
       >
         {row}

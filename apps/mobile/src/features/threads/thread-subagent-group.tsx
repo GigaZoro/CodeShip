@@ -1,4 +1,4 @@
-import { t, tn } from "../../lib/i18n";
+import { t } from "../../lib/i18n";
 import { useAtomValue } from "@effect/atom-react";
 import { StackActions, useNavigation } from "@react-navigation/native";
 import { scopeThreadRef } from "@t3tools/client-runtime/environment";
@@ -6,7 +6,11 @@ import {
   resolveProviderInstanceDisplayName,
   shouldShowInstanceBadge,
 } from "@t3tools/client-runtime/state/provider-instance-display";
-import { summarizeSubagentStatuses } from "@t3tools/client-runtime/state/subagent-display";
+import {
+  isBackgroundCommand,
+  subagentGroupSummary,
+  summarizeSubagentStatuses,
+} from "@t3tools/client-runtime/state/subagent-display";
 import { isActiveSubagentStatus } from "@t3tools/client-runtime/state/subagentRuntime";
 import type {
   EnvironmentId,
@@ -124,6 +128,7 @@ export function ThreadSubagentGroup(props: {
     return {
       ...item,
       item,
+      command: live?.command ?? item.command,
       status: live?.status ?? item.status,
       startedAt: live?.startedAt ?? item.startedAt,
       completedAt: live?.completedAt ?? item.completedAt,
@@ -135,7 +140,7 @@ export function ThreadSubagentGroup(props: {
   });
   const reach = useLinkedThreadReach(props.environmentId, agents);
   const grouped = agents.length > 1;
-  const label = tn(agents.length, "{count} subagent", "{count} subagents");
+  const { label, active, failed } = subagentGroupSummary(agents);
   const summary = summarizeSubagentStatuses(agents.map((agent) => agent.status));
   const expanded = props.expandedRows[props.anchorKey] ?? false;
   const serverConfigs = useServerConfigs();
@@ -172,10 +177,7 @@ export function ThreadSubagentGroup(props: {
               numberOfLines={1}
               className={cn(
                 "text-2xs text-foreground-muted",
-                agents.some((agent) => isActiveSubagentStatus(agent.status))
-                  ? "text-adaptive-sky-600-400"
-                  : agents.some((agent) => agent.status === "failed") &&
-                      "text-adaptive-rose-600-400",
+                active ? "text-adaptive-sky-600-400" : failed && "text-adaptive-rose-600-400",
               )}
             >
               {summary}
@@ -205,13 +207,15 @@ export function ThreadSubagentGroup(props: {
                 accessible
                 accessibilityRole={target === null ? undefined : "link"}
                 accessibilityHint={
-                  target === null
-                    ? t("Provider-managed agent")
-                    : target.linked === undefined
-                      ? t("Opens this agent's thread")
-                      : t("Opens a read-only view of this agent's thread on {label}", {
-                          label: target.linked.label,
-                        })
+                  isBackgroundCommand(agent)
+                    ? t("Background command")
+                    : target === null
+                      ? t("Provider-managed agent")
+                      : target.linked === undefined
+                        ? t("Opens this agent's thread")
+                        : t("Opens a read-only view of this agent's thread on {label}", {
+                            label: target.linked.label,
+                          })
                 }
                 disabled={target === null}
                 onPress={() => {

@@ -105,6 +105,7 @@ export function SubagentRowDetail(props: {
 }
 
 export function SubagentTooltipContent(props: {
+  isCommand?: boolean;
   title: string;
   model: string | null;
   providerInstanceId: ProviderInstanceId;
@@ -222,7 +223,7 @@ export function SubagentTooltipContent(props: {
       <div className="flex min-w-0 items-center justify-between gap-4">
         <span
           className={cn(
-            "inline-flex items-center gap-1 rounded-sm font-medium capitalize",
+            "inline-flex items-center gap-1 rounded-sm font-medium",
             working
               ? "text-info"
               : failed
@@ -233,23 +234,27 @@ export function SubagentTooltipContent(props: {
           )}
         >
           <StatusIcon aria-hidden className="size-3 shrink-0" />
-          {props.status === "idle"
-            ? t("idle")
-            : props.status === "pending"
-              ? t("pending")
-              : props.status === "running"
-                ? t("running")
-                : props.status === "waiting"
-                  ? t("waiting")
-                  : props.status === "completed"
-                    ? t("completed")
-                    : props.status === "failed"
-                      ? t("failed")
-                      : props.status === "cancelled"
-                        ? t("cancelled")
-                        : props.status === "interrupted"
-                          ? t("interrupted")
-                          : (props.status as string).replaceAll("_", " ")}
+          <span className="first-letter:uppercase">
+            {props.status === "idle"
+              ? t("idle")
+              : props.status === "pending"
+                ? t("pending")
+                : props.status === "running"
+                  ? t("running")
+                  : props.status === "waiting"
+                    ? t("waiting")
+                    : props.status === "completed"
+                      ? t("completed")
+                      : props.status === "failed"
+                        ? props.isCommand
+                          ? t("Command failed")
+                          : t("failed")
+                        : props.status === "cancelled"
+                          ? t("cancelled")
+                          : props.status === "interrupted"
+                            ? t("interrupted")
+                            : (props.status as string).replaceAll("_", " ")}
+          </span>
         </span>
         {props.elapsed}
       </div>
