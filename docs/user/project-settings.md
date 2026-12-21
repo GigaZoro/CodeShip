@@ -86,9 +86,10 @@ setting, or select **Automatic** on mobile, to restore that behavior. A saved ch
 if its provider becomes unavailable; set up that provider again or choose another model.
 
 Turn on **Use the last picked model** to reuse the model you last picked on this device, including
-Auto. Until you pick one, new threads use the default model. If the last provider is unavailable on
-another machine, check the model in the composer before sending. On web and desktop, select a single
-machine in Settings to preview that choice. Scheduled tasks and threads that agents start are unaffected.
+Auto. Until you pick one, new threads use the default model. If the last provider or Auto is
+unavailable on another machine, check the model in the composer before sending. On web and desktop,
+select a single machine in Settings to preview that choice. Scheduled tasks and threads that agents
+start are unaffected.
 
 Scheduled tasks have their own default in **Settings → Providers & models → Models → Scheduled tasks** on web or
 desktop, or **Scheduled tasks** on mobile: Auto, a model, or **Same as default**, which

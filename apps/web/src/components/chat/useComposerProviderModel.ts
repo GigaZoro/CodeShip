@@ -115,3 +115,19 @@ export function resolveComposerProviderModel(
     quotaAwareAutoSelection: modelState.quotaAwareAutoSelection,
   };
 }
+
+export function resolveComposerProviderAvailability(input: {
+  readonly threadStarted: boolean;
+  readonly multipleModelSelections?: ReadonlyArray<ModelSelection> | null;
+  readonly quotaAwareAutoSelection: ModelSelection | null;
+  readonly supportsQuotaAwareAuto: boolean;
+  readonly selectedProviderEntry: ProviderInstanceEntry | undefined;
+}) {
+  const multiple = input.multipleModelSelections ?? null;
+  const freshAuto =
+    !input.threadStarted && multiple === null ? input.quotaAwareAutoSelection : null;
+  const noProviderAvailable = freshAuto
+    ? !input.supportsQuotaAwareAuto
+    : input.selectedProviderEntry === undefined && multiple === null;
+  return { freshAuto, noProviderAvailable };
+}

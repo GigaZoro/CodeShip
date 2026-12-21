@@ -15,7 +15,10 @@ import {
   resolveProjectDefaultProviderModelSelection,
   type ProviderInstanceEntry,
 } from "../../providerInstances";
-import { resolveComposerProviderModel } from "../chat/useComposerProviderModel";
+import {
+  resolveComposerProviderAvailability,
+  resolveComposerProviderModel,
+} from "../chat/useComposerProviderModel";
 
 export interface DefaultModelSettingsPresentation {
   readonly selection: ModelSelection | null;
@@ -30,6 +33,7 @@ export function newThreadModelOverride(input: {
   readonly providers: ReadonlyArray<ServerProvider>;
   readonly settings: UnifiedSettings;
   readonly projectId: ProjectId | null;
+  readonly supportsQuotaAwareAuto: boolean;
   readonly now: number;
 }) {
   const { selection, fallback } = resolveNewThreadModelSelection({
@@ -44,9 +48,12 @@ export function newThreadModelOverride(input: {
   });
   const pick = input.lastPicked;
   if (input.settings.newThreadsUseLastModel && pick) {
-    if (pick.quotaAwareAuto) return { reason: "lastPicked", selection: pick } as const;
     // A fresh draft copies picks for every provider. Switching machines can activate a different one.
     const base = fallback ? selection : input.defaultSelection;
+    const modelSelectionByProvider =
+      input.modelSelectionByProvider[pick.instanceId] !== undefined
+        ? input.modelSelectionByProvider
+        : { ...input.modelSelectionByProvider, [pick.instanceId]: pick };
     const composer = resolveComposerProviderModel(
       {
         providerStatuses: input.providers,
@@ -61,10 +68,22 @@ export function newThreadModelOverride(input: {
       },
       {
         activeProvider: pick.instanceId,
-        modelSelectionByProvider: input.modelSelectionByProvider,
+        modelSelectionByProvider,
         modelSelectionExplicit: false,
       },
     );
+    const { freshAuto, noProviderAvailable } = resolveComposerProviderAvailability({
+      threadStarted: false,
+      quotaAwareAutoSelection: composer.quotaAwareAutoSelection,
+      supportsQuotaAwareAuto: input.supportsQuotaAwareAuto,
+      selectedProviderEntry: composer.selectedProviderEntry,
+    });
+    if (noProviderAvailable) {
+      return { reason: "unavailable", selection: null } as const;
+    }
+    if (freshAuto) {
+      return { reason: "lastPicked", selection: freshAuto } as const;
+    }
     const entry = composer.selectedProviderEntry;
     if (!entry || !composer.selectedModel)
       return { reason: "unavailable", selection: null } as const;
@@ -78,7 +97,9 @@ export function newThreadModelOverride(input: {
       ? ({ reason: "lastPicked", selection: pick } as const)
       : ({ reason: "substitute", selection: current } as const);
   }
-  return fallback && selection ? ({ reason: "fallback", selection } as const) : null;
+  if (!fallback || !selection) return null;
+  if (selection.quotaAwareAuto && !input.supportsQuotaAwareAuto) return null;
+  return { reason: "fallback", selection } as const;
 }
 
 export function newThreadModelLabel(

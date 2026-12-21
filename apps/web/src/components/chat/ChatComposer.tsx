@@ -307,7 +307,10 @@ import {
   runtimeModeLimitsTarget,
   useProviderRuntimeModeLimits,
 } from "../../state/runtimeModeLimits";
-import { useComposerProviderModel } from "./useComposerProviderModel";
+import {
+  resolveComposerProviderAvailability,
+  useComposerProviderModel,
+} from "./useComposerProviderModel";
 import { useComposerImageGroups } from "./useComposerImageGroups";
 import { useComposerStash } from "./useComposerStash";
 import { useComposerContextImport } from "./useComposerContextImport";
@@ -1039,11 +1042,13 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
     lockedInstanceId:
       activeThread?.runtime?.providerInstanceId ?? activeThreadModelSelection?.instanceId,
   });
-  const freshAuto =
-    !threadStarted && multipleModelSelections === null ? quotaAwareAutoSelection : null;
-  const noProviderAvailable = freshAuto
-    ? !supportsQuotaAwareAuto
-    : selectedProviderEntry === undefined && multipleModelSelections === null;
+  const { freshAuto, noProviderAvailable } = resolveComposerProviderAvailability({
+    threadStarted,
+    multipleModelSelections,
+    quotaAwareAutoSelection,
+    supportsQuotaAwareAuto,
+    selectedProviderEntry,
+  });
   const providerCatalogPending = noProviderAvailable && !providerCatalogKnown;
   const showProviderUnavailable = noProviderAvailable && !providerCatalogPending;
   const providerSetupInstanceId = noProviderAvailable

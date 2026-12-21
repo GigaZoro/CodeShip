@@ -4,6 +4,7 @@ import { createModelSelection } from "@t3tools/shared/model";
 import { describe, expect, it } from "vite-plus/test";
 
 import { providerInstanceEntriesFor } from "../../providerInstances";
+import { resolveComposerProviderAvailability } from "../chat/useComposerProviderModel";
 import {
   resolveDefaultModelSettingsPresentation,
   newThreadModelLabel,
@@ -101,6 +102,7 @@ describe("resolveDefaultModelSettingsPresentation", () => {
       defaultSelection: savedClaude,
       lastPicked: savedClaude,
       modelSelectionByProvider: { [claudeId]: savedClaude },
+      supportsQuotaAwareAuto: true,
       now: Date.parse(checkedAt),
     };
     expect(newThreadModelOverride(input)).toMatchObject({
@@ -120,6 +122,20 @@ describe("resolveDefaultModelSettingsPresentation", () => {
         settings: { ...settings, newThreadsUseLastModel: true },
       }),
     ).toMatchObject({ reason: "lastPicked", selection: savedClaude });
+    const autoFallback = { ...fallbackSelection, quotaAwareAuto: true };
+    expect(
+      newThreadModelOverride({
+        ...input,
+        settings: { ...settings, fallbackModelSelection: autoFallback },
+      }),
+    ).toMatchObject({ reason: "fallback", selection: autoFallback });
+    expect(
+      newThreadModelOverride({
+        ...input,
+        supportsQuotaAwareAuto: false,
+        settings: { ...settings, fallbackModelSelection: autoFallback },
+      }),
+    ).toBeNull();
   });
 
   it("keeps the saved model and explains why when its provider cannot run", () => {
@@ -201,6 +217,7 @@ describe("new thread settings on another machine", () => {
     modelSelectionByProvider: { [claudeId]: savedClaude },
     providers: codexOnly,
     projectId: null,
+    supportsQuotaAwareAuto: true,
     now: Date.parse("2026-01-01T10:00:00Z"),
   };
 
@@ -252,7 +269,7 @@ describe("new thread settings on another machine", () => {
     expect(newThreadModelLabel(codex, entries)).toBe("Codex · gpt-5.6");
   });
 
-  it("keeps Auto independent of the placeholder provider", () => {
+  it("keeps Auto independent of the placeholder provider and checks Auto support", () => {
     const auto = { ...savedClaude, quotaAwareAuto: true };
     expect(
       newThreadModelOverride({
@@ -264,5 +281,61 @@ describe("new thread settings on another machine", () => {
       reason: "lastPicked",
       selection: auto,
     });
+    expect(
+      newThreadModelOverride({
+        ...input,
+        supportsQuotaAwareAuto: false,
+        lastPicked: auto,
+        modelSelectionByProvider: { [claudeId]: auto },
+      }),
+    ).toMatchObject({
+      reason: "unavailable",
+      selection: null,
+    });
+    expect(
+      newThreadModelOverride({
+        ...input,
+        providers: claudeAndCodex,
+        supportsQuotaAwareAuto: false,
+        lastPicked: auto,
+        modelSelectionByProvider: { [claudeId]: auto },
+      }),
+    ).toMatchObject({
+      reason: "unavailable",
+      selection: null,
+    });
+    expect(
+      resolveComposerProviderAvailability({
+        threadStarted: false,
+        quotaAwareAutoSelection: auto,
+        supportsQuotaAwareAuto: false,
+        selectedProviderEntry: entries[0],
+      }),
+    ).toEqual({ freshAuto: auto, noProviderAvailable: true });
+    expect(
+      resolveComposerProviderAvailability({
+        threadStarted: false,
+        quotaAwareAutoSelection: auto,
+        supportsQuotaAwareAuto: true,
+        selectedProviderEntry: undefined,
+      }),
+    ).toEqual({ freshAuto: auto, noProviderAvailable: false });
+    expect(
+      resolveComposerProviderAvailability({
+        threadStarted: true,
+        quotaAwareAutoSelection: auto,
+        supportsQuotaAwareAuto: false,
+        selectedProviderEntry: entries[0],
+      }),
+    ).toEqual({ freshAuto: null, noProviderAvailable: false });
+    expect(
+      resolveComposerProviderAvailability({
+        threadStarted: false,
+        multipleModelSelections: [codex],
+        quotaAwareAutoSelection: auto,
+        supportsQuotaAwareAuto: false,
+        selectedProviderEntry: undefined,
+      }),
+    ).toEqual({ freshAuto: null, noProviderAvailable: false });
   });
 });

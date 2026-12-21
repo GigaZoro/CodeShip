@@ -166,6 +166,8 @@ function useNewThreadModelNote(state: ReturnType<typeof useDefaultModelState>) {
     settings: state.settings,
     providers: state.providers,
     projectId: state.projectId,
+    supportsQuotaAwareAuto:
+      state.representative.serverConfig.environment.capabilities.quotaAwareAuto === true,
     now,
   });
   if (!override) return null;
