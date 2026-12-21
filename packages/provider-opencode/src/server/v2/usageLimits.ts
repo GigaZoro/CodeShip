@@ -140,6 +140,7 @@ export const readServerUsageLimits = Effect.fn("OpenCode2Client.usageLimits")(fu
           label: `Go · ${label}`,
           usedPercent: meter.limited ? 100 : clampPercent(meter.percent),
           resetsAt: resetTime(meter.resetsAt),
+          ...(key === "rolling" ? {} : { refillKind: "renew" }),
           ...(duration === undefined ? {} : { windowDurationMins: duration }),
         });
       }

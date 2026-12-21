@@ -21,8 +21,20 @@ const SESSION_MINS = 5 * 60;
 const WEEK_MINS = 7 * 24 * 60;
 
 const RATE_WINDOWS = [
-  { id: "five_hour", kind: "session", label: "Session", windowDurationMins: SESSION_MINS },
-  { id: "seven_day", kind: "weekly", label: "Weekly", windowDurationMins: WEEK_MINS },
+  {
+    id: "five_hour",
+    kind: "session",
+    label: "Session",
+    windowDurationMins: SESSION_MINS,
+    refillKind: "renew",
+  },
+  {
+    id: "seven_day",
+    kind: "weekly",
+    label: "Weekly",
+    windowDurationMins: WEEK_MINS,
+    refillKind: "renew",
+  },
   { id: "seven_day_opus", ...weeklyFamily("Opus") },
   { id: "seven_day_sonnet", ...weeklyFamily("Sonnet") },
 ] as const;
@@ -87,6 +99,7 @@ function weeklyFamily(displayName: string) {
     kind: "weekly",
     label: `Weekly · ${displayName}`,
     windowDurationMins: WEEK_MINS,
+    refillKind: "renew",
     model: displayName,
   } as const;
 }

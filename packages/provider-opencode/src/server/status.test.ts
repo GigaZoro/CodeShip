@@ -88,6 +88,10 @@ it.effect("reads Go limits with the instance's XDG credentials and preserves res
       Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
     );
     NodeAssert.equal(limits.unavailable, undefined);
+    NodeAssert.deepEqual(
+      limits.windows.map((window) => window.refillKind),
+      [undefined, "renew", "renew"],
+    );
     NodeAssert.equal(
       limits.credentialFingerprint,
       "aba48e85c981a8edc1c9fb4575121accc7235fa55d0f8689f66f153de5566a37",

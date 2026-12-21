@@ -30,10 +30,12 @@ import {
   withMessageSenderNote,
 } from "@t3tools/contracts/orchestrationV2";
 import type { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
+import { usageLoginAccountKey } from "@t3tools/contracts/providerUsageLimits";
 import { isProviderInstanceBackgroundAllowed } from "@t3tools/contracts/settings";
 import * as ProviderAdapterRegistry from "./ProviderAdapterRegistry.ts";
 import { AccountRouting, creditRefusalMessage } from "./AccountRouting.ts";
 import { readQuotaCoordinatorBrief } from "./autoCoordinatorAccount.ts";
+import { manualQuotaBinding } from "./autoQuotaCapacity.ts";
 import { matchingAutoRoute } from "./autoRouteProof.ts";
 import {
   AutoQuotaFundingUnverified,
@@ -45,7 +47,10 @@ import { McpProviderSessions } from "@t3tools/provider-core/server/McpProviderSe
 
 import { classifyCodexManagedError } from "../provider/CodexManagedErrors.ts";
 import { modelSelectionsEqual } from "@t3tools/shared/model";
-import { AUTH_REFRESH_FAILURE_COOLDOWN_MS } from "@t3tools/shared/usageLimits";
+import {
+  AUTH_REFRESH_FAILURE_COOLDOWN_MS,
+  usageObservationFresh,
+} from "@t3tools/shared/usageLimits";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import { resolveProjectSettings } from "@t3tools/shared/projectSettings";
 import { projectComposerContextForProvider } from "@t3tools/shared/composerContextReferences";
@@ -105,6 +110,7 @@ import * as ProjectSetupScriptRunner from "../project/ProjectSetupScriptRunner.t
 import * as ProjectService from "../project/ProjectService.ts";
 import * as WorktreeSetupTracker from "../project/WorktreeSetupTracker.ts";
 import * as ProviderAuthService from "../provider/ProviderAuthService.ts";
+import { ProviderInstanceRegistry } from "../provider/ProviderInstanceRegistry.ts";
 import * as ProviderRegistry from "../provider/ProviderRegistry.ts";
 import * as ProviderSkills from "../provider/ProviderSkills.ts";
 import * as ServerSettings from "../serverSettings.ts";
@@ -885,6 +891,31 @@ export const layer: Layer.Layer<
     const runtimePolicy = yield* RuntimePolicy.RuntimePolicyV2;
     const mcpSessions = yield* Effect.serviceOption(McpProviderSessions);
     const providerRegistry = yield* Effect.serviceOption(ProviderRegistry.ProviderRegistry);
+    const instances = yield* Effect.serviceOption(ProviderInstanceRegistry);
+    const manualProof = Effect.fn("ProviderTurnStartService.manualProof")(function* (
+      run: OrchestrationV2Run,
+      attempt: OrchestrationV2RunAttempt,
+    ) {
+      if (
+        Option.isNone(instances) ||
+        run.autoRoute !== undefined ||
+        run.providerInstanceId !== attempt.providerInstanceId
+      )
+        return null;
+      const instance = yield* instances.value.getInstance(run.providerInstanceId);
+      if (!instance?.enabled) return null;
+      const snapshot = yield* instance.snapshot.getSnapshot;
+      if (
+        snapshot.driver !== instance.driverKind ||
+        !usageLoginAccountKey(snapshot.driver, snapshot.usageLimits) ||
+        !usageObservationFresh(snapshot.checkedAt, DateTime.toEpochMillis(yield* DateTime.now))
+      )
+        return null;
+      const settings = yield* serverSettings.getSettings.pipe(Effect.option);
+      if (Option.isNone(settings)) return null;
+      const binding = manualQuotaBinding(snapshot, settings.value, run.modelSelection, attempt.id);
+      return binding === null ? null : { instance, binding };
+    });
     const providerAdapters = yield* Effect.serviceOption(
       ProviderAdapterRegistry.ProviderAdapterRegistryV2,
     );
@@ -3132,6 +3163,8 @@ export const layer: Layer.Layer<
           });
           return { _tag: "stop" as const };
         }
+        const beforeOpen =
+          expectedRoute === null ? yield* manualProof(activeRun, activeAttempt) : null;
         const expectedExecutionProfile =
           expectedRoute === null
             ? {}
@@ -4653,6 +4686,7 @@ export const layer: Layer.Layer<
         }
         return {
           _tag: "ready" as const,
+          beforeOpen,
           session,
           loadedProviderThread,
           userText,
@@ -4688,6 +4722,7 @@ export const layer: Layer.Layer<
 
         const {
           session,
+          beforeOpen,
           loadedProviderThread,
           userText,
           slashCommand,
@@ -4775,8 +4810,19 @@ export const layer: Layer.Layer<
           status: "running",
           startedAt: activeRun.startedAt ?? now,
         };
+        // A login can change while the native session opens. Only matching cached
+        // observations can attribute this attempt. Never inherit proof from a retry.
+        const afterOpen = beforeOpen ? yield* manualProof(runningRun, activeAttempt) : null;
+        const { quotaCalibrationBinding: _oldProof, ...pendingAttempt } = activeAttempt;
         const runningAttempt: OrchestrationV2RunAttempt = {
-          ...activeAttempt,
+          ...pendingAttempt,
+          ...(afterOpen &&
+          beforeOpen?.instance === afterOpen.instance &&
+          beforeOpen.binding === afterOpen.binding &&
+          session.driver === afterOpen.instance.driverKind &&
+          session.providerSession.providerInstanceId === runningRun.providerInstanceId
+            ? { quotaCalibrationBinding: afterOpen.binding }
+            : {}),
           providerThreadId: runningProviderThread.id,
           ...(runningProviderThread.nativeThreadRef?.nativeId == null
             ? {}

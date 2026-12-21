@@ -1,9 +1,84 @@
 import type { ModelSelection } from "@t3tools/contracts/modelSelection";
+import * as Option from "effect/Option";
+import * as Schema from "effect/Schema";
+import { quotaTier } from "@t3tools/shared/usageLimits";
 import {
   compareAutoQuotaChoices,
   type AutoQuotaCandidate,
   type AutoQuotaPolicyTime,
 } from "./autoQuotaPolicy.ts";
+import { rankQuota, type QuotaRanking } from "./autoQuotaRanking.ts";
+
+export const MAX_QUOTA_REPLAY_BYTES = 64 * 1024;
+const MAX_ROUTES = 64;
+
+const amount = Schema.Finite.check(Schema.isGreaterThanOrEqualTo(0));
+const optionalAmount = Schema.NullOr(amount);
+const budget = Schema.Struct({
+  remaining: amount,
+  full: amount,
+  reserved: amount,
+  fixedPerHour: optionalAmount,
+  resetAtMs: optionalAmount,
+  refill: optionalAmount,
+  chargeDelayMs: optionalAmount,
+});
+// The allowlist excludes identifiers even if callers later attach them to ranking inputs.
+const row = Schema.Struct({
+  paid: Schema.Boolean,
+  signIn: Schema.Boolean,
+  sameDriver: Schema.Boolean,
+  tierDistance: amount,
+  expiringPlanResetMs: optionalAmount,
+  settled: Schema.Boolean,
+  accepted: optionalAmount,
+  prospective: optionalAmount,
+  draining: Schema.Boolean,
+  room: Schema.NullOr(amount.check(Schema.isLessThanOrEqualTo(100))),
+  pool: Schema.Natural,
+  starts: Schema.Natural,
+  last: optionalAmount,
+  tie: amount,
+  budgets: Schema.NullOr(Schema.Array(budget).check(Schema.isMinLength(1))),
+});
+const snapshot = Schema.fromJsonString(
+  Schema.Struct({
+    version: Schema.Literal(1),
+    ranking: Schema.Struct({
+      nowMs: amount,
+      epochStartMs: amount,
+      expiryHorizonMs: amount,
+      flexibleArrivalsPerHour: optionalAmount,
+      rows: Schema.Array(row).check(Schema.isMinLength(1), Schema.isMaxLength(MAX_ROUTES)),
+    }),
+  }),
+);
+const encodeSnapshot = Schema.encodeOption(snapshot);
+const decodeSnapshot = Schema.decodeOption(snapshot, { onExcessProperty: "error" });
+
+export function encodeQuotaReplay(ranking: QuotaRanking): string | null {
+  // Dropping individual routes could make a bad choice look unavoidable.
+  if (ranking.rows.length > MAX_ROUTES) return null;
+  const detail = encodeSnapshot({ version: 1, ranking });
+  return Option.isSome(detail) && Buffer.byteLength(detail.value) <= MAX_QUOTA_REPLAY_BYTES
+    ? detail.value
+    : null;
+}
+
+export function replayQuotaSnapshot(detail: string) {
+  if (Buffer.byteLength(detail) > MAX_QUOTA_REPLAY_BYTES) return null;
+  const decoded = decodeSnapshot(detail);
+  if (Option.isNone(decoded)) return null;
+  const { ranking } = decoded.value;
+  const decision = rankQuota(ranking);
+  if (!decision) return null;
+  const { winner, eligible } = decision;
+  return {
+    floorViolation: quotaTier(winner) === 2 && eligible.some((r) => quotaTier(r) < 2),
+    moneyViolation: winner.paid && ranking.rows.some((r) => !r.paid),
+    rotation: decision.reason === "provider_rotation",
+  };
+}
 
 /** All choices use the immutable inputs available when the request arrived. */
 export function replayAutoQuotaChoices(

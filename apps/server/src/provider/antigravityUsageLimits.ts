@@ -146,10 +146,12 @@ export function antigravityUsageOutputToLimits(
   const windows: ServerProviderUsageWindow[] = [];
   for (const group of decoded.value.command.data.groups) {
     const groupName = group.name?.trim() || "Antigravity";
+    const scope = groupScope(groupName);
     for (const bucket of group.buckets ?? []) {
       const fraction = bucket.remaining_fraction;
       if (fraction === undefined || !Number.isFinite(fraction)) continue;
-      const window = WINDOWS[bucket.window ?? ""];
+      const window =
+        bucket.window && Object.hasOwn(WINDOWS, bucket.window) ? WINDOWS[bucket.window] : undefined;
       const reset = DateTime.make(bucket.reset_time ?? "");
       // An untouched bucket reports the Unix epoch: its window has not started.
       const resetsAt =
@@ -159,12 +161,13 @@ export function antigravityUsageOutputToLimits(
       windows.push({
         id: bucket.id,
         kind: window?.kind ?? "other",
-        scope: groupScope(groupName),
+        scope,
         label: `${groupName} · ${window?.label ?? (bucket.name?.trim() || "Quota")}`,
         usedPercent: clampPercent((1 - fraction) * 100),
         observedAt: checkedAt,
         ...(resetsAt ? { resetsAt } : {}),
         ...(window ? { windowDurationMins: window.mins } : {}),
+        ...(window && scope !== "unknown" ? { refillKind: "renew" } : {}),
       });
     }
   }

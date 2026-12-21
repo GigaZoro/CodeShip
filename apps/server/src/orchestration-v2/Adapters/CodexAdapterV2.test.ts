@@ -12092,6 +12092,7 @@ describe("CodexAdapterV2 post-settle continuation", () => {
             usedPercent: 100,
             resetsAt: resetAt,
             windowDurationMins: 300,
+            refillKind: "renew",
           },
         ]);
         assert.isFalse(

@@ -512,11 +512,17 @@ describe("Grok usage limits", () => {
       ],
     ] as const) {
       const response = { config: { currentPeriod } };
-      expect
-        .soft(grokUsageResponseToLimits(response, checkedAt).windows)
-        .toEqual([
-          { id: "subscription", kind, label, usedPercent: 0, resetsAt, windowDurationMins },
-        ]);
+      expect.soft(grokUsageResponseToLimits(response, checkedAt).windows).toEqual([
+        {
+          id: "subscription",
+          kind,
+          label,
+          usedPercent: 0,
+          resetsAt,
+          windowDurationMins,
+          refillKind: "renew",
+        },
+      ]);
     }
   });
 
@@ -593,6 +599,7 @@ describe("Grok usage limits", () => {
       usedPercent: 4,
       resetsAt: "2026-10-21T20:51:37.352Z",
       windowDurationMins: 7 * 24 * 60,
+      refillKind: "renew",
     });
     expect(
       window(
@@ -625,6 +632,7 @@ describe("Grok usage limits", () => {
       ).windows;
       expect(window?.resetsAt).toBe("2026-10-21T20:51:37.352Z");
       expect(window).not.toHaveProperty("windowDurationMins");
+      expect(window).not.toHaveProperty("refillKind");
     }
   });
 });

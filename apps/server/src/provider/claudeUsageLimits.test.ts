@@ -48,6 +48,7 @@ describe("claudeUsageResponseToLimits", () => {
             label: "Session",
             usedPercent: 54,
             windowDurationMins: 300,
+            refillKind: "renew",
             resetsAt: "2026-07-18T14:39:00.000Z",
           },
           {
@@ -56,6 +57,7 @@ describe("claudeUsageResponseToLimits", () => {
             label: "Weekly",
             usedPercent: 18.4,
             windowDurationMins: 10080,
+            refillKind: "renew",
             resetsAt: "2026-07-24T08:59:00.000Z",
           },
           {
@@ -64,6 +66,7 @@ describe("claudeUsageResponseToLimits", () => {
             label: "Weekly · Fable",
             usedPercent: 73,
             windowDurationMins: 10080,
+            refillKind: "renew",
             model: "Fable",
             resetsAt: "2026-07-24T08:59:00.000Z",
           },
@@ -73,6 +76,7 @@ describe("claudeUsageResponseToLimits", () => {
             label: "Weekly · Opus",
             usedPercent: 3,
             windowDurationMins: 10080,
+            refillKind: "renew",
             model: "Opus",
           },
           {
@@ -81,6 +85,7 @@ describe("claudeUsageResponseToLimits", () => {
             label: "Weekly · Sonnet",
             usedPercent: 62,
             windowDurationMins: 10080,
+            refillKind: "renew",
             model: "Sonnet",
             resetsAt: "2026-07-24T08:59:00.000Z",
           },
@@ -144,6 +149,7 @@ describe("claudeUsageResponseToLimits", () => {
         label: "Weekly",
         usedPercent: 100,
         windowDurationMins: 10080,
+        refillKind: "renew",
       },
     ]);
   });
@@ -204,6 +210,7 @@ describe("claudeUsageResponseToLimits", () => {
         label: "Session",
         usedPercent: 12,
         windowDurationMins: 300,
+        refillKind: "renew",
       },
       monthlyWindow,
     ]);
@@ -588,6 +595,7 @@ describe("claudeRateLimitEventToUpdate", () => {
           windowDurationMins: 300,
           usedPercent: 20,
           resetsAt: "2026-10-23T12:50:00.000Z",
+          refillKind: "renew",
         },
         {
           id: "seven_day",
@@ -596,6 +604,7 @@ describe("claudeRateLimitEventToUpdate", () => {
           windowDurationMins: 10080,
           usedPercent: 59,
           resetsAt: "2026-10-23T13:00:00.000Z",
+          refillKind: "renew",
         },
       ],
     });
@@ -654,6 +663,7 @@ describe("claudeRateLimitEventToUpdate", () => {
           label: "Weekly",
           usedPercent: 85,
           windowDurationMins: 10080,
+          refillKind: "renew",
           resetsAt: "2026-07-14T03:33:20.000Z",
         },
       ],
@@ -676,6 +686,7 @@ describe("claudeRateLimitEventToUpdate", () => {
           label: "Weekly · Fable",
           usedPercent: 40,
           windowDurationMins: 10080,
+          refillKind: "renew",
           model: "Fable",
         },
       ],

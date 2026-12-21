@@ -81,8 +81,6 @@ import {
   isMeteredAntigravity,
   isSubscriptionAccount,
   meterReadingShowsRoom,
-  accountHeadroomPercent,
-  nextWeeklyResetMs,
   planCapacityExpiresBeforeApiCredit,
   refusalScopeCoversModel,
   usageHoldMs,
@@ -120,6 +118,7 @@ export interface AccountRoutingContext {
     | "fallbackModelSelection"
   >;
   readonly providers: ReadonlyArray<ServerProvider>;
+  readonly activeRuns?: ReadonlyMap<ProviderInstanceId, number>;
   /** Accounts with an uncleared usage refusal, including unknown resets. */
   readonly recordedLimits: ReadonlyMap<
     ProviderInstanceId,
@@ -896,12 +895,9 @@ const SCHEDULED_MIN_RESET_HOURS = 6;
 const SCHEDULED_UNKNOWN_RESET_HOURS = 168;
 
 /** Allowance left per hour until it is lost: spends the plan that would otherwise expire unused. */
-function scheduledAccountScore(provider: ServerProvider, nowMs: number, model: string): number {
-  const reset = nextWeeklyResetMs(provider, nowMs, model);
+function scheduledAccountScore(room: number, reset: number | null, nowMs: number): number {
   const hours = reset === null ? SCHEDULED_UNKNOWN_RESET_HOURS : (reset - nowMs) / 3_600_000;
-  return (
-    accountHeadroomPercent(provider, nowMs, model) / Math.max(hours, SCHEDULED_MIN_RESET_HOURS)
-  );
+  return room / Math.max(hours, SCHEDULED_MIN_RESET_HOURS);
 }
 
 /** Eligible accounts by funding, tool access and health, then final-day allowance and headroom. */
@@ -923,16 +919,24 @@ export function accountsWithRoom(
     const admission = accountSearchEligibility(provider, input);
     observe?.(provider.instanceId, admission.kind);
     if (admission.kind !== "eligible") return [];
+    const readiness = accountReadiness(
+      provider,
+      input.nowMs,
+      admission.model,
+      admission.onCredits,
+      input.activeRuns?.get(provider.instanceId),
+    );
     return [
       {
         provider,
         instanceId: provider.instanceId,
         model: admission.model,
         onCredits: admission.onCredits,
-        ...accountReadiness(provider, input.nowMs, admission.model, admission.onCredits),
-        score: input.preferEarliestReset
-          ? scheduledAccountScore(provider, input.nowMs, admission.model)
-          : 0,
+        ...readiness,
+        score:
+          input.preferEarliestReset && readiness.room !== null
+            ? scheduledAccountScore(readiness.room, readiness.reset, input.nowMs)
+            : 0,
       },
     ];
   });
@@ -951,7 +955,7 @@ export function accountsWithRoom(
       const readiness = compareAccountReadiness(a, b);
       if (readiness) return readiness;
       if (input.preferEarliestReset && a.score !== b.score) return b.score - a.score;
-      return compareAccountsByHeadroom(a, b, input.nowMs);
+      return compareAccountsByHeadroom(a, b);
     })
     .map(({ instanceId, model, onCredits }) => ({ instanceId, model, onCredits }));
 }
@@ -2587,6 +2591,39 @@ function creditReadingIsStale(provider: ServerProvider | undefined, model: strin
     (at) => !creditObservationFresh(at, nowMs),
   );
 }
+
+export const readActiveRunCounts = Effect.fn("AccountRouting.readActiveRunCounts")(
+  function* (
+    read: ProjectionStore.ProjectionStoreV2["Service"]["getRunsUnderwayOn"],
+    providers: ReadonlyArray<ServerProvider>,
+    driver?: ProviderDriverKind,
+  ) {
+    const groups = Map.groupBy(
+      providers.filter(
+        (provider) => provider.enabled && (driver === undefined || provider.driver === driver),
+      ),
+      (provider) => provider.driver,
+    );
+    const ids = [...groups.values()].flatMap((group) =>
+      group.length > 1 ? group.map((provider) => provider.instanceId) : [],
+    );
+    const counts = new Map<ProviderInstanceId, number>();
+    if (ids.length === 0) return counts;
+    const runs = yield* read(ids);
+    for (const { providerInstanceId } of runs)
+      counts.set(providerInstanceId, (counts.get(providerInstanceId) ?? 0) + 1);
+    return counts;
+  },
+  (effect) =>
+    effect.pipe(
+      Effect.catchCause((cause) =>
+        Effect.logWarning("orchestration-v2.account-routing.runs-underway-unavailable", {
+          cause,
+        }).pipe(Effect.as(new Map<ProviderInstanceId, number>())),
+      ),
+    ),
+);
+
 const MCP_LIST_CONCURRENCY = 4;
 
 /**
@@ -3404,7 +3441,7 @@ export const layer = Layer.effect(
             mode: "discover",
             driver: input.driver,
           });
-          return accountsWithRoom({
+          const context = {
             ...input,
             workspaceFunding,
             settings,
@@ -3413,7 +3450,14 @@ export const layer = Layer.effect(
             mcpSignInsNeeded,
             nowMs: DateTime.toEpochMillis(now),
             creditAccess: yield* readCreditAccess(settings, providers, input.requesterThreadId),
-          }).map((account) => ({
+          };
+          const choices = accountsWithRoom(context);
+          const activeRuns =
+            choices.length > 1
+              ? yield* readActiveRunCounts(projections.getRunsUnderwayOn, providers, input.driver)
+              : null;
+          const ranked = activeRuns?.size ? accountsWithRoom({ ...context, activeRuns }) : choices;
+          return ranked.map((account) => ({
             ...account,
             mcpSignInsNeeded: pendingSignIns({ mcpSignInsNeeded }, account.instanceId),
           }));
@@ -3657,9 +3701,24 @@ export const layer = Layer.effect(
             nowMs: DateTime.toEpochMillis(now),
             creditAccess: yield* readCreditAccess(settings, providers, input.requesterThreadId),
           };
+          const finish = Effect.fnUntraced(function* (mcpSignInsNeeded: McpSignInsNeeded) {
+            const launch = { ...context, mcpSignInsNeeded };
+            const initial = failoverLimitedLaunch(launch);
+            if (initial.selection.instanceId === named.instanceId) return initial;
+            const destination = providers.find(
+              (p) => p.instanceId === initial.selection.instanceId,
+            );
+            if (!destination) return initial;
+            const activeRuns = yield* readActiveRunCounts(
+              projections.getRunsUnderwayOn,
+              providers,
+              destination.driver,
+            );
+            return activeRuns.size ? failoverLimitedLaunch({ ...launch, activeRuns }) : initial;
+          });
           if (input.discoverMcpSignIns === false) {
             const mcpSignInsNeeded = yield* readMcpSignIns(mcp, { ...context, mode: "loaded" });
-            return failoverLimitedLaunch({ ...context, mcpSignInsNeeded });
+            return yield* finish(mcpSignInsNeeded);
           }
           const route = failoverLimitedLaunch({ ...context, mcpSignInsNeeded: new Map() });
           const crossProvider =
@@ -3674,7 +3733,7 @@ export const layer = Layer.effect(
             mode: "discover",
             driver: destinationDriver,
           });
-          return failoverLimitedLaunch({ ...context, mcpSignInsNeeded });
+          return yield* finish(mcpSignInsNeeded);
         },
         // A queue admission may be retried. A failed read is not evidence that its account recovered.
         (effect, input) =>
@@ -3716,7 +3775,14 @@ export const layer = Layer.effect(
             mode: "loaded",
             automatic: true,
           });
-          const route = startedAutoRoute({ ...context, mcpSignInsNeeded });
+          const launch = { ...context, mcpSignInsNeeded };
+          const initial = startedAutoRoute(launch);
+          const owner = providers.find((p) => p.instanceId === input.selection.instanceId);
+          const activeRuns =
+            initial.kind === "same_provider" && owner
+              ? yield* readActiveRunCounts(projections.getRunsUnderwayOn, providers, owner.driver)
+              : null;
+          const route = activeRuns?.size ? startedAutoRoute({ ...launch, activeRuns }) : initial;
           if (route.kind !== "reroute" || input.requesterThreadId === undefined) return route;
           const routingConstraints = yield* projections.getAutoRoutingConstraints(
             input.requesterThreadId,
@@ -3753,6 +3819,11 @@ export const layer = Layer.effect(
             ...input,
             settings,
             providers,
+            activeRuns: yield* readActiveRunCounts(
+              projections.getRunsUnderwayOn,
+              providers,
+              input.scheduledContinuation ? undefined : named.driver,
+            ),
             recordedLimits: yield* readLimits(now, providers),
             mcpSignInsNeeded: yield* readMcpSignIns(mcp, {
               settings,

@@ -75,7 +75,8 @@ export function grokUsageResponseToLimits(
   const end = parsePeriodBoundary(period?.end);
   const windowDurationMins = Math.round((end - start) / 60_000);
   let usedPercent = response.config?.creditUsagePercent;
-  if (usedPercent === undefined && (kind === "weekly" || kind === "monthly") && start < end) {
+  const fixedPeriod = (kind === "weekly" || kind === "monthly") && start < end;
+  if (usedPercent === undefined && fixedPeriod) {
     // Grok omits a zero percentage while retaining the complete subscription period.
     usedPercent = 0;
   }
@@ -90,6 +91,7 @@ export function grokUsageResponseToLimits(
     usedPercent: clampPercent(usedPercent),
     ...(Option.isSome(reset) ? { resetsAt: DateTime.formatIso(reset.value) } : {}),
     ...(windowDurationMins > 0 ? { windowDurationMins } : {}),
+    ...(fixedPeriod ? { refillKind: "renew" } : {}),
   };
   return makeUsageLimits({ checkedAt, windows: [window] });
 }

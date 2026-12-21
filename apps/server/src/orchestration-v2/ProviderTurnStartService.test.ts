@@ -4,6 +4,7 @@ import * as NodeUtil from "node:util";
 import * as NodeSqlite from "node:sqlite";
 import * as NodeFSP from "node:fs/promises";
 import * as ProviderRegistry from "../provider/ProviderRegistry.ts";
+import { ProviderInstanceRegistry } from "../provider/ProviderInstanceRegistry.ts";
 import {
   OPTION_NOT_SUPPORTED_FAILURE_CODE,
   ProviderOptionSelectionError,
@@ -296,6 +297,7 @@ const addLiveWorktree = (workspaceRoot: string, worktreePath: string) =>
 
 function makeLocalCommandHarness(input: {
   readonly text: string;
+  readonly manualInstanceId?: ProviderInstanceId;
   readonly manualContinuation?: boolean;
   readonly automaticContinuation?: boolean;
   readonly nativeResumeUnsupported?: boolean;
@@ -408,7 +410,7 @@ function makeLocalCommandHarness(input: {
   const providerSessionId = ProviderSessionId.make("new-provider-session");
   const oldProviderThreadId = ProviderThreadId.make("existing-native-provider-thread");
   const oldInstanceId = ProviderInstanceId.make("antigravity-personal");
-  const newInstanceId = ProviderInstanceId.make("codex-personal");
+  const newInstanceId = input.manualInstanceId ?? ProviderInstanceId.make("codex-personal");
   const checkpointScopeId = CheckpointScopeId.make("scope-native-account-command");
   const messageId = MessageId.make("message-native-account-command");
   const reviewTaskId = NodeId.make("review-task");
@@ -1674,6 +1676,57 @@ const enqueueStart = (
     ]);
     return { storedEffect: outbox.get("effect:failed-start").pipe(Effect.map(Option.getOrThrow)) };
   });
+
+effectIt.effect.each(["stable", "changed", "stale"] as const)(
+  "only attributes a manual native turn with consistent cached login evidence (%s)",
+  (scenario) =>
+    Effect.gen(function* () {
+      const manualInstanceId = ProviderInstanceId.make("personal");
+      const harness = makeLocalCommandHarness({
+        text: "Continue",
+        nativeTurn: true,
+        goalDriver: "antigravity",
+        nativeGoals: false,
+        manualInstanceId,
+      });
+      let reads = 0;
+      const driverKind = ProviderDriverKind.make("antigravity");
+      const instance = {
+        instanceId: manualInstanceId,
+        enabled: true,
+        driverKind,
+        snapshot: {
+          getSnapshot: Effect.gen(function* () {
+            const now = yield* DateTime.now;
+            const checkedAt = DateTime.formatIso(
+              scenario === "stale" ? DateTime.subtract(now, { hours: 1 }) : now,
+            );
+            const accountKey = scenario === "changed" && ++reads > 1 ? "other" : "first";
+            return {
+              driver: driverKind,
+              instanceId: manualInstanceId,
+              enabled: true,
+              status: "ready",
+              auth: { status: "authenticated" },
+              checkedAt,
+              usageLimits: { accountKey, checkedAt, windows: [] },
+            };
+          }),
+        },
+      };
+      yield* harness.start.pipe(
+        Effect.provide(
+          Layer.mock(ProviderInstanceRegistry)({
+            getInstance: () => Effect.succeed(instance as never),
+          }),
+        ),
+      );
+      expect(harness.startRootRun).toHaveBeenCalledTimes(1);
+      const binding = harness.startRootRun.mock.calls[0]![0].attempt.quotaCalibrationBinding;
+      if (scenario === "stable") expect(binding).toMatch(/^[a-f0-9]{64}$/);
+      else expect(binding).toBeUndefined();
+    }),
+);
 
 effectIt.effect(
   "settles an exhausted start effect without claiming an external turn stopped",

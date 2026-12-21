@@ -119,6 +119,28 @@ const settings = (order: ReadonlyArray<ProviderInstanceId>) => ({
 
 const opus: ModelSelection = { instanceId: third, model: "claude-opus-5-5" };
 
+const runUnderway = (
+  threadId: ThreadId,
+  instanceId: ProviderInstanceId,
+  model: string,
+): OrchestrationV2Run => ({
+  id: RunId.make(`run:${threadId}`),
+  threadId,
+  ordinal: 1,
+  providerInstanceId: instanceId,
+  modelSelection: { instanceId, model },
+  providerThreadId: null,
+  userMessageId: MessageId.make(`message:${threadId}`),
+  rootNodeId: NodeId.make(`node:${threadId}`),
+  activeAttemptId: null,
+  status: "running",
+  requestedAt: DateTime.makeUnsafe(nowMs),
+  startedAt: DateTime.makeUnsafe(nowMs),
+  completedAt: null,
+  checkpointId: null,
+  contextHandoffId: null,
+});
+
 describe("pay-per-use account priority", () => {
   const full = {
     checkedAt: "2026-11-03T11:59:00.000Z",
@@ -5423,24 +5445,6 @@ describe("prepaid Codex credits", () => {
     }),
   );
 
-  const runUnderway = (threadId: ThreadId, instanceId: ProviderInstanceId): OrchestrationV2Run => ({
-    id: RunId.make(`run:${threadId}`),
-    threadId,
-    ordinal: 1,
-    providerInstanceId: instanceId,
-    modelSelection: { instanceId, model },
-    providerThreadId: null,
-    userMessageId: MessageId.make(`message:${threadId}`),
-    rootNodeId: NodeId.make(`node:${threadId}`),
-    activeAttemptId: null,
-    status: "running",
-    requestedAt: DateTime.makeUnsafe(nowMs),
-    startedAt: DateTime.makeUnsafe(nowMs),
-    completedAt: null,
-    checkpointId: null,
-    contextHandoffId: null,
-  });
-
   it.effect.each([
     {
       name: "stops a turn once its spending reaches the cap",
@@ -5487,8 +5491,8 @@ describe("prepaid Codex credits", () => {
         ...("allowance" in input ? { allowance: input.allowance } : {}),
         underway: {
           runs: [
-            runUnderway("threadId" in input ? input.threadId : allowed, paid),
-            runUnderway(delegate, spare),
+            runUnderway("threadId" in input ? input.threadId : allowed, paid, model),
+            runUnderway(delegate, spare, model),
           ],
           reads,
         },
@@ -5881,6 +5885,150 @@ describe("soft-drain avoidance and headroom spreading", () => {
     resetsAt,
   });
 
+  it.effect(
+    "counts runs underway for account ranking and failover while keeping pinned choices",
+    () =>
+      Effect.gen(function* () {
+        yield* TestClock.setTime(nowMs);
+        const busy = runUnderway(ThreadId.make("thread:busy"), primary, opus.model);
+        const active = yield* Ref.make<ReadonlyArray<OrchestrationV2Run>>([busy]);
+        const reads = yield* Ref.make(0);
+        const layer = AccountRouting.layer.pipe(
+          Layer.provide(
+            Layer.mergeAll(
+              ServerSettings.layerTest(settings([primary, second, third])),
+              Layer.mock(ProviderMcp.ProviderMcp)({
+                discover: () => Effect.succeedSome([]),
+                listLoaded: () => Effect.succeedSome([]),
+              }),
+              Layer.mock(ProjectionStore.ProjectionStoreV2)({
+                getUsageLimitedProviderInstances: () => Effect.succeed(new Map()),
+                getRunsUnderwayOn: (ids) =>
+                  Ref.get(active).pipe(
+                    Effect.tap(() => Ref.update(reads, (count) => count + 1)),
+                    Effect.map((runs) =>
+                      runs.filter((run) => ids.includes(run.providerInstanceId)),
+                    ),
+                  ),
+              }),
+              Layer.mock(ProviderRegistry.ProviderRegistry)({
+                // Started Auto routes move only to accounts with verified plan funding.
+                getProviders: Effect.succeed(
+                  [
+                    withUsage(primary, [session(20)]),
+                    withUsage(second, [session(24)]),
+                    withUsage(third, [session(100)]),
+                  ].map((p) => ({ ...p, auth: { ...p.auth, funding: "included" as const } })),
+                ),
+              }),
+            ),
+          ),
+        );
+        yield* Effect.gen(function* () {
+          const routing = yield* AccountRouting.AccountRouting;
+          const selection = { ...opus, instanceId: primary };
+          const request = { projectId, selection };
+          assert.deepEqual(
+            yield* routing.route({ ...request, currentInstanceId: null }),
+            selection,
+          );
+          assert.deepEqual(yield* routing.failoverLaunch(request), { selection, failover: null });
+          assert.equal(yield* Ref.get(reads), 0);
+          const ranked = routing.accountsWithRoom({ driver: claude, projectId, model: opus.model });
+          // One active run costs six points, more than the four-point difference in room.
+          assert.deepEqual(
+            (yield* ranked).map((account) => account.instanceId),
+            [second, primary],
+          );
+          const moved = yield* routing.failoverLaunch({ projectId, selection: opus });
+          assert.equal(moved.selection.instanceId, second);
+          assert.equal(yield* Ref.get(reads), 2);
+          const started = yield* routing.routeStartedAuto!({ projectId, selection: opus });
+          assert.equal(started.kind === "same_provider" && started.selection.instanceId, second);
+          assert.equal(yield* Ref.get(reads), 3);
+          yield* Ref.set(active, []);
+          assert.deepEqual(
+            (yield* ranked).map((account) => account.instanceId),
+            [primary, second],
+          );
+        }).pipe(Effect.provide(layer));
+      }),
+  );
+
+  const rank = (
+    providers: ReadonlyArray<ServerProvider>,
+    activeRuns: ReadonlyMap<ProviderInstanceId, number>,
+    preferEarliestReset = false,
+  ) =>
+    accountsWithRoom({
+      projectId,
+      model: opus.model,
+      driver: claude,
+      providers,
+      settings: settings(providers.map((entry) => entry.instanceId)),
+      activeRuns,
+      recordedLimits: new Map(),
+      mcpSignInsNeeded: signIns(),
+      nowMs,
+      preferEarliestReset,
+    }).map(({ instanceId }) => instanceId);
+
+  it("ranks unread accounts between healthy and soft-draining accounts and preserves ties", () => {
+    const fourth = ProviderInstanceId.make("fourth");
+    const fleet = [
+      withUsage(third, [session(93)]),
+      provider(fourth),
+      provider(second),
+      withUsage(primary, [session(80)]),
+    ];
+    for (const scheduled of [false, true]) {
+      assert.deepEqual(rank(fleet, new Map([[primary, 5]]), scheduled), [
+        primary,
+        fourth,
+        second,
+        third,
+      ]);
+      const draining = withUsage(third, [session(88)]);
+      const busy = withUsage(primary, [session(85)]);
+      for (const order of [
+        [draining, busy],
+        [busy, draining],
+      ]) {
+        assert.deepEqual(rank(order, new Map([[primary, 10]]), scheduled), [primary, third]);
+      }
+    }
+  });
+
+  it("deducts six points per run before comparing headroom and weekly resets", () => {
+    const busy = withUsage(primary, [session(20)]);
+    const idle = withUsage(second, [session(30)]);
+    for (const order of [
+      [busy, idle],
+      [idle, busy],
+    ]) {
+      assert.deepEqual(rank(order, new Map([[primary, 3]])), [second, primary]);
+      assert.deepEqual(rank(order, new Map([[primary, 1]])), [primary, second]);
+    }
+    const earlier = withUsage(third, [session(40), weekly(40, "2026-11-05T00:00:00.000Z")]);
+    const later = withUsage(second, [session(40), weekly(40)]);
+    const noReset = withUsage(primary, [session(40)]);
+    const allBusy = new Map([
+      [primary, 1],
+      [second, 1],
+      [third, 1],
+    ]);
+    assert.deepEqual(rank([noReset, later, earlier], allBusy), [third, second, primary]);
+    assert.deepEqual(rank([earlier, later, noReset], allBusy), [third, second, primary]);
+    const fourth = ProviderInstanceId.make("fourth");
+    const fleet = [
+      withUsage(fourth, [session(90)]),
+      withUsage(primary, [session(20), weekly(20)]),
+      withUsage(second, [session(30), weekly(30)]),
+      withUsage(third, [session(30), weekly(30, "2026-11-05T00:00:00.000Z")]),
+    ];
+    assert.deepEqual(rank(fleet, new Map([[primary, 4]])), [third, second, primary, fourth]);
+  });
+
   it("avoids soft-draining accounts on new threads even when earlier in saved failover order", () => {
     const providers = [
       withUsage(primary, [session(90), weekly(30)]),
@@ -6124,7 +6272,7 @@ describe("soft-drain avoidance and headroom spreading", () => {
   });
 
   it("preserves plan-usage precedence over prepaid credits and metered/API-key accounts, and MCP sign-in precedence", () => {
-    // 1. Subscription plan account (40% used or even 95% soft-draining) beats metered/API-key accounts (no windows / 100% headroom).
+    // 1. Subscription plan usage takes precedence over metered/API-key accounts with unread room.
     const apiKeyAccount = provider(primary, {
       auth: { status: "authenticated", type: "apiKey" },
     });

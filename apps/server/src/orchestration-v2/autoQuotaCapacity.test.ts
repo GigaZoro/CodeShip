@@ -1,6 +1,6 @@
 import { it as effectIt } from "@effect/vitest";
 import * as DateTime from "effect/DateTime";
-import { ProjectId, ThreadId } from "@t3tools/contracts/baseSchemas";
+import { ProjectId, RunAttemptId, ThreadId } from "@t3tools/contracts/baseSchemas";
 import type { ServerProviderFunding } from "@t3tools/contracts/model";
 import type { AutoRouteDecision } from "@t3tools/contracts/orchestrationV2";
 import { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts/providerInstance";
@@ -17,6 +17,7 @@ import { describe, expect, it } from "vite-plus/test";
 import {
   autoQuotaAccountBinding,
   autoQuotaCapacities,
+  manualQuotaBinding,
   earliestAutoQuotaRecovery,
 } from "./autoQuotaCapacity.ts";
 
@@ -86,6 +87,75 @@ const context = (providers: ServerProvider[], model = "alpha") => ({
 });
 
 describe("autoQuotaCapacities", () => {
+  it("binds manual calibration to the login generation, selected profile and attempt", () => {
+    const account = provider("claudeAgent", "one", [pool("weekly", 40)]);
+    const { settings, selections } = context([account]);
+    const selection = selections[0]!;
+    const bind = (
+      generation: string,
+      current = account,
+      model = selection.model,
+      attempt = "first",
+    ) =>
+      manualQuotaBinding(
+        current,
+        {
+          ...settings,
+          providerInstances: {
+            [account.instanceId]: {
+              driver: account.driver,
+              enabled: true,
+              config: { loginGeneration: { id: generation, binding: "home" } },
+            },
+          },
+        },
+        { ...selection, model },
+        RunAttemptId.make(attempt),
+      );
+    const first = bind("a");
+    expect(first).toMatch(/^[a-f0-9]{64}$/);
+    expect(bind("b")).not.toBe(first);
+    expect(bind("a", account, "beta")).not.toBe(first);
+    expect(bind("a", account, selection.model, "retry")).not.toBe(first);
+    expect(
+      bind("a", { ...account, usageLimits: { ...account.usageLimits!, accountKey: "two" } }),
+    ).not.toBe(first);
+    expect(bind("a", { ...account, usageLimits: { checkedAt: at(0), windows: [] } })).toBeNull();
+    expect(bind("a", provider("claudeAgent", "different"))).toBeNull();
+    const workspace = provider("codex", "one");
+    expect(
+      manualQuotaBinding(
+        workspace,
+        context([workspace]).settings,
+        selection,
+        RunAttemptId.make("first"),
+      ),
+    ).toBeNull();
+    const configured = {
+      ...settings,
+      providerInstances: {
+        [account.instanceId]: { driver: account.driver },
+      },
+    };
+    const attempt = RunAttemptId.make("options");
+    const options = [
+      { id: "effort", value: "high" },
+      { id: "tier", value: "fast" },
+    ];
+    const withOptions = manualQuotaBinding(account, configured, { ...selection, options }, attempt);
+    expect(withOptions).toMatch(/^[a-f0-9]{64}$/);
+    expect(
+      manualQuotaBinding(
+        account,
+        configured,
+        { ...selection, options: options.toReversed() },
+        attempt,
+      ),
+    ).toBe(withOptions);
+    expect(manualQuotaBinding(account, configured, selection, attempt)).not.toBe(withOptions);
+    expect(bind("a")).toBe(first);
+  });
+
   it("measures only complete stream inventories and keeps separate setup logins distinct", () => {
     const streamed = (id: string, fingerprint: string, omitSession = false) => ({
       ...provider("claudeAgent", id),

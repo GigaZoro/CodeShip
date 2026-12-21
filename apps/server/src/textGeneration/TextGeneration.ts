@@ -21,6 +21,7 @@ import {
   hasAutomaticUsageRoom,
   hasUsableApiCredit,
   isMeteredAntigravity,
+  isPayPerUseAccount,
   isSubscriptionAccount,
   shouldUseClaudeApiCredits,
 } from "@t3tools/shared/usageLimits";
@@ -35,6 +36,7 @@ import type { ProviderInstance } from "@t3tools/provider-core/server/driver";
 import * as SourceControlProviderRegistry from "../sourceControl/SourceControlProviderRegistry.ts";
 import { ApiCreditBalance } from "../provider/ApiCreditBalance.ts";
 import {
+  readActiveRunCounts,
   recordedLimitHolds,
   routeAccount,
   runLiftsScope,
@@ -400,11 +402,19 @@ export const make = Effect.gen(function* () {
         );
       return availability.kind === "ready" ? availability.selection : undefined;
     });
+    const named = automatic
+      ? undefined
+      : snapshots.find((p) => p.instanceId === selection.instanceId);
+    const activeRuns =
+      named && isPayPerUseAccount(named) && Option.isSome(projections)
+        ? yield* readActiveRunCounts(projections.value.getRunsUnderwayOn, snapshots, named.driver)
+        : new Map<ProviderInstanceId, number>();
     const route = (candidate: ModelSelection) =>
       routeAccount({
         selection: candidate,
         settings,
         providers: snapshots,
+        activeRuns,
         nowMs: now,
         projectId: routingProject,
         background: true,

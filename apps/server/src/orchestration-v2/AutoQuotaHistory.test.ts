@@ -6,7 +6,7 @@ import * as Fiber from "effect/Fiber";
 import * as SqlClient from "effect/sql/SqlClient";
 
 import { layerReaderDatabase, traceSqlRouting } from "../persistence/testkit/SqliteRouting.ts";
-import { readQuotaRotationStarts, readQuotaRuns, readQuotaSamples } from "./AutoQuotaHistory.ts";
+import { readQuotaRuns, readQuotaSamples } from "./AutoQuotaHistory.ts";
 
 const sample = (observedMs: number) => ({
   entitlement: "account",
@@ -27,7 +27,6 @@ it.effect("history reads scan on background readers while a write holds the writ
         0,
       ),
       readQuotaRuns([instance], since),
-      readQuotaRotationStarts([instance], since, "2027-01-01T00:00:00.000Z"),
     ]);
     yield* sql`INSERT INTO auto_quota_samples ${sql.insert(sample(1))}`;
 
@@ -35,7 +34,7 @@ it.effect("history reads scan on background readers while a write holds the writ
     yield* readHistory.pipe(trace);
     assert.deepEqual(
       queries.map((row) => row.connection),
-      ["background-reader", "background-reader", "background-reader"],
+      ["background-reader", "background-reader"],
     );
 
     const holding = yield* Deferred.make<void>();
@@ -49,12 +48,12 @@ it.effect("history reads scan on background readers while a write holds the writ
       )
       .pipe(Effect.forkChild);
     yield* Deferred.await(holding);
-    const [samples, runs, starts] = yield* readHistory;
+    const [samples, runs] = yield* readHistory;
     assert.deepEqual(
       samples.map((row) => row.observed_ms),
       [1],
     );
-    assert.deepEqual([runs, starts], [[], []]);
+    assert.deepEqual(runs, []);
     yield* Deferred.succeed(release, undefined);
     yield* Fiber.join(writer);
   }).pipe(Effect.provide(layerReaderDatabase)),

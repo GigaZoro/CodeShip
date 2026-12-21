@@ -1,5 +1,15 @@
+import { usageAccountKey } from "@t3tools/provider-core/server/usageLimits";
+import { ACTIVE_RUN_HEADROOM_PENALTY } from "@t3tools/shared/usageLimits";
+import {
+  rankQuota,
+  type QuotaRanking,
+  type PoolBudget,
+  type AutoQuotaPolicyTime,
+} from "./autoQuotaRanking.ts";
 import type { AutoQuotaEntitlement, AutoQuotaRoute } from "./autoQuotaCapacity.ts";
 import { autoQuotaSeriesKey, type AutoQuotaCalibration } from "./autoQuotaCalibration.ts";
+
+export type { AutoQuotaPolicyTime } from "./autoQuotaRanking.ts";
 
 export type AutoQuotaRefill =
   | { readonly kind: "renew" }
@@ -8,6 +18,7 @@ export type AutoQuotaRefill =
 export interface AutoQuotaPoolFacts {
   readonly calibration: AutoQuotaCalibration | null;
   /** Charged work not reflected in this specific reading, in comparable turns. */
+  readonly activeRuns?: number;
   readonly outstandingTurns: number | null;
   readonly protectedTurns: number | null;
   /** A provider-declared or historically verified lower bound on the next refill. */
@@ -27,23 +38,6 @@ export interface AutoQuotaRouteFacts {
   readonly lastInstanceStart: number | null;
 }
 
-export interface AutoQuotaPolicyTime {
-  readonly nowMs: number;
-  readonly epochStartMs: number;
-  readonly expiryHorizonMs: number;
-  readonly flexibleArrivalsPerHour: number | null;
-}
-
-interface PoolBudget {
-  readonly remaining: number;
-  readonly full: number;
-  readonly reserved: number;
-  readonly fixedPerHour: number | null;
-  readonly resetAtMs: number | null;
-  readonly refill: number | null;
-  readonly chargeDelayMs: number | null;
-}
-
 export interface AutoQuotaCandidate {
   readonly entitlement: AutoQuotaEntitlement;
   readonly route: AutoQuotaRoute;
@@ -52,7 +46,6 @@ export interface AutoQuotaCandidate {
 }
 
 const nonnegative = (n: number | null): n is number => n !== null && Number.isFinite(n) && n >= 0;
-const HOUR = 3_600_000;
 
 export function prepareAutoQuotaCandidates(
   accounts: readonly AutoQuotaEntitlement[],
@@ -119,93 +112,121 @@ export function prepareAutoQuotaCandidates(
   );
 }
 
-/** Room after the forecast charge and the pending workflow must survive in every intersecting pool. */
-function usefulAutoQuotaReset(
-  candidate: AutoQuotaCandidate,
-  time: AutoQuotaPolicyTime,
-): number | null {
-  const windows = candidate.budgets;
-  const reset = candidate.route.expiringPlanResetMs;
-  const weekly =
-    reset !== undefined && reset > time.nowMs && reset - time.nowMs <= time.expiryHorizonMs
-      ? reset
-      : null;
-  if (!windows) {
-    // A stream can name the deadline before we have a cost history. Don't
-    // keep sending turns against the same unrefreshed balance.
-    if (
-      weekly === null ||
-      !candidate.facts.knownChargePath ||
-      candidate.facts.acceptedContributionsLost !== 0 ||
-      candidate.facts.prospectiveContributionsLost !== 0
-    )
-      return null;
-    for (const pool of candidate.facts.pools.values()) {
-      if (pool.outstandingTurns !== 0 || pool.protectedTurns !== 0) return null;
-    }
-    return weekly;
-  }
-  if (windows.some((w) => w.chargeDelayMs === null || w.fixedPerHour === null)) return null;
-  const chargeBy = time.nowMs + Math.max(...windows.map((w) => w.chargeDelayMs!));
-  if (windows.some((w) => w.resetAtMs !== null && w.resetAtMs <= chargeBy)) return null;
-  if (
-    windows.some(
-      (w) => w.remaining - w.reserved - w.fixedPerHour! * ((chargeBy - time.nowMs) / HOUR) < 1,
-    )
-  )
-    return null;
-  const deadlines = [
-    ...new Set(
-      windows.flatMap((w) =>
-        w.resetAtMs !== null &&
-        w.refill !== null &&
-        w.resetAtMs > chargeBy &&
-        w.resetAtMs <= time.nowMs + time.expiryHorizonMs
-          ? [w.resetAtMs]
-          : [],
-      ),
-    ),
-  ].sort((a, b) => a - b);
-  for (const deadline of deadlines) {
-    if (windows.some((w) => w.resetAtMs !== null && w.resetAtMs <= deadline && w.refill === null))
-      continue;
-    // A cost that might post after an earlier refill cannot be assumed to vanish at that refill.
-    const room = (serve: number) =>
-      Math.min(
-        ...windows.map((w) => {
-          const elapsed = (deadline - time.nowMs) / HOUR;
-          let after = w.remaining - serve - w.fixedPerHour! * elapsed;
-          if (
-            w.resetAtMs !== null &&
-            w.resetAtMs > chargeBy &&
-            w.resetAtMs <= deadline &&
-            w.refill !== null
-          ) {
-            const atReset =
-              w.remaining - serve - w.fixedPerHour! * ((w.resetAtMs - time.nowMs) / HOUR);
-            if (atReset < w.reserved) return -Infinity;
-            after =
-              Math.min(w.full, atReset + w.refill) -
-              w.fixedPerHour! * ((deadline - w.resetAtMs) / HOUR);
-          }
-          return after - w.reserved;
-        }),
-      );
-    const served = room(1);
-    if (served >= 1 && Math.abs(served - room(0)) <= 1e-8) return deadline;
-  }
-  // The provider can report a weekly reset before we have observed a refill.
-  // Keep the charge-time check above and leave all reserved and fixed work room.
-  if (
-    weekly !== null &&
-    windows.every(
-      (w) => w.remaining - w.reserved - w.fixedPerHour! * ((weekly - time.nowMs) / HOUR) >= 1,
-    )
-  )
-    return weekly;
-  return null;
+/** Sorting makes the signature independent of the provider's display order. */
+export function quotaPoolSignature(candidate: AutoQuotaCandidate) {
+  const { entitlement, route } = candidate;
+  return JSON.stringify([
+    entitlement.driver,
+    entitlement.key,
+    route.windows.map((window) => window.definitionKey ?? window.id).sort(),
+  ]);
 }
 
+// Normalize every route to percentage points for mixed or unpriced comparisons.
+// A unit cost is a ranking estimate only. Workflow commitments always use real prices.
+function headroom(candidate: AutoQuotaCandidate) {
+  const { route, facts, budgets } = candidate;
+  const unread = { room: null, draining: route.softDraining === true };
+  if (
+    !facts.knownChargePath ||
+    !candidate.entitlement.key ||
+    route.onCredits ||
+    route.inventory !== "measured" ||
+    !route.windows.length
+  )
+    return unread;
+  let room = 100;
+  let draining = route.softDraining === true;
+  for (const [i, window] of route.windows.entries()) {
+    if (
+      window.definitionKey === null ||
+      window.evidence !== "measured" ||
+      !nonnegative(window.remainingPercent)
+    )
+      return unread;
+    const meter = facts.pools.get(window.definitionKey);
+    if (!meter || !nonnegative(meter.outstandingTurns) || !nonnegative(meter.protectedTurns))
+      return unread;
+    const budget = budgets?.[i];
+    const cost = budget ? meter.calibration!.percentPerTurn : 1;
+    const jobs = budget
+      ? budget.remaining - budget.reserved
+      : window.remainingPercent - meter.outstandingTurns - meter.protectedTurns;
+    if (jobs < 1) draining = true;
+    // A running turn is already outstanding. Charge only the extra load penalty.
+    const penalty = (meter.activeRuns ?? 0) * Math.max(0, ACTIVE_RUN_HEADROOM_PENALTY - cost);
+    room = Math.min(room, Math.max(0, jobs * cost - penalty));
+  }
+  return { room, draining };
+}
+
+export function quotaRanking(
+  candidates: readonly AutoQuotaCandidate[],
+  time: AutoQuotaPolicyTime,
+  reviewOfDriver?: AutoQuotaEntitlement["driver"],
+  tierDistance?: (candidate: AutoQuotaCandidate) => number,
+  requestId?: string,
+): QuotaRanking {
+  const pools = new Map<string, number>();
+  const rows = candidates.map((candidate, index) => {
+    const { entitlement, route, facts, budgets } = candidate;
+    const signature = quotaPoolSignature(candidate);
+    const pool = pools.get(signature) ?? pools.size;
+    pools.set(signature, pool);
+    // Aliases share one score so adding another login for the same allowance
+    // cannot change its odds. Equivalent profiles keep catalog order.
+    const tie = requestId
+      ? Number.parseInt(usageAccountKey(JSON.stringify([requestId, signature]))!.slice(0, 12), 16)
+      : index;
+    return {
+      paid: route.onCredits,
+      signIn: facts.needsSignIn,
+      sameDriver: entitlement.driver === reviewOfDriver,
+      tierDistance: tierDistance?.(candidate) ?? 0,
+      expiringPlanResetMs: route.expiringPlanResetMs ?? null,
+      settled:
+        facts.knownChargePath &&
+        facts.acceptedContributionsLost === 0 &&
+        facts.prospectiveContributionsLost === 0 &&
+        [...facts.pools.values()].every(
+          (pool) => pool.outstandingTurns === 0 && pool.protectedTurns === 0,
+        ),
+      accepted: facts.acceptedContributionsLost,
+      prospective: facts.prospectiveContributionsLost,
+      ...headroom(candidate),
+      pool,
+      starts: facts.flexibleStartsInEpoch,
+      last: entitlement.key === null ? null : (facts.lastEntitlementStart ?? 0),
+      tie,
+      budgets,
+    };
+  });
+  return { ...time, rows };
+}
+
+export function chooseAutoQuotaRoute(
+  candidates: readonly AutoQuotaCandidate[],
+  time: AutoQuotaPolicyTime,
+  reviewOfDriver?: AutoQuotaEntitlement["driver"],
+  tierDistance?: (candidate: AutoQuotaCandidate) => number,
+  requestId?: string,
+) {
+  const replay = quotaRanking(candidates, time, reviewOfDriver, tierDistance, requestId);
+  const result = rankQuota(replay);
+  if (!result) return null;
+  return {
+    winner: candidates[replay.rows.indexOf(result.winner)]!,
+    alternative: result.alternative ? candidates[replay.rows.indexOf(result.alternative)]! : null,
+    reason: result.reason,
+    effectiveResetAtMs: result.effectiveResetAtMs,
+    alternativeResetAtMs: result.alternativeResetAtMs,
+    comparisonUnavailable: result.comparisonUnavailable,
+    comparisonFailure: result.comparisonFailure,
+    replay,
+  };
+}
+
+// Retained exclusively as a counterfactual for offline comparisons.
 function minimum<T>(items: readonly T[], score: (item: T) => number): T[] {
   const values = items.map(score);
   const best = Math.min(...values);
@@ -216,7 +237,7 @@ function compareId(a: string, b: string): number {
   return a < b ? -1 : a > b ? 1 : 0;
 }
 
-export function rotatedAutoQuotaRoute(routes: readonly AutoQuotaCandidate[]): AutoQuotaCandidate {
+function rotatedAutoQuotaRoute(routes: readonly AutoQuotaCandidate[]): AutoQuotaCandidate {
   const provider = minimum(routes, (r) => r.facts.lastProviderStart ?? -Infinity)
     .map((r) => r.entitlement.driver)
     .sort(compareId)[0]!;
@@ -233,146 +254,6 @@ export function rotatedAutoQuotaRoute(routes: readonly AutoQuotaCandidate[]): Au
       compareId(a.route.selection.instanceId, b.route.selection.instanceId) ||
       compareId(a.route.selection.model, b.route.selection.model),
   )[0]!;
-}
-
-/** Equalizes the first binding meter's exhaustion time, including unavoidable consumption on that meter. */
-function balanced(routes: readonly AutoQuotaCandidate[], time: AutoQuotaPolicyTime) {
-  const arrivals = time.flexibleArrivalsPerHour;
-  if (time.epochStartMs > time.nowMs) return "future_epoch" as const;
-  if (!nonnegative(arrivals) || arrivals === 0) return "missing_arrivals" as const;
-  if (routes.some((r) => !r.budgets?.length)) return "missing_budget" as const;
-  if (routes.some((r) => r.budgets!.some((w) => w.fixedPerHour === null)))
-    return "missing_fixed_demand" as const;
-  const elapsedHours = (time.nowMs - time.epochStartMs) / HOUR;
-  const constraints = routes.map((r) =>
-    r.budgets!.map((w) => ({
-      jobs:
-        Math.max(0, w.remaining - w.reserved) +
-        r.facts.flexibleStartsInEpoch +
-        w.fixedPerHour! * elapsedHours,
-      fixed: w.fixedPerHour!,
-    })),
-  );
-  if (constraints.some((pools) => pools.some((p) => p.jobs <= 0))) return "no_capacity" as const;
-  const rate = (index: number, pace: number) =>
-    Math.max(0, Math.min(...constraints[index]!.map((p) => p.jobs * pace - p.fixed)));
-  let low = 0;
-  let high = Math.max(
-    ...constraints.flatMap((pools) => pools.map((p) => (arrivals + p.fixed) / p.jobs)),
-  );
-  for (let n = 0; n < 48; n++) {
-    const mid = (low + high) / 2;
-    if (routes.reduce((sum, _, i) => sum + rate(i, mid), 0) >= arrivals) high = mid;
-    else low = mid;
-  }
-  const scores = routes.map((r, i) => {
-    const target = rate(i, high);
-    return target > 0 ? (r.facts.flexibleStartsInEpoch + 1) / target : Infinity;
-  });
-  const best = Math.min(...scores);
-  return routes.filter((_, i) => scores[i]! <= best + Math.max(1, best) * 1e-9);
-}
-
-function leastWorkflowLoss(
-  routes: AutoQuotaCandidate[],
-  field: "acceptedContributionsLost" | "prospectiveContributionsLost",
-) {
-  const best = Math.min(...routes.map((r) => r.facts[field] ?? Infinity));
-  return routes.filter((r) => r.facts[field] === best || (r.facts[field] === null && best !== 0));
-}
-
-export type AutoQuotaReason =
-  | "only_available"
-  | "ordinary_allowance"
-  | "tools_available"
-  | "independent_review"
-  | "workflow_required"
-  | "workflow_headroom"
-  | "available_capacity"
-  | "upcoming_reset"
-  | "depletion_balance"
-  | "provider_rotation";
-
-export function chooseAutoQuotaRoute(
-  candidates: readonly AutoQuotaCandidate[],
-  time: AutoQuotaPolicyTime,
-  reviewOfDriver?: AutoQuotaEntitlement["driver"],
-  tierDistance?: (candidate: AutoQuotaCandidate) => number,
-) {
-  if (candidates.length === 0) return null;
-  let routes = [...candidates];
-  let reason: AutoQuotaReason = "only_available";
-  let alternative: AutoQuotaCandidate | null = null;
-  const narrow = (next: AutoQuotaCandidate[], why: AutoQuotaReason) => {
-    if (next.length === routes.length) return;
-    alternative = routes.find((r) => !next.includes(r)) ?? null;
-    reason = why;
-    routes = next;
-  };
-  narrow(
-    minimum(routes, (r) => Number(r.route.onCredits)),
-    "ordinary_allowance",
-  );
-  narrow(
-    minimum(routes, (r) => Number(r.facts.needsSignIn)),
-    "tools_available",
-  );
-  narrow(leastWorkflowLoss(routes, "acceptedContributionsLost"), "workflow_required");
-  if (reviewOfDriver !== undefined) {
-    narrow(
-      minimum(routes, (r) => Number(r.entitlement.driver === reviewOfDriver)),
-      "independent_review",
-    );
-  }
-  // Tier filtering and alias consolidation can later remove the candidate
-  // that prevented this comparison.
-  let workflowFailure: "accepted_workflow" | "prospective_workflow" | undefined;
-  if (routes.some((r) => r.facts.acceptedContributionsLost === null)) {
-    workflowFailure = "accepted_workflow";
-  } else {
-    narrow(leastWorkflowLoss(routes, "prospectiveContributionsLost"), "workflow_headroom");
-    if (routes.some((r) => r.facts.prospectiveContributionsLost === null))
-      workflowFailure = "prospective_workflow";
-  }
-  const expiry = new Map<AutoQuotaCandidate, number | null>();
-  if (!workflowFailure) {
-    narrow(
-      minimum(routes, (r) => Number(r.budgets?.some((w) => w.remaining < 1) ?? false)),
-      "available_capacity",
-    );
-  }
-  if (tierDistance) {
-    routes = minimum(routes, tierDistance);
-  }
-  if (!workflowFailure) {
-    for (const route of routes) expiry.set(route, usefulAutoQuotaReset(route, time));
-    narrow(
-      minimum(routes, (r) => expiry.get(r) ?? Infinity),
-      "upcoming_reset",
-    );
-  }
-  // Multiple aliases or profiles can spend one entitlement. Give it exactly one share.
-  const groups = Map.groupBy(routes, (r) =>
-    JSON.stringify([r.entitlement.driver, r.entitlement.key]),
-  );
-  routes = [...groups.values()].map(rotatedAutoQuotaRoute);
-  const comparison = routes.length > 1 ? (workflowFailure ?? balanced(routes, time)) : undefined;
-  const comparisonFailure = typeof comparison === "string" ? comparison : undefined;
-  if (Array.isArray(comparison)) narrow(comparison, "depletion_balance");
-  const winner = rotatedAutoQuotaRoute(routes);
-  if (routes.length > 1) {
-    reason = "provider_rotation";
-    alternative = routes.find((r) => r !== winner)!;
-  }
-  return {
-    winner,
-    reason,
-    alternative,
-    comparisonUnavailable: comparisonFailure !== undefined,
-    ...(comparisonFailure ? { comparisonFailure } : {}),
-    effectiveResetAtMs: expiry.get(winner) ?? null,
-    alternativeResetAtMs: alternative ? (expiry.get(alternative) ?? null) : null,
-  };
 }
 
 export function compareAutoQuotaChoices(

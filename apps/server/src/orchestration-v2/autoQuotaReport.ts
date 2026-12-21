@@ -20,6 +20,8 @@ import * as SqlClient from "effect/sql/SqlClient";
 import { attributableNativeTurn } from "./AutoQuotaHistory.ts";
 import { quotaEvidenceKey, quotaRouteKey } from "./AutoQuotaShadow.ts";
 import { releasesWorkflowParticipant } from "./workflowRefusal.ts";
+import { MAX_QUOTA_REPLAY_BYTES, replayQuotaSnapshot } from "./autoQuotaReplay.ts";
+import * as DateTime from "effect/DateTime";
 
 interface Sample {
   readonly request_key: string;
@@ -188,6 +190,42 @@ function compareWithRotation(samples: readonly Sample[]) {
     different: comparable.filter((s) => s.rotation_route !== s.proposed_route).length,
   };
 }
+
+const readReplays = Effect.fn("AutoQuotaShadow.replay")(function* (sinceMs: number) {
+  const sql = yield* SqlClient.SqlClient;
+  const totals = { requests: 0, rotations: 0, floorViolations: 0, moneyViolations: 0 };
+  const [table] =
+    yield* sql`SELECT 1 FROM sqlite_master WHERE type='table' AND name='auto_decision_events'`;
+  if (!table) return totals;
+  const since = DateTime.formatIso(DateTime.makeUnsafe(sinceMs));
+  // The journal can hold 16,384 snapshots. Page through it without loading all their JSON.
+  let cursor = 0;
+  const seen = new Set<string>();
+  for (;;) {
+    const rows = yield* sql<{ id: number; thread_id: string; detail_json: string }>`
+      SELECT id, thread_id, detail_json FROM auto_decision_events
+      WHERE id > ${cursor} AND kind='quota_replay' AND observed_at >= ${since}
+        AND length(CAST(detail_json AS BLOB)) <= ${MAX_QUOTA_REPLAY_BYTES}
+      ORDER BY id LIMIT 64`;
+    for (const row of rows) {
+      cursor = row.id;
+      if (seen.has(row.thread_id)) continue;
+      const choice = replayQuotaSnapshot(row.detail_json);
+      if (!choice) continue;
+      seen.add(row.thread_id);
+      totals.requests++;
+      totals.rotations += Number(choice.rotation);
+      totals.floorViolations += Number(choice.floorViolation);
+      totals.moneyViolations += Number(choice.moneyViolation);
+    }
+    if (rows.length < 64) return totals;
+  }
+});
+
+export const readQuotaReplayReport = (sinceMs: number) =>
+  Effect.flatMap(SqlClient.SqlClient, (sql) => sql.withTransaction(readReplays(sinceMs))).pipe(
+    NodeSqliteClient.readOnly,
+  );
 
 const readReport = Effect.fn("AutoQuotaShadow.report")(function* (sinceMs: number) {
   const sql = yield* SqlClient.SqlClient;
@@ -477,6 +515,7 @@ const readReport = Effect.fn("AutoQuotaShadow.report")(function* (sinceMs: numbe
     schemaVersion: 3,
     migrationPresent: !!table,
     sinceMs,
+    replay: yield* readReplays(sinceMs),
     auto: cohort(samples),
   };
 });

@@ -414,7 +414,7 @@ export function autoWorkflowPressure(
   const unmeasured: WorkflowPressure = {
     acceptedContributionsLost: accepted.length ? null : 0,
     prospectiveContributionsLost: null,
-    protectedTurns: null,
+    protectedTurns: accepted.length ? null : new Map(),
   };
   const safe = { acceptedContributionsLost: 0, prospectiveContributionsLost: 0 };
   const unknown = () => new Map(candidates.map((candidate) => [candidate, unmeasured]));
@@ -450,7 +450,10 @@ export function autoWorkflowPressure(
     const pool = poolKey(route);
     const group = groups.find((g) => g.pools.has(pool));
     if (!measured(route)) {
-      output.set(route, group || claimGroup ? unmeasured : { ...safe, protectedTurns: null });
+      output.set(
+        route,
+        group || claimGroup ? unmeasured : { ...safe, protectedTurns: unmeasured.protectedTurns },
+      );
       continue;
     }
     const after = new Map(balances);
@@ -516,7 +519,8 @@ export function autoWorkflowPressure(
     output.set(route, {
       acceptedContributionsLost: accepted.length ? requiredLoss : 0,
       prospectiveContributionsLost: helpfulLoss,
-      protectedTurns: reserveUncertain ? null : protectedTurns,
+      // The synthetic exchange can express a preference, but nobody accepted its seats.
+      protectedTurns: !accepted.length ? new Map() : reserveUncertain ? null : protectedTurns,
     });
   }
   return output;

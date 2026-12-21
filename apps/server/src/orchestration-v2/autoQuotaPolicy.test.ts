@@ -175,8 +175,8 @@ describe("Auto quota routing", () => {
     };
     expect(chooseAutoQuotaRoute([other, unpriced], time)).toMatchObject({
       winner: other,
-      reason: "provider_rotation",
-      comparisonFailure: "prospective_workflow",
+      effectiveResetAtMs: null,
+      comparisonUnavailable: false,
     });
     expect(
       chooseAutoQuotaRoute(
@@ -210,8 +210,116 @@ describe("Auto quota routing", () => {
     expect(pick({}, false).reason).toBe("upcoming_reset");
   });
 
+  it("paces uncalibrated allowance after outstanding turns and real reservations without an arrival sample", () => {
+    const first = { ...time, flexibleArrivalsPerHour: null };
+    const reserved = candidate("a", [{ jobs: 80, reserved: 75 }], { known: false });
+    const busy = candidate("b", [{ jobs: 65, pending: 35 }], { known: false });
+    const idle = candidate("c", [{ jobs: 45 }], { known: false });
+    const full = candidate("d", [{ jobs: 40, reserved: 40 }]);
+    expect(chooseAutoQuotaRoute([reserved, busy, idle, full], first)).toMatchObject({
+      winner: idle,
+      reason: "depletion_balance",
+      comparisonUnavailable: false,
+    });
+    const unread = candidate("unknown");
+    expect(chooseAutoQuotaRoute([full, unread], first)?.winner).toBe(unread);
+    expect(chooseAutoQuotaRoute([full], first)?.winner).toBe(full);
+  });
+
+  it("scores separate pools on one instance before choosing between profiles", () => {
+    const pool = (model: string, jobs: number) => {
+      const c = candidate("same", [{ jobs }], { known: false });
+      const key = "pool/" + model;
+      return {
+        ...c,
+        route: {
+          ...c.route,
+          selection: { ...c.route.selection, model },
+          windows: c.route.windows.map((w) => ({ ...w, definitionKey: key })),
+        },
+        facts: {
+          ...c.facts,
+          pools: new Map([[key, [...c.facts.pools.values()][0]!]]),
+        },
+      };
+    };
+    const a = pool("a", 20);
+    const b = pool("b", 90);
+    for (const routes of [
+      [a, b],
+      [b, a],
+    ]) {
+      expect(chooseAutoQuotaRoute(routes, time)?.winner).toBe(b);
+      expect(chooseAutoQuotaRoute(routes, time, undefined, (r) => (r === a ? 0 : 1))?.winner).toBe(
+        a,
+      );
+    }
+  });
+
+  it("charges one active job once and uses committed recency before the request tie-break", () => {
+    const first = { ...time, flexibleArrivalsPerHour: null };
+    const active = candidate("a", [{ jobs: 80, pending: 1 }], { known: false });
+    const busy = {
+      ...active,
+      facts: {
+        ...active.facts,
+        pools: new Map(
+          [...active.facts.pools].map(
+            ([key, value]) => [key, { ...value, activeRuns: 1 }] as const,
+          ),
+        ),
+      },
+    };
+    const idle = candidate("b", [{ jobs: 76 }], { known: false });
+    const result = chooseAutoQuotaRoute([busy, idle], first)!;
+    expect(result.winner).toBe(idle);
+    expect(result.replay.rows[0]?.room).toBe(74);
+    const peer = candidate("c", [{ jobs: 76 }], { known: false });
+    const recent = { ...peer, facts: { ...peer.facts, lastEntitlementStart: now - 1 } };
+    const winners = new Set<string>();
+    for (let i = 0; i < 16; i++) {
+      const pick = (routes: AutoQuotaCandidate[]) =>
+        chooseAutoQuotaRoute(routes, first, undefined, undefined, "request-" + i)!.winner;
+      expect(pick([recent, idle])).toBe(idle);
+      const winner = pick([peer, idle]);
+      expect(pick([idle, peer])).toBe(winner);
+      winners.add(driverOf(winner));
+    }
+    expect(winners.size).toBe(2);
+  });
+
+  it("gives a shared pool the same chance in a tie when a second alias is connected", () => {
+    const primary = candidate("a", [{ jobs: 75 }]);
+    const alias = candidate("a", [{ jobs: 75 }], { instance: "a-copy" });
+    const peer = candidate("b", [{ jobs: 75 }]);
+    for (let i = 0; i < 32; i++) {
+      const pick = (routes: AutoQuotaCandidate[]) =>
+        chooseAutoQuotaRoute(routes, time, undefined, undefined, "tie-" + i)!.winner.entitlement
+          .key;
+      const expected = pick([primary, peer]);
+      expect(pick([primary, alias, peer])).toBe(expected);
+      expect(pick([peer, alias, primary])).toBe(expected);
+    }
+  });
+
+  it("keeps healthy, unread and draining candidates in separate ranks even if a prospective seat is unknown", () => {
+    const healthy = candidate("c", [{ jobs: 50 }]);
+    const unread = candidate("b");
+    const thin = candidate("a", [{ jobs: 1.75 }]);
+    const draining = { ...thin, route: { ...thin.route, softDraining: true } };
+    const speculative = {
+      ...healthy,
+      facts: { ...healthy.facts, prospectiveContributionsLost: null },
+    };
+    expect(chooseAutoQuotaRoute([draining, unread, speculative], time)?.winner).toBe(speculative);
+    expect(chooseAutoQuotaRoute([draining, unread], time)?.winner).toBe(unread);
+    expect(chooseAutoQuotaRoute([draining], time)?.winner).toBe(draining);
+    const needed = { ...healthy, facts: { ...healthy.facts, acceptedContributionsLost: null } };
+    expect(chooseAutoQuotaRoute([draining, needed], time)?.winner).toBe(draining);
+  });
+
   it("gives near expiry priority only when charging before it preserves effective room after every required pool and workflow", () => {
-    const other = candidate("healthy");
+    const other = candidate("healthy", [{ jobs: 50 }]);
     const expiring = (
       weekly: number,
       opts: Parameters<typeof candidate>[2] = {},
@@ -275,7 +383,7 @@ describe("Auto quota routing", () => {
     expect(replayStarts(measured, 0)).toEqual([]);
   });
 
-  it("uses provider-first rotation for unknown coverage without multiplying a provider's accounts or charging a funded fallback first", () => {
+  it("prefers measured room to unread accounts and respects accepted work and funding", () => {
     const routes = [
       ...Array.from({ length: 5 }, (_, i) => candidate("a", [], { account: "a" + i })),
       candidate("b"),
@@ -283,13 +391,18 @@ describe("Auto quota routing", () => {
       candidate("d", [{ jobs: 80 }]),
     ];
     expect(chooseAutoQuotaRoute(routes, time)).toMatchObject({
+      winner: routes[7],
+      reason: "depletion_balance",
+      comparisonUnavailable: false,
+    });
+    expect(chooseAutoQuotaRoute(routes.slice(0, 7), time)).toMatchObject({
       reason: "provider_rotation",
       comparisonUnavailable: true,
       comparisonFailure: "missing_budget",
     });
     const tied = [candidate("a", [{ jobs: 5 }]), candidate("b", [{ jobs: 5 }])];
     expect(chooseAutoQuotaRoute(tied, time)).toMatchObject({
-      reason: "provider_rotation",
+      reason: "depletion_balance",
       comparisonUnavailable: false,
     });
     const knownLoss = candidate("a", [{ jobs: 4, resetMinutes: 10 }], { accepted: 1 });
@@ -334,9 +447,7 @@ describe("Auto quota routing", () => {
     expect(reviewer([owner])?.winner).toBe(owner);
     expect(reviewer([owner, candidate("b", [], { credits: true })])?.winner).toBe(owner);
     const actual = replayStarts(routes, 12);
-    expect(["a", "b", "c", "d"].map((p) => actual.filter((x) => p === x).length)).toEqual([
-      3, 3, 3, 3,
-    ]);
+    expect(actual).toEqual(Array(12).fill("d"));
     const paid = candidate("a", [{ jobs: 2, resetMinutes: 2 }], { credits: true });
     expect(chooseAutoQuotaRoute([paid, candidate("b")], time)).toMatchObject({
       reason: "ordinary_allowance",

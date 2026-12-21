@@ -286,16 +286,17 @@ A release run can stay `queued` for an hour while later commits release first, s
 
 ## Auto routing report
 
-Auto always routes by remaining provider quota. To review how it routed, run the local read-only
-report against a server's database. An optional ISO timestamp limits it to decisions made since then.
+Run the local read-only report on a consistent copy of the server database. The optional ISO
+timestamp limits the report to decisions made since then.
 
 ```sh
-node apps/server/scripts/auto-quota-report.ts /path/to/userdata/statev2.sqlite 2026-11-26T00:00:00Z
+node apps/server/scripts/auto-quota-report.ts /path/to/copy/statev2.sqlite 2026-11-26T00:00:00Z
+node apps/server/scripts/auto-quota-report.ts --replay-only /path/to/copy/statev2.sqlite
 ```
 
 The report links the first recorded choice for each request to the actual run. It counts requested
-workflows, required rounds, quota stops and completed ordinary work, and how often the chosen
-route differs from simple account rotation. It counts each declared workflow once, including
+workflows, required rounds, quota stops and completed ordinary work. Older records may also
+contain a comparison with simple account rotation. It counts each declared workflow once, including
 requests refused before a participant could start when the caller recorded that refusal. Only
 declared panels enter the panel metrics. An undeclared brainstorm can appear as ordinary work.
 Open workflows remain pending. Latency measures elapsed time from dispatch entry to an attributable
@@ -304,6 +305,13 @@ start is timed and whose dispatched profile matches the proposed route. Idle exp
 consumption cannot be attributed to that turn. Unlinked requests and decisions outside the latest
 16,384 records cannot establish outcomes. Decisions with missing workspace funding evidence are
 counted separately. Missing billing, quality, ownership and avoidability evidence stays unknown.
+
+The replay runs today's ranking policy on anonymous candidate facts captured before dispatch.
+Use `--replay-only` to skip loading the run history. A floor violation means choosing a draining
+pool over a healthier eligible option. A money violation means choosing credits over an included
+option. These are simulated choices. Actual charges and outcomes require separate evidence.
+The shared 16,384-event journal keeps at most one snapshot per request. Snapshots over 64
+routes or 64 KiB are omitted in full. Older, malformed and unfamiliar snapshots are skipped.
 
 Auto has no switch. When its routing misbehaves, record the affected request and release a fix, or
 roll the release back. Existing bound runs keep their route.

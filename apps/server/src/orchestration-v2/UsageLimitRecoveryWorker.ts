@@ -37,6 +37,7 @@ import {
   type McpSignIns,
   nextAutoFailoverRoomAt,
   nextScheduledFallbackFailoverRoomAt,
+  readActiveRunCounts,
   readMcpSignIns,
   runLiftsScope,
   modelWithRoom,
@@ -789,6 +790,11 @@ const makeSweep = Effect.gen(function* () {
         : {
             settings: preferences,
             providers,
+            activeRuns: switching
+              ? yield* readActiveRunCounts(projections.getRunsUnderwayOn, providers).pipe(
+                  NodeSqliteClient.inBackground,
+                )
+              : new Map<ProviderInstanceId, number>(),
             recordedLimits: yield* projections
               .getUsageLimitedProviderInstances(now, runLiftsScope(providers))
               .pipe(NodeSqliteClient.inBackground),

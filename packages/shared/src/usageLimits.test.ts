@@ -34,9 +34,7 @@ import {
   DEFAULT_SOFT_DRAIN_5H_PERCENT,
   DEFAULT_SOFT_DRAIN_WEEKLY_PERCENT,
   accountHeadroomPercent,
-  compareAccountsByHeadroom,
   exhaustedUsageWindow,
-  hasLiveUsageWindows,
   planCapacityExpiresBeforeApiCredit,
   shouldUseClaudeApiCredits,
   softDrainingUsageWindow,
@@ -4160,13 +4158,17 @@ describe("accountHeadroomPercent", () => {
     expect(remaining(11)).toBe(28);
     expect(remaining(60)).toBe(28);
     expect(remaining(120)).toBeLessThan(28);
-    expect(remaining(180)).toBeLessThan(remaining(120));
+    expect(remaining(180)).toBeLessThan(remaining(120)!);
     expect(remaining(180)).toBeGreaterThan(0);
   });
 
-  it("returns 100 when no live applicable windows are reported", () => {
-    expect(accountHeadroomPercent(undefined, now, "gpt-5.4")).toBe(100);
-    expect(accountHeadroomPercent(provider({}), now, "gpt-5.4")).toBe(100);
+  it("distinguishes unknown headroom from an observed unused allowance", () => {
+    const unused = provider({
+      usageLimits: { checkedAt, windows: [{ ...weeklyWindow, usedPercent: 0 }] },
+    });
+    expect(accountHeadroomPercent(unused, now, "gpt-5.4")).toBe(100);
+    expect(accountHeadroomPercent(undefined, now, "gpt-5.4")).toBeNull();
+    expect(accountHeadroomPercent(provider({}), now, "gpt-5.4")).toBeNull();
     expect(
       accountHeadroomPercent(
         provider({
@@ -4181,7 +4183,19 @@ describe("accountHeadroomPercent", () => {
         now,
         "gpt-5.4",
       ),
-    ).toBe(100);
+    ).toBeNull();
+  });
+
+  it("returns unknown headroom when only a different model has a reading", () => {
+    const opus = provider({
+      driver: ProviderDriverKind.make("claudeAgent"),
+      usageLimits: {
+        checkedAt,
+        windows: [{ ...weeklyWindow, id: "seven_day_opus", usedPercent: 30 }],
+      },
+    });
+    expect(accountHeadroomPercent(opus, now, "claude-sonnet-4-6")).toBeNull();
+    expect(accountHeadroomPercent(opus, now, "claude-opus-4-6")).toBe(70);
   });
 
   it("does not let a skewed Cursor pool hide the usable pool", () => {
@@ -4277,7 +4291,7 @@ describe("accountHeadroomPercent", () => {
     });
     expect(exhaustedUsageWindow(expired, now, "gpt-5.4")).toBeUndefined();
     expect(softDrainingUsageWindow(expired, now, "gpt-5.4")).toBeUndefined();
-    expect(accountHeadroomPercent(expired, now, "gpt-5.4")).toBe(100);
+    expect(accountHeadroomPercent(expired, now, "gpt-5.4")).toBeNull();
   });
 
   it("ignores stale 100% readings predating accountReadAt when usageAllowed is true", () => {
@@ -4318,155 +4332,16 @@ describe("accountHeadroomPercent", () => {
         ],
       },
     });
-    expect(accountHeadroomPercent(onlyStaleExhausted, now, "gpt-5.4")).toBe(100);
+    expect(accountHeadroomPercent(onlyStaleExhausted, now, "gpt-5.4")).toBeNull();
   });
 });
 
-describe("compareAccountsByHeadroom", () => {
-  const checkedAt = "2026-09-03T11:00:00.000Z";
-  const makeAccount = (
-    id: string,
-    opts: {
-      readonly sessionUsed: number;
-      readonly weeklyUsed?: number;
-      readonly weeklyResetsAt?: string;
-    },
-  ) =>
-    provider({
-      instanceId: ProviderInstanceId.make(id),
-      usageLimits: {
-        checkedAt,
-        windows: [
-          {
-            id: "five_hour",
-            kind: "session",
-            label: "Session",
-            usedPercent: opts.sessionUsed,
-            windowDurationMins: 300,
-            resetsAt: "2026-09-03T14:00:00.000Z",
-          },
-          ...(opts.weeklyUsed === undefined
-            ? []
-            : [
-                {
-                  id: "seven_day",
-                  kind: "weekly" as const,
-                  label: "Weekly",
-                  usedPercent: opts.weeklyUsed,
-                  windowDurationMins: 10_080,
-                  resetsAt: opts.weeklyResetsAt ?? "2026-09-08T12:00:00.000Z",
-                },
-              ]),
-        ],
-      },
-    });
-
-  it("strictly prefers non-soft-draining accounts over soft-draining accounts", () => {
-    const healthyBusy = {
-      provider: makeAccount("healthy", { sessionUsed: 85 }),
-      activeRuns: 10,
-      model: "gpt-5.4",
-    };
-    const drainingIdle = {
-      provider: makeAccount("draining", { sessionUsed: 88 }),
-      activeRuns: 0,
-      model: "gpt-5.4",
-    };
-    expect(compareAccountsByHeadroom(healthyBusy, drainingIdle, now)).toBeLessThan(0);
-    expect(compareAccountsByHeadroom(drainingIdle, healthyBusy, now)).toBeGreaterThan(0);
-  });
-
-  it("prefers higher effective headroom and penalizes active concurrent runs by 6 per run", () => {
-    // Account A: 80% headroom - 3 * 6 = 62 effective
-    // Account B: 70% headroom - 0 * 6 = 70 effective -> B wins
-    const busyA = {
-      provider: makeAccount("a", { sessionUsed: 20 }),
-      activeRuns: 3,
-      model: "gpt-5.4",
-    };
-    const idleB = {
-      provider: makeAccount("b", { sessionUsed: 30 }),
-      activeRuns: 0,
-      model: "gpt-5.4",
-    };
-    expect(compareAccountsByHeadroom(busyA, idleB, now)).toBeGreaterThan(0);
-    expect(compareAccountsByHeadroom(idleB, busyA, now)).toBeLessThan(0);
-  });
-
-  it("breaks effective-headroom ties by soonest weekly reset", () => {
-    const sooner = {
-      provider: makeAccount("sooner", {
-        sessionUsed: 40,
-        weeklyUsed: 40,
-        weeklyResetsAt: "2026-09-05T12:00:00.000Z",
-      }),
-      activeRuns: 1,
-      model: "gpt-5.4",
-    };
-    const later = {
-      provider: makeAccount("later", {
-        sessionUsed: 40,
-        weeklyUsed: 40,
-        weeklyResetsAt: "2026-09-09T12:00:00.000Z",
-      }),
-      activeRuns: 1,
-      model: "gpt-5.4",
-    };
-    const noReset = {
-      provider: makeAccount("no-reset", { sessionUsed: 40 }),
-      activeRuns: 1,
-      model: "gpt-5.4",
-    };
-    expect(compareAccountsByHeadroom(sooner, later, now)).toBeLessThan(0);
-    expect(compareAccountsByHeadroom(later, sooner, now)).toBeGreaterThan(0);
-    expect(compareAccountsByHeadroom(later, noReset, now)).toBeLessThan(0);
-    expect(compareAccountsByHeadroom(noReset, noReset, now)).toBe(0);
-  });
-
-  it("spreads accounts in expected priority order when sorting a fleet", () => {
-    const fleet = [
-      { provider: makeAccount("draining", { sessionUsed: 90 }), activeRuns: 0, model: "gpt-5.4" },
-      {
-        provider: makeAccount("busy-high", {
-          sessionUsed: 20,
-          weeklyUsed: 20,
-          weeklyResetsAt: "2026-09-09T12:00:00.000Z",
-        }),
-        activeRuns: 4, // 80 - 24 = 56
-        model: "gpt-5.4",
-      },
-      {
-        provider: makeAccount("tie-later", {
-          sessionUsed: 30,
-          weeklyUsed: 30,
-          weeklyResetsAt: "2026-09-08T12:00:00.000Z",
-        }),
-        activeRuns: 0, // 70
-        model: "gpt-5.4",
-      },
-      {
-        provider: makeAccount("tie-sooner", {
-          sessionUsed: 30,
-          weeklyUsed: 30,
-          weeklyResetsAt: "2026-09-04T12:00:00.000Z",
-        }),
-        activeRuns: 0, // 70, resets sooner
-        model: "gpt-5.4",
-      },
-    ];
-    const sorted = fleet
-      .toSorted((a, b) => compareAccountsByHeadroom(a, b, now))
-      .map((entry) => entry.provider.instanceId);
-    expect(sorted).toEqual(["tie-sooner", "tie-later", "busy-high", "draining"]);
-  });
-});
-
-describe("hasLiveUsageWindows", () => {
+describe("accountHeadroomPercent applicability", () => {
   const checkedAt = "2026-09-03T11:55:00.000Z";
 
   it("counts only usable observations when ranking an account as known healthy", () => {
     const canRank = (observedAt: string) =>
-      hasLiveUsageWindows(
+      accountHeadroomPercent(
         provider({
           usageLimits: {
             checkedAt,
@@ -4484,23 +4359,23 @@ describe("hasLiveUsageWindows", () => {
         }),
         now,
       );
-    expect(canRank("2026-09-03T12:02:00.000Z")).toBe(true);
-    expect(canRank("2026-09-03T12:02:00.001Z")).toBe(false);
-    expect(canRank("2026-09-03T11:49:59.999Z")).toBe(false);
+    expect(canRank("2026-09-03T12:02:00.000Z")).toBe(20);
+    expect(canRank("2026-09-03T12:02:00.001Z")).toBeNull();
+    expect(canRank("2026-09-03T11:49:59.999Z")).toBeNull();
   });
 
-  it("returns false for undefined, missing limits, empty, expired, or non-rate windows", () => {
-    expect(hasLiveUsageWindows(undefined, now, "claude-opus-5-5")).toBe(false);
-    expect(hasLiveUsageWindows(provider({}), now, "claude-opus-5-5")).toBe(false);
+  it("returns null for undefined, missing limits, empty, expired, or non-rate windows", () => {
+    expect(accountHeadroomPercent(undefined, now, "claude-opus-5-5")).toBeNull();
+    expect(accountHeadroomPercent(provider({}), now, "claude-opus-5-5")).toBeNull();
     expect(
-      hasLiveUsageWindows(
+      accountHeadroomPercent(
         provider({ usageLimits: { checkedAt, windows: [] } }),
         now,
         "claude-opus-5-5",
       ),
-    ).toBe(false);
+    ).toBeNull();
     expect(
-      hasLiveUsageWindows(
+      accountHeadroomPercent(
         provider({
           driver: ProviderDriverKind.make("claudeAgent"),
           usageLimits: {
@@ -4526,9 +4401,9 @@ describe("hasLiveUsageWindows", () => {
         now,
         "claude-opus-5-5",
       ),
-    ).toBe(false);
+    ).toBeNull();
     expect(
-      hasLiveUsageWindows(
+      accountHeadroomPercent(
         provider({
           driver: ProviderDriverKind.make("antigravity"),
           usageLimits: {
@@ -4547,7 +4422,7 @@ describe("hasLiveUsageWindows", () => {
         now,
         "gemini-4-neon",
       ),
-    ).toBe(false);
+    ).toBeNull();
   });
 
   it("respects model scope when model is provided and matches any live window when omitted", () => {
@@ -4566,9 +4441,9 @@ describe("hasLiveUsageWindows", () => {
         ],
       },
     });
-    expect(hasLiveUsageWindows(fableOnly, now)).toBe(true);
-    expect(hasLiveUsageWindows(fableOnly, now, "claude-fable-5-1")).toBe(true);
-    expect(hasLiveUsageWindows(fableOnly, now, "claude-opus-5-5")).toBe(false);
+    expect(accountHeadroomPercent(fableOnly, now)).toBe(70);
+    expect(accountHeadroomPercent(fableOnly, now, "claude-fable-5-1")).toBe(70);
+    expect(accountHeadroomPercent(fableOnly, now, "claude-opus-5-5")).toBeNull();
   });
 });
 

@@ -126,6 +126,22 @@ describe("workflow allowance", () => {
     ).toBe(1);
   });
 
+  it("treats a prospective exchange as a preference without reserving real turns", () => {
+    const author = route("alpha", 5);
+    const reviewer = route("beta", 50);
+    const pair = [author, reviewer];
+    const forecast = prospectiveProviderExchange(project, pair);
+    const priced = autoWorkflowPressure(pair, pair, [], forecast);
+    expect(priced.get(author)?.prospectiveContributionsLost).toBe(1);
+    expect(priced.get(author)?.protectedTurns).toEqual(new Map());
+    const uncertain = [author, { ...reviewer, meters: null }];
+    const partial = autoWorkflowPressure(uncertain, uncertain, [], forecast);
+    for (const candidate of uncertain) {
+      expect(partial.get(candidate)?.acceptedContributionsLost).toBe(0);
+      expect(partial.get(candidate)?.protectedTurns).toEqual(new Map());
+    }
+  });
+
   it("uses at most one prospective workflow and never promises an unknown pool", () => {
     const a = route("alpha", 5),
       b = route("beta", 50);
@@ -141,8 +157,8 @@ describe("workflow allowance", () => {
     expect(prospectiveProviderExchange(project, [a])).toBeUndefined();
     const unmeasured = { ...a, meters: null };
     const ambiguous = autoWorkflowPressure([unmeasured, b], [a, b], [], forecast);
-    expect(ambiguous.get(b)?.protectedTurns?.get("weekly")).toBe(1);
-    expect(ambiguous.get(unmeasured)?.protectedTurns).toBeNull();
+    expect(ambiguous.get(b)?.protectedTurns).toEqual(new Map());
+    expect(ambiguous.get(unmeasured)?.protectedTurns).toEqual(new Map());
     expect(ambiguous.get(unmeasured)?.prospectiveContributionsLost).toBeNull();
     const spare = { ...unmeasured, selection: { ...a.selection, model: "new" } };
     const review = makeWorkflow([

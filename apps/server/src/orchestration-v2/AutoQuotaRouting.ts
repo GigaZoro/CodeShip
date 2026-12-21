@@ -258,7 +258,7 @@ export const layer = Layer.effect(
           projectId: input.projectId,
           workClass: input.workClass,
           proposed,
-          rotation: chosen.kind === "selected" ? chosen.rotation : null,
+          ...(chosen.kind === "selected" ? { replay: chosen.replay } : {}),
           ...(input.workflow?.rounds ? { requestedRounds: input.workflow.rounds.length } : {}),
           atMs: context.nowMs,
           requestedAtMs,

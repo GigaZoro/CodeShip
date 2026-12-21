@@ -19,7 +19,7 @@ export function museUsageToLimits(usage: MuseSubscriptionUsage): ProviderUsageLi
         label: "Session",
         usedPercent: clampPercent(usage.window.usedPercent),
         ...(Number.isSafeInteger(usage.window.windowDurationMins)
-          ? { windowDurationMins: usage.window.windowDurationMins }
+          ? { windowDurationMins: usage.window.windowDurationMins, refillKind: "renew" }
           : {}),
         resetsAt: isoMillis(usage.window.resetsAtMs),
         observedAt: isoMillis(usage.observedAtMs),
@@ -31,6 +31,7 @@ export function museUsageToLimits(usage: MuseSubscriptionUsage): ProviderUsageLi
         usedPercent: clampPercent(usage.weekly.usedPercent),
         resetsAt: isoMillis(usage.weekly.resetsAtMs),
         windowDurationMins: 7 * 24 * 60,
+        refillKind: "renew",
         observedAt: isoMillis(usage.observedAtMs),
       },
     ],

@@ -338,7 +338,7 @@ export function usageWindowAppliesToModel(
  * When the first weekly window that limits `model` on this account resets, after `now`; null
  * when no reading gives one. What is left of an allowance that resets sooner is lost sooner.
  */
-export function nextWeeklyResetMs(
+function nextWeeklyResetMs(
   provider: ServerProvider,
   now: number,
   model: string | null,
@@ -450,7 +450,7 @@ export function finalDayWeeklyReset(
 }
 
 /** Headroom penalty applied per active concurrent run on an account to avoid dogpiling. */
-const ACTIVE_RUN_HEADROOM_PENALTY = 6;
+export const ACTIVE_RUN_HEADROOM_PENALTY = 6;
 
 function liveRateWindows(provider: ServerProvider, now: number) {
   const limits = provider.usageLimits;
@@ -471,22 +471,6 @@ function liveRateWindows(provider: ServerProvider, now: number) {
       now,
     );
   return { limits, live, end, room };
-}
-
-/** A future reset alone does not make a reading usable for ranking. */
-export function hasLiveUsageWindows(
-  provider: ServerProvider | undefined,
-  now: number,
-  model?: string | null,
-): boolean {
-  if (provider === undefined) return false;
-  const rated = liveRateWindows(provider, now);
-  if (rated === null) return false;
-  return rated.live.some(
-    (window) =>
-      (model === undefined || usageWindowAppliesToModel(provider, window, model)) &&
-      rated.room(window) !== null,
-  );
 }
 
 /**
@@ -570,23 +554,23 @@ export function expiringPlanReset(provider: ServerProvider, now: number, model: 
 
 /**
  * Remaining quota headroom (`0..100`) across all live applicable usage windows for `model`.
- * Returns `100` without applicable observations. A provider denial or a live exhausted window
+ * Returns `null` without applicable observations. A provider denial or a live exhausted window
  * gives zero unless a later allowance superseded that bar.
  */
 export function accountHeadroomPercent(
   provider: ServerProvider | undefined,
   now: number,
   model?: string | null,
-): number {
-  if (provider === undefined) return 100;
+): number | null {
+  if (provider === undefined) return null;
   const rated = liveRateWindows(provider, now);
-  if (rated === null) return 100;
+  if (rated === null) return null;
   const { limits, live } = rated;
   const applicable =
     model === undefined
       ? live
       : live.filter((window) => usageWindowAppliesToModel(provider, window, model));
-  if (applicable.length === 0) return 100;
+  if (applicable.length === 0) return null;
   const accountWide = (window: ServerProviderUsageWindow) =>
     usageWindowAppliesToModel(provider, window, null);
   if (limits.usageAllowed === false && live.some(accountWide)) return 0;
@@ -594,64 +578,70 @@ export function accountHeadroomPercent(
     provider.driver === "cursor" &&
     model !== undefined &&
     (model === null || usesCursorAutoPool(model));
-  let minimum = 100;
+  let minimum: number | undefined;
   let poolRoom: number | undefined;
   for (const window of applicable) {
     const room = rated.room(window);
     if (room === null) continue;
     if (pooled && (window.id === "autoPercentUsed" || window.id === "apiPercentUsed"))
       poolRoom = Math.max(poolRoom ?? 0, room);
-    else minimum = Math.min(minimum, room);
+    else minimum = Math.min(minimum ?? 100, room);
   }
-  return Math.min(minimum, poolRoom ?? 100);
+  return minimum === undefined ? (poolRoom ?? null) : Math.min(minimum, poolRoom ?? 100);
 }
 
-interface AccountChoice {
-  readonly provider: ServerProvider;
-  readonly model: string | null;
-  readonly activeRuns?: number;
+export interface QuotaRoom {
+  readonly draining: boolean;
+  /** Effective percentage points left, or null without a usable reading. */
+  readonly room: number | null;
 }
 
-/** Rank live, unread and draining accounts before considering a scheduled run's score. */
+export function quotaTier(row: QuotaRoom) {
+  return row.draining ? 2 : row.room === null ? 1 : 0;
+}
+
+/** One ordering for account routing, switch notices and Auto. A missing reading never means a full allowance. */
+export function compareQuotaRoom(a: QuotaRoom, b: QuotaRoom) {
+  return quotaTier(a) - quotaTier(b) || (b.room ?? 0) - (a.room ?? 0);
+}
+
+/** Health, final-day allowance, effective headroom and the next weekly reset of one account. */
 export function accountReadiness(
   provider: ServerProvider,
   now: number,
   model: string | null,
   onCredits = false,
+  activeRuns = 0,
 ) {
   const draining = softDrainingUsageWindow(provider, now, model) !== undefined;
+  const remaining = accountHeadroomPercent(provider, now, model);
   return {
-    healthTier: draining ? 2 : hasLiveUsageWindows(provider, now, model) ? 0 : 1,
+    draining,
+    room:
+      remaining === null
+        ? null
+        : Math.max(0, remaining - Math.max(0, activeRuns) * ACTIVE_RUN_HEADROOM_PENALTY),
+    reset: nextWeeklyResetMs(provider, now, model),
     expiringReset: onCredits || draining ? null : expiringPlanReset(provider, now, model),
   };
 }
 
-export function compareAccountReadiness(
-  a: ReturnType<typeof accountReadiness>,
-  b: ReturnType<typeof accountReadiness>,
-) {
-  if (a.healthTier !== b.healthTier) return a.healthTier - b.healthTier;
+type AccountReadiness = ReturnType<typeof accountReadiness>;
+
+/** Rank live, unread and draining accounts, then final-day allowance, before a scheduled run's score. */
+export function compareAccountReadiness(a: AccountReadiness, b: AccountReadiness) {
+  const tier = quotaTier(a) - quotaTier(b);
+  if (tier !== 0) return tier;
   return a.expiringReset === b.expiringReset
     ? 0
     : (a.expiringReset ?? Infinity) - (b.expiringReset ?? Infinity);
 }
 
 /** Break ties by effective headroom, then soonest weekly reset. */
-export function compareAccountsByHeadroom(a: AccountChoice, b: AccountChoice, now: number): number {
-  const aDraining = softDrainingUsageWindow(a.provider, now, a.model) !== undefined;
-  const bDraining = softDrainingUsageWindow(b.provider, now, b.model) !== undefined;
-  if (aDraining !== bDraining) return aDraining ? 1 : -1;
-  const aEffectiveHeadroom =
-    accountHeadroomPercent(a.provider, now, a.model) -
-    Math.max(0, a.activeRuns ?? 0) * ACTIVE_RUN_HEADROOM_PENALTY;
-  const bEffectiveHeadroom =
-    accountHeadroomPercent(b.provider, now, b.model) -
-    Math.max(0, b.activeRuns ?? 0) * ACTIVE_RUN_HEADROOM_PENALTY;
-  if (aEffectiveHeadroom !== bEffectiveHeadroom) return bEffectiveHeadroom - aEffectiveHeadroom;
-  const aReset = nextWeeklyResetMs(a.provider, now, a.model) ?? Infinity;
-  const bReset = nextWeeklyResetMs(b.provider, now, b.model) ?? Infinity;
-  if (aReset === bReset) return 0;
-  return aReset - bReset;
+export function compareAccountsByHeadroom(a: AccountReadiness, b: AccountReadiness): number {
+  const headroom = compareQuotaRoom(a, b);
+  if (headroom !== 0 || a.room === null || b.room === null || a.reset === b.reset) return headroom;
+  return (a.reset ?? Infinity) - (b.reset ?? Infinity);
 }
 
 /** Codex's spend control: the most of its prepaid credits a workspace member may spend each month. */
@@ -2825,7 +2815,7 @@ export function accountFailoverStatus(input: {
   const limited: ServerProvider[] = [];
   const returns: Array<string | null> = [];
   let best:
-    | (AccountChoice & ReturnType<typeof accountReadiness> & { limitedCount: number })
+    | (AccountReadiness & { readonly provider: ServerProvider; readonly limitedCount: number })
     | undefined;
   for (const account of planAccounts) {
     if (!isAccountReady(account)) continue;
@@ -2837,7 +2827,6 @@ export function accountFailoverStatus(input: {
     }
     const candidate = {
       provider: account,
-      model: null,
       limitedCount: limited.length,
       ...accountReadiness(account, input.now, null),
     };
@@ -2845,7 +2834,7 @@ export function accountFailoverStatus(input: {
       !best ||
       ((expiryOrder ? compareAccountUsagePriority(account, best.provider, input.now) : 0) ||
         compareAccountReadiness(candidate, best) ||
-        compareAccountsByHeadroom(candidate, best, input.now)) < 0
+        compareAccountsByHeadroom(candidate, best)) < 0
     )
       best = candidate;
   }

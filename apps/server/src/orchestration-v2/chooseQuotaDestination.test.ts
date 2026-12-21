@@ -30,6 +30,7 @@ import { ProjectionStoreV2 } from "./ProjectionStore.ts";
 import { ProviderMcp } from "../provider/ProviderMcp.ts";
 import { ProviderRegistry } from "../provider/ProviderRegistry.ts";
 import { runMigrations } from "../persistence/Migrations.ts";
+import { traceSqlRouting } from "../persistence/testkit/SqliteRouting.ts";
 import { autoQuotaCapacities } from "./autoQuotaCapacity.ts";
 import { acceptedLinkedSeat, describeAutoRouteExclusions } from "./AutoQuotaRouting.ts";
 import {
@@ -332,7 +333,6 @@ it.effect(
       expect(first).toMatchObject({
         kind: "selected",
         decision: { driver: a, role: "review", onCredits: false, protectedTurns: 0 },
-        rotation: { instanceId: "a" },
       });
       const named = {
         declarationTaskId: source,
@@ -462,7 +462,6 @@ it.effect(
       expect(local).toMatchObject({
         kind: "selected",
         decision: { driver: c, reason: "workflow_required", protectedTurns: 0 },
-        rotation: { instanceId: "b" },
       });
       const sole = yield* chooseQuotaDestination(context, "interactive", {
         accepts: (p) => p.driver === b,
@@ -917,6 +916,34 @@ it.effect("respects explicit native effort and uses the funded catalog model tha
   }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: ":memory:" }))),
 );
 
+it.effect("compares independent model pools before choosing the catalog default on one login", () =>
+  Effect.gen(function* () {
+    yield* TestClock.setTime(now);
+    yield* runMigrations();
+    const account = provider("custom");
+    const models = account.models.map((model) => ({ ...model, isDefault: model.slug === "main" }));
+    for (const roomier of ["alternative", "main"]) {
+      const result = yield* selectAccount({
+        ...account,
+        models,
+        usageLimits: {
+          ...account.usageLimits!,
+          windows: models.map(({ slug }) => ({
+            ...account.usageLimits!.windows[0]!,
+            id: slug,
+            scope: { models: [slug] as const },
+            usedPercent: slug === roomier ? 10 : 80,
+          })),
+        },
+      });
+      expect(result).toMatchObject({
+        kind: "selected",
+        decision: { selection: { instanceId: account.instanceId, model: roomier } },
+      });
+    }
+  }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: ":memory:" }))),
+);
+
 it.effect.each([false, true])(
   "keeps a reviewer's last turn available on the same login (shared pool: %s)",
   (sharedPool) =>
@@ -976,10 +1003,19 @@ it.effect.each([false, true])(
         return selectAccount({ ...account!, auth: { ...generic.auth, fundingScope: "workspace" } });
       };
       const ample = yield* selectWorkspace(sharedPool ? 90 : 80);
+      // Both independent pools have 20% left, but one 10% turn belongs to
+      // the reviewer on the default model. Only the spare still has 20% free.
       expect(ample).toMatchObject({
         kind: "selected",
-        decision: { selection: { model: "z-default" } },
+        decision: { selection: { model: sharedPool ? "z-default" : "a-spare" } },
       });
+      if (!sharedPool && ample.kind === "selected") {
+        expect(ample.replay.rows.map((row) => row.room)).toEqual([10, 20]);
+        expect(yield* selectWorkspace(50)).toMatchObject({
+          kind: "selected",
+          decision: { selection: { model: "z-default" }, protectedTurns: 1 },
+        });
+      }
       const constrained = yield* selectWorkspace(sharedPool ? 94 : 90);
       expect(constrained).toMatchObject({
         kind: "selected",
@@ -1339,6 +1375,14 @@ it.effect(
   () =>
     Effect.gen(function* () {
       yield* runMigrations();
+      // Without final-day priority, a has more room than the weekly remainder and is not draining.
+      const healthy = {
+        ...providers[0]!,
+        usageLimits: {
+          ...providers[0]!.usageLimits!,
+          windows: providers[0]!.usageLimits!.windows.map((w) => ({ ...w, usedPercent: 50 })),
+        },
+      };
       const pick = (
         minutes: number,
         usedPercent: number,
@@ -1376,10 +1420,7 @@ it.effect(
             ],
           },
         };
-        return chooseQuotaDestination(
-          { ...context, providers: [providers[0]!, weekly] },
-          "interactive",
-        );
+        return chooseQuotaDestination({ ...context, providers: [healthy, weekly] }, "interactive");
       };
       expect(yield* pick(1_440, 95)).toMatchObject({
         kind: "selected",
@@ -1433,6 +1474,48 @@ it.effect(
     }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: ":memory:" }))),
 );
 
+it.effect("keeps the same Auto choice after 250 manual native starts on the winning account", () =>
+  Effect.gen(function* () {
+    yield* runMigrations();
+    const sql = yield* SqlClient.SqlClient;
+    const before = yield* chooseQuotaDestination(context, "interactive");
+    if (before.kind !== "selected") return expect.fail(before.kind);
+    const { driver, selection } = before.decision;
+    yield* sql`INSERT INTO orchestration_v2_projection_threads(thread_id,project_id,title,default_provider,runtime_mode,interaction_mode,created_at,updated_at,payload_json)
+      VALUES ('thread','local','test',${driver},'full-access','default',${time(-600)},${time(0)},'{}')`;
+    // All the turns finished before the meter reading. None is an outstanding charge or an Auto decision.
+    const starts = Array.from({ length: 250 }, (_, i) => time(-500 + 2 * i));
+    yield* sql`INSERT INTO orchestration_v2_projection_runs(run_id,thread_id,ordinal,provider,provider_instance_id,status,requested_at,completed_at,payload_json)
+      SELECT 'manual-' || key,'thread',key+1,${driver},${selection.instanceId},'completed',value,value,
+        ${JSON.stringify({ modelSelection: selection })} FROM json_each(${JSON.stringify(starts)})`;
+    yield* sql`INSERT INTO orchestration_v2_projection_run_attempts(attempt_id,thread_id,run_id,attempt_ordinal,root_node_id,provider,provider_instance_id,provider_thread_id,status,payload_json)
+      SELECT run_id,thread_id,run_id,1,run_id,provider,provider_instance_id,run_id,status,'{}'
+      FROM orchestration_v2_projection_runs`;
+    yield* sql`INSERT INTO orchestration_v2_projection_provider_turns(provider_turn_id,thread_id,provider_thread_id,node_id,run_attempt_id,ordinal,status,started_at,completed_at,payload_json)
+      SELECT run_id,thread_id,run_id,run_id,run_id,1,status,requested_at,completed_at,
+        json_object('nativeTurnRef',json_object('driver',provider,'nativeId',run_id,'strength','strong'))
+      FROM orchestration_v2_projection_runs`;
+
+    const after = yield* chooseQuotaDestination(context, "interactive");
+    if (after.kind !== "selected") return expect.fail(after.kind);
+    expect(after.decision.selection).toEqual(selection);
+  }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: ":memory:" }))),
+);
+
+it.effect("reads native turn history at most once per Auto launch", () =>
+  Effect.gen(function* () {
+    yield* runMigrations();
+    const { queries, trace } = traceSqlRouting();
+    const chosen = yield* trace(chooseQuotaDestination(context, "interactive"));
+    expect(chosen.kind).toBe("selected");
+    expect(queries.length).toBeGreaterThan(0);
+    const scans = queries.filter(({ query }) =>
+      query.includes("orchestration_v2_projection_provider_turns"),
+    );
+    expect(scans.length).toBeLessThanOrEqual(1);
+  }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: ":memory:" }))),
+);
+
 it.effect("rotates a burst on committed decisions before any native turn starts", () =>
   Effect.gen(function* () {
     yield* runMigrations();
@@ -1461,6 +1544,96 @@ it.effect("rotates a burst on committed decisions before any native turn starts"
         VALUES (${id},'thread',${job + 1},${driver},${selection.instanceId},'pending',${time(job - 10)},${JSON.stringify(payload)})`;
     }
     expect(picks).toEqual(["a", "b", "c", "a", "b", "c"]);
+  }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: ":memory:" }))),
+);
+
+it.effect("compares included Claude room with both Gemini logins on a cold start", () =>
+  Effect.gen(function* () {
+    yield* TestClock.setTime(now);
+    yield* runMigrations();
+    const account = (id: string, claude: boolean, used: number | null): ServerProvider => {
+      const base = provider(id);
+      const slug = claude ? "claude-opus-5-5" : "gemini-4-neon";
+      return {
+        ...base,
+        driver: ProviderDriverKind.make(claude ? "claudeAgent" : "antigravity"),
+        auth: claude
+          ? { status: "authenticated", funding: "unknown", fundingScope: "workspace" }
+          : base.auth,
+        models: [
+          {
+            slug,
+            name: slug,
+            isCustom: false,
+            capabilities: {
+              optionDescriptors: [
+                {
+                  id: claude ? "effort" : "thought_level",
+                  label: "Effort",
+                  type: "select",
+                  options: [{ id: "xhigh", label: "Extra high" }],
+                },
+              ],
+            },
+          },
+        ],
+        usageLimits: {
+          checkedAt: time(-4),
+          accountKey: id,
+          windows:
+            used === null
+              ? []
+              : [
+                  {
+                    id: "seven_day",
+                    label: "Weekly",
+                    kind: "weekly",
+                    scope: claude ? "account" : "gemini-default",
+                    windowDurationMins: 10_080,
+                    usedPercent: used,
+                    resetsAt: time(1440),
+                  },
+                ],
+        },
+      };
+    };
+    const thin = account("thin", false, 98.25);
+    const other = account("other", false, 79.8);
+    for (const [used, funding, expected] of [
+      [40, "included", "claude"],
+      [null, "included", "other"],
+      [40, "unknown", "other"],
+    ] as const) {
+      const claude = account("claude", true, used);
+      const accounts = [thin, other, claude];
+      const result = yield* chooseQuotaDestination(
+        {
+          ...context,
+          providers: accounts,
+          executableInstanceIds: new Set(accounts.map((p) => p.instanceId)),
+          selections: accounts.map((p) => ({ instanceId: p.instanceId, model: p.models[0]!.slug })),
+          workspaceFundingByModel: new Map([
+            [claude.instanceId, new Map([["claude-opus-5-5", funding]])],
+          ]),
+          settings: {
+            ...DEFAULT_SERVER_SETTINGS,
+            providerInstances: Object.fromEntries(
+              accounts.map((p) => [p.instanceId, { driver: p.driver, enabled: true }]),
+            ),
+          },
+        },
+        "interactive",
+      );
+      expect(result).toMatchObject({
+        kind: "selected",
+        fundingEvidence: "known",
+        decision: {
+          selection: { instanceId: expected },
+          reason: "depletion_balance",
+          inventory: "measured",
+        },
+      });
+    }
   }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: ":memory:" }))),
 );
 

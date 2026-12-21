@@ -73,6 +73,7 @@ describe("Muse account usage", () => {
           usedPercent: 100,
           resetsAt: "2026-10-08T13:19:17.000Z",
           windowDurationMins: 300,
+          refillKind: "renew",
           observedAt: "2026-10-08T08:22:42.610Z",
         },
         {
@@ -82,6 +83,7 @@ describe("Muse account usage", () => {
           usedPercent: 5,
           resetsAt: "2026-10-12T00:00:00.000Z",
           windowDurationMins: 10080,
+          refillKind: "renew",
           observedAt: "2026-10-08T08:22:42.610Z",
         },
       ],

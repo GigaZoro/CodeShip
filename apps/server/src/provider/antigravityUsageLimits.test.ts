@@ -244,6 +244,31 @@ const fixture = Effect.fn("AntigravityUsageTest.fixture")(function* (
 // The probe hashes refresh tokens, so every probe test needs Node's Digest.
 const probeServices = Layer.mergeAll(NodeServices.layer, NodeCrypto.layer);
 
+it("declares renewal only for recognized Antigravity periods", () => {
+  const groups = [
+    {
+      name: "Gemini Models",
+      buckets: ["weekly", "unrecognized", "constructor"].map((window) => ({
+        id: window,
+        window,
+        remaining_fraction: 0.5,
+        reset_time: "2026-12-13T00:00:00Z",
+      })),
+    },
+    {
+      name: "Unknown",
+      buckets: [{ id: "unknown", window: "weekly", remaining_fraction: 0.5 }],
+    },
+  ];
+  const limits = antigravityUsageOutputToLimits(
+    JSON.stringify({ status: "SUCCESS", command: { name: "usage", data: { groups } } }),
+    "2026-12-12T00:00:00.000Z",
+  );
+  expect(limits.windows.filter((window) => window.refillKind).map((window) => window.id)).toEqual([
+    "weekly",
+  ]);
+});
+
 it("keeps dedicated Gemini family meters distinct from the shared pool", () => {
   const groups = ["Gemini Models", "Gemini 4 Carbon Models", "Gemini Argon"].map((name, index) => ({
     name,
@@ -302,6 +327,7 @@ describe.skipIf(isWindowsHost)("Antigravity usage limits", () => {
           label: "Claude and GPT models · 5-hour",
           usedPercent: 0,
           windowDurationMins: 300,
+          refillKind: "renew",
           observedAt: reading.checkedAt,
         },
         {
@@ -312,6 +338,7 @@ describe.skipIf(isWindowsHost)("Antigravity usage limits", () => {
           usedPercent: 0,
           resetsAt: "2026-12-05T18:01:33.000Z",
           windowDurationMins: 300,
+          refillKind: "renew",
           observedAt: reading.checkedAt,
         },
         {
@@ -322,6 +349,7 @@ describe.skipIf(isWindowsHost)("Antigravity usage limits", () => {
           usedPercent: 100,
           resetsAt: "2026-12-09T10:00:00.000Z",
           windowDurationMins: 10_080,
+          refillKind: "renew",
           observedAt: reading.checkedAt,
         },
         {
@@ -332,6 +360,7 @@ describe.skipIf(isWindowsHost)("Antigravity usage limits", () => {
           usedPercent: expect.closeTo(44.24, 2),
           resetsAt: "2026-12-08T18:09:41.000Z",
           windowDurationMins: 10_080,
+          refillKind: "renew",
           observedAt: reading.checkedAt,
         },
       ]);

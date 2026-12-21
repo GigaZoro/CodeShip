@@ -105,6 +105,7 @@ describe("codexRateLimitsToLimits", () => {
           usedPercent: 12,
           windowDurationMins: 300,
           resetsAt: "2026-07-14T03:33:20.000Z",
+          refillKind: "renew",
         },
         {
           id: "secondary",
@@ -113,6 +114,7 @@ describe("codexRateLimitsToLimits", () => {
           usedPercent: 47,
           windowDurationMins: 10080,
           resetsAt: "2026-07-19T22:26:40.000Z",
+          refillKind: "renew",
         },
       ],
     });
@@ -131,8 +133,22 @@ describe("codexRateLimitsToLimits", () => {
         label: "Monthly",
         usedPercent: 80,
         windowDurationMins: 43_200,
+        refillKind: "renew",
       },
     ]);
+  });
+
+  it("does not infer renewal from an unknown duration or a display fallback", () => {
+    const limits = codexRateLimitsToLimits({
+      checkedAt,
+      read: {
+        rateLimits: {
+          primary: { usedPercent: 30, resetsAt: 1_784_500_000, windowDurationMins: 42 },
+          secondary: { usedPercent: 20, resetsAt: 1_784_500_000 },
+        },
+      },
+    });
+    expect(limits.windows.map((window) => window.refillKind)).toEqual([undefined, undefined]);
   });
 
   it("selects the main Codex allowance and leaves Spark out", () => {
@@ -160,6 +176,7 @@ describe("codexRateLimitsToLimits", () => {
         label: "Weekly",
         usedPercent: 42,
         windowDurationMins: 10080,
+        refillKind: "renew",
       },
     ]);
   });
@@ -229,6 +246,15 @@ describe("codexRateLimitsToLimits", () => {
 });
 
 describe("codexRateLimitsToUpdate", () => {
+  it("publishes a newly confirmed period when the displayed length was a fallback", () => {
+    const primary = { usedPercent: 12, resetsAt: 1_784_500_000 };
+    const update = codexRateLimitsToUpdate(
+      { primary: { ...primary, windowDurationMins: 300 } },
+      { primary },
+    );
+    expect(update?.windows[0]?.refillKind).toBe("renew");
+  });
+
   it("does not republish cached windows over a newer account probe", () => {
     const cached = {
       primary: { usedPercent: 0, resetsAt: 1_784_000_000, windowDurationMins: 300 },
@@ -265,6 +291,7 @@ describe("codexRateLimitsToUpdate", () => {
           label: "Weekly",
           usedPercent: 51,
           windowDurationMins: 10080,
+          refillKind: "renew",
         },
       ],
     });
@@ -317,6 +344,7 @@ describe("codexRateLimitsToUpdate", () => {
         label: "Weekly",
         usedPercent: 42,
         windowDurationMins: 10080,
+        refillKind: "renew",
       },
     ]);
   });

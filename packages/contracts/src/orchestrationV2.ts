@@ -1349,6 +1349,8 @@ export type OrchestrationV2BackgroundWorkNote = typeof OrchestrationV2Background
 
 export const OrchestrationV2RunAttempt = Schema.Struct({
   id: RunAttemptId,
+  /** Opaque per-attempt evidence for attributing a manual charge to the same login and profile. */
+  quotaCalibrationBinding: Schema.optionalKey(Schema.String),
   // Provider-thread rows can be reused after recovery; retain the native input destination.
   nativeThreadId: Schema.optional(Schema.String),
   /**

@@ -4,6 +4,22 @@ import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
+import type { QuotaRanking } from "./autoQuotaRanking.ts";
+import { encodeQuotaReplay } from "./autoQuotaReplay.ts";
+
+/** Only the request that inserted the shadow can add its anonymous replay. */
+export const recordQuotaReplay = Effect.fn("AutoDecisionRecord.replay")(function* (
+  key: string,
+  atMs: number,
+  ranking: QuotaRanking,
+) {
+  const detail = encodeQuotaReplay(ranking);
+  if (detail === null) return;
+  const sql = yield* SqlClient.SqlClient;
+  const observed = DateTime.formatIso(DateTime.makeUnsafe(atMs));
+  yield* sql`INSERT INTO auto_decision_events (observed_at, kind, thread_id, detail_json)
+    VALUES (${observed}, 'quota_replay', ${key}, ${detail})`;
+});
 
 export type AutoDecisionEventKind = "budget_envelope" | "recovery_resume";
 

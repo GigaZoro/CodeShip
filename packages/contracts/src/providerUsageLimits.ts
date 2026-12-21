@@ -44,6 +44,8 @@ export const ServerProviderUsageWindow = Schema.Struct({
   usedPercent: Schema.Number.check(Schema.isBetween({ minimum: 0, maximum: 100 })),
   resetsAt: Schema.optional(IsoDateTime),
   windowDurationMins: Schema.optional(NonNegativeInt),
+  /** The full allowance returns at a fixed boundary. A reset time alone cannot establish this. */
+  refillKind: ForwardCompatibleOptional(Schema.Literal("renew")),
   /** When this window was last observed, independent of other windows in the snapshot. */
   observedAt: Schema.optional(IsoDateTime),
   /** When the window was first seen at 100%; absent below 100% and from older servers. */

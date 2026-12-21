@@ -44,6 +44,12 @@ describe("Cursor usage limits", () => {
 
   it("reports the billing-cycle length so pace can be computed", () => {
     const planUsage = { totalPercentUsed: 40, autoPercentUsed: 30, apiPercentUsed: 20 };
+    expect(
+      cursorUsageResponseToLimits(
+        { billingCycleStart: "1794045847072", billingCycleEnd: "1796637847072", planUsage },
+        checkedAt,
+      ).windows.map((window) => window.refillKind),
+    ).toEqual(["renew", "renew", "renew"]);
     const durations = (billingCycleStart: string | number | undefined, billingCycleEnd: string) =>
       cursorUsageResponseToLimits(
         { billingCycleStart, billingCycleEnd, planUsage },

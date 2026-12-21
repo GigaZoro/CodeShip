@@ -37,7 +37,7 @@ import { ProviderInstanceRegistry } from "../provider/ProviderInstanceRegistry.t
 import * as AccountRouting from "./AccountRouting.ts";
 import * as AutoQuotaRouting from "./AutoQuotaRouting.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
-import { readQuotaRotationStarts } from "./AutoQuotaHistory.ts";
+import { readQuotaRuns } from "./AutoQuotaHistory.ts";
 import { runMigrations } from "../persistence/Migrations.ts";
 import { recordQuotaShadow } from "./AutoQuotaShadow.ts";
 import { readQuotaShadowReport } from "./autoQuotaReport.ts";
@@ -198,6 +198,7 @@ const makeFixture = Effect.fn("AutoQuotaShadow.testFixture")(function* () {
       displaced?: boolean;
       metered?: boolean;
       attemptOrdinal?: number;
+      quotaCalibrationBinding?: string;
       status?: "completed" | "failed";
     } = {},
   ) => {
@@ -213,6 +214,9 @@ const makeFixture = Effect.fn("AutoQuotaShadow.testFixture")(function* () {
         type: "run-attempt.updated",
         payload: {
           ...attempt,
+          ...(options.quotaCalibrationBinding
+            ? { quotaCalibrationBinding: options.quotaCalibrationBinding }
+            : {}),
           status: "running",
           startedAt,
         },
@@ -528,7 +532,7 @@ it.effect("persists a verified winner even when another account has no funding p
       });
     }).pipe(Effect.provide(routing), Effect.withTracer(tracer));
     expect(spans.map((span) => span.attributes.get("auto.comparison_failure"))).toEqual([
-      "missing_arrivals",
+      "missing_budget",
     ]);
     expect(
       yield* sql`SELECT funding_evidence, json_extract(exclusions_json, '$[0].reason') AS dropped
@@ -675,39 +679,47 @@ it.effect("dates a request from before its delayed workspace lookup", () =>
   }).pipe(Effect.provide(fixtureLayer)),
 );
 
-it.effect("rotates once per logical demand and excludes setup and displaced starts", () =>
+it.effect("requires evidence of native work before pricing a weak manual turn", () =>
   Effect.gen(function* () {
     yield* runMigrations();
     const { create, start } = yield* makeFixture();
-    const demandId = "demand:" + "1".repeat(64);
-    const selectionA = selection;
-    const alternate = { ...selectionA, instanceId: ProviderInstanceId.make("alternate") };
-    const first = yield* create("first", "first", { demandId, modelSelection: selectionA });
-    yield* start(first, atMs + 1000, { strength: "strong" });
-    const duplicate = yield* create("retry", "retry", {
-      demandId,
-      providerInstanceId: alternate.instanceId,
-      modelSelection: alternate,
-    });
-    yield* start(duplicate, atMs + 2000, { strength: "strong" });
-    const setup = yield* create("setup", "setup", { modelSelection: selectionA });
-    yield* start(setup, atMs + 3000, { strength: "weak" });
-    const displaced = yield* create("displaced", "displaced", { modelSelection: selectionA });
-    yield* start(displaced, atMs + 4000, { strength: "strong", displaced: true });
-    const next = yield* create("next", "next", {
-      providerInstanceId: alternate.instanceId,
-      modelSelection: alternate,
-    });
-    yield* start(next, atMs + 5000, { strength: "weak", metered: true });
-
-    const history = yield* readQuotaRotationStarts(
-      [selectionA.instanceId, alternate.instanceId],
-      DateTime.formatIso(DateTime.makeUnsafe(atMs)),
-      DateTime.formatIso(DateTime.makeUnsafe(atMs + 6000)),
-    );
-    expect(history).toMatchObject([
-      { demand: demandId, account: selectionA.instanceId, started: "2026-11-26T08:00:01.000Z" },
-      { account: alternate.instanceId, started: "2026-11-26T08:00:05.000Z" },
-    ]);
+    const proof = "b".repeat(64);
+    const weak = { strength: "weak", quotaCalibrationBinding: proof } as const;
+    const setup = yield* create("setup", "setup");
+    const metered = yield* create("metered", "metered");
+    const displaced = yield* create("displaced", "displaced");
+    yield* start(setup, atMs + 1_000, weak);
+    yield* start(metered, atMs + 2_000, { ...weak, metered: true });
+    yield* start(displaced, atMs + 3_000, { ...weak, metered: true, displaced: true });
+    const rows = yield* readQuotaRuns([selection.instanceId], proposed.decidedAt);
+    expect(rows.find((r) => r.run_id === setup.id)?.manual_binding).toBeNull();
+    expect(rows.find((r) => r.run_id === metered.id)?.manual_binding).toBe(proof);
+    expect(rows.find((r) => r.run_id === displaced.id)?.manual_binding).toBeNull();
   }).pipe(Effect.provide(fixtureLayer)),
+);
+
+it.effect(
+  "reads manual calibration proof only from the matching attempt and keeps old turns unattributed",
+  () =>
+    Effect.gen(function* () {
+      yield* runMigrations();
+      const { create, start } = yield* makeFixture();
+      const first = yield* create("before", "before");
+      const next = yield* create("after", "after");
+      const proof = "a".repeat(64);
+      yield* start(first, atMs + 1_000, { strength: "strong" });
+      yield* start(next, atMs + 2_000, { strength: "strong", quotaCalibrationBinding: proof });
+      const rows = yield* readQuotaRuns([selection.instanceId], proposed.decidedAt);
+      expect(rows).toHaveLength(2);
+      expect(rows.find((row) => row.run_id === first.id)).toMatchObject({
+        attempt_id: first.activeAttemptId,
+        manual_binding: null,
+        auto_decided: null,
+      });
+      expect(rows.find((row) => row.run_id === next.id)).toMatchObject({
+        attempt_id: next.activeAttemptId,
+        manual_binding: proof,
+        auto_decided: null,
+      });
+    }).pipe(Effect.provide(fixtureLayer)),
 );

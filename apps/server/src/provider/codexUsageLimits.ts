@@ -96,6 +96,10 @@ export function codexRateLimitsToWindows(
     if (!window || !Number.isFinite(window.usedPercent)) continue;
     const windowDurationMins =
       typeof window.windowDurationMins === "number" ? window.windowDurationMins : fallbackMins;
+    // A guessed display length is not evidence of a refill. Free and Go declare a monthly primary.
+    const fixedPeriod =
+      (typeof window.windowDurationMins === "number" || (isMonthlyPlan && id === "primary")) &&
+      [SESSION_MINS, WEEK_MINS, MONTH_MINS].includes(windowDurationMins);
     const kind = kindForDuration(windowDurationMins);
     const resetsAt = isoFromEpochSeconds(window.resetsAt);
     windows.push({
@@ -104,6 +108,7 @@ export function codexRateLimitsToWindows(
       label: labelForKind(kind),
       usedPercent: clampPercent(window.usedPercent),
       windowDurationMins,
+      ...(fixedPeriod ? { refillKind: "renew" } : {}),
       ...(resetsAt ? { resetsAt } : {}),
     });
   }
@@ -207,6 +212,7 @@ export function codexRateLimitsToUpdate(
       existing.kind !== window.kind ||
       existing.usedPercent !== window.usedPercent ||
       existing.resetsAt !== window.resetsAt ||
+      existing.refillKind !== window.refillKind ||
       existing.windowDurationMins !== window.windowDurationMins
     );
   });
