@@ -14056,6 +14056,66 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
       }),
   );
 
+  it.effect("keeps no release actor on a queued person message that was never held", () =>
+    Effect.gen(function* () {
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const threadId = ThreadId.make("runtime-layer-unheld-queue-release-actor");
+      const queuedMessageId = MessageId.make(`${threadId}:queued`);
+      yield* orchestrator.dispatch({
+        type: "thread.create",
+        commandId: CommandId.make(`${threadId}:create`),
+        threadId,
+        projectId: ProjectId.make(`${threadId}:project`),
+        createdBy: "user",
+        creationSource: "web",
+        title: "Unheld queue release",
+        modelSelection,
+        runtimeMode: "full-access",
+        interactionMode: "default",
+        branch: null,
+        worktreePath: process.cwd(),
+      });
+      yield* orchestrator.dispatch({
+        type: "message.dispatch",
+        commandId: CommandId.make(`${threadId}:active`),
+        threadId,
+        messageId: MessageId.make(`${threadId}:active`),
+        text: "Busy",
+        attachments: [],
+        modelSelection,
+        dispatchMode: { type: "start_immediately" },
+        createdBy: "user",
+        creationSource: "web",
+      });
+      yield* orchestrator.dispatch({
+        type: "message.dispatch",
+        commandId: CommandId.make(`${threadId}:queued`),
+        threadId,
+        messageId: queuedMessageId,
+        text: "Typed while the agent works",
+        attachments: [],
+        dispatchMode: { type: "queue_after_active" },
+        createdBy: "user",
+        creationSource: "web",
+      });
+
+      // An agent's Resume releases nothing on this run, so the person's own intent still decides.
+      yield* orchestrator.dispatch({
+        type: "queue.resume",
+        commandId: CommandId.make(`${threadId}:mcp-resume`),
+        threadId,
+        respectRepoCapHold: true,
+      });
+
+      const queued = (yield* orchestrator.getThreadProjection(threadId)).runs.find(
+        (run) => run.userMessageId === queuedMessageId,
+      )!;
+      assert.equal(queued.status, "queued");
+      assert.isFalse(queued.queueHeld ?? false);
+      assert.isUndefined(queued.queueReleasedBy);
+    }),
+  );
+
   it.effect(
     "starts a fresh scheduled delivery on a new provider thread after a provider switch",
     () =>
@@ -18867,6 +18927,16 @@ it.layer(layerTest)("usage-limit recovery", (it) => {
           assert.equal(released?.queueReleasedForFailure?.runId, source.id);
           assert.equal(released?.queueReleasedBy, "client");
 
+          // An agent's later Resume acknowledges nothing new, so the person's release stands.
+          yield* orchestrator.dispatch({
+            type: "queue.resume",
+            commandId: CommandId.make("tool-limit-release:mcp-after-user"),
+            threadId,
+            respectRepoCapHold: true,
+          });
+          const kept = (yield* orchestrator.getThreadProjection(threadId)).runs[1];
+          assert.equal(kept?.queueReleasedBy, "client");
+
           yield* orchestrator.dispatch({
             type: "message.dispatch",
             commandId: CommandId.make("tool-limit-release:late"),
@@ -18893,6 +18963,103 @@ it.layer(layerTest)("usage-limit recovery", (it) => {
         assert.equal(afterDrain.runs[1]?.status, "starting");
         assert.notEqual(afterDrain.runs.at(-1)?.queueHeld, true);
       }),
+  );
+
+  it.effect("lets an agent's Resume release a queued run not yet held behind a tool limit", () =>
+    Effect.gen(function* () {
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const events = yield* EventSink.EventSinkV2;
+      const threadId = ThreadId.make("tool-limit-unheld-release");
+      const projectId = ProjectId.make("tool-limit-unheld-release:project");
+      const now = yield* DateTime.now;
+      yield* seedProject({
+        projectId,
+        title: "Tool limit unheld release project",
+        workspaceRoot: process.cwd(),
+        defaultModelSelection: modelSelection,
+        createdAt: DateTime.formatIso(now),
+      });
+      yield* orchestrator.dispatch({
+        type: "thread.create",
+        commandId: CommandId.make("tool-limit-unheld-release:create"),
+        threadId,
+        projectId,
+        title: "Tool limit unheld release thread",
+        modelSelection,
+        runtimeMode: "full-access",
+        interactionMode: "default",
+        branch: null,
+        worktreePath: null,
+        createdBy: "user",
+        creationSource: "web",
+      });
+      yield* orchestrator.dispatch({
+        type: "message.dispatch",
+        commandId: CommandId.make("tool-limit-unheld-release:first"),
+        threadId,
+        messageId: MessageId.make("tool-limit-unheld-release:first"),
+        text: "Do a long task.",
+        attachments: [],
+        dispatchMode: { type: "defer_start" },
+        createdBy: "user",
+        creationSource: "web",
+      });
+      yield* orchestrator.dispatch({
+        type: "message.dispatch",
+        commandId: CommandId.make("tool-limit-unheld-release:queued"),
+        threadId,
+        messageId: MessageId.make("tool-limit-unheld-release:queued"),
+        text: "Queued follow-up.",
+        attachments: [],
+        dispatchMode: { type: "queue_after_active" },
+        createdBy: "agent",
+        creationSource: "server",
+      });
+      const [source] = (yield* orchestrator.getThreadProjection(threadId)).runs as [
+        OrchestrationV2Run,
+        OrchestrationV2Run,
+      ];
+      const drain = yield* UpdateDrain;
+
+      // An update drain stops the queue before it reaches the tool-limit hold, so only the drain
+      // holds the follow-up when the agent resumes it.
+      yield* Effect.gen(function* () {
+        yield* SubscriptionRef.set(drain, { holders: 1, peopleHolders: 1, admitting: 0 });
+        yield* events.write({
+          events: [
+            {
+              id: EventId.make("tool-limit-unheld-release:stop"),
+              type: "run.updated",
+              threadId,
+              occurredAt: now,
+              payload: {
+                ...source,
+                status: "interrupted",
+                interruptedAtToolLimit: true as const,
+                completedAt: now,
+              },
+            },
+          ],
+        });
+        const waiting = (yield* orchestrator.getThreadProjection(threadId)).runs[1];
+        assert.equal(waiting?.queueHeldByUpdateDrain, true);
+        assert.notEqual(waiting?.queueHeld, true);
+        yield* orchestrator.dispatch({
+          type: "queue.resume",
+          commandId: CommandId.make("tool-limit-unheld-release:mcp-release"),
+          threadId,
+          respectRepoCapHold: true,
+        });
+        const released = (yield* orchestrator.getThreadProjection(threadId)).runs[1];
+        assert.equal(released?.queueReleasedForFailure?.runId, source.id);
+        assert.equal(released?.queueReleasedBy, "mcp");
+      }).pipe(
+        Effect.ensuring(SubscriptionRef.set(drain, { holders: 0, peopleHolders: 0, admitting: 0 })),
+      );
+
+      yield* orchestrator.resumeQueuedRuns;
+      assert.equal((yield* orchestrator.getThreadProjection(threadId)).runs[1]?.status, "starting");
+    }),
   );
 
   it.effect("does not continue a run whose workspace setup lost its connection", () =>

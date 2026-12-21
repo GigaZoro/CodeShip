@@ -1235,7 +1235,10 @@ export const OrchestrationV2Run = Schema.Struct({
   queueHeldByFailure: Schema.optional(RunId),
   /** An idle queue awaiting account capacity needs admission again after restart. */
   queueWaitingForQuota: Schema.optional(Schema.Boolean),
-  /** A queue can be resumed after an ordinary Stop without acknowledging a failure. */
+  /**
+   * Who released the queue, which an ordinary Stop also needs. Only `"client"`, a person's
+   * Resume, lets a worktree recovery retry past its breaker; `"mcp"`, an agent's, never does.
+   */
   queueReleasedBy: Schema.optional(Schema.Literals(["client", "mcp"])),
   /** A manual release survives quota retries and restarts until a new attempt or failure. */
   queueReleasedForFailure: Schema.optional(

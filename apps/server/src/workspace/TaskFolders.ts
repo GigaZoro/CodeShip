@@ -122,7 +122,10 @@ export class TaskFolders extends Context.Service<
     readonly create: (input: {
       readonly plan: TaskFolderPlan;
       readonly branch: string;
-      /** A generated branch may also need another name after checking the sibling repositories. */
+      /**
+       * Present only for a generated branch, even when empty: a taken or reserved name then gets
+       * a suffix and a taken parent is flattened, where a name the person chose fails instead.
+       */
       readonly temporaryBranchReservations?: ReadonlyArray<string>;
       /** Where the project folder's branch starts; unused when it is not a repository. */
       readonly projectStart: { readonly refName: string; readonly baseRefName: string };

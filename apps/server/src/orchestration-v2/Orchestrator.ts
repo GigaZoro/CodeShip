@@ -1840,14 +1840,22 @@ function releaseQueue(
   draining: boolean,
   queueReleasedBy: "client" | "mcp",
 ): OrchestrationV2Run {
+  const failure =
+    latest && (latest.status === "failed" || interruptedAtToolLimit(latest)) ? latest : undefined;
+  // An agent's Resume speaks only for what it releases: a hold, or a failure not yet acknowledged.
+  // Elsewhere the person's own message, or their earlier release, still decides a retry.
+  const decides =
+    queueReleasedBy === "client" ||
+    run.queueHeld === true ||
+    (failure !== undefined && !releasedForFailure(run, failure));
   return {
     ...withQueueHold(run, false),
-    queueReleasedBy,
-    ...(latest && (latest.status === "failed" || interruptedAtToolLimit(latest))
+    ...(decides ? { queueReleasedBy } : {}),
+    ...(decides && failure
       ? {
           queueReleasedForFailure: {
-            runId: latest.id,
-            completedAtMs: latest.completedAt?.epochMilliseconds ?? null,
+            runId: failure.id,
+            completedAtMs: failure.completedAt?.epochMilliseconds ?? null,
           },
         }
       : {}),
