@@ -7,8 +7,9 @@ import * as McpInvocationContext from "../../McpInvocationContext.ts";
 import * as ReviewAssignmentRegistry from "../../ReviewAssignmentRegistry.ts";
 
 const ReadMaterialTool = Tool.make(REVIEW_ASSIGNMENT_TOOL, {
+  // The broker matches omitted fields exactly, so a guessed side or path reads nothing.
   description:
-    "Read one file of your review assignment. Pass the assignment `handle`, and the `side` and `path` your task names.",
+    "Read one file of your review assignment. Pass the assignment `handle` and any `path` your task names. Omit `side` unless your task names one.",
   parameters: ReviewMaterialRead,
   success: Schema.Struct({ text: Schema.String }),
   failure: OrchestratorMcpFailure,

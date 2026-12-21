@@ -2914,6 +2914,7 @@ it.effect(
   () => {
     const handle = "assignment-route";
     const pin = { handle, side: "head", path: "src/app.ts" } as const;
+    const plan = { handle, path: "plan.json" };
     const reviewThread = ThreadId.make("thread-review-route");
     const strangerThread = ThreadId.make("thread-review-route-stranger");
     const claude = ProviderInstanceId.make("claudeAgent");
@@ -2954,8 +2955,9 @@ it.effect(
         yield* assignments.register({
           handle,
           owner,
-          allowedReads: [pin],
-          read: async () => new TextEncoder().encode("const answer = 42;\n"),
+          allowedReads: [pin, plan],
+          read: async (request) =>
+            new TextEncoder().encode(request.path === plan.path ? "{}" : "const answer = 42;\n"),
           record: async () => undefined,
         });
         const openReview = (thread: ThreadId) =>
@@ -3029,10 +3031,13 @@ it.effect(
                 })
                 .pipe(Effect.flatMap((response) => response.json));
             const listed = rpc("tools/list", {}).pipe(
-              Effect.map((body) =>
-                (body as { result: { tools: ReadonlyArray<{ name: string }> } }).result.tools.map(
-                  (tool) => tool.name,
-                ),
+              Effect.map(
+                (body) =>
+                  (
+                    body as {
+                      result: { tools: ReadonlyArray<{ name: string; description: string }> };
+                    }
+                  ).result.tools,
               ),
             );
             const read = (args: object) =>
@@ -3062,7 +3067,7 @@ it.effect(
 
         const ordinaryOnMcp = yield* connect("/mcp", ordinary);
         expect(ordinaryOnMcp.status).toBe(200);
-        expect(yield* ordinaryOnMcp.listed).toEqual(["ping"]);
+        expect((yield* ordinaryOnMcp.listed).map((tool) => tool.name)).toEqual(["ping"]);
         expect((yield* connect("/mcp", review.token)).status).toBe(401);
         expect(
           (yield* connect(McpSessionRegistry.REVIEW_ASSIGNMENT_MCP_PATH, ordinary)).status,
@@ -3073,7 +3078,9 @@ it.effect(
           review.token,
         );
         expect(reviewer.status).toBe(200);
-        expect(yield* reviewer.listed).toEqual([McpProviderSession.REVIEW_ASSIGNMENT_TOOL]);
+        const tools = yield* reviewer.listed;
+        expect(tools.map((tool) => tool.name)).toEqual([McpProviderSession.REVIEW_ASSIGNMENT_TOOL]);
+        expect(tools[0]?.description).toMatch(/omit .side. unless/i);
         // Unattested, the session reads nothing.
         expect(yield* reviewer.read(pin)).toMatchObject(unavailable);
 
@@ -3092,6 +3099,15 @@ it.effect(
           promptDigest: digest,
         });
         yield* review.session.attest(evidence(review.session.cwd));
+        // An omitted side identifies a particular pin. It cannot stand for a guessed review side.
+        for (const side of ["plan", "source", "head", "task"]) {
+          expect(yield* reviewer.read({ ...plan, side })).toMatchObject(unavailable);
+        }
+        expect((yield* assignments.evidence(reviewThread))?.receipts).toEqual([]);
+        expect((yield* reviewer.read(plan)).structuredContent).toEqual({ text: "{}" });
+        const receipts = (yield* assignments.evidence(reviewThread))?.receipts;
+        expect(receipts).toMatchObject([{ ...plan, runId: "run-route", byteLength: 2 }]);
+        expect(receipts?.[0]).not.toHaveProperty("side");
         expect((yield* reviewer.read(pin)).structuredContent).toEqual({
           text: "const answer = 42;\n",
         });
