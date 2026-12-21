@@ -19,6 +19,7 @@ import {
   countServerTestGroups,
   darwinNativeProcessTests,
   gitEnvironment,
+  gitEnvironmentChanges,
   gitPaths,
   installFingerprint,
   knipReadsUntrackedIgnores,
@@ -357,12 +358,17 @@ describe("cachedTestTasks", () => {
     () => {
       using getuid = vi.spyOn(process, "getuid").mockReturnValue(0);
       using umask = vi.spyOn(process, "umask").mockReturnValue(0o022);
-      const keys = new Set([changedTestRuntime("linux", "x64", {}, "no git")]);
+      const keys = new Set([changedTestRuntime("linux", "x64", {}, null)]);
       getuid.mockReturnValue(1000);
-      keys.add(changedTestRuntime("linux", "x64", {}, "no git"));
+      keys.add(changedTestRuntime("linux", "x64", {}, null));
       umask.mockReturnValue(0o077);
-      keys.add(changedTestRuntime("linux", "x64", {}, "no git"));
-      keys.add(changedTestRuntime("linux", "x64", {}, "{}"));
+      keys.add(changedTestRuntime("linux", "x64", {}, null));
+      const git = {
+        version: "git version 2.43.0",
+        config: "",
+        defaults: { ignore: null, attributes: null },
+      };
+      keys.add(changedTestRuntime("linux", "x64", {}, git));
       expect(keys.size).toBe(4);
     },
   );
@@ -386,15 +392,17 @@ describe("cachedTestTasks", () => {
       await NodeFSP.mkdir(NodePath.join(home, "git"));
       await NodeFSP.writeFile(NodePath.join(home, "git", "config"), "[user]\n\tname = Other\n");
       await NodeFSP.writeFile(NodePath.join(home, "git", "ignore"), "*.log\n");
-      expect(gitEnvironment(env)).toBe(before);
+      expect(gitEnvironmentChanges(before, gitEnvironment(env))).toEqual([]);
       // Git reads these by default even without a global config.
       const defaults = NodePath.join(home, ".config", "git");
       await NodeFSP.mkdir(defaults, { recursive: true });
       await NodeFSP.writeFile(NodePath.join(defaults, "ignore"), "*.log\n");
       const ignored = gitEnvironment(env);
-      expect(ignored).not.toBe(before);
+      expect(gitEnvironmentChanges(before, ignored)).toEqual(["~/.config/git/ignore"]);
       await NodeFSP.writeFile(NodePath.join(defaults, "attributes"), "* text=auto\n");
-      expect(gitEnvironment(env)).not.toBe(ignored);
+      expect(gitEnvironmentChanges(ignored, gitEnvironment(env))).toEqual([
+        "~/.config/git/attributes",
+      ]);
     } finally {
       await NodeFSP.rm(home, { recursive: true, force: true });
     }
@@ -427,12 +435,41 @@ describe("cachedTestTasks", () => {
           const PATH = NodePath.relative(NodeOS.tmpdir(), bin);
           return gitEnvironment({ ...process.env, HOME: root, PATH });
         };
-        expect(await key(0x80)).not.toBe(await key(0x81));
+        expect(gitEnvironmentChanges(await key(0x80), await key(0x81))).toEqual([
+          "Git's system config",
+        ]);
       } finally {
         await NodeFSP.rm(root, { recursive: true, force: true });
       }
     },
   );
+
+  it.skipIf(isWindowsHost)("names the git that an update replaced", async () => {
+    const root = await NodeFSP.mkdtemp(NodePath.join(NodeOS.tmpdir(), "cached-test-git-version-"));
+    try {
+      const probe = async (version: string) => {
+        const bin = NodePath.join(root, version);
+        await NodeFSP.mkdir(bin, { recursive: true });
+        await NodeFSP.writeFile(
+          NodePath.join(bin, "git"),
+          `#!/bin/sh\n[ "$1" = version ] && echo "git version ${version}" || printf 'system\\0init.defaultbranch\\nmain\\0'\n`,
+          { mode: 0o755 },
+        );
+        const PATH = NodePath.relative(NodeOS.tmpdir(), bin);
+        return gitEnvironment({ ...process.env, HOME: root, PATH });
+      };
+      const old = await probe("2.39.5");
+      expect(gitEnvironmentChanges(old, await probe("2.39.5"))).toEqual([]);
+      expect(gitEnvironmentChanges(old, await probe("2.50.1"))).toEqual([
+        "git, which changed from 2.39.5 to 2.50.1",
+      ]);
+      expect(gitEnvironmentChanges(old, null)).toEqual([
+        "git, which changed from 2.39.5 to no git",
+      ]);
+    } finally {
+      await NodeFSP.rm(root, { recursive: true, force: true });
+    }
+  });
 
   it("uses the requested workers, passes excluded files and chains only pending server tasks", async () => {
     const directory = await NodeFSP.mkdtemp(NodePath.join(NodeOS.tmpdir(), "cached-test-request-"));

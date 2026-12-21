@@ -6217,6 +6217,30 @@ it.skipIf(isWindowsHost)(
   },
 );
 
+it("names the Git file a test wrote when it discards the test step", () => {
+  using project = launcherFixture();
+  const attributes = NodePath.join(
+    NodePath.dirname(project.capabilities),
+    ".config",
+    "git",
+    "attributes",
+  );
+  project.write(
+    "fixture.test.ts",
+    `import { mkdirSync, writeFileSync } from "node:fs";
+     import { dirname } from "node:path";
+     import { it } from "vite-plus/test";
+     it("writes a file git reads by default", () => {
+       mkdirSync(dirname(${JSON.stringify(attributes)}), { recursive: true });
+       writeFileSync(${JSON.stringify(attributes)}, "* text=auto\\n");
+     });`,
+  );
+
+  const result = project.run();
+  expect(result.status, result.stdout + result.stderr).toBe(1);
+  expect(summaryOf(result.stdout)).toContain("~/.config/git/attributes");
+});
+
 it("passes kept provider variables to every test", () => {
   using project = launcherFixture();
   project.write(

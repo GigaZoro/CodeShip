@@ -87,6 +87,8 @@ import {
   changedTestRuntime,
   countServerTestGroups,
   gitEnvironment,
+  gitEnvironmentChanges,
+  type GitEnvironment,
   gitPaths,
   hostUncachedTests,
   installFingerprint,
@@ -2263,7 +2265,7 @@ interface TestInputs {
   readonly ignored: ReadonlyMap<string, string>;
   readonly install: string;
   readonly state: string;
-  readonly git: string;
+  readonly git: GitEnvironment | null;
 }
 
 const differingFiles = (before: ReadonlyMap<string, string>, after: ReadonlyMap<string, string>) =>
@@ -2279,7 +2281,7 @@ const testInputChanges = (before: TestInputs, after: TestInputs) => {
     ...differingFiles(before.ignored, after.ignored).map((file) => `${file} (ignored input)`),
     ...(before.install !== after.install ? ["the installed dependencies"] : []),
     ...(before.state !== after.state ? ["the checkout's file modes or untracked names"] : []),
-    ...(before.git !== after.git ? ["the Git environment"] : []),
+    ...gitEnvironmentChanges(before.git, after.git),
   ];
 };
 
@@ -2664,7 +2666,10 @@ const checkChangedRun = Effect.fn("checkChanged.run")(function* (
     return { hash, tree: current, bytes };
   });
   const installed = () => Effect.try({ try: () => installFingerprint(root), catch: String });
-  const testInputs = Effect.fn("checkChanged.testInputs")(function* (head: string, git: string) {
+  const testInputs = Effect.fn("checkChanged.testInputs")(function* (
+    head: string,
+    git: GitEnvironment | null,
+  ) {
     const install = yield* installed();
     const state = yield* checkoutState({ root, objects, tree: yield* checkedTree });
     const { hash, bytes: sources } = yield* sourceFingerprint(head);

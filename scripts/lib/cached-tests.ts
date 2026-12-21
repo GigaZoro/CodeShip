@@ -283,7 +283,7 @@ export function changedTestRuntime(
   platform: string,
   architecture: string,
   capabilities: Record<string, boolean>,
-  git: string,
+  git: GitEnvironment | null,
 ) {
   // Tests skip cases as root that another user runs, some name paths after the user, and some
   // check the modes of files they create, which the umask narrows.
@@ -299,6 +299,13 @@ export function changedTestRuntime(
 const GIT_PROBE_TIMEOUT_MS = 30_000;
 const sha256 = (data: string | Buffer) =>
   NodeCrypto.createHash("sha256").update(data).digest("hex");
+const GIT_DEFAULT_FILES = ["ignore", "attributes"] as const;
+
+export interface GitEnvironment {
+  readonly version: string;
+  readonly config: string;
+  readonly defaults: Readonly<Record<(typeof GIT_DEFAULT_FILES)[number], string | null>>;
+}
 
 /**
  * What git reads in a test beyond the repositories it makes: its version, the system config, and
@@ -306,7 +313,7 @@ const sha256 = (data: string | Buffer) =>
  * and no XDG_CONFIG_HOME. Files and programs the system config names belong to the machine, as
  * git itself does.
  */
-export function gitEnvironment(env: NodeJS.ProcessEnv = process.env) {
+export function gitEnvironment(env: NodeJS.ProcessEnv = process.env): GitEnvironment | null {
   const gitEnv = {
     ...Object.fromEntries(
       Object.entries(env).filter(([key]) => !key.startsWith("GIT_") && key !== "XDG_CONFIG_HOME"),
@@ -336,16 +343,40 @@ export function gitEnvironment(env: NodeJS.ProcessEnv = process.env) {
     return result.stdout;
   };
   const version = git(["version"]);
-  if (version === undefined) return "no git";
+  if (version === undefined) return null;
   const config = git(["config", "-z", "--list", "--show-scope", "--show-origin"]) ?? "";
   const home = env.HOME || NodeOS.homedir();
-  const defaults = ["ignore", "attributes"].map((name) => {
+  const defaultFile = (name: (typeof GIT_DEFAULT_FILES)[number]) => {
     const content = unlessAbsent(() =>
       NodeFS.readFileSync(NodePath.join(home, ".config/git", name)),
     );
     return content === undefined ? null : sha256(content);
-  });
-  return JSON.stringify({ version: version.toString().trim(), config: sha256(config), defaults });
+  };
+  return {
+    version: version.toString().trim(),
+    config: sha256(config),
+    defaults: { ignore: defaultFile("ignore"), attributes: defaultFile("attributes") },
+  };
+}
+
+/**
+ * Names what differs between two probes, so a discarded test step says whether an update replaced
+ * git or a tool wrote a file git reads.
+ */
+export function gitEnvironmentChanges(before: GitEnvironment | null, after: GitEnvironment | null) {
+  if (before === null || after === null || before.version !== after.version) {
+    const version = (probe: GitEnvironment | null) =>
+      probe === null ? "no git" : probe.version.replace(/^git version /, "");
+    return version(before) === version(after)
+      ? []
+      : [`git, which changed from ${version(before)} to ${version(after)}`];
+  }
+  return [
+    ...(before.config !== after.config ? ["Git's system config"] : []),
+    ...GIT_DEFAULT_FILES.filter((name) => before.defaults[name] !== after.defaults[name]).map(
+      (name) => `~/.config/git/${name}`,
+    ),
+  ];
 }
 
 const readInstallFile = (file: string) => unlessAbsent(() => NodeFS.readFileSync(file));
