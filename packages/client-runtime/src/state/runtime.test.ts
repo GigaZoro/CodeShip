@@ -5,6 +5,7 @@ import { vi } from "vite-plus/test";
 import {
   DEFAULT_MAX_TERMINAL_BUFFER_BYTES,
   EnvironmentId,
+  IssueTrackerKind,
   type FilesystemBrowseEntry,
   type IssueListInput,
   type IssueListResult,
@@ -356,6 +357,36 @@ it.effect("does not re-read a file patch read while its preview was revalidating
     yield* readEnvironmentQuery(registry, preview);
     yield* readEnvironmentQuery(registry, patch);
     expect(patchReads).toBe(2);
+  }),
+);
+
+it.effect("shares the sidebar read for workstream labels when the linked issue title changes", () =>
+  Effect.gen(function* () {
+    const environmentId = QUERY_ENVIRONMENT.environmentId;
+    const input = {
+      projectId: ProjectId.make("repo"),
+      tracker: IssueTrackerKind.make("azure-devops"),
+      host: "dev.azure.com",
+      scope: "org/project",
+      key: "123",
+    };
+    const read = vi.fn((ref: typeof input) =>
+      Effect.succeed({ ...ref, labels: [{ name: "Delivery-Speed" }] }),
+    );
+    const rpcSession = {
+      client: { [WS_METHODS.issuesDetail]: read },
+    } as unknown as RpcSession.RpcSession;
+    const { runtime } = yield* makeEnvironmentQueryHarness(Effect.void, { rpcSession });
+    const issues = createIssueEnvironmentAtoms(runtime);
+    const labels = (title: string) =>
+      issues.workstreamLabels(new Map([["linked", { environmentId, link: { ...input, title } }]]));
+    const badge = issues.detail({ environmentId, input }, "sidebar");
+    const registry = yield* mountEnvironmentQuery(badge);
+    yield* readEnvironmentQuery(registry, badge);
+    const original = labels("Original");
+    expect(registry.get(original).get("linked")).toEqual(["Delivery-Speed"]);
+    expect(labels("Updated")).toBe(original);
+    expect(read).toHaveBeenCalledExactlyOnceWith(input);
   }),
 );
 

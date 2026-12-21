@@ -45,8 +45,6 @@ export function useLinkedIssueDetail(
 
 const emptySidebarIssueState = Atom.make<IssueState | null>(null);
 
-const noWorkstreamLabels = Atom.make<ReadonlyMap<string, readonly string[]>>(new Map());
-
 /** Reuse the badge's cached detail. A missing or unreadable link must never hide a chat. */
 export function useWorkstreamLabels(threads: readonly EnvironmentThreadShell[]) {
   const configs = useServerConfigs();
@@ -55,26 +53,7 @@ export function useWorkstreamLabels(threads: readonly EnvironmentThreadShell[]) 
       (thread) => configs.get(thread.environmentId)?.environment.capabilities.issues === true,
     ),
   );
-  const labels =
-    targets.size === 0
-      ? noWorkstreamLabels
-      : Atom.make((get) => {
-          const result = new Map<string, readonly string[]>();
-          for (const [key, { environmentId, link }] of targets) {
-            const detail = selectEnvironmentQueryData(
-              get(
-                issueEnvironment.detail({ environmentId, input: linkedIssueRef(link) }, "sidebar"),
-              ),
-            );
-            if (detail)
-              result.set(
-                key,
-                detail.labels.map((label) => label.name),
-              );
-          }
-          return result;
-        });
-  return useAtomValue(labels);
+  return useAtomValue(issueEnvironment.workstreamLabels(targets));
 }
 
 export function useSidebarLinkedIssueState(
