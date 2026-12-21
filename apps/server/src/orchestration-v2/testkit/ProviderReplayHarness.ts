@@ -171,6 +171,16 @@ const makeMemoryCheckpointStoreLayer = (): Layer.Layer<CheckpointStore.Checkpoin
           return null;
         },
       ),
+      copyCheckpointRef: Effect.fn("CheckpointStore.CheckpointStore.copyCheckpointRef")(function* ({
+        cwd,
+        fromCheckpointRef,
+        toCheckpointRef,
+      }) {
+        const refs = refsByCwd.get(cwd);
+        if (refs?.has(fromCheckpointRef) !== true) return false;
+        refs.add(toCheckpointRef);
+        return true;
+      }),
       deleteCheckpointRefs: Effect.fn("CheckpointStore.CheckpointStore.deleteCheckpointRefs")(
         function* ({ cwd, checkpointRefs }) {
           const refs = refsByCwd.get(cwd);
@@ -399,7 +409,7 @@ export function layerWithRegistry<Error>(
     CommandReceiptStore.layer,
     layerEffectOutboxProvided,
     TurnItemPositionStore.layer,
-  ).pipe(Layer.provide(layerDatabase));
+  ).pipe(Layer.provide(Layer.merge(layerDatabase, NodeCrypto.layer)));
   const layerEventSinkProvided = EventSink.layerFromStores.pipe(
     Layer.provide(Layer.mergeAll(layerStores, layerDatabase, ThreadViewers.layer)),
   );

@@ -85,6 +85,7 @@ import * as McpInvocationContext from "../../McpInvocationContext.ts";
 import * as McpToolAccess from "../../McpToolAccess.ts";
 import * as OrchestrationMcp from "../../OrchestratorMcpService.ts";
 import { assertSameLink } from "../../linkOrigin.ts";
+import { firstLineTitle } from "../../firstLineTitle.ts";
 import { clientRequestIdReusedMessage } from "../../clientRequestReuse.ts";
 import {
   assertTargetWithinLimits,
@@ -573,7 +574,7 @@ export const layer = McpToolAccess.toLayer(ProjectToolkit, {
                 text: input.message ?? "",
                 attachments: input.attachments,
               });
-        if (schemaProblem !== null || (input.outputSchema !== undefined && !input.message))
+        if (schemaProblem !== null || (input.outputSchema !== undefined && !input.message?.trim()))
           return yield* new OrchestratorMcpFailure({
             code: "invalid_request",
             message: schemaProblem ?? "outputSchema needs a message that asks for the result.",
@@ -1119,7 +1120,7 @@ export const layer = McpToolAccess.toLayer(ProjectToolkit, {
                 commandId,
                 threadId,
                 projectId,
-                title: input.title,
+                title: firstLineTitle(input.title) ?? input.title,
                 ...(input.generateTitle === undefined
                   ? {}
                   : { generateTitle: input.generateTitle }),
@@ -1128,7 +1129,8 @@ export const layer = McpToolAccess.toLayer(ProjectToolkit, {
                 runtimeMode: startedRuntimeMode,
                 interactionMode,
                 workspaceStrategy: strategy ?? { type: "root" },
-                ...(input.message === undefined && attachments.length === 0
+                // A blank message is no message: clients that fill every optional field send "".
+                ...(!input.message?.trim() && attachments.length === 0
                   ? {}
                   : {
                       initialMessage: {
@@ -1300,8 +1302,8 @@ export const layer = McpToolAccess.toLayer(ProjectToolkit, {
         const defaultModelSelection = yield* checkedDefaultModel(input.defaultModelSelection);
         if (workspaceRoot === undefined) {
           if (
-            input.trackedFolders !== undefined ||
-            input.scripts !== undefined ||
+            (input.scripts?.length ?? 0) > 0 ||
+            (input.trackedFolders?.length ?? 0) > 0 ||
             input.createWorkspaceRootIfMissing !== undefined
           )
             return yield* new OrchestratorMcpFailure({
@@ -1314,6 +1316,7 @@ export const layer = McpToolAccess.toLayer(ProjectToolkit, {
             .createNamedProject({
               name: input.title,
               ...(defaultModelSelection === undefined ? {} : { defaultModelSelection }),
+              ...(input.scripts === undefined ? {} : { scripts: input.scripts }),
             })
             .pipe(
               Effect.mapError(

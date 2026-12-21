@@ -991,6 +991,9 @@ function CheckoutGitActionsControl({
   const [isCommitDialogOpen, setIsCommitDialogOpen] = useState(false);
   const [dialogCommitMessage, setDialogCommitMessage] = useState("");
   const [excludedFiles, setExcludedFiles] = useState<ReadonlySet<string>>(new Set());
+  const [featureCommitSelection, setFeatureCommitSelection] = useState<{
+    readonly createdBranch: string | null;
+  } | null>(null);
   const [isEditingFiles, setIsEditingFiles] = useState(false);
   const [isPublishDialogOpen, setIsPublishDialogOpen] = useState(false);
   const [inlineSuccess, setInlineSuccess] = useState<InlineGitActionSuccess | null>(null);
@@ -1071,6 +1074,19 @@ function CheckoutGitActionsControl({
     : null;
   const changesBreakdown = resolvedChangesTotals?.breakdown;
 
+  const [selectionBranch, setSelectionBranch] = useState(gitStatusForActions?.refName ?? null);
+  // Status can announce the checkout before the commit action reports its outcome.
+  if (
+    gitStatusForActions &&
+    selectionBranch !== gitStatusForActions.refName &&
+    featureCommitSelection?.createdBranch !== null
+  ) {
+    setSelectionBranch(gitStatusForActions.refName);
+    setFeatureCommitSelection(null);
+    if (featureCommitSelection?.createdBranch !== gitStatusForActions.refName) {
+      setExcludedFiles(new Set());
+    }
+  }
   const allFiles = gitStatusForActions?.workingTree.files ?? [];
   // Changed-file paths are repository-relative, so they must resolve against
   // the worktree root from the same status snapshot, not the project cwd.
@@ -1180,6 +1196,10 @@ function CheckoutGitActionsControl({
 
     const scopedToastData = threadToastData ? { ...threadToastData } : undefined;
     const actionId = randomUUID();
+    const submittedSelection =
+      action === "commit" && featureBranch && filePaths ? { createdBranch: null } : null;
+    let createdBranch: string | undefined;
+    if (submittedSelection) setFeatureCommitSelection(submittedSelection);
 
     const result = await runImmediateGitAction.run({
       actionId,
@@ -1190,7 +1210,20 @@ function CheckoutGitActionsControl({
       ...(owner?.threadId ? { threadId: owner.threadId } : {}),
       ...(owner?.projectId ? { projectId: owner.projectId } : {}),
       changeRequestTerminology,
+      onProgress: (event) => {
+        if (event.kind === "action_failed") createdBranch = event.createdBranch;
+      },
     });
+
+    if (submittedSelection) {
+      setFeatureCommitSelection((current) =>
+        current === submittedSelection
+          ? createdBranch === undefined
+            ? null
+            : { createdBranch }
+          : current,
+      );
+    }
 
     if (result._tag === "Failure") {
       if (isAtomCommandInterrupted(result)) {
@@ -1885,7 +1918,7 @@ function CheckoutGitActionsControl({
               <p className="text-xs text-muted-foreground">{featureBranchUnavailableReason}</p>
             )}
           </DialogHeader>
-          <DialogFooter variant="bare" className="sm:flex-wrap sm:items-center">
+          <DialogFooter variant="bare" className="sm:items-center">
             <Button
               className="w-full sm:mr-auto sm:w-auto"
               variant="outline"

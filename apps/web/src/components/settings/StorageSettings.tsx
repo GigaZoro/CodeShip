@@ -250,7 +250,7 @@ function RetentionControl({
               }}
             />
             <span aria-hidden="true" className="self-center pr-2 text-xs">
-              {t("days")}
+              {tn(draft ?? 0, "day", "days")}
             </span>
             <NumberFieldIncrement aria-label={t("Increase {setting}", { setting: label })} />
           </NumberFieldGroup>

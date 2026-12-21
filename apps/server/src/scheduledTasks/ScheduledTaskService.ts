@@ -2157,7 +2157,6 @@ export const layer = Layer.effect(
           fallback_model_selections_json = COALESCE(excluded.fallback_model_selections_json, scheduled_tasks.fallback_model_selections_json),
           runtime_mode = excluded.runtime_mode,
           interaction_mode = excluded.interaction_mode,
-          creation_source = excluded.creation_source,
           updated_at = excluded.updated_at,
           -- Keep a next_run_at that a finishing run moved during this save, unless
           -- another edit changed the schedule or enabled state meanwhile.
@@ -3536,6 +3535,7 @@ export const layer = Layer.effect(
                     ...(threadId === undefined ? {} : { threadId }),
                     projectId: active.projectId,
                     title: active.title,
+                    titleRenamed: true,
                     modelSelection: target.selection,
                     runtimeMode: active.runtimeMode,
                     interactionMode: active.interactionMode,

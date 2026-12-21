@@ -4,8 +4,18 @@ import { getFormattingLocale, t } from "~/i18n";
 import { updateClientSettings, useClientSettings } from "../../hooks/useSettings";
 import { Select, SelectItem, SelectPopup, SelectTrigger, SelectValue } from "../ui/select";
 
-export const languageLabel = (code: string) =>
-  new Intl.DisplayNames(getFormattingLocale() ?? "en", { type: "language" }).of(code) ?? code;
+const languageName = (code: string, locale: string) =>
+  new Intl.DisplayNames(locale, { type: "language" }).of(code) ?? code;
+
+export const languageLabel = (code: string) => languageName(code, getFormattingLocale() ?? "en");
+
+export function compareLanguageLabels(
+  left: string,
+  right: string,
+  locale = getFormattingLocale() ?? "en",
+): number {
+  return languageName(left, locale).localeCompare(languageName(right, locale), locale);
+}
 
 type ModelLanguages = Pick<
   Extract<EnvironmentSpeechStatus, { supported: true }>,
@@ -57,7 +67,7 @@ export function SpeechLanguageSelect({
           </SelectItem>
         ) : null}
         {languages
-          .toSorted((left, right) => languageLabel(left).localeCompare(languageLabel(right)))
+          .toSorted((left, right) => compareLanguageLabels(left, right))
           .map((code) => (
             <SelectItem key={code} value={code}>
               {languageLabel(code)}

@@ -1,3 +1,4 @@
+import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import { expect, it } from "@effect/vitest";
 import {
   CommandId,
@@ -78,6 +79,7 @@ const sample = {
 
 const threadId = ThreadId.make("thread");
 const fixtureLayer = Layer.merge(EventStore.layer, ProjectionStore.layer).pipe(
+  Layer.provide(NodeCrypto.layerDigest),
   Layer.provideMerge(NodeSqliteClient.layer({ filename: ":memory:" })),
 );
 

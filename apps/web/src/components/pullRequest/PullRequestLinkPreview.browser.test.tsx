@@ -155,3 +155,44 @@ it("shows who commented on a linked comment in the active language", async () =>
     activateLanguage({ language: "en", formattingLocale: undefined, catalog: {} });
   }
 });
+
+it("shows when a pull request was opened in the active language", async () => {
+  setup({
+    restoredPreview: {
+      projectId: "project",
+      repository: "owner/repo",
+      number: 1,
+      title: "Renamed title",
+      url: known.url,
+      author: { login: "octocat" },
+      state: "open",
+      isDraft: false,
+      createdAt: "2026-08-01T00:00:00Z",
+    },
+  });
+  using _now = vi.spyOn(Date, "now").mockReturnValue(Date.parse("2026-08-03T00:00:00Z"));
+  activateLanguage({
+    language: "uk",
+    formattingLocale: "uk",
+    catalog: { "opened {time}": "відкрито {time}", "{count}d ago": "{count} д тому" },
+  });
+  try {
+    await using screen = await render(
+      <PullRequestLinkPreview
+        link={<a href={known.url}>#1</a>}
+        originalUrl={known.url}
+        target={{
+          environmentId: EnvironmentId.make("environment"),
+          input: { projectId: ProjectId.make("project"), repository: "owner/repo", number: 1 },
+        }}
+      />,
+    );
+
+    await userEvent.hover(screen.getByRole("link"));
+
+    await expect.element(page.getByText(/відкрито\s*2 д тому/)).toBeVisible();
+    expect(page.getByText(/\bopened\b/i).query()).toBeNull();
+  } finally {
+    activateLanguage({ language: "en", formattingLocale: undefined, catalog: {} });
+  }
+});

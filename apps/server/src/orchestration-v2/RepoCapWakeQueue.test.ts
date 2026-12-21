@@ -1,3 +1,4 @@
+import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import { assert, it } from "@effect/vitest";
 import {
   CommandId,
@@ -63,7 +64,7 @@ const layerReplay = ProviderReplayHarness.layerWithRegistry(
 );
 const layerTest = Layer.mergeAll(
   layerDatabase,
-  ProjectionStore.layer.pipe(Layer.provide(layerDatabase)),
+  ProjectionStore.layer.pipe(Layer.provide(NodeCrypto.layerDigest), Layer.provide(layerDatabase)),
   layerReplay,
 ).pipe(Layer.provideMerge(UpdateDrain.layer));
 
@@ -2706,7 +2707,7 @@ it.effect(
     );
     const layerRestartTest = Layer.mergeAll(
       layerDb,
-      ProjectionStore.layer.pipe(Layer.provide(layerDb)),
+      ProjectionStore.layer.pipe(Layer.provide(NodeCrypto.layerDigest), Layer.provide(layerDb)),
       layerRep,
       layerRecovery,
       layerAdmission(slots, attempts),
@@ -2874,7 +2875,7 @@ it.effect(
     );
     const layerCeilingTest = Layer.mergeAll(
       layerDb,
-      ProjectionStore.layer.pipe(Layer.provide(layerDb)),
+      ProjectionStore.layer.pipe(Layer.provide(NodeCrypto.layerDigest), Layer.provide(layerDb)),
       layerRep,
       layerRecovery,
       layerAdmission(slots, attempts),
@@ -3068,7 +3069,7 @@ it.effect(
     );
     const layerFlaky = Layer.mergeAll(
       layerDb,
-      ProjectionStore.layer.pipe(Layer.provide(layerDb)),
+      ProjectionStore.layer.pipe(Layer.provide(NodeCrypto.layerDigest), Layer.provide(layerDb)),
       layerRep,
       layerAdmission(slots, attempts),
     ).pipe(Layer.provideMerge(UpdateDrain.layer));

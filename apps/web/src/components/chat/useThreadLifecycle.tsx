@@ -30,6 +30,7 @@ import {
 import {
   canSnooze,
   effectiveSnoozed,
+  isIndefiniteSnooze,
   settledReasonLabel,
   snoozeWakeLabel,
   threadWokeAt,
@@ -709,7 +710,9 @@ export function useThreadLifecycle(input: ThreadLifecycleInput) {
   // Same rounding as the sidebar's snoozed shelf, so both read the same hour.
   const snoozeNow = `${nowMinute}:00.000Z`;
   const snoozeWake =
-    snoozedUntil && Date.parse(snoozedUntil) > Date.parse(snoozeNow)
+    snoozedUntil &&
+    !isIndefiniteSnooze(snoozedUntil) &&
+    Date.parse(snoozedUntil) > Date.parse(snoozeNow)
       ? snoozeWakeLabel(snoozedUntil, { now: snoozeNow }, t)
       : null;
   const threadStatusLine = activeThreadSnoozed ? (

@@ -388,7 +388,9 @@ const serviceRestartCommand = Command.make("restart", projectLocationFlags).pipe
               ? `Queued a restart of the T3.CodeShip service${onVersion}. This session runs inside the service and disconnects when it goes down.\nLogs: ${status.logPath}`
               : status.otherBaseDir !== undefined
                 ? `The T3.CodeShip service serves ${status.otherBaseDir}, so it was not restarted. Pass \`${BootService.formatBootServiceBaseDirOption(status.otherBaseDir)}\` to restart it.`
-                : "T3.CodeShip service is not installed.",
+                : status.installed
+                  ? `A T3.CodeShip service definition was found, but its T3 home could not be determined, so it was not restarted. Check ${status.unitPath}.`
+                  : "T3.CodeShip service is not installed.",
         );
         if (outcome === "restarted") {
           yield* awaitServiceServer({ baseDir, replaced, logPath: status.logPath });

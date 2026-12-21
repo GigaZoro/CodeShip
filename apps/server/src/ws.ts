@@ -2779,6 +2779,20 @@ export const layerWsRpc = (
               yield* providerRegistry.refreshModelCatalog;
               return { providers: [] };
             }
+            if (input.limitsOnly === true) {
+              // A manual refresh also retries a usage read that failed, or the failure would stay until restart.
+              if (input.retryFailedUsage) {
+                yield* providerRegistry.retryFailedUsage(input.instanceId);
+              }
+              yield* Effect.all(
+                [
+                  input.instanceId === undefined ? usageLimitSources.refresh : Effect.void,
+                  providerRegistry.refreshUsageLimits(input.instanceId),
+                ],
+                { concurrency: "unbounded", discard: true },
+              );
+              return { providers: [] };
+            }
             if (input.refreshModels || input.retryFailedUsage) {
               yield* providerRegistry.retryFailedUsage(input.instanceId);
             }
@@ -3942,6 +3956,16 @@ export const layerWsRpc = (
                       })),
                     )
                   : Stream.empty;
+              const hostPressureUpdates =
+                input.hostPressure === true
+                  ? hostResources.pressure.pipe(
+                      Stream.map((payload) => ({
+                        version: 1 as const,
+                        type: "hostPressureUpdated" as const,
+                        payload,
+                      })),
+                    )
+                  : Stream.empty;
               const settingsUpdates = settingsChanges.pipe(
                 Stream.map((settings) => ({
                   version: 1 as const,
@@ -3962,7 +3986,10 @@ export const layerWsRpc = (
                   providerStatuses,
                   Stream.merge(
                     settingsUpdates,
-                    Stream.merge(environmentThemeUpdates, usageLimitSourceUpdates),
+                    Stream.merge(
+                      environmentThemeUpdates,
+                      Stream.merge(usageLimitSourceUpdates, hostPressureUpdates),
+                    ),
                   ),
                 ),
               );

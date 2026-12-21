@@ -1,6 +1,7 @@
 import { CommandId, ProjectId, type ThreadId } from "@t3tools/contracts/baseSchemas";
 import { GitCommandError, type GitManagerServiceError } from "@t3tools/contracts/git";
 import type { ModelSelection } from "@t3tools/contracts/modelSelection";
+import type { ProjectScript } from "@t3tools/contracts/project";
 import { VcsProcessSpawnError } from "@t3tools/contracts/vcs";
 import { foldLatinDiacritics, newProjectFolderName } from "@t3tools/shared/path";
 import * as Cause from "effect/Cause";
@@ -121,6 +122,7 @@ export class ManagedProjectFolders extends Context.Service<
     readonly createNamedProject: (input: {
       readonly name: string;
       readonly defaultModelSelection?: ModelSelection | null;
+      readonly scripts?: readonly ProjectScript[];
     }) => Effect.Effect<
       {
         readonly projectId: ProjectId;
@@ -500,6 +502,7 @@ const make = Effect.gen(function* () {
         ...(input.defaultModelSelection === undefined
           ? {}
           : { defaultModelSelection: input.defaultModelSelection }),
+        ...(input.scripts === undefined ? {} : { scripts: input.scripts }),
       })
       .pipe(
         // Re-check ownership before deleting rejected creations; interruption after commit or conflicts can leave an owner.

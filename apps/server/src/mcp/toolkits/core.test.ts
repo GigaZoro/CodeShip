@@ -465,7 +465,10 @@ it.effect(
       openSession: () => Effect.die("No provider process needed for repo-cap resume race test"),
     } as ProviderAdapter.ProviderAdapterV2["Service"];
     const layerDb = SqlitePersistence.layerMemory;
-    const layerProj = ProjectionStore.layer.pipe(Layer.provide(layerDb));
+    const layerProj = ProjectionStore.layer.pipe(
+      Layer.provide(NodeCrypto.layerDigest),
+      Layer.provide(layerDb),
+    );
     const layerReplay = ProviderReplayHarness.layerWithRegistry(
       { name: "mcp-queue-resume-race" },
       ProviderAdapterRegistry.layerFromAdapters([raceAdapter]),
@@ -677,7 +680,10 @@ it.effect(
       openSession: () => Effect.die("No provider process needed for AB#11445 cancel test"),
     } as ProviderAdapter.ProviderAdapterV2["Service"];
     const layerDb = SqlitePersistence.layerMemory;
-    const layerProj = ProjectionStore.layer.pipe(Layer.provide(layerDb));
+    const layerProj = ProjectionStore.layer.pipe(
+      Layer.provide(NodeCrypto.layerDigest),
+      Layer.provide(layerDb),
+    );
     const layerReplay = ProviderReplayHarness.layerWithRegistry(
       { name: "mcp-queue-cancel-ab11445" },
       ProviderAdapterRegistry.layerFromAdapters([noopAdapter]),

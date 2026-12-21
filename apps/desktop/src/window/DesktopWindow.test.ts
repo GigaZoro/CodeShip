@@ -86,6 +86,9 @@ function makeFakeBrowserWindow() {
     id: nextWebContentsId++,
     session: {
       setPermissionRequestHandler: vi.fn(),
+      availableSpellCheckerLanguages: ["en-GB", "en-US"],
+      getSpellCheckerLanguages: vi.fn(() => ["en-US"]),
+      setSpellCheckerLanguages: vi.fn(),
       webRequest: {
         onBeforeSendHeaders: vi.fn(),
       },
@@ -1700,6 +1703,7 @@ describe("DesktopWindow", () => {
 
           assert.deepEqual(webPreferences.additionalArguments, expected);
           assert.isTrue(webPreferences.contextIsolation);
+          assert.equal(webPreferences.zoomMode, "isolated");
           const path = yield* Path.Path;
           assert.equal(
             webPreferences.preload,

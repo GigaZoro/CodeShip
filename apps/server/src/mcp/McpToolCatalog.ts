@@ -10,10 +10,13 @@ import { McpSchema } from "effect/ai";
 import type { AnyProtocolAdapter, ProtocolAdapter } from "effect/ai/McpProtocol";
 import { HttpServerRequest } from "effect/http";
 import * as SqlClient from "effect/sql/SqlClient";
-import { MCP_TOOL_EXPOSURE_HEADER } from "@t3tools/provider-core/server/mcpSession";
+import {
+  MCP_TOOL_EXPOSURE_HEADER,
+  parseMcpToolExposureMode,
+} from "@t3tools/provider-core/server/mcpSession";
 
 import * as McpInvocationContext from "./McpInvocationContext.ts";
-import { isDirectTool, TOOL_SEARCH } from "./McpToolExposure.ts";
+import { isDirectTool, isProxyDirectTool, TOOL_CALL, TOOL_SEARCH } from "./McpToolExposure.ts";
 
 const CatalogJson = Schema.fromJsonString(Schema.Array(McpSchema.Tool));
 const decodeCatalog = Schema.decodeUnknownEffect(CatalogJson);
@@ -24,6 +27,9 @@ const decodeToolNames = Schema.decodeUnknownEffect(ToolNamesJson);
 const UNPINNED_REVISIONS_TO_KEEP = 4;
 
 type ThreadScope = McpInvocationContext.McpThreadInvocationScope;
+
+const sortByName = (tools: ReadonlyArray<McpSchema.Tool>) =>
+  tools.toSorted((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
 
 /** The tool list a thread first saw, with the tools a deferring client listed before any search. */
 export interface PinnedCatalog {
@@ -95,7 +101,7 @@ const make = Effect.gen(function* () {
     scope: ThreadScope,
     tools: ReadonlyArray<McpSchema.Tool>,
   ) {
-    const ordered = tools.toSorted((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
+    const ordered = sortByName(tools);
     const catalog = yield* encodeCatalog(ordered);
     const revisionId = yield* digest.digestHex(Digest.sha256, new TextEncoder().encode(catalog));
     const direct = ordered.map((tool) => tool.name).filter(isDirectTool);
@@ -191,7 +197,7 @@ export const withThreadCatalog = <
             }
             const threadScope = { ...scope, thread: scope.thread };
             const { threadId } = threadScope.thread;
-            const deferred = request?.headers[MCP_TOOL_EXPOSURE_HEADER] === "deferred";
+            const mode = parseMcpToolExposureMode(request?.headers[MCP_TOOL_EXPOSURE_HEADER]);
             // A list the thread never saw would invalidate the provider's cached prompt, so a storage failure is a retryable error.
             const stored = <A, E>(effect: Effect.Effect<A, E>) =>
               effect.pipe(
@@ -205,7 +211,18 @@ export const withThreadCatalog = <
             const { tools, direct } =
               (yield* stored(catalog.read(threadScope))) ??
               (yield* stored(catalog.pin(threadScope, yield* core.tools.list(invocation))));
-            if (!deferred) return tools.filter((tool) => tool.name !== TOOL_SEARCH);
+            if (mode === undefined) {
+              return tools.filter((tool) => tool.name !== TOOL_SEARCH && tool.name !== TOOL_CALL);
+            }
+            if (mode === "deferred-proxy") {
+              const listed = tools.filter((tool) => isProxyDirectTool(tool.name));
+              if (listed.some((tool) => tool.name === TOOL_CALL)) return listed;
+              // A pin from before tool_call existed lacks it, and a proxying client reaches every other tool through it.
+              const toolCall = (yield* core.tools.list(invocation)).find(
+                (tool) => tool.name === TOOL_CALL,
+              );
+              return toolCall === undefined ? listed : sortByName([...listed, toolCall]);
+            }
             const loaded = yield* stored(catalog.loaded(threadId));
             return tools.filter((tool) => direct.has(tool.name) || loaded.has(tool.name));
           }),

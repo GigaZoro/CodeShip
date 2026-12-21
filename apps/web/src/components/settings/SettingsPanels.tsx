@@ -2902,7 +2902,7 @@ export function MaintenanceSettingsPanel() {
           description={
             telemetryOff === undefined
               ? t(
-                  "How we handle your data, including the anonymous usage data T3.CodeShip collects.",
+                  "How we handle your data, including the pseudonymous product usage data T3.CodeShip collects.",
                 )
               : t("How we handle your data. {telemetryOff}", { telemetryOff })
           }

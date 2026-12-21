@@ -37,7 +37,7 @@ export function managedTelemetryOffMessage(
   resolve: typeof t = t,
 ): string | undefined {
   return policy?.limits?.telemetry === false
-    ? resolve(msg("{organization} turned off anonymous usage data."), {
+    ? resolve(msg("{organization} turned off product usage data."), {
         organization: policy.organization,
       })
     : undefined;

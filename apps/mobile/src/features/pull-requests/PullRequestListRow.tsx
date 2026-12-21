@@ -20,6 +20,7 @@ import {
 } from "./PullRequestPresentation";
 import {
   pullRequestLabelColor,
+  pullRequestListDiffStatsLabel,
   pullRequestListReviewStatus,
   pullRequestListRowsAreEqual,
   type EnvironmentPullRequestListEntry,
@@ -30,7 +31,7 @@ import {
   pullRequestStatus,
 } from "./pullRequestStatus";
 import { PullRequestGlyph } from "./pullRequestGlyphs";
-import { t, tn } from "../../lib/i18n";
+import { t } from "../../lib/i18n";
 
 function rowAccessibilityLabel(
   item: EnvironmentPullRequestListEntry,
@@ -56,8 +57,7 @@ function rowAccessibilityLabel(
       ? t("stack {position} of {size}", { position: item.stack.position, size: item.stack.size })
       : null,
     item.labels.length ? item.labels.map((label) => label.name).join(", ") : null,
-    tn(item.additions, "{count} addition", "{count} additions"),
-    tn(item.deletions, "{count} deletion", "{count} deletions"),
+    pullRequestListDiffStatsLabel(item),
   ]
     .filter((part) => part !== null)
     .join(", ");

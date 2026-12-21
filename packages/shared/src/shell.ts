@@ -1342,7 +1342,7 @@ export const resolveSpawnCommand = Effect.fnUntraced(function* (
   }
   // Cache successful PATH lookups. Explicit paths and misses stay uncached so
   // newly installed executables are discoverable immediately.
-  const explicitPath = command.includes("/") || command.includes("\\");
+  const explicitPath = isCommandPath(command, platform);
   const cache = yield* CommandResolutionCache;
   const cacheKey = [
     "spawn",

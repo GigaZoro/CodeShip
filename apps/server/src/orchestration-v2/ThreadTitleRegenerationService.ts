@@ -255,6 +255,11 @@ type Outcome =
 
 const MAX_FAILURE_MESSAGE_LENGTH = 300;
 const isProjectionStoreThreadNotFoundError = Schema.is(ProjectionStoreThreadNotFoundError);
+// An auth, permission or quota refusal fails the same way on every attempt.
+const PROVIDER_REFUSAL = /\b(?:40[13]|forbidden|unauthori[sz]ed|quota|usage limit)\b/iu;
+
+const isRetryableFailure = (error: unknown) =>
+  !(isTextGenerationError(error) && PROVIDER_REFUSAL.test(error.detail));
 
 function failureMessage(cause: Cause.Cause<unknown>): string {
   const error = Cause.squash(cause);
@@ -462,7 +467,7 @@ const make = Effect.gen(function* () {
       Effect.retry({
         times: input.kind.type === "initial" ? 2 : 0,
         schedule: Schedule.exponential("2 seconds"),
-        while: (error) => isRetryableThreadTitleError(error),
+        while: (error) => isRetryableThreadTitleError(error) && isRetryableFailure(error),
       }),
       Effect.catchCause((cause) =>
         Cause.hasInterruptsOnly(cause)

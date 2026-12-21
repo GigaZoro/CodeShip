@@ -1064,6 +1064,45 @@ describe("RelayClient", () => {
         ),
     );
 
+    it.effect.skipIf(windowsHost)(
+      "preserves trailing whitespace and quotes in POSIX PATH entries",
+      () =>
+        run((baseDir) =>
+          Effect.gen(function* () {
+            const trailingSpaceDir = `${baseDir}/path entry `;
+            const trailingSpaceBin = `${trailingSpaceDir}/cloudflared`;
+            const trailingQuoteDir = `${baseDir}/quoted"`;
+            const trailingQuoteBin = `${trailingQuoteDir}/cloudflared`;
+            yield* writeExecutable(trailingSpaceBin);
+            yield* writeExecutable(trailingQuoteBin);
+            const manager = yield* RelayClient.makeCloudflaredRelayClient({ baseDir });
+            const resolveWith = (searchPath: string) => {
+              const env = { PATH: searchPath };
+              return manager.resolve.pipe(
+                Effect.provideService(
+                  ConfigProvider.ConfigProvider,
+                  ConfigProvider.fromEnv({ env }),
+                ),
+                Effect.provideService(HostProcess.Environment, env),
+              );
+            };
+
+            expect(yield* resolveWith(trailingSpaceDir)).toEqual({
+              status: "available",
+              executablePath: trailingSpaceBin,
+              source: "path",
+              version: RelayClient.CLOUDFLARED_VERSION,
+            });
+            expect(yield* resolveWith(trailingQuoteDir)).toEqual({
+              status: "available",
+              executablePath: trailingQuoteBin,
+              source: "path",
+              version: RelayClient.CLOUDFLARED_VERSION,
+            });
+          }),
+        ),
+    );
+
     it.effect("reuses an existing pinned install in the legacy directory", () =>
       run((baseDir) =>
         Effect.gen(function* () {
@@ -1276,6 +1315,10 @@ describe("RelayClient", () => {
               const newer = managed(RelayClient.CLOUDFLARED_MIN_VERSION);
               const pinned = managed(RelayClient.CLOUDFLARED_VERSION);
               const newerServer = managed("2099.1.0");
+              const installRoot = paths.join(baseDir, "tools", "cloudflared", "install");
+              const olderBackupFile = paths.join(installRoot, "backup-of-2025.8.0.txt");
+              const newerBackupFile = paths.join(installRoot, "backup-of-2026.10.2.txt");
+              const nonDirectoryVersion = paths.join(installRoot, "2026.10.2");
               versions[newerServer] = "2099.1.0";
               yield* writeExecutable(newerServer);
               versions[pathBinary] = "2026.10.3";
@@ -1284,6 +1327,9 @@ describe("RelayClient", () => {
               yield* writeExecutable(pathBinary);
               yield* writeExecutable(older);
               yield* writeExecutable(newer);
+              yield* fileSystem.writeFileString(olderBackupFile, "keep-older");
+              yield* fileSystem.writeFileString(newerBackupFile, "keep-newer");
+              yield* fileSystem.writeFileString(nonDirectoryVersion, "not-a-release-dir");
               const manager = yield* RelayClient.makeCloudflaredRelayClient({ baseDir });
               const resolveWith = manager.resolve.pipe(
                 Effect.provideService(
@@ -1303,14 +1349,13 @@ describe("RelayClient", () => {
               });
 
               yield* manager.pruneManagedVersions;
-              expect(
-                (yield* fileSystem.readDirectory(
-                  paths.join(baseDir, "tools", "cloudflared", "install"),
-                )).sort(),
-              ).toEqual([
+              expect((yield* fileSystem.readDirectory(installRoot)).sort()).toEqual([
+                "2026.10.2",
                 RelayClient.CLOUDFLARED_MIN_VERSION,
                 RelayClient.CLOUDFLARED_VERSION,
                 "2099.1.0",
+                "backup-of-2025.8.0.txt",
+                "backup-of-2026.10.2.txt",
               ]);
 
               yield* fileSystem.remove(pinned);

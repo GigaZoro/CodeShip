@@ -21,6 +21,10 @@ const SECTIONS = [
     ],
   },
   {
+    title: msg("Code"),
+    rows: [{ id: "SettingsProjectOverview", label: msg("Projects") }],
+  },
+  {
     title: msg("Server settings"),
     rows: [
       { id: "SettingsProviderAccounts", label: msg("Provider accounts") },
@@ -77,6 +81,9 @@ describe("filterSettingsSections", () => {
       expected: [["Server settings", ["Provider accounts"]]],
     },
     { query: "usage", expected: [[null, ["Usage"]]] },
+    { query: "pin", expected: [["Code", ["Projects"]]] },
+    { query: "pin project", expected: [["Code", ["Projects"]]] },
+    { query: "pinned projects", expected: [["Code", ["Projects"]]] },
     { query: "zzzz", expected: [] },
   ])("$query", ({ query, expected }) => {
     expect(visible(query)).toEqual(expected);

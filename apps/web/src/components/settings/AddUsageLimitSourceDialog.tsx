@@ -96,7 +96,7 @@ export function AddUsageLimitSourceDialog({
             {http
               ? t("Read quotas from an endpoint on {environmentLabel}.", { environmentLabel })
               : t(
-                  "Show the quota of every account the hub pools, next to the providers on {environmentLabel}. The key stays on that server.",
+                  "Show the quota of every Codex, Claude, and Grok account the hub pools, next to the providers on {environmentLabel}. The key stays on that server.",
                   { environmentLabel },
                 )}
           </DialogDescription>

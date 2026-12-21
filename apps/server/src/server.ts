@@ -299,6 +299,7 @@ import * as ProjectStore from "./orchestration-v2/ProjectStore.ts";
 import * as ThreadSearch from "./orchestration-v2/ThreadSearch.ts";
 import * as HtmlRenderLibrary from "./htmlRender/HtmlRenderLibrary.ts";
 import * as ParkedWork from "./orchestration-v2/ParkedWork.ts";
+import * as PendingSettleScripts from "./orchestration-v2/PendingSettleScripts.ts";
 import * as ThreadSettlementService from "./orchestration-v2/ThreadSettlementService.ts";
 import * as IdleCompactionService from "./orchestration-v2/IdleCompactionService.ts";
 import * as ThreadPullRequestService from "./orchestration-v2/ThreadPullRequestService.ts";
@@ -411,7 +412,7 @@ const layerUsage = UsageService.layer.pipe(
 );
 
 const layerResourceDiagnostics = Layer.mergeAll(
-  HostResources.layer,
+  HostResources.layer.pipe(Layer.provide(layerNativeTelemetry)),
   MemoryAdmission.layer.pipe(Layer.provide(layerServerSettings)),
   CpuAdmission.layer,
   layerResourceTelemetry,
@@ -986,8 +987,14 @@ const layerRuntimeCoreDependenciesBase = Layer.mergeAll(
     Layer.provideMerge(MilestoneHub.layer),
     Layer.provideMerge(Layer.merge(layerTaskFolders, LayoutCommandApprovalWrites.layer)),
     Layer.provideMerge(RuntimeLayer.layerEventInfrastructure),
+    // Settlement registers queued settle scripts in PendingSettleScripts; storage cleanup reads them.
     Layer.provideMerge(
-      Layer.mergeAll(ProjectStore.layer, ThreadSearch.layer, HtmlRenderLibrary.layer),
+      Layer.mergeAll(
+        ProjectStore.layer,
+        ThreadSearch.layer,
+        HtmlRenderLibrary.layer,
+        PendingSettleScripts.layer,
+      ),
     ),
     Layer.provideMerge(
       ManualStepReviews.layer.pipe(Layer.provide(ManualStepReviewRepository.layer)),
@@ -1035,7 +1042,10 @@ const layerRuntimeCoreDependenciesBase = Layer.mergeAll(
     ),
     Layer.provideMerge(ProviderRegistry.layer),
     Layer.provideMerge(
-      ProviderInstanceRegistryHydration.layer.pipe(Layer.provide(SqlitePersistence.layerConfig)),
+      ProviderInstanceRegistryHydration.layer.pipe(
+        Layer.provide(SqlitePersistence.layerConfig),
+        Layer.provide(layerNativeTelemetry),
+      ),
     ),
     // One gate for the server, below hydration so the Claude adapter sees it: layers memoize by
     // reference, so the runtime layer shares it.

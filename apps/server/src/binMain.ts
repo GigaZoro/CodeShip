@@ -10,9 +10,12 @@ export async function runCliCommand() {
     await runSessionHostBroker(process.argv.slice(3));
     return;
   }
-  // Install the socket guard before importing code that can open outbound connections.
-  const { ignoreMacosTypeOfServiceEinval } = await import("./outboundHttp.ts");
+  // Install the socket guards before importing code that can open outbound connections.
+  // Fast paths such as the Cursor SDK worker never reach runCli, so they need these here too.
+  const { extendConnectionAttemptTimeout, ignoreMacosTypeOfServiceEinval } =
+    await import("./outboundHttp.ts");
   ignoreMacosTypeOfServiceEinval();
+  extendConnectionAttemptTimeout();
   if (
     process.env.T3CODE_VERIFY_INSTALL === "1" &&
     (command === "--version" || command === "__service-preflight")

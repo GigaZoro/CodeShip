@@ -466,6 +466,8 @@ const readRemovalPlan = async (
     await handle.close();
   }
 };
+// Git's own removal and the checks that mirror it share one bound.
+export const WORKTREE_REMOVE_TIMEOUT_MS = 5 * 60_000;
 
 /**
  * git-annex replaces a linked worktree's `.git` file with a symlink to its admin
@@ -518,7 +520,7 @@ interface PrepareLinkedWorktreeRemovalInput<A, E, R, VE = never> {
   readonly verifyReleaseHistory?: Effect.Effect<void, VE>;
   readonly execute: GitVcsDriver.GitVcsDriver["Service"]["execute"];
   readonly awaitIndexRefresh: GitVcsDriver.GitVcsDriver["Service"]["awaitWorktreeIndexRefresh"];
-  readonly run: (args: ReadonlyArray<string>) => Effect.Effect<A, E, R>;
+  readonly run: (args: ReadonlyArray<string>, cwd: string) => Effect.Effect<A, E, R>;
 }
 
 const prepareStandardLinkedWorktreeRemoval = Effect.fn(
@@ -526,7 +528,13 @@ const prepareStandardLinkedWorktreeRemoval = Effect.fn(
 )(function* <A, E, R, VE = never>(input: PrepareLinkedWorktreeRemovalInput<A, E, R, VE>) {
   const fileSystem = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
-  const worktreePath = input.worktreePath;
+  // Deleting through a symlink would only unlink the alias and leave the checkout. A release
+  // keeps its recorded path: its stage is named from it, and its identity checks refuse aliases.
+  const worktreePath = input.release
+    ? input.worktreePath
+    : yield* fileSystem
+        .realPath(input.worktreePath)
+        .pipe(Effect.orElseSucceed(() => input.worktreePath));
   const gitFile = path.join(worktreePath, ".git");
   const resuming = input.resume === true;
   // Git's own refusals, worded the way it prints them.
@@ -632,22 +640,23 @@ const prepareStandardLinkedWorktreeRemoval = Effect.fn(
   } else if (refreshedGitDir !== undefined) {
     yield* input.awaitIndexRefresh(refreshedGitDir);
   }
-  const linked =
-    windows &&
-    (yield* fileSystem.stat(pointer).pipe(
-      Effect.map((info) => info.type === "File"),
-      Effect.orElseSucceed(() => false),
-    ));
+  const linked = yield* fileSystem.stat(pointer).pipe(
+    Effect.map((info) => info.type === "File"),
+    Effect.orElseSucceed(() => false),
+  );
   if (!linked) {
     if (resuming || (windows && input.release)) return yield* notAWorktree;
-    return input.run([
-      ...statusConfig,
-      "worktree",
-      "remove",
-      ...(input.force ? ["--force"] : []),
-      "--",
-      worktreePath,
-    ]);
+    return input.run(
+      [
+        ...statusConfig,
+        "worktree",
+        "remove",
+        ...(input.force ? ["--force"] : []),
+        "--",
+        worktreePath,
+      ],
+      input.cwd,
+    );
   }
 
   const gitOutput = (cwd: string, args: ReadonlyArray<string>, env?: NodeJS.ProcessEnv) =>
@@ -657,6 +666,7 @@ const prepareStandardLinkedWorktreeRemoval = Effect.fn(
         cwd,
         args,
         maxOutputBytes: INDEX_LIST_MAX_BYTES,
+        timeoutMs: WORKTREE_REMOVE_TIMEOUT_MS,
         ...(env === undefined ? {} : { env }),
       })
       .pipe(
@@ -687,11 +697,13 @@ const prepareStandardLinkedWorktreeRemoval = Effect.fn(
     gitOutputLine(yield* gitOutput(input.cwd, ["rev-parse", "--git-common-dir"])),
   );
   const pointsBack = yield* fileSystem.readFileString(path.join(adminDir, "gitdir")).pipe(
+    // Folders, not `.git` files: a hard-linked copy of the checkout shares its `.git` file.
     Effect.flatMap((gitdir) => {
       const backlink = path.resolve(adminDir, gitOutputLine(gitdir));
+      if (path.basename(backlink) !== ".git") return Effect.succeed(false);
       return resuming
         ? Effect.succeed(path.relative(backlink, gitFile) === "")
-        : samePath(backlink, gitFile);
+        : samePath(path.dirname(backlink), worktreePath);
     }),
     Effect.orElseSucceed(() => false),
   );
@@ -754,24 +766,52 @@ const prepareStandardLinkedWorktreeRemoval = Effect.fn(
   }
 
   const inspectError = (cause: unknown) => refuse(`cannot inspect '${worktreePath}'`, cause);
-  if (!input.release || input.force) {
+  if (!windows || !input.release || input.force) {
     const contents = yield* fileSystem.readFileString(gitFile).pipe(Effect.mapError(inspectError));
-    return fileSystem.remove(worktreePath, { recursive: true }).pipe(
-      Effect.tapError(() =>
-        Effect.gen(function* () {
-          if (!(yield* fileSystem.exists(gitFile)))
-            yield* fileSystem.writeFileString(gitFile, contents, { flag: "wx" });
-        }).pipe(
-          Effect.catch((error) =>
-            Effect.logWarning("Could not restore Git pointer after worktree removal failed", {
-              error,
-            }),
+    const failedToDelete = (cause: unknown) => refuse(`failed to delete '${worktreePath}'`, cause);
+    return Effect.gen(function* () {
+      // A file held open can stop the delete partway, so `.git` goes last and a retry still
+      // finds the worktree. Node's recursive `rm` reports the first error while sibling
+      // deletes still run, so `.git` must not be among them.
+      for (const name of yield* fileSystem
+        .readDirectory(worktreePath)
+        .pipe(Effect.mapError(failedToDelete))) {
+        if (name === ".git") continue;
+        yield* fileSystem
+          .remove(path.join(worktreePath, name), { recursive: true })
+          .pipe(Effect.mapError(failedToDelete));
+      }
+      yield* fileSystem.remove(gitFile).pipe(Effect.mapError(failedToDelete));
+      yield* fileSystem.remove(worktreePath, { recursive: true }).pipe(
+        Effect.tapError(() =>
+          Effect.gen(function* () {
+            if (!(yield* fileSystem.exists(gitFile)))
+              yield* fileSystem.writeFileString(gitFile, contents, { flag: "wx" });
+          }).pipe(
+            Effect.catch((error) =>
+              Effect.logWarning("Could not restore Git pointer after worktree removal failed", {
+                error,
+              }),
+            ),
           ),
         ),
-      ),
-      Effect.andThen(input.run([...statusConfig, "worktree", "remove", "--", worktreePath])),
-      Effect.mapError((cause) => refuse(`failed to delete '${worktreePath}'`, cause)),
-    );
+        Effect.mapError(failedToDelete),
+      );
+      // The folder is gone, so Git only drops the worktree's metadata. The caller's `cwd` may
+      // have been inside it; the common Git directory survives, and is named explicitly
+      // because `safe.bareRepository=explicit` refuses to discover it.
+      return yield* input.run(
+        [
+          `--git-dir=${commonDir}`,
+          "worktree",
+          "remove",
+          ...(input.force ? ["--force"] : []),
+          "--",
+          worktreePath,
+        ],
+        commonDir,
+      );
+    });
   }
   const approved = input.release;
   const changed = refuse(`contents of '${worktreePath}' changed during removal`);
@@ -997,7 +1037,10 @@ const prepareStandardLinkedWorktreeRemoval = Effect.fn(
     yield* verifyAdmin;
     if (!(yield* clearWindowsRemovalLock(adminDir))) return yield* changed;
     // Without --force, Git refuses a replacement directory at the original path.
-    const result = yield* input.run([...statusConfig, "worktree", "remove", "--", worktreePath]);
+    const result = yield* input.run(
+      [...statusConfig, "worktree", "remove", "--", worktreePath],
+      input.cwd,
+    );
     if (
       typeof result === "object" &&
       result !== null &&
@@ -1048,10 +1091,10 @@ const prepareStandardLinkedWorktreeRemoval = Effect.fn(
 });
 
 /**
- * Git for Windows before 2.54 follows NTFS junctions; newer Git leaves them behind.
- * On Windows, mirror Git's removal checks. The returned effect deletes with Node's
- * `rm`, which unlinks junctions without following them, then drops Git registration.
- * Receipt-based cleanup can verify ownership after the potentially long preflight.
+ * Git drops a worktree's metadata even when it fails to delete the folder partway, leaving a
+ * folder no repository lists; Git for Windows before 2.54 also follows NTFS junctions. So this
+ * mirrors Git's checks, and the returned effect deletes with Node's `rm`, then unregisters. Callers
+ * verify receipt ownership between the two, since the preflight can be long.
  */
 export const prepareLinkedWorktreeRemoval = Effect.fn(
   "WorktreeRemoval.prepareLinkedWorktreeRemoval",

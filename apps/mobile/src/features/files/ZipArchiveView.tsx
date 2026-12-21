@@ -1,9 +1,11 @@
+import { FilePasswordPrompt } from "./FilePasswordPrompt";
 import { formatAttachmentSize } from "@t3tools/client-runtime/state/attachments";
 import {
   ARCHIVE_ENTRY_MAX_BYTES,
   ARCHIVE_MAX_BYTES,
   boundedZip,
 } from "@t3tools/client-runtime/zip/bounded-zip";
+import { isZipError } from "@t3tools/client-runtime/zip/error";
 import type { EnvironmentId } from "@t3tools/contracts";
 import { filePreviewDelimiter, parseDelimitedPreview } from "@t3tools/shared/delimitedPreview";
 import {
@@ -134,11 +136,16 @@ async function readArchiveBody(
   return bytes.buffer;
 }
 
-async function openArchive(bytes: ArrayBuffer): Promise<ZipArchive> {
+async function openArchive(bytes: ArrayBuffer, signal: AbortSignal, password?: string) {
   let files: Awaited<ReturnType<typeof boundedZip>>;
   try {
-    files = await boundedZip(bytes);
+    files = await boundedZip(bytes, ARCHIVE_MAX_BYTES, { password, signal });
   } catch (cause) {
+    if (
+      isZipError(cause) &&
+      (cause.code === "password-required" || cause.code === "password-incorrect")
+    )
+      return { status: "locked", bytes, incorrect: cause.code === "password-incorrect" } as const;
     throw new ZipFailureError({
       failure: {
         title: t("Couldn't browse this ZIP"),
@@ -163,12 +170,16 @@ async function openArchive(bytes: ArrayBuffer): Promise<ZipArchive> {
       bytes: file.bytes,
     };
   });
-  return { entries, fileCount: entries.filter((entry) => !entry.isDirectory).length };
+  const archive: ZipArchive = {
+    entries,
+    fileCount: entries.filter((entry) => !entry.isDirectory).length,
+  };
+  return { status: "ready", archive } as const;
 }
 
 type ArchiveState =
   | { readonly status: "loading"; readonly receivedBytes: number; readonly timeLeft: string | null }
-  | { readonly status: "ready"; readonly archive: ZipArchive }
+  | Awaited<ReturnType<typeof openArchive>>
   | { readonly status: "failed"; readonly failure: ZipFailure };
 
 function useZipArchive(input: {
@@ -201,7 +212,7 @@ function useZipArchive(input: {
         const file = new File(uri);
         if ((file.size ?? 0) > ARCHIVE_MAX_BYTES)
           throw new ZipFailureError({ failure: tooLarge() });
-        return openArchive(await file.arrayBuffer());
+        return openArchive(await file.arrayBuffer(), abort.signal);
       }
       const url = (await refresh()) ?? uri;
       const response = await fetch(url, { signal: abort.signal });
@@ -218,10 +229,10 @@ function useZipArchive(input: {
         }),
       );
       abort.signal.throwIfAborted();
-      return openArchive(bytes);
+      return openArchive(bytes, abort.signal);
     })()
-      .then((archive) => {
-        if (!abort.signal.aborted) setState({ status: "ready", archive });
+      .then((result) => {
+        if (!abort.signal.aborted) setState(result);
       })
       .catch((cause: unknown) => {
         if (!abort.signal.aborted)
@@ -235,6 +246,23 @@ function useZipArchive(input: {
   }, [uri, isLocal, sizeBytes, revision]);
   return {
     state,
+    unlock: (password: string) => {
+      const signal = controller.current?.signal;
+      if (state.status !== "locked" || !signal || signal.aborted) return;
+      setState({ status: "loading", receivedBytes: 0, timeLeft: null });
+      void openArchive(state.bytes, signal, password).then(
+        (result) => {
+          if (!signal.aborted) setState(result);
+        },
+        (cause: unknown) => {
+          if (!signal.aborted)
+            setState({
+              status: "failed",
+              failure: isZipFailureError(cause) ? cause.failure : network(),
+            });
+        },
+      );
+    },
     retry: () => setRevision((value) => value + 1),
     cancel: () => {
       controller.current?.abort();
@@ -495,7 +523,7 @@ export function ZipArchiveView(props: {
   readonly onSave: () => void;
   readonly onRemove: (() => void) | null;
 }) {
-  const { state, retry, cancel } = useZipArchive(props);
+  const { state, unlock, retry, cancel } = useZipArchive(props);
   const [selection, setSelection] = useState<{
     readonly archive: ZipArchive;
     readonly entry: ZipEntry;
@@ -546,6 +574,8 @@ export function ZipArchiveView(props: {
                 onCancel={cancel}
               />
             )
+          ) : state.status === "locked" ? (
+            <FilePasswordPrompt incorrect={state.incorrect} onSubmit={unlock} />
           ) : (
             <ZipArchiveFailure failure={state.failure} onRetry={retry} onSave={props.onSave} />
           )}

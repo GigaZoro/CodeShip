@@ -70,7 +70,7 @@ const NO_PAGES: OlderSettledPages = { reads: [], frontier: null, status: "ready"
 
 type OlderSettledRow = Pick<
   OrchestrationV2ThreadShell,
-  "id" | "projectId" | "lineage" | "settledOverride" | "settledAt" | "folder"
+  "id" | "projectId" | "lineage" | "delegatedFrom" | "settledOverride" | "settledAt" | "folder"
 >;
 
 export interface OlderSettledShelfEnvironment {

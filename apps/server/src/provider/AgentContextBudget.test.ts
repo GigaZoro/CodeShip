@@ -24,6 +24,7 @@ import { DeviceService } from "../device/DeviceService.ts";
 import { ServerEnvironment } from "../environment/ServerEnvironment.ts";
 import { GitManager } from "../git/GitManager.ts";
 import { GitWorkflowService } from "../git/GitWorkflowService.ts";
+import { HostResources } from "../resourceTelemetry/HostResources.ts";
 import { TaskFolders } from "../workspace/TaskFolders.ts";
 import { McpInvocationContext } from "../mcp/McpInvocationContext.ts";
 import * as McpHttpServer from "../mcp/McpHttpServer.ts";
@@ -87,6 +88,7 @@ const toolHandlerServices = Layer.mergeAll(
   Layer.mock(GitVcsDriver)({}),
   Layer.mock(GitWorkflowService)({}),
   MemoryAdmission.layerTest(),
+  Layer.mock(HostResources)({}),
   Layer.mock(TaskFolders)({}),
   Layer.mock(IssueService)({}),
   Layer.mock(ManagedProjectFolders)({ namedProjectsRoot: "" }),
@@ -307,6 +309,10 @@ it.effect("keeps previously published tool inputs available", () =>
           ...threads,
           items: withoutOptionalFields(threads.items, work),
         };
+      } else if (name === "comment_on_issue") {
+        publishedSchema = withoutOptionalFields(inputSchema, ["audience"]);
+      } else if (name === "preview_dialog") {
+        publishedSchema = withoutOptionalFields(inputSchema, ["authChallengeId"]);
       }
       return digest
         .digestHex(Digest.sha256, new TextEncoder().encode(stableStringify(publishedSchema)))

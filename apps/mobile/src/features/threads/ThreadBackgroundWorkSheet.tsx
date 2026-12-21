@@ -29,11 +29,14 @@ import { SymbolView } from "../../components/ui/AppSymbol";
 import { AppText as Text } from "../../components/ui/AppText";
 import { ScreenContent } from "../../components/ui/ScreenContent";
 import { useThreadShell } from "../../state/entities";
+import { useLinkedThreadReach } from "../../state/linkedThread";
 import { useWorkspaceEnvironment } from "../../state/workspace";
 import { environmentThreadShells } from "../../state/threads";
 import { t } from "../../lib/i18n";
 import { SubagentStopButton } from "./SubagentStopButton";
 import { useThreadTurnSubagents } from "./ThreadAgentsSheet";
+import { subagentThreadTarget, type SubagentThreadTarget } from "./threadAgentsPresentation";
+import { useOpenLinkedThreadRead } from "./useOpenLinkedThread";
 import { useThreadStall } from "./useThreadStall";
 import { useVisibleSecondClock } from "./use-visible-second-clock";
 
@@ -41,14 +44,26 @@ type BackgroundWorkTarget = { readonly environmentId: EnvironmentId; readonly th
 
 export function ThreadBackgroundWorkSheet({ route }: StaticScreenProps<BackgroundWorkTarget>) {
   const navigation = useNavigation();
+  const openLinkedRead = useOpenLinkedThreadRead();
   const insets = useSafeAreaInsets();
   const target = route.params;
   const thread = useAtomValue(
     environmentThreadShells.threadShellAtom(scopeThreadRef(target.environmentId, target.threadId)),
   );
-  const presentation = presentPendingBackgroundWork(thread?.pendingBackgroundTasks ?? []);
+  const pendingTasks = thread?.pendingBackgroundTasks ?? [];
+  const presentation = presentPendingBackgroundWork(pendingTasks);
   const subagents = useThreadTurnSubagents(target)?.subagents ?? [];
-  const heldItems = previewHeldBackgroundWork(thread?.pendingBackgroundTasks ?? [], Infinity).held;
+  const rows = (presentation?.items ?? []).map((item) => {
+    const subagent = pendingTaskSubagent(item, subagents);
+    return {
+      item,
+      subagent,
+      childThreadId: item.childThreadId ?? subagent?.childThreadId ?? null,
+      remoteChild: item.remote ?? subagent?.remoteChild,
+    };
+  });
+  const reach = useLinkedThreadReach(target.environmentId, rows);
+  const heldItems = previewHeldBackgroundWork(pendingTasks, Infinity).held;
   const firstRemoteId = heldItems[0]?.remote?.environmentId;
   const headlineEnvironmentId =
     firstRemoteId !== undefined &&
@@ -62,11 +77,18 @@ export function ThreadBackgroundWorkSheet({ route }: StaticScreenProps<Backgroun
         ? connectionShowsLastKnownState(headlineMachine)
         : false,
     ) ?? t("Background work");
-  const openThread = (threadId: ThreadId) => {
+  const openThread = (child: SubagentThreadTarget, childTitle: string) => {
     void Haptics.selectionAsync();
+    if (child.linked !== undefined) {
+      openLinkedRead(child, child.linked, childTitle, { source: target, replace: true });
+      return;
+    }
     // A thread replaces the leaf sheet so workspace back navigation still works.
     navigation.dispatch(
-      StackActions.replace("Thread", { environmentId: target.environmentId, threadId }),
+      StackActions.replace("Thread", {
+        environmentId: child.environmentId,
+        threadId: child.threadId,
+      }),
     );
   };
   const content = (
@@ -82,16 +104,23 @@ export function ThreadBackgroundWorkSheet({ route }: StaticScreenProps<Backgroun
           {t("Nothing running in the background.")}
         </Text>
       ) : (
-        presentation.items.map((item) => (
-          <BackgroundWorkRow
-            key={item.taskId}
-            item={item}
-            environmentId={target.environmentId}
-            subagent={pendingTaskSubagent(item, subagents)}
-            remote={item.remote}
-            onOpen={openThread}
-          />
-        ))
+        rows.map((row) => {
+          const { item } = row;
+          const openTarget =
+            item.kind === "subagent"
+              ? subagentThreadTarget(row, target.environmentId, reach.ownConnection, reach.isLinked)
+              : null;
+          return (
+            <BackgroundWorkRow
+              key={item.taskId}
+              item={item}
+              environmentId={target.environmentId}
+              subagent={row.subagent}
+              openTarget={openTarget}
+              onOpen={openThread}
+            />
+          );
+        })
       )}
     </ScrollView>
   );
@@ -158,10 +187,10 @@ function BackgroundWorkRow(props: {
   readonly item: PendingBackgroundWorkItem;
   readonly environmentId: EnvironmentId;
   readonly subagent: OrchestrationV2Subagent | undefined;
-  readonly remote: BackgroundWorkRemote | undefined;
-  readonly onOpen: (threadId: ThreadId) => void;
+  readonly openTarget: SubagentThreadTarget | null;
+  readonly onOpen: (child: SubagentThreadTarget, title: string) => void;
 }) {
-  const { item } = props;
+  const { item, openTarget } = props;
   const childThreadId = item.childThreadId ?? props.subagent?.childThreadId ?? undefined;
   const summary = (
     <View className="min-w-0 flex-1 flex-row items-center gap-3 py-3.5">
@@ -177,20 +206,20 @@ function BackgroundWorkRow(props: {
         <Text className="font-t3-medium text-sm text-foreground">{item.label}</Text>
         <BackgroundWorkSubtitle
           item={item}
-          remote={props.remote}
+          remote={item.remote}
           environmentId={props.environmentId}
           childThreadId={childThreadId}
         />
       </View>
       {item.startedAtMs === null ? null : <BackgroundWorkElapsed startedAtMs={item.startedAtMs} />}
-      {childThreadId === undefined ? null : (
+      {openTarget === null ? null : (
         <SymbolView name="chevron.right" size={12} tintColorClassName="accent-icon-subtle" />
       )}
     </View>
   );
   return (
     <View className="flex-row items-center gap-2 border-b border-border">
-      {childThreadId === undefined ? (
+      {openTarget === null ? (
         <View accessible className="min-w-0 flex-1">
           {summary}
         </View>
@@ -198,7 +227,7 @@ function BackgroundWorkRow(props: {
         <Pressable
           accessibilityRole="link"
           accessibilityLabel={t("Open subagent {label}", { label: item.label })}
-          onPress={() => props.onOpen(childThreadId)}
+          onPress={() => props.onOpen(openTarget, item.label)}
           className="min-w-0 flex-1 active:opacity-70"
         >
           {summary}

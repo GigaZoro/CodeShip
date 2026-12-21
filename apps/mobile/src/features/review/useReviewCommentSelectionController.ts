@@ -12,6 +12,7 @@ import {
   clearReviewCommentTarget,
   completeReviewCommentRange,
   formatReviewSelectedRangeLabel,
+  reviewCommentRangeText,
   getSelectedReviewCommentLines,
   nextReviewSheetId,
   reviewCommentSelectionScope,
@@ -74,7 +75,7 @@ export function useReviewCommentSelectionController(input: {
   const selectionAction = hasRangeTarget
     ? {
         title: t("Comment on {range}", {
-          range: formatReviewSelectedRangeLabel(activeCommentTarget),
+          range: reviewCommentRangeText(formatReviewSelectedRangeLabel(activeCommentTarget)),
         }),
         onOpenComment: openReviewCommentSheet,
       }

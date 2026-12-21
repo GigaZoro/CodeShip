@@ -1,4 +1,5 @@
 import { EnvironmentId, ThreadId } from "@t3tools/contracts";
+import { activateLanguage } from "@t3tools/shared/i18n";
 import { expect, it, vi } from "vite-plus/test";
 import { page, userEvent } from "vite-plus/test/browser";
 
@@ -107,3 +108,40 @@ it.each([{ isComposing: true }, { keyCode: 229 }, { repeat: true }])(
     await expect.element(dialog.input).not.toBeInTheDocument();
   },
 );
+
+it("shows the number error in the UI language when the thread has no repository", async () => {
+  activateLanguage({
+    language: "uk",
+    catalog: {
+      "Paste the full pull request URL; this thread has no repository to resolve the number against.":
+        "Вставте повний URL пул-реквесту: у цьому чаті немає репозиторію, за яким можна визначити номер.",
+    },
+    formattingLocale: "uk-UA",
+  });
+  linking.changeLink.mockReset().mockResolvedValue(undefined);
+  appAtomRegistry.reset();
+  await using _screen = await render(
+    <RegistryContext.Provider value={appAtomRegistry}>
+      <LinkPullRequestDialogHost />
+    </RegistryContext.Provider>,
+  );
+  await act(() =>
+    openLinkPullRequestDialog({
+      environmentId: EnvironmentId.make("environment"),
+      threadId: ThreadId.make("thread"),
+    }),
+  );
+
+  await page.getByRole("textbox").fill("123");
+  await userEvent.keyboard("{Enter}");
+
+  await expect
+    .element(
+      page.getByText(
+        "Вставте повний URL пул-реквесту: у цьому чаті немає репозиторію, за яким можна визначити номер.",
+      ),
+    )
+    .toBeVisible();
+  expect(page.getByText(/this thread has no repository/).query()).toBeNull();
+  appAtomRegistry.reset();
+});

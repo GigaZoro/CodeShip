@@ -449,7 +449,7 @@ describe("ssh config", () => {
     }).pipe(Effect.provide(NodeServices.layer), Effect.scoped),
   );
 
-  it.effect("parses known_hosts entries without returning hashed hosts", () =>
+  it.effect("parses known_hosts entries without hashed, revoked or unknown-marker hosts", () =>
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;
       const path = yield* Path.Path;
@@ -467,6 +467,10 @@ describe("ssh config", () => {
           "port.example.com:22 ssh-ed25519 HHHH",
           "::1 ssh-ed25519 FFFF",
           "2001:db8::1 ssh-ed25519 GGGG",
+          "@cert-authority ca.example.com ssh-ed25519 IIII",
+          "@cert-authority @cert-authority double.example.com ssh-ed25519 JJJJ",
+          "@revoked revoked.example.com ssh-ed25519 KKKK",
+          "@bogus bogus.example.com ssh-ed25519 MMMM",
           "",
         ].join("\n"),
       );
@@ -478,6 +482,7 @@ describe("ssh config", () => {
           "::1",
           "2001:db8::1",
           "authority.example.com",
+          "ca.example.com",
           "github.com",
           "gitlab-alias",
           "gitlab.com",

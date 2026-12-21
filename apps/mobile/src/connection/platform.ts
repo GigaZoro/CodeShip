@@ -137,10 +137,11 @@ const applicationActiveWakeups = Stream.callback<
           return;
         }
         if (state === "active") {
-          Queue.offerUnsafe(
-            queue,
-            mobileApplicationActiveWakeup(backgroundedAtMs, clock.currentTimeMillisUnsafe()),
+          const wakeup = mobileApplicationActiveWakeup(
+            backgroundedAtMs,
+            clock.currentTimeMillisUnsafe(),
           );
+          if (wakeup !== null) Queue.offerUnsafe(queue, wakeup);
           backgroundedAtMs = null;
         }
       });

@@ -37,6 +37,7 @@ describe("usageScanSettingsKey", () => {
     ["retention days", { ...BASE, usageHistoryRetentionDays: "unlimited" }],
     ["the model filter", { ...BASE, usageModelFilter: { exclude: [{ model: "gpt-5" }] } }],
     ["turning a provider off", withClaude({ ...PERSONAL, enabled: false })],
+    ["allowing a provider's usage access", withClaude({ ...PERSONAL, usageAccess: "allowed" })],
     [
       "a provider's home folder",
       withClaude({ ...PERSONAL, config: { homePath: "/accounts/work" } }),

@@ -120,6 +120,7 @@ import { SwipeableScrollGateProvider, useSwipeableScrollGate } from "./thread-sw
 import { useFabScroll } from "./FabScrollContext";
 import { holdLaunchSplashForHomeRows, settleLaunchSplashHomeRows } from "./home-launch-splash";
 import { useWorkspaceTabs } from "../layout/workspace/WorkspaceTabsContext";
+import { HostPressureBanner } from "./HostPressureBanner";
 import { ThreadListFilters } from "./ThreadListFilters";
 import { t } from "../../lib/i18n";
 import { useThreadListEstimatedRowHeight } from "../threads/useThreadListRowDensity";
@@ -780,6 +781,8 @@ export function HomeScreen(props: HomeScreenProps) {
   const v2ListHeader = (
     <>
       {Platform.OS === "ios" ? null : <HomeTopContentSpacer />}
+      {/* Above the empty state too: a strained machine with no threads still needs its warning. */}
+      <HostPressureBanner />
       {/* The chips are iPhone's only touch way into Archived and Artifacts. */}
       {Platform.OS === "ios" && workspace && props.catalogState.hasConnections ? (
         <ThreadListFilters

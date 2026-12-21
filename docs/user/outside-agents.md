@@ -28,7 +28,9 @@ client ID cannot connect.
 
 ## Get the MCP URL
 
-In **Settings → Machines & access**, open a saved environment's menu and choose
+For the machine you are on, use **MCP URL** in **Settings → Machines & access**.
+It is the T3 Connect address when the tunnel is on, and otherwise a `localhost`
+or `https` address. For another environment, open its menu there and choose
 **Copy MCP URL**. The URL is the environment's address followed by `/mcp`, for
 example:
 

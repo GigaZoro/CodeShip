@@ -741,6 +741,17 @@ export interface RunExecutionServiceV2StartRootRunInput {
     threadId: ThreadId,
     nodeIds: ReadonlyArray<NodeId>,
   ) => Effect.Effect<UnsettledWork, ProjectionStoreV2Error>;
+  /**
+   * Runs the turn in a fresh native session when its start found the native session gone,
+   * returning that session's thread, or undefined to let the start fail.
+   */
+  readonly recoverLostNativeSession?: (
+    turnInput: ProviderAdapter.ProviderAdapterV2TurnInput,
+    error: ProviderAdapter.ProviderAdapterV2Error,
+  ) => Effect.Effect<
+    OrchestrationV2ProviderThread | undefined,
+    ProviderAdapter.ProviderAdapterV2Error
+  >;
   readonly message: ProviderAdapter.ProviderAdapterV2TurnMessage;
   readonly modelSelection: ModelSelection;
   readonly runtimePolicy: ProviderAdapter.ProviderAdapterV2RuntimePolicy;
@@ -778,7 +789,7 @@ export interface RunExecutionServiceV2StartRootRunInput {
 type RunBaselineInput = Pick<
   RunExecutionServiceV2StartRootRunInput,
   "appThread" | "run" | "checkpointScope"
->;
+> & { readonly sourceOrdinalWithinScope?: number | undefined };
 
 export interface RunExecutionServiceV2Shape {
   readonly startRootRun: (
@@ -1229,6 +1240,7 @@ export const layer: Layer.Layer<
         .captureBaseline({
           scope: input.checkpointScope,
           ordinalWithinScope: Math.max(0, input.run.ordinal - 1),
+          sourceOrdinalWithinScope: input.sourceOrdinalWithinScope,
           thread: input.appThread,
         })
         .pipe(
@@ -2771,6 +2783,7 @@ export const layer: Layer.Layer<
         );
         type PreparedCall = RunExecutionServiceV2PreparedTurn & {
           readonly callProvider: NonNullable<typeof callProvider>;
+          readonly unpreparedTurnInput: ProviderAdapter.ProviderAdapterV2TurnInput;
         };
         // The failure is only logged and classified below, so its error type is not kept.
         const starting = (turn: Exit.Exit<PreparedCall, unknown>, ownershipFailed: boolean) => ({
@@ -2848,7 +2861,9 @@ export const layer: Layer.Layer<
                     accepted: Effect.void,
                     notAccepted: () => Effect.void,
                   })
-                ).pipe(Effect.map((turn) => ({ ...turn, callProvider }))),
+                ).pipe(
+                  Effect.map((turn) => ({ ...turn, callProvider, unpreparedTurnInput: turnInput })),
+                ),
           );
           if (Exit.isFailure(prepared)) return starting(prepared, false);
           const owned = yield* stillOwned;
@@ -2899,7 +2914,27 @@ export const layer: Layer.Layer<
           );
         };
         yield* Effect.flatMap(start.turn, (turn) =>
-          callTurn(turn).pipe(Effect.tapError(turn.notAccepted), Effect.andThen(turn.accepted)),
+          callTurn(turn).pipe(
+            Effect.tapError(turn.notAccepted),
+            Effect.andThen(turn.accepted),
+            // A new turn that found the native session gone reruns in a fresh one, prepared anew.
+            Effect.catch((error) =>
+              input.recoverLostNativeSession === undefined ||
+              adopted !== undefined ||
+              compact ||
+              turn.turnInput.resume === true
+                ? Effect.fail(error)
+                : input
+                    .recoverLostNativeSession(turn.unpreparedTurnInput, error)
+                    .pipe(
+                      Effect.flatMap((recovered) =>
+                        recovered === undefined
+                          ? Effect.fail(error)
+                          : Ref.set(latestProviderThread, recovered),
+                      ),
+                    ),
+            ),
+          ),
         ).pipe(
           // Wait for acceptance so abandoned startup cannot leave a refresher
           // on the already-detached ingestion fiber.

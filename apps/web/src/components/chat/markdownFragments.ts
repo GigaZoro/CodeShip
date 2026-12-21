@@ -21,19 +21,29 @@ function normalizeSanitizedFragmentId(id: string): string {
   return normalizedId;
 }
 
+export function normalizeMarkdownFragmentId(hrefOrId: string): string {
+  const raw = hrefOrId.startsWith("#") ? decodeMarkdownFragmentId(hrefOrId) : hrefOrId;
+  return normalizeSanitizedFragmentId(raw);
+}
+
 function findMarkdownFragmentTarget(anchor: HTMLAnchorElement, href: string): HTMLElement | null {
   const decodedId = decodeMarkdownFragmentId(href);
+  // Add the sanitizer prefix without stripping prefixes that belong to the authored slug.
+  const sanitizedId = `${SANITIZED_FRAGMENT_PREFIX}${decodedId}`;
   const normalizedId = normalizeSanitizedFragmentId(decodedId);
   const matchesFragment = (element: HTMLElement) =>
     element.id === decodedId || normalizeSanitizedFragmentId(element.id) === normalizedId;
   const markdownRoot = anchor.closest<HTMLElement>(".chat-markdown");
   if (markdownRoot) {
     const localTargets = Array.from(markdownRoot.querySelectorAll<HTMLElement>("[id]"));
-    const localTarget = localTargets.find(matchesFragment);
+    const localTarget =
+      localTargets.find((element) => element.id === sanitizedId) ??
+      localTargets.find(matchesFragment);
     if (localTarget) return localTarget;
   }
 
   return (
+    document.getElementById(sanitizedId) ??
     document.getElementById(decodedId) ??
     Array.from(document.querySelectorAll<HTMLElement>("[id]")).find(matchesFragment) ??
     null
@@ -68,11 +78,12 @@ type HeadingHastNode = {
   children?: HeadingHastNode[];
 };
 
+// GitHub keeps Ruby's \p{Word} (UTS #18 \w), spaces and hyphens.
 export function githubHeadingSlug(text: string): string {
   return text
     .trim()
     .toLowerCase()
-    .replace(/[^\p{L}\p{M}\p{N}\p{Pc} -]/gu, "")
+    .replace(/[^\p{Alphabetic}\p{M}\p{Nd}\p{Pc}\p{Join_Control} -]/gu, "")
     .replace(/ /g, "-");
 }
 

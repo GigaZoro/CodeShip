@@ -1,5 +1,5 @@
 import { useAndroidFloatingTabs } from "../settings/appearance/AppearancePreferencesProvider";
-import { useState } from "react";
+import { use, useState } from "react";
 import { useKeyboardState } from "react-native-keyboard-controller";
 import { Platform, View } from "react-native";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
@@ -10,10 +10,9 @@ import {
   useNativeLayoutMetrics,
   useNativeColumnLayoutMetrics,
 } from "../../native/native-layout-metrics";
-import { useAndroidControlSizing } from "../../components/ui/useAndroidControlSizing";
 import { workspaceSearchBottomClearance } from "../layout/workspace/workspace-tabs-state";
-import { androidHomeFabPosition } from "./AndroidHomeFab.shared";
 import { useWorkspaceTabs } from "../layout/workspace/WorkspaceTabsContext";
+import { FabTopContext } from "./FabScrollContext";
 import {
   dismissThreadUndoNotice,
   readThreadUndoNotice,
@@ -21,13 +20,8 @@ import {
 } from "./thread-undo-notice";
 import { t, tn } from "../../lib/i18n";
 
-export function ThreadUndoNotice(props: {
-  readonly visible: boolean;
-  /** Android's New thread button sits at the bottom edge; the notice rises above it. */
-  readonly aboveHomeFab?: boolean;
-}) {
+export function ThreadUndoNotice(props: { readonly visible: boolean }) {
   const floatingTabsEnabled = useAndroidFloatingTabs();
-  const { fabSize } = useAndroidControlSizing();
   const notice = useThreadUndoNotice();
   const insets = useSafeAreaInsets();
   const columnMetrics = useNativeColumnLayoutMetrics();
@@ -35,6 +29,7 @@ export function ThreadUndoNotice(props: {
   const workspace = useWorkspaceTabs();
   const deviceType = useDeviceType();
   const keyboardHeight = useKeyboardState((keyboard) => keyboard.height);
+  const fabTop = use(FabTopContext);
   const horizontalInsets =
     Platform.OS === "ios"
       ? deviceType === "phone"
@@ -80,9 +75,7 @@ export function ThreadUndoNotice(props: {
             ) + 8
       : floatingTabsEnabled && keyboardHeight === 0
         ? Math.max(insets.bottom + 12, workspace?.bottomClearance ?? 0)
-        : props.aboveHomeFab && !floatingTabsEnabled
-          ? androidHomeFabPosition(insets.bottom, false).bottom + fabSize + 12
-          : insets.bottom + 12;
+        : Math.max(insets.bottom, fabTop ?? 0) + 12;
   return (
     <View
       key={instance.key}

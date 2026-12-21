@@ -178,7 +178,7 @@ function makeAdmissionDependencies(input: {
   return Layer.mergeAll(
     Layer.succeed(HostProcess.Platform, "linux" as NodeJS.Platform),
     MemoryAdmission.layerTest(),
-    Layer.succeed(HostResources.HostResources, {
+    Layer.mock(HostResources.HostResources)({
       read: Effect.succeed(HOST_SNAPSHOT),
     }),
     Layer.mock(ServerEnvironment.ServerEnvironment)({

@@ -14,6 +14,7 @@ import {
   ThreadId,
 } from "@t3tools/contracts/baseSchemas";
 import { ModelSelection } from "@t3tools/contracts/modelSelection";
+import { OrchestrationV2ProviderThread } from "@t3tools/contracts/orchestrationV2";
 import {
   ProviderApprovalDecision,
   ProviderUserInputAnswers,
@@ -47,6 +48,8 @@ export const OrchestrationEffectRequestV2 = Schema.Union([
     providerSessionId: ProviderSessionId,
     detail: Schema.optional(Schema.String),
     revokeMcpCredential: Schema.optional(Schema.Boolean),
+    handoffProviderThread: Schema.optional(Schema.toCodecJson(OrchestrationV2ProviderThread)),
+    handoffRunId: Schema.optional(RunId),
   }),
   Schema.Struct({
     type: Schema.Literal("provider-session.apply-model-selection"),

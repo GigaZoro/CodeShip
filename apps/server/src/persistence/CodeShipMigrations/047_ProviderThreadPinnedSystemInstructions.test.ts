@@ -1,3 +1,4 @@
+import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import { EventId, ProjectId, ProviderThreadId, ThreadId } from "@t3tools/contracts/baseSchemas";
 import type { ModelSelection } from "@t3tools/contracts/modelSelection";
 import type {
@@ -19,7 +20,12 @@ import { runMigrations } from "../Migrations.ts";
 
 // Built after CodeShip migration 46: the stores read projection tables when they start.
 const storesLayer = EventSink.layer.pipe(
-  Layer.provideMerge(Layer.mergeAll(EventStore.layer, ProjectionStore.layer)),
+  Layer.provideMerge(
+    Layer.mergeAll(
+      EventStore.layer,
+      ProjectionStore.layer.pipe(Layer.provide(NodeCrypto.layerDigest)),
+    ),
+  ),
 );
 
 const modelSelection = {

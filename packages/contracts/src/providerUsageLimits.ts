@@ -184,6 +184,8 @@ export const ServerProviderUsageLimits = Schema.Struct({
   ),
   /** These limits become readable through a sign-in with the auth purpose "limits". */
   limitsSignIn: Schema.optional(Schema.Boolean),
+  /** Limits need T3 to read the provider's sign-in, and the user has not allowed usage access yet. */
+  needsUsageAccess: Schema.optional(Schema.Literal(true)),
   unavailable: Schema.optional(
     Schema.Struct({
       reason: Schema.Literals(["unsupported", "probeFailed"]),
@@ -284,6 +286,8 @@ export const UsageLimitSourceSnapshot = Schema.Struct({
   checkedAt: IsoDateTime,
   accounts: ForwardCompatibleArray(UsageLimitSourceAccount),
   quotaAccounts: Schema.optional(ForwardCompatibleArray(HttpQuotaAccount)),
+  /** Hub provider names of enabled accounts that T3.CodeShip cannot read. */
+  unreadProviders: Schema.optional(Schema.Array(TrimmedNonEmptyString)),
   error: Schema.optional(TrimmedNonEmptyString),
 });
 export type UsageLimitSourceSnapshot = typeof UsageLimitSourceSnapshot.Type;

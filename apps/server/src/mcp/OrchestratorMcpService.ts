@@ -187,6 +187,7 @@ import {
   subagentStopNotice,
   delegatedTaskProgress,
   delegatedTaskReportRuns,
+  monitorUpdateRunIds,
 } from "@t3tools/provider-core/server/subagentProjection";
 import {
   DispatchModeLimit,
@@ -208,6 +209,7 @@ import {
 } from "../orchestration-v2/RestartBackgroundNote.ts";
 import * as ThreadManagementService from "../orchestration-v2/ThreadManagementService.ts";
 import { placeholderThreadTitle } from "../orchestration-v2/placeholderThreadTitle.ts";
+import { firstLineTitle } from "./firstLineTitle.ts";
 import * as ThreadLaunchService from "../orchestration-v2/ThreadLaunchService.ts";
 import * as GitVcsDriver from "../vcs/GitVcsDriver.ts";
 import { isLiveThreadCheckout, reviewCheckoutProblem } from "../vcs/projectWorktree.ts";
@@ -1321,11 +1323,7 @@ function latestTerminalResultRun(
   delegatedRun: OrchestrationV2Run | undefined,
   awaitingContinuationRun: OrchestrationV2Run | undefined,
 ): OrchestrationV2Run | undefined {
-  const monitorRunIds = new Set(
-    projection.messages
-      .filter((message) => message.notification?.source.kind === "monitor")
-      .map((message) => message.runId),
-  );
+  const monitorRunIds = monitorUpdateRunIds(projection.messages, projection.runs);
   // A restart-cut run, and each cut run before it in the chain, has no outcome while a
   // continuation is pending, live, or ran to a result.
   const runsById = new Map(projection.runs.map((run) => [run.id, run]));
@@ -1442,7 +1440,12 @@ function threadTitle(input: {
   readonly title: string | undefined;
   readonly index: number;
 }): string {
-  const detail = input.title?.trim() || input.prompt?.trim();
+  const detail =
+    firstLineTitle(input.title) ||
+    input.prompt
+      ?.trim()
+      .split(/[\r\n\u2028\u2029]/, 1)[0]
+      ?.trim();
   if (!detail) return placeholderThreadTitle(input.parentTitle, input.index);
   if (detail.length <= 80) return detail;
   let end = 77;
@@ -1724,8 +1727,33 @@ function turnItemText(item: OrchestrationV2TurnItem): string | null {
       return [item.explanation, ...item.steps.map((step) => `[${step.status}] ${step.text}`)]
         .filter((line): line is string => line !== undefined)
         .join("\n");
-    case "user_input_request":
-      return jsonText(item.questions);
+    case "user_input_request": {
+      if (item.questionAnswer === undefined) return jsonText(item.questions);
+      const attachmentsByQuestionId = Object.fromEntries(
+        Object.entries(item.questionAnswer.attachmentsByQuestionId).flatMap(
+          ([questionId, attachments]) =>
+            attachments === undefined || attachments.length === 0
+              ? []
+              : [
+                  [
+                    questionId,
+                    attachments.map(({ type, id, name, mimeType, sizeBytes }) => ({
+                      type,
+                      id,
+                      name,
+                      mimeType,
+                      sizeBytes,
+                    })),
+                  ],
+                ],
+        ),
+      );
+      return jsonText({
+        answers: item.questionAnswer.answers,
+        ...(Object.keys(attachmentsByQuestionId).length === 0 ? {} : { attachmentsByQuestionId }),
+        questions: item.questions,
+      });
+    }
     case "file_change":
       return [
         item.fileName,
@@ -2936,7 +2964,9 @@ const make = Effect.gen(function* () {
       )
       .pipe(Effect.mapError(threadManagementFailure));
     const childRun = delegatedTaskRun(childControls, task);
-    const progress = delegatedTaskProgress(childControls);
+    const progress = delegatedTaskProgress(childControls, {
+      unsettled: task.result === null && task.cancelledRunId === undefined,
+    });
     const followupRuns =
       childRun?.delegatedTaskId === task.id ? delegatedTaskRuns(childControls, task.id) : undefined;
     const taskResultRun =
@@ -3794,12 +3824,14 @@ const make = Effect.gen(function* () {
         parent?.thread.modelSelection ??
         resolveScheduledTaskDefaultModelSelection(yield* readSettings, projectId, project) ??
         (yield* projectDefaultModelSelection(project));
-      const derivedTitle = (input.prompt ?? input.promptFile ?? "").split("\n")[0]?.trim() ?? "";
+      // Never end on a lone high surrogate, which renders as a broken character.
+      const derivedTitle = (
+        (input.prompt ?? input.promptFile ?? "").split(/[\r\n\u2028\u2029]/, 1)[0]?.trim() ?? ""
+      )
+        .slice(0, 80)
+        .replace(/[\uD800-\uDBFF]$/, "");
       const title =
-        input.title ??
-        (derivedTitle.length > 0
-          ? derivedTitle.slice(0, 80).replace(/[\uD800-\uDBFF]$/, "")
-          : "Scheduled task");
+        firstLineTitle(input.title) ?? (derivedTitle.length > 0 ? derivedTitle : "Scheduled task");
       // Scope the idempotency key by provider session so two callers
       // reusing the same clientRequestId cannot collide on one task row.
       const commandId =
@@ -4134,7 +4166,7 @@ const make = Effect.gen(function* () {
           requireExisting: true,
           // Built from `existing`: a change made since it was read must not be overwritten.
           ...(existing.revision === undefined ? {} : { expectedRevision: existing.revision }),
-          title: input.title ?? existing.title,
+          title: firstLineTitle(input.title) ?? existing.title,
           ...(input.description === undefined ? {} : { description: input.description }),
           prompt: input.prompt ?? existing.prompt,
           ...(input.promptFile === undefined ? {} : { promptFile: input.promptFile }),
@@ -4575,6 +4607,11 @@ const make = Effect.gen(function* () {
           const limitedUntil = availability.accounts.get(provider.instanceId);
           const prepaidCredits = availability.credits.get(provider.instanceId);
           const prepaidCreditGrant = availability.grants.get(provider.instanceId);
+          const isFavorite = (model: ServerProviderModel) =>
+            (settings.favorites ?? []).some(
+              (favorite) =>
+                favorite.provider === provider.instanceId && favorite.model === model.slug,
+            );
           const { listed, omitted } = listCapabilityModels({
             provider,
             preferences: settings.providerModelPreferences?.[provider.instanceId],
@@ -4582,10 +4619,7 @@ const make = Effect.gen(function* () {
             isPinned: (model) =>
               model.isCustom ||
               (inherited?.instanceId === provider.instanceId && inherited.model === model.slug) ||
-              (settings.favorites ?? []).some(
-                (favorite) =>
-                  favorite.provider === provider.instanceId && favorite.model === model.slug,
-              ),
+              isFavorite(model),
           });
           return {
             providerInstanceId: provider.instanceId,
@@ -4603,6 +4637,7 @@ const make = Effect.gen(function* () {
                   ? {}
                   : { label: model.name }),
                 ...(options.length === 0 ? {} : { options: options.map(capabilityModelOption) }),
+                ...(isFavorite(model) ? { favorite: true as const } : {}),
               };
             }),
             ...(omitted === 0 ? {} : { omittedModels: omitted }),
@@ -4683,6 +4718,7 @@ const make = Effect.gen(function* () {
             'Invalid argument "target": must be an object or omitted, not null. Omit "target" to inherit the parent model or use Auto.',
           );
         }
+        const title = firstLineTitle(input.title);
         const review = yield* reviewRequest(input);
         yield* requireCapability(callerScope);
         const scope = yield* requireThreadScope(callerScope, "delegate_task");
@@ -5125,7 +5161,11 @@ const make = Effect.gen(function* () {
             .delegate(
               scope,
               { thread: parent.thread, runId: parentRun.id, nodeId: parentRootNodeId },
-              { ...input, target: { ...input.target, environmentId } },
+              {
+                ...input,
+                ...(title === undefined ? {} : { title }),
+                target: { ...input.target, environmentId },
+              },
               { key, commandId },
             )
             .pipe(Effect.map(({ taskId }) => taskId));
@@ -5630,7 +5670,7 @@ const make = Effect.gen(function* () {
                 parentRunId: parentRun.id,
                 parentNodeId,
                 task: taskPrompt(input) + serverNote,
-                ...(input.title === undefined ? {} : { title: input.title }),
+                ...(title === undefined ? {} : { title }),
                 modelSelection: target.modelSelection,
                 ...(crossProviderFailoverFrom === undefined ? {} : { crossProviderFailoverFrom }),
                 ...(input.routing !== undefined && target.modelSelection.quotaAwareAuto === true
@@ -5988,16 +6028,23 @@ const make = Effect.gen(function* () {
             ),
           );
         const stopped = yield* threadManagement
-          .getThreadRecords(childThreadId, ["runs"])
+          .getThreadRecords(childThreadId, ["runs", "messages"], { messageRoles: ["user"] })
           .pipe(Effect.mapError(threadManagementFailure));
+        const parentMessageIds = new Set(
+          stopped.messages
+            .filter((message) => message.senderThreadId === scope.thread.threadId)
+            .map((message) => message.id),
+        );
         for (const run of stopped.runs) {
           if (
             run.status !== "queued" ||
-            (run.delegatedTaskId !== input.taskId && run.id !== current.childRunId)
+            (run.delegatedTaskId !== input.taskId &&
+              run.id !== current.childRunId &&
+              !parentMessageIds.has(run.userMessageId))
           )
             continue;
           // Stop preserves the queue for Resume. Cancelling a task must also
-          // remove that task's queued turn, including a previously held one.
+          // remove its queued turns, including the parent's follow-ups and held ones.
           yield* threadManagement
             .dispatch({
               type: "queued-run.cancel",

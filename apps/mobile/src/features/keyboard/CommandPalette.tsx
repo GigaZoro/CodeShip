@@ -10,7 +10,6 @@ import {
   type ShownOrder,
 } from "@t3tools/client-runtime/state/thread-search";
 import { isShownUnderParent } from "@t3tools/client-runtime/state/threads";
-import { sortProjectGroupsManually } from "@t3tools/client-runtime/state/project-order";
 import { THREAD_JUMP_KEYBINDING_COMMANDS } from "@t3tools/contracts";
 import {
   foldSearchQuery,
@@ -84,6 +83,7 @@ import { useSelectWorkspaceTab } from "../layout/workspace/useSelectWorkspaceTab
 import { useSelectWorkspaceDetail } from "../layout/workspace/useSelectWorkspaceDetail";
 import { t } from "../../lib/i18n";
 import { planMobileCalmPreset } from "../../persistence/mobile-preferences";
+import { useProjectsInSidebarOrder } from "../home/projects-in-sidebar-order";
 
 const PALETTE_COMMANDS: ReadonlyArray<HardwareKeyboardCommand> = [
   "commandPalette",
@@ -249,6 +249,7 @@ export function CommandPalette(props: {
   const selectDetail = useSelectWorkspaceDetail();
   const runCommand = props.onCommand;
   const projects = useProjects();
+  const sidebarOrderedProjects = useProjectsInSidebarOrder(projects);
   const threads = useVisibleThreadShells();
   const delegatedUnderParent = useDelegatedUnderParent();
   const activeThreadRef = parseActiveThreadPath(props.pathname);
@@ -511,36 +512,31 @@ export function CommandPalette(props: {
         });
       }
     }
-    const openProjects = sortProjectGroupsManually(
-      projects.filter((project) => project.archivedAt == null),
-      (project) => [project],
-    );
-    const projectItems: CommandPaletteItem[] = [
-      ...openProjects.filter((project) => project.pinnedAt != null),
-      ...openProjects.filter((project) => project.pinnedAt == null),
-    ].map((project) => ({
-      key: `project:${scopedProjectKey(project.environmentId, project.id)}`,
-      kind: "project",
-      project,
-      title: project.title,
-      detail: t("New thread · {name}", {
-        name:
-          savedConnectionsById[project.environmentId]?.environmentLabel ?? project.environmentId,
-      }),
-      searchTerms: [project.workspaceRoot, "new thread", "project"],
-      run: () =>
-        selectDetail({
-          name: "Thread",
-          params: {
-            draft: {
-              requestId: uuidv4(),
-              environmentId: project.environmentId,
-              projectId: project.id,
-              title: project.title,
-            },
-          },
+    const projectItems: CommandPaletteItem[] = sidebarOrderedProjects
+      .filter((project) => project.archivedAt == null)
+      .map((project) => ({
+        key: `project:${scopedProjectKey(project.environmentId, project.id)}`,
+        kind: "project",
+        project,
+        title: project.title,
+        detail: t("New thread · {name}", {
+          name:
+            savedConnectionsById[project.environmentId]?.environmentLabel ?? project.environmentId,
         }),
-    }));
+        searchTerms: [project.workspaceRoot, "new thread", "project"],
+        run: () =>
+          selectDetail({
+            name: "Thread",
+            params: {
+              draft: {
+                requestId: uuidv4(),
+                environmentId: project.environmentId,
+                projectId: project.id,
+                title: project.title,
+              },
+            },
+          }),
+      }));
     const threadItems: CommandPaletteItem[] = threads
       .filter(
         (thread) =>
@@ -600,6 +596,7 @@ export function CommandPalette(props: {
     navigation,
     nextNeedsYou,
     projects,
+    sidebarOrderedProjects,
     runCommand,
     savedConnectionsById,
     selectDetail,

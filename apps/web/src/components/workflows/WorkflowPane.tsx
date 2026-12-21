@@ -36,11 +36,13 @@ export default function WorkflowPane({
   runId,
   state,
   onChange,
+  electron = false,
 }: {
   readonly environmentId: EnvironmentId;
   readonly runId: string | null;
   readonly state: WorkflowPaneState;
   readonly onChange: (next: WorkflowPaneState) => void;
+  readonly electron?: boolean;
 }) {
   const detail = useEnvironmentQuery(
     runId === null ? null : serverEnvironment.workflowRun({ environmentId, input: { runId } }),
@@ -83,11 +85,19 @@ export default function WorkflowPane({
 
   return (
     <div className="flex h-full min-h-0 flex-col">
-      <div className="flex h-(--workspace-topbar-height) shrink-0 items-center gap-1 border-b ps-2 pe-2">
+      <div
+        className={cn(
+          "flex h-(--workspace-topbar-height) shrink-0 items-center gap-1 border-b ps-2 pe-2",
+          electron && "drag-region wco:pr-(--workspace-native-controls-inset)",
+        )}
+      >
         <div
           role="tablist"
           aria-label={t("Open beside the run")}
-          className="flex min-w-0 flex-1 gap-0.5 overflow-x-auto"
+          className={cn(
+            "me-auto flex min-w-0 gap-0.5 overflow-x-auto",
+            electron && "[-webkit-app-region:no-drag]",
+          )}
         >
           {tabs.map((tab, index) => (
             <div

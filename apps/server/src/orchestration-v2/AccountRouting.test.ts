@@ -1,4 +1,5 @@
 // @effect-diagnostics nodeBuiltinImport:off
+import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as Effect from "effect/Effect";
 import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
@@ -5498,6 +5499,7 @@ describe("MCP sign-ins in the layer", () => {
     () =>
       Effect.gen(function* () {
         const dbLayer = ProjectionStore.layer.pipe(
+          Layer.provide(NodeCrypto.layerDigest),
           Layer.provideMerge(SqlitePersistence.layerMemory),
         );
         const routingLayer = AccountRouting.layer.pipe(
@@ -5636,6 +5638,7 @@ describe("MCP sign-ins in the layer", () => {
     () =>
       Effect.gen(function* () {
         const dbLayer = ProjectionStore.layer.pipe(
+          Layer.provide(NodeCrypto.layerDigest),
           Layer.provideMerge(SqlitePersistence.layerMemory),
         );
         const routingLayer = AccountRouting.layer.pipe(

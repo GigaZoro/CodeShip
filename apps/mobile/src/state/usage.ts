@@ -1,5 +1,6 @@
 import { useAtomValue } from "@effect/atom-react";
 import {
+  AuthProvidersManageScope,
   AuthDiagnosticsReadScope,
   type EnvironmentId,
   type UsageSummaryInput,
@@ -9,14 +10,17 @@ import {
   usageRefreshingEnvironmentIdsAtom,
   usageSummaryInput,
 } from "@t3tools/client-runtime/state/usage";
-import { usageAccessMessage } from "@t3tools/client-runtime/state/usage-access";
+import {
+  unansweredUsageAccessRequests,
+  usageAccessMessage,
+} from "@t3tools/client-runtime/state/usage-access";
 import { AsyncResult, Atom } from "effect/reactivity";
 import { useMemo, useState } from "react";
 
 import { appAtomRegistry } from "./atom-registry";
 import { environmentPresentations } from "./presentation";
 import { serverEnvironment } from "./server";
-import { environmentSession, readEnvironmentScope } from "./session";
+import { environmentSession, readEnvironmentScope, sessionHasScope } from "./session";
 import { msg, t, type Message } from "../lib/i18n";
 
 import {
@@ -45,6 +49,7 @@ const usageByWindowAtom = Atom.family((windowKey: string | null) =>
           isConnected: presentation.connection.phase === "connected",
           isPending: true,
           canReadDiagnostics: false,
+          accessRequests: [],
           error: null,
           summary: null,
           usageSettingsKey: "",
@@ -67,6 +72,7 @@ const usageByWindowAtom = Atom.family((windowKey: string | null) =>
           isConnected: presentation.connection.phase === "connected",
           ...access,
           modelFilter,
+          accessRequests: [],
           summary: null,
           usageSettingsKey,
         });
@@ -86,6 +92,11 @@ const usageByWindowAtom = Atom.family((windowKey: string | null) =>
         modelFilter,
         isConnected: presentation.connection.phase === "connected",
         canReadDiagnostics: true,
+        accessRequests: unansweredUsageAccessRequests({
+          canAnswer: sessionHasScope(sessionResult, AuthProvidersManageScope),
+          summary,
+          config: get(serverEnvironment.configValueAtom(environmentId)),
+        }),
         error: result._tag === "Failure" ? msg("This environment could not report usage.") : null,
         summary,
         usageSettingsKey,

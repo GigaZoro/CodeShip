@@ -103,6 +103,25 @@ const isReadOnly = (value: Json) =>
   (value.readOnly === true ||
     (Array.isArray(value.allOf) &&
       value.allOf.some((part) => Predicate.isObject(part) && part.readOnly === true)));
+const isObjectMap = (branch: Json): branch is JsonObject =>
+  Predicate.isObject(branch) &&
+  branch.type === "object" &&
+  (branch.properties === undefined ||
+    (Predicate.isObject(branch.properties) && Object.keys(branch.properties).length === 0));
+
+const isArrayOfObjects = (branch: Json) =>
+  Predicate.isObject(branch) &&
+  branch.type === "array" &&
+  Predicate.isObject(branch.items) &&
+  branch.items.type === "object";
+
+/** Cursor's CallDynamicTool strips or corrupts a nested array-or-object union. Advertise the object map. */
+const preferObjectMapOverItemArray = (branches: ReadonlyArray<Json>): JsonObject | undefined => {
+  if (branches.length !== 2) return undefined;
+  const objectMap = branches.find(isObjectMap);
+  const itemArray = branches.find(isArrayOfObjects);
+  return objectMap && itemArray ? objectMap : undefined;
+};
 
 const compact = (schema: Json, optional: boolean): Json => {
   if (Array.isArray(schema)) return schema.map((item) => compact(item, false));
@@ -127,7 +146,10 @@ const compact = (schema: Json, optional: boolean): Json => {
       .flatMap((branch) => (isBareAnyOf(branch) ? branch.anyOf : [branch]))
       .filter((branch) => !(optional && isNullSchema(branch)) && !isJsonStringSchema(branch));
     const { anyOf: _anyOf, ...rest } = result;
-    const only = branches.length === 1 ? branches[0] : mergeTaggedObjects(branches);
+    const only =
+      branches.length === 1
+        ? branches[0]
+        : (mergeTaggedObjects(branches) ?? preferObjectMapOverItemArray(branches));
     if (Predicate.isObject(only)) result = { ...only, ...rest };
     else if (
       branches.length &&
@@ -163,8 +185,8 @@ const compact = (schema: Json, optional: boolean): Json => {
 /**
  * The input schema T3 advertises: no `additionalProperties: true`, safe-integer bounds, nested
  * `anyOf`, JSON-string fallbacks, or `null` branches of optional properties. A tagged union of
- * objects becomes one object whose properties name the tags that require them; decoding still
- * applies each tag's own schema.
+ * objects becomes one object whose properties name the tags that require them, and an
+ * array-or-object map union advertises only the object map. Decoding still uses the full schema.
  */
 export const advertisedJsonSchema = (tool: Tool.Any) =>
   compact(Tool.getJsonSchema(tool), false) as ReturnType<typeof Tool.getJsonSchema>;

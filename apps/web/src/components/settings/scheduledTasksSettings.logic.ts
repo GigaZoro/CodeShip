@@ -83,9 +83,11 @@ export function scheduleLabel(
       ? t("Every {minutes} min", { minutes })
       : t("Every {seconds} sec", { seconds: Math.round(schedule.everyMs / 1000) });
   }
-  const weekdays = schedule.weekdays ?? [];
+  const weekdays = [...new Set(schedule.weekdays ?? [])]
+    .filter((day) => day >= 0 && day <= 6)
+    .toSorted((a, b) => a - b);
   const days =
-    weekdays.length === 0
+    weekdays.length === 0 || weekdays.length === 7
       ? t("Daily")
       : weekdays.length === 5 && weekdays.every((day) => day >= 1 && day <= 5)
         ? t("Weekdays")
@@ -583,7 +585,7 @@ export function unbindDraftFromThread(draft: DraftState): DraftState {
 
 export function changeDraftProject(draft: DraftState, projectId: string): DraftState {
   if (projectId === draft.projectId) return draft;
-  return { ...unbindDraftFromThread(draft), projectId };
+  return { ...unbindDraftFromThread(draft), projectId, baseRef: "", existingWorktreePath: "" };
 }
 
 /** Threads a task can move to. The current one is left out; the picker always shows it. */

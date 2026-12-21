@@ -1,12 +1,29 @@
+import { activateLanguage } from "@t3tools/shared/i18n";
 import { describe, expect, it } from "vite-plus/test";
 
-import { contextChipAccent, contextChipPresentation } from "./composerChipPresentation";
+import {
+  composerChipSizeSuffix,
+  contextChipAccent,
+  contextChipPresentation,
+} from "./composerChipPresentation";
 import {
   flattenThemeColor,
   getMobileThemeVariables,
   MOBILE_THEME_IDS,
   type MobileThemeVariables,
 } from "./mobileTheme";
+
+describe("composerChipSizeSuffix", () => {
+  it("shows a file chip's size in the app language", () => {
+    activateLanguage({
+      language: "uk",
+      catalog: { "{size} KB": "{size} КБ", "{size} MB": "{size} МБ" },
+      formattingLocale: "uk",
+    });
+    expect(composerChipSizeSuffix({ kind: "file", sizeBytes: 12 * 1024 })).toBe("12 КБ");
+    expect(composerChipSizeSuffix({ kind: "image", sizeBytes: 3 * 1024 * 1024 })).toBe("3.0 МБ");
+  });
+});
 
 const CHIP_ACCENTS = [
   ...new Set(

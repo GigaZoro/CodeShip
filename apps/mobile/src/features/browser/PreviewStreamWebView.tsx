@@ -259,6 +259,7 @@ function PreviewStreamDocumentView({
   const [control, setControl] = useState<PreviewStreamControl | null>(null);
   const dialogRef = useRef<PreviewStreamControl["dialog"]>(null);
   const [promptText, setPromptText] = useState("");
+  const [password, setPassword] = useState("");
   const [fileChooser, setFileChooser] = useState<PreviewStreamFileChooser | null>(null);
   const answerFileChooser = (pick: boolean) => {
     const chooser = fileChooser;
@@ -393,6 +394,7 @@ function PreviewStreamDocumentView({
                 const previousDialog = dialogRef.current;
                 dialogRef.current = message.dialog;
                 setPromptText((draft) => previewPromptText(previousDialog, message.dialog, draft));
+                setPassword((draft) => previewPromptText(previousDialog, message.dialog, draft));
                 onControl?.(message);
                 return;
               }
@@ -519,11 +521,44 @@ function PreviewStreamDocumentView({
                   onChangeText={setPromptText}
                 />
               ) : null}
+              {control.dialog.type === "auth" ? (
+                <>
+                  <TextInput
+                    accessibilityLabel={t("Username")}
+                    autoCapitalize="none"
+                    autoCorrect={false}
+                    className="min-h-[48px] rounded-lg border border-input-border bg-input px-3 py-2 text-foreground android:min-h-[50px]"
+                    placeholder={t("Username")}
+                    placeholderTextColorClassName="accent-placeholder"
+                    selectionColorClassName="accent-focus/32"
+                    value={promptText}
+                    onChangeText={setPromptText}
+                  />
+                  <TextInput
+                    accessibilityLabel={t("Password")}
+                    autoCapitalize="none"
+                    autoCorrect={false}
+                    secureTextEntry
+                    className="min-h-[48px] rounded-lg border border-input-border bg-input px-3 py-2 text-foreground android:min-h-[50px]"
+                    placeholder={t("Password")}
+                    placeholderTextColorClassName="accent-placeholder"
+                    selectionColorClassName="accent-focus/32"
+                    value={password}
+                    onChangeText={setPassword}
+                  />
+                </>
+              ) : null}
               <View className="flex-row justify-end gap-3">
                 <Button
                   label={t("Dismiss")}
                   tone="text"
-                  onPress={() => command({ type: "dialog", accept: false })}
+                  onPress={() =>
+                    command({
+                      type: "dialog",
+                      accept: false,
+                      authChallengeId: control.dialog?.authChallengeId,
+                    })
+                  }
                 />
                 <Button
                   label={t("Accept")}
@@ -533,6 +568,13 @@ function PreviewStreamDocumentView({
                       type: "dialog",
                       accept: true,
                       ...(control.dialog?.type === "prompt" ? { promptText } : {}),
+                      ...(control.dialog?.type === "auth"
+                        ? {
+                            authChallengeId: control.dialog.authChallengeId,
+                            username: promptText,
+                            password,
+                          }
+                        : {}),
                     })
                   }
                 />

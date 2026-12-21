@@ -15,7 +15,7 @@ import {
 } from "@t3tools/client-runtime/operations";
 import { splitsSurrogatePair } from "@t3tools/shared/assistantCitations";
 
-import { t } from "./i18n";
+import { t, tn } from "./i18n";
 import type { UploadedMobileAttachment } from "./attachmentUpload";
 
 export interface ProjectThreadStartTurnSpec {
@@ -98,4 +98,15 @@ export function deriveThreadTitleFromPrompt(value: string): string {
   if (title.length <= 72) return title;
   const end = splitsSurrogatePair(title, 69) ? 68 : 69;
   return `${title.slice(0, end).trimEnd()}...`;
+}
+
+/** Titles a new task the server has not created yet; one with only attachments shows their count. */
+export function deriveUnsentThreadTitle(input: {
+  readonly text: string;
+  readonly attachments: ReadonlyArray<unknown>;
+}): string {
+  if (input.text.trim().length > 0 || input.attachments.length === 0) {
+    return deriveThreadTitleFromPrompt(input.text);
+  }
+  return tn(input.attachments.length, "{count} attachment", "{count} attachments");
 }

@@ -159,6 +159,37 @@ describe("searchSettings", () => {
     }
   });
 
+  it("ranks a setting by its displayed title in the active language", () => {
+    const items: ReadonlyArray<SettingsSearchItem> = [
+      {
+        id: "dictation",
+        title: msg("Dictation"),
+        to: "/settings/general",
+        searchTerms: ["language"],
+      },
+      {
+        id: "speech-language",
+        title: msg("Speech language"),
+        to: "/settings/general",
+        searchTerms: ["dictation"],
+      },
+      { id: "language", title: msg("Language"), to: "/settings/general" },
+    ];
+    const ids = (query: string) => searchSettings(query, items).map((item) => item.id);
+    activateLanguage({
+      language: "uk",
+      catalog: { "Speech language": "Diktiersprache", Language: "Sprache" },
+      formattingLocale: undefined,
+    });
+    try {
+      // Search terms stay English, so only the translated titles match the German query.
+      expect(ids("Sprache")).toEqual(["language", "speech-language"]);
+      expect(ids("Language")).toEqual(["language", "speech-language", "dictation"]);
+    } finally {
+      activateLanguage({ language: "en", catalog: {}, formattingLocale: undefined });
+    }
+  });
+
   it("shows the Secrets page in nav and search only when an environment enables secret providers", () => {
     const availability = {
       hasCloudPublicConfig: false,
@@ -211,6 +242,13 @@ describe("searchSettings", () => {
       localeLowerCase.mockRestore();
     }
     expect(searchSettings("xyzzy")).toEqual([]);
+    const contextualItems: ReadonlyArray<SettingsSearchItem> = [
+      { id: "source", title: msg("Example"), to: "/settings/source-control" },
+      { id: "access", title: msg("Example"), to: "/settings/connections" },
+    ];
+    for (const query of ["ci", "md", "min", "io", "eyik"]) {
+      expect(searchSettings(query, contextualItems), query).toEqual([]);
+    }
   });
 
   it("matches query words across fields and ranks the strongest result first", () => {
@@ -332,6 +370,8 @@ describe("searchSettings", () => {
     for (const [title, id] of [
       ["Automatic worktree cleanup", "storage-worktrees"],
       ["Delete settled worktrees", "storage-worktrees"],
+      ["Delete worktrees with deleted threads", "storage-worktrees"],
+      ["Delete merged worktrees", "storage-worktrees"],
       ["Delete old browser artifacts", "storage-artifacts"],
       ["Delete old rotated logs", "storage-artifacts"],
       ["Custom search URL", "browser-search-engine"],
@@ -345,8 +385,24 @@ describe("searchSettings", () => {
       ["Commit and pull request writing", "source-control-writing-style"],
       ["Commit and pull request writing model", "source-control-writer-model"],
       ["Delegated tasks", "delegated-task-models"],
+      ["ChatGPT account", "providers"],
+      ["Live Processes", "diagnostics"],
+      ["Most Common Failures", "diagnostics"],
+      ["Top Span Names", "diagnostics"],
+      ["Slowest Spans", "diagnostics"],
+      ["Third-party notices", "open-source-licenses"],
+      ["Your dictionary", "speech-dictionary"],
     ] as const) {
       expect(searchSettings(title)[0]?.id, title).toBe(id);
+    }
+  });
+
+  it("finds the project page for its Pin switch", () => {
+    for (const query of ["pin", "pin project", "pinned projects"]) {
+      expect(
+        searchSettings(query).map((item) => item.id),
+        query,
+      ).toContain("project-overview");
     }
   });
 

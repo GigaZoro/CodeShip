@@ -44,8 +44,9 @@ const managedCodexLaunchArgs = (
     // Codex persists this provider ID in rollouts and needs it unchanged to resume.
     `model_providers.openai_token_sharing={name="OpenAI Token Sharing",base_url="https://api.openai.com/v1",wire_api="responses",requires_openai_auth=false,supports_websockets=false,auth={command=${JSON.stringify(command)},args=${JSON.stringify(args)},timeout_ms=${COMMAND_TIMEOUT_MS},refresh_interval_ms=${MANAGED_TOKEN_REFRESH_INTERVAL_MS}}}`,
     `model_catalog_json=${JSON.stringify(catalogPath)}`,
-    "agents.enabled=false",
     "features.multi_agent_v2=false",
+    // Catalog models declaring multi_agent_version still get agent tools without this.
+    "agents.enabled=false",
   ]
     .map((value) => `-c ${JSON.stringify(value)}`)
     .join(" ");

@@ -26,6 +26,7 @@ import * as Context from "effect/Context";
 import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
+import * as Fiber from "effect/Fiber";
 import * as FiberSet from "effect/FiberSet";
 import * as FileSystem from "effect/FileSystem";
 import * as Option from "effect/Option";
@@ -56,6 +57,7 @@ import {
 } from "../sourceControl/threadPullRequests.ts";
 import { makeNoPullRequestRechecks } from "./noPullRequestRechecks.ts";
 import * as Orchestrator from "./Orchestrator.ts";
+import * as PendingSettleScripts from "./PendingSettleScripts.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
 import { QUIET_AFTER_MS, QUIET_SYNC_INTERVAL_MS } from "./PullRequestSyncReactor.ts";
 import {
@@ -126,6 +128,8 @@ type UnmergedWorkAction =
   | "keep-thread-active"
   // A delegated task's work lands as its delegator decides: no pull request lookup or action.
   | "keep-for-delegator";
+
+const SETTLE_SCRIPT_SLOT_TIMEOUT = "5 minutes";
 
 function toMillis(value: DateTime.Utc | null | undefined): number | null {
   return value == null ? null : DateTime.toEpochMillis(value);
@@ -1731,18 +1735,23 @@ export const make = Effect.gen(function* () {
       return sweepThread(threadId).pipe(FiberSet.run(threadSweeps), Effect.asVoid);
     });
 
+  // Settle scripts run one at a time: a script may clean up across the repository, and a burst of
+  // settlements (a restart sweep, a bulk settle) would otherwise start one shell per thread at once.
+  const settleScriptRuns = yield* FiberSet.make<void>();
+  const settleScriptSlot = yield* Semaphore.make(1);
+  const pendingSettleScripts = yield* PendingSettleScripts.PendingSettleScripts;
+
   // Skip settle scripts in shared checkouts where other threads may still work.
-  const cleanUpSettledThread = Effect.fn("ThreadSettlementServiceV2.cleanUpSettledThread")(
+  const runSettleScript = Effect.fn("ThreadSettlementServiceV2.runSettleScript")(
     function* (threadId: ThreadId) {
-      const settled = yield* projections.getThread(threadId);
-      if (settled.deletedAt !== null || settled.settledOverride !== "settled") return;
-      // Parked work stays as it is: closing a terminal could end a command typed after parking last
-      // inspected it, and a settle script may tear down what the work still needs.
-      if (settled.settledReason === "parked") return;
-      yield* terminals.closeOnSettle({ threadId });
-      const worktreePath = settled.worktreePath;
+      // Read the thread once the slot is held: it may have re-engaged, moved or gone while queued.
+      const queued = yield* projections.getThread(threadId);
+      if (queued.deletedAt !== null || queued.settledOverride !== "settled") return;
+      // A settle script may tear down what parked work still needs.
+      if (queued.settledReason === "parked") return;
+      const worktreePath = queued.worktreePath;
       if (worktreePath === null) return;
-      const parentThreadId = settled.lineage.parentThreadId;
+      const parentThreadId = queued.lineage.parentThreadId;
       const parentWorktreePath =
         parentThreadId === null
           ? null
@@ -1750,10 +1759,10 @@ export const make = Effect.gen(function* () {
               Effect.map((parent) => parent.worktreePath),
               Effect.catchTags({ ProjectionStoreThreadNotFoundError: () => Effect.succeed(null) }),
             );
-      if (sharesParentWorktree({ ...settled, parentWorktreePath })) return;
+      if (sharesParentWorktree({ ...queued, parentWorktreePath })) return;
       if (!(yield* fileSystem.exists(worktreePath))) {
         // A settle script that tears something down would otherwise be skipped with no trace.
-        const project = Option.getOrUndefined(yield* projectStore.getShell(settled.projectId));
+        const project = Option.getOrUndefined(yield* projectStore.getShell(queued.projectId));
         if (
           project !== undefined &&
           settleProjectScript(resolveProjectScripts(yield* settingsService.getSettings, project))
@@ -1767,9 +1776,10 @@ export const make = Effect.gen(function* () {
       }
       // The settle action would run under a chat still working there; the last one to settle runs it.
       if (yield* projections.hasOtherLiveWorktreeOwner({ threadId, worktreePath })) return;
-      // Recheck after closing and worktree I/O; only live, settled threads may run scripts.
+      // Recheck after worktree I/O; only live, settled threads may run scripts.
       const thread = yield* projections.getThread(threadId);
       if (thread.deletedAt !== null || thread.settledOverride !== "settled") return;
+      if (thread.worktreePath !== worktreePath) return;
       const settledAtMs = toMillis(thread.settledAt);
       if (settledAtMs === null || settleActionRunAt.get(threadId) === settledAtMs) return;
       const run = yield* projectScripts.runForThread({
@@ -1781,8 +1791,46 @@ export const make = Effect.gen(function* () {
       });
       settleActionRunAt.set(threadId, settledAtMs);
       if (run.status === "started" && run.completion) {
-        yield* run.completion.pipe(Effect.forkDetach);
+        // Interrupting the completion closes the script's terminal, so only the wait is bounded:
+        // a script that never finishes keeps running but stops holding back later settlements.
+        const completion = yield* run.completion.pipe(Effect.forkDetach);
+        const finished = yield* Fiber.await(completion).pipe(
+          Effect.timeoutOption(SETTLE_SCRIPT_SLOT_TIMEOUT),
+        );
+        if (Option.isNone(finished)) {
+          yield* Effect.logWarning("settle script still running; starting the next one", {
+            threadId,
+            worktreePath,
+            terminalId: run.terminalId,
+          });
+        }
       }
+    },
+    (effect, threadId) =>
+      effect.pipe(
+        settleScriptSlot.withPermits(1),
+        pendingSettleScripts.track(threadId),
+        Effect.catchCauseIf(
+          (cause) => !Cause.hasInterruptsOnly(cause),
+          (cause) =>
+            Effect.logWarning("running a settle script failed", {
+              threadId,
+              cause: Cause.pretty(cause),
+            }),
+        ),
+      ),
+  );
+
+  const cleanUpSettledThread = Effect.fn("ThreadSettlementServiceV2.cleanUpSettledThread")(
+    function* (threadId: ThreadId) {
+      const settled = yield* projections.getThread(threadId);
+      if (settled.deletedAt !== null || settled.settledOverride !== "settled") return;
+      // Parked work stays as it is: closing a terminal could end a command typed after parking last
+      // inspected it, and a settle script may tear down what the work still needs.
+      if (settled.settledReason === "parked") return;
+      yield* terminals.closeOnSettle({ threadId });
+      if (settled.worktreePath === null) return;
+      yield* runSettleScript(threadId).pipe(FiberSet.run(settleScriptRuns));
     },
     (effect, threadId) =>
       effect.pipe(

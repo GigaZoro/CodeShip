@@ -1,6 +1,7 @@
 import { ProviderDriverKind } from "@t3tools/contracts/providerInstance";
 import { ProviderSetupError } from "@t3tools/contracts/providerSetup";
 import { ProviderSkillError } from "@t3tools/contracts/providerSkills";
+import type { ServerProviderUsageLimits } from "@t3tools/contracts/providerUsageLimits";
 import { ClaudeSettings } from "@t3tools/contracts/settings";
 import * as Cache from "effect/Cache";
 import type * as Cause from "effect/Cause";
@@ -158,6 +159,7 @@ export const ClaudeDriver: ProviderDriver<ClaudeSettings, ClaudeDriverEnv, Path.
     accentColor,
     environment,
     enabled,
+    usageAccess = Effect.succeed(false),
     config,
   }) {
     const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
@@ -182,7 +184,11 @@ export const ClaudeDriver: ProviderDriver<ClaudeSettings, ClaudeDriverEnv, Path.
       environment,
       yield* HostProcess.Environment,
     );
-    const processEnv = yield* mergeClaudeProcessEnvironment(config, environment, instanceEnv);
+    const processEnv = yield* mergeClaudeProcessEnvironment(
+      { ...config, enabled },
+      environment,
+      instanceEnv,
+    );
     const fallbackContinuationIdentity = defaultProviderContinuationIdentity({
       driverKind: DRIVER_KIND,
       instanceId,
@@ -327,6 +333,13 @@ export const ClaudeDriver: ProviderDriver<ClaudeSettings, ClaudeDriverEnv, Path.
       }).pipe(
         Effect.provideService(FileSystem.FileSystem, fileSystem),
         Effect.provideService(Path.Path, path),
+      );
+    // Limit resets need Claude's sign-in, which T3 reads only with usage access.
+    const currentLimitResets = (usageLimits: ServerProviderUsageLimits) =>
+      usageAccess.pipe(
+        Effect.flatMap((allowed) =>
+          allowed ? limitResets.current(usageLimits) : Effect.succeed({}),
+        ),
       );
     const { CLAUDE_CODE_OAUTH_TOKEN: _existingToken, ...regularLoginEnvironment } = processEnv;
     const readLoginExpiry = readClaudeLoginExpiry({
@@ -523,7 +536,7 @@ export const ClaudeDriver: ProviderDriver<ClaudeSettings, ClaudeDriverEnv, Path.
                 Effect.andThen(snapshot.getSnapshot),
                 Effect.flatMap(({ usageLimits }) =>
                   usageLimits && !usageLimits.unavailable
-                    ? limitResets.current(usageLimits)
+                    ? currentLimitResets(usageLimits)
                     : Effect.void,
                 ),
                 Effect.asVoid,
@@ -563,13 +576,17 @@ export const ClaudeDriver: ProviderDriver<ClaudeSettings, ClaudeDriverEnv, Path.
       Effect.suspend(() => snapshot.getSnapshot),
     );
 
+    // The account comes from Claude's sign-in file, which T3 reads only with usage access.
+    const readIdentity = usageAccess.pipe(
+      Effect.flatMap((allowed) =>
+        allowed
+          ? ClaudeResetCredits.readClaudeAccountIdentity(accountConfigPath, claudeEnvironment)
+          : Effect.succeed<ClaudeResetCredits.ClaudeAccountIdentity>({}),
+      ),
+    );
     // Per-instance capabilities cache: keyed on binary + resolved HOME so
     // account-specific probes never share auth metadata across instances.
     // A transient miss may reuse the last account once, but its usage windows keep their age.
-    const readIdentity = ClaudeResetCredits.readClaudeAccountIdentity(
-      accountConfigPath,
-      claudeEnvironment,
-    );
     const lastGoodCapabilities = yield* Ref.make<ClaudeCapabilitiesProbe | undefined>(undefined);
     const capabilitiesProbeCache = yield* Cache.makeWith(
       () =>
@@ -628,7 +645,11 @@ export const ClaudeDriver: ProviderDriver<ClaudeSettings, ClaudeDriverEnv, Path.
       stateDir,
       processEnv,
     );
-    const resolveCapabilities = Cache.get(capabilitiesProbeCache, capabilitiesCacheKey).pipe(
+    // A probe holds the account only if access was allowed, so a changed answer probes again.
+    const resolveCapabilities = usageAccess.pipe(
+      Effect.flatMap((allowed) =>
+        Cache.get(capabilitiesProbeCache, `${capabilitiesCacheKey}\0${allowed}`),
+      ),
       Effect.map((result) => result.capabilities),
     );
 
@@ -645,7 +666,7 @@ export const ClaudeDriver: ProviderDriver<ClaudeSettings, ClaudeDriverEnv, Path.
                 stateDir,
                 catalog,
                 scopedLimitNames,
-                limitResets.current,
+                currentLimitResets,
                 readLoginExpiry,
                 lastKnownVersion,
               ),

@@ -429,7 +429,16 @@ another team at any time to add it; uncheck every team to unbind the project. Ea
 issues appear in the Linear group of the issue list, sorted with the rest by last update, and
 each can be loaded further on its own. Agents file new issues in the first team picked unless you name another bound team. To
 connect another Linear workspace or user, add another account in the same place; each project
-reads its teams through the account you picked them under.
+reads its teams through the account you picked them under. An issue linked by its full URL needs no
+team: any thread, **No project** threads included, can open and change an issue from a connected
+workspace, as far as your Linear account allows.
+
+To list Jira Cloud issues, connect your site (`yourteam.atlassian.net`), account email, and an
+[API token](https://id.atlassian.com/manage-profile/security/api-tokens) in the same place, then
+pick the Jira projects for that project; you can add several Jira sites and accounts. Issues move
+along their workflow's transitions. Reactions and linked pull requests are not available, and new
+issues are filed as a Task. On a Jira Service Management issue, a comment is an **Internal note**
+the customer never sees unless you switch it to **Reply to customer** before sending.
 
 Select an issue to open it beside the list: description, comments, state changes, linked pull
 requests, labels, assignees, and reactions. Linked pull requests open in the same panel. You can

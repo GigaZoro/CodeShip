@@ -6,6 +6,9 @@ const ENGLISH = {
   "archive-path-too-long": "An archive path is too long to preview.",
   "archive-expanded-too-large":
     "The expanded archive exceeds the preview size or compression ratio limit.",
+  "password-required": "This file requires a password.",
+  "password-incorrect": "Incorrect password. Try again.",
+  "encryption-unsupported": "This file uses encryption that the preview cannot open.",
   "zip-unreadable": "This is not a readable ZIP archive.",
   "zip64-unsupported": "Unsupported ZIP64 directory.",
   "zip64-damaged": "This ZIP64 directory is too large or damaged.",

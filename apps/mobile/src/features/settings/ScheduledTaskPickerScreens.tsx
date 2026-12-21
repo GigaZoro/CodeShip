@@ -3,7 +3,7 @@ import { LegendList } from "@legendapp/list/react-native";
 import { t } from "../../lib/i18n";
 import { useNavigation } from "@react-navigation/native";
 import { scheduledTaskWorktreeBaseRef } from "@t3tools/client-runtime/scheduled-task-worktree";
-import { isListedThreadLineage } from "@t3tools/contracts";
+import { isListedThreadLineage, trimAsciiWhitespace } from "@t3tools/contracts";
 import * as Haptics from "expo-haptics";
 import { useMemo, useState } from "react";
 import { Platform } from "react-native";
@@ -164,7 +164,7 @@ export function ScheduledTaskBranchPickerRouteScreen() {
       project={project}
       branches={visibleBranches}
       selectedBranchName={
-        editor.draft.baseRef.trim() || debouncedQuery.trim() || branches.data === null
+        trimAsciiWhitespace(editor.draft.baseRef) || debouncedQuery.trim() || branches.data === null
           ? editor.draft.baseRef
           : scheduledTaskWorktreeBaseRef("", branches.refs)
       }

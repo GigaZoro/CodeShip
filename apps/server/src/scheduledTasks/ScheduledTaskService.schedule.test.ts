@@ -61,7 +61,7 @@ import { UpdateDrain } from "../cloud/updateDrain.ts";
 
 const decodeUpsertInput = Schema.decodeUnknownEffect(ScheduledTaskUpsertInput);
 
-it.effect("rejects a stale form save after deletion while preserving explicit-id creates", () =>
+it.effect("rejects a stale form save after deletion while preserving creation source", () =>
   Effect.gen(function* () {
     const layerDependencies = Layer.mergeAll(
       NodeCrypto.layer,
@@ -91,6 +91,8 @@ it.effect("rejects a stale form save after deletion while preserving explicit-id
         modelSelection: { instanceId: "codex", model: "gpt-5.4" },
         runtimeMode: "full-access",
         interactionMode: "default",
+        createdBy: "agent",
+        creationSource: "mcp",
       });
       const created = yield* service.upsert(input, ScheduledTaskService.CHANGED_IN_APP);
       const edit = yield* decodeUpsertInput({
@@ -98,10 +100,14 @@ it.effect("rejects a stale form save after deletion while preserving explicit-id
         requireExisting: true,
         expectedRevision: created.task.revision,
         title: "Edited",
+        createdBy: undefined,
+        creationSource: "web",
       });
-      expect((yield* service.upsert(edit, ScheduledTaskService.CHANGED_IN_APP)).task.title).toBe(
-        "Edited",
-      );
+      const edited = yield* service.upsert(edit, ScheduledTaskService.CHANGED_IN_APP);
+      expect(edited.task.title).toBe("Edited");
+      expect(edited.task.createdBy).toBe("agent");
+      expect(edited.task.creationSource).toBe("mcp");
+      expect((yield* service.list()).tasks[0]?.creationSource).toBe("mcp");
       yield* service.delete({ id: created.task.id });
 
       const failure = yield* service
@@ -3169,7 +3175,7 @@ it.effect(
       const admissionDeps = Layer.mergeAll(
         Layer.succeed(HostProcess.Platform, "linux" as NodeJS.Platform),
         MemoryAdmission.layerTest(),
-        Layer.succeed(HostResources.HostResources, {
+        Layer.mock(HostResources.HostResources)({
           read: Effect.succeed({
             sampledAt: 1_000,
             cpuUtilization: 0.1,
@@ -3706,7 +3712,7 @@ it.effect.each([
         discover: () => Effect.succeedNone,
       });
 
-      const projectionLayer = ProjectionStore.layer;
+      const projectionLayer = ProjectionStore.layer.pipe(Layer.provide(NodeCrypto.layerDigest));
       const accountRoutingLayer = AccountRouting.layer.pipe(
         Layer.provide(Layer.mergeAll(settingsLayer, registryLayer, projectionLayer, mcpLayer)),
       );

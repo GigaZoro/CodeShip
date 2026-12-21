@@ -1,7 +1,7 @@
 import type { EnvironmentSpeechModel, SpeechBenchmarkTier } from "@t3tools/contracts";
 
 import { t, tx } from "~/i18n";
-import { languageLabel } from "./SpeechLanguageSelect";
+import { compareLanguageLabels, languageLabel } from "./SpeechLanguageSelect";
 
 const commonLanguages = [
   "en",
@@ -34,13 +34,17 @@ const commonLanguages = [
   "yo",
 ];
 
-export function orderSpeechLanguages(languages: readonly string[], preferred: readonly string[]) {
+export function orderSpeechLanguages(
+  languages: readonly string[],
+  preferred: readonly string[],
+  locale?: string,
+) {
   const order = [...new Set([...preferred, ...commonLanguages])];
   const rank = new Map(order.map((code, index) => [code, index]));
   return languages.toSorted(
     (left, right) =>
       (rank.get(left) ?? order.length) - (rank.get(right) ?? order.length) ||
-      languageLabel(left).localeCompare(languageLabel(right)),
+      compareLanguageLabels(left, right, locale),
   );
 }
 

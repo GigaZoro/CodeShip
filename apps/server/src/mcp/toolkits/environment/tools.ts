@@ -6,6 +6,7 @@ import {
 import { ExecutionEnvironmentDescriptor } from "@t3tools/contracts/environment";
 import { OrchestratorMcpFailure } from "@t3tools/contracts/orchestratorMcp";
 import { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts/providerInstance";
+import { HostPressureLevel } from "@t3tools/contracts/resourceTelemetry";
 import { SERVER_UPDATE_RECEIPTS_MAX, ServerUpdateReceipt } from "@t3tools/contracts/serverUpdate";
 import {
   BackgroundActivityProfile,
@@ -19,6 +20,7 @@ import * as Schema from "effect/Schema";
 import { Tool, Toolkit } from "effect/ai";
 import * as UpdateReceipts from "../../../cloud/updateReceipts.ts";
 import * as ServerEnvironment from "../../../environment/ServerEnvironment.ts";
+import * as HostResources from "../../../resourceTelemetry/HostResources.ts";
 import * as ThreadCommandExecutor from "../../../orchestration-v2/ThreadCommandExecutor.ts";
 import * as ThreadManagementService from "../../../orchestration-v2/ThreadManagementService.ts";
 import * as Settings from "../../../serverSettings.ts";
@@ -71,12 +73,29 @@ const shared = {
     SharedSettings.SharedSettings,
     ProviderRegistry.ProviderRegistry,
     ThreadCommandExecutor.ThreadCommandExecutor,
+    HostResources.HostResources,
   ],
 };
+const Machine = Schema.Struct({
+  pressure: Schema.Struct({
+    memory: HostPressureLevel,
+    cpu: HostPressureLevel,
+    io: HostPressureLevel,
+    disk: HostPressureLevel,
+  }).annotate({
+    description:
+      "Whether work here is stalling, by cause. `none` is fine even when busy; `elevated` slows agents; `severe` stalls or fails them.",
+  }),
+  cpuCount: Schema.Number,
+  cpuUsedPercent: Schema.NullOr(Schema.Number),
+  memoryAvailableGb: Schema.Number,
+  memoryTotalGb: Schema.Number,
+  diskFreeGb: Schema.NullOr(Schema.Number),
+});
 const EnvironmentReadTool = Tool.make("t3_environment_read", {
   ...shared,
   description:
-    "Read this server's identity, preferences, model defaults, and the config fields each provider account shares (providerAccounts). Providers and models: `orchestrator_capabilities`.",
+    "Read this server's identity, preferences, model defaults, current machine load, and the config fields each provider account shares (providerAccounts). To pick the least loaded machine, read each linked environment and compare `machine`. Providers and models: `orchestrator_capabilities`.",
   parameters: Schema.Struct({ environmentId: OrchestratorMcpEnvironmentTarget }),
   success: Schema.Struct({
     environmentId: ExecutionEnvironmentDescriptor.fields.environmentId,
@@ -85,6 +104,8 @@ const EnvironmentReadTool = Tool.make("t3_environment_read", {
     platform: ExecutionEnvironmentDescriptor.fields.platform,
     preferences: Schema.Struct(PreferenceFields),
     providerAccounts: ProviderAccounts,
+    /** Absent from older servers. */
+    machine: Schema.optionalKey(Machine),
   }),
 })
   .annotate(Tool.Readonly, true)

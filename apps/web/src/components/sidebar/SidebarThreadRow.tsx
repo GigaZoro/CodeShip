@@ -53,10 +53,7 @@ import {
   resolveThreadActivityTimestamp,
 } from "@t3tools/client-runtime/state/thread-sort";
 import { type EnvironmentThreadSearchMatch } from "@t3tools/client-runtime/state/thread-search";
-import {
-  formatWorkingDurationLabel,
-  resolveThreadProviderStack,
-} from "@t3tools/client-runtime/state/models";
+import { formatWorkingDurationLabel } from "@t3tools/client-runtime/state/models";
 import { scopeThreadRef, scopedThreadKey } from "@t3tools/client-runtime/environment";
 import { toServerClock } from "@t3tools/client-runtime/clock";
 import {
@@ -191,6 +188,10 @@ import { InlineButton } from "../ui/button";
 import { Kbd } from "../ui/kbd";
 import { Menu, MenuItem, MenuItemDetail, MenuPopup, MenuSeparator, MenuTrigger } from "../ui/menu";
 import { SharedTooltipTrigger } from "../ui/shared-tooltip";
+import {
+  SidebarThreadHostPressureIcon,
+  SidebarThreadHostPressureLine,
+} from "./SidebarThreadHostPressure";
 import { MiddleTruncate } from "../ui/middle-truncate";
 import { ActivityShimmerOverlay } from "../chat/TimelineRowParts";
 import { observeVisibleAnimation } from "~/lib/visibleAnimation";
@@ -291,50 +292,33 @@ function terminalProcessLabel(count: number): string {
   return tn(count, "{count} terminal process running", "{count} terminal processes running");
 }
 
-function SidebarProviderStack(props: {
+function currentProviderInstanceId(thread: SidebarThreadSummary): string {
+  return thread.runtime?.providerInstanceId ?? thread.modelSelection.instanceId;
+}
+
+function SidebarProviderIcon(props: {
   thread: SidebarThreadSummary;
   providerEntryByInstanceId: ReadonlyMap<string, SidebarProviderEntry>;
 }) {
-  const stack = resolveThreadProviderStack(props.thread);
-  const currentInstanceId = stack[stack.length - 1]!;
-  const currentEntry = props.providerEntryByInstanceId.get(currentInstanceId) ?? null;
+  const currentEntry =
+    props.providerEntryByInstanceId.get(currentProviderInstanceId(props.thread)) ?? null;
   if (currentEntry === null) return null;
   const showInstanceBadge = shouldShowInstanceBadge(
     currentEntry,
     props.providerEntryByInstanceId.values(),
   );
-  const current = (
-    <ProviderInstanceIcon
-      driverKind={currentEntry.driverKind}
-      displayName={currentEntry.displayName}
-      accentColor={currentEntry.accentColor}
-      acpRegistryAgentId={currentEntry.acpRegistryAgentId}
-      acpRegistryIconUrl={currentEntry.acpRegistryIconUrl}
-      showBadge={showInstanceBadge}
-      size="compact"
-      iconClassName="opacity-60"
-    />
-  );
-  if (stack.length === 1) {
-    return <span className="inline-flex shrink-0 items-center">{current}</span>;
-  }
   return (
-    <span className="inline-flex shrink-0 items-center gap-1.5">
-      {stack.slice(0, -1).map((instanceId) => {
-        const entry = props.providerEntryByInstanceId.get(instanceId);
-        if (entry === undefined) return null;
-        return (
-          <ProviderInstanceIcon
-            key={instanceId}
-            driverKind={entry.driverKind}
-            displayName={entry.displayName}
-            acpRegistryAgentId={entry.acpRegistryAgentId}
-            acpRegistryIconUrl={entry.acpRegistryIconUrl}
-            iconClassName="size-3 opacity-35 grayscale"
-          />
-        );
-      })}
-      <span className="relative z-10 inline-flex items-center">{current}</span>
+    <span className="inline-flex shrink-0 items-center">
+      <ProviderInstanceIcon
+        driverKind={currentEntry.driverKind}
+        displayName={currentEntry.displayName}
+        accentColor={currentEntry.accentColor}
+        acpRegistryAgentId={currentEntry.acpRegistryAgentId}
+        acpRegistryIconUrl={currentEntry.acpRegistryIconUrl}
+        showBadge={showInstanceBadge}
+        size="compact"
+        iconClassName="opacity-60"
+      />
     </span>
   );
 }
@@ -758,6 +742,7 @@ function SidebarThreadTooltip({
             <MiddleTruncate value={formatWorktreePathForDisplay(worktreePath)} className="flex" />
           </div>
         ) : null}
+        <SidebarThreadHostPressureLine environmentId={thread.environmentId} threadId={thread.id} />
         {branchMismatch ? (
           <div className="flex min-w-0 items-start gap-2 text-warning">
             <CircleAlertIcon aria-hidden className="mt-0.5 size-3 shrink-0 stroke-current" />
@@ -1300,9 +1285,7 @@ const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThreadRowP
     props.scratchMachineLabel ??
     "";
   const hasMachineBadge = (isRemote || showsScratchMachine) && machineBadgeLabel.length > 0;
-  const providerStack = resolveThreadProviderStack(thread);
-  const hasProvider =
-    props.providerEntryByInstanceId.get(providerStack[providerStack.length - 1]!) !== undefined;
+  const hasProvider = props.providerEntryByInstanceId.has(currentProviderInstanceId(thread));
   const hasProject =
     variant === "card"
       ? props.project !== null || props.projectDisplayName !== null
@@ -1860,6 +1843,10 @@ const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThreadRowP
     )
   ) : null;
 
+  const hostPressureIcon = (
+    <SidebarThreadHostPressureIcon environmentId={thread.environmentId} threadId={thread.id} />
+  );
+
   const canPinOnHover =
     !props.isPinned &&
     props.pinningSupported &&
@@ -2076,7 +2063,7 @@ const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThreadRowP
             aria-hidden
             className="inline-flex shrink-0 items-center"
           >
-            <SidebarProviderStack
+            <SidebarProviderIcon
               thread={thread}
               providerEntryByInstanceId={props.providerEntryByInstanceId}
             />
@@ -2168,6 +2155,7 @@ const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThreadRowP
             {renderedMarkerKind !== null && renderedMarkerKind !== "project"
               ? renderPrimaryMarker(renderedMarkerKind, "inline")
               : null}
+            {hostPressureIcon}
             {variant === "line" && pinIndicator !== null ? (
               // One-line pinned rows sit under the Pinned header, so the pin shows as Unpin on hover.
               <span className="inline-flex shrink-0 items-center opacity-0 transition-opacity focus-within:opacity-100 group-any-hover/sidebar-row:opacity-100 group-focus-visible/sidebar-row:opacity-100 motion-reduce:transition-none">
@@ -2398,6 +2386,7 @@ const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThreadRowP
         >
           <div className="flex h-5 min-w-0 items-center gap-1.5">
             {childDisclosure}
+            {hostPressureIcon}
             {renderedMarkerKind !== null ? (
               <span className="flex min-w-0 flex-1 items-center">
                 {renderPrimaryMarker(renderedMarkerKind, "card")}
@@ -2791,7 +2780,7 @@ export const SidebarSearchResultRow = memo(function SidebarSearchResultRow(props
             data-row-marker="provider"
             className="inline-flex shrink-0 items-center"
           >
-            <SidebarProviderStack
+            <SidebarProviderIcon
               thread={thread}
               providerEntryByInstanceId={props.providerEntryByInstanceId}
             />

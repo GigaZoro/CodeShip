@@ -1,4 +1,5 @@
 import { getFormattingLocale, t, tn } from "~/i18n";
+import { FilePasswordPrompt } from "./FilePasswordPrompt";
 /* oxlint-disable react/no-array-index-key -- Read-only cells retain their database row and column positions. */
 import { decodeFilePreviewText, filePreviewKind } from "@t3tools/shared/filePreview";
 import { formatAttachmentSize } from "@t3tools/client-runtime/state/attachments";
@@ -21,6 +22,8 @@ import {
   FileSurfaceNotice,
 } from "./fileSurfaceChrome";
 import {
+  compareArchiveRows,
+  formatArchiveModifiedDate,
   SQLITE_PAGE_SIZE,
   type BinaryWorkerRequest,
   type BinaryWorkerResult,
@@ -52,7 +55,7 @@ function ArchiveFile(props: { readonly path: string; readonly bytes: Uint8Array<
   const [url, setUrl] = useState<string | null>(null);
   const kind = filePreviewKind({ name: props.path });
   const text = (() => {
-    if (!["text", "markdown", "html", "mermaid"].includes(kind)) return null;
+    if (!["text", "markdown", "html", "mermaid", "unsupported"].includes(kind)) return null;
     try {
       return decodeFilePreviewText(props.bytes);
     } catch {
@@ -103,6 +106,7 @@ export default function BinaryViewer(props: {
   const [selectedTable, setSelectedTable] = useState("");
   const [page, setPage] = useState(0);
   const [busy, setBusy] = useState(true);
+  const [incorrectPassword, setIncorrectPassword] = useState<boolean | null>(null);
   const [error, setError] = useState<string | null>(null);
   const workerRef = useRef<Worker | null>(null);
   const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -146,7 +150,8 @@ export default function BinaryViewer(props: {
       if (timerRef.current) clearTimeout(timerRef.current);
       const result = event.data;
       setBusy(false);
-      if (result.type === "error") setError(previewFailureText(result));
+      if (result.type === "password") setIncorrectPassword(result.incorrect);
+      else if (result.type === "error") setError(previewFailureText(result));
       else if (result.type === "archive") setArchive(result);
       else if (result.type === "entry") setEntry(result);
       else if (result.type === "rows") setRows(result);
@@ -187,7 +192,9 @@ export default function BinaryViewer(props: {
     { path: string; entryPath: string; directory: boolean; size: number; modified: string | null }
   >();
   for (const item of archive?.entries ?? []) {
-    const name = item.path.replace(/^\/+|\/+$/g, "").replace(/\/{2,}/g, "/");
+    // Give directories a trailing slash so the root marker "." normalizes like "./".
+    const memberPath = item.directory ? `${item.path}/` : item.path;
+    const name = memberPath.replace(/^(?:\.?\/)+|\/+$/g, "").replace(/\/{2,}/g, "/");
     if (!name.startsWith(folder)) continue;
     const rest = name.slice(folder.length);
     if (!rest) continue;
@@ -197,8 +204,10 @@ export default function BinaryViewer(props: {
     // Files stay keyed by their raw name so `/a.txt` and `a.txt` remain two openable rows.
     const key = directory ? `d:${path}` : `f:${item.path}`;
     const previous = children.get(key);
-    if (previous && directory) previous.size += item.size;
-    else
+    if (previous && directory) {
+      previous.size += item.size;
+      if (slash < 0 && item.directory) previous.modified = item.modified;
+    } else
       children.set(key, {
         path,
         entryPath: item.path,
@@ -272,8 +281,10 @@ export default function BinaryViewer(props: {
               {table.count === 0
                 ? t("0 rows")
                 : t("{start}–{end} of {total}", {
-                    start: String(page * SQLITE_PAGE_SIZE + 1),
-                    end: String(Math.min(table.count, (page + 1) * SQLITE_PAGE_SIZE)),
+                    start: (page * SQLITE_PAGE_SIZE + 1).toLocaleString(getFormattingLocale()),
+                    end: Math.min(table.count, (page + 1) * SQLITE_PAGE_SIZE).toLocaleString(
+                      getFormattingLocale(),
+                    ),
                     total: table.count.toLocaleString(getFormattingLocale()),
                   })}
             </span>
@@ -299,7 +310,15 @@ export default function BinaryViewer(props: {
           </FileSurfaceNotice>
         </>
       ) : null}
-      {error ? (
+      {incorrectPassword !== null ? (
+        <FilePasswordPrompt
+          incorrect={incorrectPassword}
+          onSubmit={(password) => {
+            setIncorrectPassword(null);
+            send({ type: "unlock", password });
+          }}
+        />
+      ) : error ? (
         <FileSurfaceFailure
           message={error}
           {...(props.onRetry ? { onRetry: props.onRetry } : {})}
@@ -330,47 +349,40 @@ export default function BinaryViewer(props: {
               </tr>
             </thead>
             <tbody>
-              {[...children.values()]
-                .sort(
-                  (a, b) =>
-                    Number(b.directory) - Number(a.directory) || a.path.localeCompare(b.path),
-                )
-                .map((item) => (
-                  <tr
-                    key={item.directory ? `d:${item.path}` : `f:${item.entryPath}`}
-                    className="hover:bg-muted/40"
-                  >
-                    <td className="max-w-0 border-b border-border/60">
-                      <button
-                        type="button"
-                        className="flex w-full items-center gap-2 px-3 py-2 text-left hover:text-primary focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
-                        onClick={() => {
-                          if (item.directory) setFolder(`${item.path}/`);
-                          else {
-                            setSelectedPath(item.path);
-                            setEntry(null);
-                            send({ type: "entry", path: item.entryPath });
-                          }
-                        }}
-                      >
-                        {item.directory ? (
-                          <FolderIcon className="size-4 shrink-0 text-muted-foreground" />
-                        ) : (
-                          <FileIcon className="size-4 shrink-0 text-muted-foreground" />
-                        )}
-                        <span className="truncate">{item.path.slice(folder.length)}</span>
-                      </button>
-                    </td>
-                    <td className="w-20 border-b border-border/60 px-3 py-2 text-right whitespace-nowrap text-muted-foreground tabular-nums">
-                      {formatAttachmentSize(item.size, t)}
-                    </td>
-                    <td className="w-28 border-b border-border/60 px-3 py-2 text-right whitespace-nowrap text-muted-foreground">
-                      {item.modified
-                        ? new Date(item.modified).toLocaleDateString(getFormattingLocale())
-                        : "-"}
-                    </td>
-                  </tr>
-                ))}
+              {[...children.values()].sort(compareArchiveRows).map((item) => (
+                <tr
+                  key={item.directory ? `d:${item.path}` : `f:${item.entryPath}`}
+                  className="hover:bg-muted/40"
+                >
+                  <td className="max-w-0 border-b border-border/60">
+                    <button
+                      type="button"
+                      className="flex w-full items-center gap-2 px-3 py-2 text-left hover:text-primary focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
+                      onClick={() => {
+                        if (item.directory) setFolder(`${item.path}/`);
+                        else {
+                          setSelectedPath(item.path);
+                          setEntry(null);
+                          send({ type: "entry", path: item.entryPath });
+                        }
+                      }}
+                    >
+                      {item.directory ? (
+                        <FolderIcon className="size-4 shrink-0 text-muted-foreground" />
+                      ) : (
+                        <FileIcon className="size-4 shrink-0 text-muted-foreground" />
+                      )}
+                      <span className="truncate">{item.path.slice(folder.length)}</span>
+                    </button>
+                  </td>
+                  <td className="w-20 border-b border-border/60 px-3 py-2 text-right whitespace-nowrap text-muted-foreground tabular-nums">
+                    {formatAttachmentSize(item.size, t)}
+                  </td>
+                  <td className="w-28 border-b border-border/60 px-3 py-2 text-right whitespace-nowrap text-muted-foreground">
+                    {formatArchiveModifiedDate(item.modified, getFormattingLocale())}
+                  </td>
+                </tr>
+              ))}
             </tbody>
           </table>
           {children.size === 0 ? (

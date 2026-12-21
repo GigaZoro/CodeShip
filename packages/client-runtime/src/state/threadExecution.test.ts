@@ -19,6 +19,7 @@ import {
   type OrchestrationV2RuntimeRequest,
 } from "@t3tools/contracts";
 import * as DateTime from "effect/DateTime";
+import { activateLanguage } from "@t3tools/shared/i18n";
 import { createModelCapabilities, createModelSelection } from "@t3tools/shared/model";
 import { usageLimitBlockedRun } from "@t3tools/shared/orchestrationV2ThreadError";
 import { describe, expect, it } from "vite-plus/test";
@@ -34,8 +35,10 @@ import {
   deriveResumableRunId,
   deriveRunlessWorkStartedAt,
   deriveThreadActivityRun,
+  pendingProviderStartup,
   deriveThreadRuntime,
   formatModelSelectionEffort,
+  formatProviderSubagentStatus,
   formatSubagentEffort,
   isBackgroundWorkStopPending,
   presentPendingBackgroundWork,
@@ -571,6 +574,54 @@ describe("thread execution presentation", () => {
       instanceId: openRun.providerInstanceId,
       driver: session.driver,
     });
+    // A live session reaches its turn at once, so only a reported step shows before it.
+    const live = { ...starting, providerSessions: [{ ...session, status: "ready" as const }] };
+    expect(deriveThreadActivityRun(live)?.providerStartingLabel).toBeUndefined();
+    expect(
+      deriveThreadActivityRun({
+        ...live,
+        providerSessions: [{ ...session, status: "ready" as const, startupPhase: "launch" }],
+      })?.providerStartingLabel,
+    ).toBe("Starting Claude");
+    expect(
+      deriveThreadActivityRun({
+        ...starting,
+        providerSessions: [{ ...session, status: "stopped" as const }],
+      })?.providerStartingLabel,
+    ).toBe("Starting Claude");
+    expect(pendingProviderStartup(live, openRun.providerInstanceId)).toBeNull();
+    // Another provider's live session does not launch the one a send switches to.
+    expect(pendingProviderStartup(live, ProviderInstanceId.make("other-provider"))).toEqual({
+      phase: undefined,
+    });
+    expect(pendingProviderStartup(starting, openRun.providerInstanceId)).toEqual({
+      phase: undefined,
+    });
+    expect(pendingProviderStartup(null, openRun.providerInstanceId)).toEqual({ phase: undefined });
+    // A live session whose process is gone says so before the send reaches the server.
+    expect(
+      pendingProviderStartup(
+        { ...live, providerSessions: [{ ...session, status: "ready", startupPhase: "launch" }] },
+        openRun.providerInstanceId,
+      ),
+    ).toEqual({ phase: "launch" });
+    // A step another thread's start reported does not hold this thread's send.
+    expect(
+      pendingProviderStartup(
+        {
+          ...live,
+          providerSessions: [
+            {
+              ...session,
+              status: "ready",
+              startupPhase: "mcp",
+              startupPhaseThreadId: ThreadId.make("another-thread"),
+            },
+          ],
+        },
+        openRun.providerInstanceId,
+      ),
+    ).toBeNull();
 
     const providerTurnId = ProviderTurnId.make("provider-turn-starting");
     const turnStarted = {
@@ -1074,6 +1125,40 @@ describe("presentProviderGoal", () => {
         false,
       ).usage,
     ).toBe("1m / 1m uncached tokens");
+  });
+});
+
+describe("duration units follow the app language", () => {
+  // A catalogue for the duration units only, so the rest of each line stays English.
+  const activateUnits = () =>
+    activateLanguage({
+      language: "uk",
+      catalog: { "{count}m": "{count} хв", "{count}s": "{count} с" },
+      formattingLocale: "uk",
+    });
+
+  it("in the goal usage line", () => {
+    activateUnits();
+    expect(
+      presentProviderGoal(
+        { objective: "Ship the feature", status: "paused", timeUsedSeconds: 125 },
+        false,
+      ).usage,
+    ).toBe("2 хв 5 с active");
+  });
+
+  it("in the provider subagent status", () => {
+    activateUnits();
+    expect(
+      formatProviderSubagentStatus(
+        {
+          status: "completed",
+          startedAt: "2026-07-28T10:00:00.000Z",
+          completedAt: "2026-07-28T10:02:05.000Z",
+        },
+        0,
+      ),
+    ).toBe("Completed in 2 хв 5 с");
   });
 });
 

@@ -1,3 +1,4 @@
+import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import { EventId, ProjectId, ThreadId } from "@t3tools/contracts/baseSchemas";
 import type { ModelSelection } from "@t3tools/contracts/modelSelection";
 import type {
@@ -21,7 +22,12 @@ import { runMigrations } from "../Migrations.ts";
 const storesLayer = ProjectionReplay.layer.pipe(
   Layer.provideMerge(
     EventSink.layer.pipe(
-      Layer.provideMerge(Layer.mergeAll(EventStore.layer, ProjectionStore.layer)),
+      Layer.provideMerge(
+        Layer.mergeAll(
+          EventStore.layer,
+          ProjectionStore.layer.pipe(Layer.provide(NodeCrypto.layerDigest)),
+        ),
+      ),
     ),
   ),
 );

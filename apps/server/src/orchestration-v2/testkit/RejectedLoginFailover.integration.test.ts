@@ -320,7 +320,12 @@ describe("rejected login failover", () => {
         assert.isNotNull(now, "the rejected run never completed");
         const candidates = yield* ProjectionStore.ProjectionStoreV2.pipe(
           Effect.flatMap((store) => store.getSignedOutCandidates({ now, maxAgeMs: DAY_MS })),
-          Effect.provide(ProjectionStore.layer.pipe(Layer.provide(databaseLayer))),
+          Effect.provide(
+            ProjectionStore.layer.pipe(
+              Layer.provide(NodeCrypto.layerDigest),
+              Layer.provide(databaseLayer),
+            ),
+          ),
         );
         assert.deepEqual(
           candidates.map((candidate) => candidate.latestRunId),
@@ -381,7 +386,12 @@ describe("refused account failover", () => {
           ProjectionStore.ProjectionStoreV2.pipe(
             Effect.flatMap((store) => store.getUsageLimitedProviderInstances(now, () => false)),
             Effect.map((limited) => [...limited.keys()]),
-            Effect.provide(ProjectionStore.layer.pipe(Layer.provide(databaseLayer))),
+            Effect.provide(
+              ProjectionStore.layer.pipe(
+                Layer.provide(NodeCrypto.layerDigest),
+                Layer.provide(databaseLayer),
+              ),
+            ),
           );
         const retryAt = DateTime.makeUnsafe(resetAt);
         assert.deepEqual(

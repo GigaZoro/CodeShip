@@ -110,10 +110,12 @@ export function resolveSubagentPillSegment(
   if (turn.liveCount > 0) {
     return {
       label: `${turn.liveCount}/${total}`,
-      accessibilityLabel: resolve(msg("{live} of {total} agents working"), {
-        live: turn.liveCount,
+      accessibilityLabel: tn(
         total,
-      }),
+        "{live} of {count} agent working",
+        "{live} of {count} agents working",
+        { live: turn.liveCount },
+      ),
     };
   }
   return {

@@ -22,6 +22,12 @@ On web and desktop, the seven-day view can use daily buckets or a rolling 168-ho
 window. Switching to hourly includes the same time of day seven days ago, so its totals
 can differ from the calendar-day view.
 
+T3.CodeShip reads an agent's local history only for agents you have turned on and allowed. The
+first time you open Usage, it asks which agents to include. To change your answer for one agent,
+use **Usage access** on its card in **Settings → Providers & models** (web and desktop). Grok and
+OpenCode Go limits, Claude reset credits, and matching Claude limits to your account read the
+agent's sign-in, so they also wait for this permission.
+
 Totals depend on the history available on each server. Grok turns without a saved completed-turn
 record are missing from the totals.
 Text generation (thread titles, commit messages, PR text, branch names and review guides) is not in

@@ -154,6 +154,15 @@ export class ProjectTooManyTrackedFoldersError extends Schema.TaggedError<Projec
   }
 }
 
+export class ProjectTrackedFolderEmptyError extends Schema.TaggedError<ProjectTrackedFolderEmptyError>()(
+  "ProjectTrackedFolderEmptyError",
+  { operation: Schema.Literal("addProject") },
+) {
+  override get message(): string {
+    return "--track folder path cannot be empty.";
+  }
+}
+
 export const ProjectCommandError = Schema.Union([
   ProjectCommandIdGenerationError,
   ProjectLiveServerDeclaredResponseError,
@@ -163,6 +172,7 @@ export const ProjectCommandError = Schema.Union([
   ProjectNotFoundError,
   ProjectAlreadyExistsError,
   ProjectTooManyTrackedFoldersError,
+  ProjectTrackedFolderEmptyError,
 ]);
 export type ProjectCommandError = typeof ProjectCommandError.Type;
 
@@ -221,6 +231,14 @@ const normalizeWorkspaceRootForProjectCommand = Effect.fn(
   "normalizeWorkspaceRootForProjectCommand",
 )(function* (workspaceRoot: string) {
   const workspacePaths = yield* WorkspacePaths.WorkspacePaths;
+  if (workspaceRoot !== workspaceRoot.trimStart()) {
+    const path = yield* Path.Path;
+    const home = yield* HostProcess.HomeDirectory;
+    if (path.parse(expandHomePath(workspaceRoot.trim(), home)).root === "") {
+      // Resolving the relative argument first keeps its leading space inside the absolute path.
+      return yield* workspacePaths.normalizeWorkspaceRoot(path.resolve(workspaceRoot.trimEnd()));
+    }
+  }
   return yield* workspacePaths.normalizeWorkspaceRoot(workspaceRoot);
 });
 
@@ -267,7 +285,7 @@ const findActiveProjectTarget = Effect.fn("findActiveProjectTarget")(function* (
   }
 
   const normalizedWorkspaceRootResult = yield* Effect.result(
-    normalizeWorkspaceRootForProjectCommand(trimmedIdentifier),
+    normalizeWorkspaceRootForProjectCommand(input.identifier),
   );
   // A stored workspace path still identifies its project after the directory is gone, so a
   // relative or trailing-slash path resolves the same way it would while the directory exists.
@@ -380,8 +398,11 @@ const projectAddCommand = Command.make("add", {
   ),
 }).pipe(
   Command.withDescription("Add a project."),
-  Command.withHandler((flags) =>
-    runProjectMutation(
+  Command.withHandler((flags) => {
+    if (flags.track.some((folder) => folder.trim().length === 0)) {
+      return Effect.fail(new ProjectTrackedFolderEmptyError({ operation: "addProject" }));
+    }
+    return runProjectMutation(
       flags,
       Effect.fn("projectAddMutation")(function* ({
         snapshot,
@@ -476,8 +497,8 @@ const projectAddCommand = Command.make("add", {
         }
         return added;
       }),
-    ),
-  ),
+    );
+  }),
 );
 
 const projectRemoveCommand = Command.make("remove", {

@@ -32,7 +32,7 @@ export function assertClaudeIdleResumeOutput(
     "idle resume first turn complete",
     "idle resume second turn complete",
   ]);
-  // A resumed process may restore the session's earlier usage, so its first result anchors the ledger.
+  // This recording's Claude Code restarts a resumed process's ledger at zero; nothing is counted twice.
   assert.deepEqual(
     projection.providerTurns.map((turn) => [
       turn.turnTokenUsage?.outputTokens,
@@ -40,7 +40,7 @@ export function assertClaudeIdleResumeOutput(
     ]),
     [
       [7, { inputTokens: 0, outputTokens: 0 }],
-      [7, undefined],
+      [7, { inputTokens: 0, outputTokens: 0 }],
     ],
   );
 }

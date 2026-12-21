@@ -15,6 +15,7 @@ import { describe, expect, it } from "vite-plus/test";
 
 import { PrimaryConnectionTarget } from "../connection/model.ts";
 import type { EnvironmentThreadShell } from "./models.ts";
+import type { EnvironmentConnectionPhase } from "../connection/presentation.ts";
 import { v2Now, v2ShellSnapshot, v2ThreadShell } from "./orchestrationV2TestFixtures.ts";
 import { applyShellStreamEvent } from "./shellReducer.ts";
 import { isThreadWorking } from "./threadInbox.ts";
@@ -32,6 +33,9 @@ function makeHarness(
   environmentIds: ReadonlyArray<EnvironmentId> = [environmentId],
   registry = AtomRegistry.make(),
 ) {
+  const connectionPhaseAtom = Atom.family((_environmentId: EnvironmentId) =>
+    Atom.make<EnvironmentConnectionPhase>("connected"),
+  );
   const snapshotAtom = Atom.family((_environmentId: EnvironmentId) =>
     Atom.make<OrchestrationV2ShellSnapshot | null>(v2ShellSnapshot),
   );
@@ -61,9 +65,11 @@ function makeHarness(
     catalogValueAtom,
     stalledAfterMsAtom,
     showsLastKnownStateAtom,
+    connectionPhaseAtom,
     threads: createEnvironmentThreadShellAtoms({
       catalogValueAtom,
       snapshotAtom,
+      connectionPhaseAtom,
       hiddenThreadTagsAtom: () => Atom.make(null),
       stalledAfterMsAtom: () => stalledAfterMsAtom,
       showsLastKnownStateAtom,
@@ -302,9 +308,10 @@ describe("v2 thread shell lists", () => {
       get(demand);
       return get(source);
     });
-    const { catalogValueAtom } = makeHarness([environmentId], registry);
+    const { catalogValueAtom, connectionPhaseAtom } = makeHarness([environmentId], registry);
     const threads = createEnvironmentThreadShellAtoms({
       catalogValueAtom,
+      connectionPhaseAtom,
       snapshotAtom: () => snapshot,
       hiddenThreadTagsAtom: () => Atom.make(null),
       stalledAfterMsAtom: () => Atom.make(null),
@@ -447,6 +454,56 @@ describe("v2 thread shell lists", () => {
       }
     },
   );
+
+  it("updates cached point and list reads on connection loss and recovery without changing runtime", () => {
+    const { registry, threads, snapshotAtom, connectionPhaseAtom } = makeHarness([
+      environmentId,
+      remoteEnvironmentId,
+    ]);
+    const raw = {
+      ...v2ThreadShell,
+      status: "running" as const,
+      activeRunId: RunId.make("run-disconnected"),
+      latestRunId: RunId.make("run-disconnected"),
+      pinnedAt: v2Now,
+    };
+    registry.set(snapshotAtom(environmentId), { ...v2ShellSnapshot, threads: [raw] });
+    const ref = { environmentId, threadId: raw.id };
+    const reads = Atom.make((get) =>
+      [
+        get(threads.threadShellAtom(ref)),
+        get(threads.quietThreadShellAtom(ref)),
+        ...get(threads.threadShellsAtom),
+        ...get(threads.quietThreadShellsAtom),
+        ...get(threads.navigationThreadShellsAtom),
+        ...get(
+          threads.threadShellsForProjectRefsAtom([{ environmentId, projectId: raw.projectId }]),
+        ),
+      ].filter((thread) => thread?.environmentId === environmentId),
+    );
+    const dispose = registry.mount(reads);
+    const before = registry.get(threads.threadShellAtom(ref));
+    const other = registry.get(
+      threads.threadShellAtom({ ...ref, environmentId: remoteEnvironmentId }),
+    );
+    for (const phase of ["reconnecting", "error", "offline", "connecting", "connected"] as const) {
+      registry.set(connectionPhaseAtom(environmentId), phase);
+      expect(registry.get(reads)).toHaveLength(6);
+      for (const thread of registry.get(reads)) {
+        expect(thread).toMatchObject({
+          connectionPhase: phase,
+          pinnedAt: DateTime.formatIso(v2Now),
+        });
+        expect(thread?.runtime).toEqual(before?.runtime);
+        expect(thread?.source).toBe(raw);
+      }
+      expect(
+        registry.get(threads.threadShellAtom({ ...ref, environmentId: remoteEnvironmentId })),
+      ).toBe(other);
+    }
+    dispose();
+    registry.dispose();
+  });
 
   it("builds no child index while no child asks for input", () => {
     const { registry, threads, snapshotAtom } = makeHarness();

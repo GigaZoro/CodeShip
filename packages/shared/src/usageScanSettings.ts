@@ -6,10 +6,13 @@ import type { ServerSettings } from "@t3tools/contracts/settings";
 
 import { stableStringify } from "./relaySigning.ts";
 
-/** What a usage reader sees of one provider instance; config and environment name its transcript home. */
+/**
+ * What a usage reader sees of one provider instance: config and environment name its transcript
+ * home, and usageAccess says whether it may read that home and the sign-in at all.
+ */
 export type UsageScanInstance = Pick<
   ProviderInstanceConfig,
-  "driver" | "enabled" | "config" | "environment"
+  "driver" | "enabled" | "config" | "environment" | "usageAccess"
 >;
 
 /**
@@ -37,6 +40,7 @@ export function usageScanSettings(settings: ServerSettings): UsageScanSettings {
           ...(instance.enabled === undefined ? {} : { enabled: instance.enabled }),
           ...(instance.config === undefined ? {} : { config: instance.config }),
           ...(instance.environment === undefined ? {} : { environment: instance.environment }),
+          ...(instance.usageAccess === undefined ? {} : { usageAccess: instance.usageAccess }),
         } satisfies UsageScanInstance,
       ]),
     ),

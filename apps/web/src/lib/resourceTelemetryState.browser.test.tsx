@@ -315,9 +315,38 @@ describe("resource monitor retry", () => {
   });
 });
 
-it("shows each group's process count in Ukrainian", async () => {
+it.each([
+  [1, 0, "1 start · 0 exits"],
+  [2, 1, "2 starts · 1 exit"],
+])(
+  "pluralizes process starts and exits independently (%i, %i)",
+  async (processStarts, processExits, detail) => {
+    using fixture = setup();
+    const { groups } = fixture.snapshot;
+    const liveTelemetry = Atom.make<
+      AsyncResult.AsyncResult<ResourceTelemetrySnapshot, MonitorError>
+    >(
+      AsyncResult.success({
+        ...fixture.snapshot,
+        groups: { ...groups, allT3: { ...groups.allT3, processStarts, processExits } },
+      }),
+    ).pipe(Atom.keepAlive);
+    monitor.telemetry.mockImplementation(() => liveTelemetry);
+
+    await using screen = await render(
+      <RegistryContext.Provider value={fixture.registry}>
+        <ResourceTelemetryDiagnostics environmentId={environmentId} />
+      </RegistryContext.Provider>,
+    );
+    const processDetail = screen.getByText(/^\d+ starts? · \d+ exits?$/);
+    await expect.element(processDetail).toBeVisible();
+    expect(processDetail.element().textContent).toBe(detail);
+  },
+);
+
+it("shows each group's process count and the process scan in Ukrainian", async () => {
   using fixture = setup();
-  const { groups } = fixture.snapshot;
+  const { groups, health } = fixture.snapshot;
   const liveTelemetry = Atom.make<AsyncResult.AsyncResult<ResourceTelemetrySnapshot, MonitorError>>(
     AsyncResult.success({
       ...fixture.snapshot,
@@ -325,7 +354,9 @@ it("shows each group's process count in Ukrainian", async () => {
         ...groups,
         backend: { ...groups.backend, processCount: 3 },
         electron: { ...groups.electron, processCount: 1 },
+        allT3: { ...groups.allT3, ioReadBytes: 512, ioWriteBytes: 300 },
       },
+      health: { ...health, scannedProcessCount: 40, retainedProcessCount: 12 },
     }),
   ).pipe(Atom.keepAlive);
   monitor.telemetry.mockImplementation(() => liveTelemetry);
@@ -342,4 +373,5 @@ it("shows each group's process count in Ukrainian", async () => {
   );
   await expect.element(screen.getByText("3 процеси", { exact: true })).toBeVisible();
   await expect.element(screen.getByText("1 процес", { exact: true })).toBeVisible();
+  await expect.element(screen.getByText("Збережено 12/40", { exact: true })).toBeVisible();
 });

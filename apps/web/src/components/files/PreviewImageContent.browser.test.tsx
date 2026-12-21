@@ -1,3 +1,4 @@
+import { activateLanguage } from "@t3tools/shared/i18n";
 import { expect, it, vi } from "vite-plus/test";
 
 import { render } from "../../../test/render";
@@ -53,4 +54,16 @@ it("keeps a cached image out of view until it is fitted", async () => {
 
   expect(insertedWidth).toBeLessThanOrEqual(500);
   await vi.waitFor(() => expect(image()?.getBoundingClientRect().width).toBeGreaterThan(400));
+});
+
+it("groups the image size in the app's formatting locale, not the browser's", async () => {
+  // A German system keeps its number format while the app itself stays in English.
+  activateLanguage({ language: "en", catalog: {}, formattingLocale: "de-DE" });
+  const host = document.createElement("div");
+  host.style.cssText = "display:flex;flex-direction:column;width:500px;height:600px";
+  await using _screen = await render(
+    <PreviewImageContent src={png(1600, 900)} name="wide.png" mimeType="image/png" />,
+    { container: host },
+  );
+  await vi.waitFor(() => expect(host.textContent).toContain("1.600 × 900"));
 });

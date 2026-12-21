@@ -29,6 +29,7 @@ import {
 import { deadlineStore } from "../clock.ts";
 import { scopedThreadKey } from "../environment/scoped.ts";
 import { type EnvironmentCatalogState, enabledEnvironmentIds } from "./connections.ts";
+import type { EnvironmentConnectionPhase } from "../connection/presentation.ts";
 import {
   arrayElementsEqual,
   parseProjectRefCollectionKey,
@@ -280,6 +281,7 @@ const sameWireThreadShell = Schema.toEquivalence(OrchestrationV2ThreadShell);
 interface ShellScope {
   readonly subagentRequests: ReadonlyMap<ThreadId, PendingSubagentRequest>;
   readonly stalledAfterMs: number | null;
+  readonly connectionPhase: EnvironmentConnectionPhase | undefined;
 }
 
 /**
@@ -297,6 +299,7 @@ function sameApartFromStreaming(
 ): boolean {
   if (
     previous.environmentId !== next.environmentId ||
+    previous.connectionPhase !== next.connectionPhase ||
     previous.pendingSubagentRequest !== next.pendingSubagentRequest ||
     previous.stalledAfterMs !== next.stalledAfterMs ||
     !threadRuntimeIsActive(next.runtime) ||
@@ -324,6 +327,9 @@ function sameApartFromStreaming(
 
 export function createEnvironmentThreadShellAtoms(input: {
   readonly catalogValueAtom: Atom.Atom<EnvironmentCatalogState>;
+  readonly connectionPhaseAtom: (
+    environmentId: EnvironmentId,
+  ) => Atom.Atom<EnvironmentConnectionPhase | undefined>;
   readonly snapshotAtom: (
     environmentId: EnvironmentId,
   ) => Atom.Atom<OrchestrationV2ShellSnapshot | null>;
@@ -353,10 +359,13 @@ export function createEnvironmentThreadShellAtoms(input: {
       scopedThreads.set(thread, byEnvironment);
     }
     const request = scope.subagentRequests.get(thread.id) ?? null;
-    const key = `${environmentId}:${request}:${scope.stalledAfterMs}`;
+    const key = `${environmentId}:${request}:${scope.stalledAfterMs}:${scope.connectionPhase ?? ""}`;
     let value = byEnvironment.get(key);
     if (value === undefined) {
-      value = presentThreadShell(environmentId, thread, request);
+      value = {
+        ...presentThreadShell(environmentId, thread, request),
+        connectionPhase: scope.connectionPhase,
+      };
       if (scope.stalledAfterMs !== null) value = { ...value, stalledAfterMs: scope.stalledAfterMs };
       byEnvironment.set(key, value);
     }
@@ -479,6 +488,7 @@ export function createEnvironmentThreadShellAtoms(input: {
     Atom.make((get): ShellScope => ({
       subagentRequests: get(pendingSubagentRequestsAtom(environmentId)),
       stalledAfterMs: get(input.stalledAfterMsAtom(environmentId)),
+      connectionPhase: get(input.connectionPhaseAtom(environmentId)),
     })).pipe(Atom.withLabel(`environment-thread-shell-scope:${environmentId}`)),
   );
 

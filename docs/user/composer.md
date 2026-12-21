@@ -19,7 +19,8 @@ is on styled text, its Markdown shows instead, such as `**bold**`, and the
 markers edit like any other text: delete them to remove the style, or change
 `**` to `*` for italic. The style updates when your cursor leaves. To write
 plain Markdown with no styling, turn off **Settings → Chat → Rich text
-composer**. Lines starting with `- `, `1. `, `- [ ] `, `> `, `# ` or `---`
+composer**; that also turns off list continuation and nesting, and wrapping
+selected text in markers. Lines starting with `- `, `1. `, `- [ ] `, `> `, `# ` or `---`
 become lists, task lists, quotes, headings and rules; ` ``` ` followed by Enter
 opens a code block. What you typed is what the agent receives, markers and
 numbering included, and `#1234` without a space still looks up a pull request.
@@ -57,6 +58,11 @@ library; photos over the image limit are also resized to fit. On mobile, you can
 also send files to T3.CodeShip through another app's system share sheet.
 On Android, you can also drag images from another app into the message input
 in split screen.
+
+In the desktop app, when the thread's environment runs on this computer, drag a
+folder onto the composer or choose **Folder…** from the attach button to add its
+path. Nothing is uploaded, so there is no size limit; the agent reads the folder
+in place.
 
 See [images and videos](#images-and-videos-in-messages) for previewing and saving media.
 
@@ -512,6 +518,12 @@ other document formats such as Word or Pages open in the device's own viewer whe
 If nothing on the device can show a format, save or share it to open it elsewhere. A ZIP up to
 50 MB opens as a folder list on every surface; on mobile, select a file inside it to preview,
 save, or add it to chat.
+
+When a preview asks for a file password, enter it and select **Unlock**.
+T3.CodeShip uses the password only on your device. Web and desktop can unlock
+supported PDF, ZIP, Office, and OpenDocument files. The mobile app can unlock ZIP
+attachments, and Android can unlock PDFs. Ebooks protected by DRM need a
+compatible reader.
 
 ## Images and videos in messages
 

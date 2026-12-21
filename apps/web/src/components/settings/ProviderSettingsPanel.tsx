@@ -102,6 +102,7 @@ import {
   type CodexSignInMode,
 } from "@t3tools/client-runtime/codex-sign-in";
 import { CodexSignInRows } from "./CodexSignInRows";
+import { getProviderReinstallCommand } from "./providerStatus";
 import { providerClients } from "./providerDriverMeta";
 import { searchableSetting } from "./settingsSearch";
 import { buildProviderInstanceUpdatePatch } from "./SettingsPanels.logic";
@@ -1234,7 +1235,9 @@ function ProviderInstanceRow({
           ?.label ?? null);
   const driverOption = providerClients.get(driver);
   const updateCandidate =
-    liveProvider !== undefined && isProviderSettingsUpdateCandidate(liveProvider)
+    liveProvider !== undefined &&
+    (isProviderSettingsUpdateCandidate(liveProvider) ||
+      getProviderReinstallCommand(liveProvider) !== null)
       ? liveProvider
       : undefined;
   const isInstanceUpdateRunning =

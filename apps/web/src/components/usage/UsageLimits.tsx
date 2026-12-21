@@ -14,6 +14,7 @@ import {
 import { RegistryContext, useAtomValue } from "@effect/atom-react";
 import { Atom } from "effect/reactivity";
 import { normalizeProviderAccentColor } from "@t3tools/client-runtime/state/provider-instance-display";
+import { resetCreditFailureText } from "@t3tools/client-runtime/state/usage";
 import {
   collectAccountFailover,
   collectLimitAccounts,
@@ -400,9 +401,7 @@ export function useResetCredit(
     const outcome =
       result._tag === "Success"
         ? (result.value.warning ?? t(OUTCOME_TEXT[result.value.outcome]))
-        : "error" in result.cause && result.cause.error instanceof Error
-          ? result.cause.error.message
-          : t("Could not use the reset credit.");
+        : resetCreditFailureText(result);
     const delivered = activities.isShown(target);
     update(target, (current) => ({
       label: current?.label ?? label,

@@ -122,7 +122,10 @@ const layerOffers = Layer.effect(
 const layerDatabase = SqlitePersistence.layerMemory;
 const layerOrchestration = Layer.mergeAll(
   layerDatabase,
-  ProjectionStore.layer.pipe(Layer.provide(layerDatabase)),
+  ProjectionStore.layer.pipe(
+    Layer.provide(NodePlatformCrypto.layerDigest),
+    Layer.provide(layerDatabase),
+  ),
   ProviderReplayHarness.layerWithRegistry(
     { name: "command-runner" },
     ProviderAdapterRegistry.layerFromAdapters([adapter]),

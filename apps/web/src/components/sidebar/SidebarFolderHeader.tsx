@@ -12,6 +12,7 @@ import {
 } from "@t3tools/client-runtime/connection";
 import type { EnvironmentThreadShell } from "@t3tools/client-runtime/state/models";
 import { scopedThreadKey, scopeThreadRef } from "@t3tools/client-runtime/environment";
+import { groupIconFallbacks } from "@t3tools/client-runtime/state/project-grouping";
 import type { ThreadFolderEntry } from "@t3tools/client-runtime/thread-folders";
 import { ChevronDownIcon, FolderIcon, FolderOpenIcon, SquarePenIcon } from "lucide-react";
 import { memo, type ReactNode } from "react";
@@ -109,7 +110,13 @@ export const SidebarProjectFolderHeader = memo(function SidebarProjectFolderHead
       parentRowId={
         member ? sidebarFolderRowId(sidebarMachineFolderKey(member.environmentId)) : undefined
       }
-      icon={<ProjectFavicon project={group} className="size-4 shrink-0" />}
+      icon={
+        <ProjectFavicon
+          project={group}
+          fallbackProjects={groupIconFallbacks(group.memberProjects, group)}
+          className="size-4 shrink-0"
+        />
+      }
       label={group.displayName}
       collapsed={props.collapsed}
       hiddenThreads={props.hiddenThreads}
@@ -249,6 +256,7 @@ function SidebarFolderHeader(props: {
   const { onContextMenu, onDragStart, newThread } = props;
   const { rowId, parentRowId, collapsed, hiddenThreads } = props;
   const closedCount = hiddenThreads.length;
+  const hasCount = collapsed && closedCount > 0;
   const localLastVisitedAtById = useUiStateStore((state) => state.threadLastVisitedAtById);
   const dot = collapsed
     ? resolveSidebarFolderDot(
@@ -316,11 +324,20 @@ function SidebarFolderHeader(props: {
             <span className="sr-only">{FOLDER_DOT_LABEL[dot]}</span>
           </span>
         ) : null}
-        {collapsed && closedCount > 0 ? (
-          <span className="shrink-0 text-xs tabular-nums text-sidebar-muted-foreground group-hover/project-folder:invisible group-has-[[data-sidebar-action-for]:focus]/project-folder:invisible pointer-coarse:invisible">
-            {closedCount}
-          </span>
-        ) : null}
+        {/* Widens to the new-thread button while it shows; empty, it also gives back its flex gap. */}
+        <span
+          className={cn(
+            "flex min-w-0 shrink-0 justify-end group-hover/project-folder:min-w-4 group-has-[[data-sidebar-action-for]:focus]/project-folder:min-w-4 pointer-coarse:min-w-4",
+            !hasCount &&
+              "-ml-2.5 group-hover/project-folder:ml-0 group-has-[[data-sidebar-action-for]:focus]/project-folder:ml-0 pointer-coarse:ml-0",
+          )}
+        >
+          {hasCount ? (
+            <span className="text-xs tabular-nums text-sidebar-muted-foreground group-hover/project-folder:invisible group-has-[[data-sidebar-action-for]:focus]/project-folder:invisible pointer-coarse:invisible">
+              {closedCount}
+            </span>
+          ) : null}
+        </span>
         <ChevronDownIcon
           aria-hidden
           className={cn(

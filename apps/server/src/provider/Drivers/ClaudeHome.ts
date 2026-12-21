@@ -18,6 +18,7 @@ import {
 import { expandHomePath } from "@t3tools/provider-core/server/pathExpansion";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 
+import { parseGitfileTarget } from "../../project/worktreeContainer.ts";
 import {
   claudeProjectConfigRoot,
   claudeSettingSources,
@@ -177,7 +178,8 @@ const CLAUDE_HOST_SESSION_VARIABLES = [
  * Claude Code reads its entrypoint from the process env, not its settings `env`, so T3.CodeShip applies that override itself.
  */
 export const mergeClaudeProcessEnvironment = Effect.fn("mergeClaudeProcessEnvironment")(function* (
-  config: Pick<ClaudeSettings, "homePath"> & Partial<Pick<ClaudeSettings, "launchArgs">>,
+  config: Pick<ClaudeSettings, "homePath" | "enabled"> &
+    Partial<Pick<ClaudeSettings, "launchArgs">>,
   instanceEnvironment: ProviderInstanceEnvironment | undefined,
   hostEnvironment: NodeJS.ProcessEnv,
 ) {
@@ -206,6 +208,8 @@ export const mergeClaudeProcessEnvironment = Effect.fn("mergeClaudeProcessEnviro
     configDir && !path.isAbsolute(configDir)
       ? { ...merged, CLAUDE_CONFIG_DIR: path.resolve(configDir) }
       : merged;
+  // A turned-off Claude never runs, so its settings stay unread.
+  if (!config.enabled) return environment;
   // One entrypoint serves every folder, so the tiers relative to one are left out. It is only a
   // label, so one set by policy T3.CodeShip cannot read may be missing.
   const settingsEntrypoint = yield* readClaudeSettingsCascade({
@@ -251,7 +255,7 @@ const mainCheckoutRoot = Effect.fnUntraced(function* (checkout: string) {
   const path = yield* Path.Path;
   return yield* fileSystem.readFileString(path.join(checkout, ".git")).pipe(
     Effect.flatMap((pointer) => {
-      const gitDir = /^gitdir:\s*(.+)$/m.exec(pointer)?.[1]?.trim();
+      const gitDir = parseGitfileTarget(pointer);
       if (gitDir === undefined) return Effect.succeed(checkout);
       const worktreeGitDir = path.resolve(checkout, gitDir);
       return fileSystem.readFileString(path.join(worktreeGitDir, "commondir")).pipe(

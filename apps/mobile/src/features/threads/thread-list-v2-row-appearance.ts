@@ -2,8 +2,6 @@ import type { ViewStyle } from "react-native";
 import type { MobileThemeVariables } from "../../lib/mobileTheme";
 import { t } from "../../lib/i18n";
 
-export const THREAD_LIST_V2_MONO_FONT = "Menlo";
-
 export const THREAD_LIST_V2_ROW_DIVIDERS = true;
 export const THREAD_LIST_V2_SIDEBAR_ROW_STYLE = {
   borderRadius: 12,

@@ -74,7 +74,9 @@ export function PullRequestListEmptyState({
   onRefresh: () => void;
 }) {
   const shownQuery =
-    query.length > 48 ? `${query.slice(0, splitsSurrogatePair(query, 48) ? 47 : 48)}…` : query;
+    query.length > 48
+      ? `${query.slice(0, splitsSurrogatePair(query, 48) ? 47 : 48).trimEnd()}…`
+      : query;
   if (!hasProjects) {
     return (
       <Empty>

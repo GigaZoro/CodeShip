@@ -10,6 +10,7 @@ import { usageClock } from "../clock.ts";
 import {
   USAGE_CONTRACT_VERSION,
   type EnvironmentId,
+  type UsageAccessRequest,
   type UsageBucket,
   type UsageModelFilter,
   type UsageProviderKind,
@@ -118,6 +119,8 @@ export interface EnvironmentUsageStatus extends UsageProgressEnvironment {
   readonly modelFilter?: UsageModelFilter | undefined;
   /** Key of the settings this environment reads usage with (`ServerConfig.usageSettingsKey`); it includes the model filter. */
   readonly usageSettingsKey: string;
+  /** Agents still waiting for this session to allow or deny usage access. */
+  readonly accessRequests: readonly UsageAccessRequest[];
 }
 
 export function equalUsageStatuses(
@@ -136,7 +139,9 @@ export function equalUsageStatuses(
         env.isConnected === other.isConnected &&
         env.error === other.error &&
         env.canReadDiagnostics === other.canReadDiagnostics &&
-        env.usageSettingsKey === other.usageSettingsKey
+        env.usageSettingsKey === other.usageSettingsKey &&
+        env.accessRequests.length === other.accessRequests.length &&
+        env.accessRequests.every((request, at) => request === other.accessRequests[at])
       );
     })
   );

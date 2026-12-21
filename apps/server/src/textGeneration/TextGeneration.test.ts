@@ -1,3 +1,4 @@
+import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import type { RunResult } from "@cursor/sdk";
 import { ThreadId } from "@t3tools/contracts/baseSchemas";
 import { TextGenerationError } from "@t3tools/contracts/git";
@@ -495,7 +496,10 @@ describe("TextGeneration usage limits", () => {
         expect(harness.calls).toEqual([FAKE, BACKUP]);
       }).pipe(
         Effect.provide(
-          ProjectionStore.layer.pipe(Layer.provideMerge(SqlitePersistence.layerMemory)),
+          ProjectionStore.layer.pipe(
+            Layer.provide(NodeCrypto.layerDigest),
+            Layer.provideMerge(SqlitePersistence.layerMemory),
+          ),
         ),
       ),
   );
@@ -515,7 +519,10 @@ describe("TextGeneration usage limits", () => {
         expect(harness.planRefusals).toEqual([true]);
       }).pipe(
         Effect.provide(
-          ProjectionStore.layer.pipe(Layer.provideMerge(SqlitePersistence.layerMemory)),
+          ProjectionStore.layer.pipe(
+            Layer.provide(NodeCrypto.layerDigest),
+            Layer.provideMerge(SqlitePersistence.layerMemory),
+          ),
         ),
       ),
   );
@@ -574,7 +581,12 @@ describe("TextGeneration usage limits", () => {
       expect(yield* harness.branch).toEqual({ branch: `from-${BACKUP}` });
       expect(harness.calls).toEqual([BACKUP]);
     }).pipe(
-      Effect.provide(ProjectionStore.layer.pipe(Layer.provideMerge(SqlitePersistence.layerMemory))),
+      Effect.provide(
+        ProjectionStore.layer.pipe(
+          Layer.provide(NodeCrypto.layerDigest),
+          Layer.provideMerge(SqlitePersistence.layerMemory),
+        ),
+      ),
     ),
   );
 
@@ -587,7 +599,12 @@ describe("TextGeneration usage limits", () => {
       expect(yield* harness.branch).toEqual({ branch: `from-${BACKUP}` });
       expect(harness.calls).toEqual([FAKE, BACKUP, BACKUP]);
     }).pipe(
-      Effect.provide(ProjectionStore.layer.pipe(Layer.provideMerge(SqlitePersistence.layerMemory))),
+      Effect.provide(
+        ProjectionStore.layer.pipe(
+          Layer.provide(NodeCrypto.layerDigest),
+          Layer.provideMerge(SqlitePersistence.layerMemory),
+        ),
+      ),
     ),
   );
 
@@ -604,7 +621,12 @@ describe("TextGeneration usage limits", () => {
       yield* Effect.flip(harness.branch);
       expect(harness.calls).toEqual([FAKE, BACKUP]);
     }).pipe(
-      Effect.provide(ProjectionStore.layer.pipe(Layer.provideMerge(SqlitePersistence.layerMemory))),
+      Effect.provide(
+        ProjectionStore.layer.pipe(
+          Layer.provide(NodeCrypto.layerDigest),
+          Layer.provideMerge(SqlitePersistence.layerMemory),
+        ),
+      ),
     ),
   );
 
@@ -618,7 +640,12 @@ describe("TextGeneration usage limits", () => {
       expect(harness.calls).toEqual([FAKE]);
       expect((yield* storedLimits).size).toBe(0);
     }).pipe(
-      Effect.provide(ProjectionStore.layer.pipe(Layer.provideMerge(SqlitePersistence.layerMemory))),
+      Effect.provide(
+        ProjectionStore.layer.pipe(
+          Layer.provide(NodeCrypto.layerDigest),
+          Layer.provideMerge(SqlitePersistence.layerMemory),
+        ),
+      ),
     ),
   );
 
@@ -632,7 +659,12 @@ describe("TextGeneration usage limits", () => {
         expect.objectContaining({ modelScope: "opus", resetAt: null }),
       ]);
     }).pipe(
-      Effect.provide(ProjectionStore.layer.pipe(Layer.provideMerge(SqlitePersistence.layerMemory))),
+      Effect.provide(
+        ProjectionStore.layer.pipe(
+          Layer.provide(NodeCrypto.layerDigest),
+          Layer.provideMerge(SqlitePersistence.layerMemory),
+        ),
+      ),
     ),
   );
 
@@ -644,7 +676,12 @@ describe("TextGeneration usage limits", () => {
       expect(yield* Effect.flip(harness.branch)).toBe(WEEKLY_LIMIT);
       expect(harness.calls).toEqual([FAKE]);
     }).pipe(
-      Effect.provide(ProjectionStore.layer.pipe(Layer.provideMerge(SqlitePersistence.layerMemory))),
+      Effect.provide(
+        ProjectionStore.layer.pipe(
+          Layer.provide(NodeCrypto.layerDigest),
+          Layer.provideMerge(SqlitePersistence.layerMemory),
+        ),
+      ),
     ),
   );
 
@@ -728,7 +765,10 @@ describe("TextGeneration usage limits", () => {
         expect(calls).toEqual([FAKE]);
       }).pipe(
         Effect.provide(
-          ProjectionStore.layer.pipe(Layer.provideMerge(SqlitePersistence.layerMemory)),
+          ProjectionStore.layer.pipe(
+            Layer.provide(NodeCrypto.layerDigest),
+            Layer.provideMerge(SqlitePersistence.layerMemory),
+          ),
         ),
       ),
   );

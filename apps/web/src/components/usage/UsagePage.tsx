@@ -99,6 +99,7 @@ import {
 } from "../WorkspaceBreadcrumb";
 import { WorkspacePageContainer } from "../WorkspacePageContainer";
 import { WorkspacePageActions, WorkspacePageHeader } from "../WorkspacePageHeader";
+import { UsageAccessQuestion, type UsageAccessPrompt } from "./UsageAccessDialog";
 import { UsageGapsNotice } from "./UsageGapsNotice";
 import { UsageLimitsSection } from "./UsageLimits";
 import { UsagePriceOverrides } from "./UsagePriceOverrides";
@@ -309,6 +310,15 @@ export function UsagePage() {
     reportFailure: false,
   });
 
+  const accessPrompts: UsageAccessPrompt[] = selectedEnvironments.flatMap((environment) =>
+    environment.accessRequests.map((request) => ({
+      environmentId: environment.environmentId,
+      environmentLabel: environment.label,
+      instanceId: request.instanceId,
+      driver: request.driver,
+    })),
+  );
+
   const canReadDiagnostics = selectedEnvironments.some(
     (environment) => environment.canReadDiagnostics,
   );
@@ -369,7 +379,7 @@ export function UsagePage() {
           }
           const refreshed = await refreshUsageLimits(
             environmentId,
-            (input) => refreshProviders({ environmentId, input }),
+            (input) => refreshProviders({ environmentId, input: { ...input, limitsOnly: true } }),
             automatic,
           );
           // A throttled or shared refresh answers nothing new, so it keeps the earlier outcome.
@@ -667,7 +677,9 @@ export function UsagePage() {
                     />
                   ))
               : null}
-            {selectedEnvironments.length === 0 ? (
+            {accessPrompts.length > 0 ? (
+              <UsageAccessQuestion prompts={accessPrompts} />
+            ) : selectedEnvironments.length === 0 ? (
               <p className="text-sm text-muted-foreground">
                 {environments.length === 0
                   ? showingLimits

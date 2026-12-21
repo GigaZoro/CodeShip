@@ -390,7 +390,7 @@ const clientLaunchHarness = (input: {
                 capabilities: { repositoryIdentity: true, quotaAwareAuto: true },
               } as never),
           }),
-          Layer.succeed(HostResources.HostResources, {
+          Layer.mock(HostResources.HostResources)({
             read: Effect.succeed({
               sampledAt: 1_000,
               cpuUtilization: 0.1,
@@ -457,6 +457,7 @@ it.effect(
           readonly round?: number;
           readonly generateTitle?: boolean;
           readonly message?: string;
+          readonly outputSchema?: { readonly type: "object" };
           readonly runtimeMode?: RuntimeMode;
           readonly targeted?: false;
           readonly overrideModel?: ModelSelection;
@@ -534,6 +535,20 @@ it.effect(
         });
         expect(idleTitled.result).toMatchObject({ code: "invalid_request" });
         expect(idleTitled.launched).toHaveLength(0);
+      }
+
+      // Clients that fill every optional field send a blank `message`: the thread starts idle.
+      for (const message of ["", " \n "]) {
+        const idle = yield* launchWith("full-access", "full-access", { title: "Fix", message });
+        expect(idle.launched).toHaveLength(1);
+        expect(idle.launched[0]?.initialMessage).toBeUndefined();
+        const schemaWithoutAsk = yield* launchWith("full-access", "full-access", {
+          title: "Fix",
+          message,
+          outputSchema: { type: "object" },
+        });
+        expect(schemaWithoutAsk.result).toMatchObject({ code: "invalid_request" });
+        expect(schemaWithoutAsk.launched).toHaveLength(0);
       }
 
       const aboveCeiling = yield* launchWith("auto-accept-edits", "full-access", {
@@ -2556,23 +2571,40 @@ it.effect("creating a project through MCP forwards a model default instead of dr
   Effect.gen(function* () {
     const harness = clientLaunchHarness({ runtimeModeCeiling: "full-access", launched: [] });
     const received: Array<unknown> = [];
+    const named: Array<{
+      readonly defaultModelSelection?: unknown;
+      readonly scripts?: readonly unknown[];
+    }> = [];
     const dependencies = Layer.merge(
       harness.dependencies,
-      Layer.mock(Project.ProjectService)({
-        create: (input) => {
-          received.push(input);
-          return Effect.succeed({
-            id: input.projectId,
-            title: input.title,
-            workspaceRoot: input.workspaceRoot,
-            defaultModelSelection: input.defaultModelSelection ?? null,
-            scripts: input.scripts ?? [],
-            createdAt: "2026-01-01T00:00:00.000Z",
-            updatedAt: "2026-01-01T00:00:00.000Z",
-            deletedAt: null,
-          });
-        },
-      }),
+      Layer.mergeAll(
+        Layer.mock(Project.ProjectService)({
+          create: (input) => {
+            received.push(input);
+            return Effect.succeed({
+              id: input.projectId,
+              title: input.title,
+              workspaceRoot: input.workspaceRoot,
+              defaultModelSelection: input.defaultModelSelection ?? null,
+              scripts: input.scripts ?? [],
+              createdAt: "2026-01-01T00:00:00.000Z",
+              updatedAt: "2026-01-01T00:00:00.000Z",
+              deletedAt: null,
+            });
+          },
+          getById: (id) => Effect.succeedSome({ ...deletedProject(id), deletedAt: null }),
+        }),
+        Layer.mock(ManagedProjectFolders.ManagedProjectFolders)({
+          namedProjectsRoot: "/projects",
+          createNamedProject: (input) =>
+            Effect.sync(() => named.push(input)).pipe(
+              Effect.as({
+                projectId: harness.projectId,
+                workspaceRoot: "/projects/client-target",
+              }),
+            ),
+        }),
+      ),
     );
     const toolkit = yield* ProjectToolkit.pipe(
       Effect.provide(
@@ -2596,6 +2628,30 @@ it.effect("creating a project through MCP forwards a model default instead of dr
     expect(received[0]).toMatchObject({
       defaultModelSelection: harness.modelSelection,
     });
+
+    // A project started from its title keeps its model default too.
+    const fromTitle = yield* toolkit
+      .handle("t3_project_create", {
+        title: "client-target",
+        defaultModelSelection: harness.modelSelection,
+      })
+      .pipe(Stream.unwrap, Stream.runCollect, Effect.provide(dependencies));
+    expect(fromTitle.at(-1)?.result).toMatchObject({ id: harness.projectId });
+    expect(named.at(-1)).toMatchObject({ defaultModelSelection: harness.modelSelection });
+
+    const accepted = yield* toolkit
+      .handle("t3_project_create", { title: "client-target", defaultModelSelection: null })
+      .pipe(Stream.unwrap, Stream.runCollect, Effect.provide(dependencies));
+    expect(accepted.at(-1)?.result).toMatchObject({ id: harness.projectId });
+
+    // An empty scripts list is an override (no scripts), not a request for the defaults.
+    for (const empty of [{ scripts: [] }, { trackedFolders: [] }]) {
+      const created = yield* toolkit
+        .handle("t3_project_create", { title: "client-target", ...empty })
+        .pipe(Stream.unwrap, Stream.runCollect, Effect.provide(dependencies));
+      expect(created.at(-1)?.result).toMatchObject({ id: harness.projectId });
+    }
+    expect(named.slice(-2).map((input) => input.scripts)).toEqual([[], undefined]);
   }),
 );
 
@@ -3145,7 +3201,7 @@ it.effect(
       const raceAdmissionDeps = Layer.mergeAll(
         Layer.succeed(HostProcess.Platform, "linux" as NodeJS.Platform),
         MemoryAdmission.layerTest(),
-        Layer.succeed(HostResources.HostResources, {
+        Layer.mock(HostResources.HostResources)({
           read: Effect.succeed({
             sampledAt: 1_000,
             cpuUtilization: 0.1,

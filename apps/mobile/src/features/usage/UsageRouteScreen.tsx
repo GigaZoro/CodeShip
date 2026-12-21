@@ -57,6 +57,7 @@ import { SettingsScreen } from "../settings/components/SettingsScreen";
 import { useUsage } from "../../state/usage";
 import { NativeWorkspaceTabActivityContext } from "../../native/v5-workspace-context";
 import { SettingsSection } from "../settings/components/SettingsSection";
+import { UsageAccessCard, type UsageAccessPrompt } from "./UsageAccessCard";
 import { UsageDailyChart } from "./UsageDailyChart";
 import { toggleUsageEnvironment } from "./usageEnvironmentSelection";
 import { usageEnvironmentStatus } from "./usageEnvironmentStatus";
@@ -161,6 +162,13 @@ function UsageScreen(props: {
   const { coverage, sourceMessages } = usageNotices(usage, selectedEnvironments, requestedWindow);
   const canReadDiagnostics = selectedEnvironments.some(
     (environment) => environment.canReadDiagnostics,
+  );
+  const accessPrompts: UsageAccessPrompt[] = selectedEnvironments.flatMap((environment) =>
+    environment.accessRequests.map((request) => ({
+      ...request,
+      environmentId: environment.environmentId,
+      environmentLabel: environment.label,
+    })),
   );
 
   const days = enumerateDays(shownWindow.sinceDay, shownWindow.untilDay);
@@ -336,7 +344,9 @@ function UsageScreen(props: {
               entering={FadeIn.duration(160).reduceMotion(ReduceMotion.System)}
               className="gap-6"
             >
-              {showingLimits ? (
+              {accessPrompts.length > 0 ? (
+                <UsageAccessCard prompts={accessPrompts} />
+              ) : showingLimits ? (
                 <UsageLimitsSection
                   failedLabels={limits.failedLabels}
                   selectedEnvironmentIds={selectedEnvironmentIds}

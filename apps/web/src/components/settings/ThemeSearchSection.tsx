@@ -443,10 +443,15 @@ export function ThemeSearchSection({
                     <div className="min-w-0 flex-1">
                       <h4 className="truncate text-sm font-medium">{extension.name}</h4>
                       <p className="truncate text-muted-foreground text-xs">
-                        {t("{publisher} · {count} downloads", {
-                          publisher: extension.publisher,
-                          count: formatDownloads(extension.downloadCount),
-                        })}
+                        {tn(
+                          extension.downloadCount,
+                          "{publisher} · {count} download",
+                          "{publisher} · {count} downloads",
+                          {
+                            publisher: extension.publisher,
+                            count: formatDownloads(extension.downloadCount),
+                          },
+                        )}
                       </p>
                     </div>
                   </div>

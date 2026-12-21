@@ -930,7 +930,7 @@ const boxToolkitLayer = (
         MemoryAdmission.layerTest(),
         hostMetrics === undefined
           ? Layer.empty
-          : Layer.succeed(HostResources.HostResources, { read: Effect.succeed(hostMetrics) }),
+          : Layer.mock(HostResources.HostResources)({ read: Effect.succeed(hostMetrics) }),
       ),
     ),
     Layer.provide(NodeServices.layer),
@@ -1013,7 +1013,7 @@ const makeLaptop = (
     });
     const layerOrchestrator = Layer.mergeAll(
       layerDatabase,
-      ProjectionStore.layer.pipe(Layer.provide(layerDatabase)),
+      ProjectionStore.layer.pipe(Layer.provide(NodeCrypto.layer), Layer.provide(layerDatabase)),
       ProviderReplayHarness.layerWithRegistry(
         { name: "remote-delegation-laptop" },
         adapterRegistry,
@@ -1089,7 +1089,7 @@ const makeLaptop = (
       Layer.provide(
         hostMetrics === undefined
           ? Layer.empty
-          : Layer.succeed(HostResources.HostResources, {
+          : Layer.mock(HostResources.HostResources)({
               read: Effect.succeed(hostMetrics),
             }),
       ),

@@ -31,6 +31,7 @@ import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
 import * as Path from "effect/Path";
 import * as Option from "effect/Option";
+import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as Layer from "effect/Layer";
 
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
@@ -1167,370 +1168,370 @@ const seedRollbackHistory = (name: string) =>
     };
   });
 
-it.layer(ProjectionStore.layer.pipe(Layer.provideMerge(SqlitePersistence.layerMemory)))(
-  "rollback history reads",
-  (it) => {
-    it.effect("rolls back later terminal runs despite obsolete unrelated SQLite payloads", () =>
-      Effect.gen(function* () {
-        const history = yield* seedRollbackHistory("rollback-history");
-        const sql = yield* SqlClient.SqlClient;
-        const { threadId, runId, nodeId, checkpointId } = history;
-        yield* sql`
+const layerProjections = ProjectionStore.layer.pipe(
+  Layer.provide(NodeCrypto.layerDigest),
+  Layer.provideMerge(SqlitePersistence.layerMemory),
+);
+
+it.layer(layerProjections)("rollback history reads", (it) => {
+  it.effect("rolls back later terminal runs despite obsolete unrelated SQLite payloads", () =>
+    Effect.gen(function* () {
+      const history = yield* seedRollbackHistory("rollback-history");
+      const sql = yield* SqlClient.SqlClient;
+      const { threadId, runId, nodeId, checkpointId } = history;
+      yield* sql`
           INSERT INTO orchestration_v2_projection_turn_items (
             turn_item_id, thread_id, run_id, node_id, provider_thread_id, provider_turn_id,
             parent_item_id, ordinal, type, status, updated_at, payload_json
           ) VALUES ('rollback-obsolete-transcript', ${threadId}, ${runId(1)}, ${nodeId(1)},
             NULL, NULL, NULL, 1, 'assistant_message', 'completed', ${DateTime.formatIso(history.now)},
             '{"obsolete":"transcript"}')`;
-        yield* sql`UPDATE orchestration_v2_projection_runs
+      yield* sql`UPDATE orchestration_v2_projection_runs
           SET payload_json = '{"obsolete":"run"}' WHERE run_id = ${runId(1)}`;
-        yield* sql`UPDATE orchestration_v2_projection_nodes
+      yield* sql`UPDATE orchestration_v2_projection_nodes
           SET payload_json = '{"obsolete":"node"}' WHERE node_id = ${nodeId(1)}`;
-        yield* sql`UPDATE orchestration_v2_projection_checkpoints
+      yield* sql`UPDATE orchestration_v2_projection_checkpoints
           SET payload_json = json_set(payload_json, '$.files', 'obsolete file summary')
           WHERE checkpoint_id IN (${checkpointId(0)}, ${checkpointId(1)}, ${checkpointId(7)}, ${checkpointId(8)})`;
-        assert.equal(
-          (yield* Effect.exit(history.store.getThreadProjection(threadId)))._tag,
-          "Failure",
-        );
+      assert.equal(
+        (yield* Effect.exit(history.store.getThreadProjection(threadId)))._tag,
+        "Failure",
+      );
 
-        const [kept, discarded] = yield* history.starMessages([2, 3, 5]);
-        assert.isDefined(kept);
-        assert.isDefined(discarded);
-        yield* sql`UPDATE orchestration_v2_projection_messages
+      const [kept, discarded] = yield* history.starMessages([2, 3, 5]);
+      assert.isDefined(kept);
+      assert.isDefined(discarded);
+      yield* sql`UPDATE orchestration_v2_projection_messages
           SET payload_json = '{"obsolete":"message"}' WHERE message_id = ${discarded!}`;
-        yield* history.rollback(2);
-        assert.deepEqual((yield* history.store.getThread(threadId)).starredMessageIds, [kept]);
+      yield* history.rollback(2);
+      assert.deepEqual((yield* history.store.getThread(threadId)).starredMessageIds, [kept]);
 
-        assert.deepEqual(history.rollbackCounts, [4]);
-        assert.deepEqual(history.restored, [checkpointId(2)]);
-        assert.sameMembers(history.deletedRefs, [3, 4, 5, 6].map(checkpointId));
-        const runs = yield* sql<{ ordinal: number; status: string }>`
+      assert.deepEqual(history.rollbackCounts, [4]);
+      assert.deepEqual(history.restored, [checkpointId(2)]);
+      assert.sameMembers(history.deletedRefs, [3, 4, 5, 6].map(checkpointId));
+      const runs = yield* sql<{ ordinal: number; status: string }>`
           SELECT ordinal, status FROM orchestration_v2_projection_runs
           WHERE thread_id = ${threadId} ORDER BY ordinal`;
-        assert.deepEqual(
-          runs.map((run) => run.status),
-          [
-            "completed",
-            "completed",
-            "rolled_back",
-            "rolled_back",
-            "rolled_back",
-            "rolled_back",
-            "rolled_back",
-          ],
-        );
-        const nodes = yield* sql<{ status: string }>`
+      assert.deepEqual(
+        runs.map((run) => run.status),
+        [
+          "completed",
+          "completed",
+          "rolled_back",
+          "rolled_back",
+          "rolled_back",
+          "rolled_back",
+          "rolled_back",
+        ],
+      );
+      const nodes = yield* sql<{ status: string }>`
           SELECT status FROM orchestration_v2_projection_nodes
           WHERE thread_id = ${threadId} ORDER BY node_id`;
-        assert.deepEqual(
-          nodes.map((node) => node.status),
-          runs.map((run) => run.status),
-        );
-        const checkpoints = yield* sql<{ status: string }>`
+      assert.deepEqual(
+        nodes.map((node) => node.status),
+        runs.map((run) => run.status),
+      );
+      const checkpoints = yield* sql<{ status: string }>`
           SELECT status FROM orchestration_v2_projection_checkpoints
           WHERE thread_id = ${threadId} AND scope_id != ${history.repositoryScopeId}
           ORDER BY ordinal_within_scope`;
-        assert.deepEqual(
-          checkpoints.map((checkpoint) => checkpoint.status),
-          ["ready", "ready", "ready", "stale", "stale", "stale", "stale", "stale", "ready"],
-        );
-        // The repository keeps its state at the target and loses what the discarded runs recorded,
-        // including the snapshots that have no record.
-        const repositoryCheckpoints = yield* sql<{ status: string }>`
+      assert.deepEqual(
+        checkpoints.map((checkpoint) => checkpoint.status),
+        ["ready", "ready", "ready", "stale", "stale", "stale", "stale", "stale", "ready"],
+      );
+      // The repository keeps its state at the target and loses what the discarded runs recorded,
+      // including the snapshots that have no record.
+      const repositoryCheckpoints = yield* sql<{ status: string }>`
           SELECT status FROM orchestration_v2_projection_checkpoints
           WHERE scope_id = ${history.repositoryScopeId} ORDER BY ordinal_within_scope`;
-        assert.deepEqual(
-          repositoryCheckpoints.map((checkpoint) => checkpoint.status),
-          ["ready", "stale"],
-        );
-        assert.deepEqual(history.discardedRepositoryOrdinals, [3, 4, 5, 6]);
-      }),
-    );
+      assert.deepEqual(
+        repositoryCheckpoints.map((checkpoint) => checkpoint.status),
+        ["ready", "stale"],
+      );
+      assert.deepEqual(history.discardedRepositoryOrdinals, [3, 4, 5, 6]);
+    }),
+  );
 
-    it.effect.each([
-      {
-        laterStatus: "waiting",
-        failure: null,
-        rollbackCounts: [4],
-        statuses: [
-          "completed",
-          "completed",
-          "rolled_back",
-          "rolled_back",
-          "rolled_back",
-          "rolled_back",
-          "rolled_back",
-        ],
-      },
-      {
-        laterStatus: "running",
-        failure: CheckpointRollbackService.LATER_RUN_ACTIVE_MESSAGE,
-        rollbackCounts: [],
-        statuses: [
-          "completed",
-          "completed",
-          "completed",
-          "interrupted",
-          "failed",
-          "running",
-          "rolled_back",
-        ],
-      },
-    ])(
-      "rolls back past a $laterStatus later run only once its turn has ended",
-      ({ laterStatus, failure, rollbackCounts, statuses }) =>
-        Effect.gen(function* () {
-          const history = yield* seedRollbackHistory(`rollback-history-later-${laterStatus}`);
-          const sql = yield* SqlClient.SqlClient;
-          // A `waiting` run ended its turn, but its checkpoint capture never committed.
-          yield* sql`UPDATE orchestration_v2_projection_runs
+  it.effect.each([
+    {
+      laterStatus: "waiting",
+      failure: null,
+      rollbackCounts: [4],
+      statuses: [
+        "completed",
+        "completed",
+        "rolled_back",
+        "rolled_back",
+        "rolled_back",
+        "rolled_back",
+        "rolled_back",
+      ],
+    },
+    {
+      laterStatus: "running",
+      failure: CheckpointRollbackService.LATER_RUN_ACTIVE_MESSAGE,
+      rollbackCounts: [],
+      statuses: [
+        "completed",
+        "completed",
+        "completed",
+        "interrupted",
+        "failed",
+        "running",
+        "rolled_back",
+      ],
+    },
+  ])(
+    "rolls back past a $laterStatus later run only once its turn has ended",
+    ({ laterStatus, failure, rollbackCounts, statuses }) =>
+      Effect.gen(function* () {
+        const history = yield* seedRollbackHistory(`rollback-history-later-${laterStatus}`);
+        const sql = yield* SqlClient.SqlClient;
+        // A `waiting` run ended its turn, but its checkpoint capture never committed.
+        yield* sql`UPDATE orchestration_v2_projection_runs
             SET status = ${laterStatus}, payload_json = json_set(payload_json,
               '$.status', ${laterStatus}, '$.completedAt', NULL, '$.checkpointId', NULL)
             WHERE run_id = ${history.runId(6)}`;
 
-          const outcome = yield* history.rollback(2).pipe(
-            Effect.as(null),
-            Effect.catchTags({
-              CheckpointRollbackExecutionError: (error) =>
-                Effect.succeed(CheckpointRollbackService.rollbackFailureClientMessage(error)),
-            }),
-          );
+        const outcome = yield* history.rollback(2).pipe(
+          Effect.as(null),
+          Effect.catchTags({
+            CheckpointRollbackExecutionError: (error) =>
+              Effect.succeed(CheckpointRollbackService.rollbackFailureClientMessage(error)),
+          }),
+        );
 
-          assert.equal(outcome, failure);
-          assert.deepEqual(history.rollbackCounts, rollbackCounts);
-          const runs = yield* sql<{ status: string }>`
+        assert.equal(outcome, failure);
+        assert.deepEqual(history.rollbackCounts, rollbackCounts);
+        const runs = yield* sql<{ status: string }>`
             SELECT status FROM orchestration_v2_projection_runs
             WHERE thread_id = ${history.threadId} ORDER BY ordinal`;
-          assert.deepEqual(
-            runs.map((run) => run.status),
-            statuses,
-          );
-        }),
-    );
-    it.effect(
-      "records the background work a rollback stopped on the latest run that stays, without what the rolled-back runs started",
-      () =>
-        Effect.gen(function* () {
-          const history = yield* seedRollbackHistory("rollback-history-records");
-          yield* history.startBackgroundWork(1, "toolu_kept");
-          yield* history.startBackgroundWork(4, "toolu_rolled_back");
-          yield* history.startBackgroundWork(4, "agent-rolled-back");
-          const kept = {
-            kind: "shell",
-            label: "npm run dev (id dev-server)",
-            id: "dev-server",
-            nativeItemId: "toolu_kept",
-          } as const;
-          // A run about to go already lost work: its own, and work an earlier turn started.
-          yield* history.recordLoss(4, [
-            kept,
-            {
-              kind: "shell",
-              label: "sleep 600 (id later)",
-              id: "later",
-              nativeItemId: "toolu_rolled_back",
-            },
-          ]);
-          history.lostBackgroundTasks.push(
-            {
-              taskId: "dev-server",
-              kind: "command",
-              description: "npm run dev",
-              nativeItemId: "toolu_kept",
-            },
-            {
-              taskId: "later",
-              kind: "command",
-              description: "sleep 600",
-              nativeItemId: "toolu_rolled_back",
-            },
-            // Started by a subagent that a rolled-back run launched.
-            {
-              taskId: "watcher",
-              kind: "command",
-              description: "tail -f build.log",
-              parentTaskId: "agent-rolled-back",
-            },
-            // That background subagent itself, which no roster lists.
-            {
-              taskId: "agent-rolled-back",
-              kind: "subagent",
-              description: "Watch the build",
-              nativeItemId: "toolu_agent_rolled_back",
-            },
-          );
-
-          yield* history.rollback(2);
-
-          const keptRunId = history.runId(2);
-          const { runs } = yield* history.store.getThreadRecords(history.threadId, ["runs"], {
-            runIds: [keptRunId, history.runId(4)],
-          });
-          assert.deepEqual(
-            runs.map((run) => [run.id, run.restartCancelledBackgroundWork]),
-            [
-              [keptRunId, [kept]],
-              [history.runId(4), [kept]],
-            ],
-          );
-          const notice = history.committed.find(
-            (event) =>
-              event.type === "turn-item.updated" &&
-              event.payload.id === backgroundWorkStoppedNoticeId(keptRunId),
-          );
-          assert.deepInclude(notice?.payload, {
-            type: "system_notice",
-            runId: keptRunId,
-            title: "Conversation rewound",
-            message: [
-              "Rewinding the conversation ended the agent process and stopped background work before it finished:",
-              "- shell: npm run dev (id dev-server)",
-            ].join("\n"),
-          });
-        }),
-    );
-    it.effect(
-      "a later rollback drops the work it discards from the records of runs an earlier rollback removed",
-      () =>
-        Effect.gen(function* () {
-          const history = yield* seedRollbackHistory("rollback-history-repeat-discard");
-          yield* history.startBackgroundWork(2, "toolu_watch");
-          const watch = {
-            kind: "shell",
-            label: "tail -f build.log (id watch)",
-            id: "watch",
-            nativeItemId: "toolu_watch",
-          } as const;
-          // A Stop during run 3 lost the command run 2 started.
-          yield* history.recordLoss(3, [watch]);
-          const recorded = history.store
-            .getThreadRecords(history.threadId, ["runs"], { runIds: [history.runId(3)] })
-            .pipe(Effect.map(({ runs }) => runs[0]?.restartCancelledBackgroundWork));
-
-          yield* history.rollback(2);
-          assert.deepEqual(yield* recorded, [watch]);
-
-          yield* history.rollback(1);
-          assert.deepEqual(yield* recorded, []);
-        }),
-    );
-    it.effect(
-      "a rollback that fails after the provider closed its process records all it ran on the latest run",
-      () =>
-        Effect.gen(function* () {
-          const history = yield* seedRollbackHistory("rollback-history-failure");
-          const tasks = [
-            { taskId: "dev-server", kind: "command", description: "npm run dev" },
-            { taskId: "later", kind: "command", description: "sleep 600" },
-          ] as const;
-          yield* history.listBackgroundTasks(tasks);
-          history.lostBackgroundTasks.push(...tasks);
-          history.failure.restore = true;
-
-          assert.isTrue(Exit.isFailure(yield* Effect.exit(history.rollback(2))));
-
-          const latestRunId = history.runId(6);
-          const records = yield* history.store.getThreadRecords(
-            history.threadId,
-            ["runs", "providerThreads", "turnItems"],
-            { runIds: [latestRunId], turnItemRunIds: [latestRunId] },
-          );
-          assert.deepEqual(
-            records.runs.map((run) => [run.status, run.restartCancelledBackgroundWork]),
-            [
-              [
-                "cancelled",
-                [
-                  {
-                    kind: "shell",
-                    label: "npm run dev (id dev-server)",
-                    id: "dev-server",
-                  },
-                  { kind: "shell", label: "sleep 600 (id later)", id: "later" },
-                ],
-              ],
-            ],
-          );
-          assert.deepEqual(
-            records.providerThreads.find((thread) => thread.id === history.providerThreadId)
-              ?.pendingBackgroundTasks,
-            [],
-          );
-          assert.equal(
-            records.turnItems.find((item) => item.id === backgroundWorkStoppedNoticeId(latestRunId))
-              ?.title,
-            "Agent process ended",
-          );
-        }),
-    );
-    it.effect("rewinds the conversation to a run whose snapshot capture failed", () =>
-      Effect.gen(function* () {
-        const history = yield* seedRollbackHistory("rollback-failed-snapshot");
-        const sql = yield* SqlClient.SqlClient;
-        yield* sql`UPDATE orchestration_v2_projection_checkpoints
-          SET status = 'error', payload_json = json_set(payload_json, '$.status', 'error')
-          WHERE checkpoint_id = ${history.checkpointId(2)}`;
-
-        yield* history.rollback(2, false);
-
-        assert.deepEqual(history.rollbackCounts, [4]);
-        assert.deepEqual(history.restored, []);
+        assert.deepEqual(
+          runs.map((run) => run.status),
+          statuses,
+        );
       }),
-    );
-    it.effect(
-      "rewinds stopped runs repeatedly without counting discarded provider turns again",
-      () =>
-        Effect.gen(function* () {
-          const history = yield* seedRollbackHistory("rollback-history-repeat");
-          yield* history.rollback(5);
-          yield* history.rollback(2);
-          yield* history.rollback(0);
-          yield* history.rollback(0);
-
-          assert.deepEqual(history.rollbackCounts, [1, 3, 3]);
-          assert.sameMembers(history.deletedRefs, [1, 2, 3, 4, 5, 6].map(history.checkpointId));
-          assert.sameMembers(
-            history.committed
-              .filter((event) => event.type === "run.updated")
-              .map((event) => event.payload.id),
-            [1, 2, 3, 4, 5, 6].map(history.runId),
-          );
-          const records = yield* history.store.getThreadRecords(history.threadId, [
-            "runs",
-            "nodes",
-            "checkpoints",
-          ]);
-          assert.isTrue(records.runs.every((run) => run.status === "rolled_back"));
-          assert.isTrue(records.nodes.every((node) => node.status === "rolled_back"));
-          assert.sameMembers(
-            records.checkpoints
-              .filter((checkpoint) => checkpoint.status === "ready")
-              .map((checkpoint) => checkpoint.id),
-            [history.checkpointId(0), history.checkpointId(8)],
-          );
-        }),
-    );
-
-    it.effect("skips a pending rollback once the thread is deleted", () =>
+  );
+  it.effect(
+    "records the background work a rollback stopped on the latest run that stays, without what the rolled-back runs started",
+    () =>
       Effect.gen(function* () {
-        const history = yield* seedRollbackHistory("rollback-deleted");
-        const thread = yield* history.store.getThread(history.threadId);
-        yield* history.store.apply({
-          id: EventId.make("rollback-history-deleted"),
-          type: "thread.deleted",
-          threadId: history.threadId,
-          providerInstanceId: thread.providerInstanceId,
-          occurredAt: history.now,
-          payload: { ...thread, deletedAt: history.now, updatedAt: history.now },
-        });
+        const history = yield* seedRollbackHistory("rollback-history-records");
+        yield* history.startBackgroundWork(1, "toolu_kept");
+        yield* history.startBackgroundWork(4, "toolu_rolled_back");
+        yield* history.startBackgroundWork(4, "agent-rolled-back");
+        const kept = {
+          kind: "shell",
+          label: "npm run dev (id dev-server)",
+          id: "dev-server",
+          nativeItemId: "toolu_kept",
+        } as const;
+        // A run about to go already lost work: its own, and work an earlier turn started.
+        yield* history.recordLoss(4, [
+          kept,
+          {
+            kind: "shell",
+            label: "sleep 600 (id later)",
+            id: "later",
+            nativeItemId: "toolu_rolled_back",
+          },
+        ]);
+        history.lostBackgroundTasks.push(
+          {
+            taskId: "dev-server",
+            kind: "command",
+            description: "npm run dev",
+            nativeItemId: "toolu_kept",
+          },
+          {
+            taskId: "later",
+            kind: "command",
+            description: "sleep 600",
+            nativeItemId: "toolu_rolled_back",
+          },
+          // Started by a subagent that a rolled-back run launched.
+          {
+            taskId: "watcher",
+            kind: "command",
+            description: "tail -f build.log",
+            parentTaskId: "agent-rolled-back",
+          },
+          // That background subagent itself, which no roster lists.
+          {
+            taskId: "agent-rolled-back",
+            kind: "subagent",
+            description: "Watch the build",
+            nativeItemId: "toolu_agent_rolled_back",
+          },
+        );
 
         yield* history.rollback(2);
 
-        assert.deepEqual(history.rollbackCounts, []);
-        assert.deepEqual(history.restored, []);
-        assert.deepEqual(history.committed, []);
+        const keptRunId = history.runId(2);
+        const { runs } = yield* history.store.getThreadRecords(history.threadId, ["runs"], {
+          runIds: [keptRunId, history.runId(4)],
+        });
+        assert.deepEqual(
+          runs.map((run) => [run.id, run.restartCancelledBackgroundWork]),
+          [
+            [keptRunId, [kept]],
+            [history.runId(4), [kept]],
+          ],
+        );
+        const notice = history.committed.find(
+          (event) =>
+            event.type === "turn-item.updated" &&
+            event.payload.id === backgroundWorkStoppedNoticeId(keptRunId),
+        );
+        assert.deepInclude(notice?.payload, {
+          type: "system_notice",
+          runId: keptRunId,
+          title: "Conversation rewound",
+          message: [
+            "Rewinding the conversation ended the agent process and stopped background work before it finished:",
+            "- shell: npm run dev (id dev-server)",
+          ].join("\n"),
+        });
       }),
-    );
-  },
-);
+  );
+  it.effect(
+    "a later rollback drops the work it discards from the records of runs an earlier rollback removed",
+    () =>
+      Effect.gen(function* () {
+        const history = yield* seedRollbackHistory("rollback-history-repeat-discard");
+        yield* history.startBackgroundWork(2, "toolu_watch");
+        const watch = {
+          kind: "shell",
+          label: "tail -f build.log (id watch)",
+          id: "watch",
+          nativeItemId: "toolu_watch",
+        } as const;
+        // A Stop during run 3 lost the command run 2 started.
+        yield* history.recordLoss(3, [watch]);
+        const recorded = history.store
+          .getThreadRecords(history.threadId, ["runs"], { runIds: [history.runId(3)] })
+          .pipe(Effect.map(({ runs }) => runs[0]?.restartCancelledBackgroundWork));
+
+        yield* history.rollback(2);
+        assert.deepEqual(yield* recorded, [watch]);
+
+        yield* history.rollback(1);
+        assert.deepEqual(yield* recorded, []);
+      }),
+  );
+  it.effect(
+    "a rollback that fails after the provider closed its process records all it ran on the latest run",
+    () =>
+      Effect.gen(function* () {
+        const history = yield* seedRollbackHistory("rollback-history-failure");
+        const tasks = [
+          { taskId: "dev-server", kind: "command", description: "npm run dev" },
+          { taskId: "later", kind: "command", description: "sleep 600" },
+        ] as const;
+        yield* history.listBackgroundTasks(tasks);
+        history.lostBackgroundTasks.push(...tasks);
+        history.failure.restore = true;
+
+        assert.isTrue(Exit.isFailure(yield* Effect.exit(history.rollback(2))));
+
+        const latestRunId = history.runId(6);
+        const records = yield* history.store.getThreadRecords(
+          history.threadId,
+          ["runs", "providerThreads", "turnItems"],
+          { runIds: [latestRunId], turnItemRunIds: [latestRunId] },
+        );
+        assert.deepEqual(
+          records.runs.map((run) => [run.status, run.restartCancelledBackgroundWork]),
+          [
+            [
+              "cancelled",
+              [
+                {
+                  kind: "shell",
+                  label: "npm run dev (id dev-server)",
+                  id: "dev-server",
+                },
+                { kind: "shell", label: "sleep 600 (id later)", id: "later" },
+              ],
+            ],
+          ],
+        );
+        assert.deepEqual(
+          records.providerThreads.find((thread) => thread.id === history.providerThreadId)
+            ?.pendingBackgroundTasks,
+          [],
+        );
+        assert.equal(
+          records.turnItems.find((item) => item.id === backgroundWorkStoppedNoticeId(latestRunId))
+            ?.title,
+          "Agent process ended",
+        );
+      }),
+  );
+  it.effect("rewinds the conversation to a run whose snapshot capture failed", () =>
+    Effect.gen(function* () {
+      const history = yield* seedRollbackHistory("rollback-failed-snapshot");
+      const sql = yield* SqlClient.SqlClient;
+      yield* sql`UPDATE orchestration_v2_projection_checkpoints
+          SET status = 'error', payload_json = json_set(payload_json, '$.status', 'error')
+          WHERE checkpoint_id = ${history.checkpointId(2)}`;
+
+      yield* history.rollback(2, false);
+
+      assert.deepEqual(history.rollbackCounts, [4]);
+      assert.deepEqual(history.restored, []);
+    }),
+  );
+  it.effect("rewinds stopped runs repeatedly without counting discarded provider turns again", () =>
+    Effect.gen(function* () {
+      const history = yield* seedRollbackHistory("rollback-history-repeat");
+      yield* history.rollback(5);
+      yield* history.rollback(2);
+      yield* history.rollback(0);
+      yield* history.rollback(0);
+
+      assert.deepEqual(history.rollbackCounts, [1, 3, 3]);
+      assert.sameMembers(history.deletedRefs, [1, 2, 3, 4, 5, 6].map(history.checkpointId));
+      assert.sameMembers(
+        history.committed
+          .filter((event) => event.type === "run.updated")
+          .map((event) => event.payload.id),
+        [1, 2, 3, 4, 5, 6].map(history.runId),
+      );
+      const records = yield* history.store.getThreadRecords(history.threadId, [
+        "runs",
+        "nodes",
+        "checkpoints",
+      ]);
+      assert.isTrue(records.runs.every((run) => run.status === "rolled_back"));
+      assert.isTrue(records.nodes.every((node) => node.status === "rolled_back"));
+      assert.sameMembers(
+        records.checkpoints
+          .filter((checkpoint) => checkpoint.status === "ready")
+          .map((checkpoint) => checkpoint.id),
+        [history.checkpointId(0), history.checkpointId(8)],
+      );
+    }),
+  );
+
+  it.effect("skips a pending rollback once the thread is deleted", () =>
+    Effect.gen(function* () {
+      const history = yield* seedRollbackHistory("rollback-deleted");
+      const thread = yield* history.store.getThread(history.threadId);
+      yield* history.store.apply({
+        id: EventId.make("rollback-history-deleted"),
+        type: "thread.deleted",
+        threadId: history.threadId,
+        providerInstanceId: thread.providerInstanceId,
+        occurredAt: history.now,
+        payload: { ...thread, deletedAt: history.now, updatedAt: history.now },
+      });
+
+      yield* history.rollback(2);
+
+      assert.deepEqual(history.rollbackCounts, []);
+      assert.deepEqual(history.restored, []);
+      assert.deepEqual(history.committed, []);
+    }),
+  );
+});

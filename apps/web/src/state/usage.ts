@@ -1,6 +1,7 @@
 import { useAtomValue } from "@effect/atom-react";
 import { t } from "~/i18n";
 import {
+  AuthProvidersManageScope,
   AuthDiagnosticsReadScope,
   type EnvironmentId,
   type UsageProviderKind,
@@ -11,7 +12,10 @@ import {
   usageRefreshingEnvironmentIdsAtom,
   usageSummaryInput,
 } from "@t3tools/client-runtime/state/usage";
-import { resolveUsageAccess } from "@t3tools/client-runtime/state/usage-access";
+import {
+  resolveUsageAccess,
+  unansweredUsageAccessRequests,
+} from "@t3tools/client-runtime/state/usage-access";
 import { AsyncResult, Atom } from "effect/reactivity";
 import { useState } from "react";
 
@@ -19,7 +23,7 @@ import { appAtomRegistry } from "../rpc/atomRegistry";
 import { environmentPresentations } from "./presentation";
 import { formatEnvironmentQueryError } from "./query";
 import { serverEnvironment } from "./server";
-import { environmentSession, readEnvironmentScope } from "./session";
+import { environmentSession, readEnvironmentScope, sessionHasScope } from "./session";
 
 import {
   equalUsageStatuses,
@@ -57,6 +61,7 @@ const usageByWindowAtom = Atom.family((windowKey: string | null) =>
           isConnected,
           ...access,
           modelFilter,
+          accessRequests: [],
           summary: null,
           usageSettingsKey,
         });
@@ -75,6 +80,11 @@ const usageByWindowAtom = Atom.family((windowKey: string | null) =>
         isPending: result.waiting || result._tag === "Initial",
         modelFilter,
         canReadDiagnostics: true,
+        accessRequests: unansweredUsageAccessRequests({
+          canAnswer: sessionHasScope(sessionResult, AuthProvidersManageScope),
+          summary,
+          config: get(serverEnvironment.configValueAtom(environmentId)),
+        }),
         isConnected,
         error:
           result._tag === "Failure"

@@ -380,7 +380,7 @@ export function ReviewThreadCard({
           {thread.isResolved ? t("Resolved") : t("Open")} ·{" "}
           {tn(commentCount, "{count} comment", "{count} comments")}
         </button>
-        {thread.isOutdated ? <span>{t("outdated")}</span> : null}
+        {thread.isOutdated ? <span>{t("Outdated")}</span> : null}
         {onFix ? (
           <Button
             size="compact"

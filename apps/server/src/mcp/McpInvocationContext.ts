@@ -16,6 +16,7 @@ import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
+import type { McpToolExposureMode } from "@t3tools/provider-core/server/mcpSession";
 import { DEFAULT_HOSTED_APP_URL } from "@t3tools/shared/connectAuth";
 import {
   formatThreadLink,
@@ -223,6 +224,8 @@ export interface McpInvocationScope {
   /** False when the calling thread's project is on no forge T3 reads; `/mcp` reads it per request. */
   readonly forge?: boolean;
   readonly assignment?: McpReviewAssignmentScope;
+  /** Set from `t3-tool-exposure` when an ACP client defers optional T3 MCP tools. */
+  readonly toolExposure?: McpToolExposureMode | undefined;
 }
 
 /**

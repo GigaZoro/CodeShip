@@ -1061,10 +1061,7 @@ function ResourceTelemetryDiagnosticsBody({
                 value={allT3 ? String(allT3.processCount) : "..."}
                 detail={
                   allT3
-                    ? t("{starts} starts · {exits} exits", {
-                        starts: allT3.processStarts,
-                        exits: allT3.processExits,
-                      })
+                    ? `${tn(allT3.processStarts, "{count} start", "{count} starts")} · ${tn(allT3.processExits, "{count} exit", "{count} exits")}`
                     : undefined
                 }
               />

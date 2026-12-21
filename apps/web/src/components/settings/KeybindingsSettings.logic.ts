@@ -308,7 +308,15 @@ const KEYBINDING_GROUPS = [
   {
     id: "navigation",
     title: msg("Navigation"),
-    prefixes: ["sidebar", "rightPanel", "commandPalette", "filePicker", "projectSearch", "editor"],
+    prefixes: [
+      "navigation",
+      "sidebar",
+      "rightPanel",
+      "commandPalette",
+      "filePicker",
+      "projectSearch",
+      "editor",
+    ],
   },
   { id: "threads", title: msg("Threads"), prefixes: ["thread", "chat", "pullRequest"] },
   { id: "composer", title: msg("Composer"), prefixes: ["composer", "modelPicker"] },
@@ -420,6 +428,7 @@ export function buildKeybindingRows(
 export function filterKeybindingRows(
   rows: ReadonlyArray<KeybindingRow>,
   query: string,
+  platform = navigator.platform,
 ): ReadonlyArray<KeybindingRow> {
   const normalizedQuery = query.trim().toLowerCase();
   if (normalizedQuery.length === 0) return rows;
@@ -428,6 +437,8 @@ export function filterKeybindingRows(
       row.command.toLowerCase().includes(normalizedQuery) ||
       commandLabel(row.command).toLowerCase().includes(normalizedQuery) ||
       row.key.toLowerCase().includes(normalizedQuery) ||
+      // The row shows the platform label ("Ctrl+K"), not the stored "mod+k".
+      formatShortcutLabel(row.binding.shortcut, platform).toLowerCase().includes(normalizedQuery) ||
       row.when.toLowerCase().includes(normalizedQuery) ||
       describeWhenCondition(row.binding.whenAst).toLowerCase().includes(normalizedQuery) ||
       row.source.toLowerCase().includes(normalizedQuery)
@@ -491,28 +502,109 @@ export function buildKeybindingCommandOptions(
   return [...commands].toSorted((left, right) => compareCommands(left, right, commandLabel));
 }
 
+const COMMAND_LABELS: Partial<Record<KeybindingCommand, Message>> = {
+  "workspace.focusNext": msg("Focus Next Workspace Area"),
+  "workspace.focusPrevious": msg("Focus Previous Workspace Area"),
+  "composer.sendAlternate": msg("Composer: Opposite Queue or Steer Action"),
+  "composer.sendBackground": msg("Composer: Start in Background"),
+  "composer.sendAndNewThread": msg("Composer: Send and Start New Thread"),
+  "composer.dictation": msg("Composer: Start or Finish Dictation"),
+  "thread.steerQueuedMessage": msg("Queue: Send First Queued Message"),
+  "thread.editQueuedMessage": msg("Queue: Edit Last Queued Message"),
+  "thread.copyReference": msg("Pull Request: Copy Link or Thread"),
+  "thread.goToParent": msg("Go to parent chat"),
+  "thread.notifications": msg("Change thread notifications"),
+  "thread.color": msg("Change thread color"),
+  "sidebar.toggle": msg("Sidebar: Toggle"),
+  "navigation.back": msg("Navigation: Back"),
+  "navigation.forward": msg("Navigation: Forward"),
+  "terminal.toggle": msg("Terminal: Toggle"),
+  "terminal.split": msg("Terminal: Split"),
+  "terminal.splitVertical": msg("Terminal: Split Vertical"),
+  "terminal.new": msg("Terminal: New"),
+  "terminal.close": msg("Terminal: Close"),
+  "terminal.previous": msg("Terminal: Previous"),
+  "terminal.next": msg("Terminal: Next"),
+  "rightPanel.toggle": msg("Right Panel: Toggle"),
+  "rightPanel.new": msg("Right Panel: New"),
+  "threadPanel.toggle": msg("Thread Panel: Toggle"),
+  "rightPanel.toggleMaximized": msg("Right Panel: Toggle Maximized"),
+  "rightPanel.close": msg("Right Panel: Close"),
+  "pullRequest.copyNumber": msg("Pull Request: Copy Number"),
+  "diff.toggle": msg("Diff: Toggle"),
+  "preview.toggle": msg("Preview: Toggle"),
+  "preview.refresh": msg("Preview: Refresh"),
+  "preview.zoomIn": msg("Preview: Zoom In"),
+  "preview.zoomOut": msg("Preview: Zoom Out"),
+  "preview.resetZoom": msg("Preview: Reset Zoom"),
+  "preview.focusUrl": msg("Preview: Focus URL"),
+  "preview.find": msg("Preview: Find on Page"),
+  "commandPalette.toggle": msg("Command Palette: Toggle"),
+  "filePicker.toggle": msg("File Picker: Toggle"),
+  "projectSearch.toggle": msg("Project Search: Toggle"),
+  "usage.open": msg("Usage: Toggle"),
+  "theme.select": msg("Theme: Select"),
+  "appearance.cycle": msg("Appearance: Cycle"),
+  "themeEditor.toggle": msg("Theme Editor: Toggle"),
+  "composer.stash": msg("Composer: Stash"),
+  "composer.host": msg("Composer: Host"),
+  "composer.cycleHost": msg("Composer: Cycle Host"),
+  "composer.effort": msg("Composer: Effort"),
+  "composer.increaseEffort": msg("Composer: Increase Effort"),
+  "composer.decreaseEffort": msg("Composer: Decrease Effort"),
+  "composer.mode": msg("Composer: Mode"),
+  "composer.workspace": msg("Composer: Workspace"),
+  "composer.previousWorktree": msg("Composer: Previous Worktree"),
+  "composer.branch": msg("Composer: Branch"),
+  "chat.new": msg("Chat: New"),
+  "chat.newLocal": msg("Chat: New Local"),
+  "chat.newWithoutProject": msg("Chat: New Without Project"),
+  "chat.find": msg("Chat: Find"),
+  "editor.openFavorite": msg("Editor: Open Favorite"),
+  "modelPicker.toggle": msg("Model Picker: Toggle"),
+  "modelPicker.previousProvider": msg("Model Picker: Previous Provider"),
+  "modelPicker.nextProvider": msg("Model Picker: Next Provider"),
+  "thread.stop": msg("Thread: Stop"),
+  "thread.previous": msg("Thread: Previous"),
+  "thread.next": msg("Thread: Next"),
+  "thread.settle": msg("Thread: Settle"),
+  "thread.pin": msg("Thread: Pin"),
+  "thread.regenerateTitle": msg("Thread: Regenerate Title"),
+  "thread.undo": msg("Thread: Undo"),
+  "view.reopenClosed": msg("Reopen Closed Tab"),
+  "uiFeedback.capture": msg("Capture UI Feedback"),
+  "approval.approve": msg("Approval: Approve"),
+  "approval.alwaysAllow": msg("Approval: Always Allow"),
+  "approval.decline": msg("Approval: Decline"),
+  "chat.previousPrompt": msg("Chat: Previous Prompt"),
+  "chat.nextPrompt": msg("Chat: Next Prompt"),
+  "chat.previousFailure": msg("Chat: Previous Failure"),
+  "chat.nextFailure": msg("Chat: Next Failure"),
+  "commandPalette.recentThreads": msg("Command Palette: Recent Threads"),
+  "diff.previousFile": msg("Diff: Previous File"),
+  "diff.nextFile": msg("Diff: Next File"),
+  "monitoring.open": msg("Monitoring: Open"),
+  "thread.archive": msg("Thread: Archive"),
+  "thread.reopenLastArchived": msg("Thread: Reopen Last Archived"),
+  "thread.nextNeedsYou": msg("Thread: Next Needs You"),
+  "thread.sideChat": msg("Thread: Side Chat"),
+  "thread.snooze": msg("Thread: Snooze"),
+};
+
 export function commandLabel(command: KeybindingCommand): string {
-  if (command === "workspace.focusNext") return t("Focus Next Workspace Area");
-  if (command === "workspace.focusPrevious") return t("Focus Previous Workspace Area");
-  if (command === "composer.sendAlternate") return t("Composer: Opposite Queue or Steer Action");
-  if (command === "composer.sendBackground") return t("Composer: Start in Background");
-  if (command === "composer.sendAndNewThread") return t("Composer: Send and Start New Thread");
-  if (command === "composer.dictation") return t("Composer: Start or Finish Dictation");
-  if (command === "thread.steerQueuedMessage") return t("Queue: Send First Queued Message");
-  if (command === "thread.editQueuedMessage") return t("Queue: Edit Last Queued Message");
-  if (command === "thread.copyReference") return t("Pull Request: Copy Link or Thread");
-  if (command === "thread.goToParent") return t("Go to parent chat");
-  if (command === "thread.notifications") return t("Change thread notifications");
-  if (command === "thread.color") return t("Change thread color");
+  const label = COMMAND_LABELS[command];
+  if (label) return t(label);
   const usageMetric = METRIC_OPTIONS.find((option) => option.command === command);
   if (usageMetric) return t("Usage: {metric}", { metric: t(usageMetric.label) });
   const usagePeriod = WINDOW_OPTIONS.find((option) => option.command === command);
   if (usagePeriod) return t("Usage: Period: {period}", { period: t(usagePeriod.label) });
-  if (command === "view.reopenClosed") return t("Reopen Closed Tab");
-  if (command === "preview.focusUrl") return t("Preview: Focus URL");
-  if (command === "preview.find") return t("Preview: Find on Page");
-  if (command === "uiFeedback.capture") return t("Capture UI Feedback");
   const raw = String(command);
+  if (raw.startsWith("thread.jump.")) {
+    return t("Thread: Jump: {n}", { n: raw.slice("thread.jump.".length) });
+  }
+  if (raw.startsWith("modelPicker.jump.")) {
+    return t("Model Picker: Jump: {n}", { n: raw.slice("modelPicker.jump.".length) });
+  }
   if (raw.startsWith("script.") && raw.endsWith(".run")) {
     return t("Run Script: {script}", {
       script: titleCaseCommandSegment(raw.slice("script.".length, -".run".length)),
@@ -537,7 +629,12 @@ function recordedLayoutShortcutKey(
 ): string {
   const physicalKey = shortcutKeyFromEvent(event, platform);
   const layoutKey = event.key.toLowerCase();
-  if (event.altKey || layoutKey.length !== 1) return physicalKey;
+  if (layoutKey.length !== 1 || (event.altKey && isMacPlatform(platform))) return physicalKey;
+  // A non-Latin letter (Cyrillic, Greek, ...) stops matching once the user switches to a Latin layout.
+  if (/^\p{L}$/u.test(layoutKey) && !/\p{Script=Latin}/u.test(layoutKey)) {
+    return /^Key[A-Z]$/.test(event.code) ? event.code.slice(3).toLowerCase() : physicalKey;
+  }
+  if (event.altKey) return physicalKey;
   // Normalize only US shifted glyphs at their US position. Other layouts can
   // produce the same glyph without Shift or at a different position.
   const unshiftedKey = event.shiftKey ? US_SHIFTED_TO_UNSHIFTED_KEYS.get(layoutKey) : undefined;

@@ -28,6 +28,7 @@ import { SidebarFooter, SidebarMenu, SidebarTrigger } from "../ui/sidebar";
 import { NoticeActivityLog } from "../NoticeActivityLog";
 import { ReleaseNotesButton } from "../ReleaseNotesButton";
 import { SidebarThreadUndoNotice } from "./SidebarThreadUndoNotice";
+import { SidebarHostPressureWarning } from "./SidebarHostPressureWarning";
 import { SidebarProviderUpdatePill } from "./SidebarProviderUpdatePill";
 import { SidebarUpdateArchitectureWarning, SidebarUpdateRunCapsule } from "./SidebarUpdatePill";
 import { observeResize } from "~/lib/observeResize";
@@ -200,6 +201,7 @@ export const SidebarChromeFooter = memo(function SidebarChromeFooter() {
       <SidebarIncidents />
       <SidebarFleetStrip />
       <SidebarMachineStrip />
+      <SidebarHostPressureWarning />
       <SidebarProviderUpdatePill />
       <SidebarUpdateArchitectureWarning />
       <SidebarMenu className="flex-row items-center empty:hidden">

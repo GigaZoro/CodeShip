@@ -155,6 +155,13 @@ describe("T3 device instructions", () => {
       t3AcpPromptWithInstructions({ prompt: "Hi.", state }),
       "## T3.CodeShip devices",
     );
+    const withProxy = t3AcpPromptWithInstructions({
+      prompt: "Render a chart.",
+      state: { ...state, toolExposure: "deferred-proxy" },
+    });
+    assert.include(withProxy, "including `delegate_task`");
+    assert.include(withProxy, "tool_call({ name, arguments })");
+    assert.notInclude(t3AcpPromptWithInstructions({ prompt: "Hi.", state }), "tool_call(");
   });
 });
 

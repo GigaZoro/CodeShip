@@ -201,6 +201,7 @@ function resolveReleaseAsset(
 }
 
 const VERSION_PATTERN = /\b(\d{4})\.(\d{1,2})\.(\d+)\b/u;
+const MANAGED_VERSION_PATTERN = /^\d{4}\.\d{1,2}\.\d+$/u;
 
 function parseVersion(value: string): readonly [number, number, number] | null {
   const match = VERSION_PATTERN.exec(value);
@@ -362,13 +363,20 @@ export const makeCloudflaredRelayClient = Effect.fn("cloudflared.make")(function
     return folderMatch ?? fallback;
   });
 
-  // A newer release directory belongs to another server version.
+  // A newer release directory belongs to another server version; never use or prune it.
+  // Files named like a release are someone else's, not a release.
   const olderVersionsIn = Effect.fn("cloudflared.olderVersionsIn")(function* (root: string) {
     const entries = yield* fileSystem.readDirectory(root);
-    return entries.filter(
+    const candidates = entries.filter(
       (entry) =>
-        /^\d{4}\.\d{1,2}\.\d+$/u.test(entry) &&
+        MANAGED_VERSION_PATTERN.test(entry) &&
         compareCloudflaredVersions(entry, CLOUDFLARED_VERSION) < 0,
+    );
+    return yield* Effect.filter(candidates, (entry) =>
+      fileSystem.stat(path.join(root, entry)).pipe(
+        Effect.map((info) => info.type === "Directory"),
+        Effect.orElseSucceed(() => false),
+      ),
     );
   });
 
@@ -399,11 +407,11 @@ export const makeCloudflaredRelayClient = Effect.fn("cloudflared.make")(function
       // POSIX shells search the working directory for an empty entry. Resolve it now: the
       // connector may be launched from elsewhere.
       const workingDirectoryEntry = directory === "" && platform !== "win32";
-      const trimmed = directory.trim().replace(/^"|"$/gu, "");
-      if (trimmed.length === 0 && !workingDirectoryEntry) continue;
+      const entry = platform === "win32" ? directory.trim().replace(/^"|"$/gu, "") : directory;
+      if (entry.length === 0 && !workingDirectoryEntry) continue;
       const candidate = workingDirectoryEntry
         ? path.resolve(cwd, executableFileName(platform))
-        : path.join(trimmed, executableFileName(platform));
+        : path.join(entry, executableFileName(platform));
       if (!(yield* isExecutableFile(candidate))) continue;
       const available = yield* compatibleCandidate(candidate, "path");
       if (available) return available;

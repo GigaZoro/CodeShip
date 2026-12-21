@@ -38,7 +38,8 @@ const ModelSelectionSource = Schema.Struct({
   provider: Schema.optional(Schema.Unknown),
   instanceId: Schema.optional(Schema.Unknown),
   model: Schema.Unknown,
-  options: Schema.optional(Schema.Unknown),
+  // Keep decoding array or object forms; advertised MCP JSON Schema uses the object map.
+  options: Schema.optional(Schema.NullOr(ProviderOptionSelections)),
   autoAccount: Schema.optional(Schema.Boolean),
   quotaAwareAuto: Schema.optional(Schema.Unknown),
   quotaBinding: Schema.optionalKey(Schema.Unknown).annotateKey({ readOnly: true }),
@@ -84,7 +85,7 @@ const modelSelectionSchema = (legacyAuto: "pinned" | "auto") =>
           if (value.quotaAwareAuto !== undefined) base.quotaAwareAuto = value.quotaAwareAuto;
           if (value.quotaAwareAuto === true && value.quotaBinding !== undefined)
             base.quotaBinding = value.quotaBinding;
-          return base as typeof ModelSelectionSource.Encoded;
+          return base as typeof ModelSelectionSource.Type;
         },
       }),
     ),

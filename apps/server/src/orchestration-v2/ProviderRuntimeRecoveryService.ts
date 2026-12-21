@@ -312,8 +312,21 @@ function restartCancelledBackgroundWork(
     );
     if (work === undefined) return;
     const nativeId = item.nativeItemRef?.nativeId;
-    record(awaitingId, { work, holdId: nativeId ?? item.id });
+    // The roster lists this shell too, by its own id or the item's: record it once, keeping its wait.
+    const rosterTask =
+      item.type === "command_execution" && nativeId != null
+        ? projection.providerThreads
+            ?.find((candidate) => candidate.id === awaitingId)
+            ?.pendingBackgroundTasks?.find(
+              (task) => task.taskId === nativeId || task.nativeItemId === nativeId,
+            )
+        : undefined;
+    record(awaitingId, {
+      work: rosterTask?.awaited === true ? { ...work, awaited: true } : work,
+      holdId: nativeId ?? item.id,
+    });
     if (nativeId != null) recordedNativeIds.add(nativeId);
+    if (rosterTask !== undefined) recordedNativeIds.add(rosterTask.taskId);
   };
   for (const run of cutRuns) {
     for (const item of projection.turnItems) {

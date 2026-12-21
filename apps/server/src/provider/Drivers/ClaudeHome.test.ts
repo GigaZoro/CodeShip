@@ -11,6 +11,7 @@ import * as FileSystem from "effect/FileSystem";
 import * as Path from "effect/Path";
 
 import {
+  claudeLocalSettingsDirectory,
   makeClaudeCapabilitiesCacheKey,
   makeClaudeContinuationGroupKey,
   makeClaudeEnvironment,
@@ -120,6 +121,23 @@ it.layer(NodeServices.layer)("ClaudeHome", (it) => {
       }
     }),
   );
+
+  it.effect("finds the main checkout from a worktree whose name holds a line separator", () =>
+    Effect.gen(function* () {
+      const fileSystem = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const repo = yield* fileSystem.makeTempDirectoryScoped({ prefix: "t3-claude-local-" });
+      const worktree = path.join(repo, ".claude", "worktrees", "feature\u2028tools");
+      const worktreeGitDir = path.join(repo, ".git", "worktrees", "feature\u2028tools");
+      yield* fileSystem.makeDirectory(worktree, { recursive: true });
+      yield* fileSystem.makeDirectory(worktreeGitDir, { recursive: true });
+      yield* fileSystem.writeFileString(path.join(worktree, ".git"), `gitdir: ${worktreeGitDir}\n`);
+      yield* fileSystem.writeFileString(path.join(worktreeGitDir, "commondir"), "../..\n");
+
+      expect(yield* claudeLocalSettingsDirectory(worktree)).toBe(repo);
+    }).pipe(Effect.provideService(HostProcess.Platform, "linux")),
+  );
+
   describe("Claude home resolution", () => {
     it.effect("resolves configured Claude HOME and stamps continuation/cache keys with it", () =>
       Effect.gen(function* () {
@@ -153,9 +171,9 @@ it.layer(NodeServices.layer)("ClaudeHome", (it) => {
         );
 
         const processFolder = (CLAUDE_CONFIG_DIR: string) =>
-          mergeClaudeProcessEnvironment({ homePath: "" }, undefined, { CLAUDE_CONFIG_DIR }).pipe(
-            Effect.map((processEnv) => processEnv.CLAUDE_CONFIG_DIR),
-          );
+          mergeClaudeProcessEnvironment({ homePath: "", enabled: true }, undefined, {
+            CLAUDE_CONFIG_DIR,
+          }).pipe(Effect.map((processEnv) => processEnv.CLAUDE_CONFIG_DIR));
         const unnormalized = `${inherited}${path.sep}`;
         expect(yield* processFolder(unnormalized)).toBe(unnormalized);
         expect(yield* processFolder("claude-relative")).toBe(path.resolve("claude-relative"));
@@ -225,7 +243,7 @@ it.layer(NodeServices.layer)("ClaudeHome", (it) => {
   });
 
   it.effect(
-    "drops the launching Claude session and Electron's run-as-Node flag, and labels processes t3-code unless overridden",
+    "drops the launching Claude session and Electron's run-as-Node flag, and labels processes t3-code unless overridden, without reading settings while turned off",
     () =>
       Effect.gen(function* () {
         const fileSystem = yield* FileSystem.FileSystem;
@@ -245,12 +263,14 @@ it.layer(NodeServices.layer)("ClaudeHome", (it) => {
           { name: "CLAUDE_EFFORT", value: "low", sensitive: false },
         ];
 
-        expect(yield* mergeClaudeProcessEnvironment({ homePath }, undefined, host)).toMatchObject({
+        expect(
+          yield* mergeClaudeProcessEnvironment({ homePath, enabled: true }, undefined, host),
+        ).toMatchObject({
           CLAUDE_CODE_ENTRYPOINT: "t3-code",
           KEEP: "1",
         });
         expect(
-          (yield* mergeClaudeProcessEnvironment({ homePath }, instance, host))
+          (yield* mergeClaudeProcessEnvironment({ homePath, enabled: true }, instance, host))
             .CLAUDE_CODE_ENTRYPOINT,
         ).toBe("instance");
         // Only the entrypoint is applied again: the merged host env already dropped a blank token.
@@ -259,7 +279,7 @@ it.layer(NodeServices.layer)("ClaudeHome", (it) => {
           { name: "CLAUDE_CODE_OAUTH_TOKEN", value: "", sensitive: false },
         ];
         const onWindows = yield* mergeClaudeProcessEnvironment(
-          { homePath },
+          { homePath, enabled: true },
           fullInstance,
           host,
         ).pipe(Effect.provideService(HostProcess.Platform, "win32"));
@@ -271,11 +291,15 @@ it.layer(NodeServices.layer)("ClaudeHome", (it) => {
           JSON.stringify({ env: { CLAUDE_CODE_ENTRYPOINT: "custom" } }),
         );
         expect(
-          (yield* mergeClaudeProcessEnvironment({ homePath }, instance, host))
+          (yield* mergeClaudeProcessEnvironment({ homePath, enabled: true }, instance, host))
             .CLAUDE_CODE_ENTRYPOINT,
         ).toBe("custom");
 
-        const mergedCustom = yield* mergeClaudeProcessEnvironment({ homePath }, instance, host);
+        const mergedCustom = yield* mergeClaudeProcessEnvironment(
+          { homePath, enabled: true },
+          instance,
+          host,
+        );
         const apiFromMerged = yield* makeClaudeEnvironment(
           { homePath, billingKind: "plan", apiKey: "stored" },
           mergedCustom,
@@ -283,6 +307,10 @@ it.layer(NodeServices.layer)("ClaudeHome", (it) => {
         );
         expect(apiFromMerged.CLAUDE_CODE_ENTRYPOINT).toBe("sdk-ts");
         expect(apiFromMerged.CLAUDE_CODE_ENTRYPOINT).not.toBe("t3-code");
+        expect(
+          (yield* mergeClaudeProcessEnvironment({ homePath, enabled: false }, instance, host))
+            .CLAUDE_CODE_ENTRYPOINT,
+        ).toBe("instance");
       }),
   );
 });

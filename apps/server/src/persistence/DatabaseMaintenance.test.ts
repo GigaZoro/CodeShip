@@ -1,3 +1,4 @@
+import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, it } from "@effect/vitest";
 import { EventId, ProjectId, ThreadId, TurnItemId } from "@t3tools/contracts/baseSchemas";
@@ -416,7 +417,12 @@ it.layer(DatabaseMaintenance.layer.pipe(Layer.provideMerge(NodeServices.layer)))
         }).pipe(
           Effect.provide(
             EventSink.layer.pipe(
-              Layer.provideMerge(Layer.mergeAll(EventStore.layer, ProjectionStore.layer)),
+              Layer.provideMerge(
+                Layer.mergeAll(
+                  EventStore.layer,
+                  ProjectionStore.layer.pipe(Layer.provide(NodeCrypto.layerDigest)),
+                ),
+              ),
               Layer.provideMerge(Sqlite.layerFromPath(dbPath)),
             ),
           ),

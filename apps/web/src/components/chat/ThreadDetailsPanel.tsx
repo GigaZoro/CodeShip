@@ -386,7 +386,9 @@ export function ThreadDetailsPanel(props: ThreadDetailsPanelProps) {
             <ThreadDetailsContext usage={props.usage.contextWindow} />
           ) : null}
 
-          {visible.usage ? <ThreadDetailsUsage {...props.usage} /> : null}
+          {visible.usage ? (
+            <ThreadDetailsUsage {...props.usage} environmentId={props.environmentId} />
+          ) : null}
 
           {visible.artifacts ? <ThreadDetailsArtifacts {...activeThreadRef} /> : null}
 

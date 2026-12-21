@@ -1,6 +1,7 @@
 import { EnvironmentId } from "@t3tools/contracts/baseSchemas";
 import {
   ProviderDriverKind,
+  type ProviderInstanceConfig,
   type ProviderInstanceConfigMap,
   ProviderInstanceId,
   type ResolvedProviderInstanceEnvironment,
@@ -231,7 +232,15 @@ describe("ProviderInstanceRegistry — multi-instance codex slice", () => {
         ProviderEventLoggers.NoOpProviderEventLoggers,
       ),
     ),
-    Layer.provideMerge(ProviderLatestVersions.layer),
+    // A real lookup runs `npm view` with its cache in the temp base dir and can outlive that
+    // dir's removal at teardown; no test here checks version advisories.
+    Layer.provideMerge(
+      Layer.succeed(ProviderLatestVersions.ProviderLatestVersions, {
+        cached: () => Effect.succeed(null),
+        invalidate: () => Effect.void,
+        invalidateAll: Effect.void,
+      }),
+    ),
     Layer.provideMerge(McpProviderSessions.layer),
     Layer.provideMerge(ProviderInstallationGate.layer),
     Layer.provideMerge(ModelManifest.layerTest),
@@ -1080,6 +1089,7 @@ describe("ProviderInstanceRegistry — multi-instance codex slice", () => {
             [claudeId]: {
               driver: ProviderDriverKind.make("claudeAgent"),
               enabled: true,
+              usageAccess: "allowed",
               config: makeClaudeConfig({
                 enabled: true,
                 binaryPath: fixtures.claudeBinaryPath,
@@ -1162,7 +1172,10 @@ describe("ProviderInstanceRegistry — multi-instance codex slice", () => {
       }).pipe(Effect.provide(layerTest)),
   );
 
-  const redeemClaudeReset = (claim: { answer?: string; usageFailsAfterClaim: boolean }) =>
+  const makeClaudeResetRegistry = (
+    claim: { answer?: string; usageFailsAfterClaim: boolean },
+    usageAccess: "allowed" | undefined,
+  ) =>
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;
       const path = yield* Path.Path;
@@ -1184,29 +1197,35 @@ describe("ProviderInstanceRegistry — multi-instance codex slice", () => {
         onUse: () => NodeFS.writeFileSync(marker, "redeemed"),
       });
       const instanceId = ProviderInstanceId.make("claude_reset");
-      const { registry } = yield* withFakeClaude(
+      const entry: ProviderInstanceConfig = {
+        driver: ProviderDriverKind.make("claudeAgent"),
+        enabled: true,
+        ...(usageAccess === undefined ? {} : { usageAccess }),
+        environment: [
+          { name: "T3_CLAUDE_RESET_MARKER", value: marker, sensitive: false },
+          ...(claim.usageFailsAfterClaim
+            ? [{ name: "T3_CLAUDE_USAGE_FAILS_AFTER_CLAIM", value: "1", sensitive: false }]
+            : []),
+        ],
+        config: makeClaudeConfig({
+          enabled: true,
+          binaryPath: fixtures.claudeBinaryPath,
+          homePath: fixtures.claudeHomePath,
+        }),
+      };
+      const { registry, mutator } = yield* withFakeClaude(
         fake,
         makeProviderInstanceRegistry({
           drivers: [ClaudeDriver],
-          configMap: {
-            [instanceId]: {
-              driver: ProviderDriverKind.make("claudeAgent"),
-              enabled: true,
-              environment: [
-                { name: "T3_CLAUDE_RESET_MARKER", value: marker, sensitive: false },
-                ...(claim.usageFailsAfterClaim
-                  ? [{ name: "T3_CLAUDE_USAGE_FAILS_AFTER_CLAIM", value: "1", sensitive: false }]
-                  : []),
-              ],
-              config: makeClaudeConfig({
-                enabled: true,
-                binaryPath: fixtures.claudeBinaryPath,
-                homePath: fixtures.claudeHomePath,
-              }),
-            },
-          },
+          configMap: { [instanceId]: entry },
         }),
       );
+      return { registry, mutator, instanceId, entry, fake };
+    });
+
+  const redeemClaudeReset = (claim: { answer?: string; usageFailsAfterClaim: boolean }) =>
+    Effect.gen(function* () {
+      const { registry, instanceId, fake } = yield* makeClaudeResetRegistry(claim, "allowed");
       const instance = yield* registry.getInstance(instanceId);
       expect(instance).toBeDefined();
       const grantsShown = yield* instance!.snapshot.streamChanges.pipe(
@@ -1223,6 +1242,44 @@ describe("ProviderInstanceRegistry — multi-instance codex slice", () => {
       expect(fake.used).toEqual(["/limit-reset full"]);
       return { outcome, after: yield* instance!.snapshot.getSnapshot };
     }).pipe(Effect.provide(layerTest));
+
+  it.live.skipIf(isWindowsHost)(
+    "reads Claude's sign-in for its account and limit resets only once usage access is allowed",
+    () =>
+      Effect.gen(function* () {
+        const { registry, mutator, instanceId, entry, fake } = yield* makeClaudeResetRegistry(
+          { usageFailsAfterClaim: false },
+          undefined,
+        );
+        const instance = yield* registry.getInstance(instanceId);
+        const before = yield* instance!.snapshot.refresh;
+        expect(before.usageLimits?.windows[0]?.usedPercent).toBe(100);
+        expect(before.usageLimits?.resetCredits).toBeUndefined();
+        expect(before.usageLimits?.resetPrograms).toBeUndefined();
+        expect(before.auth.workspaceId).toBeUndefined();
+        expect(fake.spawns).toHaveLength(0);
+
+        // The limits-only refresh waits for usage access too.
+        yield* instance!.snapshot.refreshUsage!;
+        const limitsOnly = yield* instance!.snapshot.getSnapshot;
+        expect(limitsOnly.usageLimits?.resetCredits).toBeUndefined();
+        expect(limitsOnly.auth.workspaceId).toBeUndefined();
+        expect(fake.spawns).toHaveLength(0);
+
+        yield* mutator.reconcile({ [instanceId]: { ...entry, usageAccess: "allowed" } });
+        // Granting access keeps the running instance, so its sessions survive.
+        expect(yield* registry.getInstance(instanceId)).toBe(instance);
+        const grantsShown = yield* instance!.snapshot.streamChanges.pipe(
+          Stream.filter((snapshot) => snapshot.usageLimits?.resetCredits !== undefined),
+          Stream.runHead,
+          Effect.forkChild,
+        );
+        yield* Effect.yieldNow;
+        const after = yield* instance!.snapshot.refresh;
+        expect(after.auth.workspaceId).toBe("fake-org");
+        expect(Option.isSome(yield* Fiber.join(grantsShown))).toBe(true);
+      }).pipe(Effect.provide(layerTest)),
+  );
 
   it.live.skipIf(isWindowsHost)("refreshes Claude usage after redeeming a reset", () =>
     Effect.gen(function* () {

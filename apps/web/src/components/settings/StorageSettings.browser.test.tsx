@@ -1,6 +1,7 @@
 import { act, fakeTimers, render, type Screen } from "../../../test/render";
 import { RegistryProvider } from "@effect/atom-react";
 import { DEFAULT_SERVER_SETTINGS, type StorageCleanupReport } from "@t3tools/contracts";
+import { activateLanguage } from "@t3tools/shared/i18n";
 import { type ReactNode } from "react";
 import { expect, it, vi } from "vite-plus/test";
 import { userEvent } from "vite-plus/test/browser";
@@ -230,6 +231,30 @@ const withSavedAge = (days: number) => {
     storageCleanup: { ...state.settings.storageCleanup, browserArtifactsAfterDays: days },
   };
 };
+
+it.each([
+  { language: "en" as const, one: "day", other: "days" },
+  { language: "uk" as const, one: "день", other: "днів" },
+])(
+  "labels retention ages of 1 and 8 as $one and $other in $language",
+  async ({ language, one, other }) => {
+    setup();
+    setRetentionValues([1], [8]);
+    activateLanguage({
+      language,
+      catalog:
+        language === "uk" ? { days: { one: "день", few: "дні", many: "днів", other: "дня" } } : {},
+      formattingLocale: language,
+    });
+    await using screen = await render(panel());
+
+    const unitBesideAge = (age: string) =>
+      Array.from(screen.container.querySelectorAll("input")).find((input) => input.value === age)
+        ?.nextElementSibling?.textContent;
+    await expect.poll(() => unitBesideAge("1")).toBe(one);
+    expect(unitBesideAge("8")).toBe(other);
+  },
+);
 
 it("saves a newly enabled retention rule only once its age is committed", async () => {
   setup();

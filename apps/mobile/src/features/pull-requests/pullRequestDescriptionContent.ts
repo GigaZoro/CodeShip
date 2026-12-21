@@ -1,3 +1,4 @@
+import { mediaReferenceFileName } from "@t3tools/client-runtime/media-reference";
 import type { PullRequestBodySegment } from "@t3tools/client-runtime/pull-request-markdown";
 import type { MarkdownNode } from "../../lib/markdownDocument";
 import { t } from "../../lib/i18n";
@@ -44,10 +45,10 @@ export function pullRequestDescriptionContent(
       return;
     }
     if (segment.kind === "attachment" && !attachments.has(segment.url)) {
-      const name = new URL(segment.url).pathname.split("/").pop();
+      const name = mediaReferenceFileName({ kind: "url", url: segment.url });
       attachments.set(segment.url, {
         uri: segment.url,
-        caption: segment.media === "video" ? t("Video") : name || t("Image"),
+        caption: segment.label || (segment.media === "video" ? t("Video") : name || t("Image")),
         kind: segment.media,
       });
     }

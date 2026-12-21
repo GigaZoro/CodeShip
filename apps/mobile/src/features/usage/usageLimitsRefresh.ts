@@ -28,7 +28,7 @@ export async function refreshEnvironmentLimits(
         const result = await runAtomCommand(
           registry,
           serverEnvironment.refreshProviders,
-          { environmentId, input },
+          { environmentId, input: { ...input, limitsOnly: true } },
           { reportFailure: false },
         );
         registry.set(limitsRefreshFailedAtom(environmentId), result._tag === "Failure");

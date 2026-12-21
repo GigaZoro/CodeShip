@@ -28,7 +28,6 @@ import { serverEnvironment } from "../../state/server";
 import * as Dialog from "../../components/ui/Dialog";
 import type { ThreadRowProviderInstance } from "./thread-provider-instance";
 import {
-  THREAD_LIST_V2_MONO_FONT as MONO_FONT,
   THREAD_LIST_V2_ROW_DIVIDERS,
   selectedThreadRowColors,
   getThreadListV2NewBranchMenuTitle,
@@ -88,11 +87,7 @@ import { AppText as Text } from "../../components/ui/AppText";
 import { Menu } from "../../components/ui/Menu";
 import { MachineBadge } from "../../components/MachineBadge";
 import { ProjectFavicon } from "../../components/ProjectFavicon";
-import {
-  ProviderIcon,
-  ProviderInstanceIcon,
-  providerInstanceNameLabel,
-} from "../../components/ProviderIcon";
+import { ProviderInstanceIcon, providerInstanceNameLabel } from "../../components/ProviderIcon";
 import { minuteTickToEpochMs, useNowAfter } from "../../lib/clock";
 import { cn } from "../../lib/cn";
 import { copyTextWithHaptic } from "../../lib/copyTextWithHaptic";
@@ -138,13 +133,12 @@ import { canTurnThreadIntoProject, turnThreadIntoProject } from "./turnThreadInt
 import { threadCanArchive } from "../home/threadArchive";
 import { useCanShareWithGuest } from "./useCanShareWithGuest";
 import {
-  THREAD_LIST_V2_SETTLED_PAGE_COUNT,
+  threadListV2ShowMoreAccessibilityLabel,
   resolveThreadListV2SnoozeGateExpiryMs,
   resolveThreadListV2SnoozeMenuSelection,
   resolveThreadListV2SnoozePresets,
   threadHasUnseenCompletion,
   resolveThreadListV2RowStatus,
-  resolveThreadListV2ProviderDrivers,
   resolveThreadListV2SwipeActions,
   threadListChatKey,
   type ThreadListV2Folder,
@@ -159,6 +153,11 @@ import {
 } from "@t3tools/client-runtime/connection";
 import { ThreadSearchMatchExcerpt } from "./thread-search-match";
 import { useAppearancePreferences } from "../settings/appearance/AppearancePreferencesProvider";
+import {
+  ThreadHostPressureIcon,
+  showThreadHostPressureNote,
+  useThreadHostPressureNote,
+} from "./ThreadHostPressureIcon";
 import { useScaledTextRole } from "../settings/appearance/useScaledTextRole";
 import {
   useThreadListRowContentClassName,
@@ -720,11 +719,7 @@ export const ThreadListV2ShowMoreRow = memo(function ThreadListV2ShowMoreRow(pro
       accessibilityRole="button"
       accessibilityLabel={
         props.state === undefined && props.hiddenCount !== null
-          ? tn(
-              Math.min(props.hiddenCount, THREAD_LIST_V2_SETTLED_PAGE_COUNT),
-              "Show {count} more settled thread",
-              "Show {count} more settled threads",
-            )
+          ? threadListV2ShowMoreAccessibilityLabel(props.hiddenCount)
           : label
       }
       disabled={props.state === "loading"}
@@ -964,12 +959,11 @@ export const ThreadListV2PendingRow = memo(function ThreadListV2PendingRow(props
             {branch ? (
               <Text
                 className={cn(
-                  "text-xs",
+                  "font-mono text-xs",
                   selected
                     ? selectedThreadRowColors.mutedForegroundClassName
                     : rowAppearance.mutedForegroundClassName,
                 )}
-                style={{ fontFamily: MONO_FONT }}
               >
                 {branch}
               </Text>
@@ -1179,17 +1173,11 @@ export const ThreadListV2Row = memo(function ThreadListV2Row(props: {
   const dormant = useSwipeRowDormant(props.activationKey);
 
   const selectThread = () => onSelectThread(thread);
-  const { providerDrivers, providerIconUrl } = useMemo(() => {
-    const provider = props.providers?.find(
-      (candidate) =>
-        candidate.instanceId ===
-        (thread.runtime?.providerInstanceId ?? thread.modelSelection.instanceId),
-    );
-    return {
-      providerDrivers: resolveThreadListV2ProviderDrivers(thread, props.providers),
-      providerIconUrl: provider?.iconUrl,
-    };
-  }, [thread, props.providers]);
+  const providerIconUrl = props.providers?.find(
+    (candidate) =>
+      candidate.instanceId ===
+      (thread.runtime?.providerInstanceId ?? thread.modelSelection.instanceId),
+  )?.iconUrl;
 
   const providerInstance = props.providerInstance;
   const providerNameLabel = providerInstance
@@ -1242,6 +1230,7 @@ export const ThreadListV2Row = memo(function ThreadListV2Row(props: {
   );
   const timeLabel = pendingSync ? t("Waiting to sync") : props.timeLabel;
   const snoozeWakeLabelText = props.snoozeWakeLabelText;
+  const hostPressure = useThreadHostPressureNote(thread.environmentId, thread.id);
   const waitingOnCount =
     statusLabel === STATUS_LABEL_BY_STATUS.waiting ? threadWaitingOnCount(thread) : 0;
   // Working and waiting rows show only an icon and a duration, so name them for speech.
@@ -1331,6 +1320,7 @@ export const ThreadListV2Row = memo(function ThreadListV2Row(props: {
     nestedChildrenLabel,
     labels.color,
     labels.notifications,
+    hostPressure?.title,
   ]
     .filter(Boolean)
     .join(", ");
@@ -1947,13 +1937,21 @@ export const ThreadListV2Row = memo(function ThreadListV2Row(props: {
     ],
   );
   const rowAccessibilityActionsWithNesting =
-    nestedChildCount > 0
-      ? [...rowAccessibilityActions, { name: "toggleChildChats", label: nestedChildrenActionLabel }]
+    nestedChildCount > 0 || hostPressure !== null
+      ? [
+          ...rowAccessibilityActions,
+          ...(hostPressure ? [{ name: "hostPressure", label: hostPressure.title }] : []),
+          ...(nestedChildCount > 0
+            ? [{ name: "toggleChildChats", label: nestedChildrenActionLabel }]
+            : []),
+        ]
       : rowAccessibilityActions;
   const handleAccessibilityAction = (event: AccessibilityActionEvent) => {
     const name = event.nativeEvent.actionName;
     if (name === "toggleChildChats") toggleNestedChildren();
-    else if (name === "openPullRequests") handleOpenPullRequests();
+    else if (name === "hostPressure") {
+      if (hostPressure) showThreadHostPressureNote(hostPressure);
+    } else if (name === "openPullRequests") handleOpenPullRequests();
     else if (name === "dismissWoke") handleAcknowledgeWoke();
     else handleMenuAction({ nativeEvent: { event: name } });
   };
@@ -2200,6 +2198,14 @@ export const ThreadListV2Row = memo(function ThreadListV2Row(props: {
               type="monochrome"
             />
           ) : null}
+          {hostPressure ? (
+            <ThreadHostPressureIcon
+              note={hostPressure}
+              tintColorClassName={
+                selected ? selectedThreadRowColors.iconTintClassName : "accent-warning-foreground"
+              }
+            />
+          ) : null}
           {showsWoke ? (
             <Pressable
               className="-m-2.5 flex-row items-center gap-1 p-2.5"
@@ -2390,8 +2396,7 @@ export const ThreadListV2Row = memo(function ThreadListV2Row(props: {
               />
               <Text
                 accessibilityLabel={pr.accessibilityLabel}
-                className={cn("text-xs", pr.textClassName)}
-                style={{ fontFamily: MONO_FONT }}
+                className={cn("font-mono text-xs", pr.textClassName)}
               >
                 {pr.label}
               </Text>
@@ -2399,16 +2404,6 @@ export const ThreadListV2Row = memo(function ThreadListV2Row(props: {
           ) : null}
           {renderedMarkerKind === "provider" && providerInstance ? (
             <View className="flex-row items-center">
-              {providerDrivers.slice(0, -1).map(
-                (driver, index) => (
-                  /* oxlint-disable react/no-array-index-key -- Provider history can repeat a driver; these decorative icons have no local state. */ <View
-                    key={`${driver}:${index}`}
-                    className="-mr-1 opacity-30"
-                  >
-                    <ProviderIcon provider={driver} size={12} />
-                  </View>
-                ) /* oxlint-enable react/no-array-index-key */,
-              )}
               <ProviderInstanceIcon
                 iconUrl={providerIconUrl}
                 provider={providerInstance.driverKind}
@@ -2571,14 +2566,13 @@ export const ThreadListV2Row = memo(function ThreadListV2Row(props: {
           ) : null}
           <Text
             className={cn(
-              "text-sm tabular-nums",
+              "font-mono text-sm tabular-nums",
               selected
                 ? selectedThreadRowColors.mutedForegroundClassName
                 : snoozedRow
                   ? rowAppearance.mutedForegroundClassName
                   : rowAppearance.tertiaryForegroundClassName,
             )}
-            style={{ fontFamily: MONO_FONT }}
           >
             {!pendingSync && snoozedRow && snoozeWakeLabelText !== undefined
               ? snoozeWakeLabelText

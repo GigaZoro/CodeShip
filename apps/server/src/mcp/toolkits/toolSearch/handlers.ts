@@ -12,7 +12,7 @@ export const layer = McpToolAccess.toLayer(ToolSearchToolkit, {
         Effect.flatMap((scope) => McpInvocationContext.requireThreadScope(scope, "tool_search")),
       );
       const exposure = yield* McpToolExposure.McpToolExposure;
-      return { tools: yield* exposure.search(scope, query) };
+      return { tools: yield* exposure.search(scope, query, { mode: scope.toolExposure }) };
     }),
   ),
 });

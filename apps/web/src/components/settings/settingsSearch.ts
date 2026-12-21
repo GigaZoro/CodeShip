@@ -277,6 +277,7 @@ export const SETTINGS_SEARCH_ITEMS = [
     to: "/settings/maintenance",
     scope: "project-defaults",
     searchTerms: [
+      "Delete worktrees with deleted threads",
       "disk storage automatic delete deleted archived threads old inactive merged settled unchanged worktrees retention days project inherit off custom",
     ],
   },
@@ -307,7 +308,11 @@ export const SETTINGS_SEARCH_ITEMS = [
     title: msg("Project overview"),
     to: "/projects",
     projectsSheet: "project",
-    searchTerms: ["name icon emoji image checkout remove delete"],
+    searchTerms: [
+      "Pin",
+      "Pinned projects come first in project pickers.",
+      "name icon emoji image checkout remove delete",
+    ],
   },
   {
     id: "default-model",
@@ -738,7 +743,7 @@ export const SETTINGS_SEARCH_ITEMS = [
     id: "speech-dictionary",
     title: msg("Dictionary"),
     to: "/settings/voice",
-    searchTerms: ["speech voice transcription vocabulary names glossary alias"],
+    searchTerms: ["Your dictionary", "speech voice transcription vocabulary names glossary alias"],
   },
   {
     id: "speech-project-dictionary",
@@ -1235,7 +1240,14 @@ export const SETTINGS_SEARCH_ITEMS = [
     id: "diagnostics",
     title: msg("Diagnostics"),
     to: "/settings/diagnostics",
-    searchTerms: ["logs traces processes resource history failures spans cpu memory"],
+    searchTerms: [
+      "logs traces processes resource history failures spans cpu memory",
+      "Live Processes",
+      "Latest Failures",
+      "Most Common Failures",
+      "Slowest Spans",
+      "Top Span Names",
+    ],
   },
   {
     id: "why-did-it-die",
@@ -1265,6 +1277,7 @@ export const SETTINGS_SEARCH_ITEMS = [
     id: "open-source-licenses",
     title: msg("Open source licenses"),
     to: "/settings/maintenance",
+    searchTerms: ["Third-party notices"],
   },
   {
     id: "setup-wizard",
@@ -1328,6 +1341,7 @@ export const SETTINGS_SEARCH_ITEMS = [
     title: msg("Providers"),
     to: "/settings/providers",
     searchTerms: [
+      "ChatGPT account",
       "agents cli codex claude cursor grok fx kiro muse pi acp opencode antigravity google sign in sign out install subscription instances authentication api key models configuration binary path config directory codex_home grok_home pi_coding_agent_dir shadow home endpoint arguments environment variables display name accent color custom favorite hidden auto compact native sessions import resume",
     ],
   },
@@ -1712,6 +1726,14 @@ export const SETTINGS_SEARCH_ITEMS = [
     searchTerms: ["managed tunnel cloud other devices remote tunnels limit t3 chat"],
     desktopOnly: true,
     cloudOnly: true,
+  },
+  {
+    id: "mcp-url",
+    localEnvironmentOnly: true,
+    title: msg("MCP URL"),
+    to: "/settings/connections",
+    targetId: "connections-environment",
+    searchTerms: [msg("outside agents chatgpt claude codex hosted bot oauth server address copy")],
   },
   {
     id: "connect-device-approval",
@@ -2145,6 +2167,13 @@ export function settingsForThisPlatform<Item extends SettingsSearchItem>(
   );
 }
 
+function titleMatchRank(title: string, query: string, queryTokens: ReadonlyArray<string>): number {
+  if (title === query) return 5;
+  if (title.startsWith(query)) return 4;
+  if (title.includes(query)) return 3;
+  return queryTokens.every((token) => title.includes(token)) ? 2 : 0;
+}
+
 export function searchSettings(
   query: string,
   items: ReadonlyArray<SettingsSearchItem> = [
@@ -2172,19 +2201,11 @@ export function searchSettings(
       ];
       if (!queryTokens.every((token) => fields.some((field) => field.includes(token)))) return [];
 
-      const exactPhraseField = fields.findIndex((field) => field.includes(normalizedQuery));
-      const rank =
-        title === normalizedQuery || englishTitle === normalizedQuery
-          ? 5
-          : title.startsWith(normalizedQuery) || englishTitle.startsWith(normalizedQuery)
-            ? 4
-            : title.includes(normalizedQuery) || englishTitle.includes(normalizedQuery)
-              ? 3
-              : queryTokens.every((token) => title.includes(token) || englishTitle.includes(token))
-                ? 2
-                : exactPhraseField >= 0
-                  ? 1
-                  : 0;
+      const rank = Math.max(
+        titleMatchRank(title, normalizedQuery, queryTokens),
+        titleMatchRank(englishTitle, normalizedQuery, queryTokens),
+        fields.some((field) => field.includes(normalizedQuery)) ? 1 : 0,
+      );
       return [{ item, index, rank }];
     })
     .toSorted(

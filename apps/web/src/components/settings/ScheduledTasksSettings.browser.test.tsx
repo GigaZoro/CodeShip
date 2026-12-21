@@ -25,6 +25,8 @@ import {
   RouterProvider,
 } from "@tanstack/react-router";
 import { type ReactNode, useSyncExternalStore } from "react";
+import { loadMessageCatalog } from "@t3tools/client-runtime/i18n/catalogs";
+import { activateLanguage } from "@t3tools/shared/i18n";
 import { describe, expect, it, vi } from "vite-plus/test";
 import { page, userEvent } from "vite-plus/test/browser";
 
@@ -987,6 +989,40 @@ describe("ScheduledTasksSettings", () => {
 
     await expect.element(dialog.getByRole("heading", { name: "New task" })).toBeInTheDocument();
     await expect.element(name).toHaveValue("My draft");
+  });
+
+  it("labels intervals of 1, 15 and 1.5 as minute or minutes", async () => {
+    setup();
+    await using _screen = await renderSettings({ taskId: task.id });
+    const interval = page.elementLocator(document.getElementById("scheduled-task-interval")!);
+    const unit = () =>
+      document.getElementById("scheduled-task-interval")?.parentElement?.nextElementSibling;
+
+    await expect.element(interval).toHaveValue(1);
+    expect(unit()?.textContent).toBe("minute");
+    await userEvent.fill(interval, "15");
+    await expect.poll(() => unit()?.textContent).toBe("minutes");
+    await userEvent.fill(interval, "1.5");
+    await expect.poll(() => unit()?.textContent).toBe("minutes");
+  });
+
+  it("names the Delete action in the UI language", async () => {
+    setup();
+    activateLanguage({
+      language: "uk",
+      formattingLocale: "uk-UA",
+      catalog: await loadMessageCatalog("uk"),
+    });
+    try {
+      await using screen = await renderSettings();
+      await userEvent.click(screen.getByRole("button", { name: "Дії для Review issues" }));
+
+      await expect
+        .element(page.getByRole("menuitem", { name: "Видалити", exact: true }))
+        .toBeVisible();
+    } finally {
+      activateLanguage({ language: "en", formattingLocale: "en-US", catalog: {} });
+    }
   });
 
   it("keeps a new task's draft when the user clicks outside the editor", async () => {

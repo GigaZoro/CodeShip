@@ -101,6 +101,8 @@ const SETTINGS_SEARCH_TERMS = {
     msg("overview"),
     msg("checkouts"),
     msg("delete project"),
+    msg("pin"),
+    msg("pinned projects"),
     msg("actions"),
     msg("scripts"),
     msg("t3.json"),

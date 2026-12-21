@@ -1,3 +1,4 @@
+import { activateLanguage } from "@t3tools/shared/i18n";
 import { describe, expect, it } from "vite-plus/test";
 import { upgradeLegacyContextMessage } from "@t3tools/shared/composerContextLegacy";
 import { formatComposerContextReference } from "@t3tools/shared/composerContextReferences";
@@ -15,6 +16,7 @@ import {
   setReviewCommentTarget,
   startReviewCommentRange,
   parseReviewCommentMessageSegments,
+  reviewCommentChipLabel,
   parseReviewInlineComments,
   type ReviewCommentTarget,
 } from "./reviewCommentSelection";
@@ -183,6 +185,33 @@ describe("review comment serialization", () => {
         }),
       }),
     );
+  });
+
+  it("shows a review comment's line range in the app language", () => {
+    activateLanguage({
+      language: "uk",
+      catalog: { "{start} to {end}": "{start} до {end}" },
+      formattingLocale: "uk",
+    });
+    const [segment] = parseReviewCommentMessageSegments(
+      [
+        '<review_comment sectionId="section-1" sectionTitle="Working tree" filePath="src/app.ts" startIndex="0" endIndex="1" rangeLabel="+12 to +13">',
+        "Rename this.",
+        "```diff",
+        "+one",
+        "+two",
+        "```",
+        "</review_comment>",
+      ].join("\n"),
+    );
+
+    expect(segment).toEqual(
+      expect.objectContaining({
+        kind: "review-comment",
+        comment: expect.objectContaining({ rangeLabel: "+12 до +13" }),
+      }),
+    );
+    expect(reviewCommentChipLabel("app.ts +12 to +13", "+12 to +13")).toBe("app.ts +12 до +13");
   });
 
   it("keeps fenced examples in comment prose separate from the context fence", () => {
