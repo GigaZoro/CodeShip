@@ -164,7 +164,7 @@ export const layer = Layer.effect(
               detail: "Configure this Claude account before checking credit.",
             });
           // Spend may have crossed the cap since the last meter, and this check is a paid call.
-          yield* balances.meter;
+          const reading = (yield* balances.meter).get(instanceId);
           const balance = yield* balances.snapshot(instanceId);
           if (balance === undefined)
             return yield* new ApiCreditRecoveryError({
@@ -180,7 +180,7 @@ export const layer = Layer.effect(
           if (balance.grantStopped || balance.unpricedUsage)
             return yield* new ApiCreditRecoveryError({
               instanceId,
-              detail: ApiCreditBalance.API_CREDIT_GRANT_USED_REASON,
+              detail: ApiCreditBalance.grantStopReason(balance, reading),
             });
           const now = DateTime.toEpochMillis(yield* DateTime.now);
           const linkedPlan = providers.find(

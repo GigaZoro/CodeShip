@@ -167,6 +167,32 @@ it.effect.each([
   }),
 );
 
+it.effect("keeps a meter fault distinct from a spent grant and rejects invalid debits", () =>
+  Effect.gen(function* () {
+    yield* TestClock.setTime(Date.parse("2026-11-19T12:00:00.000Z"));
+    const metered = yield* Ref.make<AccountSpend | "unreadable">("unreadable");
+    yield* withMeteredSpend(
+      metered,
+      Effect.gen(function* () {
+        const balance = yield* ApiCreditBalance.ApiCreditBalance;
+        yield* balance.configure(grantInstance, grantConfig);
+        for (const spendUsd of [-1, Number.NaN, Number.POSITIVE_INFINITY, null]) {
+          yield* Ref.set(metered, { spendUsd, unpricedUsage: false });
+          const held = (yield* balance.meter).get(grantInstance)!;
+          assert.equal(held.stopKind, "meter_fault");
+          assert.equal(held.spendUsd, null);
+          assert.equal(held.estimatedRemainingUsd, null);
+          assert.include(held.reason!, "Spending is unknown");
+          const blocked = yield* balance.assertAvailable(grantInstance).pipe(Effect.flip);
+          assert.equal(blocked.reason, held.reason);
+        }
+        yield* Ref.set(metered, { spendUsd: 0, unpricedUsage: false });
+        yield* balance.assertAvailable(grantInstance);
+      }),
+    );
+  }),
+);
+
 it.effect("keeps the grant stop through successful calls until the cap or cycle allows more", () =>
   Effect.gen(function* () {
     yield* TestClock.setTime(Date.parse("2026-11-19T12:00:00.000Z"));

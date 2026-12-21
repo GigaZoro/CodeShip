@@ -171,6 +171,7 @@ import * as ProviderAutoUpdate from "./provider/ProviderAutoUpdate.ts";
 import * as ClaudeAccountFolders from "./provider/ClaudeAccountFolders.ts";
 import * as ProviderRegistry from "./provider/ProviderRegistry.ts";
 import * as ApiCreditBalance from "./provider/ApiCreditBalance.ts";
+import { creditStopPublisher } from "./provider/ApiCreditStops.ts";
 import * as ApiCreditRecovery from "./provider/ApiCreditRecovery.ts";
 import * as ApiCreditUsage from "./provider/ApiCreditUsage.ts";
 import * as ProviderPlugins from "./provider/ProviderPlugins.ts";
@@ -1063,7 +1064,11 @@ const layerRuntimeCoreDependencies = layerRuntimeCoreDependenciesBase.pipe(
           ApiCreditBalance.ApiCreditSpend,
           Effect.gen(function* () {
             const usage = yield* UsageService.UsageService;
-            return { readAccountSpend: usage.readAccountSpend, priceTokens: usage.priceTokens };
+            return {
+              readAccountSpend: usage.readAccountSpend,
+              priceTokens: usage.priceTokens,
+              publishCreditStops: yield* creditStopPublisher,
+            };
           }),
         ),
       ),

@@ -1320,7 +1320,7 @@ describe("usageHolds and retryAccount for disabled and consolidated API-credit a
     ],
   });
 
-  const holdsFor = (
+  const routingFor = (
     providers: ReadonlyArray<ServerProvider>,
     refusals: ReadonlyMap<
       ProviderInstanceId,
@@ -1329,8 +1329,7 @@ describe("usageHolds and retryAccount for disabled and consolidated API-credit a
   ) =>
     Effect.gen(function* () {
       yield* TestClock.setTime(Date.parse(creditAt));
-      const routing = yield* AccountRouting.AccountRouting;
-      return yield* routing.holds;
+      return yield* AccountRouting.AccountRouting;
     }).pipe(
       Effect.provide(
         AccountRouting.layer.pipe(
@@ -1349,6 +1348,46 @@ describe("usageHolds and retryAccount for disabled and consolidated API-credit a
         ),
       ),
     );
+
+  const holdsFor = (...args: Parameters<typeof routingFor>) =>
+    routingFor(...args).pipe(Effect.flatMap((routing) => routing.holds));
+
+  it.effect(
+    "never defers a meter repair until cycle end or treats an unknown reset as available",
+    () =>
+      Effect.gen(function* () {
+        for (const stopKind of [
+          "provider_refused",
+          "meter_fault",
+          "missing_usage",
+          "pricing_unavailable",
+          "grant_reached",
+          "charge_reported",
+        ] as const) {
+          const meteringFault = stopKind !== "grant_reached" && stopKind !== "provider_refused";
+          const credit = exhaustedCredit(second, {
+            stopKind,
+            unpricedUsage: meteringFault && stopKind !== "charge_reported",
+            ...(stopKind === "charge_reported" ? { chargeStopped: true } : {}),
+          });
+          const current = provider(primary, {
+            billingKind: "payPerUse",
+            auth: { status: "authenticated", type: "apiKey" },
+            payPerUse: credit,
+          });
+          const routing = yield* routingFor([current]);
+          const limit = yield* routing.launchLimit({
+            projectId,
+            selection: { instanceId: primary, model: opus.model },
+          });
+          assert.deepEqual(
+            limit,
+            { instanceId: primary, limitedUntil: meteringFault ? null : credit.cycleEnd },
+            stopKind,
+          );
+        }
+      }),
+  );
 
   it.effect("requires positive local billing evidence before offering a credit check", () =>
     Effect.gen(function* () {
@@ -1473,6 +1512,15 @@ describe("usageHolds and retryAccount for disabled and consolidated API-credit a
           provider(primary, {
             usageLimits: weeklyLimits(100, "2026-12-12T14:00:00.000Z"),
             payPerUse: exhaustedCredit(primary, { cycleEnd: "2026-12-26T00:00:00.000Z" }),
+          }),
+          // An unpriced refusal cannot be checked even when balanceState says exhausted.
+          provider(third, {
+            usageLimits: weeklyLimits(100, "2026-12-12T14:00:00.000Z"),
+            payPerUse: exhaustedCredit(third, {
+              cycleEnd: "2026-12-26T00:00:00.000Z",
+              spendUsd: null,
+              stopKind: "provider_refused",
+            }),
           }),
           // Exhausted plan + grant-stopped API credit -> Check API credit would refuse -> no hold.
           provider(second, {

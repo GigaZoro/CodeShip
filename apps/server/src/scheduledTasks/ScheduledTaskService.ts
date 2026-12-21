@@ -163,6 +163,7 @@ import { userFacingDispatchErrorMessage } from "../orchestration-v2/UserFacingEr
 import * as SecretRequests from "../secrets/SecretRequests.ts";
 import * as ManagedPolicy from "../policy/ManagedPolicy.ts";
 import { resolveScheduledTaskDefaultModelSelection } from "@t3tools/shared/projectSettings";
+import { apiCreditExpiresAt, hasUsableApiCredit } from "@t3tools/shared/usageLimits";
 import * as DueHint from "../scheduling/DueHint.ts";
 import { isDraining as isUpdateDraining, tryAdmitStart } from "../cloud/updateDrain.ts";
 import * as Scheduler from "../scheduling/Scheduler.ts";
@@ -9175,26 +9176,32 @@ export const layer = Layer.effect(
         Stream.fromEffect(registry.value.getProviders),
         registry.value.streamChanges,
       ).pipe(
-        Stream.map((providers) =>
-          JSON.stringify(
-            providers.map((provider) => [
-              provider.instanceId,
-              provider.enabled,
-              provider.installed,
-              provider.auth.status,
-              provider.status,
-              provider.availability,
-              provider.billingKind,
-              provider.models,
-              provider.usageLimits?.credits,
-              provider.payPerUse?.balanceState,
-              provider.usageLimits?.usageAllowed,
-              provider.usageLimits?.windows.map((window) => [
-                window.id,
-                window.usedPercent,
-                window.resetsAt,
+        Stream.mapEffect((providers) =>
+          Effect.map(Clock.currentTimeMillis, (nowMs) =>
+            JSON.stringify(
+              providers.map((provider) => [
+                provider.instanceId,
+                provider.enabled,
+                provider.installed,
+                provider.auth.status,
+                provider.status,
+                provider.availability,
+                provider.billingKind,
+                provider.models,
+                provider.usageLimits?.credits,
+                // A meter repair can leave the raw balance unchanged. A confirmation
+                // can also expire and be renewed between two registry events.
+                provider.payPerUse && hasUsableApiCredit(provider, nowMs)
+                  ? apiCreditExpiresAt(provider.payPerUse)
+                  : null,
+                provider.usageLimits?.usageAllowed,
+                provider.usageLimits?.windows.map((window) => [
+                  window.id,
+                  window.usedPercent,
+                  window.resetsAt,
+                ]),
               ]),
-            ]),
+            ),
           ),
         ),
         Stream.changes,

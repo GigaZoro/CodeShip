@@ -148,6 +148,11 @@ it.effect("checks Claude credit in expiry order and recovers only on metered suc
       assert.equal(yield* Ref.get(requests), 3);
       yield* recovery.check(instanceId);
       assert.equal(yield* Ref.get(requests), 3);
+      yield* Ref.set(spend, Number.NaN);
+      const unreadable = yield* recovery.check(instanceId).pipe(Effect.flip);
+      assert.include(unreadable.detail, "Spending is unknown");
+      assert.notInclude(unreadable.detail, "next cycle");
+      assert.equal(yield* Ref.get(requests), 3);
       yield* Ref.set(spend, 190);
       yield* balances.meter;
       const stopped = yield* recovery.check(instanceId).pipe(Effect.flip);

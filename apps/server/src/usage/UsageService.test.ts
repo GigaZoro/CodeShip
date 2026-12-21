@@ -62,6 +62,7 @@ import * as ProviderHostLive from "../provider/ProviderHostLive.ts";
 import { BUILT_IN_USAGE_DRIVERS } from "../provider/builtInDrivers.ts";
 import { totalTokens, type UsageRecord } from "@t3tools/provider-core/server/usage";
 import * as ApiCreditBalance from "../provider/ApiCreditBalance.ts";
+import type { CreditStopReport } from "../provider/ApiCreditStops.ts";
 import * as UsageService from "./UsageService.ts";
 import { DESKTOP_HOST_SCOPE_ENV, physicalSourceIdOf } from "./usageTranscriptReader.ts";
 import * as MuseSdk from "../../../../packages/provider-muse/src/server/sdk.ts";
@@ -4085,10 +4086,229 @@ describe("UsageService", () => {
     }),
   );
 
-  it.live(
+  describe("grant meter evidence", () => {
+    const id = ProviderInstanceId.make("claudeAgent");
+    const account = { instanceId: id, linkedPlanInstanceId: "plan", since: "2026-08-01T10:00:00Z" };
+    const fixture = (
+      body: string,
+      rates: Pick<Parameters<typeof layerService>[0], "ratesResponse" | "ratesDocument"> = {},
+    ) =>
+      Effect.gen(function* () {
+        yield* TestClock.setTime(Date.parse("2026-08-02T00:00:00Z"));
+        const { home, transcript, settings } = yield* setup;
+        yield* Effect.promise(() => NodeFSP.writeFile(transcript, body));
+        const layer = layerService({ home, settings, prefix: "usage-grant-test", ...rates });
+        const make = UsageService.make.pipe(Effect.provide(layer));
+        return { make, transcript, home, layer };
+      });
+    const one = (service: Effect.Success<typeof UsageService.make>) =>
+      service.readAccountSpend([account], []).pipe(Effect.map((result) => result.get(id)!));
+
+    it.effect(
+      "prices dated model ids on a cold cache while the public rate server is offline",
+      () =>
+        Effect.gen(function* () {
+          const model = "claude-haiku-4-5-20251001";
+          const { make } = yield* fixture(claudeLine(1, 5, model), {
+            ratesResponse: () => Effect.never,
+          });
+          const service = yield* make;
+          const balance = yield* one(service);
+          assert.isFalse(balance.unpricedUsage);
+          assert.closeTo(balance.spendUsd!, 0.000035, 1e-12);
+          const [aux] = yield* service.priceTokens([
+            {
+              model,
+              totals: {
+                uncachedInputTokens: 10,
+                cachedInputTokens: 0,
+                cacheCreationTokens: 0,
+                outputTokens: 5,
+                reasoningTokens: 0,
+              },
+            },
+          ]);
+          assert.closeTo(aux!, balance.spendUsd!, 1e-12);
+        }),
+    );
+
+    it.effect(
+      "refreshes once during the credit scan and lists only models still missing a rate",
+      () =>
+        Effect.gen(function* () {
+          let requests = 0;
+          const { make } = yield* fixture(
+            claudeLine(1, 5, "claude-released-today") +
+              claudeLine(2, 5, "claude-haiku-4-5-20990101"),
+            {
+              ratesResponse: () =>
+                Effect.sync(() =>
+                  Response.json(
+                    ++requests === 1
+                      ? { other: { input_cost_per_token: 1, output_cost_per_token: 1 } }
+                      : {
+                          "claude-released-today": {
+                            input_cost_per_token: 2e-5,
+                            output_cost_per_token: 1e-4,
+                          },
+                        },
+                  ),
+                ),
+            },
+          );
+          const service = yield* make;
+          yield* service.refreshRates;
+          yield* TestClock.adjust(Duration.hours(1));
+          const spend = yield* one(service);
+          assert.closeTo(spend.spendUsd!, 0.0007, 1e-12);
+          assert.isTrue(spend.unpricedUsage);
+          assert.deepStrictEqual(spend.unpricedModels, ["claude-haiku-4-5-20990101"]);
+          yield* one(service);
+          assert.equal(requests, 2);
+        }),
+    );
+
+    it.effect(
+      "stops on an unresolved model after at most five seconds even behind a slow fetch",
+      () =>
+        Effect.gen(function* () {
+          const fetching = yield* Deferred.make<void>();
+          const response = yield* Deferred.make<Response>();
+          const { make } = yield* fixture(claudeLine(1, 5, "claude-future"), {
+            ratesResponse: () =>
+              Deferred.succeed(fetching, undefined).pipe(Effect.andThen(Deferred.await(response))),
+          });
+          const service = yield* make;
+          const reading = yield* one(service).pipe(Effect.forkChild);
+          yield* Deferred.await(fetching);
+          yield* TestClock.adjust(Duration.seconds(5));
+          assert.isDefined(reading.pollUnsafe());
+          const spend = yield* Fiber.join(reading);
+          assert.isTrue(spend.unpricedUsage);
+          assert.deepStrictEqual(spend.unpricedModels, ["claude-future"]);
+          // A receipt behind the same slow refresh must not wait another five seconds.
+          const price = service.priceTokens([
+            {
+              model: "claude-future",
+              totals: {
+                uncachedInputTokens: 10,
+                cachedInputTokens: 0,
+                cacheCreationTokens: 0,
+                outputTokens: 5,
+                reasoningTokens: 0,
+              },
+            },
+          ]);
+          const repeated = yield* price.pipe(Effect.forkChild);
+          yield* TestClock.adjust(Duration.millis(1));
+          assert.isDefined(repeated.pollUnsafe());
+          assert.deepStrictEqual(yield* Fiber.join(repeated), [null]);
+          yield* Deferred.succeed(
+            response,
+            Response.json({
+              "claude-future": { input_cost_per_token: 2e-5, output_cost_per_token: 1e-4 },
+            }),
+          );
+          yield* service.refreshRates;
+          const [amount] = yield* price;
+          assert.closeTo(amount!, 0.0007, 1e-12);
+          assert.isFalse((yield* one(service)).unpricedUsage);
+        }),
+    );
+
+    it.effect(
+      "checks malformed history against each exact cycle start even for two grants sharing a folder",
+      () =>
+        Effect.gen(function* () {
+          const { make, layer, transcript } = yield* fixture(claudeLine(1, 5, "meter-model"), {
+            ratesDocument: { "meter-model": { input_cost_per_token: 1, output_cost_per_token: 2 } },
+          });
+          const original = yield* make;
+          yield* original.readSummary(WINDOW);
+          yield* original.awaitPersisted;
+          const stateDir = (yield* ServerConfig.ServerConfig.pipe(Effect.provide(layer))).stateDir;
+          const saved = yield* onlySnapshot(stateDir).pipe(Effect.provide(layer));
+          Object.assign(saved.document.files[transcript]!, {
+            mr: 1,
+            mt: [Date.parse(account.since)],
+          });
+          yield* Effect.promise(() =>
+            NodeFSP.writeFile(saved.path, encodeUnknownJsonString(saved.document)),
+          );
+          yield* Effect.promise(() => NodeFSP.rm(transcript));
+          const service = yield* make;
+          const alias = ProviderInstanceId.make("api_alias");
+          const spend = yield* service.readAccountSpend(
+            [
+              account,
+              {
+                instanceId: alias,
+                linkedPlanInstanceId: "later",
+                since: "2026-08-01T10:00:00.001Z",
+              },
+            ],
+            [
+              {
+                instanceId: alias,
+                linkedPlanInstanceId: "later",
+                sessionId: "alias-session",
+                historyDir: NodePath.dirname(NodePath.dirname(transcript)),
+                startedAtMs: Date.parse("2026-08-01T11:00:00Z"),
+                endedAtMs: null,
+              },
+            ],
+          );
+          assert.isTrue(spend.get(id)?.unpricedUsage);
+          assert.isFalse(spend.get(alias)?.unpricedUsage);
+        }),
+    );
+
+    it.effect.each(["codex", "another-home", "this-home", "unknown"] as const)(
+      "limits a damaged saved record to the affected credit history (%s)",
+      (gap) =>
+        Effect.gen(function* () {
+          const { home, make, transcript, layer } = yield* fixture(
+            claudeLine(1, 5, "meter-model"),
+            {
+              ratesDocument: {
+                "meter-model": { input_cost_per_token: 1, output_cost_per_token: 2 },
+              },
+            },
+          );
+          const original = yield* make;
+          yield* original.readSummary(WINDOW);
+          yield* original.awaitPersisted;
+          const stateDir = (yield* ServerConfig.ServerConfig.pipe(Effect.provide(layer))).stateDir;
+          const saved = yield* onlySnapshot(stateDir).pipe(Effect.provide(layer));
+          const damaged =
+            gap === "unknown"
+              ? "unlocated.jsonl"
+              : NodePath.join(
+                  gap === "this-home" ? NodePath.dirname(transcript) : NodePath.join(home, gap),
+                  "damaged.jsonl",
+                );
+          Object.assign(saved.document.files, {
+            [damaged]:
+              gap === "unknown" ? {} : { p: gap === "codex" ? "codex" : "claude", r: "bad" },
+          });
+          yield* Effect.promise(() =>
+            NodeFSP.writeFile(saved.path, encodeUnknownJsonString(saved.document)),
+          );
+          const service = yield* make;
+          const spend = yield* one(service);
+          assert.equal(spend.unpricedUsage, gap === "this-home" || gap === "unknown");
+          assert.equal(spend.spendUsd, 20);
+          assert.strictEqual(claudeSource(yield* service.readSummary(WINDOW))?.status, "partial");
+        }),
+    );
+  });
+
+  it.effect(
     "meters an API history home for every account using it and exposes unpriced records",
     () =>
       Effect.gen(function* () {
+        yield* TestClock.setTime(Date.parse("2026-08-02T00:00:00Z"));
+        const fetching = yield* Deferred.make<void>();
         const { transcript, settings, home } = yield* setup;
         yield* Effect.promise(() =>
           NodeFSP.writeFile(
@@ -4112,19 +4332,25 @@ describe("UsageService", () => {
             since: "2026-08-01T00:00:00Z",
           }));
           // The rates fetch never answers; the second read runs while that refresh holds its lock.
-          yield* service.readAccountSpend(accounts, []);
+          const first = yield* service.readAccountSpend(accounts, []).pipe(Effect.forkChild);
+          yield* Deferred.await(fetching);
+          yield* TestClock.adjust(Duration.seconds(5));
+          yield* Fiber.join(first);
           const spend = yield* service.readAccountSpend(accounts, []);
           assert.deepStrictEqual(spend.get(unused), { spendUsd: 0, unpricedUsage: false });
           assert.closeTo(spend.get(primary)?.spendUsd ?? -1, 0.00006, 1e-12);
           assert.strictEqual(spend.get(primary)?.unpricedUsage, true);
+          assert.strictEqual(spend.get(primary)?.sharedSpend, true);
           assert.deepStrictEqual(spend.get(alias), spend.get(primary));
+          yield* service.awaitPersisted;
         }).pipe(
           Effect.scoped,
           Effect.provide(
             layerService({
               prefix: "usage-api-spend",
               home,
-              ratesResponse: () => Effect.never,
+              ratesResponse: () =>
+                Deferred.succeed(fetching, undefined).pipe(Effect.andThen(Effect.never)),
               settings: {
                 ...settings,
                 providerInstances: {
@@ -4236,6 +4462,7 @@ describe("UsageService", () => {
         readonly home: string;
         readonly write: (name: string, text: string) => Effect.Effect<void>;
         readonly meter: ApiCreditBalance.ApiCreditBalance["Service"]["meter"];
+        readonly report: () => CreditStopReport | undefined;
       }) => Effect.Effect<A, E, SqlClient.SqlClient>,
       homes: Readonly<Record<string, string>> = {},
     ) =>
@@ -4256,8 +4483,15 @@ describe("UsageService", () => {
         const driver = ProviderDriverKind.make("claudeAgent");
         return yield* Effect.gen(function* () {
           const usage = yield* UsageService.make;
+          let report: CreditStopReport | undefined;
           const balances = yield* ApiCreditBalance.make.pipe(
-            Effect.provideService(ApiCreditBalance.ApiCreditSpend, usage),
+            Effect.provideService(ApiCreditBalance.ApiCreditSpend, {
+              ...usage,
+              publishCreditStops: (value) =>
+                Effect.sync(() => {
+                  report = value;
+                }),
+            }),
           );
           for (const [id, plan] of [
             [apiA, "plan_a"],
@@ -4271,9 +4505,10 @@ describe("UsageService", () => {
           return yield* run({
             home,
             meter: balances.meter,
+            report: () => report,
             write: (name, text) =>
               Effect.promise(() => NodeFSP.writeFile(NodePath.join(projects, "proj", name), text)),
-          });
+          }).pipe(Effect.ensuring(usage.awaitPersisted));
         }).pipe(
           Effect.scoped,
           Effect.provide(
@@ -4418,6 +4653,60 @@ describe("UsageService", () => {
           ]);
         }),
       ),
+    );
+
+    it.live(
+      "publishes only redacted credit stops and clears them on recovery, even for a shared home",
+      () =>
+        withAccounts(({ write, meter, report }) =>
+          Effect.gen(function* () {
+            yield* launch(apiA, "never-publish-this-session", 60, 30);
+            yield* write("a.jsonl", message(1, 9.5, "never-publish-this-session", 50));
+            const held = (yield* meter).get(apiA)!;
+            assert.isDefined(held.exhaustedAt);
+            assert.deepStrictEqual(report(), {
+              version: 1,
+              accounts: [
+                {
+                  instanceId: apiA,
+                  cycleStart: held.cycleStart,
+                  cycleEnd: held.cycleEnd,
+                  grantUsd: GRANT_USD,
+                  exhaustedAt: held.exhaustedAt,
+                  stopKind: "grant_reached",
+                  spendUsd: held.spendUsd,
+                  unpricedUsage: false,
+                },
+              ],
+            });
+            const sql = yield* SqlClient.SqlClient;
+            yield* sql`UPDATE api_credit_balances SET grant_usd = 20`;
+            yield* meter;
+            assert.deepStrictEqual(report(), { version: 1, accounts: [] });
+          }),
+        ),
+    );
+
+    it.live(
+      "reports shared credit stops for both grants and only reports absent launches for covered cycles",
+      () =>
+        withAccounts(
+          ({ write, meter, report }) =>
+            Effect.gen(function* () {
+              const sql = yield* SqlClient.SqlClient;
+              yield* sql`UPDATE api_credit_balances SET metering_started_at = cycle_start WHERE instance_id = ${apiA}`;
+              yield* write("stray.jsonl", message(1, 9.5, "stray", 50));
+              yield* meter;
+              const stops = report()?.accounts;
+              assert.equal(stops?.length, 2);
+              for (const id of [apiA, apiB]) {
+                const stop = stops!.find((s) => s.instanceId === id);
+                assert.isTrue(stop?.sharedSpend);
+                assert.equal(stop?.noApiLaunches, id === apiA ? true : undefined);
+              }
+            }),
+          { claudeAgent: "plans", plan_a: "plans", plan_b: "plans" },
+        ),
     );
 
     it.live("unexplained usage in the default folder counts once no plan account uses it", () =>

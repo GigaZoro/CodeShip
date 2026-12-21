@@ -72,6 +72,7 @@ import {
   compareAccountUsagePriority,
   apiCreditExpiresAt,
   hasCurrentApiCreditConfirmation,
+  hasKnownApiCreditSpend,
   hasUsableApiCredit,
   isPayPerUseAccount,
   exhaustedUsageWindow,
@@ -391,7 +392,17 @@ function accountLimitDetail(
   const refreshCooldown = authRefreshCooldownDetail(provider, input);
   if (isPayPerUseAccount(provider)) {
     if (hasUsableApiCredit(provider, input.nowMs)) return refreshCooldown;
-    const cycleEnd = Date.parse(provider.payPerUse?.cycleEnd ?? "");
+    const credit = provider.payPerUse;
+    // Only exhaustion has a cycle reset. An incomplete meter can recover on the next
+    // reading, and no date releases a charge stop.
+    const cycleEnd =
+      credit &&
+      hasKnownApiCreditSpend(credit) &&
+      !credit.chargeStopped &&
+      credit.stopKind !== "charge_reported" &&
+      (credit.balanceState === "exhausted" || credit.grantStopped)
+        ? Date.parse(credit.cycleEnd)
+        : Infinity;
     const payEnd: LimitEnd = {
       end: cycleEnd > input.nowMs ? cycleEnd : Infinity,
       estimated: false,
@@ -509,7 +520,7 @@ function apiCreditCheckableHold(
     credit.grantStopped === true ||
     credit.chargeStopped === true ||
     !hasCurrentApiCreditConfirmation(credit, nowMs) ||
-    credit.unpricedUsage ||
+    !hasKnownApiCreditSpend(credit) ||
     (credit.stopKind !== undefined && credit.stopKind !== "provider_refused") ||
     !(credit.grantUsd > 0)
   )

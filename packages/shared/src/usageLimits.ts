@@ -2540,6 +2540,17 @@ export const hasCurrentApiCreditConfirmation = (
   credit.billingConfirmedUntil !== undefined &&
   Date.parse(credit.billingConfirmedUntil) > now;
 
+export const isValidApiCreditSpend = (usd: number | null | undefined): usd is number =>
+  typeof usd === "number" && Number.isFinite(usd) && usd >= 0;
+
+/** A balance estimate can be absent. A debit that cannot be accounted for must block spending. */
+export const hasKnownApiCreditSpend = (credit: ServerProviderApiCredit): boolean =>
+  isValidApiCreditSpend(credit.spendUsd) &&
+  !credit.unpricedUsage &&
+  credit.stopKind !== "missing_usage" &&
+  credit.stopKind !== "pricing_unavailable" &&
+  credit.stopKind !== "meter_fault";
+
 export const hasUsableApiCredit = (provider: ServerProvider, now: number): boolean =>
   provider.payPerUse !== undefined &&
   provider.payPerUse.enabled !== false &&
@@ -2548,7 +2559,7 @@ export const hasUsableApiCredit = (provider: ServerProvider, now: number): boole
   provider.payPerUse.chargeStopped !== true &&
   hasCurrentApiCreditConfirmation(provider.payPerUse, now) &&
   provider.payPerUse.grantUsd > 0 &&
-  !provider.payPerUse.unpricedUsage &&
+  hasKnownApiCreditSpend(provider.payPerUse) &&
   provider.payPerUse.stopKind === undefined &&
   provider.payPerUse.balanceState === "available" &&
   Date.parse(provider.payPerUse.cycleEnd) > now;
@@ -2707,8 +2718,7 @@ export type AccountFailoverStatus =
 
 /** When a limited account has room again: its last exhausted window's end, as routing counts it. */
 function limitedUntil(provider: ServerProvider, now: number): string | null | undefined {
-  if (isPayPerUseAccount(provider))
-    return hasUsableApiCredit(provider, now) ? undefined : (provider.payPerUse?.cycleEnd ?? null);
+  // The caller considers only subscription accounts. A grant fault cannot time a plan reset.
   if (hasUsableApiCredit(provider, now)) return undefined;
   const limits = provider.usageLimits;
   let latest: number | undefined;

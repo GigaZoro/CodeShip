@@ -191,6 +191,23 @@ describe("UsageResetRedeemer", () => {
     }),
   );
 
+  // A remaining estimate can outlive a meter failure. Only a priced grant can
+  // preserve a reset when there is no plan room.
+  const meteredCredit = {
+    linkedPlanInstanceId: ProviderInstanceId.make("claude_plan"),
+    grantUsd: 50,
+    meteringStartedAt: "2026-09-01T00:00:00.000Z",
+    unpricedUsage: false,
+    cycleStart: "2026-09-01T00:00:00.000Z",
+    cycleEnd: "2026-12-01T00:00:00.000Z",
+    billingConfirmedUntil: "2026-12-01T00:00:00.000Z",
+    estimatedRemainingUsd: 43,
+    balanceState: "available",
+    checkedAt: iso(NOW),
+    spendUsd: 2,
+    spendSource: "metered",
+  } satisfies NonNullable<ServerProvider["payPerUse"]>;
+
   it.effect.each([
     { billingKind: "plan", balanceState: "available", usedPercent: 20, expected: 0 },
     { billingKind: "plan", balanceState: "available", usedPercent: 100, expected: 0 },
@@ -205,20 +222,7 @@ describe("UsageResetRedeemer", () => {
         const peer = account("claudeAgent", 100, {
           instanceId: ProviderInstanceId.make("peer"),
           billingKind,
-          payPerUse: {
-            linkedPlanInstanceId: ProviderInstanceId.make("claude_plan"),
-            grantUsd: 50,
-            meteringStartedAt: "2026-09-01T00:00:00.000Z",
-            unpricedUsage: false,
-            cycleStart: "2026-09-01T00:00:00.000Z",
-            cycleEnd: "2026-12-01T00:00:00.000Z",
-            billingConfirmedUntil: "2026-12-01T00:00:00.000Z",
-            estimatedRemainingUsd: 48,
-            balanceState,
-            checkedAt: iso(NOW),
-            spendUsd: null,
-            spendSource: "metered",
-          },
+          payPerUse: { ...meteredCredit, balanceState },
           usageLimits: {
             checkedAt: iso(NOW),
             windows: [
@@ -259,20 +263,7 @@ describe("UsageResetRedeemer", () => {
           instanceId: ProviderInstanceId.make("api"),
           enabled,
           billingKind: "payPerUse",
-          payPerUse: {
-            linkedPlanInstanceId: ProviderInstanceId.make("claude_plan"),
-            grantUsd: 50,
-            meteringStartedAt: "2026-09-01T00:00:00.000Z",
-            unpricedUsage: false,
-            cycleStart: "2026-09-01T00:00:00.000Z",
-            cycleEnd: "2026-12-01T00:00:00.000Z",
-            billingConfirmedUntil: "2026-12-01T00:00:00.000Z",
-            estimatedRemainingUsd: 48,
-            balanceState: "available",
-            checkedAt: iso(NOW),
-            spendUsd: null,
-            spendSource: "metered",
-          },
+          payPerUse: meteredCredit,
           models: [{ slug: model, name: model, isCustom: false, capabilities: null }],
           usageLimits: undefined,
         });
@@ -285,36 +276,28 @@ describe("UsageResetRedeemer", () => {
       }),
   );
 
-  it.effect("rechecks other accounts before spending a reset", () =>
-    Effect.gen(function* () {
-      const peer = account("claudeAgent", 100, {
-        instanceId: ProviderInstanceId.make("api"),
-        billingKind: "payPerUse",
-        payPerUse: {
-          linkedPlanInstanceId: ProviderInstanceId.make("claude_plan"),
-          grantUsd: 50,
-          meteringStartedAt: "2026-09-01T00:00:00.000Z",
-          unpricedUsage: false,
-          cycleStart: "2026-09-01T00:00:00.000Z",
-          cycleEnd: "2026-12-01T00:00:00.000Z",
-          billingConfirmedUntil: "2026-12-01T00:00:00.000Z",
-          estimatedRemainingUsd: 48,
-          balanceState: "available",
-          checkedAt: iso(NOW),
-          spendUsd: null,
-          spendSource: "metered",
-        },
-      });
-      const { claims, sweeps, layer } = yield* harness({
-        provider: account("claudeAgent", 100),
-        freshPeers: [peer],
-      });
-      yield* Effect.gen(function* () {
-        yield* Queue.take(sweeps);
-        yield* afterNextSweep(sweeps, "5 seconds");
-        assert.equal(yield* Queue.size(claims), 0);
-      }).pipe(Effect.provide(layer));
-    }),
+  it.effect.each([
+    { spendUsd: 2, expected: 0 },
+    { spendUsd: null, expected: 1 },
+  ])(
+    "rechecks other accounts before spending a reset (spend $spendUsd)",
+    ({ spendUsd, expected }) =>
+      Effect.gen(function* () {
+        const peer = account("claudeAgent", 100, {
+          instanceId: ProviderInstanceId.make("api"),
+          billingKind: "payPerUse",
+          payPerUse: { ...meteredCredit, spendUsd },
+        });
+        const { claims, sweeps, layer } = yield* harness({
+          provider: account("claudeAgent", 100),
+          freshPeers: [peer],
+        });
+        yield* Effect.gen(function* () {
+          yield* Queue.take(sweeps);
+          yield* afterNextSweep(sweeps, "5 seconds");
+          assert.equal(yield* Queue.size(claims), expected);
+        }).pipe(Effect.provide(layer));
+      }),
   );
 
   it.effect("claims through Codex with the key the provider repeats safely", () =>

@@ -18,6 +18,7 @@ import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import { expect, it } from "@effect/vitest";
 import { DEFAULT_MODEL } from "@t3tools/contracts/model";
 import * as HostProcess from "@t3tools/shared/HostProcess";
+import { hasIncludedUsage } from "@t3tools/shared/usageLimits";
 import * as ConfigProvider from "effect/ConfigProvider";
 import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
@@ -2114,23 +2115,27 @@ it.effect("separates bound fixed-time runs of tasks recreated in the same clock 
 );
 
 it.effect.each([
-  { restart: false, until: null },
-  { restart: true, until: null },
-  { restart: false, until: "2026-12-01T00:00:00.000Z" },
-  { restart: true, until: "2026-12-01T00:00:00.000Z" },
-])(
-  "readmits a once usage wait when capacity returns (restart: $restart, until: $until)",
-  ({ restart, until }) =>
+  { change: "plan", restart: false, until: null },
+  { change: "plan", restart: true, until: null },
+  { change: "balance", restart: false, until: "2026-12-01T00:00:00.000Z" },
+  { change: "balance", restart: true, until: "2026-12-01T00:00:00.000Z" },
+  { change: "meter", restart: false, until: null },
+  { change: "confirmation", restart: false, until: null },
+  { change: "renewal", restart: false, until: null },
+] as const)(
+  "readmits a once usage wait when capacity returns ($change, restart: $restart, until: $until)",
+  ({ change, restart, until }) =>
     Effect.gen(function* () {
-      yield* TestClock.setTime(Date.parse("2026-11-10T12:00:00.000Z"));
+      const now = Date.parse("2026-11-10T12:00:00.000Z");
+      yield* TestClock.setTime(now);
       const snapshots = yield* Queue.unbounded<ReadonlyArray<ServerProvider>>();
       const account = (
-        balanceState: "available" | "exhausted",
+        state: "waiting" | "ready",
         auth: "authenticated" | "unauthenticated" = "authenticated",
       ): ServerProvider => ({
         instanceId: ProviderInstanceId.make("claude_api"),
         driver: ProviderDriverKind.make("claudeAgent"),
-        billingKind: until === null ? "plan" : "payPerUse",
+        billingKind: change === "plan" ? "plan" : "payPerUse",
         enabled: true,
         installed: true,
         version: null,
@@ -2143,10 +2148,10 @@ it.effect.each([
         usageLimits: {
           checkedAt: "2026-11-10T12:00:00.000Z",
           windows: [],
-          usageAllowed: balanceState === "available",
+          usageAllowed: change === "plan" && state === "ready",
         },
         payPerUse:
-          until === null
+          change === "plan"
             ? undefined
             : {
                 linkedPlanInstanceId: ProviderInstanceId.make("claude_plan"),
@@ -2155,15 +2160,23 @@ it.effect.each([
                 unpricedUsage: false,
                 cycleStart: "2026-09-01T00:00:00.000Z",
                 cycleEnd: "2026-12-01T00:00:00.000Z",
-                billingConfirmedUntil: "2026-12-01T00:00:00.000Z",
-                estimatedRemainingUsd: 48,
-                balanceState,
+                ...(change === "confirmation" && state === "waiting"
+                  ? { unattested: true as const }
+                  : {
+                      billingConfirmedUntil:
+                        change === "renewal" && state === "waiting"
+                          ? "2026-11-10T12:00:10.000Z"
+                          : "2026-12-01T00:00:00.000Z",
+                    }),
+                estimatedRemainingUsd: null,
+                balanceState:
+                  change === "balance" && state === "waiting" ? "exhausted" : "available",
                 checkedAt: "2026-11-10T12:00:00.000Z",
                 spendSource: "metered",
-                spendUsd: null,
+                spendUsd: change === "meter" && state === "waiting" ? null : 2,
               },
       });
-      const provider = yield* Ref.make(account("exhausted"));
+      const provider = yield* Ref.make(account("waiting"));
       const launches = yield* Ref.make<ReadonlyArray<string>>([]);
       const dependencies = Layer.mergeAll(
         Layer.mock(ProviderRegistry.ProviderRegistry)({
@@ -2172,18 +2185,12 @@ it.effect.each([
         }),
         Layer.mock(AccountRouting.AccountRouting)({
           scheduledRunBlock: () =>
-            Ref.get(provider).pipe(
-              Effect.map((value) =>
-                value.usageLimits?.usageAllowed === true ||
-                value.payPerUse?.balanceState === "available"
-                  ? null
-                  : {
-                      driver: value.driver,
-                      until,
-                      accounts: [value.instanceId],
-                    },
-              ),
-            ),
+            Effect.gen(function* () {
+              const value = yield* Ref.get(provider);
+              return hasIncludedUsage(value, DateTime.toEpochMillis(yield* DateTime.now))
+                ? null
+                : { driver: value.driver, until, accounts: [value.instanceId] };
+            }),
           failoverLaunch: (input) => Effect.succeed({ selection: input.selection, failover: null }),
         }),
       );
@@ -2209,7 +2216,7 @@ it.effect.each([
           service,
           "Waiting",
           (task) => task.lastRunStatus === "succeeded",
-        ).pipe(Effect.forkChild);
+        ).pipe(Effect.timeout("5 seconds"), Effect.forkChild);
         yield* TestClock.adjust("6 seconds");
         yield* Fiber.join(ran);
         expect(yield* Ref.get(launches)).toEqual(["Waiting"]);
@@ -2246,17 +2253,20 @@ it.effect.each([
           skipReason: "usage_limited",
           usageLimit: { until },
         });
-        yield* Queue.offer(snapshots, [account("exhausted", "unauthenticated")]);
-        yield* Queue.offer(snapshots, [account("exhausted")]);
+        // For a restored meter or confirmation, only the effective credit eligibility changes.
+        if (change === "plan" || change === "balance") {
+          yield* Queue.offer(snapshots, [account("waiting", "unauthenticated")]);
+          yield* Queue.offer(snapshots, [account("waiting")]);
+        }
         expect(yield* Ref.get(launches)).toEqual([]);
         if (!restart) {
-          yield* Ref.set(provider, account("available"));
-          yield* Queue.offer(snapshots, [account("available")]);
+          yield* Ref.set(provider, account("ready"));
+          yield* Queue.offer(snapshots, [account("ready")]);
           yield* resumed;
         }
       }).pipe(Effect.provide(layer));
       if (restart) {
-        yield* Ref.set(provider, account("available"));
+        yield* Ref.set(provider, account("ready"));
         yield* resumed.pipe(Effect.provide(layer));
       }
     }).pipe(Effect.provide(SqlitePersistence.layerMemory)),

@@ -3706,6 +3706,17 @@ describe("accountFailoverStatus", () => {
     ).toBe(false);
   });
 
+  it("requires a valid spend record before using a grant even when its raw state is available", () => {
+    const paid = apiAccount("api", "2026-12-01T00:00:00.000Z");
+    const now = Date.parse("2026-09-03T12:00:00.000Z");
+    expect(hasUsableApiCredit(paid, now)).toBe(true);
+    for (const spendUsd of [null, -1, NaN, Infinity]) {
+      expect(
+        hasUsableApiCredit({ ...paid, payPerUse: { ...paid.payPerUse!, spendUsd } }, now),
+      ).toBe(false);
+    }
+  });
+
   it("never reports a pay-per-use account as a switching target", () => {
     const driver = ProviderDriverKind.make("claudeAgent");
     expect(
