@@ -29,6 +29,13 @@ import {
   startSetupHeartbeat,
 } from "./worktree-setup-progress.ts";
 
+let lstatHook:
+  | ((...args: Parameters<typeof NodeFSP.lstat>) => ReturnType<typeof NodeFSP.lstat>)
+  | undefined;
+let writeFileHook:
+  | ((...args: Parameters<typeof NodeFSP.writeFile>) => ReturnType<typeof NodeFSP.writeFile>)
+  | undefined;
+
 vi.mock("node:os", async (importOriginal) => ({
   ...(await importOriginal<typeof import("node:os")>()),
   platform: () => "win32",
@@ -37,11 +44,25 @@ vi.mock("node:child_process", async (importOriginal) => ({
   ...(await importOriginal<typeof import("node:child_process")>()),
   spawn: vi.fn(),
 }));
+vi.mock("node:fs/promises", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("node:fs/promises")>();
+  return {
+    ...actual,
+    lstat: ((...args: Parameters<typeof NodeFSP.lstat>) =>
+      lstatHook ? lstatHook(...args) : actual.lstat(...args)) as typeof actual.lstat,
+    writeFile: ((...args: Parameters<typeof NodeFSP.writeFile>) =>
+      writeFileHook
+        ? writeFileHook(...args)
+        : actual.writeFile(...args)) as typeof actual.writeFile,
+  };
+});
 
 interface LocalRoslynCompiler {
   readonly dotnet: string;
   readonly cscDll: string;
   readonly refDlls: readonly string[];
+  readonly tfm: string;
+  readonly runtimeVersion: string;
 }
 
 function findLocalRoslynCompiler(): LocalRoslynCompiler | null {
@@ -78,7 +99,7 @@ function findLocalRoslynCompiler(): LocalRoslynCompiler | null {
           const refDlls = NodeFS.readdirSync(tfmDir)
             .filter((name) => name.endsWith(".dll"))
             .map((name) => NodePath.join(tfmDir, name));
-          return { dotnet, cscDll, refDlls };
+          return { dotnet, cscDll, refDlls, tfm, runtimeVersion: version };
         }
       }
     }
@@ -127,19 +148,21 @@ const progressPayload = (overrides: Partial<WindowsWorktreeProgress> = {}) =>
     ...overrides,
   });
 
-function launchMockChild<T>(
-  start: () => Promise<T>,
-  options: { useFakeTimers?: boolean } = { useFakeTimers: true },
-) {
-  if (options.useFakeTimers !== false) vi.useFakeTimers();
-  vi.stubEnv("SystemRoot", String.raw`C:\Windows`);
+type MockChildProcess = NodeEvents.EventEmitter & {
+  stdin: NodeStream.PassThrough;
+  stdout: NodeStream.PassThrough;
+  stderr: NodeStream.PassThrough;
+  kill: ReturnType<typeof vi.fn>;
+};
 
-  const child = new NodeEvents.EventEmitter() as NodeEvents.EventEmitter & {
-    stdin: NodeStream.PassThrough;
-    stdout: NodeStream.PassThrough;
-    stderr: NodeStream.PassThrough;
-    kill: ReturnType<typeof vi.fn>;
-  };
+function createMockChild(
+  options: {
+    readonly configure?: (child: MockChildProcess) => void;
+    readonly onSpawn?: () => void;
+    readonly once?: boolean;
+  } = {},
+) {
+  const child = new NodeEvents.EventEmitter() as MockChildProcess;
   child.stdin = new NodeStream.PassThrough();
   child.stdout = new NodeStream.PassThrough();
   child.stderr = new NodeStream.PassThrough();
@@ -150,11 +173,18 @@ function launchMockChild<T>(
     stdinChunks.push(chunk.toString());
   });
   const sendInput = vi.spyOn(child.stdin, "end");
+  options.configure?.(child);
 
-  vi.mocked(NodeChildProcess.spawn).mockImplementation(
-    () => child as unknown as NodeChildProcess.ChildProcess,
-  );
-  const result = start();
+  const spawnImpl = () => {
+    options.onSpawn?.();
+    return child as unknown as NodeChildProcess.ChildProcess;
+  };
+  if (options.once) {
+    vi.mocked(NodeChildProcess.spawn).mockImplementationOnce(spawnImpl);
+  } else {
+    vi.mocked(NodeChildProcess.spawn).mockImplementation(spawnImpl);
+  }
+
   const readEmbeddedCSharp = () => {
     const joined = stdinChunks.join("");
     const firstNewline = joined.indexOf("\n");
@@ -173,7 +203,6 @@ function launchMockChild<T>(
     stderr: child.stderr,
     sendInput,
     kill: child.kill,
-    result,
     readEmbeddedCSharp,
     readPayload,
     close: (code: number | null = 0, signal: NodeJS.Signals | null = null) =>
@@ -181,11 +210,31 @@ function launchMockChild<T>(
   };
 }
 
+function launchMockChild<T>(
+  start: () => Promise<T>,
+  options: {
+    readonly useFakeTimers?: boolean;
+    readonly configure?: (child: MockChildProcess) => void;
+    readonly onSpawn?: () => void;
+  } = { useFakeTimers: true },
+) {
+  if (options.useFakeTimers !== false) vi.useFakeTimers();
+  vi.stubEnv("SystemRoot", String.raw`C:\Windows`);
+  const mock = createMockChild({
+    ...(options.configure ? { configure: options.configure } : {}),
+    ...(options.onSpawn ? { onSpawn: options.onSpawn } : {}),
+  });
+  const result = start();
+  return { ...mock, result };
+}
+
 function launchInspector(options: Parameters<typeof checkWindowsWorktreeFiles>[1] = {}) {
   return launchMockChild(() => checkWindowsWorktreeFiles(root, { scanTimeoutMs, ...options }));
 }
 
 afterEach(() => {
+  lstatHook = undefined;
+  writeFileHook = undefined;
   vi.useRealTimers();
   vi.unstubAllEnvs();
   vi.resetAllMocks();
@@ -271,7 +320,7 @@ describe("Windows worktree inspection", () => {
   });
 
   it.runIf(localRoslyn !== null)(
-    "compiles the embedded C# 5 walker source without errors or warnings",
+    "compiles the embedded C# 5 walker source without warnings and backs off under sustained slow I/O",
     async () => {
       const { stdout, result, readEmbeddedCSharp, close } = launchMockChild(
         () => checkWindowsWorktreeFiles(root, { scanTimeoutMs }),
@@ -307,6 +356,65 @@ describe("Windows worktree inspection", () => {
         { encoding: "utf8" },
       );
       expect(compiled.status, `${compiled.stdout}\n${compiled.stderr}`).toBe(0);
+
+      // Exercise the compiled latency-window retention and backoff math directly:
+      // 8 workers at 125 ms/open produce 16 samples per 250 ms tick (retained until 500 ms / 32 samples),
+      // and ultra-slow I/O (10 samples over 2000 ms) also triggers backoff.
+      const driverFile = NodePath.join(tempDir, "LatencyCheck.cs");
+      const driverDll = NodePath.join(tempDir, "LatencyCheck.dll");
+      const runtimeConfig = NodePath.join(tempDir, "LatencyCheck.runtimeconfig.json");
+      await NodeFSP.writeFile(
+        driverFile,
+        [
+          "using System;",
+          "class LatencyCheck {",
+          "  static void Assert(bool ok, string msg) { if (!ok) throw new Exception(msg); }",
+          "  static void Main() {",
+          '    Assert(!WorktreeFiles.ShouldSampleLatencyWindow(16, 250), "16@250ms must retain");',
+          '    Assert(WorktreeFiles.ShouldSampleLatencyWindow(32, 500), "32@500ms must sample");',
+          '    Assert(!WorktreeFiles.ShouldSampleLatencyWindow(7, 2000), "7@2000ms must retain");',
+          '    Assert(WorktreeFiles.ShouldSampleLatencyWindow(8, 2000), "8@2000ms must sample");',
+          '    Assert(WorktreeFiles.AdjustLatencyCap(12, 12, 125.0) == 10, "125ms backoff 12->10");',
+          '    Assert(WorktreeFiles.AdjustLatencyCap(4, 12, 125.0) == 2, "125ms severe floor 2");',
+          '    Assert(WorktreeFiles.AdjustLatencyCap(4, 12, 45.0) == 4, "45ms moderate floor 4");',
+          '    Assert(WorktreeFiles.AdjustLatencyCap(6, 12, 10.0) == 7, "10ms recovery +1");',
+          "  }",
+          "}",
+        ].join("\n"),
+        "utf8",
+      );
+      await NodeFSP.writeFile(
+        runtimeConfig,
+        JSON.stringify({
+          runtimeOptions: {
+            tfm: localRoslyn!.tfm,
+            rollForward: "LatestPatch",
+            framework: {
+              name: "Microsoft.NETCore.App",
+              version: localRoslyn!.runtimeVersion,
+            },
+          },
+        }),
+        "utf8",
+      );
+      const driverCompiled = NodeChildProcess.spawnSync(
+        localRoslyn!.dotnet,
+        [
+          localRoslyn!.cscDll,
+          "-target:exe",
+          "-langversion:5",
+          `-out:${driverDll}`,
+          `-r:${outDll}`,
+          ...localRoslyn!.refDlls.map((dll) => `-r:${dll}`),
+          driverFile,
+        ],
+        { encoding: "utf8" },
+      );
+      expect(driverCompiled.status, `${driverCompiled.stdout}\n${driverCompiled.stderr}`).toBe(0);
+      const executed = NodeChildProcess.spawnSync(localRoslyn!.dotnet, [driverDll], {
+        encoding: "utf8",
+      });
+      expect(executed.status, `${executed.stdout}\n${executed.stderr}`).toBe(0);
     },
   );
 
@@ -339,30 +447,40 @@ describe("Windows worktree inspection", () => {
       check: "scan-timeout",
     });
     expect(NodeChildProcess.spawn).not.toHaveBeenCalled();
+
+    // Synchronous spawn latency is subtracted from the bootstrap timer against the absolute deadline.
+    const slowSpawn = launchMockChild(
+      () => checkWindowsWorktreeFiles(root, { scanTimeoutMs: 60_000, totalTimeoutMs: 100 }),
+      { onSpawn: () => vi.advanceTimersByTime(40) },
+    );
+    const slowSpawnRejected = expect(slowSpawn.result).rejects.toMatchObject({
+      name: "TimeoutError",
+      check: "bootstrap-timeout",
+    });
+    vi.advanceTimersByTime(59);
+    expect(slowSpawn.kill).not.toHaveBeenCalled();
+    vi.advanceTimersByTime(1);
+    await slowSpawnRejected;
+    expect(slowSpawn.kill).toHaveBeenCalledOnce();
+
+    // If spawn itself consumes the whole deadline, reject immediately without writing to stdin.
+    const exhaustedSpawn = launchMockChild(
+      () => checkWindowsWorktreeFiles(root, { scanTimeoutMs: 60_000, totalTimeoutMs: 100 }),
+      { onSpawn: () => vi.advanceTimersByTime(100) },
+    );
+    await expect(exhaustedSpawn.result).rejects.toMatchObject({
+      name: "TimeoutError",
+      check: "bootstrap-timeout",
+    });
+    expect(exhaustedSpawn.kill).toHaveBeenCalledOnce();
+    expect(exhaustedSpawn.readEmbeddedCSharp()).toBeUndefined();
   });
 
   it("preserves TimeoutError identity through setupCheck while treating file refusals as changed files", async () => {
     vi.useFakeTimers();
     vi.stubEnv("SystemRoot", String.raw`C:\Windows`);
 
-    const makeChild = () => {
-      const child = new NodeEvents.EventEmitter() as NodeEvents.EventEmitter & {
-        stdin: NodeStream.PassThrough;
-        stdout: NodeStream.PassThrough;
-        stderr: NodeStream.PassThrough;
-        kill: ReturnType<typeof vi.fn>;
-      };
-      child.stdin = new NodeStream.PassThrough();
-      child.stdout = new NodeStream.PassThrough();
-      child.stderr = new NodeStream.PassThrough();
-      child.kill = vi.fn();
-      vi.mocked(NodeChildProcess.spawn).mockReturnValueOnce(
-        child as unknown as NodeChildProcess.ChildProcess,
-      );
-      return child;
-    };
-
-    const timedOutChild = makeChild();
+    const timedOutChild = createMockChild({ once: true });
     const timedOutCheck = setupCheck("Checking the installed dependencies", async (signal) => {
       await checkWindowsWorktreeFiles(root, { scanTimeoutMs: 30_000, signal });
       return true;
@@ -376,7 +494,7 @@ describe("Windows worktree inspection", () => {
     await timedOutExpectation;
     expect(timedOutChild.kill).toHaveBeenCalledOnce();
 
-    const refusalChild = makeChild();
+    const refusalChild = createMockChild({ once: true });
     const refusalCheck = setupCheck("Checking the installed dependencies", async (signal) => {
       await checkWindowsWorktreeFiles(root, { scanTimeoutMs: 30_000, signal });
       return true;
@@ -385,7 +503,7 @@ describe("Windows worktree inspection", () => {
     refusalChild.stdout.write(
       `${JSON.stringify({ type: "refusal", check: "private-stream", path: "node_modules/a.js" })}\n`,
     );
-    refusalChild.emit("close", 0, null);
+    refusalChild.close(0, null);
     await expect(refusalCheck).resolves.toBe(false);
   });
 
@@ -428,27 +546,17 @@ describe("Windows worktree inspection", () => {
     await stderrRejected;
     expect(stderrBroken.kill).toHaveBeenCalledOnce();
 
-    vi.stubEnv("SystemRoot", String.raw`C:\Windows`);
-    const throwWriteChild = new NodeEvents.EventEmitter() as NodeEvents.EventEmitter & {
-      stdin: NodeStream.PassThrough;
-      stdout: NodeStream.PassThrough;
-      stderr: NodeStream.PassThrough;
-      kill: ReturnType<typeof vi.fn>;
-    };
-    throwWriteChild.stdin = new NodeStream.PassThrough();
-    throwWriteChild.stdout = new NodeStream.PassThrough();
-    throwWriteChild.stderr = new NodeStream.PassThrough();
-    throwWriteChild.kill = vi.fn();
-    vi.spyOn(throwWriteChild.stdin, "write").mockImplementation(() => {
-      throw new Error("write EPIPE");
+    const throwWrite = launchMockChild(() => checkWindowsWorktreeFiles(root, { scanTimeoutMs }), {
+      configure: (child) => {
+        vi.spyOn(child.stdin, "write").mockImplementation(() => {
+          throw new Error("write EPIPE");
+        });
+      },
     });
-    vi.mocked(NodeChildProcess.spawn).mockReturnValueOnce(
-      throwWriteChild as unknown as NodeChildProcess.ChildProcess,
-    );
-    await expect(checkWindowsWorktreeFiles(root, { scanTimeoutMs })).rejects.toMatchObject({
+    await expect(throwWrite.result).rejects.toMatchObject({
       check: "powershell-input",
     });
-    expect(throwWriteChild.kill).toHaveBeenCalledOnce();
+    expect(throwWrite.kill).toHaveBeenCalledOnce();
 
     const killed = launchInspector();
     killed.stdout.write("ready\n");
@@ -785,7 +893,8 @@ describe("Windows worktree inspection", () => {
     symlinked.close(0);
     await expect(symlinked.result).resolves.toBeGreaterThan(0);
 
-    // Exhausted shared setup deadline fails closed immediately without spawning PowerShell.
+    // Exhausted shared setup deadline fails closed immediately without spawning PowerShell,
+    // including for quiet metadata walks (reportProgress: false).
     stopHeartbeat();
     vi.useFakeTimers();
     const stopTimed = startSetupHeartbeat(() => undefined);
@@ -796,11 +905,153 @@ describe("Windows worktree inspection", () => {
       runWindowsSetupWalk({
         worktree: worktreeDir,
         root,
-        commonDir,
         mode: "inspect",
         cancelPolicy: "setup",
+        reportProgress: false,
+        inspectOptions: { targets: [] },
       }),
     ).rejects.toMatchObject({ name: "TimeoutError", check: "scan-timeout" });
     expect(NodeChildProcess.spawn).not.toHaveBeenCalled();
+  });
+
+  it("bounds stalled hint reads, cancellation, exhausted budget, and late hint saves cleanly", async () => {
+    const tempDir = await NodeFSP.mkdtemp(NodePath.join(NodeOS.tmpdir(), "windows-hint-stall-"));
+    onTestFinished(() => NodeFSP.rm(tempDir, { recursive: true, force: true }));
+    const worktreeDir = NodePath.join(tempDir, "wt");
+    const commonDir = NodePath.join(tempDir, "common");
+    await NodeFSP.mkdir(worktreeDir, { recursive: true });
+    await NodeFSP.mkdir(commonDir, { recursive: true });
+    await NodeFSP.writeFile(
+      NodePath.join(worktreeDir, "pnpm-lock.yaml"),
+      "lockfileVersion: '9.0'\n",
+      "utf8",
+    );
+
+    vi.useFakeTimers();
+    vi.stubEnv("SystemRoot", String.raw`C:\Windows`);
+    const stopHeartbeat = startSetupHeartbeat(() => undefined);
+    onTestFinished(stopHeartbeat);
+
+    // 1) Stalled hint lstat expires at the 2s hint cap and lets the walk proceed without waiting.
+    let releaseReadLstat!: () => void;
+    lstatHook = () =>
+      new Promise<NodeFS.Stats>((_, reject) => {
+        releaseReadLstat = () => reject(Object.assign(new Error("late"), { code: "ENOENT" }));
+      }) as ReturnType<typeof NodeFSP.lstat>;
+    const cappedChild = createMockChild({ once: true });
+    const cappedWalk = runWindowsSetupWalk({
+      worktree: worktreeDir,
+      root,
+      commonDir,
+      mode: "inspect",
+      cancelPolicy: "none",
+    });
+    await vi.advanceTimersByTimeAsync(2_000);
+    expect(NodeChildProcess.spawn).toHaveBeenCalledOnce();
+    cappedChild.stdout.write("ready\n");
+    expect(cappedChild.readPayload().expectedEntries).toBeUndefined();
+    cappedChild.stdout.write(`${donePayload()}\n`);
+    cappedChild.close(0);
+    await expect(cappedWalk).resolves.toBeGreaterThan(0);
+    releaseReadLstat();
+    await Promise.resolve();
+
+    // 2) Cancellation aborts a stalled hint immediately without spawning PowerShell.
+    vi.mocked(NodeChildProcess.spawn).mockClear();
+    let releaseCancelLstat!: () => void;
+    lstatHook = () =>
+      new Promise<NodeFS.Stats>((_, reject) => {
+        releaseCancelLstat = () => reject(Object.assign(new Error("late"), { code: "ENOENT" }));
+      }) as ReturnType<typeof NodeFSP.lstat>;
+    const controller = new AbortController();
+    const cancelledWalk = runWindowsSetupWalk({
+      worktree: worktreeDir,
+      root,
+      commonDir,
+      mode: "inspect",
+      cancelPolicy: controller.signal,
+    });
+    const cancelledExpectation = expect(cancelledWalk).rejects.toMatchObject({
+      check: "scan-aborted",
+    });
+    await vi.advanceTimersByTimeAsync(100);
+    controller.abort(new Error("cancelled"));
+    await cancelledExpectation;
+    expect(NodeChildProcess.spawn).not.toHaveBeenCalled();
+    releaseCancelLstat();
+    await Promise.resolve();
+
+    // 3) Exhausting remaining setup budget during stalled hint fails closed without spawning.
+    vi.mocked(NodeChildProcess.spawn).mockClear();
+    let releaseBudgetLstat!: () => void;
+    lstatHook = () =>
+      new Promise<NodeFS.Stats>((_, reject) => {
+        releaseBudgetLstat = () => reject(Object.assign(new Error("late"), { code: "ENOENT" }));
+      }) as ReturnType<typeof NodeFSP.lstat>;
+    const remainingBefore = SETUP_TOTAL_LIMIT_MS - 2_600;
+    vi.advanceTimersByTime(remainingBefore);
+    const exhaustedWalk = runWindowsSetupWalk({
+      worktree: worktreeDir,
+      root,
+      commonDir,
+      mode: "inspect",
+      cancelPolicy: "none",
+    });
+    const exhaustedExpectation = expect(exhaustedWalk).rejects.toMatchObject({
+      name: "TimeoutError",
+      check: "scan-timeout",
+    });
+    await vi.advanceTimersByTimeAsync(500);
+    await exhaustedExpectation;
+    expect(NodeChildProcess.spawn).not.toHaveBeenCalled();
+    releaseBudgetLstat();
+    await Promise.resolve();
+
+    // 4) Stalled hint save times out after 2s and cleans up its temp file when writeFile settles late.
+    lstatHook = undefined;
+    stopHeartbeat();
+    const stopFresh = startSetupHeartbeat(() => undefined);
+    onTestFinished(stopFresh);
+    const hintPath = NodePath.join(commonDir, "t3-windows-walk-hint.json");
+    let createdTempPath: string | undefined;
+    let releaseWrite!: () => void;
+    let markWriteStarted!: () => void;
+    const writeStarted = new Promise<void>((resolve) => {
+      markWriteStarted = resolve;
+    });
+    writeFileHook = (file, data, opts) => {
+      createdTempPath = String(file);
+      markWriteStarted();
+      return new Promise<void>((resolve, reject) => {
+        releaseWrite = () => {
+          try {
+            NodeFS.writeFileSync(createdTempPath!, data as string, opts as NodeFS.WriteFileOptions);
+            resolve();
+          } catch (error) {
+            reject(error);
+          }
+        };
+      });
+    };
+    const saveChild = createMockChild({ once: true });
+    const saveWalk = runWindowsSetupWalk({
+      worktree: worktreeDir,
+      root,
+      commonDir,
+      mode: "inspect",
+      cancelPolicy: "none",
+      saveHint: true,
+    });
+    await vi.waitFor(() => expect(NodeChildProcess.spawn).toHaveBeenCalledOnce());
+    saveChild.stdout.write("ready\n");
+    saveChild.stdout.write(`${donePayload({ entries: 50_000 })}\n`);
+    saveChild.close(0);
+    await writeStarted;
+    await vi.advanceTimersByTimeAsync(2_000);
+    await expect(saveWalk).resolves.toBeGreaterThan(0);
+    expect(createdTempPath).toBeDefined();
+    releaseWrite();
+    await vi.waitFor(() => expect(NodeFS.existsSync(createdTempPath!)).toBe(false));
+    expect(NodeFS.existsSync(hintPath)).toBe(false);
   });
 });

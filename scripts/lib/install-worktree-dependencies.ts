@@ -1,4 +1,4 @@
-// @effect-diagnostics nodeBuiltinImport:off -- Setup runs before dependencies are installed.
+// @effect-diagnostics nodeBuiltinImport:off globalTimers:off -- Setup runs before dependencies are installed.
 import * as NodeChildProcess from "node:child_process";
 import * as NodeCrypto from "node:crypto";
 import * as NodeFS from "node:fs";
@@ -30,27 +30,56 @@ const MAX_WALK_HINT_BYTES = 4 * 1024;
 const MAX_WALK_HINT_TIME_MS = 2_000;
 const HASH_CHUNK_BYTES = 64 * 1024;
 
+const raceWithBudget = <T>(
+  work: (isExpired: () => boolean) => Promise<T>,
+  budgetMs: number,
+  signal?: AbortSignal,
+): Promise<T | undefined> => {
+  if (budgetMs <= 0 || signal?.aborted) return Promise.resolve(undefined);
+  return new Promise<T | undefined>((resolve) => {
+    let settled = false;
+    const isExpired = () => settled || Boolean(signal?.aborted);
+    const finish = (value: T | undefined) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      signal?.removeEventListener("abort", onAbort);
+      resolve(value);
+    };
+    const onAbort = () => finish(undefined);
+    const timer = setTimeout(() => finish(undefined), budgetMs);
+    timer.unref();
+    signal?.addEventListener("abort", onAbort, { once: true });
+    work(isExpired).then(
+      (value) => finish(value),
+      () => finish(undefined),
+    );
+  });
+};
+
 const hashLockfileBounded = async (
   cwd: string,
-  deadlineMs: number,
-  signal?: AbortSignal,
+  isExpired: () => boolean,
 ): Promise<string | undefined> => {
+  if (isExpired()) return undefined;
   const lockPath = NodePath.join(cwd, "pnpm-lock.yaml");
   const stat = await NodeFSP.lstat(lockPath).catch(missingSetupPath);
-  if (!stat?.isFile() || stat.size > MAX_LOCKFILE_HASH_BYTES) return undefined;
+  if (isExpired() || !stat?.isFile() || stat.size > MAX_LOCKFILE_HASH_BYTES) return undefined;
   const handle = await NodeFSP.open(
     lockPath,
     NodeFS.constants.O_RDONLY | (NodeFS.constants.O_NOFOLLOW ?? 0),
   );
   try {
+    if (isExpired()) return undefined;
     const opened = await handle.stat();
-    if (!opened.isFile() || opened.size > MAX_LOCKFILE_HASH_BYTES) return undefined;
+    if (isExpired() || !opened.isFile() || opened.size > MAX_LOCKFILE_HASH_BYTES) return undefined;
     const hash = NodeCrypto.createHash("sha256");
     const chunk = Buffer.allocUnsafe(HASH_CHUNK_BYTES);
     let totalRead = 0;
     while (true) {
-      if (signal?.aborted || performance.now() >= deadlineMs) return undefined;
+      if (isExpired()) return undefined;
       const { bytesRead } = await handle.read(chunk, 0, chunk.length, null);
+      if (isExpired()) return undefined;
       if (bytesRead === 0) break;
       totalRead += bytesRead;
       if (totalRead > MAX_LOCKFILE_HASH_BYTES) return undefined;
@@ -58,57 +87,69 @@ const hashLockfileBounded = async (
     }
     return hash.digest("hex");
   } finally {
-    await handle.close();
+    await handle.close().catch(() => undefined);
   }
 };
 
-const readWindowsWalkEntryHint = async (
+const readWindowsWalkEntryHint = (
   cwd: string,
   commonDir: string,
   budgetMs: number,
   signal?: AbortSignal,
 ) => {
   const hintBudgetMs = Math.min(MAX_WALK_HINT_TIME_MS, budgetMs);
-  if (hintBudgetMs <= 0 || signal?.aborted) return undefined;
-  const deadlineMs = performance.now() + hintBudgetMs;
-  try {
-    const hintPath = NodePath.join(commonDir, WINDOWS_WALK_HINT_NAME);
-    const stat = await NodeFSP.lstat(hintPath).catch(missingSetupPath);
-    if (!stat?.isFile() || stat.nlink !== 1 || stat.size === 0 || stat.size > MAX_WALK_HINT_BYTES) {
-      return undefined;
-    }
-    const handle = await NodeFSP.open(
-      hintPath,
-      NodeFS.constants.O_RDONLY | (NodeFS.constants.O_NOFOLLOW ?? 0),
-    );
-    let raw: string;
-    try {
-      const opened = await handle.stat();
-      if (!opened.isFile() || opened.size === 0 || opened.size > MAX_WALK_HINT_BYTES) {
+  return raceWithBudget(
+    async (isExpired) => {
+      const hintPath = NodePath.join(commonDir, WINDOWS_WALK_HINT_NAME);
+      const stat = await NodeFSP.lstat(hintPath).catch(missingSetupPath);
+      if (
+        isExpired() ||
+        !stat?.isFile() ||
+        stat.nlink !== 1 ||
+        stat.size === 0 ||
+        stat.size > MAX_WALK_HINT_BYTES
+      ) {
         return undefined;
       }
-      const buffer = Buffer.alloc(opened.size);
-      const { bytesRead } = await handle.read(buffer, 0, buffer.length, 0);
-      raw = buffer.subarray(0, bytesRead).toString("utf8");
-    } finally {
-      await handle.close();
-    }
-    const parsed = JSON.parse(raw) as { lockfileHash?: unknown; entries?: unknown };
-    if (
-      typeof parsed.lockfileHash !== "string" ||
-      typeof parsed.entries !== "number" ||
-      !Number.isSafeInteger(parsed.entries) ||
-      parsed.entries <= 0 ||
-      parsed.entries > WINDOWS_WALK_MAX_ENTRIES
-    ) {
-      return undefined;
-    }
-    const hash = await hashLockfileBounded(cwd, deadlineMs, signal);
-    return hash && parsed.lockfileHash === hash ? parsed.entries : undefined;
-  } catch {
-    // Missing or unreadable walk hint simply falls back to the shared step budget.
-  }
-  return undefined;
+      const handle = await NodeFSP.open(
+        hintPath,
+        NodeFS.constants.O_RDONLY | (NodeFS.constants.O_NOFOLLOW ?? 0),
+      );
+      let raw: string;
+      try {
+        if (isExpired()) return undefined;
+        const opened = await handle.stat();
+        if (
+          isExpired() ||
+          !opened.isFile() ||
+          opened.size === 0 ||
+          opened.size > MAX_WALK_HINT_BYTES
+        ) {
+          return undefined;
+        }
+        const buffer = Buffer.alloc(opened.size);
+        const { bytesRead } = await handle.read(buffer, 0, buffer.length, 0);
+        if (isExpired()) return undefined;
+        raw = buffer.subarray(0, bytesRead).toString("utf8");
+      } finally {
+        await handle.close().catch(() => undefined);
+      }
+      const parsed = JSON.parse(raw) as { lockfileHash?: unknown; entries?: unknown };
+      if (
+        typeof parsed.lockfileHash !== "string" ||
+        typeof parsed.entries !== "number" ||
+        !Number.isSafeInteger(parsed.entries) ||
+        parsed.entries <= 0 ||
+        parsed.entries > WINDOWS_WALK_MAX_ENTRIES
+      ) {
+        return undefined;
+      }
+      const hash = await hashLockfileBounded(cwd, isExpired);
+      return hash && parsed.lockfileHash === hash ? parsed.entries : undefined;
+    },
+    hintBudgetMs,
+    signal,
+  );
 };
 
 const writeWindowsWalkEntryHint = async (
@@ -116,27 +157,35 @@ const writeWindowsWalkEntryHint = async (
   commonDir: string,
   entries: number,
   remainingBudgetMs: number,
+  signal?: AbortSignal,
 ) => {
   if (!Number.isSafeInteger(entries) || entries <= 0 || entries > WINDOWS_WALK_MAX_ENTRIES) return;
   const hintBudgetMs = Math.min(MAX_WALK_HINT_TIME_MS, remainingBudgetMs);
-  if (hintBudgetMs <= 0) return;
-  const hash = await hashLockfileBounded(cwd, performance.now() + hintBudgetMs).catch(
-    () => undefined,
+  await raceWithBudget(
+    async (isExpired) => {
+      const hash = await hashLockfileBounded(cwd, isExpired);
+      if (!hash || isExpired()) return;
+      const target = NodePath.join(commonDir, WINDOWS_WALK_HINT_NAME);
+      const temp = NodePath.join(
+        commonDir,
+        `${WINDOWS_WALK_HINT_NAME}.${process.pid}.${NodeCrypto.randomBytes(4).toString("hex")}.tmp`,
+      );
+      try {
+        await NodeFSP.writeFile(temp, JSON.stringify({ lockfileHash: hash, entries }) + "\n", {
+          mode: 0o600,
+        });
+        if (isExpired()) {
+          await NodeFSP.unlink(temp).catch(() => undefined);
+          return;
+        }
+        await NodeFSP.rename(temp, target);
+      } catch {
+        await NodeFSP.unlink(temp).catch(() => undefined);
+      }
+    },
+    hintBudgetMs,
+    signal,
   );
-  if (!hash) return;
-  const target = NodePath.join(commonDir, WINDOWS_WALK_HINT_NAME);
-  const temp = NodePath.join(
-    commonDir,
-    `${WINDOWS_WALK_HINT_NAME}.${process.pid}.${NodeCrypto.randomBytes(4).toString("hex")}.tmp`,
-  );
-  try {
-    await NodeFSP.writeFile(temp, JSON.stringify({ lockfileHash: hash, entries }) + "\n", {
-      mode: 0o600,
-    });
-    await NodeFSP.rename(temp, target);
-  } catch {
-    await NodeFSP.unlink(temp).catch(() => undefined);
-  }
 };
 
 export const runWindowsSetupWalk = async (params: {
@@ -146,6 +195,7 @@ export const runWindowsSetupWalk = async (params: {
   readonly mode: "inspect" | "remove";
   readonly cancelPolicy: "setup" | "none" | AbortSignal;
   readonly saveHint?: boolean | undefined;
+  readonly reportProgress?: boolean | undefined;
   readonly inspectOptions?: Pick<
     WindowsWorktreeWalkOptions,
     "links" | "modules" | "privateStage" | "targets" | "noWriters"
@@ -156,20 +206,28 @@ export const runWindowsSetupWalk = async (params: {
     readonly expectedVolumeSerial?: bigint | undefined;
   };
 }) => {
-  const stepBudgetMs = setupStepBudgetMs();
-  if (stepBudgetMs <= 0) {
-    throw new WindowsWorktreeInspectionError("scan-timeout");
-  }
-  const stepDeadlineMs = performance.now() + stepBudgetMs;
   const signal =
     params.cancelPolicy === "setup"
       ? setupCancelSignal()
       : params.cancelPolicy === "none"
         ? undefined
         : params.cancelPolicy;
+  if (signal?.aborted) {
+    const timeoutAbort = signal.reason instanceof Error && signal.reason.name === "TimeoutError";
+    throw new WindowsWorktreeInspectionError(timeoutAbort ? "scan-timeout" : "scan-aborted");
+  }
+  const stepBudgetMs = setupStepBudgetMs();
+  if (stepBudgetMs <= 0) {
+    throw new WindowsWorktreeInspectionError("scan-timeout");
+  }
+  const stepDeadlineMs = performance.now() + stepBudgetMs;
   const expectedEntries = params.commonDir
     ? await readWindowsWalkEntryHint(params.worktree, params.commonDir, stepBudgetMs, signal)
     : undefined;
+  if (signal?.aborted) {
+    const timeoutAbort = signal.reason instanceof Error && signal.reason.name === "TimeoutError";
+    throw new WindowsWorktreeInspectionError(timeoutAbort ? "scan-timeout" : "scan-aborted");
+  }
   const remainingAfterHintMs = Math.floor(stepDeadlineMs - performance.now());
   if (remainingAfterHintMs <= 0) {
     throw new WindowsWorktreeInspectionError("scan-timeout");
@@ -179,8 +237,9 @@ export const runWindowsSetupWalk = async (params: {
     maxBudgetMs: remainingAfterHintMs,
   });
   let completedEntries: number | undefined;
+  const emitProgress = params.reportProgress !== false;
   const onProgress = (event: Parameters<typeof formatWindowsWalkProgress>[0]) => {
-    setupStepProgress(formatWindowsWalkProgress(event, params.mode));
+    if (emitProgress) setupStepProgress(formatWindowsWalkProgress(event, params.mode));
     if (event.type === "done") completedEntries = event.entries;
   };
   if (params.mode === "remove") {
@@ -216,6 +275,7 @@ export const runWindowsSetupWalk = async (params: {
       params.commonDir,
       completedEntries,
       remainingAfterWalkMs,
+      signal,
     );
   }
   return Math.max(0, Math.floor(stepDeadlineMs - performance.now()));
@@ -650,7 +710,13 @@ export const installWorktreeDependencies = async (
           inspectOptions: { privateStage: true },
         });
       } catch (error) {
-        if (!(error instanceof WindowsWorktreeInspectionError)) throw error;
+        if (
+          !(error instanceof WindowsWorktreeInspectionError) ||
+          error.check === "scan-aborted" ||
+          (error.name === "TimeoutError" && setupStepBudgetMs() <= 0)
+        ) {
+          throw error;
+        }
         process.stderr.write(`${error.message} for the dependency stage.\n`);
         return null;
       }

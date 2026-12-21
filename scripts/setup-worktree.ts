@@ -21,7 +21,6 @@ import {
   windowsInstallTargetsSafe,
 } from "./lib/install-worktree-dependencies.ts";
 import {
-  checkWindowsWorktreeFiles,
   WindowsWorktreeInspectionError,
   windowsSetupHost as isWindows,
 } from "./lib/windows-worktree-files.ts";
@@ -115,7 +114,14 @@ const verifyLegacyStage = async (admin: string) => {
   const revision = "repo/.git/HEAD";
   const alternate = "repo/.git/objects/info/alternates";
   const sparse = "repo/.git/info/sparse-checkout";
-  await checkWindowsWorktreeFiles(staging, { targets: [config, revision, alternate, sparse] });
+  await runWindowsSetupWalk({
+    worktree,
+    root: staging,
+    mode: "inspect",
+    cancelPolicy: "setup",
+    reportProgress: false,
+    inspectOptions: { targets: [config, revision, alternate, sparse] },
+  });
   const names = NodeFS.readdirSync(staging);
   const read = (file: string) => readMarker(NodePath.join(staging, file), 64 * 1024)?.trimEnd();
   const origin = read(config)?.match(/^\[remote "origin"\]\r?\n\s*url = (.+)$/m)?.[1];
@@ -228,9 +234,21 @@ const clearEmptyWindowsClaim = async (directory: string) => {
   if (!before.isDirectory() || before.ino === 0n || NodeFS.readdirSync(directory).length)
     return preserved;
   try {
-    await checkWindowsWorktreeFiles(directory, { targets: [] });
+    await runWindowsSetupWalk({
+      worktree,
+      root: directory,
+      mode: "inspect",
+      cancelPolicy: "setup",
+      reportProgress: false,
+      inspectOptions: { targets: [] },
+    });
   } catch (error) {
-    if (!(error instanceof WindowsWorktreeInspectionError)) throw error;
+    if (
+      !(error instanceof WindowsWorktreeInspectionError) ||
+      error.name === "TimeoutError" ||
+      error.check === "scan-aborted"
+    )
+      throw error;
     return `${error.message}. ${preserved}`;
   }
   const current = NodeFS.lstatSync(directory, { bigint: true, throwIfNoEntry: false });
@@ -377,14 +395,23 @@ const setup = async () => {
   let canRecordProof = true;
   if (isWindows) {
     try {
-      await checkWindowsWorktreeFiles(markerDir, {
-        targets: [runningMarker, doneMarker, failedMarker, inPlaceMarker, stageReceipt].map(
-          (file) => NodePath.basename(file),
-        ),
+      await runWindowsSetupWalk({
+        worktree,
+        root: markerDir,
+        mode: "inspect",
+        cancelPolicy: "setup",
+        reportProgress: false,
+        inspectOptions: {
+          targets: [runningMarker, doneMarker, failedMarker, inPlaceMarker, stageReceipt].map(
+            (file) => NodePath.basename(file),
+          ),
+        },
       });
     } catch (error) {
       if (
         !(error instanceof WindowsWorktreeInspectionError) ||
+        error.name === "TimeoutError" ||
+        error.check === "scan-aborted" ||
         error.check === "reparse-root" ||
         error.check === "reparse-parent" ||
         !sameSetupFile(await NodeFSP.lstat(markerDir, { bigint: true }), markerDirectory)
@@ -437,11 +464,19 @@ const setup = async () => {
     let context = await setupCheckout(worktree, projectRoot);
     if (isWindows && context) {
       try {
-        await checkWindowsWorktreeFiles(context.admin);
+        await runWindowsSetupWalk({
+          worktree,
+          root: context.admin,
+          mode: "inspect",
+          cancelPolicy: "setup",
+          reportProgress: false,
+        });
       } catch (error) {
         if (
           (await hasSetupEntry(NodePath.join(context.admin, setupProofName))) ||
-          !(error instanceof WindowsWorktreeInspectionError)
+          !(error instanceof WindowsWorktreeInspectionError) ||
+          error.name === "TimeoutError" ||
+          error.check === "scan-aborted"
         )
           throw error;
         process.stderr.write(`${error.message} for Git setup metadata. Installing in place.\n`);

@@ -21,8 +21,15 @@ const FILE_ATTRIBUTE_ARCHIVE = 0x20;
 const FILE_ATTRIBUTE_TEMPORARY = 0x100;
 const FILE_ATTRIBUTE_OFFLINE = 0x1000;
 
-const uniqueConcurrencyNamespace = (label: string) =>
-  `t3test-${label}-${NodeCrypto.randomBytes(6).toString("hex")}`;
+const uniqueConcurrencyNamespace = (label: string) => {
+  const ns = `t3test-${label}-${NodeCrypto.randomBytes(6).toString("hex")}`;
+  const localAppData = process.env.LOCALAPPDATA;
+  if (localAppData) {
+    const dir = NodePath.join(localAppData, "CodeShip", "worktree-walk-permits", ns);
+    onTestFinished(() => NodeFSP.rm(dir, { recursive: true, force: true }).catch(() => undefined));
+  }
+  return ns;
+};
 
 async function spawnWindowsHelper(command: string, env: Record<string, string>) {
   const systemRoot = process.env.SystemRoot;
@@ -232,9 +239,49 @@ describe.runIf(isWindowsHost)("Windows worktree file inspection (NTFS)", () => {
         entryPath: "branch-01/nested/file-020.txt",
       });
     }
+
+    // Mixed enumeration + entry refusal in one directory: a later ambiguous filename must not
+    // discard an earlier entry's private-stream refusal in the same batch.
+    const mixedRoot = await NodeFSP.mkdtemp(
+      NodePath.join(NodeOS.tmpdir(), "windows-worktree-mix-"),
+    );
+    const mixedReal = await NodeFSP.realpath(mixedRoot);
+    const ambiguousFile = `\\\\?\\${mixedReal}\\z.txt `;
+    onTestFinished(async () => {
+      await NodeFSP.unlink(ambiguousFile).catch(() => undefined);
+      await NodeFSP.rm(mixedRoot, { recursive: true, force: true });
+    });
+    const earlierFile = NodePath.join(mixedReal, "a.txt");
+    await NodeFSP.writeFile(earlierFile, "ok\n");
+    await NodeFSP.writeFile(`${earlierFile}:private`, "earlier-refusal");
+    await NodeFSP.writeFile(ambiguousFile, "trailing-space\n");
+
+    for (const maxWorkers of [1, 12]) {
+      await expect(
+        checkWindowsWorktreeFiles(mixedReal, {
+          privateStage: true,
+          maxWorkers,
+          hostConcurrencyNamespace: ns,
+        }),
+      ).rejects.toMatchObject({
+        check: "private-stream",
+        entryPath: "a.txt",
+      });
+    }
+    await NodeFSP.unlink(earlierFile);
+    await expect(
+      checkWindowsWorktreeFiles(mixedReal, {
+        privateStage: true,
+        maxWorkers: 4,
+        hostConcurrencyNamespace: ns,
+      }),
+    ).rejects.toMatchObject({
+      check: "ambiguous-entry-name",
+      entryPath: "z.txt ",
+    });
   });
 
-  it("enforces cross-process worker permits and clamps cleanly on presence overflow", async () => {
+  it("enforces cross-session worker permits including empty roots and clamps on presence overflow", async () => {
     const temp = await NodeFSP.mkdtemp(NodePath.join(NodeOS.tmpdir(), "windows-worktree-cap-"));
     onTestFinished(() => NodeFSP.rm(temp, { recursive: true, force: true }));
     const root = await NodeFSP.realpath(temp);
@@ -242,7 +289,7 @@ describe.runIf(isWindowsHost)("Windows worktree file inspection (NTFS)", () => {
 
     const capNs = uniqueConcurrencyNamespace("cap");
     const permitHolder = await spawnWindowsHelper(
-      "$held = @(); for ($i = 0; $i -lt 4; $i++) { $m = New-Object System.Threading.Mutex($false, ('Local\\' + $env:T3_TEST_NS + '-slot-' + $i)); [void]$m.WaitOne(); $held += $m }; [Console]::WriteLine('ready'); [Console]::Out.Flush(); [void][Console]::In.ReadLine(); foreach ($m in $held) { $m.ReleaseMutex(); $m.Dispose() }",
+      "$dir = [IO.Path]::Combine([Environment]::GetFolderPath('LocalApplicationData'), 'CodeShip', 'worktree-walk-permits', $env:T3_TEST_NS); [void][IO.Directory]::CreateDirectory($dir); $held = @(); for ($i = 0; $i -lt 4; $i++) { $held += [IO.File]::Open([IO.Path]::Combine($dir, ('slot-' + $i + '.lock')), [IO.FileMode]::OpenOrCreate, [IO.FileAccess]::Write, [IO.FileShare]::None) }; [Console]::WriteLine('ready'); [Console]::Out.Flush(); [void][Console]::In.ReadLine(); foreach ($h in $held) { $h.Dispose() }",
       { T3_TEST_NS: capNs },
     );
 
@@ -273,9 +320,38 @@ describe.runIf(isWindowsHost)("Windows worktree file inspection (NTFS)", () => {
     expect(doneA!.peakInFlight).toBeLessThanOrEqual(2);
     expect(doneB!.peakInFlight).toBeLessThanOrEqual(2);
 
+    // When all permits are occupied, even an empty-stage removal waits instead of bypassing permits.
+    const fullNs = uniqueConcurrencyNamespace("full");
+    const emptyStage = NodePath.join(root, "empty-stage");
+    await NodeFSP.mkdir(emptyStage, { recursive: true });
+    const emptyStat = await NodeFSP.lstat(emptyStage, { bigint: true });
+    const emptyFinishedNs = emptyStat.mtimeNs + 60_000_000_000n;
+    const allPermitsHolder = await spawnWindowsHelper(
+      "$dir = [IO.Path]::Combine([Environment]::GetFolderPath('LocalApplicationData'), 'CodeShip', 'worktree-walk-permits', $env:T3_TEST_NS); [void][IO.Directory]::CreateDirectory($dir); $held = @(); for ($i = 0; $i -lt 4; $i++) { $held += [IO.File]::Open([IO.Path]::Combine($dir, ('slot-' + $i + '.lock')), [IO.FileMode]::OpenOrCreate, [IO.FileAccess]::Write, [IO.FileShare]::None) }; [Console]::WriteLine('ready'); [Console]::Out.Flush(); [void][Console]::In.ReadLine(); foreach ($h in $held) { $h.Dispose() }",
+      { T3_TEST_NS: fullNs },
+    );
+    await expect(
+      removeWindowsDependencyStage(emptyStage, emptyStat.ino, emptyFinishedNs, {
+        expectedVolumeSerial: emptyStat.dev,
+        hostWorkerCap: 4,
+        hostConcurrencyNamespace: fullNs,
+        scanTimeoutMs: 1_500,
+      }),
+    ).rejects.toMatchObject({ name: "TimeoutError", check: "scan-timeout" });
+    expect(NodeFS.existsSync(emptyStage)).toBe(true);
+    await allPermitsHolder.release();
+    await expect(
+      removeWindowsDependencyStage(emptyStage, emptyStat.ino, emptyFinishedNs, {
+        expectedVolumeSerial: emptyStat.dev,
+        hostWorkerCap: 4,
+        hostConcurrencyNamespace: fullNs,
+      }),
+    ).resolves.toBeUndefined();
+    expect(NodeFS.existsSync(emptyStage)).toBe(false);
+
     const overflowNs = uniqueConcurrencyNamespace("ovf");
     const presenceHolder = await spawnWindowsHelper(
-      "$held = @(); for ($i = 0; $i -lt 16; $i++) { $e = New-Object System.Threading.EventWaitHandle($false, [System.Threading.EventResetMode]::ManualReset, ('Local\\' + $env:T3_TEST_NS + '-walker-' + $i)); $held += $e }; [Console]::WriteLine('ready'); [Console]::Out.Flush(); [void][Console]::In.ReadLine(); foreach ($e in $held) { $e.Dispose() }",
+      "$dir = [IO.Path]::Combine([Environment]::GetFolderPath('LocalApplicationData'), 'CodeShip', 'worktree-walk-permits', $env:T3_TEST_NS); [void][IO.Directory]::CreateDirectory($dir); $held = @(); for ($i = 0; $i -lt 16; $i++) { $held += [IO.File]::Open([IO.Path]::Combine($dir, ('walker-' + $i + '.lock')), [IO.FileMode]::OpenOrCreate, [IO.FileAccess]::Write, [IO.FileShare]::Read) }; [Console]::WriteLine('ready'); [Console]::Out.Flush(); [void][Console]::In.ReadLine(); foreach ($h in $held) { $h.Dispose() }",
       { T3_TEST_NS: overflowNs },
     );
     const overflowEvents: WindowsWorktreeProgress[] = [];

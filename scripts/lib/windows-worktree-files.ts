@@ -52,9 +52,9 @@ export interface WindowsWorktreeWalkOptions {
   readonly totalTimeoutMs?: number | undefined;
   readonly signal?: AbortSignal | undefined;
   readonly maxWorkers?: number | undefined;
-  /** Optional session-local mutex namespace to isolate or test cross-process concurrency caps. */
+  /** Optional cross-session permit namespace under LocalApplicationData to isolate or test concurrency caps. */
   readonly hostConcurrencyNamespace?: string | undefined;
-  /** Optional cross-process worker permit ceiling (1..16, default 16). */
+  /** Optional cross-session worker permit ceiling (1..16, default 16). */
   readonly hostWorkerCap?: number | undefined;
   readonly progressIntervalMs?: number | undefined;
   readonly expectedEntries?: number | undefined;
@@ -101,9 +101,12 @@ public static class WorktreeFiles {
   const int NtFileEaInformation = 7;
   const uint FileListDirectory = 0x1, ReadEa = 0x8, ReadAttributes = 0x80;
   const uint Delete = 0x10000, ReadControl = 0x20000, Synchronize = 0x100000;
+  const uint GenericRead = 0x80000000u, GenericWrite = 0x40000000u;
   const uint DispositionDelete = 1, PosixSemantics = 2, IgnoreReadOnly = 0x10;
-  const uint ShareRead = 1, ShareReadWrite = 3, ShareDelete = 4, OpenExisting = 3;
+  const uint ShareNone = 0, ShareRead = 1, ShareReadWrite = 3, ShareDelete = 4;
+  const uint OpenExisting = 3, OpenAlways = 4;
   const uint BackupSemanticsAndOpenReparse = 0x02200000;
+  const uint FileAttributeNormalAndOpenReparse = 0x00200080;
   const uint ObjCaseInsensitive = 0x40;
   const uint FileDirectoryFile = 0x1, FileSynchronousIoNonalert = 0x20;
   const uint FileOpenForBackupIntent = 0x4000, FileOpenReparsePoint = 0x200000;
@@ -116,7 +119,8 @@ public static class WorktreeFiles {
   const int DefaultHostWorkerCap = ${WINDOWS_WALK_HOST_WORKER_CAP};
   const int HostWalkerPresenceSlots = 16;
   const long EpochFileTime = 116444736000000000L;
-  // Non-elevated users cannot create Global\ kernel objects without SeCreateGlobalPrivilege.
+  // Cross-session host-wide lock directory under the user's LocalApplicationData (shared across
+  // interactive, RDP, SSH, and Session 0 contexts without requiring SeCreateGlobalPrivilege).
   const string DefaultPermitNamespace = "CodeShipWorktreeWalkPermitV1";
 
   [StructLayout(LayoutKind.Sequential)]
@@ -234,6 +238,25 @@ public static class WorktreeFiles {
     if (!ok) throw new Refusal(check, code, bits);
   }
 
+  public static bool ShouldSampleLatencyWindow(long pendingSamples, long elapsedMs) {
+    return (pendingSamples >= 32 && elapsedMs >= 500) ||
+      (pendingSamples >= 8 && elapsedMs >= 2000);
+  }
+
+  public static int AdjustLatencyCap(int currentCap, int maxWorkers, double avgOpenMs) {
+    int floor = Math.Min(maxWorkers, 4);
+    if (avgOpenMs > 80.0) {
+      return Math.Max(Math.Min(maxWorkers, 2), currentCap - 2);
+    }
+    if (avgOpenMs > 30.0) {
+      return Math.Max(floor, currentCap - 2);
+    }
+    if (avgOpenMs < 15.0 && currentCap < maxWorkers) {
+      return Math.Min(maxWorkers, currentCap + 1);
+    }
+    return currentCap;
+  }
+
   static void UpdateMax(ref int target, int candidate) {
     int current = Volatile.Read(ref target);
     while (candidate > current) {
@@ -306,94 +329,104 @@ public static class WorktreeFiles {
     }
   }
 
-  // Enforces a hard cross-process worker cap via named kernel Mutexes so permits auto-recover
-  // on TerminateProcess without leaking across walkers.
+  static string ToLongPath(string path) {
+    return path.StartsWith(@"\\?\", StringComparison.Ordinal) ? path : @"\\?\" + path;
+  }
+
+  static bool IsNonReparseDirectory(string dir) {
+    using (var handle = CreateFileW(ToLongPath(dir), ReadAttributes | FileListDirectory, ShareReadWrite,
+        IntPtr.Zero, OpenExisting, BackupSemanticsAndOpenReparse, IntPtr.Zero)) {
+      if (handle.IsInvalid) return false;
+      var buf = new byte[8];
+      if (!GetFileInformationByHandleEx(handle, FileAttributeTagInfo, buf, 8)) return false;
+      uint attrs = BitConverter.ToUInt32(buf, 0);
+      return (attrs & (Directory | Reparse)) == Directory;
+    }
+  }
+
+  static bool IsNonReparseRegularFile(SafeFileHandle handle) {
+    var buf = new byte[8];
+    if (!GetFileInformationByHandleEx(handle, FileAttributeTagInfo, buf, 8)) return false;
+    uint attrs = BitConverter.ToUInt32(buf, 0);
+    return (attrs & (Directory | Reparse)) == 0;
+  }
+
+  static string ResolvePermitDirectory(string ns) {
+    try {
+      string baseDir = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
+      if (String.IsNullOrEmpty(baseDir)) baseDir = Path.GetTempPath();
+      if (String.IsNullOrEmpty(baseDir)) return null;
+      string appDir = Path.GetFullPath(Path.Combine(baseDir, "CodeShip"));
+      string poolDir = Path.Combine(appDir, "worktree-walk-permits");
+      string nsDir = Path.Combine(poolDir, ns);
+      System.IO.Directory.CreateDirectory(nsDir);
+      if (!IsNonReparseDirectory(appDir) || !IsNonReparseDirectory(poolDir) || !IsNonReparseDirectory(nsDir)) {
+        return null;
+      }
+      return nsDir;
+    } catch {
+      return null;
+    }
+  }
+
+  // Enforces a hard cross-session worker cap via exclusive OS file locks (FILE_SHARE_NONE).
+  // The Windows kernel releases open file handles automatically on TerminateProcess.
   sealed class WorkerPermit : IDisposable {
-    Mutex[] Slots;
-    WaitHandle[] WaitHandles;
+    readonly string[] SlotPaths;
     readonly int Cap;
     readonly int StartOffset;
-    int HeldIndex = -1;
-    public readonly bool FallbackLocal;
+    SafeFileHandle HeldHandle;
+    public bool FallbackLocal;
 
-    public WorkerPermit(string prefix, int cap, int startOffset) {
+    public WorkerPermit(string permitDir, int cap, int startOffset) {
       Cap = cap;
       StartOffset = startOffset < 0 ? 0 : startOffset;
-      Slots = new Mutex[cap];
-      WaitHandles = new WaitHandle[cap];
-      bool ok = true;
-      for (int i = 0; i < cap; i++) {
-        try {
-          Slots[i] = new Mutex(false, prefix + "slot-" + i.ToString(CultureInfo.InvariantCulture));
-          WaitHandles[i] = Slots[i];
-        } catch {
-          ok = false;
-          break;
-        }
-      }
-      if (!ok) {
-        Dispose();
+      if (String.IsNullOrEmpty(permitDir)) {
         FallbackLocal = true;
+        return;
+      }
+      SlotPaths = new string[cap];
+      for (int i = 0; i < cap; i++) {
+        SlotPaths[i] = ToLongPath(Path.Combine(permitDir, "slot-" + i.ToString(CultureInfo.InvariantCulture) + ".lock"));
       }
     }
 
-    public bool IsHeld { get { return HeldIndex >= 0; } }
+    public bool IsHeld { get { return HeldHandle != null; } }
 
     public bool TryAcquireNonBlocking() {
-      if (HeldIndex >= 0) return true;
-      if (Slots == null) return false;
+      if (HeldHandle != null) return true;
+      if (FallbackLocal || SlotPaths == null) return false;
       for (int k = 0; k < Cap; k++) {
         int idx = (StartOffset + k) % Cap;
-        try {
-          if (Slots[idx].WaitOne(0)) {
-            HeldIndex = idx;
+        var handle = CreateFileW(SlotPaths[idx], GenericWrite, ShareNone, IntPtr.Zero,
+          OpenAlways, FileAttributeNormalAndOpenReparse, IntPtr.Zero);
+        if (!handle.IsInvalid) {
+          if (IsNonReparseRegularFile(handle)) {
+            HeldHandle = handle;
             return true;
           }
-        } catch (AbandonedMutexException) {
-          HeldIndex = idx;
-          return true;
+          handle.Dispose();
+          FallbackLocal = true;
+          return false;
         }
-      }
-      return false;
-    }
-
-    public bool TryAcquireWait(int timeoutMs) {
-      if (HeldIndex >= 0) return true;
-      if (Slots == null) return false;
-      try {
-        int idx = WaitHandle.WaitAny(WaitHandles, timeoutMs);
-        if (idx >= 0 && idx < Cap) {
-          HeldIndex = idx;
-          return true;
-        }
-      } catch (AbandonedMutexException ex) {
-        if (ex.MutexIndex >= 0 && ex.MutexIndex < Cap) {
-          HeldIndex = ex.MutexIndex;
-          return true;
-        }
+        int err = Marshal.GetLastWin32Error();
+        handle.Dispose();
+        if (err == 32) continue; // ERROR_SHARING_VIOLATION: held by another worker/session.
+        FallbackLocal = true;
+        return false;
       }
       return false;
     }
 
     public void Release() {
-      if (HeldIndex < 0 || Slots == null) return;
-      int idx = HeldIndex;
-      HeldIndex = -1;
-      try { Slots[idx].ReleaseMutex(); } catch { }
+      if (HeldHandle == null) return;
+      var handle = HeldHandle;
+      HeldHandle = null;
+      try { handle.Dispose(); } catch { }
     }
 
     public void Dispose() {
       Release();
-      if (Slots != null) {
-        for (int i = 0; i < Slots.Length; i++) {
-          if (Slots[i] != null) {
-            try { Slots[i].Dispose(); } catch { }
-            Slots[i] = null;
-          }
-        }
-        Slots = null;
-        WaitHandles = null;
-      }
     }
   }
 
@@ -506,7 +539,7 @@ public static class WorktreeFiles {
     readonly IntPtr Token;
     readonly int MaxWorkers;
     readonly int HostCap;
-    readonly string PermitPrefix;
+    readonly string PermitDir;
     readonly int ProcessId;
     readonly int ProgressIntervalMs;
     readonly long ExpectedEntries;
@@ -519,11 +552,13 @@ public static class WorktreeFiles {
     readonly Queue<DeferredRemoval> DeferredRemovals = new Queue<DeferredRemoval>();
     readonly HashSet<DirState> OpenDirs = new HashSet<DirState>();
 
-    EventWaitHandle OwnWalkerSlot;
+    SafeFileHandle OwnWalkerSlot;
+    int OwnWalkerSlotIndex = -1;
     bool PresenceOverflow;
     bool DrainingDeferred;
     bool DeferredInFlight;
     volatile bool PermitFallback;
+    long LastLatencyAdjustMs;
     ulong StageId;
     long Finished;
     uint ExpectedVolumeSerial;
@@ -592,7 +627,8 @@ public static class WorktreeFiles {
       MaxWorkers = requestedWorkers;
       WorkerDeques = new LinkedList<DirState>[MaxWorkers];
       for (int i = 0; i < MaxWorkers; i++) WorkerDeques[i] = new LinkedList<DirState>();
-      PermitPrefix = @"Local\" + SanitizeNamespace(hostConcurrencyNamespace) + "-";
+      PermitDir = ResolvePermitDirectory(SanitizeNamespace(hostConcurrencyNamespace));
+      if (PermitDir == null) PermitFallback = true;
       try {
         using (var proc = Process.GetCurrentProcess()) { ProcessId = proc.Id; }
       } catch {
@@ -612,43 +648,62 @@ public static class WorktreeFiles {
       if (OwnWalkerSlot != null) {
         try { OwnWalkerSlot.Dispose(); } catch { }
         OwnWalkerSlot = null;
+        OwnWalkerSlotIndex = -1;
       }
     }
 
+    string WalkerSlotPath(int index) {
+      return ToLongPath(Path.Combine(PermitDir, "walker-" + index.ToString(CultureInfo.InvariantCulture) + ".lock"));
+    }
+
     void AcquireWalkerPresence() {
+      if (String.IsNullOrEmpty(PermitDir)) {
+        PresenceOverflow = true;
+        return;
+      }
       for (int i = 0; i < HostWalkerPresenceSlots; i++) {
-        try {
-          bool created;
-          var slot = new EventWaitHandle(
-            false,
-            EventResetMode.ManualReset,
-            PermitPrefix + "walker-" + i.ToString(CultureInfo.InvariantCulture),
-            out created
-          );
-          if (created) {
-            OwnWalkerSlot = slot;
+        // Hold GENERIC_WRITE with FILE_SHARE_READ: peer claimers (GENERIC_WRITE) and presence
+        // observers (GENERIC_READ + FILE_SHARE_READ) both see ERROR_SHARING_VIOLATION while live.
+        var handle = CreateFileW(WalkerSlotPath(i), GenericWrite, ShareRead, IntPtr.Zero,
+          OpenAlways, FileAttributeNormalAndOpenReparse, IntPtr.Zero);
+        if (!handle.IsInvalid) {
+          if (IsNonReparseRegularFile(handle)) {
+            OwnWalkerSlot = handle;
+            OwnWalkerSlotIndex = i;
             return;
           }
-          slot.Dispose();
-        } catch {
+          handle.Dispose();
           PresenceOverflow = true;
           return;
         }
+        int err = Marshal.GetLastWin32Error();
+        handle.Dispose();
+        if (err == 32) continue;
+        PresenceOverflow = true;
+        return;
       }
       PresenceOverflow = true;
     }
 
     int CountActiveWalkers() {
-      if (PresenceOverflow) return HostWalkerPresenceSlots + 1;
+      if (PresenceOverflow || String.IsNullOrEmpty(PermitDir)) return HostWalkerPresenceSlots + 1;
       int active = 0;
       for (int i = 0; i < HostWalkerPresenceSlots; i++) {
-        try {
-          EventWaitHandle existing;
-          if (EventWaitHandle.TryOpenExisting(PermitPrefix + "walker-" + i.ToString(CultureInfo.InvariantCulture), out existing)) {
-            active++;
-            existing.Dispose();
-          }
-        } catch {
+        if (i == OwnWalkerSlotIndex) {
+          active++;
+          continue;
+        }
+        var handle = CreateFileW(WalkerSlotPath(i), GenericRead, ShareRead, IntPtr.Zero,
+          OpenExisting, FileAttributeNormalAndOpenReparse, IntPtr.Zero);
+        if (!handle.IsInvalid) {
+          handle.Dispose();
+          continue;
+        }
+        int err = Marshal.GetLastWin32Error();
+        handle.Dispose();
+        if (err == 32) {
+          active++;
+        } else if (err != 2 && err != 3) {
           return HostWalkerPresenceSlots + 1;
         }
       }
@@ -723,20 +778,20 @@ public static class WorktreeFiles {
       Interlocked.Add(ref WindowOpenTicks, ticks);
     }
 
-    void AdjustConcurrency() {
+    void AdjustConcurrency(long nowMs) {
       int walkers = CountActiveWalkers();
-      long windowCount = Interlocked.Exchange(ref WindowOpens, 0);
-      long windowTicks = Interlocked.Exchange(ref WindowOpenTicks, 0);
       int nextLatencyCap = LatencyCap;
-      if (windowCount >= 32) {
-        double avgMs = (windowTicks * 1000.0) / (Stopwatch.Frequency * (double)windowCount);
-        int floor = Math.Min(MaxWorkers, 4);
-        if (avgMs > 80.0) {
-          nextLatencyCap = Math.Max(Math.Min(MaxWorkers, 2), nextLatencyCap - 2);
-        } else if (avgMs > 30.0) {
-          nextLatencyCap = Math.Max(floor, nextLatencyCap - 2);
-        } else if (avgMs < 15.0 && nextLatencyCap < MaxWorkers) {
-          nextLatencyCap = Math.Min(MaxWorkers, nextLatencyCap + 1);
+      // Retain latency samples across 250 ms fair-share ticks until enough completions accumulate
+      // so sustained slow I/O (< 32 opens per 250 ms) still drives backoff instead of being discarded.
+      long pendingSamples = Interlocked.Read(ref WindowOpens);
+      long latencyElapsedMs = nowMs - LastLatencyAdjustMs;
+      if (ShouldSampleLatencyWindow(pendingSamples, latencyElapsedMs)) {
+        long windowCount = Interlocked.Exchange(ref WindowOpens, 0);
+        long windowTicks = Interlocked.Exchange(ref WindowOpenTicks, 0);
+        LastLatencyAdjustMs = nowMs;
+        if (windowCount > 0) {
+          double avgMs = (windowTicks * 1000.0) / (Stopwatch.Frequency * (double)windowCount);
+          nextLatencyCap = AdjustLatencyCap(nextLatencyCap, MaxWorkers, avgMs);
         }
       }
       LatencyCap = nextLatencyCap;
@@ -1017,6 +1072,7 @@ public static class WorktreeFiles {
 
     bool EnumerateNextBatch(WorkerState worker, DirState dir, out List<ChildEntry> batch) {
       batch = null;
+      worker.CurrentPath = dir.Relative;
       while (!StopRequested && !IsPastInspectCutoff(dir.Relative)) {
         byte[] buf = worker.EnumBuffer;
         if (!GetFileInformationByHandleEx(dir.Handle, FileFullDirectoryInfo, buf, buf.Length)) {
@@ -1044,17 +1100,22 @@ public static class WorktreeFiles {
           if (name != "." && name != "..") {
             string child = dir.Relative.Length == 0 ? name : dir.Relative + "/" + name;
             if (dir.IsRemoval || dir.Selected || Targets.Contains(child) || Ancestors.Contains(child)) {
-              worker.CurrentPath = child;
-              Require(dir.SeenNames.Add(name) && !name.EndsWith(".") && !name.EndsWith(" ") &&
+              bool validName = dir.SeenNames.Add(name) && !name.EndsWith(".") && !name.EndsWith(" ") &&
                 !name.Contains("\ufffd") && name.IndexOf('\\') < 0 && name.IndexOf('/') < 0 &&
-                name.IndexOf(':') < 0 && name.IndexOf('\0') < 0,
-                "ambiguous-entry-name");
-              if (!IsPastInspectCutoff(child)) {
+                name.IndexOf(':') < 0 && name.IndexOf('\0') < 0;
+              if (!validName) {
+                if (StageId != 0) {
+                  worker.CurrentPath = child;
+                  Require(false, "ambiguous-entry-name");
+                }
+                // Record the typed enumeration refusal without discarding earlier entries in the
+                // same batch or directory so the lexicographically earliest refusal still wins.
+                RecordFailure(new Refusal("ambiguous-entry-name"), child);
+              } else if (!IsPastInspectCutoff(child)) {
                 bool expectDir = (attrs & (Directory | Reparse)) == Directory;
                 if (expectDir) dirs.Add(new ChildEntry(name, child, true));
                 else leaves.Add(new ChildEntry(name, child, false));
               }
-              worker.CurrentPath = dir.Relative;
             }
           }
           if (next == 0) break;
@@ -1457,7 +1518,7 @@ public static class WorktreeFiles {
           startGate.Wait();
         }
         using (var worker = new WorkerState())
-        using (var permit = new WorkerPermit(PermitPrefix, HostCap, (ProcessId + workerIndex) % HostCap)) {
+        using (var permit = new WorkerPermit(PermitDir, HostCap, (ProcessId + workerIndex) % HostCap)) {
           if (permit.FallbackLocal) {
             PermitFallback = true;
             lock (Sync) {
@@ -1491,21 +1552,23 @@ public static class WorktreeFiles {
               continue;
             }
             if (!permit.FallbackLocal && !permit.IsHeld) {
-              bool acquired = workerIndex == 0
-                ? permit.TryAcquireWait(100)
-                : permit.TryAcquireNonBlocking();
-              if (!acquired) {
-                if (workerIndex > 0) {
+              if (!permit.TryAcquireNonBlocking()) {
+                if (permit.FallbackLocal) {
+                  PermitFallback = true;
+                  lock (Sync) {
+                    if (EffectiveWorkers > 2) EffectiveWorkers = 2;
+                  }
+                } else {
                   lock (Sync) {
                     if (StopRequested) return;
                     if (!HasPendingWorkLocked() && BusyWorkers == 0) {
                       Monitor.PulseAll(Sync);
                       return;
                     }
-                    Monitor.Wait(Sync, 50);
+                    Monitor.Wait(Sync, workerIndex == 0 ? 25 : 50);
                   }
+                  continue;
                 }
-                continue;
               }
             }
 
@@ -1631,7 +1694,26 @@ public static class WorktreeFiles {
       FallbackPath = "..";
       Require(!String.IsNullOrEmpty(parentDir) && !String.IsNullOrEmpty(rootName), "reparse-parent");
 
-      using (var initWorker = new WorkerState()) {
+      using (var initWorker = new WorkerState())
+      using (var rootPermit = new WorkerPermit(PermitDir, HostCap, ProcessId % HostCap)) {
+        if (rootPermit.FallbackLocal) {
+          PermitFallback = true;
+        } else {
+          long lastWaitProgressMs = 0;
+          while (!StopRequested && !rootPermit.TryAcquireNonBlocking()) {
+            if (rootPermit.FallbackLocal) {
+              PermitFallback = true;
+              break;
+            }
+            long nowMs = WalkClock.ElapsedMilliseconds;
+            if (nowMs - lastWaitProgressMs >= ProgressIntervalMs) {
+              lastWaitProgressMs = nowMs;
+              WriteLine(FormatStatsJson("progress"));
+            }
+            Thread.Sleep(25);
+          }
+          if (StopRequested) return;
+        }
         initWorker.CurrentPath = "..";
         SafeFileHandle parentHandle = OpenAbsolute(@"\\?\" + parentDir,
           ReadControl | ReadAttributes | FileListDirectory, ShareReadWrite);
@@ -1718,7 +1800,7 @@ public static class WorktreeFiles {
             long nowMs = WalkClock.ElapsedMilliseconds;
             if (nowMs - lastAdjustMs >= 250) {
               lastAdjustMs = nowMs;
-              AdjustConcurrency();
+              AdjustConcurrency(nowMs);
             }
             if (!StopRequested && nowMs - lastProgressMs >= ProgressIntervalMs) {
               lastProgressMs = nowMs;
@@ -2180,10 +2262,6 @@ const runWindowsWorktreeFiles = (
       protocolInvalid = true;
     };
 
-    bootstrapTimer = setTimeout(() => {
-      fail(new WindowsWorktreeInspectionError("bootstrap-timeout"), true);
-    }, bootstrapTimeoutMs);
-
     child.on("error", () => fail(new WindowsWorktreeInspectionError("powershell-spawn")));
     child.stdin?.on("error", () =>
       fail(new WindowsWorktreeInspectionError("powershell-input"), true),
@@ -2194,6 +2272,17 @@ const runWindowsWorktreeFiles = (
     child.stderr?.on("error", () =>
       fail(new WindowsWorktreeInspectionError("powershell-output"), true),
     );
+    const remainingBootstrapMs =
+      totalDeadlineMs === undefined
+        ? bootstrapTimeoutMs
+        : Math.floor(totalDeadlineMs - performance.now());
+    if (remainingBootstrapMs <= 0) {
+      fail(new WindowsWorktreeInspectionError("bootstrap-timeout"), true);
+      return;
+    }
+    bootstrapTimer = setTimeout(() => {
+      fail(new WindowsWorktreeInspectionError("bootstrap-timeout"), true);
+    }, remainingBootstrapMs);
     child.stderr?.on("data", (chunk: Buffer | string) => {
       // Drain stderr with a fixed cap so PowerShell never blocks on a full pipe.
       if (stderrBytes < MAX_STDERR_BYTES) {
