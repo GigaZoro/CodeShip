@@ -5,7 +5,10 @@ desktop when the terminal is not focused. Press it again to close Usage. Customi
 **Settings → Keybindings**. When several providers report limits, hover over or
 focus **Usage** to see the tightest current limit for each. Open the button to
 compare their windows. When only one provider reports a limit, the button shows
-a meter once that limit has 25% or less left.
+a meter once that limit has 25% or less left. After an account resets, the sidebar
+and Fleet leave it out of the percentage until a fresh reading arrives. The summary
+shows how many accounts have current readings, or **Awaiting update** if all readings
+for that window have expired. Open **Usage** to inspect each account’s last report.
 
 On mobile, choose **Usage** in the workspace navigation.
 

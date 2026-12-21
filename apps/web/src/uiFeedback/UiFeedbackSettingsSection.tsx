@@ -279,21 +279,19 @@ export function UiFeedbackSettingsSection() {
     !hasBlockedMinutesData(blockedMinutes);
 
   return (
-    <SettingsSection
-      id="ui-feedback"
-      title={t("UI feedback")}
-      headerAction={
-        <div className="flex items-center gap-1.5">
+    <SettingsSection id="ui-feedback" title={t("UI feedback")}>
+      <SettingsRow
+        title={t("Export UI feedback")}
+        description={t(
+          "Includes capture notes, routes, notices, usage counters and blocked time. Screenshots stay in the app.",
+        )}
+        control={
           <Button size="xs" variant="outline" onClick={() => void exportMarkdown()}>
             <DownloadIcon aria-hidden="true" />
             {t("Export as Markdown")}
           </Button>
-          <Button size="xs" variant="outline" disabled={isEmpty} onClick={() => void clearAll()}>
-            {t("Clear")}
-          </Button>
-        </div>
-      }
-    >
+        }
+      />
       <SettingsRow
         title={t("Capture key")}
         description={
@@ -365,6 +363,20 @@ export function UiFeedbackSettingsSection() {
         </h3>
         <UsageCounterTables />
       </div>
+      <SettingsRow
+        title={t("Feedback on this device")}
+        description={t("Deletes captures, usage counters and blocked time on this device.")}
+        control={
+          <Button
+            size="xs"
+            variant="destructive-outline"
+            disabled={isEmpty}
+            onClick={() => void clearAll()}
+          >
+            {t("Clear UI feedback")}
+          </Button>
+        }
+      />
     </SettingsSection>
   );
 }

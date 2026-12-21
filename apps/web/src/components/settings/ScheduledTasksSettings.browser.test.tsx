@@ -86,6 +86,7 @@ const state = vi.hoisted(() => ({
   tasksLoaded: true,
   remove: vi.fn(),
   checked: false,
+  sharing: false,
   describes: false,
   tasks: [] as ScheduledTask[],
   linked: [] as LinkedScheduledTaskMachine[],
@@ -141,6 +142,7 @@ function setup() {
   state.third = false;
   state.runs.mockReset();
   state.checked = false;
+  state.sharing = false;
   state.describes = false;
   state.providers = Atom.make<ReadonlyArray<ServerProvider>>([]);
   state.settings = DEFAULT_UNIFIED_SETTINGS;
@@ -178,6 +180,7 @@ function environment() {
             capabilities: {
               oneTimeSchedules: true,
               scheduledTaskGroups: true,
+              sharedScheduledTasks: state.sharing,
               scheduledTaskRunHistory: true,
               linkedScheduledTasks: state.linked.length > 0,
               threadFolders: true,
@@ -905,6 +908,24 @@ describe("ScheduledTasksSettings", () => {
     await using screen = await renderSettings();
     await screen.getByRole("button", { name: "New task" }).click();
     await expect.element(page.getByLabelText("Runs on")).toHaveTextContent("Laptop");
+  });
+
+  it("counts the selected machines and keeps unsaved changes when discarding is cancelled", async () => {
+    setup();
+    state.secondary = true;
+    state.sharing = true;
+    await using screen = await renderSettings({ extra: <ConfirmDialogHost /> });
+    await screen.getByRole("button", { name: "New task" }).click();
+    const sheet = page.getByRole("dialog");
+    await sheet.getByRole("button", { name: "Every machine" }).click();
+    expect(sheet.getByText("2 selected").query()).toBeTruthy();
+    const secondary = sheet.getByRole("checkbox", { name: "Run on Secondary" });
+    await secondary.click();
+    await expect.element(sheet.getByText("1 selected")).toBeVisible();
+    await sheet.getByRole("button", { name: "Cancel" }).click();
+    await page.getByRole("alertdialog").getByRole("button", { name: "Cancel" }).click();
+    await expect.element(secondary).not.toBeChecked();
+    expect(state.upsert).not.toHaveBeenCalled();
   });
 
   it("disables creation without a connected target", async () => {

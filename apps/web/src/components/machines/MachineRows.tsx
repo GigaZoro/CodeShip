@@ -35,7 +35,12 @@ import {
 } from "../sidebar/SidebarFolderHeader";
 import { Button } from "../ui/button";
 import { MeterCell } from "../ui/meter-cell";
-import { limitPoolLabel, limitTone, limitWindowLabel } from "../usage/UsageLimitsGlance";
+import {
+  LimitCountdown,
+  limitPoolLabel,
+  limitTone,
+  limitWindowLabel,
+} from "../usage/UsageLimitsGlance";
 import { type MachineLoad, useMachineLoads } from "./MachineResources";
 import type { MachineThreadCounts } from "./machineTable";
 import { machineThreadCountsAtom } from "./machineThreadCounts";
@@ -179,6 +184,7 @@ function MachineRow(props: {
   readonly load: MachineLoad | undefined;
   readonly exceptions: ReadonlyArray<MachineException>;
   readonly nearLimit: TightestLimit;
+  readonly nextResetAt: number | null;
   /** Null while this client has no thread snapshot for the machine. */
   readonly counts: MachineThreadCounts | null;
   readonly onLeave: (() => void) | undefined;
@@ -258,6 +264,11 @@ function MachineRow(props: {
                 layout="subgrid"
               />
             ) : null}
+            {nearLimit && props.nextResetAt !== null ? (
+              <span className="col-span-full text-end text-muted-foreground tabular-nums">
+                <LimitCountdown at={props.nextResetAt} />
+              </span>
+            ) : null}
           </div>
         ) : null}
       </div>
@@ -274,6 +285,7 @@ export interface MachineRowData {
   readonly exceptions: ReadonlyArray<MachineException>;
   /** The window closest to running out, however much room it has left. */
   readonly tightest: TightestLimit;
+  readonly nextResetAt: number | null;
   /** The tightest window, only once it is near its limit. */
   readonly nearLimit: TightestLimit;
   /** Null while this client has no thread snapshot for the machine. */
@@ -310,6 +322,7 @@ export function useMachineRowData(machines: readonly SidebarMachine[]): MachineR
       load,
       exceptions,
       tightest,
+      nextResetAt: tightest?.window.resets.find((reset) => reset.at > now)?.at ?? null,
       nearLimit,
       counts: threadCounts.get(machine.environmentId) ?? null,
       health: machineHealth(machine, load, exceptions, nearLimit),

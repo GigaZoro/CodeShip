@@ -31,7 +31,6 @@ function ReleaseNotesHistory() {
     : entries;
   const pages = Math.ceil(matches.length / ENTRIES_PER_PAGE);
   const offset = page * ENTRIES_PER_PAGE;
-  const markdown = matches.slice(offset, offset + ENTRIES_PER_PAGE).join("");
   return (
     <>
       <DialogHeader>
@@ -52,7 +51,25 @@ function ReleaseNotesHistory() {
       </DialogHeader>
       <DialogPanel key={`${page}:${search}`}>
         {matches.length > 0 ? (
-          <ChatMarkdown text={markdown} cwd={undefined} parseRawHtml={false} />
+          <div className="divide-y divide-border">
+            {matches.slice(offset, offset + ENTRIES_PER_PAGE).map((entry) => {
+              const date = /^## (\d{4}-\d{2}-\d{2}) — /.exec(entry);
+              return (
+                <article key={entry} className="grid gap-1 py-4 first:pt-0 last:pb-0">
+                  {date ? (
+                    <time dateTime={date[1]} className="text-xs tabular-nums text-muted-foreground">
+                      {date[1]}
+                    </time>
+                  ) : null}
+                  <ChatMarkdown
+                    text={date ? `## ${entry.slice(date[0].length)}` : entry}
+                    cwd={undefined}
+                    parseRawHtml={false}
+                  />
+                </article>
+              );
+            })}
+          </div>
         ) : (
           <p role="status">{t("No results found.")}</p>
         )}

@@ -9,7 +9,9 @@ import {
 import { useNavigate } from "@tanstack/react-router";
 import * as Equal from "effect/Equal";
 
+import { useComposerDraftStore } from "../../composerDraftStore";
 import { useClientSettings } from "../../hooks/useSettings";
+import { useUsageLimitNow } from "../../hooks/useUsageNow";
 import {
   defaultModelSelectionsAreMixed,
   getCustomModelOptionsByInstance,
@@ -30,7 +32,10 @@ import { Switch } from "../ui/switch";
 import { AdvancedSettings } from "./AdvancedSettings";
 import { DelegatedTaskModelRow, MachineModelUnit } from "./MachineModelRows";
 import { ModelSelectionControl } from "./ModelSelectionControl";
-import { resolveDefaultModelSettingsPresentation } from "./ProjectDefaultsSettings.logic";
+import {
+  newThreadModelOverride,
+  resolveDefaultModelSettingsPresentation,
+} from "./ProjectDefaultsSettings.logic";
 import {
   reviewGuideModelInheritance,
   scheduledTaskModelInheritance,
@@ -146,8 +151,42 @@ export function DefaultModelRow() {
   );
 }
 
+function useNewThreadModelNote(state: ReturnType<typeof useDefaultModelState>) {
+  const now = useUsageLimitNow(undefined, false);
+  const lastPicked = useComposerDraftStore((store) =>
+    store.stickyActiveProvider === null
+      ? null
+      : (store.stickyModelSelectionByProvider[store.stickyActiveProvider] ?? null),
+  );
+  if (state.targets.length !== 1 || !state.representative?.serverConfig) return null;
+  const override = newThreadModelOverride({
+    defaultSelection:
+      state.settings.defaultModelSelection ?? state.inheritedSelection ?? state.storedSelection,
+    lastPicked,
+    settings: state.settings,
+    providers: state.providers,
+    projectId: state.projectId,
+    now,
+  });
+  if (!override) return null;
+  const { selection } = override;
+  const provider = state.entries.find((entry) => entry.instanceId === selection.instanceId);
+  const model = selection.quotaAwareAuto
+    ? t("Auto")
+    : [
+        provider?.displayName,
+        provider?.models.find((entry) => entry.slug === selection.model)?.name ?? selection.model,
+      ]
+        .filter(Boolean)
+        .join(" · ");
+  return override.reason === "lastPicked"
+    ? t("New threads start with your last pick, {model}.", { model })
+    : t("New threads currently use the fallback, {model}.", { model });
+}
+
 function DefaultModelUnit() {
   const state = useDefaultModelState();
+  const overrideNote = useNewThreadModelNote(state);
   const {
     settings,
     selection,
@@ -217,7 +256,7 @@ function DefaultModelUnit() {
                 "Automatic defaults differ. Select one environment or choose a shared model to edit effort.",
               )
             : t("Defaults differ. Select one environment or choose a shared model to edit effort.")
-          : (providerNote ?? effortDisabledReason)
+          : [providerNote ?? effortDisabledReason, overrideNote].filter(Boolean).join(" ")
       }
       resetAction={
         settings.defaultModelSelection !== null ? (

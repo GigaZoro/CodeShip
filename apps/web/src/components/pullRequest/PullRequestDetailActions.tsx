@@ -77,6 +77,8 @@ export function ActOnEnvironmentPicker({
 }
 
 export function PullRequestCheckoutMenu({
+  branch,
+  machine,
   handoff,
   checkoutRoot,
   canPrepareWorktree,
@@ -87,6 +89,8 @@ export function PullRequestCheckoutMenu({
   onActingEnvironmentChange,
   term,
 }: {
+  branch: string | undefined;
+  machine: string | undefined;
   handoff: string | null;
   checkoutRoot: string | null;
   canPrepareWorktree: boolean;
@@ -129,6 +133,12 @@ export function PullRequestCheckoutMenu({
         }
       />
       <MenuPopup align="end" side="bottom">
+        {branch || machine ? (
+          <div className="flex max-w-72 flex-wrap items-baseline gap-x-2 px-2 py-1 text-xs">
+            {branch ? <bdi className="wrap-anywhere font-mono">{branch}</bdi> : null}
+            {machine ? <bdi className="wrap-anywhere text-muted-foreground">{machine}</bdi> : null}
+          </div>
+        ) : null}
         <MenuItem disabled={!canPrepareWorktree} onClick={() => onCheckout("worktree")}>
           <GitBranchIcon className="mt-1 size-3.5 shrink-0 self-start" />
           <span className="flex min-w-0 flex-col">

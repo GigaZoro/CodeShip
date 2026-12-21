@@ -16,7 +16,12 @@ import { MachineBadge, MachineLastSeen } from "../MachineBadge";
 import { Button } from "../ui/button";
 import { MeterCell } from "../ui/meter-cell";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "../ui/table";
-import { limitPoolLabel, limitTone, limitWindowLabel } from "../usage/UsageLimitsGlance";
+import {
+  LimitCountdown,
+  limitPoolLabel,
+  limitTone,
+  limitWindowLabel,
+} from "../usage/UsageLimitsGlance";
 import {
   healthSummary,
   MachineConnectButton,
@@ -265,12 +270,15 @@ function MachineTableRow(props: { readonly row: TableRowData; readonly columns: 
                 valueText={t("{percent}% left", { percent: tightest.window.remainingPercent })}
                 tone={limitTone(tightest.window.remainingPercent)}
               />
-              <span className="text-2xs text-muted-foreground">
-                {limitPoolLabel(tightest.pool)} {limitWindowLabel(tightest.pool, tightest.window)}
+              <span className="flex items-baseline justify-between gap-2 text-xs text-muted-foreground tabular-nums">
+                <span>
+                  {limitPoolLabel(tightest.pool)} {limitWindowLabel(tightest.pool, tightest.window)}
+                </span>
+                {data.nextResetAt !== null ? <LimitCountdown at={data.nextResetAt} /> : null}
               </span>
             </span>
           ) : (
-            <Unreported loading={false} />
+            <span className="text-xs text-muted-foreground">{t("Not reported")}</span>
           )}
         </TableCell>
         <TableCell>

@@ -1,17 +1,20 @@
 import { cn } from "../../lib/utils";
-import type { ThemeCardPreviewColors } from "./ThemePreviewCircles";
+import type { ThemeColors } from "../../themePalette";
 
 function ThemeWireframePane({
   colors,
   clip,
 }: {
-  colors: ThemeCardPreviewColors;
+  colors: ThemeColors;
   clip?: "left" | "right" | undefined;
 }) {
-  const line = "rgb(127 127 127 / 0.25)";
+  const line = colors.border;
   return (
-    <span
-      className="absolute inset-0"
+    <svg
+      aria-hidden
+      className={cn("block h-auto w-full", clip === "right" && "absolute inset-0")}
+      viewBox="0 0 160 100"
+      fill={colors.canvas}
       style={
         clip === undefined
           ? undefined
@@ -23,85 +26,51 @@ function ThemeWireframePane({
             }
       }
     >
-      <span className="absolute inset-0" style={{ backgroundColor: colors.canvas }} />
-      <span
-        className="absolute inset-y-0 left-0 w-[22%]"
-        style={{ backgroundColor: colors.sidebar, boxShadow: `inset -1px 0 0 ${line}` }}
+      <rect width="160" height="100" />
+      <rect width="38" height="100" fill={colors.sidebar} />
+      <path d="M38 0v100" stroke={line} />
+      <rect x="4" y="20" width="30" height="12" rx="3" fill={colors.sidebarRowSelected} />
+      <rect x="4" y="21" width="2" height="10" rx="1" fill={colors.accent} />
+      <path d="M10 26h18" stroke={colors.accent} strokeWidth="3" strokeLinecap="round" />
+      <path
+        d="M8 11h13M8 40h21M8 51h16"
+        stroke={colors.sidebarMutedForeground}
+        strokeOpacity="0.5"
+        strokeWidth="3"
+        strokeLinecap="round"
       />
-
-      <span
-        className="absolute left-[3%] top-[8%] h-[8%] w-[16%] rounded-md"
-        style={{ backgroundColor: colors.surface, boxShadow: `inset 0 0 0 1px ${line}` }}
+      <circle cx="30" cy="51" r="2" fill={colors.error} />
+      <rect x="93" y="9" width="57" height="13" rx="6" fill={colors.messageSurface} />
+      <path
+        d="M104 15h34M50 32h81M50 40h56"
+        stroke={colors.textMuted}
+        strokeOpacity="0.6"
+        strokeWidth="3"
+        strokeLinecap="round"
       />
-      <span
-        className="absolute left-[3%] top-[22%] h-[7%] w-[16%] rounded-md"
-        style={{ backgroundColor: colors.accentSurface }}
+      <rect x="48" y="49" width="102" height="18" rx="5" fill={colors.surface} stroke={line} />
+      <path d="M54 55l4-2 4 2v3q0 3-4 5-4-2-4-5z" fill={colors.warning} />
+      <path d="M67 58h31" stroke={line} strokeWidth="3" strokeLinecap="round" />
+      <rect x="117" y="52" width="29" height="12" rx="4" fill={colors.messageAction} />
+      <path
+        d="m128 58 2.5 2.5 5-5"
+        stroke={colors.messageActionForeground}
+        fill="none"
+        strokeWidth="2"
       />
-      <span
-        className="absolute left-[3%] top-[32%] h-[7%] w-[16%] rounded-md"
-        style={{ backgroundColor: colors.messageSurface, opacity: 0.7 }}
+      <rect
+        x="48"
+        y="75"
+        width="102"
+        height="18"
+        rx="6"
+        fill={colors.surface}
+        stroke={colors.focus}
+        strokeWidth="2"
       />
-      <span
-        className="absolute left-[3%] top-[42%] h-[7%] w-[16%] rounded-md"
-        style={{ backgroundColor: colors.messageSurface, opacity: 0.5 }}
-      />
-
-      <span
-        className="absolute right-[28%] top-[11%] h-[9%] w-[24%] rounded-lg"
-        style={{ backgroundColor: colors.messageSurface }}
-      />
-      <span
-        className="absolute left-[27%] top-[28%] h-[5%] w-[34%] rounded-sm"
-        style={{ backgroundColor: line }}
-      />
-      <span
-        className="absolute left-[27%] top-[38%] h-[5%] w-[26%] rounded-sm"
-        style={{ backgroundColor: line }}
-      />
-
-      <span
-        className="absolute bottom-[8%] left-[26%] right-[6%] flex h-[15%] items-center justify-between rounded-md px-1"
-        style={{
-          backgroundColor: colors.surface,
-          boxShadow: `inset 0 0 0 1px ${line}`,
-        }}
-      >
-        <span
-          className="block h-[26%] w-[34%] rounded-full"
-          style={{ backgroundColor: line, opacity: 0.7 }}
-        />
-        <span
-          className="block aspect-square h-[58%] rounded-full"
-          style={{ backgroundColor: colors.messageAction }}
-        />
-      </span>
-
-      <span
-        className="absolute right-[5%] top-[8%] h-[46%] w-[20%] rounded-lg"
-        style={{
-          backgroundColor: colors.surface,
-          boxShadow: `inset 0 0 0 1px ${line}, 0 2px 5px rgb(0 0 0 / 0.14)`,
-        }}
-      >
-        {[0, 1, 2].map((row) => (
-          <span
-            className="absolute left-[11%] right-[11%] flex items-center gap-1"
-            key={row}
-            style={{ top: `${10 + row * 30}%`, height: "20%" }}
-          >
-            <span
-              className="block aspect-square h-[26%] rounded-full"
-              style={{
-                backgroundColor:
-                  row === 0 ? "#34d399" : row === 1 ? colors.messageAction : "#fbbf24",
-                opacity: 0.55,
-              }}
-            />
-            <span className="block h-[30%] w-[52%] rounded-sm" style={{ backgroundColor: line }} />
-          </span>
-        ))}
-      </span>
-    </span>
+      <path d="M56 84h29" stroke={line} strokeWidth="3" strokeLinecap="round" />
+      <circle cx="140" cy="84" r="5" fill={colors.messageAction} />
+    </svg>
   );
 }
 
@@ -110,13 +79,13 @@ export function ThemeWireframe({
   panes,
 }: {
   className?: string;
-  panes: ReadonlyArray<{ colors: ThemeCardPreviewColors; clip?: "left" | "right" }>;
+  panes: ReadonlyArray<{ colors: ThemeColors; clip?: "left" | "right" }>;
 }) {
   return (
     <span
       aria-hidden
       className={cn(
-        "relative block w-full overflow-hidden rounded-lg border border-border/60",
+        "relative mx-auto block w-full overflow-hidden rounded-lg border border-border/60",
         className,
       )}
     >

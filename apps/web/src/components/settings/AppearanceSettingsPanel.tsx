@@ -162,7 +162,7 @@ function DeviceSettingsProfileRow() {
       description={
         problem ??
         t(
-          "Fonts, sidebar, confirmations, diffs, language and more follow what you set on your other devices that use this.",
+          "Sync fonts, sidebar, confirmations, diffs and language with other devices using the shared profile. Turning this off affects only this device.",
         )
       }
       control={

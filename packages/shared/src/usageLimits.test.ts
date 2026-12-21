@@ -25,6 +25,7 @@ import {
   collectLimitAccounts,
   limitAccountWorkspaces,
   collectExternalUsageLinks,
+  collectLimitNoticeDetails,
   collectLimitPools,
   findLimitAccountWindow,
   elapsedShare,
@@ -54,7 +55,8 @@ import {
 } from "./usageLimits.ts";
 import { collectLimitNotices } from "./usageLimitsCopy.ts";
 
-const now = Date.parse("2026-09-03T12:00:00.000Z");
+const nowIso = "2026-09-03T12:00:00.000Z";
+const now = Date.parse(nowIso);
 
 const window = {
   id: "five_hour",
@@ -2490,6 +2492,20 @@ describe("pooled account columns", () => {
       row.columns.map((member) => (member.window ? member.account.key : null)),
     );
 
+  it("recalculates the live allowance after each account reset without changing the last reports", () => {
+    const old = account("old", [{ ...window, usedPercent: 100, resetsAt: nowIso }]);
+    const live = account("live", [{ ...window, usedPercent: 20 }]);
+    const pools = collectLimitPools([old, live], now - 1);
+    expect(tightestLimitWindow(pools, now - 1)?.window.remainingPercent).toBe(40);
+    const current = tightestLimitWindow(pools, now)?.window;
+    expect(current?.remainingPercent).toBe(80);
+    expect(current?.resets.map((reset) => reset.member.account.key)).toEqual(["live"]);
+    expect(current?.remainingShares).toEqual([{ account: live, percent: 80 }]);
+    expect(tightestLimitWindow(pools, Date.parse(window.resetsAt))).toBeNull();
+    expect(pools[0]?.windows[0]?.members).toHaveLength(2);
+    expect(pools[0]?.windows[0]?.remainingPercent).toBe(40);
+  });
+
   it("names one account's own reset, and for several the next reset that hands quota back", () => {
     const solo = account("solo", [window]);
     const [alone] = collectLimitPools([solo], now)[0]!.windows;
@@ -3430,6 +3446,34 @@ describe("external usage settings", () => {
       [EnvironmentId.make("c"), host],
     ]);
     expect(collectLimitNotices(presentations)).toEqual(["Host · codex: Could not read limits."]);
+  });
+
+  it("keeps each signed-out limit notice tied to its exact environment and provider", () => {
+    const message = "Sign in from /example/provider";
+    const offline = provider({
+      auth: { status: "unauthenticated" },
+      usageLimits: {
+        checkedAt: "2026-09-03T11:00:00.000Z",
+        windows: [],
+        unavailable: { reason: "probeFailed", message },
+      },
+    });
+    const ids = [EnvironmentId.make("a"), EnvironmentId.make("b")];
+    const presentations = new Map(
+      ids.map((id) => [
+        id,
+        { entry: { target: { label: "Host" } }, serverConfig: { providers: [offline] } },
+      ]),
+    );
+    expect(collectLimitNoticeDetails(presentations)).toMatchObject(
+      ids.map((environmentId) => ({
+        environmentId,
+        provider: offline,
+        subject: "Host · codex",
+        diagnostic: message,
+      })),
+    );
+    expect(collectLimitNotices(presentations)).toEqual([`Host · codex: ${message}`]);
   });
 
   it("shows the reason an account's limits are unsupported, but not a bare unsupported", () => {

@@ -86,6 +86,7 @@ import { resolveThreadRowStatus, ThreadRowStatusContent } from "../sidebar/threa
 import { useLocallyUnreadThreadKeys } from "../sidebar/useLocallyUnreadThreadKeys";
 import { useSidebarMachines } from "../sidebar/useSidebarMachines";
 import { Button } from "../ui/button";
+import { MiddleTruncate } from "../ui/middle-truncate";
 import { Collapsible, CollapsiblePanel, CollapsibleTrigger } from "../ui/collapsible";
 import { Empty, EmptyContent, EmptyDescription, EmptyHeader, EmptyTitle } from "../ui/empty";
 import { InputGroup, InputGroupAddon, InputGroupInput } from "../ui/input-group";
@@ -746,16 +747,16 @@ function ProjectQuietRow(props: { card: ProjectCard; handlers: ProjectCardHandle
         project={card.group}
         className={cn("size-4 shrink-0", archived && "opacity-60")}
       />
-      <span className="min-w-0 flex-1 truncate text-sm font-medium">{card.group.displayName}</span>
-      {card.snoozedCount > 0 ? (
-        <span className="shrink-0 text-xs text-muted-foreground">
-          {tn(card.snoozedCount, "{count} snoozed", "{count} snoozed")}
-        </span>
-      ) : card.lastActivityAt !== null ? (
-        <span className="shrink-0 text-xs text-muted-foreground">
-          <RelativeTime timestamp={card.lastActivityAt} />
-        </span>
-      ) : null}
+      <div className="flex min-w-0 flex-1 flex-col">
+        <span className="truncate text-sm font-medium">{card.group.displayName}</span>
+        {card.snoozedCount > 0 || card.lastActivityAt !== null ? (
+          <span className="truncate text-xs text-muted-foreground">
+            {card.snoozedCount > 0
+              ? tn(card.snoozedCount, "{count} snoozed", "{count} snoozed")
+              : card.lastActivityAt !== null && <RelativeTime timestamp={card.lastActivityAt} />}
+          </span>
+        ) : null}
+      </div>
       {archived ? (
         <UnarchiveButton card={card} handlers={handlers} />
       ) : (
@@ -807,14 +808,13 @@ function ProjectCountsSummary(props: { counts: ProjectThreadCounts; className?: 
   return (
     <p
       className={cn(
-        "flex min-w-0 flex-wrap items-center gap-x-1.5 text-xs text-muted-foreground",
+        "flex min-w-0 flex-wrap items-center gap-x-3 text-xs text-muted-foreground tabular-nums",
         props.className,
       )}
     >
       {parts.map((part) => (
-        <span key={part.key} className="contents">
-          <span className={part.className}>{part.text}</span>
-          <span aria-hidden>·</span>
+        <span key={part.key} className={part.className}>
+          {part.text}
         </span>
       ))}
       <span>{tn(counts.open, "{count} open thread", "{count} open threads")}</span>
@@ -822,19 +822,28 @@ function ProjectCountsSummary(props: { counts: ProjectThreadCounts; className?: 
   );
 }
 
+function newThreadMachine(card: ProjectCard, handlers: ProjectCardHandlers) {
+  if (!card.newThreadTarget || handlers.machineById.size < 2) return null;
+  return handlers.machineById.get(card.newThreadTarget.environmentId)?.label ?? null;
+}
+
 /** Stays focusable while the project is offline, so its tooltip can say why it does nothing. */
 function NewThreadButton(props: { card: ProjectCard; handlers: ProjectCardHandlers }) {
   const { card, handlers } = props;
   const canStartThread = card.newThreadTarget !== null;
-  const label = canStartThread
-    ? t("New thread in {name}", { name: card.group.displayName })
-    : t("{name} is offline", { name: card.group.displayName });
+  const machine = newThreadMachine(card, handlers);
+  const name = card.group.displayName;
+  const label = !canStartThread
+    ? t("{name} is offline", { name })
+    : machine
+      ? t("New thread in {name} on {machine}", { name, machine })
+      : t("New thread in {name}", { name });
   return (
     <Tooltip>
       <TooltipTrigger
         render={
           <Button
-            size="icon-xs"
+            size={machine ? "xs" : "icon-xs"}
             variant="ghost-muted"
             aria-label={label}
             aria-disabled={!canStartThread}
@@ -845,6 +854,9 @@ function NewThreadButton(props: { card: ProjectCard; handlers: ProjectCardHandle
         }
       >
         <SquarePenIcon aria-hidden />
+        {machine ? (
+          <MiddleTruncate value={machine} tail={4} showTitle={false} className="max-w-16" />
+        ) : null}
       </TooltipTrigger>
       <TooltipPopup>{label}</TooltipPopup>
     </Tooltip>
@@ -853,6 +865,7 @@ function NewThreadButton(props: { card: ProjectCard; handlers: ProjectCardHandle
 
 function ProjectCardMenu(props: { card: ProjectCard; handlers: ProjectCardHandlers }) {
   const { card, handlers } = props;
+  const machine = newThreadMachine(card, handlers);
   const finishedCount = card.finishedThreads.length;
   const sidebarFolderOpen = handlers.sidebarFolderOpen(card);
   return (
@@ -874,7 +887,7 @@ function ProjectCardMenu(props: { card: ProjectCard; handlers: ProjectCardHandle
           disabled={card.newThreadTarget === null}
           onClick={() => handlers.onNewThread(card)}
         >
-          {t("New thread")}
+          {machine ? t("New thread on {name}", { name: machine }) : t("New thread")}
         </MenuItem>
         <MenuItem disabled={finishedCount === 0} onClick={() => handlers.onSettleFinished(card)}>
           {finishedCount === 0
@@ -901,7 +914,19 @@ function ProjectCardMenu(props: { card: ProjectCard; handlers: ProjectCardHandle
         <MenuItem onClick={() => handlers.onOpenSettings(card)}>{t("Project settings")}</MenuItem>
         {handlers.canArchive(card) ? (
           <MenuItem onClick={() => handlers.onSetArchived(card, !card.group.archived)}>
-            {card.group.archived ? t("Unarchive project") : t("Archive project")}
+            <span className="flex min-w-0 flex-col gap-0.5">
+              <span className="flex flex-wrap items-baseline gap-x-3">
+                {card.group.archived ? t("Unarchive project") : t("Archive project")}
+                <span className="text-xs text-muted-foreground tabular-nums">
+                  {tn(card.group.memberProjects.length, "{count} checkout", "{count} checkouts")}
+                </span>
+              </span>
+              {!card.group.archived ? (
+                <span className="max-w-60 whitespace-normal text-xs text-muted-foreground">
+                  {t("Hides the project from project pickers. Threads and files are kept.")}
+                </span>
+              ) : null}
+            </span>
           </MenuItem>
         ) : null}
       </MenuPopup>

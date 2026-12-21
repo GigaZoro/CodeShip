@@ -1526,18 +1526,26 @@ function unshownFailedHubAccounts(
   return failed;
 }
 
-export function collectLimitNotices(
+interface LimitNotice {
+  readonly subject: string;
+  readonly text: string;
+  readonly diagnostic?: string | undefined;
+  readonly environmentId: EnvironmentId;
+  readonly provider?: ServerProvider;
+}
+
+export function collectLimitNoticeDetails(
   presentations: LimitPresentations,
   resolve: typeof t = t,
-): readonly string[] {
+): readonly LimitNotice[] {
   const label = (environmentLabel: string, subject: string) =>
     presentations.size > 1 ? `${environmentLabel} · ${subject}` : subject;
   const noticeLine = (subject: string, notice: string) =>
     resolve(msg("{subject}: {notice}"), { subject, notice });
-  const notices = new Set<string>();
+  const notices: LimitNotice[] = [];
   // A failed hub read needs no notice when another report already shows the account's row.
   const failedAccounts = unshownFailedHubAccounts(presentations);
-  for (const presentation of presentations.values()) {
+  for (const [environmentId, presentation] of presentations) {
     const environmentLabel = presentation.entry.target.label;
     for (const provider of providersWithLimits(presentation.serverConfig?.providers ?? [])) {
       const limits = provider.usageLimits;
@@ -1550,31 +1558,62 @@ export function collectLimitNotices(
       }
       const notice = limits ? limitsNotice(limits, resolve) : null;
       const name = provider.displayName?.trim() || String(provider.driver);
-      if (notice) notices.add(noticeLine(label(environmentLabel, name), notice));
+      if (notice) {
+        const subject = label(environmentLabel, name);
+        notices.push({
+          environmentId,
+          provider,
+          subject,
+          text: noticeLine(subject, notice),
+          diagnostic: limits?.unavailable?.message,
+        });
+      }
     }
     for (const source of presentation.serverConfig?.usageLimitSources ?? []) {
+      const subject = label(environmentLabel, source.label);
       if (source.error) {
-        notices.add(noticeLine(label(environmentLabel, source.label), source.error));
+        notices.push({
+          environmentId,
+          subject,
+          text: noticeLine(subject, source.error),
+          diagnostic: source.error,
+        });
       } else if (
         (source.kind === "http" ? (source.quotaAccounts?.length ?? 0) : source.accounts.length) ===
         0
       ) {
-        notices.add(
-          resolve(msg("{source}: No accounts reported."), {
-            source: label(environmentLabel, source.label),
-          }),
-        );
+        notices.push({
+          environmentId,
+          subject,
+          text: resolve(msg("{source}: No accounts reported."), { source: subject }),
+        });
       }
       for (const account of source.accounts) {
         const name = failedAccounts.get(account);
         if (name === undefined) continue;
         const notice = limitsNotice(account.usageLimits, resolve);
-        if (notice !== null)
-          notices.add(noticeLine(`${label(environmentLabel, source.label)} · ${name}`, notice));
+        if (notice !== null) {
+          const accountLabel = `${subject} · ${name}`;
+          notices.push({
+            environmentId,
+            subject: accountLabel,
+            text: noticeLine(accountLabel, notice),
+            diagnostic: account.usageLimits.unavailable?.message,
+          });
+        }
       }
     }
   }
-  return [...notices];
+  return notices;
+}
+
+export function collectLimitNotices(
+  presentations: LimitPresentations,
+  resolve: typeof t = t,
+): readonly string[] {
+  return [
+    ...new Set(collectLimitNoticeDetails(presentations, resolve).map((notice) => notice.text)),
+  ];
 }
 
 export interface LimitPoolMember {
@@ -1640,6 +1679,19 @@ export function displayLimitWindows(pool: LimitPool) {
     .sort((left, right) => cursorUsageWindowRank(left.id) - cursorUsageWindowRank(right.id));
 }
 
+/** Quick summaries use only current observations. Account details retain the last reports. */
+export function currentLimitWindow(window: LimitPoolWindow, now: number): LimitPoolWindow | null {
+  if (!window.resets.length || window.resets[0]!.at > now) return window;
+  const live = window.members.filter((member) => (resetMillis(member.window) ?? Infinity) > now);
+  if (!live.length) return null;
+  return summarizeLimitWindow(
+    window.id,
+    live,
+    window.columns.map((column) => column.account),
+    now,
+  );
+}
+
 /**
  * The window closest to running out across providers. Session and weekly allowances gate work, so a
  * provider's monthly spend cap or one-off quota counts only when it reports neither.
@@ -1647,9 +1699,9 @@ export function displayLimitWindows(pool: LimitPool) {
 export function tightestLimitWindow(pools: readonly LimitPool[], now = -Infinity) {
   let tightest: { readonly pool: LimitPool; readonly window: LimitPoolWindow } | null = null;
   for (const pool of pools) {
-    const windows = displayLimitWindows(pool).filter(({ members }) =>
-      members.some(({ window }) => (resetMillis(window) ?? Infinity) > now),
-    );
+    const windows = displayLimitWindows(pool)
+      .map((window) => currentLimitWindow(window, now))
+      .filter((window) => window !== null);
     const gating = windows.filter(
       (window) => window.kind === "session" || window.kind === "weekly",
     );
@@ -1919,70 +1971,77 @@ function poolWindows(accounts: readonly LimitAccount[], now: number): readonly L
       else byKey.set(key, [member]);
     }
   }
-  const pools = [...byKey].map(([key, members]): LimitPoolWindow => {
-    const memberByAccount = new Map(members.map((member) => [member.account.key, member]));
-    const first = members[0]!.window;
-    const id = members[0]!.account.driver === "codex" ? key : first.id;
-    // One unknown plan makes the pool incomparable by plan, so every member then counts once.
-    const capacities = members.map((m) => planCapacity(m.account, first.kind));
-    const weights = capacities.every((capacity) => capacity !== undefined)
-      ? capacities
-      : members.map(() => 1);
-    const weightOf = new Map(members.map((m, index) => [m, weights[index]!]));
-    const totalWeight = weights.reduce((sum, weight) => sum + weight, 0);
-    // Sum in value order so reset order cannot change the rounded result.
-    const usedPercent =
-      compensatedSum(
-        members.map((m) => m.window.usedPercent * weightOf.get(m)!).sort((a, b) => a - b),
-      ) / totalWeight;
-    // Judge pace only for windows with reset clocks; others add spend without elapsed time.
-    const timed = members.flatMap((m) => {
-      const share = elapsedShare(m.window, now);
-      return share === null
-        ? []
-        : [{ used: m.window.usedPercent, elapsed: share, weight: weightOf.get(m)! }];
-    });
-    const timedWeight = timed.reduce((sum, t) => sum + t.weight, 0);
-    const timedUsed = timed.reduce((sum, t) => sum + t.used * t.weight, 0) / timedWeight;
-    const meanElapsed =
-      timed.length > 0
-        ? timed.reduce((sum, t) => sum + t.elapsed * t.weight, 0) / timedWeight
-        : null;
-    const resets = members
-      .flatMap((member) => {
-        const at = resetMillis(member.window);
-        return at === null
-          ? []
-          : [
-              {
-                member,
-                at,
-                restoresPercent: Math.round(
-                  (member.refillPercent * weightOf.get(member)!) / totalWeight,
-                ),
-              },
-            ];
-      })
-      .sort((left, right) => left.at - right.at);
-    return {
-      id,
-      kind: first.kind,
-      label: first.label,
-      members,
-      columns: accounts.map(
-        (account) => memberByAccount.get(account.key) ?? { account, window: null },
-      ),
-      usedPercent: Math.round(usedPercent),
-      remainingShares: members.map(({ account, window }, index) => ({
-        account,
-        percent: ((100 - window.usedPercent) * weights[index]!) / totalWeight,
-      })),
-      remainingPercent: Math.round(100 - usedPercent),
-      pace: meanElapsed === null ? null : paceOfShares(timedUsed, meanElapsed),
-      resets,
-    };
-  });
+  const pools = [...byKey].map(([key, members]) =>
+    summarizeLimitWindow(key, members, accounts, now),
+  );
   return pools.sort((left, right) => WINDOW_KIND_ORDER[left.kind] - WINDOW_KIND_ORDER[right.kind]);
+}
+
+function summarizeLimitWindow(
+  key: string,
+  members: readonly LimitPoolMember[],
+  accounts: readonly LimitAccount[],
+  now: number,
+): LimitPoolWindow {
+  const memberByAccount = new Map(members.map((member) => [member.account.key, member]));
+  const first = members[0]!.window;
+  const id = members[0]!.account.driver === "codex" ? key : first.id;
+  // One unknown plan makes the pool incomparable by plan, so every member then counts once.
+  const capacities = members.map((m) => planCapacity(m.account, first.kind));
+  const weights = capacities.every((capacity) => capacity !== undefined)
+    ? capacities
+    : members.map(() => 1);
+  const weightOf = new Map(members.map((m, index) => [m, weights[index]!]));
+  const totalWeight = weights.reduce((sum, weight) => sum + weight, 0);
+  // Sum in value order so reset order cannot change the rounded result.
+  const usedPercent =
+    compensatedSum(
+      members.map((m) => m.window.usedPercent * weightOf.get(m)!).sort((a, b) => a - b),
+    ) / totalWeight;
+  // Judge pace only for windows with reset clocks; others add spend without elapsed time.
+  const timed = members.flatMap((m) => {
+    const share = elapsedShare(m.window, now);
+    return share === null
+      ? []
+      : [{ used: m.window.usedPercent, elapsed: share, weight: weightOf.get(m)! }];
+  });
+  const timedWeight = timed.reduce((sum, t) => sum + t.weight, 0);
+  const timedUsed = timed.reduce((sum, t) => sum + t.used * t.weight, 0) / timedWeight;
+  const meanElapsed =
+    timed.length > 0 ? timed.reduce((sum, t) => sum + t.elapsed * t.weight, 0) / timedWeight : null;
+  const resets = members
+    .flatMap((member) => {
+      const at = resetMillis(member.window);
+      return at === null
+        ? []
+        : [
+            {
+              member,
+              at,
+              restoresPercent: Math.round(
+                (member.refillPercent * weightOf.get(member)!) / totalWeight,
+              ),
+            },
+          ];
+    })
+    .sort((left, right) => left.at - right.at);
+  return {
+    id,
+    kind: first.kind,
+    label: first.label,
+    members,
+    columns: accounts.map(
+      (account) => memberByAccount.get(account.key) ?? { account, window: null },
+    ),
+    usedPercent: Math.round(usedPercent),
+    remainingShares: members.map(({ account, window }, index) => ({
+      account,
+      percent: ((100 - window.usedPercent) * weights[index]!) / totalWeight,
+    })),
+    remainingPercent: Math.round(100 - usedPercent),
+    pace: meanElapsed === null ? null : paceOfShares(timedUsed, meanElapsed),
+    resets,
+  };
 }
 
 export function limitsNotice(

@@ -241,6 +241,25 @@ it("keeps a merge and a review on the head the reader was shown until they load 
   );
 });
 
+it("identifies the passive diff when switching between same-titled changes and back", async () => {
+  setup();
+  await using screen = await render(panel());
+  const second = { ...detail, number: 2, url: "https://github.com/owner/repo/pull/2" };
+  for (const change of [detail, second, detail]) {
+    shown.detail = change;
+    await screen.rerender(panel(false, change));
+    const code = screen.getByRole("button", { name: "Code", exact: true });
+    expect(code.element().getAttribute("aria-description")).toBe(
+      `View changes in owner/repo#${change.number}`,
+    );
+    await code.click();
+    expect(reads.diff.at(-1)).toMatchObject({
+      input: { repository: change.repository, number: change.number },
+    });
+  }
+  expect(command).not.toHaveBeenCalled();
+});
+
 it("reads the first diff page once the pointer rests on the Code tab", async () => {
   setup();
   await using screen = await render(panel());

@@ -213,7 +213,7 @@ export function MicrophoneTest({
     ) : (
       <Button size="sm" variant="outline" onClick={() => void start()}>
         {phase === "ready" ? <RotateCcwIcon /> : <MicIcon />}
-        {phase === "ready" ? t("Record again") : t("Record")}
+        {phase === "ready" ? t("Record again") : t("Test microphone")}
       </Button>
     );
   const panel = error ? (
@@ -251,7 +251,7 @@ export function MicrophoneTest({
   return (
     <SettingsRow
       {...searchableSetting("microphone-test")}
-      title={t("Test microphone")}
+      title={t("Recording and playback")}
       description={t("Record ten seconds and play it back. The audio stays on this device.")}
       control={control}
     >

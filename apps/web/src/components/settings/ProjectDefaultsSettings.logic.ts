@@ -1,5 +1,6 @@
 import type { ModelSelection, ProjectId, ServerProvider } from "@t3tools/contracts";
 import type { UnifiedSettings } from "@t3tools/contracts/settings";
+import { resolveNewThreadModelSelection } from "@t3tools/shared/usageLimits";
 
 import { t } from "~/i18n";
 import { resolveEffectiveDefaultModelSelection } from "../../modelSelection";
@@ -13,6 +14,28 @@ export interface DefaultModelSettingsPresentation {
   readonly selection: ModelSelection | null;
   /** Set when the saved model's provider cannot run; effort stays hidden until it can. */
   readonly providerNote: string | null;
+}
+
+export function newThreadModelOverride(input: {
+  readonly defaultSelection: ModelSelection | null;
+  readonly lastPicked: ModelSelection | null;
+  readonly providers: ReadonlyArray<ServerProvider>;
+  readonly settings: UnifiedSettings;
+  readonly projectId: ProjectId | null;
+  readonly now: number;
+}) {
+  if (input.settings.newThreadsUseLastModel && input.lastPicked) {
+    return { reason: "lastPicked", selection: input.lastPicked } as const;
+  }
+  const { selection, fallback } = resolveNewThreadModelSelection({
+    defaultSelection: input.defaultSelection,
+    fallbackSelection: input.settings.fallbackModelSelection,
+    providers: input.providers,
+    settings: input.settings,
+    projectId: input.projectId,
+    now: input.now,
+  });
+  return fallback && selection ? ({ reason: "fallback", selection } as const) : null;
 }
 
 export function resolveDefaultModelSettingsPresentation(input: {

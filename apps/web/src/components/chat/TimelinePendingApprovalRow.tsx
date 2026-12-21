@@ -92,49 +92,38 @@ export const TimelinePendingApprovalRow = memo(function TimelinePendingApprovalR
         {approval.reason ? (
           <span className="text-muted-foreground select-text wrap-anywhere">{approval.reason}</span>
         ) : null}
-        <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
+        <div className="flex min-w-0 flex-col items-start gap-2">
           {canRespond ? (
             <>
-              <span className="inline-flex items-center gap-1 text-warning">
+              <span className="inline-flex items-center gap-1 text-warning-foreground">
                 <ShieldIcon aria-hidden className="size-3 shrink-0" />
                 {t("Waiting for approval")}
               </span>
               {onRespondToApproval ? (
-                <>
-                  <span aria-hidden className="text-muted-foreground">
-                    ·
-                  </span>
-                  <ComposerPendingApprovalActions
-                    presentation="inline"
-                    requestId={approval.requestId}
-                    disabled={!canOperateThread}
-                    isResponding={respondingRequestIds.includes(approval.requestId)}
-                    canRespond={canRespond}
-                    options={approval.options}
-                    shortcutLabels={
-                      approvalShortcuts?.requestId === approval.requestId
-                        ? approvalShortcuts.labels
-                        : undefined
-                    }
-                    onRespondToApproval={onRespondToApproval}
-                  />
-                </>
+                <ComposerPendingApprovalActions
+                  requestId={approval.requestId}
+                  disabled={!canOperateThread}
+                  isResponding={respondingRequestIds.includes(approval.requestId)}
+                  canRespond={canRespond}
+                  options={approval.options}
+                  shortcutLabels={
+                    approvalShortcuts?.requestId === approval.requestId
+                      ? approvalShortcuts.labels
+                      : undefined
+                  }
+                  onRespondToApproval={onRespondToApproval}
+                />
               ) : null}
             </>
           ) : (
             <>
-              <span className="text-warning">
+              <span className="text-warning-foreground">
                 {t("The agent's process has ended, so this request can't be answered.")}
               </span>
               {onStopRun ? (
-                <>
-                  <span aria-hidden className="text-muted-foreground">
-                    ·
-                  </span>
-                  <InlineButton disabled={!canOperateThread} onClick={onStopRun}>
-                    {t("Stop agent")}
-                  </InlineButton>
-                </>
+                <InlineButton touchTarget="padded" disabled={!canOperateThread} onClick={onStopRun}>
+                  {t("Stop agent")}
+                </InlineButton>
               ) : null}
             </>
           )}

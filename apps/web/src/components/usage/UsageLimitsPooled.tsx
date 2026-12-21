@@ -6,7 +6,7 @@ import {
   collectLimitAccounts,
   collectHttpQuotaSources,
   collectExternalUsageLinks,
-  collectLimitNotices,
+  collectLimitNoticeDetails,
   collectLimitPools,
   cursorUsageWindowDetails,
   type ExternalUsageLink,
@@ -25,6 +25,7 @@ import {
   usageLimitTone,
 } from "@t3tools/shared/usageLimits";
 import type { Popover as PopoverPrimitive } from "@base-ui/react/popover";
+import { Link } from "@tanstack/react-router";
 import {
   findLimitMatrixCell,
   type LimitMatrix,
@@ -32,7 +33,7 @@ import {
   type LimitMatrixColumn,
   limitMatrix,
 } from "@t3tools/client-runtime/state/usage-limit-matrix";
-import { AlertTriangleIcon, CloudOffIcon, ExternalLinkIcon, MinusIcon } from "lucide-react";
+import { AlertTriangleIcon, CloudOffIcon, ExternalLinkIcon } from "lucide-react";
 import {
   createContext,
   Fragment,
@@ -54,9 +55,10 @@ import { observeResize } from "../../lib/observeResize";
 import { formatDayAwareTimestamp, formatUpcomingTimestamp } from "../../timestampFormat";
 import { ProviderInstanceIcon } from "../chat/ProviderInstanceIcon";
 import { providerClients } from "../settings/providerDriverMeta";
+import { isProviderSignedOut } from "../settings/providerStatus";
 import { RedactedSensitiveText } from "../settings/RedactedSensitiveText";
 import { SectionHeader } from "../SectionHeader";
-import { Button } from "../ui/button";
+import { Button, InlineButton } from "../ui/button";
 import { OpenAI } from "../Icons";
 import { Alert, AlertTitle } from "../ui/alert";
 import { MeterCell } from "../ui/meter-cell";
@@ -396,12 +398,7 @@ function LimitReadingCell({
 }
 
 function NotReported() {
-  return (
-    <>
-      <MinusIcon aria-hidden className="mx-1 size-3.5 text-muted-foreground" />
-      <span className="sr-only">{t("Not reported")}</span>
-    </>
-  );
+  return <span className="text-xs text-muted-foreground">{t("Not reported")}</span>;
 }
 
 const disclosureClassName =
@@ -1179,7 +1176,7 @@ export function UsageLimitsPooled({
       !shownCreditTargets.has(target) && (activity.busy || !activity.delivered),
   );
   const failover = getFailover?.(now) ?? [];
-  const notices = collectLimitNotices(presentations);
+  const notices = collectLimitNoticeDetails(presentations);
   const externalLinks = collectExternalUsageLinks(presentations);
   const quotaSources = collectHttpQuotaSources(presentations);
   const environments = new Map(
@@ -1323,14 +1320,53 @@ function UnshownResetCredits({
   );
 }
 
-function LimitNotices({ notices }: { readonly notices: readonly string[] }) {
+function LimitNotices({
+  notices,
+}: {
+  readonly notices: ReturnType<typeof collectLimitNoticeDetails>;
+}) {
   if (notices.length === 0) return null;
+  const rows = new Map(
+    notices.map(({ text, subject, diagnostic, provider, environmentId }) => {
+      const signIn = provider && isProviderSignedOut(provider) ? provider.instanceId : null;
+      const key = signIn ? JSON.stringify([environmentId, signIn]) : text;
+      return [key, { environmentId, signIn, subject, text, diagnostic }];
+    }),
+  );
   return (
     <Alert variant="warning" controlAlignment="first-line">
       <AlertTriangleIcon />
-      {notices.map((notice) => (
-        <AlertTitle key={notice} className="break-words">
-          {notice}
+      {[...rows].map(([key, { environmentId, signIn, subject, text, diagnostic }]) => (
+        <AlertTitle key={key} className="wrap-anywhere">
+          <div className="flex min-w-0 flex-wrap items-baseline justify-between gap-x-3 gap-y-1 [--inline-button-white-space:normal] [--inline-button-text-align:start]">
+            <span>
+              {signIn
+                ? t("{subject}: Sign in to see limits.", { subject })
+                : diagnostic
+                  ? t("{subject}: Limits unavailable.", { subject })
+                  : text}
+            </span>
+            {signIn ? (
+              <InlineButton
+                className="max-w-full"
+                touchTarget="padded"
+                render={
+                  <Link to="/settings/providers" search={{ environmentId, instanceId: signIn }} />
+                }
+                aria-label={t("Open provider setup for {subject}", { subject })}
+              >
+                {t("Open provider setup")}
+              </InlineButton>
+            ) : null}
+          </div>
+          {diagnostic ? (
+            <details className="text-xs font-normal">
+              <summary className={disclosureClassName}>
+                {signIn ? t("Sign-in details") : t("Details")}
+              </summary>
+              <p>{diagnostic}</p>
+            </details>
+          ) : null}
         </AlertTitle>
       ))}
     </Alert>

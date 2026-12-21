@@ -15,6 +15,9 @@ import { loadMessageCatalog } from "@t3tools/client-runtime/i18n/catalogs";
 import type { ReactNode } from "react";
 import { describe, expect, it, vi } from "vite-plus/test";
 
+import { page, userEvent } from "vite-plus/test/browser";
+
+import { ProcessSignalActions } from "../components/settings/ProcessSignalActions";
 import { act, render } from "../../test/render";
 
 const monitor = vi.hoisted(() => ({
@@ -184,12 +187,33 @@ function setup({ retryFails = false, holdRetry = false } = {}) {
   };
 }
 
+it("keeps process inspection separate from signaling the named process on its machine", async () => {
+  using fixture = setup();
+  const onSignal = vi.fn();
+  await using screen = await render(
+    <RegistryContext.Provider value={fixture.registry}>
+      <ProcessSignalActions disabled={false} target="node (PID 314) · Desk" onSignal={onSignal} />
+    </RegistryContext.Provider>,
+  );
+  const trigger = screen.getByRole("button", { name: /node.*314.*Desk/ });
+  await trigger.click();
+  const interrupt = page.getByRole("menuitem", { name: /SIGINT/ });
+  await expect.element(interrupt).toBeVisible();
+  await expect.element(page.getByRole("menuitem", { name: /SIGKILL/ })).toBeVisible();
+  await userEvent.keyboard("{Escape}");
+  await expect.element(trigger).toHaveFocus();
+  expect(onSignal).not.toHaveBeenCalled();
+  await trigger.click();
+  await interrupt.click();
+  expect(onSignal).toHaveBeenCalledExactlyOnceWith("SIGINT");
+});
+
 describe("resource monitor retry", () => {
   it("clears the settings and history errors after a successful retry without remounting", async () => {
     using fixture = setup();
     await using screen = await render(
       <RegistryContext.Provider value={fixture.registry}>
-        <ResourceTelemetryDiagnostics environmentId={environmentId} />
+        <ResourceTelemetryDiagnostics environmentLabel="Desk" environmentId={environmentId} />
       </RegistryContext.Provider>,
     );
     await expect.element(screen.getByText(startError, { exact: true })).toBeVisible();
@@ -211,7 +235,10 @@ describe("resource monitor retry", () => {
       using fixture = setup({ holdRetry: true });
       const view = (selectedEnvironment: EnvironmentId) => (
         <RegistryContext.Provider value={fixture.registry}>
-          <ResourceTelemetryDiagnostics environmentId={selectedEnvironment} />
+          <ResourceTelemetryDiagnostics
+            environmentLabel={selectedEnvironment}
+            environmentId={selectedEnvironment}
+          />
         </RegistryContext.Provider>
       );
       await using screen = await render(view(environmentId));
@@ -256,7 +283,7 @@ describe("resource monitor retry", () => {
     using fixture = setup({ retryFails: true });
     await using screen = await render(
       <RegistryContext.Provider value={fixture.registry}>
-        <ResourceTelemetryDiagnostics environmentId={environmentId} />
+        <ResourceTelemetryDiagnostics environmentLabel="Desk" environmentId={environmentId} />
       </RegistryContext.Provider>,
     );
     await expect.element(screen.getByText(startError, { exact: true })).toBeVisible();
@@ -279,7 +306,7 @@ describe("resource monitor retry", () => {
 
     await using screen = await render(
       <RegistryContext.Provider value={fixture.registry}>
-        <ResourceTelemetryDiagnostics environmentId={environmentId} />
+        <ResourceTelemetryDiagnostics environmentLabel="Desk" environmentId={environmentId} />
       </RegistryContext.Provider>,
     );
     const refreshButton = screen.getByRole("button", { name: "Refresh resource telemetry" });
@@ -305,7 +332,7 @@ describe("resource monitor retry", () => {
 
     await using screen = await render(
       <RegistryContext.Provider value={fixture.registry}>
-        <ResourceTelemetryDiagnostics environmentId={environmentId} />
+        <ResourceTelemetryDiagnostics environmentLabel="Desk" environmentId={environmentId} />
       </RegistryContext.Provider>,
     );
     await expect.element(screen.getByText(startError, { exact: true })).toBeVisible();
@@ -337,7 +364,7 @@ it("shows each group's process count in Ukrainian", async () => {
 
   await using screen = await render(
     <RegistryContext.Provider value={fixture.registry}>
-      <ResourceTelemetryDiagnostics environmentId={environmentId} />
+      <ResourceTelemetryDiagnostics environmentLabel="Desk" environmentId={environmentId} />
     </RegistryContext.Provider>,
   );
   await expect.element(screen.getByText("3 процеси", { exact: true })).toBeVisible();

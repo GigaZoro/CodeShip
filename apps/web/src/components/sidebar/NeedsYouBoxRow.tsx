@@ -1,4 +1,4 @@
-import { useAtomValue } from "@effect/atom-react";
+import { useAtomSet, useAtomValue } from "@effect/atom-react";
 import {
   AuthOrchestrationOperateScope,
   type ProviderApprovalDecision,
@@ -34,6 +34,8 @@ import {
 
 import { t } from "~/i18n";
 import { announce } from "~/lib/announce";
+import { observeIntersection } from "~/lib/observeIntersection";
+import { visibleNeedsYouAtom } from "./needsYouColumn";
 import { latinLetterOf } from "~/lib/sidebarTree";
 import { cn } from "~/lib/utils";
 import { requestWorkspaceContentFocus } from "~/lib/workspaceFocus";
@@ -343,6 +345,36 @@ export const NeedsYouBoxRow = memo(function NeedsYouBoxRow(props: {
     toggleLater();
   };
   const later = props.placement === "later";
+  const key = scopedThreadKey(threadRef);
+  const requestId = thread.source.pendingRuntimeRequest?.id ?? null;
+  const setVisibleRows = useAtomSet(visibleNeedsYouAtom);
+  const observeRow = (element: HTMLDivElement | null) => {
+    if (!element) return;
+    const setVisible = (visible: boolean) =>
+      setVisibleRows((rows) => {
+        if (visible === (rows.get(key) === requestId)) return rows;
+        const next = new Map(rows);
+        if (visible) next.set(key, requestId);
+        else next.delete(key);
+        return next;
+      });
+    const stop = observeIntersection(
+      element,
+      (entry) => {
+        setVisible(
+          entry.isIntersecting &&
+            entry.intersectionRatio >= 0.98 &&
+            entry.intersectionRect.height > 0 &&
+            entry.intersectionRect.width > 0,
+        );
+      },
+      { threshold: 0.98 },
+    );
+    return () => {
+      stop();
+      setVisible(false);
+    };
+  };
   const laterLabel = later ? t("Move back to Needs you") : t("Decide later");
   const failure = reason === "failed" || reason === "limited";
   const handleKeyDown = (event: KeyboardEvent) =>
@@ -358,7 +390,8 @@ export const NeedsYouBoxRow = memo(function NeedsYouBoxRow(props: {
       <div
         role="button"
         tabIndex={0}
-        data-sidebar-row={`needs-you:${scopedThreadKey(threadRef)}`}
+        ref={later ? undefined : observeRow}
+        data-sidebar-row={`needs-you:${key}`}
         data-sidebar-parent={later ? NEEDS_YOU_LATER_ROW_ID : undefined}
         aria-label={accessibility.label}
         aria-current={accessibility.current}

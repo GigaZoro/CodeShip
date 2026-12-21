@@ -36,7 +36,12 @@ describe("resolveThreadTaskList", () => {
       steps: ["Read", "Change", "Test"].map((text, index) => ({
         id: `${id}-${index}`,
         text,
-        status: index < done ? ("completed" as const) : ("pending" as const),
+        status:
+          index < done
+            ? ("completed" as const)
+            : index === done
+              ? ("running" as const)
+              : ("pending" as const),
       })),
     });
     const projection = {
@@ -53,11 +58,24 @@ describe("resolveThreadTaskList", () => {
       completed: 1,
       steps: [{ id: "current-0" }, { id: "current-1" }, { id: "current-2" }],
     });
+    for (const status of ["completed", "interrupted", "failed", "cancelled"] as const) {
+      const ended = resolveThreadTaskList({
+        ...projection,
+        runs: [{ ...run(2), status, completedAt: now }],
+      });
+      expect(ended).toMatchObject({
+        historical: true,
+        completed: 1,
+        steps: [{ status: "completed" }, { status: "unfinished" }, { status: "pending" }],
+      });
+    }
     // A follow-up queued behind the run keeps the list in view.
     expect(
       resolveThreadTaskList({ ...projection, runs: [run(1), run(2), run(3, "queued")] }),
     ).toMatchObject({
       completed: 1,
+      historical: false,
+      steps: [{ status: "completed" }, { status: "running" }, { status: "pending" }],
     });
     // A list from an earlier run would read as current work.
     expect(resolveThreadTaskList({ ...projection, plans: projection.plans.slice(0, 2) })).toBe(

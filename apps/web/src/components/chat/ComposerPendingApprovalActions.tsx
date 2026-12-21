@@ -6,7 +6,7 @@ import {
   type RuntimeRequestId,
 } from "@t3tools/contracts";
 
-import { memo } from "react";
+import { Fragment, memo } from "react";
 import { EllipsisIcon, TriangleAlertIcon } from "lucide-react";
 import { Button, InlineButton } from "../ui/button";
 import { Menu, MenuItem, MenuPopup, MenuShortcut, MenuTrigger } from "../ui/menu";
@@ -78,104 +78,122 @@ export const ComposerPendingApprovalActions = memo(function ComposerPendingAppro
     (option) => option.decision !== "decline" && option.decision !== "accept",
   );
 
+  const primary = primaryOptions.map((option) => {
+    const buttonProps = {
+      disabled: disabled || isResponding || !canRespond,
+      "aria-description": option.warning,
+      onClick: () => {
+        if (!disabled && !isResponding && canRespond) {
+          void onRespondToApproval(requestId, option.decision);
+        }
+      },
+    };
+    const content = (
+      <>
+        {option.warning ? <TriangleAlertIcon className="size-3 shrink-0" /> : null}
+        <span className="min-w-0 whitespace-normal wrap-anywhere">{optionLabel(option)}</span>
+      </>
+    );
+    const button =
+      presentation === "inline" ? (
+        <InlineButton
+          key={option.decision}
+          {...buttonProps}
+          tone={option.decision === "accept" ? "default" : "muted"}
+        >
+          {content}
+        </InlineButton>
+      ) : (
+        <Button
+          key={option.decision}
+          {...buttonProps}
+          size="sm-multiline"
+          variant={option.decision === "accept" ? "default" : "outline"}
+        >
+          {content}
+        </Button>
+      );
+    const shortcut = shortcutLabels?.[option.decision];
+    return option.warning || shortcut ? (
+      <Tooltip key={option.decision}>
+        <TooltipTrigger render={button} />
+        <TooltipPopup side="top">
+          {option.warning ? <div>{option.warning}</div> : null}
+          {shortcut ? (
+            <div>{t("{text} ({shortcut})", { text: optionLabel(option), shortcut })}</div>
+          ) : null}
+        </TooltipPopup>
+      </Tooltip>
+    ) : (
+      button
+    );
+  });
+  const more =
+    moreOptions.length > 0 ? (
+      <Menu>
+        <MenuTrigger
+          disabled={disabled || isResponding || !canRespond}
+          render={
+            presentation === "inline" ? (
+              <InlineButton tone="muted" aria-label={t("More approval options")} />
+            ) : (
+              <Button
+                size="sm-multiline"
+                variant="outline"
+                aria-label={t("More approval options")}
+              />
+            )
+          }
+        >
+          {presentation === "inline" || primaryOptions.length === 0 ? t("More") : <EllipsisIcon />}
+        </MenuTrigger>
+        <MenuPopup {...composerFloatingLayerProps} side="top" align="end" width="content">
+          {moreOptions.map((option) => {
+            const item = (
+              <MenuItem
+                key={option.decision}
+                disabled={disabled || isResponding || !canRespond}
+                aria-description={option.warning}
+                onClick={() => {
+                  if (!disabled && !isResponding && canRespond)
+                    void onRespondToApproval(requestId, option.decision);
+                }}
+              >
+                {option.warning ? <TriangleAlertIcon className="size-3 text-warning" /> : null}
+                <span className="min-w-0 whitespace-normal wrap-break-word">
+                  {optionLabel(option)}
+                </span>
+                {shortcutLabels?.[option.decision] ? (
+                  <MenuShortcut>{shortcutLabels[option.decision]}</MenuShortcut>
+                ) : null}
+              </MenuItem>
+            );
+            return option.warning ? (
+              <SharedTooltipTrigger key={option.decision} render={item} label={option.warning} />
+            ) : (
+              item
+            );
+          })}
+        </MenuPopup>
+      </Menu>
+    ) : null;
+  // The same queue row can receive another request while its grant menu is open.
+  if (presentation === "inline")
+    return (
+      <Fragment key={requestId}>
+        {primary}
+        {more}
+      </Fragment>
+    );
   return (
-    <>
-      {primaryOptions.map((option) => {
-        const buttonProps = {
-          disabled: disabled || isResponding || !canRespond,
-          "aria-description": option.warning,
-          onClick: () => {
-            if (!disabled && !isResponding && canRespond) {
-              void onRespondToApproval(requestId, option.decision);
-            }
-          },
-        };
-        const content = (
-          <>
-            {option.warning ? <TriangleAlertIcon className="size-3 shrink-0" /> : null}
-            <span className={presentation === "inline" ? "whitespace-normal" : "max-w-40 truncate"}>
-              {optionLabel(option)}
-            </span>
-          </>
-        );
-        const button =
-          presentation === "inline" ? (
-            <InlineButton
-              key={option.decision}
-              {...buttonProps}
-              tone={option.decision === "accept" ? "default" : "muted"}
-            >
-              {content}
-            </InlineButton>
-          ) : (
-            <Button
-              key={option.decision}
-              {...buttonProps}
-              size="xs"
-              variant={option.decision === "accept" ? "default" : "outline"}
-            >
-              {content}
-            </Button>
-          );
-        const shortcut = shortcutLabels?.[option.decision];
-        return option.warning || shortcut ? (
-          <Tooltip key={option.decision}>
-            <TooltipTrigger render={button} />
-            <TooltipPopup side="top">
-              {option.warning ? <div>{option.warning}</div> : null}
-              {shortcut ? (
-                <div>{t("{text} ({shortcut})", { text: optionLabel(option), shortcut })}</div>
-              ) : null}
-            </TooltipPopup>
-          </Tooltip>
-        ) : (
-          button
-        );
-      })}
-      {moreOptions.length > 0 ? (
-        <Menu>
-          <MenuTrigger
-            disabled={disabled || isResponding || !canRespond}
-            render={
-              presentation === "inline" ? (
-                <InlineButton tone="muted" aria-label={t("More approval options")} />
-              ) : (
-                <Button size="icon-xs" variant="outline" aria-label={t("More approval options")} />
-              )
-            }
-          >
-            {presentation === "inline" ? t("More") : <EllipsisIcon />}
-          </MenuTrigger>
-          <MenuPopup {...composerFloatingLayerProps} side="top" align="end" width="content">
-            {moreOptions.map((option) => {
-              const item = (
-                <MenuItem
-                  key={option.decision}
-                  disabled={disabled || isResponding || !canRespond}
-                  aria-description={option.warning}
-                  onClick={() => {
-                    if (!disabled && !isResponding && canRespond)
-                      void onRespondToApproval(requestId, option.decision);
-                  }}
-                >
-                  {option.warning ? <TriangleAlertIcon className="size-3 text-warning" /> : null}
-                  <span className="min-w-0 whitespace-normal wrap-break-word">
-                    {optionLabel(option)}
-                  </span>
-                  {shortcutLabels?.[option.decision] ? (
-                    <MenuShortcut>{shortcutLabels[option.decision]}</MenuShortcut>
-                  ) : null}
-                </MenuItem>
-              );
-              return option.warning ? (
-                <SharedTooltipTrigger key={option.decision} render={item} label={option.warning} />
-              ) : (
-                item
-              );
-            })}
-          </MenuPopup>
-        </Menu>
+    <div
+      key={requestId}
+      className="flex min-h-11 w-full max-w-xs gap-1.5 sm:min-h-8 pointer-coarse:min-h-11"
+    >
+      {primary.length > 0 ? (
+        <div className="grid min-w-0 flex-1 auto-cols-fr grid-flow-col gap-1.5">{primary}</div>
       ) : null}
-    </>
+      {more ? <div className="grid min-w-11">{more}</div> : null}
+    </div>
   );
 });

@@ -1,44 +1,43 @@
 import type { ServerProcessSignal } from "@t3tools/contracts";
+import { EllipsisIcon } from "lucide-react";
 
-import { InlineButton } from "../ui/button";
-import { SharedTooltipTrigger } from "../ui/shared-tooltip";
+import { Button } from "../ui/button";
+import { Menu, MenuGroup, MenuGroupLabel, MenuItem, MenuPopup, MenuTrigger } from "../ui/menu";
 import { t } from "~/i18n";
+
+export function processSignalTarget(name: string, pid: number, machine: string) {
+  return t("{name} (PID {pid}) · {machine}", { name, pid: String(pid), machine });
+}
 
 export function ProcessSignalActions({
   disabled,
+  target,
   onSignal,
 }: {
   disabled: boolean;
+  target: string;
   onSignal: (signal: ServerProcessSignal) => void;
 }) {
   return (
-    <div className="flex items-center justify-end gap-1.5">
-      <SharedTooltipTrigger
-        render={
-          <InlineButton
-            disabled={disabled}
-            aria-label={t("Send {signal}", { signal: "SIGINT" })}
-            tone="muted"
-            onClick={() => onSignal("SIGINT")}
-          >
-            {"INT"}
-          </InlineButton>
-        }
-        label={<>{t("Send {value}", { value: "SIGINT" })}</>}
-      />
-      <SharedTooltipTrigger
-        render={
-          <InlineButton
-            disabled={disabled}
-            aria-label={t("Send {signal}", { signal: "SIGKILL" })}
-            tone="destructive"
-            onClick={() => onSignal("SIGKILL")}
-          >
-            {"KILL"}
-          </InlineButton>
-        }
-        label={<>{t("Send {value}", { value: "SIGKILL" })}</>}
-      />
-    </div>
+    <Menu>
+      <MenuTrigger
+        disabled={disabled}
+        render={<Button size="icon-xs" variant="ghost-muted" />}
+        aria-label={t("Process actions for {target}", { target })}
+      >
+        <EllipsisIcon aria-hidden />
+      </MenuTrigger>
+      <MenuPopup align="end" className="max-w-72">
+        <MenuGroup>
+          <MenuGroupLabel className="break-words">{target}</MenuGroupLabel>
+          <MenuItem disabled={disabled} onClick={() => onSignal("SIGINT")}>
+            {t("Interrupt (SIGINT)")}
+          </MenuItem>
+          <MenuItem disabled={disabled} variant="destructive" onClick={() => onSignal("SIGKILL")}>
+            {t("Force stop (SIGKILL)…")}
+          </MenuItem>
+        </MenuGroup>
+      </MenuPopup>
+    </Menu>
   );
 }

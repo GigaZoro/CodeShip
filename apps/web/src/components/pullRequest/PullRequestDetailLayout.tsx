@@ -90,6 +90,7 @@ export function PullRequestDetailTitleRow({ className, ...props }: ComponentProp
 export function PullRequestDetailTabBar<Tab extends string>({
   tabs,
   value,
+  codeDescription,
   onValueChange,
   onTabIntent,
   inert,
@@ -97,6 +98,7 @@ export function PullRequestDetailTabBar<Tab extends string>({
 }: {
   tabs: ReadonlyArray<{ readonly value: Tab; readonly label: string }>;
   value: Tab;
+  codeDescription?: string;
   onValueChange?: (tab: Tab) => void;
   onTabIntent?: (tab: Tab) => void;
   inert?: boolean;
@@ -126,6 +128,8 @@ export function PullRequestDetailTabBar<Tab extends string>({
           <Toggle
             key={tab.value}
             value={tab.value}
+            aria-description={tab.value === "code" ? codeDescription : undefined}
+            title={tab.value === "code" ? codeDescription : undefined}
             onPointerEnter={
               onTabIntent
                 ? () => {

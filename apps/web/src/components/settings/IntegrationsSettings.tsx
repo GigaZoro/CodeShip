@@ -48,7 +48,14 @@ import { managedCapabilityDenial } from "@t3tools/shared/managedPolicyMessages";
 import { usePrimaryManagedPolicy } from "~/state/managedPolicy";
 import { isValidSearchUrlTemplate } from "@t3tools/shared/preview";
 import { PREVIEW_VIEWPORT_PRESETS } from "@t3tools/shared/previewViewport";
-import { MoreVertical, Plus as PlusIcon, XIcon } from "lucide-react";
+import {
+  EyeIcon,
+  EyeOffIcon,
+  MoreVertical,
+  Plus as PlusIcon,
+  SquareTerminalIcon,
+  XIcon,
+} from "lucide-react";
 import * as Schema from "effect/Schema";
 import { useRef, useState } from "react";
 
@@ -101,7 +108,7 @@ import {
   AlertDialogPopup,
   AlertDialogTitle,
 } from "../ui/alert-dialog";
-import { Button } from "../ui/button";
+import { Button, InlineButton } from "../ui/button";
 import { DraftInput } from "../ui/draft-input";
 import { NumberField, NumberFieldGroup, NumberFieldInput } from "../ui/number-field";
 import {
@@ -123,6 +130,7 @@ import {
 } from "~/hooks/useSettings";
 
 import {
+  scrollToSettingsTarget,
   SettingResetButton,
   SettingsPageContainer,
   SettingsRow,
@@ -891,7 +899,7 @@ function useDeviceControls() {
   const connected = selected?.connection.phase === "connected" && selected.serverConfig !== null;
   const environmentId = connected ? selected.environmentId : null;
   const canConfigure = useEnvironmentScope(environmentId, AuthSettingsWriteScope);
-  const { state, loaded } = useDeviceState(environmentId);
+  const { state, loaded, error, refresh } = useDeviceState(environmentId);
   const configure = useAtomCommand(deviceEnvironment.configure, { reportFailure: false });
   const list = useAtomCommand(deviceEnvironment.list, { reportFailure: false });
   const [pendingIn, setPendingIn] = useState<{
@@ -905,6 +913,16 @@ function useDeviceControls() {
       kind !== null ? { scopeKey, kind } : current?.scopeKey === scopeKey ? null : current,
     );
   const { busy } = deviceHubReadiness(state);
+  const setupStatus = error ? (
+    <span>
+      {t("Could not check the device hub.")}{" "}
+      <InlineButton onClick={refresh}>{t("Retry")}</InlineButton>
+    </span>
+  ) : !loaded ? (
+    t("Checking device hub…")
+  ) : busy ? (
+    t("Starting device hub…")
+  ) : null;
 
   const update = async (
     kind: DeviceControlPending,
@@ -1013,6 +1031,7 @@ function useDeviceControls() {
     state,
     loaded,
     busy,
+    setupStatus,
     pending,
     update,
     versionActions,
@@ -1028,6 +1047,7 @@ function DeviceHubRow() {
     state,
     loaded,
     busy,
+    setupStatus,
     pending,
     update,
     versionActions,
@@ -1039,7 +1059,9 @@ function DeviceHubRow() {
     <>
       <SettingsRow
         {...searchableSetting("device-hub")}
+        accessSetting
         serverScoped
+        status={setupStatus}
         settingKeys={["enableDeviceSupport"]}
         description={tx("Open simulators and emulators in the Device panel. Hub: {versions}", {
           versions: (
@@ -1095,6 +1117,7 @@ function AgentDeviceAccessRow() {
     state,
     loaded,
     busy,
+    setupStatus,
     pending,
     update,
     versionActions,
@@ -1108,7 +1131,23 @@ function AgentDeviceAccessRow() {
   return (
     <SettingsRow
       {...searchableSetting("agent-device-access")}
+      accessSetting
       serverScoped
+      status={
+        projectScope
+          ? null
+          : (setupStatus ??
+            (!anyHubEnabled ? (
+              <span>
+                {t("Turn on the device hub in the target environment first.")}{" "}
+                <InlineButton
+                  onClick={() => scrollToSettingsTarget(searchableSetting("device-hub").id)}
+                >
+                  {t("Go to device hub")}
+                </InlineButton>
+              </span>
+            ) : null))
+      }
       settingKeys={["enableAgentDeviceAccess"]}
       description={tx(
         "New agent sessions can open and drive these devices. agent-device: {versions}",
@@ -1166,6 +1205,7 @@ function AgentBrowserAccessRow() {
       serverScoped
       settingKeys={["enableAgentBrowserAccess"]}
       {...searchableSetting("agent-browser-access")}
+      accessSetting
       description={
         isProjectScope
           ? t(
@@ -1213,6 +1253,16 @@ function AgentTerminalAccessSetting() {
   );
 }
 
+function TerminalAccessValue({ level }: { level: AgentTerminalAccess }) {
+  const Icon = level === "none" ? EyeOffIcon : level === "read" ? EyeIcon : SquareTerminalIcon;
+  return (
+    <span className="inline-flex min-w-0 max-w-full items-center gap-1.5 whitespace-normal text-start">
+      <Icon aria-hidden className="size-3.5 shrink-0" />
+      {t(AGENT_TERMINAL_ACCESS_LABELS[level])}
+    </span>
+  );
+}
+
 function AgentTerminalAccessRow() {
   const settings = useScopedSettings();
   const updateSettings = useUpdateScopedSettings();
@@ -1223,6 +1273,7 @@ function AgentTerminalAccessRow() {
       serverScoped
       settingKeys={["agentTerminalAccess"]}
       {...searchableSetting("agent-terminal-access")}
+      accessSetting
       description={
         mixed
           ? t("The selected targets use different terminal access.")
@@ -1253,14 +1304,14 @@ function AgentTerminalAccessRow() {
           >
             <SelectValue>
               {(value: AgentTerminalAccess | null) =>
-                value === null ? t("Mixed") : t(AGENT_TERMINAL_ACCESS_LABELS[value])
+                value === null ? t("Mixed") : <TerminalAccessValue level={value} />
               }
             </SelectValue>
           </SelectTrigger>
           <SelectPopup align="end" alignItemWithTrigger={false}>
             {AgentTerminalAccessSchema.literals.map((level) => (
-              <SelectItem hideIndicator key={level} value={level}>
-                {t(AGENT_TERMINAL_ACCESS_LABELS[level])}
+              <SelectItem key={level} value={level}>
+                <TerminalAccessValue level={level} />
               </SelectItem>
             ))}
           </SelectPopup>

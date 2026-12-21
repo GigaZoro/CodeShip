@@ -71,6 +71,32 @@ function makeProps() {
 }
 
 describe("ProviderInstanceCard account and API credits status", () => {
+  it("keeps an enabled account distinct from its sign-in status and discloses diagnostics on request", async () => {
+    const message = "Use the CLI from /example/provider to sign in.";
+    const provider: ServerProvider = {
+      ...baseProvider,
+      status: "error",
+      auth: { status: "unauthenticated" },
+      message,
+    };
+    await using list = await render(
+      <ProviderInstanceCard {...makeProps()} mode="list" liveProvider={provider} />,
+    );
+    await expect
+      .element(list.getByRole("switch", { name: "Enable provider akucheri" }))
+      .toBeChecked();
+    await expect.element(list.getByText("Not authenticated", { exact: true })).toBeVisible();
+    expect(list.container.textContent).not.toContain(message);
+
+    await using editor = await render(
+      <ProviderInstanceCard {...makeProps()} mode="editor" liveProvider={provider} />,
+    );
+    const diagnostic = editor.getByText(message, { exact: true });
+    await expect.element(diagnostic).not.toBeVisible();
+    await editor.getByText("Sign-in details").click();
+    await expect.element(diagnostic).toBeVisible();
+  });
+
   it("shows unmetered live snapshot API credits as available without a false unpriced-usage warning", async () => {
     const provider: ServerProvider = {
       ...baseProvider,

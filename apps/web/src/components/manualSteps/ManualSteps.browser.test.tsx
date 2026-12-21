@@ -184,6 +184,8 @@ it("moves focus between sign-in buttons with the arrow, Home and End keys and re
     HTMLElement,
     ...Array<HTMLElement>,
   ];
+  expect(all.textContent).toContain("3 providers");
+  expect(all.textContent).toContain("Desk");
   first.focus();
   await userEvent.keyboard("{ArrowDown}");
   expect(document.activeElement).toBe(second);
@@ -197,5 +199,6 @@ it("moves focus between sign-in buttons with the arrow, Home and End keys and re
   second!.focus();
   manualStepsStore.set([detected("Desk", "codex"), detected("Desk", "cursor")]);
   await vi.waitFor(() => expect(buttons()).toHaveLength(3));
+  expect(buttons()[0]?.textContent).toContain("2 providers");
   await vi.waitFor(() => expect(buttons()).toContain(document.activeElement as HTMLElement));
 });

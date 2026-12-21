@@ -1,6 +1,13 @@
 import { scopeThreadRef, scopedThreadKey } from "@t3tools/client-runtime/environment";
 import { threadKey } from "@t3tools/client-runtime/state/entities";
-import { EnvironmentId, ProjectId, ProviderInstanceId, RunId, ThreadId } from "@t3tools/contracts";
+import {
+  EnvironmentId,
+  ProjectId,
+  ProviderInstanceId,
+  RunId,
+  RuntimeRequestId,
+  ThreadId,
+} from "@t3tools/contracts";
 import { describe, expect, it } from "vite-plus/test";
 
 import { makeThreadFixture } from "../../test-fixtures";
@@ -92,6 +99,31 @@ describe("selectDraftRecentThreads", () => {
       ["t4", "t2", "t1"],
       2,
     ]);
+  });
+
+  it("omits only visible queue links, keeping a matching id on another machine and filling the remaining places", () => {
+    const local = thread("waiting");
+    const remote = thread("waiting", { environmentId: EnvironmentId.make("remote") });
+    const recent = sentTo(5);
+    const key = scopedThreadKey(scopeThreadRef(local.environmentId, local.id));
+    const options = {
+      waiting: [local, remote],
+      visibleNeedsYou: new Map([[key, null]]),
+      later: [],
+      hiddenTaskThreadKeys: new Set<string>(),
+      delegatedUnderParent: new Set<string>(),
+      scopedProjectKeys: null,
+    };
+    const lists = selectDraftRecentThreads([local, remote, ...recent], options);
+    expect(lists.needsYou).toEqual([remote]);
+    expect(lists.needsYouCount).toBe(1);
+    expect(ids(lists.recent)).toEqual(["t4", "t3", "t2", "t1"]);
+    expect(
+      selectDraftRecentThreads([local, remote], {
+        ...options,
+        visibleNeedsYou: new Map([[key, RuntimeRequestId.make("previous")]]),
+      }).needsYou,
+    ).toEqual([local, remote]);
   });
 
   it("counts every thread that waits while listing only the limit", () => {

@@ -12,7 +12,7 @@ const SETTINGS_BREADCRUMB_LABELS: Readonly<Record<string, Message>> = {
   "/settings/open-source-licenses": msg("Open source licenses"),
 };
 
-function settingsBreadcrumbLabel(pathname: string): Message | null {
+export function settingsBreadcrumbLabel(pathname: string): Message | null {
   const normalizedPathname = pathname.replace(/\/+$/, "") || "/";
   return SETTINGS_BREADCRUMB_LABELS[normalizedPathname] ?? null;
 }

@@ -3,6 +3,7 @@ import { EnvironmentId, ProjectId, ServerConfig } from "@t3tools/contracts";
 import { DEFAULT_CLIENT_SETTINGS } from "@t3tools/contracts/settings";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
+import { createContext, useContext } from "react";
 import { expect, it, vi } from "vite-plus/test";
 import { page, userEvent } from "vite-plus/test/browser";
 
@@ -17,6 +18,8 @@ import type { EnvironmentPresentation } from "../../state/environments";
 import type { Project } from "../../types";
 
 const environmentId = EnvironmentId.make("browser-settings");
+const writableEnvironments = new Set([environmentId]);
+const WriteAccess = createContext<ReadonlySet<EnvironmentId>>(writableEnvironments);
 const config = Schema.decodeSync(ServerConfig)({
   environment: {
     environmentId,
@@ -98,8 +101,30 @@ vi.mock(import("../../state/environments"), async (original) => ({
 }));
 vi.mock(import("../../state/session"), async (original) => ({
   ...(await original()),
-  useEnvironmentScope: () => true,
-  useEnvironmentsWithScope: () => new Set([environmentId]),
+  useEnvironmentScope: (id) => {
+    const allowed = useContext(WriteAccess);
+    return id !== null && allowed.has(id);
+  },
+  useEnvironmentsWithScope: () => useContext(WriteAccess),
+}));
+vi.mock(import("../../state/device"), async (original) => ({
+  ...(await original()),
+  useDeviceState: () => ({
+    loaded: true,
+    error: null,
+    refresh: () => {},
+    state: {
+      hosts: [],
+      hostStatus: "disabled" as const,
+      hostStatuses: {},
+      devices: [],
+      sessions: [],
+      onboardingCompleted: false,
+      agentAccessEnabled: false,
+      hubBasePath: "/api/device-hub",
+      revision: 0,
+    },
+  }),
 }));
 vi.mock(import("../../state/entities"), async (original) => ({
   ...(await original()),
@@ -149,6 +174,72 @@ it.each([
   await expect
     .element(page.getByRole("menuitem", { name: "Set as default" }))
     .toHaveAttribute("aria-disabled", "true");
+});
+
+it("guides setup without enabling devices or escalating read-only terminal access", async () => {
+  await ensureClientSettingsHydrated();
+  await using screen = await render(
+    <SettingsScopeProvider search={{}} onChange={() => {}}>
+      <BrowserSettingsPanel />
+    </SettingsScopeProvider>,
+    { router: "/settings/browser" },
+  );
+  const terminal = screen.getByRole("combobox", { name: "Agent terminal access" });
+  await expect.element(terminal).toHaveTextContent("Read output");
+  await terminal.click();
+  await expect.element(page.getByRole("option", { name: "Read and run commands" })).toBeVisible();
+  await userEvent.keyboard("{Escape}");
+  await expect.element(terminal).toHaveTextContent("Read output");
+
+  const hub = screen.getByRole("switch", { name: "Device hub" });
+  const access = screen.getByRole("switch", { name: "Agent device access" });
+  await expect.element(access).toBeDisabled();
+  await screen.getByRole("button", { name: "Go to device hub" }).click();
+  expect(hub.element().closest('[data-slot="settings-row"]')).toBe(document.activeElement);
+  await expect.element(hub).not.toBeChecked();
+  await expect.element(access).not.toBeChecked();
+});
+
+it("explains a revoked terminal setting while the other machine stays writable", async () => {
+  await ensureClientSettingsHydrated();
+  const laptop = EnvironmentId.make("browser-laptop");
+  const panel = (writable: ReadonlySet<EnvironmentId>, machine?: string) => (
+    <WriteAccess value={writable}>
+      <SettingsScopeProvider key={machine ?? "all"} search={{ machine }} onChange={() => {}}>
+        <BrowserSettingsPanel />
+      </SettingsScopeProvider>
+    </WriteAccess>
+  );
+  environments.push({
+    ...environments[0]!,
+    environmentId: laptop,
+    label: "Laptop",
+    serverConfig: {
+      ...config,
+      environment: { ...config.environment, environmentId: laptop, label: "Laptop" },
+      settings: { ...config.settings, agentTerminalAccess: "read-write" },
+    },
+  });
+  try {
+    await using screen = await render(panel(new Set([environmentId, laptop])), {
+      router: "/settings/browser",
+    });
+    const terminal = screen.getByLabelText("Agent terminal access", { exact: true });
+    await expect.element(terminal).toHaveTextContent("Mixed");
+    expect(isInert(terminal.element())).toBe(false);
+
+    await screen.rerender(panel(writableEnvironments));
+    expect(isInert(terminal.element())).toBe(true);
+    expect(terminal.element().closest('[data-slot="settings-row"]')?.textContent).toContain(
+      "This connection lacks permission to change settings on Laptop.",
+    );
+
+    await screen.rerender(panel(writableEnvironments, environmentId));
+    expect(isInert(terminal.element())).toBe(false);
+    await expect.element(terminal).toHaveTextContent("Read output");
+  } finally {
+    environments.pop();
+  }
 });
 
 it("saves a typed default viewport size on Enter", async () => {

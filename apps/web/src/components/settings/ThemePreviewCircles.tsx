@@ -1,32 +1,22 @@
 import { t } from "~/i18n";
-import { MoonIcon, SunIcon } from "lucide-react";
+import { CheckIcon, MoonIcon, SunIcon } from "lucide-react";
 import type { CSSProperties } from "react";
-import {
-  STANDARD_THEME_PREVIEW_COLORS as SHARED_STANDARD_THEME_PREVIEW_COLORS,
-  THEME_PREVIEW_RENDER_SPECS,
-} from "@t3tools/shared/themePreview";
+import { THEME_PREVIEW_RENDER_SPECS } from "@t3tools/shared/themePreview";
 import { cn } from "../../lib/utils";
 import {
+  getStandardPaintedThemeColors,
   getThemeColorsForMode,
   getThemeModes,
   type ThemeAppearance,
+  type ThemeColors,
   type ThemeDefinition,
 } from "../../themePalette";
 import { SharedTooltipTrigger } from "../ui/shared-tooltip";
+import { ThemeWireframe } from "./ThemeWireframe";
 
-const THEME_PREVIEW_ROLES = [
-  "sidebar",
-  "canvas",
-  "surface",
-  "accentSurface",
-  "accent",
-  "messageSurface",
-  "messageAction",
-] as const;
-type ThemePreviewRole = (typeof THEME_PREVIEW_ROLES)[number];
 type ThemeCardPreview = {
   mode: ThemeAppearance;
-  colors: Readonly<Record<ThemePreviewRole, string>>;
+  colors: ThemeColors;
 };
 export type ThemeCardDefinition = {
   id: string;
@@ -34,27 +24,6 @@ export type ThemeCardDefinition = {
   previews: ReadonlyArray<ThemeCardPreview>;
 };
 export type ThemeMode = ThemeAppearance | "system";
-export type ThemeCardPreviewColors = ThemeCardPreview["colors"];
-
-const STANDARD_THEME_PREVIEW_COLORS: Record<
-  ThemeAppearance,
-  Readonly<Record<ThemePreviewRole, string>>
-> = {
-  light: {
-    sidebar: "#fafafa",
-    surface: "#ffffff",
-    accentSurface: "#f4f4f5",
-    messageSurface: "#e4e4e7",
-    ...SHARED_STANDARD_THEME_PREVIEW_COLORS.light,
-  },
-  dark: {
-    sidebar: "#0f0f10",
-    surface: "#121212",
-    accentSurface: "#27272a",
-    messageSurface: "#27272a",
-    ...SHARED_STANDARD_THEME_PREVIEW_COLORS.dark,
-  },
-};
 
 export const STANDARD_THEME_CARDS: ReadonlyArray<ThemeCardDefinition> = [
   {
@@ -62,7 +31,7 @@ export const STANDARD_THEME_CARDS: ReadonlyArray<ThemeCardDefinition> = [
     label: "T3.CodeShip",
     previews: (["light", "dark"] as const).map((mode) => ({
       mode,
-      colors: STANDARD_THEME_PREVIEW_COLORS[mode],
+      colors: getStandardPaintedThemeColors(mode),
     })),
   },
 ];
@@ -70,7 +39,7 @@ export const STANDARD_THEME_CARDS: ReadonlyArray<ThemeCardDefinition> = [
 export function previewColorsOf(
   card: ThemeCardDefinition,
   mode: ThemeAppearance,
-): ThemeCardPreviewColors | null {
+): ThemeColors | null {
   return card.previews.find((preview) => preview.mode === mode)?.colors ?? null;
 }
 
@@ -78,28 +47,14 @@ export function getThemeCardDefinition(theme: ThemeDefinition): ThemeCardDefinit
   return {
     id: theme.id,
     label: theme.label,
-    previews: getThemeModes(theme).map((mode) => {
-      const colors = getThemeColorsForMode(theme, mode) ?? theme.colors;
-      return {
-        mode,
-        colors: {
-          sidebar: colors.sidebar,
-          canvas: colors.canvas,
-          surface: colors.surface,
-          accentSurface: colors.accentSurface,
-          accent: colors.accent,
-          messageSurface: colors.messageSurface,
-          messageAction: colors.messageAction,
-        },
-      };
-    }),
+    previews: getThemeModes(theme).map((mode) => ({
+      mode,
+      colors: getThemeColorsForMode(theme, mode) ?? theme.colors,
+    })),
   };
 }
 
-function getThemePreviewStyle(
-  colors: ThemeCardPreviewColors,
-  mode: ThemeAppearance,
-): CSSProperties {
+function getThemePreviewStyle(colors: ThemeColors, mode: ThemeAppearance): CSSProperties {
   const spec = THEME_PREVIEW_RENDER_SPECS[mode];
   const modeBase = `color-mix(in oklab, ${colors.canvas} ${spec.baseWeight * 100}%, ${spec.baseTarget})`;
   const accentPosition = `${spec.accent.center[0] * 100}% ${spec.accent.center[1] * 100}%`;
@@ -124,7 +79,7 @@ export function ThemePreviewCircle({
   mode,
   className,
 }: {
-  colors: ThemeCardPreviewColors;
+  colors: ThemeColors;
   mode: ThemeAppearance;
   className?: string;
 }) {
@@ -149,7 +104,7 @@ export function ThemePreviewCircle({
   );
 }
 
-export function ThemePreviewCircles({
+export function ThemeModePreviews({
   label,
   activeModes,
   onSelectMode,
@@ -161,7 +116,7 @@ export function ThemePreviewCircles({
   previews: ThemeCardDefinition["previews"];
 }) {
   return (
-    <div className="flex min-h-16 items-center justify-center gap-2.5 px-3 pt-3">
+    <div className="flex items-center justify-center gap-2 px-3 pt-3">
       {previews.map((preview) => {
         const mode = preview.mode;
         const isPicked = activeModes.includes(mode);
@@ -177,8 +132,8 @@ export function ThemePreviewCircles({
                 }
                 aria-pressed={isPicked}
                 className={cn(
-                  "relative flex size-[68px] shrink-0 transform-gpu cursor-pointer items-center justify-center rounded-full p-1.5 outline-none transition-transform hover:scale-105 focus-visible:outline-2 focus-visible:outline-solid focus-visible:-outline-offset-5 focus-visible:outline-foreground/60",
-                  isPicked && "hover:scale-100",
+                  "min-w-0 flex-1 cursor-pointer space-y-1 rounded-lg border p-1 outline-none focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-foreground",
+                  isPicked ? "border-ring bg-accent/30" : "border-transparent hover:bg-accent/50",
                 )}
                 onClick={(event) => {
                   event.stopPropagation();
@@ -186,26 +141,16 @@ export function ThemePreviewCircles({
                 }}
                 type="button"
               >
-                <ThemePreviewCircle colors={preview.colors} mode={mode} />
-                {isPicked ? (
-                  <>
-                    <span
-                      aria-hidden
-                      className="pointer-events-none absolute inset-0 rounded-full"
-                      style={{ boxShadow: "inset 0 0 0 2px var(--ring)" }}
-                    />
-                    <span
-                      aria-hidden
-                      className="pointer-events-none absolute bottom-0.5 right-0.5 flex size-5 items-center justify-center rounded-full border border-border/70 bg-background text-foreground shadow-sm"
-                    >
-                      {mode === "light" ? (
-                        <SunIcon className="size-3" />
-                      ) : (
-                        <MoonIcon className="size-3" />
-                      )}
-                    </span>
-                  </>
-                ) : null}
+                <ThemeWireframe className="max-w-32" panes={[{ colors: preview.colors }]} />
+                <span className="flex items-center justify-center gap-1 text-xs">
+                  {mode === "light" ? (
+                    <SunIcon aria-hidden className="size-3" />
+                  ) : (
+                    <MoonIcon aria-hidden className="size-3" />
+                  )}
+                  {mode === "light" ? t("Light") : t("Dark")}
+                  {isPicked ? <CheckIcon aria-hidden className="size-3.5" /> : null}
+                </span>
               </button>
             }
             label={mode === "light" ? t("Use for light mode only") : t("Use for dark mode only")}

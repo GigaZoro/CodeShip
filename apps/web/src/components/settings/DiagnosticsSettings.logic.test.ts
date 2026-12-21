@@ -1,6 +1,30 @@
+import { DateTime } from "effect";
 import { describe, expect, it } from "vite-plus/test";
 
-import { formatDiagnosticsDuration, formatShortProcessName } from "./DiagnosticsSettings.logic";
+import {
+  formatDiagnosticsDuration,
+  formatShortProcessName,
+  groupRecentFailures,
+} from "./DiagnosticsSettings.logic";
+
+it("groups repeated failures without losing any occurrence or combining distinct causes", () => {
+  const latest = {
+    name: "sync",
+    cause: "read:failed",
+    durationMs: 42,
+    endedAt: DateTime.makeUnsafe(3000),
+    traceId: "trace-1",
+    spanId: "span-1",
+  };
+  const differentCause = { ...latest, cause: "write:failed", spanId: "span-2" };
+  const older = { ...latest, durationMs: 18, endedAt: DateTime.makeUnsafe(1000), spanId: "span-3" };
+  const differentName = { ...latest, name: "sync:read", cause: "failed", spanId: "span-4" };
+  expect(groupRecentFailures([latest, differentCause, older, differentName])).toEqual([
+    [latest, older],
+    [differentCause],
+    [differentName],
+  ]);
+});
 
 describe("formatDiagnosticsDuration", () => {
   it("prints durations that round up to a second in seconds", () => {

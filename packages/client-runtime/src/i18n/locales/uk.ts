@@ -779,6 +779,12 @@ const catalog: MessageCatalog = {
     other: "{count} нотатки",
   },
   "{count} notices": "Повідомлень: {count}",
+  "{count} occurrences": {
+    one: "{count} випадок",
+    few: "{count} випадки",
+    many: "{count} випадків",
+    other: "{count} випадку",
+  },
   "{count} of them are shared, so they change on every machine.": {
     one: "{count} з них спільне, тож воно зміниться на кожному комп’ютері.",
     few: "{count} з них спільні, тож вони зміняться на кожному комп’ютері.",
@@ -1605,6 +1611,13 @@ const catalog: MessageCatalog = {
   "{group}: {count} environments with no links, {range}":
     "{group}: середовищ без зв’язків: {count}, {range}",
   "{head}, and {last}": "{head} і {last}",
+  "{headBranch} is behind {baseBranch} by {formatted} commits.": {
+    one: "Гілка {headBranch} відстає від {baseBranch} на {formatted} коміт.",
+    few: "Гілка {headBranch} відстає від {baseBranch} на {formatted} коміти.",
+    many: "Гілка {headBranch} відстає від {baseBranch} на {formatted} комітів.",
+    other: "Гілка {headBranch} відстає від {baseBranch} на {formatted} коміту.",
+  },
+  "{headBranch} is behind {baseBranch}.": "Гілка {headBranch} відстає від {baseBranch}.",
   "{hidden} hidden": "Приховано: {hidden}",
   "{hiddenCount} more. Keep typing to narrow the list.":
     "Ще {hiddenCount}. Продовжуйте вводити текст, щоб звузити список.",
@@ -1858,6 +1871,7 @@ const catalog: MessageCatalog = {
   "{name} (copy)": "{name} (копія)",
   "{name} (guest)": "{name} (гість)",
   "{name} (on settle)": "{name} (під час завершення)",
+  "{name} (PID {pid}) · {machine}": "{name} (PID {pid}) · {machine}",
   "{name} (setup, on settle)": "{name} (під час налаштування й завершення)",
   "{name} (setup)": "{name} (під час налаштування)",
   "{name} {state}": "{name}: {state}",
@@ -2215,6 +2229,8 @@ const catalog: MessageCatalog = {
   "{step}, step {number}, {summary}": "{step}, крок {number}, {summary}",
   "{store} link": "Посилання на {store}",
   "{subject}: {notice}": "{subject}: {notice}",
+  "{subject}: Limits unavailable.": "{subject}: ліміти недоступні.",
+  "{subject}: Sign in to see limits.": "{subject}: увійдіть, щоб побачити ліміти.",
   "{summary} on {ref}": "{summary} у {ref}",
   "{summary}, {label}": "{summary}, {label}",
   "{summary}, tool call failed": "{summary}, виклик інструмента не вдався",
@@ -3466,6 +3482,7 @@ const catalog: MessageCatalog = {
   "Assigned to me": "Доручені мені",
   "Assigned to you": "Призначені вам",
   Assignee: "Виконавець",
+  "Assignee: {name}": "Виконавець: {name}",
   "Assignee: {name}…": "Виконавець: {name}…",
   "Assignee…": "Виконавець…",
   Assignees: "Виконавці",
@@ -3670,6 +3687,7 @@ const catalog: MessageCatalog = {
   "Awaiting approval": "Очікує схвалення",
   "Awaiting device approval": "Очікування схвалення пристрою",
   "Awaiting review": "Очікує рев’ю",
+  "Awaiting update": "Очікуємо на оновлення",
   Back: "Назад",
   "Back ({afterHit} of {afterChats}, was {beforeHit} of {beforeChats})":
     "Повернулося ({afterHit} із {afterChats}, було {beforeHit} із {beforeChats})",
@@ -4304,6 +4322,7 @@ const catalog: MessageCatalog = {
   "Checking connected environments.": "Перевірка підключених середовищ.",
   "Checking credentials and loading models…": "Перевірка облікових даних і завантаження моделей…",
   "Checking current installation": "Перевірка поточного встановлення",
+  "Checking device hub…": "Перевіряємо центр пристроїв…",
   "Checking diagnostics access…": "Перевірка доступу до діагностики…",
   "Checking environments…": "Перевірка середовищ…",
   "Checking file access...": "Перевірка доступу до файлів…",
@@ -4618,6 +4637,7 @@ const catalog: MessageCatalog = {
   "Clear settings search": "Очистити пошук налаштувань",
   "Clear the message box before retrying.": "Очистьте поле повідомлення, перш ніж повторювати.",
   "Clear thread search": "Очистити пошук чатів",
+  "Clear UI feedback": "Очистити відгуки про інтерфейс",
   "Clear weak point filter": "Скинути фільтр слабких місць",
   "Cleared {name}'s cookies and cache": "Cookie й кеш профілю {name} очищено",
   "Clearing caches never removes environment connections, credentials, account data, or appearance preferences.":
@@ -5533,6 +5553,7 @@ const catalog: MessageCatalog = {
   "Could not check T3 Connect: {detail}": "Не вдалося перевірити T3 Connect: {detail}",
   "Could not check T3 Connect.": "Не вдалося перевірити T3 Connect.",
   "Could not check terminal access": "Не вдалося перевірити доступ до термінала",
+  "Could not check the device hub.": "Не вдалося перевірити центр пристроїв.",
   "Could not check this connection's access to diagnostics and usage.":
     "Не вдалося перевірити доступ цього підключення до діагностики та використання.",
   "Could not check this environment's npm registry. Check the connection and registry settings.":
@@ -6919,6 +6940,8 @@ const catalog: MessageCatalog = {
     "Видалено, але запущені процеси ще не врахували цю зміну.",
   "Deletes all {count} checkout entries and their threads on every machine. Files on disk are not touched.":
     "Видаляє всі записи робочих копій ({count}) та їхні чати на кожному комп’ютері. Файли на диску не зачіпаються.",
+  "Deletes captures, usage counters and blocked time on this device.":
+    "Видаляє знімки, лічильники використання та дані про час блокування на цьому пристрої.",
   "Deletes the project entry and its threads. Files on disk are not touched.":
     "Видаляє запис проєкту та його чати. Файли на диску не зачіпаються.",
   "Deletes the selected machine's checkout entries and their threads. Other machines and files on disk are not touched.":
@@ -7382,6 +7405,8 @@ const catalog: MessageCatalog = {
     "Сервер кожного вибраного середовища орендує пристрої у вашого шлюзу Simlock зі своїм токеном агента та звільняє їх, коли вони закриваються.",
   "Each task you can see on this screen moves. You can change any task again from its menu.":
     "Кожне завдання, яке ви бачите на цьому екрані, буде переміщено. Будь-яке завдання можна змінити знову з його меню.",
+  "Each test sends an empty export to the endpoint. No traces, metrics or logs are included.":
+    "Кожна перевірка надсилає до кінцевої точки порожній експорт без трасувань, метрик і журналів.",
   "Each time this task fired here, including runs that failed or were skipped.":
     "Кожне спрацювання цього завдання тут, зокрема невдалі та пропущені запуски.",
   "Each time this task fired on {machine}, including runs that failed or were skipped.":
@@ -7492,6 +7517,8 @@ const catalog: MessageCatalog = {
   "Enable network access?": "Увімкнути мережевий доступ?",
   "Enable notifications in system Settings to show ongoing agent activity.":
     "Увімкніть сповіщення в системних налаштуваннях, щоб показувати поточну активність агента.",
+  "Enable provider": "Увімкнути провайдера",
+  "Enable provider {name}": "Увімкнути провайдера {name}",
   "Enable snapshots": "Увімкнути знімки",
   "Enable SnapShots in Settings first.": "Спершу увімкніть SnapShots у налаштуваннях.",
   "Enable T3 Connect": "Увімкнути T3 Connect",
@@ -7820,6 +7847,7 @@ const catalog: MessageCatalog = {
   "Export as Markdown": "Експортувати як Markdown",
   "Export theme file": "Експортувати файл теми",
   "Export thread as Markdown": "Експортувати чат як Markdown",
+  "Export UI feedback": "Експортувати відгуки про інтерфейс",
   "Exported UI feedback": "Відгуки експортовано",
   "Exporting thread…": "Експорт чату…",
   "Exposed on all interfaces.": "Відкрито на всіх інтерфейсах.",
@@ -8261,6 +8289,7 @@ const catalog: MessageCatalog = {
   "Favorites only": "Лише обране",
   "Feature branch & continue": "Окрема гілка й продовжити",
   "Feedback for the T3 team": "Відгук для команди T3",
+  "Feedback on this device": "Відгуки на цьому пристрої",
   "Fetch base branch": "Отримати базову гілку",
   "Fetching & links": "Отримання й посилання",
   File: "Файл",
@@ -8500,8 +8529,6 @@ const catalog: MessageCatalog = {
   "Font size": "Розмір шрифту",
   "font smoothing": "згладжування шрифту",
   "Font smoothing": "Згладжування шрифту",
-  "Fonts, sidebar, confirmations, diffs, language and more follow what you set on your other devices that use this.":
-    "Шрифти, бічна панель, підтвердження, відмінності, мова та інше відповідають тому, що ви задали на інших пристроях, які це використовують.",
   "for {time}": "на {time}",
   "For dark mode": "Для темного режиму",
   "For example, t3 or t3/ produces t3/add-search. Leave empty for no prefix.":
@@ -8516,6 +8543,9 @@ const catalog: MessageCatalog = {
     "З міркувань безпеки вхід агента не можна схвалити всередині іншого сайту.",
   "Force Reload": "Примусово перезавантажити",
   "Force stop": "Примусово зупинити",
+  "Force stop (SIGKILL)…": "Примусово зупинити (SIGKILL)…",
+  "Force stop {target}? The process cannot save its work before it stops.":
+    "Примусово зупинити {target}? Процес не зможе зберегти зміни перед зупинкою.",
   "Force stop the agent": "Примусово зупинити агента",
   "Force stop the agent?": "Примусово зупинити агента?",
   "Force stopping...": "Примусова зупинка...",
@@ -8676,6 +8706,7 @@ const catalog: MessageCatalog = {
   "Go back": "Назад",
   "Go forward": "Вперед",
   "Go home": "На головну",
+  "Go to device hub": "Перейти до центру пристроїв",
   "Go to file": "Перейти до файлу",
   "Go to message": "Перейти до повідомлення",
   "Go to parent chat": "Перейти до батьківського чату",
@@ -9125,6 +9156,8 @@ const catalog: MessageCatalog = {
   "Included with T3.CodeShip. No download needed.":
     "Входить до складу T3.CodeShip. Завантаження не потрібне.",
   "Includes a 1.2 MB silence detector.": "Містить детектор тиші на 1,2 МБ.",
+  "Includes capture notes, routes, notices, usage counters and blocked time. Screenshots stay in the app.":
+    "Містить примітки до знімків, маршрути, сповіщення, лічильники використання та час блокування. Знімки екрана лишаються в застосунку.",
   "Includes ignored files, except node_modules.": "Включає ігноровані файли, крім node_modules.",
   Incompatible: "Несумісна",
   "Incomplete task": "Неповне завдання",
@@ -9294,6 +9327,7 @@ const catalog: MessageCatalog = {
   "Interface density": "Щільність інтерфейсу",
   "Interface font": "Шрифт інтерфейсу",
   "Interface font size": "Розмір шрифту інтерфейсу",
+  "Interrupt (SIGINT)": "Перервати (SIGINT)",
   "Interrupt a T3.CodeShip thread": "Перервати чат T3.CodeShip",
   "Interrupt requested": "Перерву запитано",
   "Interrupt the current turn before reverting checkpoints.":
@@ -9570,7 +9604,6 @@ const catalog: MessageCatalog = {
     many: "Запущено {count} субагентів",
     other: "Запущено {count} субагента",
   },
-  Kill: "Завершити",
   Kind: "Вид",
   "Kind of question": "Тип запитання",
   "Known broken version": "Відома несправна версія",
@@ -9606,6 +9639,7 @@ const catalog: MessageCatalog = {
   "Last 7 days: {failed}/{total} failed": "За останні 7 днів: збої у {failed} з {total}",
   "Last activity": "Остання активність",
   "Last connected at {time}": "Востаннє підключено {time}",
+  "Last plan": "Останній план",
   "last project": "останній проєкт",
   "Last reached": "Останнє успішне підключення",
   "Last result": "Останній результат",
@@ -10882,6 +10916,7 @@ const catalog: MessageCatalog = {
   "New thread ({shortcut})": "Новий чат ({shortcut})",
   "New thread each run": "Новий чат щоразу",
   "New thread in {name}": "Новий чат у {name}",
+  "New thread in {name} on {machine}": "Новий чат у проєкті {name} на комп’ютері {machine}",
   "New thread in {project}": "Новий чат у {project}",
   "New thread in current project: Shift+click": "Новий чат у поточному проєкті: Shift+клацання",
   "New thread in current project: Shift+click ({shortcut})":
@@ -10895,10 +10930,14 @@ const catalog: MessageCatalog = {
   "New thread workspace": "Робочий простір нового чату",
   "new threads": "нові чати",
   "New threads": "Нові чати",
+  "New threads currently use the fallback, {model}.":
+    "Зараз нові чати використовують запасну модель {model}.",
   "New threads in shared projects start on the machine with the most free CPU and memory, weighted by each machine's preference.":
     "Нові чати в спільних проєктах запускаються на комп’ютері з найбільшою кількістю вільних CPU та пам’яті, з урахуванням уподобання кожного комп’ютера.",
   "New threads start on the model you last picked on this device, Auto included. Until you pick one, they use the model above. Scheduled tasks are not affected.":
     "Нові чати починаються з моделі, яку ви вибирали останньою на цьому пристрої, зокрема Auto. Доки ви не виберете жодної, використовується модель вище. Заплановані завдання не зачіпаються.",
+  "New threads start with your last pick, {model}.":
+    "Нові чати починаються з останньою вибраною моделлю {model}.",
   "New worktree": "Новий worktree",
   "New worktree per model": "Новий worktree для кожної моделі",
   "New worktrees": "Нові worktree",
@@ -11908,6 +11947,7 @@ const catalog: MessageCatalog = {
   "Open projects": "Відкрити проєкти",
   "Open provider settings": "Відкрити налаштування провайдера",
   "Open provider setup": "Відкрити налаштування провайдера",
+  "Open provider setup for {subject}": "Відкрити налаштування провайдера для {subject}",
   "Open provider setup to install {provider} on this environment.":
     "Відкрийте налаштування провайдера, щоб встановити {provider} у цьому середовищі.",
   "Open provider setup to sign in with Google.":
@@ -12664,6 +12704,8 @@ const catalog: MessageCatalog = {
   "proactive panels": "автоматичні панелі",
   process: "процес",
   Process: "Процес",
+  "Process actions": "Дії з процесом",
+  "Process actions for {target}": "Дії з процесом {target}",
   "Process already exited": "Процес уже завершився",
   "Process count": "Кількість процесів",
   "Process exited": "Процес завершено",
@@ -12717,6 +12759,7 @@ const catalog: MessageCatalog = {
   "Projects breadcrumb": "Навігація проєктами",
   "Projects on {machine}": "Проєкти на {machine}",
   "Projects with no open threads": "Проєкти без відкритих чатів",
+  "Projects: {hidden} hidden": "Приховано проєктів: {hidden}",
   Prompt: "Запит",
   "Prompt added from a link": "Запит додано з посилання",
   "Prompt file": "Файл запиту",
@@ -13284,7 +13327,6 @@ const catalog: MessageCatalog = {
   "Reconnecting: {error}": "Повторне підключення: {error}",
   "Reconnecting...": "Перепідключення...",
   "Reconnecting…": "Повторне підключення…",
-  Record: "Записати",
   "Record again": "Записати ще раз",
   "Record snapshot shortcut, currently {shortcut}":
     "Записати скорочення для знімка, зараз {shortcut}",
@@ -13295,6 +13337,7 @@ const catalog: MessageCatalog = {
   "Recorded content before": "Записаний вміст до",
   Recording: "Запис",
   "Recording {time}": "Запис {time}",
+  "Recording and playback": "Запис і відтворення",
   "Recording frame rate": "Частота кадрів запису",
   "Recording interrupted": "Запис перервано",
   "Recording key presses": "Запис натискань клавіш",
@@ -13935,6 +13978,7 @@ const catalog: MessageCatalog = {
   "Reset {reset}": "Поновлення {reset}",
   "Reset {reset} ({duration} after selection)":
     "Поновлення {reset} (через {duration} після вибору)",
+  "Reset {section} to defaults?": "Відновити типові налаштування розділу «{section}»?",
   "Reset {time}": "Скидання: {time}",
   "Reset all": "Скинути все",
   "Reset all settings": "Скинути всі налаштування",
@@ -13945,13 +13989,13 @@ const catalog: MessageCatalog = {
   "Reset importing conversations to off": "Скинути імпорт розмов на вимкнений",
   "Reset it": "Скинути",
   "Reset page": "Скинути сторінку",
+  "Reset page · {section}": "Скинути сторінку · {section}",
   "Reset price for {model} to automatic": "Скинути ціну {model} до автоматичної",
   "Reset reading size": "Скинути розмір тексту",
   "Reset skill availability to By provider": "Скинути доступність навичок до «За провайдером»",
   "Reset tabs": "Скинути вкладки",
   "Reset the {name} provider to its defaults?":
     "Скинути провайдера {name} до значень за замовчуванням?",
-  "Reset this page to defaults?": "Скинути цю сторінку до значень за замовчуванням?",
   "Reset thread filters": "Скинути фільтри чатів",
   "Reset time unavailable": "Час скидання недоступний",
   "Reset time unavailable; retry manually": "Час скидання недоступний; повторіть вручну",
@@ -14067,6 +14111,7 @@ const catalog: MessageCatalog = {
   "Restore {count}": "Відновити ({count})",
   "Restore 3D view": "Відновити 3D-вигляд",
   "Restore branch": "Відновити гілку",
+  "Restore defaults": "Відновити типові налаштування",
   "Restore every setting on these pages to its default. Each page also has its own reset.":
     "Відновіть значення за замовчуванням для кожного параметра на цих сторінках. Кожна сторінка також має власне скидання.",
   "Restore every setting to its default?":
@@ -14932,8 +14977,6 @@ const catalog: MessageCatalog = {
   Selector: "Селектор",
   "Semantic prefix": "Смисловий префікс",
   Send: "Надіслати",
-  "Send {signal}": "Надіслати {signal}",
-  "Send {value}": "Надіслати {value}",
   "Send a message": "Надіслати повідомлення",
   "Send a message before you submit feedback.": "Надішліть повідомлення, перш ніж залишати відгук.",
   "Send a message to decline and redirect the agent":
@@ -14974,8 +15017,6 @@ const catalog: MessageCatalog = {
   "Send response": "Надіслати відповідь",
   "send shortcut": "скорочення для надсилання",
   "Send shortcut": "Скорочення для надсилання",
-  "Send SIGKILL to process {pid}? This cannot be handled by the process.":
-    "Надіслати SIGKILL процесу {pid}? Процес не може його обробити.",
   "Send this message from {server}?": "Надіслати це повідомлення від {server}?",
   "Send this message from {server}?\n{text}": "Надіслати це повідомлення від {server}?\n{text}",
   "Send this message to any of your Grok Bots.":
@@ -15621,6 +15662,7 @@ const catalog: MessageCatalog = {
   "Sign out?": "Вийти?",
   "Sign-in": "Вхід",
   "Sign-in code": "Код входу",
+  "Sign-in details": "Відомості про вхід",
   "Sign-in did not finish": "Вхід не завершено",
   "Sign-in for {account}": "Вхід для {account}",
   "Sign-in method": "Спосіб входу",
@@ -16488,6 +16530,8 @@ const catalog: MessageCatalog = {
   "Switching uses another subscription account of the same provider. Some providers' terms forbid using extra accounts to get around limits. Custom keeps account switching without automatic resume until you choose an action.":
     "Перемикання використовує інший обліковий запис із підпискою того самого провайдера. Умови деяких провайдерів забороняють використовувати додаткові облікові записи для обходу лімітів. Власний варіант зберігає перемикання облікових записів без автоматичного відновлення, доки ви не виберете дію.",
   "Switching...": "Перемикаємо...",
+  "Sync fonts, sidebar, confirmations, diffs and language with other devices using the shared profile. Turning this off affects only this device.":
+    "Синхронізувати шрифти, бічну панель, підтвердження, різниці та мову з іншими пристроями через спільний профіль. Вимкнення діє лише на цьому пристрої.",
   "Sync ref": "Синхронізувати посилання",
   "Sync scheduled tasks shared across machines with a machine. Turn off on a machine that should stay isolated from other machines' tasks.":
     "Синхронізувати заплановані завдання, спільні для комп’ютерів, із комп’ютером. Вимкніть на комп’ютері, який має залишатися ізольованим від завдань інших комп’ютерів.",
@@ -16750,8 +16794,11 @@ const catalog: MessageCatalog = {
   "Test connection": "Перевірити підключення",
   "Test files are hidden from this review.": "Тестові файли приховано з цього рев’ю.",
   "Test files included": "Тестові файли включено",
+  "Test logs": "Перевірити журнали",
+  "Test metrics": "Перевірити метрики",
   "Test microphone": "Перевірити мікрофон",
   "Test model": "Перевірити модель",
+  "Test traces": "Перевірити трасування",
   "Test transcript": "Тестова транскрипція",
   "Test tube": "Пробірка",
   Testing: "Тестування",
@@ -17762,13 +17809,6 @@ const catalog: MessageCatalog = {
   "This audio could not be played. Try again or save it to open in another app.":
     "Не вдалося відтворити це аудіо. Спробуйте ще раз або збережіть, щоб відкрити в іншому застосунку.",
   "This branch does not have an open {term}.": "Ця гілка не має відкритого {term}.",
-  "This branch is out-of-date with {baseBranch} by {formatted} commits.": {
-    one: "Ця гілка відстає від {baseBranch} на {formatted} коміт.",
-    few: "Ця гілка відстає від {baseBranch} на {formatted} коміти.",
-    many: "Ця гілка відстає від {baseBranch} на {formatted} комітів.",
-    other: "Ця гілка відстає від {baseBranch} на {formatted} коміту.",
-  },
-  "This branch is out-of-date with {baseBranch}.": "Ця гілка відстає від {baseBranch}.",
   "This browser": "Цей браузер",
   "This browser appears to be offline. Check the connection, then reload.":
     "Схоже, цей браузер не в мережі. Перевірте з’єднання та перезавантажте.",
@@ -19505,6 +19545,8 @@ const catalog: MessageCatalog = {
   "Turn on Network access to detect Tailscale.":
     "Увімкніть мережевий доступ, щоб виявити Tailscale.",
   "Turn on T3 Connect for {environment}": "Увімкніть T3 Connect для {environment}",
+  "Turn on the device hub in the target environment first.":
+    "Спочатку ввімкніть центр пристроїв у потрібному середовищі.",
   "Turn on: {agent}": "Увімкнути: {agent}",
   "Turn stopped; the agent is still shutting down": "Хід зупинено; агент ще завершує роботу",
   "Turn stopped; the agent process kept running": "Хід зупинено; процес агента продовжує працювати",
@@ -19688,6 +19730,7 @@ const catalog: MessageCatalog = {
   "Unexpected processes in the server's service: {names}":
     "Неочікувані процеси в службі сервера: {names}",
   "Unexpected speech stream response.": "Неочікувана відповідь потоку розпізнавання мовлення.",
+  Unfinished: "Не завершено",
   "Unfold device": "Розкласти пристрій",
   Unicorn: "Єдиноріг",
   Uninstall: "Видалити",
@@ -20488,6 +20531,7 @@ const catalog: MessageCatalog = {
   "View attachment: {caption}": "Переглянути вкладення: {caption}",
   "View branches and worktrees": "Переглянути гілки та worktree",
   "View browser": "Переглянути браузер",
+  "View changes in {change}": "Переглянути зміни в {change}",
   "View cited assistant text: {label}": "Переглянути цитований текст асистента: {label}",
   "View commit {sha}": "Переглянути коміт {sha}",
   "View commit {sha}, {message}": "Переглянути коміт {sha}, {message}",

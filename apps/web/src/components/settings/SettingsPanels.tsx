@@ -113,6 +113,7 @@ import {
   projectGroupingModeFromToggle,
   readLastEnabledProjectGroupingMode,
   rememberEnabledProjectGroupingMode,
+  PROJECT_DEFAULTS_RESTORE_PAGE,
   pageRestorePlan,
   projectScopedRestorePlan,
   syncAutoSettleDaysField,
@@ -129,6 +130,7 @@ import {
   alternateComposerDispatchAction,
 } from "@t3tools/client-runtime/state/composer-dispatch";
 import { searchableSetting } from "./settingsSearch";
+import { settingsBreadcrumbLabel } from "./SettingsBreadcrumb";
 import { LanguageSettingsRow } from "./LanguageSettingsRow";
 import {
   AutomatedStartMemoryGuardRow,
@@ -586,6 +588,14 @@ export function useSettingsRestore(page: string | null, onRestored?: () => void)
           ]
         : [];
 
+  const section =
+    page === PROJECT_DEFAULTS_RESTORE_PAGE
+      ? t("Project defaults")
+      : page === "/settings/providers"
+        ? t("Models")
+        : page === null
+          ? null
+          : t(settingsBreadcrumbLabel(page) ?? msg("Settings"));
   const restoreDefaults = async () => {
     if (changedSettingLabels.length === 0) return;
     const plans = settingsPlans();
@@ -596,9 +606,9 @@ export function useSettingsRestore(page: string | null, onRestored?: () => void)
     const api = readLocalApi();
     const confirmed = await (api ?? ensureLocalApi()).dialogs.confirm(
       [
-        page === null
+        section === null
           ? t("Restore every setting to its default?")
-          : t("Reset this page to defaults?"),
+          : t("Reset {section} to defaults?", { section }),
         t("This will reset: {settings}.", { settings: changedSettingLabels.join(", ") }),
         ...(machines.length > 0
           ? [t("Applies to: {machines}.", { machines: machines.join(", ") })]
@@ -694,6 +704,7 @@ export function useSettingsRestore(page: string | null, onRestored?: () => void)
   return {
     changedSettingLabels,
     restoreDefaults,
+    section,
   };
 }
 
@@ -2701,7 +2712,8 @@ function ResetAllSettingsRow() {
       control={
         <Button
           size="sm"
-          variant="outline"
+          variant="destructive-outline"
+          aria-label={t("Reset all settings")}
           disabled={changedSettingLabels.length === 0}
           onClick={() => void restoreDefaults()}
         >
@@ -2845,6 +2857,9 @@ export function MaintenanceSettingsPanel() {
             </Button>
           }
         />
+      </SettingsSection>
+
+      <SettingsSection title={t("Restore defaults")}>
         <ResetAllSettingsRow />
       </SettingsSection>
 

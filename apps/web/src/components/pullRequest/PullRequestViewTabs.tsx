@@ -2,7 +2,6 @@ import { t } from "~/i18n";
 import { XIcon } from "lucide-react";
 
 import { Button } from "../ui/button";
-import type { PullRequestFilterChip } from "./pullRequestFilterChips";
 import {
   PULL_REQUEST_VIEW_OPTIONS,
   type PullRequestView,
@@ -44,21 +43,22 @@ export function PullRequestViewTabs({
   );
 }
 
-export function PullRequestFilterChips({
-  chips,
-  onRemove,
-}: {
-  chips: ReadonlyArray<PullRequestFilterChip>;
-  onRemove: (chip: PullRequestFilterChip) => void;
-}) {
+export function PullRequestFilterChips<
+  Chip extends { readonly key: string; readonly label: string },
+>({ chips, onRemove }: { chips: ReadonlyArray<Chip>; onRemove: (chip: Chip) => void }) {
   if (chips.length === 0) return null;
   return (
-    <ul aria-label={t("Active filters")} className="m-0 flex list-none flex-wrap gap-1.5 p-0">
+    <ul
+      aria-label={t("Active filters")}
+      className="m-0 flex list-none flex-wrap gap-1.5 p-0 pointer-coarse:gap-y-5"
+    >
       {chips.map((chip) => (
-        <li key={chip.key}>
+        <li key={chip.key} className="min-w-0 max-w-full">
           <Button
             size="xs"
             variant="outline"
+            className="max-w-full"
+            title={chip.label}
             aria-label={t("Remove filter {name}", { name: chip.label })}
             onClick={() => onRemove(chip)}
           >

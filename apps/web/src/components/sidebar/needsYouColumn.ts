@@ -1,4 +1,11 @@
+import type { RuntimeRequestId } from "@t3tools/contracts";
+import { Atom } from "effect/reactivity";
 import { createContext } from "react";
+
+/** Only fully visible queue links can replace a return link beneath the draft. */
+export const visibleNeedsYouAtom = Atom.make<ReadonlyMap<string, RuntimeRequestId | null>>(
+  new Map(),
+);
 
 /**
  * Ref callback for the chat's details column slot. Without a registered slot, as in narrow chats,

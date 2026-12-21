@@ -4,7 +4,10 @@ import { createModelSelection } from "@t3tools/shared/model";
 import { describe, expect, it } from "vite-plus/test";
 
 import { providerInstanceEntriesFor } from "../../providerInstances";
-import { resolveDefaultModelSettingsPresentation } from "./ProjectDefaultsSettings.logic";
+import {
+  resolveDefaultModelSettingsPresentation,
+  newThreadModelOverride,
+} from "./ProjectDefaultsSettings.logic";
 
 const claudeId = ProviderInstanceId.make("claudeAgent");
 const high = [{ id: "effort", value: "high" }];
@@ -67,6 +70,56 @@ const claudeOff: Partial<UnifiedSettings> = {
 };
 
 describe("resolveDefaultModelSettingsPresentation", () => {
+  it("previews the live fallback until reset and respects opting out or keeping the last model", () => {
+    const fallbackSelection = createModelSelection(ProviderInstanceId.make("codex"), "gpt-5.6");
+    const checkedAt = "2026-01-01T10:00:00Z";
+    const resetsAt = "2026-01-01T12:00:00Z";
+    const providers = claudeAndCodex.map((item): ServerProvider =>
+      item.instanceId === claudeId
+        ? {
+            ...item,
+            usageLimits: {
+              checkedAt,
+              windows: [
+                { id: "weekly", label: "Weekly", kind: "weekly", usedPercent: 100, resetsAt },
+              ],
+            },
+          }
+        : item,
+    );
+    const settings = {
+      ...DEFAULT_UNIFIED_SETTINGS,
+      defaultModelSelection: savedClaude,
+      fallbackModelSelection: fallbackSelection,
+      newThreadsUseLastModel: false,
+    };
+    const input = {
+      settings,
+      providers,
+      projectId: null,
+      defaultSelection: savedClaude,
+      lastPicked: savedClaude,
+      now: Date.parse(checkedAt),
+    };
+    expect(newThreadModelOverride(input)).toMatchObject({
+      reason: "fallback",
+      selection: fallbackSelection,
+    });
+    expect(newThreadModelOverride({ ...input, now: Date.parse(resetsAt) })).toBeNull();
+    expect(
+      newThreadModelOverride({
+        ...input,
+        settings: { ...settings, fallbackModelSelection: null },
+      }),
+    ).toBeNull();
+    expect(
+      newThreadModelOverride({
+        ...input,
+        settings: { ...settings, newThreadsUseLastModel: true },
+      }),
+    ).toMatchObject({ reason: "lastPicked", selection: savedClaude });
+  });
+
   it("keeps the saved model and explains why when its provider cannot run", () => {
     const withoutClaude = claudeAndCodex.filter((entry) => entry.instanceId !== claudeId);
     const claudeUnavailable = claudeAndCodex.map((entry) =>

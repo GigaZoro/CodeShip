@@ -1019,6 +1019,9 @@ export function EnvironmentProviderSettings({
                 >
                   {/* Flat sections run dividers edge to edge and inset text like the list beside them. */}
                   <div className="space-y-6 py-4">
+                    <p className="mb-1 px-3 text-xs text-muted-foreground wrap-anywhere sm:px-4">
+                      {t("On {machine}", { machine: environmentLabel })}
+                    </p>
                     {renderProviderInstance(selectedRow, "editor")}
                   </div>
                 </ScrollArea>
@@ -1342,8 +1345,8 @@ function ProviderInstanceRow({
     ) : null;
   const setup = codexSignInRows ? (
     <>
-      {codexSignInRows}
       {providerSetup}
+      {codexSignInRows}
     </>
   ) : (
     providerSetup

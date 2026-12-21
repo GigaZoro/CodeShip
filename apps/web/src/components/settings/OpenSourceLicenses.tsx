@@ -81,31 +81,40 @@ function LicenseNoticeRow({
   readonly open: boolean;
   readonly onOpenChange: (open: boolean) => void;
 }) {
+  const slash = entry.name.indexOf("/") + 1;
   return (
     <Collapsible open={open} onOpenChange={onOpenChange}>
       <article>
-        <div className="flex min-h-10 items-center hover:bg-muted/35 sm:min-h-9">
-          <CollapsibleTrigger className="group flex min-h-10 min-w-0 flex-1 items-center gap-2.5 px-3 text-left sm:min-h-9 sm:px-4">
+        <div className="flex items-center hover:bg-muted/35">
+          <CollapsibleTrigger className="group flex min-h-11 min-w-0 flex-1 items-start gap-2 px-3 py-2.5 text-left @lg/notices:min-h-9 @lg/notices:items-center @lg/notices:gap-2.5 @lg/notices:px-4 @lg/notices:py-1.5 pointer-coarse:min-h-11">
             <ChevronRightIcon
               aria-hidden
-              className="size-3.5 shrink-0 text-muted-foreground transition-transform duration-200 group-data-panel-open:rotate-90"
+              className="mt-1 size-3.5 shrink-0 text-muted-foreground transition-transform duration-200 group-data-panel-open:rotate-90 @lg/notices:mt-0"
             />
-            <span className="flex min-w-0 flex-1 items-baseline gap-2">
-              <span className="truncate font-medium text-foreground">{entry.name}</span>
-              {entry.version ? (
-                <code className="shrink-0 text-xs text-muted-foreground">{entry.version}</code>
-              ) : null}
-            </span>
-            <span className="max-w-[42%] shrink-0 truncate text-xs text-muted-foreground">
-              {entry.license} · {formatLicenseBundles(entry.bundles)}
+            <span className="flex min-w-0 flex-1 flex-wrap items-baseline gap-x-2 gap-y-1 text-xs text-muted-foreground wrap-anywhere">
+              <span className="w-full text-sm font-medium text-foreground @lg/notices:w-auto">
+                {slash ? (
+                  <>
+                    {entry.name.slice(0, slash)}
+                    <wbr />
+                    {entry.name.slice(slash)}
+                  </>
+                ) : (
+                  entry.name
+                )}
+              </span>
+              {entry.version ? <code>{entry.version}</code> : null}
+              <span className="@lg/notices:ms-auto">
+                {entry.license} · {formatLicenseBundles(entry.bundles)}
+              </span>
             </span>
           </CollapsibleTrigger>
           {entry.sourceUrl ? (
             <Button
               aria-label={t("View project source for {name}", { name: entry.name })}
-              className="me-3 shrink-0 sm:me-4"
+              className="me-2 shrink-0 @lg/notices:me-4"
               render={<a href={entry.sourceUrl} rel="noreferrer noopener" target="_blank" />}
-              size="icon-micro"
+              size="icon-xs"
               title={t("Project source")}
               variant="ghost-muted"
             >
@@ -115,8 +124,8 @@ function LicenseNoticeRow({
         </div>
         <CollapsiblePanel>
           {open ? (
-            <div className="px-9 pt-1 pb-4 sm:px-10">
-              <pre className="max-w-[76ch] whitespace-pre-wrap break-words font-mono text-xs/5 text-foreground/80">
+            <div className="px-3 pt-1 pb-4 @lg/notices:px-10">
+              <pre className="max-w-[76ch] whitespace-pre-wrap wrap-anywhere font-mono text-xs/5 text-foreground/80">
                 {entry.noticeText}
               </pre>
             </div>
@@ -269,7 +278,7 @@ export function OpenSourceLicensesPanel() {
         }
       >
         {manifest ? (
-          <div className="text-base sm:text-sm">
+          <div className="@container/notices text-base sm:text-sm">
             {filteredEntries.length > 0 ? (
               filteredEntries.map((entry) => {
                 const entryKey = thirdPartyLicenseEntryKey(entry);

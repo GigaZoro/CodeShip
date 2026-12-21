@@ -22,6 +22,7 @@ import { attachSidebarTree } from "../../lib/sidebarTree";
 import { cn } from "../../lib/utils";
 import { useManualSteps } from "../../state/manualSteps";
 import { searchableSetting } from "../settings/settingsSearch";
+import { providerClients } from "../settings/providerDriverMeta";
 import { detectedStepText, useOpenDetectedStep } from "./detectedManualStep";
 import { SectionHeader } from "../SectionHeader";
 import { Button } from "../ui/button";
@@ -30,7 +31,7 @@ import { RefreshIcon } from "../ui/refresh-icon";
 import { Skeleton } from "../ui/skeleton";
 import { Tooltip, TooltipPopup, TooltipTrigger } from "../ui/tooltip";
 import { ManualStepCard } from "./ManualStepCard";
-import { t } from "~/i18n";
+import { t, tn } from "~/i18n";
 
 // The guided sign-in carries the provider and MCP sign-in flows, which most visits never open.
 const SignInAllDialog = lazy(() => import("./SignInAllDialog"));
@@ -127,35 +128,50 @@ type StartSignInWalk = (entries: ReadonlyArray<DetectedManualStepEntry>) => void
 
 /** A machine with several sign-ins to do gets one place to walk through all of them. */
 function SignInAllRow(props: {
+  readonly machine: string;
   readonly entries: ReadonlyArray<DetectedManualStepEntry>;
   readonly onStart: StartSignInWalk;
 }) {
-  const label = t("Sign in to all ({count})", { count: props.entries.length });
+  const providers = [...new Set(props.entries.map(({ step }) => step.driver))];
+  const providerCount = providers.length;
+  const listId = useId();
+  const label =
+    providerCount === props.entries.length
+      ? t("Sign in to all")
+      : t("Sign in to all ({count})", { count: props.entries.length });
   const start = () => props.onStart(props.entries);
   return (
     <li className="list-none">
       {/* Pointer users may click anywhere on the row; the button is its one keyboard stop. */}
       <div
         onClick={start}
-        className="flex min-h-8 cursor-pointer items-center gap-1.5 rounded-md px-2 py-1 select-none hover:bg-sidebar-row-hover"
+        className="flex min-h-8 cursor-pointer flex-wrap items-center gap-2 rounded-md px-2 py-1.5 select-none hover:bg-sidebar-row-hover"
       >
-        <span onClick={stopRowActivation}>
+        <span className="min-w-0 max-w-full" onClick={stopRowActivation}>
           <Button
-            size="xs"
+            size="sm-multiline"
+            className="max-w-full"
             variant="outline"
-            data-sidebar-row={`sign-in-all:${props.entries[0]?.environmentId ?? ""}:${props.entries[0]?.step.machine ?? ""}`}
+            aria-describedby={listId}
+            data-sidebar-row={`sign-in-all:${props.entries[0]?.environmentId ?? ""}:${props.machine}`}
             onClick={start}
           >
             <KeyRoundIcon aria-hidden />
-            {label}
+            <span className="flex min-w-0 flex-wrap items-baseline gap-x-2 text-start">
+              <span>{label}</span>
+              <span className="wrap-anywhere text-xs text-muted-foreground">
+                {tn(providerCount, "{count} provider", "{count} providers")} · {props.machine}
+              </span>
+            </span>
           </Button>
+        </span>
+        <span id={listId} className="min-w-0 wrap-anywhere text-xs text-muted-foreground">
+          {providers.map((driver) => providerClients.get(driver)?.label ?? driver).join(", ")}
         </span>
       </div>
     </li>
   );
 }
-
-const hasSeveralSignIns = (group: ManualStepGroup) => signInWalkEntries(group.detected).length >= 2;
 
 function ManualStepsSkeleton() {
   return (
@@ -223,6 +239,7 @@ function ManualStepsMachineSection(props: {
 }) {
   const { group } = props;
   const chatHost = manualStepChatHost(props, group.machine);
+  const signIns = signInWalkEntries(group.detected);
   const headingId = useId();
   const openDetected = useOpenDetectedStep();
   return (
@@ -234,9 +251,10 @@ function ManualStepsMachineSection(props: {
           aria-label={t("Sign-ins on {machine}", { machine: group.machine })}
           className="mb-3 flex flex-col gap-px rounded-2xl border border-border/70 bg-sidebar p-1.5 text-sidebar-foreground"
         >
-          {hasSeveralSignIns(group) ? (
+          {signIns.length >= 2 ? (
             <SignInAllRow
-              entries={signInWalkEntries(group.detected)}
+              machine={group.machine}
+              entries={signIns}
               onStart={props.onStartSignInWalk}
             />
           ) : null}

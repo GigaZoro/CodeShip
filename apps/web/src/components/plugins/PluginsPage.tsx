@@ -37,6 +37,8 @@ import { usePeerReads } from "../extensions/usePeerReads";
 import {
   MachinePicker,
   ProviderListSkeleton,
+  ProviderTargetAccounts,
+  ProviderTargetIcon,
   ProviderTargetToggle,
   useProviderTargets,
   type ProviderTarget,
@@ -141,30 +143,26 @@ function PluginRow(props: {
   const { plugin } = props;
   const version = plugin.version ? formatVersion(plugin.version) : null;
   return (
-    <li className="flex min-w-0 items-start gap-3 px-4 py-3">
-      <div className="flex min-w-0 flex-1 flex-col gap-1">
-        <div className="flex min-w-0 flex-wrap items-center gap-x-1.5 gap-y-1">
-          <span className="min-w-0 truncate font-medium text-sm">{pluginLabel(plugin)}</span>
-          {props.marketplaceLabel ? (
-            <Badge size="sm" variant="outline">
-              {props.marketplaceLabel}
-            </Badge>
-          ) : null}
-          {version ? <span className="text-muted-foreground text-xs">{version}</span> : null}
-          <PluginComparisonBadges comparison={props.comparison} />
+    <li className="grid min-w-0 grid-cols-[minmax(0,1fr)_auto] items-start gap-3 px-4 py-3">
+      <div className="flex min-w-0 flex-col gap-1 wrap-anywhere">
+        <span className="font-medium text-sm">{pluginLabel(plugin)}</span>
+        <div className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1 text-muted-foreground text-xs empty:hidden">
+          {props.marketplaceLabel ? <span>{props.marketplaceLabel}</span> : null}
+          {version ? <span className="font-mono">{version}</span> : null}
           {plugin.installCount ? (
-            <span className="text-muted-foreground text-xs tabular-nums">
+            <span className="tabular-nums">
               {tn(plugin.installCount, "{count} install", "{count} installs", {
                 count: formatInstallCount(plugin.installCount),
               })}
             </span>
           ) : null}
+          <PluginComparisonBadges comparison={props.comparison} />
         </div>
         {plugin.description ? (
           <p className="line-clamp-2 text-muted-foreground text-xs">{plugin.description}</p>
         ) : null}
       </div>
-      <div className="flex min-h-7 shrink-0 items-center gap-2">{props.actions}</div>
+      <div className="flex min-h-7 items-center justify-end gap-2">{props.actions}</div>
     </li>
   );
 }
@@ -523,6 +521,7 @@ function ProviderPluginsPanel(props: {
         variant="outline"
         disabled={!canManage || busy}
         aria-label={t("Install {plugin}", { plugin: pluginLabel(plugin) })}
+        aria-description={[marketplaceLabel(plugin), target.label].filter(Boolean).join(" · ")}
         onClick={() => void handleInstall(plugin)}
       >
         {busy ? <Spinner /> : null}
@@ -810,8 +809,28 @@ export function PluginsPanel(props: { readonly controlsSlot: HTMLElement | null 
             props.controlsSlot,
           )
         : null}
+      {machine.machine.disconnected ? null : (
+        <WorkspacePageContainer
+          width="wide"
+          className="shrink-0 flex-row flex-wrap items-center gap-2 border-b py-2"
+        >
+          {machine.targets.length === 1 ? (
+            <div className="flex min-w-0 items-center gap-2 font-medium text-sm">
+              <ProviderTargetIcon target={target} />
+              <span className="wrap-anywhere">{target.label}</span>
+            </div>
+          ) : (
+            <ProviderTargetToggle
+              targets={machine.targets}
+              target={target}
+              onSelect={selectTarget}
+            />
+          )}
+          <ProviderTargetAccounts target={target} />
+        </WorkspacePageContainer>
+      )}
       <ScrollArea className="min-h-0 flex-1">
-        <WorkspacePageContainer width="wide">
+        <WorkspacePageContainer width="wide" className="pt-4">
           {machine.machine.disconnected ? (
             <p className="rounded-lg border border-dashed px-4 py-6 text-center text-muted-foreground text-sm">
               {t("{label} is offline. Its plugins show up once it reconnects.", {
@@ -819,20 +838,13 @@ export function PluginsPanel(props: { readonly controlsSlot: HTMLElement | null 
               })}
             </p>
           ) : (
-            <>
-              <ProviderTargetToggle
-                targets={machine.targets}
-                target={target}
-                onSelect={selectTarget}
-              />
-              <ProviderPluginsPanel
-                key={target.key}
-                target={target}
-                peers={compare ? peerTargets(target, others) : []}
-                showIdentical={showIdentical}
-                onShowIdenticalChange={setShowIdentical}
-              />
-            </>
+            <ProviderPluginsPanel
+              key={target.key}
+              target={target}
+              peers={compare ? peerTargets(target, others) : []}
+              showIdentical={showIdentical}
+              onShowIdenticalChange={setShowIdentical}
+            />
           )}
         </WorkspacePageContainer>
       </ScrollArea>
