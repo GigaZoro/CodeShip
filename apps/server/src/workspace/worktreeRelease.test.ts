@@ -7,7 +7,7 @@ import * as NodeUtil from "node:util";
 import { expect, it } from "@effect/vitest";
 import { ProjectId, RunId, ThreadId } from "@t3tools/contracts/baseSchemas";
 import { linkDirectory } from "@t3tools/shared/testing/symlinks";
-import { isWindowsHost } from "@t3tools/shared/testing/hostPlatform";
+import { isDarwinHost, isLinuxHost, isWindowsHost } from "@t3tools/shared/testing/hostPlatform";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import { WindowsJobStartTimeout } from "@t3tools/shared/windowsJobSpawner";
 import * as Deferred from "effect/Deferred";
@@ -16,8 +16,11 @@ import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
+import * as Logger from "effect/Logger";
 import * as Path from "effect/Path";
 import * as SqlClient from "effect/sql/SqlClient";
+import * as TestClock from "effect/testing/TestClock";
+import * as Tracer from "effect/Tracer";
 import {
   sealSetupMarkers,
   sealSetupTrees,
@@ -32,14 +35,23 @@ import { workspacePathOverlaps } from "./workspaceLease.ts";
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
 import { WORKTREE_RELEASE_DIRECTORY } from "../config.ts";
 import { BackupLinks } from "./worktreeBackup.ts";
+import { isSetupCacheError, savedCacheDigest } from "./setupCacheBackup.ts";
 import {
   WorktreeOwnershipStore,
   layer as WorktreeOwnershipStoreLayer,
 } from "./WorktreeOwnershipStore.ts";
 import {
+  WorktreeBackupBatchTimeout,
+  WorktreeBackupCacheTimeout,
+  WorktreeBackupInventoryLimit,
+  WorktreeBackupInventoryTimeout,
   decodeReleaseRequest,
   failureText,
+  formatDarwinSymlinkLinkFailure,
+  formatDirectoryMetadataProbeFailure,
   listWorktreeBackups,
+  parseDarwinDirectoryListing,
+  parseLinuxPaxDirectoryArchive,
   queueWorktreeRelease,
   readWorktreeReleaseQueueHealth,
   recoverInterruptedWorktree,
@@ -411,17 +423,22 @@ const sealedCheckout = (
 const queueRelease = (
   fixture: { root: string; checkout: string },
   runId = "finished",
-  options?: { readonly alsoDurable?: readonly string[] },
+  options?: {
+    readonly alsoDurable?: readonly string[];
+    readonly saveIgnored?: boolean;
+    readonly stateDir?: string;
+  },
 ) =>
   Effect.gen(function* () {
     const path = yield* Path.Path;
     return yield* queueWorktreeRelease({
-      stateDir: path.join(fixture.root, "state"),
+      stateDir: options?.stateDir ?? path.join(fixture.root, "state"),
       threadId: "thread",
       runId,
       worktreePath: fixture.checkout,
       durableRef: "refs/heads/main",
       ...(options?.alsoDurable ? { alsoDurable: options.alsoDurable } : {}),
+      ...(options?.saveIgnored === undefined ? {} : { saveIgnored: options.saveIgnored }),
     });
   });
 
@@ -651,7 +668,19 @@ it("the ship skill confirms a queued release through release-queue, not a reques
   expect({
     namesQueueCheck: releaseStep.includes("`t3 thread release-queue --json`"),
     namesRequestDirectory: releaseStep.includes(WORKTREE_RELEASE_DIRECTORY),
-  }).toEqual({ namesQueueCheck: true, namesRequestDirectory: false });
+    handlesInventoryRefusal:
+      releaseStep.includes("Could not safely inspect all ignored files") &&
+      releaseStep.includes("publishes no release request") &&
+      !releaseStep.includes("`Could not safely inspect all ignored files` wrote nothing") &&
+      releaseStep.includes("Retained unpublished worktree backup") &&
+      releaseStep.includes("t3 thread backups") &&
+      releaseStep.includes("--no-save-ignored") &&
+      releaseStep.includes("after earlier symlinks were already linked requires `--save-ignored`"),
+  }).toEqual({
+    namesQueueCheck: true,
+    namesRequestDirectory: false,
+    handlesInventoryRefusal: true,
+  });
 });
 
 const withGitStderr = (stderr: string) =>
@@ -920,7 +949,9 @@ it.live("holds ignored files that changed after the release was queued", () =>
     yield* fs.makeDirectory(lateCache);
     const missingCopy = yield* releaseHold(request, project);
     expect(missingCopy).toMatch(ignoredHold);
-    expect(missingCopy).toContain(path.join(saved, "node_modules", ".vite"));
+    expect(missingCopy).toContain('"node_modules/.vite"');
+    expect(missingCopy).not.toContain(saved);
+    expect(missingCopy).not.toContain(checkout);
     yield* Effect.promise(() => NodeFSP.rmdir(lateCache));
     const lateChange = path.join(cache, "created-after-request.txt");
     yield* fs.writeFileString(lateChange, "new local data");
@@ -1952,3 +1983,1432 @@ it.live.skipIf(isWindowsHost || process.geteuid?.() === 0)(
       );
     }).pipe(Effect.provide(layerWorktreeReleaseTest), Effect.scoped),
 );
+
+it.live(
+  "save-ignored inventory refusal names nested repository path, check, and remedy without absolute paths",
+  () =>
+    Effect.gen(function* () {
+      const fixture = yield* sealedCheckout();
+      const { fs, path, checkout, root } = fixture;
+      const nestedRepo = path.join(checkout, ".t3", "provider-homes", "codex", ".tmp", "plugins");
+      yield* fs.makeDirectory(path.join(nestedRepo, ".git"), { recursive: true });
+      const failure = yield* Effect.flip(queueRelease(fixture, "finished", { saveIgnored: true }));
+      expect(failure._tag).toBe("WorktreeBackupError");
+      expect(failure.message).toMatch(/^Could not safely inspect all ignored files:/);
+      expect(failure.message).toContain(".t3/provider-homes/codex/.tmp/plugins");
+      expect(failure.message).toMatch(/nested repository/i);
+      expect(failure.message).toContain("--no-save-ignored");
+      expect(failure.message).not.toContain("Incomplete ignored file inventory");
+      expect(failure.message).not.toContain(checkout);
+      expect(failure.message).not.toContain(path.join(root, "state"));
+    }).pipe(Effect.provide(layerWorktreeReleaseTest), Effect.scoped),
+);
+
+it.live(
+  "save-ignored inventory refusal names specific reason when backup directory lies inside checkout",
+  () =>
+    Effect.gen(function* () {
+      const fixture = yield* sealedCheckout();
+      const { fs, path, checkout } = fixture;
+      const innerState = path.join(checkout, ".t3", "inner-state");
+      yield* fs.makeDirectory(innerState, { recursive: true });
+      const failure = yield* Effect.flip(
+        queueRelease(fixture, "finished", { saveIgnored: true, stateDir: innerState }),
+      );
+      expect(failure._tag).toBe("WorktreeBackupError");
+      expect(failure.message).toMatch(/^Could not safely inspect all ignored files:/);
+      expect(failure.message).toMatch(/backup directory.*inside the checkout/i);
+      expect(failure.message).not.toContain("Incomplete ignored file inventory");
+      expect(failure.message).not.toContain(checkout);
+    }).pipe(Effect.provide(layerWorktreeReleaseTest), Effect.scoped),
+);
+
+it.live.runIf(isLinuxHost)(
+  "save-ignored inventory refusal names the relative path and extra extended attribute on Linux without its value",
+  () =>
+    Effect.gen(function* () {
+      const fixture = yield* sealedCheckout();
+      const { fs, path, checkout } = fixture;
+      const target = path.join(checkout, "dist", "cache-dir");
+      yield* fs.makeDirectory(target, { recursive: true });
+      yield* Effect.promise(() =>
+        runFile("python3", [
+          "-c",
+          "import os, sys; os.setxattr(sys.argv[1], 'user.codeship_marker', b'secret-attr-payload')",
+          target,
+        ]),
+      );
+      const failure = yield* Effect.flip(queueRelease(fixture, "finished", { saveIgnored: true }));
+      expect(failure._tag).toBe("WorktreeBackupError");
+      expect(failure.message).toMatch(/^Could not safely inspect all ignored files:/);
+      expect(failure.message).toContain("dist/cache-dir");
+      expect(failure.message).toContain("user.codeship_marker");
+      expect(failure.message).toMatch(/extra extended attribute/i);
+      expect(failure.message).not.toContain("secret-attr-payload");
+      expect(failure.message).not.toContain(checkout);
+    }).pipe(Effect.provide(layerWorktreeReleaseTest), Effect.scoped),
+);
+
+it.live.runIf(isLinuxHost)(
+  "save-ignored inventory refuses literal backslash-escape directory names with extra xattrs even beside decoded siblings",
+  () =>
+    Effect.gen(function* () {
+      const fixture = yield* sealedCheckout();
+      const { fs, path, project, checkout } = fixture;
+      const decodedSibling = path.join(checkout, "dist", "usr");
+      const escapedName = path.join(checkout, "dist", "\\165sr");
+      yield* fs.makeDirectory(decodedSibling, { recursive: true });
+      yield* fs.makeDirectory(escapedName, { recursive: true });
+      yield* Effect.promise(() =>
+        runFile("python3", [
+          "-c",
+          "import os, sys; os.setxattr(sys.argv[1], 'user.codeship_escape', b'secret-escape-val')",
+          escapedName,
+        ]),
+      );
+      const failure = yield* Effect.flip(queueRelease(fixture, "finished", { saveIgnored: true }));
+      expect(failure._tag).toBe("WorktreeBackupError");
+      expect(failure.message).toMatch(/^Could not safely inspect all ignored files:/);
+      expect(failure.message).toContain('"dist/\\\\165sr"');
+      expect(failure.message).toContain("user.codeship_escape");
+      expect(failure.message).not.toContain("secret-escape-val");
+      expect(failure.message).not.toContain('"dist/usr"');
+      expect(failure.message).not.toContain(checkout);
+
+      // Once the literal-backslash directory's xattr is cleared, --save-ignored succeeds and passes releaseHold.
+      yield* Effect.promise(() =>
+        runFile("python3", [
+          "-c",
+          "import os, sys; os.removexattr(sys.argv[1], 'user.codeship_escape')",
+          escapedName,
+        ]),
+      );
+      const queued = yield* queueRelease(fixture, "finished", { saveIgnored: true });
+      expect(queued.savedFiles).toBeTruthy();
+      expect(yield* fs.exists(path.join(queued.savedFiles!, "dist", "\\165sr"))).toBe(true);
+      const request = yield* readQueuedRequest(checkout);
+      expect(yield* releaseHold(request, project)).toBeNull();
+    }).pipe(Effect.provide(layerWorktreeReleaseTest), Effect.scoped),
+);
+
+it.live.runIf(isDarwinHost)(
+  "save-ignored inventory refusal names the relative path and backup exclusion attribute on macOS",
+  () =>
+    Effect.gen(function* () {
+      const fixture = yield* sealedCheckout();
+      const { fs, path, checkout } = fixture;
+      const target = path.join(checkout, "dist", "cargo-target");
+      yield* fs.makeDirectory(target, { recursive: true });
+      yield* Effect.promise(() =>
+        runFile("/usr/bin/xattr", [
+          "-w",
+          "com.apple.metadata:com_apple_backup_excludeItem",
+          "com.apple.backupd",
+          target,
+        ]),
+      );
+      const failure = yield* Effect.flip(queueRelease(fixture, "finished", { saveIgnored: true }));
+      expect(failure._tag).toBe("WorktreeBackupError");
+      expect(failure.message).toMatch(/^Could not safely inspect all ignored files:/);
+      expect(failure.message).toContain("dist/cargo-target");
+      expect(failure.message).toContain("com.apple.metadata:com_apple_backup_excludeItem");
+      expect(failure.message).toMatch(/extra extended attribute/i);
+      expect(failure.message).toContain("--no-save-ignored");
+      expect(failure.message).not.toContain("com.apple.backupd");
+      expect(failure.message).not.toContain(checkout);
+    }).pipe(Effect.provide(layerWorktreeReleaseTest), Effect.scoped),
+);
+
+it.live(
+  "save-ignored inventory refusal attributes entry-limit overflow to the overflowing directory and leaves initial overflow unattributed",
+  () =>
+    Effect.gen(function* () {
+      const fixture = yield* sealedCheckout();
+      const { fs, path, checkout } = fixture;
+      const bigDir = path.join(checkout, "dist", "big");
+      const emptyDir = path.join(checkout, "dist", "empty");
+      yield* fs.makeDirectory(bigDir, { recursive: true });
+      yield* fs.makeDirectory(emptyDir, { recursive: true });
+      for (let i = 0; i < 6; i++) {
+        yield* fs.writeFileString(path.join(bigDir, `f${i}.txt`), "data");
+      }
+
+      // Limit below the initial top-level ignored entries stays unattributed rather than blaming an arbitrary root.
+      const seedFailure = yield* Effect.flip(
+        queueRelease(fixture, "finished", { saveIgnored: true }).pipe(
+          Effect.provideService(WorktreeBackupInventoryLimit, 2),
+        ),
+      );
+      expect(seedFailure._tag).toBe("WorktreeBackupError");
+      expect(seedFailure.message).toMatch(/^Could not safely inspect all ignored files:/);
+      expect(seedFailure.message).toContain("ignored file inventory exceeded the 2-entry limit.");
+      expect(seedFailure.message).not.toContain("while inspecting");
+      expect(seedFailure.message).not.toContain("Incomplete ignored file inventory");
+      expect(seedFailure.message).not.toContain(checkout);
+
+      // Limit exceeded while expanding dist/big must blame dist/big, never the empty sibling dist/empty.
+      const bigDirFailure = yield* Effect.flip(
+        queueRelease(fixture, "finished", { saveIgnored: true }).pipe(
+          Effect.provideService(WorktreeBackupInventoryLimit, 8),
+        ),
+      );
+      expect(bigDirFailure._tag).toBe("WorktreeBackupError");
+      expect(bigDirFailure.message).toMatch(/^Could not safely inspect all ignored files:/);
+      expect(bigDirFailure.message).toContain(
+        'ignored file inventory exceeded the 8-entry limit while inspecting "dist/big"',
+      );
+      expect(bigDirFailure.message).not.toContain("dist/empty");
+      expect(bigDirFailure.message).not.toContain(checkout);
+
+      // savedCacheDigest uses the same cumulative budget across multiple cache roots.
+      const cacheRoot = yield* fs.realPath(
+        yield* fs.makeTempDirectoryScoped({ prefix: "t3-cache-budget-" }),
+      );
+      const cacheBig = path.join(cacheRoot, "node_modules", ".cache");
+      const cacheEmpty = path.join(cacheRoot, "node_modules", ".vite");
+      const cacheThird = path.join(cacheRoot, "node_modules", ".turbo");
+      yield* fs.makeDirectory(cacheBig, { recursive: true });
+      yield* fs.makeDirectory(cacheEmpty, { recursive: true });
+      yield* fs.makeDirectory(cacheThird, { recursive: true });
+      for (let i = 0; i < 5; i++) {
+        yield* fs.writeFileString(path.join(cacheBig, `c${i}.txt`), "cached");
+      }
+
+      const seedCacheError = yield* Effect.promise(() =>
+        savedCacheDigest(
+          cacheRoot,
+          ["node_modules/.cache", "node_modules/.vite", "node_modules/.turbo"],
+          new AbortController().signal,
+          NodeFSP.lstat,
+          2,
+        ).then(
+          () => null,
+          (error: unknown) => error,
+        ),
+      );
+      expect(isSetupCacheError(seedCacheError)).toBe(true);
+      if (isSetupCacheError(seedCacheError)) {
+        expect(seedCacheError.detail).toBe("Saved cache exceeds entry limit");
+        expect(seedCacheError.relativePath).toBeUndefined();
+      }
+
+      const bigCacheError = yield* Effect.promise(() =>
+        savedCacheDigest(
+          cacheRoot,
+          ["node_modules/.cache", "node_modules/.vite"],
+          new AbortController().signal,
+          NodeFSP.lstat,
+          4,
+        ).then(
+          () => null,
+          (error: unknown) => error,
+        ),
+      );
+      expect(isSetupCacheError(bigCacheError)).toBe(true);
+      if (isSetupCacheError(bigCacheError)) {
+        expect(bigCacheError.detail).toBe("Saved cache exceeds entry limit");
+        expect(bigCacheError.relativePath).toBe("node_modules/.cache");
+      }
+    }).pipe(Effect.provide(layerWorktreeReleaseTest), Effect.scoped),
+);
+
+it.live.skipIf(isWindowsHost)(
+  "save-ignored inventory refusal names special file kind, path, and remedy",
+  () =>
+    Effect.gen(function* () {
+      const fixture = yield* sealedCheckout();
+      const { fs, path, checkout } = fixture;
+      const pipeDir = path.join(checkout, "dist", "ipc");
+      yield* fs.makeDirectory(pipeDir, { recursive: true });
+      const fifo = path.join(pipeDir, "sock.fifo");
+      yield* Effect.promise(() => runFile("mkfifo", [fifo]));
+      const failure = yield* Effect.flip(queueRelease(fixture, "finished", { saveIgnored: true }));
+      expect(failure._tag).toBe("WorktreeBackupError");
+      expect(failure.message).toMatch(/^Could not safely inspect all ignored files:/);
+      expect(failure.message).toContain("dist/ipc/sock.fifo");
+      expect(failure.message).toMatch(/special file \(FIFO\)/i);
+      expect(failure.message).not.toContain(checkout);
+    }).pipe(Effect.provide(layerWorktreeReleaseTest), Effect.scoped),
+);
+
+it.live.skipIf(isWindowsHost)(
+  "save-ignored inventory refusal names directory permissions mismatch and path",
+  () =>
+    Effect.gen(function* () {
+      const fixture = yield* sealedCheckout();
+      const { fs, path, checkout } = fixture;
+      const sticky = path.join(checkout, "dist", "sticky-dir");
+      yield* fs.makeDirectory(sticky, { recursive: true });
+      yield* fs.chmod(sticky, 0o1755);
+      yield* Effect.ensuring(
+        Effect.gen(function* () {
+          const failure = yield* Effect.flip(
+            queueRelease(fixture, "finished", { saveIgnored: true }),
+          );
+          expect(failure._tag).toBe("WorktreeBackupError");
+          expect(failure.message).toMatch(/^Could not safely inspect all ignored files:/);
+          expect(failure.message).toContain("dist/sticky-dir");
+          expect(failure.message).toMatch(/directory permissions 1755/i);
+          expect(failure.message).toContain("mode 0755 via chmod");
+          expect(failure.message).not.toContain('chmod 0755 "dist/sticky-dir"');
+          expect(failure.message).not.toContain(checkout);
+        }),
+        fs.chmod(sticky, 0o755).pipe(Effect.ignore),
+      );
+    }).pipe(Effect.provide(layerWorktreeReleaseTest), Effect.scoped),
+);
+
+it.live(
+  "annotates active trace spans with refusal check and relative path without file contents",
+  () =>
+    Effect.gen(function* () {
+      const fixture = yield* sealedCheckout();
+      const { fs, path, checkout } = fixture;
+      const nested = path.join(checkout, "dist", "subrepo");
+      yield* fs.makeDirectory(path.join(nested, ".git"), { recursive: true });
+      yield* fs.writeFileString(path.join(nested, "secret.txt"), "top-secret-file-body");
+      const spans: Tracer.NativeSpan[] = [];
+      const tracer = Tracer.make({
+        span: (options) => {
+          const span = new Tracer.NativeSpan(options);
+          spans.push(span);
+          return span;
+        },
+      });
+      const failure = yield* Effect.flip(
+        queueRelease(fixture, "finished", { saveIgnored: true }).pipe(
+          Effect.provideService(Tracer.Tracer, tracer),
+        ),
+      );
+      expect(failure._tag).toBe("WorktreeBackupError");
+      const inventorySpan = spans.find((span) => span.name === "WorktreeRelease.inspectIgnored");
+      expect(inventorySpan?.attributes.get("worktreeRelease.refusal.operation")).toBe("inventory");
+      expect(inventorySpan?.attributes.get("worktreeRelease.refusal.check")).toBe(
+        "nested-repository",
+      );
+      expect(inventorySpan?.attributes.get("worktreeRelease.refusal.path")).toBe('"dist/subrepo"');
+      for (const span of spans) {
+        for (const value of span.attributes.values()) {
+          expect(String(value)).not.toContain("top-secret-file-body");
+        }
+      }
+    }).pipe(Effect.provide(layerWorktreeReleaseTest), Effect.scoped),
+);
+
+it("parseDarwinDirectoryListing reports extra extended attributes, flags, ACLs, and provenance mismatches by path", () => {
+  const clean = [
+    "drwxr-xr-x@ 2 501 20 - 64 Dec 20 12:00 /wt/dist",
+    "\tcom.apple.provenance\t11",
+    "drwxr-xr-x@ 2 501 20 - 64 Dec 20 12:00 /saved/dist",
+    "\tcom.apple.provenance\t11",
+  ].join("\n");
+  expect(parseDarwinDirectoryListing(clean, ["dist"])).toEqual(["./dist"]);
+
+  const cargoTarget = [
+    "drwxr-xr-x@ 5 501 20 - 160 Dec 20 12:00 /wt/native/resource-monitor/target",
+    "\tcom.apple.fileprovider.ignore#P\t  1",
+    "\tcom.apple.metadata:com_apple_backup_excludeItem\t 61",
+    "\tcom.apple.provenance\t 11",
+    "drwxr-xr-x@ 2 501 20 - 64 Dec 20 12:00 /saved/native/resource-monitor/target",
+    "\tcom.apple.provenance\t 11",
+  ].join("\n");
+  expect(() =>
+    parseDarwinDirectoryListing(cargoTarget, ["native/resource-monitor/target"]),
+  ).toThrow(
+    /extra extended attributes com\.apple\.fileprovider\.ignore#P, com\.apple\.metadata:com_apple_backup_excludeItem on "native\/resource-monitor\/target"/,
+  );
+
+  const provenanceFirstExtra = [
+    "drwxr-xr-x@ 2 501 20 - 64 Dec 20 12:00 /wt/dist/a",
+    "\tcom.apple.provenance\t 11",
+    "\tcom.apple.metadata:com_apple_backup_excludeItem\t 61",
+    "drwxr-xr-x@ 2 501 20 - 64 Dec 20 12:00 /saved/dist/a",
+    "\tcom.apple.provenance\t 11",
+  ].join("\n");
+  expect(() => parseDarwinDirectoryListing(provenanceFirstExtra, ["dist/a"])).toThrow(
+    /extra extended attribute com\.apple\.metadata:com_apple_backup_excludeItem on "dist\/a"/,
+  );
+
+  const aclWithProvenance = [
+    "drwxr-xr-x@ 2 501 20 - 64 Dec 20 12:00 /wt/dist/acl-dir",
+    "\tcom.apple.provenance\t11",
+    " 0: group:everyone allow readattr",
+    "drwxr-xr-x@ 2 501 20 - 64 Dec 20 12:00 /saved/dist/acl-dir",
+    "\tcom.apple.provenance\t11",
+  ].join("\n");
+  expect(() => parseDarwinDirectoryListing(aclWithProvenance, ["dist/acl-dir"])).toThrow(
+    /directory ACL on "dist\/acl-dir"/,
+  );
+
+  const bsdFlags = [
+    "drwxr-xr-x  2 501 20 hidden 64 Dec 20 12:00 /wt/dist/hidden-dir",
+    "drwxr-xr-x  2 501 20 - 64 Dec 20 12:00 /saved/dist/hidden-dir",
+  ].join("\n");
+  expect(() => parseDarwinDirectoryListing(bsdFlags, ["dist/hidden-dir"])).toThrow(
+    /directory flags \(hidden\) on "dist\/hidden-dir"/,
+  );
+
+  const provenanceSizeDiff = [
+    "drwxr-xr-x@ 2 501 20 - 64 Dec 20 12:00 /wt/dist/prov-dir",
+    "\tcom.apple.provenance\t11",
+    "drwxr-xr-x@ 2 501 20 - 64 Dec 20 12:00 /saved/dist/prov-dir",
+    "\tcom.apple.provenance\t12",
+  ].join("\n");
+  expect(() => parseDarwinDirectoryListing(provenanceSizeDiff, ["dist/prov-dir"])).toThrow(
+    /saved directory provenance size differs at "dist\/prov-dir"/,
+  );
+});
+
+it("parseLinuxPaxDirectoryArchive names the offending path and metadata kind without attribute values", () => {
+  const dirHeader = () => {
+    const block = Buffer.alloc(512);
+    block[156] = 53;
+    return block;
+  };
+  const paxBlock = (records: readonly string[]) => {
+    const payload = Buffer.concat(
+      records.map((entry) => {
+        const body = `${entry}\n`;
+        let len = Buffer.byteLength(body) + 2;
+        while (Buffer.byteLength(`${len} ${body}`) !== len) {
+          len = Buffer.byteLength(`${len} ${body}`);
+        }
+        return Buffer.from(`${len} ${body}`, "utf8");
+      }),
+    );
+    const header = Buffer.alloc(512);
+    header[156] = 120;
+    header.write(payload.length.toString(8).padStart(11, "0"), 124, "ascii");
+    const padded = Buffer.alloc(Math.ceil(payload.length / 512) * 512);
+    payload.copy(padded);
+    return Buffer.concat([header, padded]);
+  };
+  const eof = Buffer.alloc(1024);
+
+  const clean = Buffer.concat([dirHeader(), dirHeader(), eof]);
+  expect(() => parseLinuxPaxDirectoryArchive(clean, ["dist/a", "dist/b"])).not.toThrow();
+
+  const xattrTar = Buffer.concat([
+    dirHeader(),
+    paxBlock(["SCHILY.xattr.user.custom_tag=secret-value-never-printed"]),
+    dirHeader(),
+    eof,
+  ]);
+  expect(() => parseLinuxPaxDirectoryArchive(xattrTar, ["dist/ok", "dist/tagged"])).toThrow(
+    /extra extended attribute user\.custom_tag on "dist\/tagged"/,
+  );
+  try {
+    parseLinuxPaxDirectoryArchive(xattrTar, ["dist/ok", "dist/tagged"]);
+  } catch (error) {
+    expect(String(error)).not.toContain("secret-value-never-printed");
+  }
+
+  const aclTar = Buffer.concat([paxBlock(["SCHILY.acl.access=user::rwx"]), dirHeader(), eof]);
+  expect(() => parseLinuxPaxDirectoryArchive(aclTar, ["dist/acl"])).toThrow(
+    /POSIX ACL on "dist\/acl"/,
+  );
+
+  const selinuxTar = Buffer.concat([
+    paxBlock(["RHT.security.selinux=unconfined_u:object_r:user_home_t:s0"]),
+    dirHeader(),
+    eof,
+  ]);
+  expect(() => parseLinuxPaxDirectoryArchive(selinuxTar, ["dist/selinux"])).toThrow(
+    /SELinux label on "dist\/selinux"/,
+  );
+});
+
+it("formatDarwinSymlinkLinkFailure pinpoints the failing symlink and strips checkout and backup paths", () => {
+  const cwd = "/Users/dev/.t3/worktrees/app/wt-1";
+  const saved = "/Users/dev/.t3/userdata/worktree-releases/saved-abc";
+  const parent = `${saved}/node_modules/electron/dist/Electron.app/Contents/Frameworks/Squirrel.framework`;
+  const sourceA = `${cwd}/node_modules/electron/dist/Electron.app/Contents/Frameworks/Squirrel.framework/Resources`;
+  const sourceB = `${cwd}/node_modules/electron/dist/Electron.app/Contents/Frameworks/Squirrel.framework/Squirrel`;
+  const issue = formatDarwinSymlinkLinkFailure({
+    cwd,
+    saved,
+    parent,
+    sources: [sourceA, sourceB],
+    error: Object.assign(new Error("Command failed: /bin/ln -P"), {
+      stderr: `ln: ${parent}/Squirrel: Operation not permitted\n`,
+    }),
+  });
+  expect(issue.check).toBe("symlink-hard-link");
+  expect(issue.relativePath).toBe(
+    "node_modules/electron/dist/Electron.app/Contents/Frameworks/Squirrel.framework/Squirrel",
+  );
+  expect(issue.detail).toBe(
+    'could not hard-link symlink at "node_modules/electron/dist/Electron.app/Contents/Frameworks/Squirrel.framework/Squirrel" (Operation not permitted)',
+  );
+  expect(issue.detail).not.toContain(cwd);
+  expect(issue.detail).not.toContain(saved);
+  expect(issue.remedy).toContain("--no-save-ignored");
+
+  const fallbackIssue = formatDarwinSymlinkLinkFailure({
+    cwd,
+    saved,
+    parent,
+    sources: [sourceA, sourceB],
+    missingTargets: [sourceB],
+    error: Object.assign(new Error("EPERM: operation not permitted"), { code: "EPERM" }),
+  });
+  expect(fallbackIssue.relativePath).toBe(
+    "node_modules/electron/dist/Electron.app/Contents/Frameworks/Squirrel.framework/Squirrel",
+  );
+  expect(fallbackIssue.detail).toContain("EPERM: operation not permitted");
+
+  const bareExitIssue = formatDarwinSymlinkLinkFailure({
+    cwd,
+    saved,
+    parent,
+    sources: [sourceB],
+    error: Object.assign(new Error(`Command failed: /bin/ln -P ${sourceB} ${parent}`), {
+      code: 1,
+      cmd: `/bin/ln -P ${sourceB} ${parent}`,
+      stderr: "",
+    }),
+  });
+  expect(bareExitIssue.detail).toBe(
+    'could not hard-link symlink at "node_modules/electron/dist/Electron.app/Contents/Frameworks/Squirrel.framework/Squirrel" (exited with code 1)',
+  );
+  expect(bareExitIssue.detail).not.toContain("/bin/ln");
+  expect(bareExitIssue.detail).not.toContain(cwd);
+  expect(bareExitIssue.detail).not.toContain(saved);
+
+  const backslashSource = `${cwd}/dist/a\\b`;
+  const backslashIssue = formatDarwinSymlinkLinkFailure({
+    cwd,
+    saved,
+    parent: `${saved}/dist`,
+    sources: [backslashSource],
+    error: Object.assign(new Error("Command failed"), {
+      stderr: `ln: ${saved}/dist/a\\b: Operation not permitted\n`,
+    }),
+    allowOrdinaryRetry: false,
+  });
+  expect(backslashIssue.relativePath).toBe("dist/a\\b");
+  expect(backslashIssue.detail).toBe(
+    'could not hard-link symlink at "dist/a\\\\b" (Operation not permitted)',
+  );
+  expect(backslashIssue.detail).not.toContain("dist/a/b");
+  expect(backslashIssue.remedy).not.toContain("--no-save-ignored");
+});
+
+it("formatDirectoryMetadataProbeFailure maps locale-escaped GNU tar paths without leaking checkout roots", () => {
+  const cwd = "/home/example/Проект";
+  const saved = "/home/example/.t3/userdata/worktree-releases/saved-1";
+  const source = `${cwd}/dist`;
+  const target = `${saved}/dist`;
+  const rawStderr =
+    "/bin/tar: ./home/example/\\320\\237\\321\\200\\320\\276\\320\\265\\320\\272\\321\\202/dist: Cannot stat: No such file or directory";
+  const issue = formatDirectoryMetadataProbeFailure({
+    probe: "directory metadata inspection",
+    pairs: [
+      { source: `${cwd}/other`, target: `${saved}/other` },
+      { source, target },
+    ],
+    relativePaths: ["other", "dist"],
+    cause: Object.assign(new Error(`Command failed: /bin/tar -C / .${source}`), {
+      code: 2,
+      cmd: `/bin/tar -C / .${source}`,
+      stderr: rawStderr,
+    }),
+  });
+  expect(issue.relativePath).toBe("dist");
+  expect(issue.detail).toBe(
+    'directory metadata inspection for "dist" failed (No such file or directory)',
+  );
+  expect(issue.detail).not.toContain("/home/example");
+  expect(issue.detail).not.toContain("\\320");
+  expect(issue.detail).not.toContain("/bin/tar");
+  expect(issue.cause).toBeDefined();
+
+  // Control characters, prefix siblings, and filenames containing POSIX error phrases must not misattribute.
+  const tabIssue = formatDirectoryMetadataProbeFailure({
+    probe: "directory metadata inspection",
+    pairs: [
+      { source: "/wt/dist", target: "/saved/dist" },
+      { source: "/wt/dist\tb", target: "/saved/dist\tb" },
+    ],
+    relativePaths: ["dist", "dist\tb"],
+    cause: Object.assign(new Error("Command failed: /bin/tar"), {
+      code: 2,
+      stderr: "/bin/tar: ./wt/dist\\tb: Cannot stat: No such file or directory",
+    }),
+  });
+  expect(tabIssue.relativePath).toBe("dist\tb");
+  expect(tabIssue.detail).toBe(
+    'directory metadata inspection for "dist\\tb" failed (No such file or directory)',
+  );
+  expect(tabIssue.remedy).not.toContain('"dist"');
+
+  const errorNamedIssue = formatDirectoryMetadataProbeFailure({
+    probe: "directory metadata inspection",
+    pairs: [{ source: "/wt/permission denied", target: "/saved/permission denied" }],
+    relativePaths: ["permission denied"],
+    cause: Object.assign(new Error("Command failed: /bin/tar"), {
+      code: 2,
+      stderr: "/bin/tar: ./wt/permission denied: Cannot stat: No such file or directory",
+    }),
+  });
+  expect(errorNamedIssue.relativePath).toBe("permission denied");
+  expect(errorNamedIssue.detail).toBe(
+    'directory metadata inspection for "permission denied" failed (No such file or directory)',
+  );
+
+  const darwinNamedIssue = formatDarwinSymlinkLinkFailure({
+    cwd: "/wt",
+    saved: "/saved",
+    parent: "/saved",
+    sources: ["/wt/permission denied"],
+    error: Object.assign(new Error("Command failed"), {
+      stderr: "ln: /saved/permission denied: Operation not permitted\n",
+    }),
+  });
+  expect(darwinNamedIssue.relativePath).toBe("permission denied");
+  expect(darwinNamedIssue.detail).toBe(
+    'could not hard-link symlink at "permission denied" (Operation not permitted)',
+  );
+
+  // Diagnostic-shaped siblings and escaped-vs-literal sibling pairs must never misattribute.
+  const cannotStatSibling = formatDirectoryMetadataProbeFailure({
+    probe: "directory metadata inspection",
+    pairs: [
+      { source: "/wt/dist", target: "/saved/dist" },
+      { source: "/wt/dist: Cannot stat", target: "/saved/dist: Cannot stat" },
+    ],
+    relativePaths: ["dist", "dist: Cannot stat"],
+    cause: Object.assign(new Error("Command failed: /bin/tar"), {
+      code: 2,
+      stderr: "/bin/tar: ./wt/dist: Cannot stat: No such file or directory",
+    }),
+  });
+  expect(cannotStatSibling.relativePath).toBe("dist");
+  expect(cannotStatSibling.detail).toBe(
+    'directory metadata inspection for "dist" failed (No such file or directory)',
+  );
+  expect(cannotStatSibling.remedy).not.toContain("Cannot stat");
+
+  const literalColonSibling = formatDirectoryMetadataProbeFailure({
+    probe: "directory metadata inspection",
+    pairs: [
+      { source: "/wt/dist", target: "/saved/dist" },
+      { source: "/wt/dist: Permission denied", target: "/saved/dist: Permission denied" },
+    ],
+    relativePaths: ["dist", "dist: Permission denied"],
+    cause: Object.assign(new Error("Command failed: /bin/tar"), {
+      code: 2,
+      stderr: "/bin/tar: ./wt/dist\\: Permission denied: Cannot stat: No such file or directory",
+    }),
+  });
+  expect(literalColonSibling.relativePath).toBe("dist: Permission denied");
+  expect(literalColonSibling.detail).toBe(
+    'directory metadata inspection for "dist: Permission denied" failed (No such file or directory)',
+  );
+
+  const tabVsLiteralBackslash = formatDirectoryMetadataProbeFailure({
+    probe: "directory metadata inspection",
+    pairs: [
+      { source: "/wt/dist\tb", target: "/saved/dist\tb" },
+      { source: "/wt/dist\\tb", target: "/saved/dist\\tb" },
+    ],
+    relativePaths: ["dist\tb", "dist\\tb"],
+    cause: Object.assign(new Error("Command failed: /bin/tar"), {
+      code: 2,
+      stderr: "/bin/tar: ./wt/dist\\tb: Cannot stat: No such file or directory",
+    }),
+  });
+  expect(tabVsLiteralBackslash.relativePath).toBe("dist\tb");
+  expect(tabVsLiteralBackslash.detail).toBe(
+    'directory metadata inspection for "dist\\tb" failed (No such file or directory)',
+  );
+
+  const literalBackslashVsTab = formatDirectoryMetadataProbeFailure({
+    probe: "directory metadata inspection",
+    pairs: [
+      { source: "/wt/dist\tb", target: "/saved/dist\tb" },
+      { source: "/wt/dist\\tb", target: "/saved/dist\\tb" },
+    ],
+    relativePaths: ["dist\tb", "dist\\tb"],
+    cause: Object.assign(new Error("Command failed: /bin/tar"), {
+      code: 2,
+      stderr: "/bin/tar: ./wt/dist\\\\tb: Cannot stat: No such file or directory",
+    }),
+  });
+  expect(literalBackslashVsTab.relativePath).toBe("dist\\tb");
+  expect(literalBackslashVsTab.detail).toBe(
+    'directory metadata inspection for "dist\\\\tb" failed (No such file or directory)',
+  );
+
+  const darwinDiagnosticSibling = formatDarwinSymlinkLinkFailure({
+    cwd: "/wt",
+    saved: "/saved",
+    parent: "/saved",
+    sources: ["/wt/app", "/wt/app: Operation not permitted"],
+    missingTargets: ["/wt/app"],
+    error: Object.assign(new Error("Command failed"), {
+      stderr: "ln: /saved/app: Operation not permitted\n",
+    }),
+  });
+  expect(darwinDiagnosticSibling.relativePath).toBe("app");
+  expect(darwinDiagnosticSibling.detail).toBe(
+    'could not hard-link symlink at "app" (Operation not permitted)',
+  );
+  expect(darwinDiagnosticSibling.remedy).not.toContain("app: Operation not permitted");
+
+  // Even without missingTargets, an unquoted trailing sibling name must not consume the diagnostic suffix.
+  const darwinDiagnosticSiblingNoMissing = formatDarwinSymlinkLinkFailure({
+    cwd: "/wt",
+    saved: "/saved",
+    parent: "/saved",
+    sources: ["/wt/app", "/wt/app: Operation not permitted"],
+    error: Object.assign(new Error("Command failed"), {
+      stderr: "ln: /saved/app: Operation not permitted\n",
+    }),
+  });
+  expect(darwinDiagnosticSiblingNoMissing.relativePath).toBe("app");
+  expect(darwinDiagnosticSiblingNoMissing.detail).toBe(
+    'could not hard-link symlink at "app" (Operation not permitted)',
+  );
+
+  // Ambiguous provenance read with multiple recognized matches stays unattributed rather than blaming a sibling.
+  const ambiguousProvenance = formatDirectoryMetadataProbeFailure({
+    probe: "directory provenance read",
+    pairs: [
+      { source: "/wt/dist", target: "/saved/dist" },
+      { source: "/wt/dist: No such xattr", target: "/saved/dist: No such xattr" },
+    ],
+    relativePaths: ["dist", "dist: No such xattr"],
+    rawStderr: "xattr: ./dist: No such xattr: Permission denied",
+  });
+  expect(ambiguousProvenance.relativePath).toBeUndefined();
+  expect(ambiguousProvenance.detail).toBe("directory provenance read failed (Permission denied)");
+  expect(ambiguousProvenance.remedy).not.toContain('"dist');
+
+  // Diagnostic-shaped siblings with unrecognized terminal errnos must resolve path boundaries without reason-biased misattribution.
+  const lsUnrecognized = formatDirectoryMetadataProbeFailure({
+    probe: "directory listing",
+    pairs: [
+      { source: "/wt/app", target: "/saved/app" },
+      { source: "/wt/app: Permission denied", target: "/saved/app: Permission denied" },
+    ],
+    relativePaths: ["app", "app: Permission denied"],
+    cause: Object.assign(new Error("Command failed: /bin/ls"), {
+      code: 1,
+      cmd: "/bin/ls -ldfnObe@ /wt/app",
+      stderr: "ls: /wt/app: Permission denied: Operation timed out\n",
+    }),
+  });
+  expect(lsUnrecognized.relativePath).toBe("app: Permission denied");
+  expect(lsUnrecognized.detail).toBe(
+    'directory listing for "app: Permission denied" failed (exited with code 1)',
+  );
+  expect(lsUnrecognized.remedy).not.toContain('"app"');
+
+  for (const missingTargets of [["/wt/app", "/wt/app: Permission denied"], undefined] as const) {
+    const lnUnrecognized = formatDarwinSymlinkLinkFailure({
+      cwd: "/wt",
+      saved: "/saved",
+      parent: "/saved",
+      sources: ["/wt/app", "/wt/app: Permission denied"],
+      ...(missingTargets === undefined ? {} : { missingTargets }),
+      error: Object.assign(new Error("Command failed: /bin/ln"), {
+        code: 1,
+        cmd: "/bin/ln -P /wt/app /saved",
+        stderr: "ln: /saved/app: Permission denied: Disk quota exceeded\n",
+      }),
+    });
+    expect(lnUnrecognized.relativePath).toBe("app: Permission denied");
+    expect(lnUnrecognized.detail).toBe(
+      'could not hard-link symlink at "app: Permission denied" (exited with code 1)',
+    );
+    expect(lnUnrecognized.remedy).not.toContain('"app"');
+  }
+
+  const xattrUnrecognized = formatDirectoryMetadataProbeFailure({
+    probe: "directory provenance read",
+    pairs: [
+      { source: "/wt/app", target: "/saved/app" },
+      { source: "/wt/app: Permission denied", target: "/saved/app: Permission denied" },
+    ],
+    relativePaths: ["app", "app: Permission denied"],
+    cause: Object.assign(new Error("Command failed: /usr/bin/xattr"), {
+      code: 1,
+      cmd: "/usr/bin/xattr -px com.apple.provenance ./app",
+      stderr: "xattr: ./app: Permission denied: Operation timed out\n",
+    }),
+  });
+  expect(xattrUnrecognized.relativePath).toBeUndefined();
+  expect(xattrUnrecognized.detail).toBe("directory provenance read failed (exited with code 1)");
+  expect(xattrUnrecognized.remedy).not.toContain('"app');
+
+  // Reverse check: when `app` itself fails with `Permission denied`, the sibling `app: Permission denied` must not steal attribution.
+  const lsActualApp = formatDirectoryMetadataProbeFailure({
+    probe: "directory listing",
+    pairs: [
+      { source: "/wt/app", target: "/saved/app" },
+      { source: "/wt/app: Permission denied", target: "/saved/app: Permission denied" },
+    ],
+    relativePaths: ["app", "app: Permission denied"],
+    rawStderr: "ls: /wt/app: Permission denied",
+  });
+  expect(lsActualApp.relativePath).toBe("app");
+  expect(lsActualApp.detail).toBe('directory listing for "app" failed (Permission denied)');
+});
+
+it.live.runIf(isLinuxHost)(
+  "formatDirectoryMetadataProbeFailure redacts real LC_ALL=C GNU tar errors for non-ASCII roots, control chars, and error-phrase names",
+  () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const root = yield* fs.realPath(
+        yield* fs.makeTempDirectoryScoped({ prefix: "t3-tar-locale-" }),
+      );
+      const cwd = path.join(root, "Проект");
+      yield* fs.makeDirectory(cwd);
+      const runTarProbe = (targetPath: string) =>
+        Effect.promise(async () => {
+          try {
+            await runFile(
+              "/bin/tar",
+              [
+                "--create",
+                "--file=-",
+                "--format=pax",
+                "--no-recursion",
+                "--no-unquote",
+                "-C",
+                "/",
+                "." + targetPath,
+              ],
+              { encoding: "buffer", env: { ...process.env, LC_ALL: "C", TAR_OPTIONS: "" } },
+            );
+            return null;
+          } catch (error) {
+            return error;
+          }
+        });
+
+      const missingDir = path.join(cwd, "dist");
+      const tarError = yield* runTarProbe(missingDir);
+      expect(tarError).not.toBeNull();
+      const issue = formatDirectoryMetadataProbeFailure({
+        probe: "directory metadata inspection",
+        pairs: [{ source: missingDir, target: path.join(root, "saved", "dist") }],
+        relativePaths: ["dist"],
+        cause: tarError,
+      });
+      expect(issue.relativePath).toBe("dist");
+      expect(issue.detail).toBe(
+        'directory metadata inspection for "dist" failed (No such file or directory)',
+      );
+      expect(issue.detail).not.toContain(root);
+      expect(issue.detail).not.toContain("\\320");
+      expect(issue.detail).not.toContain("/bin/tar");
+      expect(issue.cause).toBe(tarError);
+
+      for (const controlName of ["dist\tb", "dist\nb"] as const) {
+        const missingControl = path.join(cwd, controlName);
+        const controlError = yield* runTarProbe(missingControl);
+        expect(controlError).not.toBeNull();
+        const controlIssue = formatDirectoryMetadataProbeFailure({
+          probe: "directory metadata inspection",
+          pairs: [
+            { source: missingDir, target: path.join(root, "saved", "dist") },
+            { source: missingControl, target: path.join(root, "saved", controlName) },
+          ],
+          relativePaths: ["dist", controlName],
+          cause: controlError,
+        });
+        expect(controlIssue.relativePath).toBe(controlName);
+        expect(controlIssue.detail).toContain(JSON.stringify(controlName));
+        expect(controlIssue.detail).toContain("No such file or directory");
+        expect(controlIssue.remedy).not.toContain('"dist"');
+      }
+
+      const missingPhraseDir = path.join(cwd, "permission denied");
+      const phraseError = yield* runTarProbe(missingPhraseDir);
+      expect(phraseError).not.toBeNull();
+      const phraseIssue = formatDirectoryMetadataProbeFailure({
+        probe: "directory metadata inspection",
+        pairs: [
+          { source: missingPhraseDir, target: path.join(root, "saved", "permission denied") },
+        ],
+        relativePaths: ["permission denied"],
+        cause: phraseError,
+      });
+      expect(phraseIssue.relativePath).toBe("permission denied");
+      expect(phraseIssue.detail).toBe(
+        'directory metadata inspection for "permission denied" failed (No such file or directory)',
+      );
+
+      // Real GNU tar with --no-unquote disambiguates sibling `dist` vs `dist: Cannot stat`,
+      // `dist<TAB>b` vs literal `dist\\tb`, and literal `dist: Permission denied`.
+      const distVsCannotStatError = yield* runTarProbe(path.join(cwd, "dist"));
+      expect(distVsCannotStatError).not.toBeNull();
+      const distVsCannotStat = formatDirectoryMetadataProbeFailure({
+        probe: "directory metadata inspection",
+        pairs: [
+          { source: path.join(cwd, "dist"), target: path.join(root, "saved", "dist") },
+          {
+            source: path.join(cwd, "dist: Cannot stat"),
+            target: path.join(root, "saved", "dist: Cannot stat"),
+          },
+        ],
+        relativePaths: ["dist", "dist: Cannot stat"],
+        cause: distVsCannotStatError,
+      });
+      expect(distVsCannotStat.relativePath).toBe("dist");
+      expect(distVsCannotStat.detail).toBe(
+        'directory metadata inspection for "dist" failed (No such file or directory)',
+      );
+
+      const tabError = yield* runTarProbe(path.join(cwd, "dist\tb"));
+      expect(tabError).not.toBeNull();
+      const tabVsLit = formatDirectoryMetadataProbeFailure({
+        probe: "directory metadata inspection",
+        pairs: [
+          { source: path.join(cwd, "dist\tb"), target: path.join(root, "saved", "dist\tb") },
+          { source: path.join(cwd, "dist\\tb"), target: path.join(root, "saved", "dist\\tb") },
+        ],
+        relativePaths: ["dist\tb", "dist\\tb"],
+        cause: tabError,
+      });
+      expect(tabVsLit.relativePath).toBe("dist\tb");
+
+      const literalBackslashError = yield* runTarProbe(path.join(cwd, "dist\\tb"));
+      expect(literalBackslashError).not.toBeNull();
+      const litVsTab = formatDirectoryMetadataProbeFailure({
+        probe: "directory metadata inspection",
+        pairs: [
+          { source: path.join(cwd, "dist\tb"), target: path.join(root, "saved", "dist\tb") },
+          { source: path.join(cwd, "dist\\tb"), target: path.join(root, "saved", "dist\\tb") },
+        ],
+        relativePaths: ["dist\tb", "dist\\tb"],
+        cause: literalBackslashError,
+      });
+      expect(litVsTab.relativePath).toBe("dist\\tb");
+
+      const colonError = yield* runTarProbe(path.join(cwd, "dist: Permission denied"));
+      expect(colonError).not.toBeNull();
+      const colonIssue = formatDirectoryMetadataProbeFailure({
+        probe: "directory metadata inspection",
+        pairs: [
+          { source: path.join(cwd, "dist"), target: path.join(root, "saved", "dist") },
+          {
+            source: path.join(cwd, "dist: Permission denied"),
+            target: path.join(root, "saved", "dist: Permission denied"),
+          },
+        ],
+        relativePaths: ["dist", "dist: Permission denied"],
+        cause: colonError,
+      });
+      expect(colonIssue.relativePath).toBe("dist: Permission denied");
+      expect(colonIssue.detail).toBe(
+        'directory metadata inspection for "dist: Permission denied" failed (No such file or directory)',
+      );
+    }).pipe(Effect.provide(layerWorktreeReleaseTest), Effect.scoped),
+);
+
+it.live.skipIf(isWindowsHost)(
+  "preserves literal POSIX backslashes through hard-link and forced independent-copy receipts and symlink aliases across batches",
+  () =>
+    Effect.gen(function* () {
+      const fixture = yield* sealedCheckout();
+      const { fs, path, project, checkout } = fixture;
+      const dist = path.join(checkout, "dist");
+      const dirA = path.join(dist, "dir-a");
+      const dirB = path.join(dist, "dir-b");
+      yield* fs.makeDirectory(dirA, { recursive: true });
+      yield* fs.makeDirectory(dirB, { recursive: true });
+      const literalFile = path.join(dist, "a\\b.txt");
+      yield* fs.writeFileString(literalFile, "literal backslash contents");
+      const literalLink = path.join(dist, "link\\name");
+      yield* fs.symlink("a\\b.txt", literalLink);
+
+      // 65 hard-linked aliases of one symlink across two directories span the 64-entry batch boundary.
+      const firstAlias = path.join(dirA, "alias-0");
+      yield* fs.symlink("../a\\b.txt", firstAlias);
+      for (let index = 1; index <= 63; index++) {
+        yield* fs.link(firstAlias, path.join(dirA, `alias-${index}`));
+      }
+      yield* fs.link(firstAlias, path.join(dirB, "alias-64"));
+
+      const queued = yield* queueRelease(fixture, "finished", { saveIgnored: true });
+      expect(queued.savedFiles).toBeTruthy();
+      expect(yield* fs.readFileString(path.join(queued.savedFiles!, "dist", "a\\b.txt"))).toBe(
+        "literal backslash contents",
+      );
+      expect(yield* fs.exists(path.join(queued.savedFiles!, "dist", "link\\name"))).toBe(true);
+      expect(yield* fs.exists(path.join(queued.savedFiles!, "dist", "dir-b", "alias-64"))).toBe(
+        true,
+      );
+      const request = yield* readQueuedRequest(checkout);
+      expect(yield* releaseHold(request, project)).toBeNull();
+
+      // Forcing independent copies must also serialize and verify literal POSIX backslashes in SavedCopy.names.
+      const store = yield* WorktreeOwnershipStore;
+      yield* store.withdrawRelease({ worktreePath: checkout });
+      const copied = yield* queueRelease(fixture, "finished-copy", { saveIgnored: true }).pipe(
+        Effect.provideService(BackupLinks, {
+          limit: async () => 1n,
+          link: NodeFSP.link,
+        }),
+      );
+      expect(copied.independentCopies).toBeGreaterThan(0);
+      const copiedRequest = yield* readQueuedRequest(checkout);
+      expect(
+        copiedRequest.savedCopiesV1?.some((copy) => copy.names.includes("dist/a\\b.txt")),
+      ).toBe(true);
+      expect(yield* releaseHold(copiedRequest, project)).toBeNull();
+    }).pipe(Effect.provide(layerWorktreeReleaseTest), Effect.scoped),
+);
+
+it.effect.skipIf(isWindowsHost)(
+  "aborts delayed symlink re-inspection on batch and inventory timeouts before mutating setup-proof symlinks",
+  () =>
+    Effect.gen(function* () {
+      for (const deadlineKind of ["batch", "inventory"] as const) {
+        const fixture = yield* sealedCheckout();
+        const { path, project, checkout } = fixture;
+        const envLink = path.join(checkout, ".env");
+        const originalCtimeNs = (yield* Effect.promise(() =>
+          NodeFSP.lstat(envLink, { bigint: true }),
+        )).ctimeNs;
+        const entered = Promise.withResolvers<void>();
+        const releaseLstat = Promise.withResolvers<void>();
+        let envReinspectCalls = 0;
+        const linkedSources: string[] = [];
+
+        const fiber = yield* Effect.forkChild(
+          Effect.flip(
+            queueRelease(fixture, "finished", { saveIgnored: true }).pipe(
+              Effect.provideService(BackupLinks, {
+                limit: async () => 10n,
+                link: (async (from, to) => {
+                  linkedSources.push(String(from));
+                  return NodeFSP.link(from, to);
+                }) as typeof NodeFSP.link,
+                lstat: (async (target, options) => {
+                  if (String(target) === envLink) {
+                    envReinspectCalls++;
+                    entered.resolve();
+                    await releaseLstat.promise;
+                  }
+                  return NodeFSP.lstat(target, options as never);
+                }) as typeof NodeFSP.lstat,
+              }),
+              Effect.provideService(
+                WorktreeBackupBatchTimeout,
+                deadlineKind === "batch" ? "10 seconds" : Duration.infinity,
+              ),
+              Effect.provideService(
+                WorktreeBackupInventoryTimeout,
+                deadlineKind === "inventory" ? "10 seconds" : Duration.infinity,
+              ),
+            ),
+          ),
+        );
+        yield* Effect.promise(() => entered.promise);
+        yield* TestClock.adjust("11 seconds");
+        releaseLstat.resolve();
+        const failure = yield* Fiber.join(fiber);
+        expect(failure._tag).toBe("WorktreeBackupError");
+        expect(failure.message).toMatch(/timed out/);
+        expect(envReinspectCalls).toBe(1);
+        expect(linkedSources.includes(envLink)).toBe(false);
+        expect(
+          (yield* Effect.promise(() => NodeFSP.lstat(envLink, { bigint: true }))).ctimeNs,
+        ).toBe(originalCtimeNs);
+
+        yield* queueRelease(fixture, "finished", { saveIgnored: false });
+        const request = yield* readQueuedRequest(checkout);
+        expect(yield* releaseHold(request, project)).toBeNull();
+      }
+    }).pipe(Effect.provide(layerWorktreeReleaseTest), Effect.scoped),
+);
+
+it.live(
+  "attributes multi-root setup cache failures to the failing cache root across capture and recovery",
+  () =>
+    Effect.gen(function* () {
+      const fixture = yield* sealedCheckout();
+      const { fs, path, root, project, checkout, modules } = fixture;
+      const stateDir = path.join(root, "state");
+      const cacheA = path.join(modules, ".cache");
+      const cacheB = path.join(modules, ".vite");
+      yield* fs.makeDirectory(cacheA, { recursive: true });
+      yield* fs.makeDirectory(cacheB, { recursive: true });
+      yield* fs.writeFileString(path.join(cacheA, "ok.txt"), "ok");
+      yield* fs.writeFileString(path.join(cacheB, "bad.txt"), "bad");
+
+      // 1. Capture-time failure on .vite (not .cache) must name node_modules/.vite.
+      const releaseDirPrefix = path.join(stateDir, WORKTREE_RELEASE_DIRECTORY) + NodePath.sep;
+      const captureFailure = yield* Effect.flip(
+        queueRelease(fixture, "finished", { saveIgnored: false }).pipe(
+          Effect.provideService(BackupLinks, {
+            limit: async () => 10n,
+            link: NodeFSP.link,
+            lstat: (async (target, options) => {
+              const text = String(target);
+              if (
+                text.startsWith(releaseDirPrefix) &&
+                text.endsWith(path.join("node_modules", ".vite", "bad.txt"))
+              ) {
+                throw Object.assign(
+                  new Error(`ENOENT: no such file or directory, lstat '${text}'`),
+                  {
+                    code: "ENOENT",
+                  },
+                );
+              }
+              return NodeFSP.lstat(target, options as never);
+            }) as typeof NodeFSP.lstat,
+          }),
+        ),
+      );
+      expect(captureFailure._tag).toBe("WorktreeBackupError");
+      expect(captureFailure.message).toContain('"node_modules/.vite/bad.txt"');
+      expect(captureFailure.message).not.toContain(".cache");
+      expect(captureFailure.message).not.toContain(stateDir);
+
+      // 2. Indeterminate timeout must not blame the first cache root.
+      const timeoutFailure = yield* Effect.flip(
+        queueRelease(fixture, "finished", { saveIgnored: false }).pipe(
+          Effect.provideService(WorktreeBackupCacheTimeout, Duration.zero),
+        ),
+      );
+      expect(timeoutFailure._tag).toBe("WorktreeBackupError");
+      expect(timeoutFailure.message).toContain("preserved setup cache verification timed out");
+      expect(timeoutFailure.message).not.toContain(".cache");
+      expect(timeoutFailure.message).not.toContain(".vite");
+
+      // 3. Recovery-time failure on .vite after idle cleanup must also attribute node_modules/.vite.
+      yield* queueRelease(fixture, "finished", { saveIgnored: false });
+      const request = yield* readQueuedRequest(checkout);
+      const store = yield* WorktreeOwnershipStore;
+      yield* store.setReleaseStage({
+        worktreePath: checkout,
+        state: "quarantined",
+        releaseStage: "releasing",
+      });
+      yield* fs.remove(modules, { recursive: true });
+      yield* fs.remove(path.join(request.savedFiles!, "node_modules", ".vite"), {
+        recursive: true,
+      });
+      const backupDirectory = path.join(stateDir, WORKTREE_RELEASE_DIRECTORY);
+      const recoveryFailure = yield* Effect.flip(
+        recoverInterruptedWorktree(checkout, project, "feature", {
+          original: { ...request, backupDirectory },
+        }),
+      );
+      expect(recoveryFailure._tag).toBe("GitCommandError");
+      if (recoveryFailure._tag !== "GitCommandError")
+        expect.unreachable("expected GitCommandError");
+      expect(recoveryFailure.detail).toContain('"node_modules/.vite"');
+      expect(recoveryFailure.detail).not.toContain(".cache");
+      expect(recoveryFailure.detail).not.toContain(checkout);
+      expect(recoveryFailure.detail).not.toContain(request.savedFiles!);
+      expect(recoveryFailure.cause).toBeDefined();
+    }).pipe(Effect.provide(layerWorktreeReleaseTest), Effect.scoped),
+);
+
+it.live("save-ignored inventory refusal names the specific undecodable sibling filename", () =>
+  Effect.gen(function* () {
+    const fixture = yield* sealedCheckout();
+    const { fs, path, checkout } = fixture;
+    const dist = path.join(checkout, "dist");
+    yield* fs.makeDirectory(dist, { recursive: true });
+    yield* fs.writeFileString(path.join(dist, "alpha.txt"), "ok");
+    yield* fs.writeFileString(path.join(dist, "cache-\uFFFD.1"), "bad");
+    yield* fs.writeFileString(path.join(dist, "omega.txt"), "ok");
+    const failure = yield* Effect.flip(queueRelease(fixture, "finished", { saveIgnored: true }));
+    expect(failure._tag).toBe("WorktreeBackupError");
+    expect(failure.message).toMatch(/^Could not safely inspect all ignored files:/);
+    expect(failure.message).toContain('undecodable filename at "dist/cache-\\ufffd.1"');
+    expect(failure.message).not.toContain(checkout);
+  }).pipe(Effect.provide(layerWorktreeReleaseTest), Effect.scoped),
+);
+
+it.live(
+  "normalizes disappearing backup directory and inventory timeout errors into WorktreeBackupError without leaking paths",
+  () =>
+    Effect.gen(function* () {
+      const fixture = yield* sealedCheckout();
+      const { fs, path, checkout, root } = fixture;
+      const stateDir = path.join(root, "state");
+      const dist = path.join(checkout, "dist");
+      yield* fs.makeDirectory(dist, { recursive: true });
+      yield* fs.writeFileString(path.join(dist, "bundle.js"), "output");
+
+      const disappearingFs = FileSystem.makeNoop({
+        ...fs,
+        makeTempDirectory: (options) =>
+          fs
+            .makeTempDirectory(options)
+            .pipe(Effect.tap((created) => fs.remove(created, { recursive: true }))),
+      });
+      const missingDirFailure = yield* Effect.flip(
+        queueRelease(fixture, "finished", { saveIgnored: true }).pipe(
+          Effect.provideService(FileSystem.FileSystem, disappearingFs),
+        ),
+      );
+      expect(missingDirFailure._tag).toBe("WorktreeBackupError");
+      expect(missingDirFailure.message).toMatch(
+        /^Could not safely inspect all ignored files: backup directory could not be inspected/,
+      );
+      expect(missingDirFailure.message).not.toContain(stateDir);
+      expect(missingDirFailure.message).not.toContain(checkout);
+
+      const inventoryTimeoutFailure = yield* Effect.flip(
+        queueRelease(fixture, "finished", { saveIgnored: true }).pipe(
+          Effect.provideService(WorktreeBackupBatchTimeout, Duration.infinity),
+          Effect.provideService(WorktreeBackupInventoryTimeout, "50 millis"),
+          Effect.provideService(BackupLinks, {
+            link: NodeFSP.link,
+            limit: async (_, signal) =>
+              new Promise<bigint>((_, reject) => {
+                signal.addEventListener("abort", () => reject(signal.reason), { once: true });
+              }),
+          }),
+        ),
+      );
+      expect(inventoryTimeoutFailure._tag).toBe("WorktreeBackupError");
+      expect(inventoryTimeoutFailure.message).toMatch(
+        /^Could not safely inspect all ignored files: ignored file inventory timed out/,
+      );
+      expect(inventoryTimeoutFailure.message).not.toContain(stateDir);
+      expect(inventoryTimeoutFailure.message).not.toContain(checkout);
+
+      const batchTimeoutFailure = yield* Effect.flip(
+        queueRelease(fixture, "finished", { saveIgnored: true }).pipe(
+          Effect.provideService(WorktreeBackupBatchTimeout, Duration.zero),
+          Effect.provideService(WorktreeBackupInventoryTimeout, Duration.infinity),
+        ),
+      );
+      expect(batchTimeoutFailure._tag).toBe("WorktreeBackupError");
+      expect(batchTimeoutFailure.message).toMatch(
+        /^Could not safely inspect all ignored files: timed out inspecting ignored entries near "/,
+      );
+      expect(batchTimeoutFailure.message).not.toContain(stateDir);
+      expect(batchTimeoutFailure.message).not.toContain(checkout);
+
+      // Late regular-file capture failure also leaves setup proof valid for ordinary release once dist is removed.
+      const captureFailure = yield* Effect.flip(
+        queueRelease(fixture, "finished", { saveIgnored: true }).pipe(
+          Effect.provideService(BackupLinks, {
+            limit: async () => 10n,
+            link: async () => {
+              throw Object.assign(new Error("disk full"), { code: "ENOSPC" });
+            },
+          }),
+        ),
+      );
+      expect(captureFailure._tag).toBe("WorktreeBackupError");
+
+      // Setup-cache digest timeout is normalized into WorktreeBackupError without leaking paths.
+      const cacheDir = path.join(fixture.modules, ".vite-temp");
+      yield* fs.makeDirectory(cacheDir, { recursive: true });
+      yield* fs.writeFileString(path.join(cacheDir, "cache.json"), "{}");
+      const cacheTimeoutFailure = yield* Effect.flip(
+        queueRelease(fixture, "finished", { saveIgnored: false }).pipe(
+          Effect.provideService(WorktreeBackupCacheTimeout, Duration.zero),
+        ),
+      );
+      expect(cacheTimeoutFailure._tag).toBe("WorktreeBackupError");
+      expect(cacheTimeoutFailure.message).toMatch(
+        /^Could not safely inspect all ignored files: preserved setup cache verification timed out/,
+      );
+      expect(cacheTimeoutFailure.message).not.toContain(stateDir);
+      expect(cacheTimeoutFailure.message).not.toContain(checkout);
+
+      // Clearing extra ignored directories after inventory timeout, capture failure, and cache timeout
+      // leaves the sealed setup proof intact so ordinary release passes releaseHold.
+      yield* fs.remove(path.join(checkout, "dist"), { recursive: true });
+      yield* fs.remove(cacheDir, { recursive: true });
+      yield* queueRelease(fixture, "finished", { saveIgnored: false });
+      const ordinaryRequest = yield* readQueuedRequest(checkout);
+      expect(yield* releaseHold(ordinaryRequest, fixture.project)).toBeNull();
+    }).pipe(Effect.provide(layerWorktreeReleaseTest), Effect.scoped),
+);
+
+it.live(
+  "clearing dev-only nested repositories and extra build caches lets a verified checkout pass releaseHold with --no-save-ignored",
+  () =>
+    Effect.gen(function* () {
+      const fixture = yield* sealedCheckout();
+      const { fs, path, project, checkout } = fixture;
+
+      // Extra ignored output outside .t3 still runs inventory even on --no-save-ignored.
+      const extraRepo = path.join(checkout, "dist", "target", "sub");
+      yield* fs.makeDirectory(path.join(extraRepo, ".git"), { recursive: true });
+      const extraSaveIgnoredRefusal = yield* Effect.flip(
+        queueRelease(fixture, "finished", { saveIgnored: true }),
+      );
+      expect(extraSaveIgnoredRefusal._tag).toBe("WorktreeBackupError");
+      expect(extraSaveIgnoredRefusal.message).toContain("dist/target/sub");
+      const extraOrdinaryRefusal = yield* Effect.flip(
+        queueRelease(fixture, "finished", { saveIgnored: false }),
+      );
+      expect(extraOrdinaryRefusal._tag).toBe("WorktreeBackupError");
+      expect(extraOrdinaryRefusal.message).toContain("dist/target/sub");
+      yield* fs.remove(path.join(checkout, "dist"), { recursive: true });
+
+      // Additional entries under .t3 invalidate the setup proof, so --no-save-ignored queues but releaseHold still holds.
+      const nested = path.join(checkout, ".t3", "provider-homes", "codex", ".tmp", "plugins");
+      yield* fs.makeDirectory(path.join(nested, ".git"), { recursive: true });
+      const devSaveIgnoredRefusal = yield* Effect.flip(
+        queueRelease(fixture, "finished", { saveIgnored: true }),
+      );
+      expect(devSaveIgnoredRefusal._tag).toBe("WorktreeBackupError");
+      expect(devSaveIgnoredRefusal.message).toContain(".t3/provider-homes/codex/.tmp/plugins");
+      yield* queueRelease(fixture, "finished", { saveIgnored: false });
+      const heldRequest = yield* readQueuedRequest(checkout);
+      expect(yield* releaseHold(heldRequest, project)).not.toBeNull();
+
+      // After clearing the offending dev directory, ordinary release passes releaseHold.
+      yield* fs.remove(path.join(checkout, ".t3", "provider-homes"), { recursive: true });
+      yield* queueRelease(fixture, "finished", { saveIgnored: false });
+      const request = yield* readQueuedRequest(checkout);
+      expect(yield* releaseHold(request, project)).toBeNull();
+    }).pipe(Effect.provide(layerWorktreeReleaseTest), Effect.scoped),
+);
+
+it.live.skipIf(isWindowsHost)(
+  "recoverInterruptedWorktree keeps sanitized detail and cause when saved backup verification fails",
+  () =>
+    Effect.gen(function* () {
+      const fixture = yield* sealedCheckout();
+      const { fs, path, root, project, checkout } = fixture;
+      const generated = path.join(checkout, "dist");
+      yield* fs.makeDirectory(generated, { recursive: true });
+      yield* fs.writeFileString(path.join(generated, "bundle.js"), "built");
+      const store = yield* WorktreeOwnershipStore;
+      yield* queueRelease(fixture);
+      const request = yield* readQueuedRequest(checkout);
+      yield* store.setReleaseStage({
+        worktreePath: checkout,
+        state: "quarantined",
+        releaseStage: "releasing",
+      });
+      if (isLinuxHost) {
+        yield* Effect.promise(() =>
+          runFile("python3", [
+            "-c",
+            "import os, sys; os.setxattr(sys.argv[1], 'user.recovery_test', b'secret-body')",
+            generated,
+          ]),
+        );
+      } else if (isDarwinHost) {
+        yield* Effect.promise(() =>
+          runFile("/usr/bin/xattr", ["-w", "com.example.recovery_test", "secret-body", generated]),
+        );
+      }
+      const backupDirectory = path.join(root, "state", WORKTREE_RELEASE_DIRECTORY);
+      const failure = yield* Effect.flip(
+        recoverInterruptedWorktree(checkout, project, "feature", {
+          original: { ...request, backupDirectory },
+        }),
+      );
+      expect(failure._tag).toBe("GitCommandError");
+      if (failure._tag !== "GitCommandError") expect.unreachable("expected GitCommandError");
+      expect(failure.detail).toContain("The original checkout no longer matches its saved files:");
+      expect(failure.detail).toContain('"dist"');
+      expect(failure.detail).not.toContain(checkout);
+      expect(failure.detail).not.toContain(request.savedFiles!);
+      expect(failure.detail).not.toContain("secret-body");
+      expect(failure.cause).toBeDefined();
+
+      // Malformed setup proof redacts JSON content across queue logs, releaseHold, and interrupted recovery.
+      yield* fs.writeFileString(
+        path.join(fixture.admin, setupProofName),
+        '{"secret_proof_token": malformed',
+      );
+      const logged: string[] = [];
+      const captureLogger = Logger.layer(
+        [
+          Logger.make(({ message }) => {
+            logged.push(JSON.stringify(message));
+          }),
+        ],
+        { mergeWithExisting: false },
+      );
+      const hold = yield* releaseHold(request, project);
+      expect(hold).toContain("setup proof is malformed");
+      expect(hold).not.toContain("secret_proof_token");
+      expect(hold).not.toContain(checkout);
+      expect(hold).not.toContain(fixture.admin);
+
+      const malformedFailure = yield* Effect.flip(
+        recoverInterruptedWorktree(checkout, project, "feature", {
+          original: { ...request, backupDirectory },
+        }),
+      );
+      expect(malformedFailure._tag).toBe("GitCommandError");
+      if (malformedFailure._tag !== "GitCommandError")
+        expect.unreachable("expected GitCommandError");
+      expect(malformedFailure.detail).toContain("setup proof is malformed");
+      expect(malformedFailure.detail).not.toContain("secret_proof_token");
+      expect(malformedFailure.detail).not.toContain(checkout);
+      expect(malformedFailure.detail).not.toContain(fixture.admin);
+      expect(malformedFailure.cause).toBeDefined();
+
+      yield* store.setReleaseStage({
+        worktreePath: checkout,
+        state: "active",
+        releaseStage: null,
+        requestJson: null,
+        holdReason: null,
+      });
+      yield* queueRelease(fixture, "finished-malformed", { saveIgnored: false }).pipe(
+        Effect.provide(captureLogger),
+      );
+      const setupLogs = logged.filter((entry) =>
+        entry.includes("Setup output could not be captured for a worktree release"),
+      );
+      expect(setupLogs.length).toBeGreaterThan(0);
+      for (const entry of setupLogs) {
+        expect(entry).toContain("setup proof is malformed");
+        expect(entry).not.toContain("secret_proof_token");
+        expect(entry).not.toContain(checkout);
+        expect(entry).not.toContain(fixture.admin);
+      }
+    }).pipe(Effect.provide(layerWorktreeReleaseTest), Effect.scoped),
+);
+
+it("remedies do not interpolate shell metacharacters from paths or attribute names into commands", () => {
+  const shellDir = "dist/$BUILD/`id`";
+  const darwinShellAttr = [
+    `drwxr-xr-x@ 2 501 20 - 64 Dec 20 12:00 /wt/${shellDir}`,
+    "\tcom.example.$(touch pwn)\t 10",
+    "\tcom.apple.provenance\t 11",
+    `drwxr-xr-x@ 2 501 20 - 64 Dec 20 12:00 /saved/${shellDir}`,
+    "\tcom.apple.provenance\t 11",
+  ].join("\n");
+  try {
+    parseDarwinDirectoryListing(darwinShellAttr, [shellDir]);
+    expect.unreachable("expected extra extended attribute failure");
+  } catch (error) {
+    const issue = error as { detail?: string; remedy?: string };
+    expect(issue.detail).toContain(shellDir);
+    expect(issue.detail).toContain("com.example.$(touch pwn)");
+    expect(issue.remedy).toContain("xattr -d");
+    expect(issue.remedy).not.toContain(`xattr -d com.example.`);
+    expect(issue.remedy).not.toContain(`xattr -d "`);
+  }
+
+  const darwinAcl = [
+    `drwxr-xr-x+ 2 501 20 - 64 Dec 20 12:00 /wt/${shellDir}`,
+    " 0: group:everyone allow readattr",
+    `drwxr-xr-x  2 501 20 - 64 Dec 20 12:00 /saved/${shellDir}`,
+  ].join("\n");
+  try {
+    parseDarwinDirectoryListing(darwinAcl, [shellDir]);
+    expect.unreachable("expected directory ACL failure");
+  } catch (error) {
+    const issue = error as { remedy?: string };
+    expect(issue.remedy).toContain("chmod -N");
+    expect(issue.remedy).not.toContain(`chmod -N "`);
+  }
+});
