@@ -1,24 +1,55 @@
 diff --git a/dist/staged/bin.js b/dist/staged/bin.js
-index efc5a3d0a397bcfa383d68d563733363ba1a7d1a..852597cbc4d897a856d1a3819d39854e5cd0e898 100644
+index efc5a3d0a397bcfa383d68d563733363ba1a7d1a..888a250065418512a3ac637aa53b075940e88c6a 100644
 --- a/dist/staged/bin.js
 +++ b/dist/staged/bin.js
-@@ -297,11 +297,12 @@ function combineSignals(signals) {
+@@ -13,6 +13,7 @@ import { cwd } from "node:process";
+ import l__default from "node:readline";
+ import crypto from "node:crypto";
+ import { exec, spawn } from "node:child_process";
++import { isUtf8 } from "node:buffer";
+ import fsPromises, { constants as constants$1 } from "node:fs/promises";
+ import { pipeline } from "node:stream/promises";
+ import { PassThrough } from "node:stream";
+@@ -297,11 +298,9 @@ function combineSignals(signals) {
  	return controller.signal;
  }
  async function readStream(stream) {
 -	let output = "";
-+	// Decoded whole: a multibyte character split across two chunks decodes as replacement characters.
-+	const chunks = [];
- 	try {
+-	try {
 -		for await (const chunk of stream) output += chunk.toString();
-+		for await (const chunk of stream) chunks.push(Buffer.from(chunk));
- 	} catch {}
+-	} catch {}
 -	return output;
-+	return Buffer.concat(chunks).toString();
++	const chunks = [];
++	if (stream) for await (const chunk of stream) chunks.push(Buffer.from(chunk));
++	return Buffer.concat(chunks);
  }
  var ExecProcess = class {
  	_process;
-@@ -408,6 +409,8 @@ var ExecProcess = class {
+@@ -367,15 +366,20 @@ var ExecProcess = class {
+ 	async _waitForOutput() {
+ 		const proc = this._process;
+ 		if (!proc) throw new Error("No process was started");
+-		const [stdout, stderr] = await Promise.all([this._streamOut ? readStream(this._streamOut) : "", this._streamErr ? readStream(this._streamErr) : ""]);
++		// A read that fails leaves part of the output, which must not pass for all of it. The failure is
++		// raised once the process has ended, so nothing that follows runs beside it.
++		const [stdout, stderr] = await Promise.allSettled([readStream(this._streamOut), readStream(this._streamErr)]);
+ 		await this._processClosed;
+ 		const { stdin } = this._options;
+ 		if (stdin && typeof stdin !== "string") await stdin;
+ 		proc.removeAllListeners();
+ 		if (this._thrownError) throw this._thrownError;
++		for (const read of [stdout, stderr]) if (read.status === "rejected") throw read.reason;
++		// Decoded whole: a multibyte character split across two chunks decodes as replacement characters.
+ 		const result = {
+-			stderr,
+-			stdout,
++			stderr: stderr.value.toString(),
++			stdout: stdout.value.toString(),
++			stdoutBytes: stdout.value,
+ 			exitCode: this.exitCode
+ 		};
+ 		if (this._options.throwOnError && (this.exitCode !== 0 && this.exitCode !== void 0 || this.signalCode !== null)) throw new NonZeroExitError(this, result, this._command, this._args);
+@@ -408,6 +412,8 @@ var ExecProcess = class {
  		handle.once("error", this._onError);
  		handle.once("close", this._onClose);
  		if (handle.stdin) {
@@ -27,12 +58,23 @@ index efc5a3d0a397bcfa383d68d563733363ba1a7d1a..852597cbc4d897a856d1a3819d39854e
  			const { stdin } = options;
  			if (typeof stdin === "string") handle.stdin.end(stdin);
  			else stdin?.process?.stdout?.pipe(handle.stdin);
-@@ -447,16 +450,20 @@ const NO_SUBMODULE_RECURSE = ["-c", "submodule.recurse=false"];
+@@ -445,18 +451,32 @@ const debugLog$17 = createDebug("lint-staged:execGit");
+ */
+ const NO_SUBMODULE_RECURSE = ["-c", "submodule.recurse=false"];
  [...NO_SUBMODULE_RECURSE];
++// File names go back to Git and to tasks as text, and a name that is not UTF-8 decodes as another
++// file's: the one whose name has the replacement character there.
++const NOT_UTF8_NAME = "Git listed a file name that is not UTF-8, which lint-staged cannot pass on unchanged. Rename the file.";
++/** The part of `output` that lists file names: in `--raw` output before a patch, which holds file contents. */
++const listedNames = (output, names) => {
++	const patchStart = names === "raw" ? output.indexOf("\0\0") : -1;
++	return patchStart === -1 ? output : output.subarray(0, patchStart);
++};
  /**
  * @param {string[]} cmd
 -* @param {{ cwd?: string, env?: NodeJS.ProcessEnv, trim?: boolean }} [options]
-+* @param {{ cwd?: string, env?: NodeJS.ProcessEnv, input?: string, trim?: boolean }} [options]
++* @param {{ cwd?: string, env?: NodeJS.ProcessEnv, input?: string, names?: true | "raw", trim?: boolean }} [options]
++* `names`: the output lists file names; with `"raw"`, in the `--raw` records before a patch.
  * @returns {Promise<string>}
  */
  const execGit = async (cmd, options) => {
@@ -51,10 +93,20 @@ index efc5a3d0a397bcfa383d68d563733363ba1a7d1a..852597cbc4d897a856d1a3819d39854e
 +	});
 +	// A git that a signal ends has no exit code, and the step it was for did not happen.
 +	if (result.exitCode !== 0) throw new Error(result.stderr.trimEnd(), { cause: result });
++	if (options?.names && !isUtf8(listedNames(result.stdoutBytes, options.names))) throw new Error(NOT_UTF8_NAME);
  	if (options?.trim === false) return result.stdout;
  	return result.stdout.trimEnd();
  };
-@@ -643,7 +650,8 @@ const WIN32_FILE_NS = "\\\\?\\";
+@@ -512,7 +532,7 @@ const restoreStashExample = (hash = "<git-hash>") => `Any lost modifications can
+ 
+   > git stash list --format="%h %s"
+   ${hash} On main: lint-staged automatic backup
+-  > git apply --index ${hash}
++  > git stash apply --index ${hash}
+ `;
+ const failedToLoadConfig = (filepath) => red(`${error()} Failed to read config from file "${filepath}".`);
+ const failedToParseConfig = (filepath, error$6) => `${red(`${error()} Failed to parse config from file "${filepath}".`)}
+@@ -643,7 +663,8 @@ const WIN32_FILE_NS = "\\\\?\\";
  * @see https://learn.microsoft.com/en-us/windows/win32/fileio/naming-a-file#win32-file-namespaces
  */
  const WIN32_DEVICE_NS = "\\\\.\\";
@@ -64,7 +116,7 @@ index efc5a3d0a397bcfa383d68d563733363ba1a7d1a..852597cbc4d897a856d1a3819d39854e
  const WIN32_NS_REGEXP = /^\/(\.|\?)/;
  /**
  * Normalize input file path to use POSIX separators
-@@ -651,7 +659,7 @@ const WIN32_NS_REGEXP = /^\/(\.|\?)/;
+@@ -651,7 +672,7 @@ const WIN32_NS_REGEXP = /^\/(\.|\?)/;
  * @returns String
  */
  const normalizePath = (input) => {
@@ -73,7 +125,15 @@ index efc5a3d0a397bcfa383d68d563733363ba1a7d1a..852597cbc4d897a856d1a3819d39854e
  	let normalized = input.split(PATH_SEP_REGEXP).join(path.posix.sep);
  	/** Handle win32 Namespaced paths by changing e.g. \\.\ to //./ */
  	if (input.startsWith(WIN32_FILE_NS) || input.startsWith(WIN32_DEVICE_NS)) normalized = normalized.replace(WIN32_NS_REGEXP, "//$1");
-@@ -815,18 +823,21 @@ const getInitialState = ({ failOnChanges = false, hideAll = false, hideUnstaged
+@@ -795,6 +816,7 @@ const FailOnChangesError = Symbol("FailOnChangesError");
+ const getInitialState = ({ failOnChanges = false, hideAll = false, hideUnstaged = false, hidePartiallyStaged = !(hideAll || hideUnstaged), quiet = false, revert = true } = {}) => {
+ 	const initialState = {
+ 		backupHash: void 0,
++		backupKept: false,
+ 		errors: /* @__PURE__ */ new Set([]),
+ 		shouldFailOnChanges: failOnChanges,
+ 		hasFilesToHide: null,
+@@ -815,18 +837,21 @@ const getInitialState = ({ failOnChanges = false, hideAll = false, hideUnstaged
  	} else if (initialState.shouldHideUnstaged) initialState.shouldHidePartiallyStaged = false;
  	return initialState;
  };
@@ -99,7 +159,50 @@ index efc5a3d0a397bcfa383d68d563733363ba1a7d1a..852597cbc4d897a856d1a3819d39854e
  };
  const restoreOriginalStateEnabled = (ctx) => !!ctx.shouldRevert && !!ctx.shouldBackup && (ctx.errors.has(FailOnChangesError) || ctx.errors.has(TaskError) || ctx.errors.has(RestoreUnstagedChangesError));
  const restoreOriginalStateSkipped = (ctx) => {
-@@ -1528,7 +1539,9 @@ const GIT_DIFF_ARGS = [
+@@ -1001,13 +1026,19 @@ const getIntentToAddFiles = async ({ cwd }) => {
+ 		"--ita-visible-in-index",
+ 		"--name-only",
+ 		"-z"
+-	], { cwd }).then(parseGitZOutput), execGit([
++	], {
++		cwd,
++		names: true
++	}).then(parseGitZOutput), execGit([
+ 		"diff",
+ 		"--staged",
+ 		"--ita-invisible-in-index",
+ 		"--name-only",
+ 		"-z"
+-	], { cwd }).then(parseGitZOutput)]);
++	], {
++		cwd,
++		names: true
++	}).then(parseGitZOutput)]);
+ 	const set = new Set(stagedWithoutIta);
+ 	const intentToAdd = stagedWithIta.filter((f) => !set.has(f)).map((f) => normalizePath(path.join(cwd, f)));
+ 	debugLog$12(`Detected ${intentToAdd.length} files staged with "--intent-to-add":`, intentToAdd);
+@@ -1377,7 +1408,7 @@ const getStagedFiles = async ({ all, cwd, gitConfigDir, diff, diffFilter }) => {
+ 				"ls-files",
+ 				"--full-name",
+ 				"-z"
+-			]);
++			], { names: true });
+ 			return parseGitZOutput(allFiles).map((filename) => ({
+ 				filepath: normalizePath(path.resolve(cwd, filename)),
+ 				status: "X"
+@@ -1398,7 +1429,10 @@ const getStagedFiles = async ({ all, cwd, gitConfigDir, diff, diffFilter }) => {
+ 				"--ita-visible-in-index",
+ 				"--raw",
+ 				"-z"
+-			], { cwd });
++			], {
++				cwd,
++				names: true
++			});
+ 			return parseGitDiffOutput(output, cwd);
+ 		};
+ 		const stagedFiles = await getFiles(getDiffCommand(diff, diffFilter));
+@@ -1528,7 +1562,9 @@ const GIT_DIFF_ARGS = [
  	"--src-prefix=a/",
  	"--dst-prefix=b/",
  	"--patch",
@@ -110,7 +213,7 @@ index efc5a3d0a397bcfa383d68d563733363ba1a7d1a..852597cbc4d897a856d1a3819d39854e
  ];
  const GIT_APPLY_ARGS = [
  	"-v",
-@@ -1563,13 +1576,28 @@ const QUOTES_REGEXP = /^"(.*)"$/;
+@@ -1563,13 +1599,28 @@ const QUOTES_REGEXP = /^"(.*)"$/;
  * @returns {string[]}
  */
  const cleanGitStashOutput = (lines) => lines.map((line) => line.replace(QUOTES_REGEXP, "$1"));
@@ -141,7 +244,7 @@ index efc5a3d0a397bcfa383d68d563733363ba1a7d1a..852597cbc4d897a856d1a3819d39854e
  			...options,
  			cwd: topLevelDir
  		});
-@@ -1639,11 +1667,11 @@ var GitWorkflow = class {
+@@ -1639,11 +1690,11 @@ var GitWorkflow = class {
  		* renamed file, the file names are separated by a NUL character
  		* (e.g. `to`\0`from`)
  		*/
@@ -151,11 +254,11 @@ index efc5a3d0a397bcfa383d68d563733363ba1a7d1a..852597cbc4d897a856d1a3819d39854e
  			"-z",
  			"--untracked-files=no"
 -		])).split(GIT_STATUS_Z_REGEXP).filter((line) => {
-+		])).filter((line) => {
++		], { names: true })).filter((line) => {
  			const [index, workingTree] = line;
  			const updatedInIndex = index !== " ";
  			const updatedInWorkingTree = workingTree !== " ";
-@@ -1679,16 +1707,18 @@ var GitWorkflow = class {
+@@ -1679,16 +1730,18 @@ var GitWorkflow = class {
  			}
  			if (this.unstagedFiles) {
  				await ensureDir(this.hiddenPath);
@@ -176,27 +279,99 @@ index efc5a3d0a397bcfa383d68d563733363ba1a7d1a..852597cbc4d897a856d1a3819d39854e
  			}
  			if (ctx.shouldBackup) {
  				const stashMessage = `lint-staged automatic backup (${ctx.runId})`;
-@@ -1762,8 +1792,7 @@ var GitWorkflow = class {
+@@ -1732,10 +1785,60 @@ var GitWorkflow = class {
+ 			debugLog$7(error$5);
+ 		}
+ 	}
++	/**
++	* The first thing that restoring `files` would delete, which the patch of unstaged changes does not
++	* keep: a folder where Git tracks a file, or anything but a folder where it tracks a folder.
++	*/
++	async findObstruction(files) {
++		const folders = [];
++		for (const file of files) {
++			const parts = file.split("/");
++			for (let depth = 1; depth <= parts.length; depth++) {
++				const prefix = parts.slice(0, depth).join("/");
++				const stats = await fsPromises.lstat(path.join(this.topLevelDir, prefix)).catch((error) => {
++					if (error.code === "ENOENT") return null;
++					throw error;
++				});
++				if (!stats) break;
++				if (depth < parts.length && !stats.isDirectory()) return {
++					file,
++					obstruction: prefix
++				};
++				if (depth === parts.length && stats.isDirectory()) folders.push(file);
++			}
++		}
++		if (!folders.length) return;
++		// A submodule is a folder where Git tracks one.
++		const submodules = new Set(parseGitZOutput(await this.execGit([
++			"ls-files",
++			"--stage",
++			"-z",
++			"--",
++			...folders
++		], { names: true })).filter((entry) => entry.startsWith("160000 ")).map((entry) => entry.slice(entry.indexOf("\t") + 1)));
++		const file = folders.find((folder) => !submodules.has(folder));
++		if (file) return {
++			file,
++			obstruction: file
++		};
++	}
+ 	async hidePartiallyStagedChanges(ctx) {
+ 		this.logger.log(dim(`${wip()} Hiding unstaged changes to partially staged files…`));
++		const files = processRenames(this.unstagedFiles, false);
++		const refusal = await this.findObstruction(files).then((found) => found && `Hiding unstaged changes would delete ${found.obstruction === found.file ? `the folder "${found.file}", where Git tracks a file` : `"${found.obstruction}", where Git tracks a folder holding "${found.file}"`}. Move it aside and try again.`, (error$1) => {
++			debugLog$7(error$1);
++			return "Failed to check what hiding unstaged changes would delete!";
++		});
++		if (refusal) {
++			ctx.errors.add(GitError);
++			ctx.errors.add(HideUnstagedChangesError);
++			this.logger.error(`${error()} ${refusal}`);
++			// Nothing was hidden, so the unstaged changes are still in the working tree.
++			await removeDir(this.hiddenPath);
++			ctx.unstagedPatch = null;
++			return;
++		}
+ 		try {
+-			const files = processRenames(this.unstagedFiles, false);
+ 			await this.execGit([
+ 				"restore",
+ 				"--worktree",
+@@ -1762,9 +1865,11 @@ var GitWorkflow = class {
  				...GIT_DIFF_ARGS,
  				"--raw",
  				"-z",
 -				"--no-renames",
 -				"--no-textconv"
+-			], { trim: false });
 +				"--no-renames"
- 			], { trim: false });
++			], {
++				names: "raw",
++				trim: false
++			});
  		} catch (error) {
  			ctx.errors.add(GitError);
-@@ -1794,8 +1823,7 @@ var GitWorkflow = class {
+ 			this.logger.error("Failed to get diff of unstaged changes!");
+@@ -1794,9 +1899,11 @@ var GitWorkflow = class {
  				...GIT_DIFF_ARGS,
  				"--raw",
  				"-z",
 -				"--no-renames",
 -				"--no-textconv"
+-			], { trim: false });
 +				"--no-renames"
- 			], { trim: false });
++			], {
++				names: "raw",
++				trim: false
++			});
  			const before = parseGitDiffRawWithPatch(ctx.unstagedDiff);
  			const after = parseGitDiffRawWithPatch(diff);
-@@ -1879,14 +1907,44 @@ var GitWorkflow = class {
+ 			/** @type {Set<string>} */
+@@ -1879,14 +1986,47 @@ var GitWorkflow = class {
  		} catch (applyError) {
  			debugLog$7("Error while restoring changes:");
  			debugLog$7(applyError);
@@ -233,7 +408,10 @@ index efc5a3d0a397bcfa383d68d563733363ba1a7d1a..852597cbc4d897a856d1a3819d39854e
 +						"ls-files",
 +						"--unmerged",
 +						"-z"
-+					], restoreIndex));
++					], {
++						...restoreIndex,
++						names: true
++					}));
 +					await fsPromises.rm(restoreIndex.env.GIT_INDEX_FILE);
 +					if (conflicts.length) {
 +						const noObject = "0".repeat(conflicts[0].split(" ")[1].length);
@@ -248,7 +426,37 @@ index efc5a3d0a397bcfa383d68d563733363ba1a7d1a..852597cbc4d897a856d1a3819d39854e
  				await removeDir(this.hiddenPath);
  				ctx.unstagedPatch = null;
  			} catch (threeWayApplyError) {
-@@ -2406,7 +2464,13 @@ const runAll = async ({ all, allowEmpty, concurrent, configObject, configPath, c
+@@ -1907,7 +2047,7 @@ var GitWorkflow = class {
+ 				"--name-only",
+ 				"-z",
+ 				untrackedTree
+-			]).then(parseGitZOutput);
++			], { names: true }).then(parseGitZOutput);
+ 			if (untrackedFiles.length) {
+ 				debugLog$7("Found untracked files: %s", untrackedFiles);
+ 				await this.execGit([
+@@ -1976,6 +2116,8 @@ var GitWorkflow = class {
+ 			ctx.errors.add(GitError);
+ 			this.logger.error(`${error()} Failed to clean up temporary files!`);
+ 			debugLog$7(error$4);
++			// A drop that fails may still have dropped the backup.
++			ctx.backupKept = await this.listStashes().then((lines) => lines.some((line) => line.startsWith(ctx.backupHash)), () => false);
+ 		}
+ 	}
+ };
+@@ -2248,7 +2390,10 @@ const listConfigFilesFromGit = async ({ cwd, topLevelDir }) => execGit([
+ 	"--exclude-standard",
+ 	"--",
+ 	...CONFIG_PATHSPEC
+-], { cwd }).then(parseGitZOutput).then((lines) => {
++], {
++	cwd,
++	names: true
++}).then(parseGitZOutput).then((lines) => {
+ 	const possibleConfigFiles = lines.flatMap((line) => {
+ 		/**
+ 		* Leave out lines starting with "S " to ignore not-checked-out files in a sparse repo.
+@@ -2406,7 +2551,13 @@ const runAll = async ({ all, allowEmpty, concurrent, configObject, configPath, c
  		ctx.errors.add(GitRepoError);
  		throw createError(ctx, GitRepoError);
  	}
@@ -263,7 +471,7 @@ index efc5a3d0a397bcfa383d68d563733363ba1a7d1a..852597cbc4d897a856d1a3819d39854e
  	ctx.shouldBackup = hasInitialCommit && stash;
  	if (!ctx.shouldBackup) thisLogger.warn(skippingBackup(all, hasInitialCommit, diff));
  	if (!ctx.shouldHidePartiallyStaged && !ctx.shouldHideUnstaged && !ctx.shouldHideAll) thisLogger.warn(skippingHidePartiallyChanged());
-@@ -2521,12 +2585,15 @@ const runAll = async ({ all, allowEmpty, concurrent, configObject, configPath, c
+@@ -2521,12 +2672,15 @@ const runAll = async ({ all, allowEmpty, concurrent, configObject, configPath, c
  		topLevelDir
  	});
  	await git.prepare(ctx);
@@ -280,7 +488,20 @@ index efc5a3d0a397bcfa383d68d563733363ba1a7d1a..852597cbc4d897a856d1a3819d39854e
  	if (updateIndexSkipped(ctx)) thisLogger.log(`${cancelled()} ${dim("Skipped staging changes from tasks…")}`);
  	else await git.updateIndex(ctx);
  	if (shouldRestoreUnstagedChanges(ctx)) {
-@@ -2641,16 +2708,17 @@ const lintStaged = async (options = {}, logger = console) => {
+@@ -2542,8 +2696,10 @@ const runAll = async ({ all, allowEmpty, concurrent, configObject, configPath, c
+ 		else await git.restoreOriginalState(ctx);
+ 	}
+ 	if (cleanupEnabled(ctx)) {
+-		if (cleanupSkipped(ctx)) thisLogger.log(`${cancelled()} ${dim("Skipped cleaning up temporary files…")}`);
+-		else await git.cleanup(ctx);
++		if (cleanupSkipped(ctx)) {
++			thisLogger.log(`${cancelled()} ${dim("Skipped cleaning up temporary files…")}`);
++			ctx.backupKept = !!ctx.backupHash;
++		} else await git.cleanup(ctx);
+ 	}
+ 	if (ctx.errors.size > 0) throw createError(ctx);
+ 	return ctx;
+@@ -2641,15 +2797,15 @@ const lintStaged = async (options = {}, logger = console) => {
  			else if (ctx.errors.has(ApplyEmptyCommitError)) logger.warn(preventedEmptyCommit());
  			else if (ctx.errors.has(FailOnChangesError)) {
  				logger.warn(preventedTaskModifications() + "\n");
@@ -291,17 +512,16 @@ index efc5a3d0a397bcfa383d68d563733363ba1a7d1a..852597cbc4d897a856d1a3819d39854e
 -					logger.warn(ctx.unstagedPatch);
 -				}
 -			} else if (ctx.errors.has(GitError) || cleanupSkipped(ctx)) {
-+				// Offered only while kept: reverting to the backup drops it.
-+				if (ctx.shouldBackup && cleanupSkipped(ctx)) logger.warn(restoreStashExample(ctx.backupHash));
++				if (ctx.backupKept) logger.warn(restoreStashExample(ctx.backupHash));
 +			} else if (!ctx.errors.has(RestoreUnstagedChangesError) && !ctx.errors.has(HideUnstagedChangesError) && (ctx.errors.has(GitError) || cleanupSkipped(ctx))) {
  				logger.error(gitError());
- 				if (ctx.shouldBackup) logger.error(restoreStashExample(ctx.backupHash) + "\n");
- 			}
+-				if (ctx.shouldBackup) logger.error(restoreStashExample(ctx.backupHash) + "\n");
++				if (ctx.backupKept) logger.error(restoreStashExample(ctx.backupHash) + "\n");
++			}
 +			// A failed run that did not put the unstaged parts back leaves them only in this patch.
 +			if (ctx.unstagedPatch) {
 +				logger.warn(unstagedChangesBackupStashLocation());
 +				logger.warn(ctx.unstagedPatch);
-+			}
+ 			}
  			printTaskOutput(ctx, logger);
  			return false;
- 		}

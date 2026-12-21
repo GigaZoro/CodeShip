@@ -161,14 +161,17 @@ and carries back only its conflicts. The patch also makes lint-staged's git comm
 literally, since Git reads them as patterns: `file[1].txt` would also name `file1.txt` and take its
 unstaged edits into the commit; outside Windows a backslash stays part of a name. It decodes git's
 output once whole, writes the unstaged parts' patch without a diff driver's `textconv`, and reads a
-change of file type in `git status`; otherwise an unstaged edit could reach the commit or be lost. A
-git step that fails, or that a signal ends, stops the hook before it hides or stages anything more,
-and an interrupt (SIGINT) that reaches lint-staged before its tasks finish fails the commit. When a
-task's edit conflicts with a file's unstaged part, the commit fails and that file is left
-conflicted, with conflict markers to resolve. When the commit fails before the hook puts the
-unstaged parts back, they stay in `lint-staged/<run>/unstaged.patch` under the worktree's git dir,
-and the hook prints that path. The warning it prints on every commit, that it skips its backup, is
-expected.
+change of file type in `git status`; otherwise an unstaged edit could reach the commit or be lost.
+Node passes file names on as text, so a name that is not UTF-8 would reach Git and the tasks as
+another file's: the hook fails on such a name instead. It also fails before hiding anything when
+restoring a file would delete what the unstaged parts' patch cannot keep, such as a folder where Git
+tracks a file. A git step that fails, whose output fails to read, or that a signal ends, stops the
+hook before it hides or stages anything more, and an interrupt (SIGINT) that reaches lint-staged
+before its tasks finish fails the commit. When a task's edit conflicts with a file's unstaged part,
+the commit fails and that file is left conflicted, with conflict markers to resolve. When the commit
+fails before the hook puts the unstaged parts back, they stay in `lint-staged/<run>/unstaged.patch`
+under the worktree's git dir, and the hook prints that path. The warning it prints on every commit,
+that it skips its backup, is expected.
 
 Run `vp run check:changed` on the committed head before any review round, so a review starts on a
 commit that can land. `node .github/scripts/check-changed-receipt.cjs covers <sha>` answers whether
