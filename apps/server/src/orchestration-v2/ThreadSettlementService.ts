@@ -13,7 +13,6 @@ import { resolveProjectSettings } from "@t3tools/shared/projectSettings";
 import { visibleThreadPullRequests } from "@t3tools/shared/threadPullRequests";
 import { CommandId, type ThreadId } from "@t3tools/contracts/baseSchemas";
 import {
-  isListedThreadLineage,
   isDelegatedAppThread,
   isOrchestrationV2WorkActive,
   type OrchestrationV2DomainEvent,
@@ -72,6 +71,7 @@ import {
   hasArmedLimitRecovery,
   isCancelledBeforeStart,
   isParkableThreadState,
+  sharesParentWorktree,
   type AgentStartedSettlementBlocker,
   type CancelledBeforeStartThread,
 } from "./agentStartedSettlement.ts";
@@ -341,23 +341,6 @@ export function isSnoozed(
     thread.status === "failed" &&
     (snoozedAtMs === null || (completedAtMs !== null && completedAtMs > snoozedAtMs));
   return !wokeOnError;
-}
-
-/**
- * A subagent or side chat in its parent's worktree leaves the worktree to the parent, as storage
- * cleanup does: the parent keeps its unmerged work in view and runs its settle action.
- */
-function sharesParentWorktree(
-  thread: Pick<
-    ProjectionStore.ProjectionSettlementCandidate,
-    "lineage" | "worktreePath" | "parentWorktreePath"
-  >,
-): boolean {
-  return (
-    thread.worktreePath !== null &&
-    thread.worktreePath === thread.parentWorktreePath &&
-    !isListedThreadLineage(thread.lineage)
-  );
 }
 
 /**
@@ -1043,8 +1026,10 @@ export const make = Effect.gen(function* () {
     nowMs: number,
   ) =>
     thread.worktreePath !== null &&
-    !isDelegatedAppThread(thread) &&
-    thread.lineage.relationshipToParent !== "subagent" &&
+    // Another machine's delegator cannot be seen from here.
+    thread.delegatedFrom == null &&
+    // A delegate's work goes back to its delegator, so it stays open until the delegator is done.
+    (thread.lineage.relationshipToParent !== "subagent" || thread.parentDone) &&
     // Chats whose latest run or rollback did not finish cleanly stay active for recovery.
     isParkableThreadState(thread) &&
     // A queued or held follow-up is work the chat still owes, however long it has waited.

@@ -45,6 +45,7 @@ import type * as Tool from "effect/ai/Tool";
 
 import type { McpInvocationScope } from "../mcp/McpInvocationContext.ts";
 import { ProjectToolkit } from "../mcp/toolkits/project/tools.ts";
+import { sharesParentWorktree } from "../orchestration-v2/agentStartedSettlement.ts";
 import type * as ProjectionStore from "../orchestration-v2/ProjectionStore.ts";
 import type * as ProjectEnrichmentService from "../project/ProjectEnrichmentService.ts";
 import type * as ProjectService from "../project/ProjectService.ts";
@@ -990,8 +991,17 @@ export const readLocalCapacityWithUnits = Effect.fn("MachinePlacement.readLocalC
             const parkedReason = reason ?? RepoWorktreeCapacity.UNMERGED;
             const submittedTo = submittedHeadsOf(thread);
             const cwd = thread.worktreePath;
+            // Only the worktree belongs to the parent. The child's own watch can still wake it.
+            const checksWorktree =
+              reason === null
+                ? !sharesParentWorktree({
+                    lineage: thread.lineage,
+                    worktreePath: cwd,
+                    parentWorktreePath: worktree?.parentWorktreePath ?? null,
+                  })
+                : reason === "watched pull request" && submittedTo.length > 0;
             const identity =
-              (reason === null || (reason === "watched pull request" && submittedTo.length > 0)) &&
+              checksWorktree &&
               worktree !== undefined &&
               cwd != null &&
               worktreeCapacity !== undefined

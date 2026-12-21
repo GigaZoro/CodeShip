@@ -1,4 +1,16 @@
+import { isListedThreadLineage } from "@t3tools/contracts/orchestrationV2";
 import type { ProjectionSettlementCandidate } from "./ProjectionStore.ts";
+
+/** Only the parent answers for its checkout's unmerged work, repository slot and settle action. */
+export function sharesParentWorktree(
+  thread: Pick<ProjectionSettlementCandidate, "lineage" | "worktreePath" | "parentWorktreePath">,
+): boolean {
+  return (
+    thread.worktreePath !== null &&
+    thread.worktreePath === thread.parentWorktreePath &&
+    !isListedThreadLineage(thread.lineage)
+  );
+}
 
 export type AgentStartedSettlementBlocker =
   | "not-agent-started"

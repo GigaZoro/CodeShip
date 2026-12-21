@@ -2904,6 +2904,17 @@ describe("ThreadSettlementServiceV2 worker", () => {
             options: {},
           },
           {
+            name: "delegated from another machine",
+            thread: idleThread("park-remote-delegate", 13, {
+              delegatedFrom: {
+                environmentId: EnvironmentId.make("remote"),
+                threadId: ThreadId.make("remote-parent"),
+                title: "Remote parent",
+              },
+            }),
+            options: {},
+          },
+          {
             name: "terminal command",
             thread: idleThread("park-busy"),
             options: { hasActiveSubprocess: () => Effect.succeed(true) },
