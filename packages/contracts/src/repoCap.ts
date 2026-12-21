@@ -13,6 +13,13 @@ export type RepoCapExemption = typeof RepoCapExemption.Type;
 export const RepoCapBypass = Schema.Literals([...RepoCapExemption.literals, "user_requested"]);
 export type RepoCapBypass = typeof RepoCapBypass.Type;
 
+/**
+ * A Priority 1 or blocking launch. Refused at a full repository cap, it holds the next free slot
+ * for the chat that asked, and ordinary starts leave room for it until that chat uses it.
+ */
+export const RepoCapPriority = Schema.Literal("blocker");
+export type RepoCapPriority = typeof RepoCapPriority.Type;
+
 const PASSIVE_THREAD_INTENTS = ["research", "review", "plan", "design", "brainstorm"] as const;
 export type PassiveThreadIntent = (typeof PASSIVE_THREAD_INTENTS)[number];
 

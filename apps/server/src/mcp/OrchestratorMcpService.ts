@@ -188,6 +188,7 @@ import * as UsageResetRedeemer from "../usage/UsageResetRedeemer.ts";
 import * as MemoryAdmission from "../resourceTelemetry/MemoryAdmission.ts";
 import * as RepoCapTuner from "../peer/RepoCapTuner.ts";
 import * as RepoConcurrencyAdmission from "../peer/RepoConcurrencyAdmission.ts";
+import * as RepoSlotReservations from "../peer/RepoSlotReservations.ts";
 import * as RepoWorktreeCapacity from "../peer/RepoWorktreeCapacity.ts";
 import { isUserRequestedLaunch, withRepoSlotOrUserRequest } from "../peer/RepoCapUserRequest.ts";
 import * as ProviderAdapterRegistry from "../orchestration-v2/ProviderAdapterRegistry.ts";
@@ -1998,6 +1999,9 @@ const make = Effect.gen(function* () {
     RepoConcurrencyAdmission.RepoConcurrencyAdmission,
   );
   const repoCapTuner = yield* Effect.serviceOption(RepoCapTuner.RepoCapTuner);
+  const slotReservations = Option.getOrUndefined(
+    yield* Effect.serviceOption(RepoSlotReservations.RepoSlotReservations),
+  );
   const worktreeCapacity = Option.getOrUndefined(
     yield* Effect.serviceOption(RepoWorktreeCapacity.RepoWorktreeCapacity),
   );
@@ -4843,6 +4847,13 @@ const make = Effect.gen(function* () {
                 recentAdmissionDecisions: yield* repoConcurrencyAdmission.value.recentDecisions,
               }
             : {}),
+          // Linked machines read these too: their ordinary starts leave room for them.
+          ...(yield* Effect.gen(function* () {
+            const waiting = slotReservations === undefined ? [] : yield* slotReservations.list;
+            return waiting.length === 0
+              ? {}
+              : { slotReservations: waiting.map(RepoSlotReservations.toWire) };
+          })),
         },
         features: {
           appOwnedSubagents: true,
@@ -6008,6 +6019,8 @@ const make = Effect.gen(function* () {
                     ...(foreignProjectId === undefined && input.isolation !== "worktree"
                       ? { checkoutPath: parent.thread.worktreePath }
                       : {}),
+                    ...(input.capPriority === undefined ? {} : { capPriority: input.capPriority }),
+                    ...(input.scopeKey === undefined ? {} : { scopeKey: input.scopeKey }),
                     caller: parent.thread,
                     runId: parentRun.id,
                     use: (bypass) => dispatchDelegation(bypass, nonGitWorktree),
@@ -6657,6 +6670,7 @@ const make = Effect.gen(function* () {
                   requestedCount: requestedImplementationCount,
                   // The new threads share the parent's checkout, so its repository is the one checked.
                   checkoutPath: parent.thread.worktreePath,
+                  ...(input.capPriority === undefined ? {} : { capPriority: input.capPriority }),
                   caller: parent.thread,
                   runId: parentRun.id,
                   use: createBatch,
