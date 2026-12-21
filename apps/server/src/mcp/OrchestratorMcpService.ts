@@ -3336,7 +3336,11 @@ const make = Effect.gen(function* () {
           Effect.timeoutOption(Duration.millis(TASK_ROW_SETTLE_TIMEOUT_MS)),
           Effect.map(Option.flatten),
         );
-      if (Option.isNone(settled) || !awaitsAcknowledgement(settled.value.event.payload)) {
+      const settledEvent = Option.isSome(settled) ? settled.value.event : undefined;
+      if (
+        settledEvent?.type !== "subagent.updated" ||
+        !awaitsAcknowledgement(settledEvent.payload)
+      ) {
         return returned;
       }
       return yield* readTask(scope, taskId, false, reader);
