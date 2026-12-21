@@ -15687,7 +15687,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       completionWake: command.completionWake,
       updatedAt: now,
     };
-    // Finalization already offered for ended parent runs; another offer would duplicate the wake.
+    // Finalization already offered an ended parent run's decided tasks; another offer would
+    // duplicate the wake. It withholds a settled_only result while the parent runs, so one still
+    // undecided after the parent ended was never offered and is planned now.
     const parentRun =
       task.runId === null
         ? undefined
@@ -15696,7 +15698,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       command.completionWake === "always" &&
       isTerminalDelegatedTaskStatus(task.status) &&
       parentRun !== undefined &&
-      hasLiveRun({ runs: [parentRun] })
+      (hasLiveRun({ runs: [parentRun] }) || task.completionDelivery === undefined)
         ? yield* planDelegatedCompletionDelivery({
             parentProjection,
             parentRun,

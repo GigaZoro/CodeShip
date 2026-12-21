@@ -195,7 +195,13 @@ const seedParentWithTerminalTask = (input: {
   readonly runId: RunId;
   readonly rootNodeId: NodeId;
   readonly taskId: NodeId;
-  readonly deliveryState: "pending" | "delivered" | "claimed" | "acknowledged" | "disposed";
+  readonly deliveryState:
+    | "pending"
+    | "delivered"
+    | "claimed"
+    | "acknowledged"
+    | "disposed"
+    | "undecided";
   readonly completionWake?: "always" | "settled_only";
   readonly deliveryTaskIds?: ReadonlyArray<NodeId>;
   readonly parentRunStatus?: "running" | "completed";
@@ -337,10 +343,14 @@ const seedParentWithTerminalTask = (input: {
             title: null,
             model: null,
             completionWake: input.completionWake ?? "settled_only",
-            completionDelivery: {
-              state: task.deliveryState,
-              observedByRunId: task.deliveryState === "acknowledged" ? input.runId : null,
-            },
+            ...(task.deliveryState === "undecided"
+              ? {}
+              : {
+                  completionDelivery: {
+                    state: task.deliveryState,
+                    observedByRunId: task.deliveryState === "acknowledged" ? input.runId : null,
+                  },
+                }),
             status: input.taskStatus ?? ("completed" as const),
             result: input.taskResult === undefined ? "child finished" : input.taskResult,
             startedAt: input.now,
@@ -1065,6 +1075,44 @@ it.layer(layerTest)("delegated completion delivery repairs", (it) => {
         ),
       );
     }),
+  );
+
+  it.effect.each(["running", "completed"] as const)(
+    "a wake upgrade offers an undecided terminal result when the parent run is %s",
+    (parentRunStatus) =>
+      Effect.gen(function* () {
+        const orchestrator = yield* Orchestrator.OrchestratorV2;
+        const now = yield* DateTime.now;
+        const threadId = ThreadId.make(`thread:wake-upgrade-undecided-${parentRunStatus}`);
+        const runId = RunId.make(`run:wake-upgrade-undecided-${parentRunStatus}`);
+        const taskId = NodeId.make(`node:wake-upgrade-undecided-${parentRunStatus}-task`);
+        // A wait returned this settled_only result before the row settled, and the parent's
+        // run may end before the wait upgrades the wake; either way the result is offered.
+        yield* seedParentWithTerminalTask({
+          threadId,
+          projectId: ProjectId.make(`project:wake-upgrade-undecided-${parentRunStatus}`),
+          runId,
+          rootNodeId: NodeId.make(`node:wake-upgrade-undecided-${parentRunStatus}-root`),
+          taskId,
+          deliveryState: "undecided",
+          completionWake: "settled_only",
+          parentRunStatus,
+          now,
+        });
+        yield* orchestrator.dispatch({
+          type: "delegated_task.wake-policy",
+          commandId: CommandId.make(`command:wake-upgrade-undecided-${parentRunStatus}`),
+          parentThreadId: threadId,
+          taskId,
+          completionWake: "always",
+        });
+        const projection = yield* orchestrator.getThreadProjection(threadId);
+        const task = projection.subagents.find((candidate) => candidate.id === taskId);
+        const parentRun = projection.runs.find((candidate) => candidate.id === runId);
+        assert.equal(task?.completionWake, "always");
+        assert.equal(task?.completionDelivery?.state, "claimed");
+        assert.deepEqual(parentRun?.delegatedCompletion?.delivery?.taskIds, [taskId]);
+      }),
   );
 
   it.effect.each(["settled", "foreign", "provider", "unpublished", "working", "changed"] as const)(

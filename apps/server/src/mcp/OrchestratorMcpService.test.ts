@@ -2680,9 +2680,48 @@ describe("OrchestratorMcpService provider resolution", () => {
   // The child's run.updated wakes the wait before the parent's row records the result, so the
   // wait's own read cannot acknowledge it; unacknowledged, the task held the parent's release.
   it.effect.each([
-    { row: "settles", timeoutMs: undefined, observed: ["done"], upgrades: [] },
-    { row: "never settles", timeoutMs: undefined, observed: [], upgrades: ["always"] },
-    { row: "outlives the wait's deadline", timeoutMs: 1_000, observed: [], upgrades: ["always"] },
+    {
+      row: "settles",
+      timeoutMs: undefined,
+      stall: false,
+      verifyFails: false,
+      observed: ["done"],
+      upgrades: [],
+    },
+    {
+      row: "never settles",
+      timeoutMs: undefined,
+      stall: false,
+      verifyFails: false,
+      observed: [],
+      upgrades: ["always"],
+    },
+    {
+      row: "outlives the wait's deadline",
+      timeoutMs: 1_000,
+      stall: false,
+      verifyFails: false,
+      observed: [],
+      upgrades: ["always"],
+    },
+    // The deadline bounds every step before the read, not only the wait for the row's event.
+    {
+      row: "cannot be looked up before the deadline",
+      timeoutMs: 1_000,
+      stall: true,
+      verifyFails: false,
+      observed: [],
+      upgrades: ["always"],
+    },
+    // The read that acknowledged the result is what returns, even when its check fails after.
+    {
+      row: "settles but its check fails",
+      timeoutMs: undefined,
+      stall: false,
+      verifyFails: true,
+      observed: ["revised"],
+      upgrades: ["always"],
+    },
   ] as const)("a task wait whose parent row $row after the child's result", (variant) =>
     Effect.gen(function* () {
       const childEvents = yield* Queue.unbounded<OrchestrationV2StoredEvent>();
@@ -2694,6 +2733,8 @@ describe("OrchestratorMcpService provider resolution", () => {
       let childDone = false;
       let rowSettled = false;
       let acknowledged = false;
+      // The row may settle with a newer result than the one the wait read.
+      let resultText = "done";
       const task = () => ({
         id: taskId,
         threadId: parentThreadId,
@@ -2705,7 +2746,7 @@ describe("OrchestratorMcpService provider resolution", () => {
         childThreadId,
         model: "gpt-5.4",
         status: rowSettled ? "completed" : "running",
-        result: rowSettled ? "done" : null,
+        result: rowSettled ? resultText : null,
         ...(acknowledged
           ? { completionDelivery: { state: "acknowledged", observedByRunId: parentRunId } }
           : {}),
@@ -2728,7 +2769,7 @@ describe("OrchestratorMcpService provider resolution", () => {
                   id: MessageId.make("message:mcp-settle-result"),
                   runId: childRunId,
                   role: "assistant",
-                  text: "done",
+                  text: resultText,
                   createdAt: DateTime.makeUnsafe(1),
                   updatedAt: DateTime.makeUnsafe(1),
                 },
@@ -2737,6 +2778,7 @@ describe("OrchestratorMcpService provider resolution", () => {
         }) as unknown as OrchestrationV2ThreadProjection;
       const settleRow = Effect.sync(() => {
         rowSettled = true;
+        if (variant.verifyFails) resultText = "revised";
         return {
           sequence: 4,
           event: { type: "subagent.updated", threadId: parentThreadId, payload: task() },
@@ -2746,12 +2788,21 @@ describe("OrchestratorMcpService provider resolution", () => {
         NodeServices.layer,
         NodeCrypto.layer,
         Layer.mock(ThreadManagementService.ThreadManagementService)({
-          getThreadEventSequence: () => Effect.succeed(0),
+          getThreadEventSequence: () =>
+            childDone && variant.stall
+              ? Deferred.succeed(parentSubscribed, undefined).pipe(Effect.andThen(Effect.never))
+              : Effect.succeed(0),
           hasReceipt: () => Effect.succeed(false),
           assertProviderInstanceEnabled: () => Effect.void,
           isProviderInstanceEnabledForProject: () => Effect.succeed(true),
           getThreadRecords: (threadId) =>
-            Effect.sync(() => (threadId === parentThreadId ? parentProjection([task()]) : child())),
+            Effect.suspend(() =>
+              threadId === parentThreadId && acknowledged && variant.verifyFails
+                ? Effect.fail(new OrchestratorProjectionError({ threadId }))
+                : Effect.succeed(
+                    threadId === parentThreadId ? parentProjection([task()]) : child(),
+                  ),
+            ),
           delegatedTaskResultPending: () => Effect.succeed(false),
           streamStoredEventsFrom: (input) => {
             if (input?.threadId === childThreadId && input.eventType === "run.updated") {
@@ -2763,7 +2814,7 @@ describe("OrchestratorMcpService provider resolution", () => {
             // The row settles only after the wait has already returned the child's result.
             if (input?.threadId === parentThreadId && input.eventType === "subagent.updated") {
               return Stream.suspend(() =>
-                childDone && variant.row === "settles"
+                childDone && variant.observed.length > 0
                   ? Stream.fromEffect(settleRow).pipe(Stream.concat(Stream.never))
                   : Stream.fromEffect(Deferred.succeed(parentSubscribed, undefined)).pipe(
                       Stream.drain,
@@ -2820,14 +2871,14 @@ describe("OrchestratorMcpService provider resolution", () => {
           sequence: 3,
           event: { type: "run.updated", threadId: childThreadId, payload: { id: childRunId } },
         } as unknown as OrchestrationV2StoredEvent);
-        if (variant.row !== "settles") {
+        if (variant.observed.length === 0) {
           yield* Deferred.await(parentSubscribed);
           yield* Effect.yieldNow;
           yield* TestClock.adjust(variant.timeoutMs === undefined ? Duration.seconds(10) : 1);
         }
         const result = yield* Fiber.join(waiting);
         assert.equal(result.status, "completed");
-        assert.equal(result.summary, "done");
+        assert.equal(result.summary, variant.observed[0] ?? "done");
         assert.deepEqual(
           yield* Ref.get(observed),
           variant.observed.map((text) => resultFingerprint(text)),

@@ -3287,22 +3287,25 @@ const make = Effect.gen(function* () {
       ),
     );
     if (Option.isSome(waited) && delivered(waited)) {
-      // A result left unacknowledged, or a cancel while the row settles, upgrades the wake, so
-      // the result is delivered again rather than holding the task undelivered forever.
+      // An unacknowledged result, a failed read or a cancel upgrades the wake, so the result is
+      // delivered rather than holding the task undelivered; the planner skips an acknowledged one.
       const settled = yield* restore(
         acknowledgeOnceRowSettles(scope, taskId, reader, waited.value, deadlineMs),
-      ).pipe(Effect.onInterrupt(() => upgradeWake));
-      if (!settled.acknowledged) yield* upgradeWake;
+      ).pipe(
+        Effect.onExit((exit) =>
+          Exit.isSuccess(exit) && exit.value.acknowledged ? Effect.void : upgradeWake,
+        ),
+      );
       return settled.result;
     }
     return yield* restore(readTask(scope, taskId, Option.isNone(waited), reader));
   });
 
   /**
-   * A wait can return the child's finished run before the parent's task row records it, so its
-   * read cannot be acknowledged yet. Until the caller's deadline this waits for the row to settle
-   * and acknowledges through a fresh read; `acknowledged` says whether the row's delivery is now
-   * settled, so the caller can upgrade the wake when it is not.
+   * A wait can return the child's run before the parent's row records it, so its read cannot be
+   * acknowledged yet. Within the caller's deadline this waits for the row, then reads it once,
+   * uninterruptibly, so the result it acknowledges is the one returned; `acknowledged` false
+   * tells the caller to upgrade the wake so the result is still delivered.
    */
   const acknowledgeOnceRowSettles = Effect.fn("OrchestratorMcpService.acknowledgeOnceRowSettles")(
     function* (
@@ -3315,19 +3318,22 @@ const make = Effect.gen(function* () {
       const loadRow = loadTasks(scope.thread.threadId, [taskId]).pipe(
         Effect.map((rows) => rows.find((candidate) => candidate.id === taskId)),
       );
-      const deliverySettled = (task: OrchestrationV2Subagent) =>
+      const deliverySettled = (task: OrchestrationV2Subagent | undefined) =>
+        task === undefined ||
         TASK_DELIVERY_SETTLED_STATES.has(task.completionDelivery?.state ?? "");
-      const afterSequence = yield* threadManagement.getThreadEventSequence(scope.thread.threadId);
-      const row = yield* loadRow;
-      if (row === undefined) return { result: returned, acknowledged: true };
-      if (deliverySettled(row)) return { result: returned, acknowledged: true };
-      if (!isTerminalDelegatedTaskStatus(row.status)) {
-        const remainingMs = Math.min(
-          TASK_ROW_SETTLE_TIMEOUT_MS,
-          deadlineMs - (yield* monotonicMillis),
-        );
-        if (remainingMs <= 0) return { result: returned, acknowledged: false };
-        const settledEvent = yield* threadManagement
+      const logFailure = (stage: string) => (error: unknown) =>
+        Effect.logWarning("orchestrator-mcp.delegate-task.acknowledge-after-settle-failed", {
+          threadId: scope.thread.threadId,
+          taskId,
+          stage,
+          error,
+        });
+      const rowSettles = Effect.gen(function* () {
+        const afterSequence = yield* threadManagement.getThreadEventSequence(scope.thread.threadId);
+        const row = yield* loadRow;
+        if (row === undefined || deliverySettled(row)) return "settled" as const;
+        if (isTerminalDelegatedTaskStatus(row.status)) return "terminal" as const;
+        yield* threadManagement
           .streamStoredEventsFrom({
             threadId: scope.thread.threadId,
             afterSequence,
@@ -3341,25 +3347,34 @@ const make = Effect.gen(function* () {
                 isTerminalDelegatedTaskStatus(event.payload.status),
             ),
             Stream.runHead,
-            Effect.timeoutOption(Duration.millis(remainingMs)),
-            Effect.map(Option.flatten),
           );
-        if (Option.isNone(settledEvent)) return { result: returned, acknowledged: false };
-      }
-      const result = yield* readTask(scope, taskId, false, reader);
-      const reread = yield* loadRow;
-      return { result, acknowledged: reread === undefined || deliverySettled(reread) };
+        return "terminal" as const;
+      });
+      // Nothing before the read below has an effect, so the deadline may cut any of it short.
+      const remainingMs = Math.min(
+        TASK_ROW_SETTLE_TIMEOUT_MS,
+        deadlineMs - (yield* monotonicMillis),
+      );
+      const outcome =
+        remainingMs <= 0
+          ? Option.none()
+          : yield* rowSettles.pipe(
+              Effect.timeoutOption(Duration.millis(remainingMs)),
+              Effect.catch((error) => logFailure("settle")(error).pipe(Effect.as(Option.none()))),
+            );
+      if (Option.isNone(outcome)) return { result: returned, acknowledged: false };
+      if (outcome.value === "settled") return { result: returned, acknowledged: true };
+      return yield* Effect.uninterruptible(
+        Effect.gen(function* () {
+          const result = yield* readTask(scope, taskId, false, reader);
+          const acknowledged = yield* loadRow.pipe(
+            Effect.map(deliverySettled),
+            Effect.catch((error) => logFailure("verify")(error).pipe(Effect.as(false))),
+          );
+          return { result, acknowledged };
+        }),
+      );
     },
-    (effect, scope, taskId, _reader, returned) =>
-      effect.pipe(
-        Effect.catch((error) =>
-          Effect.logWarning("orchestrator-mcp.delegate-task.acknowledge-after-settle-failed", {
-            threadId: scope.thread.threadId,
-            taskId,
-            error,
-          }).pipe(Effect.as({ result: returned, acknowledged: false })),
-        ),
-      ),
   );
 
   /**
