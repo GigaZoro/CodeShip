@@ -18,6 +18,7 @@ const runFile = NodeUtil.promisify(NodeChildProcess.execFile);
 export const BackupLinks = Context.Reference<{
   limit: (cwd: string, signal: AbortSignal) => Promise<bigint>;
   link: typeof NodeFSP.link;
+  lstat?: typeof NodeFSP.lstat;
 }>("t3/workspace/BackupLinks", {
   defaultValue: () => ({
     limit: async (cwd, signal) => {
@@ -40,8 +41,7 @@ const backupName = Schema.NonEmptyString.check(
     (name) =>
       !NodePath.isAbsolute(name) &&
       !name.includes("\0") &&
-      !name.includes("\\") &&
-      !(windowsSetupHost && name.includes(":")) &&
+      !(windowsSetupHost && (name.includes("\\") || name.includes(":"))) &&
       !name
         .split("/")
         .some((part) => !part || part === "." || part === ".." || part.toLowerCase() === ".git"),
@@ -211,6 +211,20 @@ export type BackupGroup = {
 };
 
 export const inodeKey = (st: NodeFS.BigIntStats) => `${st.dev}/${st.ino}`;
+
+export function createEntryBudget(maxEntries: number) {
+  let total = 0;
+  return {
+    seed(initialCount: number): boolean {
+      total = initialCount;
+      return total > maxEntries;
+    },
+    add(childCount: number): boolean {
+      total += childCount;
+      return total > maxEntries;
+    },
+  };
+}
 
 // A failed publication can leave the backup as the only surviving version. Verify both
 // versions before removing even one alias, then account for each unlink in the group.
