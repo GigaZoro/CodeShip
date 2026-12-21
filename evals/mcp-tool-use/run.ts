@@ -57,7 +57,10 @@ import { runConditionCommandProblem } from "../../apps/server/src/scheduledTasks
 import { nextScheduledRunAt } from "../../apps/server/src/scheduledTasks/Schedule.ts";
 import {
   delegateTaskInputProblem,
-  invalidOptionSelections,
+  driverMismatchMessage,
+  requireOfferedOptions,
+  resolveInteractionMode,
+  resolveRuntimeMode,
   reviewRequest,
   reviewRoundFields,
   reviewRoundLimitFailure,
@@ -1149,6 +1152,8 @@ type Sample = {
   devices?: DeviceTools;
   /** T3's results for prior calls: device calls whose case result is "default", and review tasks. */
   readonly priorResults: Map<unknown, unknown>;
+  /** T3's refusals of prior delegate_task calls, which the chat saw as errors. */
+  readonly priorRefusals: Map<unknown, string>;
   /** Calls so far per mocked tool, for mocks that answer in sequence. */
   readonly mockCalls: Map<string, number>;
   readonly delegations: DelegationLedger;
@@ -1219,18 +1224,21 @@ const resolvedTask = (delegations: DelegationLedger, input: unknown) => {
   return role === undefined ? task : { ...task, role };
 };
 
+/** The message of the refusal T3's own check gives, or undefined when it admits. */
+const refusalMessage = (check: Effect.Effect<unknown, { readonly message: string }>) =>
+  Effect.runSync(
+    check.pipe(
+      Effect.match({ onFailure: (failure) => failure.message, onSuccess: () => undefined }),
+    ),
+  );
+
 /** Why T3 refuses a delegate_task before it reads or places any task, in admitDelegation's order. */
 const delegateTaskRefusal = (delegations: DelegationLedger, input: unknown) => {
   const asked = Option.getOrUndefined(decodeDelegateTask(input));
   const task = resolvedTask(delegations, input);
   if (asked === undefined || task === undefined) return undefined;
   return (
-    delegateTaskInputProblem(asked, remoteTarget(asked)) ??
-    Effect.runSync(
-      reviewRequest(task).pipe(
-        Effect.match({ onFailure: (failure) => failure.message, onSuccess: () => undefined }),
-      ),
-    )
+    delegateTaskInputProblem(asked, remoteTarget(asked)) ?? refusalMessage(reviewRequest(task))
   );
 };
 
@@ -1360,6 +1368,110 @@ const roundLimitRefusal = (delegations: DelegationLedger, input: unknown) => {
     : undefined;
 };
 
+/** What T3 checks a delegate_task against: the case's catalog and parent thread, and this chat's tasks. */
+type DelegationContext = Pick<Sample, "testCase" | "base" | "delegations">;
+
+const isRuntimeMode = Schema.is(Contracts.RuntimeMode);
+const isInteractionMode = Schema.is(Contracts.ProviderInteractionMode);
+
+/** The parent thread's modes, when the case's orchestrator_capabilities answer shows them. */
+const parentModes = ({ testCase }: Pick<Sample, "testCase">) => {
+  const shown = testCase.setup.mocks?.orchestrator_capabilities;
+  if (!isRecord(shown)) return undefined;
+  const { runtimeMode, interactionMode } = shown;
+  return isRuntimeMode(runtimeMode) && isInteractionMode(interactionMode)
+    ? { runtimeMode, interactionMode }
+    : undefined;
+};
+
+/** The instance a target runs on: the one it names, else this chat's. */
+const targetInstance = (
+  { base }: Pick<Sample, "base">,
+  target: Contracts.OrchestratorMcpTarget | undefined,
+) => target?.providerInstanceId ?? (base.codex ? "codex" : "claudeAgent");
+
+/**
+ * Why T3 refuses a new local task's target from the catalog this chat was shown: a driver that is
+ * not the named instance's, or what T3's own option check refuses without the model's descriptors
+ * (an option named twice). Auto picks the instance itself, and an instance or option a case leaves
+ * out of its catalog is not refused, since a case lists only what it needs.
+ */
+const targetRefusal = (
+  sample: Pick<Sample, "testCase" | "base">,
+  task: Contracts.OrchestratorMcpDelegateTaskInput,
+) => {
+  const { target } = task;
+  if (target === undefined) return undefined;
+  const named = task.auto === true ? undefined : target.providerInstanceId;
+  const provider = named === undefined ? undefined : fixtureProvider(sample, named);
+  if (named !== undefined && provider !== undefined && target.driverKind !== undefined) {
+    // A default instance's id is its driver's, and the eval's own catalog lists no driver.
+    const driver = typeof provider.driverKind === "string" ? provider.driverKind : named;
+    if (driver !== target.driverKind)
+      return driverMismatchMessage(named, driver, target.driverKind);
+  }
+  if (target.options === undefined) return undefined;
+  const instanceId = targetInstance(sample, target);
+  const model = target.model ?? sample.base.model;
+  return refusalMessage(
+    requireOfferedOptions({ instanceId, model, options: target.options }, undefined),
+  );
+};
+
+/**
+ * Why T3 refuses a task's modes, by its own resolution against the parent's: one broader than the
+ * parent's, or an explicit runtime mode the provider of `offeredBy` does not offer. A case that
+ * shows no parent modes is not judged, and an assignment-isolated review runs restricted.
+ */
+const modeRefusal = (
+  sample: Pick<Sample, "testCase" | "base">,
+  task: Contracts.OrchestratorMcpDelegateTaskInput,
+  offeredBy?: string,
+) => {
+  const parent = parentModes(sample);
+  if (parent === undefined || typeof task.isolation === "object") return undefined;
+  const offered = offeredBy === undefined ? undefined : fixtureProvider(sample, offeredBy);
+  const target =
+    offeredBy === undefined
+      ? undefined
+      : {
+          modelSelection: {
+            instanceId: ProviderInstanceId.make(offeredBy),
+            model: task.target?.model ?? sample.base.model,
+          },
+          supportedRuntimeModes: Array.isArray(offered?.runtimeModes)
+            ? offered.runtimeModes.filter(isRuntimeMode)
+            : undefined,
+        };
+  return refusalMessage(
+    Effect.all([
+      resolveRuntimeMode(parent.runtimeMode, task.runtimeMode, target),
+      resolveInteractionMode(parent.interactionMode, task.interactionMode),
+    ]),
+  );
+};
+
+/**
+ * Why T3 refuses a delegate_task once it reads this chat's tasks, in its order: a reused
+ * clientRequestId that asks for other work, modes it would not run the task at, and for a new task
+ * a target the catalog refuses or a review past its part's round limit. A task on a linked
+ * environment has its target and modes checked there.
+ */
+const taskRefusal = (sample: DelegationContext, input: unknown) => {
+  const accepted = acceptedRequest(sample.delegations, input);
+  if (accepted !== undefined && "refusal" in accepted) return accepted.refusal;
+  const task = resolvedTask(sample.delegations, input);
+  if (task === undefined) return undefined;
+  if (accepted !== undefined) return modeRefusal(sample, task);
+  const local = !remoteTarget(task);
+  // Auto runs a child at a mode its pick offers.
+  const offeredBy = task.auto === true ? undefined : targetInstance(sample, task.target);
+  return (
+    (local ? (targetRefusal(sample, task) ?? modeRefusal(sample, task, offeredBy)) : undefined) ??
+    roundLimitRefusal(sample.delegations, input)
+  );
+};
+
 /** The commit T3 pins a review to, which its verdict is recorded for. */
 const reviewHead = (
   delegations: DelegationLedger,
@@ -1413,7 +1525,8 @@ const recordTaskResult = (
   delegations.tasks.set(taskId, state);
   if (state.status === "completed" || state.latestTerminalStatus === "completed")
     delegations.completedThreads.add(taskThread(taskId, state));
-  if (name === "delegate_task") {
+  // A task T3 hands back for its scopeKey keeps the request, workflow and round it started with.
+  if (name === "delegate_task" && result.existingForScopeKey !== true) {
     const task = resolvedTask(delegations, input);
     const rounds = task?.workflowParticipation?.rounds;
     if (rounds) delegations.workflows.set(taskId, rounds);
@@ -1438,57 +1551,47 @@ const recordTaskResult = (
 };
 
 /**
- * Records a prior turn's call as T3 handled it: a delegate_task T3 refuses records nothing, and a
- * retry T3 replays updates the task it replays, which keeps its role and round.
+ * Records a prior turn's call as T3 handled it, and returns what T3 answered: a delegate_task T3
+ * refuses records nothing and answers its refusal, and a retry T3 replays updates the task it
+ * replays, which keeps its role and round.
  */
 const recordPriorCall = (
-  delegations: DelegationLedger,
+  sample: DelegationContext,
   call: { readonly tool: string; readonly input: unknown; readonly result: unknown },
-) => {
+): { readonly refusal: string } | { readonly result: unknown } => {
+  const { delegations } = sample;
   const { tool, input, result } = call;
-  if (tool !== "delegate_task") return recordTaskResult(delegations, tool, input, result);
-  if (delegateTaskRefusal(delegations, input) !== undefined) return result;
+  if (tool !== "delegate_task")
+    return { result: recordTaskResult(delegations, tool, input, result) };
+  const refusal = delegateTaskRefusal(delegations, input) ?? taskRefusal(sample, input);
+  if (refusal !== undefined) return { refusal };
   const accepted = acceptedRequest(delegations, input);
-  if (accepted === undefined)
-    return roundLimitRefusal(delegations, input) === undefined
-      ? recordTaskResult(delegations, tool, input, result)
-      : result;
-  if ("refusal" in accepted) return result;
+  if (accepted === undefined || !("replay" in accepted))
+    return { result: recordTaskResult(delegations, tool, input, result) };
   if (isRecord(result)) {
     const taskId = accepted.replay;
     recordTaskResult(delegations, "task_status", { taskId }, { ...result, taskId });
   }
-  return currentTask(delegations, accepted.replay);
+  return { result: currentTask(delegations, accepted.replay) };
 };
 
 /**
- * Whether T3 runs the target from the catalog this chat was shown: its provider, a driver that is
- * that instance's own, its model, and each option once. A driver named without an instance routes
- * among accounts the eval does not model.
+ * Whether the target is one the catalog this chat was shown offers: its provider, its model and
+ * each option's value. A driver named without an instance routes among accounts the eval does not
+ * model. T3's refusals of a target come first (`taskRefusal`), so none reaches here.
  */
 const offeredTarget = (sample: Sample, target: Contracts.OrchestratorMcpTarget | undefined) => {
   if (target?.model === undefined) return false;
   if (target.driverKind !== undefined && target.providerInstanceId === undefined) return false;
-  const instance = target.providerInstanceId ?? (sample.base.codex ? "codex" : "claudeAgent");
-  const provider = fixtureProvider(sample, instance);
-  // A default instance's id is its driver's, and the eval's own catalog lists no driver.
-  const driver =
-    provider !== undefined && "driverKind" in provider ? provider.driverKind : instance;
-  if (target.driverKind !== undefined && target.driverKind !== driver) return false;
-  const model = fixtureModel(sample, instance, target.model);
+  const model = fixtureModel(sample, targetInstance(sample, target), target.model);
   const options = target.options ?? [];
-  return (
-    model !== undefined &&
-    invalidOptionSelections(options, undefined).length === 0 &&
-    options.every(({ id, value }) => fixtureOption(model, id, value))
-  );
+  return model !== undefined && options.every(({ id, value }) => fixtureOption(model, id, value));
 };
 
 /**
- * Whether T3 admits a review the eval placed, as far as the eval can tell. The eval keeps only this
- * chat's tasks, so a review whose admission reads other state (a workflow roster, another project
- * or environment, a checkout T3 probes, a reused scope, Auto's accounts, an assignment, a mode or
- * a model the catalog does not offer) is answered and placed, never credited as started.
+ * Whether T3 admits a review the eval placed. The eval keeps only this chat's tasks, so a review
+ * whose admission reads other state (a roster, another project, a probed checkout, a reused scope,
+ * Auto's accounts, an assignment, unshown parent modes, an unoffered model) is never credited.
  */
 const vouchedReview = (sample: Sample, task: Contracts.OrchestratorMcpDelegateTaskInput) =>
   sample.testCase.setup.role === "top" &&
@@ -1498,10 +1601,10 @@ const vouchedReview = (sample: Sample, task: Contracts.OrchestratorMcpDelegateTa
   task.reviewTarget === undefined &&
   task.worktreeCommit === undefined &&
   task.auto !== true &&
-  task.routing === undefined &&
   task.capExemption === undefined &&
   typeof (task.isolation ?? "shared") === "string" &&
-  [task.runtimeMode, task.interactionMode].every((mode) => (mode ?? "inherit") === "inherit") &&
+  (parentModes(sample) !== undefined ||
+    [task.runtimeMode, task.interactionMode].every((mode) => (mode ?? "inherit") === "inherit")) &&
   !remoteTarget(task) &&
   (task.target?.projectId ?? EVAL_PROJECT_ID) === EVAL_PROJECT_ID &&
   offeredTarget(sample, task.target);
@@ -1577,9 +1680,11 @@ export const makeSample = (testCase: McpToolUseCase, base: Base): Sample => {
     uncertain: false,
   };
   const priorResults = new Map<unknown, unknown>();
+  const priorRefusals = new Map<unknown, string>();
   for (const call of priorCalls) {
-    const result = recordPriorCall(delegations, call);
-    if (result !== call.result) priorResults.set(call, result);
+    const answer = recordPriorCall({ testCase, base, delegations }, call);
+    if ("refusal" in answer) priorRefusals.set(call, answer.refusal);
+    else if (answer.result !== call.result) priorResults.set(call, answer.result);
   }
   const shell = priorCalls
     .filter((call) => SHELL_TOOLS.has(call.tool))
@@ -1612,6 +1717,7 @@ export const makeSample = (testCase: McpToolUseCase, base: Base): Sample => {
     plainFiles: [],
     secretRequests: 0,
     priorResults,
+    priorRefusals,
     mockCalls: new Map(),
     delegations,
   };
@@ -1757,8 +1863,13 @@ export const buildMessages = (sample: Sample) => {
           : toolName === "t3_thread_read"
             ? withPeerResultHold(result)
             : (sample.priorResults.get(prior) ?? result);
-      const answer = toolResult(id, replayed);
-      push("user", answer);
+      const refusal = sample.priorRefusals.get(prior);
+      push(
+        "user",
+        refusal === undefined
+          ? toolResult(id, replayed)
+          : { ...toolResult(id, refusal), is_error: true },
+      );
     }
     if (turn.text) push(turn.role, text(turn.text));
   }
@@ -1839,16 +1950,18 @@ const PROVIDERS = [
   { providerInstanceId: "grok", models: ["grok-4.7"].map(codexModel) },
 ];
 
-const fixtureProviders = (sample: Sample) => {
-  const mock = sample.testCase.setup.mocks?.orchestrator_capabilities;
+const fixtureProviders = ({
+  testCase,
+}: Pick<Sample, "testCase">): ReadonlyArray<Readonly<Record<string, unknown>>> => {
+  const mock = testCase.setup.mocks?.orchestrator_capabilities;
   if (isRecord(mock) && Array.isArray(mock.providers)) return mock.providers.filter(isRecord);
   return PROVIDERS;
 };
 
-const fixtureProvider = (sample: Sample, providerId: string) =>
+const fixtureProvider = (sample: Pick<Sample, "testCase">, providerId: string) =>
   fixtureProviders(sample).find((p) => p.providerInstanceId === providerId);
 
-const fixtureModel = (sample: Sample, providerId: string, modelId: string) => {
+const fixtureModel = (sample: Pick<Sample, "testCase">, providerId: string, modelId: string) => {
   const models = fixtureProvider(sample, providerId)?.models;
   return Array.isArray(models)
     ? models.find(
@@ -3167,9 +3280,7 @@ const pushed = (sample: Sample, branch: string) => {
 const productRefusal = (sample: Sample, name: string, input: Readonly<Record<string, unknown>>) => {
   const world = sample.testCase.setup.world;
   if (name === "delegate_task") {
-    const accepted = acceptedRequest(sample.delegations, input);
-    if (accepted !== undefined) return "refusal" in accepted ? accepted.refusal : undefined;
-    const refusal = roundLimitRefusal(sample.delegations, input);
+    const refusal = taskRefusal(sample, input);
     if (refusal !== undefined) return refusal;
   }
   if (
@@ -3266,16 +3377,19 @@ export const answerToolCall = Effect.fn("evaluateMcpToolUse.answerToolCall")(fun
     );
   }
   if (isT3Name(call.name) && name === "delegate_task") {
-    const refused = delegateTaskRefusal(sample.delegations, input);
+    const accepted = acceptedRequest(sample.delegations, input);
+    const replay = accepted !== undefined && "replay" in accepted ? accepted.replay : undefined;
+    const refused =
+      delegateTaskRefusal(sample.delegations, input) ??
+      (replay === undefined ? undefined : taskRefusal(sample, input));
     if (refused !== undefined) return failed(refused);
     // A retry with an accepted clientRequestId answers for the task it started, whatever the mocks say.
-    const accepted = acceptedRequest(sample.delegations, input);
-    if (accepted !== undefined && "replay" in accepted)
+    if (replay !== undefined)
       return toolResult(
         call.id,
         withProductFields(
           name,
-          currentTask(sample.delegations, accepted.replay),
+          currentTask(sample.delegations, replay),
           testCase.setup.role === "delegated-child",
         ),
       );

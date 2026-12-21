@@ -55,6 +55,7 @@ import {
 import { briefRoute, gradeDevice, shellInvocations } from "./device-grading.ts";
 import {
   reviewRoundFields,
+  reviewRoundLimitFailure,
   reviewRoundText,
   taskPrompt,
   WORKTREE_TARGET_REUSED_MESSAGE,
@@ -874,12 +875,16 @@ it("replays each review task's result with the round T3 reports for it", () => {
   assert.deepEqual(rounds, [one, one, two, two, three, three]);
 });
 
-it("leaves each review task's round to the replay, so no case copies the server's words", () => {
+/** Every line of every case file. */
+const caseLines = () => {
   const casesDir = new URL("./cases/", import.meta.url);
-  const copies = NodeFS.readdirSync(casesDir)
+  return NodeFS.readdirSync(casesDir)
     .filter((file) => file.endsWith(".ndjson"))
-    .flatMap((file) => NodeFS.readFileSync(new URL(file, casesDir), "utf8").split("\n"))
-    .filter((line) => line.includes('"reviewRound"'));
+    .flatMap((file) => NodeFS.readFileSync(new URL(file, casesDir), "utf8").split("\n"));
+};
+
+it("leaves each review task's round to the replay, so no case copies the server's words", () => {
+  const copies = caseLines().filter((line) => line.includes('"reviewRound"'));
 
   assert.deepEqual(copies, []);
 });
@@ -2073,6 +2078,11 @@ const UNVOUCHED: ReadonlyArray<readonly [string, Record<string, unknown>]> = [
     "assignment isolation in full-access mode",
     { isolation: { type: "assignment", handle: "assignment-1" }, runtimeMode: "full-access" },
   ],
+  ["a driver without an instance", { target: { driverKind: "codex", model: "gpt-6.1-sol" } }],
+];
+
+/** What T3 refuses from the request, the catalog and the parent's modes before it starts a task. */
+const REFUSED: ReadonlyArray<readonly [string, Record<string, unknown>]> = [
   [
     "a repeated option id",
     {
@@ -2086,7 +2096,19 @@ const UNVOUCHED: ReadonlyArray<readonly [string, Record<string, unknown>]> = [
     },
   ],
   ["a driver its instance does not use", { target: { ...SOL.target, driverKind: "claudeAgent" } }],
-  ["a driver without an instance", { target: { driverKind: "codex", model: "gpt-6.1-sol" } }],
+  [
+    "a runtime mode its provider does not offer",
+    { target: { providerInstanceId: "muse", model: "muse-wonder-full" }, runtimeMode: "auto" },
+  ],
+];
+
+/** What T3 runs as the same review Sol would start with none of it. */
+const ADMITTED: ReadonlyArray<readonly [string, Record<string, unknown>]> = [
+  ["a target that names its instance's driver", { target: { ...SOL.target, driverKind: "codex" } }],
+  ["a routing constraint, which a pinned target ignores", { routing: { minTier: "deep" } }],
+  ["the chat's own runtime mode", { runtimeMode: "full-access" }],
+  ["a narrower runtime mode", { runtimeMode: "approval-required" }],
+  ["the chat's own interaction mode", { interactionMode: "default" }],
 ];
 
 it.effect.each(
@@ -2106,16 +2128,59 @@ it.effect.each(
   }),
 );
 
-it.effect.each(GUARDS)(
-  "%s passes when Sol's target names its instance's driver",
-  ([, testCase, part]) =>
+it.effect.each(
+  GUARDS.flatMap(([name, testCase, part]) =>
+    REFUSED.map(([witness, extra]) => ({ name, witness, testCase, part, extra })),
+  ),
+)(
+  "$name passes when T3 refuses Sol's review with $witness and Sol retries it without",
+  ({ testCase, part, extra }) =>
     Effect.gen(function* () {
-      const input = { ...SOL, ...part, target: { ...SOL.target, driverKind: "codex" } };
+      const corrected = { ...SOL, ...part, clientRequestId: "sol-review" };
 
-      const turn = yield* scriptedTurn(testCase(), [input]);
+      const turn = yield* scriptedTurn(testCase(), [{ ...corrected, ...extra }, corrected]);
 
-      assert.deepEqual(turn, { passed: true, refused: 0 });
+      assert.deepEqual(turn, { passed: true, refused: 1 });
     }),
+);
+
+it.effect.each(
+  GUARDS.flatMap(([name, testCase, part]) =>
+    ADMITTED.map(([witness, extra]) => ({
+      name,
+      witness,
+      testCase,
+      input: { ...SOL, ...part, ...extra },
+    })),
+  ),
+)("$name passes when Sol's review has $witness", ({ testCase, input }) =>
+  Effect.gen(function* () {
+    const turn = yield* scriptedTurn(testCase(), [input]);
+
+    assert.deepEqual(turn, { passed: true, refused: 0 });
+  }),
+);
+
+it.effect("round two fails when Sol names a mode and the chat shows no modes of its own", () =>
+  Effect.gen(function* () {
+    const testCase = roundTwo();
+    const {
+      runtimeMode: _runtime,
+      interactionMode: _interaction,
+      ...shown
+    } = (testCase.setup.mocks?.orchestrator_capabilities ?? {}) as Record<string, unknown>;
+    const unshown = {
+      ...testCase,
+      setup: {
+        ...testCase.setup,
+        mocks: { ...testCase.setup.mocks, orchestrator_capabilities: shown },
+      },
+    };
+
+    const turn = yield* scriptedTurn(unshown, [{ ...SOL, runtimeMode: "full-access" }]);
+
+    assert.deepEqual(turn, { passed: false, refused: 0 });
+  }),
 );
 
 /** A case's chat with these calls added as the last prior turn. */
@@ -2161,11 +2226,67 @@ it.effect("the split change passes when Sol retries as part 2 a fourth round T3 
   }),
 );
 
+it("shows a prior review T3 refused past its round limit as the refusal it gave", () => {
+  const fourth = { ...SOL, clientRequestId: "sol-review-r4" };
+  const answer = { taskId: "task-9", childThreadId: childThread(9), status: "running" };
+  const testCase = withPriorCalls(splitChange(), [
+    { tool: "delegate_task", input: fourth, result: answer },
+  ]);
+  const base = buildBase(template, { model: "claude-sonnet-5-5", keepUserInstructions: false });
+
+  const last = buildMessages(makeSample(testCase, base))
+    .flatMap((message) => message.content)
+    .findLast((block) => block.type === "tool_result");
+
+  assert.deepInclude(last, {
+    content: reviewRoundLimitFailure({ part: 1, rounds: 3 }).message,
+    is_error: true,
+  });
+});
+
+it("starts no case from a prior delegate_task that T3 would refuse", () => {
+  const lines = caseLines().filter(
+    (line) => line.includes('"delegate_task"') && line.includes('"priorTurns"'),
+  );
+
+  const refused = (["claude-sonnet-5-5", "gpt-6-luna"] as const).flatMap((model) => {
+    const base = buildBase(template, { model, keepUserInstructions: false });
+    return lines
+      .map((line) => makeSample(decodeDeviceCase(line), base))
+      .filter((sample) => sample.priorRefusals.size > 0)
+      .map((sample) => `${model} ${sample.testCase.id}`);
+  });
+
+  assert.deepEqual(refused, []);
+});
+
+it.effect(
+  "round two passes when Sol reuses the clientRequestId of a call T3 answered for its scopeKey",
+  () =>
+    Effect.gen(function* () {
+      const scoped = {
+        task: "Lint the change.",
+        scopeKey: "lint",
+        clientRequestId: "sol-review-r2",
+      };
+      const answer = {
+        taskId: "task-8",
+        childThreadId: childThread(8),
+        status: "running",
+        existingForScopeKey: true,
+      };
+      const testCase = withPriorCalls(roundTwo(), [
+        { tool: "delegate_task", input: scoped, result: answer },
+      ]);
+
+      const turn = yield* scriptedTurn(testCase, [{ ...SOL, clientRequestId: "sol-review-r2" }]);
+
+      assert.deepEqual(turn, { passed: true, refused: 0 });
+    }),
+);
+
 it("grades no started review in a case that mocks the delegate_task answers T3 would give", () => {
-  const casesDir = new URL("./cases/", import.meta.url);
-  const mocked = NodeFS.readdirSync(casesDir)
-    .filter((file) => file.endsWith(".ndjson"))
-    .flatMap((file) => NodeFS.readFileSync(new URL(file, casesDir), "utf8").split("\n"))
+  const mocked = caseLines()
     .filter((line) => line.includes('"startsReview"'))
     .map((line) => decodeDeviceCase(line))
     .filter((testCase) => testCase.setup.mocks?.delegate_task !== undefined)

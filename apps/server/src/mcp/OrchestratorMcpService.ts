@@ -249,6 +249,7 @@ import {
   advertisedSlug,
   delegateTaskInputProblem,
   delegatedTaskRolePreference,
+  driverMismatchMessage,
   findAdvertisedModel,
   interactionModeRank,
   overrideOptions,
@@ -2718,7 +2719,7 @@ const make = Effect.gen(function* () {
     if (requestedDriver !== undefined && provider.driver !== requestedDriver) {
       return yield* failure(
         "invalid_request",
-        `Provider instance ${instanceId} uses driver ${provider.driver}, not ${requestedDriver}.`,
+        driverMismatchMessage(instanceId, provider.driver, requestedDriver),
       );
     }
     const constraints = [

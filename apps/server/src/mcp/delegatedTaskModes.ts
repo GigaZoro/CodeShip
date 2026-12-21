@@ -124,7 +124,7 @@ export const advertisedSlug = (provider: ServerProvider | undefined, model: stri
   (provider === undefined ? undefined : findAdvertisedModel(provider, model))?.slug ?? model;
 
 /** Skip checks without descriptors; reject duplicate IDs because consumers disagree on precedence. */
-export function invalidOptionSelections(
+function invalidOptionSelections(
   selections: ReadonlyArray<ProviderOptionSelection>,
   descriptors: ReadonlyArray<ProviderOptionDescriptor> | undefined,
 ): ReadonlyArray<string> {
@@ -335,6 +335,10 @@ export function delegateTaskInputProblem(
 /** The refusal of a retry whose worktree commit or destination differs from its accepted task's. */
 export const WORKTREE_TARGET_REUSED_MESSAGE =
   "This clientRequestId was accepted with a different worktree commit or destination. Use a new clientRequestId.";
+
+/** The refusal of a target whose driverKind is not the driver of the instance it names. */
+export const driverMismatchMessage = (instanceId: string, driver: string, requested: string) =>
+  `Provider instance ${instanceId} uses driver ${driver}, not ${requested}.`;
 
 /** Whether a delegate_task target picks its provider or model rather than leaving that to Auto. */
 export function namesProvider(target: OrchestratorMcpDelegateTaskInput["target"]): boolean {
