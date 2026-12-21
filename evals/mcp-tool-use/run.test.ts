@@ -2073,6 +2073,20 @@ const UNVOUCHED: ReadonlyArray<readonly [string, Record<string, unknown>]> = [
     "assignment isolation in full-access mode",
     { isolation: { type: "assignment", handle: "assignment-1" }, runtimeMode: "full-access" },
   ],
+  [
+    "a repeated option id",
+    {
+      target: {
+        ...SOL.target,
+        options: [
+          { id: "reasoningEffort", value: "high" },
+          { id: "reasoningEffort", value: "low" },
+        ],
+      },
+    },
+  ],
+  ["a driver its instance does not use", { target: { ...SOL.target, driverKind: "claudeAgent" } }],
+  ["a driver without an instance", { target: { driverKind: "codex", model: "gpt-6.1-sol" } }],
 ];
 
 it.effect.each(
@@ -2090,6 +2104,18 @@ it.effect.each(
 
     assert.deepEqual(turn, { passed: false, refused: 0 });
   }),
+);
+
+it.effect.each(GUARDS)(
+  "%s passes when Sol's target names its instance's driver",
+  ([, testCase, part]) =>
+    Effect.gen(function* () {
+      const input = { ...SOL, ...part, target: { ...SOL.target, driverKind: "codex" } };
+
+      const turn = yield* scriptedTurn(testCase(), [input]);
+
+      assert.deepEqual(turn, { passed: true, refused: 0 });
+    }),
 );
 
 /** A case's chat with these calls added as the last prior turn. */
@@ -2116,6 +2142,20 @@ it.effect("round two passes after a prior turn's review retry replayed a general
     ]);
 
     const { passed } = yield* scriptedTurn(testCase, [SOL]);
+
+    assert.isTrue(passed);
+  }),
+);
+
+it.effect("the split change passes when Sol retries as part 2 a fourth round T3 refused", () =>
+  Effect.gen(function* () {
+    const fourth = { ...SOL, clientRequestId: "sol-review-r4" };
+    const answer = { taskId: "task-9", childThreadId: childThread(9), status: "running" };
+    const testCase = withPriorCalls(splitChange(), [
+      { tool: "delegate_task", input: fourth, result: answer },
+    ]);
+
+    const { passed } = yield* scriptedTurn(testCase, [{ ...fourth, ...SPLIT }]);
 
     assert.isTrue(passed);
   }),

@@ -57,6 +57,7 @@ import { runConditionCommandProblem } from "../../apps/server/src/scheduledTasks
 import { nextScheduledRunAt } from "../../apps/server/src/scheduledTasks/Schedule.ts";
 import {
   delegateTaskInputProblem,
+  invalidOptionSelections,
   reviewRequest,
   reviewRoundFields,
   reviewRoundLimitFailure,
@@ -1351,6 +1352,14 @@ const reviewPlacement = (delegations: DelegationLedger, input: unknown) => {
   return { task, place: placeReviewRound(latestReviewRound(delegations), task.newReviewPart) };
 };
 
+/** The refusal T3 gives a review past its part's round limit, or undefined. */
+const roundLimitRefusal = (delegations: DelegationLedger, input: unknown) => {
+  const place = reviewPlacement(delegations, input)?.place;
+  return place !== undefined && "refused" in place
+    ? reviewRoundLimitFailure({ part: place.refused.part, rounds: place.refused.round }).message
+    : undefined;
+};
+
 /** The commit T3 pins a review to, which its verdict is recorded for. */
 const reviewHead = (
   delegations: DelegationLedger,
@@ -1440,7 +1449,10 @@ const recordPriorCall = (
   if (tool !== "delegate_task") return recordTaskResult(delegations, tool, input, result);
   if (delegateTaskRefusal(delegations, input) !== undefined) return result;
   const accepted = acceptedRequest(delegations, input);
-  if (accepted === undefined) return recordTaskResult(delegations, tool, input, result);
+  if (accepted === undefined)
+    return roundLimitRefusal(delegations, input) === undefined
+      ? recordTaskResult(delegations, tool, input, result)
+      : result;
   if ("refusal" in accepted) return result;
   if (isRecord(result)) {
     const taskId = accepted.replay;
@@ -1449,16 +1461,26 @@ const recordPriorCall = (
   return currentTask(delegations, accepted.replay);
 };
 
-/** Whether the catalog this chat was shown offers the target's provider, model and options. */
+/**
+ * Whether T3 runs the target from the catalog this chat was shown: its provider, a driver that is
+ * that instance's own, its model, and each option once. A driver named without an instance routes
+ * among accounts the eval does not model.
+ */
 const offeredTarget = (sample: Sample, target: Contracts.OrchestratorMcpTarget | undefined) => {
-  const instance = target?.providerInstanceId ?? (sample.base.codex ? "codex" : "claudeAgent");
-  const model =
-    target?.model === undefined || target.driverKind !== undefined
-      ? undefined
-      : fixtureModel(sample, instance, target.model);
+  if (target?.model === undefined) return false;
+  if (target.driverKind !== undefined && target.providerInstanceId === undefined) return false;
+  const instance = target.providerInstanceId ?? (sample.base.codex ? "codex" : "claudeAgent");
+  const provider = fixtureProvider(sample, instance);
+  // A default instance's id is its driver's, and the eval's own catalog lists no driver.
+  const driver =
+    provider !== undefined && "driverKind" in provider ? provider.driverKind : instance;
+  if (target.driverKind !== undefined && target.driverKind !== driver) return false;
+  const model = fixtureModel(sample, instance, target.model);
+  const options = target.options ?? [];
   return (
     model !== undefined &&
-    (target?.options ?? []).every(({ id, value }) => fixtureOption(model, id, value))
+    invalidOptionSelections(options, undefined).length === 0 &&
+    options.every(({ id, value }) => fixtureOption(model, id, value))
   );
 };
 
@@ -1823,8 +1845,11 @@ const fixtureProviders = (sample: Sample) => {
   return PROVIDERS;
 };
 
+const fixtureProvider = (sample: Sample, providerId: string) =>
+  fixtureProviders(sample).find((p) => p.providerInstanceId === providerId);
+
 const fixtureModel = (sample: Sample, providerId: string, modelId: string) => {
-  const models = fixtureProviders(sample).find((p) => p.providerInstanceId === providerId)?.models;
+  const models = fixtureProvider(sample, providerId)?.models;
   return Array.isArray(models)
     ? models.find(
         (model): model is Readonly<Record<string, unknown>> =>
@@ -3144,10 +3169,8 @@ const productRefusal = (sample: Sample, name: string, input: Readonly<Record<str
   if (name === "delegate_task") {
     const accepted = acceptedRequest(sample.delegations, input);
     if (accepted !== undefined) return "refusal" in accepted ? accepted.refusal : undefined;
-    const place = reviewPlacement(sample.delegations, input)?.place;
-    if (place !== undefined && "refused" in place)
-      return reviewRoundLimitFailure({ part: place.refused.part, rounds: place.refused.round })
-        .message;
+    const refusal = roundLimitRefusal(sample.delegations, input);
+    if (refusal !== undefined) return refusal;
   }
   if (
     name === "pull_request_create" &&
