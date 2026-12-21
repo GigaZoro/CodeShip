@@ -323,6 +323,7 @@ const TASK_WAKE_EVENTS = [
 const SECRET_REQUEST_POLL_INTERVAL_MS = 500;
 // The parent's task row settles a few hundred milliseconds after the child's run ends.
 const TASK_ROW_SETTLE_TIMEOUT_MS = 10_000;
+const monotonicMillis = Effect.map(Clock.monotonicTimeNanos, (nanos) => Number(nanos / 1_000_000n));
 const TASK_DELIVERY_SETTLED_STATES: ReadonlySet<string> = new Set([
   "acknowledged",
   "delivered",
@@ -3243,6 +3244,7 @@ const make = Effect.gen(function* () {
       MAX_WAIT_TIMEOUT_MS,
       Math.max(1, requestedTimeoutMs ?? DEFAULT_WAIT_TIMEOUT_MS),
     );
+    const deadlineMs = (yield* monotonicMillis) + timeoutMs;
     const upgradeWake = threadManagement
       .dispatch({
         type: "delegated_task.wake-policy",
@@ -3285,19 +3287,22 @@ const make = Effect.gen(function* () {
       ),
     );
     if (Option.isSome(waited) && delivered(waited)) {
-      // A cancel while the row settles upgrades the wake, so the result still reaches the parent.
-      return yield* restore(acknowledgeOnceRowSettles(scope, taskId, reader, waited.value)).pipe(
-        Effect.onInterrupt(() => upgradeWake),
-      );
+      // A result left unacknowledged, or a cancel while the row settles, upgrades the wake, so
+      // the result is delivered again rather than holding the task undelivered forever.
+      const settled = yield* restore(
+        acknowledgeOnceRowSettles(scope, taskId, reader, waited.value, deadlineMs),
+      ).pipe(Effect.onInterrupt(() => upgradeWake));
+      if (!settled.acknowledged) yield* upgradeWake;
+      return settled.result;
     }
     return yield* restore(readTask(scope, taskId, Option.isNone(waited), reader));
   });
 
   /**
    * A wait can return the child's finished run before the parent's task row records it, so its
-   * read cannot be acknowledged yet. Left unacknowledged, a settled_only task never counts as
-   * delivered and holds its parent's worktree release forever. This waits, briefly, for the row
-   * to settle and acknowledges the result through a fresh read; the caller always gets a result.
+   * read cannot be acknowledged yet. Until the caller's deadline this waits for the row to settle
+   * and acknowledges through a fresh read; `acknowledged` says whether the row's delivery is now
+   * settled, so the caller can upgrade the wake when it is not.
    */
   const acknowledgeOnceRowSettles = Effect.fn("OrchestratorMcpService.acknowledgeOnceRowSettles")(
     function* (
@@ -3305,45 +3310,45 @@ const make = Effect.gen(function* () {
       taskId: NodeId,
       reader: TaskResultReader,
       returned: OrchestratorMcpDelegateTaskResult,
+      deadlineMs: number,
     ) {
-      const awaitsAcknowledgement = (task: OrchestrationV2Subagent) =>
-        terminalTaskResultFingerprint(task) !== null &&
-        !TASK_DELIVERY_SETTLED_STATES.has(task.completionDelivery?.state ?? "");
-      const afterSequence = yield* threadManagement.getThreadEventSequence(scope.thread.threadId);
-      const row = (yield* loadTasks(scope.thread.threadId, [taskId])).find(
-        (candidate) => candidate.id === taskId,
+      const loadRow = loadTasks(scope.thread.threadId, [taskId]).pipe(
+        Effect.map((rows) => rows.find((candidate) => candidate.id === taskId)),
       );
-      if (row === undefined) return returned;
-      if (isTerminalDelegatedTaskStatus(row.status)) {
-        return awaitsAcknowledgement(row)
-          ? yield* readTask(scope, taskId, false, reader)
-          : returned;
-      }
-      const settled = yield* threadManagement
-        .streamStoredEventsFrom({
-          threadId: scope.thread.threadId,
-          afterSequence,
-          eventType: "subagent.updated",
-        })
-        .pipe(
-          Stream.filter(
-            ({ event }) =>
-              event.type === "subagent.updated" &&
-              event.payload.id === taskId &&
-              isTerminalDelegatedTaskStatus(event.payload.status),
-          ),
-          Stream.runHead,
-          Effect.timeoutOption(Duration.millis(TASK_ROW_SETTLE_TIMEOUT_MS)),
-          Effect.map(Option.flatten),
+      const deliverySettled = (task: OrchestrationV2Subagent) =>
+        TASK_DELIVERY_SETTLED_STATES.has(task.completionDelivery?.state ?? "");
+      const afterSequence = yield* threadManagement.getThreadEventSequence(scope.thread.threadId);
+      const row = yield* loadRow;
+      if (row === undefined) return { result: returned, acknowledged: true };
+      if (deliverySettled(row)) return { result: returned, acknowledged: true };
+      if (!isTerminalDelegatedTaskStatus(row.status)) {
+        const remainingMs = Math.min(
+          TASK_ROW_SETTLE_TIMEOUT_MS,
+          deadlineMs - (yield* monotonicMillis),
         );
-      const settledEvent = Option.isSome(settled) ? settled.value.event : undefined;
-      if (
-        settledEvent?.type !== "subagent.updated" ||
-        !awaitsAcknowledgement(settledEvent.payload)
-      ) {
-        return returned;
+        if (remainingMs <= 0) return { result: returned, acknowledged: false };
+        const settledEvent = yield* threadManagement
+          .streamStoredEventsFrom({
+            threadId: scope.thread.threadId,
+            afterSequence,
+            eventType: "subagent.updated",
+          })
+          .pipe(
+            Stream.filter(
+              ({ event }) =>
+                event.type === "subagent.updated" &&
+                event.payload.id === taskId &&
+                isTerminalDelegatedTaskStatus(event.payload.status),
+            ),
+            Stream.runHead,
+            Effect.timeoutOption(Duration.millis(remainingMs)),
+            Effect.map(Option.flatten),
+          );
+        if (Option.isNone(settledEvent)) return { result: returned, acknowledged: false };
       }
-      return yield* readTask(scope, taskId, false, reader);
+      const result = yield* readTask(scope, taskId, false, reader);
+      const reread = yield* loadRow;
+      return { result, acknowledged: reread === undefined || deliverySettled(reread) };
     },
     (effect, scope, taskId, _reader, returned) =>
       effect.pipe(
@@ -3352,7 +3357,7 @@ const make = Effect.gen(function* () {
             threadId: scope.thread.threadId,
             taskId,
             error,
-          }).pipe(Effect.as(returned)),
+          }).pipe(Effect.as({ result: returned, acknowledged: false })),
         ),
       ),
   );

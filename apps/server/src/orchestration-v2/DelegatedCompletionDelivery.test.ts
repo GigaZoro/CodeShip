@@ -195,8 +195,7 @@ const seedParentWithTerminalTask = (input: {
   readonly runId: RunId;
   readonly rootNodeId: NodeId;
   readonly taskId: NodeId;
-  // null: the task's delivery was never decided.
-  readonly deliveryState: "pending" | "delivered" | "claimed" | "acknowledged" | "disposed" | null;
+  readonly deliveryState: "pending" | "delivered" | "claimed" | "acknowledged" | "disposed";
   readonly completionWake?: "always" | "settled_only";
   readonly deliveryTaskIds?: ReadonlyArray<NodeId>;
   readonly parentRunStatus?: "running" | "completed";
@@ -338,14 +337,10 @@ const seedParentWithTerminalTask = (input: {
             title: null,
             model: null,
             completionWake: input.completionWake ?? "settled_only",
-            ...(task.deliveryState === null
-              ? {}
-              : {
-                  completionDelivery: {
-                    state: task.deliveryState,
-                    observedByRunId: task.deliveryState === "acknowledged" ? input.runId : null,
-                  },
-                }),
+            completionDelivery: {
+              state: task.deliveryState,
+              observedByRunId: task.deliveryState === "acknowledged" ? input.runId : null,
+            },
             status: input.taskStatus ?? ("completed" as const),
             result: input.taskResult === undefined ? "child finished" : input.taskResult,
             startedAt: input.now,
@@ -686,89 +681,6 @@ it.layer(layerTest)("delegated completion delivery repairs", (it) => {
         "claimed",
       );
     }),
-  );
-
-  // A wait returns its child's result before the parent's row settles, so its read may never be
-  // acknowledged; with no delivery path left after the run, the row held the worktree forever.
-  it.effect("settles a wait-returned result when its spawning run ends", () =>
-    Effect.gen(function* () {
-      const orchestrator = yield* Orchestrator.OrchestratorV2;
-      const sink = yield* EventSink.EventSinkV2;
-      const now = yield* DateTime.now;
-      const threadId = ThreadId.make("thread:wait-returned-run-end");
-      const runId = RunId.make("run:wait-returned-run-end");
-      const taskId = NodeId.make("node:wait-returned-run-end");
-      yield* seedParentWithTerminalTask({
-        threadId,
-        projectId: ProjectId.make("project:wait-returned-run-end"),
-        runId,
-        rootNodeId: NodeId.make("node:wait-returned-run-end-root"),
-        taskId,
-        deliveryState: null,
-        now,
-      });
-      const parent = yield* orchestrator.getThreadProjection(threadId);
-      const since = yield* sink.latestSequence();
-      yield* sink.write({
-        events: [
-          {
-            ...runEvent({ threadId, runId, ordinal: 1, status: "completed", now }),
-            payload: { ...parent.runs[0]!, status: "completed" as const, completedAt: now },
-          },
-        ],
-      });
-      yield* sink.stream({ afterSequence: since, threadId, eventType: "subagent.updated" }).pipe(
-        Stream.filter(
-          ({ event }) =>
-            event.type === "subagent.updated" &&
-            event.payload.id === taskId &&
-            event.payload.completionDelivery?.state === "disposed",
-        ),
-        Stream.take(1),
-        Stream.runDrain,
-      );
-      const settled = yield* orchestrator.getThreadProjection(threadId);
-      const task = settled.subagents.find((row) => row.id === taskId);
-      assert.equal(task?.result, "child finished");
-      assert.isUndefined(settled.runs[0]!.delegatedCompletion?.delivery ?? undefined);
-      assert.deepEqual(
-        settled.messages.filter((row) => row.delegatedCompletion !== undefined),
-        [],
-      );
-    }),
-  );
-
-  it.effect.each([
-    { parentRunStatus: "completed", completionWake: "settled_only", expected: "disposed" },
-    { parentRunStatus: "running", completionWake: "settled_only", expected: undefined },
-    { parentRunStatus: "completed", completionWake: "always", expected: undefined },
-  ] as const)(
-    "recovery settles a wait-returned result of a $parentRunStatus run ($completionWake): $expected",
-    ({ parentRunStatus, completionWake, expected }) =>
-      Effect.gen(function* () {
-        const orchestrator = yield* Orchestrator.OrchestratorV2;
-        const now = yield* DateTime.now;
-        const suffix = `${parentRunStatus}-${completionWake}`;
-        const threadId = ThreadId.make(`thread:wait-returned-recovery-${suffix}`);
-        const taskId = NodeId.make(`node:wait-returned-recovery-${suffix}`);
-        yield* seedParentWithTerminalTask({
-          threadId,
-          projectId: ProjectId.make(`project:wait-returned-recovery-${suffix}`),
-          runId: RunId.make(`run:wait-returned-recovery-${suffix}`),
-          rootNodeId: NodeId.make(`node:wait-returned-recovery-root-${suffix}`),
-          taskId,
-          deliveryState: null,
-          completionWake,
-          parentRunStatus,
-          now,
-        });
-        yield* orchestrator.recoverDelegatedTasks;
-        const recovered = yield* orchestrator.getThreadProjection(threadId);
-        assert.equal(
-          recovered.subagents.find((row) => row.id === taskId)?.completionDelivery?.state,
-          expected,
-        );
-      }),
   );
 
   it.effect("builds completion text and metadata from the same live cohort", () =>
