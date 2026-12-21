@@ -592,10 +592,12 @@ export function cancelledBeforeStart(
 export type RestartRetryDelivery = "unsent" | "unconfirmed";
 
 export function restartRetryDelivery(
-  run: Pick<OrchestrationV2Run, "startedAt">,
+  run: Pick<OrchestrationV2Run, "startedAt" | "restartDeliveryUnconfirmed">,
   notices: ReadonlyArray<{ readonly delivery: RestartRetryDelivery }>,
 ): RestartRetryDelivery {
-  return run.startedAt === null && notices.every((notice) => notice.delivery === "unsent")
+  return run.startedAt === null &&
+    run.restartDeliveryUnconfirmed !== true &&
+    notices.every((notice) => notice.delivery === "unsent")
     ? "unsent"
     : "unconfirmed";
 }

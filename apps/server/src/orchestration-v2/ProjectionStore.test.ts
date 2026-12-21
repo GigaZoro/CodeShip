@@ -18673,3 +18673,240 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
       }),
   );
 });
+
+it.effect(
+  "getRepoCapacityWorktrees and getRuntimeRecoveryProjection tolerate malformed historical runs and distinguish unconfirmed cancelled launches",
+  () =>
+    Effect.gen(function* () {
+      const store = yield* ProjectionStore.ProjectionStoreV2;
+      const sql = yield* SqlClient.SqlClient;
+      const now = yield* DateTime.now;
+      const nowIso = DateTime.formatIso(now);
+      const projectId = ProjectId.make("project:malformed-capacity");
+
+      const createThread = (id: string) => {
+        const threadId = ThreadId.make(id);
+        return store.apply({
+          id: EventId.make(`event:${id}:created`),
+          type: "thread.created",
+          threadId,
+          occurredAt: now,
+          payload: {
+            createdBy: "user",
+            creationSource: "web",
+            id: threadId,
+            projectId,
+            title: id,
+            providerInstanceId,
+            modelSelection,
+            runtimeMode: "full-access",
+            interactionMode: "default",
+            branch: null,
+            worktreePath: `/worktrees/${id}`,
+            activeProviderThreadId: null,
+            lineage: { parentThreadId: null, relationshipToParent: null, rootThreadId: threadId },
+            forkedFrom: null,
+            createdAt: now,
+            updatedAt: now,
+            archivedAt: null,
+            settledOverride: null,
+            settledAt: null,
+            lastVisitedAt: null,
+            deletedAt: null,
+          },
+        });
+      };
+
+      const addRun = (
+        id: string,
+        ordinal: number,
+        status: OrchestrationV2RunStatus,
+        options: {
+          readonly repoCapLaunch?: true;
+          readonly queueHeldByRepoCap?: true;
+          readonly startedAt?: DateTime.Utc | null;
+          readonly restartDeliveryUnconfirmed?: true;
+        } = {},
+      ) => {
+        const threadId = ThreadId.make(id);
+        const runId = RunId.make(`run:${id}:${ordinal}`);
+        const rootNodeId = NodeId.make(`node:${id}:${ordinal}`);
+        return store.apply({
+          id: EventId.make(`event:${id}:run-${ordinal}`),
+          type: "run.created",
+          threadId,
+          runId,
+          nodeId: rootNodeId,
+          driver,
+          providerInstanceId,
+          occurredAt: now,
+          payload: {
+            id: runId,
+            threadId,
+            ordinal,
+            providerInstanceId,
+            modelSelection,
+            providerThreadId: null,
+            userMessageId: MessageId.make(`message:${id}:${ordinal}`),
+            rootNodeId,
+            activeAttemptId: null,
+            status,
+            requestedAt: now,
+            startedAt:
+              options.startedAt !== undefined
+                ? options.startedAt
+                : status === "queued" || status === "cancelled"
+                  ? null
+                  : now,
+            completedAt: status === "completed" ? now : null,
+            checkpointId: null,
+            contextHandoffId: null,
+            ...(options.queueHeldByRepoCap === true
+              ? { queueHeld: true, queueHeldByRepoCap: true }
+              : {}),
+            ...(options.repoCapLaunch === true ? { repoCapLaunch: "slot" as const } : {}),
+            ...(options.restartDeliveryUnconfirmed === true
+              ? { restartDeliveryUnconfirmed: true as const }
+              : {}),
+          },
+        });
+      };
+
+      for (const id of [
+        "cap:malformed-history-a",
+        "cap:malformed-history-b",
+        "cap:malformed-failed",
+        "cap:malformed-unconfirmed-launch",
+        "cap:malformed-confirmed-launch",
+        "cap:malformed-delegate-parent",
+        "cap:malformed-delegate-child",
+      ]) {
+        yield* createThread(id);
+      }
+      yield* addRun("cap:malformed-history-a", 1, "completed");
+      yield* addRun("cap:malformed-history-a", 2, "completed");
+      yield* addRun("cap:malformed-history-b", 1, "completed");
+      yield* addRun("cap:malformed-failed", 1, "failed");
+      yield* addRun("cap:malformed-failed", 2, "queued", {
+        queueHeldByRepoCap: true,
+        repoCapLaunch: true,
+      });
+      yield* addRun("cap:malformed-unconfirmed-launch", 1, "cancelled", {
+        repoCapLaunch: true,
+        startedAt: now,
+        restartDeliveryUnconfirmed: true,
+      });
+      yield* addRun("cap:malformed-confirmed-launch", 1, "cancelled", {
+        repoCapLaunch: true,
+        startedAt: now,
+      });
+      yield* addRun("cap:malformed-delegate-parent", 1, "completed");
+      yield* addRun("cap:malformed-delegate-child", 1, "completed");
+      yield* addRun("cap:malformed-delegate-child", 2, "completed");
+
+      yield* store.apply({
+        id: EventId.make("event:malformed-capacity:subagent"),
+        type: "subagent.updated",
+        threadId: ThreadId.make("cap:malformed-delegate-parent"),
+        runId: RunId.make("run:cap:malformed-delegate-parent:1"),
+        nodeId: NodeId.make("node:cap:malformed-delegate-parent:subagent"),
+        driver,
+        providerInstanceId,
+        occurredAt: now,
+        payload: {
+          id: NodeId.make("node:cap:malformed-delegate-parent:subagent"),
+          threadId: ThreadId.make("cap:malformed-delegate-parent"),
+          runId: RunId.make("run:cap:malformed-delegate-parent:1"),
+          parentNodeId: NodeId.make("node:cap:malformed-delegate-parent:1"),
+          origin: "app_owned",
+          createdBy: "agent",
+          driver,
+          providerInstanceId,
+          providerThreadId: null,
+          childThreadId: ThreadId.make("cap:malformed-delegate-child"),
+          nativeTaskRef: null,
+          prompt: "Inspect child",
+          title: "Malformed child history",
+          model: null,
+          status: "running",
+          result: null,
+          startedAt: now,
+          completedAt: null,
+          updatedAt: now,
+        },
+      });
+
+      yield* sql`
+        UPDATE orchestration_v2_projection_runs
+        SET payload_json = '{broken'
+        WHERE (thread_id = 'cap:malformed-history-a' AND ordinal = 1)
+           OR (thread_id = 'cap:malformed-failed' AND ordinal = 1)
+           OR (thread_id = 'cap:malformed-delegate-child' AND ordinal = 1)
+      `;
+
+      const entries = yield* store.getRepoCapacityWorktrees();
+      assert.deepEqual(entries.map(({ threadId }) => threadId as string).toSorted(), [
+        "cap:malformed-confirmed-launch",
+        "cap:malformed-delegate-child",
+        "cap:malformed-delegate-parent",
+        "cap:malformed-failed",
+        "cap:malformed-history-a",
+        "cap:malformed-history-b",
+      ]);
+      assert.equal(
+        entries.find(({ threadId }) => threadId === ThreadId.make("cap:malformed-delegate-parent"))
+          ?.wakeReason,
+        null,
+      );
+
+      // Runtime recovery keeps an unconfirmed cancelled repo-cap launch visible even behind a
+      // newer run, while dropping a confirmed one and ignoring corrupt historical completed runs.
+      yield* addRun("cap:malformed-unconfirmed-launch", 2, "queued", { queueHeldByRepoCap: true });
+      yield* addRun("cap:malformed-confirmed-launch", 2, "queued", { queueHeldByRepoCap: true });
+      const unconfirmedRecovery = yield* store.getRuntimeRecoveryProjection(
+        ThreadId.make("cap:malformed-unconfirmed-launch"),
+      );
+      assert.deepEqual(
+        unconfirmedRecovery.runs.map((run) => run.id),
+        [
+          RunId.make("run:cap:malformed-unconfirmed-launch:1"),
+          RunId.make("run:cap:malformed-unconfirmed-launch:2"),
+        ],
+      );
+      const confirmedRecovery = yield* store.getRuntimeRecoveryProjection(
+        ThreadId.make("cap:malformed-confirmed-launch"),
+      );
+      assert.deepEqual(
+        confirmedRecovery.runs.map((run) => run.id),
+        [RunId.make("run:cap:malformed-confirmed-launch:2")],
+      );
+      const completedRecovery = yield* store.getRuntimeRecoveryProjection(
+        ThreadId.make("cap:malformed-history-a"),
+      );
+      assert.deepEqual(
+        completedRecovery.runs.map((run) => run.id),
+        [RunId.make("run:cap:malformed-history-a:2")],
+      );
+
+      // Confirm the completed-history fast path short-circuits via the thread/status index without
+      // scanning historical completed payloads on a thread with many completed runs.
+      yield* createThread("cap:many-completed");
+      for (let ordinal = 1; ordinal <= 200; ordinal += 1) {
+        const runId = `run:cap:many-completed:${ordinal}`;
+        yield* sql`
+          INSERT INTO orchestration_v2_projection_runs (
+            run_id, thread_id, ordinal, provider, provider_instance_id,
+            provider_thread_id, status, requested_at, completed_at, payload_json
+          ) VALUES (
+            ${runId}, 'cap:many-completed', ${ordinal}, ${providerInstanceId}, ${providerInstanceId},
+            NULL, 'completed', ${nowIso}, ${nowIso}, ${ordinal < 200 ? "{broken" : "{}"}
+          )
+        `;
+      }
+      assert.isTrue(
+        (yield* store.getRepoCapacityWorktrees()).some(
+          ({ threadId }) => threadId === ThreadId.make("cap:many-completed"),
+        ),
+      );
+    }).pipe(Effect.provide(layerTest)),
+);

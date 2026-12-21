@@ -14,6 +14,7 @@ import {
 } from "@t3tools/contracts/baseSchemas";
 import type { RepositoryIdentity } from "@t3tools/contracts/environment";
 import {
+  ORCHESTRATION_V2_PROMPT_NOT_SENT_FAILURE_CODE,
   type OrchestrationV2LinkedSender,
   type OrchestrationV2Run,
   orchestrationV2RunAwaitsMemory,
@@ -26,6 +27,7 @@ import * as ProviderContinuationRequests from "@t3tools/provider-core/server/Pro
 import * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as DateTime from "effect/DateTime";
+import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as Fiber from "effect/Fiber";
@@ -55,6 +57,7 @@ import * as CommandReceiptStore from "./CommandReceiptStore.ts";
 import * as EventSink from "./EventSink.ts";
 import * as EffectOutbox from "./EffectOutbox.ts";
 import * as EffectWorker from "./EffectWorker.ts";
+import { networkRecoveryPlan } from "./NetworkRecoveryPlan.ts";
 import * as Orchestrator from "./Orchestrator.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
 import * as ProviderAdapterRegistry from "./ProviderAdapterRegistry.ts";
@@ -2037,6 +2040,108 @@ it.effect.each([
         ),
       ),
     );
+  },
+);
+
+it.effect.each([
+  { order: "wake_first" as const, label: "repository wake worker runs before resumeQueuedRuns" },
+  { order: "resume_first" as const, label: "resumeQueuedRuns runs before repository wake worker" },
+])(
+  "the repository wake worker never overtakes a deferred human Send now pick when $label",
+  ({ order }) => {
+    const slots = { free: 0 };
+    const attempts: Array<ThreadId | undefined> = [];
+    const allowDrainResume = Deferred.makeUnsafe<void>();
+    const dbLayer = SqlitePersistence.layerMemory;
+    const orderedLayer = Layer.mergeAll(
+      dbLayer,
+      ProjectionStore.layer.pipe(Layer.provide(dbLayer)),
+      ProviderReplayHarness.layerWithRegistry(
+        { name: `repo-cap-wake-human-order-${order}` },
+        ProviderAdapterRegistry.layerFromAdapters([adapter]),
+        {
+          databaseLayer: dbLayer,
+          runEffectWorker: false,
+          wrapProjectionStore: (store) => ({
+            ...store,
+            getRecoveryThreadIds: (kind) =>
+              order === "wake_first" && kind === "delegated-completions"
+                ? Deferred.await(allowDrainResume).pipe(
+                    Effect.andThen(store.getRecoveryThreadIds(kind)),
+                  )
+                : store.getRecoveryThreadIds(kind),
+          }),
+        },
+      ),
+      layerAdmission(slots, attempts),
+    ).pipe(Layer.provideMerge(UpdateDrain.layer));
+    return Effect.gen(function* () {
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const queue = yield* RepoCapWakeQueue.make;
+      const name = `wake-never-overtakes-human-${order}`;
+
+      const { childThreadId, held } = yield* delegateHeld(name, { memory: false });
+      const [second] = yield* agentSend(childThreadId, `${name}-b`, false);
+      assert.isDefined(second);
+
+      // Person selects B during an update drain, then an agent queues C held for the repo cap.
+      const drains = yield* takeDrains(["everything"]);
+      yield* orchestrator.dispatch({
+        type: "queued-run.start",
+        commandId: CommandId.make(`command:send-now-b:${name}`),
+        threadId: childThreadId,
+        runId: second.id,
+      });
+      const [third] = yield* agentSend(childThreadId, `${name}-c`, true);
+      assert.isDefined(third);
+      const beforeDrainEnd = yield* runsOf(childThreadId);
+      assert.equal(
+        beforeDrainEnd.find((run) => run.id === second.id)?.repoCapStartedByPerson,
+        true,
+      );
+      assert.equal(beforeDrainEnd.find((run) => run.id === third.id)?.queueHeldByRepoCap, true);
+
+      // Drain ends while a repository slot IS open.
+      while (drains.length > 0) yield* Scope.close(drains.pop()!, Exit.void);
+      slots.free = 1;
+
+      if (order === "wake_first") {
+        // The drain watcher is paused before resumeQueuedRuns so RepoCapWakeQueue runs first.
+        yield* queue.queueChanged;
+        assert.deepEqual(attempts, []);
+        const afterWake = yield* runsOf(childThreadId);
+        assert.equal(afterWake.find((run) => run.id === third.id)?.status, "queued");
+        assert.equal(afterWake.find((run) => run.id === second.id)?.status, "queued");
+        assert.equal(afterWake.find((run) => run.id === second.id)?.repoCapStartedByPerson, true);
+
+        // Even a direct run.repo-cap-admit race under the thread lock must not start C ahead of B.
+        yield* orchestrator.dispatch({
+          type: "run.repo-cap-admit",
+          commandId: CommandId.make(`command:admit-race:${name}`),
+          threadId: childThreadId,
+          runId: third.id,
+        });
+        const afterRace = yield* runsOf(childThreadId);
+        assert.equal(afterRace.find((run) => run.id === third.id)?.status, "queued");
+        assert.equal(afterRace.find((run) => run.id === second.id)?.status, "queued");
+        assert.equal(afterRace.find((run) => run.id === second.id)?.repoCapStartedByPerson, true);
+
+        yield* Deferred.succeed(allowDrainResume, undefined);
+        yield* orchestrator.resumeQueuedRuns;
+      } else {
+        yield* orchestrator.resumeQueuedRuns;
+        yield* queue.queueChanged;
+      }
+
+      const after = yield* runsOf(childThreadId);
+      assert.deepEqual(
+        (yield* startedRuns(childThreadId)).map((run) => run.id),
+        [second.id],
+      );
+      assert.equal(after.find((run) => run.id === held.id)?.status, "queued");
+      assert.equal(after.find((run) => run.id === third.id)?.status, "queued");
+      assert.deepEqual(attempts, []);
+    }).pipe(Effect.provide(orderedLayer));
   },
 );
 
@@ -5298,6 +5403,457 @@ it.effect(
       Effect.provide(
         layerWithRestart("repo-cap-consecutive-restarts", slots, attempts, {
           continueThreadsAfterServerUpdate: true,
+        }),
+      ),
+    );
+  },
+);
+
+it.effect(
+  "an unconfirmed provider start cut by restart returns to the repository queue with delivery uncertainty preserved, while confirmed provider acceptance fulfills the launch obligation",
+  () => {
+    const slots = { free: 0 };
+    const attempts: Array<ThreadId | undefined> = [];
+    return Effect.gen(function* () {
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const recovery = yield* ProviderRuntimeRecoveryService.ProviderRuntimeRecoveryService;
+      const worker = yield* EffectWorker.OrchestrationEffectWorkerV2;
+      const sink = yield* EventSink.EventSinkV2;
+      const queue = yield* RepoCapWakeQueue.make;
+      const now = yield* DateTime.now;
+
+      // 1. First genuine unconfirmed cut: run marked running with startedAt set, NO provider turn.
+      const unconfirmedName = "unconfirmed-running-cut";
+      const { childThreadId, held } = yield* delegateHeld(unconfirmedName, { memory: true });
+      slots.free = 1;
+      yield* queue.queueChanged;
+      const beforeRunning = (yield* runsOf(childThreadId)).find((run) => run.id === held.id)!;
+      assert.equal(beforeRunning.status, "starting");
+      yield* orchestrator.dispatch({
+        type: "run.memory-admit",
+        commandId: CommandId.make(`command:mem-admit:${unconfirmedName}`),
+        threadId: childThreadId,
+        runId: held.id,
+      });
+      const admittedRun = (yield* runsOf(childThreadId)).find((run) => run.id === held.id)!;
+      yield* sink.write({
+        events: [
+          {
+            id: EventId.make(`event:mark-running-unaccepted:${unconfirmedName}`),
+            type: "run.updated",
+            threadId: childThreadId,
+            runId: admittedRun.id,
+            providerInstanceId: instanceId,
+            occurredAt: now,
+            payload: { ...admittedRun, status: "running", startedAt: now },
+          },
+        ],
+      });
+
+      // Restart with 0 free slots: must requeue in repository queue (not bypass into starting).
+      slots.free = 0;
+      yield* recovery.reconcile("startup");
+      const beforeWorkerDrain = yield* orchestrator.getThreadProjection(childThreadId);
+      const cutBeforeRequeue = beforeWorkerDrain.runs.find((run) => run.id === held.id);
+      assert.equal(cutBeforeRequeue?.status, "cancelled");
+      assert.equal(cutBeforeRequeue?.restartDeliveryUnconfirmed, true);
+      assert.isNotNull(cutBeforeRequeue?.startedAt);
+      const projections = yield* ProjectionStore.ProjectionStoreV2;
+      assert.isFalse(
+        (yield* projections.getRepoCapacityWorktrees()).some(
+          (entry) => entry.threadId === childThreadId,
+        ),
+      );
+
+      yield* worker.drain();
+      const afterFirstCut = yield* orchestrator.getThreadProjection(childThreadId);
+      const runAfterFirstCut = afterFirstCut.runs.find((run) => run.id === held.id);
+      const firstNotices = restartRetryNotices(held.id, afterFirstCut.turnItems);
+      assert.equal(runAfterFirstCut?.status, "queued");
+      assert.equal(runAfterFirstCut?.queueHeld, true);
+      assert.equal(runAfterFirstCut?.queueHeldByRepoCap, true);
+      assert.isNull(runAfterFirstCut?.startedAt);
+      assert.equal(runAfterFirstCut?.restartDeliveryUnconfirmed, undefined);
+      assert.lengthOf(firstNotices, 1);
+      assert.equal(firstNotices[0]?.delivery, "unconfirmed");
+      const firstNoticeItem = afterFirstCut.turnItems.find(
+        (item) => item.id === restartRetryNoticeId(held.id, 1, "unconfirmed"),
+      );
+      assert.equal(firstNoticeItem?.type, "system_notice");
+      if (firstNoticeItem?.type === "system_notice") {
+        assert.equal(firstNoticeItem.title, "Returned to repository queue");
+      }
+
+      // Opening a slot re-admits it with memory wait preserved; a second cut after memory admission
+      // returns it to the queue and keeps unconfirmed delivery.
+      slots.free = 1;
+      yield* queue.queueChanged;
+      const readmitted = (yield* runsOf(childThreadId)).find((run) => run.id === held.id);
+      assert.equal(readmitted?.status, "starting");
+      assert.isTrue(orchestrationV2RunAwaitsMemory(readmitted!));
+      yield* orchestrator.dispatch({
+        type: "run.memory-admit",
+        commandId: CommandId.make(`command:mem-admit-2:${unconfirmedName}`),
+        threadId: childThreadId,
+        runId: held.id,
+      });
+
+      slots.free = 0;
+      yield* recovery.reconcile("startup");
+      yield* worker.drain();
+      const afterSecondCut = yield* orchestrator.getThreadProjection(childThreadId);
+      const runAfterSecondCut = afterSecondCut.runs.find((run) => run.id === held.id);
+      const secondNotices = restartRetryNotices(held.id, afterSecondCut.turnItems);
+      assert.equal(runAfterSecondCut?.status, "queued");
+      assert.equal(runAfterSecondCut?.queueHeldByRepoCap, true);
+      assert.lengthOf(secondNotices, 2);
+      assert.equal(secondNotices[1]?.delivery, "unconfirmed");
+
+      // 2. Confirmed provider acceptance control: once a provider turn exists, launch obligation ends.
+      const confirmedName = "confirmed-provider-acceptance";
+      const { childThreadId: confirmedThread, held: confirmedHeld } = yield* delegateHeld(
+        confirmedName,
+        { memory: true },
+      );
+      slots.free = 1;
+      yield* queue.queueChanged;
+      yield* orchestrator.dispatch({
+        type: "run.memory-admit",
+        commandId: CommandId.make(`command:mem-admit:${confirmedName}`),
+        threadId: confirmedThread,
+        runId: confirmedHeld.id,
+      });
+      const confirmedProjection = yield* orchestrator.getThreadProjection(confirmedThread);
+      const confirmedRun = confirmedProjection.runs.find((run) => run.id === confirmedHeld.id)!;
+      yield* sink.write({
+        events: [
+          {
+            id: EventId.make(`event:mark-running-confirmed:${confirmedName}`),
+            type: "run.updated",
+            threadId: confirmedThread,
+            runId: confirmedRun.id,
+            providerInstanceId: instanceId,
+            occurredAt: now,
+            payload: { ...confirmedRun, status: "running", startedAt: now },
+          },
+          {
+            id: EventId.make(`event:provider-turn-confirmed:${confirmedName}`),
+            type: "provider-turn.updated",
+            threadId: confirmedThread,
+            runId: confirmedRun.id,
+            nodeId: confirmedRun.rootNodeId!,
+            providerInstanceId: instanceId,
+            occurredAt: now,
+            payload: {
+              id: ProviderTurnId.make(`provider-turn:${confirmedName}`),
+              providerThreadId: confirmedRun.providerThreadId!,
+              runAttemptId: confirmedRun.activeAttemptId!,
+              nodeId: confirmedRun.rootNodeId!,
+              nativeTurnRef: { driver, nativeId: `native:${confirmedName}`, strength: "strong" },
+              ordinal: 1,
+              status: "running",
+              startedAt: now,
+              completedAt: null,
+            },
+          },
+        ],
+      });
+      slots.free = 0;
+      yield* recovery.reconcile("startup");
+      yield* worker.drain();
+      const confirmedAfter = yield* orchestrator.getThreadProjection(confirmedThread);
+      const confirmedOriginal = confirmedAfter.runs.find((run) => run.id === confirmedHeld.id);
+      assert.equal(confirmedOriginal?.status, "cancelled");
+      assert.isNotNull(confirmedOriginal?.startedAt);
+      assert.isEmpty(restartRetryNotices(confirmedHeld.id, confirmedAfter.turnItems));
+    }).pipe(
+      Effect.provide(
+        layerWithRestart("repo-cap-unconfirmed-start", slots, attempts, {
+          continueThreadsAfterServerUpdate: true,
+        }),
+      ),
+    );
+  },
+);
+
+it.effect.each([
+  {
+    bound: false,
+    state: "without worktree setup",
+    workspace: undefined,
+    expectedWorktreeReserve: false,
+    expectedStatus: "starting",
+  },
+  {
+    bound: true,
+    state: "after its worktree was bound",
+    workspace: worktreeSetup,
+    expectedWorktreeReserve: false,
+    expectedStatus: "starting",
+  },
+] as const)(
+  "automatic network recovery of a failed unstarted launch ($state) returns to the repository queue with worktree and memory requirements preserved, while manual retry starts immediately",
+  ({ bound, workspace, expectedWorktreeReserve, expectedStatus }) => {
+    const slots = { free: 0 };
+    const reservedWorktrees: Array<boolean> = [];
+    const admissionLayer = RepoConcurrencyAdmission.layerTest({
+      withReservation: (input, use) =>
+        Effect.gen(function* () {
+          reservedWorktrees.push(input.createsWorktree === true);
+          const decision = {
+            ...RepoConcurrencyAdmissionTestkit.repoAtCap,
+            allowed: slots.free > 0,
+            activeCount: RepoConcurrencyAdmissionTestkit.repoAtCap.limit - slots.free,
+          };
+          if (slots.free <= 0) return { admitted: false as const, decision };
+          slots.free -= 1;
+          return { admitted: true as const, decision, value: yield* use(decision) };
+        }),
+    });
+    return Effect.gen(function* () {
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const sink = yield* EventSink.EventSinkV2;
+      const queue = yield* RepoCapWakeQueue.make;
+      const now = yield* DateTime.now;
+      const name = `network-recovery-repo-cap-${bound ? "bound" : "plain"}`;
+
+      // 1. Held launch fails with prompt_not_sent before provider acceptance.
+      const { childThreadId, held } = yield* delegateHeld(name, {
+        memory: true,
+        ...(workspace === undefined ? {} : { workspace }),
+      });
+      yield* orchestrator.dispatch({
+        type: "run.repo-cap-admit",
+        commandId: CommandId.make(`command:admit:${name}`),
+        threadId: childThreadId,
+        runId: held.id,
+      });
+      yield* orchestrator.dispatch({
+        type: "run.memory-admit",
+        commandId: CommandId.make(`command:mem-admit:${name}`),
+        threadId: childThreadId,
+        runId: held.id,
+      });
+      if (bound) {
+        yield* orchestrator.dispatch({
+          type: "thread.metadata.update",
+          commandId: CommandId.make(`command:bind:${name}`),
+          threadId: childThreadId,
+          branch: `cs/${name}`,
+          worktreePath: `/repo/.t3/worktrees/${name}`,
+        });
+        yield* orchestrator.dispatch({
+          type: "prepared-run.release",
+          commandId: CommandId.make(`command:release:${name}`),
+          threadId: childThreadId,
+          runId: held.id,
+        });
+      }
+      const beforeFail = (yield* runsOf(childThreadId)).find((run) => run.id === held.id)!;
+      const failedRun: OrchestrationV2Run = {
+        ...beforeFail,
+        status: "failed",
+        startedAt: null,
+        completedAt: now,
+      };
+      yield* sink.write({
+        events: [
+          {
+            id: EventId.make(`event:fail-run:${name}`),
+            type: "run.updated",
+            threadId: childThreadId,
+            runId: failedRun.id,
+            providerInstanceId: instanceId,
+            occurredAt: now,
+            payload: failedRun,
+          },
+          {
+            id: EventId.make(`event:fail-item:${name}`),
+            type: "turn-item.updated",
+            threadId: childThreadId,
+            runId: failedRun.id,
+            nodeId: failedRun.rootNodeId!,
+            providerInstanceId: instanceId,
+            occurredAt: now,
+            payload: {
+              id: TurnItemId.make(`item:prompt-not-sent:${name}`),
+              type: "error",
+              threadId: childThreadId,
+              runId: failedRun.id,
+              nodeId: failedRun.rootNodeId!,
+              providerThreadId: failedRun.providerThreadId,
+              providerTurnId: null,
+              nativeItemRef: null,
+              parentItemId: null,
+              ordinal: 10,
+              status: "failed",
+              title: "Connection lost",
+              failure: {
+                class: "transport_error",
+                message: "Provider connection lost before prompt delivery.",
+                code: ORCHESTRATION_V2_PROMPT_NOT_SENT_FAILURE_CODE,
+                retryable: true,
+              },
+              startedAt: now,
+              completedAt: now,
+              updatedAt: now,
+            },
+          },
+        ],
+      });
+
+      const plan = networkRecoveryPlan(
+        {
+          threadId: childThreadId,
+          run: failedRun,
+          overloaded: false,
+          undelivered: true,
+          heldQueue: false,
+          lastWorkAt: null,
+        },
+        DateTime.toEpochMillis(now),
+      );
+      assert.isNotNull(plan);
+      assert.equal(plan!.command.type, "prepared-run.retry");
+
+      // With zero free slots, automatic recovery must return the launch to the repository queue.
+      yield* orchestrator.dispatch(plan!.command);
+      const whileFull = (yield* runsOf(childThreadId)).find((run) => run.id === held.id);
+      assert.equal(whileFull?.status, "queued");
+      assert.equal(whileFull?.queueHeld, true);
+      assert.equal(whileFull?.queueHeldByRepoCap, true);
+
+      // Opening one slot re-admits it with the exact worktree and memory requirements preserved.
+      slots.free = 1;
+      yield* queue.queueChanged;
+      const readmitted = (yield* runsOf(childThreadId)).find((run) => run.id === held.id);
+      assert.equal(reservedWorktrees[0], expectedWorktreeReserve);
+      assert.equal(readmitted?.status, expectedStatus);
+      assert.isTrue(orchestrationV2RunAwaitsMemory(readmitted!));
+
+      // 2. Workspace preparation failure automatic retry also returns to the repository queue.
+      if (!bound) {
+        reservedWorktrees.length = 0;
+        const prepName = "network-recovery-prep-fail";
+        const { childThreadId: prepThread, held: prepHeld } = yield* delegateHeld(prepName, {
+          memory: true,
+          workspace: worktreeSetup,
+        });
+        yield* orchestrator.dispatch({
+          type: "run.repo-cap-admit",
+          commandId: CommandId.make(`command:admit:${prepName}`),
+          threadId: prepThread,
+          runId: prepHeld.id,
+        });
+        yield* orchestrator.dispatch({
+          type: "run.memory-admit",
+          commandId: CommandId.make(`command:mem-admit:${prepName}`),
+          threadId: prepThread,
+          runId: prepHeld.id,
+        });
+        yield* orchestrator.dispatch({
+          type: "prepared-run.fail",
+          commandId: CommandId.make(`command:prep-fail:${prepName}`),
+          threadId: prepThread,
+          runId: prepHeld.id,
+          failure: {
+            class: "transport_error",
+            message: "Git could not reach the remote.",
+            code: null,
+            retryable: true,
+          },
+        });
+        slots.free = 0;
+        yield* orchestrator.dispatch({
+          type: "prepared-run.retry",
+          automatic: true,
+          commandId: CommandId.make(`command:auto-retry:${prepName}`),
+          threadId: prepThread,
+          runId: prepHeld.id,
+        });
+        const prepWhileFull = (yield* runsOf(prepThread)).find((run) => run.id === prepHeld.id);
+        assert.equal(prepWhileFull?.status, "queued");
+        assert.equal(prepWhileFull?.queueHeldByRepoCap, true);
+
+        slots.free = 1;
+        yield* queue.queueChanged;
+        const prepReadmitted = (yield* runsOf(prepThread)).find((run) => run.id === prepHeld.id);
+        assert.equal(reservedWorktrees[0], true);
+        assert.equal(prepReadmitted?.status, "preparing");
+        assert.isTrue(orchestrationV2RunAwaitsMemory(prepReadmitted!));
+
+        // 3. Manual retry control: a person's manual retry starts immediately with 0 free slots.
+        const manualName = "manual-retry-prompt-not-sent";
+        const { childThreadId: manualThread, held: manualHeld } = yield* delegateHeld(manualName, {
+          memory: true,
+        });
+        yield* orchestrator.dispatch({
+          type: "run.repo-cap-admit",
+          commandId: CommandId.make(`command:admit:${manualName}`),
+          threadId: manualThread,
+          runId: manualHeld.id,
+        });
+        const manualBefore = (yield* runsOf(manualThread)).find((run) => run.id === manualHeld.id)!;
+        yield* sink.write({
+          events: [
+            {
+              id: EventId.make(`event:fail-run:${manualName}`),
+              type: "run.updated",
+              threadId: manualThread,
+              runId: manualBefore.id,
+              providerInstanceId: instanceId,
+              occurredAt: now,
+              payload: { ...manualBefore, status: "failed", startedAt: null, completedAt: now },
+            },
+            {
+              id: EventId.make(`event:fail-item:${manualName}`),
+              type: "turn-item.updated",
+              threadId: manualThread,
+              runId: manualBefore.id,
+              nodeId: manualBefore.rootNodeId!,
+              providerInstanceId: instanceId,
+              occurredAt: now,
+              payload: {
+                id: TurnItemId.make(`item:prompt-not-sent:${manualName}`),
+                type: "error",
+                threadId: manualThread,
+                runId: manualBefore.id,
+                nodeId: manualBefore.rootNodeId!,
+                providerThreadId: manualBefore.providerThreadId,
+                providerTurnId: null,
+                nativeItemRef: null,
+                parentItemId: null,
+                ordinal: 10,
+                status: "failed",
+                title: "Connection lost",
+                failure: {
+                  class: "transport_error",
+                  message: "Provider connection lost before prompt delivery.",
+                  code: ORCHESTRATION_V2_PROMPT_NOT_SENT_FAILURE_CODE,
+                  retryable: true,
+                },
+                startedAt: now,
+                completedAt: now,
+                updatedAt: now,
+              },
+            },
+          ],
+        });
+        slots.free = 0;
+        yield* orchestrator.dispatch({
+          type: "prepared-run.retry",
+          commandId: CommandId.make(`command:manual-retry:${manualName}`),
+          threadId: manualThread,
+          runId: manualHeld.id,
+        });
+        const manualAfter = (yield* runsOf(manualThread)).find((run) => run.id === manualHeld.id);
+        assert.equal(manualAfter?.status, "starting");
+        assert.isFalse(orchestrationV2RunAwaitsMemory(manualAfter!));
+      }
+    }).pipe(
+      Effect.provide(
+        layerWithRestart(`repo-cap-network-recovery-${bound ? "bound" : "unbound"}`, slots, [], {
+          admissionLayer,
         }),
       ),
     );

@@ -69,11 +69,16 @@ export function intendedQueuedRun(
 const endedBeforeStart = (run: OrchestrationV2Run) =>
   run.status === "interrupted" || run.status === "failed";
 
+/** Whether any run has a confirmed provider start rather than an unaccepted restart cut. */
+export function hasConfirmedProviderStart(runs: ReadonlyArray<OrchestrationV2Run>): boolean {
+  return runs.some((run) => run.startedAt !== null && run.restartDeliveryUnconfirmed !== true);
+}
+
 // What a thread that has never started was asked to start with, which lives on its first message.
 // Whichever message starts first takes it: one reordered ahead, left after it was cancelled, or
 // sent after a start that ended before its provider started.
 const unstartedLaunch = (runs: ReadonlyArray<OrchestrationV2Run>) =>
-  runs.some((run) => run.startedAt !== null)
+  hasConfirmedProviderStart(runs)
     ? []
     : runs.filter(
         (run) => run.status === "queued" || run.status === "cancelled" || endedBeforeStart(run),

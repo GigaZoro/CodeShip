@@ -61,7 +61,7 @@ import {
   restartStopRequested,
 } from "./RestartContinuation.ts";
 import { isBufferedProviderNotification } from "./NotificationMailbox.ts";
-import { queuedRunsInDeliveryOrder } from "./QueuedRunOrder.ts";
+import { hasConfirmedProviderStart, queuedRunsInDeliveryOrder } from "./QueuedRunOrder.ts";
 import {
   endOrphanedNativeSubagent,
   endRunlessRootTurns,
@@ -790,19 +790,23 @@ export const make = Effect.gen(function* () {
     ) {
       const now = yield* DateTime.now;
       const rewound = yield* rewindUnacceptedRuns(stored);
-      // The restart starts this run again with its own message, or a later send revives it, so it
-      // is cancelled as stored: a run cut while running may already have reached its provider.
+      // Keep the stored run (including startedAt) so background-work notes and delivery checks see
+      // it was already running when cut, while marking restartDeliveryUnconfirmed so unstarted
+      // launch obligations stay intact until a provider turn actually records acceptance.
       const rerunRun = restartRerunRun(rewound);
       const projection =
         rerunRun === undefined
           ? rewound
           : {
               ...rewound,
-              runs: rewound.runs.map((run) =>
-                run.id === rerunRun.id
-                  ? (stored.runs.find((candidate) => candidate.id === run.id) ?? run)
-                  : run,
-              ),
+              runs: rewound.runs.map((run) => {
+                if (run.id !== rerunRun.id) return run;
+                const original = stored.runs.find((candidate) => candidate.id === run.id);
+                if (original === undefined) return run;
+                return original.startedAt !== null
+                  ? { ...original, restartDeliveryUnconfirmed: true as const }
+                  : original;
+              }),
             };
       // A process kept through the update stays live for the threads it serves.
       const stoppableSessions = projection.providerSessions.filter(
@@ -922,7 +926,7 @@ export const make = Effect.gen(function* () {
       // Nobody reviews a delegated, agent-sent or scheduled prompt, so it is sent again instead,
       // except an unstarted held launch which returns through the repository queue.
       const hasUnstartedRepoCapLaunch =
-        !projection.runs.some((run) => run.startedAt !== null) &&
+        !hasConfirmedProviderStart(projection.runs) &&
         projection.runs.some((run) => run.repoCapLaunch !== undefined);
       const unattendedRuns =
         continueAfterRestart && !hasUnstartedRepoCapLaunch

@@ -29,7 +29,11 @@ import { forkParked } from "../serverActivation.ts";
 import * as EventSink from "./EventSink.ts";
 import * as Orchestrator from "./Orchestrator.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
-import { pendingWorkspacePreparation, queuedRunsInDeliveryOrder } from "./QueuedRunOrder.ts";
+import {
+  intendedQueuedRun,
+  pendingWorkspacePreparation,
+  queuedRunsInDeliveryOrder,
+} from "./QueuedRunOrder.ts";
 import { isActiveRun } from "./ThreadManagementService.ts";
 
 /**
@@ -122,7 +126,13 @@ export const make = Effect.gen(function* () {
           (candidate) => candidate.id === run.id && candidate.queueHeldByRepoCap === true,
         );
       if (lifted) blockedUntilMs.delete(run.id);
-      else if (dispatched.deferredByUpdateDrain !== true && !(yield* UpdateDrain.isDraining())) {
+      else if (
+        dispatched.deferredByUpdateDrain !== true &&
+        !runsAfter.some(
+          (candidate) => candidate.status === "queued" && candidate.repoCapStartedByPerson === true,
+        ) &&
+        !(yield* UpdateDrain.isDraining())
+      ) {
         blockedUntilMs.set(run.id, nowMs + REPO_CAP_BLOCKED_RETRY_MS);
       }
       return {
@@ -296,9 +306,14 @@ export const make = Effect.gen(function* () {
         )
         .pipe(NodeSqliteClient.inBackground);
       // The order the thread starts them in, so the run judged is the run started.
-      const held = queuedRunsInDeliveryOrder({ runs, messages: [...messages.values()] }).filter(
-        isHeldByRepoCap,
-      );
+      const ordered = queuedRunsInDeliveryOrder({ runs, messages: [...messages.values()] });
+      // A deferred human selection owns this thread's next start; wait for resumeQueuedRuns.
+      const intended = intendedQueuedRun(ordered);
+      if (intended !== undefined && intended.repoCapStartedByPerson === true) {
+        stillWaiting = true;
+        return false;
+      }
+      const held = ordered.filter(isHeldByRepoCap);
       const isBackingOff = (candidate: OrchestrationV2Run) =>
         (blockedUntilMs.get(candidate.id) ?? 0) > nowMs;
       // On a chat with a change ready to land, the send that lands it goes ahead of its others.

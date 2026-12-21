@@ -1281,6 +1281,12 @@ export const OrchestrationV2Run = Schema.Struct({
    * cancellation cannot be mistaken for a restart cut even at equal clock times.
    */
   cancelledByRestart: Schema.optional(Schema.Boolean),
+  /**
+   * True when server-restart recovery cancelled an unaccepted `running` run (no provider turn
+   * recorded), preserving `startedAt` for delivery-uncertainty and background-work attribution
+   * without ending an unstarted launch's repository obligation.
+   */
+  restartDeliveryUnconfirmed: Schema.optional(Schema.Literal(true)),
   requestedAt: Schema.DateTimeUtc,
   startedAt: Schema.NullOr(Schema.DateTimeUtc),
   completedAt: Schema.NullOr(Schema.DateTimeUtc),
