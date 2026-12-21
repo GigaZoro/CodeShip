@@ -273,6 +273,93 @@ describe("runMigrations", () => {
       }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: ":memory:" }))),
   );
 
+  it.effect(
+    "creates incident fix claim, history, dismissal-history, and revert tables on fresh and upgraded databases",
+    () =>
+      Effect.gen(function* () {
+        const expectedTables = [
+          "incident_claim_history",
+          "incident_fix_attempts",
+          "incident_fix_reverts",
+          "monitoring_fix_chat_dismissal_history",
+          "monitoring_incident_occurrences",
+          "monitoring_incidents",
+        ];
+        const checkSchema = Effect.gen(function* () {
+          const sql = yield* SqlClient.SqlClient;
+          const tables = yield* sql<{ readonly name: string }>`
+            SELECT name FROM sqlite_master
+            WHERE type = 'table' AND name IN ${sql.in(expectedTables)}
+            ORDER BY name
+          `;
+          assert.deepEqual(
+            tables.map((row) => row.name),
+            expectedTables,
+          );
+          const indexes = yield* sql<{ readonly name: string }>`
+            SELECT name FROM sqlite_master
+            WHERE type = 'index' AND name IN (
+              'monitoring_incident_evidence',
+              'incident_fix_failures_by_head',
+              'incident_claim_history_by_incident',
+              'monitoring_fix_chat_dismissal_history_by_thread',
+              'incident_fix_reverts_by_day'
+            )
+            ORDER BY name
+          `;
+          assert.deepEqual(
+            indexes.map((row) => row.name),
+            [
+              "incident_claim_history_by_incident",
+              "incident_fix_failures_by_head",
+              "incident_fix_reverts_by_day",
+              "monitoring_fix_chat_dismissal_history_by_thread",
+              "monitoring_incident_evidence",
+            ],
+          );
+          assert.deepEqual(yield* runMigrations(), []);
+        });
+
+        // Fresh database: runs full migration history cleanly.
+        yield* Effect.gen(function* () {
+          yield* runMigrations();
+          yield* checkSchema;
+        }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: ":memory:" })));
+
+        // Upgrade from the real released migration history right before IncidentFixAttempts, preserving data.
+        yield* Effect.gen(function* () {
+          const sql = yield* SqlClient.SqlClient;
+          const incidentMigration = codeShipMigrationManifest.find(
+            ([, name]) => name === "IncidentFixAttempts",
+          );
+          assert.ok(incidentMigration);
+          const [incidentMigrationId] = incidentMigration;
+          yield* runMigrations({ toCodeShipMigrationInclusive: incidentMigrationId - 1 });
+          yield* sql`
+            INSERT INTO monitoring_fix_chats
+              (thread_id, code, started_at, scope_json, environment_id, analyzer_version)
+            VALUES (
+              'monitoring-fix:pre-upgrade',
+              'run_failures',
+              '2026-12-20T00:00:00.000Z',
+              NULL,
+              'env:vps',
+              1
+            )
+          `;
+          assert.deepEqual(
+            yield* runMigrations(),
+            codeShipMigrationManifest.filter(([id]) => id >= incidentMigrationId),
+          );
+          yield* checkSchema;
+          assert.deepEqual(
+            yield* sql`SELECT thread_id, code FROM monitoring_fix_chats WHERE thread_id = 'monitoring-fix:pre-upgrade'`,
+            [{ thread_id: "monitoring-fix:pre-upgrade", code: "run_failures" }],
+          );
+        }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: ":memory:" })));
+      }),
+  );
+
   it.effect("refuses to start when another migration took a V2 id", () =>
     Effect.gen(function* () {
       const sql = yield* SqlClient.SqlClient;

@@ -50,6 +50,26 @@ const isUnsafeNodeArg = (arg: string): boolean => {
   );
 };
 
+type StrictAncestorStatus = "ancestor" | "not-ancestor" | "error";
+
+/**
+ * Classifies whether `oldHead` is a strict ancestor of `newHead` via
+ * `git merge-base --is-ancestor`, distinguishing exit code 1 ("not an ancestor")
+ * from spawn/transport/unexpected-exit failures.
+ */
+export const strictAncestorStatus = Effect.fn("supersededHead.strictAncestorStatus")(function* (
+  git: SupersededHeadGit,
+  oldHead: string,
+  newHead: string,
+): Effect.fn.Return<StrictAncestorStatus> {
+  if (oldHead === newHead || !SHA.test(oldHead) || !SHA.test(newHead)) return "not-ancestor";
+  const result = yield* git(["merge-base", "--is-ancestor", oldHead, newHead]);
+  if (result === null) return "error";
+  if (result.exitCode === 0) return "ancestor";
+  if (result.exitCode === 1) return "not-ancestor";
+  return "error";
+});
+
 /**
  * True iff `oldHead` is a strict ancestor of `newHead` (`git merge-base --is-ancestor old new`).
  * Non-zero exit codes (including errors and rewrites that dropped `oldHead`) return false.
@@ -59,9 +79,7 @@ export const isStrictAncestor = Effect.fn("supersededHead.isStrictAncestor")(fun
   oldHead: string,
   newHead: string,
 ) {
-  if (oldHead === newHead || !SHA.test(oldHead) || !SHA.test(newHead)) return false;
-  const result = yield* git(["merge-base", "--is-ancestor", oldHead, newHead]);
-  return result !== null && result.exitCode === 0;
+  return (yield* strictAncestorStatus(git, oldHead, newHead)) === "ancestor";
 });
 
 type ExactRefLookup =

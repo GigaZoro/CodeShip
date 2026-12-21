@@ -27,10 +27,15 @@ import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Ref from "effect/Ref";
 import * as SqlClient from "effect/sql/SqlClient";
+import * as Stream from "effect/Stream";
+import * as EventSink from "../orchestration-v2/EventSink.ts";
+import type { ExecutionEnvironmentDescriptor } from "@t3tools/contracts/environment";
+import type { PeerLinkSummary } from "@t3tools/contracts/peerLink";
 
 import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
 import * as ThreadLaunch from "../orchestration-v2/ThreadLaunchService.ts";
 import * as ThreadManagement from "../orchestration-v2/ThreadManagementService.ts";
+import * as PeerLinks from "../peer/PeerLinks.ts";
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
 import * as ManagedProjectFolders from "../project/ManagedProjectFolders.ts";
 import * as Project from "../project/ProjectService.ts";
@@ -39,6 +44,8 @@ import * as ProviderRegistry from "../provider/ProviderRegistry.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import * as ManualStepChats from "../threadPage/ManualStepChats.ts";
 import * as GitVcsDriver from "../vcs/GitVcsDriver.ts";
+import * as VcsProcess from "../vcs/VcsProcess.ts";
+import * as IncidentFixes from "./IncidentFixes.ts";
 import * as MonitoringFixChats from "./MonitoringFixChats.ts";
 import * as Monitoring from "./MonitoringService.ts";
 import { ANALYZER_VERSION } from "./ThreadAnalyzer.ts";
@@ -138,6 +145,17 @@ interface ExistingChat {
 }
 
 interface Setup {
+  readonly environmentId?: EnvironmentId;
+  readonly hostOs?: "linux" | "darwin" | "windows";
+  readonly incidentWorker?: {
+    finished: boolean;
+    archived: number;
+    remoteHead: string;
+    fetchedHead: string;
+  };
+  readonly failLaunch?: (
+    request: ThreadLaunch.ThreadLaunchInput,
+  ) => Effect.Effect<void, ThreadLaunch.ThreadLaunchError>;
   readonly existingProjects: ReadonlyArray<ProjectRecord>;
   /** Chats that already exist, such as one an earlier attempt of the same request started. */
   readonly existingChats?: ReadonlyArray<ExistingChat>;
@@ -163,13 +181,41 @@ const layerFor = (
     projectFile,
     repositories = true,
     shells,
+    environmentId = testEnvId,
+    hostOs = "linux",
+    incidentWorker,
+    failLaunch,
   }: Setup,
   { launches, prepared }: Seen,
 ) =>
   Layer.merge(MonitoringFixChats.layer, ManualStepChats.layer).pipe(
+    Layer.provideMerge(IncidentFixes.layer),
+    Layer.provideMerge(
+      Layer.mock(VcsProcess.VcsProcess)({
+        run: () => Effect.succeed({ exitCode: 0 } as VcsProcess.VcsProcessOutput),
+      }),
+    ),
     Layer.provide(
+      Layer.mock(PeerLinks.PeerLinks)({
+        list: Effect.succeed([
+          {
+            environmentId: EnvironmentId.make("incident-owner"),
+            label: "Incident owner VPS",
+            status: "reachable",
+            platform: { os: "linux", arch: "x64" },
+          } as unknown as PeerLinkSummary,
+        ]),
+      }),
+    ),
+    Layer.provideMerge(
       Layer.mock(ServerEnvironment.ServerEnvironment)({
-        getEnvironmentId: Effect.succeed(testEnvId),
+        getEnvironmentId: Effect.succeed(environmentId),
+        getDescriptor: Effect.succeed({
+          environmentId,
+          label: "Test Env",
+          platform: { os: hostOs, arch: "x64" },
+          serverVersion: "test",
+        } as unknown as ExecutionEnvironmentDescriptor),
       }),
     ),
     Layer.provide(
@@ -203,7 +249,7 @@ const layerFor = (
         ensureScratchProject: Effect.succeed({ projectId: scratchProjectId }),
       }),
     ),
-    Layer.provide(
+    Layer.provideMerge(
       Layer.mock(Project.ProjectService)({
         getById: (projectId) =>
           Effect.succeed(
@@ -214,8 +260,13 @@ const layerFor = (
     Layer.provide(
       Layer.mock(ProviderRegistry.ProviderRegistry)({ getProviders: Effect.succeed([provider]) }),
     ),
-    Layer.provide(
+    Layer.provideMerge(
       Layer.mock(ThreadManagement.ThreadManagementService)({
+        dispatch: () =>
+          Effect.sync(() => {
+            if (incidentWorker !== undefined) incidentWorker.archived++;
+            return { sequence: 1 } as never;
+          }),
         getThreadShell: (threadId) => {
           const existing =
             shells?.get(threadId) ?? existingChats.find((candidate) => candidate.id === threadId);
@@ -225,6 +276,9 @@ const layerFor = (
               : ({
                   ...existing,
                   status: existing.status ?? "idle",
+                  activeRunId: incidentWorker?.finished === false ? firstRunId : null,
+                  latestRunId: firstRunId,
+                  archivedAt: null,
                   settledOverride: existing.settledOverride ?? null,
                   settledAt: existing.settledAt ?? null,
                   deletedAt: existing.deletedAt ?? null,
@@ -239,6 +293,10 @@ const layerFor = (
           const existing =
             shells?.get(threadId) ?? existingChats.find((candidate) => candidate.id === threadId);
           return Effect.succeed({
+            runs:
+              incidentWorker === undefined
+                ? []
+                : [{ id: firstRunId, status: incidentWorker.finished ? "completed" : "running" }],
             messages:
               existing?.firstMessageId != null &&
               filter?.messageIds?.includes(existing.firstMessageId)
@@ -254,7 +312,7 @@ const layerFor = (
       }),
     ),
     // A repository's remote's default branch is main.
-    Layer.provide(
+    Layer.provideMerge(
       Layer.mock(GitVcsDriver.GitVcsDriver)({
         statusDetailsLocal: (cwd) =>
           repositories === "unreadable"
@@ -267,7 +325,13 @@ const layerFor = (
                 }),
               )
             : Effect.succeed({ isRepo: repositories } as GitVcsDriver.GitStatusDetails),
-        resolveCommit: () => Effect.succeed({ commitSha: "abc123" }),
+        resolveCommit: () =>
+          Effect.sync(() => ({ commitSha: incidentWorker?.fetchedHead ?? "abc123" })),
+        fetchRemoteTrackingBranch: () =>
+          Effect.sync(() => {
+            if (incidentWorker !== undefined)
+              incidentWorker.fetchedHead = incidentWorker.remoteHead;
+          }),
         resolvePrimaryRemoteName: () => Effect.succeed("origin"),
         resolveDefaultBranchName: () => Effect.succeed("main"),
       }),
@@ -276,8 +340,12 @@ const layerFor = (
       Layer.mock(ThreadLaunch.ThreadLaunchService)({
         launch: (request) =>
           Ref.update(launches, (seen) => [...seen, request]).pipe(
+            Effect.andThen(failLaunch === undefined ? Effect.void : failLaunch(request)),
             Effect.as({
-              threadId: ThreadId.make("thread:fix"),
+              threadId:
+                incidentWorker !== undefined && request.threadId !== undefined
+                  ? request.threadId
+                  : ThreadId.make("thread:fix"),
               resumed: false,
             } as ThreadLaunch.ThreadLaunchResult),
           ),
@@ -313,6 +381,351 @@ const start = (setup: Setup, request: MonitoringFixChatInput = input) =>
   });
 
 describe("MonitoringFixChats", () => {
+  it.effect("the Monitoring button recovers the incident recorded for the selected evidence", () =>
+    Effect.gen(function* () {
+      const seen: Seen = {
+        launches: yield* Ref.make<ReadonlyArray<ThreadLaunch.ThreadLaunchInput>>([]),
+        prepared: yield* Ref.make<ReadonlyArray<ThreadLaunch.ThreadLaunchPreparationInput>>([]),
+      };
+      const incidentFix = {
+        environmentId: testEnvId,
+        incidentId: 9688,
+        disposition: "code" as const,
+        reproduced: true,
+      };
+      yield* Effect.gen(function* () {
+        const claims = yield* IncidentFixes.IncidentFixes;
+        const service = yield* MonitoringFixChats.MonitoringFixChats;
+        yield* claims.recordOccurrence({
+          incidentFix,
+          projectId: app,
+          threadId: input.threadIds[0]!,
+          code: input.code,
+          receiptId: "receipt-1",
+          observedAt: "1970-01-01T00:00:00.000Z",
+        });
+        const pending = yield* claims
+          .withClaim(incidentFix, app, (claim) =>
+            Effect.fail({ commandId: claim.commandId, firstMessageId: claim.firstMessageId }),
+          )
+          .pipe(Effect.flip);
+        if (!("commandId" in pending)) return yield* pending;
+        yield* service.start({ ...input, projectId: app, threadIds: [input.threadIds[0]!] });
+        const launches = yield* Ref.get(seen.launches);
+        expect(launches).toHaveLength(1);
+        expect(launches[0]).toMatchObject({
+          commandId: pending.commandId,
+          initialMessage: { messageId: pending.firstMessageId },
+        });
+      }).pipe(
+        Effect.provide(
+          layerFor({ existingProjects: [projectRecord(app, "App")] }, seen).pipe(Layer.orDie),
+        ),
+      );
+    }),
+  );
+
+  it.effect(
+    "refuses a missing project for incident fixes without falling back to Scratch and preserves pre-recorded fix chats after acceptance failures",
+    () =>
+      Effect.gen(function* () {
+        const seen: Seen = {
+          launches: yield* Ref.make<ReadonlyArray<ThreadLaunch.ThreadLaunchInput>>([]),
+          prepared: yield* Ref.make<ReadonlyArray<ThreadLaunch.ThreadLaunchPreparationInput>>([]),
+        };
+        const incidentFix = {
+          environmentId: testEnvId,
+          incidentId: 9705,
+          disposition: "code" as const,
+          reproduced: true,
+        };
+        const missingProject = yield* start(
+          { existingProjects: [] },
+          { ...input, projectId: app, incidentFix },
+        );
+        expect(missingProject.result).toMatchObject({
+          _tag: "Failure",
+          failure: {
+            reason: "launch-failed",
+            detail: expect.stringContaining("registered project"),
+          },
+        });
+        expect(missingProject.launches).toHaveLength(0);
+
+        // When launch fails AFTER thread acceptance (shell already exists), pre-recorded fix chat stays durable.
+        const shells = new Map<ThreadId, ExistingChat>();
+        yield* Effect.gen(function* () {
+          const service = yield* MonitoringFixChats.MonitoringFixChats;
+          const sql = yield* SqlClient.SqlClient;
+          const failedAfterAccept = yield* service
+            .start({ ...input, projectId: app, incidentFix })
+            .pipe(Effect.result);
+          expect(failedAfterAccept._tag).toBe("Failure");
+          const rows = yield* sql<{ readonly thread_id: string }>`
+            SELECT thread_id FROM monitoring_fix_chats WHERE thread_id = 'incident-fix:9705:1'
+          `;
+          expect(rows).toEqual([{ thread_id: "incident-fix:9705:1" }]);
+        }).pipe(
+          Effect.provide(
+            layerFor(
+              {
+                existingProjects: [projectRecord(app, "App")],
+                shells,
+                failLaunch: (req) => {
+                  const id = req.threadId ?? ThreadId.make(req.commandId);
+                  shells.set(id, {
+                    id,
+                    projectId: app,
+                    latestUserMessageAt: "2026-12-21T00:00:00.000Z",
+                    firstMessageId: req.initialMessage?.messageId ?? null,
+                  });
+                  return Effect.fail(
+                    new ThreadLaunch.ThreadLaunchError({
+                      operation: "create-thread",
+                      commandId: req.commandId,
+                      projectId: req.projectId,
+                      cause: "simulated crash after acceptance",
+                    }),
+                  );
+                },
+              },
+              seen,
+            ).pipe(Layer.orDie),
+          ),
+        );
+      }),
+  );
+
+  it.effect.each(["advanced", "unchanged", "restart"] as const)(
+    "checks a live Monitoring worker’s outcome when it finishes (%s)",
+    (scenario) =>
+      Effect.gen(function* () {
+        const seen = {
+          launches: yield* Ref.make<ReadonlyArray<ThreadLaunch.ThreadLaunchInput>>([]),
+          prepared: yield* Ref.make<ReadonlyArray<ThreadLaunch.ThreadLaunchPreparationInput>>([]),
+        };
+        const incidentWorker = {
+          finished: false,
+          archived: 0,
+          remoteHead: "1".repeat(40),
+          // A stale local tracking ref must not turn pre-launch work into proof of a fix.
+          fetchedHead: scenario === "unchanged" ? "0".repeat(40) : "1".repeat(40),
+        };
+        const shells = new Map<ThreadId, ExistingChat>();
+        const incidentFix = {
+          environmentId: testEnvId,
+          incidentId: 9688,
+          disposition: "code" as const,
+          reproduced: true,
+        };
+        const setup = { existingProjects: [projectRecord(app, "App")], incidentWorker, shells };
+        yield* Effect.gen(function* () {
+          const claims = yield* IncidentFixes.IncidentFixes;
+          const monitoring = yield* MonitoringFixChats.MonitoringFixChats;
+          const { threadId } = yield* monitoring.start({ ...input, projectId: app, incidentFix });
+          const [launch] = yield* Ref.get(seen.launches);
+          expect(launch?.launchedFrom).toBeUndefined();
+          shells.set(threadId, {
+            id: threadId,
+            projectId: app,
+            firstMessageId: MessageId.make(threadId),
+            latestUserMessageAt: "2026-12-11T00:00:00.000Z",
+          });
+          // Dismissing the fix chat in UI retains history and never resolves or mutates the incident attempt.
+          yield* monitoring.setDismissed({ threadId, dismissed: true });
+          const sql = yield* SqlClient.SqlClient;
+          expect(yield* sql`SELECT outcome FROM incident_fix_attempts`).toEqual([
+            { outcome: "open" },
+          ]);
+
+          const report = {
+            incidentId: incidentFix.incidentId,
+            threadId,
+            outcome: "fixed" as const,
+          };
+          expect(
+            (yield* claims.reportOutcome(report, ThreadId.make("unrelated")).pipe(Effect.flip))
+              .reason,
+          ).toBe("outcome-access");
+          yield* claims.reportOutcome(report, threadId);
+          expect(incidentWorker.archived).toBe(0);
+          expect(yield* sql`SELECT outcome, pending_outcome FROM incident_fix_attempts`).toEqual([
+            { outcome: "open", pending_outcome: "fixed" },
+          ]);
+          const complete = () => {
+            incidentWorker.finished = true;
+            if (scenario !== "unchanged") incidentWorker.remoteHead = "2".repeat(40);
+          };
+          const event = {
+            event: { type: "run.updated", threadId, payload: { status: "completed" } },
+          };
+          const runWorker = (service: typeof claims, events: Stream.Stream<never>) =>
+            service.runOutcomeWorker.pipe(
+              Effect.provideService(
+                EventSink.EventSinkV2,
+                EventSink.EventSinkV2.of({
+                  latestSequence: () => Effect.succeed(0),
+                  stream: () => events,
+                } as never),
+              ),
+            );
+          if (scenario === "restart") {
+            complete();
+            const restarted = yield* IncidentFixes.IncidentFixes.pipe(
+              Effect.provide(Layer.fresh(IncidentFixes.layer)),
+            );
+            yield* runWorker(restarted, Stream.empty);
+            yield* runWorker(restarted, Stream.empty);
+          } else {
+            yield* runWorker(
+              claims,
+              Stream.suspend(() => {
+                complete();
+                return Stream.succeed(event as never);
+              }),
+            );
+          }
+          expect(yield* sql`SELECT outcome, outcome_refusal FROM incident_fix_attempts`).toEqual([
+            scenario === "unchanged"
+              ? { outcome: "open", outcome_refusal: "main-unchanged" }
+              : { outcome: "fixed", outcome_refusal: null },
+          ]);
+          expect(incidentWorker.archived).toBe(scenario === "unchanged" ? 0 : 1);
+          if (scenario === "unchanged") {
+            expect((yield* claims.reportOutcome(report, threadId).pipe(Effect.flip)).reason).toBe(
+              "main-unchanged",
+            );
+          }
+        }).pipe(Effect.provide(layerFor(setup, seen).pipe(Layer.orDie)));
+      }),
+  );
+
+  it.effect.each([
+    "overview",
+    "foreign",
+    "foreign-record",
+    "mixed",
+    "retry",
+    "retry-empty",
+  ] as const)("applies incident evidence safely to a %s request", (scenario) =>
+    Effect.gen(function* () {
+      const seen: Seen = {
+        launches: yield* Ref.make<ReadonlyArray<ThreadLaunch.ThreadLaunchInput>>([]),
+        prepared: yield* Ref.make<ReadonlyArray<ThreadLaunch.ThreadLaunchPreparationInput>>([]),
+      };
+      const foreign = EnvironmentId.make(
+        scenario === "foreign-record" ? "no-agent-link" : "incident-owner",
+      );
+      const foreignSelection = scenario === "foreign" || scenario === "foreign-record";
+      const source = input.threadIds[0]!;
+      const setup: Setup = {
+        existingProjects: [projectRecord(app, "App"), projectRecord(site, "Site")],
+        ...(scenario === "retry" || scenario === "retry-empty"
+          ? {
+              existingChats: [
+                {
+                  id: fixThreadId,
+                  projectId: app,
+                  latestUserMessageAt: scenario === "retry" ? "2026-11-19T12:05:00.000Z" : null,
+                  firstMessageId: scenario === "retry" ? fixMessageId : null,
+                },
+              ],
+            }
+          : {}),
+      };
+      if (foreignSelection) {
+        yield* Effect.gen(function* () {
+          const owner = yield* IncidentFixes.IncidentFixes;
+          const incidentFix = {
+            environmentId: foreign,
+            incidentId: 9700,
+            disposition: "code" as const,
+          };
+          yield* owner.recordOccurrence({
+            incidentFix,
+            projectId: app,
+            threadId: source,
+            code: input.code,
+            receiptId: "receipt-1",
+            observedAt: "1970-01-01T00:00:00.000Z",
+            ...(scenario === "foreign-record" ? { ownerLabel: "Unlinked owner VPS" } : {}),
+          });
+          expect(
+            yield* owner.withClaim(incidentFix, app, ({ threadId }) => Effect.succeed(threadId)),
+          ).toBe("incident-fix:9700:1");
+        }).pipe(
+          Effect.provide(layerFor({ ...setup, environmentId: foreign }, seen).pipe(Layer.orDie)),
+        );
+      }
+      yield* Effect.gen(function* () {
+        const incidents = yield* IncidentFixes.IncidentFixes;
+        const service = yield* MonitoringFixChats.MonitoringFixChats;
+        const record = (threadId: ThreadId, incidentId: number) =>
+          incidents.recordOccurrence({
+            incidentFix: {
+              environmentId: foreignSelection ? foreign : testEnvId,
+              incidentId,
+              disposition: "tracking" as const,
+            },
+            projectId: app,
+            threadId,
+            code: input.code,
+            receiptId: "receipt-1",
+            observedAt: "1970-01-01T00:00:00.000Z",
+            ...(scenario === "foreign-record" ? { ownerLabel: "Unlinked owner VPS" } : {}),
+          });
+        yield* record(source, 9700);
+        if (scenario === "overview") yield* record(input.threadIds[1]!, 9701);
+        const result = yield* (
+          scenario === "overview"
+            ? service.start({
+                commandId: input.commandId,
+                projectId: app,
+                code: input.code,
+                view: { since: "2026-11-01T00:00:00.000Z", until: "2026-12-01T00:00:00.000Z" },
+              })
+            : service.start({
+                ...input,
+                projectId: app,
+                threadIds:
+                  scenario === "mixed" || scenario === "retry-empty"
+                    ? [source, input.threadIds[2]!]
+                    : [source],
+              })
+        ).pipe(Effect.result);
+        const launches = yield* Ref.get(seen.launches);
+        if (foreignSelection) {
+          expect(result).toMatchObject({
+            _tag: "Failure",
+            failure: {
+              detail: expect.stringContaining(
+                scenario === "foreign-record" ? "Unlinked owner VPS" : "Incident owner VPS",
+              ),
+            },
+          });
+          expect(launches).toHaveLength(0);
+        } else if (scenario === "retry") {
+          expect(result).toMatchObject({
+            _tag: "Success",
+            success: { threadId: fixThreadId, resumed: true },
+          });
+          expect(launches).toHaveLength(0);
+        } else if (scenario === "retry-empty") {
+          expect(result._tag).toBe("Success");
+          expect(launches).toHaveLength(1);
+          expect(launches[0]?.commandId).toBe(fixCommandId);
+          expect(launches[0]?.initialMessage?.text).toContain("AB#9700");
+          expect(launches[0]?.initialMessage?.text).not.toContain(source);
+        } else {
+          expect(result._tag).toBe("Success");
+          expect(launches).toHaveLength(1);
+          expect(launches[0]?.initialMessage?.text).toContain("AB#9700");
+          expect(launches[0]?.initialMessage?.text).not.toContain(source);
+        }
+      }).pipe(Effect.provide(layerFor(setup, seen).pipe(Layer.orDie)));
+    }),
+  );
+
   it.effect("starts a chat that lists every chat with the weak point, most time lost first", () =>
     Effect.gen(function* () {
       const { result, launches } = yield* start({
@@ -727,6 +1140,20 @@ describe("MonitoringFixChats", () => {
           dismissedAt: null,
           status: "settled",
         });
+
+        const sql = yield* SqlClient.SqlClient;
+        const dismissalHistory = yield* sql<{
+          readonly thread_id: string;
+          readonly action: string;
+        }>`
+          SELECT thread_id, action FROM monitoring_fix_chat_dismissal_history
+          WHERE thread_id = ${fixId}
+          ORDER BY id ASC
+        `;
+        expect(dismissalHistory).toEqual([
+          { thread_id: fixId, action: "dismissed" },
+          { thread_id: fixId, action: "restored" },
+        ]);
       }).pipe(
         Effect.provide(
           layerFor({ existingProjects: [projectRecord(site, "Site")], shells }, seen).pipe(

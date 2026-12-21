@@ -5,10 +5,17 @@ import {
 } from "@t3tools/contracts/modelSelection";
 import { LinkedWorkflowSeat } from "@t3tools/contracts/providerWorkflow";
 import {
+  IncidentFixOutcome,
+  IncidentFixPlatform,
+  IncidentFixRequest,
+  IncidentOccurrence,
+} from "@t3tools/contracts/monitoring";
+import {
   clampedPositiveInt,
   EnvironmentId,
   NonNegativeInt,
   OrchestratorMcpEnvironmentTarget,
+  PositiveInt,
   ProjectId,
   RunId,
   ThreadId,
@@ -55,6 +62,7 @@ import * as ProjectService from "../../../project/ProjectService.ts";
 import * as ProjectCloneTracker from "../../../project/ProjectCloneTracker.ts";
 import * as ManagedProjectFolders from "../../../project/ManagedProjectFolders.ts";
 import * as ThreadManagementService from "../../../orchestration-v2/ThreadManagementService.ts";
+import * as IncidentFixes from "../../../monitoring/IncidentFixes.ts";
 import * as SourceControlRepositoryService from "../../../sourceControl/SourceControlRepositoryService.ts";
 import * as GitVcsDriver from "../../../vcs/GitVcsDriver.ts";
 import * as McpInvocationContext from "../../McpInvocationContext.ts";
@@ -167,6 +175,20 @@ const LaunchWorkspaceStrategy = OrchestrationV2ThreadLaunchWorkspaceStrategy.map
 export type LaunchWorkspaceStrategy = typeof LaunchWorkspaceStrategy.Type;
 /** The id a linked environment gives the thread of a delegated task it launches here. */
 const REMOTE_DELEGATE_THREAD_ID = /^remote-delegate:[0-9a-f]{64}$/;
+const threadLaunchDependencies = [
+  ...shared.dependencies,
+  ThreadLaunchService.ThreadLaunchService,
+  ManagedProjectFolders.ManagedProjectFolders,
+  GitVcsDriver.GitVcsDriver,
+  FileSystem.FileSystem,
+  ServerConfig.ServerConfig,
+  ServerSettings.ServerSettingsService,
+  ProviderRegistry.ProviderRegistry,
+  ProviderAdapterRegistry.ProviderAdapterRegistryV2,
+  DocumentText.DocumentText,
+  MemoryAdmission.MemoryAdmission,
+  Digest.Digest,
+];
 const ThreadLaunchTool = Tool.make("t3_thread_launch", {
   ...shared,
   description:
@@ -287,26 +309,73 @@ const ThreadLaunchTool = Tool.make("t3_thread_launch", {
         "This thread was already open for your `scopeKey`; `message` and `attachments` were not sent. Use `t3_thread_send` to add to it.",
     }),
   }),
-  dependencies: [
-    ...shared.dependencies,
-    ThreadLaunchService.ThreadLaunchService,
-    ManagedProjectFolders.ManagedProjectFolders,
-    GitVcsDriver.GitVcsDriver,
-    FileSystem.FileSystem,
-    ServerConfig.ServerConfig,
-    ServerSettings.ServerSettingsService,
-    ProviderRegistry.ProviderRegistry,
-    ProviderAdapterRegistry.ProviderAdapterRegistryV2,
-    DocumentText.DocumentText,
-    MemoryAdmission.MemoryAdmission,
-    Digest.Digest,
-  ],
+  dependencies: threadLaunchDependencies,
 })
   .annotate(Tool.Destructive, true)
   .annotate(Tool.OpenWorld, true);
 
+const IncidentFixLaunchTool = Tool.make("t3_incident_fix_launch", {
+  ...shared,
+  description:
+    "Start or recover the worker for a triaged incident. Use the same incident ID and owning environment for every request. Two failed workers on the same main commit pause launches.",
+  parameters: Schema.Struct({
+    environmentId: OrchestratorMcpEnvironmentTarget,
+    incidentFix: IncidentFixRequest,
+    projectId: ProjectId.check(Schema.isMaxLength(200)),
+    title: ThreadLaunchTool.parametersSchema.fields.title,
+    message: TrimmedNonEmptyString.check(Schema.isMaxLength(120000)),
+    runtimeMode: ThreadLaunchTool.parametersSchema.fields.runtimeMode,
+    interactionMode: ThreadLaunchTool.parametersSchema.fields.interactionMode,
+    workspaceStrategy: Schema.optional(LaunchWorkspaceStrategy),
+  }),
+  success: Schema.Struct({
+    ...ThreadLaunchTool.successSchema.fields,
+    fencingRevision: Schema.optional(PositiveInt),
+    revertAuthorized: Schema.optional(
+      Schema.Struct({
+        culpritSha: TrimmedNonEmptyString,
+        platform: IncidentFixPlatform,
+      }),
+    ),
+  }),
+  dependencies: [...threadLaunchDependencies, IncidentFixes.IncidentFixes],
+})
+  .annotate(Tool.Destructive, true)
+  .annotate(Tool.OpenWorld, true);
+
+const IncidentOccurrenceTool = Tool.make("t3_incident_record_occurrence", {
+  ...shared,
+  description:
+    "Record an incident receipt and link its evidence chat to the triaged incident. Reuse its receipt ID on retry.",
+  parameters: Schema.Struct({
+    environmentId: OrchestratorMcpEnvironmentTarget,
+    ...IncidentOccurrence.fields,
+  }),
+  success: Schema.Struct({ recorded: Schema.Literal(true) }),
+  dependencies: [...shared.dependencies, IncidentFixes.IncidentFixes],
+}).annotate(Tool.Destructive, false);
+
+const IncidentFixOutcomeTool = Tool.make("t3_incident_fix_outcome", {
+  ...shared,
+  description:
+    "As the worker, report before your run ends. Your launching chat can also report. Checked once the run ends. Report fixed after landing on origin’s default branch.",
+  parameters: Schema.Struct({
+    environmentId: OrchestratorMcpEnvironmentTarget,
+    ...IncidentFixOutcome.fields,
+  }),
+  success: Schema.Struct({
+    recorded: Schema.Literal(true),
+    message: Schema.String,
+    previousRefusal: Schema.optionalKey(Schema.String),
+  }),
+  dependencies: [...shared.dependencies, IncidentFixes.IncidentFixes],
+}).annotate(Tool.Destructive, true);
+
 export const ProjectToolkit = Toolkit.make(
   ThreadLaunchTool,
+  IncidentFixLaunchTool,
+  IncidentOccurrenceTool,
+  IncidentFixOutcomeTool,
   ProjectListTool,
   ProjectReadTool,
   ProjectCreateTool,
