@@ -12,8 +12,10 @@ import {
 } from "../packages/shared/src/processStartTime.ts";
 import {
   hasSetupEntry,
+  INSTALL_BUSY_RETRIES,
   installWorktreeDependencies,
   inspectWindowsInPlaceModules,
+  isBusyFileFailure,
   setupCheckout,
   setupStatus,
   windowsInstallInputsUnchanged,
@@ -244,7 +246,8 @@ const requireActive = () => {
   if (cancelSignal) throw new Error(`Cancelled by ${cancelSignal}.`);
 };
 
-const install = async (cwd: string) => {
+/** Runs one install; returns the end of its output when it fails. */
+const installOnce = async (cwd: string) => {
   requireActive();
   // Closed stdin and --yes keep pnpm unattended. The shell also handles Windows vp shims.
   const child = NodeChildProcess.spawn("vp i --frozen-lockfile -- --yes", {
@@ -271,9 +274,18 @@ const install = async (cwd: string) => {
       child.once("close", resolve);
     });
     requireActive();
-    if (status !== 0) throw new Error(output.trimEnd().split("\n").slice(-30).join("\n"));
+    return status === 0 ? undefined : output.trimEnd().split("\n").slice(-30).join("\n");
   } finally {
     activeInstall = undefined;
+  }
+};
+
+const install = async (cwd: string) => {
+  for (let reruns = 0; ; reruns++) {
+    const failure = await installOnce(cwd);
+    if (failure === undefined) return;
+    if (reruns === INSTALL_BUSY_RETRIES || !isBusyFileFailure(failure)) throw new Error(failure);
+    setupStep("Installing dependencies again after a file was in use");
   }
 };
 

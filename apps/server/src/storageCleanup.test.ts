@@ -100,6 +100,7 @@ import {
   setupProofName,
   writeSetupProof,
 } from "../../../scripts/lib/worktree-setup-proof.ts";
+import { INSTALL_BUSY_RETRIES } from "../../../scripts/lib/install-worktree-dependencies.ts";
 import * as GitManager from "./git/GitManager.ts";
 import * as GitWorkflowService from "./git/GitWorkflowService.ts";
 import * as Settings from "./serverSettings.ts";
@@ -3077,6 +3078,9 @@ describe("owned setup output", () => {
     "an unrelated source edit on repeat",
     "a build cache added after setup",
     "a hangup during install",
+    "a busy install file",
+    "a busy install file on every attempt",
+    "a failed install",
   ] as const;
   const checkSetups = <E>(
     title: string,
@@ -3115,6 +3119,9 @@ describe("owned setup output", () => {
       "a dirty install input",
       "a build cache added after setup",
       "a reused setup owner pid",
+      "a busy install file",
+      "a busy install file on every attempt",
+      "a failed install",
     ];
     describe.skipIf(isWindowsHost)("POSIX", () => {
       it.live.each(scenarios.filter((name) => !windowsOnly.includes(name)))(title, (name) =>
@@ -3230,6 +3237,7 @@ import * as path from "node:path";
 if (process.env.T3_TEST_REJECT_INSTALL) throw new Error("unexpected repeat install");
 if (process.env.T3_TEST_HANG_INSTALL) {
   // Ends with its pipe, so it outlives neither the test nor a setup that exited before it connected.
+  process.stderr.write(process.env.T3_TEST_BUSY_FILE + "\n");
   const pipe = net.connect(process.env.T3_TEST_HANG_INSTALL, () => pipe.write(String(process.pid)));
   pipe.on("error", () => {});
   pipe.on("close", () => process.exit(1));
@@ -3249,6 +3257,11 @@ const withWindowsAliases = (value) =>
 fs.mkdirSync("node_modules/.pnpm/example/node_modules/example", { recursive: true });
 fs.mkdirSync("apps/server/node_modules", { recursive: true });
 fs.writeFileSync("apps/server/node_modules/helper.js", "module");
+const runs = fs.readFileSync(process.env.T3_TEST_INSTALL_LOG, "utf8").split("\n").length - 1;
+if (runs <= Number(process.env.T3_TEST_INSTALL_FAILURES)) {
+  process.stderr.write(process.env.T3_TEST_INSTALL_FAILURE + "\n");
+  process.exit(1);
+}
 if (!fs.existsSync("apps/server/node_modules/hardlinked.txt")) {
   fs.linkSync("apps/server/local-source.txt", "apps/server/node_modules/hardlinked.txt");
 }
@@ -3307,6 +3320,24 @@ fs.writeFileSync("node_modules/seen-inputs.json", JSON.stringify(Object.fromEntr
           const failStage = scenario === "a failed private install";
           const stageStream =
             scenario === "unverifiable staged setup output" || failFallback || failStage;
+          const busyFile =
+            'failed to import "store/files/01/ab" to "node_modules/.pnpm/example/node_modules/example/index.js": The process cannot access the file because it is being used by another process. (os error 32)';
+          const installFailure = (
+            {
+              "a busy install file": { text: busyFile, runs: 1 },
+              "a busy install file on every attempt": { text: busyFile, runs: Infinity },
+              "a failed install": {
+                text: "ERR_PNPM_FETCH_404  GET example: Not Found - 404",
+                runs: 1,
+              },
+            } as Partial<Record<(typeof scenarios)[number], { text: string; runs: number }>>
+          )[scenario];
+          const reruns =
+            installFailure?.text === busyFile
+              ? Math.min(installFailure.runs, INSTALL_BUSY_RETRIES)
+              : 0;
+          const failInstall = installFailure !== undefined && installFailure.runs > reruns;
+          const retryStep = "Installing dependencies again after a file was in use.\n";
           const outsidePnpmfile = scenario === "a staged pnpmfile outside the checkout";
           const outsideConfig = NodePath.join(fixturePackageManager, "outside.cjs");
           const installLog = NodePath.join(fixturePackageManager, "install.log");
@@ -3324,6 +3355,9 @@ fs.writeFileSync("node_modules/seen-inputs.json", JSON.stringify(Object.fromEntr
             T3_TEST_FAIL_STAGE: failStage ? "1" : "",
             T3_TEST_FAIL_FALLBACK: failFallback ? "1" : "",
             T3_TEST_HANG_INSTALL: "",
+            T3_TEST_BUSY_FILE: busyFile,
+            T3_TEST_INSTALL_FAILURE: installFailure?.text ?? "",
+            T3_TEST_INSTALL_FAILURES: String(installFailure?.runs ?? 0),
             T3_TEST_VP: fixturePackageManager,
             T3_TEST_STORE: isWindowsHost ? fixturePackageManager : "",
             T3CODE_PROJECT_ROOT: repo,
@@ -3492,10 +3526,24 @@ fs.writeFileSync("node_modules/seen-inputs.json", JSON.stringify(Object.fromEntr
             yield* install.ended;
             expect(code, output).not.toBe(0);
             expect(output).toContain("Cancelled by SIGHUP.");
+            expect(output).not.toContain(retryStep);
             expect(yield* fs.exists(done)).toBe(false);
           }
           const setup = yield* runSetup();
-          expect(setup.success, setup.output).toBe(!race && !failFallback && !failStage);
+          expect(setup.success, setup.output).toBe(
+            !race && !failFallback && !failStage && !failInstall,
+          );
+          if (installFailure) {
+            expect(yield* fs.readFileString(installLog)).toBe(
+              (isWindowsHost ? "stage\n" : "install\n").repeat(1 + reruns),
+            );
+            expect(setup.output.split(retryStep).length - 1).toBe(reruns);
+            if (failInstall) {
+              expect(yield* fs.readFileString(failed)).toContain(installFailure.text);
+              expect(yield* fs.exists(done)).toBe(false);
+              return;
+            }
+          } else expect(setup.output).not.toContain(retryStep);
           // Named steps come only from the running heartbeat, which keeps quiet steps inside the idle limit.
           if (scenario === "standard setup only")
             for (const step of [
@@ -3944,6 +3992,7 @@ fs.writeFileSync("node_modules/seen-inputs.json", JSON.stringify(Object.fromEntr
             scenario === "a build cache added after setup" ||
             scenario === "an unpublished success marker" ||
             scenario === "a hangup during install" ||
+            scenario === "a busy install file" ||
             scenario === "a prior proof without dependencies";
           const result = (yield* fixture.service.runNow).entries[0];
           expect(result).toMatchObject(

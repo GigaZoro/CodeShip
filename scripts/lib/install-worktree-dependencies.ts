@@ -12,6 +12,17 @@ import {
 import { SETUP_STEP_LIMIT_MS, setupStep, setupStepSignal } from "./worktree-setup-progress.ts";
 import { missingSetupPath, sealSetupTrees } from "./worktree-setup-proof.ts";
 
+/** How many times setup reruns an install that failed only because a file was in use. */
+export const INSTALL_BUSY_RETRIES = 1;
+
+/**
+ * A store file another program holds open for a moment, such as a Windows antivirus scan, ends an
+ * install that a rerun finishes: pnpm 12 opens a store file before it creates the copy and writes
+ * package.json last, so the rerun only adds missing files. EPERM and access denied also mean real
+ * permission errors, so they end setup at once.
+ */
+export const isBusyFileFailure = (output: string) => /\(os error 32\)|\bEBUSY\b/.test(output);
+
 const GIT_OUTPUT_LIMIT = 8 * 1024 * 1024;
 const git = (cwd: string, ...args: string[]) =>
   NodeChildProcess.execFileSync("git", args, {
