@@ -57,6 +57,8 @@ import { SettingScope } from "./SettingScope";
 import { TelemetryExportSettings } from "./TelemetryExportSettings";
 import { SharedTooltipTrigger } from "../ui/shared-tooltip";
 import { UiFeedbackSettingsSection } from "../../uiFeedback/UiFeedbackSettingsSection";
+import { useClientSettings } from "../../hooks/useSettings";
+import { formatDayAwareTimestamp } from "../../timestampFormat";
 import { getFormattingLocale, msg, t, tn, tx } from "~/i18n";
 
 function formatCount(value: number): string {
@@ -243,6 +245,7 @@ function RecentFailureRow({
   failures: ReturnType<typeof groupRecentFailures>[number];
 }) {
   const [expanded, setExpanded] = useState(false);
+  const timestampFormat = useClientSettings((settings) => settings.timestampFormat);
   const [latest] = failures;
   return (
     <>
@@ -285,7 +288,7 @@ function RecentFailureRow({
                     key={JSON.stringify([failure.traceId, failure.spanId])}
                     className="flex items-center gap-4 py-1 font-mono tabular-nums"
                   >
-                    <time dateTime={time}>{time}</time>
+                    <time dateTime={time}>{formatDayAwareTimestamp(time, timestampFormat)}</time>
                     <span className="shrink-0">
                       {formatDiagnosticsDuration(failure.durationMs)}
                     </span>

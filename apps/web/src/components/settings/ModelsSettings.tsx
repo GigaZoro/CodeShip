@@ -33,6 +33,7 @@ import { AdvancedSettings } from "./AdvancedSettings";
 import { DelegatedTaskModelRow, MachineModelUnit } from "./MachineModelRows";
 import { ModelSelectionControl } from "./ModelSelectionControl";
 import {
+  newThreadModelLabel,
   newThreadModelOverride,
   resolveDefaultModelSettingsPresentation,
 } from "./ProjectDefaultsSettings.logic";
@@ -169,16 +170,11 @@ function useNewThreadModelNote(state: ReturnType<typeof useDefaultModelState>) {
     now,
   });
   if (!override) return null;
-  const { selection } = override;
-  const provider = state.entries.find((entry) => entry.instanceId === selection.instanceId);
-  const model = selection.quotaAwareAuto
-    ? t("Auto")
-    : [
-        provider?.displayName,
-        provider?.models.find((entry) => entry.slug === selection.model)?.name ?? selection.model,
-      ]
-        .filter(Boolean)
-        .join(" · ");
+  const model = newThreadModelLabel(
+    override.selection,
+    state.entries,
+    [...state.providersByEnvironment.values()].flat(),
+  );
   return override.reason === "lastPicked"
     ? t("New threads start with your last pick, {model}.", { model })
     : t("New threads currently use the fallback, {model}.", { model });

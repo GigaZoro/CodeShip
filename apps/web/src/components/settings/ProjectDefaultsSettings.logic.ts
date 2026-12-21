@@ -5,6 +5,7 @@ import { resolveNewThreadModelSelection } from "@t3tools/shared/usageLimits";
 import { t } from "~/i18n";
 import { resolveEffectiveDefaultModelSelection } from "../../modelSelection";
 import {
+  deriveProviderInstanceEntries,
   resolveDefaultProviderModelSelection,
   resolveProjectDefaultProviderModelSelection,
   type ProviderInstanceEntry,
@@ -36,6 +37,20 @@ export function newThreadModelOverride(input: {
     now: input.now,
   });
   return fallback && selection ? ({ reason: "fallback", selection } as const) : null;
+}
+
+/** The last pick is shared across machines, so another machine may be the only one that can name it. */
+export function newThreadModelLabel(
+  selection: ModelSelection,
+  entries: ReadonlyArray<ProviderInstanceEntry>,
+  connectedProviders: ReadonlyArray<ServerProvider>,
+): string {
+  if (selection.quotaAwareAuto) return t("Auto");
+  const owns = (entry: ProviderInstanceEntry) => entry.instanceId === selection.instanceId;
+  const provider =
+    entries.find(owns) ?? deriveProviderInstanceEntries(connectedProviders).find(owns);
+  const model = provider?.models.find((entry) => entry.slug === selection.model)?.name;
+  return [provider?.displayName, model ?? selection.model].filter(Boolean).join(" · ");
 }
 
 export function resolveDefaultModelSettingsPresentation(input: {

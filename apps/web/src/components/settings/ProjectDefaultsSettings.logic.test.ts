@@ -6,6 +6,7 @@ import { describe, expect, it } from "vite-plus/test";
 import { providerInstanceEntriesFor } from "../../providerInstances";
 import {
   resolveDefaultModelSettingsPresentation,
+  newThreadModelLabel,
   newThreadModelOverride,
 } from "./ProjectDefaultsSettings.logic";
 
@@ -184,5 +185,20 @@ describe("resolveDefaultModelSettingsPresentation", () => {
       selection: disabledPlaceholderAuto,
       providerNote: null,
     });
+  });
+});
+
+describe("newThreadModelLabel", () => {
+  const codexOnly = claudeAndCodex.filter((entry) => entry.instanceId !== claudeId);
+  const entries = providerInstanceEntriesFor(codexOnly, DEFAULT_UNIFIED_SETTINGS, null);
+
+  it("names a last pick from another machine by that machine's provider", () => {
+    expect(newThreadModelLabel(savedClaude, entries, claudeAndCodex)).toBe(
+      "Claude · claude-opus-4-8",
+    );
+  });
+
+  it("falls back to the model ID only when no connected machine knows the provider", () => {
+    expect(newThreadModelLabel(savedClaude, entries, codexOnly)).toBe("claude-opus-4-8");
   });
 });
