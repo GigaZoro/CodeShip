@@ -92,19 +92,20 @@ function StatBlock({
   tone?: "default" | "warning" | "danger";
 }) {
   return (
-    <div className="min-w-0 border-border/60 px-4 py-3 sm:px-5">
-      <div className="flex min-w-0 items-center gap-1.5 text-2xs font-medium uppercase tracking-widest text-muted-foreground/70">
-        <span className="min-w-0 truncate">{label}</span>
+    <div className="flex min-w-0 flex-wrap items-center justify-between gap-x-2 gap-y-1 bg-card px-3 py-2 @xs/stats:flex-col @xs/stats:items-start @xs/stats:px-4 @xs/stats:py-3">
+      <div className="flex min-w-0 items-center gap-1 text-2xs font-medium uppercase tracking-wide text-muted-foreground">
+        <span className="min-w-0 wrap-anywhere">{label}</span>
         {tooltip ? (
           <SharedTooltipTrigger
             render={
-              <button
+              <Button
                 type="button"
-                className="cursor-pointer inline-flex size-3.5 shrink-0 items-center justify-center rounded-sm text-muted-foreground/60 hover:text-foreground"
+                size="icon-micro"
+                variant="ghost-muted"
                 aria-label={t("{label} details", { label })}
               >
-                <InfoIcon className="size-3" />
-              </button>
+                <InfoIcon />
+              </Button>
             }
             label={tooltip}
           />
@@ -112,7 +113,7 @@ function StatBlock({
       </div>
       <div
         className={cn(
-          "mt-1 truncate font-mono text-lg font-semibold tabular-nums text-foreground",
+          "min-w-0 wrap-anywhere font-mono text-lg font-semibold tabular-nums text-foreground",
           tone === "warning" && "text-warning-foreground",
           tone === "danger" && "text-destructive-foreground",
         )}
@@ -125,24 +126,10 @@ function StatBlock({
 
 function StatsGrid({ children }: { children: ReactNode }) {
   return (
-    <div className="relative grid grid-cols-2 sm:grid-cols-4">
-      <span
-        className="pointer-events-none absolute inset-y-0 left-1/2 w-px bg-border/60"
-        aria-hidden
-      />
-      <span
-        className="pointer-events-none absolute inset-x-0 top-1/2 h-px bg-border/60 sm:hidden"
-        aria-hidden
-      />
-      <span
-        className="pointer-events-none absolute inset-y-0 left-1/4 hidden w-px bg-border/60 sm:block"
-        aria-hidden
-      />
-      <span
-        className="pointer-events-none absolute inset-y-0 left-3/4 hidden w-px bg-border/60 sm:block"
-        aria-hidden
-      />
-      {children}
+    <div className="@container/stats overflow-clip rounded-t-xl last:rounded-b-xl">
+      <div className="grid grid-cols-1 gap-px bg-border/60 @xs/stats:grid-cols-2 @2xl/stats:grid-cols-4">
+        {children}
+      </div>
     </div>
   );
 }
@@ -288,7 +275,9 @@ function RecentFailureRow({
                     key={JSON.stringify([failure.traceId, failure.spanId])}
                     className="flex items-center gap-4 py-1 font-mono tabular-nums"
                   >
-                    <time dateTime={time}>{formatDayAwareTimestamp(time, timestampFormat)}</time>
+                    <time className="whitespace-nowrap" dateTime={time}>
+                      {formatDayAwareTimestamp(time, timestampFormat)}
+                    </time>
                     <span className="shrink-0">
                       {formatDiagnosticsDuration(failure.durationMs)}
                     </span>

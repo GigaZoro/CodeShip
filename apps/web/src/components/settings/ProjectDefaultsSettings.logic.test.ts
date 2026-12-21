@@ -100,6 +100,7 @@ describe("resolveDefaultModelSettingsPresentation", () => {
       projectId: null,
       defaultSelection: savedClaude,
       lastPicked: savedClaude,
+      modelSelectionByProvider: { [claudeId]: savedClaude },
       now: Date.parse(checkedAt),
     };
     expect(newThreadModelOverride(input)).toMatchObject({
@@ -188,17 +189,80 @@ describe("resolveDefaultModelSettingsPresentation", () => {
   });
 });
 
-describe("newThreadModelLabel", () => {
+describe("new thread settings on another machine", () => {
   const codexOnly = claudeAndCodex.filter((entry) => entry.instanceId !== claudeId);
   const entries = providerInstanceEntriesFor(codexOnly, DEFAULT_UNIFIED_SETTINGS, null);
+  const codex = createModelSelection(ProviderInstanceId.make("codex"), "gpt-5.6");
+  const settings = { ...DEFAULT_UNIFIED_SETTINGS, newThreadsUseLastModel: true };
+  const input = {
+    settings,
+    defaultSelection: codex,
+    lastPicked: savedClaude,
+    modelSelectionByProvider: { [claudeId]: savedClaude },
+    providers: codexOnly,
+    projectId: null,
+    now: Date.parse("2026-01-01T10:00:00Z"),
+  };
 
-  it("names a last pick from another machine by that machine's provider", () => {
-    expect(newThreadModelLabel(savedClaude, entries, claudeAndCodex)).toBe(
-      "Claude · claude-opus-4-8",
-    );
+  it("previews the composer's local choice when the last provider is absent or disabled", () => {
+    for (const candidate of [
+      input,
+      { ...input, providers: claudeAndCodex, settings: { ...settings, ...claudeOff } },
+    ]) {
+      expect(newThreadModelOverride(candidate)).toMatchObject({
+        reason: "substitute",
+        selection: codex,
+      });
+    }
+    expect(newThreadModelOverride({ ...input, providers: [] })).toMatchObject({
+      reason: "unavailable",
+      selection: null,
+    });
   });
 
-  it("falls back to the model ID only when no connected machine knows the provider", () => {
-    expect(newThreadModelLabel(savedClaude, entries, codexOnly)).toBe("claude-opus-4-8");
+  it("uses the draft's remembered model on the available provider ahead of its default", () => {
+    const remembered = createModelSelection(codex.instanceId, "gpt-5.4");
+    const providers = [
+      provider({ instanceId: "codex", driver: "codex", models: ["gpt-5.6", "gpt-5.4"] }),
+    ];
+    expect(
+      newThreadModelOverride({
+        ...input,
+        providers,
+        modelSelectionByProvider: {
+          ...input.modelSelectionByProvider,
+          [codex.instanceId]: remembered,
+        },
+      }),
+    ).toMatchObject({ reason: "substitute", selection: remembered });
+  });
+
+  it("does not name a cached account or one with the same instance id and a different model", () => {
+    const other = provider({
+      instanceId: "claudeAgent",
+      driver: "claudeAgent",
+      models: ["claude-sonnet-5"],
+    });
+    const wrongCatalog = providerInstanceEntriesFor([other], settings, null);
+    const preview = newThreadModelOverride({ ...input, providers: [other] });
+    expect(preview?.reason).not.toBe("lastPicked");
+    expect(preview?.selection?.instanceId).toBe(claudeId);
+    expect(newThreadModelLabel(savedClaude, entries)).toBe(savedClaude.model);
+    expect(newThreadModelLabel(savedClaude, wrongCatalog)).toBe(savedClaude.model);
+    expect(newThreadModelLabel(codex, entries)).toBe("Codex · gpt-5.6");
+  });
+
+  it("keeps Auto independent of the placeholder provider", () => {
+    const auto = { ...savedClaude, quotaAwareAuto: true };
+    expect(
+      newThreadModelOverride({
+        ...input,
+        lastPicked: auto,
+        modelSelectionByProvider: { [claudeId]: auto },
+      }),
+    ).toMatchObject({
+      reason: "lastPicked",
+      selection: auto,
+    });
   });
 });

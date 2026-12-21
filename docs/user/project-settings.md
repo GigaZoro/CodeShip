@@ -85,9 +85,10 @@ otherwise T3.CodeShip automatically uses an available provider. Reset the web or
 setting, or select **Automatic** on mobile, to restore that behavior. A saved choice stays selected
 if its provider becomes unavailable; set up that provider again or choose another model.
 
-Turn on **Use the last picked model** under the default model to start each new thread on the model you
-last picked on that device, Auto included. Until you pick one there, new threads use the default
-model. Scheduled tasks and threads that agents start are not affected.
+Turn on **Use the last picked model** to reuse the model you last picked on this device, including
+Auto. Until you pick one, new threads use the default model. If the last provider is unavailable on
+another machine, check the model in the composer before sending. On web and desktop, select a single
+machine in Settings to preview that choice. Scheduled tasks and threads that agents start are unaffected.
 
 Scheduled tasks have their own default in **Settings → Providers & models → Models → Scheduled tasks** on web or
 desktop, or **Scheduled tasks** on mobile: Auto, a model, or **Same as default**, which

@@ -154,27 +154,33 @@ export function DefaultModelRow() {
 
 function useNewThreadModelNote(state: ReturnType<typeof useDefaultModelState>) {
   const now = useUsageLimitNow(undefined, false);
-  const lastPicked = useComposerDraftStore((store) =>
-    store.stickyActiveProvider === null
-      ? null
-      : (store.stickyModelSelectionByProvider[store.stickyActiveProvider] ?? null),
+  const active = useComposerDraftStore((store) => store.stickyActiveProvider);
+  const modelSelectionByProvider = useComposerDraftStore(
+    (store) => store.stickyModelSelectionByProvider,
   );
   if (state.targets.length !== 1 || !state.representative?.serverConfig) return null;
   const override = newThreadModelOverride({
-    defaultSelection:
-      state.settings.defaultModelSelection ?? state.inheritedSelection ?? state.storedSelection,
-    lastPicked,
+    defaultSelection: state.settings.defaultModelSelection ?? state.inheritedSelection,
+    lastPicked: active === null ? null : (modelSelectionByProvider[active] ?? null),
+    modelSelectionByProvider,
     settings: state.settings,
     providers: state.providers,
     projectId: state.projectId,
     now,
   });
   if (!override) return null;
-  const model = newThreadModelLabel(
-    override.selection,
-    state.entries,
-    [...state.providersByEnvironment.values()].flat(),
-  );
+  if (override.reason === "unavailable") {
+    return t("Your last pick is unavailable here. Choose a provider before sending.");
+  }
+  const model = newThreadModelLabel(override.selection, state.entries);
+  if (override.reason === "unlisted") {
+    return t("This machine does not list {model}. Check the model before sending.", { model });
+  }
+  if (override.reason === "substitute") {
+    return t("Your last pick is unavailable here. The composer selects {model} instead.", {
+      model,
+    });
+  }
   return override.reason === "lastPicked"
     ? t("New threads start with your last pick, {model}.", { model })
     : t("New threads currently use the fallback, {model}.", { model });
@@ -306,7 +312,7 @@ function LastPickedModelRow() {
       mixed={mixedLastModel}
       {...searchableSetting("last-picked-model")}
       description={t(
-        "New threads start on the model you last picked on this device, Auto included. Until you pick one, they use the model above. Scheduled tasks are not affected.",
+        "Reuse the last model you picked on this device, including Auto, when available. Until you pick one, new threads use the model above. Scheduled tasks are not affected.",
       )}
       control={
         <Switch

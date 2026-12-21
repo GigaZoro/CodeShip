@@ -1,15 +1,21 @@
-import type { ModelSelection, ProjectId, ServerProvider } from "@t3tools/contracts";
+import type {
+  ModelSelection,
+  ProjectId,
+  ProviderInstanceId,
+  ServerProvider,
+} from "@t3tools/contracts";
 import type { UnifiedSettings } from "@t3tools/contracts/settings";
+import { resolveSelectableModel } from "@t3tools/shared/model";
 import { resolveNewThreadModelSelection } from "@t3tools/shared/usageLimits";
 
 import { t } from "~/i18n";
 import { resolveEffectiveDefaultModelSelection } from "../../modelSelection";
 import {
-  deriveProviderInstanceEntries,
   resolveDefaultProviderModelSelection,
   resolveProjectDefaultProviderModelSelection,
   type ProviderInstanceEntry,
 } from "../../providerInstances";
+import { resolveComposerProviderModel } from "../chat/useComposerProviderModel";
 
 export interface DefaultModelSettingsPresentation {
   readonly selection: ModelSelection | null;
@@ -20,37 +26,71 @@ export interface DefaultModelSettingsPresentation {
 export function newThreadModelOverride(input: {
   readonly defaultSelection: ModelSelection | null;
   readonly lastPicked: ModelSelection | null;
+  readonly modelSelectionByProvider: Partial<Record<ProviderInstanceId, ModelSelection>>;
   readonly providers: ReadonlyArray<ServerProvider>;
   readonly settings: UnifiedSettings;
   readonly projectId: ProjectId | null;
   readonly now: number;
 }) {
-  if (input.settings.newThreadsUseLastModel && input.lastPicked) {
-    return { reason: "lastPicked", selection: input.lastPicked } as const;
-  }
   const { selection, fallback } = resolveNewThreadModelSelection({
-    defaultSelection: input.defaultSelection,
+    defaultSelection:
+      input.defaultSelection ??
+      resolveProjectDefaultProviderModelSelection(input.providers, input.settings, input.projectId),
     fallbackSelection: input.settings.fallbackModelSelection,
     providers: input.providers,
     settings: input.settings,
     projectId: input.projectId,
     now: input.now,
   });
+  const pick = input.lastPicked;
+  if (input.settings.newThreadsUseLastModel && pick) {
+    if (pick.quotaAwareAuto) return { reason: "lastPicked", selection: pick } as const;
+    // A fresh draft copies picks for every provider. Switching machines can activate a different one.
+    const base = fallback ? selection : input.defaultSelection;
+    const composer = resolveComposerProviderModel(
+      {
+        providerStatuses: input.providers,
+        settings: input.settings,
+        activeProjectId: input.projectId,
+        threadModelSelection: base,
+        projectModelSelection: base,
+        threadStarted: false,
+        candidateInstanceIds: [base?.instanceId],
+        lockedProvider: null,
+        lockedInstanceId: null,
+      },
+      {
+        activeProvider: pick.instanceId,
+        modelSelectionByProvider: input.modelSelectionByProvider,
+        modelSelectionExplicit: false,
+      },
+    );
+    const entry = composer.selectedProviderEntry;
+    if (!entry || !composer.selectedModel)
+      return { reason: "unavailable", selection: null } as const;
+    const model = composer.selectedModel;
+    const current = { instanceId: entry.instanceId, model };
+    if (!resolveSelectableModel(entry.driverKind, model, entry.models)) {
+      return { reason: "unlisted", selection: current } as const;
+    }
+    return entry.instanceId === pick.instanceId &&
+      resolveSelectableModel(entry.driverKind, pick.model, entry.models) === model
+      ? ({ reason: "lastPicked", selection: pick } as const)
+      : ({ reason: "substitute", selection: current } as const);
+  }
   return fallback && selection ? ({ reason: "fallback", selection } as const) : null;
 }
 
-/** The last pick is shared across machines, so another machine may be the only one that can name it. */
 export function newThreadModelLabel(
   selection: ModelSelection,
   entries: ReadonlyArray<ProviderInstanceEntry>,
-  connectedProviders: ReadonlyArray<ServerProvider>,
 ): string {
   if (selection.quotaAwareAuto) return t("Auto");
-  const owns = (entry: ProviderInstanceEntry) => entry.instanceId === selection.instanceId;
-  const provider =
-    entries.find(owns) ?? deriveProviderInstanceEntries(connectedProviders).find(owns);
-  const model = provider?.models.find((entry) => entry.slug === selection.model)?.name;
-  return [provider?.displayName, model ?? selection.model].filter(Boolean).join(" · ");
+  const provider = entries.find((entry) => entry.instanceId === selection.instanceId);
+  if (!provider) return selection.model;
+  const slug = resolveSelectableModel(provider.driverKind, selection.model, provider.models);
+  const model = provider.models.find((entry) => entry.slug === slug);
+  return model ? [provider.displayName, model.name].join(" · ") : selection.model;
 }
 
 export function resolveDefaultModelSettingsPresentation(input: {

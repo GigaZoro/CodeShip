@@ -14262,6 +14262,8 @@ const catalog: MessageCatalog = {
   "Return to the original draft and send or clear its current prompt before restoring.":
     "Поверніться до початкової чернетки та надішліть або очистьте її поточний запит, перш ніж відновлювати.",
   "Return to the provider and try again.": "Поверніться до провайдера й спробуйте ще раз.",
+  "Reuse the last model you picked on this device, including Auto, when available. Until you pick one, new threads use the model above. Scheduled tasks are not affected.":
+    "Використовувати останню вибрану на цьому пристрої модель, зокрема Auto, якщо вона доступна. До першого вибору нові чати використовують модель вище. Це не впливає на заплановані завдання.",
   "Reveal {host} accounts": "Показати облікові записи {host}",
   "Reveal account email": "Показати email облікового запису",
   "Reveal account label": "Показати назву облікового запису",
@@ -18250,6 +18252,8 @@ const catalog: MessageCatalog = {
     "Цей комп’ютер не може починати чати без проєкту.",
   "This machine couldn't reach enough of the other machines to make sure no other machine would run it, so it didn't run it.":
     "Цей комп’ютер не зміг зв’язатися з достатньою кількістю інших комп’ютерів, щоб переконатися, що жоден інший його не запустить, тож не запустив його.",
+  "This machine does not list {model}. Check the model before sending.":
+    "На цьому комп’ютері немає {model} у списку моделей. Перед надсиланням перевірте вибрану модель.",
   "This machine is offline. Refs load when it reconnects.":
     "Цей комп’ютер офлайн. Посилання завантажаться, коли він знову підключиться.",
   "This machine is offline. Showing the last known refs.":
@@ -21171,6 +21175,10 @@ const catalog: MessageCatalog = {
     "Встановлені теми змінилися, поки завантажувався пакет. Спробуйте ще раз.",
   "Your instructions shape commit messages and pull request titles and descriptions.":
     "Ваші інструкції визначають повідомлення комітів, а також назви й описи пул-реквестів.",
+  "Your last pick is unavailable here. Choose a provider before sending.":
+    "Останній вибір тут недоступний. Перед надсиланням виберіть провайдера.",
+  "Your last pick is unavailable here. The composer selects {model} instead.":
+    "Останній вибір тут недоступний. Натомість у полі повідомлення вибрано {model}.",
   "Your message changed, so it wasn't sent.":
     "Ваше повідомлення змінилося, тому його не надіслано.",
   "Your message reaches the agent right away, changing what it is working on.":
