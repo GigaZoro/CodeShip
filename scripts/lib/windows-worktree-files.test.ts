@@ -104,12 +104,14 @@ describe("Windows worktree inspection", () => {
     const second = launchInspector();
     second.stdout.write("ready\n");
     second.exit(
-      `ready\n${JSON.stringify({ check: "private-stream", path: "dir/bad\n\x1b[31mname" })}`,
+      `ready\n${JSON.stringify({ check: "private-stream", path: 'dir/пакет"\n\x1b[31mname' })}`,
     );
     await expect(second.result).rejects.toMatchObject({
       check: "private-stream",
-      entryPath: "dir/bad\\u000a\\u001b[31mname",
-      detail: "private-stream at dir/bad\\u000a\\u001b[31mname",
+      entryPath: 'dir/пакет"\\u000a\\u001b[31mname',
+      detail: 'private-stream at dir/пакет"\\u000a\\u001b[31mname',
+      message:
+        'Windows worktree inspection failed (private-stream at dir/пакет"\\u000a\\u001b[31mname)',
     });
 
     const longPath = "a".repeat(200) + "/" + "b".repeat(200);
@@ -125,6 +127,8 @@ describe("Windows worktree inspection", () => {
   it("rejects malformed or pre-ready refusal payloads as incomplete-result while preserving bootstrap errors", async () => {
     for (const payload of [
       'ready\n{"check":"unsupported-attributes","bits":0,"path":"a"}',
+      'ready\n{"check":"unsupported-attributes","path":"a"}',
+      'ready\n{"check":"private-stream"}',
       'ready\n{"check":"unsupported-attributes","extra":true}',
       'ready\n{"check":"verified"}',
       "ready\n{not-json}",

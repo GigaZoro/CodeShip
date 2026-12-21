@@ -80,11 +80,27 @@ describe.runIf(isWindowsHost)("Windows worktree file inspection (NTFS)", () => {
     expect(modulesError).toMatchObject(expected);
   });
 
+  it("names the parent when a junction prevents opening the root", async () => {
+    const temp = await NodeFSP.mkdtemp(NodePath.join(NodeOS.tmpdir(), "windows-worktree-parent-"));
+    onTestFinished(() => NodeFSP.rm(temp, { recursive: true, force: true }));
+    const root = await NodeFSP.realpath(temp);
+    const parent = NodePath.join(root, "parent");
+    const link = NodePath.join(root, "link");
+    await NodeFSP.mkdir(NodePath.join(parent, "child"), { recursive: true });
+    await NodeFSP.symlink(parent, link, "junction");
+
+    await expect(checkWindowsWorktreeFiles(NodePath.join(link, "child"))).rejects.toMatchObject({
+      check: "reparse-parent",
+      entryPath: "..",
+      detail: "reparse-parent at ..",
+    });
+  });
+
   it("names the relative path for non-attribute walker refusals", async () => {
     const temp = await NodeFSP.mkdtemp(NodePath.join(NodeOS.tmpdir(), "windows-worktree-stream-"));
     onTestFinished(() => NodeFSP.rm(temp, { recursive: true, force: true }));
     const root = await NodeFSP.realpath(temp);
-    const pkgFile = NodePath.join(root, "node_modules", "pkg", "index.js");
+    const pkgFile = NodePath.join(root, "node_modules", "пакет", "index.js");
     await NodeFSP.mkdir(NodePath.dirname(pkgFile), { recursive: true });
     await NodeFSP.writeFile(pkgFile, "module.exports = 1;\n");
     await NodeFSP.writeFile(`${pkgFile}:private`, "owner-data");
@@ -95,9 +111,9 @@ describe.runIf(isWindowsHost)("Windows worktree file inspection (NTFS)", () => {
     expect(error).toBeInstanceOf(WindowsWorktreeInspectionError);
     expect(error).toMatchObject({
       check: "private-stream",
-      entryPath: "node_modules/pkg/index.js",
-      detail: "private-stream at node_modules/pkg/index.js",
-      message: "Windows worktree inspection failed (private-stream at node_modules/pkg/index.js)",
+      entryPath: "node_modules/пакет/index.js",
+      detail: "private-stream at node_modules/пакет/index.js",
+      message: "Windows worktree inspection failed (private-stream at node_modules/пакет/index.js)",
     });
   });
 });

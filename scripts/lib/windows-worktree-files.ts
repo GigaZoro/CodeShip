@@ -7,6 +7,9 @@ import * as NodePath from "node:path";
 export const windowsSetupHost = NodeOS.platform() === "win32";
 
 const readyMarker = "ready\n";
+const maxDisplayPathLength = 360;
+const pathPrefixLength = 140;
+const pathSuffixLength = maxDisplayPathLength - pathPrefixLength - "...".length;
 
 // NTFS exposes streams and reparse tags on the entry itself when opened without traversal.
 const worktreeFiles = String.raw`
@@ -23,6 +26,7 @@ public static class WorktreeFiles {
   const uint Directory = 0x10, FileAttributeTemporary = 0x100, Reparse = 0x400;
   // FILE_ATTRIBUTE_TEMPORARY only hints delayed write-back and is set on pnpm workspace state.
   const uint SafeAttributes = Directory | Reparse | FileAttributeTemporary | 0x02 | 0x20 | 0x80;
+  const uint SafeDirectoryAttributes = SafeAttributes & ~FileAttributeTemporary;
   const uint Junction = 0xa0000003, Symlink = 0xa000000c;
   const int FileStreamInfo = 7, FileAttributeTagInfo = 9, FileEaInformation = 7;
   const int FileBasicInfo = 0, FileIdInfo = 18, FileDispositionInfoEx = 21;
@@ -74,15 +78,13 @@ public static class WorktreeFiles {
   sealed class Refusal : Exception {
     public readonly string Check;
     public readonly uint Bits;
-    public readonly string EntryPath;
 
-    public Refusal(string check, int code, string entryPath, uint bits) : base(check) {
+    public Refusal(string check, int code = 0, uint bits = 0) : base(check) {
       Check = check + (code == 0 ? "" : "/" + code.ToString(CultureInfo.InvariantCulture));
       Bits = bits;
-      EntryPath = entryPath;
     }
 
-    public string ToJson() {
+    public string ToJson(string entryPath) {
       var sb = new System.Text.StringBuilder(128);
       sb.Append("{\"check\":");
       AppendJsonString(sb, Check);
@@ -90,10 +92,8 @@ public static class WorktreeFiles {
         sb.Append(",\"bits\":");
         sb.Append(Bits.ToString(CultureInfo.InvariantCulture));
       }
-      if (EntryPath != null) {
-        sb.Append(",\"path\":");
-        AppendJsonString(sb, ShortenPath(EntryPath));
-      }
+      sb.Append(",\"path\":");
+      AppendJsonString(sb, ShortenPath(entryPath));
       sb.Append('}');
       return sb.ToString();
     }
@@ -101,8 +101,8 @@ public static class WorktreeFiles {
 
   static string ShortenPath(string value) {
     if (value.Length == 0) return ".";
-    if (value.Length <= 360) return value;
-    return value.Substring(0, 140) + "..." + value.Substring(value.Length - 217);
+    if (value.Length <= ${maxDisplayPathLength}) return value;
+    return value.Substring(0, ${pathPrefixLength}) + "..." + value.Substring(value.Length - ${pathSuffixLength});
   }
 
   static void AppendJsonString(System.Text.StringBuilder sb, string value) {
@@ -122,24 +122,24 @@ public static class WorktreeFiles {
     sb.Append('"');
   }
 
-  static void Require(bool ok, string check, int code = 0, string entryPath = null, uint bits = 0) {
-    if (!ok) throw new Refusal(check, code, entryPath, bits);
+  static void Require(bool ok, string check, int code = 0, uint bits = 0) {
+    if (!ok) throw new Refusal(check, code, bits);
   }
 
   public static string Run(string root, string[] links, string[] modules, bool privateStage, string[] targets, bool noWriters, string removeStageId, string finished) {
+    Scan scan = null;
     try {
       var drive = new DriveInfo(Path.GetPathRoot(root));
       Require(drive.DriveType == DriveType.Fixed && drive.DriveFormat == "NTFS", "volume");
       using (var user = WindowsIdentity.GetCurrent()) {
-        var scan = new Scan(links, modules, privateStage, targets, user, noWriters);
+        scan = new Scan(links, modules, privateStage, targets, user, noWriters);
         try { scan.Root(root, removeStageId, finished); }
         finally { Marshal.FreeHGlobal(scan.Status); }
       }
       return "verified";
-    } catch (Refusal refusal) {
-      return refusal.ToJson();
-    } catch (Exception) {
-      return "native-inspection";
+    } catch (Exception error) {
+      var refusal = error as Refusal ?? new Refusal("native-inspection");
+      return refusal.ToJson(scan == null ? "." : scan.CurrentPath);
     }
   }
 
@@ -154,11 +154,7 @@ public static class WorktreeFiles {
     int Count;
     ulong StageId;
     long Finished;
-    string CurrentPath;
-
-    void Require(bool ok, string check, int code = 0, uint bits = 0) {
-      WorktreeFiles.Require(ok, check, code, CurrentPath, bits);
-    }
+    public string CurrentPath = ".";
 
     public Scan(string[] links, string[] modules, bool privateStage, string[] targets, WindowsIdentity user, bool noWriters) {
       NoWriters = noWriters;
@@ -210,6 +206,7 @@ public static class WorktreeFiles {
         Finished += new DateTime(1970, 1, 1, 0, 0, 0, DateTimeKind.Utc).ToFileTimeUtc();
       }
       const string extended = @"\\?\";
+      CurrentPath = "..";
       using (var parent = Open(extended + Path.GetDirectoryName(root), ReadControl | ReadAttributes)) {
         uint tag;
         Require((ReadAttributesAndTag(parent, out tag) & (Directory | Reparse)) == Directory,
@@ -263,9 +260,9 @@ public static class WorktreeFiles {
         uint tag;
         uint attrs = ReadAttributesAndTag(handle, out tag);
         bool directory = (attrs & Directory) != 0, reparse = (attrs & Reparse) != 0;
-        Require(!reparse || depth > 0, "reparse-root");
-        uint refused = attrs & ~SafeAttributes;
-        Require(refused == 0, "unsupported-attributes", 0, refused);
+        uint refused = attrs & ~(directory ? SafeDirectoryAttributes : SafeAttributes);
+        Require(!reparse || depth > 0, "reparse-root", bits: refused);
+        Require(refused == 0, "unsupported-attributes", bits: refused);
         if (reparse)
           Require(depth > 0 && (tag == Junction && directory || tag == Symlink) &&
             (PrivateStage || insideModules || Links.Contains(relative)), "reparse-point");
@@ -293,7 +290,6 @@ public static class WorktreeFiles {
     // Keep each ancestor open without delete sharing. A reparse point is a leaf, and
     // deletion acts on the very handle inspected, even for read-only store hardlinks.
     void RemoveEntry(string path, string relative, int depth) {
-      CurrentPath = relative;
       using (var handle = Open(path, Delete | ReadAttributes)) {
         uint tag;
         uint attrs = ReadAttributesAndTag(handle, out tag);
@@ -308,7 +304,6 @@ public static class WorktreeFiles {
             && BitConverter.ToInt64(Buffer, 0) <= Finished
             && (directory || BitConverter.ToInt64(Buffer, 16) <= Finished), "stage-entry-changed");
         if (directory) Children(path, relative, false, true, depth, null);
-        CurrentPath = relative;
         uint flags = DispositionDelete | PosixSemantics | IgnoreReadOnly;
         Require(SetFileInformationByHandle(handle, FileDispositionInfoEx, ref flags, 4),
           "remove-entry", Marshal.GetLastWin32Error());
@@ -316,7 +311,6 @@ public static class WorktreeFiles {
     }
 
     void Children(string path, string relative, bool insideModules, bool selected, int depth, RawSecurityDescriptor parent) {
-      CurrentPath = relative;
       FindData data;
       var find = FindFirstFileW(path + @"\*", out data);
       if (find == new IntPtr(-1)) {
@@ -337,7 +331,6 @@ public static class WorktreeFiles {
           Entry(path + @"\" + name, child, insideModules, selected, depth + 1, parent);
           CurrentPath = relative;
         } while (FindNextFileW(find, out data));
-        CurrentPath = relative;
         int error = Marshal.GetLastWin32Error();
         Require(error == 18, "enumerate-directory", error); // ERROR_NO_MORE_FILES
       } finally { FindClose(find); }
@@ -362,7 +355,6 @@ $targets = if ($null -eq $inputData.targets) { $null } else { ,([string[]]$input
 `;
 
 const inspectionCheckPattern = /^[a-z-]{1,40}(?:\/-?\d{1,10})?$/;
-const maxDisplayPathLength = 360;
 
 const sanitizeDisplayPath = (value: string) => {
   const escaped = value.replace(
@@ -371,7 +363,7 @@ const sanitizeDisplayPath = (value: string) => {
   );
   return escaped.length <= maxDisplayPathLength
     ? escaped
-    : `${escaped.slice(0, 140)}...${escaped.slice(-217)}`;
+    : `${escaped.slice(0, pathPrefixLength)}...${escaped.slice(-pathSuffixLength)}`;
 };
 
 const formatInspectionDetail = (check: string, refusedAttributes?: number, entryPath?: string) => {
@@ -388,9 +380,7 @@ type WindowsWorktreeRefusal = {
 };
 
 const parseInspectionRefusal = (result: string): WindowsWorktreeRefusal => {
-  if (result !== "verified" && inspectionCheckPattern.test(result)) {
-    return { check: result };
-  }
+  if (result === "powershell-bootstrap") return { check: result };
   if (!result.startsWith("{") || !result.endsWith("}")) return { check: "incomplete-result" };
   let parsed: unknown;
   try {
@@ -417,13 +407,17 @@ const parseInspectionRefusal = (result: string): WindowsWorktreeRefusal => {
   ) {
     return { check: "incomplete-result" };
   }
-  if (path !== undefined && (typeof path !== "string" || path.length === 0 || path.length > 512)) {
+  if (
+    typeof path !== "string" ||
+    path.length === 0 ||
+    (check === "unsupported-attributes" && bits === undefined)
+  ) {
     return { check: "incomplete-result" };
   }
   return {
     check,
     ...(bits !== undefined ? { refusedAttributes: bits } : {}),
-    ...(path !== undefined ? { entryPath: path } : {}),
+    entryPath: path,
   };
 };
 
