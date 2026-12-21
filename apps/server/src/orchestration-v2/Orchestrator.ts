@@ -4359,7 +4359,11 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         // error on the destination thread cannot tell whether that account recovered.
         if (!wake && nextRun === originalRun && threadLimited)
           return switching ? yield* quotaWait : undefined;
-        const launched = withPendingWorkspacePreparation(projection.runs, wake ?? nextRun);
+        const launched = withPendingWorkspacePreparation(
+          projection.runs,
+          projection.thread.worktreePath,
+          wake ?? nextRun,
+        );
         // Only the message that starts the provider needs the launch's memory admission.
         const queuedRun = personStart
           ? withoutMemoryWait(launched)
@@ -12640,7 +12644,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     // A launch's worktree belongs to its thread: the message that starts it first prepares it.
     const launchWorkspace =
       dispatchMode.type === "start_immediately" || dispatchMode.type === "queue_after_active"
-        ? pendingWorkspacePreparation(projection.runs)
+        ? pendingWorkspacePreparation(projection.runs, projection.thread.worktreePath)
         : undefined;
     if (launchWorkspace !== undefined) {
       dispatchMode = { type: "defer_start", workspaceStrategy: launchWorkspace };
@@ -18387,7 +18391,12 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     if (
       yield* reviveLatestRestartCutRun(
         command,
-        { runs: projection.runs, waitsForMemory: true, askedByPerson: false },
+        {
+          runs: projection.runs,
+          waitsForMemory: true,
+          askedByPerson: false,
+          admittedToRepoSlot: true,
+        },
         events,
         effects,
       )
@@ -18638,11 +18647,18 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       readonly waitsForMemory: boolean;
       /** A person's own start revives the run they see; any other passes the resume gate first. */
       readonly askedByPerson: boolean;
+      /** The repository queue admitted this start into a slot. */
+      readonly admittedToRepoSlot?: true;
     },
     events: Ref.Ref<Array<OrchestrationV2DomainEvent>>,
     effects: Ref.Ref<Array<PendingOrchestrationEffectV2>>,
   ) {
     const { runs, waitsForMemory, askedByPerson } = latest;
+    // A restart gives back the slot of an agent's launch the cap held, so only the repository
+    // queue's admission or a person starts it again.
+    if (!askedByPerson && latest.admittedToRepoSlot !== true && awaitsRepoCapLaunch(runs)) {
+      return false;
+    }
     // Cancelled runs nothing has run after since; a removed queued message is one too.
     const candidates = runs.filter(
       (run) => run.status === "cancelled" && !supersededRun(run, runs),

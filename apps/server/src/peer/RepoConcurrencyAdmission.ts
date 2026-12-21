@@ -1702,10 +1702,15 @@ const make = Effect.fn("RepoConcurrencyAdmission.make")(function* (
     });
     const { seats: seatsNeeded, slots: slotsNeeded } = local.needed;
     const seatFailure = yield* gateFailureOf("unknown");
-    // Freed seats do not clear red checks on main, so a full machine still reports them.
+    // Freed seats do not clear enforced red checks on main, so a full machine still reports them.
+    // Shadow mode only journals them, and red main never refuses a drain.
     const machineGate =
-      seatFailure === "machine_full" && local.gatedSlots > 0
-        ? yield* gateFailureOf(yield* mainHealthFor(targetKeys[0] ?? ""))
+      enforce &&
+      seatFailure === "machine_full" &&
+      local.gatedSlots > 0 &&
+      targetKeys[0] !== undefined &&
+      !enforcesDrainAdmission(scheduledPurpose)
+        ? yield* gateFailureOf(yield* mainHealthFor(targetKeys[0]))
         : seatFailure;
     // Red main refuses with or without the drain's seat, so only a full machine is owed to it.
     const reservedForDrain = reserveForDrain && machineGate === "machine_full";

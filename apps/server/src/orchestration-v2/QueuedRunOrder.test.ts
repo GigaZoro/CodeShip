@@ -90,9 +90,9 @@ describe("pending workspace preparation", () => {
     ({ status }) => {
       const runs = [{ ...first, status }, next] as never;
 
-      expect(withPendingWorkspacePreparation(runs, next as never).workspacePreparation).toEqual(
-        worktree,
-      );
+      expect(
+        withPendingWorkspacePreparation(runs, null, next as never).workspacePreparation,
+      ).toEqual(worktree);
     },
   );
 
@@ -101,9 +101,18 @@ describe("pending workspace preparation", () => {
     (status) => {
       const runs = [{ ...first, status }, next] as never;
 
-      expect(pendingWorkspacePreparation(runs)).toBeUndefined();
+      expect(pendingWorkspacePreparation(runs, null)).toBeUndefined();
     },
   );
+
+  it("is not asked for again after a restart cut the launch once its worktree was made", () => {
+    const runs = [{ ...first, status: "cancelled" }, next] as never;
+
+    expect(
+      withPendingWorkspacePreparation(runs, "/repo/.t3/worktrees/first", next as never)
+        .workspacePreparation,
+    ).toBeUndefined();
+  });
 
   it("is gone once the thread has started, which made the workspace", () => {
     const runs = [
@@ -111,9 +120,9 @@ describe("pending workspace preparation", () => {
       { ...first, status: "queued" },
     ] as never;
 
-    expect(pendingWorkspacePreparation(runs)).toBeUndefined();
+    expect(pendingWorkspacePreparation(runs, null)).toBeUndefined();
     expect(
-      withPendingWorkspacePreparation(runs, first as never).workspacePreparation,
+      withPendingWorkspacePreparation(runs, null, first as never).workspacePreparation,
     ).toBeUndefined();
   });
 });
@@ -167,18 +176,21 @@ describe("pending launch", () => {
     expect(pendingMemoryWait(runs)).toBeUndefined();
   });
 
-  it("keeps a memory wait whose admission a start spent before its provider started", () => {
-    const runs = [
-      {
-        ...launch,
-        status: "interrupted",
-        memoryAdmission: { ...waiting, admittedAt: at("10:00:30") },
-      },
-      next,
-    ] as never;
+  it.each([
+    { end: "Stop interrupted", status: "interrupted" },
+    { end: "a failure ended", status: "failed" },
+    { end: "a restart cut", status: "cancelled" },
+  ])(
+    "keeps a memory wait whose admission a start spent when $end it before its provider started",
+    ({ status }) => {
+      const runs = [
+        { ...launch, status, memoryAdmission: { ...waiting, admittedAt: at("10:00:30") } },
+        next,
+      ] as never;
 
-    expect(pendingMemoryWait(runs)).toEqual(waiting);
-  });
+      expect(pendingMemoryWait(runs)).toEqual(waiting);
+    },
+  );
 });
 
 describe("a person's start", () => {

@@ -220,11 +220,8 @@ export const make = Effect.gen(function* () {
     return chain;
   });
 
-  const projectOf = (threadId: ThreadId) =>
-    projections.getThread(threadId).pipe(
-      Effect.map((thread) => (thread === null ? null : thread.projectId)),
-      NodeSqliteClient.inBackground,
-    );
+  const threadOf = (threadId: ThreadId) =>
+    projections.getThread(threadId).pipe(NodeSqliteClient.inBackground);
 
   const sweepDue = Effect.fn("RepoCapWakeQueue.sweep")(function* () {
     const nowMs = DateTime.toEpochMillis(yield* DateTime.now);
@@ -275,8 +272,9 @@ export const make = Effect.gen(function* () {
         drainedMidSweep = true;
         return false;
       }
-      const projectId = yield* projectOf(run.threadId);
-      if (projectId === null) return false;
+      const thread = yield* threadOf(run.threadId);
+      if (thread === null) return false;
+      const { projectId } = thread;
       const repository = Option.isNone(admission)
         ? projectId
         : yield* admission.value.repositoryOf({ projectId, wakeThreadId: run.threadId });
@@ -328,7 +326,7 @@ export const make = Effect.gen(function* () {
             senderThreadIds: sendersOf(messages, target),
             ...(linkedSenderDrains(messages, target) ? { linkedSenderDrains: true } : {}),
             ...(slotHoldersOnly.has(repository) ? { slotHolderOnly: true } : {}),
-            ...(pendingWorkspacePreparation(runs)?.type === "worktree"
+            ...(pendingWorkspacePreparation(runs, thread.worktreePath)?.type === "worktree"
               ? { createsWorktree: true }
               : {}),
           },

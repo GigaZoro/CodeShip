@@ -69,6 +69,7 @@ const unstartedLaunch = (runs: ReadonlyArray<OrchestrationV2Run>) =>
 
 export function pendingWorkspacePreparation(
   runs: ReadonlyArray<OrchestrationV2Run>,
+  worktreePath: string | null,
 ): OrchestrationV2Run["workspacePreparation"] {
   const launch = unstartedLaunch(runs);
   // A start that ended leaves the workspace as it left it: ready, or a missing worktree that
@@ -76,7 +77,11 @@ export function pendingWorkspacePreparation(
   if (launch.some((run) => endedBeforeStart(run) && run.workspacePreparation !== undefined)) {
     return undefined;
   }
-  return launch.find((run) => run.workspacePreparation !== undefined)?.workspacePreparation;
+  const preparation = launch.find(
+    (run) => run.workspacePreparation !== undefined,
+  )?.workspacePreparation;
+  // A restart can cut a launch after its worktree was made; the thread already has it.
+  return preparation?.type === "worktree" && worktreePath !== null ? undefined : preparation;
 }
 
 /** The memory wait an agent's launch asked for, which its thread's first start still keeps. */
@@ -86,7 +91,9 @@ export function pendingMemoryWait(
   // A person's start can skip memory and then stop before the provider runs. Keep the
   // launch's place independently of the attempt's admission, until a provider actually runs.
   const launch = unstartedLaunch(runs).find((run) => run.repoCapLaunch === "slot_and_memory");
-  if (!launch || (launch.memoryAdmission?.admittedAt !== undefined && !endedBeforeStart(launch))) {
+  // Only a launch still queued keeps its admission: every other one ended before a provider ran,
+  // a restart's cut included.
+  if (!launch || (launch.memoryAdmission?.admittedAt !== undefined && launch.status === "queued")) {
     return undefined;
   }
   return { waitingSince: launch.requestedAt };
@@ -100,10 +107,11 @@ export function awaitsRepoCapLaunch(runs: ReadonlyArray<OrchestrationV2Run>): bo
 /** The workspace the run starts in: the launch's while the thread has never started, else none. */
 export function withPendingWorkspacePreparation(
   runs: ReadonlyArray<OrchestrationV2Run>,
+  worktreePath: string | null,
   run: OrchestrationV2Run,
 ): OrchestrationV2Run {
   const { workspacePreparation: _own, ...rest } = run;
-  const workspacePreparation = pendingWorkspacePreparation(runs);
+  const workspacePreparation = pendingWorkspacePreparation(runs, worktreePath);
   return workspacePreparation === undefined ? rest : { ...rest, workspacePreparation };
 }
 

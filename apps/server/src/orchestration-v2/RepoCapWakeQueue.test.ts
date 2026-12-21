@@ -15,6 +15,7 @@ import {
   type OrchestrationV2LinkedSender,
   orchestrationV2RunAwaitsMemory,
 } from "@t3tools/contracts/orchestrationV2";
+import type { ManagedPolicyDocument } from "@t3tools/contracts/managedPolicy";
 import type { Project } from "@t3tools/contracts/project";
 import { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
@@ -3829,36 +3830,273 @@ it.effect(
   },
 );
 
+/** The orchestrator, its own database and the recovery a server runs when it starts. */
+const layerWithRestart = (
+  name: string,
+  slots: { free: number },
+  attempts: Array<ThreadId | undefined>,
+  options?: {
+    readonly managedPolicy?: ManagedPolicyDocument;
+    readonly admissionLayer?: Layer.Layer<RepoConcurrencyAdmission.RepoConcurrencyAdmission>;
+  },
+) => {
+  const layerDrain = UpdateDrain.layer;
+  const layerDb = SqlitePersistence.layerMemory;
+  const layerRep = ProviderReplayHarness.layerWithRegistry(
+    { name },
+    ProviderAdapterRegistry.layerFromAdapters([adapter]),
+    {
+      databaseLayer: layerDb,
+      runEffectWorker: false,
+      ...(options?.managedPolicy === undefined ? {} : { managedPolicy: options.managedPolicy }),
+    },
+  );
+  const layerRecovery = ProviderRuntimeRecoveryService.layer.pipe(
+    Layer.provide(
+      Layer.mergeAll(layerRep, IdAllocator.layer, ServerSettings.layerTest(), layerDrain),
+    ),
+    Layer.provide(
+      Layer.succeed(ProviderContinuationRequests.ProviderContinuationRequests, {
+        offer: () => Effect.void,
+        take: Effect.never,
+      }),
+    ),
+  );
+  return Layer.mergeAll(
+    layerDb,
+    ProjectionStore.layer.pipe(Layer.provide(layerDb)),
+    layerRep,
+    layerRecovery,
+    options?.admissionLayer ?? layerAdmission(slots, attempts),
+  ).pipe(Layer.provideMerge(layerDrain));
+};
+
+it.effect.each([
+  { start: "message", by: "an agent's message sent outside the repository queue" },
+  { start: "system", by: "a system message" },
+  { start: "resume", by: "an agent's queue resume" },
+] as const)(
+  "a restart gives back the slot of a held launch the queue admitted: after $by, it waits for the repository queue and then for memory",
+  ({ start }) => {
+    const slots = { free: 0 };
+    const attempts: Array<ThreadId | undefined> = [];
+    return Effect.gen(function* () {
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const recovery = yield* ProviderRuntimeRecoveryService.ProviderRuntimeRecoveryService;
+      const name = `restart-cut-launch-${start}`;
+      const { childThreadId, held } = yield* delegateHeld(name, { memory: true });
+      yield* orchestrator.dispatch({
+        type: "run.repo-cap-admit",
+        commandId: CommandId.make(`command:repo-cap-admit:${name}`),
+        threadId: childThreadId,
+        runId: held.id,
+      });
+      yield* orchestrator.dispatch({
+        type: "run.memory-admit",
+        commandId: CommandId.make(`command:memory-admit:${name}`),
+        threadId: childThreadId,
+        runId: held.id,
+      });
+      // For resume, queue the follow-up while the launch is active so restart holds it without queueHeldByRepoCap.
+      const queuedBeforeRestart =
+        start === "resume"
+          ? (yield* agentSend(childThreadId, `${name}-next`, false))[0]
+          : undefined;
+      yield* recovery.reconcile("startup");
+      const launch = runsOf(childThreadId).pipe(
+        Effect.map((runs) => runs.find((run) => run.id === held.id)),
+      );
+      const cut = yield* launch;
+      let next = queuedBeforeRestart;
+      if (start === "message") {
+        [next] = yield* agentSend(childThreadId, `${name}-next`, false);
+      } else if (start === "system") {
+        const messageId = MessageId.make(`message:${name}-next`);
+        yield* orchestrator.dispatch({
+          type: "message.dispatch",
+          commandId: CommandId.make(`command:msg:${name}-next`),
+          threadId: childThreadId,
+          messageId,
+          text: `System ${name}`,
+          attachments: [],
+          dispatchMode: { type: "start_immediately" },
+          createdBy: "system",
+          creationSource: "mcp",
+          modelSelection,
+        });
+        next = (yield* runsOf(childThreadId)).find((run) => run.userMessageId === messageId);
+      } else {
+        yield* orchestrator.dispatch({
+          type: "queue.resume",
+          commandId: CommandId.make(`command:resume:${name}`),
+          threadId: childThreadId,
+          respectRepoCapHold: true,
+        });
+      }
+      const whileFull = yield* launch;
+      const nextWhileFull = (yield* runsOf(childThreadId)).find((run) => run.id === next!.id);
+      const queue = yield* RepoCapWakeQueue.make;
+      slots.free = 1;
+      yield* queue.queueChanged;
+      const admitted = yield* launch;
+
+      assert.equal(cut?.status, "cancelled");
+      assert.deepEqual(
+        {
+          launch: whileFull?.status,
+          next: nextWhileFull?.status,
+          heldByRepoCap: nextWhileFull?.queueHeldByRepoCap,
+        },
+        { launch: "cancelled", next: "queued", heldByRepoCap: true },
+      );
+      assert.equal(admitted?.status, "starting");
+      assert.isTrue(orchestrationV2RunAwaitsMemory(admitted!));
+    }).pipe(
+      Effect.provide(layerWithRestart(`repo-cap-restart-cut-launch-${start}`, slots, attempts)),
+    );
+  },
+);
+
+it.effect(
+  "an agent's empty-queue resume does not revive a restart-cut held launch, while a person's resume starts it without waiting for memory",
+  () => {
+    const slots = { free: 0 };
+    const attempts: Array<ThreadId | undefined> = [];
+    return Effect.gen(function* () {
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const recovery = yield* ProviderRuntimeRecoveryService.ProviderRuntimeRecoveryService;
+      const name = "restart-cut-empty-resume";
+      const { childThreadId, held } = yield* delegateHeld(name, { memory: true });
+      yield* orchestrator.dispatch({
+        type: "run.repo-cap-admit",
+        commandId: CommandId.make(`command:repo-cap-admit:${name}`),
+        threadId: childThreadId,
+        runId: held.id,
+      });
+      yield* orchestrator.dispatch({
+        type: "run.memory-admit",
+        commandId: CommandId.make(`command:memory-admit:${name}`),
+        threadId: childThreadId,
+        runId: held.id,
+      });
+      yield* recovery.reconcile("startup");
+      const launch = runsOf(childThreadId).pipe(
+        Effect.map((runs) => runs.find((run) => run.id === held.id)),
+      );
+
+      yield* orchestrator.dispatch({
+        type: "queue.resume",
+        commandId: CommandId.make(`command:agent-resume:${name}`),
+        threadId: childThreadId,
+        respectRepoCapHold: true,
+      });
+      const afterAgentResume = yield* launch;
+
+      yield* orchestrator.dispatch({
+        type: "queue.resume",
+        commandId: CommandId.make(`command:person-resume:${name}`),
+        threadId: childThreadId,
+      });
+      const afterPersonResume = yield* launch;
+
+      assert.equal(afterAgentResume?.status, "cancelled");
+      assert.equal(afterPersonResume?.status, "starting");
+      assert.isFalse(orchestrationV2RunAwaitsMemory(afterPersonResume!));
+    }).pipe(Effect.provide(layerWithRestart("repo-cap-restart-cut-empty-resume", slots, attempts)));
+  },
+);
+
+it.effect.each([
+  {
+    bound: false,
+    state: "before its worktree was bound",
+    expectedWorktreeReserve: true,
+    expectedStatus: "preparing",
+  },
+  {
+    bound: true,
+    state: "after its worktree was bound",
+    expectedWorktreeReserve: false,
+    expectedStatus: "starting",
+  },
+] as const)(
+  "a restart-cut held worktree launch cut $state asks for worktree headroom only when unbound",
+  ({ bound, expectedWorktreeReserve, expectedStatus }) => {
+    const volume = { full: true };
+    const reservedWorktrees: Array<boolean> = [];
+    return Effect.gen(function* () {
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const recovery = yield* ProviderRuntimeRecoveryService.ProviderRuntimeRecoveryService;
+      const name = `restart-cut-worktree-${bound ? "bound" : "unbound"}`;
+      const { childThreadId, held } = yield* delegateHeld(name, {
+        memory: true,
+        workspace: worktreeSetup,
+      });
+      yield* orchestrator.dispatch({
+        type: "run.repo-cap-admit",
+        commandId: CommandId.make(`command:repo-cap-admit:${name}`),
+        threadId: childThreadId,
+        runId: held.id,
+      });
+      yield* orchestrator.dispatch({
+        type: "run.memory-admit",
+        commandId: CommandId.make(`command:memory-admit:${name}`),
+        threadId: childThreadId,
+        runId: held.id,
+      });
+      if (bound) {
+        yield* orchestrator.dispatch({
+          type: "thread.metadata.update",
+          commandId: CommandId.make(`command:bind-worktree:${name}`),
+          threadId: childThreadId,
+          branch: "cs/bound-before-restart",
+          worktreePath: "/repo/.t3/worktrees/bound-before-restart",
+        });
+        yield* orchestrator.dispatch({
+          type: "prepared-run.release",
+          commandId: CommandId.make(`command:release-prep:${name}`),
+          threadId: childThreadId,
+          runId: held.id,
+        });
+      }
+      yield* recovery.reconcile("startup");
+      const launch = runsOf(childThreadId).pipe(
+        Effect.map((runs) => runs.find((run) => run.id === held.id)),
+      );
+      yield* agentSend(childThreadId, `${name}-next`, false);
+      const queue = yield* RepoCapWakeQueue.make;
+      yield* queue.queueChanged;
+      const whileFull = yield* launch;
+      if (!bound) {
+        volume.full = false;
+        yield* queue.queueChanged;
+      }
+      const admitted = yield* launch;
+
+      assert.equal(reservedWorktrees[0], expectedWorktreeReserve);
+      assert.equal(whileFull?.status, bound ? "starting" : "cancelled");
+      assert.equal(admitted?.status, expectedStatus);
+      assert.isTrue(orchestrationV2RunAwaitsMemory(admitted!));
+    }).pipe(
+      Effect.provide(
+        layerWithRestart(
+          `repo-cap-restart-cut-worktree-${bound ? "bound" : "unbound"}`,
+          { free: 0 },
+          [],
+          {
+            admissionLayer: layerWorktreeVolume(volume, reservedWorktrees),
+          },
+        ),
+      ),
+    );
+  },
+);
+
 it.effect(
   "a restart-cut run is not revived at a full cap and revives ahead of held sends once a slot opens",
   () => {
     const slots = { free: 0 };
     const attempts: Array<ThreadId | undefined> = [];
-    const layerDrain = UpdateDrain.layer;
-    const layerDb = SqlitePersistence.layerMemory;
-    const layerRep = ProviderReplayHarness.layerWithRegistry(
-      { name: "repo-cap-restart-cut" },
-      ProviderAdapterRegistry.layerFromAdapters([adapter]),
-      { databaseLayer: layerDb, runEffectWorker: false },
-    );
-    const layerRecovery = ProviderRuntimeRecoveryService.layer.pipe(
-      Layer.provide(
-        Layer.mergeAll(layerRep, IdAllocator.layer, ServerSettings.layerTest(), layerDrain),
-      ),
-      Layer.provide(
-        Layer.succeed(ProviderContinuationRequests.ProviderContinuationRequests, {
-          offer: () => Effect.void,
-          take: Effect.never,
-        }),
-      ),
-    );
-    const layerRestartTest = Layer.mergeAll(
-      layerDb,
-      ProjectionStore.layer.pipe(Layer.provide(layerDb)),
-      layerRep,
-      layerRecovery,
-      layerAdmission(slots, attempts),
-    ).pipe(Layer.provideMerge(layerDrain));
 
     return Effect.gen(function* () {
       const orchestrator = yield* Orchestrator.OrchestratorV2;
@@ -3985,7 +4223,7 @@ it.effect(
       const toctouRun = afterToctou.find((run) => run.userMessageId === toctouMessageId);
       assert.equal(toctouRun?.status, "queued");
       assert.equal(toctouRun?.queueHeldByRepoCap, true);
-    }).pipe(Effect.provide(layerRestartTest));
+    }).pipe(Effect.provide(layerWithRestart("repo-cap-restart-cut", slots, attempts)));
   },
 );
 
@@ -3994,39 +4232,13 @@ it.effect(
   () => {
     const slots = { free: 0 };
     const attempts: Array<ThreadId | undefined> = [];
-    const layerDrain = UpdateDrain.layer;
-    const layerDb = SqlitePersistence.layerMemory;
-    const layerRep = ProviderReplayHarness.layerWithRegistry(
-      { name: "repo-cap-restart-cut-ceiling" },
-      ProviderAdapterRegistry.layerFromAdapters([adapter]),
-      {
-        databaseLayer: layerDb,
-        runEffectWorker: false,
-        managedPolicy: {
-          schemaVersion: 1,
-          organization: "Example Corp",
-          limits: { maxRuntimeMode: "auto-accept-edits" },
-        },
+    const layerCeilingTest = layerWithRestart("repo-cap-restart-cut-ceiling", slots, attempts, {
+      managedPolicy: {
+        schemaVersion: 1,
+        organization: "Example Corp",
+        limits: { maxRuntimeMode: "auto-accept-edits" },
       },
-    );
-    const layerRecovery = ProviderRuntimeRecoveryService.layer.pipe(
-      Layer.provide(
-        Layer.mergeAll(layerRep, IdAllocator.layer, ServerSettings.layerTest(), layerDrain),
-      ),
-      Layer.provide(
-        Layer.succeed(ProviderContinuationRequests.ProviderContinuationRequests, {
-          offer: () => Effect.void,
-          take: Effect.never,
-        }),
-      ),
-    );
-    const layerCeilingTest = Layer.mergeAll(
-      layerDb,
-      ProjectionStore.layer.pipe(Layer.provide(layerDb)),
-      layerRep,
-      layerRecovery,
-      layerAdmission(slots, attempts),
-    ).pipe(Layer.provideMerge(layerDrain));
+    });
 
     return Effect.gen(function* () {
       const orchestrator = yield* Orchestrator.OrchestratorV2;

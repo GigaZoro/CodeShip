@@ -1124,25 +1124,38 @@ describe("RepoConcurrencyAdmission.check", () => {
 
   it.effect.each([
     {
+      mode: "enforce",
       checks: "FAILURE",
       start: { gateFailure: "main_red", reservedForDrain: undefined, held: false },
       reason: "red checks on main",
     },
     {
+      mode: "enforce",
       checks: "SUCCESS",
       start: { gateFailure: "machine_full", reservedForDrain: 1, held: true },
       reason: "a seat reserved for a scheduled drain",
     },
+    {
+      mode: "shadow",
+      checks: "FAILURE",
+      start: { gateFailure: "machine_full", reservedForDrain: 1, held: true },
+      reason: "a seat reserved for a scheduled drain",
+    },
   ] as const)(
-    "with the last seat reserved for a waiting drain and checks on main at $checks, a start reports $reason and the drain is admitted",
-    ({ checks, start: expectedStart, reason }) =>
+    "in $mode admission, with the last seat reserved for a waiting drain and checks on main at $checks, a start reports $reason and the drain is admitted",
+    ({ mode, checks, start: expectedStart, reason }) =>
       Effect.gen(function* () {
+        let probes = 0;
         const mainChecks = Layer.mock(ChildProcessSpawner.ChildProcessSpawner)({
-          string: () => Effect.succeed(checks),
+          string: () =>
+            Effect.sync(() => {
+              probes += 1;
+              return checks;
+            }),
         });
         const records: Array<Record<string, unknown>> = [];
         const layer = makeAdmissionLayer({}).pipe(
-          Layer.provide(Layer.merge(gateSettings("enforce", 1), mainChecks)),
+          Layer.provide(Layer.merge(gateSettings(mode, 1), mainChecks)),
           Layer.provide(recordingJournal(records)),
         );
         const reasonOf = (message: string) =>
@@ -1163,6 +1176,8 @@ describe("RepoConcurrencyAdmission.check", () => {
           const whileScratchRuns = yield* admission.withReservation(scratch, () =>
             Effect.all([admission.check(scratch), admission.check(drain)]),
           );
+          // Red main never refuses a drain, so a full machine asks nobody about it.
+          const probedForDrain = probes;
           const journaled = records.length;
           const start = yield* admission.check({ projectId: TARGET_PROJECT_ID });
           const startRecord = records[journaled];
@@ -1171,6 +1186,7 @@ describe("RepoConcurrencyAdmission.check", () => {
             whileScratchRuns: whileScratchRuns.admitted
               ? whileScratchRuns.value.map((decision) => decision.gateFailure)
               : "not admitted",
+            probedForDrain,
             start: {
               gateFailure: start.gateFailure,
               reservedForDrain: start.reservedForDrain,
@@ -1186,6 +1202,7 @@ describe("RepoConcurrencyAdmission.check", () => {
         }).pipe(Effect.provide(layer));
         assert.deepEqual(outcome, {
           whileScratchRuns: ["machine_full", "machine_full"],
+          probedForDrain: 0,
           start: expectedStart,
           journal: {
             gateFailure: expectedStart.gateFailure,
