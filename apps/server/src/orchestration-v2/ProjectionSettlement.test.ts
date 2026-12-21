@@ -806,6 +806,11 @@ it.effect(
       const afterParentSettled = new Map(
         (yield* store.getSettlementCandidates()).map((thread) => [thread.id, thread.parentDone]),
       );
+      const worktrees = yield* store.getRepoCapacityWorktrees();
+      assert.equal(
+        worktrees.find((entry) => entry.threadId === delivered)?.parentWorktreePath,
+        "/worktrees/parent",
+      );
       assert.deepEqual(
         [delivered, native, resumed, failed, rerun, misattributed].map((id) =>
           afterParentSettled.get(id),

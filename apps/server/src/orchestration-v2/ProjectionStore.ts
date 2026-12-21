@@ -1167,6 +1167,7 @@ export interface ProjectionStoreV2Shape {
     ReadonlyArray<{
       readonly threadId: ThreadId;
       readonly projectId: ProjectId;
+      readonly parentWorktreePath?: string | null;
       readonly revision: string;
       readonly wakeReason: RepoCapacityWakeReason | null;
     }>,
@@ -12907,10 +12908,12 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
         const rows = yield* sql<{
           readonly thread_id: string;
           readonly project_id: string;
+          readonly parent_worktree_path: string | null;
           readonly revision: string;
           readonly wake_reason: RepoCapacityWakeReason | null;
         }>`
         SELECT t.thread_id, t.project_id,
+          json_extract(parent.payload_json, '$.worktreePath') AS parent_worktree_path,
           COALESCE((
             SELECT r.run_id || ':' || r.status || ':' || COALESCE(r.completed_at, '')
             FROM orchestration_v2_projection_runs r
@@ -13025,6 +13028,8 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
             ) THEN 'watched pull request'
           END AS wake_reason
         FROM orchestration_v2_projection_threads t
+        LEFT JOIN orchestration_v2_projection_threads parent
+          ON parent.thread_id = json_extract(t.payload_json, '$.lineage.parentThreadId')
         WHERE t.deleted_at IS NULL
           AND t.archived_at IS NULL
           AND json_extract(t.payload_json, '$.worktreePath') IS NOT NULL
@@ -13034,6 +13039,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
         return rows.map((row) => ({
           threadId: ThreadId.make(row.thread_id),
           projectId: ProjectId.make(row.project_id),
+          parentWorktreePath: row.parent_worktree_path,
           revision: row.revision,
           wakeReason: row.wake_reason,
         }));

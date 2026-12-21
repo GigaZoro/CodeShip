@@ -770,6 +770,7 @@ describe("MachinePlacement.readLocalCapacity counts each slot under its checkout
     readonly projectId?: ProjectId;
     readonly worktreePath?: string | null;
     readonly parent?: string;
+    readonly fork?: "side" | "listed";
     readonly tags?: ReadonlyArray<string>;
     readonly turning?: boolean;
     readonly commands?: ReadonlyArray<{ readonly command: string; readonly cwd: string }>;
@@ -779,7 +780,7 @@ describe("MachinePlacement.readLocalCapacity counts each slot under its checkout
     /** Its turn only waits on another thread: a `t3_thread_wait` or a `delegate_task` wait. */
     readonly blocked?: boolean;
     /** What starts its worktree again while it is idle. */
-    readonly wakeReason?: "active delegate" | "usage limit";
+    readonly wakeReason?: "active delegate" | "usage limit" | "watched pull request";
     /** What the check of its worktree finds while nothing would start it. */
     readonly idleWork?: string;
   }
@@ -810,7 +811,9 @@ describe("MachinePlacement.readLocalCapacity counts each slot under its checkout
           lineage: {
             rootThreadId: idOf(fixture.parent ?? fixture.name),
             parentThreadId: fixture.parent === undefined ? null : idOf(fixture.parent),
-            relationshipToParent: fixture.parent === undefined ? null : "subagent",
+            relationshipToParent:
+              fixture.parent === undefined ? null : fixture.fork ? "fork" : "subagent",
+            sideChat: fixture.fork === "side",
           },
         } as unknown as OrchestrationV2AppThread,
       ]),
@@ -855,6 +858,10 @@ describe("MachinePlacement.readLocalCapacity counts each slot under its checkout
                     {
                       threadId: idOf(fixture.name),
                       projectId: fixture.projectId ?? PARENT_PROJECT_ID,
+                      parentWorktreePath:
+                        fixture.parent === undefined
+                          ? null
+                          : (threads.get(idOf(fixture.parent))?.worktreePath ?? null),
                       revision: "r1",
                       wakeReason: fixture.wakeReason ?? null,
                     },
@@ -1012,6 +1019,63 @@ describe("MachinePlacement.readLocalCapacity counts each slot under its checkout
     }),
   );
 
+  const readyIn = (repository: string): ThreadPullRequestLink => ({
+    host: "github.com",
+    repository,
+    number: 7,
+    url: `https://github.com/${repository}/pull/7`,
+    source: "agent",
+    linkedAt: "2026-12-01T00:00:00.000Z",
+    snapshot: {
+      state: "open",
+      title: "fix",
+      headBranch: "fix",
+      baseBranch: "main",
+      isDraft: false,
+      updatedAt: null,
+      syncedAt: "2026-12-01T00:00:00.000Z",
+    },
+    stack: null,
+  });
+
+  it.effect(
+    "releases a child whose watched pull request is submitted in its parent's worktree",
+    () =>
+      Effect.gen(function* () {
+        const { capacity, submittedReleased } = yield* read({
+          threads: [
+            { name: "settled-parent", worktreePath: "/wt/codeship-parent", turning: false },
+            {
+              name: "child-with-pull-request",
+              parent: "settled-parent",
+              worktreePath: "/wt/codeship-parent",
+              turning: false,
+              wakeReason: "watched pull request",
+              idleWork: RepoWorktreeCapacity.SUBMITTED,
+              pullRequests: [
+                {
+                  ...readyIn("GigaZoro/CodeShip"),
+                  watch: {
+                    startedAt: "2026-12-19T00:00:00Z",
+                    headSha: "a".repeat(40),
+                    failedChecks: [],
+                    passedChecks: [],
+                    passed: false,
+                    remarksThrough: "2026-12-19T00:00:00Z",
+                    remarkIds: [],
+                    conflicting: false,
+                    wakes: 0,
+                  },
+                },
+              ],
+            },
+          ],
+        });
+        assert.deepEqual(holderNames(capacity, CODESHIP_KEYS[0]!), []);
+        assert.equal(submittedReleased, 1);
+      }),
+  );
+
   it.effect("leaves an idle child's work in its parent's worktree to the parent", () =>
     Effect.gen(function* () {
       const { capacity } = yield* read({
@@ -1025,6 +1089,22 @@ describe("MachinePlacement.readLocalCapacity counts each slot under its checkout
             idleWork: RepoWorktreeCapacity.UNMERGED,
           },
           {
+            name: "side-chat",
+            parent: "settled-parent",
+            fork: "side",
+            worktreePath: "/wt/codeship-parent",
+            turning: false,
+            idleWork: RepoWorktreeCapacity.UNMERGED,
+          },
+          {
+            name: "listed-fork",
+            parent: "settled-parent",
+            fork: "listed",
+            worktreePath: "/wt/codeship-parent",
+            turning: false,
+            idleWork: RepoWorktreeCapacity.UNMERGED,
+          },
+          {
             name: "child-in-own-worktree",
             parent: "settled-parent",
             worktreePath: "/wt/codeship-child",
@@ -1033,7 +1113,10 @@ describe("MachinePlacement.readLocalCapacity counts each slot under its checkout
           },
         ],
       });
-      assert.deepEqual(holderNames(capacity, CODESHIP_KEYS[0]!), ["child-in-own-worktree"]);
+      assert.deepEqual(holderNames(capacity, CODESHIP_KEYS[0]!), [
+        "child-in-own-worktree",
+        "listed-fork",
+      ]);
     }),
   );
 
@@ -1447,24 +1530,6 @@ describe("MachinePlacement.readLocalCapacity counts each slot under its checkout
 
   it.effect("counts a root chat's ready pull request under the repository it lands in", () =>
     Effect.gen(function* () {
-      const readyIn = (repository: string): ThreadPullRequestLink => ({
-        host: "github.com",
-        repository,
-        number: 7,
-        url: `https://github.com/${repository}/pull/7`,
-        source: "agent",
-        linkedAt: "2026-12-01T00:00:00.000Z",
-        snapshot: {
-          state: "open",
-          title: "fix",
-          headBranch: "fix",
-          baseBranch: "main",
-          isDraft: false,
-          updatedAt: null,
-          syncedAt: "2026-12-01T00:00:00.000Z",
-        },
-        stack: null,
-      });
       const { capacity } = yield* read({
         threads: [
           { name: "root-pr-other", turning: false, pullRequests: [readyIn("GigaZoro/Other-Repo")] },
