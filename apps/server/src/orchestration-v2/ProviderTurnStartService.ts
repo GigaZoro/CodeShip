@@ -5412,6 +5412,7 @@ export const layer: Layer.Layer<
             ? Effect.map(input.waitDuringStart, (wait) => unstartedTurnFailure(error, wait))
             : Effect.succeed(makeProviderFailure({ cause: error, class: "provider_error" }));
         },
+        isPrePromptStartFailure: refusedBeforePrompt,
       });
     });
 

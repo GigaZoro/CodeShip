@@ -65,6 +65,7 @@ import * as ProviderUsageAnalytics from "../telemetry/ProviderUsageAnalytics.ts"
 import * as McpAppModelContext from "../mcpApps/McpAppModelContext.ts";
 import * as PreviewAgentActivity from "../preview/PreviewAgentActivity.ts";
 import * as RunExecutionService from "./RunExecutionService.ts";
+import { awaitsRepoCapLaunch } from "./QueuedRunOrder.ts";
 import * as ThreadCommandExecutor from "./ThreadCommandExecutor.ts";
 import * as RunFinalizationService from "./RunFinalizationService.ts";
 import * as TurnItemPositionStore from "./TurnItemPositionStore.ts";
@@ -3996,6 +3997,105 @@ it.effect("does not refresh pull requests for auxiliary or stale provider termin
   }),
 );
 
+it.effect(
+  "finalizing a proven pre-prompt failure clears startedAt so unstarted launch obligations remain intact, while ambiguous failures preserve startedAt",
+  () =>
+    Effect.gen(function* () {
+      const now = yield* DateTime.now;
+      const runCase = (
+        key: string,
+        error: ProviderAdapter.ProviderAdapterTurnStartError,
+        classified: ReturnType<typeof makeProviderFailure>,
+      ) =>
+        Effect.gen(function* () {
+          const ids = backgroundScenarioIds(key);
+          const { finalEvents } = yield* captureRootRunTermination({
+            key,
+            shouldFinalizeRun: () => Effect.succeed(true),
+            events: () => Stream.never,
+            run: {
+              status: "running",
+              startedAt: now,
+              repoCapLaunch: "slot",
+            },
+            startTurn: () => Effect.fail(error),
+            startFailure: () => Effect.succeed(classified),
+            onStartFailure: () => Effect.void,
+            afterStart: (closed) => Deferred.succeed(closed, undefined).pipe(Effect.asVoid),
+          });
+          const runUpdated = finalEvents.find(
+            (
+              event,
+            ): event is Extract<OrchestrationV2DomainEvent, { readonly type: "run.updated" }> =>
+              event.type === "run.updated" && event.runId === ids.runId,
+          );
+          assert.isDefined(runUpdated);
+          return runUpdated!.payload;
+        });
+
+      const promptNotSentIds = backgroundScenarioIds("pre-prompt-not-sent");
+      const promptNotSentRun = yield* runCase(
+        "pre-prompt-not-sent",
+        new ProviderAdapter.ProviderAdapterTurnStartError({
+          driver,
+          threadId: promptNotSentIds.threadId,
+          providerThreadId: promptNotSentIds.providerThreadId,
+          runId: promptNotSentIds.runId,
+          beforePrompt: true,
+          cause: new Error("Connection reset before prompt delivery"),
+        }),
+        makeProviderFailure({
+          message: "Provider connection lost before prompt delivery.",
+          code: "prompt_not_sent",
+          class: "transport_error",
+          retryable: true,
+        }),
+      );
+      assert.equal(promptNotSentRun.status, "failed");
+      assert.isNull(promptNotSentRun.startedAt);
+      assert.isTrue(awaitsRepoCapLaunch([promptNotSentRun]));
+
+      const refusedIds = backgroundScenarioIds("pre-prompt-refused");
+      const refusedRun = yield* runCase(
+        "pre-prompt-refused",
+        new ProviderAdapter.ProviderAdapterTurnStartError({
+          driver,
+          threadId: refusedIds.threadId,
+          providerThreadId: refusedIds.providerThreadId,
+          runId: refusedIds.runId,
+          beforePrompt: true,
+          cause: new Error("Unsupported option before prompt"),
+        }),
+        makeProviderFailure({
+          message: "Unsupported option before prompt",
+          class: "provider_error",
+        }),
+      );
+      assert.equal(refusedRun.status, "failed");
+      assert.isNull(refusedRun.startedAt);
+      assert.isTrue(awaitsRepoCapLaunch([refusedRun]));
+
+      const ambiguousIds = backgroundScenarioIds("ambiguous-start-failure");
+      const ambiguousRun = yield* runCase(
+        "ambiguous-start-failure",
+        new ProviderAdapter.ProviderAdapterTurnStartError({
+          driver,
+          threadId: ambiguousIds.threadId,
+          providerThreadId: ambiguousIds.providerThreadId,
+          runId: ambiguousIds.runId,
+          cause: new Error("Transport dropped mid-request"),
+        }),
+        makeProviderFailure({
+          message: "Transport dropped mid-request",
+          class: "provider_error",
+        }),
+      );
+      assert.equal(ambiguousRun.status, "failed");
+      assert.isNotNull(ambiguousRun.startedAt);
+      assert.isFalse(awaitsRepoCapLaunch([ambiguousRun]));
+    }),
+);
+
 it.effect("records a provider turn that failed to start as its starter classifies it", () =>
   Effect.gen(function* () {
     const key = "start-failure-classified";
@@ -4978,6 +5078,7 @@ it.effect.each(["completed", "failed"] as const)(
 
 function captureRootRunTermination(input: {
   readonly key: string;
+  readonly run?: Partial<OrchestrationV2Run>;
   readonly shouldFinalizeRun: () => Effect.Effect<boolean, ProjectionStore.ProjectionStoreV2Error>;
   readonly rejectTerminalWrite?: boolean;
   readonly hasUnpairedRunInterruptRequest?: () => Effect.Effect<boolean, never>;
@@ -5204,6 +5305,7 @@ function captureRootRunTermination(input: {
           threadId: ids.threadId,
           ordinal: 1,
           providerInstanceId,
+          ...input.run,
         } as OrchestrationV2Run,
         rootNode: {
           id: ids.rootNodeId,

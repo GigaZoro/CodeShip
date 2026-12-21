@@ -18869,7 +18869,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         });
       }
       const {
-        memoryAdmission: _memory,
+        memoryAdmission: previousMemoryAdmission,
         restartDeliveryUnconfirmed: _unconfirmed,
         ...heldBase
       } = withQueueHold(run, true);
@@ -18882,6 +18882,11 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           queueHeld: true,
           queueHeldByRepoCap: true,
           queuePosition: 1,
+          // Automatic recovery waits for memory in stop-time order even on a slot-only launch,
+          // without carrying over a prior admission timestamp from the failed or cut attempt.
+          memoryAdmission: {
+            waitingSince: previousMemoryAdmission?.waitingSince ?? run.completedAt ?? now,
+          },
           startedAt: null,
           completedAt: null,
           ...(run.status === "cancelled" ? { cancelledByRestart: false } : {}),
@@ -19170,7 +19175,12 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         type: "turn-item.updated",
         payload: { ...failureItem, status: "cancelled", updatedAt: now },
       });
-      if (returnsAutomaticRetryToRepoCapQueue(command, projection.runs)) {
+      // An undelivered prompt_not_sent failure proved this run never reached its provider even if
+      // startedAt was persisted before startTurn failed; any other run's confirmed start still wins.
+      const runsForLaunchCheck = projection.runs.map((candidate) =>
+        candidate.id === run.id ? { ...candidate, startedAt: null } : candidate,
+      );
+      if (returnsAutomaticRetryToRepoCapQueue(command, runsForLaunchCheck)) {
         yield* requeueUnstartedRepoCapLaunch({
           command,
           projection,

@@ -14,6 +14,7 @@ import {
   appendAutoRouteRefusal,
   isDelegatedAppThread,
   isOrchestrationV2WorkActive,
+  ORCHESTRATION_V2_PROMPT_NOT_SENT_FAILURE_CODE,
   type OrchestrationV2AppThread,
   type OrchestrationV2CheckpointScope,
   type OrchestrationV2ContextHandoff,
@@ -757,6 +758,8 @@ export interface RunExecutionServiceV2StartRootRunInput {
   readonly runtimePolicy: ProviderAdapter.ProviderAdapterV2RuntimePolicy;
   /** How a provider turn that failed to start is recorded: the starter knows what it waited through. */
   readonly startFailure: (error: unknown) => Effect.Effect<OrchestrationV2ProviderFailure>;
+  /** Whether a turn-start rejection happened before the provider accepted the prompt. */
+  readonly isPrePromptStartFailure?: (error: unknown) => boolean;
   readonly planFailureRecovery?: (
     failure: OrchestrationV2ProviderFailure,
     now: DateTime.Utc,
@@ -870,6 +873,7 @@ export const layer: Layer.Layer<
         readonly openToolItems?: ReadonlyMap<TurnItemId, OrchestrationV2TurnItem>;
         readonly providerStreamLost?: boolean;
         readonly completedAt?: DateTime.Utc;
+        readonly unstartedBeforePrompt?: boolean;
         readonly failureItemPersisted: boolean;
         readonly refreshAfterTurn: Effect.Effect<void>;
         readonly writeIfRunCurrent?: {
@@ -1021,9 +1025,14 @@ export const layer: Layer.Layer<
                   !owned && !wakeLauncher,
                 ),
               };
+        const unstartedBeforePrompt =
+          input.unstartedBeforePrompt === true ||
+          (persistedStatus === "failed" &&
+            input.terminal.failure?.code === ORCHESTRATION_V2_PROMPT_NOT_SENT_FAILURE_CODE);
         const finalizedRun: OrchestrationV2Run = {
           ...input.run,
           status: persistedStatus,
+          ...(unstartedBeforePrompt ? { startedAt: null } : {}),
           ...(abort === undefined ? {} : { abort }),
           ...(persistedStatus === "interrupted" &&
           input.guardAbort?.role === "interactive" &&
@@ -1393,6 +1402,7 @@ export const layer: Layer.Layer<
                   }),
                   input.providerTurnOrdinal * 100 + 1,
                 ),
+                unstartedBeforePrompt: input.adoptRunningTurn === undefined,
                 failureItemPersisted: false,
                 refreshAfterTurn,
                 writeIfRunCurrent: {
@@ -3100,6 +3110,15 @@ export const layer: Layer.Layer<
                       const failure = start.ownershipFailed
                         ? makeProviderFailure({ cause: error, class: "unknown" })
                         : yield* input.startFailure(error);
+                      const unstartedBeforePrompt =
+                        start.ownershipFailed ||
+                        Exit.isFailure(start.turn) ||
+                        failure.code === ORCHESTRATION_V2_PROMPT_NOT_SENT_FAILURE_CODE ||
+                        input.isPrePromptStartFailure?.(error) === true ||
+                        (ProviderAdapter.isTurnStartError(error) &&
+                          (error.beforePrompt === true ||
+                            error.refusedBeforePrompt === true ||
+                            isConfirmedPreSendOptionOrModelRejection(error)));
                       const [providerThread, latestItemOrdinal, openSubagents] = yield* Effect.all([
                         Ref.get(latestProviderThread),
                         Ref.get(latestTurnItemOrdinal),
@@ -3118,6 +3137,7 @@ export const layer: Layer.Layer<
                         openRunOwnedSubagents: openSubagents,
                         terminal: makeFailedTerminalEvent(failure, latestItemOrdinal + 1),
                         planFailureRecovery: input.planFailureRecovery,
+                        unstartedBeforePrompt,
                         failureItemPersisted: false,
                         refreshAfterTurn,
                       });

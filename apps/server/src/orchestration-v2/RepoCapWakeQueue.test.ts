@@ -5295,15 +5295,36 @@ it.effect(
 
       const name = "consecutive-restart-cuts-equal-clock";
       const { childThreadId, held } = yield* delegateHeld(name, { memory: false });
+      const outbox = yield* EffectOutbox.EffectOutboxV2;
+      const unsettledStartEffects = (threadId: ThreadId) =>
+        outbox.listUnsettled({
+          threadIds: [threadId],
+          effectTypes: ["provider-turn.start", "workspace.prepare"],
+        });
 
       // Three consecutive restart cuts at the exact same TestClock timestamp all requeue cleanly.
+      // After the first cut, automatic recovery requires memory admission even on a slot-only launch.
       for (const generation of [1, 2, 3]) {
+        yield* outbox.cancelUnsettled({
+          threadId: childThreadId,
+          effectTypes: ["provider-turn.start", "workspace.prepare"],
+          reason: "test setup",
+        });
         slots.free = 1;
         yield* queue.queueChanged;
-        assert.equal(
-          (yield* runsOf(childThreadId)).find((run) => run.id === held.id)?.status,
-          "starting",
-        );
+        const admitted = (yield* runsOf(childThreadId)).find((run) => run.id === held.id);
+        assert.equal(admitted?.status, "starting");
+        assert.equal(orchestrationV2RunAwaitsMemory(admitted!), generation > 1);
+        if (generation > 1) {
+          assert.deepEqual(yield* unsettledStartEffects(childThreadId), []);
+          yield* orchestrator.dispatch({
+            type: "run.memory-admit",
+            commandId: CommandId.make(`command:mem-admit:${name}:${generation}`),
+            threadId: childThreadId,
+            runId: held.id,
+          });
+        }
+        assert.lengthOf(yield* unsettledStartEffects(childThreadId), 1);
         yield* recovery.reconcile("startup");
         yield* worker.drain();
 
@@ -5326,12 +5347,23 @@ it.effect(
       }
 
       // Fourth cut within the restart-loop window must stop at MAX_CONTINUATION_CHAIN = 3.
+      yield* outbox.cancelUnsettled({
+        threadId: childThreadId,
+        effectTypes: ["provider-turn.start", "workspace.prepare"],
+        reason: "test setup",
+      });
       slots.free = 1;
       yield* queue.queueChanged;
-      assert.equal(
-        (yield* runsOf(childThreadId)).find((run) => run.id === held.id)?.status,
-        "starting",
-      );
+      const fourthAdmitted = (yield* runsOf(childThreadId)).find((run) => run.id === held.id);
+      assert.equal(fourthAdmitted?.status, "starting");
+      assert.isTrue(orchestrationV2RunAwaitsMemory(fourthAdmitted!));
+      assert.deepEqual(yield* unsettledStartEffects(childThreadId), []);
+      yield* orchestrator.dispatch({
+        type: "run.memory-admit",
+        commandId: CommandId.make(`command:mem-admit:${name}:4`),
+        threadId: childThreadId,
+        runId: held.id,
+      });
       yield* recovery.reconcile("startup");
       yield* worker.drain();
       const afterFourth = yield* orchestrator.getThreadProjection(childThreadId);
@@ -5579,21 +5611,39 @@ it.effect(
 it.effect.each([
   {
     bound: false,
-    state: "without worktree setup",
+    memory: false,
+    state: "slot-only without worktree setup",
+    workspace: undefined,
+    expectedWorktreeReserve: false,
+    expectedStatus: "starting",
+  },
+  {
+    bound: false,
+    memory: true,
+    state: "slot-and-memory without worktree setup",
     workspace: undefined,
     expectedWorktreeReserve: false,
     expectedStatus: "starting",
   },
   {
     bound: true,
-    state: "after its worktree was bound",
+    memory: false,
+    state: "slot-only after its worktree was bound",
+    workspace: worktreeSetup,
+    expectedWorktreeReserve: false,
+    expectedStatus: "starting",
+  },
+  {
+    bound: true,
+    memory: true,
+    state: "slot-and-memory after its worktree was bound",
     workspace: worktreeSetup,
     expectedWorktreeReserve: false,
     expectedStatus: "starting",
   },
 ] as const)(
-  "automatic network recovery of a failed unstarted launch ($state) returns to the repository queue with worktree and memory requirements preserved, while manual retry starts immediately",
-  ({ bound, workspace, expectedWorktreeReserve, expectedStatus }) => {
+  "automatic network recovery of a failed unstarted launch ($state) returns to the repository queue and waits for memory before emitting start effects, while confirmed prior starts and manual retries stay unaffected",
+  ({ bound, memory, workspace, expectedWorktreeReserve, expectedStatus }) => {
     const slots = { free: 0 };
     const reservedWorktrees: Array<boolean> = [];
     const admissionLayer = RepoConcurrencyAdmission.layerTest({
@@ -5613,13 +5663,28 @@ it.effect.each([
     return Effect.gen(function* () {
       const orchestrator = yield* Orchestrator.OrchestratorV2;
       const sink = yield* EventSink.EventSinkV2;
+      const outbox = yield* EffectOutbox.EffectOutboxV2;
       const queue = yield* RepoCapWakeQueue.make;
       const now = yield* DateTime.now;
-      const name = `network-recovery-repo-cap-${bound ? "bound" : "plain"}`;
+      const tag = `${bound ? "bound" : "plain"}-${memory ? "mem" : "slot"}`;
+      const name = `network-recovery-repo-cap-${tag}`;
+      const unsettledStartEffects = (threadId: ThreadId) =>
+        outbox.listUnsettled({
+          threadIds: [threadId],
+          effectTypes: ["provider-turn.start", "workspace.prepare"],
+        });
 
-      // 1. Held launch fails with prompt_not_sent before provider acceptance.
+      const clearStartEffects = (threadId: ThreadId) =>
+        outbox.cancelUnsettled({
+          threadId,
+          effectTypes: ["provider-turn.start", "workspace.prepare"],
+          reason: "test setup",
+        });
+
+      // 1. Held launch enters running with startedAt set (as ProviderTurnStartService does before
+      // provider acceptance) and fails with prompt_not_sent (no provider turn recorded).
       const { childThreadId, held } = yield* delegateHeld(name, {
-        memory: true,
+        memory,
         ...(workspace === undefined ? {} : { workspace }),
       });
       yield* orchestrator.dispatch({
@@ -5628,12 +5693,14 @@ it.effect.each([
         threadId: childThreadId,
         runId: held.id,
       });
-      yield* orchestrator.dispatch({
-        type: "run.memory-admit",
-        commandId: CommandId.make(`command:mem-admit:${name}`),
-        threadId: childThreadId,
-        runId: held.id,
-      });
+      if (memory) {
+        yield* orchestrator.dispatch({
+          type: "run.memory-admit",
+          commandId: CommandId.make(`command:mem-admit:${name}`),
+          threadId: childThreadId,
+          runId: held.id,
+        });
+      }
       if (bound) {
         yield* orchestrator.dispatch({
           type: "thread.metadata.update",
@@ -5649,11 +5716,13 @@ it.effect.each([
           runId: held.id,
         });
       }
+      // Clear initial start effects so post-readmission outbox assertions observe only the retry.
+      yield* clearStartEffects(childThreadId);
       const beforeFail = (yield* runsOf(childThreadId)).find((run) => run.id === held.id)!;
       const failedRun: OrchestrationV2Run = {
         ...beforeFail,
         status: "failed",
-        startedAt: null,
+        startedAt: now,
         completedAt: now,
       };
       yield* sink.write({
@@ -5722,21 +5791,33 @@ it.effect.each([
       assert.equal(whileFull?.status, "queued");
       assert.equal(whileFull?.queueHeld, true);
       assert.equal(whileFull?.queueHeldByRepoCap, true);
+      assert.deepEqual(yield* unsettledStartEffects(childThreadId), []);
 
-      // Opening one slot re-admits it with the exact worktree and memory requirements preserved.
+      // Opening one slot re-admits it into memory admission first — even on a slot-only launch —
+      // leaving provider and workspace start effects absent until run.memory-admit runs.
       slots.free = 1;
       yield* queue.queueChanged;
       const readmitted = (yield* runsOf(childThreadId)).find((run) => run.id === held.id);
       assert.equal(reservedWorktrees[0], expectedWorktreeReserve);
       assert.equal(readmitted?.status, expectedStatus);
       assert.isTrue(orchestrationV2RunAwaitsMemory(readmitted!));
+      assert.deepEqual(yield* unsettledStartEffects(childThreadId), []);
 
-      // 2. Workspace preparation failure automatic retry also returns to the repository queue.
+      yield* orchestrator.dispatch({
+        type: "run.memory-admit",
+        commandId: CommandId.make(`command:mem-admit-retry:${name}`),
+        threadId: childThreadId,
+        runId: held.id,
+      });
+      assert.lengthOf(yield* unsettledStartEffects(childThreadId), 1);
+
+      // 2. Workspace preparation failure automatic retry also returns to the repository queue and
+      // keeps both workspace.prepare and provider-turn.start absent until memory admission.
       if (!bound) {
         reservedWorktrees.length = 0;
-        const prepName = "network-recovery-prep-fail";
+        const prepName = `network-recovery-prep-fail-${tag}`;
         const { childThreadId: prepThread, held: prepHeld } = yield* delegateHeld(prepName, {
-          memory: true,
+          memory,
           workspace: worktreeSetup,
         });
         yield* orchestrator.dispatch({
@@ -5745,12 +5826,15 @@ it.effect.each([
           threadId: prepThread,
           runId: prepHeld.id,
         });
-        yield* orchestrator.dispatch({
-          type: "run.memory-admit",
-          commandId: CommandId.make(`command:mem-admit:${prepName}`),
-          threadId: prepThread,
-          runId: prepHeld.id,
-        });
+        if (memory) {
+          yield* orchestrator.dispatch({
+            type: "run.memory-admit",
+            commandId: CommandId.make(`command:mem-admit:${prepName}`),
+            threadId: prepThread,
+            runId: prepHeld.id,
+          });
+        }
+        yield* clearStartEffects(prepThread);
         yield* orchestrator.dispatch({
           type: "prepared-run.fail",
           commandId: CommandId.make(`command:prep-fail:${prepName}`),
@@ -5774,6 +5858,7 @@ it.effect.each([
         const prepWhileFull = (yield* runsOf(prepThread)).find((run) => run.id === prepHeld.id);
         assert.equal(prepWhileFull?.status, "queued");
         assert.equal(prepWhileFull?.queueHeldByRepoCap, true);
+        assert.deepEqual(yield* unsettledStartEffects(prepThread), []);
 
         slots.free = 1;
         yield* queue.queueChanged;
@@ -5781,11 +5866,137 @@ it.effect.each([
         assert.equal(reservedWorktrees[0], true);
         assert.equal(prepReadmitted?.status, "preparing");
         assert.isTrue(orchestrationV2RunAwaitsMemory(prepReadmitted!));
+        assert.deepEqual(yield* unsettledStartEffects(prepThread), []);
 
-        // 3. Manual retry control: a person's manual retry starts immediately with 0 free slots.
-        const manualName = "manual-retry-prompt-not-sent";
+        yield* orchestrator.dispatch({
+          type: "run.memory-admit",
+          commandId: CommandId.make(`command:mem-admit-retry:${prepName}`),
+          threadId: prepThread,
+          runId: prepHeld.id,
+        });
+        assert.lengthOf(yield* unsettledStartEffects(prepThread), 1);
+
+        // 3. Confirmed prior provider start control: once an earlier run confirmed start, a later
+        // timestamped prompt_not_sent failure retries directly without returning to the repo queue.
+        if (!memory) {
+          const confirmedName = `confirmed-prior-start-${tag}`;
+          const { childThreadId: confirmedThread, held: confirmedFirst } = yield* delegateHeld(
+            confirmedName,
+            { memory: false },
+          );
+          yield* orchestrator.dispatch({
+            type: "run.repo-cap-admit",
+            commandId: CommandId.make(`command:admit:${confirmedName}`),
+            threadId: confirmedThread,
+            runId: confirmedFirst.id,
+          });
+          const firstAdmitted = (yield* runsOf(confirmedThread)).find(
+            (run) => run.id === confirmedFirst.id,
+          )!;
+          yield* sink.write({
+            events: [
+              {
+                id: EventId.make(`event:complete-first:${confirmedName}`),
+                type: "run.updated",
+                threadId: confirmedThread,
+                runId: firstAdmitted.id,
+                providerInstanceId: instanceId,
+                occurredAt: now,
+                payload: {
+                  ...firstAdmitted,
+                  status: "completed",
+                  startedAt: now,
+                  completedAt: now,
+                },
+              },
+            ],
+          });
+          yield* orchestrator.dispatch({
+            type: "message.dispatch",
+            commandId: CommandId.make(`command:second:${confirmedName}`),
+            threadId: confirmedThread,
+            messageId: MessageId.make(`message:second:${confirmedName}`),
+            text: "Second prompt after confirmed start",
+            attachments: [],
+            dispatchMode: { type: "start_immediately" },
+            createdBy: "user",
+            creationSource: "web",
+            modelSelection,
+          });
+          const secondRun = (yield* runsOf(confirmedThread)).find(
+            (run) => run.id !== confirmedFirst.id,
+          )!;
+          yield* clearStartEffects(confirmedThread);
+          yield* sink.write({
+            events: [
+              {
+                id: EventId.make(`event:fail-second:${confirmedName}`),
+                type: "run.updated",
+                threadId: confirmedThread,
+                runId: secondRun.id,
+                providerInstanceId: instanceId,
+                occurredAt: now,
+                payload: {
+                  ...secondRun,
+                  status: "failed",
+                  startedAt: now,
+                  completedAt: now,
+                },
+              },
+              {
+                id: EventId.make(`event:fail-second-item:${confirmedName}`),
+                type: "turn-item.updated",
+                threadId: confirmedThread,
+                runId: secondRun.id,
+                nodeId: secondRun.rootNodeId!,
+                providerInstanceId: instanceId,
+                occurredAt: now,
+                payload: {
+                  id: TurnItemId.make(`item:prompt-not-sent:${confirmedName}`),
+                  type: "error",
+                  threadId: confirmedThread,
+                  runId: secondRun.id,
+                  nodeId: secondRun.rootNodeId!,
+                  providerThreadId: secondRun.providerThreadId,
+                  providerTurnId: null,
+                  nativeItemRef: null,
+                  parentItemId: null,
+                  ordinal: 20,
+                  status: "failed",
+                  title: "Connection lost",
+                  failure: {
+                    class: "transport_error",
+                    message: "Provider connection lost before prompt delivery.",
+                    code: ORCHESTRATION_V2_PROMPT_NOT_SENT_FAILURE_CODE,
+                    retryable: true,
+                  },
+                  startedAt: now,
+                  completedAt: now,
+                  updatedAt: now,
+                },
+              },
+            ],
+          });
+          slots.free = 0;
+          yield* orchestrator.dispatch({
+            type: "prepared-run.retry",
+            automatic: true,
+            commandId: CommandId.make(`command:auto-retry-second:${confirmedName}`),
+            threadId: confirmedThread,
+            runId: secondRun.id,
+          });
+          const secondAfter = (yield* runsOf(confirmedThread)).find(
+            (run) => run.id === secondRun.id,
+          );
+          assert.equal(secondAfter?.status, "starting");
+          assert.isTrue(orchestrationV2RunAwaitsMemory(secondAfter!));
+        }
+
+        // 4. Manual retry control: a person's manual retry starts immediately with 0 free slots
+        // and no memory wait, emitting provider-turn.start immediately.
+        const manualName = `manual-retry-prompt-not-sent-${tag}`;
         const { childThreadId: manualThread, held: manualHeld } = yield* delegateHeld(manualName, {
-          memory: true,
+          memory,
         });
         yield* orchestrator.dispatch({
           type: "run.repo-cap-admit",
@@ -5793,6 +6004,7 @@ it.effect.each([
           threadId: manualThread,
           runId: manualHeld.id,
         });
+        yield* clearStartEffects(manualThread);
         const manualBefore = (yield* runsOf(manualThread)).find((run) => run.id === manualHeld.id)!;
         yield* sink.write({
           events: [
@@ -5803,7 +6015,7 @@ it.effect.each([
               runId: manualBefore.id,
               providerInstanceId: instanceId,
               occurredAt: now,
-              payload: { ...manualBefore, status: "failed", startedAt: null, completedAt: now },
+              payload: { ...manualBefore, status: "failed", startedAt: now, completedAt: now },
             },
             {
               id: EventId.make(`event:fail-item:${manualName}`),
@@ -5849,12 +6061,16 @@ it.effect.each([
         const manualAfter = (yield* runsOf(manualThread)).find((run) => run.id === manualHeld.id);
         assert.equal(manualAfter?.status, "starting");
         assert.isFalse(orchestrationV2RunAwaitsMemory(manualAfter!));
+        assert.lengthOf(yield* unsettledStartEffects(manualThread), 1);
       }
     }).pipe(
       Effect.provide(
-        layerWithRestart(`repo-cap-network-recovery-${bound ? "bound" : "unbound"}`, slots, [], {
-          admissionLayer,
-        }),
+        layerWithRestart(
+          `repo-cap-network-recovery-${bound ? "bound" : "unbound"}-${memory ? "mem" : "slot"}`,
+          slots,
+          [],
+          { admissionLayer },
+        ),
       ),
     );
   },
