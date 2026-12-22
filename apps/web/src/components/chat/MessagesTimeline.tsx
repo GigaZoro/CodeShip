@@ -1086,7 +1086,8 @@ const ConversationTimeline = memo(function ConversationTimeline({
     },
   );
 
-  const minimapScrollTopRef = useRef(0);
+  /** The scroll offset the list has followed its rows down to; null once it is off its end. */
+  const followedToRef = useRef<number | null>(null);
   const refreshMinimap = useStableCallback(() => {
     const state = listRef.current?.getState?.();
     if (restoringThreadPosition || state?.data !== rows) return;
@@ -1132,16 +1133,14 @@ const ConversationTimeline = memo(function ConversationTimeline({
     // A streaming turn grows below the bottom until the smooth follow catches up. The list is
     // still at its end then, or Next would switch on and off with every delta. A step up by the
     // reader leaves the end, also a small one that keeps the follow armed.
-    const followingFromBottom =
+    const followsRowsDown =
       maintainsScrollAtEnd &&
       state.isFollowingEnd &&
-      minimapPosition.read().atEnd &&
-      scrollTop >= minimapScrollTopRef.current;
-    minimapScrollTopRef.current = scrollTop;
-    minimapPosition.write({
-      currentPromptIndex: nextCurrentIndex,
-      atEnd: atBottom || followingFromBottom,
-    });
+      followedToRef.current !== null &&
+      scrollTop >= followedToRef.current;
+    const atEnd = atBottom || followsRowsDown;
+    followedToRef.current = atEnd ? scrollTop : null;
+    minimapPosition.write({ currentPromptIndex: nextCurrentIndex, atEnd });
     refreshStickyPromptVisibility(state, visibleRange.start);
   });
 
@@ -1155,15 +1154,23 @@ const ConversationTimeline = memo(function ConversationTimeline({
     });
   });
 
+  const handleListMetricsChange = () => {
+    // The list follows its rows, not its header and footer: only the exact bottom counts now.
+    followedToRef.current = null;
+    scheduleMinimapRefresh();
+  };
+
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- the old thread's prompt index and end state must not drive the highlight and Prev/Next while the new thread's restore is in flight
   useLayoutEffect(() => {
+    followedToRef.current = null;
     minimapPosition.write({ currentPromptIndex: null, atEnd: false });
     // oxlint-disable-next-line react/exhaustive-effect-dependencies -- the identity is the trigger, not a value the body reads
   }, [listIdentityKey, minimapPosition]);
-  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- the minimap skips refreshes until the restore commits, and the restore can land without a scroll event
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- the minimap skips refreshes until the restore commits, and a restore can land or following can stop without a scroll event
   useLayoutEffect(() => {
     if (!restoringThreadPosition) scheduleMinimapRefresh();
-  }, [restoringThreadPosition, scheduleMinimapRefresh]);
+    // oxlint-disable-next-line react/exhaustive-effect-dependencies -- switching the live follow off is a trigger, not a value the body reads
+  }, [restoringThreadPosition, maintainsScrollAtEnd, scheduleMinimapRefresh]);
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- highlights newly starred markers even when the list has not scrolled or resized
   useEffect(scheduleMinimapRefresh, [scheduleMinimapRefresh, starredIds]);
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- clears or measures sticky current-prompt visibility in its leaf store when the active prompt key changes without a scroll
@@ -1512,9 +1519,14 @@ const ConversationTimeline = memo(function ConversationTimeline({
     const stopListeningToContentSize = list
       ?.getState()
       .listen("totalSize", () => scheduleContentSizeChanged());
+    // A cancelled follow can stop short of the bottom without a scroll event.
+    const stopListeningToFollow = list?.getState().listen("isFollowingEnd", (following) => {
+      if (!following) scheduleMinimapRefresh();
+    });
     scheduleContentSizeChanged();
     return () => {
       stopListeningToContentSize?.();
+      stopListeningToFollow?.();
       stopPreservingReadingPosition?.();
       stopRememberingRelease?.();
       stopDisclosureReveal?.();
@@ -1960,7 +1972,7 @@ const ConversationTimeline = memo(function ConversationTimeline({
                 maintainScrollAtEndThreshold={1}
                 onScroll={handleListScroll}
                 onItemSizeChanged={scheduleMinimapRefresh}
-                onMetricsChange={scheduleMinimapRefresh}
+                onMetricsChange={handleListMetricsChange}
                 // Keyboard scrolling only moves the focused element; F6 and clicks land here.
                 tabIndex={-1}
                 data-workspace-focus-default

@@ -851,13 +851,39 @@ describe("MessagesTimeline messages", () => {
     }
   });
 
-  it("disables the minimap's next turn button at the bottom of the thread", async () => {
-    setup();
-    const props = baseProps();
-    const entries = Array.from({ length: 16 }, (_, index) => [
+  const sixteenTurns = () =>
+    Array.from({ length: 16 }, (_, index) => [
       message(`Question ${index}`, {}, `user-${index}`),
       message(`Answer ${index}`, { role: "assistant" }, `assistant-${index}`),
     ]).flat();
+
+  /** Sixteen turns, the last one streaming, with the list settled on its end. */
+  const renderStreamingTurn = async () => {
+    setup();
+    const props = { ...baseProps(), isWorking: true };
+    const history = sixteenTurns().slice(0, -1);
+    const streamed = (paragraphs: number) => [
+      ...history,
+      message("Streamed reply\n\n".repeat(paragraphs), { role: "assistant" }, "streamed"),
+    ];
+    const screen = await renderTimeline(streamed(1), props);
+    const viewport = props.listRef.current!.getScrollableNode()!;
+    const distanceFromEnd = () =>
+      viewport.scrollHeight - viewport.clientHeight - viewport.scrollTop;
+    await vi.waitFor(() => {
+      expect(viewport.scrollTop).toBeGreaterThan(0);
+      expect(distanceFromEnd()).toBeLessThan(2);
+      expect(props.listRef.current!.getState().isFollowingEnd).toBe(true);
+      expect(screen.button("Previous turn")).not.toBeDisabled();
+      expect(screen.button("Next turn")).toBeDisabled();
+    });
+    return Object.assign(screen, { props, streamed, viewport, distanceFromEnd });
+  };
+
+  it("disables the minimap's next turn button at the bottom of the thread", async () => {
+    setup();
+    const props = baseProps();
+    const entries = sixteenTurns();
     await using screen = await renderTimeline(entries, props);
     const viewport = props.listRef.current!.getScrollableNode()!;
     const strips = () => [
@@ -898,46 +924,37 @@ describe("MessagesTimeline messages", () => {
       expect(screen.button("Next turn")).not.toBeDisabled();
     });
 
-    // So does a footer that grows below a detached bottom.
-    viewport.scrollTop = viewport.scrollHeight;
-    await vi.waitFor(() => expect(screen.button("Next turn")).toBeDisabled());
-    await screen.rerender(
-      <MessagesTimeline
-        {...props}
-        timelineEntries={entries}
-        liveFollowEnabled={false}
-        footer={<div style={{ height: 400 }} />}
-      />,
-    );
-    await vi.waitFor(() => {
-      expect(viewport.scrollHeight - viewport.clientHeight - viewport.scrollTop).toBeGreaterThan(
-        300,
+    // So does a footer that grows below the bottom, also while the list follows its rows.
+    for (const liveFollowEnabled of [true, false]) {
+      const timeline = (footerHeight: number) => (
+        <MessagesTimeline
+          {...props}
+          timelineEntries={entries}
+          liveFollowEnabled={liveFollowEnabled}
+          footer={<div style={{ height: footerHeight }} />}
+        />
       );
-      expect(screen.button("Next turn")).not.toBeDisabled();
-    });
+      await screen.rerender(timeline(0));
+      viewport.scrollTop = viewport.scrollHeight;
+      await vi.waitFor(() => {
+        expect(screen.button("Next turn")).toBeDisabled();
+        if (liveFollowEnabled) {
+          expect(props.listRef.current!.getState().isFollowingEnd).toBe(true);
+        }
+      });
+      await screen.rerender(timeline(400));
+      await vi.waitFor(() => {
+        expect(viewport.scrollHeight - viewport.clientHeight - viewport.scrollTop).toBeGreaterThan(
+          300,
+        );
+        expect(screen.button("Next turn")).not.toBeDisabled();
+      });
+    }
   });
 
   it("keeps the minimap's next turn button off while the list follows a streaming turn", async () => {
-    setup();
-    const props = { ...baseProps(), isWorking: true };
-    const history = Array.from({ length: 16 }, (_, index) => [
-      message(`Question ${index}`, {}, `user-${index}`),
-      message(`Answer ${index}`, { role: "assistant" }, `assistant-${index}`),
-    ]).flat();
-    const streamed = (paragraphs: number) => [
-      ...history.slice(0, -1),
-      message("Streamed reply\n\n".repeat(paragraphs), { role: "assistant" }, "streamed"),
-    ];
-    await using screen = await renderTimeline(streamed(1), props);
-    const viewport = props.listRef.current!.getScrollableNode()!;
-    const distanceFromEnd = () =>
-      viewport.scrollHeight - viewport.clientHeight - viewport.scrollTop;
-    await vi.waitFor(() => {
-      expect(viewport.scrollTop).toBeGreaterThan(0);
-      expect(distanceFromEnd()).toBeLessThan(2);
-      expect(screen.button("Previous turn")).not.toBeDisabled();
-      expect(screen.button("Next turn")).toBeDisabled();
-    });
+    await using screen = await renderStreamingTurn();
+    const { props, streamed, viewport, distanceFromEnd } = screen;
 
     let furthest = 0;
     viewport.addEventListener("scroll", () => {
@@ -949,7 +966,8 @@ describe("MessagesTimeline messages", () => {
       if (!next.hasAttribute("disabled")) enabled++;
     });
     watch.observe(next, { attributeFilter: ["disabled"] });
-    for (let paragraphs = 2; paragraphs <= 6; paragraphs++) {
+    using _watch = { [Symbol.dispose]: () => watch.disconnect() };
+    for (const paragraphs of [4, 7, 10, 13]) {
       const height = viewport.scrollHeight;
       await screen.rerender(<MessagesTimeline {...props} timelineEntries={streamed(paragraphs)} />);
       await vi.waitFor(() => {
@@ -964,8 +982,40 @@ describe("MessagesTimeline messages", () => {
 
     viewport.scrollTop -= 30;
     await vi.waitFor(() => expect(next).not.toBeDisabled());
-    watch.disconnect();
   });
+
+  // Find and a click in the timeline cancel the scroll.
+  it.each(["live follow switched off", "scroll cancelled"] as const)(
+    "turns the minimap's next turn button on when a follow stops before it moved: %s",
+    async (stop) => {
+      await using screen = await renderStreamingTurn();
+      const { props, streamed, viewport, distanceFromEnd } = screen;
+      const next = screen.button("Next turn");
+
+      // Held here, the follow sends no scroll event.
+      using follow = vi.spyOn(viewport, "scrollTo").mockImplementation(() => {});
+      const grown = streamed(40);
+      await screen.rerender(<MessagesTimeline {...props} timelineEntries={grown} />);
+      await vi.waitFor(() => expect(follow).toHaveBeenCalled());
+      // A refresh the growth still owes would read the stop and hide a missing one.
+      let height = 0;
+      await vi.waitFor(() => {
+        const previous = height;
+        height = viewport.scrollHeight;
+        expect(height).toBe(previous);
+      });
+      expect(distanceFromEnd()).toBeGreaterThan(2);
+      expect(next).toBeDisabled();
+
+      if (stop === "scroll cancelled") props.listRef.current!.cancelScroll();
+      else {
+        await screen.rerender(
+          <MessagesTimeline {...props} timelineEntries={grown} liveFollowEnabled={false} />,
+        );
+      }
+      await vi.waitFor(() => expect(next).not.toBeDisabled());
+    },
+  );
 
   it("keeps the minimap off the copy button when the chat lane is shifted left", async () => {
     setup();
