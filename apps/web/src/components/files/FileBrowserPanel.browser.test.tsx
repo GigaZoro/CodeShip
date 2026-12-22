@@ -285,6 +285,30 @@ describe("FileBrowserPanel", () => {
     await expect.element(search).toHaveValue("generated-");
   });
 
+  it("says only that nothing matched when a cut-off search finds no file", async () => {
+    pathSearch.truncated = true;
+    using _truncated = { [Symbol.dispose]: () => void (pathSearch.truncated = false) };
+    await using _screen = await render(
+      <FileBrowserPanel
+        environmentId={EnvironmentId.make("env-files")}
+        cwd="/repo-no-match"
+        projectName="repo"
+        selectedPath={null}
+        selectedPathRevealId={0}
+        onOpenFile={() => {}}
+        workspaceMutationId={null}
+      />,
+    );
+    const search = page.getByRole("searchbox", { name: "Search repo files" });
+    await userEvent.fill(search, "README");
+    await expect
+      .element(page.getByText("More matches available. Refine your search."))
+      .toBeVisible();
+    await userEvent.fill(search, "zzz");
+    await expect.element(page.getByText("No matching files.")).toBeVisible();
+    expect(page.getByText("More matches available. Refine your search.").query()).toBeNull();
+  });
+
   it("mod+f from a tree row, or the panel find command, focuses the file search", async () => {
     await using _screen = await render(
       <FileBrowserPanel

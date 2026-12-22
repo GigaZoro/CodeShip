@@ -531,3 +531,26 @@ it("opens a file from a tool call's diff by the path its agent recorded", async 
     ).toMatchObject({ activeSurfaceId: "file:src/a.ts" }),
   );
 });
+
+it("keeps every header control inside a phone-width panel", async () => {
+  using context = setup("origin/orphan");
+  useDiffPanelStore.getState().selectBranchBaseRef(context.threadRef, "main");
+  await using screen = await render(
+    <RegistryContext.Provider value={context.registry}>
+      <div data-testid="phone-panel" className="flex h-[600px] w-[320px] flex-col overflow-hidden">
+        <DiffPanel composerDraftTarget={context.threadRef} workspaceMutationId={null} visible />
+      </div>
+    </RegistryContext.Provider>,
+  );
+  await expect
+    .element(screen.getByRole("combobox", { name: /Change comparison target/ }))
+    .toBeVisible();
+  const panel = screen.getByTestId("phone-panel").element();
+  const header = panel.querySelector("[data-surface-subheader]")!;
+  const { right } = panel.getBoundingClientRect();
+  const cutOff = [...header.querySelectorAll("button")]
+    .filter((button) => button.getBoundingClientRect().right > right + 0.5)
+    .map((button) => button.getAttribute("aria-label") ?? button.textContent);
+  expect(header.querySelectorAll("button").length).toBeGreaterThan(3);
+  expect(cutOff).toEqual([]);
+});

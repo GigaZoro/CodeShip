@@ -18,15 +18,13 @@ import { useRightPanelStore } from "../../rightPanelStore";
 import { readThreadShell, waitForThreadShell } from "../../state/entities";
 import { threadEnvironment } from "../../state/threads";
 import { useAtomCommand } from "../../state/use-atom-command";
+import { STORED_SIDE_CHAT_NAME } from "@t3tools/client-runtime/state/side-chat-title";
 import { useOrchestrationCommand } from "../../state/use-orchestration-command";
 
 export type SideChatMessage = Pick<
   StartThreadTurnInput["message"],
   "text" | "attachments" | "context"
 > & { readonly titleSeed: string };
-
-// The server persists this initial name independently of the UI language.
-const STORED_SIDE_CHAT_NAME = "Side chat";
 
 /**
  * Starts side chats from `threadRef`, or offers none when it is null. `open` forks the

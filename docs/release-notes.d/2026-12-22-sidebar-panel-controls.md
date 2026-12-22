@@ -1,0 +1,9 @@
+## 2026-12-22 — Sidebar and panel controls work from the keyboard and fit narrow panels
+
+- You can resize the sidebar from the keyboard: focus its edge and press the left or right arrow key.
+- The changes panel keeps its layout, wrap and whitespace buttons in reach when it is narrow. Before, at 320 px some of them were cut off.
+- Opening or splitting a terminal with Enter keeps focus in the new terminal. Before, the button's label opened as a dialog and took it.
+- Small buttons are easier to hit, among them pin and settle in the sidebar, close on panel tabs, the terminal actions and the approval menu.
+- Screen readers now announce what a searchable list is for, such as the project filter and the branch picker.
+- File search no longer says "More matches available" when no file matches.
+- A side chat nobody renamed shows its name in your interface language.

@@ -241,6 +241,7 @@ export function DraftHeroHeadline({
         ) : null}
       </Tooltip>
       <ComboboxPopup
+        aria-label={t("Search projects")}
         align="center"
         className="w-72 overflow-hidden"
         render={<TooltipScrollDismissArea holdPositionOnExit />}

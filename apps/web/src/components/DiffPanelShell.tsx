@@ -10,11 +10,11 @@ export type DiffPanelMode = "inline" | "sheet" | "sidebar" | "embedded";
 function getDiffPanelHeaderRowClassName(mode: DiffPanelMode) {
   const shouldUseDragRegion = isElectron && mode !== "sheet" && mode !== "embedded";
   return cn(
-    "@container/diff-header flex items-center justify-between gap-2",
+    "@container/diff-header flex shrink-0 flex-col justify-center",
     mode === "embedded" ? "px-2" : "px-4",
     shouldUseDragRegion
-      ? "drag-region h-[var(--workspace-topbar-height)] border-b border-border wco:pr-(--workspace-native-controls-inset)"
-      : "flex h-10 min-h-10 shrink-0 items-center border-b border-border/60 bg-background in-data-[preview-panel-mode=inline]:mb-3 in-data-[preview-panel-mode=inline]:h-7 in-data-[preview-panel-mode=inline]:min-h-7 in-data-[preview-panel-mode=inline]:border-b-transparent",
+      ? "drag-region min-h-(--workspace-topbar-height) border-b border-border wco:pr-(--workspace-native-controls-inset)"
+      : "min-h-10 border-b border-border/60 bg-background in-data-[preview-panel-mode=inline]:h-auto!",
   );
 }
 
@@ -25,6 +25,12 @@ export function DiffPanelShell(props: {
   onKeyDown?: KeyboardEventHandler<HTMLDivElement>;
 }) {
   const shouldUseDragRegion = isElectron && props.mode !== "sheet" && props.mode !== "embedded";
+  // A narrow panel puts the controls on a second row instead of pushing them out of view.
+  const headerRow = (
+    <div className="flex w-full items-center justify-between gap-2 @max-[30rem]/diff-header:flex-wrap @max-[30rem]/diff-header:gap-y-1 @max-[30rem]/diff-header:py-1">
+      {props.header}
+    </div>
+  );
 
   return (
     <div
@@ -37,10 +43,10 @@ export function DiffPanelShell(props: {
       onKeyDown={props.onKeyDown}
     >
       {shouldUseDragRegion ? (
-        <div className={getDiffPanelHeaderRowClassName(props.mode)}>{props.header}</div>
+        <div className={getDiffPanelHeaderRowClassName(props.mode)}>{headerRow}</div>
       ) : (
         <div className={getDiffPanelHeaderRowClassName(props.mode)} data-surface-subheader>
-          {props.header}
+          {headerRow}
         </div>
       )}
       {props.children}
