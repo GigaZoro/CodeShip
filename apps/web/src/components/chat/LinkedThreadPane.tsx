@@ -1,4 +1,3 @@
-import { threadDisplayTitle } from "@t3tools/client-runtime/state/side-chat-title";
 import { t } from "~/i18n";
 import { isLinkedThreadWorking, linkedThreadFailure } from "@t3tools/client-runtime/linked-thread";
 import type { ScopedThreadRef } from "@t3tools/contracts";
@@ -187,7 +186,12 @@ export function LinkedThread(props: {
     >
       {props.renderHeader?.(
         linkedThreadTitle(
-          { title: (projection && threadDisplayTitle(projection.thread)) || surface.title },
+          projection?.thread.title
+            ? {
+                title: projection.thread.title,
+                sideChat: projection.thread.lineage.sideChat === true,
+              }
+            : surface,
           t("Thread on {label}", { label }),
         ),
       )}

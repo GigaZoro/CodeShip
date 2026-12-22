@@ -3,6 +3,7 @@ import { EnvironmentId, RunId, ThreadId } from "@t3tools/contracts";
 import { beforeEach, describe, expect, it } from "vite-plus/test";
 
 import { useClosedViewStore } from "./closedViewStore";
+import { inUkrainian } from "../test/language";
 import { linkedThreadTitle } from "./linkedThreadSurface";
 import { reopenClosedView } from "./reopenClosedView";
 import {
@@ -737,7 +738,10 @@ describe("rightPanelStore", () => {
     ]);
     // A click that knows no title keeps the one an earlier click or read gave.
     expect(panel.surfaces[0]).toMatchObject({ label: "fs-17", title: "Fix the build" });
-    store.setLinkedThreadTitle(refA, "linked-thread:env-1:env%3Ab:there", "Fix flaky test");
+    store.setLinkedThreadTitle(refA, "linked-thread:env-1:env%3Ab:there", {
+      title: "Fix flaky test",
+      sideChat: false,
+    });
     expect(
       selectThreadRightPanelState(useRightPanelStore.getState().byThreadKey, refA).surfaces[0],
     ).toMatchObject({ title: "Fix flaky test" });
@@ -747,6 +751,32 @@ describe("rightPanelStore", () => {
     );
     expect(linkedThreadTitle({ title: " " }, "Thread on fs-17")).toBe("Thread on fs-17");
     expect(linkedThreadTitle({ title: null }, "Thread on fs-17")).toBe("Thread on fs-17");
+  });
+
+  it("saves a linked side chat's stored name and shows it in the language of the moment", () => {
+    const store = useRightPanelStore.getState();
+    const target = {
+      viaEnvironmentId: EnvironmentId.make("env-1"),
+      environmentId: EnvironmentId.make("env-b"),
+      threadId: ThreadId.make("there"),
+      label: "fs-17",
+      title: null,
+    };
+    store.openLinkedThread(refA, target);
+    store.setLinkedThreadTitle(refA, "linked-thread:env-1:env-b:there", {
+      title: "Side chat",
+      sideChat: true,
+    });
+    store.openLinkedThread(refA, target);
+    const saved = migratePersistedRightPanelState(
+      JSON.parse(JSON.stringify({ byThreadKey: useRightPanelStore.getState().byThreadKey })),
+    );
+    const [tab] = selectThreadRightPanelState(saved.byThreadKey, refA).surfaces;
+    if (tab?.kind !== "linked-thread") throw new Error("The linked thread tab was not kept.");
+    expect(tab.title).toBe("Side chat");
+    expect(linkedThreadTitle(tab, "Thread on fs-17")).toBe("Side chat");
+    using _ukrainian = inUkrainian({ "Side chat": "Бічний чат" });
+    expect(linkedThreadTitle(tab, "Thread on fs-17")).toBe("Бічний чат");
   });
 
   it("keeps saved linked threads it can show and drops surfaces it cannot", () => {

@@ -62,7 +62,9 @@ import { SharedTooltipTrigger } from "../ui/shared-tooltip";
 interface ChatHeaderProps {
   activeThreadEnvironmentId: EnvironmentId;
   activeThreadId: ThreadId;
+  /** The name to show; `storedThreadTitle` is the saved one, which a rename starts from. */
   activeThreadTitle: string;
+  storedThreadTitle: string;
   activeThreadLinkOrigin?: string | null | undefined;
   isServerThread: boolean;
   activeProject: EnvironmentProject | null;
@@ -131,6 +133,7 @@ export const ChatHeader = memo(function ChatHeader({
   activeThreadEnvironmentId,
   activeThreadId,
   activeThreadTitle,
+  storedThreadTitle,
   activeThreadLinkOrigin,
   isServerThread,
   activeProject,
@@ -252,7 +255,7 @@ export const ChatHeader = memo(function ChatHeader({
     setRenaming({
       environmentId: activeThreadEnvironmentId,
       threadId: activeThreadId,
-      title: activeThreadTitle,
+      title: storedThreadTitle,
     });
   };
   const commitRename = (title: string) => {
@@ -260,7 +263,7 @@ export const ChatHeader = memo(function ChatHeader({
     if (!readEnvironmentScope(activeThreadEnvironmentId, AuthOrchestrationOperateScope)) return;
     const resolution = resolveRenameCommit({
       title,
-      originalTitle: renamingTitle ?? activeThreadTitle,
+      originalTitle: renamingTitle ?? storedThreadTitle,
     });
     if (resolution.action === "reject-empty") {
       toastManager.add({ type: "warning", title: t("Thread title cannot be empty") });

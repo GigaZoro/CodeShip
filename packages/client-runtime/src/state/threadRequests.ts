@@ -66,6 +66,62 @@ export interface ThreadPendingApproval {
   readonly supportsFeedback?: boolean;
 }
 
+/** An answer this client sent, whose request may still be shown until the thread drops it. */
+export interface SentApprovalAnswer {
+  readonly thread: string;
+  readonly requestId: RuntimeRequestId;
+  /** When the request was asked, since a provider can ask again under the same id. */
+  readonly createdAt: string;
+}
+
+type AskedApproval = Pick<ThreadPendingApproval, "requestId" | "createdAt">;
+
+export const sentApprovalAnswer = (
+  thread: ScopedThreadRef,
+  approval: AskedApproval,
+): SentApprovalAnswer => ({
+  thread: threadKey(thread),
+  requestId: approval.requestId,
+  createdAt: approval.createdAt,
+});
+
+export const isSameApprovalAnswer = (left: SentApprovalAnswer, right: SentApprovalAnswer) =>
+  left.thread === right.thread &&
+  left.requestId === right.requestId &&
+  left.createdAt === right.createdAt;
+
+const NO_REQUEST_IDS: ReadonlyArray<RuntimeRequestId> = [];
+
+/** The requests of `thread` that already have an answer on its way. */
+export function answeredApprovalIds(
+  answers: ReadonlyArray<SentApprovalAnswer>,
+  thread: ScopedThreadRef,
+  approvals: ReadonlyArray<AskedApproval>,
+): ReadonlyArray<RuntimeRequestId> {
+  if (answers.length === 0) return NO_REQUEST_IDS;
+  return approvals.flatMap((approval) => {
+    const answer = sentApprovalAnswer(thread, approval);
+    return answers.some((sent) => isSameApprovalAnswer(sent, answer)) ? [approval.requestId] : [];
+  });
+}
+
+/**
+ * `answers` without those `thread` has dropped the request of. Pass only loaded `approvals`:
+ * another thread's answers stay, because this one cannot tell whether they are still pending.
+ */
+export function withoutSettledApprovalAnswers(
+  answers: ReadonlyArray<SentApprovalAnswer>,
+  thread: ScopedThreadRef,
+  approvals: ReadonlyArray<AskedApproval>,
+): ReadonlyArray<SentApprovalAnswer> {
+  const key = threadKey(thread);
+  const asked = approvals.map((approval) => sentApprovalAnswer(thread, approval));
+  const kept = answers.filter(
+    (sent) => sent.thread !== key || asked.some((answer) => isSameApprovalAnswer(sent, answer)),
+  );
+  return kept.length === answers.length ? answers : kept;
+}
+
 export interface ApprovalTextPart {
   readonly text: string;
   /** Set when `text` names a character a screen would not draw. */

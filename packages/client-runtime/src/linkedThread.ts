@@ -35,6 +35,8 @@ export interface LinkedThreadTarget {
   /** What to call the linked environment and the thread until the first page names them. */
   readonly label: string;
   readonly title: string | null;
+  /** Whether `title`, as stored, names a side chat, whose first name is translated when shown. */
+  readonly sideChat?: boolean;
 }
 
 export type LinkedThreadOpen = "direct" | "linked" | "unavailable";

@@ -631,6 +631,7 @@ function surfaceTitle(
       return linkedThreadTitle(
         surface,
         resolve(msg("Thread on {label}"), { label: surface.label }),
+        resolve,
       );
     case "preview": {
       const snapshot = surface.resourceId ? sessions[surface.resourceId] : null;

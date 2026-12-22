@@ -1,5 +1,7 @@
 import type { LinkedThreadTarget } from "@t3tools/client-runtime/linked-thread";
+import { threadDisplayTitle } from "@t3tools/client-runtime/state/side-chat-title";
 import { EnvironmentId, ThreadId } from "@t3tools/contracts";
+import { t } from "~/i18n";
 
 /** A linked environment's thread as a right panel tab, read through `viaEnvironmentId`. */
 export type LinkedThreadSurface = {
@@ -17,12 +19,13 @@ export function linkedThreadSurface(target: LinkedThreadTarget): LinkedThreadSur
     threadId: target.threadId,
     label: target.label,
     title: target.title,
+    ...(target.sideChat === true && { sideChat: true }),
   };
 }
 
 /** A saved linked-thread surface with its id rebuilt, or null when its fields are not usable. */
 export function decodeLinkedThreadSurface(surface: object): LinkedThreadSurface | null {
-  const { viaEnvironmentId, environmentId, threadId, label, title } = surface as Record<
+  const { viaEnvironmentId, environmentId, threadId, label, title, sideChat } = surface as Record<
     string,
     unknown
   >;
@@ -43,15 +46,21 @@ export function decodeLinkedThreadSurface(surface: object): LinkedThreadSurface 
     threadId: ThreadId.make(threadId),
     label,
     title: typeof title === "string" && title !== "" ? title : null,
+    sideChat: sideChat === true,
   });
 }
 
 /** A tab's title: the thread's own once known, else where the thread is. */
 export function linkedThreadTitle(
-  surface: Pick<LinkedThreadTarget, "title">,
+  surface: Pick<LinkedThreadTarget, "title" | "sideChat">,
   fallback: string,
+  resolve: typeof t = t,
 ): string {
-  return surface.title?.trim() || fallback;
+  const { title, sideChat } = surface;
+  return (
+    (title !== null && threadDisplayTitle({ title, lineage: { sideChat } }, resolve).trim()) ||
+    fallback
+  );
 }
 
 /** The main-screen route of a linked environment's thread, read through `viaEnvironmentId`. */

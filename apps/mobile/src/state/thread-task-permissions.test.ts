@@ -643,6 +643,19 @@ describe("mobile task permissions", () => {
       expect(renderRequests().respondingApprovalId).toBeNull();
     });
 
+    it("stays locked after a look at another chat", async () => {
+      state.grantedEnvironments.add("secondary");
+      await renderRequests().onRespondToApproval(requestId, "accept");
+
+      const { thread, pendingRequests } = state;
+      state.thread = { ...thread, id: "other-thread" };
+      state.pendingRequests = { approvals: [], userInputs: [] };
+      expect(renderRequests().respondingApprovalId).toBeNull();
+      state.thread = thread;
+      state.pendingRequests = pendingRequests;
+      expect(renderRequests().respondingApprovalId).toBe(requestId);
+    });
+
     it("unlocks after a refused answer", async () => {
       state.grantedEnvironments.add("secondary");
       state.approve.mockResolvedValue(AsyncResult.failure(Cause.fail(new Error("Refused."))));

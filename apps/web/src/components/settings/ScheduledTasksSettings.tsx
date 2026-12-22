@@ -1235,6 +1235,10 @@ function ScheduledTaskDestination({
     currentThreadId: threadId,
     query,
   });
+  const destinationTitle = (id: string) => {
+    const thread = threads.find((row) => row.id === id);
+    return (thread && threadDisplayTitle(thread)) || t("Untitled thread");
+  };
   const search = query.trim().toLocaleLowerCase();
   const items: ReadonlyArray<string> = [
     ...(search ? [] : [NEW_THREAD_DESTINATION]),
@@ -1334,7 +1338,7 @@ function ScheduledTaskDestination({
                       ? t("New thread each run")
                       : value === threadId
                         ? currentLabel
-                        : threads.find((row) => row.id === value)?.title || t("Untitled thread")}
+                        : destinationTitle(value)}
                   </span>
                 </ComboboxItem>
               ))}

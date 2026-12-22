@@ -4,11 +4,19 @@ import * as Option from "effect/Option";
 import { calleeName, resolveConstValue, resolvePropertyName, unwrapExpression } from "../utils.ts";
 
 const MESSAGE =
-  "Shows a thread's stored title. An unrenamed side chat is stored in English, so show `threadDisplayTitle(thread)`; for a title that is data, not text on screen, read it outside the text.";
+  "Shows a thread's stored title. An unrenamed side chat is stored in English, so show `threadDisplayTitle(thread)`; for a title that is data, not text on screen, read it outside the text, or pass it in a prop named `stored…`.";
 
 const THREAD_NAME = /(?:thread|shell|sidechat|childinput)$/iu;
 
+const THREAD_LIST_NAME = /(?:threads|shells|sidechats|childinputs)$/iu;
+
+/** Array methods that return one record of the list. */
+const RECORD_PICKERS: ReadonlySet<string> = new Set(["find", "findLast", "at"]);
+
 const TRANSLATORS: ReadonlySet<string> = new Set(["t", "tn", "resolve"]);
+
+/** A prop that says it takes the saved name, such as the one a rename starts from. */
+const STORED_PROP = /^stored[A-Z]/u;
 
 /** Option names whose value a toast, menu or dialog shows. */
 const SHOWN_KEYS: ReadonlySet<string> = new Set(["description", "label", "detail", "body"]);
@@ -32,16 +40,30 @@ export default defineRule({
         return Option.none();
       });
 
-    /** A thread by the record's own name, or by the call its constant was read with. */
+    const isThreadList = (node: unknown): boolean =>
+      Option.exists(recordName(node), (name) => THREAD_LIST_NAME.test(name));
+
+    /** A thread by the call it is read with: one named for a thread, or one that picks from a list. */
+    const readsThread = (call: ESTree.CallExpression): boolean =>
+      Option.exists(calleeName(context.sourceCode, call.callee), (name) => {
+        if (THREAD_NAME.test(name)) return true;
+        const callee = Option.getOrUndefined(unwrapExpression(call.callee));
+        return (
+          RECORD_PICKERS.has(name) &&
+          callee?.type === "MemberExpression" &&
+          isThreadList(callee.object)
+        );
+      });
+
+    /** A thread by the record's own name, or by how it, or its constant, was read. */
     const isThread = (node: unknown): boolean =>
       Option.exists(recordName(node), (name) => THREAD_NAME.test(name)) ||
       Option.exists(
-        resolveConstValue(context.sourceCode, node),
+        Option.orElse(resolveConstValue(context.sourceCode, node), () => unwrapExpression(node)),
         (value) =>
-          value.type === "CallExpression" &&
-          Option.exists(calleeName(context.sourceCode, value.callee), (name) =>
-            THREAD_NAME.test(name),
-          ),
+          value.type === "CallExpression"
+            ? readsThread(value)
+            : value.type === "MemberExpression" && value.computed && isThreadList(value.object),
       );
 
     /** A constant shown in several places is one read, so it is reported once. */
@@ -107,6 +129,14 @@ export default defineRule({
 
     return {
       JSXExpressionContainer(node) {
+        const { parent } = node;
+        if (
+          parent.type === "JSXAttribute" &&
+          parent.name.type === "JSXIdentifier" &&
+          STORED_PROP.test(parent.name.name)
+        ) {
+          return;
+        }
         check(node.expression);
       },
       CallExpression(node) {

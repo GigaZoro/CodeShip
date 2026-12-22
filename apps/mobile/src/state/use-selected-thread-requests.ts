@@ -31,12 +31,17 @@ import {
 } from "@t3tools/contracts";
 import {
   type PendingThreadRequests,
+  type SentApprovalAnswer,
   type ThreadUserInputQuestion,
+  answeredApprovalIds,
+  isSameApprovalAnswer,
   onThreadRequestsResolved,
   pruneResolvedUserInputDrafts,
   resolvedQuestionDraftKeys,
   seedUserInputDraftAnswers,
+  sentApprovalAnswer,
   userInputDraftKey,
+  withoutSettledApprovalAnswers,
 } from "@t3tools/client-runtime/state/thread-requests";
 import { AuthOrchestrationOperateScope } from "@t3tools/contracts";
 import {
@@ -216,18 +221,26 @@ export function useSelectedThreadRequests() {
   const pendingRequests = useSelectedThreadPendingRequests();
   const userInputDraftsByRequestKey = useAtomValue(userInputDraftsByRequestKeyAtom);
   const userInputResponsesInFlight = useRef(new Set<string>());
-  const [respondingApprovalId, setRespondingApprovalId] = useState<RuntimeRequestId | null>(null);
+  // A split layout keeps this hook across a thread switch, so an answer keeps its thread.
+  const [sentAnswers, setSentAnswers] = useState<ReadonlyArray<SentApprovalAnswer>>([]);
   const [respondingUserInputId, setRespondingUserInputId] = useState<RuntimeRequestId | null>(null);
 
   const activePendingApprovals = pendingRequests?.approvals ?? EMPTY_PENDING_REQUESTS.approvals;
   const activePendingApproval = activePendingApprovals[0] ?? null;
   // An answered request unlocks once it is gone, so one asked again under its id can be answered.
-  if (
-    respondingApprovalId !== null &&
-    !activePendingApprovals.some((approval) => approval.requestId === respondingApprovalId)
-  ) {
-    setRespondingApprovalId(null);
-  }
+  const selectedThreadRef = selectedThreadShell && {
+    environmentId: selectedThreadShell.environmentId,
+    threadId: selectedThreadShell.id,
+  };
+  const unsettledAnswers =
+    selectedThreadRef && pendingRequests !== null
+      ? withoutSettledApprovalAnswers(sentAnswers, selectedThreadRef, activePendingApprovals)
+      : sentAnswers;
+  if (unsettledAnswers !== sentAnswers) setSentAnswers(unsettledAnswers);
+  const respondingApprovalId =
+    (selectedThreadRef &&
+      answeredApprovalIds(unsettledAnswers, selectedThreadRef, activePendingApprovals)[0]) ??
+    null;
   const activePendingUserInputs = pendingRequests?.userInputs ?? EMPTY_PENDING_REQUESTS.userInputs;
   const activePendingUserInput = activePendingUserInputs[0] ?? null;
   const questionServerConfigs = useServerConfigs();
@@ -342,14 +355,16 @@ export function useSelectedThreadRequests() {
     ) {
       return;
     }
-    if (
-      activePendingApprovals.find((approval) => approval.requestId === requestId)
-        ?.responseCapability !== "live"
-    ) {
-      return;
-    }
+    const approval = activePendingApprovals.find((approval) => approval.requestId === requestId);
+    if (approval?.responseCapability !== "live") return;
 
-    setRespondingApprovalId(requestId);
+    const answer = sentApprovalAnswer(
+      { environmentId: selectedThreadShell.environmentId, threadId: selectedThreadShell.id },
+      approval,
+    );
+    const withoutAnswer = (existing: ReadonlyArray<SentApprovalAnswer>) =>
+      existing.filter((sent) => !isSameApprovalAnswer(sent, answer));
+    setSentAnswers((existing) => [...withoutAnswer(existing), answer]);
     const result = await respondToApproval({
       environmentId: selectedThreadShell.environmentId,
       input: {
@@ -368,7 +383,7 @@ export function useSelectedThreadRequests() {
         failure instanceof Error ? failure.message : undefined,
       );
     }
-    setRespondingApprovalId((current) => (current === requestId ? null : current));
+    setSentAnswers(withoutAnswer);
     return result;
   };
 

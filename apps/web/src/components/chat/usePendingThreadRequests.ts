@@ -12,7 +12,12 @@ import {
   type UserInputAttachments,
 } from "@t3tools/contracts";
 import {
+  answeredApprovalIds,
   derivePendingThreadRequests,
+  isSameApprovalAnswer,
+  sentApprovalAnswer,
+  type SentApprovalAnswer,
+  withoutSettledApprovalAnswers,
   seedUserInputDraftAnswers,
   userInputDraftKey,
 } from "@t3tools/client-runtime/state/thread-requests";
@@ -69,6 +74,7 @@ import type { ChatComposerHandle } from "./ChatComposer";
 
 const EMPTY_PENDING_USER_INPUT_ANSWERS: Record<string, PendingUserInputDraftAnswer> = {};
 const NO_PENDING_REQUESTS = { approvals: [], userInputs: [] } as const;
+const NO_REQUEST_IDS: ReadonlyArray<RuntimeRequestId> = [];
 const NO_PENDING_APPROVALS: ReturnType<typeof derivePendingApprovals> = [];
 const NO_PENDING_USER_INPUTS: ReturnType<typeof derivePendingUserInputs> = [];
 
@@ -313,16 +319,18 @@ export function usePendingThreadRequests(input: {
     typeof composerDraftTarget === "string"
       ? composerDraftTarget
       : `${composerDraftTarget.environmentId}:${composerDraftTarget.threadId}`;
-  const [respondingRequestIds, setRespondingRequestIds] = useState<RuntimeRequestId[]>([]);
+  // This hook outlives a thread switch, so an answer keeps the thread it was sent to.
+  const [sentAnswers, setSentAnswers] = useState<ReadonlyArray<SentApprovalAnswer>>([]);
   const [respondingUserInputRequestIds, setRespondingUserInputRequestIds] = useState<
     RuntimeRequestId[]
   >([]);
   const setPendingUserInputAnswersByRequestId = usePendingUserInputAnswers.setState;
   const setPendingUserInputQuestionIndexByRequestId = usePendingUserInputQuestionIndex.setState;
-  const pendingRequests =
-    serverProjection !== null && serverProjection.thread.id === activeThreadId
-      ? derivePendingThreadRequests(serverProjection)
-      : NO_PENDING_REQUESTS;
+  const activeThreadLoaded =
+    serverProjection !== null && serverProjection.thread.id === activeThreadId;
+  const pendingRequests = activeThreadLoaded
+    ? derivePendingThreadRequests(serverProjection)
+    : NO_PENDING_REQUESTS;
   // The projection changes on every streamed event, so shared empties keep the
   // composer and approval panel from re-rendering while nothing is pending.
   const pendingApprovals =
@@ -334,12 +342,15 @@ export function usePendingThreadRequests(input: {
       ? NO_PENDING_USER_INPUTS
       : derivePendingUserInputs(pendingRequests.userInputs);
   // An answered request unlocks once it is gone, so one asked again under its id can be answered.
-  const stillRespondingIds = respondingRequestIds.filter((id) =>
-    pendingApprovals.some((approval) => approval.requestId === id),
-  );
-  if (stillRespondingIds.length !== respondingRequestIds.length) {
-    setRespondingRequestIds(stillRespondingIds);
-  }
+  const activeThreadRef = activeThreadId && { environmentId, threadId: activeThreadId };
+  const unsettledAnswers =
+    activeThreadRef && activeThreadLoaded
+      ? withoutSettledApprovalAnswers(sentAnswers, activeThreadRef, pendingApprovals)
+      : sentAnswers;
+  if (unsettledAnswers !== sentAnswers) setSentAnswers(unsettledAnswers);
+  const respondingRequestIds = activeThreadRef
+    ? answeredApprovalIds(unsettledAnswers, activeThreadRef, pendingApprovals)
+    : NO_REQUEST_IDS;
   const activePendingUserInput = pendingUserInputs[0] ?? null;
   const activePendingRequestKey = userInputDraftKey(
     environmentId,
@@ -365,14 +376,12 @@ export function usePendingThreadRequests(input: {
   ) => {
     if (!activeThreadId || !readEnvironmentScope(environmentId, AuthOrchestrationOperateScope))
       return;
-    if (
-      pendingApprovals.find((approval) => approval.requestId === requestId)?.responseCapability !==
-      "live"
-    )
-      return;
-    setRespondingRequestIds((existing) =>
-      existing.includes(requestId) ? existing : [...existing, requestId],
-    );
+    const approval = pendingApprovals.find((approval) => approval.requestId === requestId);
+    if (approval?.responseCapability !== "live") return;
+    const answer = sentApprovalAnswer({ environmentId, threadId: activeThreadId }, approval);
+    const withoutAnswer = (existing: ReadonlyArray<SentApprovalAnswer>) =>
+      existing.filter((sent) => !isSameApprovalAnswer(sent, answer));
+    setSentAnswers((existing) => [...withoutAnswer(existing), answer]);
     const result = await respondToThreadApproval({
       environmentId,
       input: {
@@ -391,7 +400,7 @@ export function usePendingThreadRequests(input: {
         thrownErrorMessage(error, t) ?? t(msg("Failed to submit approval decision.")),
       );
     }
-    setRespondingRequestIds((existing) => existing.filter((id) => id !== requestId));
+    setSentAnswers(withoutAnswer);
     return result;
   };
   const onRespondToApprovalStable = useStableCallback(onRespondToApproval);
