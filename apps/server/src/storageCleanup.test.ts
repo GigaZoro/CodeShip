@@ -6709,7 +6709,7 @@ it.live("retains worktree-only history and rejects a release overtaken by a foll
   ),
 );
 
-it.live("keeps a partially removed Windows setup stage during tracked-changes cleanup", () =>
+it.live("keeps a partially removed Windows setup stage", () =>
   runCleanupTest(
     Effect.gen(function* () {
       const { service, fs, worktree } = yield* cleanupFixture();
@@ -7164,7 +7164,7 @@ it.live("removes clean submodules recursively, including deinitialized repositor
   ),
 );
 
-it.live("keeps nested submodule files protected by the current keep rule", () =>
+it.live("keeps edited, ignored and untracked files in nested submodules", () =>
   runCleanupTest(
     Effect.gen(function* () {
       const { service, fs, worktree, submodule, child, command } = yield* submoduleCleanupFixture();
@@ -10201,7 +10201,7 @@ describe("storage cleanup reports and local file policies", () => {
       repository: ".git",
       reason: "Contains a nested Git repository",
     },
-    { name: "files under the default keep rule", reason: "Has local files (notes.md)" },
+    { name: "local files", reason: "Has local files (notes.md)" },
     {
       name: "a scheduled task",
       scheduled: true,
@@ -11448,7 +11448,7 @@ describe("storage cleanup reports and local file policies", () => {
       }),
     ),
   );
-  it.live("keeps staged edits in tracked-only mode", () =>
+  it.live("keeps staged edits", () =>
     runCleanupTest(
       Effect.gen(function* () {
         const { service, fs, worktree, command } = yield* cleanupFixture();
