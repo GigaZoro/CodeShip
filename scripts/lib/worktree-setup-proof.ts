@@ -3,6 +3,7 @@ import * as NodeFS from "node:fs";
 import * as NodeFSP from "node:fs/promises";
 import * as NodePath from "node:path";
 import * as NodeWorkerThreads from "node:worker_threads";
+import { checkError } from "./check-error.ts";
 import { inspectPosixMetadata } from "./posix-worktree-metadata.ts";
 import { filesystemIdentity, matchesFilesystemIdentity } from "./worktree-identity.ts";
 import { windowsSetupHost } from "./windows-worktree-files.ts";
@@ -52,11 +53,12 @@ const scan = function (
   cacheSlots: CacheSlots | "seal" | undefined,
   windows: boolean,
   legacyDevice: bigint | undefined,
+  checkError: typeof import("./check-error.ts").checkError,
 ): TreeScan {
   const rootDevice = fs.lstatSync(root, { bigint: true }).dev;
   const statEntry = (file: string) => {
     const stat = fs.lstatSync(file, { bigint: true });
-    if (stat.dev !== rootDevice) throw new Error("Setup output crosses filesystems");
+    if (stat.dev !== rootDevice) throw checkError("Setup output crosses filesystems");
     return stat;
   };
   const validPath = (name: string) =>
@@ -90,12 +92,12 @@ const scan = function (
     );
     try {
       if (!sameStat(stat, fs.fstatSync(fd, { bigint: true })))
-        throw new Error("Setup file changed before reading");
+        throw checkError("Setup file changed before reading");
       const content = crypto.createHash("sha256");
       let remaining = Number(stat.size);
       while (remaining > 0) {
         const read = fs.readSync(fd, buffer, 0, Math.min(remaining, buffer.length), null);
-        if (read === 0) throw new Error("Setup file was truncated while reading");
+        if (read === 0) throw checkError("Setup file was truncated while reading");
         content.update(buffer.subarray(0, read));
         remaining -= read;
       }
@@ -103,7 +105,7 @@ const scan = function (
         !sameStat(stat, fs.fstatSync(fd, { bigint: true })) ||
         !sameStat(stat, fs.lstatSync(file, { bigint: true }))
       )
-        throw new Error("Setup file changed while reading");
+        throw checkError("Setup file changed while reading");
       return content.digest("hex");
     } finally {
       fs.closeSync(fd);
@@ -125,7 +127,7 @@ const scan = function (
           current.mtimeNs !== stat.mtimeNs ||
           current.size !== stat.size
         )
-          throw new Error("Setup file changed while reading");
+          throw checkError("Setup file changed while reading");
         return current.ctimeNs;
       };
       const readBytes = () => {
@@ -135,10 +137,10 @@ const scan = function (
           const bytes = fs.readSync(fd, buffer, { position });
           if (bytes === 0) break;
           position += bytes;
-          if (BigInt(position) > stat.size) throw new Error("Setup file grew while reading");
+          if (BigInt(position) > stat.size) throw checkError("Setup file grew while reading");
           hash.update(buffer.subarray(0, bytes));
         }
-        if (BigInt(position) !== stat.size) throw new Error("Setup file shrank while reading");
+        if (BigInt(position) !== stat.size) throw checkError("Setup file shrank while reading");
         return hash.digest("hex");
       };
       const before = snapshot();
@@ -146,7 +148,7 @@ const scan = function (
       const after = snapshot();
       if (stat.ctimeNs !== before || before !== after) {
         if (readBytes() !== digest || snapshot() !== after)
-          throw new Error("Setup file changed while reading");
+          throw checkError("Setup file changed while reading");
       }
       const present = fs.lstatSync(file, { bigint: true });
       if (
@@ -157,7 +159,7 @@ const scan = function (
         present.mtimeNs !== stat.mtimeNs ||
         present.size !== stat.size
       )
-        throw new Error("Setup file was replaced while reading");
+        throw checkError("Setup file was replaced while reading");
       return digest;
     } finally {
       fs.closeSync(fd);
@@ -167,12 +169,13 @@ const scan = function (
   const results: TreeScan = { modules: {}, cacheSlots: {}, additions: [] };
   for (const name of modules) {
     if (!validPath(name) || !/(^|\/)node_modules$/.test(name))
-      throw new Error("Invalid setup output path");
+      throw checkError("Invalid setup output path");
     const base = path.join(root, name);
     let parent = root;
     for (const segment of name.split("/").slice(0, -1)) {
       parent = path.join(parent, segment);
-      if (!statEntry(parent).isDirectory()) throw new Error("Setup output has a redirected parent");
+      if (!statEntry(parent).isDirectory())
+        throw checkError("Setup output has a redirected parent");
     }
     const tree = crypto.createHash("sha256");
     const pending: Array<string | { file: string; stat: NodeFS.BigIntStats }> = [""];
@@ -181,13 +184,13 @@ const scan = function (
       const relative = pending.pop()!;
       if (typeof relative !== "string") {
         if (!sameStat(relative.stat, fs.lstatSync(relative.file, { bigint: true })))
-          throw new Error("Setup directory changed while scanning");
+          throw checkError("Setup directory changed while scanning");
         continue;
       }
       const file = path.join(base, relative);
       const stat = statEntry(file);
       if (stat.ino === 0n || stat.ctimeNs <= 0n)
-        throw new Error("Setup entry has no filesystem change stamp");
+        throw checkError("Setup entry has no filesystem change stamp");
       // NTFS reports no POSIX owner or mode, and its change time moves with hardlink aliases.
       const stamp = windows
         ? [stat.ino, stat.birthtimeNs]
@@ -211,15 +214,15 @@ const scan = function (
           if (index >= 0 && (slots & (1 << index)) !== 0) {
             const extra = statEntry(path.join(file, child));
             if (!extra.isDirectory() || extra.ino === 0n || extra.ctimeNs <= 0n)
-              throw new Error("Uninspectable setup cache");
+              throw checkError("Uninspectable setup cache");
             results.additions.push(name + "/" + child);
             continue;
           }
-          if (!validPath(child)) throw new Error("Uninspectable setup entry");
+          if (!validPath(child)) throw checkError("Uninspectable setup entry");
           pending.push(relative === "" ? child : relative + "/" + child);
         }
       } else if (relative === "") {
-        throw new Error("Setup output root is not a directory");
+        throw checkError("Setup output root is not a directory");
       } else if (stat.isSymbolicLink()) {
         const target = fs.readlinkSync(file, { encoding: "buffer" });
         if (windows && !stagingPath) {
@@ -229,32 +232,32 @@ const scan = function (
             relativeTarget.startsWith(".." + path.sep) ||
             path.isAbsolute(relativeTarget)
           )
-            throw new Error("Dependency links outside the worktree");
+            throw checkError("Dependency links outside the worktree");
         }
         if (stagingPath) {
           const value = target.toString("utf8");
           if (path.isAbsolute(value)) {
             const resolved = path.resolve(value);
             if (resolved === stagingPath || resolved.startsWith(stagingPath + path.sep))
-              throw new Error("Dependency links to the private setup checkout");
+              throw checkError("Dependency links to the private setup checkout");
           }
         }
         if (cacheSlots && !sameStat(stat, fs.lstatSync(file, { bigint: true })))
-          throw new Error("Setup link changed while scanning");
+          throw checkError("Setup link changed while scanning");
         link = target.toString("base64");
       } else if (!stat.isFile()) {
-        throw new Error("Setup output contains a special file");
+        throw checkError("Setup output contains a special file");
       } else if (cacheSlots || windows) {
         // pnpm can add and remove store aliases at any time, changing a file's ctime.
         totalBytes += stat.size;
         if (stat.size > 512n * 1024n ** 2n || totalBytes > 16n * 1024n ** 3n)
-          throw new Error("Setup output exceeds content scan limit");
+          throw checkError("Setup output exceeds content scan limit");
         if (windows) link = hashWindowsFile(file, stat);
         else link = hashFile(file, stat);
       }
       tree.update(JSON.stringify([relative, stamp.join("/"), link]));
       count++;
-      if (count + pending.length > 2_000_000) throw new Error("Setup output exceeds entry limit");
+      if (count + pending.length > 2_000_000) throw checkError("Setup output exceeds entry limit");
     }
     results.modules[name] = tree.digest("hex");
     results.cacheSlots[name] = slots;
@@ -277,7 +280,7 @@ const scanSetupTrees = (
       `
         const { parentPort, workerData } = require("node:worker_threads");
         const scan = (${scan.toString()});
-        parentPort.postMessage(scan(workerData.root, workerData.modules, require("node:fs"), require("node:path"), require("node:crypto"), workerData.stagingPath, workerData.cacheNames, workerData.cacheSlots, workerData.windows, workerData.legacyDevice));
+        parentPort.postMessage(scan(workerData.root, workerData.modules, require("node:fs"), require("node:path"), require("node:crypto"), workerData.stagingPath, workerData.cacheNames, workerData.cacheSlots, workerData.windows, workerData.legacyDevice, (${checkError.toString()})));
       `,
       {
         eval: true,
@@ -302,7 +305,7 @@ const scanSetupTrees = (
     worker.once("error", reject);
     worker.once("exit", (code) => {
       signal?.removeEventListener("abort", abort);
-      reject(new Error(`Setup proof scanner exited without a result (${code})`));
+      reject(checkError(`Setup proof scanner exited without a result (${code})`));
     });
   });
 
@@ -425,7 +428,7 @@ export const readSetupProof = async (admin: string, projectRoot: string, cwd: st
     stat.size > maxProofBytes ||
     (!windowsSetupHost && ((stat.mode & 0o077n) !== 0n || stat.uid !== directory.uid))
   )
-    throw new Error("Unrecognized setup proof");
+    throw checkError("Unrecognized setup proof");
   const handle = await NodeFSP.open(
     file,
     NodeFS.constants.O_RDONLY | (NodeFS.constants.O_NOFOLLOW ?? 0),
@@ -438,7 +441,7 @@ export const readSetupProof = async (admin: string, projectRoot: string, cwd: st
       BigInt(bytesRead) !== stat.size ||
       !sameSetupFile(await handle.stat({ bigint: true }), stat)
     )
-      throw new Error("Setup proof changed while reading");
+      throw checkError("Setup proof changed while reading");
     proof = JSON.parse(buffer.subarray(0, bytesRead).toString("utf8"));
   } finally {
     await handle.close();
@@ -486,17 +489,17 @@ export const readSetupProof = async (admin: string, projectRoot: string, cwd: st
         setupEnvFiles.some((candidate) => candidate === link.name),
     )
   )
-    throw new Error("Unrecognized setup proof");
+    throw checkError("Unrecognized setup proof");
   return proof;
 };
 
 export const writeSetupProof = async (admin: string, stagingFile: string, proof: SetupProof) => {
   const body = JSON.stringify(proof);
-  if (Buffer.byteLength(body) > maxProofBytes) throw new Error("Setup proof exceeds size limit");
+  if (Buffer.byteLength(body) > maxProofBytes) throw checkError("Setup proof exceeds size limit");
   await NodeFSP.writeFile(stagingFile, body, { flag: "wx", mode: 0o600 });
   const destination = NodePath.join(admin, setupProofName);
   if (await NodeFSP.lstat(destination).catch(missingSetupPath))
-    throw new Error("Setup proof already exists");
+    throw checkError("Setup proof already exists");
   await NodeFSP.rename(stagingFile, destination);
 };
 
