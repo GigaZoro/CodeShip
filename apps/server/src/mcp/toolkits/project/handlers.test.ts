@@ -2368,7 +2368,9 @@ it.effect(
 
       // A blocker launch stays local so it holds or claims its place on this machine instead of
       // being dropped or deadlocked on a peer.
-      expect(yield* launch({ capPriority: "blocker" })).toMatchObject({ projectId });
+      expect(yield* launch({ capPriority: "blocker", scopeKey: "AB#13471-local" })).toMatchObject({
+        projectId,
+      });
       expect(launched).toHaveLength(1);
       expect(forwardedLaunches).toHaveLength(1);
       launched.pop();
@@ -3087,6 +3089,7 @@ it.effect(
         title: "Prod incident",
         capExemption: "incident",
         capPriority: "blocker",
+        scopeKey: "AB#13471-inc",
       });
       expect(incident.result).toMatchObject({ projectId: incident.projectId });
       expect(incident.launched).toHaveLength(1);
@@ -3094,7 +3097,15 @@ it.effect(
       expect(seenReservations.at(-1)).toMatchObject({
         exempt: true,
         priority: "blocker",
+        scopeKey: "AB#13471-inc",
       });
+
+      const blockerMissingScope = yield* runLaunch({
+        title: "Unscoped blocker",
+        capPriority: "blocker",
+      });
+      expect(blockerMissingScope.result).toMatchObject({ code: "invalid_request" });
+      expect(blockerMissingScope.launched).toHaveLength(0);
 
       // Local capPriority:"blocker" forwards priority and scopeKey into admission.
       const blocker = yield* runLaunch({

@@ -14870,6 +14870,7 @@ describe("OrchestratorMcpService capacity and automatic placement", () => {
               repositoryKeys: ["github.com/gigazoro/codeship"],
               slots: 1,
               seats: 1,
+              scopeKey: "AB#13471-expired",
               createsWorktree: true,
               waitsForSeat: false,
             },
@@ -14913,6 +14914,7 @@ describe("OrchestratorMcpService capacity and automatic placement", () => {
               repositoryKeys: ["github.com/gigazoro/codeship"],
               slots: 0,
               seats: 1,
+              scopeKey: "AB#13471-child",
               delegatingThreadId: activeParent,
               createsWorktree: true,
               waitsForSeat: true,
@@ -14931,7 +14933,7 @@ describe("OrchestratorMcpService capacity and automatic placement", () => {
             [
               { threadId: idleRoot, slots: 2, scopeKey: "AB#13471" },
               { threadId: idleRoot, slots: 1, scopeKey: "AB#13471-second" },
-              { threadId: activeParent, slots: 0, scopeKey: undefined },
+              { threadId: activeParent, slots: 0, scopeKey: "AB#13471-child" },
             ],
           );
         }).pipe(Effect.provide(layer), withIsolatedMachineChecks);
@@ -14960,6 +14962,7 @@ describe("OrchestratorMcpService capacity and automatic placement", () => {
           /** Local admission refuses every start it is asked about. */
           readonly admissionRefuses?: boolean;
           readonly capPriority?: "blocker";
+          readonly scopeKey?: string;
         }) =>
           Effect.gen(function* () {
             const delegatedRemotely = yield* Ref.make<ReadonlyArray<EnvironmentId>>([]);
@@ -15214,6 +15217,7 @@ describe("OrchestratorMcpService capacity and automatic placement", () => {
                   role: "implementation",
                   isolation: "worktree",
                   ...(input.capPriority === undefined ? {} : { capPriority: input.capPriority }),
+                  ...(input.scopeKey === undefined ? {} : { scopeKey: input.scopeKey }),
                   ...(input.delegateTarget === undefined ? {} : { target: input.delegateTarget }),
                 })
                 .pipe(Effect.result);
@@ -15281,6 +15285,7 @@ describe("OrchestratorMcpService capacity and automatic placement", () => {
           localFull: true,
           admissionRefuses: true,
           capPriority: "blocker",
+          scopeKey: "AB#13471",
         });
         assert.equal(blockerStaysLocal.outcome._tag, "Failure");
         assert.deepEqual(blockerStaysLocal.remoteEnvs, []);
@@ -15637,6 +15642,7 @@ describe("OrchestratorMcpService capacity and automatic placement", () => {
                   ...(input.capExemption === undefined ? {} : { capExemption: input.capExemption }),
                   ...(input.capPriority === undefined ? {} : { capPriority: input.capPriority }),
                   ...(input.scopeKey === undefined ? {} : { scopeKey: input.scopeKey }),
+                  ...(input.scopeKey === undefined ? {} : { scopeKey: input.scopeKey }),
                   ...(input.targetEnvironmentId === undefined
                     ? {}
                     : { target: { environmentId: input.targetEnvironmentId } }),
@@ -15679,6 +15685,14 @@ describe("OrchestratorMcpService capacity and automatic placement", () => {
         assert.equal(agentRequested.localDispatches, 0);
         const exempted = yield* runDelegate({ activeCount: 4, capExemption: "incident" });
         assert.deepEqual(exempted.dispatchedBypasses, ["incident"]);
+        const blockerMissingScope = yield* runDelegate({
+          activeCount: 4,
+          capPriority: "blocker",
+        });
+        assert.equal(blockerMissingScope.outcome._tag, "Failure");
+        if (blockerMissingScope.outcome._tag === "Failure") {
+          assert.equal(blockerMissingScope.outcome.failure.code, "invalid_request");
+        }
         const blockerRefused = yield* runDelegate({
           activeCount: 4,
           capPriority: "blocker",
@@ -15694,11 +15708,13 @@ describe("OrchestratorMcpService capacity and automatic placement", () => {
           activeCount: 4,
           capExemption: "incident",
           capPriority: "blocker",
+          scopeKey: "AB#13471",
         });
         assert.deepInclude(exemptBlocker.seenReservations[0], {
           exempt: true,
           requesterThreadId: parentThreadId,
           priority: "blocker",
+          scopeKey: "AB#13471",
         });
         const underCap = yield* runDelegate({ activeCount: 3, turnStartedBy: "person" });
         assert.deepEqual(underCap.dispatchedBypasses, [undefined]);
@@ -15971,6 +15987,7 @@ describe("OrchestratorMcpService capacity and automatic placement", () => {
           readonly existingReceiptIndices?: ReadonlyArray<number>;
           readonly capExemption?: "broken_main" | "incident";
           readonly capPriority?: "blocker";
+          readonly scopeKey?: string;
           readonly intent?: "review";
         }) =>
           Effect.gen(function* () {
@@ -16060,6 +16077,7 @@ describe("OrchestratorMcpService capacity and automatic placement", () => {
                       : input.threads.map((thread) => ({ ...thread, intent: input.intent })),
                   ...(input.capExemption === undefined ? {} : { capExemption: input.capExemption }),
                   ...(input.capPriority === undefined ? {} : { capPriority: input.capPriority }),
+                  ...(input.scopeKey === undefined ? {} : { scopeKey: input.scopeKey }),
                 })
                 .pipe(Effect.result);
             }).pipe(Effect.provide(layer));
@@ -16121,6 +16139,7 @@ describe("OrchestratorMcpService capacity and automatic placement", () => {
           activeCount: 4,
           capExemption: "incident",
           capPriority: "blocker",
+          scopeKey: "AB#13471-inc",
           threads: [{ title: "Hotfix", prompt: "Mitigate incident" }],
         });
         assert.isTrue(incidentBatch.dispatched > 0);
@@ -16129,17 +16148,48 @@ describe("OrchestratorMcpService capacity and automatic placement", () => {
           exempt: true,
           requesterThreadId: parentThreadId,
           priority: "blocker",
+          scopeKey: "AB#13471-inc",
         });
+
+        const blockerMissingScope = yield* runCreateThreads({
+          activeCount: 4,
+          capPriority: "blocker",
+          threads: [{ title: "Blocker", prompt: "Priority 1" }],
+        });
+        assert.equal(blockerMissingScope.outcome._tag, "Failure");
+        if (blockerMissingScope.outcome._tag === "Failure") {
+          assert.equal(blockerMissingScope.outcome.failure.code, "invalid_request");
+        }
 
         const blockerBatch = yield* runCreateThreads({
           activeCount: 4,
           capPriority: "blocker",
-          threads: [{ title: "Blocker", prompt: "Priority 1" }],
+          scopeKey: "AB#13471-batch-1",
+          threads: [
+            { title: "Blocker 1", prompt: "Priority 1 a" },
+            { title: "Blocker 2", prompt: "Priority 1 b" },
+          ],
         });
         assert.equal(blockerBatch.outcome._tag, "Failure");
         assert.deepInclude(blockerBatch.seenReservations[0], {
           requesterThreadId: parentThreadId,
           priority: "blocker",
+          scopeKey: "AB#13471-batch-1",
+          requestedCount: 2,
+        });
+
+        const secondBlockerBatch = yield* runCreateThreads({
+          activeCount: 4,
+          capPriority: "blocker",
+          scopeKey: "AB#13471-batch-2",
+          threads: [{ title: "Blocker 3", prompt: "Priority 1 c" }],
+        });
+        assert.equal(secondBlockerBatch.outcome._tag, "Failure");
+        assert.deepInclude(secondBlockerBatch.seenReservations[0], {
+          requesterThreadId: parentThreadId,
+          priority: "blocker",
+          scopeKey: "AB#13471-batch-2",
+          requestedCount: 1,
         });
 
         // An urgent batch is never refused, but every implementation member takes a seat to start.

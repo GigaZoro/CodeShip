@@ -29,7 +29,8 @@ export interface SlotReservation {
   /** Machine seats the launch itself needs. */
   readonly seats: number;
   readonly delegatingThreadId?: ThreadId;
-  readonly scopeKey?: string;
+  /** Identifies this blocked launch so multiple waits by one chat in a project never collide. */
+  readonly scopeKey: string;
   readonly checkoutPath?: string;
   readonly createsWorktree: boolean;
   /** This machine was full when it was last judged, so it holds a seat here besides its slot. */
@@ -66,7 +67,7 @@ export const toWire = (
   threadId: reservation.requesterThreadId,
   repositoryKeys: reservation.repositoryKeys,
   slots: Math.max(0, Math.floor(effectiveSlots ?? reservation.slots)),
-  ...(reservation.scopeKey === undefined ? {} : { scopeKey: reservation.scopeKey }),
+  scopeKey: reservation.scopeKey,
   since: isoOf(reservation.sinceMs),
   expiresAt: isoOf(expiresAtMs(reservation)),
   ...(reservation.offeredAtMs === undefined ? {} : { offeredAt: isoOf(reservation.offeredAtMs) }),
@@ -92,7 +93,7 @@ export class RepoSlotReservations extends Context.Service<
     readonly take: (
       requesterThreadId: ThreadId,
       projectId: ProjectId,
-      scopeKey?: string,
+      scopeKey: string | undefined,
     ) => Effect.Effect<SlotReservation | undefined>;
     /** Puts back a reservation whose start failed, unless the chat has registered again since. */
     readonly restore: (reservation: SlotReservation) => Effect.Effect<void>;
@@ -118,7 +119,18 @@ export class RepoSlotReservations extends Context.Service<
   }
 >()("t3/peer/RepoSlotReservations") {}
 
-const normalizeScopeKey = (scopeKey: string | undefined): string => scopeKey?.trim() ?? "";
+export const normalizeScopeKey = (scopeKey: string | undefined): string => scopeKey?.trim() ?? "";
+
+export const matchesLaunch = (
+  reservation: Pick<SlotReservation, "requesterThreadId" | "projectId" | "scopeKey">,
+  requesterThreadId: ThreadId | undefined,
+  projectId: ProjectId,
+  scopeKey: string | undefined,
+): boolean =>
+  requesterThreadId !== undefined &&
+  reservation.requesterThreadId === requesterThreadId &&
+  reservation.projectId === projectId &&
+  normalizeScopeKey(reservation.scopeKey) === normalizeScopeKey(scopeKey);
 
 const keyOf = (requesterThreadId: ThreadId, projectId: ProjectId, scopeKey: string | undefined) =>
   `${requesterThreadId}\u0000${projectId}\u0000${normalizeScopeKey(scopeKey)}`;
@@ -146,8 +158,8 @@ type Row = {
 
 const fromRow = (row: Row): SlotReservation | undefined => {
   const repositoryKeys = Option.getOrUndefined(decodeKeys(row.repository_keys_json));
-  if (repositoryKeys === undefined) return undefined;
   const scopeKey = normalizeScopeKey(row.scope_key);
+  if (repositoryKeys === undefined || scopeKey === "") return undefined;
   return {
     requesterThreadId: ThreadId.make(row.requester_thread_id),
     projectId: ProjectId.make(row.project_id),
@@ -157,7 +169,7 @@ const fromRow = (row: Row): SlotReservation | undefined => {
     ...(row.delegating_thread_id === null
       ? {}
       : { delegatingThreadId: ThreadId.make(row.delegating_thread_id) }),
-    ...(scopeKey === "" ? {} : { scopeKey }),
+    scopeKey,
     ...(row.checkout_path === null ? {} : { checkoutPath: row.checkout_path }),
     createsWorktree: row.creates_worktree !== 0,
     waitsForSeat: row.waits_for_seat !== 0,
@@ -203,6 +215,7 @@ const make = Effect.fn("RepoSlotReservations.make")(function* (options?: {
         yield* Effect.logWarning("repo-slot-reservations.unreadable-row", {
           requesterThreadId: row.requester_thread_id,
           projectId: row.project_id,
+          scopeKey: row.scope_key,
         });
         continue;
       }
@@ -255,7 +268,7 @@ const make = Effect.fn("RepoSlotReservations.make")(function* (options?: {
         a.sinceMs - b.sinceMs ||
         a.requesterThreadId.localeCompare(b.requesterThreadId) ||
         a.projectId.localeCompare(b.projectId) ||
-        (a.scopeKey ?? "").localeCompare(b.scopeKey ?? ""),
+        a.scopeKey.localeCompare(b.scopeKey),
     ),
   );
 
@@ -264,11 +277,10 @@ const make = Effect.fn("RepoSlotReservations.make")(function* (options?: {
     nowMs: number,
   ) {
     const scopeKey = normalizeScopeKey(request.scopeKey);
-    const { scopeKey: _rawScopeKey, ...rest } = request;
     const existing = byKey.get(keyOf(request.requesterThreadId, request.projectId, scopeKey));
     const reservation: SlotReservation = {
-      ...rest,
-      ...(scopeKey === "" ? {} : { scopeKey }),
+      ...request,
+      scopeKey,
       sinceMs: existing && isLive(existing, nowMs) ? existing.sinceMs : nowMs,
       renewedAtMs: nowMs,
     };
@@ -298,7 +310,7 @@ const make = Effect.fn("RepoSlotReservations.make")(function* (options?: {
   const take = Effect.fn("RepoSlotReservations.take")(function* (
     requesterThreadId: ThreadId,
     projectId: ProjectId,
-    scopeKey?: string,
+    scopeKey: string | undefined,
   ) {
     return yield* remove(requesterThreadId, projectId, scopeKey);
   }, permit.withPermits(1));

@@ -320,7 +320,7 @@ it.effect("keeps previously published tool inputs available", () =>
           ...work,
         ]);
       } else if (name === "create_threads") {
-        publishedSchema = withoutOptionalFields(inputSchema, ["capPriority", ...work]);
+        publishedSchema = withoutOptionalFields(inputSchema, ["capPriority", "scopeKey", ...work]);
         const threads = publishedSchema.properties.threads as { items: PublishedInput };
         publishedSchema.properties.threads = {
           ...threads,

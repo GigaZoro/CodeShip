@@ -191,6 +191,7 @@ export interface RepoConcurrencyDecision {
   readonly cannotHoldPlace?: true;
   /** The place a refused blocker launch now holds in line for the next free slot. */
   readonly reservation?: {
+    readonly scopeKey: string;
     readonly since: string;
     readonly expiresAt: string;
     readonly seatOnly?: true;
@@ -205,7 +206,19 @@ export const CAPACITY_RETRY = Duration.minutes(2);
 // Leave a full retry interval for scheduler skew. An abandoned retry must not strand a seat.
 const DRAIN_RETRY_WINDOW = 2n * Duration.toNanosUnsafe(CAPACITY_RETRY);
 
-export interface RepoConcurrencyCheckInput {
+export type RepoConcurrencyPriorityFields =
+  | {
+      /** A Priority 1 or blocking launch: refused at the cap, it holds the next free slot. */
+      readonly priority: RepoCapPriority;
+      /** Identifies the blocked launch so retries match and multiple waits never collide. */
+      readonly scopeKey: string;
+    }
+  | {
+      readonly priority?: undefined;
+      readonly scopeKey?: string;
+    };
+
+export type RepoConcurrencyCheckInput = {
   readonly projectId: ProjectId;
   /**
    * `drain` is work that lands finished changes: this machine's seats and memory judge it in
@@ -247,14 +260,31 @@ export interface RepoConcurrencyCheckInput {
   readonly exempt?: boolean;
   /** Only a blocker retry from this chat in this project can claim its place. */
   readonly requesterThreadId?: ThreadId;
-  /** A Priority 1 or blocking launch: refused at the cap, it holds the next free slot. */
-  readonly priority?: RepoCapPriority;
-  /** The work item or task the launch is for, shown on its reservation. */
-  readonly scopeKey?: string;
   /** Assumes this thread is running an active turn when checking whether waking it and launching both fit. */
   readonly assumeActiveThreadId?: ThreadId;
   /** Set false when an exempt fallback will run on refusal, so refusal creates no phantom reservation. */
   readonly reserveOnRefusal?: boolean;
+} & RepoConcurrencyPriorityFields;
+
+/** Rejects `capPriority: "blocker"` without a `scopeKey`, returning narrowed admission fields. */
+export function requireBlockerLaunchIdentity(input: {
+  readonly capPriority?: RepoCapPriority | undefined;
+  readonly scopeKey?: string | undefined;
+}): Effect.Effect<RepoConcurrencyPriorityFields, OrchestratorMcpFailure> {
+  const scopeKey = RepoSlotReservations.normalizeScopeKey(input.scopeKey);
+  if (input.capPriority === "blocker") {
+    if (scopeKey === "") {
+      return Effect.fail(
+        new OrchestratorMcpFailure({
+          code: "invalid_request",
+          message:
+            'capPriority: "blocker" requires scopeKey (for example the work item id, such as "AB#13471") so this launch holds its own place.',
+        }),
+      );
+    }
+    return Effect.succeed({ priority: "blocker", scopeKey });
+  }
+  return Effect.succeed(scopeKey === "" ? {} : { scopeKey });
 }
 
 export interface RepoConcurrencyAdmissionOptions {
@@ -488,7 +518,7 @@ export function formatRepoConcurrencyFailure(
           decision.repoKey === null ||
           decision.cannotHoldPlace === true
             ? ""
-            : ' For a Priority 1 or blocking work item, retry with capPriority: "blocker" to hold the next free slot.'
+            : ' For a Priority 1 or blocking work item, retry with capPriority: "blocker" and a scopeKey to hold the next free slot.'
         }`
       : `This launch holds the next free ${
           decision.reservation.seatOnly === true
@@ -496,7 +526,7 @@ export function formatRepoConcurrencyFailure(
             : decision.gateFailure === "machine_full"
               ? `seat on this machine and slot in ${repoLabel}`
               : `slot in ${repoLabel}`
-        } since ${decision.reservation.since}, behind only older blocker launches: ordinary work cannot take it. The server wakes this chat when a ${decision.reservation.seatOnly === true ? "seat" : "slot"} is free; retry the same call then, with capPriority: "blocker". Do not poll. The place lapses at ${decision.reservation.expiresAt} unless a refused retry renews it.`;
+        } since ${decision.reservation.since}, behind only older blocker launches: ordinary work cannot take it. The server wakes this chat when a ${decision.reservation.seatOnly === true ? "seat" : "slot"} is free; retry the same call then, with capPriority: "blocker" and scopeKey: ${JSON.stringify(decision.reservation.scopeKey)}. Do not poll. The place lapses at ${decision.reservation.expiresAt} unless a refused retry renews it.`;
   const release =
     decision.reservation === undefined
       ? "Wait for running work to finish, land idle work, or settle or archive an abandoned thread. Retry after a pending worktree check has finished."
@@ -618,23 +648,29 @@ const isOrchestratorMcpFailure = Schema.is(OrchestratorMcpFailure);
 export const isRepoCapacityFull = (error: unknown): error is OrchestratorMcpFailure =>
   isOrchestratorMcpFailure(error) && error.code === "repo_capacity_full";
 
-export const withRepoConcurrencySlot = <A, E, R>(input: {
-  readonly admission: Option.Option<RepoConcurrencyAdmission["Service"]>;
-  readonly projectId: ProjectId;
-  readonly requestedCount?: number;
-  readonly delegatingThreadId?: ThreadId;
-  readonly wakeThreadId?: ThreadId;
-  readonly wakeLeavesPassiveIntent?: boolean;
-  readonly checkoutPath?: string | null;
-  readonly createsWorktree?: boolean;
-  readonly exempt?: boolean;
-  readonly requesterThreadId?: ThreadId;
-  readonly priority?: RepoCapPriority;
-  readonly scopeKey?: string;
-  readonly reserveOnRefusal?: boolean;
-  readonly use: (decision: RepoConcurrencyDecision | undefined) => Effect.Effect<A, E, R>;
-}): Effect.Effect<A, E | OrchestratorMcpFailure, R> => {
+export const withRepoConcurrencySlot = <A, E, R>(
+  input: {
+    readonly admission: Option.Option<RepoConcurrencyAdmission["Service"]>;
+    readonly projectId: ProjectId;
+    readonly requestedCount?: number;
+    readonly delegatingThreadId?: ThreadId;
+    readonly wakeThreadId?: ThreadId;
+    readonly wakeLeavesPassiveIntent?: boolean;
+    readonly checkoutPath?: string | null;
+    readonly createsWorktree?: boolean;
+    readonly exempt?: boolean;
+    readonly requesterThreadId?: ThreadId;
+    readonly reserveOnRefusal?: boolean;
+    readonly use: (decision: RepoConcurrencyDecision | undefined) => Effect.Effect<A, E, R>;
+  } & RepoConcurrencyPriorityFields,
+): Effect.Effect<A, E | OrchestratorMcpFailure, R> => {
   if (Option.isNone(input.admission)) return input.use(undefined);
+  const priorityFields: RepoConcurrencyPriorityFields =
+    input.priority === "blocker"
+      ? { priority: "blocker", scopeKey: input.scopeKey }
+      : input.scopeKey === undefined
+        ? {}
+        : { scopeKey: input.scopeKey };
   return input.admission.value
     .withReservation(
       {
@@ -651,8 +687,7 @@ export const withRepoConcurrencySlot = <A, E, R>(input: {
         ...(input.requesterThreadId === undefined
           ? {}
           : { requesterThreadId: input.requesterThreadId }),
-        ...(input.priority === undefined ? {} : { priority: input.priority }),
-        ...(input.scopeKey === undefined ? {} : { scopeKey: input.scopeKey }),
+        ...priorityFields,
         ...(input.reserveOnRefusal === false ? { reserveOnRefusal: false } : {}),
       },
       (decision) => input.use(decision),
@@ -1420,15 +1455,16 @@ const make = Effect.fn("RepoConcurrencyAdmission.make")(function* (
     const waiting = (reservations === undefined ? [] : yield* reservations.list).filter((place) =>
       RepoSlotReservations.isLive(place, nowMs),
     );
-    const targetScopeKey = input.scopeKey?.trim() ?? "";
     const own =
       input.priority === "blocker"
         ? waiting.find(
             (place) =>
-              place.requesterThreadId === input.requesterThreadId &&
-              place.projectId === input.projectId &&
-              (place.scopeKey ?? "") === targetScopeKey &&
-              overlaps(place),
+              RepoSlotReservations.matchesLaunch(
+                place,
+                input.requesterThreadId,
+                input.projectId,
+                input.scopeKey,
+              ) && overlaps(place),
           )
         : undefined;
     const ahead = own === undefined ? waiting : waiting.slice(0, waiting.indexOf(own));
@@ -1469,11 +1505,7 @@ const make = Effect.fn("RepoConcurrencyAdmission.make")(function* (
       const peerSinceMs = Date.parse(other.since);
       return (
         peerSinceMs < ownSinceMs ||
-        (peerSinceMs === ownSinceMs &&
-          own !== undefined &&
-          (other.threadId < own.requesterThreadId ||
-            (other.threadId === own.requesterThreadId &&
-              (other.scopeKey ?? "") < (own.scopeKey ?? ""))))
+        (peerSinceMs === ownSinceMs && own !== undefined && other.threadId < own.requesterThreadId)
       );
     };
     return {
@@ -2310,6 +2342,8 @@ const make = Effect.fn("RepoConcurrencyAdmission.make")(function* (
       return { ...decision, cannotHoldPlace: true as const };
     }
     if (input.priority !== "blocker" || input.reserveOnRefusal === false) return decision;
+    const scopeKey = RepoSlotReservations.normalizeScopeKey(input.scopeKey);
+    if (scopeKey === "") return decision;
     const held = yield* reservations.register(
       {
         requesterThreadId: input.requesterThreadId,
@@ -2321,7 +2355,7 @@ const make = Effect.fn("RepoConcurrencyAdmission.make")(function* (
           ? {}
           : { delegatingThreadId: input.delegatingThreadId }),
         waitsForSeat: decision.gateFailure === "machine_full",
-        ...(input.scopeKey === undefined ? {} : { scopeKey: input.scopeKey }),
+        scopeKey,
         ...(input.checkoutPath == null ? {} : { checkoutPath: input.checkoutPath }),
         createsWorktree: input.createsWorktree === true,
       },
@@ -2331,6 +2365,7 @@ const make = Effect.fn("RepoConcurrencyAdmission.make")(function* (
     yield* Effect.logInfo("repo-slot-reservations.held", {
       requesterThreadId: held.requesterThreadId,
       projectId: held.projectId,
+      scopeKey: held.scopeKey,
       repoKey: repositoryKeys[0],
       slots: held.slots,
       seats: held.seats,
@@ -2340,6 +2375,7 @@ const make = Effect.fn("RepoConcurrencyAdmission.make")(function* (
     return {
       ...decision,
       reservation: {
+        scopeKey: held.scopeKey,
         since,
         expiresAt,
         ...(held.slots === 0 ? { seatOnly: true as const } : {}),
