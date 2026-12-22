@@ -90,7 +90,7 @@ import {
   type OrchestrationV2UndeliveredResultSummary,
 } from "@t3tools/contracts/orchestrationV2";
 import { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
-import { ScheduledTaskSchedule } from "@t3tools/contracts/scheduledTask";
+import { ScheduledTaskCapExemption, ScheduledTaskSchedule } from "@t3tools/contracts/scheduledTask";
 import { threadFolderKeyOf } from "@t3tools/contracts/threadFolders";
 import {
   isPullRequestReadyToLand,
@@ -1209,6 +1209,14 @@ export interface ProjectionStoreV2Shape {
   readonly hasDrainSender: (
     threadIds: ReadonlyArray<ThreadId>,
   ) => Effect.Effect<boolean, ProjectionStoreSetupError>;
+  /**
+   * How the schedule this chat works for is exempt from the repository cap: the one that sent the
+   * chat's latest started prompt from a person or a schedule. Null when a person sent it, or the
+   * schedule is not exempt.
+   */
+  readonly getScheduledCapExemption: (
+    threadId: ThreadId,
+  ) => Effect.Effect<ScheduledTaskCapExemption | null, ProjectionStoreSetupError>;
   readonly getOpenCommandTasks: Effect.Effect<
     ReadonlyArray<ProjectionOpenCommandTask>,
     ProjectionStoreV2Error
@@ -2340,6 +2348,7 @@ const decodeContextHandoffPayload = Schema.decodeUnknownEffect(
 const decodeContextTransferPayload = Schema.decodeUnknownEffect(
   Schema.fromJsonString(OrchestrationV2ContextTransferJsonSchema),
 );
+const decodeCapExemption = Schema.decodeUnknownOption(ScheduledTaskCapExemption);
 const decodeFallbackModelSelectionsOption = Schema.decodeUnknownOption(
   Schema.fromJsonString(Schema.Array(ModelSelection)),
 );
@@ -12634,6 +12643,38 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
         Effect.map((states) => states.inFlight.has(threadId)),
         Effect.mapError((cause) => new ProjectionStoreSetupError({ cause })),
       );
+    // What thread `t` works on: its latest prompt from a person or a schedule that reached a turn.
+    // One still queued, or removed from the queue, changes nothing.
+    const workExemption = sql`(
+      SELECT exemption.exemption FROM scheduled_task_cap_exemption AS exemption
+      WHERE exemption.task_id = (
+        SELECT json_extract(message.payload_json, '$.scheduledTaskId')
+        FROM orchestration_v2_projection_messages AS message
+        WHERE message.thread_id = t.thread_id AND message.role = 'user'
+          AND (
+            json_extract(message.payload_json, '$.createdBy') = 'user'
+            OR json_extract(message.payload_json, '$.scheduledTaskId') IS NOT NULL
+          )
+          AND NOT EXISTS (
+            SELECT 1 FROM orchestration_v2_projection_runs AS unstarted
+            WHERE unstarted.run_id = json_extract(message.payload_json, '$.runId')
+              AND json_extract(unstarted.payload_json, '$.startedAt') IS NULL
+          )
+        ORDER BY message.created_at DESC, message.message_id DESC
+        LIMIT 1
+      )
+    )`;
+    const getScheduledCapExemption: ProjectionStoreV2Shape["getScheduledCapExemption"] = (
+      threadId,
+    ) =>
+      sql<{ readonly exemption: string | null }>`
+        SELECT ${workExemption} AS exemption
+        FROM orchestration_v2_projection_threads AS t
+        WHERE t.thread_id = ${threadId}
+      `.pipe(
+        Effect.map((rows) => Option.getOrNull(decodeCapExemption(rows[0]?.exemption))),
+        Effect.mapError((cause) => new ProjectionStoreSetupError({ cause })),
+      );
     const hasDrainSender: ProjectionStoreV2Shape["hasDrainSender"] = (threadIds) =>
       threadIds.length === 0
         ? Effect.succeed(false)
@@ -12646,27 +12687,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
                   SELECT 1 FROM json_each(t.payload_json, '$.tags') AS tag
                   WHERE lower(trim(tag.value)) = 'review'
                 )
-                OR (
-                  -- What the chat works on: its latest prompt from a person or a schedule that
-                  -- reached a turn. One still queued, or removed from the queue, changes nothing.
-                  SELECT exemption.exemption FROM scheduled_task_cap_exemption AS exemption
-                  WHERE exemption.task_id = (
-                    SELECT json_extract(message.payload_json, '$.scheduledTaskId')
-                    FROM orchestration_v2_projection_messages AS message
-                    WHERE message.thread_id = t.thread_id AND message.role = 'user'
-                      AND (
-                        json_extract(message.payload_json, '$.createdBy') = 'user'
-                        OR json_extract(message.payload_json, '$.scheduledTaskId') IS NOT NULL
-                      )
-                      AND NOT EXISTS (
-                        SELECT 1 FROM orchestration_v2_projection_runs AS unstarted
-                        WHERE unstarted.run_id = json_extract(message.payload_json, '$.runId')
-                          AND json_extract(unstarted.payload_json, '$.startedAt') IS NULL
-                      )
-                    ORDER BY message.created_at DESC, message.message_id DESC
-                    LIMIT 1
-                  )
-                ) = 'drain'
+                OR ${workExemption} = 'drain'
               )
             LIMIT 1
           `.pipe(
@@ -14198,6 +14219,8 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
       getThreadsAwaitingLanding: getThreadsAwaitingLanding.pipe(NodeSqliteClient.readOnly),
       hasChangeInFlight: (threadId) => hasChangeInFlight(threadId).pipe(NodeSqliteClient.readOnly),
       hasDrainSender: (threadIds) => hasDrainSender(threadIds).pipe(NodeSqliteClient.readOnly),
+      getScheduledCapExemption: (threadId) =>
+        getScheduledCapExemption(threadId).pipe(NodeSqliteClient.readOnly),
       getOpenCommandTasks: readOpenCommandTasks(undefined).pipe(NodeSqliteClient.readOnly),
       getThreadOpenCommandTasks: (threadId) =>
         readOpenCommandTasks(threadId).pipe(NodeSqliteClient.readOnly),

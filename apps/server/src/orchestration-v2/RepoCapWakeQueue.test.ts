@@ -7,6 +7,7 @@ import {
   ProjectId,
   ProviderThreadId,
   RunId,
+  ScheduledTaskId,
   ThreadId,
   TurnItemId,
 } from "@t3tools/contracts/baseSchemas";
@@ -359,6 +360,130 @@ it.effect(
     }).pipe(Effect.provide(Layer.merge(layerTest, admission)));
   },
 );
+
+/** Makes the thread a chat of a schedule with this exemption, as the schedule's prompt does. */
+const seedScheduledPrompt = Effect.fn("test.repoCapWakeQueue.seedScheduledPrompt")(function* (
+  threadId: ThreadId,
+  exemption: "drain" | "incident",
+) {
+  const sql = yield* SqlClient.SqlClient;
+  const projections = yield* ProjectionStore.ProjectionStoreV2;
+  const now = yield* DateTime.now;
+  const scheduledTaskId = ScheduledTaskId.make(`task:${threadId}`);
+  yield* sql`CREATE TABLE IF NOT EXISTS scheduled_task_cap_exemption (task_id TEXT PRIMARY KEY, exemption TEXT NOT NULL)`;
+  yield* sql`INSERT INTO scheduled_task_cap_exemption (task_id, exemption) VALUES (${scheduledTaskId}, ${exemption})`;
+  yield* projections.apply({
+    id: EventId.make(`event:scheduled-prompt:${threadId}`),
+    type: "message.updated",
+    threadId,
+    occurredAt: now,
+    payload: {
+      id: MessageId.make(`message:scheduled-prompt:${threadId}`),
+      threadId,
+      runId: null,
+      nodeId: null,
+      role: "user",
+      text: "Run the schedule",
+      attachments: [],
+      streaming: false,
+      createdBy: "system",
+      creationSource: "web",
+      scheduledTaskId,
+      createdAt: now,
+      updatedAt: now,
+    },
+  });
+});
+
+it.effect.each([
+  { exemption: "incident", takesNewSlot: false },
+  { exemption: "incident", takesNewSlot: true },
+  { exemption: "drain", takesNewSlot: false },
+  { exemption: "drain", takesNewSlot: true },
+] as const)(
+  "a chat of an exempt schedule starts past the sends its full repository holds: %o",
+  ({ exemption, takesNewSlot }) => {
+    const attempts: Array<{ thread: ThreadId | undefined; slotHolderOnly: boolean }> = [];
+    let scheduled: ThreadId | undefined;
+    const admission = RepoConcurrencyAdmission.layerTest({
+      withReservation: (input, use) =>
+        Effect.gen(function* () {
+          const slotHolderOnly = input.slotHolderOnly === true;
+          attempts.push({ thread: input.wakeThreadId, slotHolderOnly });
+          const allowed = input.wakeThreadId === scheduled && !slotHolderOnly;
+          const decision = {
+            allowed,
+            activeCount: 4,
+            requestedCount: 1,
+            limit: 4,
+            repoKey: "github.com/gigazoro/codeship",
+            breakdown: [],
+            ...(takesNewSlot ? { takesNewSlot: true as const } : {}),
+          };
+          if (!allowed) return { admitted: false as const, decision };
+          return { admitted: true as const, decision, value: yield* use(decision) };
+        }),
+    });
+    return Effect.gen(function* () {
+      const older = yield* createIdleThread("exempt-older");
+      scheduled = yield* createIdleThread("exempt-scheduled");
+      yield* seedScheduledPrompt(scheduled, exemption);
+      yield* agentSend(older, "exempt-older", true);
+      yield* TestClock.adjust("1 second");
+      const [held] = yield* agentSend(scheduled, "exempt-scheduled", true);
+      const queue = yield* RepoCapWakeQueue.make;
+      yield* queue.queueChanged;
+
+      assert.deepEqual(attempts, [
+        { thread: older, slotHolderOnly: false },
+        { thread: scheduled, slotHolderOnly: false },
+      ]);
+      const started = (yield* runsOf(scheduled)).find((run) => run.id === held?.id);
+      assert.equal(started?.status, "starting");
+      assert.equal((yield* runsOf(older))[0]?.status, "queued");
+    }).pipe(Effect.provide(Layer.merge(layerTest, admission)));
+  },
+);
+
+it.effect("a drain refused for memory does not hold back the sends behind it", () => {
+  let drain: ThreadId | undefined;
+  const admission = RepoConcurrencyAdmission.layerTest({
+    withReservation: (input, use) =>
+      Effect.gen(function* () {
+        const allowed = input.wakeThreadId !== drain;
+        const decision = {
+          allowed,
+          activeCount: 1,
+          requestedCount: 1,
+          limit: 4,
+          repoKey: "github.com/gigazoro/codeship",
+          breakdown: [],
+        };
+        if (allowed) return { admitted: true as const, decision, value: yield* use(decision) };
+        const memoryShortage = {
+          kind: "available" as const,
+          totalBytes: 32,
+          availableBytes: 1,
+          reserveBytes: 2,
+        };
+        return { admitted: false as const, decision: { ...decision, memoryShortage } };
+      }),
+  });
+  return Effect.gen(function* () {
+    drain = yield* createIdleThread("memory-drain");
+    const ordinary = yield* createIdleThread("memory-ordinary");
+    yield* agentSend(drain, "memory-drain", true);
+    yield* TestClock.adjust("1 second");
+    const [held] = yield* agentSend(ordinary, "memory-ordinary", true);
+    const queue = yield* RepoCapWakeQueue.make;
+    yield* queue.queueChanged;
+
+    assert.equal((yield* runsOf(drain))[0]?.status, "queued");
+    const started = (yield* runsOf(ordinary)).find((run) => run.id === held?.id);
+    assert.equal(started?.status, "starting");
+    assert.isTrue(yield* queue.isWaiting);
+  }).pipe(Effect.provide(Layer.merge(layerTest, admission)));
+});
 
 it.effect(
   "a full repository holds back only its own sends, not a worktree of another repository in the same project",

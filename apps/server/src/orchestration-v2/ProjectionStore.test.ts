@@ -4417,6 +4417,20 @@ const threadWorktreePathsIncludeArchivedOnRequest = Effect.gen(function* () {
   ] as const) {
     assert.equal(yield* store.hasDrainSender([ThreadId.make(`sender:${name}`)]), drains, name);
   }
+  // Only the schedule a chat works for exempts it from the cap, not a review of its own.
+  for (const [name, exemption] of [
+    ["drain", "drain"],
+    ["incident", "incident"],
+    ["review", null],
+    ["plain", null],
+    ["unknown", null],
+  ] as const) {
+    assert.equal(
+      yield* store.getScheduledCapExemption(ThreadId.make(`sender:${name}`)),
+      exemption,
+      name,
+    );
+  }
   assert.isTrue(
     yield* store.hasDrainSender([ThreadId.make("sender:plain"), ThreadId.make("sender:review")]),
   );
@@ -4466,6 +4480,7 @@ const threadWorktreePathsIncludeArchivedOnRequest = Effect.gen(function* () {
     },
   });
   assert.isTrue(yield* store.hasDrainSender([takenOver]));
+  assert.equal(yield* store.getScheduledCapExemption(takenOver), "drain");
 
   // A person who takes the schedule's chat over ends its drain exemption.
   yield* store.apply({
@@ -4489,6 +4504,7 @@ const threadWorktreePathsIncludeArchivedOnRequest = Effect.gen(function* () {
     },
   });
   assert.isFalse(yield* store.hasDrainSender([takenOver]));
+  assert.isNull(yield* store.getScheduledCapExemption(takenOver));
 });
 
 const commandReadsSkipSettledLeafNodes = Effect.gen(function* () {

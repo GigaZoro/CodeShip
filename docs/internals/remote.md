@@ -394,7 +394,10 @@ record are one write, since the record is the evidence other machines read.
 A machine checks live runs and memory before claiming. Without a run condition it
 also checks usage and capacity then. A condition needs neither a model nor a chat
 seat, so only the holder runs it, even on a full machine. Otherwise a full machine
-could keep reporting capacity refusals for an empty queue. A no-work result
+could keep reporting capacity refusals for an empty queue. A listed task's `heldRuns`
+are those of its `liveRuns` that only wait for that machine (its update, a repository
+slot, account usage); a peer subtracts them, so a held run leaves the occurrence to
+another machine. An older version lists none, and all its live runs count. A no-work result
 settles the occurrence. When the check calls for a chat, the holder checks
 memory again and judges usage and capacity. A refusal at that point lets the
 next machine take over.

@@ -2316,9 +2316,38 @@ const make = Effect.fn("RepoConcurrencyAdmission.make")(function* (
     return { effectiveBatchLimit, exceedsRaw, exceedsForRequester };
   });
 
+  // A schedule's own start names its exemption. A later turn of that chat, such as the one that
+  // reads a child's result, is the same work: it must not wait behind a cap its first turn skipped.
+  const keepingExemption = Effect.fnUntraced(function* (input: RepoConcurrencyCheckInput) {
+    if (
+      input.wakeThreadId === undefined ||
+      input.scheduledPurpose !== undefined ||
+      input.exempt === true ||
+      Option.isNone(projections)
+    ) {
+      return input;
+    }
+    const threadId = input.wakeThreadId;
+    const exemption = yield* fallbackOnNonInterrupt(
+      projections.value
+        .getScheduledCapExemption(threadId)
+        .pipe(
+          Effect.tapError((cause) =>
+            Effect.logWarning("repo-capacity.exemption-read-failed", { threadId, cause }),
+          ),
+        ),
+      () => null,
+    );
+    if (exemption === null) return input;
+    return exemption === "drain"
+      ? { ...input, scheduledPurpose: exemption }
+      : { ...input, exempt: true };
+  });
+
   const check: RepoConcurrencyAdmission["Service"]["check"] = Effect.fn(
     "RepoConcurrencyAdmission.check",
-  )(function* (input) {
+  )(function* (request) {
+    const input = yield* keepingExemption(request);
     const requestedCount = Math.max(1, Math.floor(input.requestedCount ?? 1));
     if (input.exempt === true) {
       yield* journalStart(input, requestedCount);
@@ -2470,10 +2499,11 @@ const make = Effect.fn("RepoConcurrencyAdmission.make")(function* (
   const withReservation: RepoConcurrencyAdmission["Service"]["withReservation"] = Effect.fn(
     "RepoConcurrencyAdmission.withReservation",
   )(function* <A, E, R>(
-    input: RepoConcurrencyCheckInput,
+    request: RepoConcurrencyCheckInput,
     use: (decision: RepoConcurrencyDecision) => Effect.Effect<A, E, R>,
     shouldYield?: (decision: RepoConcurrencyDecision) => Effect.Effect<boolean, E, R>,
   ) {
+    const input = yield* keepingExemption(request);
     const requestedCount = Math.max(1, Math.floor(input.requestedCount ?? 1));
     if (input.exempt === true) {
       yield* journalStart(input, requestedCount);

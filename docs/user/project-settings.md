@@ -492,7 +492,11 @@ the next time after a run finishes starts as usual.
 - A task that posts into one thread queues behind that thread's turn instead.
 - A shared task set to **One machine** counts its working runs on all of its
   machines. A stalled chat counts on none of them: the machine it runs on stops
-  it at the next time, even while it waits its turn.
+  it at the next time, even while it waits its turn. A run that only waits for
+  its machine, such as for an app update, a repository slot or account usage,
+  does not count on the other machines, so one of them can take the next time.
+- While a machine waits to update itself, scheduled starts wait too, but a
+  stalled chat is still stopped, so it cannot hold the update back.
 - **Once** tasks, **Run now** and webhook runs always start.
 - Agents set it with `schedule_task` (`maxLiveRuns`), and `list_scheduled_tasks`
   shows how many runs are working.

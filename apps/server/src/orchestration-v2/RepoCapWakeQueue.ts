@@ -220,6 +220,20 @@ export const make = Effect.gen(function* () {
     return chain;
   });
 
+  /** Whether the chat works for a schedule the cap exempts; an unread one waits in line. */
+  const skipsRepoCap = (threadId: ThreadId) =>
+    projections.getScheduledCapExemption(threadId).pipe(
+      Effect.map((exemption) => exemption !== null),
+      Effect.tapError((cause) =>
+        Effect.logWarning("orchestration-v2.repo-cap-queue.exemption-read-failed", {
+          threadId,
+          cause,
+        }),
+      ),
+      Effect.orElseSucceed(() => false),
+      NodeSqliteClient.inBackground,
+    );
+
   const projectOf = (threadId: ThreadId) =>
     projections.getThread(threadId).pipe(
       Effect.map((thread) => (thread === null ? null : thread.projectId)),
@@ -280,7 +294,15 @@ export const make = Effect.gen(function* () {
       const repository = Option.isNone(admission)
         ? projectId
         : yield* admission.value.repositoryOf({ projectId, wakeThreadId: run.threadId });
-      if (refused.has(repository) || seenThreads.has(run.threadId)) {
+      if (seenThreads.has(run.threadId)) {
+        stillWaiting = true;
+        return false;
+      }
+      // The cap that refused an older send does not hold a chat that works for an exempt schedule.
+      const passesLine =
+        (refused.has(repository) || slotHoldersOnly.has(repository)) &&
+        (yield* skipsRepoCap(run.threadId));
+      if (refused.has(repository) && !passesLine) {
         stillWaiting = true;
         return false;
       }
@@ -327,7 +349,7 @@ export const make = Effect.gen(function* () {
             wakeThreadId: target.threadId,
             senderThreadIds: sendersOf(messages, target),
             ...(linkedSenderDrains(messages, target) ? { linkedSenderDrains: true } : {}),
-            ...(slotHoldersOnly.has(repository) ? { slotHolderOnly: true } : {}),
+            ...(slotHoldersOnly.has(repository) && !passesLine ? { slotHolderOnly: true } : {}),
           },
           () => admit(target, nowMs),
         );
@@ -342,7 +364,11 @@ export const make = Effect.gen(function* () {
         if (rework !== undefined) result = yield* reserve(rework);
       }
       if (!result.admitted) {
-        if (result.decision.gateFailure === undefined) {
+        // Memory is checked for a drain alone: its refusal says nothing about the sends behind it.
+        if (
+          result.decision.gateFailure === undefined &&
+          result.decision.memoryShortage === undefined
+        ) {
           (result.decision.takesNewSlot === true ? slotHoldersOnly : refused).add(repository);
         }
         stillWaiting = true;

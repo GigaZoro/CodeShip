@@ -36,6 +36,7 @@ const decodePeerTask = Schema.decodeUnknownOption(
       "checkingSince",
       "checkingFor",
       "liveRuns",
+      "heldRuns",
       "lastRun",
     ]),
     lastSkipped: Schema.optional(
@@ -65,7 +66,10 @@ export interface PeerCheckResult {
   readonly working: boolean;
   /** `ranOn` skipped it because its run condition found no work, and why. */
   readonly noWork: { readonly reason: string | null } | null;
-  /** Machines where runs of the task, scheduled or started by hand, still work, and how many. */
+  /**
+   * Machines where runs of the task, scheduled or started by hand, still work, and how many. One
+   * that only waits for its machine does not count: another machine can take the next occurrence.
+   */
   readonly liveRunsElsewhere: ReadonlyArray<{
     readonly environmentId: EnvironmentId;
     readonly liveRuns: number;
@@ -284,13 +288,15 @@ const make = Effect.gen(function* () {
         // A version before `lastRun` reports no run it started outside the claims.
         if (task.lastRun === undefined) return yield* unreadable("$.tasks[*].lastRun");
         // A peer without live-run counts reports only whether its last run's chat works.
-        const liveRuns =
-          task.liveRuns ??
-          (task.lastRun !== null &&
-          task.lastRun.outcome === "working" &&
-          !counts(task.lastRun.occurrence, task.lastRun.at)
-            ? 1
-            : 0);
+        const liveRuns = Math.max(
+          0,
+          (task.liveRuns ??
+            (task.lastRun !== null &&
+            task.lastRun.outcome === "working" &&
+            !counts(task.lastRun.occurrence, task.lastRun.at)
+              ? 1
+              : 0)) - (task.heldRuns ?? 0),
+        );
         const answered = (
           has: PeerAnswer["has"],
           noWork: PeerAnswer["noWork"] = null,

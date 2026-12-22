@@ -17,6 +17,7 @@ import type {
 import { OrchestratorMcpFailure } from "@t3tools/contracts/orchestratorMcp";
 import { PeerLinkError, type PeerLinkSummary } from "@t3tools/contracts/peerLink";
 import type { Project } from "@t3tools/contracts/project";
+import type { ScheduledTaskCapExemption } from "@t3tools/contracts/scheduledTask";
 import type { ThreadPullRequestLink } from "@t3tools/contracts/threadPullRequest";
 import type { HostResourcesSnapshot } from "@t3tools/contracts/resourceTelemetry";
 import * as HostProcess from "@t3tools/shared/HostProcess";
@@ -178,6 +179,8 @@ function makeAdmissionDependencies(input: {
   /** Threads whose turn only waits on another thread. */
   readonly blocked?: ReadonlySet<ThreadId>;
   readonly drainSenders?: ReadonlyArray<ThreadId>;
+  /** Chats that work for a schedule the cap exempts. */
+  readonly capExemptions?: ReadonlyMap<ThreadId, ScheduledTaskCapExemption>;
   readonly peerLinks?: ReadonlyArray<PeerLinkSummary>;
   readonly onPeerList?: () => PeerLinks.PeerLinks["Service"]["list"];
   readonly onStoredList?: () => PeerLinks.PeerLinks["Service"]["listStored"];
@@ -260,6 +263,8 @@ function makeAdmissionDependencies(input: {
         ),
       hasDrainSender: (threadIds) =>
         Effect.succeed(threadIds.some((id) => input.drainSenders?.includes(id) === true)),
+      getScheduledCapExemption: (threadId) =>
+        Effect.succeed(input.capExemptions?.get(threadId) ?? null),
       getThread: (threadId) => {
         const found = threads.get(threadId);
         return found === undefined
@@ -945,6 +950,48 @@ describe("RepoConcurrencyAdmission.check", () => {
         assert.equal(probes, 1);
       }).pipe(Effect.provide(layer));
     }),
+  );
+
+  it.effect.each([
+    { exemption: undefined, fullRepository: false, fullMachine: false },
+    { exemption: "broken_main", fullRepository: true, fullMachine: true },
+    { exemption: "incident", fullRepository: true, fullMachine: true },
+    { exemption: "drain", fullRepository: true, fullMachine: false },
+  ] as const)(
+    "wakes a chat as its schedule's own start: %o",
+    ({ exemption, fullRepository, fullMachine }) =>
+      Effect.gen(function* () {
+        const chat = ThreadId.make("thread:scheduled");
+        const busy = ThreadId.make("thread:busy");
+        const wake = { projectId: TARGET_PROJECT_ID, wakeThreadId: chat };
+        const admits = (input: Parameters<typeof makeAdmissionLayer>[0], seats: number) =>
+          Effect.gen(function* () {
+            const admission = yield* RepoConcurrencyAdmission.RepoConcurrencyAdmission;
+            const { allowed } = yield* admission.check(wake);
+            const { admitted } = yield* admission.withReservation(wake, () => Effect.void);
+            assert.equal(admitted, allowed);
+            return admitted;
+          }).pipe(
+            Effect.provide(
+              makeAdmissionLayer({
+                threads: new Map([
+                  [chat, gateThread],
+                  [busy, gateThread],
+                ]),
+                ...(exemption === undefined ? {} : { capExemptions: new Map([[chat, exemption]]) }),
+                ...input,
+              }).pipe(Layer.provide(gateSettings("shadow", seats))),
+            ),
+          );
+        const repositoryAtCap = {
+          peerLinks: [makeLink(PEER_A_ID)],
+          onPeerCall: () => Effect.succeed(overAdmittedPeer),
+          options: { limit: 3 },
+        };
+        assert.equal(yield* admits(repositoryAtCap, 8), fullRepository);
+        const machineAtCap = { ...repositoryAtCap, activeWorkspaces: [turnIn(busy)] };
+        assert.equal(yield* admits(machineAtCap, 1), fullMachine);
+      }),
   );
 
   it.effect.each(["shadow", "enforce"] as const)(

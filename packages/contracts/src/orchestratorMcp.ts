@@ -1728,6 +1728,10 @@ export const OrchestratorMcpScheduledTask = Schema.Struct({
     description:
       "New-thread repeating task: its runs here that still work, delegated tasks included.",
   }),
+  heldRuns: Schema.optional(NonNegativeInt).annotate({
+    description:
+      "Those of `liveRuns` that only wait for this machine, such as for its update, a repository slot or account usage. They leave the live-run limit to its other machines.",
+  }),
   lastRun: Schema.optional(
     Schema.NullOr(
       Schema.Struct({

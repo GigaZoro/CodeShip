@@ -268,6 +268,29 @@ it.effect.each([
     working: false,
   },
   {
+    name: "a live run that machine only holds, such as for its update",
+    lastRun: { at: LATE, outcome: "working", occurrence: PREVIOUS },
+    fields: { liveRuns: 1, heldRuns: 1 },
+    ranOn: null,
+    working: false,
+  },
+  {
+    name: "a held run beside one that works",
+    lastRun: { at: LATE, outcome: "working", occurrence: PREVIOUS },
+    fields: { liveRuns: 2, heldRuns: 1 },
+    ranOn: null,
+    working: false,
+    liveRuns: 1,
+  },
+  {
+    // Held or not, its run of this very occurrence must not start a second time.
+    name: "a held run of this occurrence",
+    lastRun: { at: OCCURRENCE, outcome: "working", occurrence: OCCURRENCE },
+    fields: { liveRuns: 1, heldRuns: 1 },
+    ranOn: PEER,
+    working: true,
+  },
+  {
     name: "a run started now, by hand",
     lastRun: { at: LATE, outcome: "completed", occurrence: null },
     ranOn: null,

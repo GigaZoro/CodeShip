@@ -16,6 +16,7 @@ import {
   isListedThreadLineage,
   isOrchestrationV2TerminalRunStatus,
   isOrchestrationV2WorkActive,
+  orchestrationV2RunAwaitsMemory,
   type OrchestrationV2Actor,
   type OrchestrationV2AppThread,
   type OrchestrationV2Command,
@@ -69,6 +70,7 @@ import {
   backgroundTaskHoldsCompletion,
   backgroundWorkHoldsCompletion,
   derivePendingBackgroundWork,
+  deriveUndeliveredDelegatedResults,
   isRunningChildThread,
   taskResultUndelivered,
 } from "@t3tools/shared/orchestrationV2PendingBackgroundWork";
@@ -877,6 +879,68 @@ export const stalledWork = Effect.fnUntraced(function* (
     limitMs,
   });
   return quietMs === null ? undefined : { quietMs, since: lastActivity, stoppable };
+});
+
+/**
+ * For a chat that still works: whether it and the delegated chats it waits on only wait for this
+ * machine, for its update, a repository slot or account usage. A turn, background work, a command
+ * and work on another machine go on meanwhile; a queue a person holds waits for that person.
+ */
+export const waitsForMachine = Effect.fnUntraced(function* (
+  threadManagement: Pick<ThreadManagementServiceShape, "getThreadRecords">,
+  projection: Pick<
+    OrchestrationV2ThreadProjection,
+    "thread" | "runs" | "providerThreads" | "subagents"
+  >,
+  draining: boolean,
+) {
+  const seen = new Set<ThreadId>([projection.thread.id]);
+  const chats = [projection];
+  for (let chat = chats.pop(); chat !== undefined; chat = chats.pop()) {
+    const { runs, subagents, providerThreads } = chat;
+    // The update holds a start that waits for memory; without one, it gets its turn by itself.
+    const awaitsMemory = (run: OrchestrationV2Run) =>
+      draining && orchestrationV2RunAwaitsMemory(run);
+    if (
+      runs.some((run) => isActiveRun(run) && !awaitsMemory(run)) ||
+      providerThreads.some((providerThread) =>
+        backgroundWorkHoldsCompletion(providerThread.pendingBackgroundTasks ?? []),
+      )
+    ) {
+      return false;
+    }
+    const open = openTasks(chat);
+    const held =
+      runs.some(
+        (run) =>
+          awaitsMemory(run) ||
+          (run.status === "queued" &&
+            (run.queueHeldByUpdateDrain === true ||
+              run.queueHeldByRepoCap === true ||
+              run.queueWaitingForQuota === true)),
+      ) ||
+      (draining && deriveUndeliveredDelegatedResults({ subagents, runs }) !== undefined);
+    if (open.length === 0 && !held) return false;
+    for (const task of open) {
+      if (
+        task.remoteChild !== undefined ||
+        task.command !== undefined ||
+        task.childThreadId === null
+      ) {
+        return false;
+      }
+      if (seen.has(task.childThreadId)) continue;
+      seen.add(task.childThreadId);
+      chats.push(
+        yield* threadManagement.getThreadRecords(task.childThreadId, [
+          "runs",
+          "subagents",
+          "providerThreads",
+        ]),
+      );
+    }
+  }
+  return true;
 });
 
 function latestRestartContinuation(

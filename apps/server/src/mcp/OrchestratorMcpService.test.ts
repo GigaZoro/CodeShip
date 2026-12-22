@@ -9108,7 +9108,8 @@ describe("OrchestratorMcpService provider resolution", () => {
                 [{ ...existing, maxLiveRuns: 2 }, unlimited],
                 {},
                 {
-                  liveRuns: (task) => Effect.succeed(task.id === unlimited.id ? null : 1),
+                  liveRuns: (task) =>
+                    Effect.succeed(task.id === unlimited.id ? null : { live: 2, held: 1 }),
                   recentRunCounts: () => Effect.succeed(new Map([[existing.id, counts]])),
                   memoryStarvation: Effect.succeed(null),
                 },
@@ -9117,10 +9118,11 @@ describe("OrchestratorMcpService provider resolution", () => {
           );
           const { tasks } = yield* mcp.listScheduledTasks(client, { projectId });
           assert.deepEqual(
-            tasks.map((task) => [task.maxLiveRuns, task.liveRuns, task.runCounts]),
+            tasks.map((task) => [task.maxLiveRuns, task.liveRuns, task.heldRuns, task.runCounts]),
             [
-              [2, 1, counts],
+              [2, 2, 1, counts],
               [
+                undefined,
                 undefined,
                 undefined,
                 {
@@ -16288,7 +16290,7 @@ describe("OrchestratorMcpService capacity and automatic placement", () => {
             list: () => Effect.succeed({ tasks: [savedTask, ordinaryTask] }),
             recentRunCounts: () => Effect.succeed(new Map()),
             memoryStarvation: Effect.succeed(null),
-            liveRuns: () => Effect.succeed(0),
+            liveRuns: () => Effect.succeed({ live: 0, held: 0 }),
           }),
         );
         const listedScheduled = yield* Effect.gen(function* () {

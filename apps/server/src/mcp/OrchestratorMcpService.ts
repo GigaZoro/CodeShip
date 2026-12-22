@@ -599,7 +599,7 @@ function scheduledTaskSummary(
   mayRun: boolean,
   lastRun: OrchestratorMcpScheduledTask["lastRun"],
   /** Null for a task its live-run limit does not apply to, or when they could not be counted. */
-  liveRuns: number | null,
+  liveRuns: ScheduledTaskService.ScheduledTaskLiveRuns | null,
   machineOrders: ReadonlyArray<ScheduledTaskProjectMachineOrder>,
   includePrompt: boolean,
 ): OrchestratorMcpScheduledTask {
@@ -671,7 +671,11 @@ function scheduledTaskSummary(
     ...(task.routingConstraints == null ? {} : { routingConstraints: task.routingConstraints }),
     ...(liveRuns === null
       ? {}
-      : { maxLiveRuns: task.maxLiveRuns ?? DEFAULT_SCHEDULED_TASK_MAX_LIVE_RUNS, liveRuns }),
+      : {
+          maxLiveRuns: task.maxLiveRuns ?? DEFAULT_SCHEDULED_TASK_MAX_LIVE_RUNS,
+          liveRuns: liveRuns.live,
+          heldRuns: liveRuns.held,
+        }),
     lastRun,
   };
 }

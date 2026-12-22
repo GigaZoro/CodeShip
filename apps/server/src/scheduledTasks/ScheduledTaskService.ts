@@ -164,7 +164,12 @@ import * as SecretRequests from "../secrets/SecretRequests.ts";
 import * as ManagedPolicy from "../policy/ManagedPolicy.ts";
 import { resolveScheduledTaskDefaultModelSelection } from "@t3tools/shared/projectSettings";
 import * as DueHint from "../scheduling/DueHint.ts";
-import { isDraining as isUpdateDraining, tryAdmitStart } from "../cloud/updateDrain.ts";
+import {
+  isDraining as isUpdateDraining,
+  isDrainingRef,
+  tryAdmitStart,
+  UpdateDrain,
+} from "../cloud/updateDrain.ts";
 import * as Scheduler from "../scheduling/Scheduler.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import { readScheduledRunHealth } from "./ScheduledRunHealth.ts";
@@ -318,6 +323,7 @@ const DRAIN_WAIT_WARNING = 3;
 // The newest run chats a live-run count reads: room for a full limit plus as many Run now runs.
 // An older chat that works again does not hold runs back.
 const LIVE_RUN_CHECK_LIMIT = 2 * MAX_SCHEDULED_TASK_MAX_LIVE_RUNS;
+const STALLED_CHECK_DURING_UPDATE_MS = 5 * MINUTE_MS;
 type StalledWork = NonNullable<
   Effect.Success<ReturnType<typeof ThreadManagementService.stalledWork>>
 >;
@@ -382,6 +388,13 @@ class WebhookDeliverySkipped extends Schema.TaggedError<WebhookDeliverySkipped>(
   "WebhookDeliverySkipped",
   { reason: Schema.String },
 ) {}
+
+/** A task's runs on this machine that still work, delegated tasks included. */
+export interface ScheduledTaskLiveRuns {
+  readonly live: number;
+  /** Those of `live` that only wait for this machine, such as for its update. */
+  readonly held: number;
+}
 
 interface RateWindow {
   readonly accepted: ReadonlyArray<{ readonly at: number }>;
@@ -895,10 +908,12 @@ export class ScheduledTaskService extends Context.Service<
       ScheduledTaskError
     >;
     /**
-     * How many of the task's runs here still work, delegated tasks included. Null for a task its
-     * live-run limit does not apply to: one bound to a thread, run once or by a webhook.
+     * The task's runs here that still work. Null for a task its live-run limit does not apply to:
+     * one bound to a thread, run once or by a webhook.
      */
-    readonly liveRuns: (task: ScheduledTask) => Effect.Effect<number | null, ScheduledTaskError>;
+    readonly liveRuns: (
+      task: ScheduledTask,
+    ) => Effect.Effect<ScheduledTaskLiveRuns | null, ScheduledTaskError>;
     /** The task's recent runs, newest first, including fires that failed or were skipped. */
     readonly listRuns: (
       input: ScheduledTaskListRunsInput,
@@ -1411,6 +1426,9 @@ export const layer = Layer.effect(
     const changesPubSub = yield* PubSub.sliding<void>(1);
     const dueTasks = DueHint.make();
     const launchesHeld = yield* Ref.make(false);
+    // Callers outside the scheduler, such as a linked machine's list request, bring no drain along.
+    const updateDrain = yield* UpdateDrain;
+    const stalledCheckedAt = yield* Ref.make<number | null>(null);
     // When the oldest fleet pause holding this machine began; null while none does. It mirrors
     // scheduled_task_fleet_holds, which only holdFleetPause writes, under fleetHoldLock.
     const fleetHeldSince = yield* Ref.make<string | null>(null);
@@ -4744,7 +4762,7 @@ export const layer = Layer.effect(
               ThreadManagementService.latestRun(records)
             )?.id
           : undefined;
-        return [{ threadId, stalled, runId }];
+        return [{ threadId, stalled, runId, records }];
       });
       const live = yield* Effect.forEach(
         rows,
@@ -4853,7 +4871,7 @@ export const layer = Layer.effect(
 
     /** A machine that waits its turn may never take the occurrence, so it stops its stalled runs now. */
     const stopStalledRunsHere = Effect.fn("ScheduledTaskService.stopStalledRunsHere")(
-      function* (task: ScheduledTask) {
+      function* (task: Pick<ScheduledTask, "id" | "threadId" | "schedule">) {
         if (limitsLiveRuns(task)) yield* workingRunsHere(task.id);
       },
       (effect, task) =>
@@ -4917,16 +4935,70 @@ export const layer = Layer.effect(
         ),
     );
 
-    const liveRuns: ScheduledTaskService["Service"]["liveRuns"] = (task) =>
-      limitsLiveRuns(task)
-        ? liveRunThreads(task.id).pipe(
-            // Read only: the machine the chat runs on stops it at its next occurrence.
-            Effect.map((threads) => threads.filter(({ stalled }) => stalled === undefined).length),
-            Effect.mapError((cause) =>
-              taskError("Could not count the task's live runs.", { taskId: task.id, cause }),
-            ),
+    /**
+     * A due start waits for the update, and with it the check that stops a stalled run. That run
+     * would keep the update waiting too, so its check goes on meanwhile.
+     */
+    const stopStalledRunsDuringUpdate = Effect.fn(
+      "ScheduledTaskService.stopStalledRunsDuringUpdate",
+    )(
+      function* (nowMs: number) {
+        const checkedAt = yield* Ref.get(stalledCheckedAt);
+        if (checkedAt !== null && nowMs - checkedAt < STALLED_CHECK_DURING_UPDATE_MS) return;
+        yield* Ref.set(stalledCheckedAt, nowMs);
+        const rows = yield* sql<{ readonly task_id: ScheduledTaskId }>`
+          SELECT DISTINCT run.task_id FROM scheduled_task_runs AS run
+          JOIN scheduled_tasks AS task ON task.task_id = run.task_id
+          WHERE run.thread_id IN (
+            SELECT thread_id FROM orchestration_v2_projection_runs
+            WHERE status IN ${sql.in(ThreadManagementService.ACTIVE_RUN_STATUSES)}
+            UNION
+            SELECT thread_id FROM orchestration_v2_projection_subagents
+            WHERE status IN ('pending', 'running', 'waiting')
           )
-        : Effect.succeed(null);
+        `.pipe(NodeSqliteClient.readOnly);
+        yield* Effect.forEach(
+          rows,
+          ({ task_id: taskId }) => loadTask(taskId).pipe(Effect.flatMap(stopStalledRunsHere)),
+          { discard: true },
+        );
+      },
+      Effect.catchCause((cause) =>
+        Effect.logWarning("Could not check for stalled scheduled runs during an update", { cause }),
+      ),
+    );
+
+    const liveRuns: ScheduledTaskService["Service"]["liveRuns"] = Effect.fn(
+      "ScheduledTaskService.liveRuns",
+    )(
+      function* (task) {
+        if (!limitsLiveRuns(task)) return null;
+        // Read only: the machine the chat runs on stops it at its next occurrence.
+        const live = (yield* liveRunThreads(task.id)).filter(
+          ({ stalled }) => stalled === undefined,
+        );
+        const draining = yield* isDrainingRef(updateDrain);
+        const held = yield* Effect.filter(live, ({ threadId, records }) =>
+          ThreadManagementService.waitsForMachine(threadManagement, records, draining).pipe(
+            // Unknown counts as working, so a failed check never starts a run beside it.
+            Effect.catchCause((cause) =>
+              Effect.logWarning("Could not check whether a scheduled task run is held", {
+                taskId: task.id,
+                threadId,
+                cause,
+              }).pipe(Effect.as(false)),
+            ),
+          ),
+        );
+        return { live: live.length, held: held.length };
+      },
+      (effect, task) =>
+        effect.pipe(
+          Effect.mapError((cause) =>
+            taskError("Could not count the task's live runs.", { taskId: task.id, cause }),
+          ),
+        ),
+    );
 
     /** "ran" when the answer started a chat, which tells lists itself. */
     const checkThenRun = Effect.fn("ScheduledTaskService.checkThenRun")(function* (
@@ -5984,6 +6056,7 @@ export const layer = Layer.effect(
         if ((yield* Ref.get(launchesHeld)) || (yield* isFleetHeld)) return;
         const now = yield* localNow;
         const nowMs = DateTime.toEpochMillis(now);
+        if (yield* isUpdateDraining()) yield* stopStalledRunsDuringUpdate(nowMs);
         if (yield* dueTasks.isIdle(nowMs)) return;
         const readVersion = yield* dueTasks.version;
         const [next] = yield* sql<{ next_run_at: string | null }>`

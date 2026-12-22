@@ -39,6 +39,7 @@ import * as Orchestrator from "./Orchestrator.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
 import * as ProviderAdapterRegistry from "./ProviderAdapterRegistry.ts";
 import * as ProviderRuntimeRecoveryService from "./ProviderRuntimeRecoveryService.ts";
+import * as ThreadManagementService from "./ThreadManagementService.ts";
 import { seedLiveParent as seedLiveParentThread } from "./testkit/LiveParentThread.ts";
 import * as ProviderReplayHarness from "./testkit/ProviderReplayHarness.ts";
 
@@ -441,6 +442,81 @@ it.effect(
       assert.equal(asyncAfter.runs[0]?.status, "starting");
       assert.equal(asyncAfter.runs[0]?.queueHeldByUpdateDrain, undefined);
     }).pipe(Effect.provide(makeLayerTest())),
+);
+
+it.effect("a chat waits for the update alone once its delegated child finished under it", () =>
+  Effect.gen(function* () {
+    const orchestrator = yield* Orchestrator.OrchestratorV2;
+    const eventSink = yield* EventSink.EventSinkV2;
+    const drain = yield* UpdateDrain.UpdateDrain;
+    const parent = yield* seedLiveParent("held-by-update");
+    const waits = Effect.gen(function* () {
+      const records = yield* orchestrator.getThreadRecords(parent.threadId, [
+        "runs",
+        "subagents",
+        "providerThreads",
+      ]);
+      return yield* ThreadManagementService.waitsForMachine(
+        orchestrator,
+        records,
+        yield* UpdateDrain.isDrainingRef(drain),
+      );
+    });
+    const complete = Effect.fnUntraced(function* (threadId: ThreadId) {
+      const run = (yield* orchestrator.getThreadProjection(threadId)).runs[0]!;
+      const now = yield* DateTime.now;
+      yield* eventSink.write({
+        commandId: CommandId.make(`command:complete:${threadId}`),
+        events: [
+          {
+            id: EventId.make(`event:complete:${threadId}`),
+            type: "run.updated",
+            threadId,
+            runId: run.id,
+            providerInstanceId: instanceId,
+            occurredAt: now,
+            payload: { ...run, status: "completed", completedAt: now },
+          },
+        ],
+      });
+    });
+
+    yield* orchestrator.dispatch({
+      type: "delegated_task.request",
+      createdBy: "agent",
+      creationSource: "mcp",
+      commandId: CommandId.make("command:delegate-held-by-update"),
+      parentThreadId: parent.threadId,
+      parentRunId: parent.runId,
+      parentNodeId: parent.rootNodeId,
+      task: "Review the change",
+      modelSelection,
+      runtimeMode: "full-access",
+      interactionMode: "default",
+      completionWake: "always",
+    });
+    const [task] = (yield* orchestrator.getThreadProjection(parent.threadId)).subagents;
+    const lease = yield* acquireDrain(drain, "automatic");
+    assert.isFalse(yield* waits, "its own turn runs");
+    yield* complete(parent.threadId);
+    assert.isFalse(yield* waits, "its child works");
+
+    const childEnded = yield* eventSink
+      .stream({ threadId: parent.threadId, eventType: "subagent.updated" })
+      .pipe(
+        Stream.filter(
+          ({ event }) => event.type === "subagent.updated" && event.payload.status === "completed",
+        ),
+        Stream.runHead,
+        Effect.forkChild({ startImmediately: true }),
+      );
+    yield* complete(task!.childThreadId!);
+    yield* Fiber.join(childEnded);
+    assert.isTrue(yield* waits, "its child's result waits for the update");
+
+    yield* releaseDrain(lease);
+    assert.isFalse(yield* waits, "its child's result is on its way");
+  }).pipe(Effect.provide(makeLayerTest())),
 );
 
 it.effect(

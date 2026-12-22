@@ -2708,7 +2708,7 @@ it.effect("a caller cannot rewrite a scheduled task that runs above its own mode
     Effect.provide(
       layerOrchestratorMcpServer({
         scheduledTasks: Layer.mock(ScheduledTaskService.ScheduledTaskService)({
-          liveRuns: () => Effect.succeed(0),
+          liveRuns: () => Effect.succeed({ live: 0, held: 0 }),
           recentRunCounts: () => Effect.succeed(new Map()),
           memoryStarvation: Effect.succeed(null),
           list: () =>

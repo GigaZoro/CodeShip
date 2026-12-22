@@ -2468,6 +2468,124 @@ it.effect("a machine waiting its turn stops its own last-run chat once it stalle
   }),
 );
 
+const withUpdateDrain = Effect.provideServiceEffect(
+  UpdateDrain,
+  SubscriptionRef.make({ holders: 0, peopleHolders: 0, admitting: 0 }),
+);
+const holdForUpdate = UpdateDrain.pipe(
+  Effect.flatMap((drain) =>
+    SubscriptionRef.set(drain, { holders: 1, peopleHolders: 0, admitting: 0 }),
+  ),
+);
+/** The chat of the task's run here, whose turn runs or waits as `run` says. */
+const chatOfRun = (run: Record<string, unknown>, subagents: ReadonlyArray<unknown> = []) =>
+  Effect.succeed({
+    thread: { id: "thread-1", deletedAt: null, updatedAt: DateTime.makeUnsafe(NOW - HOUR_MS) },
+    runs: [{ id: "run-1", ordinal: 1, providerThreadId: "provider-1", ...run }],
+    providerThreads: [{ id: "provider-1", driver: "claudeAgent" }],
+    subagents,
+  } as never);
+
+it.effect("a stalled run is stopped during the update it keeps waiting", () =>
+  Effect.gen(function* () {
+    const stops = yield* Ref.make<ReadonlyArray<unknown>>([]);
+    const threadManagement = {
+      getThreadRecords: () => chatOfRun({ status: "running" }),
+      dispatch: (command: { readonly type: string }) =>
+        Ref.update(stops, (all) => [...all, command]).pipe(Effect.as({ sequence: 1 } as never)),
+    } as Partial<ThreadManagementService.ThreadManagementService["Service"]>;
+    yield* runScenario(
+      [HERE_ENVIRONMENT_ID, OTHER],
+      NO_RUN_THERE,
+      (scenario) =>
+        Effect.gen(function* () {
+          yield* scenario.service.runNow({ id: SHARED_TASK_ID });
+          yield* Queue.take(scenario.launches);
+          yield* scenario.sql`
+            INSERT INTO orchestration_v2_projection_runs
+              (run_id, thread_id, ordinal, provider, status, requested_at, payload_json)
+            SELECT 'run-1', thread_id, 1, 'codex', 'running', started_at,
+              json_object('userMessageId', prompt_message_id)
+            FROM scheduled_task_runs WHERE task_id = ${SHARED_TASK_ID}
+          `;
+          yield* holdForUpdate;
+          // Quiet for an hour and a half: it may still work.
+          yield* scenario.tick(NOW + 30 * MINUTE_MS);
+          yield* scenario.settled;
+          expect(yield* Ref.get(stops)).toEqual([]);
+
+          // Quiet for two hours on Claude, while its next start still waits for the update.
+          yield* scenario.tick(DUE + 1_000);
+          yield* scenario.settled;
+          expect(yield* Ref.get(stops)).toEqual([
+            expect.objectContaining({ type: "thread.stop", threadId: "thread-1" }),
+          ]);
+          expect(yield* Queue.size(scenario.launches)).toBe(0);
+          const { runs } = yield* scenario.service.listRuns({ id: SHARED_TASK_ID });
+          expect(runs).toMatchObject([{ outcome: "failed" }]);
+        }),
+      undefined,
+      undefined,
+      undefined,
+      threadManagement,
+    );
+  }).pipe(withUpdateDrain),
+);
+
+it.effect.each([
+  { name: "a turn that runs", run: { status: "running" }, held: 0, heldInUpdate: 0 },
+  {
+    name: "a follow-up the update holds",
+    run: { status: "queued", queueHeldByUpdateDrain: true },
+    held: 1,
+    heldInUpdate: 1,
+  },
+  {
+    name: "a delegated result not yet delivered",
+    run: { status: "completed" },
+    subagents: [
+      {
+        id: "task-1",
+        origin: "app_owned",
+        status: "completed",
+        runId: "run-1",
+        completionWake: "always",
+        completionDelivery: { state: "pending" },
+        completedAt: DateTime.makeUnsafe(NOW),
+        updatedAt: DateTime.makeUnsafe(NOW),
+      },
+    ],
+    held: 0,
+    heldInUpdate: 1,
+  },
+])(
+  "lists a run as held while it only waits for this machine: $name",
+  ({ run, subagents, held, heldInUpdate }) =>
+    runScenario(
+      [HERE_ENVIRONMENT_ID, OTHER],
+      NO_RUN_THERE,
+      (scenario) =>
+        Effect.gen(function* () {
+          yield* scenario.service.runNow({ id: SHARED_TASK_ID });
+          yield* Queue.take(scenario.launches);
+          const liveRuns = Effect.gen(function* () {
+            const task = yield* taskOf(scenario.service);
+            return yield* scenario.service.liveRuns(task!);
+          });
+          expect(yield* liveRuns).toEqual({ live: 1, held });
+          yield* holdForUpdate;
+          expect(yield* liveRuns).toEqual({ live: 1, held: heldInUpdate });
+        }),
+      undefined,
+      undefined,
+      undefined,
+      {
+        getThreadRecords: () => chatOfRun(run, subagents),
+        restartContinuationPending: () => Effect.succeed(false),
+      },
+    ).pipe(withUpdateDrain),
+);
+
 it.effect(
   "a machine skips an occurrence while the task's live-run limit is reached on another machine",
   () =>
