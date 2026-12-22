@@ -4370,14 +4370,17 @@ export const layer = Layer.unwrap(
                 const end: ClientConnectionLog.ClientDisconnect["end"] = socketEnd ?? {
                   endedBy: sessionInvalidated ? "session-invalidated" : "unobserved",
                 };
-                return connectionLog
-                  .recordDisconnect({
-                    connectionId,
-                    surface: clientAnalyticsProps.surface,
-                    connectedMs: Math.round(Number(disconnectedAt - connectedAt) / 1e6),
-                    end,
-                  })
-                  .pipe(Effect.andThen(crashRecorder.connectionClosed(end)));
+                // The recorder counts sockets that close together; the log may wait for the disk.
+                return crashRecorder.connectionClosed(end).pipe(
+                  Effect.andThen(
+                    connectionLog.recordDisconnect({
+                      connectionId,
+                      surface: clientAnalyticsProps.surface,
+                      connectedMs: Math.round(Number(disconnectedAt - connectedAt) / 1e6),
+                      end,
+                    }),
+                  ),
+                );
               }),
             ),
         );

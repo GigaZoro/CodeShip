@@ -3,6 +3,7 @@ import * as NodeFS from "node:fs";
 import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
 
+import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, describe, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
@@ -11,6 +12,7 @@ import * as RpcGroup from "effect/rpc/RpcGroup";
 import * as Socket from "effect/socket/Socket";
 import * as TestClock from "effect/testing/TestClock";
 
+import { recordSyncDiskCalls } from "../testUtils/syncDiskCalls.ts";
 import * as ClientConnectionLog from "./ClientConnectionLog.ts";
 
 const closedSocket = (reason: Socket.SocketError["reason"]) =>
@@ -75,6 +77,7 @@ describe("ClientConnectionLog", () => {
       yield* Effect.addFinalizer(() =>
         Effect.sync(() => NodeFS.rmSync(dir, { recursive: true, force: true })),
       );
+      const calls = yield* recordSyncDiskCalls(dir);
 
       yield* Effect.gen(function* () {
         const log = yield* ClientConnectionLog.ClientConnectionLog;
@@ -92,6 +95,7 @@ describe("ClientConnectionLog", () => {
         });
       }).pipe(Effect.provide(ClientConnectionLog.layerWith(filePath, 64 * 1024)));
 
+      assert.deepEqual(calls, []);
       const records = NodeFS.readFileSync(filePath, "utf8")
         .trim()
         .split("\n")
@@ -116,7 +120,7 @@ describe("ClientConnectionLog", () => {
           closeCode: 1006,
         },
       ]);
-    }).pipe(Effect.scoped),
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
   );
 
   it.effect("reports request calls over 3 s through onRequest, but not open streams", () =>

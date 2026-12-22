@@ -26,6 +26,46 @@ import { ServerBuildProvenance } from "./environment/ServerBuildProvenance.ts";
 import * as ProcessRunner from "./processRunner.ts";
 import * as ServerOwnership from "./serverOwnership.ts";
 import * as ServerRuntimeState from "./serverRuntimeState.ts";
+import { recordSyncDiskCalls } from "./testUtils/syncDiskCalls.ts";
+
+const spyOnStat = Effect.acquireRelease(
+  Effect.sync(() => vi.spyOn(NodeFS.promises, "stat")),
+  (spy) => Effect.sync(() => spy.mockRestore()),
+);
+
+/** The lock is checked every five seconds, with file calls the test clock does not wait for. */
+const lockChecks = Effect.fn("test.lockChecks")(function* (
+  stat: Effect.Success<typeof spyOnStat>,
+  checks: number,
+) {
+  for (let check = 0; check < checks; check++) {
+    yield* TestClock.adjust("5 seconds");
+    yield* Effect.promise(() =>
+      Promise.allSettled(stat.mock.results.map((result) => result.value)),
+    );
+    yield* TestClock.adjust(0);
+  }
+});
+
+const lockLostMessage = (lockPath: string) => [
+  `Server ownership lock at ${lockPath} was deleted or replaced. Another server may now share this T3 home. Stop any other server using this home, then restart this server. Do not delete server-owner.sqlite while a server is running.`,
+];
+
+const collectLogs = () => {
+  const messages: unknown[] = [];
+  const warnings: unknown[] = [];
+  const logger = Logger.make(({ message, logLevel }) => {
+    if (
+      Array.isArray(message) &&
+      typeof message[0] === "string" &&
+      message[0].startsWith("A test is using time")
+    ) {
+      return;
+    }
+    (logLevel === "Warn" ? warnings : messages).push(message);
+  });
+  return { messages, warnings, logger };
+};
 
 const startBesideBootService = Effect.fn("test.startBesideBootService")(function* (input: {
   readonly platform: "darwin" | "linux";
@@ -274,18 +314,7 @@ describe("server ownership", () => {
       // Root bypasses directory permissions, so chmod cannot force EACCES.
       ...(process.getuid?.() === 0 ? [] : (["stat error"] as const)),
     ] as const)("monitors ownership after %s", (operation) => {
-      const messages: unknown[] = [];
-      const warnings: unknown[] = [];
-      const logger = Logger.make(({ message, logLevel }) => {
-        if (
-          Array.isArray(message) &&
-          typeof message[0] === "string" &&
-          message[0].startsWith("A test is using time")
-        ) {
-          return;
-        }
-        (logLevel === "Warn" ? warnings : messages).push(message);
-      });
+      const { messages, warnings, logger } = collectLogs();
       return Effect.gen(function* () {
         const fs = yield* FileSystem.FileSystem;
         const path = yield* Path.Path;
@@ -310,6 +339,7 @@ describe("server ownership", () => {
             (spy) => Effect.sync(() => spy.mockRestore()),
           );
         }
+        const stat = yield* spyOnStat;
         yield* ServerOwnership.acquireServerOwnership(statePath);
         if (operation === "unlink") {
           yield* fs.remove(lockPath);
@@ -319,31 +349,24 @@ describe("server ownership", () => {
         }
         if (operation === "stat error") {
           yield* fs.chmod(root, 0);
-          yield* TestClock.adjust("15 seconds").pipe(
+          yield* lockChecks(stat, 3).pipe(
             Effect.ensuring(fs.chmod(root, 0o700).pipe(Effect.orDie)),
           );
           assert.deepEqual(warnings, [
             [`Cannot check server ownership lock at ${lockPath} (EACCES).`],
           ]);
-          yield* TestClock.adjust("5 seconds");
+          yield* lockChecks(stat, 1);
           assert.deepEqual(messages, []);
           yield* fs.remove(lockPath);
         }
-        yield* TestClock.adjust("5 seconds");
-        const expected =
-          operation === "unchanged"
-            ? []
-            : [
-                [
-                  `Server ownership lock at ${lockPath} was deleted or replaced. Another server may now share this T3 home. Stop any other server using this home, then restart this server. Do not delete server-owner.sqlite while a server is running.`,
-                ],
-              ];
+        yield* lockChecks(stat, 1);
+        const expected = operation === "unchanged" ? [] : [lockLostMessage(lockPath)];
         assert.deepEqual(messages, expected);
         if (operation !== "unchanged") {
           yield* fs.remove(`${lockPath}-journal`, { force: true });
           yield* Effect.scoped(ServerOwnership.acquireServerOwnership(statePath));
         }
-        yield* TestClock.adjust("15 seconds");
+        yield* lockChecks(stat, 3);
         assert.deepEqual(messages, expected);
         assert.lengthOf(warnings, operation === "stat error" ? 1 : 0);
       }).pipe(
@@ -353,6 +376,44 @@ describe("server ownership", () => {
       );
     });
   });
+
+  it.effect(
+    "checks the lock file without waiting for the disk, and warns once when it cannot",
+    () => {
+      const { messages, warnings, logger } = collectLogs();
+      return Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const root = yield* fs.makeTempDirectoryScoped({ prefix: "t3-owner-check-" });
+        const lockPath = path.join(root, "server-owner.sqlite");
+        yield* ServerOwnership.acquireServerOwnership(path.join(root, "server-runtime.json"));
+        const calls = yield* recordSyncDiskCalls(lockPath);
+        const stat = yield* spyOnStat;
+        yield* lockChecks(stat, 1);
+        assert.lengthOf(stat.mock.calls, 1);
+
+        stat.mockImplementation(() =>
+          Promise.reject(Object.assign(new Error("denied"), { code: "EACCES" })),
+        );
+        yield* lockChecks(stat, 3);
+        assert.deepEqual(warnings, [
+          [`Cannot check server ownership lock at ${lockPath} (EACCES).`],
+        ]);
+        assert.deepEqual(messages, []);
+
+        stat.mockImplementation(() =>
+          Promise.reject(Object.assign(new Error("gone"), { code: "ENOENT" })),
+        );
+        yield* lockChecks(stat, 1);
+        assert.deepEqual(messages, [lockLostMessage(lockPath)]);
+        assert.deepEqual(calls, []);
+      }).pipe(
+        Effect.provide(
+          Layer.merge(layerOwnership, Logger.layer([logger], { mergeWithExisting: false })),
+        ),
+      );
+    },
+  );
 
   it.effect("refuses beside a live pre-lock server and ignores a stale record", () =>
     Effect.gen(function* () {

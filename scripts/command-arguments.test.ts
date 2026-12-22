@@ -290,7 +290,7 @@ const REFUSES: Readonly<Record<string, ReadonlyArray<Refusal>>> = {
     [
       [UNREAD],
       2,
-      "Usage: node scripts/lint-baseline.ts <require-toast-source | no-provider-driver-branching | no-wall-clock-duration>",
+      "Usage: node scripts/lint-baseline.ts <require-toast-source | no-provider-driver-branching | no-wall-clock-duration | no-sync-disk-io-in-server>",
     ],
   ],
   "./mobile-behavior/fake-fx.ts": [

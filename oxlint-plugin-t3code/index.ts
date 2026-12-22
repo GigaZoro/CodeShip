@@ -38,6 +38,7 @@ import noRemoteGitThroughExecute from "./rules/no-remote-git-through-execute.ts"
 import noRawResizeObserver from "./rules/no-raw-resize-observer.ts";
 import noRealTimeWaitInTests from "./rules/no-real-time-wait-in-tests.ts";
 import noDuplicateTestTitle from "./rules/no-duplicate-test-title.ts";
+import noSyncDiskIoInServer from "./rules/no-sync-disk-io-in-server.ts";
 import noTestInLoop from "./rules/no-test-in-loop.ts";
 import noTestTimeoutOrUnreasonedSkip from "./rules/no-test-timeout-or-unreasoned-skip.ts";
 import noRpcPermissionBypass from "./rules/no-rpc-permission-bypass.ts";
@@ -108,6 +109,7 @@ export default definePlugin({
     "no-rpc-permission-bypass": noRpcPermissionBypass,
     "no-unwaited-element-in-fake-environment-tests": noUnwaitedElementInFakeEnvironmentTests,
     "no-unscoped-has": noUnscopedHas,
+    "no-sync-disk-io-in-server": noSyncDiskIoInServer,
     "no-wall-clock-duration": noWallClockDuration,
     "no-wall-clock-in-tests": noWallClockInTests,
     "no-wildcard-listen-in-tests": noWildcardListenInTests,

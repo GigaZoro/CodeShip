@@ -92,7 +92,7 @@ import {
 } from "../peer/ThreadIntent.ts";
 import {
   checkNicePrefix,
-  readMachineCheckPolicy,
+  loadMachineCheckPolicy,
   checkCommandResources,
 } from "@t3tools/shared/machineCheckPolicy";
 import * as PortScanner from "../preview/PortScanner.ts";
@@ -2763,7 +2763,7 @@ const make = Effect.gen(function* () {
     }
     if (!windows) {
       const policy = isCheckOrTestCommand(command)
-        ? readMachineCheckPolicy(home, hostname)
+        ? yield* Effect.promise(() => loadMachineCheckPolicy(home, hostname))
         : undefined;
       const nice = checkNicePrefix(policy?.settings ?? null, platform);
       const { innerLoop, env: checkEnv } = checkCommandResources(

@@ -33,7 +33,7 @@ import {
   landingCheckoutsRoot,
   landingCheckPolicyProblem,
   landingCheckSlots,
-  readMachineCheckPolicy,
+  loadMachineCheckPolicy,
 } from "@t3tools/shared/machineCheckPolicy";
 import * as DateTime from "effect/DateTime";
 import * as Config from "effect/Config";
@@ -741,14 +741,14 @@ export const readLocalCapacityWithUnits = Effect.fn("MachinePlacement.readLocalC
     const home = yield* HostProcess.HomeDirectory;
     const hostname = yield* HostProcess.Hostname;
     const env = yield* HostProcess.Environment;
-    const policy = yield* Effect.sync(() => readMachineCheckPolicy(home, hostname));
+    const policy = yield* Effect.promise(() => loadMachineCheckPolicy(home, hostname));
     const policyProblem = landingCheckPolicyProblem(policy);
     if (policyProblem !== undefined) {
       yield* Effect.logWarning("machine-placement.check-policy-disabled", {
         reason: policyProblem,
       });
     }
-    const busyLandingCheckouts = Effect.try({
+    const busyLandingCheckouts = Effect.tryPromise({
       try: () => countBusyLandingCheckouts(landingCheckoutsRoot(home, env, platform)),
       catch: (cause) => new LandingCheckoutProbeError({ cause }),
     }).pipe(

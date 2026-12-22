@@ -1,12 +1,21 @@
-import { assert, describe, it } from "@effect/vitest";
+// @effect-diagnostics nodeBuiltinImport:off -- Reads back the real file the log layer writes.
+import * as NodeFS from "node:fs";
+import * as NodePath from "node:path";
 
+import * as NodeServices from "@effect/platform-node/NodeServices";
+import { assert, describe, it } from "@effect/vitest";
+import * as Effect from "effect/Effect";
+import * as Layer from "effect/Layer";
+import * as TestClock from "effect/testing/TestClock";
+
+import * as ServerConfig from "../config.ts";
+import { makeFixtureDirectory } from "../testUtils/fixtureDirectory.ts";
+import { recordSyncDiskCalls } from "../testUtils/syncDiskCalls.ts";
 import * as EventLoopMonitor from "./EventLoopMonitor.ts";
 
-const ms = (value: number) => value * 1e6;
-
-// Node reports a stall of S as a gap of up to S + 1 s, the histogram resolution.
+// A stall of S shows as a gap of up to S + 1 s, the gap timer's interval.
 const stalled: EventLoopMonitor.EventLoopReadings = {
-  delayMaxNs: ms(5_950),
+  delayMaxMs: 5_950,
   activeMs: 6_200,
   utilization: 0.176,
   usage: {
@@ -27,10 +36,40 @@ describe("EventLoopMonitor", () => {
   it("ignores delay the loop spent idle, such as a system sleep", () => {
     const asleep: EventLoopMonitor.EventLoopReadings = {
       ...stalled,
-      delayMaxNs: ms(600_000),
+      delayMaxMs: 600_000,
       activeMs: 900,
     };
     assert.isUndefined(EventLoopMonitor.stallMs(asleep));
     assert.strictEqual(EventLoopMonitor.stallMs({ ...asleep, activeMs: 600_000 }), 599_000);
   });
+
+  it.effect("logs a stall that the sample itself was waiting behind", () =>
+    Effect.gen(function* () {
+      const baseDir = yield* makeFixtureDirectory({ prefix: "t3-event-loop-" });
+      const { calls, logFile } = yield* Effect.gen(function* () {
+        const { serverTracePath } = yield* ServerConfig.ServerConfig;
+        const logFile = NodePath.join(
+          NodePath.dirname(serverTracePath),
+          "event-loop-stalls.ndjson",
+        );
+        const calls = yield* recordSyncDiskCalls(logFile);
+        // The first sample only warms up.
+        yield* TestClock.adjust("30 seconds");
+        Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 3_500);
+        yield* TestClock.adjust("30 seconds");
+        return { calls, logFile };
+      }).pipe(
+        Effect.provide(
+          EventLoopMonitor.layer.pipe(
+            Layer.provideMerge(ServerConfig.layerTest(process.cwd(), baseDir)),
+          ),
+        ),
+      );
+
+      assert.deepEqual(calls, []);
+      const lines = NodeFS.readFileSync(logFile, "utf8").trim().split("\n");
+      assert.lengthOf(lines, 1);
+      assert.isAtLeast(JSON.parse(lines[0]!).delayMaxMs, 2_500);
+    }).pipe(Effect.provide(NodeServices.layer)),
+  );
 });

@@ -2,7 +2,7 @@
 import * as NodeFS from "node:fs";
 import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
-import * as NodeSqlite from "node:sqlite";
+import * as NodeWorkerThreads from "node:worker_threads";
 
 const CHECK_MEMORY_FLOOR = 6 * 1024 ** 3;
 export const DEFAULT_WARM_CHECKOUTS = 2;
@@ -94,17 +94,42 @@ function decodePolicy(value: unknown, machine: Record<string, unknown>): Machine
   };
 }
 
+type PolicyFile = "fleet.json" | "machine-config.json";
+const policyPath = (home: string, file: PolicyFile) => NodePath.join(home, ".agents", file);
+
+/** For scripts: this waits for the disk. The server uses `loadMachineCheckPolicy`. */
 export function readMachineCheckPolicy(
   home = NodeOS.homedir(),
   hostname = NodeOS.hostname(),
 ): MachinePolicy {
-  const agentConfig = NodePath.join(home, ".agents");
-  let reading = "fleet.json";
-  const read = (file: string): Record<string, unknown> => {
-    reading = file;
-    const value: unknown = JSON.parse(
-      NodeFS.readFileSync(NodePath.join(agentConfig, file), "utf8").replace(/^\uFEFF/, ""),
+  return decodeMachinePolicy(hostname, (file) =>
+    NodeFS.readFileSync(policyPath(home, file), "utf8"),
+  );
+}
+
+export async function loadMachineCheckPolicy(
+  home: string,
+  hostname: string,
+): Promise<MachinePolicy> {
+  const load = (file: PolicyFile) =>
+    NodeFS.promises.readFile(policyPath(home, file), "utf8").then(
+      (text) => () => text,
+      (error: unknown) => () => {
+        throw error;
+      },
     );
+  const [fleet, manifest] = await Promise.all([load("fleet.json"), load("machine-config.json")]);
+  return decodeMachinePolicy(hostname, (file) => (file === "fleet.json" ? fleet : manifest)());
+}
+
+function decodeMachinePolicy(
+  hostname: string,
+  readText: (file: PolicyFile) => string,
+): MachinePolicy {
+  let reading: PolicyFile = "fleet.json";
+  const read = (file: PolicyFile): Record<string, unknown> => {
+    reading = file;
+    const value: unknown = JSON.parse(readText(file).replace(/^\uFEFF/, ""));
     if (!isRecord(value) || !isRecord(value.machines)) throw new SyntaxError();
     return value;
   };
@@ -311,41 +336,56 @@ export function landingCheckoutsRoot(
   );
 }
 
-/** Read-only lock probes also see landers launched outside the server, including over SSH. */
-export function countBusyLandingCheckouts(root: string): number {
-  const entries = (folder: string) => {
+const lockProbeSource = `
+const { statSync } = require("node:fs");
+const { DatabaseSync } = require("node:sqlite");
+const { parentPort, workerData } = require("node:worker_threads");
+let busy = 0;
+for (const lock of workerData) {
+  let db;
+  try {
+    db = new DatabaseSync(lock, { readOnly: true });
+    db.prepare("SELECT count(*) FROM sqlite_schema").get();
+  } catch (error) {
+    const code = error.errcode & 0xff;
+    if (code === 5) busy += 1;
+    else if (code !== 14 || statSync(lock, { throwIfNoEntry: false }) !== undefined) throw error;
+  } finally {
+    db?.close();
+  }
+}
+parentPort.postMessage(busy);
+`;
+
+/**
+ * Read-only lock probes also see landers launched outside the server, including over SSH. SQLite opens files only
+ * synchronously, so a worker does it: the server counts these on every capacity read.
+ */
+export async function countBusyLandingCheckouts(root: string): Promise<number> {
+  const entries = async (folder: string) => {
     try {
-      return NodeFS.readdirSync(folder, { withFileTypes: true });
+      return await NodeFS.promises.readdir(folder, { withFileTypes: true });
     } catch (error) {
       if (record(error).code === "ENOENT") return [];
       throw error;
     }
   };
-
-  let count = 0;
-  for (const clone of entries(root)) {
-    if (!clone.isDirectory() || !/^[0-9a-f]{16}$/.test(clone.name)) continue;
-    const folder = NodePath.join(root, clone.name);
-    for (const file of entries(folder)) {
-      if (!file.isFile() || !/^(?:\d+|extra-[0-9a-f-]{36})\.lock$/.test(file.name)) continue;
-      const lockPath = NodePath.join(folder, file.name);
-      let db: NodeSqlite.DatabaseSync | undefined;
-      try {
-        db = new NodeSqlite.DatabaseSync(lockPath, { readOnly: true });
-        db.prepare("SELECT count(*) FROM sqlite_schema").get();
-      } catch (error) {
-        const code = record(error).errcode;
-        if (typeof code === "number" && (code & 0xff) === 5) count += 1;
-        else if (
-          typeof code !== "number" ||
-          (code & 0xff) !== 14 ||
-          NodeFS.statSync(lockPath, { throwIfNoEntry: false }) !== undefined
-        )
-          throw error;
-      } finally {
-        db?.close();
-      }
-    }
-  }
-  return count;
+  const clones = (await entries(root)).filter(
+    (clone) => clone.isDirectory() && /^[0-9a-f]{16}$/.test(clone.name),
+  );
+  const locks = await Promise.all(
+    clones.map(async (clone) => {
+      const folder = NodePath.join(root, clone.name);
+      return (await entries(folder))
+        .filter((file) => file.isFile() && /^(?:\d+|extra-[0-9a-f-]{36})\.lock$/.test(file.name))
+        .map((file) => NodePath.join(folder, file.name));
+    }),
+  );
+  const workerData = locks.flat();
+  if (workerData.length === 0) return 0;
+  const worker = new NodeWorkerThreads.Worker(lockProbeSource, { eval: true, workerData });
+  return new Promise((resolve, reject) => {
+    worker.once("message", resolve);
+    worker.once("error", reject);
+  });
 }

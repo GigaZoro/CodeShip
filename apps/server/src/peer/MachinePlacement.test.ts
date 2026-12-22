@@ -1,3 +1,8 @@
+// @effect-diagnostics nodeBuiltinImport:off - holds a landing lock the way the landing script does.
+import * as NodeFS from "node:fs";
+import * as NodePath from "node:path";
+import * as NodeSqlite from "node:sqlite";
+
 import { assert, describe, it } from "@effect/vitest";
 import { countWaitForTurn } from "@t3tools/shared/landingMetrics";
 import { EnvironmentId, NodeId, ProjectId, ThreadId } from "@t3tools/contracts/baseSchemas";
@@ -19,6 +24,7 @@ import type { RuntimeMode } from "@t3tools/contracts/providerPolicy";
 import { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import type { HostResourcesSnapshot } from "@t3tools/contracts/resourceTelemetry";
 import * as HostProcess from "@t3tools/shared/HostProcess";
+import { landingCheckoutsRoot } from "@t3tools/shared/machineCheckPolicy";
 import * as Schema from "effect/Schema";
 import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
@@ -34,6 +40,7 @@ import {
   type ProjectionOpenCommandTask,
   ProjectionStoreThreadNotFoundError,
 } from "../orchestration-v2/ProjectionStore.ts";
+import { recordSyncDiskCalls } from "../testUtils/syncDiskCalls.ts";
 import * as MachinePlacement from "./MachinePlacement.ts";
 import { machineCheckTestHome, withIsolatedMachineChecks } from "./MachinePlacement.testkit.ts";
 import * as RepoWorktreeCapacity from "./RepoWorktreeCapacity.ts";
@@ -630,6 +637,45 @@ describe("MachinePlacement.readLocalCapacity", () => {
           },
         );
       }
+    }),
+  );
+
+  it.effect("counts the held landing checkouts without waiting for the disk", () =>
+    Effect.gen(function* () {
+      const { home, write } = yield* machineCheckTestHome;
+      yield* write("fleet.json", { machines: { Laptop: { os: "windows" } } });
+      const env = { XDG_CACHE_HOME: home, T3_LANDING_WARM_CHECKOUTS: "4" };
+      const clone = NodePath.join(
+        landingCheckoutsRoot(home, env, yield* HostProcess.Platform),
+        "0123456789abcdef",
+      );
+      NodeFS.mkdirSync(clone, { recursive: true });
+      yield* Effect.acquireRelease(
+        Effect.sync(() => {
+          new NodeSqlite.DatabaseSync(NodePath.join(clone, "1.lock")).close();
+          const held = new NodeSqlite.DatabaseSync(NodePath.join(clone, "0.lock"));
+          held.exec("BEGIN EXCLUSIVE");
+          return held;
+        }),
+        (held) => Effect.sync(() => held.close()),
+      );
+      const calls = yield* recordSyncDiskCalls(home);
+
+      const capacity = yield* MachinePlacement.readLocalCapacity({
+        hostResources: Option.none(),
+        memoryAdmission: { shortage: Effect.succeed(null) },
+        projections: Option.none(),
+        projects: { getWithRepositoryIdentity: () => Effect.die("unused") },
+      }).pipe(
+        Effect.provideService(HostProcess.HomeDirectory, home),
+        Effect.provideService(HostProcess.Hostname, "laptop"),
+        Effect.provideService(HostProcess.Environment, env),
+      );
+
+      assert.deepEqual(
+        { calls, busy: capacity.activeLandingCommands, slots: capacity.checkSlots },
+        { calls: [], busy: 1, slots: 4 },
+      );
     }),
   );
 

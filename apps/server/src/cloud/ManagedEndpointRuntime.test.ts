@@ -30,6 +30,7 @@ import * as ServerSecretStore from "../auth/ServerSecretStore.ts";
 import * as ServerConfig from "../config.ts";
 import * as ManagedEndpointRuntime from "./ManagedEndpointRuntime.ts";
 import * as ManagedPolicy from "../policy/ManagedPolicy.ts";
+import { recordSyncDiskCalls } from "../testUtils/syncDiskCalls.ts";
 import * as RelayClientLedger from "./RelayClientLedger.ts";
 
 const layerRelayClientAvailable = Layer.succeed(
@@ -851,6 +852,7 @@ describe("CloudManagedEndpointRuntime", () => {
           yield* fs.writeFileString(`${logPath}.2/blocked`, "blocks rotation");
           yield* fs.writeFileString(logPath, existingLog);
         }
+        const calls = yield* recordSyncDiskCalls(logPath);
         const warnings: unknown[] = [];
         const logger = Logger.make(({ message }) => {
           if (Array.isArray(message) && message[0] === "Relay client log unavailable") {
@@ -876,6 +878,7 @@ describe("CloudManagedEndpointRuntime", () => {
           );
         }).pipe(Effect.scoped, Effect.withLogger(logger));
 
+        expect(calls).toEqual([]);
         const log = yield* fs.readFileString(logPath);
         if (rotationBlocked) {
           expect(log.length).toBe(existingLog.length);
