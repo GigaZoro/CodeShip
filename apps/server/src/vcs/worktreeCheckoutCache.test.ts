@@ -418,6 +418,32 @@ describe.skipIf(skipCacheTests)("worktree checkout cache", () => {
       }).pipe(Effect.provide(layerTest), Effect.scoped),
   );
 
+  it.effect("sweeps the other dead sessions when one session's lock is unreadable", () =>
+    Effect.gen(function* () {
+      const fixture = yield* setup;
+      const sessionDir = (digit: string) =>
+        NodePath.join(
+          fixture.cacheDir,
+          `session-${digit.repeat(8)}-${digit.repeat(4)}-4${digit.repeat(3)}-8${digit.repeat(3)}-${digit.repeat(12)}`,
+        );
+      // One unreadable lock on each side, whichever way the folder lists.
+      for (const digit of ["0", "5", "f"]) {
+        NodeFS.mkdirSync(sessionDir(digit), { recursive: true });
+        NodeFS.writeFileSync(
+          `${sessionDir(digit)}.lock`,
+          digit === "5" ? "" : "not a database ".repeat(100),
+        );
+      }
+
+      yield* fixture.makeFreshCache();
+
+      assert.isFalse(NodeFS.existsSync(sessionDir("5")));
+      assert.isFalse(NodeFS.existsSync(`${sessionDir("5")}.lock`));
+      assert.isTrue(NodeFS.existsSync(sessionDir("0")));
+      assert.isTrue(NodeFS.existsSync(sessionDir("f")));
+    }).pipe(Effect.provide(layerTest), Effect.scoped),
+  );
+
   it.effect.each([
     {
       name: "a cached file changed",
