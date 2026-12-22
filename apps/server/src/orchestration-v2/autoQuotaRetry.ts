@@ -62,7 +62,7 @@ export const verifyInitializedAutoRoute = Effect.fn("AutoQuotaRouting.verifyInit
     readonly registered: ReadonlySet<AutoRouteDecision["selection"]["instanceId"]>;
     readonly registry: Pick<
       ProviderRegistry["Service"],
-      "observeAutoStartAccount" | "fundingForWorkspace" | "confirmAutoCredentialOwner"
+      "observeAutoStartAccount" | "observeAutoStartFunding" | "confirmAutoCredentialOwner"
     >;
     readonly accounts: Pick<AccountRouting["Service"], "quotaCandidateContext">;
   }) {
@@ -72,6 +72,12 @@ export const verifyInitializedAutoRoute = Effect.fn("AutoQuotaRouting.verifyInit
       return yield* new AutoQuotaFundingUnverified({
         message: "The initialized provider workspace is unknown.",
       });
+    // Offline, every account fails its checks, so it is a lost connection to retry, not a refusal.
+    const failOnline = Effect.fn("AutoQuotaRouting.failOnline")(function* <E>(error: E) {
+      const isOnline = yield* NetworkProbe;
+      if (!(yield* isOnline)) return yield* new AutoAccountCheckOfflineError({ instanceId });
+      return yield* Effect.fail(error);
+    });
     const observed = input.registry.observeAutoStartAccount
       ? yield* input.registry.observeAutoStartAccount(instanceId).pipe(
           Effect.catchTags({
@@ -80,14 +86,11 @@ export const verifyInitializedAutoRoute = Effect.fn("AutoQuotaRouting.verifyInit
         )
       : null;
     if (!observed || isAccountCheckUnanswered(observed)) {
-      // Offline, every account fails this check, so it is a lost connection to retry, not a refusal.
-      const isOnline = yield* NetworkProbe;
-      if (!(yield* isOnline)) return yield* new AutoAccountCheckOfflineError({ instanceId });
-      return yield* (
+      return yield* failOnline(
         observed ??
-        new AutoQuotaFundingUnverified({
-          message: "Auto could not verify the active provider account.",
-        })
+          new AutoQuotaFundingUnverified({
+            message: "Auto could not verify the active provider account.",
+          }),
       );
     }
     const context = yield* input.accounts.quotaCandidateContext({
@@ -154,9 +157,13 @@ export const verifyInitializedAutoRoute = Effect.fn("AutoQuotaRouting.verifyInit
     const funding = new Map(context.workspaceFundingByModel);
     if (current.auth.fundingScope === "workspace") {
       const actual =
-        input.registry.fundingForWorkspace === undefined
+        input.registry.observeAutoStartFunding === undefined
           ? "unknown"
-          : yield* input.registry.fundingForWorkspace({ provider: current, cwd, model });
+          : yield* input.registry.observeAutoStartFunding({ provider: current, cwd, model }).pipe(
+              Effect.catchTags({
+                AutoStartAccountUnanswered: (unanswered) => failOnline(unanswered),
+              }),
+            );
       funding.set(instanceId, new Map([[model, actual]]));
     }
     const recoveries = autoQuotaCapacities({
