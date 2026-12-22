@@ -538,9 +538,9 @@ describe("cachedTestTasks", () => {
         expect(task.command).toContain(" --passWithNoTests");
         expect(task.cache && task.cache.untrackedEnv).toEqual([
           "T3CODE_TEST_MAX_WORKERS",
-          "T3_TEST_WINDOWS_RECEIPT",
-          "T3_TEST_WINDOWS_OUTLIERS",
-          "T3_TEST_WINDOWS_JOB_START",
+          "T3_CI_WINDOWS_RECEIPT",
+          "T3_CI_WINDOWS_OUTLIERS",
+          "T3_CI_WINDOWS_JOB_START",
           "TMP",
           "TEMP",
           "TMPDIR",
@@ -549,6 +549,11 @@ describe("cachedTestTasks", () => {
           expect(task.cache && task.cache.env).not.toContain(name);
         }
         const trackedEnv = task.cache ? task.cache.env : [];
+        // Vite+ drops an excluded name from untrackedEnv too, so the test would never receive it.
+        const withheld = trackedEnv.filter((name) => name.startsWith("!")).map((n) => n.slice(1));
+        for (const name of (task.cache && task.cache.untrackedEnv) || []) {
+          expect(withheld.filter((pattern) => NodePath.matchesGlob(name, pattern))).toEqual([]);
+        }
         expect(trackedEnv).toContain("PSModulePath");
         const vpWildcardIndex = trackedEnv.indexOf("VP_*");
         expect(vpWildcardIndex).toBeGreaterThanOrEqual(0);
@@ -1052,6 +1057,8 @@ describe("cachedTestTasks", () => {
       runtimeEnv: NodeJS.ProcessEnv;
       write: (file: string, content: string) => Promise<void>;
       run: (files?: Array<string>, uncached?: Array<string>) => Promise<number | null>;
+      /** Runs the groups as check:changed does. */
+      runChanged: (files: Array<string>, env: NodeJS.ProcessEnv) => Promise<number | null>;
       cli: (...args: Array<string>) => Promise<NodeChildProcess.SpawnSyncReturns<string>>;
       packageTest: (
         cwd: string,
@@ -1069,8 +1076,9 @@ describe("cachedTestTasks", () => {
     const root = NodePath.resolve(import.meta.dirname, "../..");
     const write = (file: string, content: string) =>
       NodeFSP.writeFile(NodePath.join(directory, file), content);
+    // A fixture's own test groups must not write into the report files of the Windows job around them.
     const env = Object.fromEntries(
-      Object.entries(process.env).filter(([key]) => !key.toUpperCase().startsWith("GIT_")),
+      Object.entries(process.env).filter(([key]) => !/^(?:GIT|T3_CI)_/i.test(key)),
     );
     const runtimeEnv: NodeJS.ProcessEnv = {
       JS_RUNTIME_NAME: undefined,
@@ -1122,7 +1130,7 @@ describe("cachedTestTasks", () => {
       await write(".gitignore", "node_modules/\ncache/\nscripts/\n.github/\n");
       return subprocess(directory, [NodePath.join(scripts, "test-cached.ts"), ...args]);
     };
-    const run = (files = ["a.test.ts", "b.test.ts"], uncached: Array<string> = []) =>
+    const runTestCache = (requestEnv: NodeJS.ProcessEnv) =>
       new Promise<number | null>((resolve, reject) => {
         const child = NodeChildProcess.spawn(
           process.execPath,
@@ -1130,10 +1138,10 @@ describe("cachedTestTasks", () => {
           {
             cwd: directory,
             env: {
-              ...process.env,
+              ...env,
+              ...requestEnv,
               NODE_OPTIONS: "",
               VP_REMOTE_CACHE: "off",
-              T3_CACHED_TESTS: JSON.stringify({ files, groupSize: 1, uncached }),
               VITE_CACHE_PATH: NodePath.join(directory, "cache"),
               PATH: `${NodePath.join(root, "node_modules/.bin")}${NodePath.delimiter}${process.env.PATH}`,
             },
@@ -1143,6 +1151,17 @@ describe("cachedTestTasks", () => {
         child.once("error", reject);
         child.once("close", resolve);
       });
+    const run = (files = ["a.test.ts", "b.test.ts"], uncached: Array<string> = []) =>
+      runTestCache({ T3_CACHED_TESTS: JSON.stringify({ files, groupSize: 1, uncached }) });
+    const runChanged = async (files: Array<string>, changedEnv: NodeJS.ProcessEnv) => {
+      const request = NodePath.join(directory, "request.json");
+      await NodeFSP.writeFile(request, JSON.stringify({ files, groupSize: 1 }));
+      const cache = NodePath.join(directory, "cache");
+      return runTestCache({
+        ...changedTestRequestEnv(request, "runtime", 1, cache, "checkout-state", "head", "install"),
+        ...changedEnv,
+      });
+    };
     const readLastSummary = async () => {
       const cacheRoot = NodePath.join(directory, "cache");
       const entries = await NodeFSP.readdir(cacheRoot, { withFileTypes: true });
@@ -1218,6 +1237,7 @@ describe("cachedTestTasks", () => {
         runtimeEnv,
         write,
         run,
+        runChanged,
         cli,
         packageTest,
         runGroup,
@@ -1449,8 +1469,8 @@ describe("cachedTestTasks", () => {
 
   it("runs a cached group with Windows workflow diagnostics in a minimal checkout", () =>
     withTestPackage("vp test run", async ({ directory, runtimeEnv, write, runGroup }) => {
-      runtimeEnv.T3_TEST_WINDOWS_JOB_START = String(Date.UTC(2026, 11, 11, 17));
-      runtimeEnv.T3_TEST_WINDOWS_OUTLIERS = NodePath.join(directory, "outliers.jsonl");
+      runtimeEnv.T3_CI_WINDOWS_JOB_START = String(Date.UTC(2026, 11, 11, 17));
+      runtimeEnv.T3_CI_WINDOWS_OUTLIERS = NodePath.join(directory, "outliers.jsonl");
       await write("pkg/Selected.test.ts", recordExecution);
 
       const result = runGroup("pkg", "--allow-excluded", "./Selected.test.ts", "--");
@@ -1767,43 +1787,9 @@ describe("cachedTestTasks", () => {
     }));
 
   it("reuses cached check:changed test groups when transient VP_* runner env vars change", () =>
-    withFixture(async ({ directory, hits }) => {
-      const root = NodePath.resolve(import.meta.dirname, "../..");
-      const request = NodePath.join(directory, "request.json");
-      await NodeFSP.writeFile(request, JSON.stringify({ files: ["b.test.ts"], groupSize: 1 }));
-      const baseEnv = changedTestRequestEnv(
-        request,
-        "runtime",
-        1,
-        NodePath.join(directory, "cache"),
-        "checkout-state",
-        "head-sha",
-        "install-fp",
-      );
-      const runWithVpEnv = (vpEnv: Record<string, string | undefined>) =>
-        new Promise<number | null>((resolve, reject) => {
-          const child = NodeChildProcess.spawn(
-            process.execPath,
-            [NodePath.join(root, "node_modules/vite-plus/dist/bin.js"), "run", "test-cache"],
-            {
-              cwd: directory,
-              env: {
-                ...process.env,
-                ...baseEnv,
-                ...vpEnv,
-                NODE_OPTIONS: "",
-                VP_REMOTE_CACHE: "off",
-                PATH: `${NodePath.join(root, "node_modules/.bin")}${NodePath.delimiter}${process.env.PATH}`,
-              },
-              stdio: "ignore",
-            },
-          );
-          child.once("error", reject);
-          child.once("close", resolve);
-        });
-
+    withFixture(async ({ runChanged, hits }) => {
       expect(
-        await runWithVpEnv({
+        await runChanged(["b.test.ts"], {
           VP_RUN: undefined,
           VP_PATH_INJECTED_TOOLS: "node,npm,npx",
           VP_CLI_BIN: "/first/bin/vp",
@@ -1820,7 +1806,7 @@ describe("cachedTestTasks", () => {
       // Switching from direct node (VP_RUN unset) to vp run (VP_RUN="1") and changing other
       // excluded Vite+ runner metadata must still hit the cached test group.
       expect(
-        await runWithVpEnv({
+        await runChanged(["b.test.ts"], {
           VP_RUN: "1",
           VP_PATH_INJECTED_TOOLS: "node,pnpm,pnpx",
           VP_CLI_BIN: "/second/bin/vp",
@@ -1836,7 +1822,7 @@ describe("cachedTestTasks", () => {
 
       // Non-excluded VP_* variables remain part of the cache key and must miss when changed.
       expect(
-        await runWithVpEnv({
+        await runChanged(["b.test.ts"], {
           VP_RUN: "1",
           VP_PATH_INJECTED_TOOLS: "node,pnpm,pnpx",
           VP_CLI_BIN: "/second/bin/vp",
@@ -1849,6 +1835,34 @@ describe("cachedTestTasks", () => {
         }),
       ).toBe(0);
       expect(await hits()).toBe(0);
+    }));
+
+  it("gives check:changed's test groups the Windows job's report files outside the cache key", () =>
+    withFixture(async ({ directory, write, runChanged, hits }) => {
+      await write(
+        "slow.test.ts",
+        `import {test,expect} from "vite-plus/test"; import {setTimeout} from "node:timers/promises";
+        test("slow", async () => {
+          expect(process.env.T3_CI_WINDOWS_RECEIPT).toBeTruthy();
+          await setTimeout(1_100);
+        }, 4_000);`,
+      );
+      const job = (name: string, started: number) => ({
+        T3_CI_WINDOWS_JOB_START: String(started),
+        T3_CI_WINDOWS_OUTLIERS: NodePath.join(directory, "node_modules", `${name}.jsonl`),
+        T3_CI_WINDOWS_RECEIPT: NodePath.join(directory, "node_modules", `${name}.txt`),
+      });
+      const first = job("first", Date.UTC(2026, 11, 11, 17));
+
+      expect(await runChanged(["slow.test.ts"], first)).toBe(0);
+      expect(await hits()).toBe(0);
+      expect(
+        JSON.parse(await NodeFSP.readFile(first.T3_CI_WINDOWS_OUTLIERS, "utf8")),
+      ).toMatchObject({ file: "slow.test.ts", name: "slow", failed: false, timeoutMs: 4_000 });
+
+      const second = job("second", Date.UTC(2026, 11, 12, 17));
+      expect(await runChanged(["slow.test.ts"], second)).toBe(0);
+      expect(await hits()).toBe(1);
     }));
 
   it("never caches failures", () =>

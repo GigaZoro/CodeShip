@@ -3802,10 +3802,11 @@ const fixtureConfig = {
   "user.name": "Fixture",
   "user.email": "fixture@example.invalid",
 };
-// The run under test reads none of the settings of the check:changed run or landing turn running
-// these tests, such as a landing's test step limit, so its steps run the same for whoever runs
-// them. Windows reads environment names in any case, so they are left out whatever their case.
-const CALLER_SETTINGS = /^(?:CHECK_CHANGED_|T3_LANDING_TURN)/iu;
+// The run under test reads none of the settings of the check:changed run, landing turn or Windows
+// job running these tests, such as a landing's test step limit, so its steps run the same for
+// whoever runs them and never write into that job's reports. Windows reads environment names in any
+// case, so they are left out whatever their case.
+const CALLER_SETTINGS = /^(?:CHECK_CHANGED_|T3_CI_|T3_LANDING_TURN)/iu;
 const withoutCallerSettings = (from: Readonly<Record<string, string>>) =>
   Object.fromEntries(Object.entries(from).filter(([name]) => !CALLER_SETTINGS.test(name)));
 

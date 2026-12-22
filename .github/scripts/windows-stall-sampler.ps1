@@ -45,7 +45,7 @@ if ($Mode -eq 'Start') {
     } catch {
         Write-Output '::notice::Windows diagnostics could not read the GitHub job start. Job minutes are approximate.'
     }
-    "T3_TEST_WINDOWS_JOB_START=$started" >> $env:GITHUB_ENV
+    "T3_CI_WINDOWS_JOB_START=$started" >> $env:GITHUB_ENV
     "T3_WINDOWS_DIAGNOSTICS_CLOCK=$source" >> $env:GITHUB_ENV
     return
 }
@@ -149,11 +149,11 @@ try {
 } catch {
     Write-Output 'Defender status unavailable'
 }
-if (!$env:T3_TEST_WINDOWS_JOB_START) {
+if (!$env:T3_CI_WINDOWS_JOB_START) {
     Write-Output 'Scheduled task window unavailable'
     return
 }
-$jobStart = [DateTimeOffset]::FromUnixTimeMilliseconds([long]$env:T3_TEST_WINDOWS_JOB_START)
+$jobStart = [DateTimeOffset]::FromUnixTimeMilliseconds([long]$env:T3_CI_WINDOWS_JOB_START)
 $jobEnd = [DateTimeOffset]::UtcNow
 try {
     # LastRunTime survives when the Task Scheduler Operational log is off on the runner.

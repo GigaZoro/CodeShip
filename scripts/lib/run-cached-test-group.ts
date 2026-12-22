@@ -558,8 +558,8 @@ async function runCachedTestGroup(args: string[]) {
   const active = new Map<string, string>();
   const finished = new Set<string>();
   const slowTests = new Map<string, SlowPassingTest>();
-  const outliersPath = allowExcluded ? process.env.T3_TEST_WINDOWS_OUTLIERS : undefined;
-  const jobStarted = Number(process.env.T3_TEST_WINDOWS_JOB_START);
+  const outliersPath = allowExcluded ? process.env.T3_CI_WINDOWS_OUTLIERS : undefined;
+  const jobStarted = Number(process.env.T3_CI_WINDOWS_JOB_START);
   let outlierWriteFailed = false;
   let ambiguousModule: string | undefined;
   let completed = false;
@@ -660,7 +660,7 @@ async function runCachedTestGroup(args: string[]) {
       if (
         // oxlint-disable-next-line t3code/no-global-process-runtime -- The standalone Vitest reporter runs outside the Effect runtime.
         NodeOS.platform() === "win32" &&
-        process.env.T3_TEST_WINDOWS_RECEIPT &&
+        process.env.T3_CI_WINDOWS_RECEIPT &&
         !process.env.T3_TEST_WORKER_RETRY &&
         ambiguousModule === undefined &&
         !_modules.some(
@@ -733,7 +733,7 @@ async function runCachedTestGroup(args: string[]) {
       );
       if (retry.status === 0) {
         NodeFS.appendFileSync(
-          process.env.T3_TEST_WINDOWS_RECEIPT!,
+          process.env.T3_CI_WINDOWS_RECEIPT!,
           JSON.stringify({
             name: relativeTestPath(checkout, NodePath.resolve(retryFile)),
             owner: "AB#9533",

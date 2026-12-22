@@ -274,9 +274,6 @@ const testEnv = [
   "!VITE_CACHE_PATH",
   "VITEST*",
   "T3_TEST_*",
-  "!T3_TEST_WINDOWS_RECEIPT",
-  "!T3_TEST_WINDOWS_OUTLIERS",
-  "!T3_TEST_WINDOWS_JOB_START",
 ];
 
 export function changedTestRuntime(
@@ -959,14 +956,15 @@ export function cachedTestTasks(
                   : []),
               ],
               output: [],
-              // Worker count (scripts/lib/test-workers.ts) and the step's isolated temp directory
-              // reach tests without entering the cache key.
+              // Worker count (scripts/lib/test-workers.ts), the Windows job's report files and the
+              // step's isolated temp directory reach tests without entering the cache key. Vite+
+              // withholds a name that `env` excludes with "!", even when it is listed here.
               untrackedEnv: changed
                 ? [
                     testWorkersEnv,
-                    "T3_TEST_WINDOWS_RECEIPT",
-                    "T3_TEST_WINDOWS_OUTLIERS",
-                    "T3_TEST_WINDOWS_JOB_START",
+                    "T3_CI_WINDOWS_RECEIPT",
+                    "T3_CI_WINDOWS_OUTLIERS",
+                    "T3_CI_WINDOWS_JOB_START",
                     "TMP",
                     "TEMP",
                     "TMPDIR",

@@ -74,7 +74,7 @@ const cursorTestHome = (prefix: string) =>
   Effect.gen(function* () {
     const fs = yield* FileSystem.FileSystem;
     const receipt = Option.getOrUndefined(
-      yield* Config.option(Config.String("T3_TEST_WINDOWS_RECEIPT")),
+      yield* Config.option(Config.String("T3_CI_WINDOWS_RECEIPT")),
     );
     if ((yield* HostProcess.Platform) !== "win32" || !receipt)
       return yield* fs.makeTempDirectoryScoped({ prefix });
