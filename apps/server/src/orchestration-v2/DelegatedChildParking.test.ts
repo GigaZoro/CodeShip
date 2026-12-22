@@ -337,7 +337,7 @@ const baseTestLayer = GitVcsDriver.layer.pipe(
 );
 
 it.effect(
-  "parks a delegated child idle 13h with unmerged commits, reports its ref in task_status, and reattaches on resume",
+  "parks a delegated child idle 13h once a remote holds its unmerged commits, reports its ref in task_status, and reattaches on resume",
   () =>
     Effect.scoped(
       Effect.gen(function* () {
@@ -502,11 +502,36 @@ it.effect(
             ),
           );
 
-          // Advance 13 hours and run ThreadSettlementService with real ParkedWork.
+          // Advance 13 hours and run ThreadSettlementService with real ParkedWork. The commit exists
+          // only here, and its parent learns of a park only by asking, so the child stays in view.
           yield* TestClock.setTime(Date.parse(NOW_ISO));
           yield* settlement.start();
           yield* Deferred.succeed(activation, undefined);
           yield* settlement.drain;
+          assert.isNull((yield* projections.getThread(childId)).settledOverride);
+          assert.deepEqual(
+            (yield* settlement.recentDecisions)
+              .filter((decision) => decision.threadId === childId)
+              .map((decision) => decision.reason),
+            ["park-held-local-only"],
+          );
+
+          // Someone pushes the branch; the hourly look finds it and parks the child.
+          const remote = yield* fileSystem.makeTempDirectoryScoped({
+            prefix: "t3-delegate-park-remote-",
+          });
+          yield* git(remote, ["init", "--bare"]);
+          yield* git(repoRoot, ["remote", "add", "origin", remote]);
+          yield* git(childWorktree, ["push", "origin", "feat/child-work"]);
+          yield* TestClock.adjust("1 hour");
+          // The sweep this wakes may still read the minute it slept until, so later ones follow.
+          yield* settlement.drain.pipe(
+            Effect.andThen(projections.getThread(childId)),
+            Effect.tap((child) =>
+              child.settledOverride === null ? TestClock.adjust("1 minute") : Effect.void,
+            ),
+            Effect.repeat({ while: (child) => child.settledOverride === null, times: 10 }),
+          );
 
           const parkedChild = yield* projections.getThread(childId);
           assert.equal(parkedChild.settledOverride, "settled");
@@ -568,7 +593,7 @@ it.effect(
 
           // Parent wakes for a new turn, reads task_status, and resumes the parked child via t3_thread_send.
           const parentWakeRunId = RunId.make("run:e2e-park:parent:2");
-          const wakeAt = DateTime.makeUnsafe(NOW_ISO);
+          const wakeAt = yield* DateTime.now;
           yield* eventSink.write({
             events: [
               {
