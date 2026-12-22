@@ -3879,6 +3879,7 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
               startedAt,
               completedAt,
             };
+            const cwd = normalizeCommandCwd(tracked.cwd);
             const turnItem: OrchestrationV2TurnItem = {
               id: turnItemId,
               threadId: context.projectionThreadId,
@@ -3896,9 +3897,7 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
               updatedAt: completedAt,
               type: "command_execution",
               input: tracked.command,
-              ...(normalizeCommandCwd(tracked.cwd) === undefined
-                ? {}
-                : { cwd: normalizeCommandCwd(tracked.cwd)! }),
+              ...(cwd === undefined ? {} : { cwd }),
               ...(tracked.aggregatedOutput === undefined
                 ? {}
                 : { output: tracked.aggregatedOutput }),
@@ -5242,6 +5241,7 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
             startedAt,
             completedAt,
           };
+          const cwd = normalizeCommandCwd(item.cwd);
           const turnItem: OrchestrationV2TurnItem = {
             id: turnItemId,
             threadId: context.projectionThreadId,
@@ -5260,9 +5260,7 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
             providerStepId: providerStepIdFor(context, item.id, status.completed),
             type: "command_execution",
             input: item.command,
-            ...(normalizeCommandCwd(item.cwd) === undefined
-              ? {}
-              : { cwd: normalizeCommandCwd(item.cwd)! }),
+            ...(cwd === undefined ? {} : { cwd }),
             ...(context.subagent === null && continuationRequests !== undefined
               ? { completionWake: "always" as const }
               : {}),
@@ -6703,12 +6701,11 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
 
             if (payload.item.type === "commandExecution") {
               if (!codexItemStatus(payload.item.status).completed) {
+                const cwd = normalizeCommandCwd(payload.item.cwd);
                 yield* trackRunningCommandItem(payload.turnId, {
                   id: payload.item.id,
                   command: payload.item.command,
-                  ...(normalizeCommandCwd(payload.item.cwd) === undefined
-                    ? {}
-                    : { cwd: normalizeCommandCwd(payload.item.cwd)! }),
+                  ...(cwd === undefined ? {} : { cwd }),
                   ...(payload.item.aggregatedOutput === null ||
                   payload.item.aggregatedOutput === undefined
                     ? {}
@@ -9867,12 +9864,11 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
                     text: item.markdown,
                   });
                 } else if (item.type === "command_execution") {
+                  const cwd = normalizeCommandCwd(item.cwd);
                   yield* trackRunningCommandItem(nativeTurnId, {
                     id: nativeItemId,
                     command: item.input,
-                    ...(normalizeCommandCwd(item.cwd) === undefined
-                      ? {}
-                      : { cwd: normalizeCommandCwd(item.cwd)! }),
+                    ...(cwd === undefined ? {} : { cwd }),
                     ...(item.output === undefined ? {} : { aggregatedOutput: item.output }),
                   });
                 }

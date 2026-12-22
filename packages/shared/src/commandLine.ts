@@ -94,7 +94,8 @@ const SHELL_BINARY_PREFIX_LOOSE_RE =
 const PREFIX_COMMAND_HEAD_STRICT_RE =
   /^(?:[^\s"';&|<>()$`*?[\]{}]+[\\/])?([A-Za-z_][\w.-]*)(?=[ \t])/u;
 const PREFIX_COMMAND_HEAD_LOOSE_RE = /^(?:[^\s"';&|<>()`*?[\]]+[\\/])?([A-Za-z_][\w.-]*)(?=[ \t])/u;
-const GROUP_OR_KEYWORD_PREFIX_RE = /^(?:[({][ \t]*|(?:do|then|else|if|elif|!|nohup)[ \t]+)/u;
+const GROUP_OR_KEYWORD_PREFIX_RE =
+  /^(?:[({][ \t]*|(?:do|then|else|if|elif|while|until|!|nohup)[ \t]+)/u;
 const ENV_ASSIGNMENT_NAME_RE = /^[A-Za-z_]\w*=/u;
 const LONG_SHELL_FLAG_RE = /^--(?:login|norc|noprofile|posix|restricted)(?=[ \t])/u;
 const SHORT_SHELL_FLAG_RE = /^-([a-zA-Z]+)(?=[ \t])/u;
@@ -104,7 +105,109 @@ function trimLeadingHorizontalSpace(input: string): string {
   return input.replace(/^[ \t]+/u, "");
 }
 
-function scanBalancedBacktick(input: string, start: number): number | undefined {
+export interface ShellHeredocOpener {
+  readonly delimiter: string;
+  readonly stripTabs: boolean;
+  readonly length: number;
+}
+
+/** Parses a POSIX heredoc opener (`<<EOF`, `<<'EOF'`, `<<"EOF"`, `<<\EOF`, `<<-'EOF'`). */
+export function parseShellHeredocOpener(script: string, index: number): ShellHeredocOpener | null {
+  if (script[index] !== "<" || script[index + 1] !== "<" || script[index + 2] === "<") {
+    return null;
+  }
+  let cursor = index + 2;
+  const stripTabs = script[cursor] === "-";
+  if (stripTabs) cursor += 1;
+  while (cursor < script.length && (script[cursor] === " " || script[cursor] === "\t")) {
+    cursor += 1;
+  }
+  let delimiter = "";
+  let quote: "'" | '"' | null = null;
+  while (cursor < script.length) {
+    const ch = script[cursor]!;
+    if (quote === "'") {
+      if (ch === "\n" || ch === "\r") return null;
+      if (ch === "'") quote = null;
+      else delimiter += ch;
+      cursor += 1;
+      continue;
+    }
+    if (quote === '"') {
+      if (ch === "\n" || ch === "\r") return null;
+      if (ch === "\\") {
+        const next = script[cursor + 1];
+        if (next === undefined || next === "\n" || next === "\r") return null;
+        delimiter += next;
+        cursor += 2;
+        continue;
+      }
+      if (ch === '"') quote = null;
+      else delimiter += ch;
+      cursor += 1;
+      continue;
+    }
+    if (ch === "'" || ch === '"') {
+      quote = ch;
+      cursor += 1;
+      continue;
+    }
+    if (ch === "\\") {
+      const next = script[cursor + 1];
+      if (next === undefined || next === "\n" || next === "\r") return null;
+      delimiter += next;
+      cursor += 2;
+      continue;
+    }
+    if (/[\s;&|<>()#]/u.test(ch)) break;
+    delimiter += ch;
+    cursor += 1;
+  }
+  if (quote !== null || delimiter.length === 0) return null;
+  return { delimiter, stripTabs, length: cursor - index };
+}
+
+/**
+ * Consumes heredoc body lines starting right after the opener line's newline, returning the index
+ * immediately after the final terminator line (or `script.length` if unterminated).
+ */
+export function consumeShellHeredocBodies(
+  script: string,
+  afterNewlineIndex: number,
+  heredocs: ReadonlyArray<Pick<ShellHeredocOpener, "delimiter" | "stripTabs">>,
+): number {
+  let index = afterNewlineIndex;
+  for (const heredoc of heredocs) {
+    while (index < script.length) {
+      const lineEnd = script.indexOf("\n", index);
+      const nextIndex = lineEnd === -1 ? script.length : lineEnd + 1;
+      const rawLine = script.slice(index, nextIndex);
+      index = nextIndex;
+      const trimmed = rawLine.replace(/\r?\n$/u, "");
+      const candidate = heredoc.stripTabs ? trimmed.replace(/^\t+/u, "") : trimmed;
+      if (candidate === heredoc.delimiter) break;
+    }
+  }
+  return index;
+}
+
+/** Scans an ANSI-C quoted word (`$'...'`) starting at `$`, returning its closing `'` index. */
+export function scanAnsiCQuotedEnd(script: string, start: number): number | undefined {
+  if (script[start] !== "$" || script[start + 1] !== "'") return undefined;
+  for (let index = start + 2; index < script.length; index += 1) {
+    const ch = script[index]!;
+    if (ch === "\\") {
+      if (index + 1 >= script.length) return undefined;
+      index += 1;
+      continue;
+    }
+    if (ch === "'") return index;
+  }
+  return undefined;
+}
+
+/** Scans a backtick substitution starting at `` ` ``, returning its closing `` ` `` index. */
+export function scanShellBacktickEnd(input: string, start: number): number | undefined {
   for (let index = start + 1; index < input.length; index += 1) {
     const ch = input[index]!;
     if (ch === "\\") {
@@ -117,18 +220,43 @@ function scanBalancedBacktick(input: string, start: number): number | undefined 
   return undefined;
 }
 
-function scanBalancedDelimited(
+/**
+ * Scans a balanced POSIX shell group (`$(...)`, `${...}`, `<(...)`, `>(...)`) starting at the
+ * first character after its opening delimiter, honoring quotes, ANSI-C `$'...'`, escapes, line
+ * continuations, nested substitutions, and (for `(...)`) comments and heredocs. Returns the closing
+ * delimiter index, or `undefined` when unclosed or nested too deeply.
+ */
+export function scanBalancedShellGroup(
   input: string,
-  start: number,
+  bodyStart: number,
   open: "(" | "{",
   close: ")" | "}",
-  depth: number,
+  depth = 0,
 ): number | undefined {
   if (depth > MAX_SUBST_SCAN_DEPTH) return undefined;
   let nesting = 1;
   let quote: '"' | "'" | null = null;
-  for (let index = start + 2; index < input.length; index += 1) {
+  let atWordBoundary = true;
+  const pendingHeredocs: Array<Pick<ShellHeredocOpener, "delimiter" | "stripTabs">> = [];
+  for (let index = bodyStart; index < input.length; index += 1) {
     const ch = input[index]!;
+    if (quote !== "'" && ch === "\\") {
+      if (input[index + 1] === "\n") {
+        index += 1;
+        continue;
+      }
+      if (input[index + 1] === "\r" && input[index + 2] === "\n") {
+        index += 2;
+        continue;
+      }
+    }
+    if (open === "(" && quote === null && ch === "\n" && pendingHeredocs.length > 0) {
+      const nextIndex = consumeShellHeredocBodies(input, index + 1, pendingHeredocs);
+      pendingHeredocs.length = 0;
+      index = nextIndex - 1;
+      atWordBoundary = true;
+      continue;
+    }
     if (quote === "'") {
       if (ch === "'") quote = null;
       continue;
@@ -144,60 +272,98 @@ function scanBalancedDelimited(
         continue;
       }
       if (ch === "$" && input[index + 1] === "(") {
-        const end = scanBalancedDelimited(input, index, "(", ")", depth + 1);
+        const end = scanBalancedShellGroup(input, index + 2, "(", ")", depth + 1);
         if (end === undefined) return undefined;
         index = end;
         continue;
       }
       if (ch === "$" && input[index + 1] === "{") {
-        const end = scanBalancedDelimited(input, index, "{", "}", depth + 1);
+        const end = scanBalancedShellGroup(input, index + 2, "{", "}", depth + 1);
         if (end === undefined) return undefined;
         index = end;
         continue;
       }
       if (ch === "`") {
-        const end = scanBalancedBacktick(input, index);
+        const end = scanShellBacktickEnd(input, index);
         if (end === undefined) return undefined;
         index = end;
         continue;
       }
       continue;
     }
+    if (open === "(" && ch === "#" && atWordBoundary) {
+      const lineEnd = input.indexOf("\n", index);
+      if (lineEnd === -1) return undefined;
+      index = lineEnd - 1;
+      continue;
+    }
+    if (ch === "$" && input[index + 1] === "'") {
+      const end = scanAnsiCQuotedEnd(input, index);
+      if (end === undefined) return undefined;
+      index = end;
+      atWordBoundary = false;
+      continue;
+    }
     if (ch === "'" || ch === '"') {
       quote = ch;
+      atWordBoundary = false;
       continue;
     }
     if (ch === "\\") {
       if (index + 1 >= input.length) return undefined;
       index += 1;
+      atWordBoundary = false;
+      continue;
+    }
+    if (open === "(" && ch === "<" && input[index + 1] === "<" && input[index + 2] !== "<") {
+      const opener = parseShellHeredocOpener(input, index);
+      if (opener !== null) {
+        pendingHeredocs.push({ delimiter: opener.delimiter, stripTabs: opener.stripTabs });
+        index += opener.length - 1;
+        atWordBoundary = false;
+        continue;
+      }
+    }
+    if (open === "(" && (ch === "<" || ch === ">") && input[index + 1] === "(") {
+      const end = scanBalancedShellGroup(input, index + 2, "(", ")", depth + 1);
+      if (end === undefined) return undefined;
+      index = end;
+      atWordBoundary = false;
       continue;
     }
     if (ch === "$" && input[index + 1] === "(") {
-      const end = scanBalancedDelimited(input, index, "(", ")", depth + 1);
+      const end = scanBalancedShellGroup(input, index + 2, "(", ")", depth + 1);
       if (end === undefined) return undefined;
       index = end;
+      atWordBoundary = false;
       continue;
     }
     if (ch === "$" && input[index + 1] === "{") {
-      const end = scanBalancedDelimited(input, index, "{", "}", depth + 1);
+      const end = scanBalancedShellGroup(input, index + 2, "{", "}", depth + 1);
       if (end === undefined) return undefined;
       index = end;
+      atWordBoundary = false;
       continue;
     }
     if (ch === "`") {
-      const end = scanBalancedBacktick(input, index);
+      const end = scanShellBacktickEnd(input, index);
       if (end === undefined) return undefined;
       index = end;
+      atWordBoundary = false;
       continue;
     }
     if (ch === open) {
       nesting += 1;
+      atWordBoundary = true;
       continue;
     }
     if (ch === close) {
       nesting -= 1;
       if (nesting === 0) return index;
+      atWordBoundary = true;
+      continue;
     }
+    atWordBoundary = /[\s;&|<>()]/u.test(ch);
   }
   return undefined;
 }
@@ -216,7 +382,36 @@ function consumeShellWord(input: string, allowUnquotedExpansions: boolean): stri
         index += 1;
         continue;
       }
+      if (allowUnquotedExpansions) {
+        if (ch === "$" && input[index + 1] === "(") {
+          const end = scanBalancedShellGroup(input, index + 2, "(", ")", 0);
+          if (end !== undefined) {
+            index = end;
+            continue;
+          }
+        }
+        if (ch === "$" && input[index + 1] === "{") {
+          const end = scanBalancedShellGroup(input, index + 2, "{", "}", 0);
+          if (end !== undefined) {
+            index = end;
+            continue;
+          }
+        }
+        if (ch === "`") {
+          const end = scanShellBacktickEnd(input, index);
+          if (end !== undefined) {
+            index = end;
+            continue;
+          }
+        }
+      }
       if (ch === '"') quote = null;
+      continue;
+    }
+    if (allowUnquotedExpansions && ch === "$" && input[index + 1] === "'") {
+      const end = scanAnsiCQuotedEnd(input, index);
+      if (end === undefined) return undefined;
+      index = end;
       continue;
     }
     if (ch === "'" || ch === '"') {
@@ -229,19 +424,19 @@ function consumeShellWord(input: string, allowUnquotedExpansions: boolean): stri
     }
     if (allowUnquotedExpansions) {
       if (ch === "$" && input[index + 1] === "(") {
-        const end = scanBalancedDelimited(input, index, "(", ")", 0);
+        const end = scanBalancedShellGroup(input, index + 2, "(", ")", 0);
         if (end === undefined) return undefined;
         index = end;
         continue;
       }
       if (ch === "$" && input[index + 1] === "{") {
-        const end = scanBalancedDelimited(input, index, "{", "}", 0);
+        const end = scanBalancedShellGroup(input, index + 2, "{", "}", 0);
         if (end === undefined) return undefined;
         index = end;
         continue;
       }
       if (ch === "`") {
-        const end = scanBalancedBacktick(input, index);
+        const end = scanShellBacktickEnd(input, index);
         if (end === undefined) return undefined;
         index = end;
         continue;
@@ -534,6 +729,32 @@ export function parseShellWrapperScript(
       if (!allowOuterSubst && (char === "`" || (char === "$" && rest[index + 1] === "("))) {
         return undefined;
       }
+      if (allowOuterSubst) {
+        if (char === "$" && rest[index + 1] === "(") {
+          const end = scanBalancedShellGroup(rest, index + 2, "(", ")", 0);
+          if (end !== undefined) {
+            out += rest.slice(index, end + 1);
+            index = end;
+            continue;
+          }
+        }
+        if (char === "$" && rest[index + 1] === "{") {
+          const end = scanBalancedShellGroup(rest, index + 2, "{", "}", 0);
+          if (end !== undefined) {
+            out += rest.slice(index, end + 1);
+            index = end;
+            continue;
+          }
+        }
+        if (char === "`") {
+          const end = scanShellBacktickEnd(rest, index);
+          if (end !== undefined) {
+            out += rest.slice(index, end + 1);
+            index = end;
+            continue;
+          }
+        }
+      }
       if (char === "\\") {
         const next = rest[index + 1];
         if (next === undefined) return undefined;
@@ -552,6 +773,15 @@ export function parseShellWrapperScript(
       }
       out += char;
       continue;
+    }
+    if (allowUnquotedExpansions && char === "$" && rest[index + 1] === "'") {
+      const end = scanAnsiCQuotedEnd(rest, index);
+      if (end !== undefined) {
+        out += rest.slice(index + 2, end).replace(/\\(['\\])/gu, "$1");
+        consumedWord = true;
+        index = end;
+        continue;
+      }
     }
     if (char === "'" || char === '"') {
       quote = char;
@@ -574,28 +804,31 @@ export function parseShellWrapperScript(
     }
     if (allowUnquotedExpansions) {
       if (char === "$" && rest[index + 1] === "(") {
-        const end = scanBalancedDelimited(rest, index, "(", ")", 0);
-        if (end === undefined) return undefined;
-        out += rest.slice(index, end + 1);
-        consumedWord = true;
-        index = end;
-        continue;
+        const end = scanBalancedShellGroup(rest, index + 2, "(", ")", 0);
+        if (end !== undefined) {
+          out += rest.slice(index, end + 1);
+          consumedWord = true;
+          index = end;
+          continue;
+        }
       }
       if (char === "$" && rest[index + 1] === "{") {
-        const end = scanBalancedDelimited(rest, index, "{", "}", 0);
-        if (end === undefined) return undefined;
-        out += rest.slice(index, end + 1);
-        consumedWord = true;
-        index = end;
-        continue;
+        const end = scanBalancedShellGroup(rest, index + 2, "{", "}", 0);
+        if (end !== undefined) {
+          out += rest.slice(index, end + 1);
+          consumedWord = true;
+          index = end;
+          continue;
+        }
       }
       if (char === "`") {
-        const end = scanBalancedBacktick(rest, index);
-        if (end === undefined) return undefined;
-        out += rest.slice(index, end + 1);
-        consumedWord = true;
-        index = end;
-        continue;
+        const end = scanShellBacktickEnd(rest, index);
+        if (end !== undefined) {
+          out += rest.slice(index, end + 1);
+          consumedWord = true;
+          index = end;
+          continue;
+        }
       }
     }
     if (/[\s;&|<>()]/u.test(char)) {

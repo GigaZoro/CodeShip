@@ -12803,55 +12803,63 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
             END AS output
           FROM (
             SELECT
-              ordinal,
-              turn_item_id,
               is_invalid,
-              CASE WHEN is_invalid = 0 THEN input ELSE '' END AS input,
-              CASE
-                WHEN is_invalid = 0 THEN COALESCE(json_extract(payload_json, '$.output'), '')
-                ELSE ''
-              END AS output
+              input,
+              output,
+              ROW_NUMBER() OVER (
+                PARTITION BY is_invalid
+                ORDER BY ordinal DESC, turn_item_id DESC
+              ) AS rn
             FROM (
               SELECT
                 ordinal,
                 turn_item_id,
-                payload_json,
+                is_invalid,
+                CASE WHEN is_invalid = 0 THEN input ELSE '' END AS input,
                 CASE
-                  WHEN json_valid(payload_json) THEN json_extract(payload_json, '$.input')
-                END AS input,
-                CASE
-                  WHEN NOT json_valid(payload_json)
-                    OR COALESCE(json_type(payload_json, '$.input'), '') != 'text'
-                    OR length(
-                      trim(
-                        json_extract(payload_json, '$.input'),
-                        ' ' || char(9) || char(10) || char(13)
+                  WHEN is_invalid = 0 THEN COALESCE(json_extract(payload_json, '$.output'), '')
+                  ELSE ''
+                END AS output
+              FROM (
+                SELECT
+                  ordinal,
+                  turn_item_id,
+                  payload_json,
+                  CASE
+                    WHEN json_valid(payload_json) THEN json_extract(payload_json, '$.input')
+                  END AS input,
+                  CASE
+                    -- Schema-valid empty input (emitted by ACP/Pi/Muse when no command is sent)
+                    -- is not malformed for git-write settlement checks; getThreadScratchActivity
+                    -- still treats blank inputs as unknown/capped for no-receipt scratch settle.
+                    WHEN NOT json_valid(payload_json)
+                      OR COALESCE(json_type(payload_json, '$.input'), '') != 'text'
+                      OR (
+                        json_type(payload_json, '$.output') IS NOT NULL
+                        AND json_type(payload_json, '$.output') NOT IN ('text', 'null')
                       )
-                    ) = 0
-                    OR (
-                      json_type(payload_json, '$.output') IS NOT NULL
-                      AND json_type(payload_json, '$.output') NOT IN ('text', 'null')
-                    )
-                  THEN 1
-                  ELSE 0
-                END AS is_invalid
-              FROM orchestration_v2_projection_turn_items
-              WHERE thread_id = ${threadId}
-                AND type = 'command_execution'
-            )
-            WHERE is_invalid = 1
-              OR (
-                input LIKE '%git%'
-                AND (
-                  input LIKE '%commit%'
-                  OR input LIKE '%push%'
-                  OR input LIKE '%cherry-pick%'
-                  OR input LIKE '%revert%'
-                )
+                    THEN 1
+                    ELSE 0
+                  END AS is_invalid
+                FROM orchestration_v2_projection_turn_items
+                WHERE thread_id = ${threadId}
+                  AND type = 'command_execution'
               )
-            ORDER BY is_invalid DESC, ordinal DESC, turn_item_id DESC
-            LIMIT ${GIT_WRITE_COMMANDS_LIMIT + 2}
+              WHERE is_invalid = 1
+                OR (
+                  input LIKE '%git%'
+                  AND (
+                    input LIKE '%commit%'
+                    OR input LIKE '%push%'
+                    OR input LIKE '%cherry-pick%'
+                    OR input LIKE '%revert%'
+                  )
+                )
+            )
           )
+          WHERE (is_invalid = 1 AND rn = 1)
+            OR (is_invalid = 0 AND rn <= ${GIT_WRITE_COMMANDS_LIMIT + 1})
+          ORDER BY is_invalid DESC, rn ASC
         `,
         commandTasks: sql<{ readonly isInvalid: number; readonly cwd: string | null }>`
           SELECT DISTINCT is_invalid AS isInvalid, cwd

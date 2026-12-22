@@ -5,6 +5,7 @@ import {
   joinCommandLine,
   normalizeCommandCwd,
   parseShellWrapperScript,
+  scanBalancedShellGroup,
   splitCommandLine,
   splitQuotedCommandLine,
   stripLeadingShellCommandPrefixes,
@@ -158,7 +159,30 @@ describe("commandLine", () => {
     expect(
       stripLeadingShellCommandPrefixes("timeout -k5 60 /usr/bin/env FOO=1 git -C . push"),
     ).toBe("git -C . push");
+    expect(stripLeadingShellCommandPrefixes("until git push")).toBe("git push");
+    expect(stripLeadingShellCommandPrefixes("while ! git push")).toBe("git push");
     expect(stripLeadingShellCommandPrefixes("command -v git push")).toBe("command -v git push");
+
+    // Nested double quotes inside $(...) within a double-quoted wrapper script (Round 2 Major 4).
+    expect(
+      parseShellWrapperScript('bash -lc "git commit -m \\"$(date "+%Y %m")\\" && git push"', {
+        allowOuterCommandSubstitution: true,
+        allowUnquotedExpansions: true,
+      }),
+    ).toEqual({
+      script: 'git commit -m "$(date "+%Y %m")" && git push',
+      trailing: "",
+    });
+
+    // Shared balanced-group scanner handles heredocs, comments, $'...', ${#VAR}, and returns undefined when unclosed.
+    const heredocSubst = "$(cat <<'EOF'\nfix: don't crash (`[{( \nEOF\n) && git push";
+    expect(scanBalancedShellGroup(heredocSubst, 2, "(", ")")).toBe(heredocSubst.indexOf(") &&"));
+    const commentSubst = "$( # don't break\necho hi ) && git push";
+    expect(scanBalancedShellGroup(commentSubst, 2, "(", ")")).toBe(commentSubst.indexOf(") &&"));
+    const ansiSubst = "$(echo $'don\\'t') && git push";
+    expect(scanBalancedShellGroup(ansiSubst, 2, "(", ")")).toBe(ansiSubst.indexOf(") &&"));
+    expect(scanBalancedShellGroup("${#VAR} && git push", 2, "{", "}")).toBe(6);
+    expect(scanBalancedShellGroup("$(unclosed && git push", 2, "(", ")")).toBeUndefined();
 
     // Strict mode keeps rejecting unquoted expansions for security guards.
     for (const strictRejected of [

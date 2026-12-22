@@ -18504,11 +18504,14 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
           assert.isTrue(malformedFiles.capped, label);
         }
 
-        for (const [label, payloadJson] of [
-          ["missing-input", "{}"],
-          ["empty-input", JSON.stringify({ input: "" })],
-          ["spaces-input", JSON.stringify({ input: "   " })],
-          ["tab-newline-input", JSON.stringify({ input: "\t\n" })],
+        for (const [label, payloadJson, expectGitWritesCapped] of [
+          ["missing-input", "{}", true],
+          ["numeric-input", JSON.stringify({ input: 42 }), true],
+          // Valid empty/blank string input (as ACP/Pi/Muse emit when no command is sent)
+          // must not block normal git-write settlement, while still failing closed on scratch.
+          ["empty-input", JSON.stringify({ input: "" }), false],
+          ["spaces-input", JSON.stringify({ input: "   " }), false],
+          ["tab-newline-input", JSON.stringify({ input: "\t\n" }), false],
         ] as const) {
           const badCmdThread = ThreadId.make(`thread:bad-cmd-input:${label}`);
           yield* sql`
@@ -18518,8 +18521,9 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
               ${`item:bad-cmd:${label}`}, ${badCmdThread}, 'run:1', 'node:1', 1, 'command_execution', 'completed', ${stamp}, ${payloadJson}
             )
           `;
-          assert.isTrue(
+          assert.equal(
             (yield* store.getThreadGitWrites(badCmdThread)).capped,
+            expectGitWritesCapped,
             `gitWrites:${label}`,
           );
           assert.isTrue(
@@ -18527,6 +18531,25 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
             `scratchActivity:${label}`,
           );
         }
+
+        // Invalid rows in getThreadGitWrites set capped: true without evicting real git writes.
+        const mixedWritesThread = ThreadId.make("thread:mixed-invalid-git-writes");
+        yield* sql`
+          INSERT INTO orchestration_v2_projection_turn_items (
+            turn_item_id, thread_id, run_id, node_id, ordinal, type, status, updated_at, payload_json
+          ) VALUES
+            ('item:mixed:bad-1', ${mixedWritesThread}, 'run:1', 'node:1', 1, 'command_execution', 'completed', ${stamp}, '{not-json'),
+            ('item:mixed:bad-2', ${mixedWritesThread}, 'run:1', 'node:1', 2, 'command_execution', 'completed', ${stamp}, '{}'),
+            ('item:mixed:good', ${mixedWritesThread}, 'run:1', 'node:1', 3, 'command_execution', 'completed', ${stamp}, ${JSON.stringify({ input: "git push -u origin feat/kept", output: " * [new branch] HEAD -> feat/kept" })})
+        `;
+        const mixedWrites = yield* store.getThreadGitWrites(mixedWritesThread);
+        assert.isTrue(mixedWrites.capped);
+        assert.deepEqual(mixedWrites.commands, [
+          {
+            input: "git push -u origin feat/kept",
+            output: " * [new branch] HEAD -> feat/kept",
+          },
+        ]);
 
         // Exact boundary for getThreadScratchActivity: 500 rows is uncapped, 501 sets capped.
         const boundaryScratchThread = ThreadId.make("thread:scratch-boundary");
@@ -18608,6 +18631,11 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
           const badTaskActivity = yield* store.getThreadScratchActivity(badCommandTaskThread);
           assert.isTrue(badTaskActivity.capped, label);
           assert.deepEqual(badTaskActivity.commandExecutions, []);
+          if (label === "blank-cwd") {
+            const badTaskWrites = yield* store.getThreadGitWrites(badCommandTaskThread);
+            assert.isTrue(badTaskWrites.capped, "gitWrites:blank-cwd");
+            assert.deepEqual(badTaskWrites.commandTaskFolders, []);
+          }
         }
       }),
   );

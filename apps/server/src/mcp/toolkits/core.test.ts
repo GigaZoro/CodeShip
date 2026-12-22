@@ -1972,25 +1972,74 @@ it.effect("every provider command_execution emitter records supplied cwd", () =>
     const fs = yield* FileSystem.FileSystem;
     const path = yield* Path.Path;
     const repoRoot = path.resolve(import.meta.dirname, "../../../../..");
-    const providerFiles = [
-      "apps/server/src/orchestration-v2/Adapters/ClaudeAdapterV2.ts",
-      "apps/server/src/orchestration-v2/Adapters/CodexAdapterV2.ts",
-      "packages/provider-acp/src/server/adapter.ts",
-      "packages/provider-cursor/src/server/adapter.ts",
-      "packages/provider-muse/src/server/itemPresentation.ts",
-      "packages/provider-opencode/src/server/toolItems.ts",
-      "packages/provider-opencode/src/server/v2/adapter.ts",
-      "packages/provider-pi/src/server/adapter.ts",
-    ];
-    for (const rel of providerFiles) {
-      const content = yield* fs.readFileString(path.join(repoRoot, rel));
-      const matches = [...content.matchAll(/type:\s*"command_execution",/gu)];
-      expect(matches.length, rel).toBeGreaterThan(0);
-      for (const match of matches) {
-        const window = content.slice(match.index, match.index + 400);
-        expect(window, `${rel}@${match.index}`).toMatch(/\bcwd\b/u);
+    const walkTsFiles = (dir: string): Effect.Effect<Array<string>> =>
+      Effect.gen(function* () {
+        const entries = yield* fs.readDirectory(dir).pipe(Effect.orDie);
+        const found: Array<string> = [];
+        for (const entry of entries) {
+          const full = path.join(dir, entry);
+          const stat = yield* fs.stat(full).pipe(Effect.orDie);
+          if (stat.type === "Directory") {
+            found.push(...(yield* walkTsFiles(full)));
+          } else if (
+            entry.endsWith(".ts") &&
+            !entry.endsWith(".test.ts") &&
+            !entry.endsWith(".spec.ts")
+          ) {
+            found.push(full);
+          }
+        }
+        return found;
+      });
+    const scanRoots = [path.join(repoRoot, "apps/server/src/orchestration-v2/Adapters")];
+    for (const entry of yield* fs.readDirectory(path.join(repoRoot, "packages"))) {
+      if (!entry.startsWith("provider-")) continue;
+      const srcDir = path.join(repoRoot, "packages", entry, "src");
+      if (yield* fs.exists(srcDir)) scanRoots.push(srcDir);
+    }
+    const candidateFiles: Array<string> = [];
+    for (const root of scanRoots) {
+      candidateFiles.push(...(yield* walkTsFiles(root)));
+    }
+    const extractEnclosingObjectLiteral = (source: string, matchIndex: number): string => {
+      let depth = 0;
+      let start = -1;
+      for (let i = matchIndex; i >= 0; i -= 1) {
+        const ch = source[i]!;
+        if (ch === "}") depth += 1;
+        else if (ch === "{") {
+          if (depth === 0) {
+            start = i;
+            break;
+          }
+          depth -= 1;
+        }
+      }
+      expect(start, `enclosing object start at ${matchIndex}`).toBeGreaterThanOrEqual(0);
+      let outDepth = 0;
+      for (let i = start; i < source.length; i += 1) {
+        const ch = source[i]!;
+        if (ch === "{") outDepth += 1;
+        else if (ch === "}") {
+          outDepth -= 1;
+          if (outDepth === 0) return source.slice(start, i + 1);
+        }
+      }
+      return source.slice(start);
+    };
+    const allowedOmissions = new Set<string>([]);
+    let checkedLiterals = 0;
+    for (const file of candidateFiles) {
+      const rel = path.relative(repoRoot, file).replaceAll("\\", "/");
+      if (allowedOmissions.has(rel)) continue;
+      const content = yield* fs.readFileString(file);
+      for (const match of content.matchAll(/type:\s*"command_execution",/gu)) {
+        const literal = extractEnclosingObjectLiteral(content, match.index);
+        expect(literal, `${rel}@${match.index}`).toMatch(/\bcwd\b/u);
+        checkedLiterals += 1;
       }
     }
+    expect(checkedLiterals).toBeGreaterThanOrEqual(10);
   }).pipe(Effect.provide(NodeServices.layer)),
 );
 

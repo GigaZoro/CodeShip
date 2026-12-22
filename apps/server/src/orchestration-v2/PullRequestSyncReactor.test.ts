@@ -2654,6 +2654,160 @@ describe("PullRequestSyncReactor", () => {
     }
   });
 
+  it("matches fixed regression corpus for nested heredocs, captured substitutions, heredoc URLs, and command positions", () => {
+    const pushCases: ReadonlyArray<readonly [string, string, boolean]> = [
+      [
+        "heredoc inside $() with odd apostrophe before git push",
+        "git commit -m \"$(cat <<'EOF'\nfix: don't crash\nEOF\n)\" && git push",
+        true,
+      ],
+      [
+        "comment with apostrophe inside $() before git push",
+        'echo "$( # don\'t break\necho hi )" && git push',
+        true,
+      ],
+      [
+        "ANSI-C $'...' with escaped apostrophe before git push",
+        "git commit -m $'don\\'t crash' && git push",
+        true,
+      ],
+      [
+        "unclosed $( falls back as literal text without swallowing following git push",
+        'echo "$(unclosed" && git push',
+        true,
+      ],
+      [
+        "unclosed unquoted $( falls back as literal text before git push",
+        "echo $(unclosed && git push",
+        true,
+      ],
+      ["POSIX function body", "deploy() { git push; }; deploy", true],
+      ["bash function keyword body", "function deploy { git push; }; deploy", true],
+      ["bash function keyword with parens", "function deploy() { git push; }; deploy", true],
+      ["process substitution input", "cat < <(git push 2>&1)", true],
+      ["until loop condition", "until git push; do sleep 5; done", true],
+      ["while negated condition", "while ! git push; do sleep 5; done", true],
+      [
+        "wrapper with nested double quotes inside $(...)",
+        'bash -lc "git commit -m \\"$(date "+%Y %m")\\" && git push"',
+        true,
+      ],
+      ["echo with literal braces is not a push", "echo { git push }", false],
+    ];
+    for (const [label, input, expected] of pushCases) {
+      assert.strictEqual(PullRequestSyncReactor.isPushCommand(input), expected, label);
+    }
+
+    const createCases: ReadonlyArray<{
+      readonly label: string;
+      readonly input: string;
+      readonly output: string;
+      readonly numbers: ReadonlyArray<number>;
+    }> = [
+      {
+        label: "heredoc commit inside $() followed by push and gh pr create",
+        input:
+          "git commit -m \"$(cat <<'EOF'\nfix: don't crash\nEOF\n)\" && git push -u origin HEAD && gh pr create --fill",
+        output: "https://github.com/owner/repository/pull/140\n",
+        numbers: [140],
+      },
+      {
+        label: "two gh pr create calls where first heredoc body has apostrophe",
+        input:
+          "gh pr create --fill --body \"$(cat <<'EOF'\nIt's first\nEOF\n)\" && gh pr create --fill --body second",
+        output:
+          "https://github.com/owner/repository/pull/140\nhttps://github.com/owner/repository/pull/141\n",
+        numbers: [140, 141],
+      },
+      {
+        label: "gh pr create with apostrophe heredoc || gh pr list refuses PR 12",
+        input:
+          "gh pr create --fill --body \"$(cat <<'EOF'\nIt's A\nEOF\n)\" || gh pr list --limit 1",
+        output: "https://github.com/owner/repository/pull/12\n",
+        numbers: [],
+      },
+      {
+        label: "captured gh api in double-quoted $() does not suppress PR creation",
+        input: 'gh pr create --fill --base "$(gh api repos/o/r --jq .default_branch)"',
+        output: "https://github.com/owner/repository/pull/140\n",
+        numbers: [140],
+      },
+      {
+        label: "captured gh api in unquoted $() does not suppress PR creation",
+        input: "gh pr create --fill --base $(gh api repos/o/r --jq .default_branch)",
+        output: "https://github.com/owner/repository/pull/140\n",
+        numbers: [140],
+      },
+      {
+        label: "captured gh api inside Codex shell wrapper does not suppress PR creation",
+        input: '/bin/zsh -lc "gh pr create --title t --body \\"by $(gh api user -q .login)\\""',
+        output: "https://github.com/owner/repository/pull/140\n",
+        numbers: [140],
+      },
+      {
+        label: "non-create heredoc naming PR 12 marks it as already existing",
+        input:
+          "gh pr create --fill || cat <<'EOF'\nAlready open:\nhttps://github.com/owner/repository/pull/12\nEOF",
+        output: "https://github.com/owner/repository/pull/12\n",
+        numbers: [],
+      },
+      {
+        label: "preceding heredoc naming PR 12 filters PR 12 while keeping newly created PR 140",
+        input:
+          "cat <<'EOF'\nRelated:\nhttps://github.com/owner/repository/pull/12\nEOF\ngh pr create --fill",
+        output:
+          "https://github.com/owner/repository/pull/12\nhttps://github.com/owner/repository/pull/140\n",
+        numbers: [140],
+      },
+      {
+        label: "wrapper-attached heredoc naming PR 12 still marks PR 12 as already existing",
+        input:
+          "bash -lc \"cat > body.md\" <<'EOF' && gh pr create --fill\nAlready open: https://github.com/owner/repository/pull/12\nEOF",
+        output: "https://github.com/owner/repository/pull/12\n",
+        numbers: [],
+      },
+      {
+        label: "function body creating PR",
+        input: "mk() { gh pr create --fill; }; mk",
+        output: "https://github.com/owner/repository/pull/140\n",
+        numbers: [140],
+      },
+    ];
+    for (const { label, input, output, numbers } of createCases) {
+      assert.deepStrictEqual(
+        PullRequestSyncReactor.changeRequestsCreatedBy(input, output).map((item) => item.number),
+        numbers,
+        label,
+      );
+    }
+  });
+
+  it("detects git push and PR creation after arbitrary quoted heredoc bodies inside $(...)", () => {
+    const hostileBodies = [
+      "It's a single apostrophe",
+      'Unclosed "double quote',
+      "Unclosed `backtick",
+      "Unclosed $(command substitution and ${var",
+      "Unbalanced ))) }}} ]]] ((( {{{",
+      "# comment with ' and \" and `",
+      "Trailing backslash \\",
+      "ANSI-C $'unclosed",
+      "Chained && false || gh pr list; exit 1",
+      "CODESHIP_EOF_NOT_YET\n  CODESHIP_EOF\nstill inside ' body",
+      '```sh\necho "don\'t" && $(broken\n```',
+    ];
+    const output = "https://github.com/owner/repository/pull/140\n";
+    for (const body of hostileBodies) {
+      const command = `git commit -m "$(cat <<'CODESHIP_EOF'\n${body}\nCODESHIP_EOF\n)" && git push origin main && gh pr create --fill`;
+      assert.isTrue(PullRequestSyncReactor.isPushCommand(command), body);
+      assert.deepStrictEqual(
+        PullRequestSyncReactor.changeRequestsCreatedBy(command, output).map((item) => item.number),
+        [140],
+        body,
+      );
+    }
+  });
+
   it.effect("links a created pull request once its command settles, with one command id", () =>
     Effect.gen(function* () {
       yield* TestClock.setTime(Date.parse(NOW));
