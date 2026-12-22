@@ -2654,12 +2654,12 @@ describe("cross-provider launch routing", () => {
   });
 
   it.each([
-    { limited: false, instanceId: codexMain, model: "gpt-6.3-astra", effort: "medium" },
-    { limited: true, instanceId: codexMain, model: "gpt-6.2-astra", effort: "xhigh" },
-    { limited: true, instanceId: codexSpare, model: "gpt-6.3-astra", effort: "xhigh" },
+    { limited: false, instanceId: codexMain, model: "gpt-6.3-astra" },
+    { limited: true, instanceId: codexMain, model: "gpt-6.2-astra" },
+    { limited: true, instanceId: codexSpare, model: "gpt-6.3-astra" },
   ])(
-    "routes a queued Auto turn to $model at native $effort effort",
-    ({ limited, instanceId, model, effort }) => {
+    "routes a queued Auto turn nobody rated to $model on $instanceId at high effort",
+    ({ limited, instanceId, model }) => {
       const route = failoverLimitedLaunch({
         ...input(),
         queue,
@@ -2670,7 +2670,7 @@ describe("cross-provider launch routing", () => {
         ],
       });
       assert.deepEqual(route, {
-        selection: { instanceId, model, options: [{ id: "reasoningEffort", value: effort }] },
+        selection: { instanceId, model, options: [{ id: "reasoningEffort", value: "high" }] },
         failover: { reason: "usageLimit", crossProviderFrom: primary },
       });
     },
@@ -2692,7 +2692,7 @@ describe("cross-provider launch routing", () => {
       assert.deepEqual(route.selection, {
         instanceId: codexSpare,
         model: "gpt-6.3-astra",
-        options: [{ id: "reasoningEffort", value: "xhigh" }],
+        options: [{ id: "reasoningEffort", value: "high" }],
       });
     },
   );
@@ -2711,7 +2711,7 @@ describe("cross-provider launch routing", () => {
     assert.deepEqual(target, {
       instanceId: codexSpare,
       model: "gpt-6.3-astra",
-      options: [{ id: "reasoningEffort", value: "xhigh" }],
+      options: [{ id: "reasoningEffort", value: "high" }],
       quotaAwareAuto: true,
     });
   });
@@ -2866,7 +2866,7 @@ describe("cross-provider launch routing", () => {
       instanceId: agMain,
       model: "gemini-4-neon",
     });
-    assert.deepEqual(geminiRoute.selection.options, [{ id: "thinking_level", value: "xhigh" }]);
+    assert.deepEqual(geminiRoute.selection.options, [{ id: "thinking_level", value: "high" }]);
     assert.isNull(usageBlock({ ...geminiContext, delegates: [] }));
 
     // When Gemini is exhausted on all Antigravity accounts, falls back to rank-2 Claude Opus 3P.
@@ -7498,6 +7498,62 @@ describe("startedAutoRoute and autoLimitFailoverTarget", () => {
         });
       });
     });
+
+    it.effect("raises a chat whose new message needs more than its owner run chose for", () =>
+      Effect.gen(function* () {
+        yield* TestClock.setTime(nowMs);
+        const input = chat([claudeAccount], opus.model);
+        const threadId = ThreadId.make("thread:raised");
+        const ownerRunId = RunId.make("run:owner");
+        const light = { turnTier: "standard" } as const;
+        const layer = AccountRouting.layer.pipe(
+          Layer.provide(
+            Layer.mergeAll(
+              ServerSettings.layerTest({
+                providerInstances: input.settings.providerInstances,
+                failoverLimitedThreads: true,
+              }).pipe(Layer.orDie),
+              Layer.mock(ProviderRegistry.ProviderRegistry)({
+                getProviders: Effect.succeed(input.providers),
+              }),
+              Layer.mock(ProjectionStore.ProjectionStoreV2)({
+                getUsageLimitedProviderInstances: () => Effect.succeed(new Map()),
+                getAutoRoutingConstraints: () => Effect.succeed(light),
+                getRun: (thread, run) =>
+                  Effect.succeed(
+                    thread === threadId && run === ownerRunId
+                      ? ({
+                          autoRoute: { routingConstraints: light },
+                        } as unknown as OrchestrationV2Run)
+                      : undefined,
+                  ),
+              }),
+              Layer.mock(ProviderMcp.ProviderMcp)({
+                listLoaded: () => Effect.succeedNone,
+                discover: () => Effect.succeedNone,
+              }),
+            ),
+          ),
+        );
+        yield* Effect.gen(function* () {
+          const routing = yield* AccountRouting.AccountRouting;
+          const raised = (tier: "standard" | "deep" | "frontier") =>
+            routing.routeStartedAuto!({
+              selection: { instanceId: primary, model: opus.model },
+              projectId,
+              requesterThreadId: threadId,
+              turn: { ownerRunId, tier },
+            }).pipe(
+              Effect.map((route) =>
+                route.kind === "unavailable" ? route.kind : route.raisedConstraints,
+              ),
+            );
+          assert.isUndefined(yield* raised("standard"));
+          assert.deepEqual(yield* raised("deep"), { turnTier: "deep" });
+          assert.deepEqual(yield* raised("frontier"), { turnTier: "frontier" });
+        }).pipe(Effect.provide(layer));
+      }),
+    );
 
     it.effect("reads the tier its task asked for before a queued or later turn moves", () =>
       Effect.gen(function* () {
