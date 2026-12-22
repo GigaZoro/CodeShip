@@ -8597,14 +8597,14 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
 
   const fetchRemoteTrackingBranch: GitVcsDriver.GitVcsDriver["Service"]["fetchRemoteTrackingBranch"] =
     Effect.fn("fetchRemoteTrackingBranch")(function* (input) {
-      // Storage cleanup runs this every sweep, and a killed fetch strands a `tmp_pack_*`. Git reads
-      // the index for submodules here, which would start the repository's fsmonitor program.
+      // Storage cleanup runs this every sweep, and a killed fetch strands a `tmp_pack_*`. One branch
+      // is all it reads: a submodule's remote may be unreachable, and looking for submodules reads
+      // the index, which starts the repository's fsmonitor program.
       const args = [
-        "-c",
-        "core.fsmonitor=false",
         "fetch",
         "--quiet",
         "--no-tags",
+        "--no-recurse-submodules",
         "--",
         input.remoteName,
         `+refs/heads/${input.remoteBranch}:refs/remotes/${input.remoteName}/${input.remoteBranch}`,
@@ -8613,7 +8613,11 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
         "GitVcsDriver.fetchRemoteTrackingBranch",
         input.cwd,
         args,
-        { timeoutMs: FETCH_REMOTE_TIMEOUT_MS, allowNonZeroExit: true },
+        {
+          env: NON_INTERACTIVE_GIT_ENV,
+          timeoutMs: FETCH_REMOTE_TIMEOUT_MS,
+          allowNonZeroExit: true,
+        },
       );
       if (result.exitCode === 0) return;
       const reason = classifyGitFailure(result.stderr);

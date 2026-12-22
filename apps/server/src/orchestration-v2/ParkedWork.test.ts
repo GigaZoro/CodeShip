@@ -464,6 +464,91 @@ it.layer(layer)("ParkedWork", (it) => {
     ),
   );
 
+  it.effect("does not take a remote branch overwritten since the last fetch for a copy", () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const { git, parkBothWays, elsewhere, tip } = yield* repoWithOrigin;
+        yield* git(["push", "origin", "feature"]);
+        yield* elsewhere([
+          ["switch", "feature"],
+          ["reset", "--hard", "origin/main"],
+          ["commit", "--allow-empty", "-m", "other work"],
+          ["push", "--force", "origin", "feature"],
+        ]);
+        assert.equal(yield* git(["rev-parse", "refs/remotes/origin/feature"]), tip);
+        assert.equal(yield* parkBothWays("thread:overwritten"), "local-only");
+      }),
+    ),
+  );
+
+  it.effect("counts neither a tag nor a longer ref that ends in the branch's name", () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const { git, parkBothWays } = yield* repoWithOrigin;
+        yield* git(["push", "origin", "feature:refs/tags/feature"]);
+        assert.equal(yield* parkBothWays("thread:tag"), "local-only");
+        yield* git(["push", "origin", "feature", "main:refs/heads/z/refs/heads/feature"]);
+        yield* git(["update-ref", "-d", "refs/remotes/origin/feature"]);
+        assert.equal(yield* parkBothWays("thread:longer-ref"), "remote");
+      }),
+    ),
+  );
+
+  it.effect("compares the real commits, not what a replacement makes of them", () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const { git, parkBothWays, elsewhere, tip } = yield* repoWithOrigin;
+        yield* elsewhere([
+          ["commit", "--allow-empty", "-m", "other work"],
+          ["push", "origin", "main"],
+        ]);
+        yield* git(["fetch", "origin"]);
+        yield* git(["replace", "--graft", "origin/main", tip]);
+        assert.equal(yield* git(["merge-base", "origin/main", tip]), tip);
+        assert.equal(yield* parkBothWays("thread:grafted"), "local-only");
+      }),
+    ),
+  );
+
+  it.effect("parks a branch whose newer commits point at a submodule nobody can fetch", () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const { git, commit, parked, input, elsewhere, origin, fileSystem } = yield* repoWithOrigin;
+        const library = `${origin}-library`;
+        yield* git(["init", "-b", "main", library]);
+        yield* git(
+          ["-c", "user.email=t@t", "-c", "user.name=t", "commit", "--allow-empty", "-m", "library"],
+          library,
+        );
+        yield* git(["-c", "protocol.file.allow=always", "submodule", "add", library, "lib"]);
+        yield* commit("use the library");
+        yield* git(["push", "origin", "feature"]);
+        yield* elsewhere([
+          ["switch", "feature"],
+          ["update-index", "--cacheinfo", `160000,${"1".repeat(40)},lib`],
+          ["commit", "-m", "newer library"],
+          ["push", "origin", "feature"],
+        ]);
+        yield* fileSystem.remove(library, { recursive: true });
+        const result = yield* parked.park({ ...input("thread:submodule"), branch: "feature" });
+        assert.equal(result.status === "parked" ? result.recovery : result.detail, "remote");
+      }),
+    ),
+  );
+
+  it.effect("keeps a remote's credentials out of the reason a chat is held", () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const { git, parked, input } = yield* repoWithOrigin;
+        const url = "https://someone:secret-token@127.0.0.1:1/repo.git";
+        yield* git(["remote", "set-url", "origin", url]);
+        const result = yield* parked.park({ ...input("thread:credentials"), branch: "feature" });
+        assert.equal(result.status === "held" ? result.reason : null, "recovery-unknown");
+        assert.notInclude(JSON.stringify(result), "secret-token");
+      }),
+    ),
+  );
+
   it.effect("holds, without calling the work local, when a remote cannot be read", () =>
     Effect.scoped(
       Effect.gen(function* () {

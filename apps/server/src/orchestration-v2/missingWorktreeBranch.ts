@@ -4,7 +4,13 @@ import type * as GitManager from "../git/GitManager.ts";
 import { sourceControlDefinitions } from "../sourceControl/sourceControlDefinitions.ts";
 import type * as GitVcsDriver from "../vcs/GitVcsDriver.ts";
 import { parkedRefPrefix } from "./ParkedWork.ts";
-import { isAncestor, isBranchName, isCommit, readRemoteBranches } from "./remoteBranches.ts";
+import {
+  isAncestor,
+  isBranchName,
+  isCommit,
+  readRemoteBranches,
+  refreshRemoteBranch,
+} from "./remoteBranches.ts";
 
 /**
  * Where a chat's branch stands once its worktree folder is gone. `tip` is the commit that holds the
@@ -109,9 +115,11 @@ export const checkMissingWorktreeBranch = Effect.fn("checkMissingWorktreeBranch"
   const remoteTip = branch === null ? undefined : remoteTips.get(branch);
   if (remoteTip !== undefined && branch !== null && !tips.has(remoteTip)) {
     if (!isCommit(remoteTip)) return unknown(null, "invalid remote tip");
-    const fetched = yield* driver
-      .fetchRemoteTrackingBranch({ cwd, remoteName, remoteBranch: branch })
-      .pipe(Effect.result);
+    const fetched = yield* refreshRemoteBranch(driver, {
+      cwd,
+      remoteName,
+      remoteBranch: branch,
+    }).pipe(Effect.result);
     if (fetched._tag === "Failure") return unknown(null, "fetching the remote branch failed");
     const tracked = yield* revParse(`refs/remotes/${remoteName}/${branch}`);
     if (
@@ -127,9 +135,11 @@ export const checkMissingWorktreeBranch = Effect.fn("checkMissingWorktreeBranch"
   if (!defaultBranch || !isBranchName(defaultBranch) || !defaultTip || !isCommit(defaultTip)) {
     return unresolved("no verified default branch to compare with");
   }
-  const refreshed = yield* driver
-    .fetchRemoteTrackingBranch({ cwd, remoteName, remoteBranch: defaultBranch })
-    .pipe(Effect.result);
+  const refreshed = yield* refreshRemoteBranch(driver, {
+    cwd,
+    remoteName,
+    remoteBranch: defaultBranch,
+  }).pipe(Effect.result);
   if (refreshed._tag === "Failure") return unresolved("refreshing the default branch failed");
   const target = yield* revParse(`refs/remotes/${remoteName}/${defaultBranch}`);
   if (

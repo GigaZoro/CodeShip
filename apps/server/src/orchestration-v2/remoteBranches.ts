@@ -1,4 +1,5 @@
 import { GitCommandError } from "@t3tools/contracts/git";
+import * as Clock from "effect/Clock";
 import * as Effect from "effect/Effect";
 
 import { parseRemoteNamesInGitOrder } from "../git/remoteRefs.ts";
@@ -9,6 +10,13 @@ type Driver = GitVcsDriver.GitVcsDriver["Service"];
 // Both caps can only hide a copy, which keeps the work in view.
 const REMOTES_ASKED = 4;
 const TRACKED_BRANCHES_ASKED = 16;
+// Once a look has taken this long it starts no further fetch, and its answer stays open.
+const LOOK_FETCHES_FOR_MS = 2 * 60_000;
+// A remote that gave no answer is left alone this long, so idle chats do not each wait for it.
+const SILENT_REMOTE_REST_MS = 10 * 60_000;
+
+/** When each silent remote is asked again, by repository and remote name. */
+const silentUntilMs = new Map<string, number>();
 
 // git check-ref-format's rules for a branch, so a recorded name cannot act as revision syntax, a
 // ref pattern or an option, any of which could resolve to a commit that did land.
@@ -19,6 +27,58 @@ export const isBranchName = (name: string) =>
   !/[\x00-\x20\x7f~^:?*[\\]|\.\.|@\{|\/\/|^\/|\/$|\.$|\.lock$|\.lock\/|^\.|\/\./.test(name);
 
 export const isCommit = (tip: string) => /^[0-9a-f]{40}([0-9a-f]{24})?$/.test(tip);
+
+interface RemoteOfRepository {
+  readonly cwd: string;
+  readonly remoteName: string;
+}
+
+/** Runs a command against a remote, unless the remote gave no answer a moment ago. */
+const askRemote = Effect.fnUntraced(function* <A>(
+  driver: Driver,
+  { cwd, remoteName }: RemoteOfRepository,
+  ask: Effect.Effect<A, GitCommandError>,
+) {
+  // Every checkout of a repository has the same remotes.
+  const remoteKey = driver
+    .execute({
+      operation: "askRemote.repository",
+      cwd,
+      args: ["rev-parse", "--path-format=absolute", "--git-common-dir"],
+    })
+    .pipe(Effect.map(({ stdout }) => `${stdout.trim()}\0${remoteName}`));
+  const nowMs = yield* Clock.currentTimeMillis;
+  for (const [key, untilMs] of silentUntilMs) if (untilMs <= nowMs) silentUntilMs.delete(key);
+  if (silentUntilMs.size > 0 && silentUntilMs.has(yield* remoteKey)) {
+    return yield* new GitCommandError({
+      operation: "askRemote",
+      command: "git",
+      cwd,
+      reason: "remote_unreachable",
+      detail: "The remote gave no answer a moment ago.",
+    });
+  }
+  return yield* ask.pipe(
+    Effect.tapError(({ reason }) =>
+      reason === "timed_out" || reason === "remote_unreachable"
+        ? Effect.all([remoteKey, Clock.currentTimeMillis]).pipe(
+            Effect.map(([key, failedAtMs]) =>
+              silentUntilMs.set(key, failedAtMs + SILENT_REMOTE_REST_MS),
+            ),
+            // Without a key the remote is only asked again; the first failure is the one to report.
+            Effect.ignore,
+          )
+        : Effect.void,
+    ),
+  );
+});
+
+/** Fetches one branch of a remote into its remote-tracking ref. */
+export const refreshRemoteBranch = (
+  driver: Driver,
+  input: RemoteOfRepository & { readonly remoteBranch: string },
+): Effect.Effect<void, GitCommandError> =>
+  askRemote(driver, input, driver.fetchRemoteTrackingBranch(input));
 
 /** What a remote answers right now, whatever this repository last fetched from it. */
 export interface RemoteBranches {
@@ -31,19 +91,19 @@ export interface RemoteBranches {
 /** Reads a remote's default branch and the named branches. */
 export const readRemoteBranches = Effect.fn("readRemoteBranches")(function* (
   driver: Driver,
-  input: {
-    readonly cwd: string;
-    readonly remoteName: string;
-    readonly branches: Iterable<string>;
-  },
+  input: RemoteOfRepository & { readonly branches: Iterable<string> },
 ): Effect.fn.Return<RemoteBranches, GitCommandError> {
   const refs = new Map([...input.branches].map((branch) => [`refs/heads/${branch}`, branch]));
-  const { stdout, stdoutTruncated } = yield* driver.executeRemote({
-    operation: "readRemoteBranches",
-    cwd: input.cwd,
-    args: ["ls-remote", "--symref", "--", input.remoteName, "HEAD", ...refs.keys()],
-    fallbackErrorDetail: "Listing the remote branches failed.",
-  });
+  const { stdout, stdoutTruncated } = yield* askRemote(
+    driver,
+    input,
+    driver.executeRemote({
+      operation: "readRemoteBranches",
+      cwd: input.cwd,
+      args: ["ls-remote", "--symref", "--", input.remoteName, "HEAD", ...refs.keys()],
+      fallbackErrorDetail: "Listing the remote branches failed.",
+    }),
+  );
   if (stdoutTruncated) {
     return yield* new GitCommandError({
       operation: "readRemoteBranches",
@@ -150,6 +210,7 @@ const remoteHolds = Effect.fnUntraced(function* (
   input: RemoteCopyInput,
   remoteName: string,
   tracked: ReadonlyArray<string>,
+  fetchesUntilMs: number,
 ) {
   const { cwd, commit, branch } = input;
   const named = branch !== null && isBranchName(branch) ? [branch] : [];
@@ -165,20 +226,38 @@ const remoteHolds = Effect.fnUntraced(function* (
   if (remote.defaultBranch !== undefined && remote.defaultTip !== undefined) {
     candidates.set(remote.defaultBranch, remote.defaultTip);
   }
+  // Every answer this repository can give comes before a fetch, so one that fails hides no copy.
+  if ([...candidates.values()].includes(commit)) return true;
+  const moved: Array<{ remoteBranch: string; contains: Effect.Effect<boolean, GitCommandError> }> =
+    [];
   for (const [remoteBranch, tip] of candidates) {
-    if (tip === commit) return true;
     if (!isBranchName(remoteBranch) || !isCommit(tip)) continue;
     const contains = isAncestor(driver, { cwd, commit, tip });
-    const holds = yield* contains.pipe(
-      // The branch moved to a commit that was not fetched yet.
-      Effect.catch(() =>
-        driver
-          .fetchRemoteTrackingBranch({ cwd, remoteName, remoteBranch })
-          .pipe(Effect.andThen(contains)),
-      ),
-    );
-    if (holds) return true;
+    const holds = yield* Effect.result(contains);
+    // The branch moved to a commit that was not fetched yet.
+    if (holds._tag === "Failure") moved.push({ remoteBranch, contains });
+    else if (holds.success) return true;
   }
+  let failure: GitCommandError | null = null;
+  for (const { remoteBranch, contains } of moved) {
+    if ((yield* Clock.currentTimeMillis) >= fetchesUntilMs) {
+      failure ??= new GitCommandError({
+        operation: "findRemoteCopy",
+        command: "git fetch",
+        cwd,
+        reason: "timed_out",
+        detail: "Looking for a copy took too long.",
+      });
+      break;
+    }
+    const holds = yield* refreshRemoteBranch(driver, { cwd, remoteName, remoteBranch }).pipe(
+      Effect.andThen(contains),
+      Effect.result,
+    );
+    if (holds._tag === "Failure") failure ??= holds.failure;
+    else if (holds.success) return true;
+  }
+  if (failure !== null) return yield* failure;
   return false;
 });
 
@@ -198,6 +277,7 @@ export const findRemoteCopy = Effect.fn("findRemoteCopy")(
     const names = parseRemoteNamesInGitOrder(listed.success.stdout).toSorted(
       (a, b) => Number(b === "origin") - Number(a === "origin"),
     );
+    const fetchesUntilMs = (yield* Clock.currentTimeMillis) + LOOK_FETCHES_FOR_MS;
     let failure: GitCommandError | null = null;
     for (const [index, remoteName] of names.slice(0, REMOTES_ASKED).entries()) {
       const holds = yield* trackedBranches(driver, input, remoteName).pipe(
@@ -205,7 +285,7 @@ export const findRemoteCopy = Effect.fn("findRemoteCopy")(
           // Another remote is asked only about a copy seen there, so none is fetched from in vain.
           index > 0 && tracked.length === 0
             ? Effect.succeed(false)
-            : remoteHolds(driver, input, remoteName, tracked),
+            : remoteHolds(driver, input, remoteName, tracked, fetchesUntilMs),
         ),
         Effect.result,
       );

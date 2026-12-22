@@ -1224,6 +1224,13 @@ export const make = Effect.gen(function* () {
         if (!(yield* stillIdle)) return yield* raced("the chat changed");
         const used = yield* commitPark;
         if (used !== null) return yield* raced(used);
+        // Git run outside this server passes no guard, and what it committed since has no copy yet.
+        const head = yield* gitDriver
+          .resolveCommit({ cwd: queuedPath, revision: "HEAD" })
+          .pipe(Effect.result);
+        if (head._tag === "Failure" || head.success.commitSha !== result.sha) {
+          return yield* raced("the checkout is no longer at the parked commit");
+        }
         const subagent = thread.lineage.relationshipToParent === "subagent";
         const settlesWithParent = subagent && thread.delegatorsDone;
         if (
@@ -1268,6 +1275,8 @@ export const make = Effect.gen(function* () {
   // Its own queue: a handoff must not delay the other settle rules.
   const parkWorker = yield* makeDrainableWorker((threadId: ThreadId) =>
     (parkedWork === undefined ? Effect.void : parkThread(parkedWork, threadId)).pipe(
+      Effect.provideService(GitVcsDriver.BackgroundGitWork, true),
+      withGitSpawnBudget("thread-parking", SETTLEMENT_SWEEP_SPAWN_BUDGET),
       Effect.catchCauseIf(
         (cause) => !Cause.hasInterruptsOnly(cause),
         (cause) =>

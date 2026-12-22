@@ -6,7 +6,7 @@ import {
   isMissingGitCwdError,
   parseDefaultBranchFromRemoteHeadRef,
 } from "../vcs/GitVcsDriverCore.ts";
-import { isBranchName } from "./remoteBranches.ts";
+import { isBranchName, refreshRemoteBranch } from "./remoteBranches.ts";
 
 /** A shell command a chat ran and what it printed. */
 export interface RecordedCommand {
@@ -225,16 +225,14 @@ export function makeCommittedBranchCheck({
       .pipe(Effect.map(({ stdout, stdoutTruncated }) => stdoutTruncated || /^\+/m.test(stdout)));
 
   const fetchDefaultBranch = (folder: string, listing: Listing) =>
-    driver
-      .fetchRemoteTrackingBranch({
-        cwd: folder,
-        remoteName: listing.remoteName,
-        remoteBranch: listing.defaultBranch,
-      })
-      .pipe(
-        Effect.as(true),
-        Effect.orElseSucceed(() => false),
-      );
+    refreshRemoteBranch(driver, {
+      cwd: folder,
+      remoteName: listing.remoteName,
+      remoteBranch: listing.defaultBranch,
+    }).pipe(
+      Effect.as(true),
+      Effect.orElseSucceed(() => false),
+    );
 
   // As for a chat's own worktree, a pull request at the tip accounts for the branch: an open one
   // ships it and a closed one set it aside on purpose.

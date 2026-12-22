@@ -2002,7 +2002,7 @@ export const ServerSettings = Schema.Struct({
   sidebarAutoParkIdleHours: Schema.NullOr(SidebarAutoParkIdleHours).pipe(
     Schema.withDecodingDefault(Effect.succeed(DEFAULT_SIDEBAR_AUTO_PARK_IDLE_HOURS)),
   ),
-  /** Null parks without a tracker step. */
+  /** Null runs no tracker step, so only work a remote holds is parked. */
   sidebarAutoParkHandoffCommand: Schema.NullOr(SidebarAutoParkHandoffCommand).pipe(
     Schema.withDecodingDefault(Effect.succeed(null)),
   ),

@@ -2858,6 +2858,7 @@ describe("ThreadSettlementServiceV2 worker", () => {
       existingWorktreePaths: [parkWorktree, `${parkWorktree}/.git`],
       unmergedWork: { refName: "feature", changedFileCount: 1, unmergedCommitCount: 2 },
       currentThreads: [appThread(thread.id, null, parkWorktree)],
+      repository: { headByFolder: { [parkWorktree]: PARKED_SHA } },
       ...options,
     });
   // A delegate_task child with its own worktree, idle past the threshold with its work unlanded.
@@ -3326,6 +3327,35 @@ describe("ThreadSettlementServiceV2 worker", () => {
       expect(stillIdle).toEqual([false]);
       expect(outcome.settled).toEqual([]);
       expect(outcome.decisions).toEqual(["park-held-wake-raced"]);
+    }),
+  );
+
+  // Git run outside this server, by a script or in the user's own terminal, passes no guard.
+  it.effect.each([
+    { now: "at another commit", headByFolder: { [parkWorktree]: "b".repeat(40) } },
+    { now: "unreadable", headByFolder: {} },
+  ])("does not settle a chat whose checkout is $now once its commit was parked", (checkout) =>
+    Effect.gen(function* () {
+      yield* TestClock.setTime(Date.parse(NOW));
+      const outcome = yield* sweepOnce(idleThread("park-head-moved"), {
+        repository: { headByFolder: checkout.headByFolder },
+      });
+      expect(outcome).toEqual({ parks: 1, settled: [], decisions: ["park-held-wake-raced"] });
+    }),
+  );
+
+  it.effect("runs a park's git commands in the background lane", () =>
+    Effect.gen(function* () {
+      yield* TestClock.setTime(Date.parse(NOW));
+      const background: boolean[] = [];
+      yield* sweepOnce(idleThread("park-background"), {
+        park: () =>
+          Effect.gen(function* () {
+            background.push(yield* GitVcsDriver.BackgroundGitWork);
+            return parkedResult;
+          }),
+      });
+      expect(background).toEqual([true]);
     }),
   );
 
