@@ -331,9 +331,9 @@ type StalledWork = NonNullable<
   Effect.Success<ReturnType<typeof ThreadManagementService.stalledWork>>
 >;
 /**
- * Once the task's work completed, a request a person types in its chat is their own and must not
- * hold the task back. Turns that name no typed request go on with the work before them. Only the
- * task's own turns reopen completed work: one that never started or was undone does not.
+ * Only the task's own turns tell how its work ended. Once it completed, a request a person types in
+ * the chat is their own and must not hold the task back. Until then it may go on with that work, so
+ * it counts, whatever the person asked. Turns that name no typed request belong to the one before.
  */
 const workForTask = (
   chat: ProjectionRecords<"runs" | "subagents" | "providerThreads">,
@@ -356,9 +356,9 @@ const workForTask = (
     }
     const resumesTask = first.demandId != null && run.demandId === first.demandId;
     if (resumesTask) forTask = true;
-    else if (run.demandId != null && typed.has(run.demandId)) forTask = !completed;
+    else if (run.demandId != null && typed.has(run.demandId)) forTask = false;
+    if (forTask || !completed) own.push(run);
     if (!forTask) continue;
-    own.push(run);
     if (run.status === "completed") completed = true;
     else if (resumesTask && run.startedAt !== null && run.status !== "rolled_back") {
       completed = false;
@@ -371,9 +371,10 @@ const workForTask = (
     runs: own,
     subagents: chat.subagents.filter((task) => task.runId === null || ownIds.has(task.runId)),
     // Background work names no run, so it goes with the latest one.
-    providerThreads: forTask
-      ? chat.providerThreads
-      : chat.providerThreads.map((thread) => ({ ...thread, pendingBackgroundTasks: [] })),
+    providerThreads:
+      forTask || !completed
+        ? chat.providerThreads
+        : chat.providerThreads.map((thread) => ({ ...thread, pendingBackgroundTasks: [] })),
   };
 };
 // Runs (not skips) this recent stay beyond the newest 50, so usage can count a group's runs over
