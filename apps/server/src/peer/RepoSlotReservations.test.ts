@@ -38,7 +38,9 @@ it.effect("keeps a place, its renewal and its offer across restarts until it is 
       { ...REQUEST, sinceMs: 1_000, renewedAtMs: 2_000, offeredAtMs: 3_000 },
     ]);
 
-    yield* afterRestart(({ take }) => take(REQUEST.requesterThreadId, REQUEST.projectId));
+    yield* afterRestart(({ take }) =>
+      take(REQUEST.requesterThreadId, REQUEST.projectId, REQUEST.scopeKey),
+    );
     assert.deepStrictEqual(yield* afterRestart(({ list }) => list), []);
   }).pipe(Effect.provide(SqlitePersistence.layerMemory)),
 );
@@ -125,5 +127,30 @@ it.effect(
       );
       assert.isTrue(droppedOnSuccess);
       assert.deepStrictEqual(yield* afterRestart(({ list }) => list), []);
+    }).pipe(Effect.provide(SqlitePersistence.layerMemory)),
+);
+
+it.effect(
+  "keeps separate places per scopeKey in the same chat and project across restarts and takes only the matching launch",
+  () =>
+    Effect.gen(function* () {
+      const { scopeKey: _omitted, ...unscoped } = REQUEST;
+      yield* afterRestart(({ register }) => register({ ...REQUEST, scopeKey: "AB#1" }, 1_000));
+      yield* afterRestart(({ register }) => register({ ...REQUEST, scopeKey: "AB#2" }, 2_000));
+      yield* afterRestart(({ register }) => register(unscoped, 3_000));
+
+      assert.deepStrictEqual(
+        (yield* afterRestart(({ list }) => list)).map((place) => place.scopeKey),
+        ["AB#1", "AB#2", undefined],
+      );
+
+      const taken = yield* afterRestart(({ take }) =>
+        take(REQUEST.requesterThreadId, REQUEST.projectId, "AB#2"),
+      );
+      assert.strictEqual(taken?.scopeKey, "AB#2");
+      assert.deepStrictEqual(
+        (yield* afterRestart(({ list }) => list)).map((place) => place.scopeKey),
+        ["AB#1", undefined],
+      );
     }).pipe(Effect.provide(SqlitePersistence.layerMemory)),
 );

@@ -11,13 +11,13 @@ export default Effect.gen(function* () {
     slots INTEGER NOT NULL,
     seats INTEGER NOT NULL,
     delegating_thread_id TEXT,
-    scope_key TEXT,
+    scope_key TEXT NOT NULL DEFAULT '',
     checkout_path TEXT,
     creates_worktree INTEGER NOT NULL,
     waits_for_seat INTEGER NOT NULL,
     since_ms INTEGER NOT NULL,
     renewed_at_ms INTEGER NOT NULL,
     offered_at_ms INTEGER,
-    PRIMARY KEY (requester_thread_id, project_id)
+    PRIMARY KEY (requester_thread_id, project_id, scope_key)
   )`;
 });

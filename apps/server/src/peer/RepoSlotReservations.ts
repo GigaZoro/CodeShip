@@ -78,20 +78,21 @@ type ReservationDrop =
   | { readonly tell: Effect.Effect<boolean> }
   | { readonly silent: SilentDropReason };
 
-/** Waiting blocker launches, one per chat and project, oldest first. */
+/** Waiting blocker launches, one per chat, project and launch scope key, oldest first. */
 export class RepoSlotReservations extends Context.Service<
   RepoSlotReservations,
   {
     readonly list: Effect.Effect<ReadonlyArray<SlotReservation>>;
-    /** Holds a place in line, or renews the chat's place and asks for a new offer. */
+    /** Holds a place in line, or renews the chat's place for this launch and asks for a new offer. */
     readonly register: (
       request: SlotReservationRequest,
       nowMs: number,
     ) => Effect.Effect<SlotReservation>;
-    /** Removes and returns the chat's reservation in the project, if it has one. */
+    /** Removes and returns the chat's reservation for this launch in the project, if it has one. */
     readonly take: (
       requesterThreadId: ThreadId,
       projectId: ProjectId,
+      scopeKey?: string,
     ) => Effect.Effect<SlotReservation | undefined>;
     /** Puts back a reservation whose start failed, unless the chat has registered again since. */
     readonly restore: (reservation: SlotReservation) => Effect.Effect<void>;
@@ -117,8 +118,10 @@ export class RepoSlotReservations extends Context.Service<
   }
 >()("t3/peer/RepoSlotReservations") {}
 
-const keyOf = (requesterThreadId: ThreadId, projectId: ProjectId) =>
-  `${requesterThreadId}\u0000${projectId}`;
+const normalizeScopeKey = (scopeKey: string | undefined): string => scopeKey?.trim() ?? "";
+
+const keyOf = (requesterThreadId: ThreadId, projectId: ProjectId, scopeKey: string | undefined) =>
+  `${requesterThreadId}\u0000${projectId}\u0000${normalizeScopeKey(scopeKey)}`;
 
 const decodeKeys = Schema.decodeUnknownOption(
   Schema.fromJsonString(Schema.Array(Schema.String).check(Schema.isMinLength(1))),
@@ -132,7 +135,7 @@ type Row = {
   readonly slots: number;
   readonly seats: number;
   readonly delegating_thread_id: string | null;
-  readonly scope_key: string | null;
+  readonly scope_key: string;
   readonly checkout_path: string | null;
   readonly creates_worktree: number;
   readonly waits_for_seat: number;
@@ -144,6 +147,7 @@ type Row = {
 const fromRow = (row: Row): SlotReservation | undefined => {
   const repositoryKeys = Option.getOrUndefined(decodeKeys(row.repository_keys_json));
   if (repositoryKeys === undefined) return undefined;
+  const scopeKey = normalizeScopeKey(row.scope_key);
   return {
     requesterThreadId: ThreadId.make(row.requester_thread_id),
     projectId: ProjectId.make(row.project_id),
@@ -153,7 +157,7 @@ const fromRow = (row: Row): SlotReservation | undefined => {
     ...(row.delegating_thread_id === null
       ? {}
       : { delegatingThreadId: ThreadId.make(row.delegating_thread_id) }),
-    ...(row.scope_key === null ? {} : { scopeKey: row.scope_key }),
+    ...(scopeKey === "" ? {} : { scopeKey }),
     ...(row.checkout_path === null ? {} : { checkoutPath: row.checkout_path }),
     createsWorktree: row.creates_worktree !== 0,
     waitsForSeat: row.waits_for_seat !== 0,
@@ -170,7 +174,7 @@ const toRow = (reservation: SlotReservation): Row => ({
   slots: reservation.slots,
   seats: reservation.seats,
   delegating_thread_id: reservation.delegatingThreadId ?? null,
-  scope_key: reservation.scopeKey ?? null,
+  scope_key: normalizeScopeKey(reservation.scopeKey),
   checkout_path: reservation.checkoutPath ?? null,
   creates_worktree: reservation.createsWorktree ? 1 : 0,
   waits_for_seat: reservation.waitsForSeat ? 1 : 0,
@@ -202,7 +206,10 @@ const make = Effect.fn("RepoSlotReservations.make")(function* (options?: {
         });
         continue;
       }
-      byKey.set(keyOf(reservation.requesterThreadId, reservation.projectId), reservation);
+      byKey.set(
+        keyOf(reservation.requesterThreadId, reservation.projectId, reservation.scopeKey),
+        reservation,
+      );
     }
   }
   // Memory and the table change together, so a remove cannot land before the insert it follows.
@@ -222,15 +229,18 @@ const make = Effect.fn("RepoSlotReservations.make")(function* (options?: {
   const save = (reservation: SlotReservation) =>
     Effect.uninterruptible(
       Effect.sync(() =>
-        byKey.set(keyOf(reservation.requesterThreadId, reservation.projectId), reservation),
+        byKey.set(
+          keyOf(reservation.requesterThreadId, reservation.projectId, reservation.scopeKey),
+          reservation,
+        ),
       ).pipe(
         Effect.andThen(
           persist(
             (sql) => sql`INSERT INTO repo_slot_reservations ${sql.insert(toRow(reservation))}
-              ON CONFLICT(requester_thread_id, project_id) DO UPDATE SET
+              ON CONFLICT(requester_thread_id, project_id, scope_key) DO UPDATE SET
                 repository_keys_json=excluded.repository_keys_json, slots=excluded.slots,
                 seats=excluded.seats, delegating_thread_id=excluded.delegating_thread_id,
-                scope_key=excluded.scope_key, checkout_path=excluded.checkout_path,
+                checkout_path=excluded.checkout_path,
                 creates_worktree=excluded.creates_worktree,
                 waits_for_seat=excluded.waits_for_seat, since_ms=excluded.since_ms,
                 renewed_at_ms=excluded.renewed_at_ms, offered_at_ms=excluded.offered_at_ms`,
@@ -244,7 +254,8 @@ const make = Effect.fn("RepoSlotReservations.make")(function* (options?: {
       (a, b) =>
         a.sinceMs - b.sinceMs ||
         a.requesterThreadId.localeCompare(b.requesterThreadId) ||
-        a.projectId.localeCompare(b.projectId),
+        a.projectId.localeCompare(b.projectId) ||
+        (a.scopeKey ?? "").localeCompare(b.scopeKey ?? ""),
     ),
   );
 
@@ -252,9 +263,12 @@ const make = Effect.fn("RepoSlotReservations.make")(function* (options?: {
     request: SlotReservationRequest,
     nowMs: number,
   ) {
-    const existing = byKey.get(keyOf(request.requesterThreadId, request.projectId));
+    const scopeKey = normalizeScopeKey(request.scopeKey);
+    const { scopeKey: _rawScopeKey, ...rest } = request;
+    const existing = byKey.get(keyOf(request.requesterThreadId, request.projectId, scopeKey));
     const reservation: SlotReservation = {
-      ...request,
+      ...rest,
+      ...(scopeKey === "" ? {} : { scopeKey }),
       sinceMs: existing && isLive(existing, nowMs) ? existing.sinceMs : nowMs,
       renewedAtMs: nowMs,
     };
@@ -262,14 +276,21 @@ const make = Effect.fn("RepoSlotReservations.make")(function* (options?: {
     return reservation;
   }, permit.withPermits(1));
 
-  const remove = Effect.fnUntraced(function* (requesterThreadId: ThreadId, projectId: ProjectId) {
-    const key = keyOf(requesterThreadId, projectId);
+  const remove = Effect.fnUntraced(function* (
+    requesterThreadId: ThreadId,
+    projectId: ProjectId,
+    scopeKey: string | undefined,
+  ) {
+    const normalizedScopeKey = normalizeScopeKey(scopeKey);
+    const key = keyOf(requesterThreadId, projectId, normalizedScopeKey);
     const existing = byKey.get(key);
     if (existing === undefined) return undefined;
     byKey.delete(key);
     yield* persist(
       (sql) => sql`DELETE FROM repo_slot_reservations
-          WHERE requester_thread_id=${requesterThreadId} AND project_id=${projectId}`,
+          WHERE requester_thread_id=${requesterThreadId}
+            AND project_id=${projectId}
+            AND scope_key=${normalizedScopeKey}`,
     );
     return existing;
   }, Effect.uninterruptible);
@@ -277,14 +298,19 @@ const make = Effect.fn("RepoSlotReservations.make")(function* (options?: {
   const take = Effect.fn("RepoSlotReservations.take")(function* (
     requesterThreadId: ThreadId,
     projectId: ProjectId,
+    scopeKey?: string,
   ) {
-    return yield* remove(requesterThreadId, projectId);
+    return yield* remove(requesterThreadId, projectId, scopeKey);
   }, permit.withPermits(1));
 
   const restore = Effect.fn("RepoSlotReservations.restore")(function* (
     reservation: SlotReservation,
   ) {
-    if (byKey.has(keyOf(reservation.requesterThreadId, reservation.projectId))) return;
+    if (
+      byKey.has(keyOf(reservation.requesterThreadId, reservation.projectId, reservation.scopeKey))
+    ) {
+      return;
+    }
     yield* save(reservation);
   }, permit.withPermits(1));
 
@@ -295,7 +321,9 @@ const make = Effect.fn("RepoSlotReservations.make")(function* (options?: {
   ): Effect.Effect<A | undefined> =>
     permit.withPermits(1)(
       Effect.suspend(() => {
-        const current = byKey.get(keyOf(reservation.requesterThreadId, reservation.projectId));
+        const current = byKey.get(
+          keyOf(reservation.requesterThreadId, reservation.projectId, reservation.scopeKey),
+        );
         return current?.renewedAtMs === reservation.renewedAtMs ? use(current) : Effect.undefined;
       }),
     );
@@ -315,9 +343,11 @@ const make = Effect.fn("RepoSlotReservations.make")(function* (options?: {
     drop: Effect.fn("RepoSlotReservations.drop")((reservation, ending) =>
       whileUnchanged(reservation, (current) =>
         "silent" in ending
-          ? remove(current.requesterThreadId, current.projectId)
+          ? remove(current.requesterThreadId, current.projectId, current.scopeKey)
           : Effect.flatMap(ending.tell, (told) =>
-              told ? remove(current.requesterThreadId, current.projectId) : Effect.undefined,
+              told
+                ? remove(current.requesterThreadId, current.projectId, current.scopeKey)
+                : Effect.undefined,
             ),
       ).pipe(Effect.map((removed) => removed !== undefined)),
     ),
