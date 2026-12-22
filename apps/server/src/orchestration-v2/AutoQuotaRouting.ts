@@ -187,7 +187,8 @@ const withoutRefusalRecord =
 
 type UnavailableQuota = {
   readonly exclusions?: readonly AutoRouteExclusion[];
-  readonly refusal?: AutoRefusalRecord;
+  /** Judges the refusal for `recordRefusal`, on demand: it may probe every account here. */
+  readonly judgeRefusal?: Effect.Effect<AutoRefusalRecord | undefined>;
 } & (
   | { readonly kind: "unknown" }
   | {
@@ -219,19 +220,18 @@ export class AutoQuotaRouting extends Context.Service<
   AutoQuotaRouting,
   {
     /**
-     * `cachedOnly` judges from current observations without probing providers. `keepRefusal`
-     * also judges a refusal, for a caller that may skip the request without `select`.
+     * `cachedOnly` judges from current observations without probing providers. Otherwise a
+     * refusal carries `judgeRefusal`, for a caller that may skip the request without `select`.
      */
     readonly availability: (
       request: Omit<QuotaDestinationRequest, "requestId"> & {
         readonly cachedOnly?: boolean;
-        readonly keepRefusal?: boolean;
       },
     ) => Effect.Effect<QuotaAvailability, QuotaRouteError>;
     readonly select: (
       request: QuotaDestinationRequest,
     ) => Effect.Effect<AutoRouteDecision, QuotaRouteError>;
-    /** Records, once per `requestKey`, a refusal `availability` kept for a request then skipped. */
+    /** Records, once per `requestKey`, a refusal `availability` judged for a request then skipped. */
     readonly recordRefusal: (refusal: AutoRefusalRecord, requestKey: string) => Effect.Effect<void>;
     readonly withAdmission: <A, E, R>(effect: Effect.Effect<A, E, R>) => Effect.Effect<A, E, R>;
   }
@@ -307,18 +307,13 @@ export const layer = Layer.effect(
     // Machine health counts refusals that hold for any request here, so one whose own limits
     // (workflow, vendor, tier, runtime mode, review target, project and background policy) left no
     // route is judged without them. That pass reads what the request left unread with the same
-    // turn-free probes any request makes.
-    const machineRefusal = Effect.fn("AutoQuotaRouting.machineRefusal")(function* (
+    // turn-free probes any request makes. Undefined when the machine has room: a route, or a
+    // workflow refusal, which says nothing of the accounts.
+    const openRefusal = Effect.fn("AutoQuotaRouting.openRefusal")(function* (
       input: Omit<QuotaDestinationRequest, "requestId">,
-      own: {
-        readonly chosen: RefusedRoute;
-        readonly context: Effect.Success<ReturnType<typeof candidates>>["context"];
-      },
+      requiredOptions: ModelSelection["options"] | undefined,
     ) {
-      const constrained = { refusal: "constrained" as const, ...own };
-      const ownRefusal = routeRefusal(own.chosen);
-      if (ownRefusal === "workflow") return constrained;
-      const { chosen: open, context } = yield* candidates(
+      const { chosen, context } = yield* candidates(
         {
           projectId: input.projectId,
           workClass: input.workClass,
@@ -328,16 +323,38 @@ export const layer = Layer.effect(
             : { requesterThreadId: input.requesterThreadId }),
           background: false,
           routingConstraints: WHOLE_CATALOG,
+          ...(requiredOptions?.length ? { requiredOptions } : {}),
           accepts: () => true,
         },
         { cachedOnly: false, machineWide: true },
       );
-      if (open.kind === "selected") return constrained;
-      const refusal = routeRefusal(open);
-      if (refusal === "workflow") return constrained;
+      if (chosen.kind === "selected") return undefined;
+      const refusal = routeRefusal(chosen);
+      return refusal === "workflow" ? undefined : { refusal, chosen, context };
+    });
+    const machineRefusal = Effect.fn("AutoQuotaRouting.machineRefusal")(function* (
+      input: Omit<QuotaDestinationRequest, "requestId">,
+      own: {
+        readonly chosen: RefusedRoute;
+        readonly context: Effect.Success<ReturnType<typeof candidates>>["context"];
+      },
+    ) {
+      const constrained = { refusal: "constrained" as const, ...own };
+      const whole = yield* openRefusal(input, undefined);
+      if (!whole) return constrained;
+      // A model only the request's explicit options qualify, which Auto's own profile passes over,
+      // is room too.
+      const asked = input.requiredOptions?.length
+        ? yield* openRefusal(input, input.requiredOptions)
+        : whole;
+      if (!asked) return constrained;
+      const machine =
+        REFUSAL_SEVERITY[asked.refusal] < REFUSAL_SEVERITY[whole.refusal] ? asked : whole;
+      const ownRefusal = routeRefusal(own.chosen);
       // This request saw at least as much room as it reports, so the machine has that room too.
-      return REFUSAL_SEVERITY[refusal] <= REFUSAL_SEVERITY[ownRefusal]
-        ? { refusal, chosen: open, context }
+      return ownRefusal === "workflow" ||
+        REFUSAL_SEVERITY[machine.refusal] <= REFUSAL_SEVERITY[ownRefusal]
+        ? machine
         : { refusal: ownRefusal, ...own };
     });
     const judgeRefusal = Effect.fn("AutoQuotaRouting.judgeRefusal")(function* (
@@ -401,13 +418,17 @@ export const layer = Layer.effect(
             onCredits: chosen.decision.onCredits === true,
           };
         const { recovery, exclusions, limited } = chosen;
-        // Judged now, so a skip recorded later keeps the refusal its caller acted on.
-        const refusal = input.keepRefusal
-          ? yield* judgeRefusal(input, decided, requestedAtMs).pipe(
-              withoutRefusalRecord("Auto could not judge a refusal to record"),
-            )
-          : undefined;
-        const kept = { exclusions, ...(refusal === undefined ? {} : { refusal }) };
+        // Judges the refusal its caller acted on, from this request's own reading.
+        const kept = {
+          exclusions,
+          ...(input.cachedOnly
+            ? {}
+            : {
+                judgeRefusal: judgeRefusal(input, decided, requestedAtMs).pipe(
+                  withoutRefusalRecord("Auto could not judge a refusal to record"),
+                ),
+              }),
+        };
         const unavailable = limited
           ? {
               kind: "usage_limited" as const,
