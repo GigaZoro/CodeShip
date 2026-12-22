@@ -49,6 +49,7 @@ function candidate(
   opts: {
     account?: string;
     instance?: string;
+    model?: string;
     accepted?: number;
     prospective?: number;
     credits?: boolean;
@@ -59,7 +60,7 @@ function candidate(
   const account = opts.account ?? driver;
   const selection = {
     instanceId: ProviderInstanceId.make(opts.instance ?? account),
-    model: "default",
+    model: opts.model ?? "default",
   };
   const windows = meters.map((m, i) => ({
     id: "pool" + i,
@@ -452,6 +453,43 @@ describe("Auto quota routing", () => {
     expect(chooseAutoQuotaRoute([paid, candidate("b")], time)).toMatchObject({
       reason: "ordinary_allowance",
     });
+  });
+
+  it("prefers Astra only within drivers admitted by tier, funding and independent review", () => {
+    const exact = candidate("codex", [], { model: "gpt-6.2-sol" });
+    const preferred = candidate("codex", [], { model: "gpt-6.3-astra", account: "other" });
+    const peer = candidate("peer");
+    const distance = (r: AutoQuotaCandidate) => Number(r === preferred);
+    const pick = (routes: AutoQuotaCandidate[]) =>
+      chooseAutoQuotaRoute(routes, time, undefined, distance)!.winner;
+    expect(pick([exact, preferred])).toBe(preferred);
+    expect(pick([peer, preferred])).toBe(peer);
+    expect(pick([exact, preferred, peer])).toBe(preferred);
+    expect(chooseAutoQuotaRoute([preferred, peer], time, driverOf(preferred))?.winner).toBe(peer);
+    const paid = candidate("codex", [], { model: "gpt-6.3-astra", credits: true });
+    expect(pick([exact, paid])).toBe(exact);
+  });
+
+  it("keeps a funded fallback when Astra is draining, unread, signed out or needed for a workflow", () => {
+    const older = candidate("codex", [{ jobs: 30 }], { model: "gpt-6.2-astra" });
+    const model = "gpt-6.3-astra";
+    const available = candidate("codex", [{ jobs: 30 }], { model });
+    const pick = (other: AutoQuotaCandidate) =>
+      chooseAutoQuotaRoute([other, older], time, undefined, undefined, "same-request")!.winner;
+    expect(pick(available)).toBe(available);
+    expect(pick(candidate("codex", [{ jobs: 0 }], { model }))).toBe(older);
+    expect(pick(candidate("codex", [], { model }))).toBe(older);
+    expect(pick({ ...available, facts: { ...available.facts, needsSignIn: true } })).toBe(older);
+    expect(pick(candidate("codex", [{ jobs: 30 }], { model, accepted: 1 }))).toBe(older);
+    expect(pick(candidate("codex", [{ jobs: 30 }], { model, prospective: 1 }))).toBe(older);
+    const uncertain = (route: AutoQuotaCandidate) => ({
+      ...route,
+      facts: { ...route.facts, acceptedContributionsLost: null },
+    });
+    const safe = uncertain(older);
+    expect(
+      chooseAutoQuotaRoute([uncertain(candidate("codex", [], { model })), safe], time)?.winner,
+    ).toBe(safe);
   });
 });
 
