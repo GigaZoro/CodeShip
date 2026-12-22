@@ -206,63 +206,6 @@ export async function statTranscriptFiles(
   return { files: found.filter((file) => file !== undefined), failures };
 }
 
-/**
- * For each cached path, the listed path it opens now. Bigint ids: NTFS ids pass a double's exact
- * range, and an id of 0 proves nothing. Each path is statted once, and none left running: a second
- * or leftover stat of a path would turn the scan's read of it away as pending.
- */
-export async function matchListedFiles(
-  candidates: ReadonlyMap<string, readonly string[]>,
-  options?: TranscriptIoOptions,
-): Promise<ReadonlyMap<string, string>> {
-  const cachedIds = await fileIdentities([...candidates.keys()], options);
-  const listedIds = await fileIdentities(
-    [
-      ...new Set(
-        [...candidates].flatMap(([cached, listed]) =>
-          cachedIds.get(cached) === undefined ? [] : listed,
-        ),
-      ),
-    ],
-    options,
-  );
-  const matches = new Map<string, string>();
-  for (const [cached, listed] of candidates) {
-    const id = cachedIds.get(cached);
-    const match = id === undefined ? undefined : listed.find((path) => listedIds.get(path) === id);
-    if (match !== undefined) matches.set(cached, match);
-  }
-  return matches;
-}
-
-async function fileIdentities(paths: readonly string[], options: TranscriptIoOptions | undefined) {
-  const ids = new Map<string, string | undefined>();
-  const queue = paths.values();
-  const progress = progressUntilAborted(options);
-  const statQueued = async (): Promise<void> => {
-    for (const path of queue) {
-      // Started stats settle before the abort surfaces, so none is left holding its path.
-      if (options?.signal?.aborted === true) return;
-      ids.set(path, await fileIdentity(path));
-      progress();
-    }
-  };
-  await Promise.all(Array.from({ length: Math.min(STAT_CONCURRENCY, paths.length) }, statQueued));
-  options?.signal?.throwIfAborted();
-  return ids;
-}
-
-async function fileIdentity(path: string): Promise<string | undefined> {
-  try {
-    const stats = await callUnlessPending(path, () => NodeFSP.stat(path, { bigint: true }));
-    return stats.isFile() && stats.ino !== 0n ? `${stats.dev}:${stats.ino}` : undefined;
-  } catch {
-    // A path gone or unreadable proves nothing, so the paths stay apart; a failure that matters
-    // shows when the scan reads the listed path.
-    return undefined;
-  }
-}
-
 export async function readDirectoryVolumeId(path: string): Promise<string> {
   try {
     const stats = await NodeFSP.stat(path);
