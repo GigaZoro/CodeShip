@@ -7,7 +7,6 @@ import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Path from "effect/Path";
-import * as PlatformError from "effect/PlatformError";
 import * as Queue from "effect/Queue";
 import * as Schema from "effect/Schema";
 import * as Scope from "effect/Scope";
@@ -16,6 +15,7 @@ import * as Stream from "effect/Stream";
 import * as ServerConfig from "./config.ts";
 import * as EnvironmentTheme from "./environmentTheme.ts";
 import { ServerSettingsService } from "./serverSettings.ts";
+import { makeReportedChanges } from "./testUtils/reportedChanges.ts";
 import { isWindowsHost } from "@t3tools/shared/testing/hostPlatform";
 import { symlinksSupported } from "@t3tools/shared/testing/symlinks";
 
@@ -106,44 +106,14 @@ const withEnvironmentThemes = <A, E>(
     );
   }).pipe(Effect.provide(NodeServices.layer));
 
-/**
- * Reports a save to the watches open on the directory it was written in, and to no other: a watch
- * left on a replaced tree stays silent, as the OS leaves it. On a busy machine the OS reports a
- * save late or not at all, so these tests do not wait for it.
- */
 const makeReportedSaves = () => {
-  const watches = new Set<{
-    readonly directory: bigint | undefined;
-    readonly events: Queue.Enqueue<FileSystem.WatchEvent>;
-  }>();
-  const watch =
-    (fs: FileSystem.FileSystem): FileSystem.FileSystem["watch"] =>
-    (directory, options) =>
-      Stream.callback<FileSystem.WatchEvent, PlatformError.PlatformError>((events) =>
-        Effect.acquireRelease(
-          Effect.map(fs.stat(directory), ({ ino }) => {
-            const opened = { directory: ino.valueOrUndefined, events };
-            watches.add(opened);
-            options?.onReady?.();
-            return opened;
-          }),
-          (opened) => Effect.sync(() => watches.delete(opened)),
-        ),
-      );
+  const { report, ...changes } = makeReportedChanges();
   return {
-    watch,
-    wrapFileSystem: (fs: FileSystem.FileSystem) =>
-      FileSystem.FileSystem.of({ ...fs, watch: watch(fs) }),
+    ...changes,
     save: Effect.fnUntraced(function* (file: string, theme: EnvironmentThemeFile) {
       const fs = yield* FileSystem.FileSystem;
-      const path = yield* Path.Path;
       yield* fs.writeFileString(file, encodeThemeFile(theme));
-      const { ino } = yield* fs.stat(path.dirname(file));
-      for (const { directory, events } of watches) {
-        if (directory === ino.valueOrUndefined) {
-          Queue.offerUnsafe(events, { _tag: "Update", path: file });
-        }
-      }
+      yield* report(file);
     }),
   };
 };
