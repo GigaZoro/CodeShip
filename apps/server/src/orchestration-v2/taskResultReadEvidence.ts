@@ -220,6 +220,14 @@ export const recordedTaskReadsSql = `
     AND (observer.completed_at >= at OR observer.status IN ('preparing','starting','running','waiting'))
 `;
 
+// Every spelling a provider records for delegate_task: Claude's MCP name, Codex's direct tool, and
+// the ACP adapters' and older Codex sessions' server-qualified name.
+export const DELEGATE_TASK_TOOL_NAMES = [
+  "mcp__t3-code__delegate_task",
+  "t3-code-direct.delegate_task",
+  "t3-code.delegate_task",
+] as const;
+
 // t is the projected task. A wait can return a settled_only result just before its row settles.
 // The spawning run's own completed delegate_task reply is a receipt only when it names the child
 // run that published this exact result; a working, failed or truncated reply proves nothing.
@@ -238,7 +246,7 @@ export const waitResultReceiptsSql = `
         AND json_valid(json_extract(item,'$.output.content'))
         THEN json_extract(item,'$.output.content') END AS content_copy
     FROM items
-    WHERE json_extract(item,'$.toolName') IN ('mcp__t3-code__delegate_task','t3-code-direct.delegate_task')
+    WHERE json_extract(item,'$.toolName') IN (${DELEGATE_TASK_TOOL_NAMES.map((name) => `'${name}'`).join(",")})
       AND coalesce(json_extract(item,'$.outputOmitted'),0) = 0
       AND json_extract(item,'$.output.error') IS NULL AND coalesce(json_extract(item,'$.output.isError'),0) = 0
       AND json_type(item,'$.completedAt') = 'text'
@@ -263,6 +271,7 @@ export const undecidedWaitResultSql = `
   t.origin = 'app_owned' AND t.status IN ('completed', 'failed', 'cancelled', 'interrupted')
     AND t.completion_delivery_state IS NULL
     AND spawner.status IN ('completed', 'interrupted', 'failed', 'cancelled', 'rolled_back')
-    AND coalesce(CASE WHEN json_valid(t.payload_json)
-      THEN json_extract(t.payload_json, '$.completionWake') END, 'settled_only') = 'settled_only'
+    AND CASE WHEN json_valid(t.payload_json)
+      THEN coalesce(json_extract(t.payload_json, '$.completionWake'), 'settled_only') = 'settled_only'
+      ELSE 0 END
 `;

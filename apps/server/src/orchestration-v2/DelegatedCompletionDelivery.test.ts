@@ -66,7 +66,11 @@ import * as Orchestrator from "./Orchestrator.ts";
 import { applyToProjection } from "./ProjectionStore.ts";
 import * as StorageCleanup from "../storageCleanup.ts";
 import * as ProviderRuntimeRecovery from "./ProviderRuntimeRecoveryService.ts";
-import { resultFingerprint as fingerprintResult } from "./taskResultReadEvidence.ts";
+import { resolveT3McpToolId } from "@t3tools/shared/t3McpToolPresentation";
+import {
+  DELEGATE_TASK_TOOL_NAMES,
+  resultFingerprint as fingerprintResult,
+} from "./taskResultReadEvidence.ts";
 import { continueRestartedRun } from "./RestartContinuation.ts";
 import { delegatedCompletionUpdated } from "./testkit/DelegatedCompletionCohort.ts";
 import * as RuntimeLayer from "./runtimeLayer.ts";
@@ -8313,17 +8317,42 @@ it.layer(Layer.merge(layerTest, ProviderContinuationRequests.layer))(
         };
       });
 
-    it.effect.each([
-      { shape: "a structured reply", reply: {}, unparsable: false },
+    it("matches only spellings that name delegate_task", () => {
+      for (const toolName of DELEGATE_TASK_TOOL_NAMES) {
+        assert.equal(resolveT3McpToolId(toolName), "delegate_task", toolName);
+      }
+    });
+
+    type ReceiptCase = {
+      readonly shape: string;
+      readonly reply: Reply;
+      readonly unparsable: boolean;
+      readonly corruptSibling: boolean;
+    };
+    it.effect.each<ReceiptCase>([
+      ...DELEGATE_TASK_TOOL_NAMES.flatMap((toolName) =>
+        [false, true].map((flat) => ({
+          shape: `a ${flat ? "flat" : "structured"} ${toolName} reply`,
+          reply: { toolName, flat },
+          unparsable: false,
+          corruptSibling: false,
+        })),
+      ),
       {
-        shape: "a flat reply",
-        reply: { toolName: "t3-code-direct.delegate_task", flat: true },
-        unparsable: false,
+        shape: "a reply beside an unparsable tool item",
+        reply: {},
+        unparsable: true,
+        corruptSibling: false,
       },
-      { shape: "a reply beside an unparsable tool item", reply: {}, unparsable: true },
-    ] as const)(
+      {
+        shape: "a reply beside an unparsable task row",
+        reply: {},
+        unparsable: false,
+        corruptSibling: true,
+      },
+    ])(
       "acknowledges a result the spawning run's own $shape carried, and frees its release",
-      ({ shape, reply, unparsable }) =>
+      ({ shape, reply, unparsable, corruptSibling }) =>
         Effect.gen(function* () {
           const orchestrator = yield* Orchestrator.OrchestratorV2;
           const sql = yield* SqlClient.SqlClient;
@@ -8336,7 +8365,17 @@ it.layer(Layer.merge(layerTest, ProviderContinuationRequests.layer))(
               VALUES (${`turn-item:${seeded.taskId}:deep`}, ${seeded.threadId}, ${seeded.runId}, NULL, NULL, NULL, 2,
                 'dynamic_tool', 'completed', ${DateTime.formatIso(now)}, ${"[".repeat(1100) + "]".repeat(1100)})`;
           }
-          assert.isFalse(yield* StorageCleanup.ownerTaskResultsConsumed(sql, seeded.threadId));
+          if (corruptSibling) {
+            yield* sql`CREATE TEMP TABLE corrupt_task AS SELECT * FROM orchestration_v2_projection_subagents
+              WHERE thread_id = ${seeded.threadId} AND subagent_id = ${seeded.taskId}`;
+            yield* sql`UPDATE corrupt_task SET subagent_id = ${`${seeded.taskId}-corrupt`},
+              payload_json = ${"[".repeat(1100) + "]".repeat(1100)}`;
+            yield* sql`INSERT INTO orchestration_v2_projection_subagents SELECT * FROM corrupt_task`;
+            yield* sql`DROP TABLE corrupt_task`;
+          }
+          if (!corruptSibling) {
+            assert.isFalse(yield* StorageCleanup.ownerTaskResultsConsumed(sql, seeded.threadId));
+          }
 
           yield* orchestrator.recoverDelegatedTasks;
 
@@ -8356,10 +8395,13 @@ it.layer(Layer.merge(layerTest, ProviderContinuationRequests.layer))(
           });
           assert.isNull(runs[0]?.delegatedCompletion?.delivery ?? null);
           const held = yield* sql`SELECT 1 FROM orchestration_v2_projection_subagents
-            WHERE thread_id = ${seeded.threadId}
+            WHERE thread_id = ${seeded.threadId} AND subagent_id = ${seeded.taskId}
               AND coalesce(completion_delivery_state,'') NOT IN ('acknowledged','delivered','disposed')`;
           assert.lengthOf(held, 0);
-          assert.isTrue(yield* StorageCleanup.ownerTaskResultsConsumed(sql, seeded.threadId));
+          // Storage cleanup cannot read the corrupt sibling either; recovery must still settle the rest.
+          if (!corruptSibling) {
+            assert.isTrue(yield* StorageCleanup.ownerTaskResultsConsumed(sql, seeded.threadId));
+          }
         }),
     );
 
@@ -8370,7 +8412,6 @@ it.layer(Layer.merge(layerTest, ProviderContinuationRequests.layer))(
       {
         scenario: "a running reply",
         reply: {
-          toolName: "t3-code.task_status",
           response: { status: "running", workState: "working", summary: null },
         },
         spawningRun: "completed",
