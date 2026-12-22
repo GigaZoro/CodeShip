@@ -2095,22 +2095,16 @@ for (const scenario of [
           }
           return;
         }
-        // Exhaustion happens after enqueue. The thread-local case precedes its global record.
+        // Exhaustion happens after enqueue. The store reads it from the failure that limits the thread.
         const manualRelease =
           scenario.endsWith("-after-failure") ||
           scenario.startsWith("stop-then-") ||
           scenario === "released-run-fails-again";
         const refusedAt = DateTime.formatIso(now);
-        if (
-          scenario !== "thread-limit" &&
-          scenario !== "owed-continuation" &&
-          !scenario.startsWith("null-reset-after-work") &&
-          scenario !== "null-reset-six-hours"
-        ) {
-          recordedLimits.set(modelSelection.instanceId, [
-            { refusedAt, resetAt: DateTime.formatIso(DateTime.add(now, { hours: 1 })) },
-          ]);
-        }
+        const resetAt = scenario.startsWith("null-reset")
+          ? null
+          : DateTime.formatIso(DateTime.add(now, { hours: 1 }));
+        recordedLimits.set(modelSelection.instanceId, [{ refusedAt, resetAt }]);
         if (scenario === "near-reset") {
           recordedLimits.set(modelSelection.instanceId, [
             { refusedAt, resetAt: DateTime.formatIso(DateTime.add(now, { minutes: 4 })) },
@@ -2262,9 +2256,6 @@ for (const scenario of [
                 : scenario.startsWith("provider-failure") || manualRelease
                   ? "provider_error"
                   : "usage_limit";
-          const resetAt = scenario.startsWith("null-reset")
-            ? null
-            : DateTime.formatIso(DateTime.add(now, { hours: 1 }));
           yield* eventSink.write({
             events: [
               ...(scenario === "restart-no-item" || scenario === "restart-interrupted"
@@ -2427,7 +2418,10 @@ for (const scenario of [
             const recovery = yield* ProviderRuntimeRecoveryService.ProviderRuntimeRecoveryService;
             yield* recovery.reconcile("startup");
             yield* orchestrator.resumeQueuedRuns;
-            yield* TestClock.adjust("7 hours");
+            yield* TestClock.adjust("4 hours");
+            const held = yield* orchestrator.getThreadProjection(threadId);
+            assert.equal(held.runs.find((run) => run.id === queued.id)?.status, "queued");
+            yield* TestClock.adjust("3 hours");
           } else if (manualRelease) {
             const readQueued = Effect.map(orchestrator.getThreadProjection(threadId), (view) =>
               view.runs.find((item) => item.id === queued.id),
@@ -2563,8 +2557,12 @@ for (const scenario of [
           assert.isTrue(started?.queueHeldByRepoCap);
           return;
         }
+        // An unknown reset holds the account five hours, so it has room before the other one's six.
         const expected =
-          scenario === "repo-cap-disabled" || scenario === "switch-off" || scenario === "near-reset"
+          scenario === "repo-cap-disabled" ||
+          scenario === "switch-off" ||
+          scenario === "near-reset" ||
+          scenario.endsWith("six-hours")
             ? modelSelection.instanceId
             : alternateInstanceId;
         assert.equal(started?.status, "starting");
