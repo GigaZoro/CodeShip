@@ -2,6 +2,7 @@ import type { CheckpointRef } from "@t3tools/contracts/baseSchemas";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
+import * as Path from "effect/Path";
 
 import type { CheckpointStoreError } from "./Errors.ts";
 import type { VcsCheckpointOps, VcsCheckpointRange } from "../vcs/VcsDriver.ts";
@@ -95,7 +96,9 @@ export class CheckpointStore extends Context.Service<
     ) => Effect.Effect<void, CheckpointStoreError>;
 
     readonly hasCheckpointRef: (
-      input: Omit<RestoreCheckpointInput, "fallbackToHead">,
+      input: Omit<RestoreCheckpointInput, "fallbackToHead"> & {
+        readonly requireRepositoryRoot?: boolean;
+      },
     ) => Effect.Effect<boolean, CheckpointStoreError>;
 
     readonly restoreCheckpoint: (
@@ -120,6 +123,7 @@ export class CheckpointStore extends Context.Service<
 /** @public */
 export const make = Effect.gen(function* () {
   const vcsRegistry = yield* VcsDriverRegistry.VcsDriverRegistry;
+  const path = yield* Path.Path;
 
   const resolveCheckpoints = Effect.fn("CheckpointStore.resolveCheckpoints")(function* (
     cwd: string,
@@ -167,8 +171,11 @@ export const make = Effect.gen(function* () {
   const hasCheckpointRef: CheckpointStore["Service"]["hasCheckpointRef"] = Effect.fn(
     "hasCheckpointRef",
   )(function* (input) {
-    const checkpoints = yield* resolveCheckpoints(input.cwd);
-    return yield* checkpoints.hasCheckpointRef(input);
+    const handle = yield* vcsRegistry.resolve({ cwd: input.cwd });
+    // A removed nested repository can leave an ordinary directory in its parent's checkout.
+    if (input.requireRepositoryRoot && path.relative(handle.repository.rootPath, input.cwd) !== "")
+      return false;
+    return yield* handle.driver.checkpoints.hasCheckpointRef(input);
   });
 
   const restoreCheckpoint: CheckpointStore["Service"]["restoreCheckpoint"] = Effect.fn(

@@ -186,6 +186,19 @@ it.effect.runIf(isWindowsHost)("uses Git checkout on Windows even with fast chec
 const skipCacheTests = isWindowsHost || !symlinksSupported || !gitSupportsCache;
 // quarantine: AB#9814 The copy fixture needs POSIX file modes and cp -a.
 describe.skipIf(skipCacheTests)("worktree checkout cache", () => {
+  it.effect("retires a private checkout copy when its last reader finishes", () =>
+    Effect.gen(function* () {
+      const fixture = yield* setup;
+      const stock = yield* fixture.create("stock", "main", false);
+      yield* fixture.build(stock);
+      const copy = cacheEntry(fixture);
+      const fast = yield* fixture.create("fast");
+      assert.isFalse(fixture.checkedOutWithGit("fast"));
+      assert.isFalse(NodeFS.existsSync(copy));
+      assert.deepStrictEqual(snapshot(fast), snapshot(stock));
+    }).pipe(Effect.provide(layerTest), Effect.scoped),
+  );
+
   it.effect("clones a cached checkout that matches what git worktree add writes", () =>
     Effect.gen(function* () {
       const fixture = yield* setup;

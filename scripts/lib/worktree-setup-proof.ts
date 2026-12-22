@@ -26,6 +26,7 @@ interface TreeScan {
   modules: Record<string, string>;
   cacheSlots: CacheSlots;
   additions: string[];
+  portable?: { digest: string; uniqueBytes: number; peakBytes: number };
 }
 
 export const missingSetupPath = (error: unknown) => {
@@ -54,6 +55,7 @@ const scan = function (
   windows: boolean,
   legacyDevice: bigint | undefined,
   checkError: typeof import("./check-error.ts").checkError,
+  portable: "source" | "trial" | false,
 ): TreeScan {
   const rootDevice = fs.lstatSync(root, { bigint: true }).dev;
   const statEntry = (file: string) => {
@@ -167,6 +169,11 @@ const scan = function (
   };
 
   const results: TreeScan = { modules: {}, cacheSlots: {}, additions: [] };
+  const replay = portable ? crypto.createHash("sha256") : undefined;
+  const aliases = new Map<bigint, { first: string; remaining: bigint }>();
+  let uniqueBytes = 0;
+  let peakBytes = 0;
+  let reversible = true;
   for (const name of modules) {
     if (!validPath(name) || !/(^|\/)node_modules$/.test(name))
       throw checkError("Invalid setup output path");
@@ -225,6 +232,28 @@ const scan = function (
         throw checkError("Setup output root is not a directory");
       } else if (stat.isSymbolicLink()) {
         const target = fs.readlinkSync(file, { encoding: "buffer" });
+        if (portable) {
+          const value = target.toString("utf8");
+          const escapes = (candidate: string) => {
+            const relative = path.relative(root, candidate);
+            return (
+              relative === ".." || relative.startsWith(".." + path.sep) || path.isAbsolute(relative)
+            );
+          };
+          if (
+            path.isAbsolute(value) ||
+            value.includes("\uFFFD") ||
+            escapes(path.resolve(path.dirname(file), value))
+          )
+            reversible = false;
+          else if (portable === "source") {
+            try {
+              if (escapes(fs.realpathSync.native(file))) reversible = false;
+            } catch {
+              reversible = false;
+            }
+          }
+        }
         if (windows && !stagingPath) {
           const relativeTarget = path.relative(root, fs.realpathSync.native(file));
           if (
@@ -256,12 +285,36 @@ const scan = function (
         else link = hashFile(file, stat);
       }
       tree.update(JSON.stringify([relative, stamp.join("/"), link]));
+      if (replay) {
+        const key = name + "/" + relative;
+        const alias = aliases.get(stat.ino);
+        if (stat.isFile() && stat.nlink > 1n) {
+          if (alias) alias.remaining--;
+          else aliases.set(stat.ino, { first: key, remaining: stat.nlink - 1n });
+        }
+        if (!alias && stat.isFile()) uniqueBytes += Number(stat.blocks * 512n);
+        peakBytes += 4096 + (stat.isFile() && !alias ? Number(stat.size) : 0);
+        if ((stat.mode & 0o7000n) !== 0n || (stat.isSymbolicLink() && stat.nlink !== 1n))
+          reversible = false;
+        replay.update(
+          JSON.stringify([
+            key,
+            Number(stat.mode),
+            Number(stat.uid),
+            Number(stat.gid),
+            alias?.first,
+            link,
+          ]),
+        );
+      }
       count++;
       if (count + pending.length > 2_000_000) throw checkError("Setup output exceeds entry limit");
     }
     results.modules[name] = tree.digest("hex");
     results.cacheSlots[name] = slots;
   }
+  if (replay && reversible && [...aliases.values()].every((alias) => alias.remaining === 0n))
+    results.portable = { digest: replay.digest("hex"), uniqueBytes, peakBytes };
   return results;
 };
 
@@ -272,6 +325,7 @@ const scanSetupTrees = (
   stagingPath?: string,
   cacheSlots?: CacheSlots | "seal",
   legacyDevice?: string,
+  portable: "source" | "trial" | false = false,
 ) =>
   new Promise<TreeScan>((resolve, reject) => {
     signal?.throwIfAborted();
@@ -280,7 +334,7 @@ const scanSetupTrees = (
       `
         const { parentPort, workerData } = require("node:worker_threads");
         const scan = (${scan.toString()});
-        parentPort.postMessage(scan(workerData.root, workerData.modules, require("node:fs"), require("node:path"), require("node:crypto"), workerData.stagingPath, workerData.cacheNames, workerData.cacheSlots, workerData.windows, workerData.legacyDevice, (${checkError.toString()})));
+        parentPort.postMessage(scan(workerData.root, workerData.modules, require("node:fs"), require("node:path"), require("node:crypto"), workerData.stagingPath, workerData.cacheNames, workerData.cacheSlots, workerData.windows, workerData.legacyDevice, (${checkError.toString()}), workerData.portable));
       `,
       {
         eval: true,
@@ -293,6 +347,7 @@ const scanSetupTrees = (
           cacheSlots,
           windows: windowsSetupHost,
           legacyDevice: legacyDevice === undefined ? undefined : BigInt(legacyDevice),
+          portable,
         },
       },
     );
@@ -364,6 +419,35 @@ export const sealSetupTrees = async (
         }
       : {}),
   };
+};
+
+// An offline copy must reproduce the bytes, modes, link targets and hard link groups.
+// Only links entirely inside these roots can be reconstructed independently.
+export const inspectInstallCopy = async (
+  root: string,
+  proof: SetupProof,
+  signal: AbortSignal,
+  original: boolean | "detached",
+) => {
+  const names = Object.keys(proof.modules);
+  const current = await scanSetupTrees(
+    root,
+    names,
+    signal,
+    undefined,
+    "seal",
+    undefined,
+    original === true ? "source" : "trial",
+  );
+  if (!current.portable) return null;
+  if (
+    original &&
+    (!proof.posixMetadataV1 ||
+      !names.every((name) => current.modules[name] === proof.modules[name]) ||
+      (await inspectModuleMetadata(root, current.cacheSlots, signal)) !== proof.posixMetadataV1)
+  )
+    return null;
+  return current.portable;
 };
 
 export const setupEnvTarget = async (projectRoot: string, name: string) => {

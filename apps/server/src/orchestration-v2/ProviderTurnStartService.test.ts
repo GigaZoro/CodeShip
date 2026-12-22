@@ -114,6 +114,13 @@ import {
   type ReleaseStage,
   type WorkspaceState,
 } from "../workspace/WorktreeOwnershipStore.ts";
+import {
+  SetupProcessProbe,
+  encodeSetupProcessProof,
+  parseSetupProcessProof,
+  parseSetupSettled,
+  type SetupProcessProbeShape,
+} from "../workspace/setupClaimProof.ts";
 import { WORKTREE_OWNERSHIP_SCHEMA_SQL } from "../persistence/CodeShipMigrations/078_WorktreeOwnership.ts";
 import {
   sealSetupMarkers,
@@ -318,6 +325,8 @@ function makeLocalCommandHarness(input: {
   /** Runs the real workspace guard over the mocked Git workflow instead of the no-op one. */
   readonly realGuard?: boolean;
   readonly runSetup?: ProjectSetupScriptRunner.ProjectSetupScriptRunner["Service"]["runForThread"];
+  readonly closeAndConfirmStopped?: TerminalManager.TerminalManager["Service"]["closeAndConfirmStopped"];
+  readonly setupProcessProbe?: SetupProcessProbeShape;
   readonly fileSystem?: FileSystem.FileSystem;
   readonly recreatedBeforeDispatch?: boolean;
   readonly previousNativeSession?: boolean;
@@ -1569,7 +1578,11 @@ function makeLocalCommandHarness(input: {
         }),
         Layer.mock(TerminalManager.TerminalManager)({
           activeWorkspaces: Effect.succeed(input.activeTerminalWorkspaces ?? []),
+          closeAndConfirmStopped: input.closeAndConfirmStopped ?? (() => Effect.succeed(true)),
         }),
+        ...(input.setupProcessProbe
+          ? [Layer.succeed(SetupProcessProbe, input.setupProcessProbe)]
+          : []),
         Layer.mock(ProviderSessionManager.ProviderSessionManagerV2)({
           occupiedWorkspaces: Effect.succeed(input.occupiedWorkspaces ?? []),
           open,
@@ -1648,7 +1661,7 @@ function makeLocalCommandHarness(input: {
     startWithRetry: Effect.gen(function* () {
       yield* (yield* ProviderTurnStart.ProviderTurnStartServiceV2).start({
         threadId,
-        runId,
+        runId: projection.runs.at(-1)!.id,
         willRetry: true,
       });
     }).pipe(Effect.provide(layer)),
@@ -2345,6 +2358,7 @@ effectIt.live.each([
         yield* git(workspaceRoot, ["branch", "-D", "feature/restore"]);
       }
       let setupCalls = 0;
+      const setupStarted = yield* Deferred.make<void>();
       let interruptRecreation = scenario === "released";
       const harness = makeLocalCommandHarness({
         text: "Continue",
@@ -2376,6 +2390,7 @@ effectIt.live.each([
                     true,
                   );
                   setupCalls++;
+                  yield* Deferred.succeed(setupStarted, undefined);
                   if (asyncSetup || archived || setupCalls > 2) {
                     yield* fileSystem.writeFileString(
                       path.join(worktreePath, "setup-ran"),
@@ -2430,31 +2445,33 @@ effectIt.live.each([
           Effect.gen(function* () {
             const starter = yield* ProviderTurnStart.ProviderTurnStartServiceV2;
             const tracker = yield* WorktreeSetupTracker.WorktreeSetupTracker;
-            const { thread, runs } = harness.projection();
-            const start = starter.start({ threadId: thread.id, runId: runs[0]!.id });
             const original = harness.projection();
-            yield* start;
-            expect(harness.open).toHaveBeenCalledOnce();
-            expect((yield* tracker.get(thread.id))?.phase).toBe("running");
-            harness.setProjection(original);
-            yield* start;
-            expect(setupCalls).toBe(1);
-            expect(harness.startRootRun).toHaveBeenCalledTimes(2);
-            yield* Deferred.succeed(setupResult, { exitCode: 2, durationMs: 0 });
-            const snapshot = yield* tracker.stream(thread.id).pipe(
-              Stream.filter((snapshot) => snapshot?.phase === "failed"),
+            const startFiber = yield* starter
+              .start({ threadId: original.thread.id, runId: original.runs[0]!.id })
+              .pipe(Effect.forkScoped);
+            yield* tracker.stream(original.thread.id).pipe(
+              Stream.filter((snapshot) => snapshot?.phase === "running"),
               Stream.runHead,
             );
-            expect(Option.getOrUndefined(snapshot)).toMatchObject({
+            yield* Deferred.await(setupStarted);
+            // Recovered setup must block provider startup even when marked async.
+            expect(harness.open).not.toHaveBeenCalled();
+            expect(setupCalls).toBe(1);
+            yield* Deferred.succeed(setupResult, { exitCode: 2, durationMs: 0 });
+            yield* Fiber.join(startFiber);
+            expect(harness.open).not.toHaveBeenCalled();
+            expect(harness.projection().runs.at(-1)?.status).toBe("failed");
+            const snapshot = yield* tracker.get(original.thread.id);
+            expect(snapshot).toMatchObject({
               phase: "failed",
               error: expect.stringContaining("Install exited with 2"),
               setupScript: expect.objectContaining({ name: "Install", command: "install" }),
               stages: [
                 { id: "setup-script", status: "failed" },
-                { id: "agent", status: "done" },
+                { id: "agent", status: "pending" },
               ],
             });
-            const diagnostic = Option.getOrUndefined(snapshot)?.error;
+            const diagnostic = snapshot?.error;
             for (const detail of [worktreePath, "feature/restore", "Actions", "follow-up"])
               expect(diagnostic).toContain(detail);
             expect((yield* getWorkspaceInDatabase(dbPath!, worktreePath))?.releaseStage).toBe(
@@ -2464,7 +2481,10 @@ effectIt.live.each([
             for (const branch of ["user-branch", ""]) {
               if (branch === "") yield* git(worktreePath, ["switch", "--detach"]);
               harness.setProjection(original);
-              yield* start;
+              yield* starter.start({
+                threadId: original.thread.id,
+                runId: original.runs[0]!.id,
+              });
               expect(harness.projection().runs.at(-1)?.status).toBe("failed");
               const item = harness.projection().turnItems.findLast((item) => item.type === "error");
               for (const detail of [branch || "detached HEAD", "feature/restore", worktreePath])
@@ -3095,8 +3115,9 @@ for (const scenario of [
   "removal interrupted with replaced Git metadata",
   "removal interrupted after the branch moved",
 ] as const) {
-  effectIt.effect(`restores a released family checkout safely: ${scenario}`, () =>
-    Effect.gen(function* () {
+  effectIt.effect(`restores a released family checkout safely: ${scenario}`, () => {
+    let availableBytes = 42;
+    return Effect.gen(function* () {
       const fileSystem = yield* FileSystem.FileSystem;
       const path = yield* Path.Path;
       const driver = yield* GitVcsDriver.GitVcsDriver;
@@ -3321,18 +3342,28 @@ for (const scenario of [
         expect(harness.open).not.toHaveBeenCalled();
         expect((yield* getWorkspaceInDatabase(dbPath, worktreePath))?.releaseStage).toBe(stage);
       }
-      yield* scenario === "released with a local file" || scenario === "released with a full disk"
-        ? harness.startWithRetry
-        : harness.start;
       if (scenario === "released with a full disk") {
+        const receipt = (yield* getWorkspaceInDatabase(dbPath, worktreePath))?.requestJson;
+        const wait = yield* Effect.result(harness.startWithRetry);
+        expect(wait).toMatchObject({
+          _tag: "Failure",
+          failure: { cause: { cause: { reason: "disk_full", freeBytes: 42 } } },
+        });
+        expect(
+          wait._tag === "Failure" && ProviderTurnStart.isWorkspaceCapacityWait(wait.failure),
+        ).toBe(true);
+        expect(harness.projection().runs.at(-1)?.status).toBe("starting");
+        expect(harness.events).toHaveLength(0);
         expect(harness.open).not.toHaveBeenCalled();
         expect(runSetup).not.toHaveBeenCalled();
-        expect(harness.projection().turnItems.at(-1)).toMatchObject({
-          failure: { message: expect.stringContaining("repository volume has 42 bytes free") },
+        expect(yield* getWorkspaceInDatabase(dbPath, worktreePath)).toMatchObject({
+          releaseStage: "restoring",
+          requestJson: receipt,
         });
         expect(yield* fileSystem.exists(worktreePath)).toBe(false);
-        return;
+        availableBytes = 2 ** 30;
       }
+      yield* scenario === "released with a local file" ? harness.startWithRetry : harness.start;
       if (
         (removalInterrupted && !intactRemoval) ||
         scenario === "partially restored with an edited file" ||
@@ -3401,12 +3432,12 @@ for (const scenario of [
         ? Effect.provideService(WorkspaceStatFs, async () => ({
             blocks: 2 ** 31,
             bsize: 1,
-            bavail: 42,
+            bavail: availableBytes,
           }))
         : (effect) => effect,
       Effect.scoped,
-    ),
-  );
+    );
+  });
 }
 
 effectIt.effect(
@@ -4291,88 +4322,183 @@ effectIt.effect(
     }).pipe(Effect.provide(NodeServices.layer), Effect.scoped),
 );
 
-effectIt.effect.each(["ready", "branch moved", "pin lost"] as const)(
-  "waits for saved work setup before opening a provider (%s)",
-  (scenario) =>
-    Effect.gen(function* () {
-      const fs = yield* FileSystem.FileSystem;
-      const path = yield* Path.Path;
-      const gitWorkflow = yield* GitWorkflow.GitWorkflowService;
-      const root = yield* fs.realPath(
-        yield* fs.makeTempDirectoryScoped({ prefix: "t3-saved-setup-" }),
-      );
-      const project = path.join(root, "project");
-      const worktreesDir = path.join(root, "worktrees");
-      const worktreePath = path.join(worktreesDir, "project", "checkout");
-      const dbPath = yield* initOwnershipDb(path.join(root, "state"));
-      yield* fs.makeDirectory(project);
-      makeGitProject(project);
-      const branch = "feature/restore";
-      gitSync(project, ["worktree", "add", "-q", "-b", branch, worktreePath]);
-      const head = gitSync(project, ["rev-parse", "HEAD"]).trim();
-      const generation = "a".repeat(64);
-      const durableRef = `refs/archive/t3-saved/${generation}/${head}`;
-      gitSync(project, ["update-ref", durableRef, head]);
-      yield* seedReleaseStageInDatabase(dbPath, {
+effectIt.effect.each([
+  "ready",
+  "branch moved",
+  "pin lost",
+  "preparing claim left by an ended attempt",
+  "stopped process proof left after restart",
+  "still-running process proof left after restart",
+  "unparsed legacy claim",
+  "lost result",
+] as const)("waits for saved work setup before opening a provider (%s)", (scenario) =>
+  Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+    const gitWorkflow = yield* GitWorkflow.GitWorkflowService;
+    const root = yield* fs.realPath(
+      yield* fs.makeTempDirectoryScoped({ prefix: "t3-saved-setup-" }),
+    );
+    const project = path.join(root, "project");
+    const worktreesDir = path.join(root, "worktrees");
+    const worktreePath = path.join(worktreesDir, "project", "checkout");
+    const dbPath = yield* initOwnershipDb(path.join(root, "state"));
+    yield* fs.makeDirectory(project);
+    makeGitProject(project);
+    const branch = "feature/restore";
+    gitSync(project, ["worktree", "add", "-q", "-b", branch, worktreePath]);
+    const head = gitSync(project, ["rev-parse", "HEAD"]).trim();
+    const generation = "a".repeat(64);
+    const durableRef = `refs/archive/t3-saved/${generation}/${head}`;
+    gitSync(project, ["update-ref", durableRef, head]);
+    const receipt = yield* seedReleaseStageInDatabase(dbPath, {
+      worktreePath,
+      state: "active",
+      releaseStage: "setup",
+      request: {
         worktreePath,
-        state: "active",
-        releaseStage: "setup",
-        request: {
-          worktreePath,
-          branch,
-          durableRef,
-          head,
-          identity: "v2/original",
-          directoryIdentity: "v2/checkout",
-          threadId: ThreadId.make("thread-native-account-command"),
-          runId: RunId.make("finished"),
-          savedWork: {
-            generation,
-            projectId: ProjectId.make("project-native-account-command"),
-            common: path.join(project, ".git"),
-          },
+        branch,
+        durableRef,
+        head,
+        identity: "v2/original",
+        directoryIdentity: "v2/checkout",
+        threadId: ThreadId.make("thread-native-account-command"),
+        runId: RunId.make("finished"),
+        savedWork: {
+          generation,
+          projectId: ProjectId.make("project-native-account-command"),
+          common: path.join(project, ".git"),
         },
-      });
-      const started = yield* Deferred.make<void>();
-      const done = yield* Deferred.make<ProjectSetupScriptRunner.ProjectSetupScriptCompletion>();
-      const harness = makeLocalCommandHarness({
-        text: "Continue",
-        fileSystem: fs,
-        worktreesDir,
-        worktreePath,
-        workspaceRoot: project,
-        gitWorkflow,
-        failReadsAfterRunning: true,
-        runSetup: () =>
-          Deferred.succeed(started, undefined).pipe(
-            Effect.as({
-              status: "started",
-              scriptId: "install",
-              scriptName: "Install",
-              scriptCommand: "install",
+      },
+    });
+    const started = yield* Deferred.make<void>();
+    const done = yield* Deferred.make<ProjectSetupScriptRunner.ProjectSetupScriptCompletion>();
+    const probeState =
+      scenario === "still-running process proof left after restart" ? "running" : "stopped";
+    const setupProcessProbe: SetupProcessProbeShape = {
+      hostname: () => "test-host",
+      captureStartTime: () => Effect.succeed("Mon Dec 21 10:00:00 2026"),
+      checkStopped: () => Effect.succeed(probeState),
+    };
+    const harness = makeLocalCommandHarness({
+      text: "Continue",
+      fileSystem: fs,
+      worktreesDir,
+      worktreePath,
+      workspaceRoot: project,
+      gitWorkflow,
+      setupProcessProbe,
+      failReadsAfterRunning: true,
+      runSetup: (input) =>
+        Effect.gen(function* () {
+          expect(input.setupAttemptToken).toBeTruthy();
+          expect(yield* input.beforeDispatch!("install", "install", "setup-install")).toBe(true);
+          expect(yield* input.beforeDispatch!("install", "install", "setup-install")).toBe(false);
+          expect(
+            yield* input.beforeWrite!(4321, {
+              jobControlSafe: true,
+              lockFile: input.setupLockFile ?? null,
+              envMarker: true,
+            }),
+          ).toBe(true);
+          expect(yield* input.beforeWrite!(4321)).toBe(false);
+          const inDb = yield* getWorkspaceInDatabase(dbPath, worktreePath).pipe(Effect.orDie);
+          expect(parseSetupProcessProof(inDb?.releaseClaimToken)).toMatchObject({
+            token: input.setupAttemptToken,
+            host: "test-host",
+            pid: 4321,
+            terminalId: "setup-install",
+            worktreePath: expect.any(String),
+            envMarker: true,
+          });
+          yield* Deferred.succeed(started, undefined);
+        }).pipe(
+          Effect.as({
+            status: "started",
+            scriptId: "install",
+            scriptName: "Install",
+            scriptCommand: "install",
+            terminalId: "setup-install",
+            cwd: worktreePath,
+            async: true,
+            completion: Deferred.await(done),
+            cancel: Effect.succeed(true),
+          } as const),
+        ),
+    });
+    const priorToken =
+      scenario === "preparing claim left by an ended attempt"
+        ? "preparing:earlier-setup"
+        : scenario === "stopped process proof left after restart" ||
+            scenario === "still-running process proof left after restart"
+          ? encodeSetupProcessProof({
+              v: 1,
+              token: "earlier-setup",
+              host: "test-host",
+              pid: 9876,
+              recordedAt: 1_700_000_000_000,
+              startTime: "Mon Dec 21 09:00:00 2026",
               terminalId: "setup-install",
-              cwd: worktreePath,
-              async: true,
-              completion: Deferred.await(done),
-            } as const),
-          ),
-      });
-      const start = yield* harness.start.pipe(Effect.forkScoped);
-      yield* Effect.raceFirst(Deferred.await(started), Fiber.join(start));
+            })
+          : scenario === "unparsed legacy claim"
+            ? "earlier-setup"
+            : null;
+    if (priorToken)
       expect(
-        yield* Deferred.isDone(started),
-        JSON.stringify(harness.projection().turnItems.at(-1)),
+        yield* setReleaseStageInDatabase(dbPath, {
+          worktreePath,
+          state: "active",
+          releaseStage: "setup",
+          expectedReleaseStage: "setup",
+          expectedRequestJson: receipt,
+          nextSetupToken: priorToken,
+        }),
       ).toBe(true);
+    const heldBeforeStart =
+      scenario === "still-running process proof left after restart" ||
+      scenario === "unparsed legacy claim";
+    if (heldBeforeStart) {
+      yield* harness.startWithRetry;
+      expect(yield* Deferred.isDone(started)).toBe(false);
       expect(harness.open).not.toHaveBeenCalled();
-      if (scenario === "branch moved") gitSync(worktreePath, ["switch", "-c", "moved"]);
-      if (scenario === "pin lost") gitSync(project, ["update-ref", "-d", durableRef]);
-      yield* Deferred.succeed(done, { exitCode: 0, durationMs: 0 });
-      yield* Fiber.join(start);
-      expect(harness.open).toHaveBeenCalledTimes(scenario === "ready" ? 1 : 0);
-      expect((yield* getWorkspaceInDatabase(dbPath, worktreePath))?.releaseStage).toBe(
-        scenario === "ready" ? null : "setup",
-      );
-    }).pipe(Effect.provide(layerRealGit), Effect.scoped),
+      const row = yield* getWorkspaceInDatabase(dbPath, worktreePath);
+      expect({ stage: row?.releaseStage, token: row?.releaseClaimToken }).toEqual({
+        stage: "setup",
+        token: priorToken,
+      });
+      return;
+    }
+    const start = yield* harness.start.pipe(Effect.forkScoped);
+    yield* Effect.raceFirst(Deferred.await(started), Fiber.join(start));
+    expect(
+      yield* Deferred.isDone(started),
+      JSON.stringify(harness.projection().turnItems.at(-1)),
+    ).toBe(true);
+    expect(harness.open).not.toHaveBeenCalled();
+    if (scenario === "branch moved") gitSync(worktreePath, ["switch", "-c", "moved"]);
+    if (scenario === "pin lost") gitSync(project, ["update-ref", "-d", durableRef]);
+    yield* Deferred.succeed(done, {
+      exitCode: scenario === "lost result" ? null : 0,
+      durationMs: 0,
+    });
+    yield* Fiber.join(start);
+    const ready =
+      scenario === "ready" ||
+      scenario === "preparing claim left by an ended attempt" ||
+      scenario === "stopped process proof left after restart";
+    expect(harness.open).toHaveBeenCalledTimes(ready ? 1 : 0);
+    const row = yield* getWorkspaceInDatabase(dbPath, worktreePath);
+    expect(row?.releaseStage).toBe(ready ? null : "setup");
+    if (ready) {
+      expect(row?.releaseClaimToken).toBeNull();
+    } else {
+      expect(parseSetupSettled(row?.releaseClaimToken)).toEqual({
+        v: 1,
+        runId: "run-native-account-command",
+        messageId: "message-native-account-command",
+      });
+    }
+  }).pipe(Effect.provide(layerRealGit), Effect.scoped),
 );
 
 effectIt.effect("cancels recovered synchronous setup and unblocks the awaiting run", () =>
@@ -4432,7 +4558,7 @@ effectIt.effect("cancels recovered synchronous setup and unblocks the awaiting r
           cwd: worktreePath,
           async: false,
           completion: Effect.never,
-          cancel: Effect.sync(cancel),
+          cancel: Effect.sync(cancel).pipe(Effect.as(true)),
         }),
     });
     yield* harness.withRuntime(
@@ -4460,8 +4586,505 @@ effectIt.effect("cancels recovered synchronous setup and unblocks the awaiting r
   }).pipe(Effect.provide(layerRealGit), Effect.scoped),
 );
 
+effectIt.effect.each([
+  "failed",
+  "lost its result",
+  "cancelled",
+  "stopped with the server",
+] as const)("runs recovered setup again on a follow-up after the last attempt %s", (ending) =>
+  Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+    const gitWorkflow = yield* GitWorkflow.GitWorkflowService;
+    const root = yield* fs.realPath(
+      yield* fs.makeTempDirectoryScoped({ prefix: "t3-recovered-setup-again-" }),
+    );
+    const project = path.join(root, "project");
+    const worktreesDir = path.join(root, "worktrees");
+    const checkout = path.join(worktreesDir, "project", "checkout");
+    const dbPath = yield* initOwnershipDb(path.join(root, "state"));
+    yield* fs.makeDirectory(project);
+    makeGitProject(project);
+    gitSync(project, ["worktree", "add", "-q", "-b", "feature/restore", checkout]);
+    const worktreePath = yield* fs.realPath(checkout);
+    yield* seedReleaseStageInDatabase(dbPath, {
+      worktreePath,
+      state: "active",
+      releaseStage: "setup",
+      request: {
+        threadId: ThreadId.make("thread-native-account-command"),
+        runId: RunId.make("finished"),
+        worktreePath,
+        branch: "feature/restore",
+        durableRef: "refs/heads/main",
+        identity: "removed checkout",
+        head: "1".repeat(40),
+      },
+    });
+    let attempts = 0;
+    const setupProcessProbe: SetupProcessProbeShape = {
+      hostname: () => "test-host",
+      captureStartTime: () => Effect.succeed("Mon Dec 21 10:00:00 2026"),
+      checkStopped: () => Effect.succeed("stopped"),
+    };
+    const harness = makeLocalCommandHarness({
+      text: "Continue",
+      nativeTurn: true,
+      fileSystem: fs,
+      worktreesDir,
+      worktreePath,
+      workspaceRoot: project,
+      gitWorkflow,
+      setupProcessProbe,
+      runSetup: (input) =>
+        Effect.gen(function* () {
+          attempts += 1;
+          expect(yield* input.beforeDispatch!("install", "install", "setup-install")).toBe(true);
+          expect(yield* input.beforeWrite!(5432)).toBe(true);
+          const first = attempts === 1;
+          const unfinished = ending === "cancelled" || ending === "stopped with the server";
+          return {
+            status: "started",
+            scriptId: "install",
+            scriptName: "Install",
+            scriptCommand: "install",
+            terminalId: "setup-install",
+            cwd: worktreePath,
+            async: false,
+            completion:
+              first && unfinished
+                ? Effect.never
+                : Effect.succeed({
+                    exitCode: !first ? 0 : ending === "lost its result" ? null : 1,
+                    durationMs: 0,
+                  }),
+            cancel: Effect.succeed(true),
+          } as const;
+        }),
+    });
+    const original = harness.projection();
+    if (ending === "failed" || ending === "lost its result") {
+      yield* harness.startWithRetry;
+    } else {
+      yield* harness.withRuntime(
+        Effect.gen(function* () {
+          const starter = yield* ProviderTurnStart.ProviderTurnStartServiceV2;
+          const tracker = yield* WorktreeSetupTracker.WorktreeSetupTracker;
+          const start = yield* starter
+            .start({ threadId: original.thread.id, runId: original.runs[0]!.id, willRetry: true })
+            .pipe(Effect.forkScoped);
+          yield* tracker.stream(original.thread.id).pipe(
+            Stream.filter((snapshot) => snapshot?.setupScript != null),
+            Stream.runHead,
+          );
+          if (ending === "cancelled") {
+            expect(yield* tracker.cancel(original.thread.id)).toBe(true);
+            yield* Fiber.join(start);
+          } else {
+            yield* Fiber.interrupt(start);
+          }
+        }),
+      );
+    }
+    const followUp = (base: OrchestrationV2ThreadProjection, suffix: string) => {
+      const baseRun = base.runs.at(-1)!;
+      const nextRunId = RunId.make(`${baseRun.id}-follow-up-${suffix}`);
+      const nextMessageId = MessageId.make(`${baseRun.userMessageId}-follow-up-${suffix}`);
+      const nextAttemptId = RunAttemptId.make(`${baseRun.activeAttemptId}-follow-up-${suffix}`);
+      return {
+        ...base,
+        runs: [
+          ...base.runs.slice(0, -1),
+          {
+            ...baseRun,
+            id: nextRunId,
+            userMessageId: nextMessageId,
+            activeAttemptId: nextAttemptId,
+          },
+        ],
+        messages: base.messages.map((m) =>
+          m.id === baseRun.userMessageId ? { ...m, id: nextMessageId, runId: nextRunId } : m,
+        ),
+        attempts: base.attempts.map((a) =>
+          a.id === baseRun.activeAttemptId ? { ...a, id: nextAttemptId, runId: nextRunId } : a,
+        ),
+      };
+    };
+    const stopped = yield* getWorkspaceInDatabase(dbPath, worktreePath);
+    expect(stopped?.releaseStage).toBe("setup");
+    expect(parseSetupSettled(stopped?.releaseClaimToken)).toEqual({
+      v: 1,
+      runId: original.runs[0]!.id,
+      messageId: original.runs[0]!.userMessageId,
+    });
+    expect(harness.open).not.toHaveBeenCalled();
+
+    // Retrying the same message/run (including multi-hop restart continuations) must not dispatch setup twice.
+    harness.setProjection(original);
+    yield* harness.startWithRetry;
+    expect(attempts).toBe(1);
+    expect(harness.open).not.toHaveBeenCalled();
+
+    const baseRun = original.runs[0]!;
+    const cont1Id = RunId.make("run-cont-hop-1");
+    const cont2Id = RunId.make("run-cont-hop-2");
+    const cont2MsgId = MessageId.make("message-cont-hop-2");
+    const cont2AttemptId = RunAttemptId.make("attempt-cont-hop-2");
+    harness.setProjection({
+      ...original,
+      runs: [
+        baseRun,
+        {
+          ...baseRun,
+          id: cont1Id,
+          ordinal: 2,
+          restartContinuationOfRunId: baseRun.id,
+        },
+        {
+          ...baseRun,
+          id: cont2Id,
+          ordinal: 3,
+          userMessageId: cont2MsgId,
+          activeAttemptId: cont2AttemptId,
+          restartContinuationOfRunId: cont1Id,
+        },
+      ],
+      messages: [
+        ...original.messages,
+        {
+          ...original.messages.find((m) => m.id === baseRun.userMessageId)!,
+          id: cont2MsgId,
+          runId: cont2Id,
+        },
+      ],
+      attempts: [
+        ...original.attempts,
+        {
+          ...original.attempts.find((a) => a.id === baseRun.activeAttemptId)!,
+          id: cont2AttemptId,
+          runId: cont2Id,
+        },
+      ],
+    });
+    yield* harness.startWithRetry;
+    expect(attempts).toBe(1);
+    expect(harness.open).not.toHaveBeenCalled();
+
+    // A genuinely new follow-up message runs setup again and opens the provider.
+    harness.setProjection(followUp(original, "1"));
+    yield* harness.startWithRetry;
+    expect(attempts).toBe(2);
+    expect(harness.open).toHaveBeenCalledOnce();
+    expect((yield* getWorkspaceInDatabase(dbPath, worktreePath))?.releaseStage).toBeNull();
+  }).pipe(Effect.provide(layerRealGit), Effect.scoped),
+);
+
 effectIt.effect(
-  "settles an automatic start on its first disk refusal even with retries enabled",
+  "settles a lost setup completion in the effect worker with one dispatch per message until a follow-up",
+  () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const gitWorkflow = yield* GitWorkflow.GitWorkflowService;
+      const root = yield* fs.realPath(
+        yield* fs.makeTempDirectoryScoped({ prefix: "t3-setup-worker-once-" }),
+      );
+      const project = path.join(root, "project");
+      const worktreesDir = path.join(root, "worktrees");
+      const checkout = path.join(worktreesDir, "project", "checkout");
+      const dbPath = yield* initOwnershipDb(path.join(root, "state"));
+      yield* fs.makeDirectory(project);
+      makeGitProject(project);
+      gitSync(project, ["worktree", "add", "-q", "-b", "feature/restore", checkout]);
+      const worktreePath = yield* fs.realPath(checkout);
+      yield* seedReleaseStageInDatabase(dbPath, {
+        worktreePath,
+        state: "active",
+        releaseStage: "setup",
+        request: {
+          threadId: ThreadId.make("thread-native-account-command"),
+          runId: RunId.make("finished"),
+          worktreePath,
+          branch: "feature/restore",
+          durableRef: "refs/heads/main",
+          identity: "removed checkout",
+          head: "1".repeat(40),
+        },
+      });
+      let attempts = 0;
+      const harness = makeLocalCommandHarness({
+        text: "Continue",
+        nativeTurn: true,
+        fileSystem: fs,
+        worktreesDir,
+        worktreePath,
+        workspaceRoot: project,
+        gitWorkflow,
+        setupProcessProbe: {
+          hostname: () => "test-host",
+          captureStartTime: () => Effect.succeed("Mon Dec 21 10:00:00 2026"),
+          checkStopped: () => Effect.succeed("stopped"),
+        },
+        runSetup: (input) =>
+          Effect.gen(function* () {
+            attempts += 1;
+            expect(yield* input.beforeDispatch!("install", "install", "setup-install")).toBe(true);
+            expect(yield* input.beforeWrite!(6100 + attempts)).toBe(true);
+            return {
+              status: "started",
+              scriptId: "install",
+              scriptName: "Install",
+              scriptCommand: "install",
+              terminalId: "setup-install",
+              cwd: worktreePath,
+              async: false,
+              completion: Effect.succeed({
+                exitCode: attempts === 1 ? null : 0,
+                durationMs: 0,
+              }),
+              cancel: Effect.succeed(true),
+            } as const;
+          }),
+      });
+      const original = harness.projection();
+      yield* Effect.gen(function* () {
+        const worker = yield* EffectWorker.OrchestrationEffectWorkerV2;
+        const { storedEffect } = yield* enqueueStart(original);
+        yield* worker.drain();
+        yield* TestClock.adjust("5 seconds");
+        expect(yield* worker.drain()).toBe(0);
+        expect(yield* storedEffect).toMatchObject({ status: "succeeded", attemptCount: 1 });
+        expect(attempts).toBe(1);
+        expect(harness.open).not.toHaveBeenCalled();
+        expect(harness.projection().runs.at(-1)?.status).toBe("failed");
+
+        // Automatic retry of the same original run/message (e.g. RestartContinuation) must not re-dispatch setup.
+        harness.setProjection(original);
+        const outbox = yield* EffectOutbox.EffectOutboxV2;
+        yield* outbox.enqueue([
+          {
+            id: "effect:same-run-restart-retry",
+            commandId: CommandId.make("command:same-run-restart-retry"),
+            threadId: original.thread.id,
+            request: { type: "provider-turn.start", runId: original.runs.at(-1)!.id },
+          },
+        ]);
+        yield* worker.drain();
+        expect(attempts).toBe(1);
+        expect(harness.open).not.toHaveBeenCalled();
+
+        // A genuinely new follow-up message now runs setup once and opens the provider.
+        const baseRun = original.runs.at(-1)!;
+        const followUpRunId = RunId.make(`${baseRun.id}-follow-up-2`);
+        const followUpMessageId = MessageId.make(`${baseRun.userMessageId}-follow-up-2`);
+        const followUpAttemptId = RunAttemptId.make(`${baseRun.activeAttemptId}-follow-up-2`);
+        harness.setProjection({
+          ...original,
+          runs: [
+            ...original.runs.slice(0, -1),
+            {
+              ...baseRun,
+              id: followUpRunId,
+              userMessageId: followUpMessageId,
+              activeAttemptId: followUpAttemptId,
+            },
+          ],
+          messages: original.messages.map((m) =>
+            m.id === baseRun.userMessageId
+              ? { ...m, id: followUpMessageId, runId: followUpRunId }
+              : m,
+          ),
+          attempts: original.attempts.map((a) =>
+            a.id === baseRun.activeAttemptId
+              ? { ...a, id: followUpAttemptId, runId: followUpRunId }
+              : a,
+          ),
+        });
+        yield* outbox.enqueue([
+          {
+            id: "effect:follow-up-start",
+            commandId: CommandId.make("command:follow-up-start"),
+            threadId: original.thread.id,
+            request: { type: "provider-turn.start", runId: followUpRunId },
+          },
+        ]);
+        yield* worker.drain();
+        expect(attempts).toBe(2);
+        expect(harness.open).toHaveBeenCalledOnce();
+        expect((yield* getWorkspaceInDatabase(dbPath, worktreePath))?.releaseStage).toBeNull();
+      }).pipe(Effect.provide(layerStartEffectWorker(harness)));
+    }).pipe(Effect.provide(layerRealGit), Effect.scoped),
+);
+
+effectIt.effect.each([
+  "cancelled",
+  "lost its result",
+  "shell exited with surviving descendant",
+] as const)(
+  "keeps the setup claim held when termination is not confirmed (%s) and retries once confirmed stopped",
+  (ending) =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const gitWorkflow = yield* GitWorkflow.GitWorkflowService;
+      const root = yield* fs.realPath(
+        yield* fs.makeTempDirectoryScoped({ prefix: "t3-setup-hold-unconfirmed-" }),
+      );
+      const project = path.join(root, "project");
+      const worktreesDir = path.join(root, "worktrees");
+      const checkout = path.join(worktreesDir, "project", "checkout");
+      const dbPath = yield* initOwnershipDb(path.join(root, "state"));
+      yield* fs.makeDirectory(project);
+      makeGitProject(project);
+      gitSync(project, ["worktree", "add", "-q", "-b", "feature/restore", checkout]);
+      const worktreePath = yield* fs.realPath(checkout);
+      yield* seedReleaseStageInDatabase(dbPath, {
+        worktreePath,
+        state: "active",
+        releaseStage: "setup",
+        request: {
+          threadId: ThreadId.make("thread-native-account-command"),
+          runId: RunId.make("finished"),
+          worktreePath,
+          branch: "feature/restore",
+          durableRef: "refs/heads/main",
+          identity: "removed checkout",
+          head: "1".repeat(40),
+        },
+      });
+      let attempts = 0;
+      let terminalConfirmedStopped = ending === "shell exited with surviving descendant";
+      let processState: "running" | "stopped" = "running";
+      const harness = makeLocalCommandHarness({
+        text: "Continue",
+        nativeTurn: true,
+        fileSystem: fs,
+        worktreesDir,
+        worktreePath,
+        workspaceRoot: project,
+        gitWorkflow,
+        closeAndConfirmStopped: () => Effect.succeed(terminalConfirmedStopped),
+        setupProcessProbe: {
+          hostname: () => "test-host",
+          captureStartTime: () => Effect.succeed("Mon Dec 21 10:00:00 2026"),
+          checkStopped: () => Effect.succeed(processState),
+        },
+        runSetup: (input) =>
+          Effect.gen(function* () {
+            attempts += 1;
+            expect(yield* input.beforeDispatch!("install", "install", "setup-install")).toBe(true);
+            expect(yield* input.beforeWrite!(7777)).toBe(true);
+            return {
+              status: "started",
+              scriptId: "install",
+              scriptName: "Install",
+              scriptCommand: "install",
+              terminalId: "setup-install",
+              cwd: worktreePath,
+              async: false,
+              completion:
+                attempts === 1 && ending === "cancelled"
+                  ? Effect.never
+                  : Effect.succeed({ exitCode: attempts === 1 ? null : 0, durationMs: 0 }),
+              cancel: Effect.succeed(
+                attempts > 1 || ending === "shell exited with surviving descendant",
+              ),
+            } as const;
+          }),
+      });
+      const original = harness.projection();
+      const makeFollowUp = (suffix: string): OrchestrationV2ThreadProjection => {
+        const baseRun = original.runs.at(-1)!;
+        const nextRunId = RunId.make(`${baseRun.id}-follow-up-${suffix}`);
+        const nextMessageId = MessageId.make(`${baseRun.userMessageId}-follow-up-${suffix}`);
+        const nextAttemptId = RunAttemptId.make(`${baseRun.activeAttemptId}-follow-up-${suffix}`);
+        return {
+          ...original,
+          runs: [
+            ...original.runs.slice(0, -1),
+            {
+              ...baseRun,
+              id: nextRunId,
+              userMessageId: nextMessageId,
+              activeAttemptId: nextAttemptId,
+            },
+          ],
+          messages: original.messages.map((m) =>
+            m.id === baseRun.userMessageId ? { ...m, id: nextMessageId, runId: nextRunId } : m,
+          ),
+          attempts: original.attempts.map((a) =>
+            a.id === baseRun.activeAttemptId ? { ...a, id: nextAttemptId, runId: nextRunId } : a,
+          ),
+        };
+      };
+      if (ending !== "cancelled") {
+        yield* harness.startWithRetry;
+      } else {
+        yield* harness.withRuntime(
+          Effect.gen(function* () {
+            const starter = yield* ProviderTurnStart.ProviderTurnStartServiceV2;
+            const tracker = yield* WorktreeSetupTracker.WorktreeSetupTracker;
+            const start = yield* starter
+              .start({ threadId: original.thread.id, runId: original.runs[0]!.id, willRetry: true })
+              .pipe(Effect.forkScoped);
+            yield* tracker.stream(original.thread.id).pipe(
+              Stream.filter((snapshot) => snapshot?.setupScript != null),
+              Stream.runHead,
+            );
+            expect(yield* tracker.cancel(original.thread.id)).toBe(true);
+            yield* Fiber.join(start);
+          }),
+        );
+      }
+
+      const held = yield* getWorkspaceInDatabase(dbPath, worktreePath);
+      expect(held?.releaseStage).toBe("setup");
+      expect(parseSetupProcessProof(held?.releaseClaimToken)).toMatchObject({
+        host: "test-host",
+        pid: 7777,
+        terminalId: "setup-install",
+        runId: original.runs[0]!.id,
+        messageId: original.runs[0]!.userMessageId,
+      });
+
+      // While the terminal or OS process cannot be proven stopped, a follow-up stays held (no second dispatch).
+      harness.setProjection(makeFollowUp("blocked-1"));
+      yield* harness.startWithRetry;
+      expect(attempts).toBe(1);
+      expect(harness.open).not.toHaveBeenCalled();
+
+      // Even after TerminalManager confirms exit, a still-running OS process keeps setup held.
+      terminalConfirmedStopped = true;
+      harness.setProjection(makeFollowUp("blocked-2"));
+      yield* harness.startWithRetry;
+      expect(attempts).toBe(1);
+      expect(harness.open).not.toHaveBeenCalled();
+
+      // Once stopped, retrying the SAME original run/message still transitions to settled without re-dispatching.
+      processState = "stopped";
+      harness.setProjection(original);
+      yield* harness.startWithRetry;
+      expect(attempts).toBe(1);
+      expect(harness.open).not.toHaveBeenCalled();
+      expect(
+        parseSetupSettled((yield* getWorkspaceInDatabase(dbPath, worktreePath))?.releaseClaimToken),
+      ).toEqual({
+        v: 1,
+        runId: original.runs[0]!.id,
+        messageId: original.runs[0]!.userMessageId,
+      });
+
+      // A genuinely new follow-up message now succeeds.
+      harness.setProjection(makeFollowUp("ready"));
+      yield* harness.startWithRetry;
+      expect(attempts).toBe(2);
+      expect(harness.open).toHaveBeenCalledOnce();
+      expect((yield* getWorkspaceInDatabase(dbPath, worktreePath))?.releaseStage).toBeNull();
+    }).pipe(Effect.provide(layerRealGit), Effect.scoped),
+);
+
+effectIt.effect(
+  "keeps an automatic start pending on a disk refusal before a provider or setup runs",
   () =>
     Effect.gen(function* () {
       const fileSystem = yield* FileSystem.FileSystem;
@@ -4493,13 +5116,12 @@ effectIt.effect(
           }),
         ),
       );
-      yield* harness.startWithRetry;
+      const result = yield* Effect.result(harness.startWithRetry);
+      expect(result._tag).toBe("Failure");
       expect(harness.createWorktree).toHaveBeenCalledOnce();
       expect(harness.open).not.toHaveBeenCalled();
-      expect(harness.projection().runs.at(-1)?.status).toBe("failed");
-      expect(harness.projection().turnItems.at(-1)).toMatchObject({
-        failure: { message: expect.stringContaining("worktree volume has 42 bytes free") },
-      });
+      expect(harness.projection().runs.at(-1)?.status).toBe("starting");
+      expect(harness.events).toHaveLength(0);
     }).pipe(Effect.provide(NodeServices.layer), Effect.scoped),
 );
 
@@ -4689,7 +5311,9 @@ effectIt.effect(
           type: "error",
           failure: {
             code: "workspace_missing:circuit_open",
-            message: expect.stringContaining("the last automatic recovery failed"),
+            message: expect.stringContaining(
+              "automatic recovery is waiting for the checkout to change or the retry delay to expire",
+            ),
           },
         },
       ]);

@@ -1,3 +1,8 @@
+import type { Project } from "@t3tools/contracts/project";
+import * as WorkspaceGuard from "./workspace/WorkspaceGuard.ts";
+import * as ProjectService from "./project/ProjectService.ts";
+import { DeviceService } from "./device/DeviceService.ts";
+import { PreviewManager } from "./preview/Manager.ts";
 import {
   CheckpointScopeId,
   EnvironmentId,
@@ -73,11 +78,13 @@ import { BackupLinks, verifyCopies } from "./workspace/worktreeBackup.ts";
 import * as ParkedWork from "./orchestration-v2/ParkedWork.ts";
 import * as VcsProcess from "./vcs/VcsProcess.ts";
 import {
+  inspectQueueCheckout,
   queueWorktreeRelease,
   readWorktreeReleaseQueueHealth,
   recoverInterruptedWorktree,
 } from "./workspace/worktreeRelease.ts";
 import {
+  SETUP_PREPARING_PREFIX,
   WorktreeOwnershipError,
   WorktreeOwnershipStore,
   decodeReleaseRequest,
@@ -85,6 +92,8 @@ import {
   releaseDigest,
   layer as worktreeOwnershipStoreLayer,
 } from "./workspace/WorktreeOwnershipStore.ts";
+import { retireSavedWorkPin } from "./workspace/worktreeProvenance.ts";
+import { encodeSetupProcessProof } from "./workspace/setupClaimProof.ts";
 import * as StorageCleanup from "./storageCleanup.ts";
 import * as CheckpointCaptureIndex from "./vcs/checkpointCaptureIndex.ts";
 import * as GitVcsDriver from "./vcs/GitVcsDriver.ts";
@@ -92,6 +101,7 @@ import { DEFAULT_MAX_OUTPUT_BYTES } from "./vcs/VcsProcess.ts";
 import * as TaskFolders from "./workspace/TaskFolders.ts";
 import { layerTaskFoldersWithGit } from "./workspace/TaskFolders.testkit.ts";
 import {
+  disposableBranchControl,
   prepareLinkedWorktreeRemoval,
   windowsRemovalPlanName,
   windowsRemovalStage,
@@ -111,7 +121,11 @@ import * as ProviderSessionManager from "./orchestration-v2/ProviderSessionManag
 import * as ProjectStore from "./orchestration-v2/ProjectStore.ts";
 import * as ThreadCommandExecutor from "./orchestration-v2/ThreadCommandExecutor.ts";
 import { resultFingerprint } from "./orchestration-v2/taskResultReadEvidence.ts";
-import { recordDelegateReceipt } from "./peer/DelegateResultReceipt.ts";
+import {
+  delegateResultReceipt,
+  peerResultHold,
+  recordDelegateReceipt,
+} from "./peer/DelegateResultReceipt.ts";
 import * as Orchestrator from "./orchestration-v2/Orchestrator.ts";
 import * as ThreadManagement from "./orchestration-v2/ThreadManagementService.ts";
 import * as TerminalManager from "./terminal/Manager.ts";
@@ -1600,11 +1614,332 @@ const savedWorkFixture = Effect.fn("test.savedWorkFixture")(function* (
 });
 
 it.live(
+  "automatically saves completed work after its last terminal exits without settling the chat",
+  () =>
+    runCleanupTest(
+      Effect.gen(function* () {
+        const fixture = yield* savedWorkFixture();
+        const { service, owner, head, worktree, fs, list } = fixture;
+        fixture.setThreads([
+          { ...owner, settledAt: null, settledReason: null, settledOverride: null },
+        ]);
+        yield* fixture.openTerminal({ cwd: worktree, worktreePath: worktree });
+        yield* fixture.activate(Stream.empty);
+        yield* service.reports.pipe(
+          Stream.filter((report) => report !== null),
+          Stream.take(1),
+          Stream.runDrain,
+        );
+        yield* service.drain;
+        expect(yield* fs.exists(worktree)).toBe(true);
+        yield* fixture.closeTerminal({ threadId: owner.id, terminalId: "terminal-1" });
+        yield* service.drain;
+        expect(yield* list).toMatchObject({ state: "saved", head });
+        expect(yield* fs.exists(worktree)).toBe(false);
+        expect((yield* service.runNow).counts.removed).toBe(0);
+      }),
+    ),
+);
+
+it.live.each(["device", "preview"] as const)("keeps a checkout with a live %s", (kind) =>
+  runCleanupTest(
+    Effect.gen(function* () {
+      const fixture = yield* savedWorkFixture();
+      yield* fixture.activate(Stream.empty);
+      yield* fixture.service.reports.pipe(
+        Stream.filter((report) => report !== null),
+        Stream.take(1),
+        Stream.runDrain,
+      );
+      yield* fixture.service.drain;
+      expect(yield* fixture.fs.exists(fixture.worktree)).toBe(true);
+    }).pipe(
+      Effect.provide(
+        Layer.merge(
+          Layer.mock(DeviceService)({
+            subscribe: Effect.never,
+            sessionsForThread: (threadId) =>
+              Effect.succeed(
+                kind === "device"
+                  ? [
+                      {
+                        threadId,
+                        hostId: "local",
+                        deviceId: "test",
+                        platform: "android" as const,
+                        openedAt: "2026-12-20T00:00:00Z",
+                      },
+                    ]
+                  : [],
+              ),
+          }),
+          Layer.mock(PreviewManager)({
+            list: ({ threadId }) =>
+              Effect.succeed({
+                serverEpoch: "test",
+                revision: 1,
+                sessions:
+                  kind === "preview"
+                    ? [
+                        {
+                          threadId,
+                          tabId: "tab",
+                          navStatus: { _tag: "Idle" as const },
+                          canGoBack: false,
+                          canGoForward: false,
+                          updatedAt: "2026-12-20T00:00:00Z",
+                        },
+                      ]
+                    : [],
+              }),
+            events: Stream.empty,
+          }),
+        ),
+      ),
+    ),
+  ),
+);
+it.effect("reads nothing on a quiet minute and still picks up a queued release", () =>
+  runCleanupTest(
+    Effect.gen(function* () {
+      yield* TestClock.setTime(NOW_MS);
+      const fixture = yield* cleanupFixture();
+      const { service } = fixture;
+      fixture.disable();
+      yield* fixture.activate(Stream.empty);
+      yield* service.reports.pipe(
+        Stream.filter((report) => report !== null),
+        Stream.take(1),
+        Stream.runDrain,
+      );
+      yield* service.drain;
+      const work = () => ({ reads: fixture.snapshotReads(), git: fixture.gitInspections() });
+      const before = work();
+      const report = yield* service.latestReport;
+      for (let minute = 0; minute < 3; minute++) {
+        yield* TestClock.adjust("1 minute");
+        yield* service.drain;
+      }
+      expect({ ...work(), report: yield* service.latestReport }).toEqual({ ...before, report });
+      const runId = RunId.make("queued-run");
+      const owner = shell({
+        branch: "feature",
+        worktreePath: fixture.worktree,
+        status: "completed",
+        latestRunId: runId,
+        latestRunCompletedAt: at(0),
+      });
+      fixture.setThreads([owner]);
+      yield* queueWorktreeRelease({
+        stateDir: fixture.config.stateDir,
+        threadId: owner.id,
+        runId,
+        worktreePath: fixture.worktree,
+        durableRef: "refs/heads/main",
+      });
+      yield* TestClock.adjust("1 minute");
+      yield* service.drain;
+      expect(yield* service.latestReport).not.toBe(report);
+    }),
+  ),
+);
+it.live.each(["disposable", "user", "reused", "late delivery", "other owner"] as const)(
+  "automatically retires only a delivered app branch and recovers its exact commit (%s)",
+  (kind) =>
+    runCleanupTest(
+      Effect.gen(function* () {
+        const fixture = yield* savedWorkFixture();
+        const { repo, worktree, command, owner, service, head, list, fs } = fixture;
+        const live = yield* inspectQueueCheckout(worktree, "feature");
+        const control = yield* disposableBranchControl(
+          NodePath.join(repo, ".git"),
+          "feature",
+          owner.id,
+          live!.identity,
+        );
+        if (kind !== "user") yield* command(repo, ["update-ref", control!.ref, control!.created]);
+        // A top-level chat settles by one of the automatic rules, never as a handed-back child.
+        const delivered = { ...owner, settledReason: "inactivity" } as const;
+        const later = kind === "late delivery" || kind === "other owner";
+        if (!later) {
+          yield* command(repo, ["merge", "--ff-only", "feature"]);
+          fixture.setThreads([delivered]);
+        }
+        yield* fixture.activate(Stream.empty);
+        yield* service.reports.pipe(
+          Stream.filter((r) => r !== null),
+          Stream.take(1),
+          Stream.runDrain,
+        );
+        yield* service.drain;
+        if (later) {
+          expect((yield* command(repo, ["branch", "--list", "feature"])).stdout.trim()).toBe(
+            "feature",
+          );
+          yield* command(repo, ["merge", "--ff-only", "feature"]);
+          fixture.setThreads(
+            kind === "other owner"
+              ? [delivered, { ...owner, id: ThreadId.make("thread-2"), worktreePath: null }]
+              : [delivered],
+          );
+          yield* fixture.closeTerminal({ threadId: owner.id, terminalId: "terminal-1" });
+          yield* service.drain;
+        }
+        const saved = yield* list;
+        expect(saved).toMatchObject({ state: "saved", head });
+        expect((yield* command(repo, ["branch", "--list", "feature"])).stdout.trim()).toBe(
+          kind === "user" || kind === "other owner" ? "feature" : "",
+        );
+        if (kind === "reused") yield* command(repo, ["branch", "feature", "main~1"]);
+        const result = yield* Effect.result(
+          service.worktreeQueueAction({
+            threadId: owner.id,
+            generation: saved.generation,
+            action: "resume",
+          }),
+        );
+        if (kind === "reused") {
+          expect(result._tag).toBe("Failure");
+          expect(yield* fs.exists(worktree)).toBe(false);
+        } else {
+          expect(result._tag).toBe("Success");
+          expect((yield* command(worktree, ["rev-parse", "HEAD"])).stdout.trim()).toBe(head);
+        }
+      }),
+    ),
+);
+it.live(
+  "revisits a mixed backlog without waking readers, repeating releases or requesting Resume",
+  () =>
+    runCleanupTest(
+      Effect.gen(function* () {
+        const fixture = yield* savedWorkFixture();
+        const { repo, owner, service, worktree, fs, command, head, ownershipStore } = fixture;
+        const add = Effect.fnUntraced(function* (branch: string) {
+          const worktreePath = NodePath.join(NodePath.dirname(worktree), branch);
+          yield* command(repo, ["worktree", "add", "-q", "-b", branch, worktreePath, head]);
+          const id = ThreadId.make("work-" + branch);
+          return {
+            ...owner,
+            id,
+            branch,
+            worktreePath,
+            latestRunId: RunId.make("run-" + branch),
+            lineage: { ...owner.lineage, rootThreadId: id },
+          };
+        });
+        const busy = yield* add("busy");
+        const privateWork = yield* add("private");
+        const shared = yield* add("shared");
+        const secret = NodePath.join(privateWork.worktreePath, ".env");
+        yield* fs.writeFileString(secret, "keep local\n");
+        fixture.setThreads([
+          owner,
+          busy,
+          privateWork,
+          shared,
+          { ...shared, id: ThreadId.make("co-owner") },
+        ]);
+        yield* fixture.openTerminal({
+          threadId: busy.id,
+          cwd: busy.worktreePath,
+          worktreePath: busy.worktreePath,
+        });
+        yield* fixture.activate(Stream.empty);
+        yield* service.reports.pipe(
+          Stream.filter((report) => report !== null),
+          Stream.take(1),
+          Stream.runDrain,
+        );
+        yield* service.drain;
+        const states = service
+          .worktreeQueue({})
+          .pipe(
+            Effect.map(({ entries }) =>
+              Object.fromEntries(entries.map(({ threadId, state }) => [threadId, state])),
+            ),
+          );
+        expect(yield* states).toMatchObject({
+          [owner.id]: "saved",
+          [busy.id]: "parked",
+          [privateWork.id]: "parked",
+          [shared.id]: "parked",
+        });
+        const original = (yield* ownershipStore.getWorkspace(worktree))?.requestJson;
+        expect(original).toBeTruthy();
+        const rescan = fixture
+          .closeTerminal({ threadId: busy.id, terminalId: "terminal-1" })
+          .pipe(Effect.andThen(service.drain));
+        yield* rescan;
+        yield* rescan;
+        expect(yield* states).toMatchObject({
+          [owner.id]: "saved",
+          [busy.id]: "saved",
+          [privateWork.id]: "parked",
+          [shared.id]: "parked",
+        });
+        expect((yield* ownershipStore.getWorkspace(worktree))?.requestJson).toBe(original);
+        expect(yield* fs.exists(worktree)).toBe(false);
+        expect(yield* fs.exists(busy.worktreePath)).toBe(false);
+        expect(yield* fs.readFileString(secret)).toBe("keep local\n");
+        expect(yield* fs.exists(shared.worktreePath)).toBe(true);
+        const guardLayer = WorkspaceGuard.layer.pipe(
+          Layer.provide(
+            Layer.mergeAll(
+              Layer.mock(ProjectService.ProjectService)({
+                getById: (id) => Effect.succeedSome({ id, workspaceRoot: repo } as Project),
+              }),
+              Layer.mock(GitWorkflowService.GitWorkflowService)({}),
+              Layer.mock(TaskFolders.TaskFolders)({ find: () => Effect.succeed(null) }),
+              Settings.layerTest(),
+            ),
+          ),
+        );
+        const guard = yield* WorkspaceGuard.WorkspaceGuard.pipe(Effect.provide(guardLayer));
+        for (const checkout of [owner, busy]) {
+          yield* Effect.all(
+            [
+              guard.ensure(checkout, { entryPoint: "send" }),
+              guard.ensure(checkout, { entryPoint: "terminal" }),
+            ],
+            { concurrency: 2 },
+          );
+          expect(
+            (yield* command(checkout.worktreePath!, ["rev-parse", "HEAD"])).stdout.trim(),
+          ).toBe(head);
+          expect(
+            (yield* command(checkout.worktreePath!, ["branch", "--show-current"])).stdout.trim(),
+          ).toBe(checkout.branch);
+        }
+        expect((yield* command(repo, ["branch", "--show-current"])).stdout.trim()).toBe("main");
+      }),
+    ),
+);
+
+it.live("keeps an explicit project opt-out during startup reconciliation", () =>
+  runCleanupTest(
+    Effect.gen(function* () {
+      const fixture = yield* savedWorkFixture();
+      fixture.setSettings({ worktreeCleanup: { mode: "off" } });
+      yield* fixture.activate(Stream.empty);
+      yield* fixture.service.reports.pipe(
+        Stream.filter((report) => report !== null),
+        Stream.take(1),
+        Stream.runDrain,
+      );
+      yield* fixture.service.drain;
+      expect(yield* fixture.list).toMatchObject({ state: "parked" });
+      expect(yield* fixture.fs.exists(fixture.worktree)).toBe(true);
+    }),
+  ),
+);
+
+it.live(
   "saves a parked branch locally and resumes its exact commit without changing the project",
   () =>
     runCleanupTest(
       Effect.gen(function* () {
-        const { service, worktree, fs, command, repo, head, owner, list, unload } =
+        const { service, ownershipStore, worktree, fs, command, repo, head, owner, list, unload } =
           yield* savedWorkFixture();
         yield* unload;
         expect(yield* list).toMatchObject({ state: "queued", action: "cancel", head });
@@ -1634,6 +1969,35 @@ it.live(
           "unfinished\n",
         );
         expect((yield* command(repo, ["rev-parse", "HEAD"])).stdout.trim()).toBe(main);
+        expect(yield* list).toMatchObject({
+          state: "restoring",
+          hold: "Setup will run on the next message.",
+          action: null,
+        });
+        const setupRow = yield* ownershipStore.getWorkspace(worktree);
+        expect(
+          yield* ownershipStore.setReleaseStage({
+            worktreePath: worktree,
+            state: "active",
+            releaseStage: "setup",
+            expectedReleaseStage: "setup",
+            expectedRequestJson: setupRow!.requestJson!,
+            nextSetupToken: encodeSetupProcessProof({
+              v: 1,
+              token: "setup-proof",
+              host: "queue-host",
+              pid: 8888,
+              recordedAt: 1_700_000_000_000,
+              startTime: null,
+              terminalId: "setup-install",
+            }),
+          }),
+        ).toBe(true);
+        expect(yield* list).toMatchObject({
+          state: "restoring",
+          hold: "An earlier setup process (PID 8888 on queue-host) could not be confirmed stopped. Wait for it to finish or stop it, then send a follow-up.",
+          action: null,
+        });
       }),
     ),
 );
@@ -1777,7 +2141,8 @@ it.live(
   () =>
     runCleanupTest(
       Effect.gen(function* () {
-        const { service, worktree, fs, owner, list, unload, command } = yield* savedWorkFixture();
+        const { service, worktree, fs, owner, list, unload, command, activate } =
+          yield* savedWorkFixture();
         yield* unload;
         const queued = yield* list;
         yield* service.worktreeQueueAction({
@@ -1785,6 +2150,14 @@ it.live(
           generation: queued.generation,
           action: "cancel",
         });
+        yield* activate(Stream.empty);
+        yield* service.reports.pipe(
+          Stream.filter((report) => report !== null),
+          Stream.take(1),
+          Stream.runDrain,
+        );
+        yield* service.drain;
+        expect((yield* list).state).toBe("parked");
         yield* command(worktree, ["commit", "--allow-empty", "-m", "later"]);
         expect((yield* Effect.result(unload))._tag).toBe("Failure");
         yield* service.runNow;
@@ -3404,11 +3777,12 @@ fs.writeFileSync("node_modules/seen-inputs.json", JSON.stringify(Object.fromEntr
             T3CODE_PROJECT_ROOT: repo,
             PATH: fixturePackageManager + NodePath.delimiter + hostPath,
           };
-          const setupCommand = (
-            JSON.parse(yield* fs.readFileString(NodePath.join(worktree, "t3.json"))) as {
-              scripts: Array<{ command: string; runOnWorktreeCreate?: boolean }>;
-            }
-          ).scripts.find((script) => script.runOnWorktreeCreate)?.command!;
+          const setupCommand =
+            (
+              JSON.parse(yield* fs.readFileString(NodePath.join(worktree, "t3.json"))) as {
+                scripts: Array<{ command: string; runOnWorktreeCreate?: boolean }>;
+              }
+            ).scripts.find((script) => script.runOnWorktreeCreate)?.command ?? "";
           expect(setupCommand).toBe("node scripts/setup-worktree.ts");
           const runSetup = (repeat = false, cwd = worktree, attempt?: "interrupt") =>
             Effect.promise(
@@ -6412,7 +6786,7 @@ it.live.each([
   ),
 );
 
-it.live("removes a worktree whose ignored folder holds a gitfile pointing nowhere", () =>
+it.live("keeps a worktree whose ignored folder holds a gitfile pointing nowhere", () =>
   runCleanupTest(
     Effect.gen(function* () {
       const { service, fs, worktree } = yield* cleanupFixture();
@@ -6421,8 +6795,11 @@ it.live("removes a worktree whose ignored folder holds a gitfile pointing nowher
       yield* fs.writeFileString(`${worktree}/dist/suite/.git`, "gitdir: ../.git/modules/x\n");
       const [entry] = (yield* service.runNow).entries;
       expect(entry?.reason).not.toBe("Contains a nested Git repository");
-      expect(entry).toMatchObject({ outcome: "removed" });
-      expect(yield* fs.exists(worktree)).toBe(false);
+      expect(entry).toMatchObject({
+        outcome: "kept",
+        reason: expect.stringContaining("ignored files"),
+      });
+      expect(yield* fs.exists(worktree)).toBe(true);
     }),
   ),
 );
@@ -6741,8 +7118,6 @@ it.live("removes clean submodules recursively, including deinitialized repositor
           }),
         );
       setPolicy("tracked-changes");
-      yield* fs.writeFileString(`${worktree}/notes.txt`, "untracked\n");
-      yield* fs.writeFileString(`${worktree}/.env`, "ignored\n");
       yield* command(submodule, [
         "-c",
         "protocol.file.allow=always",
@@ -9785,15 +10160,17 @@ describe("storage cleanup reports and local file policies", () => {
         }),
       ),
   );
-  it.effect("automatically removes an eligible archived thread checkout", () =>
+  it.effect("keeps an archived checkout without a completed run even after its age threshold", () =>
     runCleanupTest(
       Effect.gen(function* () {
         yield* TestClock.setTime(NOW_MS);
-        const fixture = yield* cleanupFixture();
+        const fixture = yield* cleanupFixture(undefined, true);
         fixture.setThreads([
           shell({
             branch: "feature",
             worktreePath: fixture.worktree,
+            latestRunId: RunId.make("run-1"),
+            status: "failed",
             archivedAt: at(-DAY_MS),
           }),
         ]);
@@ -9806,21 +10183,18 @@ describe("storage cleanup reports and local file policies", () => {
         yield* fixture.service.drain;
         expect(report).toMatchObject({
           trigger: "automatic",
-          counts: { removed: 1, kept: 0, failed: 0 },
-          entries: [
-            {
-              threadId: "thread-1",
-              path: fixture.worktree,
-              outcome: "removed",
-              reason: "Inactive for 30 days",
-            },
-          ],
+          counts: { removed: 0, failed: 0 },
         });
-        expect(yield* fixture.fs.exists(fixture.worktree)).toBe(false);
+        expect(yield* fixture.fs.exists(fixture.worktree)).toBe(true);
+        const page = yield* fixture.service.worktreeQueue({});
+        expect(page.entries[0]).toMatchObject({
+          action: null,
+          hold: "The most recent run has not completed.",
+        });
       }),
     ),
   );
-  it.effect("removes an idle No project thread's scratch folder past the retention", () =>
+  it.effect("keeps files in an idle No project thread's scratch folder past the retention", () =>
     runCleanupTest(
       Effect.gen(function* () {
         yield* TestClock.setTime(NOW_MS);
@@ -9831,16 +10205,19 @@ describe("storage cleanup reports and local file policies", () => {
         yield* fixture.fs.writeFileString(NodePath.join(folder, "notes.md"), "scratch\n");
         fixture.setProjectRoots([scratchRoot]);
         fixture.setStoredWorktreePaths([]);
-        // Only this rule lets cleanup delete untracked files, which is all a scratch folder has.
         fixture.setPolicy("tracked-changes");
         fixture.setThreads([
           shell({ worktreePath: folder, settledAt: at(-20 * DAY_MS), status: "completed" }),
         ]);
         const report = yield* fixture.service.runNow;
         expect(report.entries).toEqual([
-          expect.objectContaining({ path: folder, outcome: "removed" }),
+          expect.objectContaining({
+            path: folder,
+            outcome: "kept",
+            reason: "Has local files (notes.md)",
+          }),
         ]);
-        expect(yield* fixture.fs.exists(folder)).toBe(false);
+        expect(yield* fixture.fs.exists(folder)).toBe(true);
       }),
     ),
   );
@@ -10047,6 +10424,7 @@ describe("storage cleanup reports and local file policies", () => {
                 ? ownershipStore
                     .setReleaseStage({
                       worktreePath: input.worktreePath,
+                      claimToken: input.claimToken,
                       state: "active",
                       releaseStage: null,
                       requestJson: null,
@@ -10098,15 +10476,19 @@ describe("storage cleanup reports and local file policies", () => {
         }
         if (state === "withdrawn before receipt read")
           fixture.setBeforeRemoval(
-            ownershipStore
-              .setReleaseStage({
-                worktreePath: fixture.worktree,
-                state: "active",
-                releaseStage: null,
-                requestJson: null,
-                holdReason: null,
-              })
-              .pipe(Effect.asVoid, Effect.orDie),
+            Effect.gen(function* () {
+              const current = yield* ownershipStore.getWorkspace(fixture.worktree);
+              expect(
+                yield* ownershipStore.setReleaseStage({
+                  worktreePath: fixture.worktree,
+                  claimToken: current?.releaseClaimToken,
+                  state: "active",
+                  releaseStage: null,
+                  requestJson: null,
+                  holdReason: null,
+                }),
+              ).toBe(true);
+            }).pipe(Effect.orDie),
           );
 
         const emptySibling = state === "empty sibling owned outside cleanup";
@@ -10230,11 +10612,15 @@ describe("storage cleanup reports and local file policies", () => {
           yield* fs.symlink(`${outside}/missing`, `${worktree}/node_modules/dangling-link`);
           const report = yield* service.runNow;
           const bytes = sizes.reduce((sum, size) => sum + size, 0);
-          expect(report.entries[0]).toMatchObject({ outcome: "removed", bytes, files: null });
-          expect(report.bytesFreed).toBe(bytes);
+          expect(report.entries[0]).toMatchObject({
+            outcome: "kept",
+            retainedBytes: bytes,
+            files: null,
+          });
+          expect(report.bytesFreed).toBe(0);
           expect(yield* fs.readFileString(`${outside}/external`)).toBe("must not count");
           expect(yield* fs.readFileString(`${outside}/store-file`)).toBe("shared ".repeat(10_000));
-          expect(yield* fs.exists(worktree)).toBe(false);
+          expect(yield* fs.exists(worktree)).toBe(true);
         }),
       ),
   );
@@ -10292,7 +10678,7 @@ describe("storage cleanup reports and local file policies", () => {
             0,
           );
           const report = yield* service.runNow;
-          expect(report.entries[0]).toMatchObject({ outcome: "removed", bytes });
+          expect(report.entries[0]).toMatchObject({ outcome: "kept", retainedBytes: bytes });
           expect(
             statted.includes(NodePath.join(nodeModules, ".pnpm", "pkg@1.0.0", "index.js")),
           ).toBe(store !== "same-device");
@@ -10324,7 +10710,7 @@ describe("storage cleanup reports and local file policies", () => {
           `${worktree}/node_modules/.modules.yaml`,
           JSON.stringify(manifest),
         );
-        expect((yield* service.runNow).entries[0]).toMatchObject({ outcome: "removed" });
+        expect((yield* service.runNow).entries[0]).toMatchObject({ outcome: "kept" });
         expect(statted.filter((target) => target.includes("attacker.test"))).toEqual([]);
       }),
     ),
@@ -10462,7 +10848,7 @@ describe("storage cleanup reports and local file policies", () => {
       }),
     ),
   );
-  it.effect("removes an eligible worktree whose ignored files take over 30 seconds to walk", () =>
+  it.effect("keeps an unverified worktree whose ignored files take over 30 seconds to walk", () =>
     runCleanupTest(
       Effect.gen(function* () {
         yield* TestClock.setTime(NOW_MS);
@@ -10477,8 +10863,7 @@ describe("storage cleanup reports and local file policies", () => {
             lstat: (target) =>
               Effect.gen(function* () {
                 const index = slowPaths.indexOf(target);
-                if (index >= 0) {
-                  yield* Deferred.succeed(entered[index]!, undefined);
+                if (index >= 0 && (yield* Deferred.succeed(entered[index]!, undefined))) {
                   yield* Effect.sleep("18 seconds");
                 }
                 return yield* fs.lstat(target);
@@ -10502,8 +10887,11 @@ describe("storage cleanup reports and local file policies", () => {
           yield* Deferred.await(entered[index]!);
           yield* TestClock.adjust("18 seconds");
         }
-        expect((yield* Fiber.join(run)).entries[0]).toMatchObject({ outcome: "removed" });
-        expect(yield* fs.exists(fixture.worktree)).toBe(false);
+        expect((yield* Fiber.join(run)).entries[0]).toMatchObject({
+          outcome: "kept",
+          reason: expect.stringContaining("ignored files"),
+        });
+        expect(yield* fs.exists(fixture.worktree)).toBe(true);
       }),
     ),
   );
@@ -10753,25 +11141,21 @@ describe("storage cleanup reports and local file policies", () => {
   );
   it.live.each([
     ["any-local-files", ".env", "kept"],
-    ["uncommitted-changes", ".env", "removed"],
-    ["tracked-changes", ".env", "removed"],
+    ["uncommitted-changes", ".env", "kept"],
+    ["tracked-changes", ".env", "kept"],
     ["any-local-files", "notes.txt", "kept"],
     ["uncommitted-changes", "notes.txt", "kept"],
-    ["tracked-changes", "notes.txt", "removed"],
+    ["tracked-changes", "notes.txt", "kept"],
     ["any-local-files", "tracked.txt", "kept"],
     ["uncommitted-changes", "tracked.txt", "kept"],
     ["tracked-changes", "tracked.txt", "kept"],
-  ] as const)("applies %j", ([policy, file, outcome]) =>
+  ] as const)("protects local files under legacy policy %j", ([policy, file, outcome]) =>
     runCleanupTest(
       Effect.gen(function* () {
         const { service, fs, worktree, setPolicy } = yield* cleanupFixture();
         setPolicy(policy);
         expect(yield* service.latestReport).toBeNull();
         yield* fs.writeFileString(`${worktree}/${file}`, "local data\n");
-        const sizes = yield* Effect.forEach(yield* fs.readDirectory(worktree), (name) =>
-          allocatedBytes(fs, `${worktree}/${name}`),
-        );
-        const bytes = sizes.reduce((sum, size) => sum + size, 0);
         const report = yield* service.runNow;
         yield* service.drain;
         expect(report.trigger).toBe("manual");
@@ -10781,11 +11165,11 @@ describe("storage cleanup reports and local file policies", () => {
             path: worktree,
             threadId: "thread-1",
             threadTitle: "Thread",
-            bytes: outcome === "removed" ? bytes : null,
+            bytes: null,
             files: null,
           },
         ]);
-        expect(report.bytesFreed).toBe(outcome === "removed" ? bytes : 0);
+        expect(report.bytesFreed).toBe(0);
         expect(yield* fs.exists(worktree)).toBe(outcome === "kept");
         expect(yield* service.latestReport).toEqual(report);
         if (outcome === "kept")
@@ -11077,7 +11461,6 @@ describe("storage cleanup reports and local file policies", () => {
         const fixture = yield* cleanupFixture();
         fixture.setPolicy("tracked-changes");
         fixture.editBeforeRemoval();
-        yield* fixture.fs.writeFileString(`${fixture.worktree}/notes.txt`, "untracked\n");
         const report = yield* fixture.service.runNow;
         expect(report.entries[0]).toMatchObject({ outcome: "failed", bytes: null, files: null });
         expect(report.bytesFreed).toBe(0);
@@ -11085,7 +11468,6 @@ describe("storage cleanup reports and local file policies", () => {
         expect(yield* fixture.fs.readFileString(`${fixture.worktree}/tracked.txt`)).toBe(
           "late edit\n",
         );
-        expect(yield* fixture.fs.exists(`${fixture.worktree}/notes.txt`)).toBe(false);
       }),
     ),
   );
@@ -11999,6 +12381,24 @@ it.live("fails closed without deleting a quarantined worktree when listPendingRe
       let failPendingRead = false;
       const failingStore = {
         ...baseStore,
+        hasPendingReleases: () =>
+          failPendingRead
+            ? Effect.fail(
+                new WorktreeOwnershipError({
+                  operation: "hasPendingReleases",
+                  detail: "simulated SQLite read failure",
+                }),
+              )
+            : baseStore.hasPendingReleases(),
+        listPendingReleasesPage: (input: Parameters<typeof baseStore.listPendingReleasesPage>[0]) =>
+          failPendingRead
+            ? Effect.fail(
+                new WorktreeOwnershipError({
+                  operation: "listPendingReleasesPage",
+                  detail: "simulated SQLite read failure",
+                }),
+              )
+            : baseStore.listPendingReleasesPage(input),
         listPendingReleases: () =>
           failPendingRead
             ? Effect.fail(
@@ -12040,5 +12440,1191 @@ it.live("fails closed without deleting a quarantined worktree when listPendingRe
         releaseStage: "releasing",
       });
     }).pipe(Effect.provide(sqliteWithOwnershipLayer)),
+  ),
+);
+
+it.live(
+  "reconciles a real disposable mixed inventory across all checkout classes, bounded paging, restart, changed evidence, and automatic wake",
+  () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const git = yield* GitVcsDriver.GitVcsDriver;
+      const config = yield* ServerConfig.ServerConfig;
+      const root = yield* fs.realPath(
+        yield* fs.makeTempDirectoryScoped({ prefix: "t3-lifecycle-acceptance-" }),
+      );
+      yield* fs.makeDirectory(config.stateDir, { recursive: true });
+      yield* fs.makeDirectory(config.worktreesDir, { recursive: true });
+
+      const repo = NodePath.join(root, "repo");
+      yield* fs.makeDirectory(repo, { recursive: true });
+      const command = (cwd: string, args: string[], env?: Record<string, string>) =>
+        git.execute({
+          operation: "lifecycle-fixture",
+          cwd,
+          args,
+          ...(env === undefined ? {} : { env }),
+        });
+      yield* command(repo, ["init", "-b", "main"], { GIT_DEFAULT_REF_FORMAT: "files" });
+      yield* command(repo, ["config", "user.email", "lifecycle@example.test"]);
+      yield* command(repo, ["config", "user.name", "Lifecycle Fixture"]);
+      yield* fs.writeFileString(NodePath.join(repo, "tracked.txt"), "base\n");
+      yield* fs.writeFileString(NodePath.join(repo, ".gitignore"), ".env\n.t3/\nnode_modules/\n");
+      yield* command(repo, ["add", "."]);
+      yield* command(repo, ["commit", "-m", "initial"]);
+      const baseHead = (yield* command(repo, ["rev-parse", "HEAD"])).stdout.trim();
+
+      const projectRootDir = NodePath.join(config.worktreesDir, "project");
+      yield* fs.makeDirectory(projectRootDir, { recursive: true });
+      const addBranched = Effect.fnUntraced(function* (name: string, extraCommit = true) {
+        const wt = NodePath.join(projectRootDir, name);
+        yield* command(repo, ["worktree", "add", "-q", "-b", `feat/${name}`, wt, baseHead]);
+        if (extraCommit) {
+          yield* fs.writeFileString(NodePath.join(wt, "tracked.txt"), `work-${name}\n`);
+          yield* command(wt, ["add", "tracked.txt"]);
+          yield* command(wt, ["commit", "-m", `commit ${name}`]);
+        }
+        const sha = (yield* command(wt, ["rev-parse", "HEAD"])).stdout.trim();
+        return { worktreePath: yield* fs.realPath(wt), branch: `feat/${name}`, head: sha };
+      });
+
+      const cleanUnfinished = yield* addBranched("unfinished");
+      const sharedFamily = yield* addBranched("shared-family");
+      const sharedRunlessRoot = yield* addBranched("shared-runless-root");
+      const sharedAmbiguous = yield* addBranched("shared-ambiguous");
+      const delegated = yield* addBranched("delegated");
+      const runless = yield* addBranched("runless", false);
+      const edited = yield* addBranched("edited");
+      const openTerminal = yield* addBranched("open-terminal");
+      const privateFile = yield* addBranched("private-file");
+      const missingBlob = yield* addBranched("missing-blob");
+      const detachedPath = NodePath.join(projectRootDir, "detached");
+      yield* command(repo, ["worktree", "add", "-q", "--detach", detachedPath, baseHead]);
+      yield* fs.writeFileString(NodePath.join(detachedPath, "tracked.txt"), "work-detached\n");
+      yield* command(detachedPath, ["add", "tracked.txt"]);
+      yield* command(detachedPath, ["commit", "-m", "commit detached"]);
+      const detachedHead = (yield* command(detachedPath, ["rev-parse", "HEAD"])).stdout.trim();
+      const detached = { worktreePath: yield* fs.realPath(detachedPath), head: detachedHead };
+
+      // Inject local faults on held checkouts: dirty edit, private .env, and missing Git blob object.
+      yield* fs.writeFileString(NodePath.join(edited.worktreePath, "tracked.txt"), "dirty edit\n");
+      yield* fs.writeFileString(NodePath.join(privateFile.worktreePath, ".env"), "SECRET=1\n");
+      const missingBlobOid = (yield* command(missingBlob.worktreePath, [
+        "rev-parse",
+        "HEAD:tracked.txt",
+      ])).stdout.trim();
+      const missingBlobObjectPath = NodePath.join(
+        repo,
+        ".git",
+        "objects",
+        missingBlobOid.slice(0, 2),
+        missingBlobOid.slice(2),
+      );
+      yield* fs.remove(missingBlobObjectPath);
+
+      const makeBaseShell = (
+        id: string,
+        worktreePath: string,
+        branch: string | null,
+        overrides: Partial<OrchestrationV2ThreadShell> = {},
+      ) => {
+        const tid = ThreadId.make(id);
+        return shell({
+          id: tid,
+          title: id,
+          branch,
+          worktreePath,
+          status: "completed",
+          latestRunId: RunId.make(`run-${id}`),
+          latestRunCompletedAt: at(0),
+          settledOverride: null,
+          settledReason: null,
+          settledAt: null,
+          lineage: { parentThreadId: null, relationshipToParent: null, rootThreadId: tid },
+          ...overrides,
+        });
+      };
+
+      const tUnfinished = makeBaseShell(
+        "t-01-unfinished",
+        cleanUnfinished.worktreePath,
+        cleanUnfinished.branch,
+      );
+      const tFamilyRoot = makeBaseShell(
+        "t-02-family-root",
+        sharedFamily.worktreePath,
+        sharedFamily.branch,
+      );
+      const tFamilyChildRunning = makeBaseShell(
+        "t-03-family-child",
+        sharedFamily.worktreePath,
+        sharedFamily.branch,
+        {
+          status: "running",
+          activeRunId: RunId.make("run-t-03-family-child"),
+          latestRunCompletedAt: null,
+          lineage: {
+            parentThreadId: tFamilyRoot.id,
+            relationshipToParent: "fork",
+            rootThreadId: tFamilyRoot.id,
+            sideChat: true,
+          },
+        },
+      );
+      const tFamilyNeverRunFork = makeBaseShell(
+        "t-03b-family-never-run",
+        sharedFamily.worktreePath,
+        sharedFamily.branch,
+        {
+          status: "idle",
+          latestRunId: null,
+          latestRunCompletedAt: null,
+          latestUserMessageAt: null,
+          lineage: {
+            parentThreadId: tFamilyRoot.id,
+            relationshipToParent: "fork",
+            rootThreadId: tFamilyRoot.id,
+            sideChat: true,
+          },
+        },
+      );
+      const tRunlessFamilyRoot = makeBaseShell(
+        "t-03c-runless-root",
+        sharedRunlessRoot.worktreePath,
+        sharedRunlessRoot.branch,
+        {
+          status: "idle",
+          latestRunId: null,
+          latestRunCompletedAt: null,
+          latestUserMessageAt: null,
+        },
+      );
+      const tRunlessFamilyChild = makeBaseShell(
+        "t-03d-runless-root-child",
+        sharedRunlessRoot.worktreePath,
+        sharedRunlessRoot.branch,
+        {
+          lineage: {
+            parentThreadId: tRunlessFamilyRoot.id,
+            relationshipToParent: "fork",
+            rootThreadId: tRunlessFamilyRoot.id,
+            sideChat: true,
+          },
+        },
+      );
+      const tSharedA = makeBaseShell(
+        "t-04-shared-a",
+        sharedAmbiguous.worktreePath,
+        sharedAmbiguous.branch,
+      );
+      const tSharedB = makeBaseShell(
+        "t-05-shared-b",
+        sharedAmbiguous.worktreePath,
+        sharedAmbiguous.branch,
+      );
+      const parentEnvId = EnvironmentId.make("env-remote-parent");
+      const parentThreadId = ThreadId.make("thread-remote-parent");
+      const delegatedSessionId = "link-session-1";
+      const tDelegated = makeBaseShell("t-06-delegated", delegated.worktreePath, delegated.branch, {
+        delegatedFrom: {
+          environmentId: parentEnvId,
+          threadId: parentThreadId,
+          title: "Parent",
+        },
+        linkOrigin: {
+          sessionId: delegatedSessionId,
+          label: "Remote peer",
+        },
+      });
+      const tDetached = makeBaseShell("t-07-detached", detached.worktreePath, null);
+      const tRunless = makeBaseShell("t-08-runless", runless.worktreePath, runless.branch, {
+        status: "idle",
+        latestRunId: null,
+        latestRunCompletedAt: null,
+        latestUserMessageAt: null,
+      });
+      const tEdited = makeBaseShell("t-09-edited", edited.worktreePath, edited.branch);
+      const tOpenTerminal = makeBaseShell(
+        "t-10-open-terminal",
+        openTerminal.worktreePath,
+        openTerminal.branch,
+      );
+      const tPrivate = makeBaseShell("t-11-private", privateFile.worktreePath, privateFile.branch);
+      const tMissingBlob = makeBaseShell(
+        "t-12-missing-blob",
+        missingBlob.worktreePath,
+        missingBlob.branch,
+      );
+
+      let activeThreads: Array<OrchestrationV2ThreadShell> = [
+        tUnfinished,
+        tFamilyRoot,
+        tFamilyChildRunning,
+        tFamilyNeverRunFork,
+        tRunlessFamilyRoot,
+        tRunlessFamilyChild,
+        tSharedA,
+        tSharedB,
+        tDelegated,
+        tDetached,
+        tRunless,
+        tEdited,
+        tOpenTerminal,
+        tPrivate,
+        tMissingBlob,
+      ];
+      let terminalOpen = true;
+      const pageSizes: Array<number> = [];
+      let unboundedListCalls = 0;
+
+      const bootHost = () =>
+        Effect.gen(function* () {
+          const sqliteLayer = SqlitePersistence.layerFromPath(config.dbPath);
+          const dbContext = yield* Layer.build(
+            worktreeOwnershipStoreLayer.pipe(Layer.provideMerge(sqliteLayer)),
+          ).pipe(
+            Effect.provideService(ServerConfig.ServerConfig, config),
+            Effect.provideService(FileSystem.FileSystem, fs),
+          );
+          const sql = Context.get(dbContext, SqlClient.SqlClient);
+          const baseStore = Context.get(dbContext, WorktreeOwnershipStore);
+          const trackedStore: typeof baseStore = {
+            ...baseStore,
+            listPendingReleases: () =>
+              Effect.sync(() => {
+                unboundedListCalls += 1;
+              }).pipe(Effect.andThen(baseStore.listPendingReleases())),
+            listPendingReleasesPage: (input) =>
+              baseStore.listPendingReleasesPage(input).pipe(
+                Effect.tap((page) =>
+                  Effect.sync(() => {
+                    pageSizes.push(page.rows.length);
+                  }),
+                ),
+              ),
+          };
+          let terminalListener:
+            | ((event: TerminalMetadataStreamEvent) => Effect.Effect<void>)
+            | undefined;
+          const activated = yield* Deferred.make<void>();
+          const eventQueue = yield* Queue.unbounded<OrchestrationV2DomainEvent>();
+          const cleanupContext = yield* Layer.build(
+            Layer.merge(StorageCleanup.layer, ThreadCommandExecutor.layer),
+          ).pipe(
+            Effect.provideService(ServerConfig.ServerConfig, config),
+            Effect.provideService(FileSystem.FileSystem, fs),
+            Effect.provideService(SqlClient.SqlClient, sql),
+            Effect.provideService(GitVcsDriver.GitVcsDriver, git),
+            Effect.provideService(WorktreeOwnershipStore, trackedStore),
+            Effect.provideService(Settings.ServerSettingsService, {
+              getSettings: Effect.succeed(DEFAULT_SERVER_SETTINGS),
+              subscribeChanges: Effect.succeed(Stream.empty),
+            } as unknown as Settings.ServerSettingsService["Service"]),
+            Effect.provideService(ProjectStore.ProjectStoreV2, {
+              list: () => Effect.succeed([{ workspaceRoot: repo }]),
+              listShells: () =>
+                Effect.succeed([
+                  {
+                    id: ProjectId.make("project-1"),
+                    title: "Lifecycle",
+                    workspaceRoot: repo,
+                  },
+                ]),
+            } as unknown as ProjectStore.ProjectStoreV2["Service"]),
+            Effect.provideService(ProjectionStore.ProjectionStoreV2, {
+              getShellSnapshot: (input?: { location?: string }) =>
+                Effect.sync(() => {
+                  const visible = activeThreads.filter((thread) => thread.deletedAt === null);
+                  return {
+                    threads:
+                      input?.location === "archive"
+                        ? []
+                        : visible.filter((thread) => thread.archivedAt === null),
+                    archivedThreads:
+                      input?.location === "active"
+                        ? []
+                        : visible.filter((thread) => thread.archivedAt !== null),
+                  };
+                }),
+              getThreadShell: (id: ThreadId) =>
+                Effect.sync(() => activeThreads.find((t) => t.id === id) ?? null),
+              getThreadWorktreeBaseRef: () => Effect.succeed(null),
+              getThreadWorktreePaths: () =>
+                Effect.sync(() =>
+                  activeThreads.flatMap((t) =>
+                    t.worktreePath ? [{ threadId: t.id, worktreePath: t.worktreePath }] : [],
+                  ),
+                ),
+            } as unknown as ProjectionStore.ProjectionStoreV2["Service"]),
+            Effect.provideService(ThreadManagement.ThreadManagementService, {
+              getShellSnapshot: (input?: { threadIds?: ReadonlyArray<ThreadId> }) =>
+                Effect.sync(() => ({
+                  threads: activeThreads.filter(
+                    (thread) => input?.threadIds?.includes(thread.id) ?? true,
+                  ),
+                  archivedThreads: [],
+                })),
+              dispatch: () => Effect.succeed({ sequence: 0, storedEvents: [] }),
+            } as unknown as ThreadManagement.ThreadManagementService["Service"]),
+            Effect.provideService(Orchestrator.OrchestratorV2, {
+              streamDomainEvents: Stream.fromQueue(eventQueue),
+              delegatedTaskResultPending: () => Effect.succeed(false),
+            } as unknown as Orchestrator.OrchestratorV2["Service"]),
+            Effect.provideService(ProviderSessionManager.ProviderSessionManagerV2, {
+              occupiedWorkspaces: Effect.succeed([]),
+              isLive: () => Effect.succeed(false),
+            } as unknown as ProviderSessionManager.ProviderSessionManagerV2["Service"]),
+            Effect.provideService(TerminalManager.TerminalManager, {
+              activeWorkspaces: Effect.sync(() =>
+                terminalOpen ? [openTerminal.worktreePath] : [],
+              ),
+              subscribeMetadata: (
+                listener: (event: TerminalMetadataStreamEvent) => Effect.Effect<void>,
+              ) =>
+                Effect.sync(() => {
+                  terminalListener = listener;
+                  return () => {
+                    terminalListener = undefined;
+                  };
+                }).pipe(
+                  Effect.tap(() =>
+                    listener({
+                      type: "snapshot",
+                      terminals: terminalOpen
+                        ? [
+                            {
+                              threadId: tOpenTerminal.id,
+                              terminalId: "term-1",
+                              cwd: openTerminal.worktreePath,
+                              worktreePath: openTerminal.worktreePath,
+                              status: "running",
+                              pid: 4242,
+                              exitCode: null,
+                              exitSignal: null,
+                              label: "zsh",
+                              updatedAt: "2026-12-21T00:00:00.000Z",
+                              hasRunningSubprocess: false,
+                            } satisfies TerminalSummary,
+                          ]
+                        : [],
+                    }),
+                  ),
+                ),
+            } as unknown as TerminalManager.TerminalManager["Service"]),
+            Effect.provideService(TaskFolders.TaskFolders, {
+              find: () => Effect.succeed(null),
+              remove: () => Effect.succeed({ removed: [], kept: [] }),
+            } as unknown as TaskFolders.TaskFolders["Service"]),
+            Effect.provideService(GitManager.GitManager, {
+              invalidateStatus: () => Effect.void,
+              branchPullRequest: () => Effect.succeed(null),
+            } as unknown as GitManager.GitManager["Service"]),
+            Effect.provideService(GitWorkflowService.GitWorkflowService, {
+              currentBranch: (cwd: string) =>
+                command(cwd, ["branch", "--show-current"]).pipe(
+                  Effect.map((result) => result.stdout.trim() || null),
+                ),
+            } as unknown as GitWorkflowService.GitWorkflowService["Service"]),
+            Effect.provideService(ServerActivation, Deferred.await(activated)),
+          );
+          const service = Context.get(cleanupContext, StorageCleanup.StorageCleanup);
+          const activate = Deferred.succeed(activated, undefined).pipe(Effect.asVoid);
+          const closeTerminal = Effect.suspend(() => {
+            terminalOpen = false;
+            return (
+              terminalListener?.({
+                type: "remove",
+                threadId: tOpenTerminal.id,
+                terminalId: "term-1",
+              }) ?? Effect.void
+            );
+          });
+          const triggerTick = (threadId: ThreadId) =>
+            Effect.gen(function* () {
+              const previous = yield* service.latestReport;
+              yield* Queue.offer(eventQueue, {
+                type: "run.updated",
+                threadId,
+                payload: { status: "completed" },
+              } as unknown as OrchestrationV2DomainEvent);
+              yield* service.reports.pipe(
+                Stream.filter((report) => report !== null && report !== previous),
+                Stream.take(1),
+                Stream.runDrain,
+              );
+              yield* service.drain;
+            });
+          return { sql, store: baseStore, service, activate, closeTerminal, triggerTick };
+        });
+
+      // Boot 1: seed SQLite projection rows and 10 extra held pending releases, then run two full sweeps.
+      let unfinishedRequestJson = "";
+      yield* Effect.scoped(
+        Effect.gen(function* () {
+          const { sql, store, service, activate, triggerTick } = yield* bootHost();
+          const nowIso = "2026-12-21T00:00:00.000Z";
+          yield* sql`
+            INSERT OR REPLACE INTO projection_projects (
+              project_id, title, workspace_root, scripts_json, created_at, updated_at
+            ) VALUES (
+              ${ProjectId.make("project-1")}, 'Mixed Lifecycle Project', ${repo}, '[]', ${nowIso}, ${nowIso}
+            )
+          `;
+          for (const thread of activeThreads) {
+            yield* sql`
+              INSERT OR REPLACE INTO orchestration_v2_projection_threads (
+                thread_id, project_id, title, default_provider, runtime_mode, interaction_mode,
+                created_at, updated_at, payload_json
+              ) VALUES (
+                ${thread.id}, ${thread.projectId}, ${thread.title}, 'codex', 'full-access', 'default',
+                ${nowIso}, ${nowIso}, ${JSON.stringify(thread)}
+              )
+            `;
+          }
+          // Seed completed runs for family root, runless-root child, and delegated thread + assistant reply.
+          for (const [tid, rid] of [
+            [tFamilyRoot.id, tFamilyRoot.latestRunId!],
+            [tRunlessFamilyChild.id, tRunlessFamilyChild.latestRunId!],
+            [tDelegated.id, tDelegated.latestRunId!],
+          ] as const) {
+            yield* sql`
+              INSERT OR REPLACE INTO orchestration_v2_projection_runs (
+                run_id, thread_id, ordinal, provider, status, requested_at, completed_at, payload_json
+              ) VALUES (
+                ${rid}, ${tid}, 1, 'codex', 'completed', ${nowIso}, ${nowIso}, '{}'
+              )
+            `;
+          }
+          yield* sql`
+            INSERT OR REPLACE INTO orchestration_v2_projection_turn_items (
+              turn_item_id, thread_id, run_id, ordinal, type, status, updated_at, payload_json
+            ) VALUES (
+              'item-del-1', ${tDelegated.id}, ${tDelegated.latestRunId!}, 1, 'assistant_message',
+              'completed', ${nowIso}, ${JSON.stringify({ text: "Delegated task complete." })}
+            )
+          `;
+          // Seed 10 quarantined pending releases (> batch limit 8) to verify bounded paging + cursor persistence.
+          for (let i = 0; i < 10; i++) {
+            const heldPath = NodePath.join(
+              projectRootDir,
+              `backlog-held-${String(i).padStart(2, "0")}`,
+            );
+            yield* store.queueRelease({
+              request: {
+                threadId: ThreadId.make(`backlog-thread-${i}`),
+                runId: RunId.make(`backlog-run-${i}`),
+                worktreePath: heldPath,
+                branch: `feat/backlog-${i}`,
+                durableRef: "refs/heads/main",
+                head: baseHead,
+                identity: "v2/1/2/3/4/5",
+              },
+            });
+            yield* store.setReleaseStage({
+              worktreePath: heldPath,
+              state: "quarantined",
+              releaseStage: "releasing",
+              holdReason: "Held pending backlog item",
+            });
+          }
+
+          // Activate host and run bounded automatic sweeps across the entire inventory (9 checkouts + 10 backlog items).
+          yield* activate;
+          yield* service.reports.pipe(
+            Stream.filter((report) => report !== null),
+            Stream.take(1),
+            Stream.runDrain,
+          );
+          yield* service.drain;
+          // Drive bounded automatic ticks via real domain events across every class and cursor wrap.
+          for (const id of [
+            tUnfinished.id,
+            tFamilyRoot.id,
+            tRunlessFamilyRoot.id,
+            tSharedA.id,
+            tDelegated.id,
+            tDetached.id,
+            tRunless.id,
+            tEdited.id,
+            tOpenTerminal.id,
+            tPrivate.id,
+            tMissingBlob.id,
+          ]) {
+            yield* triggerTick(id);
+          }
+
+          // Detached checkout must be visible in worktreeQueue diagnostics (not vanished!).
+          const queue = yield* service.worktreeQueue({});
+          const detachedEntry = queue.entries.find((e) => e.threadId === tDetached.id);
+          expect(detachedEntry).toBeDefined();
+          expect(detachedEntry?.branch).toBe("(detached)");
+
+          // Eligible checkouts released ONCE without chat settlement or publication (including never-run root + finished fork):
+          expect(yield* fs.exists(cleanUnfinished.worktreePath)).toBe(false);
+          expect(yield* fs.exists(sharedRunlessRoot.worktreePath)).toBe(false);
+          expect(yield* fs.exists(detached.worktreePath)).toBe(false);
+          expect(yield* fs.exists(runless.worktreePath)).toBe(false);
+          const unfinishedRow = yield* store.getWorkspace(cleanUnfinished.worktreePath);
+          expect(unfinishedRow?.state).toBe("released");
+          unfinishedRequestJson = unfinishedRow!.requestJson!;
+
+          // Every blocked class stayed on disk WITH an explicit persisted holdReason in SQLite:
+          for (const held of [
+            sharedFamily.worktreePath,
+            sharedAmbiguous.worktreePath,
+            delegated.worktreePath,
+            edited.worktreePath,
+            openTerminal.worktreePath,
+            privateFile.worktreePath,
+            missingBlob.worktreePath,
+          ]) {
+            expect(yield* fs.exists(held)).toBe(true);
+            const row = yield* store.getWorkspace(held);
+            expect(row?.holdReason).toBeTruthy();
+          }
+          expect((yield* store.getWorkspace(delegated.worktreePath))?.holdReason).toContain(
+            peerResultHold.slice(0, 30),
+          );
+          expect((yield* store.getWorkspace(sharedAmbiguous.worktreePath))?.holdReason).toContain(
+            "Multiple independent threads",
+          );
+          // Bounded pending-release paging (F10): never loaded unboundedly, every page <= 8 rows.
+          expect(unboundedListCalls).toBe(0);
+          expect(pageSizes.length).toBeGreaterThan(0);
+          expect(Math.max(...pageSizes)).toBeLessThanOrEqual(8);
+          expect(yield* fs.exists(NodePath.join(config.stateDir, "worktree-pending-cursor"))).toBe(
+            true,
+          );
+        }),
+      );
+
+      // Boot 2: real restart against the same on-disk SQLite DB and Git repo after changing one piece of evidence per held class.
+      const tFamilyChildDone = makeBaseShell(
+        "t-03-family-child",
+        sharedFamily.worktreePath,
+        sharedFamily.branch,
+        {
+          lineage: {
+            parentThreadId: tFamilyRoot.id,
+            relationshipToParent: "fork",
+            rootThreadId: tFamilyRoot.id,
+            sideChat: true,
+          },
+        },
+      );
+      activeThreads = activeThreads.map((t) =>
+        t.id === tFamilyChildRunning.id ? tFamilyChildDone : t,
+      );
+      yield* command(edited.worktreePath, ["checkout", "--", "tracked.txt"]);
+
+      yield* Effect.scoped(
+        Effect.gen(function* () {
+          const { sql, store, service, activate, closeTerminal, triggerTick } = yield* bootHost();
+          const nowIso = "2026-12-21T00:05:00.000Z";
+          // Complete family child run in SQLite + record peer receipt for delegated thread + close open terminal.
+          yield* sql`
+            UPDATE orchestration_v2_projection_threads
+            SET updated_at = ${nowIso}, payload_json = ${JSON.stringify(tFamilyChildDone)}
+            WHERE thread_id = ${tFamilyChildDone.id}
+          `;
+          yield* sql`
+            INSERT OR REPLACE INTO orchestration_v2_projection_runs (
+              run_id, thread_id, ordinal, provider, status, requested_at, completed_at, payload_json
+            ) VALUES (
+              ${tFamilyChildDone.latestRunId!}, ${tFamilyChildDone.id}, 1, 'codex', 'completed', ${nowIso}, ${nowIso}, '{}'
+            )
+          `;
+          const fingerprint = delegateResultReceipt(
+            parentEnvId,
+            parentThreadId,
+            tDelegated.id,
+            tDelegated.latestRunId!,
+            "Delegated task complete.",
+          );
+          yield* sql`
+            INSERT INTO delegate_result_receipts (
+              thread_id, run_id, project_id, worktree_path, branch, session_id,
+              parent_environment_id, parent_thread_id, fingerprint
+            ) VALUES (
+              ${tDelegated.id}, ${tDelegated.latestRunId!}, ${tDelegated.projectId},
+              ${delegated.worktreePath}, ${delegated.branch}, ${delegatedSessionId},
+              ${parentEnvId}, ${parentThreadId}, ${fingerprint}
+            )
+          `;
+
+          // Activate Boot 2, wait for startup sweep, close the open terminal, and drive bounded ticks.
+          yield* activate;
+          yield* service.reports.pipe(
+            Stream.filter((report) => report !== null),
+            Stream.take(1),
+            Stream.runDrain,
+          );
+          yield* service.drain;
+          yield* closeTerminal;
+          yield* service.drain;
+          for (const id of [
+            tFamilyChildDone.id,
+            tDelegated.id,
+            tEdited.id,
+            tOpenTerminal.id,
+            tUnfinished.id,
+            tPrivate.id,
+            tMissingBlob.id,
+          ]) {
+            yield* triggerTick(id);
+          }
+
+          // Earlier released checkout was NOT released a second time.
+          expect((yield* store.getWorkspace(cleanUnfinished.worktreePath))?.requestJson).toBe(
+            unfinishedRequestJson,
+          );
+          // Every newly unblocked class progressed automatically WITHOUT chat settlement or publication
+          // (including sharedFamily which also carries a never-run side-chat fork!).
+          for (const progressed of [
+            sharedFamily.worktreePath,
+            delegated.worktreePath,
+            edited.worktreePath,
+            openTerminal.worktreePath,
+          ]) {
+            expect(yield* fs.exists(progressed)).toBe(false);
+            expect((yield* store.getWorkspace(progressed))?.state).toBe("released");
+          }
+          // Unresolved classes (including missing-blob corruption) stay protected on disk intact.
+          expect(yield* fs.exists(sharedAmbiguous.worktreePath)).toBe(true);
+          expect(yield* fs.exists(privateFile.worktreePath)).toBe(true);
+          expect(yield* fs.exists(missingBlob.worktreePath)).toBe(true);
+          expect((yield* store.getWorkspace(missingBlob.worktreePath))?.holdReason).toBeTruthy();
+          expect(yield* fs.readFileString(NodePath.join(privateFile.worktreePath, ".env"))).toBe(
+            "SECRET=1\n",
+          );
+          expect(unboundedListCalls).toBe(0);
+          expect(Math.max(...pageSizes)).toBeLessThanOrEqual(8);
+
+          // Automatic wake WITHOUT clicking Resume across ALL 8 released classes + exact revision + pin retirement!
+          const guardLayer = WorkspaceGuard.layer.pipe(
+            Layer.provide(
+              Layer.mergeAll(
+                Layer.succeed(ServerConfig.ServerConfig, config),
+                Layer.succeed(FileSystem.FileSystem, fs),
+                Layer.succeed(GitVcsDriver.GitVcsDriver, git),
+                Layer.succeed(WorktreeOwnershipStore, store),
+                Layer.mock(ProjectService.ProjectService)({
+                  getById: (id) => Effect.succeedSome({ id, workspaceRoot: repo } as Project),
+                }),
+                Layer.mock(GitWorkflowService.GitWorkflowService)({}),
+                Layer.mock(TaskFolders.TaskFolders)({ find: () => Effect.succeed(null) }),
+                Settings.layerTest(),
+              ),
+            ),
+          );
+          const guard = yield* WorkspaceGuard.WorkspaceGuard.pipe(Effect.provide(guardLayer));
+          for (const [thread, expectedHead, expectedBranch] of [
+            [tUnfinished, cleanUnfinished.head, cleanUnfinished.branch],
+            [tFamilyRoot, sharedFamily.head, sharedFamily.branch],
+            [tRunlessFamilyRoot, sharedRunlessRoot.head, sharedRunlessRoot.branch],
+            [tDelegated, delegated.head, delegated.branch],
+            [tDetached, detached.head, null],
+            [tRunless, runless.head, runless.branch],
+            [tEdited, edited.head, edited.branch],
+            [tOpenTerminal, openTerminal.head, openTerminal.branch],
+          ] as const) {
+            const releasedRow = yield* store.getWorkspace(thread.worktreePath!);
+            const request = yield* decodeReleaseRequest(releasedRow!.requestJson!);
+            yield* guard.ensure(thread, { entryPoint: "send" });
+            expect(yield* fs.exists(thread.worktreePath!)).toBe(true);
+            expect(
+              (yield* command(thread.worktreePath!, ["rev-parse", "HEAD"])).stdout.trim(),
+            ).toBe(expectedHead);
+            expect(
+              (yield* command(thread.worktreePath!, ["branch", "--show-current"])).stdout.trim(),
+            ).toBe(expectedBranch ?? "");
+            // Restored head persisted before setup completion so obsolete Git recovery pin retires cleanly (F7).
+            const afterWake = yield* store.getWorkspace(thread.worktreePath!);
+            expect(afterWake?.lastKnownHeadSha).toBe(expectedHead);
+            expect(
+              yield* store.setReleaseStage({
+                worktreePath: thread.worktreePath!,
+                state: "active",
+                releaseStage: null,
+                lastKnownHeadSha: expectedHead,
+                requestJson: null,
+                holdReason: null,
+                expectedReleaseStage: "setup",
+                expectedRequestJson: releasedRow!.requestJson!,
+              }),
+            ).toBe(true);
+            const retired = yield* retireSavedWorkPin(request, repo, config.stateDir).pipe(
+              Effect.provideService(WorktreeOwnershipStore, store),
+            );
+            expect(retired).toBe(true);
+            expect(
+              (yield* command(repo, [
+                "for-each-ref",
+                "--format=%(refname)",
+                request.durableRef,
+              ])).stdout.trim(),
+            ).toBe("");
+          }
+        }),
+      );
+    }).pipe(
+      Effect.provide(
+        GitVcsDriver.layer.pipe(
+          Layer.provideMerge(ServerConfig.layerTest(process.cwd(), { prefix: "t3-lifecycle-" })),
+          Layer.provideMerge(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
+        ),
+      ),
+      Effect.scoped,
+    ),
+);
+
+it.live(
+  "keeps a deleted thread's quarantined checkout when its pending row sits outside the bounded automatic page",
+  () =>
+    runCleanupTest(
+      Effect.gen(function* () {
+        const fixture = yield* cleanupFixture({
+          ...DEFAULT_SERVER_SETTINGS.storageCleanup,
+          worktreeAfterDays: null,
+          worktreeOnDelete: true,
+        });
+        const owner = shell({
+          id: ThreadId.make("deleted-quarantined-owner"),
+          branch: "feature",
+          worktreePath: fixture.worktree,
+          deletedAt: at(0),
+        });
+        fixture.setDeletedThreads([owner]);
+        fixture.setThreads([]);
+
+        // Seed 10 older pending releases (> batch limit 8) so the quarantined row falls outside page 1.
+        const head = (yield* fixture.command(fixture.worktree, [
+          "rev-parse",
+          "HEAD",
+        ])).stdout.trim();
+        for (let i = 0; i < 10; i++) {
+          const olderPath = NodePath.join(
+            fixture.config.worktreesDir,
+            `older-pending-${String(i).padStart(2, "0")}`,
+          );
+          yield* fixture.ownershipStore.queueRelease({
+            queuedAt: `2026-01-01T00:00:${String(i).padStart(2, "0")}.000Z`,
+            request: {
+              threadId: ThreadId.make(`older-thread-${i}`),
+              runId: RunId.make(`older-run-${i}`),
+              worktreePath: olderPath,
+              branch: `feat/older-${i}`,
+              durableRef: "refs/heads/main",
+              head,
+              identity: "v2/1/2/3/4/5",
+            },
+          });
+        }
+        yield* fixture.ownershipStore.queueRelease({
+          queuedAt: "2026-01-01T00:01:00.000Z",
+          request: {
+            threadId: owner.id,
+            runId: RunId.make("quarantined-run"),
+            worktreePath: fixture.worktree,
+            branch: "feature",
+            durableRef: "refs/heads/main",
+            head,
+            identity: "v2/1/2/3/4/5",
+          },
+        });
+        yield* fixture.ownershipStore.setReleaseStage({
+          worktreePath: fixture.worktree,
+          state: "quarantined",
+          releaseStage: "releasing",
+          holdReason: "Interrupted removal requires recovery",
+        });
+
+        yield* fixture.activate(Stream.empty);
+        const [report] = yield* fixture.service.reports.pipe(
+          Stream.filter((entry) => entry !== null && !entry.queueOnly),
+          Stream.take(1),
+          Stream.runCollect,
+        );
+        yield* fixture.service.drain;
+
+        expect(yield* fixture.fs.exists(fixture.worktree)).toBe(true);
+        expect(report?.counts.removed).toBe(0);
+        expect(report?.entries.find((entry) => entry.threadId === owner.id)).toMatchObject({
+          outcome: "kept",
+          reason: "Interrupted removal requires recovery",
+        });
+        const row = yield* fixture.ownershipStore.getWorkspace(fixture.worktree);
+        expect(row?.state).toBe("quarantined");
+      }),
+    ),
+);
+
+it.live(
+  "removes a deleted thread's resumed setup checkout and abandoned restoring row, while keeping held setup claims, live restores, and unexpected released directories",
+  () =>
+    runCleanupTest(
+      Effect.gen(function* () {
+        // 1. Exact resume-then-delete flow: unload -> sweep -> resume (active/setup, no claim) -> delete thread -> removed on first sweep.
+        const resumed = yield* savedWorkFixture();
+        yield* resumed.unload;
+        expect((yield* resumed.service.runNow).entries[0]?.outcome).toBe("removed");
+        expect(yield* resumed.fs.exists(resumed.worktree)).toBe(false);
+
+        const generation = (yield* resumed.list).generation;
+        yield* resumed.service.worktreeQueueAction({
+          threadId: resumed.owner.id,
+          generation,
+          action: "resume",
+        });
+        expect(yield* resumed.fs.exists(resumed.worktree)).toBe(true);
+        expect(yield* resumed.ownershipStore.getWorkspace(resumed.worktree)).toMatchObject({
+          state: "active",
+          releaseStage: "setup",
+          releaseClaimToken: null,
+        });
+
+        // Fast-forward main so the resumed branch is clean & merged, then delete the thread without sending a message.
+        yield* resumed.command(resumed.repo, ["merge", "--ff-only", resumed.head]);
+        resumed.setSettings({
+          storageCleanup: {
+            ...DEFAULT_SERVER_SETTINGS.storageCleanup,
+            worktreeAfterDays: null,
+            worktreeOnDelete: true,
+          },
+        });
+        resumed.setThreads([]);
+        resumed.setDeletedThreads([{ ...resumed.owner, deletedAt: at(0) }]);
+
+        const firstSweep = yield* resumed.service.runNow;
+        expect(firstSweep.entries.find((e) => e.threadId === resumed.owner.id)).toMatchObject({
+          outcome: "removed",
+        });
+        expect(yield* resumed.fs.exists(resumed.worktree)).toBe(false);
+        expect((yield* resumed.ownershipStore.getWorkspace(resumed.worktree))?.releaseStage).toBe(
+          null,
+        );
+
+        // 2. A resumed setup checkout whose setup claim is still held must stay kept even after thread deletion.
+        const heldSetup = yield* savedWorkFixture();
+        yield* heldSetup.unload;
+        expect((yield* heldSetup.service.runNow).entries[0]?.outcome).toBe("removed");
+        yield* heldSetup.service.worktreeQueueAction({
+          threadId: heldSetup.owner.id,
+          generation: (yield* heldSetup.list).generation,
+          action: "resume",
+        });
+        const heldSetupRow = yield* heldSetup.ownershipStore.getWorkspace(heldSetup.worktree);
+        expect(
+          yield* heldSetup.ownershipStore.setReleaseStage({
+            worktreePath: heldSetup.worktree,
+            state: "active",
+            releaseStage: "setup",
+            expectedReleaseStage: "setup",
+            expectedRequestJson: heldSetupRow!.requestJson!,
+            nextSetupToken: encodeSetupProcessProof({
+              v: 1,
+              token: "active-setup-tok",
+              host: "setup-host",
+              pid: 8888,
+              recordedAt: 1_700_000_000_000,
+              startTime: null,
+              terminalId: "setup-install",
+              envMarker: true,
+            }),
+          }),
+        ).toBe(true);
+        yield* heldSetup.command(heldSetup.repo, ["merge", "--ff-only", heldSetup.head]);
+        heldSetup.setSettings({
+          storageCleanup: {
+            ...DEFAULT_SERVER_SETTINGS.storageCleanup,
+            worktreeAfterDays: null,
+            worktreeOnDelete: true,
+          },
+        });
+        heldSetup.setThreads([]);
+        heldSetup.setDeletedThreads([{ ...heldSetup.owner, deletedAt: at(0) }]);
+        const heldReport = yield* heldSetup.service.runNow;
+        expect(yield* heldSetup.fs.exists(heldSetup.worktree)).toBe(true);
+        expect(heldReport.entries.find((e) => e.threadId === heldSetup.owner.id)).toMatchObject({
+          outcome: "kept",
+          reason: expect.stringContaining("PID 8888"),
+        });
+
+        // 3. A restoring row is kept while a live owner exists, and cleaned up once the thread is deleted with no live owners.
+        const restoringFixture = yield* cleanupFixture({
+          ...DEFAULT_SERVER_SETTINGS.storageCleanup,
+          worktreeAfterDays: 0,
+          worktreeOnDelete: true,
+        });
+        const restoringOwner = shell({
+          id: ThreadId.make("restoring-owner"),
+          branch: "feature",
+          worktreePath: restoringFixture.worktree,
+          updatedAt: at(0),
+        });
+        restoringFixture.setThreads([restoringOwner]);
+        yield* restoringFixture.ownershipStore.upsertWorkspace({
+          worktreePath: restoringFixture.worktree,
+          workspaceKind: "worktree",
+          projectId: restoringOwner.projectId,
+          branch: "feature",
+          headState: "branch",
+        });
+        expect(
+          yield* restoringFixture.ownershipStore.setReleaseStage({
+            worktreePath: restoringFixture.worktree,
+            state: "released",
+            releaseStage: "restoring",
+          }),
+        ).toBe(true);
+        const liveRestoringReport = yield* restoringFixture.service.runNow;
+        expect(yield* restoringFixture.fs.exists(restoringFixture.worktree)).toBe(true);
+        expect(
+          liveRestoringReport.entries.find((e) => e.threadId === restoringOwner.id),
+        ).toMatchObject({
+          outcome: "kept",
+          reason: expect.stringContaining("restored from saved work"),
+        });
+
+        restoringFixture.setThreads([]);
+        restoringFixture.setDeletedThreads([{ ...restoringOwner, deletedAt: at(0) }]);
+        const deletedRestoringReport = yield* restoringFixture.service.runNow;
+        expect(
+          deletedRestoringReport.entries.find((e) => e.threadId === restoringOwner.id),
+        ).toMatchObject({ outcome: "removed" });
+        expect(yield* restoringFixture.fs.exists(restoringFixture.worktree)).toBe(false);
+        expect(
+          (yield* restoringFixture.ownershipStore.getWorkspace(restoringFixture.worktree))
+            ?.releaseStage,
+        ).toBe(null);
+
+        // 4. An unexpected existing directory with a released/released ownership row is held consistently at entry.
+        const releasedDirFixture = yield* cleanupFixture({
+          ...DEFAULT_SERVER_SETTINGS.storageCleanup,
+          worktreeAfterDays: null,
+          worktreeOnDelete: true,
+        });
+        const releasedDirOwner = shell({
+          id: ThreadId.make("released-dir-owner"),
+          branch: "feature",
+          worktreePath: releasedDirFixture.worktree,
+          deletedAt: at(0),
+        });
+        releasedDirFixture.setThreads([]);
+        releasedDirFixture.setDeletedThreads([releasedDirOwner]);
+        yield* releasedDirFixture.ownershipStore.upsertWorkspace({
+          worktreePath: releasedDirFixture.worktree,
+          workspaceKind: "worktree",
+          projectId: releasedDirOwner.projectId,
+          branch: "feature",
+          headState: "branch",
+        });
+        expect(
+          yield* releasedDirFixture.ownershipStore.setReleaseStage({
+            worktreePath: releasedDirFixture.worktree,
+            state: "released",
+            releaseStage: "released",
+          }),
+        ).toBe(true);
+        let ranStatus = false;
+        releasedDirFixture.setOnStatus(
+          Effect.sync(() => {
+            ranStatus = true;
+          }),
+        );
+        const releasedDirReport = yield* releasedDirFixture.service.runNow;
+        expect(yield* releasedDirFixture.fs.exists(releasedDirFixture.worktree)).toBe(true);
+        expect(
+          releasedDirReport.entries.find((e) => e.threadId === releasedDirOwner.id),
+        ).toMatchObject({
+          outcome: "kept",
+          reason: expect.stringContaining("released ownership record"),
+        });
+        expect(ranStatus).toBe(false);
+      }),
+    ),
+);
+
+it.live(
+  "prunes only unreferenced stale setup-locks outside the grace window and skips while a setup attempt is preparing",
+  () =>
+    runCleanupTest(
+      Effect.gen(function* () {
+        const fixture = yield* cleanupFixture({
+          ...DEFAULT_SERVER_SETTINGS.storageCleanup,
+          worktreeAfterDays: null,
+          worktreeOnDelete: false,
+        });
+        fixture.setThreads([]);
+        const locksDir = NodePath.join(fixture.config.stateDir, "setup-locks");
+        yield* fixture.fs.makeDirectory(locksDir, { recursive: true });
+        const referencedLock = NodePath.join(locksDir, "referenced.lock");
+        const freshLock = NodePath.join(locksDir, "fresh.lock");
+        const staleLock = NodePath.join(locksDir, "stale.lock");
+        yield* fixture.fs.writeFileString(referencedLock, "");
+        yield* fixture.fs.writeFileString(freshLock, "");
+        yield* fixture.fs.writeFileString(staleLock, "");
+        const twoHoursAgo = DateTime.toDate(DateTime.subtract(yield* DateTime.now, { hours: 2 }));
+        NodeFS.utimesSync(referencedLock, twoHoursAgo, twoHoursAgo);
+        NodeFS.utimesSync(staleLock, twoHoursAgo, twoHoursAgo);
+
+        // Seed one workspace referencing referencedLock and another holding a preparing: claim.
+        const preparingPath = NodePath.join(fixture.config.worktreesDir, "preparing-wt");
+        for (const target of [fixture.worktree, preparingPath]) {
+          yield* fixture.ownershipStore.upsertWorkspace({
+            worktreePath: target,
+            workspaceKind: "worktree",
+            projectId: ProjectId.make("project-1"),
+            branch: "feature",
+            headState: "branch",
+          });
+          expect(
+            yield* fixture.ownershipStore.setReleaseStage({
+              worktreePath: target,
+              state: "active",
+              releaseStage: "setup",
+              requestJson: "{}",
+            }),
+          ).toBe(true);
+        }
+        expect(
+          yield* fixture.ownershipStore.setReleaseStage({
+            worktreePath: fixture.worktree,
+            state: "active",
+            releaseStage: "setup",
+            expectedReleaseStage: "setup",
+            expectedRequestJson: "{}",
+            nextSetupToken: encodeSetupProcessProof({
+              v: 1,
+              token: "ref-tok",
+              host: "lock-host",
+              pid: 4321,
+              recordedAt: 1_700_000_000_000,
+              startTime: null,
+              terminalId: "setup-install",
+              lockFile: referencedLock,
+              envMarker: true,
+            }),
+          }),
+        ).toBe(true);
+        const preparingToken = `${SETUP_PREPARING_PREFIX}prep-tok`;
+        expect(
+          yield* fixture.ownershipStore.setReleaseStage({
+            worktreePath: preparingPath,
+            state: "active",
+            releaseStage: "setup",
+            expectedReleaseStage: "setup",
+            expectedRequestJson: "{}",
+            nextSetupToken: preparingToken,
+          }),
+        ).toBe(true);
+
+        // While a preparing: claim exists, no lockfile may be removed.
+        yield* fixture.service.runNow;
+        expect(yield* fixture.fs.exists(referencedLock)).toBe(true);
+        expect(yield* fixture.fs.exists(freshLock)).toBe(true);
+        expect(yield* fixture.fs.exists(staleLock)).toBe(true);
+
+        // Once preparing clears, only the unreferenced stale lock outside the 1-hour grace window is removed.
+        expect(
+          yield* fixture.ownershipStore.setReleaseStage({
+            worktreePath: preparingPath,
+            state: "active",
+            releaseStage: null,
+            expectedReleaseStage: "setup",
+            expectedRequestJson: "{}",
+            claimToken: preparingToken,
+            requestJson: null,
+          }),
+        ).toBe(true);
+        yield* fixture.service.runNow;
+        expect(yield* fixture.fs.exists(referencedLock)).toBe(true);
+        expect(yield* fixture.fs.exists(freshLock)).toBe(true);
+        expect(yield* fixture.fs.exists(staleLock)).toBe(false);
+      }),
+    ),
+);
+
+it.live("writes worktree-pending-cursor only after processing an automatic page", () =>
+  runCleanupTest(
+    Effect.gen(function* () {
+      const fixture = yield* cleanupFixture({
+        ...DEFAULT_SERVER_SETTINGS.storageCleanup,
+        worktreeAfterDays: null,
+        worktreeOnDelete: true,
+      });
+      const owner = shell({
+        id: ThreadId.make("cursor-order-owner"),
+        branch: "feature",
+        worktreePath: fixture.worktree,
+        deletedAt: at(0),
+      });
+      fixture.setThreads([]);
+      fixture.setDeletedThreads([owner]);
+
+      const head = (yield* fixture.command(fixture.worktree, ["rev-parse", "HEAD"])).stdout.trim();
+      // Place fixture.worktree on page 1 alongside 9 more pending rows so page 1 has a nextCursor.
+      yield* fixture.ownershipStore.queueRelease({
+        queuedAt: "2026-01-01T00:00:00.000Z",
+        request: {
+          threadId: owner.id,
+          runId: RunId.make("cursor-order-run"),
+          worktreePath: fixture.worktree,
+          branch: "feature",
+          durableRef: "refs/heads/main",
+          head,
+          identity: "v2/1/2/3/4/5",
+        },
+      });
+      for (let i = 1; i <= 9; i++) {
+        yield* fixture.ownershipStore.queueRelease({
+          queuedAt: `2026-01-01T00:00:${String(i).padStart(2, "0")}.000Z`,
+          request: {
+            threadId: ThreadId.make(`cursor-extra-thread-${i}`),
+            runId: RunId.make(`cursor-extra-run-${i}`),
+            worktreePath: NodePath.join(
+              fixture.config.worktreesDir,
+              `cursor-extra-${String(i).padStart(2, "0")}`,
+            ),
+            branch: `feat/extra-${i}`,
+            durableRef: "refs/heads/main",
+            head,
+            identity: "v2/1/2/3/4/5",
+          },
+        });
+      }
+
+      const pendingCursorPath = NodePath.join(fixture.config.stateDir, "worktree-pending-cursor");
+      let sawMidPage = false;
+      let cursorExistedMidPage: boolean | null = null;
+      fixture.setTaskFolders({
+        find: (target) =>
+          Effect.gen(function* () {
+            if (target === fixture.worktree && !sawMidPage) {
+              sawMidPage = true;
+              cursorExistedMidPage = yield* fixture.fs.exists(pendingCursorPath).pipe(Effect.orDie);
+            }
+            return null;
+          }),
+        remove: () => Effect.succeed({ removed: [], kept: [] }),
+      });
+
+      yield* fixture.activate(Stream.empty);
+      yield* fixture.service.reports.pipe(
+        Stream.filter((entry) => entry !== null && !entry.queueOnly),
+        Stream.take(1),
+        Stream.runDrain,
+      );
+      yield* fixture.service.drain;
+
+      expect(sawMidPage).toBe(true);
+      expect(cursorExistedMidPage).toBe(false);
+      expect(yield* fixture.fs.exists(pendingCursorPath)).toBe(true);
+      const savedCursor = JSON.parse(yield* fixture.fs.readFileString(pendingCursorPath));
+      expect(savedCursor).toMatchObject({
+        sortAt: expect.any(String),
+        id: expect.any(String),
+      });
+    }),
   ),
 );

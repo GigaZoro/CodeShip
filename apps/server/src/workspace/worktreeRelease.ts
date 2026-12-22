@@ -29,6 +29,8 @@ import * as Path from "effect/Path";
 import * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
 import { STATE_DB_FILENAME, WORKTREE_RELEASE_DIRECTORY } from "../config.ts";
+import * as HostResources from "../resourceTelemetry/HostResources.ts";
+import { retiredBranchRef, savedWorkIntent } from "./worktreeProvenance.ts";
 import { existingWorkspacePath, resolveWorkspacePath } from "./workspaceLease.ts";
 import {
   WorktreeOwnershipError,
@@ -107,9 +109,14 @@ import {
   checkoutDirectoryIdentity,
   clearWindowsRemovalLock,
   gitFileIdentity,
+  maxWorktreeMetadataBytes,
   ownsWindowsRemovalLock,
   prepareLinkedWorktreeRemoval,
+  preserveGcLog,
+  readWorktreeTips,
   removeEmptyWindowsRemovalStage,
+  savedGcLogPath,
+  WorktreeMetadata,
   windowsRemovalPlanName,
   windowsRemovalStages,
 } from "../vcs/worktreeRemoval.ts";
@@ -384,7 +391,10 @@ export const releasedWorktree = Effect.fn("WorktreeRelease.readReceipt")(functio
       });
     return { request, contents, stage, workspace: row };
   });
-  if (request.branch === thread.branch) {
+  const branchMatches = request.savedWork?.detached
+    ? thread.branch === null
+    : request.branch === thread.branch;
+  if (branchMatches) {
     if (!request.family) {
       if (request.threadId === thread.id) return yield* owned;
     } else {
@@ -782,7 +792,9 @@ const stagedWindowsCheckout = Effect.fn("WorktreeRelease.stagedWindowsCheckout")
       !matchesFilesystemIdentity(yield* gitFileIdentity(pointer), request.identity)
     )
       continue;
-    const line = gitOutputLine(yield* fs.readFileString(pointer));
+    const file = yield* readRegularMetadataFile(pointer, 64 * 1024);
+    if (file.kind !== "ok") continue;
+    const line = gitOutputLine(file.bytes.toString("utf8"));
     if (!line.startsWith("gitdir: ")) continue;
     const registered = NodePath.resolve(cwd, line.slice(8));
     if (!(yield* fs.exists(registered))) continue;
@@ -794,7 +806,9 @@ const stagedWindowsCheckout = Effect.fn("WorktreeRelease.stagedWindowsCheckout")
     );
     if (NodePath.relative(NodePath.dirname(admin), NodePath.join(common, "worktrees")) !== "")
       continue;
-    const back = gitOutputLine(yield* fs.readFileString(NodePath.join(admin, "gitdir")));
+    const backlink = yield* readRegularMetadataFile(NodePath.join(admin, "gitdir"), 64 * 1024);
+    if (backlink.kind !== "ok") continue;
+    const back = gitOutputLine(backlink.bytes.toString("utf8"));
     if (NodePath.relative(NodePath.resolve(admin, back), NodePath.join(cwd, ".git")) !== "")
       continue;
     // As in worktreeRegistration: callers read this admin folder for locks and the removal plan.
@@ -872,7 +886,8 @@ export const restoreStagedWindowsCheckout = Effect.fn(
       maxOutputBytes: 64 * 1024 * 1024,
       ...options,
     });
-  const branchRef = "refs/heads/" + request.branch;
+  const detached = request.savedWork?.detached === true;
+  const branchRef = detached ? "HEAD" : "refs/heads/" + request.branch;
   const binding = gitOutputLine(
     yield* stagedGit(["rev-parse", "HEAD", "--symbolic-full-name", "HEAD"]),
   ).split(/\r?\n/);
@@ -883,7 +898,8 @@ export const restoreStagedWindowsCheckout = Effect.fn(
     binding.length !== 2 ||
     binding[0] !== request.head ||
     binding[1] !== branchRef ||
-    gitOutputLine(yield* stagedGit(["symbolic-ref", "--no-recurse", "HEAD"])) !== branchRef
+    (!detached &&
+      gitOutputLine(yield* stagedGit(["symbolic-ref", "--no-recurse", "HEAD"])) !== branchRef)
   )
     return false;
   if (!adminFiles.includes("locked"))
@@ -944,7 +960,8 @@ export const missingReleaseRegistrationHold = Effect.fn("WorktreeRelease.missing
       if (!name?.startsWith("worktree ")) return "cannot verify Git worktree registrations";
       if (NodePath.relative(cwd, name.slice("worktree ".length)) === "")
         return "Git still lists the missing checkout path. Inspect its registration with git worktree list --porcelain";
-      if (fields.includes("branch refs/heads/" + request.branch)) branchRegistered = true;
+      if (!request.savedWork?.detached && fields.includes("branch refs/heads/" + request.branch))
+        branchRegistered = true;
     }
     if (branchRegistered)
       return "Git lists the requested branch under a different path spelling. Check git worktree list --porcelain for a moved checkout or path alias";
@@ -3252,8 +3269,29 @@ const setupAdditionsInside = (proof: SetupProof, extras: string) =>
     return Object.keys(proof.modules).some((root) => name.startsWith(root + "/")) ? [name] : [];
   });
 
-const captureSetupExtras = Effect.fn("WorktreeRelease.captureSetupExtras")(function* (cwd: string) {
-  const admin = gitOutputLine(yield* readGit(cwd, ["rev-parse", "--absolute-git-dir"]));
+// Only the queue writer may preserve diagnostics. Inspections verify the copy without creating it.
+const saveWorktreeGcLog = Effect.fn("WorktreeRelease.saveGcLog")(function* (
+  cwd: string,
+  admin: string,
+) {
+  const fs = yield* FileSystem.FileSystem;
+  const file = NodePath.join(admin, "gc.log");
+  if (!(yield* fs.exists(file))) return;
+  const common = yield* existingWorkspacePath(
+    gitOutputLine(yield* readGit(cwd, ["rev-parse", "--path-format=absolute", "--git-common-dir"])),
+  );
+  const read = yield* readRegularMetadataFile(file, maxWorktreeMetadataBytes);
+  if (read.kind === "ok" && NodePath.dirname(admin) === NodePath.join(common, "worktrees"))
+    yield* Effect.tryPromise({
+      try: () => preserveGcLog(common, read.bytes),
+      catch: releaseIoError("save Git diagnostics", file),
+    });
+});
+
+const captureSetupExtras = Effect.fn("WorktreeRelease.captureSetupExtras")(function* (
+  cwd: string,
+  admin: string,
+) {
   const fs = yield* FileSystem.FileSystem;
   if (!(yield* fs.exists(NodePath.join(admin, setupProofName)))) return null;
   const registrations = yield* readGit(cwd, ["worktree", "list", "--porcelain", "-z"]);
@@ -3265,11 +3303,33 @@ const captureSetupExtras = Effect.fn("WorktreeRelease.captureSetupExtras")(funct
     : null;
 });
 
+// Keep at most a batch or one larger file on disk. Bound path arguments for Windows as well.
+function* trialBatches(files: readonly { name: string; bytes: number }[]) {
+  let names: string[] = [];
+  let bytes = 0;
+  let argumentsLength = 0;
+  for (const file of files) {
+    const length = file.name.length + 3;
+    if (names.length && (bytes + file.bytes > 8 * 1024 * 1024 || argumentsLength + length > 8192)) {
+      yield { names, bytes };
+      names = [];
+      bytes = 0;
+      argumentsLength = 0;
+    }
+    names.push(file.name);
+    bytes += file.bytes;
+    argumentsLength += length;
+  }
+  if (names.length) yield { names, bytes };
+}
+
 const checkSavedTree = Effect.fn("WorktreeRelease.checkSavedTree")(function* (
   cwd: string,
   head: string,
   common: string,
-  operation: "verify" | "resume" | "inspect" = "inspect",
+  operation: "verify" | "resume" | "retry" | "inspect" = "inspect",
+  destination = cwd,
+  checkDisk?: Effect.Success<typeof HostResources.makeWorkspaceDiskCheck>,
 ) {
   const fs = yield* FileSystem.FileSystem;
   if (yield* fs.exists(NodePath.join(common, "objects", "info", "alternates")))
@@ -3291,23 +3351,54 @@ const checkSavedTree = Effect.fn("WorktreeRelease.checkSavedTree")(function* (
     { maxOutputBytes: 64 * 1024 * 1024 },
   );
   if (objects.includes("?")) return "The saved tree is incomplete on this machine.";
-  const tree = yield* readGit(cwd, ["ls-tree", "-rlz", head], { maxOutputBytes: 64 * 1024 * 1024 });
-  const names: string[] = [];
-  let bytes = 0;
+  const tree = yield* readGit(cwd, ["ls-tree", "-rlz", head], {
+    maxOutputBytes: 64 * 1024 * 1024,
+  });
+  const files: Array<{ name: string; bytes: number }> = [];
+  let indexBytes = 4096;
   for (const item of tree.split("\0")) {
     if (!item) continue;
     // Git writes an empty directory for a gitlink. releaseHold checks it for hidden data.
     const entry =
       /^(?:(?:100644|100755|120000) blob [0-9a-f]+ +(\d+)|160000 commit [0-9a-f]+ +-)\t/.exec(item);
     if (!entry || item.includes("\uFFFD")) return "This checkout contains an unsupported path.";
-    bytes += Math.ceil(Number(entry[1] ?? 0) / 4096) * 4096 + 4096;
-    names.push(item.slice(item.indexOf("\t") + 1));
+    const name = item.slice(item.indexOf("\t") + 1);
+    const bytes = Math.ceil(Number(entry[1] ?? 0) / 4096) * 4096 + 4096;
+    if (!Number.isSafeInteger(bytes)) return "The saved tree contains an unsupported file size.";
+    indexBytes += Buffer.byteLength(name) + 128;
+    files.push({ name, bytes });
   }
-  if (!names.length) return "The saved tree has no tracked files.";
+  if (!files.length) return "The saved tree has no tracked files.";
+  const batches = operation === "verify" ? [...trialBatches(files)] : [];
+  const parent = NodePath.dirname(destination);
+  if (operation !== "inspect") {
+    const disk = checkDisk ?? (yield* HostResources.makeWorkspaceDiskCheck);
+    const full = operation === "resume";
+    const bytes = full
+      ? files.reduce((total, file) => total + file.bytes, 0)
+      : batches.reduce((max, batch) => Math.max(max, batch.bytes), 0);
+    const shortage = yield* disk(full ? [common] : [], full ? destination : parent, {
+      operation: "restore",
+      peakBytes: bytes + indexBytes,
+      rollbackBytes: indexBytes,
+    });
+    if (shortage) {
+      const detail = HostResources.describeDiskShortage(shortage);
+      if (operation === "verify") return detail;
+      return yield* new GitCommandError({
+        operation: "WorktreeRelease.restoreSavedWork",
+        command: "resume",
+        cwd,
+        detail,
+        reason: "disk_full",
+        freeBytes: shortage.freeBytes,
+      });
+    }
+  }
   // When resuming, the project's index belongs to an unrelated branch.
   const dir =
     operation !== "inspect"
-      ? yield* fs.makeTempDirectoryScoped({ prefix: "codeship-verify-" })
+      ? yield* fs.makeTempDirectoryScoped({ directory: parent, prefix: ".t3-verify-" })
       : null;
   const indexFile = dir ? NodePath.join(dir, "index") : undefined;
   if (indexFile) yield* readGit(cwd, ["read-tree", head], { indexFile });
@@ -3315,48 +3406,84 @@ const checkSavedTree = Effect.fn("WorktreeRelease.checkSavedTree")(function* (
     cwd,
     ["check-attr", "--cached", "-z", "--stdin", "filter", "working-tree-encoding"],
     {
-      stdin: names.join("\0") + "\0",
+      stdin: files.map((file) => file.name).join("\0") + "\0",
       maxOutputBytes: 64 * 1024 * 1024,
       ...(indexFile ? { indexFile } : {}),
     },
   );
   const values = attributes.split("\0");
   if (
-    values.length !== names.length * 6 + 1 ||
+    values.length !== files.length * 6 + 1 ||
     values.some((value, i) => i % 3 === 2 && value !== "unspecified" && value !== "unset")
   )
     return "This checkout uses a content filter or a custom encoding.";
   if (operation !== "verify" || !dir || !indexFile) return null;
   // A successful status is not evidence that a partial clone can materialize its tree offline.
-  const space = yield* Effect.promise(() => NodeFSP.statfs(dir).catch(() => null));
-  if (!space || !Number.isSafeInteger(bytes) || space.bavail * space.bsize < bytes + 1024 ** 3)
-    return "There is not enough temporary disk space to verify this checkout.";
   const trial = NodePath.join(dir, "tree");
-  yield* fs.makeDirectory(trial);
-  yield* readGit(cwd, ["checkout-index", "--all", "--prefix=" + trial + NodePath.sep], {
-    indexFile,
-  });
-  yield* readGit(cwd, ["--work-tree=" + trial, "update-index", "--refresh"], { indexFile });
-  yield* readGit(
-    cwd,
-    ["--work-tree=" + trial, "diff-files", "--no-ext-diff", "--no-textconv", "--quiet", "--"],
-    { indexFile },
-  );
+  for (const { names } of batches) {
+    yield* fs.makeDirectory(trial);
+    yield* readGit(cwd, ["checkout-index", "-z", "--stdin", "--prefix=" + trial + NodePath.sep], {
+      indexFile,
+      stdin: names.join("\0") + "\0",
+    });
+    // A fresh read-tree index has no stat cache. Only paths outside this batch may be absent.
+    yield* readGit(cwd, ["--work-tree=" + trial, "update-index", "--ignore-missing", "--refresh"], {
+      indexFile,
+    });
+    yield* readGit(
+      cwd,
+      [
+        "--literal-pathspecs",
+        "--work-tree=" + trial,
+        "diff-files",
+        "--no-ext-diff",
+        "--no-textconv",
+        "--quiet",
+        "--",
+        ...names,
+      ],
+      { indexFile },
+    );
+    yield* fs.remove(trial, { recursive: true });
+  }
   return null;
 }, Effect.scoped);
 
 export const inspectQueueCheckout = Effect.fn("WorktreeRelease.inspectQueueCheckout")(function* (
   cwd: string,
-  branch: string,
+  branch: string | null,
 ) {
   const identity = yield* gitFileIdentity(NodePath.join(cwd, ".git"));
   const binding = (yield* readGit(cwd, ["rev-parse", "HEAD", "--symbolic-full-name", "HEAD"]))
     .trim()
     .split(/\r?\n/);
   const head = binding[0];
-  if (binding.length !== 2 || !head || !oid.test(head) || binding[1] !== "refs/heads/" + branch)
-    return null;
-  return { identity, head };
+  if (binding.length !== 2 || !head || !oid.test(head)) return null;
+  if (branch === null) {
+    return binding[1] === "HEAD" ? { identity, head } : null;
+  }
+  return binding[1] === "refs/heads/" + branch ? { identity, head } : null;
+});
+
+export const savedRefsHold = Effect.fn("WorktreeRelease.checkSavedRefs")(function* (
+  request: ReleaseRequest,
+  projectRoot: string,
+) {
+  const anchors = yield* releaseAnchors(request, (args) => readGit(projectRoot, args));
+  if (typeof anchors === "string") return anchors;
+  if (request.savedWork?.detached) return null;
+  const branch = "refs/heads/" + request.branch;
+  yield* readGit(projectRoot, ["check-ref-format", branch]);
+  const actual = gitOutputLine(
+    yield* readGit(projectRoot, [
+      "for-each-ref",
+      "--format=%(refname)%00%(objectname)%00%(symref)",
+      branch,
+    ]),
+  );
+  return actual === branch + "\0" + request.head + "\0"
+    ? null
+    : "The original branch moved or is missing. Its saved commit is still pinned.";
 });
 
 export const restoreSavedWork = Effect.fn("WorktreeRelease.restoreSavedWork")(function* (
@@ -3364,6 +3491,7 @@ export const restoreSavedWork = Effect.fn("WorktreeRelease.restoreSavedWork")(fu
   projectRoot: string,
   retry: boolean,
   reserve: Effect.Effect<boolean, WorktreeOwnershipError>,
+  checkDisk?: Effect.Success<typeof HostResources.makeWorkspaceDiskCheck>,
 ) {
   const refuse = (detail: string) =>
     new GitCommandError({
@@ -3381,51 +3509,137 @@ export const restoreSavedWork = Effect.fn("WorktreeRelease.restoreSavedWork")(fu
   );
   if (!request.savedWork || common !== request.savedWork.common || umaskHold(request))
     return yield* refuse("The repository or checkout permissions changed.");
-  const anchors = yield* releaseAnchors(request, (args) => readGit(projectRoot, args));
-  if (typeof anchors === "string") return yield* refuse(anchors);
-  const branch = "refs/heads/" + request.branch;
-  yield* readGit(projectRoot, ["check-ref-format", branch]);
-  const actual = gitOutputLine(
-    yield* readGit(projectRoot, [
-      "for-each-ref",
-      "--format=%(refname)%00%(objectname)%00%(symref)",
-      branch,
-    ]),
-  );
-  if (actual !== branch + "\0" + request.head + "\0")
-    return yield* refuse(
-      "The original branch moved or is missing. Its saved commit is still pinned.",
-    );
+  const occupied = yield* fs.exists(cwd);
+  if (occupied && !retry) return yield* refuse("Another checkout occupies the saved path.");
+  const retired = request.savedWork.detached ? null : retiredBranchRef(request);
+  const marker =
+    retired && request.savedWork.automatic && !occupied
+      ? gitOutputLine(
+          yield* readGit(projectRoot, [
+            "for-each-ref",
+            "--format=%(refname)%00%(objectname)%00%(symref)",
+            retired,
+          ]),
+        )
+      : "";
+  if (retired && marker && marker !== retired + "\0" + request.head + "\0")
+    return yield* refuse("The delivered branch recovery record changed.");
+  if (
+    marker &&
+    typeof (yield* releaseAnchors(request, (args) => readGit(projectRoot, args))) === "string"
+  )
+    return yield* refuse("The saved commit is not pinned.");
   const hold =
+    (marker ? null : yield* savedRefsHold(request, projectRoot)) ??
     (yield* releaseRepositoryHold(request, projectRoot, common)) ??
-    (yield* checkSavedTree(projectRoot, request.head, common, "resume"));
-  if (hold) return yield* refuse(hold);
-  if (yield* fs.exists(cwd)) {
-    if (!retry) return yield* refuse("Another checkout occupies the saved path.");
-  } else {
-    if (!(yield* reserve)) return yield* refuse("The saved checkout changed. Refresh the queue.");
-    yield* readGit(projectRoot, [
-      "-c",
-      "submodule.recurse=false",
-      "worktree",
-      "add",
-      "--quiet",
-      "--no-guess-remote",
-      "--",
+    (yield* checkSavedTree(
+      projectRoot,
+      request.head,
+      common,
+      occupied ? "retry" : "resume",
       cwd,
-      request.branch,
-    ]);
+      checkDisk,
+    ));
+  if (hold) return yield* refuse(hold);
+  if (!occupied) {
+    if (!(yield* reserve)) return yield* refuse("The saved checkout changed. Refresh the queue.");
+    if (retired && marker) {
+      const branch = "refs/heads/" + request.branch;
+      yield* readGit(projectRoot, ["check-ref-format", branch]);
+      const occupiedBranch = (yield* readGit(projectRoot, [
+        "worktree",
+        "list",
+        "--porcelain",
+        "-z",
+      ]))
+        .split("\0")
+        .includes("branch " + branch);
+      if (occupiedBranch) return yield* refuse("Another checkout uses the retired branch.");
+      yield* readGit(projectRoot, ["update-ref", "--no-deref", "--stdin"], {
+        stdin: `verify ${request.durableRef} ${request.head}\ncreate ${branch} ${request.head}\ndelete ${retired} ${request.head}\n`,
+      });
+    }
+    const moved = yield* savedRefsHold(request, projectRoot);
+    if (moved) return yield* refuse(moved);
+    yield* readGit(
+      projectRoot,
+      request.savedWork.detached
+        ? [
+            "-c",
+            "submodule.recurse=false",
+            "worktree",
+            "add",
+            "--quiet",
+            "--detach",
+            "--",
+            cwd,
+            request.head,
+          ]
+        : [
+            "-c",
+            "submodule.recurse=false",
+            "worktree",
+            "add",
+            "--quiet",
+            "--no-guess-remote",
+            "--",
+            cwd,
+            request.branch,
+          ],
+    );
   }
-  const live = yield* inspectQueueCheckout(cwd, request.branch);
+  const live = yield* inspectQueueCheckout(cwd, request.savedWork.detached ? null : request.branch);
   if (
     !live ||
     live.head !== request.head ||
     !(yield* worktreeRegistration(cwd, projectRoot)) ||
-    (yield* worktreeStatus(cwd)) !== ""
+    (yield* worktreeStatus(cwd)) !== "" ||
+    (yield* savedRefsHold(request, projectRoot))
   )
     return yield* refuse(
       "The recreated checkout does not match its saved commit. The pin is intact.",
     );
+}, HostResources.withWorkspaceDiskReservation);
+
+// Writes each ref that is missing and verifies the rest, with the branch still at the saved head.
+// Returns the refs it created, or null when one already points elsewhere.
+const writeSavedRefs = Effect.fn("WorktreeRelease.writeSavedRefs")(function* (
+  request: ReleaseRequest,
+  refs: ReadonlyArray<readonly [ref: string, target: string]>,
+) {
+  const cwd = request.worktreePath;
+  const commands = [
+    request.savedWork?.detached
+      ? `verify HEAD ${request.head}`
+      : `verify refs/heads/${request.branch} ${request.head}`,
+  ];
+  const created: Array<readonly [ref: string, target: string]> = [];
+  for (const [ref, expected] of refs) {
+    const current = gitOutputLine(
+      yield* readGit(cwd, ["for-each-ref", "--format=%(refname)%00%(objectname)%00%(symref)", ref]),
+    );
+    if (current && current !== ref + "\0" + expected + "\0") return null;
+    if (!current) created.push([ref, expected]);
+    commands.push(`${current ? "verify" : "create"} ${ref} ${expected}`);
+  }
+  yield* readGit(cwd, ["update-ref", "--no-deref", "--stdin"], {
+    stdin: commands.join("\n") + "\n",
+  });
+  return created;
+});
+
+// Claim the checkout before any private backup or recovery pin. Two server homes sharing
+// this repository must agree on the owner, even when their SQLite queues are independent.
+const recordSavedWorkIntent = Effect.fn("WorktreeRelease.recordIntent")(function* (
+  request: ReleaseRequest,
+  home: string,
+) {
+  const { owner, claim } = savedWorkIntent(request, home);
+  const blob = gitOutputLine(
+    yield* readGit(request.worktreePath, ["hash-object", "-w", "--stdin"], { stdin: owner }),
+  );
+  if (!oid.test(blob)) return null;
+  return yield* writeSavedRefs(request, [[claim, blob]]);
 });
 
 export const queueWorktreeRelease = Effect.fn("WorktreeRelease.queue")(function* (input: {
@@ -3438,11 +3652,15 @@ export const queueWorktreeRelease = Effect.fn("WorktreeRelease.queue")(function*
   durableRef: string;
   alsoDurable?: readonly string[];
   saveIgnored?: boolean;
+  family?: ReleaseRequest["family"];
   save?: {
+    automatic?: boolean;
+    detached?: boolean;
+    runless?: boolean;
     projectRoot: string;
     projectId: NonNullable<ReleaseRequest["savedWork"]>["projectId"];
     generation: string;
-    branch: string;
+    branch: string | null;
     head: string;
     identity: string;
   };
@@ -3452,14 +3670,33 @@ export const queueWorktreeRelease = Effect.fn("WorktreeRelease.queue")(function*
   const cwd = yield* releasePath(input.worktreePath);
   const identity = yield* gitFileIdentity(path.join(cwd, ".git"));
   yield* readGit(cwd, ["check-ref-format", input.durableRef]);
-  const branchRef = gitOutputLine(yield* readGit(cwd, ["symbolic-ref", "HEAD"]));
-  if (!branchRef.startsWith("refs/heads/") || branchRef === input.durableRef)
-    return yield* new GitCommandError({
-      operation: "WorktreeRelease.queue",
-      command: "symbolic-ref",
-      cwd,
-      detail: "The durable ref must be separate from the worktree branch.",
-    });
+  const detachedSave = input.save?.detached === true;
+  let branch: string;
+  if (detachedSave) {
+    const sym = yield* readGit(cwd, ["symbolic-ref", "-q", "HEAD"]).pipe(
+      Effect.as(true),
+      Effect.orElseSucceed(() => false),
+    );
+    if (sym) {
+      return yield* new GitCommandError({
+        operation: "WorktreeRelease.queue",
+        command: "symbolic-ref",
+        cwd,
+        detail: "Expected a detached checkout for a detached save.",
+      });
+    }
+    branch = "";
+  } else {
+    const branchRef = gitOutputLine(yield* readGit(cwd, ["symbolic-ref", "HEAD"]));
+    if (!branchRef.startsWith("refs/heads/") || branchRef === input.durableRef)
+      return yield* new GitCommandError({
+        operation: "WorktreeRelease.queue",
+        command: "symbolic-ref",
+        cwd,
+        detail: "The durable ref must be separate from the worktree branch.",
+      });
+    branch = branchRef.slice("refs/heads/".length);
+  }
   const directory = path.join(input.stateDir, WORKTREE_RELEASE_DIRECTORY);
   const failBackupPrep = (error: unknown) => {
     const retry = retrySameRelease(input.saveIgnored === true);
@@ -3479,41 +3716,44 @@ export const queueWorktreeRelease = Effect.fn("WorktreeRelease.queue")(function*
     try: () => makePrivateFolder(directory),
     catch: releaseIoError("create", directory),
   }).pipe(Effect.catch(failBackupPrep));
-  const branch = branchRef.slice("refs/heads/".length);
-  const { family, linkedOwner } = input.dbPath
+  const observedFamily = input.dbPath
     ? yield* observeFamily(input.dbPath, cwd, input.threadId, input.runId, branch)
     : { family: undefined, linkedOwner: false };
-  const branchBase = yield* readReleasedBranchBase(cwd, branch);
-  for (const [property, value, reference] of [
-    ["t3-merge-base", branchBase.name, branchBase.name && "refs/heads/" + branchBase.name],
-    [
-      "gh-merge-base",
-      branchBase.legacyName,
-      branchBase.legacyName && "refs/heads/" + branchBase.legacyName,
-    ],
-    ["t3-merge-base-ref", branchBase.ref, branchBase.ref],
-  ] as const) {
-    if (!value || !reference) continue;
-    const key = `branch.${branch}.${property}`;
-    if (property === "t3-merge-base-ref" && !/^refs\/(?:heads|remotes)\//.test(value))
-      return yield* new GitCommandError({
-        operation: "WorktreeRelease.queue",
-        cwd,
-        command: "git check-ref-format",
-        detail: `${key} must name a local or remote ref.`,
-      });
-    yield* readGit(cwd, ["check-ref-format", reference]).pipe(
-      Effect.mapError(
-        (cause) =>
-          new GitCommandError({
-            operation: "WorktreeRelease.queue",
-            cwd,
-            command: "git check-ref-format",
-            detail: `${key} contains an invalid ref.`,
-            cause,
-          }),
-      ),
-    );
+  const family = input.family ?? observedFamily.family;
+  const linkedOwner = observedFamily.linkedOwner;
+  const branchBase = detachedSave ? undefined : yield* readReleasedBranchBase(cwd, branch);
+  if (branchBase) {
+    for (const [property, value, reference] of [
+      ["t3-merge-base", branchBase.name, branchBase.name && "refs/heads/" + branchBase.name],
+      [
+        "gh-merge-base",
+        branchBase.legacyName,
+        branchBase.legacyName && "refs/heads/" + branchBase.legacyName,
+      ],
+      ["t3-merge-base-ref", branchBase.ref, branchBase.ref],
+    ] as const) {
+      if (!value || !reference) continue;
+      const key = `branch.${branch}.${property}`;
+      if (property === "t3-merge-base-ref" && !/^refs\/(?:heads|remotes)\//.test(value))
+        return yield* new GitCommandError({
+          operation: "WorktreeRelease.queue",
+          cwd,
+          command: "git check-ref-format",
+          detail: `${key} must name a local or remote ref.`,
+        });
+      yield* readGit(cwd, ["check-ref-format", reference]).pipe(
+        Effect.mapError(
+          (cause) =>
+            new GitCommandError({
+              operation: "WorktreeRelease.queue",
+              cwd,
+              command: "git check-ref-format",
+              detail: `${key} contains an invalid ref.`,
+              cause,
+            }),
+        ),
+      );
+    }
   }
   const head = (yield* readGit(cwd, ["rev-parse", "--verify", "HEAD"])).trim();
   const save = input.save;
@@ -3528,9 +3768,9 @@ export const queueWorktreeRelease = Effect.fn("WorktreeRelease.queue")(function*
   if (
     save &&
     (!registration ||
-      family ||
+      (family && !save.automatic) ||
       input.saveIgnored ||
-      branch !== save.branch ||
+      (detachedSave ? save.branch !== null : branch !== save.branch) ||
       head !== save.head ||
       identity !== save.identity ||
       linkedOwner)
@@ -3544,6 +3784,9 @@ export const queueWorktreeRelease = Effect.fn("WorktreeRelease.queue")(function*
     ...(save && registration
       ? {
           savedWork: {
+            ...(save.automatic ? { automatic: true as const } : {}),
+            ...(save.detached ? { detached: true as const } : {}),
+            ...(save.runless ? { runless: true as const } : {}),
             projectId: save.projectId,
             generation: save.generation,
             common: registration.common,
@@ -3555,7 +3798,7 @@ export const queueWorktreeRelease = Effect.fn("WorktreeRelease.queue")(function*
     runId: input.runId,
     worktreePath: cwd,
     branch,
-    branchBase,
+    ...(branchBase ? { branchBase } : {}),
     durableRef: input.durableRef,
     ...(input.alsoDurable?.length ? { alsoDurable: input.alsoDurable } : {}),
     head,
@@ -3567,9 +3810,11 @@ export const queueWorktreeRelease = Effect.fn("WorktreeRelease.queue")(function*
   });
   const backups = yield* existingWorkspacePath(directory).pipe(Effect.catch(failBackupPrep));
   const modes = yield* checkModes(request, backups).pipe(Effect.mapError(modeFailure(cwd)));
+  const admin =
+    registration?.admin ?? gitOutputLine(yield* readGit(cwd, ["rev-parse", "--absolute-git-dir"]));
   const extras = input.saveIgnored
     ? null
-    : yield* captureSetupExtras(cwd).pipe(
+    : yield* captureSetupExtras(cwd, admin).pipe(
         // Without the setup baseline nothing is preserved, so ignored output keeps the checkout.
         Effect.catch((cause) =>
           Effect.logError("Setup output could not be captured for a worktree release", {
@@ -3580,12 +3825,60 @@ export const queueWorktreeRelease = Effect.fn("WorktreeRelease.queue")(function*
       );
   if (save && (modes || extras?.hasOtherIgnored))
     return yield* refuseSave("Keep this checkout. It has private files or custom permissions.");
+  let unpublished = true;
+  if (save && registration) {
+    const changed = yield* finalReleaseHold(request, save.projectRoot);
+    if (changed) return yield* refuseSave(changed);
+    const { origin } = savedWorkIntent(request, backups);
+    const createdIntent = yield* Effect.acquireRelease(
+      recordSavedWorkIntent(request, backups),
+      (refs) =>
+        unpublished && refs?.length
+          ? Effect.gen(function* () {
+              // Runs after the pin/origin finalizer (LIFO): retire a newly created owner claim
+              // only when no pin or origin obligation for this save survives.
+              const surviving = gitOutputLine(
+                yield* readGit(save.projectRoot, [
+                  "for-each-ref",
+                  "--format=%(refname)",
+                  request.durableRef,
+                  ...(origin ? [origin] : []),
+                ]),
+              );
+              if (surviving) return;
+              for (const [ref, target] of refs) {
+                const current = gitOutputLine(
+                  yield* readGit(save.projectRoot, [
+                    "for-each-ref",
+                    "--format=%(refname)%00%(objectname)%00%(symref)",
+                    ref,
+                  ]),
+                );
+                if (!current || current !== ref + "\0" + target + "\0") continue;
+                yield* readGit(save.projectRoot, ["update-ref", "--no-deref", "-d", ref, target]);
+              }
+            }).pipe(
+              Effect.catch((cause) =>
+                Effect.logError(
+                  "Could not remove the ownership claim of a save that did not queue",
+                  {
+                    threadId: input.threadId,
+                    refs: refs.map(([ref]) => ref),
+                    cause,
+                  },
+                ),
+              ),
+            )
+          : Effect.void,
+    );
+    if (!createdIntent) return yield* refuseSave("The saved checkout belongs to another owner.");
+  }
+  yield* saveWorktreeGcLog(cwd, admin);
   const capture: BackupCapture = {
     pending: Promise.resolve(),
     copies: [],
     allocatedBytes: 0,
   };
-  let unpublished = true;
   const savedFiles =
     input.saveIgnored || extras?.records
       ? yield* Effect.acquireRelease(
@@ -3687,23 +3980,56 @@ export const queueWorktreeRelease = Effect.fn("WorktreeRelease.queue")(function*
     // Use the original branch during preflight. Only an approved snapshot gets a durable pin.
     const hold = yield* releaseHold(approved, save.projectRoot, { preflight: true, backups });
     if (hold) return yield* refuseSave(hold);
-    const trialHold = yield* checkSavedTree(cwd, approved.head, registration.common, "verify");
+    const trialHold = yield* checkSavedTree(cwd, approved.head, registration.common, "verify").pipe(
+      HostResources.withNewWorkspaceDiskReservation,
+    );
     if (trialHold) return yield* refuseSave(trialHold);
-    const pin = yield* readGit(cwd, [
-      "for-each-ref",
-      "--format=%(refname)%00%(objectname)%00%(symref)",
-      approved.durableRef,
-    ]);
-    if (!pin)
-      yield* readGit(cwd, [
-        "update-ref",
-        "--no-deref",
-        approved.durableRef,
-        approved.head,
-        "0".repeat(approved.head.length),
-      ]);
-    const proof = yield* releaseAnchors(approved, (args) => readGit(cwd, args));
-    if (typeof proof === "string") return yield* refuseSave(proof);
+    const changed = yield* finalReleaseHold(approved, save.projectRoot, { registration, backups });
+    if (changed) return yield* refuseSave(changed);
+    // Only a queued save keeps newly created refs: a manual pin or origin would make the branch private.
+    const { origin } = savedWorkIntent(approved, backups);
+    const created = yield* Effect.acquireRelease(
+      writeSavedRefs(approved, [
+        [approved.durableRef, approved.head],
+        ...(origin ? [[origin, approved.head] as const] : []),
+      ]),
+      (refs) =>
+        unpublished && refs?.length
+          ? Effect.forEach(
+              refs,
+              ([ref, target]) =>
+                Effect.gen(function* () {
+                  const current = gitOutputLine(
+                    yield* readGit(save.projectRoot, [
+                      "for-each-ref",
+                      "--format=%(refname)%00%(objectname)%00%(symref)",
+                      ref,
+                    ]),
+                  );
+                  if (!current || current !== ref + "\0" + target + "\0") return;
+                  yield* readGit(save.projectRoot, ["update-ref", "--no-deref", "-d", ref, target]);
+                }).pipe(
+                  Effect.catch((cause) =>
+                    Effect.logError("Could not remove the ref of a save that did not queue", {
+                      threadId: input.threadId,
+                      ref,
+                      cause,
+                    }),
+                  ),
+                ),
+              { discard: true },
+            )
+          : Effect.void,
+    );
+    if (!created) return yield* refuseSave("The saved checkout belongs to another owner.");
+    const proof = yield* savedRefsHold(approved, save.projectRoot);
+    if (proof) {
+      return yield* refuseSave(
+        created.some(([ref]) => ref === approved.durableRef)
+          ? "The branch or save state changed before the save was queued. The checkout is unchanged; refresh the queue and try again."
+          : proof,
+      );
+    }
   }
   const body = yield* encodeRequest(approved);
   const store = yield* Effect.serviceOption(WorktreeOwnershipStore);
@@ -3728,44 +4054,16 @@ export const queueWorktreeRelease = Effect.fn("WorktreeRelease.queue")(function*
 }, Effect.scoped);
 
 type RegularMetadataRead =
-  | { readonly kind: "ok"; readonly bytes: Buffer }
-  | { readonly kind: "too-large" }
-  | { readonly kind: "not-regular" }
+  | Awaited<ReturnType<WorktreeMetadata["readRegularMetadataFile"]>>
   | { readonly kind: "error"; readonly error: unknown };
 
 const readRegularMetadataFile = Effect.fn("WorktreeRelease.readRegularMetadataFile")(function* (
   file: string,
   maxBytes: number,
+  metadata: WorktreeMetadata = new WorktreeMetadata(),
 ): Effect.fn.Return<RegularMetadataRead> {
   return yield* Effect.tryPromise({
-    try: async (): Promise<RegularMetadataRead> => {
-      const before = await NodeFSP.lstat(file, { bigint: true });
-      if (!before.isFile() || before.ino === 0n) return { kind: "not-regular" };
-      if (before.size > BigInt(maxBytes)) return { kind: "too-large" };
-      const expected = Number(before.size);
-      const handle = await NodeFSP.open(
-        file,
-        NodeFS.constants.O_RDONLY |
-          (NodeFS.constants.O_NOFOLLOW ?? 0) |
-          (NodeFS.constants.O_NONBLOCK ?? 0),
-      );
-      try {
-        const buffer = Buffer.alloc(expected + 1);
-        let offset = 0;
-        while (offset < buffer.length) {
-          const { bytesRead } = await handle.read(buffer, offset, buffer.length - offset, offset);
-          if (bytesRead === 0) break;
-          offset += bytesRead;
-        }
-        const opened = await handle.stat({ bigint: true });
-        if (!opened.isFile()) return { kind: "not-regular" };
-        if (offset > maxBytes) return { kind: "too-large" };
-        if (offset !== expected || !sameSetupFile(opened, before)) return { kind: "not-regular" };
-        return { kind: "ok", bytes: buffer.subarray(0, expected) };
-      } finally {
-        await handle.close();
-      }
-    },
+    try: (): Promise<RegularMetadataRead> => metadata.readRegularMetadataFile(file, maxBytes),
     catch: releaseIoError("read worktree metadata", file),
   }).pipe(
     Effect.timeout("5 seconds"),
@@ -3814,8 +4112,8 @@ const commitMessagePreserved = Effect.fn("WorktreeRelease.verifyCommitMessage")(
   if (draft.replaceAll("\0", "").trim() === "") return true;
   if (draft.includes("\0") || draft.includes("\uFFFD")) return false;
   const rawMessages = yield* readHistoryGit(
-    ["log", "-z", "--no-walk=unsorted", "--format=%B", ...commits, "--"],
-    { maxOutputBytes: 16 * 1024 * 1024 },
+    ["log", "-z", "--no-walk=unsorted", "--format=%B", "--stdin", "--"],
+    { maxOutputBytes: 16 * 1024 * 1024, stdin: [...commits].join("\n") + "\n" },
   );
   if (!rawMessages.endsWith("\0")) return false;
   const committed = new Set(
@@ -3879,7 +4177,6 @@ const worktreeRegistration = Effect.fn("WorktreeRelease.registration")(function*
   cwd: string,
   projectRoot: string,
 ) {
-  const fs = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
   const admin = yield* existingWorkspacePath(
     gitOutputLine(yield* readGit(cwd, ["rev-parse", "--absolute-git-dir"])),
@@ -3889,7 +4186,9 @@ const worktreeRegistration = Effect.fn("WorktreeRelease.registration")(function*
       yield* readGit(projectRoot, ["rev-parse", "--path-format=absolute", "--git-common-dir"]),
     ),
   );
-  const backPointer = gitOutputLine(yield* fs.readFileString(path.join(admin, "gitdir")));
+  const backlink = yield* readRegularMetadataFile(path.join(admin, "gitdir"), 64 * 1024);
+  if (backlink.kind !== "ok") return null;
+  const backPointer = gitOutputLine(backlink.bytes.toString("utf8"));
   if (
     path.dirname(admin) !== path.join(common, "worktrees") ||
     (yield* existingWorkspacePath(path.resolve(admin, backPointer))) !== path.join(cwd, ".git")
@@ -3944,11 +4243,20 @@ export const recoverInterruptedWorktree = Effect.fn("WorktreeRelease.recoverChec
       (yield* readGit(cwd, ["rev-parse", "--verify", "HEAD"])).trim() !== options.original.head)
   )
     return yield* refuse("The original checkout or its HEAD changed during removal.");
+  const detached =
+    branch === "" ||
+    options.original?.savedWork?.detached === true ||
+    options.restore?.savedWork?.detached === true;
+  const headMatchesBranch = Effect.gen(function* () {
+    if (detached) {
+      return (
+        gitOutputLine(yield* readGit(cwd, ["rev-parse", "--symbolic-full-name", "HEAD"])) === "HEAD"
+      );
+    }
+    return gitOutputLine(yield* readGit(cwd, ["symbolic-ref", "HEAD"])) === "refs/heads/" + branch;
+  });
   const registration = yield* worktreeRegistration(cwd, projectRoot);
-  if (
-    !registration ||
-    gitOutputLine(yield* readGit(cwd, ["symbolic-ref", "HEAD"])) !== "refs/heads/" + branch
-  )
+  if (!registration || !(yield* headMatchesBranch))
     return yield* refuse("The restored checkout belongs to another repository or branch.");
   const { admin } = registration;
   const restore = options.restore;
@@ -4052,7 +4360,7 @@ export const recoverInterruptedWorktree = Effect.fn("WorktreeRelease.recoverChec
     if (
       files.includes("locked") ||
       files.some((entry) => entry.endsWith(".lock")) ||
-      gitOutputLine(yield* readGit(cwd, ["symbolic-ref", "HEAD"])) !== "refs/heads/" + branch ||
+      !(yield* headMatchesBranch) ||
       (yield* readGit(cwd, ["rev-parse", "--verify", "HEAD"])).trim() !== before ||
       (yield* trackedStatus)
     )
@@ -4215,6 +4523,7 @@ const releaseRepositoryHold = Effect.fnUntraced(function* (
   const fs = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
   if (yield* fs.exists(path.join(common, "info", "grafts"))) return "repository uses grafts";
+  if (request.savedWork?.detached) return null;
   const current = yield* readReleasedBranchBase(cwd, request.branch);
   const recorded = request.branchBase;
   // A receipt queued before bases were recorded vouches only for a branch without one.
@@ -4245,6 +4554,13 @@ const releaseHistory = Effect.fn("WorktreeRelease.inspectHistory")(function* (in
   const path = yield* Path.Path;
   const readHistoryGit = (args: string[], options?: Parameters<typeof readGit>[2]) =>
     readGit(cwd, staged ? ["--git-dir", admin, "--work-tree", cwd, ...args] : args, options);
+  const metadata = new WorktreeMetadata();
+  const observe = (file: string, kind: "directory" | "file") =>
+    Effect.tryPromise({
+      try: () => metadata.observe(file, kind),
+      catch: releaseIoError("inspect worktree metadata", file),
+    });
+  if (!(yield* observe(admin, "directory"))) return "worktree metadata requires its owner";
   const repositoryHold = yield* releaseRepositoryHold(request, staged ? projectRoot : cwd, common);
   if (repositoryHold) return repositoryHold;
   const anchors =
@@ -4253,11 +4569,13 @@ const releaseHistory = Effect.fn("WorktreeRelease.inspectHistory")(function* (in
       : yield* releaseAnchors(request, readHistoryGit);
   if (typeof anchors === "string") return anchors;
   const holdsOnlyFolders = Effect.fnUntraced(function* (directory: string) {
-    if (!(yield* lstatReleaseEntry(directory)).isDirectory()) return false;
-    const entries = yield* fs.readDirectory(directory, { recursive: true });
-    if (entries.length > 256) return false;
-    for (const entry of entries)
-      if (!(yield* lstatReleaseEntry(path.join(directory, entry))).isDirectory()) return false;
+    const folders = [directory];
+    for (const folder of folders) {
+      if (!(yield* observe(folder, "directory"))) return false;
+      const children = yield* fs.readDirectory(folder);
+      if (children.length + folders.length > 257) return false;
+      for (const child of children) folders.push(path.join(folder, child));
+    }
     return true;
   });
   const currentHead = (yield* readHistoryGit(["rev-parse", "--verify", "HEAD"])).trim();
@@ -4278,9 +4596,14 @@ const releaseHistory = Effect.fn("WorktreeRelease.inspectHistory")(function* (in
     if (
       ["HEAD", "index", "commondir", "gitdir"].includes(name) ||
       (staged && (name === "locked" || name === windowsRemovalPlanName))
-    )
+    ) {
+      if (!(yield* observe(path.join(admin, name), "file")))
+        return "worktree metadata requires its owner";
       continue;
+    }
     if (name === setupProofName) {
+      if (!(yield* observe(path.join(admin, name), "file")))
+        return "worktree setup metadata requires its owner (Unrecognized setup proof)";
       const read = yield* Effect.result(readCheckoutSetupProof(cwd, admin, projectRoot));
       if (Result.isFailure(read))
         return isTimedOut(read.failure)
@@ -4298,7 +4621,7 @@ const releaseHistory = Effect.fn("WorktreeRelease.inspectHistory")(function* (in
       continue;
     }
     if (name === "AUTO_MERGE") {
-      const read = yield* readRegularMetadataFile(file, 65);
+      const read = yield* readRegularMetadataFile(file, 65, metadata);
       if (read.kind === "error")
         return failedCheckHold(
           "worktree metadata requires its owner",
@@ -4318,7 +4641,7 @@ const releaseHistory = Effect.fn("WorktreeRelease.inspectHistory")(function* (in
     }
     if (name === "MERGE_RR") {
       // With rerere enabled, every commit rewrites MERGE_RR; an empty file tracks no conflict.
-      const read = yield* readRegularMetadataFile(file, 0);
+      const read = yield* readRegularMetadataFile(file, 0, metadata);
       if (read.kind === "error")
         return failedCheckHold(
           "worktree metadata MERGE_RR requires its owner",
@@ -4331,7 +4654,7 @@ const releaseHistory = Effect.fn("WorktreeRelease.inspectHistory")(function* (in
     }
     if (name === "REBASE_HEAD") {
       // A completed rebase can leave REBASE_HEAD behind; an active rebase still holds via rebase-merge/rebase-apply.
-      const read = yield* readRegularMetadataFile(file, 65);
+      const read = yield* readRegularMetadataFile(file, 65, metadata);
       if (read.kind === "error")
         return failedCheckHold(
           "worktree metadata REBASE_HEAD requires its owner",
@@ -4347,11 +4670,10 @@ const releaseHistory = Effect.fn("WorktreeRelease.inspectHistory")(function* (in
         return "worktree history could not be inspected";
       tips.add(hash);
       worktreeTips.add(hash);
-      if (tips.size > 256) return "worktree history exceeds inspection limit";
       continue;
     }
     if (name === "COMMIT_EDITMSG") {
-      const read = yield* readRegularMetadataFile(file, 4 * 1024 * 1024);
+      const read = yield* readRegularMetadataFile(file, maxWorktreeMetadataBytes, metadata);
       if (read.kind === "error")
         return failedCheckHold(
           "worktree metadata COMMIT_EDITMSG requires its owner",
@@ -4364,40 +4686,57 @@ const releaseHistory = Effect.fn("WorktreeRelease.inspectHistory")(function* (in
       continue;
     }
     if (name === "logs") {
-      if (!(yield* lstatReleaseEntry(file)).isDirectory()) return "worktree has private reflogs";
+      if (!(yield* observe(file, "directory"))) return "worktree has private reflogs";
       const logs = yield* fs.readDirectory(file);
       for (const log of logs)
         if (log !== "HEAD" && (log !== "refs" || !(yield* holdsOnlyFolders(path.join(file, log)))))
           return "worktree has private reflogs";
       if (!logs.includes("HEAD")) continue;
       file = path.join(file, "HEAD");
-    } else if (!["ORIG_HEAD", "FETCH_HEAD"].includes(name))
+    } else if (!["ORIG_HEAD", "FETCH_HEAD", "gc.log"].includes(name))
       return `worktree metadata ${name} requires its owner`;
-    const stat = yield* lstatReleaseEntry(file);
-    if (stat.size > 4 * 1024 * 1024 || !stat.isFile())
-      return "worktree metadata exceeds inspection limit";
-    const contents = yield* fs.readFileString(file);
-    for (const line of contents.split(/\r?\n/).filter(Boolean)) {
-      const hashes = name === "logs" ? line.split(" ", 2) : [line.split("\t")[0]!];
-      if (name === "logs" && hashes.length !== 2) return "worktree history could not be inspected";
-      for (const hash of hashes) {
-        if (!oid.test(hash)) return "worktree history could not be inspected";
-        if (!/^0+$/.test(hash)) {
-          tips.add(hash);
-          if (name !== "FETCH_HEAD") worktreeTips.add(hash);
-        }
-      }
-      if (tips.size > 256) return "worktree history exceeds inspection limit";
+    const read = yield* readRegularMetadataFile(file, maxWorktreeMetadataBytes, metadata);
+    if (read.kind === "error")
+      return failedCheckHold(
+        "worktree metadata requires its owner",
+        "reading worktree metadata",
+        read.error,
+      );
+    if (read.kind === "too-large") return "worktree metadata exceeds inspection limit";
+    if (read.kind !== "ok") return `worktree metadata ${name} requires its owner`;
+    if (name === "gc.log") {
+      const saved = yield* readRegularMetadataFile(
+        savedGcLogPath(common, read.bytes),
+        maxWorktreeMetadataBytes,
+        metadata,
+      );
+      if (saved.kind !== "ok" || !saved.bytes.equals(read.bytes))
+        return "worktree has unpreserved Git diagnostics";
+      continue;
+    }
+    const hashes = readWorktreeTips(read.bytes, name);
+    if (!hashes) return "worktree history could not be inspected";
+    for (const hash of hashes) {
+      tips.add(hash);
+      if (name !== "FETCH_HEAD") worktreeTips.add(hash);
     }
   }
-  if ((yield* readHistoryGit(["rev-list", "--max-count=1", ...tips, "--not", ...anchors])).trim())
+  const stdin =
+    [...tips].map((hash) => hash + "^{commit}\n").join("") +
+    anchors.map((hash) => "^" + hash + "^{commit}\n").join("");
+  if ((yield* readHistoryGit(["rev-list", "--max-count=1", "--stdin"], { stdin })).trim())
     return "worktree has commits outside the durable ref";
   if (
     commitMessage !== null &&
     !(yield* commitMessagePreserved(commitMessage, worktreeTips, readHistoryGit))
   )
     return "worktree contains an unpreserved commit message";
-  return { setupProof };
+  const unchanged = Effect.tryPromise({
+    try: () => metadata.unchanged(),
+    catch: releaseIoError("recheck worktree metadata", admin),
+  });
+  if (!(yield* unchanged)) return "worktree metadata changed during inspection";
+  return { setupProof, unchanged };
 });
 
 interface ReleaseHoldOptions {
@@ -4546,14 +4885,16 @@ export const releaseHold = Effect.fn("WorktreeRelease.inspect")(function* (
         trial.failure,
       );
   }
-  return yield* finalReleaseHold(request, projectRoot, {
+  const finalHold = yield* finalReleaseHold(request, projectRoot, {
     registration,
     index,
     backups: options.backups,
   });
+  if (finalHold) return finalHold;
+  return (yield* history.unchanged) ? null : "worktree metadata changed during inspection";
 });
 
-export const finalReleaseHold = Effect.fn("WorktreeRelease.finalHold")(function* (
+const finalReleaseHold = Effect.fn("WorktreeRelease.finalHold")(function* (
   request: ReleaseRequest,
   projectRoot: string,
   options: ReleaseHoldOptions & {
@@ -4583,17 +4924,22 @@ export const finalReleaseHold = Effect.fn("WorktreeRelease.finalHold")(function*
       finalRegistration.common !== registration.common)
   )
     return "checkout registration changed";
-  const branchRef = "refs/heads/" + request.branch;
   const binding = gitOutputLine(
     yield* readGit(cwd, ["rev-parse", "HEAD", "--symbolic-full-name", "HEAD"]),
   ).split(/\r?\n/);
-  // A detached HEAD resolves to "HEAD". Also reject a new symbolic alias of the approved branch.
-  if (
-    binding.length !== 2 ||
-    binding[1] !== branchRef ||
-    gitOutputLine(yield* readGit(cwd, ["symbolic-ref", "--no-recurse", "HEAD"])) !== branchRef
-  )
-    return "checkout branch changed since release was queued";
+  if (request.savedWork?.detached) {
+    if (binding.length !== 2 || binding[1] !== "HEAD")
+      return "checkout branch changed since release was queued";
+  } else {
+    const branchRef = "refs/heads/" + request.branch;
+    // A detached HEAD resolves to "HEAD". Also reject a new symbolic alias of the approved branch.
+    if (
+      binding.length !== 2 ||
+      binding[1] !== branchRef ||
+      gitOutputLine(yield* readGit(cwd, ["symbolic-ref", "--no-recurse", "HEAD"])) !== branchRef
+    )
+      return "checkout branch changed since release was queued";
+  }
   if (binding[0] !== request.head) return "checkout HEAD changed since release was queued";
   return null;
 });

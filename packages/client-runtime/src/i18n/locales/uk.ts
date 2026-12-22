@@ -4999,6 +4999,8 @@ const catalog: MessageCatalog = {
   "Code with your ChatGPT subscription.": "Пишіть код за підпискою ChatGPT.",
   "CodeShip could not confirm that another account's plan covers this workspace.":
     "CodeShip не може підтвердити, що тарифний план іншого облікового запису покриває цей робочий простір.",
+  "CodeShip manages this checkout automatically and will keep it on disk because automatic deletion on thread delete is off. Delete the thread anyway?":
+    "CodeShip керує цією робочою копією автоматично та залишить її на диску, оскільки автоматичне видалення під час видалення чату вимкнено. Усе одно видалити чат?",
   "CodeShip signs this account in with ChatGPT.":
     "CodeShip входить у цей обліковий запис через ChatGPT.",
   codex: "codex",

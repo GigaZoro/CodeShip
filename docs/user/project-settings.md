@@ -728,17 +728,21 @@ are, and cleanup covers both the default folder and the custom one.
 ## Fast worktree checkout on macOS
 
 Fast worktree checkout is a beta. Turn it on for each Mac in **Settings → Labs → Fast worktree
-checkout**. T3.CodeShip then keeps a few recent checkouts of each repository in the `caches` folder of
-the T3 home directory. A new worktree is cloned from one of them with APFS copy-on-write, which is
-about twice as fast as writing every file and makes the first `git status` in it fast as well.
-Turning it off deletes the cache.
+checkout**. When several worktrees are created together, T3.CodeShip can share a temporary
+checkout using APFS copy-on-write. Each worktree gets its own files. The temporary copy goes
+away after the last checkout finishes.
 
-The first worktree of a repository uses Git's normal checkout and fills the cache. It needs Git 2.42
-or newer. Git's normal checkout is also used for worktrees on a different drive from the T3 home
+Fast checkout needs Git 2.42 or newer. Git's normal checkout is used for worktrees on a different drive from the T3 home
 directory, sparse checkouts, repositories whose attributes use filters such as Git LFS, and
 repositories whose checkout settings changed.
 
 ## Worktree queue
+
+CodeShip checks for unused work after a run finishes and when the last user of the
+checkout leaves. It also revisits older work in small batches. You can leave a chat
+open for follow-up without keeping its entire installation on disk. CodeShip restores
+the saved source when an authorized operation needs it. Reading a chat or its saved
+diffs does not require an installation.
 
 On web and desktop, open **Settings → Maintenance & about → Storage & cleanup → Worktree queue**.
 On mobile, open **Settings → Worktrees**. Select the machine that owns the project and choose
@@ -747,8 +751,8 @@ On mobile, open **Settings → Worktrees**. Select the machine that owns the pro
 **Unload** keeps the local branch and pins the exact commit in the same Git repository.
 It queues just the selected working folder for removal. Nothing is uploaded. A local save
 cannot protect against losing the repository or the machine. Keep a separate backup for that.
-The saved commit stays pinned locally after you resume or cancel. You can list these recovery
-points with `git for-each-ref refs/archive/t3-saved/`. Once a commit reaches the destination
+CodeShip keeps a local recovery reference while a saved checkout needs it. You can list
+these references with `git for-each-ref refs/archive/t3-saved/`. Once a commit reaches the destination
 remote, its local pin no longer keeps new branches on this machine.
 
 Only a completed, idle chat with its own managed checkout can unload. CodeShip checks that
@@ -758,13 +762,21 @@ A verified project setup can be regenerated. CodeShip backs up recognized build 
 locally before removal. Use `t3 thread backups` to find those files. Empty submodule folders
 can be recreated. Files inside them block removal. Other cleanup preferences cannot weaken these checks.
 
-Use **Cancel unload** until cleanup starts. Refresh after a minute to see the outcome.
+**Cancel unload** keeps that version on disk until the next run, a different commit
+or another explicit unload. A delivered branch created by CodeShip can be retired
+when all its history is on the main branch and no other checkout needs it. CodeShip
+keeps the exact recovery point locally and can recreate the name when work resumes.
+It leaves user-created branches and remote branches alone.
 **Resume** restores the saved checkout and opens its original chat. The next message runs
 project setup before the agent starts. If the branch moved, its name was reused or the folder
 is occupied, CodeShip leaves the other work alone and keeps the saved commit.
-If the machine is short of space, you can keep unloading eligible folders. Resume waits
-until the machine has enough free space for a checkout and project setup.
-Starting a chat in the existing project only needs the smaller Git safety margin of 1 GiB.
+CodeShip estimates the temporary space needed by each operation and accounts for
+other work already using the disk. A message waiting for space before setup or agent
+startup can continue automatically when space returns. If setup fails, is cancelled, or stops
+without a result (for example after a restart), CodeShip stops that run instead of retrying
+automatically so one message never runs setup twice. The next message runs setup again once
+CodeShip confirms the earlier setup process stopped; if an earlier process is still running or
+cannot be confirmed stopped, CodeShip holds the checkout until it finishes.
 
 If a worktree folder disappears outside CodeShip, recovery also protects commits left behind
 by an amend, rebase or reset. You can find them with `git for-each-ref refs/archive/t3-orphaned/`.
@@ -776,45 +788,29 @@ Use the thread ID and full generation from that list with
 
 ## Storage cleanup
 
-Open **Settings → Maintenance & about → Storage & cleanup** to enable automatic cleanup on one machine or all connected
-environments. Policies are off by default and run on the server at startup, when changed, and
-hourly. Offline machines keep their existing policies.
+Open **Settings → Maintenance & about → Storage & cleanup** to see cleanup results.
+Choose **Off** for a project to keep its checkouts. Browser captures and log retention
+remain machine-wide.
 
-Select a project to set **Automatic worktree cleanup** to **Inherit**, **Off**, or **Custom**.
-Inherit follows each machine's rules; Off keeps that project's worktrees until you remove them
-manually. Custom applies separate worktree rules to the selected project or checkout. Browser
-captures and log retention remain machine-wide.
+A completed run makes a checkout eligible for inspection. A timer or a deleted chat
+alone cannot establish that a checkout is safe to remove. Cleanup protects tracked
+edits, untracked files, ignored files and altered packages even when an older client
+selected a less restrictive rule. If the source must stay, CodeShip can store a smaller
+offline copy of a verified installation and restore it before tools use it.
 
-Worktrees can be removed after a chosen number of inactive days, after a thread settles, after
-merging, or when they have no commits beyond the default branch and their thread is settled or
-archived. Set settled retention to 0 days to remove a worktree at the next cleanup after
-settlement. In repositories without remotes,
-unchanged-worktree cleanup compares against the branch checked out in the project workspace;
-if that checkout has a detached HEAD, the worktree is kept. Only T3-managed worktrees are eligible.
-Active sessions and shared worktrees prevent removal. **Keep worktrees with local changes** defaults
-to **Uncommitted changes**, which protects tracked edits and untracked files but deletes ignored
-files such as `.env` and build output. **Any local files** also protects ignored files other than
-`node_modules`. **Edited tracked files** protects only tracked edits and allows untracked and
-ignored files to be deleted. Branches and thread history stay; starting another turn recreates the checkout.
 On macOS and Linux, cleanup keeps a checkout when a tracked file or directory has metadata
 that Git cannot restore, such as a resource fork, a custom extended attribute or an access
 control list. This also applies to tracked files inside populated submodules.
-Merge cleanup requires a merged pull request whose commits are included in the remote default
-branch. A squash or rebase merge on GitHub also counts when the pull request targeted the default
-branch and the worktree is still at the pull request's last commit. A subagent's worktree is
-removed once its parent is settled and its work reached the default branch, directly or through the
-parent's merged pull request, or when it is still at the commit it was started on, as a review's is.
+For an explicitly requested cleanup, merge and inactivity preferences also apply.
+They cannot override file or ownership checks. **Delete worktrees with deleted threads**
+allows cleanup of eligible checkouts after their last chat is deleted. The server waits for
+active users to finish. It keeps any scratch folder that still contains files.
 
-Enable **Delete worktrees with deleted threads** to remove safe worktrees after their last
-thread is deleted, including archived threads and worktrees left by earlier deletions. The
-server waits for sessions and terminals to stop and retries skipped worktrees after restart.
-Existing prompts for deleting a worktree manually remain available when this policy is off.
+### Explicit release for integrations
 
-For a single delivered task, the checkout owner can queue a release on the machine running
-the server. Use this for a disposable managed checkout once other users, automation claims
-and external writers have relinquished it. Keep it reserved for the server until removal
-or withdrawal. Pass the thread and run IDs from the task and the full ref containing
-the delivered commits.
+Routine cleanup needs no command. An integration with a completed delivery can
+also request release on the owning machine. It must first stop all writers and
+give the server the thread ID, run ID and full ref containing the delivered commits.
 
 ```sh
 t3 thread release-worktree "$thread_id" --run "$run_id" --worktree "$checkout" --durable-ref refs/remotes/origin/main
@@ -917,7 +913,7 @@ or replaced files without a matching saved file keep the checkout. Tracked chang
 ordinary untracked files also keep it.
 
 The server checks the request at startup and every minute and waits for delivery and
-process teardown. Queuing the release again replaces a pending request. A run that finishes
+process teardown. A conflicting request cannot replace a pending release. A run that finishes
 in the owning thread after the request withdraws it.
 Once it has moved to `.releasing`, wait for the result before reusing the checkout.
 **Storage & cleanup** shows the reason a checkout was kept. After an interrupted family

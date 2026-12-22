@@ -16,6 +16,7 @@ import type {
 } from "@t3tools/contracts/review";
 import { MIN_AUTOMATIC_GIT_FETCH_INTERVAL } from "@t3tools/contracts/settings";
 import { T3_PROJECT_FILE_NAME } from "@t3tools/contracts/t3ProjectFile";
+import { estimateCheckoutBytes } from "@t3tools/shared/workspaceCapacity";
 import * as Arr from "effect/Array";
 import * as Cache from "effect/Cache";
 import * as Cause from "effect/Cause";
@@ -71,6 +72,7 @@ import {
   directoryEntryExists,
   gitObjectIdPattern,
   isWorktreeReservedInDatabase,
+  releaseDigest,
 } from "../workspace/WorktreeOwnershipStore.ts";
 import { familyCheckoutHook } from "./familyWorktreeCheckout.ts";
 import { countGitSpawn } from "./GitSpawnBudget.ts";
@@ -85,6 +87,8 @@ import {
 } from "./VcsProcess.ts";
 import { makeWorktreeCheckoutCache } from "./worktreeCheckoutCache.ts";
 import {
+  disposableBranchControl,
+  gitFileIdentity,
   listWindowsRemovalStages,
   missingWorktreeRegistration,
   prepareLinkedWorktreeRemoval,
@@ -1511,8 +1515,13 @@ export const makeWorktreeSpaceCheck = Effect.gen(function* () {
     cwd: string,
     commonDir: string | null,
     worktreePath: string | undefined,
+    peakBytes?: number,
   ) {
-    const shortage = yield* checkWorkspaceDisk(commonDir ?? cwd, worktreePath);
+    const shortage = yield* checkWorkspaceDisk(
+      commonDir ?? cwd,
+      worktreePath,
+      peakBytes === undefined ? 1 : { operation: "checkout", peakBytes },
+    );
     if (shortage) {
       return yield* new GitCommandError({
         operation: "GitVcsDriver.createWorktree.preflight",
@@ -3180,7 +3189,7 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
   // A fetch reads only the remote's first url, while a push writes every push URL (pushurl, else
   // each url). A fetched ref is evidence of the push destination only when those are the same one.
   const pushesOnlyToFetchUrl = Effect.fn("GitVcsDriver.pushesOnlyToFetchUrl")(
-    function* (cwd: string, remoteName: string) {
+    function* (cwd: string, remoteName: string, urlDigest?: string) {
       const [fetchUrl, pushUrls] = yield* Effect.all([
         runGitStdout("GitVcsDriver.pushesOnlyToFetchUrl.fetchUrl", cwd, [
           "remote",
@@ -3199,7 +3208,10 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
       ]);
       // Preserve whitespace in URLs and reject ambiguous multiline fetch URLs.
       return (
-        fetchUrl.endsWith("\n") && !fetchUrl.slice(0, -1).includes("\n") && pushUrls === fetchUrl
+        fetchUrl.endsWith("\n") &&
+        !fetchUrl.slice(0, -1).includes("\n") &&
+        pushUrls === fetchUrl &&
+        (urlDigest === undefined || releaseDigest(fetchUrl) === urlDigest)
       );
     },
     Effect.orElseSucceed(() => false),
@@ -5104,7 +5116,8 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
       });
     }
 
-    const requestedRemoteName = options?.remoteName?.trim() || null;
+    const automatic = options?.automatic;
+    const requestedRemoteName = automatic ? null : options?.remoteName?.trim() || null;
     if (requestedRemoteName) {
       const publishBranch = resolvePublishBranchName(branch, requestedRemoteName);
       yield* executeGitWithStableDiagnostics(
@@ -5123,6 +5136,32 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
 
     const hasNoLocalDelta = details.aheadCount === 0 && details.behindCount === 0;
     const destination = yield* resolvePushDestination(cwd, branch, details.hasUpstream);
+    if (
+      automatic &&
+      (!gitObjectIdPattern.test(automatic.head) ||
+        !details.branch ||
+        details.branch !== fallbackBranch ||
+        destination?.remoteName !== automatic.remoteName ||
+        destination.branchName !== automatic.branchName ||
+        !(yield* pushesOnlyToFetchUrl(cwd, automatic.remoteName, automatic.urlDigest)) ||
+        (yield* runGitStdout("GitVcsDriver.pushCurrentBranch.checkHead", cwd, [
+          "rev-parse",
+          "--verify",
+          "HEAD^{commit}",
+        ])).trim() !== automatic.head)
+    )
+      return yield* new GitCommandError({
+        ...gitCommandContext({ operation: "GitVcsDriver.pushCurrentBranch", cwd, args: ["push"] }),
+        detail: "The automatic push target or checkout changed.",
+      });
+    // A later checkout or ref update cannot substitute another commit for the one approved.
+    const pushArgs = (remote: string, ref: string) => [
+      "push",
+      ...(automatic ? ["--no-follow-tags", "--recurse-submodules=no"] : []),
+      "--",
+      remote,
+      `${automatic?.head ?? "HEAD"}:refs/heads/${ref}`,
+    ];
     if (hasNoLocalDelta && details.hasUpstream) {
       if (!destination?.pushRemote) {
         // A local upstream and a separate push URL both leave the publish destination unchecked.
@@ -5227,7 +5266,7 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
           ? "GitVcsDriver.pushCurrentBranch.pushOwnBranch"
           : "GitVcsDriver.pushCurrentBranch.pushWithUpstream",
         cwd,
-        ["push", "--", remoteName, `HEAD:refs/heads/${publishBranch}`],
+        pushArgs(remoteName, publishBranch),
         { timeoutMs: null, pushes: true },
       );
       return {
@@ -5242,7 +5281,7 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
       yield* executeGitWithStableDiagnostics(
         "GitVcsDriver.pushCurrentBranch.pushUpstream",
         cwd,
-        ["push", "--", destination.remoteName, `HEAD:refs/heads/${destination.branchName}`],
+        pushArgs(destination.remoteName, destination.branchName),
         { timeoutMs: null, pushes: true },
       );
       return {
@@ -7348,6 +7387,44 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
         ? `t3-create-${yield* random.uuidV4()}`
         : undefined;
 
+    const startPoint = newRefName
+      ? yield* resolveWorktreeStartPoint(input.cwd, input.refName)
+      : input.refName;
+    if (sparsePatterns === null && !options?.releasedFamily) {
+      // The first check reserves an estimate before waiting. Raise it before the first
+      // write if the expanded tree is larger. Never fetch a partial clone just to size it.
+      const sizes = yield* executeGit(
+        "GitVcsDriver.createWorktree.measureTree",
+        input.cwd,
+        [
+          "ls-tree",
+          "--full-tree",
+          "-r",
+          "--format=%(objectsize)",
+          startPoint === "-" ? "@{-1}" : startPoint,
+        ],
+        {
+          env: { GIT_NO_LAZY_FETCH: "1", GIT_ALLOW_PROTOCOL: "" },
+          allowNonZeroExit: true,
+          maxOutputBytes: 16 * 1024 * 1024,
+          appendTruncationMarker: false,
+        },
+      );
+      // Git before 2.38 lacks ls-tree --format. Its original reservation remains in force.
+      if (sizes.exitCode === 0) {
+        const peakBytes = yield* Effect.try({
+          try: () => estimateCheckoutBytes(sizes.stdout),
+          catch: () =>
+            new GitCommandError({
+              operation: "GitVcsDriver.createWorktree.measureTree",
+              command: "git ls-tree",
+              cwd: input.cwd,
+              detail: "Cannot verify the expanded Git checkout size.",
+            }),
+        });
+        yield* checkWorktreeSpace(input.cwd, commonDir, worktreePath, peakBytes);
+      }
+    }
     if (newRefName) {
       // Kept apart from the checkout so the shared-config lock only covers the tracking write.
       yield* createBranchAt(
@@ -7355,7 +7432,7 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
         {
           cwd: input.cwd,
           branch: newRefName,
-          startPoint: yield* resolveWorktreeStartPoint(input.cwd, input.refName),
+          startPoint,
         },
         "git branch failed",
       );
@@ -7393,7 +7470,6 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
     // The cache clones a full checkout, so a sparse or released-family worktree uses Git's own checkout.
     const fastCheckout =
       checkoutCache !== undefined && options?.fastCheckout === true && !deferCheckout;
-    const cacheGeneration = fastCheckout ? yield* checkoutCache.currentGeneration : 0;
     const addCheckout = executeGitWithStableDiagnostics(
       "GitVcsDriver.createWorktree",
       input.cwd,
@@ -7562,9 +7638,6 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
         : stockCheckout
     ).pipe(
       Effect.andThen(options?.releasedFamily ? releasedFamilyCheckout : sparseCheckout),
-      Effect.andThen(
-        fastCheckout ? checkoutCache.schedule(worktreePath, cacheGeneration) : Effect.void,
-      ),
       Effect.andThen(
         onWorktreeClaimed
           ? Effect.uninterruptible(
@@ -7757,6 +7830,26 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
         ),
       ),
     );
+
+    if (commonDir && newRefName && options?.disposableOwner) {
+      const owner = options.disposableOwner;
+      yield* Effect.gen(function* () {
+        const identity = yield* gitFileIdentity(path.join(worktreePath, ".git"));
+        const control = yield* disposableBranchControl(commonDir, newRefName, owner, identity);
+        if (!control) return;
+        yield* runGit("GitVcsDriver.createWorktree.recordDisposableBranch", input.cwd, [
+          "update-ref",
+          "--no-deref",
+          control.ref,
+          control.created,
+          "0".repeat(control.created.length),
+        ]).pipe(Effect.provideService(GitVcsDriver.RepositoryHooks, { _tag: "none" }));
+      }).pipe(
+        Effect.catch((cause) =>
+          Effect.logWarning("Keeping branch without creation proof", { cause }),
+        ),
+      );
+    }
 
     if (newRefName && base) {
       yield* Effect.gen(function* () {
@@ -8828,8 +8921,16 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
     if (!registration) return yield* refuse("The worktree has unverified Git metadata.");
     const { admin, tips, commitMessage, autoMergeTree } = registration;
     const env = { GIT_NO_LAZY_FETCH: "1", GIT_NO_REPLACE_OBJECTS: "1", GIT_ALLOW_PROTOCOL: "" };
-    const inspect = (args: string[]) =>
-      executeGit(operation, cwd, ["--git-dir", admin, "--work-tree", cwd, ...args], { env });
+    const inspect = (args: string[], stdin?: string) =>
+      executeGit(
+        operation,
+        cwd,
+        ["--no-optional-locks", "--git-dir", admin, "--work-tree", cwd, ...args],
+        {
+          env,
+          ...(stdin === undefined ? {} : { stdin, maxOutputBytes: 16 * 1024 * 1024 }),
+        },
+      );
     yield* inspect(["diff-index", "--cached", "--quiet", head, "--"]).pipe(
       Effect.mapError((cause) => refuse("The missing checkout may have staged changes.", cause)),
     );
@@ -8839,18 +8940,18 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
         return yield* refuse("The checkout has an unpreserved auto-merge tree.");
     }
     tips.add(head);
+    // Force commit resolution: rev-list silently skips trees and blobs. Keep the complete list off argv.
+    const commits = [...tips].map((tip) => tip + "^{commit}\n").join("");
     if (commitMessage?.length) {
       // A reset leaves the previous commit's message in COMMIT_EDITMSG.
-      const messages = yield* inspect([
-        "log",
-        "-z",
-        "--no-walk=unsorted",
-        "--format=%B",
-        ...tips,
-        "--",
-      ]);
+      const messages = yield* inspect(
+        ["log", "-z", "--no-walk=unsorted", "--format=%B", "--stdin", "--"],
+        commits,
+      );
       if (
         messages.stdoutTruncated ||
+        messages.stderrTruncated ||
+        messages.stderr.trim() ||
         !messages.stdout.endsWith("\0") ||
         !messages.stdout.split("\0").some((message) => commitMessage.equals(Buffer.from(message)))
       )
@@ -8859,20 +8960,21 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
     // Amend and rebase can leave the last reference to a commit in the missing folder's reflog.
     const archive = "refs/archive/t3-orphaned/";
     const remaining = new Set(tips);
-    // rev-list silently skips a tree or blob passed in place of a commit.
-    const commits = [...tips].map((tip) => tip + "^{commit}");
     for (;;) {
-      const history = yield* inspect([
-        "rev-list",
-        "--max-count=256",
-        ...commits,
-        "--not",
-        "--branches",
-        "--tags",
-        "--remotes",
-        "--glob=" + archive + "*",
-      ]);
-      if (history.stdoutTruncated || history.stderr.trim())
+      const history = yield* inspect(
+        [
+          "rev-list",
+          "--max-count=256",
+          "--stdin",
+          "--not",
+          "--branches",
+          "--tags",
+          "--remotes",
+          "--glob=" + archive + "*",
+        ],
+        commits,
+      );
+      if (history.stdoutTruncated || history.stderrTruncated || history.stderr.trim())
         return yield* refuse("Could not verify the checkout's history.");
       if (!history.stdout.trim()) break;
       const unprotected = history.stdout
@@ -8885,6 +8987,13 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
         stdin: unprotected.map((tip) => `create ${archive}${tip} ${tip}\n`).join(""),
       }).pipe(Effect.provideService(GitVcsDriver.RepositoryHooks, { _tag: "none" }));
     }
+    if (
+      !(yield* Effect.tryPromise({
+        try: () => registration.metadata.unchanged(),
+        catch: unreadable,
+      }))
+    )
+      return yield* refuse("The missing checkout's Git metadata changed during inspection.");
     // An empty placeholder blocks Git's targeted removal. Never recurse into it.
     if (yield* directoryEntryExists(target).pipe(Effect.mapError(unreadable))) {
       const real = yield* existingWorkspacePath(target).pipe(Effect.mapError(unreadable));

@@ -236,11 +236,10 @@ One atomic push then moves main and deletes the lease (and any candidate ref), a
 
 ### Checks before the wait
 
-Before the wait it rebases onto main and runs the checks, so a conflict or a failing check shows at once and holds no turn,
-and each run of the checks reads a private checkout of the commit to land (a detached worktree from the clone's bounded warm pool in the user's cache folder—at most two,
-capped further by the machine's check budget `min(floor(cores / 2), floor(totalMem / 6 GiB))` and overridable with `T3_LANDING_WARM_CHECKOUTS`—reset to the commit but for its `node_modules`,
-so `vp i --frozen-lockfile --prefer-offline` and Vite+'s cached typechecks start warm;
-a slot left dirty by a killed holder or whose `vp i` fails is rebuilt cleanly).
+Before the wait it rebases onto main and runs the checks, so a conflict or a failing check shows at once and holds no turn.
+Each landing uses its own detached checkout in the user's cache folder and can reuse its install across checks and finalization.
+The landing removes that checkout and install on completion, including a failed check.
+The clone has at most two warm slots by default, capped further by the machine's check budget `min(floor(cores / 2), floor(totalMem / 6 GiB))` and overridable with `T3_LANDING_WARM_CHECKOUTS`.
 Pre-turn checks never create overflow checkouts.
 While every warm slot is busy they wait in a local first-come, first-served queue backed by OS-released SQLite locks.
 Git-locked checkouts are skipped. If every warm checkout has a Git lock, the pre-turn check reports the paths and lock reasons. Use `git worktree unlock <path>` when that checkout can be used again.
@@ -263,8 +262,8 @@ because `git rebase --continue` runs no pre-commit hook on a conflict resolved b
 The early check installs nothing: a worktree without the gate's formatter, or one that cannot run it, is left to `check:changed`.
 It then runs `check:changed`'s release notes step on the commit and stops with `release-notes-failed`, since that step needs no install and otherwise first ran after a check slot.
 A branch that was behind main starts again from the rebased tree, so the wait and the turn run the rebased copy of the script, which holds main's changes to it.
-A landing refuses to start while the volume of the clone's Git folder or of its warm checkouts has less than 10 GiB free, since running out halfway loses its status.
-`T3_LANDING_MIN_FREE_BYTES` sets another floor in bytes; the landing tests set it to `0`, so their result does not depend on the host's free space.
+Before writing, a local landing reserves space for the Git operations, private checkout, install and rollback on the volumes they use.
+Landings and the server account for each other's reservations, and a landing stops before taking a turn if a volume cannot be measured or lacks space.
 A landing that stops after its rebase changed `pnpm-lock.yaml` runs the frozen install in the lander's worktree, so the formatter and hooks there match the gate's before the next fix is committed.
 A lander pushes the commit its checks passed for, stops if its checkout moved to another commit while it ran, and gives up on a fetch or push of main that does not finish within ten minutes awake; one the machine slept under runs again.
 
@@ -420,6 +419,9 @@ not download.
 - **A worktree without setup.**
   With no `node_modules` and no `.t3/setup-*` marker, run `T3CODE_PROJECT_ROOT=<main checkout> node scripts/setup-worktree.ts` from the worktree.
   Setup needs the main checkout path before it can write its markers.
+  A managed checkout can also have `.t3/setup-done` and no installed packages after its last tools session.
+  Open a new terminal in CodeShip or run the same setup command to recover its verified offline copy.
+  If recovery stops, preserve the files named `t3-idle-install-v1*` under `git rev-parse --absolute-git-dir` along with the checkout while investigating.
 - **Interrupted worktree setup.**
   On Windows, if setup can't verify its private dependency copy, it tries an in-place install and removes the copy when setup finishes, even if the install fails.
   A retry also cleans up a recognized `.t3/setup-stage` from a completed or failed run.
