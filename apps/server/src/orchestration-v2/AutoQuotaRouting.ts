@@ -5,7 +5,7 @@ import type { DelegatedTaskRole } from "@t3tools/contracts/delegatedTaskRole";
 import {
   AutoRouteExclusion,
   hasVendorExclusions,
-  type AutoRoutingConstraints,
+  type AutoRouteConstraints,
   type ModelSelection,
   type QuotaProfileBinding,
 } from "@t3tools/contracts/modelSelection";
@@ -17,6 +17,7 @@ import type {
 } from "@t3tools/contracts/providerWorkflow";
 import type { ServerProvider } from "@t3tools/contracts/server";
 import type { ServerSettingsError } from "@t3tools/contracts/settings";
+import { autoModelTiers } from "@t3tools/shared/serverSettings";
 import * as DateTime from "effect/DateTime";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
@@ -107,7 +108,7 @@ export interface QuotaDestinationRequest {
   readonly workClass: AutoRouteDecision["workClass"];
   readonly background?: boolean;
   readonly requiredOptions?: ModelSelection["options"];
-  readonly routingConstraints?: AutoRoutingConstraints | undefined;
+  readonly routingConstraints?: AutoRouteConstraints | undefined;
   readonly role?: DelegatedTaskRole;
   readonly runtimeMode?: RuntimeMode;
   readonly reviewOfInstanceId?: ServerProvider["instanceId"];
@@ -220,9 +221,7 @@ export const layer = Layer.effect(
             input.routingConstraints,
             input.role ?? input.linkedSeat?.participant.role,
           ),
-          includeTierAlternatives:
-            input.routingConstraints?.capabilityTier !== undefined ||
-            input.routingConstraints?.minTier !== undefined,
+          includeTierAlternatives: autoModelTiers(input.routingConstraints) !== undefined,
           seats: input.linkedSeat ? [...seats, input.linkedSeat.participant] : seats,
           ...(input.retryOfRunId === undefined ? {} : { retrying: true }),
           cachedOnly,

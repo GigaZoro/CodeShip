@@ -2,8 +2,8 @@ import type { ProjectId, RunId, ThreadId } from "@t3tools/contracts/baseSchemas"
 import { DEFAULT_MODEL_BY_PROVIDER, type ServerProviderFunding } from "@t3tools/contracts/model";
 import type {
   AutoCapabilityTier,
+  AutoRouteConstraints,
   AutoRouteExclusion,
-  AutoRoutingConstraints,
   ModelSelection,
 } from "@t3tools/contracts/modelSelection";
 import { isDelegatedAppThread, type OrchestrationV2Run } from "@t3tools/contracts/orchestrationV2";
@@ -44,6 +44,7 @@ import { mergedProviderInstanceEnvironmentName } from "@t3tools/provider-core/se
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
 import { usageHistoryForRoutingMs } from "./AutoQuotaHistory.ts";
+import { raisedTurnConstraints } from "./autoTurnTier.ts";
 import * as KeyedLock from "@t3tools/shared/KeyedLock";
 import {
   acceptedOptionSelections,
@@ -54,6 +55,7 @@ import {
   withModelSelectionOptions,
 } from "@t3tools/shared/model";
 import {
+  autoModelTiers,
   canAccountRun,
   isAccountReady,
   isMetaOrchestratorModel,
@@ -66,6 +68,7 @@ import {
   resolveQuotaAwareAutoProfiles,
   supportsAccountFailover,
   supportsNativeAutoOptions,
+  UNSTATED_AUTO_TIER,
 } from "@t3tools/shared/serverSettings";
 import {
   AUTH_REFRESH_FAILURE_COOLDOWN_MS,
@@ -1116,17 +1119,17 @@ export function nextAccountRoomAt(
 }
 
 export function autoEffortTier(
-  routing?: AutoRoutingConstraints,
+  routing?: AutoRouteConstraints,
   role?: ProviderWorkflowParticipant["role"],
 ): AutoCapabilityTier {
-  const { capabilityTier, minTier } = routing ?? {};
+  const { capabilityTier, minTier, turnTier } = routing ?? {};
   // A deep minimum distinguishes risk-sensitive work from a request for a complex task.
   if (capabilityTier === "frontier" || minTier === "frontier" || minTier === "deep") {
     return "frontier";
   }
   if (role === "review") return "deep";
   if (minTier === "standard" && capabilityTier === "fast") return "standard";
-  return capabilityTier ?? minTier ?? "standard";
+  return capabilityTier ?? minTier ?? turnTier ?? UNSTATED_AUTO_TIER;
 }
 
 /**
@@ -1139,12 +1142,12 @@ function driverFailoverModels(
   settings: AccountRoutingContext["settings"],
   providers: ReadonlyArray<ServerProvider>,
   driver: ProviderDriverKind,
-  constraints: AutoRoutingConstraints | undefined,
+  constraints: AutoRouteConstraints | undefined,
 ): ReadonlyArray<
   Pick<ModelSelection, "model" | "options"> &
     Pick<AccountSearch, "profiles"> & { readonly tierDistance: number }
 > {
-  const tiered = constraints?.capabilityTier !== undefined || constraints?.minTier !== undefined;
+  const tiered = autoModelTiers(constraints) !== undefined;
   const effort = autoEffortTier(constraints);
   const profileLists = orderProviderInstancesForFailover(
     settings.providerInstanceFailoverOrder,
@@ -1393,7 +1396,7 @@ interface LaunchInput {
   readonly projectId: ProjectId;
   readonly cwd?: string | null | undefined;
   /** What the task asked Auto for; a move to another model keeps it. */
-  readonly routingConstraints?: AutoRoutingConstraints | undefined;
+  readonly routingConstraints?: AutoRouteConstraints | undefined;
   readonly scheduled?: boolean | undefined;
   readonly background?: boolean | undefined;
   readonly fallbackModelSelections?: ReadonlyArray<ModelSelection>;
@@ -1977,7 +1980,7 @@ interface FailoverRoomInput extends AccountRoutingContext {
   readonly selection: ModelSelection;
   readonly runtimeMode?: RuntimeMode | undefined;
   readonly fallbackModelSelections?: ReadonlyArray<ModelSelection>;
-  readonly routingConstraints?: AutoRoutingConstraints | undefined;
+  readonly routingConstraints?: AutoRouteConstraints | undefined;
   readonly ownProviderOnly?: boolean | undefined;
 }
 
@@ -2233,17 +2236,24 @@ interface StartedAutoInput extends LaunchInput {
     instanceId: ProviderInstanceId,
     model: string,
   ) => boolean;
+  /** The tier of the person's new message, and the run whose Auto decision the chat follows. */
+  readonly turn?: { readonly ownerRunId: RunId; readonly tier: AutoCapabilityTier };
+}
+
+/** Constraints for a new message that needs a higher tier than the chat's current choice. */
+interface RaisedTurn {
+  readonly raisedConstraints?: AutoRouteConstraints;
 }
 
 export type StartedAutoRoute =
   | { readonly kind: "unavailable" }
-  | { readonly kind: "stay"; readonly selection: ModelSelection }
-  | { readonly kind: "same_provider"; readonly selection: ModelSelection }
-  | {
+  | ({ readonly kind: "stay"; readonly selection: ModelSelection } & RaisedTurn)
+  | ({ readonly kind: "same_provider"; readonly selection: ModelSelection } & RaisedTurn)
+  | ({
       readonly kind: "reroute";
       /** What the chat's own task asked Auto for. */
-      readonly routingConstraints?: AutoRoutingConstraints;
-    };
+      readonly routingConstraints?: AutoRouteConstraints;
+    } & RaisedTurn);
 
 /**
  * Decides whether a started Auto thread's next message can stay on its current account/model,
@@ -2507,7 +2517,7 @@ export function threadLimitStand(
       readonly projectId: ProjectId;
       readonly runtimeMode: RuntimeMode;
       readonly autoRouted?: boolean | undefined;
-      readonly routingConstraints?: AutoRoutingConstraints | undefined;
+      readonly routingConstraints?: AutoRouteConstraints | undefined;
       readonly reach: LimitReach;
     },
 ): ThreadLimitStand | null {
@@ -3017,7 +3027,7 @@ export class AccountRouting extends Context.Service<
         /** The thread may leave its provider without a saved fallback (`limitReach`). */
         readonly crossProvider?: boolean | undefined;
         readonly fallbackModelSelections?: ReadonlyArray<ModelSelection> | undefined;
-        readonly routingConstraints?: AutoRoutingConstraints | undefined;
+        readonly routingConstraints?: AutoRouteConstraints | undefined;
       }>;
       readonly providers: ReadonlyArray<ServerProvider>;
       readonly settings: AccountRoutingContext["settings"];
@@ -3262,7 +3272,7 @@ export const layer = Layer.effect(
       readonly includeCrossProvider: boolean;
       readonly includeSameDriverAutoModels?: boolean | undefined;
       readonly fallbackModelSelections?: ReadonlyArray<ModelSelection> | undefined;
-      readonly routingConstraints?: AutoRoutingConstraints | undefined;
+      readonly routingConstraints?: AutoRouteConstraints | undefined;
       readonly background?: boolean | undefined;
       readonly scheduled?: boolean | undefined;
     }): Array<{ readonly provider: ServerProvider; readonly model: string }> => {
@@ -4690,11 +4700,18 @@ export const layer = Layer.effect(
               ? yield* readActiveRunCounts(projections.getRunsUnderwayOn, providers, owner.driver)
               : null;
           const route = activeRuns?.size ? startedAutoRoute({ ...launch, activeRuns }) : initial;
-          if (route.kind !== "reroute" || input.requesterThreadId === undefined) return route;
+          if (route.kind === "unavailable" || input.requesterThreadId === undefined) return route;
+          const owningRun =
+            input.turn &&
+            (yield* projections.getRun(input.requesterThreadId, input.turn.ownerRunId));
+          const raisedConstraints =
+            input.turn && raisedTurnConstraints(owningRun?.autoRoute, input.turn.tier);
+          const raised = { ...route, ...(raisedConstraints && { raisedConstraints }) };
+          if (raised.kind !== "reroute") return raised;
           const routingConstraints = yield* projections.getAutoRoutingConstraints(
             input.requesterThreadId,
           );
-          return { ...route, ...(routingConstraints && { routingConstraints }) };
+          return { ...raised, ...(routingConstraints && { routingConstraints }) };
         },
         (effect) =>
           effect.pipe(
