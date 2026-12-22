@@ -866,7 +866,8 @@ describe("MessagesTimeline messages", () => {
       ...history,
       message("Streamed reply\n\n".repeat(paragraphs), { role: "assistant" }, "streamed"),
     ];
-    const screen = await renderTimeline(streamed(1), props);
+    await using stack = new AsyncDisposableStack();
+    const screen = stack.use(await renderTimeline(streamed(1), props));
     const viewport = props.listRef.current!.getScrollableNode()!;
     const distanceFromEnd = () =>
       viewport.scrollHeight - viewport.clientHeight - viewport.scrollTop;
@@ -877,6 +878,7 @@ describe("MessagesTimeline messages", () => {
       expect(screen.button("Previous turn")).not.toBeDisabled();
       expect(screen.button("Next turn")).toBeDisabled();
     });
+    stack.move();
     return Object.assign(screen, { props, streamed, viewport, distanceFromEnd });
   };
 

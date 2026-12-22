@@ -1521,7 +1521,9 @@ const ConversationTimeline = memo(function ConversationTimeline({
       .listen("totalSize", () => scheduleContentSizeChanged());
     // A cancelled follow can stop short of the bottom without a scroll event.
     const stopListeningToFollow = list?.getState().listen("isFollowingEnd", (following) => {
-      if (!following) scheduleMinimapRefresh();
+      if (following) return;
+      followedToRef.current = null;
+      scheduleMinimapRefresh();
     });
     scheduleContentSizeChanged();
     return () => {
