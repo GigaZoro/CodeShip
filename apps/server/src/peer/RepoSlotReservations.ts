@@ -46,6 +46,9 @@ export const expiresAtMs = (reservation: SlotReservation): number =>
     ? reservation.renewedAtMs + Duration.toMillis(RESERVATION_LAPSE)
     : reservation.offeredAtMs + Duration.toMillis(OFFER_HOLD);
 
+export const isLive = (reservation: SlotReservation, nowMs: number) =>
+  expiresAtMs(reservation) > nowMs;
+
 /** A place refused for its repository alone leaves seats to other repositories until its offer. */
 export const holdsSeat = (reservation: SlotReservation): boolean =>
   reservation.waitsForSeat || reservation.offeredAtMs !== undefined;
@@ -79,7 +82,15 @@ export class RepoSlotReservations extends Context.Service<
     ) => Effect.Effect<SlotReservation | undefined>;
     /** Puts back a reservation whose start failed, unless the chat has registered again since. */
     readonly restore: (reservation: SlotReservation) => Effect.Effect<void>;
-    readonly markOffered: (reservation: SlotReservation, nowMs: number) => Effect.Effect<void>;
+    // The rest do nothing once the chat has used or renewed the place since it was read.
+    /** Runs `tell`, and holds the offer if it told the chat. The place cannot change meanwhile. */
+    readonly offer: (
+      reservation: SlotReservation,
+      nowMs: number,
+      tell: Effect.Effect<boolean>,
+    ) => Effect.Effect<void>;
+    /** Removes the place. Whether it did. */
+    readonly drop: (reservation: SlotReservation) => Effect.Effect<boolean>;
     readonly markWaitsForSeat: (
       reservation: SlotReservation,
       waitsForSeat: boolean,
@@ -202,7 +213,7 @@ const make = Effect.fn("RepoSlotReservations.make")(function* (
         const existing = byKey.get(keyOf(request.requesterThreadId, request.projectId));
         const reservation: SlotReservation = {
           ...request,
-          sinceMs: existing?.sinceMs ?? nowMs,
+          sinceMs: existing && isLive(existing, nowMs) ? existing.sinceMs : nowMs,
           renewedAtMs: nowMs,
         };
         yield* save(reservation);
@@ -210,20 +221,20 @@ const make = Effect.fn("RepoSlotReservations.make")(function* (
       }),
     );
 
-  const take = (requesterThreadId: ThreadId, projectId: ProjectId) =>
-    permit.withPermits(1)(
-      Effect.gen(function* () {
-        const key = keyOf(requesterThreadId, projectId);
-        const existing = byKey.get(key);
-        if (existing === undefined) return undefined;
-        byKey.delete(key);
-        yield* persist(
-          (sql) => sql`DELETE FROM repo_slot_reservations
-              WHERE requester_thread_id=${requesterThreadId} AND project_id=${projectId}`,
-        );
-        return existing;
-      }),
+  const remove = Effect.fnUntraced(function* (requesterThreadId: ThreadId, projectId: ProjectId) {
+    const key = keyOf(requesterThreadId, projectId);
+    const existing = byKey.get(key);
+    if (existing === undefined) return undefined;
+    byKey.delete(key);
+    yield* persist(
+      (sql) => sql`DELETE FROM repo_slot_reservations
+          WHERE requester_thread_id=${requesterThreadId} AND project_id=${projectId}`,
     );
+    return existing;
+  });
+
+  const take = (requesterThreadId: ThreadId, projectId: ProjectId) =>
+    permit.withPermits(1)(remove(requesterThreadId, projectId));
 
   const restore = (reservation: SlotReservation) =>
     permit.withPermits(1)(
@@ -235,24 +246,37 @@ const make = Effect.fn("RepoSlotReservations.make")(function* (
     );
 
   // A retry that renewed it meanwhile was judged later, so its own reading stands.
-  const update = Effect.fnUntraced(function* (
+  const whileUnchanged = <A>(
     reservation: SlotReservation,
-    change: Partial<Pick<SlotReservation, "offeredAtMs" | "waitsForSeat">>,
-  ) {
-    const current = byKey.get(keyOf(reservation.requesterThreadId, reservation.projectId));
-    if (current?.renewedAtMs === reservation.renewedAtMs) yield* save({ ...current, ...change });
-  }, permit.withPermits(1));
+    use: (current: SlotReservation) => Effect.Effect<A>,
+  ): Effect.Effect<A | undefined> =>
+    permit.withPermits(1)(
+      Effect.suspend(() => {
+        const current = byKey.get(keyOf(reservation.requesterThreadId, reservation.projectId));
+        return current?.renewedAtMs === reservation.renewedAtMs ? use(current) : Effect.undefined;
+      }),
+    );
 
   return RepoSlotReservations.of({
     list,
     register,
     take,
     restore,
-    markOffered: Effect.fn("RepoSlotReservations.markOffered")((reservation, nowMs) =>
-      update(reservation, { offeredAtMs: nowMs }),
+    offer: Effect.fn("RepoSlotReservations.offer")((reservation, nowMs, tell) =>
+      whileUnchanged(reservation, (current) =>
+        Effect.flatMap(tell, (told) =>
+          told ? save({ ...current, offeredAtMs: nowMs }) : Effect.void,
+        ),
+      ),
+    ),
+    drop: Effect.fn("RepoSlotReservations.drop")((reservation) =>
+      whileUnchanged(reservation, (current) =>
+        remove(current.requesterThreadId, current.projectId),
+      ).pipe(Effect.map((removed) => removed !== undefined)),
     ),
     markWaitsForSeat: Effect.fn("RepoSlotReservations.markWaitsForSeat")(
-      (reservation, waitsForSeat) => update(reservation, { waitsForSeat }),
+      (reservation, waitsForSeat) =>
+        whileUnchanged(reservation, (current) => save({ ...current, waitsForSeat })),
     ),
   });
 });
