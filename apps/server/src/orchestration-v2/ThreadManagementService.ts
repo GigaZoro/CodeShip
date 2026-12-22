@@ -17,6 +17,7 @@ import {
   isOrchestrationV2TerminalRunStatus,
   isOrchestrationV2WorkActive,
   orchestrationV2RunAwaitsMemory,
+  type AutoRouteDecision,
   type OrchestrationV2Actor,
   type OrchestrationV2AppThread,
   type OrchestrationV2Command,
@@ -54,6 +55,7 @@ import {
 } from "@t3tools/contracts/chatAttachment";
 import {
   hasVendorExclusions,
+  type AutoRouteConstraints,
   type AutoRoutingConstraints,
   type ModelSelection,
 } from "@t3tools/contracts/modelSelection";
@@ -77,6 +79,7 @@ import {
 import { threadTranscriptHeader } from "@t3tools/shared/threadTranscript";
 import { quietPastLimit } from "@t3tools/shared/orchestrationTiming";
 import { AgentScope } from "@t3tools/shared/AgentScope";
+import { quotaAwareAutoModelTier } from "@t3tools/shared/serverSettings";
 import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
@@ -105,6 +108,7 @@ import { queuedRunsInDeliveryOrder } from "./QueuedRunOrder.ts";
 import { excludesQuotaVendor } from "./chooseQuotaDestination.ts";
 import { derive } from "@t3tools/provider-core/server/IdAllocator";
 import { typedByPersonInClient } from "./CommandPolicy.ts";
+import { personTurnTier, withTurnTier } from "./autoTurnTier.ts";
 import * as CommandReceiptStore from "./CommandReceiptStore.ts";
 import { originalDemandId } from "./demandId.ts";
 import * as Orchestrator from "./Orchestrator.ts";
@@ -1365,6 +1369,17 @@ const make = Effect.gen(function* () {
         scheduled ||
         command.delegatedFrom !== undefined ||
         (command.createdBy === "agent" && command.creationSource !== "provider");
+      const routingConstraints =
+        background || binding || selection.options?.length
+          ? message.routingConstraints
+          : withTurnTier(
+              message.routingConstraints,
+              personTurnTier({
+                ...message,
+                createdBy: command.createdBy,
+                creationSource: command.creationSource,
+              }),
+            );
       const destination: AutoQuotaRouting.QuotaDestinationRequest = {
         requestId: command.commandId,
         requestedAtMs,
@@ -1373,9 +1388,7 @@ const make = Effect.gen(function* () {
         runtimeMode: command.runtimeMode,
         ...(background ? { background: true } : {}),
         ...(selection.options === undefined ? {} : { requiredOptions: selection.options }),
-        ...(message.routingConstraints === undefined
-          ? {}
-          : { routingConstraints: message.routingConstraints }),
+        ...(routingConstraints === undefined ? {} : { routingConstraints }),
         ...(command.worktreePath === null ? {} : { cwd: command.worktreePath }),
         workClass: scheduled
           ? "scheduled"
@@ -1592,6 +1605,14 @@ const make = Effect.gen(function* () {
       const runtimeMode =
         command.type === "delegated_task.request" ? command.runtimeMode : thread.runtimeMode;
       const binding = selection.quotaAwareAuto ? selection.quotaBinding : undefined;
+      const turnTier =
+        command.type === "message.dispatch" && !background && !binding
+          ? personTurnTier(command)
+          : undefined;
+      const routingConstraints =
+        started || requested.options?.length
+          ? input.routingConstraints
+          : withTurnTier(input.routingConstraints, turnTier);
       const destination: AutoQuotaRouting.QuotaDestinationRequest = {
         requestId: command.commandId,
         requestedAtMs,
@@ -1606,9 +1627,7 @@ const make = Effect.gen(function* () {
           command.requestedModelSelection === undefined)
           ? {}
           : { requiredOptions: requested.options }),
-        ...(input.routingConstraints === undefined
-          ? {}
-          : { routingConstraints: input.routingConstraints }),
+        ...(routingConstraints === undefined ? {} : { routingConstraints }),
         ...(cwd === null ? {} : { cwd }),
         ...(command.type !== "delegated_task.request"
           ? {}
@@ -1661,7 +1680,28 @@ const make = Effect.gen(function* () {
             command.type === "message.dispatch" && !recoveryTarget
               ? yield* recoveryAccountFilter(command)
               : undefined;
-          const checked =
+          const rerouteOptions =
+            command.requestedModelSelection !== undefined
+              ? command.requestedModelSelection.options
+              : input.selection !== undefined &&
+                  !modelSelectionsEqual(pinnedModelSelection(input.selection), owner)
+                ? input.selection.options
+                : undefined;
+          // A steer joins the running turn, whose effort is already set. Only a message that starts
+          // its own turn, next after the chat's latest run, can raise the chat.
+          const startsNextTurn =
+            command.type === "message.dispatch" &&
+            thread.hasQueuedRuns !== true &&
+            (thread.activeRunId === null || command.dispatchMode.type === "queue_after_active");
+          const turn =
+            turnTier !== undefined &&
+            startsNextTurn &&
+            thread.autoRouteOwnerRunId !== undefined &&
+            input.routingConstraints === undefined &&
+            !rerouteOptions?.length
+              ? { ownerRunId: thread.autoRouteOwnerRunId, tier: turnTier }
+              : undefined;
+          const checked: AccountRouting.StartedAutoRoute =
             !recoveryTarget &&
             Object.hasOwn(routing, "routeStartedAuto") &&
             routing.routeStartedAuto !== undefined
@@ -1673,66 +1713,89 @@ const make = Effect.gen(function* () {
                   background,
                   requesterThreadId: input.threadId,
                   ...(acceptsRecovery && { acceptsRecovery }),
+                  ...(turn && { turn }),
                 })
-              : ({ kind: "reroute" } as const);
+              : { kind: "reroute" };
           if (checked.kind === "unavailable") return yield* routingUnavailable(command.commandId);
-          if (checked.kind === "stay" && thread.autoRouteOwnerRunId !== undefined) {
-            return {
-              ...command,
-              modelSelection: pinnedModelSelection(checked.selection),
-              requestedModelSelection: autoRequest,
-            };
-          }
+          const raised = checked.raisedConstraints;
+          const stays =
+            checked.kind === "stay" && thread.autoRouteOwnerRunId !== undefined
+              ? {
+                  ...command,
+                  modelSelection: pinnedModelSelection(checked.selection),
+                  requestedModelSelection: autoRequest,
+                }
+              : undefined;
+          if (stays && !raised) return stays;
           if (quotaRouting) {
             // Re-routing a started Auto thread must not carry the previous provider's option IDs
             // (such as Claude `effort`) as cross-provider requirements, unless the caller asked
             // for a different selection explicitly.
             const { requiredOptions: _priorOptions, ...baseDestination } = destination;
-            // A later turn of the same work names no constraints of its own.
-            const routingConstraints =
-              input.routingConstraints ??
-              (checked.kind === "reroute" && !recoveryTarget
-                ? checked.routingConstraints
-                : yield* readRoutingConstraints(
-                    command.commandId,
-                    input.threadId,
-                    (command.type === "message.dispatch"
-                      ? command.automaticContinuationOfRunId
-                      : undefined) ??
-                      thread.latestRunId ??
-                      undefined,
-                  ));
-            const rerouteOptions =
-              command.requestedModelSelection !== undefined
-                ? command.requestedModelSelection.options
-                : input.selection !== undefined &&
-                    !modelSelectionsEqual(pinnedModelSelection(input.selection), owner)
-                  ? input.selection.options
-                  : undefined;
+            const select = (
+              constraints: AutoRouteConstraints | undefined,
+              acceptsProfile: (profile: ModelSelection) => boolean = () => true,
+            ) =>
+              quotaRouting
+                .select({
+                  ...baseDestination,
+                  ...(constraints === undefined ? {} : { routingConstraints: constraints }),
+                  accepts: (provider, profile) =>
+                    baseDestination.accepts(provider, profile) && acceptsProfile(profile),
+                  ...(rerouteOptions === undefined ? {} : { requiredOptions: rerouteOptions }),
+                })
+                .pipe(
+                  Effect.tapError((cause) =>
+                    isQuotaRouteUnavailable(cause)
+                      ? Effect.void
+                      : Effect.logWarning(
+                          "Auto routing could not read the destination state",
+                          cause,
+                        ),
+                  ),
+                  Effect.option,
+                );
             const proposed =
               recoveryTarget ?? (checked.kind === "reroute" ? undefined : checked.selection);
-            const rerouted = yield* quotaRouting
-              .select({
-                ...baseDestination,
-                ...(routingConstraints === undefined ? {} : { routingConstraints }),
-                ...(proposed
-                  ? {
-                      accepts: (provider, profile) =>
-                        baseDestination.accepts(provider, profile) &&
-                        profile.instanceId === proposed.instanceId &&
-                        profile.model === proposed.model,
-                    }
-                  : {}),
-                ...(rerouteOptions === undefined ? {} : { requiredOptions: rerouteOptions }),
-              })
-              .pipe(
-                Effect.tapError((cause) =>
-                  isQuotaRouteUnavailable(cause)
-                    ? Effect.void
-                    : Effect.logWarning("Auto routing could not read the destination state", cause),
-                ),
-                Effect.option,
+            let routingConstraints = raised;
+            let rerouted: Option.Option<AutoRouteDecision> = Option.none();
+            if (raised) {
+              rerouted = yield* select(
+                raised,
+                (profile) => !proposed || profile.instanceId === proposed.instanceId,
               );
+              // Hard work must not stay on a light model because its own account has no better one.
+              const modelTier = quotaAwareAutoModelTier({ slug: owner.model });
+              if (
+                Option.isNone(rerouted) &&
+                proposed &&
+                (modelTier === "fast" || modelTier === "standard")
+              )
+                rerouted = yield* select(raised);
+              if (Option.isNone(rerouted) && stays) return stays;
+            }
+            if (Option.isNone(rerouted)) {
+              // A later turn of the same work names no constraints of its own.
+              routingConstraints =
+                input.routingConstraints ??
+                (checked.kind === "reroute" && !recoveryTarget
+                  ? checked.routingConstraints
+                  : yield* readRoutingConstraints(
+                      command.commandId,
+                      input.threadId,
+                      (command.type === "message.dispatch"
+                        ? command.automaticContinuationOfRunId
+                        : undefined) ??
+                        thread.latestRunId ??
+                        undefined,
+                    ));
+              rerouted = yield* select(
+                routingConstraints,
+                (profile) =>
+                  !proposed ||
+                  (profile.instanceId === proposed.instanceId && profile.model === proposed.model),
+              );
+            }
             if (Option.isSome(rerouted)) {
               const autoRoute = rerouted.value;
               return {
