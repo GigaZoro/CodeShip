@@ -485,8 +485,8 @@ test("the early typecheck has one time limit for all its packages", async () => 
 
     assert.equal(landed.status, "landed");
     assert.equal(checked, true);
-    // The package after the one that used the time up is left to check:changed.
-    assert.deepEqual(steps(dir), ["@fixture/app"]);
+    // The package after the one that used the time up is left to check:changed. The first may be stopped before it logs.
+    assert.equal(steps(dir).includes("@fixture/other"), false);
     assert.match(reports.join("\n"), /typecheck of @fixture\/app gave no answer \(it ran out of/);
     assert.match(reports.join("\n"), /ran out of time before @fixture\/other/);
   } finally {

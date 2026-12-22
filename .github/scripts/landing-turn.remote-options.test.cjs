@@ -424,24 +424,31 @@ test("AB#7668: probe command strips embedded Git credentials and matches SSH rem
     assert.equal(res.status, "remote-refused");
     assert.equal(seenExpectedOrigin, "github.com/org/repo");
 
-    // A fetch git tries and fails, from a port nothing listens on, reports why without the URL's credentials.
+    // A fetch git tries and fails, from a port nothing listens on, is reported without the origin's credentials,
+    // wherever in its URL they are.
     git(local, "config", "--unset", "protocol.https.allow");
-    git(local, "remote", "set-url", "origin", "https://user:ghp_secret@127.0.0.1:9/org/repo.git");
-    stderrLines.length = 0;
-    const unreachable = await landRemote({
-      cwd: local,
-      remote: "origin",
-      hosts: "linux-box",
-      probeHost: async ({ host }) => ({
-        host,
-        ok: false,
-        reason: "probe-only",
-        fallback: "ssh-auth",
-      }),
-    });
-    assert.equal(unreachable.status, "remote-refused");
-    assert.match(stderrLines.join(""), /main could not be fetched \(.*127\.0\.0\.1:9/s);
-    assert.equal(stderrLines.join("").includes("ghp_secret"), false);
+    for (const unreachableUrl of [
+      "https://user:ghp_secret@127.0.0.1:9/org/repo.git",
+      "https://user@example.com:ghp_secret@127.0.0.1:9/org/repo.git",
+      "https://127.0.0.1:9/org/repo.git?token=ghp_secret",
+    ]) {
+      git(local, "remote", "set-url", "origin", unreachableUrl);
+      stderrLines.length = 0;
+      const unreachable = await landRemote({
+        cwd: local,
+        remote: "origin",
+        hosts: "linux-box",
+        probeHost: async ({ host }) => ({
+          host,
+          ok: false,
+          reason: "probe-only",
+          fallback: "ssh-auth",
+        }),
+      });
+      assert.equal(unreachable.status, "remote-refused", unreachableUrl);
+      assert.match(stderrLines.join(""), /main could not be fetched from 127\.0\.0\.1\/org\/repo;/);
+      assert.equal(stderrLines.join("").includes("ghp_secret"), false, unreachableUrl);
+    }
 
     // Malformed credentialed local origin must fail closed before probing any remote host, or fetching from it, and
     // never leak the secret.

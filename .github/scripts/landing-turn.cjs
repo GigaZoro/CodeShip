@@ -6458,11 +6458,10 @@ async function landRemote({
           timeoutMs: mainCallMs,
           awakeClock: awakeNow,
         });
-      } catch (error) {
-        // Without the user and password of a URL, which git prints when GIT_TRACE is set.
-        const reason = error.message.replace(/(\/\/)[^\s/@]+@/g, "$1");
+      } catch {
+        // Not git's own words, which can hold the origin's credentials: a token in its query, or all of it under GIT_TRACE.
         report(
-          `landing: skipped the early typecheck, since ${branch} could not be fetched (${reason})`,
+          `landing: skipped the early typecheck, since ${branch} could not be fetched from ${expectedOriginUrl}; \`git fetch ${remote} ${branch}\` shows why`,
         );
       }
       const typecheckIssue = base && (await typecheckFailure(cwd, base, tip, { report, record }));
