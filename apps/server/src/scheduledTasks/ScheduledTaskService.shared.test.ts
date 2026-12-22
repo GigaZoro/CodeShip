@@ -2371,7 +2371,9 @@ it.effect(
                 check: expect.objectContaining({ outcome: "run" }),
               }),
             ]);
-            expect(yield* claimsOf(scenario.sql)).toEqual([]);
+            expect(yield* claimsOf(scenario.sql)).toEqual([
+              { occurrence_at: iso(DUE), holder_environment_id: HERE_ENVIRONMENT_ID },
+            ]);
             expect(
               yield* scenario.service.claimOccurrence({
                 taskId: SHARED_TASK_ID,
@@ -2406,7 +2408,9 @@ it.effect(
             const { runs } = yield* scenario.service.listRuns({ id: SHARED_TASK_ID });
             expect(runs[0]).toMatchObject({ skipReason: "disk_full", check: { outcome: "run" } });
             const occurrence = iso(NOW + MINUTE_MS);
-            expect(yield* claimsOf(scenario.sql)).toEqual([]);
+            expect(yield* claimsOf(scenario.sql)).toEqual([
+              { occurrence_at: occurrence, holder_environment_id: HERE_ENVIRONMENT_ID },
+            ]);
             expect(
               yield* scenario.service.claimOccurrence({
                 taskId: SHARED_TASK_ID,
@@ -2439,6 +2443,24 @@ it.effect(
       );
     }),
 );
+
+const admissionUntil = (
+  refuses: Ref.Ref<boolean>,
+  refusal: Partial<RepoConcurrencyAdmission.RepoConcurrencyDecision>,
+) =>
+  RepoConcurrencyAdmission.layerTest(() =>
+    Ref.get(refuses).pipe(
+      Effect.map((refused) => ({
+        allowed: !refused,
+        activeCount: 0,
+        requestedCount: 1,
+        limit: 4,
+        repoKey: "github.com/acme/repo",
+        breakdown: [],
+        ...(refused ? refusal : {}),
+      })),
+    ),
+  );
 
 it.effect.each([
   {
@@ -2474,43 +2496,110 @@ it.effect.each([
             expect(runs).toMatchObject([
               { skipReason: reason, scheduledFor: iso(DUE), check: { outcome: "run" } },
             ]);
-            expect(yield* claimsOf(scenario.sql)).toEqual([]);
             const retryAt = Date.parse((yield* nextRunAtOf(scenario.sql))!);
             expect(retryAt - Date.parse(runs[0]!.completedAt!)).toBe(retryMs);
+            const claim = (replaces: typeof HERE_ENVIRONMENT_ID | null) =>
+              scenario.service.claimOccurrence({
+                taskId: SHARED_TASK_ID,
+                occurrence: iso(DUE),
+                holder: OTHER as never,
+                replaces,
+                by: OTHER as never,
+              });
+            // A free copy here would let OTHER win while its own copy still names this machine,
+            // which could then take the occurrence back from it and run it too.
+            expect(yield* claim(null)).toBe(HERE_ENVIRONMENT_ID);
 
             yield* Ref.set(refuses, false);
             yield* scenario.tick(retryAt + 1_000);
             yield* Queue.take(scenario.launches);
             // Its earlier refusal no longer frees the occurrence: that would run it twice.
-            expect(
-              yield* scenario.service.claimOccurrence({
-                taskId: SHARED_TASK_ID,
-                occurrence: iso(DUE),
-                holder: OTHER as never,
-                replaces: HERE_ENVIRONMENT_ID,
-                by: OTHER as never,
-              }),
-            ).toBe(HERE_ENVIRONMENT_ID);
+            expect(yield* claim(HERE_ENVIRONMENT_ID)).toBe(HERE_ENVIRONMENT_ID);
           }),
         { type: "interval", everyMs: HOUR_MS },
         checks,
         undefined,
         undefined,
-        RepoConcurrencyAdmission.layerTest(() =>
-          Ref.get(refuses).pipe(
-            Effect.map((refused) => ({
-              allowed: !refused,
-              activeCount: 0,
-              requestedCount: 1,
-              limit: 4,
-              repoKey: "github.com/acme/repo",
-              breakdown: [],
-              ...(refused ? refusal : {}),
-            })),
-          ),
-        ),
+        admissionUntil(refuses, refusal),
       );
     }),
+);
+
+it.effect("a refused machine leaves the occurrence to the one that took it over meanwhile", () =>
+  Effect.gen(function* () {
+    const checks = yield* Ref.make(0);
+    const refuses = yield* Ref.make(true);
+    yield* runScenario(
+      [HERE_ENVIRONMENT_ID, OTHER],
+      NO_RUN_THERE,
+      (scenario) =>
+        Effect.gen(function* () {
+          yield* scenario.tick(DUE + 1_000);
+          yield* scenario.settled;
+          expect(
+            yield* scenario.service.claimOccurrence({
+              taskId: SHARED_TASK_ID,
+              occurrence: iso(DUE),
+              holder: OTHER as never,
+              replaces: HERE_ENVIRONMENT_ID,
+              by: OTHER as never,
+            }),
+          ).toBe(OTHER);
+          yield* Ref.set(scenario.peerCopies, new Map([[OTHER, OTHER]]));
+
+          yield* Ref.set(refuses, false);
+          yield* scenario.tick(Date.parse((yield* nextRunAtOf(scenario.sql))!) + 1_000);
+          yield* scenario.settled;
+          expect(yield* Queue.size(scenario.launches)).toBe(0);
+          expect(yield* claimsOf(scenario.sql)).toEqual([
+            { occurrence_at: iso(DUE), holder_environment_id: OTHER },
+          ]);
+        }),
+      { type: "interval", everyMs: HOUR_MS },
+      checks,
+      undefined,
+      undefined,
+      admissionUntil(refuses, { gateFailure: "machine_full" }),
+    );
+  }),
+);
+
+it.effect("a later machine's wait keeps its place in line while it waits its turn again", () =>
+  Effect.gen(function* () {
+    const checks = yield* Ref.make(0);
+    const refuses = yield* Ref.make(true);
+    yield* runScenario(
+      [OTHER, HERE_ENVIRONMENT_ID],
+      NO_RUN_THERE,
+      (scenario) =>
+        Effect.gen(function* () {
+          const waitingSince = scenario.sql<{ readonly since: string | null }>`
+            SELECT repo_wait_since AS since FROM scheduled_tasks
+          `.pipe(Effect.map(([row]) => row?.since ?? null));
+          yield* fireWhenDue(scenario);
+          yield* fireWhenDue(scenario);
+          const since = yield* waitingSince;
+          expect(since).not.toBeNull();
+          const retryAt = yield* nextRunAtOf(scenario.sql);
+
+          yield* fireWhenDue(scenario);
+          expect(yield* nextRunAtOf(scenario.sql)).not.toBe(retryAt);
+          expect(yield* waitingSince).toBe(since);
+
+          yield* Ref.set(scenario.peerCopies, new Map([[OTHER, OTHER]]));
+          yield* Ref.set(refuses, false);
+          yield* fireWhenDue(scenario);
+          // It watches the other machine's run now, so it waits in no line.
+          expect(yield* Queue.size(scenario.launches)).toBe(0);
+          expect(yield* waitingSince).toBeNull();
+        }),
+      { type: "interval", everyMs: HOUR_MS },
+      checks,
+      undefined,
+      undefined,
+      admissionUntil(refuses, { diskShortage: { volume: "worktree", freeBytes: 0 } }),
+    );
+  }),
 );
 
 // Only a skip after the claim gives it up: a run claimed after an earlier skip may be starting.

@@ -1540,9 +1540,16 @@ export const layer = Layer.effect(
         occurrence_at TEXT NOT NULL,
         holder_environment_id TEXT NOT NULL,
         claimed_at TEXT NOT NULL,
+        offered_at TEXT,
         PRIMARY KEY (task_id, occurrence_at)
       )
     `;
+    const claimColumns = (yield* sql<{
+      name: string;
+    }>`PRAGMA table_info(scheduled_task_occurrence_claims)`).map((column) => column.name);
+    if (!claimColumns.includes("offered_at")) {
+      yield* sql`ALTER TABLE scheduled_task_occurrence_claims ADD COLUMN offered_at TEXT`;
+    }
     // The latest time a fixed-time run came due while an update drained; it holds the occurrence at
     // or before then. The install restarts the server, so the hold outlives the drain and the run
     // starts after it however late. It lasts while the task's next_run_at is next_run_at: a check a
@@ -3808,7 +3815,7 @@ export const layer = Layer.effect(
                   last_run_error = ${active.lastRunError}
               WHERE task_id = ${task.id} AND last_run_id = ${runRecordId} AND last_run_status = 'running'
             `;
-              yield* releaseFiredOccurrence(task.id, fire);
+              yield* offerFiredOccurrence(task.id, fire, completedAt);
             }),
           );
           yield* milestone("skipped", "auto_route_unavailable");
@@ -3865,7 +3872,7 @@ export const layer = Layer.effect(
             yield* recordRunThread(task.id, threadId, startedAtIso);
           }
           // Without a prompt no chat can have started, so another machine may take the occurrence.
-          if (Result.isFailure(prompt)) yield* releaseFiredOccurrence(task.id, fire);
+          if (Result.isFailure(prompt)) yield* offerFiredOccurrence(task.id, fire, completedAt);
           yield* finishRunRecord(task.id, runRecordId, {
             completedAt: completed.updatedAt,
             outcome: lastRunStatus,
@@ -4092,24 +4099,29 @@ export const layer = Layer.effect(
             details: { startedAt: checked.startedAt, check: checked.check },
           };
 
-    // Gives up this machine's own claim, so a machine that reaches a quorum may take it.
-    const releaseOccurrence = (taskId: ScheduledTaskId, occurrence: string) =>
-      sql`
-        DELETE FROM scheduled_task_occurrence_claims
-        WHERE task_id = ${taskId} AND occurrence_at = ${iso(DateTime.makeUnsafe(Date.parse(occurrence)))}
-          AND holder_environment_id = ${hereEnvironmentId}
-      `.pipe(
-        Effect.mapError((cause) =>
-          taskError("Could not release the scheduled task run.", { taskId, cause }),
-        ),
-      );
-
-    // For a run that ended before any chat could start. Its claim goes in the transaction that sets
-    // the next try: a claim that outlived it could be taken over while this machine starts again.
-    const releaseFiredOccurrence = (taskId: ScheduledTaskId, fire: ScheduledFire | undefined) =>
+    // For a run that ended before any chat could start: another machine may take the occurrence over
+    // until this one claims it again. The claim stays, since a deleted one would let a machine win
+    // while its own copy, which every takeover trusts, still names this machine.
+    const offerFiredOccurrence = (
+      taskId: ScheduledTaskId,
+      fire: ScheduledFire | undefined,
+      now: DateTime.DateTime,
+    ) =>
       fire?.oneMachineSlot === undefined
         ? Effect.void
-        : releaseOccurrence(taskId, fire.oneMachineSlot);
+        : sql`
+            UPDATE scheduled_task_occurrence_claims SET offered_at = ${iso(now)}
+            WHERE task_id = ${taskId}
+              AND occurrence_at = ${iso(DateTime.makeUnsafe(Date.parse(fire.oneMachineSlot)))}
+              AND holder_environment_id = ${hereEnvironmentId}
+          `.pipe(
+            Effect.mapError((cause) =>
+              taskError("Could not offer the scheduled task run to other machines.", {
+                taskId,
+                cause,
+              }),
+            ),
+          );
 
     // Nothing ran, so the run columns stay. The skip's record, its claim and the schedule change
     // together, and only while `unmoved` still holds.
@@ -4157,8 +4169,8 @@ export const layer = Layer.effect(
             RETURNING task_id
           `;
           if (moved.length === 0) return false;
-          // A check that found no work answers for every machine, so its claim stays.
-          if (reason !== "no_work") yield* releaseFiredOccurrence(task.id, fire);
+          // A check that found no work answers for every machine.
+          if (reason !== "no_work") yield* offerFiredOccurrence(task.id, fire, now);
           if (silentYield) return true;
           yield* writeRunRecord({
             id: `${task.id}:${scheduledFor}:${reason}`,
@@ -4476,7 +4488,7 @@ export const layer = Layer.effect(
           : yield* repoAdmissionInput(task);
         if (Option.isNone(repoConcurrencyAdmission) || input === null) {
           yield* run();
-          return "ran" as const;
+          return;
         }
         const admission = repoConcurrencyAdmission.value;
         const outcome = yield* admission
@@ -4500,10 +4512,10 @@ export const layer = Layer.effect(
           );
         if (outcome === null) {
           yield* run();
-          return "ran" as const;
+          return;
         }
         if (!outcome.admitted) {
-          yield* recordRepoCapacityDeferral(task, fire, outcome.decision, checked).pipe(
+          return yield* recordRepoCapacityDeferral(task, fire, outcome.decision, checked).pipe(
             Effect.catchCauseIf(
               (cause) => !Cause.hasInterruptsOnly(cause),
               (cause) =>
@@ -4515,13 +4527,12 @@ export const layer = Layer.effect(
                   },
                 ),
             ),
+            Effect.asVoid,
           );
-          return "skipped" as const;
         }
         if (outcome.value._tag === "Failure") {
           return yield* Effect.failCause(outcome.value.cause);
         }
-        return "ran" as const;
       },
     );
 
@@ -5053,7 +5064,6 @@ export const layer = Layer.effect(
         ),
     );
 
-    /** "ran" when the answer started a chat, which tells lists itself. */
     const checkThenRun = Effect.fn("ScheduledTaskService.checkThenRun")(function* (
       task: ScheduledTask,
       fire: ScheduledFire,
@@ -5079,11 +5089,9 @@ export const layer = Layer.effect(
               cwd: project.workspaceRoot,
             });
       // A pause that landed during the check leaves the occurrence due, judged afresh after it.
-      if (yield* isFleetHeld) return "stale" as const;
+      if (yield* isFleetHeld) return;
       if (check.outcome === "skip") {
-        if (yield* recordNoWorkSkip(task, fire, condition, check, checkStartedAt)) {
-          return "skipped" as const;
-        }
+        if (yield* recordNoWorkSkip(task, fire, condition, check, checkStartedAt)) return;
       } else {
         const unchanged = yield* sql`
           SELECT 1 FROM scheduled_tasks WHERE ${occurrenceAsChecked(task, condition)}
@@ -5097,8 +5105,8 @@ export const layer = Layer.effect(
           const checked = { condition, check, startedAt: checkStartedAt };
           // A check can take minutes. Recheck memory, then judge usage and capacity for the
           // first time. A check that found no work needed neither a model nor a chat seat.
-          if (yield* skippedForMemory(task, fire, checked)) return "skipped" as const;
-          if (yield* skippedForUsage(task, fire, checked)) return "skipped" as const;
+          if (yield* skippedForMemory(task, fire, checked)) return;
+          if (yield* skippedForUsage(task, fire, checked)) return;
           return yield* runWithRepoCapacitySlot(
             task,
             fire,
@@ -5113,7 +5121,6 @@ export const layer = Layer.effect(
         scheduledFor: fire.scheduledFor ?? task.nextRunAt,
         outcome: check.outcome,
       });
-      return "stale" as const;
     });
 
     /**
@@ -5138,7 +5145,7 @@ export const layer = Layer.effect(
       if (condition === undefined) {
         const run = runWithRepoCapacitySlot(task, fire, () =>
           runTask(task, "scheduled", undefined, fire),
-        ).pipe(Effect.asVoid);
+        );
         const readsFile = yield* sql`
           SELECT 1 FROM scheduled_task_prompt_files WHERE task_id = ${task.id}
         `.pipe(
@@ -5196,9 +5203,7 @@ export const layer = Layer.effect(
       if (!claimed) return;
       yield* checkThenRun(task, fire, condition, checkStartedAt).pipe(
         Effect.catchCause((cause) =>
-          Effect.logWarning("Scheduled task run condition failed", { taskId: task.id, cause }).pipe(
-            Effect.as("failed" as const),
-          ),
+          Effect.logWarning("Scheduled task run condition failed", { taskId: task.id, cause }),
         ),
         Effect.ensuring(
           finishDrainCheck(task.id).pipe(
@@ -5211,8 +5216,8 @@ export const layer = Layer.effect(
             ),
           ),
         ),
-        // A started chat has told lists; anything else tells them once the check is off the list.
-        Effect.flatMap((ended) => (ended === "ran" ? Effect.void : notifyChanged)),
+        // Anything told while the check ran still showed it as checking.
+        Effect.andThen(notifyChanged),
         Effect.forkIn(serviceScope),
       );
     });
@@ -5450,9 +5455,9 @@ export const layer = Layer.effect(
       `;
 
     // A takeover changes the holder's own copy first, so every other copy may trust it; that copy
-    // agrees only once this machine released the occurrence, left it to others, or its run failed
-    // after reaching a chat. Age never counts: a run being claimed or started looks idle to
-    // watchers, and one cut off while starting may have started its chat.
+    // agrees only while this machine offers the occurrence, once it left it to others, or once its
+    // run failed after reaching a chat. Age never counts: a run being claimed or started looks idle
+    // to watchers, and one cut off while starting may have started its chat.
     const claimOccurrence: ScheduledTaskService["Service"]["claimOccurrence"] = Effect.fn(
       "ScheduledTaskService.claimOccurrence",
     )(function* (input) {
@@ -5475,6 +5480,10 @@ export const layer = Layer.effect(
         : sql<{ readonly gave_up: number; readonly failed_in_chat: number }>`
             SELECT
               EXISTS (
+                SELECT 1 FROM scheduled_task_occurrence_claims
+                WHERE task_id = ${input.taskId} AND occurrence_at = ${occurrence}
+                  AND holder_environment_id = ${hereEnvironmentId} AND offered_at IS NOT NULL
+              ) OR EXISTS (
                 SELECT 1 FROM scheduled_task_runs r
                 WHERE r.task_id = ${input.taskId} AND r.scheduled_for = ${occurrence}
                   AND r.outcome = 'skipped'
@@ -5500,7 +5509,8 @@ export const layer = Layer.effect(
               handingOn
                 ? sql`
                 UPDATE scheduled_task_occurrence_claims
-                SET holder_environment_id = ${input.holder}, claimed_at = ${iso(now)}
+                SET holder_environment_id = ${input.holder}, claimed_at = ${iso(now)},
+                  offered_at = NULL
                 WHERE task_id = ${input.taskId} AND occurrence_at = ${occurrence}
                   AND holder_environment_id = ${input.by}
               `
@@ -5510,10 +5520,10 @@ export const layer = Layer.effect(
                 VALUES (${input.taskId}, ${occurrence}, ${input.holder}, ${iso(now)})
                 ON CONFLICT (task_id, occurrence_at) DO UPDATE SET
                   holder_environment_id = excluded.holder_environment_id,
-                  claimed_at = excluded.claimed_at
-                WHERE holder_environment_id <> excluded.holder_environment_id
-                  AND holder_environment_id = ${input.replaces}
-                  AND ${agreed ? 1 : 0} = 1
+                  claimed_at = excluded.claimed_at,
+                  offered_at = NULL
+                WHERE holder_environment_id = excluded.holder_environment_id
+                  OR (holder_environment_id = ${input.replaces} AND ${agreed ? 1 : 0} = 1)
               `,
             ),
             Effect.andThen(sql`
@@ -5544,6 +5554,18 @@ export const layer = Layer.effect(
       }
       return row.holder_environment_id;
     });
+
+    // Gives up this machine's own claim, so a machine that reaches a quorum may take it.
+    const releaseOccurrence = (taskId: ScheduledTaskId, occurrence: string) =>
+      sql`
+        DELETE FROM scheduled_task_occurrence_claims
+        WHERE task_id = ${taskId} AND occurrence_at = ${iso(DateTime.makeUnsafe(Date.parse(occurrence)))}
+          AND holder_environment_id = ${hereEnvironmentId}
+      `.pipe(
+        Effect.mapError((cause) =>
+          taskError("Could not release the scheduled task run.", { taskId, cause }),
+        ),
+      );
 
     // Claims an occurrence on this machine's copy and the members', taking it from `replaces` only
     // once that machine's own copy agreed. `holder` is this machine only with a quorum of copies;
@@ -5649,8 +5671,13 @@ export const layer = Layer.effect(
           yield* sql
             .withTransaction(
               Effect.gen(function* () {
+                // Waiting its turn keeps the task's place in line; leaving the occurrence to the
+                // machine that has it ends the wait.
                 const moved = yield* sql`
-                  UPDATE scheduled_tasks SET next_run_at = ${deferredTo}, updated_at = ${iso(now)}
+                  UPDATE scheduled_tasks SET next_run_at = ${deferredTo}, updated_at = ${iso(now)},
+                    repo_retry_at = CASE
+                      WHEN ${watching === null ? 1 : 0} AND repo_wait_since IS NOT NULL THEN ${deferredTo}
+                    END
                   WHERE task_id = ${task.id} AND next_run_at = ${task.nextRunAt}
                   RETURNING task_id
                 `;

@@ -315,9 +315,13 @@ fills the witness in from one that has it, and clients prefer that copy.
 A claim is a compare-and-set. A machine takes a free copy for itself, or one
 held by the machine it names in `replaces`: a third machine's copy once the
 holder's own copy agreed, and the holder's own copy once the holder gave that
-occurrence up (recorded it skipped, `unconfirmed`, `ran_elsewhere` or `other_version`,
-or for a resource, usage or capacity refusal after it claimed) or its run of it failed after reaching a
-chat and nobody stopped it. It hands on only
+occurrence up (recorded it skipped, `unconfirmed`, `ran_elsewhere` or `other_version`),
+offers it, or its run of it failed after reaching a
+chat and nobody stopped it. A holder offers an occurrence it claimed when it ends before a chat
+could start: a resource, usage or capacity refusal, or a prompt it could not read. It keeps its
+copy and may try again, and its next claim ends the offer. Deleting that copy instead would let a
+machine win while its own copy still names the first holder, which could then take the occurrence
+back and run it too. A machine hands on only
 a copy it holds. Age never frees a claim: a holder still claiming or starting
 its run looks idle to the machines watching it, and only its own copy knows. A
 run cut off before its chat was recorded may have started one, so its failure

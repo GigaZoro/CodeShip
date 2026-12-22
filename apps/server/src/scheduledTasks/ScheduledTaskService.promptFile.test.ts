@@ -546,11 +546,17 @@ it.effect(
 const DAILY = { type: "fixed_time", timeOfDay: "15:00" };
 const ONE_MACHINE = { excludedEnvironmentIds: [], runOn: "one" };
 
-it.effect("a scheduled read that waited for the network runs once memory is free again", () =>
+it.effect.each([
+  { name: "a scheduled read", overrides: {} },
+  {
+    name: "a read after a run condition",
+    overrides: { runCondition: { command: "node ~/check.mjs" } },
+  },
+])("$name that waited for the network runs once memory is free again", ({ overrides }) =>
   withService(({ service, remote, launched, network, memory, poll, whenTask }) =>
     Effect.gen(function* () {
       const task = (yield* service.upsert(
-        upsertInput({ enabled: true, schedule: DAILY }),
+        upsertInput({ enabled: true, schedule: DAILY, ...overrides }),
         ScheduledTaskService.CHANGED_IN_APP,
       )).task;
       yield* Ref.set(remote, {
@@ -562,7 +568,10 @@ it.effect("a scheduled read that waited for the network runs once memory is free
       yield* TestClock.setTime(Date.parse(task.nextRunAt!) + 1_000);
       const refusedOnce = yield* whenTask(
         task.id,
-        (current) => current.lastRunStatus !== "running" && current.nextRunAt !== task.nextRunAt,
+        (current) =>
+          current.lastRunStatus !== "running" &&
+          current.nextRunAt !== task.nextRunAt &&
+          current.runCheckStartedAt == null,
       );
 
       yield* poll;
@@ -666,7 +675,7 @@ it.effect(
         expect(yield* Ref.get(launched)).toEqual([]);
         const nextRunAt = (yield* taskOf(service, task.id))!.nextRunAt!;
         expect(Date.parse(nextRunAt) - Date.parse(task.nextRunAt!)).toBeGreaterThan(20 * 3_600_000);
-        // No chat can have started, so the next machine in the order may take the run at once.
+        // No chat can have started, so the next machine in the order may take the run over.
         const other = EnvironmentId.make("environment-other");
         expect(
           yield* service.claimOccurrence({

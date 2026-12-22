@@ -6,5 +6,5 @@
   a daily task lost that day and a **Once** task never ran.
 - A task that waits for memory or disk space keeps its place in line when it then waits for a free
   seat, so newer tasks no longer start ahead of it.
-- For **One machine** tasks, a machine that can't start a run lets the other machines take it at
-  once, and two machines no longer start the same run when the first one tries again.
+- For **One machine** tasks, another machine can now take over a run whose prompt file could not be
+  read. Two machines no longer both start a run that the first one put off and then tried again.
