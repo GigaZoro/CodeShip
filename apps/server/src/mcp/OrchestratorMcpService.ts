@@ -2003,17 +2003,24 @@ const make = Effect.gen(function* () {
     yield* Effect.serviceOption(ProjectEnrichmentService.ProjectEnrichmentService),
   )?.readRepositoryIdentity;
 
-  const readCapacity = () =>
-    MachinePlacement.readLocalCapacity({
-      hostResources,
-      memoryAdmission,
-      projections,
-      projects,
-      readRepositoryIdentity,
-      repoCapTuner,
-      repoCap: Option.getOrUndefined(repoCapTuner)?.capFor,
-      worktreeCapacity,
-    });
+  const readCapacityWithUnits = Effect.fn("OrchestratorMcpService.readCapacityWithUnits")(
+    function* () {
+      const read = yield* MachinePlacement.readLocalCapacityWithUnits({
+        hostResources,
+        memoryAdmission,
+        projections,
+        projects,
+        readRepositoryIdentity,
+        repoCapTuner,
+        repoCap: Option.getOrUndefined(repoCapTuner)?.capFor,
+        worktreeCapacity,
+      });
+      const published = Option.isNone(repoCapTuner) ? {} : yield* repoCapTuner.value.published;
+      return { ...read, capacity: { ...read.capacity, ...published } };
+    },
+  );
+
+  const readCapacity = () => readCapacityWithUnits().pipe(Effect.map(({ capacity }) => capacity));
 
   /** Everything a restricted review needs that the request alone can show, checked before any reuse or forwarding. */
   const requireRestrictableReview = Effect.fn("OrchestratorMcpService.requireRestrictableReview")(
@@ -4617,7 +4624,7 @@ const make = Effect.gen(function* () {
           accountSpend,
           publishedAtMs,
         },
-        capacity,
+        capacityRead,
       ] = yield* Effect.all(
         [
           Effect.gen(function* () {
@@ -4685,11 +4692,11 @@ const make = Effect.gen(function* () {
               publishedAtMs,
             };
           }),
-          readCapacity().pipe(
-            Effect.map((capacity) => {
-              if (scope.thread === undefined) return capacity;
-              const { implementationSlotHoldersByRepo: _holders, ...rest } = capacity;
-              return rest;
+          readCapacityWithUnits().pipe(
+            Effect.map((read) => {
+              if (scope.thread === undefined) return read;
+              const { implementationSlotHoldersByRepo: _holders, ...rest } = read.capacity;
+              return { ...read, capacity: rest };
             }),
           ),
         ],
@@ -4808,7 +4815,7 @@ const make = Effect.gen(function* () {
             }
           : {}),
         capacity: {
-          ...capacity,
+          ...capacityRead.capacity,
           bootId: ServerEnvironment.bootId,
           ...(scope.client?.linked !== true &&
           Option.isSome(repoConcurrencyAdmission) &&
@@ -4838,9 +4845,21 @@ const make = Effect.gen(function* () {
             const waiting = (yield* slotReservations.list).filter((place) =>
               RepoSlotReservations.isLive(place, nowMs),
             );
-            return waiting.length === 0
-              ? {}
-              : { slotReservations: waiting.map(RepoSlotReservations.toWire) };
+            if (waiting.length === 0) return {};
+            const published = yield* Effect.forEach(waiting, (place) =>
+              MachinePlacement.readRequesterWakeDelta({
+                requesterThreadId: place.requesterThreadId,
+                targetKeys: place.repositoryKeys,
+                unitsByHead: capacityRead.unitsByHead,
+                runningUnitsByHead: capacityRead.runningUnitsByHead,
+                projections,
+                projects,
+                readRepositoryIdentity,
+              }).pipe(
+                Effect.map((wake) => RepoSlotReservations.toWire(place, place.slots + wake.slots)),
+              ),
+            );
+            return { slotReservations: published };
           })),
         },
         features: {
@@ -5907,6 +5926,8 @@ const make = Effect.gen(function* () {
             explicitEnvironmentId !== undefined ||
             input.target?.environmentId !== undefined ||
             input.isolation !== "worktree" ||
+            // A blocker launch holds or claims its place on the parent's own machine.
+            input.capPriority === "blocker" ||
             Option.isNone(peerForwarding)
           ) {
             return undefined;
@@ -5994,6 +6015,8 @@ const make = Effect.gen(function* () {
                     admission: repoConcurrencyAdmission,
                     projectId: input.target?.projectId ?? parent.thread.projectId,
                     exempt: true,
+                    requesterThreadId: parent.thread.id,
+                    ...(input.capPriority === undefined ? {} : { priority: input.capPriority }),
                     use: () => dispatchDelegation(input.capExemption, nonGitWorktree),
                   })
                 : yield* withRepoSlotOrUserRequest({
@@ -6649,6 +6672,8 @@ const make = Effect.gen(function* () {
                   projectId: parent.thread.projectId,
                   requestedCount: requestedImplementationCount,
                   exempt: true,
+                  requesterThreadId: parent.thread.id,
+                  ...(input.capPriority === undefined ? {} : { priority: input.capPriority }),
                   use: () => createBatch(input.capExemption),
                 })
               : yield* withRepoSlotOrUserRequest({

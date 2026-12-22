@@ -24,7 +24,11 @@ export interface SlotReservation {
   readonly requesterThreadId: ThreadId;
   readonly projectId: ProjectId;
   readonly repositoryKeys: ReadonlyArray<string>;
+  /** Repository slots the launch itself needs; 0 when a unit-joining delegate shares its parent's slot. */
   readonly slots: number;
+  /** Machine seats the launch itself needs. */
+  readonly seats: number;
+  readonly delegatingThreadId?: ThreadId;
   readonly scopeKey?: string;
   readonly checkoutPath?: string;
   readonly createsWorktree: boolean;
@@ -41,7 +45,7 @@ export type SlotReservationRequest = Omit<
   "sinceMs" | "renewedAtMs" | "offeredAtMs"
 >;
 
-export const expiresAtMs = (reservation: SlotReservation): number =>
+const expiresAtMs = (reservation: SlotReservation): number =>
   reservation.offeredAtMs === undefined
     ? reservation.renewedAtMs + Duration.toMillis(RESERVATION_LAPSE)
     : reservation.offeredAtMs + Duration.toMillis(OFFER_HOLD);
@@ -55,10 +59,13 @@ export const holdsSeat = (reservation: SlotReservation): boolean =>
 
 const isoOf = (ms: number) => DateTime.formatIso(DateTime.makeUnsafe(ms));
 
-export const toWire = (reservation: SlotReservation): OrchestratorMcpSlotReservation => ({
+export const toWire = (
+  reservation: SlotReservation,
+  effectiveSlots?: number,
+): OrchestratorMcpSlotReservation => ({
   threadId: reservation.requesterThreadId,
   repositoryKeys: reservation.repositoryKeys,
-  slots: reservation.slots,
+  slots: Math.max(0, Math.floor(effectiveSlots ?? reservation.slots)),
   ...(reservation.scopeKey === undefined ? {} : { scopeKey: reservation.scopeKey }),
   since: isoOf(reservation.sinceMs),
   expiresAt: isoOf(expiresAtMs(reservation)),
@@ -111,6 +118,8 @@ type Row = {
   readonly project_id: string;
   readonly repository_keys_json: string;
   readonly slots: number;
+  readonly seats: number;
+  readonly delegating_thread_id: string | null;
   readonly scope_key: string | null;
   readonly checkout_path: string | null;
   readonly creates_worktree: number;
@@ -127,7 +136,11 @@ const fromRow = (row: Row): SlotReservation | undefined => {
     requesterThreadId: ThreadId.make(row.requester_thread_id),
     projectId: ProjectId.make(row.project_id),
     repositoryKeys,
-    slots: Math.max(1, Math.floor(row.slots)),
+    slots: Math.max(0, Math.floor(row.slots)),
+    seats: Math.max(1, Math.floor(row.seats)),
+    ...(row.delegating_thread_id === null
+      ? {}
+      : { delegatingThreadId: ThreadId.make(row.delegating_thread_id) }),
     ...(row.scope_key === null ? {} : { scopeKey: row.scope_key }),
     ...(row.checkout_path === null ? {} : { checkoutPath: row.checkout_path }),
     createsWorktree: row.creates_worktree !== 0,
@@ -143,6 +156,8 @@ const toRow = (reservation: SlotReservation): Row => ({
   project_id: reservation.projectId,
   repository_keys_json: JSON.stringify(reservation.repositoryKeys),
   slots: reservation.slots,
+  seats: reservation.seats,
+  delegating_thread_id: reservation.delegatingThreadId ?? null,
   scope_key: reservation.scopeKey ?? null,
   checkout_path: reservation.checkoutPath ?? null,
   creates_worktree: reservation.createsWorktree ? 1 : 0,
@@ -152,9 +167,13 @@ const toRow = (reservation: SlotReservation): Row => ({
   offered_at_ms: reservation.offeredAtMs ?? null,
 });
 
-const make = Effect.fn("RepoSlotReservations.make")(function* (
-  sql: SqlClient.SqlClient | undefined,
-) {
+const make = Effect.fn("RepoSlotReservations.make")(function* (options?: {
+  readonly persist?: boolean;
+}) {
+  const sql =
+    options?.persist === false
+      ? undefined
+      : Option.getOrUndefined(yield* Effect.serviceOption(SqlClient.SqlClient));
   const byKey = new Map<string, SlotReservation>();
   if (sql !== undefined) {
     const rows = yield* sql<Row>`SELECT * FROM repo_slot_reservations`.pipe(
@@ -189,37 +208,47 @@ const make = Effect.fn("RepoSlotReservations.make")(function* (
           ),
         );
   const save = (reservation: SlotReservation) =>
-    Effect.sync(() =>
-      byKey.set(keyOf(reservation.requesterThreadId, reservation.projectId), reservation),
-    ).pipe(
-      Effect.andThen(
-        persist(
-          (sql) => sql`INSERT INTO repo_slot_reservations ${sql.insert(toRow(reservation))}
+    Effect.uninterruptible(
+      Effect.sync(() =>
+        byKey.set(keyOf(reservation.requesterThreadId, reservation.projectId), reservation),
+      ).pipe(
+        Effect.andThen(
+          persist(
+            (sql) => sql`INSERT INTO repo_slot_reservations ${sql.insert(toRow(reservation))}
               ON CONFLICT(requester_thread_id, project_id) DO UPDATE SET
                 repository_keys_json=excluded.repository_keys_json, slots=excluded.slots,
+                seats=excluded.seats, delegating_thread_id=excluded.delegating_thread_id,
                 scope_key=excluded.scope_key, checkout_path=excluded.checkout_path,
                 creates_worktree=excluded.creates_worktree,
                 waits_for_seat=excluded.waits_for_seat, since_ms=excluded.since_ms,
                 renewed_at_ms=excluded.renewed_at_ms, offered_at_ms=excluded.offered_at_ms`,
+          ),
         ),
       ),
     );
 
-  const list = Effect.sync(() => [...byKey.values()].toSorted((a, b) => a.sinceMs - b.sinceMs));
+  const list = Effect.sync(() =>
+    [...byKey.values()].toSorted(
+      (a, b) =>
+        a.sinceMs - b.sinceMs ||
+        a.requesterThreadId.localeCompare(b.requesterThreadId) ||
+        a.projectId.localeCompare(b.projectId),
+    ),
+  );
 
-  const register = (request: SlotReservationRequest, nowMs: number) =>
-    permit.withPermits(1)(
-      Effect.gen(function* () {
-        const existing = byKey.get(keyOf(request.requesterThreadId, request.projectId));
-        const reservation: SlotReservation = {
-          ...request,
-          sinceMs: existing && isLive(existing, nowMs) ? existing.sinceMs : nowMs,
-          renewedAtMs: nowMs,
-        };
-        yield* save(reservation);
-        return reservation;
-      }),
-    );
+  const register = Effect.fn("RepoSlotReservations.register")(function* (
+    request: SlotReservationRequest,
+    nowMs: number,
+  ) {
+    const existing = byKey.get(keyOf(request.requesterThreadId, request.projectId));
+    const reservation: SlotReservation = {
+      ...request,
+      sinceMs: existing && isLive(existing, nowMs) ? existing.sinceMs : nowMs,
+      renewedAtMs: nowMs,
+    };
+    yield* save(reservation);
+    return reservation;
+  }, permit.withPermits(1));
 
   const remove = Effect.fnUntraced(function* (requesterThreadId: ThreadId, projectId: ProjectId) {
     const key = keyOf(requesterThreadId, projectId);
@@ -231,19 +260,21 @@ const make = Effect.fn("RepoSlotReservations.make")(function* (
           WHERE requester_thread_id=${requesterThreadId} AND project_id=${projectId}`,
     );
     return existing;
-  });
+  }, Effect.uninterruptible);
 
-  const take = (requesterThreadId: ThreadId, projectId: ProjectId) =>
-    permit.withPermits(1)(remove(requesterThreadId, projectId));
+  const take = Effect.fn("RepoSlotReservations.take")(function* (
+    requesterThreadId: ThreadId,
+    projectId: ProjectId,
+  ) {
+    return yield* remove(requesterThreadId, projectId);
+  }, permit.withPermits(1));
 
-  const restore = (reservation: SlotReservation) =>
-    permit.withPermits(1)(
-      Effect.suspend(() =>
-        byKey.has(keyOf(reservation.requesterThreadId, reservation.projectId))
-          ? Effect.void
-          : save(reservation),
-      ),
-    );
+  const restore = Effect.fn("RepoSlotReservations.restore")(function* (
+    reservation: SlotReservation,
+  ) {
+    if (byKey.has(keyOf(reservation.requesterThreadId, reservation.projectId))) return;
+    yield* save(reservation);
+  }, permit.withPermits(1));
 
   // A retry that renewed it meanwhile was judged later, so its own reading stands.
   const whileUnchanged = <A>(
@@ -283,10 +314,8 @@ const make = Effect.fn("RepoSlotReservations.make")(function* (
 
 export const layer = Layer.effect(
   RepoSlotReservations,
-  Effect.gen(function* () {
-    return yield* make(yield* SqlClient.SqlClient);
-  }),
+  Effect.andThen(SqlClient.SqlClient, make()),
 );
 
 /** Kept in memory only, for tests. */
-export const layerMemory = Layer.effect(RepoSlotReservations, make(undefined));
+export const layerMemory = Layer.effect(RepoSlotReservations, make({ persist: false }));
