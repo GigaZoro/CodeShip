@@ -31,17 +31,16 @@ import {
 } from "@t3tools/contracts";
 import {
   type PendingThreadRequests,
-  type SentApprovalAnswer,
   type ThreadUserInputQuestion,
   answeredApprovalIds,
-  isSameApprovalAnswer,
+  lockAnsweredApproval,
   onThreadRequestsResolved,
   pruneResolvedUserInputDrafts,
   resolvedQuestionDraftKeys,
   seedUserInputDraftAnswers,
-  sentApprovalAnswer,
+  pruneSentApprovalAnswers,
+  sentApprovalAnswers,
   userInputDraftKey,
-  withoutSettledApprovalAnswers,
 } from "@t3tools/client-runtime/state/thread-requests";
 import { AuthOrchestrationOperateScope } from "@t3tools/contracts";
 import {
@@ -177,7 +176,9 @@ function returnUnsentAttachmentsToThreadDraft(
 
 // Resolution can come from anywhere: another device, an interrupt, the turn
 // ending, or a reload over drafts for requests that resolved meanwhile.
-onThreadRequestsResolved(({ environmentId, threadId, pendingRequestIds, unansweredRequestIds }) => {
+onThreadRequestsResolved((event) => {
+  const { environmentId, threadId, pendingRequestIds, unansweredRequestIds } = event;
+  pruneSentApprovalAnswers(appAtomRegistry, event);
   returnUnsentAttachmentsToThreadDraft(environmentId, threadId, unansweredRequestIds);
   pruneResolvedRequestDrafts(environmentId, threadId, pendingRequestIds, unansweredRequestIds);
 });
@@ -221,26 +222,19 @@ export function useSelectedThreadRequests() {
   const pendingRequests = useSelectedThreadPendingRequests();
   const userInputDraftsByRequestKey = useAtomValue(userInputDraftsByRequestKeyAtom);
   const userInputResponsesInFlight = useRef(new Set<string>());
-  // A split layout keeps this hook across a thread switch, so an answer keeps its thread.
-  const [sentAnswers, setSentAnswers] = useState<ReadonlyArray<SentApprovalAnswer>>([]);
+  const sentAnswers = useAtomValue(
+    sentApprovalAnswers(
+      selectedThreadShell && {
+        environmentId: selectedThreadShell.environmentId,
+        threadId: selectedThreadShell.id,
+      },
+    ),
+  );
   const [respondingUserInputId, setRespondingUserInputId] = useState<RuntimeRequestId | null>(null);
 
   const activePendingApprovals = pendingRequests?.approvals ?? EMPTY_PENDING_REQUESTS.approvals;
   const activePendingApproval = activePendingApprovals[0] ?? null;
-  // An answered request unlocks once it is gone, so one asked again under its id can be answered.
-  const selectedThreadRef = selectedThreadShell && {
-    environmentId: selectedThreadShell.environmentId,
-    threadId: selectedThreadShell.id,
-  };
-  const unsettledAnswers =
-    selectedThreadRef && pendingRequests !== null
-      ? withoutSettledApprovalAnswers(sentAnswers, selectedThreadRef, activePendingApprovals)
-      : sentAnswers;
-  if (unsettledAnswers !== sentAnswers) setSentAnswers(unsettledAnswers);
-  const respondingApprovalId =
-    (selectedThreadRef &&
-      answeredApprovalIds(unsettledAnswers, selectedThreadRef, activePendingApprovals)[0]) ??
-    null;
+  const respondingApprovalId = answeredApprovalIds(sentAnswers, activePendingApprovals)[0] ?? null;
   const activePendingUserInputs = pendingRequests?.userInputs ?? EMPTY_PENDING_REQUESTS.userInputs;
   const activePendingUserInput = activePendingUserInputs[0] ?? null;
   const questionServerConfigs = useServerConfigs();
@@ -358,13 +352,11 @@ export function useSelectedThreadRequests() {
     const approval = activePendingApprovals.find((approval) => approval.requestId === requestId);
     if (approval?.responseCapability !== "live") return;
 
-    const answer = sentApprovalAnswer(
+    const unlock = lockAnsweredApproval(
+      appAtomRegistry,
       { environmentId: selectedThreadShell.environmentId, threadId: selectedThreadShell.id },
       approval,
     );
-    const withoutAnswer = (existing: ReadonlyArray<SentApprovalAnswer>) =>
-      existing.filter((sent) => !isSameApprovalAnswer(sent, answer));
-    setSentAnswers((existing) => [...withoutAnswer(existing), answer]);
     const result = await respondToApproval({
       environmentId: selectedThreadShell.environmentId,
       input: {
@@ -383,7 +375,7 @@ export function useSelectedThreadRequests() {
         failure instanceof Error ? failure.message : undefined,
       );
     }
-    setSentAnswers(withoutAnswer);
+    unlock();
     return result;
   };
 
