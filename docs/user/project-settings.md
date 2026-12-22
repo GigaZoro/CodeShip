@@ -476,7 +476,10 @@ unless you raise it in the task's editor (up to 10). A run is working while its
 chat runs or waits, including one a restart cut that has not continued yet, and
 while a task its chat delegated to another agent still runs. **Run history**
 lists the time as skipped, and the task's run count and last run do not change;
-the next time after a run finishes starts as usual.
+the next time after a run finishes starts as usual. When you write a new request
+in the chat of a run that completed, that work does not count, so the task keeps
+its schedule. After a run that failed or stopped, your message continues the run,
+and it counts.
 
 - A chat in which nothing has happened for 2 hours on Claude, or 5 hours on
   other providers, including one waiting for an answer, has stalled and no

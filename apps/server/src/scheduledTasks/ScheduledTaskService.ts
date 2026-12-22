@@ -151,6 +151,7 @@ import * as RepoConcurrencyAdmission from "../peer/RepoConcurrencyAdmission.ts";
 import * as PromptFileReader from "./PromptFileReader.ts";
 import * as ProjectService from "../project/ProjectService.ts";
 import * as RepositoryIdentityResolver from "../project/RepositoryIdentityResolver.ts";
+import type { ProjectionRecords } from "../orchestration-v2/ProjectionStore.ts";
 import * as ThreadLaunchService from "../orchestration-v2/ThreadLaunchService.ts";
 import * as ManagedProjectFolders from "../project/ManagedProjectFolders.ts";
 import * as Metrics from "../observability/Metrics.ts";
@@ -328,6 +329,39 @@ const STALLED_CHECK_DURING_UPDATE_MS = 5 * MINUTE_MS;
 type StalledWork = NonNullable<
   Effect.Success<ReturnType<typeof ThreadManagementService.stalledWork>>
 >;
+/**
+ * The part of a run chat's work that is the task's. Once the task's work completed, a request a
+ * person types in the chat is their own and must not hold the task back. Every other turn goes on
+ * with the work before it: a retry, a delegated result or another chat's message, which name no
+ * request or their sender's.
+ */
+const workForTask = (
+  chat: ProjectionRecords<"runs" | "subagents" | "providerThreads">,
+): typeof chat => {
+  const [first, ...later] = chat.runs.toSorted((left, right) => left.ordinal - right.ordinal);
+  if (first === undefined) return chat;
+  const own = [first];
+  let forTask = true;
+  for (const run of later) {
+    if (first.demandId != null && run.demandId === first.demandId) {
+      forTask = true;
+    } else if (run.demandId === originalDemandId("message", run.threadId, run.userMessageId)) {
+      forTask = own.at(-1)?.status !== "completed";
+    }
+    if (forTask) own.push(run);
+  }
+  if (own.length === chat.runs.length) return chat;
+  const ownIds = new Set(own.map((run) => run.id));
+  return {
+    ...chat,
+    runs: own,
+    subagents: chat.subagents.filter((task) => task.runId === null || ownIds.has(task.runId)),
+    // Background work names no run, so it goes with the latest one.
+    providerThreads: forTask
+      ? chat.providerThreads
+      : chat.providerThreads.map((thread) => ({ ...thread, pendingBackgroundTasks: [] })),
+  };
+};
 // Runs (not skips) this recent stay beyond the newest 50, so usage can count a group's runs over
 // 90 days. Daily counts are kept as long.
 const RUN_HISTORY_WINDOW_MS = 90 * 24 * 60 * MINUTE_MS;
@@ -4761,9 +4795,9 @@ export const layer = Layer.effect(
     );
 
     /**
-     * The chats of the task's newest runs here that still work, delegated tasks included, and
-     * whether each stalled. Every count reads them again, since an ended chat can resume; one that
-     * could not be read does not count.
+     * The chats of the task's newest runs here that still work for the task, delegated tasks
+     * included, and whether each stalled. Every count reads them again, since an ended chat can
+     * resume; one that could not be read does not count.
      */
     const liveRunThreads = Effect.fn("ScheduledTaskService.liveRunThreads")(function* (
       taskId: ScheduledTaskId,
@@ -4778,12 +4812,13 @@ export const layer = Layer.effect(
       const now = yield* localNow;
       const updating = yield* isDrainingOrResumingRef(updateDrain);
       const checkThread = Effect.fnUntraced(function* (threadId: ThreadId) {
-        const records = yield* threadManagement.getThreadRecords(threadId, [
+        const chat = yield* threadManagement.getThreadRecords(threadId, [
           "runs",
           "subagents",
           "providerThreads",
         ]);
-        if (records.thread.deletedAt !== null) return [];
+        if (chat.thread.deletedAt !== null) return [];
+        const records = workForTask(chat);
         if (!(yield* ThreadManagementService.threadStillWorking(threadManagement, records))) {
           return [];
         }
@@ -4802,10 +4837,11 @@ export const layer = Layer.effect(
             }).pipe(Effect.as(undefined)),
           ),
         );
+        // From the whole chat: a stop would also end a turn someone else asked for.
         const runId = stalled?.stoppable
           ? (
-              ThreadManagementService.latestActiveRun(records) ??
-              ThreadManagementService.latestRun(records)
+              ThreadManagementService.latestActiveRun(chat) ??
+              ThreadManagementService.latestRun(chat)
             )?.id
           : undefined;
         return [{ threadId, stalled, runId, records }];

@@ -50,6 +50,7 @@ import * as Schema from "effect/Schema";
 import * as Scope from "effect/Scope";
 import * as TestClock from "effect/testing/TestClock";
 
+import { originalDemandId } from "../orchestration-v2/demandId.ts";
 import * as Orchestrator from "../orchestration-v2/Orchestrator.ts";
 import * as ProjectionStore from "../orchestration-v2/ProjectionStore.ts";
 import * as ThreadLaunchService from "../orchestration-v2/ThreadLaunchService.ts";
@@ -2003,6 +2004,8 @@ type LaunchInput = Parameters<ThreadLaunchService.ThreadLaunchService["Service"]
 interface ChatRuns {
   /** Oldest first. */
   readonly statuses: ReadonlyArray<OrchestrationV2RunStatus>;
+  /** Whose request each run works for, in the order of `statuses`. "person": typed in this chat. */
+  readonly requests?: ReadonlyArray<"task" | "person" | "another chat" | null>;
   readonly continuationPending: boolean;
   /** "dropped": a projection rebuild removed the deleted chat. */
   readonly deleted?: "kept" | "dropped";
@@ -2016,6 +2019,8 @@ interface ChatRuns {
     readonly driver: string;
     readonly hours: number;
     readonly remote?: true;
+    /** The place in `statuses` of the run that delegated it. */
+    readonly byRun?: number;
   }>;
 }
 type ThreadCommand = Parameters<
@@ -2105,7 +2110,13 @@ const withRunConditions = <A, E>(
               Effect.gen(function* () {
                 // A delegated task's chat is "<chat>/task/<depth>".
                 const [chatId = threadId, depth] = threadId.split("/task/");
-                const { statuses, deleted, quiet, delegated = [] } = yield* runsOfThread(chatId);
+                const {
+                  statuses,
+                  requests = [],
+                  deleted,
+                  quiet,
+                  delegated = [],
+                } = yield* runsOfThread(chatId);
                 if (deleted === "dropped") {
                   return yield* new Orchestrator.OrchestratorProjectionError({
                     threadId,
@@ -2120,6 +2131,7 @@ const withRunConditions = <A, E>(
                   return [
                     {
                       status: "running",
+                      runId: `run:chat:${task.byRun ?? 0}`,
                       completionDelivery: null,
                       driver: task.driver,
                       childThreadId: remote ? null : `${chatId}/task/${index}`,
@@ -2143,13 +2155,21 @@ const withRunConditions = <A, E>(
                     deletedAt: deleted === "kept" ? "2026-01-01T00:00:00.000Z" : null,
                     updatedAt: DateTime.subtract(now, { hours: quiet?.hours ?? 0 }),
                   },
-                  runs: statuses.map((status, index) => ({
-                    id: `run:chat:${index}`,
-                    threadId,
-                    ordinal: index + 1,
-                    status,
-                    providerThreadId: "provider-thread:chat",
-                  })),
+                  runs: statuses.map((status, index) => {
+                    const userMessageId = `message:chat:${index}`;
+                    return {
+                      id: `run:chat:${index}`,
+                      threadId,
+                      ordinal: index + 1,
+                      status,
+                      userMessageId,
+                      demandId:
+                        requests[index] === "person"
+                          ? originalDemandId("message", threadId, userMessageId)
+                          : requests[index],
+                      providerThreadId: "provider-thread:chat",
+                    };
+                  }),
                   providerThreads: [
                     { id: "provider-thread:chat", driver: quiet?.driver ?? "codex" },
                   ],
@@ -2793,10 +2813,84 @@ it.effect.each([
     stopped: true,
   },
   {
-    name: "has a quiet manual follow-up after the scheduled prompt finished",
+    name: "has a quiet follow-up whose request is unknown",
     statuses: ["completed", "running"],
     continuationPending: false,
     quiet: { driver: "claudeAgent", hours: 2 },
+    skips: true,
+  },
+  {
+    name: "finished and now works on a person's new request",
+    statuses: ["completed", "running"],
+    requests: ["task", "person"],
+    continuationPending: false,
+    skips: false,
+  },
+  {
+    name: "finished and now waits on a task that a person's new request delegated",
+    statuses: ["completed", "completed"],
+    requests: ["task", "person"],
+    continuationPending: false,
+    delegated: [{ driver: "codex", hours: 0, byRun: 1 }],
+    skips: false,
+  },
+  {
+    name: "goes on with a person's new request in a turn without a request",
+    statuses: ["completed", "completed", "running"],
+    requests: ["task", "person", null],
+    continuationPending: false,
+    skips: false,
+  },
+  {
+    name: "got a person's new request while its own delegated task still runs",
+    statuses: ["completed", "completed"],
+    requests: ["task", "person"],
+    continuationPending: false,
+    delegated: [{ driver: "codex", hours: 0, byRun: 0 }],
+    skips: true,
+  },
+  {
+    name: "goes on with its own work in a turn without a request",
+    statuses: ["completed", "running"],
+    requests: ["task", null],
+    continuationPending: false,
+    skips: true,
+  },
+  {
+    name: "was asked by another chat to finish its work",
+    statuses: ["completed", "running"],
+    requests: ["task", "another chat"],
+    continuationPending: false,
+    skips: true,
+  },
+  {
+    name: "resumed its own request after a person's",
+    statuses: ["completed", "completed", "running"],
+    requests: ["task", "person", "task"],
+    continuationPending: false,
+    skips: true,
+  },
+  {
+    name: "failed and goes on because a person asked it to",
+    statuses: ["failed", "running"],
+    requests: ["task", "person"],
+    continuationPending: false,
+    skips: true,
+  },
+  {
+    name: "failed, finished when a person continued it, and now works on that person's new request",
+    statuses: ["failed", "completed", "running"],
+    requests: ["task", "person", "person"],
+    continuationPending: false,
+    skips: false,
+  },
+  {
+    name: "waits on its own stalled task beside a person's quiet turn",
+    statuses: ["completed", "running"],
+    requests: ["task", "person"],
+    continuationPending: false,
+    quiet: { driver: "claudeAgent", hours: 6 },
+    delegated: [{ driver: "codex", hours: 6, byRun: 0 }],
     skips: true,
   },
   {
