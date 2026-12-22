@@ -10,7 +10,11 @@ const {
   testing: { buildRemoteProbeCommand, normalizedLoad, selectRemoteHost, shellQuote },
 } = require("./landing-turn.cjs");
 const { land, landRemote, main } = require("./landing-turn.api.testkit.cjs");
-const { setup, simulatedRemoteHost } = require("./landing-turn.repo.testkit.cjs");
+const {
+  copyLanderScripts,
+  setup,
+  simulatedRemoteHost,
+} = require("./landing-turn.repo.testkit.cjs");
 const { runShell } = require("./landing-turn.signals.testkit.cjs");
 const { POSIX_ONLY } = require("./landing-turn.env.testkit.cjs");
 const { recordsOf } = require("./landing-turn.records.testkit.cjs");
@@ -372,9 +376,13 @@ test("AB#7668: remote check-failed, conflict, remote error, and mid-run SSH disc
     });
     assert.match(run, /^t3-remote-land-/);
     assert.ok(stderrLines.join("").includes("disconnected after remote landing started"));
+    assert.match(stderrLines.join(""), /Land again: it follows t3-remote-land-/);
+    assert.match(stderrLines.join(""), /git cherry origin\/main HEAD/);
+    assert.match(stderrLines.join(""), /land --local/);
     assert.equal(git(origin, "for-each-ref", STAGING_REF_PREFIX), "");
 
     // 4. Remote exit 1 without JSON (e.g. uncaught rebase error on remote).
+    stderrLines.length = 0;
     const remoteErrCode = await main(["land", "--remote", "linux-box"], {
       ...baseOpts,
       runRemote: async () => ({ code: 1, stdout: "" }),
@@ -385,6 +393,9 @@ test("AB#7668: remote check-failed, conflict, remote error, and mid-run SSH disc
       remote: "linux-box",
       exitCode: 1,
     });
+    assert.match(stderrLines.join(""), /without a landing result/);
+    assert.match(stderrLines.join(""), /git cherry origin\/main HEAD/);
+    assert.match(stderrLines.join(""), /land --local/);
     assert.equal(git(origin, "for-each-ref", STAGING_REF_PREFIX), "");
 
     // Local landing was NEVER invoked in any of the 4 cases, and main never moved.
@@ -445,6 +456,22 @@ test(
   async (t) => {
     const { root, origin, git, clone, commit } = setup();
     try {
+      // The original remote failure crossed the change from a merge driver to fragments.
+      const notes = clone("seed-notes");
+      const attributes = fs.readFileSync(path.join(notes, ".gitattributes"), "utf8");
+      fs.appendFileSync(
+        path.join(notes, ".gitattributes"),
+        "\ndocs/release-notes.md merge=release-notes\n",
+      );
+      fs.mkdirSync(path.join(notes, "docs"), { recursive: true });
+      fs.writeFileSync(
+        path.join(notes, "docs/release-notes.md"),
+        "## 2026-11-30 — Earlier\n\n- Earlier change.\n",
+      );
+      git(notes, "add", ".");
+      git(notes, "commit", "-qm", "seed release notes");
+      git(notes, "push", "-q", "origin", "HEAD:main");
+
       const {
         checkout: remoteCheckout,
         tmp: remoteTmp,
@@ -463,8 +490,16 @@ test(
       // Create local branch and advance origin/main so remote landing rebases + relaunches land-rebased.
       const local = clone("local-caller");
       git(local, "switch", "-q", "-c", "cs/e2e-remote");
+      const note = "docs/release-notes.d/2026-12-01-remote.md";
+      fs.mkdirSync(path.dirname(path.join(local, note)), { recursive: true });
+      fs.writeFileSync(path.join(local, note), "## 2026-12-01 — Remote\n\n- Remote change.\n");
+      assert.match(
+        git(local, "check-attr", "merge", "docs/release-notes.md"),
+        /merge: release-notes$/,
+      );
       commit(local, "e2e-feature.txt");
       const mover = clone("mover-e2e");
+      fs.writeFileSync(path.join(mover, ".gitattributes"), attributes);
       commit(mover, "moved-e2e.txt");
       git(mover, "push", "-q", "origin", "HEAD:main");
 
@@ -512,6 +547,11 @@ test(
       assert.equal(output.remote, "sim-linux");
       assert.equal(git(origin, "rev-parse", "main"), output.commit);
       assert.equal(git(local, "rev-parse", "HEAD"), output.commit);
+      assert.match(
+        git(local, "check-attr", "merge", "docs/release-notes.md"),
+        /merge: unspecified$/,
+      );
+      assert.match(git(origin, "show", `main:${note}`), /Remote change/);
       assert.equal(fs.readFileSync(finalizeMarker, "utf8"), `it's ok:${output.commit}`);
 
       // Origin has no leftover staging or lease refs.
@@ -522,7 +562,7 @@ test(
       assert.equal(git(remoteCheckout, "rev-parse", "HEAD"), remoteHeadBefore);
       assert.equal(fs.readFileSync(remoteDirty, "utf8"), "remote uncommitted\n");
       assert.equal(git(remoteCheckout, "branch", "--list", "remote-land-*"), "");
-      assert.equal(git(remoteCheckout, "for-each-ref", "refs/tmp/remote-land-"), "");
+      assert.equal(git(remoteCheckout, "for-each-ref", "refs/tmp/remote-land-*"), "");
       const worktreeCount = git(remoteCheckout, "worktree", "list", "--porcelain")
         .split("\n")
         .filter(
@@ -541,6 +581,78 @@ test(
       );
       assert.equal(probeOther.code, 0);
       assert.equal(JSON.parse(probeOther.stdout.trim()).ok, false);
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  },
+);
+
+test(
+  "AB#9100: a real remote landing that rebases and then fails its check leaves no worktree, branch, tmp ref or run folder",
+  POSIX_ONLY,
+  async (t) => {
+    const { root, origin, git, clone, commit } = setup();
+    try {
+      const seed = clone("seed-scripts");
+      copyLanderScripts(seed);
+      git(seed, "add", ".");
+      git(seed, "commit", "-qm", "add landing scripts");
+      git(seed, "push", "-q", "origin", "HEAD:main");
+
+      const remoteHome = path.join(root, "remote-home");
+      const remoteCheckout = path.join(remoteHome, "CodeShip");
+      const remoteBin = path.join(root, "remote-bin");
+      const remoteTmp = path.join(root, "remote-tmp");
+      fs.mkdirSync(path.join(remoteHome, ".config", "vite-plus"), { recursive: true });
+      fs.mkdirSync(remoteBin, { recursive: true });
+      fs.mkdirSync(remoteTmp, { recursive: true });
+      git(root, "clone", "-q", origin, remoteCheckout);
+      const checkRuns = path.join(root, "check-runs.log");
+      fs.writeFileSync(
+        path.join(remoteBin, "vp"),
+        `#!/bin/sh\ncase "$*" in *check:changed*) git rev-parse HEAD >> ${shellQuote(checkRuns)}; exit 1;; esac\nexit 0\n`,
+        { mode: 0o755 },
+      );
+      fs.writeFileSync(
+        path.join(remoteHome, ".config", "vite-plus", "env"),
+        `export PATH=${shellQuote(`${remoteBin}:${path.dirname(process.execPath)}`)}:"$PATH"\n`,
+      );
+
+      const local = clone("local-caller");
+      git(local, "switch", "-q", "-c", "cs/e2e-rebased-fail");
+      commit(local, "e2e-feature.txt");
+      const localTip = git(local, "rev-parse", "HEAD");
+      const mover = clone("mover-e2e");
+      commit(mover, "moved-e2e.txt");
+      git(mover, "push", "-q", "origin", "HEAD:main");
+      const mainBefore = git(origin, "rev-parse", "main");
+
+      const remoteEnv = { ...process.env, HOME: remoteHome, TMPDIR: remoteTmp };
+      t.mock.method(console, "log", () => {});
+      t.mock.method(process.stderr, "write", () => true);
+      const exitCode = await main(["land", "--remote", "sim-linux"], {
+        cwd: local,
+        execSsh: async ({ remoteCommand, onStdout }) =>
+          remoteCommand.includes("remote checkout not found")
+            ? runShell(remoteCommand, remoteEnv)
+            : runShellStreaming(remoteCommand, remoteEnv, { onStdout }),
+      });
+
+      assert.equal(exitCode, 1);
+      assert.equal(git(origin, "rev-parse", "main"), mainBefore);
+      // The check ran on the rebased commit, so the leftovers below are the worker's own rebase.
+      const [checked] = fs.readFileSync(checkRuns, "utf8").trim().split("\n");
+      assert.notEqual(checked, localTip);
+      assert.equal(git(remoteCheckout, "branch", "--list", "remote-land-*"), "");
+      assert.equal(git(remoteCheckout, "for-each-ref", "refs/tmp/remote-land-*"), "");
+      const worktrees = git(remoteCheckout, "worktree", "list", "--porcelain")
+        .split("\n")
+        .filter((line) => line.startsWith("worktree ") && !line.includes("t3-landing-checkouts"));
+      assert.equal(worktrees.length, 1);
+      assert.deepEqual(
+        fs.readdirSync(remoteTmp).filter((name) => name.startsWith("t3-remote-land-")),
+        [],
+      );
     } finally {
       fs.rmSync(root, { recursive: true, force: true });
     }
