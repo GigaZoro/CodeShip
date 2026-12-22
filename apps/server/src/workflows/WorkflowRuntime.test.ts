@@ -86,11 +86,25 @@ const setup = Effect.fn("setup")(function* (
   return { fileSystem, at, directory, made, runtime: Layer.effectContext(made) };
 });
 
+/** `setup` whose folder hears of an edit made outside the app only from `edit`, never from the OS. */
+const setupEdited = Effect.gen(function* () {
+  const changed = yield* Queue.unbounded<FileSystem.WatchEvent>();
+  const made = yield* setup((fileSystem) => ({
+    ...fileSystem,
+    watch: () => Stream.fromQueue(changed),
+  }));
+  const edit = Effect.fnUntraced(function* (name: string, source: string) {
+    yield* made.fileSystem.writeFileString(made.at(name), source);
+    yield* Queue.offer(changed, { _tag: "Update", path: name });
+  });
+  return { ...made, edit };
+});
+
 it.effect(
   "every file in the folder defines workflows, and a saved file is verified before it runs",
   () =>
     Effect.gen(function* () {
-      const { fileSystem, at, runtime } = yield* setup();
+      const { fileSystem, at, edit, runtime } = yield* setupEdited;
 
       yield* Effect.gen(function* () {
         const workflows = yield* Workflows.Workflows;
@@ -155,7 +169,7 @@ it.effect(
             Stream.filter((snapshot) => (snapshot.definition?.problem != null) === wanted),
             Stream.runHead,
           );
-        yield* fileSystem.writeFileString(at("hold.ts"), greet("hello"));
+        yield* edit("hold.ts", greet("hello"));
         yield* told(true);
         assert.deepStrictEqual(
           (yield* definitions.read).files.map((file) => file.workflows),
@@ -187,7 +201,7 @@ it.effect(
           changed: true,
           problems: [],
         });
-        yield* fileSystem.writeFileString(at("hold.ts"), hold);
+        yield* edit("hold.ts", hold);
         yield* told(false);
 
         // A new file that passes is there from now on, and what it defines can be started.
@@ -209,7 +223,7 @@ it.effect(
             Stream.filter((snapshot) => (snapshot.definition?.problem != null) === wanted),
             Stream.runHead,
           );
-        yield* fileSystem.writeFileString(at("greet.ts"), "T3.workflow(");
+        yield* edit("greet.ts", "T3.workflow(");
         yield* problem(true);
         const read = yield* definitions.read;
         assert.deepStrictEqual(
@@ -225,10 +239,7 @@ it.effect(
           "hello",
         );
         // And fixes it, saying something else, this time as the file's one default export.
-        yield* fileSystem.writeFileString(
-          at("greet.ts"),
-          greet("hi").replace("\nworkflow(", "\nexport default workflow("),
-        );
+        yield* edit("greet.ts", greet("hi").replace("\nworkflow(", "\nexport default workflow("));
         yield* problem(false);
         const fixed = yield* workflows.start("greet", {}, { idempotencyKey: "g3" });
         assert.equal(
@@ -433,12 +444,7 @@ import * as Effect from "effect/Effect";
 
 it.effect("a change held back by a run goes in once that run ends, with no further edit", () =>
   Effect.gen(function* () {
-    // The folder's changes are told by hand, so the test does not hang on a watcher starting.
-    const changed = yield* Queue.unbounded<FileSystem.WatchEvent>();
-    const { fileSystem, at, runtime } = yield* setup((fileSystem) => ({
-      ...fileSystem,
-      watch: () => Stream.fromQueue(changed),
-    }));
+    const { edit, runtime } = yield* setupEdited;
     yield* Effect.gen(function* () {
       const workflows = yield* Workflows.Workflows;
       const definitions = yield* WorkflowRuntime.WorkflowDefinitions;
@@ -449,8 +455,7 @@ it.effect("a change held back by a run goes in once that run ends, with no furth
           Stream.filter((snapshot) => (snapshot.definition?.problem != null) === wanted),
           Stream.runHead,
         );
-      yield* fileSystem.writeFileString(at("hold.ts"), greet("hello"));
-      yield* Queue.offer(changed, { _tag: "Update", path: at("hold.ts") });
+      yield* edit("hold.ts", greet("hello"));
       yield* problem(true);
       yield* workflows.signal({ runId: held.runId, wait: "go" }, "go on", { id: "s1" });
       yield* workflows.waitFor(held.runId, (run) => run.status === "completed");
