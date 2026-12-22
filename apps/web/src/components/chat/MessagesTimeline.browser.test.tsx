@@ -964,6 +964,20 @@ describe("MessagesTimeline messages", () => {
     await using screen = await renderStreamingTurn();
     const { props, streamed, viewport, distanceFromEnd } = screen;
 
+    // A slow browser finishes a smooth scroll within one frame, so nothing reads the list while it
+    // is behind. This follow stops short for two: one for the scroll event, one for the minimap.
+    let frame = 0;
+    using _follow = vi.spyOn(viewport, "scrollTo").mockImplementation(((to: ScrollToOptions) => {
+      cancelAnimationFrame(frame);
+      if (distanceFromEnd() < 2) return;
+      viewport.scrollTop = to.top! - 20;
+      frame = requestAnimationFrame(() => {
+        frame = requestAnimationFrame(() => {
+          viewport.scrollTop = to.top!;
+        });
+      });
+    }) as typeof viewport.scrollTo);
+
     let furthest = 0;
     viewport.addEventListener("scroll", () => {
       furthest = Math.max(furthest, distanceFromEnd());
@@ -983,7 +997,7 @@ describe("MessagesTimeline messages", () => {
         expect(distanceFromEnd()).toBeLessThan(2);
       });
     }
-    // The smooth follow was behind the new text, or this test proves nothing.
+    // The follow was behind the new text, or this test proves nothing.
     expect(furthest).toBeGreaterThan(2);
     expect(enabled).toBe(0);
     expect(screen.button("Next turn")).toBe(next);
