@@ -547,6 +547,7 @@ export const layer = McpToolAccess.toLayer(ProjectToolkit, {
             code: "invalid_request",
             message: "A route preview does not accept a prompt.",
           });
+        const priorityFields = yield* RepoConcurrencyAdmission.requireBlockerLaunchIdentity(input);
         const messageId = MessageId.make(commandId);
         const attachments = input.attachments ?? [];
         if (input.generateTitle === true && !input.message?.trim() && attachments.length === 0)
@@ -1217,8 +1218,7 @@ export const layer = McpToolAccess.toLayer(ProjectToolkit, {
                 projectId,
                 exempt: true,
                 ...(caller === undefined ? {} : { requesterThreadId: caller.id }),
-                ...(input.capPriority === undefined ? {} : { priority: input.capPriority }),
-                ...(input.scopeKey === undefined ? {} : { scopeKey: input.scopeKey }),
+                ...priorityFields,
                 use: () => performLaunch(input.capExemption),
               })
             : yield* withRepoSlotOrUserRequest({
@@ -1231,8 +1231,7 @@ export const layer = McpToolAccess.toLayer(ProjectToolkit, {
                 ...(workspaceStrategy?.type === "existing_worktree"
                   ? { checkoutPath: workspaceStrategy.worktreePath }
                   : {}),
-                ...(input.capPriority === undefined ? {} : { capPriority: input.capPriority }),
-                ...(input.scopeKey === undefined ? {} : { scopeKey: input.scopeKey }),
+                ...priorityFields,
                 caller,
                 runId: caller?.activeRunId ?? null,
                 use: performLaunch,

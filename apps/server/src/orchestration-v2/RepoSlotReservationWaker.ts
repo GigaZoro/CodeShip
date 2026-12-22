@@ -22,13 +22,16 @@ const SWEEP_INTERVAL = Duration.seconds(30);
 type Reservation = RepoSlotReservations.SlotReservation;
 
 const describeWork = (reservation: Reservation) =>
-  `${reservation.scopeKey === undefined ? "your blocked launch" : `the launch for ${reservation.scopeKey}`} in ${reservation.repositoryKeys[0]}`;
+  `the launch for ${reservation.scopeKey} in ${reservation.repositoryKeys[0]}`;
+
+const retryHint = (reservation: Reservation) =>
+  `capPriority: "blocker" and scopeKey: ${JSON.stringify(reservation.scopeKey)}`;
 
 const offerText = (reservation: Reservation) =>
-  `${reservation.slots === 0 ? "A machine seat" : "A repository slot"} is free for ${describeWork(reservation)}. It is held for this chat for ${Duration.toMinutes(RepoSlotReservations.OFFER_HOLD)} minutes: retry the launch now with capPriority: "blocker". Ordinary work cannot take it meanwhile.`;
+  `${reservation.slots === 0 ? "A machine seat" : "A repository slot"} is free for ${describeWork(reservation)}. It is held for this chat for ${Duration.toMinutes(RepoSlotReservations.OFFER_HOLD)} minutes: retry the launch now with ${retryHint(reservation)}. Ordinary work cannot take it meanwhile.`;
 
 const lapseText = (reservation: Reservation) =>
-  `Your place in line for ${describeWork(reservation)} lapsed after ${Duration.toHours(RepoSlotReservations.RESERVATION_LAPSE)} hours without a free slot. Retry the launch with capPriority: "blocker" if it is still needed; a refusal holds a new place.`;
+  `Your place in line for ${describeWork(reservation)} lapsed after ${Duration.toHours(RepoSlotReservations.RESERVATION_LAPSE)} hours without a free slot. Retry the launch with ${retryHint(reservation)} if it is still needed; a refusal holds a new place.`;
 
 const infeasibleText = (
   reservation: Reservation,
@@ -88,7 +91,7 @@ export const make = Effect.gen(function* () {
     notice: WakeNotice,
   ) {
     const { kind } = notice;
-    const key = `${kind}:${reservation.requesterThreadId}:${reservation.projectId}:${reservation.scopeKey ?? ""}:${reservation.renewedAtMs}`;
+    const key = `${kind}:${reservation.requesterThreadId}:${reservation.projectId}:${reservation.scopeKey}:${reservation.renewedAtMs}`;
     const messageId = MessageId.make(`message:repo-slot-reservation:${key}`);
     const { text, summary } = wakeContent(reservation, notice);
     const dispatchWith = (commandId: CommandId) =>
@@ -124,6 +127,8 @@ export const make = Effect.gen(function* () {
       Effect.catch((error) =>
         Effect.logError("repo-slot-reservations.wake-failed", {
           threadId: reservation.requesterThreadId,
+          projectId: reservation.projectId,
+          scopeKey: reservation.scopeKey,
           kind,
           error,
         }).pipe(Effect.as(false)),
@@ -135,7 +140,7 @@ export const make = Effect.gen(function* () {
     Effect.logInfo("repo-slot-reservations.dropped", {
       threadId: reservation.requesterThreadId,
       projectId: reservation.projectId,
-      ...(reservation.scopeKey === undefined ? {} : { scopeKey: reservation.scopeKey }),
+      scopeKey: reservation.scopeKey,
       reason,
     });
 
@@ -184,8 +189,8 @@ export const make = Effect.gen(function* () {
       requesterThreadId: reservation.requesterThreadId,
       assumeActiveThreadId: reservation.requesterThreadId,
       priority: "blocker",
+      scopeKey: reservation.scopeKey,
       requestedCount: reservation.seats,
-      ...(reservation.scopeKey === undefined ? {} : { scopeKey: reservation.scopeKey }),
       ...(reservation.delegatingThreadId === undefined
         ? {}
         : { delegatingThreadId: reservation.delegatingThreadId }),

@@ -740,6 +740,7 @@ export const OrchestratorMcpCreateThreadsInput = Schema.Struct({
     Schema.isMaxLength(20),
   ),
   clientRequestId: Schema.optional(OrchestratorMcpClientRequestId),
+  scopeKey: Schema.optional(SpawnScopeKey),
   capExemption: Schema.optional(RepoCapExemption),
   capPriority: Schema.optional(RepoCapPriority),
 });

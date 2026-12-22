@@ -4906,6 +4906,7 @@ const make = Effect.gen(function* () {
             'Invalid argument "target": must be an object or omitted, not null. Omit "target" to inherit the parent model or use Auto.',
           );
         }
+        const priorityFields = yield* RepoConcurrencyAdmission.requireBlockerLaunchIdentity(input);
         yield* requireCapability(callerScope);
         const scope = yield* requireThreadScope(callerScope, "delegate_task");
         const reviewTarget = input.reviewTarget;
@@ -6040,8 +6041,7 @@ const make = Effect.gen(function* () {
                     projectId: input.target?.projectId ?? parent.thread.projectId,
                     exempt: true,
                     requesterThreadId: parent.thread.id,
-                    ...(input.capPriority === undefined ? {} : { priority: input.capPriority }),
-                    ...(input.scopeKey === undefined ? {} : { scopeKey: input.scopeKey }),
+                    ...priorityFields,
                     use: () => dispatchDelegation(input.capExemption, nonGitWorktree),
                   })
                 : yield* withRepoSlotOrUserRequest({
@@ -6055,8 +6055,7 @@ const make = Effect.gen(function* () {
                     ...(foreignProjectId === undefined && input.isolation !== "worktree"
                       ? { checkoutPath: parent.thread.worktreePath }
                       : {}),
-                    ...(input.capPriority === undefined ? {} : { capPriority: input.capPriority }),
-                    ...(input.scopeKey === undefined ? {} : { scopeKey: input.scopeKey }),
+                    ...priorityFields,
                     caller: parent.thread,
                     runId: parentRun.id,
                     use: (bypass) => dispatchDelegation(bypass, nonGitWorktree),
@@ -6345,6 +6344,7 @@ const make = Effect.gen(function* () {
             `Thread ${nullTargetIndex + 1}: invalid argument "target": must be an object or omitted, not null. Omit "target" to inherit the parent model or use Auto.`,
           );
         }
+        const priorityFields = yield* RepoConcurrencyAdmission.requireBlockerLaunchIdentity(input);
         const { scope, parent } = yield* loadThreadCaller(callerScope, "create_threads");
         const parentRun = ThreadManagementService.latestActiveRun(parent);
         if (
@@ -6698,7 +6698,7 @@ const make = Effect.gen(function* () {
                   requestedCount: requestedImplementationCount,
                   exempt: true,
                   requesterThreadId: parent.thread.id,
-                  ...(input.capPriority === undefined ? {} : { priority: input.capPriority }),
+                  ...priorityFields,
                   use: () => createBatch(input.capExemption),
                 })
               : yield* withRepoSlotOrUserRequest({
@@ -6708,7 +6708,7 @@ const make = Effect.gen(function* () {
                   requestedCount: requestedImplementationCount,
                   // The new threads share the parent's checkout, so its repository is the one checked.
                   checkoutPath: parent.thread.worktreePath,
-                  ...(input.capPriority === undefined ? {} : { capPriority: input.capPriority }),
+                  ...priorityFields,
                   caller: parent.thread,
                   runId: parentRun.id,
                   use: createBatch,

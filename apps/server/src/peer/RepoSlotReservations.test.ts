@@ -134,14 +134,13 @@ it.effect(
   "keeps separate places per scopeKey in the same chat and project across restarts and takes only the matching launch",
   () =>
     Effect.gen(function* () {
-      const { scopeKey: _omitted, ...unscoped } = REQUEST;
       yield* afterRestart(({ register }) => register({ ...REQUEST, scopeKey: "AB#1" }, 1_000));
       yield* afterRestart(({ register }) => register({ ...REQUEST, scopeKey: "AB#2" }, 2_000));
-      yield* afterRestart(({ register }) => register(unscoped, 3_000));
+      yield* afterRestart(({ register }) => register({ ...REQUEST, scopeKey: "AB#3" }, 3_000));
 
       assert.deepStrictEqual(
         (yield* afterRestart(({ list }) => list)).map((place) => place.scopeKey),
-        ["AB#1", "AB#2", undefined],
+        ["AB#1", "AB#2", "AB#3"],
       );
 
       const taken = yield* afterRestart(({ take }) =>
@@ -150,7 +149,7 @@ it.effect(
       assert.strictEqual(taken?.scopeKey, "AB#2");
       assert.deepStrictEqual(
         (yield* afterRestart(({ list }) => list)).map((place) => place.scopeKey),
-        ["AB#1", undefined],
+        ["AB#1", "AB#3"],
       );
     }).pipe(Effect.provide(SqlitePersistence.layerMemory)),
 );

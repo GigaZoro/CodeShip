@@ -117,12 +117,16 @@ describe("RepoSlotReservationWaker", () => {
       assert.strictEqual(harness.dispatched.length, 1);
       const [wake] = harness.dispatched;
       assert.strictEqual(wake?.type === "message.dispatch" && wake.threadId, REQUESTER);
-      assert.match(wake?.type === "message.dispatch" ? wake.text : "", /capPriority: "blocker"/);
+      assert.match(
+        wake?.type === "message.dispatch" ? wake.text : "",
+        /AB#12524.*capPriority: "blocker" and scopeKey: "AB#12524"/,
+      );
       assert.deepInclude(harness.checked[0], {
         projectId: PROJECT,
         requesterThreadId: REQUESTER,
         assumeActiveThreadId: REQUESTER,
         priority: "blocker",
+        scopeKey: "AB#12524",
         createsWorktree: true,
       });
       assert.strictEqual((yield* reservations.list)[0]?.offeredAtMs, 0);
@@ -235,7 +239,10 @@ describe("RepoSlotReservationWaker", () => {
 
       assert.deepEqual(yield* reservations.list, []);
       const [wake] = harness.dispatched;
-      assert.match(wake?.type === "message.dispatch" ? wake.text : "", /lapsed after 24 hours/);
+      assert.match(
+        wake?.type === "message.dispatch" ? wake.text : "",
+        /lapsed after 24 hours.*capPriority: "blocker" and scopeKey: "AB#12524"/,
+      );
     }).pipe(Effect.provide(harness.layer));
   });
 
@@ -702,6 +709,7 @@ describe("RepoSlotReservationWaker with live RepoConcurrencyAdmission", () => {
             projectId: PROJECT,
             requesterThreadId: blocker,
             priority: "blocker",
+            scopeKey: "AB#13471",
             createsWorktree: true,
           },
           () => Effect.void,
@@ -735,6 +743,7 @@ describe("RepoSlotReservationWaker with live RepoConcurrencyAdmission", () => {
             projectId: PROJECT,
             requesterThreadId: blocker,
             priority: "blocker",
+            scopeKey: "AB#13471",
             createsWorktree: true,
           },
           () => Effect.void,
@@ -769,6 +778,7 @@ describe("RepoSlotReservationWaker with live RepoConcurrencyAdmission", () => {
             projectId: PROJECT,
             requesterThreadId: blocker,
             priority: "blocker",
+            scopeKey: "AB#13471",
             createsWorktree: true,
           },
           () => Effect.void,
@@ -801,6 +811,7 @@ describe("RepoSlotReservationWaker with live RepoConcurrencyAdmission", () => {
             projectId: PROJECT,
             requesterThreadId: blocker,
             priority: "blocker",
+            scopeKey: "AB#13471",
             createsWorktree: true,
           },
           () => Effect.void,
@@ -834,6 +845,7 @@ describe("RepoSlotReservationWaker with live RepoConcurrencyAdmission", () => {
             requesterThreadId: blocker,
             delegatingThreadId: blocker,
             priority: "blocker",
+            scopeKey: "AB#13471",
             createsWorktree: true,
           },
           () => Effect.void,
@@ -870,6 +882,7 @@ describe("RepoSlotReservationWaker with live RepoConcurrencyAdmission", () => {
             requesterThreadId: blocker,
             delegatingThreadId: blocker,
             priority: "blocker",
+            scopeKey: "AB#13471",
             createsWorktree: true,
           },
           () => Effect.void,
@@ -945,7 +958,12 @@ describe("RepoSlotReservationWaker with live RepoConcurrencyAdmission", () => {
           const reservations = yield* RepoSlotReservations.RepoSlotReservations;
 
           const refused = yield* admission.withReservation(
-            { projectId: PROJECT, requesterThreadId: blocker2, priority: "blocker" },
+            {
+              projectId: PROJECT,
+              requesterThreadId: blocker2,
+              priority: "blocker",
+              scopeKey: "AB#13471",
+            },
             () => Effect.void,
           );
           assert.isFalse(refused.admitted);
