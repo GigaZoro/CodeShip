@@ -126,7 +126,7 @@ function ModelPicker({
           autoFocus
           size="sm"
         />
-        <ComboboxPopup>
+        <ComboboxPopup aria-label={null}>
           <ComboboxEmpty>{t("No transcription model matches.")}</ComboboxEmpty>
           <ComboboxList scrollAreaClassName="max-h-64">
             {(model: CloudSpeechModel) => (

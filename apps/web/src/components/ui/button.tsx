@@ -110,6 +110,7 @@ const inlineButtonVariants = cva(
     variants: {
       touchTarget: {
         padded: "pointer-coarse:min-h-11 pointer-coarse:px-1.5",
+        minimum: "relative hit-area",
       },
       tone: {
         default: "text-foreground",

@@ -431,6 +431,10 @@
       "types": "./src/state/threadActivityAnnouncement.ts",
       "default": "./src/state/threadActivityAnnouncement.ts"
     },
+    "./state/side-chat-title": {
+      "types": "./src/state/sideChatTitle.ts",
+      "default": "./src/state/sideChatTitle.ts"
+    },
     "./state/subagent-display": {
       "types": "./src/state/subagentDisplay.ts",
       "default": "./src/state/subagentDisplay.ts"

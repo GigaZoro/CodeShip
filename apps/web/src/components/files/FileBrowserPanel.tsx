@@ -692,7 +692,7 @@ export default function FileBrowserPanel({
           {t("{error} Click to retry.", { error: error ?? pathSearch.error ?? "" })}
         </button>
       ) : null}
-      {query.trim() && pathSearch.truncated && !pathSearch.isPending ? (
+      {query.trim() && pathSearch.truncated && !pathSearch.isPending && !hasNoSearchMatches ? (
         <div className="px-3 py-1 text-xs text-muted-foreground">
           {t("More matches available. Refine your search.")}
         </div>

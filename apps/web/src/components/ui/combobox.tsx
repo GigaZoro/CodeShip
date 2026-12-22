@@ -141,8 +141,11 @@ function ComboboxPopup({
   align = "start",
   collisionAvoidance,
   anchor: anchorProp,
+  "aria-label": ariaLabel,
   ...props
-}: ComboboxPrimitive.Popup.Props & {
+}: Omit<ComboboxPrimitive.Popup.Props, "aria-label"> & {
+  /** Names the dialog a popup with its own search input becomes; null when the input is outside. */
+  "aria-label": string | null;
   align?: ComboboxPrimitive.Positioner.Props["align"];
   sideOffset?: ComboboxPrimitive.Positioner.Props["sideOffset"];
   alignOffset?: ComboboxPrimitive.Positioner.Props["alignOffset"];
@@ -176,6 +179,7 @@ function ComboboxPopup({
             className="flex min-w-0 max-h-[min(var(--available-height),23rem)] flex-1 flex-col overflow-hidden text-foreground [-webkit-app-region:no-drag]"
             data-slot="combobox-popup"
             {...props}
+            aria-label={ariaLabel ?? undefined}
           >
             {children}
           </ComboboxPrimitive.Popup>
