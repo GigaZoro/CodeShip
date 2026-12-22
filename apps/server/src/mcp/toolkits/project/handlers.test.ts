@@ -309,6 +309,7 @@ const clientLaunchHarness = (input: {
             },
           ],
           runs: input.callerRuns ?? [],
+          subagents: [],
         } as never),
       dispatch: (command) =>
         Effect.sync(() => {

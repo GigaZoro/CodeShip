@@ -236,14 +236,32 @@ export function isRunningChildThread(thread: RunningChildThreadInput): boolean {
 }
 
 /**
- * A chat can still act on its task by itself. Unlike {@link isRunningChildThread}, a failed run
- * does not end that while CodeShip runs an awaited command or watch, whose result wakes the chat.
+ * A chat can still act on its task without a person: it runs, or a command or delegated task of
+ * its own ends and wakes it, which happens after a failed run too. Unlike
+ * {@link isRunningChildThread}, nothing counts that can wait on a person for good: a card left for
+ * the user, or a pull request watch.
  */
-export function threadWorkMayContinue(thread: RunningChildThreadInput): boolean {
+export function threadWorkMayContinue(
+  thread: RunningChildThreadInput,
+  tasks: ReadonlyArray<
+    Pick<OrchestrationV2Subagent, "origin" | "status" | "completionDelivery" | "updatedAt">
+  >,
+  nowMs: number,
+): boolean {
   if (thread.archivedAt !== null || thread.deletedAt !== null) return false;
   return (
-    isRunningChildThread(thread) ||
-    (thread.pendingBackgroundTasks ?? []).some((task) => task.awaited === true)
+    (thread.activityRunStatus ?? null) !== null ||
+    CHILD_RUN_ACTIVE_STATUSES.has(thread.status) ||
+    // Work inside a provider's session has no wake once the run that held it failed.
+    (thread.status !== "failed" &&
+      (thread.pendingBackgroundTasks ?? []).some((task) =>
+        backgroundWorkKindHoldsCompletion(task.kind),
+      )) ||
+    tasks.some(
+      (task) =>
+        task.origin === "app_owned" &&
+        (isOrchestrationV2WorkActive(task.status) || taskResultUndelivered(task, nowMs)),
+    )
   );
 }
 

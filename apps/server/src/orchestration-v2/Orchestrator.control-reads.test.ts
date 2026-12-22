@@ -5384,123 +5384,125 @@ it.effect("rejects stale retirement and refuses to reopen a retired incident wor
   }).pipe(Effect.provide(layerTest)),
 );
 
-it.effect("retires a worker only after its awaited landing ends and it has the result", () =>
-  Effect.gen(function* () {
-    const orchestrator = yield* Orchestrator.OrchestratorV2;
-    const eventSink = yield* EventSink.EventSinkV2;
-    const threadId = ThreadId.make("incident-fix:316:1");
-    yield* orchestrator.dispatch({
-      type: "thread.create",
-      commandId: CommandId.make("incident-landing:create"),
-      threadId,
-      projectId: ProjectId.make("project:incident-landing"),
-      title: "Incident worker",
-      modelSelection,
-      runtimeMode: "full-access",
-      interactionMode: "default",
-      branch: null,
-      worktreePath: null,
-      createdBy: "agent",
-      creationSource: "mcp",
-    });
-    yield* orchestrator.dispatch({
-      type: "message.dispatch",
-      commandId: CommandId.make("incident-landing:work"),
-      messageId: MessageId.make("incident-landing:work"),
-      threadId,
-      text: "Fix it",
-      attachments: [],
-      dispatchMode: { type: "queue_after_active" },
-      createdBy: "user",
-      creationSource: "web",
-    });
-    const run = (yield* orchestrator.getThreadProjection(threadId)).runs[0]!;
-    const now = yield* DateTime.now;
-    const writeRun = (status: "running" | "completed") =>
-      eventSink.write({
+it.effect.each(["completed", "failed"] as const)(
+  "retires a worker whose run %s only after its awaited landing ends and it has the result",
+  (ended) =>
+    Effect.gen(function* () {
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const eventSink = yield* EventSink.EventSinkV2;
+      const threadId = ThreadId.make("incident-fix:316:1");
+      yield* orchestrator.dispatch({
+        type: "thread.create",
+        commandId: CommandId.make("incident-landing:create"),
+        threadId,
+        projectId: ProjectId.make("project:incident-landing"),
+        title: "Incident worker",
+        modelSelection,
+        runtimeMode: "full-access",
+        interactionMode: "default",
+        branch: null,
+        worktreePath: null,
+        createdBy: "agent",
+        creationSource: "mcp",
+      });
+      yield* orchestrator.dispatch({
+        type: "message.dispatch",
+        commandId: CommandId.make("incident-landing:work"),
+        messageId: MessageId.make("incident-landing:work"),
+        threadId,
+        text: "Fix it",
+        attachments: [],
+        dispatchMode: { type: "queue_after_active" },
+        createdBy: "user",
+        creationSource: "web",
+      });
+      const run = (yield* orchestrator.getThreadProjection(threadId)).runs[0]!;
+      const now = yield* DateTime.now;
+      const writeRun = (status: "running" | typeof ended) =>
+        eventSink.write({
+          events: [
+            {
+              type: "run.updated",
+              id: EventId.make(`incident-landing:${status}`),
+              threadId,
+              runId: run.id,
+              occurredAt: now,
+              payload: {
+                ...run,
+                status,
+                startedAt: now,
+                completedAt: status === "running" ? null : now,
+              },
+            },
+          ],
+        });
+      yield* writeRun("running");
+      yield* orchestrator.dispatch({
+        type: "delegated_task.command.request",
+        commandId: CommandId.make("incident-landing:command"),
+        parentThreadId: threadId,
+        parentRunId: run.id,
+        parentNodeId: run.rootNodeId!,
+        title: "Land on main",
+        driver: ProviderDriverKind.make("command"),
+        providerInstanceId: instanceId,
+        command: {
+          command: "node .github/scripts/landing-turn.cjs land",
+          cwd: "/work/checkout",
+          logPath: "/state/logs/commands/task/output.log",
+          timeoutMinutes: 720,
+        },
+      });
+      yield* writeRun(ended);
+      const retire = (attempt: string) =>
+        orchestrator.dispatch({
+          type: "thread.archive",
+          commandId: CommandId.make(`incident-landing:retire:${attempt}`),
+          threadId,
+          retireIncidentFix: true,
+          onlyIfNoQueuedMessage: true,
+          expectedLatestRunId: run.id,
+        });
+
+      const refused = yield* retire("landing").pipe(Effect.flip);
+      assert.instanceOf(refused, Orchestrator.OrchestratorDispatchError);
+      const waiting = yield* orchestrator.getThreadProjection(threadId);
+      assert.isNull(waiting.thread.archivedAt);
+      assert.equal(waiting.subagents[0]?.status, "running");
+
+      yield* orchestrator.dispatch({
+        type: "delegated_task.command.complete",
+        commandId: CommandId.make("incident-landing:landed"),
+        parentThreadId: threadId,
+        taskId: waiting.subagents[0]!.id,
+        status: "completed",
+        result: "Landed.",
+      });
+      // The result has not woken the worker yet, so it still has to report the landing.
+      const unread = yield* retire("unread").pipe(Effect.flip);
+      assert.instanceOf(unread, Orchestrator.OrchestratorDispatchError);
+
+      const landed = (yield* orchestrator.getThreadProjection(threadId)).subagents[0]!;
+      yield* eventSink.write({
         events: [
           {
-            type: "run.updated",
-            id: EventId.make(`incident-landing:${status}`),
+            type: "subagent.updated",
+            id: EventId.make("incident-landing:delivered"),
             threadId,
             runId: run.id,
+            nodeId: landed.id,
+            providerInstanceId: instanceId,
             occurredAt: now,
             payload: {
-              ...run,
-              status,
-              startedAt: now,
-              completedAt: status === "completed" ? now : null,
+              ...landed,
+              completionDelivery: { state: "delivered", observedByRunId: run.id },
             },
           },
         ],
       });
-    yield* writeRun("running");
-    yield* orchestrator.dispatch({
-      type: "delegated_task.command.request",
-      commandId: CommandId.make("incident-landing:command"),
-      parentThreadId: threadId,
-      parentRunId: run.id,
-      parentNodeId: run.rootNodeId!,
-      title: "Land on main",
-      driver: ProviderDriverKind.make("command"),
-      providerInstanceId: instanceId,
-      command: {
-        command: "node .github/scripts/landing-turn.cjs land",
-        cwd: "/work/checkout",
-        logPath: "/state/logs/commands/task/output.log",
-        timeoutMinutes: 720,
-      },
-    });
-    yield* writeRun("completed");
-    const retire = (attempt: string) =>
-      orchestrator.dispatch({
-        type: "thread.archive",
-        commandId: CommandId.make(`incident-landing:retire:${attempt}`),
-        threadId,
-        retireIncidentFix: true,
-        onlyIfNoQueuedMessage: true,
-        expectedLatestRunId: run.id,
-      });
-
-    const refused = yield* retire("landing").pipe(Effect.flip);
-    assert.instanceOf(refused, Orchestrator.OrchestratorDispatchError);
-    const waiting = yield* orchestrator.getThreadProjection(threadId);
-    assert.isNull(waiting.thread.archivedAt);
-    assert.equal(waiting.subagents[0]?.status, "running");
-
-    yield* orchestrator.dispatch({
-      type: "delegated_task.command.complete",
-      commandId: CommandId.make("incident-landing:landed"),
-      parentThreadId: threadId,
-      taskId: waiting.subagents[0]!.id,
-      status: "completed",
-      result: "Landed.",
-    });
-    // The result has not woken the worker yet, so it still has to report the landing.
-    const unread = yield* retire("unread").pipe(Effect.flip);
-    assert.instanceOf(unread, Orchestrator.OrchestratorDispatchError);
-
-    const landed = (yield* orchestrator.getThreadProjection(threadId)).subagents[0]!;
-    yield* eventSink.write({
-      events: [
-        {
-          type: "subagent.updated",
-          id: EventId.make("incident-landing:delivered"),
-          threadId,
-          runId: run.id,
-          nodeId: landed.id,
-          providerInstanceId: instanceId,
-          occurredAt: now,
-          payload: {
-            ...landed,
-            completionDelivery: { state: "delivered", observedByRunId: run.id },
-          },
-        },
-      ],
-    });
-    yield* retire("delivered");
-    assert.isNotNull((yield* orchestrator.getThreadProjection(threadId)).thread.archivedAt);
-  }).pipe(Effect.provide(layerTest)),
+      yield* retire("delivered");
+      assert.isNotNull((yield* orchestrator.getThreadProjection(threadId)).thread.archivedAt);
+    }).pipe(Effect.provide(layerTest)),
 );
 
 it.effect("retiring an already-archived incident worker preserves its original archivedAt", () =>

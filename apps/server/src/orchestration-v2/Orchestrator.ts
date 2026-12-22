@@ -7163,6 +7163,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           cause: "Only an incident fix worker can be retired.",
         });
       }
+      const { subagents } = yield* projectionStore
+        .getThreadRecords(command.threadId, ["subagents"])
+        .pipe(mapDispatchError(command));
       // Archiving detaches the provider session, which would end a live turn as failed.
       // Archiving a parent stops and archives its side chats alongside it.
       if (options?.cascadeSideChat !== true) {
@@ -7178,10 +7181,14 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           ((observed?.latestRunId ?? observed?.activeRunId ?? null) !==
             command.expectedLatestRunId ||
             runs.some((run) => !isOrchestrationV2TerminalRunStatus(run.status)) ||
-            // Archiving would stop the command or watch the worker waits on, such as its landing.
+            // Archiving would stop the command the worker waits on, such as its landing.
             (command.retireIncidentFix === true &&
               observed !== null &&
-              threadWorkMayContinue(observed)))
+              threadWorkMayContinue(
+                observed,
+                subagents,
+                DateTime.toEpochMillis(yield* DateTime.now),
+              )))
         ) {
           return yield* new OrchestratorDispatchError({
             commandId: command.commandId,
@@ -7203,10 +7210,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           });
         }
       }
-      const records = yield* projectionStore
-        .getThreadRecords(command.threadId, ["subagents"])
-        .pipe(mapDispatchError(command));
-      if (hasRunningDelegatedTasks(records.subagents)) {
+      if (hasRunningDelegatedTasks(subagents)) {
         return yield* new OrchestratorDispatchError({
           commandId: command.commandId,
           commandType: command.type,

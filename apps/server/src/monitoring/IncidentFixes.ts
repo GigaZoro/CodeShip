@@ -20,7 +20,10 @@ import {
   type OrchestrationV2ThreadShell,
 } from "@t3tools/contracts/orchestrationV2";
 import * as HostProcess from "@t3tools/shared/HostProcess";
-import { threadWorkMayContinue } from "@t3tools/shared/orchestrationV2PendingBackgroundWork";
+import {
+  isPullRequestWatchTask,
+  threadWorkMayContinue,
+} from "@t3tools/shared/orchestrationV2PendingBackgroundWork";
 import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
@@ -54,6 +57,7 @@ const DEFAULT_REMOTE = "origin";
 const MAX_HISTORY_PER_INCIDENT = 200;
 // Awaited background work can end, and a failed check can recover, without another run ending.
 const OUTCOME_SWEEP_INTERVAL = Duration.minutes(5);
+const MAX_OUTCOMES_PER_SWEEP = 200;
 
 const DEFINITIVE_OUTCOME_REFUSALS = new Set<IncidentFixError["reason"]>([
   "main-unchanged",
@@ -281,6 +285,12 @@ const attemptIds = (incidentId: number, ordinal: number) => {
 const isAwaitingPendingVerification = (
   attempt: Pick<Attempt, "pending_outcome" | "outcome_refusal">,
 ): boolean => attempt.pending_outcome !== null && attempt.outcome_refusal === null;
+
+/** The worker's fix is in a pull request it still watches, so it has not landed or failed yet. */
+const watchesItsLanding = (thread: OrchestrationV2ThreadShell): boolean =>
+  (thread.pendingBackgroundTasks ?? []).some(
+    (task) => task.awaited === true && isPullRequestWatchTask(task),
+  );
 
 const effectiveWorkerCompletedAt = (runs: ReadonlyArray<OrchestrationV2Run>): string | null => {
   let latestMs = Number.NEGATIVE_INFINITY;
@@ -726,16 +736,6 @@ const make = Effect.gen(function* () {
       if (marked.length === 0) {
         return yield* new IncidentFixError({ reason: "stale-callback" });
       }
-      yield* appendHistory({
-        incidentId,
-        attemptOrdinal: attempt.ordinal,
-        claimRevision: attempt.claim_revision,
-        eventType: "retire_started",
-        entryPoint: attempt.entry_point,
-        ownerEnvironmentId: attempt.owner_environment_id,
-        launchThreadId: attempt.launch_thread_id,
-        detail: `Retiring worker as ${outcome}.`,
-      });
       // The archive receipt distinguishes an interrupted successful retirement from a refused one.
       yield* threads
         .dispatch({
@@ -880,11 +880,15 @@ const make = Effect.gen(function* () {
     thread: OrchestrationV2ThreadShell,
     outcome: IncidentFixOutcome["outcome"],
   ) {
-    if (threadWorkMayContinue(thread)) return { kind: "running" as const };
-    const { runs } = yield* threads
-      .getThreadRecords(thread.id, ["runs"], { turnItemTypes: [] })
+    const { runs, subagents } = yield* threads
+      .getThreadRecords(thread.id, ["runs", "subagents"], { omitSettledSubagents: true })
       .pipe(Effect.mapError(unavailable));
-    if (runs.some((run) => !isOrchestrationV2TerminalRunStatus(run.status))) {
+    if (
+      runs.some((run) => !isOrchestrationV2TerminalRunStatus(run.status)) ||
+      threadWorkMayContinue(thread, subagents, yield* Clock.currentTimeMillis) ||
+      // Main can move without this fix, so a fix still in its pull request has not landed.
+      (outcome === "fixed" && watchesItsLanding(thread))
+    ) {
       return { kind: "running" as const };
     }
     const verified = yield* verifyOutcome(attempt, outcome, thread, runs).pipe(
@@ -951,11 +955,6 @@ const make = Effect.gen(function* () {
     return yield* gate(
       String(incidentId),
       Effect.gen(function* () {
-        const currentEnvironmentId = yield* environment.getEnvironmentId;
-        const latest = yield* latestAttempt(incidentId);
-        if (latest === undefined) {
-          return yield* new IncidentFixError({ reason: "unavailable" });
-        }
         const [named] = yield* sql`
           SELECT 1 FROM incident_fix_attempts
           WHERE incident_id = ${incidentId} AND launch_thread_id = ${threadId}
@@ -968,6 +967,9 @@ const make = Effect.gen(function* () {
         ) {
           return yield* new IncidentFixError({ reason: "outcome-access" });
         }
+        const latest = yield* latestAttempt(incidentId);
+        if (latest === undefined) return yield* unavailable();
+        const currentEnvironmentId = yield* environment.getEnvironmentId;
         if (latest.owner_environment_id !== currentEnvironmentId) {
           yield* appendHistory({
             incidentId,
@@ -1080,10 +1082,14 @@ const make = Effect.gen(function* () {
   });
 
   const applyOutstanding = Effect.gen(function* () {
+    const currentEnvironmentId = yield* environment.getEnvironmentId;
     const outstanding = yield* sql<{ readonly incident_id: number }>`
       SELECT incident_id FROM incident_fix_attempts
-      WHERE outcome = 'open' AND (retire_command_id IS NOT NULL OR
-        (pending_outcome IS NOT NULL AND outcome_refusal IS NULL))
+      WHERE outcome = 'open'
+        AND owner_environment_id = ${currentEnvironmentId}
+        AND (retire_command_id IS NOT NULL OR
+          (pending_outcome IS NOT NULL AND outcome_refusal IS NULL))
+      ORDER BY incident_id DESC LIMIT ${MAX_OUTCOMES_PER_SWEEP}
     `;
     yield* Effect.forEach(outstanding, ({ incident_id }) => applyPending(incident_id), {
       discard: true,
@@ -1367,14 +1373,16 @@ const make = Effect.gen(function* () {
                   });
                   return yield* use({ ...claimBase, thread, run: null });
                 }
-                const run =
-                  runId === null
-                    ? undefined
-                    : (yield* threads
-                        .getThreadRecords(ids.threadId, ["runs"], { runIds: [runId] })
-                        .pipe(Effect.mapError(unavailable))).runs[0];
+                const { runs, subagents } = yield* threads
+                  .getThreadRecords(ids.threadId, ["runs", "subagents"], {
+                    runIds: runId === null ? [] : [runId],
+                    omitSettledSubagents: true,
+                  })
+                  .pipe(Effect.mapError(unavailable));
+                const run = runs[0];
                 // A worker waiting on its landing ended its run, not its work.
-                const working = threadWorkMayContinue(thread);
+                const working =
+                  threadWorkMayContinue(thread, subagents, now) || watchesItsLanding(thread);
                 const recurred =
                   !working &&
                   run?.status === "completed" &&

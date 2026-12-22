@@ -63,6 +63,7 @@ const harness = (options: HarnessOptions = {}) => {
   const settled = new Set<ThreadId>();
   const limited = new Set<ThreadId>();
   const awaitingCommand = new Set<ThreadId>();
+  const watchingPullRequest = new Set<ThreadId>();
   let peerProbes = 0;
   const stamp = DateTime.makeUnsafe(createdAt);
 
@@ -106,8 +107,14 @@ const harness = (options: HarnessOptions = {}) => {
                         latestRunId: runId,
                         status: workers.get(threadId),
                         pendingRuntimeRequest: null,
-                        pendingBackgroundTasks: awaitingCommand.has(threadId)
-                          ? [{ taskId: "landing", kind: "command", awaited: true }]
+                        pendingBackgroundTasks: watchingPullRequest.has(threadId)
+                          ? [
+                              {
+                                taskId: "pull-request-watch:example.test/app#1",
+                                kind: "monitor",
+                                awaited: true,
+                              },
+                            ]
                           : [],
                         archivedAt: archived.has(threadId) ? stamp : null,
                         settledAt: settled.has(threadId) ? stamp : null,
@@ -134,6 +141,9 @@ const harness = (options: HarnessOptions = {}) => {
                   () =>
                     ({
                       runs: [{ id: runId, status: workers.get(threadId), completedAt: stamp }],
+                      subagents: awaitingCommand.has(threadId)
+                        ? [{ origin: "app_owned", status: "running", updatedAt: stamp }]
+                        : [],
                     }) as never,
                 ),
             }),
@@ -202,6 +212,7 @@ const harness = (options: HarnessOptions = {}) => {
     settled,
     limited,
     awaitingCommand,
+    watchingPullRequest,
     peerProbes: () => peerProbes,
     rejectAncestry: () => {
       ancestryResult = { exitCode: 1 };
@@ -1434,6 +1445,72 @@ it.layer(Sqlite.layerMemory)("IncidentFixes", (it) => {
       }),
   );
 
+  it.effect(
+    "a watched pull request holds a fix until it lands, but not a worker that gave up on it",
+    () =>
+      Effect.gen(function* () {
+        yield* TestClock.setTime(Date.parse(createdAt) + 10 * 60 * 1000);
+        const { rebuild, start, workers, archived, watchingPullRequest, advanceMain } = harness();
+        const claims = yield* rebuild;
+        const recurring = (incidentId: number) => ({
+          ...request,
+          incidentId,
+          reproduced: true,
+          lastSeenAt: "2026-12-11T00:05:00.000Z",
+        });
+        const report = (incidentId: number, worker: ThreadId, outcome: "fixed" | "failed") =>
+          claims.reportOutcome({ incidentId, threadId: worker, outcome }, worker);
+
+        const landing = yield* claims.withClaim(recurring(9778), projectId, start);
+        const gaveUp = yield* claims.withClaim(recurring(9779), projectId, start);
+        for (const worker of [landing, gaveUp]) {
+          workers.set(worker, "completed");
+          watchingPullRequest.add(worker);
+        }
+        // Main moves without this fix while its pull request is still open.
+        advanceMain();
+        expect(yield* claims.withClaim(recurring(9778), projectId, start)).toBe(landing);
+        expect(yield* report(9778, landing, "fixed")).toEqual({ pending: true });
+        expect(yield* report(9779, gaveUp, "failed")).toEqual({ pending: false });
+        expect([...archived]).toEqual([gaveUp]);
+
+        watchingPullRequest.delete(landing);
+        expect(yield* report(9778, landing, "fixed")).toEqual({ pending: false });
+        expect([...archived]).toEqual([gaveUp, landing]);
+      }),
+  );
+
+  it.effect("a retirement that keeps being refused fills one history entry, not the history", () =>
+    Effect.gen(function* () {
+      yield* TestClock.setTime(Date.parse(createdAt));
+      const { rebuild, start, workers, archived, refused, advanceMain } = harness();
+      const claims = yield* rebuild;
+      const input = { ...request, incidentId: 9780, reproduced: true };
+      const worker = yield* claims.withClaim(input, projectId, start);
+      workers.set(worker, "completed");
+      advanceMain();
+      refused.add(worker);
+      yield* claims
+        .reportOutcome({ incidentId: input.incidentId, threadId: worker, outcome: "fixed" }, worker)
+        .pipe(Effect.flip);
+      const outcomeWorker = yield* claims.runOutcomeWorker.pipe(
+        Effect.provideService(EventSink.EventSinkV2, quietEvents),
+        Effect.forkChild,
+      );
+      yield* TestClock.adjust("1 hour");
+      expect((yield* incidentState(input.incidentId)).history).toEqual([
+        "claimed",
+        "outcome_pending",
+        "retire_failed",
+      ]);
+
+      refused.delete(worker);
+      yield* TestClock.adjust("5 minutes");
+      expect(archived.has(worker)).toBe(true);
+      yield* Fiber.interrupt(outcomeWorker);
+    }),
+  );
+
   it.effect("a running outcome worker retries a check that failed and records the wait once", () =>
     Effect.gen(function* () {
       yield* TestClock.setTime(Date.parse(createdAt));
@@ -1532,6 +1609,11 @@ it.layer(Sqlite.layerMemory)("IncidentFixes", (it) => {
         expect(refused.reason).toBe("outcome-access");
       }
       expect((yield* incidentState(input.incidentId)).history).toEqual(before);
+      // The same answer for an incident without a claim, so a refusal tells nothing about one.
+      const unclaimed = yield* claims
+        .reportOutcome({ incidentId: 9799, threadId: unrelated, outcome: "failed" }, unrelated)
+        .pipe(Effect.flip);
+      expect(unclaimed.reason).toBe("outcome-access");
     }),
   );
 

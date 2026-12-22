@@ -300,6 +300,7 @@ const layerFor = (
               incidentWorker === undefined
                 ? []
                 : [{ id: firstRunId, status: incidentWorker.finished ? "completed" : "running" }],
+            subagents: [],
             messages:
               existing?.firstMessageId != null &&
               filter?.messageIds?.includes(existing.firstMessageId)
