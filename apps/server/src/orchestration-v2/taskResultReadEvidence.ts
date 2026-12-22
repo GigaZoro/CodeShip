@@ -72,6 +72,53 @@ const publicationSourceSql = `
   WHERE publication.context_transfer_id=(${publicationTransferIdSql})
 `;
 
+// call.response is a native delegate_task response; publisher and original are the runs that
+// published t's result and that delegate_task started. The response must name both.
+const delegateResponseNamesPublicationSql = `
+      json_type(call.response,'$.taskId') = 'text' AND json_extract(call.response,'$.taskId') = t.subagent_id
+      AND json_type(call.response,'$.childNodeId') = 'text' AND json_extract(call.response,'$.childNodeId') = t.subagent_id
+      AND json_type(call.response,'$.childThreadId') = 'text' AND json_extract(call.response,'$.childThreadId') = t.child_thread_id
+      AND json_type(call.response,'$.childRunId') = 'text'
+      AND json_extract(call.response,'$.status') = t.status AND json_extract(call.response,'$.workState') = 'result_available'
+      AND json_type(call.response,'$.summary') = 'text'
+      AND CAST(json_extract(call.response,'$.summary') AS BLOB) = CAST(json_extract(t.payload_json,'$.result') AS BLOB)
+      AND (${nativeResultCopiesAgreeSql})
+      AND (json_extract(call.response,'$.resultContextTransferId') = (${publicationTransferIdSql})
+        OR (
+          json_type(call.response,'$.latestTerminalRunId') = 'text'
+          AND json_extract(call.response,'$.latestTerminalRunId') = publisher.run_id
+          AND json_extract(call.response,'$.latestTerminalStatus') = t.status
+          AND (json_type(call.response,'$.latestTerminalSummary') = 'null'
+            OR (json_type(call.response,'$.latestTerminalSummary') = 'text'
+              AND CAST(json_extract(call.response,'$.latestTerminalSummary') AS BLOB) = CAST(json_extract(call.response,'$.summary') AS BLOB)))
+          AND (json_extract(call.response,'$.latestTerminalResultContextTransferId') = (${publicationTransferIdSql})
+            OR (json_extract(call.response,'$.resultContextTransferId') IS NULL
+              AND json_extract(call.response,'$.latestTerminalResultContextTransferId') IS NULL))
+          AND (json_extract(call.response,'$.resultContextTransferId') IS NULL OR EXISTS (
+            -- delegate_task's primary transfer can still refer to the original child.
+            SELECT 1 FROM orchestration_v2_projection_context_transfers initial
+            WHERE initial.context_transfer_id = json_extract(call.response,'$.resultContextTransferId')
+              AND initial.target_run_id = t.run_id AND initial.source_thread_id = t.child_thread_id
+              AND initial.target_thread_id = t.thread_id AND initial.type = 'subagent_result' AND initial.status = 'consumed'
+              AND json_extract(initial.payload_json,'$.sourcePoint.threadId') = t.child_thread_id
+              AND json_extract(initial.payload_json,'$.sourcePoint.runId') = original.run_id
+              AND json_extract(initial.payload_json,'$.createdAt') < t.completed_at
+              AND json_extract(initial.payload_json,'$.consumedAt') = json_extract(initial.payload_json,'$.createdAt')
+          ))
+        )
+        OR (
+          -- Equal summaries cannot identify a publisher when this response predates terminal run evidence.
+          json_extract(call.response,'$.resultContextTransferId') IS NULL
+          AND json_extract(call.response,'$.latestTerminalRunId') IS NULL
+          AND json_extract(call.response,'$.latestTerminalStatus') IS NULL
+          AND json_extract(call.response,'$.latestTerminalSummary') IS NULL
+          AND json_extract(call.response,'$.latestTerminalResultContextTransferId') IS NULL
+          AND NOT EXISTS (
+            SELECT 1 FROM (${possiblePublishingRunsSql}) sibling WHERE sibling.run_id != publisher.run_id
+          )
+        ))
+`;
+
 // t is the projected task. Older public acknowledgements recorded only a run ID. Their
 // event payload describes the server's task, not the bytes that its caller received.
 // A provider restart overwrites startedAt for the same run. Use its original request time
@@ -140,48 +187,7 @@ export const provenTaskResultReadsSql = `
     CROSS JOIN orchestration_v2_projection_runs publisher ON publisher.run_id=(${publicationSourceSql})
     CROSS JOIN orchestration_v2_projection_runs original ON original.run_id=json_extract(call.response,'$.childRunId')
       AND original.thread_id=t.child_thread_id AND original.run_id=(${originalDelegateRunIdSql})
-    WHERE json_type(call.response,'$.taskId') = 'text' AND json_extract(call.response,'$.taskId') = t.subagent_id
-      AND json_type(call.response,'$.childNodeId') = 'text' AND json_extract(call.response,'$.childNodeId') = t.subagent_id
-      AND json_type(call.response,'$.childThreadId') = 'text' AND json_extract(call.response,'$.childThreadId') = t.child_thread_id
-      AND json_type(call.response,'$.childRunId') = 'text'
-      AND json_extract(call.response,'$.status') = t.status AND json_extract(call.response,'$.workState') = 'result_available'
-      AND json_type(call.response,'$.summary') = 'text'
-      AND CAST(json_extract(call.response,'$.summary') AS BLOB) = CAST(json_extract(t.payload_json,'$.result') AS BLOB)
-      AND (${nativeResultCopiesAgreeSql})
-      AND (json_extract(call.response,'$.resultContextTransferId') = (${publicationTransferIdSql})
-        OR (
-          json_type(call.response,'$.latestTerminalRunId') = 'text'
-          AND json_extract(call.response,'$.latestTerminalRunId') = publisher.run_id
-          AND json_extract(call.response,'$.latestTerminalStatus') = t.status
-          AND (json_type(call.response,'$.latestTerminalSummary') = 'null'
-            OR (json_type(call.response,'$.latestTerminalSummary') = 'text'
-              AND CAST(json_extract(call.response,'$.latestTerminalSummary') AS BLOB) = CAST(json_extract(call.response,'$.summary') AS BLOB)))
-          AND (json_extract(call.response,'$.latestTerminalResultContextTransferId') = (${publicationTransferIdSql})
-            OR (json_extract(call.response,'$.resultContextTransferId') IS NULL
-              AND json_extract(call.response,'$.latestTerminalResultContextTransferId') IS NULL))
-          AND (json_extract(call.response,'$.resultContextTransferId') IS NULL OR EXISTS (
-            -- delegate_task's primary transfer can still refer to the original child.
-            SELECT 1 FROM orchestration_v2_projection_context_transfers initial
-            WHERE initial.context_transfer_id = json_extract(call.response,'$.resultContextTransferId')
-              AND initial.target_run_id = t.run_id AND initial.source_thread_id = t.child_thread_id
-              AND initial.target_thread_id = t.thread_id AND initial.type = 'subagent_result' AND initial.status = 'consumed'
-              AND json_extract(initial.payload_json,'$.sourcePoint.threadId') = t.child_thread_id
-              AND json_extract(initial.payload_json,'$.sourcePoint.runId') = original.run_id
-              AND json_extract(initial.payload_json,'$.createdAt') < t.completed_at
-              AND json_extract(initial.payload_json,'$.consumedAt') = json_extract(initial.payload_json,'$.createdAt')
-          ))
-        )
-        OR (
-          -- Equal summaries cannot identify a publisher when this response predates terminal run evidence.
-          json_extract(call.response,'$.resultContextTransferId') IS NULL
-          AND json_extract(call.response,'$.latestTerminalRunId') IS NULL
-          AND json_extract(call.response,'$.latestTerminalStatus') IS NULL
-          AND json_extract(call.response,'$.latestTerminalSummary') IS NULL
-          AND json_extract(call.response,'$.latestTerminalResultContextTransferId') IS NULL
-          AND NOT EXISTS (
-            SELECT 1 FROM (${possiblePublishingRunsSql}) sibling WHERE sibling.run_id != publisher.run_id
-          )
-        ))
+    WHERE ${delegateResponseNamesPublicationSql}
   ) evidence
   JOIN orchestration_v2_projection_runs observer ON observer.run_id = evidence.reader AND observer.thread_id = t.thread_id
   WHERE t.status IN ('completed','failed','cancelled','interrupted') AND json_type(t.payload_json,'$.result') = 'text'
@@ -214,36 +220,49 @@ export const recordedTaskReadsSql = `
     AND (observer.completed_at >= at OR observer.status IN ('preparing','starting','running','waiting'))
 `;
 
-// t is the projected task. The parent's own completed delegate_task or task_status reply is a
-// receipt only when it names this task with its terminal status and the whole result; a working,
-// failed or truncated reply proves nothing. The reply can precede the row settling, so the read
-// counts from the later of the two.
+// t is the projected task. A wait can return a settled_only result just before its row settles.
+// The spawning run's own completed delegate_task reply is a receipt only when it names the child
+// run that published this exact result; a working, failed or truncated reply proves nothing.
 export const waitResultReceiptsSql = `
-  SELECT reply.run_id AS reader, max(reply.returned_at, t.completed_at) AS at
-  FROM (
-    SELECT i.run_id, json_extract(i.payload_json,'$.completedAt') AS returned_at,
-      CASE WHEN json_type(i.payload_json,'$.output.structuredContent') = 'object'
-          THEN i.payload_json -> '$.output.structuredContent'
-        WHEN json_type(i.payload_json,'$.output.taskId') = 'text' THEN i.payload_json -> '$.output'
-      END AS response
-    FROM orchestration_v2_projection_turn_items i
-    WHERE i.thread_id = t.thread_id AND i.type = 'dynamic_tool' AND i.status = 'completed'
-      AND (json_extract(i.payload_json,'$.toolName') GLOB '*[._]delegate_task'
-        OR json_extract(i.payload_json,'$.toolName') GLOB '*[._]task_status')
-      AND coalesce(json_extract(i.payload_json,'$.outputOmitted'),0) = 0
-      AND json_extract(i.payload_json,'$.output.error') IS NULL
-      AND coalesce(json_extract(i.payload_json,'$.output.isError'),0) = 0
-      AND json_type(i.payload_json,'$.completedAt') = 'text'
-  ) reply
-  JOIN orchestration_v2_projection_runs observer ON observer.run_id = reply.run_id
+  WITH items AS MATERIALIZED (
+    SELECT i.payload_json AS item FROM orchestration_v2_projection_turn_items i
+    WHERE i.thread_id = t.thread_id AND i.run_id = t.run_id AND i.type = 'dynamic_tool'
+      AND i.status = 'completed' AND json_valid(i.payload_json)
+  ), calls AS MATERIALIZED (
+    SELECT json_extract(item,'$.completedAt') AS returned_at,
+      CASE WHEN json_type(item,'$.output.structuredContent') = 'object'
+        THEN item -> '$.output.structuredContent' ELSE item -> '$.output' END AS response,
+      json_type(item,'$.output.structuredContent') = 'object'
+        AND json_type(item,'$.output.content') IS NOT NULL AS has_copy,
+      CASE WHEN json_type(item,'$.output.content') = 'text'
+        AND json_valid(json_extract(item,'$.output.content'))
+        THEN json_extract(item,'$.output.content') END AS content_copy
+    FROM items
+    WHERE json_extract(item,'$.toolName') IN ('mcp__t3-code__delegate_task','t3-code-direct.delegate_task')
+      AND coalesce(json_extract(item,'$.outputOmitted'),0) = 0
+      AND json_extract(item,'$.output.error') IS NULL AND coalesce(json_extract(item,'$.output.isError'),0) = 0
+      AND json_type(item,'$.completedAt') = 'text'
+  )
+  SELECT observer.run_id AS reader, max(call.returned_at, t.completed_at) AS at,
+    publisher.run_id AS source_child_run_id
+  FROM calls call
+  CROSS JOIN orchestration_v2_projection_runs observer ON observer.run_id = t.run_id
     AND observer.thread_id = t.thread_id
+  CROSS JOIN orchestration_v2_projection_runs publisher ON publisher.run_id=(${publicationSourceSql})
+  CROSS JOIN orchestration_v2_projection_runs original ON original.run_id=json_extract(call.response,'$.childRunId')
+    AND original.thread_id=t.child_thread_id AND original.run_id=(${originalDelegateRunIdSql})
   WHERE t.status IN ('completed','failed','cancelled','interrupted') AND json_type(t.payload_json,'$.result') = 'text'
-    AND json_type(reply.response,'$.taskId') = 'text' AND json_extract(reply.response,'$.taskId') = t.subagent_id
-    AND json_extract(reply.response,'$.status') = t.status
-    AND json_extract(reply.response,'$.workState') = 'result_available'
-    AND json_type(reply.response,'$.summary') = 'text'
-    AND CAST(json_extract(reply.response,'$.summary') AS BLOB) = CAST(json_extract(t.payload_json,'$.result') AS BLOB)
-    AND observer.status != 'rolled_back'
-    AND observer.requested_at <= max(reply.returned_at, t.completed_at)
-    AND observer.completed_at >= max(reply.returned_at, t.completed_at)
+    AND t.child_thread_id IS NOT NULL AND (${delegateResponseNamesPublicationSql})
+    AND observer.status = 'completed' AND observer.requested_at <= call.returned_at
+    AND observer.completed_at >= max(call.returned_at, t.completed_at)
+`;
+
+// t is the task and spawner its run: a settled_only result left undecided after its spawning run
+// ended, which no delivery path decides on its own.
+export const undecidedWaitResultSql = `
+  t.origin = 'app_owned' AND t.status IN ('completed', 'failed', 'cancelled', 'interrupted')
+    AND t.completion_delivery_state IS NULL
+    AND spawner.status IN ('completed', 'interrupted', 'failed', 'cancelled', 'rolled_back')
+    AND coalesce(CASE WHEN json_valid(t.payload_json)
+      THEN json_extract(t.payload_json, '$.completionWake') END, 'settled_only') = 'settled_only'
 `;

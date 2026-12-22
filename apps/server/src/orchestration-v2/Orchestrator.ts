@@ -23879,73 +23879,103 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
   // without one the result is delivered by an upgraded wake, at most `wakeBudget` parent runs.
   const settleUndecidedWaitResults = Effect.fn("Orchestrator.settleUndecidedWaitResults")(
     function* (threadId: ThreadId, wakeBudget: Ref.Ref<number>) {
-      const wakeTaskIds = yield* threadDispatch.withLock(
+      const { now, acknowledged, unreadRuns } = yield* threadDispatch.withLock(
         threadId,
         Effect.gen(function* () {
+          const now = yield* DateTime.now;
           const undecided = yield* projectionStore.getUndecidedWaitResults(threadId);
-          if (undecided.length === 0) return [];
+          if (undecided.length === 0) return { now, acknowledged: 0, unreadRuns: [] };
           const { subagents } = yield* projectionStore.getThreadRecords(threadId, ["subagents"], {
             subagentIds: undecided.map((row) => row.taskId),
           });
-          const now = yield* DateTime.now;
-          const acknowledged = undecided.flatMap(({ taskId, receipt }) => {
+          const acknowledged: Array<Omit<OrchestrationV2DomainEvent, "id">> = [];
+          const unreadRuns = new Map<RunId | null, Array<NodeId>>();
+          for (const { taskId, receipt } of undecided) {
             const task = subagents.find((candidate) => candidate.id === taskId);
-            const fingerprint = task === undefined ? null : terminalTaskResultFingerprint(task);
-            if (receipt === null || task === undefined || fingerprint === null) return [];
-            return [
-              {
-                type: "subagent.updated" as const,
-                threadId,
-                ...(task.runId === null ? {} : { runId: task.runId }),
-                nodeId: task.id,
-                driver: task.driver,
-                providerInstanceId: task.providerInstanceId,
-                occurredAt: now,
-                payload: {
-                  ...task,
-                  terminalResultObservation: task.terminalResultObservation ?? {
-                    runId: receipt.runId,
-                    at: receipt.at,
-                    resultFingerprint: fingerprint,
-                  },
-                  completionDelivery: {
-                    state: "acknowledged" as const,
-                    observedByRunId: receipt.runId,
-                    observedAt: DateTime.formatIso(receipt.at),
-                    resultFingerprint: fingerprint,
-                  },
-                  updatedAt: now,
+            if (task === undefined) continue;
+            const fingerprint = terminalTaskResultFingerprint(task);
+            if (receipt === null || fingerprint === null) {
+              unreadRuns.set(task.runId, [...(unreadRuns.get(task.runId) ?? []), task.id]);
+              continue;
+            }
+            const first = task.terminalResultObservation;
+            acknowledged.push({
+              type: "subagent.updated",
+              threadId,
+              ...(task.runId === null ? {} : { runId: task.runId }),
+              nodeId: task.id,
+              driver: task.driver,
+              providerInstanceId: task.providerInstanceId,
+              occurredAt: now,
+              payload: {
+                ...task,
+                terminalResultObservation:
+                  first?.resultFingerprint === fingerprint &&
+                  (first.sourceChildRunId === undefined || first.proofVersion === 2)
+                    ? first
+                    : {
+                        runId: receipt.runId,
+                        at: receipt.at,
+                        resultFingerprint: fingerprint,
+                        sourceChildRunId: receipt.sourceChildRunId,
+                        proofVersion: 2,
+                      },
+                completionDelivery: {
+                  state: "acknowledged",
+                  observedByRunId: receipt.runId,
+                  observedAt: DateTime.formatIso(receipt.at),
+                  resultFingerprint: fingerprint,
                 },
+                updatedAt: now,
               },
-            ];
-          });
+            });
+          }
           if (acknowledged.length > 0) yield* writeSystemEvents(acknowledged);
-          // Tasks of one spawning run join one wake, so the budget counts parent runs.
-          const unread = subagents.filter(
-            (task) => !acknowledged.some((event) => event.nodeId === task.id),
-          );
-          const runIds = Array.from(new Set(unread.map((task) => task.runId)));
-          const budget = yield* Ref.get(wakeBudget);
-          const wokenRunIds = new Set(runIds.slice(0, Math.max(0, budget)));
-          yield* Ref.set(wakeBudget, budget - wokenRunIds.size);
-          yield* Effect.logInfo("orchestration-v2.undecided-wait-results-settled", {
-            threadId,
+          return {
+            now,
             acknowledged: acknowledged.length,
-            woken: wokenRunIds.size,
-            deferred: runIds.length - wokenRunIds.size,
-          });
-          return unread.filter((task) => wokenRunIds.has(task.runId)).map((task) => task.id);
+            unreadRuns: Array.from(unreadRuns.values()),
+          };
         }),
       );
-      for (const taskId of wakeTaskIds) {
-        yield* dispatchWithReceipt({
-          type: "delegated_task.wake-policy",
-          commandId: CommandId.make(`command:system:undecided-wait-result-wake:${taskId}`),
-          parentThreadId: threadId,
-          taskId,
-          completionWake: "always",
-        });
+      // Tasks of one spawning run join one wake, so the budget counts parent runs that woke. A
+      // command id per pass keeps a rejected attempt from refusing every later one.
+      let woken = 0;
+      for (const taskIds of unreadRuns) {
+        if ((yield* Ref.get(wakeBudget)) <= 0) break;
+        let delivered = false;
+        for (const taskId of taskIds) {
+          const dispatched = yield* dispatchWithReceipt({
+            type: "delegated_task.wake-policy",
+            commandId: CommandId.make(
+              `command:system:undecided-wait-result-wake:${taskId}:${DateTime.toEpochMillis(now)}`,
+            ),
+            parentThreadId: threadId,
+            taskId,
+            completionWake: "always",
+          }).pipe(
+            Effect.as(true),
+            Effect.catchCause((cause) =>
+              Effect.logWarning("Failed to deliver an undecided task result", {
+                threadId,
+                taskId,
+                cause,
+              }).pipe(Effect.as(false)),
+            ),
+          );
+          delivered ||= dispatched;
+        }
+        if (delivered) {
+          woken += 1;
+          yield* Ref.update(wakeBudget, (budget) => budget - 1);
+        }
       }
+      yield* Effect.logInfo("orchestration-v2.undecided-wait-results-settled", {
+        threadId,
+        acknowledged,
+        woken,
+        deferred: unreadRuns.length - woken,
+      });
     },
   );
 
