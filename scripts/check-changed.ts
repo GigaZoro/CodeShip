@@ -1264,6 +1264,16 @@ const PHONE_CLIENT_WIRE_PATH =
   /^(packages\/(contracts|client-runtime)\/(src|fixtures)\/|apps\/server\/src\/(ws|orchestration-v2\/Orchestrator)\.ts$)/;
 // Directories `scripts/i18n-catalog.ts` reads messages from.
 const TRANSLATED_SOURCE = /^(apps\/(web|mobile|desktop)|packages\/(client-runtime|shared))\/src\//;
+export const shouldCheckTranslations = (files: ReadonlyArray<string>): boolean =>
+  files.some((file) => CODE.test(file) && TRANSLATED_SOURCE.test(file));
+export const translationsStepArgs = (base: string): Array<string> => [
+  "exec",
+  "node",
+  "scripts/i18n-catalog.ts",
+  "check",
+  "--check-scenario-labels",
+  base,
+];
 // The render scenarios mount most of the web client, so any of its source or the harness can move a budget.
 const RENDER_BUDGET_SECONDS = 600;
 const RENDER_BUDGET_INPUT =
@@ -3162,8 +3172,8 @@ const checkChangedRun = Effect.fn("checkChanged.run")(function* (
     ...(present.includes("docs/operations/development.md")
       ? [command("doc lines", ["exec", "node", ".github/scripts/doc-lines.cjs"])]
       : []),
-    ...(code.some((file) => TRANSLATED_SOURCE.test(file))
-      ? [command("translations", ["run", "i18n:check"])]
+    ...(shouldCheckTranslations(files)
+      ? [command("translations", translationsStepArgs(base))]
       : []),
     ...(runKnip
       ? knipPasses.map((args, index) => command(`knip ${index + 1}/${knipPasses.length}`, args))

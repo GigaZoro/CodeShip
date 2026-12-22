@@ -62,6 +62,7 @@ import {
   nodeTestSteps,
   runTestGroups,
   selectTestTempBase,
+  shouldCheckTranslations,
   SLOW_TEST_MARKER,
   spawnVp,
   spawnVpIsolated,
@@ -69,6 +70,7 @@ import {
   suiteSteps,
   tempDirEnv,
   testStepTimeoutSeconds,
+  translationsStepArgs,
   type Step,
   invalidUncachedTests,
   parseTreeEntries,
@@ -6892,4 +6894,49 @@ it("refuses to run when an uncached test entry is missing, replaced by a directo
   expect(ignored.status, ignored.stdout + ignored.stderr).toBe(1);
   expect(ignored.stdout + ignored.stderr).toContain(missingEntry);
   expect(project.calls()).toEqual([]);
+});
+
+it("wires translations check with --check-scenario-labels for UI edits and deletion-only UI changes", () => {
+  expect(shouldCheckTranslations(["apps/web/src/components/RemovedView.tsx"])).toBe(true);
+  expect(shouldCheckTranslations(["packages/shared/src/removedLabels.ts"])).toBe(true);
+  expect(shouldCheckTranslations(["packages/client-runtime/src/i18n/locales/uk.ts"])).toBe(true);
+  expect(shouldCheckTranslations(["scripts/scenarios/nested/sub.e2e.ts"])).toBe(false);
+  expect(shouldCheckTranslations(["apps/server/src/index.ts"])).toBe(false);
+  expect(translationsStepArgs("origin/main")).toEqual([
+    "exec",
+    "node",
+    "scripts/i18n-catalog.ts",
+    "check",
+    "--check-scenario-labels",
+    "origin/main",
+  ]);
+
+  using project = launcherFixture();
+  const base = String(project.git("rev-parse", "HEAD")).trim();
+  project.write("packages/shared/src/uiCopy.ts", 'export const label = "Edit";\n');
+  project.git("add", "packages/shared/src/uiCopy.ts");
+  project.git("commit", "-m", "add shared ui copy");
+  const baseWithUi = String(project.git("rev-parse", "HEAD")).trim();
+  project.git("update-ref", "refs/remotes/origin/main", baseWithUi);
+  NodeFS.rmSync(NodePath.join(project.root, "packages/shared/src/uiCopy.ts"));
+
+  const failed = project.run("exec node scripts/i18n-catalog.ts");
+  expect(failed.status, failed.stdout + failed.stderr).toBe(1);
+  expect(failed.stdout).toContain("FAIL  translations");
+  const translationsCall = project
+    .calls()
+    .find(({ args }) => args[2] === "scripts/i18n-catalog.ts");
+  expect(translationsCall?.args, failed.stdout + failed.stderr).toEqual([
+    "exec",
+    "node",
+    "scripts/i18n-catalog.ts",
+    "check",
+    "--check-scenario-labels",
+    baseWithUi,
+  ]);
+  expect(baseWithUi).not.toBe(base);
+
+  const passed = project.run();
+  expect(passed.status, passed.stdout + passed.stderr).toBe(0);
+  expect(passed.stdout).toContain("pass  translations");
 });

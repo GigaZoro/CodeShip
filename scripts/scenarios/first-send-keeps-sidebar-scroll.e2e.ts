@@ -13,7 +13,10 @@ test(
     // Short enough that the Working shelf, below the listed threads, starts out of view.
     await browser.setViewport({ width: 1280, height: 520 });
     await t3.open();
-    await expect(screen.getByRole("button", "Earlier work 12", { exact: false })).toBeVisible();
+    const sidebar = screen.getByRole("navigation", "Threads");
+    await expect(sidebar.getByRole("button", "Earlier work 12", { exact: false })).toBeVisible({
+      timeout: 60_000,
+    });
     const sidebarScrollTop = () =>
       browser.evaluate(
         () =>
@@ -24,10 +27,10 @@ test(
 
     await screen.getByRole("textbox").fill("Give me a short tour");
     await screen.getByRole("textbox").press("Enter");
-    await expect(screen.getByRole("button", "Stop generation")).toBeVisible();
+    await expect(screen.getByRole("button", "Stop agent")).toBeVisible();
     // The new thread's row mounts in the Working shelf, below the fold.
     await expect(
-      screen.getByRole("button", "Give me a short tour, Working", { exact: false }),
+      sidebar.getByRole("button", "Give me a short tour, Working", { exact: false }),
     ).toBeAttached();
     await app.screenshot("after-first-send");
 

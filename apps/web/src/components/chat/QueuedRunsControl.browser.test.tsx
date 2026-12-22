@@ -18,7 +18,7 @@ import * as Option from "effect/Option";
 import { AsyncResult, type Atom, AtomRegistry } from "effect/reactivity";
 import { Profiler, useState, type ComponentProps } from "react";
 import { expect, it, vi } from "vite-plus/test";
-import { page } from "vite-plus/test/browser";
+import { page, userEvent } from "vite-plus/test/browser";
 
 const state = vi.hoisted(() => ({
   threadState: null as unknown as Atom.Writable<AsyncResult.AsyncResult<EnvironmentThreadState>>,
@@ -109,6 +109,7 @@ import { EMPTY_ENVIRONMENT_THREAD_STATE } from "@t3tools/client-runtime/state/th
 
 import { act, render as renderUi } from "../../../test/render";
 import { makeStreamingTimelineFixture, makeThreadProjectionFixture } from "../../test-fixtures";
+import { SharedTooltipProvider } from "../ui/shared-tooltip";
 import { ToastProvider } from "../ui/toast";
 import { QueuedRunsControl } from "./QueuedRunsControl";
 import { ExpandedImageDialog } from "./ExpandedImageDialog";
@@ -568,4 +569,30 @@ it("hides Send now and ignores steerNext for a non-steerable agent row while a t
   // Only the eligible owner row offers Send now; the non-steerable agent head ignores steerNext.
   expect(page.getByRole("button", { name: "Send now" }).elements()).toHaveLength(1);
   expect(controlRef.current?.steerNext(false)).toBe(false);
+});
+
+it("shows the queue-front tooltip when hovering Send now on a queued slash command", async () => {
+  setup();
+  state.workflow = {
+    activeRun: { id: "run:active" },
+    canSendNow: false,
+    canPromoteToSteer: true,
+    queuedRuns: [
+      {
+        run: { id: "run:queued", userMessageId: "message:queued" },
+        text: "/compact",
+        attachments: [],
+      },
+    ],
+  };
+  await using _screen = await renderUi(
+    <SharedTooltipProvider>
+      <QueuedRunsControl {...baseProps} />
+    </SharedTooltipProvider>,
+  );
+
+  await userEvent.hover(page.getByRole("button", { name: "Send now" }));
+  await expect
+    .element(page.getByText("Move this command to the front of the queue", { exact: false }))
+    .toBeVisible();
 });
