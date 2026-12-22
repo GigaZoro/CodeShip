@@ -6,11 +6,13 @@ import * as NodePath from "node:path";
 
 import { isLinuxHost, isWindowsHost } from "@t3tools/shared/testing/hostPlatform";
 import { describe, expect, it, vi } from "vite-plus/test";
+import { localVitePlusCommand } from "./check-changed-command.ts";
 
 const HOOK = NodePath.resolve(import.meta.dirname, "../.vite-hooks/pre-commit");
-const INSTALLED_VP = NodePath.resolve(import.meta.dirname, "../node_modules/.bin/vp");
 const STAGED = "vp staged --no-stash";
-const RUN_INSTALLED_VP = `#!/bin/sh\nexec "${INSTALLED_VP.replaceAll("\\", "/")}" "$@"\n`;
+const shQuote = (value: string) => `'${value.replaceAll("\\", "/").replaceAll("'", "'\\''")}'`;
+const [LOCAL_VP_COMMAND, LOCAL_VP_ARGS] = localVitePlusCommand([]);
+const RUN_INSTALLED_VP = `#!/bin/sh\nexec ${[LOCAL_VP_COMMAND, ...LOCAL_VP_ARGS].map(shQuote).join(" ")} "$@"\n`;
 const BUDGET_TEST = "apps/server/src/provider/AgentContextBudget.test.ts";
 const RUN_BUDGET_TEST = `vp test run ${BUDGET_TEST}`;
 const TOOL = "apps/server/src/mcp/toolkits/example.ts";
@@ -170,16 +172,39 @@ function interceptGit(dir: string, step: GitInterception): string {
   return interceptions;
 }
 
+const prependPath = (env: NodeJS.ProcessEnv, entry: string): NodeJS.ProcessEnv => {
+  const pathKeys = Object.keys(env).filter((key) => /^path$/i.test(key));
+  const key = pathKeys[0] ?? "PATH";
+  const current = pathKeys.map((name) => env[name]).find(Boolean) ?? "";
+  const next: NodeJS.ProcessEnv = { ...env };
+  for (const name of pathKeys) delete next[name];
+  next[key] = current ? `${entry}${NodePath.delimiter}${current}` : entry;
+  return next;
+};
+
+const installedVpStagedInvocation = (
+  dir: string,
+  env: NodeJS.ProcessEnv,
+  args: ReadonlyArray<string>,
+) => {
+  const [command, commandArgs] = localVitePlusCommand(["staged", ...args]);
+  return {
+    command,
+    args: commandArgs,
+    env: prependPath(env, NodePath.join(dir, "node_modules/.bin")),
+  };
+};
+
 /** Runs the installed `vp staged` with `args` in `dir`, where it finds `interceptGit`'s script as `git`. */
 const runInstalledVpStaged = (
   dir: string,
   env: NodeJS.ProcessEnv,
   args: ReadonlyArray<string>,
 ): NodeChildProcess.SpawnSyncReturns<string> => {
-  const bin = NodePath.join(dir, "node_modules/.bin");
-  return NodeChildProcess.spawnSync(INSTALLED_VP, ["staged", ...args], {
+  const invocation = installedVpStagedInvocation(dir, env, args);
+  return NodeChildProcess.spawnSync(invocation.command, invocation.args, {
     cwd: dir,
-    env: { ...env, PATH: `${bin}${NodePath.delimiter}${env.PATH ?? ""}` },
+    env: invocation.env,
     encoding: "utf8",
   });
 };
@@ -793,6 +818,33 @@ describe("pre-commit hook", () => {
         expect(NodeFS.readFileSync(NodePath.join(dir, input.kept), "utf8")).toBe("keep\n");
         expect(`${commit.stdout}${commit.stderr}`).toContain(`"${input.kept.split("/")[0]}"`);
       },
+    );
+  });
+
+  it("invokes installed vp staged through localVitePlusCommand and preserves Windows Path casing", () => {
+    const [expectedCommand, expectedArgs] = localVitePlusCommand([
+      "staged",
+      "--no-stash",
+      "--hide-unstaged",
+    ]);
+    const invocation = installedVpStagedInvocation("/repo", { Path: "/usr/bin" }, [
+      "--no-stash",
+      "--hide-unstaged",
+    ]);
+
+    expect(invocation.command).toBe(expectedCommand);
+    expect(invocation.args).toEqual(expectedArgs);
+    expect(invocation.env.Path).toBe(
+      `${NodePath.join("/repo", "node_modules/.bin")}${NodePath.delimiter}/usr/bin`,
+    );
+    expect("PATH" in invocation.env).toBe(false);
+
+    const posix = installedVpStagedInvocation("/repo", { PATH: "/usr/bin" }, ["--no-stash"]);
+    expect(posix.env.PATH).toBe(
+      `${NodePath.join("/repo", "node_modules/.bin")}${NodePath.delimiter}/usr/bin`,
+    );
+    expect(installedVpStagedInvocation("/repo", {}, ["--no-stash"]).env.PATH).toBe(
+      NodePath.join("/repo", "node_modules/.bin"),
     );
   });
 
