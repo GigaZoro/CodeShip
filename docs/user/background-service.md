@@ -236,6 +236,9 @@ the session's scope as before: the server log says why, and a command whose own
 scope fails to start says so in its output.
 An agent that goes over its cap stops with a "memory cap exceeded" error naming
 the cap; a command reports the same in its result.
+A Claude session that goes over its cap after one of its commands ran out of
+memory in the same turn, or on Linux before 5.17, reports only that it ran out
+of memory: the kernel cannot say then whose kill was at the cap.
 
 If you manage that slice's memory budget yourself, set
 `T3CODE_AGENT_SLICE_MEMORY_POLICY=host-managed` in the server's environment (or

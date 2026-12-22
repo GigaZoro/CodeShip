@@ -8,11 +8,13 @@ import { AgentScope, agentScopeCommand, memoryKillFailure } from "@t3tools/share
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import { isWindowsHost } from "@t3tools/shared/testing/hostPlatform";
 import { symlinksSupported } from "@t3tools/shared/testing/symlinks";
+import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Logger from "effect/Logger";
+import * as PlatformError from "effect/PlatformError";
 import * as Queue from "effect/Queue";
 import { ChildProcess, ChildProcessSpawner } from "effect/process";
 import * as TestClock from "effect/testing/TestClock";
@@ -66,6 +68,8 @@ interface FakeUnit {
   result: string;
   controlGroup?: string;
   memoryPeak?: number;
+  /** Runs as systemd is asked about the unit, before it answers. */
+  beforeShow?: () => Effect.Effect<void>;
 }
 
 const withFakeSystemd = <A, E>(
@@ -96,6 +100,7 @@ const withFakeSystemd = <A, E>(
     noScopes = false,
     noBusctl = false,
     literalArgs = true,
+    busyManager = false,
     shells = ["bash", "zsh"],
   }: {
     readonly oomPolicy?: boolean;
@@ -111,6 +116,8 @@ const withFakeSystemd = <A, E>(
     readonly noBusctl?: boolean;
     /** systemd-run takes --expand-environment, which systemd 254 added. */
     readonly literalArgs?: boolean;
+    /** The manager turns away the second scope it is asked for, as a busy one can. */
+    readonly busyManager?: boolean;
     readonly shells?: ReadonlyArray<string>;
   } = {},
 ) =>
@@ -125,6 +132,7 @@ const withFakeSystemd = <A, E>(
     const calls: Array<ReadonlyArray<string>> = [];
     const stopped = yield* Queue.unbounded<string>();
     let scopesBroken = false;
+    let scopesStarted = 0;
     const failingVerbs = new Set<string>();
     const output = (stdout: string, code = 0): ProcessRunner.ProcessRunOutput => ({
       stdout,
@@ -138,41 +146,56 @@ const withFakeSystemd = <A, E>(
     });
     const runner = ProcessRunner.ProcessRunner.of({
       run: ({ command, args }) =>
-        Effect.sync((): ProcessRunner.ProcessRunOutput => {
-          calls.push(args);
-          if (scopesBroken && NodePath.basename(command) === "systemd-run") {
-            return {
-              ...output(""),
-              stderr:
-                "Failed to start transient scope unit: Unit run-p402236-i4601228.scope not found.",
-              code: ChildProcessSpawner.ExitCode(1),
-            };
-          }
-          if (!oomPolicy && args.some((arg) => arg.startsWith("--property=OOMPolicy="))) {
-            return output("", 1);
-          }
-          if (!literalArgs && args.includes("--expand-environment=no")) return output("", 1);
-          const [, verb, unit = ""] = args;
-          if (failingVerbs.has(verb!)) return output("", 1);
-          if (showFails && verb === "show") return output("", 1);
-          if (stopFails && verb === "stop") {
-            return {
-              ...output(""),
-              stderr: `Failed to stop ${args.at(-1)}: Unit not loaded.`,
-              code: ChildProcessSpawner.ExitCode(5),
-            };
-          }
-          if (verb === "reset-failed") units.delete(unit);
-          if (verb !== "show") return output("");
-          const state = units.get(unit);
-          return output(
-            state === undefined
-              ? "LoadState=not-found\nActiveState=inactive\nResult=success\n"
-              : `LoadState=loaded\nActiveState=${state.activeState}\nResult=${state.result}\n` +
-                  `ControlGroup=${state.controlGroup ?? ""}\n` +
-                  `MemoryPeak=${state.memoryPeak ?? "[not set]"}\n`,
-          );
-        }).pipe(
+        Effect.suspend(
+          () =>
+            (args[1] === "show" ? units.get(args[2] ?? "")?.beforeShow?.() : undefined) ??
+            Effect.void,
+        ).pipe(
+          Effect.andThen(
+            Effect.sync((): ProcessRunner.ProcessRunOutput => {
+              calls.push(args);
+              if (
+                busyManager &&
+                NodePath.basename(command) === "systemd-run" &&
+                args.includes("--scope") &&
+                ++scopesStarted === 2
+              ) {
+                return output("", 1);
+              }
+              if (scopesBroken && NodePath.basename(command) === "systemd-run") {
+                return {
+                  ...output(""),
+                  stderr:
+                    "Failed to start transient scope unit: Unit run-p402236-i4601228.scope not found.",
+                  code: ChildProcessSpawner.ExitCode(1),
+                };
+              }
+              if (!oomPolicy && args.some((arg) => arg.startsWith("--property=OOMPolicy="))) {
+                return output("", 1);
+              }
+              if (!literalArgs && args.includes("--expand-environment=no")) return output("", 1);
+              const [, verb, unit = ""] = args;
+              if (failingVerbs.has(verb!)) return output("", 1);
+              if (showFails && verb === "show") return output("", 1);
+              if (stopFails && verb === "stop") {
+                return {
+                  ...output(""),
+                  stderr: `Failed to stop ${args.at(-1)}: Unit not loaded.`,
+                  code: ChildProcessSpawner.ExitCode(5),
+                };
+              }
+              if (verb === "reset-failed") units.delete(unit);
+              if (verb !== "show") return output("");
+              const state = units.get(unit);
+              return output(
+                state === undefined
+                  ? "LoadState=not-found\nActiveState=inactive\nResult=success\n"
+                  : `LoadState=loaded\nActiveState=${state.activeState}\nResult=${state.result}\n` +
+                      `ControlGroup=${state.controlGroup ?? ""}\n` +
+                      `MemoryPeak=${state.memoryPeak ?? "[not set]"}\n`,
+              );
+            }),
+          ),
           Effect.tap(() => (args[1] === "stop" ? Queue.offer(stopped, args.at(-1)!) : Effect.void)),
         ),
     });
@@ -214,7 +237,21 @@ const withFakeSystemd = <A, E>(
       Effect.provideService(FileSystem.FileSystem, {
         ...fileSystem,
         exists: (path) => (path === "/bin/sh" ? Effect.succeed(!noBinSh) : fileSystem.exists(path)),
-        readFileString: (path, encoding) => fileSystem.readFileString(toFakeCgroup(path), encoding),
+        // Synchronous, so a fiber the test clock wakes reaches its next sleep before the clock returns.
+        readFileString: (path, encoding) =>
+          path.replaceAll("\\", "/").startsWith("/sys/fs/cgroup")
+            ? Effect.try({
+                try: () => NodeFS.readFileSync(toFakeCgroup(path), "utf8"),
+                catch: (cause) =>
+                  PlatformError.systemError({
+                    _tag: "NotFound",
+                    module: "FileSystem",
+                    method: "readFileString",
+                    pathOrDescriptor: path,
+                    cause,
+                  }),
+              })
+            : fileSystem.readFileString(path, encoding),
         writeFileString: (path, data, options) =>
           fileSystem.writeFileString(toFakeCgroup(path), data, options),
       }),
@@ -269,8 +306,8 @@ const exitedAgent = (
     readonly populated: boolean;
     readonly oomKills: number | undefined;
     readonly capOoms?: number;
-    /** Scopes in this cgroup's tree that a kernel OOM killed as one unit. */
-    readonly groupKills?: number;
+    /** Scopes in this cgroup's tree that a kernel OOM killed as one unit; before Linux 5.17, uncounted. */
+    readonly groupKills?: number | "uncounted";
   },
 ) => {
   const controlGroup = `/${unit}`;
@@ -284,7 +321,8 @@ const exitedAgent = (
   if (oomKills !== undefined) {
     NodeFS.writeFileSync(
       NodePath.join(cgroupRoot, controlGroup, "memory.events"),
-      `low 0\nhigh 0\nmax 7\noom ${oomKills}\noom_kill ${oomKills}\noom_group_kill ${groupKills}\n`,
+      `low 0\nhigh 0\nmax 7\noom ${oomKills}\noom_kill ${oomKills}\n` +
+        (groupKills === "uncounted" ? "" : `oom_group_kill ${groupKills}\n`),
     );
     NodeFS.writeFileSync(
       NodePath.join(cgroupRoot, controlGroup, "memory.events.local"),
@@ -1200,6 +1238,23 @@ describe("AgentScope command scopes", () => {
       ),
   );
 
+  it.effect("keeps arguments literal after a busy manager turned a scope away", () =>
+    withFakeSystemd(
+      ({ scope }) =>
+        Effect.gen(function* () {
+          yield* launchClaude(scope, "a");
+
+          const launch = yield* launchClaude(scope, "b");
+
+          expect(launch.args).toContain("--expand-environment=no");
+          expect(NodeFS.readFileSync(launch.commandShell!.path, "utf8")).toContain(
+            "--expand-environment=no",
+          );
+        }),
+      { busyManager: true },
+    ),
+  );
+
   it.effect.skipIf(isWindowsHost)("lets only its owner run or change the command shell", () =>
     withFakeSystemd(({ scope }) =>
       Effect.gen(function* () {
@@ -1320,6 +1375,19 @@ describe("AgentScope command scopes", () => {
     ),
   );
 
+  it.effect("stops a session's commands even when systemd cannot show the agent", () =>
+    withFakeSystemd(({ scope, calls, failingVerbs }) =>
+      Effect.gen(function* () {
+        const launch = yield* launchClaude(scope, "a");
+        failingVerbs.add("show");
+
+        yield* scope.stop(unitOf(launch));
+
+        expect(stopsOf(calls)).toEqual([["--user", "stop", "--no-block", sliceOf(launch)]]);
+      }),
+    ),
+  );
+
   it.effect("stops the commands an agent killed between turns left, keeping its diagnosis", () =>
     withFakeSystemd(({ scope, units, calls, cgroupRoot }) =>
       Effect.gen(function* () {
@@ -1372,16 +1440,18 @@ describe("AgentScope command scopes", () => {
     ),
   );
 
-  it.effect("keeps a session's slice for the next stop when stopping it fails", () =>
-    withFakeSystemd(({ scope, units, calls, failingVerbs }) =>
+  it.effect("retries stopping a session's commands after a transient failure", () =>
+    withFakeSystemd(({ scope, units, calls, failingVerbs, stopped }) =>
       Effect.gen(function* () {
         const launch = yield* launchClaude(scope, "a");
         units.set(unitOf(launch), { activeState: "inactive", result: "success" });
         failingVerbs.add("stop");
-        yield* scope.stop(unitOf(launch));
+        const stopping = yield* scope.stop(unitOf(launch)).pipe(Effect.forkChild);
+        expect(yield* Queue.take(stopped)).toBe(sliceOf(launch));
         failingVerbs.delete("stop");
 
-        yield* scope.stop(unitOf(launch));
+        yield* TestClock.adjust("1 second");
+        yield* Fiber.join(stopping);
 
         expect(stopsOf(calls)).toEqual([
           ["--user", "stop", "--no-block", sliceOf(launch)],
@@ -1390,6 +1460,27 @@ describe("AgentScope command scopes", () => {
       }),
     ),
   );
+
+  it.effect("keeps a session's slice for the next stop when stopping it keeps failing", () => {
+    const { warnings, logger } = collectWarnings();
+    return withFakeSystemd(({ scope, units, calls, failingVerbs, stopped }) =>
+      Effect.gen(function* () {
+        const launch = yield* launchClaude(scope, "a");
+        units.set(unitOf(launch), { activeState: "inactive", result: "success" });
+        failingVerbs.add("stop");
+        const stopping = yield* scope.stop(unitOf(launch)).pipe(Effect.forkChild);
+        yield* Queue.take(stopped);
+        yield* TestClock.adjust("2 seconds");
+        yield* Fiber.join(stopping);
+        expect(warnings.flat()).toContain("Could not stop an exited agent's session slice");
+        failingVerbs.delete("stop");
+
+        yield* scope.stop(unitOf(launch));
+
+        expect(stopsOf(calls)).toHaveLength(4);
+      }).pipe(Effect.provide(logger)),
+    );
+  });
 
   it.effect("stops a replaced session's slice only once that session is gone", () =>
     withFakeSystemd(({ scope, units, calls, stopped }) =>
@@ -1465,27 +1556,108 @@ describe("AgentScope command scopes", () => {
     ),
   );
 
-  it.effect(
-    "does not blame the shared cap when a command hit it and host pressure took the agent",
-    () =>
-      withFakeSystemd(({ scope, units, cgroupRoot }) =>
-        Effect.gen(function* () {
-          const launch = yield* launchClaude(scope, "a");
-          // In one turn a command ran out of memory at the cap, then host pressure took the agent.
-          exitedAgent(units, cgroupRoot, sliceOf(launch), {
-            populated: true,
-            oomKills: 2,
-            capOoms: 1,
-            groupKills: 2,
-          });
-          units.set(unitOf(launch), { activeState: "failed", result: "oom-kill" });
+  it.effect.each([
+    {
+      when: "a command hit it and host pressure took the agent",
+      slice: { populated: true, oomKills: 2, capOoms: 1, groupKills: 2 },
+    },
+    {
+      when: "two allocations failed at it for one command's kill",
+      slice: { populated: true, oomKills: 2, capOoms: 2, groupKills: 2 },
+    },
+    {
+      when: "the kernel does not count group kills",
+      slice: { populated: true, oomKills: 1, capOoms: 1, groupKills: "uncounted" },
+    },
+    {
+      when: "the session's OOM counters are unreadable",
+      slice: { populated: true, oomKills: undefined },
+    },
+  ] as const)("does not blame the shared cap when $when", ({ slice }) =>
+    withFakeSystemd(({ scope, units, cgroupRoot }) =>
+      Effect.gen(function* () {
+        const launch = yield* launchClaude(scope, "a");
+        exitedAgent(units, cgroupRoot, sliceOf(launch), slice);
+        // A command's peak at the shared cap says nothing of the agent's death.
+        NodeFS.writeFileSync(
+          NodePath.join(cgroupRoot, sliceOf(launch), "memory.peak"),
+          `${scopeMemoryMax("agent", memory.total)}\n`,
+        );
+        units.set(unitOf(launch), { activeState: "failed", result: "oom-kill" });
 
-          const killed = yield* scope.memoryKill("a");
+        const killed = yield* scope.memoryKill("a");
 
-          expect(killed?.capBytes).toBeUndefined();
-        }),
-      ),
+        expect(killed?.capBytes).toBeUndefined();
+      }),
+    ),
   );
+
+  it.effect("keeps the agent's own kill when it lands during a turn end's read", () =>
+    withFakeSystemd(({ scope, units, cgroupRoot }) =>
+      Effect.gen(function* () {
+        const launch = yield* launchClaude(scope, "a");
+        const unit = unitOf(launch);
+        const slice = sliceOf(launch);
+        exitedAgent(units, cgroupRoot, slice, { populated: true, oomKills: 0 });
+        exitedAgent(units, cgroupRoot, unit, { populated: true, oomKills: 0 });
+        // The kernel counts the OOM at the cap before it picks the agent to kill.
+        units.get(unit)!.beforeShow = () =>
+          Effect.sync(() => {
+            delete units.get(unit)!.beforeShow;
+            exitedAgent(units, cgroupRoot, slice, {
+              populated: true,
+              oomKills: 1,
+              capOoms: 1,
+              groupKills: 1,
+            });
+          });
+        expect(yield* scope.memoryKill("a")).toBeUndefined();
+        units.set(unit, { activeState: "failed", result: "oom-kill" });
+
+        const killed = yield* scope.memoryKill("a");
+
+        expect(killed?.capBytes).toBe(scopeMemoryMax("agent", memory.total));
+      }),
+    ),
+  );
+
+  it.effect("diagnoses an agent's death once when its exit and a turn end ask together", () => {
+    const { warnings, logger } = collectWarnings();
+    return withFakeSystemd(({ scope, units, cgroupRoot }) =>
+      Effect.gen(function* () {
+        const cap = scopeMemoryMax("agent", memory.total);
+        const launch = yield* launchClaude(scope, "a");
+        exitedAgent(units, cgroupRoot, sliceOf(launch), {
+          populated: false,
+          oomKills: 1,
+          capOoms: 1,
+          groupKills: 1,
+        });
+        const held = yield* Queue.unbounded<void>();
+        const release = yield* Deferred.make<void>();
+        units.set(unitOf(launch), {
+          activeState: "failed",
+          result: "oom-kill",
+          beforeShow: () =>
+            Queue.offer(held, undefined).pipe(Effect.andThen(Deferred.await(release))),
+        });
+        const first = yield* scope.memoryKill("a").pipe(Effect.forkChild);
+        yield* Queue.take(held);
+        // Started at once, so it asks while the first is still reading.
+        const second = yield* scope
+          .memoryKill("a")
+          .pipe(Effect.forkChild({ startImmediately: true }));
+        yield* Deferred.succeed(release, undefined);
+
+        const kills = [yield* Fiber.join(first), yield* Fiber.join(second)];
+
+        expect(kills.map((kill) => kill?.capBytes)).toEqual([cap, cap]);
+        expect(
+          warnings.flat().filter((message) => message === "Agent scope was killed: out of memory"),
+        ).toHaveLength(1);
+      }).pipe(Effect.provide(logger)),
+    );
+  });
 
   it.effect("Force stop kills every command through systemd where the kernel cannot", () =>
     withFakeSystemd(({ scope, units, calls, cgroupRoot }) =>

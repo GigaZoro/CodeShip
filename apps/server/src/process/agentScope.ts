@@ -135,6 +135,9 @@ const LITERAL_ARGS = "--expand-environment=no";
 const STOPPING_POLL_INTERVAL = "100 millis";
 const STOPPING_POLL_ATTEMPTS = 20;
 const CLEAR_FAILED_INTERVAL = "1 second";
+// An agent's exit stops its session slice once: nothing else would stop the commands it left.
+const SLICE_STOP_ATTEMPTS = 3;
+const SLICE_STOP_RETRY_INTERVAL = "1 second";
 const CLEAR_FAILED_ATTEMPTS = 120;
 const MAX_TRACKED_THREADS = 500;
 
@@ -254,7 +257,9 @@ export const make = Effect.gen(function* () {
         yield* Effect.logInfo("Agent scopes are off: no systemd user manager");
         return undefined;
       }
-      const literalArgs = probeSucceeded(yield* probe(systemdRun, [LITERAL_ARGS]));
+      // systemd-run parses its options before it asks the manager, so a busy manager cannot hide
+      // it; --version answers as soon as it is parsed, so the option goes first.
+      const literalArgs = probeSucceeded(yield* run(systemdRun, [LITERAL_ARGS, "--version"]));
       const setProperties = Effect.fn("agentScope.setProperties")(function* (
         slice: string,
         properties: ReadonlyArray<string>,
@@ -356,6 +361,8 @@ export const make = Effect.gen(function* () {
     seenGroupKills: number;
     peakBytes: number | undefined;
     killed: AgentScopeMemoryKill | undefined;
+    /** A turn end and the agent's exit can ask at once: the second gets the first's diagnosis. */
+    readonly diagnosing: Semaphore.Semaphore;
   }
   const scopeByThread = new Map<string, TrackedScope>();
 
@@ -417,17 +424,22 @@ export const make = Effect.gen(function* () {
   ) {
     const slice = sessionSlices.get(unit);
     if (slice === undefined) return;
-    // Taken while it stops, so a concurrent stop does not repeat it; back for a retry if it fails.
+    // Taken while it stops, so a concurrent stop does not repeat it.
     sessionSlices.delete(unit);
-    const stopped = yield* run(systemctl, ["--user", "stop", "--no-block", slice]);
-    if (stopped._tag === "None" || stopped.value.code !== 0) {
-      sessionSlices.set(unit, slice);
-      yield* Effect.logWarning("Could not stop an exited agent's session slice", {
-        unit,
-        slice,
-        exitCode: stopped._tag === "Some" ? stopped.value.code : undefined,
-      });
+    let exitCode: ProcessRunner.ProcessRunOutput["code"] | undefined;
+    for (let attempt = 0; attempt < SLICE_STOP_ATTEMPTS; attempt++) {
+      if (attempt > 0) yield* Effect.sleep(SLICE_STOP_RETRY_INTERVAL);
+      const stopped = yield* run(systemctl, ["--user", "stop", "--no-block", slice]);
+      if (stopped._tag === "Some" && stopped.value.code === 0) return;
+      exitCode = stopped._tag === "Some" ? stopped.value.code : undefined;
     }
+    // Back for a later stop; the next server start stops whatever is left.
+    sessionSlices.set(unit, slice);
+    yield* Effect.logWarning("Could not stop an exited agent's session slice", {
+      unit,
+      slice,
+      exitCode,
+    });
   });
 
   // A replaced session can still be running: its own exit stops its slice then.
@@ -474,95 +486,117 @@ export const make = Effect.gen(function* () {
         seenGroupKills: 0,
         peakBytes: undefined,
         killed: undefined,
+        diagnosing: Semaphore.makeUnsafe(1),
       });
     }
     if (previous !== undefined) yield* forget(systemctl, previous.unit);
     if (scopeByThread.size > MAX_TRACKED_THREADS) yield* evictOldest(systemctl);
   });
 
-  const memoryKill: AgentScopeShape["memoryKill"] = Effect.fn("agentScope.memoryKill")(
-    function* (threadId) {
-      const tracked = scopeByThread.get(threadId);
-      if (tracked === undefined) return undefined;
-      if (tracked.killed !== undefined) return tracked.killed;
-      const scope = yield* systemd;
-      if (scope === undefined) return undefined;
-      // A session slice holds the cap the agent shares with its commands.
-      const sessionSlice = sessionSlices.get(tracked.unit);
-      // Only a counter read by this call counts: one from an earlier turn's end predates this death.
-      let capOoms: number | undefined;
-      let groupKills: number | undefined;
-      for (let attempt = 0; attempt < STOPPING_POLL_ATTEMPTS; attempt++) {
-        const state = yield* readScope(scope.systemctl, tracked.unit);
-        if (state === undefined) return undefined;
-        const memory =
-          sessionSlice === undefined ? state : yield* readScope(scope.systemctl, sessionSlice);
-        capOoms = memory?.capOoms ?? capOoms;
-        groupKills = memory?.groupKills ?? groupKills;
-        tracked.peakBytes = memory?.peakBytes ?? tracked.peakBytes;
-        if (tracked.continues) {
-          // Only an OOM at the cap plus a kill (nested cgroups count) since the last turn end is
-          // this failure's: an OOM can end without a kill. A scope whose only process died loses
-          // its counters, and its peak cannot tell a kill from page cache filled to the cap, so
-          // that death keeps its own failure.
-          const { capBytes, peakBytes } = tracked;
-          if (capBytes === undefined) return undefined;
-          if (state.controlGroup === "") yield* forget(scope.systemctl, tracked.unit);
-          const newOom = state.capOoms !== undefined && state.capOoms > tracked.seenOoms;
-          const newKill = state.oomKills !== undefined && state.oomKills > tracked.seenKills;
-          tracked.seenOoms = state.capOoms ?? tracked.seenOoms;
-          tracked.seenKills = state.oomKills ?? tracked.seenKills;
-          if (!newOom || !newKill) return undefined;
-          const killed = {
-            scope: tracked.name,
-            capBytes,
-            peakBytes,
-          } satisfies AgentScopeMemoryKill;
-          yield* Effect.logWarning("Shared agent scope killed a process at its memory cap", {
-            threadId,
-            unit: tracked.unit,
-            ...killed,
-          });
-          return killed;
-        }
-        const status = classifyScope(state);
-        if (status === "running") {
-          // A command that ran out of memory at the shared cap took only itself down.
-          tracked.seenOoms = capOoms ?? tracked.seenOoms;
-          tracked.seenGroupKills = groupKills ?? tracked.seenGroupKills;
-          return undefined;
-        }
-        if (status === "stopping") {
-          yield* Effect.sleep(STOPPING_POLL_INTERVAL);
-          continue;
-        }
-        yield* forget(scope.systemctl, tracked.unit);
-        if (status === "gone") return undefined;
+  const diagnose = Effect.fn("agentScope.diagnose")(function* (
+    threadId: string,
+    tracked: TrackedScope,
+  ) {
+    if (tracked.killed !== undefined) return tracked.killed;
+    const scope = yield* systemd;
+    if (scope === undefined) return undefined;
+    // A session slice holds the cap the agent shares with its commands.
+    const sessionSlice = sessionSlices.get(tracked.unit);
+    // Only a counter read by this call counts: one from an earlier turn's end predates this death.
+    let capOoms: number | undefined;
+    let groupKills: number | undefined;
+    for (let attempt = 0; attempt < STOPPING_POLL_ATTEMPTS; attempt++) {
+      // Read before the agent, so counters it is then seen running with predate its own kill.
+      const before =
+        sessionSlice === undefined ? undefined : yield* readScope(scope.systemctl, sessionSlice);
+      const state = yield* readScope(scope.systemctl, tracked.unit);
+      if (state === undefined) return undefined;
+      const status = classifyScope(state);
+      // The kernel counts an OOM before it kills, so a dying agent's slice is read after it.
+      const memory =
+        sessionSlice === undefined
+          ? state
+          : status === "running"
+            ? before
+            : yield* readScope(scope.systemctl, sessionSlice);
+      capOoms = memory?.capOoms ?? capOoms;
+      groupKills = memory?.groupKills ?? groupKills;
+      tracked.peakBytes = memory?.peakBytes ?? tracked.peakBytes;
+      if (tracked.continues) {
+        // Only an OOM at the cap plus a kill (nested cgroups count) since the last turn end is
+        // this failure's: an OOM can end without a kill. A scope whose only process died loses
+        // its counters, and its peak cannot tell a kill from page cache filled to the cap, so
+        // that death keeps its own failure.
         const { capBytes, peakBytes } = tracked;
-        // Each OOM at the cap kills one scope. The kills this turn besides the agent's own could
-        // each be a command's at the cap, so only an OOM beyond those blames the cap.
-        const otherKills =
-          groupKills === undefined ? 0 : Math.max(0, groupKills - tracked.seenGroupKills - 1);
-        // A counter read before the cgroup went is proof either way; a peak only stands in for it.
-        const atCap =
-          capBytes !== undefined &&
-          (capOoms === undefined
-            ? peakBytes !== undefined && peakBytes >= capBytes * CAP_HIT_RATIO
-            : capOoms - tracked.seenOoms > otherKills);
+        if (capBytes === undefined) return undefined;
+        if (state.controlGroup === "") yield* forget(scope.systemctl, tracked.unit);
+        const newOom = state.capOoms !== undefined && state.capOoms > tracked.seenOoms;
+        const newKill = state.oomKills !== undefined && state.oomKills > tracked.seenKills;
+        tracked.seenOoms = state.capOoms ?? tracked.seenOoms;
+        tracked.seenKills = state.oomKills ?? tracked.seenKills;
+        if (!newOom || !newKill) return undefined;
         const killed = {
           scope: tracked.name,
-          capBytes: atCap ? capBytes : undefined,
+          capBytes,
           peakBytes,
         } satisfies AgentScopeMemoryKill;
-        yield* Effect.logWarning("Agent scope was killed: out of memory", {
+        yield* Effect.logWarning("Shared agent scope killed a process at its memory cap", {
           threadId,
           unit: tracked.unit,
           ...killed,
         });
-        tracked.killed = killed;
         return killed;
       }
-      return undefined;
+      if (status === "running") {
+        // A command that ran out of memory at the shared cap took only itself down.
+        tracked.seenOoms = capOoms ?? tracked.seenOoms;
+        tracked.seenGroupKills = groupKills ?? tracked.seenGroupKills;
+        return undefined;
+      }
+      if (status === "stopping") {
+        yield* Effect.sleep(STOPPING_POLL_INTERVAL);
+        continue;
+      }
+      if (status === "gone") {
+        yield* forget(scope.systemctl, tracked.unit);
+        return undefined;
+      }
+      const { capBytes, peakBytes } = tracked;
+      const atCap =
+        capBytes !== undefined &&
+        (sessionSlice !== undefined
+          ? // The slice also counts its commands' kills and cannot say which kill was at the cap:
+            // only a turn whose one kill was the agent's own blames it.
+            capOoms !== undefined &&
+            capOoms > tracked.seenOoms &&
+            groupKills !== undefined &&
+            groupKills - tracked.seenGroupKills === 1
+          : // A counter read before the cgroup went is proof either way; a peak only stands in for it.
+            capOoms === undefined
+            ? peakBytes !== undefined && peakBytes >= capBytes * CAP_HIT_RATIO
+            : capOoms > tracked.seenOoms);
+      const killed = {
+        scope: tracked.name,
+        capBytes: atCap ? capBytes : undefined,
+        peakBytes,
+      } satisfies AgentScopeMemoryKill;
+      tracked.killed = killed;
+      yield* forget(scope.systemctl, tracked.unit);
+      yield* Effect.logWarning("Agent scope was killed: out of memory", {
+        threadId,
+        unit: tracked.unit,
+        ...killed,
+      });
+      return killed;
+    }
+    return undefined;
+  });
+
+  const memoryKill: AgentScopeShape["memoryKill"] = Effect.fn("agentScope.memoryKill")(
+    function* (threadId) {
+      const tracked = scopeByThread.get(threadId);
+      if (tracked === undefined) return undefined;
+      return yield* tracked.diagnosing.withPermits(1)(diagnose(threadId, tracked));
     },
   );
 
@@ -591,7 +625,8 @@ export const make = Effect.gen(function* () {
     const scope = yield* systemd;
     if (scope === undefined) return;
     const state = yield* readScope(scope.systemctl, unit);
-    if (state === undefined) return;
+    // Nothing to diagnose without systemd's answer, but the agent's commands must still go.
+    if (state === undefined) return yield* stopSessionSlice(scope.systemctl, unit);
     // The kernel counts OOM kills before signaling the victim. Let OOMPolicy
     // record the result before a manual stop can overwrite it; an unreadable
     // counter cannot rule out that race. Older managers need us to stop it.

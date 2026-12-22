@@ -17,7 +17,7 @@ export type CommandShellName = "bash" | "zsh";
 const COMMAND_OOM_SCORE_ADJ = 1000;
 
 // The journal would otherwise describe each scope with its command line.
-export const COMMAND_SCOPE_DESCRIPTION = "T3.CodeShip agent command";
+const COMMAND_SCOPE_DESCRIPTION = "T3.CodeShip agent command";
 
 /**
  * A stand-in for the agent's shell that runs each command in a scope of its own, beside the
