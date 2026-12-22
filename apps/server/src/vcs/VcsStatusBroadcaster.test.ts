@@ -273,12 +273,19 @@ function layerBackgroundPolicy(shouldRunScopeWork: (scope: BackgroundScope) => b
 
 // The OS reports a watched change after any delay, and on macOS never for one made right after
 // fs.watch() returns, so HEAD-watch tests offer the events Node's watch reports themselves.
-function fileSystemWatching(events: Queue.Dequeue<FileSystem.WatchEvent>) {
+// Only `gitDir` exists and reports changes: a watch on HEAD itself would lose Git's rename.
+function fileSystemWatching(
+  events: Stream.Stream<FileSystem.WatchEvent>,
+  gitDir = "/repo/.git",
+  gitDirExists = () => true,
+) {
   return FileSystem.makeNoop({
     realPath: (target) => Effect.succeed(target),
-    exists: () => Effect.succeed(true),
-    watch: (_target, options) =>
-      Stream.fromQueue(events).pipe(Stream.onStart(Effect.sync(() => options?.onReady?.()))),
+    exists: (target) => Effect.sync(() => target === gitDir && gitDirExists()),
+    watch: (target, options) =>
+      target === gitDir
+        ? events.pipe(Stream.onStart(Effect.sync(() => options?.onReady?.())))
+        : Stream.die(`watched ${target}, not ${gitDir}`),
   });
 }
 
@@ -2002,7 +2009,7 @@ describe("VcsStatusBroadcaster", () => {
         remoteInvalidationCalls: 0,
         remoteStatusRefreshUpstreamValues: [] as Array<boolean | undefined>,
         headPath: "/repo/.git/HEAD",
-        fileSystem: fileSystemWatching(events),
+        fileSystem: fileSystemWatching(Stream.fromQueue(events)),
       };
 
       yield* Effect.gen(function* () {
@@ -2051,7 +2058,7 @@ describe("VcsStatusBroadcaster", () => {
         localInvalidationCalls: 0,
         remoteInvalidationCalls: 0,
         headPath: "/repo/.git/HEAD",
-        fileSystem: fileSystemWatching(events),
+        fileSystem: fileSystemWatching(Stream.fromQueue(events)),
       };
 
       yield* Effect.gen(function* () {
@@ -2089,7 +2096,7 @@ describe("VcsStatusBroadcaster", () => {
         localInvalidationCalls: 0,
         remoteInvalidationCalls: 0,
         headPath: "/repo/.git/HEAD",
-        fileSystem: fileSystemWatching(events),
+        fileSystem: fileSystemWatching(Stream.fromQueue(events)),
       };
 
       yield* Effect.gen(function* () {
@@ -2130,7 +2137,7 @@ describe("VcsStatusBroadcaster", () => {
         localInvalidationCalls: 0,
         remoteInvalidationCalls: 0,
         headPath: "/repo/.git/HEAD",
-        fileSystem: fileSystemWatching(events),
+        fileSystem: fileSystemWatching(Stream.fromQueue(events)),
       };
 
       yield* Effect.gen(function* () {
@@ -2168,7 +2175,7 @@ describe("VcsStatusBroadcaster", () => {
         localInvalidationCalls: 0,
         remoteInvalidationCalls: 0,
         headPath: "/repo/.git/HEAD",
-        fileSystem: fileSystemWatching(events),
+        fileSystem: fileSystemWatching(Stream.fromQueue(events)),
         failLocalStatus: false,
         onLocalStatusFailure: Deferred.succeed(failed, undefined).pipe(Effect.asVoid),
       };
@@ -2225,7 +2232,7 @@ describe("VcsStatusBroadcaster", () => {
         localInvalidationCalls: 0,
         remoteInvalidationCalls: 0,
         headPath: "/repo/.git/HEAD",
-        fileSystem: fileSystemWatching(events),
+        fileSystem: fileSystemWatching(Stream.fromQueue(events)),
         failLocalStatus: false,
         onLocalStatusFailure: Queue.offer(failures, undefined).pipe(Effect.asVoid),
         branchRead: () => {
@@ -2297,16 +2304,13 @@ describe("VcsStatusBroadcaster", () => {
         localInvalidationCalls: 0,
         remoteInvalidationCalls: 0,
         headPath: "/repo/.git/HEAD",
-        fileSystem: FileSystem.makeNoop({
-          realPath: (target) => Effect.succeed(target),
-          exists: () => Effect.succeed(true),
-          // One event per pull: the next pull starts only after the last event passed the
-          // invalidation and reached the first buffer.
-          watch: (_target, options) =>
-            Stream.fromEffectRepeat(
-              Queue.offer(pulls, undefined).pipe(Effect.andThen(Queue.take(events))),
-            ).pipe(Stream.onStart(Effect.sync(() => options?.onReady?.()))),
-        }),
+        // One event per pull: the next pull starts only after the last event passed the
+        // invalidation and reached the first buffer.
+        fileSystem: fileSystemWatching(
+          Stream.fromEffectRepeat(
+            Queue.offer(pulls, undefined).pipe(Effect.andThen(Queue.take(events))),
+          ),
+        ),
         branchRead: () =>
           failBranchRead
             ? Deferred.succeed(failedRead, undefined).pipe(
@@ -2364,6 +2368,7 @@ describe("VcsStatusBroadcaster", () => {
     Effect.gen(function* () {
       const events = yield* Queue.unbounded<FileSystem.WatchEvent>();
       let branchReads = 0;
+      let endedWatches = 0;
       const state: Parameters<typeof layerTestFor>[0] = {
         currentLocalStatus: baseLocalStatus,
         currentRemoteStatus: baseRemoteStatus,
@@ -2372,7 +2377,15 @@ describe("VcsStatusBroadcaster", () => {
         localInvalidationCalls: 0,
         remoteInvalidationCalls: 0,
         headPath: "/repo/.git/HEAD",
-        fileSystem: fileSystemWatching(events),
+        fileSystem: fileSystemWatching(
+          Stream.fromQueue(events).pipe(
+            Stream.ensuring(
+              Effect.sync(() => {
+                endedWatches += 1;
+              }),
+            ),
+          ),
+        ),
         headPathCalls: 0,
         branchRead: () =>
           Effect.sync(() => {
@@ -2400,7 +2413,9 @@ describe("VcsStatusBroadcaster", () => {
         assert.strictEqual(branchReads, 0);
 
         yield* Fiber.interrupt(first);
+        assert.strictEqual(endedWatches, 0);
         yield* Fiber.interrupt(second);
+        assert.strictEqual(endedWatches, 1);
         yield* subscribe;
         yield* subscribe;
         assert.strictEqual(state.headPathCalls, 2);
@@ -2420,7 +2435,7 @@ describe("VcsStatusBroadcaster", () => {
         localInvalidationCalls: 0,
         remoteInvalidationCalls: 0,
         headPathCalls: 0,
-        fileSystem: fileSystemWatching(events),
+        fileSystem: fileSystemWatching(Stream.fromQueue(events)),
       };
 
       yield* Effect.gen(function* () {
@@ -2486,15 +2501,11 @@ describe("VcsStatusBroadcaster", () => {
         localInvalidationCalls: 0,
         remoteInvalidationCalls: 0,
         headPath: `${gitDir}/HEAD`,
-        fileSystem: FileSystem.makeNoop({
-          realPath: (target) => Effect.succeed(target),
-          exists: (target) => Effect.succeed(target !== gitDir || gitDirExists),
-          watch: (_target, options) =>
-            Stream.fromQueue(events).pipe(
-              Stream.onStart(Effect.sync(() => options?.onReady?.())),
-              Stream.ensuring(Deferred.succeed(closed, undefined)),
-            ),
-        }),
+        fileSystem: fileSystemWatching(
+          Stream.fromQueue(events).pipe(Stream.ensuring(Deferred.succeed(closed, undefined))),
+          gitDir,
+          () => gitDirExists,
+        ),
       };
 
       yield* Effect.gen(function* () {
