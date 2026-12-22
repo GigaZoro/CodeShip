@@ -38,6 +38,7 @@ import {
   type WorkLogPresentationEntry,
   type WorkLogToolLifecycleStatus,
   workEntryHiddenByToolCallVisibility,
+  approvalRequestLabel,
 } from "@t3tools/client-runtime/work-log/presentation";
 import type { ToolCallVisibility } from "@t3tools/contracts/settings";
 import {
@@ -300,6 +301,8 @@ export function workEntryRowLabel(
   resolve: typeof t = t,
 ): string {
   if (entry.itemType === "fork") return entry.label;
+  const approval = approvalRequestLabel(entry.structuredPayload, resolve);
+  if (approval) return compactWorkEntryText(approval);
   if (expanded && entry.itemType === "reasoning")
     return entry.toolLifecycleStatus === "inProgress"
       ? resolve(msg("Thinking"))
@@ -661,6 +664,8 @@ function itemSummary(
   if (item.type === "notification") return item.summary;
   if (item.type === "system_notice") return item.message;
   if (item.type === "compaction") return contextCompactionLabel(item, resolve);
+  const approval = approvalRequestLabel(item, resolve);
+  if (approval) return compactWorkEntryText(approval);
   const title =
     (item.type === "dynamic_tool"
       ? dynamicToolTitle(item.toolName, item.input, item.title, resolve)

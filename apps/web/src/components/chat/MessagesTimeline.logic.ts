@@ -34,6 +34,7 @@ import {
   type ViewedImage,
   liveThoughtLine,
   workEntryHiddenByToolCallVisibility,
+  approvalRequestLabel,
 } from "@t3tools/client-runtime/work-log/presentation";
 import {
   tallyTurnFoldWork,
@@ -159,6 +160,8 @@ export function workEntryDisplayLabel(
   resolve: MessageResolver = t,
 ) {
   if (entry.itemType === "system_notice") return entry.label;
+  const approval = approvalRequestLabel(entry.structuredPayload, resolve);
+  if (approval) return approval;
   if (entry.itemType === "reasoning" || entry.tone === "thinking") {
     const thought = entry.detail?.trim().replace(/\s+/g, " ");
     return thought || entry.label;
