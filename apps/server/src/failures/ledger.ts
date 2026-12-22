@@ -6,6 +6,14 @@ export const failedTurnSql = `i.type='error' OR i.status = 'failed'
   OR (i.type = 'dynamic_tool' AND i.status = 'completed' AND
     CASE WHEN json_valid(i.payload_json) THEN json_type(i.payload_json,'$.output.isError') END = 'true')`;
 
+// A denial belongs to the tool item alone. Other failures in the same run keep their own receipts.
+export const toolNonExecutionKindSql = `CASE WHEN i.status='failed'
+  AND i.type IN ('command_execution','dynamic_tool','file_change','file_search','web_search')
+  AND json_valid(i.payload_json) THEN
+    CASE WHEN json_type(i.payload_json,'$.toolNonExecutionKind')='text'
+      THEN nullif(substr(json_extract(i.payload_json,'$.toolNonExecutionKind'),1,128),'') END
+  END`;
+
 // Providers update the same native error item as its retry number advances and when it recovers.
 const retry = `CASE WHEN i.type='error' AND json_valid(i.payload_json)
     THEN json_extract(i.payload_json,'$.retry.attempt') END`;
@@ -83,17 +91,20 @@ export function captureTurnItems(
   // The projection transaction classifies messages in freezeTurnIdentities. The trigger never copies diagnostic text.
   return `INSERT INTO failure_events(attempt_id,retry_of,producer,stage,class,code,occurred_at,evidence,facets,environment)
     WITH failed AS (
-      SELECT i.*, ${mode === "legacy" ? "NULL" : commandTaskIdSql} AS command_id FROM ${source} i
+      SELECT i.*, ${mode === "legacy" ? "NULL" : commandTaskIdSql} AS command_id,
+        ${toolNonExecutionKindSql} AS non_execution_kind FROM ${source} i
       WHERE (${range}) AND (${failedTurnSql})
     )
     SELECT ${turnAttemptSql},
       CASE WHEN (${retry}) > 1 THEN 'turn-retry:'||json_array(i.turn_item_id,(${retry})-1) END,
       'codeship', i.type,
-      CASE WHEN i.type = 'dynamic_tool' AND json_valid(i.payload_json)
+      CASE WHEN i.non_execution_kind IS NOT NULL THEN 'tool_not_executed'
+        WHEN i.type = 'dynamic_tool' AND json_valid(i.payload_json)
         AND json_type(i.payload_json,'$.output.isError') = 'true' THEN 'contract_violation'
         WHEN json_valid(i.payload_json) THEN coalesce(substr(json_extract(i.payload_json,'$.failure.class'),1,128),'turn_failed')
         ELSE 'turn_failed' END,
-      CASE WHEN i.type = 'dynamic_tool' AND json_valid(i.payload_json)
+      CASE WHEN i.non_execution_kind IS NOT NULL THEN i.non_execution_kind
+        WHEN i.type = 'dynamic_tool' AND json_valid(i.payload_json)
         AND json_type(i.payload_json,'$.output.isError') = 'true' THEN 'mcp_is_error'
         WHEN json_valid(i.payload_json) THEN substr(json_extract(i.payload_json,'$.failure.code'),1,128) END,
       i.updated_at, json_object('threadId',i.thread_id,'turnItemId',i.turn_item_id,'runId',i.run_id),

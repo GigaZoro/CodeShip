@@ -78,6 +78,7 @@ const item = (overrides: Partial<AnalysisItem> & Pick<AnalysisItem, "type">): An
   outputIndicatesFailure: false,
   monitor: false,
   failureClass: null,
+  toolNonExecutionKind: null,
   fileName: null,
   toModel: null,
   stopReason: null,
