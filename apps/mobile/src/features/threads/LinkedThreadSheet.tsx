@@ -1,3 +1,4 @@
+import { threadDisplayTitle } from "@t3tools/client-runtime/state/side-chat-title";
 import { t, getFormattingLocale } from "../../lib/i18n";
 import {
   StackActions,
@@ -319,7 +320,11 @@ export function LinkedThreadView(props: {
     <View collapsable={false} className={inInspector ? "flex-1 bg-screen" : "flex-1 bg-sheet"}>
       <ThreadInspectorHeader
         {...presentation}
-        title={projection?.thread.title || target.title || t("Thread on {label}", { label })}
+        title={
+          (projection && threadDisplayTitle(projection.thread)) ||
+          target.title ||
+          t("Thread on {label}", { label })
+        }
       />
       <ScreenContent>
         <ScrollView

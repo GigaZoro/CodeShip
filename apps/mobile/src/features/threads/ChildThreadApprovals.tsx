@@ -1,3 +1,4 @@
+import { threadDisplayTitle } from "@t3tools/client-runtime/state/side-chat-title";
 import { useAtomValue } from "@effect/atom-react";
 import { AuthOrchestrationOperateScope, type ScopedThreadRef } from "@t3tools/contracts";
 import type { ChildThreadApproval } from "@t3tools/client-runtime/state/thread-requests";
@@ -24,7 +25,7 @@ function ChildApproval({ entry }: { entry: ChildThreadApproval }) {
   return (
     <View className="mx-3.5 my-2 gap-2">
       <AppText className="font-t3-bold text-sm text-foreground">
-        {t("Approval from {title}", { title: entry.title })}
+        {t("Approval from {title}", { title: threadDisplayTitle(entry) })}
       </AppText>
       <PendingApprovalCard
         canOperateThread={canRespond}

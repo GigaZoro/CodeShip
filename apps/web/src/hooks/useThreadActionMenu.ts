@@ -1,3 +1,4 @@
+import { threadDisplayTitle } from "@t3tools/client-runtime/state/side-chat-title";
 import { t, msg } from "~/i18n";
 import { useAtomCommand } from "../state/use-atom-command";
 import { appAtomRegistry } from "../rpc/atomRegistry";
@@ -392,7 +393,9 @@ export function useThreadActionMenu(input: {
           // Archiving a thread with running children asks about them instead.
           if (confirmThreadArchive && !threadsHaveRunningChildren([threadRef], "archive")) {
             const confirmed = await settlePromise(() =>
-              api.dialogs.confirm(t(msg('Archive thread "{title}"?'), { title: thread.title })),
+              api.dialogs.confirm(
+                t(msg('Archive thread "{title}"?'), { title: threadDisplayTitle(thread) }),
+              ),
             );
             if (confirmed._tag === "Failure" || !confirmed.value) return;
           }
@@ -417,7 +420,7 @@ export function useThreadActionMenu(input: {
             const confirmed = await settlePromise(() =>
               api.dialogs.confirm(
                 [
-                  t(msg('Delete thread "{title}"?'), { title: thread.title }),
+                  t(msg('Delete thread "{title}"?'), { title: threadDisplayTitle(thread) }),
                   t(msg("This permanently clears conversation history for this thread.")),
                 ].join("\n"),
                 { variant: "destructive" },

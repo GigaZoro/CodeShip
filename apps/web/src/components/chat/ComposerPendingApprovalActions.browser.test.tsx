@@ -3,7 +3,7 @@ import { expect, it, vi } from "vite-plus/test";
 import { page } from "vite-plus/test/browser";
 
 import "~/index.css";
-import { hasMinimumTarget } from "../../../test/hitArea";
+import { controlsLosingClicks, hasMinimumTarget } from "../../../test/hitArea";
 import { render } from "../../../test/render";
 import { ComposerPendingApprovalActions } from "./ComposerPendingApprovalActions";
 
@@ -38,7 +38,7 @@ it.each(["inline", "composer"] as const)(
 
 it("gives inline decisions a target of at least 24 px", async () => {
   await using screen = await render(
-    <div className="p-6 text-xs">
+    <div className="flex flex-wrap items-center gap-x-3 gap-y-1 p-6 text-xs">
       <ComposerPendingApprovalActions
         presentation="inline"
         requestId={RuntimeRequestId.make("target")}
@@ -54,4 +54,5 @@ it("gives inline decisions a target of at least 24 px", async () => {
   expect(buttons.filter((button) => !hasMinimumTarget(button)).map((b) => b.textContent)).toEqual(
     [],
   );
+  expect(controlsLosingClicks(screen.container)).toEqual([]);
 });
