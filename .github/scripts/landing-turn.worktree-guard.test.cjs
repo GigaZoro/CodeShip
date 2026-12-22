@@ -922,7 +922,7 @@ test(
         [
           "-NoProfile",
           "-Command",
-          `$f = [IO.File]::Open('${file}', 'Open', 'Read', 'Read'); 'held'; Start-Sleep -Milliseconds 400; $f.Close()`,
+          `$f = [IO.File]::Open('${file}', 'Open', 'Read', 'Read'); 'held'; Start-Sleep -Milliseconds 3000; $f.Close()`,
         ],
         { stdio: ["ignore", "pipe", "inherit"] },
       );
@@ -932,10 +932,13 @@ test(
         holder.on("exit", () => reject(new Error("the holder exited before it held the file")));
       });
 
-      writeJsonAtomic(file, { head: "next" });
+      try {
+        writeJsonAtomic(file, { head: "next" });
+      } finally {
+        await exited;
+      }
       assert.deepEqual(JSON.parse(fs.readFileSync(file, "utf8")), { head: "next" });
       assert.deepEqual(fs.readdirSync(root), [WORKTREE_LOCK_FILE]);
-      await exited;
     } finally {
       fs.rmSync(root, { recursive: true, force: true });
     }

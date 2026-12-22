@@ -3620,9 +3620,10 @@ function releaseNotesFailure(cwd, base, head, report) {
 }
 
 // Windows refuses to replace a file another process holds open without delete sharing, such as a virus scan
-// of the lock just written; that ends within moments, and a landing failing on it loses its whole check.
+// of the lock just written. A busy machine has held one past 2 seconds, and a landing failing on it loses
+// its whole check.
 const RENAME_BUSY_CODES = new Set(["EPERM", "EACCES", "EBUSY"]);
-const RENAME_RETRY_MS = 2_000;
+const RENAME_RETRY_MS = 30_000;
 const RENAME_PAUSE_MS = 50;
 
 // oxlint-disable-next-line t3code/no-global-process-runtime -- Standalone Node tooling has no Effect runtime.
