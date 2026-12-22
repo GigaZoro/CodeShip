@@ -29,10 +29,17 @@ const offerText = (reservation: Reservation) =>
 const lapseText = (reservation: Reservation) =>
   `Your place in line for ${describeWork(reservation)} lapsed after ${Duration.toHours(RepoSlotReservations.RESERVATION_LAPSE)} hours without a free slot. Retry the launch with capPriority: "blocker" if it is still needed; a refusal holds a new place.`;
 
+const infeasibleText = (
+  reservation: Reservation,
+  decision: RepoConcurrencyAdmission.RepoConcurrencyDecision,
+) =>
+  `Your place in line for ${describeWork(reservation)} was dropped because it no longer fits the current capacity. ${RepoConcurrencyAdmission.formatBatchLimitReason(decision)}`;
+
 /**
  * Wakes the chat of each waiting blocker reservation, oldest first, once its repository has room
  * for it, and drops reservations that ended: a chat archived or deleted, an offer not taken in
- * time, or a wait that lapsed.
+ * time, a wait that lapsed, or a launch that no longer fits current capacity (waking the chat on
+ * lapse or capacity drop).
  */
 export const make = Effect.gen(function* () {
   const reservations = yield* RepoSlotReservations.RepoSlotReservations;
@@ -42,10 +49,31 @@ export const make = Effect.gen(function* () {
 
   const wake = Effect.fn("RepoSlotReservationWaker.wake")(function* (
     reservation: Reservation,
-    kind: "offer" | "lapse",
+    notice:
+      | { readonly kind: "offer" }
+      | { readonly kind: "lapse" }
+      | {
+          readonly kind: "infeasible";
+          readonly decision: RepoConcurrencyAdmission.RepoConcurrencyDecision;
+        },
   ) {
+    const { kind } = notice;
     const key = `${kind}:${reservation.requesterThreadId}:${reservation.projectId}:${reservation.renewedAtMs}`;
     const messageId = MessageId.make(`message:repo-slot-reservation:${key}`);
+    const text =
+      notice.kind === "offer"
+        ? offerText(reservation)
+        : notice.kind === "lapse"
+          ? lapseText(reservation)
+          : infeasibleText(reservation, notice.decision);
+    const summary =
+      kind === "offer"
+        ? reservation.slots === 0
+          ? "A machine seat is held for this chat"
+          : "A repository slot is held for this chat"
+        : kind === "lapse"
+          ? "The wait for a repository slot lapsed"
+          : "The reserved launch no longer fits capacity";
     return yield* engine
       .dispatch({
         type: "message.dispatch",
@@ -53,17 +81,12 @@ export const make = Effect.gen(function* () {
         threadId: reservation.requesterThreadId,
         demandId: null,
         messageId,
-        text: kind === "offer" ? offerText(reservation) : lapseText(reservation),
+        text,
         notification: {
           wakeEventIds: [messageId],
           source: { kind: "system" },
           outcome: "updated",
-          summary:
-            kind === "offer"
-              ? reservation.slots === 0
-                ? "A machine seat is held for this chat"
-                : "A repository slot is held for this chat"
-              : "The wait for a repository slot lapsed",
+          summary,
         },
         attachments: [],
         dispatchMode: { type: "queue_after_active" },
@@ -112,7 +135,7 @@ export const make = Effect.gen(function* () {
       return;
     }
     if (expired) {
-      if (yield* drop(reservation, "lapsed")) yield* wake(reservation, "lapse");
+      if (yield* drop(reservation, "lapsed")) yield* wake(reservation, { kind: "lapse" });
       return;
     }
     const decision = yield* admission.check({
@@ -129,7 +152,9 @@ export const make = Effect.gen(function* () {
     });
     if (!decision.allowed) {
       if (decision.batchLimit !== undefined) {
-        yield* drop(reservation, "infeasible");
+        if (yield* drop(reservation, "infeasible")) {
+          yield* wake(reservation, { kind: "infeasible", decision });
+        }
         return;
       }
       const waitsForSeat = decision.gateFailure === "machine_full";
@@ -139,7 +164,7 @@ export const make = Effect.gen(function* () {
       return;
     }
     // Held only once the chat was told, so a failed wake is offered again on the next sweep.
-    yield* reservations.offer(reservation, nowMs, wake(reservation, "offer"));
+    yield* reservations.offer(reservation, nowMs, wake(reservation, { kind: "offer" }));
   });
 
   /** One pass over the line, oldest first: an offered reservation still counts ahead of newer ones. */

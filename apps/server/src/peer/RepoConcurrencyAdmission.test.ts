@@ -4951,6 +4951,64 @@ describe("RepoConcurrencyAdmission blocker reservations (AB#13471)", () => {
       }).pipe(Effect.provide(Layer.merge(layerFor(repository), userProjections)));
     },
   );
+
+  it.effect(
+    "counts an idle requester's own wake seat only once when the same chat holds reservations in two projects",
+    () => {
+      const repository = makeFullRepository(0);
+      repository.threads.set(BLOCKER, {
+        ...implementationThread,
+        id: BLOCKER,
+        lineage: { rootThreadId: BLOCKER, parentThreadId: null, relationshipToParent: null },
+      } as unknown as OrchestrationV2AppThread);
+      return Effect.gen(function* () {
+        const admission = yield* RepoConcurrencyAdmission.RepoConcurrencyAdmission;
+        const reservations = yield* RepoSlotReservations.RepoSlotReservations;
+
+        // One idle implementation chat holds two seat-waiting reservations (1 seat each):
+        // together they need 1 + 1 + 1 (single wake) = 3 seats, leaving seat 4 of 4 free.
+        yield* reservations.register(
+          {
+            requesterThreadId: BLOCKER,
+            projectId: TARGET_PROJECT_ID,
+            repositoryKeys: ["github.com/gigazoro/codeship"],
+            slots: 1,
+            seats: 1,
+            createsWorktree: true,
+            waitsForSeat: true,
+          },
+          1_000,
+        );
+        yield* reservations.register(
+          {
+            requesterThreadId: BLOCKER,
+            projectId: OTHER_PROJECT_ID,
+            repositoryKeys: ["github.com/gigazoro/other-repo"],
+            slots: 1,
+            seats: 1,
+            createsWorktree: true,
+            waitsForSeat: true,
+          },
+          2_000,
+        );
+
+        const fitsFourthSeat = yield* admission.check({
+          projectId: NONGIT_PROJECT_ID,
+          requesterThreadId: ORDINARY,
+        });
+        assert.isTrue(fitsFourthSeat.allowed);
+
+        // At 2 requested seats: 0 + 3 held + 2 > 4 -> refused with reservedAhead: 3 (not 4).
+        const refusedTwo = yield* admission.check({
+          projectId: NONGIT_PROJECT_ID,
+          requesterThreadId: ORDINARY,
+          requestedCount: 2,
+        });
+        assert.isFalse(refusedTwo.allowed);
+        assert.strictEqual(refusedTwo.reservedAhead, 3);
+      }).pipe(Effect.provide(layerFor(repository, "4")));
+    },
+  );
 });
 
 /** Every thread works in its project's repository, as without checkout identities. */
