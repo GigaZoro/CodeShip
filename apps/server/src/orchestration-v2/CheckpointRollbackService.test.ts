@@ -230,6 +230,12 @@ it.effect.each([
     createFails: true,
   },
   {
+    name: "the owning chat waking a saved branch",
+    order: "cleanup-first",
+    restoreFiles: true,
+    stage: ".released",
+  },
+  {
     name: "a released family before file restore",
     order: "cleanup-first",
     restoreFiles: true,
@@ -303,15 +309,27 @@ it.effect.each([
     const sentinel = path.join(worktreePath, "owner.txt");
     const lineage = { parentThreadId: null, relationshipToParent: null, rootThreadId: threadId };
     const otherId = ThreadId.make("other-owner");
+    const saved = scenario.name === "the owning chat waking a saved branch";
     const requestObj = {
       worktreePath,
       branch,
       threadId,
       runId: RunId.make("finished"),
       head: "1".repeat(40),
-      durableRef: "refs/heads/main",
-      identity: "original",
-      family: [{ threadId, projectId, runId: RunId.make("finished"), lineage }],
+      durableRef: saved
+        ? "refs/archive/t3-saved/" + "a".repeat(64) + "/" + "1".repeat(40)
+        : "refs/heads/main",
+      identity: saved ? "v2/original" : "original",
+      ...(saved
+        ? {
+            savedWork: {
+              generation: "a".repeat(64),
+              projectId,
+              common: path.join(workspaceRoot, ".git"),
+            },
+            directoryIdentity: "v2/dir",
+          }
+        : { family: [{ threadId, projectId, runId: RunId.make("finished"), lineage }] }),
     };
     const request = yield* encodeRequest(requestObj);
     if (survives) yield* fileSystem.writeFileString(sentinel, "owned");
@@ -366,7 +384,9 @@ it.effect.each([
                   ...base,
                   ensure: (thread, options) =>
                     Effect.gen(function* () {
-                      const outcome = yield* base.ensure(thread, options);
+                      const outcome = saved
+                        ? { _tag: "live" as const }
+                        : yield* base.ensure(thread, options);
                       const live = yield* fileSystem
                         .exists(path.join(worktreePath, ".git"))
                         .pipe(Effect.orDie);
@@ -536,7 +556,7 @@ it.effect.each([
       if (order === "rollback-first") assert.isFalse(cleanupEntered);
       yield* Deferred.succeed(release, undefined);
       if (cleanup !== undefined) yield* Fiber.join(cleanup);
-      if (stage || sharedMissing) {
+      if ((stage && !saved) || sharedMissing) {
         const outcome = yield* Fiber.join(rollback).pipe(Effect.result);
         assert.deepEqual(calls, ["cleanup"]);
         assert.isTrue(outcome._tag === "Failure");

@@ -108,7 +108,8 @@ export const workspaceMissingReasonText: Record<WorkspaceMissingReason, string> 
   read_only: "a read-only run cannot recreate it",
   release_pending: "it was released, and only a new message can restore it",
   release_held: "its release record holds it for recovery, so it is not recreated automatically",
-  circuit_open: "the last automatic recovery failed; send a new message to retry",
+  circuit_open:
+    "automatic recovery is waiting for the checkout to change or the retry delay to expire",
 };
 
 /** Structured failure for UI and Chat Doctor: an enum, the path, and commit names only. */

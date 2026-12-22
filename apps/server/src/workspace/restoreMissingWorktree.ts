@@ -516,8 +516,43 @@ export const makeWorktreeRecovery = Effect.gen(function* () {
       .pipe(Effect.mapError(mapRecreateError(thread.worktreePath ?? "", branch)));
   });
 
+  const worktreeAdminLocked = Effect.fn("WorkspaceGuard.worktreeAdminLocked")(function* (
+    cwd: string,
+    worktreePath: string,
+  ) {
+    const commonDir = yield* commonDirOf(cwd);
+    if (commonDir === null) return false;
+    const worktreesDir = path.join(commonDir, "worktrees");
+    const entries = yield* fileSystem
+      .readDirectory(worktreesDir)
+      .pipe(Effect.orElseSucceed(() => [] as ReadonlyArray<string>));
+    if (entries.length === 0) return false;
+    const target = yield* canonical(worktreePath);
+    for (const entry of entries) {
+      const adminDir = path.join(worktreesDir, entry);
+      const rawGitdir = yield* fileSystem
+        .readFileString(path.join(adminDir, "gitdir"))
+        .pipe(Effect.orElseSucceed(() => null));
+      if (rawGitdir === null) continue;
+      const entryPath = path.dirname(path.resolve(adminDir, rawGitdir.trim()));
+      if ((yield* canonical(entryPath)) !== target) continue;
+      return yield* fileSystem
+        .exists(path.join(adminDir, "locked"))
+        .pipe(Effect.orElseSucceed(() => false));
+    }
+    return false;
+  });
+
   return {
     inspectWorktree,
+    recoveryEvidence: Effect.fn("WorkspaceGuard.recoveryEvidence")(
+      function* (cwd: string, worktreePath: string, branch: string | null) {
+        const lock = yield* worktreeAdminLocked(cwd, worktreePath);
+        const tip = branch === null ? null : yield* commitOf(cwd, "refs/heads/" + branch);
+        return (lock ? "locked" : "open") + ":" + (tip ?? "missing");
+      },
+      Effect.orElseSucceed(() => "unknown"),
+    ),
     recoverCheckout: (input: Parameters<typeof recoverCheckout>[0]) =>
       recoverCheckout(input).pipe(
         Effect.mapError(mapRecreateError(input.worktreePath, input.branch)),

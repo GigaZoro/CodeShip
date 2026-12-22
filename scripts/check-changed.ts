@@ -82,6 +82,7 @@ import {
 import {
   ARGUMENT_CHARACTERS,
   cachedTestTasks,
+  CHANGED_MODULE_CACHE_ENV,
   CHANGED_TEST_GROUP_SIZE,
   changedTestRequestEnv,
   changedTestRuntime,
@@ -2114,20 +2115,6 @@ export const runTestGroups = Effect.fn("checkChanged.runTestGroups")(function* (
   return { ok, output, cache: { hits, misses: replayed.size - hits } };
 });
 
-/** Each install has its own module cache, and one from an earlier install is never read again. */
-export const keepModuleCache = Effect.fn("checkChanged.keepModuleCache")(function* (
-  current: string,
-) {
-  const fs = yield* FileSystem.FileSystem;
-  const path = yield* Path.Path;
-  const parent = path.dirname(current);
-  if (!(yield* fs.exists(parent))) return;
-  for (const entry of yield* fs.readDirectory(parent)) {
-    if (entry === path.basename(current)) continue;
-    yield* fs.remove(path.join(parent, entry), { recursive: true, force: true });
-  }
-});
-
 // A package's full suite as budgeted steps. Its configs read the worker cap from T3CODE_TEST_MAX_WORKERS
 // (scripts/lib/test-workers.ts), so the suite runs on the slots it holds, not one worker per core.
 export const suiteSteps = (
@@ -3093,10 +3080,11 @@ const checkChangedRun = Effect.fn("checkChanged.run")(function* (
           const workers = Math.max(1, Math.floor(slots / concurrencyLimit));
           const env = {
             ...changedTestRequestEnv(request, testRuntime, workers, cache, state, head, install),
+            // All groups share this run's private disk cache until the last reader exits.
+            [CHANGED_MODULE_CACHE_ENV]: path.join(temp, "modules"),
             ...hostCapabilitiesEnv(hostCapabilities),
             ...tempDirEnv(stepTmp),
           };
-          yield* keepModuleCache(inRoot(`node_modules/.vitest-cache/check-changed/${install}`));
           const result = yield* runTestGroups(
             cache,
             request,

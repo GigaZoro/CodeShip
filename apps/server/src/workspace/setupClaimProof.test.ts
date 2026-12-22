@@ -1,0 +1,588 @@
+// @effect-diagnostics nodeBuiltinImport:off -- spawns disposable child/PTY processes to verify live OS identity and survivor probing.
+import * as NodeChildProcess from "node:child_process";
+import * as NodeFS from "node:fs";
+import * as NodeOS from "node:os";
+import * as NodePath from "node:path";
+
+import * as HostProcess from "@t3tools/shared/HostProcess";
+import { isWindowsHost } from "@t3tools/shared/testing/hostPlatform";
+import { assert, describe, it } from "@effect/vitest";
+import * as Clock from "effect/Clock";
+import * as Effect from "effect/Effect";
+
+import {
+  SETUP_ATTEMPT_ENV_VAR,
+  SetupProcessProbe,
+  describeHeldSetupClaim,
+  encodeSetupProcessProof,
+  encodeSetupSettled,
+  isHeldSetupClaim,
+  parseSetupProcessProof,
+  parseSetupSettled,
+} from "./setupClaimProof.ts";
+
+describe("setupClaimProof", () => {
+  it("encodes, parses, and formats setup process proofs and settled tokens", () => {
+    const encoded = encodeSetupProcessProof({
+      v: 1,
+      token: "abc123",
+      host: "host-a",
+      pid: 4242,
+      recordedAt: 1_700_000_000_000,
+      startTime: "Mon Dec 21 10:00:00 2026",
+      terminalId: "setup-install",
+      runId: "run-1",
+      messageId: "msg-1",
+      lockFile: "/tmp/setup.lock",
+      worktreePath: "/tmp/worktree",
+      jobControlSafe: true,
+      envMarker: true,
+    });
+    assert.deepStrictEqual(parseSetupProcessProof(encoded), {
+      v: 1,
+      token: "abc123",
+      host: "host-a",
+      pid: 4242,
+      recordedAt: 1_700_000_000_000,
+      startTime: "Mon Dec 21 10:00:00 2026",
+      terminalId: "setup-install",
+      runId: "run-1",
+      messageId: "msg-1",
+      lockFile: "/tmp/setup.lock",
+      worktreePath: "/tmp/worktree",
+      jobControlSafe: true,
+      envMarker: true,
+    });
+    assert.include(describeHeldSetupClaim(encoded), "PID 4242 on host-a");
+    assert.isTrue(isHeldSetupClaim(encoded, "preparing:"));
+    assert.isFalse(isHeldSetupClaim("preparing:tok", "preparing:"));
+
+    const settled = encodeSetupSettled({ v: 1, runId: "run-1", messageId: "msg-1" });
+    assert.deepStrictEqual(parseSetupSettled(settled), {
+      v: 1,
+      runId: "run-1",
+      messageId: "msg-1",
+    });
+    assert.isNull(parseSetupProcessProof(settled));
+    assert.isFalse(isHeldSetupClaim(settled, "preparing:"));
+
+    assert.isNull(parseSetupProcessProof("earlier-setup"));
+    assert.isNull(parseSetupProcessProof("running:{bad json"));
+    assert.include(describeHeldSetupClaim("earlier-setup"), "could not be confirmed stopped");
+  });
+
+  it.live("distinguishes running, stopped, reused-PID, and unknown setup processes", () =>
+    Effect.gen(function* () {
+      const probe = yield* SetupProcessProbe;
+      const platform = yield* HostProcess.Platform;
+      const now = yield* Clock.currentTimeMillis;
+      const host = probe.hostname();
+      assert.strictEqual(host, NodeOS.hostname());
+
+      assert.strictEqual(
+        yield* probe.checkStopped({
+          v: 1,
+          token: "other-host",
+          host: `${host}-other`,
+          pid: process.pid,
+          recordedAt: now,
+          startTime: null,
+          terminalId: "setup-install",
+        }),
+        "unknown",
+      );
+      assert.strictEqual(
+        yield* probe.checkStopped({
+          v: 1,
+          token: "no-pid",
+          host,
+          pid: null,
+          recordedAt: now,
+          startTime: null,
+          terminalId: "setup-install",
+        }),
+        "unknown",
+      );
+
+      const tempDir = yield* Effect.acquireRelease(
+        Effect.sync(() => NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "t3-setup-probe-"))),
+        (dir) =>
+          Effect.sync(() => {
+            NodeFS.rmSync(dir, { recursive: true, force: true });
+          }),
+      );
+
+      // A mismatched startTime on a live PID proves PID reuse on POSIX (the original process exited).
+      if (platform !== "win32") {
+        assert.strictEqual(
+          yield* probe.checkStopped({
+            v: 1,
+            token: "reused-token-abc",
+            host,
+            pid: process.pid,
+            recordedAt: now,
+            startTime: "Thu Jan 01 00:00:00 1970",
+            terminalId: "setup-install",
+            worktreePath: tempDir,
+            jobControlSafe: true,
+            envMarker: true,
+          }),
+          "stopped",
+        );
+      }
+
+      const child = yield* Effect.acquireRelease(
+        Effect.sync(() =>
+          NodeChildProcess.spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], {
+            cwd: tempDir,
+            detached: platform !== "win32",
+            stdio: "ignore",
+          }),
+        ),
+        (spawned) =>
+          Effect.sync(() => {
+            spawned.kill("SIGKILL");
+          }).pipe(Effect.ignore),
+      );
+      const pid = child.pid!;
+      const startTime = yield* probe.captureStartTime(pid);
+      assert.isNotNull(startTime);
+      const proof = {
+        v: 1 as const,
+        token: "live-child-token",
+        host,
+        pid,
+        recordedAt: now,
+        startTime,
+        terminalId: "setup-install",
+        worktreePath: tempDir,
+        jobControlSafe: true,
+        envMarker: true,
+      };
+      assert.strictEqual(yield* probe.checkStopped(proof), "running");
+
+      const exited = new Promise<void>((resolve) => child.once("exit", () => resolve()));
+      child.kill("SIGKILL");
+      yield* Effect.promise(() => exited);
+
+      assert.strictEqual(yield* probe.checkStopped(proof), "stopped");
+
+      // A proof without an inherited per-attempt env marker cannot rule out detached descendants.
+      assert.strictEqual(
+        yield* probe.checkStopped({
+          ...proof,
+          envMarker: false,
+        }),
+        "unknown",
+      );
+
+      if (platform === "darwin") {
+        // Without worktreePath on macOS, detached SIP-protected binaries (such as /bin/sh or
+        // /bin/sleep) cannot be ruled out because ps -E strips their environments.
+        assert.strictEqual(
+          yield* probe.checkStopped({
+            ...proof,
+            worktreePath: null,
+          }),
+          "unknown",
+        );
+      }
+    }).pipe(Effect.scoped),
+  );
+
+  it.live.skipIf(isWindowsHost)(
+    "detects a surviving descendant in a different process group via the attempt lockfile after the shell exits",
+    () =>
+      Effect.gen(function* () {
+        const probe = yield* SetupProcessProbe;
+        const now = yield* Clock.currentTimeMillis;
+        const host = probe.hostname();
+        const tempDir = yield* Effect.acquireRelease(
+          Effect.sync(() => NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "t3-setup-lock-"))),
+          (dir) =>
+            Effect.sync(() => {
+              NodeFS.rmSync(dir, { recursive: true, force: true });
+            }),
+        );
+        const lockFile = NodePath.join(tempDir, "attempt.lock");
+        const pidFile = NodePath.join(tempDir, "child.pid");
+        NodeFS.writeFileSync(lockFile, "");
+
+        // Spawn a shell that starts a child in its OWN separate process group (detached: true)
+        // inheriting both lockFile (child FD 3) and the parent's stdout pipe (child FD 4 > FD 3),
+        // then the shell exits immediately. Closing child FD 4 on SIGKILL signals EOF only after
+        // the kernel has closed FD 3 (lockFile), so no sleep or polling is needed.
+        const shell = NodeChildProcess.spawn(
+          "/bin/sh",
+          [
+            "-c",
+            `exec 10>&1 1>/dev/null; ("${process.execPath}" -e "const fs=require('node:fs'),cp=require('node:child_process');const c=cp.spawn(process.execPath,['-e','setInterval(()=>{},1000)'],{detached:true,stdio:['ignore','ignore','ignore',9,10]});fs.writeFileSync(process.argv[1],String(c.pid));c.unref();" "$1") 9>"$2"`,
+            "sh",
+            pidFile,
+            lockFile,
+          ],
+          { detached: true, stdio: ["ignore", "pipe", "ignore"] },
+        );
+        const shellExited =
+          shell.exitCode !== null || shell.signalCode !== null
+            ? Promise.resolve()
+            : new Promise<void>((resolve) => shell.once("exit", () => resolve()));
+        const survivorPipe = shell.stdout;
+        assert.isDefined(survivorPipe);
+        const survivorPipeClosed = new Promise<void>((resolve) => {
+          survivorPipe.once("close", () => resolve());
+        });
+        survivorPipe.resume();
+        const shellPid = shell.pid!;
+        const startTime = yield* probe.captureStartTime(shellPid);
+        yield* Effect.promise(() => shellExited);
+
+        const survivorPid = Number(NodeFS.readFileSync(pidFile, "utf8").trim());
+        assert.isTrue(Number.isInteger(survivorPid) && survivorPid > 1);
+        yield* Effect.addFinalizer(() =>
+          Effect.sync(() => {
+            try {
+              process.kill(survivorPid, "SIGKILL");
+            } catch {
+              // Already exited.
+            }
+          }),
+        );
+
+        const proof = {
+          v: 1 as const,
+          token: "survivor-pgid",
+          host,
+          pid: shellPid,
+          recordedAt: now,
+          startTime,
+          terminalId: "setup-install",
+          lockFile,
+          worktreePath: tempDir,
+          jobControlSafe: true,
+          envMarker: true,
+        };
+        assert.strictEqual(yield* probe.checkStopped(proof), "running");
+        // Even after the original shell PID is reused by another live process, the surviving
+        // child in another process group must still be detected via the held attempt lockfile.
+        assert.strictEqual(
+          yield* probe.checkStopped({
+            ...proof,
+            pid: process.pid,
+            startTime: "Thu Jan 01 00:00:00 1970",
+          }),
+          "running",
+        );
+
+        process.kill(survivorPid, "SIGKILL");
+        yield* Effect.promise(() => survivorPipeClosed);
+
+        assert.strictEqual(yield* probe.checkStopped(proof), "stopped");
+        assert.strictEqual(
+          yield* probe.checkStopped({
+            ...proof,
+            pid: process.pid,
+            startTime: "Thu Jan 01 00:00:00 1970",
+          }),
+          "stopped",
+        );
+      }).pipe(Effect.scoped),
+  );
+
+  it.live.skipIf(isWindowsHost)(
+    "detects a detached Node child that does not inherit FD 9 via the per-attempt environment marker",
+    () =>
+      Effect.gen(function* () {
+        const probe = yield* SetupProcessProbe;
+        const now = yield* Clock.currentTimeMillis;
+        const host = probe.hostname();
+        const tempDir = yield* Effect.acquireRelease(
+          Effect.sync(() => NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "t3-setup-env-"))),
+          (dir) =>
+            Effect.sync(() => {
+              NodeFS.rmSync(dir, { recursive: true, force: true });
+            }),
+        );
+        const lockFile = NodePath.join(tempDir, "attempt.lock");
+        const pidFile = NodePath.join(tempDir, "child.pid");
+        NodeFS.writeFileSync(lockFile, "");
+        const attemptToken = `envonly_${process.pid}_${now}`;
+
+        // Spawn a shell that exports T3_SETUP_ATTEMPT_TOKEN and starts a detached Node child
+        // WITHOUT forwarding FD 9 (only a parent stdout pipe on child FD 3 for deterministic EOF).
+        const shell = NodeChildProcess.spawn(
+          "/bin/sh",
+          [
+            "-c",
+            `exec 10>&1 1>/dev/null; (export ${SETUP_ATTEMPT_ENV_VAR}="$3"; "${process.execPath}" -e "const fs=require('node:fs'),cp=require('node:child_process');const c=cp.spawn(process.execPath,['-e','setInterval(()=>{},1000)'],{detached:true,stdio:['ignore','ignore','ignore',10]});fs.writeFileSync(process.argv[1],String(c.pid));c.unref();" "$1") 9>"$2"`,
+            "sh",
+            pidFile,
+            lockFile,
+            attemptToken,
+          ],
+          { detached: true, stdio: ["ignore", "pipe", "ignore"] },
+        );
+        const shellExited =
+          shell.exitCode !== null || shell.signalCode !== null
+            ? Promise.resolve()
+            : new Promise<void>((resolve) => shell.once("exit", () => resolve()));
+        const survivorPipe = shell.stdout;
+        assert.isDefined(survivorPipe);
+        const survivorPipeClosed = new Promise<void>((resolve) => {
+          survivorPipe.once("close", () => resolve());
+        });
+        survivorPipe.resume();
+        const shellPid = shell.pid!;
+        const startTime = yield* probe.captureStartTime(shellPid);
+        yield* Effect.promise(() => shellExited);
+
+        const survivorPid = Number(NodeFS.readFileSync(pidFile, "utf8").trim());
+        assert.isTrue(Number.isInteger(survivorPid) && survivorPid > 1);
+        yield* Effect.addFinalizer(() =>
+          Effect.sync(() => {
+            try {
+              process.kill(survivorPid, "SIGKILL");
+            } catch {
+              // Already exited.
+            }
+          }),
+        );
+
+        const proof = {
+          v: 1 as const,
+          token: attemptToken,
+          host,
+          pid: shellPid,
+          recordedAt: now,
+          startTime,
+          terminalId: "setup-install",
+          lockFile,
+          worktreePath: tempDir,
+          jobControlSafe: true,
+          envMarker: true,
+        };
+        assert.strictEqual(yield* probe.checkStopped(proof), "running");
+        // Even after the original shell PID is reused by another live process, the surviving
+        // detached child must still be detected by its per-attempt environment marker.
+        assert.strictEqual(
+          yield* probe.checkStopped({
+            ...proof,
+            pid: process.pid,
+            startTime: "Thu Jan 01 00:00:00 1970",
+          }),
+          "running",
+        );
+
+        process.kill(survivorPid, "SIGKILL");
+        yield* Effect.promise(() => survivorPipeClosed);
+
+        assert.strictEqual(yield* probe.checkStopped(proof), "stopped");
+        assert.strictEqual(
+          yield* probe.checkStopped({
+            ...proof,
+            pid: process.pid,
+            startTime: "Thu Jan 01 00:00:00 1970",
+          }),
+          "stopped",
+        );
+      }).pipe(Effect.scoped),
+  );
+
+  it.live.runIf(isWindowsHost)(
+    "detects an orphaned detached Windows grandchild whose parent exited via the per-attempt environment marker",
+    () =>
+      Effect.gen(function* () {
+        const probe = yield* SetupProcessProbe;
+        const now = yield* Clock.currentTimeMillis;
+        const host = probe.hostname();
+        const tempDir = yield* Effect.acquireRelease(
+          Effect.sync(() =>
+            NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "t3-setup-win-env-")),
+          ),
+          (dir) =>
+            Effect.sync(() => {
+              NodeFS.rmSync(dir, { recursive: true, force: true });
+            }),
+        );
+        const pidFile = NodePath.join(tempDir, "grandchild.pid");
+        const attemptToken = `winenv_${process.pid}_${now}`;
+
+        const parent = NodeChildProcess.spawn(
+          process.execPath,
+          [
+            "-e",
+            "const fs=require('node:fs'),cp=require('node:child_process');const c=cp.spawn(process.execPath,['-e','setInterval(()=>{},1000)'],{detached:true,stdio:['ignore','inherit','ignore'],windowsHide:true});fs.writeFileSync(process.argv[1],String(c.pid));c.unref();",
+            pidFile,
+          ],
+          {
+            env: { ...process.env, [SETUP_ATTEMPT_ENV_VAR]: attemptToken },
+            stdio: ["ignore", "pipe", "ignore"],
+            windowsHide: true,
+          },
+        );
+        const parentExited =
+          parent.exitCode !== null || parent.signalCode !== null
+            ? Promise.resolve()
+            : new Promise<void>((resolve) => parent.once("exit", () => resolve()));
+        const grandchildPipe = parent.stdout;
+        assert.isDefined(grandchildPipe);
+        const grandchildPipeClosed = new Promise<void>((resolve) => {
+          grandchildPipe.once("close", () => resolve());
+        });
+        grandchildPipe.resume();
+        const parentPid = parent.pid!;
+        const startTime = yield* probe.captureStartTime(parentPid);
+        yield* Effect.promise(() => parentExited);
+
+        const grandchildPid = Number(NodeFS.readFileSync(pidFile, "utf8").trim());
+        assert.isTrue(Number.isInteger(grandchildPid) && grandchildPid > 1);
+        yield* Effect.addFinalizer(() =>
+          Effect.sync(() => {
+            try {
+              process.kill(grandchildPid, "SIGKILL");
+            } catch {
+              // Already exited.
+            }
+          }),
+        );
+
+        const proof = {
+          v: 1 as const,
+          token: attemptToken,
+          host,
+          pid: parentPid,
+          recordedAt: now,
+          startTime,
+          terminalId: "setup-install",
+          envMarker: true,
+        };
+        assert.strictEqual(yield* probe.checkStopped(proof), "running");
+
+        process.kill(grandchildPid, "SIGKILL");
+        yield* Effect.promise(() => grandchildPipeClosed);
+        assert.strictEqual(yield* probe.checkStopped(proof), "stopped");
+      }).pipe(Effect.scoped),
+  );
+
+  it.live.skipIf(isWindowsHost)(
+    "detects detached SIP-protected /bin/sh and /bin/sleep children without FD 9 via checkout-holder probing",
+    () =>
+      Effect.gen(function* () {
+        const probe = yield* SetupProcessProbe;
+        const now = yield* Clock.currentTimeMillis;
+        const host = probe.hostname();
+        const tempDir = yield* Effect.acquireRelease(
+          Effect.sync(() => NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "t3-setup-sip-"))),
+          (dir) =>
+            Effect.sync(() => {
+              NodeFS.rmSync(dir, { recursive: true, force: true });
+            }),
+        );
+        const lockFile = NodePath.join(tempDir, "attempt.lock");
+        NodeFS.writeFileSync(lockFile, "");
+
+        for (const [label, command, args] of [
+          [
+            "sh",
+            "/bin/sh",
+            ["-c", '/bin/sleep 60 & echo $! > "$0"; wait', NodePath.join(tempDir, "sh-child.pid")],
+          ],
+          ["sleep", "/bin/sleep", ["60"]],
+        ] as const) {
+          const pidFile = NodePath.join(tempDir, `${label}.pid`);
+          const childPidFile = NodePath.join(tempDir, "sh-child.pid");
+          const attemptToken = `sip_${label}_${process.pid}_${now}`;
+          // Spawn a shell that invokes Node to launch a detached SIP-protected binary inside
+          // tempDir WITHOUT forwarding FD 9, then both the shell and Node exit immediately.
+          const shell = NodeChildProcess.spawn(
+            "/bin/sh",
+            [
+              "-c",
+              `exec 10>&1 1>/dev/null; (export ${SETUP_ATTEMPT_ENV_VAR}="$3"; "${process.execPath}" -e "const fs=require('node:fs'),cp=require('node:child_process');const c=cp.spawn(process.argv[2],JSON.parse(process.argv[3]),{cwd:process.argv[4],detached:true,stdio:['ignore','ignore','ignore',10]});fs.writeFileSync(process.argv[1],String(c.pid));c.unref();" "$1" "$4" "$5" "$6") 9>"$2"`,
+              "sh",
+              pidFile,
+              lockFile,
+              attemptToken,
+              command,
+              JSON.stringify(args),
+              tempDir,
+            ],
+            { cwd: tempDir, detached: true, stdio: ["ignore", "pipe", "ignore"] },
+          );
+          const shellExited =
+            shell.exitCode !== null || shell.signalCode !== null
+              ? Promise.resolve()
+              : new Promise<void>((resolve) => shell.once("exit", () => resolve()));
+          const survivorPipe = shell.stdout;
+          assert.isDefined(survivorPipe);
+          const survivorPipeClosed = new Promise<void>((resolve) => {
+            survivorPipe.once("close", () => resolve());
+          });
+          survivorPipe.resume();
+          const shellPid = shell.pid!;
+          const startTime = yield* probe.captureStartTime(shellPid);
+          yield* Effect.promise(() => shellExited);
+
+          const survivorPid = Number(NodeFS.readFileSync(pidFile, "utf8").trim());
+          assert.isTrue(Number.isInteger(survivorPid) && survivorPid > 1);
+          const killSurvivors = () => {
+            for (const target of [
+              survivorPid,
+              ...(label === "sh" && NodeFS.existsSync(childPidFile)
+                ? [Number(NodeFS.readFileSync(childPidFile, "utf8").trim())]
+                : []),
+            ]) {
+              if (!Number.isInteger(target) || target <= 1) continue;
+              try {
+                process.kill(target, "SIGKILL");
+              } catch {
+                // Already exited.
+              }
+            }
+          };
+          yield* Effect.addFinalizer(() => Effect.sync(killSurvivors));
+
+          const proof = {
+            v: 1 as const,
+            token: attemptToken,
+            host,
+            pid: shellPid,
+            recordedAt: now,
+            startTime,
+            terminalId: "setup-install",
+            lockFile,
+            worktreePath: tempDir,
+            jobControlSafe: true,
+            envMarker: true,
+          };
+          assert.strictEqual(yield* probe.checkStopped(proof), "running", `${label} POSIX proof`);
+          // Also covers Fish/Nushell on macOS (no FD 9 lockfile, jobControlSafe: false).
+          assert.strictEqual(
+            yield* probe.checkStopped({ ...proof, lockFile: null, jobControlSafe: false }),
+            "running",
+            `${label} Fish/Nushell proof`,
+          );
+          // Also covers PID reuse while the detached child still runs in the checkout.
+          assert.strictEqual(
+            yield* probe.checkStopped({
+              ...proof,
+              pid: process.pid,
+              startTime: "Thu Jan 01 00:00:00 1970",
+            }),
+            "running",
+            `${label} reused-PID proof`,
+          );
+
+          killSurvivors();
+          yield* Effect.promise(() => survivorPipeClosed);
+
+          assert.strictEqual(yield* probe.checkStopped(proof), "stopped", `${label} after exit`);
+          assert.strictEqual(
+            yield* probe.checkStopped({ ...proof, lockFile: null, jobControlSafe: false }),
+            "stopped",
+            `${label} Fish/Nushell after exit`,
+          );
+        }
+      }).pipe(Effect.scoped),
+  );
+});

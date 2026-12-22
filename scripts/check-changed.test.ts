@@ -53,7 +53,6 @@ import {
   isMountExecutable,
   hostBudgetPath,
   isTestInput,
-  keepModuleCache,
   makeScopedTempDir,
   movesRenderBudget,
   runSpawner,
@@ -1070,21 +1069,6 @@ describe("check:changed", { timeout: CHECK_RUN_MS }, () => {
         warned.filter((line) => line.includes("v18: Schema differs for table other")).length,
         warnings,
       );
-    }).pipe(Effect.provide(NodeServices.layer)),
-  );
-
-  it.effect("keeps only the current install's module cache", () =>
-    Effect.gen(function* () {
-      const fs = yield* FileSystem.FileSystem;
-      const caches = NodePath.join(yield* slotDirectory, "check-changed");
-      const current = NodePath.join(caches, "current");
-      yield* keepModuleCache(current);
-      for (const install of ["earlier", "current"]) {
-        yield* fs.makeDirectory(NodePath.join(caches, install, "modules"), { recursive: true });
-      }
-      yield* keepModuleCache(current);
-      assert.deepStrictEqual(yield* fs.readDirectory(caches), ["current"]);
-      assert.deepStrictEqual(yield* fs.readDirectory(current), ["modules"]);
     }).pipe(Effect.provide(NodeServices.layer)),
   );
 
@@ -4576,6 +4560,7 @@ function launcherFixture(caller: Readonly<Record<string, string>> = {}) {
     ".github/scripts/worktree-lock.cjs",
     "packages/shared/src/windowsProcessTreeScript.ts",
     "packages/shared/src/machineCheckPolicy.ts",
+    "packages/shared/src/workspaceCapacity.ts",
     ".github/scripts/lease-queue.cjs",
     ".github/scripts/release-notes.cjs",
     ".github/scripts/git-history.cjs",
@@ -6054,6 +6039,23 @@ it("fingerprints environment reads reported by the cooperative Vite+ client, wit
   const changed = run("changed");
   expect(changed.status, changed.stdout + changed.stderr).toBe(1);
   expect(changed.stdout).toContain("FAIL  test");
+});
+
+it("leaves another install's module cache alone while running a changed test", () => {
+  using project = launcherFixture();
+  const sibling = "node_modules/.vitest-cache/check-changed/other-install/.env";
+  project.write(sibling, "locally edited");
+  project.write(
+    "fixture.test.ts",
+    `import { it, expect } from "vite-plus/test";
+    it("passes", () => expect(1).toBe(1));`,
+  );
+  const result = project.run();
+  expect(result.status, result.stdout + result.stderr).toBe(0);
+  expect(NodeFS.readFileSync(NodePath.join(project.root, sibling), "utf8")).toBe("locally edited");
+  expect(
+    NodeFS.readdirSync(NodePath.join(project.root, "node_modules/.vitest-cache/check-changed")),
+  ).toEqual(["other-install"]);
 });
 
 it("runs tests without the user's global Git config, as CI does", () => {

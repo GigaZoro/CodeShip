@@ -136,7 +136,110 @@ test("a command given an argument it does not take is refused before it takes th
   }
 });
 
-test("a landing below the free-space floor ends at once, naming the volume and its free space", async (t) => {
+test("two processes cannot spend the same free space and exit releases the claim", () => {
+  const { root } = setup();
+  try {
+    const helper = require.resolve("../../packages/shared/src/workspaceCapacity.ts");
+    const { claimWorkspaceCapacity } = require(helper);
+    const folder = path.join(root, "claims");
+    const demands = [{ id: "shared", freeBytes: 8, peakBytes: 4, rollbackBytes: 1 }];
+    const contender = () =>
+      execFileSync(
+        process.execPath,
+        [
+          "-e",
+          `
+        const { claimWorkspaceCapacity } = require(${JSON.stringify(helper)});
+        const low = claimWorkspaceCapacity(${JSON.stringify(demands)}, new Map(), ${JSON.stringify(folder)}, new Map());
+        process.stdout.write(low ? "held" : "admitted");
+      `,
+        ],
+        { encoding: "utf8", timeout: 30_000 },
+      );
+    const claims = new Map();
+    assert.equal(claimWorkspaceCapacity(demands, claims, folder, new Map()), null);
+    try {
+      assert.equal(contender(), "held");
+    } finally {
+      for (const claim of claims.values()) claim.release();
+    }
+    assert.equal(contender(), "admitted");
+    assert.equal(contender(), "admitted");
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("simultaneous landings keep private installs only until their own last use", async () => {
+  const { root, origin, git, clone, commit } = setup();
+  try {
+    const first = clone("first");
+    const second = path.join(root, "second");
+    git(first, "worktree", "add", "-q", "-b", "second", second, "origin/main");
+    fs.writeFileSync(path.join(first, "package.json"), "{}\n");
+    commit(first, "first.txt");
+    commit(second, "second.txt");
+    const firstHead = git(first, "rev-parse", "HEAD");
+    const secondHead = git(second, "rev-parse", "HEAD");
+    const marker = (directory) => path.join(directory, "node_modules", "owner");
+    const install = (directory, owner) => {
+      fs.mkdirSync(path.dirname(marker(directory)), { recursive: true });
+      fs.writeFileSync(marker(directory), owner);
+    };
+    const options = { remote: origin, warmLimit: 2 };
+    let firstInstall;
+    let secondInstall;
+    const failed = await land({
+      ...options,
+      cwd: first,
+      check: async (_turn, _base, _budget, directory) => {
+        firstInstall = directory;
+        install(directory, "first");
+        const other = await land({
+          ...options,
+          cwd: second,
+          check: (_turn, _base, _budget, otherDirectory) => {
+            secondInstall = otherDirectory;
+            assert.notEqual(otherDirectory, directory);
+            install(otherDirectory, "second");
+            return false;
+          },
+        });
+        assert.equal(other.status, "check-failed");
+        assert.equal(fs.readFileSync(marker(directory), "utf8"), "first");
+        assert.equal(fs.existsSync(secondInstall), false);
+        return false;
+      },
+    });
+    assert.equal(failed.status, "check-failed");
+    assert.equal(fs.existsSync(firstInstall), false);
+    let retryInstall;
+    const retry = await land({
+      ...options,
+      cwd: first,
+      check: (_turn, _base, _budget, directory) => {
+        retryInstall = directory;
+        assert.equal(fs.existsSync(marker(directory)), false);
+        install(directory, "retry");
+        return true;
+      },
+      finalize: ({ directory }) => {
+        assert.equal(fs.readFileSync(marker(directory), "utf8"), "retry");
+        return true;
+      },
+    });
+    assert.equal(retry.status, "landed");
+    assert.equal(fs.existsSync(retryInstall), false);
+    assert.equal(git(first, "rev-parse", "HEAD"), firstHead);
+    assert.equal(git(second, "rev-parse", "HEAD"), secondHead);
+    assert.equal(git(first, "status", "--porcelain"), "");
+    assert.equal(git(second, "status", "--porcelain"), "");
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("a landing without space for its writes ends before taking a turn", async (t) => {
   const { root, origin, git, clone, commit } = setup();
   try {
     const dir = clone("lander");
@@ -149,11 +252,9 @@ test("a landing below the free-space floor ends at once, naming the volume and i
     // The clone has room; the cache folder the warm checkouts go in, not yet made, is on a nearly full volume.
     const cache = path.join(root, "cache");
     fs.mkdirSync(cache);
-    const statfs = (folder) => ({ bavail: (folder === cache ? 5.7 : 50) * 1024 ** 2, bsize: 1024 });
+    const statfs = (folder) => ({ bavail: folder === cache ? 1 : 50 * 1024 ** 2, bsize: 1024 });
     const cacheBefore = process.env.XDG_CACHE_HOME;
-    const floorBefore = process.env.T3_LANDING_MIN_FREE_BYTES;
     process.env.XDG_CACHE_HOME = cache;
-    delete process.env.T3_LANDING_MIN_FREE_BYTES;
     let code;
     try {
       code = await main(["land", "--local"], {
@@ -164,22 +265,15 @@ test("a landing below the free-space floor ends at once, naming the volume and i
     } finally {
       if (cacheBefore === undefined) delete process.env.XDG_CACHE_HOME;
       else process.env.XDG_CACHE_HOME = cacheBefore;
-      if (floorBefore === undefined) delete process.env.T3_LANDING_MIN_FREE_BYTES;
-      else process.env.T3_LANDING_MIN_FREE_BYTES = floorBefore;
     }
 
     assert.equal(code, 1);
-    assert.ok(
-      errors.includes(
-        `landing: only 5.7 GiB free on the volume of ${cache}, below the 10.0 GiB a landing needs; free space first (remove finished worktrees with /cleanup) and land again`,
-      ),
-      errors.join("\n"),
-    );
-    assert.deepEqual(JSON.parse(logs.at(-1)), {
-      status: "low-disk",
-      folder: cache,
-      freeBytes: 5.7 * 1024 ** 3,
-    });
+    assert.ok(errors.some((line) => line.includes(cache) && line.includes("rollback")));
+    const refusal = JSON.parse(logs.at(-1));
+    assert.equal(refusal.status, "low-disk");
+    assert.equal(refusal.folder, cache);
+    assert.equal(refusal.freeBytes, 1024);
+    assert.ok(refusal.requiredBytes > refusal.freeBytes);
     assert.equal(git(origin, "rev-parse", "main"), main_);
     assert.equal(git(origin, "for-each-ref", "refs/heads/landing-lease"), "");
   } finally {
@@ -405,7 +499,7 @@ test("a partial clone's rebase that merges main's changes into every pick lands 
   }
 });
 
-test("landing lists a saved commit once with or without its checkout", () => {
+test("landing compares the last of 257 unmerged saves with or without a checkout", () => {
   const { root, git, clone, commit } = setup();
   try {
     const mine = clone("mine");
@@ -413,6 +507,7 @@ test("landing lists a saved commit once with or without its checkout", () => {
     const dir = path.join(root, "saved");
     git(mine, "worktree", "add", "-q", "-b", "saved", dir, base);
     commit(dir, "saved-only.txt");
+    const unrelated = git(dir, "rev-parse", "HEAD");
     commit(dir, "shared.txt");
     commit(mine, "shared.txt");
     const head = git(dir, "rev-parse", "HEAD");
@@ -420,13 +515,15 @@ test("landing lists a saved commit once with or without its checkout", () => {
     git(mine, "update-ref", ref, head);
     execFileSync("git", ["-C", mine, "update-ref", "--stdin"], {
       input: Array.from(
-        { length: 257 },
+        { length: 256 },
         (_, index) =>
-          `create refs/archive/t3-saved/${String(index).padStart(64, "0")}/${base} ${base}\n`,
+          `create refs/archive/t3-saved/${String(index).padStart(64, "0")}/${unrelated} ${unrelated}\n`,
       ).join(""),
       maxBuffer: GIT_OUTPUT_MAX_BYTES,
     });
-    const read = () => overlappingWorktrees({ cwd: mine, base });
+    const warnings = [];
+    const read = () =>
+      overlappingWorktrees({ cwd: mine, base, report: (message) => warnings.push(message) });
     assert.equal(read().length, 1);
     git(mine, "worktree", "remove", dir);
     assert.deepEqual(
@@ -435,6 +532,19 @@ test("landing lists a saved commit once with or without its checkout", () => {
     );
     git(mine, "update-ref", "-d", ref);
     assert.deepEqual(read(), []);
+    assert.deepEqual(warnings, []);
+    // Automatic idle saves insert `idle/` before the generation; overlap detection must recognize them too.
+    const automaticRef = `refs/archive/t3-saved/idle/${"b".repeat(64)}/${head}`;
+    git(mine, "update-ref", automaticRef, head);
+    assert.deepEqual(
+      read().map(({ files }) => files),
+      [["shared.txt"]],
+    );
+    assert.deepEqual(warnings, []);
+    git(mine, "update-ref", "-d", automaticRef);
+    git(mine, "update-ref", ref, unrelated);
+    read();
+    assert.ok(warnings.some((line) => /saved branch/.test(line)));
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }

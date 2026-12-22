@@ -14,7 +14,7 @@ import {
   type TestRunEndReason,
   type TestSpecification,
 } from "vite-plus/test/node";
-import { CHECKOUT_HEAD_ENV, relativeTestPath } from "./cached-tests.ts";
+import { CHANGED_MODULE_CACHE_ENV, CHECKOUT_HEAD_ENV, relativeTestPath } from "./cached-tests.ts";
 import { validateNestedVitestOptions } from "./cached-vitest-options.ts";
 import { SLOW_TEST_TIMEOUT_RATIO, testDurationOutlier } from "./windows-stall.ts";
 import { formatTestFailureMarker } from "../../.github/scripts/check-test-failures.cjs";
@@ -527,6 +527,10 @@ async function runCachedTestGroup(args: string[]) {
   if (filters.some((filter) => filter.includes(":"))) options.includeTaskLocation ??= true;
   if (typeof options.typecheck?.only === "boolean") options.typecheck.enabled ??= true;
   const baseTmp = allowExcluded ? NodeOS.tmpdir() : undefined;
+  if (allowExcluded && process.env[CHANGED_MODULE_CACHE_ENV]) {
+    options.fsModuleCachePath = process.env[CHANGED_MODULE_CACHE_ENV];
+    delete process.env[CHANGED_MODULE_CACHE_ENV];
+  }
   // Only check:changed passes the commit; test:cached groups don't key on HEAD.
   // Keep Git trace2 files in baseTmp so tests inspecting os.tmpdir() never see or disturb them.
   const checkGitTrace = baseTmp !== undefined ? traceCheckoutGit(baseTmp) : undefined;

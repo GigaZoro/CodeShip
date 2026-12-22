@@ -22,6 +22,7 @@ import {
   shippedThirdPartyLicenses,
   thirdPartyLicensesPlugin,
 } from "../../scripts/lib/third-party-licenses";
+import { browserTestCachePlugin } from "./vite/browserTestCache";
 import { fontPreloadPlugin } from "./vite/fontPreload";
 import { releaseNotesPlugin } from "./vite/releaseNotes";
 import { tailwindPlugins } from "./vite/tailwind";
@@ -111,6 +112,7 @@ const browserTestApiPort = 20_000 + ((Hash.string(import.meta.dirname) >>> 0) % 
 
 const browserTestProject = {
   extends: true,
+  plugins: [browserTestCachePlugin()],
   // Pre-bundle lazy browser and worker dependencies to avoid mid-run reloads.
   optimizeDeps: {
     include: [
@@ -178,6 +180,7 @@ const browserTestProject = {
 // which reads the per-scenario reports this command writes.
 const renderScenariosProject = {
   ...browserTestProject,
+  plugins: [browserTestCachePlugin()],
   test: {
     ...browserTestProject.test,
     name: "renders",

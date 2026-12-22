@@ -1,7 +1,10 @@
 // @effect-diagnostics nodeBuiltinImport:off -- Setup runs before dependencies are installed.
 import * as NodeChildProcess from "node:child_process";
+import * as NodeFS from "node:fs";
+import * as NodeCrypto from "node:crypto";
 import * as NodeFSP from "node:fs/promises";
 import * as NodePath from "node:path";
+import * as NodeSqlite from "node:sqlite";
 import * as NodeUtil from "node:util";
 import {
   checkWindowsWorktreeFiles,
@@ -10,7 +13,19 @@ import {
   windowsSetupHost,
 } from "./windows-worktree-files.ts";
 import { SETUP_STEP_LIMIT_MS, setupStep, setupStepSignal } from "./worktree-setup-progress.ts";
-import { missingSetupPath, sealSetupTrees } from "./worktree-setup-proof.ts";
+import {
+  missingSetupPath,
+  sealSetupTrees,
+  readSetupProof,
+  writeSetupProof,
+  inspectInstallCopy,
+  sameSetupFile,
+  setupProofName,
+  setupLinkParent,
+  matchesSetupProof,
+  matchesSetupFiles,
+  inspectSetupProof,
+} from "./worktree-setup-proof.ts";
 
 const GIT_OUTPUT_LIMIT = 8 * 1024 * 1024;
 const git = (cwd: string, ...args: string[]) =>
@@ -32,21 +47,40 @@ const gitStep = async (cwd: string, ...args: string[]) => {
   );
 };
 
-export const setupStatus = (cwd: string, ...paths: string[]) =>
-  git(
-    cwd,
-    "--no-optional-locks",
-    "-c",
-    "core.fsmonitor=false",
-    "-c",
-    "core.untrackedCache=false",
-    "status",
-    "--porcelain=v1",
-    "-z",
-    "--ignored=matching",
-    "--untracked-files=all",
-    ...(paths.length ? ["--", ...paths] : []),
+const setupStatusArgs = (paths: string[]) => [
+  "--no-optional-locks",
+  "-c",
+  "core.fsmonitor=false",
+  "-c",
+  "core.untrackedCache=false",
+  "status",
+  "--porcelain=v1",
+  "-z",
+  "--ignored=matching",
+  "--untracked-files=all",
+  ...(paths.length ? ["--", ...paths] : []),
+];
+export const setupStatus = (cwd: string, ...paths: string[]) => git(cwd, ...setupStatusArgs(paths));
+
+// Server cleanup and tools wake must not block the event loop on Git or fetch missing objects.
+const readGit = async (cwd: string, ...args: string[]) => {
+  const result = await execFile(
+    "git",
+    [
+      "--no-replace-objects",
+      "--no-optional-locks",
+      "-c",
+      "protocol.allow=never",
+      "-c",
+      "core.fsmonitor=false",
+      ...args,
+    ],
+    { cwd, maxBuffer: GIT_OUTPUT_LIMIT, timeout: 30_000 },
   );
+  return result.stdout.trimEnd();
+};
+const readSetupStatus = (cwd: string, ...paths: string[]) =>
+  readGit(cwd, ...setupStatusArgs(paths));
 
 export const hasSetupEntry = async (file: string) =>
   (await NodeFSP.lstat(file).catch(missingSetupPath)) !== undefined;
@@ -62,18 +96,19 @@ const lifecycle = [
 ];
 
 export const setupCheckout = async (worktree: string, project: string) => {
-  const admin = await NodeFSP.realpath(git(worktree, "rev-parse", "--absolute-git-dir"));
+  const admin = await NodeFSP.realpath(await readGit(worktree, "rev-parse", "--absolute-git-dir"));
   const common = await NodeFSP.realpath(
-    git(project, "rev-parse", "--path-format=absolute", "--git-common-dir"),
+    await readGit(project, "rev-parse", "--path-format=absolute", "--git-common-dir"),
   );
   if (
     NodePath.dirname(admin) !== NodePath.join(common, "worktrees") ||
-    (await NodeFSP.realpath(git(project, "rev-parse", "--absolute-git-dir"))) !== common ||
-    (await NodeFSP.realpath(git(project, "rev-parse", "--show-toplevel"))) !== project ||
+    (await NodeFSP.realpath(await readGit(project, "rev-parse", "--absolute-git-dir"))) !==
+      common ||
+    (await NodeFSP.realpath(await readGit(project, "rev-parse", "--show-toplevel"))) !== project ||
     (await NodeFSP.stat(worktree)).dev !== (await NodeFSP.stat(admin)).dev
   )
     return null;
-  const head = git(worktree, "rev-parse", "--verify", "HEAD");
+  const head = await readGit(worktree, "rev-parse", "--verify", "HEAD");
   return { admin, head };
 };
 
@@ -165,8 +200,8 @@ const workspaceModuleRoots = (manifests: readonly string[]) =>
       .map((name) => name.slice(0, -"package.json".length) + "node_modules"),
   ]);
 
-const localWorkspaceManifests = (cwd: string) => {
-  const files = git(cwd, "ls-files", "--cached", "--others", "--exclude-standard", "-z")
+const localWorkspaceManifests = async (cwd: string) => {
+  const files = (await readGit(cwd, "ls-files", "--cached", "--others", "--exclude-standard", "-z"))
     .split("\0")
     .filter(Boolean);
   return workspaceManifests(cwd, files);
@@ -184,13 +219,13 @@ export const windowsInstallInputsUnchanged = async (cwd: string, head: string) =
     ":(glob)**/*.tgz",
   ];
   if (
-    git(cwd, "ls-files", "-v", "-z", "--", ...trackedInputs)
+    (await readGit(cwd, "ls-files", "-v", "-z", "--", ...trackedInputs))
       .split("\0")
       .some((entry) => entry && !entry.startsWith("H "))
   )
     return false;
   if (
-    git(
+    await readGit(
       cwd,
       "--no-optional-locks",
       "-c",
@@ -215,7 +250,7 @@ export const windowsInstallInputsUnchanged = async (cwd: string, head: string) =
       NodePath.posix.join(folder, name),
     ),
   );
-  return setupStatus(cwd, ...possibleInputs, "patches", "apps/mobile/deps") === "";
+  return (await readSetupStatus(cwd, ...possibleInputs, "patches", "apps/mobile/deps")) === "";
 };
 
 export const windowsInstallTargetsSafe = async (cwd: string, verified: ReadonlySet<string>) => {
@@ -492,4 +527,643 @@ export const installWorktreeDependencies = async (
     else if (stage) await removeWindowsDependencyStage(staging, stage.ino);
     else await NodeFSP.rm(staging, { recursive: true, force: true });
   }
+};
+
+// The archive lives beside the original proof so existing release checks keep
+// the Git registration until a tools consumer has taken the install back.
+const idleName = "t3-idle-install-v1";
+const archiveName = "dependencies.tar.gz";
+const receiptName = "receipt";
+const restoreJournalName = "restore-journal.json";
+type SetupProofRecord = NonNullable<Awaited<ReturnType<typeof readSetupProof>>>;
+type SealedSetupTrees = Awaited<ReturnType<typeof sealSetupTrees>>;
+interface RestoreJournal {
+  readonly v: 1;
+  readonly digest: string;
+  readonly hash: string;
+  readonly names: readonly string[];
+  readonly next: SetupProofRecord;
+  readonly roots: Record<string, SealedSetupTrees>;
+}
+
+const isRestoreJournal = (value: unknown): value is RestoreJournal => {
+  if (!value || typeof value !== "object") return false;
+  const candidate = value as Record<string, unknown>;
+  return (
+    candidate.v === 1 &&
+    typeof candidate.digest === "string" &&
+    /^[a-f0-9]{64}$/.test(candidate.digest) &&
+    typeof candidate.hash === "string" &&
+    /^[a-f0-9]{64}$/.test(candidate.hash) &&
+    Array.isArray(candidate.names) &&
+    candidate.names.every((name) => typeof name === "string" && name.length > 0) &&
+    typeof candidate.next === "object" &&
+    candidate.next !== null &&
+    typeof candidate.roots === "object" &&
+    candidate.roots !== null
+  );
+};
+
+const writeRestoreJournal = async (folder: string, journal: RestoreJournal) => {
+  const temp = NodePath.join(folder, `${restoreJournalName}.tmp`);
+  const target = NodePath.join(folder, restoreJournalName);
+  await NodeFSP.writeFile(temp, JSON.stringify(journal), { mode: 0o600, flush: true });
+  await syncSetupPath(temp);
+  await NodeFSP.rename(temp, target);
+  await syncSetupPath(folder);
+};
+
+const readRestoreJournal = async (folder: string): Promise<RestoreJournal | null> => {
+  const file = NodePath.join(folder, restoreJournalName);
+  const stat = await NodeFSP.lstat(file).catch(missingSetupPath);
+  if (!stat) return null;
+  if (!stat.isFile() || stat.nlink !== 1 || stat.size > 4 * 1024 * 1024)
+    throw new Error("Unknown offline setup restore journal");
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(await NodeFSP.readFile(file, "utf8"));
+  } catch {
+    throw new Error("Unreadable offline setup restore journal");
+  }
+  if (!isRestoreJournal(parsed)) throw new Error("Invalid offline setup restore journal");
+  return parsed;
+};
+const signalForInstall = () => AbortSignal.timeout(SETUP_STEP_LIMIT_MS);
+const regularInput = async (cwd: string, name: string) => {
+  const file = NodePath.join(cwd, name);
+  const stat = await NodeFSP.lstat(file).catch(missingSetupPath);
+  return stat?.isFile() && (await NodeFSP.realpath(file)) === file;
+};
+const offlineInputs = async (cwd: string, head: string) =>
+  (await Promise.all(installManifests.map((name) => regularInput(cwd, name)))).every(Boolean) &&
+  (await windowsInstallInputsUnchanged(cwd, head));
+
+const archiveDigest = async (file: string) => {
+  const stat = await NodeFSP.lstat(file, { bigint: true });
+  if (!stat.isFile() || stat.nlink !== 1n || stat.size > 20n * 1024n ** 3n)
+    throw new Error("Unverified offline setup file");
+  const hash = NodeCrypto.createHash("sha256");
+  const stream = NodeFS.createReadStream(file, { signal: signalForInstall() });
+  for await (const chunk of stream) hash.update(chunk);
+  if (!sameSetupFile(stat, await NodeFSP.lstat(file, { bigint: true })))
+    throw new Error("Offline setup file changed");
+  return hash.digest("hex");
+};
+
+const syncSetupPath = async (file: string) => {
+  const handle = await NodeFSP.open(file, NodeFS.constants.O_RDONLY | NodeFS.constants.O_NOFOLLOW);
+  try {
+    await handle.sync();
+    return await handle.stat({ bigint: true });
+  } finally {
+    await handle.close();
+  }
+};
+
+const unchanged = async (file: string, original: NodeFS.BigIntStats) => {
+  const current = await NodeFSP.lstat(file, { bigint: true }).catch(missingSetupPath);
+  return current?.isFile() === true && current.nlink === 1n && sameSetupFile(original, current);
+};
+
+const installedStatus = (
+  worktree: string,
+  proof: NonNullable<Awaited<ReturnType<typeof readSetupProof>>>,
+) =>
+  readSetupStatus(
+    worktree,
+    ...Object.keys(proof.modules),
+    ".t3",
+    ...proof.links.map((link) => link.name),
+  );
+
+// An explicit setup can run outside the server's workspace lease. A process
+// exit must release this lock without expiring a slow, live restore.
+const lockName = "operation";
+const lockOfflineInstall = async (folder: string, create = false) => {
+  const file = NodePath.join(folder, lockName);
+  if (create) await NodeFSP.writeFile(file, "", { flag: "wx", mode: 0o600 });
+  const stat = await NodeFSP.lstat(file, { bigint: true });
+  if (!stat.isFile() || stat.nlink !== 1n || stat.size !== 0n || (stat.mode & 0o077n) !== 0n)
+    throw new Error("Unknown offline setup lock");
+  const db = new NodeSqlite.DatabaseSync(file, { timeout: 0 });
+  try {
+    db.exec("PRAGMA journal_mode=MEMORY; BEGIN EXCLUSIVE");
+    if (!(await unchanged(file, stat))) throw new Error("Setup lock changed");
+    return db;
+  } catch (cause) {
+    db.close();
+    throw new Error("The offline setup is busy or cannot be locked", { cause });
+  }
+};
+
+const withIdleInstall = async <T>(
+  projectRoot: string,
+  worktree: string,
+  use: (receipt: NonNullable<Awaited<ReturnType<typeof readIdleReceipt>>>) => T | Promise<T>,
+): Promise<T | null> => {
+  if (windowsSetupHost) return null;
+  const gitFile = NodePath.join(worktree, ".git");
+  const stat = await NodeFSP.lstat(gitFile).catch(missingSetupPath);
+  if (!stat?.isFile() || stat.size > 8192) return null;
+  const pointer = /^gitdir: (.+)\r?\n?$/.exec(await NodeFSP.readFile(gitFile, "utf8"));
+  if (!pointer) return null;
+  const folder = NodePath.join(NodePath.resolve(worktree, pointer[1]!), idleName);
+  const info = await NodeFSP.lstat(folder).catch(missingSetupPath);
+  if (!info) return null;
+  const ctx = await setupCheckout(worktree, projectRoot);
+  if (
+    !ctx ||
+    !info.isDirectory() ||
+    (info.mode & 0o077) !== 0 ||
+    (await NodeFSP.realpath(folder)) !== NodePath.join(ctx.admin, idleName)
+  )
+    throw new Error("Unverified offline setup location");
+  // Recover cleanly if an earlier cleanup crashed between unlinking the lock and rmdir(folder).
+  if ((await NodeFSP.readdir(folder)).length === 0) {
+    try {
+      await NodeFSP.rmdir(folder);
+      return null;
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code;
+      if (code === "ENOENT") return null;
+      if (code !== "ENOTEMPTY" && code !== "EEXIST") throw error;
+    }
+  }
+  const lock = await lockOfflineInstall(folder);
+  try {
+    const receipt = await readIdleReceipt(ctx.admin, projectRoot, worktree, folder);
+    return receipt ? await use(receipt) : null;
+  } finally {
+    lock.close();
+  }
+};
+
+const readIdleReceipt = async (
+  admin: string,
+  projectRoot: string,
+  worktree: string,
+  folder: string,
+) => {
+  const proof = await readSetupProof(admin, projectRoot, worktree);
+  const journal = await readRestoreJournal(folder);
+  // If setup stopped before moving any roots (and no restore journal exists), a complete
+  // original is still usable; leave the interrupted copy untouched for inspection.
+  if (
+    !journal &&
+    proof &&
+    (await hasSetupEntry(NodePath.join(worktree, "node_modules"))) &&
+    (await matchesSetupProof(
+      proof,
+      worktree,
+      await installedStatus(worktree, proof),
+      signalForInstall(),
+    ))
+  )
+    return null;
+  const receipt = NodePath.join(folder, receiptName);
+  const receiptStat = await NodeFSP.lstat(receipt);
+  const folderEntries = (await NodeFSP.readdir(folder)).sort();
+  const baseEntries = [archiveName, receiptName, lockName];
+  const journalExtras = new Set([
+    ...baseEntries,
+    restoreJournalName,
+    `${restoreJournalName}.tmp`,
+    setupProofName,
+    "updated-proof",
+  ]);
+  const validFolderEntries = journal
+    ? baseEntries.every((name) => folderEntries.includes(name)) &&
+      folderEntries.every((name) => journalExtras.has(name))
+    : baseEntries.every((name) => folderEntries.includes(name)) &&
+      folderEntries.every(
+        (name) => baseEntries.includes(name) || name === `${restoreJournalName}.tmp`,
+      );
+  if (
+    !proof ||
+    proof.inPlace ||
+    !receiptStat.isFile() ||
+    receiptStat.size > 1024 ||
+    receiptStat.nlink !== 1 ||
+    !validFolderEntries
+  )
+    throw new Error("Incomplete offline setup");
+  const record = (await NodeFSP.readFile(receipt, "utf8")).split("\n");
+  const [marker, digest, hash, amount] = record;
+  const peakBytes = Number(amount);
+  if (
+    record.length !== 4 ||
+    marker !== proof.marker.trim() ||
+    !digest ||
+    !hash ||
+    ![digest, hash].every((x) => /^[a-f0-9]{64}$/.test(x)) ||
+    !Number.isSafeInteger(peakBytes) ||
+    peakBytes <= 0
+  )
+    throw new Error("Unknown offline setup receipt");
+  return {
+    proof,
+    journal,
+    folder,
+    archive: NodePath.join(folder, archiveName),
+    receipt,
+    admin,
+    digest,
+    hash,
+    peakBytes,
+  };
+};
+
+export const idleInstallBytes = async (projectRoot: string, worktree: string) =>
+  withIdleInstall(projectRoot, worktree, (receipt) => receipt.peakBytes);
+
+const archiveStep = async (cwd: string, args: string[], signal: AbortSignal) => {
+  const { stderr } = await execFile("/usr/bin/tar", args, {
+    cwd,
+    signal,
+    env: { PATH: "/usr/bin:/bin", COPYFILE_DISABLE: "1" },
+    maxBuffer: GIT_OUTPUT_LIMIT,
+  });
+  if (stderr) throw new Error("The offline setup copy could not be verified");
+};
+
+const moveInstall = async (
+  source: string,
+  target: string,
+  names: string[],
+  onAfterEachMove?: (name: string, index: number) => Promise<void> | void,
+) => {
+  const moved: string[] = [];
+  const device = (await NodeFSP.lstat(target, { bigint: true })).dev;
+  const move = async (from: string, to: string, name: string) => {
+    const dest = NodePath.join(to, name);
+    if (
+      !(await setupLinkParent(to, name, device)) ||
+      !(await setupLinkParent(from, name, device)) ||
+      (await hasSetupEntry(dest)) ||
+      !(await NodeFSP.lstat(NodePath.join(from, name))).isDirectory()
+    )
+      throw new Error("Setup target changed");
+    await NodeFSP.rename(NodePath.join(from, name), dest);
+  };
+  const rollback = async () => {
+    for (const name of moved.reverse()) await move(target, source, name);
+  };
+  let hookError: unknown = null;
+  try {
+    for (let index = 0; index < names.length; index++) {
+      const name = names[index]!;
+      await move(source, target, name);
+      moved.push(name);
+      if (onAfterEachMove) {
+        try {
+          await onAfterEachMove(name, index);
+        } catch (error) {
+          // A test-injected crash hook aborts without in-memory rollback to mirror a hard crash.
+          hookError = error;
+          throw error;
+        }
+      }
+    }
+    return rollback;
+  } catch (error) {
+    if (error !== hookError) await rollback();
+    throw error;
+  }
+};
+
+export const releaseIdleInstall = async (
+  projectRoot: string,
+  worktree: string,
+  beforeRemove: () => Promise<boolean>,
+  reserveCopy?: (bytes: number) => Promise<boolean>,
+) => {
+  if (
+    windowsSetupHost ||
+    !(await regularInput(worktree, ".t3/setup-done")) ||
+    !(await regularInput(worktree, ".git"))
+  )
+    return false;
+  const ctx = await setupCheckout(worktree, projectRoot);
+  if (!ctx) return false;
+  const folder = NodePath.join(ctx.admin, idleName);
+  if (await hasSetupEntry(folder)) return false;
+  const proof = await readSetupProof(ctx.admin, projectRoot, worktree);
+  if (
+    !proof ||
+    proof.inPlace ||
+    !proof.cacheSlots ||
+    !proof.posixMetadataV1 ||
+    !proof.markerMetadataV1 ||
+    !(await offlineInputs(worktree, proof.head))
+  )
+    return false;
+  const signal = signalForInstall();
+  const names = Object.keys(proof.modules);
+  const inputsIntact = async () =>
+    JSON.stringify(await readSetupProof(ctx.admin, projectRoot, worktree)) ===
+      JSON.stringify(proof) && (await offlineInputs(worktree, proof.head));
+  // Scope Git's view to the generated paths. Dirty sources must never enter the archive.
+  const intact = async () =>
+    matchesSetupProof(proof, worktree, await installedStatus(worktree, proof), signal);
+  if (!(await intact())) return false;
+  const copy = await inspectInstallCopy(worktree, proof, signal, true);
+  if (!copy || copy.uniqueBytes <= 8192) return false;
+  const needed = 2 * copy.peakBytes + 1024 * 1024;
+  const { bavail, bsize } = await NodeFSP.statfs(ctx.admin);
+  if (!(bavail * bsize >= needed) || (reserveCopy && !(await reserveCopy(needed)))) return false;
+
+  const archive = NodePath.join(folder, archiveName);
+  const receipt = NodePath.join(folder, receiptName);
+  const trial = NodePath.join(folder, "trial");
+  const detached = NodePath.join(ctx.admin, idleName + "-original");
+  if (await hasSetupEntry(detached)) return false;
+  await NodeFSP.mkdir(folder, { mode: 0o700 });
+  const lock = await lockOfflineInstall(folder, true);
+  let retain = false;
+  let archiveStamp: NodeFS.BigIntStats | undefined;
+  let receiptStamp: NodeFS.BigIntStats | undefined;
+  try {
+    await archiveStep(worktree, ["-czf", archive, "--", ...names], signal);
+    archiveStamp = await syncSetupPath(archive);
+    if (Number(archiveStamp.blocks) * 512 + 4096 >= 0.8 * copy.uniqueBytes) return false;
+    const hash = await archiveDigest(archive);
+    await NodeFSP.mkdir(trial);
+    await archiveStep(trial, ["-xpf", archive], signal);
+    if ((await inspectInstallCopy(trial, proof, signal, false))?.digest !== copy.digest)
+      return false;
+    await NodeFSP.rm(trial, { recursive: true });
+    await NodeFSP.writeFile(
+      receipt,
+      [proof.marker.trim(), copy.digest, hash, copy.peakBytes].join("\n"),
+      { mode: 0o600, flag: "wx", flush: true },
+    );
+    receiptStamp = await syncSetupPath(receipt);
+    await syncSetupPath(folder);
+    await syncSetupPath(ctx.admin);
+    if (
+      !(await inputsIntact()) ||
+      !(await intact()) ||
+      !(await beforeRemove()) ||
+      !(await unchanged(receipt, receiptStamp)) ||
+      !(await unchanged(archive, archiveStamp))
+    )
+      return false;
+    await NodeFSP.mkdir(detached, { mode: 0o700 });
+    for (const name of names)
+      await NodeFSP.mkdir(NodePath.dirname(NodePath.join(detached, name)), { recursive: true });
+    retain = true;
+    const undo = await moveInstall(worktree, detached, names);
+    let verified = false;
+    try {
+      verified =
+        (await inspectInstallCopy(detached, proof, signal, "detached"))?.digest === copy.digest &&
+        (await archiveDigest(archive)) === hash &&
+        (await inputsIntact()) &&
+        (await beforeRemove()) &&
+        (await unchanged(receipt, receiptStamp)) &&
+        (await unchanged(archive, archiveStamp));
+    } finally {
+      if (!verified) {
+        await undo();
+        await NodeFSP.rm(detached, { recursive: true });
+        retain = false;
+      }
+    }
+    if (!verified) return false;
+    await NodeFSP.rm(detached, { recursive: true });
+    return true;
+  } finally {
+    lock.close();
+    if (!retain) {
+      await NodeFSP.rm(trial, { recursive: true, force: true });
+      if (archiveStamp && (await unchanged(archive, archiveStamp))) await NodeFSP.unlink(archive);
+      if (receiptStamp && (await unchanged(receipt, receiptStamp))) await NodeFSP.unlink(receipt);
+      await NodeFSP.unlink(NodePath.join(folder, lockName));
+      await NodeFSP.rmdir(folder);
+    }
+  }
+};
+
+export interface RestoreIdleInstallOptions {
+  /** Test-only hook for injecting hard-crash boundaries during restore reconciliation. */
+  readonly onStage?: (
+    stage: "after-journal" | "after-first-move" | "after-all-moves" | "after-proof-publish",
+  ) => Promise<void> | void;
+}
+
+const cleanupIdleFolder = async (folder: string, archive: string, receipt: string) => {
+  await NodeFSP.rm(NodePath.join(folder, restoreJournalName), { force: true });
+  await NodeFSP.rm(NodePath.join(folder, `${restoreJournalName}.tmp`), { force: true });
+  await NodeFSP.rm(NodePath.join(folder, setupProofName), { force: true });
+  await NodeFSP.rm(NodePath.join(folder, "updated-proof"), { force: true });
+  await NodeFSP.unlink(archive);
+  await NodeFSP.unlink(receipt);
+  await NodeFSP.unlink(NodePath.join(folder, lockName));
+  await NodeFSP.rmdir(folder);
+};
+
+const sealRootsIndividually = async (
+  root: string,
+  names: readonly string[],
+  signal: AbortSignal,
+): Promise<Record<string, SealedSetupTrees>> => {
+  const roots: Record<string, SealedSetupTrees> = {};
+  for (const name of names) {
+    roots[name] = await sealSetupTrees(root, [name], signal);
+  }
+  return roots;
+};
+
+export const restoreIdleInstall = async (
+  projectRoot: string,
+  worktree: string,
+  options?: RestoreIdleInstallOptions,
+) => {
+  return (
+    (await withIdleInstall(projectRoot, worktree, async (idle) => {
+      const { proof, journal, admin, archive, folder, receipt, digest, hash } = idle;
+      const signal = signalForInstall();
+      const names = Object.keys(proof.modules);
+      const inputsValid = async () =>
+        (await offlineInputs(worktree, proof.head)) &&
+        JSON.stringify(await readSetupProof(admin, projectRoot, worktree)) ===
+          JSON.stringify(proof);
+      if (!(await inputsValid()) || (await archiveDigest(archive)) !== hash)
+        throw new Error("The offline setup inputs have changed");
+
+      // Crash after proof publication but before deleting the idle folder: verify and finish cleanup.
+      if (
+        journal &&
+        journal.digest === digest &&
+        journal.hash === hash &&
+        JSON.stringify(journal.names) === JSON.stringify(names) &&
+        JSON.stringify(proof) === JSON.stringify(journal.next)
+      ) {
+        if (
+          !(await matchesSetupProof(
+            proof,
+            worktree,
+            await installedStatus(worktree, proof),
+            signal,
+          ))
+        )
+          throw new Error("Restored install changed during setup");
+        await cleanupIdleFolder(folder, archive, receipt);
+        return true;
+      }
+
+      const missing: string[] = [];
+      const keptRoots: Record<string, SealedSetupTrees> = {};
+      if (journal) {
+        if (
+          journal.digest !== digest ||
+          journal.hash !== hash ||
+          JSON.stringify(journal.names) !== JSON.stringify(names)
+        )
+          throw new Error("The offline setup restore journal does not match its receipt");
+        for (const name of names) {
+          const present = await hasSetupEntry(NodePath.join(worktree, name));
+          if (!present) {
+            missing.push(name);
+            continue;
+          }
+          const sealedRoot = journal.roots[name];
+          if (!sealedRoot) throw new Error("Restored install changed during setup");
+          const rootProof: SetupProofRecord = { ...proof, ...sealedRoot };
+          if (!(await matchesSetupFiles(rootProof, worktree, signal)))
+            throw new Error("Restored install changed during setup");
+          keptRoots[name] = sealedRoot;
+        }
+      } else {
+        const stillAbsent =
+          (await inspectSetupProof(
+            proof,
+            worktree,
+            await installedStatus(worktree, proof),
+            signal,
+            "release",
+          )) === "absent";
+        if (!stillAbsent) throw new Error("The offline setup inputs have changed");
+        missing.push(...names);
+      }
+
+      let next: SetupProofRecord;
+      const trial = await NodeFSP.mkdtemp(NodePath.join(admin, idleName + "-restore-"));
+      try {
+        if (missing.length > 0) {
+          await archiveStep(trial, ["-xpf", archive], signal);
+          if ((await inspectInstallCopy(trial, proof, signal, false))?.digest !== digest)
+            throw new Error("The offline setup no longer matches its proof");
+          const trialSealed = await sealSetupTrees(trial, missing, signal);
+          if (!trialSealed.posixMetadataV1)
+            throw new Error("The offline setup no longer matches its proof");
+          const missingRoots = await sealRootsIndividually(trial, missing, signal);
+          const mergedModules: Record<string, string> = {};
+          const mergedCacheSlots: Record<string, number> = {};
+          for (const name of names) {
+            const source = keptRoots[name] ?? missingRoots[name];
+            if (!source) throw new Error("The offline setup no longer matches its proof");
+            mergedModules[name] = source.modules[name]!;
+            if (source.cacheSlots?.[name] !== undefined) {
+              mergedCacheSlots[name] = source.cacheSlots[name]!;
+            }
+          }
+          const mergedNext: SetupProofRecord =
+            missing.length === names.length
+              ? { ...proof, ...trialSealed }
+              : {
+                  ...proof,
+                  modules: mergedModules,
+                  cacheSlots: mergedCacheSlots,
+                  posixMetadataV1: undefined,
+                };
+          const mergedRoots = { ...keptRoots, ...missingRoots };
+          if (
+            (await archiveDigest(archive)) !== hash ||
+            !(await inputsValid()) ||
+            (await Promise.all(missing.map((n) => hasSetupEntry(NodePath.join(worktree, n))))).some(
+              Boolean,
+            )
+          )
+            throw new Error("The offline setup no longer matches its proof");
+          await writeRestoreJournal(folder, {
+            v: 1,
+            digest,
+            hash,
+            names,
+            next: mergedNext,
+            roots: mergedRoots,
+          });
+          await options?.onStage?.("after-journal");
+          await moveInstall(trial, worktree, missing, async (_name, index) => {
+            if (index === 0 && missing.length > 1) {
+              await options?.onStage?.("after-first-move");
+            }
+          });
+          await options?.onStage?.("after-all-moves");
+          // Verify every already-kept and newly moved root against its sealed identity before sealing combined metadata.
+          for (const name of names) {
+            const expectedRoot: SetupProofRecord = { ...proof, ...mergedRoots[name]! };
+            if (!(await matchesSetupFiles(expectedRoot, worktree, signal)))
+              throw new Error("Restored install changed during setup");
+          }
+          next =
+            missing.length === names.length
+              ? mergedNext
+              : { ...proof, ...(await sealSetupTrees(worktree, names, signal)) };
+          if (!next.posixMetadataV1) throw new Error("Restored install changed during setup");
+          if (missing.length !== names.length) {
+            await writeRestoreJournal(folder, {
+              v: 1,
+              digest,
+              hash,
+              names,
+              next,
+              roots: mergedRoots,
+            });
+          }
+        } else {
+          // Every root was moved before the prior crash and matched its journal identity.
+          const candidateNext = journal!.next;
+          next = candidateNext.posixMetadataV1
+            ? candidateNext
+            : { ...proof, ...(await sealSetupTrees(worktree, names, signal)) };
+          if (!next.posixMetadataV1) throw new Error("Restored install changed during setup");
+          if (next !== candidateNext) {
+            await writeRestoreJournal(folder, {
+              v: 1,
+              digest,
+              hash,
+              names,
+              next,
+              roots: journal!.roots,
+            });
+          }
+        }
+        if (
+          !(await matchesSetupFiles(next, worktree, signal)) ||
+          (await inspectInstallCopy(worktree, next, signal, true))?.digest !== digest
+        )
+          throw new Error("Restored install changed during setup");
+        const temporary = NodePath.join(folder, "updated-proof");
+        await writeSetupProof(folder, temporary, next);
+        await syncSetupPath(NodePath.join(folder, setupProofName));
+        if (
+          JSON.stringify(await readSetupProof(admin, projectRoot, worktree)) !==
+          JSON.stringify(proof)
+        )
+          throw new Error("The setup proof changed during recovery");
+        await NodeFSP.rename(
+          NodePath.join(folder, setupProofName),
+          NodePath.join(admin, setupProofName),
+        );
+        await syncSetupPath(admin);
+        await options?.onStage?.("after-proof-publish");
+      } finally {
+        await NodeFSP.rm(trial, { recursive: true, force: true });
+      }
+      await cleanupIdleFolder(folder, archive, receipt);
+      return true;
+    })) ?? false
+  );
 };
