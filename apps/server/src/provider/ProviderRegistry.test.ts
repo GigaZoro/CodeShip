@@ -3672,7 +3672,11 @@ it.layer(
             fundingForWorkspace: ({ cwd }) =>
               cwd === "/fault"
                 ? Effect.die(new Error("sensitive-provider-error"))
-                : Effect.succeed("included"),
+                : cwd === "/busy"
+                  ? Effect.succeed("included" as const).pipe(Effect.delay("20 seconds"))
+                  : cwd === "/stuck"
+                    ? Effect.never
+                    : Effect.succeed("included"),
             autoCatalogForCwd: (cwd) =>
               Effect.gen(function* () {
                 if (cwd === "/timeout")
@@ -3800,6 +3804,28 @@ it.layer(
             yield* TestClock.adjust(60_001);
             assert.isNull(yield* lookup("/workspace", true));
             assert.strictEqual(yield* registry.observedWorkspaceFunding!(input), "unknown");
+            // regression: a loaded machine answered after 9 s, and the chosen account's turn was refused
+            const stuck = registry.observeAutoStartFunding!({ ...input, cwd: "/stuck" }).pipe(
+              Effect.catchTags({
+                AutoStartAccountUnanswered: ({ _tag }) => Effect.succeed(_tag),
+              }),
+            );
+            const reads = yield* Effect.all(
+              [
+                registry.fundingForWorkspace!({ ...input, cwd: "/busy" }),
+                registry.observeAutoStartFunding!({ ...input, cwd: "/busy" }),
+                stuck,
+                registry.observeAutoStartFunding!({ ...input, cwd: "/fault" }),
+              ],
+              { concurrency: "unbounded" },
+            ).pipe(Effect.forkChild({ startImmediately: true }));
+            yield* TestClock.adjust("60 seconds");
+            assert.deepStrictEqual(yield* Fiber.join(reads), [
+              "unknown",
+              "included",
+              "AutoStartAccountUnanswered",
+              "unknown",
+            ]);
           }).pipe(Effect.provide(runtimeServices));
         }),
     );

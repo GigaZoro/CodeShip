@@ -247,7 +247,11 @@ describe("autoQuotaCapacities", () => {
           observedAt: null,
           inventory: "unknown",
         };
-        const evaluate = (fresh: ServerProvider | null, funding: ServerProviderFunding) =>
+        const verify = (
+          fresh: ServerProvider | null,
+          funding: Effect.Effect<ServerProviderFunding, AutoStartAccountUnanswered>,
+          online = true,
+        ) =>
           verifyInitializedAutoRoute({
             projectId,
             threadId,
@@ -256,13 +260,13 @@ describe("autoQuotaCapacities", () => {
             registered: new Set([account.instanceId]),
             registry: {
               observeAutoStartAccount: () => Effect.succeed(fresh),
-              fundingForWorkspace: (input) => {
+              observeAutoStartFunding: (input) => {
                 expect([input.provider.instanceId, input.model, input.cwd]).toEqual([
                   account.instanceId,
                   "beta",
                   "/selected/worktree",
                 ]);
-                return Effect.succeed(funding);
+                return funding;
               },
             },
             accounts: {
@@ -271,11 +275,9 @@ describe("autoQuotaCapacities", () => {
                 return Effect.succeed(candidates);
               },
             },
-          }).pipe(
-            Effect.option,
-            Effect.map(Option.isSome),
-            Effect.provideService(NetworkProbe, Effect.succeed(true)),
-          );
+          }).pipe(Effect.provideService(NetworkProbe, Effect.succeed(online)));
+        const evaluate = (fresh: ServerProvider | null, funding: ServerProviderFunding) =>
+          verify(fresh, Effect.succeed(funding)).pipe(Effect.option, Effect.map(Option.isSome));
         expect(yield* evaluate(account, "included")).toBe(true);
         expect(yield* evaluate(account, "metered")).toBe(false);
         expect(
@@ -284,6 +286,14 @@ describe("autoQuotaCapacities", () => {
         const { usageLimits: _unidentified, ...withoutLoginEvidence } = account;
         expect(yield* evaluate(withoutLoginEvidence, "included")).toBe(false);
         expect(yield* evaluate(null, "included")).toBe(false);
+        // An unanswered check retries instead of refusing the account.
+        const unanswered = Effect.fail(new AutoStartAccountUnanswered());
+        expect(yield* Effect.flip(verify(account, unanswered))).toBeInstanceOf(
+          AutoStartAccountUnanswered,
+        );
+        expect(yield* Effect.flip(verify(account, unanswered, false))).toBeInstanceOf(
+          AutoAccountCheckOfflineError,
+        );
       }),
   );
 
