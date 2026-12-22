@@ -1,5 +1,6 @@
 import { assert, it } from "@effect/vitest";
 import { ProjectId, ThreadId } from "@t3tools/contracts/baseSchemas";
+import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 
@@ -11,6 +12,8 @@ const REQUEST: RepoSlotReservations.SlotReservationRequest = {
   projectId: ProjectId.make("project:codeship"),
   repositoryKeys: ["github.com/gigazoro/codeship"],
   slots: 2,
+  seats: 2,
+  delegatingThreadId: ThreadId.make("thread:blocker"),
   scopeKey: "AB#12524",
   checkoutPath: "/wt/codeship",
   createsWorktree: true,
@@ -38,4 +41,56 @@ it.effect("keeps a place, its renewal and its offer across restarts until it is 
     yield* afterRestart(({ take }) => take(REQUEST.requesterThreadId, REQUEST.projectId));
     assert.deepStrictEqual(yield* afterRestart(({ list }) => list), []);
   }).pipe(Effect.provide(SqlitePersistence.layerMemory)),
+);
+
+it.effect("keeps seat-only unit-joining reservations (slots: 0) across restarts", () =>
+  Effect.gen(function* () {
+    const seatOnly: RepoSlotReservations.SlotReservationRequest = {
+      ...REQUEST,
+      slots: 0,
+      seats: 1,
+    };
+    yield* afterRestart(({ register }) => register(seatOnly, 1_000));
+
+    assert.deepStrictEqual(yield* afterRestart(({ list }) => list), [
+      { ...seatOnly, sinceMs: 1_000, renewedAtMs: 1_000 },
+    ]);
+  }).pipe(Effect.provide(SqlitePersistence.layerMemory)),
+);
+
+it.effect("resets sinceMs when registering after OFFER_HOLD or RESERVATION_LAPSE expires", () =>
+  Effect.gen(function* () {
+    const reservations = yield* RepoSlotReservations.RepoSlotReservations;
+
+    const first = yield* reservations.register(REQUEST, 1_000);
+    yield* reservations.offer(first, 2_000, Effect.succeed(true));
+    const afterOfferExpired = 2_000 + Duration.toMillis(RepoSlotReservations.OFFER_HOLD);
+    const reregisteredAfterOffer = yield* reservations.register(REQUEST, afterOfferExpired);
+    assert.strictEqual(reregisteredAfterOffer.sinceMs, afterOfferExpired);
+    assert.isUndefined(reregisteredAfterOffer.offeredAtMs);
+
+    const afterLapse =
+      afterOfferExpired + Duration.toMillis(RepoSlotReservations.RESERVATION_LAPSE);
+    const reregisteredAfterLapse = yield* reservations.register(REQUEST, afterLapse);
+    assert.strictEqual(reregisteredAfterLapse.sinceMs, afterLapse);
+  }).pipe(Effect.provide(RepoSlotReservations.layerMemory)),
+);
+
+it.effect("orders same-millisecond reservations deterministically", () =>
+  Effect.gen(function* () {
+    const reservations = yield* RepoSlotReservations.RepoSlotReservations;
+    yield* reservations.register(
+      { ...REQUEST, requesterThreadId: ThreadId.make("thread:z-second") },
+      5_000,
+    );
+    yield* reservations.register(
+      { ...REQUEST, requesterThreadId: ThreadId.make("thread:a-first") },
+      5_000,
+    );
+
+    assert.deepStrictEqual(
+      (yield* reservations.list).map((place) => place.requesterThreadId),
+      [ThreadId.make("thread:a-first"), ThreadId.make("thread:z-second")],
+    );
+  }).pipe(Effect.provide(RepoSlotReservations.layerMemory)),
 );

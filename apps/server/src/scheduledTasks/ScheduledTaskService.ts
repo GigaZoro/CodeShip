@@ -4264,7 +4264,11 @@ export const layer = Layer.effect(
         ) {
           return false;
         }
-        const spare = decision.limit - decision.activeCount - decision.requestedCount;
+        const spare =
+          decision.limit -
+          decision.activeCount -
+          decision.requestedCount -
+          (decision.reservedAhead ?? 0);
         const inProgress = [
           ...(yield* Ref.get(runChecks)).keys(),
           ...(yield* Ref.get(backgroundRuns)),

@@ -1395,7 +1395,8 @@ export type OrchestratorMcpImplementationSlotHolder =
 export const OrchestratorMcpSlotReservation = Schema.Struct({
   threadId: ThreadId,
   repositoryKeys: Schema.Array(Schema.String),
-  slots: PositiveInt,
+  /** Repository slots held across the fleet; 0 when a unit-joining delegate waits only for a local machine seat. */
+  slots: NonNegativeInt,
   scopeKey: Schema.optional(Schema.String),
   /** Its place in line: older reservations go first. */
   since: IsoDateTime,

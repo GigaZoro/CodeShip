@@ -969,9 +969,13 @@ export const layer = McpToolAccess.toLayer(ProjectToolkit, {
             message:
               "Pass modelSelection: the project has no default model. orchestrator_capabilities lists providers and models.",
           });
-        // A scoped launch stays here, where the next launch with its key can find it.
+        // A scoped or blocker launch stays here: scoped launches dedupe by key here, and a blocker
+        // launch holds or claims its place in line on the chat's own machine.
         const placement =
-          replaying || delegatedFrom !== undefined || input.scopeKey !== undefined
+          replaying ||
+          delegatedFrom !== undefined ||
+          input.scopeKey !== undefined ||
+          input.capPriority === "blocker"
             ? undefined
             : yield* placeLaunch({
                 scope,
@@ -1214,6 +1218,8 @@ export const layer = McpToolAccess.toLayer(ProjectToolkit, {
                 ),
                 projectId,
                 exempt: true,
+                ...(caller === undefined ? {} : { requesterThreadId: caller.id }),
+                ...(input.capPriority === undefined ? {} : { priority: input.capPriority }),
                 use: () => performLaunch(input.capExemption),
               })
             : yield* withRepoSlotOrUserRequest({

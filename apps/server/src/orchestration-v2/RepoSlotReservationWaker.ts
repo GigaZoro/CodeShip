@@ -24,7 +24,7 @@ const describeWork = (reservation: Reservation) =>
   `${reservation.scopeKey === undefined ? "your blocked launch" : `the launch for ${reservation.scopeKey}`} in ${reservation.repositoryKeys[0]}`;
 
 const offerText = (reservation: Reservation) =>
-  `A repository slot is free for ${describeWork(reservation)}. It is held for this chat for ${Duration.toMinutes(RepoSlotReservations.OFFER_HOLD)} minutes: retry the launch now with capPriority: "blocker". Ordinary work cannot take it meanwhile.`;
+  `${reservation.slots === 0 ? "A machine seat" : "A repository slot"} is free for ${describeWork(reservation)}. It is held for this chat for ${Duration.toMinutes(RepoSlotReservations.OFFER_HOLD)} minutes: retry the launch now with capPriority: "blocker". Ordinary work cannot take it meanwhile.`;
 
 const lapseText = (reservation: Reservation) =>
   `Your place in line for ${describeWork(reservation)} lapsed after ${Duration.toHours(RepoSlotReservations.RESERVATION_LAPSE)} hours without a free slot. Retry the launch with capPriority: "blocker" if it is still needed; a refusal holds a new place.`;
@@ -40,10 +40,13 @@ export const make = Effect.gen(function* () {
   const projections = yield* ProjectionStore.ProjectionStoreV2;
   const engine = yield* Orchestrator.OrchestratorV2;
 
-  const wake = (reservation: Reservation, kind: "offer" | "lapse") => {
+  const wake = Effect.fn("RepoSlotReservationWaker.wake")(function* (
+    reservation: Reservation,
+    kind: "offer" | "lapse",
+  ) {
     const key = `${kind}:${reservation.requesterThreadId}:${reservation.projectId}:${reservation.renewedAtMs}`;
     const messageId = MessageId.make(`message:repo-slot-reservation:${key}`);
-    return engine
+    return yield* engine
       .dispatch({
         type: "message.dispatch",
         commandId: CommandId.make(`server:repo-slot-reservation:${key}`),
@@ -57,7 +60,9 @@ export const make = Effect.gen(function* () {
           outcome: "updated",
           summary:
             kind === "offer"
-              ? "A repository slot is held for this chat"
+              ? reservation.slots === 0
+                ? "A machine seat is held for this chat"
+                : "A repository slot is held for this chat"
               : "The wait for a repository slot lapsed",
         },
         attachments: [],
@@ -75,20 +80,22 @@ export const make = Effect.gen(function* () {
           }).pipe(Effect.as(false)),
         ),
       );
-  };
+  });
 
-  const drop = (reservation: Reservation, reason: string) =>
-    reservations.drop(reservation).pipe(
-      Effect.tap((dropped) =>
-        dropped
-          ? Effect.logInfo("repo-slot-reservations.dropped", {
-              threadId: reservation.requesterThreadId,
-              projectId: reservation.projectId,
-              reason,
-            })
-          : Effect.void,
-      ),
-    );
+  const drop = Effect.fn("RepoSlotReservationWaker.drop")(function* (
+    reservation: Reservation,
+    reason: string,
+  ) {
+    const dropped = yield* reservations.drop(reservation);
+    if (dropped) {
+      yield* Effect.logInfo("repo-slot-reservations.dropped", {
+        threadId: reservation.requesterThreadId,
+        projectId: reservation.projectId,
+        reason,
+      });
+    }
+    return dropped;
+  });
 
   const consider = Effect.fn("RepoSlotReservationWaker.consider")(function* (
     reservation: Reservation,
@@ -111,12 +118,20 @@ export const make = Effect.gen(function* () {
     const decision = yield* admission.check({
       projectId: reservation.projectId,
       requesterThreadId: reservation.requesterThreadId,
+      assumeActiveThreadId: reservation.requesterThreadId,
       priority: "blocker",
-      requestedCount: reservation.slots,
+      requestedCount: reservation.seats,
+      ...(reservation.delegatingThreadId === undefined
+        ? {}
+        : { delegatingThreadId: reservation.delegatingThreadId }),
       ...(reservation.checkoutPath === undefined ? {} : { checkoutPath: reservation.checkoutPath }),
       ...(reservation.createsWorktree ? { createsWorktree: true } : {}),
     });
     if (!decision.allowed) {
+      if (decision.batchLimit !== undefined) {
+        yield* drop(reservation, "infeasible");
+        return;
+      }
       const waitsForSeat = decision.gateFailure === "machine_full";
       if (waitsForSeat !== reservation.waitsForSeat) {
         yield* reservations.markWaitsForSeat(reservation, waitsForSeat);

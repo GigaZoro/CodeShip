@@ -78,6 +78,7 @@ import {
   type CancelledBeforeStartThread,
 } from "./agentStartedSettlement.ts";
 import * as ScheduledTaskService from "../scheduledTasks/ScheduledTaskService.ts";
+import * as RepoSlotReservations from "../peer/RepoSlotReservations.ts";
 import { withGitSpawnBudget } from "../vcs/GitSpawnBudget.ts";
 
 export interface SettlementPullRequest {
@@ -552,6 +553,22 @@ export const make = Effect.gen(function* () {
   const projections = yield* ProjectionStore.ProjectionStoreV2;
   const projectStore = yield* ProjectStore.ProjectStoreV2;
   const parkedWork = Option.getOrUndefined(yield* Effect.serviceOption(ParkedWork.ParkedWork));
+  const slotReservations = Option.getOrUndefined(
+    yield* Effect.serviceOption(RepoSlotReservations.RepoSlotReservations),
+  );
+  const liveReservationRequesters = (nowMs: number): Effect.Effect<ReadonlySet<ThreadId>> =>
+    slotReservations === undefined
+      ? Effect.succeed(new Set<ThreadId>())
+      : slotReservations.list.pipe(
+          Effect.map(
+            (waiting) =>
+              new Set(
+                waiting
+                  .filter((place) => RepoSlotReservations.isLive(place, nowMs))
+                  .map((place) => place.requesterThreadId),
+              ),
+          ),
+        );
   const managedFolders = yield* ManagedProjectFolders.ManagedProjectFolders;
   const ownership = yield* WorktreeOwnershipStore.WorktreeOwnershipStore;
   const settingsService = yield* ServerSettings.ServerSettingsService;
@@ -1087,7 +1104,13 @@ export const make = Effect.gen(function* () {
     if (hours === null) return null;
     const [thread] = yield* projections.getSettlementCandidates(threadId);
     const nowMs = DateTime.toEpochMillis(yield* DateTime.now);
-    if (thread?.worktreePath !== worktreePath || !isParkable(thread, hours, nowMs)) return null;
+    if (
+      thread?.worktreePath !== worktreePath ||
+      !isParkable(thread, hours, nowMs) ||
+      (yield* liveReservationRequesters(nowMs)).has(threadId)
+    ) {
+      return null;
+    }
     const shared = yield* worktreeDecisions.withLock(
       worktreePath,
       projections.hasOtherLiveWorktreeOwner({ threadId, worktreePath }),
@@ -1341,9 +1364,11 @@ export const make = Effect.gen(function* () {
         }
       }
     }
+    const waitingOnSlot = yield* liveReservationRequesters(nowMs);
     // Merge events resweep all candidates because unlinked threads settle through branch lookup.
     const candidates = threads.filter(
       (thread) =>
+        !waitingOnSlot.has(thread.id) &&
         (automaticSettlementEnabled ||
           isDelegatedAppThread(thread) ||
           ((agentStartedSettlementBlockers(thread).length === 0 ||
@@ -1358,6 +1383,7 @@ export const make = Effect.gen(function* () {
       function* (thread: (typeof candidates)[number], pullRequest: SettlementPullRequest | null) {
         if (yield* terminals.hasActiveSubprocess({ threadId: thread.id })) return null;
         const decisionNowMs = DateTime.toEpochMillis(yield* DateTime.now);
+        if ((yield* liveReservationRequesters(decisionNowMs)).has(thread.id)) return null;
         const deliveredAt = deliveredChildSettlementAt(thread, decisionNowMs);
         // The store returns a subagent only once its parent is done or holds its result. One whose
         // parent is done settles with the parent and never runs its own lookup; a result it

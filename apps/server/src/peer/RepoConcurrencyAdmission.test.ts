@@ -5,11 +5,15 @@ import {
   EnvironmentId,
   NodeId,
   ProjectId,
+  RunId,
   ScheduledTaskId,
   ThreadId,
 } from "@t3tools/contracts/baseSchemas";
 import type { RepositoryIdentity } from "@t3tools/contracts/environment";
-import type { OrchestrationV2AppThread } from "@t3tools/contracts/orchestrationV2";
+import type {
+  OrchestrationV2AppThread,
+  OrchestrationV2ConversationMessage,
+} from "@t3tools/contracts/orchestrationV2";
 import { OrchestratorMcpFailure } from "@t3tools/contracts/orchestratorMcp";
 import { PeerLinkError, type PeerLinkSummary } from "@t3tools/contracts/peerLink";
 import type { Project } from "@t3tools/contracts/project";
@@ -55,6 +59,7 @@ import * as PeerLinks from "./PeerLinks.ts";
 import * as PeerMcpClient from "./PeerMcpClient.ts";
 import * as RepoCapTuner from "./RepoCapTuner.ts";
 import * as RepoCapTuning from "./RepoCapTuning.ts";
+import { withRepoSlotOrUserRequest } from "./RepoCapUserRequest.ts";
 import * as RepoConcurrencyAdmission from "./RepoConcurrencyAdmission.ts";
 import * as RepoSlotReservations from "./RepoSlotReservations.ts";
 import * as RepoWorktreeCapacity from "./RepoWorktreeCapacity.ts";
@@ -4778,6 +4783,246 @@ describe("RepoConcurrencyAdmission blocker reservations (AB#13471)", () => {
       ),
     );
   });
+
+  it.effect(
+    "never persists an impossible reservation when seats are 0 or a live implementation requester takes the only seat/slot",
+    () =>
+      Effect.gen(function* () {
+        // 1. T3CODE_MACHINE_IMPLEMENTATION_SLOTS=0 -> batchLimit: 0, no reservation persisted.
+        const zeroRepo = makeFullRepository(0);
+        yield* Effect.gen(function* () {
+          const admission = yield* RepoConcurrencyAdmission.RepoConcurrencyAdmission;
+          const reservations = yield* RepoSlotReservations.RepoSlotReservations;
+          const refused = yield* admission.withReservation(blockerLaunch, () => Effect.void);
+          assert.isFalse(refused.admitted);
+          assert.strictEqual(refused.decision.batchLimit, 0);
+          assert.match(
+            RepoConcurrencyAdmission.formatRepoConcurrencyFailure(refused.decision).message,
+            /no implementation seats configured/,
+          );
+          assert.deepEqual(yield* reservations.list, []);
+        }).pipe(Effect.provide(layerFor(zeroRepo, "0")));
+
+        // 2. T3CODE_MACHINE_IMPLEMENTATION_SLOTS=1 with a live implementation requester ->
+        // requester + launch needs 2 seats > 1, so no reservation is persisted and ordinary refuses without blocker hint.
+        const oneSeatRepo = makeFullRepository(0);
+        oneSeatRepo.threads.set(BLOCKER, {
+          ...implementationThread,
+          id: BLOCKER,
+          lineage: { rootThreadId: BLOCKER, parentThreadId: null, relationshipToParent: null },
+        } as unknown as OrchestrationV2AppThread);
+        oneSeatRepo.activeWorkspaces.push({
+          threadId: BLOCKER,
+          projectId: TARGET_PROJECT_ID,
+          worktreePath: null,
+        });
+        yield* Effect.gen(function* () {
+          const admission = yield* RepoConcurrencyAdmission.RepoConcurrencyAdmission;
+          const reservations = yield* RepoSlotReservations.RepoSlotReservations;
+          const refusedBlocker = yield* admission.withReservation(blockerLaunch, () => Effect.void);
+          assert.isFalse(refusedBlocker.admitted);
+          assert.strictEqual(refusedBlocker.decision.batchLimit, 0);
+          assert.match(
+            RepoConcurrencyAdmission.formatRepoConcurrencyFailure(refusedBlocker.decision).message,
+            /own turn uses the only available implementation seat/,
+          );
+          assert.deepEqual(yield* reservations.list, []);
+
+          const refusedOrdinary = yield* admission.withReservation(
+            { projectId: TARGET_PROJECT_ID, requesterThreadId: BLOCKER },
+            () => Effect.void,
+          );
+          assert.isFalse(refusedOrdinary.admitted);
+          assert.isTrue(refusedOrdinary.decision.cannotHoldPlace);
+          assert.notMatch(
+            RepoConcurrencyAdmission.formatRepoConcurrencyFailure(refusedOrdinary.decision, {
+              canHoldPlace: true,
+            }).message,
+            /capPriority/,
+          );
+        }).pipe(Effect.provide(layerFor(oneSeatRepo, "1")));
+
+        // 3. Live implementation requester in Repo A requesting a batch of 4 at cap 4 ->
+        // requester itself takes 1 slot while running, so batchLimit is 3 and nothing is reserved.
+        const fourCapRepo = makeFullRepository(0);
+        fourCapRepo.threads.set(BLOCKER, {
+          ...implementationThread,
+          id: BLOCKER,
+          lineage: { rootThreadId: BLOCKER, parentThreadId: null, relationshipToParent: null },
+        } as unknown as OrchestrationV2AppThread);
+        fourCapRepo.activeWorkspaces.push({
+          threadId: BLOCKER,
+          projectId: TARGET_PROJECT_ID,
+          worktreePath: null,
+        });
+        yield* Effect.gen(function* () {
+          const admission = yield* RepoConcurrencyAdmission.RepoConcurrencyAdmission;
+          const reservations = yield* RepoSlotReservations.RepoSlotReservations;
+          const refused = yield* admission.withReservation(
+            { ...blockerLaunch, requestedCount: 4 },
+            () => Effect.void,
+          );
+          assert.isFalse(refused.admitted);
+          assert.strictEqual(refused.decision.batchLimit, 3);
+          assert.deepEqual(yield* reservations.list, []);
+        }).pipe(Effect.provide(layerFor(fourCapRepo, "8")));
+      }),
+  );
+
+  it.effect("suppresses the capPriority hint for a non-Git project hitting machine_full", () => {
+    const repository = makeFullRepository(2);
+    return Effect.gen(function* () {
+      const admission = yield* Effect.serviceOption(
+        RepoConcurrencyAdmission.RepoConcurrencyAdmission,
+      );
+      const failure = yield* RepoConcurrencyAdmission.withRepoConcurrencySlot({
+        admission,
+        projectId: NONGIT_PROJECT_ID,
+        requesterThreadId: ORDINARY,
+        use: () => Effect.void,
+      }).pipe(Effect.flip);
+
+      assert.notMatch(failure.message, /capPriority/);
+    }).pipe(Effect.provide(layerFor(repository, "2")));
+  });
+
+  it.effect(
+    "breaks same-millisecond ties deterministically against linked peer reservations",
+    () => {
+      const repository = makeFullRepository(4);
+      const localAfterPeer = {
+        ...blockerLaunch,
+        requesterThreadId: ThreadId.make("thread:z-local"),
+      } as const;
+      return Effect.gen(function* () {
+        const admission = yield* RepoConcurrencyAdmission.RepoConcurrencyAdmission;
+        yield* admission.withReservation(localAfterPeer, () => Effect.void);
+        repository.freeOne();
+
+        const retry = yield* admission.check(localAfterPeer);
+
+        assert.isFalse(retry.allowed);
+        assert.strictEqual(retry.reservedAhead, 1);
+      }).pipe(
+        Effect.provide(
+          layerFor({
+            ...repository,
+            peerLinks: [makeLink(PEER_A_ID)],
+            onPeerCall: () =>
+              Effect.succeed({
+                capacity: {
+                  activeImplementationThreadsByRepo: {},
+                  slotReservations: [
+                    {
+                      threadId: ThreadId.make("thread:a-peer"),
+                      repositoryKeys: ["github.com/gigazoro/codeship"],
+                      slots: 1,
+                      since: "1970-01-01T00:00:00.000Z",
+                      expiresAt: "2099-01-01T00:00:00.000Z",
+                    },
+                  ],
+                },
+              }),
+          }),
+        ),
+      );
+    },
+  );
+
+  it.effect(
+    "withRepoSlotOrUserRequest leaks no phantom reservation when a user-requested blocker fails inside use",
+    () => {
+      const repository = makeFullRepository(4);
+      const caller = {
+        id: BLOCKER,
+        createdBy: "user" as const,
+        lineage: {
+          rootThreadId: BLOCKER,
+          parentThreadId: null,
+          relationshipToParent: null,
+        },
+      };
+      const runId = RunId.make("run:human-turn");
+      const userProjections = Layer.mock(ProjectionStoreV2)({
+        getRunUserMessages: () =>
+          Effect.succeed([
+            {
+              id: "message:human",
+              role: "user",
+              createdBy: "user",
+              creationSource: "web",
+            } as OrchestrationV2ConversationMessage,
+          ]),
+        runHasAgentAnswer: () => Effect.succeed(false),
+        getThreadOrigin: () =>
+          Effect.succeed({ startedByScheduledTask: false, launchedByThreadId: null }),
+        getThreadShell: () => Effect.succeed(null),
+      });
+      return Effect.gen(function* () {
+        const admission = yield* Effect.serviceOption(
+          RepoConcurrencyAdmission.RepoConcurrencyAdmission,
+        );
+        const projections = yield* Effect.serviceOption(ProjectionStoreV2);
+        const reservations = yield* RepoSlotReservations.RepoSlotReservations;
+
+        // No pre-existing reservation: user-requested blocker fails inside use -> list stays empty!
+        const failed = yield* Effect.exit(
+          withRepoSlotOrUserRequest({
+            admission,
+            projections,
+            projectId: TARGET_PROJECT_ID,
+            capPriority: "blocker",
+            scopeKey: "AB#12524",
+            caller,
+            runId,
+            use: () => Effect.fail("invalid-model" as const),
+          }),
+        );
+        assert.isTrue(Exit.isFailure(failed));
+        assert.deepEqual(yield* reservations.list, []);
+
+        // Pre-existing reservation IS preserved on user-requested failure and consumed on success.
+        const existing = yield* reservations.register(
+          {
+            requesterThreadId: BLOCKER,
+            projectId: TARGET_PROJECT_ID,
+            repositoryKeys: ["github.com/gigazoro/codeship"],
+            slots: 1,
+            seats: 1,
+            createsWorktree: false,
+            waitsForSeat: false,
+          },
+          0,
+        );
+        const failedWithExisting = yield* Effect.exit(
+          withRepoSlotOrUserRequest({
+            admission,
+            projections,
+            projectId: TARGET_PROJECT_ID,
+            capPriority: "blocker",
+            caller,
+            runId,
+            use: () => Effect.fail("invalid-model" as const),
+          }),
+        );
+        assert.isTrue(Exit.isFailure(failedWithExisting));
+        assert.deepEqual(yield* reservations.list, [existing]);
+
+        const bypasses: Array<string | undefined> = [];
+        yield* withRepoSlotOrUserRequest({
+          admission,
+          projections,
+          projectId: TARGET_PROJECT_ID,
+          capPriority: "blocker",
+          caller,
+          runId,
+          use: (bypass) => Effect.sync(() => void bypasses.push(bypass)),
+        });
+        assert.deepEqual(bypasses, ["user_requested"]);
+        assert.deepEqual(yield* reservations.list, []);
+      }).pipe(Effect.provide(Layer.merge(layerFor(repository), userProjections)));
+    },
+  );
 });
 
 /** Every thread works in its project's repository, as without checkout identities. */

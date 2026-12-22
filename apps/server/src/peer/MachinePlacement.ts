@@ -125,6 +125,11 @@ export interface ReadLocalCapacityDeps extends SlotRepositoryDeps {
   readonly wakeCheckoutPath?: string | null | undefined;
   /** Whether the woken thread leaves a passive intent, so it is counted as implementation work. */
   readonly wakeLeavesPassiveIntent?: boolean | undefined;
+  /**
+   * A live thread assumed to be running an active turn while evaluating a launch it would retry
+   * upon waking, so its own machine seat and repo slot are counted alongside the launch.
+   */
+  readonly assumeActiveThreadId?: ThreadId | undefined;
   /** Publishes the tuned caps and landing waits to `orchestrator_capabilities`. */
   readonly repoCapTuner?: Option.Option<Pick<RepoCapTuner.RepoCapTuner["Service"], "published">>;
   /**
@@ -846,6 +851,9 @@ export const readLocalCapacityWithUnits = Effect.fn("MachinePlacement.readLocalC
         if (isLandCommand(command.command)) finishedThreadIds.add(command.parentThreadId);
       }
       const turningThreadIds = new Set(activeWorkspaces.map((workspace) => workspace.threadId));
+      if (deps.assumeActiveThreadId !== undefined) {
+        turningThreadIds.add(deps.assumeActiveThreadId);
+      }
       const repositories = makeSlotRepositoryResolver(deps, liveCommands, {
         turnCommands,
         activeTurnThreadIds: turningThreadIds,
@@ -953,7 +961,9 @@ export const readLocalCapacityWithUnits = Effect.fn("MachinePlacement.readLocalC
         const candidates = implementationCandidates.map(({ threadId, thread }) => {
           const worktree = worktreesByThread.get(threadId);
           const usageLimited =
-            worktree?.wakeReason === "usage limit" && !commandThreadIds.has(threadId);
+            threadId !== deps.assumeActiveThreadId &&
+            worktree?.wakeReason === "usage limit" &&
+            !commandThreadIds.has(threadId);
           const activity =
             (usageLimited && "usage limit") ||
             (turningThreadIds.has(threadId) && "active turn") ||
@@ -1003,6 +1013,7 @@ export const readLocalCapacityWithUnits = Effect.fn("MachinePlacement.readLocalC
           Effect.fnUntraced(function* ({ threadId, thread, worktree, activity }) {
             const keys = yield* repositories.keysOf({ ...thread, id: threadId });
             const waiting =
+              threadId !== deps.assumeActiveThreadId &&
               activity === "active turn" &&
               !commandWakeIds.has(threadId) &&
               (keys.length > 0 || parentsWithRunningChildren.has(threadId)) &&
@@ -1282,6 +1293,103 @@ export const readLocalCapacity = Effect.fn("MachinePlacement.readLocalCapacity")
   const published = yield* deps.repoCapTuner.value.published;
   return { ...capacity, ...published };
 });
+
+/**
+ * Additional machine seats and target-repo slots that waking `requesterThreadId` itself consumes
+ * before it retries its launch. Zero when the requester is non-implementation, already actively
+ * running, or (for repo slots) already holds a slot under `targetKeys` while idle.
+ */
+export const readRequesterWakeDelta = Effect.fn("MachinePlacement.readRequesterWakeDelta")(
+  function* (input: {
+    readonly requesterThreadId: ThreadId;
+    readonly targetKeys: ReadonlyArray<string>;
+    readonly unitsByHead: ReadonlyMap<ThreadId, CountedUnit>;
+    readonly runningUnitsByHead: ReadonlyMap<ThreadId, CountedUnit>;
+    readonly projections: Option.Option<
+      Pick<ProjectionStore.ProjectionStoreV2["Service"], "getThread">
+    >;
+    readonly projects: SlotRepositoryDeps["projects"];
+    readonly readRepositoryIdentity?: SlotRepositoryDeps["readRepositoryIdentity"];
+  }): Effect.fn.Return<WakeDelta> {
+    if (Option.isNone(input.projections)) return { seats: 0, slots: 0 };
+    const store = input.projections.value;
+    const readThread = (id: ThreadId) => fallbackOnNonInterrupt(store.getThread(id), () => null);
+    const thread = yield* readThread(input.requesterThreadId);
+    if (
+      thread === null ||
+      thread.archivedAt != null ||
+      thread.deletedAt != null ||
+      isNonImplementationThread(thread)
+    ) {
+      return { seats: 0, slots: 0 };
+    }
+    const repositories = makeSlotRepositoryResolver(
+      { projects: input.projects, readRepositoryIdentity: input.readRepositoryIdentity },
+      [],
+    );
+    const unitId = (yield* repositories.unitHead(thread, readThread)) ?? thread.id;
+    const runningMembers = input.runningUnitsByHead.get(unitId)?.members ?? [];
+    const activeRequester: SeatMember = {
+      threadId: thread.id,
+      parentId:
+        thread.lineage?.relationshipToParent === "subagent"
+          ? (thread.lineage.parentThreadId ?? null)
+          : null,
+      running: true,
+      lends: false,
+    };
+    const seats = Math.max(
+      0,
+      unitSeats(withMembers(runningMembers, [activeRequester])) - unitSeats(runningMembers),
+    );
+    if (input.targetKeys.length === 0) return { seats, slots: 0 };
+    const unit = input.unitsByHead.get(unitId);
+    if (unit !== undefined && input.targetKeys.some((key) => unit.keys.has(key))) {
+      return { seats, slots: 0 };
+    }
+    const homeKeys = yield* repositories.homeKeysOf(thread);
+    return {
+      seats,
+      slots: homeKeys.some((key) => input.targetKeys.includes(key)) ? 1 : 0,
+    };
+  },
+);
+
+/**
+ * The seat and home repository keys a live implementation requester itself occupies while running
+ * its turn (used to reject reservations that cannot fit even on an empty machine or repository).
+ */
+export const readRequesterOwnCost = Effect.fn("MachinePlacement.readRequesterOwnCost")(
+  function* (input: {
+    readonly requesterThreadId: ThreadId | undefined;
+    readonly projections: Option.Option<
+      Pick<ProjectionStore.ProjectionStoreV2["Service"], "getThread">
+    >;
+    readonly projects: SlotRepositoryDeps["projects"];
+    readonly readRepositoryIdentity?: SlotRepositoryDeps["readRepositoryIdentity"];
+  }): Effect.fn.Return<{ readonly seats: number; readonly homeKeys: ReadonlyArray<string> }> {
+    if (input.requesterThreadId === undefined || Option.isNone(input.projections)) {
+      return { seats: 0, homeKeys: [] };
+    }
+    const thread = yield* fallbackOnNonInterrupt(
+      input.projections.value.getThread(input.requesterThreadId),
+      () => null,
+    );
+    if (
+      thread === null ||
+      thread.archivedAt != null ||
+      thread.deletedAt != null ||
+      isNonImplementationThread(thread)
+    ) {
+      return { seats: 0, homeKeys: [] };
+    }
+    const repositories = makeSlotRepositoryResolver(
+      { projects: input.projects, readRepositoryIdentity: input.readRepositoryIdentity },
+      [],
+    );
+    return { seats: 1, homeKeys: yield* repositories.homeKeysOf(thread) };
+  },
+);
 
 /** Orders candidates least-loaded first: healthy memory, a free implementation seat, free check slots, lower seat occupancy, lower CPU load, then local/lexicographical tie-break. */
 function comparePlacementCandidates(

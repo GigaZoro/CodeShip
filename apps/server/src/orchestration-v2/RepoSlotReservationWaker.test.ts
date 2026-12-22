@@ -1,28 +1,47 @@
 import { assert, describe, it } from "@effect/vitest";
-import { ProjectId, ThreadId } from "@t3tools/contracts/baseSchemas";
+import { EnvironmentId, ProjectId, ThreadId } from "@t3tools/contracts/baseSchemas";
+import type { RepositoryIdentity } from "@t3tools/contracts/environment";
 import type {
+  OrchestrationV2AppThread,
   OrchestrationV2ServerCommand,
   OrchestrationV2ThreadShell,
 } from "@t3tools/contracts/orchestrationV2";
+import type { PeerLinkSummary } from "@t3tools/contracts/peerLink";
+import type { Project } from "@t3tools/contracts/project";
+import * as HostProcess from "@t3tools/shared/HostProcess";
+import * as ConfigProvider from "effect/ConfigProvider";
 import * as DateTime from "effect/DateTime";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
 import * as TestClock from "effect/testing/TestClock";
 
+import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
+import * as AdmissionJournal from "../peer/AdmissionJournal.ts";
+import { withIsolatedMachineChecks } from "../peer/MachinePlacement.testkit.ts";
+import * as PeerLinks from "../peer/PeerLinks.ts";
+import * as PeerMcpClient from "../peer/PeerMcpClient.ts";
 import * as RepoConcurrencyAdmission from "../peer/RepoConcurrencyAdmission.ts";
 import * as RepoSlotReservations from "../peer/RepoSlotReservations.ts";
+import * as RepoWorktreeCapacity from "../peer/RepoWorktreeCapacity.ts";
+import * as ProjectService from "../project/ProjectService.ts";
+import * as HostResources from "../resourceTelemetry/HostResources.ts";
+import * as MemoryAdmission from "../resourceTelemetry/MemoryAdmission.ts";
+import { TEST_MACHINE_SEATS } from "../testUtils/machineSeats.ts";
 import * as Orchestrator from "./Orchestrator.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
 import * as RepoSlotReservationWaker from "./RepoSlotReservationWaker.ts";
 
 const PROJECT = ProjectId.make("project:waker");
+const OTHER_PROJECT = ProjectId.make("project:waker-other");
 const REQUESTER = ThreadId.make("thread:waker-requester");
 const REQUEST: RepoSlotReservations.SlotReservationRequest = {
   requesterThreadId: REQUESTER,
   projectId: PROJECT,
   repositoryKeys: ["github.com/gigazoro/codeship"],
   slots: 1,
+  seats: 1,
   scopeKey: "AB#12524",
   createsWorktree: true,
   waitsForSeat: false,
@@ -94,6 +113,7 @@ describe("RepoSlotReservationWaker", () => {
       assert.deepInclude(harness.checked[0], {
         projectId: PROJECT,
         requesterThreadId: REQUESTER,
+        assumeActiveThreadId: REQUESTER,
         priority: "blocker",
         createsWorktree: true,
       });
@@ -222,6 +242,435 @@ describe("RepoSlotReservationWaker", () => {
         assert.deepEqual(yield* reservations.list, []);
         assert.deepEqual(harness.dispatched, []);
       }).pipe(Effect.provide(harness.layer));
+    },
+  );
+
+  it.effect("drops a stored reservation whose requirements no longer fit the machine", () => {
+    const dispatched: Array<OrchestrationV2ServerCommand> = [];
+    const layer = Layer.mergeAll(
+      RepoConcurrencyAdmission.layerTest(() =>
+        Effect.succeed({
+          allowed: false,
+          activeCount: 1,
+          requestedCount: 2,
+          limit: 1,
+          batchLimit: 0,
+          repoKey: REQUEST.repositoryKeys[0]!,
+          breakdown: [],
+          gateFailure: "machine_full" as const,
+        }),
+      ),
+      Layer.mock(ProjectionStore.ProjectionStoreV2)({
+        getThreadShell: () =>
+          Effect.succeed({ archivedAt: null } as unknown as OrchestrationV2ThreadShell),
+      }),
+      Layer.mock(Orchestrator.OrchestratorV2)({
+        dispatch: (command) =>
+          Effect.sync(() => {
+            dispatched.push(command);
+            return { sequence: dispatched.length, storedEvents: [] };
+          }),
+      }),
+    ).pipe(Layer.provideMerge(RepoSlotReservations.layerMemory));
+    return Effect.gen(function* () {
+      const reservations = yield* RepoSlotReservations.RepoSlotReservations;
+      yield* reservations.register(REQUEST, 0);
+
+      yield* sweepOnce;
+
+      assert.deepEqual(yield* reservations.list, []);
+      assert.deepEqual(dispatched, []);
+    }).pipe(Effect.provide(layer));
+  });
+});
+
+describe("RepoSlotReservationWaker with live RepoConcurrencyAdmission", () => {
+  const GIB = 1024 ** 3;
+  const REPO_IDENTITY: RepositoryIdentity = {
+    canonicalKey: "github.com/gigazoro/codeship",
+    locator: {
+      source: "git-remote",
+      remoteName: "origin",
+      remoteUrl: "https://github.com/gigazoro/codeship.git",
+    },
+  };
+  const OTHER_REPO_IDENTITY: RepositoryIdentity = {
+    canonicalKey: "github.com/gigazoro/other",
+    locator: {
+      source: "git-remote",
+      remoteName: "origin",
+      remoteUrl: "https://github.com/gigazoro/other.git",
+    },
+  };
+  const makeProject = (id: ProjectId, repositoryIdentity: RepositoryIdentity): Project => ({
+    id,
+    title: id,
+    workspaceRoot: `/workspace/${id}`,
+    repositoryIdentity,
+    faviconPath: null,
+    defaultModelSelection: null,
+    defaultThreadEnvMode: null,
+    projectIcon: null,
+    scripts: [],
+    pinnedAt: null,
+    archivedAt: null,
+    createdAt: "2026-11-28T00:00:00Z",
+    updatedAt: "2026-11-28T00:00:00Z",
+    deletedAt: null,
+  });
+
+  const makeLiveHarness = (input: { readonly seats?: string; readonly peerRepoCount?: number }) => {
+    const dispatched: Array<OrchestrationV2ServerCommand> = [];
+    const threads = new Map<ThreadId, OrchestrationV2AppThread>();
+    const activeWorkspaces: Array<ProjectionStore.ActiveTurnWorkspace> = [];
+    const worktrees: Array<{
+      readonly threadId: ThreadId;
+      readonly projectId: ProjectId;
+      readonly worktreePath: string;
+      readonly revision: string;
+      readonly wakeReason: null;
+    }> = [];
+    const projectsMap = new Map<ProjectId, Project>([
+      [PROJECT, makeProject(PROJECT, REPO_IDENTITY)],
+      [OTHER_PROJECT, makeProject(OTHER_PROJECT, OTHER_REPO_IDENTITY)],
+    ]);
+    const addThread = (
+      id: ThreadId,
+      options: { readonly projectId?: ProjectId; readonly worktreePath?: string | null } = {},
+    ) => {
+      const projectId = options.projectId ?? PROJECT;
+      const worktreePath = options.worktreePath ?? null;
+      threads.set(id, {
+        id,
+        projectId,
+        worktreePath,
+        interactionMode: "default",
+        archivedAt: null,
+        deletedAt: null,
+        lineage: { rootThreadId: id, parentThreadId: null, relationshipToParent: null },
+      } as unknown as OrchestrationV2AppThread);
+      if (worktreePath !== null) {
+        worktrees.push({
+          threadId: id,
+          projectId,
+          worktreePath,
+          revision: "rev:1",
+          wakeReason: null,
+        });
+      }
+    };
+    const startTurn = (id: ThreadId) => {
+      const thread = threads.get(id)!;
+      activeWorkspaces.push({
+        threadId: id,
+        projectId: thread.projectId,
+        worktreePath: thread.worktreePath,
+      });
+    };
+    const stopTurn = (id: ThreadId) => {
+      const index = activeWorkspaces.findIndex((entry) => entry.threadId === id);
+      if (index !== -1) activeWorkspaces.splice(index, 1);
+    };
+    const peerId = EnvironmentId.make("env:peer-live");
+    const peerLink: PeerLinkSummary = {
+      environmentId: peerId,
+      label: "Peer",
+      urls: ["https://peer.example.test"],
+      access: "full-access",
+      status: "reachable",
+      lastReachedAt: DateTime.makeUnsafe("2026-11-28T00:00:00Z"),
+      lastError: null,
+      linkedAt: DateTime.makeUnsafe("2026-11-28T00:00:00Z"),
+      expiresAt: DateTime.makeUnsafe("2027-11-28T00:00:00Z"),
+    };
+    const baseDeps = Layer.mergeAll(
+      Layer.succeed(HostProcess.Platform, "linux" as NodeJS.Platform),
+      MemoryAdmission.layerTest(),
+      Layer.succeed(AdmissionJournal.AdmissionJournal, {
+        recent: Effect.succeed([]),
+        record: () => Effect.void,
+      }),
+      Layer.succeed(HostResources.WorkspaceStatFs, async () => ({
+        blocks: 2 * GIB,
+        bsize: 1,
+        bavail: GIB,
+      })),
+      Layer.succeed(HostResources.HostResources, {
+        read: Effect.succeed({
+          sampledAt: 1_000,
+          cpuUtilization: 0.2,
+          cpuCount: 8,
+          availableMemoryBytes: 24 * GIB,
+          totalMemoryBytes: 32 * GIB,
+          loadAverage: [1, 1, 1] as const,
+        }),
+      }),
+      Layer.mock(ServerEnvironment.ServerEnvironment)({
+        getEnvironmentId: Effect.succeed(EnvironmentId.make("env:local")),
+      }),
+      Layer.mock(ProjectService.ProjectService)({
+        getWithRepositoryIdentity: (projectId) =>
+          Effect.succeed(Option.fromUndefinedOr(projectsMap.get(projectId))),
+      }),
+      Layer.mock(RepoWorktreeCapacity.RepoWorktreeCapacity)({
+        read: () => Effect.succeed(RepoWorktreeCapacity.UNMERGED),
+      }),
+      Layer.mock(ProjectionStore.ProjectionStoreV2)({
+        getActiveTurnWorkspaces: () => Effect.sync(() => [...activeWorkspaces]),
+        getOpenCommandTasks: Effect.succeed([]),
+        getThreadOpenCommandTasks: () => Effect.succeed([]),
+        getTurnCommandCheckouts: () => Effect.succeed([]),
+        getRepoCapacityWorktrees: () => Effect.sync(() => [...worktrees]),
+        getThreadsAwaitingLanding: Effect.succeed([]),
+        getThread: (threadId) => {
+          const found = threads.get(threadId);
+          return found === undefined
+            ? Effect.fail(new ProjectionStore.ProjectionStoreThreadNotFoundError({ threadId }))
+            : Effect.succeed(found);
+        },
+        getThreadShell: (threadId) =>
+          Effect.succeed((threads.get(threadId) ?? null) as OrchestrationV2ThreadShell | null),
+      }),
+      Layer.mock(Orchestrator.OrchestratorV2)({
+        dispatch: (command) =>
+          Effect.sync(() => {
+            dispatched.push(command);
+            return { sequence: dispatched.length, storedEvents: [] };
+          }),
+      }),
+      input.peerRepoCount === undefined
+        ? Layer.empty
+        : Layer.mergeAll(
+            Layer.mock(PeerLinks.PeerLinks)({
+              enabled: Effect.succeed(true),
+              list: Effect.succeed([peerLink]),
+              listStored: Effect.succeed([peerLink]),
+            }),
+            Layer.mock(PeerMcpClient.PeerMcpClient)({
+              callIfAvailable: () =>
+                Effect.succeedSome({
+                  capacity: {
+                    activeImplementationThreadsByRepo: {
+                      "github.com/gigazoro/codeship": input.peerRepoCount,
+                    },
+                  },
+                }),
+            }),
+          ),
+      ConfigProvider.layer(
+        ConfigProvider.fromEnv({
+          env: { T3CODE_MACHINE_IMPLEMENTATION_SLOTS: input.seats ?? TEST_MACHINE_SEATS },
+        }),
+      ),
+    );
+    const layer = Layer.mergeAll(
+      baseDeps,
+      RepoConcurrencyAdmission.layerLive().pipe(
+        Layer.provideMerge(RepoSlotReservations.layerMemory),
+        Layer.provide(baseDeps),
+      ),
+    );
+    return { dispatched, addThread, startTurn, stopTurn, layer };
+  };
+
+  it.effect(
+    "does not wake an idle implementation requester into a machine_full loop, and admits on the first wake",
+    () => {
+      const harness = makeLiveHarness({ seats: "2" });
+      const busy = ThreadId.make("thread:busy-1");
+      const blocker = ThreadId.make("thread:blocker-worktree");
+      const ordinary = ThreadId.make("thread:ordinary");
+      harness.addThread(busy, { projectId: OTHER_PROJECT });
+      harness.addThread(blocker, { projectId: PROJECT, worktreePath: "/wt/blocker" });
+      harness.startTurn(busy);
+      harness.startTurn(blocker);
+
+      return Effect.gen(function* () {
+        const admission = yield* RepoConcurrencyAdmission.RepoConcurrencyAdmission;
+        const reservations = yield* RepoSlotReservations.RepoSlotReservations;
+
+        // 2/2 seats occupied -> blocker launch refused and holds a place.
+        const refused = yield* admission.withReservation(
+          {
+            projectId: PROJECT,
+            requesterThreadId: blocker,
+            priority: "blocker",
+            createsWorktree: true,
+          },
+          () => Effect.void,
+        );
+        assert.isFalse(refused.admitted);
+        assert.strictEqual(refused.decision.gateFailure, "machine_full");
+
+        // Requester goes idle -> 1/2 seats used by busy. Waking blocker + launching needs 2 seats,
+        // so sweeping must NOT wake blocker into a loop.
+        harness.stopTurn(blocker);
+        yield* sweepOnce;
+        yield* sweepOnce;
+        assert.deepEqual(harness.dispatched, []);
+
+        // Busy thread finishes -> 0/2 seats used. Ordinary launch must leave room for BOTH
+        // blocker waking and its launch (2 seats total).
+        harness.stopTurn(busy);
+        const ordinaryWhileIdle = yield* admission.withReservation(
+          { projectId: OTHER_PROJECT, requesterThreadId: ordinary },
+          () => Effect.void,
+        );
+        assert.isFalse(ordinaryWhileIdle.admitted);
+        assert.strictEqual(ordinaryWhileIdle.decision.reservedAhead, 2);
+
+        // Now waker wakes blocker once, blocker starts its turn (1/2), and retry succeeds first try.
+        yield* sweepOnce;
+        assert.strictEqual(harness.dispatched.length, 1);
+        harness.startTurn(blocker);
+        const retry = yield* admission.withReservation(
+          {
+            projectId: PROJECT,
+            requesterThreadId: blocker,
+            priority: "blocker",
+            createsWorktree: true,
+          },
+          () => Effect.void,
+        );
+        assert.isTrue(retry.admitted);
+        assert.deepEqual(yield* reservations.list, []);
+      }).pipe(Effect.provide(harness.layer), withIsolatedMachineChecks);
+    },
+  );
+
+  it.effect(
+    "waits until both an idle root requester and its launch fit under the repo cap, blocking ordinary starts meanwhile",
+    () => {
+      const harness = makeLiveHarness({});
+      const busyIds = [1, 2, 3].map((n) => ThreadId.make(`thread:busy-${n}`));
+      const blocker = ThreadId.make("thread:blocker-root");
+      const ordinary = ThreadId.make("thread:ordinary");
+      for (const id of busyIds) {
+        harness.addThread(id, { projectId: PROJECT });
+        harness.startTurn(id);
+      }
+      harness.addThread(blocker, { projectId: PROJECT });
+      harness.startTurn(blocker);
+
+      return Effect.gen(function* () {
+        const admission = yield* RepoConcurrencyAdmission.RepoConcurrencyAdmission;
+        const reservations = yield* RepoSlotReservations.RepoSlotReservations;
+
+        // 4/4 repo slots occupied -> root blocker refused and reserves its place.
+        const refused = yield* admission.withReservation(
+          {
+            projectId: PROJECT,
+            requesterThreadId: blocker,
+            priority: "blocker",
+            createsWorktree: true,
+          },
+          () => Effect.void,
+        );
+        assert.isFalse(refused.admitted);
+
+        // Root requester goes idle -> drops out of repo count (3/4), but waking it + launching
+        // needs 2 slots (3 + 2 > 4), so waker must NOT wake it yet.
+        harness.stopTurn(blocker);
+        yield* sweepOnce;
+        yield* sweepOnce;
+        assert.deepEqual(harness.dispatched, []);
+
+        // One busy thread finishes -> 2/4 active. Ordinary launch must see reservedAhead = 2
+        // (waking root blocker + its launch) and stay refused so it cannot steal the wake slot.
+        harness.stopTurn(busyIds[2]!);
+        const ordinaryBeforeWake = yield* admission.withReservation(
+          { projectId: PROJECT, requesterThreadId: ordinary },
+          () => Effect.void,
+        );
+        assert.isFalse(ordinaryBeforeWake.admitted);
+        assert.strictEqual(ordinaryBeforeWake.decision.reservedAhead, 2);
+
+        // Waker now wakes blocker once; blocker starts its turn (3/4) and retry succeeds first try.
+        yield* sweepOnce;
+        assert.strictEqual(harness.dispatched.length, 1);
+        harness.startTurn(blocker);
+        const retry = yield* admission.withReservation(
+          {
+            projectId: PROJECT,
+            requesterThreadId: blocker,
+            priority: "blocker",
+            createsWorktree: true,
+          },
+          () => Effect.void,
+        );
+        assert.isTrue(retry.admitted);
+        assert.deepEqual(yield* reservations.list, []);
+      }).pipe(Effect.provide(harness.layer), withIsolatedMachineChecks);
+    },
+  );
+
+  it.effect(
+    "keeps waitsForSeat and wakes a unit-joining delegate_task refused by machine_full even while the fleet repo cap is full",
+    () => {
+      const harness = makeLiveHarness({ seats: "2", peerRepoCount: 3 });
+      const busy = ThreadId.make("thread:busy-other");
+      const blocker = ThreadId.make("thread:blocker-unit-parent");
+      harness.addThread(busy, { projectId: OTHER_PROJECT });
+      harness.addThread(blocker, { projectId: PROJECT, worktreePath: "/wt/unit-parent" });
+      harness.startTurn(busy);
+      harness.startTurn(blocker);
+
+      return Effect.gen(function* () {
+        const admission = yield* RepoConcurrencyAdmission.RepoConcurrencyAdmission;
+        const reservations = yield* RepoSlotReservations.RepoSlotReservations;
+
+        // Fleet Repo A is 4/4 (blocker local + 3 on peer) and machine is 2/2.
+        // Unit-joining delegate needs 0 repo slots and 1 machine seat -> refused by machine_full.
+        const refused = yield* admission.withReservation(
+          {
+            projectId: PROJECT,
+            requesterThreadId: blocker,
+            delegatingThreadId: blocker,
+            priority: "blocker",
+            createsWorktree: true,
+          },
+          () => Effect.void,
+        );
+        assert.isFalse(refused.admitted);
+        assert.strictEqual(refused.decision.gateFailure, "machine_full");
+        assert.isTrue(refused.decision.reservation?.seatOnly);
+        const [held] = yield* reservations.list;
+        assert.deepInclude(held, {
+          slots: 0,
+          seats: 1,
+          delegatingThreadId: blocker,
+          waitsForSeat: true,
+        });
+
+        // Blocker goes idle while busy still holds 1/2 seats and peer still holds 3/4 repo slots.
+        // Sweep must NOT wake blocker AND must keep waitsForSeat = true.
+        harness.stopTurn(blocker);
+        yield* sweepOnce;
+        assert.deepEqual(harness.dispatched, []);
+        assert.isTrue((yield* reservations.list)[0]?.waitsForSeat);
+
+        // Busy thread finishes -> 0/2 seats, fleet Repo A still 4/4!
+        // Unit-joining delegate needs 0 extra repo slots, so waker wakes blocker and retry succeeds.
+        harness.stopTurn(busy);
+        yield* sweepOnce;
+        assert.strictEqual(harness.dispatched.length, 1);
+        const [wake] = harness.dispatched;
+        assert.match(wake?.type === "message.dispatch" ? wake.text : "", /A machine seat is free/);
+        harness.startTurn(blocker);
+        const retry = yield* admission.withReservation(
+          {
+            projectId: PROJECT,
+            requesterThreadId: blocker,
+            delegatingThreadId: blocker,
+            priority: "blocker",
+            createsWorktree: true,
+          },
+          () => Effect.void,
+        );
+        assert.isTrue(retry.admitted);
+        assert.strictEqual(retry.decision.joinsUnitOf, blocker);
+        assert.deepEqual(yield* reservations.list, []);
+      }).pipe(Effect.provide(harness.layer), withIsolatedMachineChecks);
     },
   );
 });
