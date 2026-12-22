@@ -1,0 +1,68 @@
+name: Web scenarios (fork)
+
+# No landing check runs scripts/scenarios, so a behaviour change can leave a
+# scenario red on main until someone runs that file by hand. This runs every web
+# scenario once a day. A run per push would hold the hosted runners that a
+# landing's Windows check waits for: the account has 20, and each push already
+# asks for that many. iOS scenarios need a simulator pool and do not run here.
+
+on:
+  schedule:
+    - cron: "37 3 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: web-scenarios-fork-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  web:
+    name: Web scenarios ${{ matrix.shard }}
+    if: github.repository != 'pingdotgg/t3code'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 75
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4, 5, 6]
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+        with:
+          sparse-checkout: |
+            /*
+            !/.repos/
+          sparse-checkout-cone-mode: false
+
+      - uses: ./.github/actions/setup-ci-deps
+
+      - name: Install Chromium
+        run: node scripts/node_modules/playwright-core/cli.js install --with-deps --only-shell chromium
+
+      # One retry tells a slow runner from a broken scenario: e2e reports the
+      # first as flaky and passes, the second as failed.
+      - name: Run
+        run: >-
+          vp run scenarios --target web
+          --shard ${{ matrix.shard }}/${{ strategy.job-total }}
+          --retries 1 --video retain-on-failure --trace retain-on-failure
+
+      - name: Summarize
+        if: always()
+        run: if [ -f scripts/.e2e/summary.md ]; then cat scripts/.e2e/summary.md >> "$GITHUB_STEP_SUMMARY"; fi
+
+      - name: Keep the failures' screenshots, videos and traces
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: web-scenarios-${{ matrix.shard }}
+          path: |
+            scripts/.e2e/summary.md
+            scripts/.e2e/report.json
+            scripts/.e2e/app.log
+            scripts/.e2e/results/
+          include-hidden-files: true
+          retention-days: 7
