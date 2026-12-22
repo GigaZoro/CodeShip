@@ -2432,6 +2432,156 @@ it.effect(
     }).pipe(Effect.provide(SqlitePersistence.layerMemory)),
 );
 
+it.effect.each(["memory", "disk_full"] as const)(
+  "a daily run refused a seat and then for %s starts the same day, in its first place",
+  (second) =>
+    Effect.gen(function* () {
+      const due = DateTime.makeZonedUnsafe(
+        { year: 2026, month: 11, day: 10, hour: 7, minute: 0, second: 0, millisecond: 0 },
+        { timeZone: DateTime.zoneMakeLocal(), adjustForTimeZone: true },
+      );
+      yield* TestClock.setTime(DateTime.toEpochMillis(due) - 60_000);
+      const refusal = yield* Ref.make<"repo_capacity" | "memory" | "disk_full" | null>(
+        "repo_capacity",
+      );
+      const launched = yield* Ref.make<ReadonlyArray<string>>([]);
+      const layer = runHistoryLayer(
+        (input) =>
+          Ref.update(launched, (titles) => [...titles, input.title]).pipe(
+            Effect.as({ threadId: ThreadId.make("thread-seat"), resumed: false } as never),
+          ),
+        Layer.empty,
+        Layer.mock(MemoryAdmission.MemoryAdmission)({
+          shortage: Ref.get(refusal).pipe(
+            Effect.map((reason) =>
+              reason === "memory"
+                ? ({ kind: "pressure", totalBytes: 24 * 1024 ** 3, pressure: "warn" } as const)
+                : null,
+            ),
+          ),
+          largestHolder: Effect.succeed(null),
+        }),
+        layerSharedTaskDependencies(),
+        Layer.mock(ThreadManagementService.ThreadManagementService)({}),
+        RepoConcurrencyAdmission.layerTest(({ projectId }) =>
+          Ref.get(refusal).pipe(
+            Effect.map((reason) => ({
+              allowed: reason === null,
+              activeCount: 0,
+              requestedCount: 1,
+              limit: 1,
+              repoKey: projectId,
+              breakdown: [],
+              ...(reason === "disk_full" && {
+                diskShortage: { volume: "worktree" as const, freeBytes: 1234 },
+              }),
+            })),
+          ),
+        ),
+      );
+      yield* Effect.gen(function* () {
+        const service = yield* ScheduledTaskService.ScheduledTaskService;
+        const sql = yield* SqlClient.SqlClient;
+        const {
+          task: { id },
+        } = yield* service.upsert(
+          yield* historyTask("Daily", { threadMode: "new_thread" }),
+          ScheduledTaskService.CHANGED_IN_APP,
+        );
+        const wait = sql`SELECT repo_wait_since, repo_wait_key FROM scheduled_tasks WHERE task_id = ${id}`;
+
+        yield* TestClock.adjust("65 seconds");
+        expect((yield* service.listRuns({ id })).runs[0]?.skipReason).toBe("repo_capacity");
+        yield* Ref.set(refusal, second);
+        yield* TestClock.adjust("125 seconds");
+        expect((yield* service.listRuns({ id })).runs[0]?.skipReason).toBe(second);
+        // It keeps its place in line, but holds no seat it could not use.
+        expect(yield* wait).toEqual([
+          { repo_wait_since: DateTime.formatIso(DateTime.toUtc(due)), repo_wait_key: null },
+        ]);
+
+        yield* Ref.set(refusal, null);
+        yield* service.upsert(
+          yield* historyTask("Newer", {
+            schedule: { type: "interval", everyMs: 60_000 },
+            threadMode: "new_thread",
+          }),
+          ScheduledTaskService.CHANGED_IN_APP,
+        );
+        yield* TestClock.adjust("70 seconds");
+        expect(yield* Ref.get(launched)).toContain("Newer");
+
+        yield* TestClock.adjust("5 minutes");
+        expect((yield* Ref.get(launched)).filter((title) => title === "Daily")).toEqual(["Daily"]);
+        expect(yield* wait).toEqual([{ repo_wait_since: null, repo_wait_key: null }]);
+        expect((yield* service.list()).tasks.find((task) => task.id === id)?.nextRunAt).toBe(
+          DateTime.formatIso(DateTime.toUtc(DateTime.add(due, { days: 1 }))),
+        );
+      }).pipe(Effect.provide(layer));
+    }).pipe(Effect.provide(SqlitePersistence.layerMemory)),
+);
+
+it.effect.each([
+  {
+    name: "a daily task",
+    schedule: { type: "fixed_time", timeOfDay: "07:00" },
+    retryMs: 5 * 60_000,
+  },
+  {
+    name: "a 3-hour interval",
+    schedule: { type: "interval", everyMs: 3 * 60 * 60_000 },
+    retryMs: 5 * 60_000,
+  },
+  {
+    name: "a 1-minute interval",
+    schedule: { type: "interval", everyMs: 60_000 },
+    retryMs: 60_000,
+  },
+])("$name refused for memory tries again at the sooner of a retry and its next time", (example) =>
+  Effect.gen(function* () {
+    yield* TestClock.setTime(Date.parse("2026-12-07T12:00:00.000Z"));
+    const shortage = yield* Ref.make<MemoryShortage | null>({
+      kind: "pressure",
+      totalBytes: 24 * 1024 ** 3,
+      pressure: "warn",
+    });
+    const launched = yield* Ref.make(0);
+    const layer = runHistoryLayer(
+      () =>
+        Ref.update(launched, (count) => count + 1).pipe(
+          Effect.as({ threadId: ThreadId.make("thread-retried"), resumed: false } as never),
+        ),
+      Layer.empty,
+      Layer.mock(MemoryAdmission.MemoryAdmission)({
+        shortage: Ref.get(shortage),
+        largestHolder: Effect.succeed(null),
+      }),
+    );
+    yield* Effect.gen(function* () {
+      const service = yield* ScheduledTaskService.ScheduledTaskService;
+      const { task } = yield* service.upsert(
+        yield* historyTask("Refused", { schedule: example.schedule }),
+        ScheduledTaskService.CHANGED_IN_APP,
+      );
+      const current = Effect.map(service.list(), ({ tasks }) =>
+        tasks.find((entry) => entry.id === task.id),
+      );
+      yield* TestClock.setTime(Date.parse(task.nextRunAt!));
+      yield* TestClock.adjust("5 seconds");
+      const [refused] = (yield* service.listRuns({ id: task.id })).runs;
+      expect(refused).toMatchObject({ outcome: "skipped", skipReason: "memory" });
+      const retry = (yield* current)!.nextRunAt!;
+      expect(Date.parse(retry) - Date.parse(refused!.startedAt)).toBe(example.retryMs);
+
+      yield* Ref.set(shortage, null);
+      yield* TestClock.setTime(Date.parse(retry));
+      yield* TestClock.adjust("5 seconds");
+      expect(yield* Ref.get(launched)).toBe(1);
+      expect(yield* current).toMatchObject({ lastRunStatus: "succeeded", runCount: 1 });
+    }).pipe(Effect.provide(layer));
+  }).pipe(Effect.provide(SqlitePersistence.layerMemory)),
+);
+
 it.effect(
   "an hour of memory-refused runs raises a notice naming the largest holder, until a run starts",
   () =>
@@ -2505,7 +2655,7 @@ it.effect(
     }).pipe(Effect.provide(SqlitePersistence.layerMemory)),
 );
 
-it.effect("one refusal of a task that runs every few hours raises no memory notice", () =>
+it.effect("a task refused once and then paused raises no memory notice", () =>
   Effect.gen(function* () {
     yield* TestClock.setTime(Date.parse("2026-12-07T12:00:00.000Z"));
     const short = { kind: "pressure", totalBytes: 24 * 1024 ** 3, pressure: "warn" } as const;
@@ -2532,11 +2682,19 @@ it.effect("one refusal of a task that runs every few hours raises no memory noti
       yield* TestClock.adjust("3 hours");
       const [only] = yield* refusals;
       expect(only).toMatchObject({ outcome: "skipped", skipReason: "memory" });
+      yield* service.setEnabled(
+        { id: task.id, enabled: false },
+        ScheduledTaskService.CHANGED_IN_APP,
+      );
       yield* TestClock.adjust("2 hours");
+      expect(yield* refusals).toHaveLength(1);
       expect(yield* service.memoryStarvation).toBeNull();
 
-      yield* TestClock.adjust("1 hour");
-      expect(yield* refusals).toHaveLength(2);
+      yield* service.setEnabled(
+        { id: task.id, enabled: true },
+        ScheduledTaskService.CHANGED_IN_APP,
+      );
+      yield* TestClock.adjust("3 hours");
       expect(yield* service.memoryStarvation).toMatchObject({ since: only!.startedAt });
     }).pipe(Effect.provide(layer));
   }).pipe(Effect.provide(SqlitePersistence.layerMemory)),
@@ -2574,10 +2732,16 @@ it.effect("two tasks refused on the same tick are one refusal, not a streak", ()
       yield* TestClock.adjust("3 hours");
       const [first, second] = yield* refusalTimes;
       expect(second).toBe(first);
+      const setAllEnabled = (enabled: boolean) =>
+        Effect.forEach(tasks, ({ task }) =>
+          service.setEnabled({ id: task.id, enabled }, ScheduledTaskService.CHANGED_IN_APP),
+        );
+      yield* setAllEnabled(false);
       yield* TestClock.adjust("2 hours");
       expect(yield* service.memoryStarvation).toBeNull();
 
-      yield* TestClock.adjust("1 hour");
+      yield* setAllEnabled(true);
+      yield* TestClock.adjust("3 hours");
       expect(yield* service.memoryStarvation).toMatchObject({ since: first });
     }).pipe(Effect.provide(layer));
   }).pipe(Effect.provide(SqlitePersistence.layerMemory)),
@@ -2601,7 +2765,7 @@ it.effect("the server warns once per memory streak, even when memory was free at
       const service = yield* ScheduledTaskService.ScheduledTaskService;
       yield* service.upsert(
         yield* historyTask("Machine health", {
-          schedule: { type: "interval", everyMs: 7 * 60_000 },
+          schedule: { type: "interval", everyMs: 4.5 * 60_000 },
         }),
         ScheduledTaskService.CHANGED_IN_APP,
       );
@@ -2612,10 +2776,10 @@ it.effect("the server warns once per memory streak, even when memory was free at
             message[0] === "Memory has refused every scheduled run here for an hour",
         );
 
-      // Nine refusals, the first 56 minutes ago; then memory frees before any run starts.
+      // Fourteen refusals, the first 58.5 minutes ago; then memory frees before any run starts.
       yield* TestClock.adjust("63 minutes");
       yield* Ref.set(shortage, null);
-      yield* TestClock.adjust("5 minutes");
+      yield* TestClock.adjust("3 minutes");
       expect(yield* service.memoryStarvation).toBeNull();
 
       yield* Ref.set(shortage, short);

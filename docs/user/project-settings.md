@@ -379,7 +379,9 @@ from a file** and give the file's path from the repository's root, such as
   scheduled run waits for the network and reads again, on the delays stopped
   chats resume on. It fails when the network is not back after 5 minutes, or
   the read still fails once it is, and **Run history** says which, with the
-  step Git was stuck on. **Run now** does not wait.
+  step Git was stuck on. If the network was the cause, the task tries again 15
+  minutes later, or at its next time if that is sooner. **Run now** does not
+  wait.
 - Anyone who can push to that branch decides what the task does, with the
   task's permissions.
 - A shared task carries the path, and each machine reads the file through its
@@ -435,10 +437,10 @@ regular timing.
 ## Wait while memory is short
 
 Automated work does not start while the machine that would run it is short of
-memory. A scheduled run is skipped, and **Run history** names the reading. A
-**Once** task tries again 5 minutes later; a repeating task waits for its next
-time. Memory is read again after a run condition answers, and a run that waited
-for the network to read its prompt file fails if memory went short meanwhile.
+memory. A scheduled run is skipped, and **Run history** names the reading. The
+task tries again 5 minutes later, or at its next time if that is sooner, until
+memory frees up, so a daily task still runs that day. Memory is read again after
+a run condition answers and after a prompt file is read.
 An emulator or simulator an agent asks to start stays off. A command an agent
 runs with `t3_command_run` is never refused: it waits its turn and starts once
 memory frees up, in the order the commands were asked for, and `task_status`

@@ -1,12 +1,13 @@
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import { expect, it } from "@effect/vitest";
-import { type ScheduledTaskId, ThreadId } from "@t3tools/contracts/baseSchemas";
+import { EnvironmentId, type ScheduledTaskId, ThreadId } from "@t3tools/contracts/baseSchemas";
 import type { MemoryShortage } from "@t3tools/contracts/hostMemory";
 import {
   type ScheduledTask,
   ScheduledTaskApplySharedInput,
   ScheduledTaskUpsertInput,
 } from "@t3tools/contracts/scheduledTask";
+import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
@@ -29,8 +30,13 @@ import * as SecretRequests from "../secrets/SecretRequests.ts";
 import * as MemoryAdmission from "../resourceTelemetry/MemoryAdmission.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import * as PromptFileReader from "./PromptFileReader.ts";
+import { occurrenceSlot } from "./Schedule.ts";
 import * as ScheduledTaskService from "./ScheduledTaskService.ts";
-import { layerSharedTaskDependencies, type TestSharedProject } from "./sharedTaskTestLayers.ts";
+import {
+  HERE_ENVIRONMENT_ID,
+  layerSharedTaskDependencies,
+  type TestSharedProject,
+} from "./sharedTaskTestLayers.ts";
 
 const PATH = "automations/daily.md";
 const NOW = Date.parse("2026-09-09T12:00:00.000Z");
@@ -537,11 +543,14 @@ it.effect(
     ),
 );
 
-it.effect("a scheduled read that waited for the network starts no chat once memory is short", () =>
+const DAILY = { type: "fixed_time", timeOfDay: "15:00" };
+const ONE_MACHINE = { excludedEnvironmentIds: [], runOn: "one" };
+
+it.effect("a scheduled read that waited for the network runs once memory is free again", () =>
   withService(({ service, remote, launched, network, memory, poll, whenTask }) =>
     Effect.gen(function* () {
       const task = (yield* service.upsert(
-        upsertInput({ enabled: true }),
+        upsertInput({ enabled: true, schedule: DAILY }),
         ScheduledTaskService.CHANGED_IN_APP,
       )).task;
       yield* Ref.set(remote, {
@@ -551,40 +560,63 @@ it.effect("a scheduled read that waited for the network starts no chat once memo
       });
       yield* Ref.set(network.online, false);
       yield* TestClock.setTime(Date.parse(task.nextRunAt!) + 1_000);
-      const ended = yield* whenTask(
+      const refusedOnce = yield* whenTask(
         task.id,
-        (current) => current.lastRunStatus === "failed" || current.lastRunStatus === "succeeded",
+        (current) => current.lastRunStatus !== "running" && current.nextRunAt !== task.nextRunAt,
       );
 
       yield* poll;
       expect(yield* Queue.take(network.probed)).toBe(false);
-      yield* Ref.set(memory, {
+      const short = {
         kind: "available",
         totalBytes: 8 * 1024 ** 3,
         availableBytes: 1024 ** 3,
         reserveBytes: 2 * 1024 ** 3,
-      });
+      } as const;
+      yield* Ref.set(memory, short);
       yield* Ref.set(remote, { text: "Pushed before the wake.", commit: "c2" });
       yield* Ref.set(network.online, true);
       yield* TestClock.adjust("30 seconds");
-      yield* ended;
+      yield* refusedOnce;
 
       expect(yield* Ref.get(launched)).toEqual([]);
-      expect((yield* taskOf(service, task.id))?.lastRunError).toBe(
-        "This machine's memory was short when the prompt file arrived (1 GiB of 8 GiB is available, under the 2 GiB reserve), so the chat did not start.",
-      );
+      const [refused] = (yield* service.listRuns({ id: task.id })).runs;
+      expect(refused).toMatchObject({ outcome: "skipped", skipReason: "memory", memory: short });
+      const waiting = (yield* taskOf(service, task.id))!;
+      expect(waiting.runCount).toBe(0);
+      expect(Date.parse(waiting.nextRunAt!) - Date.parse(refused!.completedAt!)).toBe(5 * 60_000);
+
+      yield* Ref.set(memory, null);
+      const ran = yield* whenTask(task.id, (current) => current.lastRunStatus === "succeeded");
+      yield* TestClock.setTime(Date.parse(waiting.nextRunAt!) + 1_000);
+      yield* poll;
+      yield* ran;
+      expect(yield* Ref.get(launched)).toEqual(["Pushed before the wake."]);
     }),
   ),
 );
 
-it.effect("a scheduled read gives up when the network is not back, and says so", () =>
+it.effect.each([
+  { name: "a daily task", overrides: { schedule: DAILY }, retryMs: 15 * 60_000 },
+  {
+    name: "a one-time task",
+    overrides: { schedule: { type: "once", runAt: "2026-09-09T13:00:00.000Z" } },
+    retryMs: 15 * 60_000,
+  },
+  {
+    name: "a daily task one machine runs",
+    overrides: { schedule: DAILY, shared: ONE_MACHINE },
+    retryMs: 15 * 60_000,
+  },
+  { name: "a task due again sooner", overrides: {}, retryMs: 60_000 },
+])("$name whose network is not back says so, then runs once it is", ({ overrides, retryMs }) =>
   withService(({ service, remote, launched, network, poll, whenTask }) =>
     Effect.gen(function* () {
       const task = (yield* service.upsert(
-        upsertInput({ enabled: true }),
+        upsertInput({ enabled: true, ...overrides }),
         ScheduledTaskService.CHANGED_IN_APP,
       )).task;
-      yield* Ref.set(remote, { text: "Never read.", commit: "c2", lostConnection: true });
+      yield* Ref.set(remote, { text: "Read late.", commit: "c2", lostConnection: true });
       yield* Ref.set(network.online, false);
       yield* TestClock.setTime(Date.parse(task.nextRunAt!) + 1_000);
       const failed = yield* whenTask(task.id, (current) => current.lastRunStatus === "failed");
@@ -598,11 +630,56 @@ it.effect("a scheduled read gives up when the network is not back, and says so",
       yield* failed;
 
       expect(yield* Ref.get(launched)).toEqual([]);
-      expect((yield* taskOf(service, task.id))?.lastRunError).toBe(
+      const lost = (yield* taskOf(service, task.id))!;
+      expect(lost.lastRunError).toBe(
         `Could not read the prompt file ${PATH} from origin/main: ${LOST_DETAIL} The network was not back after 5 minutes.`,
       );
+      const [run] = (yield* service.listRuns({ id: task.id })).runs;
+      expect(Date.parse(lost.nextRunAt!) - Date.parse(run!.completedAt!)).toBe(retryMs);
+
+      yield* Ref.set(remote, { text: "Read late.", commit: "c2" });
+      yield* Ref.set(network.online, true);
+      const ran = yield* whenTask(task.id, (current) => current.lastRunStatus === "succeeded");
+      yield* TestClock.setTime(Date.parse(lost.nextRunAt!) + 1_000);
+      yield* poll;
+      yield* ran;
+      expect(yield* Ref.get(launched)).toEqual(["Read late."]);
     }),
   ),
+);
+
+it.effect(
+  "a run whose prompt file is missing waits for its next time, open to other machines",
+  () =>
+    withService(({ service, remote, launched, poll, whenTask }) =>
+      Effect.gen(function* () {
+        const task = (yield* service.upsert(
+          upsertInput({ enabled: true, schedule: DAILY, shared: ONE_MACHINE }),
+          ScheduledTaskService.CHANGED_IN_APP,
+        )).task;
+        yield* Ref.set(remote, { text: null, commit: "c2" });
+        yield* TestClock.setTime(Date.parse(task.nextRunAt!) + 1_000);
+        const failed = yield* whenTask(task.id, (current) => current.lastRunStatus === "failed");
+        yield* poll;
+        yield* failed;
+
+        expect(yield* Ref.get(launched)).toEqual([]);
+        const nextRunAt = (yield* taskOf(service, task.id))!.nextRunAt!;
+        expect(Date.parse(nextRunAt) - Date.parse(task.nextRunAt!)).toBeGreaterThan(20 * 3_600_000);
+        // No chat can have started, so the next machine in the order may take the run at once.
+        const other = EnvironmentId.make("environment-other");
+        expect(
+          yield* service.claimOccurrence({
+            taskId: task.id,
+            occurrence: occurrenceSlot(task.schedule, DateTime.makeUnsafe(task.nextRunAt!)),
+            holder: other,
+            replaces: HERE_ENVIRONMENT_ID,
+            by: other,
+            lastRunFailed: true,
+          }),
+        ).toBe(other);
+      }),
+    ),
 );
 
 it.effect("a task paused while its run waits for the network does not run", () =>
