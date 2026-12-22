@@ -1407,7 +1407,10 @@ const make = Effect.fn("RepoConcurrencyAdmission.make")(function* (
   /** An ordinary start leaves room even for a blocker waiting in the same chat, including waking an idle requester. */
   const readPlacesAhead = Effect.fnUntraced(function* (
     targetKeys: ReadonlyArray<string>,
-    input: Pick<RepoConcurrencyCheckInput, "priority" | "requesterThreadId" | "projectId">,
+    input: Pick<
+      RepoConcurrencyCheckInput,
+      "priority" | "requesterThreadId" | "projectId" | "scopeKey"
+    >,
     unitsByHead: ReadonlyMap<ThreadId, MachinePlacement.CountedUnit>,
     runningUnitsByHead: ReadonlyMap<ThreadId, MachinePlacement.CountedUnit>,
   ) {
@@ -1417,12 +1420,14 @@ const make = Effect.fn("RepoConcurrencyAdmission.make")(function* (
     const waiting = (reservations === undefined ? [] : yield* reservations.list).filter((place) =>
       RepoSlotReservations.isLive(place, nowMs),
     );
+    const targetScopeKey = input.scopeKey?.trim() ?? "";
     const own =
       input.priority === "blocker"
         ? waiting.find(
             (place) =>
               place.requesterThreadId === input.requesterThreadId &&
               place.projectId === input.projectId &&
+              (place.scopeKey ?? "") === targetScopeKey &&
               overlaps(place),
           )
         : undefined;
@@ -1464,7 +1469,11 @@ const make = Effect.fn("RepoConcurrencyAdmission.make")(function* (
       const peerSinceMs = Date.parse(other.since);
       return (
         peerSinceMs < ownSinceMs ||
-        (peerSinceMs === ownSinceMs && own !== undefined && other.threadId < own.requesterThreadId)
+        (peerSinceMs === ownSinceMs &&
+          own !== undefined &&
+          (other.threadId < own.requesterThreadId ||
+            (other.threadId === own.requesterThreadId &&
+              (other.scopeKey ?? "") < (own.scopeKey ?? ""))))
       );
     };
     return {
@@ -2260,15 +2269,15 @@ const make = Effect.fn("RepoConcurrencyAdmission.make")(function* (
   });
 
   /**
-   * The requester's own reservation in this project, removed because the blocker start it held a
-   * place for now runs. Other starts by that chat (a child joining its slot) leave the place.
+   * The requester's own reservation for this launch in this project, removed because the blocker
+   * start it held a place for now runs. Other starts by that chat leave the place.
    */
   const takeOwnReservation = (input: RepoConcurrencyCheckInput) =>
     reservations === undefined ||
     input.requesterThreadId === undefined ||
     input.priority !== "blocker"
       ? Effect.undefined
-      : reservations.take(input.requesterThreadId, input.projectId);
+      : reservations.take(input.requesterThreadId, input.projectId, input.scopeKey);
   const restoreReservation = (taken: RepoSlotReservations.SlotReservation | undefined) =>
     reservations === undefined || taken === undefined ? Effect.void : reservations.restore(taken);
 
@@ -2348,10 +2357,13 @@ const make = Effect.fn("RepoConcurrencyAdmission.make")(function* (
     const requestedCount = Math.max(1, Math.floor(input.requestedCount ?? 1));
     if (input.exempt === true) {
       yield* journalStart(input, requestedCount);
-      const taken = yield* takeOwnReservation(input);
-      return yield* withExemptSeats(requestedCount, use).pipe(
-        Effect.onError(() => restoreReservation(taken)),
-      );
+      return yield* Effect.uninterruptibleMask((restore) => {
+        let taken: RepoSlotReservations.SlotReservation | undefined;
+        return Effect.gen(function* () {
+          taken = yield* takeOwnReservation(input);
+          return yield* restore(withExemptSeats(requestedCount, use));
+        }).pipe(Effect.onError(() => restoreReservation(taken)));
+      });
     }
     const { targets, refusal } = yield* checkDisks(input, requestedCount);
     if (refusal) return { admitted: false, decision: refusal };
@@ -2425,11 +2437,10 @@ const make = Effect.fn("RepoConcurrencyAdmission.make")(function* (
           ),
         );
         if (!result.admitted) return result;
-        const value = yield* restore(use(result.decision)).pipe(
-          Effect.onError(() => restoreReservation(taken)),
-        );
+        const value = yield* restore(use(result.decision));
         return { ...result, value } satisfies RepoConcurrencyReservationResult<A>;
       }).pipe(
+        Effect.onError(() => restoreReservation(taken)),
         Effect.ensuring(
           Effect.sync(() => {
             if (reservedUnit !== undefined) inFlightUnits.delete(reservedUnit);

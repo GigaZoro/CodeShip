@@ -2003,22 +2003,17 @@ const make = Effect.gen(function* () {
     yield* Effect.serviceOption(ProjectEnrichmentService.ProjectEnrichmentService),
   )?.readRepositoryIdentity;
 
-  const readCapacityWithUnits = Effect.fn("OrchestratorMcpService.readCapacityWithUnits")(
-    function* () {
-      const read = yield* MachinePlacement.readLocalCapacityWithUnits({
-        hostResources,
-        memoryAdmission,
-        projections,
-        projects,
-        readRepositoryIdentity,
-        repoCapTuner,
-        repoCap: Option.getOrUndefined(repoCapTuner)?.capFor,
-        worktreeCapacity,
-      });
-      const published = Option.isNone(repoCapTuner) ? {} : yield* repoCapTuner.value.published;
-      return { ...read, capacity: { ...read.capacity, ...published } };
-    },
-  );
+  const readCapacityWithUnits = () =>
+    MachinePlacement.readPublishedLocalCapacityWithUnits({
+      hostResources,
+      memoryAdmission,
+      projections,
+      projects,
+      readRepositoryIdentity,
+      repoCapTuner,
+      repoCap: Option.getOrUndefined(repoCapTuner)?.capFor,
+      worktreeCapacity,
+    });
 
   const readCapacity = () => readCapacityWithUnits().pipe(Effect.map(({ capacity }) => capacity));
 
@@ -6030,6 +6025,7 @@ const make = Effect.gen(function* () {
                     exempt: true,
                     requesterThreadId: parent.thread.id,
                     ...(input.capPriority === undefined ? {} : { priority: input.capPriority }),
+                    ...(input.scopeKey === undefined ? {} : { scopeKey: input.scopeKey }),
                     use: () => dispatchDelegation(input.capExemption, nonGitWorktree),
                   })
                 : yield* withRepoSlotOrUserRequest({
