@@ -425,6 +425,13 @@ const queueRelease = (
     });
   });
 
+const queuedCheckout = () =>
+  Effect.gen(function* () {
+    const fixture = yield* sealedCheckout();
+    yield* queueRelease(fixture);
+    return { ...fixture, request: yield* readQueuedRequest(fixture.checkout) };
+  });
+
 it.live.skipIf(isWindowsHost)(
   "retains metadata already on a tracked file when release is queued",
   () =>
@@ -859,11 +866,11 @@ it.live.each(["no other lock", "index.lock"] as const)(
     }).pipe(Effect.provide(layerWorktreeReleaseTest), Effect.scoped),
 );
 
-it.live("retains unknown ignored build files without relinking installed dependencies", () =>
+/** A queued release whose build output and package caches Git ignores. */
+const checkoutWithBuildFiles = () =>
   Effect.gen(function* () {
-    const platform = yield* HostProcess.Platform;
     const fixture = yield* sealedCheckout({ longRoot: true });
-    const { fs, path, root, project, checkout, modules, admin, head } = fixture;
+    const { fs, path, checkout, modules } = fixture;
     const generated = path.join(checkout, "dist");
     yield* fs.makeDirectory(generated, { mode: 0o750 });
     // Two entries make APFS report a three-digit directory size, padding ls's provenance column.
@@ -878,13 +885,17 @@ it.live("retains unknown ignored build files without relinking installed depende
     const astro = path.join(modules, ".astro");
     yield* fs.makeDirectory(astro);
     yield* fs.writeFileString(path.join(astro, "data-store.json"), "generated Astro data");
-    const store = yield* WorktreeOwnershipStore;
     const release = yield* queueRelease(fixture);
     const request = yield* readQueuedRequest(checkout);
     expect(release.savedFiles).toBeTruthy();
+    return { ...fixture, generated, cache, release, request, saved: release.savedFiles! };
+  });
+
+it.live("retains unknown ignored build files without relinking installed dependencies", () =>
+  Effect.gen(function* () {
+    const { fs, path, project, admin, request, saved } = yield* checkoutWithBuildFiles();
     // Windows reports allocation too, but a sparse-free fixture cannot pin its value.
     if (!isWindowsHost) expect(request.savedAllocatedBytes).toBeGreaterThan(0);
-    const saved = release.savedFiles!;
     expect(yield* fs.readFileString(path.join(saved, "dist/private.txt"))).toBe(
       "user data in generated directory",
     );
@@ -896,9 +907,15 @@ it.live("retains unknown ignored build files without relinking installed depende
     );
     expect(yield* fs.exists(path.join(saved, "node_modules/installed.js"))).toBe(false);
     expect(yield* fs.exists(path.join(saved, ".env"))).toBe(false);
-    const refs = path.join(admin, "refs");
-    yield* fs.makeDirectory(refs, { recursive: true });
+    yield* fs.makeDirectory(path.join(admin, "refs"), { recursive: true });
     expect(yield* releaseHold(request, project)).toBeNull();
+  }).pipe(Effect.provide(layerWorktreeReleaseTest), Effect.scoped),
+);
+
+it.live("holds ignored files that changed after the release was queued", () =>
+  Effect.gen(function* () {
+    const platform = yield* HostProcess.Platform;
+    const { fs, path, project, modules, cache, request, saved } = yield* checkoutWithBuildFiles();
     const lateCache = path.join(modules, ".vite");
     yield* fs.makeDirectory(lateCache);
     const missingCopy = yield* releaseHold(request, project);
@@ -961,6 +978,12 @@ it.live("retains unknown ignored build files without relinking installed depende
       yield* Effect.promise(() => changeAcl("-a"));
     }
     expect(yield* releaseHold(request, project)).toBeNull();
+  }).pipe(Effect.provide(layerWorktreeReleaseTest), Effect.scoped),
+);
+
+it.live("holds a commit message no commit kept and refs only this checkout has", () =>
+  Effect.gen(function* () {
+    const { fs, path, project, admin, head, request } = yield* queuedCheckout();
     const editMessage = path.join(admin, "COMMIT_EDITMSG");
     yield* fs.writeFileString(editMessage, "\0".repeat(95));
     expect(yield* releaseHold(request, project)).toBeNull();
@@ -969,10 +992,18 @@ it.live("retains unknown ignored build files without relinking installed depende
       "worktree contains an unpreserved commit message",
     );
     yield* fs.remove(editMessage);
-    const privateRefs = path.join(refs, "worktree");
-    yield* fs.makeDirectory(privateRefs);
+    const privateRefs = path.join(admin, "refs/worktree");
+    yield* fs.makeDirectory(privateRefs, { recursive: true });
     yield* fs.writeFileString(path.join(privateRefs, "local-work"), head + "\n");
     expect(yield* releaseHold(request, project)).toBe("worktree has private refs");
+  }).pipe(Effect.provide(layerWorktreeReleaseTest), Effect.scoped),
+);
+
+it.live("lists each release's backup with its owner and an unowned folder without one", () =>
+  Effect.gen(function* () {
+    const fixture = yield* checkoutWithBuildFiles();
+    const { fs, path, root, checkout, generated, release, saved } = fixture;
+    const store = yield* WorktreeOwnershipStore;
     yield* store.withdrawRelease({ worktreePath: checkout });
     yield* fs.writeFileString(path.join(generated, "second.txt"), "second release contents");
     const second = yield* queueRelease(fixture, "finished-again");
@@ -1060,83 +1091,117 @@ it.live("releases a delivered commit made after setup when idle dependencies exp
   }).pipe(Effect.provide(layerWorktreeReleaseTest), Effect.scoped),
 );
 
+type SavedKind = "cache" | "cache and dist" | "copied cache and dist" | "dist";
+
+/**
+ * A queued release whose installed packages are gone and whose saved files are `kind`. Each check
+ * of it starts about 20 Git processes and a stalled Windows runner takes seconds over each start,
+ * so every test below makes a few checks instead of one test making them all (AB#10626).
+ */
+const idleSavedCheckout = (kind: SavedKind) =>
+  Effect.gen(function* () {
+    const fixture = yield* sealedCheckout();
+    const { fs, path, project, checkout, modules } = fixture;
+    const cache = "node_modules/.vite/private.txt";
+    const output = "dist/out.js";
+    const files = kind === "cache" ? [cache] : kind === "dist" ? [output] : [cache, output];
+    for (const name of files) {
+      yield* fs.makeDirectory(path.dirname(path.join(checkout, name)), { recursive: true });
+      yield* fs.writeFileString(path.join(checkout, name), "preserve");
+    }
+    if (kind === "copied cache and dist") {
+      yield* fs.remove(path.join(checkout, output));
+      yield* fs.link(path.join(checkout, cache), path.join(checkout, output));
+      yield* queueRelease(fixture).pipe(
+        Effect.provideService(BackupLinks, { limit: async () => 2n, link: NodeFSP.link }),
+      );
+    } else yield* queueRelease(fixture);
+    const request = yield* readQueuedRequest(checkout);
+    if (kind === "copied cache and dist")
+      expect(
+        request.savedCopiesV1?.some(
+          (copy) => copy.names.includes(cache) && copy.names.includes(output),
+        ),
+      ).toBe(true);
+    expect(request.savedSetupExtras).toBe(true);
+    expect(request.savedFiles).toBeDefined();
+    yield* fs.remove(modules, { recursive: true });
+    const store = yield* WorktreeOwnershipStore;
+    yield* store.setReleaseStage({
+      worktreePath: checkout,
+      state: "quarantined",
+      releaseStage: "releasing",
+    });
+    const recover = recoverInterruptedWorktree(checkout, project, "feature", {
+      original: {
+        ...request,
+        backupDirectory: path.join(fixture.root, "state", WORKTREE_RELEASE_DIRECTORY),
+      },
+    });
+    const saved = files.map((name) => path.join(request.savedFiles!, name));
+    return { ...fixture, request, saved, recover };
+  });
+
 it.live.each(["cache", "cache and dist", "copied cache and dist", "dist"] as const)(
   "verifies saved %s on release and recovery after idle packages disappear",
   (kind) =>
     Effect.gen(function* () {
-      const fixture = yield* sealedCheckout();
-      const { fs, path, project, checkout, modules } = fixture;
-      const cache = "node_modules/.vite/private.txt";
-      const output = "dist/out.js";
-      const files = kind === "cache" ? [cache] : kind === "dist" ? [output] : [cache, output];
-      for (const name of files) {
-        yield* fs.makeDirectory(path.dirname(path.join(checkout, name)), { recursive: true });
-        yield* fs.writeFileString(path.join(checkout, name), "preserve");
-      }
-      if (kind === "copied cache and dist") {
-        yield* fs.remove(path.join(checkout, output));
-        yield* fs.link(path.join(checkout, cache), path.join(checkout, output));
-        yield* queueRelease(fixture).pipe(
-          Effect.provideService(BackupLinks, { limit: async () => 2n, link: NodeFSP.link }),
-        );
-      } else yield* queueRelease(fixture);
-      const request = yield* readQueuedRequest(checkout);
-      if (kind === "copied cache and dist")
-        expect(
-          request.savedCopiesV1?.some(
-            (copy) => copy.names.includes(cache) && copy.names.includes(output),
-          ),
-        ).toBe(true);
-      expect(request.savedSetupExtras).toBe(true);
-      expect(request.savedFiles).toBeDefined();
-      yield* fs.remove(modules, { recursive: true });
+      const { fs, project, request, saved, recover } = yield* idleSavedCheckout(kind);
+      expect(request.savedSetupCaches?.roots).toEqual(
+        kind === "dist" ? undefined : ["node_modules/.vite"],
+      );
       expect(yield* releaseHold(request, project)).toBeNull();
-      if (kind !== "dist") {
-        expect(request.savedSetupCaches?.roots).toEqual(["node_modules/.vite"]);
-        const { savedSetupCaches, ...legacy } = request;
-        expect(yield* releaseHold(legacy, project)).not.toBeNull();
-        for (const roots of [["../outside"], ["node_modules/.vite", "node_modules/.vite"]]) {
-          expect(
-            yield* releaseHold(
-              {
-                ...request,
-                savedSetupCaches: { roots, digest: savedSetupCaches!.digest },
-              },
-              project,
-            ),
-          ).not.toBeNull();
-        }
-      }
-      const store = yield* WorktreeOwnershipStore;
-      yield* store.setReleaseStage({
-        worktreePath: checkout,
-        state: "quarantined",
-        releaseStage: "releasing",
-      });
-      const backupDirectory = path.join(fixture.root, "state", WORKTREE_RELEASE_DIRECTORY);
-      const verify = recoverInterruptedWorktree(checkout, project, "feature", {
-        original: { ...request, backupDirectory },
-      });
-      yield* verify;
-      for (const name of files)
-        expect(yield* fs.readFileString(path.join(request.savedFiles!, name))).toBe("preserve");
+      yield* recover;
+      for (const file of saved) expect(yield* fs.readFileString(file)).toBe("preserve");
+    }).pipe(Effect.provide(layerWorktreeReleaseTest), Effect.scoped),
+);
+
+it.live("holds a release whose recorded setup caches are missing or not the saved ones", () =>
+  Effect.gen(function* () {
+    const { project, request } = yield* idleSavedCheckout("cache");
+    const { savedSetupCaches, ...legacy } = request;
+    expect(yield* releaseHold(legacy, project)).not.toBeNull();
+    for (const roots of [["../outside"], ["node_modules/.vite", "node_modules/.vite"]]) {
+      expect(
+        yield* releaseHold(
+          { ...request, savedSetupCaches: { roots, digest: savedSetupCaches!.digest } },
+          project,
+        ),
+      ).not.toBeNull();
+    }
+  }).pipe(Effect.provide(layerWorktreeReleaseTest), Effect.scoped),
+);
+
+// `dist` adds the late file to a saved folder, `cache` in a folder the backup does not have.
+it.live.each(["cache", "dist"] as const)(
+  "holds work added after saving %s until it is gone",
+  (kind) =>
+    Effect.gen(function* () {
+      const { fs, path, project, checkout, request, recover } = yield* idleSavedCheckout(kind);
       const late = path.join(checkout, "dist/late.txt");
       yield* fs.makeDirectory(path.dirname(late), { recursive: true });
       yield* fs.writeFileString(late, "new work");
       expect(yield* releaseHold(request, project)).not.toBeNull();
-      expect(yield* Effect.isFailure(verify)).toBe(true);
+      expect(yield* Effect.isFailure(recover)).toBe(true);
       expect(yield* fs.readFileString(late)).toBe("new work");
       yield* fs.remove(late);
       if (kind === "cache") yield* fs.remove(path.dirname(late), { recursive: true });
-      yield* verify;
-      const saved = path.join(request.savedFiles!, files[0]!);
-      yield* fs.remove(saved);
-      expect(yield* releaseHold(request, project)).not.toBeNull();
-      expect(yield* Effect.isFailure(verify)).toBe(true);
-      yield* fs.writeFileString(saved, "replaced");
-      expect(yield* releaseHold(request, project)).not.toBeNull();
-      expect(yield* Effect.isFailure(verify)).toBe(true);
+      yield* recover;
     }).pipe(Effect.provide(layerWorktreeReleaseTest), Effect.scoped),
+);
+
+it.live.each(
+  (["cache", "copied cache and dist", "dist"] as const).flatMap((kind) =>
+    (["lost", "replaced"] as const).map((damage) => ({ kind, damage })),
+  ),
+)("holds a checkout whose saved $kind was $damage", ({ kind, damage }) =>
+  Effect.gen(function* () {
+    const { fs, project, request, saved, recover } = yield* idleSavedCheckout(kind);
+    yield* fs.remove(saved[0]!);
+    if (damage === "replaced") yield* fs.writeFileString(saved[0]!, "replaced");
+    expect(yield* releaseHold(request, project)).not.toBeNull();
+    expect(yield* Effect.isFailure(recover)).toBe(true);
+  }).pipe(Effect.provide(layerWorktreeReleaseTest), Effect.scoped),
 );
 
 it.live("retains a checkout if the release never verified the setup before idle cleanup", () =>
@@ -1690,126 +1755,127 @@ it.live.each([
   }).pipe(Effect.provide(layerWorktreeReleaseTest), Effect.scoped),
 );
 
-it.live(
-  "holds active merge/rebase metadata, non-empty MERGE_RR, invalid REBASE_HEAD, and unpreserved comment drafts",
-  () =>
-    Effect.gen(function* () {
-      const fixture = yield* sealedCheckout();
-      const { fs, path, project, checkout, admin, head, git } = fixture;
-      yield* queueRelease(fixture);
-      const request = yield* readQueuedRequest(checkout);
-      expect(yield* releaseHold(request, project)).toBeNull();
+it.live("holds active merge/rebase metadata and non-empty MERGE_RR", () =>
+  Effect.gen(function* () {
+    const { fs, path, project, admin, head, request } = yield* queuedCheckout();
+    expect(yield* releaseHold(request, project)).toBeNull();
 
-      const mergeRr = path.join(admin, "MERGE_RR");
-      yield* fs.writeFileString(mergeRr, `${"a".repeat(40)}\tshared.txt\0`);
+    const mergeRr = path.join(admin, "MERGE_RR");
+    yield* fs.writeFileString(mergeRr, `${"a".repeat(40)}\tshared.txt\0`);
+    expect(yield* releaseHold(request, project)).toBe(
+      "worktree metadata MERGE_RR requires its owner",
+    );
+    yield* fs.remove(mergeRr);
+
+    yield* fs.makeDirectory(mergeRr);
+    expect(yield* releaseHold(request, project)).toBe(
+      "worktree metadata MERGE_RR requires its owner",
+    );
+    yield* fs.remove(mergeRr, { recursive: true });
+
+    for (const fileName of ["MERGE_HEAD", "MERGE_MSG", "MERGE_MODE"] as const) {
+      const marker = path.join(admin, fileName);
+      yield* fs.writeFileString(marker, fileName === "MERGE_HEAD" ? `${head}\n` : "");
       expect(yield* releaseHold(request, project)).toBe(
-        "worktree metadata MERGE_RR requires its owner",
+        `worktree metadata ${fileName} requires its owner`,
       );
-      yield* fs.remove(mergeRr);
+      yield* fs.remove(marker);
+    }
 
-      yield* fs.makeDirectory(mergeRr);
+    for (const dirName of ["rebase-merge", "rebase-apply"] as const) {
+      const dir = path.join(admin, dirName);
+      yield* fs.makeDirectory(dir);
       expect(yield* releaseHold(request, project)).toBe(
-        "worktree metadata MERGE_RR requires its owner",
+        `worktree metadata ${dirName} requires its owner`,
       );
-      yield* fs.remove(mergeRr, { recursive: true });
+      yield* fs.remove(dir, { recursive: true });
+    }
+  }).pipe(Effect.provide(layerWorktreeReleaseTest), Effect.scoped),
+);
 
-      for (const fileName of ["MERGE_HEAD", "MERGE_MSG", "MERGE_MODE"] as const) {
-        const marker = path.join(admin, fileName);
-        yield* fs.writeFileString(marker, fileName === "MERGE_HEAD" ? `${head}\n` : "");
-        expect(yield* releaseHold(request, project)).toBe(
-          `worktree metadata ${fileName} requires its owner`,
-        );
-        yield* fs.remove(marker);
-      }
+it.live("holds an invalid REBASE_HEAD and one that names an unpreserved commit", () =>
+  Effect.gen(function* () {
+    const { fs, path, project, checkout, admin, head, git, request } = yield* queuedCheckout();
+    const rebaseHead = path.join(admin, "REBASE_HEAD");
+    const tree = yield* git(checkout, "rev-parse", "HEAD^{tree}");
+    for (const badContent of [`${tree}\n`, head, "ref: refs/heads/main\n", `${"0".repeat(40)}\n`]) {
+      yield* fs.writeFileString(rebaseHead, badContent);
+      expect(yield* releaseHold(request, project)).toBe("worktree history could not be inspected");
+    }
+    yield* fs.writeFileString(rebaseHead, `${head}\n`);
+    expect(yield* releaseHold(request, project)).toBeNull();
+    yield* fs.remove(rebaseHead);
 
-      for (const dirName of ["rebase-merge", "rebase-apply"] as const) {
-        const dir = path.join(admin, dirName);
-        yield* fs.makeDirectory(dir);
-        expect(yield* releaseHold(request, project)).toBe(
-          `worktree metadata ${dirName} requires its owner`,
-        );
-        yield* fs.remove(dir, { recursive: true });
-      }
+    // An unpreserved commit named only by REBASE_HEAD still holds release.
+    const unpreserved = yield* git(
+      checkout,
+      "-c",
+      "user.name=Test",
+      "-c",
+      "user.email=test@example.invalid",
+      "commit-tree",
+      tree,
+      "-m",
+      "unpreserved rebase tip",
+    );
+    yield* fs.writeFileString(rebaseHead, `${unpreserved}\n`);
+    expect(yield* releaseHold(request, project)).toBe(
+      "worktree has commits outside the durable ref",
+    );
+  }).pipe(Effect.provide(layerWorktreeReleaseTest), Effect.scoped),
+);
 
-      const rebaseHead = path.join(admin, "REBASE_HEAD");
-      const tree = yield* git(checkout, "rev-parse", "HEAD^{tree}");
-      for (const badContent of [
-        `${tree}\n`,
-        head,
-        "ref: refs/heads/main\n",
-        `${"0".repeat(40)}\n`,
-      ]) {
-        yield* fs.writeFileString(rebaseHead, badContent);
-        expect(yield* releaseHold(request, project)).toBe(
-          "worktree history could not be inspected",
-        );
-      }
-      yield* fs.writeFileString(rebaseHead, `${head}\n`);
-      expect(yield* releaseHold(request, project)).toBeNull();
-      yield* fs.remove(rebaseHead);
+it.live("holds commit message drafts that are unpreserved, not UTF-8 or too large to inspect", () =>
+  Effect.gen(function* () {
+    const { fs, path, project, admin, request } = yield* queuedCheckout();
+    // A comment-line or bare scissors-line draft without Git's template advice must stay held.
+    const editMessage = path.join(admin, "COMMIT_EDITMSG");
+    yield* fs.writeFileString(editMessage, "base\n\n#1234 unpreserved note\n");
+    expect(yield* releaseHold(request, project)).toBe(
+      "worktree contains an unpreserved commit message",
+    );
+    yield* fs.writeFileString(
+      editMessage,
+      "base\n\n# ------------------------ >8 ------------------------\nunpreserved note\n",
+    );
+    expect(yield* releaseHold(request, project)).toBe(
+      "worktree contains an unpreserved commit message",
+    );
 
-      // An unpreserved commit named only by REBASE_HEAD still holds release.
-      const unpreserved = yield* git(
-        checkout,
-        "-c",
-        "user.name=Test",
-        "-c",
-        "user.email=test@example.invalid",
-        "commit-tree",
-        tree,
-        "-m",
-        "unpreserved rebase tip",
-      );
-      yield* fs.writeFileString(rebaseHead, `${unpreserved}\n`);
-      expect(yield* releaseHold(request, project)).toBe(
-        "worktree has commits outside the durable ref",
-      );
-      yield* fs.remove(rebaseHead);
+    // Invalid UTF-8 bytes in COMMIT_EDITMSG stay held.
+    yield* fs.writeFile(editMessage, new Uint8Array([0x62, 0x61, 0x73, 0x65, 0xff, 0x0a]));
+    expect(yield* releaseHold(request, project)).toBe(
+      "worktree contains an unpreserved commit message",
+    );
 
-      // A comment-line or bare scissors-line draft without Git's template advice must stay held.
-      const editMessage = path.join(admin, "COMMIT_EDITMSG");
-      yield* fs.writeFileString(editMessage, "base\n\n#1234 unpreserved note\n");
-      expect(yield* releaseHold(request, project)).toBe(
-        "worktree contains an unpreserved commit message",
-      );
-      yield* fs.writeFileString(
-        editMessage,
-        "base\n\n# ------------------------ >8 ------------------------\nunpreserved note\n",
-      );
-      expect(yield* releaseHold(request, project)).toBe(
-        "worktree contains an unpreserved commit message",
-      );
+    // Oversized COMMIT_EDITMSG holds with the inspection limit reason.
+    yield* fs.writeFile(editMessage, new Uint8Array(4 * 1024 * 1024 + 1));
+    expect(yield* releaseHold(request, project)).toBe("worktree metadata exceeds inspection limit");
+  }).pipe(Effect.provide(layerWorktreeReleaseTest), Effect.scoped),
+);
 
-      // Invalid UTF-8 bytes in COMMIT_EDITMSG stay held.
-      yield* fs.writeFile(editMessage, new Uint8Array([0x62, 0x61, 0x73, 0x65, 0xff, 0x0a]));
-      expect(yield* releaseHold(request, project)).toBe(
-        "worktree contains an unpreserved commit message",
-      );
-
-      // Oversized COMMIT_EDITMSG holds with the inspection limit reason.
-      yield* fs.writeFile(editMessage, new Uint8Array(4 * 1024 * 1024 + 1));
-      expect(yield* releaseHold(request, project)).toBe(
-        "worktree metadata exceeds inspection limit",
-      );
-
-      // core.commentChar/commentString=auto makes the commit-time comment prefix unknowable.
-      yield* git(project, "config", "--local", "core.commentString", "#");
-      yield* git(project, "config", "--local", "core.commentChar", "#");
-      yield* fs.writeFileString(
-        editMessage,
-        "base\n\n# Please enter the commit message for your changes. Lines starting\n# with '#' will be ignored, and an empty message aborts the commit.\n",
-      );
-      expect(yield* releaseHold(request, project)).toBeNull();
-      yield* git(project, "config", "--local", "core.commentString", "auto");
-      yield* git(project, "config", "--local", "core.commentChar", "auto");
-      expect(yield* releaseHold(request, project)).toBe(
-        "worktree contains an unpreserved commit message",
-      );
-      yield* git(project, "config", "--local", "--unset", "core.commentChar");
-      yield* git(project, "config", "--local", "--unset", "core.commentString");
-      yield* fs.remove(editMessage);
-      expect(yield* releaseHold(request, project)).toBeNull();
-    }).pipe(Effect.provide(layerWorktreeReleaseTest), Effect.scoped),
+it.live("holds a commented draft only when Git picks the comment prefix itself", () =>
+  Effect.gen(function* () {
+    const { fs, path, project, admin, git, request } = yield* queuedCheckout();
+    const editMessage = path.join(admin, "COMMIT_EDITMSG");
+    // core.commentChar/commentString=auto makes the commit-time comment prefix unknowable.
+    yield* git(project, "config", "--local", "core.commentString", "#");
+    yield* git(project, "config", "--local", "core.commentChar", "#");
+    yield* fs.writeFileString(
+      editMessage,
+      "base\n\n# Please enter the commit message for your changes. Lines starting\n# with '#' will be ignored, and an empty message aborts the commit.\n",
+    );
+    expect(yield* releaseHold(request, project)).toBeNull();
+    yield* git(project, "config", "--local", "core.commentString", "auto");
+    yield* git(project, "config", "--local", "core.commentChar", "auto");
+    expect(yield* releaseHold(request, project)).toBe(
+      "worktree contains an unpreserved commit message",
+    );
+    yield* git(project, "config", "--local", "--unset", "core.commentChar");
+    yield* git(project, "config", "--local", "--unset", "core.commentString");
+    yield* fs.remove(editMessage);
+    expect(yield* releaseHold(request, project)).toBeNull();
+  }).pipe(Effect.provide(layerWorktreeReleaseTest), Effect.scoped),
 );
 
 it.live.skipIf(isWindowsHost)(
