@@ -207,10 +207,11 @@ const seedParentWithTerminalTask = (input: {
     | "undecided";
   readonly completionWake?: "always" | "settled_only";
   readonly deliveryTaskIds?: ReadonlyArray<NodeId>;
-  readonly parentRunStatus?: "running" | "completed";
+  readonly parentRunStatus?: "running" | "completed" | "rolled_back" | "failed";
   readonly parentAutoRoute?: OrchestrationV2Run["autoRoute"];
   readonly taskStatus?: "running" | "completed";
   readonly taskResult?: string | null;
+  readonly childThreadId?: ThreadId;
   readonly siblingTasks?: ReadonlyArray<{
     readonly id: NodeId;
     readonly deliveryState: "delivered" | "claimed";
@@ -301,7 +302,7 @@ const seedParentWithTerminalTask = (input: {
             status: input.parentRunStatus ?? "running",
             requestedAt: input.now,
             startedAt: input.now,
-            completedAt: input.parentRunStatus === "completed" ? input.now : null,
+            completedAt: (input.parentRunStatus ?? "running") === "running" ? null : input.now,
             checkpointId: null,
             contextHandoffId: null,
             delegatedCompletion: {
@@ -340,7 +341,7 @@ const seedParentWithTerminalTask = (input: {
             driver,
             providerInstanceId: modelSelection.instanceId,
             providerThreadId: null,
-            childThreadId: null,
+            childThreadId: task.id === input.taskId ? (input.childThreadId ?? null) : null,
             nativeTaskRef: null,
             prompt: "Inspect the delivered ownership edge.",
             title: null,
@@ -8205,11 +8206,18 @@ it.layer(layerTest)("delegated tasks across a server restart", (it) => {
 it.layer(Layer.merge(layerTest, ProviderContinuationRequests.layer))(
   "undecided wait results after the spawning run ended",
   (it) => {
-    const seedUndecided = (key: string, now: DateTime.Utc) =>
+    const seedUndecided = (
+      key: string,
+      now: DateTime.Utc,
+      spawningRun: "completed" | "rolled_back" | "failed" = "completed",
+    ) =>
       Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
         const threadId = ThreadId.make(`thread:undecided-wait-${key}`);
         const runId = RunId.make(`run:undecided-wait-${key}`);
         const taskId = NodeId.make(`node:undecided-wait-${key}-task`);
+        const childThreadId = ThreadId.make(`thread:undecided-wait-${key}-child`);
+        const childRunId = RunId.make(`run:undecided-wait-${key}-child`);
         yield* seedParentWithTerminalTask({
           threadId,
           projectId: ProjectId.make(`project:undecided-wait-${key}`),
@@ -8218,41 +8226,69 @@ it.layer(Layer.merge(layerTest, ProviderContinuationRequests.layer))(
           taskId,
           deliveryState: "undecided",
           completionWake: "settled_only",
-          parentRunStatus: "completed",
+          parentRunStatus: spawningRun,
+          childThreadId,
           now,
         });
-        return { threadId, runId, taskId };
+        // The child run that published the result, and its consumed publication.
+        const at = DateTime.formatIso(now);
+        yield* sql`INSERT INTO orchestration_v2_projection_runs
+          (run_id, thread_id, ordinal, provider, status, requested_at, completed_at, payload_json)
+          VALUES (${childRunId}, ${childThreadId}, 1, 'codex', 'completed', ${at}, ${at},
+            ${JSON.stringify({ delegatedTaskId: taskId })})`;
+        yield* sql`INSERT INTO orchestration_v2_projection_context_transfers
+          (context_transfer_id, source_thread_id, target_thread_id, target_run_id, type, status, updated_at, payload_json)
+          VALUES (${`transfer:${taskId}`}, ${childThreadId}, ${threadId}, ${runId}, 'subagent_result', 'consumed', ${at},
+            ${JSON.stringify({ sourcePoint: { threadId: childThreadId, runId: childRunId }, createdAt: at, consumedAt: at })})`;
+        return { threadId, runId, taskId, childThreadId, childRunId };
       });
 
-    const recordReply = (input: {
-      readonly threadId: ThreadId;
-      readonly runId: RunId;
-      readonly taskId: NodeId;
-      readonly toolName: string;
-      readonly status: string;
-      readonly workState: string;
-      readonly now: DateTime.Utc;
-    }) =>
+    type Seeded = Effect.Success<ReturnType<typeof seedUndecided>>;
+    type Reply = {
+      readonly toolName?: string;
+      readonly flat?: boolean;
+      readonly response?: Readonly<Record<string, unknown>>;
+      readonly output?: Readonly<Record<string, unknown>>;
+      readonly item?: Readonly<Record<string, unknown>>;
+      readonly returnedBeforeRunMs?: number;
+    };
+
+    // The spawning run's completed delegate_task call, as the provider recorded it.
+    const recordReply = (seeded: Seeded, now: DateTime.Utc, reply: Reply = {}) =>
       Effect.gen(function* () {
         const sql = yield* SqlClient.SqlClient;
-        const at = DateTime.formatIso(input.now);
+        const at = DateTime.formatIso(now);
+        const returnedAt = DateTime.formatIso(
+          DateTime.subtract(now, { milliseconds: reply.returnedBeforeRunMs ?? 0 }),
+        );
         const response = {
-          taskId: input.taskId,
-          childNodeId: input.taskId,
-          status: input.status,
-          workState: input.workState,
-          summary: input.workState === "result_available" ? "child finished" : null,
+          taskId: seeded.taskId,
+          childNodeId: seeded.taskId,
+          childThreadId: seeded.childThreadId,
+          childRunId: seeded.childRunId,
+          status: "completed",
+          workState: "result_available",
+          summary: "child finished",
+          latestTerminalRunId: seeded.childRunId,
+          latestTerminalStatus: "completed",
+          latestTerminalSummary: null,
+          latestTerminalResultContextTransferId: null,
+          ...reply.response,
         };
+        const output = reply.flat
+          ? response
+          : { structuredContent: response, content: JSON.stringify(response), ...reply.output };
         const payload = JSON.stringify({
-          toolName: input.toolName,
+          toolName: reply.toolName ?? "mcp__t3-code__delegate_task",
           input: { mode: "wait" },
           startedAt: at,
-          completedAt: at,
-          output: { structuredContent: response, content: JSON.stringify(response) },
+          completedAt: returnedAt,
+          output,
+          ...reply.item,
         });
         yield* sql`INSERT INTO orchestration_v2_projection_turn_items
           (turn_item_id, thread_id, run_id, node_id, provider_thread_id, provider_turn_id, ordinal, type, status, updated_at, payload_json)
-          VALUES (${`turn-item:${input.taskId}`}, ${input.threadId}, ${input.runId}, NULL, NULL, NULL, 1,
+          VALUES (${`turn-item:${seeded.taskId}`}, ${seeded.threadId}, ${seeded.runId}, NULL, NULL, NULL, 1,
             'dynamic_tool', 'completed', ${at}, ${payload})`;
       });
 
@@ -8277,79 +8313,111 @@ it.layer(Layer.merge(layerTest, ProviderContinuationRequests.layer))(
         };
       });
 
-    it.effect("acknowledges a result the parent's own reply carried, and frees its release", () =>
-      Effect.gen(function* () {
-        const orchestrator = yield* Orchestrator.OrchestratorV2;
-        const sql = yield* SqlClient.SqlClient;
-        const now = yield* DateTime.now;
-        const seeded = yield* seedUndecided("receipt", now);
-        yield* recordReply({
-          ...seeded,
-          toolName: "mcp__t3-code__delegate_task",
-          status: "completed",
-          workState: "result_available",
-          now,
-        });
-        assert.isFalse(yield* StorageCleanup.ownerTaskResultsConsumed(sql, seeded.threadId));
+    it.effect.each([
+      { shape: "a structured reply", reply: {}, unparsable: false },
+      {
+        shape: "a flat reply",
+        reply: { toolName: "t3-code-direct.delegate_task", flat: true },
+        unparsable: false,
+      },
+      { shape: "a reply beside an unparsable tool item", reply: {}, unparsable: true },
+    ] as const)(
+      "acknowledges a result the spawning run's own $shape carried, and frees its release",
+      ({ shape, reply, unparsable }) =>
+        Effect.gen(function* () {
+          const orchestrator = yield* Orchestrator.OrchestratorV2;
+          const sql = yield* SqlClient.SqlClient;
+          const now = yield* DateTime.now;
+          const seeded = yield* seedUndecided(`receipt-${shape.replaceAll(" ", "-")}`, now);
+          yield* recordReply(seeded, now, reply);
+          if (unparsable) {
+            yield* sql`INSERT INTO orchestration_v2_projection_turn_items
+              (turn_item_id, thread_id, run_id, node_id, provider_thread_id, provider_turn_id, ordinal, type, status, updated_at, payload_json)
+              VALUES (${`turn-item:${seeded.taskId}:deep`}, ${seeded.threadId}, ${seeded.runId}, NULL, NULL, NULL, 2,
+                'dynamic_tool', 'completed', ${DateTime.formatIso(now)}, ${"[".repeat(1100) + "]".repeat(1100)})`;
+          }
+          assert.isFalse(yield* StorageCleanup.ownerTaskResultsConsumed(sql, seeded.threadId));
 
-        yield* orchestrator.recoverDelegatedTasks;
+          yield* orchestrator.recoverDelegatedTasks;
 
-        const { task, runs } = yield* taskOf(seeded.threadId, seeded.taskId);
-        assert.deepEqual(task?.completionDelivery, {
-          state: "acknowledged",
-          observedByRunId: seeded.runId,
-          observedAt: DateTime.formatIso(now),
-          resultFingerprint,
-        });
-        assert.isNull(runs[0]?.delegatedCompletion?.delivery ?? null);
-        const held = yield* sql`SELECT 1 FROM orchestration_v2_projection_subagents
-          WHERE thread_id = ${seeded.threadId}
-            AND coalesce(completion_delivery_state,'') NOT IN ('acknowledged','delivered','disposed')`;
-        assert.lengthOf(held, 0);
-        assert.isTrue(yield* StorageCleanup.ownerTaskResultsConsumed(sql, seeded.threadId));
-      }),
+          const { task, runs } = yield* taskOf(seeded.threadId, seeded.taskId);
+          assert.deepEqual(task?.completionDelivery, {
+            state: "acknowledged",
+            observedByRunId: seeded.runId,
+            observedAt: DateTime.formatIso(now),
+            resultFingerprint,
+          });
+          assert.deepEqual(task?.terminalResultObservation, {
+            runId: seeded.runId,
+            at: DateTime.formatIso(now),
+            resultFingerprint,
+            sourceChildRunId: seeded.childRunId,
+            proofVersion: 2,
+          });
+          assert.isNull(runs[0]?.delegatedCompletion?.delivery ?? null);
+          const held = yield* sql`SELECT 1 FROM orchestration_v2_projection_subagents
+            WHERE thread_id = ${seeded.threadId}
+              AND coalesce(completion_delivery_state,'') NOT IN ('acknowledged','delivered','disposed')`;
+          assert.lengthOf(held, 0);
+          assert.isTrue(yield* StorageCleanup.ownerTaskResultsConsumed(sql, seeded.threadId));
+        }),
     );
 
     it.effect.each([
-      { scenario: "no reply", reply: undefined, parentRunStatus: "completed" },
-      { scenario: "no reply", reply: undefined, parentRunStatus: "rolled_back" },
-      { scenario: "a running reply", reply: "working", parentRunStatus: "completed" },
+      { scenario: "no reply", reply: undefined, spawningRun: "completed" },
+      { scenario: "no reply", reply: undefined, spawningRun: "rolled_back" },
+      { scenario: "a full reply", reply: {}, spawningRun: "failed" },
+      {
+        scenario: "a running reply",
+        reply: {
+          toolName: "t3-code.task_status",
+          response: { status: "running", workState: "working", summary: null },
+        },
+        spawningRun: "completed",
+      },
+      {
+        scenario: "an omitted reply",
+        reply: { item: { outputOmitted: true } },
+        spawningRun: "completed",
+      },
+      {
+        scenario: "an error reply",
+        reply: { output: { isError: true } },
+        spawningRun: "completed",
+      },
+      {
+        scenario: "another result",
+        reply: { response: { summary: "other" } },
+        spawningRun: "completed",
+      },
+      {
+        scenario: "another child run's reply",
+        reply: { response: { latestTerminalRunId: "run:undecided-wait-other-child" } },
+        spawningRun: "completed",
+      },
+      {
+        scenario: "another tool's reply",
+        reply: { toolName: "mcp__other__delegate_task" },
+        spawningRun: "completed",
+      },
+      {
+        scenario: "a reply from before the run",
+        reply: { returnedBeforeRunMs: 1000 },
+        spawningRun: "completed",
+      },
     ] as const)(
-      "delivers a result with $scenario after a $parentRunStatus spawning run",
-      ({ scenario, reply, parentRunStatus }) =>
+      "delivers a result with $scenario after a $spawningRun spawning run",
+      ({ scenario, reply, spawningRun }) =>
         Effect.gen(function* () {
           const orchestrator = yield* Orchestrator.OrchestratorV2;
-          const sink = yield* EventSink.EventSinkV2;
           const requests = yield* ProviderContinuationRequests.ProviderContinuationRequests;
           const now = yield* DateTime.now;
           const seeded = yield* seedUndecided(
-            `${scenario.replaceAll(" ", "-")}-${parentRunStatus}`,
+            `${scenario.replaceAll(" ", "-").replaceAll("'", "")}-${spawningRun}`,
             now,
+            spawningRun,
           );
-          if (reply !== undefined) {
-            yield* recordReply({
-              ...seeded,
-              toolName: "t3-code.task_status",
-              status: "running",
-              workState: reply,
-              now,
-            });
-          }
-          if (parentRunStatus === "rolled_back") {
-            const { runs } = yield* orchestrator.getThreadProjection(seeded.threadId);
-            yield* sink.write({
-              events: [
-                {
-                  id: EventId.make(`event:${seeded.runId}:rolled-back`),
-                  type: "run.updated",
-                  threadId: seeded.threadId,
-                  runId: seeded.runId,
-                  occurredAt: now,
-                  payload: { ...runs[0]!, status: "rolled_back" },
-                },
-              ],
-            });
-          }
+          if (reply !== undefined) yield* recordReply(seeded, now, reply);
 
           yield* orchestrator.recoverDelegatedTasks;
 
