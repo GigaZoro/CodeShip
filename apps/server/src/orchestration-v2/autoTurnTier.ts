@@ -3,6 +3,7 @@ import type {
   AutoRouteDecision,
   OrchestrationV2ConversationMessage,
 } from "@t3tools/contracts/orchestrationV2";
+import { pickedModelOptions } from "@t3tools/shared/model";
 import { UNSTATED_AUTO_TIER } from "@t3tools/shared/serverSettings";
 
 import { isNativeMaintenanceCommand, typedByPersonInClient } from "./CommandPolicy.ts";
@@ -16,15 +17,21 @@ const HARD_WORK = new RegExp(
     "redesign\\w*",
     "rewrit(?:e|ing)",
     "migrat\\w*",
-    "secur(?:e|ity)",
+    "(?:in)?secur\\w*",
     "vulnerab\\w*",
     "exploit\\w*",
+    "hack(?:s|ed|ers?|ing)?",
+    "breach\\w*",
+    "leak\\w*",
     "auth",
     "authenticat\\w*",
     "authoriz\\w*",
     "oauth",
     "credentials?",
     "secrets?",
+    "passwords?",
+    "passphrases?",
+    "(?:api|private|signing)[ -]?keys?",
     "encrypt\\w*",
     "money",
     "payments?",
@@ -32,15 +39,19 @@ const HARD_WORK = new RegExp(
     "trad(?:es?|ing)",
     "wallets?",
     "funds",
+    "prod",
     "production",
     "incidents?",
     "outages?",
     "data[ -]loss",
     "corrupt\\w*",
+    "wip(?:e\\w*|ing)",
+    "force[ -]push\\w*",
+    "destructive\\w*",
+    "irreversibl\\w*",
     "race conditions?",
     "deadlocks?",
     "concurrency",
-    "memory leaks?",
     "intermittent\\w*",
     "flak(?:y|iness)",
     "root[ -]causes?",
@@ -48,8 +59,9 @@ const HARD_WORK = new RegExp(
   "i",
 );
 
+/** Asks for a fact. A yes/no or how-to question asks for a judgement or steps someone acts on. */
 const PLAIN_QUESTION =
-  /^(?:what(?:'s| is| are| does| do| did| was| were)|which|where|when|who|is|are|does|do|did|can|how (?:many|much|long|often|do i|can i|to))\b[^\n]*\?$/i;
+  /^(?:what(?:'s| is| are| does| do| did| was| were)|which|where|when|who|how (?:many|much|long|often))\b[^\n]*\?$/i;
 
 /** Signs that a question asks for work, a judgement or an explanation, or points at something to open. */
 const NEEDS_MORE_THAN_AN_ANSWER = new RegExp(
@@ -85,7 +97,22 @@ const NEEDS_MORE_THAN_AN_ANSWER = new RegExp(
       "chang(?:e|ing)",
       "updat(?:e|ing)",
       "remov(?:e|ing)",
-      "delet(?:e|ing)",
+      "delet(?:e|ed|ing)",
+      "drop\\w*",
+      "truncat\\w*",
+      "reset\\w*",
+      "overwrit\\w*",
+      "restor\\w*",
+      "roll\\w*[- ]?back",
+      "los(?:e|ing|s|t)",
+      "safe\\w*",
+      "risk\\w*",
+      "danger\\w*",
+      "sensitive",
+      "privacy",
+      "plain ?text",
+      "tokens?",
+      "live",
       "refactor\\w*",
       "build",
       "creat(?:e|ing)",
@@ -148,19 +175,30 @@ export function withTurnTier(
     : { ...constraints, turnTier };
 }
 
+type TurnDecision = Pick<AutoRouteDecision, "requiredOptions" | "routingConstraints">;
+
+const tierRank = (tier: AutoCapabilityTier) => AutoCapabilityTier.literals.indexOf(tier);
+const chosenTurnTier = (decision: TurnDecision) =>
+  decision.routingConstraints?.turnTier ?? UNSTATED_AUTO_TIER;
+
 /**
  * The constraints for a started chat whose new message needs more than `decision` chose for.
  * Undefined keeps the choice: a chat is never lowered, and a tier or option someone picked stays.
+ * `queued` is the choice of a message waiting before this one. It may still be cancelled, so the
+ * new message carries its own raise, never below that one.
  */
 export function raisedTurnConstraints(
-  decision: Pick<AutoRouteDecision, "requiredOptions" | "routingConstraints"> | undefined,
+  decision: TurnDecision | undefined,
   turnTier: AutoCapabilityTier,
+  queued?: TurnDecision,
 ): AutoRouteConstraints | undefined {
-  const constraints = decision?.routingConstraints;
-  if (!decision || decision.requiredOptions?.length || statesTier(constraints)) return undefined;
-  const tiers = AutoCapabilityTier.literals;
-  const current = constraints?.turnTier ?? UNSTATED_AUTO_TIER;
-  return tiers.indexOf(turnTier) > tiers.indexOf(current)
-    ? { ...constraints, turnTier }
-    : undefined;
+  const base = queued ?? decision;
+  if (!decision || !base || pickedModelOptions(base.requiredOptions)) return undefined;
+  if (statesTier(base.routingConstraints)) return undefined;
+  if (tierRank(turnTier) <= tierRank(chosenTurnTier(decision))) return undefined;
+  const waiting = queued ? chosenTurnTier(queued) : turnTier;
+  return {
+    ...base.routingConstraints,
+    turnTier: tierRank(waiting) > tierRank(turnTier) ? waiting : turnTier,
+  };
 }
