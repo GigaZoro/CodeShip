@@ -968,6 +968,28 @@ it.skipIf(isWindowsHost)(
       );
     }
 
+    // A folder recreated during the move blocks the rollback part way. The journal must outlive it,
+    // or the root still set aside never comes back and no later release can start.
+    let visits = 0;
+    await expect(
+      releaseIdleInstall(project, cwd, async () => {
+        if (++visits === 1) return true;
+        await NodeFSP.mkdir(webModules);
+        return false;
+      }),
+    ).rejects.toThrow("Setup target changed");
+    await NodeFSP.rmdir(webModules);
+    expect(await idleInstallBytes(project, cwd)).toBeNull();
+    expect(await NodeFSP.readFile(NodePath.join(rootModules, "pkg.js"), "utf8")).toBe(
+      "root-dep".repeat(16_384),
+    );
+    expect(await NodeFSP.readFile(NodePath.join(webModules, "web.js"), "utf8")).toBe(
+      "web-dep".repeat(16_384),
+    );
+    expect((await NodeFSP.readdir(admin)).filter((name) => name.startsWith("t3-idle-"))).toEqual(
+      [],
+    );
+
     // 2. Crash after verification wrote removing-original journal finishes deleting -original and keeps the published archive.
     await expect(
       releaseIdleInstall(project, cwd, async () => true, undefined, {
