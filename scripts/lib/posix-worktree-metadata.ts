@@ -3,9 +3,12 @@ import * as NodeChildProcess from "node:child_process";
 import * as NodeFSP from "node:fs/promises";
 import * as NodeStreamPromises from "node:stream/promises";
 import * as NodeUtil from "node:util";
+import { checkError, type CheckFix } from "./check-error.ts";
 
 const runFile = NodeUtil.promisify(NodeChildProcess.execFile);
 const inspectorTimeoutMs = 180_000;
+const inspectorPath = "/usr/bin/python3";
+const timedOut = "POSIX metadata inspection timed out";
 
 // Keep the system inspector in the bundled CLI as well as in a source checkout. Use one
 // descriptor-based walk per scan. A missing native facility only withholds release evidence.
@@ -15,14 +18,25 @@ spec = json.loads(sys.argv[1])
 digest = hashlib.sha256()
 count = 0
 current_path = b"."
+current_file = None
+on_saved_copy = False
 tracked_mask = tracked_owner = None
 class MetadataHold(Exception):
-    def __init__(self, reason, link=None):
+    # fix: the CheckFix a refusal of this file offers when stopping its writers is not enough.
+    def __init__(self, reason, link=None, **fix):
         super().__init__(reason)
         self.link = link
-def require(ok, reason="metadata could not be verified"):
+        self.fix = fix
+def require(ok, reason="metadata could not be verified", **fix):
     if not ok:
-        raise MetadataHold(reason)
+        raise MetadataHold(reason, **fix)
+@contextlib.contextmanager
+def saved_copy():
+    # Stays set when a step fails, so the report blames the copy instead of the checkout's file.
+    global on_saved_copy
+    on_saved_copy = True
+    yield
+    on_saved_copy = False
 def exact(path):
     # A remedy names a path only in full.
     display = json.dumps(os.fsdecode(path), ensure_ascii=True)
@@ -33,14 +47,24 @@ def shown(path):
     display = json.dumps(os.fsdecode(raw), ensure_ascii=True)
     return display if len(display) <= 360 else display[:140] + "..." + display[-217:]
 def report_hold(kind, error, trace):
+    fix = {}
     if isinstance(error, MetadataHold):
         reason = str(error)
+        fix = error.fix
     elif isinstance(error, OSError) and error.errno:
-        reason = errno.errorcode.get(error.errno, "OS error") + ": " + os.strerror(error.errno)
+        code = errno.errorcode.get(error.errno, "OS error")
+        reason = code + ": " + os.strerror(error.errno)
+        fix = {"code": code}
     else:
         reason = "inspector could not read the Git index or filesystem metadata"
+        fix = {"tool": "${inspectorPath}"}
     # Never print native command arguments, attribute values, or a traceback into the
     # user's cleanup report.
+    if spec.get("files"):
+        # The caller has the exact paths, so its place in that list names the file.
+        report = {"file": current_file, "onSavedCopy": on_saved_copy, "reason": reason, "fix": fix}
+        print(json.dumps(report), file=sys.stderr)
+        return
     report = {"path": shown(current_path), "reason": reason}
     if isinstance(error, MetadataHold) and error.link:
         other, folder = (exact(name) for name in error.link)
@@ -51,12 +75,15 @@ def report_hold(kind, error, trace):
     if reason == "unexpected owner or group" and tracked_owner is not None:
         report["owner"] = tracked_owner
     print(json.dumps(report), file=sys.stderr)
-if spec.get("tracked") or spec.get("modeFiles"):
+if spec.get("tracked") or spec.get("modeFiles") or spec.get("files"):
     sys.excepthook = report_hold
     def timed_out(signum, frame):
-        raise MetadataHold("POSIX metadata inspection timed out")
+        raise MetadataHold("${timedOut}")
     # Return the current relative path before the parent's hard deadline kills the inspector.
     signal.signal(signal.SIGALRM, timed_out)
+    if spec.get("copyTo"):
+        # Raising also removes a partial copy.
+        signal.signal(signal.SIGTERM, timed_out)
     signal.alarm(int(sys.argv[2]))
 def record(value):
     digest.update(struct.pack(">I", len(value)))
@@ -71,37 +98,37 @@ if sys.platform == "darwin":
     value = ctypes.create_string_buffer(256)
     attr = b"com.apple.provenance"
     def metadata(fd, st):
-        require(st.st_flags == 0, "file flags")
+        require(st.st_flags == 0, "file flags", clearing="file flags")
         acl = libc.acl_get_fd_np(fd, 0x100)  # ACL_TYPE_EXTENDED
         if acl:
             libc.acl_free(acl)
-            raise MetadataHold("extended ACL")
-        require(ctypes.get_errno() == errno.ENOENT, "could not inspect the ACL")
+            raise MetadataHold("extended ACL", clearing="access control list")
+        require(ctypes.get_errno() == errno.ENOENT, "could not inspect the ACL", clearing="access control list")
         # Include normally hidden compression attributes. Every other attribute, including
         # a resource fork, holds the tree without loading its payload.
         size = libc.flistxattr(fd, names, len(names), 0x20)
         if size == 0:
             return b""
-        require(size >= 0, "extended attributes could not be listed")
-        require(b"com.apple.ResourceFork" not in names.raw[:size].split(b"\0"), "resource fork")
-        require(size == len(attr) + 1 and names.raw[:size] == attr + b"\0", "extended attributes")
+        require(size >= 0, "extended attributes could not be listed", clearing="extended attributes")
+        require(b"com.apple.ResourceFork" not in names.raw[:size].split(b"\0"), "resource fork", clearing="resource fork")
+        require(size == len(attr) + 1 and names.raw[:size] == attr + b"\0", "extended attributes", clearing="extended attributes")
         size = libc.fgetxattr(fd, attr, value, len(value), 0, 0x20)
-        require(0 < size <= len(value), "provenance could not be read")
+        require(0 < size <= len(value), "provenance could not be read", clearing="extended attributes")
         return value.raw[:size]
 elif sys.platform == "linux":
     flags = array.array("l", [0])
     getflags = 0x80006601 | (flags.itemsize << 16)  # FS_IOC_GETFLAGS
     def metadata(fd, st):
         # Includes POSIX access/default ACLs and named user/security attributes.
-        require(not os.listxattr(fd), "extended attributes or ACL")
+        require(not os.listxattr(fd), "extended attributes or ACL", clearing="access control list and extended attributes")
         flags[0] = 0
         fcntl.ioctl(fd, getflags, flags, True)
         # Extent format and a directory's kernel-managed hash index can change with layout.
         layout = 0x80000 | (0x1000 if stat.S_ISDIR(st.st_mode) else 0)
-        require(flags[0] & ~layout == 0, "file flags")
+        require(flags[0] & ~layout == 0, "file flags", clearing="file flags")
         return b""
 else:
-    raise MetadataHold("unsupported filesystem metadata inspector")
+    raise MetadataHold("unsupported filesystem metadata inspector", code="ENOTSUP")
 
 @contextlib.contextmanager
 def opened(name, parent, directory):
@@ -111,7 +138,7 @@ def opened(name, parent, directory):
         st = os.fstat(fd)
         require(stat.S_ISDIR(st.st_mode) if directory else stat.S_ISREG(st.st_mode), "unexpected file type")
         if parent is not None and not spec.get("tracked"):
-            require(st.st_dev == root_st.st_dev, "setup output crosses filesystems")
+            require(st.st_dev == root_st.st_dev, "on another filesystem", code="EXDEV")
         yield fd, st
         after = os.stat(name, dir_fd=parent, follow_symlinks=False)
         require(os.path.samestat(st, after), "entry replaced during inspection")
@@ -411,33 +438,39 @@ def scan(fd, st, path, is_dir, skipped, depth):
             with opened(child, fd, directory) as (child_fd, info):
                 scan(child_fd, info, path + b"/" + child, directory, (), depth + 1)
 
-if spec.get("copyTo"):
-    def cancelled(signum, frame):
-        raise InterruptedError()
-    signal.signal(signal.SIGTERM, cancelled)
+def write_sparse(target, data):
+    if not data.strip(b"\0"):
+        os.lseek(target, len(data), os.SEEK_CUR)
+        return
+    # A disk that fills up first writes short. Only the next write names the error.
+    while data:
+        data = data[os.write(target, data):]
 
 def copy_file(source, st, parent, name, provenance, mode=None):
     # Node's utimes loses sub-microsecond precision. Create exclusively under pinned directories
     # and set the original timestamp through the descriptor, never through a replaceable name.
-    require(st.st_uid == os.geteuid() and not (st.st_mode & 0o7000))
-    target = os.open(name, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600, dir_fd=parent)
+    require(st.st_uid == os.geteuid(), "owned by another account", code="EPERM")
+    require(not (st.st_mode & 0o7000), "setuid, setgid or sticky bit", clearing="setuid, setgid and sticky bits")
+    with saved_copy():
+        target = os.open(name, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600, dir_fd=parent)
     try:
         remaining = st.st_size
         while remaining:
             data = os.read(source, min(remaining, 128 * 1024))
-            require(data)
+            require(data, "changed while it was copied")
             remaining -= len(data)
-            if not data.strip(b"\0"):
-                os.lseek(target, len(data), os.SEEK_CUR)
-            else:
-                require(os.write(target, data) == len(data))
-        os.ftruncate(target, st.st_size)
-        os.fchmod(target, stat.S_IMODE(st.st_mode) if mode is None else mode)
-        os.utime(target, ns=(st.st_atime_ns, st.st_mtime_ns))
-        os.fsync(target)
-        require(stable_metadata(target, os.fstat(target)) == provenance, "backup provenance differs")
-        require(os.fstat(source).st_ctime_ns == st.st_ctime_ns)
-        require(os.path.samestat(os.fstat(target), os.stat(name, dir_fd=parent, follow_symlinks=False)))
+            with saved_copy():
+                write_sparse(target, data)
+        with saved_copy():
+            os.ftruncate(target, st.st_size)
+            os.fchmod(target, stat.S_IMODE(st.st_mode) if mode is None else mode)
+            os.utime(target, ns=(st.st_atime_ns, st.st_mtime_ns))
+            os.fsync(target)
+            copied = stable_metadata(target, os.fstat(target))
+            require(os.path.samestat(os.fstat(target), os.stat(name, dir_fd=parent, follow_symlinks=False)),
+                    "replaced while it was written")
+        require(copied == provenance, "provenance could not be copied", clearing="extended attributes")
+        require(os.fstat(source).st_ctime_ns == st.st_ctime_ns, "changed while it was copied")
     except BaseException:
         # A short write can leave an unrecorded exclusive target. Keep a replacement
         # or a possible last copy if the source changed while we were writing.
@@ -498,13 +531,17 @@ def restore_modes(root, destination):
                     verify_blob(fd, st, oid)
 
 def inspect_files(root, destination):
-    data = sys.stdin.buffer.read(64 * 1024 * 1024 + 1)
-    require(len(data) <= 64 * 1024 * 1024 and data.endswith(b"\0"))
+    global current_file
+    limit = 64 * 1024 * 1024
+    data = sys.stdin.buffer.read(limit + 1)
+    require(len(data) <= limit, "the list of files exceeds the inspection limit", code="E2BIG")
+    require(data.endswith(b"\0"))
     fields = data[:-1].split(b"\0")
     require(len(fields) == 2 if destination else len(fields) % 2 == 0)
-    for path, expected in zip(fields[::2], fields[1::2]):
+    for current_file, (path, expected) in enumerate(zip(fields[::2], fields[1::2])):
         parts = path.split(b"/")
-        require(len(parts) <= 128 and all(p and p not in (b".", b"..") and p.lower() != b".git" for p in parts))
+        require(len(parts) <= 128 and all(p and p not in (b".", b"..") and p.lower() != b".git" for p in parts),
+                "path cannot be inspected", code="ENAMETOOLONG")
         with contextlib.ExitStack() as stack:
             def parent(fd):
                 for part in parts[:-1]:
@@ -513,13 +550,19 @@ def inspect_files(root, destination):
             with opened(parts[-1], parent(root), False) as (fd, st):
                 if sys.platform == "linux":
                     # A read lease fails if a writer has any alias open, even before its first write.
-                    fcntl.fcntl(fd, fcntl.F_SETLEASE, fcntl.F_RDLCK)
+                    try:
+                        fcntl.fcntl(fd, fcntl.F_SETLEASE, fcntl.F_RDLCK)
+                    except BlockingIOError:
+                        raise MetadataHold("open for writing in another program")
                     fcntl.fcntl(fd, fcntl.F_SETLEASE, fcntl.F_UNLCK)
                 provenance = stable_metadata(fd, st)
                 if destination:
-                    saved, ds = stack.enter_context(opened(destination, None, True))
-                    require(ds.st_dev == root_st.st_dev and not os.path.samestat(ds, root_st))
-                    copy_file(fd, st, parent(saved), parts[-1], provenance)
+                    with saved_copy():
+                        saved, ds = stack.enter_context(opened(destination, None, True))
+                        require(ds.st_dev == root_st.st_dev, "on another filesystem", code="EXDEV")
+                        require(not os.path.samestat(ds, root_st))
+                        folder = parent(saved)
+                    copy_file(fd, st, folder, parts[-1], provenance)
                     digest.update(provenance)
                 else:
                     # A legacy receipt without a fingerprint was only issued for unstamped files.
@@ -555,8 +598,6 @@ with opened(".", None, True) as (root, root_st):
                 record(fmeta)
 print(json.dumps(saved_modes) if spec.get("captureModes") else digest.hexdigest())
 `;
-
-const inspectorPath = "/usr/bin/python3";
 
 interface TrackedMetadataIssue {
   readonly reason: string;
@@ -603,8 +644,11 @@ const displayedPath = (value: unknown) =>
   typeof value === "string" && /^"[\x20-\x7e]{0,360}"$/.test(value);
 const optional = (valid: (value: unknown) => boolean) => (value: unknown) =>
   value === undefined || valid(value);
-const issueFields: Record<keyof TrackedMetadataIssue, (value: unknown) => boolean> = {
-  reason: (value) => typeof value === "string" && /^[\x20-\x7e]{1,160}$/.test(value),
+type FieldChecks<Report> = Record<keyof Report, (value: unknown) => boolean>;
+const sentence = (value: unknown) =>
+  typeof value === "string" && /^[\x20-\x7e]{1,160}$/.test(value);
+const issueFields: FieldChecks<TrackedMetadataIssue> = {
+  reason: sentence,
   path: displayedPath,
   other: optional(displayedPath),
   folder: optional(displayedPath),
@@ -614,34 +658,79 @@ const issueFields: Record<keyof TrackedMetadataIssue, (value: unknown) => boolea
   owner: optional((value) => typeof value === "string" && /^\d{1,10}:\d{1,10}$/.test(value)),
 };
 
-function parseTrackedMetadataIssue(stderr: string): TrackedMetadataIssue | undefined {
-  const issue = JSON.parse(stderr) as Record<string, unknown> | null;
-  return issue && Object.entries(issueFields).every(([key, valid]) => valid(issue[key]))
-    ? (issue as unknown as TrackedMetadataIssue)
-    : undefined;
+/** `file` is the refused file's place in the list given to the inspector. */
+interface FileIssue {
+  readonly reason: string;
+  readonly fix: CheckFix;
+  readonly file: number | null;
+  readonly onSavedCopy: boolean;
 }
+const fixNames: readonly string[] = ["clearing", "tool", "code"] satisfies (keyof CheckFix)[];
+const fileIssueFields: FieldChecks<FileIssue> = {
+  reason: sentence,
+  fix: (value) =>
+    value instanceof Object &&
+    Object.entries(value).every(([name, text]) => fixNames.includes(name) && sentence(text)),
+  file: (value) => value === null || Number.isSafeInteger(value),
+  onSavedCopy: (value) => typeof value === "boolean",
+};
 
+const reportedIssue = <Issue>(cause: unknown, fields: FieldChecks<Issue>): Issue | undefined => {
+  if (!(cause instanceof Error && "stderr" in cause && typeof cause.stderr === "string"))
+    return undefined;
+  try {
+    const issue = JSON.parse(cause.stderr) as Record<string, unknown> | null;
+    const checks = Object.entries(fields) as [string, (value: unknown) => boolean][];
+    return issue && checks.every(([key, valid]) => valid(issue[key]))
+      ? (issue as Issue)
+      : undefined;
+  } catch {
+    // Startup failures have no structured report. Their caller exposes only the process status.
+    return undefined;
+  }
+};
+
+// Node marks only a child it killed at the time limit. A copy catches that signal to remove its
+// partial file, so the signal itself is not part of the error.
 const killedByTimeout = (cause: unknown) =>
-  cause instanceof Error &&
-  "killed" in cause &&
-  cause.killed === true &&
-  "signal" in cause &&
-  cause.signal === "SIGTERM";
+  cause instanceof Error && "killed" in cause && cause.killed === true;
 
 // A timed-out inspection says nothing about the files, so callers must not read it as a mismatch.
-const inspectionTimeout = () =>
-  new DOMException("POSIX metadata inspection timed out", "TimeoutError");
+const inspectionTimeout = () => new DOMException(timedOut, "TimeoutError");
+
+/** The file a failed inspection blames, and whether its saved copy is the one at fault. */
+export interface InspectedEntry {
+  readonly entryPath?: string;
+  readonly onSavedCopy?: boolean;
+}
+
+async function fileInspectionError(
+  cause: unknown,
+  files: readonly string[],
+): Promise<Error & InspectedEntry> {
+  const issue = reportedIssue(cause, fileIssueFields);
+  if (!issue) {
+    const failure = await inspectorFailure(cause);
+    return failure instanceof DOMException
+      ? failure
+      : checkError(failure.message, { tool: inspectorPath });
+  }
+  const { reason, fix, file, onSavedCopy } = issue;
+  const entryPath = file === null ? undefined : files[file];
+  return Object.assign(
+    reason === timedOut ? inspectionTimeout() : checkError(reason, fix),
+    entryPath === undefined ? {} : { entryPath, onSavedCopy },
+  );
+}
 
 async function trackedInspectionError(cause: unknown): Promise<Error> {
+  const issue = reportedIssue(cause, issueFields);
+  return issue ? trackedMetadataError(issue) : inspectorFailure(cause);
+}
+
+/** Says why the inspector itself failed, from its process status alone. */
+async function inspectorFailure(cause: unknown): Promise<Error> {
   if (cause instanceof Error) {
-    if ("stderr" in cause && typeof cause.stderr === "string") {
-      try {
-        const issue = parseTrackedMetadataIssue(cause.stderr);
-        if (issue) return trackedMetadataError(issue);
-      } catch {
-        // Startup failures have no structured report. Only expose the process status below.
-      }
-    }
     if (killedByTimeout(cause)) return inspectionTimeout();
     if (
       "code" in cause &&
@@ -667,26 +756,41 @@ async function trackedInspectionError(cause: unknown): Promise<Error> {
   return new Error("POSIX metadata inspector exited without a valid report");
 }
 
+type SetupSelection =
+  | { modules: Record<string, string[]> }
+  | { marker: "setup-running" | "setup-done" };
+type ReleaseSelection =
+  | {
+      files: readonly string[];
+      copyTo?: string;
+      provenance?: ReadonlyMap<string, string | undefined>;
+    }
+  | {
+      tracked: string;
+      allowFlagged?: boolean;
+      symlinks?: boolean;
+      captureModes?: true | "all";
+      serverUmask?: number | undefined;
+      /** The release backups folder, whose saved copies of pnpm aliases count as known links. */
+      backups?: string | undefined;
+    }
+  | { modeFiles: readonly object[]; destination: string; serverUmask?: number | undefined };
+
+/** Setup metadata that cannot be inspected is absent. A release fails with what refused it. */
 export async function inspectPosixMetadata(
   cwd: string,
-  selection:
-    | { modules: Record<string, string[]> }
-    | {
-        files: readonly string[];
-        copyTo?: string;
-        provenance?: ReadonlyMap<string, string | undefined>;
-      }
-    | { marker: "setup-running" | "setup-done" }
-    | {
-        tracked: string;
-        allowFlagged?: boolean;
-        symlinks?: boolean;
-        captureModes?: true | "all";
-        serverUmask?: number | undefined;
-        /** The release backups folder, whose saved copies of pnpm aliases count as known links. */
-        backups?: string | undefined;
-      }
-    | { modeFiles: readonly object[]; destination: string; serverUmask?: number | undefined },
+  selection: ReleaseSelection,
+  signal: AbortSignal,
+): Promise<string>;
+export async function inspectPosixMetadata(
+  cwd: string,
+  selection: SetupSelection,
+  signal: AbortSignal,
+  legacyDevice?: string,
+): Promise<string | undefined>;
+export async function inspectPosixMetadata(
+  cwd: string,
+  selection: SetupSelection | ReleaseSelection,
   signal: AbortSignal,
   legacyDevice?: string,
 ): Promise<string | undefined> {
@@ -756,9 +860,11 @@ export async function inspectPosixMetadata(
     signal.throwIfAborted();
     if ("tracked" in selection || "modeFiles" in selection)
       throw await trackedInspectionError(error);
+    if ("files" in selection) throw await fileInspectionError(error, selection.files);
     if (killedByTimeout(error)) throw inspectionTimeout();
   }
-  if ("tracked" in selection || "modeFiles" in selection)
-    throw new Error("POSIX metadata inspector returned an incomplete report");
+  const incomplete = "POSIX metadata inspector returned an incomplete report";
+  if ("tracked" in selection || "modeFiles" in selection) throw new Error(incomplete);
+  if ("files" in selection) throw checkError(incomplete, { tool: inspectorPath });
   return undefined;
 }

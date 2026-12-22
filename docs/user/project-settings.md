@@ -876,13 +876,16 @@ its partial backup. The refusal names the entry by its path inside the checkout,
 wrong with it (such as a nested repository, an extra extended attribute like macOS's
 `com.apple.metadata:com_apple_backup_excludeItem`, a directory ACL or flag, a special file, the
 entry limit, a file your account may not link, a full disk, or a file that changed while it was
-saved), and gives the step that clears it. Build caches and dev output that can be
-regenerated, such as Cargo `target/` folders, dev provider homes or downloaded Electron binaries,
-do not belong in a backup: move or remove the named entry, or clear the named metadata, then retry
-with `--save-ignored`. Use `--no-save-ignored` instead only when nothing ignored is left outside
-the checkout's verified setup output; nested repositories and other ignored files still keep the
-checkout. If the warning `Retained unpublished worktree backup` appears, leave that backup in place
-and look at it with `t3 thread backups`.
+saved), and gives the step that clears it. When the reason starts with `saved copy`, the file in the
+checkout is fine: the problem is in the T3 home release directory, `worktree-releases` inside the
+T3 home's state folder, for example an access control list that every new copy inherits.
+
+Build caches and dev output that can be regenerated, such as Cargo `target/` folders, dev provider
+homes or downloaded Electron binaries, do not belong in a backup: move or remove the named entry, or
+clear the named metadata, then retry with `--save-ignored`. Use `--no-save-ignored` instead only
+when nothing ignored is left outside the checkout's verified setup output; nested repositories and
+other ignored files still keep the checkout. If the warning `Retained unpublished worktree backup`
+appears, leave that backup in place and look at it with `t3 thread backups`.
 
 You can release a finished checkout even if idle cleanup removed all dependency
 folders after you committed your work. Keep the setup marker, environment links
