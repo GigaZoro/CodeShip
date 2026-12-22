@@ -31238,11 +31238,29 @@ describe("ClaudeAdapterV2 background wake turns", () => {
         .at(-1)?.subagent;
       assert.equal(running?.status, "running", "the fork's command appeared only after it ended");
 
+      const deniedResult = {
+        type: "user",
+        parent_tool_use_id: forkParent,
+        toolDenialKind: "permission-rule",
+        message: {
+          role: "user",
+          content: [
+            {
+              type: "tool_result",
+              tool_use_id: "toolu-fork-live-denied",
+              is_error: true,
+              content: "Blocked",
+            },
+          ],
+        },
+        uuid: "00000000-0000-4000-8000-000000000b0a",
+        session_id: WAKE_NATIVE_SESSION,
+      };
       // As captured from Claude Code 2.1.332: the fork's report is written to its transcript
       // just before task_notification and never sent on the stream.
       yield* fileSystem.writeFileString(
         NodePath.join(subagentsDir, "agent-task-forked-live.jsonl"),
-        `${JSON.stringify(bashCall)}\n${JSON.stringify({
+        `${JSON.stringify(bashCall)}\n${JSON.stringify(deniedResult)}\n${JSON.stringify({
           type: "assistant",
           parent_tool_use_id: forkParent,
           message: {
@@ -31327,6 +31345,17 @@ describe("ClaudeAdapterV2 background wake turns", () => {
       assert.equal(
         completedCall?.type === "turn_item.updated" ? completedCall.turnItem.status : undefined,
         "completed",
+      );
+      const deniedCall = harness.events.findLast(
+        (event) =>
+          event.type === "turn_item.updated" &&
+          event.turnItem.nativeItemRef?.nativeId === "toolu-fork-live-denied",
+      );
+      assert.equal(
+        deniedCall?.type === "turn_item.updated"
+          ? deniedCall.turnItem.toolNonExecutionKind
+          : undefined,
+        "permission-rule",
       );
       assert.deepEqual(routing.assistantTexts(routing.childThreadId), ["FORK-REPORT greetings"]);
       const subagent = harness.events
@@ -35487,6 +35516,12 @@ describe("ClaudeAdapterV2 background wake turns", () => {
             { type: "tool_use", id: "toolu_a1_rm", name: "Bash", input: { command: "rm" } },
           ]) +
             errorLine("line-rm-declined", "toolu_a1_rm", "Declined", denial) +
+            memberAssistantLine("line-push", "msg_a1_push", [
+              { type: "tool_use", id: "toolu_a1_push", name: "Bash", input: { command: "push" } },
+            ]) +
+            errorLine("line-push-blocked", "toolu_a1_push", "Blocked", {
+              toolDenialKind: "permission-rule",
+            }) +
             memberAssistantLine("line-sleep", "msg_a1_sleep", [
               { type: "tool_use", id: "toolu_a1_sleep", name: "Bash", input: { command: "sleep" } },
             ]),
@@ -35519,12 +35554,18 @@ describe("ClaudeAdapterV2 background wake turns", () => {
           workflowNotification({ uuid: "00000000-0000-4000-8000-000000001376", status: "stopped" }),
         );
         assert.equal(workflowMemberEvents(harness.events, 1).at(-1)?.subagent.status, "cancelled");
-        assert.deepEqual(latestMemberThreadItems(harness.events, threadId).map(describeItem), [
+        const items = latestMemberThreadItems(harness.events, threadId);
+        assert.deepEqual(items.map(describeItem), [
           "user_message",
           "command failed: Exit code 1",
           "command failed: Declined",
+          "command failed: Blocked",
           "command interrupted: Rejected",
         ]);
+        assert.deepEqual(
+          items.map((item) => item.toolNonExecutionKind),
+          [undefined, undefined, "user-rejected", "permission-rule", "user-rejected"],
+        );
         yield* Queue.offer(
           harness.sdkMessages,
           makeResultFrame({ uuid: "00000000-0000-4000-8000-000000001377", result: "Done." }),

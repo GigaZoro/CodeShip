@@ -1067,7 +1067,7 @@ it("exports blocked tools as metrics alongside real failures in the same run", (
   db.exec(`INSERT INTO orchestration_v2_projection_turn_items VALUES
     ('write','chat','run','${at}','failed','file_change','{"toolNonExecutionKind":"user-rejected"}'),
     ('shell','chat','run','${at}','running','command_execution','{}'),
-    ('tool','chat','run','${at}','failed','dynamic_tool','{"toolNonExecutionKind":"hook","output":{"isError":true}}'),
+    ('tool','chat','run','${at}','failed','dynamic_tool','{"toolNonExecutionKind":"automode-blocked","output":{"isError":true}}'),
     ('actual','chat','run','${at}','failed','command_execution','{}');
     UPDATE orchestration_v2_projection_turn_items SET status='failed',
       payload_json='{"toolNonExecutionKind":"permission-rule"}' WHERE turn_item_id='shell'`);
@@ -1081,7 +1081,7 @@ it("exports blocked tools as metrics alongside real failures in the same run", (
     db
       .prepare("SELECT code FROM failure_events WHERE class='tool_not_executed' ORDER BY seq")
       .all(),
-  ).toEqual([{ code: "user-rejected" }, { code: "hook" }, { code: "permission-rule" }]);
+  ).toEqual([{ code: "user-rejected" }, { code: "automode-blocked" }, { code: "permission-rule" }]);
 });
 
 it("reports native command failures and keeps unrelated unclassified exits separate", async () => {

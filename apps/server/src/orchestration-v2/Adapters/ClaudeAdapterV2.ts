@@ -5933,11 +5933,13 @@ const ClaudeToolResultMetadata = Schema.Struct({
 });
 const isClaudeToolResultMetadata = Schema.is(ClaudeToolResultMetadata);
 
+// Streamed results carry the kind per tool in tool_result_meta. Transcript lines, which hold one
+// result each, never have that and name it in toolDenialKind.
 function claudeToolNonExecutionKind(message: SDKMessage, toolUseId: string) {
-  return isClaudeToolResultMetadata(message)
-    ? (message.tool_result_meta.find((meta) => meta.id === toolUseId)?.non_execution_kind ??
-        undefined)
+  const streamed = isClaudeToolResultMetadata(message)
+    ? message.tool_result_meta.find((meta) => meta.id === toolUseId)?.non_execution_kind
     : undefined;
+  return streamed ?? text(field(message, "toolDenialKind"));
 }
 
 function parentToolUseIdFromSdkMessage(message: SDKMessage): string | null {

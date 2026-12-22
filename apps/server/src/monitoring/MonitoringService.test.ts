@@ -527,7 +527,7 @@ it.effect("counts denied tool calls separately from commands that ran and failed
     for (const [index, fields] of [
       { input: "vp test", toolNonExecutionKind: "permission-rule" },
       { input: "vp test", exitCode: 1 },
-      { fileName: "blocked.txt", toolNonExecutionKind: "hook" },
+      { fileName: "blocked.txt", toolNonExecutionKind: "permission-rule" },
     ].entries()) {
       yield* sql`INSERT INTO orchestration_v2_projection_turn_items
         (turn_item_id, thread_id, run_id, ordinal, type, status, updated_at, payload_json)
