@@ -11,6 +11,7 @@ import {
 } from "@t3tools/shared/threadLinks";
 import { unknownThreadLinkLabel } from "@t3tools/shared/threadLinksCopy";
 import { resolveLinkedThreadOpen } from "@t3tools/client-runtime/linked-thread";
+import { threadDisplayTitle } from "@t3tools/client-runtime/state/side-chat-title";
 
 import { configuredHostedAppUrl } from "../../hostedPairing";
 import { useThreadRefs, useThreadShell } from "../../state/entities";
@@ -85,7 +86,7 @@ export function MarkdownThreadLink(props: {
   const remote = useThreadShell(remoteRef);
   const resolved = target ?? (remoteRef && remote ? { ref: remoteRef, metadata: remote } : null);
   if (linked && linkedLabel !== undefined) {
-    const knownTitle = props.label ?? written?.title ?? null;
+    const knownTitle = props.label ?? (written && threadDisplayTitle(written));
     const title = knownTitle ?? t("Thread on {label}", { label: linkedLabel });
     return (
       <SharedTooltipTrigger
@@ -130,7 +131,8 @@ export function MarkdownThreadLink(props: {
   const ref = resolved?.ref ?? writtenRef;
   // oxlint-disable-next-line t3code/no-untranslated-text -- title inside the copied markdown link, not shown
   const title = resolved?.metadata.title.trim() || props.label || "Thread";
-  const displayTitle = resolved?.metadata.title.trim() || props.label || t("Thread");
+  const displayTitle =
+    (resolved && threadDisplayTitle(resolved.metadata).trim()) || props.label || t("Thread");
   return (
     <ThreadContextChip
       record={{ ...ref, title: displayTitle }}
