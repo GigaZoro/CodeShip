@@ -333,6 +333,13 @@ export function usePendingThreadRequests(input: {
     pendingRequests.userInputs.length === 0
       ? NO_PENDING_USER_INPUTS
       : derivePendingUserInputs(pendingRequests.userInputs);
+  // An answered request unlocks once it is gone, so one asked again under its id can be answered.
+  const stillRespondingIds = respondingRequestIds.filter((id) =>
+    pendingApprovals.some((approval) => approval.requestId === id),
+  );
+  if (stillRespondingIds.length !== respondingRequestIds.length) {
+    setRespondingRequestIds(stillRespondingIds);
+  }
   const activePendingUserInput = pendingUserInputs[0] ?? null;
   const activePendingRequestKey = userInputDraftKey(
     environmentId,

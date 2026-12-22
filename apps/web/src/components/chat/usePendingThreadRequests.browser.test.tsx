@@ -104,3 +104,17 @@ it("keeps an answered approval locked while its card is still shown, and unlocks
   await act(() => requests.onRespondToApproval(requestId, "decline"));
   expect(requests.respondingRequestIds).toEqual([requestId]);
 });
+
+it("unlocks a request that is asked again under the same id", async () => {
+  respond.mockReset().mockResolvedValue(AsyncResult.success(undefined));
+  const asked = approvalProjection();
+  await using screen = await render(<Probe projection={asked} />);
+  await act(() => requests.onRespondToApproval(requestId, "accept"));
+  expect(requests.respondingRequestIds).toEqual([requestId]);
+
+  await screen.rerender(<Probe projection={{ ...asked, runtimeRequests: [], turnItems: [] }} />);
+  await screen.rerender(<Probe projection={asked} />);
+
+  expect(requests.pendingApprovals).toHaveLength(1);
+  expect(requests.respondingRequestIds).toEqual([]);
+});

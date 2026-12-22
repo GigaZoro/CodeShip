@@ -39,6 +39,10 @@ import {
   userInputDraftKey,
 } from "@t3tools/client-runtime/state/thread-requests";
 import { AuthOrchestrationOperateScope } from "@t3tools/contracts";
+import {
+  isAtomCommandInterrupted,
+  squashAtomCommandFailure,
+} from "@t3tools/client-runtime/state/runtime";
 import { Atom } from "effect/reactivity";
 
 import { environmentThreadDetails, threadEnvironment } from "./threads";
@@ -197,10 +201,9 @@ function collectAnsweredRequestDrafts(
 }
 
 export function useSelectedThreadRequests() {
-  const respondToApproval = useAtomCommand(
-    threadEnvironment.respondToApproval,
-    "thread approval response",
-  );
+  const respondToApproval = useAtomCommand(threadEnvironment.respondToApproval, {
+    reportFailure: false,
+  });
   const respondToUserInput = useAtomCommand(
     threadEnvironment.respondToUserInput,
     "thread user input response",
@@ -218,6 +221,13 @@ export function useSelectedThreadRequests() {
 
   const activePendingApprovals = pendingRequests?.approvals ?? EMPTY_PENDING_REQUESTS.approvals;
   const activePendingApproval = activePendingApprovals[0] ?? null;
+  // An answered request unlocks once it is gone, so one asked again under its id can be answered.
+  if (
+    respondingApprovalId !== null &&
+    !activePendingApprovals.some((approval) => approval.requestId === respondingApprovalId)
+  ) {
+    setRespondingApprovalId(null);
+  }
   const activePendingUserInputs = pendingRequests?.userInputs ?? EMPTY_PENDING_REQUESTS.userInputs;
   const activePendingUserInput = activePendingUserInputs[0] ?? null;
   const questionServerConfigs = useServerConfigs();
@@ -349,6 +359,15 @@ export function useSelectedThreadRequests() {
         ...(feedback === undefined ? {} : { feedback }),
       },
     });
+    // Stays locked after a success: the card is shown until the thread drops the request.
+    if (result._tag === "Success") return result;
+    if (!isAtomCommandInterrupted(result)) {
+      const failure = squashAtomCommandFailure(result);
+      Dialog.alert(
+        t("Failed to submit approval decision."),
+        failure instanceof Error ? failure.message : undefined,
+      );
+    }
     setRespondingApprovalId((current) => (current === requestId ? null : current));
     return result;
   };
