@@ -585,4 +585,77 @@ describe("setupClaimProof", () => {
         }
       }).pipe(Effect.scoped),
   );
+
+  it.live.skipIf(isWindowsHost)("parses lsof stdout even when lsof exits 1 with empty stderr", () =>
+    Effect.gen(function* () {
+      const probe = yield* SetupProcessProbe;
+      const now = yield* Clock.currentTimeMillis;
+      const host = probe.hostname();
+      const tempDir = yield* Effect.acquireRelease(
+        Effect.sync(() => NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "t3-setup-lsof-"))),
+        (dir) =>
+          Effect.sync(() => {
+            NodeFS.rmSync(dir, { recursive: true, force: true });
+          }),
+      );
+      const binDir = NodePath.join(tempDir, "bin");
+      const wtDir = NodePath.join(tempDir, "wt");
+      const lockFile = NodePath.join(tempDir, "attempt.lock");
+      NodeFS.mkdirSync(binDir);
+      NodeFS.mkdirSync(wtDir);
+      NodeFS.writeFileSync(lockFile, "");
+
+      // Fake lsof that exits 1 with empty stderr while still printing holder lines.
+      const fakeLsof = NodePath.join(binDir, "lsof");
+      NodeFS.writeFileSync(
+        fakeLsof,
+        `#!/bin/sh
+if [ "$1" = "-F" ] && [ "$2" = "p" ]; then
+  printf 'p999999\\n'
+  exit 1
+fi
+printf 'p999999\\nn%s/file\\n' "${wtDir}"
+exit 1
+`,
+        { mode: 0o755 },
+      );
+      const hostEnv = yield* HostProcess.Environment;
+      const fakeEnv = {
+        ...hostEnv,
+        PATH: `${binDir}:${hostEnv.PATH ?? "/usr/bin:/bin"}`,
+      };
+      const baseProof = {
+        v: 1 as const,
+        token: "lsof-exit1-tok",
+        host,
+        pid: 999_998,
+        recordedAt: now,
+        startTime: "Thu Jan 01 00:00:00 1970",
+        terminalId: "setup-install",
+        worktreePath: wtDir,
+        jobControlSafe: true,
+        envMarker: true,
+      };
+      // Both checkLockFileHolders (with lockFile) and checkMacosWorktreeHolders (without lockFile)
+      // must parse stdout on exit 1 and report "running" rather than discarding stdout as "stopped".
+      assert.strictEqual(
+        yield* probe
+          .checkStopped({ ...baseProof, lockFile })
+          .pipe(
+            Effect.provideService(HostProcess.Platform, "freebsd"),
+            Effect.provideService(HostProcess.Environment, fakeEnv),
+          ),
+        "running",
+      );
+      assert.strictEqual(
+        yield* probe
+          .checkStopped({ ...baseProof, lockFile: null })
+          .pipe(
+            Effect.provideService(HostProcess.Platform, "freebsd"),
+            Effect.provideService(HostProcess.Environment, fakeEnv),
+          ),
+        "running",
+      );
+    }).pipe(Effect.scoped),
+  );
 });
