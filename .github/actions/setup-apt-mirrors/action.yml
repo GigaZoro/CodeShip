@@ -17,6 +17,11 @@ runs:
           -exec sed -i -E \
           's#https?://(([^/]+\.)?archive|security)\.ubuntu\.com/ubuntu/?#mirror+file:/etc/apt/blacksmith-ubuntu-mirrors.txt#g' {} +
 
+        # The runner image also lists Microsoft's server, which no job here installs from, and
+        # one refusal from it fails the whole `apt-get update` (AB#14178).
+        sudo find /etc/apt/sources.list.d -type f \
+          -exec grep -q 'packages\.microsoft\.com' {} \; -delete
+
         # Move on to a fallback before an unreachable server exhausts the job.
         printf '%s\n' 'Acquire::http::Timeout "15";' 'Acquire::https::Timeout "15";' \
           | sudo tee /etc/apt/apt.conf.d/80-mirror-timeouts > /dev/null
