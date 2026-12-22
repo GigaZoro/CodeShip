@@ -1678,6 +1678,7 @@ export const uncachedTests = [
   "scripts/install.test.ts",
   // On macOS the file tracker runs every bash and sh as Vite+'s bundled Oils osh,
   // which refuses bash's own flags such as --noprofile.
+  "apps/server/src/peer/ThreadIntent.test.ts",
   "apps/server/src/project/ProjectSetupScriptRunner.test.ts",
   "packages/ssh/src/tunnel.test.ts",
   "scripts/release-desktop-workflow.test.ts",

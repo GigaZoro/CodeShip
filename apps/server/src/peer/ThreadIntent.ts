@@ -1,17 +1,20 @@
 import type { OrchestrationV2AppThread } from "@t3tools/contracts/orchestrationV2";
 import { isNonImplementationTag } from "@t3tools/contracts/repoCap";
+import { tokenizeShellList } from "../process/shellList.ts";
 
 // A package-runner prefix (`pnpm exec`, `npx`) still runs the same check; missing it let the
 // settle gate skip a passing `pnpm exec vp test` and judge an older failed run instead.
 const CHECK_OR_TEST_COMMAND_PATTERN =
   /^(?:\w+=\S+\s+)*(?:timeout\s+\d+[smh]?\s+)?(?:(?:pnpm|npm|yarn|bun)\s+exec\s+|(?:npx|bunx|pnpm)\s+)?(?:vp\s+(?:run\s+(?:--filter(?:=|\s+)\S+\s+)?)?(?:(?:build|test|typecheck)(?::\S+)?|check(?::changed)?)|node\s+(?:--test|(?:\S*\/)?check-changed\.ts)|vitest|(?:pnpm|dotnet)\s+test)(?=\s|$)/i;
 
-export function isCheckOrTestCommand(command: string): boolean {
-  return someShellStep(command, (tokens) =>
-    CHECK_OR_TEST_COMMAND_PATTERN.test(
-      tokens.map((token) => unquoteWord(token).replace(/\s/g, "\0")).join(" "),
-    ),
+function isCheckOrTestStep(words: ReadonlyArray<string>): boolean {
+  return CHECK_OR_TEST_COMMAND_PATTERN.test(
+    words.map((word) => word.replace(/\s/g, "\0")).join(" "),
   );
+}
+
+export function isCheckOrTestCommand(command: string): boolean {
+  return someShellStep(command, (tokens) => isCheckOrTestStep(tokens.map(unquoteWord)));
 }
 
 // Keep quoted and escaped separators inside their word. A command in a printf argument or a
@@ -256,6 +259,70 @@ export function isLandingOrCheckStep(words: ReadonlyArray<string>, landingOnly =
 
 export function isLandingOrCheckRun(command: string): boolean {
   return someShellStep(command, (tokens) => isLandingOrCheckStep(tokens.map(unquoteWord)));
+}
+
+function isVerificationStep(words: ReadonlyArray<string>): boolean {
+  return isCheckOrTestStep(words) || isLandingOrCheckStep(words);
+}
+
+/** Whether a command runs a check, so that its receipt is the newest attempt at one. */
+export function isVerificationCommand(command: string): boolean {
+  return someShellStep(command, (tokens) => isVerificationStep(tokens.map(unquoteWord)));
+}
+
+const SHELL_CONTROL =
+  /^(?:!|if|then|elif|else|fi|for|while|until|do|done|case|esac|select|repeat|function|exit|return|exec|eval|source|\.|trap|setopt|unsetopt|shopt|builtin|command|enable|disable|alias|emulate|hash|break|continue|bye|logout|coproc|time|noglob|nocorrect|-)$/;
+const SET_FLAGS = /^([-+])([eux]*)(o?)$/;
+const SET_OPTIONS = /^(?:pipefail|errexit|nounset|xtrace)$/;
+
+/** Pipefail after `set` changes only options that cannot hide a check's exit, or null for any other `set`. */
+function pipefailAfterSet(args: ReadonlyArray<string>, pipefail: boolean): boolean | null {
+  if (args.length === 0) return null;
+  for (let index = 0; index < args.length; index += 1) {
+    const [, sign, flags, named] = SET_FLAGS.exec(args[index]!) ?? [];
+    if (sign === undefined || (flags === "" && named === "")) return null;
+    if (named === "") continue;
+    index += 1;
+    const option = args[index];
+    if (option === undefined || !SET_OPTIONS.test(option)) return null;
+    if (option === "pipefail") pipefail = sign === "-";
+  }
+  return pipefail;
+}
+
+/** Whether a zero exit from this shell list establishes success of every check in it. */
+export function provesCheckPassed(
+  command: string,
+  options: { readonly pipefail?: boolean } = {},
+): boolean {
+  // The shell keeps a carriage return as part of a word, so `pipefail\r` is no option.
+  if (command.includes("\r")) return false;
+  const steps = tokenizeShellList(command, { redirections: true });
+  if (!steps) return false;
+  const lastSequence = steps.findLastIndex((step) => step.separator === ";");
+  let pipefail = options.pipefail ?? false;
+  let checked = false;
+  for (const [index, { words, separator }] of steps.entries()) {
+    if (separator === "||" || separator === "&") return false;
+    const program = words.find((word) => !/^\w+\+?=/.test(word)) ?? "";
+    // An expanded program name can be any builtin, exit and set included.
+    if (SHELL_CONTROL.test(program) || program.includes("$")) return false;
+    // zsh changes its options through `options[name]`, and `[[ a && b ]]` is one command.
+    if (words.some((word) => /^\w+\[/.test(word))) return false;
+    if (program === "[[" && !words.includes("]]")) return false;
+    if (program === "set") {
+      // A pipeline can run set in a child. A later semicolon can mask a skipped && step.
+      const previous = steps[index - 1]?.separator;
+      if (previous === "|" || separator === "|" || (previous === "&&" && index <= lastSequence))
+        return false;
+      const next = words[0] === "set" ? pipefailAfterSet(words.slice(1), pipefail) : null;
+      if (next === null) return false;
+      pipefail = next;
+    }
+    checked ||= isVerificationStep(words);
+    if (checked && (separator === ";" || (separator === "|" && !pipefail))) return false;
+  }
+  return checked;
 }
 
 /** A thread that holds no repository slot, so it may not land or run check:changed either. */
