@@ -27,7 +27,10 @@ import type {
   ThreadPullRequestLink,
   ThreadPullRequestSnapshot,
 } from "@t3tools/contracts/threadPullRequest";
+import * as NodeServices from "@effect/platform-node/NodeServices";
 import * as NodeV8 from "node:v8";
+import { createShellScanState, scanBalancedShellGroup } from "@t3tools/shared/commandLine";
+import { isWindowsHost } from "@t3tools/shared/testing/hostPlatform";
 import * as Stream from "effect/Stream";
 import { assert, describe, it } from "@effect/vitest";
 import * as Cache from "effect/Cache";
@@ -38,10 +41,12 @@ import * as Deferred from "effect/Deferred";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
+import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
+import * as Path from "effect/Path";
 import * as Queue from "effect/Queue";
 import * as Ref from "effect/Ref";
-import { ChildProcessSpawner } from "effect/process";
+import { ChildProcess, ChildProcessSpawner } from "effect/process";
 import { TestClock } from "effect/testing";
 
 import * as GitManager from "../git/GitManager.ts";
@@ -2682,8 +2687,27 @@ describe("PullRequestSyncReactor", () => {
         true,
       ],
       ["POSIX function body", "deploy() { git push; }; deploy", true],
+      ["POSIX spaced function body", "deploy () { git push; }; deploy", true],
       ["bash function keyword body", "function deploy { git push; }; deploy", true],
       ["bash function keyword with parens", "function deploy() { git push; }; deploy", true],
+      [
+        "bash function keyword with spaced parens",
+        "function deploy () { git push; }; deploy",
+        true,
+      ],
+      [
+        "bash function keyword with spaced parens and subshell body",
+        "function deploy () (git push); deploy",
+        true,
+      ],
+      [
+        "zsh-wrapped spaced function body",
+        "/bin/zsh -lc 'function deploy () { git push; }; deploy'",
+        true,
+      ],
+      ["multiline arithmetic bit-shift inside $(( ))", "echo $((\n 1 << 2 \n)) && git push", true],
+      ["multiline standalone arithmetic bit-shift", "((\n 1 << 2 \n)) && git push", true],
+      ["ANSI-C wrapper with newline escape", "bash -c $'git commit -m x\\ngit push'", true],
       ["process substitution input", "cat < <(git push 2>&1)", true],
       ["until loop condition", "until git push; do sleep 5; done", true],
       ["while negated condition", "while ! git push; do sleep 5; done", true],
@@ -2772,6 +2796,55 @@ describe("PullRequestSyncReactor", () => {
         output: "https://github.com/owner/repository/pull/140\n",
         numbers: [140],
       },
+      // Consumer-aware capture matrix: captured listings outside a create command still suppress,
+      // while create commands whose own title/body/heredoc mention their PR number still link.
+      {
+        label: "listing captured into variable and echoed suppresses existing PR 12",
+        input:
+          'url=$(gh pr list --head feat --json url --jq \'.[0].url\'); if [ -n "$url" ]; then echo "$url"; else gh pr create --fill; fi',
+        output: "https://github.com/acme/widgets/pull/12\n",
+        numbers: [],
+      },
+      {
+        label: "zsh-wrapped reuse-or-create script suppresses existing PR 12",
+        input:
+          '/bin/zsh -lc \'url=$(gh pr list --head feat --json url --jq ".[0].url"); if [ -n "$url" ]; then echo "$url"; else gh pr create --fill; fi\'',
+        output: "https://github.com/acme/widgets/pull/12\n",
+        numbers: [],
+      },
+      {
+        label: "listing captured into echo suppresses existing PR 12",
+        input: "gh pr create --fill || echo $(gh pr list --head feat --json url --jq '.[].url')",
+        output: "https://github.com/acme/widgets/pull/12\n",
+        numbers: [],
+      },
+      {
+        label: "listing read through process substitution suppresses existing PR 12",
+        input: "gh pr create --fill || cat <(gh pr list --json url --jq '.[].url')",
+        output: "https://github.com/acme/widgets/pull/12\n",
+        numbers: [],
+      },
+      {
+        label: "captured gh pr create whose title mentions its own PR number 45 still links",
+        input: 'URL=$(gh pr create --title "Speed up 45 tests" --body x); echo "$URL"',
+        output: "https://github.com/acme/widgets/pull/45\n",
+        numbers: [45],
+      },
+      {
+        label: "captured gh pr create with heredoc body mentioning PR number 45 still links",
+        input:
+          'URL=$(gh pr create --title t --body "$(cat <<\'EOF\'\nfrom 120 to 45 per sweep\nEOF\n)"); echo "$URL"',
+        output: "https://github.com/acme/widgets/pull/45\n",
+        numbers: [45],
+      },
+      {
+        label:
+          "wrapper-attached heredoc feeding gh pr create --body-file - mentioning 45 still links",
+        input:
+          "bash -lc \"gh pr create --title t --body-file -\" <<'EOF'\nfrom 120 to 45 per sweep\nEOF",
+        output: "https://github.com/acme/widgets/pull/45\n",
+        numbers: [45],
+      },
     ];
     for (const { label, input, output, numbers } of createCases) {
       assert.deepStrictEqual(
@@ -2780,6 +2853,101 @@ describe("PullRequestSyncReactor", () => {
         label,
       );
     }
+  });
+
+  it("bounds work linearly on repeated unclosed openers across unquoted and double-quoted contexts", () => {
+    const shapes: ReadonlyArray<readonly [string, (n: number) => string]> = [
+      ["double-quoted unclosed $(<<X", (n) => `"${"$(<<X\n".repeat(n)}" && git push`],
+      ["double-quoted unclosed $(\\n#", (n) => `"${"$(\n#".repeat(n)}" && git push`],
+      ["double-quoted unclosed $(", (n) => `"${"$(".repeat(n)}" && git push`],
+      ["double-quoted unclosed ${", (n) => `"${"${".repeat(n)}" && git push`],
+      ["unquoted unclosed $(<<X with trailing )", (n) => `${"$(<<X\n".repeat(n)}) && git push`],
+      ["unquoted unclosed <( with trailing )", (n) => `${"<(".repeat(n)}) && git push`],
+      ["unquoted escaped backticks", (n) => `${"`\\`".repeat(n)} && git push`],
+      ["unquoted escaped ANSI-C", (n) => `${"$'\\'".repeat(n)} && git push`],
+      ["wrapper double-quoted unclosed $(<<X", (n) => `bash -lc "${"$(<<X\n".repeat(n)}"`],
+    ];
+    for (const [label, build] of shapes) {
+      const large = build(6_000);
+      const state = createShellScanState(large);
+      const initialBudget = state.failedStepsRemaining;
+      for (let i = 0; i < large.length - 1; i += 1) {
+        if (large[i] === "$" && large[i + 1] === "(") {
+          scanBalancedShellGroup(large, i + 2, "(", ")", 0, state);
+        } else if (large[i] === "$" && large[i + 1] === "{") {
+          scanBalancedShellGroup(large, i + 2, "{", "}", 0, state);
+        } else if (large[i] === "<" && large[i + 1] === "(") {
+          scanBalancedShellGroup(large, i + 2, "(", ")", 0, state);
+        }
+      }
+      assert.isAtLeast(state.failedStepsRemaining, 0, label);
+      assert.isAtMost(initialBudget - state.failedStepsRemaining, initialBudget, label);
+      assert.isBoolean(PullRequestSyncReactor.isPushCommand(large), label);
+    }
+  });
+
+  describe.skipIf(isWindowsHost)("real bash parity", () => {
+    it.effect("matches real bash execution for push detection across shell grammar forms", () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
+        const tempDir = yield* fs.makeTempDirectoryScoped({ prefix: "t3-bash-parity-" });
+        const binDir = path.join(tempDir, "bin");
+        yield* fs.makeDirectory(binDir);
+        const markerPath = path.join(tempDir, "git-log.txt");
+        const gitStub = path.join(binDir, "git");
+        yield* fs.writeFileString(
+          gitStub,
+          `#!/bin/sh\nprintf '%s\\n' "$*" >> "${markerPath}"\nexit 0\n`,
+        );
+        yield* fs.chmod(gitStub, 0o755);
+        const cases = [
+          "git push origin main",
+          "git status && echo 'git push'",
+          "echo { git push }",
+          "git commit -m \"$(cat <<'EOF'\nfix: don't crash\nEOF\n)\" && git push",
+          "git commit -m $'don\\'t crash' && git push",
+          'echo "$( # don\'t break\necho hi )" && git push',
+          "deploy() { git push; }; deploy",
+          "deploy () { git push; }; deploy",
+          "function deploy { git push; }; deploy",
+          "function deploy() { git push; }; deploy",
+          "function deploy () { git push; }; deploy",
+          "function deploy () (git push); deploy",
+          "cat < <(git push 2>&1)",
+          "until git push; do break; done",
+          "while ! git push; do break; done",
+          "echo $((\n 1 << 2 \n)) && git push",
+          "((\n 1 << 2 \n)) && git push",
+          "bash -c $'git commit -m x\\ngit push'",
+          'bash -c "git commit -m \\"$(date "+%Y %m")\\" && git push"',
+          "cat <<'EOF'\ngit push\nEOF",
+        ];
+        for (const script of cases) {
+          yield* fs.remove(markerPath, { force: true });
+          const exitCode = yield* spawner.exitCode(
+            ChildProcess.make("/bin/bash", ["-c", script], {
+              cwd: tempDir,
+              env: {
+                PATH: `${binDir}:/usr/local/bin:/usr/bin:/bin`,
+              },
+              stdin: "ignore",
+              stdout: "ignore",
+              stderr: "ignore",
+            }),
+          );
+          assert.strictEqual(exitCode, 0, `bash failed for: ${script}`);
+          const log = (yield* fs.exists(markerPath)) ? yield* fs.readFileString(markerPath) : "";
+          const actuallyPushed = /(?:^|\n)(?:-[cC]\s+\S+\s+)*push(?:\s|$)/u.test(log);
+          assert.strictEqual(
+            PullRequestSyncReactor.isPushCommand(script),
+            actuallyPushed,
+            `bash parity mismatch for: ${script}`,
+          );
+        }
+      }).pipe(Effect.provide(NodeServices.layer)),
+    );
   });
 
   it("detects git push and PR creation after arbitrary quoted heredoc bodies inside $(...)", () => {

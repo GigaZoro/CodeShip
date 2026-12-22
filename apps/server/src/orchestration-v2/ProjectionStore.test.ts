@@ -18532,15 +18532,24 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
           );
         }
 
-        // Invalid rows in getThreadGitWrites set capped: true without evicting real git writes.
+        // Invalid rows in getThreadGitWrites set capped: true without evicting real git writes,
+        // even when invalid rows outnumber GIT_WRITE_COMMANDS_LIMIT + 2.
         const mixedWritesThread = ThreadId.make("thread:mixed-invalid-git-writes");
+        for (let idx = 0; idx < ProjectionStore.GIT_WRITE_COMMANDS_LIMIT + 5; idx += 1) {
+          yield* sql`
+            INSERT INTO orchestration_v2_projection_turn_items (
+              turn_item_id, thread_id, run_id, node_id, ordinal, type, status, updated_at, payload_json
+            ) VALUES (
+              ${`item:mixed:bad-${idx}`}, ${mixedWritesThread}, 'run:1', 'node:1', ${idx + 1}, 'command_execution', 'completed', ${stamp}, ${idx % 2 === 0 ? "{not-json" : "{}"}
+            )
+          `;
+        }
         yield* sql`
           INSERT INTO orchestration_v2_projection_turn_items (
             turn_item_id, thread_id, run_id, node_id, ordinal, type, status, updated_at, payload_json
-          ) VALUES
-            ('item:mixed:bad-1', ${mixedWritesThread}, 'run:1', 'node:1', 1, 'command_execution', 'completed', ${stamp}, '{not-json'),
-            ('item:mixed:bad-2', ${mixedWritesThread}, 'run:1', 'node:1', 2, 'command_execution', 'completed', ${stamp}, '{}'),
-            ('item:mixed:good', ${mixedWritesThread}, 'run:1', 'node:1', 3, 'command_execution', 'completed', ${stamp}, ${JSON.stringify({ input: "git push -u origin feat/kept", output: " * [new branch] HEAD -> feat/kept" })})
+          ) VALUES (
+            'item:mixed:good', ${mixedWritesThread}, 'run:1', 'node:1', ${ProjectionStore.GIT_WRITE_COMMANDS_LIMIT + 6}, 'command_execution', 'completed', ${stamp}, ${JSON.stringify({ input: "git push -u origin feat/kept", output: " * [new branch] HEAD -> feat/kept" })}
+          )
         `;
         const mixedWrites = yield* store.getThreadGitWrites(mixedWritesThread);
         assert.isTrue(mixedWrites.capped);

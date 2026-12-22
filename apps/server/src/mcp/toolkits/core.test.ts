@@ -2027,11 +2027,9 @@ it.effect("every provider command_execution emitter records supplied cwd", () =>
       }
       return source.slice(start);
     };
-    const allowedOmissions = new Set<string>([]);
     let checkedLiterals = 0;
     for (const file of candidateFiles) {
       const rel = path.relative(repoRoot, file).replaceAll("\\", "/");
-      if (allowedOmissions.has(rel)) continue;
       const content = yield* fs.readFileString(file);
       for (const match of content.matchAll(/type:\s*"command_execution",/gu)) {
         const literal = extractEnclosingObjectLiteral(content, match.index);

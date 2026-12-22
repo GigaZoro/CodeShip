@@ -191,40 +191,150 @@ export function consumeShellHeredocBodies(
   return index;
 }
 
+export interface ShellScanState {
+  readonly lastCloseParen: number;
+  readonly lastCloseBrace: number;
+  readonly lastBacktick: number;
+  readonly lastSingleQuote: number;
+  /** Remaining loop steps allowed across unsuccessful scans, guaranteeing strict O(N) runtime. */
+  failedStepsRemaining: number;
+}
+
+/** Creates shared linear-time failure-bound state for scanning one shell string. */
+export function createShellScanState(script: string): ShellScanState {
+  return {
+    lastCloseParen: script.lastIndexOf(")"),
+    lastCloseBrace: script.lastIndexOf("}"),
+    lastBacktick: script.lastIndexOf("`"),
+    lastSingleQuote: script.lastIndexOf("'"),
+    failedStepsRemaining: Math.max(script.length * 2, 16_384),
+  };
+}
+
 /** Scans an ANSI-C quoted word (`$'...'`) starting at `$`, returning its closing `'` index. */
-export function scanAnsiCQuotedEnd(script: string, start: number): number | undefined {
+export function scanAnsiCQuotedEnd(
+  script: string,
+  start: number,
+  state?: ShellScanState,
+): number | undefined {
   if (script[start] !== "$" || script[start + 1] !== "'") return undefined;
+  if (
+    state !== undefined &&
+    (start + 2 > state.lastSingleQuote || state.failedStepsRemaining <= 0)
+  ) {
+    return undefined;
+  }
+  let steps = 0;
   for (let index = start + 2; index < script.length; index += 1) {
+    steps += 1;
+    if (state !== undefined && steps > state.failedStepsRemaining) {
+      state.failedStepsRemaining = 0;
+      return undefined;
+    }
     const ch = script[index]!;
     if (ch === "\\") {
-      if (index + 1 >= script.length) return undefined;
+      if (index + 1 >= script.length) break;
       index += 1;
       continue;
     }
     if (ch === "'") return index;
   }
+  if (state !== undefined)
+    state.failedStepsRemaining = Math.max(0, state.failedStepsRemaining - steps);
   return undefined;
 }
 
+function decodeAnsiCEscapes(raw: string): string {
+  let out = "";
+  for (let index = 0; index < raw.length; index += 1) {
+    const ch = raw[index]!;
+    if (ch !== "\\" || index + 1 >= raw.length) {
+      out += ch;
+      continue;
+    }
+    const next = raw[index + 1]!;
+    index += 1;
+    switch (next) {
+      case "n":
+        out += "\n";
+        break;
+      case "r":
+        out += "\r";
+        break;
+      case "t":
+        out += "\t";
+        break;
+      case "a":
+        out += "\x07";
+        break;
+      case "b":
+        out += "\b";
+        break;
+      case "f":
+        out += "\f";
+        break;
+      case "v":
+        out += "\v";
+        break;
+      case "e":
+      case "E":
+        out += "\x1b";
+        break;
+      case "'":
+      case '"':
+      case "\\":
+        out += next;
+        break;
+      case "x": {
+        const hex = /^[0-9a-fA-F]{1,2}/u.exec(raw.slice(index + 1))?.[0];
+        if (hex !== undefined) {
+          out += String.fromCharCode(Number.parseInt(hex, 16));
+          index += hex.length;
+        } else {
+          out += "\\x";
+        }
+        break;
+      }
+      default:
+        out += `\\${next}`;
+        break;
+    }
+  }
+  return out;
+}
+
 /** Scans a backtick substitution starting at `` ` ``, returning its closing `` ` `` index. */
-export function scanShellBacktickEnd(input: string, start: number): number | undefined {
+export function scanShellBacktickEnd(
+  input: string,
+  start: number,
+  state?: ShellScanState,
+): number | undefined {
+  if (state !== undefined && (start + 1 > state.lastBacktick || state.failedStepsRemaining <= 0)) {
+    return undefined;
+  }
+  let steps = 0;
   for (let index = start + 1; index < input.length; index += 1) {
+    steps += 1;
+    if (state !== undefined && steps > state.failedStepsRemaining) {
+      state.failedStepsRemaining = 0;
+      return undefined;
+    }
     const ch = input[index]!;
     if (ch === "\\") {
-      if (index + 1 >= input.length) return undefined;
+      if (index + 1 >= input.length) break;
       index += 1;
       continue;
     }
     if (ch === "`") return index;
   }
+  if (state !== undefined)
+    state.failedStepsRemaining = Math.max(0, state.failedStepsRemaining - steps);
   return undefined;
 }
 
 /**
- * Scans a balanced POSIX shell group (`$(...)`, `${...}`, `<(...)`, `>(...)`) starting at the
- * first character after its opening delimiter, honoring quotes, ANSI-C `$'...'`, escapes, line
- * continuations, nested substitutions, and (for `(...)`) comments and heredocs. Returns the closing
- * delimiter index, or `undefined` when unclosed or nested too deeply.
+ * Scans a balanced POSIX shell group (`$(...)`, `${...}`, `<(...)`, `>(...)`, `((...))`) starting
+ * after its opening delimiter; returns its closing index or `undefined` when unclosed or capped.
  */
 export function scanBalancedShellGroup(
   input: string,
@@ -232,13 +342,32 @@ export function scanBalancedShellGroup(
   open: "(" | "{",
   close: ")" | "}",
   depth = 0,
+  state?: ShellScanState,
+  inArithmetic = false,
 ): number | undefined {
   if (depth > MAX_SUBST_SCAN_DEPTH) return undefined;
+  if (state !== undefined) {
+    const lastClose = close === ")" ? state.lastCloseParen : state.lastCloseBrace;
+    if (bodyStart > lastClose || state.failedStepsRemaining <= 0) return undefined;
+  }
+  const arithmetic = inArithmetic || (open === "(" && input[bodyStart] === "(");
   let nesting = 1;
   let quote: '"' | "'" | null = null;
   let atWordBoundary = true;
+  let steps = 0;
   const pendingHeredocs: Array<Pick<ShellHeredocOpener, "delimiter" | "stripTabs">> = [];
+  const fail = (): undefined => {
+    if (state !== undefined) {
+      state.failedStepsRemaining = Math.max(0, state.failedStepsRemaining - steps);
+    }
+    return undefined;
+  };
   for (let index = bodyStart; index < input.length; index += 1) {
+    steps += 1;
+    if (state !== undefined && steps > state.failedStepsRemaining) {
+      state.failedStepsRemaining = 0;
+      return undefined;
+    }
     const ch = input[index]!;
     if (quote !== "'" && ch === "\\") {
       if (input[index + 1] === "\n") {
@@ -250,8 +379,15 @@ export function scanBalancedShellGroup(
         continue;
       }
     }
-    if (open === "(" && quote === null && ch === "\n" && pendingHeredocs.length > 0) {
+    if (
+      open === "(" &&
+      !arithmetic &&
+      quote === null &&
+      ch === "\n" &&
+      pendingHeredocs.length > 0
+    ) {
       const nextIndex = consumeShellHeredocBodies(input, index + 1, pendingHeredocs);
+      steps += Math.max(0, nextIndex - (index + 1));
       pendingHeredocs.length = 0;
       index = nextIndex - 1;
       atWordBoundary = true;
@@ -263,7 +399,7 @@ export function scanBalancedShellGroup(
     }
     if (quote === '"') {
       if (ch === "\\") {
-        if (index + 1 >= input.length) return undefined;
+        if (index + 1 >= input.length) return fail();
         index += 1;
         continue;
       }
@@ -272,34 +408,38 @@ export function scanBalancedShellGroup(
         continue;
       }
       if (ch === "$" && input[index + 1] === "(") {
-        const end = scanBalancedShellGroup(input, index + 2, "(", ")", depth + 1);
-        if (end === undefined) return undefined;
+        const end = scanBalancedShellGroup(input, index + 2, "(", ")", depth + 1, state);
+        if (end === undefined) return fail();
         index = end;
         continue;
       }
       if (ch === "$" && input[index + 1] === "{") {
-        const end = scanBalancedShellGroup(input, index + 2, "{", "}", depth + 1);
-        if (end === undefined) return undefined;
+        const end = scanBalancedShellGroup(input, index + 2, "{", "}", depth + 1, state);
+        if (end === undefined) return fail();
         index = end;
         continue;
       }
       if (ch === "`") {
-        const end = scanShellBacktickEnd(input, index);
-        if (end === undefined) return undefined;
+        const end = scanShellBacktickEnd(input, index, state);
+        if (end === undefined) return fail();
         index = end;
         continue;
       }
       continue;
     }
-    if (open === "(" && ch === "#" && atWordBoundary) {
+    if (open === "(" && !arithmetic && ch === "#" && atWordBoundary) {
       const lineEnd = input.indexOf("\n", index);
-      if (lineEnd === -1) return undefined;
+      if (lineEnd === -1) {
+        steps += input.length - index;
+        return fail();
+      }
+      steps += lineEnd - index;
       index = lineEnd - 1;
       continue;
     }
     if (ch === "$" && input[index + 1] === "'") {
-      const end = scanAnsiCQuotedEnd(input, index);
-      if (end === undefined) return undefined;
+      const end = scanAnsiCQuotedEnd(input, index, state);
+      if (end === undefined) return fail();
       index = end;
       atWordBoundary = false;
       continue;
@@ -310,12 +450,18 @@ export function scanBalancedShellGroup(
       continue;
     }
     if (ch === "\\") {
-      if (index + 1 >= input.length) return undefined;
+      if (index + 1 >= input.length) return fail();
       index += 1;
       atWordBoundary = false;
       continue;
     }
-    if (open === "(" && ch === "<" && input[index + 1] === "<" && input[index + 2] !== "<") {
+    if (
+      open === "(" &&
+      !arithmetic &&
+      ch === "<" &&
+      input[index + 1] === "<" &&
+      input[index + 2] !== "<"
+    ) {
       const opener = parseShellHeredocOpener(input, index);
       if (opener !== null) {
         pendingHeredocs.push({ delimiter: opener.delimiter, stripTabs: opener.stripTabs });
@@ -324,30 +470,43 @@ export function scanBalancedShellGroup(
         continue;
       }
     }
-    if (open === "(" && (ch === "<" || ch === ">") && input[index + 1] === "(") {
-      const end = scanBalancedShellGroup(input, index + 2, "(", ")", depth + 1);
-      if (end === undefined) return undefined;
+    if (open === "(" && !arithmetic && (ch === "<" || ch === ">") && input[index + 1] === "(") {
+      const end = scanBalancedShellGroup(input, index + 2, "(", ")", depth + 1, state);
+      if (end === undefined) return fail();
+      index = end;
+      atWordBoundary = false;
+      continue;
+    }
+    if (
+      open === "(" &&
+      !arithmetic &&
+      ch === "(" &&
+      input[index + 1] === "(" &&
+      index > bodyStart
+    ) {
+      const end = scanBalancedShellGroup(input, index + 1, "(", ")", depth + 1, state, true);
+      if (end === undefined) return fail();
       index = end;
       atWordBoundary = false;
       continue;
     }
     if (ch === "$" && input[index + 1] === "(") {
-      const end = scanBalancedShellGroup(input, index + 2, "(", ")", depth + 1);
-      if (end === undefined) return undefined;
+      const end = scanBalancedShellGroup(input, index + 2, "(", ")", depth + 1, state);
+      if (end === undefined) return fail();
       index = end;
       atWordBoundary = false;
       continue;
     }
     if (ch === "$" && input[index + 1] === "{") {
-      const end = scanBalancedShellGroup(input, index + 2, "{", "}", depth + 1);
-      if (end === undefined) return undefined;
+      const end = scanBalancedShellGroup(input, index + 2, "{", "}", depth + 1, state);
+      if (end === undefined) return fail();
       index = end;
       atWordBoundary = false;
       continue;
     }
     if (ch === "`") {
-      const end = scanShellBacktickEnd(input, index);
-      if (end === undefined) return undefined;
+      const end = scanShellBacktickEnd(input, index, state);
+      if (end === undefined) return fail();
       index = end;
       atWordBoundary = false;
       continue;
@@ -365,7 +524,7 @@ export function scanBalancedShellGroup(
     }
     atWordBoundary = /[\s;&|<>()]/u.test(ch);
   }
-  return undefined;
+  return fail();
 }
 
 function consumeShellWord(input: string, allowUnquotedExpansions: boolean): string | undefined {
@@ -710,6 +869,7 @@ export function parseShellWrapperScript(
   if (rest.trim() === "") return undefined;
   const allowOuterSubst =
     options?.allowOuterCommandSubstitution === true || allowUnquotedExpansions;
+  const scanState = createShellScanState(rest);
   let out = "";
   let quote: '"' | "'" | null = null;
   let consumedWord = false;
@@ -731,7 +891,7 @@ export function parseShellWrapperScript(
       }
       if (allowOuterSubst) {
         if (char === "$" && rest[index + 1] === "(") {
-          const end = scanBalancedShellGroup(rest, index + 2, "(", ")", 0);
+          const end = scanBalancedShellGroup(rest, index + 2, "(", ")", 0, scanState);
           if (end !== undefined) {
             out += rest.slice(index, end + 1);
             index = end;
@@ -739,7 +899,7 @@ export function parseShellWrapperScript(
           }
         }
         if (char === "$" && rest[index + 1] === "{") {
-          const end = scanBalancedShellGroup(rest, index + 2, "{", "}", 0);
+          const end = scanBalancedShellGroup(rest, index + 2, "{", "}", 0, scanState);
           if (end !== undefined) {
             out += rest.slice(index, end + 1);
             index = end;
@@ -747,7 +907,7 @@ export function parseShellWrapperScript(
           }
         }
         if (char === "`") {
-          const end = scanShellBacktickEnd(rest, index);
+          const end = scanShellBacktickEnd(rest, index, scanState);
           if (end !== undefined) {
             out += rest.slice(index, end + 1);
             index = end;
@@ -775,9 +935,9 @@ export function parseShellWrapperScript(
       continue;
     }
     if (allowUnquotedExpansions && char === "$" && rest[index + 1] === "'") {
-      const end = scanAnsiCQuotedEnd(rest, index);
+      const end = scanAnsiCQuotedEnd(rest, index, scanState);
       if (end !== undefined) {
-        out += rest.slice(index + 2, end).replace(/\\(['\\])/gu, "$1");
+        out += decodeAnsiCEscapes(rest.slice(index + 2, end));
         consumedWord = true;
         index = end;
         continue;
@@ -804,7 +964,7 @@ export function parseShellWrapperScript(
     }
     if (allowUnquotedExpansions) {
       if (char === "$" && rest[index + 1] === "(") {
-        const end = scanBalancedShellGroup(rest, index + 2, "(", ")", 0);
+        const end = scanBalancedShellGroup(rest, index + 2, "(", ")", 0, scanState);
         if (end !== undefined) {
           out += rest.slice(index, end + 1);
           consumedWord = true;
@@ -813,7 +973,7 @@ export function parseShellWrapperScript(
         }
       }
       if (char === "$" && rest[index + 1] === "{") {
-        const end = scanBalancedShellGroup(rest, index + 2, "{", "}", 0);
+        const end = scanBalancedShellGroup(rest, index + 2, "{", "}", 0, scanState);
         if (end !== undefined) {
           out += rest.slice(index, end + 1);
           consumedWord = true;
@@ -822,7 +982,7 @@ export function parseShellWrapperScript(
         }
       }
       if (char === "`") {
-        const end = scanShellBacktickEnd(rest, index);
+        const end = scanShellBacktickEnd(rest, index, scanState);
         if (end !== undefined) {
           out += rest.slice(index, end + 1);
           consumedWord = true;

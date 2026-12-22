@@ -174,15 +174,25 @@ describe("commandLine", () => {
       trailing: "",
     });
 
-    // Shared balanced-group scanner handles heredocs, comments, $'...', ${#VAR}, and returns undefined when unclosed.
+    // Shared balanced-group scanner handles heredocs, comments, $'...', ${#VAR}, arithmetic <<, and returns undefined when unclosed.
     const heredocSubst = "$(cat <<'EOF'\nfix: don't crash (`[{( \nEOF\n) && git push";
     expect(scanBalancedShellGroup(heredocSubst, 2, "(", ")")).toBe(heredocSubst.indexOf(") &&"));
     const commentSubst = "$( # don't break\necho hi ) && git push";
     expect(scanBalancedShellGroup(commentSubst, 2, "(", ")")).toBe(commentSubst.indexOf(") &&"));
     const ansiSubst = "$(echo $'don\\'t') && git push";
     expect(scanBalancedShellGroup(ansiSubst, 2, "(", ")")).toBe(ansiSubst.indexOf(") &&"));
+    const arithShift = "$((\n 1 << 2 \n)) && git push";
+    expect(scanBalancedShellGroup(arithShift, 2, "(", ")")).toBe(arithShift.indexOf(") &&"));
     expect(scanBalancedShellGroup("${#VAR} && git push", 2, "{", "}")).toBe(6);
     expect(scanBalancedShellGroup("$(unclosed && git push", 2, "(", ")")).toBeUndefined();
+    expect(
+      parseShellWrapperScript("bash -c $'git commit -m x\\ngit push'", {
+        allowUnquotedExpansions: true,
+      }),
+    ).toEqual({
+      script: "git commit -m x\ngit push",
+      trailing: "",
+    });
 
     // Strict mode keeps rejecting unquoted expansions for security guards.
     for (const strictRejected of [

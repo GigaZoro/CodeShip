@@ -14,6 +14,7 @@ import type {
 } from "@t3tools/contracts/threadPullRequest";
 import {
   consumeShellHeredocBodies,
+  createShellScanState,
   parseShellHeredocOpener,
   parseShellWrapperScript,
   scanAnsiCQuotedEnd,
@@ -105,17 +106,17 @@ interface TopLevelShellSegment {
 
 /**
  * Single-pass linear POSIX command splitter: joins backslash-newline line continuations, strips
- * comments and heredoc bodies from `text` while preserving heredoc bodies in `raw`, recognizes
- * function bodies, ANSI-C `$'...'`, and process substitutions, and splits at unquoted separators.
+ * comments and heredoc bodies from `text` while preserving heredoc bodies in `raw`/`heredocRaw`,
+ * recognizes function bodies (including spaced `function name ()`), ANSI-C `$'...'`, arithmetic
+ * `((...))`, and process substitutions, and splits at unquoted separators.
  */
 function splitTopLevelShellCommands(script: string): ReadonlyArray<TopLevelShellSegment> {
   const segments: Array<TopLevelShellSegment> = [];
+  const scanState = createShellScanState(script);
   let current = "";
   let rawCurrent = "";
   let quote: "'" | '"' | null = null;
   let atWordBoundary = true;
-  let noClosingBacktick = false;
-  let noClosingAnsiC = false;
   const pendingHeredocs: Array<{
     readonly delimiter: string;
     readonly stripTabs: boolean;
@@ -136,6 +137,14 @@ function splitTopLevelShellCommands(script: string): ReadonlyArray<TopLevelShell
     atWordBoundary = true;
   };
 
+  const appendRange = (start: number, endInclusive: number, boundary = false) => {
+    const slice = script.slice(start, endInclusive + 1);
+    current += slice;
+    rawCurrent += slice;
+    atWordBoundary = boundary;
+    return endInclusive;
+  };
+
   for (let index = 0; index < script.length; index += 1) {
     const char = script[index]!;
     if (quote !== "'" && char === "\\") {
@@ -150,8 +159,7 @@ function splitTopLevelShellCommands(script: string): ReadonlyArray<TopLevelShell
     }
     if (quote === null && char === "\n" && pendingHeredocs.length > 0) {
       flush();
-      const bodiesStart = index + 1;
-      let cursor = bodiesStart;
+      let cursor = index + 1;
       for (const heredoc of pendingHeredocs) {
         const bodyStart = cursor;
         const nextIndex = consumeShellHeredocBodies(script, bodyStart, [heredoc]);
@@ -175,42 +183,29 @@ function splitTopLevelShellCommands(script: string): ReadonlyArray<TopLevelShell
     }
     if (quote === '"') {
       if (char === "\\") {
-        const esc = char + (script[index + 1] ?? "");
-        current += esc;
-        rawCurrent += esc;
-        index += 1;
+        index = appendRange(index, Math.min(index + 1, script.length - 1));
         continue;
       }
       if (char === "$" && script[index + 1] === "(") {
-        const end = scanBalancedShellGroup(script, index + 2, "(", ")");
+        const end = scanBalancedShellGroup(script, index + 2, "(", ")", 0, scanState);
         if (end !== undefined) {
-          const slice = script.slice(index, end + 1);
-          current += slice;
-          rawCurrent += slice;
-          index = end;
+          index = appendRange(index, end);
           continue;
         }
       }
       if (char === "$" && script[index + 1] === "{") {
-        const end = scanBalancedShellGroup(script, index + 2, "{", "}");
+        const end = scanBalancedShellGroup(script, index + 2, "{", "}", 0, scanState);
         if (end !== undefined) {
-          const slice = script.slice(index, end + 1);
-          current += slice;
-          rawCurrent += slice;
-          index = end;
+          index = appendRange(index, end);
           continue;
         }
       }
-      if (char === "`" && !noClosingBacktick) {
-        const end = scanShellBacktickEnd(script, index);
+      if (char === "`") {
+        const end = scanShellBacktickEnd(script, index, scanState);
         if (end !== undefined) {
-          const slice = script.slice(index, end + 1);
-          current += slice;
-          rawCurrent += slice;
-          index = end;
+          index = appendRange(index, end);
           continue;
         }
-        noClosingBacktick = true;
       }
       current += char;
       rawCurrent += char;
@@ -223,17 +218,12 @@ function splitTopLevelShellCommands(script: string): ReadonlyArray<TopLevelShell
       index = lineEnd - 1;
       continue;
     }
-    if (char === "$" && script[index + 1] === "'" && !noClosingAnsiC) {
-      const end = scanAnsiCQuotedEnd(script, index);
+    if (char === "$" && script[index + 1] === "'") {
+      const end = scanAnsiCQuotedEnd(script, index, scanState);
       if (end !== undefined) {
-        const slice = script.slice(index, end + 1);
-        current += slice;
-        rawCurrent += slice;
-        index = end;
-        atWordBoundary = false;
+        index = appendRange(index, end);
         continue;
       }
-      noClosingAnsiC = true;
     }
     if (char === "'" || char === '"') {
       quote = char;
@@ -243,55 +233,41 @@ function splitTopLevelShellCommands(script: string): ReadonlyArray<TopLevelShell
       continue;
     }
     if (char === "\\") {
-      const esc = char + (script[index + 1] ?? "");
-      current += esc;
-      rawCurrent += esc;
-      index += 1;
-      atWordBoundary = false;
+      index = appendRange(index, Math.min(index + 1, script.length - 1));
       continue;
     }
     if (char === "$" && script[index + 1] === "(") {
-      const end = scanBalancedShellGroup(script, index + 2, "(", ")");
+      const end = scanBalancedShellGroup(script, index + 2, "(", ")", 0, scanState);
       if (end !== undefined) {
-        const slice = script.slice(index, end + 1);
-        current += slice;
-        rawCurrent += slice;
-        index = end;
-        atWordBoundary = false;
+        index = appendRange(index, end);
         continue;
       }
     }
     if (char === "$" && script[index + 1] === "{") {
-      const end = scanBalancedShellGroup(script, index + 2, "{", "}");
+      const end = scanBalancedShellGroup(script, index + 2, "{", "}", 0, scanState);
       if (end !== undefined) {
-        const slice = script.slice(index, end + 1);
-        current += slice;
-        rawCurrent += slice;
-        index = end;
-        atWordBoundary = false;
+        index = appendRange(index, end);
         continue;
       }
     }
-    if (char === "`" && !noClosingBacktick) {
-      const end = scanShellBacktickEnd(script, index);
+    if (char === "`") {
+      const end = scanShellBacktickEnd(script, index, scanState);
       if (end !== undefined) {
-        const slice = script.slice(index, end + 1);
-        current += slice;
-        rawCurrent += slice;
-        index = end;
-        atWordBoundary = false;
+        index = appendRange(index, end);
         continue;
       }
-      noClosingBacktick = true;
     }
     if ((char === "<" || char === ">") && script[index + 1] === "(") {
-      const end = scanBalancedShellGroup(script, index + 2, "(", ")");
+      const end = scanBalancedShellGroup(script, index + 2, "(", ")", 0, scanState);
       if (end !== undefined) {
-        const slice = script.slice(index, end + 1);
-        current += slice;
-        rawCurrent += slice;
-        index = end;
-        atWordBoundary = false;
+        index = appendRange(index, end);
+        continue;
+      }
+    }
+    if (char === "(" && script[index + 1] === "(" && atWordBoundary) {
+      const end = scanBalancedShellGroup(script, index + 1, "(", ")", 0, scanState, true);
+      if (end !== undefined) {
+        index = appendRange(index, end);
         continue;
       }
     }
@@ -309,6 +285,12 @@ function splitTopLevelShellCommands(script: string): ReadonlyArray<TopLevelShell
         atWordBoundary = false;
         continue;
       }
+    }
+    // Keep `()` inside a function definition header (`function deploy () {` or `deploy () {`)
+    // intact so the body opener (`{` or `(`) splits cleanly right after the header.
+    if (char === "(" && script[index + 1] === ")") {
+      index = appendRange(index, index + 1);
+      continue;
     }
     if ((char === "{" && /\s/u.test(script[index + 1] ?? "")) || (char === "(" && atWordBoundary)) {
       const trimmedCurrent = current.trim();
@@ -353,6 +335,7 @@ function splitCommandSubstitutions(segment: string): {
   readonly outer: string;
   readonly substitutions: ReadonlyArray<string>;
 } {
+  const scanState = createShellScanState(segment);
   let outer = "";
   const substitutions: Array<string> = [];
   let quote: "'" | '"' | null = null;
@@ -376,7 +359,7 @@ function splitCommandSubstitutions(segment: string): {
       }
     } else {
       if (ch === "$" && segment[index + 1] === "'") {
-        const end = scanAnsiCQuotedEnd(segment, index);
+        const end = scanAnsiCQuotedEnd(segment, index, scanState);
         if (end !== undefined) {
           outer += segment.slice(index, end + 1);
           index = end;
@@ -394,7 +377,7 @@ function splitCommandSubstitutions(segment: string): {
         continue;
       }
       if ((ch === "<" || ch === ">") && segment[index + 1] === "(") {
-        const end = scanBalancedShellGroup(segment, index + 2, "(", ")");
+        const end = scanBalancedShellGroup(segment, index + 2, "(", ")", 0, scanState);
         if (end !== undefined) {
           substitutions.push(segment.slice(index + 2, end));
           outer += "''";
@@ -404,7 +387,7 @@ function splitCommandSubstitutions(segment: string): {
       }
     }
     if (ch === "$" && segment[index + 1] === "(") {
-      const end = scanBalancedShellGroup(segment, index + 2, "(", ")");
+      const end = scanBalancedShellGroup(segment, index + 2, "(", ")", 0, scanState);
       if (end !== undefined) {
         // `$((...))` is arithmetic expansion, not a command substitution.
         if (!(segment[index + 2] === "(" && segment[end - 1] === ")")) {
@@ -416,7 +399,7 @@ function splitCommandSubstitutions(segment: string): {
       }
     }
     if (ch === "`") {
-      const end = scanShellBacktickEnd(segment, index);
+      const end = scanShellBacktickEnd(segment, index, scanState);
       if (end !== undefined) {
         const inner = segment.slice(index + 1, end).replace(/\\([\\`$])/gu, "$1");
         substitutions.push(inner);
@@ -431,12 +414,12 @@ function splitCommandSubstitutions(segment: string): {
 }
 
 interface AtomicShellCommand {
-  /** Raw segment text (including attached heredocs) for non-create existing-PR URL matching. */
+  /** Outer text (substitutions stripped) plus attached heredoc bodies for existing-PR URL checks. */
   readonly raw: string;
   /** Prefix-stripped, quote-masked command code for anchored command detection. */
   readonly code: string;
-  /** True when stdout is captured by `$(...)`, backticks, or process substitution. */
-  readonly captured: boolean;
+  /** True only when stdout is captured into a create command's own arguments. */
+  readonly consumedByCreate: boolean;
 }
 
 function commandCodeOf(segment: string): string {
@@ -444,10 +427,12 @@ function commandCodeOf(segment: string): string {
   return stripped.replace(QUOTED_STRING, "''").trim();
 }
 
+const isCreateCommandCode = (code: string) => CREATE_COMMANDS.some(({ run }) => run.test(code));
+
 function collectAtomicShellCommands(
   input: string,
   depth = 0,
-  captured = false,
+  consumedByCreate = false,
 ): ReadonlyArray<AtomicShellCommand> {
   const commands: Array<AtomicShellCommand> = [];
   for (const segment of splitTopLevelShellCommands(input)) {
@@ -458,24 +443,35 @@ function collectAtomicShellCommands(
         allowUnquotedExpansions: true,
       });
       if (parsed !== undefined) {
-        commands.push(...collectAtomicShellCommands(parsed.script, depth + 1, captured));
-        if (segment.heredocRaw.length > 0 && !captured) {
-          commands.push({ raw: segment.heredocRaw, code: "", captured: false });
+        const innerCommands = collectAtomicShellCommands(
+          parsed.script,
+          depth + 1,
+          consumedByCreate,
+        );
+        const innerHasCreate = innerCommands.some(({ code }) => isCreateCommandCode(code));
+        commands.push(...innerCommands);
+        if (segment.heredocRaw.length > 0 && !innerHasCreate && !consumedByCreate) {
+          commands.push({ raw: segment.heredocRaw, code: "", consumedByCreate: false });
         }
         if (parsed.trailing !== "") {
           const { substitutions } = splitCommandSubstitutions(parsed.trailing);
           for (const sub of substitutions) {
-            commands.push(...collectAtomicShellCommands(sub, depth + 1, true));
+            commands.push(
+              ...collectAtomicShellCommands(sub, depth + 1, consumedByCreate || innerHasCreate),
+            );
           }
         }
         continue;
       }
     }
     const { outer, substitutions } = splitCommandSubstitutions(segment.text);
-    commands.push({ raw: segment.raw, code: commandCodeOf(outer), captured });
+    const code = commandCodeOf(outer);
+    const isCreate = isCreateCommandCode(code);
+    const outerRaw = segment.heredocRaw.length > 0 ? `${outer}\n${segment.heredocRaw}` : outer;
+    commands.push({ raw: outerRaw, code, consumedByCreate });
     if (depth < MAX_SHELL_UNWRAP_DEPTH) {
       for (const sub of substitutions) {
-        commands.push(...collectAtomicShellCommands(sub, depth + 1, true));
+        commands.push(...collectAtomicShellCommands(sub, depth + 1, consumedByCreate || isCreate));
       }
     }
   }
@@ -500,12 +496,12 @@ export function changeRequestsCreatedBy(input: string, output: string) {
   const creators = new Set<(typeof CREATE_COMMANDS)[number]["kind"]>();
   const otherRawSegments: Array<string> = [];
   const otherCodes: Array<string> = [];
-  for (const { raw, code, captured } of commands) {
+  for (const { raw, code, consumedByCreate } of commands) {
     const matched = CREATE_COMMANDS.filter(({ run }) => run.test(code));
     if (matched.length > 0) {
       creates += matched.length;
       for (const { kind } of matched) creators.add(kind);
-    } else if (!captured) {
+    } else if (!consumedByCreate) {
       otherRawSegments.push(raw);
       otherCodes.push(code);
     }
