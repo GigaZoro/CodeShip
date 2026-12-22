@@ -1,7 +1,7 @@
 import { defineRule, type ESTree } from "@oxlint/plugins";
 import * as Option from "effect/Option";
 
-import { calleeName, resolvePropertyName, unwrapExpression } from "../utils.ts";
+import { calleeName, resolveConstValue, resolvePropertyName, unwrapExpression } from "../utils.ts";
 
 const MESSAGE =
   "Shows a thread's stored title. An unrenamed side chat is stored in English, so show `threadDisplayTitle(thread)`; for a title that is data, not text on screen, read it outside the text.";
@@ -32,9 +32,29 @@ export default defineRule({
         return Option.none();
       });
 
-    /** Follows a shown value to the title it comes from: fallbacks, conditions, templates, trim(). */
+    /** A thread by the record's own name, or by the call its constant was read with. */
+    const isThread = (node: unknown): boolean =>
+      Option.exists(recordName(node), (name) => THREAD_NAME.test(name)) ||
+      Option.exists(
+        resolveConstValue(context.sourceCode, node),
+        (value) =>
+          value.type === "CallExpression" &&
+          Option.exists(calleeName(context.sourceCode, value.callee), (name) =>
+            THREAD_NAME.test(name),
+          ),
+      );
+
+    /** A constant shown in several places is one read, so it is reported once. */
+    const reported = new Set<unknown>();
+
+    /**
+     * Follows a shown value to the title it comes from: constants, fallbacks, conditions,
+     * templates, trim().
+     */
     const check = (node: unknown): void => {
-      const unwrapped = unwrapExpression(node);
+      const unwrapped = Option.orElse(resolveConstValue(context.sourceCode, node), () =>
+        unwrapExpression(node),
+      );
       if (Option.isNone(unwrapped)) return;
       const expression = unwrapped.value;
       switch (expression.type) {
@@ -63,8 +83,10 @@ export default defineRule({
               resolvePropertyName(context.sourceCode, expression.property),
               "title",
             ) &&
-            Option.exists(recordName(expression.object), (name) => THREAD_NAME.test(name))
+            !reported.has(expression) &&
+            isThread(expression.object)
           ) {
+            reported.add(expression);
             context.report({ node: expression, message: MESSAGE });
           }
           return;

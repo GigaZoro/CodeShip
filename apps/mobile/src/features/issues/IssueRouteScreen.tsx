@@ -304,6 +304,7 @@ function LinkedThreads(props: { readonly params: IssueParams; readonly host: str
     <View className="gap-2">
       <PullRequestSectionHeading>{t("Linked threads")}</PullRequestSectionHeading>
       {threads.map((thread) => {
+        // oxlint-disable-next-line t3code/no-stored-thread-title -- the server leaves side chats out of linked threads
         const title = thread.title || t("Untitled thread");
         return (
           <Pressable

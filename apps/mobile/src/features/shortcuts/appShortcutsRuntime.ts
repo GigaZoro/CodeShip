@@ -1,4 +1,3 @@
-import { threadDisplayTitle } from "@t3tools/client-runtime/state/side-chat-title";
 import * as QuickActions from "expo-quick-actions";
 import { Platform } from "react-native";
 import type { NavigationState } from "@react-navigation/native";
@@ -121,8 +120,12 @@ const activeThreadShortcutAtom = Atom.make((get): RecentThreadShortcut | null =>
   const ref = get(activeThreadRefAtom);
   if (ref === null) return null;
   const shell = get(environmentThreadShells.threadShellAtom(ref));
-  const title = shell === null ? "" : threadDisplayTitle(shell);
-  return { environmentId: ref.environmentId, threadId: ref.threadId, title };
+  return {
+    environmentId: ref.environmentId,
+    threadId: ref.threadId,
+    title: shell?.title ?? "",
+    ...(shell?.lineage.sideChat === true ? { sideChat: true } : {}),
+  };
 }).pipe(
   Atom.withEquality(
     (left: RecentThreadShortcut | null, right: RecentThreadShortcut | null) =>
@@ -131,7 +134,8 @@ const activeThreadShortcutAtom = Atom.make((get): RecentThreadShortcut | null =>
         right !== null &&
         left.environmentId === right.environmentId &&
         left.threadId === right.threadId &&
-        left.title === right.title),
+        left.title === right.title &&
+        left.sideChat === right.sideChat),
   ),
 );
 
