@@ -298,6 +298,13 @@ export type ProjectionRecoveryKind =
   | "delegated-completions"
   | "unread-steers";
 
+/** A scheduled run's saved fallbacks, which bound where a usage limit may move it. */
+export interface ScheduledRunFallbacks {
+  readonly selections: ReadonlyArray<ModelSelection>;
+  /** The run or an earlier one of its continuation chain did work, so a fallback would repeat it. */
+  readonly workDone: boolean;
+}
+
 export type ProjectionLimitRecoveryCandidate = Pick<
   OrchestrationV2ThreadShell,
   | "id"
@@ -320,6 +327,8 @@ export type ProjectionLimitRecoveryCandidate = Pick<
   readonly observationOnly?: true;
   /** Set when another agent drives the thread (`isDelegatedAppThread`). */
   readonly delegated?: true;
+  /** Set on a restricted review, whose provider must enforce its tool limits. */
+  readonly restrictedReview?: true;
   /** The thread's runtime mode, used to filter cross-provider failover targets. */
   readonly runtimeMode?: OrchestrationV2ThreadShell["runtimeMode"];
   /** The account the limited run used; the thread may point elsewhere since. */
@@ -334,11 +343,7 @@ export type ProjectionLimitRecoveryCandidate = Pick<
   readonly latestRunResumeDepth?: number;
   /** The person stopped the limited run; its limit can land after the Stop, before anything records it. */
   readonly latestRunStopRequested?: boolean | undefined;
-  /**
-   * Saved fallback model selections from the scheduled task that started this zero-work run
-   * (omitted once any run in the scheduled occurrence's continuation chain has done work).
-   */
-  readonly scheduledTaskFallbackModelSelections?: ReadonlyArray<ModelSelection>;
+  readonly scheduledFallbacks?: ScheduledRunFallbacks;
   /** What the limited Auto run's task asked Auto for (`getAutoRoutingConstraints`). */
   readonly routingConstraints?: AutoRoutingConstraints;
   /**
@@ -1061,6 +1066,11 @@ export interface ProjectionStoreV2Shape {
     threadId: ThreadId,
     runId?: RunId,
   ) => Effect.Effect<AutoRoutingConstraints | undefined, ProjectionStoreV2Error>;
+  /** The saved fallbacks of the scheduled run `runId` belongs to; undefined when it has none. */
+  readonly getScheduledRunFallbacks: (
+    threadId: ThreadId,
+    runId: RunId,
+  ) => Effect.Effect<ScheduledRunFallbacks | undefined, ProjectionStoreV2Error>;
   /** Threads whose latest run failed on a rejected login within `maxAgeMs`. */
   readonly getSignedOutCandidates: (options: {
     readonly now: DateTime.Utc;
@@ -6221,7 +6231,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
     });
 
     /**
-     * The scheduled task a run's continuation chain started from, and its fallbacks while no earlier
+     * The scheduled task a run's continuation chain started from, its fallbacks, and whether an earlier
      * run of the chain did work: a continuation's own message names no task. Also counts the chain's
      * refresh-failure failovers, which bound the next one: over the whole chain, since a depth-limited
      * walk would lose spent failovers behind later continuations and restart the budget.
@@ -6343,9 +6353,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
         } AS fallback_model_selections_json
       `;
       const decoded =
-        row === undefined ||
-        row.prior_work_done === 1 ||
-        row.fallback_model_selections_json === null
+        row === undefined || row.fallback_model_selections_json === null
           ? Option.none()
           : decodeFallbackModelSelectionsOption(row.fallback_model_selections_json);
       const fallbacks =
@@ -6353,12 +6361,65 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
       return {
         taskId: row?.task_id == null ? null : ScheduledTaskId.make(row.task_id),
         authRefreshFailovers: row?.auth_refresh_failovers ?? 0,
+        priorWorkDone: row?.prior_work_done === 1,
         fallbacks,
       };
     });
 
-    const loadZeroWorkScheduledFallbacks = (threadId: ThreadId, runId: RunId) =>
-      loadOriginScheduledTask(threadId, runId).pipe(Effect.map((origin) => origin.fallbacks));
+    const loadScheduledRunFallbacks = (threadId: ThreadId, runId: RunId, workDone: boolean) =>
+      loadOriginScheduledTask(threadId, runId).pipe(
+        Effect.map(
+          ({ fallbacks, priorWorkDone }): ScheduledRunFallbacks | undefined =>
+            fallbacks && { selections: fallbacks, workDone: workDone || priorWorkDone },
+        ),
+      );
+
+    // Whether run `r` of thread `t` did work. Scoped to the run's current attempt, to break a loop
+    // of reset credits.
+    const workDoneExists = sql`EXISTS (
+      SELECT 1 FROM orchestration_v2_projection_turn_items work
+      LEFT JOIN orchestration_v2_projection_provider_turns pt
+        ON pt.provider_turn_id = work.provider_turn_id
+      WHERE work.thread_id = t.thread_id AND work.run_id = r.run_id
+        AND work.type IN ${sql.in(RECOVERY_WORK_ITEM_TYPES)}
+        AND NOT (
+          work.type = 'command_execution'
+          AND work.provider_turn_id IS NULL
+          AND json_valid(work.payload_json)
+          AND json_extract(work.payload_json, '$.input') = ${WORKSPACE_PREPARATION_INPUT}
+        )
+        AND (
+          pt.run_attempt_id IS NULL
+          OR json_extract(r.payload_json, '$.activeAttemptId') IS NULL
+          OR pt.run_attempt_id = json_extract(r.payload_json, '$.activeAttemptId')
+        )
+        AND work.ordinal > COALESCE(
+          (
+            SELECT MAX(prompt.ordinal)
+            FROM orchestration_v2_projection_turn_items prompt
+            WHERE prompt.thread_id = t.thread_id
+              AND prompt.run_id = r.run_id
+              AND prompt.type = 'user_message'
+              AND json_extract(r.payload_json, '$.userMessageId') IS NOT NULL
+              AND json_extract(prompt.payload_json, '$.messageId') = json_extract(r.payload_json, '$.userMessageId')
+          ),
+          -1
+        )
+    )`;
+
+    const getScheduledRunFallbacks = Effect.fn("ProjectionStore.getScheduledRunFallbacks")(
+      function* (threadId: ThreadId, runId: RunId) {
+        const [row] = yield* sql<{ readonly work_done: number }>`
+          SELECT ${workDoneExists} AS work_done
+          FROM orchestration_v2_projection_runs r
+          INNER JOIN orchestration_v2_projection_threads t ON t.thread_id = r.thread_id
+          WHERE r.thread_id = ${threadId} AND r.run_id = ${runId}
+        `;
+        return yield* loadScheduledRunFallbacks(threadId, runId, row?.work_done === 1);
+      },
+      (effect, threadId) =>
+        effect.pipe(Effect.mapError((cause) => new ProjectionStoreReadError({ threadId, cause }))),
+    );
 
     const getAutoRoutingConstraints = Effect.fn("ProjectionStore.getAutoRoutingConstraints")(
       function* (threadId: ThreadId, runId?: RunId, unreadable: "reject" | "skip" = "reject") {
@@ -6392,37 +6453,6 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
           WHERE stop.thread_id = t.thread_id AND stop.run_id = r.run_id
             AND stop.type = 'run_interrupt_request'
         ) AS stop_requested`;
-        // Scoped to the run's current attempt, to break a loop of reset credits.
-        const workDoneExists = sql`EXISTS (
-          SELECT 1 FROM orchestration_v2_projection_turn_items work
-          LEFT JOIN orchestration_v2_projection_provider_turns pt
-            ON pt.provider_turn_id = work.provider_turn_id
-          WHERE work.thread_id = t.thread_id AND work.run_id = r.run_id
-            AND work.type IN ${sql.in(RECOVERY_WORK_ITEM_TYPES)}
-            AND NOT (
-              work.type = 'command_execution'
-              AND work.provider_turn_id IS NULL
-              AND json_valid(work.payload_json)
-              AND json_extract(work.payload_json, '$.input') = ${WORKSPACE_PREPARATION_INPUT}
-            )
-            AND (
-              pt.run_attempt_id IS NULL
-              OR json_extract(r.payload_json, '$.activeAttemptId') IS NULL
-              OR pt.run_attempt_id = json_extract(r.payload_json, '$.activeAttemptId')
-            )
-            AND work.ordinal > COALESCE(
-              (
-                SELECT MAX(prompt.ordinal)
-                FROM orchestration_v2_projection_turn_items prompt
-                WHERE prompt.thread_id = t.thread_id
-                  AND prompt.run_id = r.run_id
-                  AND prompt.type = 'user_message'
-                  AND json_extract(r.payload_json, '$.userMessageId') IS NOT NULL
-                  AND json_extract(prompt.payload_json, '$.messageId') = json_extract(r.payload_json, '$.userMessageId')
-              ),
-              -1
-            )
-        )`;
         const workDoneColumn = sql`${workDoneExists} AS work_done`;
         // A subagent of a settled, archived or deleted parent is abandoned work.
         const notAbandonedSubagent = sql`NOT EXISTS (
@@ -6586,6 +6616,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
             ? { autoRouteOwnerRunId: thread.autoRouteOwnerRunId }
             : {}),
           ...(isDelegatedAppThread(thread) ? { delegated: true as const } : {}),
+          ...(thread.reviewAssignment === undefined ? {} : { restrictedReview: true as const }),
           runtimeMode: thread.runtimeMode,
           latestRunProviderInstanceId:
             row.provider_instance_id === null
@@ -6621,16 +6652,15 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
             row.last_error,
           );
           if (summary.lastErrorClass !== "usage_limit") continue;
-          const scheduledTaskFallbackModelSelections =
-            row.work_done === 0
-              ? yield* loadZeroWorkScheduledFallbacks(thread.id, RunId.make(row.run_id))
-              : undefined;
+          const scheduledFallbacks = yield* loadScheduledRunFallbacks(
+            thread.id,
+            RunId.make(row.run_id),
+            row.work_done === 1,
+          );
           candidates.push({
             ...threadFields(thread, row),
             ...(yield* autoConstraints(thread, row.run_id)),
-            ...(scheduledTaskFallbackModelSelections === undefined
-              ? {}
-              : { scheduledTaskFallbackModelSelections }),
+            ...(scheduledFallbacks === undefined ? {} : { scheduledFallbacks }),
             ...(row.recovery_candidate ? {} : { observationOnly: true as const }),
             status: "failed",
             lastErrorClass: summary.lastErrorClass,
@@ -6685,16 +6715,15 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
           const thread = yield* decodeThreadPayload(row.payload_json);
           const item = yield* decodeTurnItemPayload(row.held_payload_json);
           if (item.type !== "error" || item.failure.resetAt === undefined) continue;
-          const scheduledTaskFallbackModelSelections =
-            row.work_done === 0
-              ? yield* loadZeroWorkScheduledFallbacks(thread.id, RunId.make(row.run_id))
-              : undefined;
+          const scheduledFallbacks = yield* loadScheduledRunFallbacks(
+            thread.id,
+            RunId.make(row.run_id),
+            row.work_done === 1,
+          );
           candidates.push({
             ...threadFields(thread, row),
             ...(yield* autoConstraints(thread, row.run_id)),
-            ...(scheduledTaskFallbackModelSelections === undefined
-              ? {}
-              : { scheduledTaskFallbackModelSelections }),
+            ...(scheduledFallbacks === undefined ? {} : { scheduledFallbacks }),
             heldAttemptId: RunAttemptId.make(row.attempt_id),
             status: "running",
             lastErrorClass: "usage_limit",
@@ -6836,7 +6865,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
             ...(scheduled ? { scheduled: true } : {}),
             authRefreshFailovers: origin?.authRefreshFailovers ?? 0,
             ...(row.fresh_context === 1 ? { freshContext: true as const } : {}),
-            ...(origin?.fallbacks === undefined
+            ...(origin?.fallbacks === undefined || origin.priorWorkDone
               ? {}
               : { fallbackModelSelections: origin.fallbacks }),
             message: {
@@ -14262,6 +14291,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
       getScheduledTaskRecoveryState: readOnReader(getScheduledTaskRecoveryState),
       getLimitRecoveryCandidates: readOnReader(getLimitRecoveryCandidates),
       getAutoRoutingConstraints: readOnReader(getAutoRoutingConstraints),
+      getScheduledRunFallbacks: readOnReader(getScheduledRunFallbacks),
       getSignedOutCandidates: readOnReader(getSignedOutCandidates),
       getUsageLimitedProviderInstances: readOnReader(getUsageLimitedProviderInstances),
       liftUsageLimitHolds,

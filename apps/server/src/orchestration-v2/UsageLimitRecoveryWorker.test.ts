@@ -399,6 +399,28 @@ describe("limitFailoverCommand", () => {
 
     it.each([
       ["the thread was delegated", { thread: { ...thread, delegated: true } }],
+      [
+        "its scheduled run has saved fallbacks and did work",
+        {
+          thread: {
+            ...thread,
+            scheduledFallbacks: {
+              selections: [{ instanceId: siblingId, model: "claude-opus-5-5" }],
+              workDone: true,
+            },
+          },
+        },
+      ],
+      [
+        "it is an Auto chat's restricted review",
+        {
+          thread: {
+            ...thread,
+            modelSelection: { ...thread.modelSelection, quotaAwareAuto: true },
+            restrictedReview: true,
+          },
+        },
+      ],
       ["its own account has room again", { recordedLimits: new Map() }],
       [
         "the other account cannot prove its plan pays for the turn",
@@ -2470,7 +2492,13 @@ describe("null-reset zero-work scheduled task failover (AB#11712)", () => {
       model: "gpt-6.1-terra",
       options: [{ id: "reasoningEffort", value: "medium" }],
     },
-    scheduledTaskFallbackModelSelections: scheduledFallbacks,
+    scheduledFallbacks: { selections: scheduledFallbacks, workDone: false },
+  };
+
+  const workedCodexStop = {
+    ...zeroWorkCodexStop,
+    latestRunWorkDone: true,
+    scheduledFallbacks: { selections: scheduledFallbacks, workDone: true },
   };
 
   const fleetProviders = [
@@ -2573,7 +2601,7 @@ describe("null-reset zero-work scheduled task failover (AB#11712)", () => {
     // Mid-work run with null reset stays put.
     assert.isNull(
       limitFailoverCommand({
-        thread: { ...zeroWorkCodexStop, latestRunWorkDone: true },
+        thread: workedCodexStop,
         settings: fleetSettings,
         providers: fleetProviders,
         recordedLimits: allSameLimited,
@@ -2584,7 +2612,7 @@ describe("null-reset zero-work scheduled task failover (AB#11712)", () => {
     // Mid-work run with a known reset does not cross providers via scheduled fallbacks.
     assert.isNull(
       limitFailoverCommand({
-        thread: { ...zeroWorkCodexStop, usageLimitResetAt: resetAt, latestRunWorkDone: true },
+        thread: { ...workedCodexStop, usageLimitResetAt: resetAt },
         settings: fleetSettings,
         providers: fleetProviders,
         recordedLimits: allSameLimited,

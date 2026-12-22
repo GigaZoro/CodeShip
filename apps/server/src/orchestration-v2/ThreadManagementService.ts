@@ -1729,6 +1729,12 @@ const make = Effect.gen(function* () {
           };
         }
       }
+      // A person's message belongs to no scheduled run, even in a chat one started.
+      const reach = AccountRouting.limitReach({
+        auto: false,
+        delegated: isDelegatedAppThread(thread),
+        scheduled: undefined,
+      });
       // Recovery and scheduled runs choose their own account, and a busy chat's next turn is
       // rechecked when it leaves the queue.
       if (
@@ -1739,7 +1745,7 @@ const make = Effect.gen(function* () {
         command.usageLimitContinuationOfRunId === undefined &&
         !input.scheduled &&
         thread.activeRunId === null &&
-        !isDelegatedAppThread(thread) &&
+        reach.kind !== "own_provider" &&
         !isNativeMaintenanceCommand(command)
       ) {
         const launch = yield* routing.failoverLaunch({
@@ -1748,7 +1754,7 @@ const make = Effect.gen(function* () {
           ...(background ? { background: true } : {}),
           discoverMcpSignIns: false,
           requesterThreadId: input.threadId,
-          recheck: { threadLimited: false, runtimeMode, sameDriverOnly: false },
+          recheck: { threadLimited: false, runtimeMode, reach },
         });
         if (launch.failover !== null) return { ...command, modelSelection: launch.selection };
       }

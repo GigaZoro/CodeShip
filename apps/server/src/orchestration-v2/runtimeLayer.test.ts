@@ -2579,6 +2579,203 @@ for (const scenario of [
   });
 }
 
+const sonnet = { instanceId: claudeInstanceId, model: "claude-sonnet-5-5" };
+const queueReachInstances = {
+  [claudeInstanceId]: { driver: claudeDriver, enabled: true },
+  [antigravityInstanceId]: { driver: antigravityDriver, enabled: true },
+};
+const spentGemini = { instanceId: antigravityInstanceId, model: "gemini-4-neon" };
+for (const { name, delegated, savedFallback, startsOn } of [
+  { name: "a chat takes another provider's plan usage", startsOn: "claude-opus-5-5" },
+  { name: "a delegated chat keeps its provider", delegated: true },
+  {
+    name: "a scheduled run takes its saved fallback",
+    savedFallback: sonnet,
+    startsOn: sonnet.model,
+  },
+  { name: "a scheduled run waits for its saved fallback", savedFallback: spentGemini },
+] as ReadonlyArray<{
+  readonly name: string;
+  readonly delegated?: true;
+  readonly savedFallback?: ModelSelection;
+  readonly startsOn?: string;
+}>) {
+  const threadId = ThreadId.make(`queue-reach-${name.replaceAll(/\W+/g, "-")}`);
+  const queueRouting = accountRoutingLayer.pipe(
+    Layer.provide(
+      Layer.mergeAll(
+        ServerSettings.layerTest({
+          failoverLimitedThreads: true,
+          autoResumeLimitedThreads: true,
+          providerInstances: queueReachInstances,
+        }).pipe(Layer.orDie),
+        Layer.mock(ProviderRegistry.ProviderRegistry)({
+          getProviders: Effect.map(DateTime.now, (now) => {
+            const codex = recoveryProviders(now)[0]!;
+            // Auto takes a model only where it offers this effort.
+            const model = (slug: string) => ({
+              slug,
+              name: slug,
+              isCustom: false,
+              capabilities: {
+                optionDescriptors: [
+                  {
+                    id: "effort",
+                    label: "Effort",
+                    type: "select" as const,
+                    options: [{ id: "xhigh", label: "Extra high" }],
+                  },
+                ],
+              },
+            });
+            return [
+              codex,
+              {
+                ...codex,
+                instanceId: claudeInstanceId,
+                driver: claudeDriver,
+                models: [model("claude-opus-5-5"), model(sonnet.model)],
+              },
+              {
+                ...codex,
+                instanceId: spentGemini.instanceId,
+                driver: antigravityDriver,
+                models: [model(spentGemini.model)],
+              },
+            ];
+          }),
+        }),
+        Layer.mock(ProjectionStore.ProjectionStoreV2)({
+          getUsageLimitedProviderInstances: () =>
+            Effect.map(DateTime.now, (now) => {
+              const spent = [
+                {
+                  refusedAt: DateTime.formatIso(now),
+                  resetAt: DateTime.formatIso(DateTime.add(now, { hours: 1 })),
+                },
+              ];
+              return new Map([
+                [modelSelection.instanceId, spent],
+                [spentGemini.instanceId, spent],
+              ]);
+            }),
+        }),
+        Layer.mock(ProviderMcp.ProviderMcp)({
+          listLoaded: () => Effect.succeedNone,
+          discover: () => Effect.succeedNone,
+        }),
+      ),
+    ),
+  );
+  it.layer(layerTest.pipe(Layer.provide(queueRouting)))("a queued message at a limit", (it) => {
+    it.effect(name, () =>
+      Effect.gen(function* () {
+        const orchestrator = yield* Orchestrator.OrchestratorV2;
+        const eventSink = yield* EventSink.EventSinkV2;
+        const settings = yield* ServerSettings.ServerSettingsService;
+        yield* settings.updateSettings({
+          autoResumeLimitedThreads: true,
+          failoverLimitedThreads: true,
+        });
+        const projectId = ProjectId.make(`${threadId}:project`);
+        const now = yield* DateTime.now;
+        yield* seedProject({
+          projectId,
+          title: "Checkout",
+          workspaceRoot: `${process.cwd()}/src`,
+          defaultModelSelection: null,
+          createdAt: DateTime.formatIso(now),
+        });
+        const taskId = ScheduledTaskId.make(`${threadId}:task`);
+        if (savedFallback) {
+          const sql = yield* SqlClient.SqlClient;
+          const columns = yield* sql<{
+            readonly name: string;
+          }>`PRAGMA table_info(scheduled_tasks)`;
+          if (!columns.some((column) => column.name === "fallback_model_selections_json"))
+            yield* sql`ALTER TABLE scheduled_tasks ADD COLUMN fallback_model_selections_json TEXT`;
+          yield* sql`
+            INSERT INTO scheduled_tasks (
+              task_id, title, prompt, enabled, schedule_json, project_id, workspace_strategy_json,
+              model_selection_json, fallback_model_selections_json, runtime_mode, interaction_mode,
+              created_by, creation_source, created_at, updated_at, last_run_status, run_count
+            ) VALUES (
+              ${taskId}, 'Inbox', 'Check inbox', 0, '{"type":"interval","everyMs":3600000}',
+              ${projectId}, '{"type":"project"}', ${JSON.stringify(modelSelection)},
+              ${JSON.stringify([savedFallback])}, 'full-access', 'default', 'user', 'web',
+              ${DateTime.formatIso(now)}, ${DateTime.formatIso(now)}, 'idle', 1
+            )
+          `;
+        }
+        yield* orchestrator.dispatch({
+          type: "thread.create",
+          commandId: CommandId.make(`${threadId}:create`),
+          threadId,
+          projectId,
+          title: "Limited queue",
+          modelSelection,
+          runtimeMode: "full-access",
+          interactionMode: "default",
+          branch: null,
+          worktreePath: process.cwd(),
+          createdBy: "agent",
+          creationSource: "mcp",
+          ...(delegated
+            ? {
+                linkOrigin: { sessionId: "mcp-session:upstream", label: "Upstream" },
+                delegatedFrom: {
+                  environmentId: EnvironmentId.make("environment:upstream"),
+                  threadId: ThreadId.make("thread:upstream"),
+                  title: "upstream",
+                },
+              }
+            : {}),
+        });
+        for (const [index, type] of (
+          ["start_immediately", "queue_after_active"] as const
+        ).entries())
+          yield* orchestrator.dispatch({
+            type: "message.dispatch",
+            commandId: CommandId.make(`${threadId}:${index}`),
+            threadId,
+            messageId: MessageId.make(`${threadId}:${index}`),
+            ...(savedFallback && type === "queue_after_active" ? { scheduledTaskId: taskId } : {}),
+            text: `Prompt ${index}`,
+            attachments: [],
+            modelSelection,
+            dispatchMode: { type },
+            createdBy: "agent",
+            creationSource: "mcp",
+          });
+        const [active, queued] = (yield* orchestrator.getThreadProjection(threadId)).runs;
+        yield* eventSink.write({
+          events: [
+            {
+              id: EventId.make(`${threadId}:end`),
+              type: "run.updated",
+              threadId,
+              runId: active!.id,
+              occurredAt: now,
+              payload: { ...active!, status: "completed", completedAt: now },
+            },
+          ],
+        });
+        yield* orchestrator.resumeQueuedRuns;
+
+        const run = (yield* orchestrator.getThreadProjection(threadId)).runs.find(
+          ({ id }) => id === queued!.id,
+        );
+        assert.deepEqual(
+          { model: run?.modelSelection.model, waits: run?.queueWaitingForQuota === true },
+          startsOn
+            ? { model: startsOn, waits: false }
+            : { model: modelSelection.model, waits: true },
+        );
+      }),
+    );
+  });
+}
+
 it.layer(layerTest)("OrchestrationV2LayerLive", (it) => {
   const seedFailingRollbackThread = (name: string) =>
     Effect.gen(function* () {

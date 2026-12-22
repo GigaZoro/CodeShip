@@ -1175,12 +1175,46 @@ export type LaunchFailover =
   | { readonly reason: "signedOut" }
   | { readonly reason: "mcpSignIn"; readonly mcpServers: ReadonlyArray<string> };
 
+/** What decides how far a usage limit may move one turn. */
+export type LimitedTurn =
+  | {
+      readonly auto: true;
+      /** Its provider must enforce the review's tool limits. */
+      readonly restrictedReview: boolean;
+    }
+  | {
+      readonly auto: false;
+      /** Another agent drives the chat (`isDelegatedAppThread`), restricted reviews included. */
+      readonly delegated: boolean;
+      /** The saved fallbacks of the scheduled run this turn belongs to, if it has any. */
+      readonly scheduled: ProjectionStore.ScheduledRunFallbacks | undefined;
+    };
+
+export type LimitReach =
+  | { readonly kind: "own_provider" }
+  | { readonly kind: "any_provider" }
+  | { readonly kind: "saved_fallbacks"; readonly selections: ReadonlyArray<ModelSelection> };
+
+/**
+ * Where a turn stopped by a usage limit may run besides its own provider. Recovery, queued and
+ * direct messages and the limit notice all ask here: a path that decided for itself would move a
+ * chat the others keep, or hide the notice of one that stays.
+ */
+export function limitReach(turn: LimitedTurn): LimitReach {
+  if (turn.auto) return { kind: turn.restrictedReview ? "own_provider" : "any_provider" };
+  if (turn.scheduled !== undefined)
+    return turn.scheduled.workDone
+      ? { kind: "own_provider" }
+      : { kind: "saved_fallbacks", selections: turn.scheduled.selections };
+  return { kind: turn.delegated ? "own_provider" : "any_provider" };
+}
+
 interface LaunchInput {
   /** Moves an existing chat's selection only for exhaustion, preserving its other launch choices. */
   readonly recheck?: {
     readonly threadLimited: boolean;
     readonly runtimeMode: RuntimeMode | undefined;
-    readonly sameDriverOnly: boolean;
+    readonly reach: LimitReach;
     /** The run whose Auto request this is; a chat that names its provider has none. */
     readonly autoRunId?: RunId;
   };
@@ -1540,8 +1574,22 @@ function recheckLaunch(
   if (!recheck.threadLimited && end === null) return { selection, failover: null };
   const blocked = { selection, failover: null, queueBlocked: true } as const;
   if (end !== null && end <= input.nowMs + MIN_FAILOVER_WAIT_MS) return blocked;
-  const target = autoLimitFailoverTarget({ ...input, runtimeMode: recheck.runtimeMode });
-  if (!target || target.instanceId === current.instanceId) return blocked;
+  const { reach, runtimeMode } = recheck;
+  const target =
+    reach.kind === "saved_fallbacks"
+      ? scheduledRunTarget(
+          { ...input, runtimeMode, fallbackModelSelections: reach.selections },
+          current.driver,
+          "recovery",
+        )
+      : autoLimitFailoverTarget({
+          ...input,
+          runtimeMode,
+          ownProviderOnly: reach.kind === "own_provider",
+        });
+  // A saved fallback can be another model of this account, but not while a refusal the account's
+  // record does not show yet holds the thread.
+  if (!target || (end === null && target.instanceId === current.instanceId)) return blocked;
   const destination = input.providers.find((provider) => provider.instanceId === target.instanceId);
   return {
     selection: pinnedModelSelection(target),
@@ -1624,6 +1672,7 @@ export function autoLimitFailoverTarget(
     McpSignIns &
     LaunchInput & {
       readonly runtimeMode?: RuntimeMode | undefined;
+      readonly ownProviderOnly: boolean;
     },
   observe?: ObserveAccount,
 ): ModelSelection | undefined {
@@ -1684,7 +1733,7 @@ export function autoLimitFailoverTarget(
     plan = { selection, tierDistance: profile.tierDistance };
     break;
   }
-  const cross = input.recheck?.sameDriverOnly
+  const cross = input.ownProviderOnly
     ? undefined
     : crossProviderRoutes(
         { ...input, selection: pinnedModelSelection(input.selection) },
@@ -2203,8 +2252,7 @@ export interface ThreadLimitStand {
 /**
  * Whether a thread has no account left on its provider and stays there until the user moves it,
  * and which accounts of other providers could take it. Null when its provider has room, when its
- * next turn moves on its own, or when usage is not what prevents the turn. A delegated thread
- * stays on the provider its task named.
+ * next turn moves on its own, or when usage is not what prevents the turn.
  */
 export function threadLimitStand(
   input: AccountRoutingContext &
@@ -2213,7 +2261,7 @@ export function threadLimitStand(
       readonly projectId: ProjectId;
       readonly runtimeMode: RuntimeMode;
       readonly autoRouted?: boolean | undefined;
-      readonly delegated?: boolean | undefined;
+      readonly reach: LimitReach;
     },
 ): ThreadLimitStand | null {
   if (input.selection.quotaAwareAuto === true || input.autoRouted === true) return null;
@@ -2221,13 +2269,10 @@ export function threadLimitStand(
   if (wait === null) return null;
   const until = limitEndIso(wait.end);
   if (until === null) return null;
-  const { runtimeMode } = input;
+  const { runtimeMode, reach } = input;
   if (
-    input.delegated !== true &&
-    failoverLimitedLaunch({
-      ...input,
-      recheck: { threadLimited: false, runtimeMode, sameDriverOnly: false },
-    }).failover !== null
+    failoverLimitedLaunch({ ...input, recheck: { threadLimited: false, runtimeMode, reach } })
+      .failover !== null
   )
     return null;
   const seenAlternatives = new Set<ProviderInstanceId>();
@@ -2280,19 +2325,25 @@ interface ScheduledUsageRequest {
   readonly cachedOnly?: boolean;
 }
 
-function scheduledContinuationTarget(
-  input: AccountRoutingContext & McpSignIns & LaunchInput & ScheduledContinuation,
+/** Where a limited scheduled run goes: another account of its provider, else its saved fallbacks. */
+function scheduledRunTarget(
+  input: AccountRoutingContext &
+    McpSignIns &
+    Pick<LaunchInput, "projectId" | "selection"> & {
+      readonly runtimeMode?: RuntimeMode | undefined;
+      readonly fallbackModelSelections?: ReadonlyArray<ModelSelection>;
+    },
+  driver: ProviderDriverKind,
+  siblingFunding?: "recovery",
 ): ModelSelection | undefined {
-  if (!input.settings.failoverLimitedThreads) return undefined;
   const { instanceId, model } = input.selection;
-  const source = input.providers.find((entry) => entry.instanceId === instanceId);
-  if (source === undefined || accountLimitEnd(source, input, model) === null) return undefined;
   const sibling = accountsWithRoom({
     ...input,
     background: true,
-    driver: source.driver,
+    driver,
     model,
     preferEarliestReset: true,
+    ...(siblingFunding && { funding: siblingFunding }),
   }).find(
     (account) =>
       account.instanceId !== instanceId &&
@@ -2305,6 +2356,17 @@ function scheduledContinuationTarget(
     { ...input, fallbackModelSelections: input.fallbackModelSelections ?? [] },
     sibling,
   );
+}
+
+function scheduledContinuationTarget(
+  input: AccountRoutingContext & McpSignIns & LaunchInput & ScheduledContinuation,
+): ModelSelection | undefined {
+  if (!input.settings.failoverLimitedThreads) return undefined;
+  const { instanceId, model } = input.selection;
+  const source = input.providers.find((entry) => entry.instanceId === instanceId);
+  return source === undefined || accountLimitEnd(source, input, model) === null
+    ? undefined
+    : scheduledRunTarget(input, source.driver);
 }
 
 function continuationWait(input: AccountRoutingContext & LaunchInput & ScheduledContinuation) {
@@ -3641,10 +3703,20 @@ export const layer = Layer.effect(
           const providers = yield* providerRegistry.getProviders;
           const settings = yield* serverSettings.getSettings;
           const nowMs = DateTime.toEpochMillis(now);
+          const limitedRunId =
+            shell.activeRunId ??
+            (shell.lastErrorClass === "usage_limit" ? shell.latestRunId : null);
           return threadLimitStand({
             selection: shell.modelSelection,
             ...(shell.autoRouteOwnerRunId === undefined ? {} : { autoRouted: true }),
-            delegated: isDelegatedAppThread(shell),
+            reach: limitReach({
+              auto: false,
+              delegated: isDelegatedAppThread(shell),
+              scheduled:
+                limitedRunId === null
+                  ? undefined
+                  : yield* projections.getScheduledRunFallbacks(threadId, limitedRunId),
+            }),
             projectId: shell.projectId,
             runtimeMode: shell.runtimeMode,
             settings,

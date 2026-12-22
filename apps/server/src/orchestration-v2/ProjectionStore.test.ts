@@ -18133,7 +18133,11 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
         assert.isUndefined(candidate?.observationOnly);
         assert.isNull(candidate?.usageLimitResetAt);
         assert.isFalse(candidate?.latestRunWorkDone);
-        assert.deepEqual(candidate?.scheduledTaskFallbackModelSelections, fallbacks);
+        assert.deepEqual(candidate?.scheduledFallbacks, { selections: fallbacks, workDone: false });
+        assert.deepEqual(yield* store.getScheduledRunFallbacks(threadId, run1Id), {
+          selections: fallbacks,
+          workDone: false,
+        });
 
         // A chained zero-work failover run still inherits the scheduled task's fallbackModelSelections.
         const later = DateTime.add(now, { seconds: 10 });
@@ -18207,9 +18211,9 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
         assert.isDefined(chained);
         assert.isUndefined(chained?.observationOnly);
         assert.isFalse(chained?.latestRunWorkDone);
-        assert.deepEqual(chained?.scheduledTaskFallbackModelSelections, fallbacks);
+        assert.deepEqual(chained?.scheduledFallbacks, { selections: fallbacks, workDone: false });
 
-        // Once an earlier run in the chain did real work, scheduledTaskFallbackModelSelections is omitted.
+        // Real work in an earlier run of the chain counts for its continuation too.
         yield* store.apply({
           id: EventId.make("event:null-reset:work1"),
           type: "turn-item.updated",
@@ -18244,7 +18248,10 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
           snooze: false,
           waiting: true,
         })).find((row) => row.id === threadId);
-        assert.isUndefined(afterPriorWork?.scheduledTaskFallbackModelSelections);
+        const worked = { selections: fallbacks, workDone: true };
+        assert.deepEqual(afterPriorWork?.scheduledFallbacks, worked);
+        assert.deepEqual(yield* store.getScheduledRunFallbacks(threadId, run1Id), worked);
+        assert.deepEqual(yield* store.getScheduledRunFallbacks(threadId, run2Id), worked);
       }),
   );
 

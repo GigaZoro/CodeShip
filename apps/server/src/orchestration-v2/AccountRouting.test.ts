@@ -31,6 +31,7 @@ import type { AutoRoutingConstraints, ModelSelection } from "@t3tools/contracts/
 import {
   AUTH_REFRESH_FAILED_FAILURE_CODE,
   type OrchestrationV2Run,
+  type OrchestrationV2ThreadShell,
 } from "@t3tools/contracts/orchestrationV2";
 import { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import type { ProviderMcpServer } from "@t3tools/contracts/providerMcp";
@@ -52,6 +53,8 @@ import {
   autoLimitFailoverTarget,
   automaticAccountEligibility,
   failoverLimitedLaunch,
+  limitReach,
+  type LimitReach,
   nextAutoFailoverRoomAt,
   routeAccount,
   startedAutoRoute,
@@ -324,6 +327,7 @@ describe("pay-per-use account priority", () => {
     assert.deepEqual(
       threadLimitStand({
         ...input([exhaustedCodex, paid]),
+        reach: { kind: "any_provider" },
         runtimeMode: "full-access",
         settings: {
           ...ctx.settings,
@@ -3090,6 +3094,32 @@ describe("cross-provider launch routing", () => {
   });
 });
 
+describe("limitReach", () => {
+  const selections = [{ instanceId: second, model: "claude-opus-5-5" }];
+  it.each([
+    ["an Auto chat", { auto: true, restrictedReview: false }, "any_provider"],
+    ["an Auto chat's restricted review", { auto: true, restrictedReview: true }, "own_provider"],
+    [
+      "a person's named chat",
+      { auto: false, delegated: false, scheduled: undefined },
+      "any_provider",
+    ],
+    ["a delegated chat", { auto: false, delegated: true, scheduled: undefined }, "own_provider"],
+    [
+      "a scheduled run that did no work",
+      { auto: false, delegated: false, scheduled: { selections, workDone: false } },
+      "saved_fallbacks",
+    ],
+    [
+      "a scheduled run that did work",
+      { auto: false, delegated: false, scheduled: { selections, workDone: true } },
+      "own_provider",
+    ],
+  ] as const)("sets how far %s may move", (_, turn, kind) => {
+    assert.equal(limitReach(turn).kind, kind);
+  });
+});
+
 describe("a thread whose provider has no account with room", () => {
   const codex = ProviderDriverKind.make("codex");
   const codexMain = ProviderInstanceId.make("codex_main");
@@ -3113,6 +3143,7 @@ describe("a thread whose provider has no account with room", () => {
     nowMs,
     mcpSignInsNeeded: new Map(),
     runtimeMode: "full-access" as const,
+    reach: { kind: "any_provider" } as LimitReach,
     providers: [
       codexAccount(codexMain),
       codexAccount(codexSpare),
@@ -3174,13 +3205,76 @@ describe("a thread whose provider has no account with room", () => {
       overrides: Parameters<typeof input>[1] = {},
     ) => threadLimitStand(input(limited, overrides));
 
+    const limitedRun = RunId.make("run:limited");
+    /** The stand of a stored chat whose scheduled run may only move to an account that is out too. */
+    const storedStand = Effect.fn(function* (
+      run: Pick<OrchestrationV2ThreadShell, "activeRunId" | "latestRunId" | "lastErrorClass">,
+      overrides: Parameters<typeof input>[1] = {},
+    ) {
+      yield* TestClock.setTime(nowMs);
+      const asked: Array<RunId> = [];
+      const { providers, recordedLimits, runtimeMode, selection, settings } = input(
+        codexOut,
+        overrides,
+      );
+      const shell = {
+        ...run,
+        projectId,
+        runtimeMode,
+        modelSelection: selection,
+        lineage: { parentThreadId: null, relationshipToParent: null },
+      };
+      const shown = yield* AccountRouting.AccountRouting.pipe(
+        Effect.flatMap((routing) => routing.threadLimitStand(ThreadId.make("thread:stored"))),
+        Effect.provide(
+          AccountRouting.layer.pipe(
+            Layer.provide(
+              Layer.mergeAll(
+                ServerSettings.layerTest({
+                  providerInstances: settings.providerInstances,
+                  failoverLimitedThreads: true,
+                }).pipe(Layer.orDie),
+                Layer.mock(ProviderRegistry.ProviderRegistry)({
+                  getProviders: Effect.succeed(providers),
+                }),
+                Layer.mock(ProjectionStore.ProjectionStoreV2)({
+                  getThreadShell: () => Effect.succeed(shell as OrchestrationV2ThreadShell),
+                  getUsageLimitedProviderInstances: () => Effect.succeed(recordedLimits),
+                  getScheduledRunFallbacks: (_, runId) =>
+                    Effect.sync(() => {
+                      asked.push(runId);
+                      return {
+                        selections: [{ instanceId: codexSpare, model: codexModel }],
+                        workDone: false,
+                      };
+                    }),
+                }),
+                Layer.mock(ProviderMcp.ProviderMcp)({ listLoaded: () => Effect.succeedNone }),
+              ),
+            ),
+          ),
+        ),
+      );
+      return { asked, shown };
+    });
+
     it("shows no limit when another provider's plan usage takes the chat's next turn", () => {
       assert.isNull(stand(codexOut, { funding: "included" }));
     });
 
     it.each([
       ["account switching is off", { switching: false }, {}],
-      ["the chat was delegated", {}, { delegated: true }],
+      ["the chat keeps its provider", {}, { reach: { kind: "own_provider" } }],
+      [
+        "the scheduled run's saved fallbacks have no room",
+        {},
+        {
+          reach: {
+            kind: "saved_fallbacks",
+            selections: [{ instanceId: codexSpare, model: codexModel }],
+          },
+        },
+      ],
       [
         "the chat's own account resets within minutes",
         {},
@@ -3213,6 +3307,37 @@ describe("a thread whose provider has no account with room", () => {
         });
         assert.isTrue(shown?.alternatives.some(({ instanceId }) => instanceId === primary));
       },
+    );
+
+    it("shows no limit when a saved fallback takes the scheduled run", () => {
+      const selections = [{ instanceId: second, model: "claude-opus-5-5" }];
+      assert.isNull(
+        threadLimitStand({ ...input(codexOut), reach: { kind: "saved_fallbacks", selections } }),
+      );
+    });
+
+    it.effect.each([
+      ["stopped", { activeRunId: null, latestRunId: limitedRun, lastErrorClass: "usage_limit" }],
+      ["held", { activeRunId: limitedRun, latestRunId: limitedRun, lastErrorClass: null }],
+    ] as const)("reads the saved fallbacks of a %s scheduled run", ([, shell]) =>
+      Effect.gen(function* () {
+        const { asked, shown } = yield* storedStand(shell, { funding: "included" });
+        assert.deepEqual(asked, [limitedRun]);
+        assert.isTrue(shown?.alternatives.some(({ instanceId }) => instanceId === primary));
+      }),
+    );
+
+    it.effect("reads no saved fallbacks once the scheduled run ended without a limit", () =>
+      Effect.gen(function* () {
+        const { asked, shown } = yield* storedStand({
+          activeRunId: null,
+          latestRunId: limitedRun,
+          lastErrorClass: null,
+        });
+        assert.deepEqual(asked, []);
+        // The notice answers null when it fails, so only a shown one proves it was worked out.
+        assert.isNotNull(shown);
+      }),
     );
 
     it("offers the other provider's account with room to a pinned chat", () => {
@@ -6953,7 +7078,7 @@ describe("startedAutoRoute and autoLimitFailoverTarget", () => {
         background: true,
         selection: { instanceId: current, model, quotaAwareAuto: true },
       };
-      const retry = autoLimitFailoverTarget(context);
+      const retry = autoLimitFailoverTarget({ ...context, ownProviderOnly: false });
       assert.equal(retry?.instanceId, allowed ? target : undefined);
       assert.equal(
         automaticAccountEligibility(candidate, context).kind,
@@ -7016,7 +7141,7 @@ describe("startedAutoRoute and autoLimitFailoverTarget", () => {
       selection: { instanceId: primary, model: opus.model, quotaAwareAuto: true },
     };
     assert.deepEqual(startedAutoRoute(context), { kind: "reroute" });
-    assert.equal(autoLimitFailoverTarget(context), undefined);
+    assert.equal(autoLimitFailoverTarget({ ...context, ownProviderOnly: false }), undefined);
   });
 
   it("skips pay-per-use accounts and respects runtimeMode during cross-provider Auto limit failover", () => {
@@ -7063,6 +7188,7 @@ describe("startedAutoRoute and autoLimitFailoverTarget", () => {
       mcpSignInsNeeded: new Map(),
       nowMs,
       projectId,
+      ownProviderOnly: false,
       selection: { instanceId: primary, model: "claude-opus-5-5", quotaAwareAuto: true },
     };
 
@@ -7117,7 +7243,10 @@ describe("startedAutoRoute and autoLimitFailoverTarget", () => {
       input: ReturnType<typeof chat>,
       routingConstraints: AutoRoutingConstraints | undefined,
     ) => {
-      const target = autoLimitFailoverTarget({ ...input, routingConstraints }, undefined);
+      const target = autoLimitFailoverTarget(
+        { ...input, routingConstraints, ownProviderOnly: false },
+        undefined,
+      );
       return target && [target.instanceId, target.model];
     };
 
@@ -7376,7 +7505,7 @@ describe("startedAutoRoute and autoLimitFailoverTarget", () => {
           const recheck = {
             threadLimited: false,
             runtimeMode: "full-access",
-            sameDriverOnly: false,
+            reach: { kind: "any_provider" },
           } as const;
           const queued = yield* routing.failoverLaunch({
             ...launch,

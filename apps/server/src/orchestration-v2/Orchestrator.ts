@@ -177,7 +177,7 @@ import * as Schedule from "effect/Schedule";
 import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
 
-import { AccountRouting, MIN_FAILOVER_WAIT_MS } from "./AccountRouting.ts";
+import { AccountRouting, limitReach, MIN_FAILOVER_WAIT_MS } from "./AccountRouting.ts";
 import * as ProjectStore from "./ProjectStore.ts";
 import {
   drainHoldsStart,
@@ -4393,7 +4393,21 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             recheck: {
               threadLimited,
               runtimeMode: projection.thread.runtimeMode,
-              sameDriverOnly: projection.thread.reviewAssignment !== undefined,
+              reach: limitReach(
+                originalAuto
+                  ? {
+                      auto: true,
+                      restrictedReview: projection.thread.reviewAssignment !== undefined,
+                    }
+                  : {
+                      auto: false,
+                      delegated: isDelegatedAppThread(projection.thread),
+                      scheduled: yield* projectionStore.getScheduledRunFallbacks(
+                        threadId,
+                        originalRun.id,
+                      ),
+                    },
+              ),
               ...(originalAuto ? { autoRunId: originalRun.id } : {}),
             },
           });
