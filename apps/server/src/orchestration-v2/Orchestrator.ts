@@ -305,6 +305,7 @@ import {
   applyToProjection,
   autoSettleParentHolds,
   emptyProjection,
+  latestShellRun,
   threadShellFromProjection,
   ProjectionStoreV2,
   ProjectionStoreV2Error,
@@ -2183,7 +2184,7 @@ function stopRequestOf(
 }
 
 /** The last queued run that chooses a selection for messages behind it. */
-function queueTailSelectionOwner(
+export function queueTailSelectionOwner(
   projection: Pick<OrchestrationV2ThreadProjection, "thread" | "runs" | "messages">,
 ): OrchestrationV2Run | undefined {
   return queuedRunsInDeliveryOrder(projection).findLast((run) => {
@@ -11541,12 +11542,13 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     const staleLaunchRoute =
       command.crossProviderFailoverFrom !== undefined && projection.runs.length > 0;
     // A concurrent first message (or concurrent turn during started-Auto re-route) may already have
-    // moved this thread since Auto read its shell.
+    // moved this thread since Auto read its shell, which leaves out held and silent runs.
     const previousRun = projection.runs.at(-1);
+    const routedAfter = command.autoRoutePreviousRunId;
     const boundRun =
       command.autoRoute === undefined ||
-      (command.autoRoutePreviousRunId !== undefined &&
-        previousRun?.id === command.autoRoutePreviousRunId)
+      (routedAfter !== undefined &&
+        (previousRun?.id === routedAfter || latestShellRun(projection)?.id === routedAfter))
         ? undefined
         : previousRun;
     const autoRoute = boundRun === undefined ? command.autoRoute : undefined;

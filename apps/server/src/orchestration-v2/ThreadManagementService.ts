@@ -8,7 +8,12 @@ import {
   ThreadId,
   type TurnItemId,
 } from "@t3tools/contracts/baseSchemas";
-import { modelSelectionsEqual, pinnedModelSelection } from "@t3tools/shared/model";
+import {
+  composerModelPicksEqual,
+  modelSelectionsEqual,
+  pickedModelOptions,
+  pinnedModelSelection,
+} from "@t3tools/shared/model";
 import { latestExecutedRun } from "@t3tools/shared/orchestrationV2ThreadError";
 import {
   isDecidedDelegatedTaskDelivery,
@@ -55,6 +60,7 @@ import {
 } from "@t3tools/contracts/chatAttachment";
 import {
   hasVendorExclusions,
+  type AutoCapabilityTier,
   type AutoRouteConstraints,
   type AutoRoutingConstraints,
   type ModelSelection,
@@ -1352,6 +1358,25 @@ const make = Effect.gen(function* () {
     return binding ? { ...autoRoute, linkedBinding: binding } : autoRoute;
   });
 
+  /** The decisions a new message may raise; none when a message queued before it picked its model. */
+  const turnToRaise = Effect.fn("ThreadManagementService.turnToRaise")(function* (
+    thread: Pick<OrchestrationV2ThreadShell, "id" | "hasQueuedRuns">,
+    ownerRunId: RunId,
+    tier: AutoCapabilityTier,
+  ) {
+    if (thread.hasQueuedRuns !== true) return { ownerRunId, tier };
+    const { runs } = yield* orchestrator.getThreadRecords(thread.id, ["runs"], {
+      runStatuses: ["queued"],
+    });
+    const queue = yield* orchestrator.getThreadRecords(thread.id, ["messages"], {
+      messageRoles: ["user"],
+      messageIds: runs.map((queued) => queued.userMessageId),
+    });
+    const ahead = Orchestrator.queueTailSelectionOwner({ ...queue, runs });
+    if (!ahead) return { ownerRunId, tier };
+    return ahead.autoRoute ? { ownerRunId, queuedRunId: ahead.id, tier } : undefined;
+  });
+
   /** A thread created with its first message starts that turn as a fresh thread's own would. */
   const routeCreatedThread = Effect.fn("ThreadManagementService.routeCreatedThread")(function* (
     routing: AccountRouting.AccountRouting["Service"],
@@ -1370,7 +1395,7 @@ const make = Effect.gen(function* () {
         command.delegatedFrom !== undefined ||
         (command.createdBy === "agent" && command.creationSource !== "provider");
       const routingConstraints =
-        background || binding || selection.options?.length
+        background || binding || pickedModelOptions(selection.options)
           ? message.routingConstraints
           : withTurnTier(
               message.routingConstraints,
@@ -1607,7 +1632,7 @@ const make = Effect.gen(function* () {
           ? personTurnTier(command)
           : undefined;
       const routingConstraints =
-        started || requested.options?.length
+        started || pickedModelOptions(requested.options)
           ? input.routingConstraints
           : withTurnTier(input.routingConstraints, turnTier);
       const destination: AutoQuotaRouting.QuotaDestinationRequest = {
@@ -1677,26 +1702,31 @@ const make = Effect.gen(function* () {
             command.type === "message.dispatch" && !recoveryTarget
               ? yield* recoveryAccountFilter(command)
               : undefined;
-          const rerouteOptions =
+          const sent = input.selection && pinnedModelSelection(input.selection);
+          // Apps send back the selection the chat shows, which is not a pick for this message.
+          const showsChat =
+            sent === undefined ||
+            composerModelPicksEqual(sent, owner) ||
+            composerModelPicksEqual(sent, pinnedModelSelection(thread.modelSelection));
+          const rerouteOptions = pickedModelOptions(
             command.requestedModelSelection !== undefined
               ? command.requestedModelSelection.options
-              : input.selection !== undefined &&
-                  !modelSelectionsEqual(pinnedModelSelection(input.selection), owner)
-                ? input.selection.options
-                : undefined;
+              : showsChat
+                ? undefined
+                : sent.options,
+          );
           // A steer joins the running turn, whose effort is already set. Only a message that starts
-          // its own turn, next after the chat's latest run, can raise the chat.
-          const startsNextTurn =
+          // its own turn can raise the chat.
+          const startsOwnTurn =
             command.type === "message.dispatch" &&
-            thread.hasQueuedRuns !== true &&
             (thread.activeRunId === null || command.dispatchMode.type === "queue_after_active");
           const turn =
             turnTier !== undefined &&
-            startsNextTurn &&
+            startsOwnTurn &&
             thread.autoRouteOwnerRunId !== undefined &&
             input.routingConstraints === undefined &&
-            !rerouteOptions?.length
-              ? { ownerRunId: thread.autoRouteOwnerRunId, tier: turnTier }
+            !rerouteOptions
+              ? yield* turnToRaise(thread, thread.autoRouteOwnerRunId, turnTier)
               : undefined;
           const checked: AccountRouting.StartedAutoRoute =
             !recoveryTarget &&

@@ -7457,7 +7457,12 @@ describe("startedAutoRoute and autoLimitFailoverTarget", () => {
         const input = chat([claudeAccount], opus.model);
         const threadId = ThreadId.make("thread:raised");
         const ownerRunId = RunId.make("run:owner");
+        const queuedRunId = RunId.make("run:waiting");
         const light = { turnTier: "standard" } as const;
+        const decisions = new Map<RunId, unknown>([
+          [ownerRunId, { routingConstraints: light }],
+          [queuedRunId, { routingConstraints: { turnTier: "frontier" } }],
+        ]);
         const layer = AccountRouting.layer.pipe(
           Layer.provide(
             Layer.mergeAll(
@@ -7473,10 +7478,8 @@ describe("startedAutoRoute and autoLimitFailoverTarget", () => {
                 getAutoRoutingConstraints: () => Effect.succeed(light),
                 getRun: (thread, run) =>
                   Effect.succeed(
-                    thread === threadId && run === ownerRunId
-                      ? ({
-                          autoRoute: { routingConstraints: light },
-                        } as unknown as OrchestrationV2Run)
+                    thread === threadId && decisions.has(run)
+                      ? ({ autoRoute: decisions.get(run) } as unknown as OrchestrationV2Run)
                       : undefined,
                   ),
               }),
@@ -7489,12 +7492,12 @@ describe("startedAutoRoute and autoLimitFailoverTarget", () => {
         );
         yield* Effect.gen(function* () {
           const routing = yield* AccountRouting.AccountRouting;
-          const raised = (tier: "standard" | "deep" | "frontier") =>
+          const raised = (tier: "standard" | "deep" | "frontier", behind?: RunId) =>
             routing.routeStartedAuto!({
               selection: { instanceId: primary, model: opus.model },
               projectId,
               requesterThreadId: threadId,
-              turn: { ownerRunId, tier },
+              turn: { ownerRunId, tier, ...(behind && { queuedRunId: behind }) },
             }).pipe(
               Effect.map((route) =>
                 route.kind === "unavailable" ? route.kind : route.raisedConstraints,
@@ -7503,6 +7506,7 @@ describe("startedAutoRoute and autoLimitFailoverTarget", () => {
           assert.isUndefined(yield* raised("standard"));
           assert.deepEqual(yield* raised("deep"), { turnTier: "deep" });
           assert.deepEqual(yield* raised("frontier"), { turnTier: "frontier" });
+          assert.deepEqual(yield* raised("deep", queuedRunId), { turnTier: "frontier" });
         }).pipe(Effect.provide(layer));
       }),
     );
