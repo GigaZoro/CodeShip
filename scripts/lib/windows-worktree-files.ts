@@ -425,6 +425,8 @@ const parseInspectionRefusal = (result: string): WindowsWorktreeRefusal => {
 export class WindowsWorktreeInspectionError extends Error {
   readonly check: string;
   readonly detail: string;
+  /** The same text under the name `checkError` uses: `detail` is already safe to show. */
+  readonly safeReason: string;
   readonly entryPath?: string;
   readonly refusedAttributes?: number;
 
@@ -442,6 +444,7 @@ export class WindowsWorktreeInspectionError extends Error {
     super(`Windows worktree inspection failed (${detail})`);
     this.check = check;
     this.detail = detail;
+    this.safeReason = detail;
     if (entryPath !== undefined) this.entryPath = entryPath;
     if (refusedAttributes !== undefined) this.refusedAttributes = refusedAttributes;
   }
