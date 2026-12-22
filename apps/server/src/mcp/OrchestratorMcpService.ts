@@ -4846,6 +4846,7 @@ const make = Effect.gen(function* () {
               RepoSlotReservations.isLive(place, nowMs),
             );
             if (waiting.length === 0) return {};
+            const seenWakeSlots = new Set<string>();
             const published = yield* Effect.forEach(waiting, (place) =>
               MachinePlacement.readRequesterWakeDelta({
                 requesterThreadId: place.requesterThreadId,
@@ -4856,7 +4857,19 @@ const make = Effect.gen(function* () {
                 projects,
                 readRepositoryIdentity,
               }).pipe(
-                Effect.map((wake) => RepoSlotReservations.toWire(place, place.slots + wake.slots)),
+                Effect.map((wake) => {
+                  const alreadyCounted = place.repositoryKeys.some((key) =>
+                    seenWakeSlots.has(`${place.requesterThreadId}\0${key}`),
+                  );
+                  let extraSlots = 0;
+                  if (wake.slots > 0 && !alreadyCounted) {
+                    extraSlots = wake.slots;
+                    for (const key of place.repositoryKeys) {
+                      seenWakeSlots.add(`${place.requesterThreadId}\0${key}`);
+                    }
+                  }
+                  return RepoSlotReservations.toWire(place, place.slots + extraSlots);
+                }),
               ),
             );
             return { slotReservations: published };
