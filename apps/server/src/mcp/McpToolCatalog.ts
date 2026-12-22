@@ -32,9 +32,9 @@ const encodeToolNames = Schema.encodeEffect(ToolNamesJson);
 const decodeToolNames = Schema.decodeUnknownEffect(ToolNamesJson);
 const UNPINNED_REVISIONS_TO_KEEP = 4;
 // A busy writer would otherwise queue one pin per new thread without limit.
-const MAX_PENDING_PINS = 64;
+export const MAX_PENDING_PINS = 64;
 // Long enough for a client's retries and a reconnect to join the pin a deadline cut off.
-const PIN_TIMEOUT = Duration.minutes(2);
+export const PIN_TIMEOUT = Duration.minutes(2);
 
 type ThreadScope = McpInvocationContext.McpThreadInvocationScope;
 
@@ -183,23 +183,25 @@ const make = Effect.gen(function* () {
         };
         pending.set(key, entry);
         // Forked into the service's scope, so the pin lands after the request that started it gives up.
-        yield* write(scope, tools, entry).pipe(
+        const writer = yield* write(scope, tools, entry).pipe(
           Effect.timeout(PIN_TIMEOUT),
-          Effect.onExit((exit) =>
-            Effect.suspend(() => {
-              if (pending.get(key) === entry) pending.delete(key);
-              if (Exit.isSuccess(exit)) return Deferred.succeed(entry.done, exit.value);
-              const cause = Cause.squash(exit.cause);
-              return Deferred.fail(
-                entry.done,
-                isCatalogPinFailed(cause)
-                  ? cause
-                  : new CatalogPinFailed({ reason: "storage", cause }),
-              );
-            }),
-          ),
           Effect.forkIn(layerScope, { startImmediately: true }),
         );
+        // Settled by an observer, not inside the fork: a fork into a closed scope never runs.
+        writer.addObserver((exit) => {
+          if (pending.get(key) === entry) pending.delete(key);
+          if (Exit.isSuccess(exit)) {
+            Deferred.doneUnsafe(entry.done, Exit.succeed(exit.value));
+            return;
+          }
+          const cause = Cause.squash(exit.cause);
+          Deferred.doneUnsafe(
+            entry.done,
+            Exit.fail(
+              isCatalogPinFailed(cause) ? cause : new CatalogPinFailed({ reason: "storage", cause }),
+            ),
+          );
+        });
         return entry.done;
       }),
     );

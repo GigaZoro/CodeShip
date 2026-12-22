@@ -2658,11 +2658,12 @@ const discoveryRegistration = () => {
   );
 };
 
-/** Serves `registration` over a fresh tool catalog; `observe` sees each span the server starts and ends. */
+/** Serves `registration` over a fresh tool catalog; `observe` sees each span the server starts and ends, and `beforeResolve` runs as each request authenticates. */
 const serveCatalog = Effect.fnUntraced(function* <RA, RE, RR>(
   registration: Layer.Layer<RA, RE, RR>,
   scopes: ReadonlyMap<string, McpInvocationContext.McpThreadInvocationScope>,
   observe?: (phase: "start" | "end", span: Tracer.Span) => void,
+  beforeResolve: Effect.Effect<void> = Effect.void,
 ) {
   const catalogContext = yield* Layer.build(Layer.fresh(McpToolCatalog.layer));
   const serverLayer = McpHttpServer.layerMcpTransport(
@@ -2673,7 +2674,7 @@ const serveCatalog = Effect.fnUntraced(function* <RA, RE, RR>(
     Layer.provide(McpToolAccessTestkit.liveThreadsLayer),
     Layer.provide(
       Layer.mock(McpSessionRegistry.McpSessionRegistry)({
-        resolve: (token) => Effect.succeed(scopes.get(token)),
+        resolve: (token) => Effect.as(beforeResolve, scopes.get(token)),
       }),
     ),
   );
@@ -2932,6 +2933,16 @@ it.effect(
     ),
 );
 
+const pinnableTools = [
+  new McpSchema.Tool({ name: "delegate_task", inputSchema: { type: "object" } }),
+];
+
+/** Why a pin failed, or "pinned": a pin that should have failed then fails an assertion instead of a join. */
+const pinOutcome = (pin: Effect.Effect<McpToolCatalog.PinnedCatalog, McpToolCatalog.CatalogPinFailed>) =>
+  pin.pipe(
+    Effect.match({ onFailure: (failure) => failure.reason, onSuccess: () => "pinned" as const }),
+  );
+
 const catalogUnavailableReply = {
   error: {
     code: -32603,
@@ -3024,6 +3035,20 @@ it.effect("refuses to pin a tool list with nothing a client could list", () =>
   ).pipe(Effect.provide(Layer.mergeAll(layerReaderDatabase, NodeCrypto.layer, NodeServices.layer))),
 );
 
+it.effect("settles a pin asked of a catalog whose layer has already shut down", () =>
+  Effect.gen(function* () {
+    const catalog = yield* McpToolCatalog.McpToolCatalog.pipe(
+      Effect.provide(McpToolCatalog.layer),
+    );
+
+    const pinned = yield* Effect.exit(catalog.pin(catalogScope("closedCatalogToken"), pinnableTools));
+
+    expect(Exit.isFailure(pinned), "A pin that never starts must still answer its waiters.").toBe(
+      true,
+    );
+  }).pipe(Effect.provide(Layer.mergeAll(layerReaderDatabase, NodeCrypto.layer, NodeServices.layer))),
+);
+
 it.effect(
   "neither keeps nor serves a pin that a compaction reset overtook while it waited for the writer",
   () =>
@@ -3067,6 +3092,99 @@ it.effect(
     ).pipe(
       Effect.provide(Layer.mergeAll(layerReaderDatabase, NodeCrypto.layer, NodeServices.layer)),
     ),
+);
+
+it.effect(
+  "counts the discovery deadline from the request's arrival, not from when the list reaches the catalog",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const scope = catalogScope("slowAuthToken");
+        const spans = yield* observedSpans;
+        const authenticating = yield* Deferred.make<void>();
+        const authMs = 1_000;
+        let slowAuth = false;
+        const server = yield* serveCatalog(
+          discoveryRegistration(),
+          new Map([["slowAuthToken", scope]]),
+          spans.observe,
+          Effect.suspend(() =>
+            slowAuth
+              ? Deferred.succeed(authenticating, undefined).pipe(
+                  Effect.andThen(Effect.sleep(authMs)),
+                )
+              : Effect.void,
+          ),
+        );
+        const client = yield* catalogSession(server.client, "slowAuthToken", false);
+        slowAuth = true;
+        const release = yield* holdWriter;
+
+        const listing = yield* client.response.pipe(Effect.forkScoped);
+        yield* Deferred.await(authenticating);
+        yield* TestClock.adjust(authMs);
+        yield* spans.next("start sql.transaction");
+        yield* TestClock.adjust(McpProviderSession.MCP_TOOL_DISCOVERY_DEADLINE_MS - authMs);
+        yield* release;
+
+        expect(
+          yield* Fiber.join(listing),
+          "The second spent authenticating the request must count against the deadline.",
+        ).toMatchObject(catalogUnavailableReply);
+      }),
+    ).pipe(
+      Effect.provide(Layer.mergeAll(layerReaderDatabase, NodeCrypto.layer, NodeServices.layer)),
+    ),
+);
+
+it.effect("refuses a new pin past the pending limit while a repeat still joins its pin", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const server = yield* serveCatalog(discoveryRegistration(), new Map());
+      const pinFor = (index: number) =>
+        server.catalog.pin(catalogScope(`pendingPinToken${index}`), pinnableTools);
+      const release = yield* holdWriter;
+      for (let index = 0; index < McpToolCatalog.MAX_PENDING_PINS; index++) {
+        yield* pinFor(index).pipe(Effect.forkScoped({ startImmediately: true }));
+      }
+
+      const refused = yield* pinOutcome(pinFor(McpToolCatalog.MAX_PENDING_PINS)).pipe(
+        Effect.forkScoped({ startImmediately: true }),
+      );
+      const repeat = yield* pinFor(0).pipe(Effect.forkScoped({ startImmediately: true }));
+      yield* release;
+
+      expect(yield* Fiber.join(refused)).toBe("too-many-pending");
+      expect(
+        (yield* Fiber.join(repeat)).tools.map((tool) => tool.name),
+        "A thread whose pin is already queued joins it instead of counting against the limit.",
+      ).toEqual(["delegate_task"]);
+    }),
+  ).pipe(Effect.provide(Layer.mergeAll(layerReaderDatabase, NodeCrypto.layer, NodeServices.layer))),
+);
+
+it.effect("fails a pin still waiting for the writer at its timeout, and pins afresh after it", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const spans = yield* observedSpans;
+      const server = yield* serveCatalog(discoveryRegistration(), new Map(), spans.observe);
+      const scope = catalogScope("slowPinToken");
+      const release = yield* holdWriter;
+      const waiting = yield* pinOutcome(server.trace(server.catalog.pin(scope, pinnableTools))).pipe(
+        Effect.forkScoped,
+      );
+      yield* spans.next("start sql.transaction");
+
+      yield* TestClock.adjust(McpToolCatalog.PIN_TIMEOUT);
+      yield* release;
+
+      expect(yield* Fiber.join(waiting)).toBe("storage");
+      expect(
+        yield* pinOutcome(server.catalog.pin(scope, pinnableTools)),
+        "A pin that timed out must not hand its failure to the thread's next pin.",
+      ).toBe("pinned");
+    }),
+  ).pipe(Effect.provide(Layer.mergeAll(layerReaderDatabase, NodeCrypto.layer, NodeServices.layer))),
 );
 
 it.effect("answers tools/list within the discovery deadline when the forge lookup stalls", () =>

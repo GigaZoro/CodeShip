@@ -627,8 +627,9 @@ it.layer(Layer.mergeAll(layerTest, NodeCrypto.layer))("MCP catalog lifecycle", (
       const now = yield* DateTime.now;
       const eventSink = yield* EventSink.EventSinkV2;
       const idAllocator = yield* IdAllocator.IdAllocatorV2;
+      // Built in the test's scope: a pin runs in the catalog layer's scope, so it must stay open.
       const catalog = yield* McpToolCatalog.McpToolCatalog.pipe(
-        Effect.provide(McpToolCatalog.layer),
+        Effect.provide(yield* Layer.build(McpToolCatalog.layer)),
       );
       const ingestor = yield* ProviderEventIngestor.ProviderEventIngestorV2.pipe(
         Effect.provide(Layer.fresh(ProviderEventIngestor.layer)),
@@ -717,8 +718,9 @@ it.layer(Layer.mergeAll(layerTest, NodeCrypto.layer))("MCP catalog lifecycle", (
       const deleted = yield* threadCreatedEvent(now, "deleted-thread-catalog");
       const live = yield* threadCreatedEvent(now, "live-thread-catalog");
       yield* eventSink.write({ events: [deleted, live] });
+      // Built in the test's scope: a pin runs in the catalog layer's scope, so it must stay open.
       const catalog = yield* McpToolCatalog.McpToolCatalog.pipe(
-        Effect.provide(McpToolCatalog.layer),
+        Effect.provide(yield* Layer.build(McpToolCatalog.layer)),
       );
       yield* catalog.pin(catalogScope(deleted.threadId), [
         new McpSchema.Tool({ name: "deleted_tool", inputSchema: { type: "object" } }),
