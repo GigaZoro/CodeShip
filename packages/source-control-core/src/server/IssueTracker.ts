@@ -43,6 +43,7 @@ export class IssueTrackerError extends Schema.TaggedError<IssueTrackerError>()(
       "unauthenticated",
       "rate-limited",
       "not-found",
+      "timed-out",
       "failed",
     ]),
     detail: Schema.String,

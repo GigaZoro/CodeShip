@@ -1,6 +1,7 @@
 import type { ProjectId, ThreadId } from "@t3tools/contracts/baseSchemas";
 import { type IssueDetail, type IssueRef, threadIssueKeysEqual } from "@t3tools/contracts/issue";
 import type { OrchestrationV2ThreadShell } from "@t3tools/contracts/orchestrationV2";
+import * as SourceControlRateLimit from "@t3tools/source-control-core/server/SourceControlRateLimit";
 import * as Cause from "effect/Cause";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
@@ -30,6 +31,9 @@ interface ResolvedTarget extends IssueRef {
   /** Present when resolving the URL already read the issue. */
   readonly issue?: IssueDetail;
 }
+
+/** An agent waits on the answer, so the read does not yield to background quota limits. */
+const asInteractive = Effect.provideService(SourceControlRateLimit.Interactive, true);
 
 /** What the tools report from a thread shell; exported so the shape is testable without a layer. */
 function listThreadIssues(
@@ -188,7 +192,7 @@ const make = Effect.gen(function* () {
             message: error.message,
           })),
         };
-      }),
+      }).pipe(asInteractive),
     ),
     read_issue: McpToolAccess.reads((input) =>
       Effect.gen(function* () {
@@ -224,7 +228,7 @@ const make = Effect.gen(function* () {
             closesIssue: pullRequest.closesIssue,
           })),
         };
-      }),
+      }).pipe(asInteractive),
     ),
     create_issue: McpToolAccess.writesWithCapability((input) =>
       Effect.gen(function* () {
@@ -264,12 +268,31 @@ const make = Effect.gen(function* () {
     link_issue: writesThread((input) =>
       Effect.gen(function* () {
         const thread = yield* requireThread(input.threadId);
-        const target: ResolvedTarget = yield* resolveTarget({
-          ...input,
-          projectId: input.projectId ?? thread.projectId,
-        });
-        // Reading the issue proves it exists and names it for the thread's row.
-        const issue = target.issue ?? (yield* issues.linkMetadata(refOf(target)));
+        // The write stays outside the deadline, so a timeout always means nothing was linked.
+        const found = yield* IssueService.withLinkDeadline(
+          Effect.gen(function* () {
+            const target: ResolvedTarget = yield* resolveTarget({
+              ...input,
+              projectId: input.projectId ?? thread.projectId,
+            });
+            const existing = (thread.issues ?? []).find((link) =>
+              threadIssueKeysEqual(link, target),
+            );
+            if (existing !== undefined) return { target, existing };
+            // Reading the issue proves it exists and names it for the thread's row.
+            const issue = target.issue ?? (yield* issues.linkMetadata(refOf(target)));
+            return { target, issue };
+          }),
+        ).pipe(asInteractive);
+        const { target } = found;
+        if (found.existing !== undefined) {
+          return {
+            ...identityOf(target),
+            url: target.url ?? found.existing.url,
+            alreadyLinked: true,
+          };
+        }
+        const { issue } = found;
         const url = target.url ?? issue.url;
         const { alreadyLinked } = yield* threadIssues
           .link({

@@ -3,6 +3,7 @@ import * as HttpServerRespondable from "effect/http/HttpServerRespondable";
 import * as HttpServerResponse from "effect/http/HttpServerResponse";
 
 import {
+  ForwardCompatibleOptional,
   IsoDateTime,
   NonNegativeInt,
   PositiveInt,
@@ -506,7 +507,9 @@ export class IssueOperationError extends Schema.TaggedError<IssueOperationError>
   {
     operation: Schema.String,
     detail: TrimmedNonEmptyString,
-    reason: Schema.optional(Schema.Literals(["not-found", "read-only", "rate-limited"])),
+    reason: ForwardCompatibleOptional(
+      Schema.Literals(["not-found", "read-only", "rate-limited", "timed-out"]),
+    ),
     retryAt: Schema.optional(Schema.Number),
     cause: Schema.optional(Schema.Defect()),
   },

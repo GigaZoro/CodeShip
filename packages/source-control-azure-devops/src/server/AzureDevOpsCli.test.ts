@@ -5,7 +5,11 @@ import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as PlatformError from "effect/PlatformError";
 import { ChildProcessSpawner } from "effect/process";
-import { VcsProcessExitError, VcsProcessSpawnError } from "@t3tools/contracts/vcs";
+import {
+  VcsProcessExitError,
+  VcsProcessSpawnError,
+  VcsProcessTimeoutError,
+} from "@t3tools/contracts/vcs";
 
 import type * as SourceControlHost from "@t3tools/source-control-core/server/SourceControlHost";
 import * as TestSourceControlHost from "@t3tools/source-control-testing/TestSourceControlHost";
@@ -400,6 +404,27 @@ describe("AzureDevOpsCli.layer", () => {
 
       assert.instanceOf(error, AzureDevOpsCli.AzureDevOpsCliRateLimitError);
       assert.strictEqual(error.cause, cause);
+    }).pipe(Effect.provide(layer)),
+  );
+
+  it.effect("passes on a total deadline and reports a timeout as one that can be retried", () =>
+    Effect.gen(function* () {
+      const cause = new VcsProcessTimeoutError({
+        operation: "AzureDevOpsCli.execute",
+        command: "az",
+        cwd: "/repo",
+        timeoutMs: 15_000,
+      });
+      mockRun.mockReturnValueOnce(Effect.fail(cause));
+
+      const az = yield* AzureDevOpsCli.AzureDevOpsCli;
+      const error = yield* az
+        .execute({ cwd: "/repo", args: ["repos", "list"], totalTimeoutMs: 15_000 })
+        .pipe(Effect.flip);
+
+      expect(mockRun.mock.calls[0]?.[0].totalTimeoutMs).toBe(15_000);
+      assert.instanceOf(error, AzureDevOpsCli.AzureDevOpsCliTimeoutError);
+      assert.strictEqual(error.detail, "Azure DevOps did not answer in time. Try again.");
     }).pipe(Effect.provide(layer)),
   );
 });

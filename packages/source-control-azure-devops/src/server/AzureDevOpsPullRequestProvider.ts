@@ -591,6 +591,7 @@ export const make = Effect.gen(function* () {
                 Effect.catchTags({
                   AzureDevOpsPullRequestNotFoundError: () => Effect.succeed(new Map()),
                   AzureDevOpsCommandFailedError: () => Effect.succeed(new Map()),
+                  AzureDevOpsCliTimeoutError: () => Effect.succeed(new Map()),
                   AzureDevOpsPullRequestReadError: () => Effect.succeed(new Map()),
                 }),
               );
@@ -609,6 +610,7 @@ export const make = Effect.gen(function* () {
                 Effect.catchTags({
                   AzureDevOpsPullRequestNotFoundError: () => Effect.succeed(null),
                   AzureDevOpsCommandFailedError: () => Effect.succeed(null),
+                  AzureDevOpsCliTimeoutError: () => Effect.succeed(null),
                   AzureDevOpsPullRequestReadError: () => Effect.succeed(null),
                 }),
                 Effect.map((texts) => ({ change, texts })),

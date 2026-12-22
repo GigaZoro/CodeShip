@@ -66,6 +66,25 @@ const SCOPE_CONCURRENCY = 4;
 const DETAIL_CACHE_TTL = Duration.seconds(30);
 const DETAIL_CACHE_CAPACITY = 512;
 
+/** Leaves room to answer inside the 30 seconds some MCP clients allow a call. */
+const LINK_LOOKUP_TIMEOUT = Duration.seconds(20);
+
+/** Ends a lookup made for a link with a failure the caller can retry. */
+export const withLinkDeadline = <A, E, R>(lookup: Effect.Effect<A, E, R>) =>
+  lookup.pipe(
+    Effect.timeoutOrElse({
+      duration: LINK_LOOKUP_TIMEOUT,
+      orElse: () =>
+        Effect.fail(
+          new IssueOperationError({
+            operation: "link",
+            reason: "timed-out",
+            detail: "The issue tracker did not answer in time, so nothing was linked. Try again.",
+          }),
+        ),
+    }),
+  );
+
 /** Equal by `key` alone, so the cache can run the read it carries on a miss. */
 class DetailRead implements Equal.Equal {
   readonly key: string;
@@ -170,7 +189,9 @@ function toIssueError(operation: string): (error: IssueTrackerError) => IssueErr
       : new IssueOperationError({
           operation,
           detail: trackerDetail(error),
-          ...(error.reason === "not-found" || error.reason === "rate-limited"
+          ...(error.reason === "not-found" ||
+          error.reason === "rate-limited" ||
+          error.reason === "timed-out"
             ? { reason: error.reason }
             : {}),
           ...(error.retryAt === undefined ? {} : { retryAt: error.retryAt }),
@@ -625,16 +646,27 @@ const make = Effect.gen(function* () {
     requireProject(input).pipe(
       Effect.flatMap((project) => {
         const read = project.api.getIssueLink ?? project.api.getIssue;
-        return read({
-          cwd: project.project.workspaceRoot,
-          host: project.host,
-          scope: project.scope,
-          key: input.key,
-        }).pipe(
+        // Only a finished read: one still queued would hold the link behind it.
+        return Cache.getSuccess(
+          details,
+          new DetailRead(detailCacheKey(project, input.key), Effect.never),
+        ).pipe(
+          Effect.flatMap(
+            Option.match({
+              onSome: Effect.succeed<TrackerIssueLink>,
+              onNone: () =>
+                read({
+                  cwd: project.project.workspaceRoot,
+                  host: project.host,
+                  scope: project.scope,
+                  key: input.key,
+                }).pipe(Effect.mapError(toIssueError("detail"))),
+            }),
+          ),
           Effect.map(({ title, url, displayKey }) => ({ title, url, displayKey })),
-          Effect.mapError(toIssueError("detail")),
         );
       }),
+      withLinkDeadline,
     );
 
   const comments: IssueService["Service"]["comments"] = (input) =>
@@ -958,7 +990,7 @@ const make = Effect.gen(function* () {
   return IssueService.of({
     list,
     detail: traced("detail", detail),
-    linkMetadata: traced("linkMetadata", linkMetadata),
+    linkMetadata: interactive(traced("linkMetadata", linkMetadata)),
     comments: traced("comments", comments),
     templates: traced("templates", templates),
     candidates: interactive(traced("candidates", candidates)),

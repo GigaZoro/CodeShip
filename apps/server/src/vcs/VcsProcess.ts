@@ -1,3 +1,4 @@
+import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
@@ -38,6 +39,7 @@ export interface VcsProcessInput {
   readonly env?: NodeJS.ProcessEnv;
   readonly allowNonZeroExit?: boolean;
   readonly timeoutMs?: number;
+  readonly totalTimeoutMs?: SourceControlProcessInput["totalTimeoutMs"];
   readonly maxOutputBytes?: number;
   readonly outputMode?: ProcessRunner.ProcessRunInput["outputMode"];
   readonly appendTruncationMarker?: boolean;
@@ -67,6 +69,7 @@ const DEFAULT_TIMEOUT_MS = 30_000;
 export const DEFAULT_MAX_OUTPUT_BYTES = 1_000_000;
 const OUTPUT_TRUNCATED_MARKER = "\n\n[truncated]";
 const VCS_PROCESS_CONCURRENCY = 8;
+const SLOW_QUEUE_WAIT_MS = 5_000;
 // Forge CLIs can take seconds per call; cap them together so git, checkpoints included, keeps slots.
 const NON_GIT_PROCESS_CONCURRENCY = VCS_PROCESS_CONCURRENCY / 2;
 
@@ -250,6 +253,13 @@ const canRetryFullFsync = (stderr: string) =>
   /fsync error on [^\r\n]+: operation not supported\r?$/im.test(stderr) ||
   /cannot update ref [^\r\n]+: couldn't write '[^\r\n]+\.lock'\r?$/im.test(stderr);
 
+const errorContext = (input: VcsProcessInput): VcsProcessErrorContext => ({
+  operation: input.operation,
+  command: input.command,
+  cwd: input.cwd,
+  argumentCount: input.args.length,
+});
+
 export const make = Effect.gen(function* () {
   const processRunner = yield* ProcessRunner.ProcessRunner;
   const hostPlatform = yield* HostProcess.Platform;
@@ -348,13 +358,7 @@ export const make = Effect.gen(function* () {
   });
 
   const runUnbounded = Effect.fn("VcsProcess.runUnbounded")(function* (input: VcsProcessInput) {
-    const baseError = {
-      operation: input.operation,
-      command: input.command,
-      cwd: input.cwd,
-      argumentCount: input.args.length,
-    };
-
+    const baseError = errorContext(input);
     let result = yield* spawn(input, baseError);
 
     if (
@@ -425,33 +429,74 @@ export const make = Effect.gen(function* () {
     } satisfies VcsProcessOutput;
   });
 
+  /** One run inside `permits`, reporting how long it waited for them even when it never started. */
+  const runQueued = Effect.fnUntraced(function* (
+    input: VcsProcessInput,
+    permits: (
+      execution: Effect.Effect<VcsProcessOutput, VcsError>,
+    ) => Effect.Effect<VcsProcessOutput, VcsError>,
+  ) {
+    const queuedAt = yield* Clock.monotonicTimeNanos;
+    let waiting = true;
+    const endWait = Effect.fnUntraced(function* (admitted: boolean) {
+      if (!waiting) return;
+      waiting = false;
+      const waitMs = Number((yield* Clock.monotonicTimeNanos) - queuedAt) / 1_000_000;
+      yield* Effect.annotateCurrentSpan({ "vcs.queue_wait_ms": waitMs });
+      if (waitMs > SLOW_QUEUE_WAIT_MS) {
+        yield* Effect.logWarning("process waited long for a free slot", {
+          operation: input.operation,
+          command: input.command,
+          waitMs,
+          admitted,
+        });
+      }
+    });
+    return yield* permits(Effect.andThen(endWait(true), runUnbounded(input))).pipe(
+      Effect.ensuring(endWait(false)),
+    );
+  });
+
   const run = Effect.fn("VcsProcess.run")(function* (input: VcsProcessInput) {
-    const bounded = vcsProcesses.withPermits(1)(runUnbounded(input));
-    if (
-      input.command === "git" &&
-      input.operation === CHECKPOINT_CAPTURE_OPERATION &&
-      input.onStdoutChunk === undefined
-    ) {
-      return yield* bounded.pipe(
-        Effect.tapError((error) =>
-          Effect.logDebug("checkpoint Git command failed", {
-            operation: input.operation,
-            errorTag: error._tag,
-          }),
-        ),
-        Effect.retry({
-          times: 2,
-          while: (error) => error._tag === "VcsProcessExitError" && error.retryable === true,
-          schedule: Schedule.spaced(Duration.millis(75)),
-        }),
-      );
-    }
-    const shared = input.command === "git" ? bounded : nonGitProcesses.withPermits(1)(bounded);
-    const keyed = input.concurrency === undefined ? shared : keyedPermit(input.concurrency)(shared);
-    // Taken first, so a background call still waiting holds no permit another call needs.
-    return yield* input.command !== "git" && (yield* Background)
-      ? backgroundProcesses.withPermits(1)(keyed)
-      : keyed;
+    const isGit = input.command === "git";
+    const background = !isGit && (yield* Background);
+    const queued = runQueued(input, (execution) => {
+      const bounded = vcsProcesses.withPermits(1)(execution);
+      const shared = isGit ? bounded : nonGitProcesses.withPermits(1)(bounded);
+      const keyed =
+        input.concurrency === undefined ? shared : keyedPermit(input.concurrency)(shared);
+      // Taken first, so a background call still waiting holds no permit another call needs.
+      return background ? backgroundProcesses.withPermits(1)(keyed) : keyed;
+    });
+    const execution =
+      isGit && input.operation === CHECKPOINT_CAPTURE_OPERATION && input.onStdoutChunk === undefined
+        ? queued.pipe(
+            Effect.tapError((error) =>
+              Effect.logDebug("checkpoint Git command failed", {
+                operation: input.operation,
+                errorTag: error._tag,
+              }),
+            ),
+            Effect.retry({
+              times: 2,
+              while: (error) => error._tag === "VcsProcessExitError" && error.retryable === true,
+              schedule: Schedule.spaced(Duration.millis(75)),
+            }),
+          )
+        : queued;
+    const { totalTimeoutMs } = input;
+    if (totalTimeoutMs === undefined) return yield* execution;
+    return yield* execution.pipe(
+      Effect.timeoutOrElse({
+        duration: totalTimeoutMs,
+        orElse: () =>
+          Effect.fail(
+            VcsProcessTimeoutError.fromProcessTimeoutError(errorContext(input), {
+              timeoutMs: totalTimeoutMs,
+            }),
+          ),
+      }),
+    );
   });
 
   return VcsProcess.of({ run });
