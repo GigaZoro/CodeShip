@@ -625,7 +625,9 @@ export function createQuestionHistoryProjector<
 
 export interface ChildThreadApproval {
   readonly thread: ScopedThreadRef;
+  /** `threadDisplayTitle` needs both to name a side chat. */
   readonly title: string;
+  readonly lineage: EnvironmentThreadShell["lineage"];
   readonly approval: ThreadPendingApproval;
 }
 
@@ -645,6 +647,7 @@ export function createChildThreadApprovalsAtom(input: {
         return (get(input.pendingRequestsAtom(thread))?.approvals ?? []).map((approval) => ({
           thread,
           title: child.title,
+          lineage: child.lineage,
           approval,
         }));
       });

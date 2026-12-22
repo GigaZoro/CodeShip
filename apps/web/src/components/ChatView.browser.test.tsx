@@ -1,3 +1,4 @@
+import { activateLanguage } from "@t3tools/shared/i18n";
 import { createMemoryHistory } from "@tanstack/react-router";
 import {
   scopedThreadKey,
@@ -1125,6 +1126,43 @@ it("selecting a side-chat tab focuses that side chat's composer", async () => {
   await userEvent.click(screen.getByRole("button", { name: side.title, exact: true }));
   await expect.element(sideEditor).toHaveFocus();
   await expect.element(mainEditor).toHaveTextContent("main draft");
+});
+
+it("a side chat opened as its own page is headed by its name in the UI language", async () => {
+  activateLanguage({
+    language: "uk",
+    formattingLocale: "uk-UA",
+    catalog: { "Side chat": "Бічний чат" },
+  });
+  using _english = {
+    [Symbol.dispose]: () =>
+      activateLanguage({ language: "en", formattingLocale: undefined, catalog: {} }),
+  };
+  const parent = threadWithHistory("named-parent", 1);
+  const side = {
+    ...threadWithHistory("named-side", 1),
+    title: "Side chat",
+    sideChatOf: parent.id,
+    olderSettled: true as const,
+  };
+  await page.viewport(1400, 900);
+  using _environment = installFakeEnvironment([parent, side]);
+  __setClientSettingsForTests({
+    ...DEFAULT_CLIENT_SETTINGS,
+    onboardingCompletedAt: "2026-01-01T00:00:00.000Z",
+  });
+  const router = getRouter(
+    createMemoryHistory({ initialEntries: [`/${ENVIRONMENT_ID}/${side.id}`] }),
+  );
+  await router.load();
+  await using screen = await render(<AppRoot router={router} />, {
+    // AppRoot brings its own router.
+    router: false,
+  });
+  await expect
+    .element(screen.getByRole("textbox", { name: "Message Бічний чат", exact: true }))
+    .toBeVisible();
+  await expect.element(screen.getByRole("heading", { name: "Бічний чат" })).toBeVisible();
 });
 
 it("a subagent tab shows its read-only bar under no header of its own", async () => {

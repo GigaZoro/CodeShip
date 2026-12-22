@@ -1,4 +1,4 @@
-import { sideChatDisplayTitle } from "@t3tools/client-runtime/state/side-chat-title";
+import { threadDisplayTitle } from "@t3tools/client-runtime/state/side-chat-title";
 import type { EnvironmentId, ThreadId } from "@t3tools/contracts";
 import { Platform, Pressable, ScrollView, View } from "react-native";
 
@@ -36,7 +36,7 @@ export function ThreadSideChatsRow(props: {
       <ScrollView horizontal showsHorizontalScrollIndicator={false} className="flex-1">
         <View className="flex-row gap-1 pr-4">
           {sideChats.map((sideChat) => {
-            const title = sideChatDisplayTitle(sideChat.title);
+            const title = threadDisplayTitle(sideChat);
             const needs =
               sideChat.hasPendingApprovals || sideChat.pendingSubagentRequest === "approval"
                 ? "approval"

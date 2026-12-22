@@ -710,10 +710,10 @@ function SidebarRail({
     const rail = event.currentTarget;
     const wrapper = rail.closest<HTMLElement>("[data-slot='sidebar-wrapper']");
     const sidebarRoot = rail.closest<HTMLElement>("[data-slot='sidebar']");
-    const container = sidebarRoot?.querySelector<HTMLElement>("[data-slot='sidebar-container']");
-    if (!wrapper || !sidebarRoot || !container) return;
+    if (!wrapper || !sidebarRoot) return;
     const side = sidebarInstance?.side ?? "left";
-    const currentWidth = clampSidebarWidth(container.offsetWidth, resolvedResizable);
+    // The container may still be animating towards the last step, so its drawn width lags.
+    const currentWidth = clampSidebarWidth(resolvedResizable.width, resolvedResizable);
     const growKey = side === "left" ? "ArrowRight" : "ArrowLeft";
     const shrinkKey = side === "left" ? "ArrowLeft" : "ArrowRight";
     let target: number;
