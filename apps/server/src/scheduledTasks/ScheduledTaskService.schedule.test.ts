@@ -51,7 +51,11 @@ import * as ThreadManagementService from "../orchestration-v2/ThreadManagementSe
 import * as SecretRequests from "../secrets/SecretRequests.ts";
 import { vi } from "vite-plus/test";
 import { originalDemandId } from "../orchestration-v2/demandId.ts";
-import { HERE_ENVIRONMENT_ID, layerSharedTaskDependencies } from "./sharedTaskTestLayers.ts";
+import {
+  HERE_ENVIRONMENT_ID,
+  layerSharedTaskDependencies,
+  finishedRuns,
+} from "./sharedTaskTestLayers.ts";
 import * as ManagedProjectFolders from "../project/ManagedProjectFolders.ts";
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
 import * as ScheduledTaskService from "./ScheduledTaskService.ts";
@@ -3657,7 +3661,7 @@ it.effect.each([
           );
           expect((yield* admission.check({ projectId })).allowed).toBe(true);
         }
-        expect((yield* service.listRuns({ id: reviewer.id })).runs).toMatchObject([
+        expect(yield* finishedRuns(service, reviewer.id)).toMatchObject([
           {
             outcome: reviewOutcome,
             skipReason: reviewSkip,
@@ -3670,7 +3674,7 @@ it.effect.each([
         ]);
         // Only a drain that already found work protects a seat across a recheck.
         if (implementation !== null)
-          expect((yield* service.listRuns({ id: implementation.id })).runs).toMatchObject([
+          expect(yield* finishedRuns(service, implementation.id)).toMatchObject([
             seats === 0 || slowCheck
               ? { outcome: "skipped", skipReason: slowCheck ? "drain_priority" : "machine_full" }
               : { outcome: "succeeded", skipReason: null },
@@ -3685,7 +3689,7 @@ it.effect.each([
           // Each retry is timed from its own admission decision, on a five-second scheduler tick.
           for (const count of [2, 3, 4]) {
             yield* TestClock.adjust("130 seconds");
-            const reasons = (yield* service.listRuns({ id: reviewer.id })).runs.map(
+            const reasons = (yield* finishedRuns(service, reviewer.id, count)).map(
               (run) => run.skipReason,
             );
             expect(reasons).toEqual(Array.from({ length: count }, () => "machine_full"));
@@ -3821,7 +3825,7 @@ it.effect.each(["shadow", "enforce"] as const)(
           ScheduledTaskService.CHANGED_IN_APP,
         );
         yield* TestClock.adjust("125 seconds");
-        expect((yield* service.listRuns({ id: reviewer.id })).runs).toMatchObject([
+        expect(yield* finishedRuns(service, reviewer.id)).toMatchObject([
           { outcome: "skipped", skipReason: "machine_full", check: { outcome: "run" } },
         ]);
         // The checkout keeps the only repository slot after its turn frees the machine seat.
@@ -3829,13 +3833,15 @@ it.effect.each(["shadow", "enforce"] as const)(
         const admission = yield* RepoConcurrencyAdmission.RepoConcurrencyAdmission;
         expect((yield* admission.check({ projectId })).breakdown).toMatchObject([{ count: 1 }]);
         yield* TestClock.adjust("60 seconds");
-        expect((yield* service.listRuns({ id: writer.id })).runs).toMatchObject([
+        expect(yield* finishedRuns(service, writer.id)).toMatchObject([
           { outcome: "skipped", skipReason: "drain_priority" },
         ]);
         expect(launched).toEqual([]);
         yield* TestClock.adjust("65 seconds");
+        yield* finishedRuns(service, reviewer.id, 2);
         expect(launched).toEqual(["Reviewer"]);
         yield* TestClock.adjust("65 seconds");
+        yield* finishedRuns(service, writer.id, 2);
         expect(launched).toEqual(["Reviewer", "Writer"]);
       }).pipe(Effect.provide(Layer.merge(layer, repoAdmission)));
     }).pipe(Effect.provide(SqlitePersistence.layerMemory)),

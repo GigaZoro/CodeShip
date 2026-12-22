@@ -49,6 +49,7 @@ import * as SharedTaskPeerCheck from "./SharedTaskPeerCheck.ts";
 import {
   HERE_ENVIRONMENT_ID,
   layerSharedTaskDependencies,
+  finishedRuns,
   type TestSharedProject,
 } from "./sharedTaskTestLayers.ts";
 
@@ -3937,11 +3938,9 @@ it.effect(
             yield* scenario.sql`UPDATE scheduled_tasks SET repo_wait_key = ${repoProject.canonicalKey},
               repo_wait_since = ${iso(NOW)} WHERE task_id = ${task.id}`;
             yield* scenario.tick(NOW + MINUTE_MS + 15_000);
-            yield* scenario.settled;
-
-            expect(yield* Queue.size(scenario.launches)).toBe(0);
-            const { runs } = yield* scenario.service.listRuns({ id: SHARED_TASK_ID });
+            const runs = yield* finishedRuns(scenario.service, SHARED_TASK_ID);
             expect(runs).toMatchObject([{ skipReason: "older_retry" }]);
+            expect(yield* Queue.size(scenario.launches)).toBe(0);
           }),
         { type: "interval", everyMs: MINUTE_MS },
         yield* Ref.make(0),

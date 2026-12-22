@@ -4154,15 +4154,12 @@ describe("RepoConcurrencyAdmission.check", () => {
         const admission = yield* RepoConcurrencyAdmission.RepoConcurrencyAdmission;
         const fiber = yield* admission
           .check({ projectId: TARGET_PROJECT_ID })
-          .pipe(Effect.timeoutOption("500 millis"), Effect.forkChild);
+          .pipe(Effect.forkChild);
         yield* Queue.take(started);
-        yield* TestClock.adjust("500 millis");
+        yield* TestClock.adjust("250 millis");
         const decision = yield* Fiber.join(fiber);
-        assert.isTrue(Option.isSome(decision));
-        if (Option.isSome(decision)) {
-          assert.equal(decision.value.activeCount, 1);
-          assert.equal(decision.value.breakdown[0]?.holders?.[0]?.reason, "worktree check pending");
-        }
+        assert.equal(decision.activeCount, 1);
+        assert.equal(decision.breakdown[0]?.holders?.[0]?.reason, "worktree check pending");
 
         yield* Deferred.succeed(firstCheck, undefined);
         yield* TestClock.adjust("1 millis");
@@ -5659,34 +5656,43 @@ describe("RepoConcurrencyAdmission blocker reservations (AB#13471)", () => {
       }).pipe(Effect.provide(enforcedLayer(repository, "2", { [TARGET_REPO]: "FAILURE" })));
     });
 
-    it.effect("judges a start and the places ahead of it by one reading of main", () => {
-      const checks: Record<string, string> = { [TARGET_REPO]: "FAILURE" };
-      const repository = {
-        ...makeFullRepository(1),
-        peerLinks: [makeLink(PEER_A_ID)],
-        onPeerCall: () => Effect.as(Effect.sleep("1200 millis"), { capacity: {} }),
-      };
-      return Effect.gen(function* () {
-        const admission = yield* RepoConcurrencyAdmission.RepoConcurrencyAdmission;
-        const checkAcrossPeerRead = Effect.gen(function* () {
-          const checking = yield* Effect.forkChild(admission.check(ordinaryLaunch));
-          yield* TestClock.adjust("1200 millis");
-          return yield* Fiber.join(checking);
-        });
-        yield* registerPlace();
-        assert.strictEqual((yield* checkAcrossPeerRead).gateFailure, "main_red");
+    it.effect("judges a start and the places ahead of it by one reading of main", () =>
+      Effect.gen(function* () {
+        const checks: Record<string, string> = { [TARGET_REPO]: "FAILURE" };
+        const asked = yield* Queue.unbounded<void>();
+        const repository = {
+          ...makeFullRepository(1),
+          peerLinks: [makeLink(PEER_A_ID)],
+          onPeerCall: () =>
+            Queue.offer(asked, undefined).pipe(
+              Effect.andThen(Effect.sleep("1200 millis")),
+              Effect.as({ capacity: {} }),
+            ),
+        };
+        yield* Effect.gen(function* () {
+          const admission = yield* RepoConcurrencyAdmission.RepoConcurrencyAdmission;
+          const checkAcrossPeerRead = Effect.gen(function* () {
+            const checking = yield* Effect.forkChild(admission.check(ordinaryLaunch));
+            yield* Queue.take(asked);
+            yield* TestClock.adjust("1200 millis");
+            return yield* Fiber.join(checking);
+          });
+          yield* registerPlace();
+          assert.strictEqual((yield* checkAcrossPeerRead).gateFailure, "main_red");
 
-        // The reading of red main expires while the next check asks the linked machine.
-        checks[TARGET_REPO] = "SUCCESS";
-        yield* TestClock.adjust("58 seconds");
-        const across = yield* checkAcrossPeerRead;
-        const after = yield* checkAcrossPeerRead;
+          // The reading of red main expires while the next check asks the linked machine.
+          checks[TARGET_REPO] = "SUCCESS";
+          yield* TestClock.adjust("58 seconds");
+          const across = yield* checkAcrossPeerRead;
+          // The full machine refuses this one before the linked machine is asked.
+          const after = yield* admission.check(ordinaryLaunch);
 
-        assert.strictEqual(across.gateFailure, "main_red");
-        assert.strictEqual(after.gateFailure, "machine_full");
-        assert.strictEqual(after.reservedAhead, 1);
-      }).pipe(Effect.provide(enforcedLayer(repository, "2", checks)));
-    });
+          assert.strictEqual(across.gateFailure, "main_red");
+          assert.strictEqual(after.gateFailure, "machine_full");
+          assert.strictEqual(after.reservedAhead, 1);
+        }).pipe(Effect.provide(enforcedLayer(repository, "2", checks)));
+      }),
+    );
 
     it.effect.each([
       { cause: "main", code: "repo_capacity_full", advice: /Repairing main lets it start sooner/ },
