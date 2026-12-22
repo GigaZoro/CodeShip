@@ -41,7 +41,6 @@ describe("provesCheckPassed", () => {
     "vp run --cache --filter t3 --filter web typecheck > log 2>&1",
     "vp run -r test && vp run -w check:changed",
     "CI=1 vp -C apps/server test run a.test.ts",
-    "pnpm --filter=t3 run test",
     "node --import ./loader.mjs --test a.test.mjs",
     "vpr test && vpr -r typecheck",
     "vp run t3#test && vpr --filter web t3#check:changed",
@@ -103,11 +102,14 @@ describe("provesCheckPassed", () => {
       "-C 'a b' run",
       "run --filter 'web^...'",
       "--import ./x.mjs",
+      '-C "$DIR" run',
     ];
     const checks = [
       "build",
       "test",
       "test:unit",
+      "test:$KIND",
+      '"$PACKAGE#build:$KIND"',
       "typecheck",
       "check",
       "check:changed",

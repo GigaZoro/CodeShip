@@ -266,8 +266,9 @@ const TEST_SLOT_LAUNCHER =
   /^(?:\w+=\S*\s+)*node(?:\.exe)?\s+(?:\S*[/\\])?test-slots\.mjs\s+run\s+(?:--(?:role|slots|notice-ms)\s+\S+\s+)*--\s+/;
 
 // These choose where, or with which loader, a task runs. The exit status is still the task's.
+// pnpm is left out: with such an option it exits 0 when no package has the script.
 const RUNNER_SELECTION =
-  /(?<=^| )(?:(?:(vp)r?|(pnpm))(?:\.cmd)?(?: (?:run|-[rw]|--(?:no-)?cache|(?:-F|-C|--filter)[ =]\S+))*|(node)(?: (?:-r|--require|--import) \S+)+)(?= )/;
+  /(?<=^| )(?:(vp)r?(?:\.cmd)?(?: (?:run|-[rw]|--(?:no-)?cache|(?:-F|-C|--filter)[ =]\S+))*|(node)(?: (?:-r|--require|--import) \S+)+)(?= )/;
 const TASK_PACKAGE = /(?<=(?:^| )vp )[^ #-][^ #]*#(?=[^ ])/;
 
 function isVerificationStep(words: ReadonlyArray<string>): boolean {
@@ -275,7 +276,7 @@ function isVerificationStep(words: ReadonlyArray<string>): boolean {
     .map((word) => word.replace(/\s/g, "\0"))
     .join(" ")
     .replace(TEST_SLOT_LAUNCHER, "")
-    .replace(RUNNER_SELECTION, "$1$2$3")
+    .replace(RUNNER_SELECTION, "$1$2")
     .replace(TASK_PACKAGE, "")
     .split(" ");
   return isCheckOrTestStep(step) || isLandingOrCheckStep(step);
@@ -291,22 +292,35 @@ function isTextStep(words: ReadonlyArray<string>): boolean {
   return FILE_READERS.test(step[0] ?? "") || TEXT_STEP.test(step.join(" "));
 }
 
+/** The steps that may run their words. Text piped to a command can be what that command runs. */
+function stepsThatRun(steps: NonNullable<ReturnType<typeof tokenizeShellList>>) {
+  let runs = false;
+  return steps.toReversed().filter(({ words, separator }) => {
+    runs = !isTextStep(words) || (separator === "|" && runs);
+    return runs;
+  });
+}
+
 const program = (names: string) => new RegExp(`(?:^|/)(?:${names})(?:\\.(?:cmd|exe|ps1))?$`, "i");
-const VITEST = /^(?:.*bin\/)?vitest(?:\.(?:cmd|exe|ps1))?$|\/vitest\.mjs$/i;
+const VITEST = /^(?:.*bin\/|\/)?vitest(?:\.(?:cmd|exe|ps1))?$|\/vitest\.mjs$/i;
 const RUNNER_CHECKS: ReadonlyArray<readonly [runner: RegExp, check: RegExp]> = [
-  [program("vpr?"), /^(?:(?:build|test|typecheck)(?::.+)?|check(?::changed)?)$/i],
+  [program("vpr?"), /^(?:(?:build|test|typecheck)(?::.*)?|check(?::(?:changed)?)?)$/i],
   [program("pnpm|dotnet"), /^test$/i],
-  [program("pnpm|npm|yarn|bun"), /^check:changed$/i],
+  [program("pnpm|npm|yarn|bun"), /^check:(?:changed)?$/i],
   [program("node"), /^--test$|(?:check-changed|upstream-sync)\.ts$|landing-turn\.cjs$/i],
 ];
 
 /** Whether the text names a runner and one of its checks, also inside quoted words. */
 function namesCheck(text: string, { inOrder }: { readonly inOrder: boolean }): boolean {
-  const words = text.split(/[^\w:./-]+/);
-  if (words.some((word) => VITEST.test(word))) return true;
-  return RUNNER_CHECKS.some(([runner, check]) => {
-    const at = words.findIndex((word) => runner.test(word));
-    return at >= 0 && words.slice(inOrder ? at + 1 : 0).some((word) => check.test(word));
+  // A backslash separates the parts of a Windows path, or writes a line break in a script.
+  return [text.replace(/\\(?=[\w.])/g, "/"), text.replace(/\\[nrt]/g, " ")].some((reading) => {
+    // Cut an expansion off the text around it: "test:$KIND", "${TASK:-test}", "$BIN/vitest".
+    const words = reading.replace(/\$\{?(\w+)(?::?[-=+?])?/g, " $1 ").split(/[^\w:./-]+/);
+    if (words.some((word) => VITEST.test(word))) return true;
+    return RUNNER_CHECKS.some(([runner, check]) => {
+      const at = words.findIndex((word) => runner.test(word));
+      return at >= 0 && words.slice(inOrder ? at + 1 : 0).some((word) => check.test(word));
+    });
   });
 }
 
@@ -317,21 +331,18 @@ function namesCheck(text: string, { inOrder }: { readonly inOrder: boolean }): b
  * text are left out.
  */
 export function isVerificationCommand(command: string): boolean {
-  if (isCheckOrTestCommand(command) || isLandingOrCheckRun(command)) return true;
-  // The backslashes of a Windows path are no escapes.
-  const steps = tokenizeShellList(command.replace(/\\(?=[\w.])/g, "/"), { redirections: true });
-  // An expansion or nested syntax can run any word of the command, and $'a\nb' holds a line break.
-  if (!steps || /\$[\w{@*]/.test(command)) {
-    return [command, command.replace(/\\[nrt]/g, "\n")].some((text) =>
-      namesCheck(text, { inOrder: false }),
-    );
+  if (
+    isCheckOrTestCommand(command) ||
+    isLandingOrCheckRun(command) ||
+    provesCheckPassed(command, { pipefail: true })
+  ) {
+    return true;
   }
-  let runs = false;
-  return steps.toReversed().some(({ words, separator }) => {
-    // Text piped to a command can be what it runs.
-    runs = !isTextStep(words) || (separator === "|" && runs);
-    return runs && namesCheck(words.join(" "), { inOrder: true });
-  });
+  // The words keep the backslashes of a Windows path, which the shell would drop.
+  const steps = tokenizeShellList(command.replace(/\\(?=[\w.])/g, "\\\\"), { redirections: true });
+  // An expansion or nested syntax can run any word of the command.
+  if (!steps || /\$[\w{@*]/.test(command)) return namesCheck(command, { inOrder: false });
+  return stepsThatRun(steps).some(({ words }) => namesCheck(words.join(" "), { inOrder: true }));
 }
 
 const SHELL_CONTROL =
@@ -367,9 +378,11 @@ export function provesCheckPassed(
   const steps = tokenizeShellList(command, { redirections: true });
   if (!steps) return false;
   const lastSequence = steps.findLastIndex((step) => step.separator === ";");
+  const running = new Set(stepsThatRun(steps));
   let pipefail = options.pipefail ?? false;
   let checked = false;
-  for (const [index, { words, separator, redirects }] of steps.entries()) {
+  for (const [index, step] of steps.entries()) {
+    const { words, separator, redirects } = step;
     if (separator === "||" || separator === "&") return false;
     const program = words.find((word) => !/^\w+\+?=/.test(word)) ?? "";
     // An expanded program name can be any builtin, exit and set included.
@@ -396,8 +409,7 @@ export function provesCheckPassed(
     )
       return false;
     // A launcher's exit status need not be that of the check it runs.
-    if (!check && !isTextStep(words) && namesCheck(words.join(" "), { inOrder: true }))
-      return false;
+    if (!check && running.has(step) && namesCheck(words.join(" "), { inOrder: true })) return false;
     checked ||= check;
     if (checked && (separator === ";" || (separator === "|" && !pipefail))) return false;
   }

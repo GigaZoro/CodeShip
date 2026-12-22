@@ -194,6 +194,13 @@ describe("settleRefusals", () => {
     'zsh -lc "vp test run a.test.ts || true" && vp test run b.test.ts',
     "vp test run b.test.ts && node run.mjs --shell 'vp test run a.test.ts; echo done'",
     "vp run --dry-run test",
+    "printf 'vp test run a.test.ts; true' | bash && vp test run b.test.ts",
+    String.raw`printf 'cd .\nvp test run a.test.ts\ntrue' | bash && vp test run b.test.ts`,
+    // pnpm exits 0 when its filter matches nothing or the package has no such script.
+    "pnpm --filter=t3 run test",
+    "pnpm -C apps/server test",
+    "pnpm -r test",
+    "pnpm --filter t3 exec vp test",
   ])("refuses a zero exit that cannot prove the newest check passed: %s", (command) => {
     const [reason] = settleRefusals({
       codeOutcome: true,
@@ -258,6 +265,21 @@ describe("settleRefusals", () => {
     "echo a.test.ts | xargs vp test run",
     "echo 'vp test run a.test.ts' | cat | sh",
     "node ./node_modules/vitest/vitest.mjs run a.test.ts",
+    'for kind in unit browser; do vp run "test:$kind"; done',
+    "vp -C apps/web run test:$KIND",
+    'vp run -w "check:$KIND"',
+    'pnpm run "check:$KIND"',
+    'vp run "$PACKAGE#test:$KIND"',
+    'vp run "${TASK:-test}"',
+    '"${VP:=vp}" run "${TASK-test}"',
+    "$VP test run a.test.ts",
+    "$(pnpm bin)/vitest run a.test.ts",
+    "$TOOLS/vitest run a.test.ts",
+    String.raw`printf 'vp run check:changed\n' | bash`,
+    String.raw`printf 'cd apps/server\nvp test run a.test.ts\n' | ssh vps bash -s`,
+    String.raw`node -e 'cp.execSync("cd apps/server\nvp test run a.test.ts")'`,
+    String.raw`node -e "cp.execSync(\"cd apps/server\\nvp test run a.test.ts\")"`,
+    String.raw`tools\node.exe --test a.test.mjs`,
   ])("counts a failed check behind other words as the newest one: %s", (command) => {
     const [reason] = settleRefusals({
       codeOutcome: true,
@@ -281,6 +303,8 @@ describe("settleRefusals", () => {
     "vp run --filter web build-icons test-data",
     "rm -rf node_modules/vitest",
     "node ~/.agents/tools/test-slots.mjs status",
+    String.raw`printf 'vp test\n'`,
+    'rm -rf "$ROOT/node_modules/vitest"',
   ])("does not take a command that only names a check for one: %s", (command) => {
     const receipts = [{ command, status: "exited", exitCode: 1 } as const, passed];
     expect(settleRefusals({ codeOutcome: true, unmergedWork: landed, receipts })).toEqual([]);
