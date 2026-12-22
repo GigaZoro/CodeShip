@@ -12,6 +12,7 @@ import {
   ThreadId,
   TurnItemId,
 } from "@t3tools/contracts/baseSchemas";
+import { IssueTrackerKind } from "@t3tools/contracts/issue";
 import type { ModelSelection } from "@t3tools/contracts/modelSelection";
 import type {
   OrchestrationV2AppThread,
@@ -144,6 +145,55 @@ it("resets a subagent child's snooze, title job and remote delegation but keeps 
     type: "node",
     nodeId: parentNodeId,
   });
+});
+
+it("starts a subagent child without its parent's linked issues and pull requests", () => {
+  const projectId = ProjectId.make("project:subagent-snooze");
+  const linkedAt = DateTime.formatIso(parentCreatedAt);
+  const childThread = makeSubagentChildThread({
+    parentThread: {
+      ...makeParentThread(),
+      issues: [
+        {
+          tracker: IssueTrackerKind.make("azure-devops"),
+          host: "dev.azure.com",
+          scope: "org/project",
+          key: "14604",
+          projectId,
+          url: "https://dev.azure.com/org/project/_workitems/edit/14604",
+          source: "agent",
+          linkedAt,
+          displayKey: "AB#14604",
+          title: "Parent issue",
+        },
+      ],
+      pullRequests: [
+        {
+          host: "github.com",
+          repository: "org/project",
+          number: 7,
+          url: "https://github.com/org/project/pull/7",
+          source: "agent",
+          linkedAt,
+          snapshot: null,
+          stack: null,
+        },
+      ],
+    },
+    childThreadId,
+    parentNodeId: NodeId.make("node:subagent-parent"),
+    activeProviderThreadId: null,
+    providerInstanceId: childProviderInstanceId,
+    modelSelection: childModelSelection,
+    title: "Child",
+    now: childCreatedAt,
+    createdBy: "agent",
+    creationSource: "mcp",
+  });
+
+  // Absent, as on any thread that never linked an issue.
+  assert.notProperty(childThread, "issues");
+  assert.deepEqual(childThread.pullRequests, []);
 });
 
 it.effect.each(["provider", "mcp"] as const)(
