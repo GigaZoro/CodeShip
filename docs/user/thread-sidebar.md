@@ -911,8 +911,10 @@ When every account of the thread's provider is out of usage, the thread continue
 provider's account with plan usage left, on that provider's model for the same kind of work, and
 so does a message you send to a stopped thread. This holds for a thread you started on a named
 account as well as an **Auto** one. It never spends another provider's prepaid credits for a thread
-that names its account, and delegated threads keep the provider they were given. The model picker
-shows where the thread runs now; pick another account there to move it again.
+that names its account, and delegated threads keep the provider they were given. A scheduled run
+whose task saves fallback models moves only to those, and once it has done work it stays on its
+provider. The model picker shows where the thread runs now; pick another account there to move it
+again.
 
 If no account is free, the thread waits as above, and moves to the first
 account that gets usage back unless you stop it, snooze it or cancel its auto-resume; a thread

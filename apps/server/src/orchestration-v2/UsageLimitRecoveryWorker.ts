@@ -33,6 +33,8 @@ import {
   accountsWithRoom,
   autoLimitFailoverTarget,
   failoverLimitedLaunch,
+  limitReach,
+  type LimitReach,
   MIN_FAILOVER_WAIT_MS,
   hasActiveAuthRefreshCooldown,
   type McpSignIns,
@@ -333,13 +335,10 @@ function isNullResetZeroWorkFailoverCandidate(
 }
 
 function scheduledFallbacksFor(
-  thread: Pick<
-    ProjectionStore.ProjectionLimitRecoveryCandidate,
-    "latestRunWorkDone" | "scheduledTaskFallbackModelSelections"
-  >,
+  thread: Pick<ProjectionStore.ProjectionLimitRecoveryCandidate, "scheduledFallbacks">,
 ): ReadonlyArray<ModelSelection> | undefined {
-  return thread.latestRunWorkDone === false && thread.scheduledTaskFallbackModelSelections?.length
-    ? thread.scheduledTaskFallbackModelSelections
+  return thread.scheduledFallbacks?.workDone === false
+    ? thread.scheduledFallbacks.selections
     : undefined;
 }
 
@@ -376,15 +375,22 @@ function isAutoThread(
   return thread.modelSelection.quotaAwareAuto === true || thread.autoRouteOwnerRunId !== undefined;
 }
 
-/** A delegated thread, or a scheduled run with its own saved fallbacks, stays where it was told to run. */
-function canLeaveNamedProvider(thread: FailoverInput["thread"]): boolean {
-  return thread.delegated !== true && scheduledFallbacksFor(thread) === undefined;
+function threadReach(thread: FailoverInput["thread"]): LimitReach {
+  return limitReach(
+    isAutoThread(thread)
+      ? { auto: true, restrictedReview: thread.restrictedReview === true }
+      : {
+          auto: false,
+          delegated: thread.delegated === true,
+          scheduled: thread.scheduledFallbacks,
+        },
+  );
 }
 
 /**
  * Moves a thread stopped or held by a usage limit to an account of its driver with plan usage left,
  * else to another provider's plan usage (a zero-work scheduled run: its saved fallbacks), else to
- * prepaid credits. A delegated thread that names its provider stays there.
+ * prepaid credits. `limitReach` says which of these the thread may use.
  */
 export function limitFailoverCommand(input: FailoverInput): DispatchCommand | null {
   return limitFailoverDecision(input).command;
@@ -413,6 +419,7 @@ export function limitFailoverDecision(input: FailoverInput, switching = true) {
     }
   };
   const autoThread = isAutoThread(input.thread);
+  const reach = threadReach(input.thread);
   const sameProvider =
     search === null || autoThread
       ? undefined
@@ -421,12 +428,12 @@ export function limitFailoverDecision(input: FailoverInput, switching = true) {
         );
   const namedTarget = (): ModelSelection | undefined => {
     const { thread } = input;
-    if (sameProvider?.onCredits !== false && canLeaveNamedProvider(thread)) {
+    if (sameProvider?.onCredits !== false && reach.kind === "any_provider") {
       const route = failoverLimitedLaunch({
         ...input,
         projectId: thread.projectId,
         selection: thread.modelSelection,
-        recheck: { threadLimited: false, runtimeMode: thread.runtimeMode, sameDriverOnly: false },
+        recheck: { threadLimited: false, runtimeMode: thread.runtimeMode, reach },
       });
       if (route.failover !== null) {
         observeFallback(route.selection.instanceId, "eligible");
@@ -458,10 +465,11 @@ export function limitFailoverDecision(input: FailoverInput, switching = true) {
                 ? {}
                 : { fallbackModelSelections: scheduledFallbacks, scheduled: true }),
               routingConstraints: input.thread.routingConstraints,
+              ownProviderOnly: reach.kind === "own_provider",
             },
             observe,
           )
-        : scheduledFallbacks !== undefined
+        : reach.kind === "saved_fallbacks"
           ? scheduledFallbackFailoverTarget(
               {
                 ...input,
@@ -470,7 +478,7 @@ export function limitFailoverDecision(input: FailoverInput, switching = true) {
                 ...(input.thread.runtimeMode === undefined
                   ? {}
                   : { runtimeMode: input.thread.runtimeMode }),
-                fallbackModelSelections: scheduledFallbacks,
+                fallbackModelSelections: reach.selections,
               },
               sameProvider,
               observeFallback,
@@ -1021,7 +1029,7 @@ const makeSweep = Effect.gen(function* () {
           );
         const nextFailoverRoomAt = isAutoThread(thread)
           ? nextAutoFailoverRoomAt
-          : canLeaveNamedProvider(thread)
+          : threadReach(thread).kind === "any_provider"
             ? nextCrossProviderRoomAt
             : null;
         if (switching && nextFailoverRoomAt !== null && waitingRunId(thread, nowMs) !== null) {
