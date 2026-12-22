@@ -288,6 +288,75 @@ describe("issue toolkit handlers", () => {
     }),
   );
 
+  it.effect("runs list_issues and read_issue as interactive reads", () =>
+    Effect.gen(function* () {
+      const tracker = IssueTrackerKind.make("linear");
+      const host = "linear.app";
+      const url = "https://linear.app/acme/issue/ENG-7/seven";
+      const seen = yield* Ref.make<
+        ReadonlyArray<{ readonly op: string; readonly interactive: boolean }>
+      >([]);
+      const linear: StandaloneIssueTrackerApi = {
+        kind: tracker,
+        capabilities: detail.capabilities,
+        standalone: {
+          tracker,
+          displayName: "Linear",
+          host,
+          scopeNoun: "team",
+          credential: { label: "Personal API key", helpUrl: null },
+        },
+        parseIssueUrl: () => null,
+        probeCredential: () => Effect.succeed({ account: "user", scopes: [] }),
+        getViewer: () => Effect.succeed("user"),
+        listIssues: () =>
+          Effect.gen(function* () {
+            const interactive = yield* SourceControlRateLimit.Interactive;
+            yield* Ref.update(seen, (entries) => [...entries, { op: "listIssues", interactive }]);
+            return { items: [], nextCursor: null };
+          }),
+        getComments: () => Effect.succeed({ comments: [], nextCursor: null }),
+        getIssue: ({ key }) =>
+          Effect.gen(function* () {
+            const interactive = yield* SourceControlRateLimit.Interactive;
+            yield* Ref.update(seen, (entries) => [...entries, { op: "getIssue", interactive }]);
+            return {
+              ...detail,
+              reactions: [],
+              key,
+              url,
+              displayKey: key,
+              body: "Interactive detail body",
+            };
+          }),
+      };
+      const issueLayer = IssueService.layer.pipe(
+        Layer.provide(
+          Layer.mergeAll(
+            projectLayer,
+            Layer.mock(RepositoryIdentityResolver.RepositoryIdentityResolver)({}),
+            Layer.mock(IssueTrackerBindings.IssueTrackerBindingsRepository)({
+              list: () => Effect.succeed(new Map([[PROJECT_ID, { tracker, scope: "ENG" }]])),
+            }),
+            Layer.succeed(
+              IssueTrackerRegistry.IssueTrackerRegistry,
+              IssueTrackerRegistry.fromTrackers([linear]),
+            ),
+          ),
+        ),
+      );
+      const harness = yield* makeHarness([], issueLayer);
+      const listed = yield* harness.call("list_issues", { projectId: PROJECT_ID });
+      expect(listed.issues).toEqual([]);
+      const read = yield* harness.call("read_issue", { projectId: PROJECT_ID, key: "ENG-7" });
+      expect(read).toMatchObject({ key: "ENG-7", body: "Interactive detail body" });
+      expect(yield* Ref.get(seen)).toEqual([
+        { op: "listIssues", interactive: true },
+        { op: "getIssue", interactive: true },
+      ]);
+    }),
+  );
+
   it.effect("files an issue in the bound Linear team an agent names", () =>
     Effect.gen(function* () {
       const tracker = IssueTrackerKind.make("linear");

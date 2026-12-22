@@ -393,37 +393,36 @@ describe("VcsProcess.run", () => {
       );
       const warnings: Array<unknown> = [];
       const spans: Array<Tracer.NativeSpan> = [];
+      const telemetryLayer = Layer.mergeAll(
+        Logger.layer([Logger.make((entry) => warnings.push(entry.message))], {
+          mergeWithExisting: false,
+        }),
+        Layer.succeed(
+          Tracer.Tracer,
+          Tracer.make({
+            span: (options) => {
+              const span = new Tracer.NativeSpan(options);
+              spans.push(span);
+              return span;
+            },
+          }),
+        ),
+      );
       const input = {
         operation: "synthetic.cli",
-        command: "host-cli",
+        command: "C:\\Users\\alice\\az\\host-cli.exe",
         args: ["secret-argument"],
         cwd: "/workspace",
         concurrency: { key: "host-cli", limit: 1 },
       };
       const held = yield* service.run(input).pipe(Effect.forkChild);
       yield* runner.settle(1);
-      const patient = yield* service.run(input).pipe(Effect.forkChild);
-      const bounded = yield* service.run({ ...input, totalTimeoutMs: 6_000 }).pipe(
-        Effect.flip,
-        Effect.provide(
-          Layer.mergeAll(
-            Logger.layer([Logger.make((entry) => warnings.push(entry.message))], {
-              mergeWithExisting: false,
-            }),
-            Layer.succeed(
-              Tracer.Tracer,
-              Tracer.make({
-                span: (options) => {
-                  const span = new Tracer.NativeSpan(options);
-                  spans.push(span);
-                  return span;
-                },
-              }),
-            ),
-          ),
-        ),
-        Effect.forkChild,
-      );
+      const patient = yield* service
+        .run(input)
+        .pipe(Effect.provide(telemetryLayer), Effect.forkChild);
+      const bounded = yield* service
+        .run({ ...input, totalTimeoutMs: 6_000 })
+        .pipe(Effect.flip, Effect.provide(telemetryLayer), Effect.forkChild);
       yield* TestClock.adjust("6 seconds");
 
       expect(yield* Fiber.join(bounded)).toMatchObject({
@@ -434,17 +433,30 @@ describe("VcsProcess.run", () => {
       expect(warnings).toEqual([
         [
           "process waited long for a free slot",
-          { operation: "synthetic.cli", command: "host-cli", waitMs: 6_000, admitted: false },
+          { operation: "synthetic.cli", command: "host-cli.exe", waitMs: 6_000, admitted: false },
         ],
       ]);
-      const span = spans.find(({ name }) => name === "VcsProcess.run");
-      expect(span?.attributes.get("vcs.queue_wait_ms")).toBe(6_000);
+      const runSpans = () => spans.filter(({ name }) => name === "VcsProcess.run");
+      expect(runSpans().map((span) => span.attributes.get("vcs.queue_wait_ms"))).toContain(6_000);
 
       yield* Deferred.succeed(runner.gate, undefined);
       yield* Fiber.join(held);
-      // A run without a deadline still waits for its turn.
+      // A run without a deadline still waits for its turn and logs admitted: true once.
       yield* Fiber.join(patient);
       expect(yield* Ref.get(runner.total)).toBe(2);
+      expect(warnings).toEqual([
+        [
+          "process waited long for a free slot",
+          { operation: "synthetic.cli", command: "host-cli.exe", waitMs: 6_000, admitted: false },
+        ],
+        [
+          "process waited long for a free slot",
+          { operation: "synthetic.cli", command: "host-cli.exe", waitMs: 6_000, admitted: true },
+        ],
+      ]);
+      expect(runSpans().map((span) => span.attributes.get("vcs.queue_wait_ms"))).toEqual([
+        6_000, 6_000,
+      ]);
     }),
   );
 

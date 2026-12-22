@@ -446,7 +446,7 @@ export const make = Effect.gen(function* () {
       if (waitMs > SLOW_QUEUE_WAIT_MS) {
         yield* Effect.logWarning("process waited long for a free slot", {
           operation: input.operation,
-          command: input.command,
+          command: input.command.replace(/^.*[\\/]/, ""),
           waitMs,
           admitted,
         });
