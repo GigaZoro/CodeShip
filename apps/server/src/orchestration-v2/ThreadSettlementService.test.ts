@@ -77,6 +77,7 @@ import * as ProjectStore from "./ProjectStore.ts";
 import * as Orchestrator from "./Orchestrator.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
 import * as ParkedWork from "./ParkedWork.ts";
+import * as RepoSlotReservations from "../peer/RepoSlotReservations.ts";
 import * as ThreadSettlementService from "./ThreadSettlementService.ts";
 import { observeWorkspaceStarts, withWorkspaceProcessStart } from "../workspace/workspaceLease.ts";
 import { letAdmissionsRun } from "../workspace/workspaceLease.testkit.ts";
@@ -1608,8 +1609,9 @@ describe("ThreadSettlementServiceV2 worker", () => {
             ...launched,
             hasActiveLaunchedChat: true,
           });
+          const waitingForSlot = makeThread("launched-waiting-for-slot", launched);
           const fixture = yield* makeHarness({
-            snapshot: makeSnapshot([clean, holding]),
+            snapshot: makeSnapshot([clean, holding, waitingForSlot]),
             settings: {
               ...DEFAULT_SERVER_SETTINGS,
               sidebarAutoSettleAfterDays: null,
@@ -1618,7 +1620,21 @@ describe("ThreadSettlementServiceV2 worker", () => {
               sidebarAutoSettleScheduledThreads: true,
             },
           });
+          const layer = fixture.layer.pipe(Layer.provideMerge(RepoSlotReservations.layerMemory));
           yield* Effect.gen(function* () {
+            const reservations = yield* RepoSlotReservations.RepoSlotReservations;
+            yield* reservations.register(
+              {
+                requesterThreadId: waitingForSlot.id,
+                projectId: waitingForSlot.projectId,
+                repositoryKeys: ["github.com/gigazoro/codeship"],
+                slots: 1,
+                seats: 1,
+                createsWorktree: true,
+                waitsForSeat: false,
+              },
+              Date.parse(NOW),
+            );
             const service = yield* ThreadSettlementService.ThreadSettlementServiceV2;
             yield* startHarness(service, fixture.activation, fixture.snapshotReads);
             expect(
@@ -1627,7 +1643,7 @@ describe("ThreadSettlementServiceV2 worker", () => {
                 command.settledReason,
               ]),
             ).toEqual([[clean.id, "agent_started_complete"]]);
-          }).pipe(Effect.provide(fixture.layer));
+          }).pipe(Effect.provide(layer));
         }),
       ),
   );

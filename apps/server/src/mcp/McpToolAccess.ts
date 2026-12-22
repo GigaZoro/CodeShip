@@ -592,15 +592,18 @@ const routed = Effect.fn("McpToolAccess.routed")(function* <Tools extends Record
         const admission = yield* (remote as RemoteCheck<typeof params>)(params);
         if (Option.isNone(forwarding)) return yield* linksUnavailable;
         // The peer trusts `delegatedFrom`, `delegatedRole` and `delegatedTaskRole` from this link, so only RemoteDelegation sets them, never a caller.
+        // `capPriority` only holds a place on the caller's own machine, which the peer cannot wake.
         const {
           delegatedFrom: _claimed,
           delegatedRole: _claimedRole,
           delegatedTaskRole: _claimedTaskRole,
+          capPriority: _capPriority,
           ...safeParams
         } = params as {
           delegatedFrom?: unknown;
           delegatedRole?: unknown;
           delegatedTaskRole?: unknown;
+          capPriority?: unknown;
         };
         const result = yield* forwarding.value.call(
           scope,
@@ -616,7 +619,7 @@ const routed = Effect.fn("McpToolAccess.routed")(function* <Tools extends Record
             environmentId,
           },
           name === "t3_thread_launch"
-            ? { ignorableArguments: ["workKey", "kind", "round", "capPriority"] }
+            ? { ignorableArguments: ["workKey", "kind", "round"] }
             : undefined,
         );
         return forwarded === undefined ? result : yield* forwarded(params, target, result);

@@ -2366,11 +2366,12 @@ it.effect(
       expect(forwardedLaunches.at(-1)).not.toHaveProperty("modelSelection");
       forwardedLaunches.pop();
 
-      // That machine has no chat to keep a place for, and an older one refuses the argument.
-      yield* launch({ capPriority: "blocker" });
-      expect(forwardedLaunches.at(-1)).toMatchObject({ environmentId: peerId });
-      expect(forwardedLaunches.at(-1)).not.toHaveProperty("capPriority");
-      forwardedLaunches.pop();
+      // A blocker launch stays local so it holds or claims its place on this machine instead of
+      // being dropped or deadlocked on a peer.
+      expect(yield* launch({ capPriority: "blocker" })).toMatchObject({ projectId });
+      expect(launched).toHaveLength(1);
+      expect(forwardedLaunches).toHaveLength(1);
+      launched.pop();
 
       // When no account there may run Auto for the project, the launch starts here instead.
       peer.refusesAuto = true;
@@ -2984,21 +2985,24 @@ it.effect(
     Effect.gen(function* () {
       let activeCount = 3;
       const limit = 4;
-      const checkCalls: Array<ProjectId> = [];
-      const admissionLayer = RepoConcurrencyAdmission.layerTest(({ projectId, requestedCount }) =>
-        Effect.sync(() => {
-          checkCalls.push(projectId);
-          const req = requestedCount ?? 1;
-          return {
-            allowed: activeCount + req <= limit,
-            activeCount,
-            requestedCount: req,
-            limit,
-            repoKey: "github.com/pingdotgg/t3code",
-            breakdown: [{ environmentId: "local" as const, label: "local", count: activeCount }],
-          };
-        }),
-      );
+      const seenReservations: Array<RepoConcurrencyAdmission.RepoConcurrencyCheckInput> = [];
+      const admissionLayer = RepoConcurrencyAdmission.layerTest({
+        withReservation: (reservation, use) =>
+          Effect.gen(function* () {
+            seenReservations.push(reservation);
+            const req = reservation.requestedCount ?? 1;
+            const decision = {
+              allowed: reservation.exempt === true || activeCount + req <= limit,
+              activeCount,
+              requestedCount: req,
+              limit,
+              repoKey: "github.com/pingdotgg/t3code",
+              breakdown: [{ environmentId: "local" as const, label: "local", count: activeCount }],
+            };
+            if (!decision.allowed) return { admitted: false as const, decision };
+            return { admitted: true as const, decision, value: yield* use(decision) };
+          }),
+      });
 
       const runLaunch = (
         params: Record<string, unknown>,
@@ -3079,10 +3083,30 @@ it.effect(
       expect(brokenMain.result).toMatchObject({ projectId: brokenMain.projectId });
       expect(brokenMain.launched).toHaveLength(1);
 
-      const incident = yield* runLaunch({ title: "Prod incident", capExemption: "incident" });
+      const incident = yield* runLaunch({
+        title: "Prod incident",
+        capExemption: "incident",
+        capPriority: "blocker",
+      });
       expect(incident.result).toMatchObject({ projectId: incident.projectId });
       expect(incident.launched).toHaveLength(1);
       expect(incident.launched[0]?.repoCapBypass).toBe("incident");
+      expect(seenReservations.at(-1)).toMatchObject({
+        exempt: true,
+        priority: "blocker",
+      });
+
+      // Local capPriority:"blocker" forwards priority and scopeKey into admission.
+      const blocker = yield* runLaunch({
+        title: "Blocker fix",
+        capPriority: "blocker",
+        scopeKey: "AB#13471",
+      });
+      expect(blocker.result).toMatchObject({ code: "repo_capacity_full" });
+      expect(seenReservations.at(-1)).toMatchObject({
+        priority: "blocker",
+        scopeKey: "AB#13471",
+      });
 
       // A passive intent holds no slot: admitted at 4/4 and tagged so it cannot land.
       const brainstorm = yield* runLaunch({ title: "Ideas", intent: "brainstorm" });
@@ -3121,7 +3145,7 @@ it.effect(
       });
       expect(spoofedReview.result).toMatchObject({ code: "repo_capacity_full" });
       expect(spoofedReview.launched).toHaveLength(0);
-      expect(checkCalls.length).toBeGreaterThanOrEqual(2);
+      expect(seenReservations.length).toBeGreaterThanOrEqual(2);
 
       // Two concurrent t3_thread_launch calls racing at 3/4 against live RepoConcurrencyAdmission:
       // exactly 1 launches while the 2nd fails with repo_capacity_full.

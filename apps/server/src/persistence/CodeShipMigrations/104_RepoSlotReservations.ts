@@ -9,6 +9,8 @@ export default Effect.gen(function* () {
     project_id TEXT NOT NULL,
     repository_keys_json TEXT NOT NULL,
     slots INTEGER NOT NULL,
+    seats INTEGER NOT NULL,
+    delegating_thread_id TEXT,
     scope_key TEXT,
     checkout_path TEXT,
     creates_worktree INTEGER NOT NULL,
