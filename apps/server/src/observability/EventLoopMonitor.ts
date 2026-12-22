@@ -1,10 +1,10 @@
-// @effect-diagnostics nodeBuiltinImport:off - only node:perf_hooks exposes the event loop delay histogram, and node:os the load average.
+// @effect-diagnostics nodeBuiltinImport:off globalTimersInEffect:off - only node:perf_hooks exposes event loop utilization, and node:os the load average; the gap timer has to follow the real event loop.
 import * as NodeOS from "node:os";
 import * as NodePerfHooks from "node:perf_hooks";
 
 import type { ServerEventLoopStall } from "@t3tools/contracts/server";
 import { eventLoopBlocked } from "@t3tools/shared/AwakeTime";
-import { RotatingFileSink, RotatingFileSinkError } from "@t3tools/shared/logging";
+import { makeAsyncRotatingFileSink } from "@t3tools/shared/logging";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
@@ -19,7 +19,7 @@ import * as Semaphore from "effect/Semaphore";
 import * as ServerConfig from "../config.ts";
 import * as Metrics from "./Metrics.ts";
 
-// Subtract the histogram's timer resolution; this can undercount stalls by up to RESOLUTION_MS.
+// Subtract the gap timer's interval; this can undercount stalls by up to RESOLUTION_MS.
 const RESOLUTION_MS = 1000;
 const STALL_THRESHOLD_MS = 2000;
 const SAMPLE_INTERVAL = "30 seconds";
@@ -43,9 +43,9 @@ export class EventLoopMonitor extends Context.Reference<{
   defaultValue: () => ({ latestNoticeableStall: Effect.undefined }),
 }) {}
 
-/** Delay in ns, active time in ms, CPU in µs. */
+/** Times in ms, CPU in µs. */
 export interface EventLoopReadings {
-  readonly delayMaxNs: number;
+  readonly delayMaxMs: number;
   readonly activeMs: number;
   readonly utilization: number;
   readonly usage: Pick<
@@ -65,28 +65,33 @@ export interface EventLoopReadings {
   readonly cpuCount: number;
 }
 
-// Node skips the first gap after a reset, so a stall right at a sample boundary can be missed.
+// Not `monitorEventLoopDelay`: a sample that comes due during a stall runs before the histogram
+// has seen the gap, and its reset then drops it. That hid three in four of the stalls over 20 s.
 const makeNodeSampler = Effect.gen(function* () {
-  const histogram = yield* Effect.acquireRelease(
-    Effect.sync(() => {
-      const histogram = NodePerfHooks.monitorEventLoopDelay({ resolution: RESOLUTION_MS });
-      histogram.enable();
-      return histogram;
-    }),
-    (histogram) => Effect.sync(() => histogram.disable()),
+  let lastBeatAt = NodePerfHooks.performance.now();
+  let longestGapMs = 0;
+  const beat = () => {
+    const now = NodePerfHooks.performance.now();
+    longestGapMs = Math.max(longestGapMs, now - lastBeatAt);
+    lastBeatAt = now;
+  };
+  yield* Effect.acquireRelease(
+    Effect.sync(() => setInterval(beat, RESOLUTION_MS).unref()),
+    (timer) => Effect.sync(() => clearInterval(timer)),
   );
   let elu = NodePerfHooks.performance.eventLoopUtilization();
   let usage = process.resourceUsage();
   let sampledAt = NodePerfHooks.performance.now();
 
   return Effect.sync(() => {
+    beat();
     const nextElu = NodePerfHooks.performance.eventLoopUtilization();
     const nextUsage = process.resourceUsage();
     const nextSampledAt = NodePerfHooks.performance.now();
     const memory = process.memoryUsage();
     const loop = NodePerfHooks.performance.eventLoopUtilization(nextElu, elu);
     const readings: EventLoopReadings = {
-      delayMaxNs: histogram.max,
+      delayMaxMs: longestGapMs,
       activeMs: loop.active,
       utilization: loop.utilization,
       usage: {
@@ -104,7 +109,7 @@ const makeNodeSampler = Effect.gen(function* () {
       loadAverage: NodeOS.loadavg()[0] || undefined,
       cpuCount: NodeOS.availableParallelism(),
     };
-    histogram.reset();
+    longestGapMs = 0;
     elu = nextElu;
     usage = nextUsage;
     sampledAt = nextSampledAt;
@@ -112,8 +117,8 @@ const makeNodeSampler = Effect.gen(function* () {
   });
 });
 
-export const stallMs = ({ delayMaxNs, activeMs }: EventLoopReadings) => {
-  const delayMs = Math.round(delayMaxNs / 1e6) - RESOLUTION_MS;
+export const stallMs = ({ delayMaxMs, activeMs }: EventLoopReadings) => {
+  const delayMs = Math.round(delayMaxMs) - RESOLUTION_MS;
   if (delayMs <= STALL_THRESHOLD_MS || !eventLoopBlocked(delayMs, activeMs)) return undefined;
   return delayMs;
 };
@@ -126,7 +131,7 @@ const recordGauges = Effect.fnUntraced(function* (readings: EventLoopReadings) {
   yield* Metric.update(Metrics.serverEventLoopUtilization, readings.utilization);
   yield* Metric.update(
     Metrics.serverEventLoopDelayMax,
-    Math.max(0, Math.round(readings.delayMaxNs / 1e6) - RESOLUTION_MS),
+    Math.max(0, Math.round(readings.delayMaxMs) - RESOLUTION_MS),
   );
   if (readings.elapsedMs > 0) {
     yield* Metric.update(Metrics.serverCpuUtilization, cpuMs / readings.elapsedMs);
@@ -154,21 +159,8 @@ const layerWith = (
       const latestNoticeableStall = yield* Ref.make<
         { readonly stall: ServerEventLoopStall; readonly detectedAtMs: number } | undefined
       >(undefined);
-      const stallSink = yield* Effect.try({
-        try: () =>
-          new RotatingFileSink({
-            filePath: stallLog.filePath,
-            maxBytes: stallLog.maxBytes,
-            maxFiles: 1,
-            throwOnError: true,
-          }),
-        catch: (cause) =>
-          new RotatingFileSinkError({
-            operation: "initialize",
-            filePath: stallLog.filePath,
-            cause,
-          }),
-      }).pipe(
+      const layerScope = yield* Effect.scope;
+      const stallSink = yield* makeAsyncRotatingFileSink({ ...stallLog, maxFiles: 1 }).pipe(
         Effect.catch(() =>
           Effect.logWarning("event loop stall log unavailable", {
             filePath: stallLog.filePath,
@@ -210,23 +202,16 @@ const layerWith = (
           Effect.withSpan("server.eventLoop.stall", { root: true, level: "Warn", attributes }),
         );
         if (stallSink !== undefined) {
+          // Forked: a client that reconnects after a stall waits for this tick, not for the disk.
           yield* encodeStallLine({ time: detectedAt, ...attributes }).pipe(
-            Effect.flatMap((line) =>
-              Effect.try({
-                try: () => stallSink.write(`${line}\n`),
-                catch: (cause) =>
-                  new RotatingFileSinkError({
-                    operation: "write",
-                    filePath: stallLog.filePath,
-                    cause,
-                  }),
-              }),
-            ),
+            Effect.flatMap((line) => stallSink.write(`${line}\n`)),
             Effect.catch(() =>
               Effect.logWarning("event loop stall log write failed", {
                 filePath: stallLog.filePath,
               }),
             ),
+            Effect.uninterruptible,
+            Effect.forkIn(layerScope, { startImmediately: true }),
           );
         }
       }).pipe(sampling.withPermits(1));

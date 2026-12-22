@@ -1,5 +1,6 @@
 // @effect-diagnostics nodeBuiltinImport:off - run state and cgroup watches have no Effect equivalent.
 import * as NodeFS from "node:fs";
+import * as NodeFSP from "node:fs/promises";
 import * as NodePath from "node:path";
 import * as NodePerfHooks from "node:perf_hooks";
 
@@ -39,7 +40,7 @@ import {
   type Stall,
   startStallWatcher,
 } from "./crashRecorderProbes.ts";
-import { type CrashStore, type CrashStoreLimits, makeCrashStore } from "./crashRecorderStore.ts";
+import { type CrashStoreLimits, openCrashStore } from "./crashRecorderStore.ts";
 
 const CRASH_RECORDER_DIRECTORY = "crash-recorder";
 const SAMPLE_INTERVAL = "5 seconds";
@@ -113,7 +114,7 @@ export class CrashRecorder extends Context.Reference<{
   readonly connectionClosed: (disconnect: Disconnect) => Effect.Effect<void>;
   /** Synchronous: called from the socket writer with the length of an already encoded frame. */
   readonly snapshotSent: (method: string, bytes: number) => void;
-  /** One recorder tick; the layer runs it every five seconds. */
+  /** One recorder tick, on disk once it returns; the layer ticks every five seconds. */
   readonly sample: Effect.Effect<void>;
   readonly summary: (limit: number) => Effect.Effect<ServerCrashSummary>;
 }>("t3/observability/CrashRecorder", {
@@ -140,6 +141,7 @@ type StoredRecord = Omit<ServerCrashIncident, "type" | "anonBytes" | "fileBytes"
 
 interface StallMarker {
   readonly detectedAtMs?: number | undefined;
+  readonly availableBytes?: number | undefined;
   readonly files?: Readonly<Record<string, string | undefined>> | undefined;
 }
 
@@ -189,7 +191,8 @@ export interface CrashRecorderOptions {
   readonly directory: string;
   readonly exitFile: string;
   readonly ownedSlice: string;
-  readonly roots?: ProbeRoots;
+  /** Where to find `/proc` and the cgroups; without them only free memory is known. */
+  readonly roots?: ProbeRoots | undefined;
   readonly limits?: CrashStoreLimits;
   readonly version?: string;
   readonly pid?: number;
@@ -200,9 +203,9 @@ export interface CrashRecorderOptions {
   readonly onEvent?: (type: StoredRecord["type"] | "watching") => void;
 }
 
-const readJson = <A>(file: string): A | undefined => {
+const readJson = async <A>(file: string): Promise<A | undefined> => {
   try {
-    return JSON.parse(NodeFS.readFileSync(file, "utf8")) as A;
+    return JSON.parse(await NodeFSP.readFile(file, "utf8")) as A;
   } catch {
     return undefined;
   }
@@ -238,10 +241,10 @@ export function startReason(input: {
 }
 
 const make = Effect.fn("CrashRecorder.make")(function* (options: CrashRecorderOptions) {
-  const roots = options.roots ?? HOST_PROBE_ROOTS;
+  const platform = yield* HostProcess.Platform;
+  const roots = options.roots ?? (platform === "linux" ? HOST_PROBE_ROOTS : undefined);
   const version = options.version ?? packageJson.version;
   const pid = options.pid ?? process.pid;
-  const platform = yield* HostProcess.Platform;
   const runFile = NodePath.join(options.directory, "run.json");
   const stallFile = NodePath.join(options.directory, "stall.json");
   const cgroups = findCgroups(roots);
@@ -251,30 +254,39 @@ const make = Effect.fn("CrashRecorder.make")(function* (options: CrashRecorderOp
   const iso = (ms: number) => DateTime.formatIso(DateTime.makeUnsafe(ms));
   let broken = false;
   // Recording must never take the server down; one warning says it stopped working.
+  const failed = (error: unknown) => {
+    if (broken) return;
+    broken = true;
+    runFork(Effect.logWarning("crash recorder failed", { error: String(error) }));
+  };
   const guard = <A>(work: () => A): A | undefined => {
     try {
       return work();
     } catch (error) {
-      if (!broken) {
-        broken = true;
-        runFork(Effect.logWarning("crash recorder failed", { error: String(error) }));
-      }
+      failed(error);
       return undefined;
     }
   };
-  const store: CrashStore | undefined = guard(() =>
-    makeCrashStore(options.directory, options.limits),
+  const guardAsync = <A>(work: () => Promise<A>) =>
+    Effect.promise(() =>
+      work().catch((error: unknown) => {
+        failed(error);
+        return undefined;
+      }),
+    );
+  const store = yield* guardAsync(() =>
+    openCrashStore(options.directory, { limits: options.limits, onError: failed }),
   );
   if (store === undefined) return CrashRecorder.defaultValue();
 
   const evidence = (at = nowSync()) => readEvidence(roots, cgroups.server, iso(at));
   const summaryRing: ServerCrashIncident[] = [];
-  guard(() => {
-    const stored = store.recent("incidents", MAX_SUMMARY_INCIDENTS);
+  yield* guardAsync(async () => {
+    const stored = await store.recent("incidents", MAX_SUMMARY_INCIDENTS);
     const seed =
       stored.length > 0
         ? stored
-        : store.recent("events", MAX_SUMMARY_INCIDENTS, isSummaryRecord, 5_000);
+        : await store.recent("events", MAX_SUMMARY_INCIDENTS, isSummaryRecord, 5_000);
     for (const record of seed) {
       const projected = toSummaryIncident(record as StoredRecord);
       if (projected !== undefined) summaryRing.push(projected);
@@ -299,12 +311,12 @@ const make = Effect.fn("CrashRecorder.make")(function* (options: CrashRecorderOp
     });
 
   // Read what the previous run left before this one writes anything.
-  guard(() => {
-    const previous = readJson<RunState>(runFile);
-    const exitRecord = readJson<ServerExitRecord>(options.exitFile);
+  yield* guardAsync(async () => {
+    const previous = await readJson<RunState>(runFile);
+    const exitRecord = await readJson<ServerExitRecord>(options.exitFile);
     const exit = exitRecord?.pid === previous?.pid ? exitRecord : undefined;
     const bootId = readBootId(roots);
-    const stallMarker = readJson<StallMarker>(stallFile);
+    const stallMarker = await readJson<StallMarker>(stallFile);
     const reason = startReason({
       previous,
       exit,
@@ -312,9 +324,9 @@ const make = Effect.fn("CrashRecorder.make")(function* (options: CrashRecorderOp
       bootId,
       managed: options.managed ?? false,
     });
-    const lastSample = store.recent("samples", 1)[0] as
-      | { readonly memory?: MemoryEvidence }
-      | undefined;
+    const [lastSample] = (await store.recent("samples", 1)) as Array<{
+      readonly memory?: MemoryEvidence;
+    }>;
     const stallMemory =
       reason === "crash" && stallMarker?.files !== undefined
         ? readEvidence(
@@ -322,6 +334,7 @@ const make = Effect.fn("CrashRecorder.make")(function* (options: CrashRecorderOp
             cgroups.server,
             iso(stallMarker.detectedAtMs ?? nowSync()),
             (file) => stallMarker.files?.[file],
+            stallMarker.availableBytes ?? null,
           )
         : undefined;
     incident(
@@ -336,9 +349,11 @@ const make = Effect.fn("CrashRecorder.make")(function* (options: CrashRecorderOp
       },
       previous === undefined ? evidence() : (stallMemory ?? lastSample?.memory ?? null),
     );
-    NodeFS.rmSync(stallFile, { force: true });
-    NodeFS.rmSync(options.exitFile, { force: true });
-    NodeFS.writeFileSync(runFile, JSON.stringify({ pid, version, bootId } satisfies RunState), {
+    // The evidence goes only once the record made from it is written.
+    await store.flush();
+    await NodeFSP.rm(stallFile, { force: true });
+    await NodeFSP.rm(options.exitFile, { force: true });
+    await NodeFSP.writeFile(runFile, JSON.stringify({ pid, version, bootId } satisfies RunState), {
       mode: 0o600,
     });
   });
@@ -479,7 +494,7 @@ const make = Effect.fn("CrashRecorder.make")(function* (options: CrashRecorderOp
 
   const strays = new Map<number, { readonly sinceMs: number; reported: boolean }>();
   const checkMembership = (launcherPid: number | undefined) => {
-    if (!cgroups.isService || cgroups.server === undefined) return;
+    if (roots === undefined || !cgroups.isService || cgroups.server === undefined) return;
     const members = listMembers(roots, cgroups.server);
     const byPid = new Map(members.map((member) => [member.pid, member]));
     const expected = new Set<number>(launcherPid === undefined ? [] : [launcherPid]);
@@ -547,7 +562,13 @@ const make = Effect.fn("CrashRecorder.make")(function* (options: CrashRecorderOp
         incident(
           "stall",
           { durationMs: stall.durationMs, sqlite: sqliteInFlight() },
-          readEvidence(roots, cgroups.server, iso(stall.detectedAtMs), (file) => stall.files[file]),
+          readEvidence(
+            roots,
+            cgroups.server,
+            iso(stall.detectedAtMs),
+            (file) => stall.files[file],
+            stall.availableBytes,
+          ),
         );
       },
     }),
@@ -555,7 +576,7 @@ const make = Effect.fn("CrashRecorder.make")(function* (options: CrashRecorderOp
 
   void watcher?.watching.then(() => options.onEvent?.("watching"));
 
-  const sample = Effect.gen(function* () {
+  const tick = Effect.gen(function* () {
     const launcherPid = yield* options.launcherPid ?? Effect.undefined;
     guard(() => {
       const now = nowSync();
@@ -572,6 +593,7 @@ const make = Effect.fn("CrashRecorder.make")(function* (options: CrashRecorderOp
         scopes: sampleScopes(),
         loopDelayP99Ms: delayMs(delay.percentile(99)),
         loopDelayMaxMs: delayMs(delay.max),
+        diskWriteMaxMs: store.takeSlowestWriteMs(),
         faults: {
           minor: next.minorPageFault - usage.minorPageFault,
           major: next.majorPageFault - usage.majorPageFault,
@@ -588,6 +610,8 @@ const make = Effect.fn("CrashRecorder.make")(function* (options: CrashRecorderOp
       }
     });
   });
+  const flush = Effect.promise(() => store.flush());
+  const sample = Effect.andThen(tick, flush);
 
   let connected = 0;
   let pending:
@@ -619,28 +643,28 @@ const make = Effect.fn("CrashRecorder.make")(function* (options: CrashRecorderOp
 
   const layerScope = yield* Effect.scope;
   yield* sample;
+  // Ticks go on while the disk holds a write, so the samples from that time are not lost.
   yield* Effect.sleep(SAMPLE_INTERVAL).pipe(
-    Effect.andThen(sample),
+    Effect.andThen(tick),
     Effect.forever,
     Effect.forkScoped,
   );
   yield* Effect.addFinalizer(() =>
-    Effect.promise(async () => {
+    guardAsync(async () => {
       delay.disable();
       await watcher?.stop();
-      guard(() => {
-        // Sockets closing during server shutdown are expected teardown, not a mass disconnect.
-        pending = undefined;
-        flushSnapshots();
-        for (const scope of scopes.values()) scope.watcher?.close();
-        NodeFS.rmSync(stallFile, { force: true });
-        const run = readJson<RunState>(runFile);
-        if (run?.pid === pid) {
-          NodeFS.writeFileSync(runFile, JSON.stringify({ ...run, stoppedAt: iso(nowSync()) }), {
-            mode: 0o600,
-          });
-        }
-      });
+      // Sockets closing during server shutdown are expected teardown, not a mass disconnect.
+      pending = undefined;
+      flushSnapshots();
+      for (const scope of scopes.values()) scope.watcher?.close();
+      await store.flush();
+      await NodeFSP.rm(stallFile, { force: true });
+      const run = await readJson<RunState>(runFile);
+      if (run?.pid === pid) {
+        await NodeFSP.writeFile(runFile, JSON.stringify({ ...run, stoppedAt: iso(nowSync()) }), {
+          mode: 0o600,
+        });
+      }
     }),
   );
 

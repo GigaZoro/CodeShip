@@ -1,8 +1,9 @@
 import type { RelayManagedEndpointRuntimeConfig } from "@t3tools/contracts/relay";
-import { RotatingFileSink, RotatingFileSinkError } from "@t3tools/shared/logging";
+import { makeAsyncRotatingFileSink } from "@t3tools/shared/logging";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as RelayClient from "@t3tools/shared/relayClient";
 import { redactJsonText, redactMessageParts } from "@t3tools/shared/redaction";
+import type * as Cause from "effect/Cause";
 import * as Clock from "effect/Clock";
 import * as Config from "effect/Config";
 import * as Context from "effect/Context";
@@ -10,6 +11,7 @@ import * as Deferred from "effect/Deferred";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
+import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
 import * as Logger from "effect/Logger";
 import * as Option from "effect/Option";
@@ -104,9 +106,10 @@ interface ActiveConnector {
   readonly protocol: Ref.Ref<string | null>;
 }
 
+const RELAY_CLIENT_LOG_MAX_BYTES = 1024 * 1024;
+// Lines waiting for a slow disk; later ones are dropped rather than held in memory.
+const RELAY_CLIENT_LOG_QUEUE_LINES = 128;
 // An instantly failing relay client otherwise respawns ~100 times/sec and exhausts V8 via tracing.
-const isRotatingFileSinkError = Schema.is(RotatingFileSinkError);
-
 const RELAY_RESTART_STABLE_UPTIME_MS = 30_000;
 const RELAY_RESTART_BACKOFF_BASE_MS = 1_000;
 const RELAY_RESTART_BACKOFF_MAX_MS = 60_000;
@@ -290,53 +293,60 @@ export const make = Effect.gen(function* () {
   const { logsDir } = yield* ServerConfig.ServerConfig;
   const path = yield* Path.Path;
   const relayClientLogPath = path.join(logsDir, RELAY_CLIENT_LOG_FILE);
-  // Synchronous appends avoid a flush timer for this low-volume log.
   const fallbackLoggers = yield* Effect.service(Logger.CurrentLoggers);
-  let writeFailureReported = false;
-  const relayClientLog = yield* Effect.try({
-    try: () =>
-      new RotatingFileSink({
-        filePath: relayClientLogPath,
-        maxBytes: 1024 * 1024,
-        maxFiles: 2,
-        throwOnError: true,
-      }),
-    catch: (cause) =>
-      isRotatingFileSinkError(cause)
-        ? cause
-        : new RotatingFileSinkError({
-            operation: "initialize",
-            filePath: relayClientLogPath,
-            cause,
-          }),
+  let failureReported = false;
+  const reportLogFailure = (options: Logger.Options<unknown>) => {
+    if (failureReported) return;
+    failureReported = true;
+    for (const logger of fallbackLoggers) {
+      logger.log({
+        ...options,
+        logLevel: "Warn",
+        message: ["Relay client log unavailable", { filePath: relayClientLogPath }],
+      });
+    }
+  };
+  const relayClientLog = yield* makeAsyncRotatingFileSink({
+    filePath: relayClientLogPath,
+    maxBytes: RELAY_CLIENT_LOG_MAX_BYTES,
+    maxFiles: 2,
   }).pipe(
-    Effect.map((sink) =>
-      Logger.make((options) => {
-        try {
-          const message = redactMessageParts(options.message);
-          const entry = redactJsonText(Logger.formatJson.log({ ...options, message }));
-          const bytes = Buffer.byteLength(entry) + 1;
-          sink.write(
-            bytes <= 1024 * 1024
-              ? `${entry}\n`
-              : `${JSON.stringify({
-                  timestamp: options.date.toISOString(),
-                  level: options.logLevel.toUpperCase(),
-                  message: ["Relay client log entry omitted: exceeds 1 MiB", { bytes }],
-                })}\n`,
-          );
-        } catch {
-          if (!writeFailureReported) {
-            writeFailureReported = true;
-            for (const logger of fallbackLoggers) {
-              logger.log({
-                ...options,
-                logLevel: "Warn",
-                message: ["Relay client log unavailable", { filePath: relayClientLogPath }],
-              });
-            }
+    Effect.flatMap((sink) =>
+      Effect.gen(function* () {
+        // A logger cannot wait for the disk, so a fiber does the writing.
+        const lines = yield* Queue.make<
+          { readonly line: string; readonly options: Logger.Options<unknown> },
+          Cause.Done
+        >({ capacity: RELAY_CLIENT_LOG_QUEUE_LINES, strategy: "dropping" });
+        const writer = yield* Queue.take(lines).pipe(
+          Effect.flatMap(({ line, options }) =>
+            sink.write(line).pipe(Effect.catch(() => Effect.sync(() => reportLogFailure(options)))),
+          ),
+          Effect.forever,
+          Effect.forkScoped,
+        );
+        // Runs after the connector stops, so its last lines reach the disk too.
+        yield* Effect.addFinalizer(() =>
+          Queue.end(lines).pipe(Effect.andThen(Fiber.await(writer))),
+        );
+        return Logger.make((options) => {
+          try {
+            const message = redactMessageParts(options.message);
+            const entry = redactJsonText(Logger.formatJson.log({ ...options, message }));
+            const bytes = Buffer.byteLength(entry) + 1;
+            const line =
+              bytes <= RELAY_CLIENT_LOG_MAX_BYTES
+                ? `${entry}\n`
+                : `${JSON.stringify({
+                    timestamp: options.date.toISOString(),
+                    level: options.logLevel.toUpperCase(),
+                    message: ["Relay client log entry omitted: exceeds 1 MiB", { bytes }],
+                  })}\n`;
+            if (!Queue.offerUnsafe(lines, { line, options })) reportLogFailure(options);
+          } catch {
+            reportLogFailure(options);
           }
-        }
+        });
       }),
     ),
     Effect.catch((error) =>

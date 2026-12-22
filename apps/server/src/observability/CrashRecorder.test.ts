@@ -4,14 +4,16 @@ import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
 
 import { assert, describe, it } from "@effect/vitest";
+import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as TestClock from "effect/testing/TestClock";
 import * as Socket from "effect/socket/Socket";
 
+import { recordSyncDiskCalls } from "../testUtils/syncDiskCalls.ts";
 import * as CrashRecorder from "./CrashRecorder.ts";
-import { makeCrashStore } from "./crashRecorderStore.ts";
+import { type CrashStoreLimits, openCrashStore } from "./crashRecorderStore.ts";
 
 const MIB = 1024 * 1024;
 
@@ -68,10 +70,16 @@ const start = (host: Host, options: Partial<CrashRecorder.CrashRecorderOptions> 
     }),
   ).pipe(Effect.map((context) => Context.get(context, CrashRecorder.CrashRecorder)));
 
-const events = (host: Host, type: string): Array<Record<string, any>> =>
-  makeCrashStore(host.directory)
-    .recent("events", 1000)
-    .filter((record) => (record as { type: string }).type === type) as Array<Record<string, any>>;
+const openStore = (directory: string, limits?: CrashStoreLimits) =>
+  Effect.promise(() => openCrashStore(directory, { limits }));
+
+/** Read from disk, so a recorder that is still running has to be flushed with a sample first. */
+const events = (host: Host, type: string) =>
+  Effect.gen(function* () {
+    const store = yield* openStore(host.directory);
+    const records = yield* Effect.promise(() => store.recent("events", 1000));
+    return (records as Array<Record<string, any>>).filter((record) => record.type === type);
+  });
 
 const split = { anonBytes: 300 * MIB, fileBytes: 200 * MIB, slabBytes: 100 * MIB };
 
@@ -87,7 +95,7 @@ describe("CrashRecorder", () => {
       );
       const recorder = yield* start(host, { pid: 101 });
 
-      assert.lengthOf(events(host, "server_start"), 2);
+      assert.lengthOf(yield* events(host, "server_start"), 2);
       const { incidents } = yield* recorder.summary(1);
       assert.deepInclude(incidents[0], {
         type: "server_start",
@@ -125,7 +133,8 @@ describe("CrashRecorder", () => {
       Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 3_000);
       yield* Effect.promise(() => stalled.promise);
 
-      assert.lengthOf(events(host, "stall"), 1);
+      yield* recorder.sample;
+      assert.lengthOf(yield* events(host, "stall"), 1);
       const { incidents } = yield* recorder.summary(1);
       assert.deepInclude(incidents[0], { type: "stall", ...split });
       assert.isAtLeast(incidents[0]!.durationMs!, 2_900);
@@ -145,7 +154,7 @@ describe("CrashRecorder", () => {
       NodeFS.rmSync(host.scope, { recursive: true });
       yield* recorder.sample;
 
-      const exits = events(host, "scope_exit");
+      const exits = yield* events(host, "scope_exit");
       assert.lengthOf(exits, 1);
       assert.deepInclude(exits[0], {
         subject: "command",
@@ -175,8 +184,10 @@ describe("CrashRecorder", () => {
       for (let client = 0; client < 3; client++) yield* recorder.connectionClosed(closed);
       yield* TestClock.adjust(CrashRecorder.DISCONNECT_WINDOW);
 
+      yield* recorder.sample;
+      const disconnects = yield* events(host, "ws_disconnect");
       assert.deepEqual(
-        events(host, "ws_disconnect").map(({ reason, count, ends }) => ({ reason, count, ends })),
+        disconnects.map(({ reason, count, ends }) => ({ reason, count, ends })),
         [
           { reason: "mass", count: 3, ends: { "socket-close 1006": 3 } },
           { reason: "single", count: 1, ends: { "socket-close 1006": 1 } },
@@ -205,8 +216,9 @@ describe("CrashRecorder", () => {
       yield* TestClock.adjust("60 seconds");
       yield* recorder.sample;
 
+      const memberships = yield* events(host, "service_membership");
       assert.deepEqual(
-        events(host, "service_membership").map((record) => record.processes),
+        memberships.map((record) => record.processes),
         [[{ pid: 200, comm: "leftover tool" }]],
       );
     }),
@@ -309,18 +321,19 @@ describe("CrashRecorder", () => {
         }),
       );
 
+      const exits = yield* events(host, "scope_exit");
       assert.lengthOf(
-        events(host, "scope_exit").filter((event) => event.reason === "out-of-memory"),
+        exits.filter((event) => event.reason === "out-of-memory"),
         2,
       );
-      assert.lengthOf(events(host, "ws_disconnect"), 0);
+      assert.lengthOf(yield* events(host, "ws_disconnect"), 0);
     }),
   );
 
   it.effect("keeps summary incidents visible even behind thousands of routine events", () =>
     Effect.gen(function* () {
       const host = yield* makeHost;
-      const store = makeCrashStore(host.directory);
+      const store = yield* openStore(host.directory);
       const initial = yield* start(host);
       // Flood the shared events stream with > 5,000 routine snapshot events.
       for (let i = 0; i < 5_100; i++) {
@@ -330,6 +343,7 @@ describe("CrashRecorder", () => {
           i,
         );
       }
+      yield* Effect.promise(store.flush);
       const { incidents } = yield* initial.summary(5);
       assert.strictEqual(incidents[0]?.type, "server_start");
       const restarted = yield* start(host, { pid: 101 });
@@ -361,10 +375,11 @@ describe("CrashRecorder", () => {
         );
         yield* start(host);
 
-        const sample = makeCrashStore(host.directory).recent("samples", 1)[0] as Record<
-          string,
-          any
-        >;
+        const store = yield* openStore(host.directory);
+        const [sample] = (yield* Effect.promise(() => store.recent("samples", 1))) as [
+          Record<string, any>,
+        ];
+        assert.isNumber(sample.diskWriteMaxMs);
         assert.isNumber(sample.loopDelayP99Ms);
         assert.isAtLeast(sample.loopDelayP99Ms, 0);
         assert.deepInclude(sample.server, {
@@ -388,6 +403,40 @@ describe("CrashRecorder", () => {
           pressure: { some: 3.5 },
         });
       }),
+  );
+
+  it.effect("never waits for the disk on the server's thread, from start to stop", () =>
+    Effect.gen(function* () {
+      const host = yield* makeHost;
+      const calls = yield* recordSyncDiskCalls(host.root);
+      yield* Effect.scoped(
+        Effect.gen(function* () {
+          const recorder = yield* start(host, { roots: undefined });
+          yield* recorder.connectionOpened;
+          yield* recorder.connectionClosed({ endedBy: "socket-close", closeCode: 1006 });
+          yield* TestClock.adjust("5 seconds");
+          yield* recorder.sample;
+        }),
+      );
+
+      assert.deepEqual(calls, []);
+      assert.lengthOf(yield* events(host, "ws_disconnect"), 1);
+    }).pipe(Effect.provideService(HostProcess.Platform, "win32")),
+  );
+
+  it.effect("records the available memory where there is no /proc", () =>
+    Effect.gen(function* () {
+      const host = yield* makeHost;
+      const recorder = yield* start(host, { roots: undefined });
+
+      const { incidents } = yield* recorder.summary(1);
+      assert.deepInclude(incidents[0], { type: "server_start", anonBytes: undefined });
+      const store = yield* openStore(host.directory);
+      const [sample] = (yield* Effect.promise(() => store.recent("samples", 1))) as [
+        Record<string, any>,
+      ];
+      assert.isAbove(sample.memory.memAvailableBytes, 0);
+    }).pipe(Effect.provideService(HostProcess.Platform, "win32")),
   );
 });
 
@@ -427,20 +476,51 @@ describe("crash recorder store", () => {
         segmentBytes: 1_000,
         segmentMs: 3_600_000,
         maxAgeMs: 7 * day,
+        maxWaitingBytes: 10_000,
       };
-      const store = makeCrashStore(directory, limits);
+      const store = yield* openStore(directory, limits);
       for (let index = 0; index < 200; index++) {
         store.append("samples", { index, text: "é".repeat(100) }, index);
         store.append("events", { index }, index);
         store.append("incidents", { index }, index);
+        yield* Effect.promise(store.flush);
         assert.isAtMost(directorySize(directory), 5_000);
       }
-      assert.deepInclude(store.recent("samples", 1)[0], { index: 199 });
+      const [newest] = yield* Effect.promise(() => store.recent("samples", 1));
+      assert.deepInclude(newest, { index: 199 });
 
       // A restart counts what is already there, and a week later only new records remain.
-      const reopened = makeCrashStore(directory, limits);
+      const reopened = yield* openStore(directory, limits);
       reopened.append("samples", { index: 200 }, 8 * day);
-      assert.deepEqual(reopened.recent("samples", 10), [{ index: 200 }]);
+      assert.deepEqual(yield* Effect.promise(() => reopened.recent("samples", 10)), [
+        { index: 200 },
+      ]);
+    }),
+  );
+
+  it.effect("keeps the newest records in order when the disk falls behind, and says so", () =>
+    Effect.gen(function* () {
+      const { directory } = yield* makeHost;
+      const errors: unknown[] = [];
+      const store = yield* Effect.promise(() =>
+        openCrashStore(directory, {
+          limits: {
+            maxBytes: { samples: 10_000, events: 10_000, incidents: 10_000 },
+            segmentBytes: 10_000,
+            segmentMs: 3_600_000,
+            maxAgeMs: 86_400_000,
+            maxWaitingBytes: 3 * Buffer.byteLength('{"index":10}\n'),
+          },
+          onError: (error) => errors.push(error),
+        }),
+      );
+      // No write can finish before this loop ends, as during a disk hold.
+      for (let index = 10; index < 60; index++) store.append("samples", { index }, index);
+
+      const kept = yield* Effect.promise(() => store.recent("samples", 100));
+      // The first was already being written.
+      assert.deepEqual(kept, [{ index: 59 }, { index: 58 }, { index: 57 }, { index: 10 }]);
+      assert.isAbove(errors.length, 0);
     }),
   );
 });

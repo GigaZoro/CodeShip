@@ -34,6 +34,7 @@ import * as Logger from "effect/Logger";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import { ChildProcessSpawner } from "effect/process";
+import * as Queue from "effect/Queue";
 import * as Semaphore from "effect/Semaphore";
 import * as TestClock from "effect/testing/TestClock";
 
@@ -2731,6 +2732,7 @@ describe("RepoConcurrencyAdmission.check", () => {
         const envMissingTool = EnvironmentId.make("env:missing-tool");
         const envFailing = EnvironmentId.make("env:failing");
         const envTimedOut = EnvironmentId.make("env:timed-out");
+        const started = yield* Deferred.make<void>();
         const stalled = yield* Deferred.make<never>();
         const probed: Array<EnvironmentId> = [];
 
@@ -2746,7 +2748,11 @@ describe("RepoConcurrencyAdmission.check", () => {
           ],
           onPeerCallIfAvailable: (environmentId) => {
             probed.push(environmentId);
-            if (environmentId === envTimedOut) return Deferred.await(stalled);
+            if (environmentId === envTimedOut) {
+              return Deferred.succeed(started, undefined).pipe(
+                Effect.andThen(Deferred.await(stalled)),
+              );
+            }
             if (environmentId === envMissingTool) return Effect.succeedNone;
             if (environmentId === envOld) return Effect.succeedSome({ providers: [] });
             if (environmentId === envFailing) {
@@ -2769,6 +2775,7 @@ describe("RepoConcurrencyAdmission.check", () => {
           return yield* admission.check({ projectId: TARGET_PROJECT_ID });
         }).pipe(Effect.provide(layer), Effect.forkChild);
 
+        yield* Deferred.await(started);
         yield* TestClock.adjust(Duration.millis(1500));
         const decision = yield* Fiber.join(fiber);
 
@@ -3430,6 +3437,7 @@ describe("RepoConcurrencyAdmission.check", () => {
     "keeps a peer's last answered count when its probe later times out, until the reuse window passes or the peer refuses",
     () =>
       Effect.gen(function* () {
+        const started = yield* Queue.unbounded<void>();
         const stalled = yield* Deferred.make<never>();
         let peer: "answering" | "stalled" | "refusing" = "answering";
         const links = [makeLink(PEER_A_ID, { label: "Zoro-PC" })];
@@ -3444,7 +3452,7 @@ describe("RepoConcurrencyAdmission.check", () => {
                   },
                 })
               : peer === "stalled"
-                ? Deferred.await(stalled)
+                ? Queue.offer(started, undefined).pipe(Effect.andThen(Deferred.await(stalled)))
                 : Effect.fail(
                     new OrchestratorMcpFailure({ code: "capability_denied", message: "revoked" }),
                   ),
@@ -3456,6 +3464,7 @@ describe("RepoConcurrencyAdmission.check", () => {
             const fiber = yield* admission
               .check({ projectId: TARGET_PROJECT_ID, requestedCount: 2 })
               .pipe(Effect.forkChild);
+            yield* Queue.take(started);
             yield* TestClock.adjust(Duration.millis(1500));
             return yield* Fiber.join(fiber);
           });
@@ -3947,6 +3956,7 @@ describe("RepoConcurrencyAdmission.check", () => {
           archivedAt: null,
           createdAt: DateTime.makeUnsafe("2026-11-28T00:00:00Z"),
         }) as OrchestrationV2AppThread;
+      const started = yield* Queue.unbounded<void>();
       const deps = makeAdmissionDependencies({
         worktrees: [landed, merged, dirty, busy, unlanded].map((threadId) => ({
           threadId,
@@ -4041,17 +4051,20 @@ describe("RepoConcurrencyAdmission.check", () => {
         Layer.provide(
           Layer.mock(GitWorkflowService.GitWorkflowService)({
             unmergedWork: ({ cwd, remoteDefault }) =>
-              Effect.succeed({
-                refName: "topic",
-                changedFileCount: cwd === `/worktrees/${dirty}` ? 1 : 0,
-                unmergedCommitCount:
-                  cwd === `/worktrees/${unlanded}` ||
-                  (cwd === `/worktrees/${merged}` &&
-                    remoteDefault?.mergedPullRequestRepositoryKey !==
-                      "github.com/gigazoro/codeship")
-                    ? 1
-                    : 0,
-              }).pipe(Effect.delay("100 millis")),
+              Queue.offer(started, undefined).pipe(
+                Effect.andThen(Effect.sleep("100 millis")),
+                Effect.as({
+                  refName: "topic",
+                  changedFileCount: cwd === `/worktrees/${dirty}` ? 1 : 0,
+                  unmergedCommitCount:
+                    cwd === `/worktrees/${unlanded}` ||
+                    (cwd === `/worktrees/${merged}` &&
+                      remoteDefault?.mergedPullRequestRepositoryKey !==
+                        "github.com/gigazoro/codeship")
+                      ? 1
+                      : 0,
+                }),
+              ),
           }),
         ),
       );
@@ -4060,6 +4073,7 @@ describe("RepoConcurrencyAdmission.check", () => {
         const check = yield* admission
           .check({ projectId: TARGET_PROJECT_ID })
           .pipe(Effect.forkChild);
+        yield* Queue.takeN(started, 4);
         yield* TestClock.adjust("100 millis");
         return yield* Fiber.join(check);
       }).pipe(
@@ -4095,6 +4109,7 @@ describe("RepoConcurrencyAdmission.check", () => {
         wakeReason: null,
       };
       const worktrees = [initial];
+      const started = yield* Queue.unbounded<void>();
       const firstCheck = yield* Deferred.make<void>();
       const secondCheck = yield* Deferred.make<void>();
       const deps = makeAdmissionDependencies({
@@ -4116,19 +4131,22 @@ describe("RepoConcurrencyAdmission.check", () => {
       const worktreeCapacity = RepoWorktreeCapacity.layer.pipe(
         Layer.provide(
           Layer.mock(GitWorkflowService.GitWorkflowService)({
-            unmergedWork: () => {
-              const clean = { refName: "topic", changedFileCount: 0, unmergedCommitCount: 0 };
-              switch (worktrees[0]?.revision) {
-                case "first":
-                  return Deferred.await(firstCheck).pipe(Effect.as(clean));
-                case "after another turn":
-                  return Deferred.await(secondCheck).pipe(
-                    Effect.as({ ...clean, changedFileCount: 1 }),
-                  );
-                default:
-                  return Effect.succeed(clean).pipe(Effect.delay("100 millis"));
-              }
-            },
+            unmergedWork: () =>
+              Queue.offer(started, undefined).pipe(
+                Effect.andThen(() => {
+                  const clean = { refName: "topic", changedFileCount: 0, unmergedCommitCount: 0 };
+                  switch (worktrees[0]?.revision) {
+                    case "first":
+                      return Deferred.await(firstCheck).pipe(Effect.as(clean));
+                    case "after another turn":
+                      return Deferred.await(secondCheck).pipe(
+                        Effect.as({ ...clean, changedFileCount: 1 }),
+                      );
+                    default:
+                      return Effect.succeed(clean).pipe(Effect.delay("100 millis"));
+                  }
+                }),
+              ),
           }),
         ),
       );
@@ -4137,6 +4155,7 @@ describe("RepoConcurrencyAdmission.check", () => {
         const fiber = yield* admission
           .check({ projectId: TARGET_PROJECT_ID })
           .pipe(Effect.timeoutOption("500 millis"), Effect.forkChild);
+        yield* Queue.take(started);
         yield* TestClock.adjust("500 millis");
         const decision = yield* Fiber.join(fiber);
         assert.isTrue(Option.isSome(decision));
@@ -4152,6 +4171,7 @@ describe("RepoConcurrencyAdmission.check", () => {
 
         worktrees[0] = { ...initial, revision: "after another turn" };
         const pending = yield* check.pipe(Effect.forkChild);
+        yield* Queue.take(started);
         yield* TestClock.adjust("250 millis");
         const revised = yield* Fiber.join(pending);
         assert.equal(revised.activeCount, 1);
@@ -4162,6 +4182,7 @@ describe("RepoConcurrencyAdmission.check", () => {
 
         worktrees[0] = { ...initial, revision: "landed in a later turn" };
         const promptCheck = yield* check.pipe(Effect.forkChild);
+        yield* Queue.take(started);
         yield* TestClock.adjust("100 millis");
         assert.equal((yield* Fiber.join(promptCheck)).activeCount, 0);
       }).pipe(

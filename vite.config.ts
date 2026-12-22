@@ -433,6 +433,18 @@ export default defineConfig({
         rules: { "t3code/no-provider-driver-branching": "error" },
       },
       {
+        // A t3 command under cli/ runs in a process of its own, where a slow disk holds up nobody else.
+        files: ["apps/server/src/**", "packages/**/src/**"],
+        excludeFiles: [
+          "apps/server/src/cli/**",
+          "packages/provider-testing/**",
+          "**/*.{test,spec,testkit}.{ts,tsx}",
+          "**/{test,tests,testkit,testing,testUtils,testFixtures,fixtures}/**",
+          "**/*TestHarness.ts",
+        ],
+        rules: { "t3code/no-sync-disk-io-in-server": "error" },
+      },
+      {
         files: ["packages/client-runtime/src/state/**", "apps/{web,mobile,desktop}/src/**"],
         rules: { "t3code/no-rpc-permission-bypass": ["error", { allowRawClientAccess: false }] },
       },
