@@ -1207,7 +1207,7 @@ const make = Effect.gen(function* () {
                     baseRefName,
                     path: null,
                   },
-                  { progress },
+                  { progress, ...(generatedTemporaryBranch ? { disposableOwner: threadId } : {}) },
                 )
                 .pipe(
                   Effect.catchIf(

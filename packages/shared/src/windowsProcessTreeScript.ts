@@ -200,6 +200,30 @@ export const windowsStopTreeArgs = (root: WindowsProcessTreeRoot): Array<string>
   stopTreeArgs(stopTreeCall(root));
 
 /**
+ * PowerShell arguments that probe whether any process in `root`'s Windows process tree (the root
+ * itself if it matches its creation window, or any live descendant started within that lifetime)
+ * is still running. Prints `running` or `stopped` and exits non-zero on CIM/query failure.
+ */
+export const windowsProcessTreeRunningArgs = (root: WindowsProcessTreeRoot): Array<string> => {
+  const from = root.created === "unknown" ? root.since : root.created.from;
+  const to = root.created === "unknown" ? "[double]::PositiveInfinity" : root.created.to;
+  const ended = root.ended === "running" ? "[double]::PositiveInfinity" : root.ended;
+  const later = root.later === undefined ? "[double]::PositiveInfinity" : root.later;
+  const script = [
+    "$ErrorActionPreference = 'Stop'",
+    WINDOWS_PROCESS_TREE_FUNCTIONS,
+    `$since = ${root.since} - ${WINDOWS_PROCESS_CLOCK_SKEW_MS}`,
+    `$from = ${from} - ${WINDOWS_PROCESS_CLOCK_SKEW_MS}`,
+    `$to = ${to} + ${WINDOWS_PROCESS_CLOCK_SKEW_MS}`,
+    `$ended = ${ended} + ${WINDOWS_PROCESS_CLOCK_SKEW_MS}`,
+    "$all = @(Get-CimInstance Win32_Process -ErrorAction Stop)",
+    `$targets = Get-T3ProcessTree $all ${root.pid} $since $from $to $ended $false ${later}`,
+    "if ($targets -and $targets.Count -gt 0) { Write-Output 'running' } else { Write-Output 'stopped' }",
+  ].join("\n");
+  return ["-NoProfile", "-NonInteractive", "-Command", script];
+};
+
+/**
  * Call just before a spawn; what it returns gives the process's root once its pid is known. What the
  * spawner does before the process starts, such as checking its cwd, widens by its length the time in
  * which a child the pid's last holder started counts for an ended root's.

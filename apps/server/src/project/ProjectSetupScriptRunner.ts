@@ -27,6 +27,7 @@ import * as ProjectionStore from "../orchestration-v2/ProjectionStore.ts";
 import * as HostResources from "../resourceTelemetry/HostResources.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import * as TerminalManager from "../terminal/Manager.ts";
+import { SETUP_ATTEMPT_ENV_VAR } from "../workspace/setupClaimProof.ts";
 import { BRACKETED_PASTE_ON, lineEditorReading } from "../terminal/lineEditor.ts";
 import * as ProjectService from "./ProjectService.ts";
 import * as T3ProjectFileLoader from "./T3ProjectFileLoader.ts";
@@ -45,7 +46,8 @@ export interface ProjectSetupScriptRunnerResultStarted {
   readonly async: boolean;
   /** Null exit code means the terminal exited or closed before the sentinel. */
   readonly completion?: Effect.Effect<ProjectSetupScriptCompletion>;
-  readonly cancel?: Effect.Effect<void>;
+  /** Stops the setup writer and terminal; returns true only when termination is confirmed. */
+  readonly cancel?: Effect.Effect<boolean>;
 }
 
 export interface ProjectSetupScriptCompletion {
@@ -76,6 +78,21 @@ export interface ProjectSetupScriptRunnerInput {
   readonly projectId?: string;
   readonly projectCwd?: string;
   readonly worktreePath: string;
+  readonly beforeDispatch?: (
+    id: string,
+    command: string,
+    terminal: string,
+  ) => Effect.Effect<boolean>;
+  readonly beforeWrite?: (
+    pid: number | null,
+    meta?: {
+      readonly jobControlSafe: boolean;
+      readonly lockFile: string | null;
+      readonly envMarker: boolean;
+    },
+  ) => Effect.Effect<boolean>;
+  readonly setupLockFile?: string;
+  readonly setupAttemptToken?: string;
   readonly trigger?: "setup" | "settle";
   readonly project?: {
     readonly id: ProjectId;
@@ -207,12 +224,26 @@ function encodePosixScript(text: string): string {
   return encoded;
 }
 
+const SAFE_ATTEMPT_TOKEN = /^[a-zA-Z0-9_-]+$/;
+
 // Line editors run each submitted line on its own, so every line must be a complete command.
-function wrapPosixCommand(command: string, sentinel: string): string {
+function wrapPosixCommand(
+  command: string,
+  sentinel: string,
+  lockFile?: string,
+  attemptToken?: string,
+): string {
   const normalized = command.replace(/\r\n/g, "\n");
-  // The `_` suffix keeps trailing newlines; the subshell contains exits and syntax errors.
+  const lockRedirect = lockFile ? ` 9>'${lockFile.replaceAll("'", "'\\''")}'` : "";
+  const envExport =
+    attemptToken && SAFE_ATTEMPT_TOKEN.test(attemptToken)
+      ? `export ${SETUP_ATTEMPT_ENV_VAR}='${attemptToken}'; `
+      : "";
+  // Disable job control for the setup subshell, export the per-attempt marker inherited by
+  // detached descendants by default, and redirect FD 9 onto the attempt lockfile as defense in
+  // depth for shell-spawned binaries whose environments are restricted on macOS.
   const evaluate = (payload: string) =>
-    `( __t3_command=$(printf '%b_' ${payload}); eval "\${__t3_command%_}" ); printf '\\n${sentinel}%s\\n' "$?"`;
+    `case $- in *m*) __t3_m=1; set +m;; *) __t3_m=;; esac; ( ${envExport}__t3_command=$(printf '%b_' ${payload}); eval "\${__t3_command%_}" )${lockRedirect}; __t3_rc=$?; [ -n "$__t3_m" ] && set -m; unset __t3_m; printf '\\n${sentinel}%s\\n' "$__t3_rc"`;
   const inline = evaluate(`'${encodePosixScript(normalized)}'`);
   if (utf8.encode(` ${inline}\r`).byteLength <= POSIX_MAX_LINE_BYTES) return inline;
 
@@ -242,29 +273,38 @@ function wrapCommandForCompletion(
   command: string,
   shell: CompletionShell,
   sentinel: string,
+  lockFile?: string,
+  attemptToken?: string,
 ): string {
+  const safeToken = attemptToken && SAFE_ATTEMPT_TOKEN.test(attemptToken) ? attemptToken : null;
   const body = command.replace(/\r?\n/g, "\r");
   switch (shell) {
     case "powershell":
+      if (safeToken) {
+        return `$__t3_prev = $env:${SETUP_ATTEMPT_ENV_VAR}; $env:${SETUP_ATTEMPT_ENV_VAR} = '${safeToken}'; $global:LASTEXITCODE = $null; try { & {\r${body}\r} } finally { if ($null -eq $__t3_prev) { Remove-Item Env:${SETUP_ATTEMPT_ENV_VAR} -ErrorAction SilentlyContinue } else { $env:${SETUP_ATTEMPT_ENV_VAR} = $__t3_prev } }; if ($null -ne $LASTEXITCODE) { $__t3c = $LASTEXITCODE } elseif ($?) { $__t3c = 0 } else { $__t3c = 1 }; Write-Host "${sentinel}$__t3c"`;
+      }
       return `$global:LASTEXITCODE = $null; & {\r${body}\r}; if ($null -ne $LASTEXITCODE) { $__t3c = $LASTEXITCODE } elseif ($?) { $__t3c = 0 } else { $__t3c = 1 }; Write-Host "${sentinel}$__t3c"`;
     case "fish":
-      return `begin\r${body}\rend; printf '\\n${sentinel}%s\\n' $status`;
+      return safeToken
+        ? `begin\rset -lx ${SETUP_ATTEMPT_ENV_VAR} '${safeToken}'\r${body}\rend; printf '\\n${sentinel}%s\\n' $status`
+        : `begin\r${body}\rend; printf '\\n${sentinel}%s\\n' $status`;
     case "nushell": {
       const escaped = command.replace(/["\\\x00-\x1f]/g, (char) =>
         char === '"' || char === "\\" ? `\\${char}` : `\\u{${char.charCodeAt(0).toString(16)}}`,
       );
+      const envPrefix = safeToken ? `$env.${SETUP_ATTEMPT_ENV_VAR} = '${safeToken}'; ` : "";
       // Nu resolves imports before running cd; source a file rooted in the worktree.
       return [
         "$env.LAST_EXIT_CODE = 0",
         "let __t3f = try { mktemp --tmpdir-path $env.T3CODE_WORKTREE_PATH --suffix .nu .t3-setup-XXXXXXXX } catch {|e| print -e $e.msg; null }",
-        `if $__t3f == null { $env.LAST_EXIT_CODE = 1 } else { try { [$"rm --permanent ($__t3f | to nuon)" "${escaped}"] | str join (char newline) | save --force --raw $__t3f; ^$nu.current-exe --login --commands $"cd $env.T3CODE_WORKTREE_PATH; source ($__t3f | to nuon)" } catch {|e| if $e != null and $e.exit_code? == null { print -e $e.msg }; if $env.LAST_EXIT_CODE == 0 { $env.LAST_EXIT_CODE = 1 } } }`,
+        `if $__t3f == null { $env.LAST_EXIT_CODE = 1 } else { try { [$"rm --permanent ($__t3f | to nuon)" "${escaped}"] | str join (char newline) | save --force --raw $__t3f; ^$nu.current-exe --login --commands $"${envPrefix}cd $env.T3CODE_WORKTREE_PATH; source ($__t3f | to nuon)" } catch {|e| if $e != null and $e.exit_code? == null { print -e $e.msg }; if $env.LAST_EXIT_CODE == 0 { $env.LAST_EXIT_CODE = 1 } } }`,
         "let __t3c = $env.LAST_EXIT_CODE",
         "try { if $__t3f != null and ($__t3f | path exists) { rm --permanent $__t3f } } catch {|e| print -e $e.msg }",
         `print $"\\n${sentinel}($__t3c)"`,
       ].join("; ");
     }
     case "posix":
-      return wrapPosixCommand(command, sentinel);
+      return wrapPosixCommand(command, sentinel, lockFile, safeToken ?? undefined);
   }
 }
 
@@ -551,18 +591,37 @@ export const make = Effect.gen(function* () {
       trigger === "settle"
         ? `settle-${script.id}-${(yield* random.uuidV4()).slice(0, 8)}`
         : `setup-${script.id}`;
-    // A surviving setup shell may still hold a deleted worktree directory.
+    if (
+      input.beforeDispatch &&
+      !(yield* input.beforeDispatch(script.id, script.command, terminalId))
+    ) {
+      return yield* new ProjectSetupScriptOperationError({
+        ...errorContext,
+        operation: "openTerminal",
+        cause: "Setup already started or the checkout changed.",
+      });
+    }
+    // A surviving setup shell may still hold a deleted worktree directory or run an earlier setup.
     if (trigger === "setup") {
-      yield* terminalManager.close({ threadId: input.threadId, terminalId }).pipe(
-        Effect.mapError(
-          (cause) =>
-            new ProjectSetupScriptOperationError({
-              ...errorContext,
-              operation: "openTerminal",
-              cause,
-            }),
-        ),
-      );
+      const stopped = yield* terminalManager
+        .closeAndConfirmStopped({ threadId: input.threadId, terminalId })
+        .pipe(
+          Effect.mapError(
+            (cause) =>
+              new ProjectSetupScriptOperationError({
+                ...errorContext,
+                operation: "openTerminal",
+                cause,
+              }),
+          ),
+        );
+      if (!stopped) {
+        return yield* new ProjectSetupScriptOperationError({
+          ...errorContext,
+          operation: "openTerminal",
+          cause: "An earlier setup terminal could not be confirmed stopped.",
+        });
+      }
     }
     const cwd = input.worktreePath;
     const env = {
@@ -596,51 +655,83 @@ export const make = Effect.gen(function* () {
       terminalId,
       onStartupPrompt: observed?.flushPartialLine ?? Effect.void,
     });
-    const { completionShell, commandLine } = yield* Effect.gen(function* () {
-      const shell = yield* terminalManager
-        .open({
-          threadId: input.threadId,
-          terminalId,
-          stopOnSettle: script.stopOnSettle ?? false,
-          cwd,
-          worktreePath: input.worktreePath,
-          env: { ...env, NO_COLOR: "1", FORCE_COLOR: "0" },
-        })
-        .pipe(
-          Effect.andThen(() =>
-            terminalManager
-              .getShell({ threadId: input.threadId, terminalId })
-              .pipe(Effect.catchTags({ TerminalNotRunningError: () => Effect.succeed(null) })),
-          ),
-          Effect.mapError(
-            (cause) =>
-              new ProjectSetupScriptOperationError({
-                ...errorContext,
-                operation: "openTerminal",
-                cause,
-              }),
-          ),
-        );
-      if (shell === null) {
-        yield* observed?.abandon ?? Effect.void;
-        return { completionShell: null, commandLine: null };
-      }
-      const completionShell = resolveCompletionShell(shell);
-      let commandLine = script.command;
-      if (observe && completionToken && (completionShell !== null || input.observeCompletion)) {
-        if (completionShell === null) {
-          yield* terminalManager.closeIdle({ threadId: input.threadId, terminalId });
-          return yield* new ProjectSetupScriptUnsupportedShellError({ shell });
+    const { completionShell, commandLine, pid, lockFile, envMarker } = yield* Effect.gen(
+      function* () {
+        const opened = yield* terminalManager
+          .open({
+            threadId: input.threadId,
+            terminalId,
+            stopOnSettle: script.stopOnSettle ?? false,
+            cwd,
+            worktreePath: input.worktreePath,
+            env: { ...env, NO_COLOR: "1", FORCE_COLOR: "0" },
+          })
+          .pipe(
+            Effect.mapError(
+              (cause) =>
+                new ProjectSetupScriptOperationError({
+                  ...errorContext,
+                  operation: "openTerminal",
+                  cause,
+                }),
+            ),
+          );
+        const shell = yield* terminalManager
+          .getShell({ threadId: input.threadId, terminalId })
+          .pipe(
+            Effect.catchTags({ TerminalNotRunningError: () => Effect.succeed(null) }),
+            Effect.mapError(
+              (cause) =>
+                new ProjectSetupScriptOperationError({
+                  ...errorContext,
+                  operation: "openTerminal",
+                  cause,
+                }),
+            ),
+          );
+        if (shell === null) {
+          yield* observed?.abandon ?? Effect.void;
+          return {
+            completionShell: null,
+            commandLine: null,
+            pid: opened.pid,
+            lockFile: null,
+            envMarker: false,
+          };
         }
-        commandLine = wrapCommandForCompletion(
-          script.command,
+        const completionShell = resolveCompletionShell(shell);
+        let commandLine = script.command;
+        let usedLockFile: string | null = null;
+        let usedEnvMarker = false;
+        if (observe && completionToken && (completionShell !== null || input.observeCompletion)) {
+          if (completionShell === null) {
+            yield* terminalManager.closeIdle({ threadId: input.threadId, terminalId });
+            return yield* new ProjectSetupScriptUnsupportedShellError({ shell });
+          }
+          usedLockFile = completionShell === "posix" ? (input.setupLockFile ?? null) : null;
+          const validToken =
+            input.setupAttemptToken && SAFE_ATTEMPT_TOKEN.test(input.setupAttemptToken)
+              ? input.setupAttemptToken
+              : undefined;
+          usedEnvMarker = validToken !== undefined;
+          commandLine = wrapCommandForCompletion(
+            script.command,
+            completionShell,
+            completionSentinel(completionToken),
+            usedLockFile ?? undefined,
+            validToken,
+          );
+        }
+        echoedWrapperLines.push(...commandLine.split("\r").filter((line) => line.length > 0));
+        return {
           completionShell,
-          completionSentinel(completionToken),
-        );
-      }
-      echoedWrapperLines.push(...commandLine.split("\r").filter((line) => line.length > 0));
-      return { completionShell, commandLine };
-    }).pipe(
+          commandLine,
+          pid: opened.pid,
+          lockFile: usedLockFile,
+          envMarker: usedEnvMarker,
+        };
+      },
+    ).pipe(
       Effect.onError(() =>
         Effect.sync(() => {
           observed?.unsubscribe();
@@ -657,18 +748,30 @@ export const make = Effect.gen(function* () {
         : readiness.wait
     ).pipe(
       Effect.flatMap((shell) =>
-        shell === "exited" || commandLine === null
-          ? Effect.void
-          : terminalManager.write({
-              threadId: input.threadId,
-              terminalId,
-              // macOS zsh garbles long typed-ahead multiline input; a live line editor takes it as one paste.
-              data: projectScriptTerminalInput(
-                shell === "ready" && completionShell === "posix" && commandLine.includes("\r")
-                  ? `\x1b[200~${commandLine.replaceAll("\r", "\n")}\x1b[201~`
-                  : commandLine,
-              ),
-            }),
+        Effect.gen(function* () {
+          if (shell === "exited" || commandLine === null) return;
+          if (
+            input.beforeWrite &&
+            !(yield* input.beforeWrite(pid, {
+              jobControlSafe: completionShell === "posix",
+              lockFile,
+              envMarker,
+            }))
+          ) {
+            yield* observed?.abandon ?? Effect.void;
+            return;
+          }
+          yield* terminalManager.write({
+            threadId: input.threadId,
+            terminalId,
+            // macOS zsh garbles long typed-ahead multiline input; a live line editor takes it as one paste.
+            data: projectScriptTerminalInput(
+              shell === "ready" && completionShell === "posix" && commandLine.includes("\r")
+                ? `\x1b[200~${commandLine.replaceAll("\r", "\n")}\x1b[201~`
+                : commandLine,
+            ),
+          });
+        }),
       ),
       Effect.catchCause((cause) =>
         Effect.logWarning("project script command was not written", {
@@ -701,20 +804,30 @@ export const make = Effect.gen(function* () {
             Effect.forkIn(serviceScope, { startImmediately: true }),
           )
         : undefined;
+    // Interrupting the writer waits out a running beforeWrite, so the caller's claim is final.
+    const stopWriter = Fiber.interrupt(commandWriter).pipe(
+      Effect.andThen(Effect.sync(() => readiness.unsubscribe())),
+    );
+    const stop = stopWriter.pipe(
+      Effect.andThen(installReservation ? Fiber.interrupt(installReservation) : Effect.void),
+      Effect.andThen(completionFiber ? Fiber.interrupt(completionFiber) : Effect.void),
+      Effect.andThen(
+        terminalManager.closeAndConfirmStopped({ threadId: input.threadId, terminalId }).pipe(
+          Effect.catch((cause) =>
+            Effect.logWarning("Could not confirm setup terminal stopped", {
+              ...errorContext,
+              terminalId,
+              cause,
+            }).pipe(Effect.as(false)),
+          ),
+        ),
+      ),
+    );
     const completion = completionFiber
       ? Fiber.join(completionFiber).pipe(
           Effect.tap(() => (installReservation ? Fiber.join(installReservation) : Effect.void)),
-          Effect.onInterrupt(() =>
-            Fiber.interrupt(commandWriter).pipe(
-              Effect.andThen(
-                installReservation ? Fiber.interrupt(installReservation) : Effect.void,
-              ),
-              Effect.andThen(Fiber.interrupt(completionFiber)),
-              Effect.andThen(Effect.sync(() => readiness.unsubscribe())),
-              Effect.andThen(terminalManager.close({ threadId: input.threadId, terminalId })),
-              Effect.ignore,
-            ),
-          ),
+          Effect.onInterrupt(() => stop.pipe(Effect.asVoid)),
+          Effect.ensuring(stopWriter),
           Effect.tap(({ exitCode }) =>
             exitCode === 0
               ? terminalManager.closeIdle({ threadId: input.threadId, terminalId })
@@ -734,9 +847,7 @@ export const make = Effect.gen(function* () {
       ...(completion && input.observeCompletion
         ? {
             completion,
-            cancel: terminalManager
-              .close({ threadId: input.threadId, terminalId })
-              .pipe(Effect.ignore({ log: true })),
+            cancel: stop,
           }
         : {}),
     } as const;

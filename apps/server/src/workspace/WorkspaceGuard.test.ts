@@ -6,7 +6,7 @@ import * as NodePath from "node:path";
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, describe, it } from "@effect/vitest";
-import { CommandId, ProjectId, ThreadId } from "@t3tools/contracts/baseSchemas";
+import { CommandId, ProjectId, RunId, ThreadId } from "@t3tools/contracts/baseSchemas";
 import { GitCommandError } from "@t3tools/contracts/git";
 import type { OrchestrationV2ThreadShell } from "@t3tools/contracts/orchestrationV2";
 import type { Project } from "@t3tools/contracts/project";
@@ -45,6 +45,7 @@ import * as TaskFolders from "./TaskFolders.ts";
 import * as WorkspaceGuard from "./WorkspaceGuard.ts";
 import { MANAGED_WORKTREE_LOCK_REASON } from "./WorkspaceGuard.ts";
 import {
+  encodeRequest,
   makeWorktreeOwnershipStore,
   WorktreeOwnershipError,
   WorktreeOwnershipStore,
@@ -734,6 +735,68 @@ describe.skipIf(isWindowsHost)("WorkspaceGuard", () => {
         }).pipe(Effect.provide(layerGuardWithStore)),
     );
 
+    it.effect.each(["send", "turn-start", "fork", "rollback", "terminal"] as const)(
+      "wakes an offline saved checkout exactly once for concurrent %s requests",
+      (entryPoint) =>
+        Effect.gen(function* () {
+          const root = makeRepo();
+          const { worktreesDir } = yield* ServerConfig.ServerConfig;
+          const worktreePath = NodePath.join(worktreesDir, "project", "sleeping-" + entryPoint);
+          const branch = "feat/sleeping";
+          const thread = threadAt(worktreePath, branch);
+          git(root, "worktree", "add", "-q", "-b", branch, worktreePath);
+          const head = commit(worktreePath, "unfinished");
+          const generation = "a".repeat(64);
+          const durableRef = `refs/archive/t3-saved/${generation}/${head}`;
+          git(root, "update-ref", durableRef, head);
+          git(root, "worktree", "remove", worktreePath);
+          const store = yield* WorktreeOwnershipStore;
+          const request = {
+            worktreePath,
+            branch,
+            head,
+            durableRef,
+            threadId: thread.id,
+            runId: RunId.make("finished"),
+            identity: "v2/original",
+            directoryIdentity: "v2/directory",
+            savedWork: { generation, projectId, common: NodePath.join(root, ".git") },
+          };
+          const requestJson = yield* encodeRequest(request);
+          yield* store.queueRelease({ request, requestJson });
+          yield* store.setReleaseStage({
+            worktreePath,
+            state: "released",
+            releaseStage: "released",
+            expectedRequestJson: requestJson,
+          });
+          const guard = yield* WorkspaceGuard.WorkspaceGuard;
+          assert.isTrue(
+            Exit.isFailure(
+              yield* Effect.exit(guard.ensure(thread, { entryPoint, readOnly: true })),
+            ),
+          );
+          assert.isFalse(NodeFS.existsSync(worktreePath));
+          yield* Effect.all(
+            [guard.ensure(thread, { entryPoint }), guard.ensure(thread, { entryPoint })],
+            { concurrency: 2 },
+          );
+          assert.strictEqual(git(worktreePath, "rev-parse", "HEAD"), head);
+          assert.strictEqual(git(worktreePath, "branch", "--show-current"), branch);
+          assert.strictEqual(git(root, "branch", "--show-current"), "main");
+          assert.strictEqual((yield* store.getWorkspace(worktreePath))?.releaseStage, "setup");
+          git(worktreePath, "switch", "-c", "replacement");
+          assert.isTrue(
+            Exit.isFailure(yield* Effect.exit(guard.ensure(thread, { entryPoint: "terminal" }))),
+          );
+          git(worktreePath, "switch", branch);
+          git(root, "update-ref", "-d", durableRef);
+          assert.isTrue(
+            Exit.isFailure(yield* Effect.exit(guard.ensure(thread, { entryPoint: "fork" }))),
+          );
+        }).pipe(Effect.provide(layerGuardWithStore)),
+    );
+
     it.effect.each(["fork", "terminal", "rollback"] as const)(
       "%s cannot enter locally saved work before setup completes",
       (entryPoint) =>
@@ -800,7 +863,26 @@ describe.skipIf(isWindowsHost)("WorkspaceGuard", () => {
           const { worktreePath, thread } = yield* missingWorktree(`feat/queued-${state}`);
           const store = yield* WorktreeOwnershipStore;
           yield* store.upsertWorkspace({ worktreePath });
-          yield* store.setReleaseStage({ worktreePath, state, releaseStage: "queued" });
+          yield* store.setReleaseStage({
+            worktreePath,
+            state: state === "releasing" ? "active" : state,
+            releaseStage: "queued",
+          });
+          if (state === "releasing") {
+            yield* store.queueRelease({
+              request: {
+                worktreePath,
+                branch: thread.branch!,
+                head: "a".repeat(40),
+                durableRef: "refs/heads/main",
+                identity: "v2/original",
+                threadId: thread.id,
+                runId: RunId.make("finished"),
+              },
+            });
+            const claim = yield* store.claimRelease({ worktreePath, stage: "releasing" });
+            assert.isTrue(claim.claimed);
+          }
           const guard = yield* WorkspaceGuard.WorkspaceGuard;
 
           const exit = yield* Effect.exit(
@@ -1361,11 +1443,14 @@ describe.skipIf(isWindowsHost)("WorkspaceGuard", () => {
         const store = yield* WorktreeOwnershipStore;
 
         assert.deepEqual(reasons, ["human_locked", "circuit_open", "human_locked"]);
-        assert.strictEqual(yield* store.readRecoveryBreaker(worktreePath), "feat/breaker@unknown");
+        assert.match(
+          (yield* store.readRecoveryBreaker(worktreePath)) ?? "",
+          /^feat\/breaker@unknown:locked:/,
+        );
       }).pipe(Effect.provide(layerGuardWithStore)),
     );
 
-    it.effect("clears the breaker once recovery succeeds", () =>
+    it.effect("automatically reopens recovery when a human worktree lock is released", () =>
       Effect.gen(function* () {
         const { root, worktreePath, thread } = yield* missingWorktree("feat/breaker-clears");
         git(root, "worktree", "lock", "--reason", "held", worktreePath);
@@ -1373,13 +1458,27 @@ describe.skipIf(isWindowsHost)("WorkspaceGuard", () => {
         yield* Effect.exit(guard.ensure(thread, { entryPoint: "turn-start" }));
         git(root, "worktree", "unlock", worktreePath);
 
-        const blocked = yield* Effect.exit(guard.restore(thread, { explicitRetry: false }));
-        assert.strictEqual(reasonOf(blocked), "circuit_open");
-        yield* guard.restore(thread, { explicitRetry: true });
+        yield* guard.restore(thread, { explicitRetry: false });
 
         const store = yield* WorktreeOwnershipStore;
         assert.isNull(yield* store.readRecoveryBreaker(worktreePath));
       }).pipe(Effect.provide(layerGuardWithStore)),
+    );
+
+    it.effect(
+      "restore respects explicitRetry while the tripped breaker's underlying lock is still held",
+      () =>
+        Effect.gen(function* () {
+          const { root, worktreePath, thread } = yield* missingWorktree("feat/breaker-restore");
+          git(root, "worktree", "lock", "--reason", "held", worktreePath);
+          const guard = yield* WorkspaceGuard.WorkspaceGuard;
+          yield* Effect.exit(guard.ensure(thread, { entryPoint: "turn-start" }));
+
+          const blocked = yield* Effect.exit(guard.restore(thread, { explicitRetry: false }));
+          assert.strictEqual(reasonOf(blocked), "circuit_open");
+          const retried = yield* Effect.exit(guard.restore(thread, { explicitRetry: true }));
+          assert.strictEqual(reasonOf(retried), "human_locked");
+        }).pipe(Effect.provide(layerGuardWithStore)),
     );
 
     it.effect(
@@ -1518,10 +1617,9 @@ describe.skipIf(isWindowsHost)("WorkspaceGuard", () => {
 
           assert.strictEqual(first?._tag, "WorktreeRecreateError");
           assert.equal(WorkspaceGuard.isWorkspaceBreakerTripped(first), writeSucceeds);
-          assert.strictEqual(
-            yield* store.readRecoveryBreaker(worktreePath),
-            writeSucceeds ? "feat/breaker-flag@unknown" : null,
-          );
+          const breaker = yield* store.readRecoveryBreaker(worktreePath);
+          if (writeSucceeds) assert.match(breaker ?? "", /^feat\/breaker-flag@unknown:open:/);
+          else assert.isNull(breaker);
           const retry = yield* guard.ensure(thread, { entryPoint: "turn-start" }).pipe(Effect.flip);
           if (writeSucceeds) assert.propertyVal(retry, "reason", "circuit_open");
           else assert.equal(retry._tag, "WorktreeRecreateError");

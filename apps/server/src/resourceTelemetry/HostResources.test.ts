@@ -285,6 +285,40 @@ describe("parseLinuxMeminfo", () => {
 });
 
 describe("workspace space policy", () => {
+  it.effect("admits a small operation, holds unknown writes and charges a nested increase", () =>
+    Effect.gen(function* () {
+      let free = 11;
+      const check = yield* HostResources.makeWorkspaceDiskCheck.pipe(
+        Effect.provideService(HostResources.WorkspaceStatFs, async (target) => {
+          if (target === "/unknown") throw new Error("unavailable");
+          return {
+            blocks: 100_000,
+            bsize: MiB,
+            bavail: free,
+            volumeId: "disk",
+            reservationBytes: 4 * MiB,
+            rollbackBytes: 2 * MiB,
+          };
+        }),
+      );
+      assert.isNotNull(yield* check("/unknown", "/other"));
+      assert.isNull(yield* check("/unknown", undefined, "existing"));
+      yield* HostResources.withWorkspaceDiskReservation(
+        Effect.gen(function* () {
+          assert.isNull(yield* check("/common", "/one"));
+          assert.isNotNull(yield* check("/common", "/one", 2));
+          free = 12;
+          assert.isNull(yield* check("/common", "/one", 2));
+          assert.isNull(yield* check("/common", "/one"));
+          assert.isNotNull(yield* HostResources.withNewWorkspaceDiskReservation(check("/other")));
+        }),
+      );
+      assert.isNull(yield* check("/other"));
+      free = 60_000;
+      assert.isNotNull(yield* check("/common", "/one", 10_001));
+    }).pipe(Effect.provide(NodeServices.layer)),
+  );
+
   it.effect("uses p90 of completed installs and charges a nested restore only once", () =>
     Effect.gen(function* () {
       let free = 100;
@@ -293,7 +327,7 @@ describe("workspace space policy", () => {
           blocks: 100,
           bsize: GiB,
           bavail: free,
-          floorBytes: 10 * GiB,
+          rollbackBytes: 10 * GiB,
           volumeId: "disk",
         })),
       );
@@ -318,7 +352,7 @@ describe("workspace space policy", () => {
           const other = yield* HostResources.withNewWorkspaceDiskReservation(
             check("/common", "/other"),
           );
-          assert.equal(other?.reservedBytes, 8 * GiB);
+          assert.equal(other?.reservedBytes, 18 * GiB);
         }),
       );
       assert.isNull(yield* check("/common", "/other"));
@@ -335,7 +369,7 @@ describe("workspace space policy", () => {
             blocks: 100,
             bsize: GiB,
             bavail: free,
-            floorBytes: 50 * GiB,
+            rollbackBytes: 50 * GiB,
             volumeId: "noisy-disk",
           })),
         );
@@ -347,7 +381,7 @@ describe("workspace space policy", () => {
             yield* HostResources.recordWorkspaceInstall;
           }),
         );
-        // With 55 GiB free above a 50 GiB floor, a capped 4 GiB sample still admits new setups.
+        // With 55 GiB free above a 50 GiB rollback margin, a capped 4 GiB sample still admits new setups.
         free = 55;
         assert.isNull(yield* check("/common", "/worktrees"));
         free = 53;
@@ -355,44 +389,60 @@ describe("workspace space policy", () => {
       }).pipe(Effect.provide(NodeServices.layer)),
   );
 
-  it.effect(
-    "reads the published machine limit only for a matching volume and probes free space live",
-    () =>
-      Effect.gen(function* () {
-        const fs = yield* FileSystem.FileSystem;
-        const path = yield* Path.Path;
-        const home = yield* fs.makeTempDirectoryScoped();
-        const folder = path.join(home, "cleanup");
-        yield* fs.makeDirectory(folder);
-        const read = Effect.gen(function* () {
-          const probe = yield* HostResources.WorkspaceStatFs;
-          return yield* Effect.promise(() => probe(home));
-        }).pipe(
-          Effect.provide(HostResources.layerWorkspaceStatFs),
-          Effect.provideService(HostProcess.Platform, "linux"),
-          Effect.provideService(HostProcess.HomeDirectory, home),
-          Effect.provideService(HostProcess.Environment, { XDG_STATE_HOME: home }),
+  it.effect("uses live volume measurements without importing the cleanup threshold", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const home = yield* fs.makeTempDirectoryScoped();
+      const folder = path.join(home, "cleanup");
+      yield* fs.makeDirectory(folder);
+      const read = Effect.gen(function* () {
+        const probe = yield* HostResources.WorkspaceStatFs;
+        return yield* Effect.promise(() => probe(home));
+      }).pipe(
+        Effect.provide(HostResources.layerWorkspaceStatFs),
+        Effect.provideService(HostProcess.Platform, "linux"),
+        Effect.provideService(HostProcess.HomeDirectory, home),
+        Effect.provideService(HostProcess.Environment, { XDG_STATE_HOME: home }),
+      );
+      const before = yield* read;
+      assert.isFalse("floorBytes" in before);
+      const publish = (total: number) =>
+        fs.writeFileString(
+          path.join(folder, "disk-reclaim.json"),
+          JSON.stringify({
+            after: { limit_bytes: 12 * GiB, total_bytes: total, free_bytes: -1 },
+          }),
         );
-        const before = yield* read;
-        assert.equal(before.floorBytes, 10 * GiB);
-        const publish = (total: number) =>
-          fs.writeFileString(
-            path.join(folder, "disk-reclaim.json"),
-            JSON.stringify({
-              after: { limit_bytes: 12 * GiB, total_bytes: total, free_bytes: -1 },
-            }),
-          );
-        yield* publish(before.blocks * before.bsize);
-        const matching = yield* read;
-        assert.equal(matching.floorBytes, 12 * GiB);
-        assert.isAtLeast(matching.bavail, 0);
-        yield* publish(before.blocks * before.bsize + 1);
-        assert.equal((yield* read).floorBytes, 10 * GiB);
-      }).pipe(Effect.provide(NodeServices.layer)),
+      yield* publish(before.blocks * before.bsize);
+      const matching = yield* read;
+      assert.isFalse("floorBytes" in matching);
+      assert.isAtLeast(matching.bavail, 0);
+      yield* publish(before.blocks * before.bsize + 1);
+      assert.isFalse("floorBytes" in (yield* read));
+    }).pipe(Effect.provide(NodeServices.layer)),
   );
 });
 
 describe("makeDiskSpaceReader", () => {
+  it.effect("keeps local measurements available behind two stalled mounts", () =>
+    Effect.gen(function* () {
+      const read = HostResources.makeDiskSpaceReader((target) =>
+        target === "/local"
+          ? Promise.resolve({ blocks: 2, bsize: 1024, bavail: 1 })
+          : new Promise(() => {}),
+      );
+      const mounts = yield* Effect.all([read("/a"), read("/b")], {
+        concurrency: "unbounded",
+      }).pipe(Effect.forkChild({ startImmediately: true }));
+      yield* TestClock.adjust("1 second");
+      assert.deepEqual(yield* Fiber.join(mounts), [null, null]);
+      const local = yield* read("/local").pipe(Effect.forkChild({ startImmediately: true }));
+      yield* TestClock.adjust("1 second");
+      assert.equal((yield* Fiber.join(local))?.availableBytes, 1024);
+    }),
+  );
+
   it.effect("bounds stalled native probes across paths and readers until they really finish", () =>
     Effect.gen(function* () {
       const stalled = Promise.withResolvers<{ blocks: number; bsize: number; bavail: number }>();
@@ -411,10 +461,10 @@ describe("makeDiskSpaceReader", () => {
       const later = yield* other("/four").pipe(Effect.forkChild({ startImmediately: true }));
       yield* TestClock.adjust("1 second");
       assert.isNull(yield* Fiber.join(later));
-      assert.lengthOf(calls, 2);
+      assert.lengthOf(calls, 3);
       stalled.resolve({ blocks: 2, bsize: 1024, bavail: 1 });
       assert.equal((yield* first("/healthy"))?.availableBytes, 1024);
-      assert.lengthOf(calls, 3);
+      assert.lengthOf(calls, 4);
     }),
   );
 

@@ -925,6 +925,7 @@ interface FakeRepository {
 
 interface HarnessOptions {
   readonly snapshot: SettlementSnapshot;
+  readonly privateTip?: string;
   readonly repository?: FakeRepository;
   readonly parkBranchTip?: ParkedWork.ParkedWork["Service"]["parkBranchTip"];
   readonly settings?: ContractServerSettings;
@@ -937,6 +938,13 @@ interface HarnessOptions {
     readonly owner: string;
     readonly tip: string;
     readonly saved?: boolean | "resumed";
+    /** The saved checkout's receipt: whose it is and the branch it saved at `tip`. */
+    readonly receipt?: {
+      readonly threadId: string;
+      readonly branch: string;
+      readonly manual: boolean;
+      readonly mismatch: boolean;
+    };
   };
   readonly unmergedWork?: VcsUnmergedWorkResult;
   readonly beforeUnmergedWork?: () => Effect.Effect<void>;
@@ -965,6 +973,30 @@ interface HarnessOptions {
   /** True when the thread's git-write history was truncated or held malformed rows. */
   readonly gitWritesCapped?: boolean;
 }
+
+const savedReceipt = (
+  worktreePath: string,
+  head: string,
+  receipt: { readonly threadId: string; readonly branch: string; readonly manual: boolean },
+) => {
+  const savedWork = {
+    ...(!receipt.manual ? { automatic: true } : {}),
+    generation: "b".repeat(64),
+    projectId: PROJECT_ID,
+    common: "/workspace/project/.git",
+  } as const;
+  return JSON.stringify({
+    threadId: receipt.threadId,
+    runId: "run-saved",
+    worktreePath,
+    branch: receipt.branch,
+    savedWork,
+    durableRef: WorktreeOwnershipStore.savedWorkRef(savedWork, head),
+    head,
+    identity: "v2/checkout",
+    directoryIdentity: "v2/folder",
+  });
+};
 
 const makeHarness = Effect.fn("makeThreadSettlementHarness")(function* (options: HarnessOptions) {
   const activation = yield* Deferred.make<void>();
@@ -1018,6 +1050,9 @@ const makeHarness = Effect.fn("makeThreadSettlementHarness")(function* (options:
       const repo = yield* Ref.get(repository);
       const command = args[0];
       if (command === "for-each-ref") {
+        if (args.includes("refs/archive/t3-saved/"))
+          return gitResult(0, options.privateTip ? options.privateTip + "\n" : "");
+        if (args.some((arg) => arg.startsWith("refs/t3/saved-origin/"))) return gitResult(0, "");
         if (repo.failing?.includes(command)) {
           return yield* new GitCommandError({
             operation: "test.forEachRef",
@@ -1168,10 +1203,20 @@ const makeHarness = Effect.fn("makeThreadSettlementHarness")(function* (options:
                 state: options.workspace.saved === true ? "released" : "active",
                 releaseStage: options.workspace.saved === true ? "released" : null,
                 releaseEpoch: null,
+                releaseClaimToken: null,
                 durableRef: options.workspace.saved
-                  ? `refs/archive/t3-saved/owner/${options.workspace.tip}`
+                  ? WorktreeOwnershipStore.savedWorkRef(
+                      {
+                        automatic: !options.workspace.receipt?.manual,
+                        generation: (options.workspace.receipt?.mismatch ? "c" : "b").repeat(64),
+                      },
+                      options.workspace.tip,
+                    )
                   : null,
-                requestJson: null,
+                requestJson:
+                  options.workspace.receipt === undefined
+                    ? null
+                    : savedReceipt(worktreePath, options.workspace.tip, options.workspace.receipt),
                 holdReason: null,
                 queuedAt: null,
                 createdAt: NOW,
@@ -1206,6 +1251,7 @@ const makeHarness = Effect.fn("makeThreadSettlementHarness")(function* (options:
           state: "active" as const,
           releaseStage: null,
           releaseEpoch: null,
+          releaseClaimToken: null,
           durableRef: null,
           requestJson: null,
           holdReason: null,
@@ -2336,6 +2382,60 @@ describe("ThreadSettlementServiceV2 worker", () => {
             expect((yield* Ref.get(fixture.commands)).map((command) => command.threadId)).toEqual(
               settles ? [thread.id] : [],
             );
+          }).pipe(Effect.provide(fixture.layer));
+        }),
+    );
+
+    it.effect.each([
+      { name: "landed", owner: "saved", landed: true, outcome: "finished" },
+      { name: "unlanded", owner: "saved", landed: false, outcome: "parked" },
+      { name: "another chat's receipt", owner: "other", landed: true, outcome: "held" },
+      { name: "manual save", owner: "saved", landed: true, outcome: "held" },
+      { name: "different generation", owner: "saved", landed: true, outcome: "held" },
+    ] as const)(
+      "settles a saved checkout by the head its receipt saved ($name)",
+      ({ name, owner, landed, outcome }) =>
+        Effect.gen(function* () {
+          yield* TestClock.setTime(Date.parse(NOW));
+          const thread = makeThread("saved", gone);
+          const parked: Array<{ readonly sha: string }> = [];
+          const fixture = yield* makeHarness({
+            snapshot: makeSnapshot([thread]),
+            settings: { ...DEFAULT_SERVER_SETTINGS, sidebarAutoSettleAfterDays: 3 },
+            workspace: {
+              owner: thread.id,
+              tip: TIP,
+              saved: true,
+              receipt: {
+                threadId: owner,
+                branch: gone.branch,
+                manual: name === "manual save",
+                mismatch: name === "different generation",
+              },
+            },
+            repository: landed ? { landedCommits: [TIP] } : {},
+            parkBranchTip: (input) =>
+              Effect.sync(() => parked.push({ sha: input.sha })).pipe(
+                Effect.as({
+                  status: "parked",
+                  sha: input.sha,
+                  ref: `refs/t3/parked/${input.threadId}/${input.sha}`,
+                  recovery: "remote",
+                } as const),
+              ),
+          });
+          yield* Effect.gen(function* () {
+            const service = yield* ThreadSettlementService.ThreadSettlementServiceV2;
+            yield* startHarness(service, fixture.activation, fixture.snapshotReads);
+            expect({
+              settled: (yield* Ref.get(fixture.commands)).map((command) =>
+                command.settledReason === "parked" ? "parked" : "finished",
+              ),
+              parked,
+            }).toEqual({
+              settled: outcome === "held" ? [] : [outcome],
+              parked: outcome === "parked" ? [{ sha: TIP }] : [],
+            });
           }).pipe(Effect.provide(fixture.layer));
         }),
     );
@@ -4866,6 +4966,38 @@ describe("ThreadSettlementServiceV2 worker", () => {
         }).pipe(Effect.provide(fixture.layer));
       }),
     ),
+  );
+
+  it.effect(
+    "does not automatically open a pull request on a descendant of saved private work",
+    () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          yield* TestClock.setTime(Date.parse(NOW));
+          const thread = makeThread("private-descendant", {
+            branch: "feature",
+            worktreePath: "/worktrees/feature",
+          });
+          const fixture = yield* makeHarness({
+            snapshot: makeSnapshot([thread]),
+            settings: {
+              ...DEFAULT_SERVER_SETTINGS,
+              sidebarAutoSettleAfterDays: 3,
+              sidebarAutoSettleOpensPullRequests: true,
+            },
+            existingWorktreePaths: ["/worktrees/feature"],
+            unmergedWork: { refName: "feature", changedFileCount: 1, unmergedCommitCount: 2 },
+            privateTip: "d".repeat(40),
+          });
+          yield* Effect.gen(function* () {
+            const service = yield* ThreadSettlementService.ThreadSettlementServiceV2;
+            yield* startHarness(service, fixture.activation, fixture.snapshotReads);
+            expect(yield* Ref.get(fixture.unmergedWorkCalls)).toBe(1);
+            expect(yield* Ref.get(fixture.stackedActions)).toEqual([]);
+            expect(yield* Ref.get(fixture.commands)).toEqual([]);
+          }).pipe(Effect.provide(fixture.layer));
+        }),
+      ),
   );
 
   it.effect("checks a thread nobody wrote in again as soon as the settings change", () =>

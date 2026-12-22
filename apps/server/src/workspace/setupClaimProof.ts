@@ -1,0 +1,608 @@
+// @effect-diagnostics nodeBuiltinImport:off -- probes OS process identity, sessions, lockfile holders, and Windows process trees across restarts.
+import * as NodeChildProcess from "node:child_process";
+import * as NodeFS from "node:fs";
+import * as NodeOS from "node:os";
+import * as NodePath from "node:path";
+
+import * as HostProcess from "@t3tools/shared/HostProcess";
+import { probeProcess } from "@t3tools/shared/processProbe";
+import {
+  PROCESS_START_TIME_TIMEOUT_MS,
+  processStartedBeforeRecord,
+  processStartTimeCommand,
+} from "@t3tools/shared/processStartTime";
+import { windowsProcessTreeRunningArgs } from "@t3tools/shared/windowsProcessTreeScript";
+import * as Context from "effect/Context";
+import * as Effect from "effect/Effect";
+import * as Option from "effect/Option";
+import * as Schema from "effect/Schema";
+
+import { hasWindowsEnvMarkerProcess } from "../process/windowsFolderHolders.ts";
+
+const SETUP_RUNNING_PREFIX = "running:";
+const SETUP_SETTLED_PREFIX = "settled:";
+export const SETUP_ATTEMPT_ENV_VAR = "T3_SETUP_ATTEMPT_TOKEN";
+
+const SetupProcessProofSchema = Schema.Struct({
+  v: Schema.Literal(1),
+  token: Schema.String.check(Schema.isMinLength(1)),
+  host: Schema.String.check(Schema.isMinLength(1)),
+  pid: Schema.NullOr(
+    Schema.Int.check(Schema.isBetween({ minimum: 1, maximum: Number.MAX_SAFE_INTEGER })),
+  ),
+  recordedAt: Schema.Int.check(Schema.isGreaterThanOrEqualTo(0)),
+  startTime: Schema.NullOr(Schema.String),
+  terminalId: Schema.String.check(Schema.isMinLength(1)),
+  runId: Schema.optional(Schema.String.check(Schema.isMinLength(1))),
+  messageId: Schema.optional(Schema.String.check(Schema.isMinLength(1))),
+  lockFile: Schema.optional(Schema.NullOr(Schema.String.check(Schema.isMinLength(1)))),
+  worktreePath: Schema.optional(Schema.NullOr(Schema.String.check(Schema.isMinLength(1)))),
+  jobControlSafe: Schema.optional(Schema.Boolean),
+  envMarker: Schema.optional(Schema.Boolean),
+});
+
+const SetupAttemptSettledSchema = Schema.Struct({
+  v: Schema.Literal(1),
+  runId: Schema.String.check(Schema.isMinLength(1)),
+  messageId: Schema.String.check(Schema.isMinLength(1)),
+});
+
+export type SetupProcessProof = typeof SetupProcessProofSchema.Type;
+export type SetupAttemptSettled = typeof SetupAttemptSettledSchema.Type;
+export type SetupProcessCheckResult = "stopped" | "running" | "unknown";
+
+const decodeProof = Schema.decodeUnknownOption(Schema.fromJsonString(SetupProcessProofSchema));
+const decodeSettled = Schema.decodeUnknownOption(Schema.fromJsonString(SetupAttemptSettledSchema));
+
+export const encodeSetupProcessProof = (proof: SetupProcessProof): string =>
+  SETUP_RUNNING_PREFIX + JSON.stringify(proof);
+
+export const parseSetupProcessProof = (
+  claimToken: string | null | undefined,
+): SetupProcessProof | null => {
+  if (!claimToken?.startsWith(SETUP_RUNNING_PREFIX)) return null;
+  return Option.getOrNull(decodeProof(claimToken.slice(SETUP_RUNNING_PREFIX.length)));
+};
+
+export const encodeSetupSettled = (settled: SetupAttemptSettled): string =>
+  SETUP_SETTLED_PREFIX + JSON.stringify(settled);
+
+export const parseSetupSettled = (
+  claimToken: string | null | undefined,
+): SetupAttemptSettled | null => {
+  if (!claimToken?.startsWith(SETUP_SETTLED_PREFIX)) return null;
+  return Option.getOrNull(decodeSettled(claimToken.slice(SETUP_SETTLED_PREFIX.length)));
+};
+
+export const isHeldSetupClaim = (
+  claimToken: string | null | undefined,
+  preparingPrefix: string,
+): boolean =>
+  Boolean(
+    claimToken && !claimToken.startsWith(preparingPrefix) && parseSetupSettled(claimToken) === null,
+  );
+
+export const describeHeldSetupClaim = (claimToken: string | null | undefined): string => {
+  const proof = parseSetupProcessProof(claimToken);
+  if (proof?.pid != null) {
+    return `An earlier setup process (PID ${proof.pid} on ${proof.host}) could not be confirmed stopped.`;
+  }
+  if (proof) {
+    return `An earlier setup on ${proof.host} could not be confirmed stopped.`;
+  }
+  return "An earlier setup of this checkout could not be confirmed stopped.";
+};
+
+type StartTimeProbeResult =
+  | { readonly status: "ok"; readonly startTime: string }
+  | { readonly status: "missing" }
+  | { readonly status: "error" };
+
+const readProcessStartTime = (
+  pid: number,
+  platform: NodeJS.Platform,
+  hostEnv: NodeJS.ProcessEnv,
+  timeoutMs: number,
+): Effect.Effect<StartTimeProbeResult> =>
+  Effect.callback<StartTimeProbeResult>((resume) => {
+    const command = processStartTimeCommand(pid, platform, hostEnv);
+    const child = NodeChildProcess.execFile(
+      command.command,
+      command.args,
+      {
+        env: { ...hostEnv, ...command.env },
+        timeout: timeoutMs,
+        windowsHide: true,
+        maxBuffer: 64 * 1024,
+      },
+      (error, stdout, stderr) => {
+        if (!error) {
+          const trimmed = stdout.trim();
+          resume(
+            Effect.succeed(
+              trimmed.length > 0 ? { status: "ok", startTime: trimmed } : { status: "missing" },
+            ),
+          );
+          return;
+        }
+        const execError: NodeChildProcess.ExecFileException = error;
+        if (execError.killed || execError.signal || execError.code === "ENOENT") {
+          resume(Effect.succeed({ status: "error" }));
+          return;
+        }
+        // ps exits 1 when the PID is absent; PowerShell reports Cannot find a process with the process identifier.
+        const missing =
+          platform !== "win32"
+            ? execError.code === 1
+            : /Cannot find a process|ProcessCommandException/i.test(stderr);
+        resume(Effect.succeed(missing ? { status: "missing" } : { status: "error" }));
+      },
+    );
+    return Effect.sync(() => {
+      try {
+        child.kill();
+      } catch {
+        // Already exited.
+      }
+    });
+  });
+
+const checkWindowsProcessTree = (
+  proof: SetupProcessProof,
+  hostEnv: NodeJS.ProcessEnv,
+): Effect.Effect<SetupProcessCheckResult> =>
+  Effect.callback<SetupProcessCheckResult>((resume) => {
+    const pid = proof.pid;
+    if (pid === null) {
+      resume(Effect.succeed("unknown"));
+      return;
+    }
+    const parsedStart = proof.startTime !== null ? Date.parse(proof.startTime) : Number.NaN;
+    const hasStart = Number.isFinite(parsedStart);
+    const root = {
+      pid,
+      since: hasStart ? Math.max(0, parsedStart - 1_000) : Math.max(0, proof.recordedAt - 60_000),
+      created: hasStart
+        ? { from: Math.max(0, parsedStart - 1_000), to: parsedStart + 1_000 }
+        : ("unknown" as const),
+      ended: "running" as const,
+    };
+    const powershell = processStartTimeCommand(pid, "win32", hostEnv).command;
+    const child = NodeChildProcess.execFile(
+      powershell,
+      windowsProcessTreeRunningArgs(root),
+      {
+        env: { ...hostEnv, LC_ALL: "C", TZ: "UTC" },
+        timeout: PROCESS_START_TIME_TIMEOUT_MS,
+        windowsHide: true,
+        maxBuffer: 128 * 1024,
+      },
+      (error, stdout) => {
+        if (error) {
+          resume(Effect.succeed("unknown"));
+          return;
+        }
+        const verdict = stdout.trim().split(/\r?\n/).at(-1)?.trim();
+        resume(
+          Effect.succeed(
+            verdict === "running" ? "running" : verdict === "stopped" ? "stopped" : "unknown",
+          ),
+        );
+      },
+    );
+    return Effect.sync(() => {
+      try {
+        child.kill();
+      } catch {
+        // Already exited.
+      }
+    });
+  });
+
+const checkLockFileHolders = (
+  lockFile: string,
+  platform: NodeJS.Platform,
+  hostEnv: NodeJS.ProcessEnv,
+): Effect.Effect<"alive" | "dead" | "unknown"> => {
+  if (platform === "win32") return Effect.succeed("dead");
+  if (platform === "linux") {
+    return Effect.sync(() => {
+      let target: string;
+      try {
+        target = NodeFS.realpathSync.native(lockFile);
+      } catch {
+        // If the lockfile vanished before termination was confirmed, fail closed.
+        return "unknown" as const;
+      }
+      let entries: Array<string>;
+      try {
+        entries = NodeFS.readdirSync("/proc");
+      } catch {
+        return "unknown" as const;
+      }
+      for (const entry of entries) {
+        if (!/^\d+$/.test(entry)) continue;
+        let fds: Array<string>;
+        try {
+          fds = NodeFS.readdirSync(`/proc/${entry}/fd`);
+        } catch {
+          continue;
+        }
+        for (const fd of fds) {
+          try {
+            const link = NodeFS.readlinkSync(`/proc/${entry}/fd/${fd}`);
+            if (link === target || link === `${target} (deleted)`) return "alive" as const;
+          } catch {
+            continue;
+          }
+        }
+      }
+      return "dead" as const;
+    });
+  }
+  return Effect.callback<"alive" | "dead" | "unknown">((resume) => {
+    const lsofCommand = platform === "darwin" ? "/usr/sbin/lsof" : "lsof";
+    const child = NodeChildProcess.execFile(
+      lsofCommand,
+      ["-F", "p", "--", lockFile],
+      {
+        env: { ...hostEnv, LC_ALL: "C" },
+        timeout: 5_000,
+        windowsHide: true,
+        maxBuffer: 512 * 1024,
+      },
+      (error, stdout, stderr) => {
+        if (!error) {
+          const hasPid = stdout.split(/\r?\n/).some((line) => /^p\d+$/.test(line.trim()));
+          resume(Effect.succeed(hasPid ? "alive" : "dead"));
+          return;
+        }
+        const execError: NodeChildProcess.ExecFileException = error;
+        // lsof exits 1 with empty stderr when the file exists and no process holds it open.
+        if (
+          !execError.killed &&
+          !execError.signal &&
+          execError.code === 1 &&
+          stderr.trim() === ""
+        ) {
+          resume(Effect.succeed("dead"));
+          return;
+        }
+        resume(Effect.succeed("unknown"));
+      },
+    );
+    return Effect.sync(() => {
+      try {
+        child.kill();
+      } catch {
+        // Already exited.
+      }
+    });
+  });
+};
+
+const checkLinuxProcEnvMarker = (marker: string): Effect.Effect<"alive" | "dead" | "unknown"> =>
+  Effect.sync(() => {
+    let entries: Array<string>;
+    try {
+      entries = NodeFS.readdirSync("/proc");
+    } catch {
+      return "unknown" as const;
+    }
+    const selfPid = String(process.pid);
+    for (const entry of entries) {
+      if (!/^\d+$/.test(entry) || entry === selfPid) continue;
+      let raw: string;
+      try {
+        raw = NodeFS.readFileSync(`/proc/${entry}/environ`, "utf8");
+      } catch {
+        continue;
+      }
+      if (raw.split("\0").includes(marker)) return "alive" as const;
+    }
+    return "dead" as const;
+  });
+
+const escapeRegExp = (value: string) => value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+
+type PosixScanResult =
+  | { readonly status: "alive" }
+  | { readonly status: "unknown" }
+  | { readonly status: "dead"; readonly startTimes: ReadonlyMap<string, number | null> };
+
+const checkPosixSessionGroupAndEnv = (
+  pid: number,
+  marker: string | null,
+  platform: NodeJS.Platform,
+  hostEnv: NodeJS.ProcessEnv,
+  options?: { readonly pidReused?: boolean },
+): Effect.Effect<PosixScanResult> => {
+  if (platform === "win32") return Effect.succeed({ status: "dead", startTimes: new Map() });
+  const pidReused = options?.pidReused === true;
+  if (pidReused && platform === "linux") {
+    return Effect.succeed({ status: "dead", startTimes: new Map() });
+  }
+  const args =
+    platform === "linux"
+      ? ["-A", "-o", "pid=,ppid=,pgid=,sid="]
+      : marker !== null
+        ? ["-A", "-ww", "-E", "-o", "pid=,ppid=,pgid=,lstart=,command="]
+        : ["-A", "-o", "pid=,ppid=,pgid=,lstart="];
+  return Effect.callback<PosixScanResult>((resume) => {
+    const child = NodeChildProcess.execFile(
+      "ps",
+      args,
+      {
+        env: { ...hostEnv, LC_ALL: "C", TZ: "UTC" },
+        timeout: 5_000,
+        windowsHide: true,
+        maxBuffer: 32 * 1024 * 1024,
+      },
+      (error, stdout) => {
+        if (error) {
+          resume(Effect.succeed({ status: "unknown" }));
+          return;
+        }
+        const target = String(pid);
+        const selfPid = String(process.pid);
+        const psPid = child.pid !== undefined ? String(child.pid) : null;
+        const markerPattern =
+          platform !== "linux" && marker !== null
+            ? new RegExp(`(?:^|\\s)${escapeRegExp(marker)}(?:\\s|$)`)
+            : null;
+        const startTimes = new Map<string, number | null>();
+        for (const line of stdout.split(/\r?\n/)) {
+          const trimmed = line.trim();
+          if (!trimmed) continue;
+          const cols = trimmed.split(/\s+/);
+          if (cols.length < 3) continue;
+          const rowPid = cols[0]!;
+          const ppid = cols[1];
+          const pgid = cols[2];
+          const sid = platform === "linux" ? cols[3] : undefined;
+          if (rowPid === selfPid || (psPid !== null && rowPid === psPid)) continue;
+          if (!pidReused && (ppid === target || pgid === target || sid === target)) {
+            resume(Effect.succeed({ status: "alive" }));
+            return;
+          }
+          if (markerPattern !== null && markerPattern.test(trimmed)) {
+            resume(Effect.succeed({ status: "alive" }));
+            return;
+          }
+          if (platform !== "linux") {
+            const lstart = cols.length >= 8 ? cols.slice(3, 8).join(" ") : "";
+            const parsed = lstart ? Date.parse(`${lstart} UTC`) : Number.NaN;
+            startTimes.set(rowPid, Number.isFinite(parsed) ? parsed : null);
+          }
+        }
+        resume(Effect.succeed({ status: "dead", startTimes }));
+      },
+    );
+    return Effect.sync(() => {
+      try {
+        child.kill();
+      } catch {
+        // Already exited.
+      }
+    });
+  });
+};
+
+type WorktreeHoldersResult =
+  | { readonly status: "ok"; readonly pids: ReadonlySet<string> }
+  | { readonly status: "unknown" };
+
+const stripTrailingSeparator = (value: string) =>
+  value.length > 1 ? value.replace(/\/+$/, "") : value;
+
+const checkMacosWorktreeHolders = (
+  worktreePath: string,
+  platform: NodeJS.Platform,
+  hostEnv: NodeJS.ProcessEnv,
+): Effect.Effect<WorktreeHoldersResult> => {
+  if (platform === "win32" || platform === "linux") {
+    return Effect.succeed({ status: "ok", pids: new Set() });
+  }
+  const roots = new Set<string>();
+  const resolved = stripTrailingSeparator(NodePath.resolve(worktreePath));
+  if (resolved.length > 1) roots.add(resolved);
+  try {
+    const real = stripTrailingSeparator(NodeFS.realpathSync.native(worktreePath));
+    if (real.length > 1) roots.add(real);
+  } catch {
+    // Worktree may already have been moved or removed; still resolve symlinked parent (e.g. /var -> /private/var).
+    try {
+      const parentReal = stripTrailingSeparator(
+        NodeFS.realpathSync.native(NodePath.dirname(resolved)),
+      );
+      const joined = stripTrailingSeparator(NodePath.join(parentReal, NodePath.basename(resolved)));
+      if (joined.length > 1) roots.add(joined);
+    } catch {
+      // Parent also gone; match resolved path only.
+    }
+  }
+  if (roots.size === 0) return Effect.succeed({ status: "unknown" });
+  const rootList = [...roots];
+  const uid = typeof process.getuid === "function" ? process.getuid() : null;
+  const lsofCommand = platform === "darwin" ? "/usr/sbin/lsof" : "lsof";
+  const args = [
+    "-nP",
+    "-w",
+    ...(uid !== null ? ["-a", "-u", String(uid)] : []),
+    "-d",
+    "cwd,0-255",
+    "-F",
+    "pn",
+  ];
+  return Effect.callback<WorktreeHoldersResult>((resume) => {
+    const child = NodeChildProcess.execFile(
+      lsofCommand,
+      args,
+      {
+        env: { ...hostEnv, LC_ALL: "C" },
+        timeout: 10_000,
+        windowsHide: true,
+        maxBuffer: 32 * 1024 * 1024,
+      },
+      (error, stdout, stderr) => {
+        if (error) {
+          const execError: NodeChildProcess.ExecFileException = error;
+          if (
+            !execError.killed &&
+            !execError.signal &&
+            execError.code === 1 &&
+            stderr.trim() === ""
+          ) {
+            resume(Effect.succeed({ status: "ok", pids: new Set() }));
+            return;
+          }
+          resume(Effect.succeed({ status: "unknown" }));
+          return;
+        }
+        const selfPid = String(process.pid);
+        const lsofPid = child.pid !== undefined ? String(child.pid) : null;
+        const pids = new Set<string>();
+        let currentPid: string | null = null;
+        for (const line of stdout.split(/\r?\n/)) {
+          if (line.startsWith("p")) {
+            const candidate = line.slice(1).trim();
+            currentPid = /^\d+$/.test(candidate) ? candidate : null;
+          } else if (
+            currentPid !== null &&
+            currentPid !== selfPid &&
+            (lsofPid === null || currentPid !== lsofPid) &&
+            line.startsWith("n")
+          ) {
+            const openPath = line.slice(1);
+            if (rootList.some((root) => openPath === root || openPath.startsWith(`${root}/`))) {
+              pids.add(currentPid);
+            }
+          }
+        }
+        resume(Effect.succeed({ status: "ok", pids }));
+      },
+    );
+    return Effect.sync(() => {
+      try {
+        child.kill();
+      } catch {
+        // Already exited.
+      }
+    });
+  });
+};
+
+export interface SetupProcessProbeShape {
+  readonly hostname: () => string;
+  readonly captureStartTime: (pid: number) => Effect.Effect<string | null>;
+  readonly checkStopped: (proof: SetupProcessProof) => Effect.Effect<SetupProcessCheckResult>;
+}
+
+const defaultSetupProcessProbe: SetupProcessProbeShape = {
+  hostname: () => NodeOS.hostname(),
+  captureStartTime: Effect.fn("SetupProcessProbe.captureStartTime")(function* (pid: number) {
+    const platform = yield* HostProcess.Platform;
+    const hostEnv = yield* HostProcess.Environment;
+    const result = yield* readProcessStartTime(
+      pid,
+      platform,
+      hostEnv,
+      platform === "win32" ? PROCESS_START_TIME_TIMEOUT_MS : 5_000,
+    );
+    return result.status === "ok" ? result.startTime : null;
+  }),
+  checkStopped: Effect.fn("SetupProcessProbe.checkStopped")(function* (proof: SetupProcessProof) {
+    if (proof.host !== NodeOS.hostname()) return "unknown";
+    if (proof.pid === null || !Number.isSafeInteger(proof.pid) || proof.pid <= 1) {
+      return "unknown";
+    }
+    // Without a per-attempt inherited environment marker, detached descendants (for example Node
+    // children that do not inherit FD 9 or Windows orphaned grandchildren) cannot be ruled out.
+    if (proof.envMarker !== true) {
+      return "unknown";
+    }
+    const envMarker = `${SETUP_ATTEMPT_ENV_VAR}=${proof.token}`;
+    const platform = yield* HostProcess.Platform;
+    const hostEnv = yield* HostProcess.Environment;
+    if (platform === "win32") {
+      const tree = yield* checkWindowsProcessTree(proof, hostEnv);
+      if (tree !== "stopped") return tree;
+      const marked = yield* hasWindowsEnvMarkerProcess(envMarker, hostEnv);
+      return marked === "dead" ? "stopped" : marked === "alive" ? "running" : "unknown";
+    }
+    if (proof.lockFile) {
+      const holders = yield* checkLockFileHolders(proof.lockFile, platform, hostEnv);
+      if (holders === "alive") return "running";
+      if (holders === "unknown") return "unknown";
+    }
+    if (platform === "linux") {
+      const marked = yield* checkLinuxProcEnvMarker(envMarker);
+      if (marked === "alive") return "running";
+      if (marked === "unknown") return "unknown";
+    }
+    const probed = probeProcess(proof.pid);
+    if (probed.state === "unknown") return "unknown";
+    const verifyDescendantsStopped = Effect.fn("SetupProcessProbe.verifyDescendantsStopped")(
+      function* (pidReused: boolean) {
+        // On non-Linux POSIX (macOS), ps -E cannot inspect SIP-protected binaries (such as /bin/sh
+        // or /bin/sleep) spawned detached without FD 9. Require worktreePath so lsof can inspect
+        // checkout holders without relying on process environments.
+        if (platform !== "linux" && !proof.worktreePath) {
+          return "unknown" as const;
+        }
+        const group = yield* checkPosixSessionGroupAndEnv(
+          proof.pid!,
+          envMarker,
+          platform,
+          hostEnv,
+          { pidReused },
+        );
+        if (group.status === "alive") return "running" as const;
+        if (group.status === "unknown") return "unknown" as const;
+        if (platform !== "linux") {
+          const holders = yield* checkMacosWorktreeHolders(proof.worktreePath!, platform, hostEnv);
+          if (holders.status === "unknown") return "unknown" as const;
+          const parsedProofStart =
+            proof.startTime !== null ? Date.parse(`${proof.startTime.trim()} UTC`) : Number.NaN;
+          const claimFloorMs =
+            (Number.isFinite(parsedProofStart)
+              ? Math.max(proof.recordedAt - 60_000, Math.min(proof.recordedAt, parsedProofStart))
+              : proof.recordedAt) - 2_000;
+          for (const holderPid of holders.pids) {
+            if (!group.startTimes.has(holderPid)) return "running" as const;
+            const startedMs = group.startTimes.get(holderPid) ?? null;
+            if (startedMs === null) return "unknown" as const;
+            if (startedMs >= claimFloorMs) return "running" as const;
+          }
+        }
+        return "stopped" as const;
+      },
+    );
+    if (probed.state === "gone") {
+      return yield* verifyDescendantsStopped(false);
+    }
+    const observed = yield* readProcessStartTime(
+      proof.pid,
+      platform,
+      hostEnv,
+      PROCESS_START_TIME_TIMEOUT_MS,
+    );
+    if (observed.status === "missing") {
+      return yield* verifyDescendantsStopped(false);
+    }
+    if (observed.status === "error") return "unknown";
+    if (proof.startTime !== null) {
+      return observed.startTime === proof.startTime
+        ? "running"
+        : yield* verifyDescendantsStopped(true);
+    }
+    return processStartedBeforeRecord(observed.startTime, proof.recordedAt, platform)
+      ? "running"
+      : yield* verifyDescendantsStopped(true);
+  }),
+};
+
+export class SetupProcessProbe extends Context.Reference<SetupProcessProbeShape>(
+  "t3/workspace/SetupProcessProbe",
+  { defaultValue: () => defaultSetupProcessProbe },
+) {}

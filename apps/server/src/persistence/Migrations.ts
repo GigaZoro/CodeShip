@@ -247,6 +247,7 @@ import CodeShipMigration0106 from "./CodeShipMigrations/106_IncidentFixAttempts.
 import CodeShipMigration0107 from "./CodeShipMigrations/107_ToolNonExecutionReceipts.ts";
 import CodeShipMigration0108 from "./CodeShipMigrations/108_CommandShell.ts";
 import CodeShipMigration0109 from "./CodeShipMigrations/109_CommandSlotRefusals.ts";
+import CodeShipMigration0110 from "./CodeShipMigrations/110_WorktreeReleaseClaim.ts";
 
 const migrationEntries = [
   [1, "OrchestrationEvents", Migration0001],
@@ -481,6 +482,7 @@ const codeShipMigrationEntries = [
   [107, "ToolNonExecutionReceipts", CodeShipMigration0107],
   [108, "CommandShell", CodeShipMigration0108],
   [109, "CommandSlotRefusals", CodeShipMigration0109],
+  [110, "WorktreeReleaseClaim", CodeShipMigration0110],
 ] as const;
 
 export const codeShipMigrationManifest = codeShipMigrationEntries.map(
