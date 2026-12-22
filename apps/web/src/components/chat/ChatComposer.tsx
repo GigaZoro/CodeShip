@@ -466,7 +466,7 @@ export interface ChatComposerProps {
   onHeldRequestIdsChange: (requestIds: ReadonlySet<string>) => void;
   pendingUserInputs: PendingUserInput[];
   activePendingIsResponding: boolean;
-  respondingRequestIds: RuntimeRequestId[];
+  respondingRequestIds: ReadonlyArray<RuntimeRequestId>;
 
   runtimeMode: RuntimeMode;
   defaultRuntimeMode?: RuntimeMode;

@@ -3,10 +3,12 @@ import {
   NodeId,
   ProviderSessionId,
   RuntimeRequestId,
+  ThreadId,
   TurnItemId,
   type OrchestrationV2ThreadProjection,
 } from "@t3tools/contracts";
 import * as Cause from "effect/Cause";
+import * as DateTime from "effect/DateTime";
 import { AsyncResult } from "effect/reactivity";
 import { useLayoutEffect, useRef } from "react";
 import { expect, it, vi } from "vite-plus/test";
@@ -116,5 +118,32 @@ it("unlocks a request that is asked again under the same id", async () => {
   await screen.rerender(<Probe projection={asked} />);
 
   expect(requests.pendingApprovals).toHaveLength(1);
+  expect(requests.respondingRequestIds).toEqual([]);
+});
+
+it("keeps an answered approval locked after a look at another chat", async () => {
+  respond.mockReset().mockResolvedValue(AsyncResult.success(undefined));
+  const asked = approvalProjection();
+  const other = makeThreadProjectionFixture();
+  // Another chat can hold a request with the same id, which this answer was not for.
+  const otherAsked = {
+    ...asked,
+    thread: { ...other.thread, id: ThreadId.make("other-thread") },
+  };
+  await using screen = await render(<Probe projection={asked} />);
+  await act(() => requests.onRespondToApproval(requestId, "accept"));
+
+  await screen.rerender(<Probe projection={otherAsked} />);
+  expect(requests.respondingRequestIds).toEqual([]);
+  await screen.rerender(<Probe projection={asked} />);
+  expect(requests.respondingRequestIds).toEqual([requestId]);
+
+  // Asked again under the same id while the other chat was open, it can be answered again.
+  await screen.rerender(<Probe projection={otherAsked} />);
+  const askedAgain = asked.runtimeRequests.map((request) => ({
+    ...request,
+    createdAt: DateTime.add(request.createdAt, { minutes: 1 }),
+  }));
+  await screen.rerender(<Probe projection={{ ...asked, runtimeRequests: askedAgain }} />);
   expect(requests.respondingRequestIds).toEqual([]);
 });

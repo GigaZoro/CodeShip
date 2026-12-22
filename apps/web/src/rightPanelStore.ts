@@ -229,7 +229,11 @@ interface RightPanelStoreState {
   ) => boolean;
   openLinkedThread: (ref: ScopedThreadRef, target: LinkedThreadTarget) => void;
   /** Records the title the linked environment gave, so the tab and a reopened one show it. */
-  setLinkedThreadTitle: (ref: ScopedThreadRef, surfaceId: string, title: string) => void;
+  setLinkedThreadTitle: (
+    ref: ScopedThreadRef,
+    surfaceId: string,
+    named: { readonly title: string; readonly sideChat: boolean },
+  ) => void;
   openDevice: (ref: ScopedThreadRef, target: DeviceTabTarget, automatic?: boolean) => void;
   renameDevice: (ref: ScopedThreadRef, surfaceId: string, title: string) => void;
   openBrowser: (ref: ScopedThreadRef, tabId: string | null) => void;
@@ -1048,24 +1052,31 @@ export const useRightPanelStore = create<RightPanelStoreState>()(
               // A later click may know the title or label an earlier one did not.
               surfaces: next.surfaces.map((entry) =>
                 entry.id === surface.id && entry.kind === "linked-thread"
-                  ? { ...surface, title: surface.title ?? entry.title }
+                  ? surface.title === null
+                    ? linkedThreadSurface({ ...entry, label: surface.label })
+                    : surface
                   : entry,
               ),
             };
           }),
         ),
-      setLinkedThreadTitle: (ref, surfaceId, title) =>
+      setLinkedThreadTitle: (ref, surfaceId, named) =>
         set((state) => {
           const threadKey = scopedThreadKey(rightPanelHostRef(ref));
           const existing = state.byThreadKey[threadKey]?.surfaces.find(
             (surface) => surface.id === surfaceId,
           );
-          if (existing?.kind !== "linked-thread" || existing.title === title) return state;
+          if (
+            existing?.kind !== "linked-thread" ||
+            (existing.title === named.title && (existing.sideChat ?? false) === named.sideChat)
+          ) {
+            return state;
+          }
           return automaticUpdate(state, threadKey, (current) => ({
             ...current,
             surfaces: current.surfaces.map((surface) =>
               surface.id === surfaceId && surface.kind === "linked-thread"
-                ? { ...surface, title }
+                ? linkedThreadSurface({ ...surface, ...named })
                 : surface,
             ),
           }));

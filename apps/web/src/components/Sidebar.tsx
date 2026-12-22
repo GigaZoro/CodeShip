@@ -2195,8 +2195,11 @@ export default function Sidebar({
         : null,
     },
   });
-  const chatFamilyFocusTitle = chatFamilyFiltered
-    ? (threads.find((thread) => threadShellKey(thread) === chatFamilyFocus?.focusKey)?.title ?? "")
+  const chatFamilyFocusThread = chatFamilyFiltered
+    ? threads.find((thread) => threadShellKey(thread) === chatFamilyFocus?.focusKey)
+    : undefined;
+  const chatFamilyFocusTitle = chatFamilyFocusThread
+    ? threadDisplayTitle(chatFamilyFocusThread)
     : "";
   const away = useAway();
   const awaySummary =
@@ -3154,7 +3157,8 @@ export default function Sidebar({
     restoreDragScroll();
     const threads = contextDragThreads();
     const threadRef = parseScopedThreadKey(contextDragKeyRef.current ?? "");
-    const title = (threadRef && readThreadShell(threadRef)?.title.trim()) || t("Thread");
+    const thread = threadRef && readThreadShell(threadRef);
+    const title = (thread && threadDisplayTitle(thread).trim()) || t("Thread");
     moveThreadContextDragGhost(point, { title, count: threads.length });
     return true;
   };

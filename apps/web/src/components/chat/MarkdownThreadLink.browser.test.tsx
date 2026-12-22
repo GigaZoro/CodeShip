@@ -229,7 +229,12 @@ it("reads through the link when a disconnected machine's thread is only cached h
   const { registry } = setup();
   using _registry = { [Symbol.dispose]: () => registry.dispose() };
   state.linked = new Map([["saved-vm", "fs-17"]]);
-  state.cached = { id: ThreadId.make("there"), title: "Cached title", projectId: null };
+  state.cached = {
+    id: ThreadId.make("there"),
+    title: "Cached title",
+    projectId: null,
+    lineage: {},
+  };
   const environmentId = EnvironmentId.make("environment");
   const link = { environmentId: EnvironmentId.make("saved-vm"), threadId: ThreadId.make("there") };
   await using screen = await render(
@@ -273,7 +278,8 @@ it("names a cached side chat of a disconnected machine in the UI language", asyn
     </RegistryContext>,
   );
   await screen.getByRole("button", { name: "Чат, Бічний чат" }).click();
-  expect(panel().surfaces).toMatchObject([{ title: "Бічний чат" }]);
+  // The tab is saved, so it keeps the stored name and is translated when shown.
+  expect(panel().surfaces).toMatchObject([{ title: "Side chat", sideChat: true }]);
 });
 
 it("opens a linked machine's thread directly once this client is connected to it", async () => {

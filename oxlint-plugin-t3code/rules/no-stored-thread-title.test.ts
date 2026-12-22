@@ -34,6 +34,21 @@ describe("t3code/no-stored-thread-title", () => {
     (output) => assert.equal(output.match(/no-stored-thread-title/g)?.length, 1),
   );
 
+  rule.invalid(
+    "recognises a thread picked from a list of threads",
+    `
+      const focusTitle = filtered
+        ? (threads.find((row) => keyOf(row) === focusKey)?.title ?? "")
+        : "";
+      const line = t("Family of {title}", { title: focusTitle });
+      const focus = visibleShells.at(-1);
+      const row = <p>{focus.title}</p>;
+      const first = <p>{props.sideChats[0].title}</p>;
+      const direct = <p>{readThreadShell(ref)?.title}</p>;
+    `,
+    (output) => assert.equal(output.match(/no-stored-thread-title/g)?.length, 4),
+  );
+
   rule.valid(
     "allows the display name, titles of other records and titles used as data",
     `
@@ -42,6 +57,8 @@ describe("t3code/no-stored-thread-title", () => {
       const known = <p>{thread.title && threadDisplayTitle(thread)}</p>;
       const target = resolveThreadReferenceCopyTarget({ threadRef, title: activeThread.title });
       const record = threadContextRecord(ref, shell.title);
+      const header = <ChatHeader storedThreadTitle={activeThread.title} />;
+      const project = <p>{projects.find((row) => row.id === threads.length)?.title}</p>;
     `,
   );
 });

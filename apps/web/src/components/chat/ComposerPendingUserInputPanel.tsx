@@ -21,7 +21,7 @@ interface PendingUserInputPanelProps {
   cwd: string | undefined;
   threadRef: ScopedThreadRef;
   disabled?: boolean;
-  respondingRequestIds: RuntimeRequestId[];
+  respondingRequestIds: ReadonlyArray<RuntimeRequestId>;
   answers: Record<string, PendingUserInputDraftAnswer>;
   questionIndex: number;
   onToggleOption: (questionId: string, optionValue: string) => void;
