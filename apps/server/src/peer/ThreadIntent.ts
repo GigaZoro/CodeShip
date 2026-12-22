@@ -1,5 +1,6 @@
 import type { OrchestrationV2AppThread } from "@t3tools/contracts/orchestrationV2";
 import { isNonImplementationTag } from "@t3tools/contracts/repoCap";
+import { tokenizeShellList } from "../process/shellList.ts";
 
 // A package-runner prefix (`pnpm exec`, `npx`) still runs the same check; missing it let the
 // settle gate skip a passing `pnpm exec vp test` and judge an older failed run instead.
@@ -29,6 +30,12 @@ export function unquoteWord(token: string): string {
   );
 }
 
+function withoutSingleQuoted(token: string): string {
+  return token.replace(SHELL_QUOTING, (raw, _escape, single?: string) =>
+    single === undefined ? raw : "",
+  );
+}
+
 export function someShellStep(
   command: string,
   matches: (tokens: ReadonlyArray<string>) => boolean,
@@ -54,15 +61,7 @@ const TEST_FILE = /(?:^|[/\\])[^/\\]+\.test\.[a-z\d]+$/i;
 
 function isFileReadOrFocusedTest(tokens: ReadonlyArray<string>): boolean {
   if (
-    tokens.some(
-      (token) =>
-        /^&?[<>]/.test(token) ||
-        /[$`]|%[^%]+%/.test(
-          token.replace(SHELL_QUOTING, (raw, _escape, single?: string) =>
-            single === undefined ? raw : "",
-          ),
-        ),
-    )
+    tokens.some((token) => /^&?[<>]/.test(token) || /[$`]|%[^%]+%/.test(withoutSingleQuoted(token)))
   )
     return false;
   const [program, ...args] = tokens.map(unquoteWord);
@@ -256,6 +255,140 @@ export function isLandingOrCheckStep(words: ReadonlyArray<string>, landingOnly =
 
 export function isLandingOrCheckRun(command: string): boolean {
   return someShellStep(command, (tokens) => isLandingOrCheckStep(tokens.map(unquoteWord)));
+}
+
+// The agents' test-slot launcher exits with the status of the command after its `--`.
+const TEST_SLOT_LAUNCHER =
+  /^(?:\w+=\S*\s+)*node(?:\.exe)?\s+(?:\S*[/\\])?test-slots\.mjs\s+run\s+(?:--(?:role|slots|notice-ms)\s+\S+\s+)*--\s+/;
+
+// These choose where, or with which loader, a task runs. The exit status is still the task's.
+const RUNNER_SELECTION =
+  /(?<=^| )(?:(vp|pnpm)(?: (?:run|-[rw]|--(?:no-)?cache|(?:-F|-C|--filter)[ =]\S+))+|(node)(?: (?:-r|--require|--import) \S+)+)(?= )/;
+
+function isVerificationStep(words: ReadonlyArray<string>): boolean {
+  const step = words
+    .map((word) => word.replace(/\s/g, "\0"))
+    .join(" ")
+    .replace(TEST_SLOT_LAUNCHER, "")
+    .replace(RUNNER_SELECTION, "$1$2");
+  return CHECK_OR_TEST_COMMAND_PATTERN.test(step) || isLandingOrCheckStep(step.split(" "));
+}
+
+const STEP_PREFIX = /^(?:!|\{|if|then|elif|else|while|until|do|\w+=.*)$/s;
+const TEXT_STEP =
+  /^(?:rg|echo|printf|which|pgrep|pkill|killall|git(?: -[cC] \S+)* (?:commit|grep|log))(?= |$)/i;
+
+/** Whether a step only prints, searches or stores its words. */
+function isTextStep(words: ReadonlyArray<string>): boolean {
+  const step = words.slice(words.findIndex((word) => !STEP_PREFIX.test(word)));
+  return FILE_READERS.test(step[0] ?? "") || TEXT_STEP.test(step.join(" "));
+}
+
+// Any option may stand before the task, with or without a value. The count keeps a long line linear.
+const ANY_OPTIONS = "(?: (?:run|-[^ ;]*(?: (?!run |-)[^ ;]+)?)){0,16}";
+const CHECK_ATTEMPT = new RegExp(
+  "(?:^| )(?:" +
+    [
+      `(?:[^ ;]*/)?vpr?${ANY_OPTIONS} (?:[^ ;]*#)?(?:(?:build|test|typecheck)(?::[^ ;]*)?|check(?::changed)?)`,
+      `(?:[^ ;]*/)?(?:pnpm|dotnet)${ANY_OPTIONS} test`,
+      `(?:[^ ;]*/)?(?:pnpm|npm|yarn|bun)${ANY_OPTIONS} check:changed`,
+      "(?:[^ ;]*bin/)?vitest",
+      `(?:[^ ;]*/)?node(?:\\.exe)?${ANY_OPTIONS} (?:--test|[^ ;]*(?:check-changed|upstream-sync)\\.ts|[^ ;]*landing-turn\\.cjs [a-z][^ ;]*)`,
+    ].join("|") +
+    ")(?= |$)",
+  "i",
+);
+
+/**
+ * Whether a step runs a check, whatever launches it. Quoted words are opened, because a launcher can
+ * take its command as one string.
+ */
+function attemptsCheck(words: ReadonlyArray<string>): boolean {
+  const plain = words
+    // A word such as $'a\nb' keeps its escapes.
+    .map((word) => (word.startsWith("$") ? word.replace(/\\[nrt]/g, "\n") : word))
+    .join(" ")
+    .replace(/\\\r?\n/g, " ")
+    .replaceAll("\\", "/")
+    .replace(/[;&|()`\r\n]+/g, " ; ")
+    .replace(/[^\w@%+:./~*?#;-]+/g, " ");
+  return CHECK_ATTEMPT.test(plain);
+}
+
+/**
+ * Selects the newest attempt before its proof is judged. Missing one hides a failed check behind an
+ * older pass, while counting one too many only asks for a plain rerun, so this reads wider than the
+ * proof does.
+ */
+export function isVerificationCommand(command: string): boolean {
+  return someShellStep(command.replace(/`([^`]*)`/g, "$($1)"), (tokens) => {
+    const words = tokens.map(unquoteWord);
+    // An escaped quote inside $'...' ends the token early, so its step cannot be trusted to be text.
+    if (!isTextStep(words) || tokens.some((token) => token.includes("$'"))) {
+      return attemptsCheck(words);
+    }
+    const expanded = tokens.map(withoutSingleQuoted).join(" ");
+    const substitution = expanded.indexOf("$(");
+    return substitution >= 0 && isVerificationCommand(expanded.slice(substitution));
+  });
+}
+
+const SHELL_CONTROL =
+  /^(?:!|if|then|elif|else|fi|for|while|until|do|done|case|esac|select|repeat|function|exit|return|exec|eval|source|\.|trap|setopt|unsetopt|shopt|builtin|command|enable|disable|alias|emulate|hash|break|continue|bye|logout|coproc|time|noglob|nocorrect|-)$/;
+const SET_FLAGS = /^([-+])([eux]*)(o?)$/;
+const SET_OPTIONS = /^(?:pipefail|errexit|nounset|xtrace)$/;
+
+/** Pipefail after `set` changes only options that cannot hide a check's exit, or null for any other `set`. */
+function pipefailAfterSet(args: ReadonlyArray<string>, pipefail: boolean): boolean | null {
+  if (args.length === 0) return null;
+  for (let index = 0; index < args.length; index += 1) {
+    const [, sign, flags, named] = SET_FLAGS.exec(args[index]!) ?? [];
+    if (sign === undefined || (flags === "" && named === "")) return null;
+    if (named === "") continue;
+    index += 1;
+    const option = args[index];
+    if (option === undefined || !SET_OPTIONS.test(option)) return null;
+    if (option === "pipefail") pipefail = sign === "-";
+  }
+  return pipefail;
+}
+
+/** Whether a zero exit from this shell list establishes success of every check in it. */
+export function provesCheckPassed(
+  command: string,
+  options: { readonly pipefail?: boolean } = {},
+): boolean {
+  // The shell keeps a carriage return as part of a word, so `pipefail\r` is no option.
+  if (command.includes("\r")) return false;
+  const steps = tokenizeShellList(command, { redirections: true });
+  if (!steps) return false;
+  const lastSequence = steps.findLastIndex((step) => step.separator === ";");
+  let pipefail = options.pipefail ?? false;
+  let checked = false;
+  for (const [index, { words, separator }] of steps.entries()) {
+    if (separator === "||" || separator === "&") return false;
+    const program = words.find((word) => !/^\w+\+?=/.test(word)) ?? "";
+    // An expanded program name can be any builtin, exit and set included.
+    if (SHELL_CONTROL.test(program) || program.includes("$")) return false;
+    // zsh changes its options through `options[name]`, and `[[ a && b ]]` is one command.
+    if (words.some((word) => /^\w+\[/.test(word))) return false;
+    if (program === "[[" && !words.includes("]]")) return false;
+    if (program === "set") {
+      // A pipeline can run set in a child. A later semicolon can mask a skipped && step.
+      const previous = steps[index - 1]?.separator;
+      if (previous === "|" || separator === "|" || (previous === "&&" && index <= lastSequence))
+        return false;
+      const next = words[0] === "set" ? pipefailAfterSet(words.slice(1), pipefail) : null;
+      if (next === null) return false;
+      pipefail = next;
+    }
+    const check = isVerificationStep(words);
+    // A launcher's exit status need not be that of the check it runs.
+    if (!check && !isTextStep(words) && attemptsCheck(words)) return false;
+    checked ||= check;
+    if (checked && (separator === ";" || (separator === "|" && !pipefail))) return false;
+  }
+  return checked;
 }
 
 /** A thread that holds no repository slot, so it may not land or run check:changed either. */

@@ -519,6 +519,38 @@ it.effect("counts the reopens after the chat first settled, however it settled",
   }).pipe(Effect.scoped),
 );
 
+it.effect("counts denied tool calls separately from commands that ran and failed", () =>
+  Effect.gen(function* () {
+    const { monitoring, seedThread, sql } = yield* makeHarness();
+    const threadId = ThreadId.make("denials");
+    yield* seedThread(threadId);
+    for (const [index, fields] of [
+      { input: "vp test", toolNonExecutionKind: "permission-rule" },
+      { input: "vp test", exitCode: 1 },
+      { fileName: "blocked.txt", toolNonExecutionKind: "hook" },
+    ].entries()) {
+      yield* sql`INSERT INTO orchestration_v2_projection_turn_items
+        (turn_item_id, thread_id, run_id, ordinal, type, status, updated_at, payload_json)
+        VALUES (${"item-" + index}, ${threadId}, 'denials-run', ${index + 1},
+          ${"input" in fields ? "command_execution" : "file_change"}, 'failed', ${SETTLED_AT},
+          ${JSON.stringify({
+            ...fields,
+            startedAt: "2026-01-10T00:20:00.000Z",
+            completedAt: "2026-01-10T00:21:00.000Z",
+          })})`;
+    }
+    yield* monitoring.start();
+    yield* nextChange(monitoring, 0);
+    const { detail } = yield* monitoring.thread({ threadId });
+    expect(detail?.summary).toMatchObject({
+      deniedToolCalls: 2,
+      commands: { count: 1, failed: 1, durationMs: 60_000 },
+      filesChanged: 0,
+    });
+    expect(detail?.steps).toMatchObject([{ commands: 1, failedCommands: 1, deniedToolCalls: 2 }]);
+  }).pipe(Effect.scoped),
+);
+
 it.effect("reads stop request and force-stop result reasons so each person stop counts once", () =>
   Effect.gen(function* () {
     const { monitoring, seedThread, sql } = yield* makeHarness();

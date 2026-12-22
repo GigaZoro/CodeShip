@@ -467,6 +467,7 @@ describe("isCancellablePureCheckCommand", () => {
     "$(echo vp) test",
     'vp test "$(git push)"',
     "vp test\ngit push",
+    String.raw`vp test $'\'' && git push #\'`,
     "vp run dev",
     "vp fmt",
   ])("rejects non-pure, compound, mutating, or wrapped command: %s", (command) => {
