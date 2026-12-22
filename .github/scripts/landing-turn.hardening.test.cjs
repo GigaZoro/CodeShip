@@ -170,6 +170,9 @@ test("AB#7672: runCheck and runFinalize pass dynamic CHECK_CHANGED_TEST_STEP_MAX
         KEEP: "1",
         [ACTIVE_TOKEN_ENV]: "a",
         t3_landing_active_token: "b",
+        // AB#9100: a landing run by a check or finalize command must not write the remote run's cleanup record.
+        T3_LANDING_REMOTE_WORKER: "1",
+        T3_LANDING_REMOTE_RUN_DIR: "/tmp/t3-remote-land-x",
       }),
       { KEEP: "1" },
     );
