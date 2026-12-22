@@ -24,7 +24,7 @@ export interface SourceMessage {
 
 type TranslatorKind = "t" | "tn";
 
-const TRANSLATOR_KINDS: ReadonlyMap<string, TranslatorKind> = new Map([
+export const TRANSLATOR_KINDS: ReadonlyMap<string, TranslatorKind> = new Map([
   ["t", "t"],
   ["tx", "t"],
   ["msg", "t"],

@@ -13,6 +13,7 @@ import {
   I18N_SOURCE_DIRS,
   literalText,
   type SourceMessage,
+  TRANSLATOR_KINDS,
 } from "./i18n-messages.ts";
 
 const CATALOG_PATH = "packages/client-runtime/src/i18n/locales/uk.ts";
@@ -67,6 +68,13 @@ const JSX_TEXT_PROPS = new Set([
   "subtitle",
   "title",
   "tooltip",
+]);
+
+const EQUALITY_OPERATORS: ReadonlySet<ts.SyntaxKind> = new Set([
+  ts.SyntaxKind.EqualsEqualsToken,
+  ts.SyntaxKind.EqualsEqualsEqualsToken,
+  ts.SyntaxKind.ExclamationEqualsToken,
+  ts.SyntaxKind.ExclamationEqualsEqualsToken,
 ]);
 
 interface ScenarioLabelReference {
@@ -347,49 +355,76 @@ export function parseCatalogEntries(text: string): {
   return { keys, values, pluralKeys, entries };
 }
 
-function expressionLiterals(node: ts.Expression | undefined): string[] {
-  if (!node) return [];
-  if (ts.isParenthesizedExpression(node)) return expressionLiterals(node.expression);
+/** The literals an expression can evaluate to, such as both branches of `on ? "A" : "B"`. */
+function resultLiterals(node: ts.Expression): ReadonlyArray<ts.StringLiteralLike> {
+  if (ts.isStringLiteralLike(node)) return [node];
+  if (ts.isParenthesizedExpression(node)) return resultLiterals(node.expression);
   if (ts.isConditionalExpression(node)) {
-    return [...expressionLiterals(node.whenTrue), ...expressionLiterals(node.whenFalse)];
+    return [...resultLiterals(node.whenTrue), ...resultLiterals(node.whenFalse)];
   }
-  const text = literalText(node);
-  return text !== undefined && text.length > 0 ? [text] : [];
+  if (!ts.isBinaryExpression(node)) return [];
+  switch (node.operatorToken.kind) {
+    case ts.SyntaxKind.AmpersandAmpersandToken:
+      return resultLiterals(node.right);
+    case ts.SyntaxKind.BarBarToken:
+    case ts.SyntaxKind.QuestionQuestionToken:
+      return [...resultLiterals(node.left), ...resultLiterals(node.right)];
+    default:
+      return [];
+  }
 }
 
-/**
- * Exact static literals in rendered JSX positions of one TSX file: JSX text, `{"..."}` child
- * expressions, and user-visible JSX text attributes (`JSX_TEXT_PROPS`). Excludes code strings such
- * as comparisons, imports, keys, and non-text props.
- */
-function renderedJsxLiterals(fileName: string, text: string): Set<string> {
-  const literals = new Set<string>();
-  if (!/\.tsx$/i.test(fileName)) return literals;
+/** Whether a literal outside JSX can become text on screen, unlike a type, comparison or import. */
+function canReachScreen({ parent }: ts.StringLiteralLike): boolean {
+  if (ts.isBinaryExpression(parent)) return !EQUALITY_OPERATORS.has(parent.operatorToken.kind);
+  return !(
+    ts.isLiteralTypeNode(parent) ||
+    ts.isCaseClause(parent) ||
+    ts.isImportDeclaration(parent) ||
+    ts.isExportDeclaration(parent)
+  );
+}
+
+interface UiLiterals {
+  /** JSX text, `{"..."}` children and `JSX_TEXT_PROPS` attributes. */
+  readonly rendered: ReadonlySet<string>;
+  /** Text a component may render through a variable, with how often it occurs. */
+  readonly indirect: ReadonlyMap<string, number>;
+}
+
+/** The untranslated text of one UI file. Text passed to a translator is a message, not a literal. */
+function uiLiterals(fileName: string, text: string): UiLiterals {
   const source = ts.createSourceFile(fileName, text, ts.ScriptTarget.Latest, true);
+  const rendered = new Set<string>();
+  const indirect = new Map<string, number>();
+  const placed = new Set<ts.Node>();
+  const render = (expression: ts.Expression | undefined) => {
+    for (const literal of expression ? resultLiterals(expression) : []) {
+      placed.add(literal);
+      rendered.add(literal.text);
+    }
+  };
   const visit = (node: ts.Node) => {
     if (ts.isJsxText(node)) {
-      const normalized = node.getText(source).replace(/\s+/g, " ").trim();
-      if (normalized.length > 0) literals.add(normalized);
-    } else if (
-      ts.isJsxExpression(node) &&
-      node.expression &&
-      (ts.isJsxElement(node.parent) || ts.isJsxFragment(node.parent))
-    ) {
-      for (const value of expressionLiterals(node.expression)) literals.add(value);
-    } else if (ts.isJsxAttribute(node)) {
-      const name = node.name.getText(source);
-      if (JSX_TEXT_PROPS.has(name) && node.initializer) {
-        if (ts.isStringLiteral(node.initializer)) {
-          if (node.initializer.text.length > 0) literals.add(node.initializer.text);
-        } else if (ts.isJsxExpression(node.initializer) && node.initializer.expression) {
-          for (const value of expressionLiterals(node.initializer.expression)) literals.add(value);
-        }
+      rendered.add(node.getText(source).replace(/\s+/g, " ").trim());
+    } else if (ts.isJsxExpression(node) && !ts.isJsxAttribute(node.parent)) {
+      render(node.expression);
+    } else if (ts.isJsxAttribute(node) && JSX_TEXT_PROPS.has(node.name.getText(source))) {
+      const value = node.initializer;
+      render(value && ts.isJsxExpression(value) ? value.expression : value);
+    } else if (ts.isCallExpression(node)) {
+      if (TRANSLATOR_KINDS.has(calleeName(node.expression) ?? "")) {
+        for (const literal of node.arguments.flatMap(resultLiterals)) placed.add(literal);
       }
+    } else if (ts.isStringLiteralLike(node) && !placed.has(node) && canReachScreen(node)) {
+      indirect.set(node.text, (indirect.get(node.text) ?? 0) + 1);
     }
     ts.forEachChild(node, visit);
   };
   visit(source);
-  return literals;
+  rendered.delete("");
+  indirect.delete("");
+  return { rendered, indirect };
 }
 
 /** Exact string literals and trimmed JSX text in one TypeScript/TSX file (never comments). */
@@ -803,14 +838,14 @@ function collectMatchingUpstreamLiterals(
 }
 
 /**
- * Scans current UI source files on disk for any candidate scenario labels still rendered as raw
- * string or JSX literals (for example `{"GitHub"}`), returning the matched literals and remaining
- * unmatched candidates.
+ * Scans current UI source files on disk for candidate scenario labels among the literals
+ * `literalsOf` reads from each file, returning the matched literals and the unmatched candidates.
  */
 function collectMatchingForkSourceLiterals(
   root: string,
   candidates: ReadonlyArray<ScenarioLabelReference>,
   sourceDirs: ReadonlyArray<string>,
+  literalsOf: (fileName: string, text: string) => ReadonlySet<string>,
 ): {
   readonly matchedLiterals: Set<string>;
   readonly remaining: ReadonlyArray<ScenarioLabelReference>;
@@ -838,7 +873,7 @@ function collectMatchingForkSourceLiterals(
       const lowerText = text.toLowerCase();
       const hits = remaining.filter(({ prefilter }) => prefilter(text, lowerText));
       if (hits.length === 0) continue;
-      const literals = sourceStringLiterals(file, text);
+      const literals = literalsOf(file, text);
       const matched = new Set<string>();
       for (const { label, key } of hits) {
         if (label.exact) {
@@ -865,94 +900,39 @@ function collectMatchingForkSourceLiterals(
   return { matchedLiterals, remaining: remaining.map(({ label }) => label) };
 }
 
-/**
- * Collects English `tn` singulars (matching `basePluralKeys`) and rendered JSX literals from the
- * `base` version of UI files modified or deleted since `base` (with `--no-renames`).
- */
-function collectBaseChangedLabels(
-  root: string,
-  base: string,
-  baseFiles: ReadonlyArray<string>,
-  basePluralKeys: ReadonlySet<string>,
-): {
-  readonly pluralSingulars: Set<string>;
-  readonly renderedJsx: Set<string>;
-} {
-  const pluralSingulars = new Set<string>();
-  const renderedJsx = new Set<string>();
-  for (const file of baseFiles) {
-    const blob = runGit(root, ["cat-file", "blob", `${base}:${file}`]);
-    if (!blob.ok) {
-      throw new Error(`git cat-file failed for ${base}:${file}: ${blob.stderr}`);
+/** English `tn` singulars of `pluralKeys` in one source file; the catalog stores only the plurals. */
+function pluralSingulars(
+  fileName: string,
+  text: string,
+  pluralKeys: ReadonlySet<string>,
+): ReadonlySet<string> {
+  const singulars = new Set<string>();
+  if (pluralKeys.size === 0) return singulars;
+  const source = ts.createSourceFile(fileName, text, ts.ScriptTarget.Latest, false);
+  const visit = (node: ts.Node) => {
+    if (ts.isCallExpression(node) && node.arguments.length >= 3) {
+      const other = literalText(node.arguments[2]);
+      const one = literalText(node.arguments[1]);
+      if (other !== undefined && one !== undefined && pluralKeys.has(other)) singulars.add(one);
     }
-    const text = blob.stdout.toString("utf8");
-    for (const rendered of renderedJsxLiterals(file, text)) renderedJsx.add(rendered);
-    if (basePluralKeys.size === 0) continue;
-    const source = ts.createSourceFile(file, text, ts.ScriptTarget.Latest, false);
-    const visit = (node: ts.Node) => {
-      if (ts.isCallExpression(node) && node.arguments.length >= 3) {
-        const other = literalText(node.arguments[2]);
-        const one = literalText(node.arguments[1]);
-        if (other !== undefined && one !== undefined && basePluralKeys.has(other)) {
-          pluralSingulars.add(one);
-        }
-      }
-      ts.forEachChild(node, visit);
-    };
-    visit(source);
-  }
-  return { pluralSingulars, renderedJsx };
+    ts.forEachChild(node, visit);
+  };
+  visit(source);
+  return singulars;
 }
 
-function collectMatchingForkRenderedJsxLiterals(
-  root: string,
-  candidates: ReadonlyArray<ScenarioLabelReference>,
-  sourceDirs: ReadonlyArray<string>,
-): Set<string> {
-  const matchedLiterals = new Set<string>();
-  if (candidates.length === 0) return matchedLiterals;
-  const candidateKey = (label: ScenarioLabelReference) =>
-    `${label.exact ? "1" : "0"}\u0000${label.text}`;
-  let remaining = candidates.map((label) => ({
-    label,
-    key: candidateKey(label),
-    prefilter: buildSourceTextPrefilter(label),
-  }));
-  for (const dir of sourceDirs) {
-    if (remaining.length === 0) break;
-    const absDir = NodePath.isAbsolute(dir) ? dir : NodePath.join(root, dir);
-    for (const file of listNonTestUiSourceFiles(absDir)) {
-      if (remaining.length === 0) break;
-      if (!/\.tsx$/i.test(file)) continue;
-      const text = NodeFS.readFileSync(file, "utf8");
-      const lowerText = text.toLowerCase();
-      const hits = remaining.filter(({ prefilter }) => prefilter(text, lowerText));
-      if (hits.length === 0) continue;
-      const literals = renderedJsxLiterals(file, text);
-      const matched = new Set<string>();
-      for (const { label, key } of hits) {
-        if (label.exact) {
-          if (literals.has(label.text)) {
-            matchedLiterals.add(label.text);
-            matched.add(key);
-          }
-        } else {
-          const needle = label.text.toLowerCase();
-          for (const literal of literals) {
-            if (literal.toLowerCase().includes(needle)) {
-              matchedLiterals.add(literal);
-              matched.add(key);
-              break;
-            }
-          }
-        }
-      }
-      if (matched.size > 0) {
-        remaining = remaining.filter(({ key }) => !matched.has(key));
-      }
+/** The combined `uiLiterals` of several files, given as `[fileName, text]` pairs. */
+function mergedUiLiterals(files: ReadonlyArray<readonly [string, string]>): UiLiterals {
+  const rendered = new Set<string>();
+  const indirect = new Map<string, number>();
+  for (const [fileName, text] of files) {
+    const literals = uiLiterals(fileName, text);
+    for (const label of literals.rendered) rendered.add(label);
+    for (const [label, count] of literals.indirect) {
+      indirect.set(label, (indirect.get(label) ?? 0) + count);
     }
   }
-  return matchedLiterals;
+  return { rendered, indirect };
 }
 
 /**
@@ -1011,14 +991,18 @@ export function checkRemovedScenarioLabels(
   );
   const changed = changedUiSourceFiles(root, base, sourceDirs);
   const sourceChanged = changed.baseFiles.length > 0 || changed.headFiles.length > 0;
-  const baseChanged = collectBaseChangedLabels(
-    root,
-    base,
-    changed.baseFiles,
-    baseParsed.pluralKeys,
-  );
-  for (const singular of baseChanged.pluralSingulars) baseCatalogLabels.add(singular);
-  const baseLabels = new Set<string>([...baseCatalogLabels, ...baseChanged.renderedJsx]);
+  const baseSources = changed.baseFiles.map((file) => {
+    const blob = runGit(root, ["cat-file", "blob", `${base}:${file}`]);
+    if (!blob.ok) throw new Error(`git cat-file failed for ${base}:${file}: ${blob.stderr}`);
+    return [file, blob.stdout.toString("utf8")] as const;
+  });
+  for (const [file, text] of baseSources) {
+    for (const singular of pluralSingulars(file, text, baseParsed.pluralKeys)) {
+      baseCatalogLabels.add(singular);
+    }
+  }
+  const baseLiterals = mergedUiLiterals(baseSources);
+  const baseLabels = new Set<string>([...baseCatalogLabels, ...baseLiterals.rendered]);
 
   let activeSourceKeys: ReadonlyMap<string, SourceMessage> | undefined = options?.sourceMessages;
   if (!activeSourceKeys && existingSourceDirs.length > 0 && sourceChanged) {
@@ -1040,18 +1024,23 @@ export function checkRemovedScenarioLabels(
     for (const key of headParsed.keys) headLabels.add(key);
     for (const value of headParsed.values) headLabels.add(value);
   }
-  for (const file of changed.headFiles) {
-    const absPath = NodePath.join(root, file);
-    for (const rendered of renderedJsxLiterals(file, NodeFS.readFileSync(absPath, "utf8"))) {
-      headLabels.add(rendered);
+  const headLiterals = mergedUiLiterals(
+    changed.headFiles.map((file) => [file, NodeFS.readFileSync(NodePath.join(root, file), "utf8")]),
+  );
+  for (const rendered of headLiterals.rendered) headLabels.add(rendered);
+  // A label this change moved into a constant or option is still on screen. Only one that occurs
+  // more often than before moved: the same word in code that was already there says nothing.
+  for (const [label, count] of headLiterals.indirect) {
+    if (count > (baseLiterals.indirect.get(label) ?? 0) && baseLabels.has(label)) {
+      headLabels.add(label);
     }
   }
 
   const scenarios = readScenarioFiles(root, options?.scenariosDir);
   let findings = findRemovedScenarioLabels({ baseLabels, headLabels, scenarios });
   if (findings.length > 0 && existingSourceDirs.length > 0) {
-    // Only untranslated JSX-only findings may be satisfied by an untouched TSX file still rendering
-    // the same JSX text/prop; removed catalog/plural labels must stay translated or rendered in changed files.
+    // Untranslated text, such as a product name, may still come from an untouched file. A translated
+    // label may not: its English word is common in code that never renders it.
     const flaggedTexts = new Set(findings.map(({ label }) => label));
     const untranslatedCandidates = new Map<string, ScenarioLabelReference>();
     for (const scenario of scenarios) {
@@ -1062,13 +1051,17 @@ export function checkRemovedScenarioLabels(
       }
     }
     if (untranslatedCandidates.size > 0) {
-      const stillRendered = collectMatchingForkRenderedJsxLiterals(
+      const { matchedLiterals } = collectMatchingForkSourceLiterals(
         root,
         [...untranslatedCandidates.values()],
         existingSourceDirs,
+        (fileName, text) => {
+          const { rendered, indirect } = uiLiterals(fileName, text);
+          return new Set([...rendered, ...indirect.keys()]);
+        },
       );
-      if (stillRendered.size > 0) {
-        for (const literal of stillRendered) headLabels.add(literal);
+      if (matchedLiterals.size > 0) {
+        for (const literal of matchedLiterals) headLabels.add(literal);
         findings = findRemovedScenarioLabels({ baseLabels, headLabels, scenarios });
       }
     }
@@ -1129,6 +1122,7 @@ export function checkUpstreamScenarioDrift(
     worktree,
     [...candidateLabels.values()],
     sourceDirs,
+    sourceStringLiterals,
   );
   for (const literal of matchedLiterals) forkTexts.add(literal);
 

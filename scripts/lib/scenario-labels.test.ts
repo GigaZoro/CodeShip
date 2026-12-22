@@ -832,3 +832,122 @@ describe("repository checks", () => {
     }
   });
 });
+
+describe("labels a change moves out of a translator call or JSX", () => {
+  const NAMES_FILE = "apps/web/src/names.ts";
+  const VIEW_FILE = "apps/web/src/View.tsx";
+
+  /** Labels reported when `base` files become `head` files; `translated` names the base catalog's keys. */
+  function removedLabels(input: {
+    readonly label: string;
+    readonly translated: boolean;
+    readonly base: Readonly<Record<string, string>>;
+    readonly head: Readonly<Record<string, string>>;
+  }): ReadonlyArray<string> {
+    const repo = makeTempRepo();
+    const catalog = (keys: ReadonlyArray<string>) =>
+      `const catalog = { ${keys.map((key) => `"${key}": "Переклад ${key}"`).join(", ")} };\nexport default catalog;\n`;
+    const catalogFile = "packages/client-runtime/src/i18n/locales/uk.ts";
+    try {
+      for (const [path, source] of Object.entries(input.base)) repo.write(path, source);
+      repo.write(catalogFile, catalog(input.translated ? ["Other", input.label] : ["Other"]));
+      repo.write(
+        "scripts/scenarios/moved.e2e.ts",
+        `await screen.getByText("${input.label}").waitFor();\n`,
+      );
+      repo.git("add", ".");
+      repo.git("commit", "-m", "base");
+      const base = repo.git("rev-parse", "HEAD");
+      for (const [path, source] of Object.entries(input.head)) repo.write(path, source);
+      repo.write(catalogFile, catalog(["Other"]));
+      return checkRemovedScenarioLabels(repo.dir, base, {
+        sourceDirs: ["apps/web/src"],
+      }).findings.map(({ label }) => label);
+    } finally {
+      repo.cleanup();
+    }
+  }
+
+  it.each([
+    {
+      move: "an attribute becomes a constant in the same file",
+      label: "backend.example.com",
+      translated: false,
+      base: { [VIEW_FILE]: 'export const V = () => <input placeholder="backend.example.com" />;' },
+      head: {
+        [VIEW_FILE]:
+          'const HOST = "backend.example.com";\nexport const V = () => <input placeholder={HOST} />;',
+      },
+    },
+    {
+      move: "a translated label becomes an option's label",
+      label: "GitHub",
+      translated: true,
+      base: { [VIEW_FILE]: 'export const V = () => <b>{t("GitHub")}</b>;' },
+      head: {
+        [VIEW_FILE]:
+          'const OPTIONS = [{ label: "GitHub" }];\nexport const V = () => OPTIONS.map((o) => <b>{o.label}</b>);',
+      },
+    },
+    {
+      move: "JSX text becomes a constant in a new .ts module",
+      label: "Codex",
+      translated: false,
+      base: { [VIEW_FILE]: "export const V = () => <b>Codex</b>;" },
+      head: {
+        [NAMES_FILE]: 'export const NAME = "Codex";',
+        [VIEW_FILE]: 'import { NAME } from "./names";\nexport const V = () => <b>{NAME}</b>;',
+      },
+    },
+    {
+      move: "JSX text becomes a constant an untouched .ts module already had",
+      label: "Codex",
+      translated: false,
+      base: {
+        [NAMES_FILE]: 'export const NAME = "Codex";',
+        [VIEW_FILE]: "export const V = () => <b>Codex</b>;",
+      },
+      head: {
+        [VIEW_FILE]: 'import { NAME } from "./names";\nexport const V = () => <b>{NAME}</b>;',
+      },
+    },
+    {
+      move: "JSX text becomes the right side of &&",
+      label: "Codex",
+      translated: false,
+      base: { [VIEW_FILE]: "export const V = ({ on }) => <b>Codex</b>;" },
+      head: { [VIEW_FILE]: 'export const V = ({ on }) => <b>{on && "Codex"}</b>;' },
+    },
+  ])("keeps a label when $move", ({ label, translated, base, head }) => {
+    expect(removedLabels({ label, translated, base, head })).toEqual([]);
+  });
+
+  it.each([
+    {
+      change: "the same change adds a comparison with that word",
+      base: { [VIEW_FILE]: 'export const V = () => <b>{t("Edit")}</b>;' },
+      head: {
+        [VIEW_FILE]: 'export const V = ({ a }) => <b>{a === "Edit" ? t("Modify") : null}</b>;',
+      },
+    },
+    {
+      change: "the same change adds a type with that word",
+      base: { [VIEW_FILE]: 'export const V = () => <b>{t("Edit")}</b>;' },
+      head: {
+        [VIEW_FILE]: 'type Action = "Edit";\nexport const V = () => <b>{t("Modify")}</b>;',
+      },
+    },
+    {
+      change: "code with that word only moves to another file",
+      base: {
+        [VIEW_FILE]: 'export const VERBS = ["Edit"];\nexport const V = () => <b>{t("Edit")}</b>;',
+      },
+      head: {
+        [NAMES_FILE]: 'export const VERBS = ["Edit"];',
+        [VIEW_FILE]: 'export const V = () => <b>{t("Modify")}</b>;',
+      },
+    },
+  ])("reports a removed label when $change", ({ base, head }) => {
+    expect(removedLabels({ label: "Edit", translated: true, base, head })).toEqual(["Edit"]);
+  });
+});
