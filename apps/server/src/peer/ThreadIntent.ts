@@ -265,10 +265,11 @@ export function isLandingOrCheckRun(command: string): boolean {
 const TEST_SLOT_LAUNCHER =
   /^(?:\w+=\S*\s+)*node(?:\.exe)?\s+(?:\S*[/\\])?test-slots\.mjs\s+run\s+(?:--(?:role|slots|notice-ms)\s+\S+\s+)*--\s+/;
 
+const WINDOWS_RUNNER = /(?<=(?:^| )(?:vpr?|pnpm|npm|npx|yarn))\.cmd(?= )/g;
 // These choose where, or with which loader, a task runs. The exit status is still the task's.
-// pnpm is left out: with such an option it exits 0 when no package has the script.
+// pnpm keeps its options: with a filter it exits 0 when no package has the script.
 const RUNNER_SELECTION =
-  /(?<=^| )(?:(vp)r?(?:\.cmd)?(?: (?:run|-[rw]|--(?:no-)?cache|(?:-F|-C|--filter)[ =]\S+))*|(node)(?: (?:-r|--require|--import) \S+)+)(?= )/;
+  /(?<=^| )(?:(vp)r?(?: (?:run|-[rw]|--(?:no-)?cache|(?:-F|-C|--filter)[ =]\S+))*|(pnpm) run|(node)(?: (?:-r|--require|--import) \S+)+)(?= )/;
 const TASK_PACKAGE = /(?<=(?:^| )vp )[^ #-][^ #]*#(?=[^ ])/;
 
 function isVerificationStep(words: ReadonlyArray<string>): boolean {
@@ -276,7 +277,8 @@ function isVerificationStep(words: ReadonlyArray<string>): boolean {
     .map((word) => word.replace(/\s/g, "\0"))
     .join(" ")
     .replace(TEST_SLOT_LAUNCHER, "")
-    .replace(RUNNER_SELECTION, "$1$2")
+    .replace(WINDOWS_RUNNER, "")
+    .replace(RUNNER_SELECTION, "$1$2$3")
     .replace(TASK_PACKAGE, "")
     .split(" ");
   return isCheckOrTestStep(step) || isLandingOrCheckStep(step);

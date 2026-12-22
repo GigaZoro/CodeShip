@@ -85,6 +85,48 @@ describe("provesCheckPassed", () => {
     expect(lists.filter((list) => ThreadIntent.provesCheckPassed(list))).toEqual([]);
   });
 
+  it("accepts every plain spelling of a check that counts as an attempt", () => {
+    // An attempt the gate cannot accept hides an earlier pass and refuses its own.
+    const packageChecks = ["build", "test", "test:unit", "typecheck", "check", "check:changed"];
+    const known: ReadonlyArray<readonly [runner: string, checks: ReadonlyArray<string>]> = [
+      ["vp", packageChecks],
+      ["vpr", packageChecks],
+      ["pnpm", ["test", "check:changed"]],
+      ["npm", ["check:changed"]],
+      ["yarn", ["check:changed"]],
+    ];
+    const spellings = [
+      ...known.flatMap(([runner, checks]) =>
+        [runner, `${runner} run`, `${runner}.cmd`, `${runner}.cmd run`].flatMap((launcher) =>
+          checks.map((check) => `${launcher} ${check}`),
+        ),
+      ),
+      ...["pnpm", "pnpm exec", "npm exec", "yarn exec", "npx"].flatMap((launcher) =>
+        [launcher, launcher.replace(/^\w+/, "$&.cmd")].map(
+          (name) => `${name} vp test run a.test.ts`,
+        ),
+      ),
+    ];
+    const refused = spellings.filter((command) => !ThreadIntent.provesCheckPassed(command));
+    expect(refused).toEqual([]);
+    expect(
+      spellings.filter((command) => !ThreadIntent.isVerificationCommand(`${command} || true`)),
+    ).toEqual([]);
+  });
+
+  it("refuses pnpm's own options, with which it can exit 0 without running the script", () => {
+    const options = ["-r", "--filter t3", "--filter=t3", "-C x", "--if-present"];
+    const commands = ["pnpm", "pnpm.cmd"].flatMap((runner) =>
+      options.flatMap((option) => [
+        `${runner} ${option} test`,
+        `${runner} ${option} run test`,
+        `${runner} run ${option} test`,
+        `${runner} ${option} exec vp test`,
+      ]),
+    );
+    expect(commands.filter((command) => ThreadIntent.provesCheckPassed(command))).toEqual([]);
+  });
+
   it("accepts only commands that count as an attempt at a check", () => {
     const launchers = [
       "",
