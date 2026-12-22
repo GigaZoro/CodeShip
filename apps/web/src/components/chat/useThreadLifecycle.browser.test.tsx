@@ -1,12 +1,13 @@
 import * as Cause from "effect/Cause";
 import { scopedThreadKey, scopeThreadRef } from "@t3tools/client-runtime/environment";
 import type { EnvironmentThreadShell } from "@t3tools/client-runtime/state/shell";
-import { EnvironmentId, ThreadId } from "@t3tools/contracts";
+import { DEFAULT_CLIENT_SETTINGS, EnvironmentId, ThreadId } from "@t3tools/contracts";
 import { expect, it, vi } from "vite-plus/test";
 import { page } from "vite-plus/test/browser";
 
 const state = vi.hoisted(() => ({
   childThreadInputs: [] as EnvironmentThreadShell[],
+  confirm: null as unknown as (message: string) => Promise<boolean>,
   switchRef: (async () => undefined) as (input: unknown) => Promise<unknown>,
 }));
 
@@ -26,6 +27,13 @@ vi.mock(import("../../state/use-orchestration-command"), async (importOriginal) 
   useOrchestrationCommand: (() => (input: unknown) => state.switchRef(input)) as never,
 }));
 
+vi.mock(import("../../localApi"), async (importOriginal) => ({
+  ...(await importOriginal()),
+  readLocalApi: (() => ({
+    dialogs: { confirm: (message: string) => state.confirm(message) },
+  })) as never,
+}));
+
 vi.mock(import("../../hooks/useThreadActions"), async (importOriginal) => ({
   ...(await importOriginal()),
   useThreadActions: (() => ({})) as never,
@@ -37,7 +45,10 @@ vi.mock(import("../../state/entities"), async (importOriginal) => ({
   useChildThreadInputs: (() => state.childThreadInputs) as never,
 }));
 
+import { inUkrainian } from "../../../test/language";
 import { render } from "../../../test/render";
+import { __setClientSettingsForTests } from "../../hooks/useSettings";
+import { makeThreadFixture } from "../../test-fixtures";
 import { useThreadLifecycle } from "./useThreadLifecycle";
 
 const environmentId = EnvironmentId.make("environment:test");
@@ -100,6 +111,7 @@ it.each([
 
 function RestoreBranchHarness(props: {
   readonly thread: ThreadInput;
+  readonly activeThreadShell?: EnvironmentThreadShell;
   readonly currentRouteThreadKeyRef: { readonly current: string | null };
   readonly refreshGitStatus: () => void;
   readonly focusComposer: () => void;
@@ -110,7 +122,7 @@ function RestoreBranchHarness(props: {
     currentRouteThreadKeyRef: props.currentRouteThreadKeyRef,
     canOperateThread: true,
     clientSettingsHydrated: true,
-    activeThreadShell: null,
+    activeThreadShell: props.activeThreadShell ?? null,
     limitRecoveryHoldsSnooze: false,
     activeLatestRun: null as never,
     activeProjectCwd: "/repo",
@@ -142,6 +154,14 @@ function RestoreBranchHarness(props: {
       {lifecycle.workNow?.actions}
       <button
         type="button"
+        onClick={(event) =>
+          void lifecycle.shortcuts["thread.archive"]({ event: event.nativeEvent } as never)
+        }
+      >
+        Archive shortcut
+      </button>
+      <button
+        type="button"
         disabled={lifecycle.isRestoringThreadBranch}
         onClick={lifecycle.handleSwitchCheckoutToThreadStable}
       >
@@ -150,6 +170,34 @@ function RestoreBranchHarness(props: {
     </>
   );
 }
+
+it("asks before archiving a side chat by its name in the UI language", async () => {
+  setup();
+  __setClientSettingsForTests({ ...DEFAULT_CLIENT_SETTINGS, confirmThreadArchive: true });
+  using _ukrainian = inUkrainian({
+    "Side chat": "Бічний чат",
+    'Archive thread "{title}"?': "Архівувати {title}?",
+  });
+  const confirm = vi.fn(async () => false);
+  state.confirm = confirm;
+  const thread = threadInput("side", "main");
+  const shell = makeThreadFixture();
+  await using screen = await render(
+    <RestoreBranchHarness
+      thread={thread}
+      activeThreadShell={{
+        ...shell,
+        title: "Side chat",
+        lineage: { ...shell.lineage, sideChat: true },
+      }}
+      currentRouteThreadKeyRef={{ current: thread.routeThreadKey }}
+      refreshGitStatus={() => undefined}
+      focusComposer={() => undefined}
+    />,
+  );
+  await screen.getByRole("button", { name: "Archive shortcut" }).click();
+  await vi.waitFor(() => expect(confirm).toHaveBeenCalledExactlyOnceWith("Архівувати Бічний чат?"));
+});
 
 it.each(["a", "b", "navigation"] as const)(
   "isolates restore completion and queued focus for %s",

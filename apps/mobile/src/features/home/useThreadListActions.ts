@@ -304,7 +304,7 @@ function confirmThreadDeletion(
   if (!checkThreadOperationPermission(thread, actionFailureTitle("delete"))) return;
   const title = t("Delete thread?");
   const message = t("“{name}” will be permanently deleted, including its terminal history.", {
-    name: thread.title,
+    name: threadDisplayTitle(thread),
   });
   Dialog.confirm({
     title,
@@ -510,7 +510,7 @@ export function useThreadListActions(): {
     const confirmation = unmergedWorkSettleConfirmation(
       [
         {
-          title: thread.title,
+          title: threadDisplayTitle(thread),
           work:
             result._tag !== "Success"
               ? null

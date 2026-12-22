@@ -1,3 +1,4 @@
+import { threadDisplayTitle } from "@t3tools/client-runtime/state/side-chat-title";
 import { t } from "~/i18n";
 import type { ContextMenuItem, ScopedThreadRef } from "@t3tools/contracts";
 import {
@@ -353,7 +354,7 @@ export function useActiveThreadPaletteItems(
     run: () =>
       archiveThreadWithConfirm({
         threadRef,
-        title: thread.title,
+        title: threadDisplayTitle(thread),
         confirm: confirmThreadArchive,
         archiveThread,
       }),

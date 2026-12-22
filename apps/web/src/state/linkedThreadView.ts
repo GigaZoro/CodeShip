@@ -1,3 +1,4 @@
+import { threadDisplayTitle } from "@t3tools/client-runtime/state/side-chat-title";
 import { useAtom, useAtomSet, useAtomValue } from "@effect/atom-react";
 import { scopedThreadKey, scopeThreadRef } from "@t3tools/client-runtime/environment";
 import type { SideThreadOpenIntent } from "@t3tools/client-runtime/side-thread";
@@ -113,7 +114,8 @@ const tabViewAtom = Atom.family((key: string) => {
   return Atom.readable(
     (get) => {
       const live = get(view);
-      const title = AsyncResult.getOrElse(live, () => null)?.thread.projection?.thread.title;
+      const thread = AsyncResult.getOrElse(live, () => null)?.thread.projection?.thread;
+      const title = thread && threadDisplayTitle(thread);
       if (title && panelRef !== null) {
         useRightPanelStore.getState().setLinkedThreadTitle(panelRef, surfaceId, title);
       }

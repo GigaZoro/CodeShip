@@ -1,3 +1,4 @@
+import { threadDisplayTitle, threadNameAtom } from "@t3tools/client-runtime/state/side-chat-title";
 import { t } from "../lib/i18n";
 import { useAtomValue } from "@effect/atom-react";
 import { deriveReportedModelSelection } from "@t3tools/client-runtime/state/thread-execution";
@@ -53,24 +54,20 @@ const EMPTY_THREAD_ATOM = Atom.make<EnvironmentThread | null>(null).pipe(
 );
 /** Stands for the localized fallback title, resolved where the link renders. */
 const FALLBACK_THREAD_TITLE = Symbol("fallback-thread-title");
-type ThreadLinkTitle = string | typeof FALLBACK_THREAD_TITLE;
+type ThreadLinkTitle = Parameters<typeof threadDisplayTitle>[0] | typeof FALLBACK_THREAD_TITLE;
 
 const EMPTY_THREAD_LINK_TITLES_ATOM = Atom.make<ReadonlyMap<string, ThreadLinkTitle>>(
   new Map(),
 ).pipe(Atom.withLabel("mobile-thread-link-titles:empty"));
 
-const EMPTY_THREAD_TITLE_ATOM = Atom.make<string | null>(null).pipe(
-  Atom.withLabel("mobile-thread-title:empty"),
-);
-
 const decodeThreadKey = Schema.decodeUnknownSync(Schema.Tuple([EnvironmentId, ThreadId]));
 const threadKey = (ref: ScopedThreadRef) => JSON.stringify([ref.environmentId, ref.threadId]);
 
 // Shell only: chat rows ask this per parent, so it must not start a metadata lookup.
-const loadedThreadTitleAtom = Atom.family((key: string) => {
+const loadedThreadNameAtom = Atom.family((key: string) => {
   const ref = scopeThreadRef(...decodeThreadKey(JSON.parse(key)));
-  return Atom.make((get) => get(environmentThreadShells.threadShellAtom(ref))?.title ?? null).pipe(
-    Atom.withLabel(`mobile-loaded-thread-title:${key}`),
+  return threadNameAtom(environmentThreadShells.threadShellAtom(ref)).pipe(
+    Atom.withLabel(`mobile-loaded-thread-name:${key}`),
   );
 });
 
@@ -78,8 +75,8 @@ const loadedThreadTitleAtom = Atom.family((key: string) => {
 const threadTitleAtom = Atom.family((key: string) => {
   const ref = scopeThreadRef(...decodeThreadKey(JSON.parse(key)));
   return Atom.make((get): ThreadLinkTitle | null => {
-    const shell = get(environmentThreadShells.threadShellAtom(ref));
-    if (shell !== null) return shell.title;
+    const loaded = get(loadedThreadNameAtom(key));
+    if (loaded !== null) return loaded;
     const titles = get(
       orchestrationEnvironment.threadLinkMetadata({
         environmentId: ref.environmentId,
@@ -87,7 +84,7 @@ const threadTitleAtom = Atom.family((key: string) => {
       }),
     );
     return AsyncResult.isSuccess(titles)
-      ? (titles.value[ref.threadId]?.title ?? (titles.waiting ? FALLBACK_THREAD_TITLE : null))
+      ? (titles.value[ref.threadId] ?? (titles.waiting ? FALLBACK_THREAD_TITLE : null))
       : FALLBACK_THREAD_TITLE;
   }).pipe(Atom.withLabel(`mobile-thread-title:${key}`));
 });
@@ -231,11 +228,12 @@ export function useProject(ref: ScopedProjectRef | null): EnvironmentProject | n
   return useAtomValue(ref === null ? EMPTY_PROJECT_ATOM : environmentProjects.projectAtom(ref));
 }
 
-/** The thread's title, or null while this client has no shell for it. */
+/** The title to show for a thread, or null while this client has no shell for it. */
 export function useThreadTitle(ref: ScopedThreadRef | null): string | null {
-  return useAtomValue(
-    ref === null ? EMPTY_THREAD_TITLE_ATOM : loadedThreadTitleAtom(threadKey(ref)),
+  const thread = useAtomValue(
+    ref === null ? EMPTY_THREAD_SHELL_ATOM : loadedThreadNameAtom(threadKey(ref)),
   );
+  return thread && threadDisplayTitle(thread);
 }
 
 export function readThreadShell(ref: ScopedThreadRef): EnvironmentThreadShell | null {
@@ -297,7 +295,7 @@ export function useLiveThreadLinkLabels(
     environmentId,
     (ref, label) => {
       const title = titles.get(threadKey(ref));
-      if (typeof title === "string") return title;
+      if (typeof title === "object") return threadDisplayTitle(title);
       // A thread only the message's environment can reach keeps its written name.
       const machine = linked.get(ref.environmentId);
       if (machine !== undefined) {

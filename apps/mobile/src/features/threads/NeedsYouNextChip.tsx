@@ -1,3 +1,4 @@
+import { threadDisplayTitle } from "@t3tools/client-runtime/state/side-chat-title";
 import { useAtomValue } from "@effect/atom-react";
 import type { EnvironmentThreadShell } from "@t3tools/client-runtime/state/models";
 import { nextNeedsYouThread } from "@t3tools/client-runtime/state/thread-inbox";
@@ -31,7 +32,7 @@ export function NeedsYouNextChip(props: {
       <Pressable
         accessibilityRole="button"
         accessibilityLabel={label}
-        accessibilityHint={next.title}
+        accessibilityHint={threadDisplayTitle(next)}
         hitSlop={8}
         onPress={() => {
           void Haptics.selectionAsync();

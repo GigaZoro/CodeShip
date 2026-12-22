@@ -1,3 +1,4 @@
+import { threadDisplayTitle } from "@t3tools/client-runtime/state/side-chat-title";
 import { LegendList, type LegendListRef } from "@legendapp/list/react-native";
 import { useAtomValue } from "@effect/atom-react";
 import { uuidv4 } from "../../lib/uuid";
@@ -476,7 +477,7 @@ export function CommandPalette(props: {
         key: "nextNeedsYou",
         kind: "action",
         title: t("Next thread that needs you"),
-        detail: nextNeedsYou.title,
+        detail: threadDisplayTitle(nextNeedsYou),
         searchTerms: ["needs you", "approval", "question", "failed", "inbox", "next"],
         run: () =>
           selectDetail({
@@ -558,7 +559,7 @@ export function CommandPalette(props: {
         return {
           key: scopedThreadKey(thread.environmentId, thread.id),
           kind: "thread",
-          title: thread.title || t("Untitled thread"),
+          title: threadDisplayTitle(thread) || t("Untitled thread"),
           detail: [project?.title, environment].filter(Boolean).join(" · "),
           searchTerms: [],
           threadSearch: threadSearchSubject(

@@ -1,3 +1,4 @@
+import { threadDisplayTitle } from "@t3tools/client-runtime/state/side-chat-title";
 import { msg, t, tn } from "@t3tools/shared/i18n";
 import * as DateTime from "effect/DateTime";
 import { worktreeSetupAgentStarted } from "@t3tools/client-runtime/worktree-setup";
@@ -230,10 +231,10 @@ export function threadReadTargetId(entry: Pick<WorkLogEntry, "structuredPayload"
 const THREAD_READ_OBJECT = / a (?:T3.CodeShip|T3) thread$/;
 
 export function threadReadTargetTitle(
-  shell: Pick<ThreadShell, "title" | "archivedAt" | "deletedAt"> | null,
+  shell: Pick<ThreadShell, "title" | "lineage" | "archivedAt" | "deletedAt"> | null,
 ) {
   if (!shell || shell.archivedAt !== null || shell.deletedAt !== null) return null;
-  return shell.title.trim() || null;
+  return threadDisplayTitle(shell).trim() || null;
 }
 
 export function threadReadLabelPrefix(label: string) {

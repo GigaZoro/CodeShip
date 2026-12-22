@@ -1,3 +1,4 @@
+import { threadDisplayTitle } from "@t3tools/client-runtime/state/side-chat-title";
 import {
   isThreadStalled,
   resolveProjectThreadState,
@@ -1073,7 +1074,7 @@ function ProjectThreadRow(props: {
             props.state === "quiet" ? "text-foreground/75" : "font-medium text-foreground",
           )}
         >
-          {thread.title}
+          {threadDisplayTitle(thread)}
         </span>
         {props.machine ? (
           <EnvironmentMachineIcon
@@ -1109,7 +1110,7 @@ function ProjectThreadRow(props: {
                 <Button
                   size="icon-xs"
                   variant="ghost-muted"
-                  aria-label={t("Settle {title}", { title: thread.title })}
+                  aria-label={t("Settle {title}", { title: threadDisplayTitle(thread) })}
                   onClick={(event) => {
                     // The row leaves once the thread settles, so focus moves to a neighbour first.
                     const row = event.currentTarget.closest("li");

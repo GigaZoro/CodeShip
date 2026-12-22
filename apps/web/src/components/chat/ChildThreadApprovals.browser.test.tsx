@@ -1,10 +1,10 @@
 import type { ChildThreadApproval } from "@t3tools/client-runtime/state/thread-requests";
 import { EnvironmentId, RuntimeRequestId, ThreadId } from "@t3tools/contracts";
-import { activateLanguage } from "@t3tools/shared/i18n";
 import * as Cause from "effect/Cause";
 import { AsyncResult, Atom } from "effect/reactivity";
 import { expect, it, vi } from "vite-plus/test";
 
+import { inUkrainian } from "../../../test/language";
 import { render } from "../../../test/render";
 
 const state = vi.hoisted(() => ({ respond: vi.fn(), approvalsAtom: null as unknown }));
@@ -63,15 +63,10 @@ it("shows a failed decision and clears the error when the user retries", async (
 });
 
 it("names a side chat that works for a parent in the UI language", async () => {
-  activateLanguage({
-    language: "uk",
-    formattingLocale: "uk-UA",
-    catalog: { "Side chat": "Бічний чат", "Approval from {title}": "Дозвіл від {title}" },
+  using _ukrainian = inUkrainian({
+    "Side chat": "Бічний чат",
+    "Approval from {title}": "Дозвіл від {title}",
   });
-  using _english = {
-    [Symbol.dispose]: () =>
-      activateLanguage({ language: "en", formattingLocale: undefined, catalog: {} }),
-  };
   const thread = setup({ title: "Side chat", lineage: SIDE_CHAT });
   await using screen = await render(<ChildThreadApprovals threadRef={thread} />);
   await expect.element(screen.getByRole("region", { name: "Дозвіл від Бічний чат" })).toBeVisible();

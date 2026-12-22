@@ -1,3 +1,7 @@
+import {
+  threadDisplayTitle,
+  threadSenderTitle,
+} from "@t3tools/client-runtime/state/side-chat-title";
 import { useAtomValue } from "@effect/atom-react";
 import { Atom } from "effect/reactivity";
 import type { ThreadCheckpointSummary } from "@t3tools/client-runtime/state/thread-checkpoints";
@@ -1743,7 +1747,7 @@ function AgentMessageFoldHeader(props: {
   const senderShell = useQuietThreadShell(
     props.senderThreadId ? scopeThreadRef(props.environmentId, props.senderThreadId) : null,
   );
-  const label = senderShell?.title.trim() || props.senderTitle?.trim() || t("Agent");
+  const label = threadSenderTitle(senderShell, props.senderTitle) ?? t("Agent");
   return (
     <Pressable
       accessibilityRole="button"
@@ -3781,10 +3785,9 @@ export const ThreadFeed = memo(function ThreadFeed(props: ThreadFeedProps) {
       }
       const thread = resolveLinkedThread(href);
       if (thread) {
+        const shell = appAtomRegistry.get(environmentThreadShells.threadShellAtom(thread));
         return {
-          title:
-            appAtomRegistry.get(environmentThreadShells.threadShellAtom(thread))?.title ??
-            t("Thread"),
+          title: shell === null ? t("Thread") : threadDisplayTitle(shell),
           actions: [
             { id: "open-thread", title: t("Open thread") },
             { id: "copy-thread-link", title: t("Copy link") },
