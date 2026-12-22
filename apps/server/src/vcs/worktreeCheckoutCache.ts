@@ -171,6 +171,7 @@ export const makeWorktreeCheckoutCache = Effect.fn("WorktreeCheckoutCache.make")
   });
 
   const sweepStaleSessions = Effect.fn("WorktreeCheckoutCache.sweepStaleSessions")(function* () {
+    const failures: Array<{ readonly session: string; readonly cause: unknown }> = [];
     yield* Effect.tryPromise({
       try: async () => {
         let entries: string[];
@@ -199,17 +200,19 @@ export const makeWorktreeCheckoutCache = Effect.fn("WorktreeCheckoutCache.make")
         }
         for (const foreign of foreignSessions) {
           const lockPath = path.join(cacheDir, `${foreign}.lock`);
-          const lock = tryLockSessionFile(lockPath);
-          if (!lock) continue;
+          // One session that cannot be swept must not keep the others on disk.
           try {
-            await NodeFSP.rm(path.join(cacheDir, foreign), { recursive: true, force: true });
-            removeSessionLockFile(lockPath, lock);
-          } catch {
+            const lock = tryLockSessionFile(lockPath);
+            if (!lock) continue;
             try {
+              await NodeFSP.rm(path.join(cacheDir, foreign), { recursive: true, force: true });
+            } catch (cause) {
               lock.close();
-            } catch {
-              // Already closed.
+              throw cause;
             }
+            removeSessionLockFile(lockPath, lock);
+          } catch (cause) {
+            failures.push({ session: foreign, cause });
           }
         }
       },
@@ -218,6 +221,16 @@ export const makeWorktreeCheckoutCache = Effect.fn("WorktreeCheckoutCache.make")
       Effect.catch((cause) =>
         Effect.logWarning("Could not sweep stale worktree checkout caches", { cacheDir, cause }),
       ),
+    );
+    yield* Effect.forEach(
+      failures,
+      ({ session, cause }) =>
+        Effect.logWarning("Could not sweep a stale worktree checkout cache session", {
+          cacheDir,
+          session,
+          cause,
+        }),
+      { discard: true },
     );
   });
 

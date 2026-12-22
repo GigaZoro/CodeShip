@@ -1133,6 +1133,8 @@ export const releaseIdleInstall = async (
       !(await unchanged(archive, archiveStamp))
     )
       return false;
+    // The journal owns recovery from here: a rollback that stops part way leaves it for the next entry.
+    retain = true;
     await NodeFSP.mkdir(detached, { mode: 0o700 });
     for (const name of names)
       await NodeFSP.mkdir(NodePath.dirname(NodePath.join(detached, name)), { recursive: true });
@@ -1159,10 +1161,10 @@ export const releaseIdleInstall = async (
       if (!verified && !crashedAfterMove) {
         await undo();
         await NodeFSP.rm(detached, { recursive: true });
+        retain = false;
       }
     }
     if (!verified) return false;
-    retain = true;
     await writeReleaseJournal(folder, { v: 1, phase: "removing-original", names });
     await runHook("after-removing-original-journal");
     await NodeFSP.rm(detached, { recursive: true, force: true });
