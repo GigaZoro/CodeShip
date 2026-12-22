@@ -254,29 +254,87 @@ function setDarkAppearance(enabled: boolean): Disposable {
   };
 }
 
+interface ObservedLayoutShift {
+  readonly value: number;
+  readonly hadRecentInput: boolean;
+  readonly sources: ReadonlyArray<{
+    readonly rowId: string | null;
+    readonly prevY: number;
+    readonly currY: number;
+    readonly width: number;
+    readonly height: number;
+  }>;
+}
+
 function observeCumulativeLayoutShift() {
   let cls = 0;
+  const counted: Array<ObservedLayoutShift> = [];
+  const record = (entry: PerformanceEntry) => {
+    const shift = entry as PerformanceEntry & {
+      hadRecentInput?: boolean;
+      value?: number;
+      sources?: ReadonlyArray<{
+        node: Node | null;
+        previousRect: DOMRectReadOnly;
+        currentRect: DOMRectReadOnly;
+      }>;
+    };
+    if (!shift.hadRecentInput && typeof shift.value === "number") {
+      cls += shift.value;
+      counted.push({
+        value: shift.value,
+        hadRecentInput: Boolean(shift.hadRecentInput),
+        sources: (shift.sources ?? []).map((source) => ({
+          rowId:
+            source.node instanceof HTMLElement
+              ? (source.node.closest<HTMLElement>("[data-timeline-row-id]")?.dataset
+                  .timelineRowId ?? null)
+              : null,
+          prevY: Math.round(source.previousRect.y),
+          currY: Math.round(source.currentRect.y),
+          width: Math.round(source.currentRect.width),
+          height: Math.round(source.currentRect.height),
+        })),
+      });
+    }
+  };
   const observer = new PerformanceObserver((list) => {
     for (const entry of list.getEntries()) {
-      const shift = entry as PerformanceEntry & { hadRecentInput?: boolean; value?: number };
-      if (!shift.hadRecentInput && typeof shift.value === "number") {
-        cls += shift.value;
-      }
+      record(entry);
     }
   });
   observer.observe({ type: "layout-shift", buffered: false });
   return {
     takeScore() {
       for (const entry of observer.takeRecords()) {
-        const shift = entry as PerformanceEntry & { hadRecentInput?: boolean; value?: number };
-        if (!shift.hadRecentInput && typeof shift.value === "number") {
-          cls += shift.value;
-        }
+        record(entry);
       }
       return cls;
     },
+    describeCountedShifts() {
+      return JSON.stringify(counted);
+    },
     [Symbol.dispose]() {
       observer.disconnect();
+    },
+  };
+}
+
+function trackScrollEndAt(
+  scroller: HTMLElement,
+  targetScrollTop: number,
+): { readonly settled: () => boolean } & Disposable {
+  let didSettle = false;
+  const onScrollEnd = () => {
+    if (Math.abs(scroller.scrollTop - targetScrollTop) <= 1) {
+      didSettle = true;
+    }
+  };
+  scroller.addEventListener("scrollend", onScrollEnd);
+  return {
+    settled: () => didSettle,
+    [Symbol.dispose]() {
+      scroller.removeEventListener("scrollend", onScrollEnd);
     },
   };
 }
@@ -587,11 +645,15 @@ describe("Timeline scroll-edge shadow and sticky current-prompt header", () => {
 
     // Pre-visit 0, 260, and 520 so LegendList mounts and measures row heights across the full 0..520 span before measuring CLS.
     await act(() => {
+      scroller.dispatchEvent(
+        new WheelEvent("wheel", { deltaY: -120, bubbles: true, cancelable: true }),
+      );
       scroller.scrollTop = 0;
       scroller.dispatchEvent(new Event("scroll"));
     });
     await vi.waitFor(() => {
       expect(screen.container.textContent).toContain("Step 1:");
+      expect(workingProps.listRef.current!.getState().scroll).toBe(0);
       expect(screen.container.querySelector("[data-sticky-current-prompt]")).toBeNull();
     });
     await act(() => {
@@ -600,6 +662,7 @@ describe("Timeline scroll-edge shadow and sticky current-prompt header", () => {
     });
     await vi.waitFor(() => {
       expect(screen.container.textContent).toContain("Step 4:");
+      expect(workingProps.listRef.current!.getState().scroll).toBe(260);
       expect(screen.container.querySelector("[data-sticky-current-prompt]")).not.toBeNull();
     });
     await act(() => {
@@ -608,6 +671,11 @@ describe("Timeline scroll-edge shadow and sticky current-prompt header", () => {
     });
     await vi.waitFor(() => {
       expect(screen.container.textContent).toContain("Step 7:");
+      const state = workingProps.listRef.current!.getState();
+      expect(state.scroll).toBe(520);
+      for (let index = 0; index <= 7; index += 1) {
+        expect(state.sizeAtIndex(index)).toBeGreaterThan(0);
+      }
     });
     await act(() => {
       scroller.scrollTop = 0;
@@ -615,6 +683,7 @@ describe("Timeline scroll-edge shadow and sticky current-prompt header", () => {
     });
     await vi.waitFor(() => {
       expect(scroller.scrollTop).toBe(0);
+      expect(workingProps.listRef.current!.getState().scroll).toBe(0);
       expect(getComputedStyle(shadow!).opacity).toBe("0");
       expect(screen.container.querySelector("[data-sticky-current-prompt]")).toBeNull();
     });
@@ -671,11 +740,16 @@ describe("Timeline scroll-edge shadow and sticky current-prompt header", () => {
     const activeButton = screen.container.querySelector<HTMLButtonElement>(
       "[data-sticky-current-prompt] button",
     )!;
-    await userEvent.click(activeButton);
-    await vi.waitFor(() => {
-      expect(scroller.scrollTop).toBe(0);
-      expect(screen.container.querySelector("[data-sticky-current-prompt]")).toBeNull();
-    });
+    {
+      using jumpEnd = trackScrollEndAt(scroller, 0);
+      await userEvent.click(activeButton);
+      // Wait for smooth scroll completion so LegendList clears its imperative scroll target before the next scroll.
+      await vi.waitFor(() => {
+        expect(jumpEnd.settled()).toBe(true);
+        expect(scroller.scrollTop).toBe(0);
+        expect(screen.container.querySelector("[data-sticky-current-prompt]")).toBeNull();
+      });
+    }
 
     // Scroll back down while working, then finish the turn (isWorking=false): header hides cleanly.
     await act(() => {
@@ -683,14 +757,20 @@ describe("Timeline scroll-edge shadow and sticky current-prompt header", () => {
       scroller.dispatchEvent(new Event("scroll"));
     });
     await vi.waitFor(() => {
+      expect(workingProps.listRef.current!.getState().scroll).toBe(520);
       expect(screen.container.querySelector("[data-sticky-current-prompt]")).not.toBeNull();
     });
 
+    const workingRowHeight = workingProps.listRef.current!.getState().sizeAtIndex(1) ?? 0;
+    expect(workingRowHeight).toBeGreaterThan(0);
+    const beforeFinishScrollTop = scroller.scrollTop;
+
     await screen.rerender(renderWorking(false, "light"));
     expect(screen.container.querySelector("[data-sticky-current-prompt]")).toBeNull();
+    expect(scroller.scrollTop).toBe(beforeFinishScrollTop - workingRowHeight);
 
     // Cumulative Layout Shift across scroll and sticky header show/hide transitions is strictly 0.
-    expect(clsObserver.takeScore()).toBe(0);
+    expect(clsObserver.takeScore(), clsObserver.describeCountedShifts()).toBe(0);
 
     // Forced-colors mode hides the timeline scroll-edge shadow, preserves a visible focus-visible outline, and activates via Enter.
     await screen.rerender(renderWorking(true, "light"));
@@ -734,5 +814,183 @@ describe("Timeline scroll-edge shadow and sticky current-prompt header", () => {
         expect(screen.container.querySelector("[data-sticky-current-prompt]")).toBeNull();
       });
     }
+  });
+
+  it("keeps CLS 0 and preserves reading position when a turn finishes without input or after an interrupted sticky-prompt jump", async () => {
+    await page.viewport(1280, 800);
+    const props = makeTimelineProps();
+    const promptText = "Keep visible assistant rows anchored when the working row disappears";
+    const entries: Entry[] = [
+      makeMessageEntry("user-1", "user", promptText),
+      ...Array.from({ length: 18 }, (_, index) =>
+        makeMessageEntry(
+          `assistant-${index}`,
+          "assistant",
+          `Step ${index + 1}: inspecting layout metrics and verifying scroll range behavior across surfaces.\n\nAdditional details for block ${index + 1} so the timeline overflows comfortably.`,
+        ),
+      ),
+    ];
+
+    const renderWorking = (isWorking: boolean) => (
+      <MessagesTimeline
+        {...props}
+        isWorking={isWorking}
+        resolvedTheme="light"
+        topFadeEnabled
+        timelineEntries={entries}
+      />
+    );
+
+    await using screen = await render(renderWorking(true), {
+      container: sizedContainer(300, 760),
+    });
+
+    const scroller = await vi.waitFor(() => {
+      const node = props.listRef.current?.getScrollableNode() as HTMLElement | undefined;
+      expect(node).toBeDefined();
+      expect(node!.scrollHeight).toBeGreaterThan(node!.clientHeight + 200);
+      expect(node!.scrollTop).toBeGreaterThan(100);
+      return node!;
+    });
+
+    const scrollTo = async (offset: number, expectedText: string) => {
+      await act(() => {
+        scroller.scrollTop = offset;
+        scroller.dispatchEvent(new Event("scroll"));
+      });
+      await vi.waitFor(() => {
+        expect(screen.container.textContent).toContain(expectedText);
+        expect(props.listRef.current!.getState().scroll).toBe(offset);
+      });
+    };
+
+    const shadow = screen.container.querySelector<HTMLElement>('[data-scroll-edge-shadow="top"]')!;
+    // Leave the initial end-anchored scroll via user input so LegendList clears its initialScroll target.
+    await act(() => {
+      scroller.dispatchEvent(
+        new WheelEvent("wheel", { deltaY: -120, bubbles: true, cancelable: true }),
+      );
+    });
+    await scrollTo(0, "Step 1:");
+    await scrollTo(260, "Step 4:");
+    await scrollTo(520, "Step 7:");
+    await vi.waitFor(() => {
+      const state = props.listRef.current!.getState();
+      for (let index = 0; index <= 7; index += 1) {
+        expect(state.sizeAtIndex(index)).toBeGreaterThan(0);
+      }
+    });
+    await scrollTo(0, "Step 1:");
+    await vi.waitFor(() => {
+      expect(scroller.scrollTop).toBe(0);
+      expect(getComputedStyle(shadow).opacity).toBe("0");
+      expect(screen.container.querySelector("[data-sticky-current-prompt]")).toBeNull();
+    });
+    await scrollTo(520, "Step 7:");
+    await vi.waitFor(() => {
+      expect(Number(getComputedStyle(shadow).opacity)).toBeGreaterThan(0.9);
+      expect(screen.container.querySelector("[data-sticky-current-prompt]")).not.toBeNull();
+    });
+    const workingRowHeight = props.listRef.current!.getState().sizeAtIndex(1) ?? 0;
+    expect(workingRowHeight).toBeGreaterThan(0);
+
+    const findVisibleAssistantRow = () => {
+      const scrollerTop = scroller.getBoundingClientRect().top;
+      const scrollerBottom = scroller.getBoundingClientRect().bottom;
+      const rows = [
+        ...screen.container.querySelectorAll<HTMLElement>(
+          '[data-timeline-row-kind="message"][data-message-role="assistant"]',
+        ),
+      ];
+      const match = rows.find((row) => {
+        const rect = row.getBoundingClientRect();
+        return rect.top >= scrollerTop && rect.bottom <= scrollerBottom;
+      });
+      expect(match).toBeDefined();
+      return {
+        rowId: match!.dataset.timelineRowId!,
+        relativeTop: Math.round(match!.getBoundingClientRect().top - scrollerTop),
+      };
+    };
+
+    const assertZeroShiftTurnCompletion = async () => {
+      const anchor = findVisibleAssistantRow();
+      const beforeScrollTop = scroller.scrollTop;
+      using clsObserver = observeCumulativeLayoutShift();
+      await screen.rerender(renderWorking(false));
+      expect(screen.container.querySelector("[data-sticky-current-prompt]")).toBeNull();
+      const afterRow = screen.container.querySelector<HTMLElement>(
+        `[data-timeline-row-id="${CSS.escape(anchor.rowId)}"]`,
+      );
+      expect(afterRow).not.toBeNull();
+      expect(
+        Math.round(afterRow!.getBoundingClientRect().top - scroller.getBoundingClientRect().top),
+      ).toBe(anchor.relativeTop);
+      expect(clsObserver.takeScore(), clsObserver.describeCountedShifts()).toBe(0);
+      expect(scroller.scrollTop).toBe(beforeScrollTop - workingRowHeight);
+    };
+
+    // Baseline: turn completion at scrollTop 520 without prior pointer input (hadRecentInput=false).
+    await assertZeroShiftTurnCompletion();
+
+    // Case 1: animated sticky-prompt jump interrupted by body-focused PageDown before scrollend.
+    await screen.rerender(renderWorking(true));
+    await scrollTo(520, "Step 7:");
+    const bodyInterruptButton = await vi.waitFor(() => {
+      const button = screen.container.querySelector<HTMLButtonElement>(
+        "[data-sticky-current-prompt] button",
+      );
+      expect(button).not.toBeNull();
+      return button!;
+    });
+    // Programmatic click starts the animated jump without setting Chrome's 500ms hadRecentInput mask.
+    await act(() => {
+      bodyInterruptButton.click();
+    });
+    await act(() => {
+      document.body.dispatchEvent(
+        new KeyboardEvent("keydown", { key: "PageDown", bubbles: true, cancelable: true }),
+      );
+      scroller.scrollTop = 520;
+      scroller.dispatchEvent(new Event("scroll"));
+    });
+    await vi.waitFor(() => {
+      expect(props.listRef.current!.getState().scroll).toBe(520);
+      expect(screen.container.querySelector("[data-sticky-current-prompt]")).not.toBeNull();
+    });
+    await assertZeroShiftTurnCompletion();
+
+    // Case 2: animated sticky-prompt jump interrupted by trailing overlay-scrollbar press before scrollend.
+    await screen.rerender(renderWorking(true));
+    await scrollTo(520, "Step 7:");
+    const scrollbarInterruptButton = await vi.waitFor(() => {
+      const button = screen.container.querySelector<HTMLButtonElement>(
+        "[data-sticky-current-prompt] button",
+      );
+      expect(button).not.toBeNull();
+      return button!;
+    });
+    await act(() => {
+      scrollbarInterruptButton.click();
+    });
+    const scrollerRect = scroller.getBoundingClientRect();
+    await act(() => {
+      scroller.dispatchEvent(
+        new PointerEvent("pointerdown", {
+          bubbles: true,
+          // Within timelineViewport's 16px overlay-scrollbar hit band, outside a narrow classic gutter.
+          clientX: scrollerRect.right - 14,
+          clientY: scrollerRect.top + 80,
+          pointerType: "mouse",
+        }),
+      );
+      scroller.scrollTop = 520;
+      scroller.dispatchEvent(new Event("scroll"));
+    });
+    await vi.waitFor(() => {
+      expect(props.listRef.current!.getState().scroll).toBe(520);
+      expect(screen.container.querySelector("[data-sticky-current-prompt]")).not.toBeNull();
+    });
+    await assertZeroShiftTurnCompletion();
   });
 });
