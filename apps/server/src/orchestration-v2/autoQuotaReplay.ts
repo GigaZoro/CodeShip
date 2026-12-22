@@ -30,6 +30,9 @@ const row = Schema.Struct({
   sameDriver: Schema.Boolean,
   tierDistance: amount,
   usedUp: Schema.Boolean,
+  modelPreference: Schema.optionalKey(
+    Schema.Struct({ group: Schema.Natural, preferred: Schema.Boolean }),
+  ),
   planResetMs: optionalAmount,
   unreadWeek: Schema.Boolean,
   settled: Schema.Boolean,

@@ -1,6 +1,7 @@
 import type { ProjectId, RunId, ThreadId } from "@t3tools/contracts/baseSchemas";
 import { DEFAULT_MODEL_BY_PROVIDER, type ServerProviderFunding } from "@t3tools/contracts/model";
 import type {
+  AutoCapabilityTier,
   AutoRouteExclusion,
   AutoRoutingConstraints,
   ModelSelection,
@@ -57,12 +58,14 @@ import {
   isAccountReady,
   isMetaOrchestratorModel,
   orderProviderInstancesForFailover,
+  prefersTieredAutoModel,
   quotaAwareAutoProfiles,
   quotaAwareAutoModelTier,
   quotaAwareAutoTierDistance,
   resolveFallbackProviderDriver,
   resolveQuotaAwareAutoProfiles,
   supportsAccountFailover,
+  supportsNativeAutoOptions,
 } from "@t3tools/shared/serverSettings";
 import {
   AUTH_REFRESH_FAILURE_COOLDOWN_MS,
@@ -846,6 +849,8 @@ interface AccountSearch extends AccountRoutingContext, Pick<ModelAdmissionInput,
   readonly driver: ProviderDriverKind;
   readonly projectId: ProjectId;
   readonly model: string;
+  readonly profiles?: ReadonlyMap<ProviderInstanceId, ModelSelection> | undefined;
+  readonly nativeOptions?: ModelSelection["options"];
   /** Order each health tier by soonest weekly reset on `model` first, then headroom and saved order. */
   readonly preferEarliestReset?: boolean;
   /** Auto requires verified funding. Pinned recovery also respects model and workspace restrictions. */
@@ -862,6 +867,7 @@ export interface AutoQuotaCandidateRequest {
   readonly requiredOptions?: ModelSelection["options"];
   readonly acceptsSelection?: (provider: ServerProvider, selection: ModelSelection) => boolean;
   readonly includeTierAlternatives?: boolean;
+  readonly effortTier?: AutoCapabilityTier;
   readonly seats: readonly ProviderWorkflowParticipant[];
   /**
    * The account a pending first prompt starts on, with the catalog the registry just observed for
@@ -1041,7 +1047,21 @@ export function accountsWithRoom(
 
 function accountSearchEligibility(provider: ServerProvider, input: AccountSearch) {
   if (provider.driver !== input.driver) return { kind: "driver_pinned" } as const;
-  if (input.funding === "verified") return automaticAccountEligibility(provider, input);
+  if (input.profiles && !input.profiles.has(provider.instanceId))
+    return { kind: "account_unavailable" } as const;
+  if (input.funding === "verified") {
+    const admission = automaticAccountEligibility(provider, input);
+    if (
+      input.nativeOptions?.length &&
+      (admission.kind === "eligible" || admission.kind === "usage_limited") &&
+      prefersTieredAutoModel(provider.driver, admission.model)
+    ) {
+      const model = provider.models.find((entry) => entry.slug === admission.model);
+      if (!model || !supportsNativeAutoOptions(model, input.nativeOptions))
+        return { kind: "account_unavailable" } as const;
+    }
+    return admission;
+  }
   if (!providerKnowsModelRoom(provider, input, input.model))
     return { kind: "unsupported_driver" } as const;
   const model = usableModel(provider, input);
@@ -1095,6 +1115,20 @@ export function nextAccountRoomAt(
   return ends.length === 0 ? null : Math.min(...ends);
 }
 
+export function autoEffortTier(
+  routing?: AutoRoutingConstraints,
+  role?: ProviderWorkflowParticipant["role"],
+): AutoCapabilityTier {
+  const { capabilityTier, minTier } = routing ?? {};
+  // A deep minimum distinguishes risk-sensitive work from a request for a complex task.
+  if (capabilityTier === "frontier" || minTier === "frontier" || minTier === "deep") {
+    return "frontier";
+  }
+  if (role === "review") return "deep";
+  if (minTier === "standard" && capabilityTier === "fast") return "standard";
+  return capabilityTier ?? minTier ?? "standard";
+}
+
 /**
  * The models a cross-provider failover tries on `driver`: its built-in Auto profiles ranked across
  * its accounts in the saved order, else what each account runs for the provider's default model,
@@ -1106,36 +1140,57 @@ function driverFailoverModels(
   providers: ReadonlyArray<ServerProvider>,
   driver: ProviderDriverKind,
   constraints: AutoRoutingConstraints | undefined,
-): ReadonlyArray<Pick<ModelSelection, "model" | "options"> & { readonly tierDistance: number }> {
+): ReadonlyArray<
+  Pick<ModelSelection, "model" | "options"> &
+    Pick<AccountSearch, "profiles"> & { readonly tierDistance: number }
+> {
   const tiered = constraints?.capabilityTier !== undefined || constraints?.minTier !== undefined;
+  const effort = autoEffortTier(constraints);
   const profileLists = orderProviderInstancesForFailover(
     settings.providerInstanceFailoverOrder,
     providers.filter((provider) => provider.driver === driver),
   ).map((account) => ({
     account,
     profiles: tiered
-      ? resolveQuotaAwareAutoProfiles(account, () => true, [], true).map((choice) => () => choice)
-      : quotaAwareAutoProfiles(account),
+      ? resolveQuotaAwareAutoProfiles(account, undefined, [], true, effort).map(
+          (choice) => () => choice,
+        )
+      : quotaAwareAutoProfiles(account, undefined, [], effort),
   }));
   const maxRank = Math.max(0, ...profileLists.map(({ profiles }) => profiles.length));
   const candidates: Array<ReturnType<typeof driverFailoverModels>[number]> = [];
-  const seen = new Set<string>();
+  const byModel = new Map<string, Map<ProviderInstanceId, ModelSelection>>();
   for (let rank = 0; rank < maxRank; rank += 1) {
     for (const { account, profiles } of profileLists) {
-      const choice = profiles[rank]?.() ?? null;
-      if (choice === null || seen.has(choice.model)) continue;
-      seen.add(choice.model);
+      const choice = profiles[rank]?.();
+      if (!choice) continue;
       const model = account.models.find((entry) => entry.slug === choice.model);
       const tierDistance = quotaAwareAutoTierDistance(model ?? { slug: choice.model }, constraints);
       if (tierDistance === null) continue;
-      candidates.push({
-        model: choice.model,
-        ...(choice.options?.length ? { options: choice.options } : {}),
-        tierDistance,
-      });
+      let byInstance = byModel.get(choice.model);
+      if (!byInstance) {
+        byInstance = new Map();
+        byModel.set(choice.model, byInstance);
+        // A tiered model meets the requested tier through effort. Accounts can offer different efforts.
+        candidates.push(
+          prefersTieredAutoModel(driver, choice.model)
+            ? { model: choice.model, profiles: byInstance, tierDistance: 0 }
+            : {
+                model: choice.model,
+                ...(choice.options?.length ? { options: choice.options } : {}),
+                tierDistance,
+              },
+        );
+      }
+      byInstance.set(account.instanceId, choice);
     }
   }
-  if (candidates.length > 0) return candidates.sort((a, b) => a.tierDistance - b.tierDistance);
+  if (candidates.length > 0) {
+    return candidates.sort(
+      (a, b) => a.tierDistance - b.tierDistance || Number(!!b.profiles) - Number(!!a.profiles),
+    );
+  }
+  const seen = new Set<string>();
   const fallback = DEFAULT_MODEL_BY_PROVIDER[driver];
   if (fallback === undefined) return [];
   // The default can be an alias (`antigravity-default`): rank the model each account runs for it.
@@ -1526,7 +1581,14 @@ function crossProviderSearches(
       provider.driver !== primaryDriver &&
       canAccountRun(provider, input.settings, input.projectId, options),
   );
-  const searches = (input.fallbackModelSelections ?? []).flatMap((selection) => {
+  const searches = (input.fallbackModelSelections ?? []).flatMap<{
+    selection: ModelSelection;
+    driver: ProviderDriverKind;
+    preferNamed: boolean;
+    automatic: boolean;
+    tierDistance: number;
+    profiles?: AccountSearch["profiles"];
+  }>((selection) => {
     const named = eligible.find((provider) => provider.instanceId === selection.instanceId);
     if (named !== undefined) {
       return [
@@ -1563,7 +1625,7 @@ function crossProviderSearches(
   )) {
     if (!providerKnowsModelRoom(provider, input) || drivers.has(provider.driver)) continue;
     drivers.add(provider.driver);
-    for (const { tierDistance, ...model } of driverFailoverModels(
+    for (const { tierDistance, profiles, ...model } of driverFailoverModels(
       input.settings,
       eligible,
       provider.driver,
@@ -1571,6 +1633,7 @@ function crossProviderSearches(
     )) {
       autoSearches.push({
         selection: { instanceId: provider.instanceId, ...model },
+        profiles,
         driver: provider.driver,
         preferNamed: false,
         automatic: true,
@@ -1605,6 +1668,7 @@ function crossProviderRoutes(
       accounts: accountsWithRoom(
         {
           ...input,
+          profiles: search.profiles,
           background: true,
           driver,
           model: selection.model,
@@ -1620,7 +1684,7 @@ function crossProviderRoutes(
     }),
   );
   return [false, true].flatMap((onCredits) =>
-    searches.flatMap(({ selection, driver, preferNamed, tierDistance, accounts }) => {
+    searches.flatMap(({ selection, driver, preferNamed, tierDistance, accounts, profiles }) => {
       const tier = accounts.filter((account) => account.onCredits === onCredits);
       const named = preferNamed
         ? tier.find(
@@ -1631,6 +1695,8 @@ function crossProviderRoutes(
         : undefined;
       const account = named ?? tier[0];
       if (account === undefined) return [];
+      const profile = profiles?.get(account.instanceId);
+      if (profile) return [{ selection: profile, driver, onCredits, tierDistance }];
       const targetProvider = input.providers.find(
         (candidate) => candidate.instanceId === account.instanceId,
       );
@@ -1855,12 +1921,15 @@ function searchLimitFailover(
   let credit: ModelSelection | undefined;
   for (const profile of [input.selection, ...alternatives]) {
     const sameModel = !("tierDistance" in profile);
+    const profiles = sameModel ? undefined : profile.profiles;
     const accounts = accountsWithRoom(
       {
         ...input,
         driver: current.driver,
         model: profile.model,
         automatic: !named,
+        profiles,
+        nativeOptions: sameModel ? profile.options : undefined,
       },
       sameModel ? observe : undefined,
     );
@@ -1870,7 +1939,11 @@ function searchLimitFailover(
     );
     if (!target) continue;
     const selection = {
-      ...selectionForAccount(input.providers, target, profile.options),
+      ...selectionForAccount(
+        input.providers,
+        target,
+        profiles?.get(target.instanceId)?.options ?? profile.options,
+      ),
       quotaAwareAuto: true as const,
     };
     if (target.onCredits) {
@@ -1915,6 +1988,7 @@ function nextRoomAt(
     readonly driver: ProviderDriverKind;
     readonly model: string;
     readonly automatic: boolean;
+    readonly profiles?: AccountSearch["profiles"] | undefined;
   }>,
 ): number | null {
   const ends = searches.flatMap((search) =>
@@ -1938,7 +2012,12 @@ function crossProviderRoomSearches(input: FailoverRoomInput, driver: ProviderDri
     { ...input, selection: pinnedModelSelection(input.selection), background: true },
     driver,
     { allowWhenFailoverOff: true },
-  ).map(({ selection, driver, automatic }) => ({ driver, model: selection.model, automatic }));
+  ).map(({ selection, driver, automatic, profiles }) => ({
+    driver,
+    model: selection.model,
+    automatic,
+    profiles,
+  }));
 }
 
 /**
@@ -1959,7 +2038,7 @@ export function nextAutoFailoverRoomAt(input: FailoverRoomInput): number | null 
       input.routingConstraints,
     )
       .filter((candidate) => canonicalModel(current, candidate.model) !== currentCanonical)
-      .map(({ model }) => ({ driver: current.driver, model, automatic: true })),
+      .map(({ model, profiles }) => ({ driver: current.driver, model, automatic: true, profiles })),
     ...(input.ownProviderOnly ? [] : crossProviderRoomSearches(input, current.driver)),
   ]);
 }
@@ -2193,6 +2272,7 @@ export function startedAutoRoute(
     background: true,
     driver: current.driver,
     model: owner.model,
+    nativeOptions: owner.options,
     preferEarliestReset: input.scheduled === true,
   }).find(
     (account) =>
@@ -2341,7 +2421,7 @@ function selectionWait(
     isBackgroundContext(input) &&
     !isProviderInstanceBackgroundAllowed(input.settings, selection.instanceId);
   const waits = [blocked];
-  for (const { selection: alternate, driver, automatic } of alternateLaunches(
+  for (const { selection: alternate, driver, automatic, profiles } of alternateLaunches(
     input,
     blocked.driver,
     { allowWhenFailoverOff: backgroundDisallowed },
@@ -2352,6 +2432,7 @@ function selectionWait(
       driver,
       model: alternate.model,
       automatic,
+      profiles,
     });
     if (accounts.length === 0) continue;
     const wait = waitForRoom(driver, accounts);
@@ -2484,7 +2565,7 @@ export function threadLimitStand(
   }
   const seenAlternatives = new Set<ProviderInstanceId>();
   const alternatives = crossProviderSearches(input, wait.driver).flatMap(
-    ({ selection, driver, automatic }) =>
+    ({ selection, driver, automatic, profiles }) =>
       accountsWithRoom(
         {
           ...input,
@@ -2492,6 +2573,7 @@ export function threadLimitStand(
           driver,
           model: selection.model,
           automatic,
+          profiles,
           funding: "recovery",
         },
         observeEligibility,
@@ -3759,6 +3841,7 @@ export const layer = Layer.effect(
               allowed,
               options,
               input.includeTierAlternatives,
+              input.effortTier,
             ).filter((profile) => !accepts || accepts(provider, profile));
             if (profiles.length) groups.push(profiles);
             for (const profile of profiles) models.add(profile.model);

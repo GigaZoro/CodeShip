@@ -1,3 +1,4 @@
+import { ProviderDriverKind } from "@t3tools/contracts/providerInstance";
 import { describe, expect, it } from "vite-plus/test";
 import { chooseAutoQuotaRoute, quotaRanking } from "./autoQuotaPolicy.ts";
 import {
@@ -23,6 +24,28 @@ describe("weekly Auto replay", () => {
     for (const room of [-1, 101, NaN, Infinity]) {
       expect(encodeQuotaReplay({ ...input, rows: [{ ...row, room }] })).toBeNull();
     }
+  });
+
+  it("replays the preference without exposing provider, model or account names", () => {
+    const { candidates, time } = replayWeek()[0]!;
+    const unread = candidates.find((c) => c.route.inventory === "unknown")!;
+    const route = (model: string) => ({
+      ...unread,
+      entitlement: {
+        ...unread.entitlement,
+        driver: ProviderDriverKind.make("codex"),
+        key: "private-" + model,
+      },
+      route: { ...unread.route, selection: { ...unread.route.selection, model } },
+    });
+    const older = route("gpt-6.2-astra");
+    const preferred = route("gpt-6.3-astra");
+    const decision = chooseAutoQuotaRoute([older, preferred], time)!;
+    expect(decision.winner).toBe(preferred);
+    const encoded = encodeQuotaReplay(decision.replay)!;
+    expect(encoded).not.toMatch(/private|codex|astra|unread/i);
+    // Without the preference the two unread pools would rotate.
+    expect(replayQuotaSnapshot(encoded)?.rotation).toBe(false);
   });
 
   it("avoids the 1.75% pool across the 23 historical rotation cases without resorting to credits", () => {
