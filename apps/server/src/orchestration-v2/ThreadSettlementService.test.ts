@@ -1632,6 +1632,7 @@ describe("ThreadSettlementServiceV2 worker", () => {
                 repositoryKeys: ["github.com/gigazoro/codeship"],
                 slots: 1,
                 seats: 1,
+                scopeKey: "AB#13471",
                 createsWorktree: true,
                 waitsForSeat: false,
               },

@@ -4971,7 +4971,7 @@ describe("RepoConcurrencyAdmission blocker reservations (AB#13471)", () => {
             admission,
             projections,
             projectId: TARGET_PROJECT_ID,
-            capPriority: "blocker",
+            priority: "blocker",
             scopeKey: "AB#12524",
             caller,
             runId,
@@ -4981,7 +4981,8 @@ describe("RepoConcurrencyAdmission blocker reservations (AB#13471)", () => {
         assert.isTrue(Exit.isFailure(failed));
         assert.deepEqual(yield* reservations.list, []);
 
-        // Pre-existing reservation IS preserved on user-requested failure and consumed on success.
+        // Pre-existing scoped reservation IS preserved on user-requested failure and consumed on
+        // success (while leaving a different launch's reservation intact and freeing ordinary work).
         const existing = yield* reservations.register(
           {
             requesterThreadId: BLOCKER,
@@ -4989,37 +4990,70 @@ describe("RepoConcurrencyAdmission blocker reservations (AB#13471)", () => {
             repositoryKeys: ["github.com/gigazoro/codeship"],
             slots: 1,
             seats: 1,
+            scopeKey: "AB#1",
             createsWorktree: false,
             waitsForSeat: false,
           },
           0,
+        );
+        const other = yield* reservations.register(
+          {
+            requesterThreadId: BLOCKER,
+            projectId: TARGET_PROJECT_ID,
+            repositoryKeys: ["github.com/gigazoro/codeship"],
+            slots: 1,
+            seats: 1,
+            scopeKey: "AB#2",
+            createsWorktree: false,
+            waitsForSeat: false,
+          },
+          1_000,
         );
         const failedWithExisting = yield* Effect.exit(
           withRepoSlotOrUserRequest({
             admission,
             projections,
             projectId: TARGET_PROJECT_ID,
-            capPriority: "blocker",
+            priority: "blocker",
+            scopeKey: "AB#1",
             caller,
             runId,
             use: () => Effect.fail("invalid-model" as const),
           }),
         );
         assert.isTrue(Exit.isFailure(failedWithExisting));
-        assert.deepEqual(yield* reservations.list, [existing]);
+        assert.deepEqual(yield* reservations.list, [existing, other]);
 
         const bypasses: Array<string | undefined> = [];
         yield* withRepoSlotOrUserRequest({
           admission,
           projections,
           projectId: TARGET_PROJECT_ID,
-          capPriority: "blocker",
+          priority: "blocker",
+          scopeKey: "AB#1",
           caller,
           runId,
           use: (bypass) => Effect.sync(() => void bypasses.push(bypass)),
         });
         assert.deepEqual(bypasses, ["user_requested"]);
+        assert.deepEqual(yield* reservations.list, [other]);
+
+        // Removing the remaining scoped place via user_requested lets ordinary work take the next freed slot.
+        yield* withRepoSlotOrUserRequest({
+          admission,
+          projections,
+          projectId: TARGET_PROJECT_ID,
+          priority: "blocker",
+          scopeKey: "AB#2",
+          caller,
+          runId,
+          use: () => Effect.void,
+        });
         assert.deepEqual(yield* reservations.list, []);
+        repository.freeOne();
+        const admissionService = yield* RepoConcurrencyAdmission.RepoConcurrencyAdmission;
+        const ordinary = yield* admissionService.withReservation(ordinaryLaunch, () => Effect.void);
+        assert.isTrue(ordinary.admitted);
       }).pipe(Effect.provide(Layer.merge(layerFor(repository), userProjections)));
     },
   );
@@ -5046,6 +5080,7 @@ describe("RepoConcurrencyAdmission blocker reservations (AB#13471)", () => {
             repositoryKeys: ["github.com/gigazoro/codeship"],
             slots: 1,
             seats: 1,
+            scopeKey: "AB#13471-a",
             createsWorktree: true,
             waitsForSeat: true,
           },
@@ -5058,6 +5093,7 @@ describe("RepoConcurrencyAdmission blocker reservations (AB#13471)", () => {
             repositoryKeys: ["github.com/gigazoro/other-repo"],
             slots: 1,
             seats: 1,
+            scopeKey: "AB#13471-b",
             createsWorktree: true,
             waitsForSeat: true,
           },
@@ -5104,6 +5140,7 @@ describe("RepoConcurrencyAdmission blocker reservations (AB#13471)", () => {
             repositoryKeys: ["github.com/gigazoro/codeship"],
             slots: 1,
             seats: 1,
+            scopeKey: "AB#13471-a",
             createsWorktree: true,
             waitsForSeat: false,
           },
@@ -5116,6 +5153,7 @@ describe("RepoConcurrencyAdmission blocker reservations (AB#13471)", () => {
             repositoryKeys: ["github.com/gigazoro/codeship"],
             slots: 1,
             seats: 1,
+            scopeKey: "AB#13471-b",
             createsWorktree: true,
             waitsForSeat: false,
           },
@@ -5186,11 +5224,11 @@ describe("RepoConcurrencyAdmission blocker reservations (AB#13471)", () => {
   );
 
   it.effect(
-    "keeps the first refused blocker's place when the same chat has a second blocker refused in the same project",
+    "keeps the first refused blocker batch's place when the same chat has a second blocker batch refused in the same project",
     () => {
       const repository = makeFullRepository(4);
-      const first = { ...blockerLaunch, scopeKey: "AB#1" };
-      const second = { ...blockerLaunch, scopeKey: "AB#2" };
+      const first = { ...blockerLaunch, scopeKey: "AB#1", requestedCount: 2 };
+      const second = { ...blockerLaunch, scopeKey: "AB#2", requestedCount: 1 };
       return Effect.gen(function* () {
         const admission = yield* RepoConcurrencyAdmission.RepoConcurrencyAdmission;
         const reservations = yield* RepoSlotReservations.RepoSlotReservations;
@@ -5198,13 +5236,26 @@ describe("RepoConcurrencyAdmission blocker reservations (AB#13471)", () => {
         const b = yield* admission.withReservation(second, () => Effect.void);
         assert.isDefined(a.decision.reservation);
         assert.isDefined(b.decision.reservation);
-        const held = (yield* reservations.list).map((entry) => entry.scopeKey);
+        assert.match(
+          RepoConcurrencyAdmission.formatRepoConcurrencyFailure(a.decision).message,
+          /capPriority: "blocker" and scopeKey: "AB#1"/,
+        );
+        const held = (yield* reservations.list).map((entry) => ({
+          scopeKey: entry.scopeKey,
+          slots: entry.slots,
+        }));
         repository.freeOne();
         repository.freeOne();
         const ordinary = yield* admission.withReservation(ordinaryLaunch, () => Effect.void);
         assert.deepEqual(
           { held, ordinary: ordinary.admitted },
-          { held: ["AB#1", "AB#2"], ordinary: false },
+          {
+            held: [
+              { scopeKey: "AB#1", slots: 2 },
+              { scopeKey: "AB#2", slots: 1 },
+            ],
+            ordinary: false,
+          },
         );
       }).pipe(Effect.provide(layerFor(repository)));
     },
@@ -5254,7 +5305,7 @@ describe("RepoConcurrencyAdmission blocker reservations (AB#13471)", () => {
           RepoSlotReservations.RepoSlotReservations,
           Effect.map(RepoSlotReservations.RepoSlotReservations, (inner) => ({
             ...inner,
-            take: (thread: ThreadId, project: ProjectId, scopeKey?: string) =>
+            take: (thread: ThreadId, project: ProjectId, scopeKey: string | undefined) =>
               inner.take(thread, project, scopeKey).pipe(
                 Effect.tap(() => Deferred.succeed(entered, undefined)),
                 Effect.tap(() => Deferred.await(go)),
