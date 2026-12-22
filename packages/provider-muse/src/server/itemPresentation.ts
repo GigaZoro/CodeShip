@@ -90,10 +90,12 @@ export function museToolPresentation(
   const output = detail ? [detail, text].filter(Boolean).join("\n") : text;
 
   if (item.kind === "userShell" || /shell|bash|exec_command/i.test(item.tool ?? "")) {
+    const cwd = stringArg("cwd", "workdir", "working_directory", "workingDirectory")?.trim();
     return {
       ...shared,
       type: "command_execution",
       input: item.commandText ?? stringArg("command", "cmd") ?? item.args ?? "",
+      ...(cwd ? { cwd } : {}),
       output,
       ...(item.exitCode === undefined ? {} : { exitCode: item.exitCode }),
     };

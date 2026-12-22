@@ -83,7 +83,12 @@ describe("AcpClientTerminals", () => {
         ),
       );
       yield* Effect.addFinalizer(() => terminals.disposeAll);
-      const terminal = yield* terminals.create({ sessionId: "session", command: "fixture" });
+      const terminal = yield* terminals.create({
+        sessionId: "session",
+        command: "fixture",
+        cwd: "/tmp/acp-terminal-cwd",
+      });
+      expect(terminals.readCwd(terminal.terminalId)).toBe("/tmp/acp-terminal-cwd");
       const request = { sessionId: "session", ...terminal };
       yield* terminals.waitForExit(request);
 
@@ -262,7 +267,12 @@ describe("AcpClientTerminals", () => {
       yield* Effect.addFinalizer(() =>
         Deferred.succeed(orphanExited, undefined).pipe(Effect.andThen(terminals.disposeAll)),
       );
-      const terminal = yield* terminals.create({ sessionId: "session", command: "fixture" });
+      const terminal = yield* terminals.create({
+        sessionId: "session",
+        command: "fixture",
+        cwd: "/tmp/acp-terminal-cwd",
+      });
+      expect(terminals.readCwd(terminal.terminalId)).toBe("/tmp/acp-terminal-cwd");
       const request = { sessionId: "session", ...terminal };
       const waiting = yield* terminals.waitForExit(request).pipe(Effect.forkChild);
 

@@ -2357,6 +2357,7 @@ function buildAcpStandardToolTurnItem(input: {
   readonly rawInputRecord: Record<string, unknown> | undefined;
   readonly rawOutput: unknown;
   readonly monitorCommand: string | undefined;
+  readonly commandCwd?: string | undefined;
   readonly projectAsCommandExecution: boolean;
   readonly inputVariant: string;
 }): OrchestrationV2TurnItem {
@@ -2369,6 +2370,7 @@ function buildAcpStandardToolTurnItem(input: {
     rawInputRecord,
     rawOutput,
     monitorCommand,
+    commandCwd,
     projectAsCommandExecution,
     inputVariant,
   } = input;
@@ -2490,6 +2492,7 @@ function buildAcpStandardToolTurnItem(input: {
         ...base,
         type: "command_execution",
         input: toolCall.command ?? monitorCommand ?? "",
+        ...(commandCwd === undefined ? {} : { cwd: commandCwd }),
         ...(textFromUnknown(rawOutput) === undefined ? {} : { output: textFromUnknown(rawOutput) }),
         ...(exitCode === undefined ? {} : { exitCode }),
       };
@@ -2520,6 +2523,7 @@ function buildAcpStandardToolTurnItem(input: {
           ...base,
           type: "command_execution",
           input: toolCall.command ?? monitorCommand ?? "",
+          ...(commandCwd === undefined ? {} : { cwd: commandCwd }),
           ...(textFromUnknown(rawOutput) === undefined
             ? {}
             : { output: textFromUnknown(rawOutput) }),
@@ -2859,6 +2863,22 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
               agentTerminalsById.get(sessionScopedId(sessionId, terminalId))?.command;
             return command === undefined ? [] : [command];
           });
+        const embeddedTerminalCwd = (sessionId: string, toolCallId: string): string | undefined => {
+          for (const terminalId of embeddedTerminalsByToolCallId.get(
+            sessionScopedId(sessionId, toolCallId),
+          )?.terminalIds ?? []) {
+            const cwd =
+              clientTerminals?.readCwd(terminalId) ??
+              agentTerminalsById.get(sessionScopedId(sessionId, terminalId))?.cwd;
+            if (cwd !== undefined && cwd.trim().length > 0) return cwd.trim();
+          }
+          if (toolCallId.startsWith("acp-agent-terminal:")) {
+            const terminalId = toolCallId.slice("acp-agent-terminal:".length);
+            const cwd = agentTerminalsById.get(sessionScopedId(sessionId, terminalId))?.cwd;
+            if (cwd !== undefined && cwd.trim().length > 0) return cwd.trim();
+          }
+          return undefined;
+        };
         // Client terminals run with server privileges; apply turn policy and prior user approvals.
         const clientPolicyGrants = makeAcpClientPolicyGrants();
         let latestRuntimePolicy: ProviderAdapter.ProviderAdapterV2RuntimePolicy =
@@ -6189,6 +6209,18 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
             yield* rearmDeferredFinalize(context);
             return;
           } else {
+            const inputCwd = [
+              rawInputRecord?.cwd,
+              rawInputRecord?.workdir,
+              rawInputRecord?.working_directory,
+              rawInputRecord?.workingDirectory,
+            ]
+              .find(
+                (value): value is string => typeof value === "string" && value.trim().length > 0,
+              )
+              ?.trim();
+            const commandCwd =
+              embeddedTerminalCwd(context.nativeThreadId, toolCall.toolCallId) ?? inputCwd;
             turnItem = buildAcpStandardToolTurnItem({
               extractEditChunks: flavor.extractEditChunks,
               base,
@@ -6199,6 +6231,7 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
               rawInputRecord,
               rawOutput,
               monitorCommand,
+              commandCwd,
               projectAsCommandExecution,
               inputVariant,
             });

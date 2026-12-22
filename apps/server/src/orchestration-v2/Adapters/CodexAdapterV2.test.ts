@@ -8392,6 +8392,7 @@ describe("CodexAdapterV2 post-settle continuation", () => {
         );
         const command = items.find((item) => item.type === "command_execution");
         assert.isDefined(command);
+        assert.equal(command?.cwd, "/workspace");
         const terminal = harness.terminalEvents()[0];
         const firstRetry = items.find((item) => item.type === "error");
         const latest =

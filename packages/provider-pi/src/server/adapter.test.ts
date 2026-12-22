@@ -5453,7 +5453,7 @@ describe("PiAdapterV2", () => {
           type: "tool_execution_start",
           toolCallId: "shell-call",
           toolName,
-          args: { command: "echo hello" },
+          args: { command: "echo hello", cwd: "/tmp/pi-cwd" },
         });
         const running = yield* takeEvent(
           (event) =>
@@ -5463,7 +5463,8 @@ describe("PiAdapterV2", () => {
           running.type === "turn_item.updated" &&
             running.turnItem.type === "command_execution" &&
             running.turnItem.status === "running" &&
-            running.turnItem.input === "echo hello",
+            running.turnItem.input === "echo hello" &&
+            running.turnItem.cwd === "/tmp/pi-cwd",
         );
         // Pi resends the whole output so far every 100 ms; each snapshot item is a stored row.
         // Past its limit Pi sends only the tail, with the running total in details.truncation.
@@ -5510,6 +5511,7 @@ describe("PiAdapterV2", () => {
             completed.turnItem.type === "command_execution" &&
             completed.turnItem.title === toolName &&
             completed.turnItem.input === "echo hello" &&
+            completed.turnItem.cwd === "/tmp/pi-cwd" &&
             completed.turnItem.output === "hello" &&
             completed.turnItem.exitCode === exitCode &&
             completed.turnItem.status === (exitCode === 0 ? "completed" : "failed"),

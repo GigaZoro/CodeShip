@@ -1461,6 +1461,12 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
           const exitCode =
             recordNumber(recordField(resultRecord, "structuredContent"), "exit_code") ??
             recordNumber(recordField(resultRecord, "details"), "exitCode");
+          const cwd = (
+            recordString(args, "cwd") ??
+            recordString(args, "workdir") ??
+            recordString(args, "working_directory") ??
+            recordString(args, "workingDirectory")
+          )?.trim();
           yield* emit({
             type: "turn_item.updated",
             driver: PI_PROVIDER,
@@ -1469,6 +1475,7 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
               title: toolName,
               type: "command_execution",
               input: recordString(args, "command") ?? "",
+              ...(cwd ? { cwd } : {}),
               ...(outputText.length > 0 ? { output: outputText } : {}),
               ...(exitCode === undefined ? {} : { exitCode }),
             },

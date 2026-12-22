@@ -1944,6 +1944,7 @@ function codexRetryTurnItem(
 interface TrackedRunningCommandItem {
   readonly id: string;
   readonly command: string;
+  readonly cwd?: string;
   readonly aggregatedOutput?: string;
   readonly processId?: string;
 }
@@ -3894,6 +3895,9 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
               updatedAt: completedAt,
               type: "command_execution",
               input: tracked.command,
+              ...(tracked.cwd === undefined || tracked.cwd.length === 0
+                ? {}
+                : { cwd: tracked.cwd }),
               ...(tracked.aggregatedOutput === undefined
                 ? {}
                 : { output: tracked.aggregatedOutput }),
@@ -5255,6 +5259,7 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
             providerStepId: providerStepIdFor(context, item.id, status.completed),
             type: "command_execution",
             input: item.command,
+            ...(typeof item.cwd === "string" && item.cwd.length > 0 ? { cwd: item.cwd } : {}),
             ...(context.subagent === null && continuationRequests !== undefined
               ? { completionWake: "always" as const }
               : {}),
@@ -6698,6 +6703,9 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
                 yield* trackRunningCommandItem(payload.turnId, {
                   id: payload.item.id,
                   command: payload.item.command,
+                  ...(typeof payload.item.cwd === "string" && payload.item.cwd.length > 0
+                    ? { cwd: payload.item.cwd }
+                    : {}),
                   ...(payload.item.aggregatedOutput === null ||
                   payload.item.aggregatedOutput === undefined
                     ? {}
@@ -9859,6 +9867,7 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
                   yield* trackRunningCommandItem(nativeTurnId, {
                     id: nativeItemId,
                     command: item.input,
+                    ...(item.cwd === undefined || item.cwd.length === 0 ? {} : { cwd: item.cwd }),
                     ...(item.output === undefined ? {} : { aggregatedOutput: item.output }),
                   });
                 }

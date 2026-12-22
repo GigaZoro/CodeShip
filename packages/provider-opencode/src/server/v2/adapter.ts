@@ -1998,6 +1998,7 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (instanceId: Pr
             updatedAt,
             type: "command_execution",
             input: shell.command,
+            ...(shell.state.directory ? { cwd: shell.state.directory } : {}),
             output: shell.output,
             ...(exit === undefined ? {} : { exitCode: exit }),
           },

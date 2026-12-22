@@ -4595,7 +4595,7 @@ describe("AcpAdapterV2", () => {
       kind: "execute",
       title: "Run command",
       status: "in_progress",
-      rawInput: { command: "list-mcp-servers" },
+      rawInput: { command: "list-mcp-servers", cwd: "/tmp/acp-cwd" },
     },
     { advance: "9 millis" },
     {
@@ -4671,6 +4671,7 @@ describe("AcpAdapterV2", () => {
         callsByStep.set(call.providerStepId, step);
       }
       const { threadId, runId, providerThreadId } = calls[0]!;
+      assert.equal(calls[0]?.cwd, "/tmp/acp-cwd");
       assert(runId !== null && providerThreadId !== null);
       const guard = makeRunLoopGuardState({ role: "scheduled" });
       let breaker: string | null = null;

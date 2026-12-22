@@ -1240,7 +1240,11 @@ const makeHarness = Effect.fn("makeThreadSettlementHarness")(function* (options:
           ),
         ),
       getThreadGitWrites: () =>
-        Effect.succeed({ commands: options.gitWrites ?? [], commandTaskFolders: [] }),
+        Effect.succeed({
+          commands: options.gitWrites ?? [],
+          commandTaskFolders: [],
+          capped: false,
+        }),
       getThreadWorktreeBaseRef: (threadId) =>
         Effect.succeed(options.worktreeBaseRefs?.[threadId] ?? null),
       ...options.projections,

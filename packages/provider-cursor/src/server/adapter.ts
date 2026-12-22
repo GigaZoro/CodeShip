@@ -794,11 +794,20 @@ export function nestedToolCallFromEnvelope(
           : typeof permissionDenied?.command === "string"
             ? permissionDenied.command
             : "<unknown command>";
+      const workingDirectory =
+        typeof args.workingDirectory === "string" && args.workingDirectory.trim().length > 0
+          ? args.workingDirectory.trim()
+          : typeof args.cwd === "string" && args.cwd.trim().length > 0
+            ? args.cwd.trim()
+            : undefined;
       return {
         callId: nestedCallId,
         toolCall: {
           type: "shell",
-          args: { command },
+          args: {
+            command,
+            ...(workingDirectory === undefined ? {} : { workingDirectory }),
+          },
           result: nestedToolResult(call.result, (value) => ({
             stdout: typeof value.stdout === "string" ? value.stdout : "",
             stderr: typeof value.stderr === "string" ? value.stderr : "",
@@ -1604,17 +1613,27 @@ export const makeCursorAdapterV2 = Effect.fn("makeCursorAdapterV2")(function* (
             active.streamedOutput.slice(-MAX_CURSOR_STREAMED_OUTPUT_CHARS);
           let turnItem: OrchestrationV2TurnItem;
           switch (toolCall.type) {
-            case "shell":
+            case "shell": {
+              const shellArgs = unknownRecord(toolCall.args);
+              const shellCwd =
+                typeof shellArgs?.workingDirectory === "string" &&
+                shellArgs.workingDirectory.trim().length > 0
+                  ? shellArgs.workingDirectory.trim()
+                  : typeof shellArgs?.cwd === "string" && shellArgs.cwd.trim().length > 0
+                    ? shellArgs.cwd.trim()
+                    : undefined;
               turnItem = {
                 ...base,
                 type: "command_execution",
                 input: toolCall.args.command,
+                ...(shellCwd === undefined ? {} : { cwd: shellCwd }),
                 ...(outputText.length === 0 ? {} : { output: outputText }),
                 ...(toolCall.result?.status === "success"
                   ? { exitCode: toolCall.result.value.exitCode }
                   : {}),
               };
               break;
+            }
             case "write":
             case "delete":
             case "edit":
