@@ -9,6 +9,7 @@ const { isIP } = require("node:net");
 const os = require("node:os");
 const path = require("node:path");
 const { StringDecoder } = require("node:string_decoder");
+const zlib = require("node:zlib");
 const {
   CHECKOUTS_FOLDER,
   DEFAULT_WARM_CHECKOUTS: KEPT_CHECKOUTS,
@@ -51,6 +52,7 @@ const {
   ACTIVE_TOKEN_ENV,
   OBJECT_ID,
   TURN_MAX_MS,
+  WORKTREE_LOCK_FILE,
   dirtyMarkerHost,
   formatWorktreeLockError,
   inspectWorktreeLock,
@@ -62,10 +64,21 @@ const {
   worktreeLockCheckPath,
   worktreeLockPath,
 } = require("./worktree-lock.cjs");
+const {
+  REMOTE_RUN_DIR_ENV,
+  REMOTE_RUN_NAME_RE,
+  REMOTE_RUN_PREFIX,
+  isRemoteLandingWorktree,
+  recordRebasedHead,
+  sweepRemoteLandings,
+} = require("./remote-landing-cleanup.cjs");
 
-// Read as this process loads, beside the require above: the landing's rebase rewrites the file on disk.
+// Read as this process loads, beside the requires above: the landing's rebase rewrites these files on disk.
 const WORKTREE_LOCK_CHECK_SOURCE = fs.readFileSync(require.resolve("./worktree-lock.cjs"), "utf8");
-
+const REMOTE_CLEANUP_SOURCE = fs.readFileSync(
+  require.resolve("./remote-landing-cleanup.cjs"),
+  "utf8",
+);
 const LEASE_REF = "refs/heads/landing-lease/main";
 const CANDIDATE_REF = "refs/heads/landing-lease/candidate";
 /** The upstream sync's lease: while it is live, other pushes to main keep off the paths it names. */
@@ -2237,6 +2250,7 @@ async function rebaseOnto(
     report = () => {},
     progress = () => {},
     mainCallMs = MAIN_CALL_MS,
+    onRebasedHead = () => {},
   } = {},
 ) {
   throwIfAborted(signal);
@@ -2301,28 +2315,31 @@ async function rebaseOnto(
         throw error;
       }
     }
-    if (moves.length === 0) return;
-    // Kept rebased, the branch would hold main, and the next landing would not check it again.
-    const undo = () => git(cwd, ["reset", "-q", "--keep", tip]);
-    let stale;
-    try {
-      const forkPoint = git(cwd, ["merge-base", tip, base]).stdout;
-      stale = staleMigrations(cwd, state, { forkPoint, tip, base });
-    } catch (error) {
-      undo();
-      throw error;
+    if (moves.length > 0) {
+      // Kept rebased, the branch would hold main, and the next landing would not check it again.
+      const undo = () => git(cwd, ["reset", "-q", "--keep", tip]);
+      let stale;
+      try {
+        const forkPoint = git(cwd, ["merge-base", tip, base]).stdout;
+        stale = staleMigrations(cwd, state, { forkPoint, tip, base });
+      } catch (error) {
+        undo();
+        throw error;
+      }
+      if (stale.length > 0) {
+        undo();
+        const error = new Error(
+          `git rebase stopped: renumbering migrations would leave old numbers in ${stale.join(", ")}`,
+        );
+        error.landingStatus = "conflict";
+        error.conflictFiles = stale.slice(0, CONFLICT_FILES_MAX);
+        throw error;
+      }
+      for (const { registry, from, id } of moves)
+        report(`renumbered ${registry.label} ${from} -> ${id}`);
     }
-    if (stale.length > 0) {
-      undo();
-      const error = new Error(
-        `git rebase stopped: renumbering migrations would leave old numbers in ${stale.join(", ")}`,
-      );
-      error.landingStatus = "conflict";
-      error.conflictFiles = stale.slice(0, CONFLICT_FILES_MAX);
-      throw error;
-    }
-    for (const { registry, from, id } of moves)
-      report(`renumbered ${registry.label} ${from} -> ${id}`);
+    // Before the ref cleanup below, which can wait out a lock: a stop during that wait must find the head recorded.
+    onRebasedHead(git(cwd, ["rev-parse", "HEAD"]).stdout);
   } finally {
     await dropRebaseRefs(cwd);
   }
@@ -2593,7 +2610,7 @@ function landingCheckout(worktree) {
     path.basename(path.dirname(cloneDir)) === CHECKOUTS_FOLDER &&
     /^[0-9a-f]{16}$/.test(path.basename(cloneDir)) &&
     (/^\d+$/.test(base) || EXTRA_SLOT_NAME.test(base));
-  return pooled || OLD_CHECKOUT.test(base);
+  return pooled || OLD_CHECKOUT.test(base) || isRemoteLandingWorktree(worktree);
 }
 
 function listQueueTickets(queueDir) {
@@ -3042,7 +3059,7 @@ async function prepareCheckout(
  * Best-effort sweep of extra checkouts whose landing is gone, dead local-queue tickets, and old temp-folder checkouts
  * older than any turn. Never throws so a sweep failure cannot abort a new landing.
  */
-async function sweepCheckouts(cwd, folder, now, warmLimit = resolveWarmLimit()) {
+async function sweepCheckouts(cwd, folder, now, warmLimit = resolveWarmLimit(), { tmpDirs } = {}) {
   let entries = [];
   try {
     entries = fs.readdirSync(folder);
@@ -3113,6 +3130,16 @@ async function sweepCheckouts(cwd, folder, now, warmLimit = resolveWarmLimit()) 
     } catch (error) {
       warnLanding(`sweep old temp checkout ${worktree}`, error);
     }
+  }
+  try {
+    sweepRemoteLandings({
+      cwd,
+      now,
+      tmpDirs,
+      warn: (message) => process.stderr.write(`landing: could not ${message}\n`),
+    });
+  } catch (error) {
+    warnLanding("sweep remote landing checkouts", error);
   }
 }
 
@@ -3770,6 +3797,17 @@ function acquireWorktreeLock({
   };
 }
 
+// A remote run's cleanup discards only commits its run recorded; without the record it keeps the branch for a person.
+function recordRemoteRebase(head) {
+  const runDir = process.env[REMOTE_RUN_DIR_ENV];
+  if (process.env.T3_LANDING_REMOTE_WORKER !== "1" || !runDir) return;
+  try {
+    recordRebasedHead(runDir, head);
+  } catch (error) {
+    console.error(`warning: could not record the rebased head for cleanup: ${error.message}`);
+  }
+}
+
 const WIN_REF_PUSH_ATTEMPTS = 3;
 const WIN_REF_PUSH_PAUSE_MS = 2_000;
 
@@ -4058,6 +4096,8 @@ async function runLanding(
     }
     return { status: "landed", commit, alreadyOnMain: true };
   };
+  // A relaunch after a rebase may follow an older lander's rebase, which kept no record.
+  if (rebased) recordRemoteRebase(rebased.head);
   try {
     // Before the wait, so a conflict stops the landing with no turn held. The CLI then lands the rebased commit again
     // from its tree, so the wait runs that tree's copy of this script, checking against the base it rebased onto.
@@ -4074,7 +4114,9 @@ async function runLanding(
     const landedBefore = await landedAlready(checked);
     if (landedBefore) return landedBefore;
     if (!holds(cwd, checked)) {
-      await record.time("rebase", () => rebaseOnto(cwd, checked, { remote, report, mainCallMs }));
+      await record.time("rebase", () =>
+        rebaseOnto(cwd, checked, { remote, report, mainCallMs, onRebasedHead: recordRemoteRebase }),
+      );
       const rebasedHead = git(cwd, ["rev-parse", "HEAD"]).stdout;
       worktreeLock.updateHead(rebasedHead);
       return { status: "rebased", base: checked, head: rebasedHead };
@@ -4113,7 +4155,12 @@ async function runLanding(
       if (!holds(cwd, latestBase)) {
         const previous = checked;
         await record.time("rebase", () =>
-          rebaseOnto(cwd, latestBase, { remote, report, mainCallMs }),
+          rebaseOnto(cwd, latestBase, {
+            remote,
+            report,
+            mainCallMs,
+            onRebasedHead: recordRemoteRebase,
+          }),
         );
         tip = git(cwd, ["rev-parse", "HEAD"]).stdout;
         worktreeLock.updateHead(tip);
@@ -4192,7 +4239,12 @@ async function runLanding(
           if (landedAfterWait) return landedAfterWait;
           if (!holds(cwd, latestBase)) {
             await record.time("rebase", () =>
-              rebaseOnto(cwd, latestBase, { remote, report, mainCallMs }),
+              rebaseOnto(cwd, latestBase, {
+                remote,
+                report,
+                mainCallMs,
+                onRebasedHead: recordRemoteRebase,
+              }),
             );
             tip = git(cwd, ["rev-parse", "HEAD"]).stdout;
             worktreeLock.updateHead(tip);
@@ -4591,7 +4643,13 @@ async function runLanding(
               if (landedUnderTurn) return landedUnderTurn;
               progress("prefetch");
               await record.time("rebase", () =>
-                rebaseOnto(cwd, base, { remote, report, progress, mainCallMs }),
+                rebaseOnto(cwd, base, {
+                  remote,
+                  report,
+                  progress,
+                  mainCallMs,
+                  onRebasedHead: recordRemoteRebase,
+                }),
               );
               tip = git(cwd, ["rev-parse", "HEAD"]).stdout;
               worktreeLock.updateHead(tip);
@@ -5095,6 +5153,9 @@ function withoutManagedCheckEnv(source = process.env) {
     TEST_STEP_MAX_ENV,
     TURN_ENV,
     ACTIVE_TOKEN_ENV,
+    // A check or finalize command that lands a fixture must not write this landing's cleanup record.
+    "T3_LANDING_REMOTE_WORKER",
+    REMOTE_RUN_DIR_ENV,
   ]);
 }
 
@@ -5694,10 +5755,6 @@ function validateStagingRef(stagingRef) {
 // A remote landing outlives its SSH session (AB#8993). The launcher starts it under nohup with its output in a run
 // folder on the host, and the lander follows that output over as many sessions as the connection needs: a dropped
 // connection used to kill the landing, hours into its checks or its wait for the turn.
-const REMOTE_RUN_PREFIX = "t3-remote-land-";
-const REMOTE_RUN_NAME_RE = new RegExp(`^${REMOTE_RUN_PREFIX}[A-Za-z0-9-]+$`);
-// Run folders a lander never came back for (its machine died) are swept by later launches on the host.
-const REMOTE_RUN_KEEP_DAYS = 2;
 const REMOTE_CONTROL_TIMEOUT_MS = 60 * 1000;
 // Sessions in a row that end without new output before the lander gives the run up: about a quarter of an hour.
 const REMOTE_ATTACH_MAX_FAILURES = 20;
@@ -5710,6 +5767,32 @@ const REMOTE_ENV_SETUP = [
   'TMP_BASE="${TMP_BASE%/}"',
 ];
 
+// A host may have an older checkout, and the worker may rebase its own scripts while running.
+// Send the caller's cleanup logic once per command, compressed to stay below the Windows argv limit.
+function remoteCleanupPayload() {
+  const source = REMOTE_CLEANUP_SOURCE;
+  return zlib
+    .deflateRawSync(
+      JSON.stringify({
+        source,
+        dependencies: {
+          "./git-history.cjs": { GIT_OUTPUT_MAX_BYTES, REAL_HISTORY_ENV },
+          "./worktree-lock.cjs": { TURN_MAX_MS, WORKTREE_LOCK_FILE },
+        },
+      }),
+    )
+    .toString("base64");
+}
+
+const REMOTE_CLEANUP_LOADER = [
+  'const data = require("node:zlib").inflateRawSync(Buffer.from(process.argv[1], "base64"));',
+  "const { source, dependencies } = JSON.parse(data);",
+  'const load = require("node:vm").compileFunction(source, ["require", "module"]);',
+  "const cleanup = {};",
+  "load(id => dependencies[id] ?? require(id), cleanup);",
+  "process.exitCode = cleanup.exports.cli(process.argv.slice(2));",
+].join(" ");
+
 // Runs detached in the run folder: `exit` is written last, after the temporary worktree is gone.
 const REMOTE_RUN_SHELL = [
   "RUN_DIR=$1",
@@ -5718,12 +5801,14 @@ const REMOTE_RUN_SHELL = [
   "TIP=$4",
   "TMP_BRANCH=$5",
   "TMP_REF=$6",
-  "FINALIZE_CMD=${7-}",
-  'TMP_WT="$RUN_DIR/worktree"',
+  "CLEANUP_LOADER=$7",
+  "CLEANUP_PAYLOAD=$8",
+  "FINALIZE_CMD=${9-}",
+  'TMP_WT="$RUN_DIR/$TMP_BRANCH"',
   'CHILD_PID=""',
   "RC=1",
   "CLEANED=0",
-  `cleanup() { [ "$CLEANED" -eq 1 ] && return; CLEANED=1; if [ -n "$CHILD_PID" ]; then kill -TERM "$CHILD_PID" >/dev/null 2>&1 || true; wait "$CHILD_PID" >/dev/null 2>&1 || true; fi; cd / >/dev/null 2>&1 || true; git -C "$REMOTE_DIR" worktree remove --force "$TMP_WT" >/dev/null 2>&1 || true; rm -rf "$TMP_WT" >/dev/null 2>&1 || true; git -C "$REMOTE_DIR" -c core.packedRefsTimeout=${PACKED_REFS_WAIT_MS} branch -D "$TMP_BRANCH" >/dev/null 2>&1 || true; git -C "$REMOTE_DIR" -c core.packedRefsTimeout=${PACKED_REFS_WAIT_MS} update-ref -d "$TMP_REF" >/dev/null 2>&1 || true; }`,
+  'cleanup() { [ "$CLEANED" -eq 1 ] && return; CLEANED=1; if [ -n "$CHILD_PID" ]; then kill -TERM "$CHILD_PID" >/dev/null 2>&1 || true; wait "$CHILD_PID" >/dev/null 2>&1 || true; fi; cd / >/dev/null 2>&1 || true; node -e "$CLEANUP_LOADER" -- "$CLEANUP_PAYLOAD" one "$REMOTE_DIR" "$RUN_DIR" "$TMP_BRANCH" "$TMP_REF" "$TIP" || true; }',
   // A second stop signal during cleanup must not skip writing `exit`.
   'finish() { trap "" INT TERM; cleanup; printf "%s\\n" "$RC" > "$RUN_DIR/exit.tmp" && mv -f "$RUN_DIR/exit.tmp" "$RUN_DIR/exit"; }',
   "trap finish EXIT",
@@ -5731,12 +5816,13 @@ const REMOTE_RUN_SHELL = [
   'trap "RC=143; exit 143" TERM',
   // The launcher writes this too, but its session can drop before it does.
   '{ printf "%s\\n" "$$" > "$RUN_DIR/pid.run.tmp" && mv -f "$RUN_DIR/pid.run.tmp" "$RUN_DIR/pid"; } 2>/dev/null || true',
+  'node -e "$CLEANUP_LOADER" -- "$CLEANUP_PAYLOAD" init "$REMOTE_DIR" "$RUN_DIR" "$TMP_BRANCH" "$TMP_REF" "$TIP" || true',
   'git -C "$REMOTE_DIR" fetch --quiet --no-tags --no-write-fetch-head origin "+$STAGING_REF:$TMP_REF" || exit 1',
   'FETCHED=$(git -C "$REMOTE_DIR" rev-parse --verify "${TMP_REF}^{commit}") || exit 1',
   'if [ "$FETCHED" != "$TIP" ]; then printf "%s\\n" "landing turn: remote fetched commit $FETCHED does not match expected $TIP" >&2; exit 1; fi',
-  'git -C "$REMOTE_DIR" worktree add --quiet -B "$TMP_BRANCH" "$TMP_WT" "$TIP" || exit 1',
+  'git -C "$REMOTE_DIR" worktree add --quiet -b "$TMP_BRANCH" "$TMP_WT" "$TIP" || exit 1',
   'if [ -n "$FINALIZE_CMD" ]; then set -- land --local --finalize "$FINALIZE_CMD"; else set -- land --local; fi',
-  '( unset T3_LANDING_REMOTE_HOST T3_LANDING_REMOTE_DIR; cd "$TMP_WT" || exit 1; export T3_LANDING_REMOTE_WORKER=1; exec node .github/scripts/landing-turn.cjs "$@" ) & CHILD_PID=$!',
+  `( unset T3_LANDING_REMOTE_HOST T3_LANDING_REMOTE_DIR; cd "$TMP_WT" || exit 1; export T3_LANDING_REMOTE_WORKER=1 ${REMOTE_RUN_DIR_ENV}="$RUN_DIR"; exec node .github/scripts/landing-turn.cjs "$@" ) & CHILD_PID=$!`,
   "RC=0",
   'wait "$CHILD_PID" || RC=$?',
   'CHILD_PID=""',
@@ -5744,13 +5830,12 @@ const REMOTE_RUN_SHELL = [
 ].join("; ");
 
 // Starting a run twice is harmless, so a launch whose session dropped is simply sent again.
+// Leftover cleanup runs detached inside REMOTE_RUN_SHELL so launch never blocks or times out SSH.
 const REMOTE_LAUNCH_SHELL = [
   ...REMOTE_ENV_SETUP,
   "RUNNER=$1",
   'RUN_DIR="$TMP_BASE/$2"',
   "shift 2",
-  // -H: macOS's /tmp is a symlink, and find does not otherwise descend into a symlinked start folder.
-  `find -H "$TMP_BASE" -maxdepth 1 -type d -name "${REMOTE_RUN_PREFIX}*" -mtime +${REMOTE_RUN_KEEP_DAYS} -exec rm -rf {} + >/dev/null 2>&1 || true`,
   // Once the run is started the launch succeeds: the run writes its own pid if this one does not get written.
   'if mkdir -m 700 "$RUN_DIR" 2>/dev/null; then nohup sh -c "$RUNNER" t3-remote-land-run "$RUN_DIR" "$@" </dev/null >"$RUN_DIR/out.log" 2>"$RUN_DIR/err.log" & { printf "%s\\n" "$!" > "$RUN_DIR/pid.launch.tmp" && mv -f "$RUN_DIR/pid.launch.tmp" "$RUN_DIR/pid"; } 2>/dev/null || true; elif [ ! -d "$RUN_DIR" ]; then printf "%s\\n" "landing turn: could not create $RUN_DIR" >&2; exit 1; fi',
 ].join("; ");
@@ -5826,15 +5911,22 @@ const REMOTE_ATTACH_SHELL = [
 const REMOTE_STOP_SHELL = [
   ...REMOTE_ENV_SETUP,
   'RUN_DIR="$TMP_BASE/$1"',
+  "REMOTE_DIR=$2",
+  "CLEANUP_LOADER=$3",
+  "CLEANUP_PAYLOAD=$4",
   'if mkdir -m 700 "$RUN_DIR" 2>/dev/null; then printf "%s\\n" 143 > "$RUN_DIR/exit"; exit 0; fi',
   "SENT=0",
   "N=0",
   'PID=""',
   'while [ ! -f "$RUN_DIR/exit" ] && [ "$N" -lt 30 ]; do PID=$(cat "$RUN_DIR/pid" 2>/dev/null); if [ -n "$PID" ]; then if [ "$SENT" -eq 0 ]; then kill -TERM "$PID" >/dev/null 2>&1 || true; SENT=1; elif ! kill -0 "$PID" >/dev/null 2>&1; then break; fi; fi; sleep 1; N=$((N + 1)); done',
-  'if [ -f "$RUN_DIR/exit" ]; then cat "$RUN_DIR/exit"; rm -rf "$RUN_DIR"; elif [ -z "$PID" ] || ! kill -0 "$PID" >/dev/null 2>&1; then rm -rf "$RUN_DIR"; else printf "%s\\n" "landing turn: remote landing $1 still runs after its stop" >&2; exit 1; fi',
+  'if [ -f "$RUN_DIR/exit" ]; then cat "$RUN_DIR/exit"; node -e "$CLEANUP_LOADER" -- "$CLEANUP_PAYLOAD" remove-dir "" "$RUN_DIR"; RC=$?; [ "$RC" -eq 2 ] && exit 0; exit "$RC"; elif [ -z "$PID" ] || ! kill -0 "$PID" >/dev/null 2>&1; then node -e "$CLEANUP_LOADER" -- "$CLEANUP_PAYLOAD" stop-dead "$REMOTE_DIR" "$RUN_DIR"; RC=$?; [ "$RC" -eq 2 ] && exit 0; exit "$RC"; else printf "%s\\n" "landing turn: remote landing $1 still runs after its stop" >&2; exit 1; fi',
 ].join("; ");
 
-const REMOTE_CLEANUP_SHELL = [...REMOTE_ENV_SETUP, 'rm -rf "$TMP_BASE/$1"'].join("; ");
+const REMOTE_CLEANUP_SHELL = [
+  ...REMOTE_ENV_SETUP,
+  'RUN_DIR="$TMP_BASE/$1"',
+  'node -e "$2" -- "$3" remove-dir "" "$RUN_DIR"; RC=$?; [ "$RC" -eq 2 ] && exit 0; exit "$RC"',
+].join("; ");
 
 function remoteRunName(runId) {
   const safeId = String(runId).replace(/[^A-Za-z0-9-]/g, "");
@@ -5868,6 +5960,8 @@ function buildRemoteLandCommand({ remoteDir, stagingRef, tip, runId, finalizeCom
     tip,
     tmpBranch,
     tmpRef,
+    REMOTE_CLEANUP_LOADER,
+    remoteCleanupPayload(),
     ...(finalizeCommand ? [finalizeCommand] : []),
   ];
   return `exec sh -c ${shellQuote(REMOTE_LAUNCH_SHELL)} t3-remote-land-launch ${args.map(shellQuote).join(" ")}`;
@@ -5881,14 +5975,15 @@ function buildRemoteAttachCommand(runName, { out, err }) {
   return `exec sh -c ${shellQuote(REMOTE_ATTACH_SHELL)} t3-remote-land-attach ${[runName, REMOTE_ATTACH_SCRIPT, String(out), String(err)].map(shellQuote).join(" ")}`;
 }
 
-function buildRemoteStopCommand(runName) {
+function buildRemoteStopCommand(runName, remoteDir = "") {
   validateRemoteRunName(runName);
-  return `exec sh -c ${shellQuote(REMOTE_STOP_SHELL)} t3-remote-land-stop ${shellQuote(runName)}`;
+  const validatedDir = remoteDir ? validateRemoteDir(remoteDir) : "";
+  return `exec sh -c ${shellQuote(REMOTE_STOP_SHELL)} t3-remote-land-stop ${[runName, validatedDir, REMOTE_CLEANUP_LOADER, remoteCleanupPayload()].map(shellQuote).join(" ")}`;
 }
 
 function buildRemoteCleanupCommand(runName) {
   validateRemoteRunName(runName);
-  return `exec sh -c ${shellQuote(REMOTE_CLEANUP_SHELL)} t3-remote-land-cleanup ${shellQuote(runName)}`;
+  return `exec sh -c ${shellQuote(REMOTE_CLEANUP_SHELL)} t3-remote-land-cleanup ${[runName, REMOTE_CLEANUP_LOADER, remoteCleanupPayload()].map(shellQuote).join(" ")}`;
 }
 
 const REMOTE_TERMINAL_STATUSES = new Set([
@@ -6505,12 +6600,12 @@ function readRemoteAttempt(file) {
     throw error;
   }
   try {
-    const { host, runName, stagingRef, head } = JSON.parse(raw);
+    const { host, dir, runName, stagingRef, head } = JSON.parse(raw);
     validateRemoteHost(host);
     validateRemoteRunName(runName);
     validateStagingRef(stagingRef);
     if (!OBJECT_ID.test(head ?? "")) throw new Error(`invalid commit ${JSON.stringify(head)}`);
-    return { host, runName, stagingRef, head };
+    return { host, dir: validateRemoteDir(dir), runName, stagingRef, head };
   } catch (error) {
     warnLanding(`read the earlier remote landing in ${file}; it is set aside`, error);
     fs.rmSync(file, { force: true });
@@ -6539,7 +6634,7 @@ async function settleRemoteAttempt({
 }) {
   const earlier = readRemoteAttempt(attemptFile);
   if (!earlier) return null;
-  const { host, runName, stagingRef, head } = earlier;
+  const { host, dir, runName, stagingRef, head } = earlier;
   const landedAs = () =>
     mainCopyOf(
       { cwd, remote, branch, tip: head, mainCallMs, after },
@@ -6594,7 +6689,7 @@ async function settleRemoteAttempt({
     // No run folder yet: the stop claims it, so a launch still on its way starts nothing.
     const claimed = await execSsh({
       host,
-      remoteCommand: buildRemoteStopCommand(runName),
+      remoteCommand: buildRemoteStopCommand(runName, dir),
       timeoutMs: REMOTE_CONTROL_TIMEOUT_MS,
       after,
     }).catch((error) => ({ code: null, error }));
@@ -6862,7 +6957,7 @@ async function landRemote({
         try {
           const stopped = await execSsh({
             host: selected.host,
-            remoteCommand: buildRemoteStopCommand(runName),
+            remoteCommand: buildRemoteStopCommand(runName, selected.dir),
             timeoutMs: REMOTE_CONTROL_TIMEOUT_MS,
             after,
           });
@@ -6911,6 +7006,7 @@ async function landRemote({
           // Before the launch, so a lander that stops after it follows this run again instead of starting another.
           writeJsonAtomic(attemptFile, {
             host: selected.host,
+            dir: selected.dir,
             runName,
             stagingRef,
             head: tip,
@@ -6976,9 +7072,10 @@ async function landRemote({
           }
           return finalResult;
         }
+        const retryHere = `run \`git fetch ${remote} ${branch}\` and \`git cherry ${remote}/${branch} HEAD\`. Only retry with \`node .github/scripts/landing-turn.cjs land --local\` if a + remains and the problem is specific to the host.`;
         if (lost) {
           process.stderr.write(
-            `landing turn: SSH session to ${selected.host} disconnected after remote landing started and the lander could not follow it again, and ${remote}/${branch} ${onMain === undefined ? "could not be read" : `does not hold ${tip.slice(0, 12)} yet`}; not falling back to local landing. Land again: it follows ${runName} again rather than starting another.\n`,
+            `landing turn: SSH session to ${selected.host} disconnected after remote landing started and the lander could not follow it again, and ${remote}/${branch} ${onMain === undefined ? "could not be read" : `does not hold ${tip.slice(0, 12)} yet`}; not falling back to local landing. Land again: it follows ${runName} again rather than starting another. To land here instead, first confirm the remote run has stopped, then ${retryHere}\n`,
           );
           const disconnected = {
             status: "remote-disconnected",
@@ -6989,6 +7086,9 @@ async function landRemote({
           status = disconnected.status;
           return disconnected;
         }
+        process.stderr.write(
+          `landing turn: remote landing on ${selected.host} ended with exit ${exitCode ?? "unknown"} without a landing result. Inspect its output for the cause, then ${retryHere}\n`,
+        );
         const failed = {
           status: "remote-failed",
           remote: selected.host,
