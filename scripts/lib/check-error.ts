@@ -1,10 +1,15 @@
-/** What a failed check needs besides a retry. Without any of these, stopping the writers is enough. */
+/**
+ * The step that clears a failed check by itself. Without any of these, stopping the writers is
+ * enough.
+ */
 export interface CheckFix {
   /** What to clear from the entry. */
   readonly clearing?: string;
+  /** The `uid:gid` that the entry needs. */
+  readonly owner?: string;
   /** The program that could not do the check. */
   readonly tool?: string;
-  /** The system error whose fix applies. */
+  /** The system error whose step applies. For one without a step of its own, the entry has to go. */
   readonly code?: string;
 }
 

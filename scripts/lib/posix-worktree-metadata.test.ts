@@ -12,6 +12,8 @@ const inspector = vi.hoisted(() => ({
   timesOut: false,
   beforeTimeout: () => {},
   limitMs: undefined as number | undefined,
+  /** Python that runs before the inspector, in its process. */
+  prelude: "",
 }));
 
 // The inspector's own limit is 3 minutes; this gives its caller the error Node reports when the
@@ -34,7 +36,7 @@ vi.mock("node:child_process", async (importOriginal) => {
             ))
           : run(
               file,
-              args,
+              args?.map((arg, index) => (args[index - 1] === "-c" ? inspector.prelude + arg : arg)),
               inspector.limitMs === undefined
                 ? options
                 : { ...options, timeout: inspector.limitMs },
@@ -48,6 +50,7 @@ afterEach(() => {
   inspector.timesOut = false;
   inspector.beforeTimeout = () => {};
   inspector.limitMs = undefined;
+  inspector.prelude = "";
 });
 
 /** Two ordinary files and an empty backup folder beside them. */
@@ -110,14 +113,41 @@ it.skipIf(isWindowsHost)("blames the saved copy for an error while it is written
   expect(await NodeFSP.readFile(copied, "utf8")).toBe("taken");
 });
 
-it.skipIf(isWindowsHost)("reports a copy that ran out of time and removes its part", async () => {
+const stopAgainOnRemoval = `
+import os, signal
+def stopped_again(*args, unlink=os.unlink, **options):
+    os.kill(os.getpid(), signal.SIGTERM)
+    unlink(*args, **options)
+os.unlink = stopped_again
+`;
+
+it.skipIf(isWindowsHost).each([
+  { stops: "once", prelude: "" },
+  { stops: "again while it removes the part", prelude: stopAgainOnRemoval },
+])("removes the part of a copy that its time limit stops $stops", async ({ prelude }) => {
   const { file, copied, copy } = await filesToSave();
   // Sparse, so that it takes no space here and far longer than the limit to read.
   await NodeFSP.truncate(file, 1024 ** 4);
   inspector.limitMs = 1_000;
+  inspector.prelude = prelude;
 
   await expect(copy()).rejects.toMatchObject({ name: "TimeoutError" });
   await expect(NodeFSP.lstat(copied)).rejects.toMatchObject({ code: "ENOENT" });
+});
+
+it.skipIf(isWindowsHost)("does not blame the inspector for a checkout that is gone", async () => {
+  const { copied } = await filesToSave();
+
+  const error = await inspectPosixMetadata(
+    copied,
+    { files: ["second"] },
+    AbortSignal.timeout(30_000),
+  ).catch((cause: unknown) => cause);
+
+  expect(error).toMatchObject({
+    safeReason: "ENOENT: POSIX metadata inspector could not start in the checkout directory",
+  });
+  expect(error).not.toHaveProperty("tool");
 });
 
 const installedDependencies = async (prefix: string) => {

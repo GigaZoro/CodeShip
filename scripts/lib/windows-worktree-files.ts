@@ -357,6 +357,8 @@ $targets = if ($null -eq $inputData.targets) { $null } else { ,([string[]]$input
 
 const timedOutCheck = "scan-timeout";
 const accessDenied = "5"; // ERROR_ACCESS_DENIED
+// ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND, ERROR_SHARING_VIOLATION and ERROR_LOCK_VIOLATION
+const writerErrors: ReadonlySet<string | undefined> = new Set(["2", "3", "32", "33"]);
 const inspectionCheckPattern = /^[a-z-]{1,40}(?:\/-?\d{1,10})?$/;
 
 const sanitizeDisplayPath = (value: string) => {
@@ -452,7 +454,8 @@ const inspectionFix = (check: string): CheckFix => {
     case "native-inspection":
       return { tool: "Windows PowerShell" };
     default:
-      return nativeError === accessDenied ? { code: "EACCES" } : {};
+      if (nativeError === accessDenied) return { code: "EACCES" };
+      return writerErrors.has(nativeError) ? {} : { code: "EIO" };
   }
 };
 
