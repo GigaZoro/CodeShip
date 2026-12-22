@@ -4849,7 +4849,11 @@ const make = Effect.gen(function* () {
             : {}),
           // Linked machines read these too: their ordinary starts leave room for them.
           ...(yield* Effect.gen(function* () {
-            const waiting = slotReservations === undefined ? [] : yield* slotReservations.list;
+            if (slotReservations === undefined) return {};
+            const nowMs = yield* Clock.currentTimeMillis;
+            const waiting = (yield* slotReservations.list).filter((place) =>
+              RepoSlotReservations.isLive(place, nowMs),
+            );
             return waiting.length === 0
               ? {}
               : { slotReservations: waiting.map(RepoSlotReservations.toWire) };

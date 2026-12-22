@@ -94,9 +94,54 @@ describe("RepoSlotReservationWaker", () => {
       assert.deepInclude(harness.checked[0], {
         projectId: PROJECT,
         requesterThreadId: REQUESTER,
+        priority: "blocker",
         createsWorktree: true,
       });
       assert.strictEqual((yield* reservations.list)[0]?.offeredAtMs, 0);
+    }).pipe(Effect.provide(harness.layer));
+  });
+
+  it.effect("does not offer a place taken while checking capacity", () => {
+    const harness = makeHarness({ allowed: true });
+    return Effect.gen(function* () {
+      const reservations = yield* RepoSlotReservations.RepoSlotReservations;
+      const admission = yield* RepoConcurrencyAdmission.RepoConcurrencyAdmission;
+      yield* reservations.register(REQUEST, 0);
+
+      yield* sweepOnce.pipe(
+        Effect.provide(
+          RepoConcurrencyAdmission.layerTest((check) =>
+            reservations.take(REQUESTER, PROJECT).pipe(Effect.andThen(admission.check(check))),
+          ),
+        ),
+      );
+
+      assert.deepEqual(harness.dispatched, []);
+    }).pipe(Effect.provide(harness.layer));
+  });
+
+  it.effect("does not drop a new registration while expiring the previous one", () => {
+    const harness = makeHarness({ allowed: false });
+    return Effect.gen(function* () {
+      const reservations = yield* RepoSlotReservations.RepoSlotReservations;
+      const projections = yield* ProjectionStore.ProjectionStoreV2;
+      yield* reservations.register(REQUEST, 0);
+      yield* TestClock.adjust(RepoSlotReservations.RESERVATION_LAPSE);
+      const nowMs = Duration.toMillis(RepoSlotReservations.RESERVATION_LAPSE);
+
+      yield* sweepOnce.pipe(
+        Effect.provide(
+          Layer.mock(ProjectionStore.ProjectionStoreV2)({
+            getThreadShell: (id) =>
+              reservations
+                .register(REQUEST, nowMs)
+                .pipe(Effect.andThen(projections.getThreadShell(id))),
+          }),
+        ),
+      );
+
+      assert.strictEqual((yield* reservations.list)[0]?.sinceMs, nowMs);
+      assert.deepEqual(harness.dispatched, []);
     }).pipe(Effect.provide(harness.layer));
   });
 

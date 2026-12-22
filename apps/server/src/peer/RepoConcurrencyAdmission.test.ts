@@ -4562,7 +4562,7 @@ describe("RepoConcurrencyAdmission blocker reservations (AB#13471)", () => {
 
       const beforeOffer = yield* admission.check(elsewhere);
       const [held] = yield* reservations.list;
-      yield* reservations.markOffered(held!, 0);
+      yield* reservations.offer(held!, 0, Effect.succeed(true));
       const afterOffer = yield* admission.check(elsewhere);
 
       assert.isTrue(beforeOffer.allowed);
@@ -4683,17 +4683,54 @@ describe("RepoConcurrencyAdmission blocker reservations (AB#13471)", () => {
       yield* admission.withReservation(blockerLaunch, () => Effect.void);
       const waiting = yield* reservations.list;
       repository.freeOne();
+      const unrelated = { projectId: TARGET_PROJECT_ID, requesterThreadId: BLOCKER };
+      const lastSlot = yield* admission.withReservation(unrelated, () => Effect.void);
       repository.freeOne();
 
-      const other = yield* admission.withReservation(
-        { projectId: TARGET_PROJECT_ID, requesterThreadId: BLOCKER },
-        () => Effect.void,
-      );
+      const other = yield* admission.withReservation(unrelated, () => Effect.void);
 
+      assert.isFalse(lastSlot.admitted);
       assert.isTrue(other.admitted);
       assert.deepEqual(yield* reservations.list, waiting);
     }).pipe(Effect.provide(layerFor(repository)));
   });
+
+  it.effect("puts an expired blocker behind a still waiting one before the next sweep", () => {
+    const repository = makeFullRepository(4);
+    const second = { ...blockerLaunch, requesterThreadId: ORDINARY };
+    return Effect.gen(function* () {
+      const admission = yield* RepoConcurrencyAdmission.RepoConcurrencyAdmission;
+      yield* admission.withReservation(blockerLaunch, () => Effect.void);
+      yield* TestClock.adjust(Duration.hours(1));
+      yield* admission.withReservation(second, () => Effect.void);
+      yield* TestClock.adjust(Duration.hours(23));
+      yield* admission.withReservation(blockerLaunch, () => Effect.void);
+
+      repository.freeOne();
+      const retry = yield* admission.withReservation(second, () => Effect.void);
+
+      assert.isTrue(retry.admitted);
+    }).pipe(Effect.provide(layerFor(repository)));
+  });
+
+  it.effect.each(["2", "5", "8"])(
+    "leaves room for feasible work when a batch exceeds the whole capacity (%s seats)",
+    (seats) => {
+      const repository = makeFullRepository(1);
+      return Effect.gen(function* () {
+        const admission = yield* RepoConcurrencyAdmission.RepoConcurrencyAdmission;
+        const oversized = yield* admission.withReservation(
+          { ...blockerLaunch, requestedCount: 5 },
+          () => Effect.void,
+        );
+        const ordinary = yield* admission.withReservation(ordinaryLaunch, () => Effect.void);
+
+        assert.isFalse(oversized.admitted);
+        assert.strictEqual(oversized.decision.batchLimit, Math.min(Number(seats), 4));
+        assert.isTrue(ordinary.admitted);
+      }).pipe(Effect.provide(layerFor(repository, seats)));
+    },
+  );
 
   it.effect("reserves nothing for an ordinary launch refused at the cap", () => {
     const repository = makeFullRepository(4);

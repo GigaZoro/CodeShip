@@ -29,7 +29,7 @@ it.effect("keeps a place, its renewal and its offer across restarts until it is 
   Effect.gen(function* () {
     yield* afterRestart(({ register }) => register(REQUEST, 1_000));
     const renewed = yield* afterRestart(({ register }) => register(REQUEST, 2_000));
-    yield* afterRestart(({ markOffered }) => markOffered(renewed, 3_000));
+    yield* afterRestart(({ offer }) => offer(renewed, 3_000, Effect.succeed(true)));
 
     assert.deepStrictEqual(yield* afterRestart(({ list }) => list), [
       { ...REQUEST, sinceMs: 1_000, renewedAtMs: 2_000, offeredAtMs: 3_000 },
