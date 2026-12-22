@@ -2059,7 +2059,12 @@ it.live.skipIf(isWindowsHost)(
             () => false,
           );
         yield* Effect.promise(() => verify(copy!.provenance!));
-        yield* Effect.promise(() => expect(verify("0".repeat(64))).rejects.toThrow(/metadata/));
+        yield* Effect.promise(() =>
+          expect(verify("0".repeat(64))).rejects.toMatchObject({
+            relativePath: copy!.names[0],
+            cause: { safeReason: "Independent backup metadata cannot be verified" },
+          }),
+        );
       }),
     ),
 );
@@ -3253,6 +3258,7 @@ describe("owned setup output", () => {
             "t3.json",
             "scripts/setup-worktree.ts",
             "scripts/lib/install-worktree-dependencies.ts",
+            "scripts/lib/check-error.ts",
             "scripts/lib/worktree-setup-progress.ts",
             "scripts/lib/worktree-setup-proof.ts",
             "scripts/lib/worktree-identity.ts",

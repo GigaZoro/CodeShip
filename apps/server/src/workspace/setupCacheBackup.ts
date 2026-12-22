@@ -2,25 +2,13 @@
 import * as NodeCrypto from "node:crypto";
 import * as NodeFSP from "node:fs/promises";
 import * as NodePath from "node:path";
-import * as Schema from "effect/Schema";
+import { checkError } from "../../../../scripts/lib/check-error.ts";
 import {
   setupCacheRoots,
   type readSetupProof,
 } from "../../../../scripts/lib/worktree-setup-proof.ts";
 import type { ReleaseRequest } from "./WorktreeOwnershipStore.ts";
-import { createEntryBudget } from "./worktreeBackup.ts";
-
-class SetupCacheError extends Schema.TaggedError<SetupCacheError>()("SetupCacheError", {
-  detail: Schema.String,
-  relativePath: Schema.optional(Schema.String),
-  cause: Schema.optional(Schema.Defect()),
-}) {
-  override get message() {
-    return this.detail;
-  }
-}
-
-export const isSetupCacheError = Schema.is(SetupCacheError);
+import { createEntryBudget, namingEntry, WorktreeEntryError } from "./worktreeBackup.ts";
 
 // Idle cleanup removes the other hard link, changing ctime and the link count. Bind the
 // retained cache names and identities while the originals are still available.
@@ -35,55 +23,48 @@ export const savedCacheDigest = async (
   const pending = [...roots].sort();
   const root = await NodeFSP.lstat(saved, { bigint: true });
   if (!root.isDirectory() || (await NodeFSP.realpath(saved)) !== saved)
-    throw new SetupCacheError({ detail: "Redirected cache backup" });
+    throw checkError("Redirected cache backup");
   const device = root.dev;
   const budget = createEntryBudget(maxEntries);
   if (budget.seed(pending.length)) {
-    throw new SetupCacheError({ detail: "Saved cache exceeds entry limit" });
+    throw checkError("Saved cache exceeds entry limit");
   }
   while (pending.length) {
     signal.throwIfAborted();
     const batch = pending.splice(-64);
     const entries = await Promise.all(
-      batch.map(async (name) => {
-        try {
+      batch.map((name) =>
+        namingEntry(name, async () => {
           const file = NodePath.join(saved, name);
           const parent = NodePath.dirname(file);
           if ((await NodeFSP.realpath(parent)) !== parent)
-            throw new SetupCacheError({ detail: "Redirected cache directory", relativePath: name });
+            throw checkError("Redirected cache directory");
           const stat = await lstat(file, { bigint: true });
           if (
             stat.dev !== device ||
             !stat.ino ||
             (!stat.isDirectory() && !stat.isFile() && !stat.isSymbolicLink())
           )
-            throw new SetupCacheError({ detail: "Uninspectable saved cache", relativePath: name });
+            throw checkError("Uninspectable saved cache");
           const children = stat.isDirectory() ? (await NodeFSP.readdir(file)).sort() : [];
           const stamp = [stat.ino, stat.birthtimeNs, stat.mode, stat.size, stat.mtimeNs].join("/");
           return { name, children, stamp };
-        } catch (cause) {
-          if (isSetupCacheError(cause)) throw cause;
-          throw new SetupCacheError({
-            detail: "Saved cache entry could not be inspected",
-            relativePath: name,
-            cause,
-          });
-        }
-      }),
+        }),
+      ),
     );
     for (const { name, children, stamp } of entries) {
       digest.update(name).update("\0").update(stamp).update("\0");
       for (const child of children) {
         if (child.includes("\uFFFD") || child.toLowerCase() === ".git")
-          throw new SetupCacheError({
-            detail: "Uninspectable saved cache name",
+          throw new WorktreeEntryError({
             relativePath: name + "/" + child,
+            cause: checkError("Uninspectable saved cache name"),
           });
       }
       if (budget.add(children.length)) {
-        throw new SetupCacheError({
-          detail: "Saved cache exceeds entry limit",
+        throw new WorktreeEntryError({
           relativePath: name,
+          cause: checkError("Saved cache exceeds entry limit"),
         });
       }
       for (const child of children) {
