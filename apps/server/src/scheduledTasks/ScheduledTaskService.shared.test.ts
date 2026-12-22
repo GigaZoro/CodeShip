@@ -2552,6 +2552,36 @@ const chatOfRun = (
     providerThreads: [{ id: "provider-1", driver: "claudeAgent", pendingBackgroundTasks }],
     subagents,
   } as never);
+/** Stores that the chat of the task's run here still works, as the check for stalled runs reads it. */
+const storeChatOfRun = (
+  sql: SqlClient.SqlClient,
+  status: string,
+  pendingBackgroundTasks: ReadonlyArray<unknown>,
+  delegated: boolean,
+) =>
+  Effect.gen(function* () {
+    yield* sql`
+      INSERT INTO orchestration_v2_projection_runs
+        (run_id, thread_id, ordinal, provider, status, requested_at, payload_json)
+      SELECT 'run-1', thread_id, 1, 'codex', ${status}, started_at,
+        json_object('userMessageId', prompt_message_id)
+      FROM scheduled_task_runs WHERE task_id = ${SHARED_TASK_ID}
+    `;
+    yield* sql`
+      INSERT INTO orchestration_v2_projection_provider_threads
+        (provider_thread_id, thread_id, provider, status, updated_at, payload_json)
+      VALUES ('provider-1', 'thread-1', 'claudeAgent', 'idle', ${iso(NOW)},
+        ${JSON.stringify({ pendingBackgroundTasks })})
+    `;
+    if (!delegated) return;
+    yield* sql`
+      INSERT INTO orchestration_v2_projection_subagents
+        (subagent_id, thread_id, run_id, parent_node_id, provider, child_thread_id, origin,
+          status, updated_at, payload_json)
+      VALUES ('task-1', 'thread-1', 'run-1', 'root', 'claudeAgent', 'child', 'app_owned',
+        'running', ${iso(NOW)}, '{}')
+    `;
+  });
 const DELEGATED_CHAT = {
   id: "task-1",
   origin: "app_owned",
@@ -2604,28 +2634,7 @@ it.effect.each([
         Effect.gen(function* () {
           yield* scenario.service.runNow({ id: SHARED_TASK_ID });
           yield* Queue.take(scenario.launches);
-          yield* scenario.sql`
-            INSERT INTO orchestration_v2_projection_runs
-              (run_id, thread_id, ordinal, provider, status, requested_at, payload_json)
-            SELECT 'run-1', thread_id, 1, 'codex', ${run.status}, started_at,
-              json_object('userMessageId', prompt_message_id)
-            FROM scheduled_task_runs WHERE task_id = ${SHARED_TASK_ID}
-          `;
-          yield* scenario.sql`
-            INSERT INTO orchestration_v2_projection_provider_threads
-              (provider_thread_id, thread_id, provider, status, updated_at, payload_json)
-            VALUES ('provider-1', 'thread-1', 'claudeAgent', 'idle', ${iso(NOW)},
-              ${JSON.stringify({ pendingBackgroundTasks: background ?? [] })})
-          `;
-          if (child !== undefined) {
-            yield* scenario.sql`
-              INSERT INTO orchestration_v2_projection_subagents
-                (subagent_id, thread_id, run_id, parent_node_id, provider, child_thread_id, origin,
-                  status, updated_at, payload_json)
-              VALUES ('task-1', 'thread-1', 'run-1', 'root', 'claudeAgent', 'child', 'app_owned',
-                'running', ${iso(NOW)}, '{}')
-            `;
-          }
+          yield* storeChatOfRun(scenario.sql, run.status, background ?? [], child !== undefined);
           yield* holdForUpdate;
           // Quiet for an hour and a half: it may still work.
           yield* scenario.tick(NOW + 30 * MINUTE_MS);
@@ -2646,6 +2655,111 @@ it.effect.each([
       undefined,
       undefined,
       threadManagement,
+    );
+  }).pipe(withUpdateDrain),
+);
+
+it.effect.each([
+  { name: "a repository slot", run: { status: "queued", queueHeldByRepoCap: true } },
+  { name: "account usage", run: { status: "queued", queueWaitingForQuota: true } },
+  {
+    name: "memory",
+    run: { status: "preparing", memoryAdmission: { waitingSince: DateTime.makeUnsafe(NOW) } },
+  },
+])(
+  "a run that waited hours for $name keeps its machine from starting another, not its peers",
+  ({ run }) =>
+    Effect.gen(function* () {
+      const stops = yield* Ref.make(0);
+      yield* runScenario(
+        [HERE_ENVIRONMENT_ID, OTHER],
+        NO_RUN_THERE,
+        (scenario) =>
+          Effect.gen(function* () {
+            yield* scenario.service.runNow({ id: SHARED_TASK_ID });
+            yield* Queue.take(scenario.launches);
+            yield* storeChatOfRun(scenario.sql, run.status, [], false);
+
+            // Quiet for two hours on Claude by now.
+            yield* scenario.tick(DUE + 1_000);
+            yield* scenario.settled;
+            expect(yield* Queue.size(scenario.launches)).toBe(0);
+            expect(yield* Ref.get(stops)).toBe(0);
+            const { runs } = yield* scenario.service.listRuns({ id: SHARED_TASK_ID });
+            expect(runs).toMatchObject([
+              { outcome: "skipped", skipReason: "live_run_limit", scheduledFor: iso(DUE) },
+              { outcome: "succeeded" },
+            ]);
+
+            const task = yield* taskOf(scenario.service);
+            expect(yield* scenario.service.liveRuns(task!)).toEqual({ live: 1, held: 1 });
+            expect(
+              yield* scenario.service.claimOccurrence({
+                taskId: SHARED_TASK_ID,
+                occurrence: iso(DUE),
+                holder: OTHER as never,
+                replaces: null as never,
+                by: OTHER as never,
+              }),
+            ).toBe(OTHER);
+          }),
+        undefined,
+        undefined,
+        undefined,
+        {
+          getThreadRecords: () => chatOfRun(run),
+          restartContinuationPending: () => Effect.succeed(false),
+          dispatch: () =>
+            Ref.update(stops, (count) => count + 1).pipe(Effect.as({ sequence: 1 } as never)),
+        },
+      );
+    }),
+);
+
+it.effect("a run whose delegated task never started after an update is stopped and replaced", () =>
+  Effect.gen(function* () {
+    const stops = yield* Ref.make<ReadonlyArray<unknown>>([]);
+    yield* runScenario(
+      [HERE_ENVIRONMENT_ID, OTHER],
+      NO_RUN_THERE,
+      (scenario) =>
+        Effect.gen(function* () {
+          yield* scenario.service.runNow({ id: SHARED_TASK_ID });
+          yield* Queue.take(scenario.launches);
+          yield* storeChatOfRun(scenario.sql, "completed", [], true);
+          const drain = yield* UpdateDrain;
+          yield* SubscriptionRef.set(drain, {
+            holders: 0,
+            peopleHolders: 0,
+            admitting: 0,
+            endedAtMs: DUE,
+          });
+
+          // Quiet for two hours, but the update that held it only just ended.
+          yield* scenario.tick(DUE + 1_000);
+          yield* scenario.settled;
+          expect(yield* Ref.get(stops)).toEqual([]);
+          expect(yield* Queue.size(scenario.launches)).toBe(0);
+
+          yield* scenario.tick(DUE + HOUR_MS + 1_000);
+          yield* scenario.settled;
+          expect(yield* Ref.get(stops)).toEqual([
+            expect.objectContaining({ type: "thread.stop", threadId: "thread-1" }),
+          ]);
+          expect(yield* Queue.size(scenario.launches)).toBe(1);
+        }),
+      undefined,
+      undefined,
+      undefined,
+      {
+        getThreadRecords: (threadId: string) =>
+          threadId === "child"
+            ? chatOfRun({ status: "queued", queueHeldByUpdateDrain: true })
+            : chatOfRun({ status: "completed" }, [DELEGATED_CHAT]),
+        restartContinuationPending: () => Effect.succeed(false),
+        dispatch: (command: { readonly type: string }) =>
+          Ref.update(stops, (all) => [...all, command]).pipe(Effect.as({ sequence: 1 } as never)),
+      } as Partial<ThreadManagementService.ThreadManagementService["Service"]>,
     );
   }).pipe(withUpdateDrain),
 );

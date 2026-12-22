@@ -829,6 +829,7 @@ const openTasks = (projection: Pick<OrchestrationV2ThreadProjection, "subagents"
  * For a chat that still works: whether nothing has happened in it, nor in the delegated work it
  * waits on, for longer than their providers' turns ever go quiet. A pending approval or question
  * counts as nothing. Work on another machine, or a command, leaves no trace here while it runs.
+ * `updating`: an update holds starts now, or ended so recently that they may not have started yet.
  */
 export const stalledWork = Effect.fnUntraced(function* (
   threadManagement: Pick<ThreadManagementServiceShape, "getThreadRecords">,
@@ -837,6 +838,7 @@ export const stalledWork = Effect.fnUntraced(function* (
     "thread" | "runs" | "providerThreads" | "subagents"
   >,
   now: DateTime.DateTime,
+  updating: boolean,
 ) {
   const run = projection.runs.find((candidate) =>
     ["preparing", "starting", "running", "waiting"].includes(candidate.status),
@@ -880,16 +882,18 @@ export const stalledWork = Effect.fnUntraced(function* (
   });
   if (quietMs === null) return undefined;
   // Quiet because this machine starts nothing in it: the chat goes on by itself, so Stop would cut
-  // sound work. An update that just ended still reads as one, until it started what it held.
-  const held = yield* waitsForMachine(threadManagement, projection, true);
+  // sound work. With no update around, what one held is stuck.
+  const held = yield* waitsForMachine(threadManagement, projection, {
+    update: updating,
+    memory: true,
+  });
   return { quietMs, since: lastActivity, held, stoppable: hasWork && !held };
 });
 
 /**
- * For a chat that still works: whether it and the delegated chats it waits on only wait for this
- * machine, for its update, a repository slot or account usage. Anything else in one of them says
- * no: a turn, background work, a command or work on another machine goes on meanwhile, another
- * queued start comes by itself, and a queue a person holds or an archived chat waits for a person.
+ * Whether a chat that still works, and the delegated chats it waits on, only wait for this machine:
+ * a repository slot, account usage and, where `holds` says so, its update or memory. Work that goes
+ * on meanwhile, a start that comes by itself or a wait for a person in any of them says no.
  */
 export const waitsForMachine = Effect.fnUntraced(function* (
   threadManagement: Pick<ThreadManagementServiceShape, "getThreadRecords">,
@@ -897,17 +901,18 @@ export const waitsForMachine = Effect.fnUntraced(function* (
     OrchestrationV2ThreadProjection,
     "thread" | "runs" | "providerThreads" | "subagents"
   >,
-  draining: boolean,
+  holds: { readonly update: boolean; readonly memory: boolean },
 ) {
   const seen = new Set<ThreadId>([projection.thread.id]);
   const chats = [projection];
-  // Without an update, a start it held or one that waits for memory gets its turn by itself.
+  // A hold of another owner keeps a queued run waiting after usage or the update let it go.
   const machineHolds = (run: OrchestrationV2Run) =>
     run.status === "queued"
       ? run.queueHeldByRepoCap === true ||
-        run.queueWaitingForQuota === true ||
-        (draining && run.queueHeldByUpdateDrain === true)
-      : draining && orchestrationV2RunAwaitsMemory(run);
+        (run.queueHeld !== true &&
+          (run.queueWaitingForQuota === true ||
+            (holds.update && run.queueHeldByUpdateDrain === true)))
+      : holds.memory && orchestrationV2RunAwaitsMemory(run);
   let held = false;
   for (let chat = chats.pop(); chat !== undefined; chat = chats.pop()) {
     const { thread, runs, subagents, providerThreads } = chat;
@@ -919,7 +924,7 @@ export const waitsForMachine = Effect.fnUntraced(function* (
       thread.archivedAt !== null ||
       thread.deletedAt !== null ||
       !unfinished.every(machineHolds) ||
-      (undelivered && !draining) ||
+      (undelivered && !holds.update) ||
       (open.length === 0 && !waits) ||
       providerThreads.some((providerThread) =>
         backgroundWorkHoldsCompletion(providerThread.pendingBackgroundTasks ?? []),

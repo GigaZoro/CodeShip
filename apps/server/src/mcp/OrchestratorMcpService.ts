@@ -185,6 +185,7 @@ import {
 import { runningTaskForScopeKey } from "../orchestration-v2/DelegatedWorkKey.ts";
 import * as ApiCreditUsage from "../provider/ApiCreditUsage.ts";
 import * as UsageResetRedeemer from "../usage/UsageResetRedeemer.ts";
+import { isDrainingOrResumingRef, UpdateDrain } from "../cloud/updateDrain.ts";
 import * as MemoryAdmission from "../resourceTelemetry/MemoryAdmission.ts";
 import * as RepoCapTuner from "../peer/RepoCapTuner.ts";
 import * as RepoConcurrencyAdmission from "../peer/RepoConcurrencyAdmission.ts";
@@ -1951,6 +1952,7 @@ function timelineItemsWithinBudget(
 const make = Effect.gen(function* () {
   const random = yield* SecureRandom.SecureRandom;
   const threadManagement = yield* ThreadManagementService.ThreadManagementService;
+  const updateDrain = yield* UpdateDrain;
   const providerRegistry = yield* ProviderRegistry.ProviderRegistry;
   // Optional so test runtimes without provider state refuse no launch on a usage limit.
   const accountRouting = yield* Effect.serviceOption(AccountRouting.AccountRouting);
@@ -3663,6 +3665,7 @@ const make = Effect.gen(function* () {
         threadManagement,
         records,
         yield* DateTime.now,
+        yield* isDrainingOrResumingRef(updateDrain),
       ).pipe(
         Effect.catchCause((cause) =>
           Effect.logWarning("Could not check whether a scheduled task's last run stalled", {

@@ -14,6 +14,8 @@ import {
   drainUntilClosed,
   holdInBackgroundRef,
   isDraining,
+  isDrainingOrResumingRef,
+  layer,
   tryAdmitStart,
   tryAdmitStartRef,
   UpdateDrain,
@@ -43,6 +45,30 @@ describe("update drain barrier", () => {
       yield* Scope.close(scope2, Exit.void);
       expect(yield* isDraining().pipe(Effect.provide(drainLayer))).toBe(false);
     }),
+  );
+
+  it.effect("counts what an update held as resuming for ten minutes after it", () =>
+    Effect.gen(function* () {
+      const drain = yield* UpdateDrain;
+      const resuming = isDrainingOrResumingRef(drain);
+      expect(yield* resuming, "a restart ended the update that asked for it").toBe(true);
+      yield* TestClock.adjust("10 minutes");
+      expect(yield* resuming).toBe(false);
+
+      const first = yield* Scope.make();
+      yield* drainUntilClosed("automatic").pipe(Scope.provide(first));
+      const second = yield* Scope.make();
+      yield* drainUntilClosed("automatic").pipe(Scope.provide(second));
+      yield* Scope.close(first, Exit.void);
+      yield* TestClock.adjust("1 hour");
+      expect(yield* resuming, "the second one goes on").toBe(true);
+
+      yield* Scope.close(second, Exit.void);
+      yield* TestClock.adjust("9 minutes");
+      expect(yield* resuming).toBe(true);
+      yield* TestClock.adjust("1 minute");
+      expect(yield* resuming).toBe(false);
+    }).pipe(Effect.provide(layer)),
   );
 
   it.effect("streams draining transitions reactively and deduplicates overlapping holders", () =>

@@ -8877,6 +8877,14 @@ describe("OrchestratorMcpService provider resolution", () => {
         outcome: "working",
       },
       {
+        name: "started, thread quiet for as long since an update held it and never started it",
+        task: { lastRunAt: "2026-10-05T01:00:00.000Z", lastRunStatus: "succeeded" },
+        runStatus: "queued",
+        run: { queueHeldByUpdateDrain: true },
+        quietHours: 6,
+        outcome: "failed",
+      },
+      {
         name: "started, thread still going behind a queued run someone cancelled",
         task: { lastRunAt: "2026-10-05T01:00:00.000Z", lastRunStatus: "succeeded" },
         runStatus: "running",

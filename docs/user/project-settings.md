@@ -484,8 +484,9 @@ the next time after a run finishes starts as usual.
   stops the chat and its delegated tasks, and **Run history** marks that chat's
   run as failed with the reason. A chat that has been quiet only because its
   machine holds it, such as for an app update, a repository slot, account usage
-  or memory, also no longer counts, but it is not stopped: it goes on once the
-  wait ends.
+  or memory, is not stopped: it goes on once the wait ends, and until then it
+  still counts on that machine. What an update held gets 10 minutes to start
+  after it; a chat that is still quiet then has stalled.
 - In a task with Full access, when the provider still asks to approve a step
   (such as Claude editing its own settings), in the chat or in a delegated task
   with Full access it started, the step is declined, because
@@ -498,6 +499,8 @@ the next time after a run finishes starts as usual.
   it at the next time, even while it waits its turn. A run that only waits for
   its machine, such as for an app update, a repository slot or account usage,
   does not count on the other machines, so one of them can take the next time.
+  Waiting for memory counts there too, unless that machine is updating or the
+  run has waited as long as a stalled one.
 - While a machine waits to update itself, scheduled starts wait too, but a
   stalled chat is still stopped, so it cannot hold the update back.
 - **Once** tasks, **Run now** and webhook runs always start.

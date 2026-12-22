@@ -3640,13 +3640,14 @@ const chatOf = (
     readonly tasks?: ReadonlyArray<Record<string, unknown>>;
     readonly background?: ReadonlyArray<Record<string, unknown>>;
     readonly archivedAt?: DateTime.Utc;
+    readonly deletedAt?: DateTime.Utc;
   } = {},
 ) =>
   ({
     thread: {
       id,
       archivedAt: rest.archivedAt ?? null,
-      deletedAt: null,
+      deletedAt: rest.deletedAt ?? null,
       updatedAt: QUIET_SINCE,
       activeProviderThreadId: `${id}:provider`,
     },
@@ -3714,6 +3715,14 @@ it.effect.each([
   },
   { name: "a person", chats: [chatOf("chat", [HELD_BY_PERSON])] },
   {
+    name: "account usage in a queue a person holds",
+    chats: [chatOf("chat", [{ ...WAITS_FOR_USAGE, queueHeld: true }])],
+  },
+  {
+    name: "the update in a queue a person holds",
+    chats: [chatOf("chat", [{ ...HELD_BY_UPDATE, queueHeld: true }])],
+  },
+  {
     name: "a repository slot and a person",
     chats: [chatOf("chat", [HELD_BY_REPO_CAP, HELD_BY_PERSON])],
   },
@@ -3764,6 +3773,14 @@ it.effect.each([
     ],
   },
   {
+    name: "one task that waits for a slot and one whose chat finished",
+    chats: [
+      chatOf("chat", [DONE], { tasks: [waitsOn("child"), waitsOn("other")] }),
+      chatOf("child", [HELD_BY_REPO_CAP]),
+      chatOf("other", [DONE]),
+    ],
+  },
+  {
     name: "a slot, beside background work it waits for",
     chats: [chatOf("chat", [HELD_BY_REPO_CAP], { background: [{ kind: "background_task" }] })],
   },
@@ -3800,6 +3817,13 @@ it.effect.each([
     ],
   },
   {
+    name: "a task in a deleted chat, whose queue never starts",
+    chats: [
+      chatOf("chat", [DONE], { tasks: [waitsOn("child")] }),
+      chatOf("child", [HELD_BY_REPO_CAP], { deletedAt: QUIET_SINCE }),
+    ],
+  },
+  {
     name: "a task that waits for it in turn",
     chats: [
       chatOf("chat", [DONE], { tasks: [waitsOn("child")] }),
@@ -3813,7 +3837,10 @@ it.effect.each([
 }>)("a chat that waits for $name waits for its machine: $held", ({ chats, held }) =>
   Effect.gen(function* () {
     const waits = (draining: boolean) =>
-      ThreadManagementService.waitsForMachine(readsChats(chats), chats[0]!, draining);
+      ThreadManagementService.waitsForMachine(readsChats(chats), chats[0]!, {
+        update: draining,
+        memory: draining,
+      });
     expect({ ordinarily: yield* waits(false), inUpdate: yield* waits(true) }).toEqual({
       ordinarily: held === "always",
       inUpdate: held !== undefined,
@@ -3822,15 +3849,14 @@ it.effect.each([
 );
 
 it.effect.each([
-  { name: "whose turn went quiet", chats: [chatOf("chat", [{ status: "running" }])], held: false },
-  { name: "that waits for memory", chats: [chatOf("chat", [WAITS_FOR_MEMORY])], held: true },
+  { name: "whose turn went quiet", chats: [chatOf("chat", [{ status: "running" }])] },
+  { name: "that waits for memory", chats: [chatOf("chat", [WAITS_FOR_MEMORY])], held: "always" },
   {
     name: "whose task went quiet",
     chats: [
       chatOf("chat", [DONE], { tasks: [waitsOn("child")] }),
       chatOf("child", [{ status: "running" }]),
     ],
-    held: false,
   },
   {
     name: "whose task the update held",
@@ -3838,7 +3864,15 @@ it.effect.each([
       chatOf("chat", [DONE], { tasks: [waitsOn("child")] }),
       chatOf("child", [HELD_BY_UPDATE]),
     ],
-    held: true,
+    held: "around an update",
+  },
+  {
+    name: "whose task's own result the update held",
+    chats: [
+      chatOf("chat", [DONE], { tasks: [waitsOn("child")] }),
+      chatOf("child", [DONE], { tasks: [{ ...UNDELIVERED, runId: "child:run-1" }] }),
+    ],
+    held: "around an update",
   },
   {
     name: "whose task waits for a slot",
@@ -3846,19 +3880,30 @@ it.effect.each([
       chatOf("chat", [DONE], { tasks: [waitsOn("child")] }),
       chatOf("child", [HELD_BY_REPO_CAP]),
     ],
-    held: true,
+    held: "always",
   },
-])(
+] satisfies ReadonlyArray<{
+  readonly name: string;
+  readonly chats: ReadonlyArray<OrchestrationV2ThreadProjection>;
+  readonly held?: "always" | "around an update";
+}>)(
   "Stop may end a chat quiet for two hours unless its machine holds it: $name",
   ({ chats, held }) =>
     Effect.gen(function* () {
-      const stalledAfter = (minutes: number) =>
+      const stalledAfter = (minutes: number, updating: boolean) =>
         ThreadManagementService.stalledWork(
           readsChats(chats),
           chats[0]!,
           DateTime.add(QUIET_SINCE, { minutes }),
+          updating,
         );
-      expect(yield* stalledAfter(119)).toBeUndefined();
-      expect(yield* stalledAfter(120)).toMatchObject({ held, stoppable: !held });
+      expect(yield* stalledAfter(119, false)).toBeUndefined();
+      const always = held === "always";
+      expect(yield* stalledAfter(120, false)).toMatchObject({ held: always, stoppable: !always });
+      const aroundUpdate = held !== undefined;
+      expect(yield* stalledAfter(120, true)).toMatchObject({
+        held: aroundUpdate,
+        stoppable: !aroundUpdate,
+      });
     }),
 );

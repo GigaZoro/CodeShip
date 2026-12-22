@@ -166,6 +166,7 @@ import { resolveScheduledTaskDefaultModelSelection } from "@t3tools/shared/proje
 import * as DueHint from "../scheduling/DueHint.ts";
 import {
   isDraining as isUpdateDraining,
+  isDrainingOrResumingRef,
   isDrainingRef,
   tryAdmitStart,
   UpdateDrain,
@@ -4732,6 +4733,7 @@ export const layer = Layer.effect(
         LIMIT ${LIVE_RUN_CHECK_LIMIT}
       `.pipe(NodeSqliteClient.readOnly);
       const now = yield* localNow;
+      const updating = yield* isDrainingOrResumingRef(updateDrain);
       const checkThread = Effect.fnUntraced(function* (threadId: ThreadId) {
         const records = yield* threadManagement.getThreadRecords(threadId, [
           "runs",
@@ -4746,6 +4748,7 @@ export const layer = Layer.effect(
           threadManagement,
           records,
           now,
+          updating,
         ).pipe(
           // Unknown counts as working, so a failed check never starts a run beside it.
           Effect.catchCause((cause) =>
@@ -4843,7 +4846,8 @@ export const layer = Layer.effect(
 
     /**
      * Count a stalled chat as busy if we cannot prove the task owns its current run.
-     * One that a person or this machine holds has nothing to stop and does not count as working.
+     * One that a person holds has nothing to stop and does not count as working. One this machine
+     * holds goes on by itself, so a run started beside it would work at the same time.
      */
     const workingRunsHere = Effect.fnUntraced(function* (taskId: ScheduledTaskId) {
       const live = yield* liveRunThreads(taskId);
@@ -4851,6 +4855,7 @@ export const layer = Layer.effect(
       for (const { threadId, stalled, runId } of live) {
         if (
           stalled === undefined ||
+          stalled.held ||
           (stalled.stoppable && !(yield* stopStalledRun(taskId, threadId, stalled, runId)))
         )
           working.push(threadId);
@@ -4961,7 +4966,7 @@ export const layer = Layer.effect(
               THEN json_array_length(payload_json, '$.pendingBackgroundTasks') > 0
               ELSE 0 END
           )
-        `.pipe(NodeSqliteClient.readOnly, NodeSqliteClient.inBackground);
+        `.pipe(NodeSqliteClient.readOnly);
         yield* Effect.forEach(
           rows,
           ({ task_id: taskId }) =>
@@ -4972,6 +4977,7 @@ export const layer = Layer.effect(
           { discard: true },
         );
       },
+      NodeSqliteClient.inBackground,
       Effect.catchCause((cause) =>
         Effect.logWarning("Could not check for stalled scheduled runs during an update", { cause }),
       ),
@@ -4984,20 +4990,26 @@ export const layer = Layer.effect(
         if (!limitsLiveRuns(task)) return null;
         // Read only: the machine the chat runs on stops it at its next occurrence.
         const live = (yield* liveRunThreads(task.id)).filter(
-          ({ stalled }) => stalled === undefined,
+          ({ stalled }) => stalled === undefined || stalled.held,
         );
         const draining = yield* isDrainingRef(updateDrain);
-        const held = yield* Effect.filter(live, ({ threadId, records }) =>
-          ThreadManagementService.waitsForMachine(threadManagement, records, draining).pipe(
-            // Unknown counts as working, so a failed check never starts a run beside it.
-            Effect.catchCause((cause) =>
-              Effect.logWarning("Could not check whether a scheduled task run is held", {
-                taskId: task.id,
-                threadId,
-                cause,
-              }).pipe(Effect.as(false)),
-            ),
-          ),
+        const held = yield* Effect.filter(live, ({ threadId, stalled, records }) =>
+          stalled !== undefined
+            ? Effect.succeed(true)
+            : ThreadManagementService.waitsForMachine(threadManagement, records, {
+                update: draining,
+                // Without an update, a start that waits for memory soon gets its turn.
+                memory: draining,
+              }).pipe(
+                // Unknown counts as working, so a failed check never starts a run beside it.
+                Effect.catchCause((cause) =>
+                  Effect.logWarning("Could not check whether a scheduled task run is held", {
+                    taskId: task.id,
+                    threadId,
+                    cause,
+                  }).pipe(Effect.as(false)),
+                ),
+              ),
         );
         return { live: live.length, held: held.length };
       },

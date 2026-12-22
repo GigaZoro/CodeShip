@@ -456,11 +456,11 @@ it.effect("a chat waits for the update alone once its delegated child finished u
         "subagents",
         "providerThreads",
       ]);
-      return yield* ThreadManagementService.waitsForMachine(
-        orchestrator,
-        records,
-        yield* UpdateDrain.isDrainingRef(drain),
-      );
+      const draining = yield* UpdateDrain.isDrainingRef(drain);
+      return yield* ThreadManagementService.waitsForMachine(orchestrator, records, {
+        update: draining,
+        memory: draining,
+      });
     });
     const complete = Effect.fnUntraced(function* (threadId: ThreadId) {
       const run = (yield* orchestrator.getThreadProjection(threadId)).runs[0]!;
