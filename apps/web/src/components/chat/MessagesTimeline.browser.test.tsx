@@ -857,6 +857,13 @@ describe("MessagesTimeline messages", () => {
       message(`Answer ${index}`, { role: "assistant" }, `assistant-${index}`),
     ]).flat();
 
+  /** On a slow machine the list can still owe a follow; held here, it cannot take the step back. */
+  const stepUpTurnsOn = async (viewport: HTMLElement, next: HTMLElement) => {
+    using _follow = vi.spyOn(viewport, "scrollTo").mockImplementation(() => {});
+    viewport.scrollTop -= 30;
+    await vi.waitFor(() => expect(next).not.toBeDisabled());
+  };
+
   /** Sixteen turns, the last one streaming, with the list settled on its end. */
   const renderStreamingTurn = async () => {
     setup();
@@ -906,8 +913,7 @@ describe("MessagesTimeline messages", () => {
 
     expect(screen.button("Next turn")).toBeDisabled();
 
-    viewport.scrollTop -= 30;
-    await vi.waitFor(() => expect(screen.button("Next turn")).not.toBeDisabled());
+    await stepUpTurnsOn(viewport, screen.button("Next turn"));
     // Legend keeps its initial end anchor until a scroll leaves the end, and re-pins on resize.
     viewport.scrollTop = 0;
     await vi.waitFor(() => expect(strips()[0]?.dataset.inView).toBe("true"));
@@ -982,8 +988,7 @@ describe("MessagesTimeline messages", () => {
     expect(enabled).toBe(0);
     expect(screen.button("Next turn")).toBe(next);
 
-    viewport.scrollTop -= 30;
-    await vi.waitFor(() => expect(next).not.toBeDisabled());
+    await stepUpTurnsOn(viewport, next);
   });
 
   // Find and a click in the timeline cancel the scroll.
@@ -1018,6 +1023,23 @@ describe("MessagesTimeline messages", () => {
       await vi.waitFor(() => expect(next).not.toBeDisabled());
     },
   );
+
+  it("turns the minimap's next turn button on when text arrives while the follow is stopped", async () => {
+    await using screen = await renderStreamingTurn();
+    const { props, streamed } = screen;
+    const list = props.listRef.current!;
+    const next = screen.button("Next turn");
+
+    // The list takes its follow up again half a second after a click stopped it.
+    using _timers = fakeTimers();
+    list.cancelScroll();
+    vi.advanceTimersByTime(100);
+    expect(list.getState().isFollowingEnd).toBe(false);
+    expect(next).toBeDisabled();
+
+    await screen.rerender(<MessagesTimeline {...props} timelineEntries={streamed(40)} />);
+    await vi.waitFor(() => expect(next).not.toBeDisabled());
+  });
 
   it("keeps the minimap off the copy button when the chat lane is shifted left", async () => {
     setup();

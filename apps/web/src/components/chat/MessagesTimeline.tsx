@@ -1086,8 +1086,8 @@ const ConversationTimeline = memo(function ConversationTimeline({
     },
   );
 
-  /** The scroll offset the list has followed its rows down to; null once it is off its end. */
-  const followedToRef = useRef<number | null>(null);
+  /** Whether the list was at its end at the last refresh and has not left it since. */
+  const atEndRef = useRef(false);
   const refreshMinimap = useStableCallback(() => {
     const state = listRef.current?.getState?.();
     if (restoringThreadPosition || state?.data !== rows) return;
@@ -1127,19 +1127,15 @@ const ConversationTimeline = memo(function ConversationTimeline({
     });
     // The exact bottom, not the follow re-arm zone: Next can still scroll inside that zone.
     const viewport = listRef.current?.getScrollableNode() ?? undefined;
-    const scrollTop = viewport?.scrollTop ?? 0;
     const atBottom =
-      viewport !== undefined && viewport.scrollHeight - scrollTop - viewport.clientHeight <= 1;
+      viewport !== undefined &&
+      viewport.scrollHeight - viewport.scrollTop - viewport.clientHeight <= 1;
     // A streaming turn grows below the bottom until the smooth follow catches up. The list is
-    // still at its end then, or Next would switch on and off with every delta. A step up by the
-    // reader leaves the end, also a small one that keeps the follow armed.
-    const followsRowsDown =
-      maintainsScrollAtEnd &&
-      state.isFollowingEnd &&
-      followedToRef.current !== null &&
-      scrollTop >= followedToRef.current;
+    // still at its end then, or Next would switch on and off with every delta. It must have
+    // stayed there: the list also takes up its follow again a little above the bottom.
+    const followsRowsDown = maintainsScrollAtEnd && state.isFollowingEnd && atEndRef.current;
     const atEnd = atBottom || followsRowsDown;
-    followedToRef.current = atEnd ? scrollTop : null;
+    atEndRef.current = atEnd;
     minimapPosition.write({ currentPromptIndex: nextCurrentIndex, atEnd });
     refreshStickyPromptVisibility(state, visibleRange.start);
   });
@@ -1156,13 +1152,13 @@ const ConversationTimeline = memo(function ConversationTimeline({
 
   const handleListMetricsChange = () => {
     // The list follows its rows, not its header and footer: only the exact bottom counts now.
-    followedToRef.current = null;
+    atEndRef.current = false;
     scheduleMinimapRefresh();
   };
 
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- the old thread's prompt index and end state must not drive the highlight and Prev/Next while the new thread's restore is in flight
   useLayoutEffect(() => {
-    followedToRef.current = null;
+    atEndRef.current = false;
     minimapPosition.write({ currentPromptIndex: null, atEnd: false });
     // oxlint-disable-next-line react/exhaustive-effect-dependencies -- the identity is the trigger, not a value the body reads
   }, [listIdentityKey, minimapPosition]);
@@ -1522,7 +1518,7 @@ const ConversationTimeline = memo(function ConversationTimeline({
     // A cancelled follow can stop short of the bottom without a scroll event.
     const stopListeningToFollow = list?.getState().listen("isFollowingEnd", (following) => {
       if (following) return;
-      followedToRef.current = null;
+      atEndRef.current = false;
       scheduleMinimapRefresh();
     });
     scheduleContentSizeChanged();
