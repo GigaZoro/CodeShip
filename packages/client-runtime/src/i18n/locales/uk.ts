@@ -3219,6 +3219,7 @@ const catalog: MessageCatalog = {
     "На іншому комп’ютері перевірка не виявила роботи: {detail}",
   "Another machine found no work.": "На іншому комп’ютері перевірка не виявила роботи.",
   "Another machine ran it.": "Його виконав інший комп’ютер.",
+  "Another provider can run this chat now.": "Цей чат уже може виконати інший провайдер.",
   "Another t3 at {path} runs first in a new terminal. Remove it to use T3.CodeShip's.":
     "Інший t3 у {path} запускається першим у новому терміналі. Видаліть його, щоб використовувати t3 з T3.CodeShip.",
   "Another t3 at {path} runs first in a new terminal. Remove it, or run the launcher directly at {launcher}.":
@@ -3678,6 +3679,8 @@ const catalog: MessageCatalog = {
   "Auto-show floating preview": "Автопоказ плаваючого перегляду",
   Automatic: "Автоматично",
   "Automatic (mixed)": "Автоматично (різні)",
+  "Automatic account switching is off in Settings → Threads.":
+    "Автоматичне перемикання облікових записів вимкнено в розділі Налаштування → Чати.",
   "Automatic capture isn't available": "Автоматичне захоплення недоступне",
   "Automatic capture isn't available here. Choose a window instead.":
     "Автоматичне захоплення тут недоступне. Виберіть вікно натомість.",
@@ -4978,6 +4981,8 @@ const catalog: MessageCatalog = {
   "Code text": "Текст коду",
   "Code to approve {access}": "Код для схвалення: {access}",
   "Code with your ChatGPT subscription.": "Пишіть код за підпискою ChatGPT.",
+  "CodeShip could not confirm that another account's plan covers this workspace.":
+    "CodeShip не може підтвердити, що тарифний план іншого облікового запису покриває цей робочий простір.",
   "CodeShip signs this account in with ChatGPT.":
     "CodeShip входить у цей обліковий запис через ChatGPT.",
   codex: "codex",
@@ -7800,6 +7805,8 @@ const catalog: MessageCatalog = {
   "Every machine has the same settings": "На всіх комп’ютерах однакові налаштування",
   "Every millisecond": "Щомілісекунди",
   "Every minute": "Щохвилини",
+  "Every other eligible provider is also out of usage.":
+    "Усі інші доступні провайдери також вичерпали ліміт.",
   "Every plugin your marketplaces offer is installed. Add a marketplace to find more.":
     "Усі плагіни, які пропонують ваші маркетплейси, встановлено. Додайте маркетплейс, щоб знайти більше.",
   "Every project is hidden": "Усі проєкти приховано",
@@ -11327,6 +11334,8 @@ const catalog: MessageCatalog = {
   "No other machines available for this project":
     "Для цього проєкту немає інших доступних комп’ютерів",
   "No other repositories": "Немає інших репозиторіїв",
+  "No other signed-in subscription account is available.":
+    "Інших облікових записів із підпискою, у які виконано вхід, немає.",
   "No other tasks on this machine.": "Інших завдань на цьому комп’ютері немає.",
   "No output.": "Немає виводу.",
   "No pairing links or client sessions.": "Немає посилань сполучення чи сеансів клієнтів.",
@@ -12548,6 +12557,8 @@ const catalog: MessageCatalog = {
   "Pinned 1 thread": "Закріплено 1 чат",
   "Pinned projects come first in project pickers.":
     "Закріплені проєкти йдуть першими у виборі проєктів.",
+  "Pinned to {provider}, so automatic switching checks only {provider} accounts.":
+    "Чат закріплено за {provider}, тому автоматичне перемикання перевіряє лише облікові записи {provider}.",
   "Plain text": "Звичайний текст",
   Plan: "План",
   "Plan actions": "Дії плану",

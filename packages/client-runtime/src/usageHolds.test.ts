@@ -3,6 +3,8 @@ import { describe, expect, it } from "vite-plus/test";
 
 import {
   creditGrantLeftText,
+  describeLimitStand,
+  describeLimitWaitReason,
   describeRetryOutcome,
   describeUsageHold,
   heldAccountsForDriver,
@@ -125,5 +127,44 @@ describe("limitAlternativeSelection", () => {
       instanceId: alternative.instanceId,
       model: alternative.model,
     });
+  });
+});
+
+describe("describeLimitStand", () => {
+  const until = "2026-12-26T22:07:39.000Z" as never;
+  const claudeAlt = {
+    instanceId: ProviderInstanceId.make("claudeAgent_school_acc"),
+    driver: ProviderDriverKind.make("claudeAgent"),
+    model: "claude-opus-5-6",
+  };
+
+  it("explains why a pinned chat waits while another provider has room", () => {
+    expect(
+      describeLimitStand(
+        { driver: codex, until, alternatives: [claudeAlt], reason: "pinned_provider" },
+        "Codex",
+        formatTime,
+      ),
+    ).toEqual({
+      title: "Every Codex account is out of usage",
+      description:
+        "Pinned to Codex, so automatic switching checks only Codex accounts. The first one has room again at 2026-12-26T22:07:39.000Z. Another provider can run this chat now.",
+    });
+  });
+
+  it.each([
+    ["switching_off", "Automatic account switching is off in Settings → Threads."],
+    ["all_providers_limited", "Every other eligible provider is also out of usage."],
+    ["no_other_accounts", "No other signed-in subscription account is available."],
+    [
+      "funding_unverified",
+      "CodeShip could not confirm that another account's plan covers this workspace.",
+    ],
+  ] as const)("explains %s wait reason", (reason, expected) => {
+    expect(describeLimitWaitReason(reason, "Codex")).toBe(expected);
+    expect(
+      describeLimitStand({ driver: codex, until, alternatives: [], reason }, "Codex", formatTime)
+        .description,
+    ).toBe(`${expected} This chat can run again at 2026-12-26T22:07:39.000Z.`);
   });
 });

@@ -53,6 +53,7 @@ import {
 import { THREAD_FIND_BAR_RESERVED_HEIGHT } from "./chat/ThreadFindBar";
 import {
   isActiveUsageLimitRecoveryState,
+  usageLimitRecoveryHandlesStand,
   useUsageLimitRecoveryBannerItem,
 } from "./chat/UsageLimitRecoveryBanner";
 import {
@@ -2846,70 +2847,6 @@ export default function ChatView(props: ChatViewProps) {
     );
     return item ? [item] : [];
   });
-  const limitRecoveryBanner = useUsageLimitRecoveryBannerItem(
-    limitRecoveryRun !== null && activeThreadShell !== null
-      ? {
-          runId: limitRecoveryRun.runId,
-          errorCode: serverRuntime?.lastErrorCode ?? null,
-          ...(serverRuntime?.lastErrorCode === "api_credit_exhausted" &&
-          activeRuntime?.providerInstanceId
-            ? {
-                credit: providerStatuses.find(
-                  (provider) => provider.instanceId === activeRuntime.providerInstanceId,
-                )?.payPerUse,
-                onCheckApiCredit: canCheckApiCredit
-                  ? async () => {
-                      const result = await checkApiCredit({
-                        environmentId,
-                        input: { instanceId: activeRuntime.providerInstanceId },
-                      });
-                      if (result._tag === "Failure") throw squashAtomCommandFailure(result);
-                      return result.value;
-                    }
-                  : undefined,
-              }
-            : {}),
-          resetAt: serverRuntime?.usageLimitResetAt ?? null,
-          stoppedAt: limitRecoveryRun.completedAt ?? activeThreadShell.updatedAt,
-          settled: activeThreadShell.settledOverride === "settled",
-          requestPending: pendingApprovals.length > 0 || pendingUserInputs.length > 0,
-          recovery: activeThreadShell.limitRecovery ?? null,
-          snoozedUntil: activeThreadShell.snoozedUntil,
-          timestampFormat,
-          ...(activeRuntime?.providerInstanceId
-            ? {
-                signInSettings: {
-                  environmentId,
-                  instanceId: activeRuntime.providerInstanceId,
-                },
-              }
-            : {}),
-          ...(activeRuntime?.providerInstanceId && canRetryAccount
-            ? {
-                onRetryAccount: async () => {
-                  const result = await retryUsageLimit({
-                    environmentId,
-                    input: {
-                      instanceId: activeRuntime.providerInstanceId,
-                      threadId: activeThreadShell.id,
-                    },
-                  });
-                  if (result._tag === "Failure") throw squashAtomCommandFailure(result);
-                  return result.value;
-                },
-              }
-            : {}),
-          onChange: async (limitRecovery) => {
-            const result = await updateThreadMetadata({
-              environmentId,
-              input: { threadId: activeThreadShell.id, limitRecovery },
-            });
-            if (result._tag === "Failure") throw squashAtomCommandFailure(result);
-          },
-        }
-      : null,
-    t,
-  );
   const baseComposerBannerItems = ((): ThreadNotice[] => {
     const fallbackSelection = draftFallback?.selection;
     const defaultSelection =
@@ -2966,7 +2903,6 @@ export default function ChatView(props: ChatViewProps) {
             }),
           ]
         : [];
-    const limitRecoveryItems = limitRecoveryBanner === null ? [] : [limitRecoveryBanner];
     const extensionStatusBanner = extensionStatusBannerItem(
       deriveProviderExtensionStatuses(serverProjection),
     );
@@ -2990,7 +2926,6 @@ export default function ChatView(props: ChatViewProps) {
       return [
         ...feedbackBannerItems,
         ...fallbackItems,
-        ...limitRecoveryItems,
         ...extensionStatusItems,
         ...usageLimitsItems,
         ...projectCloneItems,
@@ -3003,7 +2938,6 @@ export default function ChatView(props: ChatViewProps) {
     return [
       ...feedbackBannerItems,
       ...fallbackItems,
-      ...limitRecoveryItems,
       ...extensionStatusItems,
       ...usageLimitsItems,
       ...projectCloneItems,
@@ -3340,35 +3274,110 @@ export default function ChatView(props: ChatViewProps) {
     environmentId,
     activeThreadShell?.id ?? null,
   );
-  const composerBannerItems: ThreadNotice[] =
-    limitStand === null || !activeThreadShell
-      ? baseComposerBannerItems
+  const handleContinueOnLimitAlternative = async (
+    alternative: Parameters<typeof limitAlternativeSelection>[0],
+  ) => {
+    if (!activeThreadShell) return;
+    const modelSelection = limitAlternativeSelection(alternative);
+    const switched = await updateThreadMetadata({
+      environmentId,
+      input: {
+        threadId: activeThreadShell.id,
+        modelSelection,
+        continueQueuedFrom: activeThreadShell.modelSelection,
+      },
+    });
+    if (switched._tag === "Failure") throw squashAtomCommandFailure(switched);
+    onProviderModelSelectStable(alternative.instanceId, alternative.model, {
+      focusComposer: false,
+    });
+    refreshLimitStand();
+    await resumeOn(modelSelection);
+  };
+  const limitRecoveryBanner = useUsageLimitRecoveryBannerItem(
+    limitRecoveryRun !== null && activeThreadShell !== null
+      ? {
+          runId: limitRecoveryRun.runId,
+          errorCode: serverRuntime?.lastErrorCode ?? null,
+          ...(serverRuntime?.lastErrorCode === "api_credit_exhausted" &&
+          activeRuntime?.providerInstanceId
+            ? {
+                credit: providerStatuses.find(
+                  (provider) => provider.instanceId === activeRuntime.providerInstanceId,
+                )?.payPerUse,
+                onCheckApiCredit: canCheckApiCredit
+                  ? async () => {
+                      const result = await checkApiCredit({
+                        environmentId,
+                        input: { instanceId: activeRuntime.providerInstanceId },
+                      });
+                      if (result._tag === "Failure") throw squashAtomCommandFailure(result);
+                      return result.value;
+                    }
+                  : undefined,
+              }
+            : {}),
+          resetAt: serverRuntime?.usageLimitResetAt ?? null,
+          stoppedAt: limitRecoveryRun.completedAt ?? activeThreadShell.updatedAt,
+          settled: activeThreadShell.settledOverride === "settled",
+          requestPending: pendingApprovals.length > 0 || pendingUserInputs.length > 0,
+          recovery: activeThreadShell.limitRecovery ?? null,
+          snoozedUntil: activeThreadShell.snoozedUntil,
+          timestampFormat,
+          limitStand,
+          providers: providerStatuses,
+          onContinueOn: handleContinueOnLimitAlternative,
+          ...(activeRuntime?.providerInstanceId
+            ? {
+                signInSettings: {
+                  environmentId,
+                  instanceId: activeRuntime.providerInstanceId,
+                },
+              }
+            : {}),
+          ...(activeRuntime?.providerInstanceId && canRetryAccount
+            ? {
+                onRetryAccount: async () => {
+                  const result = await retryUsageLimit({
+                    environmentId,
+                    input: {
+                      instanceId: activeRuntime.providerInstanceId,
+                      threadId: activeThreadShell.id,
+                    },
+                  });
+                  if (result._tag === "Failure") throw squashAtomCommandFailure(result);
+                  return result.value;
+                },
+              }
+            : {}),
+          onChange: async (limitRecovery) => {
+            const result = await updateThreadMetadata({
+              environmentId,
+              input: { threadId: activeThreadShell.id, limitRecovery },
+            });
+            if (result._tag === "Failure") throw squashAtomCommandFailure(result);
+          },
+        }
+      : null,
+    t,
+  );
+  const limitStandHandledByRecovery =
+    limitRecoveryBanner !== null && usageLimitRecoveryHandlesStand(serverRuntime?.lastErrorCode);
+  const composerBannerItems: ThreadNotice[] = [
+    ...baseComposerBannerItems,
+    ...(limitRecoveryBanner === null ? [] : [limitRecoveryBanner]),
+    ...(limitStand === null || !activeThreadShell || limitStandHandledByRecovery
+      ? []
       : [
-          ...baseComposerBannerItems,
           providerLimitBannerItem({
             threadId: activeThreadShell.id,
             limited: limitStand,
             providers: providerStatuses,
             timestampFormat,
-            onContinueOn: async (alternative) => {
-              const modelSelection = limitAlternativeSelection(alternative);
-              const switched = await updateThreadMetadata({
-                environmentId,
-                input: {
-                  threadId: activeThreadShell.id,
-                  modelSelection,
-                  continueQueuedFrom: activeThreadShell.modelSelection,
-                },
-              });
-              if (switched._tag === "Failure") throw squashAtomCommandFailure(switched);
-              onProviderModelSelectStable(alternative.instanceId, alternative.model, {
-                focusComposer: false,
-              });
-              refreshLimitStand();
-              await resumeOn(modelSelection);
-            },
+            onContinueOn: handleContinueOnLimitAlternative,
           }),
-        ];
+        ]),
+  ];
   const threadNoticeItems =
     visibleProviderStatus === null
       ? composerBannerItems

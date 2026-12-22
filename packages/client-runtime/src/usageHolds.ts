@@ -4,6 +4,7 @@ import type {
   ProviderLimitAlternative,
   ProviderRetryUsageLimitResult,
   ProviderThreadLimitStandResult,
+  ProviderThreadLimitWaitReason,
   ProviderUsageHold,
   ServerProvider,
 } from "@t3tools/contracts";
@@ -124,6 +125,29 @@ export function limitAlternativeSelection(alternative: ProviderLimitAlternative)
   return { instanceId: alternative.instanceId, model: alternative.model };
 }
 
+/** Plain explanation of why automatic switching did not move a waiting chat to another account. */
+export function describeLimitWaitReason(
+  reason: ProviderThreadLimitWaitReason | undefined,
+  providerName: string,
+): string | null {
+  switch (reason) {
+    case "pinned_provider":
+      return t("Pinned to {provider}, so automatic switching checks only {provider} accounts.", {
+        provider: providerName,
+      });
+    case "switching_off":
+      return t("Automatic account switching is off in Settings → Threads.");
+    case "all_providers_limited":
+      return t("Every other eligible provider is also out of usage.");
+    case "no_other_accounts":
+      return t("No other signed-in subscription account is available.");
+    case "funding_unverified":
+      return t("CodeShip could not confirm that another account's plan covers this workspace.");
+    case undefined:
+      return null;
+  }
+}
+
 /** What the composer says when every account of the chat's provider is out of usage. */
 export function describeLimitStand(
   limited: NonNullable<ProviderThreadLimitStandResult["limited"]>,
@@ -131,13 +155,15 @@ export function describeLimitStand(
   formatTime: (isoDate: string) => string,
 ): { readonly title: string; readonly description: string } {
   const time = formatTime(limited.until);
+  const base =
+    limited.alternatives.length > 0
+      ? t("The first one has room again {time}. Another provider can run this chat now.", {
+          time,
+        })
+      : t("This chat can run again {time}.", { time });
+  const waitReason = describeLimitWaitReason(limited.reason, providerName);
   return {
     title: t("Every {provider} account is out of usage", { provider: providerName }),
-    description:
-      limited.alternatives.length > 0
-        ? t("The first one has room again {time}. Another provider can run this chat now.", {
-            time,
-          })
-        : t("This chat can run again {time}.", { time }),
+    description: waitReason === null ? base : `${waitReason} ${base}`,
   };
 }

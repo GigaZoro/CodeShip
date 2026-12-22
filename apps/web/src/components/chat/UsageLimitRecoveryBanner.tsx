@@ -1,13 +1,20 @@
 import { t, msg } from "~/i18n";
 import { thrownErrorMessage } from "@t3tools/client-runtime/errors";
-import { apiCreditCheckDescription } from "@t3tools/client-runtime/usage-holds";
+import { providerDriverDisplayName } from "@t3tools/client-runtime/state/provider-instance-display";
+import {
+  apiCreditCheckDescription,
+  describeLimitWaitReason,
+} from "@t3tools/client-runtime/usage-holds";
 import {
   type EnvironmentId,
   type ProviderInstanceId,
+  type ProviderLimitAlternative,
+  type ProviderThreadLimitStandResult,
   type OrchestrationV2LimitRecovery,
   type OrchestrationV2LimitRecoveryUpdate,
   type ProviderRetryUsageLimitResult,
   type RunId,
+  type ServerProvider,
 } from "@t3tools/contracts";
 import { type TimestampFormat } from "@t3tools/contracts/settings";
 import type { ServerProviderApiCredit } from "@t3tools/contracts/provider";
@@ -30,6 +37,7 @@ import { Button, InlineButton } from "../ui/button";
 import { formatUpcomingTimestamp } from "../../timestampFormat";
 import { toastManager } from "../ui/toast";
 import type { ThreadNotice } from "./threadNoticeSlot.logic";
+import { ContinueOnButtons } from "./ProviderLimitBanner";
 import { RetryAccountButton } from "./RetryAccountButton";
 import { copyAdminRequest } from "./ThreadErrorBanner";
 
@@ -53,7 +61,19 @@ type RecoveryProps = {
   creditNow?: number;
   /** The account's provider settings, where its sign-in can be switched. */
   signInSettings?: { environmentId: EnvironmentId; instanceId: ProviderInstanceId };
+  /** Why automatic switching did not move this chat, and other providers that can run it now. */
+  limitStand?: NonNullable<ProviderThreadLimitStandResult["limited"]> | null;
+  providers?: ReadonlyArray<ServerProvider>;
+  onContinueOn?: (alternative: ProviderLimitAlternative) => Promise<void>;
 };
+
+export function usageLimitRecoveryHandlesStand(errorCode: string | null | undefined): boolean {
+  return (
+    errorCode !== "api_credit_exhausted" &&
+    errorCode !== CHATGPT_APP_CAP_CODE &&
+    errorCode !== CHATGPT_WORKSPACE_USAGE_LIMIT_CODE
+  );
+}
 
 export function isActiveUsageLimitRecoveryState(input: {
   readonly runtimeStatus: string | null | undefined;
@@ -143,6 +163,27 @@ export function usageLimitRecoveryBannerItem(
           ? resolve(msg("Reset {time}"), { time: formattedTime })
           : resolve(msg("Resets {time}"), { time: formattedTime })
       : resolve(msg("Reset time unavailable; retry manually"));
+  const stand = props.limitStand ?? null;
+  const standWaitReason =
+    stand === null
+      ? null
+      : describeLimitWaitReason(stand.reason, providerDriverDisplayName(stand.driver));
+  const standExtras = [
+    standWaitReason,
+    stand !== null && stand.alternatives.length > 0
+      ? resolve(msg("Another provider can run this chat now."))
+      : null,
+  ].filter((part): part is string => part !== null);
+  const combinedResetDescription =
+    standExtras.length === 0 ? resetDescription : `${resetDescription}. ${standExtras.join(" ")}`;
+  const continueOnActions =
+    stand !== null && stand.alternatives.length > 0 && props.onContinueOn ? (
+      <ContinueOnButtons
+        alternatives={stand.alternatives}
+        providers={props.providers ?? []}
+        onContinueOn={props.onContinueOn}
+      />
+    ) : null;
   if (errorCode === "api_credit_exhausted") {
     const blocker = apiCreditCheckBlocker(props.credit, props.creditNow ?? Date.now());
     return {
@@ -172,8 +213,14 @@ export function usageLimitRecoveryBannerItem(
       group: "environment",
       icon: <GaugeIcon />,
       title: resolve(msg("Usage limit reached")),
-      description: resetDescription,
-      actions: recoveryActions,
+      description: combinedResetDescription,
+      actions:
+        recoveryActions || continueOnActions ? (
+          <>
+            {continueOnActions}
+            {recoveryActions}
+          </>
+        ) : null,
     };
   }
   if (appCap) {
@@ -222,9 +269,10 @@ export function usageLimitRecoveryBannerItem(
       ? resolve(
           msg("You've reached your workspace's limit for using your ChatGPT plan in other apps."),
         )
-      : resetDescription,
+      : combinedResetDescription,
     actions: (
       <>
+        {workspaceLimit ? null : continueOnActions}
         {recoveryActions}
         {workspaceLimit ? (
           <Button size="xs" variant="ghost" onClick={copyAdminRequest}>
