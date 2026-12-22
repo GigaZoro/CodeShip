@@ -93,6 +93,21 @@ const model = (slug: string, name: string) => ({
   capabilities: null,
 });
 
+/** The Codex model Auto runs; Auto takes it only where it offers this effort. */
+const astra = {
+  ...model("gpt-6.2-astra", "GPT-6.2 Astra"),
+  capabilities: {
+    optionDescriptors: [
+      {
+        id: "reasoningEffort",
+        label: "Reasoning effort",
+        type: "select" as const,
+        options: [{ id: "xhigh", label: "Extra high" }],
+      },
+    ],
+  },
+};
+
 const thread: ProjectionStore.ProjectionLimitRecoveryCandidate = {
   id: ThreadId.make("thread:failover"),
   projectId,
@@ -310,27 +325,155 @@ describe("limitFailoverCommand", () => {
     assert.isNull(failover({ thread: { ...thread, ...overrides } }));
   });
 
-  it("moves a started Auto thread to another provider when all accounts of its provider are limited, while keeping pinned threads on their provider", () => {
+  describe("a chat that names its provider, once every account of that provider is limited", () => {
+    const codexId = ProviderInstanceId.make("codex");
+    const claudeId = ProviderInstanceId.make("claudeAgent");
+    const siblingId = ProviderInstanceId.make("claude_first");
+    const codexPlan = {
+      checkedAt: "2026-10-29T11:59:00.000Z",
+      windows: [
+        {
+          id: "weekly",
+          kind: "weekly" as const,
+          label: "Weekly",
+          usedPercent: 20,
+          resetsAt: resetAt,
+        },
+      ],
+    };
+    const codexAccount = (overrides: Partial<ServerProvider> = {}) =>
+      provider("codex", {
+        auth: { status: "authenticated", funding: "included" },
+        driver: ProviderDriverKind.make("codex"),
+        models: [astra],
+        usageLimits: codexPlan,
+        ...overrides,
+      });
+    const spentCodex = { ...codexPlan, windows: [{ ...codexPlan.windows[0]!, usedPercent: 100 }] };
+    const ownLimit = [claudeId, [{ resetAt, refusedAt: "2026-10-29T11:55:00.000Z" }]] as const;
+    const switching = { ...settings, failoverLimitedThreads: true };
+    const move = (overrides: Partial<Parameters<typeof limitFailoverCommand>[0]> = {}) =>
+      failover({
+        settings: switching,
+        providers: [provider("claudeAgent"), codexAccount()],
+        recordedLimits: new Map([ownLimit]),
+        ...overrides,
+      })?.modelSelection;
+
+    it("continues on another provider's plan usage and stays named there", () => {
+      assert.deepEqual(move(), {
+        instanceId: codexId,
+        model: astra.slug,
+        options: [{ id: "reasoningEffort", value: "xhigh" }],
+      });
+    });
+
+    it("restarts a turn its provider holds there", () => {
+      assert.equal(move({ thread: heldThread })?.instanceId, codexId);
+    });
+
+    it("records the chosen account as eligible", () => {
+      const { evidence } = UsageLimitRecoveryWorker.limitFailoverDecision({
+        settings: switching,
+        thread,
+        providers: [provider("claudeAgent"), codexAccount()],
+        recordedLimits: new Map([ownLimit]),
+        mcpSignInsNeeded: new Map(),
+        nowMs: now,
+      });
+      assert.deepEqual(evidence, {
+        reason: "selected",
+        selected: evidenceKey(codexId),
+        candidates: [
+          { id: evidenceKey(claudeId), reason: "source_account" },
+          { id: evidenceKey(codexId), reason: "eligible" },
+        ],
+        omitted: 0,
+      });
+    });
+
+    it("prefers another account of its own provider", () => {
+      const providers = [provider("claudeAgent"), codexAccount(), provider("claude_first")];
+      assert.equal(move({ providers })?.instanceId, siblingId);
+    });
+
+    it.each([
+      ["the thread was delegated", { thread: { ...thread, delegated: true } }],
+      ["its own account has room again", { recordedLimits: new Map() }],
+      [
+        "the other account cannot prove its plan pays for the turn",
+        {
+          providers: [provider("claudeAgent"), codexAccount({ auth: { status: "authenticated" } })],
+        },
+      ],
+      [
+        "the other account cannot run in the thread's access mode",
+        {
+          thread: { ...thread, runtimeMode: "full-access" },
+          providers: [
+            provider("claudeAgent"),
+            codexAccount({ supportedRuntimeModes: ["approval-required"] }),
+          ],
+        },
+      ],
+      [
+        "the other account is out of usage too",
+        { providers: [provider("claudeAgent"), codexAccount({ usageLimits: spentCodex })] },
+      ],
+    ] as const)("stays where it is when %s", (_, overrides) => {
+      assert.isUndefined(move(overrides));
+    });
+
+    it.each([
+      ["never spends another provider's prepaid credits, unlike", false, undefined],
+      ["leaves another provider's prepaid credits to", true, codexId],
+    ] as const)("%s an Auto chat", (_, quotaAwareAuto, expected) => {
+      const usageLimits = codexRateLimitsToLimits({
+        checkedAt: "2026-10-29T11:59:00.000Z",
+        read: {
+          rateLimits: {
+            planType: "plus",
+            primary: { usedPercent: 10, windowDurationMins: 300 },
+            secondary: {
+              usedPercent: 100,
+              windowDurationMins: 10_080,
+              resetsAt: Date.parse(resetAt) / 1000,
+            },
+            credits: { balance: "25.00", hasCredits: true, unlimited: false },
+          },
+          ordinaryUsageAllowed: false,
+        },
+      });
+      const moved = move({
+        thread: { ...thread, modelSelection: { ...thread.modelSelection, quotaAwareAuto } },
+        providers: [
+          provider("claudeAgent"),
+          codexAccount({
+            auth: { status: "authenticated", type: "chatgpt", funding: "included" },
+            usageLimits,
+          }),
+        ],
+        settings: {
+          ...switching,
+          providerInstances: {
+            ...settings.providerInstances,
+            [codexId]: {
+              driver: ProviderDriverKind.make("codex"),
+              config: { spendCredits: { capCredits: 3000 } },
+            },
+          },
+        },
+        creditAccess: { spent: new Map([[codexId, 0]]), requesters: [] },
+      });
+      assert.equal(moved?.instanceId, expected);
+    });
+  });
+
+  it("moves a started Auto thread to another provider when all accounts of its provider are limited", () => {
     const codexAccount = provider("codex", {
       auth: { status: "authenticated", funding: "included" },
       driver: ProviderDriverKind.make("codex"),
-      models: [
-        {
-          slug: "gpt-6.2-astra",
-          name: "GPT-6.2 Astra",
-          isCustom: false,
-          capabilities: {
-            optionDescriptors: [
-              {
-                id: "reasoningEffort",
-                label: "Reasoning effort",
-                type: "select",
-                options: [{ id: "xhigh", label: "Extra high" }],
-              },
-            ],
-          },
-        },
-      ],
+      models: [astra],
       usageLimits: {
         checkedAt: "2026-10-29T11:59:00.000Z",
         windows: [
@@ -339,8 +482,6 @@ describe("limitFailoverCommand", () => {
       },
     });
     const limitedProviders = [provider("claudeAgent"), codexAccount];
-    // Pinned thread does not cross providers.
-    assert.isNull(failover({ providers: limitedProviders }));
     // Started Auto thread (via quotaAwareAuto) moves to Codex and keeps Auto enabled.
     const autoMoved = failover({
       providers: limitedProviders,
@@ -1330,6 +1471,83 @@ it.effect.each([
                       label: "Weekly",
                       usedPercent: 100,
                       resetsAt: "2026-10-29T12:30:00.000Z",
+                    },
+                  ],
+                },
+              }),
+            ]),
+            streamChanges: Stream.never,
+          }),
+          Layer.mock(AccountRouting.AccountRouting)({
+            releaseAllowedHolds: Effect.succeed(false),
+            creditAccess: () => Effect.succeed(NO_CREDIT_ACCESS),
+          }),
+        ),
+      ),
+    );
+    yield* Effect.gen(function* () {
+      assert.equal(yield* Queue.take(queries), 0);
+      yield* TestClock.adjust("10 minutes");
+      assert.equal(yield* Queue.take(queries), 120_000);
+    }).pipe(Effect.provide(layer));
+  }),
+);
+
+it.effect("a waiting chat that names its provider wakes when another provider's limit ends", () =>
+  Effect.gen(function* () {
+    yield* TestClock.setTime(now);
+    const queries = yield* Queue.unbounded<number>();
+    const layer = UsageLimitRecoveryWorker.layer.pipe(
+      Layer.provide(
+        Layer.mergeAll(
+          SqlitePersistence.layerMemory,
+          Scheduler.layer,
+          Layer.mock(ProjectionStore.ProjectionStoreV2)({
+            getSignedOutCandidates: () => Effect.succeed([]),
+            getLimitRecoveryCandidates: () =>
+              Clock.currentTimeMillis.pipe(
+                Effect.flatMap((nowMs) => Queue.offer(queries, nowMs - now)),
+                Effect.as([{ ...thread, limitRecovery: { runId, resetAt, autoResume: true } }]),
+              ),
+            getUsageLimitedProviderInstances: () =>
+              Effect.succeed(
+                new Map([
+                  [
+                    ProviderInstanceId.make("claudeAgent"),
+                    [{ resetAt, refusedAt: "2026-10-29T11:55:00.000Z" }],
+                  ],
+                ]),
+              ),
+            getLimitRecoveryWakeAt: () => Effect.succeed(Date.parse(resetAt)),
+          }),
+          Layer.mock(ThreadManagement.ThreadManagementService)({}),
+          Layer.mock(Orchestrator.OrchestratorV2)({ streamDomainEvents: Stream.never }),
+          Layer.mock(ServerSettings.ServerSettingsService)({
+            getSettings: Effect.succeed({
+              ...settings,
+              autoResumeLimitedThreads: true,
+              snoozeLimitedThreads: false,
+              failoverLimitedThreads: true,
+            }),
+            streamChanges: Stream.never,
+          }),
+          Layer.mock(ProviderMcp.ProviderMcp)({ listLoaded: () => Effect.succeedNone }),
+          Layer.mock(ProviderRegistry.ProviderRegistry)({
+            getProviders: Effect.succeed([
+              provider("claudeAgent"),
+              provider("codex", {
+                driver: ProviderDriverKind.make("codex"),
+                auth: { status: "authenticated", funding: "included" },
+                models: [astra],
+                usageLimits: {
+                  checkedAt: "2026-10-29T11:59:00.000Z",
+                  windows: [
+                    {
+                      id: "session",
+                      kind: "session",
+                      label: "Session",
+                      usedPercent: 100,
+                      resetsAt: freedAt,
                     },
                   ],
                 },

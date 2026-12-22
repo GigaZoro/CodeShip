@@ -324,6 +324,7 @@ describe("pay-per-use account priority", () => {
     assert.deepEqual(
       threadLimitStand({
         ...input([exhaustedCodex, paid]),
+        runtimeMode: "full-access",
         settings: {
           ...ctx.settings,
           providerInstances: {
@@ -3105,15 +3106,23 @@ describe("a thread whose provider has no account with room", () => {
   const onCodex: ModelSelection = { instanceId: codexMain, model: codexModel };
   const input = (
     limited: ReadonlyArray<readonly [ProviderInstanceId, string]>,
-    overrides: { readonly switching?: boolean } = {},
+    overrides: { readonly switching?: boolean; readonly funding?: "included" } = {},
   ) => ({
     selection: onCodex,
     projectId,
     nowMs,
+    mcpSignInsNeeded: new Map(),
+    runtimeMode: "full-access" as const,
     providers: [
       codexAccount(codexMain),
       codexAccount(codexSpare),
-      provider(primary, { displayName: "akucheri" }),
+      provider(primary, {
+        displayName: "akucheri",
+        auth: {
+          status: "authenticated",
+          ...(overrides.funding === undefined ? {} : { funding: overrides.funding }),
+        },
+      }),
       provider(second),
     ],
     settings: {
@@ -3164,6 +3173,47 @@ describe("a thread whose provider has no account with room", () => {
       limited: ReadonlyArray<readonly [ProviderInstanceId, string]>,
       overrides: Parameters<typeof input>[1] = {},
     ) => threadLimitStand(input(limited, overrides));
+
+    it("shows no limit when another provider's plan usage takes the chat's next turn", () => {
+      assert.isNull(stand(codexOut, { funding: "included" }));
+    });
+
+    it.each([
+      ["account switching is off", { switching: false }, {}],
+      ["the chat was delegated", {}, { delegated: true }],
+      [
+        "the chat's own account resets within minutes",
+        {},
+        {
+          recordedLimits: new Map([
+            [
+              codexMain,
+              [{ resetAt: "2026-11-03T12:04:00.000Z", refusedAt: "2026-11-03T11:00:00Z" }],
+            ],
+            [codexSpare, [{ resetAt: spareReset, refusedAt: "2026-11-03T11:00:00Z" }]],
+          ]),
+        },
+      ],
+      [
+        "that account cannot run in the chat's access mode",
+        {},
+        {
+          providers: input(codexOut, { funding: "included" }).providers.map((account) => ({
+            ...account,
+            supportedRuntimeModes: ["approval-required" as const],
+          })),
+        },
+      ],
+    ] as const)(
+      "offers another provider's plan usage as a choice while %s",
+      (_, overrides, request) => {
+        const shown = threadLimitStand({
+          ...input(codexOut, { funding: "included", ...overrides }),
+          ...request,
+        });
+        assert.isTrue(shown?.alternatives.some(({ instanceId }) => instanceId === primary));
+      },
+    );
 
     it("offers the other provider's account with room to a pinned chat", () => {
       assert.deepEqual(stand(codexOut), {
@@ -7323,15 +7373,14 @@ describe("startedAutoRoute and autoLimitFailoverTarget", () => {
             projectId,
             requesterThreadId: threadId,
           };
-          const queue = {
+          const recheck = {
             threadLimited: false,
             runtimeMode: "full-access",
             sameDriverOnly: false,
-            runId,
           } as const;
           const queued = yield* routing.failoverLaunch({
             ...launch,
-            queue: { ...queue, auto: true },
+            recheck: { ...recheck, autoRunId: runId },
           });
           assert.equal(queued.selection.model, "claude-sonnet-5-5");
           assert.deepEqual(yield* routing.routeStartedAuto!(launch), {
@@ -7341,7 +7390,7 @@ describe("startedAutoRoute and autoLimitFailoverTarget", () => {
           assert.deepEqual(reads, [[threadId, runId], [threadId]]);
 
           // A pinned chat's queued turn asked Auto for nothing.
-          yield* routing.failoverLaunch({ ...launch, queue: { ...queue, auto: false } });
+          yield* routing.failoverLaunch({ ...launch, recheck });
           assert.lengthOf(reads, 2);
           unreadable = true;
           assert.equal((yield* routing.routeStartedAuto!(launch)).kind, "unavailable");

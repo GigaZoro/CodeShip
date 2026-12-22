@@ -1,7 +1,7 @@
 import { recordFixClaim } from "../failures/contracts.ts";
 import { freezeTurnIdentities } from "../failures/turnIdentity.ts";
 import { peerReceivedResult } from "../peer/DelegateResultReceipt.ts";
-import { threadWork } from "@t3tools/contracts/orchestrationV2";
+import { isDelegatedAppThread, threadWork } from "@t3tools/contracts/orchestrationV2";
 import { AgentSessionSource } from "@t3tools/contracts/agentSessions";
 import { CODEX_WORKSPACE_ROUTING_FAILURE_CODE } from "../provider/CodexWorkspaceRouting.ts";
 import {
@@ -318,7 +318,9 @@ export type ProjectionLimitRecoveryCandidate = Pick<
   | "snoozedUntil"
 > & {
   readonly observationOnly?: true;
-  /** The thread's runtime mode, used to filter cross-provider Auto failover targets. */
+  /** Set when another agent drives the thread (`isDelegatedAppThread`). */
+  readonly delegated?: true;
+  /** The thread's runtime mode, used to filter cross-provider failover targets. */
   readonly runtimeMode?: OrchestrationV2ThreadShell["runtimeMode"];
   /** The account the limited run used; the thread may point elsewhere since. */
   readonly latestRunProviderInstanceId?: ProviderInstanceId | null;
@@ -6592,6 +6594,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
           ...(thread.autoRouteOwnerRunId
             ? { autoRouteOwnerRunId: thread.autoRouteOwnerRunId }
             : {}),
+          ...(isDelegatedAppThread(thread) ? { delegated: true as const } : {}),
           runtimeMode: thread.runtimeMode,
           latestRunProviderInstanceId:
             row.provider_instance_id === null

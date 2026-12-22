@@ -104,7 +104,7 @@ import {
 import { queuedRunsInDeliveryOrder } from "./QueuedRunOrder.ts";
 import { excludesQuotaVendor } from "./chooseQuotaDestination.ts";
 import { derive } from "@t3tools/provider-core/server/IdAllocator";
-import { typedByPersonInClient } from "./CommandPolicy.ts";
+import { isNativeMaintenanceCommand, typedByPersonInClient } from "./CommandPolicy.ts";
 import * as CommandReceiptStore from "./CommandReceiptStore.ts";
 import { originalDemandId } from "./demandId.ts";
 import * as Orchestrator from "./Orchestrator.ts";
@@ -1805,6 +1805,29 @@ const make = Effect.gen(function* () {
                 }),
           };
         }
+      }
+      // Recovery and scheduled runs choose their own account, and a busy chat's next turn is
+      // rechecked when it leaves the queue.
+      if (
+        started &&
+        command.type === "message.dispatch" &&
+        command.launchAlreadyRouted !== true &&
+        command.automaticContinuationOfRunId === undefined &&
+        command.usageLimitContinuationOfRunId === undefined &&
+        !input.scheduled &&
+        thread.activeRunId === null &&
+        !isDelegatedAppThread(thread) &&
+        !isNativeMaintenanceCommand(command)
+      ) {
+        const launch = yield* routing.failoverLaunch({
+          selection,
+          projectId,
+          ...(background ? { background: true } : {}),
+          discoverMcpSignIns: false,
+          requesterThreadId: input.threadId,
+          recheck: { threadLimited: false, runtimeMode, sameDriverOnly: false },
+        });
+        if (launch.failover !== null) return { ...command, modelSelection: launch.selection };
       }
       const activeProviderThread =
         !input.newThread && thread.activeProviderThreadId !== null

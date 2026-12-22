@@ -32,10 +32,12 @@ import {
   type AccountEligibility,
   accountsWithRoom,
   autoLimitFailoverTarget,
+  failoverLimitedLaunch,
   MIN_FAILOVER_WAIT_MS,
   hasActiveAuthRefreshCooldown,
   type McpSignIns,
   nextAutoFailoverRoomAt,
+  nextCrossProviderRoomAt,
   nextScheduledFallbackFailoverRoomAt,
   readActiveRunCounts,
   readMcpSignIns,
@@ -374,11 +376,15 @@ function isAutoThread(
   return thread.modelSelection.quotaAwareAuto === true || thread.autoRouteOwnerRunId !== undefined;
 }
 
+/** A delegated thread, or a scheduled run with its own saved fallbacks, stays where it was told to run. */
+function canLeaveNamedProvider(thread: FailoverInput["thread"]): boolean {
+  return thread.delegated !== true && scheduledFallbacksFor(thread) === undefined;
+}
+
 /**
- * Moves a thread stopped by a usage limit, or held by its provider until the reset, to the first
- * account of its driver with plan usage left, else (for an Auto thread) another Auto-eligible
- * model or provider with plan usage, else (for a zero-work scheduled task run) its saved
- * `fallbackModelSelections`, else prepaid credits.
+ * Moves a thread stopped or held by a usage limit to an account of its driver with plan usage left,
+ * else to another provider's plan usage (a zero-work scheduled run: its saved fallbacks), else to
+ * prepaid credits. A delegated thread that names its provider stays there.
  */
 export function limitFailoverCommand(input: FailoverInput): DispatchCommand | null {
   return limitFailoverDecision(input).command;
@@ -413,6 +419,28 @@ export function limitFailoverDecision(input: FailoverInput, switching = true) {
       : accountsWithRoom(search, observe).find(
           (account) => account.instanceId !== search.exceptInstanceId,
         );
+  const namedTarget = (): ModelSelection | undefined => {
+    const { thread } = input;
+    if (sameProvider?.onCredits !== false && canLeaveNamedProvider(thread)) {
+      const route = failoverLimitedLaunch({
+        ...input,
+        projectId: thread.projectId,
+        selection: thread.modelSelection,
+        recheck: { threadLimited: false, runtimeMode: thread.runtimeMode, sameDriverOnly: false },
+      });
+      if (route.failover !== null) {
+        observeFallback(route.selection.instanceId, "eligible");
+        return route.selection;
+      }
+    }
+    return (
+      sameProvider && {
+        ...thread.modelSelection,
+        instanceId: sameProvider.instanceId,
+        model: sameProvider.model,
+      }
+    );
+  };
   const scheduledFallbacks = scheduledFallbacksFor(input.thread);
   const target: ModelSelection | undefined =
     search === null
@@ -447,13 +475,7 @@ export function limitFailoverDecision(input: FailoverInput, switching = true) {
               sameProvider,
               observeFallback,
             )
-          : sameProvider === undefined
-            ? undefined
-            : {
-                ...input.thread.modelSelection,
-                instanceId: sameProvider.instanceId,
-                model: sameProvider.model,
-              };
+          : namedTarget();
   const candidates = Array.from(candidateReasons, ([id, reason]) => ({ id, reason }));
   const command =
     search === null || target === undefined
@@ -997,16 +1019,21 @@ const makeSweep = Effect.gen(function* () {
             targetRoomAt,
             Number.isFinite(target.roomAtMs) ? target.roomAtMs : nowMs + LIFT_RECHECK_MS,
           );
-        if (switching && isAutoThread(thread) && waitingRunId(thread, nowMs) !== null) {
-          const nextAutoRoom = nextAutoFailoverRoomAt({
+        const nextFailoverRoomAt = isAutoThread(thread)
+          ? nextAutoFailoverRoomAt
+          : canLeaveNamedProvider(thread)
+            ? nextCrossProviderRoomAt
+            : null;
+        if (switching && nextFailoverRoomAt !== null && waitingRunId(thread, nowMs) !== null) {
+          const nextRoom = nextFailoverRoomAt({
             ...routed,
             projectId: thread.projectId,
             selection: thread.modelSelection,
             ...(thread.runtimeMode === undefined ? {} : { runtimeMode: thread.runtimeMode }),
             routingConstraints: thread.routingConstraints,
           });
-          if (nextAutoRoom !== null && nextAutoRoom > nowMs) {
-            targetRoomAt = Math.min(targetRoomAt, nextAutoRoom);
+          if (nextRoom !== null && nextRoom > nowMs) {
+            targetRoomAt = Math.min(targetRoomAt, nextRoom);
           }
         }
         const scheduledFallbacks = scheduledFallbacksFor(thread);

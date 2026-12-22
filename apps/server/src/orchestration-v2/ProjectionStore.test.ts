@@ -13748,6 +13748,21 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
           archivedAt === null,
         );
       }
+      yield* store.apply({
+        id: EventId.make("event:limit-shell:delegated"),
+        type: "thread.metadata-updated",
+        threadId,
+        occurredAt: now,
+        payload: {
+          ...limitThread,
+          lineage: { ...limitThread.lineage, relationshipToParent: "subagent" },
+        },
+      });
+      assert.isTrue(
+        (yield* store.getLimitRecoveryCandidates({ now, autoResume: true, snooze: false })).find(
+          (row) => row.id === threadId,
+        )?.delegated,
+      );
       yield* sql`UPDATE orchestration_v2_projection_threads
         SET payload_json = json_set(payload_json, '$.settledOverride', 'settled')
         WHERE thread_id = ${threadId}`;
