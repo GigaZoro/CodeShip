@@ -954,7 +954,7 @@ effort to the work, in the same way on Claude, Codex and Antigravity:
 
 | Your message                                                                           | Effort     | Model                                                              |
 | -------------------------------------------------------------------------------------- | ---------- | ------------------------------------------------------------------ |
-| A short, plain question                                                                | Medium     | A lighter model, such as Claude Sonnet, where the provider has one |
+| A short question that asks for a plain fact                                            | Medium     | A lighter model, such as Claude Sonnet, where the provider has one |
 | Hard or risky work, such as security, payments, migrations, production or a root cause | Extra high | The provider's best model                                          |
 | Anything else, or when Auto can't tell                                                 | High       | The provider's best model                                          |
 
@@ -965,8 +965,8 @@ providers can participate with an eligible model from their own catalog. A model
 you pick always stays.
 
 When a later message needs more than the thread is using, Auto raises the effort, and the model
-if needed, from that message on. It never lowers them during a thread. A message that steers
-work already running doesn't change them.
+if needed, from that message on, also when the message waits in the queue. It never lowers them
+during a thread. A message that steers work already running doesn't change them.
 
 Auto reads the usage left and reset times of each account. It spends allowance that
 resets soonest first, so usage does not expire unused, and balances new work so providers

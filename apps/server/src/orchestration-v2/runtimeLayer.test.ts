@@ -3276,6 +3276,120 @@ it.layer(layerTest)("OrchestrationV2LayerLive", (it) => {
     }),
   );
 
+  it.effect.each(["held-queue", "idle-compaction", "newer-turn"] as const)(
+    "keeps an Auto decision made on the run the chat shows as latest (%s)",
+    (mode) =>
+      Effect.gen(function* () {
+        const orchestrator = yield* Orchestrator.OrchestratorV2;
+        const threadId = ThreadId.make(`auto-latest-${mode}`);
+        const author = { threadId, createdBy: "user", creationSource: "web" } as const;
+        yield* orchestrator.dispatch({
+          ...author,
+          type: "thread.create",
+          commandId: CommandId.make(`${threadId}:create`),
+          projectId: ProjectId.make(`${threadId}:project`),
+          title: "Auto raise",
+          modelSelection,
+          runtimeMode: "full-access",
+          interactionMode: "default",
+          branch: null,
+          worktreePath: process.cwd(),
+        });
+        const message = (name: string) =>
+          ({
+            ...author,
+            type: "message.dispatch",
+            commandId: CommandId.make(`${threadId}:${name}`),
+            messageId: MessageId.make(`${threadId}:${name}`),
+            text: name,
+            attachments: [],
+          }) as const;
+        yield* orchestrator.dispatch({
+          ...message("original"),
+          modelSelection,
+          autoRoute: autoDecision,
+          requestedModelSelection: { ...modelSelection, quotaAwareAuto: true },
+          dispatchMode: { type: "start_immediately" },
+        });
+        const [active] = (yield* orchestrator.getThreadProjection(threadId)).runs;
+        assert.isDefined(active);
+        const eventSink = yield* EventSink.EventSinkV2;
+        const { now, providerTurn } = yield* attachRunningTurn(threadId, active);
+        if (mode === "idle-compaction") {
+          const ended = { status: "completed", startedAt: now, completedAt: now } as const;
+          yield* eventSink.write({
+            events: [
+              {
+                id: EventId.make(`${threadId}:run-ended`),
+                type: "run.updated",
+                threadId,
+                runId: active.id,
+                occurredAt: now,
+                payload: { ...active, ...ended },
+              },
+              {
+                id: EventId.make(`${threadId}:turn-ended`),
+                type: "provider-turn.updated",
+                threadId,
+                runId: active.id,
+                occurredAt: now,
+                payload: { ...providerTurn, ...ended },
+              },
+            ],
+          });
+          yield* orchestrator.dispatch({
+            ...message("compact"),
+            text: "/compact",
+            createdBy: "agent",
+            creationSource: "server",
+            idleCompaction: "beforeCacheExpires",
+            dispatchMode: { type: "start_immediately" },
+          });
+        } else {
+          yield* orchestrator.dispatch({
+            ...message("behind"),
+            dispatchMode: { type: "queue_after_active" },
+          });
+        }
+        const behind = (yield* orchestrator.getThreadProjection(threadId)).runs[1];
+        assert.isDefined(behind);
+        if (mode === "held-queue") {
+          yield* eventSink.write({
+            events: [
+              {
+                id: EventId.make(`${threadId}:hold`),
+                type: "run.updated",
+                threadId,
+                runId: behind.id,
+                occurredAt: behind.requestedAt,
+                payload: { ...behind, queueHeld: true },
+              },
+            ],
+          });
+        }
+        const shown = mode === "newer-turn" ? behind.id : active.id;
+        assert.equal((yield* orchestrator.getThreadShell(threadId))?.latestRunId, shown);
+
+        const raised = { ...modelSelection, model: "gpt-5.5" };
+        const decision = { ...autoDecision, selection: raised };
+        const change = message("change");
+        yield* orchestrator.dispatch({
+          ...change,
+          modelSelection: raised,
+          requestedModelSelection: { ...modelSelection, quotaAwareAuto: true },
+          autoRoute: decision,
+          autoRoutePreviousRunId: active.id,
+          dispatchMode: { type: "queue_after_active" },
+        });
+        const run = (yield* orchestrator.getThreadProjection(threadId)).runs.find(
+          (candidate) => candidate.userMessageId === change.messageId,
+        );
+        assert.isDefined(run);
+        assert.deepEqual(run.autoRoute, mode === "newer-turn" ? undefined : decision);
+        assert.deepEqual(run.modelSelection, mode === "newer-turn" ? modelSelection : raised);
+      }),
+  );
+
   it.effect("resolves delivery intent against the active run and starts after it completes", () =>
     Effect.gen(function* () {
       const orchestrator = yield* Orchestrator.OrchestratorV2;
