@@ -3,6 +3,7 @@ import * as NodeBuffer from "node:buffer";
 import * as NodeFS from "node:fs";
 import * as NodeFSP from "node:fs/promises";
 import * as NodeChildProcess from "node:child_process";
+import * as NodeOS from "node:os";
 import * as NodeSqlite from "node:sqlite";
 import * as NodeUtil from "node:util";
 import * as HostProcess from "@t3tools/shared/HostProcess";
@@ -1211,43 +1212,55 @@ const stderrDiagnosticClause = (line: string) => {
   return lastSeparator === -1 ? line : line.slice(lastSeparator + 2);
 };
 
-const RECOGNIZED_POSIX_REASONS: ReadonlyArray<readonly [RegExp, string]> = [
-  [/operation not permitted/i, "Operation not permitted"],
-  [/permission denied/i, "Permission denied"],
-  [/no such file or directory/i, "No such file or directory"],
-  [/file exists/i, "File exists"],
-  [/not a directory/i, "Not a directory"],
-  [/is a directory/i, "Is a directory"],
-  [/too many links/i, "Too many links"],
-  [/no space left on device/i, "No space left on device"],
-  [/read-only file system/i, "Read-only file system"],
-  [/input\/output error/i, "Input/output error"],
-  [/cross-device link/i, "Cross-device link"],
-  [/too many levels of symbolic links/i, "Too many levels of symbolic links"],
-  [/file name too long/i, "File name too long"],
-  [/device or resource busy/i, "Device or resource busy"],
-  [/resource busy/i, "Resource busy"],
+const RECOGNIZED_POSIX_REASONS: ReadonlyArray<
+  readonly [pattern: RegExp, label: string, code?: string]
+> = [
+  [/operation not permitted/i, "Operation not permitted", "EPERM"],
+  [/permission denied/i, "Permission denied", "EACCES"],
+  [/no such file or directory/i, "No such file or directory", "ENOENT"],
+  [/file exists/i, "File exists", "EEXIST"],
+  [/not a directory/i, "Not a directory", "ENOTDIR"],
+  [/is a directory/i, "Is a directory", "EISDIR"],
+  [/too many links/i, "Too many links", "EMLINK"],
+  [/no space left on device/i, "No space left on device", "ENOSPC"],
+  [/dis[ck] quota exceeded/i, "Disk quota exceeded", "EDQUOT"],
+  [/read-only file system/i, "Read-only file system", "EROFS"],
+  [/input\/output error/i, "Input/output error", "EIO"],
+  [/cross-device link/i, "Cross-device link", "EXDEV"],
+  [/too many levels of symbolic links/i, "Too many levels of symbolic links", "ELOOP"],
+  [/file name too long/i, "File name too long", "ENAMETOOLONG"],
+  [/device or resource busy/i, "Device or resource busy", "EBUSY"],
+  [/resource busy/i, "Resource busy", "EBUSY"],
   [/attribute not found|no such xattr|no data available/i, "Attribute not found"],
   [/operation not supported|not supported/i, "Operation not supported"],
   [/invalid argument/i, "Invalid argument"],
   [/directory not empty/i, "Directory not empty"],
-  [/text file busy/i, "Text file busy"],
+  [/text file busy/i, "Text file busy", "ETXTBSY"],
   [/function not implemented/i, "Function not implemented"],
   [/cannot stat/i, "Cannot stat entry"],
   [/cannot open/i, "Cannot open entry"],
 ];
 
-const recognizedStderrReason = (text: string): string | undefined => {
-  for (const [pattern, label] of RECOGNIZED_POSIX_REASONS) {
-    if (pattern.test(text)) return label;
-  }
-  return undefined;
-};
+const findStderrReason = (text: string) =>
+  RECOGNIZED_POSIX_REASONS.find(([pattern]) => pattern.test(text));
+const recognizedStderrReason = (text: string) => findStderrReason(text)?.[1];
 
-const errnoCode = (error: object): string | undefined =>
-  "code" in error && typeof error.code === "string" && /^[A-Z][A-Z0-9_]{1,48}$/.test(error.code)
-    ? error.code
+const errnoNames = new Map(
+  Object.entries(NodeOS.constants.errno).map(([name, value]) => [-value, name]),
+);
+
+const errnoCode = (error: object): string | undefined => {
+  if (
+    "code" in error &&
+    typeof error.code === "string" &&
+    /^[A-Z][A-Z0-9_]{1,48}$/.test(error.code)
+  )
+    return error.code;
+  // libuv has no name for some system errors, such as a reached quota, and gives only the number.
+  return "errno" in error && typeof error.errno === "number"
+    ? errnoNames.get(error.errno)
     : undefined;
+};
 
 function* causeChain(error: unknown) {
   for (let current = error, depth = 0; current instanceof Object && depth < 8; depth++) {
@@ -1478,7 +1491,28 @@ const entryRemedy = (
     case "EXDEV":
       return `Use a T3 home on the checkout's filesystem, or move ${shown} outside the checkout if only it is on another one, then ${retryMoved}.`;
   }
-  return `Move ${shown} outside the checkout, then ${retryMoved}.`;
+  return onSavedCopy
+    ? `Check the volume that holds the T3 home, or move ${shown} outside the checkout, then ${retryMoved}.`
+    : `Move ${shown} outside the checkout, then ${retryMoved}.`;
+};
+
+/**
+ * Creates a private folder and its missing parents. Node's recursive `mkdir` reports a reached
+ * quota, a read-only volume or a disk error as `ENOENT`, so this creates one level at a time.
+ */
+const makePrivateFolder = async (
+  folder: string,
+  mayCreateParent = NodePath.dirname(folder) !== folder,
+): Promise<void> => {
+  try {
+    await NodeFSP.mkdir(folder, { mode: 0o700 });
+  } catch (error) {
+    const code = errorErrnoCode(error);
+    if (code === "EEXIST" && (await NodeFSP.stat(folder)).isDirectory()) return;
+    if (code !== "ENOENT" || !mayCreateParent) throw error;
+    await makePrivateFolder(NodePath.dirname(folder));
+    await makePrivateFolder(folder, false);
+  }
 };
 
 /** Names the file, reason and remedy for a failure while saving files or checking their copies. */
@@ -1808,14 +1842,19 @@ export function formatDarwinSymlinkLinkFailure(input: {
       : matched.suffix;
   const finalReason = recognizedErrorReason(error, fallbackSuffix);
   const shown = displayRelativePath(failedRelative);
-  const retry = allowOrdinaryRetry
-    ? retryAfterClearing(saveIgnored)
-    : retrySameRelease(saveIgnored);
+  const retrySame = retrySameRelease(saveIgnored);
+  // An unknown reason has no step of its own.
+  const code = errorErrnoCode(error) ?? findStderrReason(fallbackSuffix ?? "")?.[2] ?? "UNKNOWN";
   return new InventoryIssue({
     check: "symlink-hard-link",
     relativePath: failedRelative,
     detail: `could not hard-link symlink at ${shown} (${finalReason})`,
-    remedy: `Move ${shown} (or its containing regenerable package or bundle) outside the checkout, check permissions, then ${retry}.`,
+    remedy: entryRemedy(
+      { code, cause: error },
+      { relativePath: failedRelative },
+      retrySame,
+      allowOrdinaryRetry ? retryAfterClearing(saveIgnored) : retrySame,
+    ),
     cause: error,
   });
 }
@@ -2432,7 +2471,7 @@ const inspectIgnored = Effect.fn("WorktreeRelease.inspectIgnored")(function* (
               if (capture) {
                 signal.throwIfAborted();
                 await savedStep("create backup parent directory for", relative, () =>
-                  NodeFSP.mkdir(targetParent, { recursive: true, mode: 0o700 }),
+                  makePrivateFolder(targetParent),
                 );
               }
               if (
@@ -2454,7 +2493,7 @@ const inspectIgnored = Effect.fn("WorktreeRelease.inspectIgnored")(function* (
                 if (capture) {
                   signal.throwIfAborted();
                   await savedStep("create backup directory for", relative, () =>
-                    NodeFSP.mkdir(target, { recursive: true, mode: 0o700 }),
+                    makePrivateFolder(target),
                   );
                 }
                 const realTarget = await savedStep("verify saved directory for", relative, () =>
@@ -3401,9 +3440,10 @@ export const queueWorktreeRelease = Effect.fn("WorktreeRelease.queue")(function*
       Effect.andThen(Effect.fail(new BackupError({ operation: "inventory", cause: issue }))),
     );
   };
-  yield* fs
-    .makeDirectory(directory, { recursive: true, mode: 0o700 })
-    .pipe(Effect.catch(failBackupPrep));
+  yield* Effect.tryPromise({
+    try: () => makePrivateFolder(directory),
+    catch: releaseIoError("create", directory),
+  }).pipe(Effect.catch(failBackupPrep));
   const branch = branchRef.slice("refs/heads/".length);
   const { family, linkedOwner } = input.dbPath
     ? yield* observeFamily(input.dbPath, cwd, input.threadId, input.runId, branch)
