@@ -20,6 +20,8 @@ import type { ModelSelection } from "@t3tools/contracts/modelSelection";
 import {
   isOrchestrationV2WorkActive,
   type OrchestrationV2Run,
+  type OrchestrationV2RunJson,
+  type OrchestrationV2SubagentJson,
   type OrchestrationV2SubagentReview,
   type OrchestrationV2LinkedSender,
 } from "@t3tools/contracts/orchestrationV2";
@@ -62,6 +64,7 @@ import { CodexProviderCapabilitiesV2 } from "./Adapters/CodexAdapterV2.ts";
 import * as EventSink from "./EventSink.ts";
 import * as Orchestrator from "./Orchestrator.ts";
 import { applyToProjection } from "./ProjectionStore.ts";
+import * as StorageCleanup from "../storageCleanup.ts";
 import * as ProviderRuntimeRecovery from "./ProviderRuntimeRecoveryService.ts";
 import { resultFingerprint as fingerprintResult } from "./taskResultReadEvidence.ts";
 import { continueRestartedRun } from "./RestartContinuation.ts";
@@ -8196,3 +8199,197 @@ it.layer(layerTest)("delegated tasks across a server restart", (it) => {
       }),
   );
 });
+
+// Results a wait returned before the parent's row settled stayed undecided once the spawning run
+// ended, and held their worktrees forever (AB#14207).
+it.layer(Layer.merge(layerTest, ProviderContinuationRequests.layer))(
+  "undecided wait results after the spawning run ended",
+  (it) => {
+    const seedUndecided = (key: string, now: DateTime.Utc) =>
+      Effect.gen(function* () {
+        const threadId = ThreadId.make(`thread:undecided-wait-${key}`);
+        const runId = RunId.make(`run:undecided-wait-${key}`);
+        const taskId = NodeId.make(`node:undecided-wait-${key}-task`);
+        yield* seedParentWithTerminalTask({
+          threadId,
+          projectId: ProjectId.make(`project:undecided-wait-${key}`),
+          runId,
+          rootNodeId: NodeId.make(`node:undecided-wait-${key}-root`),
+          taskId,
+          deliveryState: "undecided",
+          completionWake: "settled_only",
+          parentRunStatus: "completed",
+          now,
+        });
+        return { threadId, runId, taskId };
+      });
+
+    const recordReply = (input: {
+      readonly threadId: ThreadId;
+      readonly runId: RunId;
+      readonly taskId: NodeId;
+      readonly toolName: string;
+      readonly status: string;
+      readonly workState: string;
+      readonly now: DateTime.Utc;
+    }) =>
+      Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        const at = DateTime.formatIso(input.now);
+        const response = {
+          taskId: input.taskId,
+          childNodeId: input.taskId,
+          status: input.status,
+          workState: input.workState,
+          summary: input.workState === "result_available" ? "child finished" : null,
+        };
+        const payload = JSON.stringify({
+          toolName: input.toolName,
+          input: { mode: "wait" },
+          startedAt: at,
+          completedAt: at,
+          output: { structuredContent: response, content: JSON.stringify(response) },
+        });
+        yield* sql`INSERT INTO orchestration_v2_projection_turn_items
+          (turn_item_id, thread_id, run_id, node_id, provider_thread_id, provider_turn_id, ordinal, type, status, updated_at, payload_json)
+          VALUES (${`turn-item:${input.taskId}`}, ${input.threadId}, ${input.runId}, NULL, NULL, NULL, 1,
+            'dynamic_tool', 'completed', ${at}, ${payload})`;
+      });
+
+    // The projection read decodes every turn item; these tests read the rows they assert on.
+    const taskOf = (threadId: ThreadId, taskId: NodeId) =>
+      Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        const [task] = yield* sql<{ payload_json: string }>`
+          SELECT payload_json FROM orchestration_v2_projection_subagents
+          WHERE thread_id = ${threadId} AND subagent_id = ${taskId}`;
+        const runs = yield* sql<{ payload_json: string }>`
+          SELECT payload_json FROM orchestration_v2_projection_runs
+          WHERE thread_id = ${threadId} ORDER BY ordinal`;
+        return {
+          task:
+            task === undefined
+              ? undefined
+              : (JSON.parse(task.payload_json) as typeof OrchestrationV2SubagentJson.Encoded),
+          runs: runs.map(
+            (row) => JSON.parse(row.payload_json) as typeof OrchestrationV2RunJson.Encoded,
+          ),
+        };
+      });
+
+    it.effect("acknowledges a result the parent's own reply carried, and frees its release", () =>
+      Effect.gen(function* () {
+        const orchestrator = yield* Orchestrator.OrchestratorV2;
+        const sql = yield* SqlClient.SqlClient;
+        const now = yield* DateTime.now;
+        const seeded = yield* seedUndecided("receipt", now);
+        yield* recordReply({
+          ...seeded,
+          toolName: "mcp__t3-code__delegate_task",
+          status: "completed",
+          workState: "result_available",
+          now,
+        });
+        assert.isFalse(yield* StorageCleanup.ownerTaskResultsConsumed(sql, seeded.threadId));
+
+        yield* orchestrator.recoverDelegatedTasks;
+
+        const { task, runs } = yield* taskOf(seeded.threadId, seeded.taskId);
+        assert.deepEqual(task?.completionDelivery, {
+          state: "acknowledged",
+          observedByRunId: seeded.runId,
+          observedAt: DateTime.formatIso(now),
+          resultFingerprint,
+        });
+        assert.isNull(runs[0]?.delegatedCompletion?.delivery ?? null);
+        const held = yield* sql`SELECT 1 FROM orchestration_v2_projection_subagents
+          WHERE thread_id = ${seeded.threadId}
+            AND coalesce(completion_delivery_state,'') NOT IN ('acknowledged','delivered','disposed')`;
+        assert.lengthOf(held, 0);
+        assert.isTrue(yield* StorageCleanup.ownerTaskResultsConsumed(sql, seeded.threadId));
+      }),
+    );
+
+    it.effect.each([
+      { scenario: "no reply", reply: undefined, parentRunStatus: "completed" },
+      { scenario: "no reply", reply: undefined, parentRunStatus: "rolled_back" },
+      { scenario: "a running reply", reply: "working", parentRunStatus: "completed" },
+    ] as const)(
+      "delivers a result with $scenario after a $parentRunStatus spawning run",
+      ({ scenario, reply, parentRunStatus }) =>
+        Effect.gen(function* () {
+          const orchestrator = yield* Orchestrator.OrchestratorV2;
+          const sink = yield* EventSink.EventSinkV2;
+          const requests = yield* ProviderContinuationRequests.ProviderContinuationRequests;
+          const now = yield* DateTime.now;
+          const seeded = yield* seedUndecided(
+            `${scenario.replaceAll(" ", "-")}-${parentRunStatus}`,
+            now,
+          );
+          if (reply !== undefined) {
+            yield* recordReply({
+              ...seeded,
+              toolName: "t3-code.task_status",
+              status: "running",
+              workState: reply,
+              now,
+            });
+          }
+          if (parentRunStatus === "rolled_back") {
+            const { runs } = yield* orchestrator.getThreadProjection(seeded.threadId);
+            yield* sink.write({
+              events: [
+                {
+                  id: EventId.make(`event:${seeded.runId}:rolled-back`),
+                  type: "run.updated",
+                  threadId: seeded.threadId,
+                  runId: seeded.runId,
+                  occurredAt: now,
+                  payload: { ...runs[0]!, status: "rolled_back" },
+                },
+              ],
+            });
+          }
+
+          yield* orchestrator.recoverDelegatedTasks;
+
+          const { task, runs } = yield* taskOf(seeded.threadId, seeded.taskId);
+          assert.equal(task?.completionDelivery?.state, "claimed");
+          assert.deepEqual(runs[0]?.delegatedCompletion?.delivery?.taskIds, [seeded.taskId]);
+          // Recovery re-offers the open wakes earlier tests in this layer left queued.
+          const wake = yield* requests.take.pipe(
+            Effect.repeat({ until: (request) => request.threadId === seeded.threadId }),
+          );
+          assert.equal(wake.delegatedCompletion?.parentRunId, seeded.runId);
+        }),
+    );
+
+    it.effect("wakes at most a bounded number of parent runs in one pass", () =>
+      Effect.gen(function* () {
+        const orchestrator = yield* Orchestrator.OrchestratorV2;
+        const now = yield* DateTime.now;
+        const seeded = yield* Effect.forEach(
+          Array.from(
+            { length: Orchestrator.UNDECIDED_WAIT_RESULT_WAKES_PER_PASS + 1 },
+            (_, index) => index,
+          ),
+          (index) => seedUndecided(`bound-${index}`, now),
+        );
+        const claimed = Effect.gen(function* () {
+          const states = yield* Effect.forEach(seeded, (row) =>
+            taskOf(row.threadId, row.taskId).pipe(
+              Effect.map(({ task }) => task?.completionDelivery?.state),
+            ),
+          );
+          return states.filter((state) => state === "claimed").length;
+        });
+
+        yield* orchestrator.recoverDelegatedTasks;
+        assert.equal(yield* claimed, Orchestrator.UNDECIDED_WAIT_RESULT_WAKES_PER_PASS);
+
+        yield* orchestrator.recoverDelegatedTasks;
+        assert.equal(yield* claimed, seeded.length);
+      }),
+    );
+  },
+);
