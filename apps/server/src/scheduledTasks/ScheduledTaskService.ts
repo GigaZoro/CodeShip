@@ -146,6 +146,7 @@ import * as NetworkRecoveryWorker from "../orchestration-v2/NetworkRecoveryWorke
 import * as Orchestrator from "../orchestration-v2/Orchestrator.ts";
 import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
 import * as RunConditionCheck from "./RunConditionCheck.ts";
+import { typedByPersonInClient } from "../orchestration-v2/CommandPolicy.ts";
 import { originalDemandId } from "../orchestration-v2/demandId.ts";
 import * as SharedTaskPeerCheck from "./SharedTaskPeerCheck.ts";
 import * as RepoConcurrencyAdmission from "../peer/RepoConcurrencyAdmission.ts";
@@ -331,36 +332,49 @@ type StalledWork = NonNullable<
   Effect.Success<ReturnType<typeof ThreadManagementService.stalledWork>>
 >;
 /**
- * Only the task's own turns tell how its work ended. Once it completed, a request a person types in
+ * Only the task's own turns tell how its work ended. Once it completed, a request a person makes in
  * the chat is their own and must not hold the task back. Until then it may go on with that work, so
- * it counts, whatever the person asked. Turns that name no typed request belong to the one before.
+ * it counts, whatever the person asked. Turns that name nobody's request belong to the one before.
  */
 const workForTask = (
   chat: ProjectionRecords<"runs" | "subagents" | "providerThreads">,
-  compactionMessageIds: ReadonlySet<MessageId>,
+  messages: ProjectionRecords<"messages">["messages"],
 ): typeof chat => {
   const [first, ...later] = chat.runs.toSorted((left, right) => left.ordinal - right.ordinal);
   if (first === undefined) return chat;
-  // A turn that goes on with a person's request names that request, not its own message.
-  const typed = new Set(
-    later.map((run) => originalDemandId("message", run.threadId, run.userMessageId)),
-  );
+  const messagesById = new Map(messages.map((message) => [message.id, message]));
+  const theirDemands = new Set<string>();
   const own = [first];
   let forTask = true;
   let completed = first.status === "completed";
+  let demandShared = false;
   for (const run of later) {
-    if (compactionMessageIds.has(run.userMessageId)) {
+    const message = messagesById.get(run.userMessageId);
+    if (message !== undefined && isCompactionCommandMessage(message)) {
       // It only makes room for the next turn, so its end says nothing about the work.
       if (!completed) own.push(run);
       continue;
     }
-    const resumesTask = first.demandId != null && run.demandId === first.demandId;
-    if (resumesTask) forTask = true;
-    else if (run.demandId != null && typed.has(run.demandId)) forTask = false;
+    // Resume goes on with the run it names, whoever pressed it.
+    const byPerson =
+      message !== undefined &&
+      (typedByPersonInClient(message) || message.context?.guest !== undefined) &&
+      run.manualContinuationOfRunId === undefined;
+    const hasTaskDemand = first.demandId != null && run.demandId === first.demandId;
+    if (hasTaskDemand) {
+      forTask = true;
+      // A message sent as the run was stopping: from here on the demand no longer tells them apart.
+      if (byPerson) demandShared = true;
+    } else if (byPerson) {
+      forTask = false;
+      if (run.demandId != null) theirDemands.add(run.demandId);
+    } else if (run.demandId != null && theirDemands.has(run.demandId)) {
+      forTask = false;
+    }
     if (forTask || !completed) own.push(run);
-    if (!forTask) continue;
-    if (run.status === "completed") completed = true;
-    else if (resumesTask && run.startedAt !== null && run.status !== "rolled_back") {
+    if (!forTask || byPerson) continue;
+    if (run.status === "completed") completed = completed || !demandShared;
+    else if (hasTaskDemand && run.startedAt !== null && run.status !== "rolled_back") {
       completed = false;
     }
   }
@@ -4839,10 +4853,7 @@ export const layer = Layer.effect(
             : (yield* threadManagement.getThreadRecords(threadId, ["messages"], {
                 messageIds: chat.runs.map((run) => run.userMessageId),
               })).messages;
-        const records = workForTask(
-          chat,
-          new Set(messages.filter(isCompactionCommandMessage).map((message) => message.id)),
-        );
+        const records = workForTask(chat, messages);
         if (!(yield* ThreadManagementService.threadStillWorking(threadManagement, records))) {
           return [];
         }
