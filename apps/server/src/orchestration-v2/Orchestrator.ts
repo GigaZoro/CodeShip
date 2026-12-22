@@ -1878,6 +1878,43 @@ function releasedForFailure(
   );
 }
 
+/** A release after this stop speaks for the whole queue, so also for what joined it later. */
+function queueReleasedForStop(
+  runs: ReadonlyArray<OrchestrationV2Run>,
+  stopped: OrchestrationV2Run,
+) {
+  return runs.some((run) => run.status === "queued" && releasedForFailure(run, stopped));
+}
+
+function isBufferedWake(
+  projection: Pick<OrchestrationV2ThreadProjection, "messages">,
+  run: OrchestrationV2Run,
+) {
+  const message = projection.messages.find((candidate) => candidate.id === run.userMessageId);
+  return message !== undefined && isBufferedProviderNotification(message);
+}
+
+/**
+ * Holds what a tool-limit stop had not held yet when a retry of it starts: that start ends the
+ * stop's claim on the queue, and only a person's release may let the rest run.
+ */
+function holdsBehindRetry(
+  projection: Pick<OrchestrationV2ThreadProjection, "runs" | "messages">,
+  stopped: OrchestrationV2Run,
+  retryId?: RunId,
+) {
+  if (queueReleasedForStop(projection.runs, stopped)) return [];
+  return projection.runs
+    .filter(
+      (run) =>
+        run.status === "queued" &&
+        run.queueHeld !== true &&
+        run.id !== retryId &&
+        !isBufferedWake(projection, run),
+    )
+    .map((run) => withQueueHold(run, true));
+}
+
 // Stop can replace a failure hold. A release acknowledges the latest
 // failure even then, but never a later failure of the same retried run.
 function releaseQueue(
@@ -4194,10 +4231,13 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           worktreeMissing || instanceDisabledForProject(originalRun.providerInstanceId);
         // Resume can only target the last executed run, including after a server restart.
         const stoppedAtToolLimit =
-          options?.userStarted !== true && interruptedAtToolLimit(failedRun);
-        const startsRetry = stoppedAtToolLimit && answersStop(originalRun.abortRecovery, failedRun);
+          options?.userStarted !== true && interruptedAtToolLimit(failedRun) ? failedRun : null;
+        const startsRetry =
+          stoppedAtToolLimit !== null && answersStop(originalRun.abortRecovery, stoppedAtToolLimit);
         const toolLimitHold =
-          stoppedAtToolLimit && !startsRetry && !releasedForFailure(originalRun, failedRun);
+          stoppedAtToolLimit !== null &&
+          !startsRetry &&
+          !queueReleasedForStop(projection.runs, stoppedAtToolLimit);
         const queueHeld = hardHold || providerFailed || toolLimitHold;
         // Left unheld behind the work this holds, so the caller's second pass starts it.
         const launcherRetry =
@@ -4206,19 +4246,13 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
                 (run) => run.queueHeld !== true && answersStop(run.abortRecovery, failedRun),
               )
             : undefined;
-        const isBufferedWake = (run: OrchestrationV2Run) => {
-          const message = projection.messages.find(
-            (candidate) => candidate.id === run.userMessageId,
-          );
-          return message !== undefined && isBufferedProviderNotification(message);
-        };
         // A buffered wake is a turn the provider already started; held, it works with no run and
         // its tool calls are refused. So a hold judges each wake by its own provider: it starts the
         // first one that can run, and wakes on a provider turned off for the project end with the
         // sessions that started them.
         const wakes = queueHeld
           ? queuedRunsInDeliveryOrder(projection)
-              .filter((run) => run.queueHeld !== true && isBufferedWake(run))
+              .filter((run) => run.queueHeld !== true && isBufferedWake(projection, run))
               .map(withQueuedModel)
           : [];
         const stoppedWakes = wakes.filter((run) =>
@@ -4298,27 +4332,20 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           options?.onAdmitted?.();
           if (wake === undefined) return wakes.length > 0 || launcherRetry !== undefined;
         } else if (startsRetry) {
-          // Its start ends this stop's claim on the queue, so hold what the stop had not held yet.
-          const now = yield* DateTime.now;
-          yield* writeSystemEvents(
-            projection.runs
-              .filter(
-                (run) =>
-                  run.status === "queued" &&
-                  run.queueHeld !== true &&
-                  run.id !== originalRun.id &&
-                  !releasedForFailure(run, failedRun) &&
-                  !isBufferedWake(run),
-              )
-              .map((run) => ({
+          const held = holdsBehindRetry(projection, stoppedAtToolLimit, originalRun.id);
+          if (held.length > 0) {
+            const now = yield* DateTime.now;
+            yield* writeSystemEvents(
+              held.map((run) => ({
                 type: "run.updated" as const,
                 threadId,
                 runId: run.id,
                 providerInstanceId: run.providerInstanceId,
                 occurredAt: now,
-                payload: withQueueHold(run, true),
+                payload: run,
               })),
-          );
+            );
+          }
         }
         // Recovery works on the latest turn. Starting a new one would erase its claim to a continuation.
         if (
@@ -12199,8 +12226,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     const queueForToolLimit =
       abortRecovery === undefined &&
       unattendedStart &&
+      latestRun !== null &&
       interruptedAtToolLimit(latestRun) &&
-      !projection.runs.some((run) => run.status === "queued" && releasedForFailure(run, latestRun));
+      !queueReleasedForStop(projection.runs, latestRun);
     const queueForProviderRecovery =
       unattendedStart &&
       latestRun?.status === "failed" &&
@@ -12289,6 +12317,27 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         occurredAt: nowForQueue,
         payload: releaseQueue(held, latestRun, updateDraining, "client"),
       });
+    }
+    // A retry that names the run it continues starts here, without a pass over the queue.
+    if (
+      !shouldQueue &&
+      latestRun !== null &&
+      interruptedAtToolLimit(latestRun) &&
+      answersStop(abortRecovery, latestRun)
+    ) {
+      for (const held of holdsBehindRetry(projection, latestRun)) {
+        yield* emit(
+          events,
+          command,
+        )({
+          type: "run.updated",
+          threadId: command.threadId,
+          runId: held.id,
+          providerInstanceId: held.providerInstanceId,
+          occurredAt: nowForQueue,
+          payload: held,
+        });
+      }
     }
     if (shouldQueue) {
       if (pendingMergeBackTransfers.length > 0) {

@@ -63,7 +63,12 @@ import * as EffectWorker from "./EffectWorker.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
 import * as ProjectStore from "./ProjectStore.ts";
 import { backgroundWorkStoppedNoticeId } from "./RestartBackgroundNote.ts";
-import { abortDisposition, abortNotification, storedGuardRequest } from "./RunAbort.ts";
+import {
+  ABORT_RECOVERY_WINDOW_MS,
+  abortDisposition,
+  abortNotification,
+  storedGuardRequest,
+} from "./RunAbort.ts";
 import * as EffectOutbox from "./EffectOutbox.ts";
 import * as EventSink from "./EventSink.ts";
 import * as Orchestrator from "./Orchestrator.ts";
@@ -1400,6 +1405,39 @@ describe("Orchestrator recovery guards end-to-end", () => {
       }),
   );
 
+  const queueFixture = (cwd: string) =>
+    Effect.gen(function* () {
+      const other = ThreadId.make("thread:other-sender");
+      const fixture = yield* guardFixture(cwd, [other]);
+      const { orchestrator, threadId, send } = fixture;
+      const drain = yield* UpdateDrain.UpdateDrain;
+      const runOf = Effect.fnUntraced(function* (key: string) {
+        const { runs } = yield* orchestrator.getThreadProjection(threadId);
+        const run = runs.find(({ userMessageId }) => userMessageId === `message:${key}`);
+        return run ?? assert.fail(`No run for ${key}`);
+      });
+      return {
+        ...fixture,
+        runOf,
+        setDrain: (holders: number) =>
+          SubscriptionRef.set(drain, { holders, peopleHolders: holders, admitting: 0 }),
+        queueUnrelated: orchestrator.dispatch({
+          ...send("unrelated"),
+          senderThreadId: other,
+          dispatchMode: { type: "queue_after_active" },
+        }),
+        moveBefore: Effect.fnUntraced(function* (moved: string, before: string) {
+          yield* orchestrator.dispatch({
+            type: "queued-run.reorder",
+            commandId: CommandId.make(`command:move-${moved}`),
+            threadId,
+            runId: (yield* runOf(moved)).id,
+            beforeRunId: (yield* runOf(before)).id,
+          });
+        }),
+      };
+    });
+
   it.effect.each<{
     readonly wait: string;
     readonly drainFrom?: "before the stop" | "after the stop";
@@ -1421,23 +1459,18 @@ describe("Orchestrator recovery guards end-to-end", () => {
     Effect.gen(function* () {
       const harness = yield* guardHarness("guard-tool-limit-retry");
       yield* Effect.gen(function* () {
-        const other = ThreadId.make("thread:other-sender");
-        const { orchestrator, threadId, first, send, abort } = yield* guardFixture(harness.cwd, [
-          other,
-        ]);
-        const drain = yield* UpdateDrain.UpdateDrain;
-        const setDrain = (holders: number) =>
-          SubscriptionRef.set(drain, { holders, peopleHolders: holders, admitting: 0 });
-        const runOf = Effect.fnUntraced(function* (key: string) {
-          const { runs } = yield* orchestrator.getThreadProjection(threadId);
-          const run = runs.find(({ userMessageId }) => userMessageId === `message:${key}`);
-          return run ?? assert.fail(`No run for ${key}`);
-        });
-        yield* orchestrator.dispatch({
-          ...send("unrelated"),
-          senderThreadId: other,
-          dispatchMode: { type: "queue_after_active" },
-        });
+        const {
+          orchestrator,
+          threadId,
+          first,
+          send,
+          abort,
+          runOf,
+          setDrain,
+          queueUnrelated,
+          moveBefore,
+        } = yield* queueFixture(harness.cwd);
+        yield* queueUnrelated;
 
         if (c.drainFrom === "before the stop") yield* setDrain(1);
         yield* abort(first, { interruptedAtToolLimit: true });
@@ -1451,14 +1484,7 @@ describe("Orchestrator recovery guards end-to-end", () => {
         assert.equal(waiting.status, "queued");
         assert.equal(waiting.abortRecovery?.runId, first.id);
 
-        if (c.movedFirst)
-          yield* orchestrator.dispatch({
-            type: "queued-run.reorder",
-            commandId: CommandId.make("command:move-retry"),
-            threadId,
-            runId: waiting.id,
-            beforeRunId: (yield* runOf("unrelated")).id,
-          });
+        if (c.movedFirst) yield* moveBefore("retry", "unrelated");
 
         yield* setDrain(0);
         yield* c.repoCap
@@ -1473,6 +1499,88 @@ describe("Orchestrator recovery guards end-to-end", () => {
         const unrelated = yield* runOf("unrelated");
         assert.equal(unrelated.status, "queued");
         assert.isTrue(unrelated.queueHeld);
+      }).pipe(Effect.provide(harness.layer.pipe(Layer.provideMerge(UpdateDrain.layer))));
+    }),
+  );
+
+  it.effect("holds the queue when a retry naming the run it continues starts at once", () =>
+    Effect.gen(function* () {
+      const harness = yield* guardHarness("guard-tool-limit-direct-retry");
+      yield* Effect.gen(function* () {
+        const { orchestrator, first, send, abort, runOf, setDrain, queueUnrelated } =
+          yield* queueFixture(harness.cwd);
+        yield* queueUnrelated;
+        // A drain stops the queue pass that would have held the rest at the stop.
+        yield* setDrain(1);
+        yield* abort(first, { interruptedAtToolLimit: true });
+        assert.isNotTrue((yield* runOf("unrelated")).queueHeld);
+        yield* setDrain(0);
+        yield* orchestrator.dispatch({ ...send("retry"), manualContinuationOfRunId: first.id });
+        assert.equal((yield* runOf("retry")).status, "starting");
+        const unrelated = yield* runOf("unrelated");
+        assert.equal(unrelated.status, "queued");
+        assert.isTrue(unrelated.queueHeld);
+      }).pipe(Effect.provide(harness.layer.pipe(Layer.provideMerge(UpdateDrain.layer))));
+    }),
+  );
+
+  it.effect.each([
+    { starts: "retry", waits: "follow-up" },
+    { starts: "follow-up", waits: "retry" },
+  ] as const)(
+    "keeps a queue released during an update drain moving when the $starts starts first",
+    ({ starts, waits }) =>
+      Effect.gen(function* () {
+        const harness = yield* guardHarness("guard-tool-limit-released");
+        yield* Effect.gen(function* () {
+          const { orchestrator, threadId, first, send, abort, runOf, setDrain, moveBefore } =
+            yield* queueFixture(harness.cwd);
+          yield* setDrain(1);
+          yield* abort(first, { interruptedAtToolLimit: true });
+          yield* orchestrator.dispatch(send("retry"));
+          yield* orchestrator.dispatch({
+            type: "queue.resume",
+            commandId: CommandId.make("command:release"),
+            threadId,
+          });
+          yield* orchestrator.dispatch({
+            ...send("follow-up"),
+            senderThreadId: undefined,
+            dispatchMode: { type: "queue_after_active" },
+            createdBy: "user",
+            creationSource: "web",
+          });
+          if (starts === "follow-up") yield* moveBefore("follow-up", "retry");
+
+          yield* setDrain(0);
+          yield* orchestrator.resumeQueuedRuns;
+          assert.equal((yield* runOf(starts)).status, "starting");
+          const waiting = yield* runOf(waits);
+          assert.equal(waiting.status, "queued");
+          assert.isNotTrue(waiting.queueHeld);
+        }).pipe(Effect.provide(harness.layer.pipe(Layer.provideMerge(UpdateDrain.layer))));
+      }),
+  );
+
+  it.effect("starts the retry that is first in the queue when a later one was moved ahead", () =>
+    Effect.gen(function* () {
+      const harness = yield* guardHarness("guard-tool-limit-two-retries");
+      yield* Effect.gen(function* () {
+        const { orchestrator, first, send, abort, runOf, setDrain, queueUnrelated, moveBefore } =
+          yield* queueFixture(harness.cwd);
+        yield* queueUnrelated;
+        yield* setDrain(1);
+        yield* abort(first, { interruptedAtToolLimit: true });
+        yield* orchestrator.dispatch(send("retry"));
+        yield* TestClock.adjust(ABORT_RECOVERY_WINDOW_MS);
+        yield* orchestrator.dispatch(send("second-retry"));
+        yield* moveBefore("second-retry", "retry");
+
+        yield* setDrain(0);
+        yield* orchestrator.resumeQueuedRuns;
+        assert.equal((yield* runOf("second-retry")).status, "starting");
+        assert.isTrue((yield* runOf("retry")).queueHeld);
+        assert.isTrue((yield* runOf("unrelated")).queueHeld);
       }).pipe(Effect.provide(harness.layer.pipe(Layer.provideMerge(UpdateDrain.layer))));
     }),
   );
