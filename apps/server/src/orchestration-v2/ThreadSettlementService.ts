@@ -644,7 +644,7 @@ export const make = Effect.gen(function* () {
     const branches = new Set(work.branches);
     if (thread.worktreePath !== null && thread.branch !== null) branches.delete(thread.branch);
     const ownProject = projects.find((project) => project.id === thread.projectId);
-    return yield* check.findUnlanded({
+    const unlanded = yield* check.findUnlanded({
       branches,
       namedFolders: [
         ...(thread.worktreePath === null ? [] : [thread.worktreePath]),
@@ -654,6 +654,8 @@ export const make = Effect.gen(function* () {
       ],
       searchedFolders: projects.map((project) => project.workspaceRoot),
     });
+    if (unlanded !== null) return unlanded;
+    return writes.capped ? ("capped" as const) : null;
   });
   const holdUnmergedWork = (
     threadId: ThreadId,
@@ -1159,7 +1161,9 @@ export const make = Effect.gen(function* () {
             "park-held-unlanded-branch",
             unlanded === "deferred"
               ? "a repository it committed in could not be read"
-              : `${unlanded.branch} in ${unlanded.folder}`,
+              : unlanded === "capped"
+                ? "git write history was truncated or malformed"
+                : `${unlanded.branch} in ${unlanded.folder}`,
           );
         }
         const stillIdle = readParkable(threadId, queuedPath).pipe(
@@ -1466,7 +1470,10 @@ export const make = Effect.gen(function* () {
               outcome: "held",
               reason: "unlanded-branch",
               blockers: [],
-              detail: `${unlanded.branch} in ${unlanded.folder}`,
+              detail:
+                unlanded === "capped"
+                  ? "git write history was truncated or malformed"
+                  : `${unlanded.branch} in ${unlanded.folder}`,
             });
             return null;
           }

@@ -32,6 +32,7 @@ import type {
   SettingSource,
   ToolCall,
 } from "@cursor/sdk";
+import { extractCommandCwd } from "@t3tools/shared/commandLine";
 import { formatReadToolLabel, formatSearchToolLabel } from "@t3tools/shared/toolActivity";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as DateTime from "effect/DateTime";
@@ -794,12 +795,12 @@ export function nestedToolCallFromEnvelope(
           : typeof permissionDenied?.command === "string"
             ? permissionDenied.command
             : "<unknown command>";
-      const workingDirectory =
-        typeof args.workingDirectory === "string" && args.workingDirectory.trim().length > 0
-          ? args.workingDirectory.trim()
-          : typeof args.cwd === "string" && args.cwd.trim().length > 0
-            ? args.cwd.trim()
-            : undefined;
+      const workingDirectory = extractCommandCwd(args, [
+        "workingDirectory",
+        "cwd",
+        "workdir",
+        "working_directory",
+      ]);
       return {
         callId: nestedCallId,
         toolCall: {
@@ -1614,14 +1615,12 @@ export const makeCursorAdapterV2 = Effect.fn("makeCursorAdapterV2")(function* (
           let turnItem: OrchestrationV2TurnItem;
           switch (toolCall.type) {
             case "shell": {
-              const shellArgs = unknownRecord(toolCall.args);
-              const shellCwd =
-                typeof shellArgs?.workingDirectory === "string" &&
-                shellArgs.workingDirectory.trim().length > 0
-                  ? shellArgs.workingDirectory.trim()
-                  : typeof shellArgs?.cwd === "string" && shellArgs.cwd.trim().length > 0
-                    ? shellArgs.cwd.trim()
-                    : undefined;
+              const shellCwd = extractCommandCwd(unknownRecord(toolCall.args), [
+                "workingDirectory",
+                "cwd",
+                "workdir",
+                "working_directory",
+              ]);
               turnItem = {
                 ...base,
                 type: "command_execution",

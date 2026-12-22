@@ -1931,7 +1931,7 @@ it.effect(
       expect(dirtyWithReceipt).toMatchObject({ allowed: false, organized: 0 });
       expect(dirtyWithReceipt.text).toContain("1 file(s) are uncommitted");
 
-      // Publishing the feature branch must not count as landing on main.
+      // 5. Unmerged commit and published feature branch must not count as landing on main.
       const seededMain = runRealGit(["rev-parse", "refs/heads/main"], originBare);
       runRealGit(["add", "index.ts"], checkoutRepo);
       runRealGit(["commit", "-m", "unpushed"], checkoutRepo);
@@ -1965,6 +1965,33 @@ it.effect(
         organized: 0,
       });
     }).pipe(Effect.provide(NodeServices.layer)),
+);
+
+it.effect("every provider command_execution emitter records supplied cwd", () =>
+  Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+    const repoRoot = path.resolve(import.meta.dirname, "../../../../..");
+    const providerFiles = [
+      "apps/server/src/orchestration-v2/Adapters/ClaudeAdapterV2.ts",
+      "apps/server/src/orchestration-v2/Adapters/CodexAdapterV2.ts",
+      "packages/provider-acp/src/server/adapter.ts",
+      "packages/provider-cursor/src/server/adapter.ts",
+      "packages/provider-muse/src/server/itemPresentation.ts",
+      "packages/provider-opencode/src/server/toolItems.ts",
+      "packages/provider-opencode/src/server/v2/adapter.ts",
+      "packages/provider-pi/src/server/adapter.ts",
+    ];
+    for (const rel of providerFiles) {
+      const content = yield* fs.readFileString(path.join(repoRoot, rel));
+      const matches = [...content.matchAll(/type:\s*"command_execution",/gu)];
+      expect(matches.length, rel).toBeGreaterThan(0);
+      for (const match of matches) {
+        const window = content.slice(match.index, match.index + 400);
+        expect(window, `${rel}@${match.index}`).toMatch(/\bcwd\b/u);
+      }
+    }
+  }).pipe(Effect.provide(NodeServices.layer)),
 );
 
 it.effect("keeps unexpected handler defects private through the production registration", () =>

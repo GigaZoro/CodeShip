@@ -128,4 +128,54 @@ describe("openCodeToolTurnItem", () => {
       ],
     });
   });
+
+  it("captures trimmed command cwd and omits blank values", () => {
+    const base = {
+      id: TurnItemId.make("bash-item"),
+      threadId: ThreadId.make("thread"),
+      runId: null,
+      nodeId: null,
+      providerThreadId: null,
+      providerTurnId: null,
+      nativeItemRef: null,
+      parentItemId: null,
+      ordinal: 0,
+      status: "completed" as const,
+      title: "bash",
+      startedAt: null,
+      completedAt: null,
+      updatedAt: DateTime.makeUnsafe("2026-11-04T00:00:00Z"),
+    };
+    const withWorkdir = openCodeToolTurnItem(base, {
+      name: "bash",
+      input: { command: "git status", workdir: " /repo/opencode " },
+      output: "",
+      completedMetadata: { exit: 0 },
+    });
+    expect(withWorkdir).toMatchObject({
+      type: "command_execution",
+      input: "git status",
+      cwd: "/repo/opencode",
+      exitCode: 0,
+    });
+    const fallbackCwd = openCodeToolTurnItem(base, {
+      name: "bash",
+      input: { command: "pwd", workdir: "  ", cwd: "/repo/fallback" },
+      output: undefined,
+      completedMetadata: undefined,
+    });
+    expect(fallbackCwd).toMatchObject({
+      type: "command_execution",
+      input: "pwd",
+      cwd: "/repo/fallback",
+    });
+    const blankCwd = openCodeToolTurnItem(base, {
+      name: "bash",
+      input: { command: "pwd", workdir: " \t ", cwd: "" },
+      output: undefined,
+      completedMetadata: undefined,
+    });
+    expect(blankCwd).toMatchObject({ type: "command_execution", input: "pwd" });
+    expect(blankCwd.type === "command_execution" ? blankCwd.cwd : "wrong").toBeUndefined();
+  });
 });

@@ -2391,7 +2391,7 @@ function booleanInt(value: boolean): 0 | 1 {
 // A machine has a few dozen chats; the queue is read a page at a time and only its head starts.
 const MEMORY_ADMISSION_QUEUE_LIMIT = 200;
 export const EDITED_FILES_LIMIT = 500;
-const SCRATCH_ACTIVITY_ITEMS_LIMIT = 500;
+export const SCRATCH_ACTIVITY_ITEMS_LIMIT = 500;
 const SCRATCH_ACTIVITY_INPUT_CHARS_MAX = 65_536;
 
 export interface ProjectionThreadEditedFiles {
@@ -12787,76 +12787,135 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
     // rows or results past GIT_WRITE_COMMANDS_LIMIT set `capped: true` so callers can fail closed.
     const getThreadGitWrites: ProjectionStoreV2Shape["getThreadGitWrites"] = (threadId) =>
       Effect.all({
-        commands: sql<{ readonly input: string; readonly output: string }>`
-          SELECT input, CASE WHEN length(output) <= ${GIT_WRITE_OUTPUT_EDGE_CHARS * 2} THEN output
-            ELSE substr(output, 1, ${GIT_WRITE_OUTPUT_EDGE_CHARS}) || char(10)
-              || substr(output, ${-GIT_WRITE_OUTPUT_EDGE_CHARS}) END AS output
+        commands: sql<{
+          readonly isInvalid: number;
+          readonly input: string;
+          readonly output: string;
+        }>`
+          SELECT
+            is_invalid AS isInvalid,
+            input,
+            CASE
+              WHEN is_invalid = 1 THEN ''
+              WHEN length(output) <= ${GIT_WRITE_OUTPUT_EDGE_CHARS * 2} THEN output
+              ELSE substr(output, 1, ${GIT_WRITE_OUTPUT_EDGE_CHARS}) || char(10)
+                || substr(output, ${-GIT_WRITE_OUTPUT_EDGE_CHARS})
+            END AS output
           FROM (
-            SELECT json_extract(payload_json, '$.input') AS input,
-              COALESCE(json_extract(payload_json, '$.output'), '') AS output
-            FROM orchestration_v2_projection_turn_items
-            WHERE thread_id = ${threadId}
-              AND type = 'command_execution'
-              AND json_valid(payload_json)
-              AND json_type(payload_json, '$.input') = 'text'
-              AND (
-                json_type(payload_json, '$.output') IS NULL
-                OR json_type(payload_json, '$.output') IN ('text', 'null')
+            SELECT
+              ordinal,
+              turn_item_id,
+              is_invalid,
+              CASE WHEN is_invalid = 0 THEN input ELSE '' END AS input,
+              CASE
+                WHEN is_invalid = 0 THEN COALESCE(json_extract(payload_json, '$.output'), '')
+                ELSE ''
+              END AS output
+            FROM (
+              SELECT
+                ordinal,
+                turn_item_id,
+                payload_json,
+                CASE
+                  WHEN json_valid(payload_json) THEN json_extract(payload_json, '$.input')
+                END AS input,
+                CASE
+                  WHEN NOT json_valid(payload_json)
+                    OR COALESCE(json_type(payload_json, '$.input'), '') != 'text'
+                    OR length(
+                      trim(
+                        json_extract(payload_json, '$.input'),
+                        ' ' || char(9) || char(10) || char(13)
+                      )
+                    ) = 0
+                    OR (
+                      json_type(payload_json, '$.output') IS NOT NULL
+                      AND json_type(payload_json, '$.output') NOT IN ('text', 'null')
+                    )
+                  THEN 1
+                  ELSE 0
+                END AS is_invalid
+              FROM orchestration_v2_projection_turn_items
+              WHERE thread_id = ${threadId}
+                AND type = 'command_execution'
+            )
+            WHERE is_invalid = 1
+              OR (
+                input LIKE '%git%'
+                AND (
+                  input LIKE '%commit%'
+                  OR input LIKE '%push%'
+                  OR input LIKE '%cherry-pick%'
+                  OR input LIKE '%revert%'
+                )
               )
-              AND json_extract(payload_json, '$.input') LIKE '%git%'
-              AND (
-                json_extract(payload_json, '$.input') LIKE '%commit%'
-                OR json_extract(payload_json, '$.input') LIKE '%push%'
-                OR json_extract(payload_json, '$.input') LIKE '%cherry-pick%'
-                OR json_extract(payload_json, '$.input') LIKE '%revert%'
-              )
-            ORDER BY ordinal DESC, turn_item_id DESC
-            LIMIT ${GIT_WRITE_COMMANDS_LIMIT + 1}
+            ORDER BY is_invalid DESC, ordinal DESC, turn_item_id DESC
+            LIMIT ${GIT_WRITE_COMMANDS_LIMIT + 2}
           )
         `,
-        commandTaskFolders: sql<{ readonly cwd: string }>`
-          SELECT DISTINCT json_extract(payload_json, '$.command.cwd') AS cwd
-          FROM orchestration_v2_projection_subagents
-          WHERE thread_id = ${threadId}
-            AND origin = 'app_owned'
-            AND json_valid(payload_json)
-            AND json_type(payload_json, '$.command.cwd') = 'text'
-        `,
-        invalidCommandRows: sql<{ readonly count: number }>`
-          SELECT COUNT(*) AS count
-          FROM orchestration_v2_projection_turn_items
-          WHERE thread_id = ${threadId}
-            AND type = 'command_execution'
-            AND (
-              NOT json_valid(payload_json)
-              OR COALESCE(json_type(payload_json, '$.input'), '') != 'text'
-              OR (
-                json_type(payload_json, '$.output') IS NOT NULL
-                AND json_type(payload_json, '$.output') NOT IN ('text', 'null')
-              )
-            )
-        `,
-        invalidTaskRows: sql<{ readonly count: number }>`
-          SELECT COUNT(*) AS count
-          FROM orchestration_v2_projection_subagents
-          WHERE thread_id = ${threadId}
-            AND origin = 'app_owned'
-            AND (
-              NOT json_valid(payload_json)
-              OR (
-                json_type(payload_json, '$.command.cwd') IS NOT NULL
-                AND json_type(payload_json, '$.command.cwd') NOT IN ('text', 'null')
-              )
-            )
+        commandTasks: sql<{ readonly isInvalid: number; readonly cwd: string | null }>`
+          SELECT DISTINCT is_invalid AS isInvalid, cwd
+          FROM (
+            SELECT
+              CASE
+                WHEN NOT json_valid(payload_json)
+                  OR (
+                    json_type(payload_json, '$.command.cwd') IS NOT NULL
+                    AND json_type(payload_json, '$.command.cwd') NOT IN ('text', 'null')
+                  )
+                  OR (
+                    json_type(payload_json, '$.command.cwd') = 'text'
+                    AND length(
+                      trim(
+                        json_extract(payload_json, '$.command.cwd'),
+                        ' ' || char(9) || char(10) || char(13)
+                      )
+                    ) = 0
+                  )
+                THEN 1
+                ELSE 0
+              END AS is_invalid,
+              CASE
+                WHEN json_valid(payload_json)
+                  AND json_type(payload_json, '$.command.cwd') = 'text'
+                  AND length(
+                    trim(
+                      json_extract(payload_json, '$.command.cwd'),
+                      ' ' || char(9) || char(10) || char(13)
+                    )
+                  ) > 0
+                THEN json_extract(payload_json, '$.command.cwd')
+                ELSE NULL
+              END AS cwd
+            FROM orchestration_v2_projection_subagents
+            WHERE thread_id = ${threadId}
+              AND origin = 'app_owned'
+          )
+          WHERE is_invalid = 1 OR cwd IS NOT NULL
         `,
       }).pipe(
-        Effect.map(({ commands, commandTaskFolders, invalidCommandRows, invalidTaskRows }) => {
-          const exceeded = commands.length > GIT_WRITE_COMMANDS_LIMIT;
-          const hasInvalid =
-            (invalidCommandRows[0]?.count ?? 0) > 0 || (invalidTaskRows[0]?.count ?? 0) > 0;
+        Effect.map(({ commands, commandTasks }) => {
+          let hasInvalid = false;
+          const validCommands: Array<{ readonly input: string; readonly output: string }> = [];
+          for (const row of commands) {
+            if (row.isInvalid === 1) {
+              hasInvalid = true;
+            } else {
+              validCommands.push({ input: row.input, output: row.output });
+            }
+          }
+          const commandTaskFolders: Array<string> = [];
+          for (const row of commandTasks) {
+            if (row.isInvalid === 1) {
+              hasInvalid = true;
+            } else if (row.cwd !== null) {
+              commandTaskFolders.push(row.cwd);
+            }
+          }
+          const exceeded = validCommands.length > GIT_WRITE_COMMANDS_LIMIT;
           return {
-            commands: exceeded ? commands.slice(0, GIT_WRITE_COMMANDS_LIMIT) : commands,
-            commandTaskFolders: commandTaskFolders.map((row) => row.cwd),
+            commands: exceeded ? validCommands.slice(0, GIT_WRITE_COMMANDS_LIMIT) : validCommands,
+            commandTaskFolders,
             capped: exceeded || hasInvalid,
           };
         }),
@@ -12896,7 +12955,12 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
             AND (
               NOT json_valid(payload_json)
               OR COALESCE(json_type(payload_json, '$.fileName'), '') != 'text'
-              OR length(trim(json_extract(payload_json, '$.fileName'))) = 0
+              OR length(
+                trim(
+                  json_extract(payload_json, '$.fileName'),
+                  ' ' || char(9) || char(10) || char(13)
+                )
+              ) = 0
               OR (
                 json_type(payload_json, '$.changes') IS NOT NULL
                 AND json_type(payload_json, '$.changes') NOT IN ('array', 'null')
@@ -12910,14 +12974,24 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
                     change.type = 'object'
                     AND (
                       COALESCE(json_type(change.value, '$.path'), '') != 'text'
-                      OR length(trim(json_extract(change.value, '$.path'))) = 0
+                      OR length(
+                        trim(
+                          json_extract(change.value, '$.path'),
+                          ' ' || char(9) || char(10) || char(13)
+                        )
+                      ) = 0
                       OR (
                         json_type(change.value, '$.oldPath') IS NOT NULL
                         AND json_type(change.value, '$.oldPath') NOT IN ('text', 'null')
                       )
                     )
                   )
-                  OR (change.type = 'text' AND length(trim(change.value)) = 0)
+                  OR (
+                    change.type = 'text'
+                    AND length(
+                      trim(change.value, ' ' || char(9) || char(10) || char(13))
+                    ) = 0
+                  )
                   OR (change.type NOT IN ('object', 'text'))
                 )
               )
@@ -13000,7 +13074,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
           FROM orchestration_v2_projection_turn_items
           WHERE thread_id = ${threadId}
             AND type IN ('command_execution', 'dynamic_tool')
-          LIMIT ${SCRATCH_ACTIVITY_ITEMS_LIMIT}
+          LIMIT ${SCRATCH_ACTIVITY_ITEMS_LIMIT + 1}
         `,
         commandTasks: sql<{
           readonly valid: number;
@@ -13047,13 +13121,19 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
           WHERE thread_id = ${threadId}
             AND origin = 'app_owned'
             AND (NOT json_valid(payload_json) OR json_type(payload_json, '$.command') = 'object')
-          LIMIT ${SCRATCH_ACTIVITY_ITEMS_LIMIT}
+          LIMIT ${SCRATCH_ACTIVITY_ITEMS_LIMIT + 1}
         `,
       }).pipe(
         Effect.map(({ turnItems, commandTasks }): ProjectionScratchActivity => {
-          let capped =
-            turnItems.length >= SCRATCH_ACTIVITY_ITEMS_LIMIT ||
-            commandTasks.length >= SCRATCH_ACTIVITY_ITEMS_LIMIT;
+          const turnItemsExceeded = turnItems.length > SCRATCH_ACTIVITY_ITEMS_LIMIT;
+          const commandTasksExceeded = commandTasks.length > SCRATCH_ACTIVITY_ITEMS_LIMIT;
+          let capped = turnItemsExceeded || commandTasksExceeded;
+          const boundedTurnItems = turnItemsExceeded
+            ? turnItems.slice(0, SCRATCH_ACTIVITY_ITEMS_LIMIT)
+            : turnItems;
+          const boundedCommandTasks = commandTasksExceeded
+            ? commandTasks.slice(0, SCRATCH_ACTIVITY_ITEMS_LIMIT)
+            : commandTasks;
           const commandExecutions: Array<{
             readonly command: string;
             readonly cwd: string | null;
@@ -13063,7 +13143,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
             readonly toolName: string | null;
             readonly inputJson: string;
           }> = [];
-          for (const item of turnItems) {
+          for (const item of boundedTurnItems) {
             if (item.valid !== 1) {
               capped = true;
               continue;
@@ -13072,8 +13152,15 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
               const badCwd =
                 item.cwdType !== null &&
                 item.cwdType !== "null" &&
-                (item.cwdType !== "text" || item.commandCwd === null);
-              if (item.inputType !== "text" || item.commandInput === null || badCwd) {
+                (item.cwdType !== "text" ||
+                  item.commandCwd === null ||
+                  item.commandCwd.trim().length === 0);
+              if (
+                item.inputType !== "text" ||
+                item.commandInput === null ||
+                item.commandInput.trim().length === 0 ||
+                badCwd
+              ) {
                 capped = true;
               } else {
                 commandExecutions.push({ command: item.commandInput, cwd: item.commandCwd });
@@ -13090,12 +13177,15 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
               }
             }
           }
-          for (const task of commandTasks) {
+          for (const task of boundedCommandTasks) {
             const badTaskCwd =
               task.cwdType !== null &&
               task.cwdType !== "null" &&
-              (task.cwdType !== "text" || task.cwd === null);
-            const badTaskCommand = task.commandType !== "text" || task.command === null;
+              (task.cwdType !== "text" || task.cwd === null || task.cwd.trim().length === 0);
+            const badTaskCommand =
+              task.commandType !== "text" ||
+              task.command === null ||
+              task.command.trim().length === 0;
             if (task.valid !== 1 || task.oversized === 1 || badTaskCwd || badTaskCommand) {
               capped = true;
               continue;

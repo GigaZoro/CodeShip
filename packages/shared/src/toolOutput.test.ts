@@ -266,6 +266,14 @@ describe("commandIndicatesFailure", () => {
     ["cd followed by rg", { input: 'cd /repo && rg -n "needle" src/', exitCode: 1, output: "" }],
     ["shell-wrapped rg", { input: `/bin/bash -lc 'rg -n "needle" src/'`, exitCode: 1, output: "" }],
     [
+      "Nix-path shell-wrapped rg",
+      {
+        input: `/run/current-system/sw/bin/zsh -lc 'rg -n "needle" src/'`,
+        exitCode: 1,
+        output: "",
+      },
+    ],
+    [
       "wire-projected rg with no outputIndicatesFailure",
       { input: 'rg -n "needle" src/', exitCode: 1 },
     ],

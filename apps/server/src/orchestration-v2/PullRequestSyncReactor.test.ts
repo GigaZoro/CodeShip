@@ -2175,6 +2175,57 @@ describe("PullRequestSyncReactor", () => {
           ),
           commandRan(
             agent,
+            "bash -lc 'git push origin HEAD:'$BRANCH",
+            undefined,
+            "unquoted-var-push",
+          ),
+          commandRan(
+            agent,
+            '$HOME/bin/bash -lc "git push origin main"',
+            undefined,
+            "var-shell-path-push",
+          ),
+          commandRan(
+            agent,
+            "bash -lc \"cat > body.md\" <<'EOF' && git push origin main\nhi\nEOF",
+            undefined,
+            "attached-heredoc-same-line-push",
+          ),
+          commandRan(
+            agent,
+            "bash -lc \"cat > body.md\" <<'EOF'\nhi\nEOF\ngit push origin main",
+            undefined,
+            "attached-heredoc-next-line-push",
+          ),
+          commandRan(
+            agent,
+            '/usr/bin/env bash -lc "git push origin main"',
+            undefined,
+            "usr-bin-env-push",
+          ),
+          commandRan(agent, 'exec bash -lc "git push origin main"', undefined, "exec-wrapper-push"),
+          commandRan(
+            agent,
+            'if bash -lc "git push origin main"; then echo ok; fi',
+            undefined,
+            "if-wrapper-push",
+          ),
+          commandRan(
+            agent,
+            'npm test & bash -lc "git push origin main"',
+            undefined,
+            "background-amp-push",
+          ),
+          commandRan(
+            agent,
+            'sudo --user=root bash -c "git push origin main"',
+            undefined,
+            "sudo-long-user-push",
+          ),
+          commandRan(agent, 'bash -c -e "git push origin main"', undefined, "post-c-flag-push"),
+          commandRan(agent, "timeout -k5 60 git push origin main", undefined, "timeout-k5-push"),
+          commandRan(
+            agent,
             'bash -lc "npm test" \\\ngit push origin main',
             undefined,
             "line-continuation-not-push",
@@ -2185,7 +2236,19 @@ describe("PullRequestSyncReactor", () => {
             undefined,
             "heredoc-wrapper-not-push",
           ),
+          commandRan(
+            agent,
+            'cat <<\\EOF\nbash -lc "git push origin main"\nEOF',
+            undefined,
+            "backslash-heredoc-not-push",
+          ),
           commandRan(agent, "bash -lc 'echo $0' git push", undefined, "positional-arg-not-push"),
+          commandRan(
+            agent,
+            "bash -lc 'echo \"$@\"' _ \\; git push",
+            undefined,
+            "escaped-semicolon-arg-not-push",
+          ),
         ]);
         for (const item of [
           "push",
@@ -2204,6 +2267,17 @@ describe("PullRequestSyncReactor", () => {
           "prefixed-flags-wrapper-push",
           "subshell-wrapper-push",
           "then-wrapper-push",
+          "unquoted-var-push",
+          "var-shell-path-push",
+          "attached-heredoc-same-line-push",
+          "attached-heredoc-next-line-push",
+          "usr-bin-env-push",
+          "exec-wrapper-push",
+          "if-wrapper-push",
+          "background-amp-push",
+          "sudo-long-user-push",
+          "post-c-flag-push",
+          "timeout-k5-push",
         ]) {
           const command = yield* Queue.take(fixture.reopenCommands);
           assert.deepStrictEqual(
@@ -2483,6 +2557,42 @@ describe("PullRequestSyncReactor", () => {
       linked: [130],
     },
     {
+      name: "a shell wrapper with unquoted trailing variable expansion",
+      input: "bash -lc 'gh pr create --fill --title '$TITLE",
+      output: "https://github.com/owner/repository/pull/132\n",
+      linked: [132],
+    },
+    {
+      name: "a shell wrapper with unquoted trailing command substitution",
+      input: 'bash -lc "gh pr create --fill --head "$(git branch --show-current)',
+      output: "https://github.com/owner/repository/pull/133\n",
+      linked: [133],
+    },
+    {
+      name: "a create command on the next line after a wrapper with an attached heredoc",
+      input: "bash -lc \"cat > body.md\" <<'EOF'\nhi\nEOF\ngh pr create -F body.md",
+      output: "https://github.com/owner/repository/pull/134\n",
+      linked: [134],
+    },
+    {
+      name: "a create command on the same line after a wrapper with an attached heredoc",
+      input: "bash -lc \"cat > body.md\" <<'EOF' && gh pr create -F body.md\nhi\nEOF",
+      output: "https://github.com/owner/repository/pull/135\n",
+      linked: [135],
+    },
+    {
+      name: "a create command inside a backslash-escaped heredoc body",
+      input: 'cat <<\\EOF\nbash -lc "gh pr create --fill"\nEOF',
+      output: "https://github.com/owner/repository/pull/136\n",
+      linked: [],
+    },
+    {
+      name: "a create command after an escaped semicolon in wrapper positional args",
+      input: "bash -lc 'echo \"$@\"' _ \\; gh pr create --fill",
+      output: "https://github.com/owner/repository/pull/137\n",
+      linked: [],
+    },
+    {
       name: "an existing pull request quoted in another command",
       input:
         "printf '%s\\n' 'https://github.com/owner/repository/pull/120'; gh pr create --fill > /dev/null",
@@ -2506,6 +2616,43 @@ describe("PullRequestSyncReactor", () => {
       }).pipe(Effect.provide(fixture.layer));
     }),
   );
+
+  it("matches wrapped PR creation commands identically to their unwrapped forms across wrapper shapes", () => {
+    const output = "https://github.com/owner/repository/pull/140\n";
+    const unwrappedCases = [
+      "gh pr create --fill",
+      "timeout -k5 60 gh pr create --fill",
+      "/usr/bin/env FOO=1 gh pr create --fill",
+      "sudo --user=root gh pr create --fill",
+      "glab mr create --fill --yes",
+    ];
+    const wrappers = [
+      (cmd: string) => `bash -lc "${cmd}"`,
+      (cmd: string) => `/run/current-system/sw/bin/zsh -lc '${cmd}'`,
+      (cmd: string) => `/usr/bin/env bash -lc "${cmd}"`,
+      (cmd: string) => `exec bash -lc "${cmd}"`,
+      (cmd: string) => `if bash -lc "${cmd}"; then true; fi`,
+      (cmd: string) => `timeout -k5 60 bash -c -e "${cmd}"`,
+      (cmd: string) => `sudo --user=root bash -c "${cmd}"`,
+      (cmd: string) => `$HOME/bin/bash -lc "${cmd}"`,
+      (cmd: string) => `npm test & bash -lc "${cmd}"`,
+      (cmd: string) => `(bash -lc "${cmd}")`,
+      (cmd: string) => `echo "$(echo "hi")"; ${cmd}`,
+      (cmd: string) => `bash -lc "cat > body.md" <<'EOF'\nhi\nEOF\n${cmd}`,
+      (cmd: string) => `bash -lc "cat > body.md" <<'EOF' && ${cmd}\nhi\nEOF`,
+    ];
+    for (const command of unwrappedCases) {
+      const expected = PullRequestSyncReactor.changeRequestsCreatedBy(command, output);
+      for (const wrap of wrappers) {
+        const wrapped = wrap(command);
+        assert.deepStrictEqual(
+          PullRequestSyncReactor.changeRequestsCreatedBy(wrapped, output),
+          expected,
+          wrapped,
+        );
+      }
+    }
+  });
 
   it.effect("links a created pull request once its command settles, with one command id", () =>
     Effect.gen(function* () {

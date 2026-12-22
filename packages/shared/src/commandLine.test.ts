@@ -1,10 +1,13 @@
 import { describe, expect, it } from "vite-plus/test";
 
 import {
+  extractCommandCwd,
   joinCommandLine,
+  normalizeCommandCwd,
   parseShellWrapperScript,
   splitCommandLine,
   splitQuotedCommandLine,
+  stripLeadingShellCommandPrefixes,
   unwrapShellWrapperScript,
 } from "./commandLine.ts";
 
@@ -126,11 +129,18 @@ describe("commandLine", () => {
       'timeout -sTERM -k5 60 zsh -lc "git push"',
       'sudo -n bash -c "git push"',
       'sudo -uroot -gwheel bash -c "git push"',
+      'sudo --user=root --group wheel bash -c "git push"',
       'env -i PATH=/usr/bin zsh -c "git push"',
-      'env -uFOO PATH=/usr/bin zsh -c "git push"',
+      '/usr/bin/env -uFOO PATH=/usr/bin zsh -lc "git push"',
+      'exec bash -lc "git push"',
+      'if bash -lc "git push"',
+      'command -p bash -c "git push"',
       'nice -n 5 bash -c "git push"',
       'nice -n5 bash -c "git push"',
       `A='x y' bash -c "git push"`,
+      'bash -c -e "git push"',
+      'bash -c -o pipefail "git push"',
+      'bash -c -- "git push"',
     ]) {
       expect(
         parseShellWrapperScript(prefixed, { allowLeadingCommandPrefixes: true }),
@@ -140,7 +150,76 @@ describe("commandLine", () => {
         trailing: "",
       });
     }
+    expect(
+      parseShellWrapperScript('command -v bash -c "git push"', {
+        allowLeadingCommandPrefixes: true,
+      }),
+    ).toBeUndefined();
+    expect(
+      stripLeadingShellCommandPrefixes("timeout -k5 60 /usr/bin/env FOO=1 git -C . push"),
+    ).toBe("git -C . push");
+    expect(stripLeadingShellCommandPrefixes("command -v git push")).toBe("command -v git push");
+
+    // Strict mode keeps rejecting unquoted expansions for security guards.
+    for (const strictRejected of [
+      "bash -lc 'git push origin HEAD:'$BRANCH",
+      "bash -lc 'gh pr create --fill --title '$TITLE",
+      'bash -lc "gh pr create --fill --head "$(git branch --show-current)',
+      '$HOME/bin/bash -lc "git push"',
+    ]) {
+      expect(parseShellWrapperScript(strictRejected), strictRejected).toBeUndefined();
+      expect(
+        parseShellWrapperScript(strictRejected, { allowOuterCommandSubstitution: true }),
+        strictRejected,
+      ).toBeUndefined();
+    }
+    // Detection mode preserves unquoted expansions and $VAR shell paths as best-effort text.
+    expect(
+      parseShellWrapperScript("bash -lc 'git push origin HEAD:'$BRANCH", {
+        allowUnquotedExpansions: true,
+      }),
+    ).toEqual({ script: "git push origin HEAD:$BRANCH", trailing: "" });
+    expect(
+      parseShellWrapperScript("bash -lc 'gh pr create --fill --title '$TITLE", {
+        allowUnquotedExpansions: true,
+      }),
+    ).toEqual({ script: "gh pr create --fill --title $TITLE", trailing: "" });
+    expect(
+      parseShellWrapperScript(
+        'bash -lc "gh pr create --fill --head "$(git branch --show-current)',
+        { allowUnquotedExpansions: true },
+      ),
+    ).toEqual({
+      script: "gh pr create --fill --head $(git branch --show-current)",
+      trailing: "",
+    });
+    expect(
+      parseShellWrapperScript('$HOME/bin/bash -lc "git push"', {
+        allowUnquotedExpansions: true,
+      }),
+    ).toEqual({ script: "git push", trailing: "" });
+    expect(parseShellWrapperScript("bash -lc \"cat > body.md\" <<'EOF'\nhi\nEOF\n")).toEqual({
+      script: "cat > body.md",
+      trailing: "<<'EOF'\nhi\nEOF\n",
+    });
     expect(parseShellWrapperScript('/bin/zsh -lc "unterminated')).toBeUndefined();
     expect(parseShellWrapperScript("/bin/zsh -lc ; echo hi")).toBeUndefined();
+    expect(parseShellWrapperScript("bash -c -e")).toBeUndefined();
+    expect(parseShellWrapperScript("bash -lc # comment")).toBeUndefined();
+  });
+
+  it("normalizes and extracts non-blank command working directories across aliases", () => {
+    expect(normalizeCommandCwd("  /repo/app \t ")).toBe("/repo/app");
+    expect(normalizeCommandCwd("   \t\n  ")).toBeUndefined();
+    expect(normalizeCommandCwd(42)).toBeUndefined();
+    expect(extractCommandCwd({ cwd: "  ", workdir: " /repo/work " })).toBe("/repo/work");
+    expect(
+      extractCommandCwd({ workingDirectory: "  ", cwd: "/repo/fallback" }, [
+        "workingDirectory",
+        "cwd",
+      ]),
+    ).toBe("/repo/fallback");
+    expect(extractCommandCwd({ cwd: "\t\n", workdir: "" })).toBeUndefined();
+    expect(extractCommandCwd(undefined)).toBeUndefined();
   });
 });

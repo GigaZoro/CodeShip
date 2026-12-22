@@ -2512,6 +2512,25 @@ describe("CursorAdapterV2", () => {
                       },
                     },
                   });
+                  yield* input.onDelta!({
+                    type: "tool-call-completed",
+                    modelCallId: "model-call",
+                    callId: "shell-blank-cwd",
+                    toolCall: {
+                      type: "shell",
+                      args: { command: "pwd", workingDirectory: "   \t " },
+                      result: {
+                        status: "success",
+                        value: {
+                          exitCode: 0,
+                          signal: "",
+                          stdout: "",
+                          stderr: "",
+                          executionTime: 0,
+                        },
+                      },
+                    },
+                  });
                   return {
                     agentId: "native-cursor-shell",
                     runId: "native-cursor-run",
@@ -2585,16 +2604,19 @@ describe("CursorAdapterV2", () => {
         Stream.takeUntil((event) => event.type === "turn.terminal"),
         Stream.runCollect,
       );
-      const output = events
-        .flatMap((event) =>
-          event.type === "turn_item.updated" &&
-          event.turnItem.type === "command_execution" &&
-          event.turnItem.status === "completed"
-            ? [event.turnItem.output]
-            : [],
-        )
-        .at(-1);
-      assert.equal(output, chunks.join("").slice(-256 * 1024));
+      const completedShells = events.flatMap((event) =>
+        event.type === "turn_item.updated" &&
+        event.turnItem.type === "command_execution" &&
+        event.turnItem.status === "completed"
+          ? [event.turnItem]
+          : [],
+      );
+      const streamedShell = completedShells.find((item) => item.input === "yes");
+      assert.equal(streamedShell?.output, chunks.join("").slice(-256 * 1024));
+      assert.equal(streamedShell?.cwd, workspace);
+      const blankCwdShell = completedShells.find((item) => item.input === "pwd");
+      assert.isDefined(blankCwdShell);
+      assert.isUndefined(blankCwdShell?.cwd);
     }).pipe(
       Effect.scoped,
       Effect.provide(
@@ -3943,6 +3965,52 @@ describe("CursorAdapterV2", () => {
             error: "File path was not provided.",
           },
         },
+      },
+    );
+  });
+
+  it("preserves non-blank nested shell workingDirectory and omits blank values", () => {
+    assert.deepEqual(
+      nestedToolCallFromEnvelope({
+        toolCallId: "tool:nested-shell",
+        shellToolCall: {
+          args: { command: "git status", workingDirectory: " /repo/nested " },
+          result: { success: { stdout: "ok", stderr: "", exitCode: 0 } },
+        },
+      })?.toolCall,
+      {
+        type: "shell",
+        args: { command: "git status", workingDirectory: "/repo/nested" },
+        result: {
+          status: "success",
+          value: { stdout: "ok", stderr: "", exitCode: 0, signal: "", executionTime: 0 },
+        },
+      },
+    );
+    assert.deepEqual(
+      nestedToolCallFromEnvelope({
+        toolCallId: "tool:nested-shell-fallback",
+        shellToolCall: {
+          args: { command: "git status", workingDirectory: "  ", cwd: "/repo/fallback" },
+        },
+      })?.toolCall,
+      {
+        type: "shell",
+        args: { command: "git status", workingDirectory: "/repo/fallback" },
+        result: undefined,
+      },
+    );
+    assert.deepEqual(
+      nestedToolCallFromEnvelope({
+        toolCallId: "tool:nested-shell-blank",
+        shellToolCall: {
+          args: { command: "git status", workingDirectory: " \t ", cwd: "" },
+        },
+      })?.toolCall,
+      {
+        type: "shell",
+        args: { command: "git status" },
+        result: undefined,
       },
     );
   });

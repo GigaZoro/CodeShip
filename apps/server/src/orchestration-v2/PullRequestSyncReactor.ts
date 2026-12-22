@@ -12,7 +12,10 @@ import type {
   ThreadPullRequestSnapshot,
   ThreadPullRequestStack,
 } from "@t3tools/contracts/threadPullRequest";
-import { parseShellWrapperScript } from "@t3tools/shared/commandLine";
+import {
+  parseShellWrapperScript,
+  stripLeadingShellCommandPrefixes,
+} from "@t3tools/shared/commandLine";
 import { makeDrainableWorker } from "@t3tools/shared/DrainableWorker";
 import * as KeyedLock from "@t3tools/shared/KeyedLock";
 import {
@@ -58,10 +61,7 @@ const CLOSED_FINAL_AFTER_MS = 24 * 60 * 60 * 1_000;
 // A link whose host read failed waits a sweep, then twice as long after each further failure.
 const FAILED_READ_BACKOFF_MS = 60 * 1_000;
 
-// Where a shell starts a command, past `NAME=value` assignments and wrappers like `timeout 60`.
 // A create command anywhere else, as in `echo "gh pr create"`, is text, not a command that runs.
-const COMMAND_START =
-  "(?:^|[;&|({`\\n]|\\b(?:do|then|else)\\s)\\s*(?:(?:\\w+=\\S*|env|time|nohup|timeout\\s+\\S+)\\s+)*";
 const CREATE_COMMANDS = sourceControlDefinitions.definitions.flatMap(
   ({ kind, changeRequestCreateCommand: command }) =>
     command === undefined
@@ -71,88 +71,199 @@ const CREATE_COMMANDS = sourceControlDefinitions.definitions.flatMap(
           {
             kind,
             command,
-            run: new RegExp(`${COMMAND_START}${command.source}(?=$|[\\s;&|)])`, "gu"),
+            run: new RegExp(`^${command.source}(?=$|[\\s;&|)])`, "u"),
           },
         ],
 );
-const createCommandCount = (code: string) =>
-  CREATE_COMMANDS.reduce((count, { run }) => count + [...code.matchAll(run)].length, 0);
 // A push, directly or through a stack tool, that can start checks on a linked pull request.
-const PUSH_COMMAND = new RegExp(
-  `${COMMAND_START}(?:git(?:\\s+-[cC]\\s+\\S+)*\\s+push|gh\\s+stack\\s+(?:push|submit)|cafe\\s+stack\\s+submit|jj\\s+git\\s+push)(?=$|[\\s;&|)])`,
-  "u",
-);
+const PUSH_COMMAND =
+  /^(?:git(?:\s+-[cC]\s+\S+)*\s+push|gh\s+stack\s+(?:push|submit)|cafe\s+stack\s+submit|jj\s+git\s+push)(?=$|[\s;&|)])/u;
 
-// Heredoc bodies, quoted strings and comments are text a command carries, not commands it runs.
-const HEREDOC_BODY =
-  /<<-?[ \t]*(['"]?)(\w+)\1[^\n]*\n(?:(?:[\s\S]*?\n)?[ \t]*\2[ \t]*(?=\n|$)|[\s\S]*$)/gu;
-const QUOTED_OR_COMMENT = /'[^']*'|"(?:\\[\s\S]|[^"\\])*"|(?<=^|[\s;&|(])#[^\n]*/gmu;
-const COMMAND_SEPARATOR = /&&|\|\||[;|\n]/u;
+const QUOTED_STRING = /'[^']*'|"(?:\\[\s\S]|[^"\\])*"/gu;
 // Commands that print other change requests' URLs, so output beside them proves nothing.
 const LISTS_CHANGE_REQUESTS =
   /\b(?:gh\s+(?:pr\s+(?:list|status)|search\s+prs|api)|glab\s+(?:mr\s+list|api))\b/u;
 const URL_LINE = /^[ \t]*(https?:\/\/\S+)[ \t]*$/gmu;
+const MAX_SHELL_UNWRAP_DEPTH = 8;
 
-/** A script split at command separators that sit outside quotes. */
-function shellSegments(script: string): ReadonlyArray<string> {
+function scanBacktickEnd(script: string, start: number): number {
+  for (let index = start + 1; index < script.length; index += 1) {
+    const ch = script[index]!;
+    if (ch === "\\") {
+      index += 1;
+      continue;
+    }
+    if (ch === "`") return index;
+  }
+  return script.length - 1;
+}
+
+function scanBalancedGroupEnd(
+  script: string,
+  start: number,
+  open: "(" | "{",
+  close: ")" | "}",
+  depth = 0,
+): number {
+  if (depth > MAX_SHELL_UNWRAP_DEPTH * 2) return script.length - 1;
+  let nesting = 1;
+  let quote: "'" | '"' | null = null;
+  for (let index = start + 2; index < script.length; index += 1) {
+    const ch = script[index]!;
+    if (quote === "'") {
+      if (ch === "'") quote = null;
+      continue;
+    }
+    if (quote === '"') {
+      if (ch === "\\") {
+        index += 1;
+        continue;
+      }
+      if (ch === '"') {
+        quote = null;
+        continue;
+      }
+      if (ch === "$" && script[index + 1] === "(") {
+        index = scanBalancedGroupEnd(script, index, "(", ")", depth + 1);
+        continue;
+      }
+      if (ch === "$" && script[index + 1] === "{") {
+        index = scanBalancedGroupEnd(script, index, "{", "}", depth + 1);
+        continue;
+      }
+      if (ch === "`") {
+        index = scanBacktickEnd(script, index);
+        continue;
+      }
+      continue;
+    }
+    if (ch === "'" || ch === '"') {
+      quote = ch;
+      continue;
+    }
+    if (ch === "\\") {
+      index += 1;
+      continue;
+    }
+    if (ch === "$" && script[index + 1] === "(") {
+      index = scanBalancedGroupEnd(script, index, "(", ")", depth + 1);
+      continue;
+    }
+    if (ch === "$" && script[index + 1] === "{") {
+      index = scanBalancedGroupEnd(script, index, "{", "}", depth + 1);
+      continue;
+    }
+    if (ch === "`") {
+      index = scanBacktickEnd(script, index);
+      continue;
+    }
+    if (ch === open) {
+      nesting += 1;
+      continue;
+    }
+    if (ch === close) {
+      nesting -= 1;
+      if (nesting === 0) return index;
+    }
+  }
+  return script.length - 1;
+}
+
+function parseHeredocOpener(
+  script: string,
+  index: number,
+): { readonly delimiter: string; readonly stripTabs: boolean; readonly length: number } | null {
+  if (script[index] !== "<" || script[index + 1] !== "<" || script[index + 2] === "<") {
+    return null;
+  }
+  let cursor = index + 2;
+  const stripTabs = script[cursor] === "-";
+  if (stripTabs) cursor += 1;
+  while (cursor < script.length && (script[cursor] === " " || script[cursor] === "\t")) {
+    cursor += 1;
+  }
+  let delimiter = "";
+  let quote: "'" | '"' | null = null;
+  while (cursor < script.length) {
+    const ch = script[cursor]!;
+    if (quote === "'") {
+      if (ch === "\n" || ch === "\r") return null;
+      if (ch === "'") quote = null;
+      else delimiter += ch;
+      cursor += 1;
+      continue;
+    }
+    if (quote === '"') {
+      if (ch === "\n" || ch === "\r") return null;
+      if (ch === "\\") {
+        const next = script[cursor + 1];
+        if (next === undefined || next === "\n" || next === "\r") return null;
+        delimiter += next;
+        cursor += 2;
+        continue;
+      }
+      if (ch === '"') quote = null;
+      else delimiter += ch;
+      cursor += 1;
+      continue;
+    }
+    if (ch === "'" || ch === '"') {
+      quote = ch;
+      cursor += 1;
+      continue;
+    }
+    if (ch === "\\") {
+      const next = script[cursor + 1];
+      if (next === undefined || next === "\n" || next === "\r") return null;
+      delimiter += next;
+      cursor += 2;
+      continue;
+    }
+    if (/[\s;&|<>()#]/u.test(ch)) break;
+    delimiter += ch;
+    cursor += 1;
+  }
+  if (quote !== null || delimiter.length === 0) return null;
+  return { delimiter, stripTabs, length: cursor - index };
+}
+
+/**
+ * Single-pass linear POSIX command splitter: joins backslash-newline line continuations, strips
+ * comments and heredoc bodies (including `<<\EOF`), and splits at unquoted command separators.
+ */
+function splitTopLevelShellCommands(script: string): ReadonlyArray<string> {
   const segments: Array<string> = [];
   let current = "";
-  let quote: string | null = null;
-  for (let index = 0; index < script.length; index++) {
-    const char = script[index] ?? "";
-    if (quote !== null) {
-      current += char;
-      if (char === "\\" && quote === '"') current += script[++index] ?? "";
-      else if (char === quote) quote = null;
-      continue;
-    }
-    if (char === "'" || char === '"') quote = char;
-    if (char === "\\") {
-      current += char + (script[++index] ?? "");
-      continue;
-    }
-    const pair = script.slice(index, index + 2);
-    if (pair === "&&" || pair === "||" || char === ";" || char === "|" || char === "\n") {
-      segments.push(current);
-      current = "";
-      if (pair === "&&" || pair === "||") index++;
-      continue;
-    }
-    current += char;
-  }
-  segments.push(current);
-  return segments;
-}
-
-/** The commands a script runs, without the text it carries. */
-const shellCode = (script: string) =>
-  script.replace(HEREDOC_BODY, "<<").replace(QUOTED_OR_COMMENT, "''");
-
-const HEREDOC_OPENER = /^<<(-?)[ \t]*(?:'([^'\r\n]+)'|"([^"\r\n]+)"|(\w+))/u;
-
-function isShellCommentStart(script: string, index: number): boolean {
-  if (script[index] !== "#") return false;
-  if (index === 0) return true;
-  const previous = script[index - 1] ?? "";
-  return /[\s;&|(\n]/u.test(previous);
-}
-
-/** Joins POSIX backslash-newline line continuations outside single quotes, comments, and heredocs. */
-function joinShellLineContinuations(script: string): string {
-  let result = "";
-  let quote: string | null = null;
+  let quote: "'" | '"' | null = null;
+  let atWordBoundary = true;
   const pendingHeredocs: Array<{ readonly delimiter: string; readonly stripTabs: boolean }> = [];
-  for (let index = 0; index < script.length; index++) {
-    const char = script[index] ?? "";
+
+  const flush = () => {
+    if (current.trim().length > 0) segments.push(current);
+    current = "";
+    atWordBoundary = true;
+  };
+
+  for (let index = 0; index < script.length; index += 1) {
+    const char = script[index]!;
+    if (quote !== "'" && char === "\\") {
+      if (script[index + 1] === "\n") {
+        index += 1;
+        continue;
+      }
+      if (script[index + 1] === "\r" && script[index + 2] === "\n") {
+        index += 2;
+        continue;
+      }
+    }
     if (quote === null && char === "\n" && pendingHeredocs.length > 0) {
-      result += "\n";
+      flush();
       index += 1;
       for (const heredoc of pendingHeredocs) {
         while (index < script.length) {
           const lineEnd = script.indexOf("\n", index);
           const nextIndex = lineEnd === -1 ? script.length : lineEnd + 1;
           const rawLine = script.slice(index, nextIndex);
-          result += rawLine;
           index = nextIndex;
           const trimmed = rawLine.replace(/\r?\n$/u, "");
           const candidate = heredoc.stripTabs ? trimmed.replace(/^\t+/u, "") : trimmed;
@@ -164,183 +275,223 @@ function joinShellLineContinuations(script: string): string {
       continue;
     }
     if (quote === "'") {
-      result += char;
+      current += char;
       if (char === "'") quote = null;
       continue;
     }
-    if (quote === null && isShellCommentStart(script, index)) {
-      const lineEnd = script.indexOf("\n", index);
-      if (lineEnd === -1) {
-        result += script.slice(index);
-        break;
-      }
-      result += script.slice(index, lineEnd);
-      index = lineEnd - 1;
-      continue;
-    }
-    if (char === "\\") {
-      if (script[index + 1] === "\n") {
+    if (quote === '"') {
+      if (char === "\\") {
+        current += char + (script[index + 1] ?? "");
         index += 1;
         continue;
       }
-      if (script[index + 1] === "\r" && script[index + 2] === "\n") {
-        index += 2;
+      if (char === "$" && script[index + 1] === "(") {
+        const end = scanBalancedGroupEnd(script, index, "(", ")");
+        current += script.slice(index, end + 1);
+        index = end;
         continue;
       }
-      result += char + (script[index + 1] ?? "");
-      index += 1;
-      continue;
-    }
-    if (quote === '"') {
-      result += char;
+      if (char === "$" && script[index + 1] === "{") {
+        const end = scanBalancedGroupEnd(script, index, "{", "}");
+        current += script.slice(index, end + 1);
+        index = end;
+        continue;
+      }
+      if (char === "`") {
+        const end = scanBacktickEnd(script, index);
+        current += script.slice(index, end + 1);
+        index = end;
+        continue;
+      }
+      current += char;
       if (char === '"') quote = null;
       continue;
     }
-    if (char === "'" || char === '"') {
-      quote = char;
-      result += char;
-      continue;
-    }
-    if (char === "<" && script[index + 1] === "<" && script[index + 2] !== "<") {
-      const match = HEREDOC_OPENER.exec(script.slice(index));
-      if (match !== null) {
-        const delimiter = match[2] ?? match[3] ?? match[4] ?? "";
-        if (delimiter.length > 0) {
-          pendingHeredocs.push({ delimiter, stripTabs: match[1] === "-" });
-        }
-        result += match[0];
-        index += match[0].length - 1;
-        continue;
-      }
-    }
-    result += char;
-  }
-  return result;
-}
-
-/** Splits a script at unquoted command separators while keeping comments and heredocs attached. */
-function splitShellSegmentsWithSeparators(
-  script: string,
-): ReadonlyArray<{ readonly segment: string; readonly separator: string }> {
-  const parts: Array<{ readonly segment: string; readonly separator: string }> = [];
-  let current = "";
-  let quote: string | null = null;
-  const pendingHeredocs: Array<{ readonly delimiter: string; readonly stripTabs: boolean }> = [];
-  for (let index = 0; index < script.length; index++) {
-    const char = script[index] ?? "";
-    if (quote === null && char === "\n" && pendingHeredocs.length > 0) {
-      current += "\n";
-      index += 1;
-      for (const heredoc of pendingHeredocs) {
-        while (index < script.length) {
-          const lineEnd = script.indexOf("\n", index);
-          const nextIndex = lineEnd === -1 ? script.length : lineEnd + 1;
-          const rawLine = script.slice(index, nextIndex);
-          current += rawLine;
-          index = nextIndex;
-          const trimmed = rawLine.replace(/\r?\n$/u, "");
-          const candidate = heredoc.stripTabs ? trimmed.replace(/^\t+/u, "") : trimmed;
-          if (candidate === heredoc.delimiter) break;
-        }
-      }
-      pendingHeredocs.length = 0;
-      parts.push({ segment: current, separator: "" });
-      current = "";
-      index -= 1;
-      continue;
-    }
-    if (quote !== null) {
-      current += char;
-      if (char === "\\" && quote === '"') current += script[++index] ?? "";
-      else if (char === quote) quote = null;
-      continue;
-    }
-    if (isShellCommentStart(script, index)) {
+    if (char === "#" && atWordBoundary) {
       const lineEnd = script.indexOf("\n", index);
-      if (lineEnd === -1) {
-        current += script.slice(index);
-        break;
-      }
-      current += script.slice(index, lineEnd);
+      if (lineEnd === -1) break;
       index = lineEnd - 1;
       continue;
     }
     if (char === "'" || char === '"') {
       quote = char;
       current += char;
+      atWordBoundary = false;
       continue;
     }
     if (char === "\\") {
-      current += char + (script[++index] ?? "");
+      current += char + (script[index + 1] ?? "");
+      index += 1;
+      atWordBoundary = false;
+      continue;
+    }
+    if (char === "$" && script[index + 1] === "(") {
+      const end = scanBalancedGroupEnd(script, index, "(", ")");
+      current += script.slice(index, end + 1);
+      index = end;
+      atWordBoundary = false;
+      continue;
+    }
+    if (char === "$" && script[index + 1] === "{") {
+      const end = scanBalancedGroupEnd(script, index, "{", "}");
+      current += script.slice(index, end + 1);
+      index = end;
+      atWordBoundary = false;
+      continue;
+    }
+    if (char === "`") {
+      const end = scanBacktickEnd(script, index);
+      current += script.slice(index, end + 1);
+      index = end;
+      atWordBoundary = false;
       continue;
     }
     if (char === "<" && script[index + 1] === "<" && script[index + 2] !== "<") {
-      const match = HEREDOC_OPENER.exec(script.slice(index));
-      if (match !== null) {
-        const delimiter = match[2] ?? match[3] ?? match[4] ?? "";
-        if (delimiter.length > 0) {
-          pendingHeredocs.push({ delimiter, stripTabs: match[1] === "-" });
-        }
-        current += match[0];
-        index += match[0].length - 1;
+      const opener = parseHeredocOpener(script, index);
+      if (opener !== null) {
+        pendingHeredocs.push({ delimiter: opener.delimiter, stripTabs: opener.stripTabs });
+        current += "<<";
+        index += opener.length - 1;
+        atWordBoundary = false;
         continue;
       }
     }
     const pair = script.slice(index, index + 2);
-    if (pair === "&&" || pair === "||") {
-      parts.push({ segment: current, separator: pair });
-      current = "";
+    if (pair === "&&" || pair === "||" || pair === "|&") {
+      flush();
       index += 1;
       continue;
     }
     if (char === ";" || char === "|" || char === "\n") {
-      parts.push({ segment: current, separator: char });
-      current = "";
+      flush();
       continue;
     }
+    if (char === "&") {
+      const prev = script[index - 1] ?? "";
+      const next = script[index + 1] ?? "";
+      const isRedirection = prev === ">" || prev === "<" || next === ">";
+      if (!isRedirection) {
+        flush();
+        continue;
+      }
+    }
     current += char;
+    atWordBoundary = /[\s(]/u.test(char);
   }
-  parts.push({ segment: current, separator: "" });
-  return parts;
-}
-
-const MAX_SHELL_UNWRAP_DEPTH = 8;
-
-function unwrapShellSegment(segment: string, depth: number): string {
-  if (depth >= MAX_SHELL_UNWRAP_DEPTH) return segment;
-  const parsed = parseShellWrapperScript(segment, {
-    allowOuterCommandSubstitution: true,
-    allowLeadingCommandPrefixes: true,
-  });
-  if (parsed === undefined) return segment;
-  const unwrappedInner = unwrappedShellScriptDepth(parsed.script, depth + 1);
-  if (parsed.trailing === "") return unwrappedInner;
-  return /^[;&|\r\n]/u.test(parsed.trailing)
-    ? `${unwrappedInner}\n${unwrappedShellScriptDepth(parsed.trailing, depth + 1)}`
-    : `${unwrappedInner}\n_ ${parsed.trailing}`;
-}
-
-function unwrappedShellScriptDepth(input: string, depth: number): string {
-  if (depth >= MAX_SHELL_UNWRAP_DEPTH) return input;
-  const joined = joinShellLineContinuations(input);
-  return splitShellSegmentsWithSeparators(joined)
-    .map(({ segment, separator }) => {
-      const unwrapped = unwrapShellSegment(segment, depth);
-      if (separator === "") return unwrapped;
-      return unwrapped !== segment ? `${unwrapped}\n${separator}` : `${unwrapped}${separator}`;
-    })
-    .join("");
+  flush();
+  return segments;
 }
 
 /**
- * Unwraps POSIX shell wrappers across every top-level command segment after joining line
- * continuations, without promoting positional `$0`/`$@` words into standalone commands.
+ * Extracts inner scripts of `$(...)` and backtick substitutions outside single quotes, returning
+ * both those scripts and the outer segment with substitution bodies replaced by `''`.
  */
-function unwrappedShellScript(input: string): string {
-  return unwrappedShellScriptDepth(input, 0);
+function splitCommandSubstitutions(segment: string): {
+  readonly outer: string;
+  readonly substitutions: ReadonlyArray<string>;
+} {
+  let outer = "";
+  const substitutions: Array<string> = [];
+  let quote: "'" | '"' | null = null;
+  for (let index = 0; index < segment.length; index += 1) {
+    const ch = segment[index]!;
+    if (quote === "'") {
+      outer += ch;
+      if (ch === "'") quote = null;
+      continue;
+    }
+    if (quote === '"') {
+      if (ch === "\\") {
+        outer += ch + (segment[index + 1] ?? "");
+        index += 1;
+        continue;
+      }
+      if (ch === '"') {
+        outer += ch;
+        quote = null;
+        continue;
+      }
+    } else {
+      if (ch === "'" || ch === '"') {
+        quote = ch;
+        outer += ch;
+        continue;
+      }
+      if (ch === "\\") {
+        outer += ch + (segment[index + 1] ?? "");
+        index += 1;
+        continue;
+      }
+    }
+    if (ch === "$" && segment[index + 1] === "(") {
+      const end = scanBalancedGroupEnd(segment, index, "(", ")");
+      if (segment[end] === ")") {
+        substitutions.push(segment.slice(index + 2, end));
+        outer += quote === '"' ? "" : "''";
+        index = end;
+        continue;
+      }
+    }
+    if (ch === "`") {
+      const end = scanBacktickEnd(segment, index);
+      if (end > index && segment[end] === "`") {
+        const inner = segment.slice(index + 1, end).replace(/\\([\\`$])/gu, "$1");
+        substitutions.push(inner);
+        outer += quote === '"' ? "" : "''";
+        index = end;
+        continue;
+      }
+    }
+    outer += ch;
+  }
+  return { outer, substitutions };
 }
 
-const isPushCommand = (input: string) => PUSH_COMMAND.test(shellCode(unwrappedShellScript(input)));
+interface AtomicShellCommand {
+  /** Raw segment text (with nested substitutions replaced by `''`) for non-create URL matching. */
+  readonly raw: string;
+  /** Prefix-stripped, quote-masked command code for anchored command detection. */
+  readonly code: string;
+}
+
+function commandCodeOf(segment: string): string {
+  const stripped = stripLeadingShellCommandPrefixes(segment, { allowUnquotedExpansions: true });
+  return stripped.replace(QUOTED_STRING, "''").trim();
+}
+
+function collectAtomicShellCommands(input: string, depth = 0): ReadonlyArray<AtomicShellCommand> {
+  const commands: Array<AtomicShellCommand> = [];
+  for (const segment of splitTopLevelShellCommands(input)) {
+    if (depth < MAX_SHELL_UNWRAP_DEPTH) {
+      const parsed = parseShellWrapperScript(segment, {
+        allowOuterCommandSubstitution: true,
+        allowLeadingCommandPrefixes: true,
+        allowUnquotedExpansions: true,
+      });
+      if (parsed !== undefined) {
+        commands.push(...collectAtomicShellCommands(parsed.script, depth + 1));
+        if (parsed.trailing !== "") {
+          const { substitutions } = splitCommandSubstitutions(parsed.trailing);
+          for (const sub of substitutions) {
+            commands.push(...collectAtomicShellCommands(sub, depth + 1));
+          }
+        }
+        continue;
+      }
+    }
+    const { outer, substitutions } = splitCommandSubstitutions(segment);
+    commands.push({ raw: outer, code: commandCodeOf(outer) });
+    if (depth < MAX_SHELL_UNWRAP_DEPTH) {
+      for (const sub of substitutions) {
+        commands.push(...collectAtomicShellCommands(sub, depth + 1));
+      }
+    }
+  }
+  return commands;
+}
+
+const isPushCommand = (input: string) =>
+  collectAtomicShellCommands(input).some(({ code }) => PUSH_COMMAND.test(code));
 
 type CommandExecution = Extract<OrchestrationV2TurnItem, { readonly type: "command_execution" }>;
 
@@ -352,21 +503,24 @@ type CommandExecution = Extract<OrchestrationV2TurnItem, { readonly type: "comma
  */
 export function changeRequestsCreatedBy(input: string, output: string) {
   if (!CREATE_COMMANDS.some(({ command }) => command.test(input))) return [];
-  const script = unwrappedShellScript(input);
-  const code = shellCode(script);
-  const creates = createCommandCount(code);
+  const commands = collectAtomicShellCommands(input);
+  let creates = 0;
+  const creators = new Set<(typeof CREATE_COMMANDS)[number]["kind"]>();
+  const otherRawSegments: Array<string> = [];
+  const otherCodes: Array<string> = [];
+  for (const { raw, code } of commands) {
+    const matched = CREATE_COMMANDS.filter(({ run }) => run.test(code));
+    if (matched.length > 0) {
+      creates += matched.length;
+      for (const { kind } of matched) creators.add(kind);
+    } else {
+      otherRawSegments.push(raw);
+      otherCodes.push(code);
+    }
+  }
   if (creates === 0) return [];
-  const otherCommands = code
-    .split(COMMAND_SEPARATOR)
-    .filter((part) => createCommandCount(part) === 0)
-    .join("\n");
-  if (LISTS_CHANGE_REQUESTS.test(otherCommands)) return [];
-  const otherScript = shellSegments(script)
-    .filter((segment) => createCommandCount(shellCode(segment)) === 0)
-    .join("\n");
-  const creators = new Set(
-    CREATE_COMMANDS.filter(({ run }) => code.match(run) !== null).map(({ kind }) => kind),
-  );
+  if (otherCodes.some((code) => LISTS_CHANGE_REQUESTS.test(code))) return [];
+  const otherScript = otherRawSegments.join("\n");
   const created = new Map<string, ThreadPullRequestKey & { readonly url: string }>();
   for (const [, url = ""] of output.matchAll(URL_LINE)) {
     const parsed = sourceControlDefinitions.parseChangeRequestUrl(url);

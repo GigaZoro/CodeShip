@@ -5516,6 +5516,23 @@ describe("PiAdapterV2", () => {
             completed.turnItem.exitCode === exitCode &&
             completed.turnItem.status === (exitCode === 0 ? "completed" : "failed"),
         );
+        yield* fake.emit({
+          type: "tool_execution_start",
+          toolCallId: "shell-blank-cwd",
+          toolName,
+          args: { command: "pwd", cwd: "  \t " },
+        });
+        const blankRunning = yield* takeEvent(
+          (event) =>
+            event.type === "turn_item.updated" &&
+            event.turnItem.type === "command_execution" &&
+            event.turnItem.input === "pwd",
+        );
+        assert.isTrue(
+          blankRunning.type === "turn_item.updated" &&
+            blankRunning.turnItem.type === "command_execution" &&
+            blankRunning.turnItem.cwd === undefined,
+        );
       }).pipe(Effect.scoped, Effect.provide(layerTest)),
   );
 

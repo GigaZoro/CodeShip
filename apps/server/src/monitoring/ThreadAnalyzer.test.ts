@@ -788,6 +788,11 @@ describe("commandPhase and normalizeCommand", () => {
       `git -c safe.directory="/a b" status`,
     ],
     [`/bin/zsh -lc 'echo '\\''hi'\\'' && vp fmt'`, `echo 'hi' && vp fmt`],
+    [
+      `/run/current-system/sw/bin/zsh -lc "cd /repo && vp test run a.test.ts"`,
+      "vp test run a.test.ts",
+    ],
+    [`/run/current-system/sw/bin/bash -lc "vp test run a.test.ts`, "vp test run a.test.ts"],
   ] as const)("normalizes %j to %j", (text, normalized) => {
     expect(normalizeCommand(text)).toBe(normalized);
   });

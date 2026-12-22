@@ -8318,7 +8318,7 @@ describe("CodexAdapterV2 post-settle continuation", () => {
           type: "commandExecution",
           id: "command-between-retries",
           command: "pwd",
-          cwd: "/workspace",
+          cwd: " /workspace ",
           processId: "42",
           source: "unifiedExecStartup",
           status,
@@ -8327,6 +8327,19 @@ describe("CodexAdapterV2 post-settle continuation", () => {
           exitCode: status === "completed" ? 0 : null,
           durationMs: status === "completed" ? 10 : null,
         });
+        const blankCwdCommandItem = {
+          type: "commandExecution",
+          id: "command-blank-cwd",
+          command: "echo ok",
+          cwd: "  \t ",
+          processId: "43",
+          source: "unifiedExecStartup",
+          status: "completed" as const,
+          commandActions: [{ type: "unknown", command: "echo ok" }],
+          aggregatedOutput: "ok\n",
+          exitCode: 0,
+          durationMs: 5,
+        };
         const transcript = makeCodexReplayTranscript({
           scenario,
           entries: [
@@ -8355,6 +8368,19 @@ describe("CodexAdapterV2 post-settle continuation", () => {
                   turnId: nativeTurnId,
                   completedAtMs: 1782622445010,
                   item: commandItem("completed"),
+                },
+              },
+            },
+            {
+              type: "emit_inbound",
+              label: "item/completed",
+              frame: {
+                method: "item/completed",
+                params: {
+                  threadId: nativeThreadId,
+                  turnId: nativeTurnId,
+                  completedAtMs: 1782622445015,
+                  item: blankCwdCommandItem,
                 },
               },
             },
@@ -8390,9 +8416,15 @@ describe("CodexAdapterV2 post-settle continuation", () => {
         const items = harness.events.flatMap((event) =>
           event.type === "turn_item.updated" ? [event.turnItem] : [],
         );
-        const command = items.find((item) => item.type === "command_execution");
+        const commandItems = items.flatMap((item) =>
+          item.type === "command_execution" ? [item] : [],
+        );
+        const command = commandItems.find((item) => item.input === "pwd");
         assert.isDefined(command);
         assert.equal(command?.cwd, "/workspace");
+        const blankCwdCommand = commandItems.find((item) => item.input === "echo ok");
+        assert.isDefined(blankCwdCommand);
+        assert.isUndefined(blankCwdCommand?.cwd);
         const terminal = harness.terminalEvents()[0];
         const firstRetry = items.find((item) => item.type === "error");
         const latest =

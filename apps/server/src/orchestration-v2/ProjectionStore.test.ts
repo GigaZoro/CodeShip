@@ -18486,7 +18486,10 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
           ["empty-object", "{}"],
           ["null-fileName", JSON.stringify({ fileName: null })],
           ["blank-fileName", JSON.stringify({ fileName: "   " })],
+          ["newline-fileName", JSON.stringify({ fileName: "\n" })],
+          ["tab-fileName", JSON.stringify({ fileName: "\t\r\n" })],
           ["change-missing-path", JSON.stringify({ fileName: "a.ts", changes: [{}] })],
+          ["change-tab-path", JSON.stringify({ fileName: "a.ts", changes: [{ path: "\t\n" }] })],
           ["change-null-entry", JSON.stringify({ fileName: "a.ts", changes: [null] })],
         ] as const) {
           const malformedThread = ThreadId.make(`thread:malformed-file-change:${label}`);
@@ -18501,16 +18504,60 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
           assert.isTrue(malformedFiles.capped, label);
         }
 
-        const missingCmdInputThread = ThreadId.make("thread:missing-cmd-input");
+        for (const [label, payloadJson] of [
+          ["missing-input", "{}"],
+          ["empty-input", JSON.stringify({ input: "" })],
+          ["spaces-input", JSON.stringify({ input: "   " })],
+          ["tab-newline-input", JSON.stringify({ input: "\t\n" })],
+        ] as const) {
+          const badCmdThread = ThreadId.make(`thread:bad-cmd-input:${label}`);
+          yield* sql`
+            INSERT INTO orchestration_v2_projection_turn_items (
+              turn_item_id, thread_id, run_id, node_id, ordinal, type, status, updated_at, payload_json
+            ) VALUES (
+              ${`item:bad-cmd:${label}`}, ${badCmdThread}, 'run:1', 'node:1', 1, 'command_execution', 'completed', ${stamp}, ${payloadJson}
+            )
+          `;
+          assert.isTrue(
+            (yield* store.getThreadGitWrites(badCmdThread)).capped,
+            `gitWrites:${label}`,
+          );
+          assert.isTrue(
+            (yield* store.getThreadScratchActivity(badCmdThread)).capped,
+            `scratchActivity:${label}`,
+          );
+        }
+
+        // Exact boundary for getThreadScratchActivity: 500 rows is uncapped, 501 sets capped.
+        const boundaryScratchThread = ThreadId.make("thread:scratch-boundary");
+        for (let idx = 0; idx < ProjectionStore.SCRATCH_ACTIVITY_ITEMS_LIMIT; idx += 1) {
+          yield* sql`
+            INSERT INTO orchestration_v2_projection_turn_items (
+              turn_item_id, thread_id, run_id, node_id, ordinal, type, status, updated_at, payload_json
+            ) VALUES (
+              ${`item:scratch-boundary:${idx}`}, ${boundaryScratchThread}, 'run:1', 'node:1', ${idx + 1}, 'command_execution', 'completed', ${stamp}, ${JSON.stringify({ input: "echo ok" })}
+            )
+          `;
+        }
+        const atLimitScratch = yield* store.getThreadScratchActivity(boundaryScratchThread);
+        assert.isFalse(atLimitScratch.capped);
+        assert.equal(
+          atLimitScratch.commandExecutions.length,
+          ProjectionStore.SCRATCH_ACTIVITY_ITEMS_LIMIT,
+        );
         yield* sql`
           INSERT INTO orchestration_v2_projection_turn_items (
             turn_item_id, thread_id, run_id, node_id, ordinal, type, status, updated_at, payload_json
           ) VALUES (
-            'item:missing-cmd-input', ${missingCmdInputThread}, 'run:1', 'node:1', 1, 'command_execution', 'completed', ${stamp}, '{}'
+            'item:scratch-boundary:overflow', ${boundaryScratchThread}, 'run:1', 'node:1', ${ProjectionStore.SCRATCH_ACTIVITY_ITEMS_LIMIT + 1}, 'command_execution', 'completed', ${stamp}, ${JSON.stringify({ input: "echo overflow" })}
           )
         `;
-        const missingCmdInputWrites = yield* store.getThreadGitWrites(missingCmdInputThread);
-        assert.isTrue(missingCmdInputWrites.capped);
+        const overLimitScratch = yield* store.getThreadScratchActivity(boundaryScratchThread);
+        assert.isTrue(overLimitScratch.capped);
+        assert.equal(
+          overLimitScratch.commandExecutions.length,
+          ProjectionStore.SCRATCH_ACTIVITY_ITEMS_LIMIT,
+        );
 
         const manyFilesThread = ThreadId.make("thread:many-edited-files");
         const manyChanges = Array.from(
@@ -18536,26 +18583,32 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
         assert.isTrue(manyEditedFiles.capped);
         assert.equal(manyEditedFiles.paths.length, ProjectionStore.EDITED_FILES_LIMIT);
 
-        const badCommandTaskThread = ThreadId.make("thread:bad-command-task");
-        yield* sql`
-          INSERT INTO orchestration_v2_projection_subagents (
-            subagent_id, thread_id, run_id, parent_node_id, provider, child_thread_id, origin, status, updated_at, payload_json
-          ) VALUES (
-            'subagent:bad-cmd-task',
-            ${badCommandTaskThread},
-            'run:1',
-            'node:1',
-            'codex',
-            NULL,
-            'app_owned',
-            'completed',
-            ${stamp},
-            ${JSON.stringify({ command: { command: 42, cwd: "/repo" } })}
-          )
-        `;
-        const badTaskActivity = yield* store.getThreadScratchActivity(badCommandTaskThread);
-        assert.isTrue(badTaskActivity.capped);
-        assert.deepEqual(badTaskActivity.commandExecutions, []);
+        for (const [label, payloadJson] of [
+          ["non-text-command", JSON.stringify({ command: { command: 42, cwd: "/repo" } })],
+          ["blank-command", JSON.stringify({ command: { command: "  \t\n", cwd: "/repo" } })],
+          ["blank-cwd", JSON.stringify({ command: { command: "git status", cwd: " \t " } })],
+        ] as const) {
+          const badCommandTaskThread = ThreadId.make(`thread:bad-command-task:${label}`);
+          yield* sql`
+            INSERT INTO orchestration_v2_projection_subagents (
+              subagent_id, thread_id, run_id, parent_node_id, provider, child_thread_id, origin, status, updated_at, payload_json
+            ) VALUES (
+              ${`subagent:bad-cmd-task:${label}`},
+              ${badCommandTaskThread},
+              'run:1',
+              'node:1',
+              'codex',
+              NULL,
+              'app_owned',
+              'completed',
+              ${stamp},
+              ${payloadJson}
+            )
+          `;
+          const badTaskActivity = yield* store.getThreadScratchActivity(badCommandTaskThread);
+          assert.isTrue(badTaskActivity.capped, label);
+          assert.deepEqual(badTaskActivity.commandExecutions, []);
+        }
       }),
   );
 

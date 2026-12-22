@@ -42,6 +42,7 @@ import {
 } from "@t3tools/contracts/providerPolicy";
 import type { ThreadTokenUsageSnapshot, TurnTokenUsage } from "@t3tools/contracts/providerRuntime";
 import { AgentScope, AgentScopeThreadId } from "@t3tools/shared/AgentScope";
+import { extractCommandCwd, normalizeCommandCwd } from "@t3tools/shared/commandLine";
 import { parseGrepOutput } from "@t3tools/shared/grepOutput";
 import { makeToolStepTracker, type ToolStepTracker } from "@t3tools/shared/ToolStepTracker";
 import * as HostProcess from "@t3tools/shared/HostProcess";
@@ -2357,7 +2358,7 @@ function buildAcpStandardToolTurnItem(input: {
   readonly rawInputRecord: Record<string, unknown> | undefined;
   readonly rawOutput: unknown;
   readonly monitorCommand: string | undefined;
-  readonly commandCwd?: string | undefined;
+  readonly commandCwd: string | undefined;
   readonly projectAsCommandExecution: boolean;
   readonly inputVariant: string;
 }): OrchestrationV2TurnItem {
@@ -2867,17 +2868,33 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
           for (const terminalId of embeddedTerminalsByToolCallId.get(
             sessionScopedId(sessionId, toolCallId),
           )?.terminalIds ?? []) {
-            const cwd =
+            const cwd = normalizeCommandCwd(
               clientTerminals?.readCwd(terminalId) ??
-              agentTerminalsById.get(sessionScopedId(sessionId, terminalId))?.cwd;
-            if (cwd !== undefined && cwd.trim().length > 0) return cwd.trim();
+                agentTerminalsById.get(sessionScopedId(sessionId, terminalId))?.cwd,
+            );
+            if (cwd !== undefined) return cwd;
           }
           if (toolCallId.startsWith("acp-agent-terminal:")) {
             const terminalId = toolCallId.slice("acp-agent-terminal:".length);
-            const cwd = agentTerminalsById.get(sessionScopedId(sessionId, terminalId))?.cwd;
-            if (cwd !== undefined && cwd.trim().length > 0) return cwd.trim();
+            const cwd = normalizeCommandCwd(
+              agentTerminalsById.get(sessionScopedId(sessionId, terminalId))?.cwd,
+            );
+            if (cwd !== undefined) return cwd;
           }
           return undefined;
+        };
+        const resolveCommandCwd = (
+          sessionIds: string | ReadonlyArray<string | null | undefined>,
+          toolCallId: string,
+          rawInputRecord: Record<string, unknown> | undefined,
+        ): string | undefined => {
+          const ids = typeof sessionIds === "string" ? [sessionIds] : sessionIds;
+          for (const sessionId of ids) {
+            if (typeof sessionId !== "string" || sessionId.length === 0) continue;
+            const cwd = embeddedTerminalCwd(sessionId, toolCallId);
+            if (cwd !== undefined) return cwd;
+          }
+          return extractCommandCwd(rawInputRecord);
         };
         // Client terminals run with server privileges; apply turn policy and prior user approvals.
         const clientPolicyGrants = makeAcpClientPolicyGrants();
@@ -4707,6 +4724,11 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                       rawInputRecord,
                       rawOutput,
                       monitorCommand,
+                      commandCwd: resolveCommandCwd(
+                        [subagent.childSessionId, subagent.rootSessionId],
+                        toolCall.toolCallId,
+                        rawInputRecord,
+                      ),
                       projectAsCommandExecution,
                       inputVariant,
                     });
@@ -6209,18 +6231,11 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
             yield* rearmDeferredFinalize(context);
             return;
           } else {
-            const inputCwd = [
-              rawInputRecord?.cwd,
-              rawInputRecord?.workdir,
-              rawInputRecord?.working_directory,
-              rawInputRecord?.workingDirectory,
-            ]
-              .find(
-                (value): value is string => typeof value === "string" && value.trim().length > 0,
-              )
-              ?.trim();
-            const commandCwd =
-              embeddedTerminalCwd(context.nativeThreadId, toolCall.toolCallId) ?? inputCwd;
+            const commandCwd = resolveCommandCwd(
+              context.nativeThreadId,
+              toolCall.toolCallId,
+              rawInputRecord,
+            );
             turnItem = buildAcpStandardToolTurnItem({
               extractEditChunks: flavor.extractEditChunks,
               base,

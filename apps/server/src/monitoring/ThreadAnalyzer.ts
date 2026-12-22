@@ -20,6 +20,7 @@ import type {
 import type { OrchestrationV2ProviderFailureClass } from "@t3tools/contracts/orchestrationV2";
 import { FORCE_STOP_REASON, USER_STOP_REASON } from "../orchestration-v2/runInterruptResult.ts";
 import type { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
+import { unwrapShellWrapperScript } from "@t3tools/shared/commandLine";
 import { redactSensitiveText } from "@t3tools/shared/redaction";
 import * as DateTime from "effect/DateTime";
 import * as Option from "effect/Option";
@@ -190,7 +191,8 @@ const TOOL_ITEM_TYPES: ReadonlySet<string> = new Set(["dynamic_tool", "file_sear
 const ROUTINE_PHASES: ReadonlySet<MonitoringCommandPhase> = new Set(["inspect", "git"]);
 
 // Commands arrive capped in length, so a wrapper, quote or heredoc may run to the end of the text.
-const WRAPPER_PATTERN = /^(?:\/(?:usr\/)?bin\/)?(?:ba|z)?sh\s+-l?c\s+(['"])([\s\S]*?)(?:\1\s*)?$/;
+const TRUNCATED_WRAPPER_PATTERN =
+  /^(?:[^\s'"]+[\\/])?(?:ba|z|da|k|a)?sh(?:\.exe)?\s+-[a-zA-Z]*c\s+(['"])([\s\S]*?)(?:\1\s*)?$/;
 const SHELL_WORD_PART = String.raw`(?:"(?:[^"\\]|\\.)*"|'[^']*'|[^\s"';&|])`;
 const ASSIGNMENT = String.raw`[A-Za-z_]\w*=${SHELL_WORD_PART}*`;
 const LEADING_CD_PATTERN = new RegExp(String.raw`^cd\s+${SHELL_WORD_PART}+\s*(?:&&|;|\n)\s*`);
@@ -203,7 +205,12 @@ const ABSOLUTE_PATH_WORD_PATTERN =
 
 function unwrapShell(command: string): string {
   const text = command.trim();
-  const wrapped = WRAPPER_PATTERN.exec(text);
+  const unwrapped = unwrapShellWrapperScript(text, {
+    allowOuterCommandSubstitution: true,
+    allowUnquotedExpansions: true,
+  });
+  if (unwrapped !== text) return unwrapped.trim();
+  const wrapped = TRUNCATED_WRAPPER_PATTERN.exec(text);
   if (wrapped === null) return text;
   const body = (wrapped[2] ?? "").trim();
   // The wrapper's quoting escapes the quotes of the command inside it.

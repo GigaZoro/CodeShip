@@ -59,14 +59,150 @@ export function joinCommandLine(words: ReadonlyArray<string>): string {
     .join(" ");
 }
 
-const SHELL_BINARY_PREFIX_RE =
-  /^(?:[^\s"';&|<>()$`*?[\]{}]+[\\/])?(?:ba|z|da|k|a)?sh(?:\.exe)?(?=\s)/u;
-const GROUP_OR_KEYWORD_PREFIX_RE = /^(?:[({]\s*|(?:do|then|else|nohup)\s+)/u;
-const ENV_ASSIGNMENT_NAME_RE = /^[A-Za-z_]\w*=/u;
-const LONG_SHELL_FLAG_RE = /^--(?:login|norc|noprofile|posix|restricted)(?=\s)/u;
-const SHORT_SHELL_FLAG_RE = /^-([a-zA-Z]+)(?=\s)/u;
+const DEFAULT_COMMAND_CWD_KEYS = [
+  "cwd",
+  "workdir",
+  "working_directory",
+  "workingDirectory",
+] as const;
 
-function consumeShellWord(input: string): string | undefined {
+/** Normalizes a provider-supplied command working directory, dropping blank values. */
+export function normalizeCommandCwd(value: unknown): string | undefined {
+  if (typeof value !== "string") return undefined;
+  const trimmed = value.trim();
+  return trimmed.length > 0 ? trimmed : undefined;
+}
+
+/** Extracts the first non-blank working directory string from a tool input record. */
+export function extractCommandCwd(
+  record: unknown,
+  keys: ReadonlyArray<string> = DEFAULT_COMMAND_CWD_KEYS,
+): string | undefined {
+  if (typeof record !== "object" || record === null || Array.isArray(record)) return undefined;
+  const obj = record as Readonly<Record<string, unknown>>;
+  for (const key of keys) {
+    const cwd = normalizeCommandCwd(obj[key]);
+    if (cwd !== undefined) return cwd;
+  }
+  return undefined;
+}
+
+const SHELL_BINARY_PREFIX_STRICT_RE =
+  /^(?:[^\s"';&|<>()$`*?[\]{}]+[\\/])?(?:ba|z|da|k|a)?sh(?:\.exe)?(?=[ \t])/u;
+const SHELL_BINARY_PREFIX_LOOSE_RE =
+  /^(?:[^\s"';&|<>()`*?[\]]+[\\/])?(?:ba|z|da|k|a)?sh(?:\.exe)?(?=[ \t])/u;
+const PREFIX_COMMAND_HEAD_STRICT_RE =
+  /^(?:[^\s"';&|<>()$`*?[\]{}]+[\\/])?([A-Za-z_][\w.-]*)(?=[ \t])/u;
+const PREFIX_COMMAND_HEAD_LOOSE_RE = /^(?:[^\s"';&|<>()`*?[\]]+[\\/])?([A-Za-z_][\w.-]*)(?=[ \t])/u;
+const GROUP_OR_KEYWORD_PREFIX_RE = /^(?:[({][ \t]*|(?:do|then|else|if|elif|!|nohup)[ \t]+)/u;
+const ENV_ASSIGNMENT_NAME_RE = /^[A-Za-z_]\w*=/u;
+const LONG_SHELL_FLAG_RE = /^--(?:login|norc|noprofile|posix|restricted)(?=[ \t])/u;
+const SHORT_SHELL_FLAG_RE = /^-([a-zA-Z]+)(?=[ \t])/u;
+const MAX_SUBST_SCAN_DEPTH = 16;
+
+function trimLeadingHorizontalSpace(input: string): string {
+  return input.replace(/^[ \t]+/u, "");
+}
+
+function scanBalancedBacktick(input: string, start: number): number | undefined {
+  for (let index = start + 1; index < input.length; index += 1) {
+    const ch = input[index]!;
+    if (ch === "\\") {
+      if (index + 1 >= input.length) return undefined;
+      index += 1;
+      continue;
+    }
+    if (ch === "`") return index;
+  }
+  return undefined;
+}
+
+function scanBalancedDelimited(
+  input: string,
+  start: number,
+  open: "(" | "{",
+  close: ")" | "}",
+  depth: number,
+): number | undefined {
+  if (depth > MAX_SUBST_SCAN_DEPTH) return undefined;
+  let nesting = 1;
+  let quote: '"' | "'" | null = null;
+  for (let index = start + 2; index < input.length; index += 1) {
+    const ch = input[index]!;
+    if (quote === "'") {
+      if (ch === "'") quote = null;
+      continue;
+    }
+    if (quote === '"') {
+      if (ch === "\\") {
+        if (index + 1 >= input.length) return undefined;
+        index += 1;
+        continue;
+      }
+      if (ch === '"') {
+        quote = null;
+        continue;
+      }
+      if (ch === "$" && input[index + 1] === "(") {
+        const end = scanBalancedDelimited(input, index, "(", ")", depth + 1);
+        if (end === undefined) return undefined;
+        index = end;
+        continue;
+      }
+      if (ch === "$" && input[index + 1] === "{") {
+        const end = scanBalancedDelimited(input, index, "{", "}", depth + 1);
+        if (end === undefined) return undefined;
+        index = end;
+        continue;
+      }
+      if (ch === "`") {
+        const end = scanBalancedBacktick(input, index);
+        if (end === undefined) return undefined;
+        index = end;
+        continue;
+      }
+      continue;
+    }
+    if (ch === "'" || ch === '"') {
+      quote = ch;
+      continue;
+    }
+    if (ch === "\\") {
+      if (index + 1 >= input.length) return undefined;
+      index += 1;
+      continue;
+    }
+    if (ch === "$" && input[index + 1] === "(") {
+      const end = scanBalancedDelimited(input, index, "(", ")", depth + 1);
+      if (end === undefined) return undefined;
+      index = end;
+      continue;
+    }
+    if (ch === "$" && input[index + 1] === "{") {
+      const end = scanBalancedDelimited(input, index, "{", "}", depth + 1);
+      if (end === undefined) return undefined;
+      index = end;
+      continue;
+    }
+    if (ch === "`") {
+      const end = scanBalancedBacktick(input, index);
+      if (end === undefined) return undefined;
+      index = end;
+      continue;
+    }
+    if (ch === open) {
+      nesting += 1;
+      continue;
+    }
+    if (ch === close) {
+      nesting -= 1;
+      if (nesting === 0) return index;
+    }
+  }
+  return undefined;
+}
+
+function consumeShellWord(input: string, allowUnquotedExpansions: boolean): string | undefined {
   let index = 0;
   let quote: '"' | "'" | null = null;
   for (; index < input.length; index += 1) {
@@ -91,47 +227,123 @@ function consumeShellWord(input: string): string | undefined {
       index += 1;
       continue;
     }
-    if (/\s/u.test(ch)) break;
-  }
-  if (quote !== null || index === 0 || index >= input.length) return undefined;
-  return input.slice(index).trimStart();
-}
-
-function consumeLeadingPrefixCommand(cursor: string): string | undefined {
-  const simple = GROUP_OR_KEYWORD_PREFIX_RE.exec(cursor);
-  if (simple !== null) return cursor.slice(simple[0].length).trimStart();
-
-  if (ENV_ASSIGNMENT_NAME_RE.test(cursor)) {
-    return consumeShellWord(cursor);
-  }
-
-  const head = /^([A-Za-z_][\w.-]*)(?=\s)/u.exec(cursor);
-  if (head === null) return undefined;
-  const cmd = head[1]!;
-  let rest = cursor.slice(cmd.length).trimStart();
-
-  if (cmd === "time") {
-    if (/^-p(?=\s)/u.test(rest)) rest = rest.slice(2).trimStart();
-    return rest;
-  }
-  if (cmd === "env") {
-    while (rest.length > 0) {
-      if (/^-(?:i|0|-ignore-environment)(?=\s)/u.test(rest)) {
-        rest = rest.replace(/^\S+\s+/u, "");
+    if (allowUnquotedExpansions) {
+      if (ch === "$" && input[index + 1] === "(") {
+        const end = scanBalancedDelimited(input, index, "(", ")", 0);
+        if (end === undefined) return undefined;
+        index = end;
         continue;
       }
-      if (/^(?:-u|--unset)(?=\s)/u.test(rest)) {
-        const afterFlag = rest.replace(/^\S+\s+/u, "");
-        const afterArg = consumeShellWord(afterFlag);
+      if (ch === "$" && input[index + 1] === "{") {
+        const end = scanBalancedDelimited(input, index, "{", "}", 0);
+        if (end === undefined) return undefined;
+        index = end;
+        continue;
+      }
+      if (ch === "`") {
+        const end = scanBalancedBacktick(input, index);
+        if (end === undefined) return undefined;
+        index = end;
+        continue;
+      }
+    }
+    if (/[ \t]/u.test(ch)) break;
+    if (/[\r\n]/u.test(ch)) return undefined;
+  }
+  if (quote !== null || index === 0 || index >= input.length) return undefined;
+  return trimLeadingHorizontalSpace(input.slice(index));
+}
+
+function consumeLeadingPrefixCommand(
+  cursor: string,
+  allowUnquotedExpansions: boolean,
+): string | undefined {
+  const simple = GROUP_OR_KEYWORD_PREFIX_RE.exec(cursor);
+  if (simple !== null) return trimLeadingHorizontalSpace(cursor.slice(simple[0].length));
+
+  if (ENV_ASSIGNMENT_NAME_RE.test(cursor)) {
+    return consumeShellWord(cursor, allowUnquotedExpansions);
+  }
+
+  const head = (
+    allowUnquotedExpansions ? PREFIX_COMMAND_HEAD_LOOSE_RE : PREFIX_COMMAND_HEAD_STRICT_RE
+  ).exec(cursor);
+  if (head === null) return undefined;
+  const cmd = head[1]!;
+  let rest = trimLeadingHorizontalSpace(cursor.slice(head[0].length));
+
+  if (cmd === "time") {
+    if (/^-p(?=[ \t])/u.test(rest)) rest = trimLeadingHorizontalSpace(rest.slice(2));
+    if (/^--(?=[ \t])/u.test(rest)) rest = trimLeadingHorizontalSpace(rest.slice(2));
+    return rest;
+  }
+  if (cmd === "command") {
+    while (rest.length > 0) {
+      if (/^-p(?=[ \t])/u.test(rest)) {
+        rest = trimLeadingHorizontalSpace(rest.slice(2));
+        continue;
+      }
+      if (/^--(?=[ \t])/u.test(rest)) {
+        rest = trimLeadingHorizontalSpace(rest.slice(2));
+        break;
+      }
+      if (/^-/u.test(rest)) return undefined;
+      break;
+    }
+    return rest;
+  }
+  if (cmd === "exec") {
+    while (rest.length > 0) {
+      if (/^-[cl]+(?=[ \t])/u.test(rest)) {
+        rest = rest.replace(/^\S+[ \t]+/u, "");
+        continue;
+      }
+      if (/^-a(?=[ \t])/u.test(rest)) {
+        const afterFlag = rest.replace(/^\S+[ \t]+/u, "");
+        const afterArg = consumeShellWord(afterFlag, allowUnquotedExpansions);
         if (afterArg === undefined) return undefined;
         rest = afterArg;
         continue;
       }
-      if (/^(?:-u\S+|--unset=\S+)(?=\s)/u.test(rest) || ENV_ASSIGNMENT_NAME_RE.test(rest)) {
-        const afterWord = consumeShellWord(rest);
+      if (/^-a\S+(?=[ \t])/u.test(rest)) {
+        const afterWord = consumeShellWord(rest, allowUnquotedExpansions);
         if (afterWord === undefined) return undefined;
         rest = afterWord;
         continue;
+      }
+      if (/^--(?=[ \t])/u.test(rest)) {
+        rest = trimLeadingHorizontalSpace(rest.slice(2));
+        break;
+      }
+      break;
+    }
+    return rest;
+  }
+  if (cmd === "env") {
+    while (rest.length > 0) {
+      if (/^-(?:i|0|-ignore-environment)(?=[ \t])/u.test(rest)) {
+        rest = rest.replace(/^\S+[ \t]+/u, "");
+        continue;
+      }
+      if (/^(?:-u|--unset|-C|--chdir)(?=[ \t])/u.test(rest)) {
+        const afterFlag = rest.replace(/^\S+[ \t]+/u, "");
+        const afterArg = consumeShellWord(afterFlag, allowUnquotedExpansions);
+        if (afterArg === undefined) return undefined;
+        rest = afterArg;
+        continue;
+      }
+      if (
+        /^(?:-u\S+|--unset=\S+|-C\S+|--chdir=\S+)(?=[ \t])/u.test(rest) ||
+        ENV_ASSIGNMENT_NAME_RE.test(rest)
+      ) {
+        const afterWord = consumeShellWord(rest, allowUnquotedExpansions);
+        if (afterWord === undefined) return undefined;
+        rest = afterWord;
+        continue;
+      }
+      if (/^--(?=[ \t])/u.test(rest)) {
+        rest = trimLeadingHorizontalSpace(rest.slice(2));
+        break;
       }
       break;
     }
@@ -139,110 +351,139 @@ function consumeLeadingPrefixCommand(cursor: string): string | undefined {
   }
   if (cmd === "sudo") {
     while (rest.length > 0) {
-      if (/^-[EHn]+(?=\s)/u.test(rest)) {
-        rest = rest.replace(/^\S+\s+/u, "");
+      if (/^(?:-[EHn]+|--non-interactive|--preserve-env|--set-home)(?=[ \t])/u.test(rest)) {
+        rest = rest.replace(/^\S+[ \t]+/u, "");
         continue;
       }
-      if (/^(?:-u|-g)(?=\s)/u.test(rest)) {
-        const afterFlag = rest.replace(/^\S+\s+/u, "");
-        const afterArg = consumeShellWord(afterFlag);
+      if (/^(?:-u|-g|--user|--group)(?=[ \t])/u.test(rest)) {
+        const afterFlag = rest.replace(/^\S+[ \t]+/u, "");
+        const afterArg = consumeShellWord(afterFlag, allowUnquotedExpansions);
         if (afterArg === undefined) return undefined;
         rest = afterArg;
         continue;
       }
-      if (/^-(?:u|g)\S+(?=\s)/u.test(rest)) {
-        const afterWord = consumeShellWord(rest);
+      if (/^(?:-(?:u|g)\S+|--(?:user|group)=\S+)(?=[ \t])/u.test(rest)) {
+        const afterWord = consumeShellWord(rest, allowUnquotedExpansions);
         if (afterWord === undefined) return undefined;
         rest = afterWord;
         continue;
+      }
+      if (/^--(?=[ \t])/u.test(rest)) {
+        rest = trimLeadingHorizontalSpace(rest.slice(2));
+        break;
       }
       break;
     }
     return rest;
   }
   if (cmd === "nice") {
-    if (/^(?:-n|--adjustment)(?=\s)/u.test(rest)) {
-      const afterFlag = rest.replace(/^\S+\s+/u, "");
-      return consumeShellWord(afterFlag);
+    if (/^(?:-n|--adjustment)(?=[ \t])/u.test(rest)) {
+      const afterFlag = rest.replace(/^\S+[ \t]+/u, "");
+      const afterArg = consumeShellWord(afterFlag, allowUnquotedExpansions);
+      if (afterArg === undefined) return undefined;
+      rest = afterArg;
+    } else if (/^(?:-n\S+|-\d+|--adjustment=\S+)(?=[ \t])/u.test(rest)) {
+      const afterWord = consumeShellWord(rest, allowUnquotedExpansions);
+      if (afterWord === undefined) return undefined;
+      rest = afterWord;
     }
-    if (/^(?:-n\S+|-\d+|--adjustment=\S+)(?=\s)/u.test(rest)) {
-      return consumeShellWord(rest);
-    }
+    if (/^--(?=[ \t])/u.test(rest)) rest = trimLeadingHorizontalSpace(rest.slice(2));
     return rest;
   }
   if (cmd === "timeout") {
     while (rest.length > 0) {
-      if (/^(?:--foreground|--preserve-status|-v|--verbose)(?=\s)/u.test(rest)) {
-        rest = rest.replace(/^\S+\s+/u, "");
+      if (/^(?:--foreground|--preserve-status|-v|--verbose)(?=[ \t])/u.test(rest)) {
+        rest = rest.replace(/^\S+[ \t]+/u, "");
         continue;
       }
-      if (/^(?:-s|--signal|-k|--kill-after)(?=\s)/u.test(rest)) {
-        const afterFlag = rest.replace(/^\S+\s+/u, "");
-        const afterArg = consumeShellWord(afterFlag);
+      if (/^(?:-s|--signal|-k|--kill-after)(?=[ \t])/u.test(rest)) {
+        const afterFlag = rest.replace(/^\S+[ \t]+/u, "");
+        const afterArg = consumeShellWord(afterFlag, allowUnquotedExpansions);
         if (afterArg === undefined) return undefined;
         rest = afterArg;
         continue;
       }
-      if (/^(?:-(?:s|k)\S+|--signal=\S+|--kill-after=\S+)(?=\s)/u.test(rest)) {
-        const afterWord = consumeShellWord(rest);
+      if (/^(?:-(?:s|k)\S+|--signal=\S+|--kill-after=\S+)(?=[ \t])/u.test(rest)) {
+        const afterWord = consumeShellWord(rest, allowUnquotedExpansions);
         if (afterWord === undefined) return undefined;
         rest = afterWord;
         continue;
       }
+      if (/^--(?=[ \t])/u.test(rest)) {
+        rest = trimLeadingHorizontalSpace(rest.slice(2));
+        break;
+      }
       break;
     }
     // Consume the required duration operand.
-    return consumeShellWord(rest);
+    return consumeShellWord(rest, allowUnquotedExpansions);
   }
   return undefined;
+}
+
+/**
+ * Strips leading POSIX command prefixes (env assignments, `env`, `timeout`, `sudo`, `nice`,
+ * `time`, `exec`, `command`, `nohup`, and shell keywords/group openers) in linear time.
+ */
+export function stripLeadingShellCommandPrefixes(
+  input: string,
+  options?: { readonly allowUnquotedExpansions?: boolean },
+): string {
+  const allowUnquotedExpansions = options?.allowUnquotedExpansions === true;
+  let cursor = input.trimStart();
+  while (cursor.length > 0) {
+    const next = consumeLeadingPrefixCommand(cursor, allowUnquotedExpansions);
+    if (next === undefined || next.length >= cursor.length) break;
+    cursor = next;
+  }
+  return cursor;
 }
 
 function stripShellWrapperPrefix(
   input: string,
   allowLeadingCommandPrefixes: boolean,
+  allowUnquotedExpansions: boolean,
 ): string | undefined {
-  let cursor = input.trimStart();
-  if (allowLeadingCommandPrefixes) {
-    while (cursor.length > 0) {
-      const next = consumeLeadingPrefixCommand(cursor);
-      if (next === undefined || next.length >= cursor.length) break;
-      cursor = next;
-    }
-  }
-  const binary = SHELL_BINARY_PREFIX_RE.exec(cursor);
+  let cursor = allowLeadingCommandPrefixes
+    ? stripLeadingShellCommandPrefixes(input, { allowUnquotedExpansions })
+    : input.trimStart();
+  const binary = (
+    allowUnquotedExpansions ? SHELL_BINARY_PREFIX_LOOSE_RE : SHELL_BINARY_PREFIX_STRICT_RE
+  ).exec(cursor);
   if (binary === null) return undefined;
-  cursor = cursor.slice(binary[0].length).trimStart();
+  cursor = trimLeadingHorizontalSpace(cursor.slice(binary[0].length));
   let sawCommandFlag = false;
   while (cursor.length > 0) {
-    if (sawCommandFlag) {
-      // Support legacy `sh -c -l "<script>"` form alongside `sh -lc` / `sh -l -c`.
-      if (/^-l(?=\s)/u.test(cursor)) {
-        cursor = cursor.slice(2).trimStart();
-      }
-      return cursor;
+    if (/^--(?=[ \t])/u.test(cursor)) {
+      cursor = trimLeadingHorizontalSpace(cursor.slice(2));
+      return sawCommandFlag && cursor.length > 0 ? cursor : undefined;
     }
     const longFlag = LONG_SHELL_FLAG_RE.exec(cursor);
     if (longFlag !== null) {
-      cursor = cursor.slice(longFlag[0].length).trimStart();
+      cursor = trimLeadingHorizontalSpace(cursor.slice(longFlag[0].length));
       continue;
     }
     const shortFlag = SHORT_SHELL_FLAG_RE.exec(cursor);
-    if (shortFlag === null) return undefined;
-    const letters = shortFlag[1]!;
-    cursor = cursor.slice(shortFlag[0].length).trimStart();
-    if (letters.includes("o")) {
-      if (letters.includes("c")) return undefined;
-      const optionName = /^\S+(?=\s)/u.exec(cursor);
-      if (optionName === null) return undefined;
-      cursor = cursor.slice(optionName[0].length).trimStart();
+    if (shortFlag !== null) {
+      const letters = shortFlag[1]!;
+      cursor = trimLeadingHorizontalSpace(cursor.slice(shortFlag[0].length));
+      if (letters.includes("o")) {
+        if (letters.includes("c")) return undefined;
+        const optionName = /^\S+(?=[ \t])/u.exec(cursor);
+        if (optionName === null) return undefined;
+        cursor = trimLeadingHorizontalSpace(cursor.slice(optionName[0].length));
+        continue;
+      }
+      if (letters.includes("c")) {
+        sawCommandFlag = true;
+      }
       continue;
     }
-    if (letters.includes("c")) {
-      sawCommandFlag = true;
-      continue;
-    }
+    break;
   }
-  return undefined;
+  if (!sawCommandFlag || cursor.length === 0) return undefined;
+  if (/^(?:--?|-[a-zA-Z]+)$/u.test(cursor.trim())) return undefined;
+  return cursor;
 }
 
 export interface UnwrappedShellWrapper {
@@ -260,13 +501,20 @@ export function parseShellWrapperScript(
   options?: {
     readonly allowOuterCommandSubstitution?: boolean;
     readonly allowLeadingCommandPrefixes?: boolean;
+    readonly allowUnquotedExpansions?: boolean;
   },
 ): UnwrappedShellWrapper | undefined {
-  const rawRest = stripShellWrapperPrefix(input, options?.allowLeadingCommandPrefixes === true);
+  const allowUnquotedExpansions = options?.allowUnquotedExpansions === true;
+  const rawRest = stripShellWrapperPrefix(
+    input,
+    options?.allowLeadingCommandPrefixes === true,
+    allowUnquotedExpansions,
+  );
   if (rawRest === undefined) return undefined;
-  const rest = rawRest.trim();
-  if (rest === "") return undefined;
-  const allowOuterSubst = options?.allowOuterCommandSubstitution === true;
+  const rest = trimLeadingHorizontalSpace(rawRest);
+  if (rest.trim() === "") return undefined;
+  const allowOuterSubst =
+    options?.allowOuterCommandSubstitution === true || allowUnquotedExpansions;
   let out = "";
   let quote: '"' | "'" | null = null;
   let consumedWord = false;
@@ -294,6 +542,8 @@ export function parseShellWrapperScript(
           index += 1;
         } else if (next === "\n") {
           index += 1;
+        } else if (next === "\r" && rest[index + 2] === "\n") {
+          index += 2;
         } else {
           out += `\\${next}`;
           index += 1;
@@ -311,27 +561,63 @@ export function parseShellWrapperScript(
     if (char === "\\") {
       const next = rest[index + 1];
       if (next === undefined) return undefined;
-      if (next !== "\n") out += next;
-      consumedWord = true;
+      if (next === "\r" && rest[index + 2] === "\n") {
+        index += 2;
+        continue;
+      }
+      if (next !== "\n") {
+        out += next;
+        consumedWord = true;
+      }
       index += 1;
       continue;
+    }
+    if (allowUnquotedExpansions) {
+      if (char === "$" && rest[index + 1] === "(") {
+        const end = scanBalancedDelimited(rest, index, "(", ")", 0);
+        if (end === undefined) return undefined;
+        out += rest.slice(index, end + 1);
+        consumedWord = true;
+        index = end;
+        continue;
+      }
+      if (char === "$" && rest[index + 1] === "{") {
+        const end = scanBalancedDelimited(rest, index, "{", "}", 0);
+        if (end === undefined) return undefined;
+        out += rest.slice(index, end + 1);
+        consumedWord = true;
+        index = end;
+        continue;
+      }
+      if (char === "`") {
+        const end = scanBalancedBacktick(rest, index);
+        if (end === undefined) return undefined;
+        out += rest.slice(index, end + 1);
+        consumedWord = true;
+        index = end;
+        continue;
+      }
     }
     if (/[\s;&|<>()]/u.test(char)) {
       if (!consumedWord) return undefined;
       break;
     }
-    if (/[$`*?[\]{}~#]/u.test(char)) return undefined;
+    if (/[$`*?[\]{}~#]/u.test(char)) {
+      if (!allowUnquotedExpansions || (char === "#" && !consumedWord)) return undefined;
+      out += char;
+      consumedWord = true;
+      continue;
+    }
     out += char;
     consumedWord = true;
   }
   if (quote !== null || !consumedWord) return undefined;
-  return {
-    script: out,
-    trailing: rest
-      .slice(index)
-      .replace(/^[ \t]+/u, "")
-      .trimEnd(),
-  };
+  const rawTrailing = rest.slice(index);
+  const trailing =
+    rawTrailing.trim() === ""
+      ? ""
+      : trimLeadingHorizontalSpace(rawTrailing).replace(/[ \t]+$/u, "");
+  return { script: out, trailing };
 }
 
 /**
@@ -341,7 +627,10 @@ export function parseShellWrapperScript(
  */
 export function unwrapShellWrapperScript(
   input: string,
-  options?: { readonly allowOuterCommandSubstitution?: boolean },
+  options?: {
+    readonly allowOuterCommandSubstitution?: boolean;
+    readonly allowUnquotedExpansions?: boolean;
+  },
 ): string {
   const parsed = parseShellWrapperScript(input, options);
   return parsed !== undefined && parsed.trailing === "" ? parsed.script : input;

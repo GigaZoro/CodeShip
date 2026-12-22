@@ -4,6 +4,7 @@ import {
 } from "@t3tools/contracts/chatAttachment";
 import * as Predicate from "effect/Predicate";
 
+import { unwrapShellWrapperScript } from "./commandLine.ts";
 import {
   HTML_RENDER_TOOL_NAME,
   readHtmlRenderReference,
@@ -341,7 +342,6 @@ export function toolOutputIndicatesFailure(text: string): boolean {
 }
 
 const SEARCH_COMMANDS = new Set(["rg", "grep", "egrep", "fgrep"]);
-const SHELL_WRAPPER_RE = /^(?:\/[^\s'"]+\/)?(?:ba|z|da)?sh\s+-[a-zA-Z]*c\s+([\s\S]+)$/;
 const SEARCH_ERROR_OUTPUT_RE =
   /^\s*(?:rg|grep|egrep|fgrep|git|fatal|error|zsh|bash|sh):|\b(?:invalid regex|regex parse error|permission denied|unrecognized option|unknown flag|unexpected argument)\b/im;
 const HARNESS_EXIT_HEADER_RE =
@@ -357,20 +357,10 @@ const GIT_GLOBAL_VALUE_FLAGS = new Set([
 ]);
 
 function unwrapShellCommand(raw: string): string {
-  const trimmed = raw.trim();
-  const match = SHELL_WRAPPER_RE.exec(trimmed);
-  if (!match?.[1]) return trimmed;
-  const arg = match[1].trim();
-  if (arg.length >= 2 && arg.startsWith("'") && arg.endsWith("'")) {
-    return arg.slice(1, -1).replaceAll("'\\''", "'").trim();
-  }
-  if (arg.length >= 2 && arg.startsWith('"') && arg.endsWith('"')) {
-    return arg
-      .slice(1, -1)
-      .replace(/\\(["\\$`])/g, "$1")
-      .trim();
-  }
-  return trimmed;
+  return unwrapShellWrapperScript(raw.trim(), {
+    allowOuterCommandSubstitution: true,
+    allowUnquotedExpansions: true,
+  }).trim();
 }
 
 /** Tokenize a shell line while tracking whether unquoted compound operators appear. */

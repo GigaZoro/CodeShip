@@ -5563,6 +5563,203 @@ describe("AcpAdapterV2", () => {
     }).pipe(Effect.provide(layerTest)),
   );
 
+  it.effect(
+    "records command_execution cwd for ACP subagent transcript tools and embedded terminals",
+    () =>
+      Effect.gen(function* () {
+        const childProcessSpawner = yield* ChildProcessSpawner.ChildProcessSpawner;
+        const path = yield* Path.Path;
+        const mockAgentPath = yield* path.fromFileUrl(
+          new URL("../../../scripts/acp-mock-agent.ts", import.meta.url),
+        );
+        type Runtime = AcpSessionRuntime.AcpSessionRuntime["Service"];
+        let handler: Parameters<Runtime["handleSessionUpdate"]>[0] | undefined;
+        let createTerminal: Parameters<Runtime["handleCreateTerminal"]>[0] | undefined;
+        const instanceId = ProviderInstanceId.make("acp-subagent-cwd");
+        const adapter = yield* makeAcpAdapterV2({
+          instanceId,
+          clientTerminals: { shellCommands: true },
+          selfInvocation: yield* resolveSelfInvocation(),
+          flavor: {
+            driver: ACP_TEST_DRIVER,
+            capabilities: AcpProviderCapabilitiesV2,
+            normalizeSessionUpdate: normalizeDevinSessionUpdate,
+            normalizeToolCall: normalizeDevinToolCall,
+            extractSubagentUpdate: extractDevinSubagentUpdate,
+            readSubagentTranscript: () =>
+              Effect.succeed([
+                {
+                  kind: "tool",
+                  itemId: "transcript-sed-cwd",
+                  toolCall: {
+                    toolCallId: "transcript-sed-cwd",
+                    title: "Run sed",
+                    kind: "execute",
+                    status: "completed",
+                    command: "sed -i 's/1/2/' index.ts",
+                    data: {
+                      rawInput: {
+                        command: "sed -i 's/1/2/' index.ts",
+                        cwd: " /tmp/acp-subagent-cwd ",
+                      },
+                    },
+                  },
+                },
+                {
+                  kind: "tool",
+                  itemId: "transcript-blank-cwd",
+                  toolCall: {
+                    toolCallId: "transcript-blank-cwd",
+                    title: "Run echo",
+                    kind: "execute",
+                    status: "completed",
+                    command: "echo ok",
+                    data: {
+                      rawInput: {
+                        command: "echo ok",
+                        cwd: "  \t ",
+                      },
+                    },
+                  },
+                },
+                {
+                  kind: "assistant_message",
+                  itemId: "transcript-done",
+                  text: "done",
+                },
+              ]),
+            makeRuntime: makeMockRuntime({
+              childProcessSpawner,
+              mockAgentPath,
+              wrapRuntime: (runtime) => ({
+                ...runtime,
+                handleSessionUpdate: (next) =>
+                  Effect.sync(() => {
+                    handler = next;
+                  }).pipe(Effect.andThen(runtime.handleSessionUpdate(next))),
+                handleCreateTerminal: (next) =>
+                  Effect.sync(() => {
+                    createTerminal = next;
+                  }).pipe(Effect.andThen(runtime.handleCreateTerminal(next))),
+                prompt: () =>
+                  Effect.gen(function* () {
+                    assert.isDefined(handler);
+                    assert.isDefined(createTerminal);
+                    const embeddedTerminal = yield* createTerminal(
+                      {
+                        sessionId: "mock-session-1",
+                        command: process.execPath,
+                        args: ["-e", ""],
+                        cwd: process.cwd(),
+                      },
+                      { requestId: "root-embedded-terminal", method: "terminal/create" },
+                    );
+                    const updates = [
+                      {
+                        sessionUpdate: "tool_call_update",
+                        toolCallId: "child-cwd",
+                        status: "in_progress",
+                        _meta: {
+                          "cognition.ai/subagent_started": {
+                            agentId: "child-cwd",
+                            title: "Edit file",
+                            task: "Run sed in /tmp/acp-subagent-cwd",
+                          },
+                        },
+                      },
+                      {
+                        sessionUpdate: "tool_call",
+                        toolCallId: "parent-embedded-cmd",
+                        title: "Run embedded terminal",
+                        kind: "execute",
+                        status: "completed",
+                        content: [{ type: "terminal", terminalId: embeddedTerminal.terminalId }],
+                      },
+                      {
+                        sessionUpdate: "tool_call_update",
+                        toolCallId: "child-cwd",
+                        status: "completed",
+                        _meta: {
+                          "cognition.ai/subagent_completed": {
+                            agentId: "child-cwd",
+                            success: true,
+                            summary: "done",
+                            depth: 1,
+                          },
+                        },
+                      },
+                    ] satisfies Array<EffectAcpSchema.SessionUpdate>;
+                    for (const update of updates)
+                      yield* handler({ sessionId: "mock-session-1", update });
+                    return { stopReason: "end_turn" as const };
+                  }),
+              }),
+            }),
+          },
+        });
+        const threadId = ThreadId.make("acp-subagent-cwd-parent");
+        const modelSelection = { instanceId, model: "default" };
+        const runtimePolicy = ProviderAdapter.ProviderAdapterV2RuntimePolicy.make({
+          runtimeMode: "full-access",
+          interactionMode: "default",
+          cwd: process.cwd(),
+        });
+        const runtime = yield* adapter.openSession({
+          threadId,
+          providerSessionId: ProviderSessionId.make("acp-subagent-cwd-session"),
+          modelSelection,
+          runtimePolicy,
+        });
+        const providerThread = yield* runtime.ensureThread({
+          threadId,
+          modelSelection,
+          runtimePolicy,
+        });
+        yield* runtime.startTurn(
+          makeTurnInput({
+            threadId,
+            providerThread,
+            instanceId,
+            runtimePolicy,
+            now: yield* DateTime.now,
+          }),
+        );
+        const events = Array.from(
+          yield* runtime.events.pipe(
+            Stream.takeUntil((event) => event.type === "turn.terminal"),
+            Stream.runCollect,
+          ),
+        );
+        const items = events.flatMap((event) =>
+          event.type === "turn_item.updated" ? [event.turnItem] : [],
+        );
+        const task = events
+          .flatMap((event) => (event.type === "subagent.updated" ? [event.subagent] : []))
+          .at(-1);
+        const childCommands = items.flatMap((item) =>
+          item.threadId === task?.childThreadId && item.type === "command_execution" ? [item] : [],
+        );
+        assert.equal(
+          childCommands.find((item) => item.input === "sed -i 's/1/2/' index.ts")?.cwd,
+          "/tmp/acp-subagent-cwd",
+        );
+        const childBlankCmd = childCommands.find((item) => item.input === "echo ok");
+        assert.isDefined(childBlankCmd);
+        assert.isUndefined(childBlankCmd?.cwd);
+        const parentEmbeddedCmd = items
+          .flatMap((item) =>
+            item.threadId === threadId &&
+            item.type === "command_execution" &&
+            item.nativeItemRef?.nativeId === "parent-embedded-cmd"
+              ? [item]
+              : [],
+          )
+          .at(-1);
+        assert.isDefined(parentEmbeddedCmd);
+        assert.equal(parentEmbeddedCmd?.cwd, process.cwd());
+      }).pipe(Effect.provide(layerTest)),
+  );
+
   it.effect("emits coalesced subagent text before a failed turn's terminal", () =>
     Effect.gen(function* () {
       const childProcessSpawner = yield* ChildProcessSpawner.ChildProcessSpawner;

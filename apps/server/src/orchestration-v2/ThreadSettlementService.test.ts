@@ -958,6 +958,8 @@ interface HarnessOptions {
   readonly park?: ParkedWork.ParkedWork["Service"]["park"];
   /** The git commits and pushes the threads' commands recorded. */
   readonly gitWrites?: ReadonlyArray<{ readonly input: string; readonly output: string }>;
+  /** True when the thread's git-write history was truncated or held malformed rows. */
+  readonly gitWritesCapped?: boolean;
 }
 
 const makeHarness = Effect.fn("makeThreadSettlementHarness")(function* (options: HarnessOptions) {
@@ -1243,7 +1245,7 @@ const makeHarness = Effect.fn("makeThreadSettlementHarness")(function* (options:
         Effect.succeed({
           commands: options.gitWrites ?? [],
           commandTaskFolders: [],
-          capped: false,
+          capped: options.gitWritesCapped ?? false,
         }),
       getThreadWorktreeBaseRef: (threadId) =>
         Effect.succeed(options.worktreeBaseRefs?.[threadId] ?? null),
@@ -2660,6 +2662,34 @@ describe("ThreadSettlementServiceV2 worker", () => {
             expect(yield* settledReasons(fixture)).toEqual([rule]);
           }).pipe(Effect.provide(fixture.layer));
         }),
+    );
+
+    it.effect("holds settlement when getThreadGitWrites reports capped history", () =>
+      Effect.gen(function* () {
+        yield* TestClock.setTime(Date.parse(NOW));
+        const thread = makeThread("elsewhere-capped", clean);
+        const fixture = yield* makeHarness({
+          snapshot: makeSnapshot([thread]),
+          settings: automaticRules.inactivity!.settings,
+          existingWorktreePaths: [clean.worktreePath],
+          gitWrites: [],
+          gitWritesCapped: true,
+        });
+        yield* Effect.gen(function* () {
+          const service = yield* ThreadSettlementService.ThreadSettlementServiceV2;
+          yield* startHarness(service, fixture.activation, fixture.snapshotReads);
+          expect(yield* settledReasons(fixture)).toEqual([]);
+          expect(
+            (yield* service.recentDecisions).map((decision) => ({
+              reason: decision.reason,
+              detail: decision.detail,
+            })),
+          ).toContainEqual({
+            reason: "unlanded-branch",
+            detail: "git write history was truncated or malformed",
+          });
+        }).pipe(Effect.provide(fixture.layer));
+      }),
     );
 
     it.effect("holds without a finding while a repository cannot be listed", () =>
