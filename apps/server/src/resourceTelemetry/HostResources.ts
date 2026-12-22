@@ -11,6 +11,7 @@ import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Latch from "effect/Latch";
 import * as Layer from "effect/Layer";
+import * as Schema from "effect/Schema";
 import { landingCheckoutsRoot } from "@t3tools/shared/machineCheckPolicy";
 import * as Path from "effect/Path";
 import {
@@ -23,6 +24,11 @@ import { ChildProcess, ChildProcessSpawner } from "effect/process";
 
 import * as ServerConfig from "../config.ts";
 import { DiskSpaceCheckError } from "../persistence/DatabaseMaintenance.ts";
+
+class WorkspaceCapacityCheckError extends Schema.TaggedError<WorkspaceCapacityCheckError>()(
+  "WorkspaceCapacityCheckError",
+  { cause: Schema.Defect() },
+) {}
 
 export class HostResources extends Context.Service<
   HostResources,
@@ -498,10 +504,14 @@ export const makeWorkspaceDiskCheck = Effect.gen(function* () {
         }
         return null;
       },
-      catch: () => unavailable(reads[0]!.volume),
+      catch: (cause) => new WorkspaceCapacityCheckError({ cause }),
     }).pipe(
-      Effect.catch((failure) =>
-        Effect.logError("Could not verify workspace disk reservations").pipe(Effect.as(failure)),
+      Effect.catch((error) =>
+        Effect.logError("Could not verify workspace disk reservations", {
+          cause: error.cause,
+          operation,
+          folder: ledgerFolders.get(statfs),
+        }).pipe(Effect.as(operation === "existing" ? null : unavailable(reads[0]!.volume))),
       ),
     );
     return result;

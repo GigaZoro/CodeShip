@@ -532,9 +532,11 @@ export const installWorktreeDependencies = async (
 // The archive lives beside the original proof so existing release checks keep
 // the Git registration until a tools consumer has taken the install back.
 const idleName = "t3-idle-install-v1";
+const idleStagePrefix = `${idleName}-stage-`;
 const archiveName = "dependencies.tar.gz";
 const receiptName = "receipt";
 const restoreJournalName = "restore-journal.json";
+const releaseJournalName = "release-journal.json";
 type SetupProofRecord = NonNullable<Awaited<ReturnType<typeof readSetupProof>>>;
 type SealedSetupTrees = Awaited<ReturnType<typeof sealSetupTrees>>;
 interface RestoreJournal {
@@ -545,6 +547,54 @@ interface RestoreJournal {
   readonly next: SetupProofRecord;
   readonly roots: Record<string, SealedSetupTrees>;
 }
+interface ReleaseJournal {
+  readonly v: 1;
+  readonly phase: "moving" | "removing-original";
+  readonly names: readonly string[];
+}
+
+const isSafeInstallName = (name: unknown): name is string =>
+  typeof name === "string" &&
+  name.length > 0 &&
+  !NodePath.isAbsolute(name) &&
+  !name.split(/[\\/]/).includes("..");
+
+const isReleaseJournal = (value: unknown): value is ReleaseJournal => {
+  if (!value || typeof value !== "object") return false;
+  const candidate = value as Record<string, unknown>;
+  return (
+    candidate.v === 1 &&
+    (candidate.phase === "moving" || candidate.phase === "removing-original") &&
+    Array.isArray(candidate.names) &&
+    candidate.names.length > 0 &&
+    candidate.names.every(isSafeInstallName)
+  );
+};
+
+const writeReleaseJournal = async (folder: string, journal: ReleaseJournal) => {
+  const temp = NodePath.join(folder, `${releaseJournalName}.tmp`);
+  const target = NodePath.join(folder, releaseJournalName);
+  await NodeFSP.writeFile(temp, JSON.stringify(journal), { mode: 0o600, flush: true });
+  await syncSetupPath(temp);
+  await NodeFSP.rename(temp, target);
+  await syncSetupPath(folder);
+};
+
+const readReleaseJournal = async (folder: string): Promise<ReleaseJournal | null> => {
+  const file = NodePath.join(folder, releaseJournalName);
+  const stat = await NodeFSP.lstat(file).catch(missingSetupPath);
+  if (!stat) return null;
+  if (!stat.isFile() || stat.nlink !== 1 || stat.size > 256 * 1024)
+    throw new Error("Unknown offline setup release journal");
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(await NodeFSP.readFile(file, "utf8"));
+  } catch {
+    throw new Error("Unreadable offline setup release journal");
+  }
+  if (!isReleaseJournal(parsed)) throw new Error("Invalid offline setup release journal");
+  return parsed;
+};
 
 const isRestoreJournal = (value: unknown): value is RestoreJournal => {
   if (!value || typeof value !== "object") return false;
@@ -656,6 +706,136 @@ const lockOfflineInstall = async (folder: string, create = false) => {
   }
 };
 
+const sweepAbandonedIdleStaging = async (admin: string) => {
+  let entries: string[];
+  try {
+    entries = await NodeFSP.readdir(admin);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return;
+    throw error;
+  }
+  for (const name of entries) {
+    if (!name.startsWith(idleStagePrefix)) continue;
+    const stageDir = NodePath.join(admin, name);
+    const stat = await NodeFSP.lstat(stageDir).catch(missingSetupPath);
+    if (!stat || !stat.isDirectory() || (stat.mode & 0o077) !== 0) continue;
+    const lockFile = NodePath.join(stageDir, lockName);
+    if (await hasSetupEntry(lockFile)) {
+      let lock: NodeSqlite.DatabaseSync;
+      try {
+        lock = await lockOfflineInstall(stageDir);
+      } catch {
+        // Busy (live release building here) or unreadable; leave untouched.
+        continue;
+      }
+      try {
+        await NodeFSP.rm(stageDir, { recursive: true, force: true });
+      } finally {
+        lock.close();
+      }
+    } else if ((await NodeFSP.readdir(stageDir)).length === 0) {
+      await NodeFSP.rmdir(stageDir).catch(() => {});
+    }
+  }
+};
+
+// Reconciles an interrupted release or abandoned receiptless folder while holding `folder/operation`.
+// Returns "removed" when `folder` was removed (and `lock` closed), or "present" when `folder` stays.
+const reconcileLockedIdleFolder = async (
+  admin: string,
+  worktree: string,
+  folder: string,
+  lock: NodeSqlite.DatabaseSync,
+): Promise<"removed" | "present"> => {
+  const detached = NodePath.join(admin, `${idleName}-original`);
+  const releaseJournal = await readReleaseJournal(folder);
+  if (releaseJournal) {
+    if (releaseJournal.phase === "removing-original") {
+      await NodeFSP.rm(detached, { recursive: true, force: true });
+      await NodeFSP.rm(NodePath.join(folder, `${releaseJournalName}.tmp`), { force: true });
+      await NodeFSP.rm(NodePath.join(folder, releaseJournalName), { force: true });
+      await syncSetupPath(folder);
+      return "present";
+    }
+    const detachedStat = await NodeFSP.lstat(detached).catch(missingSetupPath);
+    if (detachedStat) {
+      if (!detachedStat.isDirectory() || (detachedStat.mode & 0o077) !== 0)
+        throw new Error("Unverified offline setup backup");
+      const worktreeDev = (await NodeFSP.lstat(worktree, { bigint: true })).dev;
+      for (const name of [...releaseJournal.names].reverse()) {
+        const src = NodePath.join(detached, name);
+        const dst = NodePath.join(worktree, name);
+        const srcStat = await NodeFSP.lstat(src).catch(missingSetupPath);
+        if (!srcStat) continue;
+        if (!srcStat.isDirectory()) throw new Error("Setup target changed");
+        if (await hasSetupEntry(dst)) continue;
+        if (
+          !(await setupLinkParent(worktree, name, worktreeDev)) ||
+          !(await setupLinkParent(detached, name, worktreeDev))
+        )
+          throw new Error("Setup target changed");
+        await NodeFSP.rename(src, dst);
+      }
+      await NodeFSP.rm(detached, { recursive: true, force: true });
+    }
+    try {
+      await NodeFSP.rm(folder, { recursive: true, force: true });
+    } finally {
+      lock.close();
+    }
+    return "removed";
+  }
+  const hasRestoreJournal = await hasSetupEntry(NodePath.join(folder, restoreJournalName));
+  const hasReceipt = await hasSetupEntry(NodePath.join(folder, receiptName));
+  if (!hasRestoreJournal && !hasReceipt) {
+    if (await hasSetupEntry(detached)) throw new Error("Incomplete offline setup");
+    try {
+      await NodeFSP.rm(folder, { recursive: true, force: true });
+    } finally {
+      lock.close();
+    }
+    return "removed";
+  }
+  return "present";
+};
+
+export const reconcileIdleInstall = async (
+  projectRoot: string,
+  worktree: string,
+): Promise<boolean> => {
+  if (windowsSetupHost) return false;
+  const ctx = await setupCheckout(worktree, projectRoot);
+  if (!ctx) return false;
+  await sweepAbandonedIdleStaging(ctx.admin);
+  const folder = NodePath.join(ctx.admin, idleName);
+  const info = await NodeFSP.lstat(folder).catch(missingSetupPath);
+  if (!info) return false;
+  if (
+    !info.isDirectory() ||
+    (info.mode & 0o077) !== 0 ||
+    (await NodeFSP.realpath(folder)) !== NodePath.join(ctx.admin, idleName)
+  )
+    return false;
+  if ((await NodeFSP.readdir(folder)).length === 0) {
+    await NodeFSP.rmdir(folder).catch(() => {});
+    return true;
+  }
+  let lock: NodeSqlite.DatabaseSync;
+  try {
+    lock = await lockOfflineInstall(folder);
+  } catch {
+    return false;
+  }
+  let closed = false;
+  try {
+    const state = await reconcileLockedIdleFolder(ctx.admin, worktree, folder, lock);
+    closed = state === "removed";
+    return closed;
+  } finally {
+    if (!closed) lock.close();
+  }
+};
+
 const withIdleInstall = async <T>(
   projectRoot: string,
   worktree: string,
@@ -668,6 +848,8 @@ const withIdleInstall = async <T>(
   const pointer = /^gitdir: (.+)\r?\n?$/.exec(await NodeFSP.readFile(gitFile, "utf8"));
   if (!pointer) return null;
   const folder = NodePath.join(NodePath.resolve(worktree, pointer[1]!), idleName);
+  const adminFromGitFile = NodePath.dirname(folder);
+  await sweepAbandonedIdleStaging(adminFromGitFile);
   const info = await NodeFSP.lstat(folder).catch(missingSetupPath);
   if (!info) return null;
   const ctx = await setupCheckout(worktree, projectRoot);
@@ -690,11 +872,17 @@ const withIdleInstall = async <T>(
     }
   }
   const lock = await lockOfflineInstall(folder);
+  let closed = false;
   try {
+    const state = await reconcileLockedIdleFolder(ctx.admin, worktree, folder, lock);
+    if (state === "removed") {
+      closed = true;
+      return null;
+    }
     const receipt = await readIdleReceipt(ctx.admin, projectRoot, worktree, folder);
     return receipt ? await use(receipt) : null;
   } finally {
-    lock.close();
+    if (!closed) lock.close();
   }
 };
 
@@ -831,11 +1019,24 @@ const moveInstall = async (
   }
 };
 
+export interface ReleaseIdleInstallOptions {
+  /** Test-only hook for injecting hard-crash boundaries during release. */
+  readonly onStage?: (
+    stage:
+      | "after-archive"
+      | "after-publish"
+      | "after-first-move"
+      | "after-all-moves"
+      | "after-removing-original-journal",
+  ) => Promise<void> | void;
+}
+
 export const releaseIdleInstall = async (
   projectRoot: string,
   worktree: string,
   beforeRemove: () => Promise<boolean>,
   reserveCopy?: (bytes: number) => Promise<boolean>,
+  options?: ReleaseIdleInstallOptions,
 ) => {
   if (
     windowsSetupHost ||
@@ -845,6 +1046,7 @@ export const releaseIdleInstall = async (
     return false;
   const ctx = await setupCheckout(worktree, projectRoot);
   if (!ctx) return false;
+  await reconcileIdleInstall(projectRoot, worktree);
   const folder = NodePath.join(ctx.admin, idleName);
   if (await hasSetupEntry(folder)) return false;
   const proof = await readSetupProof(ctx.admin, projectRoot, worktree);
@@ -872,34 +1074,57 @@ export const releaseIdleInstall = async (
   const { bavail, bsize } = await NodeFSP.statfs(ctx.admin);
   if (!(bavail * bsize >= needed) || (reserveCopy && !(await reserveCopy(needed)))) return false;
 
-  const archive = NodePath.join(folder, archiveName);
-  const receipt = NodePath.join(folder, receiptName);
-  const trial = NodePath.join(folder, "trial");
   const detached = NodePath.join(ctx.admin, idleName + "-original");
   if (await hasSetupEntry(detached)) return false;
-  await NodeFSP.mkdir(folder, { mode: 0o700 });
-  const lock = await lockOfflineInstall(folder, true);
+  const staging = NodePath.join(ctx.admin, `${idleStagePrefix}${NodeCrypto.randomUUID()}`);
+  const stagingArchive = NodePath.join(staging, archiveName);
+  const stagingReceipt = NodePath.join(staging, receiptName);
+  const trial = NodePath.join(staging, "trial");
+  const archive = NodePath.join(folder, archiveName);
+  const receipt = NodePath.join(folder, receiptName);
+  await NodeFSP.mkdir(staging, { mode: 0o700 });
+  const lock = await lockOfflineInstall(staging, true);
+  let published = false;
   let retain = false;
+  let hookError: unknown = null;
   let archiveStamp: NodeFS.BigIntStats | undefined;
   let receiptStamp: NodeFS.BigIntStats | undefined;
+  const runHook = async (
+    stage: Parameters<NonNullable<ReleaseIdleInstallOptions["onStage"]>>[0],
+  ) => {
+    if (!options?.onStage) return;
+    try {
+      await options.onStage(stage);
+    } catch (error) {
+      // A test-injected crash hook aborts without in-memory rollback to mirror a hard SIGKILL.
+      hookError = error;
+      throw error;
+    }
+  };
   try {
-    await archiveStep(worktree, ["-czf", archive, "--", ...names], signal);
-    archiveStamp = await syncSetupPath(archive);
+    await archiveStep(worktree, ["-czf", stagingArchive, "--", ...names], signal);
+    archiveStamp = await syncSetupPath(stagingArchive);
     if (Number(archiveStamp.blocks) * 512 + 4096 >= 0.8 * copy.uniqueBytes) return false;
-    const hash = await archiveDigest(archive);
+    await runHook("after-archive");
+    const hash = await archiveDigest(stagingArchive);
     await NodeFSP.mkdir(trial);
-    await archiveStep(trial, ["-xpf", archive], signal);
+    await archiveStep(trial, ["-xpf", stagingArchive], signal);
     if ((await inspectInstallCopy(trial, proof, signal, false))?.digest !== copy.digest)
       return false;
     await NodeFSP.rm(trial, { recursive: true });
     await NodeFSP.writeFile(
-      receipt,
+      stagingReceipt,
       [proof.marker.trim(), copy.digest, hash, copy.peakBytes].join("\n"),
       { mode: 0o600, flag: "wx", flush: true },
     );
-    receiptStamp = await syncSetupPath(receipt);
-    await syncSetupPath(folder);
+    receiptStamp = await syncSetupPath(stagingReceipt);
+    // Journal the move phase before publishing so any crash before verification rolls back cleanly.
+    await writeReleaseJournal(staging, { v: 1, phase: "moving", names });
+    await syncSetupPath(staging);
+    await NodeFSP.rename(staging, folder);
     await syncSetupPath(ctx.admin);
+    published = true;
+    await runHook("after-publish");
     if (
       !(await inputsIntact()) ||
       !(await intact()) ||
@@ -911,10 +1136,15 @@ export const releaseIdleInstall = async (
     await NodeFSP.mkdir(detached, { mode: 0o700 });
     for (const name of names)
       await NodeFSP.mkdir(NodePath.dirname(NodePath.join(detached, name)), { recursive: true });
-    retain = true;
-    const undo = await moveInstall(worktree, detached, names);
+    const undo = await moveInstall(worktree, detached, names, async (_name, index) => {
+      if (index === 0 && names.length > 1) {
+        await runHook("after-first-move");
+      }
+    });
     let verified = false;
+    let crashedAfterMove = false;
     try {
+      await runHook("after-all-moves");
       verified =
         (await inspectInstallCopy(detached, proof, signal, "detached"))?.digest === copy.digest &&
         (await archiveDigest(archive)) === hash &&
@@ -922,24 +1152,31 @@ export const releaseIdleInstall = async (
         (await beforeRemove()) &&
         (await unchanged(receipt, receiptStamp)) &&
         (await unchanged(archive, archiveStamp));
+    } catch (error) {
+      if (error === hookError) crashedAfterMove = true;
+      throw error;
     } finally {
-      if (!verified) {
+      if (!verified && !crashedAfterMove) {
         await undo();
         await NodeFSP.rm(detached, { recursive: true });
-        retain = false;
       }
     }
     if (!verified) return false;
-    await NodeFSP.rm(detached, { recursive: true });
+    retain = true;
+    await writeReleaseJournal(folder, { v: 1, phase: "removing-original", names });
+    await runHook("after-removing-original-journal");
+    await NodeFSP.rm(detached, { recursive: true, force: true });
+    await NodeFSP.rm(NodePath.join(folder, `${releaseJournalName}.tmp`), { force: true });
+    await NodeFSP.rm(NodePath.join(folder, releaseJournalName), { force: true });
+    await syncSetupPath(folder);
     return true;
   } finally {
-    lock.close();
-    if (!retain) {
-      await NodeFSP.rm(trial, { recursive: true, force: true });
-      if (archiveStamp && (await unchanged(archive, archiveStamp))) await NodeFSP.unlink(archive);
-      if (receiptStamp && (await unchanged(receipt, receiptStamp))) await NodeFSP.unlink(receipt);
-      await NodeFSP.unlink(NodePath.join(folder, lockName));
-      await NodeFSP.rmdir(folder);
+    try {
+      if (!retain && hookError === null) {
+        await NodeFSP.rm(published ? folder : staging, { recursive: true, force: true });
+      }
+    } finally {
+      lock.close();
     }
   }
 };
