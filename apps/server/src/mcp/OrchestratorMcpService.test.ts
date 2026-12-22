@@ -14891,6 +14891,20 @@ describe("OrchestratorMcpService capacity and automatic placement", () => {
             },
             nowMs,
           );
+          // Second place for the same idle requester in the same repo -> publishes slots: 1 (no duplicate wake).
+          yield* reservations.register(
+            {
+              requesterThreadId: idleRoot,
+              projectId: ProjectId.make("project:codeship-second"),
+              repositoryKeys: ["github.com/gigazoro/codeship"],
+              slots: 1,
+              seats: 1,
+              scopeKey: "AB#13471-second",
+              createsWorktree: true,
+              waitsForSeat: false,
+            },
+            nowMs + 500,
+          );
           // Active parent waiting only for a machine seat for a unit-joining delegate -> publishes slots: 0.
           yield* reservations.register(
             {
@@ -14916,6 +14930,7 @@ describe("OrchestratorMcpService capacity and automatic placement", () => {
             })),
             [
               { threadId: idleRoot, slots: 2, scopeKey: "AB#13471" },
+              { threadId: idleRoot, slots: 1, scopeKey: "AB#13471-second" },
               { threadId: activeParent, slots: 0, scopeKey: undefined },
             ],
           );
