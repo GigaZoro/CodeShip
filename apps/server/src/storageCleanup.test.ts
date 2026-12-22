@@ -3440,6 +3440,58 @@ it.effect("requires the approved child's result and a completed parent run that 
   }).pipe(Effect.provide(SqlitePersistence.layerMemory)),
 );
 
+it.effect("accepts a delivered wake that names the delegate's child thread", () =>
+  Effect.gen(function* () {
+    const sql = yield* SqlClient.SqlClient;
+    const taskId = NodeId.make("node:delegated-task:command:child-thread-wake");
+    const child = shell({
+      id: ThreadId.make("child"),
+      lineage: {
+        parentThreadId: ThreadId.make("parent"),
+        rootThreadId: ThreadId.make("parent"),
+        relationshipToParent: "subagent",
+      },
+      forkedFrom: { type: "node", nodeId: taskId },
+    });
+    const run = RunId.make("child-run");
+    const consumed = () => StorageCleanup.familyDelegateResultConsumed(sql, child, run);
+    const now = DateTime.formatIso(at(0));
+    yield* sql`INSERT INTO orchestration_v2_projection_runs
+      (run_id, thread_id, ordinal, provider, status, requested_at, completed_at, payload_json)
+      VALUES (${run}, 'child', 1, 'test', 'completed', ${now}, ${now}, '{}'),
+        ('spawner', 'parent', 1, 'test', 'completed', ${now}, ${now}, '{}'),
+        ('reader', 'parent', 2, 'test', 'completed', ${now}, ${now}, '{"userMessageId":"wake"}')`;
+    yield* sql`INSERT INTO orchestration_v2_projection_subagents
+      (subagent_id, thread_id, run_id, parent_node_id, provider, child_thread_id, origin,
+       status, completed_at, updated_at, payload_json, completion_delivery_state)
+      VALUES (${taskId},'parent','spawner','root','test','child','app_owned','completed',${now},${now},
+        '{"title":"Review","result":"Done","completionDelivery":{"state":"delivered","observedByRunId":null}}','delivered')`;
+    yield* sql`INSERT INTO orchestration_v2_projection_context_transfers
+      (context_transfer_id, source_thread_id, target_thread_id, target_run_id, type, status, updated_at, payload_json)
+      VALUES ('transfer','child','parent','spawner','subagent_result','consumed',${now},${JSON.stringify({ sourcePoint: { runId: run } })})`;
+    const wake = (text: string) =>
+      JSON.stringify({
+        createdBy: "agent",
+        creationSource: "server",
+        text,
+        delegatedCompletion: { parentRunId: "spawner", taskIds: [taskId] },
+      });
+    yield* sql`INSERT INTO orchestration_v2_projection_messages
+      (message_id, thread_id, run_id, role, streaming, created_at, updated_at, payload_json)
+      VALUES ('wake','parent','reader','user',0,${now},${now},${wake(
+        `Delegated task ${taskId} (Review) in child thread child [completed]:\nDone`,
+      )})`;
+    expect(yield* consumed()).toBe(true);
+    const setWake = (text: string) =>
+      sql`UPDATE orchestration_v2_projection_messages SET payload_json = ${wake(text)} WHERE message_id = 'wake'`;
+    // Wakes written before the label named the child thread.
+    yield* setWake(`Delegated task ${taskId} (Review) [completed]:\nDone`);
+    expect(yield* consumed()).toBe(true);
+    yield* setWake(`Delegated task ${taskId} (Review) in child thread other [completed]:\nDone`);
+    expect(yield* consumed()).toBe(false);
+  }).pipe(Effect.provide(SqlitePersistence.layerMemory)),
+);
+
 it.effect("binds explicit reads and inline wakes to the saved child's published result", () =>
   Effect.gen(function* () {
     const sql = yield* SqlClient.SqlClient;

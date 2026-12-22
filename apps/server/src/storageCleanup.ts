@@ -582,22 +582,25 @@ const taskWakeConsumed = Effect.fn("StorageCleanup.taskWakeConsumed")(function* 
         title: string | null;
         result: string | null;
         command: string | null;
+        childThreadId: ThreadId | null;
       }>`
           SELECT t.subagent_id AS id, t.status, json_extract(t.payload_json, '$.title') AS title,
-            json_extract(t.payload_json, '$.result') AS result, json_extract(t.payload_json, '$.command') AS command
+            json_extract(t.payload_json, '$.result') AS result, json_extract(t.payload_json, '$.command') AS command,
+            t.child_thread_id AS childThreadId
           FROM json_each(${wake.taskIds}) member
           JOIN orchestration_v2_projection_subagents t ON t.subagent_id = member.value
           WHERE t.thread_id = ${task.threadId} AND t.run_id = ${task.spawningRun}
           ORDER BY member.key
         `.pipe(NodeSqliteClient.readOnly);
       if (members.length !== wake.taskCount) continue;
-      const inline = new Set<string>();
-      const text = Orchestrator.delegatedCompletionWakeDetail(
-        members.map((member) => member.id),
-        members,
-        inline,
-      );
-      if (text === wake.text && inline.has(task.id)) return true;
+      const memberIds = members.map((member) => member.id);
+      // Wakes written before 2026-11-19 (#39297) did not name the child thread.
+      const unthreaded = members.map((member) => ({ ...member, childThreadId: null }));
+      for (const labelled of [members, unthreaded]) {
+        const inline = new Set<string>();
+        const text = Orchestrator.delegatedCompletionWakeDetail(memberIds, labelled, inline);
+        if (text === wake.text && inline.has(task.id)) return true;
+      }
       // Migration 091 compacted structured IDs but left the original notification text intact.
       const member = members[0];
       if (
@@ -612,9 +615,10 @@ const taskWakeConsumed = Effect.fn("StorageCleanup.taskWakeConsumed")(function* 
       const displayedId = /^(?:Delegated task|Command) (node:\S+) /.exec(wake.text)?.[1];
       if (!displayedId || displayedId === task.id || compactLegacyId(displayedId) !== task.id)
         continue;
+      const inline = new Set<string>();
       const originalText = Orchestrator.delegatedCompletionWakeDetail(
         [displayedId],
-        [{ ...member, id: displayedId }],
+        [{ ...member, id: displayedId, childThreadId: null }],
         inline,
       );
       if (originalText === wake.text && inline.has(displayedId)) return true;
