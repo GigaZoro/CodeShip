@@ -5,6 +5,10 @@ name: Web scenarios (fork)
 # scenario once a day. A run per push would hold the hosted runners that a
 # landing's Windows check waits for: the account has 20, and each push already
 # asks for that many. iOS scenarios need a simulator pool and do not run here.
+#
+# A shard that finds failures still passes. Verdict runs those files again on a
+# fresh runner and fails only for the ones that fail twice, so a slow runner does
+# not turn the day red.
 
 on:
   schedule:
@@ -17,6 +21,16 @@ permissions:
 concurrency:
   group: web-scenarios-fork-${{ github.ref }}
   cancel-in-progress: false
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  # The titles of the scenarios that did not pass, with their files.
+  FAILURES: >-
+    .run.results[] | select(.status | IN("failed", "timed-out", "interrupted"))
+    | "\(.file)\t\(.titlePath | join(" > "))"
 
 jobs:
   web:
@@ -42,27 +56,111 @@ jobs:
       - name: Install Chromium
         run: node scripts/node_modules/playwright-core/cli.js install --with-deps --only-shell chromium
 
-      # One retry tells a slow runner from a broken scenario: e2e reports the
-      # first as flaky and passes, the second as failed.
+      # The step's own limit fails it, so a hung shard still uploads what it has.
+      # An exit code above 1 means the run broke, and Verdict cannot trust it.
       - name: Run
-        run: >-
-          vp run scenarios --target web
-          --shard ${{ matrix.shard }}/${{ strategy.job-total }}
-          --retries 1 --video retain-on-failure --trace retain-on-failure
+        id: run
+        timeout-minutes: 55
+        working-directory: scripts
+        run: |
+          vp run scenarios --target web --shard ${{ matrix.shard }}/${{ strategy.job-total }} \
+            --video retain-on-failure --trace retain-on-failure || true
+          jq -e '.run.exitCode <= 1' .e2e/report.json
+          jq -r "$FAILURES" .e2e/report.json > .e2e/failures.tsv
+          if [ -s .e2e/failures.tsv ]; then echo "failures=true" >> "$GITHUB_OUTPUT"; fi
 
-      - name: Summarize
-        if: always()
-        run: if [ -f scripts/.e2e/summary.md ]; then cat scripts/.e2e/summary.md >> "$GITHUB_STEP_SUMMARY"; fi
-
-      - name: Keep the failures' screenshots, videos and traces
-        if: failure()
+      - name: Keep the failures and their screenshots, videos and traces
+        if: ${{ failure() || steps.run.outputs.failures == 'true' }}
         uses: actions/upload-artifact@v7
         with:
           name: web-scenarios-${{ matrix.shard }}
           path: |
-            scripts/.e2e/summary.md
+            scripts/.e2e/failures.tsv
             scripts/.e2e/report.json
             scripts/.e2e/app.log
             scripts/.e2e/results/
           include-hidden-files: true
           retention-days: 7
+
+  verdict:
+    name: Verdict
+    needs: web
+    if: ${{ !cancelled() && github.repository != 'pingdotgg/t3code' }}
+    permissions:
+      actions: read
+      contents: read
+    runs-on: ubuntu-24.04
+    timeout-minutes: 75
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+        with:
+          sparse-checkout: |
+            /*
+            !/.repos/
+          sparse-checkout-cone-mode: false
+
+      - name: Collect the failures
+        uses: actions/download-artifact@v8
+        with:
+          pattern: web-scenarios-*
+          path: ${{ runner.temp }}/shards
+
+      - name: List the files to run again
+        id: again
+        run: |
+          mkdir -p "$RUNNER_TEMP/shards"
+          find "$RUNNER_TEMP/shards" -name failures.tsv -exec cat {} + | sort -u > "$RUNNER_TEMP/failures.tsv"
+          cut -f1 "$RUNNER_TEMP/failures.tsv" | sort -u | tee "$RUNNER_TEMP/files.txt"
+          if [ -s "$RUNNER_TEMP/files.txt" ]; then echo "files=true" >> "$GITHUB_OUTPUT"; fi
+
+      - if: steps.again.outputs.files == 'true'
+        uses: ./.github/actions/setup-ci-deps
+
+      - name: Install Chromium
+        if: steps.again.outputs.files == 'true'
+        run: node scripts/node_modules/playwright-core/cli.js install --with-deps --only-shell chromium
+
+      - name: Run the failed files again
+        if: steps.again.outputs.files == 'true'
+        timeout-minutes: 55
+        working-directory: scripts
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mapfile -t files < "$RUNNER_TEMP/files.txt"
+          vp run scenarios --target web "${files[@]}" \
+            --video retain-on-failure --trace retain-on-failure || true
+          jq -e '.run.exitCode <= 1' .e2e/report.json
+          jq -r "$FAILURES" .e2e/report.json | sort -u > .e2e/failures.tsv
+          green=$(gh run list -R "$GITHUB_REPOSITORY" -w "$GITHUB_WORKFLOW" -b "$GITHUB_REF_NAME" \
+            -s success -L 1 --json headSha --jq '.[0].headSha // "none yet"')
+          while IFS=$'\t' read -r file title; do
+            echo "::error file=scripts/$file,title=Web scenario failed::$file > $title (last green run: $green)"
+          done < .e2e/failures.tsv
+          comm -23 "$RUNNER_TEMP/failures.tsv" .e2e/failures.tsv | while IFS=$'\t' read -r file title; do
+            echo "::warning file=scripts/$file,title=Flaky web scenario::$file > $title (passed on the second runner)"
+          done
+          [ ! -s .e2e/failures.tsv ]
+
+      - name: Keep the second run's screenshots, videos and traces
+        if: ${{ failure() }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: verdict
+          path: |
+            scripts/.e2e/report.json
+            scripts/.e2e/app.log
+            scripts/.e2e/results/
+          include-hidden-files: true
+          retention-days: 7
+
+      - name: Every shard finished
+        if: always()
+        env:
+          SHARDS: ${{ needs.web.result }}
+        run: |
+          if [ "$SHARDS" != success ]; then
+            echo "::error title=Web scenario shard did not finish::A shard ended as $SHARDS, so its scenarios have no result."
+            exit 1
+          fi
