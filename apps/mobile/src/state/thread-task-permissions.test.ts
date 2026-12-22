@@ -27,6 +27,7 @@ import {
   sendApprovalFeedback,
 } from "@t3tools/client-runtime/state/thread-requests";
 import { DateTime } from "effect";
+import { Cause } from "effect";
 import { AsyncResult, type Atom } from "effect/reactivity";
 import { beforeEach, describe, expect, it, vi } from "vite-plus/test";
 
@@ -607,6 +608,21 @@ describe("mobile task permissions", () => {
       environmentId: "secondary",
       input: { threadId: "thread", requestId: "approval", decision: "accept" },
     });
+  });
+
+  it("says why the server refused an approval answer", async () => {
+    state.grantedEnvironments.add("secondary");
+    state.approve.mockResolvedValue(
+      AsyncResult.failure(Cause.fail(new Error("This request has already been answered."))),
+    );
+    await useSelectedThreadRequests().onRespondToApproval(
+      RuntimeRequestId.make("approval"),
+      "decline",
+    );
+    expect(Alert.alert).toHaveBeenCalledExactlyOnceWith(
+      "Failed to submit approval decision.",
+      "This request has already been answered.",
+    );
   });
 
   it("keeps answer drafts editable after revocation while blocking their submission", async () => {
