@@ -5713,7 +5713,7 @@ describe("RepoConcurrencyAdmission blocker reservations (AB#13471)", () => {
         const statfs = async () => ({
           blocks: 2 * GIB,
           bsize: 1,
-          bavail: troubled && cause === "disk" ? GIB / 2 : GIB,
+          bavail: troubled && cause === "disk" ? 0 : GIB,
         });
         return Effect.gen(function* () {
           const reservations = yield* RepoSlotReservations.RepoSlotReservations;
