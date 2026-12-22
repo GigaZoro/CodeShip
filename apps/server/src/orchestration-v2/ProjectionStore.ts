@@ -1,5 +1,6 @@
 import { recordFixClaim } from "../failures/contracts.ts";
 import { freezeTurnIdentities } from "../failures/turnIdentity.ts";
+import { peerReceivedResult } from "../peer/DelegateResultReceipt.ts";
 import { threadWork } from "@t3tools/contracts/orchestrationV2";
 import { AgentSessionSource } from "@t3tools/contracts/agentSessions";
 import { CODEX_WORKSPACE_ROUTING_FAILURE_CODE } from "../provider/CodexWorkspaceRouting.ts";
@@ -32,6 +33,7 @@ import {
   AUTH_REFRESH_FAILED_FAILURE_CODE,
   AUTHENTICATION_FAILED_FAILURE_CODE,
   countOlderSettledFolders,
+  currentParkedWork,
   IDLE_COMPACTION_TEXT,
   idleCompactionOf,
   isQueuedProviderThreadPlaceholder,
@@ -450,6 +452,10 @@ export type ProjectionSettlementCandidate = Pick<
     readonly parentDone: boolean;
     /** No chat up a subagent's delegation chain can still take its work. True for any other chat. */
     readonly delegatorsDone: boolean;
+    /** The parent currently has an active run (or unreadable row), so parking waits. */
+    readonly parentActive: boolean;
+    /** The launching peer cryptographically confirmed this completed remote run's result. */
+    readonly peerResultConfirmed: boolean;
     /** Names that result by task and content, since a result can change under the same completedAt. */
     readonly parentResultKey: string | null;
     /** Latest user or MCP agent message; automatic server and provider wakes are excluded. */
@@ -2123,6 +2129,7 @@ type SettlementThreadRow = Pick<
   readonly parent_result_at: string | null;
   readonly parent_done: number;
   readonly delegators_done: number;
+  readonly parent_active: number;
   readonly parent_result_task_id: string | null;
   readonly parent_result_text: string | null;
 };
@@ -2945,6 +2952,7 @@ export function threadShellFromProjection(
     settledOverride: projection.thread.settledOverride,
     settledAt: projection.thread.settledAt,
     settledReason: projection.thread.settledReason ?? null,
+    parkedWork: currentParkedWork(projection.thread),
     unsettledAt: projection.thread.unsettledAt ?? null,
     snoozedUntil: projection.thread.snoozedUntil ?? null,
     snoozedAt: projection.thread.snoozedAt ?? null,
@@ -3282,6 +3290,7 @@ function shellFromState(input: {
     settledOverride: input.state.thread.settledOverride,
     settledAt: input.state.thread.settledAt,
     settledReason: input.state.thread.settledReason ?? null,
+    parkedWork: currentParkedWork(input.state.thread),
     unsettledAt: input.state.thread.unsettledAt ?? null,
     snoozedUntil: input.state.thread.snoozedUntil ?? null,
     snoozedAt: input.state.thread.snoozedAt ?? null,
@@ -11882,6 +11891,14 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
               CASE WHEN ${parentHoldsResult} THEN task.completed_at END AS parent_result_at,
               ${parentDone} AS parent_done,
               ${delegatorsDone} AS delegators_done,
+              (
+                (parent.thread_id IS NOT NULL AND json_valid(parent.payload_json) IS NOT 1)
+                OR EXISTS (
+                  SELECT 1 FROM orchestration_v2_projection_runs parent_run
+                  WHERE parent_run.thread_id = parent.thread_id
+                    AND parent_run.status IN ('preparing', 'starting', 'running', 'waiting')
+                )
+              ) AS parent_active,
               CASE
                 WHEN task.status = 'completed'
                   AND json_extract(t.payload_json, '$.lineage.relationshipToParent') = 'subagent'
@@ -12047,6 +12064,11 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
                   parentWorktreePath: row.parent_worktree_path,
                   parentDone: row.parent_done === 1,
                   delegatorsDone: row.delegators_done === 1,
+                  parentActive: row.parent_active === 1,
+                  peerResultConfirmed:
+                    thread.delegatedFrom != null && latestRunId !== null
+                      ? yield* peerReceivedResult(sql, thread, latestRunId)
+                      : false,
                   parentResultAt:
                     row.parent_result_at === null
                       ? null

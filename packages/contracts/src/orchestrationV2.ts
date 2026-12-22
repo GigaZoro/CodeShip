@@ -219,6 +219,17 @@ export const ThreadSettledReason = Schema.Literals([
   ...ThreadAutoSettledReason.literals,
 ]);
 export type ThreadSettledReason = typeof ThreadSettledReason.Type;
+
+export const DelegatedWorktreeCommit = Schema.String.check(
+  Schema.isPattern(/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/),
+);
+
+/** The verified private Git ref and commit SHA recorded when a thread was parked. */
+export const ThreadParkedWork = Schema.Struct({
+  ref: TrimmedNonEmptyString.check(Schema.isPattern(/^refs\/t3\/parked\/[^\0\r\n\s~^:?*[\]\\]+$/)),
+  sha: DelegatedWorktreeCommit,
+});
+export type ThreadParkedWork = typeof ThreadParkedWork.Type;
 export type OrchestrationV2LaunchedFrom = typeof OrchestrationV2LaunchedFrom.Type;
 
 /** Related work may run in parallel. Only scopeKey can reuse or replace another launch. */
@@ -674,6 +685,8 @@ export const OrchestrationV2AppThread = Schema.Struct({
   ),
   /** Absent on threads settled before reasons were recorded. */
   settledReason: Schema.optional(Schema.NullOr(ThreadSettledReason)),
+  /** Verified private Git ref and commit SHA pinned while settled as parked. */
+  parkedWork: Schema.optional(Schema.NullOr(ThreadParkedWork)),
   unsettledAt: Schema.optional(Schema.NullOr(Schema.DateTimeUtc)),
   snoozedUntil: Schema.optional(Schema.NullOr(Schema.DateTimeUtc)),
   snoozedAt: Schema.optional(Schema.NullOr(Schema.DateTimeUtc)),
@@ -758,6 +771,16 @@ export const isDelegatedAppThread = (
 ): boolean =>
   // MCP-launched threads store `delegatedFrom: null` at runtime, so check both absent shapes.
   thread.lineage.relationshipToParent === "subagent" || thread.delegatedFrom != null;
+
+/** What the thread's park pinned, or null once it is active again or settled for another reason. */
+export const currentParkedWork = (thread: {
+  readonly settledOverride?: OrchestrationV2AppThread["settledOverride"] | undefined;
+  readonly settledReason?: OrchestrationV2AppThread["settledReason"] | undefined;
+  readonly parkedWork?: OrchestrationV2AppThread["parkedWork"] | undefined;
+}): ThreadParkedWork | null =>
+  thread.settledOverride === "settled" && thread.settledReason === "parked"
+    ? (thread.parkedWork ?? null)
+    : null;
 
 /** Provider-native children cannot receive messages; T3 delegate_task children can. */
 export function isProviderNativeSubagentThread(
@@ -1677,9 +1700,6 @@ export const OrchestrationV2SubagentReview = Schema.Struct({
 });
 export type OrchestrationV2SubagentReview = typeof OrchestrationV2SubagentReview.Type;
 
-export const DelegatedWorktreeCommit = Schema.String.check(
-  Schema.isPattern(/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/),
-);
 export const DelegatedWorktreeTarget = Schema.Struct({
   commit: DelegatedWorktreeCommit,
   projectId: Schema.optional(ProjectId),
@@ -3306,6 +3326,7 @@ export const OrchestrationV2ThreadShell = Schema.Struct({
   settledOverride: Schema.NullOr(Schema.Literals(["settled", "active"])),
   settledAt: Schema.NullOr(Schema.DateTimeUtc),
   settledReason: Schema.optional(Schema.NullOr(ThreadSettledReason)),
+  parkedWork: Schema.optional(Schema.NullOr(ThreadParkedWork)),
   unsettledAt: Schema.optional(Schema.NullOr(Schema.DateTimeUtc)),
   snoozedUntil: Schema.optional(Schema.NullOr(Schema.DateTimeUtc)),
   snoozedAt: Schema.optional(Schema.NullOr(Schema.DateTimeUtc)),
@@ -4368,6 +4389,8 @@ export const OrchestrationV2Command = Schema.Union([
     parentResultKey: Schema.optional(Schema.String),
     /** `agent_started_complete` also rejects once the chat an agent started no longer finished cleanly. */
     settledReason: ThreadAutoSettledReason,
+    /** Verified private Git ref and commit SHA recorded when `settledReason` is `parked`. */
+    parkedWork: Schema.optional(ThreadParkedWork),
     /** Leaves this worktree's unmerged work to another live chat there, so it rejects once none is. */
     sharedWorktree: Schema.optional(OrchestrationV2SharedWorktreeSettlement),
     /** A `parked` settle of a chat whose worktree folder is gone, so no other chat can be using it. */

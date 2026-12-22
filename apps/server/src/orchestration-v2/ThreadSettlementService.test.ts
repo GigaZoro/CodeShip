@@ -103,6 +103,8 @@ type SettlementShell = OrchestrationV2ThreadShell &
     | "parentResultAt"
     | "parentDone"
     | "delegatorsDone"
+    | "parentActive"
+    | "peerResultConfirmed"
     | "parentResultKey"
     | "hasScheduledFollowUp"
     | "hasActiveLaunchedChat"
@@ -158,6 +160,8 @@ function shell(overrides: Partial<SettlementShell> = {}): SettlementShell {
     parentResultAt: null,
     parentDone: false,
     delegatorsDone: true,
+    parentActive: false,
+    peerResultConfirmed: false,
     parentResultKey: null,
     hasScheduledFollowUp: false,
     hasActiveLaunchedChat: false,
@@ -1182,6 +1186,27 @@ const makeHarness = Effect.fn("makeThreadSettlementHarness")(function* (options:
                 },
               ],
         ),
+      upsertWorkspace: (input) =>
+        Effect.succeed({
+          id: "workspace",
+          canonicalPath: input.worktreePath,
+          foldedPath: input.worktreePath,
+          adminName: input.adminName ?? null,
+          workspaceKind: input.workspaceKind ?? "worktree",
+          projectId: input.projectId ?? PROJECT_ID,
+          branch: input.branch ?? null,
+          headState: input.headState ?? null,
+          lastKnownHeadSha: input.lastKnownHeadSha ?? null,
+          state: "active" as const,
+          releaseStage: null,
+          releaseEpoch: null,
+          durableRef: null,
+          requestJson: null,
+          holdReason: null,
+          queuedAt: null,
+          createdAt: NOW,
+          updatedAt: NOW,
+        }),
     }),
     Layer.mock(ManagedProjectFolders.ManagedProjectFolders)({
       namedProjectsRoot: "/projects",
@@ -2470,8 +2495,18 @@ describe("ThreadSettlementServiceV2 worker", () => {
             (yield* Ref.get(fixture.commands)).map((command) => [
               command.settledReason,
               command.checkoutRemoved,
+              command.parkedWork,
             ]),
-          ).toEqual([["parked", true]]);
+          ).toEqual([
+            [
+              "parked",
+              true,
+              {
+                ref: `refs/t3/parked/${thread.id}/${TIP}`,
+                sha: TIP,
+              },
+            ],
+          ]);
         }).pipe(Effect.provide(fixture.layer));
       }),
     );
@@ -2731,10 +2766,11 @@ describe("ThreadSettlementServiceV2 worker", () => {
 
   // The checkout guard resolves the path it observes, so the parked worktree has to exist.
   const parkWorktree = process.cwd();
+  const PARKED_SHA = "a".repeat(40);
   const parkedResult: ParkedWork.ParkResult = {
     status: "parked",
-    sha: "abc",
-    ref: "refs/t3/parked/x/abc",
+    sha: PARKED_SHA,
+    ref: `refs/t3/parked/x/${PARKED_SHA}`,
     handoff: "not-configured",
   };
   const idleThread = (id: string, idleHours = 13, overrides: Partial<SettlementShell> = {}) => {
@@ -2818,6 +2854,127 @@ describe("ThreadSettlementServiceV2 worker", () => {
         settled: ["parked"],
       });
     }),
+  );
+
+  it.effect(
+    "parks an idle delegated child with its own worktree when its parent is done or holds its delivered result while idle",
+    () =>
+      Effect.gen(function* () {
+        yield* TestClock.setTime(Date.parse(NOW));
+        const completedAt = DateTime.makeUnsafe(Date.parse(NOW) - 13 * 3_600_000);
+        const delegateInOwnWorktree = (id: string, overrides: Partial<SettlementShell> = {}) =>
+          idleThread(id, 13, {
+            status: "completed",
+            latestRunId: RunId.make(`run:${id}`),
+            latestRunCompletedAt: completedAt,
+            lineage: {
+              parentThreadId: ThreadId.make("park-delegator"),
+              relationshipToParent: "subagent",
+              rootThreadId: ThreadId.make("park-delegator"),
+            },
+            createdBy: "agent",
+            creationSource: "mcp",
+            parentWorktreePath: "/worktrees/delegator",
+            hasPersonWrittenMessage: false,
+            ...overrides,
+          });
+        const inspect = Effect.fnUntraced(function* (thread: SettlementShell) {
+          const fixture = yield* parkHarness(thread, {
+            park: () => Effect.succeed(parkedResult),
+          });
+          return yield* Effect.gen(function* () {
+            const service = yield* ThreadSettlementService.ThreadSettlementServiceV2;
+            yield* startHarness(service, fixture.activation, fixture.snapshotReads);
+            return yield* Ref.get(fixture.commands);
+          }).pipe(Effect.provide(fixture.layer));
+        });
+
+        const doneParentCommands = yield* inspect(
+          delegateInOwnWorktree("park-delegate-parent-done", {
+            parentDone: true,
+            delegatorsDone: true,
+          }),
+        );
+        expect(doneParentCommands, "parent done").toHaveLength(1);
+        expect(doneParentCommands[0]).toMatchObject({
+          settledReason: "parked",
+          parkedWork: { ref: parkedResult.ref, sha: parkedResult.sha },
+        });
+        expect(doneParentCommands[0]?.parentResultAt).toBeUndefined();
+        expect(doneParentCommands[0]?.parentResultKey).toBeUndefined();
+
+        const deliveredIdleCommands = yield* inspect(
+          delegateInOwnWorktree("park-delegate-delivered-idle-parent", {
+            parentDone: false,
+            delegatorsDone: false,
+            parentActive: false,
+            parentResultAt: completedAt,
+            parentResultKey: "task-1:result",
+          }),
+        );
+        expect(deliveredIdleCommands, "delivered to idle open parent").toHaveLength(1);
+        expect(deliveredIdleCommands[0]).toMatchObject({
+          settledReason: "parked",
+          parkedWork: { ref: parkedResult.ref, sha: parkedResult.sha },
+          parentResultAt: completedAt,
+          parentResultKey: "task-1:result",
+        });
+
+        const remoteConfirmedCommands = yield* inspect(
+          idleThread("park-remote-confirmed", 13, {
+            status: "completed",
+            latestRunId: RunId.make("run:park-remote-confirmed"),
+            latestRunCompletedAt: completedAt,
+            delegatedFrom: {
+              environmentId: EnvironmentId.make("remote"),
+              threadId: ThreadId.make("remote-parent"),
+              title: "Remote parent",
+            },
+            peerResultConfirmed: true,
+          }),
+        );
+        expect(remoteConfirmedCommands, "remote delegate with verified peer receipt").toHaveLength(
+          1,
+        );
+        expect(remoteConfirmedCommands[0]).toMatchObject({
+          settledReason: "parked",
+          parkedWork: { ref: parkedResult.ref, sha: parkedResult.sha },
+        });
+
+        const ownWorktreeForks = [
+          {
+            name: "side chat with own worktree",
+            thread: idleThread("park-side-own-worktree", 13, {
+              lineage: {
+                parentThreadId: ThreadId.make("park-parent"),
+                relationshipToParent: "fork",
+                rootThreadId: ThreadId.make("park-parent"),
+                sideChat: true,
+              },
+              parentWorktreePath: "/worktrees/parent",
+            }),
+          },
+          {
+            name: "listed fork with own worktree",
+            thread: idleThread("park-listed-fork", 13, {
+              lineage: {
+                parentThreadId: ThreadId.make("park-parent"),
+                relationshipToParent: "fork",
+                rootThreadId: ThreadId.make("park-parent"),
+              },
+              parentWorktreePath: "/worktrees/parent",
+            }),
+          },
+        ] as const;
+        for (const testCase of ownWorktreeForks) {
+          const outcome = yield* sweepOnce(testCase.thread);
+          expect(outcome, testCase.name).toEqual({
+            parks: 1,
+            settled: ["parked"],
+            decisions: ["parked"],
+          });
+        }
+      }),
   );
 
   it.effect("leaves a held parking open and records why", () =>
@@ -2912,6 +3069,44 @@ describe("ThreadSettlementServiceV2 worker", () => {
             options: {},
           },
           {
+            name: "local delegate without delivered result while parent open",
+            thread: idleThread("park-delegate-undelivered", 13, {
+              status: "completed",
+              latestRunId: RunId.make("run:park-delegate-undelivered"),
+              latestRunCompletedAt: DateTime.makeUnsafe(Date.parse(NOW) - 13 * 3_600_000),
+              lineage: {
+                parentThreadId: ThreadId.make("park-delegator"),
+                relationshipToParent: "subagent",
+                rootThreadId: ThreadId.make("park-delegator"),
+              },
+              parentWorktreePath: "/worktrees/delegator",
+              parentDone: false,
+              delegatorsDone: false,
+              parentResultAt: null,
+            }),
+            options: {},
+          },
+          {
+            name: "local delegate delivered while parent actively running a turn",
+            thread: idleThread("park-delegate-parent-active", 13, {
+              status: "completed",
+              latestRunId: RunId.make("run:park-delegate-parent-active"),
+              latestRunCompletedAt: DateTime.makeUnsafe(Date.parse(NOW) - 13 * 3_600_000),
+              lineage: {
+                parentThreadId: ThreadId.make("park-delegator"),
+                relationshipToParent: "subagent",
+                rootThreadId: ThreadId.make("park-delegator"),
+              },
+              parentWorktreePath: "/worktrees/delegator",
+              parentDone: false,
+              delegatorsDone: false,
+              parentActive: true,
+              parentResultAt: DateTime.makeUnsafe(Date.parse(NOW) - 13 * 3_600_000),
+              parentResultKey: "task:active-parent",
+            }),
+            options: {},
+          },
+          {
             name: "side chat in a settled parent's checkout",
             thread: idleThread("park-side", 13, {
               lineage: {
@@ -2926,13 +3121,15 @@ describe("ThreadSettlementServiceV2 worker", () => {
             options: {},
           },
           {
-            name: "delegated from another machine",
-            thread: idleThread("park-remote-delegate", 13, {
+            name: "remote delegate without verified peer receipt",
+            thread: idleThread("park-remote-unconfirmed", 13, {
+              status: "completed",
               delegatedFrom: {
                 environmentId: EnvironmentId.make("remote"),
                 threadId: ThreadId.make("remote-parent"),
                 title: "Remote parent",
               },
+              peerResultConfirmed: false,
             }),
             options: {},
           },

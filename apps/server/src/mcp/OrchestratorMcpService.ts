@@ -14,6 +14,7 @@ import {
 } from "@t3tools/contracts/baseSchemas";
 import type { AutoRoutingConstraints, ModelSelection } from "@t3tools/contracts/modelSelection";
 import {
+  currentParkedWork,
   idleCompactionOf,
   isDecidedDelegatedTaskDelivery,
   isOrchestrationV2TerminalRunStatus,
@@ -1477,13 +1478,18 @@ function threadTitle(input: {
 }
 
 function threadSettlement(
-  thread: Pick<OrchestrationV2ThreadShell, "settledOverride" | "settledAt" | "settledReason">,
-): Pick<OrchestratorMcpThreadDetail, "settled" | "settledAt" | "settledReason"> {
+  thread: Pick<
+    OrchestrationV2ThreadShell,
+    "settledOverride" | "settledAt" | "settledReason" | "parkedWork"
+  >,
+): Pick<OrchestratorMcpThreadDetail, "settled" | "settledAt" | "settledReason" | "parkedWork"> {
   const settled = thread.settledOverride === "settled";
+  const parkedWork = currentParkedWork(thread);
   return {
     settled,
     settledAt: settled && thread.settledAt !== null ? DateTime.formatIso(thread.settledAt) : null,
     settledReason: settled ? (thread.settledReason ?? null) : null,
+    ...(parkedWork === null ? {} : { parkedWork }),
   };
 }
 
@@ -3023,7 +3029,15 @@ const make = Effect.gen(function* () {
     if (task.childThreadId === null) {
       const result = yield* readRecordedTask(scope, task, waitTimedOut);
       yield* observeIfTerminal(task, result);
-      return result;
+      // Asking the linked environment can be slow, so only an explicit status read does it, and
+      // only once the result counts as delivered.
+      const parkedWork =
+        delivery === "task-status" &&
+        task.remoteChild !== undefined &&
+        isTerminalTaskStatus(result.status)
+          ? yield* remoteDelegation.parkedWork(scope, task)
+          : undefined;
+      return parkedWork === undefined ? result : { ...result, parkedWork };
     }
     const childControls = yield* threadManagement
       .getThreadRecords(
@@ -3166,12 +3180,14 @@ const make = Effect.gen(function* () {
       childControls.thread.reviewAssignment === undefined || Option.isNone(reviewAssignments)
         ? undefined
         : yield* reviewAssignments.value.evidence(task.childThreadId);
+    const parkedWork = currentParkedWork(childControls.thread);
     const result = {
       ...mcpAutoRouteEvidence(childRun?.autoRoute),
       taskId: task.id,
       childThreadId: task.childThreadId,
       ...reviewStatus(task),
       ...(reviewEvidence === undefined ? {} : { reviewEvidence }),
+      ...(parkedWork === null ? {} : { parkedWork }),
       link: formatThreadLink(
         { environmentId: scope.environmentId, threadId: task.childThreadId },
         childControls.thread.title,

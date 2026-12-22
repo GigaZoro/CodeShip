@@ -82,6 +82,7 @@ import {
   DelegatedWorktreeCommit,
   OrchestrationV2ReviewVerdict,
   SpawnScopeKey,
+  ThreadParkedWork,
   ThreadWork,
   ThreadSettledReason,
   OrchestrationV2RunAbort,
@@ -512,6 +513,8 @@ export const OrchestratorMcpDelegateTaskResult = Schema.Struct({
       receipts: Schema.Array(ReviewMaterialReceipt),
     }),
   ),
+  /** Present while the child thread is settled as parked: its verified private Git ref and commit SHA. */
+  parkedWork: Schema.optional(ThreadParkedWork),
 });
 export type OrchestratorMcpDelegateTaskResult = typeof OrchestratorMcpDelegateTaskResult.Type;
 
@@ -856,6 +859,7 @@ export const OrchestratorMcpThreadListItem = Schema.Struct({
   settled: Schema.optional(Schema.Boolean),
   settledAt: Schema.optional(Schema.NullOr(IsoDateTime)),
   settledReason: Schema.optional(Schema.NullOr(ThreadSettledReason)),
+  parkedWork: Schema.optional(ThreadParkedWork),
   snoozed: Schema.optional(Schema.Boolean),
   snoozedUntil: Schema.optional(Schema.NullOr(IsoDateTime)),
   relationshipToParent: Schema.optional(Schema.NullOr(Schema.Literals(["fork", "subagent"]))),
@@ -936,6 +940,8 @@ export const OrchestratorMcpThreadDetail = Schema.Struct({
   settledAt: Schema.NullOr(IsoDateTime),
   /** Why it settled; null while active or when settled before reasons were recorded. Optional so older linked environments' replies decode. */
   settledReason: Schema.optional(Schema.NullOr(ThreadSettledReason)),
+  /** Present while settled as parked: its verified private Git ref and commit SHA. */
+  parkedWork: Schema.optional(ThreadParkedWork),
   snoozed: Schema.Boolean,
   snoozedUntil: Schema.NullOr(IsoDateTime),
   /** Absent from linked environments that predate it. */

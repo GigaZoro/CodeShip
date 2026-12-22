@@ -226,6 +226,14 @@ export class RemoteDelegation extends Context.Service<
       task: OrchestrationV2Subagent,
     ) => Effect.Effect<OrchestratorMcpThreadRun["status"] | null>;
     /**
+     * The remote child's verified parked ref and commit SHA while it is settled as parked, or
+     * undefined when active, settled for another reason, or unreachable.
+     */
+    readonly parkedWork: (
+      scope: ThreadScope,
+      task: OrchestrationV2Subagent,
+    ) => Effect.Effect<OrchestratorMcpThreadDetail["parkedWork"]>;
+    /**
      * Follows every open remote task until it ends, including after a
      * restart, and a finished one again when a Stop here owes it a stop there.
      */
@@ -2262,6 +2270,24 @@ const make = Effect.gen(function* () {
     Effect.orElseSucceed(() => null),
   );
 
+  const parkedWork = Effect.fn("RemoteDelegation.parkedWork")(
+    function* (scope: ThreadScope, task: OrchestrationV2Subagent) {
+      const remote = task.remoteChild;
+      if (remote === undefined) return undefined;
+      const read = yield* forwarding.readThread(
+        followScope(scope.thread, remote),
+        remote.environmentId,
+        { threadId: remote.threadId, limit: 1, runLimit: 1, maxCharsPerItem: 1 },
+        undefined,
+        Duration.seconds(5),
+      );
+      return read.thread.settled && read.thread.settledReason === "parked"
+        ? read.thread.parkedWork
+        : undefined;
+    },
+    Effect.orElseSucceed(() => undefined),
+  );
+
   const start: RemoteDelegation["Service"]["start"] = () =>
     forkParked(
       Effect.gen(function* () {
@@ -2303,7 +2329,7 @@ const make = Effect.gen(function* () {
       }).pipe(Effect.ignoreCause({ log: true })),
     );
 
-  return RemoteDelegation.of({ delegate, followUp, cancel, runStatus, start });
+  return RemoteDelegation.of({ delegate, followUp, cancel, runStatus, parkedWork, start });
 });
 
 /** A defect, logged, as a failure, so a retry covers it. */

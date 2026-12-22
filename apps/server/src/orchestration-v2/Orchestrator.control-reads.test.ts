@@ -42,6 +42,7 @@ import * as TestClock from "effect/testing/TestClock";
 import * as Tracer from "effect/Tracer";
 import * as SqlClient from "effect/sql/SqlClient";
 import * as Statement from "effect/sql/Statement";
+import { delegateResultReceipt } from "../peer/DelegateResultReceipt.ts";
 import {
   orchestrationCommandDuration,
   orchestrationCommandsTotal,
@@ -54,6 +55,7 @@ import * as EffectOutbox from "./EffectOutbox.ts";
 import * as EventSink from "./EventSink.ts";
 import * as Orchestrator from "./Orchestrator.ts";
 import { observeWorkspaceStarts } from "../workspace/workspaceLease.ts";
+import * as ParkedWork from "./ParkedWork.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
 import * as ThreadSettlementService from "./ThreadSettlementService.ts";
 import * as ProviderAdapterRegistry from "./ProviderAdapterRegistry.ts";
@@ -4015,6 +4017,450 @@ it.effect("a parked settlement rejects once another chat is unarchived into its 
     assert.instanceOf(rejected, Orchestrator.OrchestratorDispatchError);
     assert.isNull((yield* projections.getThread(idle)).settledOverride);
   }).pipe(Effect.provide(layerTest)),
+);
+
+it.effect(
+  "persists parkedWork on parked auto-settle, rejects it on non-parked settles, and clears stored parkedWork on unsettle, pin, message, and non-parked settle",
+  () =>
+    Effect.gen(function* () {
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const projections = yield* ProjectionStore.ProjectionStoreV2;
+      const sha = "a".repeat(40);
+      const ref = `refs/t3/parked/parked-work-lifecycle/${sha}`;
+      const makeIdle = (name: string) =>
+        Effect.gen(function* () {
+          const threadId = ThreadId.make(`thread:parked-work:${name}`);
+          yield* orchestrator.dispatch({
+            type: "thread.create",
+            commandId: CommandId.make(`create:${threadId}`),
+            threadId,
+            projectId: ProjectId.make("project:parked-work"),
+            title: name,
+            modelSelection,
+            runtimeMode: "full-access",
+            interactionMode: "default",
+            branch: `feat/${name}`,
+            worktreePath: `/worktrees/parked-work-${name}`,
+            createdBy: "user",
+            creationSource: "web",
+          });
+          return threadId;
+        });
+
+      const rejectedNonParked = yield* makeIdle("non-parked");
+      const nonParkedError = yield* orchestrator
+        .dispatch({
+          type: "thread.auto-settle",
+          commandId: CommandId.make("parked-work:reject-non-parked"),
+          threadId: rejectedNonParked,
+          snapshotAt: (yield* projections.getThread(rejectedNonParked)).updatedAt,
+          settledReason: "inactivity",
+          parkedWork: { ref, sha },
+        })
+        .pipe(Effect.flip);
+      assert.instanceOf(nonParkedError, Orchestrator.OrchestratorDispatchError);
+      assert.isNull((yield* projections.getThread(rejectedNonParked)).settledOverride);
+
+      // Park -> idempotent settle preserves parkedWork -> pin clears stored parkedWork -> non-parked settle keeps parkedWork null.
+      const pinThread = yield* makeIdle("pin-and-settle");
+      yield* orchestrator.dispatch({
+        type: "thread.auto-settle",
+        commandId: CommandId.make("parked-work:park:pin"),
+        threadId: pinThread,
+        snapshotAt: (yield* projections.getThread(pinThread)).updatedAt,
+        settledReason: "parked",
+        parkedWork: { ref, sha },
+      });
+      const storedParked = yield* projections.getThread(pinThread);
+      assert.deepEqual(storedParked.parkedWork, { ref, sha });
+      const shellParked = yield* projections.getThreadShell(pinThread);
+      assert.deepEqual(shellParked?.parkedWork, { ref, sha });
+
+      yield* orchestrator.dispatch({
+        type: "thread.settle",
+        commandId: CommandId.make("parked-work:idempotent-settle"),
+        threadId: pinThread,
+        settledReason: "user",
+      });
+      assert.equal((yield* projections.getThread(pinThread)).settledReason, "parked");
+      assert.deepEqual((yield* projections.getThread(pinThread)).parkedWork, { ref, sha });
+
+      yield* orchestrator.dispatch({
+        type: "thread.pin",
+        commandId: CommandId.make("parked-work:pin"),
+        threadId: pinThread,
+      });
+      assert.isNull((yield* projections.getThread(pinThread)).parkedWork);
+      assert.isNull((yield* projections.getThreadShell(pinThread))?.parkedWork);
+
+      yield* orchestrator.dispatch({
+        type: "thread.settle",
+        commandId: CommandId.make("parked-work:user-settle"),
+        threadId: pinThread,
+        settledReason: "user",
+      });
+      assert.equal((yield* projections.getThread(pinThread)).settledReason, "user");
+      assert.isNull((yield* projections.getThread(pinThread)).parkedWork);
+
+      // Park -> unsettle clears stored parkedWork -> non-parked agent settle keeps parkedWork null.
+      const unsettleThread = yield* makeIdle("unsettle");
+      yield* orchestrator.dispatch({
+        type: "thread.auto-settle",
+        commandId: CommandId.make("parked-work:park:unsettle"),
+        threadId: unsettleThread,
+        snapshotAt: (yield* projections.getThread(unsettleThread)).updatedAt,
+        settledReason: "parked",
+        parkedWork: { ref, sha },
+      });
+      yield* orchestrator.dispatch({
+        type: "thread.unsettle",
+        commandId: CommandId.make("parked-work:unsettle"),
+        threadId: unsettleThread,
+        reason: "user",
+      });
+      assert.isNull((yield* projections.getThread(unsettleThread)).parkedWork);
+      assert.isNull((yield* projections.getThreadShell(unsettleThread))?.parkedWork);
+
+      yield* orchestrator.dispatch({
+        type: "thread.settle",
+        commandId: CommandId.make("parked-work:agent-settle"),
+        threadId: unsettleThread,
+        settledReason: "agent",
+      });
+      assert.equal((yield* projections.getThread(unsettleThread)).settledReason, "agent");
+      assert.isNull((yield* projections.getThread(unsettleThread)).parkedWork);
+
+      // Park -> message.dispatch clears stored parkedWork and unsettles.
+      const resumeThread = yield* makeIdle("resume");
+      yield* orchestrator.dispatch({
+        type: "thread.auto-settle",
+        commandId: CommandId.make("parked-work:park:resume"),
+        threadId: resumeThread,
+        snapshotAt: (yield* projections.getThread(resumeThread)).updatedAt,
+        settledReason: "parked",
+        parkedWork: { ref, sha },
+      });
+      yield* orchestrator.dispatch({
+        type: "message.dispatch",
+        commandId: CommandId.make("parked-work:resume-msg"),
+        threadId: resumeThread,
+        messageId: MessageId.make("parked-work:resume-msg"),
+        text: "Continue from parked state",
+        attachments: [],
+        dispatchMode: { type: "defer_start" },
+        createdBy: "user",
+        creationSource: "web",
+      });
+      const resumed = yield* projections.getThread(resumeThread);
+      assert.isNull(resumed.settledOverride);
+      assert.isNull(resumed.settledReason);
+      assert.isNull(resumed.parkedWork);
+    }).pipe(Effect.provide(layerTest)),
+);
+
+it.effect(
+  "enforces transactional EventSink park guards for delegated children and remote receipts",
+  () =>
+    Effect.gen(function* () {
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const projections = yield* ProjectionStore.ProjectionStoreV2;
+      const eventSink = yield* EventSink.EventSinkV2;
+      const sql = yield* SqlClient.SqlClient;
+      const now = yield* DateTime.now;
+      const sha = "b".repeat(40);
+
+      // 1. Local subagent with delivered result: rejected while parent has an active turn, accepted once parent finishes.
+      const parentId = ThreadId.make("thread:park-guard:parent");
+      const childId = ThreadId.make("thread:park-guard:child");
+      const sharedChildId = ThreadId.make("thread:park-guard:shared-child");
+      yield* orchestrator.dispatch({
+        type: "thread.create",
+        commandId: CommandId.make("park-guard:create-parent"),
+        threadId: parentId,
+        projectId: ProjectId.make("project:park-guard"),
+        title: "Parent",
+        modelSelection,
+        runtimeMode: "full-access",
+        interactionMode: "default",
+        branch: "feat/parent",
+        worktreePath: "/worktrees/park-guard-parent",
+        createdBy: "user",
+        creationSource: "web",
+      });
+      yield* orchestrator.dispatch({
+        type: "message.dispatch",
+        commandId: CommandId.make("park-guard:parent-turn"),
+        threadId: parentId,
+        messageId: MessageId.make("park-guard:parent-turn"),
+        text: "Delegate work",
+        attachments: [],
+        dispatchMode: { type: "defer_start" },
+        createdBy: "user",
+        creationSource: "web",
+      });
+      const parentRun = (yield* projections.getThreadRecords(parentId, ["runs"])).runs[0]!;
+      yield* eventSink.write({
+        events: [
+          {
+            id: EventId.make("park-guard:parent-running"),
+            type: "run.updated",
+            threadId: parentId,
+            runId: parentRun.id,
+            occurredAt: now,
+            payload: { ...parentRun, status: "running", startedAt: now },
+          },
+        ],
+      });
+      const createSubagent = (id: ThreadId, worktreePath: string) =>
+        Effect.gen(function* () {
+          yield* eventSink.write({
+            events: [
+              {
+                id: EventId.make(`park-guard:create:${id}`),
+                type: "thread.created",
+                threadId: id,
+                occurredAt: now,
+                payload: {
+                  ...(yield* projections.getThread(parentId)),
+                  id,
+                  title: id,
+                  branch: `feat/${id}`,
+                  worktreePath,
+                  createdBy: "agent",
+                  creationSource: "mcp",
+                  lineage: {
+                    rootThreadId: parentId,
+                    parentThreadId: parentId,
+                    relationshipToParent: "subagent",
+                  },
+                },
+              },
+              {
+                id: EventId.make(`park-guard:subagent:${id}`),
+                type: "subagent.updated",
+                threadId: parentId,
+                occurredAt: now,
+                payload: {
+                  id: NodeId.make(`node:subagent:${id}`),
+                  threadId: parentId,
+                  runId: parentRun.id,
+                  parentNodeId: parentRun.rootNodeId ?? NodeId.make(`root:${parentId}`),
+                  origin: "app_owned",
+                  createdBy: "agent",
+                  driver: ProviderDriverKind.make("codex"),
+                  providerInstanceId: modelSelection.instanceId,
+                  providerThreadId: null,
+                  childThreadId: id,
+                  nativeTaskRef: null,
+                  prompt: "Do work",
+                  title: id,
+                  model: modelSelection.model,
+                  status: "completed",
+                  result: "Done",
+                  startedAt: now,
+                  completedAt: now,
+                  updatedAt: now,
+                },
+              },
+            ],
+          });
+        });
+      yield* createSubagent(childId, "/worktrees/park-guard-child");
+      yield* createSubagent(sharedChildId, "/worktrees/park-guard-parent");
+
+      const [childCandidate] = yield* projections.getSettlementCandidates(childId);
+      assert.isDefined(childCandidate);
+      assert.isTrue(childCandidate.parentActive);
+      const parkCmd = (
+        commandId: string,
+        threadId: ThreadId,
+        candidate: typeof childCandidate,
+      ) => ({
+        type: "thread.auto-settle" as const,
+        commandId: CommandId.make(commandId),
+        threadId,
+        snapshotAt: candidate.updatedAt,
+        settledReason: "parked" as const,
+        parkedWork: { ref: `${ParkedWork.parkedRefPrefix(threadId)}${sha}`, sha },
+        parentResultAt: candidate.parentResultAt ?? undefined,
+        parentResultKey: candidate.parentResultKey ?? undefined,
+      });
+
+      const rejectedParentActive = yield* orchestrator
+        .dispatch(parkCmd("park-guard:reject-parent-active", childId, childCandidate))
+        .pipe(Effect.flip);
+      assert.instanceOf(rejectedParentActive, Orchestrator.OrchestratorDispatchError);
+
+      // End the parent turn -> shared-worktree child is STILL rejected, own-worktree child succeeds.
+      yield* eventSink.write({
+        events: [
+          {
+            id: EventId.make("park-guard:parent-completed"),
+            type: "run.updated",
+            threadId: parentId,
+            runId: parentRun.id,
+            occurredAt: now,
+            payload: { ...parentRun, status: "completed", startedAt: now, completedAt: now },
+          },
+        ],
+      });
+      const [sharedCandidate] = yield* projections.getSettlementCandidates(sharedChildId);
+      assert.isDefined(sharedCandidate);
+      const rejectedShared = yield* orchestrator
+        .dispatch(parkCmd("park-guard:reject-shared", sharedChildId, sharedCandidate))
+        .pipe(Effect.flip);
+      assert.instanceOf(rejectedShared, Orchestrator.OrchestratorDispatchError);
+
+      yield* orchestrator.dispatch(
+        parkCmd("park-guard:accept-delivered-idle", childId, childCandidate),
+      );
+      assert.equal((yield* projections.getThread(childId)).settledReason, "parked");
+      assert.deepEqual((yield* projections.getThread(childId)).parkedWork, {
+        ref: `${ParkedWork.parkedRefPrefix(childId)}${sha}`,
+        sha,
+      });
+
+      // 2. Remote delegated child: rejected without verified delegate_result_receipts row, accepted with one.
+      const remoteId = ThreadId.make("thread:park-guard:remote");
+      const remoteEnvId = EnvironmentId.make("env:remote-parent");
+      const remoteParentThreadId = ThreadId.make("thread:remote-parent");
+      const remoteProjectId = ProjectId.make("project:park-guard");
+      const remoteWorktree = "/worktrees/park-guard-remote";
+      const remoteBranch = "feat/remote-child";
+      const remoteSessionId = "session:remote-link";
+      const remoteRunId = RunId.make("run:park-guard:remote:1");
+      yield* eventSink.write({
+        events: [
+          {
+            id: EventId.make("park-guard:create-remote"),
+            type: "thread.created",
+            threadId: remoteId,
+            occurredAt: now,
+            payload: {
+              ...(yield* projections.getThread(parentId)),
+              id: remoteId,
+              projectId: remoteProjectId,
+              title: "Remote child",
+              branch: remoteBranch,
+              worktreePath: remoteWorktree,
+              createdBy: "agent",
+              creationSource: "mcp",
+              linkOrigin: {
+                sessionId: remoteSessionId,
+                label: "Remote",
+                access: "full-access",
+              },
+              delegatedFrom: {
+                environmentId: remoteEnvId,
+                threadId: remoteParentThreadId,
+                title: "Remote parent",
+              },
+              lineage: {
+                rootThreadId: remoteId,
+                parentThreadId: null,
+                relationshipToParent: null,
+              },
+            },
+          },
+          {
+            id: EventId.make("park-guard:remote-run"),
+            type: "run.created",
+            threadId: remoteId,
+            runId: remoteRunId,
+            occurredAt: now,
+            payload: {
+              id: remoteRunId,
+              threadId: remoteId,
+              ordinal: 1,
+              providerInstanceId: modelSelection.instanceId,
+              modelSelection,
+              providerThreadId: null,
+              userMessageId: MessageId.make("msg:park-guard:remote:1"),
+              rootNodeId: NodeId.make("node:park-guard:remote:1"),
+              activeAttemptId: null,
+              status: "completed",
+              requestedAt: now,
+              startedAt: now,
+              completedAt: now,
+              checkpointId: null,
+              contextHandoffId: null,
+            },
+          },
+          {
+            id: EventId.make("park-guard:remote-reply"),
+            type: "turn-item.updated",
+            threadId: remoteId,
+            runId: remoteRunId,
+            occurredAt: now,
+            payload: {
+              id: TurnItemId.make("item:park-guard:remote:reply"),
+              threadId: remoteId,
+              runId: remoteRunId,
+              nodeId: NodeId.make("node:park-guard:remote:1"),
+              providerThreadId: null,
+              providerTurnId: null,
+              nativeItemRef: null,
+              parentItemId: null,
+              ordinal: 1,
+              type: "assistant_message",
+              status: "completed",
+              title: null,
+              messageId: MessageId.make("msg:park-guard:remote:reply"),
+              text: "Finished remote task",
+              streaming: false,
+              startedAt: now,
+              completedAt: now,
+              updatedAt: now,
+            },
+          },
+        ],
+      });
+      const [unconfirmedRemote] = yield* projections.getSettlementCandidates(remoteId);
+      assert.isDefined(unconfirmedRemote);
+      assert.isFalse(unconfirmedRemote.peerResultConfirmed);
+      const rejectedRemote = yield* orchestrator
+        .dispatch({
+          type: "thread.auto-settle",
+          commandId: CommandId.make("park-guard:reject-remote-unconfirmed"),
+          threadId: remoteId,
+          snapshotAt: unconfirmedRemote.updatedAt,
+          settledReason: "parked",
+          parkedWork: { ref: `${ParkedWork.parkedRefPrefix(remoteId)}${sha}`, sha },
+        })
+        .pipe(Effect.flip);
+      assert.instanceOf(rejectedRemote, Orchestrator.OrchestratorDispatchError);
+
+      const fingerprint = delegateResultReceipt(
+        remoteEnvId,
+        remoteParentThreadId,
+        remoteId,
+        remoteRunId,
+        "Finished remote task",
+      );
+      yield* sql`INSERT INTO delegate_result_receipts (
+        thread_id, run_id, project_id, worktree_path, branch, session_id,
+        parent_environment_id, parent_thread_id, fingerprint
+      ) VALUES (
+        ${remoteId}, ${remoteRunId}, ${remoteProjectId}, ${remoteWorktree}, ${remoteBranch},
+        ${remoteSessionId}, ${remoteEnvId}, ${remoteParentThreadId}, ${fingerprint}
+      )`;
+      const [confirmedRemote] = yield* projections.getSettlementCandidates(remoteId);
+      assert.isDefined(confirmedRemote);
+      assert.isTrue(confirmedRemote.peerResultConfirmed);
+      yield* orchestrator.dispatch({
+        type: "thread.auto-settle",
+        commandId: CommandId.make("park-guard:accept-remote-confirmed"),
+        threadId: remoteId,
+        snapshotAt: confirmedRemote.updatedAt,
+        settledReason: "parked",
+        parkedWork: { ref: `${ParkedWork.parkedRefPrefix(remoteId)}${sha}`, sha },
+      });
+      assert.equal((yield* projections.getThread(remoteId)).settledReason, "parked");
+      assert.deepEqual((yield* projections.getThread(remoteId)).parkedWork, {
+        ref: `${ParkedWork.parkedRefPrefix(remoteId)}${sha}`,
+        sha,
+      });
+    }).pipe(Effect.provide(layerTest)),
 );
 
 it.effect("unarchiving a worktree chat restores its side chat as a use of the checkout", () =>

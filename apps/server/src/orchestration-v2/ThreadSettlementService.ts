@@ -19,6 +19,7 @@ import {
   type OrchestrationV2SharedWorktreeSettlement,
   type OrchestrationV2ThreadShell,
   type ThreadAutoSettledReason,
+  type ThreadParkedWork,
 } from "@t3tools/contracts/orchestrationV2";
 import { makeDrainableWorker } from "@t3tools/shared/DrainableWorker";
 import * as KeyedLock from "@t3tools/shared/KeyedLock";
@@ -69,6 +70,7 @@ import { QUIET_AFTER_MS, QUIET_SYNC_INTERVAL_MS } from "./PullRequestSyncReactor
 import {
   agentStartedSettlementBlockers,
   hasArmedLimitRecovery,
+  hasDeliveredParentResult,
   isCancelledBeforeStart,
   isParkableThreadState,
   sharesParentWorktree,
@@ -284,6 +286,8 @@ type SettlementRuleThread = Omit<
   | "parentResultAt"
   | "parentDone"
   | "delegatorsDone"
+  | "parentActive"
+  | "peerResultConfirmed"
   | "parentResultKey"
   | "latestUserAuthoredMessageAt"
   | AgentStartedOnlyFields
@@ -353,15 +357,11 @@ function deliveredChildSettlementAt(
   thread: ProjectionStore.ProjectionSettlementCandidate,
   nowMs: number,
 ): DateTime.Utc | null {
-  const resultAtMs = toMillis(thread.parentResultAt);
-  if (thread.lineage.relationshipToParent !== "subagent" || resultAtMs === null) return null;
   if (!isAutoSettlementCandidate(thread, nowMs)) return null;
-  // A watched pull request will still wake the child.
-  if ((thread.pullRequests ?? []).some((link) => link.watch !== undefined)) return null;
-  if (thread.latestRunId === null) return thread.parentResultAt;
-  const ranAt = thread.latestRunCompletedAt;
-  if (thread.status !== "completed" || ranAt == null) return null;
-  return DateTime.toEpochMillis(ranAt) <= resultAtMs ? ranAt : null;
+  if (!hasDeliveredParentResult(thread)) return null;
+  return thread.latestRunId === null
+    ? thread.parentResultAt
+    : (thread.latestRunCompletedAt ?? null);
 }
 
 type AutoSettlementInput = {
@@ -900,7 +900,10 @@ export const make = Effect.gen(function* () {
         ref: pinned.ref,
         sha: pinned.sha,
       });
-      return "park" as const;
+      return {
+        status: "park" as const,
+        parkedWork: { ref: pinned.ref, sha: pinned.sha } satisfies ThreadParkedWork,
+      };
     }
     const detail =
       pinned?.status === "held"
@@ -1035,6 +1038,40 @@ export const make = Effect.gen(function* () {
     isAutoSettlementCandidate(thread, nowMs) &&
     threadActivityAtMs(thread) < nowMs - parkAfterHours * HOUR_MS;
 
+  /** Updates the workspace's recorded tip so missing-checkout recovery still finds the parked commit after unsettle. */
+  const recordParkedHead = Effect.fnUntraced(function* (
+    thread: ProjectionStore.ProjectionSettlementCandidate,
+    worktreePath: string,
+    sha: string,
+  ) {
+    const existing = yield* ownership
+      .getWorkspace(worktreePath)
+      .pipe(Effect.orElseSucceed(() => null));
+    if (
+      existing !== null &&
+      (existing.state !== "active" ||
+        (existing.projectId !== null && existing.projectId !== thread.projectId) ||
+        (existing.branch !== null && existing.branch !== thread.branch) ||
+        existing.lastKnownHeadSha === sha)
+    ) {
+      return;
+    }
+    yield* ownership
+      .upsertWorkspace({
+        worktreePath,
+        ...(existing === null ? { projectId: thread.projectId, branch: thread.branch } : {}),
+        lastKnownHeadSha: sha,
+      })
+      .pipe(
+        Effect.catch((cause) =>
+          Effect.logWarning("recording parked worktree head failed", {
+            threadId: thread.id,
+            cause,
+          }),
+        ),
+      );
+  });
+
   /** The thread as it reads now, while it is an idle chat that nothing else is using. */
   const readParkable = Effect.fnUntraced(function* (threadId: ThreadId, worktreePath: string) {
     // Side chats and subagents use the checkout without owning it, so their work holds it too.
@@ -1153,6 +1190,16 @@ export const make = Effect.gen(function* () {
         if (!(yield* stillIdle)) return yield* raced("the chat changed");
         const used = yield* commitPark;
         if (used !== null) return yield* raced(used);
+        const subagent = thread.lineage.relationshipToParent === "subagent";
+        const settlesWithParent = subagent && thread.delegatorsDone;
+        if (
+          subagent &&
+          !settlesWithParent &&
+          (thread.parentResultAt === null || thread.parentResultKey === null)
+        ) {
+          return yield* raced("the parent result is no longer recorded");
+        }
+        const parkedWorkRecord: ThreadParkedWork = { ref: result.ref, sha: result.sha };
         const uuid = yield* random.uuidV4();
         const settled = yield* orchestrator
           .dispatch({
@@ -1161,9 +1208,17 @@ export const make = Effect.gen(function* () {
             threadId,
             snapshotAt: thread.updatedAt,
             settledReason: "parked",
+            parkedWork: parkedWorkRecord,
+            ...(!subagent || settlesWithParent || thread.parentResultAt === null
+              ? {}
+              : { parentResultAt: thread.parentResultAt }),
+            ...(!subagent || settlesWithParent || thread.parentResultKey === null
+              ? {}
+              : { parentResultKey: thread.parentResultKey }),
           })
           .pipe(Effect.result);
         if (settled._tag === "Failure") return yield* raced("the settle was refused");
+        yield* recordParkedHead(thread, queuedPath, result.sha);
         yield* Effect.logInfo("parked idle work", {
           threadId,
           ref: result.ref,
@@ -1316,6 +1371,7 @@ export const make = Effect.gen(function* () {
         let checkoutRemoved = false;
         const dispatchSettle = Effect.fnUntraced(function* (
           sharedWorktree?: OrchestrationV2SharedWorktreeSettlement,
+          parkedWorkRecord?: ThreadParkedWork,
         ) {
           const uuid = yield* random.uuidV4();
           // Its own prefix keeps settles on delivery apart from the other rules' settles.
@@ -1334,6 +1390,7 @@ export const make = Effect.gen(function* () {
               snapshotAt: thread.updatedAt,
               ...(settledAt === null ? {} : { settledAt }),
               settledReason,
+              ...(parkedWorkRecord === undefined ? {} : { parkedWork: parkedWorkRecord }),
               // Without it the recheck needs the parent still done, so a reopened parent keeps the child.
               ...(deliveredAt === null || settlesWithParent || thread.parentResultAt === null
                 ? {}
@@ -1431,13 +1488,18 @@ export const make = Effect.gen(function* () {
         ) {
           if (released === "hold") return yield* holdForUnmergedWork();
           if (released === "held-with-finding") return yield* holdForUnmergedWork(true);
+          let parkedWorkRecord: ThreadParkedWork | undefined;
           // Only a removed folder's check parks here, and its checkout no other chat can be using.
-          if (released === "park") {
+          if (typeof released === "object" && released.status === "park") {
             settledAt = null;
             settledReason = "parked";
             checkoutRemoved = true;
+            parkedWorkRecord = released.parkedWork;
           }
-          yield* dispatchSettle();
+          yield* dispatchSettle(undefined, parkedWorkRecord);
+          if (parkedWorkRecord !== undefined && thread.worktreePath !== null) {
+            yield* recordParkedHead(thread, thread.worktreePath, parkedWorkRecord.sha);
+          }
         });
         if (thread.worktreePath === null) {
           yield* settleOrHold(yield* releases);

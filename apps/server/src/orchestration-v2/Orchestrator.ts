@@ -43,6 +43,7 @@ import {
   type OrchestrationV2LimitRecovery,
   OrchestrationV2Command,
   type ThreadAutoSettledReason,
+  type ThreadParkedWork,
   type OrchestrationV2OrganizeAfterRun,
   type OrchestrationV2ContextHandoff,
   type OrchestrationV2ContextSourcePoint,
@@ -7003,6 +7004,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     options?: {
       readonly cascadeSideChat?: boolean;
       readonly autoSettledReason?: ThreadAutoSettledReason;
+      readonly parkedWork?: ThreadParkedWork;
       readonly cancelledRunId?: RunId;
     },
   ) {
@@ -7643,6 +7645,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           const wasPinned = thread.pinnedAt != null;
           const alreadySettled =
             thread.settledOverride === "settled" && thread.settledAt !== null && !wasPinned;
+          const nextSettledReason = alreadySettled
+            ? thread.settledReason
+            : (options?.autoSettledReason ?? command.settledReason ?? "user");
           return {
             ...thread,
             settledOverride: "settled",
@@ -7651,9 +7656,12 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             limitRecovery: thread.limitRecovery
               ? { ...thread.limitRecovery, autoResume: false, snooze: false }
               : thread.limitRecovery,
-            settledReason: alreadySettled
-              ? thread.settledReason
-              : (options?.autoSettledReason ?? command.settledReason ?? "user"),
+            settledReason: nextSettledReason,
+            parkedWork: alreadySettled
+              ? (thread.parkedWork ?? null)
+              : nextSettledReason === "parked"
+                ? (options?.parkedWork ?? null)
+                : null,
             // Auto-settles land here too, and must not drop an archive the agent asked for.
             organizeAfterRun:
               thread.organizeAfterRun?.action === "settle" ? null : thread.organizeAfterRun,
@@ -7682,6 +7690,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
                 ? now
                 : restoredUnsettledAt,
             settledReason: null,
+            parkedWork: null,
             // Keeping the thread active outranks a settle its agent asked for earlier.
             organizeAfterRun: null,
             updatedAt: alreadyPinnedActive ? thread.updatedAt : now,
@@ -7739,6 +7748,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             settledAt: thread.settledOverride === "settled" ? null : thread.settledAt,
             ...(thread.settledOverride === "settled" ? { unsettledAt: now } : {}),
             settledReason: thread.settledOverride === "settled" ? null : thread.settledReason,
+            parkedWork: thread.settledOverride === "settled" ? null : (thread.parkedWork ?? null),
             snoozedUntil: null,
             snoozedAt: null,
             lastSnoozeWakeAt: thread.snoozedUntil == null ? thread.lastSnoozeWakeAt : now,
@@ -10456,6 +10466,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           settledOverride: settles ? "settled" : null,
           settledAt: settles ? now : null,
           settledReason: settles ? settledReason : null,
+          parkedWork: null,
           unsettledAt: null,
           pinnedAt: null,
           pinOrderKey: null,
@@ -11375,6 +11386,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         settledOverride: null,
         settledAt: null,
         settledReason: null,
+        parkedWork: null,
         unsettledAt:
           projection.thread.settledOverride === "active"
             ? (projection.thread.unsettledAt ?? null)
@@ -22175,6 +22187,13 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             cause: `Thread ${command.threadId} has a queued run that may still start.`,
           });
         }
+        if (command.parkedWork !== undefined && command.settledReason !== "parked") {
+          return yield* new OrchestratorDispatchError({
+            commandId: command.commandId,
+            commandType: command.type,
+            cause: `Thread ${command.threadId} cannot record parkedWork unless settledReason is parked.`,
+          });
+        }
         yield* dispatchThreadMutation(
           {
             type: "thread.settle",
@@ -22184,7 +22203,10 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           },
           events,
           effects,
-          { autoSettledReason: command.settledReason },
+          {
+            autoSettledReason: command.settledReason,
+            ...(command.parkedWork === undefined ? {} : { parkedWork: command.parkedWork }),
+          },
         );
         break;
       }

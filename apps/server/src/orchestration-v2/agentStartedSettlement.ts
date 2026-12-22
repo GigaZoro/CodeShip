@@ -1,4 +1,5 @@
 import { isListedThreadLineage } from "@t3tools/contracts/orchestrationV2";
+import * as DateTime from "effect/DateTime";
 import type { ProjectionSettlementCandidate } from "./ProjectionStore.ts";
 
 /** A child in its parent's checkout leaves that checkout's unmerged work and settle action to it. */
@@ -99,20 +100,56 @@ type ParkableThreadState = Pick<
   | "parentWorktreePath"
   | "delegatedFrom"
   | "delegatorsDone"
+  | "parentDone"
+  | "parentActive"
+  | "peerResultConfirmed"
+  | "parentResultAt"
+  | "latestRunId"
+  | "latestRunCompletedAt"
+  | "pullRequests"
 >;
 
 /**
- * Whether a chat's own worktree may be parked: its latest run and rollback finished cleanly, and no
- * delegator here or on another machine still waits for the work. Failed, interrupted, cancelled,
- * rolled-back, active, and failed-rollback chats stay active.
+ * Whether a subagent's parent holds the result of its latest run (with no newer run or watched PR).
+ */
+export function hasDeliveredParentResult(
+  thread: Pick<
+    ProjectionSettlementCandidate,
+    | "lineage"
+    | "parentResultAt"
+    | "pullRequests"
+    | "latestRunId"
+    | "status"
+    | "latestRunCompletedAt"
+  >,
+): boolean {
+  if (thread.lineage.relationshipToParent !== "subagent" || thread.parentResultAt === null) {
+    return false;
+  }
+  if ((thread.pullRequests ?? []).some((link) => link.watch !== undefined)) return false;
+  if (thread.latestRunId === null) return true;
+  return (
+    thread.status === "completed" &&
+    thread.latestRunCompletedAt != null &&
+    DateTime.toEpochMillis(thread.latestRunCompletedAt) <=
+      DateTime.toEpochMillis(thread.parentResultAt)
+  );
+}
+
+/**
+ * Whether a chat's own worktree may be parked: its latest run and rollback finished cleanly, a
+ * remote delegator confirmed receipt of the completed run, and either the delegation chain above
+ * is done or an open idle parent already holds the delivered result. Failed, interrupted,
+ * cancelled, rolled-back, active, and failed-rollback chats stay active.
  */
 export function isParkableThreadState(thread: ParkableThreadState): boolean {
   return (
     (thread.status === "idle" || thread.status === "completed") &&
     thread.rollbackFailure == null &&
-    thread.delegatedFrom == null &&
-    thread.delegatorsDone &&
-    !sharesParentWorktree(thread)
+    !sharesParentWorktree(thread) &&
+    (thread.delegatedFrom == null || thread.peerResultConfirmed) &&
+    (thread.delegatorsDone ||
+      (!thread.parentDone && !thread.parentActive && hasDeliveredParentResult(thread)))
   );
 }
 

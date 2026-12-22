@@ -1265,6 +1265,82 @@ describe.skipIf(isWindowsHost)("WorkspaceGuard", () => {
         );
       }).pipe(Effect.provide(layerGuardWithStore)),
     );
+
+    it.effect(
+      "recreates a missing parked checkout from the verified parked tip for both direct send and unsettle-then-send",
+      () =>
+        Effect.gen(function* () {
+          const { root, worktreePath } = yield* missingWorktree("feat/parked-resume");
+          const initialHead = git(root, "rev-parse", "HEAD");
+          // Simulate an unmerged commit made after initialHead, pinned only by refs/t3/parked.
+          git(root, "checkout", "-q", "-b", "feat/parked-resume-tmp");
+          NodeFS.writeFileSync(NodePath.join(root, "parked.txt"), "parked commit\n");
+          git(root, "add", "parked.txt");
+          git(
+            root,
+            "-c",
+            "user.email=t@t",
+            "-c",
+            "user.name=t",
+            "commit",
+            "-q",
+            "-m",
+            "Parked tip",
+          );
+          const parkedHead = git(root, "rev-parse", "HEAD");
+          const parkedRef = `refs/t3/parked/thread-parked/${parkedHead}`;
+          git(root, "update-ref", "--no-deref", parkedRef, parkedHead);
+          git(root, "checkout", "-q", "main");
+          git(root, "branch", "-D", "feat/parked-resume-tmp");
+          git(root, "worktree", "prune");
+          git(root, "branch", "-D", "feat/parked-resume");
+
+          const store = yield* WorktreeOwnershipStore;
+          const guard = yield* WorkspaceGuard.WorkspaceGuard;
+
+          // Case 1: direct send while thread is still parked and ownership row has an older head.
+          yield* store.upsertWorkspace({
+            worktreePath,
+            projectId,
+            branch: "feat/parked-resume",
+            lastKnownHeadSha: initialHead,
+            headState: "branch",
+          });
+          yield* guard.restore(
+            {
+              ...threadAt(worktreePath, "feat/parked-resume"),
+              settledOverride: "settled",
+              settledReason: "parked",
+              parkedWork: { ref: parkedRef, sha: parkedHead },
+            },
+            { explicitRetry: false },
+          );
+          assert.strictEqual(git(worktreePath, "rev-parse", "HEAD"), parkedHead);
+
+          // Case 2: unsettle cleared thread.parkedWork, then send runs against recorded parked head.
+          NodeFS.rmSync(worktreePath, { recursive: true, force: true });
+          git(root, "worktree", "prune");
+          git(root, "branch", "-D", "feat/parked-resume");
+          // Park commit recorded parkedHead into WorktreeOwnershipStore.
+          yield* store.upsertWorkspace({
+            worktreePath,
+            projectId,
+            branch: "feat/parked-resume",
+            lastKnownHeadSha: parkedHead,
+            headState: "branch",
+          });
+          yield* guard.restore(
+            {
+              ...threadAt(worktreePath, "feat/parked-resume"),
+              settledOverride: "active",
+              settledReason: null,
+              parkedWork: null,
+            },
+            { explicitRetry: false },
+          );
+          assert.strictEqual(git(worktreePath, "rev-parse", "HEAD"), parkedHead);
+        }).pipe(Effect.provide(layerGuardWithStore)),
+    );
   });
 
   describe("circuit breaker", () => {

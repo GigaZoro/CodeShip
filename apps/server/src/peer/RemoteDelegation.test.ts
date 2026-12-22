@@ -207,6 +207,8 @@ interface BoxThread {
   readonly answeredAs: Ref.Ref<RunId | null>;
   /** The launch reply names no run, as a task whose attach-run was lost recorded it. */
   readonly launchReplyRunless: Ref.Ref<boolean>;
+  /** Verified parked ref/SHA reported by the box while the child thread is settled as parked. */
+  readonly parkedWork: Ref.Ref<{ readonly ref: string; readonly sha: string } | null>;
 }
 
 const makeBoxThread = Effect.gen(function* () {
@@ -260,6 +262,7 @@ const makeBoxThread = Effect.gen(function* () {
     editedInstruction: yield* Ref.make<string | null>(null),
     answeredAs: yield* Ref.make<RunId | null>(null),
     launchReplyRunless: yield* Ref.make(false),
+    parkedWork: yield* Ref.make<{ readonly ref: string; readonly sha: string } | null>(null),
   } satisfies BoxThread;
 });
 
@@ -483,32 +486,41 @@ const boxToolkitLayer = (
   const interrupts = new Set<string>();
   const projectById = (projectId: ProjectId) =>
     Effect.succeed(Option.fromNullishOr(projects.find(({ id }) => id === projectId)));
-  const shellOf = (threadId: ThreadId) => {
-    const input = launches.get(threadId)?.input;
-    return Effect.succeed(
-      input
-        ? {
-            ...liveThreadShell(threadId, input),
-            projectId: input.projectId,
-            title: input.title,
-            modelSelection: input.modelSelection,
-            providerInstanceId: input.modelSelection.instanceId,
-            createdBy: input.createdBy,
-            creationSource: input.creationSource,
-            ...(input.linkOrigin && { linkOrigin: input.linkOrigin }),
-            ...(input.delegatedFrom && { delegatedFrom: input.delegatedFrom }),
-            ...(settledCheckout
-              ? {
-                  settledOverride: "settled" as const,
-                  settledAt: DateTime.makeUnsafe(0),
-                  worktreePath: "/box/checkout",
-                  branch: "topic",
-                }
-              : {}),
-          }
-        : null,
-    );
-  };
+  const shellOf = (threadId: ThreadId) =>
+    Effect.gen(function* () {
+      const launch = launches.get(threadId);
+      const input = launch?.input;
+      if (!launch || !input) return null;
+      const parked = yield* Ref.get(launch.state.parkedWork);
+      return {
+        ...liveThreadShell(threadId, input),
+        projectId: input.projectId,
+        title: input.title,
+        modelSelection: input.modelSelection,
+        providerInstanceId: input.modelSelection.instanceId,
+        createdBy: input.createdBy,
+        creationSource: input.creationSource,
+        ...(input.linkOrigin && { linkOrigin: input.linkOrigin }),
+        ...(input.delegatedFrom && { delegatedFrom: input.delegatedFrom }),
+        ...(settledCheckout
+          ? {
+              settledOverride: "settled" as const,
+              settledAt: DateTime.makeUnsafe(0),
+              worktreePath: "/box/checkout",
+              branch: "topic",
+            }
+          : parked !== null
+            ? {
+                settledOverride: "settled" as const,
+                settledAt: DateTime.makeUnsafe(0),
+                settledReason: "parked" as const,
+                parkedWork: parked,
+                worktreePath: "/box/checkout",
+                branch: "topic",
+              }
+            : {}),
+      };
+    });
   const runOf = (threadId: ThreadId, status: OrchestrationV2Run["status"]) =>
     ({
       id: launches.get(threadId)!.runId,
@@ -1571,7 +1583,10 @@ it.effect("a task delegated to the box wakes the laptop's parent when it ends th
       );
       expect(Option.isSome(offered)).toBe(true);
 
-      const messageReads: Array<string> = [];
+      const messageReads: Array<{ readonly query: string; readonly parkedLookup: boolean }> = [];
+      const inParkedLookup = (span: Tracer.AnySpan): boolean =>
+        span._tag === "Span" &&
+        (span.name === "RemoteDelegation.parkedWork" || Option.exists(span.parent, inParkedLookup));
       const tracer = Tracer.make({
         span(options) {
           const span = new Tracer.NativeSpan(options);
@@ -1583,7 +1598,7 @@ it.effect("a task delegated to the box wakes the laptop's parent when it ends th
               typeof query === "string" &&
               /SELECT[\s\S]*FROM orchestration_v2_projection_messages/i.test(query)
             ) {
-              messageReads.push(query);
+              messageReads.push({ query, parkedLookup: inParkedLookup(span) });
             }
           };
           return span;
@@ -1597,8 +1612,13 @@ it.effect("a task delegated to the box wakes the laptop's parent when it ends th
         summary: "All 412 tests pass on the box.",
       });
       // Delivery validation still reads messages; choosing the observer does not need another read.
-      expect(messageReads).toHaveLength(2);
-      expect(messageReads.filter((query) => !/\bmessage_id\s+IN\b/i.test(query))).toHaveLength(1);
+      // Asking the box for a parked ref reads the caller once, only after the result is delivered.
+      expect(messageReads.map(({ parkedLookup }) => parkedLookup)).toEqual([false, false, true]);
+      expect(
+        messageReads.filter(
+          ({ query, parkedLookup }) => !parkedLookup && !/\bmessage_id\s+IN\b/i.test(query),
+        ),
+      ).toHaveLength(1);
       const acknowledged = yield* a.projections.getThreadRecords(parentThreadId, ["subagents"], {
         subagentIds: [delegated.taskId],
       });
@@ -7024,4 +7044,68 @@ it.effect("a local task runs in this thread's project", () =>
       expect(JSON.stringify(result.content)).toContain("invalid_request");
     }),
   ).pipe(Effect.provide(NodeHttpServer.layerTest)),
+);
+
+it.effect(
+  "reports a remote child's verified parkedWork in task_status and omits it once resumed",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const thread = yield* makeBoxThread;
+        const b = yield* serveBox(thread);
+        const offers = yield* SubscriptionRef.make<
+          ReadonlyArray<ProviderContinuationRequests.ProviderContinuationRequest>
+        >([]);
+        const database = yield* SqlitePersistence.layerMemory.pipe(Layer.build);
+        const a = yield* makeLaptop(database, offers);
+        yield* linkTo(a.links, b, "full-access");
+        yield* seedParent(a);
+
+        const delegated = yield* delegateToBox(a);
+        yield* Ref.set(thread.reply, "Committed work on box.");
+        yield* Ref.set(thread.status, "completed");
+        yield* Deferred.succeed(thread.finished, undefined);
+        yield* taskResult(a, delegated.taskId);
+
+        // Before parking, task_status omits parkedWork.
+        const beforePark = yield* a.call("task_status", { taskId: delegated.taskId });
+        expect(beforePark.structuredContent).toMatchObject({
+          status: "completed",
+          summary: "Committed work on box.",
+        });
+        expect(
+          (beforePark.structuredContent as { parkedWork?: unknown }).parkedWork,
+        ).toBeUndefined();
+
+        // Once the box parks the child thread, task_status reports its verified ref and SHA.
+        const sha = "c".repeat(40);
+        const ref = `refs/t3/parked/remote-child/${sha}`;
+        yield* Ref.set(thread.parkedWork, { ref, sha });
+        const whileParked = yield* a.call("task_status", { taskId: delegated.taskId });
+        expect(whileParked.structuredContent).toMatchObject({
+          status: "completed",
+          parkedWork: { ref, sha },
+        });
+
+        // Once resumed on the box, task_status clears parkedWork again.
+        yield* Ref.set(thread.parkedWork, null);
+        const afterResume = yield* a.call("task_status", { taskId: delegated.taskId });
+        expect(
+          (afterResume.structuredContent as { parkedWork?: unknown }).parkedWork,
+        ).toBeUndefined();
+
+        // If the peer link is gone, task_status still succeeds and omits parkedWork.
+        yield* Ref.set(thread.parkedWork, { ref, sha });
+        yield* a.links.unlink(box.environmentId);
+        const whileUnlinked = yield* a.call("task_status", { taskId: delegated.taskId });
+        expect(whileUnlinked.isError, JSON.stringify(whileUnlinked.content)).not.toBe(true);
+        expect(whileUnlinked.structuredContent).toMatchObject({
+          status: "completed",
+          summary: "Committed work on box.",
+        });
+        expect(
+          (whileUnlinked.structuredContent as { parkedWork?: unknown }).parkedWork,
+        ).toBeUndefined();
+      }),
+    ).pipe(Effect.provide(NodeHttpServer.layerTest)),
 );

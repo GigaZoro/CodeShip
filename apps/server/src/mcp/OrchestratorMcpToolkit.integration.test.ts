@@ -677,6 +677,7 @@ describe("orchestrator MCP toolkit", () => {
                   Effect.orDie,
                 ),
             runStatus: () => Effect.succeed(null),
+            parkedWork: () => Effect.undefined,
           });
         }),
       ).pipe(Layer.provide(layerOrchestration));
