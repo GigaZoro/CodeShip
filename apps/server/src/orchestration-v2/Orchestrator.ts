@@ -120,6 +120,7 @@ import {
   usageLimitBlockedRun,
 } from "@t3tools/shared/orchestrationV2ThreadError";
 import { originalDemandId } from "./demandId.ts";
+import { limitedRunRecoversNow } from "./LimitRecoveryDecision.ts";
 import { networkRecoveryPlans } from "./NetworkRecoveryPlan.ts";
 import { resultFingerprint } from "./taskResultReadEvidence.ts";
 import { withWorkspaceProcessStart } from "../workspace/workspaceLease.ts";
@@ -1030,13 +1031,38 @@ function wakeWorkStartedAt(
   return previous === undefined ? {} : { workStartedAt: orchestrationV2RunWorkStartedAt(previous) };
 }
 
+function clearLimitRecovery(
+  thread: OrchestrationV2AppThread,
+  now?: DateTime.Utc,
+): OrchestrationV2AppThread {
+  if (thread.limitRecovery == null) return thread;
+  const ownsSnooze =
+    thread.limitRecovery.snooze &&
+    thread.snoozedUntil != null &&
+    DateTime.toEpochMillis(thread.snoozedUntil) === Date.parse(thread.limitRecovery.resetAt);
+  return {
+    ...thread,
+    limitRecovery: null,
+    ...(ownsSnooze
+      ? {
+          snoozedUntil: null,
+          snoozedAt: null,
+          ...(now === undefined ? {} : { lastSnoozeWakeAt: now }),
+        }
+      : {}),
+  };
+}
+
 function withThreadModelSelection(
   { autoRouteOwnerRunId: _previousOwner, ...thread }: OrchestrationV2AppThread,
   modelSelection: ModelSelection,
   autoRouteOwnerRunId?: RunId,
+  now?: DateTime.Utc,
 ): OrchestrationV2AppThread {
+  const switchedAccount = modelSelection.instanceId !== thread.providerInstanceId;
+  const base = switchedAccount ? clearLimitRecovery(thread, now) : thread;
   return {
-    ...thread,
+    ...base,
     providerInstanceId: modelSelection.instanceId,
     modelSelection,
     ...(autoRouteOwnerRunId === undefined ? {} : { autoRouteOwnerRunId }),
@@ -4350,28 +4376,41 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             );
           }
         }
-        // Recovery works on the latest turn. Starting a new one would erase its claim to a continuation.
-        if (
+        // Recovery works on the latest turn, and starting a new one would erase its claim to a
+        // continuation. Behind a stop that cannot continue for days, the queue moves on instead.
+        const limitRecoveryCandidate =
           !wake &&
           threadLimited &&
           failedRun?.status === "failed" &&
           failedRun.providerInstanceId === originalRun.providerInstanceId &&
           projection.thread.providerInstanceId === failedRun.providerInstanceId &&
           settings.autoResumeLimitedThreads &&
-          !limitRecoveryDeclined(projection.thread.limitRecovery, failedRun.id) &&
-          (yield* projectionStore.getLimitRecoveryCandidates({
-            failedThreadId: threadId,
-            now: nowForLimits ?? (yield* DateTime.now),
-            autoResume: true,
-            snooze: settings.snoozeLimitedThreads,
-            waiting: switching || settings.redeemUsageResets,
-          })).some(
-            (candidate) =>
-              candidate.latestRunId === failedRun.id && !candidate.latestRunStopRequested,
+          !limitRecoveryDeclined(projection.thread.limitRecovery, failedRun.id)
+            ? (yield* projectionStore.getLimitRecoveryCandidates({
+                failedThreadId: threadId,
+                now: nowForLimits ?? (yield* DateTime.now),
+                autoResume: true,
+                snooze: settings.snoozeLimitedThreads,
+                waiting: switching || settings.redeemUsageResets,
+              })).find(
+                (candidate) =>
+                  candidate.latestRunId === failedRun.id && !candidate.latestRunStopRequested,
+              )
+            : undefined;
+        if (limitRecoveryCandidate !== undefined) {
+          if (!switching) return undefined;
+          const recoveryContext = Option.isSome(accountRouting)
+            ? accountRouting.value.queuedRecoveryContext
+            : undefined;
+          const context =
+            recoveryContext === undefined ? null : yield* recoveryContext(limitRecoveryCandidate);
+          // Unread accounts are not evidence that the stopped turn lost its claim.
+          if (
+            context === null ||
+            limitedRunRecoversNow({ ...context, thread: limitRecoveryCandidate })
           )
-        )
-          // A zero-work refusal can age out of recovery without a thread event.
-          return switching ? yield* quotaWait : undefined;
+            return yield* quotaWait;
+        }
         // A queued turn can inherit the thread's decision. Check that before a move changes
         // the selection and drops the previous account's decision.
         const originalAuto = queuedRunKeepsAuto(projection.thread, originalRun, storedMessage);
@@ -4389,6 +4428,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           const route = yield* accountRouting.value.failoverLaunch({
             selection: originalRun.modelSelection,
             projectId: projection.thread.projectId,
+            cwd: projection.thread.worktreePath,
             requesterThreadId: threadId,
             scheduled: storedMessage.scheduledTaskId !== undefined,
             discoverMcpSignIns: false,
@@ -5176,25 +5216,36 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
                 modelSelectionsEqual(projection.thread.modelSelection, queuedRun.modelSelection)
               ? projection.thread.autoRouteOwnerRunId
               : undefined;
+        const queuedSelectionChanged =
+          !modelPicksEqual(projection.thread.modelSelection, nextQueuedThreadSelection) ||
+          projection.thread.autoRouteOwnerRunId !== nextQueuedAutoOwner;
+        const clearsQueuedLimitRecovery =
+          queuedRun.usageLimitContinuationOfRunId === undefined &&
+          projection.thread.limitRecovery != null;
+        const nextQueuedThread = (() => {
+          const updated = withThreadModelSelection(
+            projection.thread,
+            nextQueuedThreadSelection,
+            nextQueuedAutoOwner,
+            now,
+          );
+          return clearsQueuedLimitRecovery ? clearLimitRecovery(updated, now) : updated;
+        })();
         yield* writeSystemEvents(
           [
-            ...(!modelPicksEqual(projection.thread.modelSelection, nextQueuedThreadSelection) ||
-            projection.thread.autoRouteOwnerRunId !== nextQueuedAutoOwner
+            ...(queuedSelectionChanged || clearsQueuedLimitRecovery
               ? [
                   {
-                    type:
-                      queuedRun.providerInstanceId === projection.thread.providerInstanceId
+                    type: !queuedSelectionChanged
+                      ? ("thread.metadata-updated" as const)
+                      : queuedRun.providerInstanceId === projection.thread.providerInstanceId
                         ? ("thread.model-selection-updated" as const)
                         : ("thread.provider-switched" as const),
                     threadId,
                     providerInstanceId: queuedRun.providerInstanceId,
                     occurredAt: now,
                     payload: {
-                      ...withThreadModelSelection(
-                        projection.thread,
-                        nextQueuedThreadSelection,
-                        nextQueuedAutoOwner,
-                      ),
+                      ...nextQueuedThread,
                       updatedAt: now,
                     },
                   },
@@ -5388,10 +5439,20 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
   // The account can regain room without a thread event. Coalesce retries, then re-read the
   // queue under its lock so a pause, cancellation or reordered message takes precedence.
   const queuedLimitRetries = yield* FiberMap.make<ThreadId>();
+  // Proving an account can start a provider process, so it happens here and not under the lock.
+  const proveQueuedFunding = (threadId: ThreadId) =>
+    (Option.isSome(accountRouting) ? accountRouting.value.proveQueuedFunding : undefined)?.(
+      threadId,
+    ) ?? Effect.succeed(false);
   const retryLimitedQueue = Effect.fn("Orchestrator.retryLimitedQueue")(
     function* (threadId: ThreadId) {
+      let proven = yield* proveQueuedFunding(threadId);
       while (true) {
-        yield* Effect.sleep(MIN_FAILOVER_WAIT_MS);
+        if (!proven) {
+          yield* Effect.sleep(MIN_FAILOVER_WAIT_MS);
+          yield* proveQueuedFunding(threadId);
+        }
+        proven = false;
         const blocked = yield* threadDispatch.withLock(threadId, startNextQueuedRunOnce(threadId));
         if (blocked !== "quota-blocked") return;
       }
@@ -8260,7 +8321,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
               ? thread.autoRouteOwnerRunId
               : undefined;
           return {
-            ...withThreadModelSelection(thread, command.modelSelection, preservedOwner),
+            ...withThreadModelSelection(thread, command.modelSelection, preservedOwner, now),
             updatedAt: now,
           };
         }
@@ -9514,6 +9575,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
               input.projection.thread,
               nextSteerThreadSelection,
               nextSteerAutoOwner,
+              now,
             ),
             updatedAt: now,
           },
@@ -9900,6 +9962,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             input.projection.thread,
             nextRestartThreadSelection,
             nextRestartAutoOwner,
+            now,
           ),
           updatedAt: now,
         },
@@ -12288,6 +12351,10 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       latestRun !== null &&
       interruptedAtToolLimit(latestRun) &&
       !queueReleasedForStop(projection.runs, latestRun);
+    const queueSettings =
+      unattendedStart && latestRun?.status === "failed"
+        ? yield* serverSettings.getSettings.pipe(mapDispatchError(command))
+        : null;
     const queueForProviderRecovery =
       unattendedStart &&
       latestRun?.status === "failed" &&
@@ -12297,13 +12364,21 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       (yield* networkRecoveryPlans(
         projectionStore,
         nowForQueue,
-        (yield* serverSettings.getSettings.pipe(mapDispatchError(command)))
-          .retryThreadsAfterNetworkErrors,
+        queueSettings!.retryThreadsAfterNetworkErrors,
         command.threadId,
       ).pipe(mapDispatchError(command))).some((plan) => plan.heldQueue);
+    const queueForUsageLimit =
+      unattendedStart &&
+      latestRun?.status === "failed" &&
+      usageLimitHoldsQueue(projection, modelSelection.instanceId, nowForQueue) &&
+      queueSettings !== null &&
+      (usageLimitRecoveryChoice(queueSettings) === "switch-and-resume" ||
+        (queueSettings.autoResumeLimitedThreads &&
+          !limitRecoveryDeclined(projection.thread.limitRecovery, latestRun.id)));
     const shouldQueue =
       queueForToolLimit ||
       queueForProviderRecovery ||
+      queueForUsageLimit ||
       waitsForQueue ||
       (queueBehindRun !== undefined && startsOrQueuesRun) ||
       queueForUpdateDrain ||
@@ -12820,29 +12895,35 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         : keepAuto && modelSelectionsEqual(projection.thread.modelSelection, modelSelection)
           ? projection.thread.autoRouteOwnerRunId
           : undefined;
-    if (
+    const threadSelectionChanged =
       autoRoute !== undefined ||
       !modelPicksEqual(projection.thread.modelSelection, nextThreadModelSelection) ||
       projection.thread.providerInstanceId !== nextThreadModelSelection.instanceId ||
-      projection.thread.autoRouteOwnerRunId !== nextAutoRouteOwnerRunId
-    ) {
+      projection.thread.autoRouteOwnerRunId !== nextAutoRouteOwnerRunId;
+    const clearsDispatchedLimitRecovery =
+      command.usageLimitContinuationOfRunId === undefined &&
+      projection.thread.limitRecovery != null;
+    if (threadSelectionChanged || clearsDispatchedLimitRecovery) {
+      const updated = withThreadModelSelection(
+        projection.thread,
+        nextThreadModelSelection,
+        nextAutoRouteOwnerRunId,
+        now,
+      );
       yield* emit(
         events,
         command,
       )({
-        type:
-          projection.thread.providerInstanceId === nextThreadModelSelection.instanceId
+        type: !threadSelectionChanged
+          ? "thread.metadata-updated"
+          : projection.thread.providerInstanceId === nextThreadModelSelection.instanceId
             ? "thread.model-selection-updated"
             : "thread.provider-switched",
         threadId: command.threadId,
         providerInstanceId: nextThreadModelSelection.instanceId,
         occurredAt: now,
         payload: {
-          ...withThreadModelSelection(
-            projection.thread,
-            nextThreadModelSelection,
-            nextAutoRouteOwnerRunId,
-          ),
+          ...(clearsDispatchedLimitRecovery ? clearLimitRecovery(updated, now) : updated),
           updatedAt: now,
         },
       });
@@ -23457,6 +23538,8 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     ) {
       yield* awaitLatestRunCapture(command.sourceThreadId);
     }
+    // Repo-cap admission starts the queue inside the lock and retries on its own schedule.
+    if (command.type === "run.repo-cap-admit") yield* proveQueuedFunding(command.threadId);
     const dispatch = threadDispatch.withLock(
       commandThreadId(command),
       dispatchWithReceiptEffect(command),

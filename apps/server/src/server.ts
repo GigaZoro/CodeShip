@@ -564,7 +564,9 @@ const layerSessionHost = SessionHostService.layer.pipe(
   Layer.provide(ProcessRunner.layer),
 );
 
-const layerAccountRouting = AccountRouting.layer.pipe(Layer.provide(ProjectionStoreV2.layer));
+const layerAccountRouting = AccountRouting.layer.pipe(
+  Layer.provide(Layer.merge(ProjectionStoreV2.layer, ProjectStore.layer)),
+);
 
 const layerVcsDriverRegistry = VcsDriverRegistry.layer.pipe(Layer.provide(VcsProjectConfig.layer));
 

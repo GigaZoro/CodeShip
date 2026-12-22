@@ -1668,6 +1668,7 @@ const make = Effect.gen(function* () {
               ? yield* routing.routeStartedAuto({
                   selection: owner,
                   projectId,
+                  ...(cwd === null ? {} : { cwd }),
                   scheduled: input.scheduled,
                   background,
                   requesterThreadId: input.threadId,

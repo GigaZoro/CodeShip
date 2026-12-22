@@ -10,6 +10,7 @@ import {
   ThreadId,
 } from "@t3tools/contracts/baseSchemas";
 import { ChatAttachmentId } from "@t3tools/contracts/chatAttachment";
+import type { ModelSelection } from "@t3tools/contracts/modelSelection";
 import {
   AUTH_REFRESH_FAILED_FAILURE_CODE,
   type OrchestrationV2DomainEvent,
@@ -48,14 +49,15 @@ import {
 import * as UsageLimitRecoveryWorker from "./UsageLimitRecoveryWorker.ts";
 import {
   limitFailoverCommand,
+  limitFailoverDecision,
   limitRecoveryCommand,
   limitRecoveryTarget,
+  limitedRunRecoversNow,
   limitResumeNotBeforeMs,
   resumeBackoffMs,
   resetCreditResumeCommand,
-  signedInResumeCommand,
-  signedOutFailoverCommand,
-} from "./UsageLimitRecoveryWorker.ts";
+} from "./LimitRecoveryDecision.ts";
+import { signedInResumeCommand, signedOutFailoverCommand } from "./UsageLimitRecoveryWorker.ts";
 
 const now = Date.parse("2026-10-29T12:00:00.000Z");
 const resetAt = "2026-10-30T12:00:00.000Z";
@@ -215,7 +217,7 @@ const failover = (overrides: Partial<Parameters<typeof limitFailoverCommand>[0]>
 
 describe("limitFailoverCommand", () => {
   it("captures the eligible accounts and exclusions at the stop without account labels", () => {
-    const { evidence, command } = UsageLimitRecoveryWorker.limitFailoverDecision({
+    const { evidence, command } = limitFailoverDecision({
       settings,
       thread,
       providers: [
@@ -2281,7 +2283,7 @@ describe("null-reset zero-work scheduled task failover (AB#11712)", () => {
   ];
 
   it("prefers an alternate same-provider account with room on a null-reset zero-work stop", () => {
-    const decision = UsageLimitRecoveryWorker.limitFailoverDecision({
+    const decision = limitFailoverDecision({
       thread: zeroWorkCodexStop,
       settings: fleetSettings,
       providers: fleetProviders,
@@ -2298,7 +2300,7 @@ describe("null-reset zero-work scheduled task failover (AB#11712)", () => {
   });
 
   it("fails over across providers via fallbackModelSelections when all same-provider accounts are limited with null reset_at", () => {
-    const decision = UsageLimitRecoveryWorker.limitFailoverDecision({
+    const decision = limitFailoverDecision({
       thread: zeroWorkCodexStop,
       settings: fleetSettings,
       providers: fleetProviders,
@@ -2330,7 +2332,7 @@ describe("null-reset zero-work scheduled task failover (AB#11712)", () => {
   });
 
   it("also fails over zero-work scheduled runs across fallbackModelSelections when reset_at is present", () => {
-    const decision = UsageLimitRecoveryWorker.limitFailoverDecision({
+    const decision = limitFailoverDecision({
       thread: { ...zeroWorkCodexStop, usageLimitResetAt: resetAt },
       settings: fleetSettings,
       providers: fleetProviders,
@@ -2392,7 +2394,7 @@ describe("null-reset zero-work scheduled task failover (AB#11712)", () => {
   });
 
   it("marks fallback providers usage_limited rather than driver_pinned when every fallback is also limited", () => {
-    const decision = UsageLimitRecoveryWorker.limitFailoverDecision({
+    const decision = limitFailoverDecision({
       thread: zeroWorkCodexStop,
       settings: fleetSettings,
       providers: fleetProviders,
@@ -2623,3 +2625,166 @@ it.effect("backs off instead of tight-looping when limit recovery is deferred", 
     }).pipe(Effect.provide(layer));
   }),
 );
+
+it.effect(
+  "verifies workspace-scoped funding during sweeps so a pinned Codex stop moves to a free Codex sibling without probing exhausted accounts (AB#14880)",
+  () =>
+    Effect.gen(function* () {
+      yield* TestClock.setTime(now);
+      const codexDriver = ProviderDriverKind.make("codex");
+      const codexA = ProviderInstanceId.make("codex_a");
+      const codexB = ProviderInstanceId.make("codex_b");
+      const codexModels = [
+        { slug: "gpt-6.3-astra", name: "GPT-6.3 Astra", isCustom: false, capabilities: null },
+      ];
+      const limitedA = provider("codex_a", {
+        driver: codexDriver,
+        auth: { status: "authenticated", funding: "unknown", fundingScope: "workspace" },
+        models: codexModels,
+        usageLimits: {
+          checkedAt: "2026-10-29T11:59:00.000Z",
+          windows: [
+            { id: "weekly", kind: "weekly", label: "Weekly", usedPercent: 100, resetsAt: resetAt },
+          ],
+        },
+      });
+      const freeB = provider("codex_b", {
+        driver: codexDriver,
+        auth: { status: "authenticated", funding: "unknown", fundingScope: "workspace" },
+        models: codexModels,
+        usageLimits: {
+          checkedAt: "2026-10-29T11:59:00.000Z",
+          windows: [
+            { id: "weekly", kind: "weekly", label: "Weekly", usedPercent: 12, resetsAt: resetAt },
+          ],
+        },
+      });
+      const candidate: ProjectionStore.ProjectionLimitRecoveryCandidate = {
+        ...thread,
+        providerInstanceId: codexA,
+        latestRunProviderInstanceId: codexA,
+        latestRunModel: "gpt-6.3-astra",
+        modelSelection: { instanceId: codexA, model: "gpt-6.3-astra" },
+        worktreePath: "/repo/wt",
+      };
+      const dispatches = yield* Queue.unbounded<ModelSelection | undefined>();
+      const probed: Array<string> = [];
+      const routingLayer = AccountRouting.layer.pipe(
+        Layer.provide(
+          Layer.mergeAll(
+            ServerSettings.layerTest({
+              failoverLimitedThreads: true,
+              autoResumeLimitedThreads: true,
+              providerInstanceFailoverOrder: [codexA, codexB],
+              providerInstances: {
+                [codexA]: { driver: codexDriver, enabled: true },
+                [codexB]: { driver: codexDriver, enabled: true },
+              },
+            }),
+            Layer.mock(ProviderRegistry.ProviderRegistry)({
+              getProviders: Effect.succeed([limitedA, freeB]),
+              streamChanges: Stream.never,
+              fundingForWorkspace: ({ provider: account, cwd, model }) =>
+                Effect.sync(() => {
+                  probed.push(`${account.instanceId}:${cwd}:${model}`);
+                  return "included" as const;
+                }),
+            }),
+            Layer.mock(ProjectionStore.ProjectionStoreV2)({
+              getUsageLimitedProviderInstances: () => Effect.succeed(new Map()),
+              getRunsUnderwayOn: () => Effect.succeed([]),
+            }),
+            Layer.mock(ProviderMcp.ProviderMcp)({ listLoaded: () => Effect.succeedNone }),
+          ),
+        ),
+      );
+      const layer = UsageLimitRecoveryWorker.layer.pipe(
+        Layer.provide(
+          Layer.mergeAll(
+            SqlitePersistence.layerMemory,
+            Scheduler.layer,
+            routingLayer,
+            Layer.mock(ProjectionStore.ProjectionStoreV2)({
+              getSignedOutCandidates: () => Effect.succeed([]),
+              getLimitRecoveryCandidates: () => Effect.succeed([candidate]),
+              getUsageLimitedProviderInstances: () => Effect.succeed(new Map()),
+              getRunsUnderwayOn: () => Effect.succeed([]),
+              getLimitRecoveryWakeAt: () => Effect.succeed(null),
+            }),
+            Layer.mock(ThreadManagement.ThreadManagementService)({
+              dispatch: (command: { readonly modelSelection?: ModelSelection }) =>
+                Queue.offer(dispatches, command.modelSelection).pipe(Effect.as({} as never)),
+            } as never),
+            Layer.mock(Orchestrator.OrchestratorV2)({
+              streamDomainEvents: Stream.never,
+            }),
+            ServerSettings.layerTest({
+              failoverLimitedThreads: true,
+              autoResumeLimitedThreads: true,
+              snoozeLimitedThreads: false,
+              redeemUsageResets: false,
+              providerInstanceFailoverOrder: [codexA, codexB],
+              providerInstances: {
+                [codexA]: { driver: codexDriver, enabled: true },
+                [codexB]: { driver: codexDriver, enabled: true },
+              },
+            }),
+            Layer.mock(ProviderMcp.ProviderMcp)({ listLoaded: () => Effect.succeedNone }),
+            Layer.mock(ProviderRegistry.ProviderRegistry)({
+              getProviders: Effect.succeed([limitedA, freeB]),
+              streamChanges: Stream.never,
+            }),
+          ),
+        ),
+      );
+      yield* Effect.gen(function* () {
+        const picked = yield* Queue.take(dispatches);
+        assert.equal(picked?.instanceId, codexB);
+        assert.equal(picked?.model, "gpt-6.3-astra");
+        assert.deepEqual(probed, ["codex_b:/repo/wt:gpt-6.3-astra"]);
+      }).pipe(Effect.provide(layer));
+    }),
+);
+
+// regression: AB#14880 queued work waited days behind stops that nothing would continue.
+describe("limitedRunRecoversNow", () => {
+  const recovers = (
+    overrides: Partial<ProjectionStore.ProjectionLimitRecoveryCandidate>,
+    accounts = [provider("claudeAgent"), provider("claude_first")],
+  ) =>
+    limitedRunRecoversNow({
+      mcpSignInsNeeded: new Map(),
+      thread: { ...thread, ...overrides },
+      settings,
+      providers: accounts,
+      recordedLimits: new Map([
+        [
+          ProviderInstanceId.make("claudeAgent"),
+          [{ resetAt, refusedAt: "2026-10-29T11:59:00.000Z" }],
+        ],
+      ]),
+      nowMs: now,
+    });
+
+  it("keeps queued work behind a stop that another account can continue", () => {
+    assert.isTrue(recovers({}));
+  });
+
+  it("keeps queued work behind a stop whose limit resets within minutes", () => {
+    assert.isTrue(
+      recovers({ usageLimitResetAt: "2026-10-29T12:04:00.000Z" }, [provider("claudeAgent")]),
+    );
+  });
+
+  it.each([
+    ["no account can continue it before a reset a day away", {}, [provider("claudeAgent")]],
+    ["the person snoozed it until the reset", snoozedUntilResetByPerson, undefined],
+    [
+      "auto-resume was cancelled for it",
+      { limitRecovery: { runId, resetAt, autoResume: false } },
+      undefined,
+    ],
+  ] as const)("lets queued work go first when %s", (_, overrides, accounts) => {
+    assert.isFalse(recovers(overrides, accounts === undefined ? undefined : [...accounts]));
+  });
+});

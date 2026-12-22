@@ -47,11 +47,13 @@ import {
 } from "@t3tools/contracts/settings";
 
 import {
+  type AccountEligibility,
   type AccountRoutingContext,
   accountsWithRoom,
   autoLimitFailoverTarget,
   automaticAccountEligibility,
   failoverLimitedLaunch,
+  nextAccountRoomAt,
   nextAutoFailoverRoomAt,
   routeAccount,
   startedAutoRoute,
@@ -3173,11 +3175,14 @@ describe("a thread whose provider has no account with room", () => {
           { instanceId: primary, driver: claude, model: "claude-opus-5-5" },
           { instanceId: second, driver: claude, model: "claude-opus-5-5" },
         ],
+        reason: "pinned_provider",
       });
     });
 
     it("waits on the chat's own account while account switching is off", () => {
-      assert.deepEqual(stand(codexOut, { switching: false })?.until, mainReset);
+      const result = stand(codexOut, { switching: false });
+      assert.equal(result?.until, mainReset);
+      assert.equal(result?.reason, "switching_off");
     });
 
     it("names the earliest reset and offers nothing when no account anywhere has room", () => {
@@ -3187,8 +3192,33 @@ describe("a thread whose provider has no account with room", () => {
         driver: codex,
         until: spareReset,
         alternatives: [],
+        reason: "all_providers_limited",
       });
-      assert.equal(stand(limited, { switching: false })?.until, mainReset);
+      const off = stand(limited, { switching: false });
+      assert.equal(off?.until, mainReset);
+      assert.equal(off?.reason, "switching_off");
+    });
+
+    it("explains why an Auto chat waits when every eligible provider is out of usage", () => {
+      const earlierClaudeReset = "2026-11-27T12:00:00.000Z";
+      const limited = [...codexOut, [primary, earlierClaudeReset], [second, claudeReset]] as const;
+      const base = input(limited);
+      assert.deepEqual(
+        threadLimitStand({
+          ...base,
+          providers: base.providers.map((account) => ({
+            ...account,
+            auth: { status: "authenticated", funding: "included" },
+          })),
+          selection: { ...base.selection, quotaAwareAuto: true },
+        }),
+        {
+          driver: codex,
+          until: earlierClaudeReset,
+          alternatives: [],
+          reason: "all_providers_limited",
+        },
+      );
     });
 
     it("shows no limit while another account of the chat's provider can run", () => {
@@ -7540,5 +7570,334 @@ describe("startedAutoRoute and autoLimitFailoverTarget", () => {
           assert.isTrue(yield* Ref.get(lifted));
         }).pipe(Effect.provide(layer));
       }),
+  );
+
+  it("reports exhausted workspace-scoped accounts as usage_limited without probing and observes cross-provider Auto targets (AB#14880)", () => {
+    const codexDriver = ProviderDriverKind.make("codex");
+    const codexA = ProviderInstanceId.make("codex_a");
+    const codexB = ProviderInstanceId.make("codex_b");
+    const resetAt = "2026-11-08T12:00:00.000Z";
+    const codexModels = [
+      { slug: "gpt-6.3-astra", name: "GPT-6.3 Astra", isCustom: false, capabilities: null },
+    ];
+    const exhaustedCodex = (id: ProviderInstanceId) =>
+      provider(id, {
+        driver: codexDriver,
+        auth: { status: "authenticated", funding: "unknown", fundingScope: "workspace" },
+        models: codexModels,
+        usageLimits: {
+          checkedAt: "2026-11-03T11:59:00.000Z",
+          windows: [
+            { id: "weekly", kind: "weekly", label: "Weekly", usedPercent: 100, resetsAt: resetAt },
+          ],
+        },
+      });
+    const claudeFree = provider(primary, {
+      auth: { status: "authenticated", funding: "included" },
+      models: autoOpusModels,
+      usageLimits: {
+        checkedAt: "2026-11-03T11:59:00.000Z",
+        windows: [
+          { id: "weekly", kind: "weekly", label: "Weekly", usedPercent: 18, resetsAt: resetAt },
+        ],
+      },
+    });
+    const baseSettings = {
+      ...settings([codexA, codexB, primary]),
+      providerInstances: {
+        [codexA]: { driver: codexDriver, enabled: true },
+        [codexB]: { driver: codexDriver, enabled: true },
+        [primary]: { driver: claude, enabled: true },
+      },
+    };
+    const context = {
+      settings: baseSettings,
+      providers: [exhaustedCodex(codexA), exhaustedCodex(codexB), claudeFree],
+      recordedLimits: new Map(),
+      mcpSignInsNeeded: new Map(),
+      nowMs,
+      projectId,
+    };
+
+    // Unprobed exhausted workspace-scoped sibling reports usage_limited (preserving wake scheduling).
+    assert.equal(
+      automaticAccountEligibility(exhaustedCodex(codexB), {
+        ...context,
+        model: "gpt-6.3-astra",
+      }).kind,
+      "usage_limited",
+    );
+    assert.equal(
+      nextAccountRoomAt({
+        ...context,
+        driver: codexDriver,
+        model: "gpt-6.3-astra",
+        funding: "recovery",
+        exceptInstanceId: codexA,
+      }),
+      Date.parse(resetAt),
+    );
+    // A workspace-scoped account with room still fails closed as funding_unverified without proof.
+    const freeUnprobedCodex = provider(codexB, {
+      driver: codexDriver,
+      auth: { status: "authenticated", funding: "unknown", fundingScope: "workspace" },
+      models: codexModels,
+      usageLimits: {
+        checkedAt: "2026-11-03T11:59:00.000Z",
+        windows: [
+          { id: "weekly", kind: "weekly", label: "Weekly", usedPercent: 10, resetsAt: resetAt },
+        ],
+      },
+    });
+    assert.equal(
+      automaticAccountEligibility(freeUnprobedCodex, {
+        ...context,
+        model: "gpt-6.3-astra",
+      }).kind,
+      "funding_unverified",
+    );
+
+    // autoLimitFailoverTarget observes cross-provider targets accurately rather than driver_pinned.
+    const observed = new Map<ProviderInstanceId, AccountEligibility>();
+    const target = autoLimitFailoverTarget(
+      {
+        ...context,
+        selection: { instanceId: codexA, model: "gpt-6.3-astra", quotaAwareAuto: true },
+      },
+      (id, reason) => {
+        if (observed.get(id) === undefined || observed.get(id) === "driver_pinned") {
+          observed.set(id, reason);
+        }
+      },
+    );
+    assert.equal(target?.instanceId, primary);
+    assert.equal(observed.get(codexB), "usage_limited");
+    assert.equal(observed.get(primary), "eligible");
+  });
+
+  it.effect(
+    "proves workspace funding outside queue admission and reuses it for queued moves, started Auto and the limit notice (AB#14880)",
+    () =>
+      Effect.gen(function* () {
+        yield* TestClock.setTime(nowMs);
+        const codexDriver = ProviderDriverKind.make("codex");
+        const codexA = ProviderInstanceId.make("codex_a");
+        const codexB = ProviderInstanceId.make("codex_b");
+        const threadId = ThreadId.make("thread:ws-funding");
+        const runId = RunId.make("run:ws-funding");
+        const resetAt = "2026-11-08T12:00:00.000Z";
+        const codexModels = [
+          { slug: "gpt-6.3-astra", name: "GPT-6.3 Astra", isCustom: false, capabilities: null },
+        ];
+        const exhaustedCodex = provider(codexA, {
+          driver: codexDriver,
+          auth: { status: "authenticated", funding: "unknown", fundingScope: "workspace" },
+          models: codexModels,
+          usageLimits: {
+            checkedAt: "2026-11-03T11:59:00.000Z",
+            windows: [
+              {
+                id: "weekly",
+                kind: "weekly",
+                label: "Weekly",
+                usedPercent: 100,
+                resetsAt: resetAt,
+              },
+            ],
+          },
+        });
+        const freeCodex = provider(codexB, {
+          driver: codexDriver,
+          auth: { status: "authenticated", funding: "unknown", fundingScope: "workspace" },
+          models: codexModels,
+          usageLimits: {
+            checkedAt: "2026-11-03T11:59:00.000Z",
+            windows: [
+              {
+                id: "weekly",
+                kind: "weekly",
+                label: "Weekly",
+                usedPercent: 15,
+                resetsAt: resetAt,
+              },
+            ],
+          },
+        });
+        const probed: Array<string> = [];
+        let verdict: "included" | "unknown" = "included";
+        let observed: "included" | "unknown" = "unknown";
+        const roomy = { instanceId: codexB, model: "gpt-6.3-astra" };
+        const limited = { instanceId: codexA, model: "gpt-6.3-astra" };
+        const layer = AccountRouting.layer.pipe(
+          Layer.provide(
+            Layer.mergeAll(
+              ServerSettings.layerTest({
+                failoverLimitedThreads: true,
+                providerInstanceFailoverOrder: [codexA, codexB],
+                providerInstances: {
+                  [codexA]: { driver: codexDriver, enabled: true },
+                  [codexB]: { driver: codexDriver, enabled: true },
+                },
+              }),
+              Layer.mock(ProviderRegistry.ProviderRegistry)({
+                getProviders: Effect.succeed([exhaustedCodex, freeCodex]),
+                observedWorkspaceFunding: () => Effect.sync(() => observed),
+                fundingForWorkspace: ({ provider: candidate, cwd, model }) =>
+                  Effect.sync(() => {
+                    probed.push(`${candidate.instanceId}:${cwd}:${model}`);
+                    observed = verdict;
+                    return verdict;
+                  }),
+              }),
+              Layer.mock(ProjectionStore.ProjectionStoreV2)({
+                getUsageLimitedProviderInstances: () => Effect.succeed(new Map()),
+                getLimitRecoveryCandidates: () => Effect.succeed([]),
+                getThreadRecords: () =>
+                  Effect.succeed({
+                    thread: {},
+                    runs: [{ status: "queued", modelSelection: limited }],
+                  } as never),
+                getAutoRoutingConstraints: () => Effect.undefined,
+                getRunsUnderwayOn: () => Effect.succeed([]),
+                getThreadShell: () =>
+                  Effect.succeed({
+                    id: threadId,
+                    projectId,
+                    worktreePath: "/repo/wt",
+                    runtimeMode: "full-access",
+                    modelSelection: { instanceId: codexA, model: "gpt-6.3-astra" },
+                  } as never),
+              }),
+              Layer.mock(ProviderMcp.ProviderMcp)({
+                listLoaded: () => Effect.succeedNone,
+                discover: () => Effect.succeedNone,
+              }),
+            ),
+          ),
+        );
+        yield* Effect.gen(function* () {
+          const routing = yield* AccountRouting.AccountRouting;
+          const launchQueued = routing.failoverLaunch({
+            selection: limited,
+            projectId,
+            cwd: "/repo/wt",
+            requesterThreadId: threadId,
+            discoverMcpSignIns: false,
+            queue: {
+              threadLimited: true,
+              auto: false,
+              runtimeMode: "full-access",
+              sameDriverOnly: true,
+              runId,
+            },
+          });
+          const stopped = { id: threadId, projectId, modelSelection: limited } as never;
+
+          // Queue admission holds the thread lock: it starts no check and waits for the first one.
+          assert.isTrue((yield* launchQueued).queueBlocked);
+          assert.isNull(yield* routing.queuedRecoveryContext!(stopped));
+          assert.deepEqual(probed, []);
+
+          // The exhausted account is never checked, only the one with room.
+          assert.isTrue(yield* routing.proveQueuedFunding!(threadId));
+          assert.deepEqual(probed, ["codex_b:/repo/wt:gpt-6.3-astra"]);
+          const queued = yield* launchQueued;
+          assert.equal(queued.selection.instanceId, codexB);
+          assert.deepEqual(queued.failover, { reason: "usageLimit" });
+          assert.isNotNull(yield* routing.queuedRecoveryContext!(stopped));
+
+          const startAuto = (selection: typeof limited) =>
+            routing.routeStartedAuto!({
+              selection,
+              projectId,
+              cwd: "/repo/wt",
+              requesterThreadId: threadId,
+            });
+          assert.deepEqual(yield* startAuto(limited), { kind: "same_provider", selection: roomy });
+          assert.isNull(yield* routing.threadLimitStand(threadId));
+
+          // An unproven account fails closed, explains the wait, and is not checked again at once.
+          verdict = "unknown";
+          observed = "unknown";
+          probed.length = 0;
+          yield* routing.proveQueuedFunding!(threadId);
+          assert.isTrue((yield* launchQueued).queueBlocked);
+          // A tried but unproven account no longer keeps queued work waiting for an answer.
+          assert.isNotNull(yield* routing.queuedRecoveryContext!(stopped));
+          assert.equal((yield* routing.threadLimitStand(threadId))?.reason, "funding_unverified");
+          assert.equal(probed.length, 1);
+          yield* TestClock.adjust("5 minutes");
+          yield* routing.proveQueuedFunding!(threadId);
+          assert.equal(probed.length, 2);
+        }).pipe(Effect.provide(layer));
+      }),
+  );
+
+  it.effect("checks no other account's funding while a chat's own account can run (AB#14880)", () =>
+    Effect.gen(function* () {
+      yield* TestClock.setTime(nowMs);
+      const codexDriver = ProviderDriverKind.make("codex");
+      const own = ProviderInstanceId.make("codex_own");
+      const other = ProviderInstanceId.make("codex_other");
+      const probed: Array<string> = [];
+      const accounts = [own, other].map((instanceId) =>
+        provider(instanceId, {
+          driver: codexDriver,
+          auth: { status: "authenticated", funding: "unknown", fundingScope: "workspace" },
+          models: [
+            { slug: "gpt-6.3-astra", name: "GPT-6.3 Astra", isCustom: false, capabilities: null },
+          ],
+        }),
+      );
+      const selection = { instanceId: own, model: "gpt-6.3-astra" };
+      const threadId = ThreadId.make("thread:own-room");
+      const layer = AccountRouting.layer.pipe(
+        Layer.provide(
+          Layer.mergeAll(
+            ServerSettings.layerTest({
+              failoverLimitedThreads: true,
+              providerInstances: {
+                [own]: { driver: codexDriver, enabled: true },
+                [other]: { driver: codexDriver, enabled: true },
+              },
+            }),
+            Layer.mock(ProviderRegistry.ProviderRegistry)({
+              getProviders: Effect.succeed(accounts),
+              fundingForWorkspace: ({ provider: candidate }) =>
+                Effect.sync(() => {
+                  probed.push(candidate.instanceId);
+                  return "included";
+                }),
+            }),
+            Layer.mock(ProjectionStore.ProjectionStoreV2)({
+              getUsageLimitedProviderInstances: () => Effect.succeed(new Map()),
+              getAutoRoutingConstraints: () => Effect.undefined,
+              getRunsUnderwayOn: () => Effect.succeed([]),
+              getThreadShell: () =>
+                Effect.succeed({
+                  id: threadId,
+                  projectId,
+                  worktreePath: "/repo/wt",
+                  runtimeMode: "full-access",
+                  modelSelection: selection,
+                } as never),
+            }),
+            Layer.mock(ProviderMcp.ProviderMcp)({
+              listLoaded: () => Effect.succeedNone,
+              discover: () => Effect.succeedNone,
+            }),
+          ),
+        ),
+      );
+      yield* Effect.gen(function* () {
+        const routing = yield* AccountRouting.AccountRouting;
+        const launch = { selection, projectId, cwd: "/repo/wt", requesterThreadId: threadId };
+        yield* routing.failoverLaunch({ ...launch, discoverMcpSignIns: false });
+        assert.isNull(yield* routing.threadLimitStand(threadId));
+        assert.deepEqual(probed, []);
+        assert.equal((yield* routing.routeStartedAuto!(launch)).kind, "stay");
+        assert.deepEqual(probed, [own]);
+      }).pipe(Effect.provide(layer));
+    }),
   );
 });

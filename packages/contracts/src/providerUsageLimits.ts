@@ -422,6 +422,16 @@ export const ProviderLimitAlternative = Schema.Struct({
 });
 export type ProviderLimitAlternative = typeof ProviderLimitAlternative.Type;
 
+/** Why a waiting chat on a limited provider did not move automatically to another account. */
+export const ProviderThreadLimitWaitReason = Schema.Literals([
+  "pinned_provider",
+  "switching_off",
+  "all_providers_limited",
+  "no_other_accounts",
+  "funding_unverified",
+]);
+export type ProviderThreadLimitWaitReason = typeof ProviderThreadLimitWaitReason.Type;
+
 /**
  * Where a chat stands when its provider has no account left to run on. `limited` is absent when
  * some account of the chat's provider can run its next turn, or when nothing about usage stops it.
@@ -435,6 +445,8 @@ export const ProviderThreadLimitStandResult = Schema.Struct({
       until: IsoDateTime,
       /** Accounts of other providers that can run work now, in the saved failover order. */
       alternatives: ForwardCompatibleArray(ProviderLimitAlternative),
+      /** Why automatic switching did not move this chat to another account. */
+      reason: Schema.optional(ProviderThreadLimitWaitReason),
     }),
   ),
 });

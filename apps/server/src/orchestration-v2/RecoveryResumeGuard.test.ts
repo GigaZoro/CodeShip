@@ -92,7 +92,7 @@ import * as UsageLimitRecoveryWorker from "./UsageLimitRecoveryWorker.ts";
 import * as NetworkRecoveryWorker from "./NetworkRecoveryWorker.ts";
 import { NetworkProbe } from "./NetworkProbe.ts";
 import * as ThreadLaunch from "./ThreadLaunchService.ts";
-import { limitRecoveryCommand } from "./UsageLimitRecoveryWorker.ts";
+import { limitRecoveryCommand } from "./LimitRecoveryDecision.ts";
 
 const CLAUDE_DRIVER = ProviderDriverKind.make("claudeAgent");
 const CODEX_DRIVER = ProviderDriverKind.make("codex");

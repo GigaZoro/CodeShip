@@ -554,7 +554,11 @@ export const layerProduction = Layer.mergeAll(
   Layer.provide(AutoQuotaRouting.layer),
   Layer.provideMerge(layerProjectService),
   // ThreadManagementService reads it optionally; without it auto-account turns keep their account.
-  Layer.provide(AccountRouting.layer.pipe(Layer.provide(ProjectionStore.layer))),
+  Layer.provide(
+    AccountRouting.layer.pipe(
+      Layer.provide(Layer.merge(ProjectionStore.layer, ProjectStore.layer)),
+    ),
+  ),
   // The usage reset redeemer claims banked resets, and the MCP capabilities read its last claim.
   Layer.provide(ResetCreditRedemption.layer.pipe(Layer.provide(ProjectionStore.layer))),
   Layer.provide(Scheduler.layer),

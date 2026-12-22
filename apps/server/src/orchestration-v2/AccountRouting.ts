@@ -18,6 +18,7 @@ import type {
   ProviderCreditGrant,
   ProviderCreditUse,
   ProviderRetryUsageLimitResult,
+  ProviderThreadLimitWaitReason,
   ProviderUsageHold,
 } from "@t3tools/contracts/providerUsageLimits";
 import {
@@ -106,6 +107,7 @@ import * as ProviderRegistry from "../provider/ProviderRegistry.ts";
 import { forkParked } from "../serverActivation.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import * as PrepaidCreditSpend from "./PrepaidCreditSpend.ts";
+import * as ProjectStore from "./ProjectStore.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
 
 export interface AccountRoutingContext {
@@ -679,6 +681,21 @@ export function autoFundingEvidence(
   return { funding, source: funding === undefined ? "none" : "snapshot" };
 }
 
+function isExplicitWorkspaceFundingReading(
+  provider: ServerProvider,
+  model: string | null,
+  context: Pick<AccountRoutingContext, "workspaceFunding" | "workspaceFundingByModel">,
+): boolean {
+  if (provider.auth.fundingScope !== "workspace") return false;
+  if (context.workspaceFundingByModel) {
+    return (
+      model !== null &&
+      context.workspaceFundingByModel.get(provider.instanceId)?.has(model) === true
+    );
+  }
+  return context.workspaceFunding?.has(provider.instanceId) === true;
+}
+
 export function autoDiagnosticModel(provider: ServerProvider, model: string | null): string | null {
   return model !== null &&
     /^[a-z0-9][a-z0-9_.:/-]{0,95}$/i.test(model) &&
@@ -701,10 +718,9 @@ export function automaticAccountEligibility(
   )
     return { kind: "account_unavailable" } as const;
   if (isCodexCloudAccount(provider)) return { kind: "metered" } as const;
-  const { funding } = autoFundingEvidence(provider, model, input);
+  const { funding, source } = autoFundingEvidence(provider, model, input);
   if (isPayPerUseAccount(provider)) return { kind: "metered" } as const;
-  if (funding !== "included")
-    return { kind: funding === "metered" ? "metered" : "funding_unverified" } as const;
+  if (funding === "metered") return { kind: "metered" } as const;
   const limit = usageLimitDetail(provider, input, model);
   const onCredits = runsOnCredits(provider, input, model);
   const usageAllowed =
@@ -716,8 +732,29 @@ export function automaticAccountEligibility(
     usageAllowed || knownLimitEnd(usageLimitDetail(provider, input)) !== null
       ? knownLimitEnd(limit)
       : null;
+  const limited = limit !== null || !usageAllowed;
+  if (funding !== "included") {
+    // An unprobed workspace-scoped account that is already out of usage reports `usage_limited`
+    // (preserving reset wake-ups and truthful stop evidence) without spawning a workspace probe.
+    // Any workspace-scoped account with room still requires an explicit `"included"` proof.
+    if (
+      source === "workspace" &&
+      funding === undefined &&
+      limited &&
+      !isExplicitWorkspaceFundingReading(provider, model, input)
+    ) {
+      return {
+        kind: "usage_limited",
+        model,
+        onCredits,
+        limitedUntilMs: recovery?.end ?? null,
+        ...(recovery?.estimated ? { limitedUntilEstimated: true as const } : {}),
+      } as const;
+    }
+    return { kind: "funding_unverified" } as const;
+  }
   return {
-    kind: limit === null && usageAllowed ? "eligible" : "usage_limited",
+    kind: !limited ? "eligible" : "usage_limited",
     model,
     onCredits,
     limitedUntilMs: recovery?.end ?? null,
@@ -967,13 +1004,23 @@ function accountSearchEligibility(provider: ServerProvider, input: AccountSearch
     return { kind: "unsupported_driver" } as const;
   const model = usableModel(provider, input);
   if (model === null) return { kind: "account_unavailable" } as const;
+  const limitedUntilMs = accountLimitEnd(provider, input, model);
   if (input.funding === "recovery") {
     const evidence = autoFundingEvidence(provider, model, input);
     if (evidence.source !== "none" && evidence.funding !== "included") {
-      return { kind: evidence.funding === "metered" ? "metered" : "funding_unverified" } as const;
+      if (evidence.funding === "metered") return { kind: "metered" } as const;
+      if (
+        !(
+          evidence.source === "workspace" &&
+          evidence.funding === undefined &&
+          limitedUntilMs !== null &&
+          !isExplicitWorkspaceFundingReading(provider, model, input)
+        )
+      ) {
+        return { kind: "funding_unverified" } as const;
+      }
     }
   }
-  const limitedUntilMs = accountLimitEnd(provider, input, model);
   return {
     kind: limitedUntilMs === null ? "eligible" : "usage_limited",
     model,
@@ -1186,6 +1233,7 @@ interface LaunchInput {
   };
   readonly selection: ModelSelection;
   readonly projectId: ProjectId;
+  readonly cwd?: string | null | undefined;
   /** What the task asked Auto for; a move to another model keeps it. */
   readonly routingConstraints?: AutoRoutingConstraints | undefined;
   readonly scheduled?: boolean | undefined;
@@ -1439,7 +1487,7 @@ function crossProviderSearches(
 function crossProviderRoutes(
   input: AccountRoutingContext & McpSignIns & LaunchInput,
   primaryDriver: ProviderDriverKind,
-  options?: { readonly allowWhenFailoverOff?: boolean },
+  options?: { readonly allowWhenFailoverOff?: boolean; readonly observe?: ObserveAccount },
 ): ReadonlyArray<{
   readonly selection: ModelSelection;
   readonly driver: ProviderDriverKind;
@@ -1451,14 +1499,21 @@ function crossProviderRoutes(
       ...search,
       selection,
       driver,
-      accounts: accountsWithRoom({
-        ...input,
-        background: true,
-        driver,
-        model: selection.model,
-        automatic: search.automatic,
-        preferEarliestReset: input.scheduled === true,
-      }),
+      accounts: accountsWithRoom(
+        {
+          ...input,
+          background: true,
+          driver,
+          model: selection.model,
+          automatic: search.automatic,
+          preferEarliestReset: input.scheduled === true,
+        },
+        options?.observe
+          ? (instanceId, reason) => {
+              if (reason !== "driver_pinned") options.observe?.(instanceId, reason);
+            }
+          : undefined,
+      ),
     }),
   );
   return [false, true].flatMap((onCredits) =>
@@ -1690,7 +1745,7 @@ export function autoLimitFailoverTarget(
     : crossProviderRoutes(
         { ...input, selection: pinnedModelSelection(input.selection) },
         current.driver,
-        { allowWhenFailoverOff: true },
+        { allowWhenFailoverOff: true, ...(observe ? { observe } : {}) },
       )[0];
   if (plan && (!cross || cross.onCredits || plan.tierDistance <= cross.tierDistance)) {
     return plan.selection;
@@ -1721,6 +1776,7 @@ export function nextAutoFailoverRoomAt(
     for (const account of accountsByLimitEnd({
       ...input,
       background: true,
+      funding: "verified",
       driver,
       model,
       automatic,
@@ -2067,7 +2123,15 @@ function selectionAccounts(
 ) {
   const own = input.providers.find((provider) => provider.instanceId === selection.instanceId);
   if (own === undefined) return null;
-  const search = { ...input, driver: own.driver, model: selection.model, background: true };
+  const search = {
+    ...input,
+    driver: own.driver,
+    model: selection.model,
+    background: true,
+    ...(input.workspaceFundingByModel !== undefined || input.workspaceFunding !== undefined
+      ? { funding: "recovery" as const }
+      : {}),
+  };
   const accounts = input.providers.flatMap((provider) => {
     let model: string;
     let end: number | null;
@@ -2178,44 +2242,163 @@ export interface ThreadLimitStand {
     readonly driver: ProviderDriverKind;
     readonly model: string;
   }>;
+  /** Why automatic switching did not move this chat to another account. */
+  readonly reason?: ProviderThreadLimitWaitReason;
 }
 
 /**
- * Whether a thread has no account left on its provider and stays there until the user moves it,
- * and which accounts of other providers could take it. Null when its provider has room, when its
- * next turn moves on its own, or when usage is not what prevents the turn.
+ * Whether a thread has no account left on its provider and stays there until the user moves it
+ * (or until usage returns), which accounts of other providers could take it, and why automatic
+ * switching did not move it. Null when its provider has room, when Auto moves on its own, or when
+ * usage is not what prevents the turn.
  */
 export function threadLimitStand(
   input: AccountRoutingContext & {
     readonly selection: ModelSelection;
     readonly projectId: ProjectId;
     readonly autoRouted?: boolean | undefined;
+    readonly runtimeMode?: RuntimeMode | undefined;
+    readonly routingConstraints?: AutoRoutingConstraints | undefined;
   },
 ): ThreadLimitStand | null {
-  if (input.selection.quotaAwareAuto === true || input.autoRouted === true) return null;
+  const isAuto = input.selection.quotaAwareAuto === true || input.autoRouted === true;
   const wait = startedThreadWait(input);
   if (wait === null) return null;
-  const until = limitEndIso(wait.end);
-  if (until === null) return null;
+  let sawFundingUnverified = false;
+  let sawCrossProviderLimited = false;
+  const observeEligibility = (_id: ProviderInstanceId, kind: AccountEligibility) => {
+    if (kind === "funding_unverified") sawFundingUnverified = true;
+    else if (kind === "usage_limited") sawCrossProviderLimited = true;
+  };
+  if (input.settings.failoverLimitedThreads) {
+    const siblingSearch = {
+      ...input,
+      driver: wait.driver,
+      model: input.selection.model,
+      background: true,
+      ...(input.workspaceFundingByModel !== undefined || input.workspaceFunding !== undefined
+        ? { funding: "recovery" as const }
+        : {}),
+    };
+    for (const provider of input.providers) {
+      if (
+        provider.driver !== wait.driver ||
+        provider.instanceId === input.selection.instanceId ||
+        !supportsRuntimeMode(provider, input.runtimeMode)
+      )
+        continue;
+      if (accountSearchEligibility(provider, siblingSearch).kind === "funding_unverified") {
+        sawFundingUnverified = true;
+      }
+    }
+  }
   const seenAlternatives = new Set<ProviderInstanceId>();
   const alternatives = crossProviderSearches(input, wait.driver).flatMap(
     ({ selection, driver, automatic }) =>
-      accountsWithRoom({
-        ...input,
-        mcpSignInsNeeded: new Map(),
-        driver,
-        model: selection.model,
-        automatic,
-      }).flatMap((account) => {
-        if (account.onCredits || seenAlternatives.has(account.instanceId)) return [];
+      accountsWithRoom(
+        {
+          ...input,
+          mcpSignInsNeeded: new Map(),
+          driver,
+          model: selection.model,
+          automatic,
+          funding: "recovery",
+        },
+        observeEligibility,
+      ).flatMap((account) => {
+        if (
+          account.onCredits ||
+          seenAlternatives.has(account.instanceId) ||
+          !supportsRuntimeMode(
+            input.providers.find((entry) => entry.instanceId === account.instanceId),
+            input.runtimeMode,
+          )
+        )
+          return [];
         seenAlternatives.add(account.instanceId);
         return [{ instanceId: account.instanceId, driver, model: account.model }];
       }),
   );
+  if (isAuto) {
+    if (input.settings.failoverLimitedThreads) {
+      if (alternatives.length > 0) return null;
+      const current = input.providers.find(
+        (provider) => provider.instanceId === input.selection.instanceId,
+      );
+      if (current !== undefined) {
+        const currentCanonical = canonicalModel(current, input.selection.model);
+        for (const candidate of driverFailoverModels(
+          input.settings,
+          input.providers,
+          current.driver,
+          input.routingConstraints,
+        )) {
+          if (canonicalModel(current, candidate.model) === currentCanonical) continue;
+          const room = accountsWithRoom(
+            {
+              ...input,
+              mcpSignInsNeeded: new Map(),
+              background: true,
+              driver: current.driver,
+              model: candidate.model,
+              automatic: true,
+              funding: "recovery",
+            },
+            observeEligibility,
+          ).some(
+            (account) =>
+              !account.onCredits &&
+              supportsRuntimeMode(
+                input.providers.find((entry) => entry.instanceId === account.instanceId),
+                input.runtimeMode,
+              ),
+          );
+          if (room) return null;
+        }
+      }
+      const nextAutoReset = nextAutoFailoverRoomAt(input);
+      const earliestEnd =
+        nextAutoReset !== null && Number.isFinite(nextAutoReset)
+          ? Math.min(wait.end, nextAutoReset)
+          : wait.end;
+      const until = limitEndIso(earliestEnd);
+      if (until === null) return null;
+      return {
+        driver: wait.driver,
+        until,
+        alternatives: [],
+        reason: sawFundingUnverified
+          ? "funding_unverified"
+          : sawCrossProviderLimited
+            ? "all_providers_limited"
+            : "no_other_accounts",
+      };
+    }
+    const until = limitEndIso(wait.end);
+    if (until === null) return null;
+    return {
+      driver: wait.driver,
+      until,
+      alternatives,
+      reason: "switching_off",
+    };
+  }
+  const until = limitEndIso(wait.end);
+  if (until === null) return null;
+  const reason: ProviderThreadLimitWaitReason = !input.settings.failoverLimitedThreads
+    ? "switching_off"
+    : alternatives.length > 0
+      ? "pinned_provider"
+      : sawFundingUnverified
+        ? "funding_unverified"
+        : sawCrossProviderLimited
+          ? "all_providers_limited"
+          : "no_other_accounts";
   return {
     driver: wait.driver,
     until,
     alternatives,
+    reason,
   };
 }
 
@@ -2527,6 +2710,46 @@ export class AccountRouting extends Context.Service<
      * leaves the hold to its reset.
      */
     readonly releaseAllowedHolds: Effect.Effect<boolean>;
+    /**
+     * Verifies workspace-scoped funding for runnable, non-limited candidate accounts of waiting
+     * threads, deduplicating probes across threads sharing the same `(instanceId, cwd, model)`.
+     */
+    readonly workspaceFundingForThreads?: (input: {
+      readonly threads: ReadonlyArray<{
+        readonly id: ThreadId;
+        readonly projectId: ProjectId;
+        readonly worktreePath?: string | null | undefined;
+        readonly modelSelection: ModelSelection;
+        readonly auto?: boolean | undefined;
+        readonly fallbackModelSelections?: ReadonlyArray<ModelSelection> | undefined;
+        readonly routingConstraints?: AutoRoutingConstraints | undefined;
+      }>;
+      readonly providers: ReadonlyArray<ServerProvider>;
+      readonly settings: AccountRoutingContext["settings"];
+      readonly recordedLimits: AccountRoutingContext["recordedLimits"];
+      readonly nowMs: number;
+      readonly creditAccessByThread?: ReadonlyMap<ThreadId, PrepaidCreditSpend.CreditAccess>;
+    }) => Effect.Effect<
+      ReadonlyMap<
+        ThreadId,
+        ReadonlyMap<ProviderInstanceId, ReadonlyMap<string, ServerProviderFunding>>
+      >
+    >;
+    /**
+     * What a limited thread's recovery is decided from while its lock is held: only workspace
+     * funding already proven counts. Null while that cannot be told, because a read failed or
+     * `proveQueuedFunding` has not checked this thread's accounts yet.
+     */
+    readonly queuedRecoveryContext?: (
+      thread: ProjectionStore.ProjectionLimitRecoveryCandidate,
+    ) => Effect.Effect<
+      (AccountRoutingContext & McpSignIns & { readonly settings: ServerSettingsValue }) | null
+    >;
+    /**
+     * Proves the workspace funding that queued work behind a usage limit could move on, and says
+     * whether any account answered. It can start providers, so call it before taking the lock.
+     */
+    readonly proveQueuedFunding?: (threadId: ThreadId) => Effect.Effect<boolean>;
   }
 >()("t3/orchestration-v2/AccountRouting") {}
 
@@ -2698,6 +2921,239 @@ export const layer = Layer.effect(
     const platform = yield* HostProcess.Platform;
     // Without a database nothing is counted against a cap, so no account spends prepaid credits.
     const ledger = Option.getOrUndefined(yield* Effect.serviceOption(SqlClient.SqlClient));
+    const projectStore = Option.getOrUndefined(
+      yield* Effect.serviceOption(ProjectStore.ProjectStoreV2),
+    );
+    const resolveCwd = Effect.fnUntraced(function* (input: {
+      readonly cwd?: string | null | undefined;
+      readonly projectId: ProjectId;
+      readonly requesterThreadId?: ThreadId | undefined;
+      readonly projectRoots?: Map<ProjectId, string | null>;
+    }) {
+      if (input.cwd) return input.cwd;
+      if (
+        input.requesterThreadId !== undefined &&
+        Object.hasOwn(projections, "getThreadShell") &&
+        projections.getThreadShell !== undefined
+      ) {
+        const shell = yield* projections
+          .getThreadShell(input.requesterThreadId)
+          .pipe(
+            Effect.catchCause((cause) =>
+              Cause.hasInterruptsOnly(cause) ? Effect.interrupt : Effect.succeed(null),
+            ),
+          );
+        if (shell?.worktreePath) return shell.worktreePath;
+      }
+      if (input.projectRoots?.has(input.projectId)) {
+        return input.projectRoots.get(input.projectId) ?? null;
+      }
+      if (projectStore === undefined || !Object.hasOwn(projectStore, "get")) return null;
+      const project = yield* projectStore
+        .get(input.projectId)
+        .pipe(
+          Effect.catchCause((cause) =>
+            Cause.hasInterruptsOnly(cause) ? Effect.interrupt : Effect.succeedNone,
+          ),
+        );
+      const root = Option.isSome(project) ? project.value.workspaceRoot : null;
+      input.projectRoots?.set(input.projectId, root);
+      return root;
+    });
+    const collectWorkspaceCandidatePairs = (input: {
+      readonly providers: ReadonlyArray<ServerProvider>;
+      readonly settings: AccountRoutingContext["settings"];
+      readonly projectId: ProjectId;
+      readonly selection: ModelSelection;
+      readonly recordedLimits: AccountRoutingContext["recordedLimits"];
+      readonly nowMs: number;
+      readonly creditAccess?: PrepaidCreditSpend.CreditAccess | undefined;
+      readonly includeCrossProvider: boolean;
+      readonly includeSameDriverAutoModels?: boolean | undefined;
+      readonly fallbackModelSelections?: ReadonlyArray<ModelSelection> | undefined;
+      readonly routingConstraints?: AutoRoutingConstraints | undefined;
+      readonly background?: boolean | undefined;
+      readonly scheduled?: boolean | undefined;
+    }): Array<{ readonly provider: ServerProvider; readonly model: string }> => {
+      if (!input.providers.some((provider) => provider.auth.fundingScope === "workspace")) {
+        return [];
+      }
+      const pairs = new Map<
+        string,
+        { readonly provider: ServerProvider; readonly model: string }
+      >();
+      const addModelForDriver = (
+        driver: ProviderDriverKind,
+        requestedModel: string,
+        automatic?: boolean,
+      ) => {
+        for (const provider of input.providers) {
+          if (provider.driver !== driver || provider.auth.fundingScope !== "workspace") continue;
+          if (isPayPerUseAccount(provider) || isCodexCloudAccount(provider)) continue;
+          const model = runnableModel(provider, {
+            settings: input.settings,
+            projectId: input.projectId,
+            model: requestedModel,
+            background: input.background,
+            scheduled: input.scheduled,
+            automatic,
+          });
+          if (model === null) continue;
+          const modelFunding = provider.models.find((entry) => entry.slug === model)?.funding;
+          if (modelFunding === "metered" || modelFunding === "unknown") continue;
+          const limitInput: LimitInput = {
+            settings: input.settings,
+            recordedLimits: input.recordedLimits,
+            nowMs: input.nowMs,
+            ...(input.creditAccess === undefined ? {} : { creditAccess: input.creditAccess }),
+          };
+          const limit = usageLimitDetail(provider, limitInput, model);
+          const onCredits = runsOnCredits(provider, limitInput, model);
+          const usageAllowed =
+            onCredits ||
+            hasUsableApiCredit(provider, input.nowMs) ||
+            provider.usageLimits?.usageAllowed !== false;
+          if (limit !== null || !usageAllowed) continue;
+          pairs.set(`${provider.instanceId}\0${model}`, { provider, model });
+        }
+      };
+      const current = input.providers.find(
+        (provider) => provider.instanceId === input.selection.instanceId,
+      );
+      if (current !== undefined) {
+        addModelForDriver(current.driver, input.selection.model);
+        if (input.includeSameDriverAutoModels) {
+          for (const profile of driverFailoverModels(
+            input.settings,
+            input.providers,
+            current.driver,
+            input.routingConstraints,
+          )) {
+            addModelForDriver(current.driver, profile.model, true);
+          }
+        }
+      }
+      if (input.includeCrossProvider) {
+        const fallbacks = [
+          ...(input.fallbackModelSelections ?? []),
+          ...(input.settings.fallbackModelSelection == null
+            ? []
+            : [input.settings.fallbackModelSelection]),
+        ];
+        for (const fallback of fallbacks) {
+          const driver = resolveFallbackProviderDriver({
+            instanceId: fallback.instanceId,
+            providers: input.providers,
+            providerInstances: input.settings.providerInstances,
+          });
+          if (driver !== undefined) addModelForDriver(driver, fallback.model);
+        }
+        const drivers = new Set(
+          input.providers
+            .filter(
+              (provider) =>
+                provider.auth.fundingScope === "workspace" &&
+                (current === undefined || provider.driver !== current.driver),
+            )
+            .map((provider) => provider.driver),
+        );
+        for (const driver of drivers) {
+          for (const profile of driverFailoverModels(
+            input.settings,
+            input.providers,
+            driver,
+            input.routingConstraints,
+          )) {
+            addModelForDriver(driver, profile.model, true);
+          }
+        }
+      }
+      return [...pairs.values()];
+    };
+    type WorkspaceFundingRequest = {
+      readonly cwd: string;
+      readonly provider: ServerProvider;
+      readonly model: string;
+    };
+    const workspaceFundingKey = ({ cwd, provider, model }: WorkspaceFundingRequest) =>
+      `${provider.instanceId}\0${cwd}\0${model}`;
+    // The registry keeps only a priced reading. Without this, every sweep of a waiting chat would
+    // start a provider process again for each account that just failed to prove its funding.
+    const unprovenFundingUntilMs = new Map<string, number>();
+    // Bounds how long a queue waits for a first proof: once tried, an unread account is unproven.
+    const queuedFundingTriedUntilMs = new Map<ThreadId, number>();
+    const readWorkspaceFunding = Effect.fnUntraced(function* (
+      requests: ReadonlyArray<WorkspaceFundingRequest>,
+      mode: "cached" | "probe",
+    ) {
+      const results = new Map<string, ServerProviderFunding>();
+      if (requests.length === 0) return results;
+      const observed = Object.hasOwn(providerRegistry, "observedWorkspaceFunding")
+        ? providerRegistry.observedWorkspaceFunding
+        : undefined;
+      const probe =
+        mode === "probe" && Object.hasOwn(providerRegistry, "fundingForWorkspace")
+          ? providerRegistry.fundingForWorkspace
+          : undefined;
+      const unanswered = Effect.catchCause((cause: Cause.Cause<never>) =>
+        Cause.hasInterruptsOnly(cause) ? Effect.interrupt : Effect.succeed("unknown" as const),
+      );
+      const nowMs = DateTime.toEpochMillis(yield* DateTime.now);
+      for (const [key, untilMs] of unprovenFundingUntilMs)
+        if (untilMs <= nowMs) unprovenFundingUntilMs.delete(key);
+      yield* Effect.forEach(
+        new Map(requests.map((request) => [workspaceFundingKey(request), request])),
+        ([key, request]) =>
+          Effect.gen(function* () {
+            const cached =
+              observed === undefined ? "unknown" : yield* observed(request).pipe(unanswered);
+            if (cached !== "unknown") {
+              results.set(key, cached);
+              return;
+            }
+            if (unprovenFundingUntilMs.has(key)) {
+              results.set(key, "unknown");
+              return;
+            }
+            if (probe === undefined) return;
+            const funding = yield* probe(request).pipe(unanswered);
+            if (funding !== "included")
+              unprovenFundingUntilMs.set(key, nowMs + MIN_FAILOVER_WAIT_MS);
+            results.set(key, funding);
+          }),
+        { concurrency: 4, discard: true },
+      );
+      return results;
+    });
+    /** One thread's readings by account and model, or undefined when none was read. */
+    const fundingByModel = (
+      requests: ReadonlyArray<WorkspaceFundingRequest>,
+      verdicts: ReadonlyMap<string, ServerProviderFunding>,
+    ) => {
+      const byInstance = new Map<ProviderInstanceId, Map<string, ServerProviderFunding>>();
+      for (const request of requests) {
+        const verdict = verdicts.get(workspaceFundingKey(request));
+        if (verdict === undefined) continue;
+        const { instanceId } = request.provider;
+        const byModel = byInstance.get(instanceId) ?? new Map<string, ServerProviderFunding>();
+        byInstance.set(instanceId, byModel.set(request.model, verdict));
+      }
+      return byInstance.size > 0 ? byInstance : undefined;
+    };
+    const resolveWorkspaceFundingForSelection = Effect.fnUntraced(function* (
+      input: Parameters<typeof collectWorkspaceCandidatePairs>[0] & {
+        readonly cwd?: string | null | undefined;
+        readonly requesterThreadId?: ThreadId | undefined;
+      },
+      mode: "cached" | "probe",
+    ) {
+      const pairs = collectWorkspaceCandidatePairs(input);
+      if (pairs.length === 0) return undefined;
+      const cwd = yield* resolveCwd(input);
+      if (cwd === null) return undefined;
+      const requests = pairs.map((pair) => ({ ...pair, cwd }));
+      return fundingByModel(requests, yield* readWorkspaceFunding(requests, mode));
+    });
     const logCreditSpendFailure = Effect.catchCause((cause) =>
       Effect.logWarning("orchestration-v2.account-routing.credit-spend-failed", { cause }),
     );
@@ -3417,7 +3873,11 @@ export const layer = Layer.effect(
             ProviderInstanceId,
             NonNullable<ServerProvider["auth"]["funding"]>
           >();
-          if (input.funding === "verified" && cwd && checkFunding) {
+          if (
+            (input.funding === "verified" || input.funding === "recovery") &&
+            cwd &&
+            checkFunding
+          ) {
             const scoped = providers.flatMap((provider) => {
               if (provider.driver !== input.driver || provider.auth.fundingScope !== "workspace")
                 return [];
@@ -3607,15 +4067,62 @@ export const layer = Layer.effect(
           const now = yield* DateTime.now;
           const providers = yield* providerRegistry.getProviders;
           const settings = yield* serverSettings.getSettings;
+          const recordedLimits = yield* readLimits(now, providers);
+          const nowMs = DateTime.toEpochMillis(now);
+          const creditAccess = yield* readCreditAccess(settings, providers, threadId);
+          // An open chat asks for this, so an account that can still run starts no provider check.
+          const own = providers.find(
+            (provider) => provider.instanceId === shell.modelSelection.instanceId,
+          );
+          if (own === undefined) return null;
+          const ownContext = {
+            settings,
+            providers,
+            recordedLimits,
+            nowMs,
+            creditAccess,
+            projectId: shell.projectId,
+            model: shell.modelSelection.model,
+          };
+          const ownModel = runnableModel(own, ownContext);
+          if (ownModel !== null && accountLimitEnd(own, ownContext, ownModel) === null) return null;
+          const isAuto =
+            shell.modelSelection.quotaAwareAuto === true || shell.autoRouteOwnerRunId !== undefined;
+          const routingConstraints = isAuto
+            ? yield* projections
+                .getAutoRoutingConstraints(threadId)
+                .pipe(Effect.orElseSucceed(() => undefined))
+            : undefined;
+          const workspaceFundingByModel = yield* resolveWorkspaceFundingForSelection(
+            {
+              cwd: shell.worktreePath,
+              requesterThreadId: threadId,
+              projectId: shell.projectId,
+              selection: shell.modelSelection,
+              providers,
+              settings,
+              recordedLimits,
+              nowMs,
+              creditAccess,
+              includeCrossProvider: true,
+              includeSameDriverAutoModels: isAuto,
+              ...(routingConstraints === undefined ? {} : { routingConstraints }),
+              background: true,
+            },
+            "probe",
+          );
           return threadLimitStand({
             selection: shell.modelSelection,
             ...(shell.autoRouteOwnerRunId === undefined ? {} : { autoRouted: true }),
+            runtimeMode: shell.runtimeMode,
+            ...(routingConstraints === undefined ? {} : { routingConstraints }),
+            ...(workspaceFundingByModel === undefined ? {} : { workspaceFundingByModel }),
             projectId: shell.projectId,
             settings,
             providers,
-            recordedLimits: yield* readLimits(now, providers),
-            nowMs: DateTime.toEpochMillis(now),
-            creditAccess: yield* readCreditAccess(settings, providers, threadId),
+            recordedLimits,
+            nowMs,
+            creditAccess,
           });
         },
         // A notice must not break the chat it describes: with no reading, no limit is shown.
@@ -3688,18 +4195,50 @@ export const layer = Layer.effect(
                   .getAutoRoutingConstraints(input.requesterThreadId, input.queue.runId)
                   .pipe(Effect.mapError(() => "routing_constraints" as const))
               : input.routingConstraints;
+          const recordedLimits = input.queue
+            ? yield* projections
+                .getUsageLimitedProviderInstances(now, runLiftsScope(providers))
+                .pipe(Effect.mapError(() => "usage_history" as const))
+            : yield* readLimits(now, providers);
+          const nowMs = DateTime.toEpochMillis(now);
+          const creditAccess = yield* readCreditAccess(
+            settings,
+            providers,
+            input.requesterThreadId,
+          );
+          // Queue admission holds the thread lock, so it reads proofs `proveQueuedFunding` left and
+          // never starts a provider. Only a queued move needs its destination proven here.
+          const workspaceFundingByModel =
+            input.queue === undefined
+              ? undefined
+              : yield* resolveWorkspaceFundingForSelection(
+                  {
+                    cwd: input.cwd,
+                    requesterThreadId: input.requesterThreadId,
+                    projectId: input.projectId,
+                    selection: input.selection,
+                    providers,
+                    settings,
+                    recordedLimits,
+                    nowMs,
+                    creditAccess,
+                    includeCrossProvider: !input.queue.sameDriverOnly,
+                    includeSameDriverAutoModels: input.queue.auto,
+                    routingConstraints,
+                    background: true,
+                    scheduled: input.scheduled,
+                  },
+                  "cached",
+                );
           const context = {
             ...input,
             routingConstraints,
             settings,
             providers,
-            recordedLimits: input.queue
-              ? yield* projections
-                  .getUsageLimitedProviderInstances(now, runLiftsScope(providers))
-                  .pipe(Effect.mapError(() => "usage_history" as const))
-              : yield* readLimits(now, providers),
-            nowMs: DateTime.toEpochMillis(now),
-            creditAccess: yield* readCreditAccess(settings, providers, input.requesterThreadId),
+            recordedLimits,
+            nowMs,
+            creditAccess,
+            ...(workspaceFundingByModel === undefined ? {} : { workspaceFundingByModel }),
           };
           const finish = Effect.fnUntraced(function* (mcpSignInsNeeded: McpSignInsNeeded) {
             const launch = { ...context, mcpSignInsNeeded };
@@ -3762,22 +4301,63 @@ export const layer = Layer.effect(
           const now = yield* DateTime.now;
           const providers = yield* providerRegistry.getProviders;
           const nowMs = DateTime.toEpochMillis(now);
-          const context = {
+          const recordedLimits = yield* readLimits(now, providers);
+          const creditAccess = yield* readCreditAccess(
+            settings,
+            providers,
+            input.requesterThreadId,
+          );
+          const mcpSignInsNeeded = yield* readMcpSignIns(mcp, {
             ...input,
             settings,
             providers,
-            recordedLimits: yield* readLimits(now, providers),
             nowMs,
-            creditAccess: yield* readCreditAccess(settings, providers, input.requesterThreadId),
-          };
-          const mcpSignInsNeeded = yield* readMcpSignIns(mcp, {
-            ...context,
             mode: "loaded",
             automatic: true,
           });
-          const launch = { ...context, mcpSignInsNeeded };
-          const initial = startedAutoRoute(launch);
+          const readLaunch = Effect.fnUntraced(function* (
+            candidates: ReadonlyArray<ServerProvider>,
+          ) {
+            const workspaceFundingByModel = yield* resolveWorkspaceFundingForSelection(
+              {
+                cwd: input.cwd,
+                requesterThreadId: input.requesterThreadId,
+                projectId: input.projectId,
+                selection: input.selection,
+                providers: candidates,
+                settings,
+                recordedLimits,
+                nowMs,
+                creditAccess,
+                includeCrossProvider: false,
+                background: input.background,
+                scheduled: input.scheduled,
+              },
+              "probe",
+            );
+            return {
+              ...input,
+              settings,
+              providers,
+              recordedLimits,
+              nowMs,
+              creditAccess,
+              mcpSignInsNeeded,
+              ...(workspaceFundingByModel === undefined ? {} : { workspaceFundingByModel }),
+            };
+          });
           const owner = providers.find((p) => p.instanceId === input.selection.instanceId);
+          // Every message of an Auto chat comes here: check the other accounts only when its own
+          // cannot take it. A recovery guard can prefer another account, so it needs them all.
+          const ownerLaunch =
+            owner === undefined || input.acceptsRecovery !== undefined
+              ? undefined
+              : yield* readLaunch([owner]);
+          const launch =
+            ownerLaunch !== undefined && startedAutoRoute(ownerLaunch).kind === "stay"
+              ? ownerLaunch
+              : yield* readLaunch(providers);
+          const initial = startedAutoRoute(launch);
           const activeRuns =
             initial.kind === "same_provider" && owner
               ? yield* readActiveRunCounts(projections.getRunsUnderwayOn, providers, owner.driver)
@@ -3797,6 +4377,226 @@ export const layer = Layer.effect(
                 : Effect.logWarning("orchestration-v2.account-routing.started-auto-failed", {
                     reason: "account_read_failed",
                   }).pipe(Effect.as({ kind: "unavailable" } satisfies StartedAutoRoute)),
+            ),
+          ),
+      ),
+      workspaceFundingForThreads: Effect.fn("AccountRouting.workspaceFundingForThreads")(
+        function* (input) {
+          const result = new Map<
+            ThreadId,
+            Map<ProviderInstanceId, Map<string, ServerProviderFunding>>
+          >();
+          if (
+            input.threads.length === 0 ||
+            !input.providers.some((provider) => provider.auth.fundingScope === "workspace")
+          ) {
+            return result;
+          }
+          const projectRoots = new Map<ProjectId, string | null>();
+          const perThread: Array<{
+            readonly id: ThreadId;
+            readonly requests: ReadonlyArray<WorkspaceFundingRequest>;
+          }> = [];
+          for (const thread of input.threads) {
+            const creditAccess = input.creditAccessByThread?.get(thread.id);
+            const pairs = collectWorkspaceCandidatePairs({
+              providers: input.providers,
+              settings: input.settings,
+              projectId: thread.projectId,
+              selection: thread.modelSelection,
+              recordedLimits: input.recordedLimits,
+              nowMs: input.nowMs,
+              ...(creditAccess === undefined ? {} : { creditAccess }),
+              includeCrossProvider:
+                thread.auto === true || (thread.fallbackModelSelections?.length ?? 0) > 0,
+              includeSameDriverAutoModels: thread.auto === true,
+              ...(thread.fallbackModelSelections === undefined
+                ? {}
+                : { fallbackModelSelections: thread.fallbackModelSelections }),
+              ...(thread.routingConstraints === undefined
+                ? {}
+                : { routingConstraints: thread.routingConstraints }),
+              background: true,
+            });
+            if (pairs.length === 0) continue;
+            const cwd = yield* resolveCwd({
+              cwd: thread.worktreePath,
+              projectId: thread.projectId,
+              requesterThreadId: thread.id,
+              projectRoots,
+            });
+            if (cwd === null) continue;
+            perThread.push({ id: thread.id, requests: pairs.map((pair) => ({ ...pair, cwd })) });
+          }
+          const verdicts = yield* readWorkspaceFunding(
+            perThread.flatMap(({ requests }) => requests),
+            "probe",
+          );
+          for (const { id, requests } of perThread) {
+            const funding = fundingByModel(requests, verdicts);
+            if (funding !== undefined) result.set(id, funding);
+          }
+          return result;
+        },
+        (effect) =>
+          effect.pipe(
+            Effect.catchCause((cause) =>
+              Cause.hasInterruptsOnly(cause)
+                ? Effect.interrupt
+                : Effect.logWarning("orchestration-v2.account-routing.workspace-funding-failed", {
+                    cause,
+                  }).pipe(
+                    Effect.as(
+                      new Map<
+                        ThreadId,
+                        Map<ProviderInstanceId, Map<string, ServerProviderFunding>>
+                      >(),
+                    ),
+                  ),
+            ),
+          ),
+      ),
+      queuedRecoveryContext: Effect.fn("AccountRouting.queuedRecoveryContext")(
+        function* (thread) {
+          const now = yield* DateTime.now;
+          const nowMs = DateTime.toEpochMillis(now);
+          const settings = yield* serverSettings.getSettings;
+          const providers = yield* providerRegistry.getProviders;
+          const recordedLimits = yield* projections.getUsageLimitedProviderInstances(
+            now,
+            runLiftsScope(providers),
+          );
+          const creditAccess = yield* readCreditAccess(settings, providers, thread.id);
+          const pairs = collectWorkspaceCandidatePairs({
+            projectId: thread.projectId,
+            selection: thread.modelSelection,
+            providers,
+            settings,
+            recordedLimits,
+            nowMs,
+            creditAccess,
+            includeCrossProvider: true,
+            includeSameDriverAutoModels: true,
+            fallbackModelSelections: thread.scheduledTaskFallbackModelSelections,
+            routingConstraints: thread.routingConstraints,
+            background: true,
+          });
+          const cwd =
+            pairs.length === 0
+              ? null
+              : yield* resolveCwd({
+                  cwd: thread.worktreePath,
+                  projectId: thread.projectId,
+                  requesterThreadId: thread.id,
+                });
+          const requests = cwd === null ? [] : pairs.map((pair) => ({ ...pair, cwd }));
+          const verdicts = yield* readWorkspaceFunding(requests, "cached");
+          if (
+            (queuedFundingTriedUntilMs.get(thread.id) ?? 0) <= nowMs &&
+            requests.some((request) => !verdicts.has(workspaceFundingKey(request)))
+          )
+            return null;
+          const workspaceFundingByModel = fundingByModel(requests, verdicts);
+          return {
+            settings,
+            providers,
+            recordedLimits,
+            nowMs,
+            creditAccess,
+            mcpSignInsNeeded: yield* readMcpSignIns(mcp, {
+              settings,
+              providers,
+              nowMs,
+              mode: "loaded",
+            }),
+            ...(workspaceFundingByModel === undefined ? {} : { workspaceFundingByModel }),
+          };
+        },
+        (effect, thread) =>
+          effect.pipe(
+            Effect.catchCause((cause) =>
+              Cause.hasInterruptsOnly(cause)
+                ? Effect.interrupt
+                : Effect.logWarning("orchestration-v2.account-routing.queued-recovery-unread", {
+                    threadId: thread.id,
+                    cause,
+                  }).pipe(Effect.as(null)),
+            ),
+          ),
+      ),
+      proveQueuedFunding: Effect.fn("AccountRouting.proveQueuedFunding")(
+        function* (threadId) {
+          const settings = yield* serverSettings.getSettings;
+          const providers = yield* providerRegistry.getProviders;
+          if (
+            !settings.failoverLimitedThreads ||
+            !providers.some((provider) => provider.auth.fundingScope === "workspace")
+          )
+            return false;
+          const shell = yield* projections.getThreadShell(threadId);
+          if (shell === null) return false;
+          const now = yield* DateTime.now;
+          const nowMs = DateTime.toEpochMillis(now);
+          const recordedLimits = yield* readLimits(now, providers);
+          const creditAccess = yield* readCreditAccess(settings, providers, threadId);
+          const { runs, thread } = yield* projections.getThreadRecords(threadId, ["runs"]);
+          const limits = { settings, recordedLimits, nowMs, creditAccess };
+          const queued = runs.filter(
+            (run) =>
+              run.status === "queued" &&
+              (shell.lastErrorClass === "usage_limit" ||
+                providers.some(
+                  (provider) =>
+                    provider.instanceId === run.modelSelection.instanceId &&
+                    accountLimitEnd(provider, limits, run.modelSelection.model) !== null,
+                )),
+          );
+          if (queued.length === 0) return false;
+          const requests: Array<WorkspaceFundingRequest> = [];
+          const cwd = yield* resolveCwd({ cwd: shell.worktreePath, projectId: shell.projectId });
+          if (cwd === null) return false;
+          const stopped = (yield* projections.getLimitRecoveryCandidates({
+            failedThreadId: threadId,
+            now,
+            autoResume: settings.autoResumeLimitedThreads,
+            snooze: settings.snoozeLimitedThreads,
+            waiting: true,
+          }))[0];
+          for (const work of [{ id: undefined, modelSelection: shell.modelSelection }, ...queued]) {
+            const pairs = collectWorkspaceCandidatePairs({
+              ...limits,
+              providers,
+              projectId: shell.projectId,
+              selection: work.modelSelection,
+              includeCrossProvider: thread.reviewAssignment === undefined,
+              includeSameDriverAutoModels: true,
+              fallbackModelSelections: stopped?.scheduledTaskFallbackModelSelections,
+              routingConstraints: yield* projections.getAutoRoutingConstraints(threadId, work.id),
+              background: true,
+            });
+            requests.push(...pairs.map((pair) => ({ ...pair, cwd })));
+          }
+          const verdicts = yield* readWorkspaceFunding(requests, "probe");
+          return verdicts.size > 0;
+        },
+        (effect, threadId) =>
+          effect.pipe(
+            Effect.catchCause((cause) =>
+              Cause.hasInterruptsOnly(cause)
+                ? Effect.interrupt
+                : Effect.logWarning("orchestration-v2.account-routing.queued-funding-failed", {
+                    threadId,
+                    cause,
+                  }).pipe(Effect.as(false)),
+            ),
+            // A failed try counts too, or a read that keeps failing would hold the queue for good.
+            Effect.tap(() =>
+              Effect.map(DateTime.now, (now) => {
+                const nowMs = DateTime.toEpochMillis(now);
+                for (const [id, untilMs] of queuedFundingTriedUntilMs)
+                  if (untilMs <= nowMs) queuedFundingTriedUntilMs.delete(id);
+                queuedFundingTriedUntilMs.set(threadId, nowMs + 2 * MIN_FAILOVER_WAIT_MS);
+              }),
             ),
           ),
       ),
