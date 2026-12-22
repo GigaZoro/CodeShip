@@ -112,7 +112,11 @@ function toolLine(item: OrchestrationV2TurnItem): string | null {
     }
   })();
   if (line === null) return null;
-  return toolFailed(item) ? t("{line} (failed)", { line }) : line;
+  if (toolFailed(item)) return t("{line} (failed)", { line });
+  // A declined request or a stopped turn leaves the tool's work undone.
+  return item.status === "cancelled" || item.status === "interrupted"
+    ? t("{line} (stopped)", { line })
+    : line;
 }
 
 /**

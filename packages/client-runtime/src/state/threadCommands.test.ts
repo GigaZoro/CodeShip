@@ -379,34 +379,40 @@ describe("approval answers", () => {
   const answer = (
     h: Effect.Success<ReturnType<typeof makeHarness>>,
     decision: "accept" | "decline",
-    requestId = APPROVAL.id,
+    feedback?: string,
   ) =>
     Effect.forkChild(
       Effect.exit(
         h.commands.respondToApproval.run(h.registry, {
           environmentId: ENVIRONMENT_ID,
-          input: { threadId: THREAD_ID, requestId, decision },
+          input: {
+            threadId: THREAD_ID,
+            requestId: APPROVAL.id,
+            decision,
+            ...(feedback === undefined ? {} : { feedback }),
+          },
         }),
       ),
       { startImmediately: true },
     );
 
-  it.effect("sends only the first answer to a request, wherever the next one comes from", () =>
+  it.effect("reports a later answer as sent only when it repeats the one the server took", () =>
     Effect.gen(function* () {
       const h = yield* makeHarness();
       const first = yield* answer(h, "accept");
-      const racing = yield* answer(h, "decline");
-      const sent = yield* Queue.take(h.requests);
-      expect(sent.command).toMatchObject({ requestId: APPROVAL.id, decision: "accept" });
-      yield* Deferred.succeed(sent.reply, { sequence: 1 });
-      const late = yield* answer(h, "decline");
-      const other = yield* answer(h, "decline", RuntimeRequestId.make("other"));
+      yield* Deferred.succeed((yield* Queue.take(h.requests)).reply, { sequence: 1 });
+      expect((yield* Fiber.join(first))._tag).toBe("Success");
 
-      const next = yield* Queue.take(h.requests);
-      expect(next.command).toMatchObject({ requestId: "other", decision: "decline" });
-      yield* Deferred.succeed(next.reply, { sequence: 2 });
-      const results = yield* Fiber.joinAll([first, racing, late, other]);
-      expect(results.map((result) => result._tag)).toEqual(Array(4).fill("Success"));
+      const refused = Effect.fn(function* (decision: "accept" | "decline", feedback?: string) {
+        const later = yield* answer(h, decision, feedback);
+        const sent = yield* Queue.take(h.requests);
+        expect(sent.command).toMatchObject({ requestId: APPROVAL.id, decision });
+        yield* Deferred.fail(sent.reply, new Error("No longer waiting"));
+        return (yield* Fiber.join(later))._tag;
+      });
+      expect(yield* refused("accept")).toBe("Success");
+      expect(yield* refused("decline")).toBe("Failure");
+      expect(yield* refused("accept", "Use the other branch")).toBe("Failure");
     }),
   );
 

@@ -160,6 +160,15 @@ describe("buildThreadMarkdown", () => {
     expect(markdown).not.toContain("rm -rf");
   });
 
+  it("marks a declined edit and a stopped command, which did not finish", async () => {
+    const markdown = await build([
+      { ...base("cancelled"), type: "file_change", fileName: "src/a.ts" },
+      command("pnpm dev", "interrupted"),
+    ]);
+
+    expect(markdown).toContain("- Edited `src/a.ts` (stopped)\n- Ran `pnpm dev` (stopped)\n");
+  });
+
   it("names every file an edit changed, with the old path of a rename", async () => {
     const markdown = await build([
       {
