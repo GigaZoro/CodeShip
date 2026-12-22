@@ -5,9 +5,11 @@ run-name: Release (fork) macOS v${{ inputs.version }}${{ github.ref_type == 'bra
 # attaches it with its update feed. It runs apart from that workflow because
 # GitHub runs short of hosted macOS runners for hours, and Windows and Linux do
 # not need one. Until it attaches, the release carries the previous release's
-# macOS feed, so Macs stay on that build. release-fork.yml starts it. A failed
-# run reruns or replaces its build itself (job recover), and the schedule of
-# release-fork-retry.yml catches up the rest while its release is the latest.
+# macOS feed, so Macs stay on that build. release-fork.yml starts it. The build
+# runs in release-fork-macos-build.yml, once per hosted runner image, and the
+# first image with a free Mac wins. A failed run replaces itself (job recover),
+# and the schedule of release-fork-retry.yml catches up the rest while its
+# release is the latest.
 # See "Releasing from a fork" in docs/operations/release.md.
 
 on:
@@ -17,20 +19,6 @@ on:
         description: "The published release to attach the macOS app to, for example 2026.1113.13."
         required: true
         type: string
-      bundle_run:
-        description: "Accepted for compatibility with older dispatchers. The release identifies its publishing run."
-        required: false
-        type: string
-      runner:
-        description: "Hosted ARM64 image for Build and Verify. Auto follows recent runner availability."
-        type: choice
-        default: auto
-        options: [auto, macos-26, macos-15, xcode-27]
-      sign_runner:
-        description: "Hosted macOS image for Sign (Intel-first, off the ARM64 pool). Auto follows recent runner availability."
-        type: choice
-        default: auto
-        options: [auto, macos-26-intel, macos-15-intel, macos-26, macos-15, xcode-27]
 
 # A newer pending run replaces an older pending one: Macs only need the newest
 # release. Recovery (fork-release.cjs recover-macos) matches runs to releases by
@@ -40,154 +28,23 @@ concurrency:
   cancel-in-progress: false
 
 permissions:
-  # The preflight copies the JS bundle from the release's own run.
-  actions: read
   contents: read
 
 jobs:
-  preflight:
-    name: Preflight
+  build:
+    name: Build the macOS app
     runs-on: ubuntu-24.04
-    timeout-minutes: 10
+    # fork-release.cjs asks for a Mac for up to three hours. The last build it starts then
+    # gets the time release-desktop.yml allows.
+    timeout-minutes: 355
+    permissions:
+      # Starts, reruns and cancels the build runs.
+      actions: write
+      contents: read
     outputs:
-      sha: ${{ steps.release.outputs.sha }}
-      start_stage: ${{ steps.bundle.outputs.start_stage }}
-      clerk_publishable_key: ${{ steps.public_config.outputs.clerk_publishable_key }}
-      clerk_jwt_template: ${{ steps.public_config.outputs.clerk_jwt_template }}
-      clerk_cli_oauth_client_id: ${{ steps.public_config.outputs.clerk_cli_oauth_client_id }}
-      relay_url: ${{ steps.public_config.outputs.relay_url }}
+      build_run: ${{ steps.build.outputs.build_run }}
     steps:
-      # An ad hoc signed Mac app cannot apply an update, so attaching one would
-      # offer installed Macs an update that always fails.
-      - name: Require a macOS signing identity
-        env:
-          MACOS_SELF_SIGNED_CERTIFICATE: ${{ secrets.MACOS_SELF_SIGNED_CERTIFICATE }}
-          MACOS_SELF_SIGNED_CERTIFICATE_PASSWORD: ${{ secrets.MACOS_SELF_SIGNED_CERTIFICATE_PASSWORD }}
-          CSC_LINK: ${{ secrets.CSC_LINK }}
-          APPLE_API_KEY: ${{ secrets.APPLE_API_KEY }}
-        run: |
-          if [[ ( -z "$MACOS_SELF_SIGNED_CERTIFICATE" || -z "$MACOS_SELF_SIGNED_CERTIFICATE_PASSWORD" ) && ( -z "$CSC_LINK" || -z "$APPLE_API_KEY" ) ]]; then
-            echo "::error::Add the MACOS_SELF_SIGNED_CERTIFICATE and MACOS_SELF_SIGNED_CERTIFICATE_PASSWORD secrets (see docs/operations/release.md)."
-            exit 1
-          fi
-
-      - id: release
-        name: Identify the published tag and runner
-        env:
-          GH_TOKEN: ${{ github.token }}
-          VERSION: ${{ inputs.version }}
-        run: |
-          set -euo pipefail
-          if [[ ! "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
-            echo "::error::Pass a published version such as 2026.1113.13."
-            exit 1
-          fi
-          sha="$(gh api "repos/$GITHUB_REPOSITORY/releases/tags/v$VERSION" --jq .target_commitish)"
-          if [[ "$GITHUB_REF" != "refs/tags/v$VERSION" || "$GITHUB_SHA" != "$sha" ]]; then
-            echo "::error::Dispatch this workflow from the published tag v$VERSION at $sha."
-            exit 1
-          fi
-          echo "sha=$sha" >> "$GITHUB_OUTPUT"
-
-      - name: Checkout
-        uses: actions/checkout@v6
-        with:
-          ref: ${{ steps.release.outputs.sha }}
-          sparse-checkout: |
-            /.env.example
-            /.github/scripts/fork-release.cjs
-          sparse-checkout-cone-mode: false
-
-      - id: bundle
-        name: Select build stage
-        env:
-          GH_TOKEN: ${{ github.token }}
-          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
-          TAG: v${{ inputs.version }}
-          SHA: ${{ steps.release.outputs.sha }}
-          RUN_ID: ${{ github.run_id }}
-        run: |
-          set -euo pipefail
-          node .github/scripts/fork-release.cjs macos-stage "$TAG" "$SHA" > "$RUNNER_TEMP/macos-stage"
-          cat "$RUNNER_TEMP/macos-stage" >> "$GITHUB_OUTPUT"
-
-      - id: public_config
-        name: Read public T3 Connect configuration
-        run: |
-          set -euo pipefail
-          node .github/scripts/fork-release.cjs public-config > "$RUNNER_TEMP/public-config"
-          cat "$RUNNER_TEMP/public-config" >> "$GITHUB_OUTPUT"
-
-      # release-desktop.yml reads its input artifact from its own run.
-      - name: Download JS bundle from publisher ${{ steps.bundle.outputs.run_id }}
-        if: steps.bundle.outputs.start_stage == 'build'
-        uses: actions/download-artifact@v8
-        with:
-          name: js-bundle
-          path: js-bundle
-          run-id: ${{ steps.bundle.outputs.run_id }}
-          github-token: ${{ github.token }}
-
-      - name: Upload JS bundle
-        if: steps.bundle.outputs.start_stage == 'build'
-        uses: actions/upload-artifact@v7
-        with:
-          name: js-bundle
-          path: js-bundle/
-          if-no-files-found: error
-          retention-days: 3
-
-      - name: Download staged macOS build for publisher ${{ steps.bundle.outputs.run_id }}
-        if: steps.bundle.outputs.start_stage == 'sign'
-        uses: actions/download-artifact@v8
-        with:
-          name: desktop-stage-mac-arm64
-          path: resumed-stage
-          run-id: ${{ steps.bundle.outputs.source_run }}
-          github-token: ${{ github.token }}
-
-      - name: Upload staged macOS build
-        if: steps.bundle.outputs.start_stage == 'sign'
-        uses: actions/upload-artifact@v7
-        with:
-          name: desktop-stage-mac-arm64
-          path: resumed-stage/
-          if-no-files-found: error
-          retention-days: 1
-          compression-level: 1
-
-      - name: Download signed macOS build for publisher ${{ steps.bundle.outputs.run_id }}
-        if: steps.bundle.outputs.start_stage == 'verify'
-        uses: actions/download-artifact@v8
-        with:
-          name: desktop-mac-arm64
-          path: resumed-desktop
-          run-id: ${{ steps.bundle.outputs.source_run }}
-          github-token: ${{ github.token }}
-
-      - name: Upload signed macOS build
-        if: steps.bundle.outputs.start_stage == 'verify'
-        uses: actions/upload-artifact@v7
-        with:
-          name: desktop-mac-arm64
-          path: resumed-desktop/
-          if-no-files-found: error
-          retention-days: 3
-          compression-level: 0
-
-  # This job and its dependents can restart on another image without repeating
-  # the immutable upload in Preflight.
-  runners:
-    name: Select hosted macOS runners
-    needs: preflight
-    runs-on: ubuntu-24.04
-    timeout-minutes: 5
-    outputs:
-      runner: ${{ steps.runner.outputs.runner }}
-      sign_runner: ${{ steps.runner.outputs.sign_runner }}
-      # Keep the ARM64 runner through the launch check when Intel can sign alongside it.
-      start_stage: ${{ needs.preflight.outputs.start_stage == 'build' && endsWith(steps.runner.outputs.sign_runner, '-intel') && 'build-verify' || needs.preflight.outputs.start_stage }}
-    steps:
+      # Checkout's credential cleanup enumerates unrelated gitlinks in .repos.
       - &fetch-release-script
         name: Fetch fork-release.cjs
         env:
@@ -199,61 +56,29 @@ jobs:
             "repos/$GITHUB_REPOSITORY/contents/.github/scripts/fork-release.cjs?ref=$GITHUB_SHA" \
             > .github/scripts/fork-release.cjs
 
-      - id: runner
-        name: Select hosted macOS runners
+      - id: build
+        name: Build on the first Mac GitHub provides
         env:
           GH_TOKEN: ${{ github.token }}
-          MACOS_RUNNER: ${{ inputs.runner }}
-          MACOS_SIGN_RUNNER: ${{ inputs.sign_runner }}
-          RUN_ID: ${{ github.run_id }}
-          RUN_ATTEMPT: ${{ github.run_attempt }}
-        run: |
-          set -euo pipefail
-          node .github/scripts/fork-release.cjs macos-runners "$MACOS_RUNNER" "$MACOS_SIGN_RUNNER" > "$RUNNER_TEMP/macos-runners"
-          cat "$RUNNER_TEMP/macos-runners" >> "$GITHUB_OUTPUT"
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+          VERSION: ${{ inputs.version }}
+        run: node .github/scripts/fork-release.cjs build-macos "$VERSION" >> "$GITHUB_OUTPUT"
 
-  metadata_mac:
-    needs: [preflight, runners]
-    uses: ./.github/workflows/release-codex-metadata.yml
-    with:
-      ref: ${{ needs.preflight.outputs.sha }}
-      target: aarch64-apple-darwin
-      runner: ${{ needs.runners.outputs.runner }}
-
-  desktop_mac_arm64:
-    name: Desktop macOS arm64
-    needs: [preflight, runners, metadata_mac]
-    uses: ./.github/workflows/release-desktop.yml
-    secrets: inherit
-    with:
-      version: ${{ inputs.version }}
-      ref: ${{ needs.preflight.outputs.sha }}
-      release_channel: stable
-      relay_client_tracing: false
-      clerk_publishable_key: ${{ needs.preflight.outputs.clerk_publishable_key }}
-      clerk_jwt_template: ${{ needs.preflight.outputs.clerk_jwt_template }}
-      clerk_cli_oauth_client_id: ${{ needs.preflight.outputs.clerk_cli_oauth_client_id }}
-      relay_url: ${{ needs.preflight.outputs.relay_url }}
-      codex_metadata_key: ${{ needs.metadata_mac.outputs.cache_key }}
-      label: macOS arm64
-      runner: ${{ needs.runners.outputs.runner }}
-      sign_runner: ${{ needs.runners.outputs.sign_runner }}
-      platform: mac
-      target: dmg
-      arch: arm64
-      rust_target: aarch64-apple-darwin
-      resource_key: darwin-arm64
-      launch_check: true
-      timeout_minutes: 60
-      start_stage: ${{ needs.runners.outputs.start_stage }}
+      # A cancelled or failed run must not leave a build holding a Mac.
+      - name: Cancel unfinished builds
+        if: always()
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: node .github/scripts/fork-release.cjs cancel-macos-builds
 
   attach:
     name: Attach to the release
-    needs: [desktop_mac_arm64]
-    if: needs.desktop_mac_arm64.outputs.launch_result == 'success'
+    needs: build
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     permissions:
+      actions: read
       contents: write
     steps:
       - name: Download macOS artifacts
@@ -261,6 +86,8 @@ jobs:
         with:
           name: desktop-mac-arm64
           path: release-assets
+          run-id: ${{ needs.build.outputs.build_run }}
+          github-token: ${{ github.token }}
 
       # latest-mac.yml replaces the carried feed last, so a Mac never reads a
       # feed whose files are not there yet.
@@ -276,26 +103,23 @@ jobs:
           gh release upload "$TAG" --repo "$GITHUB_REPOSITORY" --clobber ./*.dmg ./*.zip ./*.blockmap
           gh release upload "$TAG" --repo "$GITHUB_REPOSITORY" --clobber latest-mac.yml
 
-  # Bot-dispatched builds can finish without a workflow_run notification. While this
-  # run is still active, recovery can rerun another build or dispatch a replacement.
+  # GitHub sends no workflow_run event for a run that GITHUB_TOKEN started, so a failing
+  # run starts its own replacement.
   recover:
     name: Recover the macOS build
     needs: attach
-    # Attach is skipped when GitHub cancels a job inside a reusable build.
-    if: always() && github.ref_type == 'tag' && needs.attach.result != 'success'
+    # A failed build skips attach.
+    if: ${{ !cancelled() && github.ref_type == 'tag' && needs.attach.result != 'success' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     permissions:
       actions: write
       contents: read
     steps:
-      # Checkout's credential cleanup enumerates unrelated gitlinks in .repos.
       - *fetch-release-script
 
-      - name: Rerun or replace this build while its release is the latest
+      - name: Replace this run while its release is the latest
         env:
           GH_TOKEN: ${{ github.token }}
-          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
           RUN_ID: ${{ github.run_id }}
-          RUN_ATTEMPT: ${{ github.run_attempt }}
         run: node .github/scripts/fork-release.cjs recover-macos

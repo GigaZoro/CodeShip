@@ -10,9 +10,9 @@ import { describe, expect, it } from "vite-plus/test";
 
 import {
   carryMacosFeed,
+  MACOS_POOLS,
   MACOS_STAGE_ARTIFACTS,
   publicConfig,
-  selectMacosRunners,
 } from "../.github/scripts/fork-release.cjs";
 
 const Steps = Schema.Array(
@@ -20,6 +20,7 @@ const Steps = Schema.Array(
     name: Schema.optional(Schema.String),
     "timeout-minutes": Schema.optional(Schema.Union([Schema.Number, Schema.String])),
     if: Schema.optional(Schema.String),
+    "continue-on-error": Schema.optional(Schema.Boolean),
     uses: Schema.optional(Schema.String),
     run: Schema.optional(Schema.String),
     with: Schema.optional(
@@ -51,17 +52,7 @@ const Workflow = Schema.Struct({
         Schema.NullOr(
           Schema.Struct({
             inputs: Schema.optional(
-              Schema.Struct({
-                macos_run: Schema.optional(
-                  Schema.Struct({ required: Schema.Boolean, type: Schema.String }),
-                ),
-                runner: Schema.optional(
-                  Schema.Struct({ default: Schema.String, options: Schema.Array(Schema.String) }),
-                ),
-                sign_runner: Schema.optional(
-                  Schema.Struct({ default: Schema.String, options: Schema.Array(Schema.String) }),
-                ),
-              }),
+              Schema.Record(Schema.String, Schema.Struct({ type: Schema.String })),
             ),
           }),
         ),
@@ -195,7 +186,7 @@ describe("fork release", () => {
 
   it("stages the native metadata package built for each released server", () => {
     const release = readWorkflow("release-fork.yml");
-    const mac = readWorkflow("release-fork-macos.yml");
+    const mac = readWorkflow("release-fork-macos-build.yml");
     for (const [workflow, packager, builder, target] of [
       [release, "desktop_linux_x64", "metadata_linux", "x86_64-unknown-linux-musl"],
       [release, "desktop_win_x64", "metadata_windows", "x86_64-pc-windows-msvc"],
@@ -245,28 +236,24 @@ describe("fork release", () => {
       .filter((line) => line.includes("gh workflow run release-fork-macos.yml "));
     expect(commands).toHaveLength(1);
     expect(commands[0]).toContain('--ref "v$VERSION"');
-    expect(workflowSource("release-fork-macos.yml")).toContain('"$GITHUB_SHA" != "$sha"');
   });
 
   it("recovers a failed macOS build from the build itself", () => {
     const { jobs } = readWorkflow("release-fork-macos.yml");
     const recover = jobs.recover!;
-    expect(jobs.attach?.if).toBe("needs.desktop_mac_arm64.outputs.launch_result == 'success'");
     expect(recover.needs).toBe("attach");
     expect(new Set(jobsNeededBy(jobs, "recover"))).toEqual(new Set(Object.keys(jobs)));
-    expect(recover.if).toContain("always()");
-    // In run 46987408853 the called build was cancelled and the direct attach job was skipped.
+    // Attach is skipped when the build failed, and a manual cancel must not start a new run.
+    expect(recover.if).toContain("!cancelled()");
     expect(recover.if).toContain("needs.attach.result != 'success'");
-    expect(recover.if).not.toContain("needs.*.result");
     expect(recover["runs-on"]).toBe("ubuntu-24.04");
     expect(recover.permissions?.actions).toBe("write");
     const step = recover.steps!.find((candidate) => candidate.run?.includes("recover-macos"))!;
     expect(step.run).toBe("node .github/scripts/fork-release.cjs recover-macos");
     expect(step.env?.RUN_ID).toBe("${{ github.run_id }}");
-    expect(step.env?.RUN_ATTEMPT).toBe("${{ github.run_attempt }}");
     // actions/checkout persist-credentials:false fails on .repos gitlinks missing from .gitmodules.
     const retry = readWorkflow("release-fork-retry.yml");
-    for (const job of [recover, retry.jobs["catch-up-macos"]!]) {
+    for (const job of [jobs.build!, recover, retry.jobs["catch-up-macos"]!]) {
       expect(job.steps!.some((candidate) => candidate.uses?.startsWith("actions/checkout"))).toBe(
         false,
       );
@@ -281,52 +268,89 @@ describe("fork release", () => {
   it("reports consecutive Mac release failures even when scheduled recovery fails", () => {
     const job = readWorkflow("release-fork-retry.yml").jobs["catch-up-macos"]!;
     const alert = job.steps!.find((step) => step.run?.includes("alert-macos-failures"));
-    expect(alert?.if).toBe("always() && github.event_name == 'schedule'");
+    expect(job.if).toContain("github.event_name == 'schedule'");
+    expect(alert?.if).toBe("always()");
+    expect(job.permissions?.checks).toBe("read");
   });
 
-  it("waits for the dispatched macOS run to finish before retrying its failed jobs", () => {
-    const retry = readWorkflow("release-fork-retry.yml");
-    const job = retry.jobs["catch-up-macos"]!;
-    expect(retry.on?.workflow_dispatch?.inputs?.macos_run).toEqual({
-      required: true,
-      type: "string",
-    });
-    expect(job.if).toContain("github.event_name == 'workflow_dispatch'");
-    expect(job.if).toContain("github.event.repository.default_branch");
-    const steps = job.steps!;
-    const wait = steps.findIndex((step) => step.env?.MACOS_RUN === "${{ inputs.macos_run }}");
-    const recover = steps.findIndex((step) => step.run?.endsWith(" recover-macos"));
-    expect(wait).toBeGreaterThanOrEqual(0);
-    expect(recover).toBeGreaterThan(wait);
-    expect(steps[wait]?.if).toBe("github.event_name == 'workflow_dispatch'");
-    expect(steps[wait]?.run).toContain('--jq .status)" == completed');
+  it("starts each macOS build in a run of its own and stops the ones it leaves behind", () => {
+    const { jobs, on, concurrency } = readWorkflow("release-fork-macos.yml");
+    const build = readWorkflow("release-fork-macos-build.yml");
+    // One group would let a waiting request hold back the others.
+    expect(build.concurrency).toBeUndefined();
+    // GitHub fails a run that has a job without a runner, so the release run asks for no Mac.
+    for (const [name, job] of Object.entries(jobs)) {
+      expect(job.uses, name).toBeUndefined();
+      expect(runnersOf(job), name).toEqual(["ubuntu-24.04"]);
+    }
+    expect(concurrency?.group).toBe("release-fork-macos");
+    expect(Object.keys(on!.workflow_dispatch!.inputs!)).toEqual(["version"]);
+
+    const [start, stop] = jobs.build!.steps!.filter((step) =>
+      step.run?.startsWith("node .github/scripts/fork-release.cjs"),
+    );
+    expect(start?.run).toBe(
+      'node .github/scripts/fork-release.cjs build-macos "$VERSION" >> "$GITHUB_OUTPUT"',
+    );
+    expect(stop?.run).toBe("node .github/scripts/fork-release.cjs cancel-macos-builds");
+    expect(stop?.if).toBe("always()");
+    expect(stop?.["continue-on-error"]).toBe(true);
+    expect(jobs.build!.permissions).toEqual({ actions: "write", contents: "read" });
+
+    const download = jobs.attach!.steps!.find((step) =>
+      step.uses?.startsWith("actions/download-artifact@"),
+    );
+    expect(jobs.attach!.needs).toBe("build");
+    expect(download?.with?.["run-id"]).toBe("${{ needs.build.outputs.build_run }}");
+    expect(download?.with?.name).toBe(MACOS_STAGE_ARTIFACTS.verify);
   });
 
-  it("recovers a Mac build only from a dispatch on its published tag", () => {
-    const retry = workflowSource("release-fork-retry.yml");
-    const preflight = workflowSource("release-fork-macos.yml");
+  it("asks different ARM64 images for a Mac and signs on Intel ones", () => {
+    const { jobs, on } = readWorkflow("release-fork-macos-build.yml");
+    const images = MACOS_POOLS.map(({ runner }) => runner);
+    expect(new Set(images).size).toBe(images.length);
+    expect(images.filter((image) => image.endsWith("-intel"))).toEqual([]);
+    for (const { signRunner } of MACOS_POOLS) expect(signRunner).toMatch(/^macos-.*-intel$/);
+    for (const job of [jobs.metadata_mac!, jobs.desktop_mac_arm64!])
+      expect(job.with?.runner).toBe("${{ inputs.runner }}");
+    expect(jobs.desktop_mac_arm64!.with?.sign_runner).toBe("${{ inputs.sign_runner }}");
+    // Recovery finds builds and their jobs by these names.
+    expect(workflowSource("release-fork-macos-build.yml")).toContain(
+      "run-name: Release (fork) macOS build v${{ inputs.version }} on ${{ inputs.runner }}\n",
+    );
+    expect(jobs.desktop_mac_arm64!.name).toBe("Desktop macOS arm64");
+    expect(Object.keys(on!.workflow_dispatch!.inputs!)).toEqual([
+      "version",
+      "runner",
+      "sign_runner",
+    ]);
+  });
+
+  it("signs only what the published release leads to", () => {
     expect(workflowSource("release-fork.yml")).toContain("<!-- codeship-publisher-run: %s -->");
-    expect(preflight).toContain("run-id: ${{ steps.bundle.outputs.run_id }}");
-    expect(preflight).not.toContain("${{ inputs.bundle_run }}");
-    expect(retry).toContain("node .github/scripts/fork-release.cjs recover-macos\n");
-    expect(preflight).toContain(
-      "name: Download JS bundle from publisher ${{ steps.bundle.outputs.run_id }}",
+    const { jobs } = readWorkflow("release-fork-macos-build.yml");
+    const steps = jobs.preflight!.steps!;
+    const stage = steps.find((step) => step.run?.includes("macos-stage"));
+    expect(stage?.run).toBe(
+      'node .github/scripts/fork-release.cjs macos-stage "$VERSION" >> "$GITHUB_OUTPUT"',
     );
-    expect(preflight).toContain('fork-release.cjs macos-stage "$TAG" "$SHA"');
-    expect(preflight).toContain(
-      "name: Download staged macOS build for publisher ${{ steps.bundle.outputs.run_id }}",
-    );
-    expect(preflight).toContain(
-      "name: Download signed macOS build for publisher ${{ steps.bundle.outputs.run_id }}",
-    );
-    expect(readWorkflow("release-fork-macos.yml").jobs.desktop_mac_arm64?.with?.start_stage).toBe(
-      "${{ needs.runners.outputs.start_stage }}",
+    const transfers = steps.filter((step) => /-artifact@/.test(step.uses ?? ""));
+    expect(transfers.map((step) => step.with?.name)).toEqual([
+      "${{ steps.stage.outputs.artifact }}",
+      "${{ steps.stage.outputs.artifact }}",
+    ]);
+    expect(transfers[0]?.with?.["run-id"]).toBe("${{ steps.stage.outputs.source_run }}");
+    expect(jobsNeededBy(jobs, "desktop_mac_arm64")).toContain("preflight");
+    for (const job of [jobs.metadata_mac!, jobs.desktop_mac_arm64!])
+      expect(job.with?.ref).toBe("${{ github.sha }}");
+    expect(jobs.desktop_mac_arm64!.with?.start_stage).toBe(
+      "${{ needs.preflight.outputs.start_stage }}",
     );
     expect(workflowSource("release-fork-macos.yml")).toMatch(/^run-name:.*github\.ref_type/m);
   });
 
   it("allows for runner queues, polling and the full launch check after signing", () => {
-    const mac = readWorkflow("release-fork-macos.yml").jobs.desktop_mac_arm64!;
+    const mac = readWorkflow("release-fork-macos-build.yml").jobs.desktop_mac_arm64!;
     const {
       build_and_verify: paired,
       stage_ready: observer,
@@ -343,7 +367,7 @@ describe("fork release", () => {
   });
 
   it("matches fork-release macOS stage artifacts against what release-desktop.yml uploads and downloads", () => {
-    const macInputs = readWorkflow("release-fork-macos.yml").jobs.desktop_mac_arm64!.with!;
+    const macInputs = readWorkflow("release-fork-macos-build.yml").jobs.desktop_mac_arm64!.with!;
     const desktop = readWorkflow("release-desktop.yml");
     const evaluateDesktopCondition = (condition: string | undefined): boolean => {
       if (!condition) return true;
@@ -396,60 +420,16 @@ describe("fork release", () => {
     const signUploads = artifactsFor("sign", "actions/upload-artifact@");
     const verifyDownloads = artifactsFor("verify", "actions/download-artifact@");
 
-    expect(MACOS_STAGE_ARTIFACTS["Desktop macOS arm64 / Sign macOS arm64"]).toEqual(signDownloads);
+    expect([MACOS_STAGE_ARTIFACTS.sign]).toEqual(signDownloads);
     for (const name of signDownloads) expect(buildUploads).toContain(name);
-    expect(MACOS_STAGE_ARTIFACTS["Desktop macOS arm64 / Verify"]).toEqual(verifyDownloads);
+    expect([MACOS_STAGE_ARTIFACTS.verify]).toEqual(verifyDownloads);
     for (const name of verifyDownloads) expect(signUploads).toContain(name);
-  });
-
-  it("can reselect the hosted Mac runners without repeating the preflight artifact uploads", () => {
-    const file = "release-fork-macos.yml";
-    const { jobs, on } = readWorkflow(file);
-    expect(workflowSource(file)).toContain(
-      "needs.preflight.outputs.start_stage == 'build' && endsWith(steps.runner.outputs.sign_runner, '-intel') && 'build-verify' || needs.preflight.outputs.start_stage",
-    );
-    expect(on?.workflow_dispatch?.inputs?.runner).toEqual({
-      default: "auto",
-      options: ["auto", "macos-26", "macos-15", "xcode-27"],
-    });
-    expect(on?.workflow_dispatch?.inputs?.sign_runner).toEqual({
-      default: "auto",
-      options: ["auto", "macos-26-intel", "macos-15-intel", "macos-26", "macos-15", "xcode-27"],
-    });
-    const selection = jobs.runners!;
-    expect(selection.name).toBe("Select hosted macOS runners");
-    expect(selection.needs).toBe("preflight");
-    const select = selection.steps!.find((step) =>
-      step.run?.includes("fork-release.cjs macos-runners"),
-    );
-    expect(select?.env?.RUN_ID).toBe("${{ github.run_id }}");
-    expect(select?.env?.RUN_ATTEMPT).toBe("${{ github.run_attempt }}");
-    expect(select?.run).toContain(
-      'fork-release.cjs macos-runners "$MACOS_RUNNER" "$MACOS_SIGN_RUNNER"',
-    );
-    expect(selection.steps!.some((step) => step.uses?.startsWith("actions/upload-artifact"))).toBe(
-      false,
-    );
-    expect(jobsNeededBy(jobs, "metadata_mac")).toContain("runners");
-    for (const job of [jobs.metadata_mac, jobs.desktop_mac_arm64]) {
-      expect(job?.with?.runner).toBe("${{ needs.runners.outputs.runner }}");
-    }
-    expect(jobs.desktop_mac_arm64?.with?.sign_runner).toBe(
-      "${{ needs.runners.outputs.sign_runner }}",
-    );
-    // Fresh releases sign on an Intel macOS pool off the congested ARM64 pool.
-    const defaults = selectMacosRunners("auto", "auto", {
-      repository: "GigaZoro/CodeShip",
-      api: () => ({ total_count: 0, workflow_runs: [] }),
-    });
-    expect(defaults.runner).not.toContain("intel");
-    expect(defaults.signRunner).toContain("intel");
   });
 
   it("populates the Mac package cache on main using the release tag's native recipe", () => {
     const producerFile = "cache-fork-codex-macos.yml";
     const producer = readWorkflow(producerFile);
-    const tag = readWorkflow("release-fork-macos.yml");
+    const tag = readWorkflow("release-fork-macos-build.yml");
     const warm = producer.jobs.metadata_mac!;
     const tagged = tag.jobs.metadata_mac!;
     expect(workflowSource(producerFile)).toContain("push:\n    branches: [main]");
@@ -458,7 +438,6 @@ describe("fork release", () => {
     expect(producer.concurrency?.group).not.toBe(
       readWorkflow("release-fork.yml").concurrency?.group,
     );
-    expect(producer.concurrency?.group).not.toBe(tag.concurrency?.group);
   });
 
   it("serves Macs the previous build until the macOS app is attached", async () => {

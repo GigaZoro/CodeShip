@@ -1,12 +1,16 @@
 const assert = require("node:assert/strict");
+const { spawnSync } = require("node:child_process");
+const { join } = require("node:path");
 const { test } = require("node:test");
 const {
-  macosBundleRun,
+  GitHubApiError,
+  MACOS_POOLS,
+  buildMacos,
+  cancelMacosBuilds,
+  macosFailureReason,
   macosFailureStreak,
-  macosRecoveryCommand,
   macosStagePlan,
   recoverLatestMacos,
-  recoverMacosRun,
 } = require("./fork-release.cjs");
 
 const repository = "Example/Fork";
@@ -41,31 +45,36 @@ const publication = {
 const releasePath = `releases/tags/${tag}`;
 const runPath = `actions/workflows/release-fork.yml/runs?branch=main&head_sha=${sha}&per_page=100&page=`;
 const jobsPath = (id) => `actions/runs/${id}/jobs?filter=all&per_page=100&page=`;
-const artifactsPath = (id) => `actions/runs/${id}/artifacts?name=js-bundle&per_page=100&page=`;
+const artifactsPath = (id) => `actions/runs/${id}/artifacts?per_page=100&page=1`;
+const buildRunsPath = `actions/workflows/release-fork-macos-build.yml/runs?event=workflow_dispatch&head_sha=${sha}&per_page=100&page=1`;
+const page = (field, items) => ({ total_count: items.length, [field]: items });
 
-function lookup(responses) {
-  return macosBundleRun(tag, sha, {
+/** Answers the GitHub API from `responses`, by path within the repository. */
+const answering = (responses) => (endpoint) => {
+  const prefix = `repos/${repository}/`;
+  assert.ok(endpoint.startsWith(prefix), endpoint);
+  const key = endpoint.slice(prefix.length);
+  assert.ok(Object.hasOwn(responses, key), `Unexpected API request ${key}`);
+  return responses[key];
+};
+
+/** The stage of a release without a macOS build yet, which names its publisher. */
+const lookup = (responses) =>
+  macosStagePlan(tag, sha, {
     repository,
     defaultBranch,
     now,
-    api: (endpoint) => {
-      const prefix = `repos/${repository}/`;
-      assert.ok(endpoint.startsWith(prefix), endpoint);
-      const key = endpoint.slice(prefix.length);
-      assert.ok(Object.hasOwn(responses, key), `Unexpected API request ${key}`);
-      return responses[key];
-    },
+    api: answering({ [buildRunsPath]: page("workflow_runs", []), ...responses }),
   });
-}
 
 test("a marked release gets its available bundle from the specified publisher", () => {
-  assert.equal(
+  assert.deepEqual(
     lookup({
       [releasePath]: marked,
       "actions/runs/42": run,
-      [artifactsPath(42) + "1"]: { total_count: 1, artifacts: [bundle] },
+      [artifactsPath(42)]: { total_count: 1, artifacts: [bundle] },
     }),
-    42,
+    { startStage: "build-verify", sourceRun: 42 },
   );
 });
 
@@ -110,12 +119,12 @@ function legacy() {
     },
     [jobsPath(42) + "1"]: { total_count: 2, jobs: [{ name: "Preflight" }] },
     [jobsPath(42) + "2"]: { total_count: 2, jobs: [publication] },
-    [artifactsPath(42) + "1"]: { total_count: 1, artifacts: [bundle] },
+    [artifactsPath(42)]: { total_count: 1, artifacts: [bundle] },
   };
 }
 
 test("legacy releases use the successful publication step across runs, attempts and pages", () => {
-  assert.equal(lookup(legacy()), 42);
+  assert.deepEqual(lookup(legacy()), { startStage: "build-verify", sourceRun: 42 });
 });
 
 test("an absent or ambiguous successful publication never selects a same-commit bundle", () => {
@@ -136,9 +145,411 @@ test("a missing or expired publisher artifact never falls back to a different pr
     const unavailable = { total_count: contents.length, artifacts: contents };
     for (const source of [legacy(), { [releasePath]: marked, "actions/runs/42": run }]) {
       assert.throws(
-        () => lookup({ ...source, [artifactsPath(42) + "1"]: unavailable }),
-        /Publisher 42.*no unique available js-bundle/,
+        () => lookup({ ...source, [artifactsPath(42)]: unavailable }),
+        /Publisher 42.*no available js-bundle/,
       );
+    }
+  }
+});
+
+const ok = (name) => ({ name, conclusion: "success" });
+const artifact = (name) => ({ ...bundle, name });
+const macJob = (name, conclusion, steps = [], extra = {}) => ({
+  name: `Desktop macOS arm64 / ${name}`,
+  conclusion,
+  runner_id: 5,
+  steps,
+  labels: ["macos-26"],
+  ...extra,
+});
+const noRunner = { conclusion: "cancelled", runner_id: 0, steps: [] };
+const buildRun = (id, fields) => ({
+  id,
+  head_branch: tag,
+  display_title: `Release (fork) macOS build ${tag} on macos-15`,
+  status: "completed",
+  ...fields,
+});
+
+test("a macOS build starts from the furthest stage an earlier build finished", () => {
+  const stage = "desktop-stage-mac-arm64";
+  const app = "desktop-mac-arm64";
+  const waited = [ok("Upload staged build output"), ok("Wait for signing")];
+  const built = macJob("Build and verify macOS arm64", "failure", [
+    ok("Upload staged build output"),
+    { name: "Wait for signing", conclusion: "failure" },
+  ]);
+  const launched = macJob("Build and verify macOS arm64", "success", waited);
+  const crashed = macJob("Build and verify macOS arm64", "failure", waited);
+  const signed = macJob("Sign macOS arm64", "success");
+  const signMissed = macJob("Sign macOS arm64", "cancelled", [], noRunner);
+  const signFailed = macJob("Sign macOS arm64", "failure");
+  const verified = macJob("Verify", "success");
+  const verifyMissed = macJob("Verify", "cancelled", [], noRunner);
+  const verifyFailed = macJob("Verify", "failure");
+  const fresh = { startStage: "build-verify", sourceRun: 42 };
+
+  // Each build is [run fields, artifacts, jobs], newest first.
+  for (const [name, builds, expected] of [
+    ["no build yet", [], fresh],
+    [
+      "Sign got no runner",
+      [[{}, [stage], [built, signMissed]]],
+      { startStage: "sign", sourceRun: 60 },
+    ],
+    ["Sign failed", [[{}, [stage], [built, signFailed]]], fresh],
+    ["Sign failed after its upload", [[{}, [stage, app], [built, signFailed]]], fresh],
+    [
+      "launched while building",
+      [[{}, [stage, app], [launched, signed]]],
+      { startStage: "attach", sourceRun: 60 },
+    ],
+    [
+      "launched by Verify",
+      [[{}, [app], [signed, verified]]],
+      { startStage: "attach", sourceRun: 60 },
+    ],
+    [
+      "Verify got no runner",
+      [[{}, [stage, app], [signed, verifyMissed]]],
+      { startStage: "verify", sourceRun: 60 },
+    ],
+    [
+      "Verify failed",
+      [[{}, [stage, app], [signed, verifyFailed]]],
+      { startStage: "sign", sourceRun: 60 },
+    ],
+    [
+      "crashed on launch",
+      [[{}, [stage, app], [crashed, signed]]],
+      { startStage: "sign", sourceRun: 60 },
+    ],
+    [
+      "Verify failed after an older build staged its app",
+      [
+        [{}, [app], [signed, verifyFailed]],
+        [{}, [stage], [built, signMissed]],
+      ],
+      { startStage: "sign", sourceRun: 59 },
+    ],
+    [
+      "Sign failed after an older build staged its app",
+      [
+        [{}, [stage], [signFailed]],
+        [{}, [stage], [built, signMissed]],
+      ],
+      fresh,
+    ],
+    ["the artifacts expired", [[{}, [], []]], fresh],
+    ["another tag of the commit", [[{ head_branch: "v2026.1124.2" }, [app], [launched]]], fresh],
+    ["a run with another title", [[{ display_title: "Other" }, [app], [launched]]], fresh],
+  ]) {
+    const responses = {
+      [releasePath]: marked,
+      "actions/runs/42": run,
+      [artifactsPath(42)]: page("artifacts", [bundle]),
+      // GitHub lists runs newest first; the plan must not depend on it.
+      [buildRunsPath]: page(
+        "workflow_runs",
+        builds.map(([fields], index) => buildRun(60 - index, fields)).toReversed(),
+      ),
+    };
+    for (const [index, [, artifacts, jobs]] of builds.entries()) {
+      responses[artifactsPath(60 - index)] = page("artifacts", artifacts.map(artifact));
+      responses[`actions/runs/${60 - index}/jobs?per_page=100&page=1`] = page("jobs", jobs);
+    }
+    assert.deepEqual(lookup(responses), expected, name);
+  }
+});
+
+const HOUR = 60 * 60_000;
+
+/**
+ * GitHub with a published release and no macOS build of it. Every wait of the coordinator
+ * moves the clock by the time it asked for and runs the next of `events`.
+ */
+function fakeGitHub({ events = [], latest = () => tag } = {}) {
+  const runs = new Map();
+  const log = [];
+  let elapsed = 0;
+  let failing = 0;
+  const release = {
+    ...marked,
+    published_at: time,
+  };
+  const macRun = (runner) => [...runs.values()].findLast((item) => item.runner === runner);
+  const github = {
+    log,
+    runs,
+    api(endpoint) {
+      if (failing > 0) {
+        failing -= 1;
+        throw new GitHubApiError("HTTP 502");
+      }
+      const path = endpoint.replace(`repos/${repository}/`, "");
+      const build = /^actions\/runs\/(6\d\d)(?:\/(jobs|artifacts))?/.exec(path);
+      if (path === "releases/latest") return { tag_name: latest(elapsed) };
+      if (path === releasePath) return release;
+      if (path === "actions/runs/42") return run;
+      if (path === artifactsPath(42)) return page("artifacts", [bundle]);
+      if (path === buildRunsPath) return page("workflow_runs", [...runs.values()]);
+      assert.ok(build, `Unexpected API request ${path}`);
+      const item = runs.get(Number(build[1]));
+      if (build[2] === "jobs") return page("jobs", item.jobs);
+      if (build[2] === "artifacts") return page("artifacts", item.artifacts.map(artifact));
+      return item;
+    },
+    dispatchBuild(ref, { runner, signRunner }) {
+      assert.equal(ref, tag);
+      const id = 600 + runs.size;
+      const queued = { conclusion: null, runner_id: null, steps: [] };
+      const jobs = [
+        { name: "Preflight", conclusion: "success", runner_id: 9, labels: ["ubuntu-24.04"] },
+        macJob("Build and verify macOS arm64", null, [], { ...queued, labels: [runner] }),
+      ];
+      const display_title = `Release (fork) macOS build ${tag} on ${runner}`;
+      const started = { status: "in_progress", conclusion: null, run_attempt: 1 };
+      runs.set(
+        id,
+        buildRun(id, { ...started, runner, signRunner, display_title, jobs, artifacts: [] }),
+      );
+      log.push(`ask ${runner}`);
+      return id;
+    },
+    rerunFailedJobs(id) {
+      const item = runs.get(id);
+      assert.equal(item.status, "completed");
+      log.push(`ask ${item.runner} again`);
+      item.rerun = true;
+    },
+    cancel(id) {
+      const item = runs.get(id);
+      log.push(`cancel ${item.runner}`);
+      Object.assign(item, { status: "completed", conclusion: "cancelled" });
+    },
+  };
+  /** What GitHub does between two polls. */
+  const does = {
+    fail: (calls) => {
+      failing = calls;
+    },
+    miss: (runner) => {
+      const item = macRun(runner);
+      Object.assign(item, { status: "completed", conclusion: "failure" });
+      Object.assign(item.jobs[1], noRunner);
+    },
+    /** Shows the attempt that a rerun started. */
+    restart: (runner) => {
+      const item = macRun(runner);
+      assert.ok(item.rerun, `${runner} was not asked again`);
+      Object.assign(item, { status: "in_progress", conclusion: null, rerun: false });
+      item.run_attempt += 1;
+      Object.assign(item.jobs[1], { conclusion: null, runner_id: null });
+    },
+    serve: (runner, startedAt = time) =>
+      Object.assign(macRun(runner).jobs[1], { runner_id: 7, started_at: startedAt }),
+    finish: (runner, conclusion, { jobs, artifacts = [] } = {}) => {
+      const item = macRun(runner);
+      Object.assign(item, { status: "completed", conclusion, artifacts });
+      if (jobs) item.jobs = jobs;
+    },
+  };
+  return {
+    github,
+    log,
+    runs,
+    does,
+    build: () =>
+      buildMacos(tag, sha, {
+        repository,
+        defaultBranch,
+        now,
+        github,
+        clock: () => elapsed,
+        sleep: async (ms) => {
+          elapsed += ms;
+          assert.ok(elapsed < 6 * HOUR, "still waiting after six hours");
+          events.shift()?.(does);
+        },
+      }),
+  };
+}
+const askAll = MACOS_POOLS.map(({ runner }) => `ask ${runner}`);
+const [first, second, third] = MACOS_POOLS.map(({ runner }) => runner);
+const missAll = ({ miss }) => {
+  for (const { runner } of MACOS_POOLS) miss(runner);
+};
+
+test("a macOS build asks every pool at once and keeps the first that gets a Mac", async () => {
+  const fake = fakeGitHub({
+    events: [
+      () => {},
+      ({ serve }) => {
+        serve(first, "2026-11-24T08:30:05Z");
+        serve(second, "2026-11-24T08:30:01Z");
+      },
+      ({ finish }) => finish(second, "success"),
+    ],
+  });
+  const winner = await fake.build();
+  assert.equal(fake.runs.get(winner).runner, second);
+  assert.deepEqual(fake.log, [...askAll, `cancel ${first}`, `cancel ${third}`]);
+});
+
+test("a pool that had no Mac is asked again, once per missed attempt", async () => {
+  const fake = fakeGitHub({
+    events: [
+      ({ miss }) => miss(second),
+      // GitHub still shows the missed attempt.
+      () => {},
+      ({ restart }) => restart(second),
+      ({ serve }) => serve(second),
+      ({ finish }) => finish(second, "success"),
+    ],
+  });
+  const winner = await fake.build();
+  assert.equal(fake.runs.get(winner).runner, second);
+  assert.deepEqual(fake.log, [
+    ...askAll,
+    `ask ${second} again`,
+    `cancel ${first}`,
+    `cancel ${third}`,
+  ]);
+});
+
+test("a release that is no longer the latest stops asking and names the pools without a Mac", async () => {
+  const fake = fakeGitHub({ latest: () => "v2026.1124.4", events: [missAll] });
+  await assert.rejects(fake.build(), {
+    message: `${MACOS_POOLS.map(({ runner }) => runner).join(", ")}: no hosted runner was acquired`,
+  });
+  assert.deepEqual(fake.log, askAll);
+});
+
+test("asking for a Mac ends after three hours", async () => {
+  const events = [];
+  // GitHub gives up on a request after about 15 minutes, which is 30 polls. The twelfth
+  // round ends half a minute inside the limit, and the thirteenth outside it.
+  for (let round = 0; round < 24; round += 1) {
+    events[round * 30 + 28] = missAll;
+    events[round * 30 + 29] = ({ restart }) => {
+      for (const { runner } of MACOS_POOLS) restart(runner);
+    };
+  }
+  const fake = fakeGitHub({ events: Array.from(events, (event) => event ?? (() => {})) });
+  await assert.rejects(fake.build(), /no hosted runner was acquired/);
+  assert.equal(fake.log.filter((entry) => entry === `ask ${first} again`).length, 12);
+});
+
+test("a build whose Sign job had no Mac continues from its staged app", async () => {
+  const labels = [MACOS_POOLS[0].signRunner];
+  const fake = fakeGitHub({
+    events: [
+      ({ serve }) => serve(first),
+      ({ finish }) =>
+        finish(first, "failure", {
+          jobs: [
+            macJob("Build and verify macOS arm64", "failure", [ok("Upload staged build output")]),
+            macJob("Sign macOS arm64", "cancelled", [], { ...noRunner, labels }),
+          ],
+          artifacts: ["desktop-stage-mac-arm64"],
+        }),
+      () => {},
+      ({ serve }) => serve(third),
+      ({ finish }) => finish(third, "success"),
+    ],
+  });
+  const winner = await fake.build();
+  assert.equal(fake.runs.get(winner).runner, third);
+  assert.equal(fake.log.filter((entry) => entry === `ask ${third}`).length, 2);
+});
+
+test("an app that an earlier build signed and launched is attached without a Mac", async () => {
+  const fake = fakeGitHub();
+  const jobs = [macJob("Verify", "success")];
+  fake.runs.set(
+    600,
+    buildRun(600, { conclusion: "success", jobs, artifacts: ["desktop-mac-arm64"] }),
+  );
+  assert.equal(await fake.build(), 600);
+  assert.deepEqual(fake.log, []);
+});
+
+test("a build that fails on its Mac fails the release run and names the job", async () => {
+  const jobs = [macJob("Build and verify macOS arm64", "failure", [ok("Set up job")])];
+  const fake = fakeGitHub({
+    events: [({ serve }) => serve(first), ({ finish }) => finish(first, "failure", { jobs })],
+  });
+  await assert.rejects(
+    fake.build(),
+    /actions\/runs\/600 failed: Desktop macOS arm64 \/ Build and verify macOS arm64/,
+  );
+  assert.equal(fake.runs.size, MACOS_POOLS.length);
+});
+
+test("builds that fail before they reach a Mac are not asked again", async () => {
+  const jobs = [
+    { name: "Preflight", conclusion: "failure", labels: ["ubuntu-24.04"], runner_id: 9 },
+  ];
+  const fake = fakeGitHub({
+    events: [
+      ({ finish }) => {
+        for (const { runner } of MACOS_POOLS) finish(runner, "failure", { jobs });
+      },
+    ],
+  });
+  await assert.rejects(fake.build(), /failed before reaching a Mac: .*runs\/600, .*runs\/602/);
+  assert.deepEqual(fake.log, askAll);
+});
+
+test("a macOS build outlasts a short GitHub API outage but not a long one", async () => {
+  const outage = (calls) =>
+    fakeGitHub({
+      events: [
+        ({ fail }) => fail(calls),
+        ...Array.from({ length: calls }, () => () => {}),
+        ({ serve }) => serve(first),
+        ({ finish }) => finish(first, "success"),
+      ],
+    }).build();
+  assert.equal(await outage(9), 600);
+  await assert.rejects(outage(10), GitHubApiError);
+});
+
+test("a run that ends early cancels every unfinished build", () => {
+  const cancelled = [];
+  const github = {
+    api: answering({
+      "actions/workflows/release-fork-macos-build.yml/runs?event=workflow_dispatch&per_page=100":
+        page("workflow_runs", [
+          { id: 603, status: "queued" },
+          { id: 602, status: "in_progress" },
+          { id: 601, status: "completed" },
+        ]),
+    }),
+    cancel: (id) => {
+      cancelled.push(id);
+      if (id === 603) throw new GitHubApiError("HTTP 409");
+    },
+  };
+  assert.throws(() => cancelMacosBuilds({ repository, github }), /HTTP 409/);
+  assert.deepEqual(cancelled, [603, 602]);
+});
+
+test("the macOS commands accept only a run on the tag of their version", () => {
+  const command = (name, version, ref) =>
+    spawnSync(process.execPath, [join(__dirname, "fork-release.cjs"), name, version], {
+      encoding: "utf8",
+      env: { ...process.env, GITHUB_REF: ref },
+    });
+  for (const name of ["build-macos", "macos-stage"]) {
+    for (const [version, ref, error] of [
+      ["2026.1124.3", "refs/heads/main", /Dispatch this workflow from the published tag v2026/],
+      ["2026.1124.3", "refs/tags/v2026.1124.2", /Dispatch this workflow from the published tag/],
+      ["main", "refs/tags/vmain", /Pass a published version/],
+    ]) {
+      const result = command(name, version, ref);
+      assert.equal(result.status, 1);
+      assert.match(result.stderr, error);
     }
   }
 });
@@ -154,711 +565,65 @@ const firstMac = {
   conclusion: "failure",
   run_attempt: 1,
 };
-const macRunsPath = `actions/workflows/release-fork-macos.yml/runs?event=workflow_dispatch&head_sha=${sha}&per_page=100&page=1`;
-const publisherDownload = "Download JS bundle from publisher 42";
-const oldDownload = "Download the release's JS bundle";
-const ok = (name) => ({ name, conclusion: "success" });
-const preflight = (download) => ({
-  id: 101,
-  run_attempt: 1,
-  name: "Preflight",
-  conclusion: "success",
-  steps: [ok(download), ok("Upload JS bundle")],
-});
-const failedBuild = { id: 102, name: "Desktop macOS arm64 / Build", conclusion: "failure" };
-const failedAttach = { id: 103, name: "Attach to the release", conclusion: "failure" };
-const page = (field, items) => ({ total_count: items.length, [field]: items });
-const artifact = (id, name) => `actions/runs/${id}/artifacts?name=${name}&per_page=100&page=1`;
-const noRunner = {
-  id: 104,
-  name: "metadata_mac / build",
-  conclusion: "cancelled",
-  runner_id: 0,
-  steps: [],
-};
 const asking = { ...firstMac, status: "in_progress", conclusion: null };
-/** Recovery as the scheduled catch-up asks it, or as the failing run asks it with `fromRun`. */
-const recovery = ({
-  runs = [firstMac],
-  jobs = [preflight(publisherDownload), failedBuild],
-  responses,
-  readLog = () => "",
-  fromRun = false,
-  currentAttempt = runs[0]?.run_attempt,
-  currentRunId = String(runs[0]?.id),
-  currentJobs = [
-    preflight(publisherDownload),
-    { ...failedBuild, runner_id: 7, steps: [ok("Build")] },
-  ],
-  elapsed = 600_001,
-} = {}) => {
-  const apiInputs = {
-    [releasePath]: marked,
-    "actions/runs/42": run,
-    [macRunsPath]: page("workflow_runs", runs),
-    [jobsPath(502) + "1"]: page("jobs", jobs),
-    [`actions/runs/${currentRunId}/attempts/${currentAttempt}/jobs?per_page=100`]: {
-      jobs: currentJobs,
-    },
-    ...responses,
-  };
-  return recoverMacosRun(tag, sha, {
+const macRunsPath = `actions/workflows/release-fork-macos.yml/runs?event=workflow_dispatch&head_sha=${sha}&per_page=100&page=1`;
+/** Recovery as the schedule asks it, or as the failing run `currentRunId` asks it. */
+const recovery = (runs, { currentRunId, elapsed = 600_001, assets = [], feed } = {}) =>
+  recoverLatestMacos({
     repository,
-    defaultBranch,
-    now,
-    readLog,
-    publishedAt: now - elapsed,
-    ...(fromRun ? { currentRunId, currentAttempt } : {}),
-    api: (endpoint) => {
-      const path = endpoint.replace(`repos/${repository}/`, "");
-      assert.ok(Object.hasOwn(apiInputs, path), `Unexpected API request ${path}`);
-      return apiInputs[path];
+    currentRunId,
+    now: now + elapsed,
+    readAsset: (id) => {
+      assert.equal(id, 7);
+      return feed;
     },
-  });
-};
-const ready = (id, name) => ({ [artifact(id, name)]: page("artifacts", [{ ...bundle, name }]) });
-const missing = (id, name) => ({ [artifact(id, name)]: page("artifacts", []) });
-const legacyLog = (source, changes = {}) => {
-  const prefix = "Preflight\t" + (changes.step ?? oldDownload) + "\t";
-  return (
-    [
-      "##[group]Run actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c",
-      "with:",
-      "  name: js-bundle",
-      "  path: js-bundle",
-      `  run-id: ${source}`,
-      "  github-token: ***",
-      "  repository: " + (changes.repo ?? repository),
-      "##[endgroup]",
-    ]
-      // gh keeps the byte-order mark from the first line of a per-step log after its step label.
-      .map(
-        (line, index) =>
-          prefix +
-          (index === 0 && changes.bom !== false ? "\uFEFF" : "") +
-          "2026-11-08T09:31:51.8214420Z " +
-          line,
-      )
-      .join("\n")
-  );
-};
-
-test("a legacy packaging failure reuses its bundle only when the actual download identifies the publisher", () => {
-  const jobs = [preflight(oldDownload), failedBuild];
-  for (const log of [
-    "",
-    legacyLog(41),
-    legacyLog(42, { step: "other" }),
-    legacyLog(42, { step: "UNKNOWN STEP" }),
-    legacyLog(42, { repo: "Other/Fork" }),
-  ]) {
-    assert.deepEqual(
-      recovery({
-        jobs,
-        readLog: () => log,
-        responses: { ...ready(502, "js-bundle"), ...ready(42, "js-bundle") },
-      }),
-      {
-        action: "dispatch",
-        id: 42,
-      },
-    );
-  }
-  for (const bom of [true, false]) {
-    assert.deepEqual(
-      recovery({ jobs, readLog: () => legacyLog(42, { bom }), responses: ready(502, "js-bundle") }),
-      { action: "rerun", id: 502 },
-    );
-  }
-});
-
-test("an attach-only rerun requires the signed artifact and a verified preflight and survives expiry of both JS bundles", () => {
-  const jobs = [
-    preflight(oldDownload),
-    { ...failedBuild, conclusion: "success", steps: [ok("Upload build artifacts")] },
-    failedAttach,
-    { id: 105, name: "Recover the macOS build", conclusion: "failure" },
-  ];
-  assert.deepEqual(
-    recovery({ jobs, readLog: () => legacyLog(42), responses: ready(502, "desktop-mac-arm64") }),
-    { action: "rerun", id: 502 },
-  );
-  assert.throws(
-    () =>
-      recovery({
-        jobs,
-        readLog: () => legacyLog(41),
-        responses: { ...ready(502, "desktop-mac-arm64"), ...missing(42, "js-bundle") },
-      }),
-    /No recoverable macOS artifact/,
-  );
-  assert.deepEqual(
-    recovery({
-      jobs,
-      readLog: () => legacyLog(42),
-      responses: { ...missing(502, "desktop-mac-arm64"), ...ready(42, "js-bundle") },
-    }),
-    { action: "dispatch", id: 42 },
-  );
-  assert.deepEqual(
-    recovery({
-      jobs: [...jobs, { ...preflight(publisherDownload), id: 111, conclusion: "failure" }],
-      readLog: () => legacyLog(42),
-      responses: ready(42, "js-bundle"),
-    }),
-    { action: "dispatch", id: 42 },
-  );
-});
-
-test("the final scheduled attempt attaches a signed build before retrying packaging", () => {
-  const runs = [firstMac, { ...firstMac, id: 501, run_attempt: 22 }];
-  const olderJobs = [
-    preflight(publisherDownload),
-    {
-      ...failedBuild,
-      conclusion: "success",
-      steps: [ok("Upload build artifacts")],
-    },
-    failedAttach,
-  ];
-  const responses = {
-    [jobsPath(501) + "1"]: page("jobs", olderJobs),
-    ...ready(502, "js-bundle"),
-  };
-  assert.deepEqual(
-    recovery({
-      runs,
-      responses: { ...responses, ...ready(501, "desktop-mac-arm64") },
-    }),
-    { action: "rerun", id: 501 },
-  );
-  assert.deepEqual(
-    recovery({
-      runs,
-      responses: { ...responses, ...missing(501, "desktop-mac-arm64") },
-    }),
-    { action: "rerun", id: 502 },
-  );
-});
-
-test("recovery reads only the qualifying legacy log when 23 runs have finished", () => {
-  const runs = Array.from({ length: 23 }, (_, i) => ({ ...firstMac, id: firstMac.id - i }));
-  for (const signed of [false, true]) {
-    const chosen = signed ? runs.at(-1).id : firstMac.id;
-    const responses = {};
-    for (const { id } of runs) {
-      const jobs = [{ ...preflight(oldDownload), id }];
-      if (signed && id === chosen) {
-        jobs.push(
-          { ...failedBuild, conclusion: "success", steps: [ok("Upload build artifacts")] },
-          failedAttach,
-        );
-        Object.assign(responses, ready(id, "desktop-mac-arm64"));
-      } else {
-        jobs.push(failedBuild);
-        Object.assign(responses, ready(id, "js-bundle"));
-      }
-      responses[jobsPath(id) + "1"] = page("jobs", jobs);
-    }
-    const logs = [];
-    const decision = recovery({
-      runs,
-      responses,
-      readLog: (_, job) => {
-        assert.equal(job.id, chosen, "read a legacy log for a run that cannot be selected");
-        logs.push(job.id);
-        return legacyLog(42);
-      },
-    });
-    assert.deepEqual(decision, { action: "rerun", id: chosen });
-    assert.deepEqual(logs, [chosen]);
-  }
-});
-
-test("an expired artifact never requires a legacy log download", () => {
-  for (const attach of [false, true]) {
-    const jobs = attach
-      ? [
-          preflight(oldDownload),
-          { ...failedBuild, conclusion: "success", steps: [ok("Upload build artifacts")] },
-          failedAttach,
-        ]
-      : [preflight(oldDownload), failedBuild];
-    const responses = {
-      ...missing(502, attach ? "desktop-mac-arm64" : "js-bundle"),
-      ...ready(42, "js-bundle"),
-    };
-    const result = recovery({
-      jobs,
-      responses,
-      readLog: () => assert.fail("read a log without an available artifact"),
-    });
-    assert.deepEqual(result, { action: "dispatch", id: 42 });
-  }
-});
-
-test("immediate and scheduled recovery count every attempt and replacement for the release at both limits", () => {
-  assert.throws(
-    () => recovery({ runs: [{ ...firstMac, run_attempt: undefined }] }),
-    /Invalid macOS recovery attempt budget/,
-  );
-  for (const legacySource of [false, true]) {
-    const jobs = [preflight(legacySource ? oldDownload : publisherDownload), failedBuild];
-    for (const count of [2, 3, 23, 24]) {
-      const runs = [
-        firstMac,
-        {
-          ...firstMac,
-          id: 501,
-          head_branch: "main",
-          display_title: firstMac.display_title + " (branch dispatch)",
-          run_attempt: count - 1,
-        },
-      ];
-      const opts = {
-        runs,
-        jobs,
-        responses: { ...ready(42, "js-bundle"), ...ready(502, "js-bundle") },
-      };
-      const scheduled = legacySource
-        ? { action: "dispatch", id: 42 }
-        : { action: "rerun", id: 502 };
-      if (count >= 24) assert.throws(() => recovery(opts), /24-attempt limit/);
-      else assert.deepEqual(recovery(opts), scheduled);
-      // A run that asks is still in progress, so it cannot rerun itself: it is replaced.
-      const fromRun = { ...opts, runs: [asking, runs[1]], fromRun: true };
-      if (count >= 24) assert.throws(() => recovery(fromRun), /24-attempt limit/);
-      else
-        assert.deepEqual(
-          recovery(fromRun),
-          count >= 3 ? { action: "wait" } : { action: "dispatch", id: 42 },
-        );
-    }
-  }
-  const rejections = [asking, { ...firstMac, id: 501 }, { ...firstMac, id: 500 }];
-  assert.deepEqual(recovery({ runs: rejections, fromRun: true }), { action: "wait" });
-});
-
-test("a pending build, superseded run or newly published release does not create another build", () => {
-  assert.deepEqual(recovery({ runs: [{ ...firstMac, status: "queued" }] }), { action: "wait" });
-  const pendingOther = [asking, { ...firstMac, id: 501, status: "queued" }];
-  assert.deepEqual(recovery({ runs: pendingOther, fromRun: true }), { action: "wait" });
-  const runs = [asking];
-  assert.deepEqual(recovery({ runs, fromRun: true, currentRunId: "501" }), { action: "wait" });
-  assert.deepEqual(recovery({ runs, fromRun: true, currentAttempt: 2 }), { action: "wait" });
-  assert.deepEqual(recovery({ runs: [], elapsed: 599_999 }), { action: "wait" });
-  assert.deepEqual(recovery({ runs: [], responses: ready(42, "js-bundle") }), {
-    action: "dispatch",
-    id: 42,
-  });
-});
-
-test("a run GitHub gave no runner replaces itself at once, up to the attempt limit", () => {
-  // GitHub starts no workflow_run run for a run GITHUB_TOKEN dispatched, so nothing else
-  // hears of this failure until the schedule fires, hours later under load.
-  for (const count of [1, 3, 23, 24]) {
-    const runs = [{ ...asking, run_attempt: count }];
-    const call = () =>
-      recovery({
-        runs,
-        fromRun: true,
-        currentJobs: [
-          preflight(publisherDownload),
-          noRunner,
-          { name: "Recover", conclusion: null },
-        ],
-        responses: ready(42, "js-bundle"),
-        elapsed: 0,
-      });
-    if (count >= 24) assert.throws(call, /24-attempt limit/);
-    else assert.deepEqual(call(), { action: "dispatch", id: 42 });
-  }
-  // Rerunning failed jobs keeps the original run ID, even after a replacement has failed.
-  assert.deepEqual(
-    recovery({
-      runs: [firstMac, { ...asking, id: 501, run_attempt: 2 }],
-      fromRun: true,
-      currentRunId: "501",
-      currentAttempt: 2,
-      currentJobs: [noRunner],
-      responses: ready(502, "js-bundle"),
-    }),
-    { action: "rerun", id: 502 },
-  );
-  // A cancellation after acquiring a runner (for example a manual cancel) must not respawn itself.
-  assert.deepEqual(
-    recovery({
-      runs: [asking],
-      fromRun: true,
-      currentJobs: [
-        preflight(publisherDownload),
-        { ...failedBuild, conclusion: "cancelled", runner_id: 7, steps: [ok("Build")] },
-      ],
-      responses: ready(42, "js-bundle"),
-    }),
-    { action: "wait" },
-  );
-});
-
-test("runner-acquisition recovery tries the other ARM64 image instead of rerunning the same one", () => {
-  for (const [runner, alternate] of [
-    ["macos-26", "macos-15"],
-    ["macos-15", "macos-26"],
-  ]) {
-    const cancelled = {
-      ...noRunner,
-      name: "Desktop macOS arm64 / Build macOS arm64",
-      labels: [runner],
-    };
-    const plan = recovery({
-      fromRun: true,
-      runs: [asking, { ...firstMac, id: 501 }],
-      currentJobs: [preflight(publisherDownload), cancelled],
-      responses: {
-        [jobsPath(501) + "1"]: page("jobs", [preflight(publisherDownload), cancelled]),
-        ...ready(501, "js-bundle"),
-        ...ready(42, "js-bundle"),
-      },
-    });
-    assert.deepEqual(plan, { action: "dispatch", id: 42, runner: alternate });
-    assert.deepEqual(macosRecoveryCommand({ ...plan, tag }, repository).slice(-2), [
-      "-f",
-      `runner=${alternate}`,
-    ]);
-  }
-});
-
-test("recovery gives each blocked downstream job one retry with its existing macOS artifact", () => {
-  for (const [jobName, uploadStep, artifactNames] of [
-    ["Sign macOS arm64", "Upload staged build output", ["desktop-stage-mac-arm64"]],
-    ["Verify", "Upload build artifacts", ["desktop-mac-arm64"]],
-  ]) {
-    const copiedBundle = preflight(publisherDownload);
-    const prepared = {
-      ...copiedBundle,
-      steps: [...copiedBundle.steps, ok("Identify the published tag and runner")],
-    };
-    const upstream = {
-      ...failedBuild,
-      conclusion: "success",
-      steps: [ok(uploadStep)],
-      labels: ["macos-26"],
-    };
-    const missed = {
-      ...noRunner,
-      name: `Desktop macOS arm64 / ${jobName}`,
-      labels: ["macos-26"],
-    };
-    const jobs = [prepared, upstream, missed];
-    const responses = Object.assign(
-      ready(42, "js-bundle"),
-      ...artifactNames.map((name) => ready(502, name)),
-    );
-    assert.deepEqual(recovery({ runs: [asking], fromRun: true, currentJobs: jobs, responses }), {
-      action: "handoff",
-      id: 502,
-    });
-    assert.deepEqual(recovery({ jobs, responses }), { action: "rerun", id: 502 });
-    const dispatch = { action: "dispatch", id: 42, runner: "macos-15" };
-    assert.deepEqual(
-      recovery({ jobs, responses: { ...responses, ...missing(502, artifactNames.at(-1)) } }),
-      dispatch,
-    );
-    // On reruns GitHub mints new higher job IDs for carried-forward upstream jobs (run 47840038434).
-    const carriedUpstream = { ...upstream, id: missed.id + 20, run_attempt: 2 };
-    const retriedMissed = { ...missed, id: missed.id + 10, run_attempt: 2 };
-    const rerunJobs = [...jobs, carriedUpstream, retriedMissed];
-    assert.deepEqual(
-      recovery({
-        runs: [{ ...firstMac, run_attempt: 2 }],
-        jobs: rerunJobs,
-        responses,
-      }),
-      dispatch,
-    );
-    assert.deepEqual(
-      recovery({
-        runs: [{ ...asking, run_attempt: 2 }],
-        fromRun: true,
-        currentAttempt: 2,
-        currentJobs: [prepared, carriedUpstream, retriedMissed],
-        jobs: rerunJobs,
-        responses,
-      }),
-      dispatch,
-    );
-  }
-});
-
-test("tags with stage resume switch runner images immediately without discarding completed stages", () => {
-  const stagePreflight = {
-    ...preflight(publisherDownload),
-    steps: [
-      ...preflight(publisherDownload).steps,
-      ok("Identify the published tag and runner"),
-      ok("Select build stage"),
-    ],
-  };
-  const built = {
-    ...failedBuild,
-    name: "Desktop macOS arm64 / Build macOS arm64",
-    conclusion: "success",
-    steps: [ok("Upload staged build output")],
-    labels: ["macos-26"],
-  };
-  const missedSign = {
-    ...noRunner,
-    name: "Desktop macOS arm64 / Sign macOS arm64",
-    labels: ["macos-26"],
-  };
-  const jobs = [stagePreflight, built, missedSign];
-  const responses = { ...missing(42, "js-bundle"), ...ready(502, "desktop-stage-mac-arm64") };
-  const dispatch = { action: "dispatch", id: 42, runner: "macos-15" };
-  assert.deepEqual(
-    recovery({ runs: [asking], fromRun: true, currentJobs: jobs, responses }),
-    dispatch,
-  );
-  assert.deepEqual(recovery({ jobs, responses }), dispatch);
-
-  // If a resumed verify run passes Verify and fails only Attach, recovery still reruns Attach.
-  const resumedVerifyPreflight = {
-    id: 101,
-    run_attempt: 1,
-    name: "Preflight",
-    conclusion: "success",
-    steps: [
-      ok("Identify the published tag and runner"),
-      ok("Select build stage"),
-      ok("Download signed macOS build for publisher 42"),
-      ok("Upload signed macOS build"),
-    ],
-  };
-  const passedVerify = {
-    id: 102,
-    name: "Desktop macOS arm64 / Verify",
-    conclusion: "success",
-    runner_id: 9,
-    steps: [ok("Launch check")],
-    labels: ["macos-15"],
-  };
-  assert.deepEqual(
-    recovery({
-      jobs: [resumedVerifyPreflight, passedVerify, failedAttach],
-      responses: { ...missing(42, "js-bundle"), ...ready(502, "desktop-mac-arm64") },
-    }),
-    { action: "rerun", id: 502 },
-  );
-});
-
-test("macosStagePlan resumes the furthest verified macOS stage across runner switches", () => {
-  const planFor = ({
-    runs = [],
-    responses = {},
-    currentRunId = "999",
-    readLog = () => "",
-  } = {}) => {
-    const apiInputs = {
-      [releasePath]: marked,
-      "actions/runs/42": run,
+    api: answering({
+      "releases/latest": { ...marked, assets },
       [macRunsPath]: page("workflow_runs", runs),
-      ...responses,
-    };
-    return macosStagePlan(tag, sha, {
-      repository,
-      defaultBranch,
-      now,
-      currentRunId,
-      readLog,
-      api: (endpoint) => {
-        const path = endpoint.replace(`repos/${repository}/`, "");
-        assert.ok(Object.hasOwn(apiInputs, path), `Unexpected API request ${path}`);
-        return apiInputs[path];
-      },
-    });
-  };
-  const stagePlan = (startStage, sourceRun, artifact) => ({
-    startStage,
-    publisher: 42,
-    sourceRun,
-    artifact,
+    }),
   });
-  const macJob = (id, name, conclusion, step, extra = {}) => ({
-    id,
-    name: `Desktop macOS arm64 / ${name}`,
-    conclusion,
-    runner_id: 5,
-    steps: step ? [{ name: step, conclusion }] : [],
-    labels: ["macos-26"],
-    ...extra,
-  });
+const wait = { action: "wait", tag };
+const dispatch = { action: "dispatch", tag };
 
-  assert.deepEqual(
-    planFor({ responses: ready(42, "js-bundle") }),
-    stagePlan("build", 42, "js-bundle"),
-  );
-
-  const run502Jobs = [
-    preflight(publisherDownload),
-    macJob(201, "Build macOS arm64", "success", "Upload staged build output", {
-      labels: ["macos-15"],
-    }),
-    { ...noRunner, id: 202, name: "Desktop macOS arm64 / Sign macOS arm64", labels: ["macos-15"] },
-  ];
-  assert.deepEqual(
-    planFor({
-      runs: [firstMac],
-      responses: {
-        [jobsPath(502) + "1"]: page("jobs", run502Jobs),
-        ...ready(502, "desktop-stage-mac-arm64"),
-      },
-    }),
-    stagePlan("sign", 502, "desktop-stage-mac-arm64"),
-  );
-
-  // A resumed sign run that succeeded before Verify missed its runner hands off to Verify
-  // even if the original js-bundle has already expired.
-  const run503 = { ...firstMac, id: 503 };
-  const resumedSignPreflight = {
-    id: 300,
-    run_attempt: 1,
-    name: "Preflight",
-    conclusion: "success",
-    steps: [ok("Download staged macOS build for publisher 42"), ok("Upload staged macOS build")],
-  };
-  const signed503 = macJob(302, "Sign macOS arm64", "success", "Upload build artifacts");
-  const combinedBuild = macJob(201, "Build and verify macOS arm64", "failure", null, {
-    steps: [ok("Upload staged build output"), { name: "Wait for signing", conclusion: "failure" }],
-  });
-  const combinedPlan = (jobs) =>
-    planFor({
-      runs: [firstMac],
-      responses: {
-        [jobsPath(502) + "1"]: page("jobs", [preflight(publisherDownload), ...jobs]),
-        ...ready(502, "desktop-stage-mac-arm64"),
-        ...ready(502, "desktop-mac-arm64"),
-        ...ready(42, "js-bundle"),
-      },
-    });
-  assert.deepEqual(
-    combinedPlan([combinedBuild]),
-    stagePlan("sign", 502, "desktop-stage-mac-arm64"),
-  );
-  assert.deepEqual(
-    combinedPlan([{ ...combinedBuild, steps: [] }]),
-    stagePlan("build", 42, "js-bundle"),
-  );
-  assert.deepEqual(
-    combinedPlan([signed503, combinedBuild]),
-    stagePlan("verify", 502, "desktop-mac-arm64"),
-  );
-  const failedLaunch = {
-    ...combinedBuild,
-    steps: [
-      ok("Upload staged build output"),
-      ok("Wait for signing"),
-      { name: "Launch check", conclusion: "failure" },
-    ],
-  };
-  assert.deepEqual(
-    combinedPlan([signed503, failedLaunch]),
-    stagePlan("sign", 502, "desktop-stage-mac-arm64"),
-  );
-  const run503Jobs = [
-    resumedSignPreflight,
-    { id: 301, name: "Desktop macOS arm64 / Build macOS arm64", conclusion: "skipped", steps: [] },
-    signed503,
-    { ...noRunner, id: 303, name: "Desktop macOS arm64 / Verify", labels: ["macos-26"] },
-  ];
-  assert.deepEqual(
-    planFor({
-      runs: [run503, firstMac],
-      responses: {
-        [jobsPath(503) + "1"]: page("jobs", run503Jobs),
-        ...ready(503, "desktop-mac-arm64"),
-      },
-    }),
-    stagePlan("verify", 503, "desktop-mac-arm64"),
-  );
-
-  // A real-runner Sign failure disqualifies reusing an older desktop-stage-mac-arm64.
-  const failedSignOnRunner = macJob(304, "Sign macOS arm64", "failure", "Package desktop artifact");
-  assert.deepEqual(
-    planFor({
-      runs: [run503, firstMac],
-      responses: {
-        [jobsPath(503) + "1"]: page("jobs", [resumedSignPreflight, failedSignOnRunner]),
-        [jobsPath(502) + "1"]: page("jobs", run502Jobs),
-        ...ready(42, "js-bundle"),
-      },
-    }),
-    stagePlan("build", 42, "js-bundle"),
-  );
-
-  // A real-runner Verify failure disqualifies reusing desktop-mac-arm64, falling back to Sign
-  // (reusing the newest available staged build, or falling back to an older run if expired).
-  const failedVerifyOnRunner = macJob(305, "Verify", "failure", "Launch check");
-  const failedVerifyJobs = page("jobs", [resumedSignPreflight, signed503, failedVerifyOnRunner]);
-  assert.deepEqual(
-    planFor({
-      runs: [run503, firstMac],
-      responses: {
-        [jobsPath(503) + "1"]: failedVerifyJobs,
-        ...ready(503, "desktop-stage-mac-arm64"),
-      },
-    }),
-    stagePlan("sign", 503, "desktop-stage-mac-arm64"),
-  );
-  assert.deepEqual(
-    planFor({
-      runs: [run503, firstMac],
-      responses: {
-        [jobsPath(503) + "1"]: failedVerifyJobs,
-        ...missing(503, "desktop-stage-mac-arm64"),
-        [jobsPath(502) + "1"]: page("jobs", run502Jobs),
-        ...ready(502, "desktop-stage-mac-arm64"),
-      },
-    }),
-    stagePlan("sign", 502, "desktop-stage-mac-arm64"),
-  );
-
-  // A run whose Preflight cannot be verified against the publisher is never reused.
-  assert.deepEqual(
-    planFor({
-      runs: [firstMac],
-      responses: {
-        [jobsPath(502) + "1"]: page("jobs", [preflight(oldDownload), run502Jobs[1], run502Jobs[2]]),
-        ...ready(502, "desktop-stage-mac-arm64"),
-        ...ready(42, "js-bundle"),
-      },
-    }),
-    stagePlan("build", 42, "js-bundle"),
-  );
+test("a failed macOS run replaces itself twice and leaves the rest to the schedule", () => {
+  for (const [attempts, fromRun] of [
+    [1, dispatch],
+    [2, dispatch],
+    [3, wait],
+    [23, wait],
+  ]) {
+    const older = { ...firstMac, id: 501, run_attempt: attempts - 1 };
+    const others = attempts > 1 ? [older] : [];
+    assert.deepEqual(recovery([asking, ...others], { currentRunId: "502" }), fromRun);
+    assert.deepEqual(recovery([firstMac, ...others]), dispatch);
+  }
 });
 
-test("scheduled recovery tries the other ARM64 image only on tags that accept the input", () => {
-  const cancelled = { ...noRunner, labels: ["macos-26"] };
-  const legacy = preflight(publisherDownload);
-  const failover = {
-    ...legacy,
-    steps: [...legacy.steps, ok("Identify the published tag and runner")],
-  };
-  const responses = { ...ready(502, "js-bundle"), ...ready(42, "js-bundle") };
-  assert.deepEqual(recovery({ jobs: [failover, cancelled], responses }), {
-    action: "dispatch",
-    id: 42,
-    runner: "macos-15",
-  });
-  assert.deepEqual(recovery({ jobs: [legacy, cancelled], responses }), {
-    action: "rerun",
-    id: 502,
-  });
-  assert.deepEqual(
-    recovery({
-      jobs: [failover, cancelled],
-      responses: { ...responses, ...missing(42, "js-bundle") },
-    }),
-    { action: "rerun", id: 502 },
-  );
+test("every run and attempt of a release counts toward one limit", () => {
+  const older = { ...firstMac, id: 501, run_attempt: 23 };
+  assert.throws(() => recovery([firstMac, older]), /24-attempt limit/);
+  assert.throws(() => recovery([asking, older], { currentRunId: "502" }), /24-attempt limit/);
+});
+
+test("recovery starts no second run beside one that is active, succeeded or about to start", () => {
+  assert.deepEqual(recovery([{ ...firstMac, status: "queued", conclusion: null }]), wait);
+  assert.deepEqual(recovery([firstMac, { ...firstMac, id: 501, conclusion: "success" }]), wait);
+  const queued = { ...asking, id: 503, status: "queued" };
+  assert.deepEqual(recovery([queued, asking], { currentRunId: "502" }), wait);
+  // The run of an older release failed: the latest release starts its own.
+  assert.deepEqual(recovery([], { currentRunId: "502" }), wait);
+  assert.deepEqual(recovery([firstMac], { currentRunId: "400" }), wait);
+  // The release dispatches its first run moments after it is published.
+  assert.deepEqual(recovery([], { elapsed: 599_999 }), wait);
+  assert.deepEqual(recovery([]), dispatch);
+});
+
+test("recovery of the latest release ends once it serves its own macOS feed", () => {
+  const assets = [{ id: 7, name: "latest-mac.yml" }];
+  const feed = (version) => `version: ${version}\r\npath: T3-Code-${version}-arm64.zip\r\n`;
+  assert.deepEqual(recovery([], { assets, feed: feed("2026.1124.3") }), { action: "done", tag });
+  // A release carries the previous release's feed until its own build attaches.
+  assert.deepEqual(recovery([], { assets, feed: feed("2026.1124.2") }), dispatch);
 });
 
 test("the macOS alert counts failed versions once and stops at a version that succeeded", () => {
@@ -901,70 +666,31 @@ test("the macOS alert counts failed versions once and stops at a version that su
   assert.deepEqual(streak(runs.filter(({ id }) => id !== 504)), []);
 });
 
-test("recovery of the latest release ends once it serves its own macOS feed", () => {
-  const feed = (version) => `version: ${version}\r\npath: T3-Code-${version}-arm64.zip\r\n`;
-  const latest = (assets) => ({ ...marked, assets });
-  const recoverWith = (assets, asset) =>
-    recoverLatestMacos({
-      repository,
-      defaultBranch,
-      now: now + 600_001,
-      readAsset: (id) => {
-        assert.equal(id, 7);
-        return asset;
+test("the macOS alert quotes the error that a failed run reported", () => {
+  const reasonOf = (jobs, annotations = []) =>
+    macosFailureReason(
+      { id: 502, run_attempt: 2 },
+      {
+        repository,
+        api: answering({
+          "actions/runs/502/attempts/2/jobs?per_page=100": page("jobs", jobs),
+          "check-runs/9/annotations?per_page=100": annotations,
+        }),
       },
-      api: (endpoint) => {
-        const path = endpoint.replace(`repos/${repository}/`, "");
-        if (path === "releases/latest") return latest(assets);
-        if (path === macRunsPath) return page("workflow_runs", []);
-        if (path === releasePath) return marked;
-        if (path === "actions/runs/42") return run;
-        if (path === artifact(42, "js-bundle")) return page("artifacts", [bundle]);
-        assert.fail(`Unexpected API request ${path}`);
-      },
-    });
-  const macFeed = [{ id: 7, name: "latest-mac.yml" }];
-  assert.deepEqual(recoverWith(macFeed, feed("2026.1124.3")), { action: "done", tag });
-  // A release carries the previous release's feed until its own build attaches.
-  const replacement = { action: "dispatch", id: 42, tag };
-  assert.deepEqual(recoverWith(macFeed, feed("2026.1124.2")), replacement);
-  assert.deepEqual(recoverWith([]), replacement);
-});
-
-test("a recovery plan dispatches the macOS build from the release tag or reruns failed jobs", () => {
-  assert.deepEqual(macosRecoveryCommand({ action: "dispatch", id: 42, tag }, repository), [
-    "workflow",
-    "run",
-    "release-fork-macos.yml",
-    "--repo",
-    repository,
-    "--ref",
-    tag,
-    "-f",
-    "version=2026.1124.3",
-    "-f",
-    "bundle_run=42",
-  ]);
-  assert.deepEqual(macosRecoveryCommand({ action: "rerun", id: 502, tag }, repository), [
-    "run",
-    "rerun",
-    "502",
-    "--failed",
-    "--repo",
-    repository,
-  ]);
-  assert.deepEqual(macosRecoveryCommand({ action: "handoff", id: 502, tag }, repository, "main"), [
-    "workflow",
-    "run",
-    "release-fork-retry.yml",
-    "--repo",
-    repository,
-    "--ref",
-    "main",
-    "-f",
-    "macos_run=502",
-  ]);
-  assert.equal(macosRecoveryCommand({ action: "wait", tag }, repository), null);
-  assert.equal(macosRecoveryCommand({ action: "done", tag }, repository), null);
-  assert.throws(() => macosRecoveryCommand({ action: "other", tag }, repository), /Unexpected/);
+    );
+  const failed = { id: 9, conclusion: "failure" };
+  const message = "macos-26, macos-15: no hosted runner was acquired";
+  assert.equal(
+    reasonOf(
+      [{ id: 8, conclusion: "success" }, failed],
+      [
+        { annotation_level: "warning", message: "HTTP 502 Trying again." },
+        { annotation_level: "failure", message: "Process completed with exit code 1." },
+        { annotation_level: "failure", message },
+      ],
+    ),
+    message,
+  );
+  assert.equal(reasonOf([failed]), undefined);
+  assert.equal(reasonOf([{ id: 8, conclusion: "cancelled" }]), undefined);
 });

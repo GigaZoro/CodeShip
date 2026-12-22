@@ -127,7 +127,9 @@ const REFUSES: Readonly<Record<string, ReadonlyArray<Refusal>>> = {
       1,
       "Usage: fork-release.cjs public-config",
     ],
-    [["macos-runners", "auto", "auto", UNREAD], 1, "Usage: fork-release.cjs public-config"],
+    [["build-macos", "2026.1113.13", UNREAD], 1, "Usage: fork-release.cjs public-config"],
+    [["macos-stage", "2026.1113.13", UNREAD], 1, "Usage: fork-release.cjs public-config"],
+    [["cancel-macos-builds", UNREAD], 1, "Usage: fork-release.cjs public-config"],
   ],
   "../.github/scripts/landing-turn.cjs": [
     [["land", UNREAD], 2, landingUsage],

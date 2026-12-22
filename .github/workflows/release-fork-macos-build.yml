@@ -1,0 +1,130 @@
+name: Release (fork) macOS build
+run-name: Release (fork) macOS build v${{ inputs.version }} on ${{ inputs.runner }}
+
+# Builds, signs and launches the macOS arm64 app of a published release on one hosted
+# runner image. release-fork-macos.yml starts one run per image, keeps the first that gets
+# a Mac and attaches its app. Do not start it by hand: that workflow would cancel the run.
+# See "Releasing from a fork" in docs/operations/release.md.
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "The published release to build, for example 2026.1113.13."
+        required: true
+        type: string
+      runner:
+        description: "Hosted ARM64 image for Build and Verify."
+        required: true
+        type: string
+      sign_runner:
+        description: "Hosted Intel image for Sign, which runs while the ARM64 runner waits."
+        required: true
+        type: string
+
+permissions:
+  # Preflight copies the build's input from another run.
+  actions: read
+  contents: read
+
+jobs:
+  preflight:
+    name: Preflight
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    outputs:
+      start_stage: ${{ steps.stage.outputs.start_stage }}
+      clerk_publishable_key: ${{ steps.public_config.outputs.clerk_publishable_key }}
+      clerk_jwt_template: ${{ steps.public_config.outputs.clerk_jwt_template }}
+      clerk_cli_oauth_client_id: ${{ steps.public_config.outputs.clerk_cli_oauth_client_id }}
+      relay_url: ${{ steps.public_config.outputs.relay_url }}
+    steps:
+      # An ad hoc signed Mac app cannot apply an update, so attaching one would
+      # offer installed Macs an update that always fails.
+      - name: Require a macOS signing identity
+        env:
+          MACOS_SELF_SIGNED_CERTIFICATE: ${{ secrets.MACOS_SELF_SIGNED_CERTIFICATE }}
+          MACOS_SELF_SIGNED_CERTIFICATE_PASSWORD: ${{ secrets.MACOS_SELF_SIGNED_CERTIFICATE_PASSWORD }}
+          CSC_LINK: ${{ secrets.CSC_LINK }}
+          APPLE_API_KEY: ${{ secrets.APPLE_API_KEY }}
+        run: |
+          if [[ ( -z "$MACOS_SELF_SIGNED_CERTIFICATE" || -z "$MACOS_SELF_SIGNED_CERTIFICATE_PASSWORD" ) && ( -z "$CSC_LINK" || -z "$APPLE_API_KEY" ) ]]; then
+            echo "::error::Add the MACOS_SELF_SIGNED_CERTIFICATE and MACOS_SELF_SIGNED_CERTIFICATE_PASSWORD secrets (see docs/operations/release.md)."
+            exit 1
+          fi
+
+      - name: Checkout
+        uses: actions/checkout@v6
+        with:
+          sparse-checkout: |
+            /.env.example
+            /.github/scripts/fork-release.cjs
+          sparse-checkout-cone-mode: false
+
+      # The release decides what gets signed. An input naming the artifact would let any
+      # token that can start workflows choose it.
+      - id: stage
+        name: Select the build stage from the published release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+          VERSION: ${{ inputs.version }}
+        run: node .github/scripts/fork-release.cjs macos-stage "$VERSION" >> "$GITHUB_OUTPUT"
+
+      - id: public_config
+        name: Read public T3 Connect configuration
+        run: node .github/scripts/fork-release.cjs public-config >> "$GITHUB_OUTPUT"
+
+      # release-desktop.yml reads its input artifact from its own run.
+      - name: Download the input of the first stage
+        uses: actions/download-artifact@v8
+        with:
+          name: ${{ steps.stage.outputs.artifact }}
+          path: stage-input
+          run-id: ${{ steps.stage.outputs.source_run }}
+          github-token: ${{ github.token }}
+
+      - name: Upload the input of the first stage
+        uses: actions/upload-artifact@v7
+        with:
+          name: ${{ steps.stage.outputs.artifact }}
+          path: stage-input/
+          if-no-files-found: error
+          retention-days: 1
+          compression-level: 1
+
+  metadata_mac:
+    needs: preflight
+    uses: ./.github/workflows/release-codex-metadata.yml
+    with:
+      ref: ${{ github.sha }}
+      target: aarch64-apple-darwin
+      runner: ${{ inputs.runner }}
+
+  desktop_mac_arm64:
+    # fork-release.cjs and release-desktop.yml find the jobs of this build by this name.
+    name: Desktop macOS arm64
+    needs: [preflight, metadata_mac]
+    uses: ./.github/workflows/release-desktop.yml
+    secrets: inherit
+    with:
+      version: ${{ inputs.version }}
+      ref: ${{ github.sha }}
+      release_channel: stable
+      relay_client_tracing: false
+      clerk_publishable_key: ${{ needs.preflight.outputs.clerk_publishable_key }}
+      clerk_jwt_template: ${{ needs.preflight.outputs.clerk_jwt_template }}
+      clerk_cli_oauth_client_id: ${{ needs.preflight.outputs.clerk_cli_oauth_client_id }}
+      relay_url: ${{ needs.preflight.outputs.relay_url }}
+      codex_metadata_key: ${{ needs.metadata_mac.outputs.cache_key }}
+      label: macOS arm64
+      runner: ${{ inputs.runner }}
+      sign_runner: ${{ inputs.sign_runner }}
+      platform: mac
+      target: dmg
+      arch: arm64
+      rust_target: aarch64-apple-darwin
+      resource_key: darwin-arm64
+      launch_check: true
+      timeout_minutes: 60
+      start_stage: ${{ needs.preflight.outputs.start_stage }}

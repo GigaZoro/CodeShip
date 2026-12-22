@@ -16,13 +16,8 @@ The macOS arm64 app (DMG and the zip updates use) comes from `release-fork-macos
 hosted macOS runners for hours and Windows and Linux do not need one. Until it attaches the app and
 its `latest-mac.yml`, the release serves the previous release's `latest-mac.yml` with its file
 links pointing back at that release, so Macs stay on the build they have instead of failing their
-update check. Only one macOS build runs at a time; a newer release's waiting build replaces an
-older one's. On starting, the waiting build uses recent runner assignments to choose a
-standard hosted ARM64 image for `Build`/`Verify` and an Intel-first macOS image for `Sign`.
-If an ARM64 job got no runner, automatic selection prefers another image that recently served a
-job, then one with no recorded miss, then the one that missed longest ago. Each image's latest
-result counts, so a failed assignment for `Verify` overrides an earlier assignment for `Build`
-on the same image. This history carries across release tags.
+update check. Only one release's macOS app builds at a time; a newer release's waiting run replaces
+an older one's.
 
 The release is marked latest in the fork's own repository, with the updater manifests, so
 desktop apps built by that workflow offer each new release through the update button. The server,
@@ -45,43 +40,32 @@ without one, and GitHub outages make downloads such as Electron's time out for h
 Jobs that never got a runner can retry immediately, up to 24 attempts. Other failures get two
 immediate retries followed by the half-hourly schedule. The schedule also starts a missing release.
 
-A **Release (fork) macOS** run with an unsuccessful or skipped attachment runs recovery on Linux.
-It reruns failed jobs from another build of the same release when it can reuse its artifacts,
-or dispatches a replacement from the published tag. This works even when GitHub delivers no
-`workflow_run` event and delays the scheduled catch-up for hours. `Build` and `Verify` run on
-standard hosted ARM64 images (`macos-26`, `macos-15`, or `xcode-27`), while `Sign` runs no
-packaged code and uses standard hosted Intel macOS images first (`macos-26-intel` or
-`macos-15-intel`, falling back to the ARM64 pools if both Intel pools miss), keeping signing off
-the congested ARM64 pool. On a fresh build with an Intel signer, the ARM64 job keeps its runner
-for the launch check. A Linux job watches the current attempt for the successful stage upload
-and lets the isolated signer start. The ARM64 job waits for signing to succeed, downloads the
-signed DMG and launches it. Attachment requires a successful launch check. Resumed builds and
-ARM64 signing use a separate verification job.
+GitHub keeps no queue for its hosted macOS runners: it looks for one a few times, then cancels the
+job after about 15 minutes. Each runner image is a pool of its own, and one can be empty while another
+has a free Mac. **Release (fork) macOS** therefore starts one **Release (fork) macOS build** run per
+ARM64 image (`macos-26`, `macos-15` and `xcode-27`), keeps the first that gets a Mac and cancels the
+others. An image without a free Mac is asked again at once, for up to three hours and only while the
+release is the latest. The builds are separate runs because GitHub fails a whole run when one of its
+jobs gets no runner. When every pool stays empty, the release run fails and names the images: more
+attempts cannot make GitHub provide a Mac.
 
-When GitHub gives a job no runner, recovery records the failed label. If no Mac work started
-and the run still holds the verified publisher's JS bundle, the retry workflow restarts the
-Linux runner selection job and its dependents after the failed run ends. This keeps the original
-preflight and bundle. Selection considers the run's previous attempts before older releases.
-An explicit build image applies to the first attempt. Recovery can switch images after a miss.
+A build run takes its input from the published release, never from whoever starts it, and checks that
+it runs on that release's tag. `Sign` runs no packaged code and uses a hosted Intel image, so the
+ARM64 job keeps its runner for the launch check: a Linux job watches for the staged app, the isolated
+signer signs it, and the ARM64 job downloads the signed DMG and launches it. Signing secrets stay
+isolated from build scripts and packaged code. The app is attached only after a successful launch.
 
-A replacement run checks earlier runs of the same release
-tag and commit and resumes from the furthest verified completed stage (`Sign` from
-`desktop-stage-mac-arm64`, or `Verify` from `desktop-mac-arm64`). A failed launch rules out
-reusing that signed app. Signing secrets stay isolated from build scripts and packaged code. For
-older tags without stage resume, recovery hands off to the retry workflow to retry a blocked `Sign`
-or `Verify` job once before switching images. Scheduled catch-up covers missed handoffs. The
-recovery job stays red for that attempt even when it queues a replacement. Recovery continues up to
-24 total attempts across all reruns and replacements.
-Other failures get two immediate retries, then wait for scheduled catch-up. Before reusing a run,
-recovery checks that its JS bundle came from the publishing run. If only attachment failed and the signed app artifact
-is available, it retries attachment even after the JS bundle expires. When it cannot verify an
-older run’s source, recovery starts a fresh build with the publisher’s bundle if available.
-The scheduled catch-up reports a failed check with run links after three consecutive distinct
-macOS release versions fail and names the image when GitHub did not assign a runner.
-Retries of the same version count once, and a successful build
-ends the streak.
+Every new build starts from the furthest stage an earlier build of the same tag finished: `Sign` from
+`desktop-stage-mac-arm64`, `Verify` from `desktop-mac-arm64`, and otherwise the publisher's JS bundle.
+An app that failed its launch check is signed again, and one that failed to sign is built again. An app
+that launched but was not attached needs no Mac.
+
+A failed **Release (fork) macOS** run starts its own replacement, up to three runs and attempts for a
+release. The half-hourly schedule of `release-fork-retry.yml` continues up to 24. Its macOS job fails
+after three consecutive macOS releases failed, with a link to each run and the error it reported.
+Retries of the same version count once, and a successful release ends the streak.
 To repair a release by hand, run **Release (fork) macOS** from the published tag and enter its
-version. Select an explicit `runner` or `sign_runner` to override automatic image selection.
+version. For a release that is no longer the latest it asks every image once.
 
 Main also prepares the macOS Codex metadata package in a separate workflow. A release tag can reuse the verified archive from main when its native build recipe matches. The archive's cache key names the target and recipe, not the runner image, so a build that falls back to the other hosted image reuses it instead of waiting for a second macOS runner. A cold cache can build the tag’s own recipe. Windows and Linux publication run independently of the Mac runner.
 
@@ -101,7 +85,7 @@ Main also prepares the macOS Codex metadata package in a separate workflow. A re
   updates install without it.
 - **macOS signing.** An ad hoc signed app cannot apply an update, because Squirrel.Mac only accepts
   a new version whose signature satisfies the running app's designated requirement, and an ad hoc
-  requirement is that one build's hash. **Release (fork) macOS** stops in preflight without a
+  requirement is that one build's hash. Every macOS build stops in its preflight without a
   signing identity, so Macs stay on the build they have.
   Without a Developer ID, use a self-signed one: every build signed with one certificate shares a
   requirement. Create it once, keep the folder, and add the base64 text and the password as the
