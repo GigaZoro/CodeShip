@@ -28,7 +28,11 @@ import {
   sendApprovalFeedback,
   pushHooksApprovalRows,
   makeThreadRequestsResolvedAnnouncer,
+  answeredApprovalIds,
+  lockAnsweredApproval,
   onThreadRequestsResolved,
+  pruneSentApprovalAnswers,
+  sentApprovalAnswers,
   pruneResolvedUserInputDrafts,
   resolvedQuestionDraftKeys,
   seedUserInputDraftAnswers,
@@ -270,6 +274,40 @@ describe("announcing resolved thread requests", () => {
       { environmentId, threadId, pendingRequestIds: [second], unansweredRequestIds: [first] },
       { environmentId, threadId, pendingRequestIds: [], unansweredRequestIds: [first] },
     ]);
+  });
+});
+
+describe("answered approvals", () => {
+  const thread = { environmentId: EnvironmentId.make("env"), threadId: ThreadId.make("thread") };
+  const other = { ...thread, threadId: ThreadId.make("other") };
+  const approval = { requestId, createdAt: "2026-10-19T00:00:00Z" };
+  const askedAgain = { ...approval, createdAt: "2026-10-19T00:05:00Z" };
+
+  it("locks one asking of an approval until its answer fails or the thread drops it", () => {
+    const registry = AtomRegistry.make();
+    const locked = (approvals: ReadonlyArray<typeof approval>) =>
+      answeredApprovalIds(registry.get(sentApprovalAnswers(thread)), approvals);
+    const unlock = lockAnsweredApproval(registry, thread, approval);
+    expect(locked([approval])).toEqual([requestId]);
+    expect(locked([askedAgain])).toEqual([]);
+    unlock();
+    expect(locked([approval])).toEqual([]);
+
+    lockAnsweredApproval(registry, thread, approval);
+    const resolved = { ...thread, unansweredRequestIds: [] };
+    pruneSentApprovalAnswers(registry, { ...resolved, pendingRequestIds: [requestId] });
+    expect(locked([approval])).toEqual([requestId]);
+    pruneSentApprovalAnswers(registry, { ...resolved, pendingRequestIds: [] });
+    expect(locked([approval])).toEqual([]);
+  });
+
+  it("gives an unanswered chat the same empty lists while another chat waits", () => {
+    const registry = AtomRegistry.make();
+    const sent = registry.get(sentApprovalAnswers(other));
+    const ids = answeredApprovalIds(sent, [approval]);
+    lockAnsweredApproval(registry, thread, approval);
+    expect(registry.get(sentApprovalAnswers(other))).toBe(sent);
+    expect(answeredApprovalIds(sent, [askedAgain])).toBe(ids);
   });
 });
 

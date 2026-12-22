@@ -13,7 +13,7 @@ import type {
   ProviderRequestKind,
   RuntimeRequestId,
 } from "@t3tools/contracts";
-import { Atom } from "effect/reactivity";
+import { Atom, type AtomRegistry } from "effect/reactivity";
 import { parseThreadKey, threadKey } from "./entities.ts";
 import { getProjectionArrayReplacementIndex } from "./orchestrationV2Projection.ts";
 import type { EnvironmentThreadShell } from "./models.ts";
@@ -66,60 +66,76 @@ export interface ThreadPendingApproval {
   readonly supportsFeedback?: boolean;
 }
 
-/** An answer this client sent, whose request may still be shown until the thread drops it. */
-export interface SentApprovalAnswer {
-  readonly thread: string;
-  readonly requestId: RuntimeRequestId;
-  /** When the request was asked, since a provider can ask again under the same id. */
-  readonly createdAt: string;
-}
+/** An approval as one asking of it, since a provider can ask again under the same id. */
+export type AskedApproval = Pick<ThreadPendingApproval, "requestId" | "createdAt">;
 
-type AskedApproval = Pick<ThreadPendingApproval, "requestId" | "createdAt">;
+const isSameAsking = (left: AskedApproval, right: AskedApproval) =>
+  left.requestId === right.requestId && left.createdAt === right.createdAt;
 
-export const sentApprovalAnswer = (
-  thread: ScopedThreadRef,
-  approval: AskedApproval,
-): SentApprovalAnswer => ({
-  thread: threadKey(thread),
-  requestId: approval.requestId,
-  createdAt: approval.createdAt,
-});
-
-export const isSameApprovalAnswer = (left: SentApprovalAnswer, right: SentApprovalAnswer) =>
-  left.thread === right.thread &&
-  left.requestId === right.requestId &&
-  left.createdAt === right.createdAt;
-
+const NO_ANSWERS: ReadonlyArray<AskedApproval> = [];
 const NO_REQUEST_IDS: ReadonlyArray<RuntimeRequestId> = [];
 
-/** The requests of `thread` that already have an answer on its way. */
-export function answeredApprovalIds(
-  answers: ReadonlyArray<SentApprovalAnswer>,
+/** By thread key. Outside the views, which can close and reopen before the thread drops a request. */
+const sentApprovalAnswersAtom = Atom.make<Readonly<Record<string, ReadonlyArray<AskedApproval>>>>(
+  {},
+).pipe(Atom.keepAlive, Atom.withLabel("sent-approval-answers"));
+
+const noSentAnswersAtom = Atom.make(NO_ANSWERS);
+const threadSentAnswersAtom = Atom.family((key: string) =>
+  Atom.make((get) => get(sentApprovalAnswersAtom)[key] ?? NO_ANSWERS),
+);
+
+/** The approvals of `thread` this client answered and the thread may still show. */
+export const sentApprovalAnswers = (
+  thread: ScopedThreadRef | null,
+): Atom.Atom<ReadonlyArray<AskedApproval>> =>
+  thread === null ? noSentAnswersAtom : threadSentAnswersAtom(threadKey(thread));
+
+function updateSentAnswers(
+  registry: AtomRegistry.AtomRegistry,
   thread: ScopedThreadRef,
-  approvals: ReadonlyArray<AskedApproval>,
-): ReadonlyArray<RuntimeRequestId> {
-  if (answers.length === 0) return NO_REQUEST_IDS;
-  return approvals.flatMap((approval) => {
-    const answer = sentApprovalAnswer(thread, approval);
-    return answers.some((sent) => isSameApprovalAnswer(sent, answer)) ? [approval.requestId] : [];
-  });
+  update: (sent: ReadonlyArray<AskedApproval>) => ReadonlyArray<AskedApproval>,
+): void {
+  const key = threadKey(thread);
+  const { [key]: sent = NO_ANSWERS, ...others } = registry.get(sentApprovalAnswersAtom);
+  const next = update(sent);
+  if (next.length === 0 && sent.length === 0) return;
+  registry.set(sentApprovalAnswersAtom, next.length === 0 ? others : { ...others, [key]: next });
 }
 
-/**
- * `answers` without those `thread` has dropped the request of. Pass only loaded `approvals`:
- * another thread's answers stay, because this one cannot tell whether they are still pending.
- */
-export function withoutSettledApprovalAnswers(
-  answers: ReadonlyArray<SentApprovalAnswer>,
+/** Locks an answered approval until its thread drops it; call the result when the answer fails. */
+export function lockAnsweredApproval(
+  registry: AtomRegistry.AtomRegistry,
   thread: ScopedThreadRef,
-  approvals: ReadonlyArray<AskedApproval>,
-): ReadonlyArray<SentApprovalAnswer> {
-  const key = threadKey(thread);
-  const asked = approvals.map((approval) => sentApprovalAnswer(thread, approval));
-  const kept = answers.filter(
-    (sent) => sent.thread !== key || asked.some((answer) => isSameApprovalAnswer(sent, answer)),
+  { requestId, createdAt }: AskedApproval,
+): () => void {
+  const answer: AskedApproval = { requestId, createdAt };
+  const without = (sent: ReadonlyArray<AskedApproval>) =>
+    sent.filter((other) => !isSameAsking(other, answer));
+  updateSentAnswers(registry, thread, (sent) => [...without(sent), answer]);
+  return () => updateSentAnswers(registry, thread, without);
+}
+
+/** Forgets answers whose request the thread no longer has pending. */
+export function pruneSentApprovalAnswers(
+  registry: AtomRegistry.AtomRegistry,
+  { environmentId, threadId, pendingRequestIds }: ThreadRequestsResolved,
+): void {
+  updateSentAnswers(registry, { environmentId, threadId }, (sent) =>
+    sent.filter((answer) => pendingRequestIds.includes(answer.requestId)),
   );
-  return kept.length === answers.length ? answers : kept;
+}
+
+/** The ids of `approvals` that already have an answer on its way. */
+export function answeredApprovalIds(
+  sent: ReadonlyArray<AskedApproval>,
+  approvals: ReadonlyArray<AskedApproval>,
+): ReadonlyArray<RuntimeRequestId> {
+  const answered = approvals.filter((approval) =>
+    sent.some((answer) => isSameAsking(answer, approval)),
+  );
+  // A shared empty list keeps the composer from re-rendering on every streamed event.
+  return answered.length === 0 ? NO_REQUEST_IDS : answered.map((approval) => approval.requestId);
 }
 
 export interface ApprovalTextPart {

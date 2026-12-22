@@ -10,7 +10,8 @@ import {
 import * as Cause from "effect/Cause";
 import * as DateTime from "effect/DateTime";
 import { AsyncResult } from "effect/reactivity";
-import { useLayoutEffect, useRef } from "react";
+import { makeThreadRequestsResolvedAnnouncer } from "@t3tools/client-runtime/state/thread-requests";
+import { useLayoutEffect, useRef, type ReactNode } from "react";
 import { expect, it, vi } from "vite-plus/test";
 
 const respond = vi.hoisted(() => vi.fn());
@@ -24,10 +25,18 @@ vi.mock("../../state/use-orchestration-command", () => ({
 }));
 
 import { act, render } from "../../../test/render";
+import { AppAtomRegistryProvider } from "../../rpc/atomRegistry";
 import { makeThreadProjectionFixture } from "../../test-fixtures";
 import { usePendingThreadRequests } from "./usePendingThreadRequests";
 
+const environmentId = EnvironmentId.make("env");
 const requestId = RuntimeRequestId.make("approval");
+
+/** Sent answers outlive a view, so a test that leaves one settles the thread when it ends. */
+const settledAfterwards = (): Disposable => ({
+  [Symbol.dispose]: () =>
+    makeThreadRequestsResolvedAnnouncer(environmentId, makeThreadProjectionFixture().thread.id)([]),
+});
 
 function approvalProjection(): OrchestrationV2ThreadProjection {
   const projection = makeThreadProjectionFixture();
@@ -74,7 +83,6 @@ function approvalProjection(): OrchestrationV2ThreadProjection {
 let requests: ReturnType<typeof usePendingThreadRequests>;
 
 function Probe({ projection }: { projection: OrchestrationV2ThreadProjection }) {
-  const environmentId = EnvironmentId.make("env");
   const promptRef = useRef("");
   const composerRef = useRef(null);
   const state = usePendingThreadRequests({
@@ -94,11 +102,14 @@ function Probe({ projection }: { projection: OrchestrationV2ThreadProjection }) 
   return null;
 }
 
+const inApp = (ui: ReactNode) => <AppAtomRegistryProvider>{ui}</AppAtomRegistryProvider>;
+
 it("keeps an answered approval locked while its card is still shown, and unlocks it after a failure", async () => {
+  using _settled = settledAfterwards();
   respond
     .mockResolvedValueOnce(AsyncResult.failure(Cause.fail(new Error("Offline"))))
     .mockResolvedValue(AsyncResult.success(undefined));
-  await using _screen = await render(<Probe projection={approvalProjection()} />);
+  await using _screen = await render(inApp(<Probe projection={approvalProjection()} />));
 
   await act(() => requests.onRespondToApproval(requestId, "accept"));
   expect(requests.respondingRequestIds).toEqual([]);
@@ -110,40 +121,40 @@ it("keeps an answered approval locked while its card is still shown, and unlocks
 it("unlocks a request that is asked again under the same id", async () => {
   respond.mockReset().mockResolvedValue(AsyncResult.success(undefined));
   const asked = approvalProjection();
-  await using screen = await render(<Probe projection={asked} />);
+  const announce = makeThreadRequestsResolvedAnnouncer(environmentId, asked.thread.id);
+  announce(asked.runtimeRequests);
+  await using _screen = await render(inApp(<Probe projection={asked} />));
   await act(() => requests.onRespondToApproval(requestId, "accept"));
   expect(requests.respondingRequestIds).toEqual([requestId]);
 
-  await screen.rerender(<Probe projection={{ ...asked, runtimeRequests: [], turnItems: [] }} />);
-  await screen.rerender(<Probe projection={asked} />);
+  await act(() => announce([]));
 
   expect(requests.pendingApprovals).toHaveLength(1);
   expect(requests.respondingRequestIds).toEqual([]);
 });
 
-it("keeps an answered approval locked after a look at another chat", async () => {
+it("keeps an answered approval locked when its chat is closed and opened again", async () => {
+  using _settled = settledAfterwards();
   respond.mockReset().mockResolvedValue(AsyncResult.success(undefined));
   const asked = approvalProjection();
-  const other = makeThreadProjectionFixture();
-  // Another chat can hold a request with the same id, which this answer was not for.
-  const otherAsked = {
-    ...asked,
-    thread: { ...other.thread, id: ThreadId.make("other-thread") },
-  };
-  await using screen = await render(<Probe projection={asked} />);
-  await act(() => requests.onRespondToApproval(requestId, "accept"));
+  {
+    await using screen = await render(inApp(<Probe projection={asked} />));
+    await act(() => requests.onRespondToApproval(requestId, "accept"));
 
-  await screen.rerender(<Probe projection={otherAsked} />);
-  expect(requests.respondingRequestIds).toEqual([]);
-  await screen.rerender(<Probe projection={asked} />);
+    // Another chat can hold a request with the same id, which this answer was not for.
+    const other = { ...asked, thread: { ...asked.thread, id: ThreadId.make("other-thread") } };
+    await screen.rerender(inApp(<Probe projection={other} />));
+    expect(requests.respondingRequestIds).toEqual([]);
+  }
+
+  await using screen = await render(inApp(<Probe projection={asked} />));
   expect(requests.respondingRequestIds).toEqual([requestId]);
 
-  // Asked again under the same id while the other chat was open, it can be answered again.
-  await screen.rerender(<Probe projection={otherAsked} />);
+  // Asked again under the same id, it can be answered again.
   const askedAgain = asked.runtimeRequests.map((request) => ({
     ...request,
     createdAt: DateTime.add(request.createdAt, { minutes: 1 }),
   }));
-  await screen.rerender(<Probe projection={{ ...asked, runtimeRequests: askedAgain }} />);
+  await screen.rerender(inApp(<Probe projection={{ ...asked, runtimeRequests: askedAgain }} />));
   expect(requests.respondingRequestIds).toEqual([]);
 });

@@ -57,8 +57,6 @@ const state = vi.hoisted(() => ({
     string,
     { text: string; attachments: DraftComposerImageAttachment[] }
   >,
-  /** When set, useState keeps its values here between calls of the hook under test. */
-  heldState: null as { values: unknown[]; next: number } | null,
   approve: vi.fn(),
   answer: vi.fn(),
   feedback: vi.fn(),
@@ -89,20 +87,10 @@ vi.mock("react", () => ({
   useLayoutEffect: () => {},
   useRef: <A>(current: A) => ({ current }),
   useMemo: <A>(factory: () => A) => factory(),
-  useState: <A>(initial: A | (() => A)) => {
-    const first = () => (typeof initial === "function" ? (initial as () => A)() : initial);
-    const held = state.heldState;
-    if (held === null) return [first(), vi.fn()];
-    const slot = held.next++;
-    if (!(slot in held.values)) held.values[slot] = first();
-    return [
-      held.values[slot],
-      (next: A | ((current: A) => A)) => {
-        held.values[slot] =
-          typeof next === "function" ? (next as (current: A) => A)(held.values[slot] as A) : next;
-      },
-    ];
-  },
+  useState: <A>(initial: A | (() => A)) => [
+    typeof initial === "function" ? (initial as () => A)() : initial,
+    vi.fn(),
+  ],
 }));
 vi.mock("expo-crypto", () => ({ randomUUID: () => "uuid" }));
 
@@ -268,7 +256,6 @@ beforeEach(() => {
     runtimeMode: undefined,
   };
   state.freshPending = false;
-  state.heldState = null;
   state.questionDrafts = {};
   state.compactModel = null;
   state.compactDueAt = "";
@@ -625,42 +612,41 @@ describe("mobile task permissions", () => {
 
   describe("approval lock", () => {
     const requestId = RuntimeRequestId.make("approval");
-    const renderRequests = () => {
-      state.heldState = { values: state.heldState?.values ?? [], next: 0 };
-      return useSelectedThreadRequests();
-    };
+    const announce = (pending: ReadonlyArray<RuntimeRequestId>) =>
+      makeThreadRequestsResolvedAnnouncer(
+        EnvironmentId.make("secondary"),
+        ThreadId.make("thread"),
+      )(pending.map((id) => ({ id, status: "pending" as const })));
 
-    it("stays locked after an accepted answer until the thread drops the request", async () => {
+    beforeEach(() => {
       state.grantedEnvironments.add("secondary");
-      await renderRequests().onRespondToApproval(requestId, "accept");
-      expect(renderRequests().respondingApprovalId).toBe(requestId);
-
-      const { approvals } = state.pendingRequests;
-      state.pendingRequests = { approvals: [], userInputs: [] };
-      renderRequests();
-      // Asked again under the same id, it can be answered again.
-      state.pendingRequests = { approvals, userInputs: [] };
-      expect(renderRequests().respondingApprovalId).toBeNull();
+      announce([]);
     });
 
-    it("stays locked after a look at another chat", async () => {
-      state.grantedEnvironments.add("secondary");
-      await renderRequests().onRespondToApproval(requestId, "accept");
+    it("stays locked after an accepted answer until the thread drops the request", async () => {
+      await useSelectedThreadRequests().onRespondToApproval(requestId, "accept");
+      announce([requestId]);
+      // Each call is a screen opened anew, as after going back to the list.
+      expect(useSelectedThreadRequests().respondingApprovalId).toBe(requestId);
 
-      const { thread, pendingRequests } = state;
+      announce([]);
+      expect(useSelectedThreadRequests().respondingApprovalId).toBeNull();
+    });
+
+    it("locks only the chat that was answered", async () => {
+      await useSelectedThreadRequests().onRespondToApproval(requestId, "accept");
+      const { thread } = state;
       state.thread = { ...thread, id: "other-thread" };
-      state.pendingRequests = { approvals: [], userInputs: [] };
-      expect(renderRequests().respondingApprovalId).toBeNull();
+      const other = useSelectedThreadRequests().respondingApprovalId;
       state.thread = thread;
-      state.pendingRequests = pendingRequests;
-      expect(renderRequests().respondingApprovalId).toBe(requestId);
+      expect(other).toBeNull();
+      expect(useSelectedThreadRequests().respondingApprovalId).toBe(requestId);
     });
 
     it("unlocks after a refused answer", async () => {
-      state.grantedEnvironments.add("secondary");
       state.approve.mockResolvedValue(AsyncResult.failure(Cause.fail(new Error("Refused."))));
-      await renderRequests().onRespondToApproval(requestId, "accept");
-      expect(renderRequests().respondingApprovalId).toBeNull();
+      await useSelectedThreadRequests().onRespondToApproval(requestId, "accept");
+      expect(useSelectedThreadRequests().respondingApprovalId).toBeNull();
     });
   });
 

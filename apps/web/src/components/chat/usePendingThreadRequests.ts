@@ -14,10 +14,8 @@ import {
 import {
   answeredApprovalIds,
   derivePendingThreadRequests,
-  isSameApprovalAnswer,
-  sentApprovalAnswer,
-  type SentApprovalAnswer,
-  withoutSettledApprovalAnswers,
+  lockAnsweredApproval,
+  sentApprovalAnswers,
   seedUserInputDraftAnswers,
   userInputDraftKey,
 } from "@t3tools/client-runtime/state/thread-requests";
@@ -25,6 +23,7 @@ import {
   isAtomCommandInterrupted,
   squashAtomCommandFailure,
 } from "@t3tools/client-runtime/state/runtime";
+import { useAtomValue } from "@effect/atom-react";
 import { useRef, useState, type RefObject, type SetStateAction } from "react";
 import { useShallow } from "zustand/react/shallow";
 import {
@@ -64,6 +63,7 @@ import {
   derivePendingUserInputs,
   type PendingUserInput,
 } from "../../session-logic";
+import { appAtomRegistry } from "../../rpc/atomRegistry";
 import { readEnvironmentScope } from "../../state/session";
 import { threadEnvironment } from "../../state/threads";
 import { useAtomCommand } from "../../state/use-atom-command";
@@ -74,7 +74,6 @@ import type { ChatComposerHandle } from "./ChatComposer";
 
 const EMPTY_PENDING_USER_INPUT_ANSWERS: Record<string, PendingUserInputDraftAnswer> = {};
 const NO_PENDING_REQUESTS = { approvals: [], userInputs: [] } as const;
-const NO_REQUEST_IDS: ReadonlyArray<RuntimeRequestId> = [];
 const NO_PENDING_APPROVALS: ReturnType<typeof derivePendingApprovals> = [];
 const NO_PENDING_USER_INPUTS: ReturnType<typeof derivePendingUserInputs> = [];
 
@@ -319,18 +318,18 @@ export function usePendingThreadRequests(input: {
     typeof composerDraftTarget === "string"
       ? composerDraftTarget
       : `${composerDraftTarget.environmentId}:${composerDraftTarget.threadId}`;
-  // This hook outlives a thread switch, so an answer keeps the thread it was sent to.
-  const [sentAnswers, setSentAnswers] = useState<ReadonlyArray<SentApprovalAnswer>>([]);
+  const sentAnswers = useAtomValue(
+    sentApprovalAnswers(activeThreadId && { environmentId, threadId: activeThreadId }),
+  );
   const [respondingUserInputRequestIds, setRespondingUserInputRequestIds] = useState<
     RuntimeRequestId[]
   >([]);
   const setPendingUserInputAnswersByRequestId = usePendingUserInputAnswers.setState;
   const setPendingUserInputQuestionIndexByRequestId = usePendingUserInputQuestionIndex.setState;
-  const activeThreadLoaded =
-    serverProjection !== null && serverProjection.thread.id === activeThreadId;
-  const pendingRequests = activeThreadLoaded
-    ? derivePendingThreadRequests(serverProjection)
-    : NO_PENDING_REQUESTS;
+  const pendingRequests =
+    serverProjection !== null && serverProjection.thread.id === activeThreadId
+      ? derivePendingThreadRequests(serverProjection)
+      : NO_PENDING_REQUESTS;
   // The projection changes on every streamed event, so shared empties keep the
   // composer and approval panel from re-rendering while nothing is pending.
   const pendingApprovals =
@@ -341,16 +340,7 @@ export function usePendingThreadRequests(input: {
     pendingRequests.userInputs.length === 0
       ? NO_PENDING_USER_INPUTS
       : derivePendingUserInputs(pendingRequests.userInputs);
-  // An answered request unlocks once it is gone, so one asked again under its id can be answered.
-  const activeThreadRef = activeThreadId && { environmentId, threadId: activeThreadId };
-  const unsettledAnswers =
-    activeThreadRef && activeThreadLoaded
-      ? withoutSettledApprovalAnswers(sentAnswers, activeThreadRef, pendingApprovals)
-      : sentAnswers;
-  if (unsettledAnswers !== sentAnswers) setSentAnswers(unsettledAnswers);
-  const respondingRequestIds = activeThreadRef
-    ? answeredApprovalIds(unsettledAnswers, activeThreadRef, pendingApprovals)
-    : NO_REQUEST_IDS;
+  const respondingRequestIds = answeredApprovalIds(sentAnswers, pendingApprovals);
   const activePendingUserInput = pendingUserInputs[0] ?? null;
   const activePendingRequestKey = userInputDraftKey(
     environmentId,
@@ -378,10 +368,11 @@ export function usePendingThreadRequests(input: {
       return;
     const approval = pendingApprovals.find((approval) => approval.requestId === requestId);
     if (approval?.responseCapability !== "live") return;
-    const answer = sentApprovalAnswer({ environmentId, threadId: activeThreadId }, approval);
-    const withoutAnswer = (existing: ReadonlyArray<SentApprovalAnswer>) =>
-      existing.filter((sent) => !isSameApprovalAnswer(sent, answer));
-    setSentAnswers((existing) => [...withoutAnswer(existing), answer]);
+    const unlock = lockAnsweredApproval(
+      appAtomRegistry,
+      { environmentId, threadId: activeThreadId },
+      approval,
+    );
     const result = await respondToThreadApproval({
       environmentId,
       input: {
@@ -400,7 +391,7 @@ export function usePendingThreadRequests(input: {
         thrownErrorMessage(error, t) ?? t(msg("Failed to submit approval decision.")),
       );
     }
-    setSentAnswers(withoutAnswer);
+    unlock();
     return result;
   };
   const onRespondToApprovalStable = useStableCallback(onRespondToApproval);
