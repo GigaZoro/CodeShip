@@ -448,6 +448,8 @@ export type ProjectionSettlementCandidate = Pick<
     readonly parentResultAt: DateTime.Utc | null;
     /** The parent is deleted, archived or settled, so a subagent settles with it. */
     readonly parentDone: boolean;
+    /** No chat up a subagent's delegation chain can still take its work. True for any other chat. */
+    readonly delegatorsDone: boolean;
     /** Names that result by task and content, since a result can change under the same completedAt. */
     readonly parentResultKey: string | null;
     /** Latest user or MCP agent message; automatic server and provider wakes are excluded. */
@@ -1167,7 +1169,6 @@ export interface ProjectionStoreV2Shape {
     ReadonlyArray<{
       readonly threadId: ThreadId;
       readonly projectId: ProjectId;
-      readonly parentWorktreePath?: string | null;
       readonly revision: string;
       readonly wakeReason: RepoCapacityWakeReason | null;
     }>,
@@ -2121,6 +2122,7 @@ type SettlementThreadRow = Pick<
   readonly parent_worktree_path: string | null;
   readonly parent_result_at: string | null;
   readonly parent_done: number;
+  readonly delegators_done: number;
   readonly parent_result_task_id: string | null;
   readonly parent_result_text: string | null;
 };
@@ -11755,8 +11757,45 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
           Effect.gen(function* () {
             const parentDone = sql`(
               parent.thread_id IS NULL OR parent.deleted_at IS NOT NULL
-              OR json_extract(parent.payload_json, '$.archivedAt') IS NOT NULL
-              OR json_extract(parent.payload_json, '$.settledOverride') IS 'settled'
+              OR ${threadPayloadField("parent", "$.archivedAt")} IS NOT NULL
+              OR ${threadPayloadField("parent", "$.settledOverride")} IS 'settled'
+            )`;
+            // A parent settles once its own delegator holds its result, so one link proves nothing
+            // about the chats above it. A chain that cannot be read to its top counts as unfinished.
+            const delegatorsDone = sql`(
+              json_extract(t.payload_json, '$.lineage.relationshipToParent') IS NOT 'subagent'
+              OR NOT EXISTS (
+                WITH RECURSIVE link(child_id, parent_id, depth) AS (
+                  SELECT t.thread_id, json_extract(t.payload_json, '$.lineage.parentThreadId'), 1
+                  UNION ALL
+                  SELECT up.thread_id, ${threadPayloadField("up", "$.lineage.parentThreadId")}, link.depth + 1
+                  FROM link
+                  JOIN orchestration_v2_projection_threads up ON up.thread_id = link.parent_id
+                  WHERE link.depth <= ${LANDING_UNIT_MAX_DEPTH}
+                    AND ${threadPayloadField("up", "$.lineage.relationshipToParent")} IS 'subagent'
+                )
+                SELECT 1 FROM link
+                LEFT JOIN orchestration_v2_projection_threads delegator
+                  ON delegator.thread_id = link.parent_id
+                WHERE link.depth > ${LANDING_UNIT_MAX_DEPTH}
+                  OR json_valid(delegator.payload_json) IS NOT 1
+                  -- Another machine's delegator cannot be seen from here.
+                  OR ${threadPayloadField("delegator", "$.delegatedFrom")} IS NOT NULL
+                  OR NOT (
+                    delegator.deleted_at IS NOT NULL
+                    OR ${threadPayloadField("delegator", "$.archivedAt")} IS NOT NULL
+                    OR (
+                      ${threadPayloadField("delegator", "$.settledOverride")} IS 'settled'
+                      -- A result on its way reopens a settled chat, but not an archived or deleted one.
+                      AND NOT EXISTS (
+                        SELECT 1 FROM orchestration_v2_projection_subagents returning_task
+                        WHERE returning_task.child_thread_id = link.child_id
+                          AND returning_task.thread_id = link.parent_id
+                          AND returning_task.completion_delivery_state IN ('pending', 'claimed')
+                      )
+                    )
+                  )
+              )
             )`;
             const parentHoldsResult = sql`(
               task.status = 'completed'
@@ -11839,9 +11878,10 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
                   AND wake.status IN ('completed', 'failed', 'cancelled', 'interrupted')
                   AND wake.completion_delivery_state IN ('pending', 'claimed')
               ) AS pending_task_result_at,
-              json_extract(parent.payload_json, '$.worktreePath') AS parent_worktree_path,
+              ${threadPayloadField("parent", "$.worktreePath")} AS parent_worktree_path,
               CASE WHEN ${parentHoldsResult} THEN task.completed_at END AS parent_result_at,
               ${parentDone} AS parent_done,
+              ${delegatorsDone} AS delegators_done,
               CASE
                 WHEN task.status = 'completed'
                   AND json_extract(t.payload_json, '$.lineage.relationshipToParent') = 'subagent'
@@ -12006,6 +12046,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
                       : DateTime.makeUnsafe(row.pending_task_result_at),
                   parentWorktreePath: row.parent_worktree_path,
                   parentDone: row.parent_done === 1,
+                  delegatorsDone: row.delegators_done === 1,
                   parentResultAt:
                     row.parent_result_at === null
                       ? null
@@ -12908,12 +12949,10 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
         const rows = yield* sql<{
           readonly thread_id: string;
           readonly project_id: string;
-          readonly parent_worktree_path: string | null;
           readonly revision: string;
           readonly wake_reason: RepoCapacityWakeReason | null;
         }>`
         SELECT t.thread_id, t.project_id,
-          json_extract(parent.payload_json, '$.worktreePath') AS parent_worktree_path,
           COALESCE((
             SELECT r.run_id || ':' || r.status || ':' || COALESCE(r.completed_at, '')
             FROM orchestration_v2_projection_runs r
@@ -13028,8 +13067,6 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
             ) THEN 'watched pull request'
           END AS wake_reason
         FROM orchestration_v2_projection_threads t
-        LEFT JOIN orchestration_v2_projection_threads parent
-          ON parent.thread_id = json_extract(t.payload_json, '$.lineage.parentThreadId')
         WHERE t.deleted_at IS NULL
           AND t.archived_at IS NULL
           AND json_extract(t.payload_json, '$.worktreePath') IS NOT NULL
@@ -13039,7 +13076,6 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
         return rows.map((row) => ({
           threadId: ThreadId.make(row.thread_id),
           projectId: ProjectId.make(row.project_id),
-          parentWorktreePath: row.parent_worktree_path,
           revision: row.revision,
           wakeReason: row.wake_reason,
         }));

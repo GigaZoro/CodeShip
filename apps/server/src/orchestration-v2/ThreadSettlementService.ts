@@ -283,6 +283,7 @@ type SettlementRuleThread = Omit<
   | "parentWorktreePath"
   | "parentResultAt"
   | "parentDone"
+  | "delegatorsDone"
   | "parentResultKey"
   | "latestUserAuthoredMessageAt"
   | AgentStartedOnlyFields
@@ -1026,11 +1027,6 @@ export const make = Effect.gen(function* () {
     nowMs: number,
   ) =>
     thread.worktreePath !== null &&
-    // Another machine's delegator cannot be seen from here.
-    thread.delegatedFrom == null &&
-    // A delegate's work goes back to its delegator, so it stays open until the delegator is done.
-    (thread.lineage.relationshipToParent !== "subagent" || thread.parentDone) &&
-    // Chats whose latest run or rollback did not finish cleanly stay active for recovery.
     isParkableThreadState(thread) &&
     // A queued or held follow-up is work the chat still owes, however long it has waited.
     !thread.hasPendingScheduledWork &&

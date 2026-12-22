@@ -102,6 +102,7 @@ type SettlementShell = OrchestrationV2ThreadShell &
     | "parentWorktreePath"
     | "parentResultAt"
     | "parentDone"
+    | "delegatorsDone"
     | "parentResultKey"
     | "hasScheduledFollowUp"
     | "hasActiveLaunchedChat"
@@ -156,6 +157,7 @@ function shell(overrides: Partial<SettlementShell> = {}): SettlementShell {
     parentWorktreePath: null,
     parentResultAt: null,
     parentDone: false,
+    delegatorsDone: true,
     parentResultKey: null,
     hasScheduledFollowUp: false,
     hasActiveLaunchedChat: false,
@@ -2755,7 +2757,7 @@ describe("ThreadSettlementServiceV2 worker", () => {
       ...options,
     });
   // A delegate_task child with its own worktree, idle past the threshold with its work unlanded.
-  const idleDelegate = (id: string, parentDone: boolean) =>
+  const idleDelegate = (id: string, parentDone: boolean, delegatorsDone = parentDone) =>
     idleThread(id, 13, {
       lineage: {
         parentThreadId: ThreadId.make("park-delegator"),
@@ -2766,6 +2768,7 @@ describe("ThreadSettlementServiceV2 worker", () => {
       creationSource: "mcp",
       parentWorktreePath: "/worktrees/delegator",
       parentDone,
+      delegatorsDone,
       hasPersonWrittenMessage: false,
     });
   /** Runs one startup sweep and reports what parking was asked, sent and logged. */
@@ -2901,6 +2904,25 @@ describe("ThreadSettlementServiceV2 worker", () => {
           {
             name: "delegator still at work",
             thread: idleDelegate("park-delegate-working", false),
+            options: {},
+          },
+          {
+            name: "a delegator further up still at work",
+            thread: idleDelegate("park-delegate-chain", true, false),
+            options: {},
+          },
+          {
+            name: "side chat in a settled parent's checkout",
+            thread: idleThread("park-side", 13, {
+              lineage: {
+                parentThreadId: ThreadId.make("park-owner"),
+                relationshipToParent: "fork",
+                rootThreadId: ThreadId.make("park-owner"),
+                sideChat: true,
+              },
+              parentWorktreePath: parkWorktree,
+              parentDone: true,
+            }),
             options: {},
           },
           {

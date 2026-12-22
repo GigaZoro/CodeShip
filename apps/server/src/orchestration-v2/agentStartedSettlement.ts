@@ -1,7 +1,7 @@
 import { isListedThreadLineage } from "@t3tools/contracts/orchestrationV2";
 import type { ProjectionSettlementCandidate } from "./ProjectionStore.ts";
 
-/** Only the parent answers for its checkout's unmerged work, repository slot and settle action. */
+/** A child in its parent's checkout leaves that checkout's unmerged work and settle action to it. */
 export function sharesParentWorktree(
   thread: Pick<ProjectionSettlementCandidate, "lineage" | "worktreePath" | "parentWorktreePath">,
 ): boolean {
@@ -90,15 +90,29 @@ export function isCancelledBeforeStart(thread: CancelledBeforeStartThread): bool
   return true;
 }
 
-type ParkableThreadState = Pick<ProjectionSettlementCandidate, "status" | "rollbackFailure">;
+type ParkableThreadState = Pick<
+  ProjectionSettlementCandidate,
+  | "status"
+  | "rollbackFailure"
+  | "lineage"
+  | "worktreePath"
+  | "parentWorktreePath"
+  | "delegatedFrom"
+  | "delegatorsDone"
+>;
 
 /**
- * Whether a worktree chat's latest run and rollback finished cleanly so auto-park may settle it.
- * Failed, interrupted, cancelled, rolled-back, active, and failed-rollback chats stay active.
+ * Whether a chat's own worktree may be parked: its latest run and rollback finished cleanly, and no
+ * delegator here or on another machine still waits for the work. Failed, interrupted, cancelled,
+ * rolled-back, active, and failed-rollback chats stay active.
  */
 export function isParkableThreadState(thread: ParkableThreadState): boolean {
   return (
-    (thread.status === "idle" || thread.status === "completed") && thread.rollbackFailure == null
+    (thread.status === "idle" || thread.status === "completed") &&
+    thread.rollbackFailure == null &&
+    thread.delegatedFrom == null &&
+    thread.delegatorsDone &&
+    !sharesParentWorktree(thread)
   );
 }
 

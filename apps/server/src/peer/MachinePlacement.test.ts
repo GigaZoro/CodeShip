@@ -771,6 +771,8 @@ describe("MachinePlacement.readLocalCapacity counts each slot under its checkout
     readonly worktreePath?: string | null;
     readonly parent?: string;
     readonly fork?: "side" | "listed";
+    readonly archived?: boolean;
+    readonly interactionMode?: "plan";
     readonly tags?: ReadonlyArray<string>;
     readonly turning?: boolean;
     readonly commands?: ReadonlyArray<{ readonly command: string; readonly cwd: string }>;
@@ -802,8 +804,8 @@ describe("MachinePlacement.readLocalCapacity counts each slot under its checkout
           id: idOf(fixture.name),
           title: fixture.name,
           projectId: fixture.projectId ?? PARENT_PROJECT_ID,
-          interactionMode: "default",
-          archivedAt: null,
+          interactionMode: fixture.interactionMode ?? "default",
+          archivedAt: fixture.archived ? DateTime.makeUnsafe(0) : null,
           deletedAt: null,
           worktreePath: fixture.worktreePath ?? null,
           tags: fixture.tags ?? [],
@@ -858,10 +860,6 @@ describe("MachinePlacement.readLocalCapacity counts each slot under its checkout
                     {
                       threadId: idOf(fixture.name),
                       projectId: fixture.projectId ?? PARENT_PROJECT_ID,
-                      parentWorktreePath:
-                        fixture.parent === undefined
-                          ? null
-                          : (threads.get(idOf(fixture.parent))?.worktreePath ?? null),
                       revision: "r1",
                       wakeReason: fixture.wakeReason ?? null,
                     },
@@ -1082,6 +1080,13 @@ describe("MachinePlacement.readLocalCapacity counts each slot under its checkout
         threads: [
           { name: "settled-parent", worktreePath: "/wt/codeship-parent", turning: false },
           {
+            name: "limited-child",
+            parent: "settled-parent",
+            worktreePath: "/wt/codeship-parent",
+            turning: false,
+            wakeReason: "usage limit",
+          },
+          {
             name: "child-in-parent-worktree",
             parent: "settled-parent",
             worktreePath: "/wt/codeship-parent",
@@ -1115,8 +1120,69 @@ describe("MachinePlacement.readLocalCapacity counts each slot under its checkout
       });
       assert.deepEqual(holderNames(capacity, CODESHIP_KEYS[0]!), [
         "child-in-own-worktree",
+        "limited-child",
         "listed-fork",
       ]);
+    }),
+  );
+
+  it.effect("keeps a worker's slot in the checkout of an open chat that cannot hold one", () =>
+    Effect.gen(function* () {
+      const checkout = {
+        worktreePath: "/wt/codeship-parent",
+        turning: false,
+        idleWork: RepoWorktreeCapacity.UNMERGED,
+      };
+      const worker = { ...checkout, name: "worker", parent: "coordinator" };
+      const settled = { worktreePath: checkout.worktreePath, turning: false };
+      for (const passive of [{ interactionMode: "plan" }, { tags: ["research"] }] as const) {
+        for (const [threads, holders] of [
+          [[{ ...checkout, name: "coordinator", ...passive }, worker], ["worker"]],
+          // The settled chat between them holds nothing for either.
+          [
+            [
+              { ...checkout, name: "root", ...passive },
+              { ...settled, name: "coordinator", parent: "root" },
+              worker,
+            ],
+            ["worker"],
+          ],
+          // It lands apart from the implementation chat above the passive one.
+          [
+            [
+              { ...checkout, name: "root" },
+              { ...checkout, name: "coordinator", parent: "root", ...passive },
+              worker,
+            ],
+            ["root", "worker"],
+          ],
+        ] as const) {
+          const { capacity } = yield* read({ threads });
+          assert.deepEqual(holderNames(capacity, CODESHIP_KEYS[0]!), holders);
+          const { wakeHoldsSlot } = yield* read({ threads, wake: "worker", target: CODESHIP_KEYS });
+          assert.isTrue(wakeHoldsSlot);
+        }
+      }
+    }),
+  );
+
+  it.effect("keeps the slot of a side chat left active when its parent was archived", () =>
+    Effect.gen(function* () {
+      const worktreePath = "/wt/codeship-parent";
+      const { capacity } = yield* read({
+        threads: [
+          { name: "archived", worktreePath, turning: false, archived: true },
+          {
+            name: "still-open",
+            parent: "archived",
+            fork: "side",
+            worktreePath,
+            turning: false,
+            idleWork: RepoWorktreeCapacity.UNMERGED,
+          },
+        ],
+      });
+      assert.deepEqual(holderNames(capacity, CODESHIP_KEYS[0]!), ["still-open"]);
     }),
   );
 
