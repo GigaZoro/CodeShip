@@ -1299,68 +1299,125 @@ describe("Orchestrator recovery guards end-to-end", () => {
     }),
   );
 
-  it.effect("marks the child for attention when its launcher is a finished pinned review", () =>
-    Effect.gen(function* () {
-      const harness = yield* guardHarness("guard-abort-pinned-review");
-      yield* Effect.gen(function* () {
-        const { orchestrator, launcher, threadId, first, send, worker, abort } =
-          yield* guardFixture(harness.cwd);
-        const events = yield* EventSink.EventSinkV2;
-        const now = yield* DateTime.now;
-        yield* orchestrator.dispatch({
-          ...send("review"),
-          threadId: launcher,
-          senderThreadId: undefined,
-          dispatchMode: { type: "defer_start" },
-        });
-        const { thread, runs } = yield* orchestrator.getThreadProjection(launcher);
-        yield* events.write({
-          events: [
-            {
-              id: EventId.make("event:pinned-review"),
-              type: "thread.metadata-updated",
-              threadId: launcher,
-              occurredAt: now,
-              payload: {
-                ...thread,
-                delegatedFrom: {
-                  environmentId: EnvironmentId.make("environment:upstream"),
-                  threadId: ThreadId.make("thread:upstream"),
-                  title: "upstream",
-                  reviewHead: "a".repeat(40),
+  it.effect.each([{ from: "another environment" }, { from: "this environment" }] as const)(
+    "marks the child for attention when its launcher is a finished pinned review from $from",
+    ({ from }) =>
+      Effect.gen(function* () {
+        const harness = yield* guardHarness("guard-abort-pinned-review");
+        yield* Effect.gen(function* () {
+          const reviewed = ThreadId.make("thread:reviewed");
+          const { orchestrator, launcher, threadId, first, send, worker, abort } =
+            yield* guardFixture(harness.cwd, [reviewed]);
+          const events = yield* EventSink.EventSinkV2;
+          const now = yield* DateTime.now;
+          yield* orchestrator.dispatch({
+            ...send("review"),
+            threadId: launcher,
+            senderThreadId: undefined,
+            dispatchMode: { type: "defer_start" },
+          });
+          const { thread, runs } = yield* orchestrator.getThreadProjection(launcher);
+          const head = "a".repeat(40);
+          const taskId = NodeId.make("node:review");
+          yield* events.write({
+            events: [
+              {
+                id: EventId.make("event:pinned-review"),
+                type: "thread.metadata-updated",
+                threadId: launcher,
+                occurredAt: now,
+                payload:
+                  from === "another environment"
+                    ? {
+                        ...thread,
+                        delegatedFrom: {
+                          environmentId: EnvironmentId.make("environment:upstream"),
+                          threadId: ThreadId.make("thread:upstream"),
+                          title: "upstream",
+                          reviewHead: head,
+                        },
+                      }
+                    : {
+                        ...thread,
+                        lineage: {
+                          parentThreadId: reviewed,
+                          relationshipToParent: "subagent",
+                          rootThreadId: reviewed,
+                        },
+                        forkedFrom: { type: "node", nodeId: taskId },
+                      },
+              },
+              {
+                id: EventId.make("event:review-task"),
+                type: "subagent.updated",
+                threadId: reviewed,
+                occurredAt: now,
+                payload: {
+                  id: taskId,
+                  threadId: reviewed,
+                  runId: null,
+                  parentNodeId: NodeId.make("node:reviewed"),
+                  origin: "app_owned",
+                  createdBy: "agent",
+                  driver: CLAUDE_DRIVER,
+                  providerInstanceId: CLAUDE_A,
+                  providerThreadId: null,
+                  childThreadId: launcher,
+                  nativeTaskRef: null,
+                  prompt: "Review the change.",
+                  title: null,
+                  model: null,
+                  review: { part: 1, round: 1, subject: { head } },
+                  status: "completed",
+                  result: "Approved.",
+                  startedAt: now,
+                  completedAt: now,
+                  updatedAt: now,
                 },
               },
-            },
-            {
-              id: EventId.make("event:review-finished"),
-              type: "run.updated",
-              threadId: launcher,
-              runId: runs[0]!.id,
-              occurredAt: now,
-              payload: { ...runs[0]!, status: "completed", startedAt: now, completedAt: now },
-            },
-          ],
-        });
-        yield* abort(first);
-        yield* worker.drain();
-        yield* orchestrator.deliverRunAbort(threadId, first.id);
-        const review = yield* orchestrator.getThreadProjection(launcher);
-        assert.lengthOf(review.runs, 1);
-        assert.lengthOf(review.messages, 1);
-        const child = yield* orchestrator.getThreadProjection(threadId);
-        assert.lengthOf(
-          child.turnItems.filter((item) => item.type === "system_notice" && item.needsAttention),
-          1,
-        );
-      }).pipe(Effect.provide(harness.layer));
-    }),
+              {
+                id: EventId.make("event:review-finished"),
+                type: "run.updated",
+                threadId: launcher,
+                runId: runs[0]!.id,
+                occurredAt: now,
+                payload: { ...runs[0]!, status: "completed", startedAt: now, completedAt: now },
+              },
+            ],
+          });
+          yield* abort(first);
+          yield* worker.drain();
+          yield* orchestrator.deliverRunAbort(threadId, first.id);
+          const review = yield* orchestrator.getThreadProjection(launcher);
+          assert.lengthOf(review.runs, 1);
+          assert.lengthOf(review.messages, 1);
+          const child = yield* orchestrator.getThreadProjection(threadId);
+          assert.lengthOf(
+            child.turnItems.filter((item) => item.type === "system_notice" && item.needsAttention),
+            1,
+          );
+        }).pipe(Effect.provide(harness.layer));
+      }),
   );
 
-  it.effect.each([
-    { wait: "an update drain" },
-    { wait: "an update drain that began after the queue was held" },
-    { wait: "a repository slot" },
-  ] as const)("starts the launcher's retry of a run stopped at its tool limit after $wait", (c) =>
+  it.effect.each<{
+    readonly wait: string;
+    readonly drainFrom?: "before the stop" | "after the stop";
+    readonly movedFirst?: true;
+    readonly repoCap?: true;
+  }>([
+    { wait: "an update drain", drainFrom: "before the stop" },
+    {
+      wait: "an update drain that began after the queue was held",
+      drainFrom: "after the stop",
+    },
+    {
+      wait: "an update drain in which it moved to the front",
+      drainFrom: "before the stop",
+      movedFirst: true,
+    },
+    { wait: "a repository slot", repoCap: true },
+  ])("starts the launcher's retry of a run stopped at its tool limit after $wait", (c) =>
     Effect.gen(function* () {
       const harness = yield* guardHarness("guard-tool-limit-retry");
       yield* Effect.gen(function* () {
@@ -1382,20 +1439,29 @@ describe("Orchestrator recovery guards end-to-end", () => {
           dispatchMode: { type: "queue_after_active" },
         });
 
-        if (c.wait === "an update drain") yield* setDrain(1);
+        if (c.drainFrom === "before the stop") yield* setDrain(1);
         yield* abort(first, { interruptedAtToolLimit: true });
         yield* orchestrator.resumeQueuedRuns;
-        if (c.wait !== "a repository slot") yield* setDrain(1);
+        if (c.drainFrom === "after the stop") yield* setDrain(1);
         yield* orchestrator.dispatch({
           ...send("retry"),
-          ...(c.wait === "a repository slot" ? { holdForRepoCap: true } : {}),
+          ...(c.repoCap ? { holdForRepoCap: true } : {}),
         });
         const waiting = yield* runOf("retry");
         assert.equal(waiting.status, "queued");
         assert.equal(waiting.abortRecovery?.runId, first.id);
 
+        if (c.movedFirst)
+          yield* orchestrator.dispatch({
+            type: "queued-run.reorder",
+            commandId: CommandId.make("command:move-retry"),
+            threadId,
+            runId: waiting.id,
+            beforeRunId: (yield* runOf("unrelated")).id,
+          });
+
         yield* setDrain(0);
-        yield* c.wait === "a repository slot"
+        yield* c.repoCap
           ? orchestrator.dispatch({
               type: "run.repo-cap-admit",
               commandId: CommandId.make("command:admit-retry"),

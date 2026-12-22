@@ -4193,38 +4193,32 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         const hardHold =
           worktreeMissing || instanceDisabledForProject(originalRun.providerInstanceId);
         // Resume can only target the last executed run, including after a server restart.
+        const stoppedAtToolLimit =
+          options?.userStarted !== true && interruptedAtToolLimit(failedRun);
+        const startsRetry = stoppedAtToolLimit && answersStop(originalRun.abortRecovery, failedRun);
         const toolLimitHold =
-          options?.userStarted !== true &&
-          interruptedAtToolLimit(failedRun) &&
-          !releasedForFailure(originalRun, failedRun) &&
-          !answersStop(originalRun.abortRecovery, failedRun);
+          stoppedAtToolLimit && !startsRetry && !releasedForFailure(originalRun, failedRun);
         const queueHeld = hardHold || providerFailed || toolLimitHold;
         // Left unheld behind the work this holds, so the caller's second pass starts it.
         const launcherRetry =
           toolLimitHold && !hardHold
-            ? projection.runs.find(
-                (run) =>
-                  run.status === "queued" &&
-                  run.queueHeld !== true &&
-                  answersStop(run.abortRecovery, failedRun),
+            ? queuedRunsInDeliveryOrder(projection).find(
+                (run) => run.queueHeld !== true && answersStop(run.abortRecovery, failedRun),
               )
             : undefined;
+        const isBufferedWake = (run: OrchestrationV2Run) => {
+          const message = projection.messages.find(
+            (candidate) => candidate.id === run.userMessageId,
+          );
+          return message !== undefined && isBufferedProviderNotification(message);
+        };
         // A buffered wake is a turn the provider already started; held, it works with no run and
         // its tool calls are refused. So a hold judges each wake by its own provider: it starts the
         // first one that can run, and wakes on a provider turned off for the project end with the
         // sessions that started them.
         const wakes = queueHeld
           ? queuedRunsInDeliveryOrder(projection)
-              .filter((run) => {
-                const message = projection.messages.find(
-                  (candidate) => candidate.id === run.userMessageId,
-                );
-                return (
-                  run.queueHeld !== true &&
-                  message !== undefined &&
-                  isBufferedProviderNotification(message)
-                );
-              })
+              .filter((run) => run.queueHeld !== true && isBufferedWake(run))
               .map(withQueuedModel)
           : [];
         const stoppedWakes = wakes.filter((run) =>
@@ -4303,6 +4297,28 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           );
           options?.onAdmitted?.();
           if (wake === undefined) return wakes.length > 0 || launcherRetry !== undefined;
+        } else if (startsRetry) {
+          // Its start ends this stop's claim on the queue, so hold what the stop had not held yet.
+          const now = yield* DateTime.now;
+          yield* writeSystemEvents(
+            projection.runs
+              .filter(
+                (run) =>
+                  run.status === "queued" &&
+                  run.queueHeld !== true &&
+                  run.id !== originalRun.id &&
+                  !releasedForFailure(run, failedRun) &&
+                  !isBufferedWake(run),
+              )
+              .map((run) => ({
+                type: "run.updated" as const,
+                threadId,
+                runId: run.id,
+                providerInstanceId: run.providerInstanceId,
+                occurredAt: now,
+                payload: withQueueHold(run, true),
+              })),
+          );
         }
         // Recovery works on the latest turn. Starting a new one would erase its claim to a continuation.
         if (
@@ -10778,7 +10794,14 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         : undefined);
     if (wakeSource !== undefined) {
       const source = projection.runs.find((run) => run.id === wakeSource);
-      if (source && (yield* isPinnedReviewRun(projection.thread, source))) {
+      if (
+        source &&
+        (yield* isPinnedReviewRun(
+          projection.thread,
+          source,
+          command.abortWake ? { includeSettled: true } : undefined,
+        ))
+      ) {
         // Refused, so the stopped chat asks for attention itself: nobody else hears of the stop.
         if (command.abortWake)
           return yield* new OrchestratorSendTargetUnavailableError({
