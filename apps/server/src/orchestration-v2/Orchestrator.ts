@@ -1858,6 +1858,14 @@ function interruptedAtToolLimit(run: OrchestrationV2Run | null | undefined) {
   return run?.status === "interrupted" && run.interruptedAtToolLimit === true;
 }
 
+/** Whether the launcher sent this retry in answer to the stop, whose hold then does not keep it. */
+function answersStop(
+  retry: OrchestrationV2Run["abortRecovery"],
+  stopped: OrchestrationV2Run | null | undefined,
+) {
+  return retry !== undefined && retry.runId === stopped?.id;
+}
+
 function releasedForFailure(
   run: OrchestrationV2Run,
   failed: OrchestrationV2Run | null | undefined,
@@ -4188,8 +4196,19 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         const toolLimitHold =
           options?.userStarted !== true &&
           interruptedAtToolLimit(failedRun) &&
-          !releasedForFailure(originalRun, failedRun);
+          !releasedForFailure(originalRun, failedRun) &&
+          !answersStop(originalRun.abortRecovery, failedRun);
         const queueHeld = hardHold || providerFailed || toolLimitHold;
+        // Left unheld behind the work this holds, so the caller's second pass starts it.
+        const launcherRetry =
+          toolLimitHold && !hardHold
+            ? projection.runs.find(
+                (run) =>
+                  run.status === "queued" &&
+                  run.queueHeld !== true &&
+                  answersStop(run.abortRecovery, failedRun),
+              )
+            : undefined;
         // A buffered wake is a turn the provider already started; held, it works with no run and
         // its tool calls are refused. So a hold judges each wake by its own provider: it starts the
         // first one that can run, and wakes on a provider turned off for the project end with the
@@ -4225,6 +4244,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
               run.status === "queued" &&
               (hardHold || run.queueHeld !== true) &&
               run.id !== wake?.id &&
+              run.id !== launcherRetry?.id &&
               !stoppedWakes.some((stopped) => stopped.id === run.id),
           );
           const failureOwner = providerFailed && !hardHold ? failedRun?.id : undefined;
@@ -4282,7 +4302,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             })),
           );
           options?.onAdmitted?.();
-          if (wake === undefined) return wakes.length > 0;
+          if (wake === undefined) return wakes.length > 0 || launcherRetry !== undefined;
         }
         // Recovery works on the latest turn. Starting a new one would erase its claim to a continuation.
         if (
@@ -5340,7 +5360,8 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       ),
   );
 
-  // A provider failure hold leaves buffered wakes unheld, so a second pass starts the first one.
+  // A provider failure hold leaves buffered wakes unheld, and a tool-limit hold the launcher's
+  // retry, so a second pass starts the first one.
   const startNextQueuedRun = (...args: Parameters<typeof startNextQueuedRunOnce>) =>
     startNextQueuedRunOnce(...args).pipe(
       Effect.filterOrElse(
@@ -10758,6 +10779,12 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     if (wakeSource !== undefined) {
       const source = projection.runs.find((run) => run.id === wakeSource);
       if (source && (yield* isPinnedReviewRun(projection.thread, source))) {
+        // Refused, so the stopped chat asks for attention itself: nobody else hears of the stop.
+        if (command.abortWake)
+          return yield* new OrchestratorSendTargetUnavailableError({
+            threadId: command.threadId,
+            reason: "archived",
+          });
         // A command completion must release its claim or the reviewer will wait on it forever.
         const now = yield* DateTime.now;
         if (
@@ -12406,6 +12433,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
                   (heldRunsToRelease.length === 0 &&
                     queueIsHeld &&
                     !wakeSkipsHold &&
+                    !answersStop(abortRecovery, latestRun) &&
                     queuedRunStop?.skipsHeldQueue !== true)
                 ? { queueHeld: true }
                 : updateDraining

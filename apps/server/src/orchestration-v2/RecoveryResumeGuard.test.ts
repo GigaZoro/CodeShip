@@ -4,6 +4,7 @@ import { assert, describe, it } from "@effect/vitest";
 import {
   CommandId,
   ContextTransferId,
+  EnvironmentId,
   EventId,
   MessageId,
   NodeId,
@@ -41,8 +42,10 @@ import * as Ref from "effect/Ref";
 import * as Result from "effect/Result";
 import * as SqlClient from "effect/sql/SqlClient";
 import * as Stream from "effect/Stream";
+import * as SubscriptionRef from "effect/SubscriptionRef";
 import * as TestClock from "effect/testing/TestClock";
 
+import * as UpdateDrain from "../cloud/updateDrain.ts";
 import * as ProviderMcp from "../provider/ProviderMcp.ts";
 import * as ProviderRegistry from "../provider/ProviderRegistry.ts";
 import * as Scheduler from "../scheduling/Scheduler.ts";
@@ -1120,7 +1123,10 @@ describe("Orchestrator recovery guards end-to-end", () => {
         creationSource: "mcp" as const,
       });
       yield* orchestrator.dispatch({ ...send("start"), dispatchMode: { type: "defer_start" } });
-      const abort = Effect.fnUntraced(function* (run: OrchestrationV2Run) {
+      const abort = Effect.fnUntraced(function* (
+        run: OrchestrationV2Run,
+        extra: Pick<OrchestrationV2Run, "interruptedAtToolLimit"> = {},
+      ) {
         const now = yield* DateTime.now;
         const cause = {
           kind: "loop_guard",
@@ -1139,6 +1145,7 @@ describe("Orchestrator recovery guards end-to-end", () => {
               occurredAt: now,
               payload: {
                 ...run,
+                ...extra,
                 status: "interrupted",
                 startedAt: now,
                 completedAt: now,
@@ -1289,6 +1296,118 @@ describe("Orchestrator recovery guards end-to-end", () => {
           1,
         );
       }).pipe(Effect.provide(harness.layer));
+    }),
+  );
+
+  it.effect("marks the child for attention when its launcher is a finished pinned review", () =>
+    Effect.gen(function* () {
+      const harness = yield* guardHarness("guard-abort-pinned-review");
+      yield* Effect.gen(function* () {
+        const { orchestrator, launcher, threadId, first, send, worker, abort } =
+          yield* guardFixture(harness.cwd);
+        const events = yield* EventSink.EventSinkV2;
+        const now = yield* DateTime.now;
+        yield* orchestrator.dispatch({
+          ...send("review"),
+          threadId: launcher,
+          senderThreadId: undefined,
+          dispatchMode: { type: "defer_start" },
+        });
+        const { thread, runs } = yield* orchestrator.getThreadProjection(launcher);
+        yield* events.write({
+          events: [
+            {
+              id: EventId.make("event:pinned-review"),
+              type: "thread.metadata-updated",
+              threadId: launcher,
+              occurredAt: now,
+              payload: {
+                ...thread,
+                delegatedFrom: {
+                  environmentId: EnvironmentId.make("environment:upstream"),
+                  threadId: ThreadId.make("thread:upstream"),
+                  title: "upstream",
+                  reviewHead: "a".repeat(40),
+                },
+              },
+            },
+            {
+              id: EventId.make("event:review-finished"),
+              type: "run.updated",
+              threadId: launcher,
+              runId: runs[0]!.id,
+              occurredAt: now,
+              payload: { ...runs[0]!, status: "completed", startedAt: now, completedAt: now },
+            },
+          ],
+        });
+        yield* abort(first);
+        yield* worker.drain();
+        yield* orchestrator.deliverRunAbort(threadId, first.id);
+        const review = yield* orchestrator.getThreadProjection(launcher);
+        assert.lengthOf(review.runs, 1);
+        assert.lengthOf(review.messages, 1);
+        const child = yield* orchestrator.getThreadProjection(threadId);
+        assert.lengthOf(
+          child.turnItems.filter((item) => item.type === "system_notice" && item.needsAttention),
+          1,
+        );
+      }).pipe(Effect.provide(harness.layer));
+    }),
+  );
+
+  it.effect.each([
+    { wait: "an update drain" },
+    { wait: "an update drain that began after the queue was held" },
+    { wait: "a repository slot" },
+  ] as const)("starts the launcher's retry of a run stopped at its tool limit after $wait", (c) =>
+    Effect.gen(function* () {
+      const harness = yield* guardHarness("guard-tool-limit-retry");
+      yield* Effect.gen(function* () {
+        const other = ThreadId.make("thread:other-sender");
+        const { orchestrator, threadId, first, send, abort } = yield* guardFixture(harness.cwd, [
+          other,
+        ]);
+        const drain = yield* UpdateDrain.UpdateDrain;
+        const setDrain = (holders: number) =>
+          SubscriptionRef.set(drain, { holders, peopleHolders: holders, admitting: 0 });
+        const runOf = Effect.fnUntraced(function* (key: string) {
+          const { runs } = yield* orchestrator.getThreadProjection(threadId);
+          const run = runs.find(({ userMessageId }) => userMessageId === `message:${key}`);
+          return run ?? assert.fail(`No run for ${key}`);
+        });
+        yield* orchestrator.dispatch({
+          ...send("unrelated"),
+          senderThreadId: other,
+          dispatchMode: { type: "queue_after_active" },
+        });
+
+        if (c.wait === "an update drain") yield* setDrain(1);
+        yield* abort(first, { interruptedAtToolLimit: true });
+        yield* orchestrator.resumeQueuedRuns;
+        if (c.wait !== "a repository slot") yield* setDrain(1);
+        yield* orchestrator.dispatch({
+          ...send("retry"),
+          ...(c.wait === "a repository slot" ? { holdForRepoCap: true } : {}),
+        });
+        const waiting = yield* runOf("retry");
+        assert.equal(waiting.status, "queued");
+        assert.equal(waiting.abortRecovery?.runId, first.id);
+
+        yield* setDrain(0);
+        yield* c.wait === "a repository slot"
+          ? orchestrator.dispatch({
+              type: "run.repo-cap-admit",
+              commandId: CommandId.make("command:admit-retry"),
+              threadId,
+              runId: waiting.id,
+            })
+          : orchestrator.resumeQueuedRuns;
+        assert.equal((yield* runOf("retry")).status, "starting");
+        const unrelated = yield* runOf("unrelated");
+        assert.equal(unrelated.status, "queued");
+        assert.isTrue(unrelated.queueHeld);
+      }).pipe(Effect.provide(harness.layer.pipe(Layer.provideMerge(UpdateDrain.layer))));
     }),
   );
 
