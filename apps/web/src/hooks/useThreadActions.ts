@@ -1,3 +1,4 @@
+import { threadDisplayTitle } from "@t3tools/client-runtime/state/side-chat-title";
 import { t } from "~/i18n";
 import { thrownErrorMessage } from "@t3tools/client-runtime/errors";
 import {
@@ -472,7 +473,7 @@ export function useThreadActions() {
       toastManager.add(
         stackedThreadToast({
           type: "error",
-          title: t('Could not stop "{title}"', { title: child.title }),
+          title: t('Could not stop "{title}"', { title: threadDisplayTitle(child) }),
           description: error instanceof Error ? error.message : t("An error occurred."),
           data: { source: "user-action" },
         }),
@@ -1000,7 +1001,7 @@ export function useThreadActions() {
     targets.flatMap((target) => {
       const thread = readThreadShell(target);
       return thread?.worktreePath && readEnvironmentServerConfigLoaded(target.environmentId)
-        ? [{ target, title: thread.title, cwd: thread.worktreePath }]
+        ? [{ target, title: threadDisplayTitle(thread), cwd: thread.worktreePath }]
         : [];
     });
 
@@ -1112,7 +1113,7 @@ export function useThreadActions() {
     const resolved = resolveThreadTarget(target);
     const confirmationResult = await requestThreadUnpinConfirmation({
       enabled: confirmThreadUnpin,
-      title: resolved?.thread.title ?? t("this thread"),
+      title: resolved ? threadDisplayTitle(resolved.thread) : t("this thread"),
       confirm: localApi ? (message) => localApi.dialogs.confirm(message) : null,
     });
     if (confirmationResult._tag === "Failure") {
@@ -1258,7 +1259,9 @@ export function useThreadActions() {
     const resolved = resolveThreadTarget(target);
 
     if (confirmThreadDelete && localApi) {
-      const title = resolved?.thread.title ?? opts.title ?? t("this thread");
+      const title = resolved
+        ? threadDisplayTitle(resolved.thread)
+        : (opts.title ?? t("this thread"));
       const confirmationResult = await settlePromise(() =>
         localApi.dialogs.confirm(
           [

@@ -21,6 +21,8 @@ export interface RunningChildThread {
   readonly environmentId: EnvironmentId;
   readonly threadId: ThreadId;
   readonly title: string;
+  /** Set on a side chat, whose stored name `threadDisplayTitle` translates. */
+  readonly lineage?: { readonly sideChat: true };
 }
 
 /** Running children by their parent's `threadKey`. */
@@ -68,7 +70,12 @@ export function collectRunningChildThreads(
       thread.lineage.relationshipToParent === "subagent"
         ? formatSubagentDisplayTitle(thread.title)
         : thread.title;
-    const child = { environmentId, threadId: thread.id, title };
+    const child = {
+      environmentId,
+      threadId: thread.id,
+      title,
+      ...(thread.lineage.sideChat === true ? { lineage: { sideChat: true as const } } : {}),
+    };
     const key = threadKey(parent);
     const siblings = byParent.get(key);
     if (siblings) siblings.push(child);

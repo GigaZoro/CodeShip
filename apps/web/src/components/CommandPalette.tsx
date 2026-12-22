@@ -1,3 +1,4 @@
+import { threadDisplayTitle } from "@t3tools/client-runtime/state/side-chat-title";
 import { RAIL_PAGES } from "@t3tools/shared/navigationDestinations";
 import { msg, t, tx } from "~/i18n";
 
@@ -1875,7 +1876,7 @@ function OpenCommandPaletteDialog(props: {
       value: "action:export-thread-markdown",
       searchTerms: ["export", "download", "save", "markdown", "thread", "conversation"],
       title: t("Export thread as Markdown"),
-      description: activeThread.title,
+      description: threadDisplayTitle(activeThread),
       icon: <DownloadIcon className={ITEM_ICON_CLASS} />,
       run: () => exportThreadMarkdown(threadRef),
     });

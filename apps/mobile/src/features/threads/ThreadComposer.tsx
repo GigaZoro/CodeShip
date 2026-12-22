@@ -1,3 +1,4 @@
+import { threadDisplayTitle } from "@t3tools/client-runtime/state/side-chat-title";
 import { resolveProjectSettings } from "@t3tools/shared/projectSettings";
 import { isAutoModePickSelected } from "@t3tools/shared/serverSettings";
 import { autoRouteModel } from "@t3tools/client-runtime/model-traits";
@@ -492,7 +493,7 @@ export const ThreadComposer = function ThreadComposer(props: ThreadComposerProps
   });
   const voiceInput = useVoiceInputController({
     ownerKey: composerDraftKey,
-    label: props.selectedThread.title || t("Untitled thread"),
+    label: threadDisplayTitle(props.selectedThread) || t("Untitled thread"),
     readDraftMessage: () => getComposerDraftSnapshot(composerDraftKey).text,
     selection: composerMenu.selection,
     hidden: props.hidden,

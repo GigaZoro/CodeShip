@@ -7,7 +7,7 @@ import { page, userEvent } from "vite-plus/test/browser";
 
 import { InputGroup, InputGroupAddon, InputGroupInput } from "~/components/ui/input-group";
 import type { RightPanelSurface } from "~/rightPanelStore";
-import { hasMinimumTarget } from "../../test/hitArea";
+import { controlsLosingClicks, hasMinimumTarget } from "../../test/hitArea";
 import { act, render, stubGlobal } from "../../test/render";
 import { HistorySwipeNavigation } from "./HistorySwipeNavigation";
 import { RightPanelTabs, type RightPanelTabsProps } from "./RightPanelTabs";
@@ -352,9 +352,10 @@ describe("add surface launcher", () => {
   });
 });
 
-it("gives a tab's close button a target of at least 24 px", async () => {
+it("gives a tab's close button a 24 px target that takes no clicks from its title", async () => {
   await using screen = await render(panel(DIFF_SURFACE));
   const close = screen.getByRole("button", { name: /^Close / }).first();
   await expect.element(close).toBeInTheDocument();
   expect(hasMinimumTarget(close.element())).toBe(true);
+  expect(controlsLosingClicks(close.element().closest("[data-active-tab]")!)).toEqual([]);
 });

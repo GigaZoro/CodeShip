@@ -3,7 +3,7 @@ import { resolveLatestMergeBackRun } from "@t3tools/client-runtime/state/thread-
 import { t } from "~/i18n";
 import { scopedThreadKey, scopeThreadRef } from "@t3tools/client-runtime/environment";
 import { sideThreadKindOf } from "@t3tools/client-runtime/side-thread";
-import { sideChatDisplayTitle } from "@t3tools/client-runtime/state/side-chat-title";
+import { threadDisplayTitle } from "@t3tools/client-runtime/state/side-chat-title";
 import { formatSubagentDisplayTitle } from "@t3tools/client-runtime/state/subagent-display";
 import {
   isAtomCommandInterrupted,
@@ -160,7 +160,7 @@ export default function SideThreadPane(props: {
       const confirmed = await settlePromise(() =>
         api.dialogs.confirm(
           [
-            t('Delete side chat "{title}"?', { title: shell.title }),
+            t('Delete side chat "{title}"?', { title: threadDisplayTitle(shell) }),
             t("This permanently clears its conversation history."),
           ].join("\n"),
           { variant: "destructive" },
@@ -194,7 +194,7 @@ export default function SideThreadPane(props: {
         ? t("Side chat")
         : t("Subagent")
       : isSideChat
-        ? sideChatDisplayTitle(thread.title)
+        ? threadDisplayTitle(thread)
         : formatSubagentDisplayTitle(thread.title);
 
   return (

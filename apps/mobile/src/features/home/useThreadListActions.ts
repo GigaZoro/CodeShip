@@ -1,3 +1,4 @@
+import { threadDisplayTitle } from "@t3tools/client-runtime/state/side-chat-title";
 import { errorDisplayMessage } from "@t3tools/client-runtime/errors";
 import type { ThreadListArrangement, ThreadMoveDestination } from "../threads/threadOrder";
 import type { EnvironmentThreadShell } from "@t3tools/client-runtime/state/shell";
@@ -377,8 +378,8 @@ export function useThreadListActions(): {
       const error = Cause.squash(result.cause);
       failures.push(
         error instanceof Error && error.message.trim().length > 0
-          ? `${child.title}: ${error.message}`
-          : child.title,
+          ? `${threadDisplayTitle(child)}: ${error.message}`
+          : threadDisplayTitle(child),
       );
       return false;
     });

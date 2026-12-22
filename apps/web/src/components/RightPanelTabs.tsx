@@ -29,7 +29,7 @@ import type {
   ThreadId,
 } from "@t3tools/contracts";
 import { getTerminalLabel } from "@t3tools/shared/terminalLabelsCopy";
-import { sideChatDisplayTitle } from "@t3tools/client-runtime/state/side-chat-title";
+import { threadDisplayTitle } from "@t3tools/client-runtime/state/side-chat-title";
 import { formatSubagentDisplayTitle } from "@t3tools/client-runtime/state/subagent-display";
 import {
   closestCenter,
@@ -990,11 +990,13 @@ function RightPanelTab(
   );
   const title =
     surface.kind === "workspace-thread"
-      ? (embedded.thread?.title ?? props.title)
+      ? embedded.thread
+        ? threadDisplayTitle(embedded.thread)
+        : props.title
       : sideChatShell === null
         ? props.title
         : sideChatShell.lineage.sideChat === true
-          ? sideChatDisplayTitle(sideChatShell.title)
+          ? threadDisplayTitle(sideChatShell)
           : formatSubagentDisplayTitle(sideChatShell.title);
   const sideChatState = surface.kind === "thread" ? sideChatTabState(sideChatShell) : null;
   const content = (
@@ -1020,7 +1022,7 @@ function RightPanelTab(
           render={
             <button
               type="button"
-              className="relative hit-area ml-1.5 mr-1 flex size-4 shrink-0 cursor-pointer items-center justify-center rounded-sm hover:bg-muted"
+              className="relative hit-area mr-0.5 ml-1 flex size-4 shrink-0 cursor-pointer items-center justify-center rounded-sm hover:bg-muted"
               aria-label={
                 audio === "muted" ? t("Unmute {title}", { title }) : t("Mute {title}", { title })
               }
@@ -1109,7 +1111,7 @@ function RightPanelTab(
       ref={setNodeRef}
       style={{ transform: CSS.Translate.toString(transform), transition }}
       className={cn(
-        "cursor-pointer group/tab flex h-6 max-w-36 shrink-0 items-center gap-0.5 rounded-md pr-2 pl-1.5 text-xs",
+        "cursor-pointer group/tab flex h-6 max-w-36 shrink-0 items-center gap-1 rounded-md pr-2 pl-1.5 text-xs",
         props.ownsDesktopTitleBar && "[-webkit-app-region:no-drag]",
         props.active
           ? "bg-accent text-foreground"
