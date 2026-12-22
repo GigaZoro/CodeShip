@@ -6,6 +6,47 @@ import { fallbackCommandWitnesses, protectedCommandWitnesses } from "./ThreadInt
 const { isLandingOrCheckCommand, isLandingOrCheckRun } = ThreadIntent;
 
 const landing = "node .github/scripts/landing-turn.cjs land";
+
+describe("provesCheckPassed", () => {
+  it.each([
+    "cd apps/server && pnpm exec vp test && echo done",
+    "echo setup; npm run check:changed",
+    "set -o pipefail; vp test | tail -5 | cat && echo done",
+    "set -o pipefail && vp test | tee log",
+    "cd apps/server && set -o pipefail && vp test | tail",
+    "printf input | node scripts/upstream-sync.ts",
+    "vp test -t 'a || b & c' && vp test -t \"x; y | z\"",
+    String.raw`vp test -t a\|b`,
+    "vp test run a.test.ts > log 2>&1",
+    'vp test run a.test.ts &>> "$S/log" && echo ok',
+    "set -o pipefail\nvp test run a.test.ts 2>&1 | tail -5",
+    "cd apps/server &&\n  vp test run a.test.ts\n",
+    "vp test run \\\n  a.test.ts;",
+    "set -e; vp test run a.test.ts",
+    "set -eo pipefail; vp test run a.test.ts | tail",
+    "set -euo pipefail\nvp test run a.test.ts 2>&1 | tail -5",
+    "set -e -o pipefail && vp test | tail",
+    'vp test run "${FILE}" > "$TMPDIR/out.log"',
+  ])("accepts a zero exit from %s", (command) => {
+    expect(ThreadIntent.provesCheckPassed(command)).toBe(true);
+  });
+
+  it("refuses an escaped separator in a redirection target, which makes the check an argument", () => {
+    expect(ThreadIntent.provesCheckPassed(String.raw`true > a\; vp test run a.test.ts`)).toBe(
+      false,
+    );
+  });
+
+  it("uses the runner's pipefail setting until the shell disables it", () => {
+    const pipeline = "vp test | tail";
+    expect(ThreadIntent.provesCheckPassed(pipeline, { pipefail: true })).toBe(true);
+    expect(ThreadIntent.provesCheckPassed("set +o pipefail; " + pipeline, { pipefail: true })).toBe(
+      false,
+    );
+    expect(ThreadIntent.provesCheckPassed("echo 'set -o pipefail'; " + pipeline)).toBe(false);
+  });
+});
+
 const wrappedLandings = [
   String.raw`node .github\scripts\landing-turn.cjs land`,
   String.raw`node C:\repo\.github\scripts\landing-turn.cjs land`,

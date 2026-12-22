@@ -1,5 +1,6 @@
 import type { OrchestrationV2AppThread } from "@t3tools/contracts/orchestrationV2";
 import { isNonImplementationTag } from "@t3tools/contracts/repoCap";
+import { tokenizeShellList } from "../process/shellList.ts";
 
 // A package-runner prefix (`pnpm exec`, `npx`) still runs the same check; missing it let the
 // settle gate skip a passing `pnpm exec vp test` and judge an older failed run instead.
@@ -256,6 +257,74 @@ export function isLandingOrCheckStep(words: ReadonlyArray<string>, landingOnly =
 
 export function isLandingOrCheckRun(command: string): boolean {
   return someShellStep(command, (tokens) => isLandingOrCheckStep(tokens.map(unquoteWord)));
+}
+
+function isVerificationStep(words: ReadonlyArray<string>): boolean {
+  return (
+    CHECK_OR_TEST_COMMAND_PATTERN.test(words.map((word) => word.replace(/\s/g, "\0")).join(" ")) ||
+    isLandingOrCheckStep(words)
+  );
+}
+
+// Select the newest attempt before judging its proof. Even a negated check supersedes an older pass.
+export function isVerificationCommand(command: string): boolean {
+  return someShellStep(command, (tokens) => {
+    const prefix = /^(?:!|if|then|elif|else|while|until|do)$/;
+    let start = 0;
+    while (prefix.test(tokens[start] ?? "")) start += 1;
+    return isVerificationStep(tokens.slice(start).map(unquoteWord));
+  });
+}
+
+const SHELL_CONTROL =
+  /^(?:!|if|then|elif|else|fi|for|while|until|do|done|case|esac|select|repeat|function|exit|return|exec|eval|source|\.|trap|setopt|unsetopt|shopt|builtin|command|enable|disable|alias|emulate)$/;
+const SET_FLAGS = /^([-+])([eux]*)(o?)$/;
+const SET_OPTIONS = /^(?:pipefail|errexit|nounset|xtrace)$/;
+
+/** Pipefail after `set` changes only options that cannot hide a check's exit, or null for any other `set`. */
+function pipefailAfterSet(args: ReadonlyArray<string>, pipefail: boolean): boolean | null {
+  if (args.length === 0) return null;
+  for (let index = 0; index < args.length; index += 1) {
+    const [, sign, flags, named] = SET_FLAGS.exec(args[index]!) ?? [];
+    if (sign === undefined || (flags === "" && named === "")) return null;
+    if (named === "") continue;
+    index += 1;
+    const option = args[index];
+    if (option === undefined || !SET_OPTIONS.test(option)) return null;
+    if (option === "pipefail") pipefail = sign === "-";
+  }
+  return pipefail;
+}
+
+/** Whether a zero exit from this shell list establishes success of every check in it. */
+export function provesCheckPassed(
+  command: string,
+  options: { readonly pipefail?: boolean } = {},
+): boolean {
+  const steps = tokenizeShellList(command, { redirections: true });
+  if (!steps) return false;
+  const lastSequence = steps.findLastIndex((step) => step.separator === ";");
+  let pipefail = options.pipefail ?? false;
+  let checked = false;
+  for (const [index, { words, separator }] of steps.entries()) {
+    if (separator === "||" || separator === "&") return false;
+    const program = words.find((word) => !/^\w+=/.test(word)) ?? "";
+    // An expanded program name can be any builtin, exit and set included.
+    if (SHELL_CONTROL.test(program) || program.includes("$")) return false;
+    if (program === "false" && separator === "&&") return false;
+    if (program === "set") {
+      // A pipeline can run set in a child. A later semicolon can mask a skipped && step.
+      const previous = steps[index - 1]?.separator;
+      if (previous === "|" || separator === "|" || (previous === "&&" && index <= lastSequence))
+        return false;
+      const next = words[0] === "set" ? pipefailAfterSet(words.slice(1), pipefail) : null;
+      if (next === null) return false;
+      pipefail = next;
+    }
+    checked ||= isVerificationStep(words);
+    if (checked && (separator === ";" || (separator === "|" && !pipefail))) return false;
+  }
+  return checked;
 }
 
 /** A thread that holds no repository slot, so it may not land or run check:changed either. */

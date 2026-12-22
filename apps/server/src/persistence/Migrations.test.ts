@@ -73,6 +73,97 @@ const v2TableCount = Effect.gen(function* () {
 });
 
 describe("runMigrations", () => {
+  it.effect("reclassifies only retained denied tool receipts and moves their daily totals", () =>
+    Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      yield* runMigrations({ toCodeShipMigrationInclusive: 105 });
+      yield* sql`DROP TRIGGER failure_turn_0`;
+      yield* sql`DROP TRIGGER failure_turn_1`;
+      yield* sql`INSERT INTO orchestration_v2_projection_turn_items
+        (turn_item_id, thread_id, run_id, ordinal, type, status, updated_at, payload_json)
+        VALUES ('blocked','t','run',1,'command_execution','failed','2026-12-20','{"toolNonExecutionKind":"permission-rule"}'),
+          ('real','t','run',2,'command_execution','failed','2026-12-20','{}'),
+          ('unrelated','t','run',3,'command_execution','failed','2026-12-20','{"toolNonExecutionKind":"hook"}')`;
+      yield* sql`INSERT INTO failure_events(attempt_id,producer,stage,class,occurred_at,evidence)
+        SELECT 'turn:'||turn_item_id,'codeship',type,'turn_failed',updated_at,
+          json_object('threadId',thread_id,'turnItemId',turn_item_id,
+            'runId',CASE WHEN turn_item_id='unrelated' THEN 'other' ELSE run_id END)
+        FROM orchestration_v2_projection_turn_items ORDER BY ordinal`;
+      yield* sql`INSERT INTO failure_overflow(attempt_id) VALUES('turn:blocked')`;
+      yield* sql`UPDATE failure_daily SET overflow=1`;
+      yield* runMigrations();
+      assert.deepEqual(yield* sql`SELECT seq,class,code FROM failure_events ORDER BY seq`, [
+        { seq: 1, class: "tool_not_executed", code: "permission-rule" },
+        { seq: 2, class: "turn_failed", code: null },
+        { seq: 3, class: "turn_failed", code: null },
+      ]);
+      assert.deepEqual(
+        yield* sql`SELECT json_extract(signature,'$[2]') kind,events,overflow
+        FROM failure_daily ORDER BY kind`,
+        [
+          { kind: "tool_not_executed", events: 1, overflow: 1 },
+          { kind: "turn_failed", events: 2, overflow: 0 },
+        ],
+      );
+      yield* sql`INSERT INTO orchestration_v2_projection_turn_items
+        (turn_item_id, thread_id, run_id, ordinal, type, status, updated_at, payload_json)
+        VALUES ('after','t','run',4,'dynamic_tool','running','2026-12-20','{}')`;
+      yield* sql`UPDATE orchestration_v2_projection_turn_items SET status='failed',
+        payload_json='{"toolNonExecutionKind":"hook"}' WHERE turn_item_id='after'`;
+      assert.deepEqual(
+        yield* sql`SELECT class,code FROM failure_events WHERE attempt_id='turn:after'`,
+        [{ class: "tool_not_executed", code: "hook" }],
+      );
+    }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: ":memory:" }))),
+  );
+
+  it.effect(
+    "reclassifies a denied MCP tool error and keeps a row the new class would oversize",
+    () =>
+      Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        yield* runMigrations({ toCodeShipMigrationInclusive: 105 });
+        yield* sql`DROP TRIGGER failure_turn_0`;
+        yield* sql`DROP TRIGGER failure_turn_1`;
+        yield* sql`INSERT INTO orchestration_v2_projection_turn_items
+        (turn_item_id, thread_id, run_id, ordinal, type, status, updated_at, payload_json)
+        VALUES ('mcp','t','run',1,'dynamic_tool','failed','2026-12-20','{"toolNonExecutionKind":"hook"}'),
+          ('big','t','run',2,'command_execution','failed','2026-12-20','{"toolNonExecutionKind":"hook"}')`;
+        yield* sql`INSERT INTO failure_events(attempt_id,producer,stage,class,code,occurred_at,evidence)
+        VALUES('turn:mcp','codeship','dynamic_tool','contract_violation','mcp_is_error','2026-12-20',
+          json_object('threadId','t','turnItemId','mcp','runId','run'))`;
+        // The row sits 2 bytes under the cap, and the longer class and code would add 10.
+        const evidence = { threadId: "t", turnItemId: "big", runId: "run", pad: "" };
+        const fixed = "turn:big".length + "codeship".length + "command_execution".length;
+        const pad =
+          32766 - fixed - "turn_failed[masked]{}{}".length - JSON.stringify(evidence).length;
+        yield* sql`INSERT INTO failure_events(attempt_id,producer,stage,class,occurred_at,evidence)
+        VALUES('turn:big','codeship','command_execution','turn_failed','2026-12-20',
+          ${JSON.stringify({ ...evidence, pad: "x".repeat(pad) })})`;
+        const moved = [
+          { seq: 1, class: "tool_not_executed", code: "hook" },
+          { seq: 2, class: "turn_failed", code: null },
+        ];
+        const totals = [
+          { signature: '["codeship","command_execution","turn_failed",null]', events: 1 },
+          { signature: '["codeship","dynamic_tool","tool_not_executed","hook"]', events: 1 },
+        ];
+        yield* runMigrations();
+        assert.deepEqual(yield* sql`SELECT seq,class,code FROM failure_events ORDER BY seq`, moved);
+        assert.deepEqual(
+          yield* sql`SELECT signature,events FROM failure_daily ORDER BY signature`,
+          totals,
+        );
+        yield* sql`DELETE FROM codeship_migrations WHERE migration_id=106`;
+        yield* runMigrations();
+        assert.deepEqual(yield* sql`SELECT seq,class,code FROM failure_events ORDER BY seq`, moved);
+        assert.deepEqual(
+          yield* sql`SELECT signature,events FROM failure_daily ORDER BY signature`,
+          totals,
+        );
+      }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: ":memory:" }))),
+  );
+
   it.effect("counts failure records retention removed before the ledger kept evidence", () =>
     Effect.gen(function* () {
       const sql = yield* SqlClient.SqlClient;

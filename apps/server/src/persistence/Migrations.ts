@@ -243,6 +243,7 @@ import CodeShipMigration0102 from "./CodeShipMigrations/102_CommandAssertions.ts
 import CodeShipMigration0103 from "./CodeShipMigrations/103_UndeliveredSubagentsIndex.ts";
 import CodeShipMigration0104 from "./CodeShipMigrations/104_SubagentsDropInheritedIssues.ts";
 import CodeShipMigration0105 from "./CodeShipMigrations/105_RepoSlotReservations.ts";
+import CodeShipMigration0106 from "./CodeShipMigrations/106_ToolNonExecutionReceipts.ts";
 
 const migrationEntries = [
   [1, "OrchestrationEvents", Migration0001],
@@ -473,6 +474,7 @@ const codeShipMigrationEntries = [
   [103, "UndeliveredSubagentsIndex", CodeShipMigration0103],
   [104, "SubagentsDropInheritedIssues", CodeShipMigration0104],
   [105, "RepoSlotReservations", CodeShipMigration0105],
+  [106, "ToolNonExecutionReceipts", CodeShipMigration0106],
 ] as const;
 
 export const codeShipMigrationManifest = codeShipMigrationEntries.map(
