@@ -13,7 +13,7 @@ import type * as SqlError from "effect/sql/SqlError";
 
 /** How long a chat offered a free slot has to take it before the slot goes to the next in line. */
 export const OFFER_HOLD = Duration.minutes(30);
-/** How long a reservation waits without a free slot or a retry that renews it. */
+/** How long a reservation waits without room or a retry that renews it. */
 export const RESERVATION_LAPSE = Duration.hours(24);
 
 /**
@@ -33,7 +33,7 @@ export interface SlotReservation {
   readonly scopeKey: string;
   readonly checkoutPath?: string;
   readonly createsWorktree: boolean;
-  /** This machine was full when it was last judged, so it holds a seat here besides its slot. */
+  /** Shadow mode: this machine was full when it was last judged, so it holds a seat besides its slot. */
   readonly waitsForSeat: boolean;
   /** Its place in line, kept when a refused retry renews it. */
   readonly sinceMs: number;
@@ -54,7 +54,10 @@ const expiresAtMs = (reservation: SlotReservation): number =>
 export const isLive = (reservation: SlotReservation, nowMs: number) =>
   expiresAtMs(reservation) > nowMs;
 
-/** A place refused for its repository alone leaves seats to other repositories until its offer. */
+/**
+ * Shadow mode: a place refused for its repository alone leaves seats to other repositories until
+ * its offer. Enforce mode asks main's health instead (`RepoConcurrencyAdmission`).
+ */
 export const holdsSeat = (reservation: SlotReservation): boolean =>
   reservation.waitsForSeat || reservation.offeredAtMs !== undefined;
 
@@ -89,6 +92,13 @@ export class RepoSlotReservations extends Context.Service<
       request: SlotReservationRequest,
       nowMs: number,
     ) => Effect.Effect<SlotReservation>;
+    /** Keeps the chat's live place for a launch refused for other reasons, and asks for a new offer. */
+    readonly renew: (
+      requesterThreadId: ThreadId,
+      projectId: ProjectId,
+      scopeKey: string | undefined,
+      nowMs: number,
+    ) => Effect.Effect<SlotReservation | undefined>;
     /** Removes and returns the chat's reservation for this launch in the project, if it has one. */
     readonly take: (
       requesterThreadId: ThreadId,
@@ -288,6 +298,20 @@ const make = Effect.fn("RepoSlotReservations.make")(function* (options?: {
     return reservation;
   }, permit.withPermits(1));
 
+  const renew = Effect.fn("RepoSlotReservations.renew")(function* (
+    requesterThreadId: ThreadId,
+    projectId: ProjectId,
+    scopeKey: string | undefined,
+    nowMs: number,
+  ) {
+    const existing = byKey.get(keyOf(requesterThreadId, projectId, scopeKey));
+    if (existing === undefined || !isLive(existing, nowMs)) return undefined;
+    const { offeredAtMs: _offeredAtMs, ...place } = existing;
+    const renewed: SlotReservation = { ...place, renewedAtMs: nowMs };
+    yield* save(renewed);
+    return renewed;
+  }, permit.withPermits(1));
+
   const remove = Effect.fnUntraced(function* (
     requesterThreadId: ThreadId,
     projectId: ProjectId,
@@ -343,6 +367,7 @@ const make = Effect.fn("RepoSlotReservations.make")(function* (options?: {
   return RepoSlotReservations.of({
     list,
     register,
+    renew,
     take,
     restore,
     offer: Effect.fn("RepoSlotReservations.offer")((reservation, nowMs, tell) =>

@@ -18,6 +18,7 @@ import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
+import { ChildProcessSpawner } from "effect/process";
 import * as Ref from "effect/Ref";
 import * as TestClock from "effect/testing/TestClock";
 
@@ -226,7 +227,7 @@ describe("RepoSlotReservationWaker", () => {
     }).pipe(Effect.provide(harness.layer));
   });
 
-  it.effect("tells the chat when its wait lapses without a free slot", () => {
+  it.effect("tells the chat when its wait lapses without room for the launch", () => {
     const harness = makeHarness({ allowed: false });
     return Effect.gen(function* () {
       const reservations = yield* RepoSlotReservations.RepoSlotReservations;
@@ -533,6 +534,8 @@ describe("RepoSlotReservationWaker with live RepoConcurrencyAdmission", () => {
     readonly seats?: string;
     readonly limit?: number;
     readonly peerRepoCount?: number;
+    /** Runs in enforce mode, with this state of main's checks. */
+    readonly main?: { readonly state: string };
   }) => {
     const dispatched: Array<OrchestrationV2ServerCommand> = [];
     const threads = new Map<ThreadId, OrchestrationV2AppThread>();
@@ -674,11 +677,14 @@ describe("RepoSlotReservationWaker with live RepoConcurrencyAdmission", () => {
       ConfigProvider.layer(
         ConfigProvider.fromEnv({
           env: {
-            T3CODE_IMPLEMENTATION_ADMISSION: "shadow",
+            T3CODE_IMPLEMENTATION_ADMISSION: input.main === undefined ? "shadow" : "enforce",
             T3CODE_MACHINE_IMPLEMENTATION_SLOTS: input.seats ?? TEST_MACHINE_SEATS,
           },
         }),
       ),
+      Layer.mock(ChildProcessSpawner.ChildProcessSpawner)({
+        string: () => Effect.sync(() => input.main?.state ?? "PENDING"),
+      }),
     );
     const layer = Layer.mergeAll(
       SecureRandom.layerWebCrypto,
@@ -877,7 +883,10 @@ describe("RepoSlotReservationWaker with live RepoConcurrencyAdmission", () => {
         yield* sweepOnce;
         assert.strictEqual(harness.dispatched.length, 1);
         const [wake] = harness.dispatched;
-        assert.match(wake?.type === "message.dispatch" ? wake.text : "", /A machine seat is free/);
+        assert.match(
+          wake?.type === "message.dispatch" ? wake.text : "",
+          /There is room for the launch for AB#13471/,
+        );
         harness.startTurn(blocker);
         const retry = yield* admission.withReservation(
           {
@@ -892,6 +901,72 @@ describe("RepoSlotReservationWaker with live RepoConcurrencyAdmission", () => {
         );
         assert.isTrue(retry.admitted);
         assert.strictEqual(retry.decision.joinsUnitOf, blocker);
+        assert.deepEqual(yield* reservations.list, []);
+      }).pipe(Effect.provide(harness.layer), withIsolatedMachineChecks);
+    },
+  );
+
+  it.effect(
+    "keeps a blocker's seat and offers it again when main turns red and green between sweeps (enforce mode)",
+    () => {
+      const main = { state: "SUCCESS" };
+      const harness = makeLiveHarness({ seats: "2", main });
+      const busy = ThreadId.make("thread:busy-other");
+      const blocker = ThreadId.make("thread:blocker-worktree");
+      harness.addThread(busy, { projectId: OTHER_PROJECT });
+      harness.addThread(blocker, { projectId: PROJECT, worktreePath: "/wt/blocker" });
+      harness.startTurn(busy);
+      harness.startTurn(blocker);
+      const mainTurns = (state: "SUCCESS" | "FAILURE") =>
+        Effect.suspend(() => {
+          main.state = state;
+          return TestClock.adjust("1 minute");
+        });
+
+      return Effect.gen(function* () {
+        const admission = yield* RepoConcurrencyAdmission.RepoConcurrencyAdmission;
+        const reservations = yield* RepoSlotReservations.RepoSlotReservations;
+        const launch = admission.withReservation(
+          {
+            projectId: PROJECT,
+            requesterThreadId: blocker,
+            priority: "blocker",
+            scopeKey: "AB#13471",
+            createsWorktree: true,
+          },
+          () => Effect.void,
+        );
+        assert.strictEqual((yield* launch).decision.gateFailure, "machine_full");
+        harness.stopTurn(blocker);
+
+        // A sweep judges the launch while main is red, then main turns green and both seats free.
+        yield* mainTurns("FAILURE");
+        yield* sweepOnce;
+        assert.deepEqual(harness.dispatched, []);
+        yield* mainTurns("SUCCESS");
+        harness.stopTurn(busy);
+        const ordinary = yield* admission.withReservation(
+          { projectId: PROJECT, requesterThreadId: ThreadId.make("thread:ordinary") },
+          () => Effect.void,
+        );
+        assert.isFalse(ordinary.admitted);
+        assert.strictEqual(ordinary.decision.reservedAhead, 2);
+        yield* sweepOnce;
+        assert.strictEqual(harness.dispatched.length, 1);
+
+        // The woken chat meets red main: it is told of its place and offered it once more.
+        harness.startTurn(blocker);
+        yield* mainTurns("FAILURE");
+        const refused = yield* launch;
+        assert.strictEqual(refused.decision.gateFailure, "main_red");
+        assert.isDefined(refused.decision.reservation);
+        yield* sweepOnce;
+        assert.strictEqual(harness.dispatched.length, 1);
+        yield* mainTurns("SUCCESS");
+        yield* sweepOnce;
+        assert.strictEqual(harness.dispatched.length, 2);
+
+        assert.isTrue((yield* launch).admitted);
         assert.deepEqual(yield* reservations.list, []);
       }).pipe(Effect.provide(harness.layer), withIsolatedMachineChecks);
     },

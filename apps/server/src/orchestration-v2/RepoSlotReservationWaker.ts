@@ -14,8 +14,8 @@ import * as Orchestrator from "./Orchestrator.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
 
 /**
- * How often waiting reservations are checked against their repository. Ordinary starts already
- * leave the reserved slot free, so this only bounds how late the waiting chat hears of it.
+ * How often waiting reservations are checked for room. Ordinary starts already leave it to them,
+ * so this only bounds how late the waiting chat hears of it.
  */
 const SWEEP_INTERVAL = Duration.seconds(30);
 
@@ -28,10 +28,10 @@ const retryHint = (reservation: Reservation) =>
   `capPriority: "blocker" and scopeKey: ${JSON.stringify(reservation.scopeKey)}`;
 
 const offerText = (reservation: Reservation) =>
-  `${reservation.slots === 0 ? "A machine seat" : "A repository slot"} is free for ${describeWork(reservation)}. It is held for this chat for ${Duration.toMinutes(RepoSlotReservations.OFFER_HOLD)} minutes: retry the launch now with ${retryHint(reservation)}. Ordinary work cannot take it meanwhile.`;
+  `There is room for ${describeWork(reservation)}. It is held for this chat for ${Duration.toMinutes(RepoSlotReservations.OFFER_HOLD)} minutes: retry the launch now with ${retryHint(reservation)}. Ordinary work in that repository cannot take it meanwhile.`;
 
 const lapseText = (reservation: Reservation) =>
-  `Your place in line for ${describeWork(reservation)} lapsed after ${Duration.toHours(RepoSlotReservations.RESERVATION_LAPSE)} hours without a free slot. Retry the launch with ${retryHint(reservation)} if it is still needed; a refusal holds a new place.`;
+  `Your place in line for ${describeWork(reservation)} lapsed after ${Duration.toHours(RepoSlotReservations.RESERVATION_LAPSE)} hours without room for it. Retry the launch with ${retryHint(reservation)} if it is still needed; a refusal holds a new place.`;
 
 const infeasibleText = (
   reservation: Reservation,
@@ -55,15 +55,12 @@ const wakeContent = (
     case "offer":
       return {
         text: offerText(reservation),
-        summary:
-          reservation.slots === 0
-            ? "A machine seat is held for this chat"
-            : "A repository slot is held for this chat",
+        summary: "Room for a waiting launch is held for this chat",
       };
     case "lapse":
       return {
         text: lapseText(reservation),
-        summary: "The wait for a repository slot lapsed",
+        summary: "The wait for room for a launch lapsed",
       };
     case "infeasible":
       return {
@@ -74,8 +71,8 @@ const wakeContent = (
 };
 
 /**
- * Wakes the chat of each waiting blocker reservation, oldest first, once its repository has room
- * for it, and ends reservations whose chat is closed, whose offer expired, whose wait lapsed, or
+ * Wakes the chat of each waiting blocker reservation, oldest first, once its launch has room, and
+ * ends reservations whose chat is closed, whose offer expired, whose wait lapsed, or
  * whose launch no longer fits current capacity. Every open-chat ending dispatches its wake before
  * mutating or removing the place, so a failed wake retries on the next sweep.
  */

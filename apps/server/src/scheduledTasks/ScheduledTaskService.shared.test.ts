@@ -9,6 +9,7 @@ import {
   type ScheduledTaskRunCheck,
   ScheduledTaskUpsertInput,
 } from "@t3tools/contracts/scheduledTask";
+import * as ConfigProvider from "effect/ConfigProvider";
 import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
@@ -31,12 +32,15 @@ import * as ThreadManagementService from "../orchestration-v2/ThreadManagementSe
 import * as PeerLinks from "../peer/PeerLinks.ts";
 import * as PeerMcpClient from "../peer/PeerMcpClient.ts";
 import * as RepoConcurrencyAdmission from "../peer/RepoConcurrencyAdmission.ts";
+import * as RepoSlotReservations from "../peer/RepoSlotReservations.ts";
 import * as SecretRequests from "../secrets/SecretRequests.ts";
 import * as ManagedProjectFolders from "../project/ManagedProjectFolders.ts";
+import * as ProjectService from "../project/ProjectService.ts";
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
 import * as ManagedPolicy from "../policy/ManagedPolicy.ts";
 import * as Scheduler from "../scheduling/Scheduler.ts";
 import { ServerActivation } from "../serverActivation.ts";
+import * as HostResources from "../resourceTelemetry/HostResources.ts";
 import * as MemoryAdmission from "../resourceTelemetry/MemoryAdmission.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import * as RunConditionCheck from "./RunConditionCheck.ts";
@@ -3357,6 +3361,85 @@ it.effect.each(["no_work", "machine_full", "older_retry"] as const)(
             }),
           ),
         ),
+      );
+    }),
+);
+
+it.effect(
+  "lets an older schedule take the last seat beside one held for a waiting blocker launch",
+  () =>
+    Effect.gen(function* () {
+      const seatHeldForBlocker = Layer.effect(
+        RepoSlotReservations.RepoSlotReservations,
+        Effect.gen(function* () {
+          const reservations = yield* RepoSlotReservations.RepoSlotReservations;
+          yield* reservations.register(
+            {
+              requesterThreadId: ThreadId.make("thread:blocker"),
+              projectId: ProjectId.make(repoProject.id),
+              repositoryKeys: ["github.com/acme/repo"],
+              slots: 1,
+              seats: 1,
+              scopeKey: "AB#13471",
+              createsWorktree: true,
+              waitsForSeat: true,
+            },
+            NOW,
+          );
+          return reservations;
+        }),
+      ).pipe(Layer.provide(RepoSlotReservations.layerMemory));
+      // Two free seats: one belongs to the waiting blocker, so this task may not take the other.
+      const enforcedAdmission = RepoConcurrencyAdmission.layerLive().pipe(
+        Layer.provide(
+          Layer.mergeAll(
+            seatHeldForBlocker,
+            MemoryAdmission.layerTest(),
+            Layer.succeed(HostResources.WorkspaceStatFs, async () => ({
+              blocks: 2 * 1024 ** 3,
+              bsize: 1,
+              bavail: 1024 ** 3,
+            })),
+            Layer.mock(ProjectService.ProjectService)({
+              getWithRepositoryIdentity: (id) =>
+                Effect.succeedSome({
+                  id,
+                  workspaceRoot: repoProject.workspaceRoot,
+                  repositoryIdentity: { canonicalKey: repoProject.canonicalKey },
+                } as never),
+            }),
+            ConfigProvider.layer(
+              ConfigProvider.fromEnv({ env: { T3CODE_MACHINE_IMPLEMENTATION_SLOTS: "2" } }),
+            ),
+          ),
+        ),
+      );
+      yield* runScenario(
+        [HERE_ENVIRONMENT_ID, OTHER],
+        NO_RUN_THERE,
+        (scenario) =>
+          Effect.gen(function* () {
+            const { task } = yield* scenario.service.upsert(
+              upsertInput({
+                id: "scheduled-task:older",
+                schedule: { type: "interval", everyMs: HOUR_MS },
+              }),
+              ScheduledTaskService.CHANGED_IN_APP,
+            );
+            yield* scenario.sql`UPDATE scheduled_tasks SET repo_wait_key = ${repoProject.canonicalKey},
+              repo_wait_since = ${iso(NOW)} WHERE task_id = ${task.id}`;
+            yield* scenario.tick(NOW + MINUTE_MS + 15_000);
+            yield* scenario.settled;
+
+            expect(yield* Queue.size(scenario.launches)).toBe(0);
+            const { runs } = yield* scenario.service.listRuns({ id: SHARED_TASK_ID });
+            expect(runs).toMatchObject([{ skipReason: "older_retry" }]);
+          }),
+        { type: "interval", everyMs: MINUTE_MS },
+        yield* Ref.make(0),
+        undefined,
+        undefined,
+        enforcedAdmission,
       );
     }),
 );

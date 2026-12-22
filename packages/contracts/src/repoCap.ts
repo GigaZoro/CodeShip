@@ -14,8 +14,9 @@ export const RepoCapBypass = Schema.Literals([...RepoCapExemption.literals, "use
 export type RepoCapBypass = typeof RepoCapBypass.Type;
 
 /**
- * A Priority 1 or blocking launch. Refused at a full repository cap, it holds the next free slot
- * for the chat that asked, and ordinary starts leave room for it until that chat uses it.
+ * A Priority 1 or blocking launch. Refused at a full repository cap or on a full machine, it holds
+ * the next free slot or seat for the chat that asked, and ordinary starts leave room for it until
+ * that chat uses it.
  */
 export const RepoCapPriority = Schema.Literal("blocker");
 export type RepoCapPriority = typeof RepoCapPriority.Type;

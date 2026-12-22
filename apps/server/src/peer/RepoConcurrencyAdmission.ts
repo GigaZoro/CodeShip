@@ -183,13 +183,16 @@ export interface RepoConcurrencyDecision {
   readonly joinsOwnChildren?: true;
   /** A refused wake of a thread that holds no slot: one that holds a slot may still start. */
   readonly takesNewSlot?: true;
-  /** Slots, or on a full machine its seats, held for older blocker launches waiting in line. */
+  /**
+   * Held for older blocker launches waiting in line: seats in enforce mode or on a full machine,
+   * else repository slots.
+   */
   readonly reservedAhead?: number;
   /** A batch larger than this can never fit alongside this requester, even with no other starts. */
   readonly batchLimit?: number;
   /** This requester cannot hold a place because its own turn uses the only seat or slot. */
   readonly cannotHoldPlace?: true;
-  /** The place a refused blocker launch now holds in line for the next free slot. */
+  /** The place a refused blocker launch now holds in line for the next free slot or seat. */
   readonly reservation?: {
     readonly scopeKey: string;
     readonly since: string;
@@ -208,7 +211,10 @@ const DRAIN_RETRY_WINDOW = 2n * Duration.toNanosUnsafe(CAPACITY_RETRY);
 
 export type RepoConcurrencyPriorityFields =
   | {
-      /** A Priority 1 or blocking launch: refused at the cap, it holds the next free slot. */
+      /**
+       * A Priority 1 or blocking launch: refused at the cap or on a full machine, it holds the next
+       * free slot or seat.
+       */
       readonly priority: RepoCapPriority;
       /** Identifies the blocked launch so retries match and multiple waits never collide. */
       readonly scopeKey: string;
@@ -445,6 +451,26 @@ export function formatBatchLimitReason(
   return `This request needs ${decision.requestedCount} implementation slots. Split it into batches of at most ${decision.batchLimit}.`;
 }
 
+/** What a refused launch with a place in line has to know: what it holds and when to retry. */
+function describeHeldPlace(
+  decision: RepoConcurrencyDecision,
+  reservation: NonNullable<RepoConcurrencyDecision["reservation"]>,
+): string {
+  const repoLabel = decision.repoKey ?? "this repository";
+  const next = reservation.seatOnly === true ? "seat" : "slot";
+  const holds =
+    decision.gateFailure === "main_red" || decision.diskShortage !== undefined
+      ? `This launch keeps its place in line since ${reservation.since}, behind only older blocker launches. The server wakes this chat when the launch can start`
+      : `This launch holds the next free ${
+          reservation.seatOnly === true
+            ? "seat on this machine"
+            : decision.gateFailure === "machine_full"
+              ? `seat on this machine and slot in ${repoLabel}`
+              : `slot in ${repoLabel}`
+        } since ${reservation.since}, behind only older blocker launches: ordinary work cannot take it. The server wakes this chat when a ${next} is free`;
+  return `${holds}; retry the same call then, with capPriority: "blocker" and scopeKey: ${JSON.stringify(reservation.scopeKey)}. Do not poll. The place lapses at ${reservation.expiresAt} unless a refused retry renews it.`;
+}
+
 export function formatRepoConcurrencyFailure(
   decision: RepoConcurrencyDecision,
   options?: {
@@ -452,11 +478,13 @@ export function formatRepoConcurrencyFailure(
     readonly canHoldPlace?: boolean;
   },
 ): OrchestratorMcpFailure {
+  const heldPlace = decision.reservation && describeHeldPlace(decision, decision.reservation);
   if (decision.diskShortage) {
+    const shortage = HostResources.describeDiskShortage(decision.diskShortage);
     return new OrchestratorMcpFailure({
       code: "disk_full",
       freeBytes: decision.diskShortage.freeBytes,
-      message: HostResources.describeDiskShortage(decision.diskShortage),
+      message: heldPlace === undefined ? shortage : `${shortage} ${heldPlace}`,
     });
   }
   if (decision.memoryShortage !== undefined) {
@@ -508,29 +536,23 @@ export function formatRepoConcurrencyFailure(
     return known;
   });
   const holderDetails = holders.length === 0 ? "" : `\nSlot holders:\n${holders.join("\n")}`;
-  const repoLabel = decision.repoKey ?? "this repository";
   const next =
-    decision.reservation === undefined
-      ? `Free a slot before starting another implementation. Work that will not land takes no slot: pass a passive intent (research, review, plan, design or brainstorm). Pass capExemption: "broken_main" or "incident" only for broken-main fixes or money/production incidents.${
-          // No place in line helps while main is red, outside a repository, or when the chat itself takes the only seat/slot.
-          options?.canHoldPlace !== true ||
-          decision.gateFailure === "main_red" ||
-          decision.repoKey === null ||
-          decision.cannotHoldPlace === true
-            ? ""
-            : ' For a Priority 1 or blocking work item, retry with capPriority: "blocker" and a scopeKey to hold the next free slot.'
-        }`
-      : `This launch holds the next free ${
-          decision.reservation.seatOnly === true
-            ? "seat on this machine"
-            : decision.gateFailure === "machine_full"
-              ? `seat on this machine and slot in ${repoLabel}`
-              : `slot in ${repoLabel}`
-        } since ${decision.reservation.since}, behind only older blocker launches: ordinary work cannot take it. The server wakes this chat when a ${decision.reservation.seatOnly === true ? "seat" : "slot"} is free; retry the same call then, with capPriority: "blocker" and scopeKey: ${JSON.stringify(decision.reservation.scopeKey)}. Do not poll. The place lapses at ${decision.reservation.expiresAt} unless a refused retry renews it.`;
+    heldPlace ??
+    `Free a slot before starting another implementation. Work that will not land takes no slot: pass a passive intent (research, review, plan, design or brainstorm). Pass capExemption: "broken_main" or "incident" only for broken-main fixes or money/production incidents.${
+      // No place in line helps while main is red, outside a repository, or when the chat itself takes the only seat/slot.
+      options?.canHoldPlace !== true ||
+      decision.gateFailure === "main_red" ||
+      decision.repoKey === null ||
+      decision.cannotHoldPlace === true
+        ? ""
+        : ' For a Priority 1 or blocking work item, retry with capPriority: "blocker" and a scopeKey to hold the next free slot.'
+    }`;
   const release =
-    decision.reservation === undefined
+    heldPlace === undefined
       ? "Wait for running work to finish, land idle work, or settle or archive an abandoned thread. Retry after a pending worktree check has finished."
-      : "Meanwhile, land idle work or settle an abandoned thread to free a slot sooner.";
+      : decision.gateFailure === "main_red"
+        ? "Repairing main lets it start sooner; freeing a slot does not."
+        : "Meanwhile, land idle work or settle an abandoned thread to free a slot sooner.";
   return new OrchestratorMcpFailure({
     code: "repo_capacity_full",
     message: `${describeRepoConcurrencyFull(decision)} ${next} ${release}${holderDetails}`,
@@ -1448,6 +1470,7 @@ const make = Effect.fn("RepoConcurrencyAdmission.make")(function* (
     >,
     unitsByHead: ReadonlyMap<ThreadId, MachinePlacement.CountedUnit>,
     runningUnitsByHead: ReadonlyMap<ThreadId, MachinePlacement.CountedUnit>,
+    mainHealthOf: typeof mainHealthFor,
   ) {
     const nowMs = yield* Clock.currentTimeMillis;
     const overlaps = ({ repositoryKeys }: { readonly repositoryKeys: ReadonlyArray<string> }) =>
@@ -1469,23 +1492,34 @@ const make = Effect.fn("RepoConcurrencyAdmission.make")(function* (
         : undefined;
     const ahead = own === undefined ? waiting : waiting.slice(0, waiting.indexOf(own));
     const ownSinceMs = own?.sinceMs ?? Number.POSITIVE_INFINITY;
+    // Without a repository cap a waiting launch lacks only a seat, and it holds one until red main
+    // of its repository would refuse it anyway. A child joining its unit there passes red main.
+    const readHoldsSeat = (place: RepoSlotReservations.SlotReservation) => {
+      if (!enforce) return Effect.succeed(RepoSlotReservations.holdsSeat(place));
+      if (place.slots === 0) return Effect.succeed(true);
+      return Effect.map(mainHealthOf(place.repositoryKeys[0] ?? ""), (health) => health !== "red");
+    };
     const aheadWithWake = yield* Effect.forEach(ahead, (place) =>
-      MachinePlacement.readRequesterWakeDelta({
-        requesterThreadId: place.requesterThreadId,
-        targetKeys: overlaps(place) ? targetKeys : [],
-        unitsByHead,
-        runningUnitsByHead,
-        projections,
-        projects,
-        readRepositoryIdentity,
-      }).pipe(Effect.map((wake) => ({ place, wake }))),
+      Effect.all({
+        place: Effect.succeed(place),
+        holdsSeat: readHoldsSeat(place),
+        wake: MachinePlacement.readRequesterWakeDelta({
+          requesterThreadId: place.requesterThreadId,
+          targetKeys: overlaps(place) ? targetKeys : [],
+          unitsByHead,
+          runningUnitsByHead,
+          projections,
+          projects,
+          readRepositoryIdentity,
+        }),
+      }),
     );
     const seenSeatRequesters = new Set<ThreadId>();
     const seenSlotRequesters = new Set<ThreadId>();
     let seats = 0;
     let localSlots = 0;
-    for (const { place, wake } of aheadWithWake) {
-      if (RepoSlotReservations.holdsSeat(place)) {
+    for (const { place, holdsSeat, wake } of aheadWithWake) {
+      if (holdsSeat) {
         seats += place.seats;
         if (wake.seats > 0 && !seenSeatRequesters.has(place.requesterThreadId)) {
           seenSeatRequesters.add(place.requesterThreadId);
@@ -1543,6 +1577,14 @@ const make = Effect.fn("RepoConcurrencyAdmission.make")(function* (
   ) {
     const { scheduledPurpose } = input;
     const startedAtNanos = yield* Clock.monotonicTimeNanos;
+    // Read once a decision: were main to turn green between a waiting launch's place and the gate,
+    // the start would pass the gate without leaving that launch its seat.
+    const mainHealthRead = new Map<string, Effect.Success<ReturnType<typeof mainHealthFor>>>();
+    const mainHealthOf: typeof mainHealthFor = Effect.fnUntraced(function* (key) {
+      const health = mainHealthRead.get(key) ?? (yield* mainHealthFor(key));
+      mainHealthRead.set(key, health);
+      return health;
+    });
     const inFlight = inFlightForKeys(targetKeys);
     const pendingSeats = machineReservations;
     const inThisRepository = (keys: Iterable<string>) =>
@@ -1905,7 +1947,13 @@ const make = Effect.fn("RepoConcurrencyAdmission.make")(function* (
     const placesAhead =
       local.continues || (scheduledPurpose ?? "implementation") !== "implementation"
         ? undefined
-        : yield* readPlacesAhead(targetKeys, input, local.unitsByHead, local.runningUnitsByHead);
+        : yield* readPlacesAhead(
+            targetKeys,
+            input,
+            local.unitsByHead,
+            local.runningUnitsByHead,
+            mainHealthOf,
+          );
     const heldSeats = local.needed.seats > 0 ? (placesAhead?.seats ?? 0) : 0;
     const reserveForDrain =
       scheduledPurpose !== "drain" &&
@@ -1941,7 +1989,7 @@ const make = Effect.fn("RepoConcurrencyAdmission.make")(function* (
       targetKeys[0] !== undefined &&
       !enforcesDrainAdmission(scheduledPurpose) &&
       !(yield* isDraining)
-        ? yield* mainHealthFor(targetKeys[0])
+        ? yield* mainHealthOf(targetKeys[0])
         : undefined;
     const machineGate =
       machineMainHealth === undefined
@@ -2010,7 +2058,7 @@ const make = Effect.fn("RepoConcurrencyAdmission.make")(function* (
       fleetSeats += answer?.machineLimit ?? 0;
     }
     lastFleetSeats = fleetSeats;
-    const mainHealth = yield* mainHealthFor(targetKeys[0] ?? "");
+    const mainHealth = yield* mainHealthOf(targetKeys[0] ?? "");
     const gateFailure = yield* gateFailureOf(mainHealth);
     const limit = enforce
       ? budget.limit
@@ -2045,7 +2093,7 @@ const make = Effect.fn("RepoConcurrencyAdmission.make")(function* (
       wouldAdmit: gateFailure === null,
       fleetSeats,
       ...(enforce
-        ? {}
+        ? heldSeats > 0 && { reservedAhead: heldSeats }
         : {
             legacyAllowed,
             legacyLimit: limit,
@@ -2064,6 +2112,7 @@ const make = Effect.fn("RepoConcurrencyAdmission.make")(function* (
           repoKey: targetKeys[0] ?? null,
           breakdown: breakdown.slice(0, 1),
           ...(gateFailure && { gateFailure }),
+          ...(gateFailure === null && heldSeats > 0 && { reservedAhead: heldSeats }),
           ...unitFields(local),
         },
         local,
@@ -2313,10 +2362,42 @@ const make = Effect.fn("RepoConcurrencyAdmission.make")(function* (
   const restoreReservation = (taken: RepoSlotReservations.SlotReservation | undefined) =>
     reservations === undefined || taken === undefined ? Effect.void : reservations.restore(taken);
 
+  const heldReservation = (held: RepoSlotReservations.SlotReservation) => {
+    const { since, expiresAt } = RepoSlotReservations.toWire(held);
+    return {
+      scopeKey: held.scopeKey,
+      since,
+      expiresAt,
+      ...(enforce || held.slots === 0 ? { seatOnly: true as const } : {}),
+    };
+  };
+
   /**
-   * A blocker launch refused by the repository cap or a full machine holds its place in line. Other
-   * refusals (main red, memory, disk) do not end when a slot or a seat frees.
+   * Red main and a full disk do not end when a slot or a seat frees, so a launch they refuse takes
+   * no place. The place it already holds stays, to be offered again once the launch can start.
    */
+  const renewPlace = Effect.fnUntraced(function* (
+    input: RepoConcurrencyCheckInput,
+    decision: RepoConcurrencyDecision,
+  ) {
+    if (
+      reservations === undefined ||
+      input.requesterThreadId === undefined ||
+      input.priority !== "blocker" ||
+      input.reserveOnRefusal === false
+    ) {
+      return decision;
+    }
+    const held = yield* reservations.renew(
+      input.requesterThreadId,
+      input.projectId,
+      input.scopeKey,
+      yield* Clock.currentTimeMillis,
+    );
+    return held === undefined ? decision : { ...decision, reservation: heldReservation(held) };
+  });
+
+  /** A blocker launch refused by the repository cap or a full machine holds its place in line. */
   const holdPlace = Effect.fnUntraced(function* (
     input: RepoConcurrencyCheckInput,
     decision: RepoConcurrencyDecision,
@@ -2327,12 +2408,16 @@ const make = Effect.fn("RepoConcurrencyAdmission.make")(function* (
     if (
       reservations === undefined ||
       input.requesterThreadId === undefined ||
-      repositoryKeys.length === 0 ||
+      repositoryKeys.length === 0
+    ) {
+      return decision;
+    }
+    if (
       decision.gateFailure === "main_red" ||
       decision.memoryShortage !== undefined ||
       decision.diskShortage !== undefined
     ) {
-      return decision;
+      return yield* renewPlace(input, decision);
     }
     const feasibility = yield* checkFeasibility(input, needed, targets);
     if (feasibility.exceedsRaw || feasibility.exceedsForRequester) {
@@ -2361,7 +2446,7 @@ const make = Effect.fn("RepoConcurrencyAdmission.make")(function* (
       },
       yield* Clock.currentTimeMillis,
     );
-    const { since, expiresAt } = RepoSlotReservations.toWire(held);
+    const reservation = heldReservation(held);
     yield* Effect.logInfo("repo-slot-reservations.held", {
       requesterThreadId: held.requesterThreadId,
       projectId: held.projectId,
@@ -2370,17 +2455,9 @@ const make = Effect.fn("RepoConcurrencyAdmission.make")(function* (
       slots: held.slots,
       seats: held.seats,
       waitsForSeat: held.waitsForSeat,
-      since,
+      since: reservation.since,
     });
-    return {
-      ...decision,
-      reservation: {
-        scopeKey: held.scopeKey,
-        since,
-        expiresAt,
-        ...(held.slots === 0 ? { seatOnly: true as const } : {}),
-      },
-    } satisfies RepoConcurrencyDecision;
+    return { ...decision, reservation } satisfies RepoConcurrencyDecision;
   });
 
   const withReservation: RepoConcurrencyAdmission["Service"]["withReservation"] = Effect.fn(
@@ -2402,7 +2479,7 @@ const make = Effect.fn("RepoConcurrencyAdmission.make")(function* (
       });
     }
     const { targets, refusal } = yield* checkDisks(input, requestedCount);
-    if (refusal) return { admitted: false, decision: refusal };
+    if (refusal) return { admitted: false, decision: yield* renewPlace(input, refusal) };
     const unitHead = yield* unitHeadOf(input, requestedCount, targets);
     return yield* Effect.uninterruptibleMask((restore) => {
       let reservedSeats = 0;

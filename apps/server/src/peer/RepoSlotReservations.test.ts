@@ -78,6 +78,36 @@ it.effect("resets sinceMs when registering after OFFER_HOLD or RESERVATION_LAPSE
   }).pipe(Effect.provide(RepoSlotReservations.layerMemory)),
 );
 
+it.effect("renews a live place for a new offer without losing its turn, across restarts", () =>
+  Effect.gen(function* () {
+    const { requesterThreadId, projectId, scopeKey } = REQUEST;
+    const held = yield* afterRestart(({ register }) => register(REQUEST, 1_000));
+    yield* afterRestart(({ offer }) => offer(held, 2_000, Effect.succeed(true)));
+
+    const renewed = yield* afterRestart(({ renew }) =>
+      renew(requesterThreadId, projectId, scopeKey, 3_000),
+    );
+
+    assert.deepStrictEqual(renewed, { ...REQUEST, sinceMs: 1_000, renewedAtMs: 3_000 });
+    assert.deepStrictEqual(yield* afterRestart(({ list }) => list), [renewed!]);
+  }).pipe(Effect.provide(SqlitePersistence.layerMemory)),
+);
+
+it.effect("renews no place that is missing or has expired", () =>
+  Effect.gen(function* () {
+    const { requesterThreadId, projectId, scopeKey } = REQUEST;
+    const reservations = yield* RepoSlotReservations.RepoSlotReservations;
+    const held = yield* reservations.register(REQUEST, 1_000);
+    yield* reservations.offer(held, 1_000, Effect.succeed(true));
+    const before = yield* reservations.list;
+    const expired = 1_000 + Duration.toMillis(RepoSlotReservations.OFFER_HOLD);
+
+    assert.isUndefined(yield* reservations.renew(requesterThreadId, projectId, "AB#1", 2_000));
+    assert.isUndefined(yield* reservations.renew(requesterThreadId, projectId, scopeKey, expired));
+    assert.deepStrictEqual(yield* reservations.list, before);
+  }).pipe(Effect.provide(RepoSlotReservations.layerMemory)),
+);
+
 it.effect("orders same-millisecond reservations deterministically", () =>
   Effect.gen(function* () {
     const reservations = yield* RepoSlotReservations.RepoSlotReservations;

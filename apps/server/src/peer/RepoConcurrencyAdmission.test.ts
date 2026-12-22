@@ -619,6 +619,30 @@ const gateSettings = (mode: "enforce" | "shadow", seats: number) =>
     }),
   );
 
+const recordingJournal = (records: Array<Record<string, unknown>>) =>
+  Layer.succeed(AdmissionJournal.AdmissionJournal, {
+    recent: Effect.succeed([]),
+    record: (decision) => Effect.sync(() => void records.push(decision as Record<string, unknown>)),
+  });
+const recordingMainChecks = (
+  responses: string | Readonly<Record<string, string>>,
+  queried: Array<string>,
+) =>
+  Layer.mock(ChildProcessSpawner.ChildProcessSpawner)({
+    string: (command) =>
+      Effect.sync(() => {
+        const args = (command._tag === "StandardCommand" ? command.args : []).filter(
+          (arg): arg is string => typeof arg === "string",
+        );
+        const owner = args.find((arg) => arg.startsWith("owner="))?.slice("owner=".length);
+        const name = args.find((arg) => arg.startsWith("name="))?.slice("name=".length);
+        const repoKey =
+          owner !== undefined && name !== undefined ? `github.com/${owner}/${name}` : "unknown";
+        queried.push(repoKey);
+        return typeof responses === "string" ? responses : (responses[repoKey] ?? "PENDING");
+      }),
+  });
+
 describe("RepoConcurrencyAdmission.check", () => {
   it.effect("admits the same local batch with zero or three reachable peers", () =>
     Effect.gen(function* () {
@@ -764,30 +788,6 @@ describe("RepoConcurrencyAdmission.check", () => {
     }),
   );
 
-  const recordingJournal = (records: Array<Record<string, unknown>>) =>
-    Layer.succeed(AdmissionJournal.AdmissionJournal, {
-      recent: Effect.succeed([]),
-      record: (decision) =>
-        Effect.sync(() => void records.push(decision as Record<string, unknown>)),
-    });
-  const recordingMainChecks = (
-    responses: string | Readonly<Record<string, string>>,
-    queried: Array<string>,
-  ) =>
-    Layer.mock(ChildProcessSpawner.ChildProcessSpawner)({
-      string: (command) =>
-        Effect.sync(() => {
-          const args = (command._tag === "StandardCommand" ? command.args : []).filter(
-            (arg): arg is string => typeof arg === "string",
-          );
-          const owner = args.find((arg) => arg.startsWith("owner="))?.slice("owner=".length);
-          const name = args.find((arg) => arg.startsWith("name="))?.slice("name=".length);
-          const repoKey =
-            owner !== undefined && name !== undefined ? `github.com/${owner}/${name}` : "unknown";
-          queried.push(repoKey);
-          return typeof responses === "string" ? responses : (responses[repoKey] ?? "PENDING");
-        }),
-    });
   // No T3CODE_IMPLEMENTATION_ADMISSION: the default, enforce mode.
   const defaultModeSettings = (seats: number) =>
     ConfigProvider.layer(
@@ -5351,6 +5351,243 @@ describe("RepoConcurrencyAdmission blocker reservations (AB#13471)", () => {
       });
     },
   );
+
+  describe("in enforce mode", () => {
+    const TARGET_REPO = "github.com/gigazoro/codeship";
+    const elsewhere = { projectId: OTHER_PROJECT_ID, requesterThreadId: ORDINARY } as const;
+    /** `checks` answers the state of main's checks by repository; the server rereads it each minute. */
+    const enforcedLayer = (
+      dependencies: Parameters<typeof makeAdmissionDependencies>[0],
+      seats: string,
+      checks: Readonly<Record<string, string>> = {},
+    ) =>
+      layerFor({ ...dependencies, useDefaultAdmissionMode: true }, seats).pipe(
+        Layer.provide(recordingMainChecks(checks, [])),
+      );
+    const start = (launch: RepoConcurrencyAdmission.RepoConcurrencyCheckInput) =>
+      Effect.flatMap(RepoConcurrencyAdmission.RepoConcurrencyAdmission, (admission) =>
+        admission.withReservation(launch, () => Effect.void),
+      );
+    const places = Effect.flatMap(
+      RepoSlotReservations.RepoSlotReservations,
+      (reservations) => reservations.list,
+    );
+    const mainTurns = (checks: Record<string, string>, state: "SUCCESS" | "FAILURE") =>
+      Effect.suspend(() => {
+        checks[TARGET_REPO] = state;
+        return TestClock.adjust("1 minute");
+      });
+    /** A place for one launch in the target repository, last judged while a seat was free. */
+    const registerPlace = (place: Partial<RepoSlotReservations.SlotReservationRequest> = {}) =>
+      Effect.flatMap(RepoSlotReservations.RepoSlotReservations, (reservations) =>
+        reservations.register(
+          {
+            requesterThreadId: BLOCKER,
+            projectId: TARGET_PROJECT_ID,
+            repositoryKeys: [TARGET_REPO, "github.com/pingdotgg/t3code"],
+            slots: 1,
+            seats: 1,
+            scopeKey: "AB#12524",
+            createsWorktree: true,
+            waitsForSeat: false,
+            ...place,
+          },
+          0,
+        ),
+      );
+
+    it.effect("gives the next freed seat to the oldest waiting blocker launch", () => {
+      const repository = makeFullRepository(2);
+      const newer = { ...blockerLaunch, requesterThreadId: ORDINARY };
+      return Effect.gen(function* () {
+        const refused = yield* start(blockerLaunch);
+        assert.strictEqual(refused.decision.gateFailure, "machine_full");
+        assert.isTrue(refused.decision.reservation?.seatOnly);
+        assert.match(
+          RepoConcurrencyAdmission.formatRepoConcurrencyFailure(refused.decision).message,
+          /holds the next free seat on this machine since/,
+        );
+
+        yield* TestClock.adjust("1 minute");
+        repository.freeOne();
+        for (const launch of [ordinaryLaunch, elsewhere, newer]) {
+          const other = yield* start(launch);
+          assert.isFalse(other.admitted);
+          assert.strictEqual(other.decision.reservedAhead, 1);
+        }
+
+        assert.isTrue((yield* start(blockerLaunch)).admitted);
+        assert.deepEqual(
+          (yield* places).map((place) => place.requesterThreadId),
+          [ORDINARY],
+        );
+      }).pipe(Effect.provide(enforcedLayer(repository, "2")));
+    });
+
+    it.effect("keeps the seat for a waiting blocker launch once red main turns green", () => {
+      const repository = makeFullRepository(2);
+      const checks: Record<string, string> = { [TARGET_REPO]: "SUCCESS" };
+      return Effect.gen(function* () {
+        const reservations = yield* RepoSlotReservations.RepoSlotReservations;
+        yield* start(blockerLaunch);
+        yield* mainTurns(checks, "FAILURE");
+        // What a sweep records while main is red: the launch no longer waits for a seat.
+        const [place] = yield* places;
+        yield* reservations.markWaitsForSeat(place!, false);
+
+        // No sweep has run since main turned green.
+        yield* mainTurns(checks, "SUCCESS");
+        repository.freeOne();
+
+        assert.isFalse((yield* start(ordinaryLaunch)).admitted);
+        assert.isFalse((yield* start(elsewhere)).admitted);
+        assert.isTrue((yield* start(blockerLaunch)).admitted);
+      }).pipe(Effect.provide(enforcedLayer(repository, "2", checks)));
+    });
+
+    it.effect("lets other repositories use the seat while main of the launch is red", () => {
+      const repository = makeFullRepository(2);
+      const checks: Record<string, string> = { [TARGET_REPO]: "SUCCESS" };
+      return Effect.gen(function* () {
+        yield* start(blockerLaunch);
+        yield* mainTurns(checks, "FAILURE");
+        repository.freeOne();
+
+        assert.strictEqual((yield* start(ordinaryLaunch)).decision.gateFailure, "main_red");
+        assert.isTrue((yield* start(elsewhere)).admitted);
+        assert.strictEqual((yield* places).length, 1);
+      }).pipe(Effect.provide(enforcedLayer(repository, "2", checks)));
+    });
+
+    it.effect("holds a seat for a child joining its unit even while main is red", () => {
+      const repository = makeFullRepository(1);
+      return Effect.gen(function* () {
+        yield* registerPlace({ slots: 0, delegatingThreadId: BLOCKER });
+
+        const other = yield* start(elsewhere);
+
+        assert.strictEqual(other.decision.gateFailure, "machine_full");
+        assert.strictEqual(other.decision.reservedAhead, 1);
+      }).pipe(Effect.provide(enforcedLayer(repository, "2", { [TARGET_REPO]: "FAILURE" })));
+    });
+
+    it.effect("judges a start and the places ahead of it by one reading of main", () => {
+      const checks: Record<string, string> = { [TARGET_REPO]: "FAILURE" };
+      const repository = {
+        ...makeFullRepository(1),
+        peerLinks: [makeLink(PEER_A_ID)],
+        onPeerCall: () => Effect.as(Effect.sleep("1200 millis"), { capacity: {} }),
+      };
+      return Effect.gen(function* () {
+        const admission = yield* RepoConcurrencyAdmission.RepoConcurrencyAdmission;
+        const checkAcrossPeerRead = Effect.gen(function* () {
+          const checking = yield* Effect.forkChild(admission.check(ordinaryLaunch));
+          yield* TestClock.adjust("1200 millis");
+          return yield* Fiber.join(checking);
+        });
+        yield* registerPlace();
+        assert.strictEqual((yield* checkAcrossPeerRead).gateFailure, "main_red");
+
+        // The reading of red main expires while the next check asks the linked machine.
+        checks[TARGET_REPO] = "SUCCESS";
+        yield* TestClock.adjust("58 seconds");
+        const across = yield* checkAcrossPeerRead;
+        const after = yield* checkAcrossPeerRead;
+
+        assert.strictEqual(across.gateFailure, "main_red");
+        assert.strictEqual(after.gateFailure, "machine_full");
+        assert.strictEqual(after.reservedAhead, 1);
+      }).pipe(Effect.provide(enforcedLayer(repository, "2", checks)));
+    });
+
+    it.effect.each([
+      { cause: "main", code: "repo_capacity_full", advice: /Repairing main lets it start sooner/ },
+      { cause: "disk", code: "disk_full", advice: /Free up space/ },
+    ] as const)(
+      "keeps an offered place and tells the chat when $cause refuses its retry",
+      ({ cause, code, advice }) => {
+        const repository = makeFullRepository(2);
+        const checks: Record<string, string> = { [TARGET_REPO]: "SUCCESS" };
+        let troubled = false;
+        const turn = (trouble: boolean) => {
+          troubled = trouble;
+          return mainTurns(checks, trouble && cause === "main" ? "FAILURE" : "SUCCESS");
+        };
+        const statfs = async () => ({
+          blocks: 2 * GIB,
+          bsize: 1,
+          bavail: troubled && cause === "disk" ? GIB / 2 : GIB,
+        });
+        return Effect.gen(function* () {
+          const reservations = yield* RepoSlotReservations.RepoSlotReservations;
+          const first = yield* start(blockerLaunch);
+          repository.freeOne();
+          const [offered] = yield* places;
+          yield* reservations.offer(offered!, 0, Effect.succeed(true));
+
+          yield* turn(true);
+          const retry = yield* start(blockerLaunch);
+          const failure = RepoConcurrencyAdmission.formatRepoConcurrencyFailure(retry.decision);
+
+          assert.strictEqual(failure.code, code);
+          assert.match(failure.message, advice);
+          assert.match(
+            failure.message,
+            /keeps its place in line since .*wakes this chat when the launch can start; retry the same call then, with capPriority: "blocker" and scopeKey: "AB#12524"/,
+          );
+          assert.strictEqual(retry.decision.reservation?.since, first.decision.reservation?.since);
+          assert.isUndefined((yield* places)[0]?.offeredAtMs);
+
+          // Longer than an offer is held: the place waits for the next one.
+          yield* TestClock.adjust("40 minutes");
+          yield* turn(false);
+          assert.isFalse((yield* start(elsewhere)).admitted);
+          assert.isTrue((yield* start(blockerLaunch)).admitted);
+        }).pipe(Effect.provide(enforcedLayer({ ...repository, statfs }, "2", checks)));
+      },
+    );
+
+    it.effect("takes no place for a launch that red main refuses first", () =>
+      Effect.gen(function* () {
+        const refused = yield* start(blockerLaunch);
+
+        assert.strictEqual(refused.decision.gateFailure, "main_red");
+        assert.isUndefined(refused.decision.reservation);
+        assert.deepEqual(yield* places, []);
+      }).pipe(
+        Effect.provide(enforcedLayer(makeFullRepository(1), "2", { [TARGET_REPO]: "FAILURE" })),
+      ),
+    );
+
+    it.effect("tells an admitted start how many seats it leaves to waiting blockers", () => {
+      const records: Array<Record<string, unknown>> = [];
+      return Effect.gen(function* () {
+        yield* registerPlace();
+
+        const admitted = yield* start(ordinaryLaunch);
+
+        assert.isTrue(admitted.admitted);
+        assert.strictEqual(admitted.decision.reservedAhead, 1);
+        assert.deepInclude(records.at(-1), { mode: "enforce", reservedAhead: 1 });
+      }).pipe(
+        Effect.provide(
+          enforcedLayer(makeFullRepository(1), "3").pipe(Layer.provide(recordingJournal(records))),
+        ),
+      );
+    });
+
+    it.effect("limits a blocker batch by the machine's seats, not by the repository cap", () =>
+      Effect.gen(function* () {
+        const batch = (requestedCount: number) => start({ ...blockerLaunch, requestedCount });
+
+        const oversized = yield* batch(9);
+        assert.strictEqual(oversized.decision.batchLimit, 8);
+        assert.deepEqual(yield* places, []);
+
+        assert.isTrue((yield* batch(8)).admitted);
+      }).pipe(Effect.provide(enforcedLayer(makeFullRepository(0), "8"))),
+    );
+  });
 });
 
 /** Every thread works in its project's repository, as without checkout identities. */
