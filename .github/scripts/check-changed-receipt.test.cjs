@@ -123,7 +123,8 @@ const withRoot = (run) => {
   try {
     run(root);
   } finally {
-    fs.rmSync(root, { recursive: true, force: true });
+    // Windows refuses to delete a folder another program still holds, as a virus scan does for a moment.
+    fs.rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
   }
 };
 
