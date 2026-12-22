@@ -6421,8 +6421,6 @@ it.effect.each([
       Effect.gen(function* () {
         const nativeFetch = yield* FetchHttpClient.Fetch;
         const seen: Array<[string | undefined, string]> = [];
-        const receiptSent = yield* Deferred.make<void>();
-        const replayed = yield* Deferred.make<void>();
         const fetch: typeof globalThis.fetch = async (input, init) => {
           const body =
             init?.body instanceof Uint8Array ? new TextDecoder().decode(init.body) : null;
@@ -6432,10 +6430,38 @@ it.effect.each([
           if (receipt === null) return nativeFetch(input, init);
           seen.push([rpc.params?.name, receipt]);
           if (strip && seen.length === 1) headers.delete("t3-delegate-receipt");
-          const response = await nativeFetch(input, { ...init, headers });
-          Deferred.doneUnsafe(seen.length === 1 ? receiptSent : replayed, Effect.void);
-          return response;
+          return nativeFetch(input, { ...init, headers });
         };
+        // The settle and each receipt replay go on after the box answers, and a replay passes
+        // over a task whose settle still runs, so the test waits for the span that ends each one.
+        const settleEnded = yield* Deferred.make<void>();
+        let nextReplay: Deferred.Deferred<void> | undefined;
+        const tracer = Tracer.make({
+          span(options) {
+            const span = new Tracer.NativeSpan(options);
+            const replay = options.name === "RemoteDelegation.replayReceipts";
+            const ended =
+              options.name === "RemoteDelegation.settleThere"
+                ? settleEnded
+                : replay
+                  ? nextReplay
+                  : undefined;
+            if (replay) nextReplay = undefined;
+            if (ended === undefined) return span;
+            const end = span.end.bind(span);
+            span.end = (endTime, exit) => {
+              end(endTime, exit);
+              Deferred.doneUnsafe(ended, Effect.void);
+            };
+            return span;
+          },
+        });
+        /** The end of the next receipt replay to start. */
+        const nextReplayEnded = Effect.gen(function* () {
+          const ended = yield* Deferred.make<void>();
+          nextReplay = ended;
+          return Deferred.await(ended);
+        });
         return yield* Effect.gen(function* () {
           const thread = yield* makeBoxThread;
           const remoteDatabase = settledCheckout
@@ -6452,10 +6478,7 @@ it.effect.each([
           const database = yield* SqlitePersistence.layerMemory.pipe(Layer.build);
           const result = "Checked the actual checkout.\n" + "x".repeat(22_000);
           const local = Context.get(database, SqlClient.SqlClient);
-          const drained = local`SELECT receipt FROM pending_delegate_result_receipts`.pipe(
-            Effect.tap(() => Effect.yieldNow),
-            Effect.repeat({ while: (rows) => rows.length > 0, times: 512 }),
-          );
+          const pending = local`SELECT receipt FROM pending_delegate_result_receipts`;
           const sql = remoteDatabase && Context.get(remoteDatabase, SqlClient.SqlClient);
           const linking = yield* Layer.build(layerLinkingEnvironment(laptop));
           const saved = yield* Effect.scoped(
@@ -6482,7 +6505,7 @@ it.effect.each([
               yield* Ref.set(thread.status, "completed");
               yield* Deferred.succeed(thread.finished, undefined);
               expect((yield* taskResult(a, delegated.taskId))?.result).toBe(result);
-              yield* Deferred.await(settledCheckout ? receiptSent : thread.settledOnce);
+              yield* Deferred.await(settleEnded);
               expect(yield* Ref.get(thread.settles)).toHaveLength(settledCheckout ? 0 : 1);
               if (sql) {
                 expect(
@@ -6513,13 +6536,16 @@ it.effect.each([
                   ),
                 ],
               ]);
-              if (!strip) expect(yield* drained).toEqual([]);
+              if (!strip) expect(yield* pending).toEqual([]);
               if (online) {
+                const replay = yield* nextReplayEnded;
                 yield* TestClock.adjust("31 minutes");
-                yield* Deferred.await(replayed);
-                expect(yield* drained).toEqual([]);
+                yield* replay;
+                expect(yield* pending).toEqual([]);
                 expect(seen).toEqual([seen[0], seen[0]]);
+                const quiet = yield* nextReplayEnded;
                 yield* TestClock.adjust("31 minutes");
+                yield* quiet;
                 expect(seen).toHaveLength(2);
                 expect(yield* Ref.get(thread.settles)).toHaveLength(0);
               }
@@ -6535,16 +6561,16 @@ it.effect.each([
             if (changed) {
               yield* local`UPDATE pending_delegate_result_receipts SET receipt=${"c".repeat(64)}`;
             }
+            const replay = yield* nextReplayEnded;
             const after = yield* makeLaptop(database, offers, linking);
             yield* after.remote.start();
+            yield* replay;
+            expect(yield* pending).toEqual([]);
             if (changed) {
-              expect(yield* drained).toEqual([]);
               expect(seen).toHaveLength(1);
               expect(yield* sql`SELECT run_id FROM delegate_result_receipts`).toEqual([]);
               return;
             }
-            yield* Deferred.await(replayed);
-            expect(yield* drained).toEqual([]);
             expect(seen).toEqual([seen[0], seen[0]]);
             expect(yield* Ref.get(thread.settles)).toHaveLength(0);
             expect(
@@ -6552,7 +6578,7 @@ it.effect.each([
             ).toEqual([{ run_id: boxRunId, fingerprint: seen[0]?.[1] }]);
             expect((yield* taskResult(after, saved.taskId))?.result).toBe(result);
           }
-        }).pipe(Effect.provideService(FetchHttpClient.Fetch, fetch));
+        }).pipe(Effect.provideService(FetchHttpClient.Fetch, fetch), Effect.withTracer(tracer));
       }),
     ).pipe(Effect.provide(NodeHttpServer.layerTest)),
 );

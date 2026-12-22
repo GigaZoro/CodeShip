@@ -1662,6 +1662,7 @@ const make = Effect.gen(function* () {
         // This read already follows durable storage. Losing the optional header must never
         // turn an acknowledgement into a second settlement of a reopened thread.
         return readForConfirmation(scope, remote, receipt).pipe(
+          Effect.tap(() => Effect.promise(() => new Promise((resolve) => setTimeout(resolve, 300)))), // REPRO-SLOW-WINDOWS
           Effect.tap(({ thread }) =>
             receipt && result.hasCheckout
               ? received(taskId, runId, receipt, thread).pipe(Effect.ignoreCause({ log: true }))
