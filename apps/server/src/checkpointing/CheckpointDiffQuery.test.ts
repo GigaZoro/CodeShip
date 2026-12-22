@@ -7,15 +7,21 @@ import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Path from "effect/Path";
 
+import { liveThreadShell } from "../mcp/McpToolAccess.testkit.ts";
 import { checkpointRefForScopeOrdinal } from "../orchestration-v2/CheckpointService.ts";
 import { OrchestratorProjectionError } from "../orchestration-v2/Orchestrator.ts";
 import type { ProjectionCheckpointContext } from "../orchestration-v2/ProjectionStore.ts";
 import * as ThreadManagement from "../orchestration-v2/ThreadManagementService.ts";
+import * as ProjectService from "../project/ProjectService.ts";
 import * as VcsDriverRegistry from "../vcs/VcsDriverRegistry.ts";
 import * as VcsProcess from "../vcs/VcsProcess.ts";
 import * as CheckpointDiffQuery from "./CheckpointDiffQuery.ts";
 import * as CheckpointStore from "./CheckpointStore.ts";
-import { CheckpointRefUnavailableError, CheckpointTurnRangeUnavailableError } from "./Errors.ts";
+import {
+  CheckpointRefUnavailableError,
+  CheckpointTurnRangeUnavailableError,
+  CheckpointWorkspacePathMissingError,
+} from "./Errors.ts";
 
 const threadId = ThreadId.make("thread:checkpoint-diff-v2");
 const firstRunId = RunId.make("run:checkpoint-diff-v2:1");
@@ -198,6 +204,142 @@ const layerStore = CheckpointStore.layer.pipe(
 const layerTest = Layer.merge(layerStore, layerVcsProcess).pipe(
   Layer.provideMerge(NodeServices.layer),
   Layer.provideMerge(NodeCrypto.layer),
+);
+
+it.effect(
+  "reads removed worktree diffs from the exact owning repositories without restoring files",
+  () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const process = yield* VcsProcess.VcsProcess;
+      const store = yield* CheckpointStore.CheckpointStore;
+      const root = yield* fs.realPath(
+        yield* fs.makeTempDirectoryScoped({ prefix: "t3-diff-gone-" }),
+      );
+      const project = path.join(root, "project");
+      const sibling = path.join(root, "shared");
+      const checkout = path.join(root, "worktrees", "project", "branch");
+      const trackedCheckout = path.join(checkout, "shared");
+      const git = (cwd: string, ...args: string[]) =>
+        process.run({ operation: "CheckpointDiffQuery.test.git", command: "git", cwd, args });
+      const capture = Effect.fnUntraced(function* (
+        repository: string,
+        cwd: string,
+        scopeId: CheckpointScopeId,
+      ) {
+        yield* fs.makeDirectory(repository);
+        yield* git(repository, "init");
+        yield* git(repository, "config", "user.email", "test@test.com");
+        yield* git(repository, "config", "user.name", "Test");
+        yield* git(repository, "commit", "--allow-empty", "-m", "initial");
+        yield* git(repository, "worktree", "add", "--detach", cwd);
+        const before = yield* checkpointRefForScopeOrdinal({ scopeId, ordinalWithinScope: 0 });
+        const after = yield* checkpointRefForScopeOrdinal({ scopeId, ordinalWithinScope: 1 });
+        yield* store.captureCheckpoint({ cwd, checkpointRef: before });
+        yield* fs.writeFileString(path.join(cwd, "change.txt"), path.basename(repository));
+        yield* store.captureCheckpoint({
+          cwd,
+          checkpointRef: after,
+          previousCheckpointRef: before,
+        });
+        return [before, after].map((ref, ordinalWithinScope) => ({
+          scopeId,
+          ordinalWithinScope,
+          ref,
+          runId: ordinalWithinScope === 0 ? null : firstRunId,
+          appRunOrdinal: ordinalWithinScope === 1 && scopeId === firstScopeId ? 1 : null,
+          status: "ready" as const,
+        }));
+      });
+      const main = yield* capture(project, checkout, firstScopeId);
+      const tracked = yield* capture(sibling, trackedCheckout, secondScopeId);
+      const shell = { ...liveThreadShell(threadId), worktreePath: checkout, branch: "feature" };
+      let trustedSibling = true;
+      let managed = true;
+      let rootMissing = false;
+      const query = yield* CheckpointDiffQuery.make.pipe(
+        Effect.provide(
+          Layer.merge(
+            Layer.mock(ThreadManagement.ThreadManagementService)({
+              getThreadShell: () => Effect.succeed(shell),
+              getCheckpointContext: () =>
+                Effect.succeed({
+                  runs: [{ id: firstRunId, ordinal: 1, status: "completed" }],
+                  checkpointScopes: [
+                    { id: firstScopeId, runId: firstRunId, kind: "root_run", cwd: checkout },
+                    {
+                      id: secondScopeId,
+                      runId: firstRunId,
+                      kind: "manual",
+                      cwd: trackedCheckout,
+                      repositoryPath: sibling,
+                    },
+                  ],
+                  checkpoints: [
+                    ...main.map((entry) =>
+                      rootMissing ? { ...entry, status: "missing" as const } : entry,
+                    ),
+                    ...tracked,
+                  ],
+                }),
+            }),
+            Layer.mock(ProjectService.ProjectService)({
+              workspaceScanDirectory: (cwd) =>
+                Effect.succeed(managed && cwd === checkout ? project : cwd),
+              getShell: () =>
+                Effect.succeedSome({
+                  id: shell.projectId,
+                  title: "Project",
+                  workspaceRoot: project,
+                  defaultModelSelection: null,
+                  scripts: [],
+                  trackedFolders: trustedSibling ? [{ name: "shared", path: sibling }] : [],
+                  createdAt: "2026-01-01T00:00:00Z",
+                  updatedAt: "2026-01-01T00:00:00Z",
+                }),
+            }),
+          ),
+        ),
+      );
+      const turn = query.getTurnDiff({ threadId, fromTurnCount: 0, toTurnCount: 1 });
+      const expected = yield* turn;
+      assert.include(expected.diff, "+project");
+      assert.include(expected.repositories?.[0]?.diff ?? "", "+shared");
+      yield* git(sibling, "worktree", "remove", "--force", trackedCheckout);
+      yield* git(project, "worktree", "remove", "--force", checkout);
+      yield* fs.writeFileString(path.join(project, "change.txt"), "unrelated working copy");
+      assert.deepEqual(yield* turn, expected);
+      assert.deepEqual(yield* query.getFullThreadDiff({ threadId, toTurnCount: 1 }), expected);
+      assert.isFalse(yield* fs.exists(checkout));
+      assert.strictEqual(
+        yield* fs.readFileString(path.join(project, "change.txt")),
+        "unrelated working copy",
+      );
+
+      yield* fs.makeDirectory(checkout);
+      assert.isTrue(yield* Effect.isFailure(turn));
+      yield* fs.remove(checkout, { recursive: true });
+      managed = false;
+      assert.instanceOf(yield* Effect.flip(turn), CheckpointWorkspacePathMissingError);
+      rootMissing = true;
+      assert.instanceOf(yield* Effect.flip(turn), CheckpointWorkspacePathMissingError);
+      managed = true;
+      assert.deepEqual((yield* turn).repositories, expected.repositories);
+      rootMissing = false;
+      trustedSibling = false;
+      assert.instanceOf(yield* Effect.flip(turn), CheckpointWorkspacePathMissingError);
+      trustedSibling = true;
+      yield* git(sibling, "update-ref", "-d", tracked[1]!.ref);
+      const missingTracked = yield* Effect.flip(turn);
+      assert.instanceOf(missingTracked, CheckpointRefUnavailableError);
+      assert.strictEqual(missingTracked.checkpoint, "to");
+      yield* git(project, "update-ref", "-d", main[0]!.ref);
+      const missingBase = yield* Effect.flip(turn);
+      assert.instanceOf(missingBase, CheckpointRefUnavailableError);
+      assert.strictEqual(missingBase.checkpoint, "from");
+      assert.isFalse(yield* fs.exists(checkout));
+    }).pipe(Effect.provide(layerTest)),
 );
 
 it.effect("shares the turn and full-thread diff budget across real Git batches", () =>

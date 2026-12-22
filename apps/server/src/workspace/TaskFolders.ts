@@ -841,6 +841,7 @@ const make = Effect.gen(function* () {
     const shortage = yield* checkWorkspaceDisk(
       options?.layoutRoot ? [options.layoutRoot, ...metadata] : metadata,
       destination,
+      Math.max(1, repositories.length),
     );
     if (shortage) {
       return yield* new TaskFolderError({

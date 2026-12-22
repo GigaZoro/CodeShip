@@ -12,6 +12,11 @@
       "import": "./src/machineCheckPolicy.ts",
       "require": "./src/machineCheckPolicy.ts"
     },
+    "./workspaceCapacity": {
+      "types": "./src/workspaceCapacity.ts",
+      "import": "./src/workspaceCapacity.ts",
+      "require": "./src/workspaceCapacity.ts"
+    },
     "./png": {
       "types": "./src/png.ts",
       "import": "./src/png.ts"

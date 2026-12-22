@@ -34,16 +34,29 @@ import {
 } from "../../../../scripts/lib/worktree-setup-proof.ts";
 import { WindowsWorktreeInspectionError } from "../../../../scripts/lib/windows-worktree-files.ts";
 import { layerRealGit } from "../orchestration-v2/ProviderTurnStartService.testkit.ts";
+import * as GitWorkflow from "../git/GitWorkflowService.ts";
+import { WorkspaceStatFs } from "../resourceTelemetry/HostResources.ts";
 import * as GitVcsDriver from "../vcs/GitVcsDriver.ts";
-import { makeDriverHoldingIndexRefresh } from "../vcs/GitVcsDriverCore.testkit.ts";
+import {
+  makeDriverHoldingIndexRefresh,
+  withGitFileProtocol,
+} from "../vcs/GitVcsDriverCore.testkit.ts";
+import {
+  canAutomaticallyPublish,
+  retireDeliveredBranch,
+  retireSavedWorkPin,
+} from "./worktreeProvenance.ts";
 import { workspacePathOverlaps } from "./workspaceLease.ts";
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
 import { WORKTREE_RELEASE_DIRECTORY } from "../config.ts";
 import { BackupLinks, isWorktreeEntryError } from "./worktreeBackup.ts";
 import { savedCacheDigest } from "./setupCacheBackup.ts";
+import { recoverSavedWork } from "./savedWorkRecovery.ts";
 import {
+  SAVED_WORK_PREFIX,
   WorktreeOwnershipStore,
   layer as WorktreeOwnershipStoreLayer,
+  savedWorkRef,
 } from "./WorktreeOwnershipStore.ts";
 import {
   WorktreeBackupBatchTimeout,
@@ -54,6 +67,7 @@ import {
   failureText,
   formatDarwinSymlinkLinkFailure,
   formatDirectoryMetadataProbeFailure,
+  inspectQueueCheckout,
   listWorktreeBackups,
   parseDarwinDirectoryListing,
   parseLinuxPaxDirectoryArchive,
@@ -62,6 +76,7 @@ import {
   recoverInterruptedWorktree,
   releaseHold,
   releasedWorktree,
+  restoreSavedWork,
 } from "./worktreeRelease.ts";
 
 type InspectorSpec = { readonly files?: true; readonly copyTo?: string };
@@ -486,6 +501,7 @@ const sealedCheckout = (
   options: {
     inPlace?: true;
     longRoot?: true;
+    disposableOwner?: string;
     createdBy?: GitVcsDriver.GitVcsDriver["Service"];
   } = {},
 ) =>
@@ -526,13 +542,16 @@ const sealedCheckout = (
       "-m",
       "base",
     );
-    if (options.createdBy) {
-      yield* options.createdBy.createWorktree({
-        cwd: project,
-        path: checkout,
-        refName: "main",
-        newRefName: "feature",
-      });
+    if (options.createdBy || options.disposableOwner) {
+      yield* (options.createdBy ?? gitDriver).createWorktree(
+        {
+          cwd: project,
+          path: checkout,
+          refName: "main",
+          newRefName: "feature",
+        },
+        options.disposableOwner ? { disposableOwner: options.disposableOwner } : undefined,
+      );
     } else yield* git(project, "worktree", "add", "-b", "feature", checkout);
     const modules = path.join(checkout, "node_modules");
     yield* fs.makeDirectory(modules);
@@ -596,6 +615,655 @@ const queuedCheckout = () =>
     yield* queueRelease(fixture);
     return { ...fixture, request: yield* readQueuedRequest(fixture.checkout) };
   });
+
+const savedCheckout = Effect.fn("test.savedCheckout")(function* (
+  multipleBatches = false,
+  automatic?: true,
+) {
+  const fixture = yield* sealedCheckout();
+  const { root, project, checkout, path, fs, git } = fixture;
+  if (multipleBatches) {
+    const file = new Uint8Array(5 * 1024 * 1024);
+    for (const name of ["first", "last"]) yield* fs.writeFile(path.join(checkout, name), file);
+    yield* git(checkout, "add", "first", "last");
+    yield* git(
+      checkout,
+      "-c",
+      "user.name=Test",
+      "-c",
+      "user.email=test@example.invalid",
+      "commit",
+      "-m",
+      "two batches",
+    );
+  }
+  const generation = "a".repeat(64);
+  const binding = yield* inspectQueueCheckout(checkout, "feature");
+  if (!binding) return yield* Effect.die("missing checkout");
+  const saveAt = (stateDir: string) =>
+    queueWorktreeRelease({
+      stateDir,
+      threadId: "thread",
+      runId: "finished",
+      worktreePath: checkout,
+      durableRef: savedWorkRef({ automatic, generation }, binding.head),
+      save: {
+        ...binding,
+        branch: "feature",
+        projectRoot: project,
+        projectId: receiptProject,
+        generation,
+        ...(automatic ? { automatic } : {}),
+      },
+    });
+  return { ...fixture, save: saveAt(path.join(root, "state")), saveAt, head: binding.head };
+});
+
+it.live("keeps an idle save publishable and retires its pin without a private origin", () =>
+  Effect.gen(function* () {
+    const { checkout, project, save, git, root, path } = yield* savedCheckout(false, true);
+    yield* save;
+    const request = yield* readQueuedRequest(checkout);
+    expect(request.durableRef.startsWith(SAVED_WORK_PREFIX + "idle/")).toBe(true);
+    expect(
+      yield* git(project, "for-each-ref", "--format=%(objectname)", "refs/t3/saved-origin/"),
+    ).toBe("");
+    const driver = yield* GitVcsDriver.GitVcsDriver;
+    expect(yield* canAutomaticallyPublish(driver, checkout, request.branch)).toBe(true);
+    const store = yield* WorktreeOwnershipStore;
+    const row = yield* store.getWorkspace(checkout);
+    expect(
+      yield* store.withdrawRelease({
+        worktreePath: checkout,
+        expectedRequestJson: row!.requestJson!,
+      }),
+    ).toBe(true);
+    expect(yield* retireSavedWorkPin(request, project, path.join(root, "state"))).toBe(true);
+    expect(
+      yield* git(
+        project,
+        "for-each-ref",
+        "--format=%(refname)",
+        SAVED_WORK_PREFIX,
+        "refs/t3/saved-origin/",
+      ),
+    ).toBe("");
+  }).pipe(Effect.provide(layerWorktreeReleaseTest), Effect.scoped),
+);
+
+it.live.each([
+  { when: "before its pin", write: "create refs/t3/saved-owner/", fault: "move-branch" },
+  { when: "after its pin and origin", write: "create refs/t3/saved-origin/", fault: "move-branch" },
+  {
+    when: "after its pin vanishes before verification",
+    write: "create refs/t3/saved-origin/",
+    fault: "delete-pin",
+  },
+  {
+    when: "after its pin moves to another commit",
+    write: "create refs/t3/saved-origin/",
+    fault: "move-pin",
+  },
+] as const)("leaves no private origin behind when a save is refused $when", ({ write, fault }) =>
+  Effect.gen(function* () {
+    const { checkout, project, save, git } = yield* savedCheckout();
+    let movedPinRef: string | undefined;
+    let movedPinCommit: string | undefined;
+    const moved = yield* save.pipe(
+      Effect.updateService(GitVcsDriver.GitVcsDriver, (driver) => ({
+        ...driver,
+        execute: (input) =>
+          driver.execute(input).pipe(
+            Effect.tap(() =>
+              input.stdin?.includes(write)
+                ? Effect.gen(function* () {
+                    const next = yield* git(
+                      checkout,
+                      "-c",
+                      "user.name=Test",
+                      "-c",
+                      "user.email=test@example.invalid",
+                      "commit-tree",
+                      "HEAD^{tree}",
+                      "-p",
+                      "HEAD",
+                      "-m",
+                      "moved during save",
+                    );
+                    const pinRef = input.stdin
+                      ?.split("\n")
+                      .find((line) => line.startsWith(`create ${SAVED_WORK_PREFIX}`))
+                      ?.split(" ")[1];
+                    if (fault === "move-branch") {
+                      yield* git(checkout, "update-ref", "refs/heads/feature", next);
+                    } else if (fault === "delete-pin" && pinRef) {
+                      yield* git(project, "update-ref", "-d", pinRef);
+                    } else if (fault === "move-pin" && pinRef) {
+                      movedPinRef = pinRef;
+                      movedPinCommit = next;
+                      yield* git(project, "update-ref", pinRef, next);
+                    }
+                  }).pipe(Effect.orDie)
+                : Effect.void,
+            ),
+          ),
+      })),
+      Effect.flip,
+    );
+    expect(String(moved)).not.toBe("");
+    expect(String(moved)).not.toContain("still pinned");
+    if (write === "create refs/t3/saved-origin/") {
+      expect(String(moved)).toContain("before the save was queued");
+    }
+    expect(
+      yield* git(project, "for-each-ref", "--format=%(refname)", "refs/t3/saved-origin/"),
+    ).toBe("");
+    if (fault === "move-pin") {
+      // Changed refs created concurrently must be preserved while the newly created origin is removed.
+      expect(yield* git(project, "rev-parse", movedPinRef!)).toBe(movedPinCommit);
+    } else {
+      expect(yield* git(project, "for-each-ref", "--format=%(refname)", SAVED_WORK_PREFIX)).toBe(
+        "",
+      );
+      expect(
+        yield* git(project, "for-each-ref", "--format=%(refname)", "refs/t3/saved-owner/"),
+      ).toBe("");
+      expect(
+        yield* canAutomaticallyPublish(yield* GitVcsDriver.GitVcsDriver, checkout, "feature"),
+      ).toBe(true);
+    }
+  }).pipe(Effect.provide(layerWorktreeReleaseTest), Effect.scoped),
+);
+
+it.live(
+  "retires an unpublished saved-owner claim on refusal so another home can save, while preserving pre-existing claims",
+  () =>
+    Effect.gen(function* () {
+      const { checkout, project, save, saveAt, git, fs, root, path } = yield* savedCheckout();
+      const dirtyFile = path.join(checkout, "dirty-after-intent.txt");
+      const refused = yield* save.pipe(
+        Effect.updateService(GitVcsDriver.GitVcsDriver, (driver) => ({
+          ...driver,
+          execute: (input) =>
+            driver
+              .execute(input)
+              .pipe(
+                Effect.tap(() =>
+                  input.stdin?.includes("create refs/t3/saved-owner/")
+                    ? fs.writeFileString(dirtyFile, "dirty\n").pipe(Effect.orDie)
+                    : Effect.void,
+                ),
+              ),
+        })),
+        Effect.flip,
+      );
+      expect(String(refused)).not.toBe("");
+      expect(
+        yield* git(project, "for-each-ref", "--format=%(refname)", "refs/t3/saved-owner/"),
+      ).toBe("");
+
+      // Remove the transient dirty file; a different home can now legitimately claim & save it.
+      yield* fs.remove(dirtyFile);
+      const otherState = path.join(root, "other-home-state");
+      expect(yield* saveAt(otherState)).toBeDefined();
+      const existingOwnerRef = yield* git(
+        project,
+        "for-each-ref",
+        "--format=%(refname) %(objectname)",
+        "refs/t3/saved-owner/",
+      );
+      expect(existingOwnerRef).not.toBe("");
+
+      // A refused retry from the same owner must preserve its pre-existing owner claim.
+      yield* saveAt(otherState).pipe(
+        Effect.updateService(GitVcsDriver.GitVcsDriver, (driver) => ({
+          ...driver,
+          execute: (input) =>
+            driver
+              .execute(input)
+              .pipe(
+                Effect.tap(() =>
+                  input.stdin?.includes("verify refs/t3/saved-owner/")
+                    ? fs.writeFileString(dirtyFile, "dirty-again\n").pipe(Effect.orDie)
+                    : Effect.void,
+                ),
+              ),
+        })),
+        Effect.flip,
+      );
+      yield* fs.remove(dirtyFile, { force: true });
+      expect(
+        yield* git(
+          project,
+          "for-each-ref",
+          "--format=%(refname) %(objectname)",
+          "refs/t3/saved-owner/",
+        ),
+      ).toBe(existingOwnerRef);
+    }).pipe(Effect.provide(layerWorktreeReleaseTest), Effect.scoped),
+);
+
+it.live(
+  "persists restored lastKnownHeadSha across wake and retires the obsolete recovery pin in Git",
+  () =>
+    Effect.gen(function* () {
+      const { checkout, project, save, git, head, root, path } = yield* savedCheckout({
+        automatic: true,
+      });
+      const stateDir = path.join(root, "state");
+      const store = yield* WorktreeOwnershipStore;
+      yield* save;
+      const queued = yield* store.getWorkspace(checkout);
+      expect(queued?.requestJson).toBeTruthy();
+      const claim = yield* store.claimRelease({
+        worktreePath: checkout,
+        stage: "releasing",
+        expectedRequestJson: queued!.requestJson!,
+      });
+      expect(claim.claimed).toBe(true);
+      if (!claim.claimed) return;
+      yield* git(project, "worktree", "remove", "--force", checkout);
+      expect(
+        yield* store.completeRelease({
+          worktreePath: checkout,
+          claimToken: claim.claimToken,
+          expectedRequestJson: queued!.requestJson!,
+        }),
+      ).toBe(true);
+      const released = yield* store.getWorkspace(checkout);
+      expect(released?.state).toBe("released");
+      expect(released?.lastKnownHeadSha).toBeNull();
+
+      const request = yield* decodeReleaseRequest(released!.requestJson!);
+      yield* recoverSavedWork(store, request, released!.requestJson!, project, false, () =>
+        Effect.succeed(null),
+      );
+      const afterRestore = yield* store.getWorkspace(checkout);
+      expect(afterRestore?.releaseStage).toBe("setup");
+      expect(afterRestore?.lastKnownHeadSha).toBe(head);
+
+      expect(
+        yield* store.setReleaseStage({
+          worktreePath: checkout,
+          state: "active",
+          releaseStage: null,
+          lastKnownHeadSha: head,
+          requestJson: null,
+          holdReason: null,
+          expectedReleaseStage: "setup",
+          expectedRequestJson: released!.requestJson!,
+        }),
+      ).toBe(true);
+      const active = yield* store.getWorkspace(checkout);
+      expect(active?.lastKnownHeadSha).toBe(head);
+      expect(yield* retireSavedWorkPin(request, project, stateDir)).toBe(true);
+      expect(yield* git(project, "for-each-ref", "--format=%(refname)", SAVED_WORK_PREFIX)).toBe(
+        "",
+      );
+    }).pipe(Effect.provide(layerWorktreeReleaseTest), Effect.scoped),
+);
+
+it.live(
+  "preserves a pre-existing pin while deleting only the newly created origin on refusal",
+  () =>
+    Effect.gen(function* () {
+      const { checkout, project, save, git } = yield* savedCheckout();
+      const head = yield* git(checkout, "rev-parse", "HEAD");
+      const preExistingPin = `${SAVED_WORK_PREFIX}${"a".repeat(64)}/${head}`;
+      yield* git(project, "update-ref", preExistingPin, head);
+      const moved = yield* save.pipe(
+        Effect.updateService(GitVcsDriver.GitVcsDriver, (driver) => ({
+          ...driver,
+          execute: (input) =>
+            driver.execute(input).pipe(
+              Effect.tap(() =>
+                input.stdin?.includes("create refs/t3/saved-origin/")
+                  ? Effect.gen(function* () {
+                      const next = yield* git(
+                        checkout,
+                        "-c",
+                        "user.name=Test",
+                        "-c",
+                        "user.email=test@example.invalid",
+                        "commit-tree",
+                        "HEAD^{tree}",
+                        "-p",
+                        "HEAD",
+                        "-m",
+                        "moved with existing pin",
+                      );
+                      yield* git(checkout, "update-ref", "refs/heads/feature", next);
+                    }).pipe(Effect.orDie)
+                  : Effect.void,
+              ),
+            ),
+        })),
+        Effect.flip,
+      );
+      expect(String(moved)).toContain("still pinned");
+      expect(yield* git(project, "rev-parse", preExistingPin)).toBe(head);
+      expect(
+        yield* git(project, "for-each-ref", "--format=%(refname)", "refs/t3/saved-origin/"),
+      ).toBe("");
+    }).pipe(Effect.provide(layerWorktreeReleaseTest), Effect.scoped),
+);
+
+it.live("claims a saved checkout before a backup and blocks competing homes", () =>
+  Effect.gen(function* () {
+    const { checkout, save, saveAt, git, head, root, path, fs } = yield* savedCheckout();
+    const admin = yield* git(checkout, "rev-parse", "--absolute-git-dir");
+    const common = yield* git(checkout, "rev-parse", "--path-format=absolute", "--git-common-dir");
+    yield* fs.writeFileString(path.join(admin, "gc.log"), "diagnostic");
+    const intent = yield* save.pipe(
+      Effect.updateService(GitVcsDriver.GitVcsDriver, (driver) => ({
+        ...driver,
+        execute: (input) =>
+          input.stdin?.includes("create refs/t3/saved-owner/")
+            ? Effect.gen(function* () {
+                const files = yield* fs.readDirectory(common).pipe(Effect.orDie);
+                expect(files.filter((name) => name.startsWith("t3-worktree-gc-"))).toEqual([]);
+                return yield* driver.execute(input);
+              })
+            : driver.execute(input),
+      })),
+    );
+    expect(intent).toBeDefined();
+    const refused = yield* Effect.flip(saveAt(path.join(root, "other-state")));
+    expect(String(refused)).toContain("another owner");
+    expect(
+      yield* git(checkout, "for-each-ref", "--format=%(objectname)", "refs/t3/saved-origin/"),
+    ).toBe(head);
+  }).pipe(Effect.provide(layerWorktreeReleaseTest), Effect.scoped),
+);
+
+it.live("proves the saved tree offline beside its destination and removes the trial", () =>
+  Effect.gen(function* () {
+    const { root, checkout, save, fs, path } = yield* savedCheckout(true);
+    const indexes = new Set<string>();
+    const disks = new Set<string>();
+    yield* save.pipe(
+      Effect.provideService(WorkspaceStatFs, async (dir) => {
+        disks.add(dir);
+        return { blocks: 100, bsize: 1024 * 1024, bavail: 6 };
+      }),
+      Effect.updateService(GitVcsDriver.GitVcsDriver, (driver) => ({
+        ...driver,
+        execute: (input) => {
+          const index = input.env?.GIT_INDEX_FILE;
+          if (index) {
+            expect(input.env).toMatchObject({ GIT_NO_LAZY_FETCH: "1", GIT_ALLOW_PROTOCOL: "" });
+            indexes.add(index);
+          }
+          return driver.execute(input);
+        },
+      })),
+    );
+    expect(indexes.size).toBeGreaterThan(0);
+    expect([...disks]).toEqual([root]);
+    for (const index of indexes) {
+      expect(path.dirname(path.dirname(index))).toBe(root);
+      expect(yield* fs.exists(path.dirname(index))).toBe(false);
+    }
+    expect((yield* readQueuedRequest(checkout)).savedWork).toBeDefined();
+  }).pipe(Effect.provide(layerWorktreeReleaseTest), Effect.scoped),
+);
+
+it.live("keeps a private origin after the saved pin rotates", () =>
+  Effect.gen(function* () {
+    const { checkout, save, git, head, root, path, project } = yield* savedCheckout();
+    const driver = yield* GitVcsDriver.GitVcsDriver;
+    for (const name of ["origin", "other"]) {
+      const remote = path.join(root, name + ".git");
+      yield* git(root, "init", "--bare", remote);
+      yield* git(project, "remote", "add", name, remote);
+    }
+    yield* git(checkout, "update-ref", "refs/remotes/origin/feature", head);
+    yield* save;
+    const request = yield* readQueuedRequest(checkout);
+    yield* git(checkout, "update-ref", "-d", request.durableRef, head);
+    expect(
+      yield* git(checkout, "for-each-ref", "--format=%(objectname)", "refs/t3/saved-origin/"),
+    ).toBe(head);
+    for (const name of ["origin", "other"])
+      expect(yield* git(checkout, "ls-remote", "--heads", name)).toBe("");
+    const publish = (name: string) => canAutomaticallyPublish(driver, checkout, "feature", name);
+    yield* git(
+      checkout,
+      "-c",
+      "user.name=Test",
+      "-c",
+      "user.email=test@example.invalid",
+      "commit",
+      "--allow-empty",
+      "-m",
+      "descendant",
+    );
+    expect(yield* publish("origin")).toBe(false);
+    yield* git(checkout, "push", "other", "HEAD:refs/heads/feature");
+    expect(yield* publish("other")).toBe(true);
+    expect(yield* publish("origin")).toBe(false);
+    const rewritten = yield* git(
+      project,
+      "-c",
+      "user.name=Test",
+      "-c",
+      "user.email=test@example.invalid",
+      "commit-tree",
+      "HEAD^{tree}",
+      "-m",
+      "rewritten",
+    );
+    yield* git(checkout, "reset", "--hard", rewritten);
+    expect(yield* publish("origin")).toBe(false);
+    expect(yield* git(checkout, "ls-remote", "--heads", "origin")).toBe("");
+  }).pipe(Effect.provide(layerWorktreeReleaseTest), withGitFileProtocol, Effect.scoped),
+);
+
+it.live.each([
+  "delivered",
+  "renamed",
+  "symbolic alias",
+  "another branch base",
+  "name reused",
+  "reuse during verification",
+  "unique reflog",
+  "custom config",
+] as const)("binds a disposable branch to the checkout the app created (%s)", (scenario) =>
+  Effect.gen(function* () {
+    const fixture = yield* sealedCheckout({ disposableOwner: "thread" });
+    const { checkout, project, git, head } = fixture;
+    if (scenario === "renamed") yield* git(checkout, "branch", "-m", "app/generated");
+    yield* queueRelease(fixture);
+    expect(
+      yield* git(project, "for-each-ref", "--format=%(objectname)", "refs/t3/disposable/"),
+    ).toBe(head);
+    const request = yield* readQueuedRequest(checkout);
+    expect(yield* retireDeliveredBranch(request, project)).toBe(false);
+    yield* git(project, "worktree", "remove", "--force", checkout);
+    if (scenario === "name reused") {
+      yield* git(project, "branch", "-D", "feature");
+      yield* git(project, "branch", "feature", head);
+    } else if (scenario === "unique reflog") {
+      const orphan = yield* git(
+        project,
+        "-c",
+        "user.name=Test",
+        "-c",
+        "user.email=test@example.invalid",
+        "commit-tree",
+        "HEAD^{tree}",
+        "-m",
+        "keep",
+      );
+      yield* git(project, "update-ref", "refs/heads/feature", orphan, head);
+      yield* git(project, "update-ref", "refs/heads/feature", head, orphan);
+    } else if (scenario === "custom config") {
+      yield* git(project, "config", "branch.feature.description", "customer notes");
+    } else if (scenario === "symbolic alias") {
+      yield* git(project, "symbolic-ref", "refs/heads/alias", "refs/heads/feature");
+    } else if (scenario === "another branch base") {
+      yield* git(project, "config", "branch.another.t3-merge-base", "feature");
+    }
+    const first = yield* retireDeliveredBranch(request, project).pipe(
+      Effect.updateService(GitVcsDriver.GitVcsDriver, (driver) => ({
+        ...driver,
+        execute: (input) =>
+          driver.execute(input).pipe(
+            Effect.tap(() =>
+              scenario === "reuse during verification" && input.args[0] === "worktree"
+                ? Effect.gen(function* () {
+                    yield* git(project, "branch", "-D", "feature");
+                    yield* git(project, "branch", "feature", head);
+                  }).pipe(Effect.orDie)
+                : Effect.void,
+            ),
+          ),
+      })),
+    );
+    const delivered = scenario === "delivered" || scenario === "renamed";
+    expect(first).toBe(delivered);
+    expect(yield* retireDeliveredBranch(request, project)).toBe(false);
+    expect(
+      yield* git(project, "for-each-ref", "--format=%(objectname)", "refs/heads/" + request.branch),
+    ).toBe(delivered ? "" : head);
+    if (scenario === "custom config")
+      expect(yield* git(project, "config", "branch.feature.description")).toBe("customer notes");
+    if (scenario === "delivered") {
+      const workflow = yield* GitWorkflow.GitWorkflowService;
+      yield* workflow.createWorktree(
+        { cwd: project, path: checkout, refName: "main", newRefName: "feature" },
+        {
+          releasedBranch: {
+            previousHead: request.head,
+            baseRef: "main",
+            durableRefs: [request.durableRef],
+          },
+        },
+      );
+      expect(yield* git(checkout, "rev-parse", "HEAD")).toBe(head);
+      expect(yield* git(checkout, "branch", "--show-current")).toBe("feature");
+      expect(yield* retireDeliveredBranch(request, project)).toBe(false);
+    }
+  }).pipe(Effect.provide(layerWorktreeReleaseTest), Effect.scoped),
+);
+
+it.live("reserves the full destination for restore even when a single batch fits", () =>
+  Effect.gen(function* () {
+    const { project, checkout, save, fs, git } = yield* savedCheckout(true);
+    yield* save;
+    const request = yield* readQueuedRequest(checkout);
+    yield* git(project, "worktree", "remove", "--force", checkout);
+    let reserved = false;
+    const attempt = restoreSavedWork(
+      request,
+      project,
+      false,
+      Effect.sync(() => (reserved = true)),
+    );
+    const shortage = yield* Effect.result(
+      attempt.pipe(
+        Effect.provideService(WorkspaceStatFs, async () => ({
+          blocks: 100,
+          bsize: 1024 * 1024,
+          bavail: 7,
+          volumeId: "volume",
+        })),
+      ),
+    );
+    expect(reserved).toBe(false);
+    expect(shortage).toMatchObject({ _tag: "Failure", failure: { reason: "disk_full" } });
+    expect(yield* fs.exists(checkout)).toBe(false);
+    yield* attempt.pipe(
+      Effect.provideService(WorkspaceStatFs, async () => ({
+        blocks: 100,
+        bsize: 1024 * 1024,
+        bavail: 12,
+        volumeId: "volume",
+      })),
+    );
+    expect(yield* git(checkout, "rev-parse", "HEAD")).toBe(request.head);
+  }).pipe(Effect.provide(layerWorktreeReleaseTest), Effect.scoped),
+);
+
+it.live.each(["withdrawn", "history", "wrong owner", "different home"] as const)(
+  "compacts a redundant saved pin only after its obligations end (%s)",
+  (scenario) =>
+    Effect.gen(function* () {
+      const { project, checkout, save, root, path, git, head } = yield* savedCheckout();
+      yield* save;
+      const request = yield* readQueuedRequest(checkout);
+      const stateDir = path.join(root, "state");
+      const retire = () =>
+        retireSavedWorkPin(
+          scenario === "wrong owner" ? { ...request, threadId: ThreadId.make("wrong") } : request,
+          project,
+          scenario === "different home" ? path.join(root, "other-state") : stateDir,
+        );
+      expect(yield* retire()).toBe(false);
+      if (scenario === "history") {
+        const old = yield* git(
+          project,
+          "-c",
+          "user.name=Test",
+          "-c",
+          "user.email=test@example.invalid",
+          "commit-tree",
+          "HEAD^{tree}",
+          "-m",
+          "preserve",
+        );
+        yield* git(project, "update-ref", "--create-reflog", request.durableRef, old, head);
+        yield* git(project, "update-ref", request.durableRef, head, old);
+      }
+      const store = yield* WorktreeOwnershipStore;
+      const row = yield* store.getWorkspace(checkout);
+      expect(
+        yield* store.withdrawRelease({
+          worktreePath: checkout,
+          expectedRequestJson: row!.requestJson!,
+        }),
+      ).toBe(true);
+      expect(yield* retire()).toBe(scenario === "withdrawn");
+      expect(yield* retire()).toBe(false);
+      expect(
+        yield* git(project, "for-each-ref", "--format=%(objectname)", request.durableRef),
+      ).toBe(scenario === "withdrawn" ? "" : head);
+      expect(
+        yield* git(project, "for-each-ref", "--format=%(objectname)", "refs/t3/saved-origin/"),
+      ).toBe(head);
+      expect(
+        yield* canAutomaticallyPublish(yield* GitVcsDriver.GitVcsDriver, checkout, request.branch),
+      ).toBe(false);
+    }).pipe(Effect.provide(layerWorktreeReleaseTest), Effect.scoped),
+);
+
+it.live("holds a saved checkout when the branch moves while reserving its return", () =>
+  Effect.gen(function* () {
+    const { project, checkout, save, fs, git, head } = yield* savedCheckout();
+    yield* save;
+    const request = yield* readQueuedRequest(checkout);
+    const moved = yield* git(
+      project,
+      "-c",
+      "user.name=Test",
+      "-c",
+      "user.email=test@example.invalid",
+      "commit-tree",
+      "HEAD^{tree}",
+      "-m",
+      "new work",
+    );
+    yield* git(project, "worktree", "remove", "--force", checkout);
+    const reserve = git(project, "update-ref", "refs/heads/feature", moved, head).pipe(
+      Effect.as(true),
+      Effect.orDie,
+    );
+    yield* Effect.flip(restoreSavedWork(request, project, false, reserve));
+    expect(yield* fs.exists(checkout)).toBe(false);
+    expect(yield* git(project, "rev-parse", "feature")).toBe(moved);
+    expect(yield* git(project, "rev-parse", request.durableRef)).toBe(head);
+  }).pipe(Effect.provide(layerWorktreeReleaseTest), Effect.scoped),
+);
 
 it.live.skipIf(isWindowsHost)(
   "retains metadata already on a tracked file when release is queued",
@@ -1965,6 +2633,122 @@ it.live.each([
     yield* queueRelease(fixture, "finished", alsoDurable ? { alsoDurable } : undefined);
     const request = yield* readQueuedRequest(checkout);
     expect(yield* releaseHold(request, project)).toBeNull();
+  }).pipe(Effect.provide(layerWorktreeReleaseTest), Effect.scoped),
+);
+
+it.live.each(["present", "missing"] as const)(
+  "checks every reflog tip and commit message beyond 256 commits (%s)",
+  (state) =>
+    Effect.gen(function* () {
+      const fixture = yield* sealedCheckout();
+      const { project, checkout, fs, path, admin, head, git } = fixture;
+      const driver = yield* GitVcsDriver.GitVcsDriver;
+      const archive = "refs/archive/history";
+      yield* driver.execute({
+        cwd: project,
+        operation: "test.importHistory",
+        args: ["fast-import", "--quiet"],
+        stdin: Array.from({ length: 300 }, (_, index) => {
+          const message = `draft ${index}\n`;
+          return [
+            `commit ${archive}`,
+            `committer Test <test@example.invalid> ${index + 1} +0000`,
+            `data ${message.length}`,
+            message,
+            ...(index === 0 ? [`from ${head}`] : []),
+            "",
+          ].join("\n");
+        }).join("\n"),
+      });
+      const commits = (yield* git(project, "rev-list", "--reverse", archive, "^" + head)).split(
+        "\n",
+      );
+      expect(commits).toHaveLength(300);
+      const log = path.join(admin, "logs", "HEAD");
+      const line = (hash: string) =>
+        `${head} ${hash} Test <test@example.invalid> 1 +0000\tcommit\n`;
+      const history = commits.map(line).join("");
+      yield* fs.writeFileString(log, history);
+      yield* fs.writeFileString(path.join(admin, "COMMIT_EDITMSG"), "draft 299\n");
+      const orphan = yield* git(
+        project,
+        "-c",
+        "user.name=Test",
+        "-c",
+        "user.email=test@example.invalid",
+        "commit-tree",
+        "HEAD^{tree}",
+        "-m",
+        "unpreserved",
+      );
+      if (state === "missing") {
+        yield* git(project, "branch", "preserved", archive);
+        yield* fs.writeFileString(log, history + line(orphan));
+        yield* fs.remove(checkout, { recursive: true });
+        yield* driver.pruneWorktrees({ cwd: project, path: checkout });
+        expect(yield* git(project, "rev-parse", "refs/archive/t3-orphaned/" + orphan)).toBe(orphan);
+        expect(yield* fs.exists(admin)).toBe(false);
+        return;
+      }
+      yield* queueRelease(fixture, "finished", { alsoDurable: [archive] });
+      const request = yield* readQueuedRequest(checkout);
+      expect(yield* releaseHold(request, project)).toBeNull();
+      yield* fs.writeFileString(log, history + line(orphan));
+      expect(yield* releaseHold(request, project)).toBe(
+        "worktree has commits outside the durable ref",
+      );
+    }).pipe(Effect.provide(layerWorktreeReleaseTest), Effect.scoped),
+);
+
+it.live("holds a reflog directory replaced during history inspection", () =>
+  Effect.gen(function* () {
+    const fixture = yield* sealedCheckout();
+    const { fs, path, project, checkout, admin, root } = fixture;
+    yield* queueRelease(fixture);
+    const request = yield* readQueuedRequest(checkout);
+    const logs = path.join(admin, "logs");
+    const backup = path.join(root, "old-logs");
+    let swapped = false;
+    const hold = yield* releaseHold(request, project).pipe(
+      Effect.provideService(FileSystem.FileSystem, {
+        ...fs,
+        readDirectory: (dir, options) =>
+          fs.readDirectory(dir, options).pipe(
+            Effect.tap(() =>
+              Effect.gen(function* () {
+                if (dir !== logs || swapped) return;
+                swapped = true;
+                yield* fs.rename(logs, backup);
+                yield* fs.makeDirectory(logs);
+                yield* fs.copyFile(path.join(backup, "HEAD"), path.join(logs, "HEAD"));
+              }),
+            ),
+          ),
+      }),
+    );
+    expect(swapped).toBe(true);
+    expect(hold).not.toBeNull();
+  }).pipe(Effect.provide(layerWorktreeReleaseTest), Effect.scoped),
+);
+
+it.live("preserves gc.log diagnostics before releasing and holds a changed log", () =>
+  Effect.gen(function* () {
+    const fixture = yield* sealedCheckout();
+    const { fs, path, project, checkout, admin } = fixture;
+    const log = path.join(admin, "gc.log");
+    const message = "warning: unreachable loose objects\n";
+    yield* fs.writeFileString(log, message);
+    yield* queueRelease(fixture);
+    const request = yield* readQueuedRequest(checkout);
+    expect(yield* releaseHold(request, project)).toBeNull();
+    const common = path.join(project, ".git");
+    const copy = (yield* fs.readDirectory(common)).find((file) =>
+      file.startsWith("t3-worktree-gc-"),
+    );
+    expect(yield* fs.readFileString(path.join(common, copy!))).toBe(message);
+    yield* fs.writeFileString(log, "different diagnostics\n");
+    expect(yield* releaseHold(request, project)).not.toBeNull();
+    expect(yield* fs.readFileString(path.join(common, copy!))).toBe(message);
   }).pipe(Effect.provide(layerWorktreeReleaseTest), Effect.scoped),
 );
 

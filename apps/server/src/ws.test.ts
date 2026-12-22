@@ -2161,6 +2161,22 @@ it.effect(
         });
         assert.equal(yield* Queue.take(exits), "Success");
         assert.equal(yield* park, "a workspace process started during inspection");
+        const config = yield* ServerConfigModule.ServerConfig;
+        const path = yield* Path.Path;
+        for (const suffix of ["feature", path.join("task", "child")]) {
+          yield* server.write(0, {
+            _tag: "Request",
+            id: RpcMessage.RequestId("managed-" + suffix),
+            tag: WS_METHODS.vcsRemoveWorktree,
+            payload: {
+              cwd: "/repo",
+              path: path.join(config.worktreesDir, "project", suffix),
+              force: true,
+            },
+            headers: Headers.empty,
+          });
+          assert.equal(yield* Queue.take(exits), "Failure");
+        }
         return seen;
       }, Effect.scoped);
 

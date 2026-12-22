@@ -2875,7 +2875,8 @@ it.layer(
         process.emitData("\x1b[?2004h");
         yield* Deferred.await(written);
         const command = process.writes[0]!;
-        expect(command).toContain('"$?"');
+        expect(command).toContain("$?");
+        expect(command).not.toContain("$status");
       }),
   );
 
@@ -3464,6 +3465,164 @@ it.layer(
       );
       expect(process.exitListenerCount).toBe(0);
     }).pipe(Effect.provide(TestClock.layer())),
+  );
+
+  it.effect(
+    "closeAndConfirmStopped waits for a SIGTERM-ignoring process to exit and blocks overlap until it does",
+    () =>
+      Effect.gen(function* () {
+        const { manager, ptyAdapter } = yield* createManager(5, {
+          processKillGraceMs: 1_000,
+        });
+        yield* manager.open(openInput({ terminalId: "setup-install" }));
+        const process = ptyAdapter.processes[0]!;
+        const sigkill = yield* Deferred.make<void>();
+        process.onKill = (signal) => {
+          if (signal === "SIGKILL") Deferred.doneUnsafe(sigkill, Effect.void);
+        };
+
+        // Even after a non-waiting close returns, a fast retry must wait for confirmed termination.
+        yield* manager.close({ threadId: "thread-1", terminalId: "setup-install" });
+
+        let confirmed: boolean | undefined;
+        const firstWait = yield* manager
+          .closeAndConfirmStopped({ threadId: "thread-1", terminalId: "setup-install" })
+          .pipe(
+            Effect.tap((result) =>
+              Effect.sync(() => {
+                confirmed = result;
+              }),
+            ),
+            Effect.forkChild({ startImmediately: true }),
+          );
+
+        // Still alive after SIGTERM grace and SIGKILL grace -> must report false, never allow overlap.
+        yield* TestClock.adjust("1 second");
+        yield* Deferred.await(sigkill);
+        expect(confirmed).toBeUndefined();
+        yield* TestClock.adjust("1 second");
+        expect(yield* Fiber.join(firstWait)).toBe(false);
+
+        // A second fast retry while the process still has not exited must also report false.
+        const secondWait = yield* manager
+          .closeAndConfirmStopped({ threadId: "thread-1", terminalId: "setup-install" })
+          .pipe(Effect.forkChild({ startImmediately: true }));
+        yield* TestClock.adjust("1 second");
+        expect(yield* Fiber.join(secondWait)).toBe(false);
+
+        // Once the process genuinely exits, confirmation succeeds immediately.
+        process.emitExit({ exitCode: 137, signal: 9 });
+        expect(
+          yield* manager.closeAndConfirmStopped({
+            threadId: "thread-1",
+            terminalId: "setup-install",
+          }),
+        ).toBe(true);
+        expect(process.exitListenerCount).toBe(0);
+      }).pipe(Effect.provide(TestClock.layer())),
+  );
+
+  it.effect(
+    "blocks ProjectSetupScriptRunner retry while a closed setup terminal stays alive and succeeds once exit is confirmed",
+    () =>
+      Effect.gen(function* () {
+        const { manager, ptyAdapter, baseDir } = yield* createManager(5, {
+          processKillGraceMs: 1_000,
+          subprocessInspector: () =>
+            Effect.succeed({ hasRunningSubprocess: false, childCommand: null, processIds: [] }),
+        });
+        yield* Effect.addFinalizer(() =>
+          Effect.sync(() => {
+            for (const p of ptyAdapter.processes) p.emitExit({ exitCode: 0, signal: null });
+          }),
+        );
+        const runner = yield* ProjectSetupScriptRunner.make.pipe(
+          Effect.provide(
+            Layer.mergeAll(
+              Layer.succeed(TerminalManager.TerminalManager, manager),
+              Layer.mock(ProjectService.ProjectService)({}),
+              Layer.mock(T3ProjectFileLoader.T3ProjectFileLoader)({
+                load: () => Effect.succeedNone,
+              }),
+              Layer.mock(ProjectionStore.ProjectionStoreV2)({
+                getThreadShell: () => Effect.succeed(null),
+              }),
+              ServerSettings.layerTest(),
+            ),
+          ),
+        );
+        const startSetup = (
+          overrides?: Partial<ProjectSetupScriptRunner.ProjectSetupScriptRunnerInput>,
+        ) =>
+          runner.runForThread({
+            threadId: "thread-1",
+            worktreePath: baseDir,
+            project: {
+              id: ProjectId.make("project-setup-overlap"),
+              workspaceRoot: baseDir,
+              scripts: [
+                {
+                  id: "install",
+                  name: "Install",
+                  command: "echo setup-ready",
+                  icon: "play",
+                  runOnWorktreeCreate: true,
+                },
+              ],
+            },
+            observeCompletion: {},
+            ...overrides,
+          });
+
+        const first = yield* startSetup();
+        if (first.status !== "started" || !first.cancel || !first.completion) {
+          return assert.fail("expected started setup");
+        }
+        const firstProcess = ptyAdapter.processes[0]!;
+        firstProcess.emitData("\r\n% \x1b[?2004h");
+        yield* TestClock.adjust("300 millis");
+        expect(firstProcess.writes).toHaveLength(1);
+
+        // Close the terminal while the underlying process ignores SIGTERM/SIGKILL (uncertain completion).
+        yield* manager.close({ threadId: "thread-1", terminalId: "setup-install" });
+        expect(yield* first.completion).toMatchObject({ exitCode: null });
+
+        // Cancellation confirmation and a fast retry must both refuse to overlap while firstProcess is still alive.
+        const cancelFiber = yield* first.cancel.pipe(Effect.forkChild({ startImmediately: true }));
+        yield* TestClock.adjust("1 second");
+        yield* TestClock.adjust("1 second");
+        expect(yield* Fiber.join(cancelFiber)).toBe(false);
+
+        const retryReachedClose = yield* Deferred.make<void>();
+        const blockedRetry = yield* startSetup({
+          beforeDispatch: () =>
+            Deferred.succeed(retryReachedClose, undefined).pipe(Effect.as(true)),
+        }).pipe(Effect.flip, Effect.forkChild({ startImmediately: true }));
+        // Wait for async disk space check before advancing TestClock for closeAndConfirmStopped.
+        yield* Deferred.await(retryReachedClose);
+        yield* Effect.yieldNow;
+        yield* TestClock.adjust("1 second");
+        expect((yield* Fiber.join(blockedRetry))._tag).toBe("ProjectSetupScriptOperationError");
+        expect(ptyAdapter.processes).toHaveLength(1);
+
+        // Once the prior process genuinely exits, a follow-up starts cleanly and completes.
+        firstProcess.emitExit({ exitCode: 137, signal: 9 });
+        const second = yield* startSetup();
+        if (second.status !== "started" || !second.completion) {
+          return assert.fail("expected second started setup");
+        }
+        expect(ptyAdapter.processes).toHaveLength(2);
+        const secondProcess = ptyAdapter.processes[1]!;
+        secondProcess.onKill = () => secondProcess.emitExit({ exitCode: 0, signal: null });
+        secondProcess.emitData("\r\n% \x1b[?2004h");
+        yield* TestClock.adjust("300 millis");
+        expect(secondProcess.writes).toHaveLength(1);
+        const sentinel = String(secondProcess.writes[0]).match(/__T3_SETUP_DONE___[a-f0-9]+:/)?.[0];
+        expect(sentinel).toBeDefined();
+        secondProcess.emitData(`${sentinel}0\r\n% `);
+        yield* TestClock.adjust("300 millis");
+        expect(yield* second.completion).toMatchObject({ exitCode: 0 });
+      }).pipe(Effect.provide(TestClock.layer())),
   );
 
   it.effect("attaches to a running provider terminal without resolving the provider again", () =>
