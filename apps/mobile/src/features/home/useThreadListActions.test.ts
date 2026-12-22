@@ -10,6 +10,7 @@ import {
   ThreadId,
   type ThreadTitleRegenerationOutcome,
 } from "@t3tools/contracts";
+import { activateLanguage } from "@t3tools/shared/i18n";
 import * as Cause from "effect/Cause";
 import { AsyncResult } from "effect/reactivity";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vite-plus/test";
@@ -31,7 +32,12 @@ const state = vi.hoisted(() => ({
     environmentId: string;
     input: { threadId: string; orderKey?: string; snoozedUntil?: string; reason?: string };
   }[],
-  dialogs: [] as { title: string; onConfirm: () => void; onCancel?: () => void }[],
+  dialogs: [] as {
+    title: string;
+    message?: string;
+    onConfirm: () => void;
+    onCancel?: () => void;
+  }[],
   dialogShown: Promise.withResolvers<void>(),
   unmergedWork: { refName: null, changedFileCount: 0, unmergedCommitCount: 0 } as {
     refName: string | null;
@@ -316,6 +322,24 @@ describe("thread list operation permissions", () => {
     );
 
     expect(state.requests).toEqual([]);
+  });
+
+  it("names a side chat in the UI language when it asks before deleting", () => {
+    activateLanguage({
+      language: "uk",
+      formattingLocale: "uk-UA",
+      catalog: { "Side chat": "Бічний чат" },
+    });
+    using _english = {
+      [Symbol.dispose]: () =>
+        activateLanguage({ language: "en", formattingLocale: undefined, catalog: {} }),
+    };
+    const thread = makeThread({ title: "Side chat" });
+    useThreadListActions().confirmDeleteThread({
+      ...thread,
+      lineage: { ...thread.lineage, sideChat: true },
+    });
+    expect(state.dialogs[0]?.message).toContain("“Бічний чат”");
   });
 
   it("rechecks permission after a retained delete confirmation, then clears the draft", async () => {

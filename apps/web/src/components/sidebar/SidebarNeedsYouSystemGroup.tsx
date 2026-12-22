@@ -1,3 +1,4 @@
+import { threadDisplayTitle } from "@t3tools/client-runtime/state/side-chat-title";
 import type { AutomationRepair, ScopedThreadRef } from "@t3tools/contracts";
 import { scopeThreadRef, scopedThreadKey } from "@t3tools/client-runtime/environment";
 import type { EnvironmentThreadShell } from "@t3tools/client-runtime/state/models";
@@ -488,7 +489,7 @@ export function AutomationRepairRows(props: {
                       key={scopedThreadKey(ref)}
                       onClick={() => props.onOpen(ref)}
                     >
-                      {thread.title}
+                      {threadDisplayTitle(thread)}
                     </button>
                   );
                 })}

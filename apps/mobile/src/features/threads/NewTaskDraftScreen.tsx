@@ -1,3 +1,4 @@
+import { threadDisplayTitle } from "@t3tools/client-runtime/state/side-chat-title";
 import { errorDisplayMessage } from "@t3tools/client-runtime/errors";
 import { DraftEnvironmentControl } from "./DraftEnvironmentControl";
 import { NativeScrollEdgeEffectsContext } from "../../native/NativeScrollViewMarker";
@@ -693,11 +694,11 @@ export function NewTaskDraftScreen(props: {
         owner === undefined
           ? t(
               '"{title}" is on another machine. Switch back to its machine or remove it from the draft.',
-              { title: strandedThread.title },
+              { title: threadDisplayTitle(strandedThread) },
             )
           : t(
               '"{title}" is on another machine. Switch back to {owner} or remove it from the draft.',
-              { title: strandedThread.title, owner },
+              { title: threadDisplayTitle(strandedThread), owner },
             ),
       );
       return null;

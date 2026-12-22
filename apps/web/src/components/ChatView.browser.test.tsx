@@ -1,4 +1,3 @@
-import { activateLanguage } from "@t3tools/shared/i18n";
 import { createMemoryHistory } from "@tanstack/react-router";
 import {
   scopedThreadKey,
@@ -60,6 +59,7 @@ import {
   userItem,
   type FakeDriver,
 } from "../../test/fakeEnvironment";
+import { inUkrainian } from "../../test/language";
 import { act, fakeTimers, render } from "../../test/render";
 
 const PNG = Uint8Array.from(
@@ -1129,15 +1129,7 @@ it("selecting a side-chat tab focuses that side chat's composer", async () => {
 });
 
 it("a side chat opened as its own page is headed by its name in the UI language", async () => {
-  activateLanguage({
-    language: "uk",
-    formattingLocale: "uk-UA",
-    catalog: { "Side chat": "Бічний чат" },
-  });
-  using _english = {
-    [Symbol.dispose]: () =>
-      activateLanguage({ language: "en", formattingLocale: undefined, catalog: {} }),
-  };
+  using _ukrainian = inUkrainian({ "Side chat": "Бічний чат" });
   const parent = threadWithHistory("named-parent", 1);
   const side = {
     ...threadWithHistory("named-side", 1),

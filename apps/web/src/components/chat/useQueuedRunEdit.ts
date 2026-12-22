@@ -1,3 +1,4 @@
+import { threadDisplayTitle } from "@t3tools/client-runtime/state/side-chat-title";
 import { t, msg } from "~/i18n";
 import { thrownErrorMessage } from "@t3tools/client-runtime/errors";
 
@@ -442,9 +443,8 @@ export function useQueuedRunEdit(input: {
             ),
           });
           if (recovery === "clean") return;
-          const title = appAtomRegistry.get(
-            environmentThreadShells.threadShellAtom(threadRef),
-          )?.title;
+          const shell = appAtomRegistry.get(environmentThreadShells.threadShellAtom(threadRef));
+          const title = shell === null ? undefined : threadDisplayTitle(shell);
           toastManager.add(
             stackedThreadToast({
               type: recovery === "kept" ? "info" : "warning",
@@ -513,7 +513,8 @@ export function useQueuedRunEdit(input: {
     if (synced._tag === "gone") return;
     if (synced._tag === "sync_failed") {
       // Alternate-submit can outlive the view that started it, so report via the global toast.
-      const title = appAtomRegistry.get(environmentThreadShells.threadShellAtom(threadRef))?.title;
+      const shell = appAtomRegistry.get(environmentThreadShells.threadShellAtom(threadRef));
+      const title = shell === null ? undefined : threadDisplayTitle(shell);
       toastManager.add(
         stackedThreadToast({
           type: "warning",

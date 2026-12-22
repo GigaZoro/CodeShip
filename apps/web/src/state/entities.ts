@@ -1,3 +1,4 @@
+import { threadDisplayTitle, threadNameAtom } from "@t3tools/client-runtime/state/side-chat-title";
 import { t } from "~/i18n";
 import type * as DateTime from "effect/DateTime";
 
@@ -57,16 +58,11 @@ const EMPTY_THREAD_REFS_ATOM = Atom.make(EMPTY_THREAD_REFS).pipe(
 const EMPTY_THREAD_SHELLS_ATOM = Atom.make<ReadonlyArray<EnvironmentThreadShell>>(
   Object.freeze([]),
 ).pipe(Atom.withLabel("web-thread-shells:empty"));
-const EMPTY_THREAD_TITLE_ATOM = Atom.make<string | null>(null).pipe(
-  Atom.withLabel("web-thread-title:empty"),
+const loadedThreadNameAtom = Atom.family((key: string) =>
+  threadNameAtom(environmentThreadShells.threadShellAtom(parseThreadKey(key))).pipe(
+    Atom.withLabel(`web-thread-name:${key}`),
+  ),
 );
-// A string, so a row that shows only a thread's title ignores its streaming updates.
-const threadTitleAtom = Atom.family((key: string) => {
-  const ref = parseThreadKey(key);
-  return Atom.make((get) => get(environmentThreadShells.threadShellAtom(ref))?.title ?? null).pipe(
-    Atom.withLabel(`web-thread-title:${key}`),
-  );
-});
 const EMPTY_THREAD_SHELL_ATOM = Atom.make<EnvironmentThreadShell | null>(null).pipe(
   Atom.withLabel("web-thread-shell:empty"),
 );
@@ -170,9 +166,12 @@ export function useProject(ref: ScopedProjectRef | null): EnvironmentProject | n
   return useAtomValue(ref === null ? EMPTY_PROJECT_ATOM : environmentProjects.projectAtom(ref));
 }
 
-/** The thread's title, or null while this client has no shell for it. */
+/** The title to show for a thread, or null while this client has no shell for it. */
 export function useThreadTitle(ref: ScopedThreadRef | null): string | null {
-  return useAtomValue(ref === null ? EMPTY_THREAD_TITLE_ATOM : threadTitleAtom(threadKey(ref)));
+  const thread = useAtomValue(
+    ref === null ? EMPTY_THREAD_SHELL_ATOM : loadedThreadNameAtom(threadKey(ref)),
+  );
+  return thread && threadDisplayTitle(thread);
 }
 
 export function useThreadShell(ref: ScopedThreadRef | null): EnvironmentThreadShell | null {

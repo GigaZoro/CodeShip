@@ -36,6 +36,7 @@ import type { HandoffEndpoints } from "@t3tools/client-runtime/handoff";
 import { queuedRunEditBlockedReason } from "@t3tools/client-runtime/queued-run-edit";
 import {
   childThreadInputsTitle,
+  openChildThreadInputLabel,
   type CodexFeedbackSubmission,
 } from "@t3tools/client-runtime/state/threads";
 import { useKeyboardScrollToEnd } from "@legendapp/list/keyboard";
@@ -932,9 +933,7 @@ function ThreadDetailBody(
       return {
         kind: "child-input",
         label: childThreadInputsTitle(childThreadInputs),
-        accessibilityLabel: childInput.hasPendingApprovals
-          ? t("Open approval from {title}", { title: childInput.title })
-          : t("Open question from {title}", { title: childInput.title }),
+        accessibilityLabel: openChildThreadInputLabel(childInput),
         onPress: () => {
           Keyboard.dismiss();
           openLinkedThread({ environmentId: childInput.environmentId, threadId: childInput.id });
@@ -1689,6 +1688,7 @@ function ThreadDetailBody(
                   }
                   contentPresentation={props.contentPresentation}
                   onRetryContent={props.onRetryThreadContent}
+                  // oxlint-disable-next-line t3code/no-stored-thread-title -- names a fork, which is saved
                   threadTitle={props.selectedThread.title}
                   latestRun={props.activityRun}
                   activeWorkStartedAt={props.activeWorkStartedAt}
