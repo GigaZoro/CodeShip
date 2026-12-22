@@ -322,7 +322,21 @@ const makeWorkspaceGuard = Effect.gen(function* () {
           options.entryPoint === "terminal" ||
           options.entryPoint === "session")
       ) {
-        yield* restoreDependencies(project.workspaceRoot, worktreePath, branch);
+        const restore = restoreDependencies(project.workspaceRoot, worktreePath, branch);
+        yield* options.entryPoint === "terminal"
+          ? restore.pipe(
+              Effect.catch((cause) =>
+                Effect.logWarning(
+                  "could not restore offline dependencies before opening terminal",
+                  {
+                    threadId: thread.id,
+                    worktreePath,
+                    cause,
+                  },
+                ),
+              ),
+            )
+          : restore;
       }
       yield* recordHead(thread, worktreePath, live);
       // A checkout repaired by hand at the same commit must not stay behind a tripped breaker.
