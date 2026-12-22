@@ -1,11 +1,15 @@
+import * as NodeServices from "@effect/platform-node/NodeServices";
 import { expect, it } from "@effect/vitest";
 import { ENVIRONMENT_DESCRIPTOR_PATH } from "@t3tools/contracts/environment";
+import { leaderLeavingChild } from "@t3tools/shared/testing/leftoverChild";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
+import * as FileSystem from "effect/FileSystem";
+import * as Path from "effect/Path";
 import { HttpClient, HttpClientError, HttpClientResponse } from "effect/http";
 import * as TestClock from "effect/testing/TestClock";
 
-import { waitForEnvironment } from "./environment.ts";
+import { startServerProcess, waitForEnvironment } from "./environment.ts";
 
 const ready = {
   environmentId: "fixture",
@@ -72,4 +76,30 @@ it.effect("stops waiting for an unavailable fixture after one minute", () =>
     expect((yield* Fiber.join(fiber))._tag).toBe("EnvironmentError");
     expect(check.attempts()).toBeGreaterThan(1);
   }),
+);
+
+it.live("ends what the fixture server left running and keeps its output", () =>
+  Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+    const log = path.join(yield* fs.makeTempDirectoryScoped(), "server.log");
+    const leftover = yield* leaderLeavingChild();
+    yield* Effect.scoped(
+      Effect.gen(function* () {
+        yield* startServerProcess({
+          args: [
+            "-e",
+            `console.log(process.env.FIXTURE); console.error("warned"); ${leftover.source} setInterval(() => {}, 1_000);`,
+          ],
+          env: { FIXTURE: "started" },
+          log,
+        });
+        yield* leftover.started;
+      }),
+    );
+
+    yield* leftover.ended;
+    const lines = (yield* fs.readFileString(log)).split("\n").filter((line) => line !== "");
+    expect(lines.toSorted()).toEqual(["started", "warned"]);
+  }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
 );

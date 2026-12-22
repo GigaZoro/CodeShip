@@ -3,7 +3,6 @@
  * An isolated T3 server for one device run. Its only provider is `evalbot`, an Fx instance
  * backed by `fake-fx.ts`, so every reply is scripted. State lives under the run's `--out`.
  */
-import * as NodeEvents from "node:events";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import {
   CommandId,
@@ -24,6 +23,7 @@ import {
 } from "@t3tools/contracts/orchestrationV2";
 import { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import { WsRpcGroup } from "@t3tools/contracts/rpc";
+import { endingWindowsTrees } from "@t3tools/shared/windowsProcessTree";
 import * as NodeChildProcess from "node:child_process";
 import * as NodeFS from "node:fs";
 import * as NodeNet from "node:net";
@@ -31,10 +31,13 @@ import * as NodePath from "node:path";
 import * as NodeWS from "@effect/platform-node/NodeWS";
 import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as Effect from "effect/Effect";
+import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Schedule from "effect/Schedule";
 import * as Schema from "effect/Schema";
+import * as Stream from "effect/Stream";
 import { FetchHttpClient, HttpClient, HttpClientRequest, HttpClientResponse } from "effect/http";
+import { ChildProcess, ChildProcessSpawner } from "effect/process";
 import { RpcClient, type RpcClientError, type RpcGroup, RpcSerialization } from "effect/rpc";
 import { Socket } from "effect/socket";
 
@@ -152,6 +155,48 @@ export interface EnvironmentOptions {
   readonly serverEnv?: Readonly<Record<string, string>>;
 }
 
+/**
+ * Runs the fixture server until the scope ends, which also ends what the server left running. On
+ * Windows a server stops without ending its job helpers, whose executable is cached in the fixture's
+ * home: while one runs, Windows refuses to remove the fixture (AB#14354).
+ */
+export const startServerProcess = Effect.fn("environment.startServerProcess")(
+  function* (input: {
+    readonly args: ReadonlyArray<string>;
+    readonly env: Readonly<Record<string, string>>;
+    readonly log: string;
+  }) {
+    const fs = yield* FileSystem.FileSystem;
+    const spawner = endingWindowsTrees(
+      yield* ChildProcessSpawner.ChildProcessSpawner,
+      yield* HostProcess.Platform,
+    );
+    const child = yield* spawner.spawn(
+      ChildProcess.make("node", input.args, {
+        cwd: REPO_ROOT,
+        env: input.env,
+        extendEnv: true,
+        stdin: "ignore",
+      }),
+    );
+    yield* child.all.pipe(
+      Stream.run(fs.sink(input.log)),
+      Effect.ignore({ log: "Error" }),
+      Effect.forkScoped,
+    );
+    // Runs before the log's reader stops, so a server still shutting down never writes to a closed pipe.
+    yield* Effect.addFinalizer(() =>
+      child
+        .kill({ forceKillAfter: "10 seconds" })
+        .pipe(Effect.when(child.isRunning), Effect.ignore({ log: "Error" })),
+    );
+  },
+  Effect.mapError(
+    (cause) =>
+      new EnvironmentError({ message: `Could not start the fixture server: ${cause.message}` }),
+  ),
+);
+
 /** Starts the server in the caller's scope; the scope's end stops it. */
 export const startEnvironment = Effect.fn("environment.start")(function* (
   input: {
@@ -175,70 +220,25 @@ export const startEnvironment = Effect.fn("environment.start")(function* (
   const home = NodePath.join(input.baseDir, "home");
   NodeFS.mkdirSync(home, { recursive: true });
   const port = yield* freePort();
-  yield* Effect.acquireRelease(
-    Effect.tryPromise({
-      try: async () => {
-        const log = NodeFS.openSync(NodePath.join(input.baseDir, "server.log"), "w");
-        try {
-          const child = NodeChildProcess.spawn(
-            "node",
-            [
-              "apps/server/src/bin.ts",
-              "serve",
-              "--host",
-              input.deviceHost === "127.0.0.1" ? "127.0.0.1" : "0.0.0.0",
-              "--port",
-              String(port),
-              "--base-dir",
-              input.baseDir,
-              "--no-browser",
-              "--log-level",
-              "warn",
-              workspace,
-            ],
-            // A scratch HOME keeps the user's own skills and config out of the app under test.
-            {
-              cwd: REPO_ROOT,
-              stdio: ["ignore", log, log],
-              env: {
-                ...process.env,
-                ...input.serverEnv,
-                HOME: home,
-                ...(windows ? { USERPROFILE: home } : {}),
-              },
-            },
-          );
-          await NodeEvents.EventEmitter.once(child, "spawn");
-          return child;
-        } finally {
-          NodeFS.closeSync(log);
-        }
-      },
-      catch: (cause) =>
-        new EnvironmentError({ message: `Could not start the fixture server: ${cause}` }),
-    }),
-    (child) =>
-      Effect.gen(function* () {
-        if (child.exitCode !== null || child.signalCode !== null) return;
-        // The server can still write SQLite and logs while shutting down. The fixture directory
-        // belongs to the surrounding scope and can be removed as soon as this finalizer returns.
-        const exited = NodeEvents.EventEmitter.once(child, "exit", {
-          signal: AbortSignal.timeout(15_000),
-        });
-        child.kill("SIGTERM");
-        const waitForExit = Effect.promise(() => exited);
-        yield* waitForExit.pipe(
-          Effect.interruptible,
-          Effect.timeoutOrElse({
-            duration: "10 seconds",
-            orElse: () => {
-              child.kill("SIGKILL");
-              return waitForExit;
-            },
-          }),
-        );
-      }),
-  );
+  yield* startServerProcess({
+    args: [
+      "apps/server/src/bin.ts",
+      "serve",
+      "--host",
+      input.deviceHost === "127.0.0.1" ? "127.0.0.1" : "0.0.0.0",
+      "--port",
+      String(port),
+      "--base-dir",
+      input.baseDir,
+      "--no-browser",
+      "--log-level",
+      "warn",
+      workspace,
+    ],
+    // A scratch HOME keeps the user's own skills and config out of the app under test.
+    env: { ...input.serverEnv, HOME: home, ...(windows ? { USERPROFILE: home } : {}) },
+    log: NodePath.join(input.baseDir, "server.log"),
+  });
   const origin = `http://127.0.0.1:${port}`;
   const descriptor = yield* waitForEnvironment(origin);
   const issued = yield* runCli([
