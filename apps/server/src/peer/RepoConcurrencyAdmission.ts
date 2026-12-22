@@ -185,6 +185,8 @@ export interface RepoConcurrencyDecision {
   readonly takesNewSlot?: true;
   /** Slots, or on a full machine its seats, held for older blocker launches waiting in line. */
   readonly reservedAhead?: number;
+  /** A batch larger than this can never fit, even with no other starts. */
+  readonly batchLimit?: number;
   /** The place a refused blocker launch now holds in line for the next free slot. */
   readonly reservation?: { readonly since: string; readonly expiresAt: string };
 }
@@ -237,7 +239,7 @@ export interface RepoConcurrencyCheckInput {
    * holders may be waiting on it, but it holds its seats while it starts so a drain counts them.
    */
   readonly exempt?: boolean;
-  /** The chat asking: its own reservation is not ahead of it, and its admitted blocker start uses it up. */
+  /** Only a blocker retry from this chat in this project can claim its place. */
   readonly requesterThreadId?: ThreadId;
   /** A Priority 1 or blocking launch: refused at the cap, it holds the next free slot. */
   readonly priority?: RepoCapPriority;
@@ -409,6 +411,15 @@ export function formatRepoConcurrencyFailure(
     return new OrchestratorMcpFailure({
       code: "memory_short",
       message: `This machine is short of memory: ${MemoryAdmission.describeMemoryShortage(decision.memoryShortage)}. The work was not started; retry once memory frees up.`,
+    });
+  }
+  if (decision.batchLimit !== undefined) {
+    return new OrchestratorMcpFailure({
+      code: "repo_capacity_full",
+      message:
+        decision.batchLimit === 0
+          ? "This machine has no implementation seats configured. No place was reserved."
+          : `This request needs ${decision.requestedCount} implementation slots. Split it into batches of at most ${decision.batchLimit}. No place was reserved.`,
     });
   }
   const holders = decision.breakdown.flatMap((entry) => {
@@ -1363,31 +1374,28 @@ const make = Effect.fn("RepoConcurrencyAdmission.make")(function* (
     return yield* fallbackOnNonInterrupt(store.hasDrainSender(input.senderThreadIds!), () => false);
   });
 
-  /**
-   * What waiting blocker launches older than the requester's own place in these repositories hold:
-   * seats on this machine, and slots in these repositories here and on linked machines. Its own
-   * reservation is never ahead of it.
-   */
+  /** An ordinary start leaves room even for a blocker waiting in the same chat. */
   const readPlacesAhead = Effect.fnUntraced(function* (
     targetKeys: ReadonlyArray<string>,
-    requesterThreadId: ThreadId | undefined,
+    input: Pick<RepoConcurrencyCheckInput, "priority" | "requesterThreadId" | "projectId">,
   ) {
     const nowMs = yield* Clock.currentTimeMillis;
     const overlaps = ({ repositoryKeys }: { readonly repositoryKeys: ReadonlyArray<string> }) =>
       repositoryKeys.some((key) => targetKeys.includes(key));
-    const waiting = (reservations === undefined ? [] : yield* reservations.list).filter(
-      // oxlint-disable-next-line t3code/no-wall-clock-duration -- a place is stored and survives a restart, so its lapse is a real timestamp
-      (reservation) => RepoSlotReservations.expiresAtMs(reservation) > nowMs,
+    const waiting = (reservations === undefined ? [] : yield* reservations.list).filter((place) =>
+      RepoSlotReservations.isLive(place, nowMs),
     );
-    const ownSinceMs = Math.min(
-      Number.POSITIVE_INFINITY,
-      ...waiting
-        .filter((own) => own.requesterThreadId === requesterThreadId && overlaps(own))
-        .map((own) => own.sinceMs),
-    );
-    const ahead = waiting.filter(
-      (other) => other.requesterThreadId !== requesterThreadId && other.sinceMs < ownSinceMs,
-    );
+    const own =
+      input.priority === "blocker"
+        ? waiting.find(
+            (place) =>
+              place.requesterThreadId === input.requesterThreadId &&
+              place.projectId === input.projectId &&
+              overlaps(place),
+          )
+        : undefined;
+    const ahead = own === undefined ? waiting : waiting.slice(0, waiting.indexOf(own));
+    const ownSinceMs = own?.sinceMs ?? Number.POSITIVE_INFINITY;
     const total = (held: ReadonlyArray<{ readonly slots: number }>) =>
       held.reduce((sum, { slots }) => sum + slots, 0);
     return {
@@ -1421,6 +1429,8 @@ const make = Effect.fn("RepoConcurrencyAdmission.make")(function* (
       | "wakeLeavesPassiveIntent"
       | "delegatingThreadId"
       | "requesterThreadId"
+      | "projectId"
+      | "priority"
     >,
     unitHead: ThreadId | undefined,
     isDraining: Effect.Effect<boolean>,
@@ -1783,7 +1793,7 @@ const make = Effect.fn("RepoConcurrencyAdmission.make")(function* (
     const placesAhead =
       local.continues || (scheduledPurpose ?? "implementation") !== "implementation"
         ? undefined
-        : yield* readPlacesAhead(targetKeys, input.requesterThreadId);
+        : yield* readPlacesAhead(targetKeys, input);
     const heldSeats = local.needed.seats > 0 ? (placesAhead?.seats ?? 0) : 0;
     const reserveForDrain =
       scheduledPurpose !== "drain" &&
@@ -2144,7 +2154,6 @@ const make = Effect.fn("RepoConcurrencyAdmission.make")(function* (
     const repositoryKeys = targets.flatMap((target) => target.keys);
     if (
       reservations === undefined ||
-      input.priority !== "blocker" ||
       input.requesterThreadId === undefined ||
       repositoryKeys.length === 0 ||
       decision.gateFailure === "main_red" ||
@@ -2153,6 +2162,15 @@ const make = Effect.fn("RepoConcurrencyAdmission.make")(function* (
     ) {
       return decision;
     }
+    // The machine gate runs first. A batch that fits there can still exceed the repository cap.
+    let batchLimit = decision.limit;
+    if (!enforce && decision.gateFailure === "machine_full" && decision.requestedCount > 1) {
+      for (const target of targets) {
+        batchLimit = Math.min(batchLimit, yield* capFor(target.keys));
+      }
+    }
+    if (decision.requestedCount > batchLimit) return { ...decision, batchLimit };
+    if (input.priority !== "blocker") return decision;
     const held = yield* reservations.register(
       {
         requesterThreadId: input.requesterThreadId,

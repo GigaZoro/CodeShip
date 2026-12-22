@@ -78,13 +78,15 @@ export const make = Effect.gen(function* () {
   };
 
   const drop = (reservation: Reservation, reason: string) =>
-    reservations.take(reservation.requesterThreadId, reservation.projectId).pipe(
-      Effect.tap(() =>
-        Effect.logInfo("repo-slot-reservations.dropped", {
-          threadId: reservation.requesterThreadId,
-          projectId: reservation.projectId,
-          reason,
-        }),
+    reservations.drop(reservation).pipe(
+      Effect.tap((dropped) =>
+        dropped
+          ? Effect.logInfo("repo-slot-reservations.dropped", {
+              threadId: reservation.requesterThreadId,
+              projectId: reservation.projectId,
+              reason,
+            })
+          : Effect.void,
       ),
     );
 
@@ -94,24 +96,22 @@ export const make = Effect.gen(function* () {
   ) {
     const requester = yield* projections.getThreadShell(reservation.requesterThreadId);
     if (requester === null || requester.archivedAt !== null) {
-      return yield* drop(
-        reservation,
-        requester === null ? "requester_deleted" : "requester_archived",
-      );
+      yield* drop(reservation, requester === null ? "requester_deleted" : "requester_archived");
+      return;
     }
-    const expired = nowMs >= RepoSlotReservations.expiresAtMs(reservation);
+    const expired = !RepoSlotReservations.isLive(reservation, nowMs);
     if (reservation.offeredAtMs !== undefined) {
       if (expired) yield* drop(reservation, "offer_not_taken");
       return;
     }
     if (expired) {
-      yield* drop(reservation, "lapsed");
-      yield* wake(reservation, "lapse");
+      if (yield* drop(reservation, "lapsed")) yield* wake(reservation, "lapse");
       return;
     }
     const decision = yield* admission.check({
       projectId: reservation.projectId,
       requesterThreadId: reservation.requesterThreadId,
+      priority: "blocker",
       requestedCount: reservation.slots,
       ...(reservation.checkoutPath === undefined ? {} : { checkoutPath: reservation.checkoutPath }),
       ...(reservation.createsWorktree ? { createsWorktree: true } : {}),
@@ -123,8 +123,8 @@ export const make = Effect.gen(function* () {
       }
       return;
     }
-    // Marked only once the chat was told, so a failed wake is offered again on the next sweep.
-    if (yield* wake(reservation, "offer")) yield* reservations.markOffered(reservation, nowMs);
+    // Held only once the chat was told, so a failed wake is offered again on the next sweep.
+    yield* reservations.offer(reservation, nowMs, wake(reservation, "offer"));
   });
 
   /** One pass over the line, oldest first: an offered reservation still counts ahead of newer ones. */
