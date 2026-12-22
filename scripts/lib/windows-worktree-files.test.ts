@@ -28,7 +28,13 @@ function launchInspector() {
     return { stdin, stdout, kill } as unknown as NodeChildProcess.ChildProcess;
   });
   const result = checkWindowsWorktreeFiles(root, { scanTimeoutMs });
-  return { stdout, sendInput, kill, result, exit: (output: string) => exit(null, output) };
+  return {
+    stdout,
+    sendInput,
+    kill,
+    result,
+    exit: (output: string, error: Error | null = null) => exit(error, output),
+  };
 }
 
 afterEach(() => {
@@ -122,6 +128,45 @@ describe("Windows worktree inspection", () => {
       check: "open-entry/5",
       entryPath: `${longPath.slice(0, 140)}...${longPath.slice(-217)}`,
     });
+  });
+
+  it("says what clears a refusal that stopping a writer cannot", () => {
+    const fixes = Object.fromEntries(
+      [
+        "private-stream",
+        "explicit-ace",
+        "unsupported-attributes",
+        "entry-owner",
+        "open-entry/5",
+        "open-entry/32",
+        "powershell-bootstrap",
+      ].map((check) => {
+        const { clearing, tool, code } = new WindowsWorktreeInspectionError(check);
+        return [check, clearing ?? tool ?? code];
+      }),
+    );
+    expect(fixes).toEqual({
+      "private-stream": "alternate data streams",
+      "explicit-ace": "access rules that its folder does not pass on",
+      "unsupported-attributes": "unsupported file attributes",
+      "entry-owner": "EPERM",
+      "open-entry/5": "EACCES",
+      "open-entry/32": undefined,
+      "powershell-bootstrap": "Windows PowerShell",
+    });
+  });
+
+  it("tells an inspection that ran out of time from a PowerShell that failed", async () => {
+    const stopped = launchInspector();
+    stopped.exit("", Object.assign(new Error("Command failed"), { killed: true }));
+    await expect(stopped.result).rejects.toMatchObject({
+      name: "TimeoutError",
+      check: "scan-timeout",
+    });
+
+    const failed = launchInspector();
+    failed.exit("", new Error("Command failed"));
+    await expect(failed.result).rejects.toMatchObject({ check: "powershell-process" });
   });
 
   it("rejects malformed or pre-ready refusal payloads as incomplete-result while preserving bootstrap errors", async () => {

@@ -29,7 +29,10 @@ it.skipIf(isWindowsHost)(
         );
       expect(await inspect(root, stamp!)).toBeDefined();
       expect(await inspect(saved, stamp!)).toBeDefined();
-      expect(await inspect(saved, "0".repeat(64))).toBeUndefined();
+      await expect(inspect(saved, "0".repeat(64))).rejects.toMatchObject({
+        safeReason: "file provenance changed",
+        entryPath: name,
+      });
       if (isDarwinHost) {
         await NodeUtil.promisify(NodeChildProcess.execFile)("/usr/bin/xattr", [
           "-w",
@@ -37,7 +40,11 @@ it.skipIf(isWindowsHost)(
           "different",
           NodePath.join(saved, name),
         ]);
-        expect(await inspect(saved, stamp!)).toBeUndefined();
+        await expect(inspect(saved, stamp!)).rejects.toMatchObject({
+          safeReason: "extended attributes",
+          clearing: "extended attributes",
+          entryPath: name,
+        });
       }
     } finally {
       await NodeFSP.rm(root, { force: true, recursive: true });
