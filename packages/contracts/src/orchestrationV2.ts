@@ -2829,6 +2829,8 @@ export const OrchestrationV2TurnItem = Schema.Union([
     appName: Schema.optional(Schema.String),
     pushHooks: Schema.optional(ProviderApprovalPushHooks),
     options: Schema.optional(Schema.Array(ProviderApprovalOption)),
+    /** Absent when nobody answered: the provider withdrew the request or its session ended. */
+    decision: Schema.optional(ProviderApprovalDecision),
   }),
   Schema.Struct({
     ...OrchestrationV2TurnItemBaseFields,
@@ -3847,6 +3849,7 @@ export const OrchestrationV2TurnItemJson = Schema.Union([
     appName: Schema.optional(Schema.String),
     pushHooks: Schema.optional(ProviderApprovalPushHooks),
     options: Schema.optional(Schema.Array(ProviderApprovalOption)),
+    decision: Schema.optional(ProviderApprovalDecision),
   }),
   Schema.Struct({
     ...OrchestrationV2TurnItemJsonBaseFields,
