@@ -2086,8 +2086,15 @@ interface StartedAutoInput extends LaunchInput {
     instanceId: ProviderInstanceId,
     model: string,
   ) => boolean;
-  /** The tier of the person's new message, and the run whose Auto decision the chat follows. */
-  readonly turn?: { readonly ownerRunId: RunId; readonly tier: AutoCapabilityTier };
+  /**
+   * The tier of the person's new message, the run whose Auto decision the chat follows, and the
+   * waiting run whose own decision the message is queued behind.
+   */
+  readonly turn?: {
+    readonly ownerRunId: RunId;
+    readonly queuedRunId?: RunId;
+    readonly tier: AutoCapabilityTier;
+  };
 }
 
 /** Constraints for a new message that needs a higher tier than the chat's current choice. */
@@ -4469,11 +4476,16 @@ export const layer = Layer.effect(
               : null;
           const route = activeRuns?.size ? startedAutoRoute({ ...launch, activeRuns }) : initial;
           if (route.kind === "unavailable" || input.requesterThreadId === undefined) return route;
-          const owningRun =
-            input.turn &&
-            (yield* projections.getRun(input.requesterThreadId, input.turn.ownerRunId));
+          const { turn, requesterThreadId } = input;
+          const decisionOf = (runId: RunId) =>
+            projections.getRun(requesterThreadId, runId).pipe(Effect.map((run) => run?.autoRoute));
           const raisedConstraints =
-            input.turn && raisedTurnConstraints(owningRun?.autoRoute, input.turn.tier);
+            turn &&
+            raisedTurnConstraints(
+              yield* decisionOf(turn.ownerRunId),
+              turn.tier,
+              turn.queuedRunId && (yield* decisionOf(turn.queuedRunId)),
+            );
           const raised = { ...route, ...(raisedConstraints && { raisedConstraints }) };
           if (raised.kind !== "reroute") return raised;
           const routingConstraints = yield* projections.getAutoRoutingConstraints(

@@ -1,5 +1,5 @@
 import { describe, expect, it } from "@effect/vitest";
-import type { AutoRouteConstraints } from "@t3tools/contracts/modelSelection";
+import type { AutoCapabilityTier, AutoRouteConstraints } from "@t3tools/contracts/modelSelection";
 
 import {
   classifyTurnTier,
@@ -16,7 +16,7 @@ describe("classifyTurnTier", () => {
     "What is the capital of France?",
     "what does idempotent mean?",
     "  How many weeks are in a year?  ",
-    "Is Node 24 an LTS release?",
+    "When was Node 24 released?",
   ])("reads a short plain question as light: %s", (text) => {
     expect(tierOf(text)).toBe("standard");
   });
@@ -27,6 +27,13 @@ describe("classifyTurnTier", () => {
     "What is a safe way to rotate the production secrets?",
     "Is this a race condition?",
     "Move the wallet balance check before the trade",
+    "Is our server hacked?",
+    "Is the password stored in plain text?",
+    "Is this safe to run on prod?",
+    "Can I force push over main?",
+    "How do I wipe the database?",
+    "Is it securely stored?",
+    "Where is the API key kept?",
   ])("reads hard or risky work as the top tier, even in a question: %s", (text) => {
     expect(tierOf(text)).toBe("frontier");
   });
@@ -44,6 +51,14 @@ describe("classifyTurnTier", () => {
     "What is #15163?",
     "What is this?\nTypeError: x is undefined",
     "Яка столиця Франції?",
+    "Is it OK to run this twice?",
+    "Can both servers use the same database?",
+    "How do I empty the queue table?",
+    "Is it safe to run this twice?",
+    "Can I drop that table?",
+    "How do I reset the branch?",
+    "Which rows did the cleanup truncate?",
+    "What is the risk of running it again?",
     `What is ${"a very ".repeat(40)}long question?`,
   ])("keeps the higher tier when the message is unclear: %s", (text) => {
     expect(tierOf(text)).toBe("deep");
@@ -110,5 +125,62 @@ describe("raisedTurnConstraints", () => {
       raisedTurnConstraints({ requiredOptions: [{ id: "effort", value: "low" }] }, "frontier"),
     ).toBeUndefined();
     expect(raisedTurnConstraints(undefined, "frontier")).toBeUndefined();
+  });
+
+  it("does not read an off Fast toggle as an option someone picked", () => {
+    const requiredOptions = [{ id: "fastMode", value: false }];
+    expect(raisedTurnConstraints({ requiredOptions }, "frontier")).toEqual({
+      turnTier: "frontier",
+    });
+  });
+
+  it.each<{
+    readonly name: string;
+    readonly chat: AutoCapabilityTier;
+    readonly queued: AutoRouteConstraints;
+    readonly message: AutoCapabilityTier;
+    readonly expected: AutoRouteConstraints | undefined;
+  }>([
+    {
+      name: "goes above a raise that still waits",
+      chat: "standard",
+      queued: { turnTier: "deep" },
+      message: "frontier",
+      expected: { turnTier: "frontier" },
+    },
+    {
+      name: "never goes below a raise that still waits",
+      chat: "standard",
+      queued: { turnTier: "frontier" },
+      message: "deep",
+      expected: { turnTier: "frontier" },
+    },
+    {
+      name: "keeps its own raise in case the waiting one is cancelled",
+      chat: "deep",
+      queued: { turnTier: "frontier" },
+      message: "frontier",
+      expected: { turnTier: "frontier" },
+    },
+    {
+      name: "follows the queue when the chat is already strong enough",
+      chat: "deep",
+      queued: { turnTier: "frontier" },
+      message: "deep",
+      expected: undefined,
+    },
+    {
+      name: "keeps a tier stated for the message ahead",
+      chat: "deep",
+      queued: { capabilityTier: "fast" },
+      message: "frontier",
+      expected: undefined,
+    },
+  ])("behind a queued message: $name", ({ chat, queued, message, expected }) => {
+    expect(
+      raisedTurnConstraints({ routingConstraints: { turnTier: chat } }, message, {
+        routingConstraints: queued,
+      }),
+    ).toEqual(expected);
   });
 });

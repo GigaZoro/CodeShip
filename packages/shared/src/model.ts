@@ -154,14 +154,19 @@ export function withModelSelectionOptions(
   return options?.length ? { ...pick, options: cloneSelections(options) } : pick;
 }
 
+/** The options someone chose. Clients send `fastMode: false` for a Fast toggle nobody touched. */
+export function pickedModelOptions(
+  options: ReadonlyArray<ProviderOptionSelection> | null | undefined,
+): ReadonlyArray<ProviderOptionSelection> | undefined {
+  const picked = options?.filter((option) => option.id !== "fastMode" || option.value !== false);
+  return picked?.length ? picked : undefined;
+}
+
 /** Web includes fastMode=false for an off toggle that mobile omits. Other option and account choices must match. */
 export function composerModelPicksEqual(left: ModelSelection, right: ModelSelection): boolean {
-  const withoutFastModeOff = (selection: ModelSelection) =>
-    withModelSelectionOptions(
-      selection,
-      selection.options?.filter((option) => option.id !== "fastMode" || option.value !== false),
-    );
-  return modelPicksEqual(withoutFastModeOff(left), withoutFastModeOff(right));
+  const picked = (selection: ModelSelection) =>
+    withModelSelectionOptions(selection, pickedModelOptions(selection.options));
+  return modelPicksEqual(picked(left), picked(right));
 }
 
 /**
